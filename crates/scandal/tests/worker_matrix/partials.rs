@@ -12,10 +12,10 @@ use scandal::compile::ScanProgram;
 use scandal::format::ExpansionRequest;
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{
-    AccumulatorSet, Scan, ScanOptions, ScanOrder, WorkerProgress, WorkerStep,
+    AccumulatorSet, Scan, ScanOptions, ScanOrder, ScanWorkerProgress, WorkerStep,
 };
 use scandal::plan::{
-    AggRequest, AggregateFnVTableExt, LazyLayout, LazyNode, NodeIo, NumericalAggregateOpts, Plan,
+    AggRequest, AggregateFnVTableExt, IoCx, LazyLayout, LazyNode, NumericalAggregateOpts, Plan,
     RowIdLeaf,
 };
 use scandal::plan::{AggregateEmptyOptions, CompareOperator, dynamic};
@@ -116,8 +116,8 @@ fn one_dense_morsel_survives_a_paused_consumer_and_worker_handoff() -> VortexRes
     let mut worker = builder().start().worker();
     loop {
         match worker.step()? {
-            WorkerProgress::Yield => {}
-            WorkerProgress::Done => break,
+            ScanWorkerProgress::Yield => {}
+            ScanWorkerProgress::Done => break,
             _ => vortex_bail!("unexpected output from a resident one-shot reduction"),
         }
     }
@@ -138,11 +138,11 @@ fn one_dense_morsel_survives_a_paused_consumer_and_worker_handoff() -> VortexRes
                 let mut producer = scan.worker();
                 loop {
                     match producer.step()? {
-                        WorkerProgress::Batch(batch) => {
+                        ScanWorkerProgress::Batch(batch) => {
                             batches.push(batch);
                             break;
                         }
-                        WorkerProgress::Yield => {}
+                        ScanWorkerProgress::Yield => {}
                         _ => vortex_bail!("expected the first resident slice"),
                     }
                 }
@@ -184,10 +184,10 @@ fn pending_host_compute_still_owns_partial_windows() -> VortexResult<()> {
         assert!(waiter.has_advanced());
         loop {
             match worker.step()? {
-                WorkerProgress::Done => break,
-                WorkerProgress::Batch(batch) => batches.push(batch),
-                WorkerProgress::Yield => {}
-                WorkerProgress::Blocked(_) => vortex_bail!("unexpected wait after completion"),
+                ScanWorkerProgress::Done => break,
+                ScanWorkerProgress::Batch(batch) => batches.push(batch),
+                ScanWorkerProgress::Yield => {}
+                ScanWorkerProgress::Blocked(_) => vortex_bail!("unexpected wait after completion"),
             }
         }
         assert!(worker.take_accumulators().is_err());
@@ -251,7 +251,7 @@ impl LazyNode for WindowedFile {
     fn expand<'a>(
         &'a self,
         _: &'a ExpansionRequest,
-        _: &'a mut NodeIo<'_>,
+        _: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         self.opens.fetch_add(1, Ordering::Relaxed);
         Box::pin(async move {
@@ -269,7 +269,7 @@ fn fixed_struct_state_can_answer_more_rows_than_the_window() -> VortexResult<()>
     )?
     .start();
     let mut worker = base.worker();
-    while !matches!(worker.step()?, WorkerProgress::Done) {}
+    while !matches!(worker.step()?, ScanWorkerProgress::Done) {}
     let sum = worker.take_accumulators()?.export_partials()?[1].clone();
     let opens = Arc::new(AtomicUsize::new(0));
     let root = Arc::new(Plan::Lazy(Arc::new(WindowedFile {
@@ -319,8 +319,8 @@ fn suspended_partial_holds_the_file_permit_until_the_last_window() -> VortexResu
         let mut batches = Vec::new();
         while batches.len() < 3 {
             match owner.step()? {
-                WorkerProgress::Batch(batch) => batches.push(batch),
-                WorkerProgress::Yield => continue,
+                ScanWorkerProgress::Batch(batch) => batches.push(batch),
+                ScanWorkerProgress::Yield => continue,
                 _ => vortex_bail!("expected a resident partial window"),
             }
             if batches.len() < 3 {

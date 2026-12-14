@@ -68,8 +68,8 @@ use scandal::operator::probe::{
     MatchMode, ProbeKey, SortedProbe, SortedProbeOrderMode, SortedProbeProgress, SortedProbeStats,
 };
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
-use scandal::plan::{ColMask, FieldId, NodeIo};
+use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
+use scandal::plan::{ColMask, FieldId, IoCx};
 
 const ZONE_ROWS: usize = 1_024;
 
@@ -190,7 +190,7 @@ fn open_vortex_uncoalesced(
         let scope = scheduler.scope();
         let mut io_sess = scope.session();
         let mut fut = Box::pin(async {
-            let mut node_io = NodeIo::new(&scope, &mut io_sess);
+            let mut node_io = IoCx::new(&scope, &mut io_sess);
             builder.open_run(&mut node_io).await
         });
         loop {
@@ -226,14 +226,14 @@ fn measure_full_scan_io(
     let mut total_rows = 0usize;
     loop {
         match worker.step()? {
-            WorkerProgress::Batch(arr) => total_rows += arr.len(),
-            WorkerProgress::Yield => {}
-            WorkerProgress::Blocked(_) => {
+            ScanWorkerProgress::Batch(arr) => total_rows += arr.len(),
+            ScanWorkerProgress::Yield => {}
+            ScanWorkerProgress::Blocked(_) => {
                 let p = pump_scheduler_counted(&scheduler, file_bytes);
                 io_stats.gets += p.gets;
                 io_stats.bytes += p.bytes;
             }
-            WorkerProgress::Done => break,
+            ScanWorkerProgress::Done => break,
         }
     }
     Ok((total_rows, io_stats))
@@ -801,7 +801,7 @@ fn sorted_probe_key_ordered_overlapping_multi_file_runs() -> VortexResult<()> {
             .with_target_morsel_rows(Some(ZONE_ROWS as u64))
             .with_initial_read_size(512);
         let mut fut = Box::pin(async {
-            let mut node_io = NodeIo::new(&scope, &mut sess);
+            let mut node_io = IoCx::new(&scope, &mut sess);
             builder
                 .open_sans_io(Some(bytes_a.len() as u64), &mut node_io)
                 .await
@@ -826,7 +826,7 @@ fn sorted_probe_key_ordered_overlapping_multi_file_runs() -> VortexResult<()> {
             .with_target_morsel_rows(Some(ZONE_ROWS as u64))
             .with_initial_read_size(512);
         let mut fut = Box::pin(async {
-            let mut node_io = NodeIo::new(&scope, &mut sess);
+            let mut node_io = IoCx::new(&scope, &mut sess);
             builder
                 .open_sans_io(Some(bytes_b.len() as u64), &mut node_io)
                 .await

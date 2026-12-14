@@ -41,14 +41,14 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use futures::TryStreamExt;
 use rustc_hash::FxHashMap;
-use scandal::format::{LayoutHints, LayoutRequirements, PlanPart};
+use scandal::format::{PlanPart, ScanHints, ScanRequirements};
 use scandal::io::CoalesceConfig;
 use scandal::operator::probe::ProbeCache;
 use scandal::operator::probe::{
     RandomProbe, RandomProbeBatch, RandomProbeProgress, RandomProbeWave, RowAddress,
 };
 use scandal::operator::scan::ScanRequest;
-use scandal::plan::{ColMask, FieldPath, NodeIo};
+use scandal::plan::{ColMask, FieldPath, IoCx};
 use vortex_array::VortexSessionExecute;
 use vortex_arrow::{ArrowExportOptions, CompactBuffers, ExecuteArrowExt};
 
@@ -793,18 +793,18 @@ async fn plan_for_row_addresses(
     let plan = source.table().plan();
     let request = ScanRequest::project_columns(plan.dtype(), None, projection)
         .map_err(vortex_to_df_err)?
-        .with_requirements(LayoutRequirements {
+        .with_requirements(ScanRequirements {
             row_address: true,
-            ..LayoutRequirements::default()
+            ..ScanRequirements::default()
         })
-        .with_hints(LayoutHints {
+        .with_hints(ScanHints {
             random_access: true,
-            ..LayoutHints::default()
+            ..ScanHints::default()
         })
         .for_expansion(source.vortex_session());
     let scope = host.scope();
     let mut session = scope.session();
-    let mut io = NodeIo::new(&scope, &mut session);
+    let mut io = IoCx::new(&scope, &mut session);
     let concurrency = source.config().lazy_footer_concurrency;
     host.pump
         .drive_open(plan.expand_addressed_parts(rows, &request, &mut io, concurrency))

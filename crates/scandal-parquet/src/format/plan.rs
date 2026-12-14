@@ -8,7 +8,7 @@ use scandal::compile::MembershipClause;
 use scandal::format::ExpandedFile;
 use scandal::format::ExpansionRequest;
 use scandal::io::{ObjectId, ObjectIdentity};
-use scandal::plan::{ColMask, FieldMask, FieldPath, NodeIo};
+use scandal::plan::{ColMask, FieldMask, FieldPath, IoCx};
 use vortex_array::dtype::DType;
 use vortex_error::VortexResult;
 
@@ -24,7 +24,7 @@ impl ParquetFile {
     pub(crate) async fn plan_file(
         &self,
         request: &ExpansionRequest,
-        io: &mut NodeIo<'_>,
+        io: &mut IoCx<'_>,
     ) -> VortexResult<ExpandedFile> {
         let object = io.bind_object(&self.object)?;
         self.plan_bound(object, request, io, None).await
@@ -35,7 +35,7 @@ impl ParquetFile {
         &self,
         object: ObjectId,
         request: &ExpansionRequest,
-        io: &mut NodeIo<'_>,
+        io: &mut IoCx<'_>,
         identity: Option<ObjectIdentity>,
     ) -> VortexResult<ExpandedFile> {
         let builder = self
@@ -144,7 +144,7 @@ impl ParquetFile {
         request: &ExpansionRequest,
         groups: &[usize],
     ) -> Option<PageRefinement> {
-        if request.requires_field_tables()
+        if request.requires_field_sources()
             || request.is_scalar_aggregate()
             || builder.membership_leaves.is_empty()
         {
@@ -165,7 +165,7 @@ impl ParquetFile {
         builder: ParquetPlanBuilder,
         object: ObjectId,
         request: &ExpansionRequest,
-        io: &mut NodeIo<'_>,
+        io: &mut IoCx<'_>,
     ) -> VortexResult<(ExpandedFile, Option<Self>)> {
         let prune = request.allows_open_pruning();
         let has_open_dyn = prune && request.has_open_dynamic_conjuncts();
@@ -197,7 +197,7 @@ impl ParquetFile {
             (self.zones_outside(&open_rgs), 0)
         };
         let prefer_zone_aggregation =
-            prune && request.hints().zone_aggregation && !request.requires_field_tables();
+            prune && request.hints().zone_aggregation && !request.requires_field_sources();
         // Page cuts remain useful to the worker even when the file's
         // physical coordinates must survive lowering unchanged.
         let builder = if prefer_zone_aggregation || (!prune && predicates.is_empty()) {

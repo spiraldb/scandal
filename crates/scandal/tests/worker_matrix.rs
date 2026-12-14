@@ -15,7 +15,7 @@ use bytes::Bytes;
 use futures::future::BoxFuture;
 use scandal::Waiter;
 use scandal::format::ExpansionRequest;
-use scandal::format::LayoutDemand;
+use scandal::format::SubtreeDemand;
 use scandal::host::{HostIoDriver, LocalFileDriver, MemoryObjectDriver};
 use scandal::io::{
     ByteRead, FetchPriority, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectSpec,
@@ -24,8 +24,8 @@ use scandal::io::{
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOptions, ScanOrder, ScanWorker, WorkerStep};
 use scandal::plan::{
-    LazyLayout, LazyNode, LeafDecodeContext, LeafNode, NodeIo, PartitionRowIndex, PartitionSource,
-    Plan, ReadBuffers, RowIdLeaf, RowSet, ZoneBounds, ZoneSource, eq, lit, root,
+    DecodeCx, IoCx, LazyLayout, LazyNode, LeafNode, PartitionRowIndex, PartitionSource, Plan,
+    ReadBuffers, RowIdLeaf, RowSet, ZoneBounds, ZoneSource, eq, lit, root,
 };
 use tokio::runtime::Builder;
 use tokio::sync::oneshot;
@@ -59,8 +59,8 @@ impl PartitionSource for MillionChildren {
         &DTYPE
     }
 
-    fn materialize(&self, idx: usize, _: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
-        let base = self.child_row_range(idx).start;
+    fn partition_plan(&self, idx: usize, _: Option<&SubtreeDemand>) -> VortexResult<Arc<Plan>> {
+        let base = self.partition_row_range(idx).start;
         assert!(base < LIMIT, "materialized poisoned tail child {idx}");
         self.opened.fetch_add(1, Ordering::Relaxed);
         if self.prune_first && idx == 0 {
@@ -80,7 +80,7 @@ impl PartitionRowIndex for MillionChildren {
         self.partition_count() as u64 * CHILD_ROWS
     }
 
-    fn child_row_range(&self, idx: usize) -> Range<u64> {
+    fn partition_row_range(&self, idx: usize) -> Range<u64> {
         let start = idx as u64 * CHILD_ROWS;
         start..start + CHILD_ROWS
     }
@@ -363,7 +363,7 @@ impl LeafNode for DataPage {
         &self,
         rows: &RowSet,
         bufs: &ReadBuffers,
-        _: &mut LeafDecodeContext<'_>,
+        _: &mut DecodeCx<'_>,
     ) -> VortexResult<ArrayRef> {
         let ids = rows
             .to_runs_vec()
@@ -400,7 +400,7 @@ impl LazyNode for File {
     fn expand<'a>(
         &'a self,
         _: &'a ExpansionRequest,
-        _: &'a mut NodeIo<'_>,
+        _: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         // Assign pages in open order, independent of how workers split the run.
         let i = self.opens.fetch_add(1, Ordering::Relaxed);
@@ -621,7 +621,7 @@ impl LazyNode for Unopened {
     fn expand<'a>(
         &'a self,
         _: &'a ExpansionRequest,
-        _: &'a mut NodeIo<'_>,
+        _: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         Box::pin(async { Ok(RowIdLeaf::new(7, 2).into_plan()) })
     }

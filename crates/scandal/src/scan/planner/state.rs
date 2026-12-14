@@ -1,4 +1,4 @@
-//! Incremental planning state. Its inputs are the query, metadata and dynamic
+//! Incremental planning state. Its inputs are the request, metadata and dynamic
 //! generations. No frontier, worker, scheduler or pending operation is needed.
 
 use rustc_hash::FxHashMap;
@@ -25,7 +25,7 @@ use super::metadata_aggregates::ResidualAggregateRows;
 type PreparedKey = (PinnedArcKey<dyn SecondaryIndex>, usize);
 type Prepared = (EvidenceCost, Arc<dyn PreparedIndex>);
 
-/// One independent cursor over a scan's query. Reuse is local to the driver
+/// One independent cursor over a scan's request. Reuse is local to the driver
 /// advancing it, so dynamic snapshot changes require no global coordination.
 pub(in crate::scan) struct Planner {
     pub(in crate::scan) request: Arc<ExpansionRequest>,

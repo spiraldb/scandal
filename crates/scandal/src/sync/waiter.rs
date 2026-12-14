@@ -296,7 +296,7 @@ impl Drop for WaitRegistration {
     }
 }
 
-/// Epoch-checked wakeup token returned with `WorkerProgress::Blocked(Waiter)`.
+/// Epoch-checked wakeup token returned with `ScanWorkerProgress::Blocked(Waiter)`.
 pub struct Waiter {
     queue: Arc<WaitQueueInner>,
     observed_epoch: u64,

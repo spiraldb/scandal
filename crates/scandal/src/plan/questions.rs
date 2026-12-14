@@ -6,8 +6,8 @@ use std::sync::Arc;
 use vortex_array::scalar::Scalar;
 
 use super::{
-    AggRequest, FieldId, LazyNode, MetadataRequest, Plan, RowSequence, ValueBound, ZoneSelection,
-    ZoneSource,
+    AggRequest, FieldId, LazyNode, MetadataRequest, PartitionSequence, Plan, ValueBound,
+    ZoneSelection, ZoneSource,
 };
 use crate::format::{FileZoneMetadata, ZoneAnswers, ZoneGrain};
 
@@ -55,7 +55,7 @@ impl Plan {
                 data,
                 zones: evidence.as_ref(),
             },
-            Self::RowSequence(RowSequence::Stored(children)) => EvidenceView::Partitions(children),
+            Self::Concat(PartitionSequence::Stored(children)) => EvidenceView::Partitions(children),
             Self::Selected { data, .. } | Self::Deleted { data, .. } => {
                 EvidenceView::Restricted(data)
             }

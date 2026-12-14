@@ -1,4 +1,4 @@
-//! Opening a footer fixes physical coordinates. Expansion binds a fresh query.
+//! Opening a footer fixes physical coordinates. Expansion binds a fresh request.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -9,10 +9,10 @@ use vortex_array::dtype::{DType, FieldNames, Nullability, StructFields};
 use vortex_error::VortexResult;
 
 use super::{CountKept, int};
-use crate::format::{Directory, ExpansionRequest, FileFormat, LayoutRequirements};
+use crate::format::{Directory, ExpansionRequest, FileFormat, ScanRequirements};
 use crate::io::{IoLimits, IoScheduler, ObjectSpec};
 use crate::operator::scan::ScanRequest;
-use crate::plan::{FieldId, LazyLayout, LazyNode, NodeIo, Plan, RowSet, col, eq, lit};
+use crate::plan::{FieldId, IoCx, LazyLayout, LazyNode, Plan, RowSet, col, eq, lit};
 use crate::split::ResolvedDeleteSource;
 
 #[derive(Debug)]
@@ -30,7 +30,7 @@ impl FileFormat for Format {
     fn open<'a>(
         &'a self,
         _: &'a ObjectSpec,
-        _: &'a mut NodeIo<'_>,
+        _: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>> {
         Box::pin(async move { Ok(self.0.clone() as Arc<dyn LazyNode>) })
     }
@@ -66,7 +66,7 @@ impl LazyNode for Footer {
     fn expand<'a>(
         &'a self,
         request: &'a ExpansionRequest,
-        _: &'a mut NodeIo<'_>,
+        _: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         let view = self.expansions.fetch_add(1, Ordering::Relaxed);
         assert_eq!(request.requirements().dynamic_zone_cols, [FieldId(1)]);
@@ -106,14 +106,14 @@ fn opened_metadata_rebinds_table_ordinals_and_preserves_physical_extent() -> Vor
             ObjectSpec::nvme("f", None),
             Arc::new(Format(footer.clone())),
         )
-        .into_layout()?;
+        .into_snapshot()?;
     let Plan::Lazy(node) = layout.root().as_ref() else {
         unreachable!("single file")
     };
     let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
     let scope = scheduler.scope();
     let mut session = scope.session();
-    let mut io = NodeIo::new(&scope, &mut session);
+    let mut io = IoCx::new(&scope, &mut session);
     let kept = Arc::new(CountKept::default());
     let crate::plan::LazyLayout::Descriptor(descriptor) = node.layout() else {
         panic!("deferred file")
@@ -127,7 +127,7 @@ fn opened_metadata_rebinds_table_ordinals_and_preserves_physical_extent() -> Vor
     assert_eq!(opened.dtype(), &table);
     let filter = eq(col("a"), lit(8_i64)).bind(&table)?;
     let request = ScanRequest::new(Some(filter), crate::plan::Emit::project_all(&table))
-        .with_requirements(LayoutRequirements {
+        .with_requirements(ScanRequirements {
             dynamic_zone_cols: vec![FieldId(0)],
             ..Default::default()
         });

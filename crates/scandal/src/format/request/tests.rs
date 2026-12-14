@@ -12,7 +12,7 @@ use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 use vortex_expr::bound::{col, lit};
 
-use super::{LayoutHints, LayoutRequirements, OpenSnapshot, ScanRequest};
+use super::{OpenSnapshot, ScanHints, ScanRequest, ScanRequirements};
 use crate::compile::ScanProgram;
 use crate::plan::{
     AggRequest, ColMask, ConjunctSatisfaction, Emit, FieldId, FieldMask, FieldPath, RowSet,
@@ -23,10 +23,10 @@ use crate::split::ResolvedDeleteSource;
 fn only_file_relative_deletes_allow_pruning_whole_zones() {
     let dtype = DType::Primitive(PType::U64, Nullability::NonNullable);
     let request = ScanRequest::new(Some(lit(false)), crate::plan::Emit::project_all(&dtype))
-        .with_hints(LayoutHints {
+        .with_hints(ScanHints {
             random_access: true,
             coarse_morsels: true,
-            ..LayoutHints::default()
+            ..ScanHints::default()
         });
     let base = request
         .for_expansion(crate::compile::EvidenceEvaluator::default_session())
@@ -56,9 +56,9 @@ fn only_file_relative_deletes_allow_pruning_whole_zones() {
     assert!(child.demand_for(&dtype).has_opaque_filters());
     assert!(!child.allows_open_pruning());
 
-    let addressed = request.with_requirements(LayoutRequirements {
+    let addressed = request.with_requirements(ScanRequirements {
         row_address: true,
-        ..LayoutRequirements::default()
+        ..ScanRequirements::default()
     });
     let addressed = addressed.for_expansion(crate::compile::EvidenceEvaluator::default_session());
     assert!(!addressed.allows_open_pruning());

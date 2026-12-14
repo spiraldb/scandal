@@ -29,14 +29,14 @@ use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::metadata::PageIndexPolicy;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use scandal::compile::ScanProgram;
-use scandal::format::{FileFormat, LayoutHints};
-use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
+use scandal::format::{FileFormat, ScanHints};
+use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
 use scandal::plan::{
     AggRequest, AggregateFnVTableExt, CompareOperator, FloatOrder, NumericalAggregateOpts,
     ScalarCompareMode, and, col, compare_with_mode, gt_eq, like, lit,
 };
 use scandal::{
-    ByteRead, CoalesceConfig, ColMask, FieldId, IoIntent, IoLimits, IoRequest, IoScheduler, NodeIo,
+    ByteRead, CoalesceConfig, ColMask, FieldId, IoCx, IoIntent, IoLimits, IoRequest, IoScheduler,
     ObjectIdentity, ObjectSpec, PhysicalReadResult, Plan, ReadHint, RowSet,
 };
 use scandal_bench::open::expand_program;
@@ -901,7 +901,7 @@ async fn run_single_scandal_parquet(
     let open_scope = scheduler.scope();
     let mut open_sess = open_scope.session();
     let (request, plan) = {
-        let mut node_io = NodeIo::new(&open_scope, &mut open_sess);
+        let mut node_io = IoCx::new(&open_scope, &mut open_sess);
         let morsel_target = if is_agg {
             None
         } else if is_local && file_len < (2 << 20) {
@@ -910,9 +910,9 @@ async fn run_single_scandal_parquet(
             Some(65_536)
         };
         let format = ParquetFormat::new(session.clone());
-        let hints = LayoutHints {
+        let hints = ScanHints {
             target_morsel_rows: morsel_target,
-            ..LayoutHints::default()
+            ..ScanHints::default()
         };
         let open_fut = async {
             let node = format.open(&obj_spec, &mut node_io).await?;
@@ -952,11 +952,11 @@ async fn run_single_scandal_parquet(
         let mut w = scan.worker();
         loop {
             match w.step()? {
-                WorkerProgress::Batch(_) | WorkerProgress::Yield => {}
-                WorkerProgress::Blocked(_) => {
+                ScanWorkerProgress::Batch(_) | ScanWorkerProgress::Yield => {}
+                ScanWorkerProgress::Blocked(_) => {
                     return Err("expected 0 leaf I/O on 0-I/O lineitem_agg!".into());
                 }
-                WorkerProgress::Done => break,
+                ScanWorkerProgress::Done => break,
             }
         }
         let scalars = w.finish_aggregates()?;
@@ -1231,13 +1231,13 @@ fn run_worker_blocking(
         cpu_ns =
             cpu_ns.saturating_add(u64::try_from(step_t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
         match step {
-            WorkerProgress::Batch(arr) => {
+            ScanWorkerProgress::Batch(arr) => {
                 let arrow = arr.execute_arrow_with_options(None, &export_opts, &mut exec_ctx)?;
                 let rb = RecordBatch::from(arrow.as_struct().clone());
                 arrow_rows = arrow_rows.saturating_add(rb.num_rows());
             }
-            WorkerProgress::Yield => {}
-            WorkerProgress::Blocked(waiter) => {
+            ScanWorkerProgress::Yield => {}
+            ScanWorkerProgress::Blocked(waiter) => {
                 let block_t0 = Instant::now();
                 #[cfg(unix)]
                 if let Some((file, flen)) = local_fd {
@@ -1262,7 +1262,7 @@ fn run_worker_blocking(
                     u64::try_from(block_t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
                 );
             }
-            WorkerProgress::Done => break,
+            ScanWorkerProgress::Done => break,
         }
     }
     Ok((w.stats().rows_emitted, cpu_ns, wait_ns, arrow_rows))
@@ -1270,7 +1270,7 @@ fn run_worker_blocking(
 
 fn count_plan_morsels(plan: &Plan) -> usize {
     match plan {
-        Plan::RowSequence(scandal::plan::RowSequence::Stored(children)) => {
+        Plan::Concat(scandal::plan::PartitionSequence::Stored(children)) => {
             children.iter().map(|c| count_plan_morsels(c)).sum()
         }
         Plan::WithFileMetadata { data, .. }
@@ -1367,7 +1367,7 @@ fn collect_announce_reads(
         Plan::Struct { row_count, fields } => {
             let rows = RowSet::from_range(0..*row_count);
             let masks = cols.to_field_masks(fields.dtype());
-            for (_, child) in fields.fields(&masks)? {
+            for (_, child) in fields.field_plans(&masks)? {
                 collect_leaf_reads(&child, &rows, out);
             }
         }
@@ -1378,7 +1378,7 @@ fn collect_announce_reads(
         | Plan::Deleted { data, .. } => {
             collect_announce_reads(data, cols, out)?;
         }
-        Plan::RowSequence(scandal::plan::RowSequence::Stored(children)) => {
+        Plan::Concat(scandal::plan::PartitionSequence::Stored(children)) => {
             for c in children {
                 collect_announce_reads(c, cols, out)?;
             }

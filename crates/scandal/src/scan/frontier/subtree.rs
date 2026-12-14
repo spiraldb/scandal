@@ -1,6 +1,6 @@
 //! Facts and resources inherited by descendants of a pending subtree.
 use super::{FilePermit, PartitionRun, RowPlacement, ZoneRecheck};
-use crate::plan::{LazyLayout, Plan, RootIndex, RowSequence};
+use crate::plan::{LazyLayout, PartitionSequence, Plan, RootIndex};
 use crate::scan::planner::metadata_aggregates::ResidualAggregateRows;
 use parking_lot::Mutex;
 use smallvec::SmallVec;
@@ -61,9 +61,9 @@ pub(crate) struct SubtreeContext {
     pub(crate) position: SourcePosition,
     /// A physical child may have its own exact extent without covering the scan.
     pub(crate) partitioned: bool,
-    /// Persisted result keys cannot encode a query restriction, even when
+    /// Persisted result keys cannot encode a request restriction, even when
     /// this child happens to be fully selected.
-    pub(crate) query_restricted: bool,
+    pub(crate) request_restricted: bool,
     pub(crate) zone_rechecks: SmallVec<[ZoneRecheck; 1]>,
     /// A ranked span keeps its owner's row origin. Credit only zone starts
     /// within this particular subtree when a dynamic proof advances.
@@ -101,7 +101,7 @@ impl SubtreeContext {
             child = data;
         }
         match child {
-            Plan::RowSequence(_)
+            Plan::Concat(_)
             | Plan::WithFileMetadata { .. }
             | Plan::Selected { .. }
             | Plan::Deleted { .. } => return,
@@ -185,12 +185,12 @@ impl PartitionRun {
         self.may_need_file_permit()
             && match self.source.children() {
                 None => false,
-                Some(RowSequence::Stored(children)) => {
+                Some(PartitionSequence::Stored(children)) => {
                     children.needs_file_permit(self.physical_index(ordinal))
                 }
                 // A sequence may reveal a file only after materialization. Reserve
                 // before advancing its cursor to bound discovery on virtual tables.
-                Some(RowSequence::OnDemand(_)) => self.may_open_files,
+                Some(PartitionSequence::OnDemand(_)) => self.may_open_files,
             }
     }
 }

@@ -16,11 +16,11 @@ use vortex_array::aggregate_fn::{AggregateFnVTableExt, NumericalAggregateOpts};
 use vortex_error::{VortexResult, vortex_err};
 
 use scandal::compile::ScanProgram;
-use scandal::format::{LayoutHints, LayoutRequirements, ZoneGrain};
+use scandal::format::{ScanHints, ScanRequirements, ZoneGrain};
 use scandal::io::{IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
 use scandal::operator::scan::ScanRequest;
 use scandal::plan::LazyNode;
-use scandal::plan::{ColMask, FieldId, MetadataRequest, NodeIo, Plan, RowSequence, bound};
+use scandal::plan::{ColMask, FieldId, IoCx, MetadataRequest, PartitionSequence, Plan, bound};
 
 use super::ParquetFile;
 use crate::ParquetSession;
@@ -103,7 +103,7 @@ impl File {
     fn open(&self, how: Open) -> VortexResult<(ParquetFile, usize)> {
         let scope = self.scheduler.scope();
         let mut session = scope.session();
-        let mut io = NodeIo::new(&scope, &mut session);
+        let mut io = IoCx::new(&scope, &mut session);
         let object = &self
             .scheduler
             .object_spec(self.object)
@@ -142,14 +142,14 @@ impl File {
             ColMask::from_indices(vec![FieldId(1)]),
         )?;
         let request = ScanRequest::from(Arc::new(program))
-            .with_hints(LayoutHints {
+            .with_hints(ScanHints {
                 expected_workers: 4,
-                ..LayoutHints::default()
+                ..ScanHints::default()
             })
             .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
         let scope = self.scheduler.scope();
         let mut session = scope.session();
-        let mut io = NodeIo::new(&scope, &mut session);
+        let mut io = IoCx::new(&scope, &mut session);
         let (file_plan, gets, bytes) = run_sans_io(
             &self.scheduler,
             &self.bytes,
@@ -163,18 +163,18 @@ impl File {
     fn plan_row_addresses(&self, file: &ParquetFile) -> VortexResult<(usize, usize)> {
         let program = ScanProgram::compile(file.dtype(), None, ColMask::all())?;
         let request = ScanRequest::from(Arc::new(program))
-            .with_requirements(LayoutRequirements {
+            .with_requirements(ScanRequirements {
                 row_address: true,
-                ..LayoutRequirements::default()
+                ..ScanRequirements::default()
             })
-            .with_hints(LayoutHints {
+            .with_hints(ScanHints {
                 random_access: true,
-                ..LayoutHints::default()
+                ..ScanHints::default()
             })
             .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
         let scope = self.scheduler.scope();
         let mut session = scope.session();
-        let mut io = NodeIo::new(&scope, &mut session);
+        let mut io = IoCx::new(&scope, &mut session);
         let (file_plan, gets, _) = run_sans_io(
             &self.scheduler,
             &self.bytes,
@@ -187,9 +187,9 @@ impl File {
 /// The units a plan scans: its concatenated or sequenced children, recursively.
 fn morsels(plan: &Arc<Plan>) -> VortexResult<usize> {
     match plan.as_ref() {
-        Plan::RowSequence(RowSequence::Stored(children)) => children.iter().map(morsels).sum(),
-        Plan::RowSequence(RowSequence::OnDemand(seq)) => (0..seq.partition_count())
-            .map(|idx| morsels(&seq.materialize(idx, None)?))
+        Plan::Concat(PartitionSequence::Stored(children)) => children.iter().map(morsels).sum(),
+        Plan::Concat(PartitionSequence::OnDemand(seq)) => (0..seq.partition_count())
+            .map(|idx| morsels(&seq.partition_plan(idx, None)?))
             .sum(),
         Plan::WithFileMetadata { data, .. }
         | Plan::Zoned { data, .. }
@@ -221,14 +221,14 @@ fn expansion_exposes_page_answers_only_for_their_file_domain() -> VortexResult<(
             let filter = lower.map(|v| bound::gt_eq(bound::col("k", dtype.clone()), bound::lit(v)));
             let query = ScanProgram::compile(dtype, filter, ColMask::all())?;
             let request = ScanRequest::from(Arc::new(query))
-                .with_requirements(LayoutRequirements {
+                .with_requirements(ScanRequirements {
                     finest_zones: vec![FieldId(0)],
-                    ..LayoutRequirements::default()
+                    ..ScanRequirements::default()
                 })
                 .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
             let scope = fixture.scheduler.scope();
             let mut session = scope.session();
-            let mut io = NodeIo::new(&scope, &mut session);
+            let mut io = IoCx::new(&scope, &mut session);
             let (plan, _, _) = run_sans_io(
                 &fixture.scheduler,
                 &fixture.bytes,

@@ -1,8 +1,8 @@
 use super::*;
-use crate::format::LayoutRequirements;
-use crate::plan::RowSequence;
+use crate::format::ScanRequirements;
+use crate::plan::PartitionSequence;
 use crate::scan::frontier::PartitionRun;
-use crate::scan::{InlineExecutor, WorkerProgress};
+use crate::scan::{InlineExecutor, ScanWorkerProgress};
 
 mod traversal;
 
@@ -39,7 +39,7 @@ impl PartitionSource for Deferred {
         self.children[0].dtype()
     }
 
-    fn materialize(&self, index: usize, _: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
+    fn partition_plan(&self, index: usize, _: Option<&SubtreeDemand>) -> VortexResult<Arc<Plan>> {
         assert!(
             self.opened.fetch_add(1, Ordering::Relaxed) < 64,
             "unbounded discovery"
@@ -99,7 +99,7 @@ fn identical_scheduling_hints_can_hide_unknown_empty_and_productive_children() -
         dtype: payload.dtype().clone(),
     });
     let children = vec![unknown, empty, payload];
-    let sequence = RowSequence::OnDemand(Arc::new(Deferred::new(children, false)));
+    let sequence = PartitionSequence::OnDemand(Arc::new(Deferred::new(children, false)));
     for reverse in [false, true] {
         let run = PartitionRun::from_sequence(40, &sequence, reverse, SeekGranularity::Row);
         for (index, expected) in [None, Some(0..0), Some(0..2)].into_iter().enumerate() {
@@ -111,7 +111,7 @@ fn identical_scheduling_hints_can_hide_unknown_empty_and_productive_children() -
         assert!(run.materialize_child(3, None)?.is_none());
     }
 
-    let plan = Arc::new(Plan::RowSequence(sequence));
+    let plan = Arc::new(Plan::Concat(sequence));
     assert!(Scan::open(plan.clone(), request(&plan), ScanOrder::RowOrdered).is_err());
     let scan = Scan::open(plan.clone(), request(&plan), ScanOrder::Unordered)?;
     assert_eq!(values(&scan)?, [7, 7, 11, 11]);
@@ -121,7 +121,7 @@ fn identical_scheduling_hints_can_hide_unknown_empty_and_productive_children() -
 #[test]
 fn reverse_directory_subtrees_do_not_require_root_row_addresses() -> VortexResult<()> {
     let children = vec![leaf(&[1]), leaf(&[2, 3])];
-    let sequence = RowSequence::OnDemand(Arc::new(Deferred::new(children.clone(), true)));
+    let sequence = PartitionSequence::OnDemand(Arc::new(Deferred::new(children.clone(), true)));
     let run = PartitionRun::from_sequence(0, &sequence, true, SeekGranularity::Row);
     for (i, expected) in children.iter().rev().enumerate() {
         let (local, plan) = run.materialize_child(i, None)?.unwrap();
@@ -141,9 +141,9 @@ fn deferred_positions_are_rejected_before_discovery() {
             ScanOrder::Reverse,
             ScanOrder::Unordered,
         ] {
-            let req = request(&input).with_requirements(LayoutRequirements {
+            let req = request(&input).with_requirements(ScanRequirements {
                 row_address: matches!(mode, ScanOrder::Unordered),
-                ..LayoutRequirements::default()
+                ..ScanRequirements::default()
             });
             let Err(error) = Scan::open(input.clone(), req, mode) else {
                 panic!("assigned a position in a deferred directory")
@@ -230,7 +230,7 @@ impl DeleteSource for UnreachableDeletes {
     fn fetch_deleted<'a>(
         &'a self,
         _: &'a RowSet,
-        _: &'a mut NodeIo<'_>,
+        _: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<RowSet>> {
         panic!("submitted a delete mask without physical positions")
     }
@@ -246,7 +246,7 @@ fn delete_preload_rejects_unplaced_positions_before_fetch() {
     let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
     let scope = scheduler.scope();
     let mut session = scope.session();
-    let mut io = NodeIo::new(&scope, &mut session);
+    let mut io = IoCx::new(&scope, &mut session);
     let Some(Err(error)) = input.preload_deletes(&mut io).now_or_never() else {
         panic!("preload should reject unplaced positions immediately")
     };
@@ -266,7 +266,7 @@ impl PartitionSource for EmptyManifest {
         &DType::Null
     }
 
-    fn materialize(&self, _: usize, _: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
+    fn partition_plan(&self, _: usize, _: Option<&SubtreeDemand>) -> VortexResult<Arc<Plan>> {
         assert!(
             self.0.fetch_add(1, Ordering::Relaxed) < 1024,
             "planner starved host"
@@ -284,14 +284,14 @@ fn synchronous_pruning_yields_and_observes_cancellation() -> VortexResult<()> {
     let mut ctx = ExecutionCtx::new(scan.session().clone());
     assert!(matches!(
         worker.drive(&mut ctx, &mut InlineExecutor)?,
-        WorkerProgress::Yield
+        ScanWorkerProgress::Yield
     ));
     let first_turn = manifest.0.load(Ordering::Relaxed);
     assert!(first_turn > 0);
     scan.cancel();
     assert!(matches!(
         worker.drive(&mut ctx, &mut InlineExecutor)?,
-        WorkerProgress::Done
+        ScanWorkerProgress::Done
     ));
     assert_eq!(manifest.0.load(Ordering::Relaxed), first_turn);
     Ok(())
@@ -316,7 +316,7 @@ impl PartitionSource for EmptySeams {
     fn dtype(&self) -> &DType {
         self.data.dtype()
     }
-    fn materialize(&self, idx: usize, _: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
+    fn partition_plan(&self, idx: usize, _: Option<&SubtreeDemand>) -> VortexResult<Arc<Plan>> {
         self.materialized.fetch_add(1, Ordering::Relaxed);
         assert_eq!(
             idx, self.live,
@@ -330,7 +330,7 @@ impl PartitionRowIndex for EmptySeams {
     fn row_count(&self) -> u64 {
         1
     }
-    fn child_row_range(&self, idx: usize) -> Range<u64> {
+    fn partition_row_range(&self, idx: usize) -> Range<u64> {
         u64::from(idx > self.live)..u64::from(idx >= self.live)
     }
 }
@@ -349,7 +349,7 @@ fn empty_seams_share_no_opening_rights_with_the_pioneer() -> VortexResult<()> {
             .with_options(ScanOptions::new().with_max_active_files_per_scan(1))
             .start();
         let mut worker = scan.worker();
-        assert!(matches!(worker.step()?, WorkerProgress::Yield));
+        assert!(matches!(worker.step()?, ScanWorkerProgress::Yield));
         assert_eq!(source.materialized.load(Ordering::Relaxed), 0);
         assert_eq!(scan.resource_snapshot().active_file_permits, 0);
         drop(worker);
@@ -372,7 +372,7 @@ impl PartitionSource for SparseSplit {
     fn dtype(&self) -> &DType {
         self.0.dtype()
     }
-    fn materialize(&self, idx: usize, _: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
+    fn partition_plan(&self, idx: usize, _: Option<&SubtreeDemand>) -> VortexResult<Arc<Plan>> {
         assert_ne!(idx, 1, "a skipped child was opened");
         Ok(Arc::clone(&self.0))
     }
@@ -381,7 +381,7 @@ impl PartitionRowIndex for SparseSplit {
     fn row_count(&self) -> u64 {
         12
     }
-    fn child_row_range(&self, idx: usize) -> Range<u64> {
+    fn partition_row_range(&self, idx: usize) -> Range<u64> {
         let start = idx as u64 * 4;
         start..start + 4
     }

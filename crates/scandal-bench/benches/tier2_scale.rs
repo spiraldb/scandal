@@ -38,15 +38,15 @@ use parquet::basic::Compression;
 use parquet::file::metadata::PageIndexPolicy;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use scandal::compile::ScanProgram;
-use scandal::format::LayoutHints;
+use scandal::format::ScanHints;
 use scandal::host::HostIoDriver;
-use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
+use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
 use scandal::plan::{
     AggRequest, AggregateFnVTableExt, CompareOperator, FloatOrder, NumericalAggregateOpts,
     ScalarCompareMode, and, col, compare_with_mode, eq, gt_eq, lit, lt,
 };
 use scandal::{
-    ByteRead, CoalesceConfig, ColMask, FieldId, IoIntent, IoLimits, IoRequest, IoScheduler, NodeIo,
+    ByteRead, CoalesceConfig, ColMask, FieldId, IoCx, IoIntent, IoLimits, IoRequest, IoScheduler,
     ObjectIdentity, ObjectSpec, PhysicalReadResult, Plan, ReadHint, RowSet,
 };
 use scandal_bench::open::expand_program;
@@ -1450,7 +1450,7 @@ async fn run_single_scandal_parquet(
     let open_scope = scheduler.scope();
     let mut open_sess = open_scope.session();
     let (request, plan) = {
-        let mut node_io = NodeIo::new(&open_scope, &mut open_sess);
+        let mut node_io = IoCx::new(&open_scope, &mut open_sess);
         let morsel_target = if is_agg {
             None
         } else if matches!(mode, QueryMode::VectorTagLt { .. }) {
@@ -1470,9 +1470,9 @@ async fn run_single_scandal_parquet(
                 session,
                 pre_program,
                 proj_mask,
-                LayoutHints {
+                ScanHints {
                     target_morsel_rows: morsel_target,
-                    ..LayoutHints::default()
+                    ..ScanHints::default()
                 },
                 &mut node_io,
             )
@@ -1504,11 +1504,11 @@ async fn run_single_scandal_parquet(
         let mut w = scan.worker();
         loop {
             match w.step()? {
-                WorkerProgress::Batch(_) | WorkerProgress::Yield => {}
-                WorkerProgress::Blocked(_) => {
+                ScanWorkerProgress::Batch(_) | ScanWorkerProgress::Yield => {}
+                ScanWorkerProgress::Blocked(_) => {
                     return Err("expected 0 leaf I/O on 0-I/O lineitem_agg!".into());
                 }
-                WorkerProgress::Done => break,
+                ScanWorkerProgress::Done => break,
             }
         }
         let scalars = w.finish_aggregates()?;
@@ -1768,13 +1768,13 @@ fn run_pq_worker_blocking(
         cpu_ns =
             cpu_ns.saturating_add(u64::try_from(step_t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
         match step {
-            WorkerProgress::Batch(arr) => {
+            ScanWorkerProgress::Batch(arr) => {
                 let arrow = arr.execute_arrow_with_options(None, &export_opts, &mut exec_ctx)?;
                 let rb = RecordBatch::from(arrow.as_struct().clone());
                 arrow_rows = arrow_rows.saturating_add(rb.num_rows());
             }
-            WorkerProgress::Yield => {}
-            WorkerProgress::Blocked(waiter) => {
+            ScanWorkerProgress::Yield => {}
+            ScanWorkerProgress::Blocked(waiter) => {
                 let block_t0 = Instant::now();
                 #[cfg(unix)]
                 if let Some((file, flen)) = local_fd {
@@ -1799,7 +1799,7 @@ fn run_pq_worker_blocking(
                     u64::try_from(block_t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
                 );
             }
-            WorkerProgress::Done => break,
+            ScanWorkerProgress::Done => break,
         }
     }
     Ok((w.stats().rows_emitted, cpu_ns, wait_ns, arrow_rows))
@@ -2057,7 +2057,7 @@ async fn run_single_scandal_vortex(
         let scope = scheduler.scope();
         let mut io_sess = scope.session();
         let mut open_fut = Box::pin(async {
-            let mut node_io = NodeIo::new(&scope, &mut io_sess);
+            let mut node_io = IoCx::new(&scope, &mut io_sess);
             let node = VortexFileNode::open(&spec, session.clone(), &mut node_io).await?;
             // Object storage favours whole zones per morsel over the default target.
             let (request, plan) = expand_program(
@@ -2065,9 +2065,9 @@ async fn run_single_scandal_vortex(
                 session,
                 pre_program,
                 proj_mask,
-                LayoutHints {
+                ScanHints {
                     coarse_morsels: is_cloud,
-                    ..LayoutHints::default()
+                    ..ScanHints::default()
                 },
                 &mut node_io,
             )
@@ -2118,11 +2118,11 @@ async fn run_single_scandal_vortex(
         let mut w = scan.worker();
         loop {
             match w.step()? {
-                WorkerProgress::Batch(_) | WorkerProgress::Yield => {}
-                WorkerProgress::Blocked(_) => {
+                ScanWorkerProgress::Batch(_) | ScanWorkerProgress::Yield => {}
+                ScanWorkerProgress::Blocked(_) => {
                     return Err("expected 0 leaf I/O on 0-I/O Vortex lineitem_agg!".into());
                 }
-                WorkerProgress::Done => break,
+                ScanWorkerProgress::Done => break,
             }
         }
         let scalars = w.finish_aggregates()?;
@@ -2338,13 +2338,13 @@ fn run_vx_worker_blocking(
         cpu_ns =
             cpu_ns.saturating_add(u64::try_from(step_t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
         match step {
-            WorkerProgress::Batch(arr) => {
+            ScanWorkerProgress::Batch(arr) => {
                 let arrow = arr.execute_arrow(Some(target_field), &mut exec_ctx)?;
                 let rb = RecordBatch::from(arrow.as_struct().clone());
                 arrow_rows += rb.num_rows();
             }
-            WorkerProgress::Yield => {}
-            WorkerProgress::Blocked(waiter) => {
+            ScanWorkerProgress::Yield => {}
+            ScanWorkerProgress::Blocked(waiter) => {
                 let block_t0 = Instant::now();
                 inline_reads.clear();
                 scan.scheduler().take_reads(2, &mut inline_reads);
@@ -2366,7 +2366,7 @@ fn run_vx_worker_blocking(
                     u64::try_from(block_t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
                 );
             }
-            WorkerProgress::Done => break,
+            ScanWorkerProgress::Done => break,
         }
     }
     Ok((cpu_ns, wait_ns, arrow_rows))
@@ -2405,13 +2405,13 @@ async fn run_vx_cloud_scan(
                         u64::try_from(step_t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
                     );
                     match step {
-                        WorkerProgress::Batch(arr) => {
+                        ScanWorkerProgress::Batch(arr) => {
                             let arrow = arr.execute_arrow(Some(field_w.as_ref()), &mut exec_ctx)?;
                             let rb = RecordBatch::from(arrow.as_struct().clone());
                             arrow_rows += rb.num_rows();
                         }
-                        WorkerProgress::Yield => {}
-                        WorkerProgress::Blocked(waiter) => {
+                        ScanWorkerProgress::Yield => {}
+                        ScanWorkerProgress::Blocked(waiter) => {
                             let block_t0 = Instant::now();
                             if let Some(_registration) = waiter.register_scoped(waker.clone()) {
                                 std::thread::park();
@@ -2420,7 +2420,7 @@ async fn run_vx_cloud_scan(
                                 u64::try_from(block_t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
                             );
                         }
-                        WorkerProgress::Done => break,
+                        ScanWorkerProgress::Done => break,
                     }
                 }
                 Ok((cpu_ns, wait_ns, arrow_rows))
@@ -2551,7 +2551,7 @@ where
 
 fn count_plan_morsels(plan: &Plan) -> usize {
     match plan {
-        Plan::RowSequence(scandal::plan::RowSequence::Stored(children)) => {
+        Plan::Concat(scandal::plan::PartitionSequence::Stored(children)) => {
             children.iter().map(|c| count_plan_morsels(c)).sum()
         }
         Plan::WithFileMetadata { data, .. }
@@ -2587,7 +2587,7 @@ fn collect_announce_reads(
         Plan::Struct { row_count, fields } => {
             let rows = RowSet::from_range(0..*row_count);
             let masks = cols.to_field_masks(fields.dtype());
-            for (_, child) in fields.fields(&masks)? {
+            for (_, child) in fields.field_plans(&masks)? {
                 collect_leaf_reads(&child, &rows, out);
             }
         }
@@ -2598,7 +2598,7 @@ fn collect_announce_reads(
         | Plan::Deleted { data, .. } => {
             collect_announce_reads(data, cols, out)?;
         }
-        Plan::RowSequence(scandal::plan::RowSequence::Stored(children)) => {
+        Plan::Concat(scandal::plan::PartitionSequence::Stored(children)) => {
             for c in children {
                 collect_announce_reads(c, cols, out)?;
             }

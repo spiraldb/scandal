@@ -17,10 +17,10 @@ use crate::compile::ZoneStats;
 use crate::io::IoRequest;
 use crate::operator::scan::ScanRequest;
 use crate::plan::{
-    Emit, FieldMask, FieldMaskOps, FieldTable, LeafDecodeContext, LeafNode, NodeIo, Plan,
-    ReadBuffers, RowSet, ShareId, ZoneBounds, ZoneSelection, ZoneSource,
+    DecodeCx, Emit, FieldMask, FieldMaskOps, FieldSource, IoCx, LeafNode, Plan, ReadBuffers,
+    RowSet, ShareId, ZoneBounds, ZoneSelection, ZoneSource,
 };
-use crate::scan::{Scan, ScanOrder, WorkerProgress};
+use crate::scan::{Scan, ScanOrder, ScanWorkerProgress};
 
 use super::*;
 
@@ -56,7 +56,7 @@ impl LeafNode for PanicLeaf {
         &self,
         _rows: &RowSet,
         _bufs: &ReadBuffers,
-        _cx: &mut LeafDecodeContext<'_>,
+        _cx: &mut DecodeCx<'_>,
     ) -> VortexResult<ArrayRef> {
         panic!("PanicLeaf::decode must never be called on 0-I/O fast path");
     }
@@ -82,7 +82,7 @@ impl LeafNode for InMemLeaf {
         &self,
         rows: &RowSet,
         _bufs: &ReadBuffers,
-        _cx: &mut LeafDecodeContext<'_>,
+        _cx: &mut DecodeCx<'_>,
     ) -> VortexResult<ArrayRef> {
         if rows.len() == self.row_count() {
             return Ok(self.arr.clone());
@@ -113,7 +113,7 @@ impl ZoneSource for ColZoneEvidence {
         _input: &BoundExpression,
         agg: &AggregateFnRef,
         stat_dtype: &DType,
-        _io: &mut NodeIo<'_>,
+        _io: &mut IoCx<'_>,
     ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
         let opts: Vec<Option<ZoneStats>> = self.zones.iter().cloned().map(Some).collect();
         let res = ZoneStats::bind_stat_array(&opts, &self.bounds, &self.col_dtype, agg, stat_dtype);
@@ -124,7 +124,7 @@ impl ZoneSource for ColZoneEvidence {
         &self,
         req: &AggRequest,
         live_zones: &ZoneSelection,
-        _io: &mut NodeIo<'_>,
+        _io: &mut IoCx<'_>,
     ) -> BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
         let mut out = Vec::with_capacity(live_zones.selected_count());
         for z in live_zones.ordinals() {
@@ -146,12 +146,12 @@ struct TwoColStruct {
     c1: Arc<Plan>,
 }
 
-impl FieldTable for TwoColStruct {
+impl FieldSource for TwoColStruct {
     fn dtype(&self) -> &DType {
         &self.dtype
     }
 
-    fn fields(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
+    fn field_plans(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
         let mut out = Vec::new();
         for idx in FieldMaskOps::resolve_struct_indices(&self.dtype, masks) {
             match idx {
@@ -310,12 +310,12 @@ fn constant_zone_group_by_folds_with_zero_leaf_io() -> VortexResult<()> {
     let mut batches = Vec::new();
     loop {
         match worker.step()? {
-            WorkerProgress::Batch(b) => batches.push(b),
-            WorkerProgress::Yield => {}
-            WorkerProgress::Blocked(_) => {
+            ScanWorkerProgress::Batch(b) => batches.push(b),
+            ScanWorkerProgress::Yield => {}
+            ScanWorkerProgress::Blocked(_) => {
                 panic!("unexpected I/O block on resident zone aggregation")
             }
-            WorkerProgress::Done => break,
+            ScanWorkerProgress::Done => break,
         }
     }
     assert_eq!(batches.len(), 1);
@@ -385,10 +385,12 @@ fn dict_all_values_referenced_distinct_skips_codes_io() -> VortexResult<()> {
     let mut batches = Vec::new();
     loop {
         match worker.step()? {
-            WorkerProgress::Batch(b) => batches.push(b),
-            WorkerProgress::Yield => {}
-            WorkerProgress::Blocked(_) => panic!("unexpected I/O block on 0-codes Dict DISTINCT"),
-            WorkerProgress::Done => break,
+            ScanWorkerProgress::Batch(b) => batches.push(b),
+            ScanWorkerProgress::Yield => {}
+            ScanWorkerProgress::Blocked(_) => {
+                panic!("unexpected I/O block on 0-codes Dict DISTINCT")
+            }
+            ScanWorkerProgress::Done => break,
         }
     }
     assert_eq!(batches.len(), 1);
@@ -419,12 +421,12 @@ struct NullableTwoColStruct {
     val: Arc<Plan>,
 }
 
-impl FieldTable for NullableTwoColStruct {
+impl FieldSource for NullableTwoColStruct {
     fn dtype(&self) -> &DType {
         &self.dtype
     }
 
-    fn fields(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
+    fn field_plans(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
         let mut out = Vec::new();
         for idx in FieldMaskOps::resolve_struct_indices(&self.dtype, masks) {
             match idx {
@@ -582,10 +584,10 @@ fn nullable_struct_declines_unmasked_child_zone_stats() -> VortexResult<()> {
     let mut batches = Vec::new();
     loop {
         match worker.step()? {
-            WorkerProgress::Batch(b) => batches.push(b),
-            WorkerProgress::Yield => {}
-            WorkerProgress::Blocked(_) => panic!("unexpected I/O block"),
-            WorkerProgress::Done => break,
+            ScanWorkerProgress::Batch(b) => batches.push(b),
+            ScanWorkerProgress::Yield => {}
+            ScanWorkerProgress::Blocked(_) => panic!("unexpected I/O block"),
+            ScanWorkerProgress::Done => break,
         }
     }
     assert_eq!(batches.len(), 1);

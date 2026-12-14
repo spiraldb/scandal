@@ -11,7 +11,7 @@ use scandal::io::{ByteRead, ReadTarget};
 use scandal::io::{IoLimits, IoScheduler, ObjectSpec};
 use scandal::operator::probe::ProbeCache;
 use scandal::plan::ColMask;
-use scandal::plan::NodeIo;
+use scandal::plan::IoCx;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Waker};
@@ -52,7 +52,7 @@ fn source(bytes: Bytes, known: bool, pool: Option<SegmentBudget>) -> Fixture {
 fn open(f: &Fixture, options: DuckDbOpenOptions) -> VortexResult<DuckDbDatabase> {
     let scope = f.scheduler.scope();
     let mut session = scope.session();
-    let mut io = NodeIo::new(&scope, &mut session);
+    let mut io = IoCx::new(&scope, &mut session);
     f.block_on(DuckDbDatabase::open_with_options(
         f.object, options, &mut io,
     ))
@@ -190,7 +190,7 @@ fn balance(pool: &SegmentBudget, ledger: &Ledger, expected: usize) {
 fn cached(f: &Fixture, cache: &ProbeCache) -> VortexResult<DuckDbDatabase> {
     let scope = f.scheduler.scope();
     let mut session = scope.session();
-    let mut io = NodeIo::new(&scope, &mut session);
+    let mut io = IoCx::new(&scope, &mut session);
     f.block_on(DuckDbDatabase::open_cached(
         f.object,
         cache,
@@ -287,7 +287,7 @@ fn cancellation_withdraws_the_block_but_only_acknowledgement_can_refund_it() -> 
         let f = source(bytes.clone(), true, Some(pool.clone()));
         let scope = f.scheduler.scope();
         let mut session = scope.session();
-        let mut io = NodeIo::new(&scope, &mut session);
+        let mut io = IoCx::new(&scope, &mut session);
         let mut open = Box::pin(DuckDbDatabase::open(f.object, &mut io));
         let mut cx = Context::from_waker(Waker::noop());
         assert!(open.as_mut().poll(&mut cx).is_pending());
@@ -321,8 +321,8 @@ fn concurrent_expansions_share_descriptors_without_funding_a_reusable_root() -> 
     let b = f.scheduler.scope();
     let mut sa = a.session();
     let mut sb = b.session();
-    let mut io_a = NodeIo::new(&a, &mut sa);
-    let mut io_b = NodeIo::new(&b, &mut sb);
+    let mut io_a = IoCx::new(&a, &mut sa);
+    let mut io_b = IoCx::new(&b, &mut sb);
     let one = table.resolve_columns(&base, Some(f.object), 0, vec![0, 1], &mut io_a);
     let two = table.resolve_columns(&base, Some(f.object), 0, vec![1, 2], &mut io_b);
     f.block_on(futures::future::try_join(one, two))?;
@@ -371,7 +371,7 @@ fn cached_data_cannot_bypass_the_catalog_checksum() -> VortexResult<()> {
     let cache = ProbeCache::for_block_size(&f.scheduler, 0, 2 * BLOCK, BLOCK);
     let scope = f.scheduler.scope();
     let mut session = scope.session();
-    let mut io = NodeIo::new(&scope, &mut session);
+    let mut io = IoCx::new(&scope, &mut session);
     let target = ReadTarget::new(f.object, ByteRead::range(offset, 262_144));
     // A dictionary consumer checked only the physical extent.
     f.block_on(

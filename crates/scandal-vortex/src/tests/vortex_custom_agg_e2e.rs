@@ -26,10 +26,10 @@ use scandal::compile::ScanProgram;
 use scandal::host::{HostIoDriver, MemoryObjectDriver};
 use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, PhysicalRead};
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
+use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
 use scandal::plan::{
     AggRequest, AggregateArgs, AggregateEmptyOptions, AggregateFnId, AggregateFnRef,
-    AggregateFnVTable, AggregateFnVTableExt, FieldId, NodeIo, NumericalAggregateOpts, bound,
+    AggregateFnVTable, AggregateFnVTableExt, FieldId, IoCx, NumericalAggregateOpts, bound,
 };
 use vortex_array::aggregate_fn::fns::{
     count::Count, max::Max, min::Min, null_count::NullCount, sum_v2::SumV2,
@@ -311,7 +311,7 @@ fn vortex_zoned_layout_folds_custom_aggregate_fn_vtable_in_zero_data_io() -> Vor
     let (_, plan) = {
         let scope = scheduler.scope();
         let mut io_sess = scope.session();
-        let mut node_io = NodeIo::new(&scope, &mut io_sess);
+        let mut node_io = IoCx::new(&scope, &mut io_sess);
         let builder = VortexPlanBuilder::new(session.clone(), obj)
             .with_target_morsel_rows(Some(ZONE_ROWS as u64));
         let mut fut = std::pin::pin!(builder.open_pruned_sans_io(
@@ -348,8 +348,10 @@ fn vortex_zoned_layout_folds_custom_aggregate_fn_vtable_in_zero_data_io() -> Vor
     let mut worker = scan.worker();
     loop {
         match worker.step()? {
-            WorkerProgress::Done => break,
-            WorkerProgress::Batch(_) | WorkerProgress::Yield | WorkerProgress::Blocked(_) => {}
+            ScanWorkerProgress::Done => break,
+            ScanWorkerProgress::Batch(_)
+            | ScanWorkerProgress::Yield
+            | ScanWorkerProgress::Blocked(_) => {}
         }
         let mut prs: Vec<PhysicalRead> = Vec::new();
         scheduler.take_reads(32, &mut prs);

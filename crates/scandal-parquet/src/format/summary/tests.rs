@@ -12,10 +12,10 @@ use parquet::schema::types::ColumnPath;
 use scandal::format::{Directory, ZoneGrain};
 use scandal::io::{IoLimits, IoScheduler, ObjectId};
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{ScanOrder, WorkerProgress};
+use scandal::operator::scan::{ScanOrder, ScanWorkerProgress};
 use scandal::plan::{
     AggRequest, AggregateEmptyOptions, AggregateFnRef, AggregateFnVTableExt, FieldId, LazyNode,
-    MetadataRequest, NumericalAggregateOpts, Plan, RowSequence, ValueBound,
+    MetadataRequest, NumericalAggregateOpts, PartitionSequence, Plan, ValueBound,
 };
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::min::Min;
@@ -230,7 +230,7 @@ fn reordered_footer_folds_without_reads_but_widening_requires_data() -> VortexRe
         );
     }
 
-    let layout = directory.opened(physical).into_layout()?;
+    let layout = directory.opened(physical).into_snapshot()?;
     let request = ScanRequest::new(None, scandal::plan::Emit::Aggregate(vec![a]));
     let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
     let scan = layout
@@ -242,7 +242,7 @@ fn reordered_footer_folds_without_reads_but_widening_requires_data() -> VortexRe
         let progress = worker.step()?;
         scheduler.take_reads(32, &mut reads);
         assert!(reads.is_empty(), "footer aggregate issued a read");
-        if matches!(progress, WorkerProgress::Done) {
+        if matches!(progress, ScanWorkerProgress::Done) {
             assert_eq!(worker.finish_aggregates()?, [nullable(9_i64)]);
             return Ok(());
         }
@@ -297,7 +297,7 @@ fn sparse_group_summaries_follow_requested_ordinals() -> VortexResult<()> {
     let plan = ParquetPlanBuilder::new(file.session.clone(), ObjectId(0))
         .with_surviving_row_groups(vec![0, 2])
         .build_with_schema_map(Arc::clone(&file.metadata), file.schema_map.clone())?;
-    let Plan::RowSequence(RowSequence::OnDemand(groups)) = plan.as_ref() else {
+    let Plan::Concat(PartitionSequence::OnDemand(groups)) = plan.as_ref() else {
         vortex_bail!("expected lazy row groups");
     };
     let request = MetadataRequest::top_field(file.dtype(), FieldId(1), max())?;

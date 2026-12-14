@@ -4,11 +4,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use futures::future::BoxFuture;
-use scandal::format::LayoutDemand;
+use scandal::format::SubtreeDemand;
 use scandal::format::{Directory, FileFormat};
 use scandal::io::{ByteRead, IoLimits, IoScheduler, ObjectSpec, PhysicalReadResult, ReadTarget};
 use scandal::operator::scan::WorkerStep;
-use scandal::plan::{LazyNode, NodeIo, PartitionSource, Plan};
+use scandal::plan::{IoCx, LazyNode, PartitionSource, Plan};
 use vortex_array::ExecutionCtx;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::buffer::BufferHandle;
@@ -36,7 +36,7 @@ impl FileFormat for BrokenFooter {
     fn open<'a>(
         &'a self,
         _: &'a ObjectSpec,
-        _: &'a mut NodeIo<'_>,
+        _: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>> {
         Box::pin(async move {
             self.0.fetch_add(1, Ordering::Relaxed);
@@ -57,7 +57,11 @@ impl PartitionSource for QueryBound {
         &ID
     }
 
-    fn materialize(&self, idx: usize, demand: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
+    fn partition_plan(
+        &self,
+        idx: usize,
+        demand: Option<&SubtreeDemand>,
+    ) -> VortexResult<Arc<Plan>> {
         assert_eq!(idx, 0, "materialized a demand-bound child ahead of LIMIT");
         assert_eq!(demand.expect("dynamic snapshot").row_predicates().len(), 1);
         Ok(Arc::new(Plan::Lazy(Arc::<File>::clone(&self.0))))

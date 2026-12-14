@@ -5,7 +5,7 @@ use bytes::Bytes;
 use scandal::budget::PinnedKind;
 use scandal::io::{ByteRead, FetchPriority, ObjectId, ReadTarget};
 use scandal::operator::probe::ProbeCache;
-use scandal::plan::NodeIo;
+use scandal::plan::IoCx;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
 use crate::catalog::DuckDbCatalog;
@@ -103,7 +103,7 @@ impl Discovery {
         mut self,
         object: ObjectId,
         options: DuckDbOpenOptions,
-        io: &mut NodeIo<'_>,
+        io: &mut IoCx<'_>,
         source: Source<'_>,
     ) -> VortexResult<DuckDbDatabase> {
         loop {
@@ -175,7 +175,7 @@ impl DuckDbDatabase {
         object: ObjectId,
         cache: &ProbeCache,
         options: DuckDbOpenOptions,
-        io: &mut NodeIo<'_>,
+        io: &mut IoCx<'_>,
     ) -> VortexResult<Self> {
         let target = header_target(object);
         let mut headers = cache
@@ -200,7 +200,7 @@ fn header_target(object: ObjectId) -> ReadTarget {
 }
 
 impl DuckDbDatabase {
-    fn bind_registry(mut self, io: &NodeIo<'_>) -> Self {
+    fn bind_registry(mut self, io: &IoCx<'_>) -> Self {
         self.registry = Some(Arc::downgrade(io.scheduler()));
         self
     }
@@ -211,7 +211,7 @@ impl DuckDbDatabase {
     pub fn open_with_options<'a>(
         object: ObjectId,
         options: DuckDbOpenOptions,
-        io: &'a mut NodeIo<'_>,
+        io: &'a mut IoCx<'_>,
     ) -> impl Future<Output = VortexResult<Self>> + Send + 'a {
         let known = if metered(io) {
             None

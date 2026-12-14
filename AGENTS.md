@@ -1,7 +1,7 @@
 # AGENTS.md — `vortex-scandal` Engineering Standards
 
 1. **Concrete `enum Plan` + Clean Rust Traits**:
-   - Use concrete `enum Plan` with normal Rust traits (`LeafNode`, `LazyNode`, `PartitionSource`, `ZoneSource`, `SecondaryIndex`, `FieldTable`, `NestedNode`, `DeleteSource`, in `crates/scandal/src/plan/traits.rs`) where polymorphism is needed.
+   - Use concrete `enum Plan` with normal Rust traits (`LeafNode`, `LazyNode`, `PartitionSource`, `ZoneSource`, `SecondaryIndex`, `FieldSource`, `NestedNode`, `DeleteSource`, in `crates/scandal/src/plan/traits.rs`) where polymorphism is needed.
    - **Zero manual VTables** — use standard Rust traits cleanly.
 2. **Idiomatic, Discoverable Rust**:
    - Aim for canonical, high-quality, idiomatic Rust on par with `parquet-rs` and DataFusion.

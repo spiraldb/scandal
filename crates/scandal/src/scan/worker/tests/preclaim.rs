@@ -21,7 +21,7 @@ impl PartitionRowIndex for UpdatingPartitions {
         KEYS.len() as u64 * 4
     }
 
-    fn child_row_range(&self, idx: usize) -> Range<u64> {
+    fn partition_row_range(&self, idx: usize) -> Range<u64> {
         self.children[idx].0.clone()
     }
 }
@@ -39,7 +39,7 @@ impl PartitionSource for UpdatingPartitions {
         Some(self)
     }
 
-    fn materialize(&self, idx: usize, _: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
+    fn partition_plan(&self, idx: usize, _: Option<&SubtreeDemand>) -> VortexResult<Arc<Plan>> {
         self.opened.lock().push(idx);
         if idx == self.update_at {
             // Deterministic even if admission runs ahead of the first batch.
@@ -53,7 +53,7 @@ impl PartitionSource for UpdatingPartitions {
         );
         Ok(Arc::new(Plan::Struct {
             row_count,
-            fields: Arc::new(VecFieldTable {
+            fields: Arc::new(VecFieldSource {
                 dtype: self.dtype.clone(),
                 cols: vec![leaf],
             }),
@@ -110,7 +110,7 @@ impl ZoneSource for CountedZones {
         input: &'a BoundExpression,
         agg: &'a AggregateFnRef,
         dtype: &'a DType,
-        io: &'a mut NodeIo<'_>,
+        io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Option<ArrayRef>>> {
         self.stats.bind_zone_stat(input, agg, dtype, io)
     }

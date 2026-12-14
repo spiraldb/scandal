@@ -7,7 +7,7 @@ use vortex_array::dtype::DType;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use vortex_mask::Mask;
 
-use super::{LazyLayout, Plan, RowDomain, RowSequence};
+use super::{LazyLayout, PartitionSequence, Plan, RowDomain};
 
 /// An immutable list of physical children. The extent and boundaries are derived together,
 /// so a caller cannot accidentally report an empty parent for a nonempty child.
@@ -38,7 +38,7 @@ impl Plan {
             | Self::Deleted { data, .. }
             | Self::Zoned { data, .. }
             | Self::Indexed { data, .. } => data.may_require_nested_stage(),
-            Self::RowSequence(seq) => seq.may_require_nested_stage(),
+            Self::Concat(seq) => seq.may_require_nested_stage(),
             Self::Dict { codes, values, .. } => {
                 codes.may_require_nested_stage() || values.may_require_nested_stage()
             }
@@ -68,7 +68,7 @@ impl Plan {
 
     fn may_open_files(&self) -> bool {
         match self {
-            Self::RowSequence(seq) => seq.may_open_files(),
+            Self::Concat(seq) => seq.may_open_files(),
             Self::WithFileMetadata { data, .. }
             | Self::Selected { data, .. }
             | Self::Deleted { data, .. }
@@ -121,7 +121,7 @@ impl Plan {
             },
             physical_row_ends: physical_row_ends.into_boxed_slice(),
         }));
-        Ok(Arc::new(Self::RowSequence(RowSequence::Stored(list))))
+        Ok(Arc::new(Self::Concat(PartitionSequence::Stored(list))))
     }
 
     /// Reassemble partitions with an established schema and extent. Use
@@ -137,7 +137,7 @@ impl Plan {
     }
 }
 
-impl RowSequence {
+impl PartitionSequence {
     pub(crate) fn may_require_nested_stage(&self) -> bool {
         match self {
             Self::Stored(children) => children.0.may_require_nested_stage,

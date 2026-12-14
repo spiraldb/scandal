@@ -10,7 +10,7 @@ use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{
     EvidenceAction, EvidenceEvent, EvidenceSkip, Scan, ScanOrder, WorkerStep,
 };
-use scandal::plan::{FieldId, FieldMask, FieldMaskOps, FieldTable, Plan, and, col, gt, lit};
+use scandal::plan::{FieldId, FieldMask, FieldMaskOps, FieldSource, Plan, and, col, gt, lit};
 use vortex_array::ExecutionCtx;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::buffer::BufferHandle;
@@ -26,19 +26,19 @@ struct Keys {
     children: Vec<Arc<Plan>>,
 }
 
-impl FieldTable for Keys {
+impl FieldSource for Keys {
     fn dtype(&self) -> &DType {
         &self.dtype
     }
 
-    fn fields(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
+    fn field_plans(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
         Ok(FieldMaskOps::resolve_struct_indices(&self.dtype, masks)
             .into_iter()
             .map(|idx| (idx, Arc::clone(&self.children[idx])))
             .collect())
     }
 
-    fn resident_field(&self, id: FieldId) -> Option<Arc<Plan>> {
+    fn resident_field_plan(&self, id: FieldId) -> Option<Arc<Plan>> {
         self.children.get(id.0).cloned()
     }
 }

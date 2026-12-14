@@ -10,7 +10,7 @@
 
 use std::ops::Range;
 
-use scandal::format::{LayoutHints, LayoutRequirements};
+use scandal::format::{ScanHints, ScanRequirements};
 use scandal::kernel::RowSet;
 use scandal::operator::scan::ScanRequest;
 use scandal::plan::Emit;
@@ -28,18 +28,18 @@ impl GlobalState {
             .base_request
             .as_ref()
             .vortex_expect("a V3 scan compiles its request at init");
-        let requirements = LayoutRequirements {
+        let requirements = ScanRequirements {
             dynamic_zone_cols: base.dynamic_filter_columns(),
             // `file_row_number` counts rows by their place in the plan, so the plan must cover the
             // whole file: no zone may be pruned before the scan.
             row_address: self.file_row_number_column_pos.is_some(),
-            ..LayoutRequirements::default()
+            ..ScanRequirements::default()
         };
-        let hints = LayoutHints {
+        let hints = ScanHints {
             expected_workers: expected_workers.max(1),
             coarse_morsels: remote,
             zone_aggregation: matches!(base.emit(), Emit::Aggregate(_)),
-            ..LayoutHints::default()
+            ..ScanHints::default()
         };
         base.clone()
             .with_requirements(requirements)

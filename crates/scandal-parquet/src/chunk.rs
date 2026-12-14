@@ -1,4 +1,4 @@
-//! Sans-IO Parquet column-chunk `LeafNode`, 100%-dict `Plan::Dict` lowering (`R18`), and $O(K)$ `FieldTable`.
+//! Sans-IO Parquet column-chunk `LeafNode`, 100%-dict `Plan::Dict` lowering (`R18`), and $O(K)$ `FieldSource`.
 //!
 //! - **Zero-Arrow flat & dictionary decoding (`#152`)**: `ParquetColumnChunk`, `ParquetDictValuesLeaf`,
 //!   and `ParquetDictCodesLeaf` decode Parquet v1/v2 pages **directly** into Vortex buffers and arrays
@@ -35,8 +35,8 @@ use scandal::cache::PlanCacheIdentity;
 use scandal::io::{FetchPriority, IoIntent, IoRequest, ObjectId, ObjectIdentity, ReadBatchBuilder};
 use scandal::kernel::{CompressedProbe, NullsOrder, SortOrder, SortedNullSpan, ZoneGallop};
 use scandal::plan::{
-    ColMask, FieldId, FieldTable, KeySlice, LeafDecodeContext, LeafNode, Plan, ReadBuffers,
-    ReadPreview, RowSet, SeekGranularity, ShareId,
+    ColMask, DecodeCx, FieldId, FieldSource, KeySlice, LeafNode, Plan, ReadBuffers, ReadPreview,
+    RowSet, SeekGranularity, ShareId,
 };
 
 use super::metadata::{ParquetRangeSlicer, ParquetSchemaMap, arrow_field_to_vortex_dtype, pq_err};
@@ -290,7 +290,7 @@ impl LeafNode for ParquetColumnChunk {
         &self,
         rows: &RowSet,
         bufs: &ReadBuffers,
-        _cx: &mut LeafDecodeContext<'_>,
+        _cx: &mut DecodeCx<'_>,
     ) -> VortexResult<ArrayRef> {
         let needed = self.planned_ranges(rows)?;
         let slices = slice_range_pairs_from_read_buffers(self.object_id, &needed, bufs)?;
@@ -728,7 +728,7 @@ impl LeafNode for ParquetDictValuesLeaf {
         &self,
         _rows: &RowSet,
         bufs: &ReadBuffers,
-        cx: &mut LeafDecodeContext<'_>,
+        cx: &mut DecodeCx<'_>,
     ) -> VortexResult<ArrayRef> {
         if let Some(cached) = self.cached_values.get() {
             let _ = cx
@@ -872,7 +872,7 @@ impl LeafNode for ParquetDictCodesLeaf {
         &self,
         rows: &RowSet,
         bufs: &ReadBuffers,
-        _cx: &mut LeafDecodeContext<'_>,
+        _cx: &mut DecodeCx<'_>,
     ) -> VortexResult<ArrayRef> {
         let needed = self.planned_ranges(rows)?;
         let slices = slice_range_pairs_from_read_buffers(self.object_id, &needed, bufs)?;
@@ -1020,10 +1020,10 @@ pub struct ParquetRowGroupShared {
     pub shared_dicts: Arc<SharedRowGroupDictCache>,
 }
 
-/// Lazy $O(K)$ `FieldTable` over a Parquet RowGroup (or page-aligned window `[start..end)`).
+/// Lazy $O(K)$ `FieldSource` over a Parquet RowGroup (or page-aligned window `[start..end)`).
 ///
 /// Unprojected columns are **never** allocated or lowered (`S2` 10,000-column guarantee!).
-pub struct ParquetRowGroupFieldTable {
+pub struct ParquetRowGroupFieldSource {
     shared: Arc<ParquetRowGroupShared>,
     window_range: Range<u64>,
     sorted_key_col: Option<FieldId>,
@@ -1033,9 +1033,9 @@ pub struct ParquetRowGroupFieldTable {
     cached_fields: RwLock<FxHashMap<usize, Arc<Plan>>>,
 }
 
-impl std::fmt::Debug for ParquetRowGroupFieldTable {
+impl std::fmt::Debug for ParquetRowGroupFieldSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ParquetRowGroupFieldTable")
+        f.debug_struct("ParquetRowGroupFieldSource")
             .field("row_group_idx", &self.shared.row_group_idx)
             .field("window_range", &self.window_range)
             .field("num_roots", &self.shared.schema_map.num_roots())
@@ -1043,8 +1043,8 @@ impl std::fmt::Debug for ParquetRowGroupFieldTable {
     }
 }
 
-impl ParquetRowGroupFieldTable {
-    /// Creates a new lazy $O(K)$ `ParquetRowGroupFieldTable` from shared RowGroup state.
+impl ParquetRowGroupFieldSource {
+    /// Creates a new lazy $O(K)$ `ParquetRowGroupFieldSource` from shared RowGroup state.
     #[must_use]
     pub fn from_shared(shared: Arc<ParquetRowGroupShared>, window_range: Range<u64>) -> Self {
         Self {
@@ -1370,7 +1370,7 @@ impl ParquetRowGroupFieldTable {
     }
 }
 
-impl FieldTable for ParquetRowGroupFieldTable {
+impl FieldSource for ParquetRowGroupFieldSource {
     fn preview_reads(&self, field: FieldId, row_count: u64, rows: &RowSet) -> Option<ReadPreview> {
         let shared = &self.shared;
         let leaves = shared.schema_map.leaf_range(field)?;
@@ -1424,7 +1424,7 @@ impl FieldTable for ParquetRowGroupFieldTable {
         })
     }
 
-    fn resident_field(&self, field: scandal::plan::FieldId) -> Option<Arc<Plan>> {
+    fn resident_field_plan(&self, field: scandal::plan::FieldId) -> Option<Arc<Plan>> {
         self.cached_fields.try_read()?.get(&field.0).cloned()
     }
 
@@ -1432,7 +1432,10 @@ impl FieldTable for ParquetRowGroupFieldTable {
         self.shared.schema_map.vortex_dtype()
     }
 
-    fn fields(&self, masks: &[scandal::plan::FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
+    fn field_plans(
+        &self,
+        masks: &[scandal::plan::FieldMask],
+    ) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
         let is_all = masks.iter().any(scandal::plan::FieldMask::matches_all);
         if is_all {
             let n = self.shared.schema_map.num_roots();

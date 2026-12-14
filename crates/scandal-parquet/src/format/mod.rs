@@ -19,7 +19,7 @@ use scandal::compile::{CompiledConjunct, DictPushdownEligibility};
 use scandal::format::{ExpansionRequest, FileFormat, ZoneAnswerCache, ZoneAnswers, ZoneGrain};
 use scandal::io::ObjectSpec;
 use scandal::plan::{
-    AggRequest, ColMask, FieldId, LazyLayout, LazyNode, MetadataRequest, NodeIo, Plan, ValueBound,
+    AggRequest, ColMask, FieldId, IoCx, LazyLayout, LazyNode, MetadataRequest, Plan, ValueBound,
 };
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
@@ -70,7 +70,7 @@ impl FileFormat for ParquetFormat {
     fn open<'a>(
         &'a self,
         object: &'a ObjectSpec,
-        io: &'a mut NodeIo<'_>,
+        io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>> {
         async move {
             let session = self.session.clone();
@@ -230,7 +230,7 @@ impl LazyNode for ParquetFile {
     fn expand<'a>(
         &'a self,
         request: &'a ExpansionRequest,
-        io: &'a mut NodeIo<'_>,
+        io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         async move { Ok(self.plan_file(request, io).await?.into_plan(request)) }.boxed()
     }

@@ -1,5 +1,5 @@
 //! Resident physical facts. A source owns the snapshot and its coordinate system.
-//! Only the source can supply facts to a proof or fold. No query mask is cached.
+//! Only the source can supply facts to a proof or fold. No request mask is cached.
 
 use std::sync::Arc;
 

@@ -10,13 +10,13 @@ use vortex_array::dtype::{DType, FieldNames, FieldPath, Nullability, PType, Stru
 use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 
-use crate::format::LayoutDemand;
+use crate::format::SubtreeDemand;
 use crate::io::{IoLimits, IoScheduler};
 use crate::kernel::{CompositeKeySpec, DuplicateKeyPolicy, SortKeyColumn, SortOrder, ZoneKeySpan};
 use crate::plan::combinators::ConstantLeaf;
 use crate::plan::test_rows::TestRow;
 use crate::plan::{
-    ColMask, DeleteSource, FieldId, NodeIo, PartitionRowIndex, PartitionSource, Plan, RowSet,
+    ColMask, DeleteSource, FieldId, IoCx, PartitionRowIndex, PartitionSource, Plan, RowSet,
 };
 use crate::scan::worker::WORKER_SESSION;
 use crate::split::ResolvedDeleteSource;
@@ -72,7 +72,7 @@ impl DeleteSource for DeleteAll {
     fn fetch_deleted<'a>(
         &'a self,
         surviving: &'a RowSet,
-        _io: &'a mut NodeIo<'_>,
+        _io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<RowSet>> {
         async move { Ok(surviving.clone()) }.boxed()
     }
@@ -172,7 +172,7 @@ impl PartitionSource for PrunedRun {
         &DTYPE
     }
 
-    fn materialize(&self, idx: usize, _: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
+    fn partition_plan(&self, idx: usize, _: Option<&SubtreeDemand>) -> VortexResult<Arc<Plan>> {
         if idx == 1 {
             return Ok(Arc::new(Plan::Empty {
                 dtype: self.dtype().clone(),
@@ -191,7 +191,7 @@ impl PartitionRowIndex for PrunedRun {
         6
     }
 
-    fn child_row_range(&self, idx: usize) -> Range<u64> {
+    fn partition_row_range(&self, idx: usize) -> Range<u64> {
         let start = idx as u64 * 2;
         start..start + 2
     }

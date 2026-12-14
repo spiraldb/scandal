@@ -9,7 +9,9 @@ use vortex_error::VortexResult;
 use super::metadata_aggregates::ResidualAggregateRows;
 use crate::compile::program::ResidualConjuncts;
 use crate::compile::{ScanMasks, ScanProgram};
-use crate::plan::{ColMask, ConjunctSatisfaction, Emit, FieldMaskOps, Plan, RowSequence, RowSet};
+use crate::plan::{
+    ColMask, ConjunctSatisfaction, Emit, FieldMaskOps, PartitionSequence, Plan, RowSet,
+};
 use crate::scan::Morsel;
 use crate::scan::compute::{dtype_contains_list, peel_dict_plan, resolve_path_in_plan};
 use crate::scan::unnest::{UnnestListTarget, try_resolve_unnest_list_target};
@@ -211,10 +213,10 @@ fn plan_contains_list_or_lazy(plan: &Plan) -> bool {
         Plan::Dict { codes, values, .. } => {
             plan_contains_list_or_lazy(codes) || plan_contains_list_or_lazy(values)
         }
-        Plan::RowSequence(RowSequence::Stored(children)) => {
+        Plan::Concat(PartitionSequence::Stored(children)) => {
             children.iter().any(|c| plan_contains_list_or_lazy(c))
         }
-        Plan::RowSequence(RowSequence::OnDemand(seq)) => dtype_contains_list(seq.dtype()),
+        Plan::Concat(PartitionSequence::OnDemand(seq)) => dtype_contains_list(seq.dtype()),
         Plan::Struct { .. } => true,
     }
 }

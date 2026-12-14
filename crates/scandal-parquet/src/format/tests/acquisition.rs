@@ -11,15 +11,13 @@ use parquet::file::metadata::ParquetMetaData;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet::schema::types::ColumnPath;
 use scandal::compile::ScanProgram;
-use scandal::format::{IndexProbeCounters, IndexProbeSnapshot, LayoutRequirements};
+use scandal::format::{IndexProbeCounters, IndexProbeSnapshot, ScanRequirements};
 use scandal::host::{HostIoDriver, MemoryObjectDriver};
 use scandal::io::{ByteRead, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
 use scandal::kernel::ObjectLatencyProfile;
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{EvidencePolicy, Scan, ScanOptions, ScanOrder, WorkerProgress};
-use scandal::plan::{
-    ColMask, CompareOperator, FieldId, LazyNode, NodeIo, Plan, bound, col, dynamic,
-};
+use scandal::operator::scan::{EvidencePolicy, Scan, ScanOptions, ScanOrder, ScanWorkerProgress};
+use scandal::plan::{ColMask, CompareOperator, FieldId, IoCx, LazyNode, Plan, bound, col, dynamic};
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{PrimitiveArray, StructArray};
@@ -118,7 +116,7 @@ impl Trace {
         let mut reads = Vec::new();
         for _ in 0..1024 {
             let mut repoll = match worker.step()? {
-                WorkerProgress::Batch(batch) => {
+                ScanWorkerProgress::Batch(batch) => {
                     let fields = batch.execute::<StructArray>(&mut ctx)?;
                     let values = fields
                         .unmasked_field(0)
@@ -127,7 +125,7 @@ impl Trace {
                     trace.payload.extend_from_slice(values.as_slice::<u64>());
                     true
                 }
-                WorkerProgress::Done => {
+                ScanWorkerProgress::Done => {
                     if timing == Timing::PageFirst {
                         let (id, result) =
                             held.ok_or_else(|| vortex_err!("missing pending Bloom read"))?;
@@ -141,13 +139,13 @@ impl Trace {
                         );
                         io.complete(id, result);
                         assert_eq!(io.in_flight_bytes(), 0);
-                        assert!(matches!(worker.step()?, WorkerProgress::Done));
+                        assert!(matches!(worker.step()?, ScanWorkerProgress::Done));
                         assert_eq!(io.take_reads(32, &mut reads), 0);
                     }
                     return Ok(trace);
                 }
-                WorkerProgress::Blocked(waiter) => waiter.has_advanced(),
-                WorkerProgress::Yield => true,
+                ScanWorkerProgress::Blocked(waiter) => waiter.has_advanced(),
+                ScanWorkerProgress::Yield => true,
             };
             scan.scheduler().take_reads(32, &mut reads);
             trace.rounds += usize::from(!reads.is_empty());
@@ -159,8 +157,8 @@ impl Trace {
                             break;
                         }
                         repoll = match worker.step()? {
-                            WorkerProgress::Blocked(waiter) => waiter.has_advanced(),
-                            WorkerProgress::Yield => true,
+                            ScanWorkerProgress::Blocked(waiter) => waiter.has_advanced(),
+                            ScanWorkerProgress::Yield => true,
                             _ => vortex_bail!("unexpected output before completing the first read"),
                         };
                         let extra = scan.scheduler().take_reads(32, &mut reads);
@@ -269,7 +267,7 @@ fn open_file(
     let object = scheduler.register(spec.clone());
     let scope = scheduler.scope();
     let mut session = scope.session();
-    let mut io = NodeIo::new(&scope, &mut session);
+    let mut io = IoCx::new(&scope, &mut session);
     let loader = ParquetMetadataLoader::new(object, len).with_tail_prefetch(0);
     let (metadata, _, _) = run_sans_io(&scheduler, bytes, loader.load_footer(&mut io))?;
     assert!(metadata.page_index().is_none());
@@ -298,7 +296,7 @@ fn trial(bytes: &Bytes, policy: EvidencePolicy, count: bool) -> VortexResult<()>
     assert_eq!(metadata.num_row_groups(), 2);
     let scope = scheduler.scope();
     let mut session = scope.session();
-    let mut io = NodeIo::new(&scope, &mut session);
+    let mut io = IoCx::new(&scope, &mut session);
     let filter = bound::eq(bound::col("id", file.dtype().clone()), bound::lit(PROBE));
     let program = ScanProgram::compile(
         file.dtype(),
@@ -435,7 +433,7 @@ fn membership_arriving_during_page_index_io_revisits_the_selected_group() -> Vor
     )?
     .with_skip_unselective_dynamic(false);
     let counters = Arc::new(IndexProbeCounters::default());
-    let request = ScanRequest::from(Arc::new(program)).with_requirements(LayoutRequirements {
+    let request = ScanRequest::from(Arc::new(program)).with_requirements(ScanRequirements {
         dynamic_zone_cols: vec![FieldId(0)],
         ..Default::default()
     });

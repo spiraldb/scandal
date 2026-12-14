@@ -81,7 +81,7 @@ impl ScanWorker {
                     self.registration.output.retire_if_placed(range);
                     return Ok(());
                 }
-                Plan::RowSequence(sequence) => {
+                Plan::Concat(sequence) => {
                     if sequence.partition_count() == 0 {
                         if range.is_some_and(|rows| !rows.is_empty()) {
                             vortex_error::vortex_bail!(
@@ -124,7 +124,7 @@ impl ScanWorker {
                         self.registration.output.retire_if_placed(range);
                         return Ok(());
                     }
-                    subtree.subtree_context.query_restricted = true;
+                    subtree.subtree_context.request_restricted = true;
                     subtree.plan = Arc::clone(data);
                 }
                 Plan::Deleted { data, deletes } => {

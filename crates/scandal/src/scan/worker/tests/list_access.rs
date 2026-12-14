@@ -31,7 +31,7 @@ impl NestedNode for RecordedColumn {
         &'a self,
         rows: &'a RowSet,
         masks: &'a [FieldMask],
-        io: &'a mut NodeIo<'_>,
+        io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<ArrayRef>> {
         self.requests.lock().extend(rows.to_runs_vec());
         Box::pin(async move {
@@ -72,18 +72,18 @@ fn view_projection_requests_nested_sizes_then_the_selected_element_union() -> Vo
     );
     let plan = Arc::new(Plan::Struct {
         row_count: 5,
-        fields: Arc::new(VecFieldTable {
+        fields: Arc::new(VecFieldSource {
             dtype: dtype.clone(),
             cols: vec![ids, lists],
         }),
     });
-    let query = ScanProgram::compile_emit(
+    let request = ScanProgram::compile_emit(
         Some(not_eq(col("id"), lit(1_u64)).bind(&dtype)?),
         Emit::Project(col("items").bind(&dtype)?),
     );
     let scan = Scan::builder_with_scheduler(
         plan,
-        ScanRequest::from(Arc::new(query)),
+        ScanRequest::from(Arc::new(request)),
         Arc::clone(&io),
         ScanOrder::RowOrdered,
     )?
@@ -93,10 +93,10 @@ fn view_projection_requests_nested_sizes_then_the_selected_element_union() -> Vo
     let mut batches = Vec::new();
     loop {
         match worker.step()? {
-            WorkerProgress::Batch(array) => batches.push(array),
-            WorkerProgress::Done => break,
-            WorkerProgress::Yield => continue,
-            WorkerProgress::Blocked(_) => {
+            ScanWorkerProgress::Batch(array) => batches.push(array),
+            ScanWorkerProgress::Done => break,
+            ScanWorkerProgress::Yield => continue,
+            ScanWorkerProgress::Blocked(_) => {
                 let mut reads = Vec::new();
                 assert_eq!(io.take_reads(2, &mut reads), 1);
                 assert_eq!(Some(reads[0].object), expected_io.next());

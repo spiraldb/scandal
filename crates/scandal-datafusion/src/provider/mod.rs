@@ -19,7 +19,7 @@ use rustc_hash::FxHashMap;
 use scandal::ScanKvCache;
 use scandal::budget::SegmentBudget;
 use scandal::compile::EvidenceEvaluator;
-use scandal::format::{FileSchemaPolicy, Layout};
+use scandal::format::{DirectorySnapshot, FileSchemaPolicy};
 use scandal::io::{CoalesceConfig, IoLimits, ObjectIdentity};
 use scandal::plan::{FieldId, SortOrder};
 use scandal_tokio::ScanRuntime;
@@ -567,8 +567,9 @@ impl ScandalTableProvider {
         } else {
             FileSchemaPolicy::Resolve
         };
-        let layout = Layout::from_catalog(dtype, storage.catalog(Arc::clone(&format)), policy);
-        let table = ScandalTable::from_layout(layout)
+        let snapshot =
+            DirectorySnapshot::from_catalog(dtype, storage.catalog(Arc::clone(&format)), policy);
+        let table = ScandalTable::from_snapshot(snapshot)
             .with_formats(format.name())
             .with_deletes(config.has_deletes);
         let final_schema = config

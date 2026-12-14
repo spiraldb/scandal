@@ -94,7 +94,7 @@ pub enum WorkerStep {
 /// Hides [`WorkerStep::Compute`] scheduling and `IoScheduler` overlap kicks inside `scandal` so
 /// host engines only handle batches, cooperative yields, I/O waits, and completion.
 #[derive(Debug)]
-pub enum WorkerProgress {
+pub enum ScanWorkerProgress {
     /// A ready output batch.
     Batch(ArrayRef),
     /// Service queued I/O and resume on another turn. No external wake is promised.

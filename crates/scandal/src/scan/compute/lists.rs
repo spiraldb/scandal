@@ -131,11 +131,11 @@ pub(super) fn resolve_lists(
             }
             Ok(resolved_any)
         }
-        Plan::RowSequence(seq) => {
+        Plan::Concat(seq) => {
             let mut resolved_any = false;
             for part in seq.selected(rows) {
                 let part = part?;
-                let child = part.materialize(None)?;
+                let child = part.partition_plan(None)?;
                 resolved_any |= resolve_lists(
                     decode_cache,
                     bindings,

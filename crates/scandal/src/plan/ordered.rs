@@ -7,7 +7,7 @@ use std::sync::Arc;
 use smallvec::SmallVec;
 use vortex_error::{VortexResult, vortex_bail};
 
-use super::{Plan, RowSequence, RowSet, RowSpan};
+use super::{PartitionSequence, Plan, RowSet, RowSpan};
 
 #[cfg(test)]
 mod tests;
@@ -60,7 +60,11 @@ impl OrderedWindow {
         for (child, rows) in prefix.parts {
             let end = offset + child.estimated_physical_rows();
             let span = RowSpan::new(offset..end);
-            runs.extend(rows.to_runs_vec().into_iter().map(|r| span.to_parent(r)));
+            runs.extend(
+                rows.to_runs_vec()
+                    .into_iter()
+                    .map(|r| span.range_to_parent(r)),
+            );
             children.push(child);
             offset = end;
         }
@@ -102,21 +106,21 @@ impl Prefix {
                 self.visit(data, visible)
             }
             Plan::Lazy(_) => vortex_bail!("ordered windows require resolved input"),
-            Plan::RowSequence(seq) => {
+            Plan::Concat(seq) => {
                 if self.remaining_opens == 0 && self.terminals != 0 {
                     return Ok(rows.first_at_or_after(0));
                 }
                 for part in seq.selected(&rows) {
                     let part = part?;
-                    if matches!(seq, RowSequence::OnDemand(_)) {
+                    if matches!(seq, PartitionSequence::OnDemand(_)) {
                         self.remaining_opens = self.remaining_opens.saturating_sub(1);
                     }
-                    let child = part.materialize(None)?;
+                    let child = part.partition_plan(None)?;
                     if child.dtype() != seq.dtype() {
                         vortex_bail!("inconsistent ordered schema in partition {}", part.index);
                     }
                     if let Some(stop) = self.visit(&child, part.local_rows)? {
-                        return Ok(Some(part.parent_row_span.to_parent(0..stop).end));
+                        return Ok(Some(part.parent_row_span.range_to_parent(0..stop).end));
                     }
                     if self.remaining_opens == 0 || self.terminals == self.limit {
                         return Ok(

@@ -10,8 +10,8 @@ use vortex_array::scalar::Scalar;
 use crate::format::ZoneRankingHint;
 use crate::plan::combinators::is_float_nan;
 use crate::plan::{
-    AggRequest, BoundExpression, EvidenceView, MetadataRequest, NumericalAggregateOpts, Plan,
-    RowSequence, ValueBound,
+    AggRequest, BoundExpression, EvidenceView, MetadataRequest, NumericalAggregateOpts,
+    PartitionSequence, Plan, ValueBound,
 };
 
 /// Advisory traversal of unordered input. Bound estimates have no effect
@@ -85,7 +85,7 @@ impl SubtreeRanking {
     }
 
     /// Earlier results can prune later partitions through an execution-specific
-    /// consumer outside the compiled query, such as a file pruner.
+    /// consumer outside the compiled request, such as a file pruner.
     #[must_use]
     pub const fn with_external_feedback(mut self) -> Self {
         self.external_feedback = true;
@@ -189,11 +189,11 @@ impl SubtreeRanking {
 
     pub(in crate::scan) fn order_partitions(
         &self,
-        sequence: &RowSequence,
+        sequence: &PartitionSequence,
         indices: Vec<usize>,
     ) -> Option<Vec<usize>> {
         match sequence {
-            RowSequence::Stored(children) => Some(
+            PartitionSequence::Stored(children) => Some(
                 self.ordered(
                     indices
                         .iter()
@@ -202,7 +202,7 @@ impl SubtreeRanking {
                 )
                 .unwrap_or(indices),
             ),
-            RowSequence::OnDemand(source) => {
+            PartitionSequence::OnDemand(source) => {
                 let ask = |req: &MetadataRequest| {
                     source
                         .partition_ranking_hints(req, &indices)

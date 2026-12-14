@@ -38,7 +38,7 @@ pub(super) fn element_view(
         .with_element_filter(gt_eq(root(), lit(2_i32)).bind(&elem_dt)?);
     let plan = Arc::new(Plan::Struct {
         row_count: 1,
-        fields: Arc::new(VecFieldTable {
+        fields: Arc::new(VecFieldSource {
             dtype,
             cols: vec![list],
         }),
@@ -107,7 +107,7 @@ fn ordered_paged_parents_cannot_decode_past_a_stalled_prefix() -> VortexResult<(
         (
             Arc::new(Plan::Struct {
                 row_count: 1,
-                fields: Arc::new(VecFieldTable {
+                fields: Arc::new(VecFieldSource {
                     dtype: dtype.clone(),
                     cols: vec![data],
                 }),
@@ -152,8 +152,8 @@ fn ordered_paged_parents_cannot_decode_past_a_stalled_prefix() -> VortexResult<(
         assert!(worker.complete(first.execute()?)?.is_none());
         let first = loop {
             match worker.step()? {
-                WorkerProgress::Yield => continue,
-                WorkerProgress::Batch(arr) => break arr,
+                ScanWorkerProgress::Yield => continue,
+                ScanWorkerProgress::Batch(arr) => break arr,
                 other => panic!("head did not complete {other:?}"),
             }
         };
@@ -213,7 +213,7 @@ fn ordered_paged_parents_cannot_decode_past_a_stalled_prefix() -> VortexResult<(
             for _ in 0..256 {
                 let slot = turn % 2;
                 match workers[slot].step()? {
-                    WorkerProgress::Batch(batch) => {
+                    ScanWorkerProgress::Batch(batch) => {
                         assert!(batch.len() <= 2);
                         if let Some(issued) = suffix.take() {
                             let charged = scan.resource_snapshot().buffered_output_bytes;
@@ -231,9 +231,9 @@ fn ordered_paged_parents_cannot_decode_past_a_stalled_prefix() -> VortexResult<(
                         actual.extend_from_slice(items.as_slice::<i64>());
                         turn += 1;
                     }
-                    WorkerProgress::Done if scan.shared_work_exhausted() => break,
-                    WorkerProgress::Done | WorkerProgress::Blocked(_) => turn += 1,
-                    WorkerProgress::Yield => {}
+                    ScanWorkerProgress::Done if scan.shared_work_exhausted() => break,
+                    ScanWorkerProgress::Done | ScanWorkerProgress::Blocked(_) => turn += 1,
+                    ScanWorkerProgress::Yield => {}
                 }
             }
             let mut expected = (0..n + 2).collect::<Vec<_>>();
@@ -274,8 +274,8 @@ fn ordered_paged_parents_cannot_decode_past_a_stalled_prefix() -> VortexResult<(
             let mut peer = scan.worker();
             for _ in 0..64 {
                 match peer.step()? {
-                    WorkerProgress::Blocked(_) => break,
-                    WorkerProgress::Yield => {}
+                    ScanWorkerProgress::Blocked(_) => break,
+                    ScanWorkerProgress::Yield => {}
                     other => panic!("suffix escaped before head: {other:?}"),
                 }
             }
@@ -301,9 +301,9 @@ fn ordered_paged_parents_cannot_decode_past_a_stalled_prefix() -> VortexResult<(
             }
             for _ in 0..4096 {
                 match owner.step()? {
-                    WorkerProgress::Done => break,
-                    WorkerProgress::Batch(batch) => collect(batch)?,
-                    WorkerProgress::Blocked(_) | WorkerProgress::Yield => {}
+                    ScanWorkerProgress::Done => break,
+                    ScanWorkerProgress::Batch(batch) => collect(batch)?,
+                    ScanWorkerProgress::Blocked(_) | ScanWorkerProgress::Yield => {}
                 }
             }
             let mut expected: Vec<_> = (1..=ELEMENTS).collect();
@@ -317,7 +317,7 @@ fn ordered_paged_parents_cannot_decode_past_a_stalled_prefix() -> VortexResult<(
             }
             assert_eq!(actual.len(), expected.len());
             assert_eq!(actual, expected);
-            assert!(matches!(owner.step()?, WorkerProgress::Done));
+            assert!(matches!(owner.step()?, ScanWorkerProgress::Done));
         }
     }
     Ok(())
@@ -356,7 +356,7 @@ fn root_list_residual_retains_its_physical_page_cursor() -> VortexResult<()> {
         let mut values = Vec::new();
         for _ in 0..64 {
             match worker.step()? {
-                WorkerProgress::Batch(batch) => {
+                ScanWorkerProgress::Batch(batch) => {
                     if values.is_empty() {
                         *source.mode.lock() = 3;
                         source.generation.store(1, Ordering::Release);
@@ -365,9 +365,9 @@ fn root_list_residual_retains_its_physical_page_cursor() -> VortexResult<()> {
                         batch.execute::<PrimitiveArray>(&mut ctx)?.as_slice::<i64>(),
                     );
                 }
-                WorkerProgress::Yield => {}
-                WorkerProgress::Blocked(_) => panic!("stalled list"),
-                WorkerProgress::Done => break,
+                ScanWorkerProgress::Yield => {}
+                ScanWorkerProgress::Blocked(_) => panic!("stalled list"),
+                ScanWorkerProgress::Done => break,
             }
         }
         assert_eq!(
@@ -402,7 +402,7 @@ impl LeafNode for PagedElements {
         &self,
         rows: &RowSet,
         _: &ReadBuffers,
-        cx: &mut LeafDecodeContext<'_>,
+        cx: &mut DecodeCx<'_>,
     ) -> VortexResult<ArrayRef> {
         if let Some(old) = self.previous.lock().replace(rows.clone()) {
             assert!(

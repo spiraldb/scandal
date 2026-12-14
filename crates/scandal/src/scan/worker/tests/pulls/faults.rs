@@ -33,7 +33,7 @@ fn bare_handle_and_workers_can_retire_in_either_order() -> VortexResult<()> {
             .start();
         let mut workers = [scan.worker(), scan.worker()];
         for worker in &mut workers {
-            assert!(matches!(worker.step()?, WorkerProgress::Blocked(_)));
+            assert!(matches!(worker.step()?, ScanWorkerProgress::Blocked(_)));
         }
         for (_, ack) in io.issue_reads(None, 2) {
             ack.complete(Ok(PhysicalReadResult::new(

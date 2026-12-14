@@ -156,7 +156,7 @@ impl ZonePruner {
 
 /// Only resident lookups can reduce a split. The resulting restriction
 /// survives slicing in child coordinates. Each split runs its own residual,
-/// even if the lookup happened to be exact for the original query.
+/// even if the lookup happened to be exact for the original request.
 pub(super) fn lookup_rows(
     indexes: Vec<Arc<dyn SecondaryIndex>>,
     request: Arc<ExpansionRequest>,

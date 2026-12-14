@@ -19,8 +19,8 @@ use crate::io::{
 };
 use crate::kernel::SortOrder;
 use crate::plan::{
-    ColMask, FieldId, FieldMask, LeafDecodeContext, LeafNode, ListMapping, NestedNode, NodeIo,
-    Plan, ReadBuffers, RowSet,
+    ColMask, DecodeCx, FieldId, FieldMask, IoCx, LeafNode, ListMapping, NestedNode, Plan,
+    ReadBuffers, RowSet,
 };
 use crate::probe::{
     KeySchema, MatchMode, RandomProbe, RandomProbeProgress, RandomProbeWave, SortedProbe,
@@ -46,7 +46,7 @@ impl NestedNode for Offsets {
         &'a self,
         rows: &'a RowSet,
         _: &'a [FieldMask],
-        io: &'a mut NodeIo<'_>,
+        io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<ArrayRef>> {
         Box::pin(async move {
             assert_eq!(rows.to_runs_vec(), RowSet::from_range(1..3).to_runs_vec());
@@ -77,7 +77,7 @@ impl LeafNode for Elements {
         &self,
         rows: &RowSet,
         bufs: &ReadBuffers,
-        _: &mut LeafDecodeContext<'_>,
+        _: &mut DecodeCx<'_>,
     ) -> VortexResult<ArrayRef> {
         assert!(bufs.get(&self.0).is_some());
         Ok(
@@ -229,7 +229,7 @@ impl NestedNode for NestedFailure {
         &'a self,
         _: &'a RowSet,
         _: &'a [FieldMask],
-        _: &'a mut NodeIo<'_>,
+        _: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<ArrayRef>> {
         let mut pending = self.yield_once;
         Box::pin(poll_fn(move |cx| {
@@ -309,7 +309,7 @@ impl LeafNode for Offsets {
         &self,
         _: &RowSet,
         bufs: &ReadBuffers,
-        _: &mut LeafDecodeContext<'_>,
+        _: &mut DecodeCx<'_>,
     ) -> VortexResult<ArrayRef> {
         assert!(bufs.get(&self.0).is_some());
         Ok(PrimitiveArray::from_iter([4_u64, 6]).into_array())
@@ -330,7 +330,7 @@ impl NestedNode for DelayedSibling {
         &'a self,
         _: &'a RowSet,
         _: &'a [FieldMask],
-        io: &'a mut NodeIo<'_>,
+        io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<ArrayRef>> {
         Box::pin(async move {
             io.fetch([self.0]).await?;

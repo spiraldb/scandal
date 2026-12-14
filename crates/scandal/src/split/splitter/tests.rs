@@ -5,7 +5,7 @@ use vortex_error::{VortexResult, vortex_bail};
 
 use super::{FrontierSlot, PlanSegment, Splitter, SplitterStats};
 use crate::kernel::RowSet;
-use crate::plan::{DeleteSource, NodeIo, Plan, RowIdLeaf};
+use crate::plan::{DeleteSource, IoCx, Plan, RowIdLeaf};
 use crate::split::SplitterProgress;
 
 #[derive(Debug)]
@@ -15,7 +15,7 @@ impl DeleteSource for Positions {
     fn fetch_deleted<'a>(
         &'a self,
         surviving: &'a RowSet,
-        _: &'a mut NodeIo<'_>,
+        _: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<RowSet>> {
         Box::pin(async move { Ok(surviving.intersect(&self.0)) })
     }
@@ -73,12 +73,12 @@ fn zoned_runs_rebase_pending_deletes_before_combining_nested_masks() -> VortexRe
 }
 
 #[test]
-fn query_candidates_and_stored_deletes_rebase_independently_at_live_cuts() -> VortexResult<()> {
+fn request_candidates_and_stored_deletes_rebase_independently_at_live_cuts() -> VortexResult<()> {
     let data = RowIdLeaf::new(0, 10).into_plan();
-    let query = RowSet::from_indices(vec![0, 1, 3, 5, 7, 9]);
+    let request = RowSet::from_indices(vec![0, 1, 3, 5, 7, 9]);
     for restriction in [
-        crate::RowRestriction::Include(query.clone()),
-        crate::RowRestriction::Exclude(RowSet::from_range(0..10).difference(&query)),
+        crate::RowRestriction::Include(request.clone()),
+        crate::RowRestriction::Exclude(RowSet::from_range(0..10).difference(&request)),
     ] {
         let root = Arc::new(Plan::Selected {
             data: Arc::new(Plan::Deleted {
@@ -103,7 +103,7 @@ fn query_candidates_and_stored_deletes_rebase_independently_at_live_cuts() -> Vo
                 restriction: local,
             } = part.plan.as_ref()
             else {
-                vortex_bail!("lost query provenance")
+                vortex_bail!("lost request provenance")
             };
             assert_eq!(
                 local,

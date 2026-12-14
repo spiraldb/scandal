@@ -27,7 +27,7 @@ impl ZoneSource for LaterFact {
         &'a self,
         request: &'a AggRequest,
         zones: &'a ZoneSelection,
-        _: &'a mut NodeIo<'_>,
+        _: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
         let partial = match self {
             Self::Selectors if request.func.is::<First>() => {
@@ -81,10 +81,10 @@ impl Siblings {
         measures: Vec<AggRequest>,
         completion_order: &[ObjectId],
     ) -> VortexResult<()> {
-        let query = ScanProgram::compile_aggregates(None, measures);
+        let request = ScanProgram::compile_aggregates(None, measures);
         let scan = Scan::open_with_scheduler(
             plan,
-            ScanRequest::from(Arc::new(query)),
+            ScanRequest::from(Arc::new(request)),
             Arc::clone(&self.scheduler),
             ScanOrder::Unordered,
         )?;
@@ -93,9 +93,9 @@ impl Siblings {
         let mut completed = Vec::new();
         for _ in 0..256 {
             match worker.step()? {
-                WorkerProgress::Yield => {}
-                WorkerProgress::Batch(_) => panic!("unexpected batch from scalar reduction"),
-                WorkerProgress::Blocked(_) => {
+                ScanWorkerProgress::Yield => {}
+                ScanWorkerProgress::Batch(_) => panic!("unexpected batch from scalar reduction"),
+                ScanWorkerProgress::Blocked(_) => {
                     self.scheduler.take_reads(2, &mut pending);
                     let expected = completion_order[completed.len()];
                     if completed.is_empty() && expected == self.late {
@@ -114,7 +114,7 @@ impl Siblings {
                         .complete(read.id, Ok(PhysicalReadResult::new(buf, None)));
                     completed.push(read.object);
                 }
-                WorkerProgress::Done => {
+                ScanWorkerProgress::Done => {
                     assert_eq!(
                         worker.finish_aggregates()?,
                         [
@@ -151,11 +151,11 @@ fn floating_sum_permission_releases_the_suffix_while_the_prefix_is_blocked() -> 
             dtype.clone(),
             SumV2.bind(NumericalAggregateOpts::include_nans()),
         );
-        let query = ScanProgram::compile_aggregates(None, vec![req])
+        let request = ScanProgram::compile_aggregates(None, vec![req])
             .with_reorderable_aggregates(|r| parallel && r.is_floating_sum());
         let scan = Scan::open_with_scheduler(
             Plan::from_partitions(dtype, vec![part(io.early, 0.25_f64), part(io.late, 0.5)]),
-            ScanRequest::from(Arc::new(query)),
+            ScanRequest::from(Arc::new(request)),
             io.scheduler.clone(),
             ScanOrder::Unordered,
         )?;
@@ -164,8 +164,8 @@ fn floating_sum_permission_releases_the_suffix_while_the_prefix_is_blocked() -> 
         let mut completed = 0;
         for _ in 0..32 {
             match worker.step()? {
-                WorkerProgress::Yield => continue,
-                WorkerProgress::Blocked(_) => {
+                ScanWorkerProgress::Yield => continue,
+                ScanWorkerProgress::Blocked(_) => {
                     io.scheduler.take_reads(2, &mut pending);
                     if completed == 0 {
                         assert_eq!(pending.len(), if parallel { 2 } else { 1 });
@@ -192,8 +192,8 @@ fn floating_sum_permission_releases_the_suffix_while_the_prefix_is_blocked() -> 
                         .complete(read.id, Ok(PhysicalReadResult::new(buf, None)));
                     completed += 1;
                 }
-                WorkerProgress::Batch(_) => panic!("unexpected aggregate batch"),
-                WorkerProgress::Done => break,
+                ScanWorkerProgress::Batch(_) => panic!("unexpected aggregate batch"),
+                ScanWorkerProgress::Done => break,
             }
         }
         assert_eq!(completed, 2);
@@ -243,7 +243,7 @@ fn later_sibling_residual_cannot_overtake_blocked_first() -> VortexResult<()> {
     let partition = |a, b| {
         Arc::new(Plan::Struct {
             row_count: 2,
-            fields: Arc::new(VecFieldTable {
+            fields: Arc::new(VecFieldSource {
                 dtype: dtype.clone(),
                 cols: vec![a, b],
             }),
@@ -280,10 +280,10 @@ fn selectors_and_max(dtype: &DType) -> Vec<AggRequest> {
 fn selector_scan(plan: Arc<Plan>) -> Scan {
     let mut measures = selectors_and_max(plan.dtype());
     measures.push(AggRequest::row_count());
-    let query = ScanProgram::compile_aggregates(None, measures);
+    let request = ScanProgram::compile_aggregates(None, measures);
     Scan::open(
         plan,
-        ScanRequest::from(Arc::new(query)),
+        ScanRequest::from(Arc::new(request)),
         ScanOrder::Unordered,
     )
     .expect("valid scan")
@@ -321,9 +321,9 @@ fn selectors_skip_null_extremes_around_nested_lazy_prefix_and_resident_suffix() 
     let mut worker = scan.worker();
     for _ in 0..256 {
         match worker.step()? {
-            WorkerProgress::Yield | WorkerProgress::Blocked(_) => {}
-            WorkerProgress::Batch(_) => panic!("unexpected batch from scalar reduction"),
-            WorkerProgress::Done => {
+            ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => {}
+            ScanWorkerProgress::Batch(_) => panic!("unexpected batch from scalar reduction"),
+            ScanWorkerProgress::Done => {
                 assert_eq!(worker.finish_aggregates()?, expected(10));
                 return Ok(());
             }
@@ -366,9 +366,11 @@ fn finish_pair(
         for (worker, done) in [(&mut owner, &mut owner_done), (&mut peer, &mut peer_done)] {
             if !*done {
                 match worker.step()? {
-                    WorkerProgress::Yield | WorkerProgress::Blocked(_) => {}
-                    WorkerProgress::Batch(_) => panic!("unexpected batch from scalar reduction"),
-                    WorkerProgress::Done => *done = true,
+                    ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => {}
+                    ScanWorkerProgress::Batch(_) => {
+                        panic!("unexpected batch from scalar reduction")
+                    }
+                    ScanWorkerProgress::Done => *done = true,
                 }
             }
         }
@@ -388,10 +390,10 @@ fn singleton(value: i64) -> Arc<Plan> {
 fn checked_sum_scan(parts: Vec<Arc<Plan>>) -> Scan {
     let dtype = parts[0].dtype().clone();
     let sum = AggRequest::root(dtype.clone(), SumV2.bind(NumericalAggregateOpts::default()));
-    let query = ScanProgram::compile_aggregates(None, vec![sum]);
+    let request = ScanProgram::compile_aggregates(None, vec![sum]);
     Scan::open(
         Plan::from_partitions(dtype, parts),
-        ScanRequest::from(Arc::new(query)),
+        ScanRequest::from(Arc::new(request)),
         ScanOrder::Unordered,
     )
     .expect("valid scan")
@@ -422,9 +424,9 @@ fn checked_sum_finishes_both_lazy_siblings_before_resident_suffix() -> VortexRes
     let mut worker = scan.worker();
     for _ in 0..256 {
         match worker.step()? {
-            WorkerProgress::Yield | WorkerProgress::Blocked(_) => {}
-            WorkerProgress::Batch(_) => panic!("unexpected batch from scalar reduction"),
-            WorkerProgress::Done => {
+            ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => {}
+            ScanWorkerProgress::Batch(_) => panic!("unexpected batch from scalar reduction"),
+            ScanWorkerProgress::Done => {
                 assert_sum_overflow(worker.finish_aggregates());
                 return Ok(());
             }
@@ -486,7 +488,7 @@ fn checked_sum_handoff_preserves_prior_prefix() -> VortexResult<()> {
     let scan = checked_sum_scan(vec![singleton(i64::MAX), singleton(1), singleton(-1)]);
     let mut owner = scan.worker();
     let mut peer = scan.worker();
-    assert!(matches!(owner.step()?, WorkerProgress::Yield));
+    assert!(matches!(owner.step()?, ScanWorkerProgress::Yield));
     assert!(owner.take_accumulators().is_err());
     assert!(owner.finish_aggregates().is_err());
     let WorkerStep::Blocked(waiter) = peer.poll()? else {
@@ -495,7 +497,7 @@ fn checked_sum_handoff_preserves_prior_prefix() -> VortexResult<()> {
     drop(owner);
     assert!(waiter.has_advanced());
     for _ in 0..32 {
-        if let WorkerProgress::Done = peer.step()? {
+        if let ScanWorkerProgress::Done = peer.step()? {
             assert_sum_overflow(peer.finish_aggregates());
             return Ok(());
         }
@@ -525,7 +527,7 @@ impl LazyNode for Manifest {
     fn expand<'a>(
         &'a self,
         _: &'a ExpansionRequest,
-        _: &'a mut NodeIo<'_>,
+        _: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         ready(Ok(self.0.clone())).boxed()
     }
@@ -560,11 +562,11 @@ fn nested_directory_cannot_revoke_an_opaque_parent_file_permit() -> VortexResult
         let mut ctx = ExecutionCtx::new(scan.session().clone());
         for _ in 0..32 {
             match worker.step()? {
-                WorkerProgress::Done => break,
-                WorkerProgress::Batch(batch) => values.extend_from_slice(
+                ScanWorkerProgress::Done => break,
+                ScanWorkerProgress::Batch(batch) => values.extend_from_slice(
                     batch.execute::<PrimitiveArray>(&mut ctx)?.as_slice::<i64>(),
                 ),
-                WorkerProgress::Yield | WorkerProgress::Blocked(_) => {}
+                ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => {}
             }
         }
         assert_eq!(values, [11, 22, 33]);
@@ -593,10 +595,10 @@ fn checked_sum_inherits_one_file_permit_through_nested_files() -> VortexResult<(
     let prefix = Arc::new(Plan::Lazy(Arc::new(Manifest(prefix, false))));
     let manifest = lazy(Plan::from_partitions(dtype.clone(), vec![prefix, suffix]));
     let sum = AggRequest::root(dtype, SumV2.bind(NumericalAggregateOpts::default()));
-    let query = ScanProgram::compile_aggregates(None, vec![sum]);
+    let request = ScanProgram::compile_aggregates(None, vec![sum]);
     let scan = Scan::builder(
         manifest,
-        ScanRequest::from(Arc::new(query)),
+        ScanRequest::from(Arc::new(request)),
         ScanOrder::Unordered,
     )?
     .with_options(ScanOptions::new().with_max_active_files_per_scan(1))
@@ -604,9 +606,9 @@ fn checked_sum_inherits_one_file_permit_through_nested_files() -> VortexResult<(
     let mut worker = scan.worker();
     for _ in 0..256 {
         match worker.step()? {
-            WorkerProgress::Yield | WorkerProgress::Blocked(_) => {}
-            WorkerProgress::Batch(_) => panic!("unexpected batch from scalar reduction"),
-            WorkerProgress::Done => {
+            ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => {}
+            ScanWorkerProgress::Batch(_) => panic!("unexpected batch from scalar reduction"),
+            ScanWorkerProgress::Done => {
                 assert_eq!(scan.resource_snapshot().peak_file_permits, 1);
                 assert_eq!(scan.resource_snapshot().active_file_permits, 0);
                 assert_sum_overflow(worker.finish_aggregates());
@@ -672,7 +674,7 @@ fn final_prefix_remains_available_until_collected() -> VortexResult<()> {
     for exhausted in [true, false] {
         for scan in final_sums() {
             let mut owner = scan.worker();
-            assert!(matches!(owner.step()?, WorkerProgress::Yield));
+            assert!(matches!(owner.step()?, ScanWorkerProgress::Yield));
             if exhausted {
                 assert!(matches!(owner.poll()?, WorkerStep::Done));
             }
@@ -728,7 +730,7 @@ fn failed_compute_invalidates_all_workers() -> VortexResult<()> {
 fn a_partial_cannot_be_taken_before_done_or_twice() -> VortexResult<()> {
     for scan in final_sums() {
         let mut owner = scan.worker();
-        assert!(matches!(owner.step()?, WorkerProgress::Yield));
+        assert!(matches!(owner.step()?, ScanWorkerProgress::Yield));
         assert!(owner.take_accumulators().is_err());
         assert!(owner.finish_aggregates().is_err());
         assert!(matches!(owner.poll()?, WorkerStep::Done));
@@ -797,7 +799,7 @@ fn cancellation_discards_in_flight_and_returned_partials() -> VortexResult<()> {
     }
     for scan in final_sums() {
         let mut owner = scan.worker();
-        assert!(matches!(owner.step()?, WorkerProgress::Yield));
+        assert!(matches!(owner.step()?, ScanWorkerProgress::Yield));
         drop(owner);
         scan.cancel();
         assert!(!scan.has_unclaimed_work());

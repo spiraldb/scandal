@@ -37,7 +37,7 @@
 mod builder;
 pub mod data_source;
 mod dict;
-pub mod field_table;
+pub mod field_source;
 pub mod format;
 pub mod leaf;
 pub mod list_pack;
@@ -106,7 +106,7 @@ pub use builder::open_footer_sans_io;
 pub use builder::run::VortexRun;
 pub use data_source::{ScandalDataSource, VortexFileEntry};
 pub use dict::DictLowerer;
-pub use field_table::VortexFieldTable;
+pub use field_source::VortexFieldSource;
 pub use format::{VortexFileNode, VortexFormat, VortexScanParams, VortexZoneStatEntry};
 pub use leaf::{FlatLowerer, VortexFlatLeaf};
 pub use list_pack::{ListLowerer, ListViewLowerer};

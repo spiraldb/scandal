@@ -251,7 +251,7 @@ fn resolve_struct_path(
         // A format may return siblings too. Never bind a proof to an unrelated or
         // ambiguous field, even when the siblings have identical types and lengths.
         let mut matches = fields
-            .fields(&masks)?
+            .field_plans(&masks)?
             .into_iter()
             .filter(|(i, _)| *i == index);
         let Some((_, child)) = matches.next() else {

@@ -1,13 +1,13 @@
 //! Reusable zero-variant schema-evolution, partition-column, and virtual-column combinators.
 //!
-//! Provides composable [`LeafNode`], [`ZoneSource`], and [`FieldTable`] building blocks without
+//! Provides composable [`LeafNode`], [`ZoneSource`], and [`FieldSource`] building blocks without
 //! adding any new [`Plan`] enum variants:
 //! - [`ConstantLeaf`] & [`ConstantEvidenceSource`]: zero-I/O partition/default columns (`dt = '2025-01-01'`,
 //!   `_file_name`, missing `NULL`, Iceberg v3 `initial-default`) with 0-I/O `falsify` pruning
 //!   and `satisfy` filter elision.
 //! - [`RowIdLeaf`]: zero-I/O virtual lineage / Iceberg v3 `_row_id` (`base_row_id + row_ordinal`),
-//!   exact across zone pruning, `Plan::Deleted`, and `Plan::RowSequence` work-stealing.
-//! - [`CastLeaf`] & [`RemapFieldTable`]: `O(K)` table-to-file schema evolution (field-ID remapping,
+//!   exact across zone pruning, `Plan::Deleted`, and `Plan::Concat` work-stealing.
+//! - [`CastLeaf`] & [`RemapFieldSource`]: `O(K)` table-to-file schema evolution (field-ID remapping,
 //!   type widening `Int32 -> Int64` / `Float32 -> Float64`, missing defaults, and `_row_id` injection).
 
 mod projection;
@@ -32,9 +32,9 @@ pub(crate) use projection::SchemaProjection;
 
 use super::Plan;
 use super::traits::{
-    AggRequest, AggregateFnRef, BoundExpression, Field, FieldId, FieldMask, FieldMaskOps,
-    FieldPath, FieldTable, IoRequest, LeafDecodeContext, LeafNode, NodeIo, ReadBuffers,
-    ReadPreview, RowSet, SeekGranularity, ZoneBounds, ZoneSelection, ZoneSource,
+    AggRequest, AggregateFnRef, BoundExpression, DecodeCx, Field, FieldId, FieldMask, FieldMaskOps,
+    FieldPath, FieldSource, IoCx, IoRequest, LeafNode, ReadBuffers, ReadPreview, RowSet,
+    SeekGranularity, ZoneBounds, ZoneSelection, ZoneSource,
 };
 
 // ============================================================================
@@ -95,7 +95,7 @@ impl LeafNode for ConstantLeaf {
         &self,
         rows: &RowSet,
         _bufs: &ReadBuffers,
-        _cx: &mut LeafDecodeContext<'_>,
+        _cx: &mut DecodeCx<'_>,
     ) -> VortexResult<ArrayRef> {
         let len = usize::try_from(rows.len())
             .map_err(|_| vortex_err!("ConstantLeaf RowSet length overflow: {}", rows.len()))?;
@@ -168,7 +168,7 @@ impl ZoneSource for ConstantEvidenceSource {
         input: &BoundExpression,
         agg: &AggregateFnRef,
         stat_dtype: &DType,
-        _io: &mut NodeIo<'_>,
+        _io: &mut IoCx<'_>,
     ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
         if self.row_count == 0 {
             return ready(Ok(None)).boxed();
@@ -197,7 +197,7 @@ impl ZoneSource for ConstantEvidenceSource {
         &self,
         req: &AggRequest,
         live_zones: &ZoneSelection,
-        _io: &mut NodeIo<'_>,
+        _io: &mut IoCx<'_>,
     ) -> BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
         if live_zones.zone_count() != self.zone_bounds().len() || !live_zones.contains(0) {
             return ready(Ok(vec![None; live_zones.selected_count()])).boxed();
@@ -268,7 +268,7 @@ pub(crate) fn is_float_nan(s: &Scalar) -> bool {
 ///
 /// Because `Plan::Zoned`, `Plan::Deleted`, and late-materialization filters preserve uncompacted
 /// file-local `[0..row_count)` row ordinals inside `RowSet`, `RowIdLeaf` produces exact row
-/// lineage across zone pruning, deletion vectors, and `Plan::RowSequence` work-stealing.
+/// lineage across zone pruning, deletion vectors, and `Plan::Concat` work-stealing.
 #[derive(Clone, Debug)]
 pub struct RowIdLeaf {
     base_row_id: u64,
@@ -340,7 +340,7 @@ impl LeafNode for RowIdLeaf {
         &self,
         rows: &RowSet,
         _bufs: &ReadBuffers,
-        _cx: &mut LeafDecodeContext<'_>,
+        _cx: &mut DecodeCx<'_>,
     ) -> VortexResult<ArrayRef> {
         let len = usize::try_from(rows.len())
             .map_err(|_| vortex_err!("RowIdLeaf RowSet length overflow: {}", rows.len()))?;
@@ -411,7 +411,7 @@ impl LeafNode for RowIdLeaf {
 }
 
 // ============================================================================
-// 3. CastLeaf & RemapFieldTable (Schema Evolution)
+// 3. CastLeaf & RemapFieldSource (Schema Evolution)
 // ============================================================================
 
 /// Zero-copy-read [`LeafNode`] wrapper casting decoded leaf arrays to `target_dtype`
@@ -468,7 +468,7 @@ impl LeafNode for CastLeaf {
         &self,
         rows: &RowSet,
         bufs: &ReadBuffers,
-        cx: &mut LeafDecodeContext<'_>,
+        cx: &mut DecodeCx<'_>,
     ) -> VortexResult<ArrayRef> {
         let arr = self.input.decode(rows, bufs, cx)?;
         if arr.dtype() == &self.target_dtype {
@@ -479,10 +479,10 @@ impl LeafNode for CastLeaf {
     }
 }
 
-/// Resolution rule for a single table-schema column in [`RemapFieldTable`].
+/// Resolution rule for a single table-schema column in [`RemapFieldSource`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FieldMapping {
-    /// Resolves to `file_col` in the underlying file [`FieldTable`], automatically inserting
+    /// Resolves to `file_col` in the underlying file [`FieldSource`], automatically inserting
     /// [`CastLeaf`] when the file column's [`DType`] differs from the table column's [`DType`].
     Physical(FieldId),
     /// Missing or partition column filled in 0 I/O via [`ConstantLeaf`] (`NULL`, Hive key, or
@@ -492,34 +492,34 @@ pub enum FieldMapping {
     RowId { base_row_id: u64 },
 }
 
-/// `O(K)` schema-evolution [`FieldTable`] wrapper mapping table-level [`FieldId`]s onto a physical
-/// file [`FieldTable`], injecting [`ConstantLeaf`], [`RowIdLeaf`], and [`CastLeaf`] widening on
+/// `O(K)` schema-evolution [`FieldSource`] wrapper mapping table-level [`FieldId`]s onto a physical
+/// file [`FieldSource`], injecting [`ConstantLeaf`], [`RowIdLeaf`], and [`CastLeaf`] widening on
 /// demand for ONLY projected/filtered columns.
 #[derive(Clone, Debug)]
-pub struct RemapFieldTable {
-    physical_fields: Arc<dyn FieldTable>,
+pub struct RemapFieldSource {
+    physical_fields: Arc<dyn FieldSource>,
     row_count: u64,
     table_dtype: DType,
     mappings: Arc<[FieldMapping]>,
 }
 
-impl RemapFieldTable {
-    /// Creates a [`RemapFieldTable`] for `table_dtype` (`DType::Struct`) and per-field `mappings`.
+impl RemapFieldSource {
+    /// Creates a [`RemapFieldSource`] for `table_dtype` (`DType::Struct`) and per-field `mappings`.
     pub fn new(
-        physical_fields: Arc<dyn FieldTable>,
+        physical_fields: Arc<dyn FieldSource>,
         row_count: u64,
         table_dtype: DType,
         mappings: Vec<FieldMapping>,
     ) -> VortexResult<Self> {
         let DType::Struct(fields, _) = &table_dtype else {
             vortex_bail!(
-                "RemapFieldTable requires DType::Struct table_dtype, got {:?}",
+                "RemapFieldSource requires DType::Struct table_dtype, got {:?}",
                 table_dtype
             );
         };
         if mappings.len() != fields.nfields() {
             vortex_bail!(
-                "RemapFieldTable mappings length {} != struct field count {}",
+                "RemapFieldSource mappings length {} != struct field count {}",
                 mappings.len(),
                 fields.nfields()
             );
@@ -579,7 +579,7 @@ impl RemapFieldTable {
             .collect()
     }
 
-    /// Wraps this [`RemapFieldTable`] into `Arc<Plan::Struct { row_count, fields }>`.
+    /// Wraps this [`RemapFieldSource`] into `Arc<Plan::Struct { row_count, fields }>`.
     #[must_use]
     pub fn into_plan(self) -> Arc<Plan> {
         let row_count = self.row_count;
@@ -590,7 +590,7 @@ impl RemapFieldTable {
     }
 }
 
-impl FieldTable for RemapFieldTable {
+impl FieldSource for RemapFieldSource {
     fn dtype(&self) -> &DType {
         &self.table_dtype
     }
@@ -608,9 +608,9 @@ impl FieldTable for RemapFieldTable {
         }
     }
 
-    fn fields(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
+    fn field_plans(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
         let DType::Struct(struct_fields, _) = &self.table_dtype else {
-            vortex_bail!("RemapFieldTable table_dtype is not Struct");
+            vortex_bail!("RemapFieldSource table_dtype is not Struct");
         };
         let requested = FieldMaskOps::resolve_struct_indices(&self.table_dtype, masks);
 
@@ -619,7 +619,7 @@ impl FieldTable for RemapFieldTable {
             FxHashMap::default()
         } else {
             self.physical_fields
-                .fields(&physical_masks)?
+                .field_plans(&physical_masks)?
                 .into_iter()
                 .collect()
         };
@@ -632,7 +632,7 @@ impl FieldTable for RemapFieldTable {
             let plan = match &self.mappings[t_idx] {
                 FieldMapping::Physical(src_id) => {
                     let src_plan = phys_plans.get(&src_id.0).ok_or_else(|| {
-                        vortex_err!("RemapFieldTable missing physical field {:?}", src_id)
+                        vortex_err!("RemapFieldSource missing physical field {:?}", src_id)
                     })?;
                     // A format can lower only the requested nested subfields. Keep
                     // that projected type when the declared field is unchanged.

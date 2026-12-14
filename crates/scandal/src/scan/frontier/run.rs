@@ -11,9 +11,9 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use super::run_source::{RunSource, ZoneRankingSource};
 use super::{Morsel, RowPlacement, SatisfactionBySlot, SubtreeContext, subtree};
-use crate::format::LayoutDemand;
+use crate::format::SubtreeDemand;
 use crate::kernel::Cursor;
-use crate::plan::{LazyNode, Plan, RowSequence, RowSet, RowSpan, SeekGranularity};
+use crate::plan::{LazyNode, PartitionSequence, Plan, RowSet, RowSpan, SeekGranularity};
 use crate::scan::SubtreeRanking;
 use crate::scan::planner::traversal::SubtreeStep;
 
@@ -93,7 +93,7 @@ impl PartitionRun {
     #[must_use]
     pub fn from_sequence(
         base_offset: u64,
-        sequence: &RowSequence,
+        sequence: &PartitionSequence,
         reverse: bool,
         seek_granularity: SeekGranularity,
     ) -> Self {
@@ -108,7 +108,10 @@ impl PartitionRun {
         )
     }
 
-    pub(crate) fn from_subtree(sequence: &RowSequence, subtree_context: SubtreeContext) -> Self {
+    pub(crate) fn from_subtree(
+        sequence: &PartitionSequence,
+        subtree_context: SubtreeContext,
+    ) -> Self {
         Self::new(
             RunSource::Partitions(sequence.clone()),
             subtree_context,
@@ -470,11 +473,11 @@ impl PartitionRun {
     pub(in crate::scan) fn next_step(&self, ordinal: usize) -> SubtreeStep {
         match self.source.children() {
             None => SubtreeStep::Recheck,
-            Some(RowSequence::Stored(children)) => SubtreeStep::for_plan(
+            Some(PartitionSequence::Stored(children)) => SubtreeStep::for_plan(
                 &children[self.physical_index(ordinal)],
                 !self.subtree_context.zone_rechecks.is_empty(),
             ),
-            Some(RowSequence::OnDemand(_)) => SubtreeStep::Expand,
+            Some(PartitionSequence::OnDemand(_)) => SubtreeStep::Expand,
         }
     }
 
@@ -490,13 +493,13 @@ impl PartitionRun {
         let physical_index = self.physical_index(ordinal);
         let sequence = self.source.children()?;
         let node = match sequence {
-            RowSequence::Stored(children) => {
+            PartitionSequence::Stored(children) => {
                 let Plan::Lazy(node) = children[physical_index].execution_data().as_ref() else {
                     return None;
                 };
                 Arc::clone(node)
             }
-            RowSequence::OnDemand(source) => {
+            PartitionSequence::OnDemand(source) => {
                 let node = source.file_descriptor(physical_index)?;
                 if node.dtype() != source.dtype() {
                     return None;
@@ -548,12 +551,12 @@ impl PartitionRun {
             .and_then(RowPlacement::delivery_row_range)
     }
 
-    /// Only on-demand materialization needs a query binding.
+    /// Only on-demand materialization needs a request binding.
     #[must_use]
     pub fn sequence_dtype(&self) -> Option<&DType> {
         match self.source.children()? {
-            RowSequence::Stored(_) => None,
-            RowSequence::OnDemand(source) => Some(source.dtype()),
+            PartitionSequence::Stored(_) => None,
+            PartitionSequence::OnDemand(source) => Some(source.dtype()),
         }
     }
 
@@ -563,7 +566,7 @@ impl PartitionRun {
     pub(crate) fn materialize_child(
         &self,
         ordinal: usize,
-        demand: Option<&LayoutDemand>,
+        demand: Option<&SubtreeDemand>,
     ) -> VortexResult<Option<(Option<Range<u64>>, Arc<Plan>)>> {
         if ordinal >= self.ordinal_count
             || self
@@ -574,7 +577,7 @@ impl PartitionRun {
             return Ok(None);
         }
         let child = self.child(ordinal)?;
-        let plan = child.materialize(demand)?;
+        let plan = child.partition_plan(demand)?;
         let mut row_placement = child.row_placement;
         row_placement.resolve(&plan, self.selection.is_some())?;
         Ok(Some((row_placement.delivery_row_range(), plan)))
@@ -612,7 +615,7 @@ impl RunChild<'_> {
             RunSource::Partitions(_) => {
                 subtree_context.residual_aggregate_rows.descend(span);
                 (
-                    span.local_selection(&selection.live_rows),
+                    span.selection_to_local(&selection.live_rows),
                     span.parent_row_range().start,
                 )
             }
@@ -626,7 +629,7 @@ impl RunChild<'_> {
         }))
     }
 
-    pub(crate) fn materialize(&self, demand: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
+    pub(crate) fn partition_plan(&self, demand: Option<&SubtreeDemand>) -> VortexResult<Arc<Plan>> {
         match &self.run.source {
             RunSource::Partitions(seq) => {
                 seq.discover_at(self.physical_index, self.parent_row_span, demand)

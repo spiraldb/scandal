@@ -62,13 +62,13 @@ use scandal::io::{
     ObjectSpec, PhysicalRead, PhysicalReadResult, ReadTarget,
 };
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
+use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
 use scandal::plan::{
     AggRequest, AggregateArgs, AggregateEmptyOptions, AggregateFnId, AggregateFnRef,
-    AggregateFnVTable, AggregateFnVTableExt, Arity, BoundExpression, ChildName, ColMask,
-    ExecutionArgs, FieldId, FieldMaskOps, FieldTable, LeafDecodeContext, LeafNode, NodeIo, Plan,
-    ReadBuffers, RowSet, ScalarEmptyOptions, ScalarFnExecutionResult, ScalarFnExprExt, ScalarFnId,
-    ScalarFnVTable, ShareId, ZoneBounds, ZoneSelection, ZoneSource, and, col, eq, lit, not, pack,
+    AggregateFnVTable, AggregateFnVTableExt, Arity, BoundExpression, ChildName, ColMask, DecodeCx,
+    ExecutionArgs, FieldId, FieldMaskOps, FieldSource, IoCx, LeafNode, Plan, ReadBuffers, RowSet,
+    ScalarEmptyOptions, ScalarFnExecutionResult, ScalarFnExprExt, ScalarFnId, ScalarFnVTable,
+    ShareId, ZoneBounds, ZoneSelection, ZoneSource, and, col, eq, lit, not, pack,
 };
 
 fn make_exec_ctx() -> ExecutionCtx {
@@ -644,7 +644,7 @@ impl LeafNode for IoBackedArrayLeaf {
         &self,
         rows: &RowSet,
         bufs: &ReadBuffers,
-        _cx: &mut LeafDecodeContext<'_>,
+        _cx: &mut DecodeCx<'_>,
     ) -> VortexResult<ArrayRef> {
         let target = ReadTarget::new(self.object, ByteRead::range(self.offset, self.len_bytes));
         vortex_ensure!(
@@ -670,12 +670,15 @@ struct TwoColTable {
     c1: Arc<Plan>,
 }
 
-impl FieldTable for TwoColTable {
+impl FieldSource for TwoColTable {
     fn dtype(&self) -> &DType {
         &self.dtype
     }
 
-    fn fields(&self, masks: &[scandal::plan::FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
+    fn field_plans(
+        &self,
+        masks: &[scandal::plan::FieldMask],
+    ) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
         let mut out = Vec::new();
         for idx in FieldMaskOps::resolve_struct_indices(&self.dtype, masks) {
             match idx {
@@ -704,7 +707,7 @@ impl ZoneSource for TestFloatZoneSource {
         input: &BoundExpression,
         agg: &AggregateFnRef,
         stat_dtype: &DType,
-        _io: &mut NodeIo<'_>,
+        _io: &mut IoCx<'_>,
     ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
         if !FieldMaskOps::pure_field_path(input).is_some_and(|fp| fp.parts().is_empty()) {
             return Box::pin(async { Ok(None) });
@@ -718,7 +721,7 @@ impl ZoneSource for TestFloatZoneSource {
         &'a self,
         req: &'a AggRequest,
         live_zones: &'a ZoneSelection,
-        _io: &'a mut NodeIo<'_>,
+        _io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
         let zones = &self.zones;
         Box::pin(async move {
@@ -757,9 +760,9 @@ fn drive_scan_sans_io(
 
     for _ in 0..64 {
         match worker.step()? {
-            WorkerProgress::Batch(arr) => batches.push(arr),
-            WorkerProgress::Done => break,
-            WorkerProgress::Yield | WorkerProgress::Blocked(_) => {}
+            ScanWorkerProgress::Batch(arr) => batches.push(arr),
+            ScanWorkerProgress::Done => break,
+            ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => {}
         }
         scratch_reads.clear();
         scan.scheduler().take_reads(32, &mut scratch_reads);

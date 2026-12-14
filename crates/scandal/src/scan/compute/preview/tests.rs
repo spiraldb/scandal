@@ -6,10 +6,10 @@ use vortex_array::ArrayRef;
 use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
-use crate::format::LayoutDemand;
+use crate::format::SubtreeDemand;
 use crate::io::{ByteRead, FetchPriority, IoIntent, IoRequest, ObjectId, ReadTarget};
 use crate::plan::{
-    FieldMask, LeafDecodeContext, LeafNode, ListMapping, PartitionRowIndex, PartitionSource, Plan,
+    DecodeCx, FieldMask, LeafNode, ListMapping, PartitionRowIndex, PartitionSource, Plan,
     ReadBuffers, RowSet,
 };
 
@@ -52,12 +52,7 @@ impl LeafNode for Pages {
         }
     }
 
-    fn decode(
-        &self,
-        _: &RowSet,
-        _: &ReadBuffers,
-        _: &mut LeafDecodeContext<'_>,
-    ) -> VortexResult<ArrayRef> {
+    fn decode(&self, _: &RowSet, _: &ReadBuffers, _: &mut DecodeCx<'_>) -> VortexResult<ArrayRef> {
         vortex_bail!("preview attempted to decode")
     }
 }
@@ -81,7 +76,7 @@ impl PartitionSource for Virtual {
         Some(self)
     }
 
-    fn materialize(&self, idx: usize, _: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
+    fn partition_plan(&self, idx: usize, _: Option<&SubtreeDemand>) -> VortexResult<Arc<Plan>> {
         assert!(self.opened.fetch_add(1, Ordering::Relaxed) < MAX_NODES);
         if self.poison == Some(idx) {
             vortex_bail!("cannot lower partition {idx}")
@@ -101,7 +96,7 @@ impl PartitionRowIndex for Virtual {
         self.partition_count() as u64
     }
 
-    fn child_row_range(&self, idx: usize) -> Range<u64> {
+    fn partition_row_range(&self, idx: usize) -> Range<u64> {
         idx as u64..idx as u64 + 1
     }
 }

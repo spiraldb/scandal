@@ -1,4 +1,6 @@
-//! Scan-resistant, frequency-aware `S3FifoCache<K, V>` with a protected pinned metadata/dict tier.
+//! [S3-FIFO](https://www.pdl.cmu.edu/PDL-FTP/Storage/FIFOqueues-SOSP23_abs.shtml) is a cache
+//! eviction algorithm with three FIFO queues (Small, Main and Ghost). It works with local
+//! and remote data and has no dependency on Amazon S3.
 //!
 //! Implements the S3-FIFO eviction algorithm (Yang et al., SOSP '23) augmented with a **Pinned Tier**
 //! for index/dictionary metadata (`Footer`, `ZoneMap`, `Bloom`, `DictValues`):
@@ -470,7 +472,10 @@ struct S3FifoShard<K, V> {
     state: RwLock<S3FifoShardState<K, V>>,
 }
 
-/// Thread-safe sharded `S3-FIFO` cache with a protected pinned metadata/dictionary tier.
+/// Thread-safe sharded cache using the S3-FIFO eviction algorithm.
+///
+/// The cache is independent of the storage backend. It requires no Amazon S3 service or SDK.
+/// A separate pinned tier reserves space for metadata and dictionaries.
 ///
 /// Designed for `RandomProbe` and point-lookup workloads where hot index/dictionary pages and
 /// Zipfian working-set data segments must survive interleaved cold scan/point-probe bursts.

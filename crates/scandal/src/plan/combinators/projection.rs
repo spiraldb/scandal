@@ -11,13 +11,13 @@ use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use crate::compile::mask::rebind_bound_expr_to_dtype;
-use crate::format::LayoutDemand;
+use crate::format::SubtreeDemand;
 use crate::plan::{
-    BoundExpression, EvidenceCost, Field, FieldId, FieldMask, FieldMaskOps, IndexEvidence,
-    MetadataRequest, NodeIo, PartitionRowIndex, PartitionSource, Plan, RowSequence, SecondaryIndex,
+    BoundExpression, EvidenceCost, Field, FieldId, FieldMask, FieldMaskOps, IndexEvidence, IoCx,
+    MetadataRequest, PartitionRowIndex, PartitionSequence, PartitionSource, Plan, SecondaryIndex,
 };
 
-use super::{CastLeaf, FieldMapping, RemapFieldTable};
+use super::{CastLeaf, FieldMapping, RemapFieldSource};
 
 #[derive(Debug)]
 pub(crate) struct SchemaProjection {
@@ -28,7 +28,7 @@ pub(crate) struct SchemaProjection {
 
 impl SchemaProjection {
     /// Resolve names and types before any file I/O. Equal schemas keep the
-    /// original format's evidence and query pushdown path.
+    /// original format's evidence and request pushdown path.
     pub(crate) fn try_new(table: &DType, physical: &DType) -> VortexResult<Option<Arc<Self>>> {
         if table == physical {
             return Ok(None);
@@ -94,7 +94,7 @@ impl SchemaProjection {
 
     /// Supply the physical inputs, keeping the output and any residual
     /// predicate above the projection. Missing fields are constants.
-    pub(crate) fn input_demand(&self, demand: &LayoutDemand, prune: bool) -> LayoutDemand {
+    pub(crate) fn input_demand(&self, demand: &SubtreeDemand, prune: bool) -> SubtreeDemand {
         let mut masks = demand.field_masks().to_vec();
         if let DType::Struct(fields, _) = &self.physical {
             masks.retain(|mask| match mask {
@@ -155,7 +155,7 @@ impl SchemaProjection {
             Plan::Lazy(node) if self.mappings.is_some() => {
                 Ok(Arc::new(Plan::Lazy(self.project_node(Arc::clone(node)))))
             }
-            Plan::Struct { row_count, fields } => Ok(RemapFieldTable {
+            Plan::Struct { row_count, fields } => Ok(RemapFieldSource {
                 physical_fields: Arc::clone(fields),
                 row_count: *row_count,
                 table_dtype: self.table.clone(),
@@ -193,14 +193,14 @@ impl SchemaProjection {
             Plan::Empty { .. } => Ok(Arc::new(Plan::Empty {
                 dtype: self.table.clone(),
             })),
-            Plan::RowSequence(RowSequence::Stored(children)) => {
+            Plan::Concat(PartitionSequence::Stored(children)) => {
                 let children = children
                     .iter()
                     .map(|child| self.apply(child))
                     .collect::<VortexResult<_>>()?;
                 Plan::try_from_partitions(self.table.clone(), children)
             }
-            Plan::RowSequence(RowSequence::OnDemand(sequence)) => {
+            Plan::Concat(PartitionSequence::OnDemand(sequence)) => {
                 Ok(Plan::from_partition_source(Arc::new(ProjectedPartitions {
                     source: Arc::clone(sequence),
                     projection: Arc::clone(self),
@@ -269,7 +269,7 @@ impl SecondaryIndex for ProjectedIndex {
         &'a self,
         predicate: &'a BoundExpression,
         rows: Range<u64>,
-        io: &'a mut NodeIo<'_>,
+        io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {
         if !self.compatible(predicate) {
             return Box::pin(async { Ok(IndexEvidence::Unknown) });
@@ -310,12 +310,16 @@ impl PartitionSource for ProjectedPartitions {
             .partition_ranking_hints(&self.projection.rebind(request)?, ordinals)
     }
 
-    fn materialize(&self, idx: usize, demand: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
+    fn partition_plan(
+        &self,
+        idx: usize,
+        demand: Option<&SubtreeDemand>,
+    ) -> VortexResult<Arc<Plan>> {
         let projection = &self.projection;
         let input = demand
             .filter(|_| projection.mappings.is_some())
             .map(|demand| projection.input_demand(demand, true));
-        projection.apply(&self.source.materialize(idx, input.as_ref())?)
+        projection.apply(&self.source.partition_plan(idx, input.as_ref())?)
     }
 }
 

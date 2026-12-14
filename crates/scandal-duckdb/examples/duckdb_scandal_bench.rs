@@ -19,9 +19,9 @@ use scandal::host::{HostIoDriver, LocalFileDriver};
 use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::kernel::CoalesceConfig;
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
+use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
 use scandal::plan::{
-    ColMask, CompareOperator, FieldId, FloatOrder, NodeIo, ScalarCompareMode, bound,
+    ColMask, CompareOperator, FieldId, FloatOrder, IoCx, ScalarCompareMode, bound,
 };
 use scandal_duckdb::{ConnectionRef, Database, ExtractedValue};
 use scandal_duckdb_format::DuckDbDatabase;
@@ -341,7 +341,7 @@ fn run_direct_scandal_vs_duckdb(
     open_drv.insert(obj_id, Arc::clone(&file), file_len);
     let scope = open_sched.scope();
     let mut io_sess = scope.session();
-    let mut node_io = NodeIo::new(&scope, &mut io_sess);
+    let mut node_io = IoCx::new(&scope, &mut io_sess);
 
     let db = {
         let mut pinned = Box::pin(DuckDbDatabase::open(obj_id, &mut node_io));
@@ -414,14 +414,14 @@ fn run_direct_scandal_vs_duckdb(
         let mut total = 0_i64;
         loop {
             match w.step()? {
-                WorkerProgress::Batch(arr) => {
+                ScanWorkerProgress::Batch(arr) => {
                     total +=
                         i64::try_from(arr.len()).map_err(|_| vortex_err!("batch len overflow"))?;
                 }
-                WorkerProgress::Yield | WorkerProgress::Blocked(_) => {
+                ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => {
                     let _ = drv.drive_sync(&sched, 32);
                 }
-                WorkerProgress::Done => break,
+                ScanWorkerProgress::Done => break,
             }
         }
         Ok(total)
@@ -472,7 +472,7 @@ fn run_direct_scandal_vs_duckdb(
         let mut sum = 0_i64;
         loop {
             match w.step()? {
-                WorkerProgress::Batch(arr) => {
+                ScanWorkerProgress::Batch(arr) => {
                     let struct_arr = arr.execute::<StructArray>(&mut exec_ctx)?;
                     let c0 = struct_arr
                         .unmasked_field(0)
@@ -486,10 +486,10 @@ fn run_direct_scandal_vs_duckdb(
                         sum += a + b;
                     }
                 }
-                WorkerProgress::Yield | WorkerProgress::Blocked(_) => {
+                ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => {
                     let _ = drv.drive_sync(&sched, 32);
                 }
-                WorkerProgress::Done => break,
+                ScanWorkerProgress::Done => break,
             }
         }
         Ok(sum)

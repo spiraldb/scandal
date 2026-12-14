@@ -74,7 +74,7 @@ impl Preview {
                 {
                     return None;
                 }
-                for (index, child) in fields.fields(masks).ok()? {
+                for (index, child) in fields.field_plans(masks).ok()? {
                     let name = schema.field_name(index)?;
                     let projected = FieldMaskOps::step(masks, &Field::Name(name.clone()));
                     self.visit(&child, rows, &projected)?;
@@ -85,7 +85,7 @@ impl Preview {
                     self.visit(&validity, rows, &[FieldMask::All])?;
                 }
             }
-            Plan::RowSequence(seq) => {
+            Plan::Concat(seq) => {
                 // Reject oversized whole-domain previews without even
                 // opening the first partition. Sparse selections can seek.
                 if seq.partition_count() > self.remaining
@@ -99,7 +99,7 @@ impl Preview {
                         return None;
                     }
                     let part = part.ok()?;
-                    let child = part.materialize(None).ok()?;
+                    let child = part.partition_plan(None).ok()?;
                     self.visit(&child, part.local_rows(), masks)?;
                 }
             }

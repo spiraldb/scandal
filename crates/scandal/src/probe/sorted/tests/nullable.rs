@@ -17,7 +17,7 @@ use crate::io::{
 };
 use crate::kernel::{CompositeKeySpec, SortKeyColumn, SortOrder};
 use crate::plan::{
-    ColMask, FieldId, FieldMask, FieldTable, LeafDecodeContext, LeafNode, Plan, ReadBuffers, RowSet,
+    ColMask, DecodeCx, FieldId, FieldMask, FieldSource, LeafNode, Plan, ReadBuffers, RowSet,
 };
 use crate::probe::sorted::{MatchMode, SortedProbe, SortedProbeOrderMode};
 use crate::scan::worker::WORKER_SESSION;
@@ -47,7 +47,7 @@ impl LeafNode for ParentValidity {
         &self,
         rows: &RowSet,
         bufs: &ReadBuffers,
-        _cx: &mut LeafDecodeContext<'_>,
+        _cx: &mut DecodeCx<'_>,
     ) -> VortexResult<ArrayRef> {
         let bytes = bufs
             .get(&self.0)
@@ -64,13 +64,13 @@ struct NullablePair {
     validity: Arc<Plan>,
 }
 
-impl FieldTable for NullablePair {
+impl FieldSource for NullablePair {
     fn dtype(&self) -> &DType {
         self.columns.dtype()
     }
 
-    fn fields(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
-        self.columns.fields(masks)
+    fn field_plans(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
+        self.columns.field_plans(masks)
     }
 
     fn validity(&self) -> VortexResult<Option<Arc<Plan>>> {

@@ -12,10 +12,10 @@ use parquet::arrow::ArrowWriter;
 use parquet::file::metadata::ParquetMetaDataReader;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet::schema::types::ColumnPath;
-use scandal::format::{ExpansionRequest, LayoutRequirements};
+use scandal::format::{ExpansionRequest, ScanRequirements};
 use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::operator::scan::ScanRequest;
-use scandal::plan::{FieldMask, FieldPath, LazyNode, NodeIo, Plan, col, eq, gt_eq, lit};
+use scandal::plan::{FieldMask, FieldPath, IoCx, LazyNode, Plan, col, eq, gt_eq, lit};
 use scandal_parquet::{ParquetIoPump, ParquetLazyFileNode, ParquetMetadataLoader, ParquetSession};
 use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
@@ -85,7 +85,7 @@ fn expand_with_demand(
 ) -> VortexResult<(Arc<Plan>, usize)> {
     let scope = scheduler.scope();
     let mut session = scope.session();
-    let mut io = NodeIo::new(&scope, &mut session);
+    let mut io = IoCx::new(&scope, &mut session);
     let mut fut = node.expand(&request, &mut io);
     let mut cx = Context::from_waker(Waker::noop());
     let mut reads = 0;
@@ -214,9 +214,9 @@ fn lazy_file_prunes_only_when_the_request_can_compact_rows() -> VortexResult<()>
     let (aligned, _) = expand_with_demand(
         &node,
         query
-            .with_requirements(LayoutRequirements {
+            .with_requirements(ScanRequirements {
                 row_address: true,
-                ..LayoutRequirements::default()
+                ..ScanRequirements::default()
             })
             .for_expansion(scandal::compile::EvidenceEvaluator::default_session()),
         &sched,

@@ -10,10 +10,10 @@ use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_error::VortexResult;
 
 use super::PlanPart;
-use crate::format::{ExpandedFile, ExpansionRequest, LayoutDemand, ZonePruningCounters};
+use crate::format::{ExpandedFile, ExpansionRequest, SubtreeDemand, ZonePruningCounters};
 use crate::io::{IoLimits, IoScheduler, ObjectBinding, ObjectId, ObjectSpec};
 use crate::operator::scan::ScanRequest;
-use crate::plan::{LazyLayout, LazyNode, NodeIo, PartitionRowIndex, PartitionSource, Plan};
+use crate::plan::{IoCx, LazyLayout, LazyNode, PartitionRowIndex, PartitionSource, Plan};
 
 mod validation;
 
@@ -48,7 +48,7 @@ impl LazyNode for Piece {
     fn expand<'a>(
         &'a self,
         request: &'a ExpansionRequest,
-        io: &'a mut NodeIo<'_>,
+        io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         let plan = Arc::new(match self.planned {
             0 => Plan::Empty { dtype: int() },
@@ -73,18 +73,14 @@ impl LazyNode for Piece {
 struct Pieces(Arc<Plan>);
 
 impl Pieces {
-    async fn plan(
-        &self,
-        request: &ExpansionRequest,
-        io: &mut NodeIo<'_>,
-    ) -> VortexResult<Arc<Plan>> {
+    async fn plan(&self, request: &ExpansionRequest, io: &mut IoCx<'_>) -> VortexResult<Arc<Plan>> {
         self.0.expand_files(request, io, 2).await
     }
 
     async fn parts(
         &self,
         request: &ExpansionRequest,
-        io: &mut NodeIo<'_>,
+        io: &mut IoCx<'_>,
     ) -> VortexResult<Vec<PlanPart>> {
         self.0.expand_parts(request, io, 2).await
     }
@@ -106,7 +102,7 @@ impl LazyNode for Pieces {
     fn expand<'a>(
         &'a self,
         request: &'a ExpansionRequest,
-        io: &'a mut NodeIo<'_>,
+        io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         self.plan(request, io).boxed()
     }
@@ -114,7 +110,7 @@ impl LazyNode for Pieces {
     fn expand_parts<'a>(
         &'a self,
         request: &'a ExpansionRequest,
-        io: &'a mut NodeIo<'_>,
+        io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<PlanPart>>> {
         self.parts(request, io).boxed()
     }
@@ -155,7 +151,7 @@ fn parts_place_pruned_and_nested_pieces_in_the_row_domain() -> VortexResult<()> 
     let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
     let scope = scheduler.scope();
     let mut session = scope.session();
-    let mut io = NodeIo::new(&scope, &mut session);
+    let mut io = IoCx::new(&scope, &mut session);
     let request = ScanRequest::new(None, crate::plan::Emit::project_all(&int()))
         .for_expansion(crate::compile::EvidenceEvaluator::default_session());
     let parts = table
@@ -194,9 +190,9 @@ fn estimated_children_cannot_assign_addresses_even_when_the_estimate_is_zero() -
     let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
     let scope = scheduler.scope();
     let mut session = scope.session();
-    let mut io = NodeIo::new(&scope, &mut session);
+    let mut io = IoCx::new(&scope, &mut session);
     let request = ScanRequest::new(None, crate::plan::Emit::project_all(&int()))
-        .with_requirements(crate::format::LayoutRequirements {
+        .with_requirements(crate::format::ScanRequirements {
             row_address: true,
             ..Default::default()
         })
@@ -237,7 +233,7 @@ fn sparse_addresses_match_flattened_rows_across_empty_boundaries() -> VortexResu
     };
     let shape = [0, 4, 0, 0, 1, 2, 0, 5, 0];
     let root = Plan::try_from_partitions(int(), shape.into_iter().map(leaf).collect())?;
-    let Plan::RowSequence(children) = root.as_ref() else {
+    let Plan::Concat(children) = root.as_ref() else {
         unreachable!()
     };
     let oracle: Vec<_> = shape
@@ -246,9 +242,13 @@ fn sparse_addresses_match_flattened_rows_across_empty_boundaries() -> VortexResu
         .flat_map(|(index, n)| std::iter::repeat_n(index, n as usize))
         .collect();
     for (row, &index) in oracle.iter().enumerate() {
-        assert_eq!(children.child_index_at_row(row as u64), Some(index));
+        assert_eq!(children.partition_index_at_row(row as u64), Some(index));
     }
-    assert!(children.child_index_at_row(oracle.len() as u64).is_none());
+    assert!(
+        children
+            .partition_index_at_row(oracle.len() as u64)
+            .is_none()
+    );
     let parts = children.locate_rows(&[11, 0, 7, 4, 4])?;
     assert_eq!(
         parts
@@ -288,9 +288,9 @@ fn addressed_children_retain_host_binding_and_absolute_offsets() -> VortexResult
     let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
     let scope = scheduler.scope().with_object_binding(registry.clone());
     let mut session = scope.session();
-    let mut io = NodeIo::new(&scope, &mut session);
+    let mut io = IoCx::new(&scope, &mut session);
     let request = ScanRequest::new(None, crate::plan::Emit::project_all(&int()))
-        .with_requirements(crate::format::LayoutRequirements {
+        .with_requirements(crate::format::ScanRequirements {
             row_address: true,
             ..Default::default()
         })
@@ -326,7 +326,7 @@ impl LazyNode for DeferredFile {
     fn expand<'a>(
         &'a self,
         request: &'a ExpansionRequest,
-        io: &'a mut NodeIo<'_>,
+        io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         async move {
             let gate = self.1.lock().take();
@@ -341,7 +341,7 @@ impl LazyNode for DeferredFile {
     fn expand_parts<'a>(
         &'a self,
         request: &'a ExpansionRequest,
-        io: &'a mut NodeIo<'_>,
+        io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<PlanPart>>> {
         async move {
             let plan = self.expand(request, io).await?;
@@ -363,7 +363,11 @@ impl PartitionSource for Catalog {
         const { &DType::Primitive(PType::I64, Nullability::NonNullable) }
     }
 
-    fn materialize(&self, index: usize, demand: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
+    fn partition_plan(
+        &self,
+        index: usize,
+        demand: Option<&SubtreeDemand>,
+    ) -> VortexResult<Arc<Plan>> {
         assert!(demand.is_none());
         self.0.fetch_add(1, Ordering::Relaxed);
         let (rows, planned) = [(3, 0), (2, 1), (5, 5)][index];
@@ -385,7 +389,7 @@ fn deferred_files_keep_physical_prefixes_across_pruning_and_reordering() -> Vort
     let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
     let scope = scheduler.scope().with_object_binding(registry.clone());
     let mut session = scope.session();
-    let mut io = NodeIo::new(&scope, &mut session);
+    let mut io = IoCx::new(&scope, &mut session);
     let request = ScanRequest::new(None, crate::plan::Emit::project_all(&int()))
         .for_expansion(crate::compile::EvidenceEvaluator::default_session());
     let catalog = Arc::new(Catalog::default());
@@ -433,11 +437,11 @@ impl PartitionSource for PlacedFiles {
         Some(self)
     }
 
-    fn materialize(&self, index: usize, _: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
+    fn partition_plan(&self, index: usize, _: Option<&SubtreeDemand>) -> VortexResult<Arc<Plan>> {
         if index == 0 && self.prune_first {
             return Ok(Arc::new(Plan::Empty { dtype: int() }));
         }
-        let range = self.child_row_range(index);
+        let range = self.partition_row_range(index);
         let rows = range.end - range.start;
         Ok(lazy(Piece {
             rows,
@@ -451,7 +455,7 @@ impl PartitionRowIndex for PlacedFiles {
         5
     }
 
-    fn child_row_range(&self, index: usize) -> Range<u64> {
+    fn partition_row_range(&self, index: usize) -> Range<u64> {
         [0..2, 2..5][index].clone()
     }
 }
@@ -462,9 +466,9 @@ fn positions_do_not_imply_files_are_already_open() -> VortexResult<()> {
     let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
     let scope = scheduler.scope();
     let mut session = scope.session();
-    let mut io = NodeIo::new(&scope, &mut session);
+    let mut io = IoCx::new(&scope, &mut session);
     let request = ScanRequest::new(None, crate::plan::Emit::project_all(&int()))
-        .with_requirements(crate::format::LayoutRequirements {
+        .with_requirements(crate::format::ScanRequirements {
             row_address: true,
             ..Default::default()
         })
@@ -507,7 +511,7 @@ fn inspecting_an_expansion_before_publication_counts_its_pruning_once() -> Vorte
     let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
     let scope = scheduler.scope();
     let mut session = scope.session();
-    let mut io = NodeIo::new(&scope, &mut session);
+    let mut io = IoCx::new(&scope, &mut session);
     let counts = Arc::new(ZonePruningCounters::default());
     let request = ScanRequest::new(None, crate::plan::Emit::project_all(&int()))
         .for_expansion(crate::compile::EvidenceEvaluator::default_session())

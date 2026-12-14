@@ -12,8 +12,8 @@ use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_bail};
 
 use crate::plan::{
-    AggRequest, FieldId, FieldMaskOps, NodeIo, NodeTask, Plan, PreloadedDeletes, RowSet,
-    ZoneBounds, ZoneSelection, ZoneSource,
+    AggRequest, FieldId, FieldMaskOps, IoCx, NodeTask, Plan, PreloadedDeletes, RowSet, ZoneBounds,
+    ZoneSelection, ZoneSource,
 };
 
 use super::decode::unwrap_top_struct;
@@ -35,7 +35,7 @@ impl ZoneSource for PerColumnStructZoneSource {
         &'a self,
         req: &'a AggRequest,
         mask: &'a ZoneSelection,
-        io: &'a mut NodeIo<'_>,
+        io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
         let Some(col_id) = req.top_field_id() else {
             return Box::pin(async move { Ok(vec![None; mask.selected_count()]) });
@@ -92,7 +92,7 @@ impl RandomProbe {
                             let col_indices: Vec<usize> = key_cols.iter().map(|c| c.0).collect();
                             let masks =
                                 FieldMaskOps::from_field_indices(fields.dtype(), &col_indices);
-                            if let Ok(fetched) = fields.fields(&masks) {
+                            if let Ok(fetched) = fields.field_plans(&masks) {
                                 let mut col_evs: FxHashMap<FieldId, (DType, Arc<dyn ZoneSource>)> =
                                     FxHashMap::default();
                                 let mut common_bounds: Option<ZoneBounds> = None;

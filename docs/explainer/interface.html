@@ -27,13 +27,13 @@ FROM orders
 WHERE country = &#x27;US&#x27;
   AND quantity &gt; 10</code></pre>
     <p>An Iceberg snapshot identifies a version of a table. Here a manifest lists two Parquet files. H contains 96 shipments to the UK, and P contains eight shipments with a mix of destinations. Because the manifest records H’s destination, the scan can exclude H before requesting its contents.</p>
-    <p>The <a class="term" data-term="layout" href="glossary.html#g-layout">layout</a> represents this organization as a tree. A <code>RowSequence</code> describes data split into successive groups of rows. A <code>Lazy</code> node describes how to discover a child. Here the scan opens P and leaves H unexpanded.</p>
-    <pre><code>RowSequence                   snapshot
+    <p>The <a class="term" data-term="layout" href="glossary.html#g-layout">layout</a> represents this organization as a tree. A <code>PartitionSequence</code> describes data split into successive groups of rows. A <code>Lazy</code> node describes how to discover a child. Here the scan opens P and leaves H unexpanded.</p>
+    <pre><code>PartitionSequence                   snapshot
 └─ Lazy                        manifest
-   └─ RowSequence              data files
+   └─ PartitionSequence              data files
       ├─ Lazy H                UK, 96 rows
       └─ Lazy P                Parquet, 8 rows
-         └─ RowSequence        row groups
+         └─ PartitionSequence        row groups
             └─ Zoned           row group statistics
                └─ Struct       columns
                   ├─ Dict      country
@@ -49,7 +49,7 @@ WHERE country = &#x27;US&#x27;
     <p>We call the translation from a format’s structures into these common nodes <a class="term" data-term="lowering" href="glossary.html#g-lowering">lowering</a>. Each format supplies its own <a class="term" data-term="lowerer" href="glossary.html#g-lowerer">lowerer</a>. A pleasant consequence is that the code that selects rows from a sequence works equally well on a list of files, a set of Parquet row groups or the chunks of a Vortex array.</p>
 
     <h3 id="horizontal">Row partitions and field boundaries</h3>
-    <p>A <code>RowSequence</code> partitions rows horizontally. To find row 5 in two successive groups of four rows, ScanDAL subtracts the first group’s extent and requests row 1 from the second. A <code>Struct</code> partitions the same rows vertically. Projecting row 5 requests position 5 from each selected field, even if their storage boundaries differ.</p>
+    <p>A <code>PartitionSequence</code> partitions rows horizontally. To find row 5 in two successive groups of four rows, ScanDAL subtracts the first group’s extent and requests row 1 from the second. A <code>Struct</code> partitions the same rows vertically. Projecting row 5 requests position 5 from each selected field, even if their storage boundaries differ.</p>
     <pre><code>Position    0 1 2 3 4 5 6 7
 Country    [0 1 2][3 4 5 6 7]
 Quantity   [0 1][2 3][4 5][6 7]
@@ -83,11 +83,11 @@ Price      [0 1 2 3][4 5 6 7]</code></pre>
     <p>With two files, a <code>PartitionList</code> can hold a reference to each child. With a billion files, even 16 bytes per reference and its associated state take 16 GB before the first file opens. A <code>PartitionSource</code> can instead expose a directory and construct a child only when the scan requests it.</p>
     <p>A directly addressed directory can locate a child without visiting its predecessors. A linked directory may need to traverse every preceding page. Either representation can bound the number of descriptors in memory.</p>
     <p><code>partition_count()</code> can return a billion even when the directory has no exact <code>row_index()</code>. Knowing how many files it lists tells us little about how many rows each contains. Even a zero estimate leaves discovery outstanding.</p>
-    <pre><code>let child = partitions.materialize(index, Some(&amp;demand))?;
+    <pre><code>let child = partitions.partition_plan(index, Some(&amp;demand))?;
 let decision = node.prune(&amp;demand);</code></pre>
-    <p>These synchronous operations receive only the local <code>LayoutDemand</code>. A child can itself be lazy. Only <code>PruneDecision::CannotMatch</code> rules it out at this boundary. Asynchronous discovery can request bytes and use executable predicates.</p>
+    <p>These synchronous operations receive only the local <code>SubtreeDemand</code>. A child can itself be lazy. Only <code>PruneDecision::CannotMatch</code> rules it out at this boundary. Asynchronous discovery can request bytes and use executable predicates.</p>
     <pre><code>let plan = node.expand(&amp;expansion, &amp;mut io).await?;</code></pre>
-    <p>The engine supplies a scoped <code>ExpansionRequest</code> and a separate <code>NodeIo</code>. Standalone callers that need one snapshot for several files can call <code>request.for_expansion(&amp;session)</code> once and reuse it.</p>
+    <p>The engine supplies a scoped <code>ExpansionRequest</code> and a separate <code>IoCx</code>. Standalone callers that need one snapshot for several files can call <code>request.for_expansion(&amp;session)</code> once and reuse it.</p>
     <p>An unordered request for one row can open a bounded set of children and use the first match. For a complete aggregate the cursor keeps advancing until every child contributes or is ruled out. If the manifest has no country facts, even H’s footer may be necessary.</p>
 
     <h2 id="request">One layout, multiple queries</h2>

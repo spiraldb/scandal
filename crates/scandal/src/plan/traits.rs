@@ -75,7 +75,7 @@ pub struct ShareId(pub u64);
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SlotId(pub usize);
 
-/// Column / field ordinal within a `FieldTable`.
+/// Column / field ordinal within a `FieldSource`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct FieldId(pub usize);
 
@@ -180,7 +180,7 @@ impl ConjunctSatisfaction {
                     };
                     sat.intersect_range(rows.start..rows.end.min(end))
                 } else {
-                    RowSpan::new(offset..end).local_selection(sat)
+                    RowSpan::new(offset..end).selection_to_local(sat)
                 };
                 let relevant = shifted.intersect(local_live);
                 if relevant.is_empty() {
@@ -377,7 +377,7 @@ impl FieldMaskOps {
             .all(|child| Self::unchanged_inputs(child, schemas))
     }
 
-    /// Resolve a direct column against the schema that owns its statistics. Query ordinals
+    /// Resolve a direct column against the schema that owns its statistics. Request ordinals
     /// may differ after projection or reordering. A nullable parent can introduce nulls
     /// absent from child statistics, and a nested path needs its own evidence.
     #[must_use]
@@ -553,14 +553,14 @@ impl From<FieldPathSet> for ColMask {
 
 /// Plan-facing I/O context passed to async plug-in methods.
 #[derive(Debug)]
-pub struct NodeIo<'a> {
+pub struct IoCx<'a> {
     scope: &'a IoScope,
     session: &'a mut IoSession,
     pub(super) task_inputs: Option<&'a Arc<TaskInputs>>,
     late_mat_gate: crate::kernel::LateMatCostGate,
 }
 
-impl<'a> NodeIo<'a> {
+impl<'a> IoCx<'a> {
     /// Borrow the issuing scope and its session for a format operation.
     #[must_use]
     pub fn new(scope: &'a IoScope, session: &'a mut IoSession) -> Self {
@@ -1070,13 +1070,13 @@ impl ReadBuffers {
 
 /// Plan-facing evaluation context passed to `LeafNode::decode`.
 #[derive(Debug)]
-pub struct LeafDecodeContext<'a> {
+pub struct DecodeCx<'a> {
     canonical_slots: &'a CanonicalSlots,
     col_cache: &'a mut ColumnCache,
 }
 
-impl<'a> LeafDecodeContext<'a> {
-    /// Creates a new `LeafDecodeContext` with shared `CanonicalSlots` and morsel-local `ColumnCache`.
+impl<'a> DecodeCx<'a> {
+    /// Creates a new `DecodeCx` with shared `CanonicalSlots` and morsel-local `ColumnCache`.
     #[must_use]
     pub fn new(canonical_slots: &'a CanonicalSlots, col_cache: &'a mut ColumnCache) -> Self {
         Self {
@@ -2014,7 +2014,7 @@ pub trait LeafNode: Send + Sync + fmt::Debug + 'static {
         &self,
         rows: &RowSet,
         bufs: &ReadBuffers,
-        cx: &mut LeafDecodeContext<'_>,
+        cx: &mut DecodeCx<'_>,
     ) -> VortexResult<ArrayRef>;
     /// Optional compressed/sorted key probe returning surviving row ordinals within this leaf.
     fn probe_sorted(
@@ -2049,21 +2049,21 @@ pub enum PruneDecision {
     /// Fragment may contain matching rows and must be expanded.
     #[default]
     MayMatch,
-    /// Fragment is provably falsified by the query and can be skipped without calling `expand`.
+    /// Fragment is provably falsified by the request and can be skipped without calling `expand`.
     CannotMatch,
 }
 
-/// Open a file's physical metadata independently of query planning.
+/// Open a file's physical metadata independently of request planning.
 /// Only the host's metadata observer crosses this boundary. Filters, deletes
 /// and projections belong to the subsequent expansion, which may use a
-/// newer generation of the query.
+/// newer generation of the request.
 pub trait FileDiscovery: Send + Sync + fmt::Debug {
     /// Return an opened node in the directory's row domain. It must not ask
     /// for discovery again. The caller retains the file permit across this step.
     fn open<'a>(
         &'a self,
         keep: Option<&'a dyn crate::format::FileMetadataSink>,
-        io: &'a mut NodeIo<'_>,
+        io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>>;
 }
 
@@ -2075,7 +2075,7 @@ pub enum LazyLayout<'a> {
     /// A self-contained file or opaque operation. Its grant covers the
     /// entire result, including refinements exposed by later expansion.
     Opaque,
-    /// One file with a separate, query-independent metadata operation.
+    /// One file with a separate, request-independent metadata operation.
     /// Opening the descriptor continues the same file.
     Descriptor(&'a dyn FileDiscovery),
     /// Expansion publishes independently admitted children. An adapter that
@@ -2126,12 +2126,12 @@ impl LazyLayout<'_> {
 /// whole-node aggregates through [`Self::exact_summary`], per-zone aggregates through
 /// [`Self::zone_aggregates`]); engine rules ask the plan holding it (see
 /// [`Plan::zone_aggregates`]) rather than inspecting footers or manifests. [`Self::expand`]
-/// plans the node for one query's [`ExpansionRequest`], reading what metadata it needs.
+/// plans the node for one request's [`ExpansionRequest`], reading what metadata it needs.
 pub trait LazyNode: Send + Sync + fmt::Debug + 'static {
     /// The physical boundary of this operation, available before expansion.
     fn layout(&self) -> LazyLayout<'_>;
 
-    /// Like [`FieldTable::preview_reads`], without expansion. Only return
+    /// Like [`FieldSource::preview_reads`], without expansion. Only return
     /// targets already bound to this scan's host and physical row domain.
     fn preview_reads(
         &self,
@@ -2144,7 +2144,7 @@ pub trait LazyNode: Send + Sync + fmt::Debug + 'static {
 
     /// Can this node be shared by unrelated scans on independent hosts?
     /// Opt in only for physical metadata whose expansions bind object ids in
-    /// the supplied I/O context. Nodes capturing a query, callback or scheduler
+    /// the supplied I/O context. Nodes capturing a request, callback or scheduler
     /// slot must retain the default.
     fn is_reusable_metadata(&self) -> bool {
         false
@@ -2207,7 +2207,7 @@ pub trait LazyNode: Send + Sync + fmt::Debug + 'static {
     /// Lightweight synchronous pre-expansion prune hook checked before calling [`Self::expand`].
     /// Returning [`PruneDecision::CannotMatch`] skips the entire fragment without performing I/O or
     /// constructing field tables/schema maps.
-    fn prune(&self, _demand: &crate::format::LayoutDemand) -> PruneDecision {
+    fn prune(&self, _demand: &crate::format::SubtreeDemand) -> PruneDecision {
         PruneDecision::MayMatch
     }
 
@@ -2238,7 +2238,7 @@ pub trait LazyNode: Send + Sync + fmt::Debug + 'static {
     fn expand<'a>(
         &'a self,
         request: &'a ExpansionRequest,
-        io: &'a mut NodeIo<'_>,
+        io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>>;
 
     /// Locates the independently expandable pieces containing physical `rows` without I/O.
@@ -2262,7 +2262,7 @@ pub trait LazyNode: Send + Sync + fmt::Debug + 'static {
     fn expand_parts<'a>(
         &'a self,
         request: &'a ExpansionRequest,
-        io: &'a mut NodeIo<'_>,
+        io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<PlanPart>>> {
         Box::pin(crate::format::expand_whole(self, request, io))
     }
@@ -2315,7 +2315,7 @@ pub trait PartitionSource: Send + Sync + fmt::Debug + 'static {
         None
     }
 
-    /// Certifies that opening these partitions without a runtime query
+    /// Certifies that opening these partitions without a runtime request
     /// preserves every physical position. This permits physical statistics
     /// and disjoint source references to be used before opening children.
     /// Sources that can prune partitions, apply deletes, or change visibility
@@ -2324,26 +2324,26 @@ pub trait PartitionSource: Send + Sync + fmt::Debug + 'static {
         false
     }
 
-    /// A query-independent descriptor for the same physical child, if available.
+    /// A request-independent descriptor for the same physical child, if available.
     /// This is a cheap, repeatable lookup with no I/O. Returning a descriptor
-    /// allows its metadata to be opened before a runtime query is chosen.
+    /// allows its metadata to be opened before a runtime request is chosen.
     /// It must retain all schema, visibility and row-domain obligations of
     /// `materialize`. Wrappers that cannot do so leave this unavailable.
     fn file_descriptor(&self, _ordinal: usize) -> Option<Arc<dyn LazyNode>> {
         None
     }
 
-    /// Materializes child `idx` on demand, optionally narrowing with a runtime [`crate::format::LayoutDemand`]
+    /// Materializes child `idx` on demand, optionally narrowing with a runtime [`crate::format::SubtreeDemand`]
     /// (e.g. after parent zone pruning satisfied a conjunct or `Plan::Deleted` restricted rows).
-    /// Passing `None` requests physical data without any query-specific substitutions.
-    fn materialize(
+    /// Passing `None` requests physical data without any request-specific substitutions.
+    fn partition_plan(
         &self,
         idx: usize,
-        demand: Option<&crate::format::LayoutDemand>,
+        demand: Option<&crate::format::SubtreeDemand>,
     ) -> VortexResult<Arc<Plan>>;
 }
 
-/// An exact index over a partition source, independent of query pruning.
+/// An exact index over a partition source, independent of request pruning.
 /// Only use the index for positions. Resolve children on the original source
 /// so wrappers can still apply projections, evidence and pruning.
 pub trait PartitionRowIndex: PartitionSource {
@@ -2353,10 +2353,10 @@ pub trait PartitionRowIndex: PartitionSource {
     /// Physical row range (`0..row_count()`) covered by child `idx`.
     ///
     /// Ranges MUST be contiguous, non-decreasing, and partition `0..row_count()`.
-    fn child_row_range(&self, idx: usize) -> Range<u64>;
+    fn partition_row_range(&self, idx: usize) -> Range<u64>;
 
     /// Binary-searches the child index containing `row` (`0..row_count()`).
-    fn child_index_at_row(&self, row: u64) -> Option<usize> {
+    fn partition_index_at_row(&self, row: u64) -> Option<usize> {
         let n = self.partition_count();
         if n == 0 || row >= self.row_count() {
             return None;
@@ -2365,13 +2365,13 @@ pub trait PartitionRowIndex: PartitionSource {
         let mut hi = n;
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            if self.child_row_range(mid).end <= row {
+            if self.partition_row_range(mid).end <= row {
                 lo = mid + 1;
             } else {
                 hi = mid;
             }
         }
-        (lo < n && self.child_row_range(lo).contains(&row)).then_some(lo)
+        (lo < n && self.partition_row_range(lo).contains(&row)).then_some(lo)
     }
 }
 
@@ -2385,7 +2385,7 @@ pub trait PreparedIndex: Send + Sync + fmt::Debug + 'static {
     fn eval<'a>(
         &'a self,
         row_range: Range<u64>,
-        io: &'a mut NodeIo<'_>,
+        io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<IndexEvidence>>;
 }
 
@@ -2414,7 +2414,7 @@ pub trait ZoneSource: Send + Sync + fmt::Debug + 'static {
     fn zone_bounds(&self) -> ZoneBounds;
 
     /// Resident statistics for this exact layout snapshot, physical row mapping
-    /// and input (None requests physical row counts). Never cache query masks,
+    /// and input (None requests physical row counts). Never cache request masks,
     /// dynamic expressions or proofs here. A window or new zone partition must
     /// project its own facts, even if the number of zones did not change.
     /// Formats with asynchronous acquisition can still override the batch APIs.
@@ -2447,7 +2447,7 @@ pub trait ZoneSource: Send + Sync + fmt::Debug + 'static {
         input: &'a BoundExpression,
         agg: &'a AggregateFnRef,
         stat_dtype: &'a DType,
-        _io: &'a mut NodeIo<'_>,
+        _io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Option<ArrayRef>>> {
         Box::pin(async move {
             let Some(facts) = self.resident_zone_facts(Some(input))? else {
@@ -2473,7 +2473,7 @@ pub trait ZoneSource: Send + Sync + fmt::Debug + 'static {
     fn bind_zone_stats<'a>(
         &'a self,
         requests: &'a [ZoneStatRequest<'a>],
-        io: &'a mut NodeIo<'_>,
+        io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Option<ArrayRef>>>> {
         Box::pin(async move {
             let mut out = Vec::with_capacity(requests.len());
@@ -2504,7 +2504,7 @@ pub trait ZoneSource: Send + Sync + fmt::Debug + 'static {
         &'a self,
         _proof: &'a BoundExpression,
         _bounds: &'a ZoneBounds,
-        _io: &'a mut NodeIo<'_>,
+        _io: &'a mut IoCx<'_>,
         _ctx: &'a mut vortex_array::ExecutionCtx,
     ) -> Option<BoxFuture<'a, VortexResult<Option<vortex_mask::Mask>>>> {
         None
@@ -2518,7 +2518,7 @@ pub trait ZoneSource: Send + Sync + fmt::Debug + 'static {
         &'a self,
         req: &'a AggRequest,
         live_zones: &'a ZoneSelection,
-        _io: &'a mut NodeIo<'_>,
+        _io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
         Box::pin(async move {
             let Some(facts) = self.resident_zone_facts(req.input.as_ref())? else {
@@ -2539,7 +2539,7 @@ pub trait ZoneSource: Send + Sync + fmt::Debug + 'static {
         &'a self,
         reqs: &'a [AggRequest],
         live_zones: &'a ZoneSelection,
-        io: &'a mut NodeIo<'_>,
+        io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Vec<Option<Scalar>>>>> {
         Box::pin(async move {
             let mut out = Vec::with_capacity(reqs.len());
@@ -2562,7 +2562,7 @@ pub trait ZoneSource: Send + Sync + fmt::Debug + 'static {
 /// requires a new binding. Decline if snapshot or coordinates are uncertain.
 pub trait SecondaryIndex: Send + Sync + fmt::Debug + 'static {
     /// Opt in to index lookups after file schema projection. Both cost and
-    /// evaluation must resolve columns by name and type, never by query
+    /// evaluation must resolve columns by name and type, never by request
     /// ordinal. The projection checks that referenced fields are unchanged
     /// and does not forward prepared indexes, statistics or cached proofs.
     fn supports_projected_index(&self) -> bool {
@@ -2581,7 +2581,7 @@ pub trait SecondaryIndex: Send + Sync + fmt::Debug + 'static {
         &'a self,
         _conjunct: &'a BoundExpression,
         _row_range: Range<u64>,
-        _io: &'a mut NodeIo<'_>,
+        _io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {
         Box::pin(async { Ok(IndexEvidence::Unknown) })
     }
@@ -2609,11 +2609,11 @@ pub enum ReadPreview {
     Estimate(Vec<IoRequest>),
 }
 
-/// A declarative group of colocated fields in a [`FieldTable`] that share physical storage
+/// A declarative group of colocated fields in a [`FieldSource`] that share physical storage
 /// and can be fetched and decoded together in a single pass.
 #[derive(Clone, Debug)]
 pub struct FieldGroup {
-    /// Top-level field indices within the parent [`FieldTable`] covered by this group.
+    /// Top-level field indices within the parent [`FieldSource`] covered by this group.
     pub field_indices: Vec<usize>,
     /// One packed leaf over the parent rows producing a non-nullable `StructArray`.
     /// Its fields must match `field_indices` in order, name and dtype. The parent table
@@ -2621,14 +2621,14 @@ pub struct FieldGroup {
     pub leaf: Arc<dyn LeafNode>,
 }
 
-pub trait FieldTable: Send + Sync + fmt::Debug + 'static {
+pub trait FieldSource: Send + Sync + fmt::Debug + 'static {
     fn dtype(&self) -> &DType;
     /// Build ONLY projected field plans lazily (strictly O(K), never O(N) on 10,000-column tables).
-    fn fields(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>>;
+    fn field_plans(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>>;
     /// A previously materialized, independently readable whole field for cost estimation.
     /// Never lower fields or wait on a contended cache here. Group-only fields must
     /// return `None`. The caller uses the same row coordinates as [`Self::fields`].
-    fn resident_field(&self, _field: FieldId) -> Option<Arc<Plan>> {
+    fn resident_field_plan(&self, _field: FieldId) -> Option<Arc<Plan>> {
         None
     }
     /// Price a physical field from resident metadata without lowering it,
@@ -2647,7 +2647,7 @@ pub trait FieldTable: Send + Sync + fmt::Debug + 'static {
     /// Formats with packed or colocated scalar fields can return one [`FieldGroup`] per physical
     /// group covering a subset of the requested fields so the scan engine fetches and decodes
     /// each group once instead of once per column. Fields not covered by any returned
-    /// [`FieldGroup`] are resolved normally via [`FieldTable::fields`].
+    /// [`FieldGroup`] are resolved normally via [`FieldSource::field_plans`].
     fn field_groups(&self, _masks: &[FieldMask]) -> VortexResult<Vec<FieldGroup>> {
         Ok(Vec::new())
     }
@@ -2656,12 +2656,12 @@ pub trait FieldTable: Send + Sync + fmt::Debug + 'static {
         Ok(None)
     }
     /// Optional cheap hint reporting the backing [`crate::io::ObjectId`]s for this table without
-    /// calling [`FieldTable::fields`] on unprojected columns.
+    /// calling [`FieldSource::field_plans`] on unprojected columns.
     fn object_ids(&self) -> Option<Vec<crate::io::ObjectId>> {
         None
     }
     /// Optional cheap hint reporting the [`SeekGranularity`] of this table without calling
-    /// [`FieldTable::fields`] on `FieldId(0)`.
+    /// [`FieldSource::field_plans`] on `FieldId(0)`.
     fn seek_granularity(&self) -> Option<SeekGranularity> {
         None
     }
@@ -2678,7 +2678,7 @@ pub trait NestedNode: Send + Sync + fmt::Debug + 'static {
         &'a self,
         rows: &'a RowSet,
         masks: &'a [FieldMask],
-        io: &'a mut NodeIo<'_>,
+        io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<ArrayRef>>;
 
     /// Optional early payload filtering hook for nested formats.
@@ -2693,7 +2693,7 @@ pub trait NestedNode: Send + Sync + fmt::Debug + 'static {
         &'a self,
         _rows: &'a RowSet,
         _predicate: &'a BoundExpression,
-        _io: &'a mut NodeIo<'_>,
+        _io: &'a mut IoCx<'_>,
     ) -> Option<BoxFuture<'a, VortexResult<RowSet>>> {
         None
     }
@@ -2719,7 +2719,7 @@ pub trait DeleteSource: Send + Sync + fmt::Debug + 'static {
     fn fetch_deleted<'a>(
         &'a self,
         surviving: &'a RowSet,
-        io: &'a mut NodeIo<'_>,
+        io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<RowSet>>;
     /// Optional 32-byte digest identifying this stored visibility mask for KV cache keys.
     ///

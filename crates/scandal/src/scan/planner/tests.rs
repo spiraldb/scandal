@@ -17,7 +17,7 @@ use crate::compile::{EvidenceEvaluator, ScanProgram};
 use crate::operator::scan::ScanRequest;
 use crate::plan::{
     AggRequest, CompareOperator, ConjunctSatisfaction, Emit, EvidenceCost, FieldPath,
-    IndexEvidence, LayoutOutput, PredicateId, RowSet, UnnestSpec, col, dynamic, is_null, lit, lt,
+    IndexEvidence, PredicateId, RowSet, SubtreeOutput, UnnestSpec, col, dynamic, is_null, lit, lt,
     root,
 };
 use crate::scan::scheduling::EvidenceCostInputs;
@@ -156,7 +156,7 @@ fn tightening_rebinds_a_previously_satisfied_conjunct() -> VortexResult<()> {
         rebound.narrow_struct_field("k", &DType::Primitive(PType::I64, Nullability::Nullable));
     assert_eq!(
         key.output(),
-        &LayoutOutput::Inputs,
+        &SubtreeOutput::Inputs,
         "a live cutoff still needs original values"
     );
     assert_ne!(before.snap_eval, after.snap_eval);

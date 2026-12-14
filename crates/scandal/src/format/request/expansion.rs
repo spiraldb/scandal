@@ -1,4 +1,4 @@
-//! A single generation of the format-facing query and its file-open proofs.
+//! A single generation of the format-facing request and its file-open proofs.
 //! Only this module can attach an executable predicate set to a subtree.
 
 use std::ops::Deref;
@@ -8,14 +8,14 @@ use vortex_array::dtype::{DType, FieldMask};
 
 use super::{ExpansionRequest, OpenPredicates};
 use crate::compile::program::ResidualConjuncts;
-use crate::format::LayoutDemand;
+use crate::format::SubtreeDemand;
 
 /// The planner caches full demand per schema and generation. Narrowing
 /// selects compiled slots from this snapshot without observing live inputs.
 #[derive(Debug)]
 pub(crate) struct OpenSnapshot {
     source: Arc<ExpansionRequest>,
-    demand: Arc<LayoutDemand>,
+    demand: Arc<SubtreeDemand>,
 }
 
 impl OpenSnapshot {
@@ -63,13 +63,13 @@ impl OpenSnapshot {
 #[derive(Debug)]
 pub(crate) struct SubtreeRequest {
     source: Arc<ExpansionRequest>,
-    demand: Arc<LayoutDemand>,
+    demand: Arc<SubtreeDemand>,
 }
 
 impl Deref for SubtreeRequest {
-    type Target = LayoutDemand;
+    type Target = SubtreeDemand;
 
-    fn deref(&self) -> &LayoutDemand {
+    fn deref(&self) -> &SubtreeDemand {
         &self.demand
     }
 }
@@ -79,7 +79,7 @@ impl SubtreeRequest {
         Arc::make_mut(&mut self.demand).retain_aggregates(slots, masks);
     }
 
-    pub(crate) fn into_demand(self) -> Arc<LayoutDemand> {
+    pub(crate) fn into_demand(self) -> Arc<SubtreeDemand> {
         self.demand
     }
 

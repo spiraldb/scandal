@@ -5,7 +5,7 @@ use vortex_buffer::BitBuffer;
 use vortex_error::VortexResult;
 use vortex_mask::Mask;
 
-use crate::plan::{FieldId, FieldMask, FieldTable, Plan};
+use crate::plan::{FieldId, FieldMask, FieldSource, Plan};
 
 use super::{intersect_by_rank_fast, resolve_path_in_plan, resolve_path_in_struct_ref};
 
@@ -15,12 +15,12 @@ struct UnorderedFields {
     children: Vec<(usize, Arc<Plan>)>,
 }
 
-impl FieldTable for UnorderedFields {
+impl FieldSource for UnorderedFields {
     fn dtype(&self) -> &DType {
         &self.dtype
     }
 
-    fn fields(&self, _: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
+    fn field_plans(&self, _: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
         Ok(self.children.clone())
     }
 }

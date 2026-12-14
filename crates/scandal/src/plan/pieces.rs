@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use super::{Plan, RowSequence};
+use super::{PartitionSequence, Plan};
 
 impl Plan {
     /// Visits the plan's pieces in row order, each with its first row in the plan's rows. A plan
@@ -41,7 +41,7 @@ impl Plan {
     where
         F: FnMut(&Arc<Self>, u64) -> Result<(), E>,
     {
-        let Self::RowSequence(RowSequence::Stored(children)) = self.as_ref() else {
+        let Self::Concat(PartitionSequence::Stored(children)) = self.as_ref() else {
             return visit(self, first_row);
         };
         let mut row = first_row;
@@ -56,7 +56,7 @@ impl Plan {
     where
         F: FnMut(Arc<Self>, u64) -> Result<Arc<Self>, E>,
     {
-        let Self::RowSequence(RowSequence::Stored(children)) = self.as_ref() else {
+        let Self::Concat(PartitionSequence::Stored(children)) = self.as_ref() else {
             return map(Arc::clone(self), first_row);
         };
         let mut row = first_row;

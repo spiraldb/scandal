@@ -16,11 +16,10 @@ use vortex_error::{VortexResult, vortex_bail};
 use scandal::compile::ScanProgram;
 use scandal::io::IoRequest;
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
+use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
 use scandal::plan::{
-    AggRequest, BoundExpression, EvidenceCost, IndexEvidence, LeafDecodeContext, LeafNode, NodeIo,
-    Plan, ReadBuffers, RowSet, SecondaryIndex, ZoneBounds, ZoneSelection, ZoneSource, lit, lt,
-    root,
+    AggRequest, BoundExpression, DecodeCx, EvidenceCost, IndexEvidence, IoCx, LeafNode, Plan,
+    ReadBuffers, RowSet, SecondaryIndex, ZoneBounds, ZoneSelection, ZoneSource, lit, lt, root,
 };
 
 const ID: DType = DType::Primitive(PType::U64, Nullability::NonNullable);
@@ -47,7 +46,7 @@ impl LeafNode for SparseFile {
         &self,
         rows: &RowSet,
         _: &ReadBuffers,
-        _: &mut LeafDecodeContext<'_>,
+        _: &mut DecodeCx<'_>,
     ) -> VortexResult<ArrayRef> {
         assert!(rows.len() <= 2);
         self.decoded.fetch_add(1, Ordering::Relaxed);
@@ -78,7 +77,7 @@ impl ZoneSource for SparseFile {
         &'a self,
         req: &'a AggRequest,
         zones: &'a ZoneSelection,
-        _: &'a mut NodeIo<'_>,
+        _: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
         Box::pin(async move {
             assert!(req.is_row_count());
@@ -125,12 +124,12 @@ fn two_hits_have_the_same_physical_work_at_any_distance() -> VortexResult<()> {
             let mut values = Vec::new();
             for turn in 0..128 {
                 match worker.step()? {
-                    WorkerProgress::Batch(batch) => values.extend_from_slice(
+                    ScanWorkerProgress::Batch(batch) => values.extend_from_slice(
                         batch.execute::<PrimitiveArray>(&mut ctx)?.as_slice::<u64>(),
                     ),
-                    WorkerProgress::Done => break,
-                    WorkerProgress::Yield => {}
-                    WorkerProgress::Blocked(_) => vortex_bail!("unexpected I/O"),
+                    ScanWorkerProgress::Done => break,
+                    ScanWorkerProgress::Yield => {}
+                    ScanWorkerProgress::Blocked(_) => vortex_bail!("unexpected I/O"),
                 }
                 assert!(turn < 127);
             }
@@ -163,7 +162,7 @@ impl SecondaryIndex for SparseFile {
         &'a self,
         _: &'a BoundExpression,
         span: Range<u64>,
-        _: &'a mut NodeIo<'_>,
+        _: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {
         Box::pin(async move {
             let hits = RowSet::from_indices(vec![0, self.row_count() - 1]);

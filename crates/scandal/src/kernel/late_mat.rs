@@ -710,17 +710,17 @@ mod tests {
             "256 KiB payload on 50 ms S3 must fuse from cold Morsel 0: {d_small:?}"
         );
 
-        // 3. Highly selective query (1.0% = 10,000 ppm AND 0.1% = 1,000 ppm) with large 2 MiB
+        // 3. Highly selective request (1.0% = 10,000 ppm AND 0.1% = 1,000 ppm) with large 2 MiB
         //    payload across an 8-way pipelined wave on 50 ms S3 -> stays 2-RTT from Morsel 0!
         let d_sel_1pct = gate.evaluate_pipelined(s3, 2 * 1024 * 1024, 8_192, 10_000, headroom, 8);
         assert!(
             !d_sel_1pct.should_fuse(),
-            "1% selective query with 2 MiB/morsel payload across 8-way S3 wave must stay 2-RTT: {d_sel_1pct:?}"
+            "1% selective request with 2 MiB/morsel payload across 8-way S3 wave must stay 2-RTT: {d_sel_1pct:?}"
         );
         let d_sel_large = gate.evaluate(s3, 6 * 1024 * 1024, 8_192, 1_000, headroom);
         assert!(
             !d_sel_large.should_fuse(),
-            "0.1% selective query with 6 MiB payload on 50 ms S3 must stay 2-RTT: {d_sel_large:?}"
+            "0.1% selective request with 6 MiB payload on 50 ms S3 must stay 2-RTT: {d_sel_large:?}"
         );
 
         // 4. Zero-match EWMA (`0 ppm`) with 6 MiB payload on 50 ms S3 -> 2-RTT wins (0 payload I/O)!

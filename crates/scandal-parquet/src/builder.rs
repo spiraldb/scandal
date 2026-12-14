@@ -43,7 +43,7 @@ use crate::metadata::ParquetSchemaMap;
 use crate::stats::{ParquetStatsExtractor, ParquetZoneSource};
 use scandal::format::IndexProbeCounters;
 #[cfg(test)]
-use scandal::plan::NodeIo;
+use scandal::plan::IoCx;
 
 #[cfg(test)]
 mod tests;
@@ -181,7 +181,7 @@ impl ParquetPlanBuilder {
 
     #[cfg(test)]
     /// Attaches a physical storage [`ObjectIdentity`] propagated into lowered
-    /// [`ParquetRowGroupFieldTable`] nodes for KV caching.
+    /// [`ParquetRowGroupFieldSource`] nodes for KV caching.
     #[must_use]
     pub fn with_object_identity(mut self, identity: ObjectIdentity) -> Self {
         self.object_identity = Some(identity);
@@ -379,14 +379,14 @@ impl ParquetPlanBuilder {
     }
 
     #[cfg(test)]
-    /// Runs two-phase sans-IO metadata + selective page-index pruning via `NodeIo`
+    /// Runs two-phase sans-IO metadata + selective page-index pruning via `IoCx`
     /// and lowers the pruned `Plan`.
     pub async fn open_pruned(
         self,
         file_len: u64,
         cols: &ColMask,
         conjuncts: &[CompiledConjunct],
-        io: &mut NodeIo<'_>,
+        io: &mut IoCx<'_>,
     ) -> VortexResult<Arc<Plan>> {
         let mut loader = ParquetMetadataLoader::new(self.object_id, file_len);
         if let Some(tail) = self.tail_prefetch_bytes {

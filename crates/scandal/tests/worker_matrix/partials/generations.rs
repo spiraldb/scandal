@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{Scan, ScanOptions, ScanOrder, WorkerProgress};
+use scandal::operator::scan::{Scan, ScanOptions, ScanOrder, ScanWorkerProgress};
 use scandal::plan::{
     AggRequest, AggregateFnVTableExt, BoundExpression, DynamicExpressionSource,
     NumericalAggregateOpts, case_when, dynamic_expression, eq, get_item, gt_eq, lit, root,
@@ -81,11 +81,11 @@ fn committed_tail_keeps_its_generation_across_handoff() -> VortexResult<()> {
             if before == 1 {
                 for _ in 0..128 {
                     match producer.step()? {
-                        WorkerProgress::Batch(batch) => {
+                        ScanWorkerProgress::Batch(batch) => {
                             batches.push(batch);
                             break;
                         }
-                        WorkerProgress::Yield => continue,
+                        ScanWorkerProgress::Yield => continue,
                         _ => vortex_bail!("expected first resident partial"),
                     }
                 }

@@ -1,7 +1,7 @@
 //! [`DuckDbFormat`] against DuckDB-written files: plans match the bridge path row for row,
 //! pruning drops `RowGroup`s, and statistics answers match brute force over the scanned rows.
 
-use scandal::format::{LayoutRequirements, ZoneGrain};
+use scandal::format::{ScanRequirements, ZoneGrain};
 use scandal::plan::{
     self, AggRequest, AggregateEmptyOptions, AggregateFnRef, AggregateFnVTableExt, CompareOperator,
     FieldPath, MetadataRequest, NumericalAggregateOpts, ValueBound, bound,
@@ -118,9 +118,9 @@ fn open_time_pruning_skips_row_groups() -> VortexResult<()> {
     assert_eq!(dynamic, u64::try_from(zones.zone_count() - 1).unwrap_or(0));
 
     // Row addresses cover the whole table, so nothing is pruned.
-    let addressed = base_request.with_requirements(LayoutRequirements {
+    let addressed = base_request.with_requirements(ScanRequirements {
         row_address: true,
-        ..LayoutRequirements::default()
+        ..ScanRequirements::default()
     });
     let addressed = addressed.for_expansion(scandal::compile::EvidenceEvaluator::default_session());
     let (plan, _) = fixture.plan("deleted", &addressed)?;

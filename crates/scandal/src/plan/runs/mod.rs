@@ -7,8 +7,8 @@ use std::sync::Arc;
 use vortex_array::dtype::DType;
 use vortex_error::{VortexResult, vortex_err};
 
-use super::{PartitionRowIndex, PartitionSource, Plan, RowSequence, RowSpan};
-use crate::format::LayoutDemand;
+use super::{PartitionRowIndex, PartitionSequence, PartitionSource, Plan, RowSpan};
+use crate::format::SubtreeDemand;
 use crate::kernel::partitions::balanced_groups;
 
 /// One run of a split plan: the plan of its rows and their range in the original plan.
@@ -25,10 +25,10 @@ impl Plan {
                 dtype: sequence.dtype().clone(),
             }));
         }
-        let sequence = RowSequence::OnDemand(Arc::clone(sequence));
+        let sequence = PartitionSequence::OnDemand(Arc::clone(sequence));
         let locate = |row| {
             sequence
-                .child_index_at_row(row)
+                .partition_index_at_row(row)
                 .ok_or_else(|| vortex_err!("no partition covers physical row {row}"))
         };
         let start = locate(rows.start)?;
@@ -66,7 +66,7 @@ impl Plan {
         {
             data = child;
         }
-        let Self::RowSequence(sequence) = data.as_ref() else {
+        let Self::Concat(sequence) = data.as_ref() else {
             return whole();
         };
         let children = sequence.partition_count();
@@ -88,13 +88,13 @@ impl Plan {
                         .parent_row_range()
                         .end;
                 let run = match sequence {
-                    RowSequence::Stored(children) => match &children[group.clone()] {
+                    PartitionSequence::Stored(children) => match &children[group.clone()] {
                         [only] => Arc::clone(only),
                         some => Self::from_partitions(children.dtype().clone(), some.to_vec()),
                     },
-                    RowSequence::OnDemand(seq) => {
+                    PartitionSequence::OnDemand(seq) => {
                         Self::from_partition_source(Arc::new(SequenceSlice {
-                            sequence: RowSequence::OnDemand(Arc::clone(seq)),
+                            sequence: PartitionSequence::OnDemand(Arc::clone(seq)),
                             children: group,
                             span: RowSpan::new(rows.clone()),
                         }))
@@ -109,7 +109,7 @@ impl Plan {
 /// A contiguous range of another sequence's children, rebased to start at row 0.
 #[derive(Debug)]
 struct SequenceSlice {
-    sequence: RowSequence,
+    sequence: PartitionSequence,
     children: Range<usize>,
     span: RowSpan,
 }
@@ -134,11 +134,15 @@ impl PartitionSource for SequenceSlice {
         self.sequence.dtype()
     }
 
-    fn materialize(&self, idx: usize, demand: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
+    fn partition_plan(
+        &self,
+        idx: usize,
+        demand: Option<&SubtreeDemand>,
+    ) -> VortexResult<Arc<Plan>> {
         let index = self.children.start + idx;
         let span = self.sequence.partition_span(index)?;
-        let child = self.sequence.materialize(index, demand)?;
-        let local = span.to_local(self.span.parent_row_range());
+        let child = self.sequence.partition_plan(index, demand)?;
+        let local = span.range_to_local(self.span.parent_row_range());
         if local == (0..span.row_count()) {
             return Ok(child);
         }
@@ -151,11 +155,11 @@ impl PartitionRowIndex for SequenceSlice {
         self.span.row_count()
     }
 
-    fn child_row_range(&self, idx: usize) -> Range<u64> {
+    fn partition_row_range(&self, idx: usize) -> Range<u64> {
         let range = self
             .sequence
             .estimated_parent_row_range(self.children.start + idx);
-        self.span.to_local(range)
+        self.span.range_to_local(range)
     }
 }
 

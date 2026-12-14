@@ -3,7 +3,7 @@
 //! Proves that a downstream crate using **strictly public `scandal` APIs** can implement custom
 //! [`VortexLayoutLowerer`]s registered in [`VortexLowererRegistry`] / [`VortexLazyTableFile`]:
 //! 1. `CustomTenantStructLowerer` (`vortex.struct`): partitions a Vortex file into per-zone
-//!    `Plan::Zoned` + `Plan::Struct` (`CustomLazyFieldTable` implementing `FieldTable` in $O(K)$),
+//!    `Plan::Zoned` + `Plan::Struct` (`CustomLazyFieldSource` implementing `FieldSource` in $O(K)$),
 //!    delegating each projected field's child `LayoutRef` back into `VortexLowererRegistry::lower`.
 //! 2. `CustomZonedStatsLowerer` (`vortex.zoned`): decodes `slot(1)` zone bounds via public
 //!    `VortexLowerCx` (`segment_map`, `shared_state`, `session`) and delegates `slot(0)` back via
@@ -79,8 +79,8 @@ use scandal::io::{IoLimits, IoRequest, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder};
 use scandal::plan::{
-    AggRequest, AggregateFnRef, BoundExpression, ColMask, FieldId, FieldMaskOps, FieldTable,
-    LeafDecodeContext, LeafNode, NodeIo, Plan, ReadBuffers, RowSequence, RowSet, SeekGranularity,
+    AggRequest, AggregateFnRef, BoundExpression, ColMask, DecodeCx, FieldId, FieldMaskOps,
+    FieldSource, IoCx, LeafNode, PartitionSequence, Plan, ReadBuffers, RowSet, SeekGranularity,
     ZoneBounds, ZoneSelection, ZoneSource, bound,
 };
 use scandal::split::SplitterProgress;
@@ -121,7 +121,7 @@ impl LeafNode for TenantEpochLeaf {
     fn dtype(&self) -> &DType {
         match self.inner.as_ref() {
             Plan::Leaf(l) => l.dtype(),
-            Plan::RowSequence(RowSequence::Stored(children)) => children.dtype(),
+            Plan::Concat(PartitionSequence::Stored(children)) => children.dtype(),
             _ => &DType::Null,
         }
     }
@@ -144,7 +144,7 @@ impl LeafNode for TenantEpochLeaf {
         &self,
         rows: &RowSet,
         bufs: &ReadBuffers,
-        cx: &mut LeafDecodeContext<'_>,
+        cx: &mut DecodeCx<'_>,
     ) -> VortexResult<ArrayRef> {
         self.metrics.leaf_decodes.fetch_add(1, Ordering::Relaxed);
         let Plan::Leaf(l) = self.inner.as_ref() else {
@@ -229,29 +229,32 @@ impl VortexLayoutLowerer for CustomZonedDelegator {
 }
 
 // ============================================================================
-// 3. Custom `FieldTable`, `ZoneSource`, & `VortexLayoutLowerer` for `vortex.struct`
+// 3. Custom `FieldSource`, `ZoneSource`, & `VortexLayoutLowerer` for `vortex.struct`
 // ============================================================================
 
-struct CustomLazyFieldTable {
+struct CustomLazyFieldSource {
     layout: LayoutRef,
     cx: VortexLowerCx,
     metrics: Arc<CustomLowererMetrics>,
 }
 
-impl std::fmt::Debug for CustomLazyFieldTable {
+impl std::fmt::Debug for CustomLazyFieldSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CustomLazyFieldTable")
+        f.debug_struct("CustomLazyFieldSource")
             .field("context", &self.cx)
             .finish_non_exhaustive()
     }
 }
 
-impl FieldTable for CustomLazyFieldTable {
+impl FieldSource for CustomLazyFieldSource {
     fn dtype(&self) -> &DType {
         self.layout.dtype()
     }
 
-    fn fields(&self, masks: &[scandal::plan::FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
+    fn field_plans(
+        &self,
+        masks: &[scandal::plan::FieldMask],
+    ) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
         let mut out = Vec::new();
         for idx in FieldMaskOps::resolve_struct_indices(self.layout.dtype(), masks) {
             if let Some(child_layout) = self.layout.slot(idx + 1)? {
@@ -295,7 +298,7 @@ impl ZoneSource for CustomTenantZoneSource {
         input: &BoundExpression,
         agg: &AggregateFnRef,
         stat_dtype: &DType,
-        _io: &mut NodeIo<'_>,
+        _io: &mut IoCx<'_>,
     ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
         if self.rows == 0
             || !FieldMaskOps::pure_field_path(input).is_some_and(|fp| fp.parts().len() <= 1)
@@ -319,7 +322,7 @@ impl ZoneSource for CustomTenantZoneSource {
         &self,
         req: &AggRequest,
         live_zones: &ZoneSelection,
-        _io: &mut NodeIo<'_>,
+        _io: &mut IoCx<'_>,
     ) -> BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
         self.metrics
             .zone_agg_queries
@@ -445,7 +448,7 @@ impl VortexLayoutLowerer for CustomTenantStructLowerer {
             let win_rows = win.end.saturating_sub(win.start);
             return Ok(Arc::new(Plan::Struct {
                 row_count: win_rows,
-                fields: Arc::new(CustomLazyFieldTable {
+                fields: Arc::new(CustomLazyFieldSource {
                     layout: Arc::clone(layout),
                     cx: cx.clone(),
                     metrics: Arc::clone(&self.metrics),

@@ -1,11 +1,11 @@
-//! Query binding and initial traversal. A physical root has no cursor. Every
-//! execution seeds new subtrees and runs, even for a repeated query.
+//! Request binding and initial traversal. A physical root has no cursor. Every
+//! execution seeds new subtrees and runs, even for a repeated request.
 
 use std::sync::Arc;
 
 use vortex_error::{VortexResult, vortex_bail};
 
-use crate::format::{ExpansionRequest, Layout};
+use crate::format::{DirectorySnapshot, ExpansionRequest};
 use crate::io::IoScheduler;
 use crate::operator::scan::ScanRequest;
 use crate::plan::{Emit, Plan, RowDomain};
@@ -16,7 +16,7 @@ use crate::scan::frontier::{
 
 use super::{Scan, ScanBuilder, ScanOrder, SubtreeRanking};
 
-/// A query over one immutable physical snapshot. Clones share expressions
+/// A request over one immutable physical snapshot. Clones share expressions
 /// (including live dynamic inputs) and metadata. Execution state is allocated
 /// at start. Compile a fresh request for independent dynamic inputs.
 #[derive(Clone, Debug)]
@@ -72,8 +72,8 @@ impl ScanRequest {
     }
 }
 
-impl Layout {
-    /// Bind a query without opening files or reserving host resources.
+impl DirectorySnapshot {
+    /// Bind a request without opening files or reserving host resources.
     /// Positional order requires exact input boundaries. File-relative deletes
     /// belong on a single file or its enclosing table node.
     pub fn prepare(
@@ -82,7 +82,7 @@ impl Layout {
         order_mode: ScanOrder,
     ) -> VortexResult<PreparedScan> {
         if request.deletes.is_some() && self.file_count() != 1 {
-            vortex_bail!("file-relative deletes require a single file layout");
+            vortex_bail!("file-relative deletes require a single file snapshot");
         }
         request.validate_root(self.root(), order_mode)?;
         Ok(PreparedScan {
@@ -144,7 +144,7 @@ impl ScanTraversal {
         if plan.is_proven_empty() {
             return frontier;
         }
-        if let Plan::RowSequence(sequence) = plan.as_ref()
+        if let Plan::Concat(sequence) = plan.as_ref()
             && sequence.partition_count() != 0
         {
             let priority = self.subtree_ranking.as_ref();

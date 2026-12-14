@@ -24,16 +24,16 @@ use object_store::{GetOptions, GetRange, ObjectStore, ObjectStoreExt};
 use parquet::arrow::ProjectionMask;
 #[allow(deprecated)]
 use parquet::arrow::async_reader::{ParquetObjectReader, ParquetRecordBatchStreamBuilder};
-use scandal::format::LayoutHints;
+use scandal::format::ScanHints;
 use scandal::host::HostIoDriver;
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
+use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
 use scandal::plan::{
     AggRequest, AggregateFnVTableExt, CompareOperator, FloatOrder, NumericalAggregateOpts,
     ScalarCompareMode, and, col, compare_with_mode, gt_eq, like, lit,
 };
 use scandal::{
-    ByteRead, ColMask, FieldId, IoLimits, IoScheduler, NodeIo, ObjectSpec, PhysicalReadResult,
+    ByteRead, ColMask, FieldId, IoCx, IoLimits, IoScheduler, ObjectSpec, PhysicalReadResult,
 };
 use scandal_bench::open::{open_full, open_planned};
 use scandal_bench::{DatasetGen, DatasetKind, RunMetrics, ThrottledObjectStore};
@@ -623,7 +623,7 @@ async fn bench_scandal_vortex(
 
 fn plan_parallelism(plan: &scandal::Plan) -> usize {
     match plan {
-        scandal::Plan::RowSequence(scandal::plan::RowSequence::Stored(children)) => {
+        scandal::Plan::Concat(scandal::plan::PartitionSequence::Stored(children)) => {
             children.len().max(1)
         }
         scandal::Plan::WithFileMetadata { data, .. }
@@ -676,9 +676,9 @@ async fn measure_scandal_vortex_median(
         };
         scheduler.register(spec.clone());
         let format = VortexFormat::new(session.clone());
-        let hints = LayoutHints {
+        let hints = ScanHints {
             coarse_morsels: is_cloud,
-            ..LayoutHints::default()
+            ..ScanHints::default()
         };
 
         #[cfg(unix)]
@@ -693,7 +693,7 @@ async fn measure_scandal_vortex_median(
             let scope = scheduler.scope();
             let mut io_sess = scope.session();
             let mut open_fut = Box::pin(async {
-                let mut node_io = NodeIo::new(&scope, &mut io_sess);
+                let mut node_io = IoCx::new(&scope, &mut io_sess);
                 open_full(session, &format, &spec, hints, &mut node_io).await
             });
             let (node, plan) = loop {
@@ -861,13 +861,13 @@ fn run_nvme_worker_blocking(
         cpu_ns =
             cpu_ns.saturating_add(u64::try_from(step_t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
         match step {
-            WorkerProgress::Batch(arr) => {
+            ScanWorkerProgress::Batch(arr) => {
                 let arrow = arr.execute_arrow(Some(target_field), &mut exec_ctx)?;
                 let rb = RecordBatch::from(arrow.as_struct().clone());
                 arrow_rows = arrow_rows.saturating_add(rb.num_rows());
             }
-            WorkerProgress::Yield => {}
-            WorkerProgress::Blocked(waiter) => {
+            ScanWorkerProgress::Yield => {}
+            ScanWorkerProgress::Blocked(waiter) => {
                 let block_t0 = Instant::now();
                 inline_reads.clear();
                 scan.scheduler().take_reads(1, &mut inline_reads);
@@ -889,7 +889,7 @@ fn run_nvme_worker_blocking(
                     u64::try_from(block_t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
                 );
             }
-            WorkerProgress::Done => break,
+            ScanWorkerProgress::Done => break,
         }
     }
     Ok((cpu_ns, wait_ns, arrow_rows))
@@ -1045,13 +1045,13 @@ async fn run_scandal_cloud_to_arrow(
                         u64::try_from(step_t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
                     );
                     match step {
-                        WorkerProgress::Batch(arr) => {
+                        ScanWorkerProgress::Batch(arr) => {
                             let arrow = arr.execute_arrow(Some(field_w.as_ref()), &mut exec_ctx)?;
                             let rb = RecordBatch::from(arrow.as_struct().clone());
                             arrow_rows = arrow_rows.saturating_add(rb.num_rows());
                         }
-                        WorkerProgress::Yield => {}
-                        WorkerProgress::Blocked(waiter) => {
+                        ScanWorkerProgress::Yield => {}
+                        ScanWorkerProgress::Blocked(waiter) => {
                             let block_t0 = Instant::now();
                             if let Some(_registration) = waiter.register_scoped(waker.clone()) {
                                 std::thread::park();
@@ -1060,7 +1060,7 @@ async fn run_scandal_cloud_to_arrow(
                                 u64::try_from(block_t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
                             );
                         }
-                        WorkerProgress::Done => break,
+                        ScanWorkerProgress::Done => break,
                     }
                 }
                 Ok((w.stats().rows_emitted, cpu_ns, wait_ns, arrow_rows))
@@ -1559,11 +1559,11 @@ async fn bench_scandal_vortex_filtered_or_agg(
         };
         scheduler.register(spec.clone());
         let format = VortexFormat::new(session.clone());
-        let hints = LayoutHints {
+        let hints = ScanHints {
             coarse_morsels: is_cloud,
             target_morsel_rows: (!is_cloud && matches!(qkind, FilteredQueryKind::ClickbenchLike))
                 .then_some(65_536),
-            ..LayoutHints::default()
+            ..ScanHints::default()
         };
 
         let proj_mask = ColMask::from_indices(proj_cols.iter().map(|&c| FieldId(c)).collect());
@@ -1625,7 +1625,7 @@ async fn bench_scandal_vortex_filtered_or_agg(
             let scope = scheduler.scope();
             let mut io_sess = scope.session();
             let mut open_fut = Box::pin(async {
-                let mut node_io = NodeIo::new(&scope, &mut io_sess);
+                let mut node_io = IoCx::new(&scope, &mut io_sess);
                 open_planned(
                     session,
                     &format,
@@ -1679,11 +1679,11 @@ async fn bench_scandal_vortex_filtered_or_agg(
             let mut w = scan.worker();
             loop {
                 match w.step()? {
-                    WorkerProgress::Batch(_) | WorkerProgress::Yield => {}
-                    WorkerProgress::Blocked(_) => {
+                    ScanWorkerProgress::Batch(_) | ScanWorkerProgress::Yield => {}
+                    ScanWorkerProgress::Blocked(_) => {
                         return Err("expected 0 leaf I/O on 0-I/O lineitem_agg!".into());
                     }
-                    WorkerProgress::Done => break,
+                    ScanWorkerProgress::Done => break,
                 }
             }
             let scalars = w.finish_aggregates()?;

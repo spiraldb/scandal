@@ -8,7 +8,7 @@ use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_ensure};
 
 use scandal::io::ObjectId;
-use scandal::plan::{AggRequest, FieldMaskOps, LazyLayout, LazyNode, NodeIo, Plan};
+use scandal::plan::{AggRequest, FieldMaskOps, IoCx, LazyLayout, LazyNode, Plan};
 
 use crate::catalog::DuckDbTableMeta;
 use crate::deser::MetadataBlockStore;
@@ -191,7 +191,7 @@ impl LazyNode for DuckDbLazyRowGroup {
     fn expand<'a>(
         &'a self,
         request: &'a scandal::format::ExpansionRequest,
-        io: &'a mut NodeIo<'_>,
+        io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         if request.deletes().is_some() {
             return Box::pin(async {
@@ -305,7 +305,7 @@ impl LazyNode for DuckDbLazyTable {
     fn expand<'a>(
         &'a self,
         request: &'a scandal::format::ExpansionRequest,
-        io: &'a mut NodeIo<'_>,
+        io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         if request.deletes().is_some() {
             return Box::pin(async {

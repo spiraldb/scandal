@@ -6,11 +6,11 @@ use scandal::io::{
     PhysicalReadResult, ReadTarget,
 };
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{Scan, ScanOptions, ScanOrder, WorkerProgress};
+use scandal::operator::scan::{Scan, ScanOptions, ScanOrder, ScanWorkerProgress};
 use scandal::plan::{
-    ConstantLeaf, LazyNode, NodeIo, Plan, PreloadedDeletes, RowSequence, RowSet, bound,
+    ConstantLeaf, IoCx, LazyNode, PartitionSequence, Plan, PreloadedDeletes, RowSet, bound,
 };
-use scandal::plan::{LeafDecodeContext, LeafNode, ReadBuffers};
+use scandal::plan::{DecodeCx, LeafNode, ReadBuffers};
 use scandal::split::WindowedPlan;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::buffer::BufferHandle;
@@ -28,7 +28,7 @@ async fn deferred_window_keeps_snapshot_offsets_across_prunable_files() -> Vorte
     let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
     let scope = scheduler.scope();
     let mut session = scope.session();
-    let mut io = NodeIo::new(&scope, &mut session);
+    let mut io = IoCx::new(&scope, &mut session);
     let dtype = DType::Primitive(PType::I64, Nullability::NonNullable);
     let files = [1_i64, 2].map(|key| DataFileEntry {
         row_count: 4,
@@ -54,7 +54,7 @@ async fn deferred_window_keeps_snapshot_offsets_across_prunable_files() -> Vorte
         let request =
             base_request.for_expansion(scandal::compile::EvidenceEvaluator::default_session());
         let compact = snapshot.expand(&request, &mut io).await?;
-        let Plan::RowSequence(RowSequence::Stored(children)) = compact.as_ref() else {
+        let Plan::Concat(PartitionSequence::Stored(children)) = compact.as_ref() else {
             vortex_bail!("expected a concatenation of surviving files");
         };
         assert_eq!(children.len(), 1);
@@ -113,7 +113,7 @@ impl LeafNode for PayloadByte {
         &self,
         _: &RowSet,
         bufs: &ReadBuffers,
-        _: &mut LeafDecodeContext<'_>,
+        _: &mut DecodeCx<'_>,
     ) -> VortexResult<ArrayRef> {
         let Some(buf) = bufs.get(&self.0) else {
             vortex_bail!("missing snapshot payload")
@@ -160,7 +160,7 @@ fn snapshot_file_permit_covers_payload_until_retirement_or_cancel() -> VortexRes
             let mut pending = Vec::new();
             for turn in 0..16 {
                 for worker in &mut workers {
-                    if let WorkerProgress::Batch(batch) = worker.step()? {
+                    if let ScanWorkerProgress::Batch(batch) = worker.step()? {
                         rows += batch.len();
                     }
                 }
@@ -179,7 +179,7 @@ fn snapshot_file_permit_covers_payload_until_retirement_or_cancel() -> VortexRes
             if cancel {
                 scan.cancel();
                 for worker in &mut workers {
-                    assert!(matches!(worker.step()?, WorkerProgress::Done));
+                    assert!(matches!(worker.step()?, ScanWorkerProgress::Done));
                 }
                 assert_eq!(scan.resource_snapshot().active_file_permits, 0);
             }
@@ -196,7 +196,7 @@ fn snapshot_file_permit_covers_payload_until_retirement_or_cancel() -> VortexRes
         }
         for _ in 0..16 {
             for worker in &mut workers {
-                if let WorkerProgress::Batch(batch) = worker.step()? {
+                if let ScanWorkerProgress::Batch(batch) = worker.step()? {
                     rows += batch.len();
                 }
             }

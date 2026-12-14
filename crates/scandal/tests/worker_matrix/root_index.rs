@@ -6,11 +6,11 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use scandal::format::ExpansionRequest;
-use scandal::format::LayoutDemand;
+use scandal::format::SubtreeDemand;
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder};
 use scandal::plan::{
-    BoundExpression, EvidenceCost, IndexEvidence, LazyLayout, LazyNode, NodeIo, PartitionSource,
+    BoundExpression, EvidenceCost, IndexEvidence, IoCx, LazyLayout, LazyNode, PartitionSource,
     Plan, RootIndex, RowIdLeaf, RowSet, SecondaryIndex, eq, lit, root,
 };
 use scandal::split::ResolvedDeleteSource;
@@ -114,7 +114,7 @@ impl LazyNode for Directory {
     fn expand<'a>(
         &'a self,
         _: &'a ExpansionRequest,
-        _: &'a mut NodeIo<'_>,
+        _: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         panic!("resident directory must be traversed directly")
     }
@@ -129,7 +129,7 @@ impl PartitionSource for Unplaced {
     fn dtype(&self) -> &DType {
         &ID
     }
-    fn materialize(&self, i: usize, _: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
+    fn partition_plan(&self, i: usize, _: Option<&SubtreeDemand>) -> VortexResult<Arc<Plan>> {
         Ok(RowIdLeaf::new(i as u64 * 2, 2).into_plan())
     }
 }
@@ -152,7 +152,7 @@ impl SecondaryIndex for Absent {
         &'a self,
         _: &'a BoundExpression,
         _: Range<u64>,
-        _: &'a mut NodeIo<'_>,
+        _: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {
         Box::pin(async { Ok(IndexEvidence::Candidates(RowSet::empty())) })
     }

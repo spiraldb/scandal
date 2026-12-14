@@ -24,7 +24,7 @@ use datafusion::physical_plan::statistics::StatisticsArgs;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use rustc_hash::FxHashMap;
 use scandal::ScanKvCache;
-use scandal::format::LayoutHints;
+use scandal::format::ScanHints;
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::ScanResourceSnapshot;
 use scandal::operator::scan::{Scan, ScanOrder};
@@ -733,7 +733,7 @@ impl ScandalExec {
         let request = base
             .with_table_dtype(scan_dtype.clone())
             .with_requirements(requirements)
-            .with_hints(LayoutHints {
+            .with_hints(ScanHints {
                 zone_order: self.traversal.zone_hint(),
                 expected_workers: workers,
                 target_morsel_rows: self.config.target_morsel_rows,

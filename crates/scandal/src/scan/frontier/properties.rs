@@ -10,7 +10,7 @@ use crate::plan::{ConjunctSatisfaction, ConstantLeaf, Plan, RowSet, SeekGranular
 fn stolen_children_inherit_only_their_physical_proofs() {
     let children = [3, 0, 4, 2, 3].map(|n| ConstantLeaf::new(Scalar::from(0_i32), n).into_plan());
     let plan = Plan::from_partitions(children[0].dtype().clone(), Vec::from(children));
-    let Plan::RowSequence(sequence) = plan.as_ref() else {
+    let Plan::Concat(sequence) = plan.as_ref() else {
         panic!("expected sequence")
     };
     let proof = ConjunctSatisfaction::Partial(RowSet::from_indices(vec![1, 6]));

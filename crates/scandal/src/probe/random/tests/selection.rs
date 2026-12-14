@@ -13,9 +13,7 @@ use crate::io::{
     ObjectSpec, PhysicalReadResult, ReadTarget,
 };
 use crate::kernel::SortOrder;
-use crate::plan::{
-    ColMask, FieldId, KeySlice, LeafDecodeContext, LeafNode, Plan, ReadBuffers, RowSet,
-};
+use crate::plan::{ColMask, DecodeCx, FieldId, KeySlice, LeafNode, Plan, ReadBuffers, RowSet};
 use crate::probe::ProbeCache;
 use crate::probe::random::{
     KeySchema, RandomProbe, RandomProbeProgress, RandomProbeWave, RowAddress,
@@ -104,7 +102,7 @@ impl LeafNode for PagedKey {
         &self,
         rows: &RowSet,
         bufs: &ReadBuffers,
-        cx: &mut LeafDecodeContext<'_>,
+        cx: &mut DecodeCx<'_>,
     ) -> VortexResult<ArrayRef> {
         assert!(bufs.get(&self.target(rows)).is_some());
         self.values.decode(rows, bufs, cx)

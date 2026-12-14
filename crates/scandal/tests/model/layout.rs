@@ -17,9 +17,9 @@ use scandal::kernel::LateMaterializationMode;
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOptions, ScanOrder};
 use scandal::plan::{
-    BoundExpression, ColMask, DeleteSource, Expression, FieldId, FieldMask, FieldMaskOps,
-    FieldTable, LeafDecodeContext, LeafNode, Plan, ReadBuffers, RowSet, ShareId, ZoneBounds,
-    ZoneSource, and, col, gt_eq, is_null, lit, lt, or,
+    BoundExpression, ColMask, DecodeCx, DeleteSource, Expression, FieldId, FieldMask, FieldMaskOps,
+    FieldSource, LeafNode, Plan, ReadBuffers, RowSet, ShareId, ZoneBounds, ZoneSource, and, col,
+    gt_eq, is_null, lit, lt, or,
 };
 use scandal::split::ResolvedDeleteSource;
 use vortex_array::arrays::struct_::StructArrayExt;
@@ -71,7 +71,7 @@ impl LeafNode for Page {
         &self,
         rows: &RowSet,
         bufs: &ReadBuffers,
-        _cx: &mut LeafDecodeContext<'_>,
+        _cx: &mut DecodeCx<'_>,
     ) -> VortexResult<ArrayRef> {
         let mut selected = Vec::new();
         if !rows.is_empty() {
@@ -120,12 +120,12 @@ struct PartitionFields {
     columns: [Arc<Plan>; 3],
 }
 
-impl FieldTable for PartitionFields {
+impl FieldSource for PartitionFields {
     fn dtype(&self) -> &DType {
         &self.dtype
     }
 
-    fn fields(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
+    fn field_plans(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
         Ok(FieldMaskOps::resolve_struct_indices(&self.dtype, masks)
             .into_iter()
             .map(|i| (i, Arc::clone(&self.columns[i])))

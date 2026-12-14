@@ -50,6 +50,8 @@ Every capability below links directly to its technical deep dive in [**`docs/CAP
 
 ### Host Engine Matrix
 
+**S3-FIFO** is the [cache eviction algorithm](docs/CAPABILITIES.md#shared-scanruntime-s3-fifo-block-cache--detach-on-retain) used for local and remote data. It has no dependency on Amazon S3.
+
 | Capability | Core (`scandal`) | Apache DataFusion (`scandal-datafusion`) | DuckDB (`scandal-duckdb`) | Embedded / Custom Host |
 | :--- | :---: | :---: | :---: | :---: |
 | **Implementation coverage** | **🟢 Implemented** | **🟢 Scan path complete** (rewrites opt-in) | **🟡 Core + Pushdowns** | **🟢 Implemented** |
@@ -69,7 +71,7 @@ Every capability below links directly to its technical deep dive in [**`docs/CAP
 | [Cost-gated secondary index / Bloom ROI gate](docs/CAPABILITIES.md#secondary-index--bloom-filter-cost-gated-roi-gate) | 🟢 | 🟡 (Parquet SBBF pruning, Vortex sidecar via experimental `RuntimeBloomFilterPushdown`) | 🟡 (Parquet SBBF pruning) | 🟢 |
 | ***[Projection, Encodings & Nested Pushdowns](docs/CAPABILITIES.md#projection-encodings--complex-nested-pushdowns)*** | *Core* | *DataFusion 56* | *DuckDB v2.0* | *Custom Host* |
 | [Arbitrary-depth `FieldMask` sub-field & shredded Variant pruning](docs/CAPABILITIES.md#arbitrary-depth-fieldmask-dremel-levels--shredded-variant-pruning) | 🟢 | 🟢 (`NestedFieldProjectionRule`) | 🟢 | 🟢 |
-| [Narrowed `LayoutDemand` pushdown & two-phase list assembly](docs/CAPABILITIES.md#narrowed-layoutdemand-pushdown--two-phase-list-assembly) | 🟢 | 🟢 | 🟢 | 🟢 |
+| [Narrowed `SubtreeDemand` pushdown & two-phase list assembly](docs/CAPABILITIES.md#narrowed-layoutdemand-pushdown--two-phase-list-assembly) | 🟢 | 🟢 | 🟢 | 🟢 |
 | [Zero-copy encoding-preserving export (`Arrow` / DuckDB `ArrayExporter`) & virtual `row_idx`](docs/CAPABILITIES.md#zero-copy-encoding-preserving-export--virtual-row_idx) | 🟢 (`ArrayRef`) | 🟢 (Arrow zero-copy) | 🟢 (C++ `ArrayExporter`) | 🟢 |
 | ***[Optimizer Rewrites & Access Patterns](docs/CAPABILITIES.md#optimizer-rewrites-deletes-schema-evolution--splits)*** | *Core* | *DataFusion 56* | *DuckDB v2.0* | *Custom Host* |
 | [Best-first `TopK` file & zone scheduling (`SubtreeRanking`)](docs/CAPABILITIES.md#best-first-topk-file--zone-scheduling) | 🟢 | 🟡 (`TopKZoneOrderRule`) | 🔴 | 🟢 |
@@ -89,17 +91,17 @@ Every capability below links directly to its technical deep dive in [**`docs/CAP
 | :--- | :---: | :---: | :---: | :---: |
 | **Implementation coverage** | **🟢 Implemented** | **🟢 Implemented** | **🟡 Table Layer** | **🟡 Experimental** |
 | [Zero-eager-I/O lazy 1-RTT open (`Plan::Lazy` / `ByteRead::Suffix`)](docs/CAPABILITIES.md#zero-eager-io-lazy-open--ok-struct-pruning) | 🟢 | 🟢 | 🟢 (snapshot/manifest) | 🟢 (1-RTT pipelined) |
-| [`O(K)` lazy struct column pruning (`FieldTable`)](docs/CAPABILITIES.md#zero-eager-io-lazy-open--ok-struct-pruning) | 🟢 | 🟢 | 🟢 (delegates) | 🟢 |
+| [`O(K)` lazy struct column pruning (`FieldSource`)](docs/CAPABILITIES.md#zero-eager-io-lazy-open--ok-struct-pruning) | 🟢 | 🟢 | 🟢 (delegates) | 🟢 |
 | [Bidirectional coalescing & narrow-projection waste guard](docs/CAPABILITIES.md#bidirectional-range-coalescing-waste-guard--concurrency-limits) | 🟢 | 🟢 | 🟢 | 🟢 |
 | [Cross-chunk dictionary sharing & value-before-code pushdown (`Plan::Dict`)](docs/CAPABILITIES.md#dictionary-values-filter-pushdown--cross-chunk-sharing) | 🟢 | 🟢 | 🟢 (delegates) | 🟡 (dict segments) |
 | [Nested `Struct`/`List`, Dremel levels & shredded Variant leaf pruning](docs/CAPABILITIES.md#arbitrary-depth-fieldmask-dremel-levels--shredded-variant-pruning) | 🟢 | 🟢 (Dremel + Variant) | 🟢 (delegates) | 🟡 (flat + core types) |
 | [3VL zone stats (`falsify` + `satisfy` interior skip + IEEE-754 float)](docs/CAPABILITIES.md#3vl-zone-pruning--partial-satisfaction) | 🟢 | 🟢 (RG + PageIndex) | 🟢 (partition + file stats) | 🟢 (row-group min/max) |
 | [Secondary lookups & Bloom pruning (`SecondaryIndex::eval_index`)](docs/CAPABILITIES.md#secondary-index--bloom-filter-cost-gated-roi-gate) | 🟡 (test-only per-zone Bloom index) | 🟢 (SBBF) | 🟡 (reuses Parquet Bloom store) | 🔴 |
-| [Nested element zonemap & `LayoutDemand` sub-layout pushdown](docs/CAPABILITIES.md#narrowed-layoutdemand-pushdown--two-phase-list-assembly) | 🟢 | 🟡 (leaf Dremel pruning) | 🟢 (delegates) | 🔴 |
+| [Nested element zonemap & `SubtreeDemand` sub-layout pushdown](docs/CAPABILITIES.md#narrowed-layoutdemand-pushdown--two-phase-list-assembly) | 🟢 | 🟡 (leaf Dremel pruning) | 🟢 (delegates) | 🔴 |
 | [Aggregate answers from metadata](docs/CAPABILITIES.md#metadata--compressed-aggregate-pushdown) | 🟢 | 🟢 | 🟢 | 🟢 |
 | [Best-first `SubtreeRanking` extreme-stat scheduling](docs/CAPABILITIES.md#best-first-topk-file--zone-scheduling) | 🟢 | 🟢 | 🟢 (delegates) | 🟢 |
 | [Row-level positional deletes & Roaring deletion vectors (`Plan::Deleted`)](docs/CAPABILITIES.md#positional-deletes--roaring-deletion-vectors) | 🟢 | 🟢 | 🟢 (pos deletes + Puffin DV) | 🟢 (delete vectors) |
-| [Schema evolution & default column synthesis (`RemapFieldTable`)](docs/CAPABILITIES.md#schema-evolution-default-columns--distributed-splits) | 🔴 (core type, tests only) | 🔴 | 🔴 | 🔴 |
+| [Schema evolution & default column synthesis (`RemapFieldSource`)](docs/CAPABILITIES.md#schema-evolution-default-columns--distributed-splits) | 🔴 (core type, tests only) | 🔴 | 🔴 | 🔴 |
 | [**`RandomProbe`** (row-granular seek & sparse `IncludeByIndex`)](docs/CAPABILITIES.md#randomprobe-point-lookups-and-vector-hydration) | 🟢 | 🟢 | 🟡 | 🟢 |
 | [**`SortedProbe`** (compressed-domain galloping semi/anti-join)](docs/CAPABILITIES.md#sortedprobe-compressed-domain-semi-join--anti-join) | 🟢 | 🟢 | 🟡 | 🟢 |
 | [**`Merge`** (zero-recompression `PassthroughZone`)](docs/CAPABILITIES.md#merge-zero-recompression-k-way-lsm-compaction) | 🟢 | 🟡 | ⚪ | 🟢 (incl. mixed VX+DDB) |
@@ -159,7 +161,7 @@ The [executable host loops](crates/scandal/tests/operators.rs) call `step()` and
 | **Hosts** | [`crates/scandal-tokio`](crates/scandal-tokio) | Async streams, `ScanRuntime`, the shared I/O pump and object-store integration |
 | **Hosts** | [`crates/scandal-datafusion`](crates/scandal-datafusion) | DataFusion 56 `TableProvider`, `scandal_parquet` / `scandal_vortex` / `scandal_duckdb` (`duckdb` feature) SQL table functions (a file, directory or local glob scanned as one table), `ScandalExec`, `ScanRuntime`, and opt-in physical optimizer rules. `register_scandal_rules` installs `ScandalOptimizerRules` (`ScandalUnnest`, `TopKZoneOrder`, `NestedFieldProjection`, `AggregatePushdown` incl. single-key `GROUP BY`/`DISTINCT` via `ScandalGroupByExec`; `SortedProbeJoin` with the `probe` feature). Experimental `register_scandal_new_rules` (`ZonemapSortElimination`/`ReverseScan`, `TopKLateMaterializeProbe`, `RuntimeBloomFilterPushdown`) is exercised by tests only. A plain `ScandalTableProvider` installs no rules |
 | **Hosts** | [`crates/scandal-ffi`](crates/scandal-ffi) | Thin C ABI (`cdylib`/`staticlib`, [`include/scandal.h`](crates/scandal-ffi/include/scandal.h)) exporting `Scan`, `RandomProbe`, `Splitter`, and custom C I/O callbacks over the Arrow C Data Interface (`FFI_ArrowArrayStream`) |
-| **Hosts** | [`crates/scandal-duckdb`](crates/scandal-duckdb) | DuckDB v2.0 extension: the C++ bridge (`ArrayExporter`, `DuckDbAllocator`, `DuckDbVfs`, filter/aggregate/unnest pushdown) behind `read_vortex`, plus one Scandal table scan over a `Plan::RowSequence` of lazily opened files, parameterized by a `TableFormat`, behind `scandal_vortex` / `scandal_parquet` / `scandal_duckdb` *(standalone crate: it builds and links DuckDB)* |
+| **Hosts** | [`crates/scandal-duckdb`](crates/scandal-duckdb) | DuckDB v2.0 extension: the C++ bridge (`ArrayExporter`, `DuckDbAllocator`, `DuckDbVfs`, filter/aggregate/unnest pushdown) behind `read_vortex`, plus one Scandal table scan over a `Plan::Concat` of lazily opened files, parameterized by a `TableFormat`, behind `scandal_vortex` / `scandal_parquet` / `scandal_duckdb` *(standalone crate: it builds and links DuckDB)* |
 | **Benchmarks** | [`crates/scandal-bench`](crates/scandal-bench) | Full TPC-H, ClickBench, Cloud S3, multi-query runtime, probes, `Merge`, and memory-budget benchmark suite |
 
 ---
@@ -168,23 +170,24 @@ The [executable host loops](crates/scandal/tests/operators.rs) call `step()` and
 
 ### Prepare a scan
 
-With a `Layout`, an optional bound predicate, an `Emit` and a scheduler, a host can prepare once and start a fresh execution for each run. Multiple pull streams can share that execution.
+With a `DirectorySnapshot`, an optional bound predicate, an `Emit` and a scheduler, a host can prepare once and start a fresh execution for each run. Multiple pull streams can share that execution.
 
 ```rust
 use scandal::operator::scan::{Scan, ScanOrder, ScanRequest};
 use scandal::plan::{BoundExpression, Emit};
-use scandal::{IoScheduler, Layout};
+use scandal::IoScheduler;
+use scandal::format::DirectorySnapshot;
 use std::sync::Arc;
 use vortex_error::VortexResult;
 
 fn start_scan(
-    layout: &Layout,
+    snapshot: &DirectorySnapshot,
     filter: Option<BoundExpression>,
     emit: Emit,
     scheduler: Arc<IoScheduler>,
 ) -> VortexResult<Scan> {
     let request = ScanRequest::new(filter, emit);
-    let prepared = layout.prepare(request, ScanOrder::Unordered)?;
+    let prepared = snapshot.prepare(request, ScanOrder::Unordered)?;
     Ok(prepared.start(scheduler))
 }
 ```

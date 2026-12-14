@@ -44,10 +44,10 @@ impl ReadGoal {
             }
             // A descriptor may synthesize a Nested node even for primitive
             // data. Never open a directory merely to authorize a shortcut.
-            Plan::RowSequence(sequence) => sequence.may_require_nested_stage(),
+            Plan::Concat(sequence) => sequence.may_require_nested_stage(),
             Plan::Struct { fields, .. } => {
                 let sf_opt = fields.dtype().as_struct_fields_opt();
-                let child_has_nested = fields.fields(masks).is_ok_and(|cols| {
+                let child_has_nested = fields.field_plans(masks).is_ok_and(|cols| {
                     cols.into_iter().any(|(idx, p)| {
                         let sub = match sf_opt.and_then(|sf| sf.field_name(idx)) {
                             Some(name) => FieldMaskOps::step(masks, &Field::Name(name.clone())),

@@ -22,10 +22,10 @@
     ] };
   }
   var TREES = [
-    { title: "Vortex", root: { k: "RowSequence", label: "chunks", c: [
+    { title: "Vortex", root: { k: "PartitionSequence", label: "chunks", c: [
       fields("zones")
     ] } },
-    { title: "Parquet", root: { k: "RowSequence", label: "row groups", c: [
+    { title: "Parquet", root: { k: "PartitionSequence", label: "row groups", c: [
       { k: "Zoned", label: "row group", c: [fields("pages")] }
     ] } }
   ];

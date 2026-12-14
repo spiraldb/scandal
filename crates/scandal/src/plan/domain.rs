@@ -97,14 +97,14 @@ impl RowSpan {
 
     /// Clip parent coordinates to this child and rebase them.
     #[must_use]
-    pub fn to_local(self, rows: Range<u64>) -> Range<u64> {
+    pub fn range_to_local(self, rows: Range<u64>) -> Range<u64> {
         let local = |pos: u64| pos.clamp(self.start, self.end) - self.start;
         local(rows.start)..local(rows.end.max(rows.start))
     }
 
     /// Clip child coordinates to its extent and translate into its parent.
     #[must_use]
-    pub fn to_parent(self, local: Range<u64>) -> Range<u64> {
+    pub fn range_to_parent(self, local: Range<u64>) -> Range<u64> {
         let parent = |pos: u64| self.start + pos.min(self.row_count());
         parent(local.start)..parent(local.end.max(local.start))
     }
@@ -121,7 +121,7 @@ impl RowSpan {
 
     /// Restrict a parent selection (including positional deletes) to this child.
     #[must_use]
-    pub fn local_selection(self, rows: &RowSet) -> RowSet {
+    pub fn selection_to_local(self, rows: &RowSet) -> RowSet {
         // The bounds of a padded bitmap may require scanning every unset
         // word before its first hit. Slice just the partition's words.
         if !matches!(rows, RowSet::Bitmap { .. })
@@ -137,7 +137,7 @@ impl RowSpan {
 
     /// Lift selected child ordinals into their parent, dropping out-of-range rows.
     #[must_use]
-    pub fn parent_selection(self, local: &RowSet) -> RowSet {
+    pub fn selection_to_parent(self, local: &RowSet) -> RowSet {
         local
             .intersect(&RowSet::from_range(0..self.row_count()))
             .shifted_forward(self.start)
@@ -160,15 +160,15 @@ mod tests {
         bitmap.insert(1 << 23);
         let shared = Arc::new(bitmap);
         let rows = RowSet::Roaring(Arc::clone(&shared));
-        let local = RowSpan::new(0..1 << 24).local_selection(&rows);
+        let local = RowSpan::new(0..1 << 24).selection_to_local(&rows);
         assert!(matches!(local, RowSet::Roaring(ref b) if Arc::ptr_eq(b, &shared)));
 
         let padded = RowSet::from_mask(10, Mask::from_indices(20, [6, 7, 9, 11]));
         let child = RowSpan::new(15..22);
-        let local = child.local_selection(&padded);
+        let local = child.selection_to_local(&padded);
         assert!(matches!(local, RowSet::Bitmap { base: 0, .. }));
         assert_eq!(local.to_runs_vec(), [1..3, 4..5, 6..7]);
-        assert_eq!(child.parent_selection(&local), padded);
+        assert_eq!(child.selection_to_parent(&local), padded);
     }
 
     #[test]
@@ -179,13 +179,13 @@ mod tests {
             for start in 0..=8 {
                 for end in start..=8 {
                     let window = start..end;
-                    let child = RowSpan::new(parent.to_parent(window.clone()));
+                    let child = RowSpan::new(parent.range_to_parent(window.clone()));
                     let expected: Vec<_> = parent
                         .parent_row_range()
                         .filter(|row| window.contains(&(row - base)))
                         .collect();
                     assert_eq!(child.parent_row_range().collect::<Vec<_>>(), expected);
-                    assert_eq!(parent.to_local(child.parent_row_range()), window);
+                    assert_eq!(parent.range_to_local(child.parent_row_range()), window);
                     let reversed = RowSpan::new(window).reversed(8);
                     let reflected: Vec<_> = reversed
                         .parent_row_range()
@@ -200,8 +200,8 @@ mod tests {
                         let mask = RowSet::from_indices(
                             parent.parent_row_range().filter(selected).collect(),
                         );
-                        let local = child.local_selection(&mask);
-                        let lifted = child.parent_selection(&local);
+                        let local = child.selection_to_local(&mask);
+                        let lifted = child.selection_to_parent(&local);
                         let oracle: Vec<_> = expected.iter().copied().filter(selected).collect();
                         assert_eq!(
                             lifted

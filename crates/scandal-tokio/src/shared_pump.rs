@@ -20,7 +20,7 @@ use vortex_error::{SharedVortexResult, VortexResult, vortex_err};
 use crate::stream::{COMPUTE_PER_TURN, PumpExecutor};
 use scandal::budget::SegmentBudget;
 use scandal::io::{IoScheduler, PhysicalRead, PhysicalReadId, PhysicalReadResult};
-use scandal::operator::scan::{AccumulatorSet, Scan, WorkerProgress};
+use scandal::operator::scan::{AccumulatorSet, Scan, ScanWorkerProgress};
 use scandal::sync::Waiter;
 use vortex_array::ExecutionCtx;
 
@@ -343,21 +343,21 @@ impl SharedIoPump {
                 buffered: false,
             };
             match executor.drive(&mut worker, &mut ctx)? {
-                WorkerProgress::Batch(_) => {
+                ScanWorkerProgress::Batch(_) => {
                     return Err(vortex_err!("Expected an aggregate scan, got a row batch"));
                 }
-                WorkerProgress::Yield => {
+                ScanWorkerProgress::Yield => {
                     // The executor can retain this future without polling it.
                     worker.pause();
                     self.kick();
                     tokio::task::yield_now().await;
                     remaining = COMPUTE_PER_TURN;
                 }
-                WorkerProgress::Blocked(waiter) => {
+                ScanWorkerProgress::Blocked(waiter) => {
                     self.kick();
                     waiter.wait().await;
                 }
-                WorkerProgress::Done => return worker.take_accumulators(),
+                ScanWorkerProgress::Done => return worker.take_accumulators(),
             }
         }
     }

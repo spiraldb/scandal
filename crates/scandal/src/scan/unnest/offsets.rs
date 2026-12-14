@@ -31,7 +31,7 @@ pub(crate) struct UnnestListTarget {
 /// Attempts to resolve `list_path` inside `plan` to a direct [`Plan::List`] node (traversing
 /// `Plan::Struct` hops and peeling `Plan::Zoned` wrappers).
 ///
-/// Returns `Ok(None)` when `list_path` resolves to `Plan::Leaf`, `Plan::RowSequence`,
+/// Returns `Ok(None)` when `list_path` resolves to `Plan::Leaf`, `Plan::Concat`,
 /// or `Plan::Nested`, which cleanly take the array-level fallback path.
 pub(crate) fn try_resolve_unnest_list_target(
     plan: &Arc<Plan>,
@@ -51,7 +51,7 @@ pub(crate) fn try_resolve_unnest_list_target(
             ancestor_validities.push((list_path.parts().len() - depth, val_plan));
         }
         let step_mask = [FieldMask::Exact(FieldPath::from_name(fname.clone()))];
-        let mut resolved = fields.fields(&step_mask)?;
+        let mut resolved = fields.field_plans(&step_mask)?;
         if resolved.len() != 1 {
             return Ok(None);
         }
@@ -112,7 +112,7 @@ fn plan_contains_restriction(plan: &Plan) -> bool {
         Plan::Dict { codes, values, .. } => {
             plan_contains_restriction(codes) || plan_contains_restriction(values)
         }
-        Plan::RowSequence(crate::plan::RowSequence::Stored(children)) => {
+        Plan::Concat(crate::plan::PartitionSequence::Stored(children)) => {
             children.iter().any(|c| plan_contains_restriction(c))
         }
         Plan::List {

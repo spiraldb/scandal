@@ -39,12 +39,12 @@ use scandal::io::{
 };
 use scandal::kernel::CoalesceConfig;
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
+use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
 use scandal::plan::{
-    Arity, BoundExpression, ChildName, ColMask, EvidenceCost, ExecutionArgs, FieldId, FieldMask,
-    FieldMaskOps, FieldTable, IndexEvidence, LeafDecodeContext, LeafNode, NodeIo, NumericOperator,
-    Plan, ReadBuffers, RowSet, ScalarFnExecutionResult, ScalarFnExprExt, ScalarFnId,
-    ScalarFnVTable, SecondaryIndex, ZoneBounds, and, col, gt, lit, numeric, pack,
+    Arity, BoundExpression, ChildName, ColMask, DecodeCx, EvidenceCost, ExecutionArgs, FieldId,
+    FieldMask, FieldMaskOps, FieldSource, IndexEvidence, IoCx, LeafNode, NumericOperator, Plan,
+    ReadBuffers, RowSet, ScalarFnExecutionResult, ScalarFnExprExt, ScalarFnId, ScalarFnVTable,
+    SecondaryIndex, ZoneBounds, and, col, gt, lit, numeric, pack,
 };
 use vortex_array::AnyColumnar;
 use vortex_array::arrays::bool::BoolArrayExt;
@@ -262,7 +262,7 @@ impl LeafNode for IoBackedLeaf {
         &self,
         rows: &RowSet,
         _buffers: &ReadBuffers,
-        _eval: &mut LeafDecodeContext<'_>,
+        _eval: &mut DecodeCx<'_>,
     ) -> VortexResult<ArrayRef> {
         self.decodes.fetch_add(1, Ordering::Relaxed);
         let n = u64::try_from(self.array.len()).unwrap_or(0);
@@ -282,8 +282,8 @@ struct VecTable {
     cols: Vec<Arc<Plan>>,
 }
 
-impl FieldTable for VecTable {
-    fn resident_field(&self, field: FieldId) -> Option<Arc<Plan>> {
+impl FieldSource for VecTable {
+    fn resident_field_plan(&self, field: FieldId) -> Option<Arc<Plan>> {
         self.cols.get(field.0).cloned()
     }
 
@@ -291,7 +291,7 @@ impl FieldTable for VecTable {
         &self.dtype
     }
 
-    fn fields(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
+    fn field_plans(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
         let mut out = Vec::new();
         for idx in FieldMaskOps::resolve_struct_indices(&self.dtype, masks) {
             if let Some(p) = self.cols.get(idx) {
@@ -331,9 +331,9 @@ fn drive_scan(
     let mut phys_ranges = Vec::new();
     for _ in 0..4_096 {
         match worker.step()? {
-            WorkerProgress::Batch(b) => batches.push(b),
-            WorkerProgress::Done => return Ok((batches, phys_ranges)),
-            WorkerProgress::Yield | WorkerProgress::Blocked(_) => {
+            ScanWorkerProgress::Batch(b) => batches.push(b),
+            ScanWorkerProgress::Done => return Ok((batches, phys_ranges)),
+            ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => {
                 pump_dummy_reads(scheduler, &mut phys_ranges)
             }
         }
@@ -546,7 +546,7 @@ impl SecondaryIndex for MockSecondaryIndex {
         &self,
         _predicate: &BoundExpression,
         _row_span: Range<u64>,
-        _io: &mut NodeIo<'_>,
+        _io: &mut IoCx<'_>,
     ) -> BoxFuture<'_, VortexResult<IndexEvidence>> {
         self.probe_calls.fetch_add(1, Ordering::Relaxed);
         let resp = self.response.clone();
@@ -822,8 +822,8 @@ fn secondary_index_candidates_exact_and_two_factor_roi_gate() -> VortexResult<()
 
 // ============================================================================
 // `#541` & `#542` Correctness Regressions:
-// 1. Multi-child `Plan::RowSequence`, bare `Plan::Leaf`, and `Plan::Nested` NEVER skip filter conjuncts!
-// 2. Async `DeleteSource::fetch_deleted` (`Poll::Pending` -> `WorkerProgress::Blocked`) excludes deleted
+// 1. Multi-child `Plan::Concat`, bare `Plan::Leaf`, and `Plan::Nested` NEVER skip filter conjuncts!
+// 2. Async `DeleteSource::fetch_deleted` (`Poll::Pending` -> `ScanWorkerProgress::Blocked`) excludes deleted
 //    rows, and failing / 0-I/O `DeleteSource` fails closed with `Err` and emits 0 rows!
 // 3. `ZoneStats::bind_stat_array` for `IsConstant` preserves 3VL `None` (`NULL`) when unknown!
 // ============================================================================
@@ -838,7 +838,7 @@ impl scandal::plan::DeleteSource for AsyncIoDeleteSource {
     fn fetch_deleted<'a>(
         &'a self,
         surviving: &'a RowSet,
-        io: &'a mut NodeIo<'_>,
+        io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<RowSet>> {
         let out = surviving.intersect(&self.deleted);
         let target = ReadTarget::new(self.object, ByteRead::range(0, 64));
@@ -860,7 +860,7 @@ impl scandal::plan::DeleteSource for FailingDeleteSource {
     fn fetch_deleted<'a>(
         &'a self,
         _surviving: &'a RowSet,
-        _io: &'a mut NodeIo<'_>,
+        _io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<RowSet>> {
         Box::pin(async { vortex_bail!("Simulated Puffin DV corrupt footer error") })
     }
@@ -873,7 +873,7 @@ impl scandal::plan::DeleteSource for ZeroIoPendingDeleteSource {
     fn fetch_deleted<'a>(
         &'a self,
         _surviving: &'a RowSet,
-        _io: &'a mut NodeIo<'_>,
+        _io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<RowSet>> {
         Box::pin(futures::future::pending())
     }
@@ -898,7 +898,7 @@ impl scandal::plan::NestedNode for AsyncStructNestedNode {
         &'a self,
         rows: &'a RowSet,
         _masks: &'a [FieldMask],
-        io: &'a mut NodeIo<'_>,
+        io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<ArrayRef>> {
         let rows = rows.clone();
         let arr = self.array.clone();
@@ -1215,9 +1215,9 @@ fn async_and_failing_delete_source_never_drop_deletes_or_errors() -> VortexResul
     let mut saw_err = false;
     for _ in 1..64_u64 {
         match w_fail.step() {
-            Ok(WorkerProgress::Batch(b)) => emitted_before_err += b.len(),
-            Ok(WorkerProgress::Done) => break,
-            Ok(WorkerProgress::Yield | WorkerProgress::Blocked(_)) => {}
+            Ok(ScanWorkerProgress::Batch(b)) => emitted_before_err += b.len(),
+            Ok(ScanWorkerProgress::Done) => break,
+            Ok(ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_)) => {}
             Err(e) => {
                 assert!(e.to_string().contains("Puffin DV corrupt footer"));
                 saw_err = true;

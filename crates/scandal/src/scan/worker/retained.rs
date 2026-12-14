@@ -49,7 +49,7 @@ impl ScanWorker {
             else {
                 continue;
             };
-            let mut node_io = NodeIo::new(&self.registration.io_scope, &mut self.io_session);
+            let mut node_io = IoCx::new(&self.registration.io_scope, &mut self.io_session);
             match batch.eval_now(&proof, &mut node_io, &mut self.exec_ctx) {
                 Some(Ok(mask)) => {
                     combined = Some(match combined {

@@ -8,7 +8,7 @@ use vortex_error::VortexResult;
 
 use crate::io::{IoLimits, IoScheduler, ObjectBinding, ObjectId, ObjectSpec};
 use crate::plan::{
-    AggRequest, ColMask, DeleteSource, FieldId, NodeIo, Plan, RowSet, ZoneBounds, ZoneSelection,
+    AggRequest, ColMask, DeleteSource, FieldId, IoCx, Plan, RowSet, ZoneBounds, ZoneSelection,
     ZoneSource,
 };
 use crate::probe::ProbeCache;
@@ -41,7 +41,7 @@ impl ZoneSource for Metadata {
         &'a self,
         _: &'a AggRequest,
         zones: &'a ZoneSelection,
-        io: &'a mut NodeIo<'_>,
+        io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
         Box::pin(async move {
             io.bind_object(&self.0)?;
@@ -57,7 +57,7 @@ impl DeleteSource for Metadata {
     fn fetch_deleted<'a>(
         &'a self,
         _: &'a RowSet,
-        io: &'a mut NodeIo<'_>,
+        io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<RowSet>> {
         Box::pin(async move {
             io.bind_object(&self.0)?;
@@ -131,7 +131,7 @@ impl ZoneSource for ShortBounds {
         &'a self,
         _: &'a AggRequest,
         _: &'a ZoneSelection,
-        _: &'a mut NodeIo<'_>,
+        _: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
         Box::pin(async { Ok(vec![Some(Scalar::from(20_i64))]) })
     }

@@ -49,7 +49,7 @@ use scandal::operator::scan::BenchStealPool;
 use scandal::operator::scan::Scan;
 use scandal::operator::scan::ScanOrder;
 use scandal::operator::scan::ScanRequest;
-use scandal::plan::{LazyNode, NodeIo, Plan};
+use scandal::plan::{IoCx, LazyNode, Plan};
 use scandal::sync::{FlightAcquire, FlightTable, WaitQueue};
 use scandal_bench::compat::SyncPullScanner;
 use scandal_bench::tpch_gen::SqlDatasetGen;
@@ -462,7 +462,7 @@ fn open_sync(
 ) -> Arc<dyn LazyNode> {
     let scope = sched.scope();
     let mut io_session = scope.session();
-    let mut node_io = NodeIo::new(&scope, &mut io_session);
+    let mut node_io = IoCx::new(&scope, &mut io_session);
     let mut fut = format.open(spec, &mut node_io);
     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
     loop {

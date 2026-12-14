@@ -107,7 +107,7 @@ fn nullable_proofs_and_sibling_residuals_agree_with_scalar_rows() -> VortexResul
                     let mut parent = ConjunctSatisfaction::None;
                     parent.merge_satisfied(&ZoneSet::from_mask(yes.clone()).rows(&bounds), &live);
                     for window in [5..9, 4..5, 1..4, 0..1] {
-                        let local = RowSpan::new(window.clone()).local_selection(&live);
+                        let local = RowSpan::new(window.clone()).selection_to_local(&live);
                         let proof = parent.slice_to_window(window.start, window.end, &local);
                         let residual = proof.unsatisfied_rows(&local);
                         for row in window.clone() {

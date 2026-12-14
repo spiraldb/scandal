@@ -1,4 +1,4 @@
-//! Lazy $O(K)$ `FieldTable` implementation for Vortex `StructLayout`.
+//! Lazy $O(K)$ `FieldSource` implementation for Vortex `StructLayout`.
 
 use std::fmt;
 use std::sync::Arc;
@@ -10,21 +10,21 @@ use vortex_error::{VortexResult, vortex_bail};
 use vortex_layout::LayoutRef;
 
 use scandal::cache::PlanCacheIdentity;
-use scandal::format::LayoutDemand;
-use scandal::plan::{FieldTable, Plan};
+use scandal::format::SubtreeDemand;
+use scandal::plan::{FieldSource, Plan};
 
 use super::registry::VortexLowerCx;
 
-/// Shared memo table of narrowed per-field [`LayoutDemand`]s across all morsels of one `StructLayout`.
-pub type SharedFieldDemands = Arc<RwLock<FxHashMap<usize, Option<Arc<LayoutDemand>>>>>;
+/// Shared memo table of narrowed per-field [`SubtreeDemand`]s across all morsels of one `StructLayout`.
+pub type SharedFieldDemands = Arc<RwLock<FxHashMap<usize, Option<Arc<SubtreeDemand>>>>>;
 
-/// Lazy $O(K)$ [`FieldTable`] backed by a Vortex `StructLayout`.
+/// Lazy $O(K)$ [`FieldSource`] backed by a Vortex `StructLayout`.
 ///
-/// Only lowers the projected child layouts requested by [`FieldTable::fields`],
+/// Only lowers the projected child layouts requested by [`FieldSource::field_plans`],
 /// avoiding $O(N)$ work on wide tables (e.g. 1,000+ columns when projecting $K=5$),
 /// and caches lowered `Arc<Plan>`s per projected field so `collect_reads` and `decode_plan`
 /// never re-lower the same field twice.
-pub struct VortexFieldTable {
+pub struct VortexFieldSource {
     layout: LayoutRef,
     cx: VortexLowerCx,
     shared_field_demands: Option<SharedFieldDemands>,
@@ -32,9 +32,9 @@ pub struct VortexFieldTable {
     cached_validity: RwLock<Option<Option<Arc<Plan>>>>,
 }
 
-impl fmt::Debug for VortexFieldTable {
+impl fmt::Debug for VortexFieldSource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("VortexFieldTable")
+        f.debug_struct("VortexFieldSource")
             .field("dtype", self.layout.dtype())
             .field("nchildren", &self.layout.nchildren())
             .field("row_window", &self.cx.row_window())
@@ -42,7 +42,7 @@ impl fmt::Debug for VortexFieldTable {
     }
 }
 
-impl VortexFieldTable {
+impl VortexFieldSource {
     /// Defer a struct's fields with the same scope that selected the layout.
     #[must_use]
     pub fn new(layout: LayoutRef, cx: VortexLowerCx) -> Self {
@@ -55,8 +55,8 @@ impl VortexFieldTable {
         }
     }
 
-    /// Attaches a shared per-field narrowed [`LayoutDemand`] cache shared across all morsels of one
-    /// `StructLayout`, so `LayoutDemand::narrow_struct_field` runs at most once per projected field.
+    /// Attaches a shared per-field narrowed [`SubtreeDemand`] cache shared across all morsels of one
+    /// `StructLayout`, so `SubtreeDemand::narrow_struct_field` runs at most once per projected field.
     #[must_use]
     pub(crate) fn with_shared_field_demands(mut self, shared: Option<SharedFieldDemands>) -> Self {
         self.shared_field_demands = shared;
@@ -116,8 +116,8 @@ impl VortexFieldTable {
     }
 }
 
-impl FieldTable for VortexFieldTable {
-    fn resident_field(&self, field: scandal::plan::FieldId) -> Option<Arc<Plan>> {
+impl FieldSource for VortexFieldSource {
+    fn resident_field_plan(&self, field: scandal::plan::FieldId) -> Option<Arc<Plan>> {
         self.cached_fields.try_read()?.get(&field.0).cloned()
     }
 
@@ -129,7 +129,10 @@ impl FieldTable for VortexFieldTable {
         self.validity_plan()
     }
 
-    fn fields(&self, masks: &[scandal::plan::FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
+    fn field_plans(
+        &self,
+        masks: &[scandal::plan::FieldMask],
+    ) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
         let num_fields = self.layout.nslots().saturating_sub(1);
         let indices =
             scandal::plan::FieldMaskOps::resolve_struct_indices(self.layout.dtype(), masks);

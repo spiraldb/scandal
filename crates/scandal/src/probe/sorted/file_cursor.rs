@@ -36,7 +36,7 @@ pub struct SortedChunkPlan<K> {
     pub plan: Arc<Plan>,
     pub span: Option<ZoneKeySpan<K>>,
     pub preloaded_deleted: RowSet,
-    /// Query candidates in chunk coordinates, before stored deletes.
+    /// Request candidates in chunk coordinates, before stored deletes.
     pub candidates: Option<RowSet>,
 }
 
@@ -261,17 +261,18 @@ fn flatten_sorted_chunks<K>(
             };
             flatten_sorted_chunks(data, file_span, Some(surviving), candidates, out)?;
         }
-        Plan::RowSequence(seq) => {
+        Plan::Concat(seq) => {
             let all = RowSet::from_range(0..file_span.row_count());
             for part in seq.selected(candidates.as_ref().unwrap_or(&all)) {
                 let part = part?;
                 let span = part.parent_row_span;
-                let child = part.materialize(None)?;
+                let child = part.partition_plan(None)?;
                 if child.is_proven_empty() {
                     continue;
                 }
-                let child_file_span = RowSpan::new(file_span.to_parent(span.parent_row_range()));
-                let child_visible = visible.as_ref().map(|rows| span.local_selection(rows));
+                let child_file_span =
+                    RowSpan::new(file_span.range_to_parent(span.parent_row_range()));
+                let child_visible = visible.as_ref().map(|rows| span.selection_to_local(rows));
                 let local = candidates.as_ref().map(|_| part.local_rows);
                 flatten_sorted_chunks(&child, child_file_span, child_visible, local, out)?;
             }

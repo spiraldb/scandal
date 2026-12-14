@@ -11,14 +11,14 @@ use vortex_error::VortexResult;
 
 use super::ExpandedFile;
 use crate::compile::EvidenceEvaluator;
-use crate::format::{ExpansionRequest, LayoutRequirements, ZoneAnswers, ZoneGrain};
+use crate::format::{ExpansionRequest, ScanRequirements, ZoneAnswers, ZoneGrain};
 use crate::io::{IoLimits, IoScheduler};
 use crate::operator::scan::ScanRequest;
 use crate::plan::{
-    AggRequest, ConstantLeaf, EvidenceView, FieldId, LazyLayout, LazyNode, MetadataRequest, NodeIo,
+    AggRequest, ConstantLeaf, EvidenceView, FieldId, IoCx, LazyLayout, LazyNode, MetadataRequest,
     Plan, RowSet, SchemaProjection,
 };
-use crate::scan::{Scan, ScanOrder, WorkerProgress};
+use crate::scan::{Scan, ScanOrder, ScanWorkerProgress};
 use crate::split::{ResolvedDeleteSource, WindowedPlan};
 
 const KEY: DType = DType::Primitive(PType::I64, Nullability::NonNullable);
@@ -69,7 +69,7 @@ impl LazyNode for Footer {
     fn expand<'a>(
         &'a self,
         _: &'a ExpansionRequest,
-        _: &'a mut NodeIo<'_>,
+        _: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         unreachable!("metadata lookup and projection must never open a file")
     }
@@ -77,10 +77,10 @@ impl LazyNode for Footer {
 
 fn build_request(dtype: &DType, positional: bool) -> ScanRequest {
     ScanRequest::new(None, crate::plan::Emit::project_all(dtype)).with_requirements(
-        LayoutRequirements {
+        ScanRequirements {
             row_address: positional,
             finest_zones: vec![FieldId(0)],
-            ..LayoutRequirements::default()
+            ..ScanRequirements::default()
         },
     )
 }
@@ -142,9 +142,9 @@ fn file_answers_stay_with_the_original_rows_and_execution_visits_only_data() -> 
     let mut count = 0;
     loop {
         match worker.step()? {
-            WorkerProgress::Batch(batch) => count += batch.len(),
-            WorkerProgress::Yield | WorkerProgress::Blocked(_) => {}
-            WorkerProgress::Done => break,
+            ScanWorkerProgress::Batch(batch) => count += batch.len(),
+            ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => {}
+            ScanWorkerProgress::Done => break,
         }
     }
     assert_eq!(count, 4);
@@ -169,12 +169,12 @@ fn mismatched_domains_external_deletes_and_malformed_tables_decline() {
         .for_expansion(session);
     let short = ConstantLeaf::new(Scalar::from(1_i64), 3).into_plan();
     let wrong_type = ConstantLeaf::new(Scalar::from(1_u64), 4).into_plan();
-    for (data, query) in [
+    for (data, request) in [
         (short, &request),
         (wrong_type, &request),
         (rows(), &deleted),
     ] {
-        let plan = ExpandedFile::new(Arc::clone(&data)).with_file_zones(query, || footer(KEY));
+        let plan = ExpandedFile::new(Arc::clone(&data)).with_file_zones(request, || footer(KEY));
         assert!(Arc::ptr_eq(&plan.plan, &data));
     }
     let questions = [MetadataRequest::Exact(AggRequest::root(

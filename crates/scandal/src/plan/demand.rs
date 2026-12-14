@@ -42,12 +42,12 @@ pub enum PredicateId {
 
 /// A local expression paired with the identity of its source obligation.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LayoutPredicate {
+pub struct SubtreePredicate {
     pub id: PredicateId,
     pub expression: BoundExpression,
 }
 
-impl LayoutPredicate {
+impl SubtreePredicate {
     pub(crate) fn rebind(&self, expression: BoundExpression) -> Self {
         Self {
             id: self.id,
@@ -66,14 +66,14 @@ enum Coordinates {
 /// Constraints which survive re-binding a physical window. This token
 /// deliberately cannot supply a predicate, projection or aggregate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct LayoutRestrictions {
+pub struct SubtreeRestrictions {
     coordinates: Coordinates,
     opaque: bool,
 }
 
 /// What a layout must preserve when it supplies a subtree.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum LayoutOutput {
+pub enum SubtreeOutput {
     /// The parent consumes these values, even if no expression binds locally.
     Inputs,
     /// The only use of these values is the single, stable local predicate.
@@ -86,21 +86,21 @@ pub enum LayoutOutput {
 /// derived from an execution or narrowed from an existing view. It cannot
 /// start a scan or authorize discharging a predicate at its parent.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LayoutDemand {
-    predicates: Arc<[LayoutPredicate]>,
-    output: LayoutOutput,
+pub struct SubtreeDemand {
+    predicates: Arc<[SubtreePredicate]>,
+    output: SubtreeOutput,
     /// None is the identity mapping in compiled order.
     aggregate_slots: Option<Arc<[usize]>>,
     field_masks: Arc<[FieldMask]>,
     has_opaque_filters: bool,
-    unnest: Option<(FieldPath, Arc<[LayoutPredicate]>)>,
+    unnest: Option<(FieldPath, Arc<[SubtreePredicate]>)>,
     coordinates: Coordinates,
 }
 
-impl LayoutDemand {
+impl SubtreeDemand {
     /// Row predicates never include a condition on a list witness.
     #[must_use]
-    pub fn row_predicates(&self) -> &[LayoutPredicate] {
+    pub fn row_predicates(&self) -> &[SubtreePredicate] {
         match self.coordinates {
             Coordinates::Elements => &[],
             _ => &self.predicates,
@@ -110,7 +110,7 @@ impl LayoutDemand {
     /// Evidence about a witness can reject a parent list only after covering
     /// all of its elements. It never authorizes deleting individual elements.
     #[must_use]
-    pub fn element_hints(&self) -> &[LayoutPredicate] {
+    pub fn element_hints(&self) -> &[SubtreePredicate] {
         match self.coordinates {
             Coordinates::Elements => &self.predicates,
             _ => &[],
@@ -124,7 +124,7 @@ impl LayoutDemand {
         !self.predicates.is_empty()
             || self.unnest.is_some()
             || self.emit().is_some_and(Emit::is_reduction)
-            || (matches!(self.output, LayoutOutput::Inputs) && !self.field_masks.is_empty())
+            || (matches!(self.output, SubtreeOutput::Inputs) && !self.field_masks.is_empty())
     }
 
     /// Fields needed to evaluate this subtree.
@@ -135,7 +135,7 @@ impl LayoutDemand {
 
     /// The obligation on values returned by this subtree.
     #[must_use]
-    pub const fn output(&self) -> &LayoutOutput {
+    pub const fn output(&self) -> &SubtreeOutput {
         &self.output
     }
 
@@ -144,31 +144,31 @@ impl LayoutDemand {
     #[must_use]
     pub fn emit(&self) -> Option<&Emit> {
         match &self.output {
-            LayoutOutput::Evaluate(emit) => Some(emit),
-            LayoutOutput::Inputs | LayoutOutput::PredicateOnly => None,
+            SubtreeOutput::Evaluate(emit) => Some(emit),
+            SubtreeOutput::Inputs | SubtreeOutput::PredicateOnly => None,
         }
     }
 
     fn child_output(
         &self,
         emit: Option<Emit>,
-        filters: &[LayoutPredicate],
+        filters: &[SubtreePredicate],
         intact: bool,
-    ) -> LayoutOutput {
+    ) -> SubtreeOutput {
         if let Some(emit) = emit {
-            return LayoutOutput::Evaluate(Arc::new(emit));
+            return SubtreeOutput::Evaluate(Arc::new(emit));
         }
         // A witness must preserve every use, including sibling conditions
         // on other elements. Opaque consumers and live inputs need values.
         let complete = match self.output {
-            LayoutOutput::Inputs => false,
-            LayoutOutput::PredicateOnly => true,
-            LayoutOutput::Evaluate(_) => !self.has_opaque_filters && self.unnest.is_none(),
+            SubtreeOutput::Inputs => false,
+            SubtreeOutput::PredicateOnly => true,
+            SubtreeOutput::Evaluate(_) => !self.has_opaque_filters && self.unnest.is_none(),
         };
         if complete && intact && self.predicates.len() == 1 && filters.len() == 1 {
-            LayoutOutput::PredicateOnly
+            SubtreeOutput::PredicateOnly
         } else {
-            LayoutOutput::Inputs
+            SubtreeOutput::Inputs
         }
     }
 
@@ -182,7 +182,7 @@ impl LayoutDemand {
         program: &ScanProgram,
         root_dtype: &DType,
         snapshot: &[CompiledConjunct],
-        elements: Option<Arc<[LayoutPredicate]>>,
+        elements: Option<Arc<[SubtreePredicate]>>,
     ) -> Self {
         // A live UNNEST can change after a format captures this demand.
         // Hand out original input masks and only the frozen pruning hints.
@@ -198,16 +198,16 @@ impl LayoutDemand {
             predicates: snapshot
                 .iter()
                 .enumerate()
-                .map(|(slot, c)| LayoutPredicate {
+                .map(|(slot, c)| SubtreePredicate {
                     id: PredicateId::Filter(slot),
                     expression: c.eval.clone(),
                 })
                 .collect(),
             aggregate_slots: None,
             output: if live_output {
-                LayoutOutput::Inputs
+                SubtreeOutput::Inputs
             } else {
-                LayoutOutput::Evaluate(Arc::clone(&program.emit))
+                SubtreeOutput::Evaluate(Arc::clone(&program.emit))
             },
             field_masks: program.masks.total_cols.to_field_masks(root_dtype).into(),
             // A live predicate may tighten after lowering, even if a proof
@@ -236,7 +236,7 @@ impl LayoutDemand {
     pub(crate) fn retain_aggregates(&mut self, slots: Vec<usize>, masks: Vec<FieldMask>) {
         let requests = self.aggregates();
         let remaining = slots.iter().map(|&i| requests[i].clone()).collect();
-        self.output = LayoutOutput::Evaluate(Arc::new(Emit::Aggregate(remaining)));
+        self.output = SubtreeOutput::Evaluate(Arc::new(Emit::Aggregate(remaining)));
         self.aggregate_slots = Some(slots.into());
         self.field_masks = masks.into();
     }
@@ -264,12 +264,12 @@ impl LayoutDemand {
     pub(crate) fn inputs(
         &self,
         masks: Arc<[FieldMask]>,
-        predicates: Arc<[LayoutPredicate]>,
+        predicates: Arc<[SubtreePredicate]>,
     ) -> Self {
         Self {
             predicates,
             aggregate_slots: None,
-            output: LayoutOutput::Inputs,
+            output: SubtreeOutput::Inputs,
             field_masks: masks,
             has_opaque_filters: true,
             unnest: None,
@@ -307,15 +307,15 @@ impl LayoutDemand {
 
     /// Retain only restrictions when storing a physical sequence.
     #[must_use]
-    pub const fn restrictions(&self) -> LayoutRestrictions {
-        LayoutRestrictions {
+    pub const fn restrictions(&self) -> SubtreeRestrictions {
+        SubtreeRestrictions {
             coordinates: self.coordinates,
             opaque: self.has_opaque_filters,
         }
     }
 
     /// Applying a window can only remove permissions.
-    pub fn restrict_to(&mut self, scope: LayoutRestrictions) {
+    pub fn restrict_to(&mut self, scope: SubtreeRestrictions) {
         self.has_opaque_filters |= scope.opaque;
         if matches!(scope.coordinates, Coordinates::Elements) {
             self.coordinates = Coordinates::Elements;
@@ -385,7 +385,7 @@ impl LayoutDemand {
     /// Steps one level into `Struct` child `(field_name, field_dtype)`:
     /// - Narrows `field_masks` via [`FieldMaskOps::step`].
     /// - Strips outer `GetItem(field_name, Root)` (and `Select` / `Pack` wrappers), producing
-    ///   child-rooted `filters` and `LayoutOutput` bound to `field_dtype`.
+    ///   child-rooted `filters` and `SubtreeOutput` bound to `field_dtype`.
     /// - Sets `has_opaque_filters = true` (and downgrades `Aggregate` / `GroupBy` to `Project`)
     ///   whenever any ancestor filter conjunct fails to narrow solely into `field_name`.
     #[must_use]
@@ -1148,7 +1148,7 @@ mod tests {
             &self,
             _rows: &crate::plan::RowSet,
             _bufs: &crate::plan::ReadBuffers,
-            _cx: &mut crate::plan::LeafDecodeContext<'_>,
+            _cx: &mut crate::plan::DecodeCx<'_>,
         ) -> VortexResult<vortex_array::ArrayRef> {
             vortex_error::vortex_bail!("stub")
         }

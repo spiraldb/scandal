@@ -16,9 +16,9 @@ use scandal::compile::ScanProgram;
 use scandal::host::{HostIoDriver, LocalFileDriver, MemoryObjectDriver};
 use scandal::io::{IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
+use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
 use scandal::plan::{
-    AggRequest, AggregateFnVTableExt, ColMask, FieldId, FieldPath, NodeIo, NumericalAggregateOpts,
+    AggRequest, AggregateFnVTableExt, ColMask, FieldId, FieldPath, IoCx, NumericalAggregateOpts,
     Plan, bound,
 };
 use scandal_duckdb_format::{
@@ -118,9 +118,9 @@ fn execute_scan_parallel<D: HostIoDriver>(
                     let mut local_batches = Vec::new();
                     loop {
                         match worker.step()? {
-                            WorkerProgress::Batch(arr) => local_batches.push(arr),
-                            WorkerProgress::Done => break,
-                            WorkerProgress::Yield | WorkerProgress::Blocked(_) => {
+                            ScanWorkerProgress::Batch(arr) => local_batches.push(arr),
+                            ScanWorkerProgress::Done => break,
+                            ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => {
                                 let _ = drv_ref.drive_sync(sched_ref, 32);
                             }
                         }
@@ -255,7 +255,7 @@ fn verify_all_codecs_file(db_path: &Path) -> VortexResult<Vec<String>> {
     let db = {
         let scope = scheduler.scope();
         let mut sess = scope.session();
-        let mut node_io = NodeIo::new(&scope, &mut sess);
+        let mut node_io = IoCx::new(&scope, &mut sess);
         drive_async_with_driver(
             &scheduler,
             driver.as_ref(),
@@ -753,7 +753,7 @@ fn duckdb_v152_zero_io_zone_pruning_projection_and_aggregate_folding() -> Vortex
     let db = {
         let scope = sched.scope();
         let mut sess = scope.session();
-        let mut node_io = NodeIo::new(&scope, &mut sess);
+        let mut node_io = IoCx::new(&scope, &mut sess);
         drive_async_with_driver(
             &sched,
             mem_drv.as_ref(),
@@ -801,8 +801,10 @@ fn duckdb_v152_zero_io_zone_pruning_projection_and_aggregate_folding() -> Vortex
     let mut agg_worker = scan_agg.worker();
     loop {
         match agg_worker.step()? {
-            WorkerProgress::Done => break,
-            WorkerProgress::Batch(_) | WorkerProgress::Yield | WorkerProgress::Blocked(_) => {
+            ScanWorkerProgress::Done => break,
+            ScanWorkerProgress::Batch(_)
+            | ScanWorkerProgress::Yield
+            | ScanWorkerProgress::Blocked(_) => {
                 let _ = mem_drv.drive_sync(&sched, 32);
             }
         }
@@ -1464,7 +1466,7 @@ fn duckdb_v152_s3_coalesced_open_and_lazy_row_groups_deferred_metadata() -> Vort
     let eager_db = {
         let scope = eager_sched.scope();
         let mut sess = scope.session();
-        let mut node_io = NodeIo::new(&scope, &mut sess);
+        let mut node_io = IoCx::new(&scope, &mut sess);
         drive_async_with_driver(
             &eager_sched,
             eager_drv.as_ref(),
@@ -1507,7 +1509,7 @@ fn duckdb_v152_s3_coalesced_open_and_lazy_row_groups_deferred_metadata() -> Vort
     let lazy_db = {
         let scope = lazy_sched.scope();
         let mut sess = scope.session();
-        let mut node_io = NodeIo::new(&scope, &mut sess);
+        let mut node_io = IoCx::new(&scope, &mut sess);
         drive_async_with_driver(
             &lazy_sched,
             lazy_drv.as_ref(),
@@ -1544,8 +1546,10 @@ fn duckdb_v152_s3_coalesced_open_and_lazy_row_groups_deferred_metadata() -> Vort
     let mut cnt_worker = scan_cnt.worker();
     loop {
         match cnt_worker.step()? {
-            WorkerProgress::Done => break,
-            WorkerProgress::Batch(_) | WorkerProgress::Yield | WorkerProgress::Blocked(_) => {
+            ScanWorkerProgress::Done => break,
+            ScanWorkerProgress::Batch(_)
+            | ScanWorkerProgress::Yield
+            | ScanWorkerProgress::Blocked(_) => {
                 let _ = lazy_drv.drive_sync(&lazy_sched, 32);
             }
         }
@@ -1620,7 +1624,7 @@ fn duckdb_v152_s3_coalesced_open_and_lazy_row_groups_deferred_metadata() -> Vort
         driver.insert(id, raw_bytes.clone());
         let scope = io.scope();
         let mut session = scope.session();
-        let mut cx = NodeIo::new(&scope, &mut session);
+        let mut cx = IoCx::new(&scope, &mut session);
         let options = DuckDbOpenOptions::new()
             .with_defer_column_metadata(true)
             .with_small_file_single_get_limit(u64::MAX);
@@ -1663,7 +1667,7 @@ fn duckdb_v152_s3_coalesced_open_and_lazy_row_groups_deferred_metadata() -> Vort
     {
         let scope = tbl_sched.scope();
         let mut sess = scope.session();
-        let mut node_io = NodeIo::new(&scope, &mut sess);
+        let mut node_io = IoCx::new(&scope, &mut sess);
         let _ = drive_async_with_driver(
             &tbl_sched,
             tbl_drv.as_ref(),
@@ -1697,8 +1701,10 @@ fn duckdb_v152_s3_coalesced_open_and_lazy_row_groups_deferred_metadata() -> Vort
     let mut tbl_w = scan_tbl_cnt.worker();
     loop {
         match tbl_w.step()? {
-            WorkerProgress::Done => break,
-            WorkerProgress::Batch(_) | WorkerProgress::Yield | WorkerProgress::Blocked(_) => {
+            ScanWorkerProgress::Done => break,
+            ScanWorkerProgress::Batch(_)
+            | ScanWorkerProgress::Yield
+            | ScanWorkerProgress::Blocked(_) => {
                 let _ = tbl_drv.drive_sync(&tbl_sched, 32);
             }
         }
@@ -1742,8 +1748,10 @@ fn duckdb_v152_s3_coalesced_open_and_lazy_row_groups_deferred_metadata() -> Vort
     let mut tbl_mm_w = scan_tbl_mm.worker();
     loop {
         match tbl_mm_w.step()? {
-            WorkerProgress::Done => break,
-            WorkerProgress::Batch(_) | WorkerProgress::Yield | WorkerProgress::Blocked(_) => {
+            ScanWorkerProgress::Done => break,
+            ScanWorkerProgress::Batch(_)
+            | ScanWorkerProgress::Yield
+            | ScanWorkerProgress::Blocked(_) => {
                 let _ = tbl_drv.drive_sync(&tbl_sched, 32);
             }
         }
@@ -1797,7 +1805,7 @@ fn duckdb_v152_s3_coalesced_open_and_lazy_row_groups_deferred_metadata() -> Vort
     let sf_db = {
         let scope = sf_sched.scope();
         let mut sess = scope.session();
-        let mut node_io = NodeIo::new(&scope, &mut sess);
+        let mut node_io = IoCx::new(&scope, &mut sess);
         drive_async_with_driver(
             &sf_sched,
             sf_drv.as_ref(),
@@ -1829,8 +1837,10 @@ fn duckdb_v152_s3_coalesced_open_and_lazy_row_groups_deferred_metadata() -> Vort
     let mut sf_w = sf_scan.worker();
     loop {
         match sf_w.step()? {
-            WorkerProgress::Done => break,
-            WorkerProgress::Batch(_) | WorkerProgress::Yield | WorkerProgress::Blocked(_) => {
+            ScanWorkerProgress::Done => break,
+            ScanWorkerProgress::Batch(_)
+            | ScanWorkerProgress::Yield
+            | ScanWorkerProgress::Blocked(_) => {
                 let _ = sf_drv.drive_sync(&sf_sched, 32);
             }
         }
@@ -1901,7 +1911,7 @@ fn duckdb_v152_sorted_probe_include_and_exclude_skips_90pct_row_groups_exact_par
     let db = {
         let scope = sched.scope();
         let mut sess = scope.session();
-        let mut node_io = NodeIo::new(&scope, &mut sess);
+        let mut node_io = IoCx::new(&scope, &mut sess);
         drive_async_with_driver(
             &sched,
             drv.as_ref(),
@@ -2184,7 +2194,7 @@ fn duckdb_v152_random_probe_row_ids_and_keys_with_pinned_s3fifo_cache_parity() -
     let db = {
         let scope = sched.scope();
         let mut sess = scope.session();
-        let mut node_io = NodeIo::new(&scope, &mut sess);
+        let mut node_io = IoCx::new(&scope, &mut sess);
         drive_async_with_driver(
             &sched,
             drv.as_ref(),
@@ -2320,7 +2330,7 @@ fn duckdb_v152_random_probe_row_ids_and_keys_with_pinned_s3fifo_cache_parity() -
     let _reopened_db = {
         let scope = sched.scope();
         let mut sess = scope.session();
-        let mut node_io = NodeIo::new(&scope, &mut sess);
+        let mut node_io = IoCx::new(&scope, &mut sess);
         drive_async_with_driver(
             &sched,
             drv.as_ref(),
@@ -2446,12 +2456,12 @@ fn materialize_passthrough_range(
     let mut all_rows = Vec::new();
     loop {
         match w.step()? {
-            WorkerProgress::Batch(arr) => all_rows.extend(decode_merge_test_rows(&arr, ctx)?),
-            WorkerProgress::Yield => {}
-            WorkerProgress::Blocked(_) => {
+            ScanWorkerProgress::Batch(arr) => all_rows.extend(decode_merge_test_rows(&arr, ctx)?),
+            ScanWorkerProgress::Yield => {}
+            ScanWorkerProgress::Blocked(_) => {
                 let _ = drv.drive_sync(sched, 64);
             }
-            WorkerProgress::Done => break,
+            ScanWorkerProgress::Done => break,
         }
     }
     let s = usize::try_from(source_row_range.start).unwrap_or(0);
@@ -2616,7 +2626,7 @@ fn duckdb_v152_three_way_merge_passthrough_keepall_lww_combine_and_vortex_mixed_
     let open_db = |oid: ObjectId| -> VortexResult<DuckDbDatabase> {
         let scope = sched.scope();
         let mut sess = scope.session();
-        let mut node_io = NodeIo::new(&scope, &mut sess);
+        let mut node_io = IoCx::new(&scope, &mut sess);
         drive_async_with_driver(
             &sched,
             drv.as_ref(),
@@ -2950,7 +2960,7 @@ fn duckdb_v152_three_way_merge_passthrough_keepall_lww_combine_and_vortex_mixed_
     let vx_run = {
         let scope = sched.scope();
         let mut io_sess = scope.session();
-        let mut node_io = NodeIo::new(&scope, &mut io_sess);
+        let mut node_io = IoCx::new(&scope, &mut io_sess);
         let vx_object = sched
             .object_spec(vx_oid)
             .ok_or_else(|| vortex_err!("merge_vx.vortex is not registered"))?;

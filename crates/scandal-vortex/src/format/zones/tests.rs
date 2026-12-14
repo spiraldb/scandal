@@ -14,8 +14,8 @@ use scandal::io::{IoLimits, IoScheduler, ObjectSpec};
 #[cfg(feature = "probe")]
 use scandal::kernel::{SortOrder, ZoneKeySpan};
 use scandal::plan::{
-    AggregateEmptyOptions, AggregateFnRef, AggregateFnVTableExt, FieldId, IsSortedDescending,
-    LazyNode, MetadataRequest, NodeIo, NumericalAggregateOpts, ValueBound,
+    AggregateEmptyOptions, AggregateFnRef, AggregateFnVTableExt, FieldId, IoCx, IsSortedDescending,
+    LazyNode, MetadataRequest, NumericalAggregateOpts, ValueBound,
 };
 use vortex_array::aggregate_fn::fns::is_sorted::{IsSorted, IsSortedOptions};
 use vortex_array::aggregate_fn::fns::max::Max;
@@ -134,7 +134,7 @@ fn write_zoned(
         let object = ObjectSpec::object_storage("test.vortex", None);
         let scope = scheduler.scope();
         let mut io_session = scope.session();
-        let mut io = NodeIo::new(&scope, &mut io_session);
+        let mut io = IoCx::new(&scope, &mut io_session);
         let mut open = pin!(VortexFileNode::open(&object, session, &mut io));
         assert!(poll!(&mut open).is_pending());
         assert_eq!(ObjectStoreIoPump::pump_in_memory(&scheduler, &bytes), 1);

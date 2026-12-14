@@ -50,7 +50,7 @@ use vortex_io::session::{RuntimeSession, RuntimeSessionExt};
 use vortex_layout::session::LayoutSession;
 use vortex_session::VortexSession;
 
-use scandal::format::{FileFormat, LayoutHints, LayoutRequirements};
+use scandal::format::{FileFormat, ScanHints, ScanRequirements};
 use scandal::io::{
     ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec,
     PhysicalReadResult,
@@ -61,7 +61,7 @@ use scandal::operator::probe::{
     CompositeKey, KeySchema, RandomProbe, RandomProbeBatch, RandomProbeProgress, RandomProbeWave,
     RowAddress,
 };
-use scandal::plan::{ColMask, DeleteSource, FieldId, NodeIo, Plan, RowSet};
+use scandal::plan::{ColMask, DeleteSource, FieldId, IoCx, Plan, RowSet};
 use scandal_bench::open::{full_request, open_planned};
 use scandal_parquet::{ParquetFormat, ParquetSession};
 use scandal_vortex::VortexFormat;
@@ -263,8 +263,8 @@ fn open_plan(
     scheduler: &Arc<IoScheduler>,
     obj_id: ObjectId,
     file_bytes: &Bytes,
-    requirements: LayoutRequirements,
-    hints: LayoutHints,
+    requirements: ScanRequirements,
+    hints: ScanHints,
 ) -> VortexResult<Arc<Plan>> {
     let mut objs = FxHashMap::default();
     objs.insert(obj_id, file_bytes.clone());
@@ -275,7 +275,7 @@ fn open_plan(
         let scope = scheduler.scope();
         let mut io_sess = scope.session();
         let mut fut = Box::pin(async {
-            let mut node_io = NodeIo::new(&scope, &mut io_sess);
+            let mut node_io = IoCx::new(&scope, &mut io_sess);
             open_planned(
                 session,
                 format,
@@ -319,11 +319,11 @@ fn open_vortex_zoned_plan(
         scheduler,
         obj_id,
         file_bytes,
-        LayoutRequirements {
+        ScanRequirements {
             dynamic_zone_cols: indexed_cols.to_vec(),
-            ..LayoutRequirements::default()
+            ..ScanRequirements::default()
         },
-        LayoutHints::default(),
+        ScanHints::default(),
     )
 }
 
@@ -341,13 +341,13 @@ fn open_parquet_plan(
         scheduler,
         obj_id,
         file_bytes,
-        LayoutRequirements {
+        ScanRequirements {
             dynamic_zone_cols: vec![FieldId(0), FieldId(1)],
-            ..LayoutRequirements::default()
+            ..ScanRequirements::default()
         },
-        LayoutHints {
+        ScanHints {
             target_morsel_rows: Some(ZONE_ROWS as u64),
-            ..LayoutHints::default()
+            ..ScanHints::default()
         },
     )
 }
@@ -361,7 +361,7 @@ impl DeleteSource for StaticDeleteRow {
     fn fetch_deleted(
         &self,
         surviving: &RowSet,
-        _io: &mut NodeIo<'_>,
+        _io: &mut IoCx<'_>,
     ) -> futures::future::BoxFuture<'_, VortexResult<RowSet>> {
         let d = surviving.intersect(&self.deleted);
         Box::pin(async move { Ok(d) })

@@ -5,12 +5,12 @@ use bytes::Bytes;
 use parquet::arrow::ArrowWriter;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use scandal::compile::ScanProgram;
-use scandal::format::LayoutHints;
+use scandal::format::ScanHints;
 use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::operator::scan::ScanRequest;
 use scandal::plan::{
-    AggregateFnVTableExt, ColMask, FieldId, LazyNode, MetadataRequest, NodeIo,
-    NumericalAggregateOpts, Plan, PreloadedDeletes, RowSequence, RowSet, ValueBound, bound,
+    AggregateFnVTableExt, ColMask, FieldId, IoCx, LazyNode, MetadataRequest,
+    NumericalAggregateOpts, PartitionSequence, Plan, PreloadedDeletes, RowSet, ValueBound, bound,
 };
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::scalar::Scalar;
@@ -63,7 +63,7 @@ fn sparse_groups_keep_file_deletes_across_page_windows() -> VortexResult<()> {
     let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
     let scope = scheduler.scope();
     let mut session = scope.session();
-    let mut io = NodeIo::new(&scope, &mut session);
+    let mut io = IoCx::new(&scope, &mut session);
     let (file, _, _) = run_sans_io(
         &scheduler,
         &bytes,
@@ -78,14 +78,14 @@ fn sparse_groups_keep_file_deletes_across_page_windows() -> VortexResult<()> {
     let predicate = bound::eq(bound::col("k", file.dtype().clone()), bound::lit(1_i32));
     let program = ScanProgram::compile(file.dtype(), Some(predicate), ColMask::all())?;
     let request = ScanRequest::from(Arc::new(program))
-        .with_hints(LayoutHints {
+        .with_hints(ScanHints {
             target_morsel_rows: Some(256),
-            ..LayoutHints::default()
+            ..ScanHints::default()
         })
         .with_deletes(Arc::<ResolvedKeepDeleteSource>::clone(&deletes))
         .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
     let (planned, _, _) = run_sans_io(&scheduler, &bytes, file.plan_file(&request, &mut io))?;
-    let Plan::RowSequence(RowSequence::OnDemand(groups)) = planned.plan.as_ref() else {
+    let Plan::Concat(PartitionSequence::OnDemand(groups)) = planned.plan.as_ref() else {
         vortex_bail!("expected lazy row groups after footer pruning");
     };
     assert_eq!(groups.partition_count(), 2);
@@ -93,14 +93,14 @@ fn sparse_groups_keep_file_deletes_across_page_windows() -> VortexResult<()> {
         groups
             .row_index()
             .ok_or_else(|| vortex_err!("expected exact physical positions"))?
-            .child_row_range(0),
+            .partition_row_range(0),
         0..512
     );
     assert_eq!(
         groups
             .row_index()
             .ok_or_else(|| vortex_err!("expected exact physical positions"))?
-            .child_row_range(1),
+            .partition_row_range(1),
         512..1024
     );
     // Both groups have maximum 2 before deletes. The value still bounds
@@ -114,8 +114,8 @@ fn sparse_groups_keep_file_deletes_across_page_windows() -> VortexResult<()> {
         Some(vec![Some(Scalar::from(2_i32).into_nullable()); 2])
     );
     // Workers may claim groups in either order.
-    check_windows(groups.materialize(1, None)?.as_ref(), [11, 13])?;
-    check_windows(groups.materialize(0, None)?.as_ref(), [3, 7])?;
+    check_windows(groups.partition_plan(1, None)?.as_ref(), [11, 13])?;
+    check_windows(groups.partition_plan(0, None)?.as_ref(), [3, 7])?;
 
     // A page miss eliminates the first half of each group. The other
     // half contains many false positives and retains its original offsets.
@@ -136,10 +136,10 @@ fn sparse_groups_keep_file_deletes_across_page_windows() -> VortexResult<()> {
             Arc::clone(&deletes) as Arc<dyn scandal::plan::DeleteSource>
         ))
         .build(Arc::clone(file.metadata()))?;
-    let Plan::RowSequence(sequence) = selected.as_ref() else {
+    let Plan::Concat(sequence) = selected.as_ref() else {
         vortex_bail!("expected groups")
     };
-    let group = sequence.materialize(1, None)?;
+    let group = sequence.partition_plan(1, None)?;
     let Plan::Selected { data, restriction } = group.as_ref() else {
         vortex_bail!("expected page candidates")
     };
@@ -160,7 +160,7 @@ fn sparse_groups_keep_file_deletes_across_page_windows() -> VortexResult<()> {
 }
 
 fn check_windows(plan: &Plan, expected: [u64; 2]) -> VortexResult<()> {
-    let Plan::RowSequence(RowSequence::Stored(children)) = plan else {
+    let Plan::Concat(PartitionSequence::Stored(children)) = plan else {
         vortex_bail!("expected two page windows");
     };
     assert_eq!(children.len(), 2);

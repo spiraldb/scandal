@@ -40,11 +40,11 @@ use scandal::io::{
 };
 use scandal::kernel::{LateMatCostGate, LateMaterializationMode, ObjectLatencyProfile};
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{Scan, ScanOptions, ScanOrder, WorkerProgress};
+use scandal::operator::scan::{Scan, ScanOptions, ScanOrder, ScanWorkerProgress};
 use scandal::plan::ListMapping;
 use scandal::plan::{
-    ColMask, FieldId, FieldMask, FieldMaskOps, FieldTable, LeafDecodeContext, LeafNode, Plan,
-    ReadBuffers, RowSet, and, col, gt_eq, lit, lt,
+    ColMask, DecodeCx, FieldId, FieldMask, FieldMaskOps, FieldSource, LeafNode, Plan, ReadBuffers,
+    RowSet, and, col, gt_eq, lit, lt,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -151,7 +151,7 @@ impl LeafNode for SyntheticSegmentLeaf {
         &self,
         rows: &RowSet,
         bufs: &ReadBuffers,
-        _cx: &mut LeafDecodeContext<'_>,
+        _cx: &mut DecodeCx<'_>,
     ) -> VortexResult<ArrayRef> {
         if rows.is_empty() {
             return self.arr.slice(0..0);
@@ -181,12 +181,12 @@ impl LeafNode for SyntheticSegmentLeaf {
 }
 
 #[derive(Debug)]
-struct TestFieldTable {
+struct TestFieldSource {
     dtype: DType,
     cols: Vec<Arc<Plan>>,
 }
 
-impl TestFieldTable {
+impl TestFieldSource {
     fn new(names: &[&str], cols: Vec<Arc<Plan>>) -> Arc<Self> {
         let field_names: FieldNames = names.iter().copied().collect();
         let types: Vec<DType> = cols.iter().map(|c| c.dtype().clone()).collect();
@@ -198,12 +198,12 @@ impl TestFieldTable {
     }
 }
 
-impl FieldTable for TestFieldTable {
+impl FieldSource for TestFieldSource {
     fn dtype(&self) -> &DType {
         &self.dtype
     }
 
-    fn fields(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
+    fn field_plans(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
         let mut out = Vec::new();
         for idx in FieldMaskOps::resolve_struct_indices(&self.dtype, masks) {
             if let Some(col_plan) = self.cols.get(idx) {
@@ -245,7 +245,7 @@ fn drive_simulated_scan(
 
     for _ in 0..8_192_u32 {
         match worker.step()? {
-            WorkerProgress::Batch(arr) => {
+            ScanWorkerProgress::Batch(arr) => {
                 let st = arr.execute::<StructArray>(&mut exec_ctx)?;
                 let p0 = st
                     .unmasked_field(0)
@@ -253,8 +253,8 @@ fn drive_simulated_scan(
                     .execute::<PrimitiveArray>(&mut exec_ctx)?;
                 rows_out.extend_from_slice(p0.as_slice::<i64>());
             }
-            WorkerProgress::Yield => {}
-            WorkerProgress::Blocked(_) => {
+            ScanWorkerProgress::Yield => {}
+            ScanWorkerProgress::Blocked(_) => {
                 scheduler.take_reads(usize::MAX, &mut in_flight);
                 if in_flight.is_empty() {
                     vortex_bail!("worker blocked without pending physical reads");
@@ -298,7 +298,7 @@ fn drive_simulated_scan(
                     .simulated_wall_ns
                     .saturating_add(driver.rtt_ns.saturating_add(xfer_ns));
             }
-            WorkerProgress::Done => {
+            ScanWorkerProgress::Done => {
                 return Ok(RunOutcome {
                     rows_out,
                     io: driver.metrics,
@@ -388,7 +388,7 @@ fn build_q6_columnar_plan(
         );
         payload_decodes.push(dec_count);
 
-        let ft = TestFieldTable::new(
+        let ft = TestFieldSource::new(
             &["shipdate", "discount", "quantity", "extendedprice"],
             vec![
                 Arc::new(Plan::Leaf(l0)),
@@ -908,7 +908,7 @@ mod tests {
             );
             let plan = Arc::new(Plan::Struct {
                 row_count: 64,
-                fields: TestFieldTable::new(
+                fields: TestFieldSource::new(
                     &["tag", "nested"],
                     vec![Arc::new(Plan::Leaf(tag_leaf)), outer_list],
                 ),
@@ -935,10 +935,10 @@ mod tests {
             let mut reqs = Vec::new();
             loop {
                 match worker.step()? {
-                    WorkerProgress::Batch(arr) => rows += arr.len(),
-                    WorkerProgress::Done => break,
-                    WorkerProgress::Yield => {}
-                    WorkerProgress::Blocked(_) => {
+                    ScanWorkerProgress::Batch(arr) => rows += arr.len(),
+                    ScanWorkerProgress::Done => break,
+                    ScanWorkerProgress::Yield => {}
+                    ScanWorkerProgress::Blocked(_) => {
                         reqs.clear();
                         sched.take_reads(64, &mut reqs);
                         if !reqs.is_empty() {
@@ -1007,17 +1007,17 @@ mod tests {
                 let Plan::Struct { fields, row_count } = &*plan_flt else {
                     vortex_bail!("expected a struct");
                 };
-                let columns = fields.fields(&[FieldMask::All])?;
+                let columns = fields.field_plans(&[FieldMask::All])?;
                 let [(_, tag), (_, list)] = columns.as_slice() else {
                     vortex_bail!("expected tag and nested list");
                 };
                 let record = Arc::new(Plan::Struct {
                     row_count: *row_count,
-                    fields: TestFieldTable::new(&["items"], vec![Arc::clone(list)]),
+                    fields: TestFieldSource::new(&["items"], vec![Arc::clone(list)]),
                 });
                 Arc::new(Plan::Struct {
                     row_count: *row_count,
-                    fields: TestFieldTable::new(&["tag", "nested"], vec![Arc::clone(tag), record]),
+                    fields: TestFieldSource::new(&["tag", "nested"], vec![Arc::clone(tag), record]),
                 })
             } else {
                 plan_flt

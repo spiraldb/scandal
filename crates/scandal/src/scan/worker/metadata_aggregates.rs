@@ -1,4 +1,4 @@
-//! Execute resident aggregate requests. No mutation of query state until
+//! Execute resident aggregate requests. No mutation of request state until
 //! every partial for a contributing zone has been accounted for.
 
 use super::*;
@@ -25,7 +25,7 @@ impl ScanWorker {
         requests: &[AggRequest],
         mask: &ZoneSelection,
     ) -> VortexResult<Option<Columns>> {
-        let mut io = NodeIo::new(&self.registration.io_scope, &mut self.io_session);
+        let mut io = IoCx::new(&self.registration.io_scope, &mut self.io_session);
         let mut task = source.eval_aggregates(requests, mask, &mut io);
         let Poll::Ready(result) = task.as_mut().poll(&mut Context::from_waker(Waker::noop()))
         else {

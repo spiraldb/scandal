@@ -57,7 +57,7 @@ pub(super) struct ChunkDesc {
     pub(super) cached_col_bounds: CachedColBoundsMap,
     /// Cached in-memory delete set in chunk-local `0..chunk_rows` coordinates once resolved.
     pub(super) resolved_deleted: Option<RowSet>,
-    /// Query candidates in chunk coordinates, independent of delete resolution.
+    /// Request candidates in chunk coordinates, independent of delete resolution.
     pub(super) candidates: Option<RowSet>,
 }
 

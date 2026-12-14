@@ -6,7 +6,7 @@ use std::sync::{Arc, Weak};
 use vortex_error::{VortexResult, vortex_bail};
 
 use super::{ExpansionRequest, ZoneAnswers, ZoneGrain, ZonePruningCounters};
-use crate::plan::{FieldId, LazyNode, MetadataRequest, NodeIo, Plan, SchemaProjection};
+use crate::plan::{FieldId, IoCx, LazyNode, MetadataRequest, Plan, SchemaProjection};
 
 #[cfg(test)]
 mod tests;
@@ -38,7 +38,7 @@ impl ExpandedFile {
     pub async fn expand(
         node: &dyn LazyNode,
         request: &ExpansionRequest,
-        io: &mut NodeIo<'_>,
+        io: &mut IoCx<'_>,
     ) -> VortexResult<Self> {
         if request.deletes().is_some() {
             node.layout().validate_delete_target()?;

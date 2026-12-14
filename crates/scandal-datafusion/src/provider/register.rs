@@ -9,7 +9,7 @@ use futures::future::try_join_all;
 use rustc_hash::FxHashMap;
 use scandal::format::{Directory, FileFormat};
 use scandal::io::ObjectSpec;
-use scandal::plan::{LazyNode, NodeIo};
+use scandal::plan::{IoCx, LazyNode};
 
 use vortex_array::dtype::{DType, Nullability, StructFields};
 use vortex_arrow::ArrowSessionExt;
@@ -47,7 +47,7 @@ impl TableIo {
     ) -> DFResult<Arc<dyn LazyNode>> {
         let scope = self.scope();
         let mut session = scope.session();
-        let mut io = NodeIo::new(&scope, &mut session);
+        let mut io = IoCx::new(&scope, &mut session);
         io.bind_object(&spec).map_err(vortex_to_df_err)?;
         self.pump
             .drive_open(format.open(&spec, &mut io))
@@ -127,9 +127,10 @@ impl ScandalTableProvider {
         } else {
             Arc::new(FxHashMap::default())
         };
-        let table = ScandalTable::from_layout(directory.into_layout().map_err(vortex_to_df_err)?)
-            .with_formats(formats)
-            .with_deletes(may_have_deletes);
+        let table =
+            ScandalTable::from_snapshot(directory.into_snapshot().map_err(vortex_to_df_err)?)
+                .with_formats(formats)
+                .with_deletes(may_have_deletes);
         let total_bytes = storage.total_bytes();
 
         Ok(Self {

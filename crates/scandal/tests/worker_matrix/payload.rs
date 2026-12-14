@@ -12,8 +12,8 @@ use scandal::kernel::LateMaterializationMode::{self, AlwaysFuseSingleRtt, Always
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOptions, ScanOrder, WorkerStep};
 use scandal::plan::{
-    FieldMask, FieldMaskOps, FieldTable, LeafDecodeContext, LeafNode, Plan, ReadBuffers, RowSet,
-    col, gt, lit,
+    DecodeCx, FieldMask, FieldMaskOps, FieldSource, LeafNode, Plan, ReadBuffers, RowSet, col, gt,
+    lit,
 };
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::buffer::BufferHandle;
@@ -48,7 +48,7 @@ impl LeafNode for CountedPage {
         &self,
         rows: &RowSet,
         bufs: &ReadBuffers,
-        cx: &mut LeafDecodeContext<'_>,
+        cx: &mut DecodeCx<'_>,
     ) -> VortexResult<ArrayRef> {
         self.1.fetch_add(1, Ordering::Relaxed);
         self.0.decode(rows, bufs, cx)
@@ -61,12 +61,12 @@ struct Columns {
     fields: [Arc<Plan>; 2],
 }
 
-impl FieldTable for Columns {
+impl FieldSource for Columns {
     fn dtype(&self) -> &DType {
         &self.dtype
     }
 
-    fn fields(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
+    fn field_plans(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
         Ok(FieldMaskOps::resolve_struct_indices(&self.dtype, masks)
             .into_iter()
             .map(|idx| (idx, Arc::clone(&self.fields[idx])))

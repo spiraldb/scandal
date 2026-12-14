@@ -7,12 +7,12 @@ use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_error::{VortexResult, vortex_bail};
 use vortex_mask::Mask;
 
-use crate::format::LayoutDemand;
+use crate::format::SubtreeDemand;
 use crate::io::IoRequest;
 use crate::plan::{
-    LeafDecodeContext, LeafNode, PartitionRowIndex, PartitionSource, Plan, ReadBuffers, RowSet,
+    DecodeCx, LeafNode, PartitionRowIndex, PartitionSource, Plan, ReadBuffers, RowSet,
 };
-use crate::plan::{RowDomain, RowSequence, SeekGranularity};
+use crate::plan::{PartitionSequence, RowDomain, SeekGranularity};
 use crate::scan::frontier::PartitionRun;
 use crate::split::{ExpansionDepth, Splitter, SplitterProgress, WindowedPlan};
 
@@ -34,7 +34,7 @@ impl PartitionSource for UnevenSequence {
         &DTYPE
     }
 
-    fn materialize(&self, _: usize, _: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
+    fn partition_plan(&self, _: usize, _: Option<&SubtreeDemand>) -> VortexResult<Arc<Plan>> {
         vortex_bail!("range lookup must never materialize a child")
     }
 }
@@ -44,7 +44,7 @@ impl PartitionRowIndex for UnevenSequence {
         2_000_000
     }
 
-    fn child_row_range(&self, idx: usize) -> Range<u64> {
+    fn partition_row_range(&self, idx: usize) -> Range<u64> {
         self.probes.fetch_add(1, Ordering::Relaxed);
         let base = (idx / 4) as u64 * 8;
         let offsets = [0, 1, 3, 3, 8];
@@ -57,7 +57,7 @@ fn reverse_lookup_probes_only_requested_ranges() {
     let source = Arc::new(UnevenSequence::default());
     let reversed = PartitionRun::from_sequence(
         0,
-        &RowSequence::OnDemand(Arc::<UnevenSequence>::clone(&source)),
+        &PartitionSequence::OnDemand(Arc::<UnevenSequence>::clone(&source)),
         true,
         SeekGranularity::Row,
     );
@@ -70,7 +70,7 @@ fn reverse_lookup_probes_only_requested_ranges() {
         Some(1_999_999..2_000_000)
     );
     assert_eq!(source.probes.load(Ordering::Relaxed), 4);
-    assert_eq!(source.child_index_at_row(999_994), Some(499_997));
+    assert_eq!(source.partition_index_at_row(999_994), Some(499_997));
     assert!(source.probes.load(Ordering::Relaxed) <= 25);
 }
 
@@ -86,12 +86,7 @@ impl LeafNode for ShapeLeaf {
         &DTYPE
     }
     fn reads(&self, _rows: &RowSet, _out: &mut Vec<IoRequest>) {}
-    fn decode(
-        &self,
-        _: &RowSet,
-        _: &ReadBuffers,
-        _: &mut LeafDecodeContext<'_>,
-    ) -> VortexResult<ArrayRef> {
+    fn decode(&self, _: &RowSet, _: &ReadBuffers, _: &mut DecodeCx<'_>) -> VortexResult<ArrayRef> {
         vortex_bail!("ShapeLeaf is never decoded")
     }
 }
@@ -129,7 +124,11 @@ impl PartitionSource for CountingSequence {
     fn dtype(&self) -> &DType {
         &DTYPE
     }
-    fn materialize(&self, idx: usize, _demand: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
+    fn partition_plan(
+        &self,
+        idx: usize,
+        _demand: Option<&SubtreeDemand>,
+    ) -> VortexResult<Arc<Plan>> {
         self.materialized.fetch_add(1, Ordering::Relaxed);
         Ok(Arc::new(Plan::Leaf(Arc::new(ShapeLeaf(self.rows[idx])))))
     }
@@ -140,7 +139,7 @@ impl PartitionRowIndex for CountingSequence {
         self.rows.iter().sum()
     }
 
-    fn child_row_range(&self, idx: usize) -> Range<u64> {
+    fn partition_row_range(&self, idx: usize) -> Range<u64> {
         let start = self.starts()[idx];
         start..start + self.rows[idx]
     }
@@ -193,19 +192,21 @@ fn sequence_slices_without_materializing_children() {
     assert_eq!(seq.materialized.load(Ordering::Relaxed), 0);
     // Each slice is rebased to row 0 and materializes the right child of the original.
     for (run, range) in &runs {
-        let Plan::RowSequence(RowSequence::OnDemand(slice)) = run.as_ref() else {
+        let Plan::Concat(PartitionSequence::OnDemand(slice)) = run.as_ref() else {
             panic!("a sequence splits into sequences");
         };
         let mut next = 0;
         for idx in 0..slice.partition_count() {
-            let child = slice.row_index().unwrap().child_row_range(idx);
+            let child = slice.row_index().unwrap().partition_row_range(idx);
             assert_eq!(child.start, next);
-            let original =
-                seq.child_row_range(seq.child_index_at_row(range.start + child.start).unwrap());
+            let original = seq.partition_row_range(
+                seq.partition_index_at_row(range.start + child.start)
+                    .unwrap(),
+            );
             assert_eq!(rows(child.clone()), rows(original));
             assert_eq!(
                 slice
-                    .materialize(idx, None)
+                    .partition_plan(idx, None)
                     .unwrap()
                     .estimated_physical_rows(),
                 rows(child.clone())
@@ -244,7 +245,7 @@ impl PartitionSource for BrokenSequence {
         &DTYPE
     }
 
-    fn materialize(&self, idx: usize, _: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
+    fn partition_plan(&self, idx: usize, _: Option<&SubtreeDemand>) -> VortexResult<Arc<Plan>> {
         if idx == 1 {
             vortex_bail!("failed second child");
         }
@@ -257,7 +258,7 @@ impl PartitionRowIndex for BrokenSequence {
         10
     }
 
-    fn child_row_range(&self, idx: usize) -> Range<u64> {
+    fn partition_row_range(&self, idx: usize) -> Range<u64> {
         let start = idx as u64 * 5;
         start..start + 5
     }
@@ -277,13 +278,13 @@ fn sequence_errors_survive_splitting_and_windowing() -> VortexResult<()> {
     assert!(matches!(deferred, SplitterProgress::Done(parts) if parts.len() == 1));
 
     let window = WindowedPlan::slice(&plan, 2..8)?;
-    let Plan::RowSequence(RowSequence::OnDemand(seq)) = window.as_ref() else {
+    let Plan::Concat(PartitionSequence::OnDemand(seq)) = window.as_ref() else {
         vortex_bail!("expected a sequence window");
     };
-    assert_eq!(seq.materialize(0, None)?.estimated_physical_rows(), 3);
-    assert_eq!(seq.row_index().unwrap().child_row_range(1), 3..6);
+    assert_eq!(seq.partition_plan(0, None)?.estimated_physical_rows(), 3);
+    assert_eq!(seq.row_index().unwrap().partition_row_range(1), 3..6);
     assert!(
-        matches!(seq.materialize(1, None), Err(error) if error.to_string().contains("failed second child"))
+        matches!(seq.partition_plan(1, None), Err(error) if error.to_string().contains("failed second child"))
     );
     Ok(())
 }
@@ -298,14 +299,14 @@ fn every_selection_encoding_preserves_ragged_partition_coordinates() -> VortexRe
             .map(|&size| Arc::new(Plan::Leaf(Arc::new(ShapeLeaf(size)))))
             .collect(),
     )?;
-    let Plan::RowSequence(stored) = stored.as_ref() else {
+    let Plan::Concat(stored) = stored.as_ref() else {
         vortex_bail!("expected row partitions");
     };
     let source = Arc::new(CountingSequence {
         rows: sizes.clone(),
         materialized: AtomicUsize::new(0),
     });
-    let virtual_seq = RowSequence::OnDemand(Arc::<CountingSequence>::clone(&source));
+    let virtual_seq = PartitionSequence::OnDemand(Arc::<CountingSequence>::clone(&source));
     // All subsets, including points on either side of repeated ends.
     for bits in 0..512_u32 {
         let points: Vec<u64> = (0..9).filter(|&row| bits & (1 << row) != 0).collect();
@@ -350,7 +351,7 @@ fn every_selection_encoding_preserves_ragged_partition_coordinates() -> VortexRe
 #[test]
 fn sparse_partitions_seek_across_empty_gaps_without_building_children() -> VortexResult<()> {
     let source = Arc::new(UnevenSequence::default());
-    let sequence = RowSequence::OnDemand(Arc::<UnevenSequence>::clone(&source));
+    let sequence = PartitionSequence::OnDemand(Arc::<UnevenSequence>::clone(&source));
     let rows = RowSet::from_ranges([0..1, 1_999_996..2_000_000]);
     let indices = sequence
         .selected(&rows)
@@ -375,7 +376,7 @@ impl PartitionSource for BadBoundary {
     fn dtype(&self) -> &DType {
         &DTYPE
     }
-    fn materialize(&self, _: usize, _: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
+    fn partition_plan(&self, _: usize, _: Option<&SubtreeDemand>) -> VortexResult<Arc<Plan>> {
         Ok(Arc::new(Plan::Empty {
             dtype: DTYPE.clone(),
         }))
@@ -387,7 +388,7 @@ impl PartitionRowIndex for BadBoundary {
         5
     }
 
-    fn child_row_range(&self, idx: usize) -> Range<u64> {
+    fn partition_row_range(&self, idx: usize) -> Range<u64> {
         if idx == 0 { 0..self.0 } else { 3..5 }
     }
 }
@@ -395,9 +396,9 @@ impl PartitionRowIndex for BadBoundary {
 #[test]
 fn gaps_and_overlaps_fail_even_when_the_child_is_pruned() {
     for end in [2, 4] {
-        let seq = RowSequence::OnDemand(Arc::new(BadBoundary(end)));
+        let seq = PartitionSequence::OnDemand(Arc::new(BadBoundary(end)));
         for idx in [0, 1] {
-            assert!(seq.materialize(idx, None).is_err());
+            assert!(seq.partition_plan(idx, None).is_err());
         }
         let sparse = RowSet::from_range(4..5);
         assert!(seq.selected(&sparse).next().unwrap().is_err());
@@ -416,7 +417,7 @@ impl PartitionSource for Unindexed {
         &DTYPE
     }
 
-    fn materialize(&self, idx: usize, _: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
+    fn partition_plan(&self, idx: usize, _: Option<&SubtreeDemand>) -> VortexResult<Arc<Plan>> {
         match idx {
             0 => Ok(Arc::new(Plan::Leaf(Arc::new(ShapeLeaf(7))))),
             1 => Ok(Arc::new(Plan::Empty { dtype: DType::Null })),
@@ -428,7 +429,7 @@ impl PartitionSource for Unindexed {
 #[test]
 fn discovery_does_not_assign_addresses_to_unindexed_children() -> VortexResult<()> {
     let plan = Plan::from_partition_source(Arc::new(Unindexed));
-    let Plan::RowSequence(seq) = plan.as_ref() else {
+    let Plan::Concat(seq) = plan.as_ref() else {
         panic!()
     };
     assert_eq!(seq.domain(), RowDomain::Estimated(0));
@@ -436,9 +437,9 @@ fn discovery_does_not_assign_addresses_to_unindexed_children() -> VortexResult<(
     assert_eq!(seq.discover(0, None)?.row_domain(), RowDomain::Exact(7));
     assert!(seq.discover(1, None).is_err());
     assert!(seq.discover(2, None).is_err());
-    assert!(seq.child_index_at_row(0).is_none());
+    assert!(seq.partition_index_at_row(0).is_none());
     assert!(seq.partition_span(0).is_err());
-    assert!(seq.materialize(0, None).is_err());
+    assert!(seq.partition_plan(0, None).is_err());
     assert!(plan.split_runs(1, None).is_err());
     assert!(plan.split_runs(2, None).is_err());
     Ok(())

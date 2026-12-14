@@ -8,7 +8,7 @@ use rustc_hash::FxHashMap;
 use scandal::compile::MembershipClause;
 use scandal::format::IndexProbeCounters;
 use scandal::plan::{
-    BoundExpression, EvidenceCost, FieldId, IndexEvidence, NodeIo, Plan, RootIndex, RowSet,
+    BoundExpression, EvidenceCost, FieldId, IndexEvidence, IoCx, Plan, RootIndex, RowSet,
     SecondaryIndex,
 };
 use std::ops::Range;
@@ -328,7 +328,7 @@ impl SecondaryIndex for VortexBloomEvidenceSource {
         &self,
         conjunct: &BoundExpression,
         row_range: Range<u64>,
-        _io: &mut NodeIo<'_>,
+        _io: &mut IoCx<'_>,
     ) -> BoxFuture<'_, VortexResult<IndexEvidence>> {
         let clauses = self.sidecar.clauses(conjunct);
         if clauses.is_empty() || self.rows.is_empty() {

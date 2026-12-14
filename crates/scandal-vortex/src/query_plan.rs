@@ -14,13 +14,13 @@ use std::sync::atomic::AtomicU64;
 use futures::future::BoxFuture;
 use rustc_hash::{FxHashMap, FxHashSet};
 use scandal::cache::PlanCacheIdentity;
-use scandal::format::LayoutDemand;
+use scandal::format::SubtreeDemand;
 use scandal::io::{ByteRead, IoIntent, IoRequest, ObjectId, ObjectIdentity, ReadHint, ReadTarget};
 use scandal::kernel::RowSet;
 use scandal::operator::scan::ScanRequest;
 use scandal::plan::{
-    AggRequest, Field, FieldId, FieldMask, FieldMaskOps, LazyLayout, LazyNode, MetadataRequest,
-    NodeIo, Plan, RowRestriction, ValueBound, ZoneSelection, ZoneSource,
+    AggRequest, Field, FieldId, FieldMask, FieldMaskOps, IoCx, LazyLayout, LazyNode,
+    MetadataRequest, Plan, RowRestriction, ValueBound, ZoneSelection, ZoneSource,
 };
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
@@ -124,7 +124,7 @@ impl VortexLowerCx {
     pub(crate) fn lower_selected(
         self,
         layout: &LayoutRef,
-        demand: Arc<LayoutDemand>,
+        demand: Arc<SubtreeDemand>,
         row_range: Option<Range<u64>>,
         selection: WindowSelection,
         shared_state: Arc<VortexSharedState>,
@@ -447,7 +447,7 @@ impl fmt::Debug for VortexLazyTableFile {
 }
 
 impl VortexLazyTableFile {
-    /// Combines lazy table files into one [`Plan::RowSequence`] for cross-file work-stealing inside a
+    /// Combines lazy table files into one [`Plan::Concat`] for cross-file work-stealing inside a
     /// single [`scandal::operator::scan::Scan`]. The layout retains physical file order. Supply ranking
     /// per execution through [`scandal::operator::scan::ScanBuilder::with_subtree_ranking`].
     #[must_use]
@@ -584,7 +584,7 @@ impl VortexLazyTableFile {
         &self,
         footer: &Footer,
         preloaded: FxHashMap<u32, BufferHandle>,
-        demand: Arc<LayoutDemand>,
+        demand: Arc<SubtreeDemand>,
         expected_workers: usize,
     ) -> VortexResult<Arc<Plan>> {
         if footer.dtype() != &self.dtype {
@@ -742,7 +742,7 @@ impl LazyNode for VortexLazyTableFile {
     fn expand<'a>(
         &'a self,
         request: &'a scandal::format::ExpansionRequest,
-        io: &'a mut NodeIo<'_>,
+        io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         if request.deletes().is_some() {
             return Box::pin(async {
@@ -792,7 +792,7 @@ mod tests {
         PhysicalReadResult,
     };
     use scandal::kernel::RowSet;
-    use scandal::operator::scan::{Scan, ScanOrder, SubtreeRanking, WorkerProgress};
+    use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress, SubtreeRanking};
     use scandal::plan::{
         AggRequest, AggregateFnVTableExt, ColMask, FieldId, LazyNode, MetadataRequest,
         NumericalAggregateOpts, Plan, RowRestriction, ValueBound,
@@ -1171,15 +1171,15 @@ mod tests {
                         continue;
                     }
                     match w.step()? {
-                        WorkerProgress::Batch(b) => {
+                        ScanWorkerProgress::Batch(b) => {
                             total_rows += b.len();
                             progressed = true;
                         }
-                        WorkerProgress::Yield => {
+                        ScanWorkerProgress::Yield => {
                             progressed = true;
                         }
-                        WorkerProgress::Blocked(_) => {}
-                        WorkerProgress::Done => {
+                        ScanWorkerProgress::Blocked(_) => {}
+                        ScanWorkerProgress::Done => {
                             done[idx] = true;
                             progressed = true;
                         }
@@ -1304,7 +1304,7 @@ mod tests {
                             continue;
                         }
                         match w.step()? {
-                            WorkerProgress::Batch(_) => {
+                            ScanWorkerProgress::Batch(_) => {
                                 batches += 1;
                                 progressed = true;
                                 // Simulate a Top-K cutoff that leaves only the best file.
@@ -1312,11 +1312,11 @@ mod tests {
                                     cutoff.store(limit, Ordering::Release);
                                 }
                             }
-                            WorkerProgress::Yield => {
+                            ScanWorkerProgress::Yield => {
                                 progressed = true;
                             }
-                            WorkerProgress::Blocked(_) => {}
-                            WorkerProgress::Done => {
+                            ScanWorkerProgress::Blocked(_) => {}
+                            ScanWorkerProgress::Done => {
                                 done[idx] = true;
                                 progressed = true;
                             }
@@ -1405,12 +1405,17 @@ mod tests {
 
             // 1. Omitted identity -> fail-closed (`None`).
             let unident_plan = open_one(None)?;
-            let Plan::RowSequence(scandal::plan::RowSequence::OnDemand(unident_seq)) =
+            let Plan::Concat(scandal::plan::PartitionSequence::OnDemand(unident_seq)) =
                 unident_plan.as_ref()
             else {
-                vortex_error::vortex_bail!("expected Plan::RowSequence, got {unident_plan:?}");
+                vortex_error::vortex_bail!("expected Plan::Concat, got {unident_plan:?}");
             };
-            assert!(unident_seq.materialize(0, None)?.cache_identity().is_none());
+            assert!(
+                unident_seq
+                    .partition_plan(0, None)?
+                    .cache_identity()
+                    .is_none()
+            );
 
             // 2. Two independent opens of the same versioned file produce identical fingerprints,
             //    distinct windows produce distinct fingerprints, and distinct versions produce
@@ -1424,29 +1429,29 @@ mod tests {
             let plan_v2 = open_one(Some(id_v2))?;
 
             let (
-                Plan::RowSequence(scandal::plan::RowSequence::OnDemand(seq_a)),
-                Plan::RowSequence(scandal::plan::RowSequence::OnDemand(seq_b)),
-                Plan::RowSequence(scandal::plan::RowSequence::OnDemand(seq_v2)),
+                Plan::Concat(scandal::plan::PartitionSequence::OnDemand(seq_a)),
+                Plan::Concat(scandal::plan::PartitionSequence::OnDemand(seq_b)),
+                Plan::Concat(scandal::plan::PartitionSequence::OnDemand(seq_v2)),
             ) = (plan_a.as_ref(), plan_b.as_ref(), plan_v2.as_ref())
             else {
-                vortex_error::vortex_bail!("expected multi-window Plan::RowSequence");
+                vortex_error::vortex_bail!("expected multi-window Plan::Concat");
             };
             assert!(seq_a.partition_count() >= 3);
 
             let win0_a = seq_a
-                .materialize(0, None)?
+                .partition_plan(0, None)?
                 .cache_identity()
                 .ok_or_else(|| vortex_error::vortex_err!("missing win0 cache_identity"))?;
             let win1_a = seq_a
-                .materialize(1, None)?
+                .partition_plan(1, None)?
                 .cache_identity()
                 .ok_or_else(|| vortex_error::vortex_err!("missing win1 cache_identity"))?;
             let win0_b = seq_b
-                .materialize(0, None)?
+                .partition_plan(0, None)?
                 .cache_identity()
                 .ok_or_else(|| vortex_error::vortex_err!("missing win0_b cache_identity"))?;
             let win0_v2 = seq_v2
-                .materialize(0, None)?
+                .partition_plan(0, None)?
                 .cache_identity()
                 .ok_or_else(|| vortex_error::vortex_err!("missing win0_v2 cache_identity"))?;
 
@@ -1497,7 +1502,7 @@ mod tests {
                 upper: false,
             };
             let plan = VortexLazyTableFile::build_table_plan(vec![lazy_a, lazy_b], root_dt);
-            let Plan::RowSequence(scandal::plan::RowSequence::Stored(children)) = plan.as_ref()
+            let Plan::Concat(scandal::plan::PartitionSequence::Stored(children)) = plan.as_ref()
             else {
                 vortex_error::vortex_bail!("expected a stored table sequence");
             };

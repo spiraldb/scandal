@@ -5,7 +5,7 @@ use crate::io::{
     ReadTarget,
 };
 use crate::operator::scan::ScanRequest;
-use crate::plan::{FieldTable, col, gt, lit};
+use crate::plan::{FieldSource, col, gt, lit};
 use crate::scan::{Morsel, Scan, ScanOrder};
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::{Nullability, PType};
@@ -60,12 +60,12 @@ struct ColdFields {
     exact: bool,
 }
 
-impl FieldTable for ColdFields {
+impl FieldSource for ColdFields {
     fn dtype(&self) -> &DType {
         &self.dtype
     }
 
-    fn fields(&self, _: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
+    fn field_plans(&self, _: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
         panic!("pricing must not lower a field")
     }
 

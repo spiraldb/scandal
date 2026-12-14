@@ -16,7 +16,7 @@ use vortex_session::VortexSession;
 use scandal::budget::DetachPolicy;
 use scandal::compile::CompiledConjunct;
 use scandal::io::{ByteRead, FetchPriority, ObjectId, ObjectIdentity, ReadTarget};
-use scandal::plan::{ColMask, Field, FieldMask, FieldMaskOps, NodeIo, Plan};
+use scandal::plan::{ColMask, Field, FieldMask, FieldMaskOps, IoCx, Plan};
 
 use crate::DEFAULT_VORTEX_MORSEL_ROWS;
 use crate::query_plan::global_next_share_id;
@@ -208,7 +208,7 @@ impl VortexPlanBuilder {
     }
 
     #[cfg(test)]
-    /// Attaches a physical storage [`ObjectIdentity`] propagated into lowered [`crate::VortexFieldTable`]
+    /// Attaches a physical storage [`ObjectIdentity`] propagated into lowered [`crate::VortexFieldSource`]
     /// and [`crate::VortexFlatLeaf`] nodes for KV caching.
     #[must_use]
     pub fn with_object_identity(mut self, identity: ObjectIdentity) -> Self {
@@ -272,7 +272,7 @@ impl VortexPlanBuilder {
         )
     }
 
-    /// Sans-IO Vortex footer opener through `NodeIo` / `IoScheduler`:
+    /// Sans-IO Vortex footer opener through `IoCx` / `IoScheduler`:
     ///
     /// 1. Issues a single `Suffix` read (`64 KiB` on NVMe or `1 MiB` on cloud object storage,
     ///    or `Range` when `known_file_size` is provided) through `IoScheduler` (`FetchPriority::Pioneer`).
@@ -283,7 +283,7 @@ impl VortexPlanBuilder {
     pub async fn open_sans_io(
         &self,
         known_file_size: Option<u64>,
-        io: &mut NodeIo<'_>,
+        io: &mut IoCx<'_>,
     ) -> VortexResult<(Footer, Arc<Plan>)> {
         self.open_pruned_sans_io(known_file_size, &[], io).await
     }
@@ -299,7 +299,7 @@ impl VortexPlanBuilder {
         &self,
         known_file_size: Option<u64>,
         conjuncts: &[CompiledConjunct],
-        io: &mut NodeIo<'_>,
+        io: &mut IoCx<'_>,
     ) -> VortexResult<(Footer, Arc<Plan>)> {
         let (footer, preloaded) = open_footer_sans_io(
             self.object_id,
@@ -423,7 +423,7 @@ pub async fn open_footer_sans_io(
     known_file_size: Option<u64>,
     initial_read_size: Option<u32>,
     session: &VortexSession,
-    io: &mut NodeIo<'_>,
+    io: &mut IoCx<'_>,
 ) -> VortexResult<(Footer, FxHashMap<u32, BufferHandle>)> {
     let (footer, tail) =
         read_footer(object_id, known_file_size, initial_read_size, session, io).await?;
@@ -452,7 +452,7 @@ pub(crate) async fn read_footer(
     known_file_size: Option<u64>,
     initial_read_size: Option<u32>,
     session: &VortexSession,
-    io: &mut NodeIo<'_>,
+    io: &mut IoCx<'_>,
 ) -> VortexResult<(Footer, Option<FooterTail>)> {
     let reserved = io
         .scheduler()
@@ -530,7 +530,7 @@ pub(crate) async fn read_footer(
     Ok((footer, tail))
 }
 
-async fn fetch_single_target(io: &mut NodeIo<'_>, target: ReadTarget) -> VortexResult<ByteBuffer> {
+async fn fetch_single_target(io: &mut IoCx<'_>, target: ReadTarget) -> VortexResult<ByteBuffer> {
     io.submit_fetch([target], FetchPriority::Pioneer)
         .wait()
         .await?

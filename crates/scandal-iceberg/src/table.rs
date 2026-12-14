@@ -6,7 +6,7 @@ use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use scandal::format::{ExpansionRequest, PlanPart, ZoneAnswers, ZoneGrain};
 use scandal::plan::{
-    AggRequest, FieldId, LazyLayout, LazyNode, MetadataRequest, NodeIo, Plan, ValueBound,
+    AggRequest, FieldId, IoCx, LazyLayout, LazyNode, MetadataRequest, Plan, ValueBound,
 };
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
@@ -64,18 +64,14 @@ impl IcebergTable {
     async fn parts(
         &self,
         request: &ExpansionRequest,
-        io: &mut NodeIo<'_>,
+        io: &mut IoCx<'_>,
     ) -> VortexResult<Vec<PlanPart>> {
         self.files
             .expand_parts(request, io, EXPAND_CONCURRENCY)
             .await
     }
 
-    async fn plan(
-        &self,
-        request: &ExpansionRequest,
-        io: &mut NodeIo<'_>,
-    ) -> VortexResult<Arc<Plan>> {
+    async fn plan(&self, request: &ExpansionRequest, io: &mut IoCx<'_>) -> VortexResult<Arc<Plan>> {
         PlanPart::into_plan(self.parts(request, io).await?, &self.dtype)
     }
 }
@@ -137,13 +133,13 @@ impl LazyNode for IcebergTable {
     fn expand<'a>(
         &'a self,
         request: &'a ExpansionRequest,
-        io: &'a mut NodeIo<'_>,
+        io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         self.plan(request, io).boxed()
     }
 
     fn locate_rows(&self, rows: &[u64]) -> Option<Vec<PlanPart>> {
-        let Plan::RowSequence(children) = self.files.as_ref() else {
+        let Plan::Concat(children) = self.files.as_ref() else {
             return None;
         };
         children.locate_rows(rows).ok()
@@ -152,7 +148,7 @@ impl LazyNode for IcebergTable {
     fn expand_parts<'a>(
         &'a self,
         request: &'a ExpansionRequest,
-        io: &'a mut NodeIo<'_>,
+        io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<PlanPart>>> {
         self.parts(request, io).boxed()
     }

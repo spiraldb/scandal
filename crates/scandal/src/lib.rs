@@ -14,7 +14,7 @@
 //! An engine supplies a root [Plan], an [operator::scan::ScanRequest] and host resources to
 //! [operator::scan::Scan::builder_with_scheduler]. Binding validates the original physical
 //! domain before a worker can discover, compact or publish any rows.
-//! [Layout::prepare] accepts the same query for reusable metadata. Each
+//! [format::DirectorySnapshot::prepare] accepts the same request for reusable metadata. Each
 //! [operator::scan::PreparedScan::start] allocates a fresh execution over the shared root.
 
 #![allow(
@@ -84,7 +84,6 @@ pub use cache::{
     StoreDecision, decode_aggregate_partials, decode_array, decode_row_set,
     encode_aggregate_partials, encode_array, encode_row_set,
 };
-pub use format::Layout;
 pub use io::{
     ByteRead, DeviceId, DispatchPriority, FetchPriority, IoIntent, IoLimits, IoRequest,
     IoRequestId, IoResponse, IoScheduler, IoScope, IoSession, MemoryPlacement, ObjectId,
@@ -106,13 +105,13 @@ pub use plan::traits::{
     Accumulator, AccumulatorRef, AggRequest, AggregateArgs, AggregateDTypes, AggregateEmptyOptions,
     AggregateFn, AggregateFnId, AggregateFnRef, AggregateFnSatisfaction, AggregateFnVTable,
     AggregateFnVTableExt, ArrayExprExt, Between, BetweenOptions, BoundExpression, ColMask,
-    ConjunctSatisfaction, DeleteSource, DynAccumulator, DynamicExprUpdates, DynamicExpression,
-    DynamicExpressionOptions, DynamicExpressionSource, Emit, EvidenceCost, Expression, Field,
-    FieldId, FieldMask, FieldMaskOps, FieldName, FieldPath, FieldPathSet, FieldTable,
-    IndexEvidence, KeySlice, Lambda, LazyNode, LeafDecodeContext, LeafNode, LowerBound, NestedNode,
-    NodeIo, NumericalAggregateOpts, PartitionRowIndex, PartitionSource, PreloadedDeletes,
-    ReadBuffers, ScalarFnExprExt, SecondaryIndex, SeekGranularity, ShareId, SlotId,
-    StrictComparison, UpperBound, ZoneBounds, ZoneSelection, ZoneSource,
+    ConjunctSatisfaction, DecodeCx, DeleteSource, DynAccumulator, DynamicExprUpdates,
+    DynamicExpression, DynamicExpressionOptions, DynamicExpressionSource, Emit, EvidenceCost,
+    Expression, Field, FieldId, FieldMask, FieldMaskOps, FieldName, FieldPath, FieldPathSet,
+    FieldSource, IndexEvidence, IoCx, KeySlice, Lambda, LazyNode, LeafNode, LowerBound, NestedNode,
+    NumericalAggregateOpts, PartitionRowIndex, PartitionSource, PreloadedDeletes, ReadBuffers,
+    ScalarFnExprExt, SecondaryIndex, SeekGranularity, ShareId, SlotId, StrictComparison,
+    UpperBound, ZoneBounds, ZoneSelection, ZoneSource,
 };
 pub use plan::{
     Chunking, ConstantEvidenceSource, PinnedArcKey, Plan, RowDomain, RowRestriction, RowSpan,

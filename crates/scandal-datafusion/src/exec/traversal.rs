@@ -6,7 +6,7 @@ use std::sync::Arc;
 use arrow_schema::{Schema, SortOptions};
 use datafusion::common::{DataFusionError, Result as DFResult};
 use datafusion::physical_expr::LexOrdering;
-use scandal::format::{LayoutRequirements, OrderedScanRequirement, ZoneRankingHint};
+use scandal::format::{OrderedScanRequirement, ScanRequirements, ZoneRankingHint};
 use scandal::operator::scan::ScanOrder;
 use scandal::plan::FieldId;
 
@@ -45,10 +45,10 @@ impl Traversal {
         &self,
         mut zone_cols: Vec<FieldId>,
         row_address: bool,
-    ) -> LayoutRequirements {
-        let mut requirements = LayoutRequirements {
+    ) -> ScanRequirements {
+        let mut requirements = ScanRequirements {
             row_address,
-            ..LayoutRequirements::default()
+            ..ScanRequirements::default()
         };
         if let Self::Ordered(spec) = self {
             zone_cols.push(spec.lead_col);

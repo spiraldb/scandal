@@ -9,18 +9,18 @@ use std::sync::atomic::AtomicU64;
 use futures::future::BoxFuture;
 use parquet::file::metadata::ParquetMetaData;
 use scandal::format::ExpansionRequest;
-use scandal::format::LayoutDemand;
+use scandal::format::SubtreeDemand;
 use scandal::io::{FetchPriority, IoIntent, IoRequest};
 use scandal::plan::{
-    FieldId, LazyLayout, LazyNode, MetadataRequest, NodeIo, PartitionRowIndex, PartitionSource,
-    Plan, ReadPreview, RowRestriction, RowSet,
+    FieldId, IoCx, LazyLayout, LazyNode, MetadataRequest, PartitionRowIndex, PartitionSource, Plan,
+    ReadPreview, RowRestriction, RowSet,
 };
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_err};
 
 use super::ParquetPlanBuilder;
-use crate::chunk::{ParquetRowGroupFieldTable, ParquetRowGroupShared, SharedRowGroupDictCache};
+use crate::chunk::{ParquetRowGroupFieldSource, ParquetRowGroupShared, SharedRowGroupDictCache};
 use crate::pages::PageRangePlanner;
 use crate::{
     ParquetBloomStore, ParquetRangeSlicer, ParquetSchemaMap, ParquetStatsExtractor,
@@ -101,7 +101,11 @@ impl PartitionSource for GroupSequence {
         )
     }
 
-    fn materialize(&self, idx: usize, _demand: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
+    fn partition_plan(
+        &self,
+        idx: usize,
+        _demand: Option<&SubtreeDemand>,
+    ) -> VortexResult<Arc<Plan>> {
         let &(group, _) = self
             .0
             .positions
@@ -115,7 +119,7 @@ impl PartitionRowIndex for GroupSequence {
     fn row_count(&self) -> u64 {
         self.0.total_rows
     }
-    fn child_row_range(&self, idx: usize) -> Range<u64> {
+    fn partition_row_range(&self, idx: usize) -> Range<u64> {
         self.0.positions[idx].1
             ..self
                 .0
@@ -264,7 +268,7 @@ impl RowGroups {
                 })
             });
 
-            let table = ParquetRowGroupFieldTable::from_shared(Arc::clone(&shared_rg), win)
+            let table = ParquetRowGroupFieldSource::from_shared(Arc::clone(&shared_rg), win)
                 .with_sorted_key_col(self.builder.sorted_key_col)
                 .with_dict_pushdown_cols(self.builder.dict_pushdown_cols.clone())
                 .with_dynamic_zone_source(
@@ -366,7 +370,7 @@ impl LazyNode for PendingPages {
     fn expand<'a>(
         &'a self,
         _request: &'a ExpansionRequest,
-        io: &'a mut NodeIo<'_>,
+        io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         Box::pin(async move {
             let indexed = self

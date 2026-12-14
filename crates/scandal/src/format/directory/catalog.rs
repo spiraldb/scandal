@@ -7,8 +7,8 @@ use std::sync::Arc;
 use vortex_array::dtype::DType;
 use vortex_error::VortexResult;
 
-use super::{FileFormat, FileSchemaPolicy, FileSource, Layout, UnopenedFile};
-use crate::format::LayoutDemand;
+use super::{DirectorySnapshot, FileFormat, FileSchemaPolicy, FileSource, UnopenedFile};
+use crate::format::SubtreeDemand;
 use crate::io::ObjectSpec;
 use crate::plan::{LazyNode, PartitionSource, Plan};
 
@@ -29,7 +29,7 @@ struct CatalogPartitions {
     schema: FileSchemaPolicy,
 }
 
-impl Layout {
+impl DirectorySnapshot {
     /// A snapshot whose files and extents have not yet been discovered.
     /// Construction does not visit any file, even for a single-file catalog.
     #[must_use]
@@ -69,10 +69,10 @@ impl PartitionSource for CatalogPartitions {
         Some(self.unopened(ordinal))
     }
 
-    fn materialize(
+    fn partition_plan(
         &self,
         ordinal: usize,
-        _demand: Option<&LayoutDemand>,
+        _demand: Option<&SubtreeDemand>,
     ) -> VortexResult<Arc<Plan>> {
         Ok(Arc::new(Plan::Lazy(self.unopened(ordinal))))
     }

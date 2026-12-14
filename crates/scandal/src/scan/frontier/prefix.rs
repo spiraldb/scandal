@@ -184,9 +184,9 @@ mod tests {
     use vortex_error::VortexResult;
 
     use super::{Frontier, PartitionRun, PrefixWork};
-    use crate::format::LayoutDemand;
+    use crate::format::SubtreeDemand;
     use crate::plan::{
-        ConstantLeaf, PartitionRowIndex, PartitionSource, Plan, RowSequence, RowSet,
+        ConstantLeaf, PartitionRowIndex, PartitionSequence, PartitionSource, Plan, RowSet,
         SeekGranularity,
     };
 
@@ -210,7 +210,11 @@ mod tests {
             &DType::Null
         }
 
-        fn materialize(&self, index: usize, _: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
+        fn partition_plan(
+            &self,
+            index: usize,
+            _: Option<&SubtreeDemand>,
+        ) -> VortexResult<Arc<Plan>> {
             assert!(index < self.partition_count());
             Ok(ConstantLeaf::new(Scalar::null(DType::Null), 1).into_plan())
         }
@@ -221,7 +225,7 @@ mod tests {
             self.partition_count() as u64
         }
 
-        fn child_row_range(&self, index: usize) -> Range<u64> {
+        fn partition_row_range(&self, index: usize) -> Range<u64> {
             index as u64..index as u64 + 1
         }
     }
@@ -235,7 +239,7 @@ mod tests {
         ] {
             let (run, _) = PartitionRun::from_sequence(
                 0,
-                &RowSequence::OnDemand(Arc::new(VirtualChunks)),
+                &PartitionSequence::OnDemand(Arc::new(VirtualChunks)),
                 false,
                 SeekGranularity::Row,
             )
@@ -261,7 +265,7 @@ mod tests {
         ] {
             let (run, _) = PartitionRun::from_sequence(
                 0,
-                &RowSequence::OnDemand(Arc::new(VirtualChunks)),
+                &PartitionSequence::OnDemand(Arc::new(VirtualChunks)),
                 true,
                 SeekGranularity::Row,
             )
@@ -288,7 +292,7 @@ mod tests {
         let run = || {
             Arc::new(PartitionRun::from_sequence(
                 0,
-                &RowSequence::OnDemand(Arc::new(VirtualChunks)),
+                &PartitionSequence::OnDemand(Arc::new(VirtualChunks)),
                 false,
                 SeekGranularity::Row,
             ))
@@ -304,7 +308,7 @@ mod tests {
             assert_eq!(tail.cursor.claim_next(), Some(index));
             assert_eq!(
                 tail.materialize_child(index, None).unwrap().unwrap().0,
-                Some(VirtualChunks.child_row_range(index))
+                Some(VirtualChunks.partition_row_range(index))
             );
         }
         assert!(frontier.is_exhausted());
@@ -317,7 +321,7 @@ mod tests {
         });
         let (ordered, _) = PartitionRun::from_sequence(
             0,
-            &RowSequence::OnDemand(Arc::new(VirtualChunks)),
+            &PartitionSequence::OnDemand(Arc::new(VirtualChunks)),
             false,
             SeekGranularity::Row,
         )

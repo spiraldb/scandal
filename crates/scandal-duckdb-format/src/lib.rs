@@ -2,8 +2,8 @@
 //!
 //! Zero C/C++ `libduckdb-sys` dependencies, zero Arrow intermediates, `#![forbid(unsafe_code)]`, and zero syscalls
 //! inside the execution core. Lowers `.duckdb` tables into:
-//! `Plan::RowSequence[RowGroups]` -> (`Plan::Lazy(DuckDbLazyRowGroup)` | `Plan::Deleted(DuckDbDeleteSource)` ->
-//! `Plan::Zoned(DuckDbRowGroupEvidence)` -> `Plan::Struct(DuckDbFieldTable)` -> `Plan::Leaf(DuckDbColumnLeaf)`).
+//! `Plan::Concat[RowGroups]` -> (`Plan::Lazy(DuckDbLazyRowGroup)` | `Plan::Deleted(DuckDbDeleteSource)` ->
+//! `Plan::Zoned(DuckDbRowGroupEvidence)` -> `Plan::Struct(DuckDbFieldSource)` -> `Plan::Leaf(DuckDbColumnLeaf)`).
 
 #![forbid(unsafe_code)]
 
@@ -42,7 +42,7 @@ pub use header::{DatabaseHeader, DuckDbChecksum, DuckDbFileHeader, MainHeader};
 pub use lazy::{DuckDbLazyRowGroup, DuckDbLazyTable, DuckDbOpenOptions};
 pub use merge::{DuckDbMergeExt, DuckDbMergeRun, RawMergeRun};
 pub use plan::{
-    DuckDbColumnLeaf, DuckDbDatabase, DuckDbDeleteSource, DuckDbFieldTable, DuckDbPlanBuilder,
+    DuckDbColumnLeaf, DuckDbDatabase, DuckDbDeleteSource, DuckDbFieldSource, DuckDbPlanBuilder,
 };
 pub use probe::{DuckDbRandomProbeExt, DuckDbSortedProber};
 pub use stats::DuckDbRowGroupEvidence;

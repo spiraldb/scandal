@@ -1,4 +1,4 @@
-//! `Scan`: `Frontier`, `ScanWorker`, `WorkerStep`, `IssuedCompute`, `WorkerStats`, `WorkerProgress`.
+//! `Scan`: `Frontier`, `ScanWorker`, `WorkerStep`, `IssuedCompute`, `WorkerStats`, `ScanWorkerProgress`.
 
 pub mod agg;
 pub mod compute;
@@ -18,7 +18,7 @@ pub mod worker;
 
 pub use agg::AccumulatorSet;
 pub use compute::{
-    ComputeResult, InlineExecutor, IssuedCompute, WorkerExecutor, WorkerProgress, WorkerStep,
+    ComputeResult, InlineExecutor, IssuedCompute, ScanWorkerProgress, WorkerExecutor, WorkerStep,
 };
 pub use driver::{
     EvidencePolicy, PreparedScan, Scan, ScanBuilder, ScanLease, ScanOptions, ScanOrder,
@@ -52,12 +52,12 @@ mod tests {
     };
     use crate::operator::scan::ScanRequest;
     use crate::plan::{
-        AggRequest, AggregateFnRef, AggregateFnVTableExt, BoundExpression, ColMask, FieldId,
-        FieldTable, LeafDecodeContext, LeafNode, NodeIo, NumericalAggregateOpts, Plan, ReadBuffers,
-        RowSet, ZoneBounds, ZoneSelection, ZoneSource,
+        AggRequest, AggregateFnRef, AggregateFnVTableExt, BoundExpression, ColMask, DecodeCx,
+        FieldId, FieldSource, IoCx, LeafNode, NumericalAggregateOpts, Plan, ReadBuffers, RowSet,
+        ZoneBounds, ZoneSelection, ZoneSource,
     };
 
-    use super::{Scan, ScanOrder, WorkerProgress};
+    use super::{Scan, ScanOrder, ScanWorkerProgress};
 
     #[derive(Debug)]
     struct IoLeaf {
@@ -94,7 +94,7 @@ mod tests {
             &self,
             rows: &RowSet,
             bufs: &ReadBuffers,
-            _cx: &mut LeafDecodeContext<'_>,
+            _cx: &mut DecodeCx<'_>,
         ) -> VortexResult<ArrayRef> {
             let target = ReadTarget {
                 object: self.object,
@@ -131,12 +131,12 @@ mod tests {
         c1: Arc<Plan>,
     }
 
-    impl FieldTable for TwoColTable {
+    impl FieldSource for TwoColTable {
         fn dtype(&self) -> &DType {
             &self.dtype
         }
 
-        fn fields(
+        fn field_plans(
             &self,
             masks: &[crate::plan::FieldMask],
         ) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
@@ -220,15 +220,15 @@ mod tests {
             let mut any_active = false;
             for w in &mut workers {
                 match w.step().expect("worker step") {
-                    WorkerProgress::Batch(arr) => {
+                    ScanWorkerProgress::Batch(arr) => {
                         assert!(arr.dtype().is_struct());
                         total_rows += arr.len();
                         any_active = true;
                     }
-                    WorkerProgress::Yield | WorkerProgress::Blocked(_) => {
+                    ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => {
                         any_active = true;
                     }
-                    WorkerProgress::Done => {}
+                    ScanWorkerProgress::Done => {}
                 }
             }
             phys_reads.clear();
@@ -280,7 +280,7 @@ mod tests {
                 _input: &BoundExpression,
                 agg: &AggregateFnRef,
                 stat_dtype: &DType,
-                _io: &mut NodeIo<'_>,
+                _io: &mut IoCx<'_>,
             ) -> futures::future::BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
                 let st = ZoneStats {
                     min: Some(Scalar::from(10_i32)),
@@ -300,7 +300,7 @@ mod tests {
                 &self,
                 _req: &AggRequest,
                 selected: &ZoneSelection,
-                _io: &mut NodeIo<'_>,
+                _io: &mut IoCx<'_>,
             ) -> futures::future::BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
                 std::future::ready(Ok(vec![None; selected.selected_count()])).boxed()
             }
@@ -324,9 +324,9 @@ mod tests {
         let mut phys_reads = Vec::new();
         loop {
             match w.step().expect("step") {
-                WorkerProgress::Done => break,
-                WorkerProgress::Batch(_) => panic!("pruned zone must not emit batches"),
-                WorkerProgress::Yield | WorkerProgress::Blocked(_) => {}
+                ScanWorkerProgress::Done => break,
+                ScanWorkerProgress::Batch(_) => panic!("pruned zone must not emit batches"),
+                ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => {}
             }
         }
         scan.scheduler().take_reads(16, &mut phys_reads);
@@ -389,14 +389,14 @@ mod tests {
             let mut any_active = false;
             for w in &mut workers {
                 match w.step().expect("step") {
-                    WorkerProgress::Batch(arr) => {
+                    ScanWorkerProgress::Batch(arr) => {
                         total_rows += arr.len();
                         any_active = true;
                     }
-                    WorkerProgress::Yield | WorkerProgress::Blocked(_) => {
+                    ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => {
                         any_active = true;
                     }
-                    WorkerProgress::Done => {}
+                    ScanWorkerProgress::Done => {}
                 }
             }
             phys_reads.clear();
@@ -486,7 +486,7 @@ mod tests {
                 &self,
                 rows: &RowSet,
                 _bufs: &ReadBuffers,
-                _cx: &mut LeafDecodeContext<'_>,
+                _cx: &mut DecodeCx<'_>,
             ) -> VortexResult<ArrayRef> {
                 let n = usize::try_from(rows.len()).unwrap_or(0);
                 Ok(PrimitiveArray::from_iter(std::iter::repeat_n(self.val, n)).into_array())
@@ -535,9 +535,9 @@ mod tests {
         let mut w = scan.worker();
         loop {
             match w.step().expect("step") {
-                WorkerProgress::Done => break,
-                WorkerProgress::Batch(_) => panic!("0%-match morsel must not emit batches"),
-                WorkerProgress::Yield | WorkerProgress::Blocked(_) => {}
+                ScanWorkerProgress::Done => break,
+                ScanWorkerProgress::Batch(_) => panic!("0%-match morsel must not emit batches"),
+                ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => {}
             }
         }
         assert_eq!(proj_reads.load(Ordering::Relaxed), 0);
@@ -590,11 +590,11 @@ mod tests {
             c1: Arc<Plan>,
             c2: Arc<Plan>,
         }
-        impl FieldTable for ThreeColTable {
+        impl FieldSource for ThreeColTable {
             fn dtype(&self) -> &DType {
                 &self.dtype
             }
-            fn fields(
+            fn field_plans(
                 &self,
                 masks: &[crate::plan::FieldMask],
             ) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
@@ -644,9 +644,9 @@ mod tests {
 
         for _ in 0..32 {
             match w.step().expect("step") {
-                WorkerProgress::Batch(arr) => emitted.push(arr),
-                WorkerProgress::Done => break,
-                WorkerProgress::Yield | WorkerProgress::Blocked(_) => {}
+                ScanWorkerProgress::Batch(arr) => emitted.push(arr),
+                ScanWorkerProgress::Done => break,
+                ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => {}
             }
             phys_reads.clear();
             scan.scheduler().take_reads(16, &mut phys_reads);
@@ -727,12 +727,12 @@ mod tests {
             let mut active = Vec::with_capacity(workers.len());
             for mut w in workers.drain(..) {
                 match w.step().expect("step") {
-                    WorkerProgress::Batch(arr) => {
+                    ScanWorkerProgress::Batch(arr) => {
                         total_rows += arr.len();
                         active.push(w);
                     }
-                    WorkerProgress::Done => {}
-                    WorkerProgress::Yield | WorkerProgress::Blocked(_) => active.push(w),
+                    ScanWorkerProgress::Done => {}
+                    ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => active.push(w),
                 }
             }
             workers = active;
@@ -788,7 +788,7 @@ mod tests {
                 _input: &BoundExpression,
                 _agg: &AggregateFnRef,
                 _stat_dtype: &DType,
-                _io: &mut NodeIo<'_>,
+                _io: &mut IoCx<'_>,
             ) -> futures::future::BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
                 ready(Ok(None)).boxed()
             }
@@ -796,7 +796,7 @@ mod tests {
                 &self,
                 req: &AggRequest,
                 selected: &ZoneSelection,
-                _io: &mut NodeIo<'_>,
+                _io: &mut IoCx<'_>,
             ) -> futures::future::BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
                 let s0 = if req.is_row_count() || req.func.is::<Count>() {
                     Some(Scalar::primitive(500_u64, Nullability::NonNullable))
@@ -862,7 +862,7 @@ mod tests {
         let mut w = scan.worker();
         let mut phys_reads = Vec::new();
         for _ in 0..32 {
-            if matches!(w.step().expect("step"), WorkerProgress::Done) {
+            if matches!(w.step().expect("step"), ScanWorkerProgress::Done) {
                 break;
             }
             scheduler.take_reads(16, &mut phys_reads);
@@ -908,7 +908,7 @@ mod tests {
         let mut wb = scan_b.worker();
         let mut reads_b = Vec::new();
         for _ in 0..32 {
-            if matches!(wb.step().expect("step"), WorkerProgress::Done) {
+            if matches!(wb.step().expect("step"), ScanWorkerProgress::Done) {
                 break;
             }
             reads_b.clear();
@@ -955,7 +955,7 @@ mod tests {
                 _input: &BoundExpression,
                 _agg: &AggregateFnRef,
                 _stat_dtype: &DType,
-                _io: &mut NodeIo<'_>,
+                _io: &mut IoCx<'_>,
             ) -> futures::future::BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
                 futures::future::ready(Ok(None)).boxed()
             }
@@ -963,7 +963,7 @@ mod tests {
                 &self,
                 _req: &AggRequest,
                 selected: &ZoneSelection,
-                _io: &mut NodeIo<'_>,
+                _io: &mut IoCx<'_>,
             ) -> futures::future::BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
                 futures::future::ready(Ok(vec![None; selected.selected_count()])).boxed()
             }
@@ -1033,9 +1033,9 @@ mod tests {
 
         for _ in 0..32_u64 {
             match w.step().expect("step must succeed with projected dtype") {
-                WorkerProgress::Batch(arr) => batches.push(arr),
-                WorkerProgress::Done => break,
-                WorkerProgress::Yield | WorkerProgress::Blocked(_) => {}
+                ScanWorkerProgress::Batch(arr) => batches.push(arr),
+                ScanWorkerProgress::Done => break,
+                ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => {}
             }
             phys_reads.clear();
             scheduler.take_reads(16, &mut phys_reads);

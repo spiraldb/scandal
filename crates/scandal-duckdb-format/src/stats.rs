@@ -16,7 +16,7 @@ use vortex_error::{VortexResult, vortex_err};
 use scandal::compile::ZoneStats;
 use scandal::io::ObjectId;
 use scandal::plan::{
-    AggRequest, EvidenceCost, FieldId, FieldMaskOps, NodeIo, ZoneBounds, ZoneSelection, ZoneSource,
+    AggRequest, EvidenceCost, FieldId, FieldMaskOps, IoCx, ZoneBounds, ZoneSelection, ZoneSource,
 };
 
 use crate::catalog::{DuckDbColumnSegments, DuckDbStatsVecExt, DuckDbTableMeta};
@@ -74,7 +74,7 @@ impl DuckDbRowGroupEvidence {
         }
     }
 
-    /// Attaches `object_id` so deferred `PersistentColumnData` metadata blocks can be fetched on demand via `NodeIo`.
+    /// Attaches `object_id` so deferred `PersistentColumnData` metadata blocks can be fetched on demand via `IoCx`.
     #[must_use]
     pub const fn with_object_id(mut self, object_id: ObjectId) -> Self {
         self.object_id = Some(object_id);
@@ -123,7 +123,7 @@ impl DuckDbRowGroupEvidence {
     fn resolve_stats<'a>(
         &'a self,
         col: FieldId,
-        io: &'a mut NodeIo<'_>,
+        io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Option<ZoneStats>>> {
         match self.try_column_zone_stats_sync(col) {
             Ok(stats) => Box::pin(async move { Ok(stats) }),
@@ -191,7 +191,7 @@ impl ZoneSource for DuckDbRowGroupEvidence {
         input: &'a BoundExpression,
         agg: &'a AggregateFnRef,
         stat_dtype: &'a DType,
-        io: &'a mut NodeIo<'_>,
+        io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Option<ArrayRef>>> {
         let Some(col) = FieldMaskOps::physical_field(input, &self.table.struct_dtype) else {
             return Box::pin(async { Ok(None) });
@@ -209,7 +209,7 @@ impl ZoneSource for DuckDbRowGroupEvidence {
         &'a self,
         req: &'a AggRequest,
         live_zones: &'a ZoneSelection,
-        io: &'a mut NodeIo<'_>,
+        io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
         let n = live_zones.selected_count();
         if live_zones.zone_count() != self.zone_bounds().len() {

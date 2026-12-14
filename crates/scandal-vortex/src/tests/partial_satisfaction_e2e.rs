@@ -38,8 +38,8 @@ use scandal::compile::ScanProgram;
 use scandal::host::{HostIoDriver, MemoryObjectDriver};
 use scandal::io::{ByteRead, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, PhysicalRead};
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
-use scandal::plan::{ColMask, FieldId, NodeIo, bound};
+use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
+use scandal::plan::{ColMask, FieldId, IoCx, bound};
 use vortex_array::aggregate_fn::session::AggregateFnSession;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{ChunkedArray, PrimitiveArray, StructArray};
@@ -203,7 +203,7 @@ fn ten_zone_vortex_partial_satisfaction_skips_9_interior_zones_and_coalesces_pro
     let (footer1, plan1) = {
         let scope = sched1.scope();
         let mut io_sess = scope.session();
-        let mut node_io = NodeIo::new(&scope, &mut io_sess);
+        let mut node_io = IoCx::new(&scope, &mut io_sess);
         let builder = VortexPlanBuilder::new(session.clone(), obj1)
             .with_initial_read_size(256)
             .with_target_morsel_rows(Some(TOTAL_ROWS as u64));
@@ -251,9 +251,9 @@ fn ten_zone_vortex_partial_satisfaction_skips_9_interior_zones_and_coalesces_pro
     let mut scan1_batches = Vec::new();
     loop {
         match worker1.step()? {
-            WorkerProgress::Batch(arr) => scan1_batches.push(arr),
-            WorkerProgress::Done => break,
-            WorkerProgress::Yield | WorkerProgress::Blocked(_) => {}
+            ScanWorkerProgress::Batch(arr) => scan1_batches.push(arr),
+            ScanWorkerProgress::Done => break,
+            ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => {}
         }
         let mut prs: Vec<PhysicalRead> = Vec::new();
         sched1.take_reads(32, &mut prs);
@@ -331,7 +331,7 @@ fn ten_zone_vortex_partial_satisfaction_skips_9_interior_zones_and_coalesces_pro
     let (_, plan2) = {
         let scope = sched2.scope();
         let mut io_sess = scope.session();
-        let mut node_io = NodeIo::new(&scope, &mut io_sess);
+        let mut node_io = IoCx::new(&scope, &mut io_sess);
         let builder = VortexPlanBuilder::new(session.clone(), obj2)
             .with_initial_read_size(256)
             .with_target_morsel_rows(Some(TOTAL_ROWS as u64));
@@ -370,9 +370,9 @@ fn ten_zone_vortex_partial_satisfaction_skips_9_interior_zones_and_coalesces_pro
     let mut scan2_batches = Vec::new();
     loop {
         match worker2.step()? {
-            WorkerProgress::Batch(arr) => scan2_batches.push(arr),
-            WorkerProgress::Done => break,
-            WorkerProgress::Yield | WorkerProgress::Blocked(_) => {}
+            ScanWorkerProgress::Batch(arr) => scan2_batches.push(arr),
+            ScanWorkerProgress::Done => break,
+            ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => {}
         }
         let mut prs: Vec<PhysicalRead> = Vec::new();
         sched2.take_reads(32, &mut prs);
@@ -528,7 +528,7 @@ fn staggered_zone_partial_null_never_false_prunes_is_not_null() -> VortexResult<
     let (_, plan) = {
         let scope = sched.scope();
         let mut io_sess = scope.session();
-        let mut node_io = NodeIo::new(&scope, &mut io_sess);
+        let mut node_io = IoCx::new(&scope, &mut io_sess);
         let builder = VortexPlanBuilder::new(session.clone(), obj);
         let mut fut = std::pin::pin!(builder.open_pruned_sans_io(
             Some(vx_bytes.len() as u64),
@@ -564,9 +564,9 @@ fn staggered_zone_partial_null_never_false_prunes_is_not_null() -> VortexResult<
     let mut batches = Vec::new();
     loop {
         match worker.step()? {
-            WorkerProgress::Batch(arr) => batches.push(arr),
-            WorkerProgress::Done => break,
-            WorkerProgress::Yield | WorkerProgress::Blocked(_) => {}
+            ScanWorkerProgress::Batch(arr) => batches.push(arr),
+            ScanWorkerProgress::Done => break,
+            ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => {}
         }
         let mut prs: Vec<PhysicalRead> = Vec::new();
         sched.take_reads(32, &mut prs);

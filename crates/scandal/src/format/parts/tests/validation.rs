@@ -10,11 +10,11 @@ use vortex_error::VortexResult;
 
 use super::{Piece, int, lazy};
 use crate::compile::EvidenceEvaluator;
-use crate::format::{ExpandedFile, ExpansionRequest, LayoutRequirements, OrderedScanRequirement};
+use crate::format::{ExpandedFile, ExpansionRequest, OrderedScanRequirement, ScanRequirements};
 use crate::io::{IoLimits, IoScheduler};
-use crate::operator::scan::{Scan, ScanOrder, ScanRequest, WorkerProgress};
+use crate::operator::scan::{Scan, ScanOrder, ScanRequest, ScanWorkerProgress};
 use crate::plan::{
-    ConstantLeaf, Emit, FieldId, LazyLayout, LazyNode, NodeIo, Plan, RowRestriction, RowSet,
+    ConstantLeaf, Emit, FieldId, IoCx, LazyLayout, LazyNode, Plan, RowRestriction, RowSet,
 };
 use crate::split::ResolvedDeleteSource;
 
@@ -37,7 +37,7 @@ impl LazyNode for OpenedChunk {
     fn expand<'a>(
         &'a self,
         _: &'a ExpansionRequest,
-        _: &'a mut NodeIo<'_>,
+        _: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         panic!("a file refinement cannot accept fresh file deletes")
     }
@@ -60,7 +60,7 @@ fn expanded_roots_cannot_drop_request_deletes() {
     let expansion = request.for_expansion(EvidenceEvaluator::default_session());
     let addressed = request
         .clone()
-        .with_requirements(LayoutRequirements {
+        .with_requirements(ScanRequirements {
             row_address: true,
             ..Default::default()
         })
@@ -68,7 +68,7 @@ fn expanded_roots_cannot_drop_request_deletes() {
     let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
     let scope = scheduler.scope();
     let mut session = scope.session();
-    let mut io = NodeIo::new(&scope, &mut session);
+    let mut io = IoCx::new(&scope, &mut session);
     for plan in [
         leaf,
         selected,
@@ -110,7 +110,7 @@ fn expanded_roots_cannot_drop_request_deletes() {
 #[test]
 fn zone_verification_requires_exact_positions_before_and_after_open() -> VortexResult<()> {
     let request = |verify_within_zones| {
-        ScanRequest::new(None, Emit::project_all(&int())).with_requirements(LayoutRequirements {
+        ScanRequest::new(None, Emit::project_all(&int())).with_requirements(ScanRequirements {
             ordered: Some(OrderedScanRequirement {
                 column: FieldId(0),
                 descending: false,
@@ -139,7 +139,7 @@ fn zone_verification_requires_exact_positions_before_and_after_open() -> VortexR
         attempts += 1;
         assert!(attempts <= 16, "resident file failed to make progress");
         match worker.step() {
-            Ok(WorkerProgress::Yield | WorkerProgress::Blocked(_)) => continue,
+            Ok(ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_)) => continue,
             Err(error) => {
                 assert!(error.to_string().contains("exact extent"), "{error}");
                 break;
@@ -150,7 +150,7 @@ fn zone_verification_requires_exact_positions_before_and_after_open() -> VortexR
     let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
     let scope = scheduler.scope();
     let mut session = scope.session();
-    let mut io = NodeIo::new(&scope, &mut session);
+    let mut io = IoCx::new(&scope, &mut session);
     let expansion = request(true).for_expansion(EvidenceEvaluator::default_session());
     let Plan::Lazy(node) = file.as_ref() else {
         unreachable!()

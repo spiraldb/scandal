@@ -1,7 +1,7 @@
 //! How much parallel work a plan offers a scan before the scan expands anything, so a host can
 //! size its workers without walking the plan itself.
 
-use super::{Plan, RowSequence};
+use super::{PartitionSequence, Plan};
 
 impl Plan {
     /// Upper bound on the work units a scan of this plan can hand out before expanding any
@@ -11,7 +11,7 @@ impl Plan {
     #[must_use]
     pub fn work_units(&self) -> usize {
         match self {
-            Self::RowSequence(seq) => seq.partition_count(),
+            Self::Concat(seq) => seq.partition_count(),
             Self::WithFileMetadata { data, .. }
             | Self::Zoned { data, .. }
             | Self::Indexed { data, .. }
@@ -38,10 +38,10 @@ impl Plan {
             | Self::Indexed { data, .. }
             | Self::Selected { data, .. }
             | Self::Deleted { data, .. } => data.has_lazy_nodes(),
-            Self::RowSequence(RowSequence::Stored(children)) => children.has_lazy_nodes(),
+            Self::Concat(PartitionSequence::Stored(children)) => children.has_lazy_nodes(),
             // A partition can expose more work without opening another file.
             // For example a Parquet row group can split into page windows.
-            Self::RowSequence(RowSequence::OnDemand(_)) => true,
+            Self::Concat(PartitionSequence::OnDemand(_)) => true,
             Self::Struct { .. }
             | Self::List { .. }
             | Self::Dict { .. }

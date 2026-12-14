@@ -3,7 +3,7 @@
 //!    Vortex AND Parquet zones in **0 extra leaf I/O**, while tightening Zone 1's active chunk filter.
 //! 2. `LIMIT 100` (`with_row_limit(100)` and early stream/scanner `Drop`) stops cleanly with bounded
 //!    I/O, `cancelled_early == true`, and **0 leaked `SegmentBudget` permits** (`active_bytes() == 0`).
-//! 3. A single heterogeneous `Plan::RowSequence([Vortex, Parquet])` streams **bit-identical** Arrow
+//! 3. A single heterogeneous `Plan::Concat([Vortex, Parquet])` streams **bit-identical** Arrow
 //!    `RecordBatch`es through both async `RecordBatchStream` (over `ObjectStoreDriver`) and sync
 //!    `SyncPullScanner` (over `MemoryObjectDriver`).
 
@@ -52,7 +52,7 @@ use vortex_layout::session::LayoutSession;
 use vortex_session::VortexSession;
 
 use scandal::budget::SegmentBudget;
-use scandal::format::{FileFormat, LayoutHints, LayoutRequirements};
+use scandal::format::{FileFormat, ScanHints, ScanRequirements};
 use scandal::host::{HostIoDriver, LocalFileDriver, MemoryObjectDriver};
 use scandal::io::{CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::operator::scan::ScanRequest;
@@ -79,15 +79,15 @@ fn open_plan_sync(
     scheduler: &Arc<IoScheduler>,
     driver: &dyn HostIoDriver,
     obj_id: scandal::io::ObjectId,
-    requirements: LayoutRequirements,
-    hints: LayoutHints,
+    requirements: ScanRequirements,
+    hints: ScanHints,
 ) -> VortexResult<Arc<Plan>> {
     let spec = scheduler
         .object_spec(obj_id)
         .ok_or_else(|| vortex_error::vortex_err!("object {obj_id:?} is not registered"))?;
     let scope = scheduler.scope();
     let mut io_session = scope.session();
-    let mut node_io = scandal::plan::NodeIo::new(&scope, &mut io_session);
+    let mut node_io = scandal::plan::IoCx::new(&scope, &mut io_session);
     let mut fut = Box::pin(open_planned(
         session,
         format,
@@ -118,14 +118,14 @@ async fn open_plan_async(
     scheduler: &Arc<IoScheduler>,
     driver: &dyn HostIoDriver,
     obj_id: scandal::io::ObjectId,
-    hints: LayoutHints,
+    hints: ScanHints,
 ) -> VortexResult<Arc<Plan>> {
     let spec = scheduler
         .object_spec(obj_id)
         .ok_or_else(|| vortex_error::vortex_err!("object {obj_id:?} is not registered"))?;
     let scope = scheduler.scope();
     let mut io_session = scope.session();
-    let mut node_io = scandal::plan::NodeIo::new(&scope, &mut io_session);
+    let mut node_io = scandal::plan::IoCx::new(&scope, &mut io_session);
     let mut fut = Box::pin(open_full(session, format, &spec, hints, &mut node_io));
     loop {
         let polled = {
@@ -142,10 +142,10 @@ async fn open_plan_async(
     }
 }
 
-fn vortex_tuning() -> LayoutHints {
-    LayoutHints {
+fn vortex_tuning() -> ScanHints {
+    ScanHints {
         target_morsel_rows: Some(VORTEX_MORSEL_ROWS),
-        ..LayoutHints::default()
+        ..ScanHints::default()
     }
 }
 
@@ -161,7 +161,7 @@ fn open_vortex_plan_sync(
         scheduler,
         driver,
         obj_id,
-        LayoutRequirements::default(),
+        ScanRequirements::default(),
         vortex_tuning(),
     )
 }
@@ -364,11 +364,11 @@ fn open_parquet_plan_sync(
         scheduler,
         driver,
         obj_id,
-        LayoutRequirements {
+        ScanRequirements {
             dynamic_zone_cols: vec![FieldId(0)],
-            ..LayoutRequirements::default()
+            ..ScanRequirements::default()
         },
-        LayoutHints::default(),
+        ScanHints::default(),
     )
 }
 
@@ -824,7 +824,7 @@ fn heterogeneous_vortex_plus_parquet_concat_streams_identical_arrow_batches() ->
             &async_sched,
             obj_driver.as_ref(),
             async_pq_id,
-            LayoutHints::default(),
+            ScanHints::default(),
         )
         .await?;
 
@@ -999,7 +999,7 @@ fn dynamic_filter_constant_zone_and_single_leaf() -> VortexResult<()> {
             &self,
             rows: &scandal::plan::RowSet,
             _bufs: &scandal::plan::ReadBuffers,
-            _cx: &mut scandal::plan::LeafDecodeContext<'_>,
+            _cx: &mut scandal::plan::DecodeCx<'_>,
         ) -> VortexResult<vortex_array::ArrayRef> {
             let len = self.0.len() as u64;
             if rows.len() == len {

@@ -8,13 +8,13 @@ use std::sync::{Arc, OnceLock};
 
 use futures::future::BoxFuture;
 use scandal::format::{
-    Directory, ExpansionRequest, FileCatalog, FileFormat, FileSchemaPolicy, Layout,
+    Directory, DirectorySnapshot, ExpansionRequest, FileCatalog, FileFormat, FileSchemaPolicy,
 };
 use scandal::io::{ByteRead, IoLimits, IoScheduler, ObjectSpec, PhysicalReadResult, ReadTarget};
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOptions, ScanOrder, WorkerStep};
 use scandal::plan::{
-    BoundExpression, CompareOperator, LazyLayout, LazyNode, NodeIo, Plan, RowIdLeaf, dynamic, eq,
+    BoundExpression, CompareOperator, IoCx, LazyLayout, LazyNode, Plan, RowIdLeaf, dynamic, eq,
     lit, root,
 };
 use vortex_array::arrays::PrimitiveArray;
@@ -70,7 +70,7 @@ impl FileFormat for FooterFormat {
     fn open<'a>(
         &'a self,
         object: &'a ObjectSpec,
-        io: &'a mut NodeIo<'_>,
+        io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>> {
         Box::pin(async move {
             let target = ReadTarget::new(io.bind_object(object)?, footer_read(object));
@@ -118,7 +118,7 @@ impl LazyNode for File {
     fn expand<'a>(
         &'a self,
         request: &'a ExpansionRequest,
-        _: &'a mut NodeIo<'_>,
+        _: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         let demand = request.demand_for(&ID);
         let [filter] = demand.row_predicates() else {
@@ -200,7 +200,7 @@ fn dynamic_filter_preserves_bounded_footer_overlap_on_both_hosts() -> VortexResu
                     opened: AtomicUsize::new(0),
                     lowered: Default::default(),
                 });
-                let layout = Layout::from_catalog(
+                let snapshot = DirectorySnapshot::from_catalog(
                     ID.clone(),
                     Arc::<Catalog>::clone(&catalog),
                     FileSchemaPolicy::Exact,
@@ -221,7 +221,7 @@ fn dynamic_filter_preserves_bounded_footer_overlap_on_both_hosts() -> VortexResu
                     scandal::plan::Emit::project_all(&ID),
                 );
                 let scan = Scan::builder_with_scheduler(
-                    Arc::clone(layout.root()),
+                    Arc::clone(snapshot.root()),
                     request,
                     Arc::clone(&io),
                     ScanOrder::Unordered,

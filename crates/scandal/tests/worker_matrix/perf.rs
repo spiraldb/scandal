@@ -15,13 +15,13 @@ use std::time::{Duration, Instant};
 
 use futures::future::BoxFuture;
 use scandal::compile::EvidenceEvaluator;
-use scandal::format::LayoutDemand;
+use scandal::format::SubtreeDemand;
 use scandal::morsel::{CanonicalSlots, ColumnCache};
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder, ScanWorker, WorkerStep};
 use scandal::plan::{
-    ArrayExprExt, BoundExpression, LeafDecodeContext, LeafNode, PartitionRowIndex, PartitionSource,
-    Plan, ReadBuffers, RowIdLeaf, RowSet, gt_eq, lit, root,
+    ArrayExprExt, BoundExpression, DecodeCx, LeafNode, PartitionRowIndex, PartitionSource, Plan,
+    ReadBuffers, RowIdLeaf, RowSet, gt_eq, lit, root,
 };
 use tokio::runtime::{Builder, Runtime};
 use vortex_array::arrays::bool::BoolArrayExt;
@@ -55,9 +55,9 @@ impl PartitionSource for Groups {
         &ID
     }
 
-    fn materialize(&self, idx: usize, _: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
+    fn partition_plan(&self, idx: usize, _: Option<&SubtreeDemand>) -> VortexResult<Arc<Plan>> {
         self.0.fetch_add(1, Ordering::Relaxed);
-        Ok(RowIdLeaf::new(self.child_row_range(idx).start, ROWS).into_plan())
+        Ok(RowIdLeaf::new(self.partition_row_range(idx).start, ROWS).into_plan())
     }
 }
 
@@ -66,7 +66,7 @@ impl PartitionRowIndex for Groups {
         TOTAL
     }
 
-    fn child_row_range(&self, idx: usize) -> Range<u64> {
+    fn partition_row_range(&self, idx: usize) -> Range<u64> {
         let start = idx as u64 * ROWS;
         start..start + ROWS
     }
@@ -194,7 +194,7 @@ impl Output {
         let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
         let slots = CanonicalSlots::new();
         let mut cache = ColumnCache::new();
-        let mut cx = LeafDecodeContext::new(&slots, &mut cache);
+        let mut cx = DecodeCx::new(&slots, &mut cache);
         let rows = RowSet::from_range(0..ROWS);
         let bufs = ReadBuffers::empty();
         let mut out = Self {

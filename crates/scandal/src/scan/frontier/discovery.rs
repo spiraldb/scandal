@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use super::{DiscoveryGuard, FilePermit, Frontier, PartitionRun};
-use crate::plan::{LazyNode, RowSequence};
+use crate::plan::{LazyNode, PartitionSequence};
 
 #[derive(Debug)]
 enum RunOrdinals {
@@ -108,7 +108,8 @@ impl Frontier {
         if count == 0 {
             return;
         }
-        let (files, ready) = if let Some(RowSequence::Stored(children)) = run.source.children()
+        let (files, ready) = if let Some(PartitionSequence::Stored(children)) =
+            run.source.children()
             && children.partitions_that_may_open_files() < children.len()
         {
             let (files, ready): (Vec<_>, Vec<_>) =
@@ -236,8 +237,8 @@ mod tests {
     use vortex_array::dtype::DType;
     use vortex_error::{VortexResult, vortex_bail};
 
-    use super::{DiscoveryResult, Frontier, PartitionRun, RowSequence};
-    use crate::format::LayoutDemand;
+    use super::{DiscoveryResult, Frontier, PartitionRun, PartitionSequence};
+    use crate::format::SubtreeDemand;
     use crate::io::{IoLimits, IoScheduler};
     use crate::plan::{PartitionRowIndex, PartitionSource, Plan, RowSet, SeekGranularity};
 
@@ -255,7 +256,7 @@ mod tests {
         fn dtype(&self) -> &DType {
             &DType::Null
         }
-        fn materialize(&self, _: usize, _: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
+        fn partition_plan(&self, _: usize, _: Option<&SubtreeDemand>) -> VortexResult<Arc<Plan>> {
             vortex_bail!("discovery must not materialize an address")
         }
     }
@@ -265,14 +266,14 @@ mod tests {
             self.partition_count() as u64
         }
 
-        fn child_row_range(&self, idx: usize) -> Range<u64> {
+        fn partition_row_range(&self, idx: usize) -> Range<u64> {
             idx as u64..idx as u64 + 1
         }
     }
 
     #[test]
     fn nested_reduction_orders_sparse_subtrees_by_source_then_slice() {
-        let sequence = RowSequence::OnDemand(Arc::new(SparseDirectory));
+        let sequence = PartitionSequence::OnDemand(Arc::new(SparseDirectory));
         let run = |subtree_context| PartitionRun::from_subtree(&sequence, subtree_context);
         let last = 1_usize << 32;
         let (reverse, _) = PartitionRun::from_sequence(0, &sequence, true, SeekGranularity::Row)
@@ -310,7 +311,7 @@ mod tests {
         let retained = Arc::downgrade(&scope);
         let (mut run, _) = PartitionRun::from_sequence(
             0,
-            &RowSequence::OnDemand(Arc::new(SparseDirectory)),
+            &PartitionSequence::OnDemand(Arc::new(SparseDirectory)),
             false,
             SeekGranularity::Row,
         )
@@ -342,7 +343,7 @@ mod tests {
         let frontier = Arc::new(Frontier::new());
         let (run, _) = PartitionRun::from_sequence(
             0,
-            &RowSequence::OnDemand(Arc::new(SparseDirectory)),
+            &PartitionSequence::OnDemand(Arc::new(SparseDirectory)),
             false,
             SeekGranularity::Row,
         )

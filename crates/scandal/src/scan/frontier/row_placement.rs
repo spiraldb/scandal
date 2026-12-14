@@ -57,8 +57,10 @@ impl RowPlacement {
             ..
         } = self
         {
-            let local_span = RowSpan::new(root.to_local(physical));
-            return Some(root.to_parent(local_span.reversed(root.row_count()).parent_row_range()));
+            let local_span = RowSpan::new(root.range_to_local(physical));
+            return Some(
+                root.range_to_parent(local_span.reversed(root.row_count()).parent_row_range()),
+            );
         }
         Some(physical)
     }
@@ -94,7 +96,7 @@ impl RowPlacement {
         if local.parent_row_range().end > parent.row_count() {
             vortex_bail!("partition exceeds the physical row address space");
         }
-        let physical_span = RowSpan::new(parent.to_parent(local.parent_row_range()));
+        let physical_span = RowSpan::new(parent.range_to_parent(local.parent_row_range()));
         Ok(match self {
             Self::Root {
                 reverse_root_span, ..
@@ -106,7 +108,7 @@ impl RowPlacement {
         })
     }
 
-    /// Query-independent discovery cannot retire rows. A descriptor can
+    /// Request-independent discovery cannot retire rows. A descriptor can
     /// inherit a stronger extent from the directory's validated seams.
     pub(crate) fn check_discovery(self, descriptor: &Plan, opened: &Plan) -> VortexResult<()> {
         let expected = self

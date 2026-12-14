@@ -1,4 +1,4 @@
-//! Query restrictions live in the physical domain of their immediate child.
+//! Request restrictions live in the physical domain of their immediate child.
 
 use vortex_error::{VortexResult, vortex_bail};
 
@@ -13,10 +13,10 @@ pub enum RowRestriction {
 
 impl RowRestriction {
     pub(crate) fn validate(&self, data: &Plan) -> VortexResult<u64> {
-        let count = data.require_exact_physical_rows("query row restriction")?;
+        let count = data.require_exact_physical_rows("request row restriction")?;
         let (Self::Include(rows) | Self::Exclude(rows)) = self;
         if rows.bounds().is_some_and(|bounds| bounds.end > count) {
-            vortex_bail!("query restriction outside physical extent of {count} rows");
+            vortex_bail!("request restriction outside physical extent of {count} rows");
         }
         Ok(count)
     }
@@ -32,8 +32,8 @@ impl RowRestriction {
 
     pub(crate) fn local(&self, span: RowSpan) -> Self {
         match self {
-            Self::Include(rows) => Self::Include(span.local_selection(rows)),
-            Self::Exclude(rows) => Self::Exclude(span.local_selection(rows)),
+            Self::Include(rows) => Self::Include(span.selection_to_local(rows)),
+            Self::Exclude(rows) => Self::Exclude(span.selection_to_local(rows)),
         }
     }
 }

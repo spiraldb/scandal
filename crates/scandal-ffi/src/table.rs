@@ -10,12 +10,12 @@ use std::task::{Context, Poll, Waker};
 
 use arrow_array::ffi::FFI_ArrowSchema;
 use arrow_schema::SchemaRef;
-use scandal::format::{FileFormat, LayoutRequirements};
+use scandal::format::{FileFormat, ScanRequirements};
 use scandal::host::HostIoDriver;
 use scandal::io::IoScheduler;
 use scandal::operator::scan::ScanRequest;
 use scandal::plan::ColMask;
-use scandal::{NodeIo, Plan};
+use scandal::{IoCx, Plan};
 use scandal_parquet::{ParquetFormat, ParquetSession};
 use scandal_tokio::ScanRuntime;
 use scandal_tokio::runtime::ObjectLease;
@@ -92,12 +92,12 @@ impl ScandalTable {
         let scheduler = self.runtime.scheduler();
         let scope = scheduler.scope();
         let mut io_session = scope.session();
-        let mut io = NodeIo::new(&scope, &mut io_session);
+        let mut io = IoCx::new(&scope, &mut io_session);
         drive_future_sync(scheduler, self.io_driver.as_ref(), async {
             let request = ScanRequest::project_columns(self.plan.dtype(), None, projection)?
-                .with_requirements(LayoutRequirements {
+                .with_requirements(ScanRequirements {
                     row_address: true,
-                    ..LayoutRequirements::default()
+                    ..ScanRequirements::default()
                 })
                 .for_expansion(session);
             self.plan.expand_files(&request, &mut io, 1).await
@@ -119,7 +119,7 @@ fn open_impl(rt: &ScandalRuntime, path: &str, format: &dyn FileFormat) -> FfiRes
     let scope = scheduler.scope();
     let mut io_session = scope.session();
     let plan = {
-        let mut node_io = NodeIo::new(&scope, &mut io_session);
+        let mut node_io = IoCx::new(&scope, &mut io_session);
         let node = drive_future_sync(
             scheduler,
             io_driver.as_ref(),

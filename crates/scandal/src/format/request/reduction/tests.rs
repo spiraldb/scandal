@@ -15,7 +15,7 @@ use vortex_error::VortexResult;
 
 use super::ExpansionRequest;
 use crate::operator::scan::ScanRequest;
-use crate::plan::{AggRequest, LazyLayout, LazyNode, MetadataRequest, NodeIo, Plan, RowDomain};
+use crate::plan::{AggRequest, IoCx, LazyLayout, LazyNode, MetadataRequest, Plan, RowDomain};
 use crate::scan::{Scan, ScanOrder};
 
 const INT: DType = DType::Primitive(PType::I32, Nullability::Nullable);
@@ -62,7 +62,7 @@ impl LazyNode for File {
     fn expand<'a>(
         &'a self,
         _: &'a ExpansionRequest,
-        _: &'a mut NodeIo<'_>,
+        _: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         panic!("choosing merge order must not expand a file")
     }

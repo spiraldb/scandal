@@ -23,7 +23,7 @@
 
     <h2 id="pull">The poll interface</h2>
     <p>Each <a class="term" data-term="run" href="glossary.html#g-run">run</a> has a shared <code>Scan</code>. The host drives each <a class="term" data-term="worker" href="glossary.html#g-worker">ScanWorker</a> through <code>scandal::operator::scan</code>. Its choice of call determines who executes the <a class="term" data-term="compute-work" href="glossary.html#g-compute-work">CPU work</a>.</p>
-    <pre><code>step() or drive(ctx, executor) → WorkerProgress
+    <pre><code>step() or drive(ctx, executor) → ScanWorkerProgress
     Batch(ArrayRef) | Yield | Blocked(Waiter) | Done
 
 poll() → WorkerStep

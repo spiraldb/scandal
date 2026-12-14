@@ -222,7 +222,7 @@ impl ScanWorker {
                 )
                 .into_demand()
         });
-        let plan = child.materialize(demand.as_deref())?;
+        let plan = child.partition_plan(demand.as_deref())?;
         self.resolve_row_placement(&mut subtree_context, selection.is_some(), &plan)?;
         let pending_file_permit = file_permit.filter(|_| plan.needs_file_permit());
         debug_assert!(

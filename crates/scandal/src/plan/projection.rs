@@ -30,7 +30,7 @@ impl Matcher for MaterializedList {
 }
 
 impl FieldMaskOps {
-    /// FieldTable uses named paths even when a sorted driver starts from
+    /// FieldSource uses named paths even when a sorted driver starts from
     /// ordinals. A duplicate would silently redirect a key or payload slot.
     pub(crate) fn check_names(dtype: &DType) -> VortexResult<()> {
         if let DType::Struct(fields, _) = dtype {

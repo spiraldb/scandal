@@ -10,7 +10,7 @@ use scandal::io::{
 use scandal::kernel::LateMaterializationMode::{AlwaysFuseSingleRtt, AlwaysLate};
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOptions, ScanOrder, WorkerStep};
-use scandal::plan::{LeafDecodeContext, LeafNode, ListMapping, Plan, ReadBuffers, RowSet};
+use scandal::plan::{DecodeCx, LeafNode, ListMapping, Plan, ReadBuffers, RowSet};
 use vortex_array::arrays::listview::ListViewArrayExt;
 use vortex_array::arrays::{BoolArray, ListViewArray, PrimitiveArray};
 use vortex_array::buffer::BufferHandle;
@@ -45,7 +45,7 @@ impl LeafNode for Page {
         &self,
         rows: &RowSet,
         bufs: &ReadBuffers,
-        _: &mut LeafDecodeContext<'_>,
+        _: &mut DecodeCx<'_>,
     ) -> VortexResult<ArrayRef> {
         assert_eq!(rows.bounds(), Some(0..self.row_count()));
         assert_eq!(rows.len(), self.row_count());

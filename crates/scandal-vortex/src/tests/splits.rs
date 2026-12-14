@@ -14,7 +14,7 @@ use vortex_session::registry::ReadContext;
 
 use scandal::io::{IoLimits, IoScheduler, ObjectSpec};
 use scandal::plan::{
-    ColMask, Field, FieldId, FieldMask, Lambda, Plan, RowSequence, list_transform,
+    ColMask, Field, FieldId, FieldMask, Lambda, PartitionSequence, Plan, list_transform,
 };
 
 use crate::WindowSelection;
@@ -95,22 +95,22 @@ fn natural_splits_subdivide_131k_tpch_and_merge_soft_slivers() -> VortexResult<(
     .with_window_and_state(None, Arc::new(cap_100k()));
     let plan_128k = registry.lower(&one_128k, &cx)?;
     match plan_128k.as_ref() {
-        Plan::RowSequence(RowSequence::OnDemand(seq)) => {
+        Plan::Concat(PartitionSequence::OnDemand(seq)) => {
             assert_eq!(seq.partition_count(), 2);
             assert_eq!(
                 seq.row_index()
                     .ok_or_else(|| vortex_err!("expected exact physical positions"))?
-                    .child_row_range(0),
+                    .partition_row_range(0),
                 0..65_536
             );
             assert_eq!(
                 seq.row_index()
                     .ok_or_else(|| vortex_err!("expected exact physical positions"))?
-                    .child_row_range(1),
+                    .partition_row_range(1),
                 65_536..131_072
             );
         }
-        other => vortex_bail!("expected Plan::RowSequence, got {other:?}"),
+        other => vortex_bail!("expected Plan::Concat, got {other:?}"),
     }
 
     // 2. Default `VortexSharedState::new()` (`None`) preserves exact 7 layout chunks on
@@ -254,7 +254,7 @@ fn nested_list_splits_ignore_unreferenced_element_fields_and_chunked_list_uses_r
     )?;
     assert_eq!(narrowed_bounds.as_ref(), &[0, 131_072, 262_144]);
 
-    // Verify `ExpansionRequest` -> `StructLowerer` produces the same 2-window `Plan::RowSequence`.
+    // Verify `ExpansionRequest` -> `StructLowerer` produces the same 2-window `Plan::Concat`.
     let lambda = Lambda::new(
         ["x"],
         pack(
@@ -299,22 +299,22 @@ fn nested_list_splits_ignore_unreferenced_element_fields_and_chunked_list_uses_r
         Arc::new(VortexSharedState::new()),
     )?;
     match lowered.as_ref() {
-        Plan::RowSequence(RowSequence::OnDemand(seq)) => {
+        Plan::Concat(PartitionSequence::OnDemand(seq)) => {
             assert_eq!(seq.partition_count(), 2);
             assert_eq!(
                 seq.row_index()
                     .ok_or_else(|| vortex_err!("expected exact physical positions"))?
-                    .child_row_range(0),
+                    .partition_row_range(0),
                 0..131_072
             );
             assert_eq!(
                 seq.row_index()
                     .ok_or_else(|| vortex_err!("expected exact physical positions"))?
-                    .child_row_range(1),
+                    .partition_row_range(1),
                 131_072..262_144
             );
         }
-        other => vortex_bail!("expected 2-window Plan::RowSequence, got {other:?}"),
+        other => vortex_bail!("expected 2-window Plan::Concat, got {other:?}"),
     }
 
     // A fine-grained target can be smaller than the normal list split floor.
@@ -386,22 +386,22 @@ fn sub_2m_tables_preserve_natural_chunks_and_narrow_active_columns() -> VortexRe
         .with_target_morsel_rows(Some(DEFAULT_VORTEX_MORSEL_ROWS));
     let lowered_small = builder.build(&small, Arc::new(UnreachableSegmentSource), Arc::from([]))?;
     match lowered_small.as_ref() {
-        Plan::RowSequence(RowSequence::OnDemand(seq)) => {
+        Plan::Concat(PartitionSequence::OnDemand(seq)) => {
             assert_eq!(seq.partition_count(), 2);
             assert_eq!(
                 seq.row_index()
                     .ok_or_else(|| vortex_err!("expected exact physical positions"))?
-                    .child_row_range(0),
+                    .partition_row_range(0),
                 0..65_536
             );
             assert_eq!(
                 seq.row_index()
                     .ok_or_else(|| vortex_err!("expected exact physical positions"))?
-                    .child_row_range(1),
+                    .partition_row_range(1),
                 65_536..100_000
             );
         }
-        other => vortex_bail!("expected 2-chunk Plan::RowSequence for small table, got {other:?}"),
+        other => vortex_bail!("expected 2-chunk Plan::Concat for small table, got {other:?}"),
     }
 
     // 2. Column-selective `natural_chunk_windows_for_cols`: unprojected `c2` (e.g. `l_comment`
@@ -456,7 +456,7 @@ fn pruned_struct_reuses_splits_and_clips_only_boundary_chunks() -> VortexResult<
             .with_row_window(Some(start + 5..start + 2 * 8192 + 7))
             .with_target_morsel_rows(target);
         let plan = view.lower(&layout)?;
-        let Plan::RowSequence(RowSequence::OnDemand(seq)) = plan.as_ref() else {
+        let Plan::Concat(PartitionSequence::OnDemand(seq)) = plan.as_ref() else {
             vortex_bail!("expected a sequence, got {plan:?}");
         };
         let index =
@@ -480,15 +480,15 @@ fn pruned_struct_reuses_splits_and_clips_only_boundary_chunks() -> VortexResult<
             assert_eq!(
                 seq.row_index()
                     .ok_or_else(|| vortex_err!("expected exact physical positions"))?
-                    .child_row_range(idx),
+                    .partition_row_range(idx),
                 expected
             );
             assert_eq!(
-                seq.materialize(idx, None)?.estimated_physical_rows(),
+                seq.partition_plan(idx, None)?.estimated_physical_rows(),
                 expected.end - expected.start
             );
         }
-        assert!(seq.materialize(3, None).is_err());
+        assert!(seq.partition_plan(3, None).is_err());
         let single = view
             .with_row_window(Some(start..start + 8192))
             .lower(&layout)?;

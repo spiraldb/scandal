@@ -9,11 +9,11 @@ use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_error::{VortexResult, vortex_bail};
 
 use scandal::SegmentBudget;
-use scandal::format::LayoutDemand;
+use scandal::format::SubtreeDemand;
 use scandal::io::{IoLimits, IoScheduler};
 use scandal::kernel::LateMaterializationMode;
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
+use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
 use scandal::plan::{ListMapping, PartitionRowIndex, PartitionSource, Plan, RowIdLeaf};
 
 static ELEMENT_DTYPE: DType = DType::Primitive(PType::U64, Nullability::NonNullable);
@@ -37,7 +37,7 @@ impl PartitionSource for SparseElements {
         &ELEMENT_DTYPE
     }
 
-    fn materialize(&self, idx: usize, _: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
+    fn partition_plan(&self, idx: usize, _: Option<&SubtreeDemand>) -> VortexResult<Arc<Plan>> {
         match idx {
             1023 if self.prune_first => Ok(Arc::new(Plan::Empty {
                 dtype: self.dtype().clone(),
@@ -53,7 +53,7 @@ impl PartitionRowIndex for SparseElements {
         self.partition_count() as u64 * 4
     }
 
-    fn child_row_range(&self, idx: usize) -> Range<u64> {
+    fn partition_row_range(&self, idx: usize) -> Range<u64> {
         self.lookups.fetch_add(1, Ordering::Relaxed);
         let start = idx as u64 * 4;
         start..start + 4
@@ -90,10 +90,10 @@ fn read_boundary(
     let mut worker = scan.worker();
     let result = loop {
         match worker.step()? {
-            WorkerProgress::Batch(batch) => break batch,
-            WorkerProgress::Yield => {}
-            WorkerProgress::Blocked(_) => vortex_bail!("row ID elements unexpectedly blocked"),
-            WorkerProgress::Done => vortex_bail!("missing selected row"),
+            ScanWorkerProgress::Batch(batch) => break batch,
+            ScanWorkerProgress::Yield => {}
+            ScanWorkerProgress::Blocked(_) => vortex_bail!("row ID elements unexpectedly blocked"),
+            ScanWorkerProgress::Done => vortex_bail!("missing selected row"),
         }
     };
     let list = result.execute::<ListViewArray>(&mut ctx)?;

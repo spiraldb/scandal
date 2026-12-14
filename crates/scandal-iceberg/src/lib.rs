@@ -25,15 +25,13 @@ mod tests {
     use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
     use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
-    use scandal::format::{
-        IndexProbeCounters, LayoutHints, LayoutRequirements, ZonePruningCounters,
-    };
+    use scandal::format::{IndexProbeCounters, ScanHints, ScanRequirements, ZonePruningCounters};
     use scandal::io::{IoLimits, IoRequest, IoScheduler, ObjectIdentity};
     use scandal::operator::scan::ScanRequest;
-    use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
+    use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
     use scandal::plan::{
-        DeleteSource, FieldId, LazyLayout, LazyNode, LeafDecodeContext, LeafNode, NodeIo, Plan,
-        ReadBuffers, RowSet, bound,
+        DecodeCx, DeleteSource, FieldId, IoCx, LazyLayout, LazyNode, LeafNode, Plan, ReadBuffers,
+        RowSet, bound,
     };
 
     use super::{
@@ -69,7 +67,7 @@ mod tests {
         let sched = Arc::new(IoScheduler::new(IoLimits::default(), None));
         let scope = sched.scope();
         let mut session = scope.session();
-        let mut io = NodeIo::new(&scope, &mut session);
+        let mut io = IoCx::new(&scope, &mut session);
 
         // Sparse 0.1%: 1 delete in 1000 rows
         let sparse_calls = Arc::new(AtomicUsize::new(0));
@@ -94,7 +92,7 @@ mod tests {
         let sched = Arc::new(IoScheduler::new(IoLimits::default(), None));
         let scope = sched.scope();
         let mut session = scope.session();
-        let mut io = NodeIo::new(&scope, &mut session);
+        let mut io = IoCx::new(&scope, &mut session);
 
         let dtype = DType::Primitive(PType::I64, Nullability::NonNullable);
         let dummy_plan =
@@ -160,7 +158,7 @@ mod tests {
                 &self,
                 rows: &RowSet,
                 _bufs: &ReadBuffers,
-                _cx: &mut LeafDecodeContext<'_>,
+                _cx: &mut DecodeCx<'_>,
             ) -> VortexResult<ArrayRef> {
                 let mut out = Vec::with_capacity(usize::try_from(rows.len()).unwrap_or(0));
                 for r in rows.to_runs_vec() {
@@ -186,12 +184,12 @@ mod tests {
         let mut ctx = ExecutionCtx::new(vortex_session::VortexSession::empty());
         loop {
             match w.step()? {
-                WorkerProgress::Batch(arr) => {
+                ScanWorkerProgress::Batch(arr) => {
                     let prim = arr.execute::<PrimitiveArray>(&mut ctx)?;
                     got.extend_from_slice(prim.as_slice::<i64>());
                 }
-                WorkerProgress::Done => break,
-                WorkerProgress::Yield | WorkerProgress::Blocked(_) => {}
+                ScanWorkerProgress::Done => break,
+                ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => {}
             }
         }
         assert_eq!(got, vec![0, 2, 4]);
@@ -225,7 +223,7 @@ mod tests {
             fn expand<'a>(
                 &'a self,
                 request: &'a scandal::format::ExpansionRequest,
-                _io: &'a mut NodeIo<'_>,
+                _io: &'a mut IoCx<'_>,
             ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
                 assert_eq!(request.requirements().finest_zones, [FieldId(0)]);
                 assert_eq!(request.hints().expected_workers, 7);
@@ -256,20 +254,20 @@ mod tests {
         let sched = Arc::new(IoScheduler::new(IoLimits::default(), None));
         let scope = sched.scope();
         let mut session = scope.session();
-        let mut io = NodeIo::new(&scope, &mut session);
+        let mut io = IoCx::new(&scope, &mut session);
 
         let dtype = DType::Primitive(PType::I64, Nullability::NonNullable);
         let filter = bound::gt(bound::root(dtype.clone()), bound::lit(50_i64));
         let probes = Arc::new(IndexProbeCounters::default());
         let pruned = Arc::new(ZonePruningCounters::default());
         let request = ScanRequest::new(Some(filter), scandal::plan::Emit::project_all(&dtype))
-            .with_requirements(LayoutRequirements {
+            .with_requirements(ScanRequirements {
                 finest_zones: vec![FieldId(0)],
-                ..LayoutRequirements::default()
+                ..ScanRequirements::default()
             })
-            .with_hints(LayoutHints {
+            .with_hints(ScanHints {
                 expected_workers: 7,
-                ..LayoutHints::default()
+                ..ScanHints::default()
             })
             .for_expansion(scandal::compile::EvidenceEvaluator::default_session())
             .with_index_probes(Arc::clone(&probes))
@@ -302,7 +300,7 @@ mod tests {
                         Arc::clone(&pruned_del_calls),
                     ))),
                 },
-                // File 1: min=51..max=100, no deletes -> receives full live `LayoutDemand` filters!
+                // File 1: min=51..max=100, no deletes -> receives full live `SubtreeDemand` filters!
                 DataFileEntry {
                     row_count: 100,
                     min_key: Some(51),
@@ -482,7 +480,7 @@ mod tests {
                 &self,
                 _rows: &RowSet,
                 _bufs: &ReadBuffers,
-                _cx: &mut LeafDecodeContext<'_>,
+                _cx: &mut DecodeCx<'_>,
             ) -> VortexResult<ArrayRef> {
                 vortex_bail!("unused in metadata test")
             }
@@ -501,7 +499,7 @@ mod tests {
         let sched = Arc::new(IoScheduler::new(IoLimits::default(), None));
         let scope = sched.scope();
         let mut session = scope.session();
-        let mut io = NodeIo::new(&scope, &mut session);
+        let mut io = IoCx::new(&scope, &mut session);
         let dtype = DType::Primitive(PType::I64, Nullability::NonNullable);
         let base_leaf = Arc::new(Plan::Leaf(Arc::new(IdentLeaf {
             rows: 100,
@@ -523,8 +521,8 @@ mod tests {
         let request = ScanRequest::new(None, scandal::plan::Emit::project_all(&dtype))
             .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
         let exp_ok = rt.block_on(snap_identified.expand(&request, &mut io))?;
-        let Plan::RowSequence(scandal::plan::RowSequence::Stored(c_ok)) = exp_ok.as_ref() else {
-            vortex_bail!("expected Plan::RowSequence");
+        let Plan::Concat(scandal::plan::PartitionSequence::Stored(c_ok)) = exp_ok.as_ref() else {
+            vortex_bail!("expected Plan::Concat");
         };
         assert!(c_ok[0].cache_identity().is_some());
 
@@ -540,9 +538,10 @@ mod tests {
             }],
         );
         let exp_unident = rt.block_on(snap_unident.expand(&request, &mut io))?;
-        let Plan::RowSequence(scandal::plan::RowSequence::Stored(c_unident)) = exp_unident.as_ref()
+        let Plan::Concat(scandal::plan::PartitionSequence::Stored(c_unident)) =
+            exp_unident.as_ref()
         else {
-            vortex_bail!("expected Plan::RowSequence");
+            vortex_bail!("expected Plan::Concat");
         };
         assert!(
             c_unident[0].cache_identity().is_none(),

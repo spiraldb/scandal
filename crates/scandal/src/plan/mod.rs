@@ -40,9 +40,9 @@ use vortex_error::{VortexResult, vortex_err};
 pub use chunk_deletes::ChunkDeletes;
 pub(crate) use combinators::SchemaProjection;
 pub use combinators::{
-    CastLeaf, ConstantEvidenceSource, ConstantLeaf, FieldMapping, RemapFieldTable, RowIdLeaf,
+    CastLeaf, ConstantEvidenceSource, ConstantLeaf, FieldMapping, RemapFieldSource, RowIdLeaf,
 };
-pub use demand::{LayoutOutput, LayoutPredicate, LayoutRestrictions, PredicateId};
+pub use demand::{PredicateId, SubtreeOutput, SubtreePredicate, SubtreeRestrictions};
 pub use domain::{RowDomain, RowSpan};
 pub use is_sorted_desc::IsSortedDescending;
 pub use list::ListMapping;
@@ -51,27 +51,27 @@ pub(crate) use node_task::NodeTask;
 pub use partitions::PartitionList;
 pub use questions::EvidenceView;
 pub use runs::PlanRun;
-pub use sequence::{RowSequence, SelectedPartition};
+pub use sequence::{PartitionSequence, SelectedPartition};
 pub use traits::{
     Accumulator, AccumulatorRef, AggRequest, AggregateArgs, AggregateDTypes, AggregateEmptyOptions,
     AggregateFn, AggregateFnId, AggregateFnRef, AggregateFnSatisfaction, AggregateFnVTable,
     AggregateFnVTableExt, Arity, ArrayExprExt, Between, BetweenOptions, BooleanOperator,
-    BoundExpression, ChildName, ColMask, CompareOperator, ConjunctSatisfaction, DeleteSource,
-    DynAccumulator, DynamicExprUpdates, DynamicExpression, DynamicExpressionOptions,
+    BoundExpression, ChildName, ColMask, CompareOperator, ConjunctSatisfaction, DecodeCx,
+    DeleteSource, DynAccumulator, DynamicExprUpdates, DynamicExpression, DynamicExpressionOptions,
     DynamicExpressionSource, Emit, EvidenceCost, ExecutionArgs, Expression, Field, FieldGroup,
-    FieldId, FieldMask, FieldMaskOps, FieldName, FieldPath, FieldPathSet, FieldTable,
-    FileDiscovery, FloatOrder, IndexEvidence, IoRequest, KeySlice, Lambda, LazyLayout, LazyNode,
-    LeafDecodeContext, LeafNode, LowerBound, NestedNode, NodeIo, NumericOperator,
-    NumericalAggregateOpts, PartitionRowIndex, PartitionSource, PreloadedDeletes, PreparedIndex,
-    PruneDecision, ReadBuffers, ReadPreview, RootIndex, RowSet, ScalarCompareMode,
-    ScalarEmptyOptions, ScalarFnExecutionResult, ScalarFnExprExt, ScalarFnId, ScalarFnVTable,
-    ScalarFnVTableExt, SecondaryIndex, SeekGranularity, ShareId, SlotId, SortOrder,
-    StrictComparison, TotalOrderFloatExtremum, TotalOrderFloatOpts, TotalOrderFloatPartial,
-    UpperBound, ZoneBounds, ZoneSelection, ZoneSource, ZoneStatRequest, and, and_collect, between,
-    bound, case_when, cast, checked_add, col, compare, compare_with_mode, dynamic,
-    dynamic_expression, eq, get_item, gt, gt_eq, ilike, in_list, in_list_of, is_nan, is_not_null,
-    is_null, like, list_contains, list_transform, lit, lt, lt_eq, mask, not, not_eq, not_ilike,
-    not_like, numeric, or, or_collect, pack, root, select, select_exclude, var,
+    FieldId, FieldMask, FieldMaskOps, FieldName, FieldPath, FieldPathSet, FieldSource,
+    FileDiscovery, FloatOrder, IndexEvidence, IoCx, IoRequest, KeySlice, Lambda, LazyLayout,
+    LazyNode, LeafNode, LowerBound, NestedNode, NumericOperator, NumericalAggregateOpts,
+    PartitionRowIndex, PartitionSource, PreloadedDeletes, PreparedIndex, PruneDecision,
+    ReadBuffers, ReadPreview, RootIndex, RowSet, ScalarCompareMode, ScalarEmptyOptions,
+    ScalarFnExecutionResult, ScalarFnExprExt, ScalarFnId, ScalarFnVTable, ScalarFnVTableExt,
+    SecondaryIndex, SeekGranularity, ShareId, SlotId, SortOrder, StrictComparison,
+    TotalOrderFloatExtremum, TotalOrderFloatOpts, TotalOrderFloatPartial, UpperBound, ZoneBounds,
+    ZoneSelection, ZoneSource, ZoneStatRequest, and, and_collect, between, bound, case_when, cast,
+    checked_add, col, compare, compare_with_mode, dynamic, dynamic_expression, eq, get_item, gt,
+    gt_eq, ilike, in_list, in_list_of, is_nan, is_not_null, is_null, like, list_contains,
+    list_transform, lit, lt, lt_eq, mask, not, not_eq, not_ilike, not_like, numeric, or,
+    or_collect, pack, root, select, select_exclude, var,
 };
 pub use unnest::{UnnestNullHandling, UnnestSpec};
 pub use value_bound::{MetadataRequest, ValueBound};
@@ -183,10 +183,10 @@ impl Chunking {
 #[derive(Clone, Debug)]
 pub enum Plan {
     /// Horizontal partitions in physical order, stored or supplied on demand.
-    RowSequence(RowSequence),
+    Concat(PartitionSequence),
     Struct {
         row_count: u64,
-        fields: Arc<dyn FieldTable>,
+        fields: Arc<dyn FieldSource>,
     },
     /// A lowered file with resident plan-time answers. Only the data is executable.
     /// Construct through [`crate::format::ExpandedFile::with_file_zones`].
@@ -212,7 +212,7 @@ pub enum Plan {
         all_values_referenced: bool,
         share_id: ShareId,
     },
-    /// Query candidates in the child's physical coordinate system. The
+    /// Request candidates in the child's physical coordinate system. The
     /// restriction never proves a predicate or compacts the physical extent.
     Selected {
         data: Arc<Plan>,
@@ -291,11 +291,11 @@ impl Plan {
     pub(crate) fn preserves_physical_rows(&self) -> bool {
         match self {
             Self::Selected { .. } | Self::Deleted { .. } | Self::Lazy(_) => false,
-            Self::RowSequence(RowSequence::OnDemand(source)) => source.preserves_physical_rows(),
+            Self::Concat(PartitionSequence::OnDemand(source)) => source.preserves_physical_rows(),
             Self::WithFileMetadata { data, .. }
             | Self::Zoned { data, .. }
             | Self::Indexed { data, .. } => data.preserves_physical_rows(),
-            Self::RowSequence(RowSequence::Stored(children)) => children.preserves_physical_rows(),
+            Self::Concat(PartitionSequence::Stored(children)) => children.preserves_physical_rows(),
             Self::Struct { .. }
             | Self::Dict { .. }
             | Self::List { .. }
@@ -339,7 +339,7 @@ impl Plan {
     pub fn has_exact_physical_rows(&self) -> bool {
         match self {
             Self::Lazy(node) => node.has_exact_physical_rows(),
-            Self::RowSequence(seq) => seq.domain().exact_rows().is_some(),
+            Self::Concat(seq) => seq.domain().exact_rows().is_some(),
             Self::WithFileMetadata { data, .. }
             | Self::Zoned { data, .. }
             | Self::Indexed { data, .. }
@@ -372,7 +372,7 @@ impl Plan {
     pub fn estimated_physical_rows(&self) -> u64 {
         match self {
             Self::Struct { row_count, .. } | Self::List { row_count, .. } => *row_count,
-            Self::RowSequence(seq) => seq.estimated_physical_rows(),
+            Self::Concat(seq) => seq.estimated_physical_rows(),
             Self::WithFileMetadata { data, .. }
             | Self::Zoned { data, .. }
             | Self::Indexed { data, .. }
@@ -391,7 +391,7 @@ impl Plan {
     pub fn dtype(&self) -> &DType {
         match self {
             Self::Dict { dtype, .. } | Self::List { dtype, .. } => dtype,
-            Self::RowSequence(seq) => seq.dtype(),
+            Self::Concat(seq) => seq.dtype(),
             Self::Struct { fields, .. } => fields.dtype(),
             Self::WithFileMetadata { data, .. }
             | Self::Zoned { data, .. }
@@ -411,8 +411,8 @@ impl Plan {
     /// - `Zoned`, `Indexed` and `WithFileMetadata` delegate to `data.cache_identity()`.
     /// - `Deleted` fails closed unless **both** `data.cache_identity()` and `deletes.cache_digest()`
     ///   return `Some`, folding the delete digest into [`crate::cache::PlanCacheIdentity::with_delete_digest`].
-    /// - Query restrictions have no persisted cache identity.
-    /// - Multi-file `RowSequence`, `Dict`, `List`, and `Nested` return `None`.
+    /// - Request restrictions have no persisted cache identity.
+    /// - Multi-file `PartitionSequence`, `Dict`, `List`, and `Nested` return `None`.
     #[must_use]
     pub fn cache_identity(&self) -> Option<crate::cache::PlanCacheIdentity> {
         match self {
@@ -428,7 +428,7 @@ impl Plan {
                 Some(base.with_delete_digest(del_digest))
             }
             Self::Selected { .. }
-            | Self::RowSequence(_)
+            | Self::Concat(_)
             | Self::Dict { .. }
             | Self::List { .. }
             | Self::Nested(_)

@@ -18,8 +18,8 @@ use vortex_array::buffer::BufferHandle;
 use vortex_buffer::ByteBuffer;
 
 use crate::plan::{
-    ColMask, Field, FieldId, FieldMask, FieldMaskOps, FieldPath, FieldTable, LeafDecodeContext,
-    LeafNode, Plan, ReadBuffers, RowSet,
+    ColMask, DecodeCx, Field, FieldId, FieldMask, FieldMaskOps, FieldPath, FieldSource, LeafNode,
+    Plan, ReadBuffers, RowSet,
 };
 use crate::probe::random::{
     CompositeKey, KeySchema, RandomProbe, RandomProbeProgress, RandomProbeWave,
@@ -48,7 +48,7 @@ impl LeafNode for Packed {
         &self,
         rows: &RowSet,
         bufs: &ReadBuffers,
-        _: &mut LeafDecodeContext<'_>,
+        _: &mut DecodeCx<'_>,
     ) -> VortexResult<ArrayRef> {
         if let Some(target) = self.1 {
             assert!(bufs.get(&target).is_some());
@@ -69,11 +69,11 @@ struct Split {
     validity: Option<Arc<Plan>>,
 }
 
-impl FieldTable for Split {
+impl FieldSource for Split {
     fn dtype(&self) -> &DType {
         &self.dtype
     }
-    fn fields(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
+    fn field_plans(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
         Ok(FieldMaskOps::resolve_struct_indices(&self.dtype, masks)
             .into_iter()
             .map(|i| (i, self.children[i].clone()))

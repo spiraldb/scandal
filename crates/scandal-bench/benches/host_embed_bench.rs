@@ -38,18 +38,18 @@ use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use rustc_hash::{FxHashMap, FxHashSet};
 use scandal::budget::SegmentBudget;
 use scandal::compile::ZoneStats;
-use scandal::format::{FileFormat, LayoutHints, LayoutRequirements};
+use scandal::format::{FileFormat, ScanHints, ScanRequirements};
 use scandal::host::HostIoDriver;
 use scandal::io::{PhysicalRead, ReadBatchStep};
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
+use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
 use scandal::plan::{
     AggRequest, AggregateFnRef, BoundExpression, DynamicExpression, DynamicExpressionOptions,
     DynamicExpressionSource, FieldMaskOps, FieldPath, LazyNode, ScalarFnExprExt, ZoneBounds,
     ZoneSelection, ZoneSource, and, col, get_item, gt_eq, lit, lt_eq, root,
 };
 use scandal::{
-    ByteRead, CoalesceConfig, ColMask, FieldId, IoIntent, IoLimits, IoRequest, IoScheduler, NodeIo,
+    ByteRead, CoalesceConfig, ColMask, FieldId, IoIntent, IoLimits, IoRequest, IoScheduler, IoCx,
     ObjectId, ObjectIdentity, ObjectSpec, PhysicalReadResult, Plan, ReadHint, RowSet, SortOrder,
     ZoneKeySpan,
 };
@@ -85,9 +85,9 @@ async fn open_projected(
     format: &dyn FileFormat,
     obj_id: ObjectId,
     cols: &ColMask,
-    requirements: LayoutRequirements,
-    hints: LayoutHints,
-    io: &mut NodeIo<'_>,
+    requirements: ScanRequirements,
+    hints: ScanHints,
+    io: &mut IoCx<'_>,
 ) -> vortex::error::VortexResult<(Arc<Plan>, ScanRequest)> {
     let spec = io
         .scheduler()
@@ -108,11 +108,11 @@ async fn open_projected(
     Ok((plan, request))
 }
 
-/// [`LayoutHints`] asking for `rows`-row morsels.
-fn morsels_of(rows: u64) -> LayoutHints {
-    LayoutHints {
+/// [`ScanHints`] asking for `rows`-row morsels.
+fn morsels_of(rows: u64) -> ScanHints {
+    ScanHints {
         target_morsel_rows: Some(rows),
-        ..LayoutHints::default()
+        ..ScanHints::default()
     }
 }
 
@@ -443,13 +443,13 @@ async fn bench_host_shape_nvme(
             let mut sess = scope.session();
             let format = VortexFormat::new(session.clone());
             let mut fut = Box::pin(async {
-                let mut node_io = NodeIo::new(&scope, &mut sess);
+                let mut node_io = IoCx::new(&scope, &mut sess);
                 open_projected(
                     session,
                     &format,
                     obj_id,
                     &proj_mask,
-                    LayoutRequirements::default(),
+                    ScanRequirements::default(),
                     morsels_of(65_536),
                     &mut node_io,
                 )
@@ -461,13 +461,13 @@ async fn bench_host_shape_nvme(
             let mut sess = scope.session();
             let format = ParquetFormat::new(session.clone());
             let mut fut = Box::pin(async {
-                let mut node_io = NodeIo::new(&scope, &mut sess);
+                let mut node_io = IoCx::new(&scope, &mut sess);
                 open_projected(
                     session,
                     &format,
                     obj_id,
                     &proj_mask,
-                    LayoutRequirements::default(),
+                    ScanRequirements::default(),
                     morsels_of(65_536),
                     &mut node_io,
                 )
@@ -534,7 +534,7 @@ async fn bench_host_shape_nvme(
                             let mut count = 0usize;
                             loop {
                                 match w.step()? {
-                                    WorkerProgress::Batch(arr) => {
+                                    ScanWorkerProgress::Batch(arr) => {
                                         let arrow = arr.execute_arrow_with_options(
                                             None,
                                             &export_opts,
@@ -543,8 +543,8 @@ async fn bench_host_shape_nvme(
                                         let rb = RecordBatch::from(arrow.as_struct().clone());
                                         count += rb.num_rows();
                                     }
-                                    WorkerProgress::Yield => {}
-                                    WorkerProgress::Blocked(waiter) => {
+                                    ScanWorkerProgress::Yield => {}
+                                    ScanWorkerProgress::Blocked(waiter) => {
                                         if drv_w.drive_sync(scan_w.scheduler(), 64) > 0 {
                                             continue;
                                         }
@@ -554,7 +554,7 @@ async fn bench_host_shape_nvme(
                                             std::thread::park_timeout(Duration::from_millis(1));
                                         }
                                     }
-                                    WorkerProgress::Done => break,
+                                    ScanWorkerProgress::Done => break,
                                 }
                             }
                             Ok(count)
@@ -658,7 +658,7 @@ impl ZoneSource for VortexOrderkeyZoneSource {
         input: &BoundExpression,
         agg: &AggregateFnRef,
         stat_dtype: &DType,
-        _io: &mut NodeIo<'_>,
+        _io: &mut IoCx<'_>,
     ) -> BoxFuture<'_, vortex::error::VortexResult<Option<ArrayRef>>> {
         let bounds = self.zone_bounds();
         let col_dt = input.dtype().clone();
@@ -685,7 +685,7 @@ impl ZoneSource for VortexOrderkeyZoneSource {
         &self,
         req: &AggRequest,
         live_zones: &ZoneSelection,
-        _io: &mut NodeIo<'_>,
+        _io: &mut IoCx<'_>,
     ) -> BoxFuture<'_, vortex::error::VortexResult<Vec<Option<vortex::scalar::Scalar>>>> {
         if live_zones.selected_count() == 0 {
             return Box::pin(async { Ok(Vec::new()) });
@@ -1019,16 +1019,16 @@ async fn bench_dynamic_filter_case(
             let scope = scheduler.scope();
             let mut sess = scope.session();
             let format = ParquetFormat::new(session.clone());
-            let requirements = LayoutRequirements {
+            let requirements = ScanRequirements {
                 dynamic_zone_cols: if publish_dynamic {
                     vec![FieldId(0)]
                 } else {
                     Vec::new()
                 },
-                ..LayoutRequirements::default()
+                ..ScanRequirements::default()
             };
             let mut fut = Box::pin(async {
-                let mut node_io = NodeIo::new(&scope, &mut sess);
+                let mut node_io = IoCx::new(&scope, &mut sess);
                 open_projected(
                     session,
                     &format,
@@ -1214,7 +1214,7 @@ async fn open_vortex_zoned_plan_sans_io(
         .object_spec(obj_id)
         .ok_or("vortex file is not registered")?;
     let mut open_fut = Box::pin(async {
-        let mut node_io = NodeIo::new(&scope, &mut sess);
+        let mut node_io = IoCx::new(&scope, &mut sess);
         let node = VortexFileNode::open(&spec, session.clone(), &mut node_io).await?;
         let request = ScanRequest::project_columns(node.dtype(), None, ColMask::all())?
             .with_hints(morsels_of(if is_cloud { 65_536 } else { 8_192 }))
@@ -1230,7 +1230,7 @@ async fn open_vortex_zoned_plan_sans_io(
         FieldId(0),
         obj_id,
         session,
-        &mut NodeIo::new(&scope, &mut z_sess),
+        &mut IoCx::new(&scope, &mut z_sess),
     )?
     else {
         return Ok(raw_plan);
@@ -1261,7 +1261,7 @@ async fn open_vortex_zoned_plan_sans_io(
         | Plan::Indexed { data, .. } => data,
         _ => &raw_plan,
     };
-    if let Plan::RowSequence(scandal::plan::RowSequence::Stored(children)) = base.as_ref() {
+    if let Plan::Concat(scandal::plan::PartitionSequence::Stored(children)) = base.as_ref() {
         let mut zoned_children = Vec::with_capacity(children.len());
         let mut row_pos = 0u64;
         for child in children {
@@ -1443,13 +1443,13 @@ async fn bench_row_limit_case(
             let mut sess = scope.session();
             let format = VortexFormat::new(session.clone());
             let mut fut = Box::pin(async {
-                let mut node_io = NodeIo::new(&scope, &mut sess);
+                let mut node_io = IoCx::new(&scope, &mut sess);
                 open_projected(
                     session,
                     &format,
                     obj_id,
                     &proj_mask,
-                    LayoutRequirements::default(),
+                    ScanRequirements::default(),
                     morsels_of(8_192),
                     &mut node_io,
                 )
@@ -1461,13 +1461,13 @@ async fn bench_row_limit_case(
             let mut sess = scope.session();
             let format = ParquetFormat::new(session.clone());
             let mut fut = Box::pin(async {
-                let mut node_io = NodeIo::new(&scope, &mut sess);
+                let mut node_io = IoCx::new(&scope, &mut sess);
                 open_projected(
                     session,
                     &format,
                     obj_id,
                     &proj_mask,
-                    LayoutRequirements::default(),
+                    ScanRequirements::default(),
                     morsels_of(if row_limit.is_some() { 8_192 } else { 65_536 }),
                     &mut node_io,
                 )
@@ -1622,7 +1622,7 @@ fn collect_leaf_requests(
         Plan::Struct { row_count, fields } => {
             let rows = RowSet::from_range(0..*row_count);
             let masks = cols.to_field_masks(fields.dtype());
-            for (_, child) in fields.fields(&masks)? {
+            for (_, child) in fields.field_plans(&masks)? {
                 collect_inner_leaf(&child, &rows, out);
             }
         }
@@ -1633,7 +1633,7 @@ fn collect_leaf_requests(
         | Plan::Deleted { data, .. } => {
             collect_leaf_requests(data, cols, out)?;
         }
-        Plan::RowSequence(scandal::plan::RowSequence::Stored(children)) => {
+        Plan::Concat(scandal::plan::PartitionSequence::Stored(children)) => {
             for c in children {
                 collect_leaf_requests(c, cols, out)?;
             }

@@ -740,14 +740,14 @@ mod tests {
         SubtreeRanking, SubtreeSelection,
     };
     use crate::plan::{
-        ConstantLeaf, LazyLayout, LazyNode, MetadataRequest, NodeIo, Plan, RowSet, SeekGranularity,
+        ConstantLeaf, IoCx, LazyLayout, LazyNode, MetadataRequest, Plan, RowSet, SeekGranularity,
         root,
     };
     use vortex_array::scalar::Scalar;
 
     fn run(children: Vec<Arc<Plan>>, granularity: SeekGranularity) -> Arc<PartitionRun> {
         let plan = Plan::from_partitions(children[0].dtype().clone(), children);
-        let Plan::RowSequence(sequence) = plan.as_ref() else {
+        let Plan::Concat(sequence) = plan.as_ref() else {
             panic!("expected partitions")
         };
         Arc::new(PartitionRun::from_sequence(0, sequence, false, granularity))
@@ -779,7 +779,7 @@ mod tests {
         fn expand<'a>(
             &'a self,
             _request: &'a crate::format::ExpansionRequest,
-            _io: &'a mut NodeIo<'_>,
+            _io: &'a mut IoCx<'_>,
         ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
             Box::pin(async move {
                 Ok(
@@ -882,12 +882,12 @@ mod tests {
                 .into_plan()
         });
         let plan = Plan::from_partitions(children[0].dtype().clone(), Vec::from(children));
-        let Plan::RowSequence(sequence) = plan.as_ref() else {
+        let Plan::Concat(sequence) = plan.as_ref() else {
             panic!("expected partitions")
         };
         let forward = PartitionRun::from_sequence(11, sequence, false, SeekGranularity::Row);
         let reverse = PartitionRun::from_sequence(11, sequence, true, SeekGranularity::Row);
-        let crate::plan::RowSequence::Stored(children) = sequence else {
+        let crate::plan::PartitionSequence::Stored(children) = sequence else {
             panic!("expected stored partitions")
         };
         assert_eq!(Arc::strong_count(&children[2]), 1);
@@ -906,7 +906,7 @@ mod tests {
                 .into_plan()
         });
         let plan = Plan::from_partitions(children[0].dtype().clone(), Vec::from(children));
-        let Plan::RowSequence(sequence) = plan.as_ref() else {
+        let Plan::Concat(sequence) = plan.as_ref() else {
             panic!("expected sequence")
         };
         let (run, covered) = PartitionRun::from_sequence(100, sequence, true, SeekGranularity::Row)

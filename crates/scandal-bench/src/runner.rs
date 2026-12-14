@@ -10,7 +10,7 @@ use futures::future::{Either, select};
 use futures::stream::{FuturesUnordered, StreamExt};
 use object_store::path::Path as ObjPath;
 use object_store::{ObjectStore, ObjectStoreExt};
-use scandal::operator::scan::{Scan, WorkerProgress};
+use scandal::operator::scan::{Scan, ScanWorkerProgress};
 use vortex::buffer::ByteBuffer;
 use vortex::error::{VortexResult, vortex_err};
 use vortex_array::buffer::BufferHandle;
@@ -120,7 +120,7 @@ impl ScandalRunner {
         #[cfg(unix)]
         if let Some((ref file, file_len)) = local_file {
             // Drain any pre-seeded `IoIntent::Hint(ReadHint::Prefetch)` / `Demand` reads upfront so sub-ms NVMe
-            // scans hit `DemandEntryState::Held` immediately with 0 `WorkerProgress::Blocked` transitions!
+            // scans hit `DemandEntryState::Held` immediately with 0 `ScanWorkerProgress::Blocked` transitions!
             while Self::drive_local(scan.scheduler(), file, file_len, 32) {}
         }
 
@@ -170,8 +170,8 @@ impl ScandalRunner {
                             u64::try_from(step_t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
                         );
                         match step {
-                            WorkerProgress::Batch(_) | WorkerProgress::Yield => {}
-                            WorkerProgress::Blocked(waiter) => {
+                            ScanWorkerProgress::Batch(_) | ScanWorkerProgress::Yield => {}
+                            ScanWorkerProgress::Blocked(waiter) => {
                                 let block_t0 = Instant::now();
                                 #[cfg(unix)]
                                 if let Some((ref file, file_len)) = local_c
@@ -192,7 +192,7 @@ impl ScandalRunner {
                                         .unwrap_or(u64::MAX),
                                 );
                             }
-                            WorkerProgress::Done => break,
+                            ScanWorkerProgress::Done => break,
                         }
                     }
                     Ok((w.stats().rows_emitted, cpu_ns, wait_ns))

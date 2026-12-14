@@ -75,8 +75,8 @@ use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::kernel::{DuplicateKeyPolicy, SortOrder, ZoneKeySpan};
 use scandal::operator::merge::{Merge, MergeStats, PayloadCombineMode};
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
-use scandal::plan::{ColMask, FieldId, NodeIo, bound};
+use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
+use scandal::plan::{ColMask, FieldId, IoCx, bound};
 
 const ZONE_ROWS: usize = 512;
 
@@ -403,7 +403,7 @@ async fn read_with_scandal_vortex(
         .with_initial_read_size(1_024)
         .with_target_morsel_rows(Some(ZONE_ROWS as u64));
     let mut open_fut = Box::pin(async {
-        let mut node_io = NodeIo::new(&scope, &mut io_sess);
+        let mut node_io = IoCx::new(&scope, &mut io_sess);
         builder
             .open_pruned_sans_io(Some(file_len), program.conjuncts(), &mut node_io)
             .await
@@ -437,12 +437,12 @@ async fn read_with_scandal_vortex(
     let mut rows = Vec::new();
     loop {
         match w.step()? {
-            WorkerProgress::Batch(arr) => rows.extend(decode_compact_rows(&arr, &mut ctx)?),
-            WorkerProgress::Yield => {}
-            WorkerProgress::Blocked(_) => {
+            ScanWorkerProgress::Batch(arr) => rows.extend(decode_compact_rows(&arr, &mut ctx)?),
+            ScanWorkerProgress::Yield => {}
+            ScanWorkerProgress::Blocked(_) => {
                 driver.drive_sync(&scheduler, 64);
             }
-            WorkerProgress::Done => break,
+            ScanWorkerProgress::Done => break,
         }
     }
     let data_gets = driver.total_gets().saturating_sub(gets_after_open);
@@ -519,7 +519,7 @@ async fn run_four_sst_compaction_suite(session: &VortexSession) -> VortexResult<
                 .with_initial_read_size(512)
                 .with_target_morsel_rows(None);
             let mut open_fut = Box::pin(async {
-                let mut node_io = NodeIo::new(&scope, &mut io_sess);
+                let mut node_io = IoCx::new(&scope, &mut io_sess);
                 builder.open_run(&mut node_io).await
             });
             let vmr = loop {
@@ -816,7 +816,7 @@ async fn run_four_sst_compaction_suite(session: &VortexSession) -> VortexResult<
             .with_initial_read_size(512)
             .with_target_morsel_rows(None);
         let mut open_fut = Box::pin(async {
-            let mut node_io = NodeIo::new(&scope, &mut io_sess);
+            let mut node_io = IoCx::new(&scope, &mut io_sess);
             builder.open_run(&mut node_io).await
         });
         let vmr = loop {
@@ -918,7 +918,7 @@ async fn run_four_sst_compaction_suite(session: &VortexSession) -> VortexResult<
             .with_initial_read_size(512)
             .with_target_morsel_rows(None);
         let mut open_fut = Box::pin(async {
-            let mut node_io = NodeIo::new(&scope, &mut io_sess);
+            let mut node_io = IoCx::new(&scope, &mut io_sess);
             builder.open_run(&mut node_io).await
         });
         let vmr = loop {

@@ -7,7 +7,7 @@ use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_bail};
 
 use super::OrderedWindow;
-use crate::format::LayoutDemand;
+use crate::format::SubtreeDemand;
 use crate::plan::{ConstantLeaf, PartitionRowIndex, PartitionSource, Plan, RowSet};
 use crate::split::ResolvedDeleteSource;
 use crate::split::window::ResolvedKeepDeleteSource;
@@ -33,7 +33,7 @@ impl PartitionSource for Pages {
         Some(self)
     }
 
-    fn materialize(&self, index: usize, _: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
+    fn partition_plan(&self, index: usize, _: Option<&SubtreeDemand>) -> VortexResult<Arc<Plan>> {
         let call = self.opens.fetch_add(1, Ordering::Relaxed);
         if let Some((expected, plan)) = self.allowed.get(call)
             && *expected == index
@@ -49,7 +49,7 @@ impl PartitionRowIndex for Pages {
         4_000_000_000
     }
 
-    fn child_row_range(&self, index: usize) -> Range<u64> {
+    fn partition_row_range(&self, index: usize) -> Range<u64> {
         let start = index as u64 * 4;
         start..start + 4
     }
@@ -116,15 +116,15 @@ fn nested_masks_skip_deleted_pages_and_pin_original_leaf_ordinals() -> VortexRes
     assert_eq!(window.through, 3_600_000_003);
     assert_eq!(window.rows, RowSet::from_indices(vec![1, 2, 4]));
     for _ in 0..3 {
-        let Plan::RowSequence(seq) = window.plan.as_ref() else {
+        let Plan::Concat(seq) = window.plan.as_ref() else {
             vortex_bail!("expected two pinned partitions");
         };
         let parts = seq
             .selected(&window.rows)
             .collect::<VortexResult<Vec<_>>>()?;
         assert_eq!(parts.len(), 2);
-        assert!(Arc::ptr_eq(&parts[0].materialize(None)?, &left));
-        assert!(Arc::ptr_eq(&parts[1].materialize(None)?, &right));
+        assert!(Arc::ptr_eq(&parts[0].partition_plan(None)?, &left));
+        assert!(Arc::ptr_eq(&parts[1].partition_plan(None)?, &right));
         assert_eq!(parts[0].local_rows, RowSet::from_range(1..2));
         assert_eq!(parts[1].local_rows, RowSet::from_indices(vec![0, 2]));
     }

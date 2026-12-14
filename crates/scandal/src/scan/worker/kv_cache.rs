@@ -224,7 +224,7 @@ impl ScanWorker {
         subtree_context: &SubtreeContext,
     ) -> Option<ResultCacheCandidate> {
         let _ = self.registration.options.kv_cache.as_ref()?;
-        if subtree_context.query_restricted
+        if subtree_context.request_restricted
             || !self.cacheable_lazy_result(lazy, subtree_context)
             || self.registration.output.has_row_limit()
         {
@@ -270,7 +270,7 @@ impl ScanWorker {
                 .registration
                 .bindings
                 .crosses_segment(&execution.morsel.delivery_row_range())
-            || morsel.subtree_context.query_restricted
+            || morsel.subtree_context.request_restricted
             || execution.morsel.has_opaque_deletes
         {
             return None;

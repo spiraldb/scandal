@@ -182,9 +182,9 @@ pub struct ScanResourceSnapshot {
 
 /// A single execution, including its host bindings and outstanding work.
 ///
-/// The query is fixed before expansion, which can prune rows or entire files.
+/// The request is fixed before expansion, which can prune rows or entire files.
 /// To change the filter or output, bind a new request to the original layout
-/// with [`crate::format::Layout::prepare`].
+/// with [`crate::format::DirectorySnapshot::prepare`].
 pub struct Scan {
     traversal: ScanTraversal,
     shared_scan: Arc<SharedScan>,

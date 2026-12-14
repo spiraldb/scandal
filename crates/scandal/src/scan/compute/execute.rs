@@ -1274,7 +1274,7 @@ fn run_sync_filter_loop(
         let next_conjunct = &program.conjuncts[next_c];
         let f_masks = next_conjunct.filter_cols.to_field_masks(fields.dtype());
         let sf_opt = fields.dtype().as_struct_fields_opt();
-        let Ok(resolved_raw) = fields.fields(&f_masks) else {
+        let Ok(resolved_raw) = fields.field_plans(&f_masks) else {
             break;
         };
         let next_filter_fields: Vec<(FieldId, Arc<Plan>, Vec<FieldMask>)> = resolved_raw

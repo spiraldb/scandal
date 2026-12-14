@@ -68,7 +68,7 @@ impl Drop for WorkerStartPermit {
     }
 }
 
-/// Minimum default per-query segment memory budget (`128 MiB`).
+/// Minimum default per-request segment memory budget (`128 MiB`).
 const MIN_DEFAULT_SEGMENT_BUDGET_BYTES: usize = 128 * 1024 * 1024;
 
 /// Per-thread segment memory budget scaling (`32 MiB` per DuckDB worker thread).
@@ -83,7 +83,7 @@ pub(crate) fn is_remote_path(path: &str) -> bool {
     }
 }
 
-/// Default per-query [`SegmentBudget`] capacity scaled with DuckDB's configured `max_threads`.
+/// Default per-request [`SegmentBudget`] capacity scaled with DuckDB's configured `max_threads`.
 pub(crate) fn default_segment_budget(max_threads: usize) -> SegmentBudget {
     let bytes = MIN_DEFAULT_SEGMENT_BUDGET_BYTES
         .max(max_threads.saturating_mul(PER_THREAD_SEGMENT_BUDGET_BYTES));
@@ -100,7 +100,7 @@ pub(crate) fn default_io_limits(is_remote: bool) -> IoLimits {
 }
 
 /// One file's V3 scan, shared cooperatively across DuckDB worker threads scanning the file and
-/// reading through the query's [`DuckDbIo`] (`FileSystem` + DuckDB async tasks).
+/// reading through the request's [`DuckDbIo`] (`FileSystem` + DuckDB async tasks).
 pub(crate) struct ScandalFileScan {
     resume_lease: ScanLease,
     io: DuckDbIo,
@@ -211,7 +211,7 @@ impl ScandalFileScan {
     }
 }
 
-/// One multi-file table scan backed by a single `scandal` [`Scan`] over `Plan::RowSequence` of
+/// One multi-file table scan backed by a single `scandal` [`Scan`] over `Plan::Concat` of
 /// lazy per-file nodes, reading metadata and data through DuckDB's [`DuckDbIo`].
 pub(crate) struct ScandalTableScan {
     resume_lease: ScanLease,
@@ -307,7 +307,7 @@ mod tests {
     use std::sync::atomic::Ordering;
     use std::thread;
 
-    use scandal::format::LayoutHints;
+    use scandal::format::ScanHints;
     use scandal::io::ByteRead;
     use scandal::io::IoLimits;
     use scandal::io::IoScheduler;
@@ -422,9 +422,9 @@ mod tests {
         workers: usize,
     ) -> ScanRequest {
         ScanRequest::new_with_session(filter, Emit::Project(projection), &SESSION).with_hints(
-            LayoutHints {
+            ScanHints {
                 expected_workers: workers,
-                ..LayoutHints::default()
+                ..ScanHints::default()
             },
         )
     }
@@ -667,11 +667,11 @@ mod tests {
             .iter()
             .map(|path| io.register_object(ObjectSpec::nvme(path.as_ref(), None)))
             .collect();
-        let layout = table.layout(&paths).unwrap();
-        assert_eq!(layout.dtype(), &dtype);
-        assert!(!layout.root().has_exact_physical_rows());
+        let snapshot = table.snapshot(&paths).unwrap();
+        assert_eq!(snapshot.dtype(), &dtype);
+        assert!(!snapshot.root().has_exact_physical_rows());
         let table_scan = ScandalTableScan::new(
-            layout
+            snapshot
                 .prepare(request, ScanOrder::Unordered)
                 .unwrap()
                 .builder(Arc::clone(io.scheduler()))
@@ -716,15 +716,15 @@ mod tests {
         );
         assert!(
             saw_positive_mid_scan,
-            "progress must advance above 0% after lazy files expand into Plan::RowSequence"
+            "progress must advance above 0% after lazy files expand into Plan::Concat"
         );
         drop(worker);
         assert!((table_scan.progress() - 100.0).abs() < f64::EPSILON);
         // Only the next snapshot sees the file opened by this execution.
-        assert!(!layout.root().has_exact_physical_rows());
+        assert!(!snapshot.root().has_exact_physical_rows());
         assert!(
             table
-                .layout(&paths)
+                .snapshot(&paths)
                 .unwrap()
                 .root()
                 .has_exact_physical_rows()
@@ -847,7 +847,7 @@ mod tests {
             "peer threads stay gated at 1 until Plan::Lazy expands"
         );
 
-        // Step w0 once to expand `Plan::Lazy` into a multi-chunk `Plan::RowSequence`.
+        // Step w0 once to expand `Plan::Lazy` into a multi-chunk `Plan::Concat`.
         match lazy_v3.next_array(&mut w0, Waiting::Block) {
             Polled::Blocked(IoWait::Reads(mut tasks)) => {
                 for task in &mut tasks {

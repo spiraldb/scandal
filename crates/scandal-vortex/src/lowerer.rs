@@ -11,10 +11,10 @@ use vortex_error::{VortexResult, vortex_bail};
 use vortex_layout::layouts::chunked::Chunked;
 use vortex_layout::{LayoutId, LayoutRef};
 
-use scandal::format::LayoutDemand;
+use scandal::format::SubtreeDemand;
 use scandal::plan::{PartitionRowIndex, PartitionSource, Plan};
 
-use crate::field_table::{SharedFieldDemands, VortexFieldTable};
+use crate::field_source::{SharedFieldDemands, VortexFieldSource};
 use crate::registry::{VortexLayoutLowerer, VortexLowerCx};
 use crate::splits::{compute_natural_chunk_windows, compute_struct_morsel_windows};
 
@@ -22,16 +22,16 @@ use crate::splits::{compute_natural_chunk_windows, compute_struct_morsel_windows
 ///
 /// Shares the file split index with other windows, uses constant space per sequence,
 /// preserves full `N`-worker bisect-on-steal parallelism across `0..indices.len()`, and materializes
-/// each window's [`VortexFieldTable`] only when a worker actually claims it — with late runtime
-/// [`LayoutDemand`] pushdown.
+/// each window's [`VortexFieldSource`] only when a worker actually claims it — with late runtime
+/// [`SubtreeDemand`] pushdown.
 struct VortexStructSequence {
     layout: LayoutRef,
     physical: VortexLowerCx,
     exhaustive_morsel_split: bool,
-    restrictions: Option<scandal::plan::LayoutRestrictions>,
-    /// 1-entry cache so consecutive windows sharing the same late-narrowed runtime `LayoutDemand`
+    restrictions: Option<scandal::plan::SubtreeRestrictions>,
+    /// 1-entry cache so consecutive windows sharing the same late-narrowed runtime `SubtreeDemand`
     /// (e.g. after a file-level zone map satisfied a filter conjunct) share one memoized table.
-    last_runtime_demands: Mutex<Option<(Arc<LayoutDemand>, SharedFieldDemands)>>,
+    last_runtime_demands: Mutex<Option<(Arc<SubtreeDemand>, SharedFieldDemands)>>,
     windows: Arc<[Range<u64>]>,
     /// Indices into the shared split index and the file rows covered by this view.
     indices: Range<usize>,
@@ -70,10 +70,10 @@ impl PartitionSource for VortexStructSequence {
         self.layout.dtype()
     }
 
-    fn materialize(
+    fn partition_plan(
         &self,
         idx: usize,
-        runtime_demand: Option<&LayoutDemand>,
+        runtime_demand: Option<&SubtreeDemand>,
     ) -> VortexResult<Arc<Plan>> {
         let Some(win) = self.windows[self.indices.clone()].get(idx) else {
             vortex_bail!(
@@ -81,7 +81,7 @@ impl PartitionSource for VortexStructSequence {
                 self.partition_count()
             );
         };
-        if runtime_demand.is_some_and(LayoutDemand::is_empty) {
+        if runtime_demand.is_some_and(SubtreeDemand::is_empty) {
             return Ok(Arc::new(Plan::Empty {
                 dtype: self.layout.dtype().clone(),
             }));
@@ -118,7 +118,7 @@ impl PartitionSource for VortexStructSequence {
             .window(Some(win))
             .with_exhaustive_morsel_split(exhaustive)
             .with_demand(demand);
-        let table = VortexFieldTable::new(Arc::clone(&self.layout), cx)
+        let table = VortexFieldSource::new(Arc::clone(&self.layout), cx)
             .with_shared_field_demands(shared_demands);
         Ok(Arc::new(Plan::Struct {
             row_count: win_rows,
@@ -132,7 +132,7 @@ impl PartitionRowIndex for VortexStructSequence {
         self.rows.end - self.rows.start
     }
 
-    fn child_row_range(&self, idx: usize) -> Range<u64> {
+    fn partition_row_range(&self, idx: usize) -> Range<u64> {
         let win = &self.windows[self.indices.clone()][idx];
         win.start.saturating_sub(self.rows.start)..win.end.min(self.rows.end) - self.rows.start
     }
@@ -140,8 +140,8 @@ impl PartitionRowIndex for VortexStructSequence {
 
 /// `VortexLayoutLowerer` for Vortex `StructLayout` (`vortex.struct`).
 ///
-/// Lowers into `Plan::Struct` backed by a lazy $O(K)$ [`VortexFieldTable`], or partitions
-/// top-level multi-block `StructLayout`s into a zero-threshold on-demand `Plan::RowSequence` of
+/// Lowers into `Plan::Struct` backed by a lazy $O(K)$ [`VortexFieldSource`], or partitions
+/// top-level multi-block `StructLayout`s into a zero-threshold on-demand `Plan::Concat` of
 /// chunk/fanout-aligned `Plan::Struct` morsel windows so `Scan` scales across `1..N` worker threads
 /// with one shared split index.
 #[derive(Debug, Default)]
@@ -162,7 +162,7 @@ impl VortexLayoutLowerer for StructLowerer {
             let win_rows = clamped
                 .as_ref()
                 .map_or(full_rows, |w| w.end.saturating_sub(w.start));
-            let table = VortexFieldTable::new(Arc::clone(layout), cx.window(clamped));
+            let table = VortexFieldSource::new(Arc::clone(layout), cx.window(clamped));
             return Ok(Arc::new(Plan::Struct {
                 row_count: win_rows,
                 fields: Arc::new(table),
@@ -219,7 +219,7 @@ impl VortexLayoutLowerer for StructLowerer {
             let win = rows;
             let win_rows = win.end.saturating_sub(win.start);
             let row_window = (win.start != 0 || win.end != full_rows).then_some(win);
-            let table = VortexFieldTable::new(
+            let table = VortexFieldSource::new(
                 Arc::clone(layout),
                 cx.window(row_window)
                     .with_exhaustive_morsel_split(exhaustive_morsel_split),
@@ -235,7 +235,7 @@ impl VortexLayoutLowerer for StructLowerer {
                 layout: Arc::clone(layout),
                 physical: cx.clone().with_demand(None),
                 exhaustive_morsel_split,
-                restrictions: cx.demand().map(LayoutDemand::restrictions),
+                restrictions: cx.demand().map(SubtreeDemand::restrictions),
                 last_runtime_demands: Mutex::new(None),
                 windows,
                 indices,

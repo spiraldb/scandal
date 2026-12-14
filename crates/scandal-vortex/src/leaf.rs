@@ -31,8 +31,7 @@ use scandal::kernel::{
     AlpExponents, AlpF64Chunk, CompressedProbe, FsstChunk, FsstSymbolTable, SortedNullSpan,
 };
 use scandal::plan::{
-    IoRequest, KeySlice, LeafDecodeContext, LeafNode, Plan, ReadBuffers, RowSet, SeekGranularity,
-    SortOrder,
+    DecodeCx, IoRequest, KeySlice, LeafNode, Plan, ReadBuffers, RowSet, SeekGranularity, SortOrder,
 };
 
 use super::registry::{DecodedSegmentCache, VortexLayoutLowerer, VortexLowerCx};
@@ -314,7 +313,7 @@ impl LeafNode for VortexFlatLeaf {
         &self,
         rows: &RowSet,
         bufs: &ReadBuffers,
-        _cx: &mut LeafDecodeContext<'_>,
+        _cx: &mut DecodeCx<'_>,
     ) -> VortexResult<ArrayRef> {
         // A page of a large flat segment needs a page-sized selection.
         // Slice the dictionary codes or raw array in segment coordinates,

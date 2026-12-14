@@ -9,7 +9,7 @@ Architectural notes for a deep-dive on why scan execution should be factored out
 Query engines ($M$: DuckDB, DataFusion, ClickHouse, Spark/Trino, Postgres, CUDA) and table/file formats ($N$: Vortex, Parquet, ORC, Iceberg, custom proprietary formats) face an $M \times N$ integration tax. Re-implementing S3 range coalescing, late materialization, dynamic conjunct ordering, zone/Bloom pruning, dictionary pushdown, `OrderBuffer` + `LIMIT`, memory budgets, and work-stealing $M \times N$ times guarantees that most combinations miss critical optimizations.
 
 `vortex-scandal` collapses $M \times N \to M + N$:
-- **7 format roles** cover leaf decode, lazy expansion, partition discovery, evidence, field lookup, nested data and deletes. `scandal::plan::Plan` uses `LeafNode`, `LazyNode`, `PartitionSource`, `ZoneSource`, `SecondaryIndex`, `FieldTable`, `NestedNode` and `DeleteSource`. `Plan::Zoned` provides physical zone evidence and `Plan::Indexed` adds a secondary index.
+- **7 format roles** cover leaf decode, lazy expansion, partition discovery, evidence, field lookup, nested data and deletes. `scandal::plan::Plan` uses `LeafNode`, `LazyNode`, `PartitionSource`, `ZoneSource`, `SecondaryIndex`, `FieldSource`, `NestedNode` and `DeleteSource`. `Plan::Zoned` provides physical zone evidence and `Plan::Indexed` adds a secondary index.
 - **3 access patterns** share ~85% of the core. Hosts wrap `scandal::operator::scan::Scan`, `scandal::operator::probe::{SortedProbe, RandomProbe}` or `scandal::operator::merge::Merge`. `scandal::split::Splitter` prepares independent plans for distributed workers.
 
 ---
@@ -18,7 +18,7 @@ Query engines ($M$: DuckDB, DataFusion, ClickHouse, Spark/Trino, Postgres, CUDA)
 
 A scan engine must **never** own threads, Tokio runtimes, syscalls, or `Instant::now()`.
 
-A host passes a `ScanRequest` to `Scan::open` or reuses the `PreparedScan` from `Layout::prepare`. Each `PreparedScan::start` creates a separate execution. The host calls `Scan::worker` and uses `ScanWorker::step` or `drive` inline. For compute offload it pairs `poll` with `complete`.
+A host passes a `ScanRequest` to `Scan::open` or reuses the `PreparedScan` from `DirectorySnapshot::prepare`. Each `PreparedScan::start` creates a separate execution. The host calls `Scan::worker` and uses `ScanWorker::step` or `drive` inline. For compute offload it pairs `poll` with `complete`.
 
 Hosts step probes and merges directly. Both probes accept `push_input`, report `NeedInput`, and drain through `Done` after `finish_input`. A merge writer validates the source and schema before copying a `PassthroughZone`.
 
@@ -52,7 +52,7 @@ This lets every host engine embed `scandal` natively:
 - **`scandal-vortex`** beats `vortex-v1`, `vortex-v2` (`scan_file()`), and `parquet-rs` across NVMe and `s3_50ms`, reaching **`1.76B rows/s` (`5.70 ms`, `~105 GB/s` DRAM write bandwidth)** on 10M-row `clickbench_10m` with **`0.0%` frontier wait** and **`0.2%–2.6%` NVMe I/O wait** (`1–8T`), plus **`54.35 ms` 1-GET** S3 on `wide_1k`.
 - **`scandal-parquet`** sweeps `parquet-rs` **12/12** across NVMe and `s3_50ms`, achieving **`35.3×` fewer S3 GETs (`106 -> 3`)** and **`8.22×` faster NVMe** on `clickbench_like`, **`10.29×` 1T->16T scaling (`10.62 ms` = `941.6M rows/s`, `12.10×` faster than `parquet-rs`)** on 10M-row `cb10m_proj`, and **`10.19×` 1T->16T scaling (`16.65 ms`, `14.89×` faster than `parquet-rs`)** on 10M-row `cb10m_like` at `98.4%` CPU / `0.0%` frontier wait.
 
-- **Single-Query Mixed-Format Proof (`S7`)**: Verified in `crates/scandal-bench/tests/mixed_format_s7.rs` — ONE `scandal::operator::scan::Scan` over a `Plan::RowSequence` uniting a real Vortex file + a real Parquet file + an Iceberg `Plan::Deleted` (`PosDeleteSource`) child. The test checks the combined rows and struct validity.
+- **Single-Query Mixed-Format Proof (`S7`)**: Verified in `crates/scandal-bench/tests/mixed_format_s7.rs` — ONE `scandal::operator::scan::Scan` over a `Plan::Concat` uniting a real Vortex file + a real Parquet file + an Iceberg `Plan::Deleted` (`PosDeleteSource`) child. The test checks the combined rows and struct validity.
 - **Rung-2 Fault Blast Radius (`S8`)**: Over real loopback TCP/HTTP/1.1 `Range:` with `reset_peer_every_n=7`, `ReadHint::Announce` + `CoalesceConfig::object_store()` + 1-RTT `Suffix` open cut exposed network round-trips, yielding **`10.7×–16×` fewer total retries** (`53×` fewer on `clickbench_like`) and **`3.69×–5.17×` faster** wall time than `parquet-rs` / `vortex-v1`.
 - **`SortedProbe` Sorted-File E2E**: Verified in `crates/scandal-vortex/src/tests/sorted_probe_e2e.rs` — probes `vortex.alp` (`-0.0` patches), `vortex.fsst` (sparse scalar pivot + an upper bound), `vortex.runend` descending, `vortex.dict`, and `FoR`/`BitPacked` directly, skipping up to **`81.3%` of zones**, **`4.25×` GETs**, and **`5.85×` bytes** vs a full scan, with 2-run overlapping `KeyOrdered` support.
 - **`Merge` (LSM compaction / MoR) E2E**: Verified in `crates/scandal-vortex/src/tests/merge_e2e.rs` — `6/10` 0-decode `PassthroughZone`s, **`2.75×` fewer GETs (`12` vs `33`)** and **`6.56×` fewer bytes (`111.6 KB` vs `731.9 KB`)** under `LastWriteWins` late payload skipping, plus `KeepAll` and `Combine(SumNumeric / LatestNonNull)`.
@@ -77,7 +77,7 @@ This lets every host engine embed `scandal` natively:
   - **Zero-Tax Adapter Proof**: `SyncPullScanner` **`+0.4%` (`+8 ps/row` at `522M rows/s`)**, `RecordBatchStream` **`+0.7%–+4.6%`** vs raw `Scan`.
   - **6M-Row Mid-Scan Hash Join Filter Pushdown**: **`16.5×` NVMe / `70×` fewer bytes** (`98.9%` Vortex zones pruned mid-flight), **`4.98×` NVMe / `1.78×` S3 (`6.45×` fewer bytes)** on Parquet.
   - **`LIMIT 100` Early-Cancel**: **`35.6×` NVMe / `222×` fewer bytes** (`0 B` leaked permits).
-  - **1-RTT synthetic stripe reads (`2.0×` fewer S3 GETs) + 4-source `Plan::RowSequence` over Vortex, Parquet, Iceberg+DV and a synthetic stripe through ONE `RecordBatchStream`**: **`2.97 ms` (`335.9M rows/s`) NVMe** and **`8` total S3 GETs (`2` GETs/format)**.
+  - **1-RTT synthetic stripe reads (`2.0×` fewer S3 GETs) + 4-source `Plan::Concat` over Vortex, Parquet, Iceberg+DV and a synthetic stripe through ONE `RecordBatchStream`**: **`2.97 ms` (`335.9M rows/s`) NVMe** and **`8` total S3 GETs (`2` GETs/format)**.
 
 ---
 
@@ -148,4 +148,4 @@ Head-to-head DataFusion 56 SQL benchmark (`crates/scandal-datafusion` + `crates/
 - **`SF=10` (`60M` rows, `86.6M` total) Tight-Budget & OS Peak RSS (`sf10_memory_bench.rs`)**: Direct `Q6-filter` Parquet **`1.10B rows/s`** (`15.0 GiB/s`, `135 MiB` RSS) and `Q1-full` Vortex `73.29 ms` (`10.7 GiB/s`) at exact `64.00 / 127.99 MiB` `SegmentBudget` (`0` deadlocks, `0 B` leaked); DataFusion `SF=10` (`60/60` parity) `scandal-vx(64M)` `#1` on `Q1` (`189.15 ms` @ `FairSpillPool` with **`+0.1 MiB` RSS delta** vs `+485.7 MiB` on `vortex-datafusion`), `Q3` (`30.36 ms`, `3,764` dyn zones), `Q5` (`52.7 ms`, `1.79×`/`5.10×`, `6,202` dyn zones), `Q18` (`922.3 ms`).
 - **Zero-Recompression `VortexPassthroughWriter` (`lsm_compaction_bench.rs`)**: `6/6` sweep on 4-way Vortex LSM compaction (`524K` rows, `FoR+BitPacked`/`ALP`/`FSST`), up to **`3.21×`** (`484.2 MiB/s`) on `KeepAll` and **`4.08×`** (`17.35 ms` vs `70.72 ms`, `746.3 MiB/s`) on `LastWriteWins` at `80%` disjoint (`10.39 MiB` spliced verbatim, `< 0.1%` size delta, L1→L2 multi-level zero-decode compaction verified, 100% bit-exact parity via upstream `vortex-file`).
 - **Standalone `crates/scandal-duckdb`**: Multi-threaded DuckDB `v1.5.2` `VTab` (`scandal_parquet`, `scandal_vortex`, projection + `filter := '...'` pushdown; since then DuckDB `v2.0`, a third `scandal_duckdb` function, `row_limit :=`, and one process-wide `ScanRuntime` and block cache); real 7-col TPC-H `Q1` (`scandal-vx` **`19.34 ms`** beats `duckdb-pq` `20.69 ms`) and `Wide 2-col proj` (`scandal-vx` **`2.88 ms`** beats `duckdb-pq` `3.14 ms`).
-- **Zero-Variant Core Combinators (`scandal::plan::combinators`)**: `ConstantLeaf` + `ConstantEvidenceSource` (`0`-I/O Hive pruning & filter elision from proven predicates), `RowIdLeaf`, `CastLeaf`, `RemapFieldTable` (`O(K)` batched).
+- **Zero-Variant Core Combinators (`scandal::plan::combinators`)**: `ConstantLeaf` + `ConstantEvidenceSource` (`0`-I/O Hive pruning & filter elision from proven predicates), `RowIdLeaf`, `CastLeaf`, `RemapFieldSource` (`O(K)` batched).

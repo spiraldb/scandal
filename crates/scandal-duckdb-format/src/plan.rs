@@ -1,5 +1,5 @@
 //! Sans-IO DuckDB `.duckdb` format lowering into `scandal::Plan` (`DuckDbDatabase`, `DuckDbPlanBuilder`,
-//! `DuckDbFieldTable`, `DuckDbColumnLeaf`, and `DuckDbDeleteSource`).
+//! `DuckDbFieldSource`, `DuckDbColumnLeaf`, and `DuckDbDeleteSource`).
 
 use std::sync::Arc;
 
@@ -13,8 +13,8 @@ use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
 use scandal::io::{ByteRead, FetchPriority, IoIntent, IoRequest, ObjectId, ReadTarget};
 use scandal::plan::{
-    DeleteSource, FieldMask, FieldMaskOps, FieldTable, KeySlice, LeafDecodeContext, LeafNode,
-    NodeIo, Plan, ReadBuffers, RowSet, SeekGranularity, SortOrder,
+    DecodeCx, DeleteSource, FieldMask, FieldMaskOps, FieldSource, IoCx, KeySlice, LeafNode, Plan,
+    ReadBuffers, RowSet, SeekGranularity, SortOrder,
 };
 
 use crate::catalog::{
@@ -49,7 +49,7 @@ impl DeleteSource for DuckDbDeleteSource {
     fn fetch_deleted(
         &self,
         surviving: &RowSet,
-        _io: &mut NodeIo<'_>,
+        _io: &mut IoCx<'_>,
     ) -> BoxFuture<'_, VortexResult<RowSet>> {
         let out = self.deleted_rows.intersect(surviving);
         Box::pin(async move { Ok(out) })
@@ -243,7 +243,7 @@ impl LeafNode for DuckDbColumnLeaf {
         &self,
         rows: &RowSet,
         bufs: &ReadBuffers,
-        _cx: &mut LeafDecodeContext<'_>,
+        _cx: &mut DecodeCx<'_>,
     ) -> VortexResult<ArrayRef> {
         let block_map = self.build_block_payload_map(rows, bufs)?;
         DuckDbColumnDecoder::decode_column(&self.col, &self.segments, &block_map, rows)
@@ -267,8 +267,8 @@ fn segment_overlaps(seg: &DuckDbSegmentDesc, rows: &RowSet) -> bool {
         .is_empty()
 }
 
-/// $O(K)$ lazy `FieldTable` for a single DuckDB `RowGroup`.
-pub struct DuckDbFieldTable {
+/// $O(K)$ lazy `FieldSource` for a single DuckDB `RowGroup`.
+pub struct DuckDbFieldSource {
     object_id: ObjectId,
     table: Arc<DuckDbTableMeta>,
     meta_store: Arc<MetadataBlockStore>,
@@ -277,9 +277,9 @@ pub struct DuckDbFieldTable {
     leaf_cache: RwLock<FxHashMap<usize, Arc<Plan>>>,
 }
 
-impl std::fmt::Debug for DuckDbFieldTable {
+impl std::fmt::Debug for DuckDbFieldSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("DuckDbFieldTable")
+        f.debug_struct("DuckDbFieldSource")
             .field("table", &self.table.table_name)
             .field("row_group_idx", &self.row_group_idx)
             .field("rg_rows", &self.rg_rows)
@@ -287,8 +287,8 @@ impl std::fmt::Debug for DuckDbFieldTable {
     }
 }
 
-impl DuckDbFieldTable {
-    /// Creates a new `DuckDbFieldTable` for `row_group_idx`.
+impl DuckDbFieldSource {
+    /// Creates a new `DuckDbFieldSource` for `row_group_idx`.
     #[must_use]
     pub fn new(
         object_id: ObjectId,
@@ -340,12 +340,12 @@ impl DuckDbFieldTable {
     }
 }
 
-impl FieldTable for DuckDbFieldTable {
+impl FieldSource for DuckDbFieldSource {
     fn dtype(&self) -> &DType {
         &self.table.struct_dtype
     }
 
-    fn fields(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
+    fn field_plans(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
         let indices = FieldMaskOps::resolve_struct_indices(&self.table.struct_dtype, masks);
         let mut out = Vec::with_capacity(indices.len());
         for idx in indices {
@@ -367,7 +367,7 @@ pub struct DuckDbDatabase {
 
 impl DuckDbDatabase {
     /// Open with eager column discovery and the default read policy.
-    pub async fn open(object_id: ObjectId, io: &mut NodeIo<'_>) -> VortexResult<Self> {
+    pub async fn open(object_id: ObjectId, io: &mut IoCx<'_>) -> VortexResult<Self> {
         Self::open_with_options(object_id, DuckDbOpenOptions::new(), io).await
     }
 
@@ -450,7 +450,7 @@ impl DuckDbDatabase {
     }
 }
 
-/// Builder lowering a [`DuckDbTableMeta`] into `Plan::RowSequence` -> (`Plan::Lazy` | `Plan::Deleted` -> `Plan::Zoned` -> `Plan::Struct`).
+/// Builder lowering a [`DuckDbTableMeta`] into `Plan::Concat` -> (`Plan::Lazy` | `Plan::Deleted` -> `Plan::Zoned` -> `Plan::Struct`).
 #[derive(Clone, Debug)]
 pub struct DuckDbPlanBuilder {
     object_id: ObjectId,
@@ -571,11 +571,11 @@ pub(crate) fn build_single_row_group_plan(
     let rg = &table.row_groups[rg_idx];
     let rg_rows = rg.tuple_count;
 
-    let field_table =
-        DuckDbFieldTable::new(object_id, Arc::clone(table), Arc::clone(meta_store), rg_idx);
+    let field_source =
+        DuckDbFieldSource::new(object_id, Arc::clone(table), Arc::clone(meta_store), rg_idx);
     let struct_plan = Arc::new(Plan::Struct {
         row_count: rg_rows,
-        fields: Arc::new(field_table),
+        fields: Arc::new(field_source),
     });
 
     let evidence = DuckDbRowGroupEvidence::new(Arc::clone(table), Arc::clone(meta_store), rg_idx)

@@ -16,11 +16,11 @@ use vortex_expr::bound::lit;
 
 use crate::compile::ScanProgram;
 use crate::format::ExpansionRequest;
-use crate::format::LayoutDemand;
+use crate::format::SubtreeDemand;
 use crate::kernel::RowSet;
 use crate::operator::scan::ScanRequest;
 use crate::plan::{
-    DeleteSource, LazyLayout, LazyNode, NodeIo, PartitionRowIndex, PartitionSource, Plan,
+    DeleteSource, IoCx, LazyLayout, LazyNode, PartitionRowIndex, PartitionSource, Plan,
     PreloadedDeletes, PruneDecision, RowIdLeaf,
 };
 
@@ -41,7 +41,7 @@ impl PartitionSource for Groups {
     fn dtype(&self) -> &DType {
         &DTYPE
     }
-    fn materialize(&self, idx: usize, _: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
+    fn partition_plan(&self, idx: usize, _: Option<&SubtreeDemand>) -> VortexResult<Arc<Plan>> {
         Ok(Arc::new(if idx == 0 {
             Plan::Empty {
                 dtype: DTYPE.clone(),
@@ -57,7 +57,7 @@ impl PartitionRowIndex for Groups {
         5
     }
 
-    fn child_row_range(&self, idx: usize) -> Range<u64> {
+    fn partition_row_range(&self, idx: usize) -> Range<u64> {
         if idx == 0 { 0..3 } else { 3..5 }
     }
 }
@@ -85,7 +85,7 @@ impl LazyNode for File {
     fn dtype(&self) -> &DType {
         &DTYPE
     }
-    fn prune(&self, demand: &LayoutDemand) -> PruneDecision {
+    fn prune(&self, demand: &SubtreeDemand) -> PruneDecision {
         if matches!(self, Self::Predicate)
             && demand
                 .row_predicates()
@@ -100,7 +100,7 @@ impl LazyNode for File {
     fn expand<'a>(
         &'a self,
         request: &'a ExpansionRequest,
-        _: &'a mut NodeIo<'_>,
+        _: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         Box::pin(async move {
             match self {
@@ -117,8 +117,10 @@ impl LazyNode for File {
                 {
                     Ok(Plan::from_partition_source(Arc::new(Groups)))
                 }
-                Self::Estimated | Self::QueryAware | Self::Compacted => Groups.materialize(1, None),
-                Self::Pruned => Groups.materialize(0, None),
+                Self::Estimated | Self::QueryAware | Self::Compacted => {
+                    Groups.partition_plan(1, None)
+                }
+                Self::Pruned => Groups.partition_plan(0, None),
             }
         })
     }
@@ -152,7 +154,7 @@ impl DeleteSource for Deferred {
     fn fetch_deleted<'a>(
         &'a self,
         surviving: &'a RowSet,
-        _: &'a mut NodeIo<'_>,
+        _: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<RowSet>> {
         Box::pin(async move { Ok(surviving.intersect(&RowSet::from_range(4..5))) })
     }
@@ -187,7 +189,7 @@ impl PartitionSource for SparseGroups {
         &DTYPE
     }
 
-    fn materialize(&self, idx: usize, _: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
+    fn partition_plan(&self, idx: usize, _: Option<&SubtreeDemand>) -> VortexResult<Arc<Plan>> {
         self.0.fetch_add(1, Ordering::Relaxed);
         if idx != 1023 {
             vortex_bail!("unavailable partition {idx}");
@@ -201,7 +203,7 @@ impl PartitionRowIndex for SparseGroups {
         2048
     }
 
-    fn child_row_range(&self, idx: usize) -> Range<u64> {
+    fn partition_row_range(&self, idx: usize) -> Range<u64> {
         let start = idx as u64 * 2;
         start..start + 2
     }
@@ -344,7 +346,7 @@ impl NestedNode for Groups {
         &'a self,
         rows: &'a RowSet,
         _: &'a [FieldMask],
-        _: &'a mut NodeIo<'_>,
+        _: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<ArrayRef>> {
         Box::pin(async move {
             assert_eq!(rows, &RowSet::from_ranges([1..2, 3..4]));
@@ -358,7 +360,7 @@ async fn deferred_windows_keep_parent_positions_and_local_deletes() -> VortexRes
     let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
     let scope = scheduler.scope();
     let mut session = scope.session();
-    let mut io = NodeIo::new(&scope, &mut session);
+    let mut io = IoCx::new(&scope, &mut session);
     let nested = Arc::new(Plan::Nested(Arc::new(Groups)));
     let window = WindowedPlan::slice(&nested, 1..4)?;
     let Plan::Nested(node) = window.as_ref() else {
