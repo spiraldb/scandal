@@ -122,7 +122,7 @@ impl FilterReadRace {
         };
         if retired {
             if let Some(shared_scan) = self.owner.upgrade()
-                && let Some(evidence_observer) = &shared_scan.evidence_observer
+                && let Some(evidence_observer) = &shared_scan.bindings.evidence_observer
             {
                 evidence_observer.emit(EvidenceEvent::InputReady {
                     id,
@@ -155,7 +155,7 @@ impl FilterReadRace {
         let FilterReadCandidate { id, read, complete } = candidate;
         if arm {
             idle.recheck = true;
-            if let Some(evidence_observer) = &shared_scan.evidence_observer {
+            if let Some(evidence_observer) = &shared_scan.bindings.evidence_observer {
                 evidence_observer.emit(EvidenceEvent::Armed {
                     id,
                     target: read.target,
@@ -210,7 +210,7 @@ impl FilterReadRace {
             return;
         }
         idle.issued = read.target.read.len();
-        if let Some(evidence_observer) = &shared_scan.evidence_observer {
+        if let Some(evidence_observer) = &shared_scan.bindings.evidence_observer {
             evidence_observer.emit(EvidenceEvent::Prefetched {
                 id,
                 target: read.target,

@@ -27,7 +27,13 @@ impl ScanWorker {
                 whole = RowSet::from_range(0..total_rows);
                 &whole
             };
-            let decision = progress.finish(bounds, rows, &mut subtree.satisfaction_by_slot);
+            let decision = self.commit_evidence(
+                None,
+                progress,
+                bounds,
+                rows,
+                &mut subtree.satisfaction_by_slot,
+            );
             self.record_evidence(
                 &decision,
                 self.planner.request.program().is_scalar_aggregate(),

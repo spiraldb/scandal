@@ -11,6 +11,8 @@ pub mod chunk;
 pub mod format;
 pub mod metadata;
 mod page_index;
+#[cfg(feature = "page-trace")]
+pub mod page_trace;
 pub mod pages;
 pub mod shredded_pack;
 pub mod stats;

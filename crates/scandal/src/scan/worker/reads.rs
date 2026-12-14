@@ -91,6 +91,23 @@ impl ScanWorker {
         // Resolve this before freezing the fetch batch. New siblings remain hints.
         let prefetch = reads.optional().len();
         self.collect_sibling_reads(&execution, &resume_point, &carried_bufs, &mut reads);
+        if let Some(observer) = &self.registration.bindings.evidence_observer
+            && let MorselResumePoint::Filter { order, step, .. }
+            | MorselResumePoint::DictValues { order, step, .. }
+            | MorselResumePoint::DictCodes { order, step, .. } = &resume_point
+            && let Some((first, rest)) = reads.required().split_first()
+        {
+            let event = |id, target| crate::scan::EvidenceEvent::FilterRead {
+                id,
+                conjunct: order[*step],
+                physical_start: execution.morsel.physical_row_range().start,
+                target,
+            };
+            let id = observer.start(|id| event(id, first.target));
+            for request in rest {
+                observer.emit(event(id, request.target));
+            }
+        }
         let required_bytes = ReadDependencies::bytes(reads.required());
         execution.record_storage_bytes_read(required_bytes);
         if let Some(first) = reads.required().first()

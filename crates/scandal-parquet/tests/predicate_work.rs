@@ -3,6 +3,9 @@
 //! Physical reads can include repeated pages. A round is a nonempty drain
 //! of the scheduler. The RTT estimate assumes serial rounds with no overlap.
 #![allow(clippy::tests_outside_test_module)]
+#[cfg(feature = "page-trace")]
+#[path = "predicate_work/trace.rs"]
+mod trace;
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -267,12 +270,26 @@ fn trial(case: Case, bytes: &Bytes, profile: ObjectLatencyProfile) -> VortexResu
     trim_thread_local_page_caches();
     let cpu = thread_cpu_ns();
     let start = Instant::now();
+    #[cfg(feature = "page-trace")]
+    let (mut trace, builder) = trace::Trace::attach(
+        Scan::builder_with_scheduler(plan, request, scheduler, ScanOrder::RowOrdered)?,
+        |_| {},
+    );
+    #[cfg(feature = "page-trace")]
+    let scan = builder.start();
+    #[cfg(not(feature = "page-trace"))]
     let scan = Scan::open_with_scheduler(plan, request, scheduler, ScanOrder::RowOrdered)?;
     let mut worker = scan.worker();
     let mut ctx = scan.session().create_execution_ctx();
     for step in 0..100_000 {
         match worker.step()? {
-            ScanWorkerProgress::Compute(work) => worker.complete(work.execute_with(&mut ctx)?)?,
+            ScanWorkerProgress::Compute(work) => {
+                #[cfg(feature = "page-trace")]
+                let result = trace.compute(|| work.execute_with(&mut ctx));
+                #[cfg(not(feature = "page-trace"))]
+                let result = work.execute_with(&mut ctx);
+                worker.complete(result?)?;
+            }
             ScanWorkerProgress::Batch(batch) => {
                 batches += 1;
                 let fields = batch.execute::<StructArray>(&mut ctx)?;
@@ -311,17 +328,25 @@ fn trial(case: Case, bytes: &Bytes, profile: ObjectLatencyProfile) -> VortexResu
             };
             ranges.push(byte_offset..byte_offset + u64::from(len_bytes));
             let id = read.id;
+            #[cfg(feature = "page-trace")]
+            trace.dispatch(id.0, byte_offset..byte_offset + u64::from(len_bytes));
             let result = driver
                 .execute_read_sync(read)
                 .ok_or_else(|| vortex_err!("missing object"))?;
             scan.scheduler().complete(id, result);
+            #[cfg(feature = "page-trace")]
+            trace.completed(id.0);
         }
+        #[cfg(feature = "page-trace")]
+        trace.end_wave();
     }
     let wall = start.elapsed().as_nanos();
     let cpu = thread_cpu_ns()
         .zip(cpu)
         .map_or_else(|| "NA".to_owned(), |(end, start)| (end - start).to_string());
     drop(worker);
+    #[cfg(feature = "page-trace")]
+    trace.report(case, profile.rtt_ns, rows.len());
     drop(scan);
     drop(budget);
     assert_eq!(reservations.current.load(Ordering::Relaxed), 0);
@@ -380,6 +405,10 @@ fn trial(case: Case, bytes: &Bytes, profile: ObjectLatencyProfile) -> VortexResu
 fn predicate_work() -> VortexResult<()> {
     println!(
         "work,case,rtt_ns,rows,batches,reads,bytes,rounds,row_reads,a_reads,b_reads,data_page_hits,distinct_pages,peak_reserved_bytes,sampled_segment_bytes,first_ns,first_rounds,wall_ns,cpu_ns,wall_plus_rtt_ns"
+    );
+    #[cfg(feature = "page-trace")]
+    println!(
+        "decode,case,rtt_ns,data_pages,dictionary_pages,page_body_bytes,codec_calls,codec_output_bytes,repeat_pages,repeat_codec_calls,repeated_stored_bytes,scope_rejected,scope_proven,expired,exact_rows,output_rows,cold_bytes,linked_decisions,ambiguous_decodes,unsettled_reads"
     );
     for case in [
         Case::Aligned,

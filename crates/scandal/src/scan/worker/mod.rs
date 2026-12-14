@@ -1048,6 +1048,11 @@ impl ScanWorker {
             }
         }
         self.pause();
+        if let Some(observer) = &self.registration.bindings.evidence_observer {
+            observer.emit(super::EvidenceEvent::Output {
+                rows: batch.len() as u64,
+            });
+        }
         self.stats.batches_emitted += 1;
         self.stats.rows_emitted = self.stats.rows_emitted.saturating_add(batch.len() as u64);
         self.flush_telemetry();
@@ -1979,6 +1984,14 @@ impl ScanWorker {
         let mut invalidated = false;
         for (c_idx, slot) in sat.iter_mut().enumerate() {
             if self.planner.expired(c_idx, slot) {
+                if let Some(observer) = &self.registration.bindings.evidence_observer
+                    && let ConjunctSatisfaction::AllAtGen(generation) = slot
+                {
+                    observer.emit(super::EvidenceEvent::ProofExpired {
+                        conjunct: c_idx,
+                        generation: *generation,
+                    });
+                }
                 *slot = ConjunctSatisfaction::None;
                 invalidated = true;
             }

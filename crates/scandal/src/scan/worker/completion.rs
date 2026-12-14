@@ -111,6 +111,42 @@ impl ScanWorker {
         }
     }
 
+    /// Only the observer needs a copy of the prior facts. Count a positive
+    /// answer once, restricted to rows still live after this application.
+    pub(super) fn commit_evidence(
+        &self,
+        conjunct: Option<usize>,
+        progress: PruningEvidence,
+        bounds: Option<&ZoneBounds>,
+        active: &RowSet,
+        satisfaction: &mut [ConjunctSatisfaction],
+    ) -> PruningResult {
+        let Some(observer) = &self.registration.bindings.evidence_observer else {
+            return progress.finish(bounds, active, satisfaction);
+        };
+        let prior = satisfaction.to_vec();
+        let result = progress.finish(bounds, active, satisfaction);
+        let live = &result.candidate_rows;
+        let count = |proof: &ConjunctSatisfaction| match proof {
+            ConjunctSatisfaction::None => 0,
+            ConjunctSatisfaction::Partial(rows) => live.intersect(rows).len(),
+            ConjunctSatisfaction::All | ConjunctSatisfaction::AllAtGen(_) => live.len(),
+        };
+        let newly_proven = prior
+            .iter()
+            .zip(satisfaction.iter())
+            .map(|(old, new)| count(new).saturating_sub(count(old)))
+            .sum();
+        observer.start(|id| crate::scan::EvidenceEvent::ScopeApplied {
+            id,
+            conjunct,
+            live_before: active.len(),
+            live_after: live.len(),
+            newly_proven,
+        });
+        result
+    }
+
     pub(super) fn apply_column_evidence(
         &mut self,
         c_idx: usize,
@@ -123,7 +159,13 @@ impl ScanWorker {
         if progress.unchanged() {
             return !active_rows.is_empty();
         }
-        let decision = progress.finish(bounds, active_rows, satisfaction_by_slot);
+        let decision = self.commit_evidence(
+            Some(c_idx),
+            progress,
+            bounds,
+            active_rows,
+            satisfaction_by_slot,
+        );
         self.record_evidence(
             &decision,
             self.planner.request.program().is_scalar_aggregate(),

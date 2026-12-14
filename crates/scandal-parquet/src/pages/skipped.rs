@@ -948,7 +948,7 @@ impl SkippedPageDecoder {
                     DecompressedPageCache::get(page_cache_id, file_len, off, compression, phys, len)
             {
                 resolved.push(Some(cached));
-            } else if let Some(page) = FastPageDecompressor::try_decode_page(&raw, col_meta)? {
+            } else if let Some(page) = FastPageDecompressor::try_decode_page(&raw, off, col_meta)? {
                 if straddles_window {
                     DecompressedPageCache::insert(
                         page_cache_id,

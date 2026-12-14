@@ -104,6 +104,7 @@ fn mixed_list_partitions_project_x_without_remapping_elements() -> VortexResult<
     let masks = FieldMaskOps::from_field_indices(plan.dtype(), &[0]);
     let snapshot = ComputeSnapshot {
         bindings: Arc::new(ComputeBindings {
+            evidence_observer: None,
             program: Arc::new(ScanProgram::project_all(plan.dtype(), None)),
             ewma: Arc::new(ConjunctEwmaTable::new()),
             dictionaries: Default::default(),
