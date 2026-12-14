@@ -22,7 +22,7 @@ struct Partitions {
     ends: Box<[u64]>,
     /// Both files and manifests need a slot before descent. A manifest
     /// returns its provisional slot when publishing independent children.
-    files: Mask,
+    may_open_file_mask: Mask,
     may_require_nested_stage: bool,
     has_lazy_nodes: bool,
     preserves_physical_rows: bool,
@@ -55,15 +55,16 @@ impl Plan {
 
     /// An opaque directory needs capacity until it publishes its children.
     /// A resident directory can immediately admit its files independently.
-    pub(crate) fn requires_file_grant(&self) -> bool {
-        self.lazy_layout().is_some_and(LazyLayout::needs_grant)
+    pub(crate) fn needs_file_permit(&self) -> bool {
+        self.lazy_layout()
+            .is_some_and(LazyLayout::needs_file_permit)
     }
 
     fn may_open_files(&self) -> bool {
         match self {
             Self::RowSequence(seq) => seq.may_open_files(),
             Self::Deleted { data, .. } | Self::Indexed { data, .. } => data.may_open_files(),
-            Self::Lazy(node) => node.layout().needs_grant(),
+            Self::Lazy(node) => node.layout().needs_file_permit(),
             _ => false,
         }
     }
@@ -76,7 +77,8 @@ impl Plan {
         }
         let mut rows = 0_u64;
         let mut ends = Vec::with_capacity(children.len());
-        let files = Mask::from_iter(children.iter().map(|child| child.may_open_files()));
+        let may_open_file_mask =
+            Mask::from_iter(children.iter().map(|child| child.may_open_files()));
         let mut may_require_nested_stage = false;
         let mut has_lazy_nodes = false;
         let mut preserves_physical_rows = true;
@@ -96,7 +98,7 @@ impl Plan {
             preserves_physical_rows &= child.preserves_physical_rows() && child.dtype() == &dtype;
         }
         let list = PartitionList(Arc::new(Partitions {
-            files,
+            may_open_file_mask,
             may_require_nested_stage,
             has_lazy_nodes,
             preserves_physical_rows,
@@ -164,16 +166,16 @@ impl PartitionList {
         self.0.has_lazy_nodes
     }
 
-    pub(crate) fn file_visits(&self) -> usize {
-        self.0.files.true_count()
+    pub(crate) fn partitions_that_may_open_files(&self) -> usize {
+        self.0.may_open_file_mask.true_count()
     }
 
-    pub(crate) fn needs_file_grant(&self, index: usize) -> bool {
-        self.0.files.value(index)
+    pub(crate) fn needs_file_permit(&self, index: usize) -> bool {
+        self.0.may_open_file_mask.value(index)
     }
 
     pub(super) fn may_open_files(&self) -> bool {
-        self.file_visits() != 0
+        self.partitions_that_may_open_files() != 0
     }
 
     /// Scheduling offsets may be estimated. Only `ends` and `locate`

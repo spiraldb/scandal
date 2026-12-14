@@ -19,10 +19,10 @@ impl Worker {
 
     fn eval_retained_dynamic_falsify(
         &mut self,
-        ret: &RetainedEvidence,
+        recheck: &ZoneRecheck,
         cur_gens: &SmallVec<[u64; 4]>,
     ) -> VortexResult<Option<Mask>> {
-        let zones = &ret.zones;
+        let zones = &recheck.zones;
         let observed = zones.falsified.load();
         if let Some((gens, mask)) = observed.as_deref()
             && gens == cur_gens
@@ -72,35 +72,35 @@ impl Worker {
         Ok(Some(mask))
     }
 
-    /// A whole visit can skip materialization. Partial rechecks are applied
+    /// A whole subtree can skip materialization. Partial rechecks are applied
     /// when a selection becomes available or payload execution starts.
     pub(super) fn fully_pruned_by_retained_evidence(
         &mut self,
         physical: &Range<u64>,
-        retained_evidence: &RegionContext,
+        subtree_context: &SubtreeContext,
     ) -> VortexResult<bool> {
         if !self.planner.has_any_dynamic_conjunct()
-            || retained_evidence.evidence.is_empty()
+            || subtree_context.zone_rechecks.is_empty()
             || physical.start >= physical.end
         {
             return Ok(false);
         }
         let cur_gens = self.current_dyn_gens();
 
-        for ret in &retained_evidence.evidence {
-            if ret.evaluated_dyn_gens == cur_gens {
+        for recheck in &subtree_context.zone_rechecks {
+            if recheck.evaluated_dyn_gens == cur_gens {
                 continue;
             }
-            let Some(falsified) = self.eval_retained_dynamic_falsify(ret, &cur_gens)? else {
+            let Some(falsified) = self.eval_retained_dynamic_falsify(recheck, &cur_gens)? else {
                 continue;
             };
             if falsified.true_count() == 0 {
                 continue;
             }
             if let Some(window) = ZoneWindow::new(
-                &ret.zones.bounds,
+                &recheck.zones.bounds,
                 &falsified,
-                ret.zones.base_row_offset,
+                recheck.zones.zone_base_row_offset,
                 physical,
             ) && let Some(pruned_zones) = window.fully_pruned()
             {
@@ -119,12 +119,12 @@ impl Worker {
     /// Returns `Ok(false)` when `live_rows` becomes empty.
     pub(super) fn prune_live_rows_with_retained_evidence(
         &mut self,
-        global_range: &Range<u64>,
+        physical_row_range: &Range<u64>,
         live_rows: &mut RowSet,
-        lease_evidence: &mut RegionContext,
+        subtree_context: &mut SubtreeContext,
     ) -> VortexResult<bool> {
         if !self.planner.has_any_dynamic_conjunct()
-            || lease_evidence.evidence.is_empty()
+            || subtree_context.zone_rechecks.is_empty()
             || live_rows.is_empty()
         {
             return Ok(!live_rows.is_empty());
@@ -132,25 +132,25 @@ impl Worker {
         let cur_gens = self.current_dyn_gens();
         let prev_pruned = self.stats.zones_pruned_dynamic;
 
-        for ret in lease_evidence.evidence.iter_mut() {
-            if ret.evaluated_dyn_gens == cur_gens {
+        for recheck in subtree_context.zone_rechecks.iter_mut() {
+            if recheck.evaluated_dyn_gens == cur_gens {
                 continue;
             }
-            ret.evaluated_dyn_gens = cur_gens.clone();
-            let Some(falsified) = self.eval_retained_dynamic_falsify(ret, &cur_gens)? else {
+            recheck.evaluated_dyn_gens = cur_gens.clone();
+            let Some(falsified) = self.eval_retained_dynamic_falsify(recheck, &cur_gens)? else {
                 continue;
             };
             if falsified.true_count() == 0 {
                 continue;
             }
             if let Some(window) = ZoneWindow::new(
-                &ret.zones.bounds,
+                &recheck.zones.bounds,
                 &falsified,
-                ret.zones.base_row_offset,
-                global_range,
+                recheck.zones.zone_base_row_offset,
+                physical_row_range,
             ) {
                 self.stats.zones_pruned_dynamic +=
-                    window.prune(live_rows, lease_evidence.visit_offset);
+                    window.prune(live_rows, subtree_context.owner_row_offset);
                 if live_rows.is_empty() {
                     break;
                 }

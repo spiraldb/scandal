@@ -23,7 +23,7 @@ impl Worker {
             tail,
             bufs,
         } = page;
-        if self.revalidate_satisfaction(&mut state.satisfaction) {
+        if self.revalidate_satisfaction(&mut state.conjunct_satisfaction) {
             return self.rerun_invalidated_dynamic_filter(state, &bufs);
         }
         self.start_unnest_page(state, target, page, tail, &bufs)

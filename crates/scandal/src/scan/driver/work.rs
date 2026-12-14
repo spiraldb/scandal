@@ -1,4 +1,4 @@
-//! Execution resources and host bindings. The frontier owns unclaimed scouts,
+//! Execution resources and host bindings. The frontier owns pending subtrees,
 //! leases and runs. A worker owns claimed slots, their proofs and pending node
 //! futures until completion, handoff or drop. The scheduler accounts for I/O
 //! grants and retained bytes through the execution's scope.

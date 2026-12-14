@@ -1,4 +1,4 @@
-//! Resume suspended visits and payloads when their format operations complete.
+//! Resume suspended subtrees and payloads when their format operations complete.
 
 use vortex_error::vortex_bail;
 
@@ -19,23 +19,23 @@ impl Worker {
                 Poll::Ready(result) => {
                     let deleted = result?;
                     let PendingNode::Delete {
-                        mut visit,
-                        hold: _hold,
+                        mut subtree,
+                        discovery_guard: _discovery_guard,
                         ..
                     } = pending
                     else {
                         unreachable!()
                     };
-                    let Some(selection) = visit.selection.as_mut() else {
+                    let Some(selection) = subtree.selection.as_mut() else {
                         vortex_bail!("deferred delete lost its addressed rows")
                     };
-                    selection.rows = selection.rows.difference(&deleted);
-                    if selection.rows.is_empty() {
+                    selection.live_rows = selection.live_rows.difference(&deleted);
+                    if selection.live_rows.is_empty() {
                         self.shared
                             .output
-                            .mark_pruned(visit.context.placement.delivery());
+                            .mark_pruned(subtree.subtree_context.row_placement.delivery());
                     } else {
-                        self.shared.frontier.publish(visit, None);
+                        self.shared.frontier.publish(subtree, None);
                     }
                     return Ok(true);
                 }
@@ -44,8 +44,8 @@ impl Worker {
                 Poll::Pending => {}
                 Poll::Ready(result) => {
                     let PendingNode::Lazy {
-                        mut visit,
-                        hold: _hold,
+                        mut subtree,
+                        discovery_guard: _discovery_guard,
                         step,
                         ..
                     } = pending
@@ -54,40 +54,46 @@ impl Worker {
                     };
                     let result = result.and_then(|plan| {
                         if !matches!(step, LazyStep::Expand(_)) {
-                            visit
-                                .context
-                                .placement
-                                .check_discovery(&visit.plan, &plan)?;
+                            subtree
+                                .subtree_context
+                                .row_placement
+                                .check_discovery(&subtree.plan, &plan)?;
                         }
-                        self.bind_placement(&mut visit.context, visit.selection.is_some(), &plan)?;
+                        self.resolve_row_placement(
+                            &mut subtree.subtree_context,
+                            subtree.selection.is_some(),
+                            &plan,
+                        )?;
                         let directory = matches!(
-                            visit.plan.lazy_layout(),
+                            subtree.plan.lazy_layout(),
                             Some(crate::plan::LazyLayout::Directory)
                         );
-                        visit.opened(directory);
+                        subtree.opened(directory);
                         Ok(plan)
                     });
-                    visit.plan = match result {
+                    subtree.plan = match result {
                         Err(_) if matches!(step, LazyStep::Prefetch) => {
-                            self.shared.frontier.retry_open(visit);
+                            self.shared.frontier.retry_open(subtree);
                             return Ok(true);
                         }
                         result => result?,
                     };
-                    if visit.plan.is_proven_empty() {
+                    if subtree.plan.is_proven_empty() {
                         if let LazyStep::Expand(Some(meta)) = step {
                             self.maybe_enqueue_empty_result_cache(meta);
                         }
                         self.shared
                             .output
-                            .mark_pruned(visit.context.placement.delivery());
+                            .mark_pruned(subtree.subtree_context.row_placement.delivery());
                     } else {
                         if let LazyStep::Expand(meta) = step
-                            && visit.plan.cache_identity().is_none()
+                            && subtree.plan.cache_identity().is_none()
                         {
-                            visit.cache = meta;
+                            subtree.cache = meta;
                         }
-                        self.shared.frontier.publish(visit, self.visit_order());
+                        self.shared
+                            .frontier
+                            .publish(subtree, self.priority_order.as_ref());
                     }
                     return Ok(true);
                 }
@@ -107,7 +113,7 @@ impl Worker {
                     else {
                         vortex_bail!("PendingNode variant mismatch");
                     };
-                    if self.revalidate_satisfaction(&mut state.satisfaction) {
+                    if self.revalidate_satisfaction(&mut state.conjunct_satisfaction) {
                         self.rerun_invalidated_dynamic_filter(state, &carried_bufs)?;
                         return Ok(true);
                     }
@@ -192,7 +198,7 @@ impl Worker {
                     self.prune_lease(state);
                     return Ok(true);
                 }
-                if self.revalidate_satisfaction(&mut state.satisfaction) {
+                if self.revalidate_satisfaction(&mut state.conjunct_satisfaction) {
                     state.lease.live_rows = next_active;
                     self.rerun_invalidated_dynamic_filter(state, &carried_bufs)?;
                     return Ok(true);

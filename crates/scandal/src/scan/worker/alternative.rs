@@ -134,7 +134,7 @@ impl Alternative {
         Ok(ControlFlow::Continue(()))
     }
 
-    fn consider(&self, idle: &mut Idle<'_>, region: &mut RegionContext) {
+    fn consider(&self, idle: &mut Idle<'_>, subtree_context: &mut SubtreeContext) {
         let work = idle.work;
         let (candidate, arm) = {
             let mut state = self.state.lock();
@@ -159,7 +159,7 @@ impl Alternative {
             return;
         }
         let scheduler = &work.scheduler;
-        if region.resources.speculative.is_some() {
+        if subtree_context.resources.speculative.is_some() {
             return;
         }
         // A peer can start this page after pricing, consuming the last
@@ -199,7 +199,7 @@ impl Alternative {
             None
         };
         scope.flush(&mut session);
-        region.resources.speculative = Some(Arc::new((subscription, scope)));
+        subtree_context.resources.speculative = Some(Arc::new((subscription, scope)));
         if joining {
             return;
         }
@@ -231,15 +231,15 @@ impl Worker {
                 continue;
             };
             match pending {
-                PendingEvidence::Index { task, visit, .. } => {
+                PendingEvidence::Index { task, subtree, .. } => {
                     if let Some(alt) = &task.alternative {
-                        alt.consider(&mut idle, &mut visit.context);
+                        alt.consider(&mut idle, &mut subtree.subtree_context);
                     }
                 }
                 PendingEvidence::Fields { tasks, state, .. } => {
                     for task in tasks {
                         if let Some(alt) = &task.task.alternative {
-                            alt.consider(&mut idle, &mut state.lease.lease_evidence);
+                            alt.consider(&mut idle, &mut state.lease.subtree_context);
                         }
                     }
                 }

@@ -29,17 +29,21 @@ fn stolen_children_inherit_only_their_physical_proofs() {
             }
             let mut delivered = Vec::new();
             for peer in peers {
-                while let Some(visit) = peer.cursor.claim_next() {
-                    let child = peer.child(visit).unwrap();
-                    let mut proofs = peer.satisfaction.clone();
+                while let Some(ordinal) = peer.cursor.claim_next() {
+                    let child = peer.child(ordinal).unwrap();
+                    let mut proofs = peer.conjunct_satisfaction.clone();
                     let selection = child
                         .selection(&mut Default::default(), &mut proofs)
                         .unwrap()
                         .unwrap();
-                    let residual = proofs[0].unsatisfied_rows(&selection.rows);
-                    let span = child.placement.physical();
-                    let mut local: Vec<_> =
-                        selection.rows.to_runs_vec().into_iter().flatten().collect();
+                    let residual = proofs[0].unsatisfied_rows(&selection.live_rows);
+                    let span = child.row_placement.physical();
+                    let mut local: Vec<_> = selection
+                        .live_rows
+                        .to_runs_vec()
+                        .into_iter()
+                        .flatten()
+                        .collect();
                     if reverse {
                         local.reverse();
                     }
@@ -47,12 +51,15 @@ fn stolen_children_inherit_only_their_physical_proofs() {
                         let physical = span.start + row;
                         assert!(span.contains(&physical));
                         assert_eq!(residual.contains(row), !matches!(physical, 101 | 106));
-                        delivered.push((visit, physical));
+                        delivered.push((ordinal, physical));
                     }
                 }
-                assert_eq!(peer.satisfaction.as_slice(), std::slice::from_ref(&proof));
+                assert_eq!(
+                    peer.conjunct_satisfaction.as_slice(),
+                    std::slice::from_ref(&proof)
+                );
             }
-            delivered.sort_by_key(|&(visit, _)| visit);
+            delivered.sort_by_key(|&(ordinal, _)| ordinal);
             let mut expected = live.map(|row| row + 100);
             if reverse {
                 expected.reverse();

@@ -67,7 +67,7 @@ fn values(scan: &Scan) -> VortexResult<Vec<i64>> {
 }
 
 #[test]
-fn deferred_visits_use_child_local_extents_and_delete_positions() -> VortexResult<()> {
+fn deferred_subtrees_use_child_local_extents_and_delete_positions() -> VortexResult<()> {
     let deleted = Arc::new(Plan::Deleted {
         data: leaf(&[20, 21, 22, 23]),
         deletes: Arc::new(StaticDeleteSource(RowSet::from_range(1..3))),
@@ -90,7 +90,7 @@ fn deferred_visits_use_child_local_extents_and_delete_positions() -> VortexResul
 }
 
 #[test]
-fn reverse_directory_visits_do_not_require_root_row_addresses() -> VortexResult<()> {
+fn reverse_directory_subtrees_do_not_require_root_row_addresses() -> VortexResult<()> {
     let children = vec![leaf(&[1]), leaf(&[2, 3])];
     let sequence = RowSequence::OnDemand(Arc::new(Deferred::new(children.clone(), true)));
     let run = PartitionRun::from_sequence(0, &sequence, true, SeekGranularity::Row);

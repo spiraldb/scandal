@@ -118,7 +118,7 @@ impl Worker {
                 conjunct: c_idx,
                 nullable_parent: leaf.any_ancestor_nullable,
             },
-            &state.satisfaction,
+            &state.conjunct_satisfaction,
         ) else {
             return Ok(None);
         };
@@ -144,12 +144,16 @@ impl Worker {
                 &bounds,
                 result,
                 active_rows,
-                &mut state.satisfaction,
+                &mut state.conjunct_satisfaction,
             ) {
                 return Ok(None);
             }
-            FieldDemand::promote_partial(&mut state.satisfaction, c_idx, active_rows);
-            if self.planner.residuals(&state.satisfaction).covers(c_idx) {
+            FieldDemand::promote_partial(&mut state.conjunct_satisfaction, c_idx, active_rows);
+            if self
+                .planner
+                .residuals(&state.conjunct_satisfaction)
+                .covers(c_idx)
+            {
                 return Ok(None);
             }
         }
@@ -173,9 +177,9 @@ impl Worker {
         active_rows: &RowSet,
     ) -> Option<(SmallVec<[PreFilterEvidenceTask; 1]>, usize)> {
         for &idx in remaining {
-            FieldDemand::promote_partial(&mut state.satisfaction, idx, active_rows);
+            FieldDemand::promote_partial(&mut state.conjunct_satisfaction, idx, active_rows);
         }
-        let residuals = self.planner.residuals(&state.satisfaction);
+        let residuals = self.planner.residuals(&state.conjunct_satisfaction);
         // One regional page cannot cover a wave of outstanding filters.
         // Independent work can still justify acquiring several proofs together.
         let single_residual = remaining
@@ -207,7 +211,7 @@ impl Worker {
                 || {
                     self.opportunity(
                         &state.lease.plan,
-                        &state.lease.lease_evidence,
+                        &state.lease.subtree_context,
                         active_rows,
                         FilterInput::Field {
                             data: &data,
@@ -244,7 +248,7 @@ impl Worker {
         idx: usize,
         binding: EvidenceBinding,
         source: &Arc<dyn EvidenceSource>,
-        visit: &Visit,
+        subtree: &PendingSubtree,
         zone_cost: Option<EvidenceCost>,
     ) -> EvidencePlan {
         let prepared = if binding.can_prepare {
@@ -263,9 +267,9 @@ impl Worker {
             self.binding_trace(idx, false, self.bound_generation(idx)),
             |predicate, columns| {
                 self.opportunity(
-                    &visit.plan,
-                    &visit.context,
-                    &visit.rows(),
+                    &subtree.plan,
+                    &subtree.subtree_context,
+                    &subtree.rows(),
                     FilterInput::Root(predicate, columns),
                 )
             },
@@ -317,7 +321,7 @@ impl Worker {
 
     pub(super) fn acquire_index(
         &mut self,
-        visit: &Visit,
+        subtree: &PendingSubtree,
         index: &IndexScope,
         demand: ZoneDemand,
     ) -> VortexResult<Acquisition> {
@@ -334,7 +338,7 @@ impl Worker {
                 }),
             ));
         }
-        let data = visit.plan.as_ref();
+        let data = subtree.plan.as_ref();
         self.refresh_all_dynamic_proofs();
         let n = self.planner.request.blueprint().conjuncts.len();
         let mut progress = EvidenceProgress::new(bounds.len(), n);
@@ -353,10 +357,11 @@ impl Worker {
         let mut pending = EvidenceQueue::default();
         let zone_cost = source.zone_stat_cost();
         for idx in 0..n {
-            let Some(mut binding) =
-                self.planner
-                    .evidence_binding(idx, EvidenceScope::Root, &visit.satisfaction)
-            else {
+            let Some(mut binding) = self.planner.evidence_binding(
+                idx,
+                EvidenceScope::Root,
+                &subtree.conjunct_satisfaction,
+            ) else {
                 continue;
             };
             if zone_cost == Some(EvidenceCost::InMemory) {
@@ -368,13 +373,13 @@ impl Worker {
                     continue;
                 }
             }
-            let plan = self.plan_index(idx, binding, source, visit, zone_cost);
+            let plan = self.plan_index(idx, binding, source, subtree, zone_cost);
             pending.push(idx, plan);
         }
         if pending.is_empty() {
             return Ok(Acquisition::Ready(Some(progress)));
         }
-        progress.restrict_acquisition(&visit.rows(), data.row_count());
+        progress.restrict_acquisition(&subtree.rows(), data.row_count());
         if progress.exhausted_in(bounds) {
             return Ok(Acquisition::Ready(Some(progress)));
         }
@@ -442,7 +447,7 @@ impl Worker {
                                 if let Some(observer) = observer {
                                     observer.emit(EvidenceEvent::ZonesEvaluated {
                                         id: plan.decision_id,
-                                        satisfaction: false,
+                                        conjunct_satisfaction: false,
                                     });
                                 }
                                 if progress.exhausted_in(bounds) {
@@ -455,7 +460,7 @@ impl Worker {
                                 if let Some(observer) = observer {
                                     observer.emit(EvidenceEvent::ZonesEvaluated {
                                         id: plan.decision_id,
-                                        satisfaction: true,
+                                        conjunct_satisfaction: true,
                                     });
                                 }
                                 if progress.proven(idx) {

@@ -167,7 +167,7 @@ impl OutputControl {
 pub struct ScanAdmission {
     /// File grants held through cache lookup, expansion and descendant work.
     pub active_file_count: usize,
-    /// Peak simultaneous file grants, zero when the cap is disabled.
+    /// Peak simultaneous file permits, zero when the cap is disabled.
     pub peak_file_count: usize,
     /// Bytes behind the current prefix in this scan's order buffer.
     pub ordered_bytes: usize,
@@ -391,7 +391,7 @@ impl Scan {
         self.work.cancelled()
     }
 
-    /// Returns `true` while the scan still has unclaimed work units (or expanding scouts /
+    /// Returns `true` while the scan still has unclaimed work units (or active discoveries /
     /// stealable lookahead slots) for additional host worker threads to claim.
     #[must_use]
     pub fn has_unclaimed_work(&self) -> bool {
@@ -416,7 +416,7 @@ impl Scan {
         }
     }
 
-    /// Returns `true` when the scan is cancelled or has no queued frontier items, active scouts,
+    /// Returns `true` when the scan is cancelled or has no queued frontier items, active discoveries,
     /// unclaimed `PartitionRun` chunks, or stealable worker slots.
     /// This queue snapshot excludes private worker state and host computations.
     /// Drive participating workers to completion before collecting results.
@@ -431,7 +431,7 @@ impl Scan {
     /// Reads counters on demand without adding a clock or a metrics sink to the worker.
     #[must_use]
     pub fn admission(&self) -> ScanAdmission {
-        let (active_file_count, peak_file_count) = self.work.frontier.lazy_scout_counts();
+        let (active_file_count, peak_file_count) = self.work.frontier.file_permit_counts();
         let budget = self.work.scheduler.budget();
         ScanAdmission {
             active_file_count,

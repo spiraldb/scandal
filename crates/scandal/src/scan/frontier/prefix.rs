@@ -6,34 +6,34 @@ use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::sync::{Arc, Weak};
 
-use super::{DiscoveryHold, Frontier, LazyScoutPermit, PartitionRun, ReadyVisit};
-use crate::scan::planner::regions::RegionStep;
+use super::{DiscoveryGuard, FilePermit, Frontier, PartitionRun, QueuedSubtree};
+use crate::scan::planner::traversal::SubtreeStep;
 
 #[derive(Debug)]
 pub(in crate::scan) enum PrefixWork {
-    Ready(Box<ReadyVisit>),
+    Ready(Box<QueuedSubtree>),
     Run(Arc<PartitionRun>, usize),
 }
 
 impl PrefixWork {
-    fn step(&self) -> RegionStep {
+    fn step(&self) -> SubtreeStep {
         match self {
-            Self::Ready(visit) => visit.step,
-            Self::Run(run, index) => run.next_step(*index),
+            Self::Ready(queued_subtree) => queued_subtree.step,
+            Self::Run(run, ordinal) => run.next_step(*ordinal),
         }
     }
 }
 
 #[derive(Debug)]
 struct Head {
-    start: u64,
+    delivery_row_start: u64,
     serial: u64,
     work: PrefixWork,
 }
 
 impl Ord for Head {
     fn cmp(&self, other: &Self) -> Ordering {
-        (other.start, other.serial).cmp(&(self.start, self.serial))
+        (other.delivery_row_start, other.serial).cmp(&(self.delivery_row_start, self.serial))
     }
 }
 
@@ -45,7 +45,7 @@ impl PartialOrd for Head {
 
 impl PartialEq for Head {
     fn eq(&self, other: &Self) -> bool {
-        self.start == other.start && self.serial == other.serial
+        self.delivery_row_start == other.delivery_row_start && self.serial == other.serial
     }
 }
 
@@ -54,31 +54,31 @@ impl Eq for Head {}
 #[derive(Debug, Default)]
 pub(super) struct PrefixQueue {
     heads: BinaryHeap<Head>,
-    pioneer: Option<(u64, Weak<super::admission::RegionGrant>)>,
+    pioneer: Option<(u64, Weak<super::file_permits::FilePermit>)>,
     serial: u64,
     pub(super) unclaimed: u128,
 }
 
 impl PrefixQueue {
-    fn push(&mut self, start: u64, work: PrefixWork) {
+    fn push(&mut self, delivery_row_start: u64, work: PrefixWork) {
         self.heads.push(Head {
-            start,
+            delivery_row_start,
             serial: self.serial,
             work,
         });
         self.serial = self.serial.wrapping_add(1);
     }
-    pub(super) fn offer_ready(&mut self, item: ReadyVisit) {
-        let start = item.work.context.placement.delivery().start;
+    pub(super) fn offer_ready(&mut self, item: QueuedSubtree) {
+        let delivery_row_start = item.subtree.subtree_context.row_placement.delivery().start;
         self.unclaimed += 1;
-        self.push(start, PrefixWork::Ready(Box::new(item)));
+        self.push(delivery_row_start, PrefixWork::Ready(Box::new(item)));
     }
 
     pub(super) fn offer_run(&mut self, run: Arc<PartitionRun>) {
         let (first, end) = run.cursor.snapshot();
         if first < end {
             self.unclaimed += (end - first) as u128;
-            self.push(run.first_start(), PrefixWork::Run(run, first));
+            self.push(run.first_delivery_row_start(), PrefixWork::Run(run, first));
         }
     }
 }
@@ -95,59 +95,64 @@ impl Frontier {
             .prefix
             .heads
             .peek()
-            .is_some_and(|head| head.work.step() == RegionStep::Expand)
+            .is_some_and(|head| head.work.step() == SubtreeStep::Expand)
     }
 
     pub(in crate::scan) fn take_prefix(
         self: &Arc<Self>,
-        admit: impl FnOnce(u64, RegionStep, Option<usize>) -> Option<u64>,
-    ) -> Option<(PrefixWork, Option<LazyScoutPermit>, DiscoveryHold)> {
+        admit: impl FnOnce(u64, SubtreeStep, Option<usize>) -> Option<u64>,
+    ) -> Option<(PrefixWork, Option<Arc<FilePermit>>, DiscoveryGuard)> {
         // Keep the pioneer charged through reservation, including the
         // unsuccessful path. Drop the pin only after releasing the mutex.
         let pioneer;
-        let (work, permit, hold) = {
+        let (work, file_permit, discovery_guard) = {
             let mut state = self.state.lock();
             let next = state.prefix.heads.peek()?;
-            let (needs, visits) = match &next.work {
-                PrefixWork::Ready(item) => (item.needs_grant, None),
-                PrefixWork::Run(run, index) => (run.needs_grant(*index), Some(run.visit_count)),
+            let (needs, ordinal_count) = match &next.work {
+                PrefixWork::Ready(item) => (item.needs_file_permit, None),
+                PrefixWork::Run(run, ordinal) => {
+                    (run.needs_file_permit(*ordinal), Some(run.visit_count))
+                }
             };
-            let expected = admit(next.start, next.work.step(), visits)?;
+            let expected = admit(next.delivery_row_start, next.work.step(), ordinal_count)?;
             // Reserve space for undiscovered work at the ordered head.
             // Once that file is active, all remaining slots can overlap it.
             pioneer = state
                 .prefix
                 .pioneer
                 .as_ref()
-                .filter(|(start, _)| *start == expected)
-                .and_then(|(_, grant)| grant.upgrade());
-            let mut permit = self.reserve(needs, next.start > expected && pioneer.is_none())?;
-            if next.start == expected
-                && let Some(grant) = &permit
+                .filter(|(delivery_row_start, _)| *delivery_row_start == expected)
+                .and_then(|(_, file_permit)| file_permit.upgrade());
+            let mut file_permit = self.try_acquire_file_permit(
+                needs,
+                next.delivery_row_start > expected && pioneer.is_none(),
+            )?;
+            if next.delivery_row_start == expected
+                && let Some(file_permit) = &file_permit
             {
-                state.prefix.pioneer = Some((expected, Arc::downgrade(grant)));
+                state.prefix.pioneer = Some((expected, Arc::downgrade(file_permit)));
             }
             let mut head = state.prefix.heads.pop()?;
             if let PrefixWork::Ready(item) = &mut head.work
-                && let Some(grant) = permit.take()
+                && let Some(file_permit) = file_permit.take()
             {
-                item.work.opening = Some(grant);
+                item.subtree.pending_file_permit = Some(file_permit);
             }
             state.prefix.unclaimed -= 1;
-            (head.work, permit, self.hold(&mut state))
+            (head.work, file_permit, self.discovery_guard(&mut state))
         };
-        if let PrefixWork::Run(run, index) = &work {
+        if let PrefixWork::Run(run, ordinal) = &work {
             // The heap exclusively owns this run. No lookahead or steal is allowed
             // to advance the same cursor outside this path.
-            let claimed = run.cursor.claim_at(*index);
-            debug_assert_eq!(claimed, Some(*index));
+            let claimed = run.cursor.claim_at(*ordinal);
+            debug_assert_eq!(claimed, Some(*ordinal));
         }
-        Some((work, permit, hold))
+        Some((work, file_permit, discovery_guard))
     }
 
     /// Derive the next head from the validated current end and any proven
     /// sparse gap. No speculative lookup can strand an unclaimed suffix.
-    pub(crate) fn advance_prefix(&self, run: &Arc<PartitionRun>, start: u64) {
+    pub(crate) fn advance_prefix(&self, run: &Arc<PartitionRun>, delivery_row_start: u64) {
         let (next, end) = run.cursor.snapshot();
         if next == end {
             return;
@@ -156,7 +161,7 @@ impl Frontier {
         if !state.closed {
             state
                 .prefix
-                .push(start, PrefixWork::Run(Arc::clone(run), next));
+                .push(delivery_row_start, PrefixWork::Run(Arc::clone(run), next));
             drop(state);
             let _ = self.waiters.notify_one();
         }
@@ -216,7 +221,7 @@ mod tests {
     }
 
     #[test]
-    fn sparse_visit_count_is_independent_of_point_representation() {
+    fn sparse_ordinal_count_is_independent_of_point_representation() {
         let points: Vec<_> = (0..=4096_u64).map(|i| i << 20).collect();
         for rows in [
             RowSet::Indices(points.clone().into()),
@@ -298,7 +303,7 @@ mod tests {
         // Restrict the real ordered run to the final three children. The
         // successor publication must carry the head across the 32-bit boundary.
         let frontier = Arc::new(Frontier {
-            route: super::super::Route::Prefix,
+            traversal_mode: super::super::TraversalMode::OrderedOutput,
             ..Default::default()
         });
         let (ordered, _) = PartitionRun::from_sequence(
@@ -312,13 +317,13 @@ mod tests {
         frontier.push_partition_run(Arc::new(ordered));
         assert_eq!(frontier.unclaimed_work(), 3);
         for index in first..end {
-            let Some((PrefixWork::Run(run, ordinal), _, _hold)) =
+            let Some((PrefixWork::Run(run, ordinal), _, _discovery_guard)) =
                 frontier.take_prefix(|start, _, _| (start == index as u64).then_some(start))
             else {
                 panic!("missing ordered child {index}")
             };
             assert_eq!(ordinal, index);
-            frontier.advance_prefix(&run, run.child(index).unwrap().placement.delivery().end);
+            frontier.advance_prefix(&run, run.child(index).unwrap().row_placement.delivery().end);
             assert_eq!(run.cursor.snapshot(), (index + 1, end));
         }
         assert!(frontier.is_exhausted());

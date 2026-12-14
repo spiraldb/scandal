@@ -76,14 +76,14 @@ impl Worker {
 
     pub(super) fn fold_region(
         &mut self,
-        visit: &mut Visit,
+        subtree: &mut PendingSubtree,
         source: &dyn EvidenceSource,
         bounds: &ZoneBounds,
         decision: &RegionDecision,
     ) -> VortexResult<Option<Reduction>> {
         let bp = self.planner.request.blueprint();
-        let data = &visit.plan;
-        let selected = visit.selection.is_some();
+        let data = &subtree.plan;
+        let selected = subtree.selection.is_some();
         if !bp.is_reduction() || source.zone_stat_cost() != Some(EvidenceCost::InMemory) {
             return Ok(None);
         }
@@ -95,7 +95,7 @@ impl Worker {
         let Some(fold) = ZoneFold::selected(bounds, data.row_count(), &decision.rows) else {
             return Ok(None);
         };
-        let fold = fold.require_proofs(self.planner.residuals(&visit.satisfaction));
+        let fold = fold.require_proofs(self.planner.residuals(&subtree.conjunct_satisfaction));
         let require_all = !self.planner.request.can_reorder_all();
         if let Some(group) = group {
             if !(require_all && (selected || decision.restricted))
@@ -109,7 +109,7 @@ impl Worker {
         }
         let live_count = decision.live.count() as u64;
         let requests = bp.aggregates();
-        let demand = &mut visit.context.aggregates;
+        let demand = &mut subtree.subtree_context.aggregates;
         let mut reduction = None;
         let mut folded_count = 0;
         let measures = MeasureRequests::select(requests, |slot| {
@@ -147,10 +147,10 @@ impl Worker {
                 }
             }
             if inputs.changed() && (inputs.complete() || !self.planner.has_any_dynamic_conjunct()) {
-                let position = visit
-                    .context
+                let position = subtree
+                    .subtree_context
                     .position
-                    .at_row(visit.context.placement.physical().start);
+                    .at_row(subtree.subtree_context.row_placement.physical().start);
                 self.reduce_ready(&position, None, |state, _| state.fold_partials(&inputs))?;
                 let residual = inputs.split(&decision.rows, demand);
                 folded_count = live_count
@@ -241,7 +241,7 @@ impl Worker {
         let lease = &state.lease;
         let bp = Arc::clone(self.planner.request.blueprint());
         let requests = bp.aggregates();
-        let inherited = &lease.lease_evidence.aggregates;
+        let inherited = &lease.subtree_context.aggregates;
         if requests.is_empty() || lease.live_rows.is_empty() {
             return Ok(false);
         }
@@ -339,7 +339,7 @@ impl Worker {
             return Ok(false);
         }
         let position = lease
-            .lease_evidence
+            .subtree_context
             .position
             .at_row(lease.row_range().start);
         let cache = state

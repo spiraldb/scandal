@@ -1,20 +1,22 @@
-//! Ready regions, discovery holds and bisectable partition runs.
+//! Pending subtrees, discovery guards and bisectable partition runs.
 
-mod admission;
 mod discovery;
-mod fold;
-pub(crate) use discovery::DiscoveryClaim;
-pub(super) use fold::FoldTurn;
-mod placement;
-pub(crate) use placement::Placement;
+mod file_permits;
+mod ordered_reduction;
+mod subtree;
+pub(crate) use discovery::DiscoveryResult;
+pub(super) use ordered_reduction::WorkerReductionPhase;
+mod row_placement;
+pub(crate) use row_placement::RowPlacement;
 mod prefix;
 #[cfg(test)]
 mod properties;
 mod run;
-mod visits;
-pub(crate) use admission::{LazyScoutPermit, RegionContext, SourcePosition};
+mod run_source;
+pub(crate) use file_permits::FilePermit;
 pub(in crate::scan) use prefix::PrefixWork;
 pub use run::PartitionRun;
+pub(crate) use subtree::{SourcePosition, SubtreeContext};
 
 use std::borrow::Cow;
 use std::collections::VecDeque;
@@ -28,7 +30,7 @@ use smallvec::SmallVec;
 use vortex_mask::Mask;
 
 use super::driver::{PriorityOrder, Rank};
-use super::planner::regions::RegionStep;
+use super::planner::traversal::SubtreeStep;
 use crate::plan::{
     ConjunctSatisfaction, EvidenceSource, Plan, RowSet, SeekGranularity, ZoneBounds,
 };
@@ -41,31 +43,31 @@ pub type SatisfactionVec = SmallVec<[ConjunctSatisfaction; 8]>;
 /// The physical partition and proof vector span all descendants, including
 /// runs stolen by other workers. Both expire with the last descendant.
 #[derive(Clone, Debug)]
-pub(crate) struct RetainedEvidence {
-    pub(super) zones: Arc<RetainedZones>,
+pub(crate) struct ZoneRecheck {
+    pub(super) zones: Arc<SharedZoneEvidence>,
     pub(super) evaluated_dyn_gens: SmallVec<[u64; 4]>,
 }
 
 #[derive(Debug)]
-pub(super) struct RetainedZones {
+pub(super) struct SharedZoneEvidence {
     pub(super) source: Arc<dyn EvidenceSource>,
     pub(super) bounds: ZoneBounds,
-    pub(super) base_row_offset: u64,
+    pub(super) zone_base_row_offset: u64,
     pub(super) falsified: ArcSwapOption<(SmallVec<[u64; 4]>, Mask)>,
 }
 
-impl RetainedEvidence {
+impl ZoneRecheck {
     pub(super) fn new(
         source: Arc<dyn EvidenceSource>,
         bounds: ZoneBounds,
-        base_row_offset: u64,
+        zone_base_row_offset: u64,
         evaluated_dyn_gens: SmallVec<[u64; 4]>,
     ) -> Self {
         Self {
-            zones: Arc::new(RetainedZones {
+            zones: Arc::new(SharedZoneEvidence {
                 source,
                 bounds,
-                base_row_offset,
+                zone_base_row_offset,
                 falsified: ArcSwapOption::empty(),
             }),
             evaluated_dyn_gens,
@@ -73,12 +75,12 @@ impl RetainedEvidence {
     }
 }
 
-/// A terminal payload with physical live rows and inherited region facts.
+/// A terminal payload with physical live rows and inherited subtree facts.
 #[derive(Clone, Debug)]
 pub struct Lease {
     pub live_rows: RowSet,
     pub plan: Arc<Plan>,
-    pub(crate) lease_evidence: RegionContext,
+    pub(crate) subtree_context: SubtreeContext,
     pub(crate) has_opaque_deletes: bool,
 }
 
@@ -90,8 +92,8 @@ impl Lease {
         Self {
             live_rows,
             plan,
-            lease_evidence: RegionContext {
-                placement: Placement::Root {
+            subtree_context: SubtreeContext {
+                row_placement: RowPlacement::Root {
                     span: crate::plan::RowSpan::new(row_range),
                     reverse: None,
                 },
@@ -104,68 +106,68 @@ impl Lease {
     /// Positions in delivery order. Live rows are always physical ordinals.
     #[must_use]
     pub fn row_range(&self) -> Range<u64> {
-        self.lease_evidence.placement.delivery()
+        self.subtree_context.row_placement.delivery()
     }
 }
 
-/// A selected visit remains position-dependent even if every row survived.
+/// A selected subtree remains position-dependent even if every row survived.
 /// Earlier folds, opaque masks and partial proofs still belong to its owner.
 #[derive(Debug)]
-pub(crate) struct Selection {
-    pub rows: RowSet,
-    pub opaque: bool,
+pub(crate) struct SubtreeSelection {
+    pub live_rows: RowSet,
+    pub has_opaque_deletes: bool,
 }
 
 #[derive(Debug)]
-pub(crate) struct Visit {
+pub(crate) struct PendingSubtree {
     /// Provisional capacity for this open. Never inherited by children.
-    pub opening: Option<LazyScoutPermit>,
+    pub pending_file_permit: Option<Arc<FilePermit>>,
     pub plan: Arc<Plan>,
-    pub context: RegionContext,
-    pub satisfaction: SatisfactionVec,
-    pub selection: Option<Selection>,
+    pub subtree_context: SubtreeContext,
+    pub conjunct_satisfaction: SatisfactionVec,
+    pub selection: Option<SubtreeSelection>,
     pub cache: Option<super::compute::PendingResultCacheMeta>,
 }
 
-impl Visit {
+impl PendingSubtree {
     pub(crate) fn whole(
         plan: Arc<Plan>,
-        satisfaction: SatisfactionVec,
-        context: RegionContext,
+        conjunct_satisfaction: SatisfactionVec,
+        subtree_context: SubtreeContext,
     ) -> Self {
         Self {
             plan,
-            context,
-            satisfaction,
-            opening: None,
+            subtree_context,
+            conjunct_satisfaction,
+            pending_file_permit: None,
             selection: None,
             cache: None,
         }
     }
 
-    fn needs_grant(&self) -> bool {
-        !self.admitted() && self.plan.requires_file_grant()
+    fn needs_file_permit(&self) -> bool {
+        !self.admitted() && self.plan.needs_file_permit()
     }
 
     fn admitted(&self) -> bool {
-        self.opening.is_some() || self.context.resources.file.is_some()
+        self.pending_file_permit.is_some() || self.subtree_context.resources.file_permit.is_some()
     }
 
     /// A directory ends its own open. Only a self-contained operation
     /// transfers a new reservation to its descendants. Either may be
     /// nested inside an already admitted file.
     pub(super) fn opened(&mut self, directory: bool) {
-        if let Some(grant) = self.opening.take()
+        if let Some(file_permit) = self.pending_file_permit.take()
             && !directory
         {
-            debug_assert!(self.context.resources.file.is_none());
-            self.context.resources.file = Some(grant);
+            debug_assert!(self.subtree_context.resources.file_permit.is_none());
+            self.subtree_context.resources.file_permit = Some(file_permit);
         }
     }
 
     pub(crate) fn rows(&self) -> Cow<'_, RowSet> {
         match &self.selection {
-            Some(selected) => Cow::Borrowed(&selected.rows),
+            Some(selected) => Cow::Borrowed(&selected.live_rows),
             None => Cow::Owned(RowSet::from_range(0..self.plan.row_count())),
         }
     }
@@ -174,35 +176,38 @@ impl Visit {
     /// even if the row count did not change.
     pub(crate) fn restrict(&mut self, rows: RowSet) {
         if let Some(selection) = &mut self.selection {
-            selection.rows = rows;
+            selection.live_rows = rows;
         } else if rows.len() != self.plan.row_count()
-            || !self.context.aggregates.shared()
+            || !self.subtree_context.aggregates.shared()
             || self
-                .satisfaction
+                .conjunct_satisfaction
                 .iter()
                 .any(|s| matches!(s, ConjunctSatisfaction::Partial(_)))
         {
-            self.selection = Some(Selection {
-                rows,
-                opaque: false,
+            self.selection = Some(SubtreeSelection {
+                live_rows: rows,
+                has_opaque_deletes: false,
             });
         }
     }
 
     pub(crate) fn into_lease(self) -> (Lease, SatisfactionVec) {
-        debug_assert!(self.opening.is_none());
-        let Selection { rows, opaque } = self.selection.unwrap_or_else(|| Selection {
-            rows: RowSet::from_range(0..self.plan.row_count()),
-            opaque: false,
+        debug_assert!(self.pending_file_permit.is_none());
+        let SubtreeSelection {
+            live_rows: rows,
+            has_opaque_deletes,
+        } = self.selection.unwrap_or_else(|| SubtreeSelection {
+            live_rows: RowSet::from_range(0..self.plan.row_count()),
+            has_opaque_deletes: false,
         });
         (
             Lease {
                 live_rows: rows,
                 plan: self.plan,
-                lease_evidence: self.context,
-                has_opaque_deletes: opaque,
+                subtree_context: self.subtree_context,
+                has_opaque_deletes,
             },
-            self.satisfaction,
+            self.conjunct_satisfaction,
         )
     }
 }
@@ -211,16 +216,16 @@ impl Visit {
 /// through handoff. A returned slot must never keep its frontier alive.
 #[derive(Debug)]
 #[must_use]
-pub(crate) struct DiscoveryHold(std::sync::Weak<Frontier>);
+pub(crate) struct DiscoveryGuard(std::sync::Weak<Frontier>);
 
-impl Drop for DiscoveryHold {
+impl Drop for DiscoveryGuard {
     fn drop(&mut self) {
         if let Some(frontier) = self.0.upgrade() {
             let last = {
                 let mut state = frontier.state.lock();
-                debug_assert_ne!(state.discovering, 0);
-                state.discovering -= 1;
-                state.discovering == 0
+                debug_assert_ne!(state.active_discoveries, 0);
+                state.active_discoveries -= 1;
+                state.active_discoveries == 0
             };
             if last {
                 frontier.notify_waiters();
@@ -230,24 +235,24 @@ impl Drop for DiscoveryHold {
 }
 
 #[derive(Debug)]
-pub(in crate::scan) struct ReadyVisit {
-    needs_grant: bool,
+pub(in crate::scan) struct QueuedSubtree {
+    needs_file_permit: bool,
     rank: Option<Rank>,
-    pub(in crate::scan) work: Visit,
-    step: RegionStep,
+    pub(in crate::scan) subtree: PendingSubtree,
+    step: SubtreeStep,
 }
 
 #[derive(Debug, Default)]
 struct FrontierState {
-    fold: fold::FoldOwner,
+    reduction_owner: ordered_reduction::OrderedReductionOwner,
     prefix: prefix::PrefixQueue,
-    discovery: discovery::Discovery,
-    queue: VecDeque<ReadyVisit>,
-    // Failed speculation owns no grant. Successful visits and existing
+    discovery: discovery::DiscoveryQueue,
+    queued_subtrees: VecDeque<QueuedSubtree>,
+    // Failed speculation owns no file permit. Successful subtrees and existing
     // partition runs must be able to satisfy demand before a retry.
-    retries: VecDeque<ReadyVisit>,
+    open_retries: VecDeque<QueuedSubtree>,
     runs: Vec<Arc<PartitionRun>>,
-    discovering: usize,
+    active_discoveries: usize,
     closed: bool,
     returned: Vec<super::worker::Handoff>,
     output: VecDeque<vortex_array::ArrayRef>,
@@ -256,14 +261,14 @@ struct FrontierState {
 
 impl FrontierState {
     fn is_exhausted(&self) -> bool {
-        (self.closed || self.discovering == 0)
-            && !self.fold.needs_driver()
+        (self.closed || self.active_discoveries == 0)
+            && !self.reduction_owner.needs_driver()
             && self.output.is_empty()
             && self.returned.is_empty()
             && self.prefix.unclaimed == 0
             && self.discovery.unclaimed() == 0
-            && self.queue.is_empty()
-            && self.retries.is_empty()
+            && self.queued_subtrees.is_empty()
+            && self.open_retries.is_empty()
             && self.runs.iter().all(|r| r.cursor.remaining() == 0)
     }
 }
@@ -272,21 +277,21 @@ impl FrontierState {
 /// All ordered delivery draws from one shared head. No retiring worker
 /// can strand a required cursor behind a later, backpressured tail.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-enum Route {
+enum TraversalMode {
     #[default]
     Independent,
-    SequentialFold,
-    Prefix,
+    OrderedReduction,
+    OrderedOutput,
 }
 
 /// Claims and publication share the same lock as exhaustion checks.
 #[derive(Debug, Default)]
 pub struct Frontier {
-    route: Route,
+    traversal_mode: TraversalMode,
     state: Mutex<FrontierState>,
     has_discovery: AtomicBool,
     waiters: WaitQueue,
-    admission: Arc<admission::Admission>,
+    file_permits: Arc<file_permits::FilePermitPool>,
     has_returned: AtomicBool,
     has_output: AtomicBool,
 }
@@ -303,23 +308,23 @@ impl Frontier {
         sequential: bool,
         file_limit: usize,
     ) -> Self {
-        let route = if output.order_buffer().is_some() {
-            Route::Prefix
+        let traversal_mode = if output.order_buffer().is_some() {
+            TraversalMode::OrderedOutput
         } else if sequential {
-            Route::SequentialFold
+            TraversalMode::OrderedReduction
         } else {
-            Route::Independent
+            TraversalMode::Independent
         };
         let frontier = Self {
-            route,
+            traversal_mode,
             ..Self::default()
         };
-        frontier.set_lazy_scout_limit(file_limit);
+        frontier.set_max_active_files_per_scan(file_limit);
         frontier
     }
 
     pub(crate) fn uses_prefix(&self) -> bool {
-        self.route == Route::Prefix
+        self.traversal_mode == TraversalMode::OrderedOutput
     }
 
     /// Snapshots the current frontier notification epoch before checking for work.
@@ -339,52 +344,60 @@ impl Frontier {
         let _ = self.waiters.notify_all();
     }
 
-    pub(crate) fn publish(&self, work: Visit, order: Option<&PriorityOrder>) {
-        let step = RegionStep::for_plan(&work.plan, !work.context.evidence.is_empty());
-        self.queue(work, step, order);
+    pub(crate) fn publish(&self, subtree: PendingSubtree, order: Option<&PriorityOrder>) {
+        let step = SubtreeStep::for_plan(
+            &subtree.plan,
+            !subtree.subtree_context.zone_rechecks.is_empty(),
+        );
+        self.enqueue_subtree(subtree, step, order);
     }
 
-    pub(crate) fn retry_open(&self, mut work: Visit) {
-        work.opening = None;
-        self.queue(work, RegionStep::RetryOpen, None);
+    pub(crate) fn retry_open(&self, mut subtree: PendingSubtree) {
+        subtree.pending_file_permit = None;
+        self.enqueue_subtree(subtree, SubtreeStep::RetryOpen, None);
     }
 
-    fn queue(&self, work: Visit, step: RegionStep, order: Option<&PriorityOrder>) {
-        // Score resident metadata before acquiring the lock. Preserve grant
+    fn enqueue_subtree(
+        &self,
+        subtree: PendingSubtree,
+        step: SubtreeStep,
+        order: Option<&PriorityOrder>,
+    ) {
+        // Score resident metadata before acquiring the lock. Preserve file permit
         // precedence even when the best file has no estimate.
-        let rank = order.map(|po| po.rank(&work.plan));
-        let needs_grant = work.needs_grant();
+        let rank = order.map(|po| po.rank(&subtree.plan));
+        let needs_file_permit = subtree.needs_file_permit();
         let mut state = self.state.lock();
         if state.closed {
             return;
         }
-        // A live grant must never wait behind a visit needing that grant.
-        // When multiple grants exist, prefer completed opens to retries.
-        let admitted = work.admitted();
-        let selected =
-            work.selection.is_some() && (self.lazy_scout_limit() == usize::MAX || !needs_grant);
-        let entry = ReadyVisit {
+        // A live file permit must never wait behind a subtree needing that file permit.
+        // When several permits are live, prefer completed opens to retries.
+        let admitted = subtree.admitted();
+        let selected = subtree.selection.is_some()
+            && (self.max_active_files_per_scan() == usize::MAX || !needs_file_permit);
+        let entry = QueuedSubtree {
             rank,
             step,
-            work,
-            needs_grant,
+            subtree,
+            needs_file_permit,
         };
         if self.uses_prefix() {
             state.prefix.offer_ready(entry);
-        } else if step == RegionStep::RetryOpen {
-            state.retries.push_back(entry);
+        } else if step == SubtreeStep::RetryOpen {
+            state.open_retries.push_back(entry);
         } else if selected {
-            state.queue.push_front(entry);
+            state.queued_subtrees.push_front(entry);
         } else if let (Some(order), Some(rank)) = (order, &entry.rank) {
             // Only compete with immediately eligible completions. Never
             // wait for a better estimate or overtake a required lease.
             let index = if admitted {
                 state
-                    .queue
+                    .queued_subtrees
                     .iter()
                     .take(PriorityOrder::WINDOW)
                     .take_while(|other| {
-                        !other.needs_grant
+                        !other.needs_file_permit
                             && other
                                 .rank
                                 .as_ref()
@@ -392,14 +405,14 @@ impl Frontier {
                     })
                     .count()
             } else {
-                state.queue.len()
+                state.queued_subtrees.len()
                     - state
-                        .queue
+                        .queued_subtrees
                         .iter()
                         .rev()
                         .take(PriorityOrder::WINDOW)
                         .take_while(|other| {
-                            !other.work.admitted()
+                            !other.subtree.admitted()
                                 && other
                                     .rank
                                     .as_ref()
@@ -407,11 +420,11 @@ impl Frontier {
                         })
                         .count()
             };
-            state.queue.insert(index, entry);
+            state.queued_subtrees.insert(index, entry);
         } else if admitted {
-            state.queue.push_front(entry);
+            state.queued_subtrees.push_front(entry);
         } else {
-            state.queue.push_back(entry);
+            state.queued_subtrees.push_back(entry);
         }
         drop(state);
         let _ = self.waiters.notify_one();
@@ -424,7 +437,7 @@ impl Frontier {
         run: Arc<PartitionRun>,
         local: bool,
     ) -> Option<Arc<PartitionRun>> {
-        if self.route == Route::Independent && run.needs_admission() {
+        if self.traversal_mode == TraversalMode::Independent && run.may_need_file_permit() {
             self.push_discovery(run);
             return None;
         }
@@ -462,41 +475,65 @@ impl Frontier {
     /// under a single mutex acquisition and pops it if `predicate` returns `true`.
     pub(super) fn pop_front_if(
         self: &Arc<Self>,
-        predicate: impl FnOnce(u64, RegionStep) -> bool,
-    ) -> Option<(Visit, DiscoveryHold)> {
+        predicate: impl FnOnce(u64, SubtreeStep) -> bool,
+    ) -> Option<(PendingSubtree, DiscoveryGuard)> {
         let mut state = self.state.lock();
-        let queue = if state.queue.is_empty() {
-            if state.retries.is_empty() || state.runs.iter().any(|run| run.cursor.remaining() != 0)
+        let queue = if state.queued_subtrees.is_empty() {
+            if state.open_retries.is_empty()
+                || state.runs.iter().any(|run| run.cursor.remaining() != 0)
             {
                 return None;
             }
-            &mut state.retries
+            &mut state.open_retries
         } else {
-            &mut state.queue
+            &mut state.queued_subtrees
         };
-        let visit = queue.front()?;
-        if !predicate(visit.work.context.placement.delivery().start, visit.step) {
+        let queued_subtree = queue.front()?;
+        if !predicate(
+            queued_subtree
+                .subtree
+                .subtree_context
+                .row_placement
+                .delivery()
+                .start,
+            queued_subtree.step,
+        ) {
             return None;
         }
-        let permit = self.reserve(visit.needs_grant, false)?;
-        let mut work = queue.pop_front()?.work;
-        if let Some(grant) = permit {
-            work.opening = Some(grant);
+        let pending_file_permit =
+            self.try_acquire_file_permit(queued_subtree.needs_file_permit, false)?;
+        let mut subtree = queue.pop_front()?.subtree;
+        if let Some(file_permit) = pending_file_permit {
+            subtree.pending_file_permit = Some(file_permit);
         }
-        Some((work, self.hold(&mut state)))
+        Some((subtree, self.discovery_guard(&mut state)))
     }
 
-    pub(super) fn publishing(self: &Arc<Self>) -> DiscoveryHold {
-        self.hold(&mut self.state.lock())
+    pub(crate) fn begin_child(
+        self: &Arc<Self>,
+        run: &PartitionRun,
+        ordinal: usize,
+    ) -> Option<(Option<Arc<FilePermit>>, DiscoveryGuard)> {
+        let mut state = self.state.lock();
+        let file_permit = self.try_acquire_file_permit(
+            self.traversal_mode == TraversalMode::OrderedReduction
+                && run.needs_file_permit(ordinal),
+            false,
+        )?;
+        Some((file_permit, self.discovery_guard(&mut state)))
     }
 
-    fn hold(self: &Arc<Self>, state: &mut FrontierState) -> DiscoveryHold {
-        state.discovering += 1;
-        DiscoveryHold(Arc::downgrade(self))
+    pub(super) fn publishing(self: &Arc<Self>) -> DiscoveryGuard {
+        self.discovery_guard(&mut self.state.lock())
+    }
+
+    fn discovery_guard(self: &Arc<Self>, state: &mut FrontierState) -> DiscoveryGuard {
+        state.active_discoveries += 1;
+        DiscoveryGuard(Arc::downgrade(self))
     }
 
     /// Claims an unowned `PartitionRun` first, or bisect-steals the owned `PartitionRun` with the
-    /// maximum remaining items (`>= 2`), strictly preferring outer `is_lazy_parent` file runs
+    /// maximum remaining items (`>= 2`), strictly preferring outer runs that may open files
     /// over already-open intra-file chunk runs so multi-file scans preserve per-worker file
     /// locality (`GroupValuesBytesView`) until the end-of-table tail!
     /// Unordered discovery has a separate queue and never participates in stealing.
@@ -606,10 +643,10 @@ impl Frontier {
         pending
     }
 
-    /// Discard queued references before waking peers. Grant destructors
+    /// Discard queued references before waking peers. File permit destructors
     /// can wake host executors and must run outside the queue lock.
     pub(crate) fn close(&self) {
-        let (fold, discarded) = {
+        let (ordered_reduction, discarded) = {
             let mut state = self.state.lock();
             if state.closed {
                 return;
@@ -618,10 +655,10 @@ impl Frontier {
             self.has_discovery.store(false, Ordering::Release);
             self.has_returned.store(false, Ordering::Release);
             (
-                std::mem::take(&mut state.fold),
+                std::mem::take(&mut state.reduction_owner),
                 (
-                    std::mem::take(&mut state.queue),
-                    std::mem::take(&mut state.retries),
+                    std::mem::take(&mut state.queued_subtrees),
+                    std::mem::take(&mut state.open_retries),
                     std::mem::take(&mut state.runs),
                     std::mem::take(&mut state.discovery),
                     std::mem::take(&mut state.prefix),
@@ -629,7 +666,7 @@ impl Frontier {
                 ),
             )
         };
-        fold.wake_peers();
+        ordered_reduction.wake_peers();
         drop(discarded);
         self.notify_waiters();
     }
@@ -639,26 +676,26 @@ impl Frontier {
     #[must_use]
     pub fn unclaimed_work(&self) -> usize {
         let state = self.state.lock();
-        let queued = state.queue.len() as u128
-            + state.retries.len() as u128
+        let queued = state.queued_subtrees.len() as u128
+            + state.open_retries.len() as u128
             + state.prefix.unclaimed
             + state.discovery.unclaimed()
             + state.returned.len() as u128
             + state.output.len() as u128
-            + u128::from(state.fold.needs_driver());
+            + u128::from(state.reduction_owner.needs_driver());
         let queued = usize::try_from(queued).unwrap_or(usize::MAX);
         state.runs.iter().fold(queued, |count, run| {
             count.saturating_add(run.cursor.remaining())
         })
     }
 
-    /// Returns `true` if there is unclaimed work or an active scout that may still produce work.
+    /// Returns `true` if there is unclaimed work or an active discovery operation that may still publish work.
     #[must_use]
     pub fn has_unclaimed_work(&self) -> bool {
         !self.is_exhausted()
     }
 
-    /// Returns `true` if the frontier is empty and no scouts are actively expanding.
+    /// An empty frontier is exhausted once discovery has finished or input is closed.
     #[must_use]
     pub fn is_exhausted(&self) -> bool {
         self.state.lock().is_exhausted()
@@ -674,8 +711,8 @@ mod tests {
     use vortex_error::VortexResult;
 
     use super::{
-        DiscoveryClaim, Frontier, PartitionRun, Placement, PriorityOrder, RegionContext, Selection,
-        Visit,
+        DiscoveryResult, Frontier, PartitionRun, PendingSubtree, PriorityOrder, RowPlacement,
+        SubtreeContext, SubtreeSelection,
     };
     use crate::plan::{
         AggRequest, ConstantLeaf, IoCx, LazyLayout, LazyNode, Plan, RowSet, SeekGranularity, root,
@@ -733,20 +770,24 @@ mod tests {
         let order = PriorityOrder::descending(root().bind(&dtype)?);
         for cap in [usize::MAX, 5] {
             let frontier = Arc::new(Frontier::new());
-            frontier.set_lazy_scout_limit(cap);
+            frontier.set_max_active_files_per_scan(cap);
             frontier.publish(
-                Visit {
+                PendingSubtree {
                     plan: ConstantLeaf::new(Scalar::from(1_i32), 1).into_plan(),
-                    context: RegionContext {
-                        placement: Placement::root(0, crate::plan::RowDomain::Exact(1), false),
+                    subtree_context: SubtreeContext {
+                        row_placement: RowPlacement::root(
+                            0,
+                            crate::plan::RowDomain::Exact(1),
+                            false,
+                        ),
                         ..Default::default()
                     },
-                    satisfaction: Default::default(),
+                    conjunct_satisfaction: Default::default(),
                     cache: None,
-                    opening: None,
-                    selection: Some(Selection {
-                        rows: RowSet::from_range(0..1),
-                        opaque: false,
+                    pending_file_permit: None,
+                    selection: Some(SubtreeSelection {
+                        live_rows: RowSet::from_range(0..1),
+                        has_opaque_deletes: false,
                     }),
                 },
                 None,
@@ -766,16 +807,20 @@ mod tests {
                     dtype: dtype.clone(),
                     score,
                 })));
-                let context = RegionContext {
-                    placement: Placement::root(start, crate::plan::RowDomain::Exact(16), false),
-                    resources: super::admission::RegionResources {
-                        file: frontier.reserve(true, false).unwrap(),
+                let subtree_context = SubtreeContext {
+                    row_placement: RowPlacement::root(
+                        start,
+                        crate::plan::RowDomain::Exact(16),
+                        false,
+                    ),
+                    resources: super::subtree::SubtreeResources {
+                        file_permit: frontier.try_acquire_file_permit(true, false).unwrap(),
                         ..Default::default()
                     },
                     ..Default::default()
                 };
                 frontier.publish(
-                    Visit::whole(plan, Default::default(), context),
+                    PendingSubtree::whole(plan, Default::default(), subtree_context),
                     Some(&order),
                 );
             }
@@ -788,8 +833,11 @@ mod tests {
                     .is_some()
             );
             for start in [48, 16, 0, 32, 64] {
-                let (work, _hold) = frontier.pop_front_if(|_, _| true).unwrap();
-                assert_eq!(work.context.placement.delivery().start, start);
+                let (subtree, _discovery_guard) = frontier.pop_front_if(|_, _| true).unwrap();
+                assert_eq!(
+                    subtree.subtree_context.row_placement.delivery().start,
+                    start
+                );
             }
             assert!(frontier.is_exhausted());
         }
@@ -846,13 +894,13 @@ mod tests {
             (run.child(first).unwrap(), 63..68, 3..4),
             (tail.child(last).unwrap(), 3..13, 1..2),
         ] {
-            assert_eq!(child.local.unwrap().rows(), span);
+            assert_eq!(child.parent_row_span.unwrap().rows(), span);
             let selection = child
                 .selection(&mut Default::default(), &mut Default::default())
                 .unwrap()
                 .unwrap();
-            assert_eq!(selection.rows, RowSet::from_range(rows));
-            assert!(selection.opaque);
+            assert_eq!(selection.live_rows, RowSet::from_range(rows));
+            assert!(selection.has_opaque_deletes);
         }
     }
 
@@ -898,26 +946,28 @@ mod tests {
             })
             .collect();
         let frontier = Arc::new(Frontier::new());
-        frontier.set_lazy_scout_limit(2);
+        frontier.set_max_active_files_per_scan(2);
         frontier.push_discovery(run(children, SeekGranularity::Row));
-        let DiscoveryClaim::Child(_, 0, held, hold) = frontier.discover(true) else {
+        let DiscoveryResult::Child(_, 0, held, discovery_guard) = frontier.discover(true) else {
             panic!("first file")
         };
-        drop(hold);
+        drop(discovery_guard);
         for next in 1..100 {
             assert!(frontier.steal_run().is_none());
-            let DiscoveryClaim::Child(_, index, _grant, hold) = frontier.discover(true) else {
+            let DiscoveryResult::Child(_, index, _file_permit, discovery_guard) =
+                frontier.discover(true)
+            else {
                 panic!("next file")
             };
             assert_eq!(index, next);
             if next < 99 {
-                assert!(matches!(frontier.discover(true), DiscoveryClaim::Blocked));
+                assert!(matches!(frontier.discover(true), DiscoveryResult::Blocked));
             }
-            drop(hold);
+            drop(discovery_guard);
         }
         drop(held);
         assert!(frontier.is_exhausted());
-        assert_eq!(frontier.lazy_scout_counts(), (0, 2));
+        assert_eq!(frontier.file_permit_counts(), (0, 2));
     }
 
     #[test]

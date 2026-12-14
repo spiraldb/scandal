@@ -261,7 +261,7 @@ pub(crate) struct PendingResultCacheMeta {
 pub(crate) struct LeaseState {
     pub(crate) lease: Lease,
     pub(crate) aggregate_inputs: Option<Box<super::AggregateInputs>>,
-    pub(crate) satisfaction: SatisfactionVec,
+    pub(crate) conjunct_satisfaction: SatisfactionVec,
     pub(crate) selection: SelectionState,
     pub(crate) evaluated_col_evidence: FxHashSet<(usize, FieldPath, u64)>,
     pub(crate) unnest_resume: Option<UnnestResume>,
@@ -282,10 +282,10 @@ pub(crate) struct LeaseState {
 
 impl LeaseState {
     #[must_use]
-    pub(crate) fn new(lease: Lease, satisfaction: SatisfactionVec) -> Self {
+    pub(crate) fn new(lease: Lease, conjunct_satisfaction: SatisfactionVec) -> Self {
         Self {
             lease,
-            satisfaction,
+            conjunct_satisfaction,
             selection: SelectionState::default(),
             evaluated_col_evidence: FxHashSet::default(),
             unnest_resume: None,

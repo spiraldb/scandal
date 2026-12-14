@@ -53,7 +53,7 @@ impl ReadyCompute {
             ComputeTask::Partial(work) => return work.execute(self.row_start, exec_ctx),
         };
 
-        let grant = state.lease.lease_evidence.resources.file.clone();
+        let file_permit = state.lease.subtree_context.resources.file_permit.clone();
         let outcome = match kind {
             ComputeKind::FilterStep {
                 order,
@@ -90,7 +90,7 @@ impl ReadyCompute {
                         drop(bufs);
                         drop(state);
                         return Ok(Computed {
-                            grant,
+                            file_permit,
                             outcome: Box::new(ComputeOutcome::Pruned {
                                 row_range,
                                 kv_empty_filter: None,
@@ -121,7 +121,7 @@ impl ReadyCompute {
 
                 let mut cur_step = step;
                 if survived {
-                    if let Some(slot) = state.satisfaction.get_mut(c_idx) {
+                    if let Some(slot) = state.conjunct_satisfaction.get_mut(c_idx) {
                         *slot = ConjunctSatisfaction::satisfied_for(
                             runtime
                                 .conjunct_dyn_gens
@@ -162,7 +162,7 @@ impl ReadyCompute {
                             drop(bufs);
                             drop(state);
                             return Ok(Computed {
-                                grant,
+                                file_permit,
                                 outcome: Box::new(outcome),
                             });
                         }
@@ -291,7 +291,7 @@ impl ReadyCompute {
                             exec_ctx,
                         )?;
                         if survived {
-                            if let Some(slot) = state.satisfaction.get_mut(c_idx) {
+                            if let Some(slot) = state.conjunct_satisfaction.get_mut(c_idx) {
                                 *slot = ConjunctSatisfaction::satisfied_for(
                                     runtime
                                         .conjunct_dyn_gens
@@ -326,12 +326,12 @@ impl ReadyCompute {
                                     drop(bufs);
                                     drop(state);
                                     return Ok(Computed {
-                                        grant,
+                                        file_permit,
                                         outcome: Box::new(outcome),
                                     });
                                 }
                                 return Ok(Computed {
-                                    grant,
+                                    file_permit,
                                     outcome: Box::new(ComputeOutcome::FilterStep {
                                         state,
                                         order,
@@ -348,7 +348,7 @@ impl ReadyCompute {
                         drop(bufs);
                         drop(state);
                         return Ok(Computed {
-                            grant,
+                            file_permit,
                             outcome: Box::new(ComputeOutcome::Pruned {
                                 row_range,
                                 kv_empty_filter: None,
@@ -403,7 +403,7 @@ impl ReadyCompute {
                     exec_ctx,
                 )?;
                 if survived {
-                    if let Some(slot) = state.satisfaction.get_mut(c_idx) {
+                    if let Some(slot) = state.conjunct_satisfaction.get_mut(c_idx) {
                         *slot = ConjunctSatisfaction::satisfied_for(
                             runtime
                                 .conjunct_dyn_gens
@@ -442,7 +442,7 @@ impl ReadyCompute {
                             drop(bufs);
                             drop(state);
                             return Ok(Computed {
-                                grant,
+                                file_permit,
                                 outcome: Box::new(outcome),
                             });
                         }
@@ -795,7 +795,7 @@ impl ReadyCompute {
         };
 
         Ok(Computed {
-            grant,
+            file_permit,
             outcome: Box::new(outcome),
         })
     }
@@ -855,7 +855,11 @@ fn execute_single_filter_step(
                     let referenced = bp.conjuncts[next_c]
                         .filter_cols
                         .contains_in_dtype(id, root_dtype);
-                    referenced && state.satisfaction.get(next_c).is_none_or(|s| !s.is_all())
+                    referenced
+                        && state
+                            .conjunct_satisfaction
+                            .get(next_c)
+                            .is_none_or(|s| !s.is_all())
                 });
                 if in_decode || in_later {
                     state
@@ -884,7 +888,7 @@ fn execute_single_filter_step(
         }
         if matches!(full_eval_mask, Mask::AllFalse(_))
             && !matches!(
-                state.satisfaction.get(c_idx),
+                state.conjunct_satisfaction.get(c_idx),
                 Some(ConjunctSatisfaction::Partial(_))
             )
         {
@@ -894,16 +898,17 @@ fn execute_single_filter_step(
         let active_mask = active_rows
             .slice_to_mask(0..morsel_rows)
             .unwrap_or_else(|| Mask::new_false(morsel_len));
-        let combined =
-            if let Some(ConjunctSatisfaction::Partial(sat_rs)) = state.satisfaction.get(c_idx) {
-                let sat_mask = sat_rs
-                    .slice_to_mask(0..morsel_rows)
-                    .unwrap_or_else(|| Mask::new_false(morsel_len));
-                (&full_eval_mask.to_bit_buffer() | &sat_mask.to_bit_buffer())
-                    & &active_mask.to_bit_buffer()
-            } else {
-                &full_eval_mask.to_bit_buffer() & &active_mask.to_bit_buffer()
-            };
+        let combined = if let Some(ConjunctSatisfaction::Partial(sat_rs)) =
+            state.conjunct_satisfaction.get(c_idx)
+        {
+            let sat_mask = sat_rs
+                .slice_to_mask(0..morsel_rows)
+                .unwrap_or_else(|| Mask::new_false(morsel_len));
+            (&full_eval_mask.to_bit_buffer() | &sat_mask.to_bit_buffer())
+                & &active_mask.to_bit_buffer()
+        } else {
+            &full_eval_mask.to_bit_buffer() & &active_mask.to_bit_buffer()
+        };
         let surv = combined.true_count();
         let active_len = usize::try_from(active_rows.len()).unwrap_or(1).max(1);
         let sel_ppm = (surv * 1_000_000)
@@ -922,7 +927,7 @@ fn execute_single_filter_step(
                     bp,
                     decode_cols,
                     &order[step + 1..],
-                    &state.satisfaction,
+                    &state.conjunct_satisfaction,
                     state.lease.plan.dtype(),
                 );
                 if state
@@ -1068,7 +1073,7 @@ fn execute_single_filter_step(
                     bp,
                     decode_cols,
                     &order[step + 1..],
-                    &state.satisfaction,
+                    &state.conjunct_satisfaction,
                     state.lease.plan.dtype(),
                 );
                 state.selection.col_cache.narrow_rows_live(
@@ -1122,7 +1127,7 @@ fn execute_single_filter_step(
                 bp,
                 decode_cols,
                 &order[step + 1..],
-                &state.satisfaction,
+                &state.conjunct_satisfaction,
                 state.lease.plan.dtype(),
             );
             state.selection.col_cache.narrow_rows_live(
@@ -1207,7 +1212,7 @@ fn run_sync_filter_loop(
         let next_step = *cur_step + 1;
         let next_c = order[next_step];
         if state
-            .satisfaction
+            .conjunct_satisfaction
             .get(next_c)
             .is_some_and(ConjunctSatisfaction::is_all)
         {
@@ -1296,7 +1301,7 @@ fn run_sync_filter_loop(
                 if !survived {
                     return Ok(false);
                 }
-                if let Some(slot) = state.satisfaction.get_mut(next_c) {
+                if let Some(slot) = state.conjunct_satisfaction.get_mut(next_c) {
                     *slot = ConjunctSatisfaction::satisfied_for(
                         runtime
                             .conjunct_dyn_gens
@@ -1308,11 +1313,11 @@ fn run_sync_filter_loop(
             }
         }
         let next_eval_rows = state
-            .satisfaction
+            .conjunct_satisfaction
             .get(next_c)
             .map_or_else(|| active_rows.clone(), |s| s.unsatisfied_rows(active_rows));
         if next_eval_rows.is_empty() {
-            if let Some(slot) = state.satisfaction.get_mut(next_c) {
+            if let Some(slot) = state.conjunct_satisfaction.get_mut(next_c) {
                 *slot = ConjunctSatisfaction::satisfied_for(
                     runtime
                         .conjunct_dyn_gens
@@ -1419,7 +1424,7 @@ fn run_sync_filter_loop(
         if !survived {
             return Ok(false);
         }
-        if let Some(slot) = state.satisfaction.get_mut(next_c) {
+        if let Some(slot) = state.conjunct_satisfaction.get_mut(next_c) {
             *slot = ConjunctSatisfaction::satisfied_for(
                 runtime
                     .conjunct_dyn_gens
@@ -1442,7 +1447,10 @@ fn try_chain_decode_lease(
     if bp.is_aggregate()
         || bp.is_group_by()
         || bp.is_unnest()
-        || !state.satisfaction.iter().all(ConjunctSatisfaction::is_all)
+        || !state
+            .conjunct_satisfaction
+            .iter()
+            .all(ConjunctSatisfaction::is_all)
     {
         return Ok(None);
     }

@@ -9,14 +9,14 @@ mod tests;
 use self::Purpose::{Demand, FirstReady, Metadata, Overlap};
 use self::WorkSource::{Discovery, OrderedPrefix, Partition, ReadyRegion, SharedRun};
 use crate::kernel::admission::AdmissionWindow;
-use crate::scan::planner::regions::{Feedback, RegionDemand, RegionStep};
+use crate::scan::planner::traversal::{Feedback, SubtreeStep, TraversalConstraints};
 use crate::scan::steal::DequeSummary;
 
 pub(in crate::scan) const MIN_PENDING_BYTES: usize = 4096;
 
-// Bound the number of small payloads independently of bytes. Visits can
-// merge, so only the physical scheduler spends object or transport slots.
-const MAX_PIPELINED_VISITS: usize = 128;
+// Bound the number of small payloads independently of bytes. Logical reads can
+// coalesce, so only the physical scheduler spends object or transport slots.
+const MAX_PIPELINED_TASKS: usize = 128;
 
 /// Which obligation was advanced by the most recent successful claim.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,17 +81,17 @@ pub(in crate::scan) struct Resources {
 }
 
 /// A turn grants payload and file capacity separately. A rejected
-/// payload still leaves a possible metadata offer for the same visit.
+/// payload still leaves a possible metadata offer for the same subtree.
 #[derive(Clone, Copy, Debug)]
 pub(in crate::scan) struct Admission {
-    demand: RegionDemand,
+    demand: TraversalConstraints,
     payload: Result<Purpose, AdmissionStop>,
     pub allow_file: bool,
     lazy_capacity: bool,
 }
 
 impl Admission {
-    pub fn demand(demand: RegionDemand) -> Self {
+    pub fn demand(demand: TraversalConstraints) -> Self {
         Self {
             demand,
             payload: Ok(Demand),
@@ -115,7 +115,7 @@ impl Admission {
 
     /// A worker can inherit later pending reads while the earliest
     /// continuation is ready. Only that head may cross a closed window.
-    pub fn pioneer(demand: RegionDemand, stop: AdmissionStop) -> Self {
+    pub fn pioneer(demand: TraversalConstraints, stop: AdmissionStop) -> Self {
         debug_assert!(demand.prefix);
         Self {
             demand,
@@ -148,11 +148,13 @@ impl Admission {
         self.payload
     }
 
-    pub fn admits(self, step: RegionStep) -> Result<(), AdmissionStop> {
+    pub fn admits(self, step: SubtreeStep) -> Result<(), AdmissionStop> {
         match self.payload? {
             Demand => Ok(()),
-            _ if step == RegionStep::RetryOpen => Err(AdmissionStop::AwaitFeedback),
-            _ if !self.lazy_capacity && step == RegionStep::Expand => Err(AdmissionStop::FileGrant),
+            _ if step == SubtreeStep::RetryOpen => Err(AdmissionStop::AwaitFeedback),
+            _ if !self.lazy_capacity && step == SubtreeStep::Expand => {
+                Err(AdmissionStop::FileGrant)
+            }
             Overlap if self.demand.feedback.can_skip(step) => Err(AdmissionStop::AwaitFeedback),
             _ => Ok(()),
         }
@@ -215,7 +217,7 @@ impl RunScheduler {
         &self,
         turn: &Turn,
         pipeline: Pipeline,
-        demand: RegionDemand,
+        demand: TraversalConstraints,
         resources: Resources,
         cold_filter: impl FnOnce() -> bool,
     ) -> Result<Admission, AdmissionStop> {
@@ -238,7 +240,7 @@ impl RunScheduler {
             MIN_PENDING_BYTES,
         );
         // An open cannot make progress on behalf of an unrelated ready
-        // region. A grant gates the next open, never that region's demand.
+        // subtree. A file permit gates the next open, never that subtree's demand.
         let waiting = if demand.feedback == Feedback::None && resources.file_slots > 1 {
             pipeline.opening
         } else {
@@ -282,16 +284,16 @@ impl RunScheduler {
     ) -> Result<Purpose, AdmissionStop> {
         // The shared byte check already covers all retained work. Only
         // constrain the number of payloads here. An unobserved filter
-        // gets the current visit and one successor before feedback.
+        // gets the current subtree and one successor before feedback.
         // Pending lease evidence, cache and nested work may turn into
-        // payload without another claim. Scouts have their own allowance.
+        // payload without another claim. Metadata opens have a separate allowance.
         debug_assert!(pipeline.opening <= pipeline.work.pending_count);
         let pending = pipeline.work.pending_count - pipeline.opening;
-        let visits = pending.saturating_add(pipeline.work.ready_count);
+        let task_count = pending.saturating_add(pipeline.work.ready_count);
         if limited
             || !self.saw_payload
-            || visits >= MAX_PIPELINED_VISITS
-            || (visits >= 2 && cold_filter())
+            || task_count >= MAX_PIPELINED_TASKS
+            || (task_count >= 2 && cold_filter())
         {
             return Err(AdmissionStop::Window);
         }
@@ -307,11 +309,16 @@ pub(in crate::scan) struct Turn {
 
 impl Turn {
     /// Share a finite local tail once no independent file is available.
-    pub fn local_share_used(&self, visits: usize, workers: usize, low_latency: bool) -> bool {
+    pub fn local_share_used(
+        &self,
+        ordinal_count: usize,
+        workers: usize,
+        low_latency: bool,
+    ) -> bool {
         if workers <= 1 {
             return false;
         }
-        let share = visits.div_ceil(workers).saturating_sub(1);
+        let share = ordinal_count.div_ceil(workers).saturating_sub(1);
         self.claims >= if low_latency { share.min(1) } else { share }
     }
 }

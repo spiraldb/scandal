@@ -52,7 +52,7 @@ impl Worker {
             self.planner.request.keep_opened.clone(),
             if speculative {
                 // A declined batch may still have other published slots.
-                // Drop just this visit's remaining interest on completion.
+                // Drop just this subtree's remaining interest on completion.
                 Arc::new(self.shared.io_scope.speculative_child())
             } else {
                 Arc::clone(&self.shared.io_scope)
@@ -182,7 +182,7 @@ impl Worker {
             .bindings
             .ewma
             .record(c_idx, next_active.len(), active_rows.len().max(1), 0);
-        if let Some(slot) = state.satisfaction.get_mut(c_idx) {
+        if let Some(slot) = state.conjunct_satisfaction.get_mut(c_idx) {
             *slot = ConjunctSatisfaction::satisfied_for(generation);
         }
         next_active

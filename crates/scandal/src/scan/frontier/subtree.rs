@@ -1,0 +1,186 @@
+//! Facts and resources inherited by descendants of a pending subtree.
+use super::{FilePermit, PartitionRun, RowPlacement, ZoneRecheck};
+use crate::plan::{LazyLayout, Plan, RegionIndex, RowSequence};
+use crate::scan::planner::fold::AggregateDemand;
+use parking_lot::Mutex;
+use smallvec::SmallVec;
+use std::sync::Arc;
+
+/// Input order is independent of claim order. Siblings can each start at
+/// row zero when file extents are unknown, so compare physical indices
+/// before comparing slices within the same leaf. Cloning a slice key only
+/// shares its path. Ordinary scans never allocate one.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct SourcePosition {
+    path: Option<Arc<SourcePath>>,
+    slice_row_start: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct SourcePath {
+    scan: Arc<()>,
+    physical_indices: SmallVec<[usize; 4]>,
+}
+
+impl SourcePosition {
+    pub(crate) fn root() -> Self {
+        Self {
+            path: Some(Arc::default()),
+            slice_row_start: 0,
+        }
+    }
+
+    pub(crate) fn same_scan(&self, other: &Self) -> bool {
+        self.path
+            .as_ref()
+            .zip(other.path.as_ref())
+            .is_some_and(|(a, b)| Arc::ptr_eq(&a.scan, &b.scan))
+    }
+
+    fn descend(&mut self, physical_index: usize) {
+        if let Some(path) = &mut self.path {
+            Arc::make_mut(path).physical_indices.push(physical_index);
+        }
+    }
+
+    pub(crate) fn at_row(&self, start: u64) -> Self {
+        Self {
+            path: self.path.clone(),
+            slice_row_start: start,
+        }
+    }
+}
+
+/// Values inherited by subtrees, payloads, pending operations and stolen work.
+/// Zone rechecks track the last dynamic generations applied to retained zone evidence.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SubtreeContext {
+    pub(crate) row_placement: RowPlacement,
+    pub(crate) index: Option<Arc<dyn RegionIndex>>,
+    pub(crate) aggregates: AggregateDemand,
+    pub(crate) position: SourcePosition,
+    /// A physical child may have its own exact extent without covering the scan.
+    pub(crate) partitioned: bool,
+    pub(crate) zone_rechecks: SmallVec<[ZoneRecheck; 1]>,
+    /// A ranked span keeps its owner's row origin. Credit only zone starts
+    /// within this particular subtree when a dynamic proof advances.
+    pub(crate) owner_row_offset: u64,
+    pub(super) hints: Option<Arc<super::run_source::ZoneHints>>,
+    pub(crate) resources: SubtreeResources,
+}
+
+/// Ownership moves with execution. A traversal cursor can outlive its shared resources.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SubtreeResources {
+    pub(crate) file_permit: Option<Arc<FilePermit>>,
+    /// Retain a racing filter page only until its subtree is pruned or consumed.
+    pub(crate) speculative: Option<Arc<(Option<crate::io::ReadBatch>, crate::io::IoScope)>>,
+}
+
+impl SubtreeContext {
+    pub(crate) fn root(plan: &Plan, reverse: bool, index: Option<Arc<dyn RegionIndex>>) -> Self {
+        Self {
+            row_placement: RowPlacement::root(0, plan.row_domain(), reverse),
+            index,
+            ..Self::default()
+        }
+    }
+
+    /// Transparent wrappers keep their physical domain even when they
+    /// restrict the live selection. Bind once at the first compacting
+    /// expansion or terminal, after crossing any directory boundaries.
+    pub(crate) fn bind_index(&mut self, plan: &mut Arc<Plan>, root_deletes: bool) {
+        if self.index.is_none() {
+            return;
+        }
+        match plan.as_ref() {
+            Plan::RowSequence(_) | Plan::Indexed { .. } | Plan::Deleted { .. } => return,
+            Plan::Lazy(node)
+                if !root_deletes
+                    && (matches!(
+                        node.layout(),
+                        LazyLayout::Descriptor(_) | LazyLayout::ResidentDirectory(_)
+                    )) =>
+            {
+                return;
+            }
+            _ => {}
+        }
+        if let Some(index) = self.index.take()
+            && let RowPlacement::Root { span, .. } = self.row_placement
+            && let Some(evidence) = index.bind(span.rows())
+        {
+            *plan = Arc::new(Plan::Indexed {
+                data: Arc::clone(plan),
+                evidence,
+            });
+        }
+    }
+}
+
+/// A split shares the outstanding claim count. Stale cursors may outlive
+/// their last claim, so the final child takes the run's reference.
+#[derive(Debug)]
+pub(super) struct SharedRunResources {
+    remaining_children: usize,
+    resources: SubtreeResources,
+}
+
+impl PartitionRun {
+    pub(super) fn share_resources(mut self) -> Self {
+        let resources = std::mem::take(&mut self.subtree_context.resources);
+        let remaining_children = self.claim_count();
+        if remaining_children != 0
+            && (resources.file_permit.is_some() || resources.speculative.is_some())
+        {
+            self.shared_resources = Some(Arc::new(Mutex::new(SharedRunResources {
+                remaining_children,
+                resources,
+            })));
+        }
+        self
+    }
+
+    pub(crate) fn child_context(
+        &self,
+        physical_index: usize,
+        row_placement: RowPlacement,
+    ) -> SubtreeContext {
+        let mut subtree_context = self.subtree_context.clone();
+        subtree_context.partitioned = true;
+        subtree_context.position.descend(physical_index);
+        subtree_context.row_placement = row_placement;
+        if let Some(shared) = &self.shared_resources {
+            let mut shared_resources = shared.lock();
+            debug_assert!(shared_resources.remaining_children > 0);
+            shared_resources.remaining_children -= 1;
+            subtree_context.resources = if shared_resources.remaining_children == 0 {
+                std::mem::take(&mut shared_resources.resources)
+            } else {
+                shared_resources.resources.clone()
+            };
+        }
+        subtree_context
+    }
+
+    pub(crate) fn may_need_file_permit(&self) -> bool {
+        self.is_lazy_parent
+            && self
+                .shared_resources
+                .as_ref()
+                .is_none_or(|c| c.lock().resources.file_permit.is_none())
+    }
+
+    pub(super) fn needs_file_permit(&self, ordinal: usize) -> bool {
+        self.may_need_file_permit()
+            && match self.source.children() {
+                None => false,
+                Some(RowSequence::Stored(children)) => {
+                    children.needs_file_permit(self.physical_index(ordinal))
+                }
+                // A sequence may reveal a file only after materialization. Reserve
+                // before advancing its cursor to bound discovery on virtual tables.
+                Some(RowSequence::OnDemand(_)) => self.is_lazy_parent,
+            }
+    }
+}

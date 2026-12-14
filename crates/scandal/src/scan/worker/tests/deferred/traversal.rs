@@ -1,4 +1,4 @@
-//! Visit ownership and physical extent across metadata and payload boundaries.
+//! PendingSubtree ownership and physical extent across metadata and payload boundaries.
 use super::*;
 use crate::format::KeepOpened;
 use crate::plan::{FileDiscovery, PruneDecision};

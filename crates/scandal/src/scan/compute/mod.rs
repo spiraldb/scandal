@@ -206,7 +206,7 @@ impl ReadyCompute {
 }
 
 pub(super) struct Computed {
-    pub(super) grant: Option<super::frontier::LazyScoutPermit>,
+    pub(super) file_permit: Option<Arc<super::frontier::FilePermit>>,
     pub(crate) outcome: Box<ComputeOutcome>,
 }
 
@@ -242,7 +242,7 @@ impl LeaseRuntime {
     pub(crate) fn row_idx_base(&self, lease: &Lease) -> u64 {
         self.bindings
             .row_idx_offset
-            .saturating_add(lease.lease_evidence.placement.physical().start)
+            .saturating_add(lease.subtree_context.row_placement.physical().start)
     }
 
     #[inline]
@@ -256,7 +256,7 @@ impl LeaseRuntime {
 
     #[inline]
     pub(crate) fn needs_residual_filter(&self, state: &LeaseState) -> bool {
-        self.has_unsatisfied_conjuncts(&state.satisfaction)
+        self.has_unsatisfied_conjuncts(&state.conjunct_satisfaction)
     }
 
     #[inline]

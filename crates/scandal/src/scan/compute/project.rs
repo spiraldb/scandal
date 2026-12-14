@@ -72,7 +72,7 @@ pub(crate) fn execute_decode_lease(
         let bp = &runtime.bindings.blueprint;
         let position = state
             .lease
-            .lease_evidence
+            .subtree_context
             .position
             .at_row(state.lease.row_range().start);
         let mut rows = live_rows_orig;

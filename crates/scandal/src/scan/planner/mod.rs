@@ -7,8 +7,8 @@
 //! and outputs to a projection or a guarded shortcut with a decode fallback.
 
 pub(super) mod progress;
-pub(super) mod regions;
 mod state;
+pub(super) mod traversal;
 pub(super) use state::Planner;
 
 pub(super) mod expansion;
@@ -109,9 +109,9 @@ impl EvidenceScope {
         idx: usize,
         conjunct: &CompiledConjunct,
         dynamic: Option<&CachedDynamicProofs>,
-        satisfaction: &[ConjunctSatisfaction],
+        conjunct_satisfaction: &[ConjunctSatisfaction],
     ) -> Option<EvidenceBinding> {
-        if satisfaction
+        if conjunct_satisfaction
             .get(idx)
             .is_some_and(|sat| sat.covers_at(|| dynamic.map(|p| p.dyn_gen)))
         {
@@ -178,13 +178,13 @@ impl Planner {
         &self,
         idx: usize,
         scope: EvidenceScope,
-        satisfaction: &[ConjunctSatisfaction],
+        conjunct_satisfaction: &[ConjunctSatisfaction],
     ) -> Option<EvidenceBinding> {
         scope.bind(
             idx,
             &self.request.blueprint().conjuncts[idx],
             self.proofs.get(idx).and_then(Option::as_ref),
-            satisfaction,
+            conjunct_satisfaction,
         )
     }
 }

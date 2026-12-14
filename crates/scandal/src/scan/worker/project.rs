@@ -12,10 +12,10 @@ impl Worker {
         if let Some((target, parents)) = FieldDemand::physical_list(
             self.planner.request.blueprint(),
             &state.lease.plan,
-            self.planner.residuals(&state.satisfaction),
+            self.planner.residuals(&state.conjunct_satisfaction),
         )? {
             if let Some(columns) = parents {
-                self.ensure_satisfaction_len(&mut state.satisfaction);
+                self.ensure_satisfaction_len(&mut state.conjunct_satisfaction);
                 return self.project_columns(
                     state,
                     ProjectInput::Parents {
@@ -33,10 +33,10 @@ impl Worker {
             projection,
         } = FieldDemand::choose(
             self.planner.request.blueprint(),
-            self.planner.residuals(&state.satisfaction),
+            self.planner.residuals(&state.conjunct_satisfaction),
         );
         if projection == Projection::FoldAggregates
-            || !state.lease.lease_evidence.aggregates.shared()
+            || !state.lease.subtree_context.aggregates.shared()
         {
             let residual = projection == Projection::Decode;
             if self.plan_aggregate_inputs(&mut state, residual)? {
@@ -48,7 +48,9 @@ impl Worker {
                     inputs.columns = self.planner.request.blueprint().masks.with_filters(
                         &inputs.columns,
                         state.lease.plan.dtype(),
-                        self.planner.residuals(&state.satisfaction).remaining(),
+                        self.planner
+                            .residuals(&state.conjunct_satisfaction)
+                            .remaining(),
                     );
                 }
                 needed_cols = inputs.columns.clone();
@@ -117,7 +119,10 @@ impl Worker {
             let mut reqs = Vec::new();
             let bp = self.planner.request.blueprint();
             if let Some(inputs) = &state.aggregate_inputs
-                && !self.planner.residuals(&state.satisfaction).any_remaining()
+                && !self
+                    .planner
+                    .residuals(&state.conjunct_satisfaction)
+                    .any_remaining()
             {
                 for projection in &inputs.projections {
                     if projection.columns.is_empty() {

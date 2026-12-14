@@ -6,22 +6,22 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use vortex_error::{VortexResult, vortex_bail};
 
-use super::{Frontier, LazyScoutPermit, PartitionRun};
+use super::{Frontier, PartitionRun};
 use crate::scan::{ScanAggState, Step};
 use crate::sync::WaitQueue;
 
 #[derive(Debug, Default)]
-pub(super) enum FoldOwner {
+pub(super) enum OrderedReductionOwner {
     #[default]
     Available,
-    // Only peers waiting for ownership subscribe here. A scout completion
-    // or a grant return cannot make a second driver eligible.
+    // Only peers waiting for ownership subscribe here. A metadata open
+    // or a file permit return cannot make a second driver eligible.
     Active(Option<WaitQueue>),
     Paused(ScanAggState),
     Finished,
 }
 
-impl FoldOwner {
+impl OrderedReductionOwner {
     pub(super) fn wake_peers(&self) {
         if let Self::Active(Some(queue)) = self {
             queue.notify_all();
@@ -34,7 +34,7 @@ impl FoldOwner {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(in crate::scan) enum FoldTurn {
+pub(in crate::scan) enum WorkerReductionPhase {
     Bypass,
     Independent { contributed: bool },
     AwaitOwner,
@@ -45,7 +45,7 @@ pub(in crate::scan) enum FoldTurn {
     Collected,
 }
 
-impl FoldTurn {
+impl WorkerReductionPhase {
     pub(in crate::scan) fn before_poll(
         &mut self,
         frontier: &Frontier,
@@ -62,19 +62,19 @@ impl FoldTurn {
         if shared.closed || shared.cancelled {
             return Some(Step::Done);
         }
-        match &mut shared.fold {
-            FoldOwner::Active(queue) => {
+        match &mut shared.reduction_owner {
+            OrderedReductionOwner::Active(queue) => {
                 let waiter = queue.get_or_insert_with(WaitQueue::new).waiter();
                 return Some(Step::Blocked(waiter));
             }
-            FoldOwner::Finished => {
+            OrderedReductionOwner::Finished => {
                 *self = Self::Finished { contributed: false };
                 return Some(Step::Done);
             }
-            FoldOwner::Paused(previous) => std::mem::swap(state, previous),
-            FoldOwner::Available => {}
+            OrderedReductionOwner::Paused(previous) => std::mem::swap(state, previous),
+            OrderedReductionOwner::Available => {}
         }
-        shared.fold = FoldOwner::Active(None);
+        shared.reduction_owner = OrderedReductionOwner::Active(None);
         *self = Self::Driving;
         None
     }
@@ -97,29 +97,30 @@ impl FoldTurn {
     pub(in crate::scan) fn finish(&mut self, frontier: &Frontier) {
         match *self {
             Self::Independent { contributed } => *self = Self::Finished { contributed },
-            Self::Driving => self.release(frontier, FoldOwner::Finished),
+            Self::Driving => self.release(frontier, OrderedReductionOwner::Finished),
             _ => {}
         }
     }
 
     pub(in crate::scan) fn retire(&mut self, frontier: &Frontier, state: &mut ScanAggState) {
         match self {
-            Self::FinalPrefix | Self::Driving => {
-                self.release(frontier, FoldOwner::Paused(std::mem::take(state)))
-            }
+            Self::FinalPrefix | Self::Driving => self.release(
+                frontier,
+                OrderedReductionOwner::Paused(std::mem::take(state)),
+            ),
             _ => {}
         }
     }
 
-    fn release(&mut self, frontier: &Frontier, outcome: FoldOwner) {
-        if matches!(outcome, FoldOwner::Finished) {
+    fn release(&mut self, frontier: &Frontier, outcome: OrderedReductionOwner) {
+        if matches!(outcome, OrderedReductionOwner::Finished) {
             *self = Self::FinalPrefix;
         }
         let mut shared = frontier.state.lock();
         if shared.closed || shared.cancelled {
             return;
         }
-        let previous = std::mem::replace(&mut shared.fold, outcome);
+        let previous = std::mem::replace(&mut shared.reduction_owner, outcome);
         drop(shared);
         previous.wake_peers();
         frontier.notify_waiters();
@@ -128,24 +129,11 @@ impl FoldTurn {
 
 impl Frontier {
     /// Resume the deepest outstanding child first after an owner handoff.
-    pub(crate) fn resume_fold_run(&self) -> Option<Arc<PartitionRun>> {
+    pub(crate) fn resume_ordered_reduction(&self) -> Option<Arc<PartitionRun>> {
         let mut shared = self.state.lock();
         shared.runs.retain(|run| run.cursor.remaining() != 0);
         let run = shared.runs.last()?;
         run.owned.store(true, Ordering::Release);
         Some(Arc::clone(run))
-    }
-
-    pub(crate) fn begin_child(
-        self: &Arc<Self>,
-        run: &PartitionRun,
-        index: usize,
-    ) -> Option<(Option<LazyScoutPermit>, super::DiscoveryHold)> {
-        let mut state = self.state.lock();
-        let permit = self.reserve(
-            self.route == super::Route::SequentialFold && run.needs_grant(index),
-            false,
-        )?;
-        Some((permit, self.hold(&mut state)))
     }
 }

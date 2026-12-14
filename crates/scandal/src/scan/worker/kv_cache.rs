@@ -26,10 +26,10 @@ use crate::cache::{
 use crate::plan::{BoundExpression, ConjunctSatisfaction, LazyNode, Plan, ReadBuffers, RowSet};
 use crate::scan::ScanAggState;
 use crate::scan::compute::{LeaseState, PendingResultCacheMeta};
-use crate::scan::frontier::{RegionContext, SatisfactionVec, SourcePosition};
+use crate::scan::frontier::{SatisfactionVec, SourcePosition, SubtreeContext};
 use crate::split::WindowedPlan;
 
-use super::{DiscoveryHold, PendingNode, PipelineSlot, Visit, Worker};
+use super::{DiscoveryGuard, PendingNode, PendingSubtree, PipelineSlot, Worker};
 
 pub(super) struct ActiveKvLookup {
     fut: BoxFuture<'static, Option<ByteBuffer>>,
@@ -54,8 +54,8 @@ impl fmt::Debug for ActiveKvLookup {
 #[derive(Debug)]
 pub(super) enum KvLookupContinuation {
     LazyResult {
-        visit: Visit,
-        hold: DiscoveryHold,
+        subtree: PendingSubtree,
+        discovery_guard: DiscoveryGuard,
         query: crate::format::Region,
         meta: PendingResultCacheMeta,
     },
@@ -89,11 +89,15 @@ impl Worker {
             && !self.emit_depends_on_global_row_idx()
     }
 
-    fn cacheable_lazy_result(&self, lazy: &Arc<dyn LazyNode>, region: &RegionContext) -> bool {
+    fn cacheable_lazy_result(
+        &self,
+        lazy: &Arc<dyn LazyNode>,
+        subtree_context: &SubtreeContext,
+    ) -> bool {
         // A root can represent the entire scan before its extent is known.
         self.cacheable_result(
             lazy.has_exact_row_count().then(|| lazy.row_count()),
-            !region.partitioned && self.is_lazy_root(lazy),
+            !subtree_context.partitioned && self.is_lazy_root(lazy),
         )
     }
 
@@ -138,7 +142,7 @@ impl Worker {
     /// enclosing evidence state not encoded in `unsatisfied_exprs`).
     pub(super) fn collect_unsatisfied_static_conjuncts(
         &self,
-        satisfaction: &[ConjunctSatisfaction],
+        conjunct_satisfaction: &[ConjunctSatisfaction],
     ) -> Option<Vec<BoundExpression>> {
         let mut out = Vec::new();
         for (idx, conj) in self
@@ -149,7 +153,7 @@ impl Worker {
             .iter()
             .enumerate()
         {
-            match satisfaction.get(idx) {
+            match conjunct_satisfaction.get(idx) {
                 Some(ConjunctSatisfaction::All) => {}
                 Some(ConjunctSatisfaction::AllAtGen(_))
                 | Some(ConjunctSatisfaction::Partial(_)) => return None,
@@ -185,11 +189,11 @@ impl Worker {
         (!self.shared.bindings.crosses_segment(range) && kv.should_lookup(&ctx)).then(|| kv.clone())
     }
 
-    pub(super) fn lookup_visit(
+    pub(super) fn lookup_subtree_result(
         &mut self,
         kv: Arc<ScanKvCache>,
-        visit: Visit,
-        hold: DiscoveryHold,
+        subtree: PendingSubtree,
+        discovery_guard: DiscoveryGuard,
         query: crate::format::Region,
         meta: PendingResultCacheMeta,
     ) -> VortexResult<()> {
@@ -197,8 +201,8 @@ impl Worker {
             &kv,
             meta.key,
             KvLookupContinuation::LazyResult {
-                visit,
-                hold,
+                subtree,
+                discovery_guard,
                 query,
                 meta,
             },
@@ -213,17 +217,16 @@ impl Worker {
     pub(super) fn lazy_result_meta(
         &self,
         lazy: &Arc<dyn LazyNode>,
-        satisfaction: &[ConjunctSatisfaction],
-        retained_evidence: &RegionContext,
+        conjunct_satisfaction: &[ConjunctSatisfaction],
+        subtree_context: &SubtreeContext,
     ) -> Option<PendingResultCacheMeta> {
         let _ = self.kv_cache.as_ref()?;
-        if !self.cacheable_lazy_result(lazy, retained_evidence)
-            || self.shared.output.has_row_limit()
+        if !self.cacheable_lazy_result(lazy, subtree_context) || self.shared.output.has_row_limit()
         {
             return None;
         }
         let plan_id = lazy.cache_identity()?;
-        let unsatisfied = self.collect_unsatisfied_static_conjuncts(satisfaction)?;
+        let unsatisfied = self.collect_unsatisfied_static_conjuncts(conjunct_satisfaction)?;
         let root_dt = self
             .planner
             .request
@@ -259,7 +262,7 @@ impl Worker {
             return Ok(false);
         };
         let lease = &state.lease;
-        let whole_input = !lease.lease_evidence.partitioned
+        let whole_input = !lease.subtree_context.partitioned
             && lease.row_range() == (0..lease.plan.row_count())
             && lease.live_rows.len() == lease.plan.row_count();
         if !self.cacheable_result(Some(lease.live_rows.len()), whole_input)
@@ -291,7 +294,8 @@ impl Worker {
             plan_id = plan_id.with_delete_digest(combined_digest);
         }
 
-        let Some(unsatisfied) = self.collect_unsatisfied_static_conjuncts(&state.satisfaction)
+        let Some(unsatisfied) =
+            self.collect_unsatisfied_static_conjuncts(&state.conjunct_satisfaction)
         else {
             return Ok(false);
         };
@@ -514,28 +518,28 @@ impl Worker {
     ) -> VortexResult<()> {
         match continuation {
             KvLookupContinuation::LazyResult {
-                visit,
-                hold,
+                subtree,
+                discovery_guard,
                 query,
                 meta,
             } => {
                 if let Some(bytes) = hit_opt
-                    && self.try_apply_cached_visit(
-                        visit.context.placement.delivery(),
-                        &visit.context.position,
+                    && self.try_apply_cached_subtree_result(
+                        subtree.subtree_context.row_placement.delivery(),
+                        &subtree.subtree_context.position,
                         bytes,
                     )?
                 {
                     return Ok(());
                 }
-                let Plan::Lazy(lazy) = visit.plan.as_ref() else {
+                let Plan::Lazy(lazy) = subtree.plan.as_ref() else {
                     unreachable!()
                 };
                 let task = self.spawn_lazy_task(lazy.clone(), query);
                 self.poll_pending_node_slot(
                     PendingNode::Lazy {
-                        visit,
-                        hold,
+                        subtree,
+                        discovery_guard,
                         step: super::LazyStep::Expand(Some(meta)),
                         task,
                     },
@@ -545,9 +549,9 @@ impl Worker {
             }
             KvLookupContinuation::LeaseResult { mut state, meta } => {
                 if let Some(bytes) = hit_opt
-                    && self.try_apply_cached_visit(
+                    && self.try_apply_cached_subtree_result(
                         state.lease.row_range(),
-                        &state.lease.lease_evidence.position,
+                        &state.lease.subtree_context.position,
                         bytes,
                     )?
                 {
@@ -595,7 +599,7 @@ impl Worker {
                             .narrow_rows(&active_rows, &next_rows, &keep_mask);
                     }
                     active_rows = next_rows;
-                    if let Some(slot) = state.satisfaction.get_mut(c_idx) {
+                    if let Some(slot) = state.conjunct_satisfaction.get_mut(c_idx) {
                         *slot = ConjunctSatisfaction::All;
                     }
                     return self.advance_filter_step(
@@ -646,7 +650,7 @@ impl Worker {
         Ok(true)
     }
 
-    fn try_apply_cached_visit(
+    fn try_apply_cached_subtree_result(
         &mut self,
         row_range: Range<u64>,
         position: &SourcePosition,

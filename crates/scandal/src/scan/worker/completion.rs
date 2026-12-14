@@ -33,7 +33,7 @@ impl Worker {
                                 &done.bounds,
                                 result?,
                                 &mut active_rows,
-                                &mut state.satisfaction,
+                                &mut state.conjunct_satisfaction,
                             ) {
                                 self.prune_lease(state);
                                 return Ok(true);
@@ -55,21 +55,21 @@ impl Worker {
                 }
             }
             PendingEvidence::Index {
-                mut visit,
+                mut subtree,
                 index,
-                hold,
+                discovery_guard,
                 mut task,
             } => {
                 if let Poll::Ready(result) = task.poll(&mut cx) {
-                    if self.resolve_index(&mut visit, &index, Some(result?))? {
-                        self.shared.frontier.publish(visit, None);
+                    if self.resolve_index(&mut subtree, &index, Some(result?))? {
+                        self.shared.frontier.publish(subtree, None);
                     }
                     return Ok(true);
                 }
                 PendingEvidence::Index {
-                    visit,
+                    subtree,
                     index,
-                    hold,
+                    discovery_guard,
                     task,
                 }
             }
@@ -97,12 +97,12 @@ impl Worker {
         bounds: &ZoneBounds,
         progress: EvidenceProgress,
         active_rows: &mut RowSet,
-        satisfaction: &mut SatisfactionVec,
+        conjunct_satisfaction: &mut SatisfactionVec,
     ) -> bool {
         if progress.unchanged() {
             return !active_rows.is_empty();
         }
-        let decision = progress.finish(bounds, active_rows, satisfaction);
+        let decision = progress.finish(bounds, active_rows, conjunct_satisfaction);
         self.record_evidence(&decision, false);
         *active_rows = decision.rows;
         if active_rows.is_empty() && decision.dynamic_pruned != 0 {

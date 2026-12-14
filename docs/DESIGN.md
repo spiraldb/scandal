@@ -336,7 +336,7 @@ pub enum ListReadState {
 
 ### Stage 3. Physical visits and ordered delivery
 
-A scan starts from one root plan. The frontier queues a `Visit` containing its plan, region context, predicate proofs and optional selection. A selection can cover every row and still carry earlier folds or opaque deletes. The worker follows one path through directories, indexes, masks and lazy expansion. It creates `LeaseState` only for terminal payload execution.
+A proven-empty root needs no work. A nonempty `RowSequence` starts as a `PartitionRun`. For other roots the frontier queues a `PendingSubtree` containing its plan, subtree context, predicate proofs and optional selection. A selection can cover every row and still carry earlier folds or opaque deletes. The worker follows one path through directories, indexes, masks and lazy expansion. It creates `LeaseState` only for terminal payload execution.
 
 Each claimed visit holds the right to publish descendants until it retires, publishes new work or transfers to payload execution. This hold moves with pending work when a worker leaves. A separate file grant can be shared by many descendants and remains charged through the last one. Metadata completions rejoin admission so the scheduler can rank them. A failed speculative open releases its grant and leaves a demand retry.
 
