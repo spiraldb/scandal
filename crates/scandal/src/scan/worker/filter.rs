@@ -75,7 +75,7 @@ impl ScanWorker {
 
         // Pass 1: evaluate all in-memory zone maps synchronously (0 I/O, 0 task allocs).
         for &c_idx in &order {
-            FieldDemand::promote_partial(&mut execution.satisfaction_by_slot, c_idx, &active_rows);
+            Selection::new(&active_rows, &mut execution.satisfaction_by_slot).promote(c_idx);
             if execution
                 .satisfaction_by_slot
                 .get(c_idx)
@@ -153,7 +153,7 @@ impl ScanWorker {
 
         while step < order.len() {
             let c_idx = order[step];
-            FieldDemand::promote_partial(&mut execution.satisfaction_by_slot, c_idx, &active_rows);
+            Selection::new(&active_rows, &mut execution.satisfaction_by_slot).promote(c_idx);
             if execution
                 .satisfaction_by_slot
                 .get(c_idx)
@@ -266,10 +266,11 @@ impl ScanWorker {
             };
 
             if let Some((node, predicate)) = nested_filter {
-                let eval_rows = execution
-                    .satisfaction_by_slot
-                    .get(c_idx)
-                    .map_or_else(|| active_rows.clone(), |s| s.unsatisfied_rows(&active_rows));
+                let eval_rows = self
+                    .planner
+                    .residuals(&execution.satisfaction_by_slot)
+                    .outstanding(c_idx, &active_rows)
+                    .into_owned();
                 let is_partial = eval_rows.len() < active_rows.len();
                 let generation = self
                     .planner
@@ -362,14 +363,14 @@ impl ScanWorker {
                     continue;
                 }
 
-                let eval_rows = execution
-                    .satisfaction_by_slot
-                    .get(c_idx)
-                    .map_or_else(|| active_rows.clone(), |s| s.unsatisfied_rows(&active_rows));
+                let eval_rows = self
+                    .planner
+                    .residuals(&execution.satisfaction_by_slot)
+                    .outstanding(c_idx, &active_rows)
+                    .into_owned();
                 if eval_rows.is_empty() {
-                    if let Some(slot) = execution.satisfaction_by_slot.get_mut(c_idx) {
-                        *slot = ConjunctSatisfaction::All;
-                    }
+                    Selection::new(&active_rows, &mut execution.satisfaction_by_slot)
+                        .promote(c_idx);
                     step += 1;
                     continue;
                 }
@@ -854,9 +855,8 @@ impl ScanWorker {
                     1_000_000,
                 );
             }
-            if let Some(slot) = execution.satisfaction_by_slot.get_mut(c_idx) {
-                *slot = ConjunctSatisfaction::satisfied_for(is_dyn.then_some(cached.dyn_gen));
-            }
+            Selection::new(&active_rows, &mut execution.satisfaction_by_slot)
+                .resolve(c_idx, is_dyn.then_some(cached.dyn_gen));
             return self.advance_filter_step(execution, order, step + 1, active_rows, buffers);
         }
         let mut codes_reqs = Vec::new();
@@ -999,7 +999,7 @@ impl ScanWorker {
         }
         let mut observed_ppms: SmallVec<[Option<u64>; 8]> = SmallVec::new();
         for &c_idx in order.get(step..).unwrap_or(&[]) {
-            FieldDemand::promote_partial(&mut execution.satisfaction_by_slot, c_idx, active_rows);
+            Selection::new(active_rows, &mut execution.satisfaction_by_slot).promote(c_idx);
             if execution
                 .satisfaction_by_slot
                 .get(c_idx)

@@ -7,7 +7,7 @@ mod tests;
 
 use vortex_mask::Mask;
 
-use super::ProofStrength;
+use super::{ProofStrength, Selection};
 use crate::kernel::zone_set::ZoneSet;
 use crate::plan::{ConjunctSatisfaction, IndexEvidence, RowSet, ZoneBounds};
 
@@ -86,7 +86,11 @@ impl PruningEvidence {
 
     pub(in crate::scan) fn satisfy(&mut self, idx: usize, mask: Mask, strength: ProofStrength) {
         if strength == ProofStrength::Static && mask.len() == self.zone_count && !mask.all_false() {
-            self.satisfied[idx] = Some(ZoneSet::from_mask(mask));
+            let incoming = ZoneSet::from_mask(mask);
+            self.satisfied[idx] = Some(match self.satisfied[idx].take() {
+                Some(previous) => previous.union(&incoming),
+                None => incoming,
+            });
         }
     }
 
@@ -143,7 +147,7 @@ impl PruningEvidence {
             .map_or_else(|| active.clone(), |index| active.intersect(index));
         if !candidates.is_empty() {
             for idx in self.exact {
-                residuals[idx] = ConjunctSatisfaction::All;
+                Selection::new(&candidates, residuals).resolve(idx, None);
             }
         }
         let Some(bounds) = bounds.into() else {
@@ -175,16 +179,16 @@ impl PruningEvidence {
         let removed = touched.intersection(&self.rejected).count();
         let dynamic_pruned = touched.intersection(&self.dynamic).count();
         if !live.is_empty() {
-            for (slot, proof) in residuals.iter_mut().zip(self.satisfied) {
+            for (idx, proof) in self.satisfied.into_iter().enumerate() {
                 let Some(proof) = proof else { continue };
-                if slot.is_all() {
+                if residuals.get(idx).is_none_or(ConjunctSatisfaction::is_all) {
                     continue;
                 }
                 let covered = live.intersection(&proof);
                 if covered.count() == live.count() {
-                    *slot = ConjunctSatisfaction::All;
+                    Selection::new(&rows, residuals).resolve(idx, None);
                 } else if !covered.is_empty() {
-                    slot.merge_satisfied(&covered.rows(bounds), &rows);
+                    Selection::new(&rows, residuals).prove(idx, &covered.rows(bounds));
                 }
             }
         }

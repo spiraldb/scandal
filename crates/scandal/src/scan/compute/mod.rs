@@ -37,11 +37,13 @@ use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 
 use crate::compile::ScanProgram;
+use crate::compile::program::ResidualConjuncts;
 use crate::morsel::ConjunctEwmaTable;
 use crate::plan::{ConjunctSatisfaction, FieldId, FieldMask, Plan, ReadBuffers, RowSet, ShareId};
 use crate::sync::Waiter;
 
 use super::frontier::Morsel;
+use super::planner::Selection;
 use super::planner::fields::ProjectInput;
 use super::planner::metadata_aggregates::AggregateInputs;
 use super::unnest::{UnnestFinalPlan, UnnestListTarget, UnnestOffsetsPlan};
@@ -248,19 +250,30 @@ impl ComputeBindings {
 }
 
 impl ComputeSnapshot {
+    fn resolve(&self, execution: &mut MorselExecution, idx: usize, live: &RowSet) {
+        let generation = self
+            .conjunct_dyn_gens
+            .as_ref()
+            .and_then(|g| g.get(idx).copied().flatten());
+        Selection::new(live, &mut execution.satisfaction_by_slot).resolve(idx, generation);
+    }
+
     pub(crate) fn row_idx_base(&self, morsel: &Morsel) -> u64 {
         self.bindings
             .row_idx_offset
             .saturating_add(morsel.physical_row_range().start)
     }
 
-    #[inline]
-    pub(crate) fn has_unsatisfied_conjuncts(&self, sat: &[ConjunctSatisfaction]) -> bool {
+    fn residuals<'a>(&'a self, proofs: &'a [ConjunctSatisfaction]) -> ResidualConjuncts<'a> {
         self.bindings
             .program
-            .residuals(sat)
+            .residuals(proofs)
             .snapshot(self.conjunct_dyn_gens.as_deref().unwrap_or_default())
-            .any_remaining()
+    }
+
+    #[inline]
+    pub(crate) fn has_unsatisfied_conjuncts(&self, sat: &[ConjunctSatisfaction]) -> bool {
+        self.residuals(sat).any_remaining()
     }
 
     #[inline]

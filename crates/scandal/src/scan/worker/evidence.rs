@@ -10,7 +10,6 @@ use crate::compile::evidence::ProofBatch;
 use crate::plan::FieldProofs;
 use crate::scan::EvidenceEvent;
 use crate::scan::planner::expansion::EvidenceUse;
-use crate::scan::planner::fields::FieldDemand;
 use crate::scan::planner::{EvidenceBinding, EvidenceScope};
 use crate::scan::scheduling::BindingTrace;
 use crate::scan::scheduling::{EvidencePlan, EvidenceQueue, IndexProbe};
@@ -157,7 +156,7 @@ impl ScanWorker {
             }
         }
         if found {
-            FieldDemand::promote_partial(satisfaction, idx, active);
+            Selection::new(active, satisfaction).promote(idx);
         }
         Ok(found)
     }
@@ -232,7 +231,7 @@ impl ScanWorker {
             ) {
                 return Ok(None);
             }
-            FieldDemand::promote_partial(&mut execution.satisfaction_by_slot, c_idx, active_rows);
+            Selection::new(active_rows, &mut execution.satisfaction_by_slot).promote(c_idx);
             if self
                 .planner
                 .residuals(&execution.satisfaction_by_slot)
@@ -261,7 +260,7 @@ impl ScanWorker {
         active_rows: &RowSet,
     ) -> Option<(SmallVec<[PreFilterEvidenceTask; 1]>, usize)> {
         for &idx in remaining {
-            FieldDemand::promote_partial(&mut execution.satisfaction_by_slot, idx, active_rows);
+            Selection::new(active_rows, &mut execution.satisfaction_by_slot).promote(idx);
         }
         let residuals = self.planner.residuals(&execution.satisfaction_by_slot);
         // One regional page cannot cover a wave of outstanding filters.
@@ -406,7 +405,7 @@ impl ScanWorker {
         }
         // A later rejection may leave only rows covered by an earlier proof.
         for idx in 0..satisfaction.len() {
-            FieldDemand::promote_partial(satisfaction, idx, active);
+            Selection::new(active, satisfaction).promote(idx);
         }
         Ok(())
     }

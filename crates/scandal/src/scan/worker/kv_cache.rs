@@ -27,6 +27,7 @@ use crate::plan::{BoundExpression, ConjunctSatisfaction, LazyNode, Plan, ReadBuf
 use crate::scan::AccumulatorSet;
 use crate::scan::compute::{MorselExecution, ResultCacheCandidate};
 use crate::scan::frontier::{SourcePosition, SubtreeContext};
+use crate::scan::planner::Selection;
 use crate::split::WindowedPlan;
 
 use super::{DiscoveryGuard, PendingNodeTask, PendingSubtree, ScanWorker, WorkerTask};
@@ -554,9 +555,8 @@ impl ScanWorker {
                         );
                     }
                     active_rows = next_rows;
-                    if let Some(slot) = execution.satisfaction_by_slot.get_mut(c_idx) {
-                        *slot = ConjunctSatisfaction::All;
-                    }
+                    Selection::new(&active_rows, &mut execution.satisfaction_by_slot)
+                        .resolve(c_idx, None);
                     return self.advance_filter_step(
                         execution,
                         order,
