@@ -18,7 +18,7 @@ impl ReadGoal {
             return false;
         }
         match plan {
-            Plan::Nested(_) => true,
+            Plan::AsyncLeaf(_) => true,
             Plan::Leaf(_) => false,
             Plan::Zoned { data, .. }
             | Plan::Indexed { data, .. }
@@ -41,12 +41,12 @@ impl ReadGoal {
                         .as_deref()
                         .is_some_and(|v| visit(v, &[FieldMask::All]))
             }
-            // A descriptor may synthesize a Nested node even for primitive
+            // A descriptor may synthesize an async leaf even for primitive
             // data. Never open a directory merely to authorize a shortcut.
-            Plan::Concat(sequence) => sequence.may_require_nested_stage(),
+            Plan::Concat(sequence) => sequence.may_require_staging(),
             Plan::Struct { fields, .. } => {
                 let sf_opt = fields.dtype().as_struct_fields_opt();
-                let child_has_nested = fields.field_plans(masks).is_ok_and(|cols| {
+                let child_needs_stage = fields.field_plans(masks).is_ok_and(|cols| {
                     cols.into_iter().any(|(idx, p)| {
                         let sub = match sf_opt.and_then(|sf| sf.field_name(idx)) {
                             Some(name) => FieldMaskOps::step(masks, &Field::Name(name.clone())),
@@ -55,7 +55,7 @@ impl ReadGoal {
                         visit(&p, &sub)
                     })
                 });
-                child_has_nested
+                child_needs_stage
                     || fields
                         .validity()
                         .ok()

@@ -11,7 +11,7 @@ Formats describe physical data with `scandal::plan::Plan`. The first 6 traits be
 - `LazyNode` — async metadata/layout expansion
 - `ZoneSource` — zone-map / page-index statistics & pruning
 - `FieldSource` — $O(1)$ lazy projected column lookup
-- `NestedNode` — nested/shredded struct & list lowering
+- `AsyncLeafNode` — terminal array production with dependent reads and optional early filtering
 - `DeleteSource` — load stored deletes after pruning
 - `PartitionSource` — materialize a child with its local `SubtreeDemand`
 - `SecondaryIndex` — supply auxiliary evidence for `Plan::Indexed`
@@ -35,7 +35,7 @@ The same physical plan supports `scandal::operator::probe::{SortedProbe, RandomP
 - **100% float pruning without `NanCount` in the Parquet and synthetic stripe tests**:
   - Upstream `vortex-expr` `with_non_nan_guards` blocks float pruning whenever `nan_count` is missing.
   - `scandal` distinguishes floating-point comparison (IEEE-754 `==, <, <=, >, >=` against non-NaN literals with `±0.0` widening, sound even without `nan_count`) from an exact constant used to prove a predicate true.
-- **Native Parquet-to-Vortex Page Decoding & Skipped Decoding (Zero Arrow Intermediate)**:
+- **Native Parquet-to-Vortex Decoding for Flat Pages**:
   - Decodes Parquet pages directly into Vortex `PrimitiveArray`, `VarBinViewArray` (single decompressed `ByteBuffer` + `Buffer<BinaryView>`), `DictArray`, and `BoolArray`.
   - **Lazy UTF-8 validation**: dictionary string columns validate UTF-8 *only* on dictionary entries referenced by surviving non-null codes.
   - **Skipped decoding**: Driven by `RowSet` / `Mask`, skips untouched pages via `OffsetIndex` and skips non-selected rows inside `PLAIN`, `RLE_DICTIONARY`, `DELTA_BINARY_PACKED`, and `BYTE_STREAM_SPLIT`.
@@ -245,9 +245,9 @@ The same physical plan supports `scandal::operator::probe::{SortedProbe, RandomP
 - **Skewed Mixed Vortex + Parquet Balancing**: Splits `600 / 2,400 / 1,500 / 3,500` (`5.8×` skew) into exact `2,000`-row splits bit-identical to unsplit `Scan`.
 - **`R7` Delete-After-Prune & `ExpansionDepth::MinimalHierarchy`**: Pushes `Plan::Deleted` inward past `Plan::Lazy` and `Plan::Zoned` (`0` `fetch_deleted` calls on pruned files) and stops expanding `Plan::Lazy` once unfiltered segments balance (`0` child shard expansions).
 
-### 100.0% Zero-Arrow Native Dremel `ShreddedPack` & 14/14 Undefeated `scandal-parquet` Sweep (`#254`)
+### Dremel `ShreddedPack` and historical `scandal-parquet` measurements (`#254`)
 
-- **Zero Arrow Anywhere in `crates/scandal-parquet`**: Replaced `ParquetPushDecoder` in nested Dremel/Variant paths (`List`, `FixedSizeList`, arbitrary-depth `Struct` incl. 16+ levels, `ParquetVariant` via `vortex_parquet_variant`) with native RLE-direct `rep_levels -> offsets`, $O(\text{runs})$ `def_levels`, branchless 1/2-bit register-LUT gather into pooled aligned words, and `misses=1 / hits=49` `ColumnCache` Dremel sharing (`S4`).
+- `ShreddedPack` declares reads for projected physical columns in parent row coordinates. Its `LeafNode` decoder uses `ParquetRecordBatchReader` and imports Arrow arrays into Vortex. Sibling list fields share offsets and validity via `ColumnCache` (one miss and 49 hits in the 50-field test).
 - **`statpopgen_5k` (5K × 4,000 `List<i32>` = 20M elements)**: **`30.58 ms` (`parquet-rs`) -> `3.90 ms` @ 1T (`7.84×` faster even at 1T!) -> `0.81 ms` @ 8T (`24.7B elems/s`, `37.8×` faster than `parquet-rs`)**.
 - **0-I/O `lineitem_agg` (`COUNT(*)`, `MIN`, `MAX`)**: **`0.04 ms` NVMe (`13.4B rows/s`, `45.8×` faster than `parquet-rs`)** and **`52.34 ms` S3 (`1` GET, `4.07×` faster than `parquet-rs`)** — **14/14 undefeated Head-to-Head wins**.
 
@@ -393,4 +393,4 @@ The same physical plan supports `scandal::operator::probe::{SortedProbe, RandomP
 - **8-Crate Workspace `.duckdb` v1.5.2 (`Scan`, `SortedProbe`, `RandomProbe`, and `Merge`), 5-source SQL, and Crate Dependency Discipline**:
   - Pure-Rust `#![forbid(unsafe_code)]` `scandal-duckdb-format` now implements all 3 storage patterns: `Scan`, `SortedProbe`, `RandomProbe`, and `Merge` (`DuckDbMergeExt` / `DuckDbDatabase::open_merge_runs` across `KeepAll`, `LastWriteWins`, and `Combine`, verified on 3-way `.duckdb` compaction emitting `3/6` disjoint RowGroups / `248,760` rows via `0`-decode `PassthroughZone` and 4-way heterogeneous `.duckdb` + `.vortex` compaction through one `Merge<i64>`).
   - Optional `duckdb` feature on `scandal-datafusion` enabled ONE mixed `ScandalExec` to scan **`Vortex + Parquet + Iceberg(Puffin DV) + synthetic stripe + DuckDB(.duckdb)`** simultaneously in one SQL query with 100% parity (alongside 5-way DuckDB host `5/5` sweep, `53.3 ms` 1-RTT S3 open, `92.3%` `SortedProbe` RG skip, and `0`-GET `Pinned` metadata).
-  - Dependency & safety hygiene: `scandal`, `scandal-vortex`, `scandal-iceberg`, the synthetic stripe fixture, and `scandal-duckdb-format` have **zero Arrow or C/C++ dependencies**, while `scandal-parquet` decodes pages directly into Vortex buffers/arrays (`VarBinView`, zero Arrow arrays on the page-decode hot path) and uses `parquet` / `arrow-schema` strictly for footer metadata and Dremel schema interop; 100% of non-test `unsafe` blocks across the workspace carry explicit `// SAFETY:` invariants.
+  - Dependency & safety hygiene: `scandal`, `scandal-vortex`, `scandal-iceberg`, the synthetic stripe fixture, and `scandal-duckdb-format` have **zero Arrow or C/C++ dependencies**, while `scandal-parquet` uses Arrow arrays for shredded columns. 100% of non-test `unsafe` blocks across the workspace carry explicit `// SAFETY:` invariants.

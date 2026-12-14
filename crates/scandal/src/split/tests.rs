@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::WindowedPlan;
 use crate::io::{IoLimits, IoScheduler};
-use crate::plan::{FieldMask, NestedNode, ZoneBounds, ZoneSource};
+use crate::plan::{AsyncLeafNode, FieldMask, ZoneBounds, ZoneSource};
 use futures::future::BoxFuture;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::dtype::{DType, Nullability, PType};
@@ -336,7 +336,7 @@ fn lazy_expansion_under_deletes_allows_only_whole_file_pruning() -> VortexResult
     Ok(())
 }
 
-impl NestedNode for Groups {
+impl AsyncLeafNode for Groups {
     fn row_count(&self) -> u64 {
         5
     }
@@ -362,10 +362,10 @@ async fn deferred_windows_keep_parent_positions_and_local_deletes() -> VortexRes
     let scope = scheduler.scope();
     let mut session = scope.session();
     let mut io = IoCx::new(&scope, &mut session);
-    let nested = Arc::new(Plan::Nested(Arc::new(Groups)));
-    let window = WindowedPlan::slice(&nested, 1..4)?;
-    let Plan::Nested(node) = window.as_ref() else {
-        vortex_bail!("expected nested window")
+    let async_leaf = Arc::new(Plan::AsyncLeaf(Arc::new(Groups)));
+    let window = WindowedPlan::slice(&async_leaf, 1..4)?;
+    let Plan::AsyncLeaf(node) = window.as_ref() else {
+        vortex_bail!("expected async leaf window")
     };
     let rows = RowSet::from_ranges([0..1, 2..3]);
     assert_eq!(node.execute(&rows, &[], &mut io).await?.len(), 2);

@@ -81,8 +81,10 @@ impl FieldDemand {
 
     pub(in crate::scan) fn filter_first(plan: &Plan, residual: bool) -> bool {
         residual
-            && (matches!(plan, Plan::Struct { .. } | Plan::Leaf(_) | Plan::Nested(_))
-                || peel_dict_plan(plan).is_some())
+            && (matches!(
+                plan,
+                Plan::Struct { .. } | Plan::Leaf(_) | Plan::AsyncLeaf(_)
+            ) || peel_dict_plan(plan).is_some())
     }
 
     pub(in crate::scan) fn physical_list(
@@ -209,7 +211,7 @@ impl FieldDemand {
 fn plan_contains_list_or_lazy(plan: &Plan) -> bool {
     match plan {
         Plan::List { .. } | Plan::Lazy(_) => true,
-        Plan::Leaf(_) | Plan::Nested(_) | Plan::Empty { .. } => false,
+        Plan::Leaf(_) | Plan::AsyncLeaf(_) | Plan::Empty { .. } => false,
         Plan::Zoned { data, .. }
         | Plan::Indexed { data, .. }
         | Plan::Selected { data, .. }

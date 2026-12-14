@@ -11,17 +11,17 @@ use vortex_error::VortexResult;
 use crate::compile::ScanProgram;
 use crate::io::IoRequest;
 use crate::morsel::{CanonicalSlots, ColumnCache};
-use crate::plan::{FieldId, FieldMask, LeafNode, PinnedArcKey, Plan, ReadBuffers, RowSet};
+use crate::plan::{FieldId, FieldMask, LeafNode, Plan, ReadBuffers, RowSet};
 
 use super::decode::{DecodeBindings, decode_selection};
 use super::fields::ProjectedFields;
 use super::lists::{ListMetadata, ResolvedList, resolve_lists};
-use super::{NestedCacheKey, PendingNestedNode, PlanPath, PlanStep, step_list_element_masks};
+use super::{AsyncLeafCacheKey, PendingAsyncLeaf, PlanPath, PlanStep, step_list_element_masks};
 
 /// Consumers select which physical dependencies to retain during one traversal.
 pub(crate) trait DecodeInputCollector {
     fn leaf(&mut self, _leaf: &dyn LeafNode, _rows: &RowSet, _path: &PlanPath) {}
-    fn nested(&mut self, _node: impl FnOnce() -> PendingNestedNode) {}
+    fn async_leaf(&mut self, _node: impl FnOnce() -> PendingAsyncLeaf) {}
     fn unresolved_list(&mut self) {}
 }
 
@@ -31,8 +31,8 @@ impl DecodeInputCollector for Vec<IoRequest> {
     }
 }
 
-impl DecodeInputCollector for Vec<PendingNestedNode> {
-    fn nested(&mut self, node: impl FnOnce() -> PendingNestedNode) {
+impl DecodeInputCollector for Vec<PendingAsyncLeaf> {
+    fn async_leaf(&mut self, node: impl FnOnce() -> PendingAsyncLeaf) {
         self.push(node());
     }
 }
@@ -40,7 +40,7 @@ impl DecodeInputCollector for Vec<PendingNestedNode> {
 #[derive(Debug, Default)]
 pub(crate) struct DecodeCache {
     pub(crate) col_cache: ColumnCache,
-    nested_cache: FxHashMap<PlanPath, Vec<(RowSet, Vec<FieldMask>, ArrayRef)>>,
+    async_leaf_cache: FxHashMap<PlanPath, Vec<(RowSet, Vec<FieldMask>, ArrayRef)>>,
     list_resolved: FxHashMap<PlanPath, Vec<(RowSet, ResolvedList)>>,
 }
 
@@ -119,20 +119,24 @@ impl DecodeCache {
         )
     }
 
-    pub(crate) fn insert_nested(&mut self, (path, rows, masks): NestedCacheKey, array: ArrayRef) {
-        self.nested_cache
+    pub(crate) fn insert_async_leaf(
+        &mut self,
+        (path, rows, masks): AsyncLeafCacheKey,
+        array: ArrayRef,
+    ) {
+        self.async_leaf_cache
             .entry(path)
             .or_default()
             .push((rows, masks, array));
     }
 
-    pub(super) fn nested(
+    pub(super) fn async_leaf(
         &self,
         path: &PlanPath,
         rows: &RowSet,
         masks: &[FieldMask],
     ) -> Option<&ArrayRef> {
-        self.nested_cache
+        self.async_leaf_cache
             .get(path)?
             .iter()
             .find(|(r, m, _)| r == rows && m.as_slice() == masks)
@@ -321,14 +325,12 @@ impl DecodeCache {
                     .collect(self, program, plan_path, out)?;
                 Ok(())
             }
-            Plan::Nested(nested) => {
-                if self.nested(plan_path, rows, masks).is_none() {
-                    out.nested(|| {
+            Plan::AsyncLeaf(async_leaf) => {
+                if self.async_leaf(plan_path, rows, masks).is_none() {
+                    out.async_leaf(|| {
                         (
-                            plan_path.clone(),
-                            rows.clone(),
-                            masks.to_vec(),
-                            PinnedArcKey::new(Arc::clone(nested)),
+                            (plan_path.clone(), rows.clone(), masks.to_vec()),
+                            Arc::clone(async_leaf),
                         )
                     });
                 }

@@ -826,7 +826,7 @@ fn secondary_index_candidates_exact_and_two_factor_roi_gate() -> VortexResult<()
 
 // ============================================================================
 // `#541` & `#542` Correctness Regressions:
-// 1. Multi-child `Plan::Concat`, bare `Plan::Leaf`, and `Plan::Nested` NEVER skip filter conjuncts!
+// 1. Multi-child `Plan::Concat`, bare `Plan::Leaf`, and `Plan::AsyncLeaf` NEVER skip filter conjuncts!
 // 2. Async `DeleteSource::fetch_deleted` (`Poll::Pending` -> `ScanWorkerProgress::Blocked`) excludes deleted
 //    rows, and failing / 0-I/O `DeleteSource` fails closed with `Err` and emits 0 rows!
 // 3. `ZoneStats::bind_stat_array` for `IsConstant` preserves 3VL `None` (`NULL`) when unknown!
@@ -884,12 +884,12 @@ impl scandal::plan::DeleteSource for ZeroIoPendingDeleteSource {
 }
 
 #[derive(Debug)]
-struct AsyncStructNestedNode {
+struct AsyncStructLeaf {
     object: ObjectId,
     array: ArrayRef,
 }
 
-impl scandal::plan::NestedNode for AsyncStructNestedNode {
+impl scandal::plan::AsyncLeafNode for AsyncStructLeaf {
     fn row_count(&self) -> u64 {
         u64::try_from(self.array.len()).unwrap_or(0)
     }
@@ -926,7 +926,7 @@ impl scandal::plan::NestedNode for AsyncStructNestedNode {
 }
 
 #[test]
-fn multi_child_concat_bare_leaf_and_nested_never_skip_filter_conjuncts() -> VortexResult<()> {
+fn multi_child_concat_bare_leaf_and_async_leaf_never_skip_filter_conjuncts() -> VortexResult<()> {
     let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
 
     // A stored delete mask wraps the two children. Each surviving child must
@@ -1081,8 +1081,8 @@ fn multi_child_concat_bare_leaf_and_nested_never_skip_filter_conjuncts() -> Vort
         "Bare Plan::Leaf with DType::Struct MUST enforce filter conjuncts!"
     );
 
-    // 3. `Plan::Nested` (async `NestedNode::execute` yielding `Poll::Pending` on poll #1!) with `WHERE x > 15`:
-    let nested_arr = StructArray::try_new(
+    // 3. `Plan::AsyncLeaf` (async `AsyncLeafNode::execute` yielding `Poll::Pending` on poll #1!) with `WHERE x > 15`:
+    let async_leaf_arr = StructArray::try_new(
         FieldNames::from(["x", "pay"]),
         vec![
             PrimitiveArray::from_iter([8_i64, 18, 12, 28]).into_array(),
@@ -1092,34 +1092,34 @@ fn multi_child_concat_bare_leaf_and_nested_never_skip_filter_conjuncts() -> Vort
         Validity::NonNullable,
     )?
     .into_array();
-    let sched_nested = Arc::new(IoScheduler::new(IoLimits::default(), None));
-    let obj_nested = sched_nested.register(ObjectSpec::new(
-        ObjectIdentity::named("mem://async_nested"),
+    let sched_async_leaf = Arc::new(IoScheduler::new(IoLimits::default(), None));
+    let obj_async_leaf = sched_async_leaf.register(ObjectSpec::new(
+        ObjectIdentity::named("mem://async_leaf"),
         4_096,
         None,
         Some(4_096),
     ));
-    let nested_plan = Arc::new(Plan::Nested(Arc::new(AsyncStructNestedNode {
-        object: obj_nested,
-        array: nested_arr,
+    let async_leaf_plan = Arc::new(Plan::AsyncLeaf(Arc::new(AsyncStructLeaf {
+        object: obj_async_leaf,
+        array: async_leaf_arr,
     })));
-    let pred_nested = gt(col("x"), lit(15_i64)).bind(&struct_dt)?;
-    let program_nested = Arc::new(ScanProgram::compile(
+    let pred_async_leaf = gt(col("x"), lit(15_i64)).bind(&struct_dt)?;
+    let program_async_leaf = Arc::new(ScanProgram::compile(
         &struct_dt,
-        Some(pred_nested),
+        Some(pred_async_leaf),
         ColMask::from_indices(vec![FieldId(1)]),
     )?);
-    let scan_nested = Scan::open_with_scheduler(
-        nested_plan,
-        ScanRequest::from(program_nested),
-        Arc::clone(&sched_nested),
+    let scan_async_leaf = Scan::open_with_scheduler(
+        async_leaf_plan,
+        ScanRequest::from(program_async_leaf),
+        Arc::clone(&sched_async_leaf),
         ScanOrder::RowOrdered,
     )?;
-    let (batches_nested, _) = drive_scan(&scan_nested, &sched_nested)?;
-    let mut got_nested = Vec::new();
-    for b in batches_nested {
+    let (batches_async_leaf, _) = drive_scan(&scan_async_leaf, &sched_async_leaf)?;
+    let mut got_async_leaf = Vec::new();
+    for b in batches_async_leaf {
         let st = b.execute::<StructArray>(&mut ctx)?;
-        got_nested.extend_from_slice(
+        got_async_leaf.extend_from_slice(
             st.unmasked_field(0)
                 .clone()
                 .execute::<PrimitiveArray>(&mut ctx)?
@@ -1127,9 +1127,9 @@ fn multi_child_concat_bare_leaf_and_nested_never_skip_filter_conjuncts() -> Vort
         );
     }
     assert_eq!(
-        got_nested,
+        got_async_leaf,
         vec![180, 280],
-        "Async Plan::Nested MUST resume from Poll::Pending AND strictly enforce filter conjuncts!"
+        "Async Plan::AsyncLeaf MUST resume from Poll::Pending AND strictly enforce filter conjuncts!"
     );
 
     Ok(())

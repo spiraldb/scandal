@@ -224,7 +224,7 @@ impl ScanWorker {
                 | Plan::Leaf(_)
                 | Plan::Dict { .. }
                 | Plan::List { .. }
-                | Plan::Nested(_) => {
+                | Plan::AsyncLeaf(_) => {
                     return self.start_morsel(subtree, cache);
                 }
             }

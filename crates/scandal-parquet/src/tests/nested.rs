@@ -1,17 +1,17 @@
 #[allow(clippy::disallowed_types)]
 use std::collections::HashMap;
-use std::iter;
 use std::ops::Range;
 use std::sync::Arc;
 
 use arrow_array::{
-    ArrayRef as ArrowArrayRef, BinaryArray, FixedSizeBinaryArray, FixedSizeListArray, Float32Array,
-    Float64Array, Int32Array, Int64Array, ListArray, RecordBatch, StringArray,
+    Array, ArrayRef as ArrowArrayRef, BinaryArray, FixedSizeBinaryArray, FixedSizeListArray,
+    Float32Array, Float64Array, Int32Array, Int64Array, ListArray, RecordBatch, StringArray,
     StructArray as ArrowStructArray,
 };
-use arrow_buffer::OffsetBuffer;
+use arrow_buffer::{NullBuffer, OffsetBuffer};
 use arrow_schema::extension::{Json, Uuid};
 use arrow_schema::{DataType, Field, Fields, Schema};
+use arrow_select::take::take;
 use bytes::Bytes;
 use parquet::DecodeResult;
 use parquet::arrow::ArrowWriter;
@@ -24,21 +24,22 @@ use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::Struct as VortexStruct;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::buffer::BufferHandle;
-use vortex_array::dtype::{DType, Nullability, PType};
+use vortex_array::dtype::{DType, FieldNames, Nullability, PType};
 use vortex_array::scalar::Scalar;
-use vortex_arrow::ArrowSessionExt;
+use vortex_arrow::{ArrowSessionExt, ExecuteArrowExt};
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use scandal::compile::ScanProgram;
 use scandal::io::{
-    ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, PhysicalReadResult,
+    ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec,
+    PhysicalReadResult, ReadTarget,
 };
 use scandal::morsel::{CanonicalSlots, ColumnCache};
 use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
 use scandal::plan::{
-    ColMask, CompareOperator, DecodeCx, FieldId, FieldMask, FieldPath, FloatOrder, IoCx, LeafNode,
-    NestedNode, ReadBuffers, RowSet, ScalarCompareMode, bound,
+    ColMask, CompareOperator, DecodeCx, Field as MaskStep, FieldId, FieldMask, FieldPath,
+    FloatOrder, IoCx, LeafNode, Plan, ReadBuffers, RowSet, ScalarCompareMode, bound,
 };
 use scandal::split::WindowedPlan;
 
@@ -50,6 +51,71 @@ use crate::{
 
 use super::run_sans_io;
 use scandal::operator::scan::ScanRequest;
+
+#[test]
+fn dremel_shell_is_local_to_one_pack_window_in_a_reused_decode_context() -> VortexResult<()> {
+    let children = ArrowStructArray::from(vec![(
+        Arc::new(Field::new("x", DataType::Int32, false)),
+        Arc::new(Int32Array::from_iter_values(0..6)) as ArrowArrayRef,
+    )]);
+    let lists = ListArray::new(
+        Arc::new(Field::new("item", children.data_type().clone(), false)),
+        OffsetBuffer::from_lengths([1, 2, 2, 1]),
+        Arc::new(children),
+        None,
+    );
+    let batch = RecordBatch::try_from_iter([("lists", Arc::new(lists) as ArrowArrayRef)])
+        .map_err(|e| vortex_err!("{e}"))?;
+    let mut bytes = Vec::new();
+    let mut writer = ArrowWriter::try_new(&mut bytes, batch.schema(), None).map_err(pq_err)?;
+    writer.write(&batch).map_err(pq_err)?;
+    writer.close().map_err(pq_err)?;
+    let bytes = Bytes::from(bytes);
+    let meta = ArrowReaderMetadata::load(&bytes, ArrowReaderOptions::new()).map_err(pq_err)?;
+    let session = ParquetSession::new();
+    let field = Arc::clone(&meta.schema().fields()[0]);
+    let dtype = session.arrow().from_arrow_field(&field)?;
+    let slots = CanonicalSlots::new();
+    let mut cache = ColumnCache::new();
+    let mut decode = DecodeCx::new(&slots, &mut cache);
+    let mut ctx = session.create_execution_ctx();
+    let rows = RowSet::from_range(0..2);
+
+    // Each window has three children but a different split between parents.
+    // Reopen at the same coordinates on a different object as well.
+    for (object, start) in [(ObjectId(0), 0), (ObjectId(0), 2), (ObjectId(1), 2)] {
+        let pack = ShreddedPack::new(
+            object,
+            0,
+            4,
+            start..start + 2,
+            FieldId(0),
+            0..1,
+            meta.clone(),
+            Arc::clone(&field),
+            dtype.clone(),
+            false,
+            session.clone(),
+        );
+        let len = u32::try_from(bytes.len()).map_err(|e| vortex_err!("{e}"))?;
+        let buffers = ReadBuffers::from_entries(vec![(
+            ReadTarget::new(object, ByteRead::range(0, len)),
+            BufferHandle::new_host(ByteBuffer::from(bytes.clone())),
+        )]);
+        let actual = pack
+            .decode(&rows, &buffers, &mut decode)?
+            .execute_arrow(Some(field.as_ref()), &mut ctx)?;
+        let expected = batch
+            .column(0)
+            .slice(usize::try_from(start).unwrap_or_default(), 2);
+        assert_eq!(actual.as_ref(), expected.as_ref());
+        assert_eq!(pack.cache_stats().misses(), 1);
+        pack.subfield_leaf(0)?
+            .decode(&rows, &buffers, &mut decode)?;
+        assert_eq!(pack.cache_stats().hits(), 1);
+    }
+    Ok(())
+}
 
 #[test]
 fn s4_shredded_pack_50_struct_leaves_shares_dremel_cache_and_s5_fsl_skip() -> VortexResult<()> {
@@ -72,8 +138,10 @@ fn s4_shredded_pack_50_struct_leaves_shares_dremel_cache_and_s5_fsl_skip() -> Vo
     ]));
 
     let num_parents = 200usize;
-    let elems_per_parent = 3usize;
-    let total_elems = num_parents * elems_per_parent;
+    // Include empty lists, a null list and a null struct inside a selected
+    // list. The two disjoint runs cross page boundaries.
+    let lengths = (0..num_parents).map(|i| if i == 13 { 0 } else { i % 7 });
+    let total_elems = lengths.clone().sum::<usize>();
     let mut struct_cols: Vec<ArrowArrayRef> = Vec::with_capacity(50);
     let mut struct_fields_vec = Vec::with_capacity(50);
     for c in 0..50_i32 {
@@ -82,9 +150,18 @@ fn s4_shredded_pack_50_struct_leaves_shares_dremel_cache_and_s5_fsl_skip() -> Vo
             (0..i32::try_from(total_elems).unwrap_or(0)).map(|i| i + c * 1000),
         )));
     }
-    let inner_struct = ArrowStructArray::new(Fields::from(struct_fields_vec), struct_cols, None);
-    let offsets = OffsetBuffer::from_lengths(iter::repeat_n(elems_per_parent, num_parents));
-    let list_50 = ListArray::new(item_field, offsets, Arc::new(inner_struct), None);
+    let inner_struct = ArrowStructArray::new(
+        Fields::from(struct_fields_vec),
+        struct_cols,
+        Some(NullBuffer::from_iter((0..total_elems).map(|i| i != 31))),
+    );
+    let offsets = OffsetBuffer::from_lengths(lengths);
+    let list_50 = ListArray::new(
+        item_field,
+        offsets,
+        Arc::new(inner_struct),
+        Some(NullBuffer::from_iter((0..num_parents).map(|i| i != 13))),
+    );
 
     let fsl_vals = Float32Array::from_iter_values(
         (0..u16::try_from(num_parents * 64).unwrap_or(0)).map(|i| f32::from(i) * 0.5),
@@ -135,8 +212,8 @@ fn s4_shredded_pack_50_struct_leaves_shares_dremel_cache_and_s5_fsl_skip() -> Vo
         Some(file_len),
     ));
 
-    // 1. Verify `S4`: Decode all 50 struct sub-leaves sequentially across one `DecodeCx` (`ColumnCache`),
-    //    confirming Dremel offsets/sizes decode ONCE (`misses == 1`) and hit cache 49 times (`hits == 49`)!
+    // Decode 50 siblings of one pack in one context. The cache counts
+    // reuse of the imported list arrays after each Dremel decode.
     let nested_dtype = session
         .arrow()
         .from_arrow_field(schema_map.arrow_schema().field(0))?;
@@ -159,7 +236,19 @@ fn s4_shredded_pack_50_struct_leaves_shares_dremel_cache_and_s5_fsl_skip() -> Vo
     let mut decode_ctx = DecodeCx::new(&canonical_slots, &mut col_cache);
     let sel_rows = RowSet::from_ranges([10..25, 140..155]);
 
-    let mut sub_decoded = Vec::with_capacity(50);
+    let indices = Int32Array::from_iter_values((10..25).chain(140..155));
+    let expected =
+        take(full_batch.column(0).as_ref(), &indices, None).map_err(|err| vortex_err!("{err}"))?;
+    let lists = expected
+        .as_any()
+        .downcast_ref::<ListArray>()
+        .ok_or_else(|| vortex_err!("expected lists"))?;
+    let elements = lists
+        .values()
+        .as_any()
+        .downcast_ref::<ArrowStructArray>()
+        .ok_or_else(|| vortex_err!("expected struct elements"))?;
+    let mut exec = session.create_execution_ctx();
     for sub_idx in 0..50 {
         let sub_leaf = pack_50.subfield_leaf(sub_idx)?;
         let mut reqs = Vec::new();
@@ -181,7 +270,24 @@ fn s4_shredded_pack_50_struct_leaves_shares_dremel_cache_and_s5_fsl_skip() -> Vo
         let bufs = ReadBuffers::from_entries(entries);
         let arr = sub_leaf.decode(&sel_rows, &bufs, &mut decode_ctx)?;
         assert_eq!(arr.len(), 30);
-        sub_decoded.push((format!("f_{sub_idx}"), arr));
+        let child = ArrowStructArray::new(
+            Fields::from(vec![Arc::clone(&elements.fields()[sub_idx])]),
+            vec![Arc::clone(elements.column(sub_idx))],
+            elements.nulls().cloned(),
+        );
+        let expected = ListArray::new(
+            Arc::new(Field::new("item", child.data_type().clone(), true)),
+            lists.offsets().clone(),
+            Arc::new(child),
+            lists.nulls().cloned(),
+        );
+        let field = Field::new("nested_50", expected.data_type().clone(), true);
+        let actual = arr.execute_arrow(Some(&field), &mut exec)?;
+        assert_eq!(
+            actual.as_ref(),
+            &expected as &dyn Array,
+            "sibling {sub_idx}"
+        );
     }
 
     assert_eq!(
@@ -194,20 +300,38 @@ fn s4_shredded_pack_50_struct_leaves_shares_dremel_cache_and_s5_fsl_skip() -> Vo
         49,
         "All 49 remaining struct leaves must reuse cached Dremel offsets!"
     );
-    let reassembled = ShreddedPack::reassemble_shared_list_struct(sub_decoded)?;
-    assert_eq!(reassembled.len(), 30);
 
-    // Also test `NestedNode::execute` projecting ONLY K=2 of 50 sub-fields via `IoCx`!
+    // Project two list element fields through the same leaf used by the scan.
+    let masks = ["f_0", "f_49"].map(|name| {
+        FieldMask::Exact(
+            FieldPath::root()
+                .push(MaskStep::ElementType)
+                .push(MaskStep::Name(name.into())),
+        )
+    });
+    let plan = pack_50.into_projected_leaf(&masks)?;
+    let Plan::Leaf(leaf) = plan.as_ref() else {
+        vortex_bail!("expected a projected Parquet leaf")
+    };
+    let mut reads = Vec::new();
+    leaf.reads(&sel_rows, &mut reads);
     let scope = scheduler.scope();
     let mut io_sess = scope.session();
     let mut node_io = IoCx::new(&scope, &mut io_sess);
-    let sub_masks = ColMask::from_indices(vec![FieldId(0), FieldId(49)])
-        .to_field_masks(NestedNode::dtype(&pack_50));
-    let (proj_arr, _, bytes_2_of_50) = run_sans_io(
+    let (buffers, gets, bytes_2_of_50) = run_sans_io(
         &scheduler,
         &file_bytes,
-        pack_50.execute(&sel_rows, &sub_masks, &mut node_io),
+        node_io.fetch(reads.into_iter().map(|request| request.target)),
     )?;
+    assert!(gets > 0);
+    let proj_arr = leaf.decode(&sel_rows, &buffers, &mut decode_ctx)?;
+    let DType::List(element, _) = proj_arr.dtype() else {
+        vortex_bail!("expected a projected list")
+    };
+    let DType::Struct(fields, _) = element.as_ref() else {
+        vortex_bail!("expected projected struct elements")
+    };
+    assert_eq!(fields.names(), &FieldNames::from(["f_0", "f_49"]));
     assert_eq!(proj_arr.len(), 30);
     assert!(
         bytes_2_of_50 * 5 < file_len,

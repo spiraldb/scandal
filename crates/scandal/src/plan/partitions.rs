@@ -23,7 +23,7 @@ struct Partitions {
     /// Both files and manifests need a slot before descent. A manifest
     /// returns its provisional slot when publishing independent children.
     may_need_expansion_permit_mask: Mask,
-    may_require_nested_stage: bool,
+    may_require_staging: bool,
     has_lazy_nodes: bool,
     restartable: bool,
     proves_all_rows_visible: bool,
@@ -43,18 +43,18 @@ impl Plan {
     }
 
     /// Conservative descriptor summary, without inspecting any field table.
-    fn may_require_nested_stage(&self) -> bool {
+    fn may_require_staging(&self) -> bool {
         match self {
             Self::Leaf(_) | Self::Empty { .. } => false,
             Self::Selected { data, .. }
             | Self::Deleted { data, .. }
             | Self::Zoned { data, .. }
-            | Self::Indexed { data, .. } => data.may_require_nested_stage(),
-            Self::Concat(seq) => seq.may_require_nested_stage(),
+            | Self::Indexed { data, .. } => data.may_require_staging(),
+            Self::Concat(seq) => seq.may_require_staging(),
             Self::Dict { codes, values, .. } => {
-                codes.may_require_nested_stage() || values.may_require_nested_stage()
+                codes.may_require_staging() || values.may_require_staging()
             }
-            Self::Lazy(_) | Self::Struct { .. } | Self::Nested(_) | Self::List { .. } => true,
+            Self::Lazy(_) | Self::Struct { .. } | Self::AsyncLeaf(_) | Self::List { .. } => true,
         }
     }
 
@@ -102,7 +102,7 @@ impl Plan {
                 .iter()
                 .map(|child| child.may_need_expansion_permit()),
         );
-        let mut may_require_nested_stage = false;
+        let mut may_require_staging = false;
         let mut has_lazy_nodes = false;
         let mut restartable = true;
         let mut proves_all_rows_visible = true;
@@ -117,14 +117,14 @@ impl Plan {
                 .ok_or_else(|| vortex_err!("partition {i} exceeds the u64 row domain"))?;
             exact &= domain.exact_rows().is_some();
             physical_row_ends.push(rows);
-            may_require_nested_stage |= child.may_require_nested_stage();
+            may_require_staging |= child.may_require_staging();
             has_lazy_nodes |= child.has_lazy_nodes();
             restartable &= child.is_restartable();
             proves_all_rows_visible &= child.proves_all_rows_visible();
         }
         let list = PartitionList(Arc::new(Partitions {
             may_need_expansion_permit_mask,
-            may_require_nested_stage,
+            may_require_staging,
             has_lazy_nodes,
             restartable,
             proves_all_rows_visible,
@@ -154,9 +154,9 @@ impl Plan {
 }
 
 impl PartitionSequence {
-    pub(crate) fn may_require_nested_stage(&self) -> bool {
+    pub(crate) fn may_require_staging(&self) -> bool {
         match self {
-            Self::Stored(children) => children.0.may_require_nested_stage,
+            Self::Stored(children) => children.0.may_require_staging,
             Self::OnDemand(_) => true,
         }
     }

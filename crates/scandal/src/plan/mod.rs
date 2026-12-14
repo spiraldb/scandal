@@ -59,23 +59,23 @@ pub use sequence::{PartitionSequence, SelectedPartition};
 pub use traits::{
     Accumulator, AccumulatorRef, AggRequest, AggregateArgs, AggregateDTypes, AggregateEmptyOptions,
     AggregateFn, AggregateFnId, AggregateFnRef, AggregateFnSatisfaction, AggregateFnVTable,
-    AggregateFnVTableExt, Arity, ArrayExprExt, Between, BetweenOptions, BooleanOperator,
-    BoundExpression, ChildName, ColMask, CompareOperator, ConjunctSatisfaction, DecodeCx,
-    DeleteSource, DynAccumulator, DynamicExprUpdates, DynamicExpression, DynamicExpressionOptions,
-    DynamicExpressionSource, Emit, EvidenceCost, ExecutionArgs, ExpansionScope, Expression, Field,
-    FieldGroup, FieldId, FieldMask, FieldMaskOps, FieldName, FieldPath, FieldPathSet, FieldSource,
-    FloatOrder, IndexEvidence, IoCx, IoRequest, KeySlice, Lambda, LazyNode, LeafNode, LowerBound,
-    MetadataSource, NestedNode, NumericOperator, NumericalAggregateOpts, PartitionRowIndex,
-    PartitionSource, PreloadedDeletes, PreparedIndex, PruneDecision, ReadBuffers, ReadPreview,
-    ResidentAggregates, RootIndex, RowSet, ScalarCompareMode, ScalarEmptyOptions,
-    ScalarFnExecutionResult, ScalarFnExprExt, ScalarFnId, ScalarFnVTable, ScalarFnVTableExt,
-    SecondaryIndex, SeekGranularity, ShareId, SlotId, SortOrder, StrictComparison,
-    TotalOrderFloatExtremum, TotalOrderFloatOpts, TotalOrderFloatPartial, UpperBound, ZoneBounds,
-    ZoneSelection, ZoneSource, ZoneStatRequest, and, and_collect, between, bound, case_when, cast,
-    checked_add, col, compare, compare_with_mode, dynamic, dynamic_expression, eq, get_item, gt,
-    gt_eq, ilike, in_list, in_list_of, is_nan, is_not_null, is_null, like, list_contains,
-    list_transform, lit, lt, lt_eq, mask, not, not_eq, not_ilike, not_like, numeric, or,
-    or_collect, pack, root, select, select_exclude, var,
+    AggregateFnVTableExt, Arity, ArrayExprExt, AsyncLeafNode, Between, BetweenOptions,
+    BooleanOperator, BoundExpression, ChildName, ColMask, CompareOperator, ConjunctSatisfaction,
+    DecodeCx, DeleteSource, DynAccumulator, DynamicExprUpdates, DynamicExpression,
+    DynamicExpressionOptions, DynamicExpressionSource, Emit, EvidenceCost, ExecutionArgs,
+    ExpansionScope, Expression, Field, FieldGroup, FieldId, FieldMask, FieldMaskOps, FieldName,
+    FieldPath, FieldPathSet, FieldSource, FloatOrder, IndexEvidence, IoCx, IoRequest, KeySlice,
+    Lambda, LazyNode, LeafNode, LowerBound, MetadataSource, NumericOperator,
+    NumericalAggregateOpts, PartitionRowIndex, PartitionSource, PreloadedDeletes, PreparedIndex,
+    PruneDecision, ReadBuffers, ReadPreview, ResidentAggregates, RootIndex, RowSet,
+    ScalarCompareMode, ScalarEmptyOptions, ScalarFnExecutionResult, ScalarFnExprExt, ScalarFnId,
+    ScalarFnVTable, ScalarFnVTableExt, SecondaryIndex, SeekGranularity, ShareId, SlotId, SortOrder,
+    StrictComparison, TotalOrderFloatExtremum, TotalOrderFloatOpts, TotalOrderFloatPartial,
+    UpperBound, ZoneBounds, ZoneSelection, ZoneSource, ZoneStatRequest, and, and_collect, between,
+    bound, case_when, cast, checked_add, col, compare, compare_with_mode, dynamic,
+    dynamic_expression, eq, get_item, gt, gt_eq, ilike, in_list, in_list_of, is_nan, is_not_null,
+    is_null, like, list_contains, list_transform, lit, lt, lt_eq, mask, not, not_eq, not_ilike,
+    not_like, numeric, or, or_collect, pack, root, select, select_exclude, var,
 };
 pub use unnest::{UnnestNullHandling, UnnestSpec};
 pub use value_bound::{MetadataRequest, ValueBound};
@@ -228,7 +228,8 @@ pub enum Plan {
         elements: Arc<Plan>,
         validity: Option<Arc<Plan>>,
     },
-    Nested(Arc<dyn NestedNode>),
+    /// A terminal reader that may suspend before returning its array.
+    AsyncLeaf(Arc<dyn AsyncLeafNode>),
     Lazy(Arc<dyn LazyNode>),
     Leaf(Arc<dyn LeafNode>),
     /// Zero-row plan node with a known output [`DType`] (eliminates per-format empty leaf boilerplate).
@@ -336,7 +337,7 @@ impl Plan {
             | Self::Selected { data, .. }
             | Self::Deleted { data, .. } => data.row_domain(),
             Self::Dict { codes, .. } => codes.row_domain(),
-            Self::Nested(node) => RowDomain::Exact(node.row_count()),
+            Self::AsyncLeaf(node) => RowDomain::Exact(node.row_count()),
             Self::Lazy(node) => node.row_domain(),
             Self::Leaf(node) => RowDomain::Exact(node.row_count()),
             Self::Empty { .. } => RowDomain::Exact(0),
@@ -354,7 +355,7 @@ impl Plan {
             | Self::Indexed { data, .. }
             | Self::Selected { data, .. }
             | Self::Deleted { data, .. } => data.dtype(),
-            Self::Nested(node) => node.dtype(),
+            Self::AsyncLeaf(node) => node.dtype(),
             Self::Lazy(node) => node.dtype(),
             Self::Leaf(node) => node.dtype(),
             Self::Empty { dtype } => dtype,
@@ -368,7 +369,7 @@ impl Plan {
     /// - `Deleted` fails closed unless **both** `data.cache_identity()` and `deletes.cache_digest()`
     ///   return `Some`, folding the delete digest into [`crate::cache::PlanCacheIdentity::with_delete_digest`].
     /// - Request restrictions have no persisted cache identity.
-    /// - Multi-file `PartitionSequence`, `Dict`, `List`, and `Nested` return `None`.
+    /// - Multi-file `PartitionSequence`, `Dict`, `List`, and `AsyncLeaf` return `None`.
     #[must_use]
     pub fn cache_identity(&self) -> Option<crate::cache::PlanCacheIdentity> {
         match self {
@@ -385,7 +386,7 @@ impl Plan {
             | Self::Concat(_)
             | Self::Dict { .. }
             | Self::List { .. }
-            | Self::Nested(_)
+            | Self::AsyncLeaf(_)
             | Self::Empty { .. } => None,
         }
     }

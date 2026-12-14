@@ -612,7 +612,7 @@ impl<'a> IoCx<'a> {
         }
     }
 
-    /// Configures the active [`crate::kernel::LateMatCostGate`] for nested node execution.
+    /// Configures the active [`crate::kernel::LateMatCostGate`] for format tasks.
     pub const fn set_late_mat_gate(&mut self, gate: crate::kernel::LateMatCostGate) {
         self.late_mat_gate = gate;
     }
@@ -2838,9 +2838,15 @@ pub trait FieldSource: Send + Sync + fmt::Debug + 'static {
     }
 }
 
-pub trait NestedNode: Send + Sync + fmt::Debug + 'static {
+/// A terminal reader that can suspend between dependent reads and returns an array.
+/// The array may hold primitive or nested values. Use [`LeafNode`] when the reads
+/// are known before decoding, or [`LazyNode`] to expose a further plan.
+/// Request I/O through [`IoCx`] and submit CPU work through [`IoCx::compute`].
+pub trait AsyncLeafNode: Send + Sync + fmt::Debug + 'static {
     fn row_count(&self) -> u64;
     fn dtype(&self) -> &DType;
+
+    /// Produce one value per selected row in row order, projected by `masks`.
     fn execute<'a>(
         &'a self,
         rows: &'a RowSet,
@@ -2848,9 +2854,9 @@ pub trait NestedNode: Send + Sync + fmt::Debug + 'static {
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<ArrayRef>>;
 
-    /// Optional early payload filtering hook for nested formats.
+    /// Optional early payload filtering hook.
     ///
-    /// When a filter conjunct references only this `NestedNode`, returning `Some(future)` allows
+    /// When a filter conjunct references only this `AsyncLeafNode`, returning `Some(future)` allows
     /// the scan worker to evaluate `predicate` (bound to `self.dtype()`) against `rows` during
     /// Wave-1 filtering and return the surviving [`RowSet`] *before* decoding projected sibling
     /// columns.

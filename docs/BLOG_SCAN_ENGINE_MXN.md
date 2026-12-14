@@ -9,7 +9,7 @@ Architectural notes for a deep-dive on why scan execution should be factored out
 Query engines ($M$: DuckDB, DataFusion, ClickHouse, Spark/Trino, Postgres, CUDA) and table/file formats ($N$: Vortex, Parquet, ORC, Iceberg, custom proprietary formats) face an $M \times N$ integration tax. Re-implementing S3 range coalescing, late materialization, dynamic conjunct ordering, zone/Bloom pruning, dictionary pushdown, `OrderBuffer` + `LIMIT`, memory budgets, and work-stealing $M \times N$ times guarantees that most combinations miss critical optimizations.
 
 `vortex-scandal` collapses $M \times N \to M + N$:
-- **7 format roles** cover leaf decode, lazy expansion, partition discovery, evidence, field lookup, nested data and deletes. `scandal::plan::Plan` uses `LeafNode`, `LazyNode`, `PartitionSource`, `ZoneSource`, `SecondaryIndex`, `FieldSource`, `NestedNode` and `DeleteSource`. `Plan::Zoned` provides physical zone evidence and `Plan::Indexed` adds a secondary index.
+- **8 format traits** cover leaf decode, lazy expansion, partition discovery, evidence, field lookup, async array production and deletes. `scandal::plan::Plan` uses `LeafNode`, `LazyNode`, `PartitionSource`, `ZoneSource`, `SecondaryIndex`, `FieldSource`, `AsyncLeafNode` and `DeleteSource`. `Plan::Zoned` provides physical zone evidence and `Plan::Indexed` adds a secondary index.
 - **3 access patterns** share ~85% of the core. Hosts wrap `scandal::operator::scan::Scan`, `scandal::operator::probe::{SortedProbe, RandomProbe}` or `scandal::operator::merge::Merge`. `scandal::split::Splitter` prepares independent plans for distributed workers.
 
 ---
@@ -41,7 +41,7 @@ This lets every host engine embed `scandal` natively:
 - **Property-Driven Fn Rules**: dictionary pushdown, stat pruning, and 0-I/O aggregate summaries dispatch on semantic function properties (strictness, fallibility, float ordering, overflow, NaN and empty-input semantics) rather than hardcoded fn IDs, so host-defined Vortex functions can participate when they supply the required guarantees.
 - **Format-Specific Superpowers Preserved**:
   - **Vortex**: list decoding, `CanonicalSlots`, custom `VortexLayoutLowerer`s, sync `SerializedArray` decode.
-  - **Parquet**: Zero-Arrow native page decoding + skipped decoding (`RowSet`), lazy UTF-8 validation on surviving dict entries, `ShreddedPack`, 3-tier Bloom-before-PageIndex waterfall.
+  - **Parquet**: Native flat page decoding + skipped decoding (`RowSet`), lazy UTF-8 validation on surviving dict entries, `ShreddedPack`, 3-tier Bloom-before-PageIndex waterfall.
   - **Iceberg**: Metadata-first `DELETES` (0 delete I/O on pruned files) + Puffin DV `RoaringTreemap`.
   - **Synthetic stripe fixture**: 1-RTT stripe footer and index reads + detached 256 KiB block cache.
 
@@ -58,7 +58,7 @@ This lets every host engine embed `scandal` natively:
 - **`Merge` (LSM compaction / MoR) E2E**: Verified in `crates/scandal-vortex/src/tests/merge_e2e.rs` — `6/10` 0-decode `PassthroughZone`s, **`2.75×` fewer GETs (`12` vs `33`)** and **`6.56×` fewer bytes (`111.6 KB` vs `731.9 KB`)** under `LastWriteWins` late payload skipping, plus `KeepAll` and `Combine(SumNumeric / LatestNonNull)`.
 - **Distributed `Splitter` (`Scan::splitter(plan, target_splits)`) for Spark / Trino / Ray (`#250`)**:
   - Verified in `crates/scandal-bench/tests/splitter_e2e.rs` (`6/6` E2E): balances `5.8×` skewed mixed Vortex + Parquet files into exact `2,000`-row splits (bit-identical to unsplit `Scan`), prunes dead files/RowGroups via `ScanRequest` (`0` scan GETs on pruned files), enforces `R7` delete-after-prune (`0` `fetch_deleted` calls on pruned files) and uses `ExpansionDepth::MinimalHierarchy` to plan the balanced manifest with `0` child shard expansions.
-- **100.0% Zero-Arrow `crates/scandal-parquet` (`#254`)**: Native Dremel `ShreddedPack` (RLE-direct `rep_levels -> offsets`, $O(\text{runs})$ `def_levels`, `ColumnCache` `misses=1 / hits=49` sharing) achieves **`0.81 ms` @ 8T (`24.7B elems/s`, `37.8×` faster than `parquet-rs`)** on `statpopgen_5k`, **`0.04 ms` NVMe / `52.34 ms` 1-GET S3** on 0-I/O `lineitem_agg`, and **14/14 undefeated Head-to-Head wins**.
+- `ShreddedPack` lowers projected Parquet fields to `Plan::Leaf`. It decodes requested buffers with `ParquetRecordBatchReader`, imports the result into Vortex and shares list offsets and validity in `ColumnCache`. The historical Parquet sweep (`#254`) reported **`0.81 ms` @ 8T (`24.7B elems/s`, `37.8×` faster than `parquet-rs`)** on `statpopgen_5k`, **`0.04 ms` NVMe / `52.34 ms` 1-GET S3** on 0-I/O `lineitem_agg`, and **14/14 undefeated Head-to-Head wins**.
 - **5th Format on the Shared Core — PostgreSQL sparse row positions (`#264`/`#265`)**:
   - The PostgreSQL prototype (`stride = 225`) modeled each 8 KiB heap page as `Plan::Deleted` over `Plan::Struct`, skipping `Unused`/`LP_REDIRECT`/`LP_DEAD` TIDs and loading TOAST values after filtering (1 detoast call). Sparse positions invalidated a BRIN count of 450 even when `all_visible == true`. The scan counted exactly `2` live tuples (`R8`) and used BRIN bounds to prune dead pages in `0` page reads.
 - **Property-Driven Host scalar and aggregate functions (`#266`)**:

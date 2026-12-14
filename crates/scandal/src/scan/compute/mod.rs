@@ -59,7 +59,7 @@ use super::unnest::{UnnestFinalPlan, UnnestListTarget, UnnestOffsetsPlan};
 pub(crate) use self::decode::{
     decode_column_plan, decode_plan_at_plan_path, decode_plan_with_masks,
 };
-pub(crate) use self::decode_path::{NestedCacheKey, PendingNestedNode, PlanPath, PlanStep};
+pub(crate) use self::decode_path::{AsyncLeafCacheKey, PendingAsyncLeaf, PlanPath, PlanStep};
 #[cfg(test)]
 pub(crate) use self::dictionary_cache::MAX_DICT_FILTER_CACHE_TOTAL_ENTRIES;
 pub(crate) use self::dictionary_cache::{CachedDictFilter, DictValuesKey, DictionaryCache};

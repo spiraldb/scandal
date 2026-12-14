@@ -3,7 +3,7 @@
 use crate::budget::ActiveBytesPermit;
 use crate::plan::RowSet;
 
-/// Execution phase of `ListPack` (`Plan::Nested`), ensuring offsets permit is dropped before `NeedElements`.
+/// Execution phase of `Plan::List`, ensuring offsets permit is dropped before `NeedElements`.
 #[derive(Debug)]
 pub enum ListReadState {
     /// Need to read parent list offsets for `parent_rows`, holding `offsets_permit`.

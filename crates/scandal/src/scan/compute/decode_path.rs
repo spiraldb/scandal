@@ -1,9 +1,11 @@
 //! Structural identities shared by scan and probe decode caches.
-use crate::plan::{FieldMask, NestedNode, PinnedArcKey, RowSet};
+use std::sync::Arc;
+
+use crate::plan::{AsyncLeafNode, FieldMask, RowSet};
 use smallvec::{SmallVec, smallvec};
 
 /// Structural step down a [`crate::plan::Plan`] tree within a single input, allowing decode
-/// caches (`list_resolved`, `nested_cache`) to hit deterministically even when a synthesizing
+/// caches (`list_resolved`, `async_leaf_cache`) to hit deterministically even when a synthesizing
 /// [`crate::plan::FieldSource`] or [`crate::plan::PartitionSource`] returns fresh `Arc<Plan>` nodes
 /// on every `.fields()` / `.partition_plan()` call.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -85,10 +87,5 @@ impl PlanPath {
     }
 }
 
-pub(crate) type NestedCacheKey = (PlanPath, RowSet, Vec<FieldMask>);
-pub(crate) type PendingNestedNode = (
-    PlanPath,
-    RowSet,
-    Vec<FieldMask>,
-    PinnedArcKey<dyn NestedNode>,
-);
+pub(crate) type AsyncLeafCacheKey = (PlanPath, RowSet, Vec<FieldMask>);
+pub(crate) type PendingAsyncLeaf = (AsyncLeafCacheKey, Arc<dyn AsyncLeafNode>);
