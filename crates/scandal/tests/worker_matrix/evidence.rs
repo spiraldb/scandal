@@ -27,7 +27,7 @@ use scandal::io::{
 };
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{
-    EvidencePolicy, Scan, ScanOptions, ScanOrder, ScanWorker, WorkerStep,
+    EvidencePolicy, Scan, ScanOptions, ScanOrder, ScanWorker, ScanWorkerProgress,
 };
 use scandal::plan::{
     BoundExpression, DecodeCx, EvidenceCost, FieldId, FieldMask, FieldSource, IndexEvidence, IoCx,
@@ -44,6 +44,17 @@ use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
 
 use super::{DataPage, Host, ID, run_fixed};
+
+// Drive CPU only. The tests control exactly when each I/O completion
+// arrives and still observe every blocked, yield and output boundary.
+fn step_inline(worker: &mut ScanWorker) -> VortexResult<ScanWorkerProgress> {
+    loop {
+        match worker.step()? {
+            ScanWorkerProgress::Compute(work) => worker.complete(work.execute()?)?,
+            event => return Ok(event),
+        }
+    }
+}
 
 const PAGE_BYTES: u32 = 4096;
 
@@ -164,14 +175,15 @@ async fn drive(
 ) -> VortexResult<Trace> {
     let mut trace = Trace::default();
     loop {
-        match worker.poll()? {
-            WorkerStep::Batch(batch) => trace.batches.push(batch),
-            WorkerStep::Compute(work) => trace.batches.extend(worker.complete(work.execute()?)?),
-            WorkerStep::Done => return Ok(trace),
-            WorkerStep::Blocked(mut waiter) => {
+        match worker.step()? {
+            ScanWorkerProgress::Yield => continue,
+            ScanWorkerProgress::Batch(batch) => trace.batches.push(batch),
+            ScanWorkerProgress::Compute(work) => worker.complete(work.execute()?)?,
+            ScanWorkerProgress::Done => return Ok(trace),
+            ScanWorkerProgress::Blocked(mut waiter) => {
                 let mut reads = Vec::new();
                 if repoll_first {
-                    let WorkerStep::Blocked(next) = worker.poll()? else {
+                    let ScanWorkerProgress::Blocked(next) = worker.step()? else {
                         panic!("no work ready before first dispatch");
                     };
                     waiter = next;
@@ -182,7 +194,7 @@ async fn drive(
                 trace.stalls += 1;
                 if late && !repoll_first && reads[0].object == index.object {
                     // One more scheduling opportunity while the index is in flight.
-                    let WorkerStep::Blocked(next) = worker.poll()? else {
+                    let ScanWorkerProgress::Blocked(next) = worker.step()? else {
                         panic!("no runnable data before either read completes");
                     };
                     waiter = next;

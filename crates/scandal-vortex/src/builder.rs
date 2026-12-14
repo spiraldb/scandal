@@ -480,8 +480,35 @@ pub(crate) async fn read_footer(
         })?;
 
     let mut deserializer = Footer::deserializer(tail_host, session.clone()).with_size(file_size);
+    let mut prefix = None;
     let footer = loop {
-        match deserializer.deserialize()? {
+        // Keep the parser and its backing grant together across turns. Only
+        // the driver can request another range after accepting this result.
+        let (decoder, step) = io.compute(move |_| {
+            if let Some(bytes) = prefix {
+                deserializer.prefix_data(bytes);
+            }
+            let step = deserializer.deserialize()?;
+            if let DeserializeStep::Done(footer) = &step {
+    for (idx, spec) in footer.segment_map().iter().enumerate() {
+        let end = spec
+            .offset
+            .checked_add(u64::from(spec.length))
+            .ok_or_else(|| vortex_err!("SegmentId({idx}) range overflowed u64"))?;
+        if end > file_size {
+            vortex_bail!(
+                "SegmentId({idx}) range {}..{end} exceeds Vortex file size {file_size}",
+                spec.offset
+            );
+        }
+    }
+
+            }
+            Ok((deserializer, step))
+        }).await?;
+        deserializer = decoder;
+        prefix = None;
+        match step {
             DeserializeStep::NeedMoreData { offset, len } => {
                 if reserved {
                     // Vortex concatenates a prefix by allocating a second
@@ -500,7 +527,7 @@ pub(crate) async fn read_footer(
                     let len = u32::try_from(len)
                         .map_err(|e| vortex_err!("footer prefix len overflow: {e}"))?;
                     let target = ReadTarget::new(object_id, ByteRead::range(offset, len));
-                    deserializer.prefix_data(fetch_single_target(io, target).await?);
+                    prefix = Some(fetch_single_target(io, target).await?);
                 }
             }
             DeserializeStep::NeedFileSize => {
@@ -509,19 +536,6 @@ pub(crate) async fn read_footer(
             DeserializeStep::Done(footer) => break footer,
         }
     };
-    for (idx, spec) in footer.segment_map().iter().enumerate() {
-        let end = spec
-            .offset
-            .checked_add(u64::from(spec.length))
-            .ok_or_else(|| vortex_err!("SegmentId({idx}) range overflowed u64"))?;
-        if end > file_size {
-            vortex_bail!(
-                "SegmentId({idx}) range {}..{end} exceeds Vortex file size {file_size}",
-                spec.offset
-            );
-        }
-    }
-
     let tail = (!reserved).then(|| FooterTail {
         start: file_size.saturating_sub(deserializer.buffer().len() as u64),
         bytes: deserializer.buffer().clone(),

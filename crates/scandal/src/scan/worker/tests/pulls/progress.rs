@@ -5,7 +5,7 @@ use crate::budget::{BudgetAcquire, BudgetIntent};
 use crate::plan::{FieldMask, NestedNode};
 use crate::scan::steal::StealableTask;
 use crate::scan::worker::dispatch::PLANNING_QUANTUM;
-use crate::scan::{IssuedCompute, ScanWorker};
+use crate::scan::{ComputeWork, ScanWorker};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 pub(super) fn payload(io: &IoScheduler, name: &'static str) -> Arc<Plan> {
@@ -22,26 +22,26 @@ pub(super) fn payload(io: &IoScheduler, name: &'static str) -> Arc<Plan> {
 pub(super) fn load(
     io: &Arc<IoScheduler>,
     name: &'static str,
-) -> VortexResult<(Arc<Scan>, ScanWorker, IssuedCompute)> {
+) -> VortexResult<(Arc<Scan>, ScanWorker, ComputeWork)> {
     load_plan(io, payload(io, name))
 }
 
 fn load_plan(
     io: &Arc<IoScheduler>,
     plan: Arc<Plan>,
-) -> VortexResult<(Arc<Scan>, ScanWorker, IssuedCompute)> {
+) -> VortexResult<(Arc<Scan>, ScanWorker, ComputeWork)> {
     let request = ScanRequest::new(None, crate::plan::Emit::project_all(plan.dtype()));
     let scan = Arc::new(
         Scan::builder_with_scheduler(plan, request, io.clone(), ScanOrder::Unordered)?.start(),
     );
     let mut worker = scan.worker();
-    assert!(matches!(worker.poll()?, WorkerStep::Blocked(_)));
+    assert!(matches!(worker.step()?, ScanWorkerProgress::Blocked(_)));
     let (_, ack) = io.issue_reads(None, 1).next().unwrap();
     ack.complete(Ok(PhysicalReadResult::new(
         BufferHandle::new_host(ByteBuffer::zeroed(4)),
         None,
     )));
-    let WorkerStep::Compute(task) = worker.poll()? else {
+    let ScanWorkerProgress::Compute(task) = worker.step()? else {
         panic!("missing offload")
     };
     Ok((scan, worker, task))
@@ -82,7 +82,7 @@ fn terminal_runs_revoke_only_their_own_progress_before_outstanding_buffers_retur
     assert_eq!(ceiling.0.load(Ordering::SeqCst), 8);
     drop(task);
     assert_eq!(ceiling.0.load(Ordering::SeqCst), 4);
-    assert!(owner.complete(result)?.is_none());
+    owner.complete(result)?;
     assert_eq!(ceiling.0.load(Ordering::SeqCst), 0);
     Ok(())
 }
@@ -99,7 +99,10 @@ fn stealing_the_only_continuation_transfers_progress_with_its_input() -> VortexR
             Scan::builder_with_scheduler(root, request, io.clone(), ScanOrder::Unordered)?.start();
         let mut owner = scan.worker();
         let mut peer = scan.worker();
-        assert!(matches!(owner.step()?, ScanWorkerProgress::Blocked(_)));
+        assert!(matches!(
+            owner.step_inline()?,
+            ScanWorkerProgress::Blocked(_)
+        ));
         let (_, ack) = io.issue_reads(None, 1).next().unwrap();
         ack.complete(Ok(PhysicalReadResult::new(
             BufferHandle::new_host(ByteBuffer::zeroed(4)),
@@ -123,7 +126,7 @@ fn stealing_the_only_continuation_transfers_progress_with_its_input() -> VortexR
             panic!("live continuation")
         };
         if steal {
-            let ScanWorkerProgress::Batch(batch) = peer.step()? else {
+            let ScanWorkerProgress::Batch(batch) = peer.step_inline()? else {
                 panic!("missing stolen input")
             };
             assert_eq!(batch.len(), 4);
@@ -135,7 +138,7 @@ fn stealing_the_only_continuation_transfers_progress_with_its_input() -> VortexR
             owner.pause();
             assert!(wait.has_advanced());
             assert!(acquire().is_err());
-            assert!(matches!(owner.step()?, ScanWorkerProgress::Batch(_)));
+            assert!(matches!(owner.step_inline()?, ScanWorkerProgress::Batch(_)));
         }
         assert_eq!(ceiling.0.load(Ordering::SeqCst), 0);
     }
@@ -146,7 +149,7 @@ struct Race {
     scan: Scan,
     first: ScanWorker,
     peer: ScanWorker,
-    held: IssuedCompute,
+    held: ComputeWork,
     pool: SegmentBudget,
     ceiling: Arc<Ceiling>,
 }
@@ -164,15 +167,15 @@ fn race() -> VortexResult<Race> {
         .start();
     let mut first = scan.worker();
     let mut peer = scan.worker();
-    assert!(matches!(first.poll()?, WorkerStep::Blocked(_)));
-    assert!(matches!(peer.poll()?, WorkerStep::Blocked(_)));
+    assert!(matches!(first.step()?, ScanWorkerProgress::Blocked(_)));
+    assert!(matches!(peer.step()?, ScanWorkerProgress::Blocked(_)));
     for (_, ack) in io.issue_reads(None, 2) {
         ack.complete(Ok(PhysicalReadResult::new(
             BufferHandle::new_host(ByteBuffer::zeroed(4)),
             None,
         )));
     }
-    let WorkerStep::Compute(held) = first.poll()? else {
+    let ScanWorkerProgress::Compute(held) = first.step()? else {
         panic!("missing first offload")
     };
     Ok(Race {
@@ -187,13 +190,14 @@ fn race() -> VortexResult<Race> {
 
 struct Interrupted<'a> {
     first: &'a mut ScanWorker,
-    held: Option<IssuedCompute>,
+    held: Option<ComputeWork>,
     delivered: Option<ArrayRef>,
 }
 
 impl WorkerExecutor for Interrupted<'_> {
     fn before_compute(&mut self) -> VortexResult<()> {
-        self.delivered = self.first.complete(self.held.take().unwrap().execute()?)?;
+        self.first.complete(self.held.take().unwrap().execute()?)?;
+        self.delivered = Some(self.first.expect_batch()?);
         panic!("speculation interrupted after peer delivery")
     }
 }
@@ -216,8 +220,8 @@ fn a_speculative_unwind_cannot_revoke_a_peer_delivery() -> VortexResult<()> {
     let mut ctx = ExecutionCtx::new(scan.session().clone());
     assert!(catch_unwind(AssertUnwindSafe(|| peer.drive(&mut ctx, &mut exec))).is_err());
     assert_eq!(exec.delivered.unwrap().len(), 1);
-    assert!(matches!(first.step()?, ScanWorkerProgress::Done));
-    assert!(matches!(peer.step()?, ScanWorkerProgress::Done));
+    assert!(matches!(first.step_inline()?, ScanWorkerProgress::Done));
+    assert!(matches!(peer.step_inline()?, ScanWorkerProgress::Done));
     drop((first, peer));
     assert!(scan.is_drained()?);
     assert_eq!(ceiling.0.load(Ordering::SeqCst), 0);
@@ -234,14 +238,17 @@ fn a_peer_limit_retires_speculation_before_late_acknowledgment() -> VortexResult
         pool,
         ceiling,
     } = race()?;
-    let WorkerStep::Compute(winner) = peer.poll()? else {
+    let ScanWorkerProgress::Compute(winner) = peer.step()? else {
         panic!("missing peer offload")
     };
     let acquire = || pool.try_acquire_checked(4, BudgetIntent::UnrankedDemand);
     let BudgetAcquire::Blocked(wait) = acquire()? else {
         panic!("expected live input")
     };
-    let delivered = peer.complete(winner.execute()?)?.unwrap();
+    let delivered = {
+        peer.complete(winner.execute()?)?;
+        peer.expect_batch()?
+    };
     assert_eq!(delivered.len(), 1);
     assert!(wait.has_advanced());
     assert!(acquire().is_err());
@@ -252,7 +259,7 @@ fn a_peer_limit_retires_speculation_before_late_acknowledgment() -> VortexResult
         .register_scoped(Waker::from(Arc::new(Panic)))
         .unwrap();
     assert!(catch_unwind(AssertUnwindSafe(|| first.complete(late))).is_err());
-    assert!(matches!(first.step()?, ScanWorkerProgress::Done));
+    assert!(matches!(first.step_inline()?, ScanWorkerProgress::Done));
     assert!(!scan.is_cancelled());
     drop(delivered);
     assert_eq!(ceiling.0.load(Ordering::SeqCst), 0);
@@ -278,6 +285,8 @@ impl NestedNode for NestedExport {
         Box::pin(async move {
             let bufs = io.fetch([self.0.0]).await?;
             let bytes = bufs.get(&self.0.0).unwrap().as_host().clone();
+            drop(bufs);
+            let bytes = io.compute(move |_| Ok(bytes)).await?;
             Ok(PrimitiveArray::new(bytes, Validity::NonNullable).into_array())
         })
     }
@@ -296,8 +305,14 @@ fn nested_offload_protects_the_array_without_a_raw_buffer() -> VortexResult<()> 
         target,
         DType::Primitive(PType::U8, Nullability::NonNullable),
     )))));
-    let (scan, _owner, task) = load_plan(&io, plan)?;
+    let (scan, mut owner, format) = load_plan(&io, plan)?;
     let acquire = || pool.try_acquire_checked(4, BudgetIntent::UnrankedDemand);
+    assert_eq!(format.delivery_row_start(), None);
+    owner.complete(format.execute()?)?;
+    assert!(matches!(acquire()?, BudgetAcquire::Blocked(_)));
+    let ScanWorkerProgress::Compute(task) = owner.step()? else {
+        panic!("expected payload decode after terminal reader");
+    };
     assert!(matches!(acquire()?, BudgetAcquire::Blocked(_)));
     let result = task.execute()?;
     let BudgetAcquire::Blocked(wait) = acquire()? else {
@@ -339,7 +354,10 @@ fn final_worker_retires_progress_only_after_returned_payload_is_refunded() -> Vo
         );
         let resume_lease = scan.acquire_lease();
         let mut owner = scan.worker();
-        assert!(matches!(owner.step()?, ScanWorkerProgress::Blocked(_)));
+        assert!(matches!(
+            owner.step_inline()?,
+            ScanWorkerProgress::Blocked(_)
+        ));
         let (_, ack) = io.issue_reads(None, 1).next().unwrap();
         ack.complete(Ok(PhysicalReadResult::new(
             BufferHandle::new_host(ByteBuffer::zeroed(4)),
@@ -421,7 +439,7 @@ fn a_full_quantum_of_handoffs_keeps_the_claimed_input_runnable() -> VortexResult
         BufferHandle::new_host(ByteBuffer::zeroed(4)),
         None,
     )));
-    assert!(matches!(owner.step()?, ScanWorkerProgress::Yield));
+    assert!(matches!(owner.step_inline()?, ScanWorkerProgress::Yield));
     let BudgetAcquire::Blocked(wait) = pool.try_acquire_checked(4, BudgetIntent::UnrankedDemand)?
     else {
         panic!("missing continuation")
@@ -452,13 +470,16 @@ fn a_dormant_partition_owns_the_remaining_ordered_cuts() -> VortexResult<()> {
         );
         let pending = scan.acquire_lease();
         let mut first = scan.worker();
-        assert!(matches!(first.step()?, ScanWorkerProgress::Blocked(_)));
+        assert!(matches!(
+            first.step_inline()?,
+            ScanWorkerProgress::Blocked(_)
+        ));
         let (_, ack) = io.issue_reads(None, 1).next().unwrap();
         ack.complete(Ok(PhysicalReadResult::new(
             BufferHandle::new_host(ByteBuffer::from(vec![10u8, 11, 12, 13])),
             None,
         )));
-        assert!(matches!(first.step()?,ScanWorkerProgress::Batch(a) if a.len()==1));
+        assert!(matches!(first.step_inline()?,ScanWorkerProgress::Batch(a) if a.len()==1));
         drop(first);
         assert!(!scan.shared_work_exhausted());
         assert_eq!(ceiling.0.load(Ordering::SeqCst), 4);
@@ -467,7 +488,7 @@ fn a_dormant_partition_owns_the_remaining_ordered_cuts() -> VortexResult<()> {
             drop(pending);
             let mut ctx = ExecutionCtx::new(scan.session().clone());
             for expected in [&[11u8, 12][..], &[13][..]] {
-                let ScanWorkerProgress::Batch(a) = peer.step()? else {
+                let ScanWorkerProgress::Batch(a) = peer.step_inline()? else {
                     panic!("lost ordered cut")
                 };
                 assert_eq!(
@@ -475,7 +496,7 @@ fn a_dormant_partition_owns_the_remaining_ordered_cuts() -> VortexResult<()> {
                     expected
                 );
             }
-            assert!(matches!(peer.step()?, ScanWorkerProgress::Done));
+            assert!(matches!(peer.step_inline()?, ScanWorkerProgress::Done));
         } else {
             drop(pending);
         }

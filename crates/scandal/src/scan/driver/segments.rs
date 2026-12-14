@@ -12,6 +12,7 @@ use vortex_error::{VortexResult, vortex_bail};
 
 use crate::kernel::row_set::SelectedSegments;
 use crate::plan::RowSet;
+use crate::scan::compute::OutputBatch;
 use crate::sync::order_buffer::Portion;
 use crate::sync::{ByteWeighted, OrderBuffer, OrderedStep, Waiter};
 
@@ -20,11 +21,7 @@ use crate::sync::{ByteWeighted, OrderBuffer, OrderedStep, Waiter};
 #[derive(Debug)]
 pub(crate) enum OrderedBatch {
     Whole(ArrayRef),
-    Page {
-        array: ArrayRef,
-        offset: usize,
-        terminal: bool,
-    },
+    Page { batch: OutputBatch, terminal: bool },
     Selected(ArrayRef, Box<RowSet>),
 }
 
@@ -37,7 +34,8 @@ impl From<ArrayRef> for OrderedBatch {
 impl ByteWeighted for OrderedBatch {
     fn byte_weight(&self) -> usize {
         match self {
-            Self::Whole(a) | Self::Page { array: a, .. } => a.byte_weight(),
+            Self::Whole(a) => a.byte_weight(),
+            Self::Page { batch, .. } => batch.byte_weight(),
             Self::Selected(a, rows) => a.byte_weight().saturating_add(rows.selection_bytes()),
         }
         .max(size_of::<Self>())
@@ -55,25 +53,18 @@ impl OrderedBatch {
         )
     }
 
-    pub(in crate::scan) fn claim(&mut self, remaining: u64, max_rows: usize) -> Portion<Self> {
-        let Self::Page {
-            array,
-            offset,
-            terminal,
-        } = self
-        else {
+    pub(in crate::scan) fn claim(&mut self, remaining: u64) -> Portion<Self> {
+        let Self::Page { batch, terminal } = self else {
             return Portion::Whole;
         };
-        if remaining > max_rows as u64 {
-            let payload = Self::Page {
-                array: array.clone(),
-                offset: *offset,
-                terminal: false,
-            };
-            *offset += max_rows;
+        debug_assert_eq!(batch.len() as u64, remaining);
+        if let Some(first) = batch.take_prefix() {
             Portion::Prefix {
-                payload,
-                rows: max_rows as u64,
+                rows: first.len() as u64,
+                payload: Self::Page {
+                    batch: first,
+                    terminal: false,
+                },
             }
         } else if *terminal {
             Portion::Whole

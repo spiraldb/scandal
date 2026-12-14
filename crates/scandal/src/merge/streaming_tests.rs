@@ -91,7 +91,7 @@ fn billion_partition_runs_touch_the_poisoned_tail_only_on_demand() -> VortexResu
         let extents = || sources.each_ref().map(|s| s.extent.load(Ordering::Relaxed));
         let mut merge = open(&plans, DuplicateKeyPolicy::KeepAll, PAGE);
         assert_eq!(extents(), [0, 0]);
-        let MergeProgress::Batch(first) = merge.step()? else {
+        let MergeProgress::Batch(first) = merge.step_inline()? else {
             vortex_bail!("expected a bounded prefix from resident keys");
         };
         let first = first.execute::<PrimitiveArray>(&mut ctx)?;
@@ -108,7 +108,7 @@ fn billion_partition_runs_touch_the_poisoned_tail_only_on_demand() -> VortexResu
         }
         let mut emitted = keys.len();
         loop {
-            match merge.step() {
+            match merge.step_inline() {
                 Ok(MergeProgress::Batch(batch)) => {
                     assert!((1..=2 * PAGE).contains(&batch.len()));
                     emitted += batch.len();
@@ -122,6 +122,8 @@ fn billion_partition_runs_touch_the_poisoned_tail_only_on_demand() -> VortexResu
             }
         }
         assert!(extents().into_iter().any(|n| n > PAGE));
+        // The failed CPU task left the issuer without its continuation.
+        assert!(merge.step().is_err());
         assert!(matches!(merge.step()?, MergeProgress::Done));
     }
     Ok(())
@@ -175,7 +177,7 @@ fn check_pages(
                 steps < 1024,
                 "merge stalled: {duplicate_key_policy:?} cut={cut}"
             );
-            match merge.step()? {
+            match merge.step_inline()? {
                 MergeProgress::Done => break,
                 MergeProgress::Batch(batch) => {
                     assert!((1..=cut * plans.len()).contains(&batch.len()));
@@ -291,7 +293,7 @@ fn composite_pages_compare_complete_descending_suffixes_and_null_parents() -> Vo
         .with_window_rows(cut);
         let mut values = Vec::new();
         loop {
-            match merge.step()? {
+            match merge.step_inline()? {
                 MergeProgress::Done => break,
                 MergeProgress::Batch(batch) => {
                     let valid = batch.validity()?.execute_mask(batch.len(), &mut ctx)?;
@@ -324,5 +326,47 @@ fn composite_pages_compare_complete_descending_suffixes_and_null_parents() -> Vo
             ]
         );
     }
+    Ok(())
+}
+
+#[test]
+fn only_returned_results_advance_keys_and_publish_batches() -> VortexResult<()> {
+    let plans = [nullable_pair([1, 10], true), nullable_pair([1, 20], true)];
+    let mut merge = open(&plans, DuplicateKeyPolicy::LastWriteWins, 1);
+    let mut other = open(&plans, DuplicateKeyPolicy::KeepAll, 1);
+    let MergeProgress::Compute(window) = merge.step()? else {
+        vortex_bail!("expected window planning");
+    };
+    merge.complete(window.execute()?)?;
+    let MergeProgress::Compute(keys) = merge.step()? else {
+        vortex_bail!("expected key computation");
+    };
+    let MergeProgress::Blocked(waiter) = merge.step()? else {
+        vortex_bail!("keys pending");
+    };
+    let MergeProgress::Compute(foreign) = other.step()? else {
+        vortex_bail!("expected second key computation");
+    };
+    assert!(merge.complete(foreign.execute()?).is_err());
+    assert!(other.step().is_err());
+    let result = keys.execute()?;
+    assert!(!waiter.has_advanced());
+    assert!(matches!(merge.step()?, MergeProgress::Blocked(_)));
+    assert_eq!(merge.stats().superseded_rows, 0);
+    merge.complete(result)?;
+    assert!(waiter.has_advanced());
+
+    let MergeProgress::Compute(payload) = merge.step()? else {
+        vortex_bail!("expected payload computation");
+    };
+    assert_eq!(merge.stats().superseded_rows, 1);
+    merge.complete(payload.execute()?)?;
+    assert_eq!(merge.stats().rows_emitted, 0);
+    let MergeProgress::Batch(batch) = merge.step()? else {
+        vortex_bail!("expected assembled batch");
+    };
+    assert_eq!(batch.len(), 1);
+    assert_eq!(merge.stats().rows_emitted, 1);
+    assert!(matches!(merge.step()?, MergeProgress::Done));
     Ok(())
 }

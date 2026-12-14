@@ -12,8 +12,10 @@ mod chunk_deletes;
 mod domain;
 mod integer_sum;
 pub use integer_sum::{IntegerSum, SumWidth};
+mod format_compute;
 mod is_sorted_desc;
 mod list;
+pub(crate) use format_compute::{FormatDispatch, FormatJob, FormatQueue, FormatReply};
 mod node_task;
 #[cfg(feature = "merge")]
 pub(crate) mod ordered;
@@ -31,7 +33,6 @@ mod visibility;
 mod work_units;
 mod zone_selection;
 mod zones;
-pub(crate) use zones::FieldProofs;
 pub use zones::ZoneBinding;
 
 use std::hash::{Hash, Hasher};
@@ -50,7 +51,7 @@ pub use domain::{RowDomain, RowSpan};
 pub use is_sorted_desc::IsSortedDescending;
 pub use list::ListMapping;
 pub(crate) use list::ListSelection;
-pub(crate) use node_task::NodeTask;
+pub(crate) use node_task::{NodeResources, NodeTask};
 pub use partitions::PartitionList;
 pub use questions::EvidenceView;
 pub use runs::PlanRun;
@@ -66,15 +67,15 @@ pub use traits::{
     FloatOrder, IndexEvidence, IoCx, IoRequest, KeySlice, Lambda, LazyNode, LeafNode, LowerBound,
     MetadataSource, NestedNode, NumericOperator, NumericalAggregateOpts, PartitionRowIndex,
     PartitionSource, PreloadedDeletes, PreparedIndex, PruneDecision, ReadBuffers, ReadPreview,
-    RootIndex, RowSet, ScalarCompareMode, ScalarEmptyOptions, ScalarFnExecutionResult,
-    ScalarFnExprExt, ScalarFnId, ScalarFnVTable, ScalarFnVTableExt, SecondaryIndex,
-    SeekGranularity, ShareId, SlotId, SortOrder, StrictComparison, TotalOrderFloatExtremum,
-    TotalOrderFloatOpts, TotalOrderFloatPartial, UpperBound, ZoneBounds, ZoneSelection, ZoneSource,
-    ZoneStatRequest, and, and_collect, between, bound, case_when, cast, checked_add, col, compare,
-    compare_with_mode, dynamic, dynamic_expression, eq, get_item, gt, gt_eq, ilike, in_list,
-    in_list_of, is_nan, is_not_null, is_null, like, list_contains, list_transform, lit, lt, lt_eq,
-    mask, not, not_eq, not_ilike, not_like, numeric, or, or_collect, pack, root, select,
-    select_exclude, var,
+    ResidentAggregates, RootIndex, RowSet, ScalarCompareMode, ScalarEmptyOptions,
+    ScalarFnExecutionResult, ScalarFnExprExt, ScalarFnId, ScalarFnVTable, ScalarFnVTableExt,
+    SecondaryIndex, SeekGranularity, ShareId, SlotId, SortOrder, StrictComparison,
+    TotalOrderFloatExtremum, TotalOrderFloatOpts, TotalOrderFloatPartial, UpperBound, ZoneBounds,
+    ZoneSelection, ZoneSource, ZoneStatRequest, and, and_collect, between, bound, case_when, cast,
+    checked_add, col, compare, compare_with_mode, dynamic, dynamic_expression, eq, get_item, gt,
+    gt_eq, ilike, in_list, in_list_of, is_nan, is_not_null, is_null, like, list_contains,
+    list_transform, lit, lt, lt_eq, mask, not, not_eq, not_ilike, not_like, numeric, or,
+    or_collect, pack, root, select, select_exclude, var,
 };
 pub use unnest::{UnnestNullHandling, UnnestSpec};
 pub use value_bound::{MetadataRequest, ValueBound};

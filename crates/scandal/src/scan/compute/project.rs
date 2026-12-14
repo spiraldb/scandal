@@ -61,7 +61,100 @@ fn decode_output_columns(
     decode_plan_with_cols(execution, snapshot, rows, buffers, columns, exec_ctx)
 }
 
-pub(crate) fn decode_morsel(
+pub(super) enum AggregateInput {
+    Empty,
+    Rows(u64),
+    Batch(AggregateBatch),
+}
+
+pub(super) fn decode_aggregate(
+    execution: &mut MorselExecution,
+    snapshot: &ComputeSnapshot,
+    buffers: &ReadBuffers,
+    exec_ctx: &mut ExecutionCtx,
+) -> VortexResult<AggregateInput> {
+    let residual = snapshot.needs_residual_filter(execution);
+    let program = &snapshot.bindings.program;
+    let mut rows = execution.morsel.live_rows.clone();
+    let inputs = execution.aggregate_inputs.take();
+    if !residual && let Some(inputs) = inputs {
+        let batches = inputs
+            .projections
+            .iter()
+            .map(|projection| {
+                decode_output_columns(
+                    execution,
+                    snapshot,
+                    buffers,
+                    exec_ctx,
+                    &projection.rows,
+                    &projection.columns,
+                )
+            })
+            .collect::<VortexResult<Vec<_>>>()?;
+        return Ok(AggregateInput::Batch(AggregateBatch::Projected {
+            inputs,
+            batches,
+            row_count: rows.len(),
+        }));
+    }
+    let count_only = inputs.is_none()
+        && program.masks.output_cols.is_empty()
+        && program.aggregates().iter().all(|r| r.is_row_count());
+    if !residual && count_only {
+        return Ok(AggregateInput::Rows(rows.len()));
+    }
+    let mut batch = if residual {
+        let fallback;
+        let columns = if let Some(inputs) = &inputs {
+            &inputs.columns
+        } else {
+            fallback = FieldDemand::residual_columns(
+                program,
+                execution.morsel.plan.dtype(),
+                snapshot.residuals(&execution.satisfaction_by_slot),
+            );
+            &fallback
+        };
+        decode_plan_with_cols(execution, snapshot, &rows, buffers, columns, exec_ctx)?
+    } else {
+        decode_output_columns(
+            execution,
+            snapshot,
+            buffers,
+            exec_ctx,
+            &rows,
+            &program.masks.output_cols,
+        )?
+    };
+    if residual
+        && !apply_residual_filters_to_decoded(execution, snapshot, &mut batch, &mut rows, exec_ctx)?
+    {
+        return Ok(AggregateInput::Empty);
+    }
+    if count_only {
+        return Ok(AggregateInput::Rows(rows.len()));
+    }
+    let output = match inputs {
+        None => AggregateBatch::Dense(batch),
+        Some(mut inputs) => {
+            // A residual filter executes over one shared batch. Its
+            // survivors define the positions seen by every expression.
+            for remaining in &mut inputs.remaining {
+                *remaining = remaining.intersect(&rows);
+            }
+            inputs.projections[0].rows = rows.clone();
+            AggregateBatch::Projected {
+                inputs,
+                batches: vec![batch],
+                row_count: rows.len(),
+            }
+        }
+    };
+    Ok(AggregateInput::Batch(output))
+}
+
+pub(super) fn decode_morsel(
     execution: &mut MorselExecution,
     snapshot: &ComputeSnapshot,
     buffers: &ReadBuffers,
@@ -69,97 +162,6 @@ pub(crate) fn decode_morsel(
 ) -> VortexResult<DecodedOutput> {
     let residual = snapshot.needs_residual_filter(execution);
     let live_rows_orig = execution.morsel.live_rows.clone();
-
-    if snapshot.bindings.program.is_scalar_aggregate() {
-        let program = &snapshot.bindings.program;
-        let position = execution
-            .morsel
-            .subtree_context
-            .position
-            .at_row(execution.morsel.delivery_row_range().start);
-        let mut rows = live_rows_orig;
-        let inputs = execution.aggregate_inputs.take();
-        if !residual && let Some(inputs) = inputs {
-            let batches = inputs
-                .projections
-                .iter()
-                .map(|projection| {
-                    decode_output_columns(
-                        execution,
-                        snapshot,
-                        buffers,
-                        exec_ctx,
-                        &projection.rows,
-                        &projection.columns,
-                    )
-                })
-                .collect::<VortexResult<Vec<_>>>()?;
-            return Ok(DecodedOutput::AggregateBatch(
-                AggregateBatch::Projected {
-                    inputs,
-                    batches,
-                    row_count: rows.len(),
-                },
-                position,
-            ));
-        }
-        let count_only = inputs.is_none()
-            && program.masks.output_cols.is_empty()
-            && program.aggregates().iter().all(|r| r.is_row_count());
-        if !residual && count_only {
-            return Ok(DecodedOutput::AggregateRows(rows.len()));
-        }
-        let mut batch = if residual {
-            let fallback;
-            let columns = if let Some(inputs) = &inputs {
-                &inputs.columns
-            } else {
-                fallback = FieldDemand::residual_columns(
-                    program,
-                    execution.morsel.plan.dtype(),
-                    snapshot.residuals(&execution.satisfaction_by_slot),
-                );
-                &fallback
-            };
-            decode_plan_with_cols(execution, snapshot, &rows, buffers, columns, exec_ctx)?
-        } else {
-            decode_output_columns(
-                execution,
-                snapshot,
-                buffers,
-                exec_ctx,
-                &rows,
-                &program.masks.output_cols,
-            )?
-        };
-        if residual
-            && !apply_residual_filters_to_decoded(
-                execution, snapshot, &mut batch, &mut rows, exec_ctx,
-            )?
-        {
-            return Ok(DecodedOutput::Empty);
-        }
-        if count_only {
-            return Ok(DecodedOutput::AggregateRows(rows.len()));
-        }
-        let output = match inputs {
-            None => AggregateBatch::Dense(batch),
-            Some(mut inputs) => {
-                // A residual filter executes over one shared batch. Its
-                // survivors define the positions seen by every expression.
-                for remaining in &mut inputs.remaining {
-                    *remaining = remaining.intersect(&rows);
-                }
-                inputs.projections[0].rows = rows.clone();
-                AggregateBatch::Projected {
-                    inputs,
-                    batches: vec![batch],
-                    row_count: rows.len(),
-                }
-            }
-        };
-        return Ok(DecodedOutput::AggregateBatch(output, position));
-    }
 
     let masks = &snapshot.bindings.program.masks;
     let mut decoded = if residual {
@@ -239,9 +241,12 @@ pub(crate) fn decode_morsel(
                 .bindings
                 .crosses_segment(&execution.morsel.delivery_row_range())
             {
-                return Ok(DecodedOutput::AcrossSegments(arr, Box::new(live_rows)));
+                return Ok(DecodedOutput::AcrossSegments(
+                    snapshot.bindings.in_delivery_order(arr)?,
+                    Box::new(live_rows),
+                ));
             }
-            Ok(DecodedOutput::Project(arr))
+            snapshot.bindings.project_output(arr, execution)
         }
         Emit::Aggregate {
             keys,
@@ -251,7 +256,7 @@ pub(crate) fn decode_morsel(
             if partial.is_empty() {
                 Ok(DecodedOutput::Empty)
             } else {
-                Ok(DecodedOutput::Project(partial))
+                snapshot.bindings.project_output(partial, execution)
             }
         }
         Emit::Unnest(_) => execute_unnest_on_decoded_batch(
@@ -260,8 +265,10 @@ pub(crate) fn decode_morsel(
             snapshot.row_idx_base(&execution.morsel),
             snapshot,
             exec_ctx,
-        )
-        .map(|arr| arr.map_or(DecodedOutput::Empty, DecodedOutput::Project)),
+        )?
+        .map_or(Ok(DecodedOutput::Empty), |arr| {
+            snapshot.bindings.project_output(arr, execution)
+        }),
     }
 }
 

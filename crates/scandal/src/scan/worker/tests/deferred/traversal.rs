@@ -65,17 +65,23 @@ fn pending_selected_groups_survive_worker_retirement() -> VortexResult<()> {
     .start();
     let mut owner = scan.worker();
     let mut peer = scan.worker();
-    assert!(matches!(owner.step()?, ScanWorkerProgress::Blocked(_)));
+    assert!(matches!(
+        owner.step_inline()?,
+        ScanWorkerProgress::Blocked(_)
+    ));
     let mut reads = Vec::new();
     assert_eq!(scheduler.take_reads(2, &mut reads), 1);
     assert_eq!(scan.resource_snapshot().active_expansion_permits, 1);
-    let ScanWorkerProgress::Blocked(wait) = peer.step()? else {
+    let ScanWorkerProgress::Blocked(wait) = peer.step_inline()? else {
         panic!("pending selected discovery can still publish work");
     };
     assert!(!wait.has_advanced());
     drop(owner);
     assert!(wait.has_advanced());
-    assert!(matches!(peer.step()?, ScanWorkerProgress::Blocked(_)));
+    assert!(matches!(
+        peer.step_inline()?,
+        ScanWorkerProgress::Blocked(_)
+    ));
     assert_eq!(scan.resource_snapshot().active_expansion_permits, 1);
     scheduler.complete(
         reads[0].id,
@@ -88,6 +94,10 @@ fn pending_selected_groups_survive_worker_retirement() -> VortexResult<()> {
     let mut actual = Vec::new();
     for _ in 0..32 {
         match peer.step()? {
+            ScanWorkerProgress::Compute(work) => {
+                peer.complete(work.execute()?)?;
+                continue;
+            }
             ScanWorkerProgress::Batch(batch) => {
                 let fields = batch.execute::<StructArray>(&mut ctx)?;
                 let x = fields
@@ -253,6 +263,7 @@ fn prefix_keeps_the_next_claim_until_demand_checks_its_seams() -> VortexResult<(
         let mut outcome = None;
         for _ in 0..16 {
             match worker.step() {
+                Ok(ScanWorkerProgress::Compute(work)) => worker.complete(work.execute()?)?,
                 Ok(ScanWorkerProgress::Batch(batch)) => rows += batch.len(),
                 Ok(ScanWorkerProgress::Yield) => continue,
                 Ok(ScanWorkerProgress::Done) => {

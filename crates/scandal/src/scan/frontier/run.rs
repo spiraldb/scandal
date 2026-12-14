@@ -83,7 +83,7 @@ pub struct PartitionRun {
     ordinal_map: RunOrdinalMap,
     window: Option<Box<RankedWindow>>,
     selection: Option<Arc<RunSelection>>,
-    pub(super) subtree_context: SubtreeContext,
+    pub(in crate::scan) subtree_context: SubtreeContext,
     pub(super) shared_resources: Option<Arc<Mutex<subtree::SharedRunResources>>>,
 }
 

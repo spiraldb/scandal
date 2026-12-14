@@ -237,6 +237,7 @@ impl ScanWorker {
                 continue;
             };
             match pending {
+                PendingEvidence::Resident(_) | PendingEvidence::Retained(_) => {}
                 PendingEvidence::Subtree { task, subtree, .. } => {
                     if let Some(alt) = &task.filter_read_race {
                         alt.consider(&mut idle, &mut subtree.subtree_context);

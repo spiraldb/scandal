@@ -59,6 +59,10 @@ fn collect(
     let mut saw_read = false;
     for _ in 0..1024 {
         match worker.step()? {
+            ScanWorkerProgress::Compute(work) => {
+                worker.complete(work.execute()?)?;
+                continue;
+            }
             ScanWorkerProgress::Batch(batch) => {
                 let fields = batch.execute::<StructArray>(&mut ctx)?;
                 let column = fields
@@ -86,6 +90,76 @@ fn collect(
         }
     }
     vortex_bail!("scan stalled while reusing opened Parquet metadata")
+}
+
+#[test]
+fn short_tail_waits_for_decode_before_requesting_the_footer() -> VortexResult<()> {
+    let bytes = write_file()?;
+    let len = bytes.len() as u64;
+    let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+    let object = scheduler.register(ObjectSpec::nvme("short-tail.parquet", Some(len)));
+    let driver = MemoryObjectDriver::new();
+    driver.insert(object, bytes);
+    let int = DType::Primitive(PType::I64, Nullability::NonNullable);
+    let dtype = DType::Struct(
+        [("k", int.clone()), ("v", int)].into_iter().collect(),
+        Nullability::NonNullable,
+    );
+    let node = ParquetLazyFileNode::new_exact(
+        ParquetMetadataLoader::new(object, len).with_tail_prefetch(8),
+        128,
+        dtype.clone(),
+        ParquetSession::new(),
+    );
+    let scan = Scan::open_with_scheduler(
+        Arc::new(Plan::Lazy(Arc::new(node))),
+        ScanRequest::project_columns(&dtype, None, ColMask::from_indices(vec![FieldId(0)]))?,
+        Arc::clone(&scheduler),
+        ScanOrder::Unordered,
+    )?;
+    let mut worker = scan.worker();
+    let mut reads = Vec::new();
+    let mut fetched_tail = false;
+    let mut accepted_tail = false;
+    for _ in 0..64 {
+        match worker.step()? {
+            ScanWorkerProgress::Compute(work) => {
+                let result = work.execute()?;
+                if fetched_tail {
+                    assert_eq!(scheduler.take_reads(1, &mut reads), 0);
+                    assert!(matches!(
+                        worker.step()?,
+                        ScanWorkerProgress::Blocked(_) | ScanWorkerProgress::Yield
+                    ));
+                    assert_eq!(scheduler.take_reads(1, &mut reads), 0);
+                    accepted_tail = true;
+                }
+                worker.complete(result)?;
+            }
+            ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => {}
+            _ => vortex_bail!("scan advanced without reading the footer"),
+        }
+        if scheduler.take_reads(1, &mut reads) == 1 {
+            let read = reads
+                .pop()
+                .ok_or_else(|| vortex_err!("missing metadata read"))?;
+            let id = read.id;
+            let result = driver
+                .execute_read_sync(read)
+                .ok_or_else(|| vortex_err!("missing Parquet object"))?;
+            scheduler.complete(id, result);
+            if fetched_tail {
+                assert!(
+                    accepted_tail,
+                    "footer requested before tail decode completion"
+                );
+                scan.cancel();
+                return Ok(());
+            }
+            fetched_tail = true;
+        }
+    }
+    vortex_bail!("short-tail expansion stalled")
 }
 
 #[test]

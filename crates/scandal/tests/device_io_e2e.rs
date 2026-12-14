@@ -462,6 +462,10 @@ fn drive_scan(scan: &Scan, driver: &dyn HostIoDriver, nworkers: usize) -> Vortex
         let mut all_done = true;
         for w in &mut workers {
             match w.step()? {
+                ScanWorkerProgress::Compute(work) => {
+                    w.complete(work.execute()?)?;
+                    all_done = false;
+                }
                 ScanWorkerProgress::Batch(arr) => {
                     all_done = false;
                     if !arr.is_empty() {

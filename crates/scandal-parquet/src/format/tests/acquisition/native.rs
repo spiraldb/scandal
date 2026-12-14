@@ -254,6 +254,9 @@ fn unequal_pages_keep_scalar_and_grouped_partials_in_their_own_domains() -> Vort
         let mut done = false;
         for _ in 0..128 {
             match worker.step()? {
+                ScanWorkerProgress::Compute(work) => {
+                    worker.complete(work.execute_with(&mut ctx)?)?
+                }
                 ScanWorkerProgress::Batch(batch) => {
                     let batch = batch.execute::<StructArray>(&mut ctx)?;
                     let keys = batch

@@ -270,6 +270,10 @@ fn execute_scan_rows(
         let mut any_blocked = false;
         for w in &mut workers {
             match w.step()? {
+                ScanWorkerProgress::Compute(work) => {
+                    w.complete(work.execute()?)?;
+                    all_done = false;
+                }
                 ScanWorkerProgress::Batch(arr) => {
                     all_done = false;
                     batches.push(arr);

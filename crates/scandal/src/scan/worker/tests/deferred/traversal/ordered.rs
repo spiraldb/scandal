@@ -69,6 +69,10 @@ fn drain(scan: &Scan, mut worker: ScanWorker, retire_at: Option<usize>) -> Vorte
     let mut actual = Vec::new();
     for _ in 0..100 {
         match worker.step()? {
+            ScanWorkerProgress::Compute(work) => {
+                worker.complete(work.execute()?)?;
+                continue;
+            }
             ScanWorkerProgress::Batch(batch) => {
                 if Some(actual.len() + batch.len()) == retire_at {
                     // The host owns this committed batch even after the winner retires.
@@ -129,10 +133,13 @@ fn ordered_handoff(mode: ScanOrder, limit: Option<usize>, replace_peer: bool) ->
     let buffer = owner.registration.output.order_buffer().unwrap().clone();
     buffer.set_reorder_ceiling_bytes(1);
     let mut reads = Vec::new();
-    assert!(matches!(owner.step()?, ScanWorkerProgress::Blocked(_)));
+    assert!(matches!(
+        owner.step_inline()?,
+        ScanWorkerProgress::Blocked(_)
+    ));
     assert_eq!(scheduler.take_reads(8, &mut reads), 1);
     let first = reads.pop().unwrap();
-    let ScanWorkerProgress::Blocked(wait) = peer.step()? else {
+    let ScanWorkerProgress::Blocked(wait) = peer.step_inline()? else {
         panic!("expected a second outstanding read");
     };
     resume_after(wait, || {
@@ -142,6 +149,10 @@ fn ordered_handoff(mode: ScanOrder, limit: Option<usize>, replace_peer: bool) ->
     let mut parked_peer = None;
     for _ in 0..16 {
         match peer.step()? {
+            ScanWorkerProgress::Compute(work) => {
+                peer.complete(work.execute()?)?;
+                continue;
+            }
             ScanWorkerProgress::Yield => {}
             ScanWorkerProgress::Blocked(wait)
                 if buffer.buffered_bytes() > 0 && !wait.has_advanced() =>
@@ -166,6 +177,10 @@ fn ordered_handoff(mode: ScanOrder, limit: Option<usize>, replace_peer: bool) ->
     };
     for _ in 0..8 {
         match replacement.step()? {
+            ScanWorkerProgress::Compute(work) => {
+                replacement.complete(work.execute()?)?;
+                continue;
+            }
             ScanWorkerProgress::Yield => continue,
             ScanWorkerProgress::Blocked(wait) => {
                 assert!(buffer.buffered_bytes() >= buffer.reorder_ceiling_bytes());
@@ -314,7 +329,7 @@ fn nested_chunk_cannot_wait_for_its_own_expansion_permit() -> VortexResult<()> {
                 .with_options(ScanOptions::new().with_max_expansion_permits_per_scan(1))
                 .start();
         let mut worker = scan.worker();
-        let ScanWorkerProgress::Blocked(wait) = worker.step()? else {
+        let ScanWorkerProgress::Blocked(wait) = worker.step_inline()? else {
             panic!("expected pending nested discovery");
         };
         assert_eq!(scan.resource_snapshot().active_expansion_permits, 1);
@@ -345,7 +360,7 @@ fn wrappers_compete_for_the_same_opening_capacity() -> VortexResult<()> {
         let mut worker = scan.worker();
         let mut reads = Vec::new();
         assert!(matches!(
-            worker.step()?,
+            worker.step_inline()?,
             ScanWorkerProgress::Blocked(_) | ScanWorkerProgress::Yield
         ));
         assert!((1..=2).contains(&scheduler.take_reads(32, &mut reads)));
@@ -353,7 +368,7 @@ fn wrappers_compete_for_the_same_opening_capacity() -> VortexResult<()> {
         for read in reads {
             complete(&scheduler, read);
         }
-        assert!(matches!(worker.step()?, ScanWorkerProgress::Done));
+        assert!(matches!(worker.step_inline()?, ScanWorkerProgress::Done));
         assert_eq!(scan.resource_snapshot().scheduler.in_flight_bytes, 0);
     }
     Ok(())
@@ -396,8 +411,11 @@ fn expansion_capacity_is_independent_of_directory_depth() -> VortexResult<()> {
             .start();
             let mut first = scan.worker();
             let mut peer = scan.worker();
-            assert!(matches!(first.step()?, ScanWorkerProgress::Blocked(_)));
-            let ScanWorkerProgress::Blocked(wait) = peer.step()? else {
+            assert!(matches!(
+                first.step_inline()?,
+                ScanWorkerProgress::Blocked(_)
+            ));
+            let ScanWorkerProgress::Blocked(wait) = peer.step_inline()? else {
                 panic!("expected peer to wait for file capacity");
             };
             let mut reads = Vec::new();
@@ -446,13 +464,16 @@ fn first_completion_can_publish_while_later_opens_stall() -> VortexResult<()> {
                 .unwrap()
                 .set_reorder_ceiling_bytes(1);
             let mut reads = Vec::new();
-            let ScanWorkerProgress::Blocked(wait) = first.step()? else {
+            let ScanWorkerProgress::Blocked(wait) = first.step_inline()? else {
                 panic!("expected pending discovery");
             };
             if handoff {
                 assert_eq!(scheduler.take_reads(4, &mut reads), 1);
                 let mut peer = scan.worker();
-                assert!(matches!(peer.step()?, ScanWorkerProgress::Blocked(_)));
+                assert!(matches!(
+                    peer.step_inline()?,
+                    ScanWorkerProgress::Blocked(_)
+                ));
                 assert_eq!(scheduler.take_reads(4, &mut reads), 1);
                 drop(peer);
             } else {
@@ -466,6 +487,10 @@ fn first_completion_can_publish_while_later_opens_stall() -> VortexResult<()> {
             let mut published = false;
             for _ in 0..12 {
                 match first.step()? {
+                    ScanWorkerProgress::Compute(work) => {
+                        first.complete(work.execute()?)?;
+                        continue;
+                    }
                     ScanWorkerProgress::Batch(batch) => {
                         let mut ctx = ExecutionCtx::new(scan.session().clone());
                         let fields = batch.execute::<StructArray>(&mut ctx)?;
@@ -488,7 +513,7 @@ fn first_completion_can_publish_while_later_opens_stall() -> VortexResult<()> {
             for read in reads {
                 complete(&scheduler, read);
             }
-            assert!(matches!(first.step()?, ScanWorkerProgress::Done));
+            assert!(matches!(first.step_inline()?, ScanWorkerProgress::Done));
             assert_eq!(scan.resource_snapshot().scheduler.in_flight_bytes, 0);
         }
     }

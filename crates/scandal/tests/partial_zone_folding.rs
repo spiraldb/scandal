@@ -138,7 +138,7 @@ fn exact_hits_survive_partial_zone_folding_and_missing_metadata() -> VortexResul
             )?;
             let mut worker = scan.worker();
             for step in 0..256 {
-                if matches!(worker.step()?, ScanWorkerProgress::Done) {
+                if matches!(worker.step_inline()?, ScanWorkerProgress::Done) {
                     break;
                 }
                 if step == 255 {
@@ -210,7 +210,7 @@ fn later_metadata_does_not_win_first_over_earlier_data() -> VortexResult<()> {
     )?;
     let mut worker = scan.worker();
     for _ in 0..256 {
-        if matches!(worker.step()?, ScanWorkerProgress::Done) {
+        if matches!(worker.step_inline()?, ScanWorkerProgress::Done) {
             assert_eq!(
                 worker.finish_aggregates()?,
                 [Scalar::primitive(1_i64, Nullability::Nullable)]
@@ -291,7 +291,7 @@ fn signed_sum_keeps_the_earlier_negative_term_before_the_overflow_boundary() -> 
 fn check_sum(scan: &Scan) -> VortexResult<()> {
     let mut worker = scan.worker();
     for _ in 0..256 {
-        if matches!(worker.step()?, ScanWorkerProgress::Done) {
+        if matches!(worker.step_inline()?, ScanWorkerProgress::Done) {
             assert_eq!(
                 worker.finish_aggregates()?,
                 [Scalar::primitive(i64::MAX, Nullability::Nullable)]

@@ -534,6 +534,10 @@ async fn bench_host_shape_nvme(
                             let mut count = 0usize;
                             loop {
                                 match w.step()? {
+                                    ScanWorkerProgress::Compute(work) => {
+                                        w.complete(work.execute()?)?;
+                                        continue;
+                                    }
                                     ScanWorkerProgress::Batch(arr) => {
                                         let arrow = arr.execute_arrow_with_options(
                                             None,

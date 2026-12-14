@@ -81,10 +81,16 @@ fn a_nested_wait_belongs_only_to_the_live_pull_after_handoff() -> VortexResult<(
                 ScanWorkerProgress::Blocked(_)
             ));
         } else {
-            assert!(matches!(owner.step()?, ScanWorkerProgress::Blocked(_)));
+            assert!(matches!(
+                owner.step_inline()?,
+                ScanWorkerProgress::Blocked(_)
+            ));
             owner.pause();
         }
-        assert!(matches!(peer.step()?, ScanWorkerProgress::Blocked(_)));
+        assert!(matches!(
+            peer.step_inline()?,
+            ScanWorkerProgress::Blocked(_)
+        ));
         for _ in 0..3 {
             assert_eq!(io.issue_reads(None, 1).len(), 0);
             assert_eq!(io.resource_snapshot().queued_logical_reads, 1);
@@ -92,7 +98,7 @@ fn a_nested_wait_belongs_only_to_the_live_pull_after_handoff() -> VortexResult<(
         drop(owner);
         assert_eq!(io.issue_reads(None, 1).len(), 0);
         assert_eq!(io.resource_snapshot().queued_logical_reads, 1);
-        let ScanWorkerProgress::Blocked(wait) = peer.step()? else {
+        let ScanWorkerProgress::Blocked(wait) = peer.step_inline()? else {
             panic!("lost nested wait")
         };
         if release {
@@ -104,8 +110,8 @@ fn a_nested_wait_belongs_only_to_the_live_pull_after_handoff() -> VortexResult<(
                 None,
             )));
             assert!(wait.has_advanced());
-            assert!(matches!(peer.step()?, ScanWorkerProgress::Batch(_)));
-            assert!(matches!(peer.step()?, ScanWorkerProgress::Done));
+            assert!(matches!(peer.step_inline()?, ScanWorkerProgress::Batch(_)));
+            assert!(matches!(peer.step_inline()?, ScanWorkerProgress::Done));
         } else {
             assert_eq!(io.issue_reads(None, 1).len(), 0);
             assert!(wait.has_advanced());
@@ -170,7 +176,10 @@ fn metadata_can_overlap_output_but_cannot_fail_while_output_owns_the_grant() -> 
         let scan =
             Scan::builder_with_scheduler(root, request, io.clone(), ScanOrder::RowOrdered)?.start();
         let mut worker = scan.worker();
-        assert!(matches!(worker.step()?, ScanWorkerProgress::Blocked(_)));
+        assert!(matches!(
+            worker.step_inline()?,
+            ScanWorkerProgress::Blocked(_)
+        ));
         let (read, ack) = io
             .issue_reads(Some(worker.session_id()), 1)
             .next()
@@ -183,7 +192,7 @@ fn metadata_can_overlap_output_but_cannot_fail_while_output_owns_the_grant() -> 
             ))
         };
         ack.complete(complete());
-        let ScanWorkerProgress::Batch(first) = worker.step()? else {
+        let ScanWorkerProgress::Batch(first) = worker.step_inline()? else {
             panic!("expected first output")
         };
         assert_eq!(first.len(), 4);
@@ -208,8 +217,8 @@ fn metadata_can_overlap_output_but_cannot_fail_while_output_owns_the_grant() -> 
         );
         ack.complete(complete());
         drop(held);
-        assert!(matches!(worker.step()?,ScanWorkerProgress::Batch(a) if a.len()==1));
-        assert!(matches!(worker.step()?, ScanWorkerProgress::Done));
+        assert!(matches!(worker.step_inline()?,ScanWorkerProgress::Batch(a) if a.len()==1));
+        assert!(matches!(worker.step_inline()?, ScanWorkerProgress::Done));
         assert_eq!(ceiling.0.load(Ordering::SeqCst), 0);
     }
     Ok(())
@@ -295,7 +304,7 @@ fn cold_element_proofs_resume_without_restarting_or_borrowing_a_buffered_pull() 
         BufferHandle::new_host(ByteBuffer::full(1, 4)),
         None,
     )));
-    assert!(matches!(worker.step()?, ScanWorkerProgress::Done));
+    assert!(matches!(worker.step_inline()?, ScanWorkerProgress::Done));
     assert_eq!(proof.1.load(Ordering::SeqCst), 1);
     assert_eq!(reads.load(Ordering::SeqCst), 0);
     assert_eq!(decodes.load(Ordering::SeqCst), 0);
@@ -327,14 +336,20 @@ fn dormant_claims_preserve_one_discovery_across_worker_turnover() -> VortexResul
             );
             let pending = scan.acquire_lease();
             let mut owner = scan.try_worker(1).unwrap();
-            assert!(matches!(owner.step()?, ScanWorkerProgress::Blocked(_)));
+            assert!(matches!(
+                owner.step_inline()?,
+                ScanWorkerProgress::Blocked(_)
+            ));
             assert!(scan.try_worker(1).is_none());
             let dispatch = || io.issue_reads(None, 1).next().expect("missing footer").1;
             let ack = issued.then(dispatch);
             drop(owner);
             for _ in 0..8 {
                 let mut peer = scan.try_worker(1).expect("capacity returned");
-                assert!(matches!(peer.step()?, ScanWorkerProgress::Blocked(_)));
+                assert!(matches!(
+                    peer.step_inline()?,
+                    ScanWorkerProgress::Blocked(_)
+                ));
             }
             assert_eq!(
                 io.resource_snapshot().queued_logical_reads,
@@ -354,9 +369,9 @@ fn dormant_claims_preserve_one_discovery_across_worker_turnover() -> VortexResul
             }
             if let Some(worker) = &mut replacement {
                 assert!(
-                    matches!(worker.step()?, ScanWorkerProgress::Batch(array) if array.len()==1)
+                    matches!(worker.step_inline()?, ScanWorkerProgress::Batch(array) if array.len()==1)
                 );
-                assert!(matches!(worker.step()?, ScanWorkerProgress::Done));
+                assert!(matches!(worker.step_inline()?, ScanWorkerProgress::Done));
             }
             drop(replacement);
             assert!(!io.has_pending_io());
@@ -386,8 +401,8 @@ fn a_pull_cannot_refuse_detached_payload_until_republished() -> VortexResult<()>
         Scan::builder_with_scheduler(root, request, io.clone(), ScanOrder::Unordered)?.start();
     let mut left = scan.worker();
     let mut right = scan.worker();
-    assert!(matches!(left.poll()?, WorkerStep::Blocked(_)));
-    assert!(matches!(right.poll()?, WorkerStep::Blocked(_)));
+    assert!(matches!(left.step()?, ScanWorkerProgress::Blocked(_)));
+    assert!(matches!(right.step()?, ScanWorkerProgress::Blocked(_)));
     assert_eq!(left.registration.deque.len(), 1);
     assert_eq!(right.registration.deque.len(), 1);
     left.pause();

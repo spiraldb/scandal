@@ -1,9 +1,9 @@
 //! Zone pruning, sorted-primary `LeafNode::probe_sorted` narrowing, and `DynamicValue` composite
-//! key matching for [`RandomProbe`].
+//! key matching for [`super::RandomProbe`].
 
+use crate::morsel::CanonicalSlots;
 use std::cmp::Ordering;
 use std::ops::Range;
-use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
 use vortex_array::dtype::{DType, PType};
@@ -13,53 +13,47 @@ use vortex_error::{VortexResult, vortex_bail};
 
 use crate::kernel::{SortDirection, SortOrder};
 use crate::plan::{FieldId, KeySlice, RowSet};
-use crate::probe::projection::{ProjectionBatch, logical_keys};
+use crate::probe::projection::{ProjectionId, ReadyProjection, logical_keys};
 use crate::probe::random::batch::CompositeKey;
 use crate::probe::search::Search;
 
-use super::{ChunkDesc, KeyChunkTask, MatchedKeyChunk, RandomProbe};
+use super::{ChunkDesc, KeyChunkTask, KeySchema, MatchedKeyChunk};
 
 type KeyCandidateBucket = Vec<(u32, Vec<DynamicValue>)>;
 
-impl RandomProbe {
+impl KeySchema {
     pub(super) fn evaluate_key_tasks(
-        &mut self,
-        tasks: &[KeyChunkTask],
-        wave: &mut ProjectionBatch,
+        &self,
+        tasks: &[(ProjectionId, KeyChunkTask)],
+        wave: &mut ReadyProjection,
+        slots: &CanonicalSlots,
+        ctx: &mut ExecutionCtx,
     ) -> VortexResult<Vec<MatchedKeyChunk>> {
-        let Some(ks) = self.key_schema.clone() else {
-            vortex_bail!("missing KeySchema");
-        };
         let mut matched_chunks = Vec::new();
 
-        for task in tasks {
-            let chunk_plan = Arc::clone(&self.files[task.file_idx].chunks[task.chunk_idx].plan);
-            let primary_col = ks.key_cols[0];
+        for (projection_id, task) in tasks {
+            let primary_col = self.key_cols[0];
 
             let mut narrowed_rows = task.candidate_rows.clone();
-            if let Some(sort_order) = ks.primary_sort
-                && let Some(search) = wave.search(task.projection_id, primary_col)?
+            if let Some(sort_order) = self.primary_sort
+                && let Some(search) = wave.search(*projection_id, primary_col)?
                 && let Some(bounded) =
                     try_probe_sorted_primary(&search, &task.candidates, sort_order)?
             {
                 if bounded.is_empty() {
                     continue;
                 }
-                if wave.narrow(task.projection_id, &bounded)? {
+                if wave.narrow(*projection_id, &bounded)? {
                     narrowed_rows = bounded;
                 }
             }
 
-            let batch = wave.decode(
-                task.projection_id,
-                &self.canonical_slots,
-                &mut self.exec_ctx,
-            )?;
+            let batch = wave.decode(*projection_id, slots, ctx)?;
             let decoded_key_cols = logical_keys(
                 batch,
-                &chunk_plan,
-                ks.key_cols.iter().copied(),
-                &mut self.exec_ctx,
+                wave.plan(*projection_id),
+                self.key_cols.iter().copied(),
+                ctx,
             )?;
 
             let local_ordinals = expand_row_set_ordinals(&narrowed_rows);
@@ -71,8 +65,8 @@ impl RandomProbe {
                 &decoded_key_cols,
                 &local_ordinals,
                 &task.candidates,
-                ks.primary_sort.unwrap_or_else(SortOrder::ascending_sql),
-                &mut self.exec_ctx,
+                self.primary_sort.unwrap_or_else(SortOrder::ascending_sql),
+                ctx,
             )?;
             if matches_in_chunk.is_empty() {
                 continue;
@@ -419,10 +413,6 @@ pub(super) fn expand_row_set_ordinals(rows: &RowSet) -> Vec<u64> {
 }
 
 #[inline]
-pub(super) fn surviving_arg_from(rows: RowSet) -> RowSet {
-    rows
-}
-
 pub(super) fn shift_row_set_right(rows: &RowSet, offset: u64) -> RowSet {
     if offset == 0 {
         return rows.clone();

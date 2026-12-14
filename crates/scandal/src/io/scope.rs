@@ -142,6 +142,7 @@ pub struct IoScope {
     pub(super) fetch_policy: FetchPolicy,
     scheduler: Arc<IoScheduler>,
     binding: Option<Arc<dyn ObjectBinding>>,
+    pub(crate) format_dispatch: crate::plan::FormatDispatch,
     pub(crate) task_inputs: Option<Arc<TaskInputs>>,
     touched: Interests,
     group: Option<Arc<CancellationGroup>>,
@@ -170,6 +171,7 @@ impl IoScope {
             scheduler,
             binding: None,
             task_inputs: None,
+            format_dispatch: Default::default(),
             fetch_policy: FetchPolicy::Normal,
             touched: Arc::new(Mutex::new(Some(Generation {
                 id,
@@ -224,6 +226,7 @@ impl IoScope {
         let mut child = self.scheduler.scope();
         child.binding.clone_from(&self.binding);
         child.fetch_policy = self.fetch_policy;
+        child.format_dispatch.clone_from(&self.format_dispatch);
         child.task_inputs.clone_from(&self.task_inputs);
         if let Some(group) = &self.group {
             child.group = Some(Arc::clone(group));

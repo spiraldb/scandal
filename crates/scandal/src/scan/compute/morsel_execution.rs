@@ -38,7 +38,7 @@ pub(crate) struct ResultCacheCandidate {
 }
 
 /// Self-contained per-morsel state so a [`crate::operator::scan::ScanWorker`] can advance multiple morsels
-/// concurrently and move an individual morsel cleanly into a `Send` [`super::IssuedCompute`].
+/// concurrently and move an individual morsel cleanly into a `Send` [`super::ComputeWork`].
 #[derive(Debug)]
 pub(crate) struct MorselExecution {
     pub(crate) morsel: Morsel,

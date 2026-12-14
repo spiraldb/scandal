@@ -11,7 +11,7 @@ fn completing_a_probe_never_restores_a_siblings_rows() {
         ProofStrength::NullableParent,
         ProofStrength::Dynamic,
     ] {
-        let mut progress = PruningEvidence::new(3, 2);
+        let mut progress = PruningEvidence::new(3);
         progress.falsify(
             &Mask::from_iter([false, true, false]),
             ProofStrength::Static,
@@ -38,7 +38,7 @@ fn stop_when_only_selected_zone_is_falsified() {
         rows_per_zone: 5,
         row_count: 10,
     };
-    let mut progress = PruningEvidence::new(2, 2);
+    let mut progress = PruningEvidence::new(2);
     progress.restrict_acquisition(&RowSet::from_indices(vec![1, 3, 8]), 10);
     progress.index(
         0,
@@ -52,7 +52,7 @@ fn stop_when_only_selected_zone_is_falsified() {
 
 #[test]
 fn disjoint_indexes_finish_before_the_next_acquisition() {
-    let mut progress = PruningEvidence::new(2, 3);
+    let mut progress = PruningEvidence::new(2);
     for (i, span) in [0..5, 5..10].into_iter().enumerate() {
         progress.index(
             i,
@@ -76,7 +76,7 @@ fn sparse_indexes_across_a_billion_zones() {
     for hits in [vec![], vec![ROWS - 1], vec![1, 2, ROWS - 1]] {
         let expected = RowSet::from_indices(hits);
         for exact in [true, false] {
-            let mut progress = PruningEvidence::new(BILLION, 1);
+            let mut progress = PruningEvidence::new(BILLION);
             let index = if exact {
                 IndexEvidence::Exact(expected.clone())
             } else {
@@ -110,7 +110,7 @@ fn uniform_rejection_preserves_first_reason_over_indexes_and_later_proofs() {
         (ProofStrength::Static, ProofStrength::Dynamic),
         (ProofStrength::Dynamic, ProofStrength::Static),
     ] {
-        let mut progress = PruningEvidence::new(BILLION, 1);
+        let mut progress = PruningEvidence::new(BILLION);
         progress.index(
             0,
             IndexEvidence::Candidates(RowSet::from_range(1..3)),
@@ -138,7 +138,7 @@ fn uniform_rejection_preserves_first_reason_over_indexes_and_later_proofs() {
 #[test]
 fn proofs_union_only_over_surviving_rows() {
     let bounds = ZoneBounds::Ragged([0..3, 3..4, 4..9, 9..12].into());
-    let mut progress = PruningEvidence::new(4, 2);
+    let mut progress = PruningEvidence::new(4);
     let mask = Mask::from_iter([true, false, true, false]);
     progress.satisfy(0, mask.clone(), ProofStrength::Static);
     progress.satisfy(1, mask, ProofStrength::Static);
@@ -199,7 +199,7 @@ fn check_pending(
     let active = |r| initial(r) && (r + seed / 2) % 3 != 0;
     let hit = |r| (r * 7 + seed) % 11 < seed % 12;
     let exact = seed % 2 == 0;
-    let mut progress = PruningEvidence::new(bounds.len(), 2);
+    let mut progress = PruningEvidence::new(bounds.len());
     progress.restrict_acquisition(&select(&initial), 20);
     let index = if exact {
         IndexEvidence::Exact(select(&hit))
@@ -264,7 +264,7 @@ fn dense_rejections_stay_packed_across_the_sparse_conversion_threshold() {
         rows_per_zone: 1,
         row_count: n as u64,
     };
-    let mut progress = PruningEvidence::new(n, 1);
+    let mut progress = PruningEvidence::new(n);
     let alternating = Mask::from_iter((0..n).map(|i| i % 2 == 0));
     progress.falsify(&alternating, ProofStrength::Static);
     let active = RowSet::from_range(0..n as u64);
@@ -284,7 +284,7 @@ fn sparse_row_ids_never_expand_a_rejected_physical_span() {
         row_count: 2 * half,
     };
     let rows = RowSet::from_roaring([1, half].into_iter().collect());
-    let mut progress = PruningEvidence::new(2, 1);
+    let mut progress = PruningEvidence::new(2);
     progress.falsify(&Mask::from_iter([true, false]), ProofStrength::Static);
     let result = progress.finish(&bounds, &rows, &mut [ConjunctSatisfaction::None]);
     assert_eq!(result.candidate_rows, RowSet::from_range(half..half + 1));
@@ -294,7 +294,7 @@ fn sparse_row_ids_never_expand_a_rejected_physical_span() {
 fn distant_singleton_proofs_extend_a_large_inherited_range() {
     let n = 1_u64 << 50;
     let bounds = ZoneBounds::Ragged([0..1, 1..n - 1, n - 1..n].into());
-    let mut progress = PruningEvidence::new(3, 1);
+    let mut progress = PruningEvidence::new(3);
     progress.satisfy(
         0,
         Mask::from_iter([true, false, true]),

@@ -20,14 +20,13 @@ use vortex_error::VortexResult;
 
 use crate::cache::{
     CacheKey, CacheLookupCandidate, CacheNamespace, CacheStoreCandidate, CacheWritePayload,
-    CanonicalFingerprint, PlanCacheIdentity, ScanKvCache, decode_aggregate_partials, decode_array,
-    decode_row_set,
+    CanonicalFingerprint, PlanCacheIdentity, ScanKvCache,
 };
-use crate::plan::{BoundExpression, ConjunctSatisfaction, LazyNode, Plan, ReadBuffers, RowSet};
+use crate::plan::{BoundExpression, ConjunctSatisfaction, LazyNode, Plan, RowSet};
 use crate::scan::AccumulatorSet;
-use crate::scan::compute::{MorselExecution, ResultCacheCandidate};
-use crate::scan::frontier::{SourcePosition, SubtreeContext};
-use crate::scan::planner::Selection;
+use crate::scan::compute::cache::{CacheOutput, KvLookupContinuation};
+use crate::scan::compute::{MorselExecution, ReadyCompute, ResultCacheCandidate};
+use crate::scan::frontier::SubtreeContext;
 use crate::split::WindowedPlan;
 
 use super::{DiscoveryGuard, PendingNodeTask, PendingSubtree, ScanWorker, WorkerTask};
@@ -55,28 +54,6 @@ impl fmt::Debug for ActiveKvLookup {
     }
 }
 
-#[derive(Debug)]
-pub(super) enum KvLookupContinuation {
-    SubtreeResult {
-        subtree: PendingSubtree,
-        discovery_guard: DiscoveryGuard,
-        subtree_request: crate::format::SubtreeRequest,
-        meta: ResultCacheCandidate,
-    },
-    MorselResult {
-        execution: MorselExecution,
-        meta: ResultCacheCandidate,
-    },
-    MorselFilterBitmap {
-        execution: MorselExecution,
-        order: Vec<usize>,
-        step: usize,
-        c_idx: usize,
-        active_rows: RowSet,
-        carried_bufs: ReadBuffers,
-    },
-}
-
 impl ScanWorker {
     // Both a cache hit and computing a cacheable value on a miss
     // replace consecutive inputs by one partial for the whole tuple.
@@ -88,8 +65,7 @@ impl ScanWorker {
             || self.planner.request.can_concatenate_all()
             || whole_input)
             && self
-                .reduction
-                .window()
+                .partial_window()
                 .is_none_or(|window| window.permits_tuple(rows))
             && !self.planner.has_any_dynamic_conjunct()
             && !self.emit_depends_on_global_row_idx()
@@ -449,18 +425,48 @@ impl ScanWorker {
                 });
                 Ok(waiter.has_advanced())
             }
-            Poll::Ready(hit_opt) => {
-                self.on_kv_lookup_ready(pending.continuation, hit_opt)?;
+            Poll::Ready(Some(bytes)) => {
+                let retained = estimated_bytes.saturating_add(bytes.len());
+                let work = ReadyCompute::cache(
+                    Arc::clone(&self.registration.bindings),
+                    pending.continuation,
+                    bytes,
+                );
+                self.push_ready_compute(work, retained);
+                Ok(true)
+            }
+            Poll::Ready(None) => {
+                self.resume_cache_miss(pending.continuation)?;
                 Ok(true)
             }
         }
     }
 
-    fn on_kv_lookup_ready(
+    pub(super) fn complete_cache(
         &mut self,
         continuation: KvLookupContinuation,
-        hit_opt: Option<ByteBuffer>,
+        output: CacheOutput,
     ) -> VortexResult<()> {
+        let range = continuation.context().row_placement.delivery_row_range();
+        match output {
+            CacheOutput::Miss(prefix) => {
+                if let Some(prefix) = prefix {
+                    self.accumulators = prefix;
+                }
+                self.resume_cache_miss(continuation)
+            }
+            CacheOutput::Batch(batch) => self.stage_metadata_batch(range, batch),
+            CacheOutput::Scalar(contribution) => {
+                if let Some(batch) = self.complete_contribution(contribution) {
+                    self.push_ready_batch(batch);
+                }
+                self.registration.output.retire_if_placed(range);
+                Ok(())
+            }
+        }
+    }
+
+    fn resume_cache_miss(&mut self, continuation: KvLookupContinuation) -> VortexResult<()> {
         match continuation {
             KvLookupContinuation::SubtreeResult {
                 subtree,
@@ -468,15 +474,6 @@ impl ScanWorker {
                 subtree_request,
                 meta,
             } => {
-                if let Some(bytes) = hit_opt
-                    && self.try_apply_cached_subtree_result(
-                        subtree.subtree_context.row_placement.delivery_row_range(),
-                        &subtree.subtree_context.position,
-                        bytes,
-                    )?
-                {
-                    return Ok(());
-                }
                 let Plan::Lazy(lazy) = subtree.plan.as_ref() else {
                     unreachable!()
                 };
@@ -500,137 +497,18 @@ impl ScanWorker {
                 mut execution,
                 meta,
             } => {
-                if let Some(bytes) = hit_opt
-                    && self.try_apply_cached_subtree_result(
-                        Some(execution.morsel.delivery_row_range()),
-                        &execution.morsel.subtree_context.position,
-                        bytes,
-                    )?
-                {
-                    return Ok(());
-                }
                 execution.pending_result_cache = Some(meta);
                 self.continue_morsel_after_kv_miss(execution)
             }
             KvLookupContinuation::MorselFilterBitmap {
-                mut execution,
+                execution,
                 order,
                 step,
-                c_idx,
-                mut active_rows,
+                active_rows,
                 carried_bufs,
-            } => {
-                if let Some(bytes) = hit_opt
-                    && let Ok(cached_rows) = decode_row_set(bytes.as_slice())
-                {
-                    let prev_len = active_rows.len();
-                    let next_rows = active_rows.intersect(&cached_rows);
-                    let sel_ppm = next_rows
-                        .len()
-                        .saturating_mul(1_000_000)
-                        .checked_div(prev_len)
-                        .unwrap_or(0);
-                    self.registration
-                        .bindings
-                        .ewma
-                        .record(c_idx, 0, 100, sel_ppm);
-                    if next_rows.is_empty() {
-                        let delivery_row_range = execution.morsel.delivery_row_range();
-                        let result_cache = execution.pending_result_cache.take();
-                        drop(carried_bufs);
-                        drop(execution);
-                        if let Some(rc) = result_cache {
-                            self.maybe_enqueue_empty_result_cache(rc);
-                        }
-                        self.registration.output.mark_pruned(delivery_row_range);
-                        return Ok(());
-                    }
-                    if next_rows.len() < prev_len {
-                        let keep_mask =
-                            crate::scan::compute::subset_positional_mask(&active_rows, &next_rows);
-                        execution.decode_cache.col_cache.narrow_rows(
-                            &active_rows,
-                            &next_rows,
-                            &keep_mask,
-                        );
-                    }
-                    active_rows = next_rows;
-                    Selection::new(&active_rows, &mut execution.satisfaction_by_slot)
-                        .resolve(c_idx, None);
-                    return self.advance_filter_step(
-                        execution,
-                        order,
-                        step + 1,
-                        active_rows,
-                        &carried_bufs,
-                    );
-                }
-                // Miss or corrupt bitmap bytes: evaluate `c_idx` normally against storage!
-                self.advance_filter_step(execution, order, step, active_rows, &carried_bufs)
-            }
+                ..
+            } => self.advance_filter_step(execution, order, step, active_rows, &carried_bufs),
         }
-    }
-
-    // A result key covers every measure for the entire selection. A typed
-    // null is a partial state, but an absent slot leaves work to do.
-    fn is_complete_aggregate_result(&self, partials: &[Option<Scalar>]) -> bool {
-        partials.len() == self.planner.request.program().aggregates().len()
-            && partials.iter().all(Option::is_some)
-    }
-
-    fn try_merge_cached_partials(
-        &mut self,
-        position: &SourcePosition,
-        bytes: ByteBuffer,
-    ) -> VortexResult<bool> {
-        let requests = self.planner.request.program().aggregates();
-        let Some(dtypes) = AccumulatorSet::expected_partial_dtypes(requests) else {
-            return Ok(false);
-        };
-        let Ok(partials) =
-            decode_aggregate_partials(bytes, &dtypes, self.registration.request.session())
-        else {
-            return Ok(false);
-        };
-        // Validate before merging even the first partial. A miss retries the
-        // full tuple, which would count an already applied prefix twice.
-        if !self.is_complete_aggregate_result(&partials) {
-            return Ok(false);
-        }
-        self.reduce_ready(position, None, |state, _| {
-            for (idx, partial) in partials.iter().flatten().enumerate() {
-                state.merge_partial(idx, partial)?;
-            }
-            Ok(())
-        })?;
-        Ok(true)
-    }
-
-    fn try_apply_cached_subtree_result(
-        &mut self,
-        delivery_row_range: Option<Range<u64>>,
-        position: &SourcePosition,
-        bytes: ByteBuffer,
-    ) -> VortexResult<bool> {
-        if self.planner.request.program().is_scalar_aggregate() {
-            let start = delivery_row_range.as_ref().map_or(0, |range| range.start);
-            if !self.try_merge_cached_partials(&position.at_row(start), bytes)? {
-                return Ok(false);
-            }
-            self.registration
-                .output
-                .retire_if_placed(delivery_row_range);
-            return Ok(true);
-        }
-
-        let Some(expected_dt) = self.planner.request.program().expected_output_dtype() else {
-            return Ok(false);
-        };
-        let Ok(arr) = decode_array(bytes, &expected_dt, self.registration.request.session()) else {
-            return Ok(false);
-        };
-        self.stage_metadata_batch(delivery_row_range, arr)?;
-        Ok(true)
     }
 
     /// Enqueues a non-blocking out-of-band Tier-1 `PredicateBitmap` write.
@@ -764,7 +642,10 @@ impl ScanWorker {
             return;
         };
         if meta.key.namespace != CacheNamespace::AggregatePartial
-            || !self.is_complete_aggregate_result(&partials)
+            || !self
+                .registration
+                .bindings
+                .is_complete_aggregate_result(&partials)
         {
             return;
         }

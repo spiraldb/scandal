@@ -47,6 +47,7 @@ impl Future for NestedRead {
 
 #[derive(Debug, Default)]
 pub(super) struct Deferred {
+    pub(super) compute: Arc<crate::plan::FormatQueue>,
     pub(super) reads: Reads,
     pub(super) dirty: FxHashSet<usize>,
     tasks: FuturesUnordered<NestedRead>,
@@ -76,10 +77,13 @@ impl Deferred {
             if path.in_list_metadata() {
                 decode.pending_metadata += 1;
             }
+            let mut child = scope.child();
+            child.format_dispatch =
+                crate::plan::FormatDispatch::Operator(Arc::downgrade(&self.compute));
             let task = NodeTask::new_in_scope(
                 Arc::clone(node.arc()),
                 (rows.clone(), masks.clone()),
-                Arc::new(scope.child()),
+                Arc::new(child),
                 |node, (rows, masks), io| node.execute(rows, masks, io),
             );
             self.tasks.push(NestedRead {

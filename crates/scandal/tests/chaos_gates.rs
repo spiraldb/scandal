@@ -147,6 +147,9 @@ fn s2_ultra_wide_10k_columns_projects_ok() {
     let mut emitted = Vec::new();
     loop {
         match w.step().expect("step") {
+            ScanWorkerProgress::Compute(work) => w
+                .complete(work.execute().expect("execute"))
+                .expect("complete"),
             ScanWorkerProgress::Batch(arr) => emitted.push(arr),
             ScanWorkerProgress::Done => break,
             ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => {}
@@ -337,7 +340,7 @@ fn s5_filtered_fixed_size_list_1536_skips_unmatched_vectors() {
         Scan::open(plan, ScanRequest::from(program), ScanOrder::RowOrdered).expect("valid scan");
     let mut w = scan.worker();
     loop {
-        if matches!(w.step().expect("step"), ScanWorkerProgress::Done) {
+        if matches!(w.step_inline().expect("step"), ScanWorkerProgress::Done) {
             break;
         }
     }

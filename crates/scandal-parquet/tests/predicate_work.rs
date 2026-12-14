@@ -272,6 +272,7 @@ fn trial(case: Case, bytes: &Bytes, profile: ObjectLatencyProfile) -> VortexResu
     let mut ctx = scan.session().create_execution_ctx();
     for step in 0..100_000 {
         match worker.step()? {
+            ScanWorkerProgress::Compute(work) => worker.complete(work.execute_with(&mut ctx)?)?,
             ScanWorkerProgress::Batch(batch) => {
                 batches += 1;
                 let fields = batch.execute::<StructArray>(&mut ctx)?;

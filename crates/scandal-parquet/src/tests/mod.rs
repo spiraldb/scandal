@@ -641,6 +641,10 @@ fn r18_dict_gate_zero_codes_io_and_eager_special_encodings() -> VortexResult<()>
         let mut all_done = true;
         for w in &mut workers {
             match w.step()? {
+                ScanWorkerProgress::Compute(work) => {
+                    w.complete(work.execute()?)?;
+                    all_done = false;
+                }
                 ScanWorkerProgress::Batch(arr) => {
                     emitted_rows += arr.len();
                     all_done = false;
@@ -707,6 +711,10 @@ fn eager_int96_timestamp_decode() -> VortexResult<()> {
     let mut total = 0usize;
     for _ in 0..16 {
         match worker.step()? {
+            ScanWorkerProgress::Compute(work) => {
+                worker.complete(work.execute()?)?;
+                continue;
+            }
             ScanWorkerProgress::Batch(arr) => total += arr.len(),
             ScanWorkerProgress::Done => break,
             ScanWorkerProgress::Blocked(_) | ScanWorkerProgress::Yield => {

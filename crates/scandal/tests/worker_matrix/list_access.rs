@@ -9,7 +9,7 @@ use scandal::io::{
 };
 use scandal::kernel::LateMaterializationMode::{AlwaysFuseSingleRtt, AlwaysLate};
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{Scan, ScanOptions, ScanOrder, WorkerStep};
+use scandal::operator::scan::{Scan, ScanOptions, ScanOrder, ScanWorkerProgress};
 use scandal::plan::{DecodeCx, LeafNode, ListMapping, Plan, ReadBuffers, RowSet};
 use vortex_array::arrays::listview::ListViewArrayExt;
 use vortex_array::arrays::{BoolArray, ListViewArray, PrimitiveArray};
@@ -120,7 +120,7 @@ fn trial(host: Host, views: bool, delivery: Delivery) -> VortexResult<()> {
     let mut worker = scan.worker();
     let fail_required = delivery == Delivery::RequiredFailure;
     let batches = host.drive_tasks(std::iter::once(async move {
-        let WorkerStep::Blocked(waiter) = worker.poll().expect("request mapping") else {
+        let ScanWorkerProgress::Blocked(waiter) = worker.step().expect("request mapping") else {
             panic!("expected list metadata reads");
         };
         let mut reads = Vec::new();
@@ -160,16 +160,15 @@ fn trial(host: Host, views: bool, delivery: Delivery) -> VortexResult<()> {
         let mut batches = Vec::new();
         let mut demanded = false;
         loop {
-            match worker.poll() {
-                Ok(WorkerStep::Compute(work)) => {
-                    batches.extend(
-                        worker
-                            .complete(work.execute().expect("decode"))
-                            .expect("publish"),
-                    );
+            match worker.step() {
+                Ok(ScanWorkerProgress::Yield) => continue,
+                Ok(ScanWorkerProgress::Compute(work)) => {
+                    worker
+                        .complete(work.execute().expect("decode"))
+                        .expect("publish");
                 }
-                Ok(WorkerStep::Batch(batch)) => batches.push(batch),
-                Ok(WorkerStep::Blocked(waiter)) => {
+                Ok(ScanWorkerProgress::Batch(batch)) => batches.push(batch),
+                Ok(ScanWorkerProgress::Blocked(waiter)) => {
                     assert!(!demanded, "unexpected dependency on unused elements");
                     demanded = true;
                     assert_eq!(metadata_decodes.load(Ordering::Relaxed), metadata_count);
@@ -185,7 +184,7 @@ fn trial(host: Host, views: bool, delivery: Delivery) -> VortexResult<()> {
                     }
                     waiter.wait().await;
                 }
-                Ok(WorkerStep::Done) => {
+                Ok(ScanWorkerProgress::Done) => {
                     assert!(!fail_required);
                     break;
                 }

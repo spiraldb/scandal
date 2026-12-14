@@ -322,6 +322,10 @@ fn ranked_window_handoff_releases_the_only_expansion_permit() -> VortexResult<()
     // Both files are resident. No external completion can unblock a leaked expansion permit.
     for _ in 0..count * 10 {
         match worker.step()? {
+            ScanWorkerProgress::Compute(work) => {
+                worker.complete(work.execute()?)?;
+                continue;
+            }
             ScanWorkerProgress::Batch(arr) => {
                 let st = arr.execute::<StructArray>(&mut ctx)?;
                 rows.extend_from_slice(

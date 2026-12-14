@@ -5,11 +5,11 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use rustc_hash::{FxHashMap, FxHashSet};
+use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
 use vortex_array::expr::BoundExpression;
-use vortex_array::{ExecutionCtx, VortexSessionExecute};
 use vortex_error::VortexResult;
 use vortex_file::Footer;
 use vortex_layout::LayoutRef;
@@ -105,8 +105,6 @@ impl VortexZonePruner {
             return Ok((iter::once(0..full_rows).collect(), FxHashSet::default()));
         }
 
-        let mut exec_ctx = session.create_execution_ctx();
-
         // The footer can reject the whole file before we request a single zone map.
         if let Some(file_stats) = footer.statistics() {
             let file_source = VortexFileZoneSource::new(
@@ -115,20 +113,27 @@ impl VortexZonePruner {
                 root_layout.dtype().clone(),
             );
             let file_bounds = file_source.zone_bounds();
-            for c in conjuncts {
-                if let Some(proof) = &c.falsify_proof
-                    && let Some(Ok(mask)) = EvidenceEvaluator::eval_compiled_proof_now(
-                        proof,
-                        &file_source,
-                        &file_bounds,
-                        io,
-                        &mut exec_ctx,
-                    )
-                    && !mask.is_empty()
-                    && mask.value(0)
-                {
-                    return Ok((Vec::new(), FxHashSet::default()));
-                }
+            let proofs: Vec<_> = conjuncts
+                .iter()
+                .filter_map(|c| c.falsify_proof.clone())
+                .collect();
+            let session = session.clone();
+            let rejected = io
+                .compute(move |_| {
+                    let mut ctx = session.create_execution_ctx();
+                    Ok(proofs.iter().any(|proof| {
+                        EvidenceEvaluator::eval_compiled_proof_in_memory(
+                            proof,
+                            &file_bounds,
+                            |input, agg, dtype| file_source.bind_zone_stat_sync(input, agg, dtype),
+                            &mut ctx,
+                        )
+                        .is_ok_and(|mask| !mask.is_empty() && mask.value(0))
+                    }))
+                })
+                .await?;
+            if rejected {
+                return Ok((Vec::new(), FxHashSet::default()));
             }
         }
 
@@ -142,10 +147,13 @@ impl VortexZonePruner {
         };
         let mut live = RowSet::from_range(0..full_rows);
         for conjunct in conjuncts {
-            if let Some(proof) = &conjunct.falsify_proof
-                && let Some(rejected) = maps.evaluate(proof, io, &mut exec_ctx).await?
-            {
-                live = live.difference(&rejected);
+            if let Some(proof) = &conjunct.falsify_proof {
+                live = maps
+                    .evaluate(proof, io, move |rejected| match rejected {
+                        Some(rows) => live.difference(&rows),
+                        None => live,
+                    })
+                    .await?;
                 if live.is_empty() {
                     return Ok((Vec::new(), FxHashSet::default()));
                 }
@@ -160,8 +168,13 @@ impl VortexZonePruner {
         }
         for conjunct in conjuncts {
             if let Some(proof) = &conjunct.satisfy_proof
-                && let Some(proven) = maps.evaluate(proof, io, &mut exec_ctx).await?
-                && !live.intersect(&proven).is_empty()
+                && {
+                    let live = live.clone();
+                    maps.evaluate(proof, io, move |proven| {
+                        proven.is_some_and(|rows| !live.intersect(&rows).is_empty())
+                    })
+                    .await?
+                }
             {
                 match conjunct.filter_cols.indices() {
                     Some(ids) => satisfiable.extend(ids.iter().copied()),
@@ -172,7 +185,8 @@ impl VortexZonePruner {
                 }
             }
         }
-        Ok((live.to_runs_vec(), satisfiable))
+        io.compute(move |_| Ok((live.to_runs_vec(), satisfiable)))
+            .await
     }
 }
 
@@ -188,12 +202,12 @@ struct FileZoneMaps<'a> {
 }
 
 impl FileZoneMaps<'_> {
-    async fn evaluate(
+    async fn evaluate<T: Send + 'static>(
         &mut self,
-        proof: &CompiledProof,
+        proof: &Arc<CompiledProof>,
         io: &mut IoCx<'_>,
-        ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Option<RowSet>> {
+        apply: impl FnOnce(Option<RowSet>) -> T + Send + 'static,
+    ) -> VortexResult<T> {
         // Acquire only this proof's physical inputs. Core owns refinement,
         // including the loss of precision at another input's boundaries.
         for slot in &*proof.stat_slots {
@@ -203,18 +217,24 @@ impl FileZoneMaps<'_> {
             let facts = self.column(&slot.input, io).await?;
             self.inputs.push((slot.input.clone(), facts));
         }
-        let result = proof.evaluate_resident(
-            self.footer.layout().row_count(),
-            |input| {
-                Ok(self
-                    .inputs
-                    .iter()
-                    .find(|(key, _)| key == input)
-                    .and_then(|(_, facts)| facts.clone()))
-            },
-            ctx,
-        )?;
-        Ok(result.map(|proof| proof.rows()))
+        let inputs = self.inputs.clone();
+        let proof = Arc::clone(proof);
+        let rows = self.footer.layout().row_count();
+        let session = self.session.clone();
+        io.compute(move |_| {
+            let result = proof.evaluate_resident(
+                rows,
+                |input| {
+                    Ok(inputs
+                        .iter()
+                        .find(|(key, _)| key == input)
+                        .and_then(|(_, facts)| facts.clone()))
+                },
+                &mut session.create_execution_ctx(),
+            )?;
+            Ok(apply(result.map(|proof| proof.rows())))
+        })
+        .await
     }
 
     async fn column(
@@ -244,11 +264,9 @@ impl FileZoneMaps<'_> {
         let Some((bounds, stats)) = self.native_zones(&field, io).await? else {
             return Ok(None);
         };
-        Ok(Some(Arc::new(ZoneFacts::column(
-            bounds,
-            input.clone(),
-            stats,
-        )?)))
+        let input = input.clone();
+        io.compute(move |_| Ok(Some(Arc::new(ZoneFacts::column(bounds, input, stats)?))))
+            .await
     }
 
     /// Each chunk has its own zone boundaries. Keep an unknown range
@@ -287,14 +305,15 @@ impl FileZoneMaps<'_> {
                 rows_per_zone: zone_len,
                 row_count,
             };
-            return Ok(Some((bounds, stats.into_iter().map(Some).collect())));
+            return io
+                .compute(move |_| Ok(Some((bounds, stats.into_iter().map(Some).collect()))))
+                .await;
         }
 
         let Some(chunked) = layout.as_opt::<Chunked>() else {
             return Ok(None);
         };
-        let mut ranges = Vec::new();
-        let mut stats = Vec::new();
+        let mut chunks = Vec::new();
         let mut start = 0_u64;
         for idx in 0..chunked.nchildren() {
             let rows = chunked.child_row_count(idx);
@@ -310,24 +329,36 @@ impl FileZoneMaps<'_> {
             if child.row_count() != rows || child.dtype() != layout.dtype() {
                 return Ok(None);
             }
-            if let Some((bounds, entries)) = Box::pin(self.native_zones(&child, io)).await? {
-                for (z, stat) in entries.into_iter().enumerate() {
-                    let Some(range) = bounds.zone_row_range(z) else {
-                        return Ok(None);
-                    };
-                    ranges.push(start + range.start..start + range.end);
-                    stats.push(stat);
-                }
-            } else {
-                ranges.push(start..end);
-                stats.push(None);
-            }
+            let zones = Box::pin(self.native_zones(&child, io)).await?;
+            chunks.push((start..end, zones));
             start = end;
         }
-        if start != row_count || stats.iter().all(Option::is_none) {
+        if start != row_count {
             return Ok(None);
         }
-        Ok(Some((ZoneBounds::Ragged(ranges.into()), stats)))
+        io.compute(move |_| {
+            let mut ranges = Vec::new();
+            let mut stats = Vec::new();
+            for (chunk, zones) in chunks {
+                if let Some((bounds, entries)) = zones {
+                    for (z, stat) in entries.into_iter().enumerate() {
+                        let Some(range) = bounds.zone_row_range(z) else {
+                            return Ok(None);
+                        };
+                        ranges.push(chunk.start + range.start..chunk.start + range.end);
+                        stats.push(stat);
+                    }
+                } else {
+                    ranges.push(chunk);
+                    stats.push(None);
+                }
+            }
+            if stats.iter().all(Option::is_none) {
+                return Ok(None);
+            }
+            Ok(Some((ZoneBounds::Ragged(ranges.into()), stats)))
+        })
+        .await
     }
 
     async fn decode_stats(
@@ -339,53 +370,65 @@ impl FileZoneMaps<'_> {
         rows: u64,
         io: &mut IoCx<'_>,
     ) -> VortexResult<Option<Vec<ZoneStats>>> {
-        if let Some(flat) = table.as_opt::<Flat>() {
+        if table.as_opt::<Flat>().is_some() {
             let Some(&segment) = table.segment_ids().first() else {
                 return Ok(None);
             };
             let id = *segment;
             let zones = usize::try_from(table.row_count()).unwrap_or(0);
-            if let Some(cache) = self.zone_cache
-                && cache.contains_for_object(self.object_id, id)
+            let object = self.object_id;
+            let cache = self.zone_cache.cloned();
+            let handle = if cache
+                .as_ref()
+                .is_some_and(|c| c.contains_for_object(object, id))
             {
-                let stats = cache.get_or_extract_for_object(self.object_id, id, |table| {
-                    extract_zone_stats_from_struct(
-                        table,
-                        dtype,
-                        aggregates,
-                        &mut self.session.create_execution_ctx(),
-                    )
-                })?;
-                return Ok((stats.len() == zones).then(|| stats.to_vec()));
-            }
-            let Some(handle) = resolve_preloaded_or_fetch_segment(
-                id,
-                self.preloaded,
-                self.footer.segment_map(),
-                self.object_id,
-                io,
-            )
-            .await?
-            else {
-                return Ok(None);
-            };
-            let st = decode_flat_stats_handle(table, flat, handle, self.session)?;
-            let mut ctx = self.session.create_execution_ctx();
-            let stats = extract_zone_stats_from_struct(&st, dtype, aggregates, &mut ctx)?;
-            if stats.len() != zones {
-                return Ok(None);
-            }
-            if let Some(cache) = self.zone_cache {
-                let prebuilt = build_prebuilt_stat_columns(&stats, dtype, zone_len, rows);
-                cache.insert_with_prebuilt_for_object(
-                    self.object_id,
+                None
+            } else {
+                resolve_preloaded_or_fetch_segment(
                     id,
-                    st,
-                    Arc::from(stats.as_slice()),
-                    Arc::new(prebuilt),
-                );
-            }
-            return Ok(Some(stats));
+                    self.preloaded,
+                    self.footer.segment_map(),
+                    object,
+                    io,
+                )
+                .await?
+            };
+            let table = table.clone();
+            let dtype = dtype.clone();
+            let aggregates = aggregates.to_vec();
+            let session = self.session.clone();
+            return io
+                .compute(move |_| {
+                    let mut ctx = session.create_execution_ctx();
+                    if let Some(cache) = &cache
+                        && cache.contains_for_object(object, id)
+                    {
+                        let stats = cache.get_or_extract_for_object(object, id, |table| {
+                            extract_zone_stats_from_struct(table, &dtype, &aggregates, &mut ctx)
+                        })?;
+                        return Ok((stats.len() == zones).then(|| stats.to_vec()));
+                    }
+                    let (Some(handle), Some(flat)) = (handle, table.as_opt::<Flat>()) else {
+                        return Ok(None);
+                    };
+                    let st = decode_flat_stats_handle(&table, flat, handle, &session)?;
+                    let stats = extract_zone_stats_from_struct(&st, &dtype, &aggregates, &mut ctx)?;
+                    if stats.len() != zones {
+                        return Ok(None);
+                    }
+                    if let Some(cache) = cache {
+                        let prebuilt = build_prebuilt_stat_columns(&stats, &dtype, zone_len, rows);
+                        cache.insert_with_prebuilt_for_object(
+                            object,
+                            id,
+                            st,
+                            Arc::from(stats.as_slice()),
+                            Arc::new(prebuilt),
+                        );
+                    }
+                    Ok(Some(stats))
+                })
+                .await;
         }
 
         let Some(chunked) = table.as_opt::<Chunked>() else {
@@ -407,9 +450,14 @@ impl FileZoneMaps<'_> {
             else {
                 return Ok(None);
             };
-            stats.extend(sub);
+            stats.push(sub);
             remaining -= covered;
         }
-        Ok((usize::try_from(table.row_count()).ok() == Some(stats.len())).then_some(stats))
+        let expected = usize::try_from(table.row_count()).ok();
+        io.compute(move |_| {
+            let stats: Vec<_> = stats.into_iter().flatten().collect();
+            Ok((expected == Some(stats.len())).then_some(stats))
+        })
+        .await
     }
 }

@@ -251,6 +251,10 @@ fn ten_zone_vortex_partial_satisfaction_skips_9_interior_zones_and_coalesces_pro
     let mut scan1_batches = Vec::new();
     loop {
         match worker1.step()? {
+            ScanWorkerProgress::Compute(work) => {
+                worker1.complete(work.execute()?)?;
+                continue;
+            }
             ScanWorkerProgress::Batch(arr) => scan1_batches.push(arr),
             ScanWorkerProgress::Done => break,
             ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => {}
@@ -370,6 +374,10 @@ fn ten_zone_vortex_partial_satisfaction_skips_9_interior_zones_and_coalesces_pro
     let mut scan2_batches = Vec::new();
     loop {
         match worker2.step()? {
+            ScanWorkerProgress::Compute(work) => {
+                worker2.complete(work.execute()?)?;
+                continue;
+            }
             ScanWorkerProgress::Batch(arr) => scan2_batches.push(arr),
             ScanWorkerProgress::Done => break,
             ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => {}
@@ -564,6 +572,10 @@ fn staggered_zone_partial_null_never_false_prunes_is_not_null() -> VortexResult<
     let mut batches = Vec::new();
     loop {
         match worker.step()? {
+            ScanWorkerProgress::Compute(work) => {
+                worker.complete(work.execute()?)?;
+                continue;
+            }
             ScanWorkerProgress::Batch(arr) => batches.push(arr),
             ScanWorkerProgress::Done => break,
             ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => {}

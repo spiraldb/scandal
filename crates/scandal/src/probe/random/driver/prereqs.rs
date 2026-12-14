@@ -1,24 +1,28 @@
 //! Wave prerequisite resolution (`DeleteSource::preloaded` / `fetch_deleted` and `ZoneSource`
-//! `(min, max)` zone-bound extraction) for [`RandomProbe`].
+//! `(min, max)` zone-bound extraction) for [`super::RandomProbe`].
 
 use std::sync::Arc;
+use std::task::{Context, Poll};
 
+use crate::io::IoScope;
 use futures::future::BoxFuture;
 use rustc_hash::FxHashMap;
+use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::min::Min;
 use vortex_array::aggregate_fn::{AggregateFnVTableExt, NumericalAggregateOpts};
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
-use vortex_error::{VortexResult, vortex_bail};
+use vortex_error::{VortexResult, vortex_err};
 
 use crate::plan::{
-    AggRequest, FieldId, FieldMaskOps, IoCx, NodeTask, PreloadedDeletes, RowSet, ZoneBounds,
-    ZoneSelection, ZoneSource,
+    AggRequest, DeleteSource, FieldId, FieldMaskOps, IoCx, NodeTask, PreloadedDeletes, RowSet,
+    ZoneBounds, ZoneSelection, ZoneSource,
 };
 
+use super::compute::RandomOutput;
 use super::decode::unwrap_top_struct;
-use super::key_match::{shift_row_set_left, shift_row_set_right, surviving_arg_from};
-use super::{ChunkRequest, RandomProbe, RandomProbePhase, ResolvedWave};
+use super::key_match::{shift_row_set_left, shift_row_set_right};
+use super::{ChunkDesc, FileEntry, RandomProbe, ResolvedWave};
 
 #[derive(Debug)]
 struct PerColumnStructZoneSource {
@@ -44,232 +48,320 @@ impl ZoneSource for PerColumnStructZoneSource {
             return Box::pin(async move { Ok(vec![None; mask.selected_count()]) });
         };
         let root_req = AggRequest::root(col_dtype.clone(), req.func.clone());
-        Box::pin(async move { ev.eval_aggregate(&root_req, mask, io).await })
+        Box::pin(async move { bound_values(ev, &root_req, mask, io).await })
     }
 }
 
-impl RandomProbe {
-    pub(super) fn prepare_wave_prereqs(
-        &mut self,
-        wave: ResolvedWave,
-    ) -> VortexResult<RandomProbePhase> {
-        match &wave {
-            ResolvedWave::Rows {
-                wave_len,
-                requests,
-                next,
-            } => {
-                let mut next = *next;
-                for group in requests[next..].chunk_by(ChunkRequest::same_chunk) {
-                    next += group.len();
-                    if let Some(state) = self.maybe_start_delete_fetch(
-                        || ResolvedWave::Rows {
-                            wave_len: *wave_len,
-                            requests: Arc::clone(requests),
-                            next,
-                        },
-                        group[0].file_idx,
-                        group[0].chunk_idx,
-                    ) {
-                        return Ok(state);
-                    }
-                }
-                self.start_row_id_wave(*wave_len, requests)
-            }
+type Values = Vec<Option<Scalar>>;
 
-            ResolvedWave::Keys(keys) => {
-                let Some(ks) = &self.key_schema else {
-                    vortex_bail!(
-                        "RandomProbe::with_key_schema(...) must be configured before pushing RandomProbeWave::Keys"
-                    );
-                };
-                let key_cols = ks.key_cols.clone();
-                for fi in 0..self.files.len() {
-                    for ci in 0..self.files[fi].chunks.len() {
-                        let chunk = &mut self.files[fi].chunks[ci];
-                        // A key field can have tighter bounds even when the
-                        // chunk spans just one page of a larger footer zone.
-                        // Choose before caching any source-relative ordinals.
-                        if chunk.cached_col_bounds.is_empty()
-                            && let Some(fields) = unwrap_top_struct(&chunk.plan)
-                            && chunk.zones.last().is_none_or(|(source, offset)| {
-                                let rows = chunk.local_range.end - chunk.local_range.start;
-                                source
-                                    .zone_bounds()
-                                    .overlapping(*offset..*offset + rows)
-                                    .len()
-                                    == 1
-                            })
-                        {
-                            let col_indices: Vec<usize> = key_cols.iter().map(|c| c.0).collect();
-                            let masks =
-                                FieldMaskOps::from_field_indices(fields.dtype(), &col_indices);
-                            if let Ok(fetched) = fields.field_plans(&masks) {
-                                let mut col_evs: FxHashMap<FieldId, (DType, Arc<dyn ZoneSource>)> =
-                                    FxHashMap::default();
-                                let mut common_bounds: Option<ZoneBounds> = None;
-                                for (idx, child_plan) in fetched {
-                                    if let Some((data, evidence)) = child_plan.zone_partition() {
-                                        let b = evidence.zone_bounds();
-                                        if b.covers_plan(&chunk.plan)
-                                            && b.covers_plan(data)
-                                            && common_bounds
-                                                .as_ref()
-                                                .is_none_or(|bounds| bounds == &b)
-                                        {
-                                            if common_bounds.is_none() {
-                                                common_bounds = Some(b);
-                                            }
-                                            col_evs.insert(
-                                                FieldId(idx),
-                                                (data.dtype().clone(), Arc::clone(evidence)),
-                                            );
-                                        }
-                                    }
-                                }
-                                if let Some(bounds) = common_bounds {
-                                    let adapter = Arc::new(PerColumnStructZoneSource {
-                                        bounds,
-                                        cols: col_evs,
-                                    });
-                                    chunk.zones.push((adapter, 0));
-                                }
-                            }
-                        }
-                        if let Some((z_src, _)) = self.files[fi].chunks[ci].zones.last().cloned() {
-                            let zone_idx_pos = self.files[fi].chunks[ci].zones.len() - 1;
-                            let nzones = z_src.zone_bounds().len();
-                            if nzones > 0 {
-                                for (col_pos, &col_id) in key_cols.iter().enumerate() {
-                                    if !self.files[fi].chunks[ci]
-                                        .cached_col_bounds
-                                        .contains_key(&col_id)
-                                    {
-                                        let chunk_dt = self.files[fi].chunks[ci].plan.dtype();
-                                        let Ok(req) = AggRequest::top_field(
-                                            chunk_dt,
-                                            col_id,
-                                            Min.bind(NumericalAggregateOpts::default()),
-                                        ) else {
-                                            self.files[fi].chunks[chunk_idx_identity(ci)]
-                                                .cached_col_bounds
-                                                .insert(col_id, vec![(None, None); nzones]);
-                                            continue;
-                                        };
-                                        let mask = ZoneSelection::all(nzones);
-                                        let task = NodeTask::new_in_scope(
-                                            z_src,
-                                            (req, mask),
-                                            Arc::new(self.io_scope.child()),
-                                            |z, (rq, mk), node_io| {
-                                                z.eval_aggregate(rq, mk, node_io)
-                                            },
-                                        );
-                                        return Ok(RandomProbePhase::ResolvingZoneBounds {
-                                            pending_wave: wave,
-                                            file_idx: fi,
-                                            chunk_idx: ci,
-                                            zone_src_idx: zone_idx_pos,
-                                            col_pos,
-                                            is_max: false,
-                                            nzones,
-                                            acc_mins: Vec::new(),
-                                            task,
-                                        });
-                                    }
-                                }
-                            }
-                        }
-                        if let Some(del_state) =
-                            self.maybe_start_delete_fetch(|| wave.clone(), fi, ci)
-                        {
-                            return Ok(del_state);
-                        }
-                    }
-                }
-                self.start_key_wave(keys)
+/// Both a chunk and a projected key column can provide an owned
+/// statistics kernel. Leave asynchronous acquisition with the source.
+async fn bound_values(
+    source: &Arc<dyn ZoneSource>,
+    request: &AggRequest,
+    mask: &ZoneSelection,
+    io: &mut IoCx<'_>,
+) -> VortexResult<Values> {
+    if let Some(job) = Arc::clone(source).resident_aggregates(std::slice::from_ref(request), mask) {
+        let mut columns = io.compute(job).await?;
+        return Ok(if columns.len() == 1 {
+            columns.pop().unwrap_or_default()
+        } else {
+            Vec::new()
+        });
+    }
+    source.eval_aggregate(request, mask, io).await
+}
+
+/// A cursor over one wave, movable without any I/O tasks. Each chunk is
+/// visited once, even if its prerequisites complete synchronously.
+#[derive(Debug)]
+pub(super) struct Prerequisites {
+    pub(super) wave: ResolvedWave,
+    columns: Vec<FieldId>,
+    file: usize,
+    chunk: usize,
+    column: usize,
+    minima: Option<Values>,
+    delete: usize,
+    surviving: Option<RowSet>,
+}
+
+pub(super) enum Request {
+    Deletes(Arc<dyn DeleteSource>, RowSet),
+    Bounds(Arc<dyn ZoneSource>, AggRequest, usize),
+}
+
+#[derive(Debug)]
+pub(super) enum Pending {
+    Deletes(NodeTask<RowSet>),
+    Bounds(NodeTask<Values>, usize),
+}
+
+pub(super) enum Answer {
+    Deletes(RowSet),
+    Bounds(Values, usize),
+}
+
+impl Request {
+    pub(super) fn start(self, scope: &IoScope) -> Pending {
+        let child = Arc::new(scope.child());
+        match self {
+            Self::Deletes(source, rows) => {
+                Pending::Deletes(NodeTask::for_probe(source, rows, child, |src, rows, io| {
+                    src.fetch_deleted(rows, io)
+                }))
             }
+            Self::Bounds(source, req, count) => Pending::Bounds(
+                NodeTask::for_probe(
+                    Arc::new(()),
+                    (source, req, ZoneSelection::all(count)),
+                    child,
+                    |_, (src, req, mask), io| Box::pin(bound_values(src, req, mask, io)),
+                ),
+                count,
+            ),
+        }
+    }
+}
+
+impl Pending {
+    pub(super) fn take_compute(&self) -> Option<crate::plan::FormatJob> {
+        match self {
+            Self::Deletes(task) => task.take_compute(),
+            Self::Bounds(task, _) => task.take_compute(),
         }
     }
 
-    pub(super) fn maybe_start_delete_fetch(
-        &mut self,
-        pending_wave: impl FnOnce() -> ResolvedWave,
-        fi: usize,
-        ci: usize,
-    ) -> Option<RandomProbePhase> {
-        let chunk = &self.files[fi].chunks[ci];
+    pub(super) fn poll(&mut self, cx: &mut Context<'_>) -> Poll<VortexResult<Answer>> {
+        match self {
+            Self::Deletes(task) => task.poll(cx).map_ok(Answer::Deletes),
+            Self::Bounds(task, count) => task
+                .poll(cx)
+                .map_ok(|values| Answer::Bounds(values, *count)),
+        }
+    }
+}
+
+impl Prerequisites {
+    pub(super) fn new(wave: ResolvedWave, columns: Vec<FieldId>) -> Self {
+        Self {
+            wave,
+            columns,
+            file: 0,
+            chunk: 0,
+            column: 0,
+            minima: None,
+            delete: 0,
+            surviving: None,
+        }
+    }
+
+    /// The worker never constructs an I/O session. Its output either names
+    /// the next format operation or retains a cursor for another CPU turn.
+    pub(super) fn advance(
+        mut self,
+        mut files: Vec<FileEntry>,
+        answer: Option<Answer>,
+    ) -> VortexResult<RandomOutput> {
+        if let Some(answer) = answer {
+            self.apply(&mut files[self.file].chunks[self.chunk], answer)?;
+        }
+        // Bound even runs of empty files and entirely cached chunks.
+        for _ in 0..128 {
+            match &mut self.wave {
+                ResolvedWave::Rows {
+                    wave_len,
+                    requests,
+                    next,
+                } if self.surviving.is_none() => {
+                    let Some(first) = requests.get(*next) else {
+                        let matches = RandomProbe::match_rows(&files, requests);
+                        return Ok(RandomOutput::Rows(files, *wave_len, matches));
+                    };
+                    self.file = first.file_idx;
+                    self.chunk = first.chunk_idx;
+                    // Requests are sorted by (file, chunk, row, ordinal).
+                    *next += requests[*next..]
+                        .iter()
+                        .take_while(|row| first.same_chunk(row))
+                        .count();
+                }
+                ResolvedWave::Keys(keys) => {
+                    let Some(file) = files.get(self.file) else {
+                        let candidates = RandomProbe::prune_keys(&files, &self.columns, keys);
+                        return Ok(RandomOutput::Keys(files, keys.len(), candidates));
+                    };
+                    if self.chunk == file.chunks.len() {
+                        self.file += 1;
+                        self.chunk = 0;
+                        continue;
+                    }
+                }
+                ResolvedWave::Rows { .. } => {}
+            }
+            let chunk = &mut files[self.file].chunks[self.chunk];
+            if let Some(request) = self.next_bound(chunk).or_else(|| self.next_delete(chunk)) {
+                return Ok(RandomOutput::Request(files, self, request));
+            }
+            self.chunk += 1;
+            self.column = 0;
+            self.delete = 0;
+            self.surviving = None;
+        }
+        Ok(RandomOutput::Continue(files, self))
+    }
+
+    fn apply(&mut self, chunk: &mut ChunkDesc, answer: Answer) -> VortexResult<()> {
+        match answer {
+            Answer::Deletes(deleted) => {
+                let delta = chunk.deletes[self.delete].1;
+                let len = chunk.local_range.end - chunk.local_range.start;
+                let local = Self::local_rows(&deleted, delta, len);
+                let rows = self
+                    .surviving
+                    .take()
+                    .ok_or_else(|| vortex_err!("missing pending delete selection"))?;
+                self.surviving = Some(rows.difference(&local));
+                self.delete += 1;
+            }
+            Answer::Bounds(mut values, count) => {
+                // Missing interior answers invalidate the whole column.
+                if values.len() != count {
+                    values = vec![None; count];
+                } else {
+                    for value in &mut values {
+                        if value.as_ref().is_some_and(Scalar::is_null) {
+                            *value = None;
+                        }
+                    }
+                }
+                if let Some(minima) = self.minima.take() {
+                    let pairs = minima.into_iter().zip(values).collect();
+                    chunk
+                        .cached_col_bounds
+                        .insert(self.columns[self.column], pairs);
+                    self.column += 1;
+                } else {
+                    self.minima = Some(values);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn next_bound(&mut self, chunk: &mut ChunkDesc) -> Option<Request> {
+        if self.column == self.columns.len() {
+            return None;
+        }
+        // A single inherited zone may cover a much wider group. Use
+        // column-local bounds only before caching the first ordinal.
+        if self.column == 0
+            && self.minima.is_none()
+            && chunk.cached_col_bounds.is_empty()
+            && chunk.zones.last().is_none_or(|(source, offset)| {
+                let rows = chunk.local_range.end - chunk.local_range.start;
+                source
+                    .zone_bounds()
+                    .overlapping(*offset..*offset + rows)
+                    .len()
+                    == 1
+            })
+        {
+            chunk.discover_column_zones(&self.columns);
+        }
+        let Some((source, _)) = chunk.zones.last() else {
+            self.column = self.columns.len();
+            return None;
+        };
+        let count = source.zone_bounds().len();
+        if count == 0 {
+            self.column = self.columns.len();
+            return None;
+        }
+        while let Some(&column) = self.columns.get(self.column) {
+            if !chunk.cached_col_bounds.contains_key(&column) {
+                let func = if self.minima.is_some() {
+                    Max.bind(NumericalAggregateOpts::default())
+                } else {
+                    Min.bind(NumericalAggregateOpts::default())
+                };
+                if let Ok(req) = AggRequest::top_field(chunk.plan.dtype(), column, func) {
+                    return Some(Request::Bounds(Arc::clone(source), req, count));
+                }
+                self.minima = None;
+                chunk
+                    .cached_col_bounds
+                    .insert(column, vec![(None, None); count]);
+            }
+            self.column += 1;
+        }
+        None
+    }
+
+    fn local_rows(rows: &RowSet, delta: u64, len: u64) -> RowSet {
+        let window = RowSet::from_range(delta..delta.saturating_add(len));
+        shift_row_set_left(&rows.intersect(&window), delta)
+    }
+
+    fn next_delete(&mut self, chunk: &mut ChunkDesc) -> Option<Request> {
         if chunk.deletes.is_empty() || chunk.resolved_deleted.is_some() {
             return None;
         }
-        let chunk_rows = chunk
-            .local_range
-            .end
-            .saturating_sub(chunk.local_range.start);
-        let surviving = RowSet::from_range(0..chunk_rows);
-        self.advance_delete_chain(pending_wave, fi, ci, 0, surviving)
-    }
-
-    /// Resolves any synchronous [`DeleteSource::preloaded`] (`Excluded` or `Included`) in 0 I/O,
-    /// pausing in `RandomProbePhase::ResolvingDeletes` only when [`PreloadedDeletes::Lazy`].
-    pub(super) fn advance_delete_chain(
-        &mut self,
-        pending_wave: impl FnOnce() -> ResolvedWave,
-        fi: usize,
-        ci: usize,
-        mut del_idx: usize,
-        mut surviving: RowSet,
-    ) -> Option<RandomProbePhase> {
-        let chunk = &mut self.files[fi].chunks[ci];
-        let chunk_rows = chunk
-            .local_range
-            .end
-            .saturating_sub(chunk.local_range.start);
-        while del_idx < chunk.deletes.len() && !surviving.is_empty() {
-            let (d, delta) = &chunk.deletes[del_idx];
-            let delta = *delta;
-            let window_in_src = RowSet::from_range(delta..delta.saturating_add(chunk_rows));
-            match d.preloaded() {
-                PreloadedDeletes::Excluded(deleted_in_src) => {
-                    let local_del =
-                        shift_row_set_left(&deleted_in_src.intersect(&window_in_src), delta);
-                    surviving = surviving.difference(&local_del);
-                    del_idx += 1;
-                    continue;
-                }
-                PreloadedDeletes::Included(keep_in_src) => {
-                    let local_keep =
-                        shift_row_set_left(&keep_in_src.intersect(&window_in_src), delta);
-                    surviving = surviving.intersect(&local_keep);
-                    del_idx += 1;
-                    continue;
-                }
-                PreloadedDeletes::Lazy => {}
+        let len = chunk.local_range.end - chunk.local_range.start;
+        let all = RowSet::from_range(0..len);
+        let mut rows = self.surviving.take().unwrap_or_else(|| all.clone());
+        while let Some((source, delta)) = chunk.deletes.get(self.delete) {
+            if rows.is_empty() {
+                break;
             }
-            let next_del = Arc::clone(d);
-            let surv_in_src = shift_row_set_right(&surviving, delta);
-            let task = NodeTask::new_in_scope(
-                next_del,
-                surviving_arg_from(surv_in_src),
-                Arc::new(self.io_scope.child()),
-                |del_src, surv, node_io| del_src.fetch_deleted(surv, node_io),
-            );
-            return Some(RandomProbePhase::ResolvingDeletes {
-                pending_wave: pending_wave(),
-                file_idx: fi,
-                chunk_idx: ci,
-                del_idx,
-                surviving,
-                task,
-            });
+            match source.preloaded() {
+                PreloadedDeletes::Excluded(deleted) => {
+                    rows = rows.difference(&Self::local_rows(deleted, *delta, len));
+                }
+                PreloadedDeletes::Included(keep) => {
+                    rows = rows.intersect(&Self::local_rows(keep, *delta, len));
+                }
+                PreloadedDeletes::Lazy => {
+                    let in_source = shift_row_set_right(&rows, *delta);
+                    self.surviving = Some(rows);
+                    return Some(Request::Deletes(Arc::clone(source), in_source));
+                }
+            }
+            self.delete += 1;
         }
-        let full_local = RowSet::from_range(0..chunk_rows);
-        chunk.resolved_deleted = Some(full_local.difference(&surviving));
+        chunk.resolved_deleted = Some(all.difference(&rows));
         None
     }
 }
 
-#[inline]
-const fn chunk_idx_identity(ci: usize) -> usize {
-    ci
+impl ChunkDesc {
+    fn discover_column_zones(&mut self, columns: &[FieldId]) {
+        let Some(fields) = unwrap_top_struct(&self.plan) else {
+            return;
+        };
+        let indices: Vec<_> = columns.iter().map(|c| c.0).collect();
+        let masks = FieldMaskOps::from_field_indices(fields.dtype(), &indices);
+        let Ok(fetched) = fields.field_plans(&masks) else {
+            return;
+        };
+        let mut cols = FxHashMap::default();
+        let mut common = None;
+        for (index, plan) in fetched {
+            if let Some((data, evidence)) = plan.zone_partition() {
+                let bounds = evidence.zone_bounds();
+                if bounds.covers_plan(&self.plan)
+                    && bounds.covers_plan(data)
+                    && common.as_ref().is_none_or(|b| b == &bounds)
+                {
+                    common.get_or_insert(bounds);
+                    cols.insert(FieldId(index), (data.dtype().clone(), Arc::clone(evidence)));
+                }
+            }
+        }
+        if let Some(bounds) = common {
+            self.zones
+                .push((Arc::new(PerColumnStructZoneSource { bounds, cols }), 0));
+        }
+    }
 }

@@ -18,8 +18,8 @@ use vortex_layout::layouts::file_stats::AggregateStats;
 use scandal::compile::ZoneStats;
 use scandal::compile::evidence::ZoneFacts;
 use scandal::plan::{
-    AggRequest, Field, FieldMaskOps, IntegerSum, IoCx, MetadataRequest, ZoneBounds, ZoneSelection,
-    ZoneSource,
+    AggRequest, Field, FieldMaskOps, IntegerSum, IoCx, MetadataRequest, ResidentAggregates,
+    ZoneBounds, ZoneSelection, ZoneSource,
 };
 
 use crate::stats::extract::zone_stats_from_aggregate_stats;
@@ -267,26 +267,50 @@ impl ZoneSource for VortexFileZoneSource {
         input: &'a BoundExpression,
         agg: &'a AggregateFnRef,
         stat_dtype: &'a DType,
-        _io: &'a mut IoCx<'_>,
+        io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Option<ArrayRef>>> {
-        let res = self.bind_zone_stat_sync(input, agg, stat_dtype);
-        Box::pin(async move { res })
+        let source = self.clone();
+        let input = input.clone();
+        let agg = agg.clone();
+        let dtype = stat_dtype.clone();
+        Box::pin(io.compute(move |_| source.bind_zone_stat_sync(&input, &agg, &dtype)))
+    }
+
+    fn resident_aggregates(
+        self: Arc<Self>,
+        requests: &[AggRequest],
+        live: &ZoneSelection,
+    ) -> Option<ResidentAggregates> {
+        let requests = requests.to_vec();
+        let live = live.clone();
+        Some(Box::new(move |_| {
+            Ok(requests
+                .iter()
+                .map(|req| self.partials(req, &live))
+                .collect())
+        }))
     }
 
     fn eval_aggregate<'a>(
         &'a self,
         req: &'a AggRequest,
-        live_zones: &'a ZoneSelection,
-        _io: &'a mut IoCx<'_>,
+        live: &'a ZoneSelection,
+        io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
-        Box::pin(async move {
-            if live_zones.zone_count() != self.zone_bounds().len() {
-                return Ok(vec![None; live_zones.selected_count()]);
-            }
-            Ok(live_zones
-                .ordinals()
-                .map(|_| self.satisfy_from_file_stats(req))
-                .collect())
-        })
+        let source = self.clone();
+        let req = req.clone();
+        let live = live.clone();
+        Box::pin(io.compute(move |_| Ok(source.partials(&req, &live))))
+    }
+}
+
+impl VortexFileZoneSource {
+    fn partials(&self, req: &AggRequest, live: &ZoneSelection) -> Vec<Option<Scalar>> {
+        if live.zone_count() != self.zone_bounds().len() {
+            return vec![None; live.selected_count()];
+        }
+        live.ordinals()
+            .map(|_| self.satisfy_from_file_stats(req))
+            .collect()
     }
 }

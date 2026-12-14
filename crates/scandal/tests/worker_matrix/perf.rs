@@ -18,7 +18,7 @@ use scandal::compile::EvidenceEvaluator;
 use scandal::format::SubtreeDemand;
 use scandal::morsel::{CanonicalSlots, ColumnCache};
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{Scan, ScanOrder, ScanWorker, WorkerStep};
+use scandal::operator::scan::{Scan, ScanOrder, ScanWorker, ScanWorkerProgress};
 use scandal::plan::{
     ArrayExprExt, BoundExpression, DecodeCx, LeafNode, PartitionRowIndex, PartitionSource, Plan,
     ReadBuffers, RowIdLeaf, RowSet, gt_eq, lit, root,
@@ -163,18 +163,20 @@ impl Output {
             ..Self::default()
         };
         loop {
-            let batch = match worker.poll()? {
-                WorkerStep::Batch(batch) => Some(batch),
-                WorkerStep::Compute(work) => {
+            let batch = match worker.step()? {
+                ScanWorkerProgress::Yield => continue,
+                ScanWorkerProgress::Batch(batch) => Some(batch),
+                ScanWorkerProgress::Compute(work) => {
                     out.computes += 1;
-                    worker.complete(work.execute_with(&mut ctx)?)?
+                    worker.complete(work.execute_with(&mut ctx)?)?;
+                    continue;
                 }
-                WorkerStep::Blocked(waiter) => {
+                ScanWorkerProgress::Blocked(waiter) => {
                     out.blocked += 1;
                     waiter.wait().await;
                     None
                 }
-                WorkerStep::Done => return Ok(out),
+                ScanWorkerProgress::Done => return Ok(out),
             };
             if let Some(batch) = batch {
                 out.push(batch, &mut ctx, start)?;

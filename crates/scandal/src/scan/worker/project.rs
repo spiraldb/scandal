@@ -37,38 +37,48 @@ impl ScanWorker {
             }
             return self.start_unnest_offsets_phase(execution, target, buffers);
         }
-        let FieldDemand {
-            columns: mut needed_cols,
-            projection,
-        } = FieldDemand::choose(
+        let demand = FieldDemand::choose(
             self.planner.request.program(),
             execution.morsel.plan.dtype(),
             self.planner.residuals(&execution.satisfaction_by_slot),
         );
-        if projection == Projection::MetadataAggregates
-            || !execution
-                .morsel
-                .subtree_context
-                .residual_aggregate_rows
-                .uses_common_selection()
+        if !execution
+            .morsel
+            .subtree_context
+            .residual_aggregate_rows
+            .uses_common_selection()
+            || (matches!(
+                demand.projection,
+                Projection::MetadataAggregates | Projection::MetadataGroups
+            ) && matches!(execution.morsel.plan.as_ref(), Plan::Struct { .. }))
         {
-            let residual = projection == Projection::Decode;
-            if self.plan_aggregate_inputs(&mut execution, residual)? {
-                return Ok(());
+            return self.start_field_aggregates(execution, buffers.clone(), demand);
+        }
+        self.project_remaining(execution, buffers, demand)
+    }
+
+    pub(super) fn project_remaining(
+        &mut self,
+        mut execution: MorselExecution,
+        buffers: &ReadBuffers,
+        demand: FieldDemand,
+    ) -> VortexResult<()> {
+        let FieldDemand {
+            columns: mut needed_cols,
+            projection,
+        } = demand;
+        if let Some(inputs) = &mut execution.aggregate_inputs {
+            if projection == Projection::Decode {
+                // Read and decode the same shared batch across I/O resumes.
+                inputs.columns = self.planner.request.program().masks.with_filters(
+                    &inputs.columns,
+                    execution.morsel.plan.dtype(),
+                    self.planner
+                        .residuals(&execution.satisfaction_by_slot)
+                        .remaining(),
+                );
             }
-            if let Some(inputs) = &mut execution.aggregate_inputs {
-                if residual {
-                    // Read and decode the same shared batch across I/O resumes.
-                    inputs.columns = self.planner.request.program().masks.with_filters(
-                        &inputs.columns,
-                        execution.morsel.plan.dtype(),
-                        self.planner
-                            .residuals(&execution.satisfaction_by_slot)
-                            .remaining(),
-                    );
-                }
-                needed_cols = inputs.columns.clone();
-            }
+            needed_cols = inputs.columns.clone();
         }
         if projection == Projection::RowsOnly
             || (projection == Projection::MetadataAggregates && needed_cols.is_empty())
@@ -79,9 +89,6 @@ impl ScanWorker {
         match projection {
             Projection::Decode | Projection::RowsOnly | Projection::MetadataAggregates => {}
             Projection::MetadataGroups => {
-                if self.try_group_from_field_zones(&mut execution)? {
-                    return Ok(());
-                }
                 if let Some((values_plan, key_dtype)) = FieldDemand::distinct_values(
                     self.planner.request.program(),
                     &execution.morsel.plan,

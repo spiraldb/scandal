@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 //! Real Vortex file E2E verification of Section 1A: Adaptive 1-RTT vs. 2-RTT Late-Materialization
-//! Cost Gate over `scandal-vortex` (`VortexPlanBuilder` + `IoScheduler` + simulated 50 ms S3).
+//! Cost Gate over `scandal-vortex` (`VortexPlanBuilder` + `IoScheduler` + simulated 30 ms and 50 ms object storage).
 
 use std::sync::Arc;
 
@@ -119,6 +119,10 @@ fn run_vortex_s3_scan(
 
     for _ in 0..8_192_u32 {
         match worker.step()? {
+            ScanWorkerProgress::Compute(work) => {
+                worker.complete(work.execute()?)?;
+                continue;
+            }
             ScanWorkerProgress::Batch(arr) => {
                 let st = arr.execute::<StructArray>(&mut exec_ctx)?;
                 let col_price = st
@@ -167,7 +171,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn vortex_file_s3_50ms_q6_adaptive_1rtt_vs_2rtt_and_nvme_parity() -> VortexResult<()> {
+    fn vortex_file_q6_adaptive_1rtt_vs_2rtt_and_nvme_parity() -> VortexResult<()> {
+        for rtt_ns in [30_000_000, 50_000_000] {
+            check_q6(ObjectLatencyProfile::new(
+                rtt_ns,
+                ObjectLatencyProfile::DEFAULT_OBJECT_STORE_BW_BPS,
+            ))?;
+        }
+        Ok(())
+    }
+
+    fn check_q6(s3_profile: ObjectLatencyProfile) -> VortexResult<()> {
         vx_block_on(|handle| async {
             let session = make_vortex_session().with_handle(handle);
             let num_rows: usize = 32_768;
@@ -263,13 +277,15 @@ mod tests {
             .bind(vxf.footer().layout().dtype())?;
             let proj = ColMask::from_indices(vec![FieldId(5)]);
 
-            // 1. Simulated 50 ms S3 under `AlwaysLate` (2+ RTT waves).
-            let s3_profile = ObjectLatencyProfile::object_store();
+            // 1. Simulated object storage under `AlwaysLate` (2+ RTT waves).
             let sched_late = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
-            let obj_late = sched_late.register(ObjectSpec::object_storage(
-                "s3://vortex-bench/lineitem-late.vortex",
-                Some(file_len),
-            ));
+            let obj_late = sched_late.register(
+                ObjectSpec::object_storage(
+                    "s3://vortex-bench/lineitem-late.vortex",
+                    Some(file_len),
+                )
+                .with_latency_profile(s3_profile),
+            );
             let plan_late = VortexPlanBuilder::new(session.clone(), obj_late).build(
                 vxf.footer().layout(),
                 vxf.segment_source(),
@@ -291,12 +307,15 @@ mod tests {
                 s3_profile,
             )?;
 
-            // 2. Simulated 50 ms S3 under default `Adaptive` cost gate -> collapses to 1 RTT wave!
+            // 2. Simulated object storage under default `Adaptive` cost gate -> collapses to 1 RTT wave!
             let sched_adap = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
-            let obj_adap = sched_adap.register(ObjectSpec::object_storage(
-                "s3://vortex-bench/lineitem-adap.vortex",
-                Some(file_len),
-            ));
+            let obj_adap = sched_adap.register(
+                ObjectSpec::object_storage(
+                    "s3://vortex-bench/lineitem-adap.vortex",
+                    Some(file_len),
+                )
+                .with_latency_profile(s3_profile),
+            );
             let plan_adap = VortexPlanBuilder::new(session.clone(), obj_adap).build(
                 vxf.footer().layout(),
                 vxf.segment_source(),
@@ -347,7 +366,7 @@ mod tests {
 
             assert!(
                 telem_adap.morsels_offered_fused_reads > 0,
-                "S3 50 ms Vortex Q6 scan must fuse morsels into 1-RTT"
+                "Vortex Q6 on object storage scan must fuse morsels into 1-RTT"
             );
             assert_eq!(telem_adap.morsels_with_deferred_reads, 0);
             assert_eq!(

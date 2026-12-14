@@ -950,6 +950,10 @@ fn run_sorted_probe_worker_blocking(
 
     loop {
         match sorted_probe.step()? {
+            SortedProbeProgress::Compute(work) => {
+                sorted_probe.complete(work.execute()?)?;
+                continue;
+            }
             SortedProbeProgress::Batch(arr) => {
                 let arrow = match vortex_arrow_field {
                     Some(f) => arr.execute_arrow(Some(f), &mut exec_ctx)?,
@@ -1767,6 +1771,10 @@ async fn bench_scandal_merge(
         let mut batch_rows = 0usize;
         loop {
             match merge.step()? {
+                MergeProgress::Compute(work) => {
+                    merge.complete(work.execute()?)?;
+                    continue;
+                }
                 MergeProgress::PassthroughZone {
                     source_row_range, ..
                 } => {
@@ -2417,6 +2425,10 @@ async fn run_multi_obj_cloud_scan(
                 let mut rows = 0usize;
                 loop {
                     match w.step()? {
+                        ScanWorkerProgress::Compute(work) => {
+                            w.complete(work.execute()?)?;
+                            continue;
+                        }
                         ScanWorkerProgress::Batch(arr) => {
                             let arrow = arr.execute_arrow(Some(field_w.as_ref()), &mut exec_ctx)?;
                             let rb = RecordBatch::from(arrow.as_struct().clone());
@@ -2544,6 +2556,10 @@ async fn run_scan_workers(
                 let mut inline_reads = Vec::with_capacity(4);
                 loop {
                     match w.step()? {
+                        ScanWorkerProgress::Compute(work) => {
+                            w.complete(work.execute()?)?;
+                            continue;
+                        }
                         ScanWorkerProgress::Batch(arr) => {
                             let arrow = match field_w.as_deref() {
                                 Some(f) => arr.execute_arrow(Some(f), &mut exec_ctx)?,

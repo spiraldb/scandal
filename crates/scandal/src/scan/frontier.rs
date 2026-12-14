@@ -30,6 +30,7 @@ use smallvec::SmallVec;
 use vortex_error::VortexResult;
 use vortex_mask::Mask;
 
+use super::compute::OutputBatch;
 use super::driver::{SubtreeRank, SubtreeRanking};
 use super::planner::traversal::SubtreeStep;
 use crate::plan::{ConjunctSatisfaction, Plan, RowSet, SeekGranularity, ZoneBounds, ZoneSource};
@@ -281,7 +282,7 @@ struct FrontierState {
     active_discoveries: usize,
     closed: bool,
     returned: Vec<super::worker::WorkerHandoff>,
-    output: VecDeque<vortex_array::ArrayRef>,
+    output: VecDeque<OutputBatch>,
     cancelled: bool,
 }
 
@@ -619,7 +620,7 @@ impl Frontier {
             .map(|r| (Arc::clone(r), r.owned.swap(true, Ordering::AcqRel)))
     }
 
-    pub(super) fn return_output(&self, batches: &mut VecDeque<vortex_array::ArrayRef>) {
+    pub(super) fn return_output(&self, batches: &mut VecDeque<OutputBatch>) {
         let mut state = self.state.lock();
         if !state.cancelled {
             state.output.append(batches);
@@ -629,7 +630,7 @@ impl Frontier {
         }
     }
 
-    pub(super) fn take_output(&self) -> Option<vortex_array::ArrayRef> {
+    pub(super) fn take_output(&self) -> Option<OutputBatch> {
         if !self.has_output.load(Ordering::Acquire) {
             return None;
         }

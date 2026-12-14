@@ -448,6 +448,10 @@ async fn verify_and_bench_row_ordered_limit_100() -> BenchResult {
     let mut phys_reads = Vec::new();
     for _ in 0..64 {
         match worker.step()? {
+            ScanWorkerProgress::Compute(work) => {
+                worker.complete(work.execute()?)?;
+                continue;
+            }
             ScanWorkerProgress::Batch(arr) => {
                 emitted_rows += u64::try_from(arr.len()).unwrap_or(0);
             }
@@ -1249,6 +1253,10 @@ async fn drive_scan_to_arrow(
                 let mut arrow_rows = 0usize;
                 loop {
                     match w.step()? {
+                        ScanWorkerProgress::Compute(work) => {
+                            w.complete(work.execute()?)?;
+                            continue;
+                        }
                         ScanWorkerProgress::Batch(arr) => {
                             let arrow = match &field_w {
                                 Some(f) => arr.execute_arrow(Some(f.as_ref()), &mut exec_ctx)?,

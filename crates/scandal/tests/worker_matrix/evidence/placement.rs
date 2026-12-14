@@ -8,7 +8,7 @@ use scandal::compile::ScanProgram;
 use scandal::io::{ByteRead, IoLimits, IoScheduler, ObjectSpec, PhysicalReadResult, ReadTarget};
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{
-    EvidenceAction, EvidenceEvent, EvidenceSkip, Scan, ScanOrder, WorkerStep,
+    EvidenceAction, EvidenceEvent, EvidenceSkip, Scan, ScanOrder, ScanWorkerProgress,
 };
 use scandal::plan::{FieldId, FieldMask, FieldMaskOps, FieldSource, Plan, and, col, gt, lit};
 use vortex_array::ExecutionCtx;
@@ -94,9 +94,12 @@ async fn trial(at_root: bool, value: u8) -> VortexResult<()> {
         );
         reads[0].id
     };
-    assert!(matches!(worker.poll()?, WorkerStep::Blocked(_)));
+    assert!(matches!(
+        super::step_inline(&mut worker)?,
+        ScanWorkerProgress::Blocked(_)
+    ));
     let probe = dispatch(index);
-    let WorkerStep::Blocked(waiter) = worker.poll()? else {
+    let ScanWorkerProgress::Blocked(waiter) = super::step_inline(&mut worker)? else {
         panic!("both reads pending");
     };
     let payload = dispatch(page);
@@ -108,14 +111,18 @@ async fn trial(at_root: bool, value: u8) -> VortexResult<()> {
     let mut ctx = ExecutionCtx::new(scan.session().clone());
     let mut keys = Vec::new();
     for _ in 0..32 {
-        let batch = match worker.poll()? {
-            WorkerStep::Batch(batch) => Some(batch),
-            WorkerStep::Compute(work) => worker.complete(work.execute()?)?,
-            WorkerStep::Blocked(waiter) => {
+        let batch = match worker.step()? {
+            ScanWorkerProgress::Yield => continue,
+            ScanWorkerProgress::Batch(batch) => Some(batch),
+            ScanWorkerProgress::Compute(work) => {
+                worker.complete(work.execute()?)?;
+                continue;
+            }
+            ScanWorkerProgress::Blocked(waiter) => {
                 assert!(waiter.has_advanced(), "waiting on probe, at_root={at_root}");
                 continue;
             }
-            WorkerStep::Done => {
+            ScanWorkerProgress::Done => {
                 let expected: &[u64] = if value == 0 { &[] } else { &[2] };
                 assert_eq!(keys, expected);
                 assert_eq!(decodes.load(Ordering::Relaxed), 1);
@@ -192,7 +199,10 @@ fn independent_field_probes_cannot_both_claim_the_same_speculative_slot() -> Vor
     })
     .start();
     let mut worker = scan.worker();
-    assert!(matches!(worker.poll()?, WorkerStep::Blocked(_)));
+    assert!(matches!(
+        super::step_inline(&mut worker)?,
+        ScanWorkerProgress::Blocked(_)
+    ));
     let mut reads = Vec::new();
     assert!(io.take_reads(4, &mut reads) > 0);
     for read in reads {

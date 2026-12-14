@@ -350,7 +350,7 @@ fn empty_seams_share_no_opening_rights_with_the_pioneer() -> VortexResult<()> {
             .with_options(ScanOptions::new().with_max_expansion_permits_per_scan(1))
             .start();
         let mut worker = scan.worker();
-        assert!(matches!(worker.step()?, ScanWorkerProgress::Yield));
+        assert!(matches!(worker.step_inline()?, ScanWorkerProgress::Yield));
         assert_eq!(source.materialized.load(Ordering::Relaxed), 0);
         assert_eq!(scan.resource_snapshot().active_expansion_permits, 0);
         drop(worker);

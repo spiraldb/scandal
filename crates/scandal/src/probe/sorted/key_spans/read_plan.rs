@@ -1,6 +1,7 @@
 //! Batched acquisition of sorted key bounds across runs and physical groups.
 
 use std::fmt;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use vortex_array::buffer::BufferHandle;
@@ -118,19 +119,31 @@ impl<K> PendingKeySpanReads<K> {
         Ok(Some(Self { batch, runs }))
     }
 
+    /// Detach the ready slots and their decoders from the I/O continuation.
+    pub(crate) fn poll(&mut self) -> VortexResult<ControlFlow<Waiter, KeySpanInputs<K>>> {
+        match self.batch.poll() {
+            ReadBatchStep::Blocked(waiter) => Ok(ControlFlow::Break(waiter)),
+            ReadBatchStep::Ready(result) => Ok(ControlFlow::Continue(KeySpanInputs {
+                handles: result.map_err(|e| vortex_err!("{e}"))?,
+                runs: std::mem::take(&mut self.runs),
+            })),
+        }
+    }
+}
+
+pub(crate) struct KeySpanInputs<K> {
+    handles: Vec<BufferHandle>,
+    runs: Vec<(usize, Vec<Decoder<K>>)>,
+}
+
+impl<K> KeySpanInputs<K> {
     /// ReadBatch returns handles in slot order, including duplicate targets.
     /// Consume every slot even when a group is unknown. The probe accepts
     /// sparse coverage and merge validates a complete partition before use.
-    pub(crate) fn poll(
-        &mut self,
-        order: SortOrder,
-        mut install: impl FnMut(usize, ZoneKeySpans<K>) -> VortexResult<()>,
-    ) -> VortexResult<Option<Waiter>> {
-        let mut handles = match self.batch.poll() {
-            ReadBatchStep::Blocked(waiter) => return Ok(Some(waiter)),
-            ReadBatchStep::Ready(result) => result.map_err(|e| vortex_err!("{e}"))?.into_iter(),
-        };
-        for (index, groups) in self.runs.drain(..) {
+    pub(crate) fn decode(self, order: SortOrder) -> VortexResult<Vec<(usize, ZoneKeySpans<K>)>> {
+        let mut handles = self.handles.into_iter();
+        let mut decoded = Vec::with_capacity(self.runs.len());
+        for (index, groups) in self.runs {
             let mut spans = Vec::new();
             for decode in groups {
                 let handle = handles
@@ -145,10 +158,10 @@ impl<K> PendingKeySpanReads<K> {
                 }
             }
             if !spans.is_empty() {
-                install(index, spans)?;
+                decoded.push((index, spans));
             }
         }
-        Ok(None)
+        Ok(decoded)
     }
 }
 
@@ -254,14 +267,9 @@ mod tests {
                 (2, vec![group(0), group(1)]),
             ],
         };
-        let mut installed = Vec::new();
-        let mut install = |run, spans| {
-            installed.push((run, spans));
-            Ok(())
-        };
         let order = SortOrder::ascending_sql();
         for (slot, key) in [(4, 52), (2, 33), (0, 11), (3, 41), (1, 0)] {
-            assert!(wave.poll(order, &mut install)?.is_some());
+            assert!(wave.poll()?.is_break());
             let read = reads
                 .iter()
                 .find(|r| r.read == ByteRead::range(slot, 1))
@@ -274,7 +282,8 @@ mod tests {
                 )),
             );
         }
-        assert!(wave.poll(order, install)?.is_none());
+        let inputs = wave.poll()?.continue_value().expect("all key groups ready");
+        let installed = inputs.decode(order)?;
         assert_eq!(installed.len(), 2);
         assert_eq!(installed[0].0, 0);
         assert_eq!(installed[1].0, 2);

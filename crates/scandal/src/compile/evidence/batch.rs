@@ -68,11 +68,33 @@ impl<'a> ProofBatch<'a> {
         ctx: &mut ExecutionCtx,
     ) -> Option<VortexResult<Mask>> {
         let mut task = Context::from_waker(Waker::noop());
-        let mut future = std::pin::pin!(self.eval(proof, io, ctx));
+        // A one-shot proof must never enqueue a job whose receiver is
+        // about to be dropped. Cold answers remain in the evidence queue.
+        let mut immediate = io.immediate();
+        let mut future = std::pin::pin!(self.eval(proof, &mut immediate, ctx));
         match future.as_mut().poll(&mut task) {
             Poll::Ready(result) => Some(result),
             Poll::Pending => None,
         }
+    }
+
+    /// The resident phase has its own serial task. Await its CPU jobs, but
+    /// decline a callback that actually suspended for external input. Only
+    /// the ordinary acquisition queue can commit to waiting for that input.
+    pub(crate) async fn eval_resident(
+        &mut self,
+        proof: &CompiledProof,
+        io: &mut IoCx<'_>,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<Mask>> {
+        let queue = io.compute_queue();
+        let mut proof = std::pin::pin!(self.eval(proof, io, ctx));
+        std::future::poll_fn(|cx| match proof.as_mut().poll(cx) {
+            Poll::Ready(result) => Poll::Ready(result.map(Some)),
+            Poll::Pending if queue.as_ref().is_some_and(|q| q.awaiting_reply()) => Poll::Pending,
+            Poll::Pending => Poll::Ready(Ok(None)),
+        })
+        .await
     }
 
     pub(crate) async fn eval(
@@ -177,7 +199,20 @@ impl<'a> ProofBatch<'a> {
         {
             return Ok(Mask::new_false(nzones));
         }
-        proof.apply(fields, self.bounds, &mut self.row_counts, ctx)
+        if !io.schedules_compute() {
+            return proof.apply(fields, self.bounds, &mut self.row_counts, ctx);
+        }
+        let proof = proof.clone();
+        let bounds = self.bounds.clone();
+        let mut counts = self.row_counts.take();
+        let (mask, counts) = io
+            .compute(move |ctx| {
+                let mask = proof.apply(fields, &bounds, &mut counts, ctx)?;
+                Ok((mask, counts))
+            })
+            .await?;
+        self.row_counts = counts;
+        Ok(mask)
     }
 
     /// Formats may expose counts instead of Boolean summaries. A count
@@ -226,7 +261,30 @@ impl<'a> ProofBatch<'a> {
             }
             array
         };
-        if agg.is::<AllNonNull>() || agg.is::<AllNonNan>() {
+        let zero_count = agg.is::<AllNonNull>() || agg.is::<AllNonNan>();
+        if !io.schedules_compute() {
+            return Self::summary(counts, zero_count, self.bounds, &mut self.row_counts, ctx);
+        }
+        let bounds = self.bounds.clone();
+        let mut rows = self.row_counts.take();
+        let (summary, rows) = io
+            .compute(move |ctx| {
+                let summary = Self::summary(counts, zero_count, &bounds, &mut rows, ctx)?;
+                Ok((summary, rows))
+            })
+            .await?;
+        self.row_counts = rows;
+        Ok(summary)
+    }
+
+    fn summary(
+        counts: ArrayRef,
+        zero_count: bool,
+        bounds: &ZoneBounds,
+        row_counts: &mut Option<ArrayRef>,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<ArrayRef>> {
+        if zero_count {
             let zero = eq(
                 BoundExpression::new_root(counts.dtype().clone()),
                 lit(0_u64),
@@ -236,9 +294,8 @@ impl<'a> ProofBatch<'a> {
                 .execute::<BoolArray>(ctx)
                 .map(|array| Some(array.into_array()));
         }
-        let rows = self
-            .row_counts
-            .get_or_insert_with(|| EvidenceEvaluator::build_row_counts(self.bounds));
+        let nzones = bounds.len();
+        let rows = row_counts.get_or_insert_with(|| EvidenceEvaluator::build_row_counts(bounds));
         let non_empty = rows.compare(
             ConstantArray::new(0_u64, nzones).into_array(),
             CompareOperator::Gt,

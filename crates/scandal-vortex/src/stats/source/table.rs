@@ -10,12 +10,32 @@ use vortex_error::{VortexResult, vortex_err};
 use vortex_layout::layouts::flat::Flat;
 
 use scandal::compile::ZoneStats;
-use scandal::io::{ByteRead, ReadTarget};
+use scandal::io::{ByteRead, FormatBatch, ReadTarget};
 use scandal::plan::{EvidenceCost, IoCx};
 
 use super::VortexZoneSource;
 use crate::stats::extract::{build_prebuilt_from_struct, extract_zone_stats_from_struct};
 use crate::stats::{await_zone_read_batch, decode_flat_stats_handle, stage_zone_read_batch};
+
+pub(super) enum TableInput {
+    Absent,
+    Decoded(StructArray),
+    Encoded(BufferHandle),
+}
+
+pub(super) enum StagedTable<'s> {
+    Resident(TableInput),
+    Read(FormatBatch<'s>),
+}
+
+impl StagedTable<'_> {
+    pub(super) async fn resolve(self) -> VortexResult<TableInput> {
+        match self {
+            Self::Resident(input) => Ok(input),
+            Self::Read(batch) => Ok(TableInput::Encoded(await_zone_read_batch(batch).await?)),
+        }
+    }
+}
 
 impl VortexZoneSource {
     fn target(&self) -> Option<ReadTarget> {
@@ -86,31 +106,38 @@ impl VortexZoneSource {
         Ok(self.decoded())
     }
 
-    pub(super) fn resident_table(&self) -> VortexResult<Option<StructArray>> {
+    pub(super) fn resident_table(&self) -> Option<TableInput> {
         if let Some(table) = self.decoded() {
-            return Ok(Some(table));
+            return Some(TableInput::Decoded(table));
         }
-        let Some(handle) = self
-            .shared_state
+        self.shared_state
             .get_preloaded_for_object(self.object_id, self.segment_id)
-        else {
-            return Ok(None);
-        };
-        self.decode(handle)
+            .map(TableInput::Encoded)
     }
 
-    pub(super) async fn stats_table(&self, io: &mut IoCx<'_>) -> VortexResult<Option<StructArray>> {
-        if let Some(table) = self.resident_table()? {
-            return Ok(Some(table));
+    pub(super) fn prepare_table<'s>(
+        &self,
+        input: Option<TableInput>,
+        io: &mut IoCx<'s>,
+    ) -> StagedTable<'s> {
+        if let Some(input) = input {
+            return StagedTable::Resident(input);
         }
         let Some(target) = self.target() else {
-            return Ok(None);
+            return StagedTable::Resident(TableInput::Absent);
         };
-        let handle = await_zone_read_batch(stage_zone_read_batch(io, target, true)).await?;
-        // A sibling window may have completed the same acquisition.
-        match self.decoded() {
-            Some(table) => Ok(Some(table)),
-            None => self.decode(handle),
+        StagedTable::Read(stage_zone_read_batch(io, target, true))
+    }
+
+    pub(super) fn decode_table(&self, input: TableInput) -> VortexResult<Option<StructArray>> {
+        match input {
+            TableInput::Absent => Ok(None),
+            TableInput::Decoded(table) => Ok(Some(table)),
+            // A sibling window may have completed the same acquisition.
+            TableInput::Encoded(handle) => match self.decoded() {
+                Some(table) => Ok(Some(table)),
+                None => self.decode(handle),
+            },
         }
     }
 
@@ -136,9 +163,17 @@ impl VortexZoneSource {
 
     /// Explicitly warm a ranking key. Later scoring is a non-blocking probe.
     pub(crate) async fn prepare_stats(&self, io: &mut IoCx<'_>) -> VortexResult<()> {
-        if self.stats_table(io).await?.is_some() {
-            self.zone_stats()?;
-        }
-        Ok(())
+        let input = self
+            .prepare_table(self.resident_table(), io)
+            .resolve()
+            .await?;
+        let source = self.clone();
+        io.compute(move |_| {
+            if source.decode_table(input)?.is_some() {
+                source.zone_stats()?;
+            }
+            Ok(())
+        })
+        .await
     }
 }

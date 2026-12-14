@@ -47,12 +47,16 @@ fn evaluate_table(
     root: &AggRequest,
     request: &AggRequest,
 ) -> VortexResult<Vec<Option<Scalar>>> {
-    let source = with_table(table, root, 4..16);
+    let source = Arc::new(with_table(table, root, 4..16));
     let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
     let scope = scheduler.scope();
     let mut session = scope.session();
     let mut io = IoCx::new(&scope, &mut session);
     let selected: ZoneSelection = [true, false, true].into_iter().collect();
+    let resident = source
+        .clone()
+        .resident_aggregates(&[AggRequest::row_count(), request.clone()], &selected)
+        .expect("resident table");
     let result = source
         .eval_aggregate(request, &selected, &mut io)
         .now_or_never()
@@ -66,6 +70,10 @@ fn evaluate_table(
             .1
             .is_empty()
     );
+    drop(source);
+    let columns = resident(&mut EvidenceEvaluator::pruning_execution_ctx())?;
+    let count = AggRequest::row_count().try_satisfy_from_zone_stats(None, 4, None);
+    assert_eq!(columns, [vec![count.clone(), count], result.clone()]);
     Ok(result)
 }
 

@@ -312,6 +312,10 @@ fn constant_zone_group_by_folds_with_zero_leaf_io() -> VortexResult<()> {
     let mut batches = Vec::new();
     loop {
         match worker.step()? {
+            ScanWorkerProgress::Compute(work) => {
+                worker.complete(work.execute()?)?;
+                continue;
+            }
             ScanWorkerProgress::Batch(b) => batches.push(b),
             ScanWorkerProgress::Yield => {}
             ScanWorkerProgress::Blocked(_) => {
@@ -387,6 +391,10 @@ fn dict_all_values_referenced_distinct_skips_codes_io() -> VortexResult<()> {
     let mut batches = Vec::new();
     loop {
         match worker.step()? {
+            ScanWorkerProgress::Compute(work) => {
+                worker.complete(work.execute()?)?;
+                continue;
+            }
             ScanWorkerProgress::Batch(b) => batches.push(b),
             ScanWorkerProgress::Yield => {}
             ScanWorkerProgress::Blocked(_) => {
@@ -586,6 +594,10 @@ fn nullable_struct_declines_unmasked_child_zone_stats() -> VortexResult<()> {
     let mut batches = Vec::new();
     loop {
         match worker.step()? {
+            ScanWorkerProgress::Compute(work) => {
+                worker.complete(work.execute()?)?;
+                continue;
+            }
             ScanWorkerProgress::Batch(b) => batches.push(b),
             ScanWorkerProgress::Yield => {}
             ScanWorkerProgress::Blocked(_) => panic!("unexpected I/O block"),

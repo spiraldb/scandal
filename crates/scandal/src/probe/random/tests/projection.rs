@@ -134,7 +134,7 @@ fn composite_keys_respect_parent_validity_and_schema_order() -> VortexResult<()>
             key(2, 20),
             key(20, 2),
         ]))?;
-        let RandomProbeProgress::Batch(batch) = probe.step()? else {
+        let RandomProbeProgress::Batch(batch) = probe.step_inline()? else {
             panic!("expected key batch")
         };
         assert_eq!(batch.request_indices, [1]);
@@ -170,20 +170,23 @@ fn packed_and_split_projections_agree_on_duplicate_rows_and_misses() -> VortexRe
             );
             probe.push_input(RandomProbeWave::from_global_row_ids([1, 99, 0, 1]))?;
             probe.push_input(RandomProbeWave::from_global_row_ids([99]))?;
-            let RandomProbeProgress::Batch(hit) = probe.step()? else {
+            let RandomProbeProgress::Batch(hit) = probe.step_inline()? else {
                 panic!("expected rows")
             };
             assert_eq!(hit.request_indices, [0, 2, 3]);
-            let RandomProbeProgress::Batch(miss) = probe.step()? else {
+            let RandomProbeProgress::Batch(miss) = probe.step_inline()? else {
                 panic!("expected empty batch")
             };
             assert!(miss.request_indices.is_empty());
             assert_eq!(miss.wave_len, 1);
             assert!(!miss.found.value(0));
-            assert!(matches!(probe.step()?, RandomProbeProgress::NeedInput));
+            assert!(matches!(
+                probe.step_inline()?,
+                RandomProbeProgress::NeedInput
+            ));
             probe.push_input(RandomProbeWave::from_global_row_ids([]))?;
             probe.finish_input();
-            let RandomProbeProgress::Batch(empty) = probe.step()? else {
+            let RandomProbeProgress::Batch(empty) = probe.step_inline()? else {
                 panic!("an empty wave must still produce a batch")
             };
             assert_eq!(empty.wave_len, 0);
@@ -191,7 +194,7 @@ fn packed_and_split_projections_agree_on_duplicate_rows_and_misses() -> VortexRe
             assert!(empty.request_indices.is_empty());
             assert_eq!(empty.batch.len(), 0);
             assert_eq!(empty.batch.dtype(), hit.batch.dtype());
-            assert!(matches!(probe.step()?, RandomProbeProgress::Done));
+            assert!(matches!(probe.step_inline()?, RandomProbeProgress::Done));
             assert_eq!(miss.batch.len(), 0);
             assert_eq!(miss.batch.dtype(), hit.batch.dtype());
             let root = hit.batch.execute::<StructArray>(&mut ctx)?;
@@ -246,10 +249,10 @@ fn packed_fixed_list_projects_elements_on_hits_and_misses() -> VortexResult<()> 
     );
     probe.push_input(RandomProbeWave::from_global_row_ids([1, 99, 0, 1]))?;
     probe.push_input(RandomProbeWave::from_global_row_ids([99]))?;
-    let RandomProbeProgress::Batch(hit) = probe.step()? else {
+    let RandomProbeProgress::Batch(hit) = probe.step_inline()? else {
         panic!("expected rows")
     };
-    let RandomProbeProgress::Batch(miss) = probe.step()? else {
+    let RandomProbeProgress::Batch(miss) = probe.step_inline()? else {
         panic!("expected empty batch")
     };
     assert_eq!(hit.request_indices, [0, 2, 3]);
@@ -294,7 +297,10 @@ fn empty_projection_still_fetches_packed_parent_validity() -> VortexResult<()> {
     );
     probe.push_input(RandomProbeWave::from_global_row_ids([1, 0]))?;
     probe.push_input(RandomProbeWave::from_global_row_ids([3]))?;
-    assert!(matches!(probe.step()?, RandomProbeProgress::Blocked(_)));
+    assert!(matches!(
+        probe.step_inline()?,
+        RandomProbeProgress::Blocked(_)
+    ));
     let mut reads = Vec::new();
     assert_eq!(io.take_reads(1, &mut reads), 1);
     io.complete(
@@ -304,10 +310,10 @@ fn empty_projection_still_fetches_packed_parent_validity() -> VortexResult<()> {
             None,
         )),
     );
-    let RandomProbeProgress::Batch(hit) = probe.step()? else {
+    let RandomProbeProgress::Batch(hit) = probe.step_inline()? else {
         panic!("expected rows")
     };
-    let RandomProbeProgress::Batch(miss) = probe.step()? else {
+    let RandomProbeProgress::Batch(miss) = probe.step_inline()? else {
         panic!("expected empty batch")
     };
     assert_eq!(hit.batch.dtype(), miss.batch.dtype());
@@ -333,7 +339,7 @@ fn physical_narrowing_cannot_change_nan_or_zero_equality() -> VortexResult<()> {
             0.0_f64,
             f64::from_bits(f64::NAN.to_bits() + 1),
         ]))?;
-        let RandomProbeProgress::Batch(hit) = probe.step()? else {
+        let RandomProbeProgress::Batch(hit) = probe.step_inline()? else {
             panic!("expected matches")
         };
         assert_eq!(hit.request_indices, expected);
@@ -352,7 +358,7 @@ fn scalar_key_does_not_match_a_composite_prefix() -> VortexResult<()> {
         probe.push_input(RandomProbeWave::from_composite_keys(vec![
             CompositeKey::new(vec![7_i64.into(), 99_i64.into()]),
         ]))?;
-        assert!(probe.step().is_err());
+        assert!(probe.step_inline().is_err());
     }
     Ok(())
 }
@@ -372,11 +378,14 @@ fn blocked_lookup_cannot_resume_with_a_different_schema() -> VortexResult<()> {
     let mut probe = RandomProbe::open(plan, ColMask::all(), io.clone())
         .with_key_schema(KeySchema::single(FieldId(0)));
     probe.push_input(RandomProbeWave::from_scalar_keys([7_i64]))?;
-    assert!(matches!(probe.step()?, RandomProbeProgress::Blocked(_)));
+    assert!(matches!(
+        probe.step_inline()?,
+        RandomProbeProgress::Blocked(_)
+    ));
     let mut probe = probe.with_key_schema(KeySchema::composite(Vec::new(), None));
     assert_eq!(io.take_reads(1, &mut Vec::new()), 0);
-    assert!(probe.step().is_err());
-    assert!(probe.step().is_err());
+    assert!(probe.step_inline().is_err());
+    assert!(probe.step_inline().is_err());
     Ok(())
 }
 
@@ -388,7 +397,7 @@ fn each_wave_checks_key_types_even_after_a_mixed_width_hit() -> VortexResult<()>
         Scalar::from(7_i32),
         Scalar::null(DType::Null),
     ]))?;
-    let RandomProbeProgress::Batch(hit) = probe.step()? else {
+    let RandomProbeProgress::Batch(hit) = probe.step_inline()? else {
         panic!("expected a mixed-width hit")
     };
     assert_eq!(hit.request_indices, [0]);
@@ -399,7 +408,12 @@ fn each_wave_checks_key_types_even_after_a_mixed_width_hit() -> VortexResult<()>
     );
     for key in [Scalar::from(7_u64), decimal] {
         probe.push_input(RandomProbeWave::from_scalar_keys([key]))?;
-        assert!(probe.step().is_err());
+        assert!(probe.step_inline().is_err());
     }
+    probe.push_input(RandomProbeWave::from_scalar_keys([7_i64]))?;
+    let RandomProbeProgress::Batch(retry) = probe.step_inline()? else {
+        panic!("invalid input must not poison the next wave")
+    };
+    assert_eq!(retry.request_indices, [0]);
     Ok(())
 }

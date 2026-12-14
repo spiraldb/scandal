@@ -2,6 +2,7 @@
 
 pub(crate) mod cluster;
 pub(crate) mod combine;
+mod compute;
 pub mod driver;
 pub mod key;
 mod overlap;
@@ -15,6 +16,7 @@ pub(crate) mod slice_merger;
 pub mod state;
 #[cfg(test)]
 mod streaming_tests;
+mod window;
 mod winners;
 
 pub use driver::Merge;

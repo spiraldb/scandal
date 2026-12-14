@@ -500,9 +500,10 @@ type CachedListElementsEntry = (LayoutRef, Option<Arc<SubtreeDemand>>, Weak<Plan
 /// Eliminates redundant FlatBuffer deserialization + `ZoneStats` extraction across morsels of a
 /// partitioned scan (e.g. `3,750` morsels $\times 3$ columns = `11,250` redundant decodes on
 /// `SF=10` `lineitem`) and across multi-file scans sharing a single [`VortexSharedState`].
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct DecodedZoneStatsCache {
-    entries: RwLock<FxHashMap<(ObjectId, u32), CachedZoneStatsEntry>>,
+    // A suspended file open can hand the cache to an owned decoder.
+    entries: Arc<RwLock<FxHashMap<(ObjectId, u32), CachedZoneStatsEntry>>>,
 }
 
 impl DecodedZoneStatsCache {

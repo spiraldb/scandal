@@ -414,6 +414,10 @@ fn run_direct_scandal_vs_duckdb(
         let mut total = 0_i64;
         loop {
             match w.step()? {
+                ScanWorkerProgress::Compute(work) => {
+                    w.complete(work.execute()?)?;
+                    continue;
+                }
                 ScanWorkerProgress::Batch(arr) => {
                     total +=
                         i64::try_from(arr.len()).map_err(|_| vortex_err!("batch len overflow"))?;
@@ -472,6 +476,10 @@ fn run_direct_scandal_vs_duckdb(
         let mut sum = 0_i64;
         loop {
             match w.step()? {
+                ScanWorkerProgress::Compute(work) => {
+                    w.complete(work.execute()?)?;
+                    continue;
+                }
                 ScanWorkerProgress::Batch(arr) => {
                     let struct_arr = arr.execute::<StructArray>(&mut exec_ctx)?;
                     let c0 = struct_arr

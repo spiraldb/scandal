@@ -1,5 +1,8 @@
 //! Bind evidence once and execute only the remaining operations.
 
+mod resident;
+mod subtree;
+pub(super) use resident::{FieldWave, Resident};
 mod sources;
 pub(super) use sources::Sources;
 
@@ -7,13 +10,12 @@ use super::alternative::FilterReadRace;
 use super::opportunity::FilterInput;
 use super::*;
 use crate::compile::evidence::ProofBatch;
-use crate::plan::FieldProofs;
 use crate::scan::EvidenceEvent;
-use crate::scan::planner::expansion::EvidenceUse;
-use crate::scan::planner::{EvidenceBinding, EvidenceScope};
+use crate::scan::planner::{CachedDynamicProofs, EvidenceBinding, EvidenceScope};
 use crate::scan::scheduling::BindingTrace;
 use crate::scan::scheduling::{Acquisition, EvidencePlan, EvidenceQueue, IndexProbe};
 use futures::future::BoxFuture;
+use resident::FieldJob;
 
 impl IndexProbe {
     fn probe<'a>(
@@ -27,6 +29,14 @@ impl IndexProbe {
         }
     }
 }
+
+struct PathCandidate {
+    // None while a preceding field proof can still settle this predicate.
+    leaf: Option<(Arc<Plan>, bool)>,
+    idx: usize,
+    dynamic: Option<CachedDynamicProofs>,
+}
+
 pub(super) struct DeferredPath {
     c_idx: usize,
     sources: Sources,
@@ -57,11 +67,6 @@ impl EvidenceTask {
     }
 }
 
-pub(super) enum EvidencePoll {
-    Ready(Option<PruningEvidence>),
-    Pending { task: EvidenceTask, bytes: usize },
-}
-
 impl ScanWorker {
     fn bound_generation(&self, conjunct: usize) -> Option<u64> {
         self.planner
@@ -86,180 +91,146 @@ impl ScanWorker {
         })
     }
 
-    /// A comparison of fields (or a path inside a packed leaf) has no
-    /// single executable child. Evaluate each root proof on its own cuts.
-    fn field_proofs(
-        &mut self,
-        idx: usize,
-        execution: &mut MorselExecution,
-        active: &mut RowSet,
-    ) -> VortexResult<bool> {
-        self.refresh_all_dynamic_proofs();
-        let generation = self.bound_generation(idx);
-        let key = (idx, FieldPath::root(), generation.unwrap_or_default());
-        if execution.evaluated_col_evidence.contains(&key) {
-            return Ok(true);
-        }
-        let found = self.apply_field_proofs(
-            idx,
-            &mut execution.morsel.plan.field_proofs(),
-            active,
-            &mut execution.satisfaction_by_slot,
-        )?;
-        if found {
-            execution.evaluated_col_evidence.insert(key);
-        }
-        Ok(found)
-    }
-
-    /// A field proof only transfers row selections and static satisfaction
-    /// to its owner. Dynamic snapshots may narrow rows but cannot satisfy.
-    fn apply_field_proofs(
-        &mut self,
-        idx: usize,
-        fields: &mut FieldProofs<'_>,
-        active: &mut RowSet,
-        satisfaction: &mut SatisfactionBySlot,
-    ) -> VortexResult<bool> {
-        let Some(binding) = self
-            .planner
-            .evidence_binding(idx, EvidenceScope::Root, satisfaction)
-        else {
-            return Ok(false);
-        };
-        let generation = self.bound_generation(idx);
-        let mut found = false;
-        for (satisfies, proof) in [(false, binding.falsify), (true, binding.satisfy)] {
-            let Some(proof) = proof else { continue };
-            let Some(result) = fields.evaluate(&proof, &mut self.exec_ctx)? else {
-                continue;
-            };
-            found = true;
-            let mut progress = PruningEvidence::new(
-                result.bounds.len(),
-                self.planner.request.program().conjuncts.len(),
-            );
-            if satisfies {
-                progress.satisfy(idx, result.mask, binding.strength);
-            } else {
-                progress.falsify(&result.mask, binding.strength);
-            }
-            if !self.apply_column_evidence(
-                idx,
-                generation,
-                Some(&result.bounds),
-                progress,
-                active,
-                satisfaction,
-            ) {
-                break;
-            }
-        }
-        if found {
-            Selection::new(active, satisfaction).promote(idx);
-        }
-        Ok(found)
-    }
-
-    /// Keep the bound snapshot while sibling proofs narrow the selection.
-    /// Price the remaining paths only after all inline checks have run.
+    /// Bind a path once per snapshot. Evaluate resident fields and zones
+    /// before pricing the remaining acquisition candidates together.
     pub(super) fn path_evidence(
         &mut self,
         c_idx: usize,
         execution: &mut MorselExecution,
-        active_rows: &mut RowSet,
-    ) -> VortexResult<Option<DeferredPath>> {
-        let program = self.planner.request.program();
-        let program_count = program.conjuncts.len();
-        let Some((path, _)) = &program.conjuncts[c_idx].single_path_expr else {
-            self.field_proofs(c_idx, execution, active_rows)?;
-            return Ok(None);
-        };
-        let path = path.clone();
-        if path.parts().len() > 1 && self.field_proofs(c_idx, execution, active_rows)? {
-            return Ok(None);
-        }
-        let Some(leaf) = resolve_path_in_plan(&execution.morsel.plan, &path)? else {
-            return Ok(None);
-        };
-        let Some(data_rows) = leaf.leaf_plan.row_domain().exact_rows() else {
-            return Ok(None);
-        };
-        let (sources, data) = Sources::gather(&leaf.leaf_plan, Some(data_rows));
-        if !sources.available() {
-            return Ok(None);
-        };
+        wave: &mut FieldWave,
+    ) -> VortexResult<()> {
         self.refresh_all_dynamic_proofs();
         let generation = self.bound_generation(c_idx);
-        if !execution
-            .evaluated_col_evidence
-            .insert((c_idx, path, generation.unwrap_or_default()))
-        {
-            return Ok(None);
-        }
-        let Some(mut binding) = self.planner.evidence_binding(
+        let conjunct = &self.planner.request.program().conjuncts[c_idx];
+        let path = conjunct.single_path_expr.as_ref().map(|(path, _)| path);
+        let key = (
             c_idx,
-            EvidenceScope::Path {
-                conjunct: c_idx,
-                nullable_parent: leaf.any_ancestor_nullable,
-            },
-            &execution.satisfaction_by_slot,
-        ) else {
+            path.cloned().unwrap_or_else(FieldPath::root),
+            generation.unwrap_or_default(),
+        );
+        if !execution.evaluated_col_evidence.insert(key) {
+            return Ok(());
+        }
+        if matches!(execution.morsel.plan.as_ref(), Plan::Struct { .. })
+            && path.is_none_or(|path| path.parts().len() > 1)
+            && let Some(binding) = self.planner.evidence_binding(
+                c_idx,
+                EvidenceScope::Root,
+                &execution.satisfaction_by_slot,
+            )
+        {
+            FieldJob::collect(&mut wave.fields, c_idx, generation, binding);
+        }
+        if let Some(path) = path {
+            let mut candidate = PathCandidate {
+                leaf: None,
+                idx: c_idx,
+                dynamic: self.planner.proofs.get(c_idx).cloned().flatten(),
+            };
+            // Price already described inputs together before an intervening
+            // CPU turn can publish reads. A preceding proof keeps its place.
+            if wave.fields.is_empty() && wave.pending.is_empty() {
+                let Some(leaf) = resolve_path_in_plan(&execution.morsel.plan, path)? else {
+                    return Ok(());
+                };
+                let Some(rows) = leaf.leaf_plan.row_domain().exact_rows() else {
+                    return Ok(());
+                };
+                if let Some(sources) = Sources::known(&leaf.leaf_plan, rows) {
+                    if let Some(path) = candidate.bind(
+                        self.planner.request.program(),
+                        execution,
+                        leaf.any_ancestor_nullable,
+                        rows,
+                        sources,
+                    ) {
+                        wave.paths.push(path);
+                    }
+                    return Ok(());
+                }
+                candidate.leaf = Some((leaf.leaf_plan, leaf.any_ancestor_nullable));
+            }
+            wave.pending.push(candidate);
+        }
+        Ok(())
+    }
+}
+
+impl PathCandidate {
+    // A nested path is a fallback for a missing field proof. Delay lowering
+    // it until the answer arrives, preserving the wave's predicate snapshot.
+    fn resolve(
+        mut self,
+        program: &ScanProgram,
+        execution: &MorselExecution,
+    ) -> VortexResult<Option<DeferredPath>> {
+        let conjunct = &program.conjuncts[self.idx];
+        let Some((path, _)) = &conjunct.single_path_expr else {
             return Ok(None);
         };
-        if execution.morsel.plan.row_domain().exact_rows() != Some(data_rows) {
+        let (plan, nullable_parent) = match self.leaf.take() {
+            Some(leaf) => leaf,
+            None => {
+                let Some(leaf) = resolve_path_in_plan(&execution.morsel.plan, path)? else {
+                    return Ok(None);
+                };
+                (leaf.leaf_plan, leaf.any_ancestor_nullable)
+            }
+        };
+        let Some(data_rows) = plan.row_domain().exact_rows() else {
             return Ok(None);
-        }
-        let zones = sources.cost();
-        if zones == Some(EvidenceCost::InMemory)
-            && let Some((evidence, bounds)) = &sources.zones
+        };
+        let sources = Sources::gather(&plan, data_rows);
+        Ok(self.bind(program, execution, nullable_parent, data_rows, sources))
+    }
+
+    fn bind(
+        self,
+        program: &ScanProgram,
+        execution: &MorselExecution,
+        nullable_parent: bool,
+        data_rows: u64,
+        (sources, data): (Sources, Arc<Plan>),
+    ) -> Option<DeferredPath> {
+        if !sources.available()
+            || execution.morsel.plan.row_domain().exact_rows() != Some(data_rows)
         {
-            let mut result = PruningEvidence::new(bounds.len(), program_count);
-            let mut batch = ProofBatch::new(
-                evidence.as_ref(),
-                bounds,
-                binding.falsify.is_some() && binding.satisfy.is_some(),
-            );
-            self.consume_resident_proofs(c_idx, &mut binding, &mut batch, &mut result)?;
-            if !self.apply_column_evidence(
-                c_idx,
-                generation,
-                Some(bounds),
-                result,
-                active_rows,
-                &mut execution.satisfaction_by_slot,
-            ) {
-                return Ok(None);
-            }
-            Selection::new(active_rows, &mut execution.satisfaction_by_slot).promote(c_idx);
-            if self
-                .planner
-                .residuals(&execution.satisfaction_by_slot)
-                .covers(c_idx)
-            {
-                return Ok(None);
-            }
+            return None;
         }
-        Ok(Some(DeferredPath {
+        let c_idx = self.idx;
+        let conjunct = &program.conjuncts[c_idx];
+        let scope = EvidenceScope::Path {
+            conjunct: c_idx,
+            nullable_parent,
+        };
+        let binding = scope.bind(
+            c_idx,
+            conjunct,
+            self.dynamic.as_ref(),
+            &execution.satisfaction_by_slot,
+        )?;
+        let zones = sources.cost();
+        Some(DeferredPath {
             c_idx,
             sources,
             data,
             data_rows,
             zones,
             binding,
-            generation,
-            nullable_parent: leaf.any_ancestor_nullable,
-        }))
+            generation: self.dynamic.map(|snapshot| snapshot.dyn_gen),
+            nullable_parent,
+        })
     }
+}
 
-    pub(super) fn spawn_path_evidence(
+impl ScanWorker {
+    fn spawn_path_evidence(
         &self,
         paths: impl IntoIterator<Item = DeferredPath>,
         execution: &mut MorselExecution,
-        remaining: &[usize],
         active_rows: &RowSet,
     ) -> Option<(SmallVec<[PreFilterEvidenceTask; 1]>, usize)> {
-        for &idx in remaining {
+        for idx in 0..execution.satisfaction_by_slot.len() {
             Selection::new(active_rows, &mut execution.satisfaction_by_slot).promote(idx);
         }
         let residuals = self.planner.residuals(&execution.satisfaction_by_slot);
@@ -280,7 +251,9 @@ impl ScanWorker {
             nullable_parent,
         } in paths
         {
-            if residuals.covers(c_idx) {
+            if residuals.covers(c_idx)
+                || generation.is_some_and(|g| g != self.conjunct_dyn_gen(c_idx))
+            {
                 continue;
             }
             let Acquisition::Probe(plan) = binding.plan_path(
@@ -303,10 +276,7 @@ impl ScanWorker {
             };
             bytes = bytes.saturating_add(plan.deferred_bytes().unwrap_or(0));
             let bounds = sources.bounds().cloned();
-            let progress = PruningEvidence::new(
-                bounds.as_ref().map_or(0, ZoneBounds::len),
-                self.planner.request.program().conjuncts.len(),
-            );
+            let progress = PruningEvidence::new(bounds.as_ref().map_or(0, ZoneBounds::len));
             let task =
                 self.evidence_task(sources.zones, 0..data_rows, vec![(c_idx, plan)], progress);
             tasks.push(PreFilterEvidenceTask {
@@ -317,199 +287,6 @@ impl ScanWorker {
             });
         }
         (!tasks.is_empty()).then_some((tasks, bytes))
-    }
-
-    #[expect(clippy::too_many_arguments)]
-    fn plan_evidence(
-        &mut self,
-        idx: usize,
-        binding: EvidenceBinding,
-        sources: &Sources,
-        subtree: &PendingSubtree,
-        rows: u64,
-        zone_cost: Option<EvidenceCost>,
-        progress: &PruningEvidence,
-    ) -> Acquisition {
-        let lookup = sources.lookup(&binding.predicate, |source| {
-            if !binding.can_prepare {
-                return None;
-            }
-            self.planner
-                .get_or_prepare_index(source, idx)
-                .map(|(cost, index)| (cost, IndexProbe::Prepared(index)))
-        });
-        binding.plan_acquisition(
-            zone_cost,
-            lookup,
-            self.binding_trace(idx, false, self.bound_generation(idx)),
-            |predicate, columns| {
-                let live = subtree.rows(rows);
-                let demand = self
-                    .planner
-                    .residuals(&subtree.satisfaction_by_slot)
-                    .outstanding(idx, &live);
-                self.evidence_cost_inputs(
-                    &subtree.plan,
-                    &subtree.subtree_context,
-                    &progress.preview(idx, sources.bounds(), demand),
-                    FilterInput::Root(predicate, columns),
-                )
-            },
-        )
-    }
-
-    /// Take each completed proof out of the binding. If a later operation yields,
-    /// the remaining work cannot replay a completed proof or an earlier index.
-    fn consume_resident_proofs(
-        &mut self,
-        idx: usize,
-        binding: &mut EvidenceBinding,
-        batch: &mut ProofBatch<'_>,
-        progress: &mut PruningEvidence,
-    ) -> VortexResult<()> {
-        let mut io = IoCx::new(&self.registration.io_scope, &mut self.io_session);
-        if let Some(proof) = &binding.falsify
-            && let Some(mask) = batch.eval_now(proof, &mut io, &mut self.exec_ctx)
-        {
-            progress.falsify(&mask?, binding.strength);
-            binding.falsify = None;
-        }
-        if !progress.exhausted()
-            && let Some(proof) = &binding.satisfy
-            && let Some(mask) = batch.eval_now(proof, &mut io, &mut self.exec_ctx)
-        {
-            progress.satisfy(idx, mask?, binding.strength);
-            binding.satisfy = None;
-        }
-        Ok(())
-    }
-
-    /// Check the already resident child partitions before admitting a
-    /// lookup or a delete read. Deletes preserve physical coordinates.
-    pub(super) fn prune_before_io(
-        &mut self,
-        mut plan: &Arc<Plan>,
-        satisfaction: &mut SatisfactionBySlot,
-        active: &mut RowSet,
-    ) -> VortexResult<()> {
-        while let Plan::Deleted { data, .. } = plan.as_ref() {
-            plan = data;
-        }
-        if !matches!(plan.as_ref(), Plan::Struct { .. }) {
-            return Ok(());
-        }
-        self.refresh_all_dynamic_proofs();
-        let mut fields = plan.field_proofs();
-        for idx in 0..self.planner.request.program().conjuncts.len() {
-            self.apply_field_proofs(idx, &mut fields, active, satisfaction)?;
-            if active.is_empty() {
-                return Ok(());
-            }
-        }
-        // A later rejection may leave only rows covered by an earlier proof.
-        for idx in 0..satisfaction.len() {
-            Selection::new(active, satisfaction).promote(idx);
-        }
-        Ok(())
-    }
-
-    pub(super) fn acquire_subtree_evidence(
-        &mut self,
-        subtree: &mut PendingSubtree,
-        sources: &Sources,
-        demand: EvidenceUse,
-        rows: u64,
-    ) -> VortexResult<EvidencePoll> {
-        let bounds = sources.bounds();
-        let zone_count = bounds.map_or(0, ZoneBounds::len);
-        if demand != EvidenceUse::Evaluate {
-            // Pure projection needs neither a rejection vector nor a live
-            // mask. Ranking can consult a sparse subset of the facts later.
-            return Ok(EvidencePoll::Ready(
-                (bounds.is_some() && self.planner.request.program().is_aggregate()).then(|| {
-                    PruningEvidence::new(zone_count, self.planner.request.program().conjuncts.len())
-                }),
-            ));
-        }
-        self.refresh_all_dynamic_proofs();
-        let n = self.planner.request.program().conjuncts.len();
-        let mut progress = PruningEvidence::new(zone_count, n);
-        let mut batch = sources.batch(
-            n > 1
-                || self
-                    .planner
-                    .request
-                    .program()
-                    .conjuncts
-                    .first()
-                    .is_some_and(|c| c.satisfy_proof.is_some() && c.falsify_proof.is_some()),
-        );
-        // Finish resident checks before pricing any competing index. A
-        // later sibling can rule out every page that the first probe saves.
-        let mut offers = SmallVec::<[_; 1]>::new();
-        let zone_cost = sources.cost();
-        for idx in 0..n {
-            let Some(mut binding) = self.planner.evidence_binding(
-                idx,
-                EvidenceScope::Root,
-                &subtree.satisfaction_by_slot,
-            ) else {
-                continue;
-            };
-            if zone_cost == Some(EvidenceCost::InMemory)
-                && let Some(batch) = &mut batch
-            {
-                self.consume_resident_proofs(idx, &mut binding, batch, &mut progress)?;
-                if progress.exhausted() {
-                    return Ok(EvidencePoll::Ready(Some(progress)));
-                }
-                if progress.proven(idx) {
-                    continue;
-                }
-            }
-            if sources.has_indexes() || binding.falsify.is_some() || binding.satisfy.is_some() {
-                offers.push((idx, binding));
-            }
-        }
-        if offers.is_empty() {
-            return Ok(EvidencePoll::Ready(Some(progress)));
-        }
-        let mut active = subtree.rows(rows).into_owned();
-        self.prune_before_io(
-            &subtree.plan,
-            &mut subtree.satisfaction_by_slot,
-            &mut active,
-        )?;
-        progress.restrict_acquisition(&active, rows);
-        // Keep the scope of each proof attached even if a competing read
-        // retires an outstanding probe before it returns.
-        subtree.restrict(active, rows);
-        if progress.exhausted_in(bounds) {
-            return Ok(EvidencePoll::Ready(Some(progress)));
-        }
-        let mut pending = EvidenceQueue::default();
-        for (idx, binding) in offers {
-            if progress.proven(idx)
-                || self
-                    .planner
-                    .residuals(&subtree.satisfaction_by_slot)
-                    .covers(idx)
-            {
-                continue;
-            }
-            if let Acquisition::Probe(plan) =
-                self.plan_evidence(idx, binding, sources, subtree, rows, zone_cost, &progress)
-            {
-                pending.push(idx, plan);
-            }
-        }
-        if pending.is_empty() {
-            return Ok(EvidencePoll::Ready(Some(progress)));
-        }
-        let bytes = pending.bytes();
-        let pending = pending.into_ordered();
-        let task = self.evidence_task(sources.zones.clone(), 0..rows, pending, progress);
-        Ok(EvidencePoll::Pending { task, bytes })
     }
 
     fn evidence_task(

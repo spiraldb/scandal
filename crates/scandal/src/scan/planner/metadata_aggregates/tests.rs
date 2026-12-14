@@ -23,8 +23,7 @@ fn partial_proofs_and_selections_leave_exact_residuals() -> VortexResult<()> {
         .require_proofs(
             program.residuals(&[ConjunctSatisfaction::Partial(RowSet::from_range(0..8))]),
         );
-    assert!(coverage.possible(false));
-    assert!(!coverage.possible(true));
+    assert!(coverage.has_eligible_zones());
     assert!(coverage.eligible_zones().ordinals().eq([0]));
     let counts = coverage.counts(&AggRequest::row_count());
     assert_eq!(counts, [Some(Scalar::from(4_u64))]);

@@ -33,7 +33,10 @@ fn bare_handle_and_workers_can_retire_in_either_order() -> VortexResult<()> {
             .start();
         let mut workers = [scan.worker(), scan.worker()];
         for worker in &mut workers {
-            assert!(matches!(worker.step()?, ScanWorkerProgress::Blocked(_)));
+            assert!(matches!(
+                worker.step_inline()?,
+                ScanWorkerProgress::Blocked(_)
+            ));
         }
         for (_, ack) in io.issue_reads(None, 2) {
             ack.complete(Ok(PhysicalReadResult::new(
@@ -88,13 +91,17 @@ fn a_panicking_completion_wake_cannot_publish_a_truncated_success() -> VortexRes
     let io = Arc::new(IoScheduler::new(IoLimits::unlimited(), Some(pool)));
     let (scan, mut owner, task) = progress::load(&io, "offload")?;
     let result = task.execute()?;
-    let WorkerStep::Blocked(wait) = owner.poll()? else {
+    let ScanWorkerProgress::Blocked(wait) = owner.step()? else {
         panic!("missing completion wait")
     };
     let _listener = wait.register_scoped(Waker::from(Arc::new(Panic))).unwrap();
     assert!(catch_unwind(AssertUnwindSafe(|| owner.complete(result))).is_err());
     drop(owner);
-    assert!(scan.worker().step().is_err());
+    // Completion publishes but never claims output. Even an unwinding wake
+    // leaves the entire unclaimed batch available for the next worker.
+    let mut replacement = scan.worker();
+    assert_eq!(replacement.expect_batch()?.len(), 4);
+    assert!(matches!(replacement.step()?, ScanWorkerProgress::Done));
     assert_eq!(ceiling.0.load(Ordering::SeqCst), 0);
     Ok(())
 }
@@ -106,13 +113,20 @@ fn a_rejected_completion_cannot_poison_the_receiver_on_unwind() -> VortexResult<
     let (target, mut receiver, own) = progress::load(&io, "own")?;
     let foreign = foreign.execute()?;
     let own = own.execute()?;
-    let WorkerStep::Blocked(wait) = owner.poll()? else {
+    let ScanWorkerProgress::Blocked(wait) = owner.step()? else {
         panic!("expected parked compute_issuer")
     };
     let _listener = wait.register_scoped(Waker::from(Arc::new(Panic))).unwrap();
     assert!(catch_unwind(AssertUnwindSafe(|| receiver.complete(foreign))).is_err());
-    assert!(owner.poll().is_err());
+    assert!(owner.step().is_err());
     assert!(!target.is_cancelled());
-    assert_eq!(receiver.complete(own)?.unwrap().len(), 4);
+    assert_eq!(
+        {
+            receiver.complete(own)?;
+            receiver.expect_batch()?
+        }
+        .len(),
+        4
+    );
     Ok(())
 }

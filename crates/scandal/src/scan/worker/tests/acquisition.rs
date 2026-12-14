@@ -1,6 +1,7 @@
 //! Check the physical effect of positive evidence across both acquisition paths.
 use super::*;
 use crate::kernel::LateMaterializationMode;
+use vortex_error::vortex_bail;
 
 #[derive(Debug)]
 struct Pages {
@@ -97,6 +98,7 @@ fn positive_proofs_price_and_prefetch_only_unresolved_pages() -> VortexResult<()
             let mut count = 0;
             loop {
                 match worker.step()? {
+                    ScanWorkerProgress::Compute(work) => worker.complete(work.execute()?)?,
                     ScanWorkerProgress::Done => break,
                     ScanWorkerProgress::Batch(batch) => count += batch.len(),
                     ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => {
@@ -144,6 +146,7 @@ fn positive_proofs_price_and_prefetch_only_unresolved_pages() -> VortexResult<()
         let mut rounds = 0;
         loop {
             match worker.step()? {
+                ScanWorkerProgress::Compute(work) => worker.complete(work.execute()?)?,
                 ScanWorkerProgress::Done => break,
                 ScanWorkerProgress::Batch(batch) => got.extend_from_slice(
                     batch.execute::<PrimitiveArray>(&mut ctx)?.as_slice::<i64>(),
@@ -212,12 +215,43 @@ fn declined_nested_hook_keeps_only_the_outstanding_filter_and_payload() -> Vorte
         }),
     });
     let pred = and(gt(col("a"), lit(0_i64)), gt(col("b"), lit(0_i64))).bind(&dtype)?;
-    let request =
-        ScanRequest::project_columns(&dtype, Some(pred), ColMask::from_indices(vec![FieldId(2)]))?;
+    let request = ScanRequest::project_columns(
+        &dtype,
+        Some(pred.clone()),
+        ColMask::from_indices(vec![FieldId(2)]),
+    )?;
     let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
-    let scan =
-        Scan::open_with_scheduler(root, request, Arc::clone(&scheduler), ScanOrder::RowOrdered)?;
+    let scan = Scan::open_with_scheduler(
+        Arc::clone(&root),
+        request,
+        Arc::clone(&scheduler),
+        ScanOrder::RowOrdered,
+    )?;
     assert_eq!(drain_scan_i64(&scan, &scheduler)?, [10, 12]);
+
+    // A declined hook also needs a residual batch for scalar aggregation.
+    // Only b and id belong to that batch. The proof for a still holds.
+    let sum = AggRequest::expr(
+        col("id").bind(&dtype)?,
+        Sum.bind(NumericalAggregateOpts::default()),
+    );
+    let request = ScanRequest::new(
+        Some(pred),
+        Emit::scalar_aggregate(vec![AggRequest::row_count(), sum]),
+    );
+    let scan = Scan::open(root, request, ScanOrder::Unordered)?;
+    let mut worker = scan.worker();
+    loop {
+        match worker.step()? {
+            ScanWorkerProgress::Compute(work) => worker.complete(work.execute()?)?,
+            ScanWorkerProgress::Done => break,
+            ScanWorkerProgress::Yield => {}
+            other => vortex_bail!("unexpected scalar reduction step {other:?}"),
+        }
+    }
+    let scalars = worker.finish_aggregates()?;
+    assert_eq!(scalars[0], Scalar::from(2_u64));
+    assert_eq!(i64::try_from(&scalars[1])?, 22);
     assert_eq!(reads.load(Ordering::Relaxed), 0);
     assert_eq!(decodes.load(Ordering::Relaxed), 0);
     Ok(())

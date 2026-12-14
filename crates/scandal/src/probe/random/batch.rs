@@ -4,6 +4,7 @@ use vortex_array::ArrayRef;
 use vortex_array::scalar::Scalar;
 use vortex_mask::Mask;
 
+use crate::operator::ComputeWork;
 use crate::sync::Waiter;
 
 /// Encoded physical row address for a random probe.
@@ -239,9 +240,11 @@ pub enum RandomProbeState {
     Done,
 }
 
-/// 5-arm sans-IO progress enum returned by [`super::RandomProbe::step`].
+/// sans-IO progress enum returned by [`super::RandomProbe::step`].
 #[derive(Debug)]
 pub enum RandomProbeProgress {
+    /// Execute this CPU task and return its result to the issuing probe.
+    Compute(ComputeWork),
     /// Completed [`RandomProbeBatch`] scattered back in caller `request_idx` order.
     Batch(RandomProbeBatch),
     /// Service queued I/O and resume on another turn. No external wake is promised.

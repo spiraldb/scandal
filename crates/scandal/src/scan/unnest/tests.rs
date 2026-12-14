@@ -24,7 +24,6 @@ use super::{ElementZones, try_resolve_unnest_list_target};
 
 #[test]
 fn element_zones_require_full_coverage_even_for_sparse_selections() {
-    let data = ConstantLeaf::new(Scalar::from(0_i64), 6).into_plan();
     let rows = RowSet::from_ranges([0..1, 3..4, 5..6]);
     let gap = ZoneBounds::Ragged([0..2, 4..6].into());
     let short = ZoneBounds::Fixed {
@@ -32,23 +31,21 @@ fn element_zones_require_full_coverage_even_for_sparse_selections() {
         row_count: 4,
     };
     for enclosing in [None, Some(6)] {
-        assert!(ElementZones::new(&data, enclosing, gap.clone(), &rows).is_none());
-        assert!(ElementZones::new(&data, enclosing, short.clone(), &rows).is_none());
+        assert!(ElementZones::new(6, enclosing, gap.clone(), &rows).is_none());
+        assert!(ElementZones::new(6, enclosing, short.clone(), &rows).is_none());
     }
     // Complete statistics for a shorter field still omit the final element.
-    let field = ConstantLeaf::new(Scalar::from(0_i64), 4).into_plan();
-    assert!(ElementZones::new(&field, Some(6), short, &rows).is_none());
+    assert!(ElementZones::new(4, Some(6), short, &rows).is_none());
 }
 
 #[test]
 fn element_proofs_only_remove_selected_rows_in_matching_zones() {
-    let data = ConstantLeaf::new(Scalar::from(0_i64), 8).into_plan();
     let rows = RowSet::from_ranges([1..3, 6..7]);
     let bounds = ZoneBounds::Fixed {
         rows_per_zone: 2,
         row_count: 8,
     };
-    let mut zones = ElementZones::new(&data, Some(8), bounds, &rows).unwrap();
+    let mut zones = ElementZones::new(8, Some(8), bounds, &rows).unwrap();
     zones.falsify(&Mask::from_iter([true, true]));
     zones.falsify(&Mask::from_iter([true, false, true, false]));
     zones.falsify(&Mask::from_iter([true, false, false, true]));
@@ -161,6 +158,10 @@ fn collect_rows(
     let mut actual = Vec::new();
     for _ in 0..1024 {
         let batch = match worker.step()? {
+            ScanWorkerProgress::Compute(work) => {
+                worker.complete(work.execute()?)?;
+                continue;
+            }
             ScanWorkerProgress::Batch(batch) => batch,
             ScanWorkerProgress::Done => return Ok(actual),
             ScanWorkerProgress::Yield => continue,
@@ -227,6 +228,10 @@ fn root_views_project_element_fields_instead_of_parent_fields() -> VortexResult<
     let mut actual = Vec::new();
     loop {
         let batch = match worker.step()? {
+            ScanWorkerProgress::Compute(work) => {
+                worker.complete(work.execute()?)?;
+                continue;
+            }
             ScanWorkerProgress::Batch(batch) => batch,
             ScanWorkerProgress::Done => break,
             ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => continue,
@@ -322,6 +327,10 @@ fn preserve_nulls_distinguishes_a_null_struct_from_a_null_list() -> VortexResult
             let mut actual = Vec::new();
             loop {
                 let batch = match worker.step()? {
+                    ScanWorkerProgress::Compute(work) => {
+                        worker.complete(work.execute()?)?;
+                        continue;
+                    }
                     ScanWorkerProgress::Batch(batch) => batch,
                     ScanWorkerProgress::Done => break,
                     ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => continue,

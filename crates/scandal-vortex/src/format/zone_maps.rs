@@ -185,32 +185,37 @@ impl VortexFileNode {
         tail: Option<FooterTail>,
         io: &mut IoCx<'_>,
     ) -> VortexResult<FxHashMap<u32, BufferHandle>> {
-        let mut segments = FxHashMap::default();
-        let mut wanted = Vec::new();
-        for id in Self::zone_segment_ids(footer)? {
-            let spec = footer
-                .segment_map()
-                .get(id as usize)
-                .ok_or_else(|| vortex_err!("unknown zone map segment {id}"))?;
-            if let Some(tail) = &tail
-                && let Some(handle) = tail.segment(spec)?
-            {
-                segments.insert(id, handle);
-            } else {
-                wanted.push((
-                    id,
-                    ReadTarget::new(
-                        object,
-                        ByteRead::Range {
-                            byte_offset: spec.offset,
-                            len_bytes: spec.length,
-                            alignment: spec.alignment,
-                        },
-                    ),
-                ));
-            }
-        }
-        drop(tail);
+        let footer = footer.clone();
+        let (mut segments, wanted) = io
+            .compute(move |_| {
+                let mut segments = FxHashMap::default();
+                let mut wanted = Vec::new();
+                for id in Self::zone_segment_ids(&footer)? {
+                    let spec = footer
+                        .segment_map()
+                        .get(id as usize)
+                        .ok_or_else(|| vortex_err!("unknown zone map segment {id}"))?;
+                    if let Some(tail) = &tail
+                        && let Some(handle) = tail.segment(spec)?
+                    {
+                        segments.insert(id, handle);
+                    } else {
+                        wanted.push((
+                            id,
+                            ReadTarget::new(
+                                object,
+                                ByteRead::Range {
+                                    byte_offset: spec.offset,
+                                    len_bytes: spec.length,
+                                    alignment: spec.alignment,
+                                },
+                            ),
+                        ));
+                    }
+                }
+                Ok((segments, wanted))
+            })
+            .await?;
         if !wanted.is_empty() {
             let targets = wanted.iter().map(|&(_, target)| target);
             let handles = io

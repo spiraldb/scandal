@@ -145,7 +145,7 @@ A physical [`Plan`](crates/scandal/src/plan/mod.rs) describes data. The host cho
 | `scandal::operator::probe` (feature `probe`) | A Top-K plan can scan narrow keys and fetch the winners with `RandomProbe`. A semi-join or anti-join can feed ordered keys to `SortedProbe<K>`. |
 | `scandal::operator::merge` (feature `merge`) | A writer steps `Merge<K>` over sorted runs and consumes decoded batches or verified passthrough zones. |
 
-The [executable host loops](crates/scandal/tests/operators.rs) call `step()` and match the progress enum for each operation. Both probes request input with `NeedInput` and accept it through `push_input`. After `finish_input()`, keep stepping until `Done`. See the [host protocol](docs/DESIGN.md#23-driving-the-operators) for scheduling, cancellation and compute offload. A [`Splitter`](crates/scandal/src/split/splitter.rs) prepares independently executable plans for distribution.
+The [executable host loops](crates/scandal/tests/operators.rs) call `step()` and match the progress enum for each operation. On `Compute(work)`, submit pending reads, execute the work inline or on a CPU pool and call `complete(result)?` on its issuer. Continue stepping to collect output. Both probes request input with `NeedInput` and accept it through `push_input`. After `finish_input()`, keep stepping until `Done`. See the [host protocol](docs/DESIGN.md#23-driving-the-operators) for scheduling, cancellation and compute offload. A [`Splitter`](crates/scandal/src/split/splitter.rs) prepares independently executable plans for distribution.
 
 ---
 

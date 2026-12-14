@@ -59,6 +59,10 @@ fn drive_scan_sync(
     let mut reqs = Vec::new();
     loop {
         match worker.step()? {
+            ScanWorkerProgress::Compute(work) => {
+                worker.complete(work.execute()?)?;
+                continue;
+            }
             ScanWorkerProgress::Batch(b) => batches.push(b),
             ScanWorkerProgress::Yield => {}
             ScanWorkerProgress::Blocked(_) => {
