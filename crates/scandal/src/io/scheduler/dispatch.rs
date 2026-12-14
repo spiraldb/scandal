@@ -9,7 +9,7 @@ use vortex_error::vortex_err;
 use crate::io::session::SessionId;
 use crate::io::types::{PhysicalRead, Priority};
 
-use self::offer::{Admission, ReadOffer};
+use self::offer::{ReadFunding, ReadOffer};
 use super::demand::{Demand, DemandKey, EntryState};
 use super::{IoScheduler, Settlement};
 
@@ -99,7 +99,7 @@ impl IoScheduler {
             let stripe = &shard.sub_shards[sub_idx];
             let mut demand = stripe.demand.lock();
             let mut refund = None;
-            // Another driver can spend the last credit before admission.
+            // Another driver can spend the last credit before funding.
             let mut retry_capacity = true;
             // Count attempts, not just issued reads. A rejection can run
             // a synchronous callback that publishes replacement work.
@@ -151,11 +151,11 @@ impl IoScheduler {
                 let limit = self.limits.in_flight_bytes;
                 let mut refusing = None;
                 let mut handoff = false;
-                let admission = if offer.seed.priority == Priority::Prefetch
+                let funding = if offer.seed.priority == Priority::Prefetch
                     && limit != 0
                     && offer.seed.key.0.len() > limit
                 {
-                    Admission::DeclineHint
+                    ReadFunding::DeclineHint
                 } else if let Some(budget) = offer.budget(self) {
                     // A refusal cannot bind a pull that began while the
                     // host was pricing an earlier wave. Revalidate below.
@@ -169,12 +169,12 @@ impl IoScheduler {
                     self.reconcile_after_offer(&shard, sub_idx, &mut demand, attempted.take());
                     drop(demand);
                     let mut decision = if retry && required.is_none() {
-                        Admission::Wait
+                        ReadFunding::Wait
                     } else {
-                        offer.fund(budget)
+                        offer.try_fund(budget)
                     };
                     let mut protected = None;
-                    if matches!(decision, Admission::Denied(_))
+                    if matches!(decision, ReadFunding::Denied(_))
                         && let Some((_, sponsor)) = &required
                         && offer.seed.key.1.is_host()
                     {
@@ -182,19 +182,19 @@ impl IoScheduler {
                             .pull()
                             .map(|(batch, wait)| (self, session_filter, batch, wait));
                         let (released, owner) = budget.reclaim_unclaimed(driver, || {
-                            decision = offer.fund(budget);
-                            !matches!(decision, Admission::Denied(_))
+                            decision = offer.try_fund(budget);
+                            !matches!(decision, ReadFunding::Denied(_))
                         });
                         protected = owner;
                         // A consumer may have claimed the very last slot,
                         // or a refund callback may have delivered a new one.
                         // A stale denial must never outlive either transition.
-                        if matches!(decision, Admission::Denied(_))
+                        if matches!(decision, ReadFunding::Denied(_))
                             && (released
                                 || budget.host_can_release()
                                 || memory.as_ref().is_some_and(|w| w.has_advanced()))
                         {
-                            decision = Admission::Wait;
+                            decision = ReadFunding::Wait;
                             restored |= released;
                         }
                     }
@@ -205,12 +205,12 @@ impl IoScheduler {
                         // speculative neighbor in the ordinary pass.
                         invalidated.insert((object, sub_idx));
                         restored |= offer.seed.restore(&mut demand);
-                        if let Admission::Funded(charge) = decision {
+                        if let ReadFunding::Funded(charge) = decision {
                             refund = Some(charge);
                         }
                         break;
                     }
-                    if metered && matches!(decision, Admission::Denied(_) | Admission::Wait) {
+                    if metered && matches!(decision, ReadFunding::Denied(_) | ReadFunding::Wait) {
                         let current = offer.required_by(&demand, session_filter);
                         let changed = match (&required, &current) {
                             (Some((_, a)), Some((_, b))) => !a.same_pull(b),
@@ -230,24 +230,24 @@ impl IoScheduler {
                         handoff = session_filter.is_some()
                             && current.is_none()
                             && offer.required_by(&demand, None).is_some();
-                        if matches!(decision, Admission::Denied(_)) {
+                        if matches!(decision, ReadFunding::Denied(_)) {
                             refusing = current
                                 .filter(|(_, s)| {
                                     protected.as_ref().is_none_or(|owner| s.owns(owner))
                                 })
                                 .map(|(i, _)| i);
                             if refusing.is_none() {
-                                decision = Admission::Wait;
+                                decision = ReadFunding::Wait;
                             }
                         }
                     }
                     decision
                 } else {
-                    Admission::Funded(offer.unmetered())
+                    ReadFunding::Funded(offer.unmetered())
                 };
-                let charge = match admission {
-                    Admission::Funded(charge) => charge,
-                    Admission::Wait => {
+                let charge = match funding {
+                    ReadFunding::Funded(charge) => charge,
+                    ReadFunding::Wait => {
                         retry_capacity = false;
                         waiting_for_memory = true;
                         // Other placements or smaller requests may still fit.
@@ -257,9 +257,9 @@ impl IoScheduler {
                         restored |= offer.seed.restore(&mut demand) && handoff;
                         continue;
                     }
-                    Admission::DeclineHint | Admission::Denied(_) => {
+                    ReadFunding::DeclineHint | ReadFunding::Denied(_) => {
                         let key = offer.seed.key;
-                        if let Admission::Denied(error) = admission {
+                        if let ReadFunding::Denied(error) = funding {
                             if let Some(index) = refusing {
                                 // Reuse withdrawal to reprice every surviving
                                 // sponsor and retire unsupported passive joins.

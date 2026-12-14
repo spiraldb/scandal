@@ -9,7 +9,7 @@ use crate::io::IoRequest;
 
 /// Scheduler-wide gauges across all queries sharing the scheduler.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct IoAdmission {
+pub struct IoResourceSnapshot {
     /// Distinct logical requests seeded for dispatch. Passive announcements are excluded.
     pub queued_reads: usize,
     /// Requested bytes before coalescing, counting each seeded request once.
@@ -30,13 +30,13 @@ enum Commitment {
 
 impl IoScheduler {
     /// A hint only. Demand can race this lookup and always joins through flush.
-    pub(crate) fn read_is_committed(&self, request: IoRequest) -> bool {
+    pub(crate) fn read_commitment_hint(&self, request: IoRequest) -> bool {
         self.commitment(request).is_some()
     }
 
     /// Check availability without slicing or realigning a buffer. Ordinary
     /// demand still handles any eviction between this check and consumption.
-    pub(crate) fn read_is_resident(&self, request: IoRequest) -> bool {
+    pub(crate) fn read_residency_hint(&self, request: IoRequest) -> bool {
         self.commitment(request) == Some(Commitment::Resident)
     }
 
@@ -60,11 +60,11 @@ impl IoScheduler {
         }
     }
 
-    /// Samples live admission for diagnostics. The snapshot can span concurrent transitions.
+    /// Samples live resource use for diagnostics. The snapshot can span concurrent transitions.
     /// This visits registered objects and locks only seeded sub-shards, so sample explicitly
     /// outside the dispatch and polling loops.
     #[must_use]
-    pub fn admission(&self) -> IoAdmission {
+    pub fn resource_snapshot(&self) -> IoResourceSnapshot {
         // The ordered index contains only dispatchable tickets. A provisional
         // offer is off the queue until admission returns its original ticket.
         let seeded: Vec<_> = self
@@ -91,7 +91,7 @@ impl IoScheduler {
                 }
             }
         }
-        IoAdmission {
+        IoResourceSnapshot {
             queued_reads,
             queued_bytes,
             submitted_reads: self.in_flight_reads(),

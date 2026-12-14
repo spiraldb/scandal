@@ -20,7 +20,7 @@ use crate::plan::{
     IndexEvidence, LayoutOutput, PredicateId, RowSet, UnnestSpec, col, dynamic, is_null, lit, lt,
     root,
 };
-use crate::scan::scheduling::Opportunity;
+use crate::scan::scheduling::EvidenceCostInputs;
 use crate::scan::scheduling::{EvidenceAction, EvidenceSkip};
 
 fn schema() -> DType {
@@ -184,7 +184,7 @@ fn tightening_rebinds_a_previously_satisfied_conjunct() -> VortexResult<()> {
 fn io_probes_require_both_sufficient_savings_and_remote_read_size() {
     let choose = |estimated_bytes, leaf, remote| {
         EvidenceAction::choose(Some(EvidenceCost::RequiresIo { estimated_bytes }), || {
-            Opportunity::test(leaf, remote)
+            EvidenceCostInputs::test(leaf, remote)
         })
     };
     assert_eq!(

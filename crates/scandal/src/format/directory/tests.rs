@@ -13,7 +13,7 @@ use crate::ScanRequest;
 use crate::format::{ExpansionRequest, FileFormat, LayoutHints};
 use crate::io::{IoLimits, IoScheduler, ObjectSpec};
 use crate::plan::{IoCx, LazyLayout, LazyNode, Plan, RowSet};
-use crate::scan::{OrderMode, WorkerProgress};
+use crate::scan::{ScanOrder, WorkerProgress};
 use crate::split::{ResolvedDeleteSource, Splitter, SplitterProgress};
 
 /// A format whose files open, with no reads, as `rows` rows of `dtype` that expand to nothing.
@@ -133,7 +133,7 @@ fn direct_and_reusable_roots_validate_schema_extent_and_lifetime() -> VortexResu
         .opened(opened(dtype.clone(), 1, true))
         .into_layout()?;
     let request = ScanRequest::new(None, crate::plan::Emit::project_all(&dtype));
-    layout.prepare(request, OrderMode::Unordered)?;
+    layout.prepare(request, ScanOrder::Unordered)?;
 
     let transient = || Directory::new(dtype.clone()).opened(opened(dtype.clone(), 1, false));
     assert!(transient().into_layout().is_err());
@@ -170,7 +170,7 @@ fn lazy_partitioning_uses_each_executions_worker_count() -> VortexResult<()> {
             expected_workers: 3,
             ..Default::default()
         });
-    let prepared = layout.prepare(request, OrderMode::Unordered)?;
+    let prepared = layout.prepare(request, ScanOrder::Unordered)?;
     for workers in [Some(8), None, Some(0)] {
         let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
         let builder = prepared.builder(scheduler);
@@ -206,7 +206,7 @@ fn layout_releases_each_execution_cache_independently() -> VortexResult<()> {
         .into_layout()?;
 
     let request = ScanRequest::new(None, crate::plan::Emit::project_all(&dtype));
-    let prepared = layout.prepare(request, OrderMode::Unordered)?;
+    let prepared = layout.prepare(request, ScanOrder::Unordered)?;
     for _ in 0..2 {
         let kept = Arc::new(CountKept::default());
         let weak = Arc::downgrade(&kept);
@@ -321,18 +321,18 @@ fn splitting_distinguishes_empty_from_unopened_files() -> VortexResult<()> {
                 )
                 .into_layout()?;
             let request = ScanRequest::new(None, crate::plan::Emit::project_all(&dtype));
-            for order in [OrderMode::RowOrdered, OrderMode::Reverse] {
+            for order in [ScanOrder::RowOrdered, ScanOrder::Reverse] {
                 assert!(layout.prepare(request.clone(), order).is_err());
             }
             if prefix.is_some() {
                 let deleted = Arc::new(ResolvedDeleteSource::new(RowSet::from_range(0..1)));
                 assert!(
                     layout
-                        .prepare(request.clone().with_deletes(deleted), OrderMode::Unordered)
+                        .prepare(request.clone().with_deletes(deleted), ScanOrder::Unordered)
                         .is_err()
                 );
             }
-            layout.prepare(request, OrderMode::Unordered)?;
+            layout.prepare(request, ScanOrder::Unordered)?;
             let plan = Arc::clone(layout.root());
             assert!(
                 matches!(Splitter::new(plan, 2).step(), Err(error) if error.to_string().contains("exact physical row counts"))
@@ -377,7 +377,7 @@ fn singleton_catalog_defers_its_descriptor_and_preserves_file_relative_deletes()
     let request = ScanRequest::new(None, crate::plan::Emit::project_all(&dtype)).with_deletes(
         Arc::new(ResolvedDeleteSource::new(RowSet::from_range(1..3))),
     );
-    let prepared = layout.prepare(request, OrderMode::Unordered)?;
+    let prepared = layout.prepare(request, ScanOrder::Unordered)?;
     let scan = prepared
         .builder(Arc::new(IoScheduler::new(IoLimits::unlimited(), None)))
         .start();

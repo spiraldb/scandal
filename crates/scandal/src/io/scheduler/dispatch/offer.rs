@@ -81,7 +81,7 @@ impl Seed {
     }
 }
 
-pub(super) enum Admission {
+pub(super) enum ReadFunding {
     Funded(ReadCharge),
     Wait,
     DeclineHint,
@@ -173,7 +173,7 @@ impl ReadOffer {
             }
         };
         // A prefetch joining a required range costs nothing extra. If a
-        // distinct speculative neighbor extends it, fund the enlarged span
+        // distinct speculative neighbor extends it, try_fund the enlarged span
         // as speculation and fall back to the seed if it does not fit.
         let needs_speculative_credit = priority == Priority::Prefetch
             || (members.len() > 1
@@ -249,11 +249,11 @@ impl ReadOffer {
     /// The physical range is a performance choice. A shortage can strip
     /// neighbors from the offer, never from their own outstanding demand.
     /// Only an indispensable seed can evict cached data or request progress.
-    pub fn fund(&mut self, budget: &SegmentBudget) -> Admission {
+    pub fn try_fund(&mut self, budget: &SegmentBudget) -> ReadFunding {
         let speculative = self.seed.priority == Priority::Prefetch;
         let placement = self.seed.key.1;
         let granted = |permit: SegmentPermit| {
-            Admission::Funded(ReadCharge {
+            ReadFunding::Funded(ReadCharge {
                 bytes: permit.bytes(),
                 permit: Some(permit),
             })
@@ -279,9 +279,9 @@ impl ReadOffer {
         };
         match budget.acquire_transfer(bytes, placement, intent) {
             Ok(Some(permit)) => granted(permit),
-            _ if speculative => Admission::DeclineHint,
-            Ok(None) => Admission::Wait,
-            Err(err) => Admission::Denied(err),
+            _ if speculative => ReadFunding::DeclineHint,
+            Ok(None) => ReadFunding::Wait,
+            Err(err) => ReadFunding::Denied(err),
         }
     }
 

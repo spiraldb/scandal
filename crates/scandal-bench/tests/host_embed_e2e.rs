@@ -56,7 +56,7 @@ use scandal::format::{FileFormat, LayoutHints, LayoutRequirements};
 use scandal::host::{HostIoDriver, LocalFileDriver, MemoryObjectDriver};
 use scandal::io::{CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{OrderMode, Scan};
+use scandal::operator::scan::{Scan, ScanOrder};
 use scandal::plan::{
     BoundExpression, ColMask, DynamicExpression, DynamicExpressionOptions, DynamicExpressionSource,
     Expression, FieldId, Plan, ScalarFnExprExt, and, col, eq, get_item, gt_eq, lit, lt, lt_eq, or,
@@ -436,7 +436,7 @@ fn mid_scan_dynamic_filter_prunes_vortex_and_parquet_zones_with_zero_extra_leaf_
                 plan,
                 request.clone(),
                 sched,
-                OrderMode::RowOrdered,
+                ScanOrder::RowOrdered,
             )?);
             let mut scanner = SyncPullScanner::new(scan, 1, Arc::clone(&drv) as _);
             while scanner.next_batch()?.is_some() {}
@@ -458,7 +458,7 @@ fn mid_scan_dynamic_filter_prunes_vortex_and_parquet_zones_with_zero_extra_leaf_
                 plan,
                 request.clone(),
                 sched,
-                OrderMode::RowOrdered,
+                ScanOrder::RowOrdered,
             )?);
             let mut scanner = SyncPullScanner::new(scan, 1, Arc::clone(&drv) as _);
             while scanner.next_batch()?.is_some() {}
@@ -488,7 +488,7 @@ fn mid_scan_dynamic_filter_prunes_vortex_and_parquet_zones_with_zero_extra_leaf_
             vx_plan,
             vx_request,
             vx_sched,
-            OrderMode::RowOrdered,
+            ScanOrder::RowOrdered,
         )?);
         let mut vx_stream =
             RecordBatchStream::new(Arc::clone(&vx_scan), 1, Arc::clone(&vx_drv) as _);
@@ -562,7 +562,7 @@ fn mid_scan_dynamic_filter_prunes_vortex_and_parquet_zones_with_zero_extra_leaf_
             pq_plan,
             pq_request,
             pq_sched,
-            OrderMode::RowOrdered,
+            ScanOrder::RowOrdered,
         )?);
         let mut pq_scanner =
             SyncPullScanner::new(Arc::clone(&pq_scan), 1, Arc::clone(&pq_drv) as _);
@@ -671,7 +671,7 @@ fn limit_100_early_cancel_stops_cleanly_with_bounded_io_and_zero_leaked_budget_p
                 Arc::clone(&plan),
                 request.clone(),
                 Arc::clone(&sched),
-                OrderMode::RowOrdered,
+                ScanOrder::RowOrdered,
             )?
             .with_row_limit(100)
             .start(),
@@ -730,7 +730,7 @@ fn limit_100_early_cancel_stops_cleanly_with_bounded_io_and_zero_leaked_budget_p
             drop_plan,
             request,
             drop_sched,
-            OrderMode::RowOrdered,
+            ScanOrder::RowOrdered,
         )?);
         {
             let mut stream = RecordBatchStream::new(Arc::clone(&drop_scan), 4, drop_drv as _);
@@ -827,7 +827,7 @@ fn heterogeneous_vortex_plus_parquet_concat_streams_identical_arrow_batches() ->
             async_concat,
             request.clone(),
             async_sched,
-            OrderMode::RowOrdered,
+            ScanOrder::RowOrdered,
         )?);
         let mut async_stream = RecordBatchStream::new(async_scan, 4, obj_driver as _);
         let mut stream_batches = Vec::new();
@@ -861,7 +861,7 @@ fn heterogeneous_vortex_plus_parquet_concat_streams_identical_arrow_batches() ->
             sync_concat,
             request,
             sync_sched,
-            OrderMode::RowOrdered,
+            ScanOrder::RowOrdered,
         )?);
         let mut pull_scanner = SyncPullScanner::new(sync_scan, 4, mem_driver as _);
         let mut pull_batches = Vec::new();
@@ -963,7 +963,7 @@ fn dynamic_filter_constant_zone_and_single_leaf() -> VortexResult<()> {
             plan,
             request,
             sched,
-            OrderMode::RowOrdered,
+            ScanOrder::RowOrdered,
         )?);
         let mut scanner = SyncPullScanner::new(scan, 1, drv as _);
         let mut total = 0;
@@ -1015,7 +1015,7 @@ fn dynamic_filter_constant_zone_and_single_leaf() -> VortexResult<()> {
         scandal::plan::Emit::project_all(leaf_plan.dtype()),
     )
     .with_skip_unselective_dynamic(false);
-    let leaf_scan = Arc::new(Scan::open(leaf_plan, leaf_request, OrderMode::RowOrdered)?);
+    let leaf_scan = Arc::new(Scan::open(leaf_plan, leaf_request, ScanOrder::RowOrdered)?);
     let mut leaf_scanner = SyncPullScanner::new(leaf_scan, 1, Arc::new(MemoryObjectDriver::new()));
     let rb = leaf_scanner
         .next_batch()?
@@ -1096,7 +1096,7 @@ fn multi_partition_shared_io_pump_and_sibling_early_drop_isolation() -> VortexRe
             zoned_vx,
             request,
             Arc::clone(&sched),
-            OrderMode::Unordered,
+            ScanOrder::Unordered,
         )?);
         let pump = SharedIoPump::new(Arc::clone(&sched), obj_driver as _);
 
@@ -1190,7 +1190,7 @@ fn multi_partition_shared_io_pump_and_sibling_early_drop_isolation() -> VortexRe
             pq_plan,
             request,
             Arc::clone(&sched),
-            OrderMode::Unordered,
+            ScanOrder::Unordered,
         )?);
         let pump = SharedIoPump::new(Arc::clone(&sched), Arc::clone(&local_drv) as _);
 
@@ -1254,7 +1254,7 @@ fn multi_partition_shared_io_pump_and_sibling_early_drop_isolation() -> VortexRe
             vx_plan1,
             request.clone(),
             Arc::clone(&sched),
-            OrderMode::RowOrdered,
+            ScanOrder::RowOrdered,
         )?);
         let mut p0 = PartitionStream::new(scan0, Arc::clone(&pump));
         let mut rows0 = 0usize;
@@ -1270,7 +1270,7 @@ fn multi_partition_shared_io_pump_and_sibling_early_drop_isolation() -> VortexRe
             vx_plan2,
             request,
             Arc::clone(&sched),
-            OrderMode::RowOrdered,
+            ScanOrder::RowOrdered,
         )?);
         let mut p1 = PartitionStream::new(scan1, Arc::clone(&pump));
         let mut rows1 = 0usize;

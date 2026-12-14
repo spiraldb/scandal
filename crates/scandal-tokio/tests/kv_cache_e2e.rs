@@ -65,7 +65,7 @@ mod kv_cache_e2e_suite {
         ObjectIdentity, ObjectSpec, PhysicalRead, Priority, ReadResult, ReadTarget,
     };
     use scandal::kernel::LateMaterializationMode;
-    use scandal::operator::scan::{OrderMode, Scan, ScanOptions, WorkerProgress};
+    use scandal::operator::scan::{Scan, ScanOptions, ScanOrder, WorkerProgress};
     use scandal::plan::{
         AggRequest, BoundExpression, ColMask, DeleteSource, DynamicExpressionSource, Emit, EvalCx,
         FieldMask, FieldMaskOps, FieldPath, FieldTable, IoCx, LazyLayout, LazyNode, LeafNode,
@@ -530,7 +530,7 @@ mod kv_cache_e2e_suite {
             Arc::clone(&fixture.plan),
             ScanRequest::from(Arc::clone(&program)),
             Arc::clone(&fixture.scheduler),
-            OrderMode::RowOrdered,
+            ScanOrder::RowOrdered,
         )?
         .with_options(opts.clone())
         .start();
@@ -566,7 +566,7 @@ mod kv_cache_e2e_suite {
             Arc::clone(&fixture.plan),
             ScanRequest::from(Arc::clone(&program)),
             Arc::clone(&fixture.scheduler),
-            OrderMode::RowOrdered,
+            ScanOrder::RowOrdered,
         )?
         .with_options(opts)
         .start();
@@ -610,7 +610,7 @@ mod kv_cache_e2e_suite {
             Arc::clone(&fixture.plan),
             ScanRequest::from(program_a),
             Arc::clone(&fixture.scheduler),
-            OrderMode::RowOrdered,
+            ScanOrder::RowOrdered,
         )?
         .with_options(opts.clone())
         .start();
@@ -633,7 +633,7 @@ mod kv_cache_e2e_suite {
             Arc::clone(&fixture.plan),
             ScanRequest::from(program_b),
             Arc::clone(&fixture.scheduler),
-            OrderMode::RowOrdered,
+            ScanOrder::RowOrdered,
         )?
         .with_options(opts)
         .start();
@@ -688,7 +688,7 @@ mod kv_cache_e2e_suite {
             Arc::clone(&fixture.plan),
             ScanRequest::from(program_a),
             Arc::clone(&fixture.scheduler),
-            OrderMode::RowOrdered,
+            ScanOrder::RowOrdered,
         )?
         .with_options(opts.clone())
         .start();
@@ -715,7 +715,7 @@ mod kv_cache_e2e_suite {
             Arc::clone(&fixture.plan),
             ScanRequest::from(program_b),
             Arc::clone(&fixture.scheduler),
-            OrderMode::RowOrdered,
+            ScanOrder::RowOrdered,
         )?
         .with_options(opts.clone())
         .start();
@@ -753,7 +753,7 @@ mod kv_cache_e2e_suite {
             Arc::clone(&fixture.plan),
             ScanRequest::from(program_c),
             Arc::clone(&fixture.scheduler),
-            OrderMode::RowOrdered,
+            ScanOrder::RowOrdered,
         )?
         .with_options(opts)
         .start();
@@ -799,7 +799,7 @@ mod kv_cache_e2e_suite {
     }
 
     #[tokio::test]
-    async fn incomplete_aggregate_retries_scout_and_morsel_before_caching_typed_null()
+    async fn incomplete_aggregate_retries_subtree_and_morsel_before_caching_typed_null()
     -> VortexResult<()> {
         let fixture = FourColFixture::build(1_000, "etag-incomplete-aggregate");
         let plan_id = fixture
@@ -836,7 +836,7 @@ mod kv_cache_e2e_suite {
                 Arc::clone(&lazy),
                 ScanRequest::from(Arc::clone(&program)),
                 Arc::clone(&fixture.scheduler),
-                OrderMode::Unordered,
+                ScanOrder::Unordered,
             )?
             .with_kv_cache(Arc::clone(&cache))
             .start())
@@ -917,7 +917,7 @@ mod kv_cache_e2e_suite {
             Arc::clone(&lazy_plan),
             ScanRequest::from(Arc::clone(&program)),
             Arc::clone(&fixture.scheduler),
-            OrderMode::Unordered,
+            ScanOrder::Unordered,
         )?
         .with_options(opts.clone())
         .start();
@@ -968,7 +968,7 @@ mod kv_cache_e2e_suite {
             Arc::clone(&lazy_plan),
             ScanRequest::from(Arc::clone(&program)),
             Arc::clone(&fixture.scheduler),
-            OrderMode::Unordered,
+            ScanOrder::Unordered,
         )?
         .with_options(opts)
         .start();
@@ -1005,7 +1005,7 @@ mod kv_cache_e2e_suite {
                 plan,
                 ScanRequest::from(Arc::clone(&program)),
                 Arc::clone(&fixture.scheduler),
-                OrderMode::Unordered,
+                ScanOrder::Unordered,
             )?
             .with_kv_cache(Arc::clone(&cache))
             .start();
@@ -1128,7 +1128,7 @@ mod kv_cache_e2e_suite {
             Arc::clone(&fix_v1.plan),
             ScanRequest::from(Arc::clone(&program)),
             Arc::clone(&fix_v1.scheduler),
-            OrderMode::RowOrdered,
+            ScanOrder::RowOrdered,
         )?
         .with_options(opts.clone())
         .start();
@@ -1139,7 +1139,7 @@ mod kv_cache_e2e_suite {
             Arc::clone(&fix_v2.plan),
             ScanRequest::from(Arc::clone(&program)),
             Arc::clone(&fix_v2.scheduler),
-            OrderMode::RowOrdered,
+            ScanOrder::RowOrdered,
         )?
         .with_options(opts.clone())
         .start();
@@ -1177,7 +1177,7 @@ mod kv_cache_e2e_suite {
             Arc::clone(&plan_del_1),
             ScanRequest::from(Arc::clone(&program)),
             Arc::clone(&fix_v1.scheduler),
-            OrderMode::RowOrdered,
+            ScanOrder::RowOrdered,
         )?
         .with_options(opts.clone())
         .start();
@@ -1194,7 +1194,7 @@ mod kv_cache_e2e_suite {
             plan_del_1,
             ScanRequest::from(Arc::clone(&program)),
             Arc::clone(&fix_v1.scheduler),
-            OrderMode::RowOrdered,
+            ScanOrder::RowOrdered,
         )?
         .with_options(opts.clone())
         .start();
@@ -1222,7 +1222,7 @@ mod kv_cache_e2e_suite {
                 plan,
                 ScanRequest::from(Arc::clone(&program)),
                 Arc::clone(&fix_v1.scheduler),
-                OrderMode::RowOrdered,
+                ScanOrder::RowOrdered,
             )?
             .with_options(opts.clone())
             .start();
@@ -1240,7 +1240,7 @@ mod kv_cache_e2e_suite {
             plan_del_2,
             ScanRequest::from(Arc::clone(&program)),
             Arc::clone(&fix_v1.scheduler),
-            OrderMode::RowOrdered,
+            ScanOrder::RowOrdered,
         )?
         .with_options(opts.clone())
         .start();
@@ -1273,7 +1273,7 @@ mod kv_cache_e2e_suite {
             Arc::clone(&plan_opaque_fresh),
             ScanRequest::from(Arc::clone(&program)),
             Arc::clone(&fix_opaque.scheduler),
-            OrderMode::RowOrdered,
+            ScanOrder::RowOrdered,
         )?
         .with_options(opaque_opts.clone())
         .start();
@@ -1291,7 +1291,7 @@ mod kv_cache_e2e_suite {
             plan_opaque_fresh,
             ScanRequest::from(Arc::clone(&program)),
             Arc::clone(&fix_opaque.scheduler),
-            OrderMode::RowOrdered,
+            ScanOrder::RowOrdered,
         )?
         .with_options(opaque_opts)
         .start();
@@ -1326,7 +1326,7 @@ mod kv_cache_e2e_suite {
             Arc::clone(&fix_v1.plan),
             ScanRequest::from(Arc::clone(&program_dyn)),
             Arc::clone(&fix_v1.scheduler),
-            OrderMode::RowOrdered,
+            ScanOrder::RowOrdered,
         )?
         .with_options(opts.clone())
         .start();
@@ -1343,7 +1343,7 @@ mod kv_cache_e2e_suite {
             Arc::clone(&fix_v1.plan),
             ScanRequest::from(program_dyn),
             Arc::clone(&fix_v1.scheduler),
-            OrderMode::RowOrdered,
+            ScanOrder::RowOrdered,
         )?
         .with_options(opts.clone())
         .start();
@@ -1388,7 +1388,7 @@ mod kv_cache_e2e_suite {
             Arc::clone(&fix_corrupt.plan),
             ScanRequest::from(Arc::clone(&program)),
             Arc::clone(&fix_corrupt.scheduler),
-            OrderMode::RowOrdered,
+            ScanOrder::RowOrdered,
         )?
         .with_options(opts)
         .start();
@@ -1417,7 +1417,7 @@ mod kv_cache_e2e_suite {
             Arc::clone(&fix_sh.plan),
             ScanRequest::from(Arc::clone(&program)),
             Arc::clone(&fix_sh.scheduler),
-            OrderMode::RowOrdered,
+            ScanOrder::RowOrdered,
         )?
         .with_options(sh_opts.clone())
         .start();
@@ -1435,7 +1435,7 @@ mod kv_cache_e2e_suite {
             Arc::clone(&fix_sh.plan),
             ScanRequest::from(Arc::clone(&program)),
             Arc::clone(&fix_sh.scheduler),
-            OrderMode::RowOrdered,
+            ScanOrder::RowOrdered,
         )?
         .with_options(sh_opts.clone())
         .start();
@@ -1455,7 +1455,7 @@ mod kv_cache_e2e_suite {
             Arc::clone(&fix_sh.plan),
             ScanRequest::from(program),
             Arc::clone(&fix_sh.scheduler),
-            OrderMode::RowOrdered,
+            ScanOrder::RowOrdered,
         )?
         .with_options(sh_opts)
         .start();
@@ -1641,7 +1641,7 @@ mod kv_cache_e2e_suite {
             let scan1 = rt1.open_scan(
                 plan1,
                 scandal::operator::scan::ScanRequest::from(program1),
-                OrderMode::RowOrdered,
+                ScanOrder::RowOrdered,
             )?;
             let out1 = drive_runtime_scan_i64(&rt1, &scan1).await?;
             assert_eq!(out1, expected_vals);
@@ -1683,7 +1683,7 @@ mod kv_cache_e2e_suite {
         let scan2 = rt2.open_scan(
             plan2,
             scandal::operator::scan::ScanRequest::from(program2),
-            OrderMode::RowOrdered,
+            ScanOrder::RowOrdered,
         )?;
         let out2 = drive_runtime_scan_i64(&rt2, &scan2).await?;
 
@@ -1727,7 +1727,7 @@ mod kv_cache_e2e_suite {
         let scan3 = rt3.open_scan(
             plan3,
             scandal::operator::scan::ScanRequest::from(program3),
-            OrderMode::RowOrdered,
+            ScanOrder::RowOrdered,
         )?;
         let out3 = drive_runtime_scan_i64(&rt3, &scan3).await?;
         assert_eq!(out3, pure_vals);
@@ -1745,7 +1745,7 @@ mod kv_cache_e2e_suite {
         let scan4 = rt4.open_scan(
             plan4,
             scandal::operator::scan::ScanRequest::from(program4),
-            OrderMode::RowOrdered,
+            ScanOrder::RowOrdered,
         )?;
         let out4 = drive_runtime_scan_i64(&rt4, &scan4).await?;
         assert_eq!(
@@ -1795,7 +1795,7 @@ mod kv_cache_e2e_suite {
         let scan5 = rt5.open_scan(
             plan5,
             scandal::operator::scan::ScanRequest::from(program5),
-            OrderMode::RowOrdered,
+            ScanOrder::RowOrdered,
         )?;
         let out5 = drive_runtime_scan_i64(&rt5, &scan5).await?;
         assert_eq!(out5, os_vals);

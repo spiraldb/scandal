@@ -132,7 +132,7 @@ fn pioneer_priority_beats_prefetch_and_announce_coalesces_with_detach_on_retain(
 
     scope.flush(&mut session);
 
-    let queued = sched.admission();
+    let queued = sched.resource_snapshot();
     assert_eq!((queued.queued_reads, queued.queued_bytes), (2, 8192));
     assert_eq!(queued.submitted_bytes, 0);
     assert_eq!(queued.retained_bytes, 0);
@@ -143,7 +143,7 @@ fn pioneer_priority_beats_prefetch_and_announce_coalesces_with_detach_on_retain(
     assert_eq!(phys[0].priority, Priority::Pioneer);
     assert_eq!(phys[0].read.len(), 512 * 1024);
 
-    let dispatched = sched.admission();
+    let dispatched = sched.resource_snapshot();
     assert_eq!(
         (dispatched.queued_reads, dispatched.queued_bytes),
         (1, 4096)
@@ -159,7 +159,7 @@ fn pioneer_priority_beats_prefetch_and_announce_coalesces_with_detach_on_retain(
         Ok(ReadResult::new(BufferHandle::new_host(giant_buf), None)),
     );
 
-    let completed = sched.admission();
+    let completed = sched.resource_snapshot();
     assert_eq!(completed.submitted_bytes, 0);
     // Sparse announcements keep their detached slices without pinning the
     // parent slab as well.
@@ -196,7 +196,7 @@ fn pioneer_priority_beats_prefetch_and_announce_coalesces_with_detach_on_retain(
     );
 
     drop(scope);
-    assert_eq!(sched.admission().retained_bytes, 0);
+    assert_eq!(sched.resource_snapshot().retained_bytes, 0);
     assert_eq!(budget.resident_bytes(), 4096);
     drop(hit_out);
     assert_eq!(budget.total_bytes(), 0);
@@ -431,7 +431,7 @@ fn shared_scope_retains_multi_morsel_segment_across_sibling_sessions_in_zero_ext
     assert_eq!(sched.take_reads(4, &mut phys), 0);
 
     drop(scope);
-    assert_eq!(sched.admission().retained_bytes, 0);
+    assert_eq!(sched.resource_snapshot().retained_bytes, 0);
     drop((batch1, batch3));
     assert_eq!(budget.resident_bytes(), 65_536);
     drop(batch2);
@@ -617,7 +617,7 @@ fn bounded_lookahead_admits_smaller_read_behind_oversized_head() {
         b.add_fetch(ReadTarget::new(obj, ByteRead::range(20_000, 1)));
         drop(scope.submit_batch(&mut session, b, Priority::Demand));
     }
-    assert_eq!(sched.admission().queued_reads, 2);
+    assert_eq!(sched.resource_snapshot().queued_reads, 2);
     let _ = session.submit(ReadTarget::new(obj, ByteRead::range(30_000, 2048)), intent);
     scope.flush(&mut session);
 

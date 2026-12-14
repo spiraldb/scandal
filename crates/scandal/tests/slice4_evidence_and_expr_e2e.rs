@@ -39,7 +39,7 @@ use scandal::io::{
 };
 use scandal::kernel::CoalesceConfig;
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{OrderMode, Scan, WorkerProgress};
+use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
 use scandal::plan::{
     Arity, BoundExpression, ChildName, ColMask, EvalCx, EvidenceCost, ExecutionArgs, FieldId,
     FieldMask, FieldMaskOps, FieldTable, IndexEvidence, IoCx, LeafNode, NumericOperator, Plan,
@@ -438,7 +438,7 @@ fn external_scalar_fn_in_filter_and_project_with_compound_expr_and_dynamic_sourc
         root,
         ScanRequest::from(program),
         Arc::clone(&sched),
-        OrderMode::RowOrdered,
+        ScanOrder::RowOrdered,
     )?;
     let (batches, _) = drive_scan(&scan, &sched)?;
 
@@ -625,7 +625,7 @@ fn run_indexed_scan_case(
         root,
         ScanRequest::from(program),
         Arc::clone(&sched),
-        OrderMode::RowOrdered,
+        ScanOrder::RowOrdered,
     )?;
     let (batches, phys_ranges) = drive_scan(&scan, &sched)?;
     let k_phys_gets = phys_ranges
@@ -989,7 +989,7 @@ fn multi_child_concat_bare_leaf_and_nested_never_skip_filter_conjuncts() -> Vort
         wrapped_concat,
         ScanRequest::from(program_concat),
         Arc::clone(&sched),
-        OrderMode::RowOrdered,
+        ScanOrder::RowOrdered,
     )?;
     let (batches_concat, _) = drive_scan(&scan_concat, &sched)?;
     let mut got_concat = Vec::new();
@@ -1021,7 +1021,7 @@ fn multi_child_concat_bare_leaf_and_nested_never_skip_filter_conjuncts() -> Vort
         bare_prim,
         ScanRequest::from(program_prim),
         Arc::clone(&sched),
-        OrderMode::RowOrdered,
+        ScanOrder::RowOrdered,
     )?;
     let (batches_prim, _) = drive_scan(&scan_prim, &sched)?;
     let mut got_prim = Vec::new();
@@ -1051,7 +1051,7 @@ fn multi_child_concat_bare_leaf_and_nested_never_skip_filter_conjuncts() -> Vort
         bare_struct_leaf,
         ScanRequest::from(program_bare_st),
         Arc::clone(&sched),
-        OrderMode::RowOrdered,
+        ScanOrder::RowOrdered,
     )?;
     let (batches_bare_st, _) = drive_scan(&scan_bare_st, &sched)?;
     let mut got_bare_st = Vec::new();
@@ -1102,7 +1102,7 @@ fn multi_child_concat_bare_leaf_and_nested_never_skip_filter_conjuncts() -> Vort
         nested_plan,
         ScanRequest::from(program_nested),
         Arc::clone(&sched_nested),
-        OrderMode::RowOrdered,
+        ScanOrder::RowOrdered,
     )?;
     let (batches_nested, _) = drive_scan(&scan_nested, &sched_nested)?;
     let mut got_nested = Vec::new();
@@ -1174,7 +1174,7 @@ fn async_and_failing_delete_source_never_drop_deletes_or_errors() -> VortexResul
         outer_del,
         ScanRequest::from(Arc::clone(&program)),
         Arc::clone(&sched1),
-        OrderMode::RowOrdered,
+        ScanOrder::RowOrdered,
     )?;
     let (batches_ok, _) = drive_scan(&scan_ok, &sched1)?;
     let mut got_ok = Vec::new();
@@ -1201,7 +1201,7 @@ fn async_and_failing_delete_source_never_drop_deletes_or_errors() -> VortexResul
         fail_plan,
         ScanRequest::from(Arc::clone(&program)),
         Arc::clone(&sched1),
-        OrderMode::RowOrdered,
+        ScanOrder::RowOrdered,
     )?;
     let mut w_fail = scan_fail.worker();
     let mut emitted_before_err = 0usize;
@@ -1245,7 +1245,7 @@ fn async_and_failing_delete_source_never_drop_deletes_or_errors() -> VortexResul
         zero_plan,
         ScanRequest::from(program),
         sched_zero,
-        OrderMode::RowOrdered,
+        ScanOrder::RowOrdered,
     )?;
     let mut w_zero = scan_zero.worker();
     let err_zero = w_zero

@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::*;
 use crate::host::ReadAck;
-use crate::io::{IoAdmission, IoRequest, IoScope, PhysicalReadId, ReadBatch};
+use crate::io::{IoRequest, IoResourceSnapshot, IoScope, PhysicalReadId, ReadBatch};
 
 mod cases;
 
@@ -79,7 +79,7 @@ impl Model {
             .collect()
     }
 
-    fn admission(&self, scheduler: usize) -> IoAdmission {
+    fn resource_snapshot(&self, scheduler: usize) -> IoResourceSnapshot {
         let queued_reads = self.queued(scheduler).len();
         let submitted_reads = self
             .flights
@@ -91,7 +91,7 @@ impl Model {
             .values()
             .filter(|k| k.scheduler == scheduler)
             .collect::<BTreeSet<_>>();
-        IoAdmission {
+        IoResourceSnapshot {
             queued_reads,
             queued_bytes: SIZE * queued_reads,
             submitted_reads,
@@ -294,8 +294,8 @@ impl Run {
         }
         for (scheduler, io) in self.io.iter().enumerate() {
             assert_eq!(
-                io.admission(),
-                self.model.admission(scheduler),
+                io.resource_snapshot(),
+                self.model.resource_snapshot(scheduler),
                 "{:?}",
                 self.model
             );
@@ -307,7 +307,7 @@ impl Run {
                 let key = Key { scheduler, object };
                 let request = IoRequest::new(target, IoIntent::Fetch(Priority::Demand));
                 assert_eq!(
-                    io.read_is_resident(request),
+                    io.read_residency_hint(request),
                     self.model.cache.values().any(|&cached| cached == key),
                     "{key:?}"
                 );

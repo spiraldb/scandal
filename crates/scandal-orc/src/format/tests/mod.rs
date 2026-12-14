@@ -16,7 +16,7 @@ use scandal::format::{ExpansionRequest, FileFormat};
 use scandal::host::{HostIoDriver, MemoryObjectDriver};
 use scandal::io::{IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, PhysicalRead};
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{OrderMode, Scan, WorkerProgress};
+use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
 use scandal::plan::IoCx;
 use scandal::plan::LazyNode;
 use vortex_array::ArrayRef;
@@ -215,7 +215,7 @@ impl Fixture {
             Arc::clone(&plan.plan),
             host_request.clone(),
             Arc::clone(&self.scheduler),
-            OrderMode::RowOrdered,
+            ScanOrder::RowOrdered,
         )?;
         let mut worker = scan.worker();
         let mut batches = Vec::new();

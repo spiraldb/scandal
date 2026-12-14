@@ -17,7 +17,7 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use scandal::compile::ScanProgram;
 use scandal::io::IoRequest;
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{OrderMode, Scan, WorkerProgress};
+use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
 use scandal::plan::{
     AggRequest, AggregateFnVTableExt, EvalCx, FieldId, FieldMask, FieldMaskOps, FieldTable, IoCx,
     LeafNode, NumericalAggregateOpts, Plan, ReadBuffers, RowSet, ZoneBounds, ZoneSelection,
@@ -183,7 +183,7 @@ fn missing_or_unindexed_sibling_does_not_force_a_covered_column_read() -> Vortex
         let scan = Scan::open(
             Arc::new(plan),
             ScanRequest::from(Arc::new(query)),
-            OrderMode::Unordered,
+            ScanOrder::Unordered,
         )?;
         let mut worker = scan.worker();
         for step in 0..256 {

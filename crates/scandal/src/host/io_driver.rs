@@ -619,12 +619,12 @@ mod tests {
                 .poll(&mut Context::from_waker(Waker::noop()))
                 .is_pending()
         );
-        let before = scheduler.admission();
+        let before = scheduler.resource_snapshot();
         assert_eq!((before.submitted_reads, before.submitted_bytes), (2, 128));
         assert!(scheduler.unregister(objects[0]));
         assert_eq!(scheduler.in_flight_reads(), 2);
         drop(drive);
-        let after = scheduler.admission();
+        let after = scheduler.resource_snapshot();
         assert_eq!((after.submitted_reads, after.submitted_bytes), (0, 0));
         let mut completions = Vec::new();
         assert_eq!(session.poll_completions(&mut completions), 2);

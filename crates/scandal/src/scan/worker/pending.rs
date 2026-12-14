@@ -93,7 +93,7 @@ impl ScanWorker {
                         }
                         self.registration
                             .frontier
-                            .publish(subtree, self.priority_order.as_ref());
+                            .publish(subtree, self.subtree_ranking.as_ref());
                     }
                     return Ok(true);
                 }

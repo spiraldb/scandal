@@ -16,7 +16,7 @@ use scandal::host::{HostIoDriver, MemoryObjectDriver};
 use scandal::io::{ByteRead, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
 use scandal::kernel::ObjectLatencyProfile;
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{EvidencePolicy, OrderMode, Scan, ScanOptions, WorkerProgress};
+use scandal::operator::scan::{EvidencePolicy, Scan, ScanOptions, ScanOrder, WorkerProgress};
 use scandal::plan::{ColMask, CompareOperator, FieldId, IoCx, LazyNode, Plan, bound, col, dynamic};
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::struct_::StructArrayExt;
@@ -131,7 +131,7 @@ impl Trace {
                             held.ok_or_else(|| vortex_err!("missing pending Bloom read"))?;
                         let io = scan.scheduler();
                         assert!(io.retire_if_unused(id));
-                        assert_eq!(io.admission().submitted_reads, 1);
+                        assert_eq!(io.resource_snapshot().submitted_reads, 1);
                         let bloom = &trace.reads[0];
                         assert_eq!(
                             io.in_flight_bytes(),
@@ -306,13 +306,17 @@ fn trial(bytes: &Bytes, policy: EvidencePolicy, count: bool) -> VortexResult<()>
     }
     let (plan, gets, _) = run_sans_io(&scheduler, bytes, file.plan_file(&request, &mut io))?;
     assert_eq!(gets, 0, "planning must leave both index tiers cold");
-    assert_eq!(scheduler.admission().queued_reads, 0, "plan queued a read");
+    assert_eq!(
+        scheduler.resource_snapshot().queued_reads,
+        0,
+        "plan queued a read"
+    );
     assert_eq!(plan.plan.estimated_physical_rows(), 128);
     let scan = Scan::builder_with_scheduler(
         plan.plan,
         base_request,
         Arc::clone(&scheduler),
-        OrderMode::RowOrdered,
+        ScanOrder::RowOrdered,
     )?
     .with_options(ScanOptions::new().with_evidence_policy(policy))
     .with_session(ParquetSession::new())
@@ -326,7 +330,7 @@ fn trial(bytes: &Bytes, policy: EvidencePolicy, count: bool) -> VortexResult<()>
         trace.reads.len(),
         trace.bytes()
     );
-    let wait = policy == EvidencePolicy::AlwaysWait;
+    let wait = policy == EvidencePolicy::WaitForEvidence;
     trace.check_reads(metadata, wait)?;
     let expected = if count && wait {
         IndexProbeCounts {
@@ -344,7 +348,7 @@ fn trial(bytes: &Bytes, policy: EvidencePolicy, count: bool) -> VortexResult<()>
 fn waiting_for_high_bit_u64_bloom_skips_rejected_group_page_indexes() -> VortexResult<()> {
     let bytes = write_file()?;
     for count in [false, true] {
-        trial(&bytes, EvidencePolicy::AlwaysWait, count)?;
+        trial(&bytes, EvidencePolicy::WaitForEvidence, count)?;
     }
     Ok(())
 }
@@ -353,7 +357,7 @@ fn waiting_for_high_bit_u64_bloom_skips_rejected_group_page_indexes() -> VortexR
 fn bypassing_bloom_reads_both_groups_and_keeps_the_residual() -> VortexResult<()> {
     let bytes = write_file()?;
     for count in [false, true] {
-        trial(&bytes, EvidencePolicy::AlwaysRead, count)?;
+        trial(&bytes, EvidencePolicy::SkipOptionalEvidence, count)?;
     }
     Ok(())
 }
@@ -381,7 +385,7 @@ fn adaptive_probe_prices_the_extra_round_trip_for_an_isolated_group() -> VortexR
             Arc::new(Plan::Lazy(Arc::new(file))),
             request,
             scheduler,
-            OrderMode::RowOrdered,
+            ScanOrder::RowOrdered,
         )?
         .with_options(ScanOptions::new().with_evidence_policy(EvidencePolicy::Adaptive))
         .with_session(ParquetSession::new())
@@ -432,10 +436,10 @@ fn membership_arriving_during_page_index_io_revisits_the_selected_group() -> Vor
         Arc::new(Plan::Lazy(Arc::new(file))),
         request,
         scheduler,
-        OrderMode::RowOrdered,
+        ScanOrder::RowOrdered,
     )?
     .with_index_probes(Arc::clone(&counters))
-    .with_options(ScanOptions::new().with_evidence_policy(EvidencePolicy::AlwaysWait))
+    .with_options(ScanOptions::new().with_evidence_policy(EvidencePolicy::WaitForEvidence))
     .with_session(ParquetSession::new())
     .start();
 

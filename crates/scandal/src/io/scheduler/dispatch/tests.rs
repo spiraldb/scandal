@@ -65,7 +65,7 @@ fn callback_can_retire_or_replace_the_seed_during_admission() {
         assert_eq!(sched.take_reads(1, &mut reads), 0);
         assert!(matches!(batch.poll(), ReadBatchStep::Ready(Err(_))));
         let replacement_consumer = rx.try_recv().ok();
-        assert_eq!(sched.admission().queued_reads, usize::from(!retire));
+        assert_eq!(sched.resource_snapshot().queued_reads, usize::from(!retire));
         assert_eq!(host.charged.load(Ordering::Relaxed), 0);
         if !retire {
             assert_eq!(sched.take_reads(1, &mut reads), 1);
@@ -170,7 +170,7 @@ fn concurrent_sub_shards_share_slots_and_refund_losing_reservations() {
         });
         let mut reads: Vec<_> = outputs.into_iter().flatten().collect();
         assert_eq!(reads.len(), 1);
-        assert_eq!(sched.admission().queued_reads, N - 1);
+        assert_eq!(sched.resource_snapshot().queued_reads, N - 1);
         assert_eq!(budget.in_use_bytes(), 4096);
 
         // Each completion must make the next seed dispatchable without another flush.
@@ -183,7 +183,7 @@ fn concurrent_sub_shards_share_slots_and_refund_losing_reservations() {
         }
         assert_eq!(sched.in_flight_reads(), 0);
         assert_eq!(sched.in_flight_bytes(), 0);
-        assert_eq!(sched.admission().queued_reads, 0);
+        assert_eq!(sched.resource_snapshot().queued_reads, 0);
         let mut completions = Vec::new();
         assert_eq!(session.poll_completions(&mut completions), N);
         drop(completions);
@@ -357,7 +357,7 @@ fn idle_window_does_not_subsidize_coalescing_gaps() {
             assert_eq!(out[0].read, ByteRead::range(0, size));
             let sibling_seeded = intent != IoIntent::Prefetch || size <= 8;
             assert_eq!(
-                scheduler.admission().queued_reads,
+                scheduler.resource_snapshot().queued_reads,
                 usize::from(sibling_seeded)
             );
             scheduler.complete(

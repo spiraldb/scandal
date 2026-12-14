@@ -40,7 +40,8 @@ pub use self::layout::Layout;
 pub use self::parts::PlanPart;
 pub(crate) use self::parts::expand_whole;
 pub use self::request::{
-    ExpansionRequest, LayoutHints, LayoutRequirements, OrderedScanHint, PrunedZones, ZoneOrderHint,
+    ExpansionRequest, LayoutHints, LayoutRequirements, OrderedScanRequirement, PrunedZones,
+    ZoneRankingHint,
 };
 pub(crate) use self::request::{OpenSnapshot, SubtreeRequest};
 pub use self::zones::{FileZone, FileZones, ZoneAnswerCache, ZoneAnswers, ZoneGrain};

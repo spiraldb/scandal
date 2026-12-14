@@ -88,7 +88,7 @@ mod tests {
 
     use crate::ScanRequest;
     use crate::compile::ScanProgram;
-    use crate::format::{LayoutRequirements, OrderedScanHint};
+    use crate::format::{LayoutRequirements, OrderedScanRequirement};
     use crate::io::{IoLimits, IoScheduler};
     use crate::plan::combinators::ConstantLeaf;
     use crate::plan::{DeleteSource, FieldId, IoCx, Plan, PreloadedDeletes, RowSet};
@@ -128,7 +128,7 @@ mod tests {
         for preload_deletes in [false, true] {
             let request = ScanRequest::from(Arc::clone(&program))
                 .with_requirements(LayoutRequirements {
-                    ordered: Some(OrderedScanHint {
+                    ordered: Some(OrderedScanRequirement {
                         column: FieldId(0),
                         descending: false,
                         verify_within_zones: false,

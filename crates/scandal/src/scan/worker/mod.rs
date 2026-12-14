@@ -90,7 +90,7 @@ use super::compute::{
     PendingNestedNode, PlanPath, ReadGoal, ReadyCompute, WorkerExecutor, WorkerProgress,
     WorkerStep, col_mask_contains_path, masks_for_plan, peel_dict_plan, resolve_path_in_plan,
 };
-use super::driver::{OutputControl, PriorityOrder, SharedScan, WorkerRegistration};
+use super::driver::{OutputControl, SharedScan, SubtreeRanking, WorkerRegistration};
 use super::frontier::{
     DiscoveryGuard, PartitionRun, PendingSubtree, SatisfactionBySlot, SubtreeContext,
     SubtreeSelection, WorkerReductionPhase, ZoneRecheck,
@@ -100,7 +100,7 @@ use super::steal::StealableTask;
 use super::planner::Planner;
 use super::planner::progress::{PruningEvidence, PruningResult};
 
-use super::scheduling::turn::RunScheduler;
+use super::scheduling::turn::WorkerScheduler;
 
 /// Per-worker deterministic execution & pruning counters.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -165,7 +165,7 @@ pub(super) struct UnnestElemZonesTaskArgs {
 enum LazyStep {
     Metadata,
     Prefetch,
-    Expand(Option<super::compute::PendingResultCacheMeta>),
+    Expand(Option<super::compute::ResultCacheCandidate>),
 }
 
 #[derive(Debug)]
@@ -236,7 +236,7 @@ enum MorselResumePoint {
         codes_plan: Arc<Plan>,
         share_id: ShareId,
         cached: CachedDictFilter,
-        kv_store_meta: Option<super::compute::PendingResultCacheMeta>,
+        kv_store_meta: Option<super::compute::ResultCacheCandidate>,
     },
     DistinctDictValues {
         values_plan: Arc<Plan>,
@@ -327,7 +327,7 @@ impl WorkerTask {
     }
 
     #[inline]
-    fn is_scout_lazy(&self) -> bool {
+    fn counts_as_pending_open(&self) -> bool {
         matches!(
             self,
             Self::PendingNodeTask {
@@ -339,7 +339,7 @@ impl WorkerTask {
             Self::PendingKv {
                 pending,
                 ..
-            } if pending.is_scout_lazy()
+            } if pending.counts_as_pending_open()
         )
     }
 }
@@ -379,7 +379,7 @@ pub struct ScanWorker {
     reduction_row_count: Option<u64>,
     io_session: IoSession,
     io_dirty: bool,
-    scheduling: RunScheduler,
+    scheduling: WorkerScheduler,
     flushed_telemetry: HostScanTelemetry,
     slots: Vec<WorkerTask>,
     wake_queue: Arc<WaitQueue>,
@@ -396,12 +396,12 @@ pub struct ScanWorker {
     reduction: ReductionOutput,
     accumulators: AccumulatorSet,
     exec_ctx: ExecutionCtx,
-    priority_order: Option<PriorityOrder>,
+    subtree_ranking: Option<SubtreeRanking>,
     chunking: Chunking,
     evidence_policy: super::EvidencePolicy,
     late_mat_gate: LateMatCostGate,
     kv_cache: Option<Arc<ScanKvCache>>,
-    max_concurrent_lazy_scouts: usize,
+    target_pending_opens_per_worker: usize,
     // Retire after the handoff and every private worker field.
     registration: WorkerRegistration,
 }
@@ -426,7 +426,7 @@ impl ScanWorker {
     #[must_use]
     pub(in crate::scan) fn bind(
         registration: WorkerRegistration,
-        priority_order: Option<PriorityOrder>,
+        subtree_ranking: Option<SubtreeRanking>,
         root: &Plan,
     ) -> Self {
         let shared_scan = &registration.shared_scan;
@@ -458,7 +458,7 @@ impl ScanWorker {
             planner,
             io_session,
             io_dirty: false,
-            scheduling: RunScheduler::default(),
+            scheduling: WorkerScheduler::default(),
             flushed_telemetry: HostScanTelemetry::default(),
             slots: Vec::with_capacity(4),
             wake_queue,
@@ -470,12 +470,12 @@ impl ScanWorker {
             reduction: ReductionOutput::new(program, shared_scan.partials.clone()),
             accumulators: AccumulatorSet::new(program.aggregates()),
             exec_ctx,
-            priority_order,
+            subtree_ranking,
             chunking: shared_scan.options.chunking,
             late_mat_gate: shared_scan.options.late_mat_gate,
             evidence_policy: shared_scan.options.evidence_policy,
             kv_cache: shared_scan.options.kv_cache.clone(),
-            max_concurrent_lazy_scouts: shared_scan.options.max_concurrent_lazy_scouts,
+            target_pending_opens_per_worker: shared_scan.options.target_pending_opens_per_worker,
             registration,
         }
     }
@@ -724,7 +724,7 @@ impl ScanWorker {
         self.slots.clear();
         self.registration.deque.clear();
         self.io_dirty = false;
-        self.scheduling = RunScheduler::default();
+        self.scheduling = WorkerScheduler::default();
     }
 
     #[inline]
@@ -1336,7 +1336,7 @@ impl ScanWorker {
             //    what is already available without waiting for unrelated `UnlockIo` compute.
             let admitted = self.advance_subtrees(&mut fuel)?;
             let flushed = self.flush_io_if_dirty();
-            if self.scheduling.stopped == Some(super::AdmissionStop::PublishReads) {
+            if self.scheduling.stop_reason == Some(super::SchedulingStopReason::PublishReads) {
                 return Ok(ReadyStep::Report(WorkerProgress::Yield));
             }
             if !self.ready_batches.is_empty() || (flushed && self.poll_slots()?) {

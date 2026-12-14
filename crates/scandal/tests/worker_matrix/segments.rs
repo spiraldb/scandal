@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{OrderMode, Scan, WorkerProgress};
+use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
 use scandal::plan::{Plan, RowIdLeaf, RowSet, gt, lit, lt, or, root};
 use scandal::split::ResolvedDeleteSource;
 use vortex_array::ExecutionCtx;
@@ -35,7 +35,7 @@ fn ordered_groups_survive_independent_partitioning_and_filtering() -> VortexResu
         });
         let keep = or(lt(root(), lit(7_u64)), gt(root(), lit(14_u64))).bind(&ID)?;
         let request = ScanRequest::new(Some(keep), scandal::plan::Emit::project_all(&ID));
-        for mode in [OrderMode::RowOrdered, OrderMode::Reverse] {
+        for mode in [ScanOrder::RowOrdered, ScanOrder::Reverse] {
             let mut expected = vec![
                 vec![0, 1],
                 vec![5, 6],
@@ -43,7 +43,7 @@ fn ordered_groups_survive_independent_partitioning_and_filtering() -> VortexResu
                 vec![20],
                 vec![23, 26, 27, 28, 29, 30],
             ];
-            if mode == OrderMode::Reverse {
+            if mode == ScanOrder::Reverse {
                 expected.reverse();
                 for rows in &mut expected {
                     rows.reverse();
@@ -85,7 +85,7 @@ fn one_morsel_keeps_its_remaining_segments_available_to_a_replacement_worker() -
     let scan = Scan::builder(
         RowIdLeaf::new(0, width).into_plan(),
         ScanRequest::new(None, scandal::plan::Emit::project_all(&ID)),
-        OrderMode::Reverse,
+        ScanOrder::Reverse,
     )?
     .start_segmented_output((0..width).map(|_| 1))?;
     let mut ctx = ExecutionCtx::new(scan.session().clone());
@@ -110,10 +110,10 @@ fn one_morsel_keeps_its_remaining_segments_available_to_a_replacement_worker() -
             1,
             "a single suspended batch must not queue every slice"
         );
-        assert!(scan.admission().ordered_bytes > 0);
+        assert!(scan.resource_snapshot().ordered_bytes > 0);
     }
     scan.cancel();
     assert!(scan.shared_work_exhausted());
-    assert_eq!(scan.admission().ordered_bytes, 0);
+    assert_eq!(scan.resource_snapshot().ordered_bytes, 0);
     Ok(())
 }

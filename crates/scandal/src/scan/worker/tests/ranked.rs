@@ -1,7 +1,7 @@
 use super::*;
 use crate::compile::evidence::ZoneFacts;
 use crate::plan::MetadataRequest;
-use crate::scan::PriorityOrder;
+use crate::scan::SubtreeRanking;
 
 #[derive(Debug)]
 struct RankedZones;
@@ -105,10 +105,10 @@ fn strongest_zone_runs_first_without_rescoring_sibling_partitions() -> VortexRes
             input,
             ScanRequest::new(None, crate::plan::Emit::project_all(&dtype)),
             Arc::clone(&scheduler),
-            OrderMode::Unordered,
+            ScanOrder::Unordered,
         )?
-        .with_priority_order(
-            PriorityOrder::descending(col("x").bind(&dtype)?).with_min_zone_rows(1),
+        .with_subtree_ranking(
+            SubtreeRanking::descending(col("x").bind(&dtype)?).with_min_zone_rows(1),
         )
         .start();
         let rows = drain_scan_i64(&scan, &scheduler)?;
@@ -127,7 +127,7 @@ fn selected_lazy_partition_cannot_renumber_its_survivors() -> VortexResult<()> {
         declared: 3,
         summaries: Arc::default(),
     })));
-    for order in [OrderMode::Unordered, OrderMode::RowOrdered] {
+    for order in [ScanOrder::Unordered, ScanOrder::RowOrdered] {
         let input = Arc::new(Plan::Deleted {
             data: Plan::try_from_partitions(dtype.clone(), vec![source.clone()])?,
             deletes: Arc::new(StaticDeleteSource(RowSet::from_indices(vec![0, 2]))),
@@ -219,7 +219,7 @@ fn ranked_claims_bound_startup_and_visit_unknowns_once_across_windows() -> Vorte
         ),
         Nullability::NonNullable,
     );
-    let window = PriorityOrder::WINDOW;
+    let window = SubtreeRanking::WINDOW;
     for files in [false, true] {
         for count in [window * 10 + 3, 1_000_000_000] {
             let source = Arc::new_cyclic(|owner| RankedSource {
@@ -240,9 +240,9 @@ fn ranked_claims_bound_startup_and_visit_unknowns_once_across_windows() -> Vorte
                 input,
                 ScanRequest::new(None, crate::plan::Emit::project_all(&dtype)),
                 scheduler.clone(),
-                OrderMode::Unordered,
+                ScanOrder::Unordered,
             )?
-            .with_priority_order(PriorityOrder::descending(col("x").bind(&dtype)?));
+            .with_subtree_ranking(SubtreeRanking::descending(col("x").bind(&dtype)?));
             let limited = count == 1_000_000_000;
             let scan = if limited {
                 builder.with_row_limit(1)
@@ -271,7 +271,7 @@ fn ranked_claims_bound_startup_and_visit_unknowns_once_across_windows() -> Vorte
 }
 
 #[test]
-fn ranked_window_handoff_releases_the_only_file_grant() -> VortexResult<()> {
+fn ranked_window_handoff_releases_the_only_file_permit() -> VortexResult<()> {
     let dtype = DType::Struct(
         StructFields::new(
             FieldNames::from(["x"]),
@@ -279,7 +279,7 @@ fn ranked_window_handoff_releases_the_only_file_grant() -> VortexResult<()> {
         ),
         Nullability::NonNullable,
     );
-    let window = PriorityOrder::WINDOW;
+    let window = SubtreeRanking::WINDOW;
     let count = window * 2 + 3;
     let source = Arc::new_cyclic(|owner| RankedSource {
         owner: owner.clone(),
@@ -316,17 +316,17 @@ fn ranked_window_handoff_releases_the_only_file_grant() -> VortexResult<()> {
         Plan::try_from_partitions(dtype.clone(), files)?,
         ScanRequest::new(None, crate::plan::Emit::project_all(&dtype)),
         Arc::new(IoScheduler::new(IoLimits::default(), None)),
-        OrderMode::Unordered,
+        ScanOrder::Unordered,
     )?
-    .with_options(ScanOptions::new().with_max_scan_lazy_scouts(1))
-    .with_priority_order(PriorityOrder::descending(col("x").bind(&dtype)?))
+    .with_options(ScanOptions::new().with_max_active_files_per_scan(1))
+    .with_subtree_ranking(SubtreeRanking::descending(col("x").bind(&dtype)?))
     .with_expected_workers(2)
     .start();
     let mut worker = scan.worker();
     let mut peer = Some(scan.worker());
     let mut rows = Vec::new();
     let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
-    // Both files are resident. No external completion can unblock a leaked grant.
+    // Both files are resident. No external completion can unblock a leaked file permit.
     for _ in 0..count * 10 {
         match worker.step()? {
             WorkerProgress::Batch(arr) => {
@@ -339,7 +339,7 @@ fn ranked_window_handoff_releases_the_only_file_grant() -> VortexResult<()> {
                 );
                 if rows.len() == window {
                     worker = peer.take().unwrap();
-                    assert_eq!(scan.admission().active_file_count, 1);
+                    assert_eq!(scan.resource_snapshot().active_file_count, 1);
                 }
             }
             WorkerProgress::Yield | WorkerProgress::Blocked(_) => continue,
@@ -349,8 +349,8 @@ fn ranked_window_handoff_releases_the_only_file_grant() -> VortexResult<()> {
                 assert_eq!(source.built.load(Ordering::Relaxed), count);
                 rows.sort_unstable();
                 assert_eq!(rows, (-1..count as i64).collect::<Vec<_>>());
-                assert_eq!(scan.admission().peak_file_count, 1);
-                assert_eq!(scan.admission().active_file_count, 0);
+                assert_eq!(scan.resource_snapshot().peak_file_count, 1);
+                assert_eq!(scan.resource_snapshot().active_file_count, 0);
                 return Ok(());
             }
         }
@@ -389,7 +389,7 @@ fn ranked_resident_zones_bound_startup_like_partition_ranking_hints() -> VortexR
         ),
         Nullability::NonNullable,
     );
-    let window = PriorityOrder::WINDOW;
+    let window = SubtreeRanking::WINDOW;
     for limited in [true, false] {
         let count = if limited { 4096 } else { 3 * window + 5 };
         for indexed in [false, true] {
@@ -440,9 +440,9 @@ fn ranked_resident_zones_bound_startup_like_partition_ranking_hints() -> VortexR
                 input,
                 ScanRequest::new(None, crate::plan::Emit::project_all(&dtype)),
                 scheduler.clone(),
-                OrderMode::Unordered,
+                ScanOrder::Unordered,
             )?
-            .with_priority_order(PriorityOrder::descending(key).with_min_zone_rows(1));
+            .with_subtree_ranking(SubtreeRanking::descending(key).with_min_zone_rows(1));
             let scan = if limited {
                 builder.with_row_limit(1)
             } else {
@@ -492,7 +492,7 @@ fn ranked_ragged_zones_preserve_sparse_physical_rows_across_windows() -> VortexR
     let mut count = 0_u64;
     let mut ranges = Vec::new();
     let mut zones = Vec::new();
-    for i in 0..(4 * PriorityOrder::WINDOW + 3) {
+    for i in 0..(4 * SubtreeRanking::WINDOW + 3) {
         let start = count;
         count += 1 + (i % 5) as u64;
         ranges.push(start..count);
@@ -535,9 +535,9 @@ fn ranked_ragged_zones_preserve_sparse_physical_rows_across_windows() -> VortexR
         input,
         ScanRequest::new(None, crate::plan::Emit::project_all(&dtype)),
         scheduler.clone(),
-        OrderMode::Unordered,
+        ScanOrder::Unordered,
     )?
-    .with_priority_order(PriorityOrder::descending(key).with_min_zone_rows(1))
+    .with_subtree_ranking(SubtreeRanking::descending(key).with_min_zone_rows(1))
     .start();
     let mut rows = drain_scan_i64(&scan, &scheduler)?;
     rows.sort_unstable();
@@ -616,16 +616,16 @@ fn billion_indexed_positions_start_with_and_without_a_pending_threshold() -> Vor
             input,
             ScanRequest::from(Arc::new(query)),
             scheduler.clone(),
-            OrderMode::Unordered,
+            ScanOrder::Unordered,
         )?
-        .with_priority_order(PriorityOrder::descending(key).with_min_zone_rows(1))
+        .with_subtree_ranking(SubtreeRanking::descending(key).with_min_zone_rows(1))
         .with_row_limit(1)
         .start();
         assert_eq!(
             drain_scan_i64(&scan, &scheduler)?,
-            [PriorityOrder::WINDOW as i64 - 1]
+            [SubtreeRanking::WINDOW as i64 - 1]
         );
-        assert_eq!(evidence.0.load(Ordering::Relaxed), PriorityOrder::WINDOW);
+        assert_eq!(evidence.0.load(Ordering::Relaxed), SubtreeRanking::WINDOW);
         assert!(source.positions.load(Ordering::Relaxed) < 128);
         assert_eq!(source.built.load(Ordering::Relaxed), 1);
     }

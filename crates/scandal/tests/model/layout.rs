@@ -15,7 +15,7 @@ use scandal::io::{
 };
 use scandal::kernel::LateMaterializationMode;
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{OrderMode, Scan, ScanOptions};
+use scandal::operator::scan::{Scan, ScanOptions, ScanOrder};
 use scandal::plan::{
     BoundExpression, ColMask, DeleteSource, EvalCx, Expression, FieldId, FieldMask, FieldMaskOps,
     FieldTable, LeafNode, Plan, ReadBuffers, RowSet, ShareId, ZoneBounds, ZoneSource, and, col,
@@ -360,9 +360,9 @@ pub(super) fn build(c: &Case) -> VortexResult<Engine> {
         vortex_bail!("compiled schema {actual:?}, expected {expected}");
     }
     let order = match c.direction {
-        Direction::Forward => OrderMode::RowOrdered,
-        Direction::Reverse => OrderMode::Reverse,
-        Direction::Unordered => OrderMode::Unordered,
+        Direction::Forward => ScanOrder::RowOrdered,
+        Direction::Reverse => ScanOrder::Reverse,
+        Direction::Unordered => ScanOrder::Unordered,
     };
     let mode = match layout.materialization {
         Materialization::Adaptive => LateMaterializationMode::Adaptive,

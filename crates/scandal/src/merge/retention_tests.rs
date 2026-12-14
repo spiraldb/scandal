@@ -165,7 +165,7 @@ fn previous_pages_release_slabs_across_objects_without_budget_pressure() -> Vort
     .with_window_rows(1);
     for index in 0_u8..12 {
         assert!(matches!(merge.step()?, MergeProgress::Blocked(_)));
-        assert_eq!(scheduler.admission().retained_bytes, 0);
+        assert_eq!(scheduler.resource_snapshot().retained_bytes, 0);
         let mut reads = Vec::new();
         assert_eq!(scheduler.take_reads(1, &mut reads), 1);
         let bytes = ByteBuffer::from(vec![index; 16]);
@@ -174,9 +174,9 @@ fn previous_pages_release_slabs_across_objects_without_budget_pressure() -> Vort
             Ok(ReadResult::new(BufferHandle::new_host(bytes), None)),
         );
         expect_keys(&mut merge, &[i64::from(index)])?;
-        assert!(scheduler.admission().retained_bytes <= 16);
+        assert!(scheduler.resource_snapshot().retained_bytes <= 16);
     }
     assert!(matches!(merge.step()?, MergeProgress::Done));
-    assert_eq!(scheduler.admission().retained_bytes, 0);
+    assert_eq!(scheduler.resource_snapshot().retained_bytes, 0);
     Ok(())
 }

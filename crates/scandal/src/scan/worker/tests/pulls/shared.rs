@@ -30,7 +30,7 @@ fn cancellation_is_local_even_on_a_single_shared_transfer() -> VortexResult<()> 
                     root.clone(),
                     ScanRequest::from(program.clone()),
                     io.clone(),
-                    OrderMode::RowOrdered,
+                    ScanOrder::RowOrdered,
                 )?
                 .start())
             };
@@ -47,7 +47,7 @@ fn cancellation_is_local_even_on_a_single_shared_transfer() -> VortexResult<()> 
             }
             let runnable =
                 |id: usize| waits[id].1.is_none() || waits[id].0.0.load(Ordering::SeqCst) > 0;
-            assert_eq!(io.admission().queued_reads, 1);
+            assert_eq!(io.resource_snapshot().queued_reads, 1);
             let issue = || {
                 let mut transfers = io.issue_owned_reads(None, 2);
                 let (read, ack) = transfers.next().expect("one transfer");
@@ -65,7 +65,10 @@ fn cancellation_is_local_even_on_a_single_shared_transfer() -> VortexResult<()> 
                 ceiling.0.load(Ordering::SeqCst),
                 if after_issue { 4 } else { 0 }
             );
-            assert_eq!(io.admission().queued_reads, usize::from(!after_issue));
+            assert_eq!(
+                io.resource_snapshot().queued_reads,
+                usize::from(!after_issue)
+            );
             let ack = pending.unwrap_or_else(issue);
             let values = [9_u8, 0, 17, 9];
             ack.complete(Ok(ReadResult::new(

@@ -31,7 +31,7 @@ use crate::{
     ParquetStatsExtractor,
 };
 use scandal::compile::{EvidenceEvaluator, ScanProgram};
-use scandal::format::{FileFormat, LayoutHints, LayoutRequirements, OrderedScanHint};
+use scandal::format::{FileFormat, LayoutHints, LayoutRequirements, OrderedScanRequirement};
 use scandal::io::{IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
 use scandal::kernel::{NullsOrder, SortDirection, SortOrder, ZoneKeySpan};
 use scandal::operator::probe::{
@@ -39,7 +39,7 @@ use scandal::operator::probe::{
     ZoneKeySpans,
 };
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{OrderMode, Scan, WorkerProgress};
+use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
 use scandal::plan::{ColMask, FieldId, IoCx};
 
 const PAGE_ROWS: usize = 1_024;
@@ -162,7 +162,7 @@ fn measure_full_parquet_scan_io(
         planned,
         ScanRequest::from(program),
         Arc::clone(&scheduler),
-        OrderMode::Unordered,
+        ScanOrder::Unordered,
     )?;
     let mut worker = scan.worker();
     let mut rows = 0usize;
@@ -220,7 +220,7 @@ fn open_with_spans<K: ProbeKey>(
     };
     let program = ScanProgram::compile(file.dtype(), None, read_cols)?;
     let request = ScanRequest::from(Arc::new(program)).with_requirements(LayoutRequirements {
-        ordered: Some(OrderedScanHint {
+        ordered: Some(OrderedScanRequirement {
             column: key_col,
             descending: order.direction == SortDirection::Descending,
             verify_within_zones: false,

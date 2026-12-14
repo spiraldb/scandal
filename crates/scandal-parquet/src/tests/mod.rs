@@ -33,7 +33,7 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use scandal::compile::ScanProgram;
 use scandal::io::{ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
-use scandal::operator::scan::{OrderMode, Scan, WorkerProgress};
+use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
 use scandal::plan::{
     AggRequest, ColMask, CompareOperator, FieldId, FieldMask, FieldMaskOps, FloatOrder,
     IndexEvidence, IoCx, MetadataRequest, Plan, ReadPreview, RowSequence, RowSet,
@@ -627,7 +627,7 @@ fn r18_dict_gate_zero_codes_io_and_eager_special_encodings() -> VortexResult<()>
     // Run full 4-worker `Scan` over all 6 columns and verify all 128 rows emit cleanly!
     let request = ScanRequest::new(None, scandal::plan::Emit::project_all(plan.dtype()));
     let scan =
-        Scan::open_with_scheduler(plan, request, Arc::clone(&scheduler), OrderMode::RowOrdered)?;
+        Scan::open_with_scheduler(plan, request, Arc::clone(&scheduler), ScanOrder::RowOrdered)?;
     let mut workers: Vec<_> = (0..4).map(|_| scan.worker()).collect();
     let mut emitted_rows = 0usize;
     loop {
@@ -695,7 +695,7 @@ fn eager_int96_timestamp_decode() -> VortexResult<()> {
     let plan = ParquetPlanBuilder::with_default_session(obj_id).build(meta)?;
     let request = ScanRequest::new(None, scandal::plan::Emit::project_all(plan.dtype()));
     let scan =
-        Scan::open_with_scheduler(plan, request, Arc::clone(&scheduler), OrderMode::Unordered)?;
+        Scan::open_with_scheduler(plan, request, Arc::clone(&scheduler), ScanOrder::Unordered)?;
     let mut worker = scan.worker();
     let mut total = 0usize;
     for _ in 0..16 {

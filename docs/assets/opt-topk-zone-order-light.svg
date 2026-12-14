@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1200" height="472" viewBox="0 0 1200 472" role="img" aria-labelledby="t d">
 <title id="t">TopKZoneOrderRule: best-first zone scheduling for ORDER BY … LIMIT K</title>
-<desc id="d">Before: TopKExec pulls every zone from ScanExec in file order, so every zone is fetched and decoded. After: PriorityOrder visits zones by descending max statistic; the first two zones fill the top-K heap, and a DynamicExpression col &gt;= kth_val feeds back into the scan frontier so every remaining zone whose max is below kth_val is pruned before I/O (95%+ zones skipped, 12.6x faster on NVMe, 6.3x on S3).</desc>
+<desc id="d">Before: TopKExec pulls every zone from ScanExec in file order, so every zone is fetched and decoded. After: SubtreeRanking visits zones by descending max statistic; the first two zones fill the top-K heap, and a DynamicExpression col &gt;= kth_val feeds back into the scan frontier so every remaining zone whose max is below kth_val is pruned before I/O (95%+ zones skipped, 12.6x faster on NVMe, 6.3x on S3).</desc>
 <defs>
 <filter id="sh" x="-10%" y="-10%" width="120%" height="130%"><feDropShadow dx="0" dy="1" stdDeviation="1.5" flood-color="#000" flood-opacity="0.07"/></filter>
 <pattern id="hatch" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="6" height="6" fill="#f6f6f2"/><line x1="0" y1="0" x2="0" y2="6" stroke="#d6d6d1" stroke-width="2"/></pattern>
@@ -54,7 +54,7 @@
 <text x="555.8" y="143" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="700" fill="#1d0fed" text-anchor="middle" letter-spacing="0.8">AFTER · TopKZoneOrderRule</text>
 <text x="667.5" y="143.5" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="500" fill="#3c3c3a" text-anchor="start">visit zones with the most extreme max first</text>
 <text x="472" y="196" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="650" fill="#171716" text-anchor="start">ScanExec frontier</text>
-<text x="582" y="196" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="400" fill="#6b6b68" text-anchor="start">PriorityOrder · max ↓</text>
+<text x="582" y="196" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="400" fill="#6b6b68" text-anchor="start">SubtreeRanking · max ↓</text>
 <rect x="472" y="222" width="30" height="150" rx="5" fill="url(#bar)"/>
 <text x="487" y="388" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10" font-weight="700" fill="#1d0fed" text-anchor="middle">Z6</text>
 <rect x="514" y="240" width="30" height="132" rx="5" fill="url(#bar)"/>

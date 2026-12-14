@@ -1,7 +1,7 @@
 use super::*;
 use crate::plan::MetadataRequest;
 use crate::plan::RowSequence;
-use crate::scan::PriorityOrder;
+use crate::scan::SubtreeRanking;
 
 fn schema() -> DType {
     DType::Struct(
@@ -26,12 +26,12 @@ fn tracked(values: &[i64]) -> (Arc<Plan>, Arc<AtomicUsize>) {
     (Arc::new(plan), decodes)
 }
 
-fn drain(input: Arc<Plan>, order: PriorityOrder) -> VortexResult<Vec<i64>> {
+fn drain(input: Arc<Plan>, order: SubtreeRanking) -> VortexResult<Vec<i64>> {
     let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
     let request = ScanRequest::new(None, crate::plan::Emit::project_all(input.dtype()));
     let scan =
-        Scan::builder_with_scheduler(input, request, scheduler.clone(), OrderMode::Unordered)?
-            .with_priority_order(order.with_min_zone_rows(1))
+        Scan::builder_with_scheduler(input, request, scheduler.clone(), ScanOrder::Unordered)?
+            .with_subtree_ranking(order.with_min_zone_rows(1))
             .start();
     drain_scan_i64(&scan, &scheduler)
 }
@@ -76,7 +76,7 @@ fn deleting_first_row_does_not_fragment_unranked_terminal_decode() -> VortexResu
         } else {
             indexed
         };
-        let order = PriorityOrder::descending(col("x").bind(input.dtype())?);
+        let order = SubtreeRanking::descending(col("x").bind(input.dtype())?);
         assert_eq!(drain(input, order)?, values[skip..]);
         assert_eq!(decodes.load(Ordering::Relaxed), 1, "skip={skip}");
     }
@@ -191,9 +191,9 @@ fn ragged_hints_rank_selected_children_without_splitting_them() -> VortexResult<
         };
         let key = col("x").bind(input.dtype())?;
         let order = if descending {
-            PriorityOrder::descending(key)
+            SubtreeRanking::descending(key)
         } else {
-            PriorityOrder::ascending(key)
+            SubtreeRanking::ascending(key)
         };
         let mut rows = drain(input, order)?;
         let mut visits = source.visits.lock();
@@ -231,9 +231,9 @@ fn cold_indexed_child_remains_unopened_when_a_known_sibling_satisfies_limit() ->
         input,
         ScanRequest::new(None, crate::plan::Emit::project_all(&schema())),
         scheduler.clone(),
-        OrderMode::Unordered,
+        ScanOrder::Unordered,
     )?
-    .with_priority_order(PriorityOrder::descending(col("x").bind(&schema())?))
+    .with_subtree_ranking(SubtreeRanking::descending(col("x").bind(&schema())?))
     .with_row_limit(1)
     .start();
     assert_eq!(drain_scan_i64(&scan, &scheduler)?, [1]);
@@ -270,7 +270,7 @@ impl ZoneSource for GappedRanks {
     fn zone_bounds(&self) -> ZoneBounds {
         ZoneBounds::Fixed {
             rows_per_zone: 1,
-            row_count: 3 * PriorityOrder::WINDOW as u64,
+            row_count: 3 * SubtreeRanking::WINDOW as u64,
         }
     }
     fn zone_ranking_hints(
@@ -281,7 +281,7 @@ impl ZoneSource for GappedRanks {
         Some(
             zones
                 .iter()
-                .map(|&z| (z / PriorityOrder::WINDOW != 1).then(|| Scalar::from(z as i64)))
+                .map(|&z| (z / SubtreeRanking::WINDOW != 1).then(|| Scalar::from(z as i64)))
                 .collect(),
         )
     }
@@ -289,7 +289,7 @@ impl ZoneSource for GappedRanks {
 
 #[test]
 fn a_window_of_unknown_scores_keeps_later_ranking_opportunities() -> VortexResult<()> {
-    let window = PriorityOrder::WINDOW;
+    let window = SubtreeRanking::WINDOW;
     let mut expected: Vec<_> = (0..3 * window as i64).collect();
     let input = Arc::new(Plan::Zoned {
         data: tracked(&expected).0,
@@ -297,7 +297,7 @@ fn a_window_of_unknown_scores_keeps_later_ranking_opportunities() -> VortexResul
     });
     expected[..window].reverse();
     expected[2 * window..].reverse();
-    let order = PriorityOrder::descending(col("x").bind(&schema())?);
+    let order = SubtreeRanking::descending(col("x").bind(&schema())?);
     assert_eq!(drain(input, order)?, expected);
     Ok(())
 }

@@ -6,8 +6,8 @@ use std::sync::Arc;
 use arrow_schema::{Schema, SortOptions};
 use datafusion::common::{DataFusionError, Result as DFResult};
 use datafusion::physical_expr::LexOrdering;
-use scandal::format::{LayoutRequirements, OrderedScanHint, ZoneOrderHint};
-use scandal::operator::scan::OrderMode;
+use scandal::format::{LayoutRequirements, OrderedScanRequirement, ZoneRankingHint};
+use scandal::operator::scan::ScanOrder;
 use scandal::plan::FieldId;
 
 use super::{ScandalExec, build_plan_properties, build_plan_properties_with_ordering};
@@ -22,7 +22,7 @@ pub(super) enum Traversal {
 
 #[derive(Clone, Debug)]
 pub(super) struct OrderedScanSpec {
-    mode: OrderMode,
+    mode: ScanOrder,
     lead_col: FieldId,
     fine_zones: bool,
     segment_rows: Option<Arc<[u64]>>,
@@ -30,11 +30,11 @@ pub(super) struct OrderedScanSpec {
 }
 
 impl Traversal {
-    pub(super) fn zone_hint(&self) -> Option<ZoneOrderHint> {
+    pub(super) fn zone_hint(&self) -> Option<ZoneRankingHint> {
         let Self::BestFirst(column, options) = self else {
             return None;
         };
-        Some(ZoneOrderHint {
+        Some(ZoneRankingHint {
             column: *column,
             descending: options.descending,
             nulls_first: options.nulls_first,
@@ -52,7 +52,7 @@ impl Traversal {
         };
         if let Self::Ordered(spec) = self {
             zone_cols.push(spec.lead_col);
-            requirements.ordered = Some(OrderedScanHint {
+            requirements.ordered = Some(OrderedScanRequirement {
                 column: spec.lead_col,
                 descending: spec.output_ordering.first().options.descending,
                 verify_within_zones: spec.segment_rows.is_some(),
@@ -103,10 +103,10 @@ impl ScandalExec {
 
     /// Output order requested from the scan engine.
     #[must_use]
-    pub const fn order_mode(&self) -> OrderMode {
+    pub const fn order_mode(&self) -> ScanOrder {
         match &self.traversal {
             Traversal::Ordered(spec) => spec.mode,
-            _ => OrderMode::Unordered,
+            _ => ScanOrder::Unordered,
         }
     }
 
@@ -164,7 +164,7 @@ impl ScandalExec {
     #[must_use]
     pub(crate) fn clone_with_ordered_scan(
         &self,
-        order_mode: OrderMode,
+        order_mode: ScanOrder,
         lead_col: FieldId,
         fine_zones: bool,
         segment_rows: Option<Arc<[u64]>>,
@@ -173,7 +173,7 @@ impl ScandalExec {
     ) -> Self {
         debug_assert!(matches!(
             order_mode,
-            OrderMode::RowOrdered | OrderMode::Reverse
+            ScanOrder::RowOrdered | ScanOrder::Reverse
         ));
         debug_assert!(self.limit.is_none());
         let mut next = self.fresh_clone();

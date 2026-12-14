@@ -27,7 +27,7 @@ use crate::{ParquetIoPump, ParquetPlanBuilder, ParquetSession};
 use scandal::compile::ScanProgram;
 use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{OrderMode, Scan, WorkerProgress};
+use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
 use scandal::plan::{
     AggRequest, AggregateFnVTableExt, Expression, FieldId, NumericalAggregateOpts, Plan, RowSet,
     col, eq, lit, lt,
@@ -87,7 +87,7 @@ fn scan_parquet_bytes(
         plan,
         ScanRequest::from(program),
         Arc::clone(&scheduler),
-        OrderMode::RowOrdered,
+        ScanOrder::RowOrdered,
     )?;
     let mut worker = scan.worker();
     let mut batches = Vec::new();
@@ -693,7 +693,7 @@ fn differential_map_and_fixed_size_binary_flat_and_nested_vs_oracle() -> VortexR
                         plan,
                         request,
                         Arc::clone(&scheduler),
-                        OrderMode::RowOrdered,
+                        ScanOrder::RowOrdered,
                     )?;
                     let mut worker = scan.worker();
                     let mut rbs = Vec::new();

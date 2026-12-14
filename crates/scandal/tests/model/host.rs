@@ -390,7 +390,7 @@ impl<'a> Host<'a> {
     }
 
     pub fn verify(&self) -> Check<()> {
-        let gauge = self.engine.io.admission();
+        let gauge = self.engine.io.resource_snapshot();
         let bytes: usize = self.reads.values().map(|r| r.bytes).sum();
         let expected = bytes + usize::from(self.case.control == Control::ExtraByte && bytes > 0);
         if gauge.submitted_reads != self.reads.len() {
@@ -433,7 +433,7 @@ impl<'a> Host<'a> {
                 "workers retired before logical drain",
             ));
         }
-        let gauge = self.engine.io.admission();
+        let gauge = self.engine.io.resource_snapshot();
         if gauge.queued_reads != 0 || gauge.queued_bytes != 0 || self.engine.io.has_pending_io() {
             return Err(Finding::new(
                 Kind::Conservation,

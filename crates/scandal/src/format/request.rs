@@ -31,9 +31,9 @@ pub use host::ScanRequest;
 ///
 /// ```compile_fail,E0308
 /// use scandal::format::{Layout, ExpansionRequest};
-/// use scandal::OrderMode;
+/// use scandal::operator::scan::ScanOrder;
 /// fn restart(layout: &Layout, expansion: ExpansionRequest) {
-///     let _ = layout.prepare(expansion, OrderMode::Unordered);
+///     let _ = layout.prepare(expansion, ScanOrder::Unordered);
 /// }
 /// ```
 #[derive(Clone, Debug)]
@@ -331,7 +331,7 @@ impl PrunedZones {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LayoutRequirements {
     /// The engine reads rows in this order, so zones must come out in it.
-    pub ordered: Option<OrderedScanHint>,
+    pub ordered: Option<OrderedScanRequirement>,
     /// Emit each row's address in the file; implies no open-time pruning, because addresses must
     /// cover the whole file.
     pub row_address: bool,
@@ -360,7 +360,7 @@ pub struct LayoutRequirements {
 pub struct LayoutHints {
     /// Advisory preference for visiting promising regions first. This alone
     /// never requires finer partitioning or reading a zone map.
-    pub zone_order: Option<ZoneOrderHint>,
+    pub zone_order: Option<ZoneRankingHint>,
     /// Workers that will scan the plan concurrently; formats size morsels to keep them busy.
     pub expected_workers: usize,
     /// Rows per morsel the engine prefers, overriding the format's default.
@@ -381,7 +381,7 @@ pub struct LayoutHints {
 
 /// An ordered scan: zones come out sorted on `column`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct OrderedScanHint {
+pub struct OrderedScanRequirement {
     /// The leading sort column.
     pub column: FieldId,
     /// Descending rather than ascending.
@@ -395,7 +395,7 @@ pub struct OrderedScanHint {
 
 /// A top-k zone reordering on `column`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct ZoneOrderHint {
+pub struct ZoneRankingHint {
     /// The ordering column.
     pub column: FieldId,
     /// Descending rather than ascending.

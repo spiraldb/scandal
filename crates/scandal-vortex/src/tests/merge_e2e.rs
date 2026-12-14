@@ -77,7 +77,7 @@ use scandal::operator::merge::{
     Merge, MergeKey, MergeProgress, MergeState, MergeStats, PayloadCombineMode,
 };
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{OrderMode, Scan, WorkerProgress};
+use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
 use scandal::plan::{ColMask, FieldId, IoCx, Plan};
 
 const ZONE_ROWS: usize = 512;
@@ -343,7 +343,7 @@ fn materialize_passthrough_for_oracle(
 ) -> VortexResult<Vec<LsmRow>> {
     let request = ScanRequest::new(None, scandal::plan::Emit::project_all(plan.dtype()));
     let scan =
-        Scan::open_with_scheduler(plan, request, Arc::clone(scheduler), OrderMode::RowOrdered)?;
+        Scan::open_with_scheduler(plan, request, Arc::clone(scheduler), ScanOrder::RowOrdered)?;
     let mut w = scan.worker();
     let mut all_rows = Vec::new();
     loop {
@@ -429,7 +429,7 @@ fn measure_full_3file_scan_io(
             plan,
             request,
             Arc::clone(&scheduler),
-            OrderMode::RowOrdered,
+            ScanOrder::RowOrdered,
         )?;
         let mut w = scan.worker();
         loop {

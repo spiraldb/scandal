@@ -161,12 +161,12 @@ fn a_cached_transfer_belongs_only_to_retaining_targets() {
         assert!(matches!(joined.poll(), ReadBatchStep::Ready(Ok(_))));
         for i in 0..count {
             assert_eq!(budget.external_cached_bytes(), size);
-            assert_eq!(io.admission().retained_bytes, size);
+            assert_eq!(io.resource_snapshot().retained_bytes, size);
             owner.release(target(i));
             scope.flush(&mut owner);
         }
         assert_eq!(budget.external_cached_bytes(), 0);
-        assert_eq!(io.admission().retained_bytes, 0);
+        assert_eq!(io.resource_snapshot().retained_bytes, 0);
     }
 }
 
@@ -221,7 +221,7 @@ fn retry_needs_a_sponsor_but_issued_bytes_survive_its_departure() {
                 assert_eq!(io.in_flight_bytes(), active);
                 assert_eq!(io.in_flight_reads(), usize::from(active != 0));
                 assert_eq!(budget.in_use_bytes(), active);
-                assert_eq!(io.admission().retained_bytes, cache);
+                assert_eq!(io.resource_snapshot().retained_bytes, cache);
                 assert_eq!(budget.resident_bytes(), resident);
             };
             check(64, 0, 0);
@@ -308,7 +308,7 @@ fn a_speculative_subscriber_can_share_but_cannot_fund_a_second_attempt() {
             reads[0].id,
             Err(Arc::new(vortex_err!("failed speculative span"))),
         );
-        assert_eq!(io.admission().queued_reads, 1);
+        assert_eq!(io.resource_snapshot().queued_reads, 1);
         if withdraw {
             drop(owner.take());
             assert_eq!(io.take_reads(1, &mut reads), 0);

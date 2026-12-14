@@ -42,14 +42,14 @@ use parquet::arrow::ArrowWriter;
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use roaring::RoaringTreemap;
-use scandal::format::{LayoutHints, LayoutRequirements, OrderedScanHint};
+use scandal::format::{LayoutHints, LayoutRequirements, OrderedScanRequirement};
 use scandal::host::HostIoDriver;
 use scandal::io::{ReadBatchBuilder, ReadBatchStep, ReadTarget};
 use scandal::operator::merge::{Merge, MergeProgress, PayloadCombineMode};
 use scandal::operator::probe::SortedProbeOrderMode;
 use scandal::operator::probe::{SortedProbe, SortedProbeProgress};
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{OrderMode, Scan, WorkerProgress};
+use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
 use scandal::plan::LazyNode;
 use scandal::plan::{col, gt_eq, lit};
 use scandal::split::SplitterProgress;
@@ -753,7 +753,7 @@ async fn bench_sorted_probe_parquet(
                 let expansion =
                     ScanRequest::project_columns(file.dtype(), None, proj_mask.clone())?
                         .with_requirements(LayoutRequirements {
-                            ordered: Some(OrderedScanHint {
+                            ordered: Some(OrderedScanRequirement {
                                 column: FieldId(0),
                                 descending: false,
                                 verify_within_zones: false,
@@ -1063,7 +1063,7 @@ async fn bench_full_scan_vortex(
             plan,
             request,
             Arc::clone(&scheduler),
-            OrderMode::Unordered,
+            ScanOrder::Unordered,
         )?);
         let got_rows = run_scan_workers(
             scan,
@@ -1183,7 +1183,7 @@ async fn bench_full_scan_parquet(
             plan,
             request,
             Arc::clone(&scheduler),
-            OrderMode::Unordered,
+            ScanOrder::Unordered,
         )?);
         let got_rows = run_scan_workers(
             scan,
@@ -2144,7 +2144,7 @@ async fn bench_puffin_dv_vortex_nvme(
             deleted_plan,
             request,
             Arc::clone(&scheduler),
-            OrderMode::Unordered,
+            ScanOrder::Unordered,
         )?);
         let got_rows = run_scan_workers(
             scan,
@@ -2354,7 +2354,7 @@ async fn bench_pruned_iceberg_zero_delete_io_s3(
             surv_root,
             request.clone(),
             Arc::clone(&scheduler),
-            OrderMode::Unordered,
+            ScanOrder::Unordered,
         )?);
         // Execute against multi-object S3 store:
         let live_rows =

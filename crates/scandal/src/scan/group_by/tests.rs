@@ -20,7 +20,7 @@ use crate::plan::{
     Emit, EvalCx, FieldMask, FieldMaskOps, FieldTable, IoCx, LeafNode, Plan, ReadBuffers, RowSet,
     ShareId, ZoneBounds, ZoneSelection, ZoneSource,
 };
-use crate::scan::{OrderMode, Scan, WorkerProgress};
+use crate::scan::{Scan, ScanOrder, WorkerProgress};
 
 use super::*;
 
@@ -305,7 +305,7 @@ fn constant_zone_group_by_folds_with_zero_leaf_io() -> VortexResult<()> {
         },
     );
 
-    let scan = Scan::open(root_plan, request, OrderMode::Unordered)?;
+    let scan = Scan::open(root_plan, request, ScanOrder::Unordered)?;
     let mut worker = scan.worker();
     let mut batches = Vec::new();
     loop {
@@ -380,7 +380,7 @@ fn dict_all_values_referenced_distinct_skips_codes_io() -> VortexResult<()> {
         },
     );
 
-    let scan = Scan::open(root_plan, request, OrderMode::Unordered)?;
+    let scan = Scan::open(root_plan, request, ScanOrder::Unordered)?;
     let mut worker = scan.worker();
     let mut batches = Vec::new();
     loop {
@@ -577,7 +577,7 @@ fn nullable_struct_declines_unmasked_child_zone_stats() -> VortexResult<()> {
         },
     );
 
-    let scan = Scan::open(root_plan, request, OrderMode::Unordered)?;
+    let scan = Scan::open(root_plan, request, ScanOrder::Unordered)?;
     let mut worker = scan.worker();
     let mut batches = Vec::new();
     loop {

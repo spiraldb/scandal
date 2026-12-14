@@ -50,7 +50,7 @@ mod runtime_suite {
         ObjectIdentity, ObjectSpec, PhysicalRead, Priority, ReadBatchBuilder, ReadBatchStep,
         ReadResult, ReadTarget,
     };
-    use scandal::operator::scan::{OrderMode, Scan};
+    use scandal::operator::scan::{Scan, ScanOrder};
     use scandal::plan::{
         ColMask, EvalCx, FieldId, FieldMask, FieldMaskOps, FieldTable, IoCx, LeafNode, Plan,
         ReadBuffers, RowIdLeaf, RowSet, col, lit, lt, root,
@@ -427,7 +427,7 @@ mod runtime_suite {
         let scan = Arc::new(runtime.open_scan(
             plan,
             scandal::operator::scan::ScanRequest::from(program),
-            OrderMode::Unordered,
+            ScanOrder::Unordered,
         )?);
         let mut futs = Vec::with_capacity(partitions);
         for _ in 0..partitions {
@@ -585,7 +585,7 @@ mod runtime_suite {
                         .scan_builder(
                             plan,
                             scandal::operator::scan::ScanRequest::from(program),
-                            OrderMode::RowOrdered,
+                            ScanOrder::RowOrdered,
                         )?
                         .with_row_limit(10)
                         .start(),
@@ -606,7 +606,7 @@ mod runtime_suite {
                 let scan = Arc::new(runtime.open_scan(
                     plan,
                     scandal::operator::scan::ScanRequest::from(program),
-                    OrderMode::Unordered,
+                    ScanOrder::Unordered,
                 )?);
                 let vals = drive_worker_values(&runtime, Arc::clone(&scan), Some(1)).await?;
                 vortex_ensure!(!vals.is_empty(), "Expected at least one batch before drop");
@@ -817,7 +817,7 @@ mod runtime_suite {
         hold_sess.release(seed);
         hold_scope.flush(&mut hold_sess);
         vortex_ensure!(
-            sched.admission().retained_bytes == 31 * 1024
+            sched.resource_snapshot().retained_bytes == 31 * 1024
                 && accountant.reserved_bytes() == 32 * 1024,
             "expected 31 KiB indexed on one 32 KiB backing, got {}",
             accountant.reserved_bytes()
@@ -901,7 +901,7 @@ mod runtime_suite {
         let scan = rt.open_scan(
             plan,
             scandal::operator::scan::ScanRequest::from(program),
-            OrderMode::Unordered,
+            ScanOrder::Unordered,
         )?;
         let mut first = scan.worker();
         assert!(matches!(first.step()?, WorkerProgress::Blocked(_)));
@@ -915,7 +915,7 @@ mod runtime_suite {
         let WorkerProgress::Blocked(parked) = peer.step()? else {
             panic!("expected a second demand")
         };
-        assert!(io.admission().queued_reads > 0);
+        assert!(io.resource_snapshot().queued_reads > 0);
         if paused {
             first.pause();
         }
@@ -981,7 +981,7 @@ mod runtime_suite {
             let scan = rt.open_scan(
                 plan,
                 scandal::operator::scan::ScanRequest::from(program),
-                OrderMode::Unordered,
+                ScanOrder::Unordered,
             )?;
             let mut owner = scan.worker();
             let io = rt.scheduler();
@@ -1051,7 +1051,7 @@ mod runtime_suite {
     #[test]
     fn a_parked_peer_can_finish_both_payloads_after_a_pause_or_a_lost_pull() -> VortexResult<()> {
         for metered in [false, true] {
-            for order in [OrderMode::Unordered, OrderMode::RowOrdered] {
+            for order in [ScanOrder::Unordered, ScanOrder::RowOrdered] {
                 for (explicit, resume_owner) in [(true, false), (false, true), (false, false)] {
                     const CAP: usize = 16384;
                     let accountant = StrictHostAccountant::new(CAP);
@@ -1191,7 +1191,7 @@ mod runtime_suite {
             let scan = Arc::new(rt.open_scan(
                 Arc::new(Plan::Leaf(Arc::new(leaf))),
                 request,
-                OrderMode::Unordered,
+                ScanOrder::Unordered,
             )?);
             let mut first = Box::pin(rt.pump().drive_aggregate(scan.clone()));
             let sibling = rt.pump().drive_aggregate(scan.clone());
@@ -1640,7 +1640,7 @@ mod runtime_suite {
             let scan = Arc::new(rt.open_scan(
                 plan,
                 scandal::operator::scan::ScanRequest::from(program),
-                OrderMode::Unordered,
+                ScanOrder::Unordered,
             )?);
             let mut stream = scandal_tokio::ScanArrayStream::new(scan, rt.pump().clone(), dtype)
                 .with_yield_next(false);
@@ -1723,7 +1723,7 @@ mod runtime_suite {
             let scan = rt.open_scan(
                 Arc::new(Plan::Leaf(Arc::new(leaf))),
                 request,
-                OrderMode::Unordered,
+                ScanOrder::Unordered,
             )?;
             let mut worker = scan.worker();
             let io = rt.scheduler();
@@ -1818,7 +1818,7 @@ mod runtime_suite {
                 .scan_builder(
                     Arc::new(Plan::Leaf(Arc::new(leaf))),
                     scandal::operator::scan::ScanRequest::from(Arc::new(program)),
-                    OrderMode::Unordered,
+                    ScanOrder::Unordered,
                 )?
                 .start_partials(NonZeroUsize::new(2048).unwrap())?;
             let mut worker = scan.worker();
@@ -1873,7 +1873,7 @@ mod runtime_suite {
         const ROWS: usize = 2048;
         const CAP: usize = ROWS * 8;
         const PARTS: usize = 8;
-        for order in [OrderMode::RowOrdered, OrderMode::Reverse] {
+        for order in [ScanOrder::RowOrdered, ScanOrder::Reverse] {
             let accountant = StrictHostAccountant::new(CAP);
             let rt = ScanRuntime::builder()
                 .with_memory_budget_bytes(2 * CAP)
@@ -1924,7 +1924,7 @@ mod runtime_suite {
                 .issue_reads(Some(later.session_id()), 1)
                 .next()
                 .expect("admit later input first");
-            let start = if order == OrderMode::Reverse {
+            let start = if order == ScanOrder::Reverse {
                 (PARTS - 1) * CAP
             } else {
                 0
@@ -1968,7 +1968,7 @@ mod runtime_suite {
                 out.len()
             );
             let mut expected = (0..(PARTS * ROWS) as i64).collect::<Vec<_>>();
-            if order == OrderMode::Reverse {
+            if order == ScanOrder::Reverse {
                 expected.reverse();
             }
             assert_eq!(out, expected);
@@ -2203,7 +2203,7 @@ mod runtime_suite {
         )?;
 
         let sched = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
-        let scan = Scan::open_with_scheduler(root_plan, request, sched, OrderMode::RowOrdered)?;
+        let scan = Scan::open_with_scheduler(root_plan, request, sched, ScanOrder::RowOrdered)?;
         let mut worker = scan.worker();
         let mut exec_ctx = scan.session().create_execution_ctx();
         let mut out_vals = Vec::new();
@@ -2600,7 +2600,7 @@ mod runtime_suite {
                     Some(lt(lit(cutoff), col("val")).bind(&dtype)?),
                     ColMask::from_indices(vec![FieldId(0)]),
                 )?;
-                let scan = Arc::new(runtime.open_scan(plan, request, OrderMode::Unordered)?);
+                let scan = Arc::new(runtime.open_scan(plan, request, ScanOrder::Unordered)?);
                 let mut ctx = scan.session().create_execution_ctx();
                 let mut values = Vec::new();
                 let mut stream =
@@ -2643,7 +2643,7 @@ mod runtime_suite {
             Some(lt(root(), lit(0_i64)).bind(&dtype)?),
             scandal::plan::Emit::project_all(&dtype),
         );
-        let scan = Arc::new(runtime.open_scan(plan, request, OrderMode::Unordered)?);
+        let scan = Arc::new(runtime.open_scan(plan, request, ScanOrder::Unordered)?);
         let mut stream =
             scandal_tokio::ScanArrayStream::new(scan, Arc::clone(runtime.pump()), dtype)
                 .with_yield_next(false);
@@ -2682,7 +2682,7 @@ mod runtime_suite {
             let plan = resident_morsels(MORSELS, ROWS_PER_MORSEL);
             let dtype = plan.dtype().clone();
             let request = ScanRequest::new(None, scandal::plan::Emit::project_all(&dtype));
-            let scan = Arc::new(runtime.open_scan(plan, request, OrderMode::Unordered)?);
+            let scan = Arc::new(runtime.open_scan(plan, request, ScanOrder::Unordered)?);
             let mut exec = scan.session().create_execution_ctx();
             let mut stream =
                 scandal_tokio::ScanArrayStream::new(scan, Arc::clone(runtime.pump()), dtype)

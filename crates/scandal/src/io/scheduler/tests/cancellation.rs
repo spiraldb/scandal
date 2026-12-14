@@ -123,7 +123,7 @@ fn joining_a_withdrawn_fetch_never_seeds_another_transfer() {
         let mut builder = ReadBatchBuilder::with_capacity(1);
         builder.add_fetch_retained(page, true);
         let batch = builder.submit_into(&mut session, Priority::Prefetch);
-        assert_eq!(io.admission().queued_reads, 1);
+        assert_eq!(io.resource_snapshot().queued_reads, 1);
         owner.clear();
         assert!(
             !io.has_live_io(),
@@ -132,7 +132,7 @@ fn joining_a_withdrawn_fetch_never_seeds_another_transfer() {
         subscriber.flush(&mut session);
         assert!(matches!(batch.poll(), ReadBatchStep::Ready(Err(_))));
         assert_eq!(io.take_reads(1, &mut Vec::new()), 0);
-        assert_eq!(io.admission(), Default::default());
+        assert_eq!(io.resource_snapshot(), Default::default());
     }
 }
 

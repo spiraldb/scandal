@@ -5,7 +5,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use datafusion::common::Result as DFResult;
-use scandal::format::{LayoutHints, LayoutRequirements, OrderedScanHint};
+use scandal::format::{LayoutHints, LayoutRequirements, OrderedScanRequirement};
 use scandal::io::IoScheduler;
 use scandal::kernel::{ProbeKey, SortDirection, ZoneKeySpan};
 use scandal::operator::probe::{MatchMode, SortedProbe, SortedProbeOrderMode, ZoneKeySpans};
@@ -46,7 +46,7 @@ impl ProbeBuild {
                 ..LayoutHints::default()
             })
             .with_requirements(LayoutRequirements {
-                ordered: Some(OrderedScanHint {
+                ordered: Some(OrderedScanRequirement {
                     column: key,
                     descending: self.sort_order.direction == SortDirection::Descending,
                     verify_within_zones: false,

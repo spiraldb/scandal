@@ -2,7 +2,7 @@
 
 use crate::scan::EvidenceEvent;
 use crate::scan::agg::PartialWindow;
-use crate::scan::scheduling::observe::Observer;
+use crate::scan::scheduling::observe::EvidenceObserver;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
@@ -22,7 +22,7 @@ use crate::sync::{OrderBuffer, RowLimit};
 
 use super::shared_scan::ExecutionConfig;
 use super::{
-    OrderMode, OutputControl, PriorityOrder, Scan, ScanOptions, ScanTraversal, SharedScan,
+    OutputControl, Scan, ScanOptions, ScanOrder, ScanTraversal, SharedScan, SubtreeRanking,
 };
 
 /// Choose host resources and execution options before starting a scan.
@@ -63,7 +63,7 @@ impl Scan {
     pub fn builder(
         plan: Arc<Plan>,
         request: ScanRequest,
-        order_mode: OrderMode,
+        order_mode: ScanOrder,
     ) -> VortexResult<ScanBuilder> {
         Self::builder_with_scheduler(
             plan,
@@ -78,7 +78,7 @@ impl Scan {
         plan: Arc<Plan>,
         mut request: ScanRequest,
         scheduler: Arc<IoScheduler>,
-        order_mode: OrderMode,
+        order_mode: ScanOrder,
     ) -> VortexResult<ScanBuilder> {
         request.validate_root(&plan, order_mode)?;
         Ok(ScanBuilder::new(
@@ -123,8 +123,8 @@ impl ScanBuilder {
     }
 
     /// Prefer promising files and zones for unordered Top-K scans.
-    pub fn with_priority_order(mut self, order: PriorityOrder) -> Self {
-        self.traversal.priority_order = Some(order);
+    pub fn with_subtree_ranking(mut self, ranking: SubtreeRanking) -> Self {
+        self.traversal.subtree_ranking = Some(ranking);
         self
     }
 
@@ -166,7 +166,7 @@ impl ScanBuilder {
         mut self,
         sink: impl Fn(EvidenceEvent) + Send + Sync + 'static,
     ) -> Self {
-        self.execution_config.observer = Some(Observer::new(sink));
+        self.execution_config.evidence_observer = Some(EvidenceObserver::new(sink));
         self
     }
 
@@ -270,10 +270,12 @@ impl ScanBuilder {
         } = self;
         execution_config.options.expected_workers =
             execution_config.options.expected_workers.max(1);
-        execution_config.options.max_concurrent_lazy_scouts =
-            execution_config.options.max_concurrent_lazy_scouts.max(1);
-        execution_config.options.max_scan_lazy_scouts =
-            execution_config.options.max_scan_lazy_scouts.max(1);
+        execution_config.options.target_pending_opens_per_worker = execution_config
+            .options
+            .target_pending_opens_per_worker
+            .max(1);
+        execution_config.options.max_active_files_per_scan =
+            execution_config.options.max_active_files_per_scan.max(1);
 
         let session = execution_config
             .session
@@ -291,17 +293,17 @@ impl ScanBuilder {
         // which value a First accumulator sees.
         bindings.bind_reduction(&traversal.root);
         let reduction = bindings.program().is_reduction();
-        if traversal.order_mode != OrderMode::Unordered
+        if traversal.order_mode != ScanOrder::Unordered
             || (reduction && !bindings.can_reorder_all())
         {
-            traversal.priority_order = None;
+            traversal.subtree_ranking = None;
             bindings.clear_zone_order();
-        } else if traversal.priority_order.is_some() {
+        } else if traversal.subtree_ranking.is_some() {
             // An explicitly bound expression takes precedence over a column hint.
             bindings.clear_zone_order();
         } else if let Some(hint) = bindings.hints().zone_order {
-            traversal.priority_order = PriorityOrder::bind(traversal.root.dtype(), hint);
-            if traversal.priority_order.is_none() {
+            traversal.subtree_ranking = SubtreeRanking::bind(traversal.root.dtype(), hint);
+            if traversal.subtree_ranking.is_none() {
                 bindings.clear_zone_order();
             }
         }
@@ -346,7 +348,7 @@ impl ExecutionInputs {
             );
             Ok(end)
         };
-        let delivery_row_ends: Vec<u64> = if self.traversal.order_mode == OrderMode::Reverse {
+        let delivery_row_ends: Vec<u64> = if self.traversal.order_mode == ScanOrder::Reverse {
             physical_row_counts
                 .rev()
                 .map(&mut add)
@@ -366,7 +368,7 @@ impl ExecutionInputs {
     /// Publish mergeable partial states in windows of at most the supplied size.
     fn start_partials(self, max_input_rows: NonZeroUsize) -> VortexResult<Scan> {
         vortex_ensure!(
-            self.traversal.order_mode == OrderMode::Unordered,
+            self.traversal.order_mode == ScanOrder::Unordered,
             "Streamed partials require unordered delivery"
         );
         let partials = PartialWindow::bind(&self.request, max_input_rows)?;
@@ -385,13 +387,13 @@ impl ExecutionInputs {
             mut execution_config,
         } = self;
         let reduction = request.program().is_reduction();
-        let file_limit = execution_config.options.max_scan_lazy_scouts;
+        let max_active_files_per_scan = execution_config.options.max_active_files_per_scan;
         let output = OutputControl::new(&traversal, reduction, &scheduler, delivery_row_ends);
         let frontier = traversal.frontier(
             &request,
             execution_config.root_index.take(),
             &output,
-            file_limit,
+            max_active_files_per_scan,
         );
         let mut shared_scan =
             SharedScan::configured(frontier, request, scheduler, output, execution_config);
@@ -439,10 +441,10 @@ impl OutputControl {
                 segments: delivery_row_ends.map(|delivery_row_ends| {
                     Arc::new(OutputSegmentBuffer::new(
                         delivery_row_ends,
-                        order_mode == OrderMode::Reverse,
+                        order_mode == ScanOrder::Reverse,
                     ))
                 }),
-                reverse_row_count: (order_mode == OrderMode::Reverse).then_some(total_rows),
+                reverse_row_count: (order_mode == ScanOrder::Reverse).then_some(total_rows),
             }
         } else {
             match requested_limit {

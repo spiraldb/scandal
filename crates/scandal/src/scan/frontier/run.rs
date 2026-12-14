@@ -14,7 +14,7 @@ use super::{Morsel, RowPlacement, SatisfactionBySlot, SubtreeContext, subtree};
 use crate::format::LayoutDemand;
 use crate::kernel::Cursor;
 use crate::plan::{LazyNode, Plan, RowSequence, RowSet, RowSpan, SeekGranularity};
-use crate::scan::PriorityOrder;
+use crate::scan::SubtreeRanking;
 use crate::scan::planner::traversal::SubtreeStep;
 
 #[derive(Debug)]
@@ -144,7 +144,7 @@ impl PartitionRun {
     /// retaining a single coordinate system. Without a score, decode once.
     pub(crate) fn ranked_spans(
         morsel: &mut Morsel,
-        order: &PriorityOrder,
+        order: &SubtreeRanking,
     ) -> VortexResult<Option<Self>> {
         let mut offered = morsel.subtree_context.zone_ranking.take();
         while let Some(zone_ranking) = offered {
@@ -168,7 +168,7 @@ impl PartitionRun {
         Ok(None)
     }
 
-    pub(crate) fn bind_subtree(mut self, priority: Option<&PriorityOrder>) -> Self {
+    pub(crate) fn bind_subtree(mut self, priority: Option<&SubtreeRanking>) -> Self {
         let zone_ranking = self.subtree_context.zone_ranking.take();
         self.rank_window(priority, zone_ranking, WindowStage::Initial)
             .share_resources()
@@ -176,7 +176,7 @@ impl PartitionRun {
 
     fn rank_window(
         mut self,
-        priority: Option<&PriorityOrder>,
+        priority: Option<&SubtreeRanking>,
         zone_ranking: Option<Arc<ZoneRankingSource>>,
         stage: WindowStage,
     ) -> Self {
@@ -185,7 +185,7 @@ impl PartitionRun {
         if self.row_placement().reversed() || end - first <= 1 {
             return self;
         }
-        let stop = end.min(first.saturating_add(PriorityOrder::WINDOW));
+        let stop = end.min(first.saturating_add(SubtreeRanking::WINDOW));
         let indices: Vec<_> = (first..stop)
             .map(|i| self.ordinal_map.physical_index(i))
             .collect();
@@ -245,7 +245,7 @@ impl PartitionRun {
 
     /// Called once per successful claim, outside the frontier lock while
     /// discovery is active. Keep masks, proofs and file permits across windows.
-    pub(crate) fn successor(&self, priority: Option<&PriorityOrder>) -> Option<Self> {
+    pub(crate) fn successor(&self, priority: Option<&SubtreeRanking>) -> Option<Self> {
         let window = self.window.as_ref()?;
         if window.tail.is_empty() || window.remaining.fetch_sub(1, Ordering::Relaxed) != 1 {
             return None;

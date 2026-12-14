@@ -31,7 +31,7 @@ use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use scandal::compile::ScanProgram;
 use scandal::format::LayoutHints;
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{OrderMode, Scan, WorkerProgress};
+use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
 use scandal::plan::{
     AggRequest, AggregateFnVTableExt, CompareOperator, FloatOrder, NumericalAggregateOpts,
     ScalarCompareMode, and, col, compare_with_mode, gt_eq, like, lit,
@@ -952,7 +952,7 @@ async fn run_single_scandal_parquet(
             plan,
             ScanRequest::from(program),
             Arc::clone(&scheduler),
-            OrderMode::Unordered,
+            ScanOrder::Unordered,
         )?);
         let mut w = scan.worker();
         loop {
@@ -1035,7 +1035,7 @@ async fn run_single_scandal_parquet(
         plan,
         ScanRequest::from(program),
         Arc::clone(&scheduler),
-        OrderMode::Unordered,
+        ScanOrder::Unordered,
     )?);
 
     let max_io = io_concurrency.max(1);

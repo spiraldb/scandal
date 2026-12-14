@@ -77,12 +77,12 @@ pub use budget::{
 #[cfg(feature = "tokio")]
 pub use cache::CacheWriterGuard;
 pub use cache::{
-    AlwaysStorePolicy, CacheKey, CacheLookupCtx, CacheNamespace, CachePolicy, CacheStoreCandidate,
-    CacheWriteDriver, CacheWriteJob, CacheWritePayload, CacheWriteSink, CanonicalFingerprint,
-    CostBenefitPolicy, KvCache, KvCacheStats, KvCacheStatsSnapshot, MemoryKvCache, NullKvCache,
-    PlanCacheIdentity, ReadOnlyPolicy, ScanKvCache, SecondHitPolicy, StoreDecision,
-    decode_aggregate_partials, decode_array, decode_row_set, encode_aggregate_partials,
-    encode_array, encode_row_set,
+    AlwaysStorePolicy, CacheKey, CacheLookupCandidate, CacheNamespace, CachePolicy,
+    CacheStoreCandidate, CacheWriteDriver, CacheWriteJob, CacheWritePayload, CacheWriteSink,
+    CanonicalFingerprint, CostBenefitPolicy, KvCache, KvCacheStats, KvCacheStatsSnapshot,
+    MemoryKvCache, NullKvCache, PlanCacheIdentity, ReadOnlyPolicy, ScanKvCache, SecondHitPolicy,
+    StoreDecision, decode_aggregate_partials, decode_array, decode_row_set,
+    encode_aggregate_partials, encode_array, encode_row_set,
 };
 pub use format::Layout;
 pub use format::request::ScanRequest;
@@ -127,9 +127,9 @@ pub use probe::{
     SortedProbe, SortedProbeOrderMode, SortedProbeProgress, SortedProbeState, SortedProbeStats,
 };
 pub use scan::{
-    ComputeResult, Frontier, InlineExecutor, IssuedCompute, Morsel, OrderMode, PreparedScan,
-    PriorityOrder, Scan, ScanBuilder, ScanOptions, ScanWorker, WorkerExecutor, WorkerProgress,
-    WorkerStats, WorkerStep,
+    ComputeResult, Frontier, InlineExecutor, IssuedCompute, Morsel, PreparedScan, Scan,
+    ScanBuilder, ScanOptions, ScanOrder, ScanWorker, SubtreeRanking, WorkerExecutor,
+    WorkerProgress, WorkerStats, WorkerStep,
 };
 pub use session::{ScanSession, ScanSessionExt};
 pub use split::{Split, Splitter, SplitterProgress, SplitterState};

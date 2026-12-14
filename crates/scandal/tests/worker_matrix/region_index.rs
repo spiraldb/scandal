@@ -8,7 +8,7 @@ use std::sync::Arc;
 use scandal::format::ExpansionRequest;
 use scandal::format::LayoutDemand;
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{OrderMode, Scan};
+use scandal::operator::scan::{Scan, ScanOrder};
 use scandal::plan::{
     BoundExpression, EvidenceCost, IndexEvidence, IoCx, LazyLayout, LazyNode, PartitionSource,
     Plan, RootIndex, RowIdLeaf, RowSet, SecondaryIndex, eq, lit, root,
@@ -40,7 +40,7 @@ fn only_demanded_regions_receive_physical_coordinates() -> VortexResult<()> {
         let scan = Scan::builder(
             Plan::from_partition_source(source),
             request.clone(),
-            OrderMode::RowOrdered,
+            ScanOrder::RowOrdered,
         )?
         .with_root_index(Arc::<MissingIndex>::clone(&index))
         .with_row_limit(LIMIT)
@@ -70,7 +70,7 @@ fn only_demanded_regions_receive_physical_coordinates() -> VortexResult<()> {
                 RowIdLeaf::new(7, 1).into_plan(),
             ],
         );
-        let scan = Scan::builder(plan, request.clone(), OrderMode::Reverse)?
+        let scan = Scan::builder(plan, request.clone(), ScanOrder::Reverse)?
             .with_root_index(Arc::<MissingIndex>::clone(&index))
             .start();
         let mut ctx = ExecutionCtx::new(scan.session().clone());
@@ -85,7 +85,7 @@ fn only_demanded_regions_receive_physical_coordinates() -> VortexResult<()> {
 
         // A discovered child's exact length cannot prove its table offset.
         let plan = Arc::new(Plan::Lazy(Arc::new(Unopened)));
-        let scan = Scan::builder(plan, request.clone(), OrderMode::Unordered)?
+        let scan = Scan::builder(plan, request.clone(), ScanOrder::Unordered)?
             .with_root_index(Arc::<MissingIndex>::clone(&index))
             .start();
         assert_eq!(host.run(&scan, vec![Rendezvous::Solo])[0].len(), 2);
@@ -177,7 +177,7 @@ fn an_exact_directory_cannot_place_unpositioned_children() -> VortexResult<()> {
             };
             let plan = Arc::new(Plan::Lazy(Arc::new(Directory(layout))));
             let index = Arc::new(ExcludePrefix::default());
-            let scan = Scan::builder(plan, request.clone(), OrderMode::Unordered)?
+            let scan = Scan::builder(plan, request.clone(), ScanOrder::Unordered)?
                 .with_root_index(Arc::<ExcludePrefix>::clone(&index))
                 .start();
             let mut ctx = ExecutionCtx::new(scan.session().clone());
@@ -220,7 +220,7 @@ fn sparse_directory_selection_precedes_external_evidence() -> VortexResult<()> {
             deletes: Arc::new(ResolvedDeleteSource::new(deletes)),
         });
         let index = Arc::new(ExcludePrefix::default());
-        let scan = Scan::builder(plan, request.clone(), OrderMode::Reverse)?
+        let scan = Scan::builder(plan, request.clone(), ScanOrder::Reverse)?
             .with_root_index(Arc::<ExcludePrefix>::clone(&index))
             .start();
         let mut ctx = ExecutionCtx::new(scan.session().clone());

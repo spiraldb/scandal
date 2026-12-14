@@ -7,7 +7,7 @@ use vortex_array::aggregate_fn::{AggregateFnVTableExt, EmptyOptions};
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
 
-use crate::format::ZoneOrderHint;
+use crate::format::ZoneRankingHint;
 use crate::plan::combinators::is_float_nan;
 use crate::plan::{
     AggRequest, BoundExpression, EvidenceView, MetadataRequest, NumericalAggregateOpts, Plan,
@@ -17,7 +17,7 @@ use crate::plan::{
 /// Advisory traversal of unordered input. Bound estimates have no effect
 /// on the coordinates or eligibility of a visit.
 #[derive(Clone, Debug)]
-pub struct PriorityOrder {
+pub struct SubtreeRanking {
     /// Bound sort-key expression evaluated against file/zone `min`/`max` stats.
     pub expr: BoundExpression,
     /// `true` for `DESC` (visit highest `max` first), `false` for `ASC` (visit lowest `min` first).
@@ -29,7 +29,7 @@ pub struct PriorityOrder {
     pub(in crate::scan) external_feedback: bool,
 }
 
-impl PriorityOrder {
+impl SubtreeRanking {
     pub(in crate::scan) const WINDOW: usize = 64;
 
     /// Default minimum zone span (64K rows) for intra-file zone reordering.
@@ -98,7 +98,7 @@ impl PriorityOrder {
         self
     }
 
-    pub(super) fn bind(dtype: &DType, hint: ZoneOrderHint) -> Option<Self> {
+    pub(super) fn bind(dtype: &DType, hint: ZoneRankingHint) -> Option<Self> {
         let expr = hint.column.bind_input(dtype).ok()?;
         let order = if hint.descending {
             Self::descending(expr)
@@ -122,12 +122,16 @@ impl PriorityOrder {
     }
 
     // Treating NaN as equal to every value breaks transitivity.
-    pub(in crate::scan) fn key(&self, bound: Option<Scalar>, nulls: Option<&Scalar>) -> Rank {
+    pub(in crate::scan) fn key(
+        &self,
+        bound: Option<Scalar>,
+        nulls: Option<&Scalar>,
+    ) -> SubtreeRank {
         if nulls
             .and_then(|count| u64::try_from(count).ok())
             .is_some_and(|n| n > 0)
         {
-            return Rank::Null;
+            return SubtreeRank::Null;
         }
         match bound {
             Some(v)
@@ -135,15 +139,15 @@ impl PriorityOrder {
                     && v.dtype().eq_ignore_nullability(self.expr.dtype())
                     && !is_float_nan(&v) =>
             {
-                Rank::Value(v.into_nullable())
+                SubtreeRank::Value(v.into_nullable())
             }
-            _ => Rank::Unknown,
+            _ => SubtreeRank::Unknown,
         }
     }
 
-    pub(in crate::scan) fn compare(&self, a: &Rank, b: &Rank) -> Ordering {
+    pub(in crate::scan) fn compare(&self, a: &SubtreeRank, b: &SubtreeRank) -> Ordering {
         match (a, b) {
-            (Rank::Value(a), Rank::Value(b)) => {
+            (SubtreeRank::Value(a), SubtreeRank::Value(b)) => {
                 let order = a.partial_cmp(b).unwrap_or(Ordering::Equal);
                 if self.descending {
                     order.reverse()
@@ -151,13 +155,14 @@ impl PriorityOrder {
                     order
                 }
             }
-            (Rank::Null, Rank::Null) | (Rank::Unknown, Rank::Unknown) => Ordering::Equal,
-            (Rank::Null, _) | (_, Rank::Unknown) => Ordering::Less,
+            (SubtreeRank::Null, SubtreeRank::Null)
+            | (SubtreeRank::Unknown, SubtreeRank::Unknown) => Ordering::Equal,
+            (SubtreeRank::Null, _) | (_, SubtreeRank::Unknown) => Ordering::Less,
             _ => Ordering::Greater,
         }
     }
 
-    pub(in crate::scan) fn rank(&self, plan: &Plan) -> Rank {
+    pub(in crate::scan) fn rank(&self, plan: &Plan) -> SubtreeRank {
         let mut view = plan.evidence();
         while let EvidenceView::Restricted(data) | EvidenceView::Indexed { data, .. } = view {
             view = data.evidence();
@@ -231,7 +236,7 @@ impl PriorityOrder {
 
     pub(in crate::scan) fn ordered(
         &self,
-        candidates: impl Iterator<Item = (usize, Rank)>,
+        candidates: impl Iterator<Item = (usize, SubtreeRank)>,
     ) -> Option<Vec<usize>> {
         let mut scored: Vec<_> = candidates.collect();
         // Equal hints carry no preference. In particular they cannot
@@ -250,7 +255,7 @@ impl PriorityOrder {
 }
 
 #[derive(Clone, Debug)]
-pub(in crate::scan) enum Rank {
+pub(in crate::scan) enum SubtreeRank {
     Null,
     Value(Scalar),
     Unknown,

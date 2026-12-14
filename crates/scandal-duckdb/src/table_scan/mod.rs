@@ -24,7 +24,7 @@ use ::vortex::error::vortex_bail;
 use ::vortex::error::vortex_err;
 use ::vortex::scan::selection::Selection;
 use scandal::io::IoScheduler;
-use scandal::operator::scan::OrderMode;
+use scandal::operator::scan::ScanOrder;
 
 pub(crate) use self::files::TableFiles;
 pub(crate) use self::files::file_spec;
@@ -179,7 +179,7 @@ pub(crate) fn table_scan_init_global(
         .map(|path| io.register_object(file_spec(path)))
         .collect();
     let layout = table.table.layout(&table.paths)?;
-    let prepared = layout.prepare(request, OrderMode::Unordered)?;
+    let prepared = layout.prepare(request, ScanOrder::Unordered)?;
     let mut builder = prepared
         .builder(Arc::clone(io.scheduler()))
         .with_file_metadata_sink(Arc::<TableFiles>::clone(&table.table))
@@ -188,8 +188,8 @@ pub(crate) fn table_scan_init_global(
         let budget = io.scheduler().limits().concurrency.max(1);
         builder = builder.map_options(|options| {
             options
-                .with_max_concurrent_lazy_scouts(budget.min(2))
-                .with_max_scan_lazy_scouts(budget)
+                .with_target_pending_opens_per_worker(budget.min(2))
+                .with_max_active_files_per_scan(budget)
         });
     }
     let scan = ScandalTableScan::new(builder.start(), registered, io);

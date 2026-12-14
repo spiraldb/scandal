@@ -10,8 +10,9 @@
 
 pub use crate::ScanRequest;
 pub use crate::scan::{
-    AccumulatorSet, AccumulatorSlot, ComputeResult, EvidenceAction, EvidenceEvent, EvidencePolicy,
-    EvidencePrice, EvidenceSkip, InlineExecutor, IssuedCompute, OrderMode, PreparedScan,
-    PriorityOrder, Scan, ScanAdmission, ScanBuilder, ScanOptions, ScanParticipant, ScanWorker,
-    WorkerDependencies, WorkerExecutor, WorkerProgress, WorkerStats, WorkerStep,
+    AccumulatorSet, AccumulatorSlot, ComputeResult, EvidenceAction, EvidenceCostSnapshot,
+    EvidenceEvent, EvidencePolicy, EvidenceSkip, InlineExecutor, IssuedCompute, PreparedScan, Scan,
+    ScanBuilder, ScanOptions, ScanOrder, ScanParticipant, ScanResourceSnapshot, ScanWorker,
+    SchedulingStopReason, SubtreeRanking, WorkSource, WorkerDependencies, WorkerExecutor,
+    WorkerProgress, WorkerStats, WorkerStep,
 };

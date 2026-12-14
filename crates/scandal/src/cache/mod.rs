@@ -30,7 +30,7 @@ pub use codec::{
 pub use fingerprint::{CanonicalFingerprint, PlanCacheIdentity};
 pub use handle::ScanKvCache;
 pub use policy::{
-    AlwaysStorePolicy, CacheLookupCtx, CachePolicy, CacheStoreCandidate, CostBenefitPolicy,
+    AlwaysStorePolicy, CacheLookupCandidate, CachePolicy, CacheStoreCandidate, CostBenefitPolicy,
     ReadOnlyPolicy, SecondHitPolicy,
 };
 #[cfg(feature = "tokio")]

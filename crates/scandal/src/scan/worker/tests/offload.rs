@@ -2,9 +2,9 @@
 use super::*;
 use crate::scan::{IssuedCompute, ScanBuilder, ScanWorker};
 
-const ORDERS: [OrderMode; 2] = [OrderMode::Unordered, OrderMode::RowOrdered];
+const ORDERS: [ScanOrder; 2] = [ScanOrder::Unordered, ScanOrder::RowOrdered];
 
-fn projection(order: OrderMode, values: &[i64]) -> VortexResult<ScanBuilder> {
+fn projection(order: ScanOrder, values: &[i64]) -> VortexResult<ScanBuilder> {
     let parts: Vec<_> = values
         .iter()
         .map(|&v| TrackingLeaf::new(PrimitiveArray::from_iter([v]).into_array()).0)
@@ -84,7 +84,7 @@ fn cancelled_or_satisfied_output_releases_speculation() -> VortexResult<()> {
             let first = issue(&mut worker)?;
             let second = match worker.poll()? {
                 WorkerStep::Compute(task) => Some(task),
-                WorkerStep::Blocked(_) if !cancel && order == OrderMode::RowOrdered => None,
+                WorkerStep::Blocked(_) if !cancel && order == ScanOrder::RowOrdered => None,
                 step => panic!("unexpected {step:?} in {order:?} cancel {cancel}"),
             };
             if cancel {
@@ -113,7 +113,7 @@ impl std::task::Wake for Notify {
 #[test]
 fn losing_the_prefix_never_publishes_a_buffered_suffix() -> VortexResult<()> {
     for executed in [false, true] {
-        let scan = projection(OrderMode::RowOrdered, &[11, 22])?.start();
+        let scan = projection(ScanOrder::RowOrdered, &[11, 22])?.start();
         let mut compute_issuer = scan.worker();
         let first = issue(&mut compute_issuer)?;
         let last = issue(&mut compute_issuer)?.execute()?;
@@ -143,7 +143,7 @@ fn losing_the_prefix_never_publishes_a_buffered_suffix() -> VortexResult<()> {
 
 #[test]
 fn exhaustion_waits_for_every_offload_even_in_reverse_completion_order() -> VortexResult<()> {
-    let scan = projection(OrderMode::Unordered, &[11, 22])?.start();
+    let scan = projection(ScanOrder::Unordered, &[11, 22])?.start();
     let mut worker = scan.worker();
     let first = issue(&mut worker)?;
     let second = issue(&mut worker)?;
@@ -187,7 +187,7 @@ fn offloaded_decode_failure_is_published_before_any_suffix() -> VortexResult<()>
     let scan = Scan::builder(
         Plan::from_partitions(dtype, vec![first, last]),
         request,
-        OrderMode::RowOrdered,
+        ScanOrder::RowOrdered,
     )?
     .start();
     let mut compute_issuer = scan.worker();
@@ -226,7 +226,7 @@ fn host_completion_wakes_a_worker_parked_on_unrelated_io() -> VortexResult<()> {
         Plan::from_partitions(dtype, parts.into()),
         request,
         Arc::clone(&scheduler),
-        OrderMode::Unordered,
+        ScanOrder::Unordered,
     )?
     .start();
     let mut worker = scan.worker();
@@ -261,7 +261,7 @@ fn a_late_failure_cannot_reopen_terminal_input() -> VortexResult<()> {
         let scan = Scan::builder(
             Plan::from_partitions(dtype, vec![first, last]),
             request,
-            OrderMode::Unordered,
+            ScanOrder::Unordered,
         )?
         .with_row_limit(1)
         .start();
@@ -290,7 +290,7 @@ fn a_late_failure_cannot_reopen_terminal_input() -> VortexResult<()> {
 
 #[test]
 fn a_queued_projection_gets_its_issuer_only_after_handoff() -> VortexResult<()> {
-    let scan = projection(OrderMode::Unordered, &[17, 29])?.start();
+    let scan = projection(ScanOrder::Unordered, &[17, 29])?.start();
     let mut planner = scan.worker();
     let mut fuel = 128;
     planner.advance_subtrees(&mut fuel)?;
@@ -327,7 +327,7 @@ fn inline_dispatch_obeys_the_same_cancellation_as_offload() -> VortexResult<()> 
     let scan = Scan::builder(
         Arc::new(Plan::Leaf(Arc::new(RejectDecode(dtype)))),
         request,
-        OrderMode::Unordered,
+        ScanOrder::Unordered,
     )?
     .start();
     let mut ctx = ExecutionCtx::new(scan.session().clone());
@@ -352,14 +352,14 @@ fn final_limit_batch_releases_undispatched_grants_without_repoll() -> VortexResu
         dtype,
         recorded_filters: Arc::default(),
     })));
-    let scan = Scan::builder(root, request, OrderMode::Unordered)?
+    let scan = Scan::builder(root, request, ScanOrder::Unordered)?
         .with_row_limit(1)
-        .with_options(ScanOptions::new().with_max_scan_lazy_scouts(1))
+        .with_options(ScanOptions::new().with_max_active_files_per_scan(1))
         .start();
     let mut worker = scan.worker();
     assert!(matches!(worker.step()?, WorkerProgress::Batch(_)));
-    assert_eq!(scan.admission().peak_file_count, 1);
-    assert_eq!(scan.admission().active_file_count, 0);
+    assert_eq!(scan.resource_snapshot().peak_file_count, 1);
+    assert_eq!(scan.resource_snapshot().active_file_count, 0);
     assert!(scan.shared_work_exhausted());
     drop(worker);
     Ok(())

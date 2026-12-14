@@ -21,12 +21,12 @@ use crate::scan::frontier::Frontier;
 use crate::scan::steal::StealPool;
 
 use super::{OutputControl, ScanOptions};
-use crate::scan::scheduling::observe::Observer;
+use crate::scan::scheduling::observe::EvidenceObserver;
 
 #[derive(Debug, Default)]
 pub(super) struct ExecutionConfig {
     pub(super) root_index: Option<Arc<dyn crate::plan::RootIndex>>,
-    pub(super) observer: Option<Arc<Observer>>,
+    pub(super) evidence_observer: Option<Arc<EvidenceObserver>>,
     pub(super) object_binding: Option<Arc<dyn ObjectBinding>>,
     pub(super) options: ScanOptions,
     pub(super) session: Option<VortexSession>,
@@ -53,7 +53,7 @@ impl std::fmt::Debug for DeferredTurn {
 }
 
 pub(in crate::scan) struct SharedScan {
-    pub(in crate::scan) observer: Option<Arc<Observer>>,
+    pub(in crate::scan) evidence_observer: Option<Arc<EvidenceObserver>>,
     pub(in crate::scan) partials: Option<Arc<PartialWindow>>,
     pub(in crate::scan) frontier: Arc<Frontier>,
     pub(in crate::scan) steal_pool: Arc<StealPool>,
@@ -222,7 +222,7 @@ impl SharedScan {
         });
         let options = execution_config.options;
         Self {
-            observer: execution_config.observer,
+            evidence_observer: execution_config.evidence_observer,
             partials: None,
             frontier,
             steal_pool: StealPool::new(

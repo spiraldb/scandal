@@ -1751,7 +1751,7 @@ impl ZoneSource for ParquetZoneSource {
 
 /// Per-column `ZoneSource` view into a shared [`ParquetZoneSource`] for dynamic mid-scan
 /// single-column zone pruning inside `Plan::Struct` (matching Vortex per-column `ZonedLayout`s
-/// even when worker lookahead scouts past the outer RowGroup `Plan::Zoned`).
+/// even when a worker looks ahead past the outer RowGroup `Plan::Zoned`).
 ///
 /// Computes its `ZoneBounds` strictly from `col`'s own page boundaries (not a 16-column Cartesian
 /// union) so dynamic mid-scan probes evaluate `<= P_col` zones instead of `~100`!

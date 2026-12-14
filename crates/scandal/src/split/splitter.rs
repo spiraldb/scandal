@@ -21,7 +21,7 @@ use crate::plan::{
     AggRequest, DeleteSource, NodeTask, Plan, PreloadedDeletes, RowRestriction, RowSequence,
     RowSpan, SeekGranularity, SelectedPartition,
 };
-use crate::scan::OrderMode;
+use crate::scan::ScanOrder;
 use crate::sync::{WaitQueue, Waiter};
 use vortex_session::VortexSession;
 
@@ -329,7 +329,7 @@ impl Splitter {
                 ScanRequest::new(None, crate::plan::Emit::project_all(root_plan.dtype()))
             });
             request.requirements.row_address = true;
-            request.validate_root(&root_plan, OrderMode::Unordered)?;
+            request.validate_root(&root_plan, ScanOrder::Unordered)?;
             if total == 0 {
                 return Ok(SplitterProgress::Done(Vec::new()));
             }

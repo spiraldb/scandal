@@ -45,8 +45,8 @@ use scandal::io::{
     ByteRead, IoIntent, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, PhysicalRead, Priority,
     ReadResult, ReadTarget,
 };
-use scandal::operator::scan::OrderMode;
 use scandal::operator::scan::Scan;
+use scandal::operator::scan::ScanOrder;
 use scandal::operator::scan::ScanRequest;
 use scandal::plan::{IoCx, LazyNode, Plan};
 use scandal::scan::BenchStealPool;
@@ -517,7 +517,7 @@ fn run_sync_pull_scan(
                 Arc::new(Plan::Lazy(node)),
                 request,
                 sched,
-                OrderMode::Unordered,
+                ScanOrder::Unordered,
             )
             .expect("valid scan"),
         );

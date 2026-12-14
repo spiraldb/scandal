@@ -66,7 +66,7 @@ use scandal::operator::probe::{
     MatchMode, ProbeKey, SortedProbe, SortedProbeOrderMode, SortedProbeProgress, SortedProbeStats,
 };
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{OrderMode, Scan, WorkerProgress};
+use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
 use scandal::plan::{ColMask, FieldId, IoCx};
 
 const ZONE_ROWS: usize = 1_024;
@@ -219,7 +219,7 @@ fn measure_full_scan_io(
     let plan = file.plan_on(&scheduler)?;
     let request = ScanRequest::project_columns(plan.dtype(), None, proj_cols)?;
     let scan =
-        Scan::open_with_scheduler(plan, request, Arc::clone(&scheduler), OrderMode::Unordered)?;
+        Scan::open_with_scheduler(plan, request, Arc::clone(&scheduler), ScanOrder::Unordered)?;
     let mut worker = scan.worker();
     let mut total_rows = 0usize;
     loop {

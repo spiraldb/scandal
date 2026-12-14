@@ -22,7 +22,7 @@ use scandal::io::{
     ReadTarget,
 };
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{OrderMode, Scan, ScanOptions, ScanWorker, WorkerStep};
+use scandal::operator::scan::{Scan, ScanOptions, ScanOrder, ScanWorker, WorkerStep};
 use scandal::plan::{
     EvalCx, IoCx, LazyLayout, LazyNode, LeafNode, PartitionRowIndex, PartitionSource, Plan,
     ReadBuffers, RowIdLeaf, RowSet, ZoneBounds, ZoneSource, eq, lit, root,
@@ -234,7 +234,7 @@ impl Host {
     fn check(self, plan: Arc<Plan>, limit: Option<u64>) {
         let expected = limit.unwrap_or_else(|| plan.estimated_physical_rows());
         let request = ScanRequest::new(None, scandal::plan::Emit::project_all(plan.dtype()));
-        let builder = Scan::builder(plan, request, OrderMode::RowOrdered).expect("valid scan");
+        let builder = Scan::builder(plan, request, ScanOrder::RowOrdered).expect("valid scan");
         let (builder, roles) = if let Some(limit) = limit {
             (
                 builder.with_row_limit(limit).with_expected_workers(4),
@@ -293,7 +293,7 @@ fn ordered_limit_skips_deleted_children_without_opening_the_tail() {
         )),
     });
     let request = ScanRequest::new(None, scandal::plan::Emit::project_all(plan.dtype()));
-    let scan = Scan::builder(plan, request, OrderMode::RowOrdered)
+    let scan = Scan::builder(plan, request, ScanOrder::RowOrdered)
         .expect("valid scan")
         .with_row_limit(CHILD_ROWS)
         .start();
@@ -317,7 +317,7 @@ fn empty_concat_retires_its_declared_span_and_reopens_the_limit_window() {
         let sequence: Arc<dyn PartitionSource> = Arc::<MillionChildren>::clone(&children);
         let plan = Plan::from_partition_source(sequence);
         let request = ScanRequest::new(None, scandal::plan::Emit::project_all(plan.dtype()));
-        let scan = Scan::builder(plan, request, OrderMode::RowOrdered)
+        let scan = Scan::builder(plan, request, ScanOrder::RowOrdered)
             .expect("valid scan")
             .with_expected_workers(2)
             .with_row_limit(1)
@@ -411,7 +411,7 @@ impl LazyNode for File {
 }
 
 #[test]
-fn file_grants_follow_pending_data_on_both_hosts() -> VortexResult<()> {
+fn file_permits_follow_pending_data_on_both_hosts() -> VortexResult<()> {
     for host in [Host::Fixed, Host::Tokio] {
         for limited in [true, false] {
             let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
@@ -437,12 +437,12 @@ fn file_grants_follow_pending_data_on_both_hosts() -> VortexResult<()> {
                 plan,
                 request,
                 Arc::clone(&scheduler),
-                OrderMode::Unordered,
+                ScanOrder::Unordered,
             )?
             .with_options(
                 ScanOptions::new()
                     .with_expected_workers(4)
-                    .with_max_scan_lazy_scouts(2),
+                    .with_max_active_files_per_scan(2),
             );
             if limited {
                 builder = builder.with_row_limit(1);
@@ -458,7 +458,7 @@ fn file_grants_follow_pending_data_on_both_hosts() -> VortexResult<()> {
             let mut pending = Vec::new();
             assert_eq!(scheduler.take_reads(4, &mut pending), 2);
             assert_eq!(opens.load(Ordering::Relaxed), 2);
-            assert_eq!(scan.admission().active_file_count, 2);
+            assert_eq!(scan.resource_snapshot().active_file_count, 2);
             let finish = |idx: usize, value: u8| {
                 let read = pending
                     .iter()
@@ -475,15 +475,15 @@ fn file_grants_follow_pending_data_on_both_hosts() -> VortexResult<()> {
                 finish(0, 0);
             }
             let batches = host.drive(workers.into_iter().map(|worker| (worker, Rendezvous::Solo)));
-            assert_eq!(scan.admission().active_file_count, 0);
-            assert_eq!(scan.admission().peak_file_count, 2);
+            assert_eq!(scan.resource_snapshot().active_file_count, 0);
+            assert_eq!(scan.resource_snapshot().peak_file_count, 2);
             if limited {
                 // The only match must end the scan before the stalled read returns.
                 finish(0, 0);
             } else {
                 assert_eq!(opens.load(Ordering::Relaxed), 4);
             }
-            let io = scan.admission().scheduler;
+            let io = scan.resource_snapshot().scheduler;
             assert_eq!(io.queued_reads, 0);
             assert_eq!(io.submitted_reads, 0);
             assert_eq!(io.submitted_bytes, 0);
@@ -502,7 +502,7 @@ fn file_grants_follow_pending_data_on_both_hosts() -> VortexResult<()> {
 #[test]
 fn ordered_handoff_wakes_a_parked_peer_without_a_limit() -> VortexResult<()> {
     for host in [Host::Fixed, Host::Tokio] {
-        for mode in [OrderMode::RowOrdered, OrderMode::Reverse] {
+        for mode in [ScanOrder::RowOrdered, ScanOrder::Reverse] {
             ordered_handoff(host, mode, false)?;
             ordered_handoff(host, mode, true)?;
         }
@@ -510,7 +510,7 @@ fn ordered_handoff_wakes_a_parked_peer_without_a_limit() -> VortexResult<()> {
     Ok(())
 }
 
-fn ordered_handoff(host: Host, mode: OrderMode, local: bool) -> VortexResult<()> {
+fn ordered_handoff(host: Host, mode: ScanOrder, local: bool) -> VortexResult<()> {
     const DATA: &[u8] = include_bytes!("../Cargo.toml");
     const OFFSET: usize = 3;
     let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
@@ -563,10 +563,10 @@ fn ordered_handoff(host: Host, mode: OrderMode, local: bool) -> VortexResult<()>
             .as_slice::<u64>(),
         &[u64::from(DATA[OFFSET])]
     );
-    let io = scan.admission().scheduler;
+    let io = scan.resource_snapshot().scheduler;
     assert_eq!((io.queued_reads, io.queued_bytes), (0, 0));
     assert_eq!((io.submitted_reads, io.submitted_bytes), (0, 0));
-    assert_eq!(scan.admission().active_file_count, 0);
+    assert_eq!(scan.resource_snapshot().active_file_count, 0);
     Ok(())
 }
 
@@ -637,7 +637,7 @@ fn indexed_zero_estimate_still_discovers_rows_on_both_hosts() -> VortexResult<()
         zones: Arc::new(Unopened),
     });
     let request = ScanRequest::new(None, scandal::plan::Emit::project_all(&ID));
-    for order in [OrderMode::RowOrdered, OrderMode::Reverse] {
+    for order in [ScanOrder::RowOrdered, ScanOrder::Reverse] {
         assert!(Scan::open(Arc::clone(&plan), request.clone(), order).is_err());
     }
     let deletes = Arc::new(scandal::split::ResolvedDeleteSource::new(
@@ -647,10 +647,10 @@ fn indexed_zero_estimate_still_discovers_rows_on_both_hosts() -> VortexResult<()
         data: Arc::clone(&plan),
         deletes,
     });
-    let scan = Scan::open(deleted, request.clone(), OrderMode::Unordered)?;
+    let scan = Scan::open(deleted, request.clone(), ScanOrder::Unordered)?;
     assert!(scan.worker().poll().is_err());
     for host in [Host::Fixed, Host::Tokio] {
-        let scan = Scan::open(Arc::clone(&plan), request.clone(), OrderMode::Unordered)?;
+        let scan = Scan::open(Arc::clone(&plan), request.clone(), ScanOrder::Unordered)?;
         let mut ctx = ExecutionCtx::new(scan.session().clone());
         let batches = host.run(&scan, vec![Rendezvous::Solo]);
         assert_eq!(batches.len(), 1);

@@ -66,7 +66,7 @@ fn unnest_resumes_many_fully_pruned_pages_of_one_view() -> VortexResult<()> {
         })],
     });
     let (plan, program, reads, decodes) = element_view(ELEMENTS, evidence)?;
-    let scan = Scan::builder(plan, ScanRequest::from(program), OrderMode::RowOrdered)?
+    let scan = Scan::builder(plan, ScanRequest::from(program), ScanOrder::RowOrdered)?
         .with_chunking(Chunking::Aligned { max_rows: 1 })
         .start();
     let (batches, stats) = collect_all_batches(&scan)?;
@@ -117,14 +117,14 @@ fn ordered_paged_parents_cannot_decode_past_a_stalled_prefix() -> VortexResult<(
     };
     // Two independently completed suffix parents can satisfy the rest
     // of LIMIT after the head arrives. No single batch has to cover it.
-    for mode in [OrderMode::RowOrdered, OrderMode::Reverse] {
+    for mode in [ScanOrder::RowOrdered, ScanOrder::Reverse] {
         let mut children = vec![
             parent(0, 2).0,
             parent(2, 1).0,
             parent(3, 1).0,
             parent(4, 1).0,
         ];
-        if mode == OrderMode::Reverse {
+        if mode == ScanOrder::Reverse {
             children.reverse();
         }
         let scan = Scan::builder(
@@ -170,11 +170,11 @@ fn ordered_paged_parents_cannot_decode_past_a_stalled_prefix() -> VortexResult<(
         None,
         Emit::unnest(spec.with_element_filter(pass)),
     ));
-    for mode in [OrderMode::RowOrdered, OrderMode::Reverse] {
+    for mode in [ScanOrder::RowOrdered, ScanOrder::Reverse] {
         for (n, limit) in [(6, None), (6, Some(7)), (17, None), (17, Some(5))] {
             let (early, _) = parent(0, n);
             let (late, _) = parent(n, 2);
-            let children = if mode == OrderMode::Reverse {
+            let children = if mode == ScanOrder::Reverse {
                 vec![late, early]
             } else {
                 vec![early, late]
@@ -216,12 +216,12 @@ fn ordered_paged_parents_cannot_decode_past_a_stalled_prefix() -> VortexResult<(
                     WorkerProgress::Batch(batch) => {
                         assert!(batch.len() <= 2);
                         if let Some(ticket) = suffix.take() {
-                            let charged = scan.admission().ordered_bytes;
+                            let charged = scan.resource_snapshot().ordered_bytes;
                             assert!(charged > 0 && !scan.shared_work_exhausted());
                             workers[1] = scan.worker();
                             drop(ticket);
                             assert!(!scan.is_cancelled());
-                            assert_eq!(scan.admission().ordered_bytes, charged);
+                            assert_eq!(scan.resource_snapshot().ordered_bytes, charged);
                         }
                         let fields = batch.execute::<StructArray>(&mut ctx)?;
                         let items = fields
@@ -237,7 +237,7 @@ fn ordered_paged_parents_cannot_decode_past_a_stalled_prefix() -> VortexResult<(
                 }
             }
             let mut expected = (0..n + 2).collect::<Vec<_>>();
-            if mode == OrderMode::Reverse {
+            if mode == ScanOrder::Reverse {
                 expected[..n as usize].reverse();
                 expected[n as usize..].reverse();
             }
@@ -245,15 +245,15 @@ fn ordered_paged_parents_cannot_decode_past_a_stalled_prefix() -> VortexResult<(
                 expected.truncate(n as usize);
             }
             assert_eq!(actual, expected, "{mode:?} {n} {limit:?}");
-            assert_eq!(scan.admission().ordered_bytes, 0);
+            assert_eq!(scan.resource_snapshot().ordered_bytes, 0);
             assert!(scan.shared_work_exhausted());
         }
     }
-    for mode in [OrderMode::RowOrdered, OrderMode::Reverse] {
+    for mode in [ScanOrder::RowOrdered, ScanOrder::Reverse] {
         for limit in [None, Some(17)] {
             let (early, _) = parent(0, 1);
             let (late, decoded) = parent(1, ELEMENTS);
-            let children = if mode == OrderMode::Reverse {
+            let children = if mode == ScanOrder::Reverse {
                 vec![late, early]
             } else {
                 vec![early, late]
@@ -307,7 +307,7 @@ fn ordered_paged_parents_cannot_decode_past_a_stalled_prefix() -> VortexResult<(
                 }
             }
             let mut expected: Vec<_> = (1..=ELEMENTS).collect();
-            if mode == OrderMode::Reverse {
+            if mode == ScanOrder::Reverse {
                 expected.reverse();
             }
             expected.insert(0, 0);
@@ -325,7 +325,7 @@ fn ordered_paged_parents_cannot_decode_past_a_stalled_prefix() -> VortexResult<(
 
 #[test]
 fn root_list_residual_retains_its_physical_page_cursor() -> VortexResult<()> {
-    for mode in [OrderMode::RowOrdered, OrderMode::Reverse] {
+    for mode in [ScanOrder::RowOrdered, ScanOrder::Reverse] {
         let item = DType::Primitive(PType::I64, Nullability::NonNullable);
         let dtype = DType::List(Arc::new(item.clone()), Nullability::NonNullable);
         let plan = Arc::new(Plan::List {
@@ -372,7 +372,7 @@ fn root_list_residual_retains_its_physical_page_cursor() -> VortexResult<()> {
         }
         assert_eq!(
             values,
-            if mode == OrderMode::Reverse {
+            if mode == ScanOrder::Reverse {
                 vec![4, 3, 2, 1]
             } else {
                 vec![0, 1, 2, 3]
@@ -440,7 +440,7 @@ fn stream_constant_parent(predicate: Option<bool>) -> VortexResult<()> {
     let scan = Scan::builder(
         plan,
         ScanRequest::from(Arc::new(program)),
-        OrderMode::RowOrdered,
+        ScanOrder::RowOrdered,
     )?
     .with_chunking(Chunking::Aligned { max_rows: 2 })
     .start();

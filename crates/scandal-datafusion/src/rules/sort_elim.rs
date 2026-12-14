@@ -1,7 +1,7 @@
 //! [`ZonemapSortEliminationRule`] and [`ReverseScanRule`]: eliminate `SortExec` (and
 //! `SortPreservingMergeExec`) above [`ScandalExec`] whenever file and zone `[min, max]` bounds
-//! prove global non-overlapping monotonicity in the requested sort direction (`OrderMode::RowOrdered`)
-//! or reverse sort direction (`OrderMode::Reverse`).
+//! prove global non-overlapping monotonicity in the requested sort direction (`ScanOrder::RowOrdered`)
+//! or reverse sort direction (`ScanOrder::Reverse`).
 
 use std::any::Any;
 use std::sync::Arc;
@@ -24,7 +24,7 @@ use datafusion::physical_plan::limit::GlobalLimitExec;
 use datafusion::physical_plan::projection::ProjectionExec;
 use scandal::format::ZoneGrain;
 use scandal::kernel::SortDirection;
-use scandal::operator::scan::OrderMode;
+use scandal::operator::scan::ScanOrder;
 use scandal::plan::FieldId;
 
 use super::sorted_input::SortedInput;
@@ -33,7 +33,7 @@ use crate::exec::ScandalExec;
 
 /// Eliminates `SortExec` (and `SortPreservingMergeExec`) above [`ScandalExec`] when file/zone
 /// `[min, max]` bounds are globally monotonic and non-overlapping, rewriting [`ScandalExec`] to
-/// [`OrderMode::RowOrdered`] (matching direction) or [`OrderMode::Reverse`] (opposite direction).
+/// [`ScanOrder::RowOrdered`] (matching direction) or [`ScanOrder::Reverse`] (opposite direction).
 #[derive(Debug, Clone)]
 pub struct ZonemapSortEliminationRule {
     allow_reverse: bool,
@@ -46,8 +46,8 @@ impl Default for ZonemapSortEliminationRule {
 }
 
 impl ZonemapSortEliminationRule {
-    /// Creates a new [`ZonemapSortEliminationRule`] supporting both forward (`OrderMode::RowOrdered`)
-    /// and reverse (`OrderMode::Reverse`) sort elimination.
+    /// Creates a new [`ZonemapSortEliminationRule`] supporting both forward (`ScanOrder::RowOrdered`)
+    /// and reverse (`ScanOrder::Reverse`) sort elimination.
     #[must_use]
     pub const fn new() -> Self {
         Self {
@@ -91,7 +91,7 @@ impl PhysicalOptimizerRule for ZonemapSortEliminationRule {
 
 /// Dedicated reverse-direction physical optimizer rule rewriting `SortExec(DESC)` over
 /// ascending-monotonic zones (or `SortExec(ASC)` over descending-monotonic zones) onto
-/// [`ScandalExec`] with [`OrderMode::Reverse`].
+/// [`ScandalExec`] with [`ScanOrder::Reverse`].
 #[derive(Debug, Default, Clone)]
 pub struct ReverseScanRule;
 
@@ -139,7 +139,7 @@ fn try_eliminate_sort(
     let scandal = input.scan;
     let eff_fetch = input.fetch;
 
-    if scandal.order_mode() != OrderMode::Unordered
+    if scandal.order_mode() != ScanOrder::Unordered
         || scandal.is_lazy_files()
         || scandal.has_deletes()
     {
@@ -222,7 +222,7 @@ fn try_eliminate_sort(
         || (want_opts.descending && all_intra_asc)
         || (!want_opts.descending && all_intra_desc);
 
-    let chosen_mode: Option<(OrderMode, bool)> = if allow_forward
+    let chosen_mode: Option<(ScanOrder, bool)> = if allow_forward
         && order.check_sequence(
             false,
             want_opts,
@@ -230,7 +230,7 @@ fn try_eliminate_sort(
             all_intra_asc,
             all_intra_desc,
         ) {
-        Some((OrderMode::RowOrdered, !forward_intra_proven))
+        Some((ScanOrder::RowOrdered, !forward_intra_proven))
     } else if allow_reverse
         && order.check_sequence(
             true,
@@ -240,7 +240,7 @@ fn try_eliminate_sort(
             all_intra_desc,
         )
     {
-        Some((OrderMode::Reverse, !reverse_intra_proven))
+        Some((ScanOrder::Reverse, !reverse_intra_proven))
     } else {
         None
     };

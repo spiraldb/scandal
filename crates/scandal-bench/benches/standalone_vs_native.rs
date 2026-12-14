@@ -27,7 +27,7 @@ use parquet::arrow::async_reader::{ParquetObjectReader, ParquetRecordBatchStream
 use scandal::format::LayoutHints;
 use scandal::host::HostIoDriver;
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{OrderMode, Scan, WorkerProgress};
+use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
 use scandal::plan::{
     AggRequest, AggregateFnVTableExt, CompareOperator, FloatOrder, NumericalAggregateOpts,
     ScalarCompareMode, and, col, compare_with_mode, gt_eq, like, lit,
@@ -751,7 +751,7 @@ async fn measure_scandal_vortex_median(
                 plan,
                 request,
                 scheduler,
-                OrderMode::Unordered,
+                ScanOrder::Unordered,
             )?);
             run_scandal_cloud_to_arrow(
                 scan,
@@ -952,7 +952,7 @@ async fn run_scandal_nvme_to_arrow(
         plan,
         request,
         Arc::clone(&scheduler),
-        OrderMode::Unordered,
+        ScanOrder::Unordered,
     )?);
 
     let mut arrow_total_rows = 0usize;
@@ -1666,7 +1666,7 @@ async fn bench_scandal_vortex_filtered_or_agg(
                 plan,
                 request,
                 Arc::clone(&scheduler),
-                OrderMode::Unordered,
+                ScanOrder::Unordered,
             )?);
             let mut w = scan.worker();
             loop {
@@ -1717,7 +1717,7 @@ async fn bench_scandal_vortex_filtered_or_agg(
             plan,
             request,
             Arc::clone(&scheduler),
-            OrderMode::Unordered,
+            ScanOrder::Unordered,
         )?);
 
         let mut run_metrics = if let Some(local_fd) = opened_local_fd {

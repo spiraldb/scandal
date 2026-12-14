@@ -36,7 +36,7 @@ use scandal::io::{
 };
 use scandal::kernel::RowSet;
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{OrderMode, Scan, WorkerProgress};
+use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
 use scandal::plan::{
     AggregateFnRef, BoundExpression, ColMask, CompareOperator, DeleteSource, FieldId, FloatOrder,
     IoCx, LazyLayout, LazyNode, Plan, ScalarCompareMode, ZoneBounds, ZoneSource, and, col,
@@ -263,7 +263,7 @@ fn execute_scan_rows(
     store: &mut InMemStore,
     num_workers: usize,
 ) -> VortexResult<Vec<(i64, String, f64)>> {
-    let scan = Scan::open_with_scheduler(plan, request, scheduler, OrderMode::RowOrdered)?;
+    let scan = Scan::open_with_scheduler(plan, request, scheduler, ScanOrder::RowOrdered)?;
     let mut workers: Vec<_> = (0..num_workers.max(1)).map(|_| scan.worker()).collect();
     let mut batches = Vec::new();
 

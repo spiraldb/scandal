@@ -7,7 +7,7 @@ mod tests;
 use super::*;
 use crate::plan::ReadPreview;
 use crate::scan::EvidencePolicy;
-use crate::scan::scheduling::Opportunity;
+use crate::scan::scheduling::EvidenceCostInputs;
 use vortex_array::scalar_fn::builtin::get_item::GetItem;
 
 /// Root predicates select physical columns. A bound field path already
@@ -40,24 +40,24 @@ impl ScanWorker {
         field
     }
 
-    pub(super) fn opportunity(
+    pub(super) fn evidence_cost_inputs(
         &self,
         plan: &Plan,
         subtree_context: &SubtreeContext,
         live: &RowSet,
         input: FilterInput<'_>,
-    ) -> Opportunity {
-        let mut offer = Opportunity {
+    ) -> EvidenceCostInputs {
+        let mut cost_inputs = EvidenceCostInputs {
             policy: self.evidence_policy,
             cold_bytes: 0,
             profile: ObjectLatencyProfile::in_memory(),
             independent_work: false,
             overlap: None,
-            probe_headroom: None,
+            probe_headroom_bytes: None,
             complete_input: false,
         };
         if self.evidence_policy != EvidencePolicy::Adaptive {
-            return offer;
+            return cost_inputs;
         }
         let mut requests = Vec::new();
         let mut can_overlap = subtree_context.resources.speculative.is_none();
@@ -85,15 +85,15 @@ impl ScanWorker {
                     &mut requests,
                 );
                 if requests.is_empty() {
-                    return offer;
+                    return cost_inputs;
                 }
             }
             Plan::Struct { .. } | Plan::Lazy(_) => {
                 let FilterInput::Root(predicate, _) = input else {
-                    return offer;
+                    return cost_inputs;
                 };
                 let Some(field) = Self::preview_field(predicate, data.dtype()) else {
-                    return offer;
+                    return cost_inputs;
                 };
                 let preview = match data {
                     Plan::Struct { fields, row_count } => {
@@ -129,7 +129,7 @@ impl ScanWorker {
                         }
                     };
                     if requests.is_empty() {
-                        return offer;
+                        return cost_inputs;
                     }
                 }
             }
@@ -152,7 +152,7 @@ impl ScanWorker {
                         &mut requests,
                     );
                     if requests.is_empty() {
-                        return offer;
+                        return cost_inputs;
                     }
                 }
             }
@@ -163,12 +163,12 @@ impl ScanWorker {
         for request in &requests {
             if !matches!(request.intent, IoIntent::Fetch(_))
                 || !seen.insert((request.target, request.placement()))
-                || self.registration.scheduler.read_is_committed(*request)
+                || self.registration.scheduler.read_commitment_hint(*request)
             {
                 continue;
             }
             let bytes = request.target.read.len();
-            offer.cold_bytes = offer.cold_bytes.saturating_add(bytes as u64);
+            cost_inputs.cold_bytes = cost_inputs.cold_bytes.saturating_add(bytes as u64);
             let Some(backend) = self
                 .registration
                 .scheduler
@@ -178,30 +178,30 @@ impl ScanWorker {
             };
             profile.get_or_insert(backend);
             if can_overlap
-                && offer
+                && cost_inputs
                     .overlap
                     .is_none_or(|page| bytes < page.target.read.len())
                 && request.placement().is_host()
                 && backend.is_high_latency()
                 && bytes > 0
             {
-                offer.overlap = Some(*request);
+                cost_inputs.overlap = Some(*request);
                 profile = Some(backend);
             }
         }
         // Count all distinct fetches, including already committed or
         // device-bound ones. An arbitrary first page cannot settle a filter.
-        offer.complete_input = offer.overlap.is_some()
+        cost_inputs.complete_input = cost_inputs.overlap.is_some()
             && seen.len() == 1
             && match data {
                 Plan::Struct { .. } | Plan::Lazy(_) => !data.dtype().is_nullable(),
                 _ => true,
             };
-        if matches!(input, FilterInput::Field { .. }) && !offer.complete_input {
-            offer.overlap = None;
+        if matches!(input, FilterInput::Field { .. }) && !cost_inputs.complete_input {
+            cost_inputs.overlap = None;
         }
         if requests.is_empty() {
-            offer.cold_bytes = live
+            cost_inputs.cold_bytes = live
                 .len()
                 .saturating_mul(Self::leaf_row_elem_bytes(data, columns));
             if matches!(input, FilterInput::Field { .. })
@@ -212,18 +212,18 @@ impl ScanWorker {
                 profile = self.registration.scheduler.latency_profile(*id);
             }
         }
-        offer.profile = profile.unwrap_or_else(ObjectLatencyProfile::in_memory);
-        if offer.overlap.is_some() {
-            offer.price_race(
+        cost_inputs.profile = profile.unwrap_or_else(ObjectLatencyProfile::in_memory);
+        if cost_inputs.overlap.is_some() {
+            cost_inputs.price_race(
                 &self.registration.scheduler,
                 Some(self.registration.peers()),
             );
         }
-        if offer.profile.is_high_latency() {
-            offer.independent_work = self.registration.scheduler.has_live_io()
+        if cost_inputs.profile.is_high_latency() {
+            cost_inputs.independent_work = self.registration.scheduler.has_live_io()
                 || self.registration.deque.summary().ready_count > 0;
         }
-        offer
+        cost_inputs
     }
 
     pub(super) fn leaf_row_elem_bytes(data: &Plan, filter_cols: &ColMask) -> u64 {

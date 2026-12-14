@@ -14,7 +14,7 @@ use crate::format::{ExpansionRequest, LayoutHints, LayoutRequirements};
 use crate::io::{IoLimits, IoScheduler};
 use crate::plan::{Emit, FieldId, IoCx, LazyLayout, LazyNode, Plan};
 
-use super::{OrderMode, Scan, WorkerProgress};
+use super::{Scan, ScanOrder, WorkerProgress};
 
 /// A file whose metadata prunes all its zones, `static_zones` of them by static conjuncts and
 /// `dynamic_zones` more by dynamic ones, recording the requirements and hints of each request it expands for.
@@ -87,7 +87,7 @@ fn deferred_expansions_see_the_request_and_credit_their_pruning() -> VortexResul
         plan.clone(),
         request.clone(),
         scheduler.clone(),
-        OrderMode::Unordered,
+        ScanOrder::Unordered,
     )?;
     let second_hints = LayoutHints {
         expected_workers: 1,
@@ -97,7 +97,7 @@ fn deferred_expansions_see_the_request_and_credit_their_pruning() -> VortexResul
         plan,
         request.with_hints(second_hints.clone()),
         scheduler,
-        OrderMode::Unordered,
+        ScanOrder::Unordered,
     )?;
 
     assert!(std::ptr::eq(first.emit(), second.emit()));

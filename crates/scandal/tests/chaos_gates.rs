@@ -26,7 +26,7 @@ use scandal::compile::{
 use scandal::io::IoRequest;
 use scandal::morsel::{CanonicalSlots, DictShortCircuit, ListReadState, ListRegime};
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{OrderMode, Scan, WorkerProgress};
+use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
 use scandal::plan::{
     ColMask, EvalCx, FieldId, FieldTable, LeafNode, Plan, ReadBuffers, RowSet, checked_add, col,
     eq, gt, lit,
@@ -142,7 +142,7 @@ fn s2_ultra_wide_10k_columns_projects_ok() {
     ]);
     let program = Arc::new(ScanProgram::compile(plan.dtype(), None, proj).expect("compile"));
     let scan =
-        Scan::open(plan, ScanRequest::from(program), OrderMode::RowOrdered).expect("valid scan");
+        Scan::open(plan, ScanRequest::from(program), ScanOrder::RowOrdered).expect("valid scan");
     let mut w = scan.worker();
     let mut emitted = Vec::new();
     loop {
@@ -334,7 +334,7 @@ fn s5_filtered_fixed_size_list_1536_skips_unmatched_vectors() {
         .expect("compile"),
     );
     let scan =
-        Scan::open(plan, ScanRequest::from(program), OrderMode::RowOrdered).expect("valid scan");
+        Scan::open(plan, ScanRequest::from(program), ScanOrder::RowOrdered).expect("valid scan");
     let mut w = scan.worker();
     loop {
         if matches!(w.step().expect("step"), WorkerProgress::Done) {

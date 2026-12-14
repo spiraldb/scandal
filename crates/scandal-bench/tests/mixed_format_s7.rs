@@ -26,7 +26,7 @@ use scandal::io::{
     ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, ReadResult,
 };
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{OrderMode, Scan, WorkerProgress};
+use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
 use scandal::plan::Plan;
 use scandal_bench::open::open_full;
 use scandal_iceberg::PosDeleteSource;
@@ -346,7 +346,7 @@ fn s7_mixed_format_vortex_parquet_iceberg_orc_single_scan() {
         combined_plan,
         request,
         Arc::clone(&scheduler),
-        OrderMode::RowOrdered,
+        ScanOrder::RowOrdered,
     )
     .expect("valid scan");
     let mut w = scan.worker();
@@ -436,7 +436,7 @@ fn s3_nullable_vortex_struct_validity_propagation() {
         vx_plan,
         request,
         Arc::clone(&scheduler),
-        OrderMode::RowOrdered,
+        ScanOrder::RowOrdered,
     )
     .expect("valid scan");
     let mut w = scan.worker();

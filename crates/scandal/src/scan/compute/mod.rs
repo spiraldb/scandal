@@ -58,7 +58,7 @@ pub(crate) use self::filter::{
     compute_live_slots, eval_conjunct_mask, eval_dict_values_mask, should_use_full_span,
 };
 pub(crate) use self::lists::{resolve_ready_lists, resolve_ready_lists_at_plan_path};
-pub(crate) use self::morsel_execution::{MorselExecution, PendingResultCacheMeta};
+pub(crate) use self::morsel_execution::{MorselExecution, ResultCacheCandidate};
 pub(crate) use self::project::{
     apply_bound_with_row_idx, decode_morsel, eval_expr_with_dict_pushdown, execute_projected_array,
     expr_contains_row_idx,
@@ -293,7 +293,7 @@ pub(crate) enum MorselOperation {
         filter_fields: Vec<(FieldId, Arc<Plan>, Vec<FieldMask>)>,
         col_needs_full: Vec<bool>,
         use_full_span: bool,
-        kv_store_meta: Option<PendingResultCacheMeta>,
+        kv_store_meta: Option<ResultCacheCandidate>,
     },
     DictValues {
         order: Vec<usize>,
@@ -317,7 +317,7 @@ pub(crate) enum MorselOperation {
         codes_plan: Arc<Plan>,
         share_id: ShareId,
         cached: CachedDictFilter,
-        kv_store_meta: Option<PendingResultCacheMeta>,
+        kv_store_meta: Option<ResultCacheCandidate>,
     },
     ResolveFilterLists {
         order: Vec<usize>,
@@ -382,8 +382,8 @@ pub(crate) enum ComputeOutcome {
     },
     Pruned {
         delivery_row_range: Range<u64>,
-        kv_empty_filter: Option<PendingResultCacheMeta>,
-        result_cache: Option<PendingResultCacheMeta>,
+        kv_empty_filter: Option<ResultCacheCandidate>,
+        result_cache: Option<ResultCacheCandidate>,
     },
     FilterStep {
         execution: MorselExecution,
@@ -391,7 +391,7 @@ pub(crate) enum ComputeOutcome {
         next_step: usize,
         active_rows: RowSet,
         buffers: ReadBuffers,
-        kv_filter_bitmap: Option<(PendingResultCacheMeta, RowSet)>,
+        kv_filter_bitmap: Option<(ResultCacheCandidate, RowSet)>,
     },
     DictValues {
         execution: MorselExecution,
@@ -445,6 +445,6 @@ pub(crate) enum ComputeOutcome {
     Decoded {
         delivery_row_range: Range<u64>,
         output: DecodedOutput,
-        result_cache: Option<PendingResultCacheMeta>,
+        result_cache: Option<ResultCacheCandidate>,
     },
 }

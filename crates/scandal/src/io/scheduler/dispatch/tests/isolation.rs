@@ -150,9 +150,9 @@ fn only_active_owners_keep_a_prefetch_alive() {
             None,
         )),
     );
-    assert!(io.admission().retained_bytes > 0);
+    assert!(io.resource_snapshot().retained_bytes > 0);
     drop(pair);
-    assert_eq!(io.admission().retained_bytes, 0);
+    assert_eq!(io.resource_snapshot().retained_bytes, 0);
 }
 
 #[test]

@@ -18,7 +18,7 @@ use crate::plan::{
     AggRequest, ConstantLeaf, EvidenceView, FieldId, IoCx, LazyLayout, LazyNode, MetadataRequest,
     Plan, RowSet, SchemaProjection,
 };
-use crate::scan::{OrderMode, Scan, WorkerProgress};
+use crate::scan::{Scan, ScanOrder, WorkerProgress};
 use crate::split::{ResolvedDeleteSource, WindowedPlan};
 
 const KEY: DType = DType::Primitive(PType::I64, Nullability::NonNullable);
@@ -137,7 +137,7 @@ fn file_answers_stay_with_the_original_rows_and_execution_visits_only_data() -> 
 
     let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
     let scan =
-        Scan::open_with_scheduler(Arc::clone(&plan), host, scheduler, OrderMode::RowOrdered)?;
+        Scan::open_with_scheduler(Arc::clone(&plan), host, scheduler, ScanOrder::RowOrdered)?;
     let mut worker = scan.worker();
     let mut count = 0;
     loop {

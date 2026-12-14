@@ -16,7 +16,7 @@ use vortex_error::{VortexResult, vortex_bail};
 use scandal::compile::ScanProgram;
 use scandal::io::IoRequest;
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{OrderMode, Scan, WorkerProgress};
+use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
 use scandal::plan::{
     AggRequest, BoundExpression, EvalCx, EvidenceCost, IndexEvidence, IoCx, LeafNode, Plan,
     ReadBuffers, RowSet, SecondaryIndex, ZoneBounds, ZoneSelection, ZoneSource, lit, lt, root,
@@ -89,9 +89,9 @@ impl ZoneSource for SparseFile {
 fn two_hits_have_the_same_physical_work_at_any_distance() -> VortexResult<()> {
     for zones in [4, 1_000_000_000] {
         for order in [
-            OrderMode::Unordered,
-            OrderMode::RowOrdered,
-            OrderMode::Reverse,
+            ScanOrder::Unordered,
+            ScanOrder::RowOrdered,
+            ScanOrder::Reverse,
         ] {
             let file = Arc::new(SparseFile {
                 zones,
@@ -108,7 +108,7 @@ fn two_hits_have_the_same_physical_work_at_any_distance() -> VortexResult<()> {
             });
             let filter = lt(root(), lit(10_u64)).bind(&ID)?;
             let query = match order {
-                OrderMode::Unordered => {
+                ScanOrder::Unordered => {
                     ScanProgram::compile_aggregates(Some(filter), vec![AggRequest::row_count()])
                 }
                 _ => ScanProgram::project_all(&ID, Some(filter)),
@@ -128,14 +128,14 @@ fn two_hits_have_the_same_physical_work_at_any_distance() -> VortexResult<()> {
                 }
                 assert!(turn < 127);
             }
-            if order == OrderMode::Unordered {
+            if order == ScanOrder::Unordered {
                 assert_eq!(worker.take_accumulators()?.finish()?, [Scalar::from(2_u64)]);
                 assert_eq!(file.answered.load(Ordering::Relaxed), 2);
                 assert_eq!(file.decoded.load(Ordering::Relaxed), 0);
             } else {
                 assert_eq!(
                     values,
-                    if order == OrderMode::Reverse {
+                    if order == ScanOrder::Reverse {
                         [7, 3]
                     } else {
                         [3, 7]

@@ -25,9 +25,9 @@ use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, Pla
 use rustc_hash::FxHashMap;
 use scandal::ScanKvCache;
 use scandal::format::LayoutHints;
-use scandal::operator::scan::ScanAdmission;
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{OrderMode, Scan};
+use scandal::operator::scan::ScanResourceSnapshot;
+use scandal::operator::scan::{Scan, ScanOrder};
 use scandal::plan::{ColMask, FieldId, FieldMask, Plan};
 use vortex_expr::{col, pack};
 use vortex_layout::layouts::row_idx::row_idx;
@@ -277,8 +277,8 @@ impl ScandalExec {
 
     /// Samples active work and shared scheduler demand while this execution is live.
     #[must_use]
-    pub fn admission(&self) -> Option<ScanAdmission> {
-        self.streams.admission()
+    pub fn resource_snapshot(&self) -> Option<ScanResourceSnapshot> {
+        self.streams.resource_snapshot()
     }
 
     /// Returns a live [`ScandalExecTelemetry`] snapshot (`HostScanTelemetry` + `IoPumpMetrics`),
@@ -743,7 +743,7 @@ impl ScandalExec {
                 dict_cols: extra_dict_cols.to_vec(),
             });
         let order = if custom_compile_request.is_some() {
-            OrderMode::Unordered
+            ScanOrder::Unordered
         } else {
             self.order_mode()
         };
@@ -761,8 +761,8 @@ impl ScandalExec {
         .with_session(self.vortex_session.clone())
         .map_options(|options| {
             options
-                .with_max_concurrent_lazy_scouts(budget)
-                .with_max_scan_lazy_scouts(budget)
+                .with_target_pending_opens_per_worker(budget)
+                .with_max_active_files_per_scan(budget)
         });
         if let Some(kv) = self.kv_cache() {
             builder = builder.with_kv_cache(Arc::clone(kv));

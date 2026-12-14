@@ -16,7 +16,7 @@ use scandal::io::{
     ObjectSpec, Priority, ReadResult, ReadTarget,
 };
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{OrderMode, Scan, ScanOptions, WorkerProgress};
+use scandal::operator::scan::{Scan, ScanOptions, ScanOrder, WorkerProgress};
 use scandal::plan::{
     ColMask, EvalCx, FieldId, FieldMask, FieldMaskOps, FieldTable, LeafNode, Plan, ReadBuffers,
     RowSet, col, lit, lt,
@@ -180,7 +180,7 @@ fn replay(seed: u64, cancel: bool) -> VortexResult<()> {
     let scheduler = Arc::new(IoScheduler::new(IoLimits::new(0, concurrency), None));
     let plan = table(&scheduler, [31, 93, 496][schedule.choose(3)]);
     let workers = 1 + schedule.choose(4);
-    let order = [OrderMode::RowOrdered, OrderMode::Unordered][schedule.choose(2)];
+    let order = [ScanOrder::RowOrdered, ScanOrder::Unordered][schedule.choose(2)];
 
     // A permutation of the scores gives exact empty, singleton, half, all-but-one,
     // and full masks. The scalar oracle never sees a Plan, RowSet or Vortex array.
@@ -265,7 +265,7 @@ fn replay(seed: u64, cancel: bool) -> VortexResult<()> {
                 trace.passed = true;
                 return Ok(());
             }
-            if order == OrderMode::Unordered {
+            if order == ScanOrder::Unordered {
                 actual.sort_unstable();
             }
             assert_eq!(actual, expected, "order={order:?}, workers={workers}");

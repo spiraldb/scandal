@@ -119,14 +119,14 @@ fn slab_arriving_before_prefetch_flush_avoids_a_second_read() {
 
     // The gap has no logical entry. Stage speculation before the physical read completes.
     let gap = ByteRead::range_aligned(17, 16, Alignment::of::<u64>());
-    assert!(!scheduler.read_is_committed(request(gap)));
+    assert!(!scheduler.read_commitment_hint(request(gap)));
     let _ = session.submit(target(gap), IoIntent::Prefetch);
     let bytes = BufferHandle::new_host(ByteBuffer::from((8_u8..72).collect::<Vec<_>>()));
     scheduler.complete(reads[0].id, Ok(ReadResult::new(bytes, None)));
     assert_eq!(session.poll_completions(&mut Vec::new()), 2);
 
     for read in [gap, ByteRead::range(8, 64), ByteRead::suffix(16)] {
-        assert!(scheduler.read_is_committed(request(read)));
+        assert!(scheduler.read_commitment_hint(request(read)));
     }
     for read in [
         ByteRead::range(7, 2),
@@ -134,10 +134,10 @@ fn slab_arriving_before_prefetch_flush_avoids_a_second_read() {
         ByteRead::range(0, 8),
         ByteRead::suffix(65),
     ] {
-        assert!(!scheduler.read_is_committed(request(read)));
+        assert!(!scheduler.read_commitment_hint(request(read)));
     }
     let device = request(gap).with_placement(MemoryPlacement::Device(DeviceId(0)));
-    assert!(!scheduler.read_is_committed(device));
+    assert!(!scheduler.read_commitment_hint(device));
 
     let _ = session.submit(target(ByteRead::suffix(16)), IoIntent::Announce);
     scope.flush(&mut session);
@@ -180,8 +180,8 @@ fn slab_arriving_before_prefetch_flush_avoids_a_second_read() {
     let batch = child.submit_batch(&mut peer, builder, Priority::Prefetch);
     assert!(matches!(batch.poll(), ReadBatchStep::Ready(Ok(_))));
     scope.clear();
-    assert!(scheduler.read_is_resident(request(gap)));
+    assert!(scheduler.read_residency_hint(request(gap)));
     drop(child);
-    assert!(!scheduler.read_is_resident(request(gap)));
-    assert_eq!(scheduler.admission().retained_bytes, 0);
+    assert!(!scheduler.read_residency_hint(request(gap)));
+    assert_eq!(scheduler.resource_snapshot().retained_bytes, 0);
 }

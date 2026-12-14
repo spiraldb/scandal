@@ -29,7 +29,7 @@ pub(crate) struct SpeculativeListCandidate {
 /// Metadata retained on a [`MorselExecution`] after a Tier-2 (`ScanResult` / `AggregatePartial`)
 /// lookup miss so terminal morsel decode can enqueue an out-of-band cache write without blocking.
 #[derive(Copy, Clone, Debug)]
-pub(crate) struct PendingResultCacheMeta {
+pub(crate) struct ResultCacheCandidate {
     pub(crate) key: CacheKey,
     pub(crate) has_version_token: bool,
     pub(crate) object_rtt_ns: u64,
@@ -55,7 +55,7 @@ pub(crate) struct MorselExecution {
     pub(crate) wave1_fused_filters: bool,
     pub(crate) wave1_fused_payload: bool,
     /// Optional Tier-2 result cache write metadata established at `start_morsel` on a cache miss.
-    pub(crate) pending_result_cache: Option<PendingResultCacheMeta>,
+    pub(crate) pending_result_cache: Option<ResultCacheCandidate>,
     /// Static conjunct ordinals already probed against Tier-1 (`PredicateBitmap`) on this morsel.
     pub(crate) kv_probed_conjuncts: SmallVec<[usize; 4]>,
     /// Cumulative physical/logical storage read bytes submitted on this morsel.

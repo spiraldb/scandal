@@ -99,7 +99,7 @@ fn a_waiting_pioneer_does_not_hide_a_smaller_request_in_its_stripe() {
         };
         assert_eq!(n, 1);
         assert_eq!(out[0].read, second.read);
-        assert_eq!(io.admission().queued_bytes, 60);
+        assert_eq!(io.resource_snapshot().queued_bytes, 60);
         drop(active);
         assert_eq!(io.take_reads(1, &mut out), 1);
         assert_eq!(out[1].read, first.read);
@@ -274,7 +274,7 @@ fn callback_created_work_cannot_extend_an_admission_turn() {
             .as_ref()
             .is_some_and(|b| !b.is_ready())
     );
-    assert_eq!(io.admission().queued_bytes, 64);
+    assert_eq!(io.resource_snapshot().queued_bytes, 64);
     io.complete(reads[0].id, Err(Arc::new(vortex_err!("finished"))));
     drop(retry.submitted.lock().take());
     assert!(!io.has_pending_io());

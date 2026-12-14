@@ -16,7 +16,7 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use futures::{Stream, TryStreamExt, stream};
 use parking_lot::Mutex;
 use scandal::host::HostScanTelemetry;
-use scandal::operator::scan::{Scan, ScanAdmission, ScanParticipant};
+use scandal::operator::scan::{Scan, ScanParticipant, ScanResourceSnapshot};
 use scandal_tokio::{IoPumpMetrics, ScanArrayStream};
 use vortex_array::{ExecutionCtx, dtype::DType};
 
@@ -166,8 +166,8 @@ impl ScanStreams {
         }
     }
 
-    pub(super) fn admission(&self) -> Option<ScanAdmission> {
-        Some(self.execution.current()?.scan().admission())
+    pub(super) fn resource_snapshot(&self) -> Option<ScanResourceSnapshot> {
+        Some(self.execution.current()?.scan().resource_snapshot())
     }
 
     pub(crate) fn telemetry(&self) -> ScandalExecTelemetry {

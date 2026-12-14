@@ -14,7 +14,7 @@ use crate::scan::frontier::{
     Frontier, PartitionRun, PendingSubtree, SourcePosition, SubtreeContext,
 };
 
-use super::{OrderMode, PriorityOrder, Scan, ScanBuilder};
+use super::{Scan, ScanBuilder, ScanOrder, SubtreeRanking};
 
 /// A query over one immutable physical snapshot. Clones share expressions
 /// (including live dynamic inputs) and metadata. Execution state is allocated
@@ -31,9 +31,9 @@ pub struct PreparedScan {
 #[derive(Clone, Debug)]
 pub(super) struct ScanTraversal {
     pub(super) root: Arc<Plan>,
-    pub(super) order_mode: OrderMode,
+    pub(super) order_mode: ScanOrder,
     pub(super) requested_limit: Option<u64>,
-    pub(super) priority_order: Option<PriorityOrder>,
+    pub(super) subtree_ranking: Option<SubtreeRanking>,
 }
 
 impl Emit {
@@ -51,7 +51,7 @@ impl Emit {
 
 impl ScanRequest {
     /// Establish the positional contract on the original physical domain.
-    pub(crate) fn validate_root(&mut self, root: &Plan, order: OrderMode) -> VortexResult<()> {
+    pub(crate) fn validate_root(&mut self, root: &Plan, order: ScanOrder) -> VortexResult<()> {
         if let Some((_, aggs)) = self.program.group_by()
             && aggs.iter().any(|req| req.partial_dtype().is_none())
         {
@@ -61,7 +61,7 @@ impl ScanRequest {
             vortex_bail!("file-relative deletes require an unexpanded file root");
         }
         if self.requirements.row_address
-            || matches!(order, OrderMode::RowOrdered | OrderMode::Reverse)
+            || matches!(order, ScanOrder::RowOrdered | ScanOrder::Reverse)
             || self.program.emit.depends_on_row_idx()
         {
             if !root.has_exact_physical_rows() {
@@ -82,7 +82,7 @@ impl Layout {
     pub fn prepare(
         &self,
         mut request: ScanRequest,
-        order_mode: OrderMode,
+        order_mode: ScanOrder,
     ) -> VortexResult<PreparedScan> {
         if request.deletes.is_some() && self.file_count() != 1 {
             vortex_bail!("file-relative deletes require a single file layout");
@@ -115,12 +115,12 @@ impl PreparedScan {
 }
 
 impl ScanTraversal {
-    pub(super) fn new(root: Arc<Plan>, order_mode: OrderMode) -> Self {
+    pub(super) fn new(root: Arc<Plan>, order_mode: ScanOrder) -> Self {
         Self {
             root,
             order_mode,
             requested_limit: None,
-            priority_order: None,
+            subtree_ranking: None,
         }
     }
 
@@ -129,11 +129,11 @@ impl ScanTraversal {
         request: &ExpansionRequest,
         index: Option<Arc<dyn crate::plan::RootIndex>>,
         output: &super::OutputControl,
-        file_limit: usize,
+        max_active_files_per_scan: usize,
     ) -> Arc<Frontier> {
         let program = request.program();
         let reduction = program.is_reduction();
-        let reverse_rows = self.order_mode == OrderMode::Reverse && !reduction;
+        let reverse_rows = self.order_mode == ScanOrder::Reverse && !reduction;
         let mut subtree_context = SubtreeContext::root(&self.root, reverse_rows, index);
         if program.needs_source_positions() {
             subtree_context.position = SourcePosition::root();
@@ -142,7 +142,7 @@ impl ScanTraversal {
         let frontier = Arc::new(Frontier::for_output(
             output,
             request.requires_ordered_reduction(),
-            file_limit,
+            max_active_files_per_scan,
         ));
         if plan.is_proven_empty() {
             return frontier;
@@ -150,7 +150,7 @@ impl ScanTraversal {
         if let Plan::RowSequence(sequence) = plan.as_ref()
             && sequence.partition_count() != 0
         {
-            let priority = self.priority_order.as_ref();
+            let priority = self.subtree_ranking.as_ref();
             let run = PartitionRun::from_subtree(sequence, subtree_context).bind_subtree(priority);
             frontier.publish_run(Arc::new(run), false);
         } else {

@@ -107,7 +107,7 @@ fn cache_grant_rechecks_registration_and_new_waiters() {
             scheduler.take_reads(1, &mut replacements),
             usize::from(!unregister)
         );
-        assert_eq!(scheduler.admission().retained_bytes, 0);
+        assert_eq!(scheduler.resource_snapshot().retained_bytes, 0);
         assert!(scheduler.retained.is_empty());
         if !unregister {
             assert_eq!(replacements[0].read, target.read);
@@ -225,7 +225,7 @@ fn sparse_retained_delivery_outlives_the_slab_without_pinning_it() {
         let retained = buffers.swap_remove(1);
         drop(buffers);
         assert_eq!(budget.external_cached_bytes(), cached);
-        assert_eq!(scheduler.admission().retained_bytes, cached);
+        assert_eq!(scheduler.resource_snapshot().retained_bytes, cached);
 
         if cached != 0 {
             let _ = session.submit(shared, IoIntent::Fetch(Priority::Demand));
@@ -243,7 +243,7 @@ fn sparse_retained_delivery_outlives_the_slab_without_pinning_it() {
         }
         drop(scope);
         assert_eq!(budget.external_cached_bytes(), 0);
-        assert_eq!(scheduler.admission().retained_bytes, 0);
+        assert_eq!(scheduler.resource_snapshot().retained_bytes, 0);
         assert!(scheduler.retained.is_empty());
         assert!(!(start..start + 64).contains(&retained.as_host().as_ptr().addr()));
         assert_eq!(retained.as_host().as_slice(), vec![5; size as usize]);

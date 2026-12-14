@@ -647,7 +647,7 @@ mod tests {
         FieldTable, IoCx, LeafNode, Plan, PreloadedDeletes, ReadBuffers, RowIdLeaf,
         SeekGranularity, ShareId,
     };
-    use crate::scan::{OrderMode, Scan, WorkerProgress};
+    use crate::scan::{Scan, ScanOrder, WorkerProgress};
 
     use super::{ResolvedDeleteSource, WindowedPlan};
 
@@ -841,7 +841,7 @@ mod tests {
         let scan = Scan::open(
             plan,
             crate::ScanRequest::from(program),
-            OrderMode::RowOrdered,
+            ScanOrder::RowOrdered,
         )
         .expect("valid scan");
         let mut worker = scan.worker();

@@ -312,8 +312,8 @@ mod tests {
     use scandal::io::IoScheduler;
     use scandal::io::ObjectSpec;
     use scandal::io::ReadResult;
-    use scandal::operator::scan::OrderMode;
     use scandal::operator::scan::Scan;
+    use scandal::operator::scan::ScanOrder;
     use scandal::operator::scan::ScanRequest;
     use scandal::operator::scan::WorkerStep;
     use scandal::plan::Emit;
@@ -449,7 +449,7 @@ mod tests {
             root,
             request,
             Arc::clone(io.scheduler()),
-            OrderMode::RowOrdered,
+            ScanOrder::RowOrdered,
         )?;
         let table = ScandalTableScan::new(scan, Vec::new(), io);
         let mut owner = table.worker();
@@ -490,7 +490,7 @@ mod tests {
             root,
             request,
             Arc::clone(io.scheduler()),
-            OrderMode::Unordered,
+            ScanOrder::Unordered,
         )?;
         let table = ScandalTableScan::new(scan, Vec::new(), io);
         let mut owner = table.worker();
@@ -538,7 +538,7 @@ mod tests {
             .unwrap()
         };
 
-        // A wide plan must respect DuckDB's worker limit even before the first scout runs.
+        // A wide plan must respect DuckDB's worker limit even before the first subtree opens.
         {
             let limited = multi_scan(2);
             assert!(limited.initial_unit_hint > 2);
@@ -554,7 +554,7 @@ mod tests {
 
         let v3_scan = multi_scan(4);
         // Simulate DuckDB's `reader_try_initialize_scan` burst under the global lock before
-        // Thread 0 steps its root `Plan::Zoned` zone-map scout (`unclaimed_work() == 1`).
+        // Thread 0 steps its root `Plan::Zoned` zone-map check (`unclaimed_work() == 1`).
         let handles: Vec<_> = (0..4)
             .map(|idx| {
                 v3_scan.try_join_worker().unwrap_or_else(|| {
@@ -671,7 +671,7 @@ mod tests {
         assert!(!layout.root().has_exact_physical_rows());
         let table_scan = ScandalTableScan::new(
             layout
-                .prepare(request, OrderMode::Unordered)
+                .prepare(request, ScanOrder::Unordered)
                 .unwrap()
                 .builder(Arc::clone(io.scheduler()))
                 .with_file_metadata_sink(Arc::<TableFiles>::clone(&table))
@@ -819,7 +819,7 @@ mod tests {
                 lazy_plan,
                 request,
                 Arc::clone(lazy_io.scheduler()),
-                OrderMode::Unordered,
+                ScanOrder::Unordered,
             )
             .unwrap()
             .with_session(SESSION.clone())

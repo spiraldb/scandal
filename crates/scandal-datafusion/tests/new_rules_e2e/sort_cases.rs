@@ -59,7 +59,7 @@ async fn keys(ctx: &SessionContext, sql: &str) -> Result<Vec<i64>, Box<dyn Error
     let scans = collect_nodes_of_type::<ScandalExec>(&plan);
     assert!(
         scans.len() == 1
-            && scans[0].order_mode() != scandal::operator::scan::OrderMode::Unordered
+            && scans[0].order_mode() != scandal::operator::scan::ScanOrder::Unordered
             && !plan_contains::<SortExec>(&plan)
             && !plan_contains::<SortPreservingMergeExec>(&plan),
         "expected segmented sort for {sql}: {}",

@@ -17,13 +17,13 @@ use std::sync::Arc;
 use vortex_array::expr::BoundExpression;
 
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Opportunity {
+pub(super) struct EvidenceCostInputs {
     pub policy: EvidencePolicy,
     pub cold_bytes: u64,
     pub profile: ObjectLatencyProfile,
     pub independent_work: bool,
     pub overlap: Option<IoRequest>,
-    pub probe_headroom: Option<usize>,
+    pub probe_headroom_bytes: Option<usize>,
     /// The alternative covers every physical input of this filter.
     pub complete_input: bool,
 }
@@ -42,6 +42,8 @@ pub enum EvidenceAction {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EvidenceSkip {
     Unavailable,
+    /// No estimated cold bytes remain. This includes an unknown size, a resident
+    /// input, or bytes already committed when repricing an offer.
     UnknownLeafSize,
     TooManyBytes,
     ExtraRoundTrip,
@@ -72,7 +74,7 @@ pub(super) struct EvidencePlan {
     /// A single cold zone table serves every selected proof on this source.
     zone_bytes: Option<usize>,
     /// Cold work can lose its benefit after an earlier acquisition completes.
-    pub(super) opportunity: Option<Opportunity>,
+    pub(super) evidence_cost_inputs: Option<EvidenceCostInputs>,
 }
 
 impl EvidenceBinding {
@@ -89,7 +91,7 @@ impl EvidenceBinding {
             strength: self.strength,
             index,
             zone_bytes: None,
-            opportunity: None,
+            evidence_cost_inputs: None,
             index_bytes: match action {
                 EvidenceAction::Defer { estimated_bytes } => Some(estimated_bytes),
                 _ => None,
@@ -148,13 +150,14 @@ impl EvidencePlan {
         scheduler: &crate::io::IoScheduler,
         source: Option<&dyn ZoneSource>,
         peers: Option<usize>,
-        observer: Option<&observe::Observer>,
+        evidence_observer: Option<&observe::EvidenceObserver>,
     ) -> bool {
-        let (Some(mut offer), Some(estimated_bytes)) = (self.opportunity, self.deferred_bytes())
+        let (Some(mut cost_inputs), Some(estimated_bytes)) =
+            (self.evidence_cost_inputs, self.deferred_bytes())
         else {
             return true;
         };
-        if offer.policy != EvidencePolicy::Adaptive {
+        if cost_inputs.policy != EvidencePolicy::Adaptive {
             return true;
         }
         // The preceding operation may have populated a shared zone table
@@ -169,21 +172,21 @@ impl EvidencePlan {
         } else {
             Some(EvidenceCost::RequiresIo { estimated_bytes })
         };
-        if let Some(request) = offer.overlap
-            && scheduler.read_is_committed(request)
+        if let Some(request) = cost_inputs.overlap
+            && scheduler.read_commitment_hint(request)
         {
-            offer.cold_bytes = offer
+            cost_inputs.cold_bytes = cost_inputs
                 .cold_bytes
                 .saturating_sub(request.target.read.len() as u64);
-            offer.overlap = None;
+            cost_inputs.overlap = None;
         }
-        offer.price_race(scheduler, peers);
-        offer.independent_work = scheduler.has_live_io();
-        let action = EvidenceAction::choose(cost, || offer);
-        if let Some(observer) = observer {
-            observer.emit(observe::EvidenceEvent::Repriced {
+        cost_inputs.price_race(scheduler, peers);
+        cost_inputs.independent_work = scheduler.has_live_io();
+        let action = EvidenceAction::choose(cost, || cost_inputs);
+        if let Some(evidence_observer) = evidence_observer {
+            evidence_observer.emit(observe::EvidenceEvent::Repriced {
                 id: self.decision_id,
-                price: offer.into(),
+                cost_snapshot: cost_inputs.into(),
                 cost,
                 zones,
                 action,
@@ -196,10 +199,10 @@ impl EvidencePlan {
         };
         if let EvidenceAction::Defer { estimated_bytes } = action {
             *bytes = Some(estimated_bytes);
-            self.opportunity = Some(offer);
+            self.evidence_cost_inputs = Some(cost_inputs);
         } else {
             *bytes = None;
-            self.opportunity = None;
+            self.evidence_cost_inputs = None;
         }
         if !action.should_probe() {
             if zones {
@@ -213,7 +216,7 @@ impl EvidencePlan {
     }
 }
 
-impl Opportunity {
+impl EvidenceCostInputs {
     #[cfg(test)]
     pub(super) fn test(cold_bytes: u64, remote: bool) -> Self {
         Self {
@@ -226,7 +229,7 @@ impl Opportunity {
             },
             independent_work: false,
             overlap: None,
-            probe_headroom: Some(usize::MAX),
+            probe_headroom_bytes: Some(usize::MAX),
             complete_input: true,
         }
     }
@@ -234,7 +237,7 @@ impl Opportunity {
     /// Exact read identity survives changes to admission. Charge both reads
     /// before using overlap to justify an otherwise serial metadata lookup.
     pub(super) fn price_race(&mut self, scheduler: &crate::io::IoScheduler, peers: Option<usize>) {
-        self.probe_headroom = self.overlap.and_then(|request| {
+        self.probe_headroom_bytes = self.overlap.and_then(|request| {
             self.profile = scheduler.latency_profile(request.target.object)?;
             // The probe's object may be opaque. Don't assume that it can
             // run on a different object from the candidate page.
@@ -262,7 +265,7 @@ impl Opportunity {
     }
 
     pub(super) fn race(&self, estimated_bytes: usize) -> Option<IoRequest> {
-        (self.policy == EvidencePolicy::Adaptive && estimated_bytes <= self.probe_headroom?)
+        (self.policy == EvidencePolicy::Adaptive && estimated_bytes <= self.probe_headroom_bytes?)
             .then_some(self.overlap?)
     }
 
@@ -275,20 +278,20 @@ impl Opportunity {
 impl EvidenceAction {
     pub(super) fn choose(
         cost: Option<EvidenceCost>,
-        opportunity: impl FnOnce() -> Opportunity,
+        evidence_cost_inputs: impl FnOnce() -> EvidenceCostInputs,
     ) -> Self {
         let estimated_bytes = match cost {
             None => return Self::Skip(EvidenceSkip::Unavailable),
             Some(EvidenceCost::InMemory) => return Self::Probe,
             Some(EvidenceCost::RequiresIo { estimated_bytes }) => estimated_bytes,
         };
-        let offer = opportunity();
-        match offer.policy {
-            EvidencePolicy::AlwaysWait => return Self::Defer { estimated_bytes },
-            EvidencePolicy::AlwaysRead => return Self::Skip(EvidenceSkip::Bypassed),
+        let cost_inputs = evidence_cost_inputs();
+        match cost_inputs.policy {
+            EvidencePolicy::WaitForEvidence => return Self::Defer { estimated_bytes },
+            EvidencePolicy::SkipOptionalEvidence => return Self::Skip(EvidenceSkip::Bypassed),
             EvidencePolicy::Adaptive => {}
         }
-        let bytes = offer.cold_bytes;
+        let bytes = cost_inputs.cold_bytes;
         if bytes == 0 {
             return Self::Skip(EvidenceSkip::UnknownLeafSize);
         }
@@ -300,10 +303,10 @@ impl EvidenceAction {
         // useful work can hide it or a bounded filter read can race it.
         // For an isolated request, require a fifth of the measured BDP
         // (1 MiB at the default 50 ms / 100 MiB/s backend profile).
-        if offer.profile.is_high_latency()
-            && !offer.independent_work
-            && offer.race(estimated_bytes).is_none()
-            && bytes < Opportunity::round_trip_bytes(offer.profile) / 5
+        if cost_inputs.profile.is_high_latency()
+            && !cost_inputs.independent_work
+            && cost_inputs.race(estimated_bytes).is_none()
+            && bytes < EvidenceCostInputs::round_trip_bytes(cost_inputs.profile) / 5
         {
             return Self::Skip(EvidenceSkip::ExtraRoundTrip);
         }
@@ -318,33 +321,33 @@ mod tests {
 
     #[test]
     fn overlapping_read_or_useful_work_changes_the_same_remote_decision() {
-        let pick = |offer| {
+        let pick = |cost_inputs| {
             EvidenceAction::choose(
                 Some(EvidenceCost::RequiresIo {
                     estimated_bytes: 32,
                 }),
-                || offer,
+                || cost_inputs,
             )
         };
-        let mut offer = Opportunity::test(4096, true);
+        let mut cost_inputs = EvidenceCostInputs::test(4096, true);
         assert_eq!(
-            pick(offer),
+            pick(cost_inputs),
             EvidenceAction::Skip(EvidenceSkip::ExtraRoundTrip)
         );
-        offer.independent_work = true;
-        assert!(pick(offer).should_probe());
-        offer.independent_work = false;
-        offer.overlap = Some(IoRequest::new(
+        cost_inputs.independent_work = true;
+        assert!(pick(cost_inputs).should_probe());
+        cost_inputs.independent_work = false;
+        cost_inputs.overlap = Some(IoRequest::new(
             ReadTarget::new(ObjectId(0), ByteRead::range(0, 4096)),
             IoIntent::Fetch(Priority::Demand),
         ));
-        assert!(pick(offer).should_probe());
-        offer.cold_bytes = 0;
-        assert!(!pick(offer).should_probe());
-        offer.policy = EvidencePolicy::AlwaysWait;
-        assert!(pick(offer).should_probe());
-        offer.policy = EvidencePolicy::AlwaysRead;
-        assert!(!pick(offer).should_probe());
+        assert!(pick(cost_inputs).should_probe());
+        cost_inputs.cold_bytes = 0;
+        assert!(!pick(cost_inputs).should_probe());
+        cost_inputs.policy = EvidencePolicy::WaitForEvidence;
+        assert!(pick(cost_inputs).should_probe());
+        cost_inputs.policy = EvidencePolicy::SkipOptionalEvidence;
+        assert!(!pick(cost_inputs).should_probe());
         assert_eq!(
             EvidenceAction::choose(Some(EvidenceCost::InMemory), || unreachable!()),
             EvidenceAction::Probe

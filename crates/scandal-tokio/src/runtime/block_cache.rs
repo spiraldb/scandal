@@ -10,8 +10,8 @@ use vortex_error::{SharedVortexResult, vortex_err};
 
 use scandal::budget::{CacheTier, CachedPermit, PinnedKind};
 use scandal::cache::{
-    CacheLookupCtx, CacheNamespace, CacheStoreCandidate, CacheWritePayload, CanonicalFingerprint,
-    ScanKvCache,
+    CacheLookupCandidate, CacheNamespace, CacheStoreCandidate, CacheWritePayload,
+    CanonicalFingerprint, ScanKvCache,
 };
 use scandal::host::HostIoDriver;
 use scandal::io::{ByteRead, IoScheduler, ObjectIdentity, PhysicalRead, ReadExpansion, ReadResult};
@@ -194,7 +194,7 @@ impl<'a> ReadThrough<'a> {
             return fill.finish(self.size);
         }
         let (kv, object_rtt_ns) = self.kv?;
-        if !kv.should_lookup(&CacheLookupCtx {
+        if !kv.should_lookup(&CacheLookupCandidate {
             namespace: CacheNamespace::Block,
             object_rtt_ns,
             row_count: 0,

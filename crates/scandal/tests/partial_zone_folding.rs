@@ -20,7 +20,7 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use scandal::compile::ScanProgram;
 use scandal::io::IoRequest;
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{OrderMode, PriorityOrder, Scan, WorkerProgress};
+use scandal::operator::scan::{Scan, ScanOrder, SubtreeRanking, WorkerProgress};
 use scandal::plan::{
     AggRequest, AggregateFnVTableExt, BoundExpression, EvalCx, EvidenceCost, IndexEvidence, IoCx,
     LeafNode, NumericalAggregateOpts, Plan, ReadBuffers, RowSet, SecondaryIndex, ZoneBounds,
@@ -129,7 +129,7 @@ fn exact_hits_survive_partial_zone_folding_and_missing_metadata() -> VortexResul
             let scan = Scan::open(
                 Arc::new(plan),
                 ScanRequest::from(Arc::new(query)),
-                OrderMode::Unordered,
+                ScanOrder::Unordered,
             )?;
             let mut worker = scan.worker();
             for step in 0..256 {
@@ -204,7 +204,7 @@ fn later_metadata_does_not_win_first_over_earlier_data() -> VortexResult<()> {
     let scan = Scan::open(
         Arc::new(plan),
         ScanRequest::from(Arc::new(query)),
-        OrderMode::Unordered,
+        ScanOrder::Unordered,
     )?;
     let mut worker = scan.worker();
     for _ in 0..256 {
@@ -273,13 +273,13 @@ fn signed_sum_keeps_the_earlier_negative_term_before_the_overflow_boundary() -> 
         data: Arc::new(Plan::Leaf(values)),
         zones: Arc::new(LaterSums),
     };
-    let order = PriorityOrder::descending(root().bind(plan.dtype())?).with_min_zone_rows(1);
+    let order = SubtreeRanking::descending(root().bind(plan.dtype())?).with_min_zone_rows(1);
     let plan = Arc::new(plan);
     let request = ScanRequest::from(Arc::new(query));
     for ranked in [false, true] {
-        let builder = Scan::builder(Arc::clone(&plan), request.clone(), OrderMode::Unordered)?;
+        let builder = Scan::builder(Arc::clone(&plan), request.clone(), ScanOrder::Unordered)?;
         let scan = if ranked {
-            builder.with_priority_order(order.clone())
+            builder.with_subtree_ranking(order.clone())
         } else {
             builder
         }

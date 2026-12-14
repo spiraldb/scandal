@@ -21,7 +21,7 @@ use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion::physical_plan::{ExecutionPlan, displayable};
 use datafusion::prelude::{SessionConfig, SessionContext};
-use scandal::operator::scan::OrderMode;
+use scandal::operator::scan::ScanOrder;
 use scandal::plan::{AggregateEmptyOptions, AggregateFnVTableExt, NumericalAggregateOpts};
 use scandal_datafusion::{
     ScandalExec, ScandalFormat, ScandalTableConfig, ScandalTableProvider,
@@ -162,7 +162,7 @@ fn nodes<T: ExecutionPlan + 'static>(plan: &Arc<dyn ExecutionPlan>) -> Vec<Arc<T
 #[derive(Clone, Copy)]
 enum Expect {
     /// The sort is gone: one ordered scan in this mode that skips intra-zone verification.
-    Eliminated(OrderMode),
+    Eliminated(ScanOrder),
     /// Intra-zone order is not proven: the sort may stay, but if it goes the scan must verify
     /// within zones (so a `LIMIT` is never pushed into it).
     Verified,
@@ -248,25 +248,25 @@ async fn check_orders<T: Copy + std::fmt::Debug>(
     for (sql, mode, limit, want) in [
         (
             "SELECT k FROM t ORDER BY k",
-            OrderMode::RowOrdered,
+            ScanOrder::RowOrdered,
             None,
             &asc,
         ),
         (
             "SELECT k FROM t ORDER BY k DESC",
-            OrderMode::Reverse,
+            ScanOrder::Reverse,
             None,
             &desc,
         ),
         (
             "SELECT k FROM t ORDER BY k LIMIT 20",
-            OrderMode::RowOrdered,
+            ScanOrder::RowOrdered,
             Some(LIMIT),
             &asc,
         ),
         (
             "SELECT k FROM t ORDER BY k DESC LIMIT 20",
-            OrderMode::Reverse,
+            ScanOrder::Reverse,
             Some(LIMIT),
             &desc,
         ),

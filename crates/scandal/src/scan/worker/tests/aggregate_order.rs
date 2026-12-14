@@ -86,7 +86,7 @@ impl Siblings {
             plan,
             ScanRequest::from(Arc::new(query)),
             Arc::clone(&self.scheduler),
-            OrderMode::Unordered,
+            ScanOrder::Unordered,
         )?;
         let mut worker = scan.worker();
         let mut pending = Vec::new();
@@ -157,7 +157,7 @@ fn floating_sum_permission_releases_the_suffix_while_the_prefix_is_blocked() -> 
             Plan::from_partitions(dtype, vec![part(io.early, 0.25_f64), part(io.late, 0.5)]),
             ScanRequest::from(Arc::new(query)),
             io.scheduler.clone(),
-            OrderMode::Unordered,
+            ScanOrder::Unordered,
         )?;
         let mut worker = scan.worker();
         let mut pending = Vec::new();
@@ -284,7 +284,7 @@ fn selector_scan(plan: Arc<Plan>) -> Scan {
     Scan::open(
         plan,
         ScanRequest::from(Arc::new(query)),
-        OrderMode::Unordered,
+        ScanOrder::Unordered,
     )
     .expect("valid scan")
 }
@@ -392,7 +392,7 @@ fn checked_sum_scan(parts: Vec<Arc<Plan>>) -> Scan {
     Scan::open(
         Plan::from_partitions(dtype, parts),
         ScanRequest::from(Arc::new(query)),
-        OrderMode::Unordered,
+        ScanOrder::Unordered,
     )
     .expect("valid scan")
 }
@@ -532,7 +532,7 @@ impl LazyNode for Manifest {
 }
 
 #[test]
-fn nested_directory_cannot_revoke_an_opaque_parent_grant() -> VortexResult<()> {
+fn nested_directory_cannot_revoke_an_opaque_parent_file_permit() -> VortexResult<()> {
     for resident in [true, false] {
         let opaque = |inner: Arc<Plan>| {
             Arc::new(Plan::Lazy(Arc::new(QueryRecordingLazyFile {
@@ -552,8 +552,8 @@ fn nested_directory_cannot_revoke_an_opaque_parent_grant() -> VortexResult<()> {
             vec![directory, singleton(33)],
         ));
         let request = ScanRequest::new(None, crate::plan::Emit::project_all(&dtype));
-        let scan = Scan::builder(input, request, OrderMode::RowOrdered)?
-            .with_options(ScanOptions::new().with_max_scan_lazy_scouts(1))
+        let scan = Scan::builder(input, request, ScanOrder::RowOrdered)?
+            .with_options(ScanOptions::new().with_max_active_files_per_scan(1))
             .start();
         let mut worker = scan.worker();
         let mut values = Vec::new();
@@ -568,14 +568,14 @@ fn nested_directory_cannot_revoke_an_opaque_parent_grant() -> VortexResult<()> {
             }
         }
         assert_eq!(values, [11, 22, 33]);
-        assert_eq!(scan.admission().active_file_count, 0);
-        assert_eq!(scan.admission().peak_file_count, 1);
+        assert_eq!(scan.resource_snapshot().active_file_count, 0);
+        assert_eq!(scan.resource_snapshot().peak_file_count, 1);
     }
     Ok(())
 }
 
 #[test]
-fn checked_sum_inherits_one_grant_through_nested_files() -> VortexResult<()> {
+fn checked_sum_inherits_one_file_permit_through_nested_files() -> VortexResult<()> {
     let lazy = |inner: Arc<Plan>| {
         Arc::new(Plan::Lazy(Arc::new(QueryRecordingLazyFile {
             dtype: inner.dtype().clone(),
@@ -589,7 +589,7 @@ fn checked_sum_inherits_one_grant_through_nested_files() -> VortexResult<()> {
         dtype.clone(),
         vec![lazy(singleton(i64::MAX)), lazy(singleton(1))],
     );
-    // An intermediate directory cannot release the opaque parent's grant.
+    // An intermediate directory cannot release the opaque parent's file permit.
     let prefix = Arc::new(Plan::Lazy(Arc::new(Manifest(prefix, false))));
     let manifest = lazy(Plan::from_partitions(dtype.clone(), vec![prefix, suffix]));
     let sum = AggRequest::root(dtype, SumV2.bind(NumericalAggregateOpts::default()));
@@ -597,9 +597,9 @@ fn checked_sum_inherits_one_grant_through_nested_files() -> VortexResult<()> {
     let scan = Scan::builder(
         manifest,
         ScanRequest::from(Arc::new(query)),
-        OrderMode::Unordered,
+        ScanOrder::Unordered,
     )?
-    .with_options(ScanOptions::new().with_max_scan_lazy_scouts(1))
+    .with_options(ScanOptions::new().with_max_active_files_per_scan(1))
     .start();
     let mut worker = scan.worker();
     for _ in 0..256 {
@@ -607,8 +607,8 @@ fn checked_sum_inherits_one_grant_through_nested_files() -> VortexResult<()> {
             WorkerProgress::Yield | WorkerProgress::Blocked(_) => {}
             WorkerProgress::Batch(_) => panic!("unexpected batch from scalar reduction"),
             WorkerProgress::Done => {
-                assert_eq!(scan.admission().peak_file_count, 1);
-                assert_eq!(scan.admission().active_file_count, 0);
+                assert_eq!(scan.resource_snapshot().peak_file_count, 1);
+                assert_eq!(scan.resource_snapshot().active_file_count, 0);
                 assert_sum_overflow(worker.finish_aggregates());
                 return Ok(());
             }

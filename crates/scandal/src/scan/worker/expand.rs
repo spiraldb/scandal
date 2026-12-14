@@ -109,7 +109,7 @@ impl ScanWorker {
                     }
                     self.adopt_partition_run(Arc::new(
                         run.with_satisfaction(subtree.satisfaction_by_slot)
-                            .bind_subtree(self.priority_order.as_ref()),
+                            .bind_subtree(self.subtree_ranking.as_ref()),
                     ));
                     return Ok(());
                 }

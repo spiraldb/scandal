@@ -18,7 +18,7 @@ use crate::plan::{
     RowSet, UnnestNullHandling, UnnestSpec, ZoneBounds, col, get_item, is_null, list_contains,
     list_transform, lit, not_eq, pack, root, var,
 };
-use crate::scan::{OrderMode, Scan, WorkerProgress};
+use crate::scan::{Scan, ScanOrder, WorkerProgress};
 
 use super::{ElementZones, try_resolve_unnest_list_target};
 
@@ -122,7 +122,7 @@ fn overlapping_views_replay_selected_elements_in_parent_order_across_pages() -> 
     let spec = UnnestSpec::new(path, root().bind(&virtual_dtype)?).with_null_handling(mode);
     let filter = not_eq(col("id"), lit(1_u64)).bind(&dtype)?;
     let program = Arc::new(ScanProgram::compile_emit(Some(filter), Emit::unnest(spec)));
-    for order in [OrderMode::RowOrdered, OrderMode::Reverse] {
+    for order in [ScanOrder::RowOrdered, ScanOrder::Reverse] {
         let mut expected = vec![
             (0, Some(4)),
             (0, Some(5)),
@@ -133,7 +133,7 @@ fn overlapping_views_replay_selected_elements_in_parent_order_across_pages() -> 
             (4, None),
             (5, None),
         ];
-        if order == OrderMode::Reverse {
+        if order == ScanOrder::Reverse {
             expected.reverse();
         }
         for max_rows in [1, 3, 5, 8] {
@@ -219,7 +219,7 @@ fn root_views_project_element_fields_instead_of_parent_fields() -> VortexResult<
         masks.elem_project_masks,
         [FieldMask::Exact(FieldPath::from_name("x"))]
     );
-    let scan = Scan::builder(views, ScanRequest::from(program), OrderMode::RowOrdered)?
+    let scan = Scan::builder(views, ScanRequest::from(program), ScanOrder::RowOrdered)?
         .with_chunking(Chunking::Aligned { max_rows: 3 })
         .start();
     let mut worker = scan.worker();
@@ -314,7 +314,7 @@ fn preserve_nulls_distinguishes_a_null_struct_from_a_null_list() -> VortexResult
             let scan = Scan::builder(
                 Arc::clone(&plan),
                 ScanRequest::from(program),
-                OrderMode::RowOrdered,
+                ScanOrder::RowOrdered,
             )?
             .with_chunking(Chunking::Aligned { max_rows: 3 })
             .start();

@@ -103,7 +103,7 @@ fn request(predicate: BoundExpression) -> VortexResult<ScanRequest> {
     .with_skip_unselective_dynamic(false))
 }
 
-fn scan_rows(plan: Arc<Plan>, request: ScanRequest, order: OrderMode) -> VortexResult<Vec<i64>> {
+fn scan_rows(plan: Arc<Plan>, request: ScanRequest, order: ScanOrder) -> VortexResult<Vec<i64>> {
     let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
     let scan = Scan::open_with_scheduler(plan, request, scheduler.clone(), order)?;
     let rows = drain_scan_i64(&scan, &scheduler)?;
@@ -177,9 +177,9 @@ fn postings_preserve_residuals_and_physical_order() -> VortexResult<()> {
                             expected.reverse();
                         }
                         let order = if reverse {
-                            OrderMode::Reverse
+                            ScanOrder::Reverse
                         } else {
-                            OrderMode::RowOrdered
+                            ScanOrder::RowOrdered
                         };
                         assert_eq!(
                             scan_rows(plan, request(predicate.clone())?, order)?,
@@ -213,7 +213,7 @@ fn split_and_window_keep_the_child_origin_and_residual() -> VortexResult<()> {
     });
     let window = WindowedPlan::slice(&plan, 4..12)?;
     assert_eq!(
-        scan_rows(window, request.clone(), OrderMode::Reverse)?,
+        scan_rows(window, request.clone(), ScanOrder::Reverse)?,
         [10, 6]
     );
     assert_eq!(source.probes.load(Ordering::Relaxed), 0);
@@ -232,7 +232,7 @@ fn split_and_window_keep_the_child_origin_and_residual() -> VortexResult<()> {
         actual.extend(scan_rows(
             part.plan,
             request.clone(),
-            OrderMode::RowOrdered,
+            ScanOrder::RowOrdered,
         )?);
     }
     assert_eq!(actual, [2, 10]);
@@ -276,7 +276,7 @@ fn dynamic_lookup_cannot_discharge_a_tighter_residual() -> VortexResult<()> {
         index: Arc::new(Tighten(cutoff.clone())),
     });
     assert_eq!(
-        scan_rows(plan, request(predicate)?, OrderMode::RowOrdered)?,
+        scan_rows(plan, request(predicate)?, ScanOrder::RowOrdered)?,
         [0, 4, 8, 11]
     );
     assert_eq!(cutoff.load(Ordering::SeqCst), 7);
@@ -334,7 +334,7 @@ fn prepared_postings_are_local_to_one_execution_and_must_fit_the_child() -> Vort
         let plan = Plan::try_from_partitions(schema(), vec![indexed.clone(), indexed.clone()])?;
         for run in 1..=2 {
             assert_eq!(
-                scan_rows(plan.clone(), request.clone(), OrderMode::RowOrdered)?,
+                scan_rows(plan.clone(), request.clone(), ScanOrder::RowOrdered)?,
                 [2, 6, 10, 2, 6, 10]
             );
             assert_eq!(source.preparations.load(Ordering::Relaxed), run);
@@ -350,7 +350,7 @@ fn prepared_postings_are_local_to_one_execution_and_must_fit_the_child() -> Vort
                 rows.extend(scan_rows(
                     part.plan,
                     request.clone(),
-                    OrderMode::RowOrdered,
+                    ScanOrder::RowOrdered,
                 )?);
             }
             assert_eq!(rows, [2, 6, 10]);

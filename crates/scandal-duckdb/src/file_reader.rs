@@ -11,7 +11,7 @@ use crate::table_scan::file_spec;
 use futures::FutureExt;
 use object_store::registry::ObjectStoreRegistry;
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{OrderMode, Scan};
+use scandal::operator::scan::{Scan, ScanOrder};
 use scandal::plan::{LazyNode, Plan};
 use url::Url;
 use vortex::array::ArrayRef;
@@ -336,7 +336,7 @@ pub(crate) fn bind_reader_scan(
         Arc::new(plan),
         request,
         Arc::clone(io.scheduler()),
-        OrderMode::Unordered,
+        ScanOrder::Unordered,
     )?
     .with_session(SESSION.clone())
     .with_expected_workers(max_threads)

@@ -12,7 +12,7 @@ use scandal::format::Directory;
 use scandal::host::{HostIoDriver, MemoryObjectDriver};
 use scandal::io::{IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{OrderMode, Scan, WorkerProgress};
+use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
 use scandal::plan::{ColMask, CompareOperator, FieldId, IoCx, LazyNode, Plan, bound, col, dynamic};
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::struct_::StructArrayExt;
@@ -120,8 +120,8 @@ fn opened_layout_rebinds_objects_and_isolates_queries() -> VortexResult<()> {
         let request = ScanRequest::project_columns(&dtype, Some(filter), projection)?;
         layout.prepare(request, order)
     };
-    let early = query(3, 35, FieldId(1), OrderMode::RowOrdered)?;
-    let late = query(93, 121, FieldId(0), OrderMode::RowOrdered)?;
+    let early = query(3, 35, FieldId(1), ScanOrder::RowOrdered)?;
+    let late = query(93, 121, FieldId(0), ScanOrder::RowOrdered)?;
 
     // A stale id from the opener or the first scan points at an unrelated object on host B.
     let a = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
@@ -154,7 +154,7 @@ fn opened_layout_rebinds_objects_and_isolates_queries() -> VortexResult<()> {
         Arc::new(Plan::Lazy(Arc::new(direct))),
         ScanRequest::from(Arc::new(program)),
         Arc::clone(&a),
-        OrderMode::RowOrdered,
+        ScanOrder::RowOrdered,
     )?;
     assert_eq!(
         collect(&scan, id_a, &spec, &bytes)?,
@@ -191,7 +191,7 @@ fn opened_layout_rebinds_objects_and_isolates_queries() -> VortexResult<()> {
         Some(filter),
         ColMask::from_indices(vec![FieldId(0)]),
     )?;
-    let live = layout.prepare(request, OrderMode::Unordered)?;
+    let live = layout.prepare(request, ScanOrder::Unordered)?;
     for (scheduler, id, cutoff) in [(&a, id_a, 120), (&b, id_b, 10), (&a, id_a, 85)] {
         let scan = live.start(Arc::clone(scheduler));
         limit.store(cutoff, Ordering::Relaxed);
@@ -201,8 +201,8 @@ fn opened_layout_rebinds_objects_and_isolates_queries() -> VortexResult<()> {
     }
 
     // Unordered scans can discard entire row groups during file expansion.
-    let early = query(3, 35, FieldId(1), OrderMode::Unordered)?;
-    let late = query(93, 121, FieldId(0), OrderMode::Unordered)?;
+    let early = query(3, 35, FieldId(1), ScanOrder::Unordered)?;
+    let late = query(93, 121, FieldId(0), ScanOrder::Unordered)?;
     let early_scan = early.start(Arc::clone(&a));
     // The new filter needs groups the original query can discard.
     let replacement = ScanRequest::new(
@@ -212,7 +212,7 @@ fn opened_layout_rebinds_objects_and_isolates_queries() -> VortexResult<()> {
         )),
         early_scan.emit().clone(),
     );
-    let replaced = layout.prepare(replacement, OrderMode::Unordered)?.start(a);
+    let replaced = layout.prepare(replacement, ScanOrder::Unordered)?.start(a);
     for (scan, object, expected) in [
         (
             early_scan,

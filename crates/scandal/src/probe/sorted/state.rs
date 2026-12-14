@@ -3,7 +3,7 @@
 
 use vortex_array::ArrayRef;
 
-use crate::scan::OrderMode;
+use crate::scan::ScanOrder;
 use crate::sync::Waiter;
 
 /// Row selection semantics for [`super::SortedProbe`].
@@ -29,11 +29,11 @@ pub enum SortedProbeOrderMode {
     KeyOrdered,
 }
 
-impl From<OrderMode> for SortedProbeOrderMode {
-    fn from(mode: OrderMode) -> Self {
+impl From<ScanOrder> for SortedProbeOrderMode {
+    fn from(mode: ScanOrder) -> Self {
         match mode {
-            OrderMode::Unordered => Self::Unordered,
-            OrderMode::WorkerOrdered | OrderMode::RowOrdered | OrderMode::Reverse => {
+            ScanOrder::Unordered => Self::Unordered,
+            ScanOrder::WorkerOrdered | ScanOrder::RowOrdered | ScanOrder::Reverse => {
                 Self::KeyOrdered
             }
         }

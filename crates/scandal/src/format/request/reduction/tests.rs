@@ -16,7 +16,7 @@ use vortex_error::VortexResult;
 use super::ExpansionRequest;
 use crate::ScanRequest;
 use crate::plan::{AggRequest, IoCx, LazyLayout, LazyNode, MetadataRequest, Plan, RowDomain};
-use crate::scan::{OrderMode, Scan};
+use crate::scan::{Scan, ScanOrder};
 
 const INT: DType = DType::Primitive(PType::I32, Nullability::Nullable);
 
@@ -91,7 +91,7 @@ fn a_new_root_rechecks_both_the_extent_and_the_value_domain() -> VortexResult<()
     expansion.bind_reduction(&narrow);
     assert!(expansion.can_reorder_all());
     let window = NonZeroUsize::new(1024).unwrap();
-    Scan::builder(narrow, request.clone(), OrderMode::Unordered)?.start_partials(window)?;
+    Scan::builder(narrow, request.clone(), ScanOrder::Unordered)?.start_partials(window)?;
 
     for plan in [
         root(extent, Some(i32::MAX)),
@@ -99,7 +99,7 @@ fn a_new_root_rechecks_both_the_extent_and_the_value_domain() -> VortexResult<()
         root(RowDomain::Estimated(1), Some(249)),
     ] {
         assert!(
-            Scan::builder(plan.clone(), request.clone(), OrderMode::Unordered)?
+            Scan::builder(plan.clone(), request.clone(), ScanOrder::Unordered)?
                 .start_partials(window)
                 .is_err()
         );
@@ -132,7 +132,7 @@ fn a_compiled_cast_does_not_prove_a_wider_input_exact() -> VortexResult<()> {
         maximum: None,
     })));
     assert!(
-        Scan::builder(wider, request, OrderMode::Unordered)?
+        Scan::builder(wider, request, ScanOrder::Unordered)?
             .start_partials(NonZeroUsize::new(1).unwrap())
             .is_err()
     );
@@ -150,9 +150,9 @@ fn relaxing_partial_order_on_one_clone_leaves_the_original_contract_intact() -> 
         maximum: None,
     })));
     let window = NonZeroUsize::new(32).unwrap();
-    Scan::builder(root.clone(), flexible, OrderMode::Unordered)?.start_partials(window)?;
+    Scan::builder(root.clone(), flexible, ScanOrder::Unordered)?.start_partials(window)?;
     assert!(
-        Scan::builder(root, strict, OrderMode::Unordered)?
+        Scan::builder(root, strict, ScanOrder::Unordered)?
             .start_partials(window)
             .is_err()
     );
