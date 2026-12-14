@@ -226,18 +226,14 @@ impl LazyNode for DuckDbFile {
         self.meta_store.reusable()
     }
 
-    fn has_exact_physical_rows(&self) -> bool {
-        true
-    }
-
     fn dtype(&self) -> &DType {
         &self.table.struct_dtype
     }
 
     /// The table's physical rows, deleted tuples included, as its plans and zones address them.
     /// The rows that survive its committed deletes are what `exact_summary` answers for `count`.
-    fn estimated_physical_rows(&self) -> u64 {
-        self.physical_rows
+    fn row_domain(&self) -> scandal::RowDomain {
+        scandal::RowDomain::Exact(self.physical_rows)
     }
 
     fn exact_summary(&self, request: &AggRequest) -> Option<Scalar> {

@@ -36,11 +36,8 @@ struct RankedFile {
 }
 
 impl LazyNode for RankedFile {
-    fn estimated_physical_rows(&self) -> u64 {
-        self.declared
-    }
-    fn has_exact_physical_rows(&self) -> bool {
-        true
+    fn row_domain(&self) -> crate::RowDomain {
+        crate::RowDomain::Exact(self.declared)
     }
     fn dtype(&self) -> &DType {
         self.data.dtype()
@@ -92,10 +89,10 @@ fn strongest_zone_runs_first_without_rescoring_sibling_partitions() -> VortexRes
                 }
             })
             .collect();
-        let input = Arc::new(Plan::Zoned {
-            data: Plan::try_from_partitions(dtype.clone(), partitions)?,
-            zones: Arc::new(RankedZones),
-        });
+        let input = Arc::new(Plan::zoned(
+            Plan::try_from_partitions(dtype.clone(), partitions)?,
+            Arc::new(RankedZones),
+        ));
         let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
         let scan = Scan::builder_with_scheduler(
             input,
@@ -424,10 +421,7 @@ fn ranked_resident_zones_bound_startup_like_partition_ranking_hints() -> VortexR
                 probes: AtomicUsize::default(),
             });
             let input = if zoned {
-                Arc::new(Plan::Zoned {
-                    data,
-                    zones: evidence.clone(),
-                })
+                Arc::new(Plan::zoned(data, evidence.clone()))
             } else {
                 data
             };
@@ -510,14 +504,14 @@ fn ranked_ragged_zones_preserve_sparse_physical_rows_across_windows() -> VortexR
             cols: vec![column],
         }),
     });
-    let zoned = Arc::new(Plan::Zoned {
+    let zoned = Arc::new(Plan::zoned(
         data,
-        zones: Arc::new(ResidentRanks {
+        Arc::new(ResidentRanks {
             facts: Arc::new(ZoneFacts::column(bounds.clone(), key.clone(), zones)?),
             bounds,
             probes: AtomicUsize::default(),
         }),
-    });
+    ));
     // Entirely absent zones alternate with partially visible ones. Keep both
     // ends of the physical domain and occasional adjacent rows in a single zone.
     let visible = |i: &u64| i % 9 < 2 || *i == count - 1;
@@ -589,10 +583,10 @@ fn billion_indexed_positions_start_with_and_without_a_pending_threshold() -> Vor
             files: false,
         });
         let evidence = Arc::new(VirtualZones::default());
-        let input = Arc::new(Plan::Zoned {
-            data: Plan::from_partition_source(source.clone()),
-            zones: evidence.clone(),
-        });
+        let input = Arc::new(Plan::zoned(
+            Plan::from_partition_source(source.clone()),
+            evidence.clone(),
+        ));
         let key = col("x").bind(&dtype)?;
         let predicate = dynamic
             .then(|| {

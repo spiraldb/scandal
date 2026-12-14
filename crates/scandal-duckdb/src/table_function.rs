@@ -632,7 +632,7 @@ pub(crate) fn init_global_with_scan_v3(
             }
             let request = ScanRequest::new_with_session(
                 filter.filter.clone(),
-                Emit::Aggregate(agg_reqs),
+                Emit::scalar_aggregate(agg_reqs),
                 &SESSION,
             )
             .with_reorderable_aggregates(|request| {
@@ -645,9 +645,9 @@ pub(crate) fn init_global_with_scan_v3(
     };
     let mut aggregate_state = AggregateState::default();
     if let Some(request) = &base_request
-        && let Emit::Aggregate(measures) = request.emit()
+        && request.emit().is_scalar_aggregate()
     {
-        aggregate_state.v3_accumulators = Some(AccumulatorSet::new(measures));
+        aggregate_state.v3_accumulators = Some(AccumulatorSet::new(request.emit().aggregates()));
     }
     // For projections without input fields, the layout probe starts zone reads before V2
     // planning. Keep that overlap for V1/V2; V3 evaluates and caches zone proofs once per file

@@ -114,8 +114,8 @@ impl LazyNode for EstimatedTable {
         self.0.exact_summary(request)
     }
 
-    fn estimated_physical_rows(&self) -> u64 {
-        0
+    fn row_domain(&self) -> scandal::RowDomain {
+        scandal::RowDomain::Estimated(0)
     }
 
     fn dtype(&self) -> &DType {
@@ -287,7 +287,7 @@ async fn one_node_spans_the_tables_objects() {
             ))
         })
         .collect();
-    let table = IcebergTable::new(dtype, files);
+    let table = IcebergTable::try_new(dtype, files).unwrap();
     let total_bytes = storage.total_bytes();
     let provider = ScandalTableProvider::try_from_table(
         ScandalTable::from_node(Arc::new(table)),

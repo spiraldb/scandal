@@ -2186,16 +2186,14 @@ async fn bench_puffin_dv_vortex_nvme(
 
 fn attach_dv_per_morsel(plan: &Arc<Plan>, dv: &RowSet) -> Arc<Plan> {
     let base = match plan.as_ref() {
-        Plan::WithFileMetadata { data, .. }
-        | Plan::Zoned { data, .. }
-        | Plan::Indexed { data, .. } => data,
+        Plan::Zoned { data, .. } | Plan::Indexed { data, .. } => data,
         _ => plan,
     };
     if let Plan::Concat(scandal::plan::PartitionSequence::Stored(children)) = base.as_ref() {
         let mut out_children = Vec::with_capacity(children.len());
         let mut offset = 0u64;
         for child in children {
-            let len = child.estimated_physical_rows();
+            let len = child.row_domain().estimated_rows();
             let win = offset..(offset + len);
             offset += len;
             let local_del = match dv.slice_to_mask(win) {
@@ -2808,8 +2806,7 @@ fn collect_announce_reads(
                 collect_leaf_reads(&child, &rows, out);
             }
         }
-        Plan::WithFileMetadata { data, .. }
-        | Plan::Zoned { data, .. }
+        Plan::Zoned { data, .. }
         | Plan::Indexed { data, .. }
         | Plan::Selected { data, .. }
         | Plan::Deleted { data, .. } => {
@@ -2821,9 +2818,9 @@ fn collect_announce_reads(
             }
         }
         Plan::Dict { codes, values, .. } => {
-            let c_rows = RowSet::from_range(0..codes.estimated_physical_rows());
+            let c_rows = RowSet::from_range(0..codes.row_domain().estimated_rows());
             collect_leaf_reads(codes, &c_rows, out);
-            let v_rows = RowSet::from_range(0..values.estimated_physical_rows());
+            let v_rows = RowSet::from_range(0..values.row_domain().estimated_rows());
             collect_leaf_reads(values, &v_rows, out);
         }
         _ => {}
@@ -2836,7 +2833,7 @@ fn collect_leaf_reads(plan: &Plan, rows: &RowSet, out: &mut Vec<IoRequest>) {
         Plan::Leaf(leaf) => leaf.reads(rows, out),
         Plan::Dict { codes, values, .. } => {
             collect_leaf_reads(codes, rows, out);
-            let v_rows = RowSet::from_range(0..values.estimated_physical_rows());
+            let v_rows = RowSet::from_range(0..values.row_domain().estimated_rows());
             collect_leaf_reads(values, &v_rows, out);
         }
         _ => {}

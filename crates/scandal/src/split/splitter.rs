@@ -94,8 +94,13 @@ impl PlanSegment {
         self.restriction.is_some() || self.deleted.is_some() || self.pending_deletes.is_some()
     }
 
+    /// The original physical span is fixed when a segment is placed.
+    fn physical_rows(&self) -> u64 {
+        self.root_row_range.end - self.root_row_range.start
+    }
+
     fn live_rows(&self) -> RowSet {
-        let mut rows = RowSet::from_range(0..self.plan.estimated_physical_rows());
+        let mut rows = RowSet::from_range(0..self.physical_rows());
         if let Some(restriction) = &self.restriction {
             rows = restriction.apply(&rows);
         }
@@ -109,7 +114,7 @@ impl PlanSegment {
         self.restriction = Some(match self.restriction.take() {
             None => restriction,
             Some(existing) => {
-                let domain = RowSet::from_range(0..self.plan.estimated_physical_rows());
+                let domain = RowSet::from_range(0..self.physical_rows());
                 RowRestriction::Include(restriction.apply(&existing.apply(&domain)))
             }
         });
@@ -322,12 +327,14 @@ impl Splitter {
             && let SplitterPhase::Pending { root_plan } =
                 std::mem::replace(&mut self.phase, SplitterPhase::Done)
         {
-            let total = Self::require_extent(&root_plan)?;
             let mut request = self.request.take().unwrap_or_else(|| {
                 ScanRequest::new(None, crate::plan::Emit::project_all(root_plan.dtype()))
             });
             request.requirements.row_address = true;
-            request.validate_root(&root_plan, ScanOrder::Unordered)?;
+            let binding = request.validate_root(&root_plan, ScanOrder::Unordered)?;
+            let Some(total) = binding.domain.exact_rows() else {
+                vortex_bail!("splitting requires exact physical row counts");
+            };
             if total == 0 {
                 return Ok(SplitterProgress::Done(Vec::new()));
             }
@@ -342,7 +349,7 @@ impl Splitter {
                 root_plan
             };
             let mut request = request.for_expansion(&self.session);
-            request.bind_reduction(&plan);
+            request.bound_merge_strategies = binding.merge_strategies;
             let request = Arc::new(request);
             let (candidates, source_count) = self.seed_candidates(&plan, total, &request)?;
             self.phase = SplitterPhase::Expanding {
@@ -587,7 +594,7 @@ impl Splitter {
                     continue;
                 };
 
-                if seg.estimated_live_rows == 0 || seg.plan.estimated_physical_rows() == 0 {
+                if seg.estimated_live_rows == 0 || seg.physical_rows() == 0 {
                     changed = true;
                     continue;
                 }
@@ -597,12 +604,11 @@ impl Splitter {
                     && let Some(spec) = scheduler.registration(obj_id)
                 {
                     seg.source_id = Some(spec.identity.location);
-                    seg.source_row_range = 0..seg.plan.estimated_physical_rows();
+                    seg.source_row_range = 0..seg.physical_rows();
                 }
 
                 let plan_ref = Arc::clone(&seg.plan);
                 if has_filters
-                    && plan_ref.has_exact_physical_rows()
                     && matches!(plan_ref.as_ref(), Plan::Zoned { .. } | Plan::Indexed { .. })
                 {
                     // Collect lookups before zone runs can slice away their mapping.
@@ -613,7 +619,7 @@ impl Splitter {
                         let task = lookup_rows(
                             indexes,
                             Arc::clone(request),
-                            seg.plan.estimated_physical_rows(),
+                            seg.physical_rows(),
                             scheduler,
                         );
                         next.push(FrontierSlot::LookingUpRows { seg, task });
@@ -626,7 +632,7 @@ impl Splitter {
                         stats.segments_pruned += 1;
                         continue;
                     }
-                    Plan::WithFileMetadata { data, .. } | Plan::Indexed { data, .. } => {
+                    Plan::Indexed { data, .. } => {
                         changed = true;
                         seg.plan = Arc::clone(data);
                         next.push(FrontierSlot::Unresolved(seg));
@@ -698,8 +704,7 @@ impl Splitter {
                             }
                             PreloadedDeletes::Included(keep) => {
                                 let excluded =
-                                    RowSet::from_range(0..data.estimated_physical_rows())
-                                        .difference(keep);
+                                    RowSet::from_range(0..seg.physical_rows()).difference(keep);
                                 if let Some(ready) =
                                     Self::apply_delete_mask(seg, Arc::clone(data), &excluded, stats)
                                 {
@@ -728,6 +733,12 @@ impl Splitter {
                         data,
                         zones: evidence,
                     } => {
+                        let Some(evidence) = evidence.partition(data) else {
+                            changed = true;
+                            seg.plan = Arc::clone(data);
+                            next.push(FrontierSlot::Unresolved(seg));
+                            continue;
+                        };
                         if has_filters
                             && let Some(driver) = ZonePruner::start(
                                 Arc::clone(evidence),
@@ -743,7 +754,7 @@ impl Splitter {
                                 data: Arc::clone(data),
                                 driver: Box::new(driver),
                             });
-                        } else if request.program().is_aggregate()
+                        } else if request.program().is_scalar_aggregate()
                             && seg.estimated_live_rows <= ideal_split_rows
                             && !Self::contains_unresolved_inner(data, false, !can_stop_lazy)
                         {
@@ -904,7 +915,9 @@ impl Splitter {
         if Self::contains_unresolved_inner(plan, has_filters, expand_lazy) {
             return true;
         }
-        if let Plan::WithFileMetadata { data, .. } = plan {
+        if let Plan::Zoned { data, zones } = plan
+            && zones.partition(data).is_none()
+        {
             return Self::should_descend_sequence(
                 data,
                 current_count,
@@ -937,7 +950,7 @@ impl Splitter {
 
     fn contains_unresolved_inner(plan: &Plan, has_filters: bool, expand_lazy: bool) -> bool {
         match plan {
-            Plan::WithFileMetadata { data, .. } => {
+            Plan::Zoned { data, zones } if zones.partition(data).is_none() => {
                 Self::contains_unresolved_inner(data, has_filters, expand_lazy)
             }
             Plan::Lazy(_) => expand_lazy,
@@ -974,7 +987,7 @@ impl Splitter {
         scheduler: &Arc<IoScheduler>,
         stats: &mut SplitterStats,
     ) -> VortexResult<Option<PlanSegment>> {
-        let orig_rows = seg.plan.estimated_physical_rows();
+        let orig_rows = seg.physical_rows();
         let new_rows = Self::require_extent(&expanded)?;
         if new_rows == 0 {
             stats.segments_pruned += 1;
@@ -1056,7 +1069,7 @@ impl Splitter {
         mask: &RowSet,
         stats: &mut SplitterStats,
     ) -> Option<PlanSegment> {
-        let total = data.estimated_physical_rows();
+        let total = seg.physical_rows();
         let valid_domain = RowSet::from_range(0..total);
         let before = seg.estimated_live_rows;
         let merged_del = match seg.deleted.take() {
@@ -1166,8 +1179,7 @@ impl Splitter {
     fn has_opaque_window(plan: &Plan) -> bool {
         match plan {
             Plan::Lazy(_) | Plan::Nested(_) => true,
-            Plan::WithFileMetadata { data, .. }
-            | Plan::Selected { data, .. }
+            Plan::Selected { data, .. }
             | Plan::Deleted { data, .. }
             | Plan::Zoned { data, .. }
             | Plan::Indexed { data, .. } => Self::has_opaque_window(data),
@@ -1217,7 +1229,7 @@ impl Splitter {
         seg: PlanSegment,
         live_take: u64,
     ) -> VortexResult<(PlanSegment, PlanSegment)> {
-        let total_phys = seg.plan.estimated_physical_rows();
+        let total_phys = seg.physical_rows();
         let cut = find_physical_cut_for_live_rows(total_phys, &seg.live_rows(), live_take);
         let slice = |span: RowSpan| -> VortexResult<PlanSegment> {
             Ok(seg.child(

@@ -520,7 +520,10 @@ impl ScanWorker {
                 }
 
                 // 3. Projected-filter coalescing & read collection.
-                let morsel_rows = execution.morsel.plan.estimated_physical_rows();
+                let morsel_rows = execution
+                    .morsel
+                    .plan
+                    .require_exact_physical_rows("morsel filters")?;
                 let use_full_span = should_use_full_span(
                     &execution,
                     &program,

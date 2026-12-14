@@ -210,10 +210,10 @@ fn floating_sum_permission_releases_the_suffix_while_the_prefix_is_blocked() -> 
 fn later_sibling_partial_cannot_overtake_blocked_first() -> VortexResult<()> {
     let io = Siblings::new();
     let earlier = leaf(Some(io.early), [3, 9]);
-    let later = Arc::new(Plan::Zoned {
-        data: leaf(Some(io.late), [7, 8]),
-        zones: Arc::new(LaterFact::Selectors),
-    });
+    let later = Arc::new(Plan::zoned(
+        leaf(Some(io.late), [7, 8]),
+        Arc::new(LaterFact::Selectors),
+    ));
     let dtype = earlier.dtype().clone();
     let measures = selectors_and_max(&dtype);
     let plan = Plan::from_partitions(dtype, vec![earlier, later]);
@@ -253,10 +253,10 @@ fn later_sibling_residual_cannot_overtake_blocked_first() -> VortexResult<()> {
     let earlier = partition(leaf(Some(io.early), [3, 1]), leaf(None, [2, 4]));
     // Folding MAX(b) removes the later partition's only I/O dependency.
     // Its in-memory FIRST(a) must still follow the blocked earlier FIRST(a).
-    let later = Arc::new(Plan::Zoned {
-        data: partition(leaf(None, [7, 8]), leaf(Some(io.late), [5, 9])),
-        zones: Arc::new(LaterFact::Max),
-    });
+    let later = Arc::new(Plan::zoned(
+        partition(leaf(None, [7, 8]), leaf(Some(io.late), [5, 9])),
+        Arc::new(LaterFact::Max),
+    ));
     let measures = vec![
         AggRequest::top_field(&dtype, FieldId(0), First.bind(EmptyOptions))?,
         AggRequest::top_field(&dtype, FieldId(0), Last.bind(EmptyOptions))?,
@@ -522,11 +522,8 @@ impl LazyNode for Manifest {
     fn dtype(&self) -> &DType {
         self.0.dtype()
     }
-    fn has_exact_physical_rows(&self) -> bool {
-        true
-    }
-    fn estimated_physical_rows(&self) -> u64 {
-        self.0.estimated_physical_rows()
+    fn row_domain(&self) -> crate::RowDomain {
+        self.0.row_domain()
     }
     fn expand<'a>(
         &'a self,

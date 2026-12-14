@@ -69,7 +69,7 @@ impl FieldDemand {
         demand: &ResidualAggregateRows,
     ) -> Cow<'a, ColMask> {
         if demand.uses_common_selection() {
-            return Cow::Borrowed(program.masks.decode_cols(program.is_aggregate()));
+            return Cow::Borrowed(&program.masks.output_cols);
         }
         Cow::Owned(ScanMasks::aggregate_columns(
             program
@@ -131,11 +131,11 @@ impl FieldDemand {
             };
         }
 
-        let columns = program.masks.decode_cols(program.is_aggregate()).clone();
+        let columns = program.masks.output_cols.clone();
         let projection = match program.emit() {
-            Emit::Aggregate(_) if columns.is_empty() => Projection::RowsOnly,
-            Emit::Aggregate(_) => Projection::MetadataAggregates,
-            Emit::GroupBy { .. } => Projection::MetadataGroups,
+            Emit::Aggregate { keys, .. } if !keys.is_empty() => Projection::MetadataGroups,
+            Emit::Aggregate { .. } if columns.is_empty() => Projection::RowsOnly,
+            Emit::Aggregate { .. } => Projection::MetadataAggregates,
             Emit::Project(_) | Emit::Unnest(_) => Projection::Decode,
         };
         Self {
@@ -153,11 +153,11 @@ impl FieldDemand {
     ) -> VortexResult<Option<(Arc<Plan>, DType)>> {
         if !program.conjuncts.is_empty()
             || live_rows == 0
-            || live_rows != plan.estimated_physical_rows()
+            || plan.row_domain().exact_rows() != Some(live_rows)
         {
             return Ok(None);
         }
-        let Emit::GroupBy { keys, aggs } = program.emit() else {
+        let Some((keys, aggs)) = program.group_by() else {
             return Ok(None);
         };
         if keys.len() != 1 || !aggs.is_empty() {
@@ -176,10 +176,7 @@ impl FieldDemand {
         let col_plan = resolved.leaf_plan;
 
         let mut cur = &col_plan;
-        while let Plan::Zoned { data, .. }
-        | Plan::Indexed { data, .. }
-        | Plan::WithFileMetadata { data, .. } = cur.as_ref()
-        {
+        while let Plan::Zoned { data, .. } | Plan::Indexed { data, .. } = cur.as_ref() {
             cur = data;
         }
         let Plan::Dict {
@@ -192,7 +189,10 @@ impl FieldDemand {
             return Ok(None);
         };
         if codes.dtype().is_nullable()
-            || values.estimated_physical_rows() == 0
+            || values
+                .row_domain()
+                .exact_rows()
+                .is_none_or(|rows| rows == 0)
             || plan_contains_list_or_lazy(values)
         {
             return Ok(None);
@@ -205,8 +205,7 @@ fn plan_contains_list_or_lazy(plan: &Plan) -> bool {
     match plan {
         Plan::List { .. } | Plan::Lazy(_) => true,
         Plan::Leaf(_) | Plan::Nested(_) | Plan::Empty { .. } => false,
-        Plan::WithFileMetadata { data, .. }
-        | Plan::Zoned { data, .. }
+        Plan::Zoned { data, .. }
         | Plan::Indexed { data, .. }
         | Plan::Selected { data, .. }
         | Plan::Deleted { data, .. } => plan_contains_list_or_lazy(data),
@@ -325,7 +324,7 @@ mod tests {
                 );
             }
             let payload = FieldDemand::payload(&program, &morsel);
-            assert_eq!(*payload, expected.masks.agg_cols);
+            assert_eq!(*payload, expected.masks.output_cols);
             assert_eq!(
                 program
                     .masks
@@ -378,9 +377,9 @@ mod tests {
             ScanProgram::compile_aggregates(Some(pred.clone()), vec![AggRequest::row_count()]);
         let groups = ScanProgram::compile_emit(
             Some(pred),
-            Emit::GroupBy {
+            Emit::Aggregate {
                 keys: vec![col("key").bind(&dtype)?],
-                aggs: vec![],
+                measures: vec![],
             },
         );
         let partial = [ConjunctSatisfaction::Partial(RowSet::from_range(1..4))];
@@ -398,7 +397,7 @@ mod tests {
         assert!(rows.columns.is_empty());
         let keys = FieldDemand::choose(&groups, groups.residuals(&all));
         assert_eq!(keys.projection, Projection::MetadataGroups);
-        assert_eq!(keys.columns, groups.masks.project_cols);
+        assert_eq!(keys.columns, groups.masks.output_cols);
         assert_ne!(keys.columns, groups.masks.total_cols);
         Ok(())
     }

@@ -316,7 +316,7 @@ fn trial(bytes: &Bytes, policy: EvidencePolicy, count: bool) -> VortexResult<()>
         0,
         "plan queued a read"
     );
-    assert_eq!(plan.plan.estimated_physical_rows(), 128);
+    assert_eq!(plan.plan.row_domain().estimated_rows(), 128);
     let scan = Scan::builder_with_scheduler(
         plan.plan,
         base_request,

@@ -626,8 +626,7 @@ fn plan_parallelism(plan: &scandal::Plan) -> usize {
         scandal::Plan::Concat(scandal::plan::PartitionSequence::Stored(children)) => {
             children.len().max(1)
         }
-        scandal::Plan::WithFileMetadata { data, .. }
-        | scandal::Plan::Zoned { data, .. }
+        scandal::Plan::Zoned { data, .. }
         | scandal::Plan::Indexed { data, .. }
         | scandal::Plan::Selected { data, .. }
         | scandal::Plan::Deleted { data, .. } => plan_parallelism(data),
@@ -1609,7 +1608,7 @@ async fn bench_scandal_vortex_filtered_or_agg(
                 ) {
                     aggs.push(r);
                 }
-                ScanRequest::new(None, scandal::plan::Emit::Aggregate(aggs))
+                ScanRequest::new(None, scandal::plan::Emit::scalar_aggregate(aggs))
             }
         };
 

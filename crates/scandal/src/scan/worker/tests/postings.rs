@@ -125,10 +125,7 @@ fn zoned(data: Arc<Plan>) -> Arc<Plan> {
             })
         })
         .collect();
-    Arc::new(Plan::Zoned {
-        data,
-        zones: Arc::new(FixedI64ZoneSource { zones }),
-    })
+    Arc::new(Plan::zoned(data, Arc::new(FixedI64ZoneSource { zones })))
 }
 
 #[test]

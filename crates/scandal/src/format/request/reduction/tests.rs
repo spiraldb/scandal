@@ -27,12 +27,8 @@ struct File {
 }
 
 impl LazyNode for File {
-    fn estimated_physical_rows(&self) -> u64 {
-        self.extent.estimated_rows()
-    }
-
-    fn has_exact_physical_rows(&self) -> bool {
-        self.extent.exact_rows().is_some()
+    fn row_domain(&self) -> RowDomain {
+        self.extent
     }
 
     fn dtype(&self) -> &DType {
@@ -70,7 +66,7 @@ fn mixed_sum() -> VortexResult<ScanRequest> {
     let sum = SumV2.bind(NumericalAggregateOpts::default());
     Ok(ScanRequest::new(
         None,
-        crate::plan::Emit::Aggregate(vec![
+        crate::plan::Emit::scalar_aggregate(vec![
             AggRequest::root(INT, sum.clone()),
             AggRequest::expr(expression, sum),
         ]),
@@ -84,7 +80,7 @@ fn a_new_root_rechecks_both_the_extent_and_the_value_domain() -> VortexResult<()
     let root = |extent, maximum| Arc::new(Plan::Lazy(Arc::new(File { extent, maximum })));
     let extent = RowDomain::Exact(10_000_000);
     let narrow = root(extent, Some(249));
-    expansion.bind_reduction(&narrow);
+    expansion.bound_merge_strategies = request.program.bind_reduction(&narrow, narrow.row_domain());
     assert!(expansion.can_reorder_all());
     let window = NonZeroUsize::new(1024).unwrap();
     Scan::builder(narrow, request.clone(), ScanOrder::Unordered)?.start_partials(window)?;
@@ -100,8 +96,11 @@ fn a_new_root_rechecks_both_the_extent_and_the_value_domain() -> VortexResult<()
                 .is_err()
         );
         let mut other = expansion.clone();
-        other.bind_reduction(&plan);
-        assert_eq!(other.can_reorder_slot(0), plan.has_exact_physical_rows());
+        other.bound_merge_strategies = request.program.bind_reduction(&plan, plan.row_domain());
+        assert_eq!(
+            other.can_reorder_slot(0),
+            plan.row_domain().exact_rows().is_some()
+        );
         assert!(!other.can_reorder_slot(1));
         assert!(other.requires_ordered_reduction());
     }
@@ -122,7 +121,7 @@ fn a_compiled_cast_does_not_prove_a_wider_input_exact() -> VortexResult<()> {
         ))],
     )?;
     let sum = AggRequest::expr(cast, SumV2.bind(NumericalAggregateOpts::default()));
-    let request = ScanRequest::new(None, crate::plan::Emit::Aggregate(vec![sum]));
+    let request = ScanRequest::new(None, crate::plan::Emit::scalar_aggregate(vec![sum]));
     let wider = Arc::new(Plan::Lazy(Arc::new(File {
         extent: RowDomain::Exact(10_000_000),
         maximum: None,

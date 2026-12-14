@@ -7,9 +7,9 @@ use vortex_array::scalar::Scalar;
 
 use super::{
     AggRequest, FieldId, LazyNode, MetadataRequest, PartitionSequence, Plan, ValueBound,
-    ZoneSelection, ZoneSource,
+    ZoneBinding, ZoneSelection,
 };
-use crate::format::{FileZoneMetadata, ZoneAnswers, ZoneGrain};
+use crate::format::{ZoneAnswers, ZoneGrain};
 
 #[cfg(test)]
 mod tests;
@@ -20,16 +20,15 @@ mod tests;
 #[derive(Clone, Copy)]
 pub enum EvidenceView<'a> {
     Lazy(&'a dyn LazyNode),
-    FileMetadata(&'a FileZoneMetadata),
     Indexed {
         data: &'a Plan,
         index: &'a dyn super::SecondaryIndex,
     },
     Zoned {
-        data: &'a Plan,
-        zones: &'a dyn ZoneSource,
+        data: &'a Arc<Plan>,
+        zones: &'a ZoneBinding,
     },
-    Partitions(&'a [Arc<Plan>]),
+    Partitions(&'a super::PartitionList),
     /// A selection preserves bounds, but changes the inputs of exact aggregates.
     Restricted(&'a Plan),
     Empty,
@@ -41,20 +40,14 @@ impl Plan {
     pub fn evidence(&self) -> EvidenceView<'_> {
         match self {
             Self::Lazy(node) => EvidenceView::Lazy(node.as_ref()),
-            Self::WithFileMetadata { data, metadata } if metadata.describes(data) => {
-                EvidenceView::FileMetadata(metadata)
-            }
             Self::Indexed { data, index } => EvidenceView::Indexed {
                 data,
                 index: index.as_ref(),
             },
-            Self::Zoned {
-                data,
-                zones: evidence,
-            } => EvidenceView::Zoned {
-                data,
-                zones: evidence.as_ref(),
-            },
+            Self::Zoned { data, zones } if zones.describes(data) => {
+                EvidenceView::Zoned { data, zones }
+            }
+            Self::Zoned { data, .. } => data.evidence(),
             Self::Concat(PartitionSequence::Stored(children)) => EvidenceView::Partitions(children),
             Self::Selected { data, .. } | Self::Deleted { data, .. } => {
                 EvidenceView::Restricted(data)
@@ -89,23 +82,42 @@ impl Plan {
     ) -> Option<ZoneAnswers> {
         let rows = self.row_domain().exact_rows()?;
         match self.evidence() {
-            EvidenceView::Indexed { data, .. } | EvidenceView::Zoned { data, .. } => {
-                data.zone_aggregates(requests, grain)
+            EvidenceView::Indexed { data, .. } => data.zone_aggregates(requests, grain),
+            EvidenceView::Zoned { data, zones } => {
+                MetadataRequest::shared_physical_field(requests, data.dtype())?;
+                let answers = zones
+                    .zone_aggregates(requests, grain, data)
+                    .filter(|table| table.covers(requests, rows));
+                // A finer table must refine the same rows. Never splice columns,
+                // split a coarse answer, or infer reorderability from zone count.
+                match answers {
+                    Some(table) if grain == ZoneGrain::Finest && !table.fine => Some(
+                        data.zone_aggregates(requests, grain)
+                            .filter(|child| child.refines(&table))
+                            .unwrap_or(table),
+                    ),
+                    Some(table) => Some(table),
+                    None => data.zone_aggregates(requests, grain),
+                }
             }
-            EvidenceView::FileMetadata(metadata) => metadata
-                .zone_aggregates(requests, grain)
-                .filter(|answers| answers.covers(requests, rows)),
             EvidenceView::Lazy(node) => node
                 .zone_aggregates(requests, grain)
                 .filter(|answers| answers.covers(requests, rows)),
             EvidenceView::Partitions(children) => {
                 // A short answer and a long answer can sum to the right total while
                 // moving the file boundary. Validate recursively before concatenation.
-                let parts = children
-                    .iter()
-                    .filter(|child| !child.is_proven_empty())
-                    .map(|child| child.zone_aggregates(requests, grain))
-                    .collect::<Option<Vec<_>>>()?;
+                let mut parts = Vec::with_capacity(children.len());
+                let mut start = 0;
+                for (child, &end) in children.iter().zip(children.physical_row_ends()?) {
+                    if end != start {
+                        let answers = child.zone_aggregates(requests, grain)?;
+                        if !answers.covers(requests, end - start) {
+                            return None;
+                        }
+                        parts.push(answers);
+                    }
+                    start = end;
+                }
                 ZoneAnswers::concat(parts).ok().flatten()
             }
             _ => None,
@@ -117,10 +129,12 @@ impl Plan {
     #[must_use]
     pub fn has_membership_index(&self, column: FieldId) -> bool {
         match self.evidence() {
-            EvidenceView::Indexed { data, .. } | EvidenceView::Zoned { data, .. } => {
-                data.has_membership_index(column)
+            EvidenceView::Indexed { data, index } => {
+                index.has_membership_index(column) || data.has_membership_index(column)
             }
-            EvidenceView::FileMetadata(metadata) => metadata.has_membership_index(column),
+            EvidenceView::Zoned { data, zones } => {
+                zones.has_membership_index(column) || data.has_membership_index(column)
+            }
             EvidenceView::Lazy(node) => node.has_membership_index(column),
             EvidenceView::Partitions(children) => children
                 .iter()
@@ -158,7 +172,10 @@ impl EvidenceView<'_> {
                 data,
                 zones: source,
             } => {
-                if matches!(request, MetadataRequest::Exact(_)) && !data.preserves_physical_rows() {
+                let Some(source) = source.partition(data) else {
+                    return data.evidence().metadata_partial(request);
+                };
+                if matches!(request, MetadataRequest::Exact(_)) && !data.proves_all_rows_visible() {
                     return None;
                 }
                 let rows = data.row_domain().exact_rows()?;

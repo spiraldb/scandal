@@ -324,7 +324,10 @@ impl VortexLayoutLowerer for CustomZoneSummaryLowerer {
 
         let is_pure_root_sum_agg = !demand.has_opaque_filters()
             && match demand.emit() {
-                Some(Emit::Aggregate(reqs)) if reqs.len() == 1 => {
+                Some(Emit::Aggregate {
+                    keys,
+                    measures: reqs,
+                }) if keys.is_empty() && reqs.len() == 1 => {
                     reqs[0].input.as_ref().is_some_and(BoundExpression::is_root)
                         && (reqs[0].func.is::<Sum>() || reqs[0].func.is::<SumV2>())
                 }
@@ -378,7 +381,7 @@ impl VortexLayoutLowerer for CustomZoneSummaryLowerer {
                 && full_zone_i64 > 0
                 && zs.sum % full_zone_i64 == 0
             {
-                // Aggregate-only subtree (`Emit::Aggregate([SUM($)])`): fold full satisfied zone
+                // Aggregate-only subtree (`Emit::scalar_aggregate([SUM($)])`): fold full satisfied zone
                 // directly from custom layout summary in 0 segment GETs!
                 self.telemetry
                     .folded_agg_zones
@@ -540,7 +543,7 @@ fn run_scan_collect(
                 assert!(n > 0, "worker blocked without queued I/O reads");
             }
             ScanWorkerProgress::Done => {
-                let aggs = if matches!(scan.emit(), scandal::plan::Emit::Aggregate(_)) {
+                let aggs = if scan.emit().is_scalar_aggregate() {
                     Some(worker.finish_aggregates()?)
                 } else {
                     None
@@ -808,7 +811,7 @@ fn demand_narrows_into_nested_struct_prunes_and_folds_aggregates() -> VortexResu
         );
 
         // --------------------------------------------------------------------
-        // Case 1B: Filtered Aggregate (`Emit::Aggregate([SUM(payload.val)])`)
+        // Case 1B: Filtered Aggregate (`Emit::scalar_aggregate([SUM(payload.val)])`)
         //   WHERE payload.val >= 200
         //   SELECT SUM(payload.val)
         //   -> Zone 0 pruned (0 GETs), Zone 1 read (1 GET), Zones 2 & 3 folded (0 GETs)!
@@ -856,7 +859,7 @@ fn demand_narrows_into_nested_struct_prunes_and_folds_aggregates() -> VortexResu
                 .ok_or_else(|| vortex_err!("expected SubtreeDemand on Aggregate"))?;
             assert_eq!(
                 demand.emit(),
-                Some(&Emit::Aggregate(vec![AggRequest::expr(
+                Some(&Emit::scalar_aggregate(vec![AggRequest::expr(
                     BoundExpression::new_root(i64_dt.clone()),
                     sum_fn
                 )]))
@@ -1264,14 +1267,14 @@ fn demand_narrows_into_list_elements_and_isolates_shared_state() -> VortexResult
             &telemetry_2b,
         ))));
 
-        // Query 1 on `shared_state`: `Emit::Aggregate([SUM(list_sum(items[].weight))])` -> 0 weight GETs!
+        // Query 1 on `shared_state`: `Emit::scalar_aggregate([SUM(list_sum(items[].weight))])` -> 0 weight GETs!
         let weight_lambda = Lambda::new(["x"], get_item("weight", var("x")))?;
         let per_row_sum_expr =
             list_sum(list_transform(col("items"), weight_lambda)).bind(&root_dtype)?;
         let sum_fn = SumV2.bind(NumericalAggregateOpts::default());
         let qplan_agg = ScanRequest::new(
             None,
-            Emit::Aggregate(vec![AggRequest::expr(per_row_sum_expr, sum_fn.clone())]),
+            Emit::scalar_aggregate(vec![AggRequest::expr(per_row_sum_expr, sum_fn.clone())]),
         );
         let physical = custom_file(&custom_root_layout, &segment_map, &reg_2b, &session, obj_id)
             .with_shared_state(Arc::clone(&shared_state));
@@ -1436,17 +1439,17 @@ fn demand_algebraic_narrowing_select_mask_and_group_by() -> VortexResult<()> {
         Some(&Emit::Project(BoundExpression::new_root(b_dt.clone())))
     );
 
-    // 3. `Emit::GroupBy { keys: [a.k], aggs: [SUM(a.x), SUM(b.y)] }`:
-    //    - `a` holds 100% of grouping keys (`[a.k]`), so `a` narrows to `Emit::GroupBy`!
+    // 3. `Emit::Aggregate { keys: [a.k], measures: [SUM(a.x), SUM(b.y)] }`:
+    //    - `a` holds 100% of grouping keys (`[a.k]`), so `a` narrows to `Emit::grouped_aggregate`!
     //    - `a.x` and `b` hold 0 grouping keys -> MUST downgrade to `Emit::Project`, NEVER
     //      ungrouped `Emit::Aggregate`!
     //    - `c` is unreferenced -> `None`!
     let sum_fn = SumV2.bind(NumericalAggregateOpts::default());
     let demand_gb = ScanRequest::new(
         None,
-        Emit::GroupBy {
+        Emit::Aggregate {
             keys: vec![get_item("k", col("a")).bind(&root_dt)?],
-            aggs: vec![
+            measures: vec![
                 AggRequest::expr(get_item("x", col("a")).bind(&root_dt)?, sum_fn.clone()),
                 AggRequest::expr(get_item("y", col("b")).bind(&root_dt)?, sum_fn.clone()),
             ],
@@ -1458,9 +1461,9 @@ fn demand_algebraic_narrowing_select_mask_and_group_by() -> VortexResult<()> {
     let gb_a = demand_gb.narrow_struct_field("a", &a_dt);
     assert_eq!(
         gb_a.emit(),
-        Some(&Emit::GroupBy {
+        Some(&Emit::Aggregate {
             keys: vec![get_item("k", root()).bind(&a_dt)?],
-            aggs: vec![AggRequest::expr(
+            measures: vec![AggRequest::expr(
                 get_item("x", root()).bind(&a_dt)?,
                 sum_fn.clone()
             )],
@@ -1482,12 +1485,12 @@ fn demand_algebraic_narrowing_select_mask_and_group_by() -> VortexResult<()> {
     // Multi-struct `GROUP BY a.k, b.y` -> partial keys on `a` MUST downgrade to `Emit::Project`!
     let demand_multi_gb = ScanRequest::new(
         None,
-        Emit::GroupBy {
+        Emit::Aggregate {
             keys: vec![
                 get_item("k", col("a")).bind(&root_dt)?,
                 get_item("y", col("b")).bind(&root_dt)?,
             ],
-            aggs: Vec::new(),
+            measures: Vec::new(),
         },
     )
     .for_expansion(scandal::compile::EvidenceEvaluator::default_session())
@@ -1503,7 +1506,7 @@ fn demand_algebraic_narrowing_select_mask_and_group_by() -> VortexResult<()> {
     let list_i64_dt = DType::List(Arc::new(i64_dt.clone()), Nullability::NonNullable);
     let demand_list_sum = ScanRequest::new(
         None,
-        Emit::Aggregate(vec![AggRequest::expr(
+        Emit::scalar_aggregate(vec![AggRequest::expr(
             list_sum(root()).bind(&list_i64_dt)?,
             sum_fn.clone(),
         )]),
@@ -1514,7 +1517,7 @@ fn demand_algebraic_narrowing_select_mask_and_group_by() -> VortexResult<()> {
     assert!(!clean_list_elem.has_opaque_filters());
     assert_eq!(
         clean_list_elem.emit(),
-        Some(&Emit::Aggregate(vec![AggRequest::expr(
+        Some(&Emit::scalar_aggregate(vec![AggRequest::expr(
             BoundExpression::new_root(i64_dt.clone()),
             sum_fn.clone()
         )]))
@@ -1669,7 +1672,7 @@ fn lazy_window_and_lazy_table_file_expand_with_late_pushdown() -> VortexResult<(
             reads.len()
         );
 
-        // 3. `Plan::Selected` wrapping a `Plan::Concat` with `Emit::Aggregate([SUM(val)])` MUST
+        // 3. `Plan::Selected` wrapping a `Plan::Concat` with `Emit::scalar_aggregate([SUM(val)])` MUST
         //    propagate `has_opaque_filters = true` on partial windows so custom zone summaries
         //    never unsoundly fold excluded rows!
         // Wrap `val` in `CustomZoneSummary` on an 80-chunk file where every chunk has exact mean
@@ -1726,7 +1729,7 @@ fn lazy_window_and_lazy_table_file_expand_with_late_pushdown() -> VortexResult<(
         ));
         let qplan_alt = ScanRequest::new(
             None,
-            scandal::plan::Emit::Aggregate(vec![AggRequest::expr(
+            scandal::plan::Emit::scalar_aggregate(vec![AggRequest::expr(
                 col("val").bind(custom_alt_root.dtype())?,
                 SumV2.bind(NumericalAggregateOpts::default()),
             )]),

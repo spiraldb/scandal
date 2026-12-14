@@ -154,7 +154,7 @@ impl ScandalExec {
 
         // The external index addresses absolute table rows and field ordinals.
         if let Some(index) = &config.vortex_bloom_index
-            && (!table.plan().has_exact_physical_rows()
+            && (table.plan().row_domain().exact_rows().is_none()
                 || !index.compatible_with(table.plan(), &table_schema))
         {
             config.vortex_bloom_index = None;
@@ -603,7 +603,7 @@ impl ScandalExec {
         )
     }
 
-    /// Plans the table for one scan of a request `compile_request` compiles (e.g. `Emit::GroupBy`
+    /// Plans the table for one scan of a request `compile_request` compiles (e.g. `Emit::grouped_aggregate`
     /// or `Emit::Unnest`), forwarding `extra_dict_cols` into Parquet dict pushdown.
     pub(crate) fn open_plan_for_custom_request<F>(
         &self,

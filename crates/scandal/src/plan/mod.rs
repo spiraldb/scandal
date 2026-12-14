@@ -18,7 +18,6 @@ mod node_task;
 #[cfg(feature = "merge")]
 pub(crate) mod ordered;
 mod partitions;
-mod pieces;
 mod preload_deletes;
 mod projection;
 mod restriction;
@@ -28,8 +27,11 @@ mod sequence;
 #[cfg(all(test, feature = "probe"))]
 pub(crate) mod test_rows;
 mod value_bound;
+mod visibility;
 mod work_units;
 mod zone_selection;
+mod zones;
+pub use zones::ZoneBinding;
 
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -188,17 +190,10 @@ pub enum Plan {
         row_count: u64,
         fields: Arc<dyn FieldSource>,
     },
-    /// A lowered file with resident plan-time answers. Only the data is executable.
-    /// Construct through [`crate::format::ExpandedFile::with_file_zones`].
-    #[non_exhaustive]
-    WithFileMetadata {
-        data: Arc<Plan>,
-        metadata: crate::format::FileZoneMetadata,
-    },
-    /// Statistics over a disjoint partition of the child's physical rows.
+    /// Statistics bound to the child's physical rows. See [Plan::zoned].
     Zoned {
         data: Arc<Plan>,
-        zones: Arc<dyn ZoneSource>,
+        zones: ZoneBinding,
     },
     /// A lookup bound to this exact child snapshot and physical row mapping.
     Indexed {
@@ -260,7 +255,9 @@ impl Plan {
                     data
                 }
                 Self::Zoned { data, zones } => {
-                    partitions.push(zones);
+                    if let Some(source) = zones.partition(data) {
+                        partitions.push(source);
+                    }
                     data
                 }
                 _ => break,
@@ -268,10 +265,7 @@ impl Plan {
         }
         let mut data = suffix.clone();
         for zones in partitions.into_iter().take(rebuild).rev() {
-            data = Arc::new(Self::Zoned {
-                data,
-                zones: zones.clone(),
-            });
+            data = Arc::new(Self::zoned(data, zones.clone()));
         }
         (indexes, data)
     }
@@ -284,25 +278,6 @@ impl Plan {
             plan = data;
         }
         plan
-    }
-
-    /// Whether physical zone statistics cover the same rows as this plan. Deferred
-    /// children can introduce restrictions or deletes, so let them expand before folding a zone.
-    pub(crate) fn preserves_physical_rows(&self) -> bool {
-        match self {
-            Self::Selected { .. } | Self::Deleted { .. } | Self::Lazy(_) => false,
-            Self::Concat(PartitionSequence::OnDemand(source)) => source.preserves_physical_rows(),
-            Self::WithFileMetadata { data, .. }
-            | Self::Zoned { data, .. }
-            | Self::Indexed { data, .. } => data.preserves_physical_rows(),
-            Self::Concat(PartitionSequence::Stored(children)) => children.preserves_physical_rows(),
-            Self::Struct { .. }
-            | Self::Dict { .. }
-            | Self::List { .. }
-            | Self::Nested(_)
-            | Self::Leaf(_)
-            | Self::Empty { .. } => true,
-        }
     }
 
     /// Constructs a [`Plan::Dict`] computing `dtype = values.dtype().union_nullability(codes.dtype().nullability())`
@@ -330,28 +305,7 @@ impl Plan {
     /// An unopened file estimating zero rows still requires discovery.
     #[must_use]
     pub fn is_proven_empty(&self) -> bool {
-        self.estimated_physical_rows() == 0 && self.has_exact_physical_rows()
-    }
-
-    /// Whether the physical row counts used to assign ordinal ranges are exact.
-    /// A concatenation needs every boundary, even when its total is zero.
-    #[must_use]
-    pub fn has_exact_physical_rows(&self) -> bool {
-        match self {
-            Self::Lazy(node) => node.has_exact_physical_rows(),
-            Self::Concat(seq) => seq.domain().exact_rows().is_some(),
-            Self::WithFileMetadata { data, .. }
-            | Self::Zoned { data, .. }
-            | Self::Indexed { data, .. }
-            | Self::Selected { data, .. }
-            | Self::Deleted { data, .. } => data.has_exact_physical_rows(),
-            Self::Dict { codes, .. } => codes.has_exact_physical_rows(),
-            Self::Struct { .. }
-            | Self::List { .. }
-            | Self::Nested(_)
-            | Self::Leaf(_)
-            | Self::Empty { .. } => true,
-        }
+        self.row_domain() == RowDomain::Exact(0)
     }
 
     /// Positional masks cannot use an estimate, even when it is zero.
@@ -369,20 +323,21 @@ impl Plan {
 
     /// Physical rows before deletes, possibly estimated for lazy plans.
     #[must_use]
-    pub fn estimated_physical_rows(&self) -> u64 {
+    pub fn row_domain(&self) -> RowDomain {
         match self {
-            Self::Struct { row_count, .. } | Self::List { row_count, .. } => *row_count,
-            Self::Concat(seq) => seq.estimated_physical_rows(),
-            Self::WithFileMetadata { data, .. }
-            | Self::Zoned { data, .. }
+            Self::Struct { row_count, .. } | Self::List { row_count, .. } => {
+                RowDomain::Exact(*row_count)
+            }
+            Self::Concat(seq) => seq.row_domain(),
+            Self::Zoned { data, .. }
             | Self::Indexed { data, .. }
             | Self::Selected { data, .. }
-            | Self::Deleted { data, .. } => data.estimated_physical_rows(),
-            Self::Dict { codes, .. } => codes.estimated_physical_rows(),
-            Self::Nested(node) => node.row_count(),
-            Self::Lazy(node) => node.estimated_physical_rows(),
-            Self::Leaf(node) => node.row_count(),
-            Self::Empty { .. } => 0,
+            | Self::Deleted { data, .. } => data.row_domain(),
+            Self::Dict { codes, .. } => codes.row_domain(),
+            Self::Nested(node) => RowDomain::Exact(node.row_count()),
+            Self::Lazy(node) => node.row_domain(),
+            Self::Leaf(node) => RowDomain::Exact(node.row_count()),
+            Self::Empty { .. } => RowDomain::Exact(0),
         }
     }
 
@@ -393,8 +348,7 @@ impl Plan {
             Self::Dict { dtype, .. } | Self::List { dtype, .. } => dtype,
             Self::Concat(seq) => seq.dtype(),
             Self::Struct { fields, .. } => fields.dtype(),
-            Self::WithFileMetadata { data, .. }
-            | Self::Zoned { data, .. }
+            Self::Zoned { data, .. }
             | Self::Indexed { data, .. }
             | Self::Selected { data, .. }
             | Self::Deleted { data, .. } => data.dtype(),
@@ -408,7 +362,7 @@ impl Plan {
     /// Resolves the optional physical [`crate::cache::PlanCacheIdentity`] of this plan tree.
     ///
     /// - `Lazy`, `Struct`, `Leaf` delegate directly to their node's `cache_identity()`.
-    /// - `Zoned`, `Indexed` and `WithFileMetadata` delegate to `data.cache_identity()`.
+    /// - `Zoned` and `Indexed` delegate to `data.cache_identity()`.
     /// - `Deleted` fails closed unless **both** `data.cache_identity()` and `deletes.cache_digest()`
     ///   return `Some`, folding the delete digest into [`crate::cache::PlanCacheIdentity::with_delete_digest`].
     /// - Request restrictions have no persisted cache identity.
@@ -419,9 +373,7 @@ impl Plan {
             Self::Lazy(node) => node.cache_identity(),
             Self::Struct { fields, .. } => fields.cache_identity(),
             Self::Leaf(node) => node.cache_identity(),
-            Self::WithFileMetadata { data, .. }
-            | Self::Zoned { data, .. }
-            | Self::Indexed { data, .. } => data.cache_identity(),
+            Self::Zoned { data, .. } | Self::Indexed { data, .. } => data.cache_identity(),
             Self::Deleted { data, deletes } => {
                 let base = data.cache_identity()?;
                 let del_digest = deletes.cache_digest()?;

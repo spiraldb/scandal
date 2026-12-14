@@ -37,10 +37,7 @@ impl Column {
     fn zoned(self: &Arc<Self>) -> Arc<Plan> {
         let leaf = Arc::clone(self);
         let evidence = Arc::clone(self);
-        Arc::new(Plan::Zoned {
-            data: Arc::new(Plan::Leaf(leaf)),
-            zones: evidence,
-        })
+        Arc::new(Plan::zoned(Arc::new(Plan::Leaf(leaf)), evidence))
     }
 }
 

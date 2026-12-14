@@ -263,7 +263,7 @@ async fn run_scan_once(
     }
     let scan = builder.start();
 
-    let rows = if matches!(request.emit(), Emit::Aggregate(_)) {
+    let rows = if request.emit().is_scalar_aggregate() {
         let mut accumulators = pump.drive_aggregate(Arc::new(scan)).await?;
         let scalars = accumulators.finish()?;
         scalars
@@ -707,7 +707,7 @@ async fn main() -> BenchResult {
         Some(filter.clone()),
         scandal::ColMask::from_indices(vec![scandal::FieldId(2)]),
     )?;
-    let request_agg = ScanRequest::new(Some(filter), Emit::Aggregate(aggs));
+    let request_agg = ScanRequest::new(Some(filter), Emit::scalar_aggregate(aggs));
 
     let vx_obj = ObjPath::from("kv_bench.vortex");
     let vx_len = std::fs::metadata(&vx_path)?.len();

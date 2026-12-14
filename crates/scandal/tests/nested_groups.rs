@@ -624,12 +624,8 @@ struct AsyncLazyFile {
 }
 
 impl LazyNode for AsyncLazyFile {
-    fn has_exact_physical_rows(&self) -> bool {
-        true
-    }
-
-    fn estimated_physical_rows(&self) -> u64 {
-        self.row_count
+    fn row_domain(&self) -> scandal::RowDomain {
+        scandal::RowDomain::Exact(self.row_count)
     }
 
     fn dtype(&self) -> &DType {

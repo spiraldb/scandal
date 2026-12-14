@@ -1193,7 +1193,7 @@ mod runtime_suite {
                 leaf.dtype().clone(),
                 SumV2.bind(NumericalAggregateOpts::default()),
             );
-            let request = ScanRequest::new(None, scandal::plan::Emit::Aggregate(vec![sum]));
+            let request = ScanRequest::new(None, scandal::plan::Emit::scalar_aggregate(vec![sum]));
             let scan = Arc::new(rt.open_scan(
                 Arc::new(Plan::Leaf(Arc::new(leaf))),
                 request,

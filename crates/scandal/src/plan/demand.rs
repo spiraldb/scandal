@@ -123,7 +123,7 @@ impl SubtreeDemand {
     pub fn needs_evidence(&self) -> bool {
         !self.predicates.is_empty()
             || self.unnest.is_some()
-            || self.emit().is_some_and(Emit::is_reduction)
+            || self.emit().is_some_and(Emit::is_aggregate)
             || (matches!(self.output, SubtreeOutput::Inputs) && !self.field_masks.is_empty())
     }
 
@@ -236,22 +236,14 @@ impl SubtreeDemand {
     pub(crate) fn retain_aggregates(&mut self, slots: Vec<usize>, masks: Vec<FieldMask>) {
         let requests = self.aggregates();
         let remaining = slots.iter().map(|&i| requests[i].clone()).collect();
-        self.output = SubtreeOutput::Evaluate(Arc::new(Emit::Aggregate(remaining)));
+        self.output = SubtreeOutput::Evaluate(Arc::new(Emit::scalar_aggregate(remaining)));
         self.aggregate_slots = Some(slots.into());
         self.field_masks = masks.into();
     }
 
     fn child_slots(&self, emit: Option<&Emit>, slots: Vec<usize>) -> Option<Arc<[usize]>> {
-        if !emit.is_some_and(Emit::is_reduction) {
-            return None;
-        }
-        debug_assert_eq!(
-            slots.len(),
-            match emit {
-                Some(Emit::Aggregate(reqs) | Emit::GroupBy { aggs: reqs, .. }) => reqs.len(),
-                _ => 0,
-            }
-        );
+        let emit = emit.filter(|output| output.is_aggregate())?;
+        debug_assert_eq!(slots.len(), emit.aggregates().len());
         Some(
             slots
                 .into_iter()
@@ -348,28 +340,20 @@ impl SubtreeDemand {
     pub fn projection(&self) -> Option<&BoundExpression> {
         match self.emit() {
             Some(Emit::Project(expr)) => Some(expr),
-            None | Some(Emit::Aggregate(_) | Emit::GroupBy { .. } | Emit::Unnest(_)) => None,
+            None | Some(Emit::Aggregate { .. } | Emit::Unnest(_)) => None,
         }
     }
 
-    /// Returns the narrowed [`AggRequest`] slice when `self.emit()` is `Aggregate` or `GroupBy`.
-    #[inline]
+    /// Measures retained in this subtree, in local slot order.
     #[must_use]
     pub fn aggregates(&self) -> &[AggRequest] {
-        match self.emit() {
-            Some(Emit::Aggregate(reqs) | Emit::GroupBy { aggs: reqs, .. }) => reqs,
-            None | Some(Emit::Project(_) | Emit::Unnest(_)) => &[],
-        }
+        self.emit().map_or(&[], Emit::aggregates)
     }
 
-    /// Returns `(keys, aggs)` when `self.emit()` is `Some(Emit::GroupBy { .. })`.
-    #[inline]
+    /// Group keys and measures when the subtree can preserve grouping.
     #[must_use]
     pub fn group_by(&self) -> Option<(&[BoundExpression], &[AggRequest])> {
-        match self.emit() {
-            Some(Emit::GroupBy { keys, aggs }) => Some((keys.as_slice(), aggs.as_slice())),
-            None | Some(Emit::Project(_) | Emit::Aggregate(_) | Emit::Unnest(_)) => None,
-        }
+        self.emit()?.group_by()
     }
 
     /// Returns the [`UnnestSpec`] when `self.emit()` is `Some(Emit::Unnest(_))`.
@@ -378,7 +362,7 @@ impl SubtreeDemand {
     pub fn unnest(&self) -> Option<&UnnestSpec> {
         match self.emit() {
             Some(Emit::Unnest(spec)) => Some(spec.as_ref()),
-            None | Some(Emit::Project(_) | Emit::Aggregate(_) | Emit::GroupBy { .. }) => None,
+            None | Some(Emit::Project(_) | Emit::Aggregate { .. }) => None,
         }
     }
 
@@ -386,7 +370,7 @@ impl SubtreeDemand {
     /// - Narrows `field_masks` via [`FieldMaskOps::step`].
     /// - Strips outer `GetItem(field_name, Root)` (and `Select` / `Pack` wrappers), producing
     ///   child-rooted `filters` and `SubtreeOutput` bound to `field_dtype`.
-    /// - Sets `has_opaque_filters = true` (and downgrades `Aggregate` / `GroupBy` to `Project`)
+    /// - Sets `has_opaque_filters = true` (and downgrades `Aggregate` to `Project`)
     ///   whenever any ancestor filter conjunct fails to narrow solely into `field_name`.
     #[must_use]
     pub fn narrow_struct_field(
@@ -638,36 +622,25 @@ fn narrow_emit_to_struct_field(
             collect_struct_field_projections(proj, field_name, field_dtype, &mut exprs);
             pack_expressions(exprs).map(Emit::Project)
         }
-        Emit::Aggregate(reqs) => {
-            if has_opaque_filters {
-                let mut exprs = Vec::new();
-                for req in reqs {
-                    if let Some(input) = &req.input {
-                        collect_struct_field_projections(
-                            input,
-                            field_name,
-                            field_dtype,
-                            &mut exprs,
-                        );
-                    }
-                }
-                return pack_expressions(exprs).map(Emit::Project);
-            }
-            let mut child_reqs = Vec::new();
-            let mut fallback_exprs = Vec::new();
-            let mut has_cross_col_agg = false;
-            for (slot, req) in reqs.iter().enumerate() {
-                if let Some(input) = &req.input {
+        Emit::Aggregate { keys, measures } => {
+            // Forward a reduction only if the entire key and each locally
+            // referenced measure are evaluable here. A missing key must never
+            // silently turn a grouped request into a scalar reduction.
+            let child_keys = keys
+                .iter()
+                .map(|key| narrow_expr_to_struct_field(key, field_name, field_dtype))
+                .collect::<Option<Vec<_>>>();
+            if let Some(keys) = child_keys.filter(|_| !has_opaque_filters) {
+                let mut child_measures = Vec::new();
+                let mut needs_projection = false;
+                for (slot, req) in measures.iter().enumerate() {
+                    let Some(input) = &req.input else { continue };
                     if let Some(narrowed) =
                         narrow_expr_to_struct_field(input, field_name, field_dtype)
                     {
-                        push_unique(&mut fallback_exprs, narrowed.clone());
-                        let cr = AggRequest::expr(narrowed, req.func.clone());
                         slots.push(slot);
-                        child_reqs.push(cr);
+                        child_measures.push(AggRequest::expr(narrowed, req.func.clone()));
                     } else {
-                        // Whether this measure needs raw input is independent
-                        // of any expressions already collected for another.
                         let mut inputs = Vec::new();
                         collect_struct_field_projections(
                             input,
@@ -675,69 +648,27 @@ fn narrow_emit_to_struct_field(
                             field_dtype,
                             &mut inputs,
                         );
-                        has_cross_col_agg |= !inputs.is_empty();
-                        for expr in inputs {
-                            push_unique(&mut fallback_exprs, expr);
+                        if !inputs.is_empty() {
+                            needs_projection = true;
+                            break;
                         }
                     }
                 }
-            }
-            if has_cross_col_agg {
-                pack_expressions(fallback_exprs).map(Emit::Project)
-            } else {
-                (!child_reqs.is_empty()).then_some(Emit::Aggregate(child_reqs))
-            }
-        }
-        Emit::GroupBy { keys, aggs } => {
-            let mut child_keys = Vec::new();
-            let mut narrowed_key_count = 0usize;
-            for k in keys {
-                if let Some(nk) = narrow_expr_to_struct_field(k, field_name, field_dtype) {
-                    narrowed_key_count += 1;
-                    push_unique(&mut child_keys, nk);
+                if !needs_projection {
+                    return (!keys.is_empty() || !child_measures.is_empty()).then_some(
+                        Emit::Aggregate {
+                            keys,
+                            measures: child_measures,
+                        },
+                    );
                 }
-            }
-            let mut child_aggs = Vec::new();
-            let mut has_cross_col_agg = false;
-            for (slot, req) in aggs.iter().enumerate() {
-                if let Some(input) = &req.input {
-                    if let Some(narrowed) =
-                        narrow_expr_to_struct_field(input, field_name, field_dtype)
-                    {
-                        let cr = AggRequest::expr(narrowed, req.func.clone());
-                        slots.push(slot);
-                        child_aggs.push(cr);
-                    } else {
-                        let mut tmp = Vec::new();
-                        collect_struct_field_projections(input, field_name, field_dtype, &mut tmp);
-                        if !tmp.is_empty() {
-                            has_cross_col_agg = true;
-                        }
-                    }
-                }
-            }
-            // Soundness: `Emit::GroupBy` may be forwarded ONLY when 100% of grouping keys live
-            // inside `field_name`, zero opaque parent filters exist, and no aggregate input
-            // mixes `field_name` with sibling columns. Otherwise downgrade to `Emit::Project`
-            // (never `Emit::Aggregate` or a partial-key `Emit::GroupBy`).
-            if !has_opaque_filters
-                && !keys.is_empty()
-                && narrowed_key_count == keys.len()
-                && !has_cross_col_agg
-            {
-                return Some(Emit::GroupBy {
-                    keys: child_keys,
-                    aggs: child_aggs,
-                });
             }
             let mut exprs = Vec::new();
-            for k in keys {
-                collect_struct_field_projections(k, field_name, field_dtype, &mut exprs);
-            }
-            for req in aggs {
-                if let Some(input) = &req.input {
-                    collect_struct_field_projections(input, field_name, field_dtype, &mut exprs);
-                }
+            for input in keys
+                .iter()
+                .chain(measures.iter().filter_map(|req| req.input.as_ref()))
+            {
+                collect_struct_field_projections(input, field_name, field_dtype, &mut exprs);
             }
             pack_expressions(exprs).map(Emit::Project)
         }
@@ -765,7 +696,7 @@ fn narrow_emit_to_struct_field(
                 }
                 // Soundness (`P0-6`): stepping into the struct child along `list_path` must NEVER
                 // forward a mutilated `Emit::Unnest` that drops `post_filter` or binds virtual-row
-                // projections against un-unnested `field_dtype`! Mirror `Emit::GroupBy` by lowering
+                // projections against un-unnested `field_dtype`! Mirror `Emit::grouped_aggregate` by lowering
                 // to a child `Emit::Project` covering the narrowed I/O field masks (`stepped_path`
                 // element subfields + any sibling subfields inside `field_name`), while the root
                 // scan executes the actual `UNNEST` + `post_filter` + `projection`.
@@ -941,13 +872,18 @@ fn narrow_emit_to_list_elements(
             collect_list_element_projections(proj, elem_dtype, &mut exprs);
             pack_expressions(exprs).map(Emit::Project)
         }
-        Emit::Aggregate(reqs) => {
-            if !can_push_agg {
+        Emit::Aggregate {
+            keys,
+            measures: reqs,
+        } => {
+            // Element values cannot supply the identity or multiplicity of a parent group.
+            if !keys.is_empty() || !can_push_agg {
                 let mut exprs = Vec::new();
-                for req in reqs {
-                    if let Some(input) = &req.input {
-                        collect_list_element_projections(input, elem_dtype, &mut exprs);
-                    }
+                for input in keys
+                    .iter()
+                    .chain(reqs.iter().filter_map(|req| req.input.as_ref()))
+                {
+                    collect_list_element_projections(input, elem_dtype, &mut exprs);
                 }
                 return pack_expressions(exprs).map(Emit::Project);
             }
@@ -977,22 +913,8 @@ fn narrow_emit_to_list_elements(
             if has_non_pushable_ref {
                 pack_expressions(fallback_exprs).map(Emit::Project)
             } else {
-                (!child_reqs.is_empty()).then_some(Emit::Aggregate(child_reqs))
+                (!child_reqs.is_empty()).then_some(Emit::scalar_aggregate(child_reqs))
             }
-        }
-        Emit::GroupBy { keys, aggs } => {
-            // Group keys refer to parent lists. Element values can supply
-            // the inputs, never the identity or multiplicity of a group.
-            let mut exprs = Vec::new();
-            for k in keys {
-                collect_list_element_projections(k, elem_dtype, &mut exprs);
-            }
-            for req in aggs {
-                if let Some(input) = &req.input {
-                    collect_list_element_projections(input, elem_dtype, &mut exprs);
-                }
-            }
-            pack_expressions(exprs).map(Emit::Project)
         }
         Emit::Unnest(spec) => {
             if spec.list_path.is_root() {
@@ -1126,8 +1048,8 @@ mod tests {
     use vortex_error::VortexResult;
 
     use crate::plan::{
-        AggRequest, Emit, FieldPath, LeafNode, Plan, ShareId, UnnestNullHandling, UnnestSpec, col,
-        get_item, gt, lit, pack,
+        Emit, FieldPath, LeafNode, Plan, ShareId, UnnestNullHandling, UnnestSpec, col, get_item,
+        gt, lit, pack,
     };
 
     #[derive(Debug)]
@@ -1221,7 +1143,7 @@ mod tests {
         let demand = ScanRequest::new(None, Emit::unnest(spec))
             .for_expansion(crate::compile::EvidenceEvaluator::default_session())
             .demand_for(&root_dt);
-        assert!(!demand.emit().expect("emit").is_reduction());
+        assert!(!demand.emit().expect("emit").is_aggregate());
 
         let narrowed = demand.narrow_struct_field("nested", &nested_dt);
         // Must lower to `Emit::Project` (NOT mutilated `Emit::Unnest` dropping `post_filter`)
@@ -1258,15 +1180,7 @@ mod tests {
     }
 
     #[test]
-    fn emit_is_reduction_and_plan_dict_unions_codes_nullability() {
-        let agg = Emit::Aggregate(vec![AggRequest::row_count()]);
-        assert!(agg.is_reduction());
-        let gb = Emit::GroupBy {
-            keys: Vec::new(),
-            aggs: vec![AggRequest::row_count()],
-        };
-        assert!(gb.is_reduction());
-
+    fn plan_dict_unions_codes_nullability() {
         let codes = Arc::new(Plan::Leaf(Arc::new(StubLeaf(DType::Primitive(
             PType::U16,
             Nullability::Nullable,

@@ -333,8 +333,8 @@ struct SummarizableLazyNode {
 }
 
 impl LazyNode for SummarizableLazyNode {
-    fn estimated_physical_rows(&self) -> u64 {
-        self.row_count
+    fn row_domain(&self) -> scandal::RowDomain {
+        scandal::RowDomain::Estimated(self.row_count)
     }
 
     fn dtype(&self) -> &DType {
@@ -987,10 +987,7 @@ fn zero_io_zone_and_lazy_folding_across_builtin_aggregates_and_overflow_err() ->
             ],
         ],
     });
-    let zoned_plan = Arc::new(Plan::Zoned {
-        data: zoned_data,
-        zones,
-    });
+    let zoned_plan = Arc::new(Plan::zoned(zoned_data, zones));
 
     // `LazyNode` whose `exact_summary` folds directly when unfiltered!
     let (lazy_k, lazy_k_r, _) = TrackedLeaf::new(
@@ -1293,7 +1290,7 @@ fn expression_aggregate_decodes_only_referenced_paths_with_zero_payload_io() -> 
 
     let request = ScanRequest::new(
         None,
-        scandal::plan::Emit::Aggregate(vec![AggRequest::row_count(), req_net, req_weighted]),
+        scandal::plan::Emit::scalar_aggregate(vec![AggRequest::row_count(), req_net, req_weighted]),
     );
     let scan = Scan::open_with_scheduler(concat_plan, request, scheduler, ScanOrder::Unordered)?;
     let (results, _) = drive_aggregate_scan(&scan, 2)?;
@@ -1435,8 +1432,8 @@ fn custom_external_aggregate_fn_vtable_xor_hash_and_sum_of_squares_e2e() -> Vort
         ],
     });
 
-    let zoned_part = Arc::new(Plan::Zoned {
-        data: Plan::from_partitions(
+    let zoned_part = Arc::new(Plan::zoned(
+        Plan::from_partitions(
             schema_dt.clone(),
             vec![
                 Arc::new(Plan::Struct {
@@ -1450,7 +1447,7 @@ fn custom_external_aggregate_fn_vtable_xor_hash_and_sum_of_squares_e2e() -> Vort
             ],
         ),
         zones,
-    });
+    ));
 
     let (lk, lk_r, _) =
         TrackedLeaf::new(obj_lazy, 0, PrimitiveArray::from_iter(k_lazy).into_array());
@@ -1487,7 +1484,7 @@ fn custom_external_aggregate_fn_vtable_xor_hash_and_sum_of_squares_e2e() -> Vort
         )?,
         AggRequest::row_count(),
     ];
-    let request = ScanRequest::new(None, scandal::plan::Emit::Aggregate(reqs))
+    let request = ScanRequest::new(None, scandal::plan::Emit::scalar_aggregate(reqs))
         .with_reorderable_aggregates(|req| {
             req.func.is::<XorHash>() || req.func.is::<SumOfSquares>()
         });
@@ -1567,10 +1564,7 @@ fn overlapping_field_zones_require_decoding_the_missing_maximum() -> VortexResul
         0,
         PrimitiveArray::from_iter([1_i64, 2, 3, 99]).into_array(),
     );
-    let column = Arc::new(Plan::Zoned {
-        data: leaf,
-        zones: Arc::new(OverlappingZones),
-    });
+    let column = Arc::new(Plan::zoned(leaf, Arc::new(OverlappingZones)));
     let fields = StaticStructTable::new(&["v"], vec![column]);
     let max = AggRequest::top_field(
         fields.dtype(),
@@ -1582,7 +1576,7 @@ fn overlapping_field_zones_require_decoding_the_missing_maximum() -> VortexResul
             row_count: 4,
             fields,
         }),
-        ScanRequest::new(None, scandal::plan::Emit::Aggregate(vec![max])),
+        ScanRequest::new(None, scandal::plan::Emit::scalar_aggregate(vec![max])),
         scheduler,
         ScanOrder::Unordered,
     )?;

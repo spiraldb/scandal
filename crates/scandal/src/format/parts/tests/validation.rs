@@ -1,14 +1,18 @@
 //! Standalone expansion and scan workers must preserve the same physical domain.
 
+use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
-use vortex_array::dtype::DType;
+use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 
+use super::super::{PlanPart, validate_addresses};
 use super::{Piece, int, lazy};
+use crate::RowDomain;
 use crate::compile::EvidenceEvaluator;
 use crate::format::{
     ExpandedFile, ExpansionRequest, OrderedScanRequirement, ScanRequirements, SubtreeDemand,
@@ -28,11 +32,8 @@ impl LazyNode for OpenedChunk {
     fn expansion_scope(&self) -> ExpansionScope {
         ExpansionScope::Inherited
     }
-    fn estimated_physical_rows(&self) -> u64 {
-        self.0.rows
-    }
-    fn has_exact_physical_rows(&self) -> bool {
-        true
+    fn row_domain(&self) -> crate::RowDomain {
+        crate::RowDomain::Exact(self.0.rows)
     }
     fn dtype(&self) -> &DType {
         self.0.dtype()
@@ -173,6 +174,90 @@ fn zone_verification_requires_exact_positions_before_and_after_open() -> VortexR
         Some(Err(_))
     ));
     Ok(())
+}
+
+#[derive(Debug)]
+struct ChangingExtent(Arc<AtomicUsize>);
+
+impl LazyNode for ChangingExtent {
+    fn row_domain(&self) -> RowDomain {
+        match self.0.fetch_add(1, Ordering::Relaxed) {
+            0 => RowDomain::Exact(3),
+            _ => RowDomain::Estimated(0),
+        }
+    }
+
+    fn dtype(&self) -> &DType {
+        const { &DType::Primitive(PType::I64, Nullability::NonNullable) }
+    }
+
+    fn expand<'a>(
+        &'a self,
+        _: &'a ExpansionRequest,
+        _: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
+        Box::pin(async { Ok(ConstantLeaf::new(Scalar::from(0_i64), 3).into_plan()) })
+    }
+}
+
+#[test]
+fn ordered_binding_and_partition_resolution_keep_one_observation() -> VortexResult<()> {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let root = lazy(ChangingExtent(calls.clone()));
+    let request = ScanRequest::new(None, Emit::project_all(&int()));
+    let scan = Scan::open(root.clone(), request.clone(), ScanOrder::Reverse)?;
+    assert_eq!(scan.initial_work_units_hint(), 1);
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert!(Scan::open(root, request, ScanOrder::Reverse).is_err());
+
+    calls.store(0, Ordering::Relaxed);
+    let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+    let scope = scheduler.scope();
+    let mut session = scope.session();
+    let mut io = IoCx::new(&scope, &mut session);
+    let expansion = ScanRequest::new(None, Emit::project_all(&int()))
+        .with_requirements(ScanRequirements {
+            row_address: true,
+            ..Default::default()
+        })
+        .for_expansion(EvidenceEvaluator::default_session());
+    let plan = lazy(ChangingExtent(calls.clone()));
+    let parts = plan
+        .expand_addressed_parts(&[1], &expansion, &mut io, 1)
+        .now_or_never()
+        .expect("resident expansion")?;
+    assert_eq!(parts[0].parent_row_range, 0..3);
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+    calls.store(0, Ordering::Relaxed);
+    let parent = super::concat(vec![lazy(ChangingExtent(calls.clone()))]);
+    let Plan::Concat(sequence) = parent.as_ref() else {
+        panic!()
+    };
+    calls.store(0, Ordering::Relaxed);
+    assert_eq!(sequence.locate_rows(&[1])?[0].parent_row_range, 0..3);
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert!(sequence.locate_rows(&[1]).is_err());
+    calls.store(0, Ordering::Relaxed);
+    let parts = parent
+        .expand_addressed_parts(&[1], &expansion, &mut io, 1)
+        .now_or_never()
+        .expect("resident partition")?;
+    assert_eq!(parts[0].parent_row_range, 0..3);
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    Ok(())
+}
+
+#[test]
+fn reversed_sparse_address_cannot_match_an_unknown_extent() {
+    let part = PlanPart {
+        parent_row_range: Range { start: 3, end: 1 },
+        plan: lazy(Piece {
+            rows: 0,
+            planned: 1,
+        }),
+    };
+    assert!(validate_addresses(&[part], 4, false).is_err());
 }
 
 #[derive(Debug)]

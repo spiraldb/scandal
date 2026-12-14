@@ -177,19 +177,19 @@ impl PendingSubtree {
         }
     }
 
-    pub(crate) fn rows(&self) -> Cow<'_, RowSet> {
+    pub(crate) fn rows(&self, physical_rows: u64) -> Cow<'_, RowSet> {
         match &self.selection {
             Some(selected) => Cow::Borrowed(&selected.live_rows),
-            None => Cow::Owned(RowSet::from_range(0..self.plan.estimated_physical_rows())),
+            None => Cow::Owned(RowSet::from_range(0..physical_rows)),
         }
     }
 
     /// A residual with earlier folds or partial proofs is addressable
     /// even if the row count did not change.
-    pub(crate) fn restrict(&mut self, rows: RowSet) {
+    pub(crate) fn restrict(&mut self, rows: RowSet, physical_rows: u64) {
         if let Some(selection) = &mut self.selection {
             selection.live_rows = rows;
-        } else if rows.len() != self.plan.estimated_physical_rows()
+        } else if rows.len() != physical_rows
             || !self
                 .subtree_context
                 .residual_aggregate_rows
@@ -209,13 +209,15 @@ impl PendingSubtree {
     pub(crate) fn into_morsel(self) -> VortexResult<(Morsel, SatisfactionBySlot)> {
         // Only terminal, addressable work can create a physical mask. Keep
         // the dictionary-specific diagnostic even when placement is pending.
-        if let Plan::Dict { codes, .. } = self.plan.as_ref() {
-            codes.require_exact_physical_rows("dictionary codes")?;
-        }
+        let operation = if matches!(self.plan.as_ref(), Plan::Dict { .. }) {
+            "dictionary codes"
+        } else {
+            "terminal morsel"
+        };
+        let count = self.plan.require_exact_physical_rows(operation)?;
         self.subtree_context
             .row_placement
             .require_physical_row_range()?;
-        let count = self.plan.require_exact_physical_rows("terminal morsel")?;
         debug_assert!(self.pending_expansion_permit.is_none());
         let SubtreeSelection {
             live_rows: rows,
@@ -763,8 +765,8 @@ mod tests {
             self.score.clone()
         }
 
-        fn estimated_physical_rows(&self) -> u64 {
-            16
+        fn row_domain(&self) -> crate::RowDomain {
+            crate::RowDomain::Estimated(16)
         }
 
         fn dtype(&self) -> &DType {

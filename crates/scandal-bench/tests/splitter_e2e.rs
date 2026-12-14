@@ -835,12 +835,8 @@ impl LazyNode for CountingManifestNode {
         ExpansionScope::Container
     }
 
-    fn has_exact_physical_rows(&self) -> bool {
-        true
-    }
-
-    fn estimated_physical_rows(&self) -> u64 {
-        self.row_count
+    fn row_domain(&self) -> scandal::RowDomain {
+        scandal::RowDomain::Exact(self.row_count)
     }
 
     fn dtype(&self) -> &DType {
@@ -976,15 +972,15 @@ fn splitter_partial_zone_pruning_rowgroup_granularity_and_io_error_propagation()
         &mut store,
         &[("zoned.vortex", true, vx_bytes)],
     )?;
-    let zoned_plan = Arc::new(Plan::Zoned {
-        data: vx_plan_raw,
-        zones: Arc::new(MultiZoneSource {
+    let zoned_plan = Arc::new(Plan::zoned(
+        vx_plan_raw,
+        Arc::new(MultiZoneSource {
             zone_len: 500,
             row_count: 1_500,
             mins: vec![0, 500, 1_000],
             maxs: vec![499, 999, 1_499],
         }),
-    });
+    ));
 
     let dt = table_dtype();
     let pred = or(
@@ -1107,12 +1103,8 @@ struct TwoRttLazyNode {
 }
 
 impl LazyNode for TwoRttLazyNode {
-    fn has_exact_physical_rows(&self) -> bool {
-        true
-    }
-
-    fn estimated_physical_rows(&self) -> u64 {
-        self.resolved_plan.estimated_physical_rows()
+    fn row_domain(&self) -> scandal::RowDomain {
+        self.resolved_plan.row_domain()
     }
 
     fn dtype(&self) -> &DType {
@@ -1269,14 +1261,14 @@ fn splitter_multi_rtt_concurrent_lazy_nodes_and_r6_float_zero_nan_soundness() ->
     // R6 float signed-zero + unknown-NaN soundness checks on `EvidenceEvaluator`:
     let dt = table_dtype();
     let float_mode = ScalarCompareMode::new(FloatOrder::Ieee754);
-    let float_zoned = Arc::new(Plan::Zoned {
-        data: plan_a,
-        zones: Arc::new(FloatZeroZoneSource {
+    let float_zoned = Arc::new(Plan::zoned(
+        plan_a,
+        Arc::new(FloatZeroZoneSource {
             row_count: 1_000,
             min: 0.0_f64, // +0.0!
             max: 0.0_f64, // +0.0!
         }),
-    });
+    ));
 
     // (a) `score == -0.0` under IEEE-754 float compare mode MUST NOT prune a `[+0.0, +0.0]` zone!
     let pred_neg_zero =

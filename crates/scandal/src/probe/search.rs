@@ -36,18 +36,19 @@ impl Search<'_> {
                 }
                 Ok(matches)
             }
-            Plan::WithFileMetadata { data, .. }
-            | Plan::Zoned { data, .. }
-            | Plan::Indexed { data, .. } => self.probe_plan(data, keys, order),
+            Plan::Zoned { data, .. } | Plan::Indexed { data, .. } => {
+                self.probe_plan(data, keys, order)
+            }
             Plan::Concat(seq) => {
                 let mut runs = Vec::new();
-                let rows = RowSet::from_range(0..seq.estimated_physical_rows());
+                let Some(count) = seq.row_domain().exact_rows() else {
+                    return Ok(None);
+                };
+                let rows = RowSet::from_range(0..count);
                 for part in seq.selected(&rows) {
                     let part = part?;
-                    let child = part.partition_plan(None)?;
-                    if child.row_domain().exact_rows() != Some(part.parent_row_span.row_count())
-                        || child.dtype() != seq.dtype()
-                    {
+                    let (child, count) = part.resolve(None)?;
+                    if count != part.parent_row_span.row_count() || child.dtype() != seq.dtype() {
                         return Ok(None);
                     }
                     let Some(hits) = self.probe_plan(&child, keys, order)? else {
@@ -59,5 +60,39 @@ impl Search<'_> {
             }
             _ => Ok(None),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::format::SubtreeDemand;
+    use crate::plan::PartitionSource;
+    use vortex_array::dtype::DType;
+
+    #[derive(Debug)]
+    struct Unindexed;
+
+    impl PartitionSource for Unindexed {
+        fn partition_count(&self) -> usize {
+            1
+        }
+        fn dtype(&self) -> &DType {
+            &DType::Null
+        }
+        fn partition_plan(&self, _: usize, _: Option<&SubtreeDemand>) -> VortexResult<Arc<Plan>> {
+            panic!("an unknown extent cannot justify compressed search")
+        }
+    }
+
+    #[test]
+    fn estimated_zero_declines_instead_of_returning_no_hits() -> VortexResult<()> {
+        let search = Search {
+            plan: Plan::from_partition_source(Arc::new(Unindexed)),
+            buffers: &ReadBuffers::empty(),
+        };
+        let keys = KeySlice { data: &[1], len: 1 };
+        assert!(search.probe(&keys, &SortOrder::ascending_sql())?.is_none());
+        Ok(())
     }
 }

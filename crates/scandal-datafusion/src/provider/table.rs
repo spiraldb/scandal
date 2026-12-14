@@ -154,8 +154,7 @@ pub(crate) trait LiveRows {
 
 impl LiveRows for dyn LazyNode {
     fn exact_physical_rows(&self) -> Option<u64> {
-        self.has_exact_physical_rows()
-            .then(|| self.estimated_physical_rows())
+        self.row_domain().exact_rows()
     }
 
     fn live_row_count(&self) -> Option<u64> {

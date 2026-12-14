@@ -12,7 +12,7 @@ use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_bail};
 
 use crate::plan::{
-    AggRequest, FieldId, FieldMaskOps, IoCx, NodeTask, Plan, PreloadedDeletes, RowSet, ZoneBounds,
+    AggRequest, FieldId, FieldMaskOps, IoCx, NodeTask, PreloadedDeletes, RowSet, ZoneBounds,
     ZoneSelection, ZoneSource,
 };
 
@@ -97,11 +97,7 @@ impl RandomProbe {
                                     FxHashMap::default();
                                 let mut common_bounds: Option<ZoneBounds> = None;
                                 for (idx, child_plan) in fetched {
-                                    if let Plan::Zoned {
-                                        data,
-                                        zones: evidence,
-                                    } = child_plan.without_indexes()
-                                    {
+                                    if let Some((data, evidence)) = child_plan.zone_partition() {
                                         let b = evidence.zone_bounds();
                                         if b.covers_plan(&self.files[fi].chunks[ci].plan)
                                             && b.covers_plan(data)

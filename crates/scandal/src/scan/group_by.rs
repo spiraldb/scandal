@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Streaming partial `GROUP BY` and `DISTINCT` execution (`Emit::GroupBy`).
+//! Streaming partial `GROUP BY` and `DISTINCT` execution (`Emit::grouped_aggregate`).
 //!
 //! Emits `[k0, ..., a0, ...]` with one mergeable Vortex state per measure.
 //! A host must merge those states before finalizing. The execution paths are:
@@ -52,7 +52,7 @@ fn output_dtype(req: &AggRequest) -> VortexResult<DType> {
     })
 }
 
-/// Output `Struct` `FieldNames` (`k0..kK`, `a0..aM`) for an [`crate::plan::Emit::GroupBy`] batch.
+/// Output `Struct` `FieldNames` (`k0..kK`, `a0..aM`) for a [`crate::plan::Emit::grouped_aggregate`] batch.
 #[must_use]
 pub fn group_by_field_names(num_keys: usize, num_aggs: usize) -> FieldNames {
     let mut names: Vec<FieldName> = Vec::with_capacity(num_keys + num_aggs);
@@ -149,7 +149,7 @@ pub fn eval_group_by_chunk(
 ) -> VortexResult<ArrayRef> {
     let n = batch.len();
     if keys.is_empty() {
-        vortex_bail!("Emit::GroupBy requires at least one group key");
+        vortex_bail!("grouped aggregation requires at least one key");
     }
     if n == 0 {
         return build_empty_group_batch(keys, aggs);

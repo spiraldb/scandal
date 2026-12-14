@@ -786,7 +786,7 @@ fn drive_scan_sans_io(
         }
     }
 
-    let aggs = if matches!(scan.emit(), scandal::plan::Emit::Aggregate(_)) {
+    let aggs = if scan.emit().is_scalar_aggregate() {
         worker.finish_aggregates()?
     } else {
         Vec::new()
@@ -1206,10 +1206,10 @@ fn duckdb_total_order_max_zero_io_when_nan_free_and_automatic_fallback_when_nan_
         ],
     });
 
-    let zoned_clean_plan = Arc::new(Plan::Zoned {
-        zones: all_clean_zones,
-        data: Plan::from_partitions(float_dt.clone(), vec![z0_leaf, z1_leaf, z2_leaf]),
-    });
+    let zoned_clean_plan = Arc::new(Plan::zoned(
+        Plan::from_partitions(float_dt.clone(), vec![z0_leaf, z1_leaf, z2_leaf]),
+        all_clean_zones,
+    ));
 
     let program_agg = Arc::new(
         ScanProgram::compile_aggregates(None, vec![req_max.clone()])
@@ -1296,10 +1296,10 @@ fn duckdb_total_order_max_zero_io_when_nan_free_and_automatic_fallback_when_nan_
         ],
     });
 
-    let zoned_mixed_plan = Arc::new(Plan::Zoned {
-        zones: mixed_zones,
-        data: Plan::from_partitions(float_dt, vec![h0_leaf, h1_leaf, h2_leaf]),
-    });
+    let zoned_mixed_plan = Arc::new(Plan::zoned(
+        Plan::from_partitions(float_dt, vec![h0_leaf, h1_leaf, h2_leaf]),
+        mixed_zones,
+    ));
 
     let scan_mixed = Scan::open_with_scheduler(
         zoned_mixed_plan,

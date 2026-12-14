@@ -47,7 +47,6 @@ impl Plan {
                     }
                     Self::try_from_partitions(children.dtype().clone(), preloaded)?
                 }
-                Self::WithFileMetadata { data, .. } => data.preload_deletes(io).await?,
                 Self::Indexed { data, index } => Arc::new(Self::Indexed {
                     data: data.preload_deletes(io).await?,
                     index: Arc::clone(index),
@@ -55,10 +54,13 @@ impl Plan {
                 Self::Zoned {
                     data,
                     zones: evidence,
-                } => Arc::new(Self::Zoned {
-                    data: data.preload_deletes(io).await?,
-                    zones: Arc::clone(evidence),
-                }),
+                } => {
+                    let child = data.preload_deletes(io).await?;
+                    match evidence.partition(data) {
+                        Some(source) => Arc::new(Self::zoned(child, source.clone())),
+                        None => child,
+                    }
+                }
                 Self::Selected { data, restriction } => Arc::new(Self::Selected {
                     data: data.preload_deletes(io).await?,
                     restriction: restriction.clone(),
@@ -120,6 +122,14 @@ mod tests {
             fetches: AtomicUsize::new(0),
         });
         let chunk = ConstantLeaf::new(Scalar::from(0_i64), 3).into_plan();
+        #[cfg(feature = "merge")]
+        assert!(
+            !Plan::Deleted {
+                data: chunk.clone(),
+                deletes: source.clone()
+            }
+            .proves_visible_range(0..1)
+        );
         let program = Arc::new(ScanProgram::project_all(chunk.dtype(), None));
         let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
         let scope = scheduler.scope();
@@ -199,7 +209,10 @@ mod tests {
             .unwrap_or_else(|| unreachable!("the deletes read without waiting"))?;
 
         let mut deleted = Vec::new();
-        for piece in plan.pieces() {
+        let Plan::Concat(crate::plan::PartitionSequence::Stored(pieces)) = plan.as_ref() else {
+            panic!("preloading changed partition structure")
+        };
+        for piece in pieces.iter() {
             let Plan::Deleted { deletes, .. } = piece.as_ref() else {
                 unreachable!("each piece keeps its deletes")
             };

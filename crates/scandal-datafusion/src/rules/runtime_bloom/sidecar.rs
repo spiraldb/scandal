@@ -165,7 +165,11 @@ impl VortexZoneBloomIndex {
             start += total_rows;
         }
 
-        if !root.has_exact_physical_rows() || start > root.estimated_physical_rows() {
+        if root
+            .row_domain()
+            .exact_rows()
+            .is_none_or(|rows| start > rows)
+        {
             return Err(DataFusionError::Plan(
                 "Bloom input needs a verified physical range in the supplied root".into(),
             ));

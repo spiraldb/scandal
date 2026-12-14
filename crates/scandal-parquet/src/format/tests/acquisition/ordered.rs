@@ -79,14 +79,22 @@ fn ordered_verification_keeps_filter_page_evidence() -> VortexResult<()> {
                 &mut io,
             ),
         )?;
-        assert_eq!(plan.plan.estimated_physical_rows(), 48);
+        assert_eq!(plan.plan.row_domain().estimated_rows(), 48);
         let Plan::Zoned {
-            zones: evidence, ..
+            data,
+            zones: evidence,
         } = plan.plan.without_indexes()
         else {
             return Err(vortex_err!("expected a single zoned row group"));
         };
-        assert_eq!(evidence.zone_bounds().len(), 3);
+        assert_eq!(
+            evidence
+                .partition(data)
+                .ok_or_else(|| vortex_err!("missing executable partition"))?
+                .zone_bounds()
+                .len(),
+            3
+        );
 
         let scan = Scan::open_with_scheduler(
             plan.plan,

@@ -143,7 +143,7 @@ fn sparse_groups_keep_file_deletes_across_page_windows() -> VortexResult<()> {
     let Plan::Selected { data, restriction } = group.as_ref() else {
         vortex_bail!("expected page candidates")
     };
-    assert_eq!(group.estimated_physical_rows(), 512);
+    assert_eq!(group.row_domain().estimated_rows(), 512);
     assert_eq!(
         restriction,
         &scandal::RowRestriction::Include(RowSet::from_range(256..512))

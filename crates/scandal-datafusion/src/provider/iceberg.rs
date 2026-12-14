@@ -119,7 +119,8 @@ impl ScandalTableProvider {
                 })
                 .collect::<DFResult<Vec<_>>>()?
         };
-        let node: Arc<dyn LazyNode> = Arc::new(IcebergTable::new(dtype, files));
+        let node: Arc<dyn LazyNode> =
+            Arc::new(IcebergTable::try_new(dtype, files).map_err(vortex_to_df_err)?);
 
         let live = node.live_row_count();
         let file_int_bounds = if config.cache_metadata {
@@ -137,7 +138,7 @@ impl ScandalTableProvider {
             total_bytes: storage.total_bytes(),
             storage,
             schema,
-            total_rows: live.unwrap_or_else(|| node.estimated_physical_rows()),
+            total_rows: live.unwrap_or_else(|| node.row_domain().estimated_rows()),
             rows_exact: live.is_some(),
             lazy_files: false,
             file_int_bounds,

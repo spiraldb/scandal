@@ -415,12 +415,8 @@ struct EphemeralDictLazyNode {
 }
 
 impl LazyNode for EphemeralDictLazyNode {
-    fn has_exact_physical_rows(&self) -> bool {
-        true
-    }
-
-    fn estimated_physical_rows(&self) -> u64 {
-        2
+    fn row_domain(&self) -> crate::RowDomain {
+        crate::RowDomain::Exact(2)
     }
 
     fn dtype(&self) -> &DType {
@@ -541,8 +537,8 @@ struct IoBlockingLazy {
 }
 
 impl LazyNode for IoBlockingLazy {
-    fn estimated_physical_rows(&self) -> u64 {
-        0
+    fn row_domain(&self) -> crate::RowDomain {
+        crate::RowDomain::Estimated(0)
     }
 
     fn dtype(&self) -> &DType {
@@ -1006,8 +1002,8 @@ fn decoupled_poll_overlaps_next_lazy_file_footer_before_current_file_cpu_decode(
     }
 
     impl LazyNode for LazyFile {
-        fn estimated_physical_rows(&self) -> u64 {
-            0
+        fn row_domain(&self) -> crate::RowDomain {
+            crate::RowDomain::Estimated(0)
         }
 
         fn dtype(&self) -> &DType {
@@ -2199,12 +2195,8 @@ struct QueryRecordingLazyFile {
 }
 
 impl LazyNode for QueryRecordingLazyFile {
-    fn has_exact_physical_rows(&self) -> bool {
-        self.inner.has_exact_physical_rows()
-    }
-
-    fn estimated_physical_rows(&self) -> u64 {
-        self.inner.estimated_physical_rows()
+    fn row_domain(&self) -> crate::RowDomain {
+        self.inner.row_domain()
     }
 
     fn dtype(&self) -> &DType {
@@ -2290,10 +2282,7 @@ fn dynamic_expression_arbitrary_shape_refreshes_zone_proofs_and_subtree_request(
                 cols: vec![col_plan],
             }),
         });
-        let zoned = Arc::new(Plan::Zoned {
-            data: st_plan,
-            zones: Arc::new(FixedI64ZoneSource { zones }),
-        });
+        let zoned = Arc::new(Plan::zoned(st_plan, Arc::new(FixedI64ZoneSource { zones })));
         Arc::new(Plan::Lazy(Arc::new(QueryRecordingLazyFile {
             dtype: st_dt.clone(),
             inner: zoned,
@@ -3067,15 +3056,15 @@ fn unnest_plan_list_prunes_element_zones_late_materializes_subfields_and_emits_r
             is_exact: true,
         }),
     ];
-    let disc_zoned = Arc::new(Plan::Zoned {
-        data: disc_leaf,
-        zones: Arc::new(FixedElemZoneSource {
+    let disc_zoned = Arc::new(Plan::zoned(
+        disc_leaf,
+        Arc::new(FixedElemZoneSource {
             rows_per_zone: 2,
             total_rows: 8,
             col_dtype: DType::Primitive(PType::I32, Nullability::NonNullable),
             zones,
         }),
-    });
+    ));
     let (price_leaf, _, price_decodes, price_rows) = TrackingLeaf::new(
         PrimitiveArray::from_iter([10_i64, 20, 25, 30, 40, 50, 60, 70]).into_array(),
     );
@@ -4581,15 +4570,15 @@ fn nested_struct_zone_pruning_and_nullable_ancestor_soundness() -> VortexResult<
         let (b_leaf, b_reads, b_decodes, b_rows) = TrackingLeaf::new(
             PrimitiveArray::from_iter([10_i64, 20, 50, 150, 200, 300, 5, 15]).into_array(),
         );
-        let b_zoned = Arc::new(Plan::Zoned {
-            data: b_leaf,
-            zones: Arc::new(FixedElemZoneSource {
+        let b_zoned = Arc::new(Plan::zoned(
+            b_leaf,
+            Arc::new(FixedElemZoneSource {
                 rows_per_zone: 2,
                 total_rows: 8,
                 col_dtype: i64_dt.clone(),
                 zones: zones.clone(),
             }),
-        });
+        ));
         let val_plan =
             a_validity.map(|bits| TrackingLeaf::new(BoolArray::from_iter(bits).into_array()).0);
         let a_plan = Arc::new(Plan::Struct {
@@ -4865,24 +4854,24 @@ fn nested_struct_group_by_constant_zone_aggregation_and_distinct_dict_values() -
             TrackingLeaf::new(PrimitiveArray::from_iter([10_i64, 10, 20, 20]).into_array());
         let (v_leaf, _, v_decodes, _) =
             TrackingLeaf::new(PrimitiveArray::from_iter([5_i64, 5, 7, 7]).into_array());
-        let b_idx = Arc::new(Plan::Zoned {
-            data: b_leaf,
-            zones: Arc::new(FixedElemZoneSource {
+        let b_idx = Arc::new(Plan::zoned(
+            b_leaf,
+            Arc::new(FixedElemZoneSource {
                 rows_per_zone: 2,
                 total_rows: 4,
                 col_dtype: i64_dt.clone(),
                 zones: key_zones.clone(),
             }),
-        });
-        let v_idx = Arc::new(Plan::Zoned {
-            data: v_leaf,
-            zones: Arc::new(FixedElemZoneSource {
+        ));
+        let v_idx = Arc::new(Plan::zoned(
+            v_leaf,
+            Arc::new(FixedElemZoneSource {
                 rows_per_zone: 2,
                 total_rows: 4,
                 col_dtype: i64_dt.clone(),
                 zones: val_zones.clone(),
             }),
-        });
+        ));
         let val_plan =
             a_validity.map(|bits| TrackingLeaf::new(BoolArray::from_iter(bits).into_array()).0);
         let a_plan = Arc::new(Plan::Struct {
@@ -4912,14 +4901,15 @@ fn nested_struct_group_by_constant_zone_aggregation_and_distinct_dict_values() -
     );
     let program_gb = Arc::new(ScanProgram::compile_emit(
         None,
-        Emit::GroupBy {
+        Emit::Aggregate {
             keys: vec![key_expr],
-            aggs: vec![AggRequest::row_count(), sum_req],
+            measures: vec![AggRequest::row_count(), sum_req],
         },
     ));
     let (gb_batches, _) = collect_all_batches(&Scan::open(
         gb_plan,
-        ScanRequest::from(program_gb),
+        // The fixture has four small signed values. Every subtotal fits in i64.
+        ScanRequest::from(program_gb).with_reorderable_aggregates(|req| req.func.is::<Sum>()),
         ScanOrder::RowOrdered,
     )?)?;
     assert_eq!(
@@ -4965,9 +4955,9 @@ fn nested_struct_group_by_constant_zone_aggregation_and_distinct_dict_values() -
     let key_null_expr = get_item("b", col("a")).bind(&gb_null_dt)?;
     let program_gb_null = Arc::new(ScanProgram::compile_emit(
         None,
-        Emit::GroupBy {
+        Emit::Aggregate {
             keys: vec![key_null_expr],
-            aggs: vec![AggRequest::row_count()],
+            measures: vec![AggRequest::row_count()],
         },
     ));
     let (gb_null_batches, _) = collect_all_batches(&Scan::open(
@@ -5041,9 +5031,9 @@ fn nested_struct_group_by_constant_zone_aggregation_and_distinct_dict_values() -
     let (dist_dt, dist_plan, c_reads, c_decodes, v_decodes) = build_distinct_dict(None);
     let program_dist = Arc::new(ScanProgram::compile_emit(
         None,
-        Emit::GroupBy {
+        Emit::Aggregate {
             keys: vec![get_item("b", col("a")).bind(&dist_dt)?],
-            aggs: Vec::new(),
+            measures: Vec::new(),
         },
     ));
     let (dist_batches, _) = collect_all_batches(&Scan::open(
@@ -5060,9 +5050,9 @@ fn nested_struct_group_by_constant_zone_aggregation_and_distinct_dict_values() -
         build_distinct_dict(Some(vec![true, false, true, true]));
     let program_dist_null = Arc::new(ScanProgram::compile_emit(
         None,
-        Emit::GroupBy {
+        Emit::Aggregate {
             keys: vec![get_item("b", col("a")).bind(&dist_null_dt)?],
-            aggs: Vec::new(),
+            measures: Vec::new(),
         },
     ));
     let (dist_null_batches, _) = collect_all_batches(&Scan::open(
@@ -5175,12 +5165,12 @@ fn reverse_row_idx_preserves_physical_positions_across_uneven_files() -> VortexR
     };
     let file = |children: Vec<Arc<Plan>>| Plan::from_partitions(dtype.clone(), children);
     // Zone-local delivery spans must not shift the plan-relative survivors.
-    let zoned = Arc::new(Plan::Zoned {
-        data: chunk(vec![1, 0, 0, 0, 0, 1, 0, 0]),
-        zones: Arc::new(FixedI64ZoneSource {
+    let zoned = Arc::new(Plan::zoned(
+        chunk(vec![1, 0, 0, 0, 0, 1, 0, 0]),
+        Arc::new(FixedI64ZoneSource {
             zones: vec![None, None],
         }),
-    });
+    ));
     let files = file(vec![
         zoned,
         file(vec![chunk(vec![1, 0, 1]), chunk(vec![1])]),
@@ -5233,9 +5223,9 @@ fn row_limit_applies_to_ordered_projections_but_not_reductions() -> VortexResult
 
     let grouped = ScanProgram::compile_emit(
         None,
-        Emit::GroupBy {
+        Emit::Aggregate {
             keys: vec![col("k").bind(&dt)?],
-            aggs: Vec::new(),
+            measures: Vec::new(),
         },
     );
     let projected = grouped.with_emit(Emit::Project(col("k").bind(&dt)?));
@@ -5895,10 +5885,7 @@ fn wave1_outer_zoned_plan_prunes_remaining_chunks_on_mid_scan_dynamic_advance() 
         }));
     }
     let concat = Plan::from_partitions(dt.clone(), children);
-    let outer_zoned = Arc::new(Plan::Zoned {
-        data: concat,
-        zones: Arc::new(FixedI64ZoneSource { zones }),
-    });
+    let outer_zoned = Arc::new(Plan::zoned(concat, Arc::new(FixedI64ZoneSource { zones })));
 
     // Dynamic filter starts unrestricted (`mode = 0 -> lit(true)` at `dyn_gen == 0`), so outer
     // The worker expands `Plan::Zoned -> Plan::Concat` with 0 zones pruned initially!

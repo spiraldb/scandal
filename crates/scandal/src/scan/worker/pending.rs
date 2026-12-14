@@ -53,32 +53,35 @@ impl ScanWorker {
                         unreachable!()
                     };
                     let result = result.and_then(|plan| {
+                        let domain = plan.row_domain();
                         if !matches!(step, ExpansionStep::Expand { .. }) {
                             subtree
                                 .subtree_context
                                 .row_placement
-                                .check_discovery(&subtree.plan, &plan)?;
+                                .check_discovery(&subtree.plan, domain)?;
                         }
                         self.resolve_row_placement(
                             &mut subtree.subtree_context,
                             subtree.selection.is_some(),
                             &plan,
+                            domain,
                         )?;
                         // A metadata load continues the same expansion. Its permit
                         // remains provisional until children are actually published.
                         if let ExpansionStep::Expand { scope, .. } = &step {
                             subtree.expanded(*scope);
                         }
-                        Ok(plan)
+                        Ok((plan, domain))
                     });
-                    subtree.plan = match result {
+                    let (plan, domain) = match result {
                         Err(_) if matches!(step, ExpansionStep::SpeculativeMetadata) => {
                             self.registration.frontier.retry_metadata_load(subtree);
                             return Ok(true);
                         }
                         result => result?,
                     };
-                    if subtree.plan.is_proven_empty() {
+                    subtree.plan = plan;
+                    if domain.exact_rows() == Some(0) {
                         if let ExpansionStep::Expand {
                             cache: Some(meta), ..
                         } = step

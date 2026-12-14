@@ -145,13 +145,13 @@ fn changed_retained_proof_skips_materialization_but_validates_seams() -> VortexR
         // zone source can eliminate child 3. Both are revisited for child 2.
         let outer = CountedZones::new(&source.filter, 3);
         let inner = CountedZones::new(&source.filter, 1);
-        let plan = Arc::new(Plan::Zoned {
-            data: Arc::new(Plan::Zoned {
-                data: Plan::from_partition_source(source.clone()),
-                zones: inner.clone(),
-            }),
-            zones: outer.clone(),
-        });
+        let plan = Arc::new(Plan::zoned(
+            Arc::new(Plan::zoned(
+                Plan::from_partition_source(source.clone()),
+                inner.clone(),
+            )),
+            outer.clone(),
+        ));
         let predicate = DynamicExpression.try_new_bound_expr(
             DynamicExpressionOptions::new(source.filter.clone()),
             [col("k").bind(&dtype)?],
@@ -222,10 +222,10 @@ fn reverse_update_rechecks_physical_spans_before_opening_uneven_children() -> Vo
     // The tail shares an unknown zone with child 2. Tightening there must
     // skip physical rows 4..8, even though delivery runs backwards.
     let zones = CountedZones::new(&source.filter, 3);
-    let plan = Arc::new(Plan::Zoned {
-        data: Plan::from_partition_source(source.clone()),
-        zones: zones.clone(),
-    });
+    let plan = Arc::new(Plan::zoned(
+        Plan::from_partition_source(source.clone()),
+        zones.clone(),
+    ));
     let predicate = DynamicExpression.try_new_bound_expr(
         DynamicExpressionOptions::new(source.filter.clone()),
         [col("k").bind(&dtype)?],

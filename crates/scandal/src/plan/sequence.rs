@@ -38,9 +38,9 @@ impl PartitionSequence {
     }
 
     #[must_use]
-    pub fn domain(&self) -> RowDomain {
+    pub fn row_domain(&self) -> RowDomain {
         match self {
-            Self::Stored(children) => children.domain(),
+            Self::Stored(children) => children.row_domain(),
             Self::OnDemand(source) => source
                 .row_index()
                 .filter(|p| p.partition_count() == source.partition_count())
@@ -48,12 +48,6 @@ impl PartitionSequence {
                     RowDomain::Exact(index.row_count())
                 }),
         }
-    }
-
-    /// Estimate for costing. Use [Self::partition_span] for addresses.
-    #[must_use]
-    pub fn estimated_physical_rows(&self) -> u64 {
-        self.domain().estimated_rows()
     }
 
     #[must_use]
@@ -96,7 +90,7 @@ impl PartitionSequence {
         }
         let (total, range, positions) = match self {
             Self::Stored(children) => {
-                let Some(total) = children.domain().exact_rows() else {
+                let Some(total) = children.row_domain().exact_rows() else {
                     return Ok(None);
                 };
                 (total, children.estimated_parent_row_range(index), None)
@@ -153,27 +147,26 @@ impl PartitionSequence {
         index: usize,
         demand: Option<&SubtreeDemand>,
     ) -> VortexResult<Arc<Plan>> {
-        if self.domain().exact_rows().is_none() {
-            vortex_bail!("positional materialization requires exact partition boundaries");
-        }
-        let child = self.discover(index, demand)?;
-        if !child.has_exact_physical_rows() {
+        let span = self.partition_span(index)?;
+        Ok(self.resolve_partition(index, span, demand)?.0)
+    }
+
+    fn resolve_partition(
+        &self,
+        index: usize,
+        span: RowSpan,
+        demand: Option<&SubtreeDemand>,
+    ) -> VortexResult<(Arc<Plan>, u64)> {
+        let (child, domain) = self.discover_at(index, Some(span), demand)?;
+        let Some(rows) = domain.exact_rows() else {
             vortex_bail!("partition {index} still has an unknown physical extent");
-        }
-        Ok(child)
+        };
+        Ok((child, rows))
     }
 
     /// Discovery can continue through a directory of unopened files.
     /// Pruning can remove a whole partition, but a nonempty child must retain
     /// its declared coordinates. Partial selection belongs in a row mask.
-    pub(crate) fn discover(
-        &self,
-        index: usize,
-        demand: Option<&SubtreeDemand>,
-    ) -> VortexResult<Arc<Plan>> {
-        Ok(self.discover_with_span(index, demand)?.0)
-    }
-
     /// Keep an index's original placement even when discovery returns an
     /// empty child. A stored child already carries its own physical extent.
     pub(crate) fn discover_with_span(
@@ -182,7 +175,7 @@ impl PartitionSequence {
         demand: Option<&SubtreeDemand>,
     ) -> VortexResult<(Arc<Plan>, Option<RowSpan>)> {
         let span = self.known_span(index)?;
-        Ok((self.discover_at(index, span, demand)?, span))
+        Ok((self.discover_at(index, span, demand)?.0, span))
     }
 
     /// The caller validated the seams before applying physical proofs.
@@ -191,12 +184,12 @@ impl PartitionSequence {
         index: usize,
         span: Option<RowSpan>,
         demand: Option<&SubtreeDemand>,
-    ) -> VortexResult<Arc<Plan>> {
-        match self {
+    ) -> VortexResult<(Arc<Plan>, RowDomain)> {
+        let child = match self {
             Self::Stored(children) => children
                 .get(index)
                 .cloned()
-                .ok_or_else(|| vortex_err!("partition {index} is outside the sequence")),
+                .ok_or_else(|| vortex_err!("partition {index} is outside the sequence"))?,
             Self::OnDemand(source) => {
                 let child = source.partition_plan(index, demand)?;
                 if child.dtype() != source.dtype() {
@@ -206,20 +199,21 @@ impl PartitionSequence {
                         source.dtype()
                     );
                 }
-                if let Some(span) = span
-                    && let RowDomain::Exact(count) = child.row_domain()
-                    && count != 0
-                    && count != span.row_count()
-                {
-                    vortex_bail!(
-                        "partition {index} declares {} rows but resolved to {:?}",
-                        span.row_count(),
-                        child.row_domain()
-                    );
-                }
-                Ok(child)
+                child
             }
+        };
+        let domain = child.row_domain();
+        if let Some(span) = span
+            && let RowDomain::Exact(count) = domain
+            && count != 0
+            && count != span.row_count()
+        {
+            vortex_bail!(
+                "partition {index} declares {} rows but resolved to {domain:?}",
+                span.row_count()
+            );
         }
+        Ok((child, domain))
     }
 
     /// A format can accelerate lookup, but a single false hit would
@@ -313,6 +307,11 @@ impl SelectedPartition<'_> {
     }
 
     pub fn partition_plan(&self, demand: Option<&SubtreeDemand>) -> VortexResult<Arc<Plan>> {
-        self.parent.partition_plan(self.index, demand)
+        Ok(self.resolve(demand)?.0)
+    }
+
+    pub(crate) fn resolve(&self, demand: Option<&SubtreeDemand>) -> VortexResult<(Arc<Plan>, u64)> {
+        self.parent
+            .resolve_partition(self.index, self.parent_row_span, demand)
     }
 }

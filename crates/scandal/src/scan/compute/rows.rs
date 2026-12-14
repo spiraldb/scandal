@@ -33,9 +33,7 @@ pub(crate) fn peel_dict_plan(plan: &Plan) -> Option<(&Arc<Plan>, &Arc<Plan>, Sha
             share_id,
             ..
         } => Some((codes, values, *share_id)),
-        Plan::WithFileMetadata { data, .. }
-        | Plan::Zoned { data, .. }
-        | Plan::Indexed { data, .. } => peel_dict_plan(data),
+        Plan::Zoned { data, .. } | Plan::Indexed { data, .. } => peel_dict_plan(data),
         _ => None,
     }
 }
@@ -231,10 +229,7 @@ fn resolve_struct_path(
         // Peel only intermediate indexes. The final field's evidence belongs to the caller.
         let mut parent = current.as_deref().unwrap_or(root);
         if current.is_some() {
-            while let Plan::Zoned { data, .. }
-            | Plan::Indexed { data, .. }
-            | Plan::WithFileMetadata { data, .. } = parent
-            {
+            while let Plan::Zoned { data, .. } | Plan::Indexed { data, .. } = parent {
                 parent = data;
             }
         }
@@ -261,7 +256,10 @@ fn resolve_struct_path(
             return Ok(None);
         };
         if matches.next().is_some()
-            || (child.has_exact_physical_rows() && child.estimated_physical_rows() != *row_count)
+            || child
+                .row_domain()
+                .exact_rows()
+                .is_some_and(|rows| rows != *row_count)
             || (!dtype.is_nullable() && child.dtype().is_nullable())
             || !dtype.eq_ignore_nullability(child.dtype())
         {
@@ -269,8 +267,10 @@ fn resolve_struct_path(
         }
         any_ancestor_nullable |= fields.dtype().is_nullable();
         if let Some(validity) = fields.validity()? {
-            if validity.has_exact_physical_rows()
-                && validity.estimated_physical_rows() != *row_count
+            if validity
+                .row_domain()
+                .exact_rows()
+                .is_some_and(|rows| rows != *row_count)
             {
                 return Ok(None);
             }

@@ -44,7 +44,7 @@ impl PartialWindow {
     ) -> VortexResult<Arc<Self>> {
         let program = request.program();
         vortex_ensure!(
-            program.is_aggregate() && !program.aggregates().is_empty(),
+            program.is_scalar_aggregate() && !program.aggregates().is_empty(),
             "Partial delivery requires a scalar aggregate"
         );
         vortex_ensure!(

@@ -233,8 +233,8 @@ impl ScanWorker {
                 )
                 .into_demand()
         });
-        let plan = child.partition_plan(demand.as_deref())?;
-        self.resolve_row_placement(&mut subtree_context, selection.is_some(), &plan)?;
+        let (plan, domain) = child.partition_plan(demand.as_deref())?;
+        self.resolve_row_placement(&mut subtree_context, selection.is_some(), &plan, domain)?;
         let pending_expansion_permit = expansion_permit.filter(|_| plan.needs_expansion_permit());
         debug_assert!(
             pending_expansion_permit.is_none()

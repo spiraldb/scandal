@@ -64,10 +64,7 @@ fn deleting_first_row_does_not_fragment_unranked_terminal_decode() -> VortexResu
     let values = [0, 1, 2, 3, 4, 5, 6, 7];
     for (skip, equal) in [(0, false), (1, false), (0, true), (1, true)] {
         let (data, decodes) = tracked(&values);
-        let zoned = Arc::new(Plan::Zoned {
-            data,
-            zones: Arc::new(Unranked { equal }),
-        });
+        let zoned = Arc::new(Plan::zoned(data, Arc::new(Unranked { equal })));
         let input = if skip == 1 {
             Arc::new(Plan::Deleted {
                 data: zoned,
@@ -170,12 +167,7 @@ fn ragged_hints_rank_selected_children_without_splitting_them() -> VortexResult<
             requested: Mutex::default(),
         });
         let data = Arc::new(Plan::Concat(PartitionSequence::OnDemand(source.clone())));
-        let zone = |data| {
-            Arc::new(Plan::Zoned {
-                data,
-                zones: hints.clone(),
-            })
-        };
+        let zone = |data| Arc::new(Plan::zoned(data, hints.clone()));
         let delete = |data| {
             Arc::new(Plan::Deleted {
                 data,
@@ -217,14 +209,8 @@ impl ZoneSource for ColdZones {
 
 #[test]
 fn cold_zoned_child_remains_unopened_when_a_known_sibling_satisfies_limit() -> VortexResult<()> {
-    let cold = Arc::new(Plan::Zoned {
-        data: tracked(&[0]).0,
-        zones: Arc::new(ColdZones),
-    });
-    let hot = Arc::new(Plan::Zoned {
-        data: tracked(&[1]).0,
-        zones: Arc::new(LeadingHint),
-    });
+    let cold = Arc::new(Plan::zoned(tracked(&[0]).0, Arc::new(ColdZones)));
+    let hot = Arc::new(Plan::zoned(tracked(&[1]).0, Arc::new(LeadingHint)));
     let input = Plan::try_from_partitions(schema(), vec![cold, hot])?;
     let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
     let scan = Scan::builder_with_scheduler(
@@ -291,10 +277,7 @@ impl ZoneSource for GappedRanks {
 fn a_window_of_unknown_scores_keeps_later_ranking_opportunities() -> VortexResult<()> {
     let window = SubtreeRanking::WINDOW;
     let mut expected: Vec<_> = (0..3 * window as i64).collect();
-    let input = Arc::new(Plan::Zoned {
-        data: tracked(&expected).0,
-        zones: Arc::new(GappedRanks),
-    });
+    let input = Arc::new(Plan::zoned(tracked(&expected).0, Arc::new(GappedRanks)));
     expected[..window].reverse();
     expected[2 * window..].reverse();
     let order = SubtreeRanking::descending(col("x").bind(&schema())?);

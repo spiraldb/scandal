@@ -81,8 +81,7 @@ pub(super) fn resolve_lists(
     }
     match plan {
         Plan::Leaf(_) | Plan::Nested(_) | Plan::Lazy(_) | Plan::Empty { .. } => Ok(false),
-        Plan::WithFileMetadata { data, .. }
-        | Plan::Zoned { data, .. }
+        Plan::Zoned { data, .. }
         | Plan::Indexed { data, .. }
         | Plan::Selected { data, .. }
         | Plan::Deleted { data, .. } => resolve_lists(

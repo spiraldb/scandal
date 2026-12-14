@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use vortex_error::{VortexResult, vortex_bail};
 
+use crate::compile::program::PartialMergeStrategy;
 use crate::format::{DirectorySnapshot, ExpansionRequest};
 use crate::io::IoScheduler;
 use crate::operator::scan::ScanRequest;
@@ -30,9 +31,18 @@ pub struct PreparedScan {
 #[derive(Clone, Debug)]
 pub(super) struct ScanTraversal {
     pub(super) root: Arc<Plan>,
+    pub(super) binding: RootBinding,
     pub(super) order_mode: ScanOrder,
     pub(super) requested_limit: Option<u64>,
     pub(super) subtree_ranking: Option<SubtreeRanking>,
+}
+
+/// Facts established together for this immutable physical input. Keeping them
+/// off the shared program prevents a proof escaping into a different snapshot.
+#[derive(Clone, Debug)]
+pub(crate) struct RootBinding {
+    pub(crate) domain: RowDomain,
+    pub(crate) merge_strategies: Option<Arc<[PartialMergeStrategy]>>,
 }
 
 impl Emit {
@@ -45,14 +55,18 @@ impl Emit {
                 expr_contains_row_idx(&spec.projection)
                     || spec.post_filter.as_ref().is_some_and(expr_contains_row_idx)
             }
-            Emit::Aggregate(_) | Emit::GroupBy { .. } => false,
+            Emit::Aggregate { .. } => false,
         }
     }
 }
 
 impl ScanRequest {
     /// Establish the positional contract on the original physical domain.
-    pub(crate) fn validate_root(&mut self, root: &Plan, order: ScanOrder) -> VortexResult<()> {
+    pub(crate) fn validate_root(
+        &mut self,
+        root: &Plan,
+        order: ScanOrder,
+    ) -> VortexResult<RootBinding> {
         if let Some((_, aggs)) = self.program.group_by()
             && aggs.iter().any(|req| req.partial_dtype().is_none())
         {
@@ -62,12 +76,29 @@ impl ScanRequest {
         self.require_output_positions();
         self.requirements.row_address |=
             matches!(order, ScanOrder::RowOrdered | ScanOrder::Reverse);
-        if self.requirements.requires_positions() && !root.has_exact_physical_rows() {
+        let domain = root.row_domain();
+        if self.requirements.requires_positions() && domain.exact_rows().is_none() {
             vortex_bail!(
                 "positional scans require exact physical row counts; open file metadata first"
             );
         }
-        Ok(())
+        let merge_strategies = self.program.bind_reduction(root, domain);
+        // Group states are emitted across workers without source positions.
+        // There is no way for the consumer to restore input order.
+        if let Some((_, measures)) = self.program.group_by()
+            && (0..measures.len()).any(|slot| {
+                merge_strategies.as_ref().map_or_else(
+                    || self.program.partial_merge_strategy(slot),
+                    |states| states[slot],
+                ) != PartialMergeStrategy::Reorderable
+            })
+        {
+            vortex_bail!("grouped aggregates require reorderable partial states");
+        }
+        Ok(RootBinding {
+            domain,
+            merge_strategies,
+        })
     }
 }
 
@@ -116,9 +147,9 @@ impl PreparedScan {
         {
             vortex_bail!("preparation requires reusable delete metadata");
         }
-        request.validate_root(&root, order)?;
+        let binding = request.validate_root(&root, order)?;
         Ok(Self {
-            traversal: ScanTraversal::new(root, order),
+            traversal: ScanTraversal::new(root, binding, order),
             request: Arc::new(request),
         })
     }
@@ -126,7 +157,7 @@ impl PreparedScan {
     /// Physical input extent before filters and output limits.
     #[must_use]
     pub fn row_domain(&self) -> RowDomain {
-        self.traversal.root.row_domain()
+        self.traversal.binding.domain
     }
 
     /// Configure one execution without capturing dynamic inputs or opening files.
@@ -142,9 +173,10 @@ impl PreparedScan {
 }
 
 impl ScanTraversal {
-    pub(super) fn new(root: Arc<Plan>, order_mode: ScanOrder) -> Self {
+    pub(super) fn new(root: Arc<Plan>, binding: RootBinding, order_mode: ScanOrder) -> Self {
         Self {
             root,
+            binding,
             order_mode,
             requested_limit: None,
             subtree_ranking: None,
@@ -159,9 +191,9 @@ impl ScanTraversal {
         max_expansion_permits_per_scan: usize,
     ) -> Arc<Frontier> {
         let program = request.program();
-        let reduction = program.is_reduction();
+        let reduction = program.is_aggregate();
         let reverse_rows = self.order_mode == ScanOrder::Reverse && !reduction;
-        let mut subtree_context = SubtreeContext::root(&self.root, reverse_rows, index);
+        let mut subtree_context = SubtreeContext::root(self.binding.domain, reverse_rows, index);
         if program.needs_source_positions() {
             subtree_context.position = SourcePosition::root();
         }
@@ -171,7 +203,7 @@ impl ScanTraversal {
             request.requires_ordered_reduction(),
             max_expansion_permits_per_scan,
         ));
-        if plan.is_proven_empty() {
+        if self.binding.domain == RowDomain::Exact(0) {
             return frontier;
         }
         if let Plan::Concat(sequence) = plan.as_ref()

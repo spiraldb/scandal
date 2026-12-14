@@ -39,6 +39,7 @@ use scandal::compile::evidence::ZoneFacts;
 use scandal::compile::{CompiledConjunct, EvidenceEvaluator, ZoneStats};
 #[cfg(feature = "probe")]
 use scandal::format::{FileZone, FileZones};
+use scandal::format::{ZoneAnswers, ZoneGrain};
 use scandal::io::{IoLimits, IoScheduler};
 #[cfg(feature = "probe")]
 use scandal::kernel::{ProbeKey, SortOrder, ZoneKeySpan};
@@ -854,10 +855,7 @@ impl ParquetZoneSource {
         data: Arc<scandal::Plan>,
         membership: bool,
     ) -> Arc<scandal::Plan> {
-        let data = Arc::new(scandal::Plan::Zoned {
-            data,
-            zones: Arc::<Self>::clone(&self),
-        });
+        let data = Arc::new(scandal::Plan::zoned(data, Arc::<Self>::clone(&self)));
         if membership {
             Arc::new(scandal::Plan::Indexed { data, index: self })
         } else {
@@ -1536,6 +1534,18 @@ impl ZoneSource for ParquetRowGroupEvidence {
 const MAX_PROJECTED_CELLS: usize = 4096;
 
 impl SecondaryIndex for ParquetZoneSource {
+    fn has_membership_index(&self, column: FieldId) -> bool {
+        ParquetBloomStore::leaf(&self.schema_map, column)
+            .and_then(|leaf| {
+                self.metadata
+                    .row_group(self.row_group_idx)
+                    .columns()
+                    .get(leaf)
+            })
+            .and_then(ParquetBloomStore::filter_bytes)
+            .is_some()
+    }
+
     fn supports_projected_index(&self) -> bool {
         // Both paths use ParquetBloomStore::probes to resolve typed names.
         true
@@ -1582,6 +1592,16 @@ impl SecondaryIndex for ParquetZoneSource {
 }
 
 impl ZoneSource for ParquetZoneSource {
+    // Shared pruning cuts may subdivide a page. Only the per-column
+    // source and file catalogue know the column's actual page boundaries.
+    fn zone_aggregates(
+        &self,
+        _requests: &[MetadataRequest],
+        _grain: ZoneGrain,
+    ) -> Option<ZoneAnswers> {
+        None
+    }
+
     fn zone_bounds(&self) -> ZoneBounds {
         self.bounds_ref().clone()
     }
@@ -1771,6 +1791,18 @@ impl std::fmt::Debug for ParquetColumnZoneSource {
 }
 
 impl ParquetColumnZoneSource {
+    fn matches_column(&self, input: &BoundExpression) -> bool {
+        let schema = &self.parent.schema_map;
+        input.is_root()
+            && ParquetStatsExtractor::single_leaf(schema, self.col).is_some()
+            && schema
+                .vortex_dtype()
+                .as_struct_fields_opt()
+                .and_then(|fields| fields.field_by_index(self.col.0))
+                .as_ref()
+                == Some(input.dtype())
+    }
+
     /// Creates a single-column `ZoneSource` sharing `parent`'s cached RowGroup/Page stats.
     #[must_use]
     pub const fn new(parent: Arc<ParquetZoneSource>, col: FieldId) -> Self {
@@ -1813,37 +1845,66 @@ impl ZoneSource for ParquetColumnZoneSource {
         self.bounds_ref().clone()
     }
 
-    fn bind_zone_stat(
+    fn resident_zone_facts(
         &self,
-        input: &BoundExpression,
-        agg: &AggregateFnRef,
-        stat_dtype: &DType,
-        _io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
-        let data = match self.parent.get_or_extract_column(self.col) {
-            Ok(d) => d,
-            Err(e) => return Box::pin(async move { Err(e) }),
+        input: Option<&BoundExpression>,
+    ) -> VortexResult<Option<Arc<ZoneFacts>>> {
+        let Some(input) = input else {
+            return Ok(Some(Arc::new(ZoneFacts::rows(self.zone_bounds()))));
         };
+        if !self.matches_column(input) {
+            return Ok(None);
+        }
+        let data = self.parent.get_or_extract_column(self.col)?;
         if matches!(data, ColumnZoneData::Unavailable) {
-            return Box::pin(async { Ok(None) });
+            return Ok(None);
         }
         let bounds = self.bounds_ref();
-        let nzones = bounds.len();
-        let mut zones = Vec::with_capacity(nzones);
-        for z_idx in 0..nzones {
-            let Some(compacted_sub) = bounds.zone_row_range(z_idx) else {
-                zones.push(None);
-                continue;
-            };
-            let orig_sub = self.orig_subrange(z_idx).unwrap_or(compacted_sub);
-            zones.push(ParquetZoneSource::stats_for_subrange(
-                &data,
-                &orig_sub,
-                self.parent.rg_rows,
-            ));
+        let zones = (0..bounds.len())
+            .map(|z| {
+                let original = self.orig_subrange(z)?;
+                ParquetZoneSource::stats_for_subrange(&data, &original, self.parent.rg_rows)
+            })
+            .collect();
+        ZoneFacts::column(bounds.clone(), input.clone(), zones).map(|facts| Some(Arc::new(facts)))
+    }
+
+    fn zone_aggregates(
+        &self,
+        requests: &[MetadataRequest],
+        grain: ZoneGrain,
+    ) -> Option<ZoneAnswers> {
+        if grain != ZoneGrain::Finest {
+            return None;
         }
-        let res = ZoneStats::bind_stat_array(&zones, bounds, input.dtype(), agg, stat_dtype);
-        Box::pin(async move { res })
+        let facts = self.resident_zone_facts(requests.first()?.input()).ok()??;
+        facts.zone_aggregates(requests, self.bounds_ref(), self.bounds_ref().len() > 1)
+    }
+
+    fn zone_ranking_hints(
+        &self,
+        request: &MetadataRequest,
+        zones: &[usize],
+    ) -> Option<Vec<Option<Scalar>>> {
+        if !self.matches_column(request.input()?) {
+            return None;
+        }
+        // Only look at warmed page statistics. Ranking must never force discovery.
+        let resolved = self.resolved_bounds.get()?;
+        let data = self
+            .parent
+            .shared_cache
+            .col_cache
+            .read()
+            .get(&self.col)
+            .cloned()?;
+        request.zone_ranking_hints(&resolved.bounds, zones, |z| {
+            ParquetZoneSource::stats_for_subrange(
+                &data,
+                &resolved.orig_subrange(z)?,
+                self.parent.rg_rows,
+            )
+        })
     }
 }
 

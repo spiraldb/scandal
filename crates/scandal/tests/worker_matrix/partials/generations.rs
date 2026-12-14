@@ -50,7 +50,7 @@ fn query(cutoff: Arc<Cutoff>) -> VortexResult<ScanRequest> {
     ));
     Ok(ScanRequest::new(
         Some(filter),
-        scandal::plan::Emit::Aggregate(requests),
+        scandal::plan::Emit::scalar_aggregate(requests),
     ))
 }
 

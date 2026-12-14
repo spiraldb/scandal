@@ -83,7 +83,9 @@ impl ScanWorker {
     // the entire input can reuse its state without a concatenation proof.
     fn cacheable_result(&self, rows: Option<u64>, whole_input: bool) -> bool {
         let program = self.planner.request.program();
-        (!program.is_aggregate() || self.planner.request.can_concatenate_all() || whole_input)
+        (!program.is_scalar_aggregate()
+            || self.planner.request.can_concatenate_all()
+            || whole_input)
             && self
                 .reduction
                 .window()
@@ -95,12 +97,12 @@ impl ScanWorker {
     fn cacheable_lazy_result(
         &self,
         lazy: &Arc<dyn LazyNode>,
+        domain: crate::RowDomain,
         subtree_context: &SubtreeContext,
     ) -> bool {
         // A root can represent the entire scan before its extent is known.
         self.cacheable_result(
-            lazy.has_exact_physical_rows()
-                .then(|| lazy.estimated_physical_rows()),
+            domain.exact_rows(),
             !subtree_context.partitioned && self.is_lazy_root(lazy),
         )
     }
@@ -224,8 +226,9 @@ impl ScanWorker {
         subtree_context: &SubtreeContext,
     ) -> Option<ResultCacheCandidate> {
         let _ = self.registration.options.kv_cache.as_ref()?;
+        let domain = lazy.row_domain();
         if subtree_context.request_restricted
-            || !self.cacheable_lazy_result(lazy, subtree_context)
+            || !self.cacheable_lazy_result(lazy, domain, subtree_context)
             || self.registration.output.has_row_limit()
         {
             return None;
@@ -249,7 +252,7 @@ impl ScanWorker {
             key,
             has_version_token: plan_id.has_version_token(),
             object_rtt_ns,
-            rows_scanned: lazy.estimated_physical_rows(),
+            rows_scanned: domain.estimated_rows(),
             storage_bytes_read: 0,
         })
     }
@@ -262,9 +265,10 @@ impl ScanWorker {
     ) -> Option<(Arc<ScanKvCache>, ResultCacheCandidate)> {
         let kv = self.registration.options.kv_cache.as_ref()?;
         let morsel = &execution.morsel;
+        let plan_rows = morsel.plan.row_domain().exact_rows()?;
         let whole_input = !morsel.subtree_context.partitioned
-            && morsel.delivery_row_range() == (0..morsel.plan.estimated_physical_rows())
-            && morsel.live_rows.len() == morsel.plan.estimated_physical_rows();
+            && morsel.delivery_row_range() == (0..plan_rows)
+            && morsel.live_rows.len() == plan_rows;
         if !self.cacheable_result(Some(morsel.live_rows.len()), whole_input)
             || self
                 .registration
@@ -276,7 +280,6 @@ impl ScanWorker {
             return None;
         }
         let mut plan_id = execution.morsel.plan.cache_identity()?;
-        let plan_rows = execution.morsel.plan.estimated_physical_rows();
         if execution.morsel.live_rows.len() < plan_rows {
             let live_digest =
                 CanonicalFingerprint::delete_rowset_digest(&execution.morsel.live_rows, true);
@@ -334,8 +337,7 @@ impl ScanWorker {
     }
 
     /// Computes the Tier-1 (`PredicateBitmap`) store metadata for static conjunct `c_idx` ONLY
-    /// when `eval_rows` covers ALL rows `0..plan.estimated_physical_rows()` (`!is_partial && eval_rows.len() ==
-    /// plan.estimated_physical_rows()`), guaranteeing pre-narrowed bitmaps are NEVER stored!
+    /// when `eval_rows` covers the entire physical domain.
     pub(super) fn build_filter_bitmap_store_meta(
         &self,
         execution: &MorselExecution,
@@ -348,7 +350,7 @@ impl ScanWorker {
         if is_partial || self.planner.has_any_dynamic_conjunct() {
             return None;
         }
-        let plan_rows = execution.morsel.plan.estimated_physical_rows();
+        let plan_rows = execution.morsel.plan.row_domain().exact_rows()?;
         if plan_rows == 0 || eval_rows.len() != plan_rows {
             return None;
         }
@@ -375,17 +377,16 @@ impl ScanWorker {
     }
 
     /// Extracts the underlying physical [`PlanCacheIdentity`] WITHOUT delete-mask digests so a
-    /// full-plan `0..plan.estimated_physical_rows()` Tier-1 `PredicateBitmap` can be intersected cleanly with
+    /// full-plan Tier-1 `PredicateBitmap` can be intersected cleanly with
     /// any current `execution.morsel.live_rows` (including deleted rows) across queries!
     fn raw_plan_identity_without_deletes(plan: &Plan) -> Option<PlanCacheIdentity> {
         let mut id = match plan {
             Plan::Struct { fields, .. } => fields.cache_identity(),
             Plan::Leaf(leaf) => leaf.cache_identity(),
             Plan::Lazy(lazy) => lazy.cache_identity(),
-            Plan::WithFileMetadata { data, .. }
-            | Plan::Zoned { data, .. }
-            | Plan::Indexed { data, .. }
-            | Plan::Deleted { data, .. } => Self::raw_plan_identity_without_deletes(data),
+            Plan::Zoned { data, .. } | Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
+                Self::raw_plan_identity_without_deletes(data)
+            }
             _ => None,
         }?;
         id.delete_digest = None;
@@ -419,7 +420,7 @@ impl ScanWorker {
         let ctx = CacheLookupCandidate {
             namespace: CacheNamespace::PredicateBitmap,
             object_rtt_ns,
-            row_count: execution.morsel.plan.estimated_physical_rows(),
+            row_count: execution.morsel.plan.row_domain().estimated_rows(),
             has_version_token: base_plan_id.has_version_token(),
         };
         execution.kv_probed_conjuncts.push(c_idx);
@@ -611,7 +612,7 @@ impl ScanWorker {
         position: &SourcePosition,
         bytes: ByteBuffer,
     ) -> VortexResult<bool> {
-        if self.planner.request.program().is_aggregate() {
+        if self.planner.request.program().is_scalar_aggregate() {
             let start = delivery_row_range.as_ref().map_or(0, |range| range.start);
             if !self.try_merge_cached_partials(&position.at_row(start), bytes)? {
                 return Ok(false);

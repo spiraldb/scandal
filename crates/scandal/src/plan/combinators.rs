@@ -14,8 +14,6 @@ mod projection;
 
 use std::sync::Arc;
 
-use futures::FutureExt;
-use futures::future::{BoxFuture, ready};
 use rustc_hash::FxHashMap;
 use vortex_array::arrays::{ConstantArray, PrimitiveArray};
 use vortex_array::builtins::ArrayBuiltins;
@@ -27,14 +25,14 @@ use vortex_buffer::{Buffer, BufferMut};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use crate::compile::ZoneStats;
+use crate::compile::evidence::ZoneFacts;
 
 pub(crate) use projection::SchemaProjection;
 
 use super::Plan;
 use super::traits::{
-    AggRequest, AggregateFnRef, BoundExpression, DecodeCx, Field, FieldId, FieldMask, FieldMaskOps,
-    FieldPath, FieldSource, IoCx, IoRequest, LeafNode, ReadBuffers, ReadPreview, RowSet,
-    SeekGranularity, ZoneBounds, ZoneSelection, ZoneSource,
+    BoundExpression, DecodeCx, Field, FieldId, FieldMask, FieldMaskOps, FieldPath, FieldSource,
+    IoRequest, LeafNode, ReadBuffers, ReadPreview, RowSet, SeekGranularity, ZoneBounds, ZoneSource,
 };
 
 // ============================================================================
@@ -122,7 +120,7 @@ impl ConstantEvidenceSource {
     /// Bind constant columns to the field ordinals and row domain of `data`.
     #[must_use]
     pub fn new(data: &Plan, columns: impl IntoIterator<Item = (FieldId, Scalar)>) -> Self {
-        let row_count = data.estimated_physical_rows();
+        let row_count = data.row_domain().estimated_rows();
         let mut cols = FxHashMap::default();
         for (id, val) in columns {
             let stats = scalar_to_exact_zone_stats(&val, row_count);
@@ -135,17 +133,14 @@ impl ConstantEvidenceSource {
         }
     }
 
-    /// Wraps `data` in `Plan::Zoned` with a [`ConstantEvidenceSource`] over `data.estimated_physical_rows()`.
+    /// Wraps `data` in `Plan::Zoned` with a [`ConstantEvidenceSource`] over `data.row_domain().estimated_rows()`.
     #[must_use]
     pub fn wrap(
         data: Arc<Plan>,
         columns: impl IntoIterator<Item = (FieldId, Scalar)>,
     ) -> Arc<Plan> {
         let evidence = Arc::new(Self::new(&data, columns));
-        Arc::new(Plan::Zoned {
-            data,
-            zones: evidence,
-        })
+        Arc::new(Plan::zoned(data, evidence))
     }
 
     /// Looks up the precomputed [`ZoneStats`] for `col`, if registered.
@@ -163,60 +158,23 @@ impl ZoneSource for ConstantEvidenceSource {
         }
     }
 
-    fn bind_zone_stat(
+    fn resident_zone_facts(
         &self,
-        input: &BoundExpression,
-        agg: &AggregateFnRef,
-        stat_dtype: &DType,
-        _io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
-        if self.row_count == 0 {
-            return ready(Ok(None)).boxed();
-        }
-        let Some(col) = FieldMaskOps::physical_field(input, &self.dtype) else {
-            return ready(Ok(None)).boxed();
+        input: Option<&BoundExpression>,
+    ) -> VortexResult<Option<Arc<ZoneFacts>>> {
+        let Some(input) = input else {
+            return Ok(Some(Arc::new(ZoneFacts::rows(self.zone_bounds()))));
         };
-        let Some((val, st)) = self.cols.get(&col) else {
-            return ready(Ok(None)).boxed();
+        let Some((value, stats)) =
+            FieldMaskOps::physical_field(input, &self.dtype).and_then(|col| self.cols.get(&col))
+        else {
+            return Ok(None);
         };
-        if !val.dtype().eq_ignore_nullability(input.dtype()) {
-            return ready(Ok(None)).boxed();
+        if self.row_count == 0 || !value.dtype().eq_ignore_nullability(input.dtype()) {
+            return Ok(None);
         }
-        let bounds = self.zone_bounds();
-        let res = ZoneStats::bind_stat_array(
-            std::slice::from_ref(&Some(st.clone())),
-            &bounds,
-            val.dtype(),
-            agg,
-            stat_dtype,
-        );
-        ready(res).boxed()
-    }
-
-    fn eval_aggregate(
-        &self,
-        req: &AggRequest,
-        live_zones: &ZoneSelection,
-        _io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
-        if live_zones.zone_count() != self.zone_bounds().len() || !live_zones.contains(0) {
-            return ready(Ok(vec![None; live_zones.selected_count()])).boxed();
-        }
-        if req.is_row_count() {
-            let cnt = req.try_satisfy_from_zone_stats(None, self.row_count, None);
-            return ready(Ok(vec![cnt])).boxed();
-        }
-        let partial = req.physical_field(&self.dtype).and_then(|col| {
-            let (val, st) = self.cols.get(&col)?;
-            if !val
-                .dtype()
-                .eq_ignore_nullability(req.input.as_ref()?.dtype())
-            {
-                return None;
-            }
-            req.try_satisfy_from_zone_stats(Some(st), self.row_count, Some(val.dtype()))
-        });
-        ready(Ok(vec![partial])).boxed()
+        ZoneFacts::column(self.zone_bounds(), input.clone(), vec![Some(stats.clone())])
+            .map(|facts| Some(Arc::new(facts)))
     }
 }
 

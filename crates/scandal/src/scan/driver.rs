@@ -36,7 +36,7 @@ pub use builder::ScanBuilder;
 pub use options::{EvidencePolicy, ScanOptions};
 pub use plan::PreparedScan;
 use plan::ScanTraversal;
-pub(super) use shared_scan::{DeferredInputProgressGuard, SharedScan};
+pub(super) use shared_scan::{DeferredInputProgressGuard, ResultDelivery, SharedScan};
 
 mod priority;
 pub(super) use priority::SubtreeRank;
@@ -211,10 +211,10 @@ impl Scan {
     /// Vortex state types of the corresponding aggregate requests.
     #[must_use]
     pub fn partial_output_dtype(&self) -> Option<&DType> {
-        self.shared_scan
-            .partials
-            .as_ref()
-            .map(|window| &window.dtype)
+        match &self.shared_scan.delivery {
+            ResultDelivery::ScalarPartials(window) => Some(&window.dtype),
+            _ => None,
+        }
     }
 
     /// Default emitted batch chunking (`Aligned { max_rows: 65_536 }`).
@@ -279,7 +279,7 @@ impl Scan {
         let units = root.work_units();
         if units == 1
             && root.has_lazy_nodes()
-            && let Some(rows) = root.row_domain().exact_rows()
+            && let Some(rows) = self.traversal.binding.domain.exact_rows()
         {
             return usize::try_from(rows)
                 .unwrap_or(usize::MAX)
@@ -363,6 +363,7 @@ impl Scan {
             self.shared_scan.register(cap)?,
             self.traversal.subtree_ranking.clone(),
             &self.traversal.root,
+            self.traversal.binding.domain,
         ))
     }
 

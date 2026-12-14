@@ -28,8 +28,8 @@ struct PrunedFile {
 }
 
 impl LazyNode for PrunedFile {
-    fn estimated_physical_rows(&self) -> u64 {
-        self.rows
+    fn row_domain(&self) -> crate::RowDomain {
+        crate::RowDomain::Estimated(self.rows)
     }
 
     fn dtype(&self) -> &DType {

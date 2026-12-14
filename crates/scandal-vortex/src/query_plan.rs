@@ -526,7 +526,7 @@ impl VortexLazyTableFile {
         self
     }
 
-    /// Attaches a known row count so `LazyNode::estimated_physical_rows` is exact before opening the footer.
+    /// Attaches a known row count so `LazyNode::row_domain` is exact before opening the footer.
     #[must_use]
     pub fn with_known_row_count(mut self, row_count: u64) -> Self {
         self.known_row_count = Some(row_count);
@@ -638,8 +638,7 @@ impl VortexLazyTableFile {
             && self.registry.is_none()
             && needs_evidence
             && file_rows > 0
-            && plan.has_exact_physical_rows()
-            && plan.estimated_physical_rows() == file_rows
+            && plan.row_domain().exact_rows() == Some(file_rows)
             && let Some(stats) = footer.statistics()
         {
             let evidence = VortexFileZoneSource::new(
@@ -647,28 +646,21 @@ impl VortexLazyTableFile {
                 Some(Arc::new(stats.clone())),
                 self.dtype.clone(),
             );
-            return Ok(Arc::new(Plan::Zoned {
-                data: plan,
-                zones: Arc::new(evidence),
-            }));
+            return Ok(Arc::new(Plan::zoned(plan, Arc::new(evidence))));
         }
         Ok(plan)
     }
 }
 
 impl LazyNode for VortexLazyTableFile {
-    fn has_exact_physical_rows(&self) -> bool {
-        self.known_row_count.is_some()
-    }
-
-    fn estimated_physical_rows(&self) -> u64 {
+    fn row_domain(&self) -> scandal::RowDomain {
         let Some(file_rows) = self.known_row_count else {
-            return 0;
+            return scandal::RowDomain::Estimated(0);
         };
         let active = self.row_range.as_ref().map_or(0..file_rows, |r| {
             r.start.min(file_rows)..r.end.min(file_rows)
         });
-        active.end.saturating_sub(active.start)
+        scandal::RowDomain::Exact(active.end.saturating_sub(active.start))
     }
 
     fn dtype(&self) -> &DType {

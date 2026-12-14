@@ -122,10 +122,11 @@ impl Plan {
             zones: evidence,
         } = self.as_ref()
         {
-            return Ok(Arc::new(Self::Zoned {
-                data: Arc::clone(data).with_file_deletes(Some(deletes), first_row)?,
-                zones: Arc::clone(evidence),
-            }));
+            let child = Arc::clone(data).with_file_deletes(Some(deletes), first_row)?;
+            return Ok(match evidence.partition(data) {
+                Some(source) => Arc::new(Self::zoned(child, source.clone())),
+                None => child,
+            });
         }
         let rows = self.require_exact_physical_rows("file deletes")?;
         if rows == 0 {
@@ -162,8 +163,8 @@ mod tests {
     struct DeferredChunk(u64);
 
     impl LazyNode for DeferredChunk {
-        fn estimated_physical_rows(&self) -> u64 {
-            self.0
+        fn row_domain(&self) -> crate::RowDomain {
+            crate::RowDomain::Estimated(self.0)
         }
 
         fn dtype(&self) -> &DType {

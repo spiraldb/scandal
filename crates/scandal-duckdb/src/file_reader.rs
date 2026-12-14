@@ -307,11 +307,7 @@ pub(crate) fn bind_reader_scan(
     rows: FileRows,
     max_threads: usize,
 ) -> VortexResult<ScandalFileScan> {
-    vortex_ensure!(
-        metadata.has_exact_physical_rows(),
-        "DuckDB file selections require an exact extent"
-    );
-    let extent = metadata.estimated_physical_rows();
+    let extent = metadata.row_domain().exact_rows().ok_or_else(|| vortex_err!("DuckDB file selections require an exact extent"))?;
     let (plan, count) = match rows {
         FileRows::All => (Plan::Lazy(metadata), extent),
         FileRows::Some(rows) => {
@@ -440,9 +436,10 @@ fn next_split_item(
                     Polled::Ready(Some(Err(err))) => return Err(err),
                     Polled::Ready(None) => {
                         if !global.aggregates.is_empty()
-                            && global.base_request.as_ref().is_some_and(|request| {
-                                matches!(request.emit(), scandal::plan::Emit::Aggregate(_))
-                            })
+                            && global
+                                .base_request
+                                .as_ref()
+                                .is_some_and(|request| request.emit().is_scalar_aggregate())
                         {
                             let mut worker_agg = worker.take_accumulators()?;
                             let mut agg_guard = global.aggregate_state.lock();

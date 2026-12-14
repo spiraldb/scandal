@@ -1,4 +1,4 @@
-//! Merge orders apply to one execution over one physical domain. A compiled
+//! Merge strategies apply to one execution over one physical domain. A compiled
 //! expression can run again against a larger or less well known snapshot.
 
 #[cfg(test)]
@@ -13,26 +13,27 @@ use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
 
 use super::ExpansionRequest;
-use crate::compile::program::PartialMergeOrder;
+use crate::compile::program::PartialMergeStrategy;
 use crate::plan::{AggRequest, LazyNode, Plan, SumBounds};
 
-impl ExpansionRequest {
+impl crate::compile::ScanProgram {
     /// Bind before choosing traversal, driver ownership or partial delivery.
     /// Filtering and deletes can only shrink the set of contributing rows.
     /// Never ask a directory to enumerate children for an arithmetic proof.
-    pub(crate) fn bind_reduction(&mut self, root: &Plan) {
-        self.bound_merge_orders = None;
-        let program = &self.request.program;
-        if !program.is_aggregate() {
-            return;
+    pub(crate) fn bind_reduction(
+        &self,
+        root: &Plan,
+        domain: crate::RowDomain,
+    ) -> Option<Arc<[PartialMergeStrategy]>> {
+        let mut bound = None;
+        if !self.is_aggregate() {
+            return None;
         }
-        let Some(rows) = root.row_domain().exact_rows() else {
-            return;
-        };
-        let requests = program.aggregates();
+        let rows = domain.exact_rows()?;
+        let requests = self.aggregates();
         for (slot, request) in requests.iter().enumerate() {
-            if program.partial_merge_order(slot) != PartialMergeOrder::NeedsProof
-                || !program.has_stable_aggregate_input(slot)
+            if self.partial_merge_strategy(slot) != PartialMergeStrategy::NeedsProof
+                || !self.has_stable_aggregate_input(slot)
                 || !request
                     .input
                     .as_ref()
@@ -41,46 +42,49 @@ impl ExpansionRequest {
                 continue;
             }
             if request.permits_permutation_in(rows, |input| integer_bounds(root, input)) {
-                let orders = self.bound_merge_orders.get_or_insert_with(|| {
+                let strategies = bound.get_or_insert_with(|| {
                     (0..requests.len())
-                        .map(|i| program.partial_merge_order(i))
+                        .map(|i| self.partial_merge_strategy(i))
                         .collect()
                 });
-                Arc::make_mut(orders)[slot] = PartialMergeOrder::Reorderable;
+                Arc::make_mut(strategies)[slot] = PartialMergeStrategy::Reorderable;
             }
         }
+        bound
     }
+}
 
-    pub(crate) fn partial_merge_order(&self, slot: usize) -> PartialMergeOrder {
-        self.bound_merge_orders.as_ref().map_or_else(
-            || self.request.program.partial_merge_order(slot),
-            |orders| orders[slot],
+impl ExpansionRequest {
+    pub(crate) fn partial_merge_strategy(&self, slot: usize) -> PartialMergeStrategy {
+        self.bound_merge_strategies.as_ref().map_or_else(
+            || self.request.program.partial_merge_strategy(slot),
+            |strategies| strategies[slot],
         )
     }
 
     pub(crate) fn can_reorder_slot(&self, slot: usize) -> bool {
-        self.partial_merge_order(slot) == PartialMergeOrder::Reorderable
+        self.partial_merge_strategy(slot) == PartialMergeStrategy::Reorderable
     }
 
     pub(crate) fn can_reorder_all(&self) -> bool {
-        self.request.program.is_reduction()
+        self.request.program.is_aggregate()
             && (0..self.request.program.aggregates().len()).all(|slot| self.can_reorder_slot(slot))
     }
 
     pub(crate) fn requires_ordered_reduction(&self) -> bool {
-        self.request.program.is_aggregate()
+        self.request.program.is_scalar_aggregate()
             && (0..self.request.program.aggregates().len()).any(|slot| {
                 matches!(
-                    self.partial_merge_order(slot),
-                    PartialMergeOrder::Ordered | PartialMergeOrder::NeedsProof
+                    self.partial_merge_strategy(slot),
+                    PartialMergeStrategy::Ordered | PartialMergeStrategy::NeedsProof
                 )
             })
     }
 
     pub(crate) fn can_concatenate_all(&self) -> bool {
-        self.request.program.is_reduction()
+        self.request.program.is_aggregate()
             && (0..self.request.program.aggregates().len())
-                .all(|slot| self.partial_merge_order(slot) != PartialMergeOrder::NeedsProof)
+                .all(|slot| self.partial_merge_strategy(slot) != PartialMergeStrategy::NeedsProof)
     }
 
     /// Opening a child and folding its summary must agree on legality.
@@ -90,7 +94,7 @@ impl ExpansionRequest {
         }
         let request = &self.request.program.aggregates()[slot];
         let value = node.exact_summary(request)?;
-        if self.partial_merge_order(slot) == PartialMergeOrder::NeedsProof
+        if self.partial_merge_strategy(slot) == PartialMergeStrategy::NeedsProof
             && !SumBounds::for_request(request)?.permits_summary(node)
         {
             return None;

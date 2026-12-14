@@ -81,13 +81,13 @@ fn cached_layout_binds_both_key_bounds_and_deletes_per_host() -> VortexResult<()
     };
     let metadata = Arc::new(Metadata(ObjectSpec::nvme("metadata", None)));
     let plan = Arc::new(Plan::Deleted {
-        data: Arc::new(Plan::Zoned {
-            data: Arc::new(Plan::Struct {
+        data: Arc::new(Plan::zoned(
+            Arc::new(Plan::Struct {
                 fields: Arc::new(fields),
                 row_count: 2,
             }),
-            zones: metadata.clone(),
-        }),
+            metadata.clone(),
+        )),
         deletes: metadata,
     });
 
@@ -151,13 +151,13 @@ fn incomplete_bounds_cannot_prune_the_first_match() -> VortexResult<()> {
         }))),
     };
 
-    let plan = Arc::new(Plan::Zoned {
-        data: Arc::new(Plan::Struct {
+    let plan = Arc::new(Plan::zoned(
+        Arc::new(Plan::Struct {
             fields: Arc::new(fields),
             row_count: 2,
         }),
-        zones: Arc::new(ShortBounds),
-    });
+        Arc::new(ShortBounds),
+    ));
     let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
     let mut probe = RandomProbe::open_files_in_scope(
         vec![plan],

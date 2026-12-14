@@ -41,12 +41,8 @@ impl LazyNode for StubFile {
         self.reusable
     }
 
-    fn has_exact_physical_rows(&self) -> bool {
-        true
-    }
-
-    fn estimated_physical_rows(&self) -> u64 {
-        self.rows
+    fn row_domain(&self) -> crate::RowDomain {
+        crate::RowDomain::Exact(self.rows)
     }
 
     fn dtype(&self) -> &DType {
@@ -258,7 +254,7 @@ fn unopened_files_open_on_expand_and_are_kept() -> VortexResult<()> {
         );
     }
     let plan = directory.into_plan()?;
-    assert_eq!(plan.estimated_physical_rows(), 40);
+    assert_eq!(plan.row_domain().estimated_rows(), 40);
 
     let expanded = expand(&plan, &kept)?;
     assert!(matches!(expanded.as_ref(), Plan::Empty { .. }));

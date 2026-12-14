@@ -54,7 +54,7 @@ impl SchemaProjection {
         (from == to).then_some(source)
     }
 
-    pub(super) fn rebind(&self, request: &MetadataRequest) -> Option<MetadataRequest> {
+    pub(crate) fn rebind(&self, request: &MetadataRequest) -> Option<MetadataRequest> {
         Some(match request {
             MetadataRequest::Exact(req) => MetadataRequest::Exact(self.rebind_exact(req)?),
             MetadataRequest::Bound(req) => MetadataRequest::Bound(self.rebind_bound(req)?),
@@ -140,12 +140,8 @@ impl LazyNode for ProjectedNode {
         self.input.is_reusable_metadata()
     }
 
-    fn estimated_physical_rows(&self) -> u64 {
-        self.input.estimated_physical_rows()
-    }
-
-    fn has_exact_physical_rows(&self) -> bool {
-        self.input.has_exact_physical_rows()
+    fn row_domain(&self) -> crate::RowDomain {
+        self.input.row_domain()
     }
 
     fn dtype(&self) -> &DType {

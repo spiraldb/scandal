@@ -52,9 +52,18 @@ impl std::fmt::Debug for DeferredInputProgressGuard {
     }
 }
 
+/// Who owns the result after the scan has bound its delivery mode.
+/// Ordering and positional selectors are independent of this contract.
+pub(in crate::scan) enum ResultDelivery {
+    Rows,
+    GroupedPartials,
+    WorkerAccumulators,
+    ScalarPartials(Arc<PartialWindow>),
+}
+
 pub(in crate::scan) struct SharedScan {
     pub(in crate::scan) evidence_observer: Option<Arc<EvidenceObserver>>,
-    pub(in crate::scan) partials: Option<Arc<PartialWindow>>,
+    pub(in crate::scan) delivery: ResultDelivery,
     pub(in crate::scan) frontier: Arc<Frontier>,
     pub(in crate::scan) steal_pool: Arc<StealPool>,
     pub(in crate::scan) scheduler: Arc<IoScheduler>,
@@ -219,6 +228,7 @@ impl SharedScan {
         request: Arc<ExpansionRequest>,
         scheduler: Arc<IoScheduler>,
         output: OutputControl,
+        delivery: ResultDelivery,
         execution_config: ExecutionConfig,
     ) -> Self {
         let scope = scheduler.scope().with_cancellation_group();
@@ -229,7 +239,7 @@ impl SharedScan {
         let options = execution_config.options;
         Self {
             evidence_observer: execution_config.evidence_observer,
-            partials: None,
+            delivery,
             frontier,
             steal_pool: StealPool::new(
                 scheduler.budget().is_some_and(|b| b.accountant().is_some()),

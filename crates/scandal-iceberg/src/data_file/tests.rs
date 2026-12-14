@@ -119,11 +119,17 @@ impl Store {
             node.expand_parts(
                 &request.for_expansion(scandal::compile::EvidenceEvaluator::default_session()),
                 &mut io,
-            ),
+            )
+            .ok_or_else(|| vortex_err!("Iceberg must supply file parts"))?,
         )??;
         Ok(parts
             .into_iter()
-            .map(|part| (part.parent_row_range, part.plan.estimated_physical_rows()))
+            .map(|part| {
+                (
+                    part.parent_row_range,
+                    part.plan.row_domain().estimated_rows(),
+                )
+            })
             .collect())
     }
 
@@ -411,7 +417,7 @@ fn check_file_relative_deletes(reordered: bool) -> VortexResult<()> {
         // identical ordered schema and identical answers on both.
         if !reordered {
             assert_eq!(
-                planned.plan.estimated_physical_rows(),
+                planned.plan.row_domain().estimated_rows(),
                 groups * ROW_GROUP_ROWS as u64
             );
         }
@@ -470,7 +476,7 @@ fn puffin_dv_file_still_prunes_row_groups() -> VortexResult<()> {
         let planned = store.plan(file, &req)?;
         // Only the last row group (rows 750..1000) can hold `id >= 800`.
         assert_eq!(
-            planned.plan.estimated_physical_rows(),
+            planned.plan.row_domain().estimated_rows(),
             ROW_GROUP_ROWS as u64
         );
         let got = store.scan_ids(planned.plan, req.clone())?;
@@ -518,7 +524,7 @@ fn count_star_observes_puffin_deletes_under_row_group_evidence() -> VortexResult
         );
         let mut request = ScanRequest::new(
             None,
-            scandal::plan::Emit::Aggregate(vec![AggRequest::row_count()]),
+            scandal::plan::Emit::scalar_aggregate(vec![AggRequest::row_count()]),
         );
         let plan = if external {
             let root = store.open(format.as_ref(), &data_spec(&bytes))?;
@@ -668,7 +674,7 @@ fn table_expands_only_addressed_files() -> VortexResult<()> {
             Arc::clone(&format),
         )));
     }
-    let table = IcebergTable::new(dtype.clone(), files);
+    let table = IcebergTable::try_new(dtype.clone(), files)?;
     assert!(table.locate_rows(&[0, 9996 * n]).is_none());
     let plan = Arc::new(Plan::Lazy(Arc::new(table)));
     let request = ScanRequest::new(None, scandal::plan::Emit::project_all(&dtype))
@@ -707,7 +713,10 @@ fn table_expands_only_addressed_files() -> VortexResult<()> {
     assert_eq!(
         parts
             .into_iter()
-            .map(|part| (part.parent_row_range, part.plan.estimated_physical_rows()))
+            .map(|part| (
+                part.parent_row_range,
+                part.plan.row_domain().estimated_rows()
+            ))
             .collect::<Vec<_>>(),
         [(0..n, n), (last..last + n, n)]
     );
@@ -766,7 +775,7 @@ fn table_prunes_files_by_manifest_without_reading_them() -> VortexResult<()> {
         dtype.clone(),
         format,
     );
-    let table = IcebergTable::new(dtype.clone(), vec![Arc::new(kept), Arc::new(pruned)]);
+    let table = IcebergTable::try_new(dtype.clone(), vec![Arc::new(kept), Arc::new(pruned)])?;
 
     let mut store = Store::new();
     let kept_obj = store.put(data_spec(&bytes), bytes.clone());
@@ -835,7 +844,7 @@ fn streaming_table_limit_opens_only_the_admitted_file() -> VortexResult<()> {
             ))
         })
         .collect();
-    let table = IcebergTable::new(dtype.clone(), files);
+    let table = IcebergTable::try_new(dtype.clone(), files)?;
     let scan = Scan::builder_with_scheduler(
         Arc::new(Plan::Lazy(Arc::new(table))),
         ScanRequest::new(None, scandal::plan::Emit::project_all(&dtype)),

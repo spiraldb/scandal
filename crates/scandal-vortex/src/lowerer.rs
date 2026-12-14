@@ -48,7 +48,7 @@ impl fmt::Debug for VortexStructSequence {
 }
 
 impl PartitionSource for VortexStructSequence {
-    fn preserves_physical_rows(&self) -> bool {
+    fn proves_all_rows_visible(&self) -> bool {
         // With no runtime query every window produces a full struct of
         // exactly the declared extent. Prunable wrappers do not inherit this.
         true

@@ -29,12 +29,12 @@ struct Piece {
 }
 
 impl LazyNode for Piece {
-    fn has_exact_physical_rows(&self) -> bool {
-        self.rows != 0
-    }
-
-    fn estimated_physical_rows(&self) -> u64 {
-        self.rows
+    fn row_domain(&self) -> crate::RowDomain {
+        if self.rows != 0 {
+            crate::RowDomain::Exact(self.rows)
+        } else {
+            crate::RowDomain::Estimated(self.rows)
+        }
     }
 
     fn dtype(&self) -> &DType {
@@ -87,8 +87,8 @@ impl LazyNode for Pieces {
         ExpansionScope::Container
     }
 
-    fn estimated_physical_rows(&self) -> u64 {
-        self.0.estimated_physical_rows()
+    fn row_domain(&self) -> crate::RowDomain {
+        crate::RowDomain::Estimated(self.0.row_domain().estimated_rows())
     }
 
     fn dtype(&self) -> &DType {
@@ -107,8 +107,8 @@ impl LazyNode for Pieces {
         &'a self,
         request: &'a ExpansionRequest,
         io: &'a mut IoCx<'_>,
-    ) -> BoxFuture<'a, VortexResult<Vec<PlanPart>>> {
-        self.parts(request, io).boxed()
+    ) -> Option<BoxFuture<'a, VortexResult<Vec<PlanPart>>>> {
+        Some(self.parts(request, io).boxed())
     }
 }
 
@@ -159,13 +159,15 @@ fn parts_place_pruned_and_nested_pieces_in_the_row_domain() -> VortexResult<()> 
         .map(|part| {
             (
                 part.parent_row_range.clone(),
-                part.plan.estimated_physical_rows(),
+                part.plan.row_domain().estimated_rows(),
             )
         })
         .collect();
     assert_eq!(placed, [(0..3, 2), (3..5, 0), (5..10, 5), (10..14, 0)]);
     assert_eq!(
-        PlanPart::into_plan(parts, &int())?.estimated_physical_rows(),
+        PlanPart::into_plan(parts, &int())?
+            .row_domain()
+            .estimated_rows(),
         7
     );
     Ok(())
@@ -203,7 +205,7 @@ fn estimated_children_cannot_assign_addresses_even_when_the_estimate_is_zero() -
     assert_eq!(
         plans
             .iter()
-            .map(|p| p.estimated_physical_rows())
+            .map(|p| p.row_domain().estimated_rows())
             .collect::<Vec<_>>(),
         [3, 5]
     );
@@ -307,8 +309,8 @@ fn addressed_children_retain_host_binding_and_absolute_offsets() -> VortexResult
 struct DeferredFile(Piece, Mutex<Option<oneshot::Receiver<()>>>);
 
 impl LazyNode for DeferredFile {
-    fn estimated_physical_rows(&self) -> u64 {
-        100
+    fn row_domain(&self) -> crate::RowDomain {
+        crate::RowDomain::Estimated(100)
     }
 
     fn dtype(&self) -> &DType {
@@ -334,12 +336,14 @@ impl LazyNode for DeferredFile {
         &'a self,
         request: &'a ExpansionRequest,
         io: &'a mut IoCx<'_>,
-    ) -> BoxFuture<'a, VortexResult<Vec<PlanPart>>> {
-        async move {
-            let plan = self.expand(request, io).await?;
-            Ok(vec![PlanPart::whole(plan, self.0.rows)])
-        }
-        .boxed()
+    ) -> Option<BoxFuture<'a, VortexResult<Vec<PlanPart>>>> {
+        Some(
+            async move {
+                let plan = self.expand(request, io).await?;
+                Ok(vec![PlanPart::whole(plan, self.0.rows)])
+            }
+            .boxed(),
+        )
     }
 }
 
@@ -399,7 +403,12 @@ fn deferred_files_keep_physical_prefixes_across_pruning_and_reordering() -> Vort
     assert_eq!(registry.0.load(Ordering::Relaxed), 3);
     let placed: Vec<_> = parts
         .iter()
-        .map(|p| (p.parent_row_range.clone(), p.plan.estimated_physical_rows()))
+        .map(|p| {
+            (
+                p.parent_row_range.clone(),
+                p.plan.row_domain().estimated_rows(),
+            )
+        })
         .collect();
     assert_eq!(placed, [(0..3, 0), (3..5, 1), (5..10, 5)]);
     let plan = table
@@ -407,7 +416,7 @@ fn deferred_files_keep_physical_prefixes_across_pruning_and_reordering() -> Vort
         .now_or_never()
         .unwrap_or_else(|| unreachable!())?;
     assert_eq!(registry.0.load(Ordering::Relaxed), 6);
-    assert_eq!(plan.estimated_physical_rows(), 6);
+    assert_eq!(plan.row_domain().estimated_rows(), 6);
     Ok(())
 }
 
@@ -517,7 +526,10 @@ fn inspecting_an_expansion_before_publication_counts_its_pruning_once() -> Vorte
         .expect("resident expansion")?;
     assert_eq!(expansion.static_zones_pruned, 1);
     assert_eq!(counts.static_zones(), 0);
-    assert_eq!(expansion.into_plan(&request).estimated_physical_rows(), 0);
+    assert_eq!(
+        expansion.into_plan(&request).row_domain().estimated_rows(),
+        0
+    );
     assert_eq!(counts.static_zones(), 1);
     Ok(())
 }

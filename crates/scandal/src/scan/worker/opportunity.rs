@@ -113,9 +113,10 @@ impl ScanWorker {
                             fields.preview_reads(field, *row_count, live)
                         }
                     }
-                    Plan::Lazy(node) if node.has_exact_physical_rows() => {
-                        node.preview_reads(field, node.estimated_physical_rows(), live)
-                    }
+                    Plan::Lazy(node) => node
+                        .row_domain()
+                        .exact_rows()
+                        .and_then(|rows| node.preview_reads(field, rows, live)),
                     _ => None,
                 };
                 // Unknown targets retain the existing size heuristic. A known
@@ -228,8 +229,7 @@ impl ScanWorker {
 
     pub(super) fn leaf_row_elem_bytes(data: &Plan, filter_cols: &ColMask) -> u64 {
         match data {
-            Plan::WithFileMetadata { data, .. }
-            | Plan::Zoned { data, .. }
+            Plan::Zoned { data, .. }
             | Plan::Indexed { data, .. }
             | Plan::Selected { data, .. }
             | Plan::Deleted { data, .. } => Self::leaf_row_elem_bytes(data, filter_cols),

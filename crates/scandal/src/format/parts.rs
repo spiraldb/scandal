@@ -112,8 +112,8 @@ impl PartitionSequence {
         self.selected(&selection)
             .map(|part| {
                 let part = part?;
-                let plan = part.partition_plan(None)?;
-                if plan.estimated_physical_rows() != part.parent_row_span.row_count() {
+                let (plan, count) = part.resolve(None)?;
+                if count != part.parent_row_span.row_count() {
                     vortex_bail!("requested partition {} was pruned", part.index);
                 }
                 Ok(PlanPart {
@@ -130,20 +130,20 @@ impl PartitionSequence {
 fn validate_addresses(parts: &[PlanPart], extent: u64, dense: bool) -> VortexResult<()> {
     let mut end = 0;
     for part in parts {
-        if part.parent_row_range.start < end
+        let domain = part.plan.row_domain();
+        if part.parent_row_range.start > part.parent_row_range.end
+            || part.parent_row_range.start < end
             || (dense && part.parent_row_range.start != end)
             || part.parent_row_range.end > extent
             || part
                 .parent_row_range
                 .end
                 .checked_sub(part.parent_row_range.start)
-                != Some(part.plan.estimated_physical_rows())
-            || !part.plan.has_exact_physical_rows()
+                != domain.exact_rows()
         {
             vortex_bail!(
-                "invalid row-address mapping {:?} for {} rows in domain 0..{extent}",
-                part.parent_row_range,
-                part.plan.estimated_physical_rows()
+                "invalid row-address mapping {:?} for {domain:?} in domain 0..{extent}",
+                part.parent_row_range
             );
         }
         end = part.parent_row_range.end;
@@ -183,14 +183,27 @@ impl Plan {
         concurrency: usize,
     ) -> VortexResult<Vec<PlanPart>> {
         self.validate_file_deletes(request.deletes())?;
-        if request.requires_positions() && !self.has_exact_physical_rows() {
+        self.expand_in_domain(self.row_domain().exact_rows(), request, io, concurrency)
+            .await
+    }
+
+    async fn expand_in_domain(
+        self: &Arc<Self>,
+        extent: Option<u64>,
+        request: &ExpansionRequest,
+        io: &mut IoCx<'_>,
+        concurrency: usize,
+    ) -> VortexResult<Vec<PlanPart>> {
+        if request.requires_positions() && extent.is_none() {
             vortex_bail!("row addresses require exact physical extent before expansion");
         }
         match self.execution_data().as_ref() {
             Self::Lazy(node) => {
-                let parts = node.expand_parts(request, io).await?;
-                if request.requires_positions() {
-                    validate_addresses(&parts, self.estimated_physical_rows(), true)?;
+                let parts = expand_node(node.as_ref(), extent, request, io).await?;
+                if request.requires_positions()
+                    && let Some(rows) = extent
+                {
+                    validate_addresses(&parts, rows, true)?;
                 }
                 Ok(parts)
             }
@@ -198,11 +211,10 @@ impl Plan {
             Self::Concat(sequence) if sequence.expand_by_ordinal() => {
                 expand_children(sequence.files(), request, io, concurrency).await
             }
-            _ if self.has_exact_physical_rows() => Ok(vec![PlanPart::whole(
-                Arc::clone(self),
-                self.estimated_physical_rows(),
-            )]),
-            _ => vortex_bail!("cannot place an unresolved physical extent"),
+            _ => match extent {
+                Some(rows) => Ok(vec![PlanPart::whole(Arc::clone(self), rows)]),
+                None => vortex_bail!("cannot place an unresolved physical extent"),
+            },
         }
     }
 
@@ -228,12 +240,19 @@ impl Plan {
                 vortex_bail!("requested row outside physical domain 0..{extent}");
             }
             let located = match self.execution_data().as_ref() {
-                Self::Lazy(node) => node.locate_rows(rows),
+                Self::Lazy(node) => {
+                    let located = node.locate_rows(rows);
+                    if let Some(parts) = &located {
+                        validate_addresses(parts, extent, false)?;
+                    }
+                    located
+                }
+                // Partition resolution has already checked each child's exact
+                // extent against the validated span of the original index.
                 Self::Concat(sequence) => Some(sequence.locate_rows(rows)?),
                 _ => None,
             };
             if let Some(parts) = located {
-                validate_addresses(&parts, extent, false)?;
                 for &row in rows {
                     if PlanPart::locate(&parts, row).is_none() {
                         vortex_bail!("locator omitted requested physical row {row}");
@@ -244,6 +263,9 @@ impl Plan {
                     .map(|part| Ok((part.plan, Some(RowSpan::new(part.parent_row_range)))));
                 return expand_children(placed, request, io, concurrency).await;
             }
+            return self
+                .expand_in_domain(Some(extent), request, io, concurrency)
+                .await;
         }
         self.expand_parts(request, io, concurrency).await
     }
@@ -320,8 +342,13 @@ async fn expand_children(
                 Plan::Lazy(node) => {
                     let scope = io.child_scope();
                     let mut session = scope.session();
-                    node.expand_parts(request, &mut IoCx::new(&scope, &mut session))
-                        .await?
+                    expand_node(
+                        node.as_ref(),
+                        extent,
+                        request,
+                        &mut IoCx::new(&scope, &mut session),
+                    )
+                    .await?
                 }
                 _ => {
                     let rows = extent.ok_or_else(|| vortex_err!("unknown physical extent"))?;
@@ -363,17 +390,21 @@ async fn expand_children(
     Ok(result)
 }
 
-/// Expands `node` for `request` as one part covering all its rows.
-pub(crate) async fn expand_whole<N: LazyNode + ?Sized>(
-    node: &N,
+/// An ordinary file uses the already observed extent, even across the await.
+async fn expand_node(
+    node: &dyn LazyNode,
+    extent: Option<u64>,
     request: &ExpansionRequest,
     io: &mut IoCx<'_>,
 ) -> VortexResult<Vec<PlanPart>> {
-    if !node.has_exact_physical_rows() {
-        vortex_bail!("an estimated node must establish its physical extent in expand_parts");
+    if let Some(parts) = node.expand_parts(request, io) {
+        return parts.await;
     }
+    let Some(rows) = extent else {
+        vortex_bail!("an estimated node must establish its physical extent in expand_parts");
+    };
     let plan = node.expand(request, io).await?;
-    Ok(vec![PlanPart::whole(plan, node.estimated_physical_rows())])
+    Ok(vec![PlanPart::whole(plan, rows)])
 }
 
 #[cfg(test)]

@@ -484,7 +484,7 @@ fn pruned_struct_reuses_splits_and_clips_only_boundary_chunks() -> VortexResult<
                 expected
             );
             assert_eq!(
-                seq.partition_plan(idx, None)?.estimated_physical_rows(),
+                seq.partition_plan(idx, None)?.row_domain().estimated_rows(),
                 expected.end - expected.start
             );
         }
@@ -502,7 +502,7 @@ fn pruned_struct_reuses_splits_and_clips_only_boundary_chunks() -> VortexResult<
         let empty = view
             .with_row_window(Some(start + 1..start + 1))
             .lower(&layout)?;
-        assert_eq!(empty.estimated_physical_rows(), 0);
+        assert_eq!(empty.row_domain().estimated_rows(), 0);
     }
     // A larger target changes the partition even with the same layout and shared state.
     let large = cx

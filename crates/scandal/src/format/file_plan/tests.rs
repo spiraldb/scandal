@@ -15,8 +15,8 @@ use crate::format::{ExpansionRequest, ScanRequirements, ZoneAnswers, ZoneGrain};
 use crate::io::{IoLimits, IoScheduler};
 use crate::operator::scan::ScanRequest;
 use crate::plan::{
-    AggRequest, ConstantLeaf, EvidenceView, FieldId, IoCx, LazyNode, MetadataRequest, Plan, RowSet,
-    SchemaProjection,
+    AggRequest, ConstantEvidenceSource, ConstantLeaf, DeleteSource, EvidenceView, FieldId, IoCx,
+    LazyNode, MetadataRequest, Plan, RowSet, SchemaProjection,
 };
 use crate::scan::{Scan, ScanOrder, ScanWorkerProgress};
 use crate::split::{ResolvedDeleteSource, WindowedPlan};
@@ -34,12 +34,8 @@ impl LazyNode for Footer {
         true
     }
 
-    fn estimated_physical_rows(&self) -> u64 {
-        4
-    }
-
-    fn has_exact_physical_rows(&self) -> bool {
-        true
+    fn row_domain(&self) -> crate::RowDomain {
+        crate::RowDomain::Exact(4)
     }
 
     fn dtype(&self) -> &DType {
@@ -109,7 +105,7 @@ fn file_answers_stay_with_the_original_rows_and_execution_visits_only_data() -> 
         NullCount.bind(EmptyOptions),
     ))];
     let ask = |p: &Plan| p.zone_aggregates(&questions, ZoneGrain::Finest);
-    assert!(matches!(plan.evidence(), EvidenceView::FileMetadata(_)));
+    assert!(matches!(plan.evidence(), EvidenceView::Zoned { .. }));
     assert!(plan.has_membership_index(FieldId(0)));
     assert!(plan.exact_summary(&AggRequest::row_count()).is_none());
     assert!(!plan.has_lazy_nodes());
@@ -149,7 +145,7 @@ fn file_answers_stay_with_the_original_rows_and_execution_visits_only_data() -> 
     }
     assert_eq!(count, 4);
 
-    let Plan::WithFileMetadata { data, .. } = Arc::make_mut(&mut plan) else {
+    let Plan::Zoned { data, .. } = Arc::make_mut(&mut plan) else {
         unreachable!()
     };
     *data = ConstantLeaf::new(Scalar::from(42_i64), 4).into_plan();
@@ -241,4 +237,86 @@ fn projection_rebinds_only_unchanged_columns_and_preserves_real_opens() -> Vorte
         Plan::Lazy(_)
     ));
     Ok(())
+}
+
+#[test]
+fn resident_answers_and_runtime_partitions_compose_in_either_order() -> VortexResult<()> {
+    let host = build_request(&KEY, true);
+    let request = host.for_expansion(EvidenceEvaluator::default_session());
+    let questions = [MetadataRequest::Exact(AggRequest::root(
+        KEY,
+        NullCount.bind(EmptyOptions),
+    ))];
+    let attach = |data| {
+        ExpandedFile::new(data)
+            .with_file_zones(&request, || footer(KEY))
+            .plan
+    };
+    let constant = |data| ConstantEvidenceSource::wrap(data, [(FieldId(0), Scalar::from(7_i64))]);
+    let data = ConstantLeaf::new(Scalar::from(7_i64), 4).into_plan();
+    assert!(
+        constant(data.clone())
+            .zone_aggregates(&questions, ZoneGrain::Reorderable)
+            .is_none()
+    );
+    for plan in [attach(constant(data.clone())), constant(attach(data))] {
+        for grain in [ZoneGrain::Finest, ZoneGrain::Reorderable] {
+            let answers = plan
+                .zone_aggregates(&questions, grain)
+                .expect("footer grain");
+            assert_eq!(answers.zone_row_counts.as_slice(), &[1, 3]);
+        }
+        assert!(plan.has_membership_index(FieldId(0)));
+        let Plan::Zoned { data, zones } = plan.execution_data().as_ref() else {
+            panic!("resident answers hid the executable partition")
+        };
+        assert!(zones.partition(data).is_some());
+        let deletes: Arc<dyn DeleteSource> =
+            Arc::new(ResolvedDeleteSource::new(RowSet::from_range(1..2)));
+        let deleted = plan.with_file_deletes(Some(&deletes), 0)?;
+        assert!(
+            deleted
+                .zone_aggregates(&questions, ZoneGrain::Finest)
+                .is_none()
+        );
+        assert!(deleted.exact_summary(&AggRequest::row_count()).is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn executable_zones_cannot_follow_a_replaced_child_or_guess_lazy_visibility() {
+    let questions = [MetadataRequest::Exact(AggRequest::root(
+        KEY,
+        NullCount.bind(EmptyOptions),
+    ))];
+    let value = Scalar::from(4_i64);
+    let data = ConstantLeaf::new(value.clone(), 4).into_plan();
+    let mut plan = ConstantEvidenceSource::wrap(data, [(FieldId(0), value.clone())]);
+    let ask = |p: &Plan| p.zone_aggregates(&questions, ZoneGrain::Finest);
+    assert_eq!(ask(&plan).unwrap().zone_row_counts.as_slice(), &[4]);
+    let Plan::Zoned { data, .. } = Arc::make_mut(&mut plan) else {
+        unreachable!()
+    };
+    *data = rows();
+    assert!(ask(&plan).is_none());
+    assert!(matches!(plan.execution_data().as_ref(), Plan::Concat(_)));
+
+    let lazy = Arc::new(Plan::Lazy(Arc::new(Footer {
+        dtype: KEY,
+        lengths: vec![],
+    })));
+    assert!(
+        ask(&ConstantEvidenceSource::wrap(
+            lazy,
+            [(FieldId(0), value.clone())]
+        ))
+        .is_none()
+    );
+    let opaque = Arc::new(Plan::Deleted {
+        data: rows(),
+        deletes: Arc::new(ResolvedDeleteSource::new(RowSet::from_range(0..1))),
+    });
+    let restricted = ConstantEvidenceSource::wrap(opaque, [(FieldId(0), value)]);
+    assert!(ask(&restricted).is_none());
 }

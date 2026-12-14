@@ -11,7 +11,10 @@ pub(in crate::scan::worker) struct Sources {
 }
 
 impl Sources {
-    pub(in crate::scan::worker) fn gather(plan: &Arc<Plan>) -> (Self, Arc<Plan>) {
+    pub(in crate::scan::worker) fn gather(
+        plan: &Arc<Plan>,
+        rows: Option<u64>,
+    ) -> (Self, Arc<Plan>) {
         let (indexes, data) = plan.detach_indexes();
         let mut child = &data;
         let mut sources = Self {
@@ -20,11 +23,11 @@ impl Sources {
         };
         while let Plan::Zoned { data, zones } = child.as_ref() {
             child = data;
-            if !data.has_exact_physical_rows() {
+            let Some(zones) = zones.partition(data) else {
                 continue;
-            }
+            };
             let bounds = zones.zone_bounds();
-            if !bounds.is_empty() && bounds.covers_plan(data) {
+            if !bounds.is_empty() && rows.is_some_and(|count| bounds.covers(count)) {
                 sources.zones = Some((zones.clone(), bounds));
                 break;
             }

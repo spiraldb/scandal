@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use futures::future::BoxFuture;
 use vortex_array::IntoArray;
@@ -21,15 +22,13 @@ use crate::split::ResolvedDeleteSource;
 const KEY: DType = DType::Primitive(PType::I64, Nullability::Nullable);
 
 #[derive(Debug)]
-struct File(RowDomain, ZoneAnswers);
+struct File(RowDomain, ZoneAnswers, Option<Arc<AtomicU64>>);
 
 impl LazyNode for File {
-    fn estimated_physical_rows(&self) -> u64 {
-        self.0.estimated_rows()
-    }
-
-    fn has_exact_physical_rows(&self) -> bool {
-        self.0.exact_rows().is_some()
+    fn row_domain(&self) -> RowDomain {
+        self.2
+            .as_ref()
+            .map_or(self.0, |n| RowDomain::Exact(n.load(Ordering::Relaxed)))
     }
 
     fn dtype(&self) -> &DType {
@@ -56,7 +55,7 @@ fn file(domain: RowDomain, rows: &[u64]) -> Arc<Plan> {
         columns: vec![ConstantArray::new(unknown, rows.len()).into_array()],
         fine: true,
     };
-    Arc::new(Plan::Lazy(Arc::new(File(domain, answers))))
+    Arc::new(Plan::Lazy(Arc::new(File(domain, answers, None))))
 }
 
 #[test]
@@ -95,7 +94,7 @@ fn malformed_zone_tables_cannot_prove_a_partition() {
     assert!(ask(&file(full, &[])).is_none());
 
     let mut answers = ask(&file(full, &[u64::MAX])).expect("one valid zone");
-    let malformed = |table| Plan::Lazy(Arc::new(File(full, table)));
+    let malformed = |table| Plan::Lazy(Arc::new(File(full, table, None)));
     answers.zone_row_counts = [1, u64::MAX - 1].into_iter().collect();
     assert!(ask(&malformed(answers.clone())).is_none());
     answers.columns[0] = ConstantArray::new(Scalar::null(KEY), 2).into_array();
@@ -156,10 +155,10 @@ fn restricted_partitions_preserve_bounds_but_invalidate_exact_extrema() -> Vorte
             input.clone(),
             vec![Some(stats)],
         )?;
-        Ok(Arc::new(Plan::Zoned {
-            data: ConstantLeaf::new(value, 2).into_plan(),
-            zones: Arc::new(Resident(Arc::new(facts))),
-        }))
+        Ok(Arc::new(Plan::zoned(
+            ConstantLeaf::new(value, 2).into_plan(),
+            Arc::new(Resident(Arc::new(facts))),
+        )))
     };
     let left = partition(7, true)?;
     let right = partition(4, false)?;
@@ -247,4 +246,28 @@ fn mixed_zone_table_finalizes_sum_without_losing_bounds() -> VortexResult<()> {
     .answer(&questions, &dtype)?;
     assert!(answers.covers(&questions, 3));
     Ok(())
+}
+
+#[test]
+fn a_stable_total_cannot_move_a_cached_partition_boundary() {
+    let request = [MetadataRequest::Exact(AggRequest::root(
+        KEY,
+        NullCount.bind(EmptyOptions),
+    ))];
+    let left = Arc::new(AtomicU64::new(3));
+    let right = Arc::new(AtomicU64::new(4));
+    let child = |extent, length| {
+        let answer = file(RowDomain::Exact(length), &[length])
+            .zone_aggregates(&request, ZoneGrain::Finest)
+            .unwrap();
+        Arc::new(Plan::Lazy(Arc::new(File(
+            RowDomain::Estimated(0),
+            answer,
+            Some(extent),
+        ))))
+    };
+    let plan = Plan::from_partitions(KEY, vec![child(left.clone(), 2), child(right.clone(), 5)]);
+    left.store(2, Ordering::Relaxed);
+    right.store(5, Ordering::Relaxed);
+    assert!(plan.zone_aggregates(&request, ZoneGrain::Finest).is_none());
 }

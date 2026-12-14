@@ -1,12 +1,12 @@
 //! [`ExpandedFile`]: what a format's file node learns expanding itself, turned into the plan the
 //! scan sees.
 
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 
 use vortex_error::{VortexResult, vortex_bail};
 
-use super::{ExpansionRequest, ZoneAnswers, ZoneGrain, ZonePruningCounters};
-use crate::plan::{FieldId, IoCx, LazyNode, MetadataRequest, Plan, SchemaProjection};
+use super::{ExpansionRequest, ZonePruningCounters};
+use crate::plan::{IoCx, LazyNode, Plan, ZoneBinding};
 
 #[cfg(test)]
 mod tests;
@@ -42,10 +42,10 @@ impl ExpandedFile {
     ) -> VortexResult<Self> {
         request.validate_delete_support(node)?;
         let expected = if request.requires_positions() {
-            if !node.has_exact_physical_rows() {
+            let Some(rows) = node.row_domain().exact_rows() else {
                 vortex_bail!("positional expansion requires exact physical rows");
-            }
-            Some(node.estimated_physical_rows())
+            };
+            Some(rows)
         } else {
             None
         };
@@ -53,7 +53,7 @@ impl ExpandedFile {
         let counted = request.clone().with_pruned(Arc::clone(&pruned));
         let plan = node.expand(&counted, io).await?;
         if let Some(rows) = expected {
-            plan.check_extent(rows)?;
+            plan.row_domain().check_extent(rows)?;
         }
         let (static_zones_pruned, dynamic_zones_pruned) =
             (pruned.static_zones(), pruned.dynamic_zones());
@@ -84,22 +84,18 @@ impl ExpandedFile {
             return self;
         }
         let provider = file();
-        if !provider.has_exact_physical_rows()
-            || self.plan.row_domain().exact_rows() != Some(provider.estimated_physical_rows())
+        let Some(rows) = provider.row_domain().exact_rows() else {
+            return self;
+        };
+        if self.plan.row_domain().exact_rows() != Some(rows)
             || provider.dtype() != self.plan.dtype()
         {
             return self;
         }
-        self.with_retained_zones(Arc::new(FooterZones(provider)))
-    }
-
-    /// Attach answers constructed from exactly the retained children in output order.
-    /// The provider must use those children's schema, visibility and coordinates.
-    /// For a provider over the original file, use [Self::with_file_zones] instead.
-    #[must_use]
-    pub fn with_retained_zones(mut self, provider: Arc<dyn FileZoneSource>) -> Self {
-        self.plan = FileZoneMetadata::attach(self.plan, provider);
-        self
+        Self {
+            plan: ZoneBinding::resident(self.plan, provider),
+            ..self
+        }
     }
 
     /// Credit pruning to the request once, when handing the plan to the scan.
@@ -107,139 +103,5 @@ impl ExpandedFile {
     pub fn into_plan(self, request: &ExpansionRequest) -> Arc<Plan> {
         request.record_pruned(self.static_zones_pruned, self.dynamic_zones_pruned);
         self.plan
-    }
-}
-
-/// Resident questions about one physical sequence. There is no open operation.
-pub trait FileZoneSource: std::fmt::Debug + Send + Sync {
-    fn zone_aggregates(
-        &self,
-        requests: &[MetadataRequest],
-        grain: ZoneGrain,
-    ) -> Option<ZoneAnswers>;
-    fn has_membership_index(&self, _column: FieldId) -> bool {
-        false
-    }
-}
-
-#[derive(Debug)]
-struct FooterZones(Arc<dyn LazyNode>);
-
-impl FileZoneSource for FooterZones {
-    fn zone_aggregates(
-        &self,
-        requests: &[MetadataRequest],
-        grain: ZoneGrain,
-    ) -> Option<ZoneAnswers> {
-        self.0.zone_aggregates(requests, grain)
-    }
-    fn has_membership_index(&self, column: FieldId) -> bool {
-        self.0.has_membership_index(column)
-    }
-}
-
-#[derive(Debug)]
-struct ProjectedZones {
-    source: Arc<dyn FileZoneSource>,
-    projection: Arc<SchemaProjection>,
-}
-
-impl FileZoneSource for ProjectedZones {
-    fn zone_aggregates(
-        &self,
-        requests: &[MetadataRequest],
-        grain: ZoneGrain,
-    ) -> Option<ZoneAnswers> {
-        self.source
-            .zone_aggregates(&self.projection.rebind_zones(requests)?, grain)
-    }
-    fn has_membership_index(&self, column: FieldId) -> bool {
-        self.projection
-            .unchanged_column(column)
-            .is_some_and(|physical| self.source.has_membership_index(physical))
-    }
-}
-
-/// Retained zone answers are valid only for the plan they accompanied.
-#[derive(Clone, Debug)]
-pub struct FileZoneMetadata {
-    provider: Arc<dyn FileZoneSource>,
-    // A public enum can be mutably destructured even with a non-exhaustive
-    // variant. Do not expose evidence if its data has been replaced.
-    owner: Weak<Plan>,
-}
-
-impl FileZoneMetadata {
-    fn attach(data: Arc<Plan>, provider: Arc<dyn FileZoneSource>) -> Arc<Plan> {
-        if !data.has_exact_physical_rows() {
-            return data;
-        }
-        Arc::new(Plan::WithFileMetadata {
-            metadata: Self {
-                provider,
-                owner: Arc::downgrade(&data),
-            },
-            data,
-        })
-    }
-
-    pub(crate) fn describes(&self, data: &Arc<Plan>) -> bool {
-        std::ptr::eq(self.owner.as_ptr(), Arc::as_ptr(data))
-    }
-
-    /// Answers must have the requested column types and cover every file row.
-    #[must_use]
-    pub(crate) fn zone_aggregates(
-        &self,
-        requests: &[MetadataRequest],
-        grain: ZoneGrain,
-    ) -> Option<ZoneAnswers> {
-        self.provider.zone_aggregates(requests, grain)
-    }
-
-    #[must_use]
-    pub(crate) fn has_membership_index(&self, column: FieldId) -> bool {
-        self.provider.has_membership_index(column)
-    }
-}
-
-impl Plan {
-    /// The first executable node. Only skip resident file metadata here.
-    /// Evidence, visibility and real opens still require their own admission.
-    pub(crate) fn execution_data(self: &Arc<Self>) -> &Arc<Self> {
-        let mut plan = self;
-        while let Self::WithFileMetadata { data, .. } = plan.as_ref() {
-            plan = data;
-        }
-        plan
-    }
-}
-
-impl SchemaProjection {
-    /// Only a position-preserving file projection may translate resident
-    /// questions. A genuinely deferred child remains deferred.
-    pub(super) fn apply_file(
-        self: &Arc<Self>,
-        plan: &Arc<Plan>,
-        request: &ExpansionRequest,
-    ) -> VortexResult<Arc<Plan>> {
-        let Plan::WithFileMetadata { data, metadata } = plan.as_ref() else {
-            return self.apply(plan);
-        };
-        let projected = self.apply(data)?;
-        if request.requirements().finest_zones.is_empty()
-            || request.allows_open_pruning()
-            || request.deletes().is_some()
-            || !metadata.describes(data)
-        {
-            return Ok(projected);
-        }
-        Ok(FileZoneMetadata::attach(
-            projected,
-            Arc::new(ProjectedZones {
-                source: Arc::clone(&metadata.provider),
-                projection: Arc::clone(self),
-            }),
-        ))
     }
 }

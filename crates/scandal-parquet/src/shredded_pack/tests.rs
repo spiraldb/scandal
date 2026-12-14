@@ -102,7 +102,7 @@ fn scan_parquet_bytes(
             }
         }
     }
-    let aggs = if matches!(scan.emit(), scandal::plan::Emit::Aggregate(_)) {
+    let aggs = if scan.emit().is_scalar_aggregate() {
         worker.finish_aggregates()?
     } else {
         Vec::new()

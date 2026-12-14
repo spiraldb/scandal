@@ -71,7 +71,7 @@ fn only_file_relative_deletes_allow_pruning_whole_zones() {
 fn whole_node_summary_requires_proof_for_every_row() {
     let request = ScanRequest::new(
         Some(lit(false)),
-        crate::plan::Emit::Aggregate(vec![AggRequest::row_count()]),
+        crate::plan::Emit::scalar_aggregate(vec![AggRequest::row_count()]),
     )
     .for_expansion(crate::compile::EvidenceEvaluator::default_session());
     let program = Arc::clone(request.program());

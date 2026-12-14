@@ -43,13 +43,13 @@ pub struct UnnestMaskSplit {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScanMasks {
     pub filter_cols: Vec<ColMask>,
-    pub project_cols: ColMask,
-    pub agg_cols: ColMask,
+    /// Inputs needed after filtering, including both grouping keys and measures.
+    pub output_cols: ColMask,
     pub total_cols: ColMask,
 }
 
 impl ScanMasks {
-    /// Computes `filter_cols[i]`, `project_cols`, `agg_cols`, and `total_cols` from open
+    /// Computes `filter_cols[i]`, `output_cols`, and `total_cols` from open
     /// `BoundExpression` conjuncts and `Emit`.
     #[must_use]
     pub fn compute_for_emit(conjuncts: &[BoundExpression], emit: &Emit) -> Self {
@@ -72,13 +72,13 @@ impl ScanMasks {
             filter_cols.push(Self::masks_to_col_mask(&c_masks, root_dt));
         }
 
-        let (project_cols, agg_cols) = match emit {
+        let output_masks = match emit {
             Emit::Project(proj_expr) => {
                 // An empty mask names no fields. The projection expression
                 // still determines whether the root or its validity is owed.
                 // Only the final projection can synthesize an empty required
                 // struct. A nested Select still expects its typed input.
-                let masks = match explicit_project_masks {
+                match explicit_project_masks {
                     Some(masks) if !masks.is_empty() => Cow::Borrowed(masks),
                     _ if proj_expr.as_opt::<Select>().is_some()
                         && proj_expr.child(0).is_root()
@@ -91,45 +91,21 @@ impl ScanMasks {
                         Cow::Borrowed(&[][..])
                     }
                     _ => Cow::Owned(Self::referenced_field_masks(proj_expr)),
-                };
-                Self::merge_masks(&mut union_masks, &mut union_all, &masks);
-                (
-                    Self::masks_to_col_mask(&masks, root_dt),
-                    ColMask::from_indices(Vec::new()),
-                )
+                }
             }
-            Emit::Aggregate(requests) => {
-                let a_masks = Self::aggregate_masks(requests);
-                Self::merge_masks(&mut union_masks, &mut union_all, &a_masks);
-                let agg_cm = Self::masks_to_col_mask(&a_masks, root_dt);
-                (ColMask::from_indices(Vec::new()), agg_cm)
-            }
-            Emit::GroupBy { keys, aggs } => {
-                let mut g_masks: Vec<FieldMask> = Vec::new();
-                let mut g_all = false;
+            Emit::Aggregate { keys, measures } => {
+                let mut masks = Vec::new();
+                let mut all = false;
                 for key in keys {
-                    let k_masks = Self::referenced_field_masks(key);
-                    Self::merge_masks(&mut g_masks, &mut g_all, &k_masks);
+                    Self::merge_masks(&mut masks, &mut all, &Self::referenced_field_masks(key));
                 }
-                for req in aggs {
-                    let r_masks = req.referenced_field_masks();
-                    Self::merge_masks(&mut g_masks, &mut g_all, &r_masks);
-                }
-                Self::merge_masks(&mut union_masks, &mut union_all, &g_masks);
-                let gb_cm = if g_all {
-                    ColMask::all()
-                } else {
-                    Self::masks_to_col_mask(&g_masks, root_dt)
-                };
-                (gb_cm, ColMask::from_indices(Vec::new()))
+                Self::merge_masks(&mut masks, &mut all, &Self::aggregate_masks(measures));
+                Cow::Owned(masks)
             }
-            Emit::Unnest(spec) => {
-                let split = Self::split_unnest_masks(spec);
-                Self::merge_masks(&mut union_masks, &mut union_all, &split.physical_root_masks);
-                let unnest_cm = Self::masks_to_col_mask(&split.physical_root_masks, root_dt);
-                (unnest_cm, ColMask::from_indices(Vec::new()))
-            }
+            Emit::Unnest(spec) => Cow::Owned(Self::split_unnest_masks(spec).physical_root_masks),
         };
+        Self::merge_masks(&mut union_masks, &mut union_all, &output_masks);
+        let output_cols = Self::masks_to_col_mask(&output_masks, root_dt);
 
         let total_cols = if union_all {
             ColMask::all()
@@ -139,31 +115,8 @@ impl ScanMasks {
 
         Self {
             filter_cols,
-            project_cols,
-            agg_cols,
+            output_cols,
             total_cols,
-        }
-    }
-
-    /// Returns the column selector required on surviving rows (`project_cols` for `Emit::Project`,
-    /// `agg_cols` for `Emit::Aggregate`).
-    #[inline]
-    #[must_use]
-    pub const fn decode_cols(&self, is_aggregate: bool) -> &ColMask {
-        if is_aggregate {
-            &self.agg_cols
-        } else {
-            &self.project_cols
-        }
-    }
-
-    /// Returns the active post-filter decode columns.
-    #[must_use]
-    pub fn project_and_agg_cols(&self, aggregates: &[AggRequest]) -> ColMask {
-        if aggregates.is_empty() {
-            self.project_cols.clone()
-        } else {
-            self.agg_cols.clone()
         }
     }
 
@@ -223,28 +176,23 @@ impl ScanMasks {
                 return Some(dt);
             }
         }
-        if let Emit::Aggregate(reqs) = emit {
-            for req in reqs {
-                if let Some(inp) = &req.input
-                    && let Some(dt) = Self::find_root_in_expr(inp)
-                {
-                    return Some(dt);
-                }
-            }
-        }
-        None
+        Self::aggregate_root_dtype(emit)
     }
 
-    fn find_root_in_expr(expr: &BoundExpression) -> Option<&DType> {
+    pub(super) fn aggregate_root_dtype(emit: &Emit) -> Option<&DType> {
+        let Emit::Aggregate { keys, measures } = emit else {
+            return None;
+        };
+        keys.iter()
+            .chain(measures.iter().filter_map(|req| req.input.as_ref()))
+            .find_map(Self::find_root_in_expr)
+    }
+
+    pub(super) fn find_root_in_expr(expr: &BoundExpression) -> Option<&DType> {
         if expr.is_root() {
             return Some(expr.dtype());
         }
-        for child in expr.children() {
-            if let Some(dt) = Self::find_root_in_expr(child) {
-                return Some(dt);
-            }
-        }
-        None
+        expr.children().iter().find_map(Self::find_root_in_expr)
     }
 
     fn aggregate_masks<'a>(requests: impl IntoIterator<Item = &'a AggRequest>) -> Vec<FieldMask> {

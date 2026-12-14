@@ -614,7 +614,7 @@ fn try_rewrite_topk_probe(
     }
 
     if scandal.has_row_address()
-        || !scandal.table().plan().has_exact_physical_rows()
+        || scandal.table().plan().row_domain().exact_rows().is_none()
         || scandal.output_ordering().is_some()
         || scandal.is_lazy_files()
         || scandal.nested_field_masks().is_some()

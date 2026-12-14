@@ -53,8 +53,7 @@ impl Preview {
                 }
                 self.single_segment &= self.reads.len() <= start + 1;
             }
-            Plan::WithFileMetadata { data, .. }
-            | Plan::Zoned { data, .. }
+            Plan::Zoned { data, .. }
             | Plan::Indexed { data, .. }
             | Plan::Selected { data, .. }
             | Plan::Deleted { data, .. } => {
@@ -89,7 +88,7 @@ impl Preview {
                 // Reject oversized whole-domain previews without even
                 // opening the first partition. Sparse selections can seek.
                 if seq.partition_count() > self.remaining
-                    && rows.len() == seq.domain().exact_rows()?
+                    && rows.len() == seq.row_domain().exact_rows()?
                 {
                     return None;
                 }

@@ -46,7 +46,7 @@ impl Plan {
     /// Candidates affect scheduling only. Runs always partition the full input.
     ///
     /// Group stored descriptors and slice on-demand sources without opening any child.
-    /// Splitting a sequence drops root `Zoned`, `Indexed` and `WithFileMetadata` wrappers
+    /// Splitting a sequence drops root `Zoned` and `Indexed` wrappers
     /// because they describe the whole input. Other plans stay intact. Expand directories
     /// with unknown physical boundaries before requesting runs.
     pub fn split_runs(
@@ -60,9 +60,8 @@ impl Plan {
             .ok_or_else(|| vortex_err!("splitting runs requires exact physical positions"))?;
         let whole = || Ok(vec![(Arc::clone(self), 0..total)]);
         let mut data = self;
-        while let Self::Zoned { data: child, .. }
-        | Self::Indexed { data: child, .. }
-        | Self::WithFileMetadata { data: child, .. } = data.as_ref()
+        while let Self::Zoned { data: child, .. } | Self::Indexed { data: child, .. } =
+            data.as_ref()
         {
             data = child;
         }
@@ -129,7 +128,7 @@ impl PartitionSource for SequenceSlice {
 
     fn row_index(&self) -> Option<&dyn PartitionRowIndex> {
         self.sequence
-            .domain()
+            .row_domain()
             .exact_rows()
             .map(|_| self as &dyn PartitionRowIndex)
     }

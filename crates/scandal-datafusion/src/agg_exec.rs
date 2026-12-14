@@ -335,15 +335,16 @@ impl ScandalExec {
             agg.push_agg_requests(dtype, &mut requests)?;
         }
         let emit = match key {
-            Some(key) => Emit::GroupBy {
-                keys: vec![
+            Some(key) => Emit::grouped_aggregate(
+                vec![
                     key.bind(dtype)
                         .and_then(|b| b.optimize_recursive())
                         .map_err(vortex_to_df_err)?,
                 ],
-                aggs: requests,
-            },
-            None => Emit::Aggregate(requests),
+                requests,
+            )
+            .map_err(vortex_to_df_err)?,
+            None => Emit::scalar_aggregate(requests),
         };
         // Set union is exact. DataFusion also permits floating reductions to
         // round differently across batch boundaries and parallel partitions.

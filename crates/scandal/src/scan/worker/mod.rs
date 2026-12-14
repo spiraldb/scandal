@@ -77,7 +77,7 @@ use crate::plan::{
 use crate::scan::AccumulatorSet;
 use crate::scan::agg::PartialWindow;
 use crate::scan::compute::ComputeTask;
-use crate::scan::driver::{DeferredInputProgressGuard, OrderedBatch};
+use crate::scan::driver::{DeferredInputProgressGuard, OrderedBatch, ResultDelivery};
 use crate::scan::planner::expansion::DeleteAction;
 use crate::scan::planner::fields::ProjectInput;
 use crate::split::WindowedPlan;
@@ -439,6 +439,7 @@ impl ScanWorker {
         registration: WorkerRegistration,
         subtree_ranking: Option<SubtreeRanking>,
         root: &Plan,
+        root_domain: crate::RowDomain,
     ) -> Self {
         let shared_scan = &registration.shared_scan;
         let program = shared_scan.request.program();
@@ -447,6 +448,7 @@ impl ScanWorker {
         let wake_queue = Arc::new(WaitQueue::new());
         let mut exec_ctx = ExecutionCtx::new(session.clone());
         let planner = Planner::new(Arc::clone(&shared_scan.request), &session, &mut exec_ctx);
+        let (reduction, reduction_phase) = ReductionOutput::bind(&shared_scan.delivery, &planner);
         Self {
             steal_victim_hint: registration.index.wrapping_add(1),
             root: match root {
@@ -454,18 +456,12 @@ impl ScanWorker {
                 _ => None,
             },
             reduction_row_count: if planner.ordered_reduction {
-                root.row_domain().exact_rows()
+                root_domain.exact_rows()
             } else {
                 None
             },
             compute_issuer: ComputeIssuer::new(shared_scan),
-            reduction_phase: if planner.ordered_reduction {
-                WorkerReductionPhase::AwaitOwner
-            } else if program.is_aggregate() {
-                WorkerReductionPhase::Independent { contributed: false }
-            } else {
-                WorkerReductionPhase::Bypass
-            },
+            reduction_phase,
             planner,
             io_session,
             io_dirty: false,
@@ -478,7 +474,7 @@ impl ScanWorker {
             ready_batches: VecDeque::new(),
             obligation: Obligation::None,
             stats: WorkerStats::default(),
-            reduction: ReductionOutput::new(program, shared_scan.partials.clone()),
+            reduction,
             accumulators: AccumulatorSet::new(program.aggregates()),
             exec_ctx,
             subtree_ranking,
@@ -688,14 +684,18 @@ impl ScanWorker {
             }
             vortex_error::vortex_bail!("cannot collect an incomplete reduction after cancellation");
         }
-        if self.reduction.window().is_some() {
-            vortex_error::vortex_bail!("streamed partials are collected through output batches");
+        if !matches!(
+            self.registration.shared_scan.delivery,
+            ResultDelivery::WorkerAccumulators
+        ) {
+            vortex_error::vortex_bail!("this execution delivers results through output batches");
         }
         self.reduction_phase.collect()?;
         Ok(std::mem::take(&mut self.accumulators))
     }
 
-    /// Finalize the completed worker's partial instead of merging it in the host.
+    /// Finalize one worker's complete input. For multiple contributions,
+    /// merge all states from [`Self::take_accumulators`] before finalizing.
     pub fn finish_aggregates(&mut self) -> VortexResult<Vec<Scalar>> {
         self.take_accumulators()?.finish()
     }

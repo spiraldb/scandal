@@ -54,8 +54,8 @@ impl LazyNode for Source {
     fn dtype(&self) -> &DType {
         &self.dtype
     }
-    fn estimated_physical_rows(&self) -> u64 {
-        0
+    fn row_domain(&self) -> crate::plan::RowDomain {
+        crate::plan::RowDomain::Estimated(0)
     }
     fn metadata_source(&self) -> Option<&dyn MetadataSource> {
         matches!(self.stage, Stage::Descriptor).then_some(self)

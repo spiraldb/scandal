@@ -1100,13 +1100,13 @@ impl ParquetRowGroupFieldSource {
                 .leaf_range(field_id)
                 .is_some_and(|r| r.len() == 1)
         {
-            lowered = Arc::new(Plan::Zoned {
-                data: lowered,
-                zones: Arc::new(crate::stats::ParquetColumnZoneSource::new(
+            lowered = Arc::new(Plan::zoned(
+                lowered,
+                Arc::new(crate::stats::ParquetColumnZoneSource::new(
                     Arc::clone(zones),
                     field_id,
                 )),
-            });
+            ));
         }
         let mut guard = self.cached_fields.write();
         let entry = guard

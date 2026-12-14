@@ -52,17 +52,15 @@ impl FieldBatches {
                 let Some(resolved) = resolve_path_in_plan(plan, &path)? else {
                     continue;
                 };
-                let Plan::Zoned {
-                    data,
-                    zones: evidence,
-                } = resolved.leaf_plan.without_indexes()
-                else {
+                let Some((data, evidence)) = resolved.leaf_plan.zone_partition() else {
                     continue;
                 };
                 if resolved.any_ancestor_nullable
-                    || data.estimated_physical_rows() != plan.estimated_physical_rows()
-                    || !data.has_exact_physical_rows()
-                    || !data.preserves_physical_rows()
+                    || data
+                        .row_domain()
+                        .exact_rows()
+                        .is_none_or(|rows| plan.row_domain().exact_rows() != Some(rows))
+                    || !data.proves_all_rows_visible()
                     || evidence.zone_stat_cost() != Some(EvidenceCost::InMemory)
                 {
                     continue;

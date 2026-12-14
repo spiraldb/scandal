@@ -241,9 +241,7 @@ fn flatten_sorted_chunks<K>(
 ) -> VortexResult<()> {
     match plan.as_ref() {
         Plan::Empty { .. } => {}
-        Plan::WithFileMetadata { data, .. }
-        | Plan::Zoned { data, .. }
-        | Plan::Indexed { data, .. } => {
+        Plan::Zoned { data, .. } | Plan::Indexed { data, .. } => {
             flatten_sorted_chunks(data, file_span, visible, candidates, out)?;
         }
         Plan::Selected { data, restriction } => {

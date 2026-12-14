@@ -127,7 +127,7 @@ fn reverse_directory_subtrees_do_not_require_root_row_addresses() -> VortexResul
     for (i, expected) in children.iter().rev().enumerate() {
         let (local, plan) = run.materialize_child(i, None)?.unwrap();
         assert!(Arc::ptr_eq(&plan, expected));
-        assert_eq!(local, Some(0..expected.estimated_physical_rows()));
+        assert_eq!(local, Some(0..expected.row_domain().estimated_rows()));
     }
     Ok(())
 }

@@ -157,7 +157,7 @@ fn assert_partition(runs: &[super::PlanRun], total: u64, parts: usize) {
     let mut next = 0;
     for (plan, range) in runs {
         assert_eq!(range.start, next);
-        assert_eq!(plan.estimated_physical_rows(), rows(range.clone()));
+        assert_eq!(plan.row_domain().estimated_rows(), rows(range.clone()));
         next = range.end;
     }
     assert_eq!(next, total);
@@ -208,7 +208,8 @@ fn sequence_slices_without_materializing_children() {
                 slice
                     .partition_plan(idx, None)
                     .unwrap()
-                    .estimated_physical_rows(),
+                    .row_domain()
+                    .estimated_rows(),
                 rows(child.clone())
             );
             next = child.end;
@@ -281,7 +282,10 @@ fn sequence_errors_survive_splitting_and_windowing() -> VortexResult<()> {
     let Plan::Concat(PartitionSequence::OnDemand(seq)) = window.as_ref() else {
         vortex_bail!("expected a sequence window");
     };
-    assert_eq!(seq.partition_plan(0, None)?.estimated_physical_rows(), 3);
+    assert_eq!(
+        seq.partition_plan(0, None)?.row_domain().estimated_rows(),
+        3
+    );
     assert_eq!(seq.row_index().unwrap().partition_row_range(1), 3..6);
     assert!(
         matches!(seq.partition_plan(1, None), Err(error) if error.to_string().contains("failed second child"))
@@ -432,15 +436,24 @@ fn discovery_does_not_assign_addresses_to_unindexed_children() -> VortexResult<(
     let Plan::Concat(seq) = plan.as_ref() else {
         panic!()
     };
-    assert_eq!(seq.domain(), RowDomain::Estimated(0));
+    assert_eq!(seq.row_domain(), RowDomain::Estimated(0));
     assert!(!plan.is_proven_empty());
-    assert_eq!(seq.discover(0, None)?.row_domain(), RowDomain::Exact(7));
-    assert!(seq.discover(1, None).is_err());
-    assert!(seq.discover(2, None).is_err());
+    assert_eq!(
+        seq.discover_with_span(0, None)?.0.row_domain(),
+        RowDomain::Exact(7)
+    );
+    assert!(seq.discover_with_span(1, None).is_err());
+    assert!(seq.discover_with_span(2, None).is_err());
     assert!(seq.partition_index_at_row(0).is_none());
     assert!(seq.partition_span(0).is_err());
     assert!(seq.partition_plan(0, None).is_err());
     assert!(plan.split_runs(1, None).is_err());
     assert!(plan.split_runs(2, None).is_err());
     Ok(())
+}
+
+#[test]
+fn stored_boundaries_reject_overflow_after_empty_partitions() {
+    let plans = [u64::MAX, 0, 1].map(|rows| Arc::new(Plan::Leaf(Arc::new(ShapeLeaf(rows)))));
+    assert!(Plan::try_from_partitions(DTYPE.clone(), plans.into()).is_err());
 }

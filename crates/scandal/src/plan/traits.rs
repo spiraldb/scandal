@@ -1139,7 +1139,9 @@ impl ZoneBounds {
     /// Only a complete partition of known physical positions can prove rows absent.
     #[must_use]
     pub fn covers_plan(&self, data: &Plan) -> bool {
-        data.has_exact_physical_rows() && self.covers(data.estimated_physical_rows())
+        data.row_domain()
+            .exact_rows()
+            .is_some_and(|rows| self.covers(rows))
     }
 
     /// Whether the zones form a disjoint partition of exactly this domain.
@@ -1870,17 +1872,13 @@ fn multiply_constant_sum_scalar(val: &Scalar, count: u64, return_dtype: &DType) 
 pub enum Emit {
     /// Emit batches transformed by an open Vortex [`BoundExpression`] (`root()`, `select(...)`, `pack(...)`, or custom `ScalarFnVTable`).
     Project(BoundExpression),
-    /// Reduce surviving rows into open Vortex [`AggregateFnRef`] accumulators (with 0-I/O zone folding).
-    Aggregate(Vec<AggRequest>),
-    /// Emit streaming partial grouped aggregate batches (`StructArray` with columns
-    /// `[k0, ..., a0, ...]`, where `aggs = []` computes `DISTINCT keys`).
-    ///
-    /// Each measure has its [partial state type](AggRequest::partial_dtype).
-    /// A key can occur in multiple batches or rows. Merge its states with
-    /// the corresponding aggregate function before finalizing the result.
-    GroupBy {
+    /// No keys means one global group, even over empty input. Otherwise emit
+    /// partial states only for observed keys. An empty measure list with
+    /// keys requests DISTINCT. Consumers merge states per key (or deduplicate
+    /// keys) across batches and workers before finalization.
+    Aggregate {
         keys: Vec<BoundExpression>,
-        aggs: Vec<AggRequest>,
+        measures: Vec<AggRequest>,
     },
     /// Fused `UNNEST` over a single `List` / `FixedSizeList` column path with two-phase element
     /// zone pruning + filtering, struct subfield pruning, and `RunEnd`-encoded parent columns.
@@ -1888,22 +1886,59 @@ pub enum Emit {
 }
 
 impl Emit {
+    /// Reduce to a single global group. By default each worker retains its state.
+    #[must_use]
+    pub const fn scalar_aggregate(measures: Vec<AggRequest>) -> Self {
+        Self::Aggregate {
+            keys: Vec::new(),
+            measures,
+        }
+    }
+
+    /// Emit batches of keys and [partial states](AggRequest::partial_dtype)
+    /// in columns `[k0, ..., a0, ...]`. Keys may repeat across batches or rows.
+    pub fn grouped_aggregate(
+        keys: Vec<BoundExpression>,
+        measures: Vec<AggRequest>,
+    ) -> VortexResult<Self> {
+        if keys.is_empty() {
+            vortex_bail!("grouped aggregation requires at least one key");
+        }
+        Ok(Self::Aggregate { keys, measures })
+    }
+
     /// Measures in output order for scalar or grouped reductions.
     #[must_use]
     pub fn aggregates(&self) -> &[AggRequest] {
         match self {
+            Self::Aggregate { measures, .. } => measures,
             Self::Project(_) | Self::Unnest(_) => &[],
-            Self::Aggregate(reqs) | Self::GroupBy { aggs: reqs, .. } => reqs,
         }
     }
 
-    /// Returns `true` iff this emit mode reduces input rows across groups or the whole scan
-    /// ([`Self::Aggregate`] or [`Self::GroupBy`]), where per-row `LIMIT` and `RowOrdered` reordering
-    /// do not apply.
-    #[inline]
+    /// Grouping expressions and measures for keyed output only.
     #[must_use]
-    pub const fn is_reduction(&self) -> bool {
-        matches!(self, Self::Aggregate(_) | Self::GroupBy { .. })
+    pub fn group_by(&self) -> Option<(&[BoundExpression], &[AggRequest])> {
+        match self {
+            Self::Aggregate { keys, measures } if !keys.is_empty() => Some((keys, measures)),
+            _ => None,
+        }
+    }
+
+    /// Both aggregate shapes bypass per-row LIMIT and row ordering.
+    #[must_use]
+    pub const fn is_aggregate(&self) -> bool {
+        matches!(self, Self::Aggregate { .. })
+    }
+
+    #[must_use]
+    pub const fn is_scalar_aggregate(&self) -> bool {
+        matches!(self, Self::Aggregate { keys, .. } if keys.is_empty())
+    }
+
+    #[must_use]
+    pub const fn is_grouped_aggregate(&self) -> bool {
+        matches!(self, Self::Aggregate { keys, .. } if !keys.is_empty())
     }
 
     /// Projects the entire `root_dtype` unchanged (`BoundExpression::new_root(root_dtype.clone())`).
@@ -2147,16 +2182,11 @@ pub trait LazyNode: Send + Sync + fmt::Debug + 'static {
         false
     }
 
-    /// The rows the node's plans address, before any deletes. A node that cannot know them
-    /// without reading (an unopened file) answers an estimate and no `count` from
-    /// [`Self::exact_summary`].
-    fn estimated_physical_rows(&self) -> u64;
-    /// Whether [`Self::estimated_physical_rows`] is the exact physical extent before deletes.
-    /// Splitters need this guarantee to assign ordinal ranges. A live count from
-    /// [`Self::exact_summary`] alone cannot establish it.
-    fn has_exact_physical_rows(&self) -> bool {
-        false
-    }
+    /// One resident observation of physical rows before deletes. Unopened
+    /// files may estimate their extent. Only an exact domain supplies
+    /// positions, even when a live aggregate count is available.
+    fn row_domain(&self) -> crate::RowDomain;
+
     /// The node's rows, a struct.
     fn dtype(&self) -> &DType;
     /// Answers an aggregate over the node's live rows (`min`, `max`, `null_count`, `count`, ...)
@@ -2253,15 +2283,15 @@ pub trait LazyNode: Send + Sync + fmt::Debug + 'static {
     ///
     /// A node of pieces it plans independently (an Iceberg table's data files) returns one part
     /// per piece, at the prefix sums of their rows, an empty plan for each piece the request
-    /// prunes; rows within one part keep their storage order. The default is one part: the
-    /// node's whole plan for an exact extent. A node with an estimate must override this method
-    /// and report exact physical ranges before pruning, including ranges for skipped pieces.
+    /// prunes. Returning `None` lets the planner use [Self::expand] as one
+    /// part over an already known extent. A node with an estimate must supply
+    /// exact ranges before pruning, including ranges for skipped pieces.
     fn expand_parts<'a>(
         &'a self,
-        request: &'a ExpansionRequest,
-        io: &'a mut IoCx<'_>,
-    ) -> BoxFuture<'a, VortexResult<Vec<PlanPart>>> {
-        Box::pin(crate::format::expand_whole(self, request, io))
+        _request: &'a ExpansionRequest,
+        _io: &'a mut IoCx<'_>,
+    ) -> Option<BoxFuture<'a, VortexResult<Vec<PlanPart>>>> {
+        None
     }
 
     /// Optional physical storage identity for KV caching (`None` disables KV cache on this lazy node).
@@ -2329,7 +2359,7 @@ pub trait PartitionSource: Send + Sync + fmt::Debug + 'static {
     /// and disjoint source references to be used before opening children.
     /// Sources that can prune partitions, apply deletes, or change visibility
     /// must keep the default. A positional index alone is insufficient.
-    fn preserves_physical_rows(&self) -> bool {
+    fn proves_all_rows_visible(&self) -> bool {
         false
     }
 
@@ -2432,6 +2462,22 @@ pub trait ZoneSource: Send + Sync + fmt::Debug + 'static {
         _input: Option<&BoundExpression>,
     ) -> VortexResult<Option<Arc<ZoneFacts>>> {
         Ok(None)
+    }
+
+    /// Final answers from resident statistics only. By default a partition
+    /// can describe its own zones, but only a provider that knows how the
+    /// plan reorders them may opt in to [ZoneGrain::Reorderable]. Override
+    /// this for a runtime partition that differs from a column's own zones.
+    fn zone_aggregates(
+        &self,
+        requests: &[MetadataRequest],
+        grain: ZoneGrain,
+    ) -> Option<ZoneAnswers> {
+        if grain != ZoneGrain::Finest {
+            return None;
+        }
+        let facts = self.resident_zone_facts(requests.first()?.input()).ok()??;
+        facts.zone_aggregates(requests, &self.zone_bounds(), false)
     }
 
     /// Optional, resident zone ranking hints for a directional bound or null
@@ -2570,6 +2616,12 @@ pub trait ZoneSource: Send + Sync + fmt::Debug + 'static {
 /// sets, irrespective of posting order or duplicates. A changed mapping
 /// requires a new binding. Decline if snapshot or coordinates are uncertain.
 pub trait SecondaryIndex: Send + Sync + fmt::Debug + 'static {
+    /// Resident capability only. This does not authorize a probe or
+    /// describe candidate rows.
+    fn has_membership_index(&self, _column: FieldId) -> bool {
+        false
+    }
+
     /// Opt in to index lookups after file schema projection. Both cost and
     /// evaluation must resolve columns by name and type, never by request
     /// ordinal. The projection checks that referenced fields are unchanged

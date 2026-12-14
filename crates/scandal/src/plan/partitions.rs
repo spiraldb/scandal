@@ -26,7 +26,7 @@ struct Partitions {
     may_require_nested_stage: bool,
     has_lazy_nodes: bool,
     restartable: bool,
-    preserves_physical_rows: bool,
+    proves_all_rows_visible: bool,
 }
 
 impl Plan {
@@ -46,8 +46,7 @@ impl Plan {
     fn may_require_nested_stage(&self) -> bool {
         match self {
             Self::Leaf(_) | Self::Empty { .. } => false,
-            Self::WithFileMetadata { data, .. }
-            | Self::Selected { data, .. }
+            Self::Selected { data, .. }
             | Self::Deleted { data, .. }
             | Self::Zoned { data, .. }
             | Self::Indexed { data, .. } => data.may_require_nested_stage(),
@@ -63,8 +62,7 @@ impl Plan {
     pub(crate) fn expansion_scope(&self) -> Option<ExpansionScope> {
         match self {
             Self::Lazy(node) => Some(node.expansion_scope()),
-            Self::WithFileMetadata { data, .. }
-            | Self::Selected { data, .. }
+            Self::Selected { data, .. }
             | Self::Deleted { data, .. }
             | Self::Zoned { data, .. }
             | Self::Indexed { data, .. } => data.expansion_scope(),
@@ -82,8 +80,7 @@ impl Plan {
     fn may_need_expansion_permit(&self) -> bool {
         match self {
             Self::Concat(seq) => seq.may_need_expansion_permit(),
-            Self::WithFileMetadata { data, .. }
-            | Self::Selected { data, .. }
+            Self::Selected { data, .. }
             | Self::Deleted { data, .. }
             | Self::Zoned { data, .. }
             | Self::Indexed { data, .. } => data.may_need_expansion_permit(),
@@ -108,7 +105,7 @@ impl Plan {
         let mut may_require_nested_stage = false;
         let mut has_lazy_nodes = false;
         let mut restartable = true;
-        let mut preserves_physical_rows = true;
+        let mut proves_all_rows_visible = true;
         let mut exact = true;
         for (i, child) in children.iter().enumerate() {
             if child.dtype() != &dtype {
@@ -123,14 +120,14 @@ impl Plan {
             may_require_nested_stage |= child.may_require_nested_stage();
             has_lazy_nodes |= child.has_lazy_nodes();
             restartable &= child.is_restartable();
-            preserves_physical_rows &= child.preserves_physical_rows() && child.dtype() == &dtype;
+            proves_all_rows_visible &= child.proves_all_rows_visible();
         }
         let list = PartitionList(Arc::new(Partitions {
             may_need_expansion_permit_mask,
             may_require_nested_stage,
             has_lazy_nodes,
             restartable,
-            preserves_physical_rows,
+            proves_all_rows_visible,
             dtype,
             children: children.into_boxed_slice(),
             domain: if exact {
@@ -177,20 +174,20 @@ impl PartitionList {
     }
 
     #[must_use]
-    pub fn domain(&self) -> RowDomain {
+    pub fn row_domain(&self) -> RowDomain {
         self.0.domain
     }
 
     /// Exclusive physical ends, including repeated ends for empty partitions.
     #[must_use]
     pub fn physical_row_ends(&self) -> Option<&[u64]> {
-        self.domain()
+        self.row_domain()
             .exact_rows()
             .map(|_| self.0.physical_row_ends.as_ref())
     }
 
-    pub(super) fn preserves_physical_rows(&self) -> bool {
-        self.0.preserves_physical_rows
+    pub(super) fn proves_all_rows_visible(&self) -> bool {
+        self.0.proves_all_rows_visible
     }
 
     pub(super) fn has_lazy_nodes(&self) -> bool {

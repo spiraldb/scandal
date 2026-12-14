@@ -12,8 +12,7 @@ impl Plan {
     pub fn work_units(&self) -> usize {
         match self {
             Self::Concat(seq) => seq.partition_count(),
-            Self::WithFileMetadata { data, .. }
-            | Self::Zoned { data, .. }
+            Self::Zoned { data, .. }
             | Self::Indexed { data, .. }
             | Self::Selected { data, .. }
             | Self::Deleted { data, .. } => data.work_units(),
@@ -23,7 +22,7 @@ impl Plan {
             | Self::List { .. }
             | Self::Dict { .. }
             | Self::Nested(_)
-            | Self::Leaf(_) => usize::from(self.estimated_physical_rows() > 0),
+            | Self::Leaf(_) => usize::from(!self.is_proven_empty()),
         }
     }
 
@@ -33,8 +32,7 @@ impl Plan {
     pub fn has_lazy_nodes(&self) -> bool {
         match self {
             Self::Lazy(_) => true,
-            Self::WithFileMetadata { data, .. }
-            | Self::Zoned { data, .. }
+            Self::Zoned { data, .. }
             | Self::Indexed { data, .. }
             | Self::Selected { data, .. }
             | Self::Deleted { data, .. } => data.has_lazy_nodes(),
