@@ -169,12 +169,8 @@ impl LazyNode for DuckDbLazyRowGroup {
         ExpansionScope::Inherited
     }
 
-    fn has_exact_physical_rows(&self) -> bool {
-        true
-    }
-
-    fn estimated_physical_rows(&self) -> u64 {
-        self.rg_rows
+    fn row_domain(&self) -> scandal::RowDomain {
+        scandal::RowDomain::Exact(self.rg_rows)
     }
 
     fn dtype(&self) -> &DType {
@@ -279,12 +275,8 @@ impl DuckDbLazyTable {
 }
 
 impl LazyNode for DuckDbLazyTable {
-    fn has_exact_physical_rows(&self) -> bool {
-        true
-    }
-
-    fn estimated_physical_rows(&self) -> u64 {
-        self.row_count
+    fn row_domain(&self) -> scandal::RowDomain {
+        scandal::RowDomain::Exact(self.row_count)
     }
 
     fn dtype(&self) -> &DType {

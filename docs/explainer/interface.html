@@ -61,7 +61,7 @@ Price      [0 1 2 3][4 5 6 7]</code></pre>
     <h3 id="statistics">The scope of an index</h3>
     <p>A Vortex zone map and a Parquet page index can both supply bounds over ranges of rows in a field. For the same bounds and coverage, ScanDAL derives the same <a href="plan.html#falsify-rules">proofs</a>. The formats can differ in where the ranges start and end, what statistics are available and what it costs to obtain them.</p>
     <p><code>Plan::Indexed</code> independently attaches a <code>SecondaryIndex</code> such as a Bloom filter. The same child can have both wrappers or either one alone. Removing an optional source may change the reads but must preserve the answer.</p>
-    <p><code>Plan::WithFileMetadata</code> exposes answers already available for the retained rows. Only the data child executes. A whole-file sum can survive lowering only if the same physical rows remain in order and visibility permits it.</p>
+    <p><code>Plan::Zoned</code> binds statistics to the retained rows. Resident answers can use different page boundaries for each column. Only a partition with verified coverage can prune rows during execution. A whole-file sum can survive lowering only if the same physical rows remain in order and visibility permits it.</p>
     <p><code>Plan::Selected</code> restricts the query’s candidates. <code>Plan::Deleted</code> enforces stored visibility. Both preserve original physical positions. Selecting fewer rows does not prove a predicate or count as a stored delete.</p>
   </section>
   <figure class="fig" id="fig-plan-tree" data-fig="2.1" data-h="344" data-h-sm="568" data-illustrative>

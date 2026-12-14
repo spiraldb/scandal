@@ -72,11 +72,12 @@ enum File {
 }
 
 impl LazyNode for File {
-    fn estimated_physical_rows(&self) -> u64 {
-        5
-    }
-    fn has_exact_physical_rows(&self) -> bool {
-        !matches!(self, Self::Estimated)
+    fn row_domain(&self) -> crate::RowDomain {
+        if !matches!(self, Self::Estimated) {
+            crate::RowDomain::Exact(5)
+        } else {
+            crate::RowDomain::Estimated(5)
+        }
     }
     fn dtype(&self) -> &DType {
         &DTYPE
@@ -222,7 +223,7 @@ fn balancing_virtual_runs_does_not_open_children() -> VortexResult<()> {
         for (i, part) in parts.iter().enumerate() {
             let start = i as u64 * width;
             assert_eq!(part.root_row_range, start..start + width);
-            assert_eq!(part.plan.estimated_physical_rows(), width);
+            assert_eq!(part.plan.row_domain().estimated_rows(), width);
         }
         assert_eq!(groups.0.load(Ordering::Relaxed), 0);
     }
@@ -380,7 +381,7 @@ async fn deferred_windows_keep_parent_positions_and_local_deletes() -> VortexRes
     let Plan::Deleted { data, deletes } = expanded.as_ref() else {
         vortex_bail!("lost mask")
     };
-    assert_eq!(data.estimated_physical_rows(), 2);
+    assert_eq!(data.row_domain().estimated_rows(), 2);
     let PreloadedDeletes::Excluded(mask) = deletes.preloaded() else {
         vortex_bail!("expected delete")
     };
@@ -404,10 +405,10 @@ fn incomplete_evidence_cannot_drop_rows_at_split_time() -> VortexResult<()> {
         Some(crate::plan::eq(crate::plan::root(), crate::plan::lit(1_u64)).bind(&DTYPE)?),
     ));
     for ranges in [vec![], vec![0..1, 2..4], vec![0..3, 2..4]] {
-        let plan = Plan::Zoned {
-            data: RowIdLeaf::new(0, 4).into_plan(),
-            zones: Arc::new(Incomplete(ZoneBounds::Ragged(ranges.into()))),
-        };
+        let plan = Plan::zoned(
+            RowIdLeaf::new(0, 4).into_plan(),
+            Arc::new(Incomplete(ZoneBounds::Ragged(ranges.into()))),
+        );
         let mut splitter =
             Splitter::new(Arc::new(plan), 1).with_request(ScanRequest::from(Arc::clone(&program)));
         let SplitterProgress::Done(parts) = splitter.step()? else {

@@ -115,7 +115,7 @@ struct TenantEpochLeaf {
 
 impl LeafNode for TenantEpochLeaf {
     fn row_count(&self) -> u64 {
-        self.inner.estimated_physical_rows()
+        self.inner.row_domain().estimated_rows()
     }
 
     fn dtype(&self) -> &DType {
@@ -468,15 +468,15 @@ impl VortexLayoutLowerer for CustomTenantStructLowerer {
             }
             let end = (start + zone_len).min(full_rows);
             let struct_child = cx.with_row_window(Some(start..end)).lower(layout)?;
-            children.push(Arc::new(Plan::Zoned {
-                data: struct_child,
-                zones: Arc::new(CustomTenantZoneSource {
+            children.push(Arc::new(Plan::zoned(
+                struct_child,
+                Arc::new(CustomTenantZoneSource {
                     rows: end - start,
                     min_key,
                     max_key,
                     metrics: Arc::clone(&self.metrics),
                 }),
-            }));
+            )));
         }
 
         Ok(Plan::from_partitions(layout.dtype().clone(), children))
@@ -598,7 +598,7 @@ fn custom_vortex_layout_lowerer_runs_through_scan_splitter_and_host_stream_dynam
             .with_cached_footer(vxf.footer().clone())
             .with_registry(registry),
     )));
-    assert_eq!(custom_plan.estimated_physical_rows(), TOTAL_ROWS as u64);
+    assert_eq!(custom_plan.row_domain().estimated_rows(), TOTAL_ROWS as u64);
     assert_eq!(metrics.struct_lowers.load(Ordering::Relaxed), 0);
 
     let rt = tokio::runtime::Builder::new_current_thread()

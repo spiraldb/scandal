@@ -13,11 +13,8 @@ impl LazyNode for SelectedGroups {
         crate::plan::ExpansionScope::Inherited
     }
 
-    fn estimated_physical_rows(&self) -> u64 {
-        2
-    }
-    fn has_exact_physical_rows(&self) -> bool {
-        true
+    fn row_domain(&self) -> crate::RowDomain {
+        crate::RowDomain::Exact(2)
     }
     fn dtype(&self) -> &DType {
         self.0.dtype()
@@ -126,11 +123,12 @@ impl LazyNode for Descriptor {
         Some(self)
     }
 
-    fn estimated_physical_rows(&self) -> u64 {
-        if self.exact { 4 } else { 0 }
-    }
-    fn has_exact_physical_rows(&self) -> bool {
-        self.exact
+    fn row_domain(&self) -> crate::RowDomain {
+        if self.exact {
+            crate::RowDomain::Exact(4)
+        } else {
+            crate::RowDomain::Estimated(0)
+        }
     }
     fn dtype(&self) -> &DType {
         self.inner.dtype()

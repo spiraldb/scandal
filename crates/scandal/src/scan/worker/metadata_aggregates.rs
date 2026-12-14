@@ -2,7 +2,7 @@
 //! every partial for a contributing zone has been accounted for.
 
 use super::*;
-use crate::compile::program::PartialMergeOrder;
+use crate::compile::program::PartialMergeStrategy;
 use crate::plan::SumBounds;
 use crate::scan::group_by::build_zone_group_batch;
 use crate::scan::planner::metadata_aggregates::{
@@ -50,27 +50,27 @@ impl ScanWorker {
         source: &dyn ZoneSource,
         coverage: &ZoneAggregateCoverage<'_>,
         whole_domain: Option<&ZoneSelection>,
-    ) -> VortexResult<PartialMergeOrder> {
-        let merge_order = self.planner.request.partial_merge_order(slot);
-        if merge_order != PartialMergeOrder::NeedsProof {
-            return Ok(merge_order);
+    ) -> VortexResult<PartialMergeStrategy> {
+        let merge_strategy = self.planner.request.partial_merge_strategy(slot);
+        if merge_strategy != PartialMergeStrategy::NeedsProof {
+            return Ok(merge_strategy);
         }
         let Some(proof) = SumBounds::for_request(request) else {
-            return Ok(PartialMergeOrder::NeedsProof);
+            return Ok(PartialMergeStrategy::NeedsProof);
         };
         let selected = whole_domain.unwrap_or_else(|| coverage.eligible_zones());
         let Some(columns) = self.resident_partials(source, &proof.requests, selected)? else {
-            return Ok(PartialMergeOrder::NeedsProof);
+            return Ok(PartialMergeStrategy::NeedsProof);
         };
         if whole_domain.is_some() && proof.permits_reordering(&columns, coverage.bounds(), selected)
         {
-            return Ok(PartialMergeOrder::Reorderable);
+            return Ok(PartialMergeStrategy::Reorderable);
         }
         Ok(
             if proof.permits_concatenation(&columns, coverage.bounds(), selected) {
-                PartialMergeOrder::Ordered
+                PartialMergeStrategy::Ordered
             } else {
-                PartialMergeOrder::NeedsProof
+                PartialMergeStrategy::NeedsProof
             },
         )
     }
@@ -81,35 +81,32 @@ impl ScanWorker {
         source: &dyn ZoneSource,
         bounds: &ZoneBounds,
         decision: &PruningResult,
+        data_rows: u64,
     ) -> VortexResult<Option<ZoneAggregateResult>> {
         let program = self.planner.request.program();
         let data = &subtree.plan;
         let selected = subtree.selection.is_some();
-        if !program.is_reduction() || source.zone_stat_cost() != Some(EvidenceCost::InMemory) {
+        if !program.is_aggregate() || source.zone_stat_cost() != Some(EvidenceCost::InMemory) {
             return Ok(None);
         }
         let program = Arc::clone(program);
         let group = GroupRequest::new(&program);
-        if (group.is_none() && !program.is_aggregate()) || !data.preserves_physical_rows() {
+        if (group.is_none() && !program.is_scalar_aggregate()) || !data.proves_all_rows_visible() {
             return Ok(None);
         }
-        let Some(coverage) = ZoneAggregateCoverage::selected(
-            bounds,
-            data.estimated_physical_rows(),
-            &decision.candidate_rows,
-        ) else {
+        let Some(coverage) =
+            ZoneAggregateCoverage::selected(bounds, data_rows, &decision.candidate_rows)
+        else {
             return Ok(None);
         };
         let coverage =
             coverage.require_proofs(self.planner.residuals(&subtree.satisfaction_by_slot));
-        let require_all = !self.planner.request.can_reorder_all();
         if let Some(group) = group {
-            if !(require_all && (selected || decision.restricted))
-                && coverage.possible(require_all)
+            if coverage.possible(false)
                 && let Some(columns) =
                     self.resident_partials(source, &group.requests, coverage.eligible_zones())?
             {
-                return Self::try_group_zones(&coverage, &group, &columns, require_all);
+                return Self::try_group_zones(&coverage, &group, &columns);
             }
             return Ok(None);
         }
@@ -137,7 +134,7 @@ impl ScanWorker {
             // siblings. Include every live zone for a whole-domain proof.
             let whole_domain = self
                 .reduction_row_count
-                .filter(|&rows| data.row_domain().exact_rows() == Some(rows))
+                .filter(|&rows| data_rows == rows)
                 .map(|_| ZoneSelection::new(bounds.len(), decision.live_zones.clone()));
             let mut inputs = AggregateInputs::new(requests.len(), demand, &decision.candidate_rows);
             for (slot, column) in measures.slots().zip(columns) {
@@ -183,7 +180,6 @@ impl ScanWorker {
         coverage: &ZoneAggregateCoverage<'_>,
         group: &GroupRequest<'_>,
         columns: &[Vec<Option<Scalar>>],
-        require_all: bool,
     ) -> VortexResult<Option<ZoneAggregateResult>> {
         let [min, max, count, measures @ ..] = columns else {
             return Ok(None);
@@ -217,9 +213,6 @@ impl ScanWorker {
             return Ok(None);
         }
         let residual_rows = coverage.residual_rows(&consumed_zones);
-        if require_all && !residual_rows.is_empty() {
-            return Ok(None);
-        }
         let aggs = group.aggregates();
         let mut rows = Vec::with_capacity(groups.len());
         for (z, key) in groups {
@@ -279,6 +272,9 @@ impl ScanWorker {
         }
         let mut inputs = AggregateInputs::new(requests.len(), inherited, &morsel.live_rows);
         if let Some(fields) = fields {
+            let physical_rows = morsel
+                .plan
+                .require_exact_physical_rows("field aggregates")?;
             for slot in fields.counts {
                 inputs.count(slot);
             }
@@ -292,7 +288,7 @@ impl ScanWorker {
                 }
                 let Some(coverage) = ZoneAggregateCoverage::selected(
                     &field.bounds,
-                    morsel.plan.estimated_physical_rows(),
+                    physical_rows,
                     &morsel.live_rows,
                 )
                 .filter(|coverage| coverage.possible(false)) else {
@@ -317,8 +313,7 @@ impl ScanWorker {
                             &coverage,
                             self.reduction_row_count
                                 .filter(|&rows| {
-                                    morsel.plan.row_domain().exact_rows() == Some(rows)
-                                        && morsel.live_rows.len() == rows
+                                    physical_rows == rows && morsel.live_rows.len() == rows
                                 })
                                 .map(|_| coverage.eligible_zones()),
                         )?;
@@ -384,13 +379,14 @@ impl ScanWorker {
         };
         let Some(coverage) = ZoneAggregateCoverage::selected(
             bounds,
-            morsel.plan.estimated_physical_rows(),
+            morsel
+                .plan
+                .require_exact_physical_rows("group aggregates")?,
             &morsel.live_rows,
         ) else {
             return Ok(false);
         };
-        let require_all = !self.planner.request.can_reorder_all();
-        if !coverage.possible(require_all) {
+        if !coverage.possible(false) {
             return Ok(false);
         }
         let mut columns = vec![Vec::new(); group.requests.len()];
@@ -413,7 +409,7 @@ impl ScanWorker {
         let Some(ZoneAggregateResult {
             batch: Some(batch),
             residual_rows,
-        }) = Self::try_group_zones(&coverage, &group, &columns, require_all)?
+        }) = Self::try_group_zones(&coverage, &group, &columns)?
         else {
             return Ok(false);
         };

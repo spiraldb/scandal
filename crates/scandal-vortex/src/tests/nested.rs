@@ -1035,8 +1035,7 @@ fn collect_plan_targets(
                 collect_plan_targets(&child, &sub_masks, reqs)?;
             }
         }
-        Plan::WithFileMetadata { data, .. }
-        | Plan::Zoned { data, .. }
+        Plan::Zoned { data, .. }
         | Plan::Indexed { data, .. }
         | Plan::Selected { data, .. }
         | Plan::Deleted { data, .. } => {

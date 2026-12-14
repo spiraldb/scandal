@@ -207,7 +207,7 @@ impl Planner {
             *base = OpenSnapshot::snapshot(&self.request, lazy_dtype);
         }
         let program = self.request.program();
-        if demand.uses_common_selection() || !program.is_aggregate() {
+        if demand.uses_common_selection() || !program.is_scalar_aggregate() {
             return base.residual(&residuals, has_row_restriction);
         }
         let slots: Vec<_> = (0..program.aggregates().len())

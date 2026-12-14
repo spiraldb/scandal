@@ -113,14 +113,14 @@ impl IcebergDataFile {
             return Ok(inner);
         }
         let opened = self.format.open(&self.object, io).await?;
-        if opened.has_exact_physical_rows()
-            && opened.estimated_physical_rows() != self.bounds.row_count
+        if let Some(rows) = opened.row_domain().exact_rows()
+            && rows != self.bounds.row_count
         {
             vortex_bail!(
                 "Iceberg manifest lists {} rows but the {} data file holds {}",
                 self.bounds.row_count,
                 self.format.name(),
-                opened.estimated_physical_rows()
+                rows
             );
         }
         // A missing name can be a rename or a field with a non-null initial
@@ -178,16 +178,12 @@ impl LazyNode for IcebergDataFile {
         true
     }
 
-    fn has_exact_physical_rows(&self) -> bool {
-        true
-    }
-
     fn dtype(&self) -> &DType {
         &self.bounds.dtype
     }
 
-    fn estimated_physical_rows(&self) -> u64 {
-        self.bounds.row_count
+    fn row_domain(&self) -> scandal::RowDomain {
+        scandal::RowDomain::Exact(self.bounds.row_count)
     }
 
     fn exact_summary_with_budget(

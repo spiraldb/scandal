@@ -4268,11 +4268,11 @@ async fn heterogeneous_three_format_duckdb_table_sql_single_scandal_exec() -> Vo
     vortex_ensure!(
         (
             live,
-            plan.estimated_physical_rows(),
+            plan.row_domain().estimated_rows(),
             mixed_prov.table().may_have_deletes()
         ) == (Some(1_450), 1_500, true),
         "Unexpected live rows {live:?} of {} and deletes",
-        plan.estimated_physical_rows()
+        plan.row_domain().estimated_rows()
     );
     let num_rows = datafusion::catalog::TableProvider::statistics(&mixed_prov).map(|s| s.num_rows);
     vortex_ensure!(

@@ -37,6 +37,7 @@ impl RowRanks {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vortex_mask::Mask;
 
     #[test]
     fn every_boundary_matches_compaction_including_gaps() {
@@ -53,5 +54,26 @@ mod tests {
         let ranks = RowSet::from_ranges([1..4, u64::MAX - 2..u64::MAX]).ranks();
         assert_eq!(ranks.before(u64::MAX - 3), 3);
         assert_eq!(ranks.before(u64::MAX), 5);
+    }
+
+    #[test]
+    fn lifting_packed_intersections_matches_physical_membership() {
+        for selection in 0..128_u32 {
+            let selected: Vec<u64> = (0..7).filter(|&i| selection & (1 << i) != 0).collect();
+            let ranks = RowSet::from_indices(selected.clone()).ranks();
+            let physical = Mask::from_iter((0..7).map(|i| selected.contains(&i)));
+            for request in 0..128_u32 {
+                let requested = |i: u64| request & (1 << i) != 0;
+                let packed = Mask::from_iter(selected.iter().copied().map(requested));
+                let lifted = physical.intersect_by_rank(&packed);
+                for i in 0..7 {
+                    let expected = selected.contains(&i) && requested(i);
+                    assert_eq!(lifted.value(i as usize), expected);
+                    if selected.contains(&i) {
+                        assert_eq!(packed.value(ranks.before(i) as usize), expected);
+                    }
+                }
+            }
+        }
     }
 }

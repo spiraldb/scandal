@@ -139,11 +139,11 @@ See the [mapping tests](../crates/scandal/src/format/parts/tests.rs).
 order, types and row count must match the parent mapping. The parent supplies
 validity. The core checks both the declaration and the decoded array.
 
-**Three independent evidence contracts.**
+**Zone statistics and secondary indexes.**
 
-- `Plan::Zoned { data, zones }` describes a partition of the child's physical rows through `ZoneSource`. Fixed and ragged zones can expose bounds, statistics and compatible exact partials. Missing facts leave the corresponding work outstanding.
+- `Plan::zoned(data, source)` binds a `ZoneSource` to that exact child. A fixed or ragged partition can expose resident statistics and acquire additional facts during execution. A whole-child statistic uses a single zone. A query selection or stored delete invalidates a whole-input partial even when a conservative bound still holds.
+- `ExpandedFile::with_file_zones` binds resident file answers to the same `Plan::Zoned` variant when lowering preserves the full physical sequence, schema and visibility. Columns may have different page boundaries. Ask for `ZoneGrain::Finest` or `ZoneGrain::Reorderable` explicitly. A table contains final values, so an accumulator must obtain its partials separately. Execution skips resident-only bindings without scheduling a probe.
 - `Plan::Indexed { data, index }` attaches a `SecondaryIndex` for the exact snapshot and row mapping. It needs no zone statistics. A provider returns child-local sets and preserves uncovered rows. `Unknown` provides no restriction, `Candidates` requires a residual test and `Exact` can discharge that predicate within its proven scope. When coordinates change, rebind or decline. `RootIndex::bind_physical_rows` requires both snapshot identity and a verified root range. A matching row count alone is insufficient.
-- `Plan::WithFileMetadata` carries resident answers on a lowered file. Only its data child executes. Use `ExpandedFile::with_file_zones` for original file metadata or `with_retained_zones` for facts derived from the surviving sequence. Attach whole-file answers only when lowering preserves every physical row in order. A query selection or stored delete invalidates a whole-input partial even when a conservative bound still holds.
 
 Zone and secondary index wrappers can appear separately or together. A file can also supply resident metadata independently. `ExpandedFile::expand` collects local `static_zones_pruned` and additional `dynamic_zones_pruned`. Calling `into_plan` credits those counts to the execution once.
 
@@ -290,7 +290,11 @@ A format can supply three different guarantees from resident metadata.
 5. **Terminal Sink**: Materialize remaining `project_cols` (or compute aggregate partials) over final `active`, slice to `Chunking::{Aligned, Unaligned}`, emit.
 
 ### Stage 5. Aggregate results and sorted probes
-For scalar output, `AccumulatorSet` maintains an `AccumulatorSlot` per measure. A worker adds row counts, accumulates decoded values or merges compatible partials. The aggregate’s empty, overflow, NaN and ordering semantics must all match. `AggregatePartialPolicy` tracks stability and `PartialMergeOrder`. Ordered reduction uses one owner. `Emit::GroupBy` can emit a key more than once across batches. Merge corresponding partials before finalizing.
+`Emit::Aggregate { keys, measures }` defines the reduction. Use `Emit::scalar_aggregate` for one global group, including on empty input. Use `Emit::grouped_aggregate` for observed keys, with no measures for DISTINCT. Keyed requests always stream partial batches. An empty input has no observed keys.
+
+With scalar `start()`, collect each worker’s state once after completion. Merge the states before finalizing, or call `finish_aggregates()` for one complete worker. With `start_partials(max_input_rows)`, the consumer merges a possibly empty stream of states starting from the identity. The window limits decoded rows per pull and requires reorderable measures.
+
+For scalar output, `AccumulatorSet` maintains an `AccumulatorSlot` per measure. A worker adds row counts, accumulates decoded values or merges compatible partials. The aggregate’s empty, overflow, NaN and ordering semantics must all match. `AggregatePartialPolicy` tracks stability and `PartialMergeStrategy`. Ordered reduction uses one owner. `Emit::grouped_aggregate` can emit a key more than once across batches. Merge corresponding partials before finalizing.
 
 - **`SortedProbe` Protocol & Compressed Probing**:
   - `SortedProbe::push_input` accepts a borrowed slice of sorted keys. The key stream holds the last equal-key run across input boundaries until a larger key or `finish_input` closes it. At `NeedInput`, read `cursor().seek_row_hint` for a physical position and `seek_key_hint()` for a key bound. Each file cursor survives input boundaries.

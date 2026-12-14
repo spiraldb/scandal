@@ -73,7 +73,7 @@ fn requests(dtype: &DType) -> Vec<AggRequest> {
 }
 
 fn measures(dtype: &DType) -> ScanRequest {
-    ScanRequest::new(None, scandal::plan::Emit::Aggregate(requests(dtype)))
+    ScanRequest::new(None, scandal::plan::Emit::scalar_aggregate(requests(dtype)))
 }
 
 fn merge(scan: &Scan, batches: &[ArrayRef], cap: usize) -> VortexResult<Vec<Scalar>> {
@@ -221,12 +221,8 @@ struct WindowedFile {
 }
 
 impl LazyNode for WindowedFile {
-    fn has_exact_physical_rows(&self) -> bool {
-        true
-    }
-
-    fn estimated_physical_rows(&self) -> u64 {
-        3
+    fn row_domain(&self) -> scandal::RowDomain {
+        scandal::RowDomain::Exact(3)
     }
 
     fn dtype(&self) -> &DType {
@@ -235,7 +231,7 @@ impl LazyNode for WindowedFile {
 
     fn exact_summary(&self, request: &AggRequest) -> Option<Scalar> {
         if self.sum.is_some() && request.is_row_count() {
-            Some(Scalar::from(self.estimated_physical_rows()))
+            Some(Scalar::from(self.row_domain().estimated_rows()))
         } else if request.func.is::<SumV2>() {
             self.sum.clone()
         } else {
@@ -250,7 +246,7 @@ impl LazyNode for WindowedFile {
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         self.opens.fetch_add(1, Ordering::Relaxed);
         Box::pin(async move {
-            Ok(RowIdLeaf::new(self.base, self.estimated_physical_rows()).into_plan())
+            Ok(RowIdLeaf::new(self.base, self.row_domain().estimated_rows()).into_plan())
         })
     }
 }

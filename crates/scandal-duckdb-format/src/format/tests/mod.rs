@@ -96,7 +96,7 @@ fn open_time_pruning_skips_row_groups() -> VortexResult<()> {
         base_request.for_expansion(scandal::compile::EvidenceEvaluator::default_session());
     let (plan, dynamic) = fixture.plan("deleted", &request)?;
     assert_eq!(
-        plan.estimated_physical_rows(),
+        plan.row_domain().estimated_rows(),
         last_zone_rows,
         "only the last row group survives"
     );
@@ -114,7 +114,7 @@ fn open_time_pruning_skips_row_groups() -> VortexResult<()> {
     let dynamic_request = build_request(&dt, Some(filter))?
         .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
     let (plan, dynamic) = fixture.plan("deleted", &dynamic_request)?;
-    assert_eq!(plan.estimated_physical_rows(), last_zone_rows);
+    assert_eq!(plan.row_domain().estimated_rows(), last_zone_rows);
     assert_eq!(dynamic, u64::try_from(zones.zone_count() - 1).unwrap_or(0));
 
     // Row addresses cover the whole table, so nothing is pruned.
@@ -125,7 +125,7 @@ fn open_time_pruning_skips_row_groups() -> VortexResult<()> {
     let addressed = addressed.for_expansion(scandal::compile::EvidenceEvaluator::default_session());
     let (plan, _) = fixture.plan("deleted", &addressed)?;
     assert_eq!(
-        plan.estimated_physical_rows(),
+        plan.row_domain().estimated_rows(),
         zones.zone_row_counts.iter().sum::<u64>()
     );
     Ok(())
@@ -245,11 +245,11 @@ fn summarize_and_zone_aggregates_match_brute_force() -> VortexResult<()> {
                 .and_then(|s| s.as_primitive().as_::<u64>()),
             u64::try_from(rows.len()).ok()
         );
-        // Plans address every physical row, so `estimated_physical_rows` includes deleted tuples too.
-        assert_eq!(metadata.estimated_physical_rows(), ROWS.unsigned_abs());
+        // Plans address every physical row, so `row_domain()` includes deleted tuples too.
+        assert_eq!(metadata.row_domain().estimated_rows(), ROWS.unsigned_abs());
         assert_eq!(
             exact,
-            u64::try_from(rows.len()).ok() == Some(metadata.estimated_physical_rows())
+            u64::try_from(rows.len()).ok() == Some(metadata.row_domain().estimated_rows())
         );
         for (c, column) in COLUMNS.iter().enumerate() {
             let values: Vec<Option<i64>> = rows.iter().map(|row| row[c]).collect();

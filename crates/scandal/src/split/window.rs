@@ -313,7 +313,7 @@ pub struct WindowedPlan;
 impl WindowedPlan {
     /// Returns a self-contained `Arc<Plan>` restricted to `[window.start .. window.end)`.
     ///
-    /// Fast path: returns `Arc::clone(plan)` with zero wrapper allocation when `window` covers `0..plan.estimated_physical_rows()`.
+    /// Fast path: returns `Arc::clone(plan)` with zero wrapper allocation when `window` covers `0..plan.row_domain().estimated_rows()`.
     /// Estimated extents cannot locate a window, even if the estimate matches its end.
     pub fn slice(plan: &Arc<Plan>, window: Range<u64>) -> VortexResult<Arc<Plan>> {
         let Some(total) = plan.row_domain().exact_rows() else {
@@ -350,9 +350,7 @@ impl WindowedPlan {
                 false,
                 *share_id,
             )),
-            Plan::WithFileMetadata { data, .. }
-            | Plan::Zoned { data, .. }
-            | Plan::Indexed { data, .. } => Self::slice(data, clamped)?,
+            Plan::Zoned { data, .. } | Plan::Indexed { data, .. } => Self::slice(data, clamped)?,
             Plan::Selected { data, restriction } => {
                 restriction.validate(data)?;
                 Arc::new(Plan::Selected {
@@ -489,8 +487,7 @@ impl WindowedPlan {
                 }
             }
             Plan::Dict { codes, .. } => Self::seek_granularity(codes),
-            Plan::WithFileMetadata { data, .. }
-            | Plan::Zoned { data, .. }
+            Plan::Zoned { data, .. }
             | Plan::Indexed { data, .. }
             | Plan::Selected { data, .. }
             | Plan::Deleted { data, .. } => Self::seek_granularity(data),
@@ -588,8 +585,7 @@ impl WindowedPlan {
             Plan::Dict { codes, values, .. } => {
                 Self::visit_objects(codes, found) && Self::visit_objects(values, found)
             }
-            Plan::WithFileMetadata { data, .. }
-            | Plan::Zoned { data, .. }
+            Plan::Zoned { data, .. }
             | Plan::Indexed { data, .. }
             | Plan::Selected { data, .. }
             | Plan::Deleted { data, .. } => Self::visit_objects(data, found),

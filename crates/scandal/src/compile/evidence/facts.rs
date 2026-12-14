@@ -9,6 +9,7 @@ use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_bail};
 
 use crate::compile::ZoneStats;
+use crate::format::{FileZone, FileZones, ZoneAnswers};
 use crate::plan::{
     AggRequest, DynamicExprUpdates, MetadataRequest, ValueBound, ZoneBounds, ZoneSelection,
     ZoneStatRequest,
@@ -102,6 +103,45 @@ impl ZoneFacts {
     /// A whole-plan summary requires disjoint, gapless coverage in plan order.
     pub(crate) fn covers(&self, bounds: &ZoneBounds, rows: u64) -> bool {
         self.matches_bounds(bounds) && bounds.covers(rows)
+    }
+
+    /// Build final values for this column at its original boundaries.
+    /// Missing statistics invalidate the table. An unprovable individual
+    /// answer remains a null cell. Never use final values as partial states.
+    pub fn zone_aggregates(
+        &self,
+        requests: &[MetadataRequest],
+        bounds: &ZoneBounds,
+        fine: bool,
+    ) -> Option<ZoneAnswers> {
+        let (input, stats) = self.column.as_ref()?;
+        if !self.matches_bounds(bounds)
+            || requests
+                .iter()
+                .any(|request| request.input() != Some(input))
+        {
+            return None;
+        }
+        let mut start = 0;
+        let zones = stats
+            .iter()
+            .enumerate()
+            .map(|(z, stats)| {
+                let range = bounds.zone_row_range(z)?;
+                if range.start != start || range.is_empty() {
+                    return None;
+                }
+                start = range.end;
+                Some(FileZone {
+                    row_count: range.end - range.start,
+                    stats: stats.clone()?,
+                    sorted_descending: None,
+                })
+            })
+            .collect::<Option<_>>()?;
+        FileZones { zones, fine }
+            .answer(requests, input.dtype())
+            .ok()
     }
 
     /// Only whole physical zones certified by ZoneAggregateCoverage may be selected.

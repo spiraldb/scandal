@@ -73,7 +73,7 @@ pub(super) fn convert_raw_group_by_record_batch(
     // contributes one, even when the native state is a struct.
     if raw_batch.num_columns() == 0 || raw_batch.num_columns() != output_schema.fields().len() {
         return Err(DataFusionError::Internal(format!(
-            "Emit::GroupBy produced {} columns for {} DataFusion fields",
+            "Emit::grouped_aggregate produced {} columns for {} DataFusion fields",
             raw_batch.num_columns(),
             output_schema.fields().len()
         )));

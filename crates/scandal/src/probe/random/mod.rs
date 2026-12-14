@@ -298,16 +298,16 @@ mod tests {
         let chunks = [vec![10, 20], vec![30, 40]]
             .into_iter()
             .map(|values| {
-                let leaf = Arc::new(Plan::Zoned {
-                    data: Arc::new(Plan::Leaf(Arc::new(MemLeaf {
+                let leaf = Arc::new(Plan::zoned(
+                    Arc::new(Plan::Leaf(Arc::new(MemLeaf {
                         dtype: dtype.clone(),
                         values,
                     }))),
-                    zones: Arc::new(ProbeZones(ZoneBounds::Fixed {
+                    Arc::new(ProbeZones(ZoneBounds::Fixed {
                         rows_per_zone: 1,
                         row_count: 2,
                     })),
-                });
+                ));
                 Arc::new(Plan::Struct {
                     fields: Arc::new(SingleColTable {
                         dtype: schema.clone(),
@@ -317,10 +317,10 @@ mod tests {
                 })
             })
             .collect::<Vec<_>>();
-        let plan = Arc::new(Plan::Zoned {
-            data: Plan::from_partitions(schema, chunks),
-            zones: Arc::new(ProbeZones(ZoneBounds::Ragged(Arc::from([0..2, 3..4])))),
-        });
+        let plan = Arc::new(Plan::zoned(
+            Plan::from_partitions(schema, chunks),
+            Arc::new(ProbeZones(ZoneBounds::Ragged(Arc::from([0..2, 3..4])))),
+        ));
         let mut probe = RandomProbe::new(plan).with_key_schema(KeySchema::single(FieldId(0)));
         // Discover the second chunk first. A key wave must fill the gap
         // without displacing that chunk's local evidence.

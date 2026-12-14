@@ -152,11 +152,8 @@ fn last_deque_removal_cannot_expose_an_empty_frontier_during_handoff() -> Vortex
 #[derive(Debug)]
 struct BusyFile(Arc<Plan>, ReadTarget);
 impl LazyNode for BusyFile {
-    fn has_exact_physical_rows(&self) -> bool {
-        true
-    }
-    fn estimated_physical_rows(&self) -> u64 {
-        1
+    fn row_domain(&self) -> crate::RowDomain {
+        crate::RowDomain::Exact(1)
     }
     fn dtype(&self) -> &DType {
         self.0.dtype()

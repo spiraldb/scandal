@@ -247,8 +247,9 @@ mod tests {
                 root.dtype().clone(),
                 DistinctCount.bind(AggregateEmptyOptions),
             );
-            let request = ScanRequest::new(None, scandal::plan::Emit::Aggregate(vec![request]))
-                .with_reorderable_aggregates(|req| req.func.is::<DistinctCount>());
+            let request =
+                ScanRequest::new(None, scandal::plan::Emit::scalar_aggregate(vec![request]))
+                    .with_reorderable_aggregates(|req| req.func.is::<DistinctCount>());
             let scan = Scan::builder(root, request, ScanOrder::Unordered)?
                 .start_partials(MAX_INPUT_ROWS)?;
             let mut worker = scan.worker();

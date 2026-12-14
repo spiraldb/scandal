@@ -108,7 +108,6 @@ impl FileEntry {
         let mut inner = child.as_ref();
         while let Plan::Zoned { data, .. }
         | Plan::Indexed { data, .. }
-        | Plan::WithFileMetadata { data, .. }
         | Plan::Selected { data, .. }
         | Plan::Deleted { data, .. } = inner
         {
@@ -135,16 +134,19 @@ impl FileEntry {
     ) -> VortexResult<()> {
         let range = span.parent_row_range();
         match plan.as_ref() {
-            Plan::WithFileMetadata { data, .. } | Plan::Indexed { data, .. } => {
+            Plan::Indexed { data, .. } => {
                 self.visit(data, span, depth, rows, candidates, zones, deletes)?;
             }
             Plan::Zoned {
                 data,
                 zones: evidence,
             } => {
-                if !evidence.zone_bounds().covers_plan(data) {
+                let Some(evidence) = evidence
+                    .partition(data)
+                    .filter(|e| e.zone_bounds().covers_plan(data))
+                else {
                     return self.visit(data, span, depth, rows, candidates, zones, deletes);
-                }
+                };
                 zones.push((Arc::clone(evidence), range.start));
                 self.visit(data, span, depth, rows, candidates, zones, deletes)?;
                 zones.pop();

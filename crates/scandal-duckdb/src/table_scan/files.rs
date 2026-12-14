@@ -72,7 +72,7 @@ impl TableFiles {
         let first_file_rows = metadata
             .exact_summary(&AggRequest::row_count())
             .and_then(|rows| rows.as_primitive_opt()?.as_::<u64>())
-            .unwrap_or_else(|| metadata.estimated_physical_rows());
+            .unwrap_or_else(|| metadata.row_domain().estimated_rows());
         Ok(Self {
             format,
             dtype: metadata.dtype().clone(),

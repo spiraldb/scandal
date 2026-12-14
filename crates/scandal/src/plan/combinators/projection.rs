@@ -11,7 +11,7 @@ use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use crate::compile::mask::rebind_bound_expr_to_dtype;
-use crate::format::SubtreeDemand;
+use crate::format::{ExpansionRequest, SubtreeDemand};
 use crate::plan::{
     BoundExpression, EvidenceCost, Field, FieldId, FieldMask, FieldMaskOps, IndexEvidence, IoCx,
     MetadataRequest, PartitionRowIndex, PartitionSequence, PartitionSource, Plan, SecondaryIndex,
@@ -141,7 +141,26 @@ impl SchemaProjection {
         })
     }
 
+    pub(crate) fn apply_file(
+        self: &Arc<Self>,
+        plan: &Arc<Plan>,
+        request: &ExpansionRequest,
+    ) -> VortexResult<Arc<Plan>> {
+        let retain_zones = !request.requirements().finest_zones.is_empty()
+            && !request.allows_open_pruning()
+            && request.deletes().is_none();
+        self.apply_inner(plan, retain_zones)
+    }
+
     pub(crate) fn apply(self: &Arc<Self>, plan: &Arc<Plan>) -> VortexResult<Arc<Plan>> {
+        self.apply_inner(plan, false)
+    }
+
+    fn apply_inner(
+        self: &Arc<Self>,
+        plan: &Arc<Plan>,
+        retain_zones: bool,
+    ) -> VortexResult<Arc<Plan>> {
         if plan.dtype() != &self.physical {
             vortex_bail!(
                 "file expanded to {}, expected {}",
@@ -150,8 +169,6 @@ impl SchemaProjection {
             );
         }
         match plan.as_ref() {
-            // Only apply_file can certify the request still preserves file positions.
-            Plan::WithFileMetadata { data, .. } => self.apply(data),
             Plan::Lazy(node) if self.mappings.is_some() => {
                 Ok(Arc::new(Plan::Lazy(self.project_node(Arc::clone(node)))))
             }
@@ -165,12 +182,19 @@ impl SchemaProjection {
                     .ok_or_else(|| vortex_err!("cannot cast struct to {}", self.table))?,
             }
             .into_plan()),
-            Plan::Zoned { data, .. } => self.apply(data),
+            Plan::Zoned { data, zones } => {
+                let projected = self.apply_inner(data, retain_zones)?;
+                Ok(if retain_zones {
+                    zones.project(data, projected, self)
+                } else {
+                    projected
+                })
+            }
             Plan::Indexed {
                 data,
                 index: evidence,
             } => {
-                let data = self.apply(data)?;
+                let data = self.apply_inner(data, retain_zones)?;
                 if self.mappings.is_none() || !evidence.supports_projected_index() {
                     return Ok(data);
                 }
@@ -196,7 +220,7 @@ impl SchemaProjection {
             Plan::Concat(PartitionSequence::Stored(children)) => {
                 let children = children
                     .iter()
-                    .map(|child| self.apply(child))
+                    .map(|child| self.apply_inner(child, retain_zones))
                     .collect::<VortexResult<_>>()?;
                 Plan::try_from_partitions(self.table.clone(), children)
             }
@@ -258,6 +282,12 @@ impl ProjectedIndex {
 }
 
 impl SecondaryIndex for ProjectedIndex {
+    fn has_membership_index(&self, column: FieldId) -> bool {
+        self.projection
+            .unchanged_column(column)
+            .is_some_and(|physical| self.source.has_membership_index(physical))
+    }
+
     fn index_cost(&self, predicate: &BoundExpression) -> Option<EvidenceCost> {
         if !self.compatible(predicate) {
             return None;

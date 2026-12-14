@@ -67,7 +67,7 @@ impl ScanWorker {
             return Ok(());
         }
         if !self.registration.output.has_row_limit()
-            && !self.planner.request.program().uses_zone_aggregates()
+            && !self.planner.request.program().is_aggregate()
         {
             for (c_idx, conj) in self.planner.request.program().conjuncts.iter().enumerate() {
                 if conj.is_advisory_dynamic()

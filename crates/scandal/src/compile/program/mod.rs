@@ -5,7 +5,7 @@ mod dynamic;
 pub mod eq_set;
 mod intervals;
 mod partials;
-pub(crate) use partials::PartialMergeOrder;
+pub(crate) use partials::PartialMergeStrategy;
 mod residual;
 pub(crate) use residual::ResidualConjuncts;
 #[cfg(test)]
@@ -101,7 +101,7 @@ pub struct ScanProgram {
     pub(crate) slots: Arc<[FieldPath]>,
     slot_by_path: FxHashMap<FieldPath, SlotId>,
     slot_by_field_id: FxHashMap<FieldId, SlotId>,
-    /// `Some(col)` iff `emit` is `Emit::Aggregate` where ALL aggregates are `Min`/`Max` on the
+    /// `Some(col)` for a scalar aggregate where all measures are `Min`/`Max` on the
     /// exact same top-level `col` (enabling single-column extremal self-pruning).
     pub(crate) extremal_self_prune_col: Option<FieldId>,
     /// Top-level `FieldId`s whose `Plan::Dict` `values` are ONLY consumed by negative-cost,
@@ -171,10 +171,10 @@ impl ScanProgram {
         filter: Option<BoundExpression>,
         aggregates: Vec<AggRequest>,
     ) -> Self {
-        Self::compile_emit(filter, Emit::Aggregate(aggregates))
+        Self::compile_emit(filter, Emit::scalar_aggregate(aggregates))
     }
 
-    /// Compiles an optional bound filter predicate and mutually exclusive [`Emit`] (`Project` or `Aggregate`).
+    /// Compiles an optional bound filter predicate and the requested output.
     #[must_use]
     pub fn compile_emit(filter: Option<BoundExpression>, emit: Emit) -> Self {
         Self::compile_emit_inner(filter, emit, None, None)
@@ -208,17 +208,15 @@ impl ScanProgram {
             &emit,
             explicit_project_masks,
         );
-        let extremal_self_prune_col = match &emit {
-            Emit::Project(_) | Emit::GroupBy { .. } | Emit::Unnest(_) => None,
-            Emit::Aggregate(reqs) => Self::compute_extremal_self_prune_col(reqs),
+        let extremal_self_prune_col = if emit.is_scalar_aggregate() {
+            Self::compute_extremal_self_prune_col(emit.aggregates())
+        } else {
+            None
         };
 
         let mut slots_vec: Vec<FieldPath> = Vec::new();
         let mut slot_by_path: FxHashMap<FieldPath, SlotId> = FxHashMap::default();
-        for col_mask in [&masks.project_cols, &masks.agg_cols]
-            .into_iter()
-            .chain(masks.filter_cols.iter())
-        {
+        for col_mask in std::iter::once(&masks.output_cols).chain(masks.filter_cols.iter()) {
             if let Some(fms) = col_mask.field_masks() {
                 for fm in fms {
                     if let FieldMask::Exact(fp) | FieldMask::Prefix(fp) = fm
@@ -328,7 +326,7 @@ impl ScanProgram {
                     elem_conjuncts,
                 })
             }
-            Emit::Project(_) | Emit::Aggregate(_) | Emit::GroupBy { .. } => None,
+            Emit::Project(_) | Emit::Aggregate { .. } => None,
         };
 
         Self {
@@ -577,16 +575,7 @@ impl ScanProgram {
         }
         match self.emit() {
             Emit::Project(proj) => Self::find_expr_root_dtype(proj),
-            Emit::Aggregate(reqs) => reqs
-                .iter()
-                .find_map(|r| r.input.as_ref().and_then(Self::find_expr_root_dtype)),
-            Emit::GroupBy { keys, aggs } => keys
-                .iter()
-                .find_map(Self::find_expr_root_dtype)
-                .or_else(|| {
-                    aggs.iter()
-                        .find_map(|r| r.input.as_ref().and_then(Self::find_expr_root_dtype))
-                }),
+            Emit::Aggregate { .. } => ScanMasks::aggregate_root_dtype(self.emit()),
             Emit::Unnest(spec) => None.or_else(|| {
                 spec.post_filter
                     .as_ref()
@@ -595,14 +584,16 @@ impl ScanProgram {
         }
     }
 
-    /// Computes the output [`DType`] emitted by batches of this `ScanProgram` for non-aggregate
-    /// modes (`Project`, `GroupBy`, `Unnest`), or `None` for [`Emit::Aggregate`].
+    /// Batch type under default delivery. Scalar aggregates retain state on workers.
     #[must_use]
     pub fn expected_output_dtype(&self) -> Option<DType> {
         match self.emit() {
             Emit::Project(proj) => Some(proj.dtype().clone()),
             Emit::Unnest(spec) => Some(spec.projection.dtype().clone()),
-            Emit::GroupBy { keys, aggs } => {
+            Emit::Aggregate {
+                keys,
+                measures: aggs,
+            } if !keys.is_empty() => {
                 let names = crate::scan::group_by::group_by_field_names(keys.len(), aggs.len());
                 let mut fields = Vec::with_capacity(keys.len() + aggs.len());
                 for k in keys {
@@ -616,20 +607,12 @@ impl ScanProgram {
                     vortex_array::dtype::Nullability::NonNullable,
                 ))
             }
-            Emit::Aggregate(_) => None,
+            Emit::Aggregate { .. } => None,
         }
     }
 
     pub(super) fn find_expr_root_dtype(expr: &BoundExpression) -> Option<&DType> {
-        if expr.is_root() {
-            return Some(expr.dtype());
-        }
-        for child in expr.children() {
-            if let Some(dt) = Self::find_expr_root_dtype(child) {
-                return Some(dt);
-            }
-        }
-        None
+        ScanMasks::find_root_in_expr(expr)
     }
 
     /// Returns the shared monotonic `DynamicExprUpdates` trackers aligned 1-to-1 with `conjuncts`.
@@ -698,25 +681,22 @@ impl ScanProgram {
             .with_skip_unselective_dynamic(self.skip_unselective_dynamic)
     }
 
-    /// Returns `true` iff `self.emit` is [`Emit::Aggregate`].
-    #[inline]
+    /// Whether this request aggregates rows, with or without grouping keys.
     #[must_use]
     pub fn is_aggregate(&self) -> bool {
-        matches!(self.emit(), Emit::Aggregate(_))
+        self.emit.is_aggregate()
     }
 
-    /// Returns `true` iff `self.emit` is a reduction mode ([`Emit::Aggregate`] or [`Emit::GroupBy`]).
-    #[inline]
+    /// Whether this request has a single global group.
     #[must_use]
-    pub fn is_reduction(&self) -> bool {
-        self.emit.is_reduction()
+    pub fn is_scalar_aggregate(&self) -> bool {
+        self.emit.is_scalar_aggregate()
     }
 
-    /// Returns `true` iff `self.emit` is [`Emit::GroupBy`].
-    #[inline]
+    /// Whether this request emits states per observed key.
     #[must_use]
-    pub fn is_group_by(&self) -> bool {
-        matches!(self.emit(), Emit::GroupBy { .. })
+    pub fn is_grouped_aggregate(&self) -> bool {
+        self.emit.is_grouped_aggregate()
     }
 
     /// Returns `true` iff `self.emit` is [`Emit::Unnest`].
@@ -732,7 +712,7 @@ impl ScanProgram {
     pub fn unnest_spec(&self) -> Option<&UnnestSpec> {
         match self.emit() {
             Emit::Unnest(spec) => Some(spec.as_ref()),
-            Emit::Project(_) | Emit::Aggregate(_) | Emit::GroupBy { .. } => None,
+            Emit::Project(_) | Emit::Aggregate { .. } => None,
         }
     }
 
@@ -743,40 +723,26 @@ impl ScanProgram {
         self.unnest.as_ref()
     }
 
-    /// Returns `true` iff `self.emit` is [`Emit::Aggregate`] or [`Emit::GroupBy`] (both benefit
-    /// from per-zone statistics for 0-I/O satisfied-zone folding).
-    #[inline]
-    #[must_use]
-    pub fn uses_zone_aggregates(&self) -> bool {
-        self.emit.is_reduction()
-    }
-
     /// Returns the projection [`BoundExpression`] when `self.emit` is [`Emit::Project`].
     #[inline]
     #[must_use]
     pub fn projection(&self) -> Option<&BoundExpression> {
         match self.emit() {
             Emit::Project(expr) => Some(expr),
-            Emit::Aggregate(_) | Emit::GroupBy { .. } | Emit::Unnest(_) => None,
+            Emit::Aggregate { .. } | Emit::Unnest(_) => None,
         }
     }
 
-    /// Returns the slice of [`AggRequest`]s when `self.emit` is [`Emit::Aggregate`] or
-    /// [`Emit::GroupBy`], or `&[]` for `Emit::Project` / `Emit::Unnest`.
-    #[inline]
+    /// Measures for either aggregate shape, in slot order.
     #[must_use]
     pub fn aggregates(&self) -> &[AggRequest] {
         self.emit.aggregates()
     }
 
-    /// Returns the `(keys, aggs)` pair when `self.emit` is [`Emit::GroupBy`].
-    #[inline]
+    /// Grouping expressions and measures for keyed output only.
     #[must_use]
     pub fn group_by(&self) -> Option<(&[BoundExpression], &[AggRequest])> {
-        match self.emit() {
-            Emit::GroupBy { keys, aggs } => Some((keys.as_slice(), aggs.as_slice())),
-            Emit::Project(_) | Emit::Aggregate(_) | Emit::Unnest(_) => None,
-        }
+        self.emit.group_by()
     }
 
     /// Looks up the dense [`SlotId`] assigned to an explicit [`FieldPath`], if interned.
@@ -804,13 +770,7 @@ impl ScanProgram {
             }
         }
         if self.is_aggregate() {
-            let masks = self.masks.agg_cols.to_field_masks(root_dtype);
-            for idx in FieldMaskOps::resolve_struct_indices(root_dtype, &masks) {
-                cols.insert(FieldId(idx));
-            }
-        }
-        if self.is_group_by() {
-            let masks = self.masks.project_cols.to_field_masks(root_dtype);
+            let masks = self.masks.output_cols.to_field_masks(root_dtype);
             for idx in FieldMaskOps::resolve_struct_indices(root_dtype, &masks) {
                 cols.insert(FieldId(idx));
             }
@@ -873,7 +833,7 @@ impl ScanProgram {
                 spec.projection = Self::normalize_select_exclude(spec.projection);
                 Emit::Unnest(spec)
             }
-            other @ (Emit::Aggregate(_) | Emit::GroupBy { .. }) => other,
+            other @ Emit::Aggregate { .. } => other,
         }
     }
 

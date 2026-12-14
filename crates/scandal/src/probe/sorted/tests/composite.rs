@@ -23,7 +23,7 @@ fn check_matches(
     spans: Vec<(Range<u64>, ZoneKeySpan<RowKey>)>,
     matches: usize,
 ) -> VortexResult<()> {
-    let row_count = key.estimated_physical_rows();
+    let row_count = key.row_domain().estimated_rows();
     let plan = Arc::new(Plan::Struct {
         row_count,
         fields: Arc::new(TwoColTable {

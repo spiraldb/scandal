@@ -236,10 +236,10 @@ fn ancestor_seam_survives_wrapped_estimated_zero_until_file_open() -> VortexResu
             decision: PruneDecision::MayMatch,
             exact: false,
         })));
-        let zoned = Arc::new(Plan::Zoned {
-            data: file.clone(),
-            zones: Arc::new(FixedI64ZoneSource { zones: Vec::new() }),
-        });
+        let zoned = Arc::new(Plan::zoned(
+            file.clone(),
+            Arc::new(FixedI64ZoneSource { zones: Vec::new() }),
+        ));
         for child in [file, zoned] {
             let input = Arc::new(Plan::Deleted {
                 data: Plan::from_partition_source(Arc::new(OneChild(child, 4))),
@@ -261,11 +261,8 @@ impl LazyNode for Chunk {
         crate::plan::ExpansionScope::Inherited
     }
 
-    fn estimated_physical_rows(&self) -> u64 {
-        self.0.estimated_physical_rows()
-    }
-    fn has_exact_physical_rows(&self) -> bool {
-        true
+    fn row_domain(&self) -> crate::RowDomain {
+        self.0.row_domain()
     }
     fn dtype(&self) -> &DType {
         self.0.dtype()
@@ -334,10 +331,10 @@ fn wrappers_compete_for_the_same_opening_capacity() -> VortexResult<()> {
         let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
         let children: Vec<_> = (0..32)
             .map(|i| {
-                Arc::new(Plan::Zoned {
-                    data: groups(&scheduler, i),
-                    zones: Arc::new(FixedI64ZoneSource { zones: Vec::new() }),
-                })
+                Arc::new(Plan::zoned(
+                    groups(&scheduler, i),
+                    Arc::new(FixedI64ZoneSource { zones: Vec::new() }),
+                ))
             })
             .collect();
         let input = Plan::from_partitions(children[0].dtype().clone(), children);

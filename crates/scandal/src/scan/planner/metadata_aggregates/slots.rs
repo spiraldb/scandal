@@ -10,7 +10,7 @@ use vortex_array::scalar::Scalar;
 use super::ZoneAggregateCoverage;
 use super::projections::{AggregateProjection, ProjectionLayout};
 use crate::compile::ScanMasks;
-use crate::compile::program::PartialMergeOrder;
+use crate::compile::program::PartialMergeStrategy;
 use crate::kernel::zone_set::ZoneSet;
 use crate::plan::{AggRequest, ColMask, Plan, RowSet, RowSpan};
 
@@ -131,9 +131,9 @@ impl AggregateInputs {
         slot: usize,
         coverage: &ZoneAggregateCoverage<'_>,
         column: Vec<Option<Scalar>>,
-        merge_order: PartialMergeOrder,
+        merge_strategy: PartialMergeStrategy,
     ) {
-        if merge_order == PartialMergeOrder::NeedsProof {
+        if merge_strategy == PartialMergeStrategy::NeedsProof {
             return;
         }
         let selected = coverage.eligible_zones();
@@ -162,7 +162,7 @@ impl AggregateInputs {
         } else {
             remaining.intersect(&residual_rows)
         };
-        if merge_order != PartialMergeOrder::Reorderable && !residual_rows.is_empty() {
+        if merge_strategy != PartialMergeStrategy::Reorderable && !residual_rows.is_empty() {
             return;
         }
         self.remaining[slot] = residual_rows;

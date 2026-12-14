@@ -337,18 +337,15 @@ impl LazyNode for PendingPages {
         ExpansionScope::Inherited
     }
 
-    fn estimated_physical_rows(&self) -> u64 {
-        self.row_count
-    }
-    fn has_exact_physical_rows(&self) -> bool {
-        true
+    fn row_domain(&self) -> scandal::RowDomain {
+        scandal::RowDomain::Exact(self.row_count)
     }
     fn dtype(&self) -> &DType {
         self.layout.schema_map.vortex_dtype()
     }
     fn preview_reads(&self, field: FieldId, row_count: u64, _rows: &RowSet) -> Option<ReadPreview> {
         let leaves = self.layout.schema_map.leaf_range(field)?;
-        if leaves.len() != 1 || row_count != self.estimated_physical_rows() {
+        if leaves.len() != 1 || row_count != self.row_count {
             return None;
         }
         let chunk = self

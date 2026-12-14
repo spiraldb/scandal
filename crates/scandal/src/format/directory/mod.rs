@@ -226,9 +226,7 @@ impl UnopenedFile {
         request.validate_delete_support(file.as_ref())?;
         // Preserve the original physical extent for consumers collecting
         // placed parts. Open-time pruning can change the expanded length.
-        let rows = file
-            .has_exact_physical_rows()
-            .then(|| file.estimated_physical_rows());
+        let rows = file.row_domain().exact_rows();
         let plan = if request.can_answer_from_metadata(file.as_ref()) {
             Arc::new(Plan::Lazy(file))
         } else {
@@ -257,8 +255,8 @@ impl LazyNode for UnopenedFile {
         true
     }
 
-    fn estimated_physical_rows(&self) -> u64 {
-        self.rows
+    fn row_domain(&self) -> crate::RowDomain {
+        crate::RowDomain::Estimated(self.rows)
     }
 
     fn dtype(&self) -> &DType {
@@ -277,14 +275,16 @@ impl LazyNode for UnopenedFile {
         &'a self,
         request: &'a ExpansionRequest,
         io: &'a mut IoCx<'_>,
-    ) -> BoxFuture<'a, VortexResult<Vec<PlanPart>>> {
-        async move {
-            let (plan, Some(rows)) = self.open_and_expand(request, io).await? else {
-                vortex_bail!("file did not establish its physical extent during open");
-            };
-            Ok(vec![PlanPart::whole(plan, rows)])
-        }
-        .boxed()
+    ) -> Option<BoxFuture<'a, VortexResult<Vec<PlanPart>>>> {
+        Some(
+            async move {
+                let (plan, Some(rows)) = self.open_and_expand(request, io).await? else {
+                    vortex_bail!("file did not establish its physical extent during open");
+                };
+                Ok(vec![PlanPart::whole(plan, rows)])
+            }
+            .boxed(),
+        )
     }
 }
 

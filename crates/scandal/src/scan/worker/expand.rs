@@ -12,11 +12,14 @@ impl ScanWorker {
         subtree_context: &mut SubtreeContext,
         selected: bool,
         plan: &Plan,
+        domain: crate::RowDomain,
     ) -> VortexResult<()> {
         let required = self.planner.request.requires_positions()
             || selected
             || !subtree_context.zone_rechecks.is_empty();
-        subtree_context.row_placement.resolve(plan, required)
+        subtree_context
+            .row_placement
+            .resolve(plan, domain, required)
     }
 
     pub(super) fn recheck_subtree(
@@ -63,11 +66,12 @@ impl ScanWorker {
         // one, in which case it must compete for open capacity.
         let admitted_expansion = matches!(subtree.plan.execution_data().as_ref(), Plan::Lazy(_));
         for _ in 0..dispatch::PLANNING_QUANTUM {
-            if subtree.plan.is_proven_empty() {
+            let domain = subtree.plan.row_domain();
+            if domain.exact_rows() == Some(0) {
                 self.registration.output.retire_if_placed(range);
                 return Ok(());
             }
-            if matches!(subtree.plan.as_ref(), Plan::WithFileMetadata { .. }) {
+            if !Arc::ptr_eq(&subtree.plan, subtree.plan.execution_data()) {
                 subtree.plan = Arc::clone(subtree.plan.execution_data());
             }
             subtree
@@ -76,7 +80,6 @@ impl ScanWorker {
             let cache = subtree.cache.take();
             let plan = subtree.plan.clone();
             match plan.as_ref() {
-                Plan::WithFileMetadata { .. } => unreachable!("resident metadata already removed"),
                 Plan::Empty { .. } => {
                     self.registration.output.retire_if_placed(range);
                     return Ok(());
@@ -164,13 +167,13 @@ impl ScanWorker {
                     }
                 }
                 Plan::Zoned { .. } | Plan::Indexed { .. } => {
-                    let (sources, data) = Sources::gather(&subtree.plan);
+                    let (sources, data) = Sources::gather(&subtree.plan, domain.exact_rows());
                     subtree.plan = data;
-                    if !subtree.plan.has_exact_physical_rows() {
+                    let Some(rows) = domain.exact_rows() else {
                         continue;
-                    }
+                    };
                     let demand = EvidenceUse::choose(
-                        subtree.plan.estimated_physical_rows(),
+                        rows,
                         sources.available(),
                         self.registration.output.order_buffer().is_some(),
                         || self.has_unsatisfied_conjuncts(&subtree.satisfaction_by_slot),
@@ -189,8 +192,10 @@ impl ScanWorker {
                         .planner
                         .has_any_dynamic_conjunct()
                         .then(|| self.current_dyn_gens());
-                    let acquisition = self.acquire_subtree_evidence(&subtree, &sources, demand)?;
+                    let acquisition =
+                        self.acquire_subtree_evidence(&subtree, &sources, demand, rows)?;
                     let subtree_evidence = SubtreeEvidence {
+                        physical_rows: rows,
                         zones: sources.zones,
                         generations,
                     };
@@ -297,16 +302,14 @@ impl ScanWorker {
                 self.planner.residuals(&subtree.satisfaction_by_slot),
                 pending_deletes,
             ) {
+                let physical_rows = lazy.row_domain().exact_rows();
                 let mut summaries: Vec<_> = (0..requests.len())
                     .filter_map(|slot| {
                         if demand.needs_whole(slot)
-                            && self.reduction.window().is_none_or(|window| {
-                                window.permits(
-                                    slot,
-                                    lazy.has_exact_physical_rows()
-                                        .then(|| lazy.estimated_physical_rows()),
-                                )
-                            })
+                            && self
+                                .reduction
+                                .window()
+                                .is_none_or(|window| window.permits(slot, physical_rows))
                         {
                             self.planner
                                 .request
@@ -367,16 +370,18 @@ impl ScanWorker {
                     resident.dtype()
                 );
             }
+            let domain = resident.row_domain();
             subtree
                 .subtree_context
                 .row_placement
-                .check_discovery(&subtree.plan, resident)?;
+                .check_discovery(&subtree.plan, domain)?;
             subtree.expanded(crate::plan::ExpansionScope::Container);
             subtree.plan = resident.clone();
             self.resolve_row_placement(
                 &mut subtree.subtree_context,
                 subtree.selection.is_some(),
                 &subtree.plan,
+                domain,
             )?;
             self.registration.frontier.publish(subtree, None);
             return Ok(());

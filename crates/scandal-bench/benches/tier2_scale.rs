@@ -2554,8 +2554,7 @@ fn count_plan_morsels(plan: &Plan) -> usize {
         Plan::Concat(scandal::plan::PartitionSequence::Stored(children)) => {
             children.iter().map(|c| count_plan_morsels(c)).sum()
         }
-        Plan::WithFileMetadata { data, .. }
-        | Plan::Zoned { data, .. }
+        Plan::Zoned { data, .. }
         | Plan::Indexed { data, .. }
         | Plan::Selected { data, .. }
         | Plan::Deleted { data, .. } => count_plan_morsels(data),
@@ -2591,8 +2590,7 @@ fn collect_announce_reads(
                 collect_leaf_reads(&child, &rows, out);
             }
         }
-        Plan::WithFileMetadata { data, .. }
-        | Plan::Zoned { data, .. }
+        Plan::Zoned { data, .. }
         | Plan::Indexed { data, .. }
         | Plan::Selected { data, .. }
         | Plan::Deleted { data, .. } => {
@@ -2604,9 +2602,9 @@ fn collect_announce_reads(
             }
         }
         Plan::Dict { codes, values, .. } => {
-            let c_rows = RowSet::from_range(0..codes.estimated_physical_rows());
+            let c_rows = RowSet::from_range(0..codes.row_domain().estimated_rows());
             collect_leaf_reads(codes, &c_rows, out);
-            let v_rows = RowSet::from_range(0..values.estimated_physical_rows());
+            let v_rows = RowSet::from_range(0..values.row_domain().estimated_rows());
             collect_leaf_reads(values, &v_rows, out);
         }
         _ => {}
@@ -2619,7 +2617,7 @@ fn collect_leaf_reads(plan: &Plan, rows: &RowSet, out: &mut Vec<IoRequest>) {
         Plan::Leaf(leaf) => leaf.reads(rows, out),
         Plan::Dict { codes, values, .. } => {
             collect_leaf_reads(codes, rows, out);
-            let v_rows = RowSet::from_range(0..values.estimated_physical_rows());
+            let v_rows = RowSet::from_range(0..values.row_domain().estimated_rows());
             collect_leaf_reads(values, &v_rows, out);
         }
         _ => {}

@@ -669,7 +669,7 @@ mod tests {
             .collect();
         let snapshot = table.snapshot(&paths).unwrap();
         assert_eq!(snapshot.dtype(), &dtype);
-        assert!(!snapshot.root().has_exact_physical_rows());
+        assert!(snapshot.root().row_domain().exact_rows().is_none());
         let table_scan = ScandalTableScan::new(
             snapshot
                 .prepare(request, ScanOrder::Unordered)
@@ -721,13 +721,13 @@ mod tests {
         drop(worker);
         assert!((table_scan.progress() - 100.0).abs() < f64::EPSILON);
         // Only the next snapshot sees the file opened by this execution.
-        assert!(!snapshot.root().has_exact_physical_rows());
+        assert!(snapshot.root().row_domain().exact_rows().is_none());
         assert!(
             table
                 .snapshot(&paths)
                 .unwrap()
                 .root()
-                .has_exact_physical_rows()
+                .row_domain().exact_rows().is_some()
         );
     }
 

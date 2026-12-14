@@ -31,7 +31,9 @@ use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_array::scalar::PValue;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
+use crate::stats::ParquetColumnZoneSource;
 use scandal::compile::ScanProgram;
+use scandal::format::ZoneGrain;
 use scandal::io::{ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
 use scandal::plan::{
@@ -585,9 +587,9 @@ fn r18_dict_gate_zero_codes_io_and_eager_special_encodings() -> VortexResult<()>
     let Plan::Struct { fields, .. } = data.as_ref() else {
         vortex_bail!("Expected Plan::Struct");
     };
-    let rows = RowSet::from_range(0..data.estimated_physical_rows());
+    let rows = RowSet::from_range(0..data.row_domain().estimated_rows());
     assert!(matches!(
-        fields.preview_reads(FieldId(0), data.estimated_physical_rows(), &rows),
+        fields.preview_reads(FieldId(0), data.row_domain().estimated_rows(), &rows),
         Some(ReadPreview::Estimate(reads)) if !reads.is_empty()
     ));
     assert!(fields.resident_field_plan(FieldId(0)).is_none());
@@ -787,6 +789,38 @@ fn scoped_elementary_zones_proof_cache_and_page_range_coalescing() -> VortexResu
         "Expected comment pages to fragment unscoped bounds, got {unscoped_zones}"
     );
 
+    // A shared proof may split a key page along comment boundaries.
+    // Resident values and aggregate states must use only key's two pages.
+    let key_pages = ParquetColumnZoneSource::new(Arc::new(unscoped), FieldId(0));
+    let dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
+    let key_max = AggRequest::root(dtype.clone(), Max.bind(NumericalAggregateOpts::default()));
+    let questions = [MetadataRequest::Exact(key_max.clone())];
+    let rank = MetadataRequest::Bound(ValueBound {
+        input: bound::root(dtype),
+        upper: true,
+    });
+    assert!(key_pages.zone_ranking_hints(&rank, &[1]).is_none());
+    let answers = key_pages
+        .zone_aggregates(&questions, ZoneGrain::Finest)
+        .ok_or_else(|| vortex_err!("missing resident column pages"))?;
+    assert_eq!(answers.zone_row_counts.as_slice(), &[100, 100]);
+    assert!(
+        key_pages
+            .zone_aggregates(&questions, ZoneGrain::Reorderable)
+            .is_none()
+    );
+    let ranks = key_pages
+        .zone_ranking_hints(&rank, &[1, 0])
+        .ok_or_else(|| vortex_err!("missing page ranking"))?;
+    for (position, expected) in [199, 99].into_iter().enumerate() {
+        assert_eq!(
+            ranks[position]
+                .as_ref()
+                .and_then(|v| v.as_primitive_opt()?.pvalue()),
+            Some(PValue::I32(expected))
+        );
+    }
+
     // Filter `key >= 100` prunes page 0 (`0..100`) and keeps page 1 (`100..200`).
     let pred = bound::gt_eq(
         bound::get_item("key", bound::root(schema_map.vortex_dtype().clone())),
@@ -901,6 +935,23 @@ fn scoped_elementary_zones_proof_cache_and_page_range_coalescing() -> VortexResu
         scoped.shared_cache(),
     )
     .with_relevant_leaves(Some(Arc::clone(&relevant)));
+    let clipped = Arc::new(clipped);
+    let clipped_pages = ParquetColumnZoneSource::new(Arc::clone(&clipped), FieldId(0));
+    let clipped_facts = clipped_pages
+        .resident_zone_facts(key_max.input.as_ref())?
+        .ok_or_else(|| vortex_err!("missing clipped facts"))?;
+    assert_eq!(
+        clipped_facts.partials(&key_max, &ZoneSelection::all(1)),
+        [None]
+    );
+    assert_eq!(
+        clipped_pages
+            .zone_aggregates(&questions, ZoneGrain::Finest)
+            .ok_or_else(|| vortex_err!("missing clipped answers"))?
+            .zone_row_counts
+            .as_slice(),
+        &[50]
+    );
     // The shared cache has decoded both pages. A clipped window still
     // inherits the second page's upper bound, but not its exact maximum.
     assert_eq!(clipped.zone_bounds().len(), 1);
@@ -954,12 +1005,20 @@ fn scoped_elementary_zones_proof_cache_and_page_range_coalescing() -> VortexResu
         .with_page_filters(&[], true)
         .build_with_schema_map(Arc::clone(&meta), schema_map.clone())?;
     let Plan::Zoned {
-        zones: evidence, ..
+        data,
+        zones: evidence,
     } = unfiltered_plan.without_indexes()
     else {
         vortex_bail!("Expected Plan::Zoned by default");
     };
-    assert_eq!(evidence.zone_bounds().len(), 1);
+    assert_eq!(
+        evidence
+            .partition(data)
+            .ok_or_else(|| vortex_err!("missing executable partition"))?
+            .zone_bounds()
+            .len(),
+        1
+    );
 
     let unzoned_plan = ParquetPlanBuilder::new(session, reg_id)
         .with_target_morsel_rows(None)
@@ -999,10 +1058,10 @@ fn scoped_elementary_zones_proof_cache_and_page_range_coalescing() -> VortexResu
     );
 
     let scoped = Arc::new(scoped);
-    let zoned = Plan::Zoned {
-        data: Arc::clone(&unzoned_plan),
-        zones: Arc::<ParquetZoneSource>::clone(&scoped),
-    };
+    let zoned = Plan::zoned(
+        Arc::clone(&unzoned_plan),
+        Arc::<ParquetZoneSource>::clone(&scoped),
+    );
     let answer = zoned.exact_summary(&max);
     assert_eq!(
         answer.as_ref().and_then(|s| s.as_primitive_opt()?.pvalue()),

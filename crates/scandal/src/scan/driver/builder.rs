@@ -20,7 +20,7 @@ use crate::operator::scan::ScanRequest;
 use crate::plan::{Chunking, Plan};
 use crate::sync::{OrderBuffer, RowLimit};
 
-use super::shared_scan::ExecutionConfig;
+use super::shared_scan::{ExecutionConfig, ResultDelivery};
 use super::{
     OutputControl, Scan, ScanOptions, ScanOrder, ScanTraversal, SharedScan, SubtreeRanking,
 };
@@ -80,9 +80,9 @@ impl Scan {
         scheduler: Arc<IoScheduler>,
         order_mode: ScanOrder,
     ) -> VortexResult<ScanBuilder> {
-        request.validate_root(&plan, order_mode)?;
+        let binding = request.validate_root(&plan, order_mode)?;
         Ok(ScanBuilder::new(
-            ScanTraversal::new(plan, order_mode),
+            ScanTraversal::new(plan, binding, order_mode),
             Arc::new(request),
             scheduler,
         ))
@@ -252,10 +252,22 @@ impl ScanBuilder {
         self.bind().start_partials(max_input_rows)
     }
 
-    /// Bind and publish this execution.
+    /// Start ordinary delivery. Rows and grouped partials arrive as batches.
+    /// Merge repeated keys across all workers before finalizing each group.
+    /// For scalar output, collect each worker's accumulators once after Done,
+    /// merge the states, then finalize once (even for empty input).
     #[must_use]
     pub fn start(self) -> Scan {
-        self.bind().seed(None, None)
+        let inputs = self.bind();
+        let program = inputs.request.program();
+        let delivery = if program.is_scalar_aggregate() {
+            ResultDelivery::WorkerAccumulators
+        } else if program.is_grouped_aggregate() {
+            ResultDelivery::GroupedPartials
+        } else {
+            ResultDelivery::Rows
+        };
+        inputs.seed(None, delivery)
     }
 
     /// Resolve traversal and reduction contracts on the original root.
@@ -295,8 +307,8 @@ impl ScanBuilder {
         // Only legal preferences may reach either the format or the
         // frontier. Changing the order of partials can change overflow or
         // which value a First accumulator sees.
-        bindings.bind_reduction(&traversal.root);
-        let reduction = bindings.program().is_reduction();
+        bindings.bound_merge_strategies = traversal.binding.merge_strategies.clone();
+        let reduction = bindings.program().is_aggregate();
         if traversal.order_mode != ScanOrder::Unordered
             || (reduction && !bindings.can_reorder_all())
         {
@@ -328,7 +340,7 @@ impl ExecutionInputs {
     ) -> VortexResult<Scan> {
         vortex_ensure!(
             self.traversal.requested_limit.is_none()
-                && !self.request.program().is_reduction()
+                && !self.request.program().is_aggregate()
                 && !self.request.program().is_unnest(),
             "output segments require a projection without a scan-level limit"
         );
@@ -338,8 +350,10 @@ impl ExecutionInputs {
         );
         let total = self
             .traversal
-            .root
-            .require_exact_physical_rows("output segments")?;
+            .binding
+            .domain
+            .exact_rows()
+            .ok_or_else(|| vortex_err!("output segments require exact physical row counts"))?;
         let mut end = 0u64;
         let mut add = |rows: u64| {
             vortex_ensure!(rows != 0, "empty physical output segment");
@@ -366,7 +380,7 @@ impl ExecutionInputs {
             end == total,
             "output segments cover {end} physical rows, expected {total}"
         );
-        Ok(self.seed(Some(delivery_row_ends.into()), None))
+        Ok(self.seed(Some(delivery_row_ends.into()), ResultDelivery::Rows))
     }
 
     /// Publish mergeable partial states in windows of at most the supplied size.
@@ -376,21 +390,17 @@ impl ExecutionInputs {
             "Streamed partials require unordered delivery"
         );
         let partials = PartialWindow::bind(&self.request, max_input_rows)?;
-        Ok(self.seed(None, Some(partials)))
+        Ok(self.seed(None, ResultDelivery::ScalarPartials(partials)))
     }
 
-    fn seed(
-        self,
-        delivery_row_ends: Option<Arc<[u64]>>,
-        partials: Option<Arc<PartialWindow>>,
-    ) -> Scan {
+    fn seed(self, delivery_row_ends: Option<Arc<[u64]>>, delivery: ResultDelivery) -> Scan {
         let Self {
             traversal,
             request,
             scheduler,
             mut execution_config,
         } = self;
-        let reduction = request.program().is_reduction();
+        let reduction = !matches!(delivery, ResultDelivery::Rows);
         let max_expansion_permits_per_scan =
             execution_config.options.max_expansion_permits_per_scan;
         let output = OutputControl::new(&traversal, reduction, &scheduler, delivery_row_ends);
@@ -400,12 +410,17 @@ impl ExecutionInputs {
             &output,
             max_expansion_permits_per_scan,
         );
-        let mut shared_scan =
-            SharedScan::configured(frontier, request, scheduler, output, execution_config);
-        shared_scan.partials = partials;
+        let shared_scan = SharedScan::configured(
+            frontier,
+            request,
+            scheduler,
+            output,
+            delivery,
+            execution_config,
+        );
         if !reduction
             && traversal.requested_limit == Some(0)
-            && traversal.root.estimated_physical_rows() > 0
+            && traversal.binding.domain.estimated_rows() > 0
         {
             shared_scan.telemetry.mark_cancelled_early();
         }
@@ -419,20 +434,22 @@ impl ExecutionInputs {
 impl OutputControl {
     fn new(
         traversal: &ScanTraversal,
-        is_reduction: bool,
+        is_aggregate: bool,
         scheduler: &IoScheduler,
         delivery_row_ends: Option<Arc<[u64]>>,
     ) -> Self {
-        let total_rows = traversal.root.estimated_physical_rows();
         let order_mode = traversal.order_mode;
         let requested_limit = traversal.requested_limit;
-        if is_reduction {
+        if is_aggregate {
             return Self::Unordered {
                 limit: None,
                 remaining: None,
             };
         }
         if order_mode.requires_order_buffer() {
+            let Some(total_rows) = traversal.binding.domain.exact_rows() else {
+                unreachable!("ordered delivery requires a validated extent")
+            };
             let buffer = OrderBuffer::new(total_rows, requested_limit);
             // Reordering is optional. Respect small host grants, while the
             // earliest required span remains eligible even at zero headroom.

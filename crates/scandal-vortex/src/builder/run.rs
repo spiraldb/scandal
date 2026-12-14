@@ -125,8 +125,7 @@ impl VortexPlanBuilder {
         let (footer, plan) = self
             .open_sans_io(scheduler.object_len(self.object_id), io)
             .await?;
-        if !plan.has_exact_physical_rows()
-            || plan.estimated_physical_rows() != footer.layout().row_count()
+        if plan.row_domain().exact_rows() != Some(footer.layout().row_count())
             || plan.dtype() != footer.layout().dtype()
         {
             vortex_bail!("Sorted Vortex run requires a whole-file lowering");

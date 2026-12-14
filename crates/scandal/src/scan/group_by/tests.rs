@@ -24,6 +24,8 @@ use crate::scan::{Scan, ScanOrder, ScanWorkerProgress};
 
 use super::*;
 
+mod delivery;
+
 /// Merge through the same typed partial contract used by downstream consumers.
 fn finish_sum(input: DType, partial: Scalar) -> VortexResult<Scalar> {
     let req = AggRequest::root(input, SumV2.bind(NumericalAggregateOpts::default()));
@@ -261,28 +263,28 @@ fn constant_zone_group_by_folds_with_zero_leaf_io() -> VortexResult<()> {
         },
     ];
 
-    let k_plan = Arc::new(Plan::Zoned {
-        data: Arc::new(Plan::Leaf(Arc::new(PanicLeaf {
+    let k_plan = Arc::new(Plan::zoned(
+        Arc::new(Plan::Leaf(Arc::new(PanicLeaf {
             rows: 200,
             dtype: k_dt.clone(),
         }))),
-        zones: Arc::new(ColZoneEvidence {
+        Arc::new(ColZoneEvidence {
             bounds: bounds.clone(),
             col_dtype: k_dt,
             zones: k_zones,
         }),
-    });
-    let v_plan = Arc::new(Plan::Zoned {
-        data: Arc::new(Plan::Leaf(Arc::new(PanicLeaf {
+    ));
+    let v_plan = Arc::new(Plan::zoned(
+        Arc::new(Plan::Leaf(Arc::new(PanicLeaf {
             rows: 200,
             dtype: v_dt.clone(),
         }))),
-        zones: Arc::new(ColZoneEvidence {
+        Arc::new(ColZoneEvidence {
             bounds,
             col_dtype: v_dt.clone(),
             zones: v_zones,
         }),
-    });
+    ));
     let root_plan = Arc::new(Plan::Struct {
         row_count: 200,
         fields: Arc::new(TwoColStruct {
@@ -296,9 +298,9 @@ fn constant_zone_group_by_folds_with_zero_leaf_io() -> VortexResult<()> {
     let v_expr = get_item("v", root()).bind(&struct_dt)?;
     let request = ScanRequest::new(
         None,
-        Emit::GroupBy {
+        Emit::Aggregate {
             keys: vec![k_expr],
-            aggs: vec![
+            measures: vec![
                 AggRequest::row_count(),
                 AggRequest::expr(v_expr, SumV2.bind(NumericalAggregateOpts::default())),
             ],
@@ -374,9 +376,9 @@ fn dict_all_values_referenced_distinct_skips_codes_io() -> VortexResult<()> {
     let k_expr = get_item("region", root()).bind(&struct_dt)?;
     let request = ScanRequest::new(
         None,
-        Emit::GroupBy {
+        Emit::Aggregate {
             keys: vec![k_expr],
-            aggs: Vec::new(),
+            measures: Vec::new(),
         },
     );
 
@@ -539,22 +541,22 @@ fn nullable_struct_declines_unmasked_child_zone_stats() -> VortexResult<()> {
     let v_arr = PrimitiveArray::from_iter([10i32; 4]).into_array();
     let val_arr = BoolArray::from_iter([true, false, true, false]).into_array();
 
-    let k_plan = Arc::new(Plan::Zoned {
-        data: Arc::new(Plan::Leaf(Arc::new(InMemLeaf { arr: k_arr }))),
-        zones: Arc::new(ColZoneEvidence {
+    let k_plan = Arc::new(Plan::zoned(
+        Arc::new(Plan::Leaf(Arc::new(InMemLeaf { arr: k_arr }))),
+        Arc::new(ColZoneEvidence {
             bounds: bounds.clone(),
             col_dtype: k_dt,
             zones: k_zones,
         }),
-    });
-    let v_plan = Arc::new(Plan::Zoned {
-        data: Arc::new(Plan::Leaf(Arc::new(InMemLeaf { arr: v_arr }))),
-        zones: Arc::new(ColZoneEvidence {
+    ));
+    let v_plan = Arc::new(Plan::zoned(
+        Arc::new(Plan::Leaf(Arc::new(InMemLeaf { arr: v_arr }))),
+        Arc::new(ColZoneEvidence {
             bounds,
             col_dtype: v_dt.clone(),
             zones: v_zones,
         }),
-    });
+    ));
     let val_plan = Arc::new(Plan::Leaf(Arc::new(InMemLeaf { arr: val_arr })));
     let root_plan = Arc::new(Plan::Struct {
         row_count: 4,
@@ -570,9 +572,9 @@ fn nullable_struct_declines_unmasked_child_zone_stats() -> VortexResult<()> {
     let v_expr = get_item("v", root()).bind(&struct_dt)?;
     let request = ScanRequest::new(
         None,
-        Emit::GroupBy {
+        Emit::Aggregate {
             keys: vec![k_expr],
-            aggs: vec![
+            measures: vec![
                 AggRequest::row_count(),
                 AggRequest::expr(v_expr, SumV2.bind(NumericalAggregateOpts::default())),
             ],

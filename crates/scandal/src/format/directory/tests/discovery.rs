@@ -51,12 +51,8 @@ impl LazyNode for Footer {
         true
     }
 
-    fn estimated_physical_rows(&self) -> u64 {
-        17
-    }
-
-    fn has_exact_physical_rows(&self) -> bool {
-        true
+    fn row_domain(&self) -> crate::RowDomain {
+        crate::RowDomain::Exact(17)
     }
 
     fn dtype(&self) -> &DType {
@@ -140,9 +136,10 @@ fn opened_metadata_rebinds_table_ordinals_and_preserves_physical_extent() -> Vor
     let deleted = deleted.for_expansion(crate::compile::EvidenceEvaluator::default_session());
     let request = request.for_expansion(crate::compile::EvidenceEvaluator::default_session());
     let restricted = deleted.for_file(&table, true);
+    let opened = Arc::new(Plan::Lazy(opened));
     for view in [&request, &deleted, &restricted] {
         let parts = opened
-            .expand_parts(view, &mut io)
+            .expand_parts(view, &mut io, 1)
             .now_or_never()
             .expect("resident file")?;
         assert_eq!(parts[0].parent_row_range, 0..17);

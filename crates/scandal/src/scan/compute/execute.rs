@@ -158,8 +158,6 @@ impl ReadyCompute {
                     if survived {
                         if cur_step + 1 >= order.len()
                             && kv_store_meta.is_none()
-                            && !program.is_aggregate()
-                            && !program.is_unnest()
                             && let Some(outcome) = try_chain_morsel_decode(
                                 &mut execution,
                                 &snapshot,
@@ -322,8 +320,6 @@ impl ReadyCompute {
                             )?;
                             if survived {
                                 if cur_step + 1 >= order.len()
-                                    && !program.is_aggregate()
-                                    && !program.is_unnest()
                                     && let Some(outcome) = try_chain_morsel_decode(
                                         &mut execution,
                                         &snapshot,
@@ -438,8 +434,6 @@ impl ReadyCompute {
                     if loop_survived {
                         if cur_step + 1 >= order.len()
                             && kv_store_meta.is_none()
-                            && !program.is_aggregate()
-                            && !program.is_unnest()
                             && let Some(outcome) = try_chain_morsel_decode(
                                 &mut execution,
                                 &snapshot,
@@ -863,7 +857,10 @@ fn execute_single_filter_step(
     let conjunct = &program.conjuncts[c_idx];
 
     if use_full_span {
-        let morsel_rows = execution.morsel.plan.estimated_physical_rows();
+        let morsel_rows = execution
+            .morsel
+            .plan
+            .require_exact_physical_rows("morsel filters")?;
         let morsel_len = usize::try_from(morsel_rows).unwrap_or(0);
         let full_rows = RowSet::from_range(0..morsel_rows);
         let mut eval_cols: Vec<(FieldId, ArrayRef)> = Vec::with_capacity(filter_fields.len());
@@ -1212,10 +1209,7 @@ fn execute_single_filter_step(
 
 fn strip_evidence(plan: &Arc<Plan>) -> Arc<Plan> {
     let mut cur = plan;
-    while let Plan::Zoned { data, .. }
-    | Plan::Indexed { data, .. }
-    | Plan::WithFileMetadata { data, .. } = cur.as_ref()
-    {
+    while let Plan::Zoned { data, .. } | Plan::Indexed { data, .. } = cur.as_ref() {
         cur = data;
     }
     Arc::clone(cur)
@@ -1249,7 +1243,7 @@ fn run_sync_filter_loop(
         return Ok(true);
     }
     let decode_cols = &FieldDemand::payload(program, &execution.morsel);
-    let morsel_rows = plan_arc.estimated_physical_rows();
+    let morsel_rows = plan_arc.require_exact_physical_rows("morsel filters")?;
 
     while *cur_step + 1 < order.len() {
         let next_step = *cur_step + 1;
@@ -1488,7 +1482,6 @@ fn try_chain_morsel_decode(
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<ComputeOutcome>> {
     if program.is_aggregate()
-        || program.is_group_by()
         || program.is_unnest()
         || !execution
             .satisfaction_by_slot
@@ -1497,7 +1490,7 @@ fn try_chain_morsel_decode(
     {
         return Ok(None);
     }
-    let decode_cols = program.masks.decode_cols(program.is_aggregate());
+    let decode_cols = &program.masks.output_cols;
     if !execution.wave1_fused_payload {
         let all_cached = decode_cols.indices().is_some_and(|ids| {
             ids.iter().all(|&id| {

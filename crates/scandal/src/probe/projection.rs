@@ -157,7 +157,9 @@ impl ProjectionBatch {
         col: FieldId,
     ) -> VortexResult<Option<Search<'_>>> {
         let selection = &self.selections[id.0];
-        let n = selection.plan.estimated_physical_rows();
+        let Some(n) = selection.plan.row_domain().exact_rows() else {
+            return Ok(None);
+        };
         if selection.rows.len() != n || !selection.rows.covers_range(0..n) {
             return Ok(None);
         }

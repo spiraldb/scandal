@@ -600,7 +600,7 @@ async fn main() -> VortexResult<()> {
         .into_plan();
         let request = ScanRequest::new(
             None,
-            scandal::plan::Emit::Aggregate(vec![AggRequest::row_count()]),
+            scandal::plan::Emit::scalar_aggregate(vec![AggRequest::row_count()]),
         );
         let (scalars, _) = run_aggregate_scan_s3(plan, request, sched, pump, 1).await?;
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -729,7 +729,7 @@ async fn main() -> VortexResult<()> {
         let plan = db.table_plan("lineitem")?;
         let request = ScanRequest::new(
             None,
-            scandal::plan::Emit::Aggregate(vec![
+            scandal::plan::Emit::scalar_aggregate(vec![
                 AggRequest::row_count(),
                 AggRequest::column(
                     &root_dt,
@@ -1009,7 +1009,7 @@ async fn main() -> VortexResult<()> {
         );
         let request_q6 = ScanRequest::new(
             q6_pred,
-            scandal::plan::Emit::Aggregate(vec![
+            scandal::plan::Emit::scalar_aggregate(vec![
                 AggRequest::row_count(),
                 AggRequest::expr(rev_expr, Sum.bind(NumericalAggregateOpts::default())),
             ]),

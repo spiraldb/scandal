@@ -260,9 +260,8 @@ struct ElementZones {
 
 impl ElementZones {
     fn new(data: &Plan, enclosing: Option<u64>, bounds: ZoneBounds, rows: &RowSet) -> Option<Self> {
-        if !bounds.covers_plan(data)
-            || enclosing.is_some_and(|n| n != data.estimated_physical_rows())
-        {
+        let count = data.row_domain().exact_rows()?;
+        if !bounds.covers(count) || enclosing.is_some_and(|n| n != count) {
             return None;
         }
         let live = (0..bounds.len())
@@ -323,6 +322,9 @@ pub(crate) fn prune_elem_zones<'a>(
                 data,
                 zones: evidence,
             } => {
+                let Some(evidence) = evidence.partition(data) else {
+                    return prune_elem_zones(data, elem_rows, elem_conjuncts, io, exec_ctx).await;
+                };
                 let Some(mut zones) =
                     ElementZones::new(data, None, evidence.zone_bounds(), &elem_rows)
                 else {
@@ -352,8 +354,7 @@ pub(crate) fn prune_elem_zones<'a>(
                     prune_elem_zones(data, cur_rows, elem_conjuncts, io, exec_ctx).await?;
                 Ok((next_rows, pruned_zones + sub_pruned))
             }
-            Plan::WithFileMetadata { data, .. }
-            | Plan::Indexed { data, .. }
+            Plan::Indexed { data, .. }
             | Plan::Selected { data, .. }
             | Plan::Deleted { data, .. } => {
                 prune_elem_zones(data, elem_rows, elem_conjuncts, io, exec_ctx).await
@@ -375,14 +376,10 @@ pub(crate) fn prune_elem_zones<'a>(
                     if any_ancestor_nullable && conj.single_path_null_can_satisfy {
                         continue;
                     }
-                    if let Plan::Zoned {
-                        data,
-                        zones: evidence,
-                    } = col_plan.without_indexes()
-                    {
+                    if let Some((data, evidence)) = col_plan.zone_partition() {
                         let Some(mut zones) = ElementZones::new(
                             data,
-                            Some(elem_plan.estimated_physical_rows()),
+                            Some(elem_plan.require_exact_physical_rows("element zones")?),
                             evidence.zone_bounds(),
                             &cur_rows,
                         ) else {
@@ -789,7 +786,6 @@ fn collect_parent_reads_with_orig_cache(
     }
     if let Plan::Zoned { data, .. }
     | Plan::Indexed { data, .. }
-    | Plan::WithFileMetadata { data, .. }
     | Plan::Selected { data, .. }
     | Plan::Deleted { data, .. } = plan
     {
@@ -1023,7 +1019,6 @@ fn decode_parent_plan_with_orig_cache(
     let mut cur = plan;
     while let Plan::Zoned { data, .. }
     | Plan::Indexed { data, .. }
-    | Plan::WithFileMetadata { data, .. }
     | Plan::Selected { data, .. }
     | Plan::Deleted { data, .. } = cur
     {

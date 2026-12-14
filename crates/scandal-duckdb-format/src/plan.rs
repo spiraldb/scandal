@@ -580,10 +580,7 @@ pub(crate) fn build_single_row_group_plan(
 
     let evidence = DuckDbRowGroupEvidence::new(Arc::clone(table), Arc::clone(meta_store), rg_idx)
         .with_object_id(object_id);
-    let zoned_plan = Arc::new(Plan::Zoned {
-        data: struct_plan,
-        zones: Arc::new(evidence),
-    });
+    let zoned_plan = Arc::new(Plan::zoned(struct_plan, Arc::new(evidence)));
 
     if let Some(ref deleted) = rg.deleted_rows {
         Arc::new(Plan::Deleted {

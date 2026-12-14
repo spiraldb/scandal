@@ -5,7 +5,7 @@ use std::ops::Range;
 
 use vortex_error::{VortexResult, vortex_bail};
 
-use super::{Plan, RowSet};
+use super::RowSet;
 
 /// Extent of a physical layout. An estimate, even zero, cannot locate a child.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -16,11 +16,11 @@ pub enum RowDomain {
     Estimated(u64),
 }
 
-impl Plan {
+impl RowDomain {
     /// An expansion may prune all rows. Otherwise the caller's ordinals
     /// must still address the same rows after the expansion.
-    pub(crate) fn check_extent(&self, expected: u64) -> VortexResult<()> {
-        match self.row_domain() {
+    pub(crate) fn check_extent(self, expected: u64) -> VortexResult<()> {
+        match self {
             RowDomain::Exact(actual) if actual == 0 || actual == expected => Ok(()),
             domain => vortex_bail!(
                 "position-dependent scan requires exact extent of {expected} rows, got {domain:?}"
@@ -28,19 +28,6 @@ impl Plan {
         }
     }
 
-    /// Resolve trust in the full domain, including concatenation boundaries.
-    /// Use [`Self::estimated_physical_rows`] alone for costing to avoid visiting children.
-    #[must_use]
-    pub fn row_domain(&self) -> RowDomain {
-        if self.has_exact_physical_rows() {
-            RowDomain::Exact(self.estimated_physical_rows())
-        } else {
-            RowDomain::Estimated(self.estimated_physical_rows())
-        }
-    }
-}
-
-impl RowDomain {
     /// Count suitable for cost estimates only.
     #[must_use]
     pub const fn estimated_rows(self) -> u64 {

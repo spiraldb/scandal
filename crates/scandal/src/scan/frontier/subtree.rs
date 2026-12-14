@@ -81,9 +81,13 @@ pub(crate) struct SubtreeResources {
 }
 
 impl SubtreeContext {
-    pub(crate) fn root(plan: &Plan, reverse: bool, index: Option<Arc<dyn RootIndex>>) -> Self {
+    pub(crate) fn root(
+        domain: crate::RowDomain,
+        reverse: bool,
+        index: Option<Arc<dyn RootIndex>>,
+    ) -> Self {
         Self {
-            row_placement: RowPlacement::root(0, plan.row_domain(), reverse),
+            row_placement: RowPlacement::root(0, domain, reverse),
             root_index: index,
             ..Self::default()
         }
@@ -101,10 +105,7 @@ impl SubtreeContext {
             child = data;
         }
         match child {
-            Plan::Concat(_)
-            | Plan::WithFileMetadata { .. }
-            | Plan::Selected { .. }
-            | Plan::Deleted { .. } => return,
+            Plan::Concat(_) | Plan::Selected { .. } | Plan::Deleted { .. } => return,
             Plan::Lazy(node)
                 if !root_deletes
                     && (node.metadata_source().is_some() || node.resident_plan().is_some()) =>

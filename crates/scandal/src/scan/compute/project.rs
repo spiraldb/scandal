@@ -17,7 +17,7 @@ use vortex_array::scalar_fn::ScalarFnVTableExt;
 use vortex_array::scalar_fn::builtin::get_item::GetItem;
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
-use vortex_error::{VortexResult, vortex_bail};
+use vortex_error::VortexResult;
 use vortex_expr::ArrayExprExt;
 use vortex_expr::traversal::{NodeExt, Transformed};
 use vortex_functions::list_transform::ListTransform;
@@ -44,7 +44,7 @@ fn decode_output_columns(
     columns: &ColMask,
 ) -> VortexResult<ArrayRef> {
     // An aggregate owing only cardinality skips even struct validity.
-    if columns.is_empty() && snapshot.bindings.program.is_aggregate() {
+    if columns.is_empty() && snapshot.bindings.program.is_scalar_aggregate() {
         return rows_only(rows);
     }
     let plan = &execution.morsel.plan;
@@ -69,7 +69,7 @@ pub(crate) fn decode_morsel(
     let residual = snapshot.needs_residual_filter(execution);
     let live_rows_orig = execution.morsel.live_rows.clone();
 
-    if snapshot.bindings.program.is_aggregate() {
+    if snapshot.bindings.program.is_scalar_aggregate() {
         let program = &snapshot.bindings.program;
         let position = execution
             .morsel
@@ -103,7 +103,7 @@ pub(crate) fn decode_morsel(
             ));
         }
         let count_only = inputs.is_none()
-            && program.masks.agg_cols.is_empty()
+            && program.masks.output_cols.is_empty()
             && program.aggregates().iter().all(|r| r.is_row_count());
         if !residual && count_only {
             return Ok(DecodedOutput::AggregateRows(rows.len()));
@@ -126,7 +126,7 @@ pub(crate) fn decode_morsel(
                 buffers,
                 exec_ctx,
                 &rows,
-                &program.masks.agg_cols,
+                &program.masks.output_cols,
             )?
         };
         if residual
@@ -175,7 +175,7 @@ pub(crate) fn decode_morsel(
             buffers,
             exec_ctx,
             &live_rows_orig,
-            &masks.project_cols,
+            &masks.output_cols,
         )?
     };
 
@@ -235,7 +235,10 @@ pub(crate) fn decode_morsel(
             }
             Ok(DecodedOutput::Project(arr))
         }
-        Emit::GroupBy { keys, aggs } => {
+        Emit::Aggregate {
+            keys,
+            measures: aggs,
+        } => {
             let partial = eval_group_by_chunk(&decoded, &keys, &aggs, exec_ctx)?;
             if partial.is_empty() {
                 Ok(DecodedOutput::Empty)
@@ -251,9 +254,6 @@ pub(crate) fn decode_morsel(
             exec_ctx,
         )
         .map(|arr| arr.map_or(DecodedOutput::Empty, DecodedOutput::Project)),
-        Emit::Aggregate(_) => {
-            vortex_bail!("Unexpected Emit::Aggregate in non-aggregate decode_morsel")
-        }
     }
 }
 

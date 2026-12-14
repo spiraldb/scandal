@@ -20,8 +20,8 @@ impl SumBounds {
     /// Even an exact partial can hide an intermediate overflow when
     /// appended to an earlier input. A row-count estimate cannot bound it.
     pub(crate) fn permits_summary(&self, node: &dyn LazyNode) -> bool {
-        let rows = if node.has_exact_physical_rows() {
-            node.estimated_physical_rows()
+        let rows = if let Some(rows) = node.row_domain().exact_rows() {
+            rows
         } else if let Some(rows) = node
             .exact_summary(&AggRequest::row_count())
             .and_then(|count| count.as_primitive_opt()?.as_::<u64>())

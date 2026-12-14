@@ -19,7 +19,7 @@ use vortex_array::dtype::DType;
 use vortex_error::{VortexResult, vortex_bail};
 
 use super::IndexProbeCounters;
-use crate::compile::program::{PartialMergeOrder, ResidualConjuncts};
+use crate::compile::program::{PartialMergeStrategy, ResidualConjuncts};
 use crate::compile::{CompiledConjunct, ScanProgram};
 use crate::format::SubtreeDemand;
 use crate::plan::{AggRequest, DeleteSource, FieldId, IoCx, LazyNode};
@@ -45,7 +45,7 @@ pub struct ExpansionRequest {
     demand: Option<Arc<SubtreeDemand>>,
     /// Execution-local refinement of the compiled partial merge orders, indexed by
     /// output measure. No allocation when the physical input adds no proof.
-    bound_merge_orders: Option<Arc<[PartialMergeOrder]>>,
+    pub(crate) bound_merge_strategies: Option<Arc<[PartialMergeStrategy]>>,
     open: Option<Arc<OpenPredicates>>,
     pub(crate) file_metadata_sink: Option<Arc<dyn super::FileMetadataSink>>,
     /// Where membership indexes credit probes for this execution.
@@ -65,7 +65,7 @@ impl ExpansionRequest {
     /// or a narrowed projection cannot establish this from local demand.
     #[must_use]
     pub fn is_scalar_aggregate(&self) -> bool {
-        self.request.program.is_aggregate()
+        self.request.program.is_scalar_aggregate()
     }
 
     /// Accounting shared with deferred probes created by this expansion.
@@ -229,7 +229,7 @@ impl ExpansionRequest {
         residuals: ResidualConjuncts<'_>,
         pending_deletes: bool,
     ) -> Option<&[AggRequest]> {
-        if !self.request.program.is_aggregate()
+        if !self.request.program.is_scalar_aggregate()
             || pending_deletes
             || residuals.any_remaining()
             || self

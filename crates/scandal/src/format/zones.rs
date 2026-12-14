@@ -82,6 +82,17 @@ impl ZoneAnswers {
             == Some(0)
     }
 
+    /// Both tables have already been validated over the same extent.
+    pub(crate) fn refines(&self, other: &Self) -> bool {
+        if self.zone_count() <= other.zone_count() {
+            return false;
+        }
+        let mut finer = self.row_ranges();
+        other
+            .row_ranges()
+            .all(|coarse| finer.any(|zone| zone.end == coarse.end))
+    }
+
     /// The number of zones.
     #[must_use]
     pub fn zone_count(&self) -> usize {

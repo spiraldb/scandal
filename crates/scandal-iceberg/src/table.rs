@@ -35,25 +35,24 @@ pub struct IcebergTable {
 
 impl IcebergTable {
     /// The table of type `dtype` holding `files`, in scan order.
-    #[must_use]
-    pub fn new(dtype: DType, files: Vec<Arc<IcebergDataFile>>) -> Self {
+    pub fn try_new(dtype: DType, files: Vec<Arc<IcebergDataFile>>) -> VortexResult<Self> {
         let mut live_rows = Some(0_u64);
         let children: Vec<Arc<Plan>> = files
             .iter()
             .map(|file| {
                 live_rows = live_rows
                     .filter(|_| !file.has_deletes())
-                    .and_then(|rows| rows.checked_add(file.estimated_physical_rows()));
+                    .and_then(|rows| rows.checked_add(file.row_domain().exact_rows()?));
                 Arc::new(Plan::Lazy(Arc::clone(file) as Arc<dyn LazyNode>))
             })
             .collect();
-        let plan = Plan::from_partitions(dtype.clone(), children);
-        Self {
+        let plan = Plan::try_from_partitions(dtype.clone(), children)?;
+        Ok(Self {
             dtype,
             files: plan,
             data_files: files,
             live_rows,
-        }
+        })
     }
 
     /// The table's data files expanded for `request` in parts, one per file at the prefix sums
@@ -79,12 +78,8 @@ impl LazyNode for IcebergTable {
         Some(&self.files)
     }
 
-    fn has_exact_physical_rows(&self) -> bool {
-        true
-    }
-
-    fn estimated_physical_rows(&self) -> u64 {
-        self.files.estimated_physical_rows()
+    fn row_domain(&self) -> scandal::RowDomain {
+        self.files.row_domain()
     }
 
     fn dtype(&self) -> &DType {
@@ -118,7 +113,7 @@ impl LazyNode for IcebergTable {
             ZoneGrain::Reorderable => ZoneAnswers::concat(
                 self.data_files
                     .iter()
-                    .filter(|file| file.estimated_physical_rows() != 0)
+                    .filter(|file| file.row_domain().exact_rows() != Some(0))
                     .map(|file| file.manifest_zone(requests))
                     .collect::<Option<Vec<_>>>()?,
             )
@@ -147,7 +142,7 @@ impl LazyNode for IcebergTable {
         &'a self,
         request: &'a ExpansionRequest,
         io: &'a mut IoCx<'_>,
-    ) -> BoxFuture<'a, VortexResult<Vec<PlanPart>>> {
-        self.parts(request, io).boxed()
+    ) -> Option<BoxFuture<'a, VortexResult<Vec<PlanPart>>>> {
+        Some(self.parts(request, io).boxed())
     }
 }

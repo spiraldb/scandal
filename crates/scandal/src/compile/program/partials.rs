@@ -7,7 +7,7 @@ use vortex_array::aggregate_fn::fns::last::Last;
 use super::ScanProgram;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PartialMergeOrder {
+pub(crate) enum PartialMergeStrategy {
     Reorderable,
     /// Source order is part of the state during execution. Untagged
     /// Vortex partials must still be combined in physical order.
@@ -16,7 +16,7 @@ pub(crate) enum PartialMergeOrder {
     NeedsProof,
 }
 
-impl PartialMergeOrder {
+impl PartialMergeStrategy {
     fn for_request(req: &AggRequest, accepts: impl FnOnce(&AggRequest) -> bool) -> Self {
         if req.permits_reordered_partials() || accepts(req) {
             Self::Reorderable
@@ -34,7 +34,7 @@ impl PartialMergeOrder {
 /// accumulator cannot reuse a partial computed for a different generation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct AggregatePartialPolicy {
-    merge_order: PartialMergeOrder,
+    merge_strategy: PartialMergeStrategy,
     stable_input: bool,
 }
 
@@ -43,7 +43,7 @@ impl AggregatePartialPolicy {
         emit.aggregates()
             .iter()
             .map(|req| Self {
-                merge_order: PartialMergeOrder::for_request(req, |_| false),
+                merge_strategy: PartialMergeStrategy::for_request(req, |_| false),
                 stable_input: req
                     .input
                     .as_ref()
@@ -70,20 +70,20 @@ impl ScanProgram {
     pub(crate) fn set_reorderable_aggregates(&mut self, accepts: impl Fn(&AggRequest) -> bool) {
         let requests = self.emit.aggregates();
         for (policy, req) in self.partials.iter_mut().zip(requests) {
-            policy.merge_order = PartialMergeOrder::for_request(req, &accepts);
+            policy.merge_strategy = PartialMergeStrategy::for_request(req, &accepts);
         }
     }
 
     pub(crate) fn needs_source_positions(&self) -> bool {
-        self.is_aggregate()
+        self.is_scalar_aggregate()
             && self
                 .partials
                 .iter()
-                .any(|p| p.merge_order == PartialMergeOrder::Positioned)
+                .any(|p| p.merge_strategy == PartialMergeStrategy::Positioned)
     }
 
-    pub(crate) fn partial_merge_order(&self, slot: usize) -> PartialMergeOrder {
-        self.partials[slot].merge_order
+    pub(crate) fn partial_merge_strategy(&self, slot: usize) -> PartialMergeStrategy {
+        self.partials[slot].merge_strategy
     }
 
     /// The input admits metadata substitution, subject to order and coverage.
@@ -145,7 +145,7 @@ mod tests {
         assert!(!mixed.can_concatenate_all());
         for slot in 0..7 {
             assert_eq!(
-                mixed.partial_merge_order(slot) != super::PartialMergeOrder::NeedsProof,
+                mixed.partial_merge_strategy(slot) != super::PartialMergeStrategy::NeedsProof,
                 slot < 3
             );
         }
@@ -161,10 +161,10 @@ mod tests {
             AggRequest::root(dtype.clone(), SumV2.bind(NumericalAggregateOpts::default())),
         ];
         for emit in [
-            Emit::Aggregate(aggs.clone()),
-            Emit::GroupBy {
+            Emit::scalar_aggregate(aggs.clone()),
+            Emit::Aggregate {
                 keys: vec![BoundExpression::new_root(dtype.clone())],
-                aggs,
+                measures: aggs,
             },
         ] {
             let program = ScanProgram::compile_emit(None, emit.clone())

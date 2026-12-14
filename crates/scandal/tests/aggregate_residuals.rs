@@ -116,10 +116,7 @@ impl Facts {
         if self.min_a == [None; 3] && self.max_b == [None; 3] {
             return data;
         }
-        Arc::new(Plan::Zoned {
-            data,
-            zones: Arc::new(self),
-        })
+        Arc::new(Plan::zoned(data, Arc::new(self)))
     }
 }
 
@@ -192,7 +189,7 @@ impl Fields {
         let types = vec![columns[0].dtype().clone(), columns[1].dtype().clone()];
         let dtype = DType::Struct(StructFields::new(names, types), Nullability::NonNullable);
         Arc::new(Plan::Struct {
-            row_count: columns[0].estimated_physical_rows(),
+            row_count: columns[0].row_domain().estimated_rows(),
             fields: Arc::new(Self { dtype, columns }),
         })
     }
@@ -421,10 +418,7 @@ struct PairSums {
 
 impl PairSums {
     fn attach(self, data: Arc<Plan>) -> Arc<Plan> {
-        Arc::new(Plan::Zoned {
-            data,
-            zones: Arc::new(self),
-        })
+        Arc::new(Plan::zoned(data, Arc::new(self)))
     }
 }
 

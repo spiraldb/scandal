@@ -175,16 +175,12 @@ impl LazyNode for VortexFileNode {
         true
     }
 
-    fn has_exact_physical_rows(&self) -> bool {
-        true
-    }
-
     fn dtype(&self) -> &DType {
         self.footer.layout().dtype()
     }
 
-    fn estimated_physical_rows(&self) -> u64 {
-        self.footer.layout().row_count()
+    fn row_domain(&self) -> scandal::RowDomain {
+        scandal::RowDomain::Exact(self.footer.layout().row_count())
     }
 
     fn exact_summary_with_budget(

@@ -102,8 +102,8 @@ struct File {
 }
 
 impl LazyNode for File {
-    fn estimated_physical_rows(&self) -> u64 {
-        self.plan.estimated_physical_rows()
+    fn row_domain(&self) -> scandal::RowDomain {
+        scandal::RowDomain::Estimated(self.plan.row_domain().estimated_rows())
     }
 
     fn dtype(&self) -> &DType {

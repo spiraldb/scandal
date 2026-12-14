@@ -39,6 +39,7 @@ impl ProbeBuild {
             Some(cols) => ColMask::from_indices(cols.iter().copied().chain([key]).collect()),
             None => ColMask::all(),
         };
+        let row_address = table.row_domain().exact_rows().is_some();
         let expansion = ScanRequest::project_columns(table.dtype(), None, read_cols)
             .map_err(vortex_to_df_err)?
             .with_hints(ScanHints {
@@ -55,7 +56,7 @@ impl ProbeBuild {
                 // Deferred chunks must inherit a resolved slice of the file mask.
                 preload_deletes: true,
                 // Only inherit spans when both expansions preserve physical positions.
-                row_address: table.has_exact_physical_rows(),
+                row_address,
                 // The probe skips by the key's finest zones.
                 finest_zones: vec![key],
                 ..ScanRequirements::default()
@@ -69,7 +70,7 @@ impl ProbeBuild {
         // File-local probes do not need table offsets. Rebase table
         // summaries only when the snapshot establishes those offsets.
         let mut ctx = ExecutionCtx::new(self.probe_source.vortex_session().clone());
-        let (files, table_spans) = if table.has_exact_physical_rows() {
+        let (files, table_spans) = if row_address {
             let parts = pump
                 .drive_open(table.expand_parts(&expansion, &mut io, 1))
                 .await

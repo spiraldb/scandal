@@ -110,12 +110,12 @@ impl RowPlacement {
 
     /// Request-independent discovery cannot retire rows. A descriptor can
     /// inherit a stronger extent from the directory's validated seams.
-    pub(crate) fn check_discovery(self, descriptor: &Plan, opened: &Plan) -> VortexResult<()> {
+    pub(crate) fn check_discovery(self, descriptor: &Plan, opened: RowDomain) -> VortexResult<()> {
         let expected = self
             .exact_physical_rows()
             .or_else(|| descriptor.row_domain().exact_rows());
         if let Some(expected) = expected
-            && let Some(actual) = opened.row_domain().exact_rows()
+            && let Some(actual) = opened.exact_rows()
             && actual != expected
         {
             vortex_bail!("discovery changed physical extent from {expected} to {actual}");
@@ -125,8 +125,13 @@ impl RowPlacement {
 
     /// A pruned child retires its original span. A compacting expansion
     /// without positional demand may instead start a new local domain.
-    pub(crate) fn resolve(&mut self, plan: &Plan, required: bool) -> VortexResult<()> {
-        let count = plan.row_domain().exact_rows();
+    pub(crate) fn resolve(
+        &mut self,
+        plan: &Plan,
+        domain: RowDomain,
+        required: bool,
+    ) -> VortexResult<()> {
+        let count = domain.exact_rows();
         // A schema projection or window may hide the raw metadata operation.
         // An exact parent still places the lazy child until expansion supplies
         // its own extent. Never manufacture positions for a directory with
@@ -147,7 +152,7 @@ impl RowPlacement {
         }
         if let Some(physical_span) = self.placed_span() {
             if required {
-                return plan.check_extent(physical_span.row_count());
+                return domain.check_extent(physical_span.row_count());
             }
             if count == Some(physical_span.row_count()) {
                 return Ok(());
@@ -177,10 +182,14 @@ mod tests {
         let empty = Plan::Empty {
             dtype: compacted.dtype().clone(),
         };
-        child.resolve(&empty, true)?;
+        child.resolve(&empty, empty.row_domain(), true)?;
         assert_eq!(child.delivery_row_range(), Some(110..120));
-        assert!(child.resolve(&compacted, true).is_err());
-        child.resolve(&compacted, false)?;
+        assert!(
+            child
+                .resolve(&compacted, compacted.row_domain(), true)
+                .is_err()
+        );
+        child.resolve(&compacted, compacted.row_domain(), false)?;
         assert!(matches!(child, RowPlacement::Local(_)));
         assert_eq!(child.physical_row_range(), Some(0..2));
         assert_eq!(child.delivery_row_range(), Some(0..2));
@@ -189,8 +198,12 @@ mod tests {
             let mut pending = RowPlacement::root(40, RowDomain::Estimated(0), reverse);
             assert_eq!(pending.physical_row_range(), None);
             assert_eq!(pending.delivery_row_range(), None);
-            assert!(pending.resolve(&compacted, true).is_err());
-            pending.resolve(&empty, false)?;
+            assert!(
+                pending
+                    .resolve(&compacted, compacted.row_domain(), true)
+                    .is_err()
+            );
+            pending.resolve(&empty, empty.row_domain(), false)?;
             assert!(matches!(pending, RowPlacement::Local(_)));
             assert_eq!(pending.physical_row_range(), Some(0..0));
             assert_eq!(pending.delivery_row_range(), Some(0..0));

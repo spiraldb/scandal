@@ -12,7 +12,7 @@ use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::dtype::{DType, Field, Nullability};
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
-use vortex_error::{VortexResult, vortex_bail, vortex_ensure};
+use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 
 use scandal::cache::PlanCacheIdentity;
 use scandal::compile::{EvidenceEvaluator, ZoneStats};
@@ -246,15 +246,21 @@ pub struct IcebergSnapshotNode {
 
 impl IcebergSnapshotNode {
     /// Creates a new `IcebergSnapshotNode`.
-    #[must_use]
-    pub fn new(dtype: DType, manifests: Vec<ManifestContent>, files: Vec<DataFileEntry>) -> Self {
-        let row_count = files.iter().map(|f| f.row_count).sum();
-        Self {
+    pub fn try_new(
+        dtype: DType,
+        manifests: Vec<ManifestContent>,
+        files: Vec<DataFileEntry>,
+    ) -> VortexResult<Self> {
+        let row_count = files
+            .iter()
+            .try_fold(0_u64, |total, file| total.checked_add(file.row_count))
+            .ok_or_else(|| vortex_err!("Iceberg snapshot physical row count overflow"))?;
+        Ok(Self {
             row_count,
             dtype,
             manifests,
             files,
-        }
+        })
     }
 
     fn is_pruned_by_query_filters(
@@ -345,9 +351,9 @@ impl IcebergSnapshotNode {
 
             let has_deletes = f.delete_source.is_some();
             let preserve_rows = has_deletes || !prune;
-            if preserve_rows && f.data_plan.has_exact_physical_rows() {
+            if preserve_rows && let Some(rows) = f.data_plan.row_domain().exact_rows() {
                 vortex_ensure!(
-                    f.data_plan.estimated_physical_rows() == f.row_count,
+                    rows == f.row_count,
                     "Iceberg manifest and data plan disagree on physical row count"
                 );
             }
@@ -359,24 +365,21 @@ impl IcebergSnapshotNode {
                 }
                 _ => Arc::clone(&f.data_plan),
             };
+            let domain = data_plan.row_domain();
             if preserve_rows {
                 vortex_ensure!(
-                    data_plan.estimated_physical_rows() == f.row_count
-                        && data_plan.has_exact_physical_rows(),
+                    domain.exact_rows() == Some(f.row_count),
                     "Iceberg file lost its physical row coordinates during expansion"
                 );
             }
 
-            if data_plan.is_proven_empty() {
+            if domain.exact_rows() == Some(0) {
                 continue;
             }
 
             let node = match &f.delete_source {
                 Some(del) => {
-                    let validated = ValidatedDeleteSource::try_new(
-                        Arc::clone(del),
-                        data_plan.estimated_physical_rows(),
-                    )?;
+                    let validated = ValidatedDeleteSource::try_new(Arc::clone(del), f.row_count)?;
                     Arc::new(Plan::Deleted {
                         data: data_plan,
                         deletes: validated,
@@ -403,12 +406,8 @@ impl LazyNode for IcebergSnapshotNode {
         true
     }
 
-    fn has_exact_physical_rows(&self) -> bool {
-        true
-    }
-
-    fn estimated_physical_rows(&self) -> u64 {
-        self.row_count
+    fn row_domain(&self) -> scandal::RowDomain {
+        scandal::RowDomain::Exact(self.row_count)
     }
 
     fn dtype(&self) -> &DType {

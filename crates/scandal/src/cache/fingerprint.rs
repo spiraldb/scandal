@@ -3,7 +3,7 @@
 
 //! Deterministic, collision-resistant BLAKE3 fingerprinting for [`Plan`](crate::Plan) storage identities,
 //! static [`BoundExpression`] conjuncts, and [`Emit`] scan outputs (`Project`, `Aggregate`,
-//! `GroupBy`, `Unnest`).
+//! `Unnest`).
 
 use std::ops::Range;
 
@@ -21,7 +21,7 @@ use vortex_functions::dynamic_expression::DynamicExpression;
 use vortex_functions::list_transform::{ListTransform, ListTransformOptions};
 use vortex_functions::lower_bound::{LowerBound as LowerBoundFn, LowerBoundKind};
 
-use crate::compile::{ScanProgram, program::PartialMergeOrder};
+use crate::compile::{ScanProgram, program::PartialMergeStrategy};
 use crate::io::ObjectIdentity;
 use crate::kernel::RowSet;
 use crate::plan::{AggRequest, DynamicExprUpdates, Emit, UnnestNullHandling, UnnestSpec};
@@ -159,8 +159,8 @@ impl CanonicalFingerprint {
     }
 
     /// Fingerprints a full scan or aggregate request `(plan_id, static_conjuncts, emit, root_dtype)`
-    /// into [`CacheNamespace::AggregatePartial`] (for [`Emit::Aggregate`]) or
-    /// [`CacheNamespace::ScanResult`] (for `Project`, `GroupBy`, `Unnest`).
+    /// into [`CacheNamespace::AggregatePartial`] (for scalar aggregates) or
+    /// [`CacheNamespace::ScanResult`] (for projections, grouped partials and `Unnest`).
     ///
     /// Flattens top-level `BooleanOperator::And` trees and sorts individual conjunct digests
     /// lexicographically + deduplicates them so `WHERE a AND b` and `WHERE b AND a` always map to
@@ -200,18 +200,18 @@ impl CanonicalFingerprint {
         // cannot satisfy a stricter execution of the same expressions.
         hash_usize(&mut h, request.aggregates().len());
         for slot in 0..request.aggregates().len() {
-            h.update(&[match request.partial_merge_order(slot) {
-                PartialMergeOrder::Reorderable => 0,
-                PartialMergeOrder::Positioned => 1,
-                PartialMergeOrder::Ordered => 2,
-                PartialMergeOrder::NeedsProof => 3,
+            h.update(&[match request.partial_merge_strategy(slot) {
+                PartialMergeStrategy::Reorderable => 0,
+                PartialMergeStrategy::Positioned => 1,
+                PartialMergeStrategy::Ordered => 2,
+                PartialMergeStrategy::NeedsProof => 3,
             }]);
         }
         if !hash_emit(&mut h, emit) {
             return None;
         }
 
-        let namespace = if matches!(emit, Emit::Aggregate(_)) {
+        let namespace = if emit.is_scalar_aggregate() {
             CacheNamespace::AggregatePartial
         } else {
             CacheNamespace::ScanResult
@@ -470,26 +470,22 @@ fn hash_emit(h: &mut Hasher, emit: &Emit) -> bool {
             h.update(&[1u8]);
             hash_bound_expr(h, proj)
         }
-        Emit::Aggregate(reqs) => {
-            // Earlier versions could hide intermediate overflow by grouping
-            // signed sums before merging them into a running prefix.
-            h.update(&[7u8]);
-            hash_usize(h, reqs.len());
-            for req in reqs {
-                if !hash_agg_request(h, req) {
-                    return false;
-                }
-            }
-            true
-        }
-        Emit::GroupBy { keys, aggs } => {
-            // Tag 3 cached finalized values, including invalid singleton states
-            // that cannot be distinguished by their output type alone.
-            h.update(&[5u8]);
-            hash_usize(h, keys.len());
-            for k in keys {
-                if !hash_bound_expr(h, k) {
-                    return false;
+        Emit::Aggregate {
+            keys,
+            measures: aggs,
+        } => {
+            // Preserve both wire formats. Scalar tag 7 omits the key count
+            // and excludes legacy signed sums that could hide overflow.
+            // Grouped tag 5 excludes legacy finalized singleton states.
+            if keys.is_empty() {
+                h.update(&[7u8]);
+            } else {
+                h.update(&[5u8]);
+                hash_usize(h, keys.len());
+                for key in keys {
+                    if !hash_bound_expr(h, key) {
+                        return false;
+                    }
                 }
             }
             hash_usize(h, aggs.len());

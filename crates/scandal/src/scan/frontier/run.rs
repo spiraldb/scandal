@@ -98,7 +98,7 @@ impl PartitionRun {
         seek_granularity: SeekGranularity,
     ) -> Self {
         let subtree_context = SubtreeContext {
-            row_placement: RowPlacement::root(base_offset, sequence.domain(), reverse),
+            row_placement: RowPlacement::root(base_offset, sequence.row_domain(), reverse),
             ..Default::default()
         };
         Self::new(
@@ -153,8 +153,11 @@ impl PartitionRun {
         let mut offered = morsel.subtree_context.zone_ranking.take();
         while let Some(zone_ranking) = offered {
             offered = zone_ranking.outer.clone();
-            if !zone_ranking.describes(morsel.plan.estimated_physical_rows())
-                || !morsel.plan.has_exact_physical_rows()
+            if !morsel
+                .plan
+                .row_domain()
+                .exact_rows()
+                .is_some_and(|rows| zone_ranking.describes(rows))
             {
                 continue;
             }
@@ -515,10 +518,10 @@ impl PartitionRun {
         if row_placement.exact_physical_rows() == Some(0) {
             return None;
         }
-        if node.has_exact_physical_rows()
+        if let Some(rows) = node.row_domain().exact_rows()
             && row_placement
                 .exact_physical_rows()
-                .is_some_and(|count| count != node.estimated_physical_rows())
+                .is_some_and(|count| count != rows)
         {
             return None;
         }
@@ -575,9 +578,9 @@ impl PartitionRun {
             return Ok(None);
         }
         let child = self.child(ordinal)?;
-        let plan = child.partition_plan(demand)?;
+        let (plan, domain) = child.partition_plan(demand)?;
         let mut row_placement = child.row_placement;
-        row_placement.resolve(&plan, self.selection.is_some())?;
+        row_placement.resolve(&plan, domain, self.selection.is_some())?;
         Ok(Some((row_placement.delivery_row_range(), plan)))
     }
 }
@@ -627,12 +630,15 @@ impl RunChild<'_> {
         }))
     }
 
-    pub(crate) fn partition_plan(&self, demand: Option<&SubtreeDemand>) -> VortexResult<Arc<Plan>> {
+    pub(crate) fn partition_plan(
+        &self,
+        demand: Option<&SubtreeDemand>,
+    ) -> VortexResult<(Arc<Plan>, crate::RowDomain)> {
         match &self.run.source {
             RunSource::Partitions(seq) => {
                 seq.discover_at(self.physical_index, self.parent_row_span, demand)
             }
-            RunSource::ZoneSpans { owner, .. } => Ok(owner.clone()),
+            RunSource::ZoneSpans { owner, .. } => Ok((owner.clone(), owner.row_domain())),
         }
     }
 }

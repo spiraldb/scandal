@@ -78,7 +78,7 @@ fn plan_struct(fields: Arc<dyn FieldSource>, row_count: u64) -> Arc<Plan> {
 }
 
 fn plan_zoned(data: Arc<Plan>, zones: Arc<dyn ZoneSource>) -> Arc<Plan> {
-    Arc::new(Plan::Zoned { data, zones })
+    Arc::new(Plan::zoned(data, zones))
 }
 
 fn plan_deleted(data: Arc<Plan>, deletes: Arc<dyn DeleteSource>) -> Arc<Plan> {

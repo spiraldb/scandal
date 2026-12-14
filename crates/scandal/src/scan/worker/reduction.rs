@@ -13,9 +13,9 @@ impl ScanWorker {
     ) -> VortexResult<bool> {
         let zones = subtree_evidence.zones.as_ref();
         let bounds = zones.map(|(_, bounds)| bounds);
-        let total_rows = subtree.plan.estimated_physical_rows();
+        let total_rows = subtree_evidence.physical_rows;
         if let Some(progress) = progress
-            && (self.planner.request.program().is_reduction() || !progress.unchanged())
+            && (self.planner.request.program().is_aggregate() || !progress.unchanged())
         {
             let whole;
             let rows = if let Some(selected) = &subtree.selection {
@@ -25,7 +25,10 @@ impl ScanWorker {
                 &whole
             };
             let decision = progress.finish(bounds, rows, &mut subtree.satisfaction_by_slot);
-            self.record_evidence(&decision, self.planner.request.program().is_aggregate());
+            self.record_evidence(
+                &decision,
+                self.planner.request.program().is_scalar_aggregate(),
+            );
             if decision.candidate_rows.is_empty() {
                 self.registration.output.mark_pruned(
                     subtree
@@ -38,8 +41,13 @@ impl ScanWorker {
             // Earlier morsels may still have reads pending. A selected
             // reduction must not overtake an order-sensitive aggregate.
             if let Some((evidence, bounds)) = zones
-                && let Some(reduction) =
-                    self.try_aggregate_zones(subtree, evidence.as_ref(), bounds, &decision)?
+                && let Some(reduction) = self.try_aggregate_zones(
+                    subtree,
+                    evidence.as_ref(),
+                    bounds,
+                    &decision,
+                    total_rows,
+                )?
             {
                 if reduction.residual_rows.is_empty() {
                     let range = subtree
@@ -56,9 +64,9 @@ impl ScanWorker {
                 if let Some(batch) = reduction.batch {
                     self.push_ready_batch(batch);
                 }
-                subtree.restrict(reduction.residual_rows);
+                subtree.restrict(reduction.residual_rows, total_rows);
             } else {
-                subtree.restrict(decision.candidate_rows);
+                subtree.restrict(decision.candidate_rows, total_rows);
             }
         }
         let Some((evidence, bounds)) = zones else {

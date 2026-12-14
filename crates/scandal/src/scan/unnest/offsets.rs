@@ -94,10 +94,7 @@ pub(crate) fn try_resolve_unnest_list_target(
 }
 
 fn peel_wrappers(mut plan: Arc<Plan>) -> Arc<Plan> {
-    while let Plan::Zoned { data, .. }
-    | Plan::Indexed { data, .. }
-    | Plan::WithFileMetadata { data, .. } = plan.as_ref()
-    {
+    while let Plan::Zoned { data, .. } | Plan::Indexed { data, .. } = plan.as_ref() {
         plan = Arc::clone(data);
     }
     plan
@@ -106,9 +103,7 @@ fn peel_wrappers(mut plan: Arc<Plan>) -> Arc<Plan> {
 fn plan_contains_restriction(plan: &Plan) -> bool {
     match plan {
         Plan::Selected { .. } | Plan::Deleted { .. } => true,
-        Plan::WithFileMetadata { data, .. }
-        | Plan::Zoned { data, .. }
-        | Plan::Indexed { data, .. } => plan_contains_restriction(data),
+        Plan::Zoned { data, .. } | Plan::Indexed { data, .. } => plan_contains_restriction(data),
         Plan::Dict { codes, values, .. } => {
             plan_contains_restriction(codes) || plan_contains_restriction(values)
         }

@@ -277,7 +277,7 @@ mod tests {
     fn plan_empty_and_compaction_allowed_ergonomics() {
         let dt = test_schema();
         let empty = Plan::Empty { dtype: dt.clone() };
-        assert_eq!(empty.estimated_physical_rows(), 0);
+        assert_eq!(empty.row_domain().estimated_rows(), 0);
         assert_eq!(empty.dtype(), &dt);
         assert!(empty.cache_identity().is_none());
 
@@ -355,8 +355,8 @@ mod tests {
     struct PrunableLazy(DType);
 
     impl LazyNode for PrunableLazy {
-        fn estimated_physical_rows(&self) -> u64 {
-            100
+        fn row_domain(&self) -> crate::RowDomain {
+            crate::RowDomain::Estimated(100)
         }
         fn dtype(&self) -> &DType {
             &self.0

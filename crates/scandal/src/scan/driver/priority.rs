@@ -174,9 +174,7 @@ impl SubtreeRanking {
             // Estimate an unopened partition from its leading zone. Asking
             // even for the zone count can force page-index construction.
             // The estimate never participates in pruning or early termination.
-            EvidenceView::Zoned { zones: source, .. } => {
-                source.zone_ranking_hints(request, &[0])?.pop().flatten()
-            }
+            EvidenceView::Zoned { zones: source, .. } => source.ranking_hint(request, Self::WINDOW),
             _ => None,
         };
         let bound = ask(&self.bound_request()).or_else(|| match view {

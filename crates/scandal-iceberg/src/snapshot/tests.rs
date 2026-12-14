@@ -37,11 +37,11 @@ async fn deferred_window_keeps_snapshot_offsets_across_prunable_files() -> Vorte
         data_plan: ConstantLeaf::new(Scalar::from(key), 4).into_plan(),
         delete_source: None,
     });
-    let snapshot = Arc::new(IcebergSnapshotNode::new(
+    let snapshot = Arc::new(IcebergSnapshotNode::try_new(
         dtype.clone(),
         vec![ManifestContent::Data],
         files.to_vec(),
-    ));
+    )?);
     let plan = Arc::new(Plan::Lazy(Arc::clone(&snapshot) as Arc<dyn LazyNode>));
     let second = WindowedPlan::slice(&plan, 4..8)?;
     let Plan::Lazy(window) = second.as_ref() else {
@@ -75,7 +75,7 @@ async fn deferred_window_keeps_snapshot_offsets_across_prunable_files() -> Vorte
         let Plan::Deleted { data, deletes } = expanded.as_ref() else {
             vortex_bail!("expected a snapshot-wide delete");
         };
-        assert_eq!(data.estimated_physical_rows(), 8);
+        assert_eq!(data.row_domain().estimated_rows(), 8);
         let PreloadedDeletes::Excluded(rows) = deletes.preloaded() else {
             vortex_bail!("expected preloaded positional deletes");
         };
@@ -87,7 +87,8 @@ async fn deferred_window_keeps_snapshot_offsets_across_prunable_files() -> Vorte
         snapshot
             .expand(&all, &mut io)
             .await?
-            .estimated_physical_rows(),
+            .row_domain()
+            .estimated_rows(),
         8
     );
     Ok(())
@@ -129,24 +130,29 @@ fn snapshot_expansion_permit_covers_payload_until_retirement_or_cancel() -> Vort
         let dtype = DType::Primitive(PType::U8, Nullability::NonNullable);
         let objects =
             ["mem://a", "mem://b"].map(|name| scheduler.register(ObjectSpec::nvme(name, Some(1))));
-        let snapshots = objects.map(|object| {
-            let target = ReadTarget::new(object, ByteRead::range(0, 1));
-            let file = DataFileEntry {
-                row_count: 1,
-                min_key: None,
-                max_key: None,
-                delete_source: None,
-                data_plan: Arc::new(Plan::Leaf(Arc::new(PayloadByte(target, dtype.clone())))),
-            };
-            Arc::new(Plan::Lazy(Arc::new(IcebergSnapshotNode::new(
-                dtype.clone(),
-                vec![ManifestContent::Data],
-                vec![file],
-            ))))
-        });
+        let snapshots = objects
+            .into_iter()
+            .map(|object| {
+                let target = ReadTarget::new(object, ByteRead::range(0, 1));
+                let file = DataFileEntry {
+                    row_count: 1,
+                    min_key: None,
+                    max_key: None,
+                    delete_source: None,
+                    data_plan: Arc::new(Plan::Leaf(Arc::new(PayloadByte(target, dtype.clone())))),
+                };
+                Ok(Arc::new(Plan::Lazy(Arc::new(
+                    IcebergSnapshotNode::try_new(
+                        dtype.clone(),
+                        vec![ManifestContent::Data],
+                        vec![file],
+                    )?,
+                ))))
+            })
+            .collect::<VortexResult<Vec<_>>>()?;
         let base_request = ScanRequest::new(None, scandal::plan::Emit::project_all(&dtype));
         let scan = Scan::builder_with_scheduler(
-            Plan::from_partitions(dtype, snapshots.into()),
+            Plan::from_partitions(dtype, snapshots),
             base_request,
             Arc::clone(&scheduler),
             ScanOrder::Unordered,
@@ -209,4 +215,22 @@ fn snapshot_expansion_permit_covers_payload_until_retirement_or_cancel() -> Vort
         assert!(scan.shared_work_exhausted());
     }
     Ok(())
+}
+
+#[test]
+fn snapshot_rejects_a_wrapped_manifest_extent() {
+    let dtype = DType::Primitive(PType::U8, Nullability::NonNullable);
+    let files = [u64::MAX, 1]
+        .into_iter()
+        .map(|row_count| DataFileEntry {
+            row_count,
+            min_key: None,
+            max_key: None,
+            delete_source: None,
+            data_plan: Arc::new(Plan::Empty {
+                dtype: dtype.clone(),
+            }),
+        })
+        .collect();
+    assert!(IcebergSnapshotNode::try_new(dtype, vec![ManifestContent::Data], files).is_err());
 }

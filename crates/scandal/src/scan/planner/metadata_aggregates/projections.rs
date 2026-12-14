@@ -19,7 +19,6 @@ impl ProjectionLayout {
     pub(super) fn resolve(plan: &Plan, columns: &ColMask) -> Self {
         if let Plan::Zoned { data, .. }
         | Plan::Indexed { data, .. }
-        | Plan::WithFileMetadata { data, .. }
         | Plan::Selected { data, .. }
         | Plan::Deleted { data, .. } = plan
         {

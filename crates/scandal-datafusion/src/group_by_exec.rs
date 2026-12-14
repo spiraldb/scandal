@@ -1,5 +1,5 @@
 //! DataFusion 56 [`ExecutionPlan`] (`ScandalGroupByExec`) executing compressed streaming partial
-//! `GROUP BY` and `DISTINCT` (`Emit::GroupBy`) format-agnostically across Vortex, Parquet,
+//! `GROUP BY` and `DISTINCT` (`Emit::grouped_aggregate`) format-agnostically across Vortex, Parquet,
 //! Iceberg, DuckDB, and Mixed tables backed by [`ScandalExec`].
 
 mod partial;
@@ -29,7 +29,7 @@ use crate::exec::{
 use crate::expr::OpenTimeDynamicPruning;
 
 /// DataFusion 56 [`ExecutionPlan`] streaming compressed partial `GROUP BY` / `DISTINCT` batches
-/// (`Emit::GroupBy`) across all DataFusion output partitions over [`ScandalExec`].
+/// (`Emit::grouped_aggregate`) across all DataFusion output partitions over [`ScandalExec`].
 ///
 /// Exploits:
 /// 1. 0-I/O constant-zone statistics folding,

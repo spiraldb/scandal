@@ -35,8 +35,8 @@ impl LazyNode for StubFile {
         true
     }
 
-    fn estimated_physical_rows(&self) -> u64 {
-        ROWS
+    fn row_domain(&self) -> scandal::RowDomain {
+        scandal::RowDomain::Estimated(ROWS)
     }
 
     fn dtype(&self) -> &DType {

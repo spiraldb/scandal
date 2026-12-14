@@ -197,12 +197,12 @@ fn adapts_only_requested_partitions_and_preserves_projected_subfields() -> Vorte
         &schema([("x", DType::Bool(Nullable))]).as_nullable()
     );
     assert_eq!(plans[1].1.dtype(), &DType::Utf8(Nullable));
-    assert_eq!(plans[1].1.estimated_physical_rows(), 4);
+    assert_eq!(plans[1].1.row_domain().estimated_rows(), 4);
     let Plan::Dict { codes, values, .. } = plans[2].1.as_ref() else {
         panic!()
     };
-    assert_eq!(codes.estimated_physical_rows(), 4);
-    assert_eq!(values.estimated_physical_rows(), 1);
+    assert_eq!(codes.row_domain().estimated_rows(), 4);
+    assert_eq!(values.row_domain().estimated_rows(), 1);
     assert_eq!(values.dtype(), &DType::Primitive(PType::I64, Nullable));
     assert!(sequence.partition_plan(0, None).is_err());
     Ok(())

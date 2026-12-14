@@ -103,10 +103,10 @@ fn two_hits_have_the_same_physical_work_at_any_distance() -> VortexResult<()> {
                 decoded: AtomicUsize::new(0),
                 answered: AtomicUsize::new(0),
             });
-            let plan = Arc::new(Plan::Zoned {
-                data: Arc::new(Plan::Leaf(Arc::<SparseFile>::clone(&file))),
-                zones: Arc::<SparseFile>::clone(&file),
-            });
+            let plan = Arc::new(Plan::zoned(
+                Arc::new(Plan::Leaf(Arc::<SparseFile>::clone(&file))),
+                Arc::<SparseFile>::clone(&file),
+            ));
             let plan = Arc::new(Plan::Indexed {
                 data: plan,
                 index: Arc::<SparseFile>::clone(&file),

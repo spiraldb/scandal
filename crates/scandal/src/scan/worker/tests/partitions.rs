@@ -413,8 +413,8 @@ impl LazyNode for Manifest {
         crate::plan::ExpansionScope::Container
     }
 
-    fn estimated_physical_rows(&self) -> u64 {
-        self.0.estimated_physical_rows()
+    fn row_domain(&self) -> crate::RowDomain {
+        crate::RowDomain::Estimated(self.0.row_domain().estimated_rows())
     }
     fn dtype(&self) -> &DType {
         self.0.dtype()

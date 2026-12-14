@@ -7,19 +7,39 @@ use crate::scan::compute::ResultCacheCandidate;
 use crate::scan::frontier::SourcePosition;
 
 pub(super) enum ReductionOutput {
+    Bypass,
     Accumulate,
     Positioned(SelectorScratch),
     Stream(Arc<PartialWindow>),
 }
 
 impl ReductionOutput {
-    pub(super) fn new(program: &ScanProgram, window: Option<Arc<PartialWindow>>) -> Self {
-        if let Some(window) = window {
-            Self::Stream(window)
-        } else if program.needs_source_positions() {
-            Self::Positioned(SelectorScratch::new(program.aggregates()))
-        } else {
-            Self::Accumulate
+    pub(super) fn bind(
+        delivery: &ResultDelivery,
+        planner: &Planner,
+    ) -> (Self, WorkerReductionPhase) {
+        match delivery {
+            ResultDelivery::Rows | ResultDelivery::GroupedPartials => {
+                (Self::Bypass, WorkerReductionPhase::Bypass)
+            }
+            ResultDelivery::ScalarPartials(window) => (
+                Self::Stream(Arc::clone(window)),
+                WorkerReductionPhase::Bypass,
+            ),
+            ResultDelivery::WorkerAccumulators => {
+                let program = planner.request.program();
+                let output = if program.needs_source_positions() {
+                    Self::Positioned(SelectorScratch::new(program.aggregates()))
+                } else {
+                    Self::Accumulate
+                };
+                let phase = if planner.ordered_reduction {
+                    WorkerReductionPhase::AwaitOwner
+                } else {
+                    WorkerReductionPhase::Independent { contributed: false }
+                };
+                (output, phase)
+            }
         }
     }
 
@@ -41,9 +61,7 @@ impl ScanWorker {
             WorkerReductionPhase::Independent {
                 contributed: true, ..
             }
-            | WorkerReductionPhase::Finished { contributed: true }
-                if self.reduction.window().is_none() =>
-            {
+            | WorkerReductionPhase::Finished { contributed: true } => {
                 Some(std::mem::take(&mut self.accumulators))
             }
             _ => None,
@@ -83,6 +101,9 @@ impl ScanWorker {
             ReductionOutput::Positioned(scratch) => {
                 self.accumulators.merge_selectors_at(scratch, position)?;
                 Ok(None)
+            }
+            ReductionOutput::Bypass => {
+                vortex_error::vortex_bail!("unexpected scalar contribution to batch output")
             }
             ReductionOutput::Accumulate => Ok(None),
             ReductionOutput::Stream(window) => window.flush(&mut self.accumulators).map(Some),

@@ -62,7 +62,9 @@ impl VortexLayoutLowerer for ZonedLowerer {
             return Ok(data);
         }
         let aggregate_fns = Arc::clone(zone_map_spec.aggregate_fns());
-        let row_count = data.estimated_physical_rows();
+        let Some(row_count) = data.row_domain().exact_rows() else {
+            return Ok(data);
+        };
         let stats_layout = cx.shared_state().get_or_try_slot(layout, 1)?;
         let zone_base_idx = compute_zone_base_idx(cx.row_window(), zone_len, layout.row_count());
 
@@ -80,10 +82,7 @@ impl VortexLayoutLowerer for ZonedLowerer {
             cx.session().clone(),
         ));
 
-        Ok(Arc::new(Plan::Zoned {
-            data,
-            zones: evidence,
-        }))
+        Ok(Arc::new(Plan::zoned(data, evidence)))
     }
 }
 

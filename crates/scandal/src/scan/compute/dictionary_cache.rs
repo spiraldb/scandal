@@ -21,8 +21,7 @@ impl DictValuesKey {
     pub(crate) fn from_values_plan(values: &Arc<Plan>) -> Self {
         match values.as_ref() {
             Plan::Leaf(leaf) => Self::Leaf(PinnedArcKey::new(Arc::clone(leaf))),
-            Plan::WithFileMetadata { data, .. }
-            | Plan::Zoned { data, .. }
+            Plan::Zoned { data, .. }
             | Plan::Indexed { data, .. }
             | Plan::Selected { data, .. }
             | Plan::Deleted { data, .. } => Self::from_values_plan(data),

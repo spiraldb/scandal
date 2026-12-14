@@ -102,7 +102,7 @@ mod tests {
             vec![1, 2],
             Arc::clone(&pruned_calls),
         ));
-        let snap = IcebergSnapshotNode::new(
+        let snap = IcebergSnapshotNode::try_new(
             dtype.clone(),
             vec![ManifestContent::Deletes, ManifestContent::Data],
             vec![DataFileEntry {
@@ -112,17 +112,20 @@ mod tests {
                 data_plan: Arc::clone(&dummy_plan),
                 delete_source: Some(pruned_del),
             }],
-        );
+        )?;
         let filter = bound::eq(bound::root(dtype.clone()), bound::lit(999_i64));
         let request = ScanRequest::new(Some(filter), scandal::plan::Emit::project_all(&dtype))
             .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
         let expanded = rt.block_on(snap.expand(&request, &mut io))?;
-        assert_eq!(expanded.estimated_physical_rows(), 0);
+        assert_eq!(expanded.row_domain().estimated_rows(), 0);
         assert_eq!(pruned_calls.load(Ordering::Relaxed), 0);
 
         // Equality-delete manifest must be rejected cleanly
-        let eq_snap =
-            IcebergSnapshotNode::new(dtype, vec![ManifestContent::EqualityDeletes], Vec::new());
+        let eq_snap = IcebergSnapshotNode::try_new(
+            dtype,
+            vec![ManifestContent::EqualityDeletes],
+            Vec::new(),
+        )?;
         assert!(rt.block_on(eq_snap.expand(&request, &mut io)).is_err());
         Ok(())
     }
@@ -207,8 +210,8 @@ mod tests {
         }
 
         impl LazyNode for RecordingLazyFile {
-            fn estimated_physical_rows(&self) -> u64 {
-                self.rows
+            fn row_domain(&self) -> scandal::RowDomain {
+                scandal::RowDomain::Estimated(self.rows)
             }
 
             fn dtype(&self) -> &DType {
@@ -275,7 +278,7 @@ mod tests {
         let f2_filters = Arc::new(AtomicUsize::new(99));
         let f2_opaque = Arc::new(AtomicUsize::new(0));
 
-        let snap = IcebergSnapshotNode::new(
+        let snap = IcebergSnapshotNode::try_new(
             dtype.clone(),
             vec![ManifestContent::Data, ManifestContent::Deletes],
             vec![
@@ -325,10 +328,10 @@ mod tests {
                     ))),
                 },
             ],
-        );
+        )?;
 
         let expanded = rt.block_on(snap.expand(&request, &mut io))?;
-        assert_eq!(expanded.estimated_physical_rows(), 200);
+        assert_eq!(expanded.row_domain().estimated_rows(), 200);
         assert_eq!(probes.snapshot().probes, 2);
         assert_eq!(pruned.dynamic_zones(), 2);
         assert_eq!(pruned_del_calls.load(Ordering::Relaxed), 0);
@@ -339,7 +342,7 @@ mod tests {
         assert_eq!(f2_opaque.load(Ordering::Relaxed), 1);
 
         // Out-of-bounds preloaded positional delete ordinal (`100 >= row_count 100`) must error!
-        let bad_oob_snap = IcebergSnapshotNode::new(
+        let bad_oob_snap = IcebergSnapshotNode::try_new(
             dtype.clone(),
             vec![ManifestContent::Data, ManifestContent::Deletes],
             vec![DataFileEntry {
@@ -355,11 +358,11 @@ mod tests {
                     vec![100],
                 )))),
             }],
-        );
+        )?;
         assert!(rt.block_on(bad_oob_snap.expand(&request, &mut io)).is_err());
 
         // Pre-compacted `data_plan` (`50 != entry.row_count 100`) beneath positional deletes must error!
-        let bad_compacted_snap = IcebergSnapshotNode::new(
+        let bad_compacted_snap = IcebergSnapshotNode::try_new(
             dtype,
             vec![ManifestContent::Data, ManifestContent::Deletes],
             vec![DataFileEntry {
@@ -375,7 +378,7 @@ mod tests {
                     vec![1],
                 )))),
             }],
-        );
+        )?;
         assert!(
             rt.block_on(bad_compacted_snap.expand(&request, &mut io))
                 .is_err()
@@ -502,7 +505,7 @@ mod tests {
             ident: ObjectIdentity::versioned("s3://tbl/data-0.vortex", "etag-data-1"),
         })));
 
-        let snap_identified = IcebergSnapshotNode::new(
+        let snap_identified = IcebergSnapshotNode::try_new(
             dtype.clone(),
             vec![ManifestContent::Data, ManifestContent::Deletes],
             vec![DataFileEntry {
@@ -512,7 +515,7 @@ mod tests {
                 data_plan: Arc::clone(&base_leaf),
                 delete_source: Some(Arc::new(chained_ok)),
             }],
-        );
+        )?;
         let request = ScanRequest::new(None, scandal::plan::Emit::project_all(&dtype))
             .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
         let exp_ok = rt.block_on(snap_identified.expand(&request, &mut io))?;
@@ -521,7 +524,7 @@ mod tests {
         };
         assert!(c_ok[0].cache_identity().is_some());
 
-        let snap_unident = IcebergSnapshotNode::new(
+        let snap_unident = IcebergSnapshotNode::try_new(
             dtype,
             vec![ManifestContent::Data, ManifestContent::Deletes],
             vec![DataFileEntry {
@@ -531,7 +534,7 @@ mod tests {
                 data_plan: base_leaf,
                 delete_source: Some(Arc::new(chained_fail_closed)),
             }],
-        );
+        )?;
         let exp_unident = rt.block_on(snap_unident.expand(&request, &mut io))?;
         let Plan::Concat(scandal::plan::PartitionSequence::Stored(c_unident)) =
             exp_unident.as_ref()

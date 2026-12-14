@@ -34,10 +34,9 @@ use futures::future::BoxFuture;
 use vortex_error::VortexResult;
 
 pub use self::directory::{Directory, FileCatalog, FileMetadataSink, FileSchemaPolicy};
-pub use self::file_plan::{ExpandedFile, FileZoneMetadata, FileZoneSource};
+pub use self::file_plan::ExpandedFile;
 pub use self::index::{IndexProbeCounters, IndexProbeSnapshot};
 pub use self::parts::PlanPart;
-pub(crate) use self::parts::expand_whole;
 pub use self::request::{
     ExpansionRequest, OrderedScanRequirement, ScanHints, ScanRequirements, ZonePruningCounters,
     ZoneRankingHint,

@@ -557,7 +557,7 @@ async fn run_four_sst_compaction_suite(session: &VortexSession) -> VortexResult<
             let run = merge_runs[0].clone();
             let plan = run.plan_on(&scheduler)?;
             let spans = vec![(
-                0..plan.estimated_physical_rows(),
+                0..plan.row_domain().estimated_rows(),
                 ZoneKeySpan::Bounded {
                     min: i64::MIN,
                     max: i64::MAX,

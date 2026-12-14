@@ -1,5 +1,4 @@
 use std::sync::Arc;
-use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
 
 use crate::kernel::{SortDirection, SortOrder, ZoneKeySpan};
@@ -9,7 +8,7 @@ use crate::split::ResolvedDeleteSource;
 use super::{MergeRunCursor, ZoneClusterPlanner};
 
 fn run(keys: impl IntoIterator<Item = i64>) -> MergeRunCursor<i64> {
-    let zones = (0_u64..)
+    let zones: Vec<_> = (0_u64..)
         .zip(keys)
         .map(|(row, key)| {
             let span = ZoneKeySpan::Bounded {
@@ -21,7 +20,7 @@ fn run(keys: impl IntoIterator<Item = i64>) -> MergeRunCursor<i64> {
         })
         .collect();
     MergeRunCursor {
-        plan: Plan::from_partitions(DType::Null, Vec::new()),
+        plan: ConstantLeaf::new(Scalar::from(0_i64), zones.len() as u64).into_plan(),
         zones,
         zone_cursor: 0,
     }
@@ -130,8 +129,11 @@ fn deletes_affect_only_their_own_physical_positions() {
         deletes: Arc::new(ResolvedDeleteSource::new(RowSet::from_range(2..3))),
     });
     let run = Plan::from_partitions(leaf.dtype().clone(), vec![Arc::clone(&leaf), masked]);
-    assert!(ZoneClusterPlanner::can_splice(&run, &(0..10)));
-    assert!(ZoneClusterPlanner::can_splice(&run, &(10..12)));
-    assert!(!ZoneClusterPlanner::can_splice(&run, &(10..13)));
-    assert!(ZoneClusterPlanner::can_splice(&run, &(13..20)));
+    assert!(run.proves_visible_range(0..10));
+    assert!(run.proves_visible_range(10..12));
+    assert!(run.proves_visible_range(4..12));
+    assert!(!run.proves_visible_range(4..13));
+    assert!(!run.proves_visible_range(19..21));
+    assert!(!run.proves_visible_range(10..13));
+    assert!(run.proves_visible_range(13..20));
 }

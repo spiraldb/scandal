@@ -232,7 +232,7 @@ impl Host {
     }
 
     fn check(self, plan: Arc<Plan>, limit: Option<u64>) {
-        let expected = limit.unwrap_or_else(|| plan.estimated_physical_rows());
+        let expected = limit.unwrap_or_else(|| plan.row_domain().estimated_rows());
         let request = ScanRequest::new(None, scandal::plan::Emit::project_all(plan.dtype()));
         let builder = Scan::builder(plan, request, ScanOrder::RowOrdered).expect("valid scan");
         let (builder, roles) = if let Some(limit) = limit {
@@ -381,12 +381,8 @@ struct File {
 }
 
 impl LazyNode for File {
-    fn has_exact_physical_rows(&self) -> bool {
-        true
-    }
-
-    fn estimated_physical_rows(&self) -> u64 {
-        1
+    fn row_domain(&self) -> scandal::RowDomain {
+        scandal::RowDomain::Exact(1)
     }
 
     fn dtype(&self) -> &DType {
@@ -603,8 +599,8 @@ mod perf;
 struct Unopened;
 
 impl LazyNode for Unopened {
-    fn estimated_physical_rows(&self) -> u64 {
-        0
+    fn row_domain(&self) -> scandal::RowDomain {
+        scandal::RowDomain::Estimated(0)
     }
     fn dtype(&self) -> &DType {
         &ID
@@ -627,10 +623,10 @@ impl ZoneSource for Unopened {
 
 #[test]
 fn zoned_zero_estimate_still_discovers_rows_on_both_hosts() -> VortexResult<()> {
-    let plan = Arc::new(Plan::Zoned {
-        data: Arc::new(Plan::Lazy(Arc::new(Unopened))),
-        zones: Arc::new(Unopened),
-    });
+    let plan = Arc::new(Plan::zoned(
+        Arc::new(Plan::Lazy(Arc::new(Unopened))),
+        Arc::new(Unopened),
+    ));
     let request = ScanRequest::new(None, scandal::plan::Emit::project_all(&ID));
     for order in [ScanOrder::RowOrdered, ScanOrder::Reverse] {
         assert!(Scan::open(Arc::clone(&plan), request.clone(), order).is_err());

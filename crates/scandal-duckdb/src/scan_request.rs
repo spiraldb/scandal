@@ -13,7 +13,6 @@ use std::ops::Range;
 use scandal::format::{ScanHints, ScanRequirements};
 use scandal::kernel::RowSet;
 use scandal::operator::scan::ScanRequest;
-use scandal::plan::Emit;
 use vortex::error::VortexExpect;
 use vortex::scan::selection::Selection;
 
@@ -38,7 +37,7 @@ impl GlobalState {
         let hints = ScanHints {
             expected_workers: expected_workers.max(1),
             coarse_morsels: remote,
-            zone_aggregation: matches!(base.emit(), Emit::Aggregate(_)),
+            zone_aggregation: base.emit().is_scalar_aggregate(),
             ..ScanHints::default()
         };
         base.clone()

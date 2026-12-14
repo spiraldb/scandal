@@ -37,11 +37,8 @@ impl LazyNode for OpenChild {
     fn dtype(&self) -> &DType {
         self.0.dtype()
     }
-    fn estimated_physical_rows(&self) -> u64 {
-        1
-    }
-    fn has_exact_physical_rows(&self) -> bool {
-        true
+    fn row_domain(&self) -> crate::RowDomain {
+        crate::RowDomain::Exact(1)
     }
     fn expand<'a>(
         &'a self,

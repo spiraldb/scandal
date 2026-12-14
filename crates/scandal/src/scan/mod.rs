@@ -313,10 +313,7 @@ mod tests {
             rows: 100,
             dtype: i32_dtype.clone(),
         })));
-        let zoned = Arc::new(Plan::Zoned {
-            data: leaf,
-            zones: Arc::new(BoundedZoneEvidence),
-        });
+        let zoned = Arc::new(Plan::zoned(leaf, Arc::new(BoundedZoneEvidence)));
         let filter = eq(root(), lit(999_i32)).bind(&i32_dtype).expect("bind");
         let request = ScanRequest::new(Some(filter), crate::plan::Emit::project_all(&i32_dtype));
         let scan = Scan::open(zoned, request, ScanOrder::Unordered).expect("valid scan");
@@ -844,18 +841,18 @@ mod tests {
             Some(crate::io::CoalesceConfig::in_memory()),
             Some(4_000),
         ));
-        let plan = Arc::new(Plan::Zoned {
-            data: Arc::new(Plan::Leaf(Arc::new(IoLeaf {
+        let plan = Arc::new(Plan::zoned(
+            Arc::new(Plan::Leaf(Arc::new(IoLeaf {
                 object: obj_id,
                 offset: 0,
                 rows: 1_000,
                 dtype: dtype.clone(),
             }))),
-            zones: Arc::new(AggZones {
+            Arc::new(AggZones {
                 fallback_zone1: false,
             }),
-        });
-        let request = ScanRequest::new(None, crate::plan::Emit::Aggregate(aggs.clone()));
+        ));
+        let request = ScanRequest::new(None, crate::plan::Emit::scalar_aggregate(aggs.clone()));
         let scan =
             Scan::open_with_scheduler(plan, request, Arc::clone(&scheduler), ScanOrder::Unordered)
                 .expect("valid scan");
@@ -886,17 +883,17 @@ mod tests {
             Some(crate::io::CoalesceConfig::in_memory()),
             Some(4_000),
         ));
-        let plan_b = Arc::new(Plan::Zoned {
-            data: Arc::new(Plan::Leaf(Arc::new(IoLeaf {
+        let plan_b = Arc::new(Plan::zoned(
+            Arc::new(Plan::Leaf(Arc::new(IoLeaf {
                 object: obj_b,
                 offset: 0,
                 rows: 1_000,
                 dtype,
             }))),
-            zones: Arc::new(AggZones {
+            Arc::new(AggZones {
                 fallback_zone1: true,
             }),
-        });
+        ));
         let program_b = Arc::new(ScanProgram::compile_aggregates(None, aggs));
         let scan_b = Scan::open_with_scheduler(
             plan_b,
@@ -1011,10 +1008,7 @@ mod tests {
 
         let children = vec![make_child(0), make_child(80)];
         let concat = Plan::from_partitions(full_dtype.clone(), children);
-        let plan = Arc::new(Plan::Zoned {
-            data: concat,
-            zones: Arc::new(KeepAllZones { len: 20 }),
-        });
+        let plan = Arc::new(Plan::zoned(concat, Arc::new(KeepAllZones { len: 20 })));
 
         let program = Arc::new(
             ScanProgram::compile(&full_dtype, None, ColMask::from_indices(vec![FieldId(1)]))

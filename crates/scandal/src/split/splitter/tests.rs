@@ -109,7 +109,7 @@ fn request_candidates_and_stored_deletes_rebase_independently_at_live_cuts() -> 
                 local,
                 &restriction.local(crate::RowSpan::new(range.clone()))
             );
-            assert_eq!(data.estimated_physical_rows(), range.end - range.start);
+            assert_eq!(data.row_domain().estimated_rows(), range.end - range.start);
             if range.start != 0 {
                 let Plan::Deleted { deletes, .. } = data.as_ref() else {
                     vortex_bail!("lost stored deletes")

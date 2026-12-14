@@ -343,8 +343,7 @@ pub(super) fn decode_selection(
         {
             vortex_bail!("Nested deletes cannot remove or shift selected positions within a column")
         }
-        Plan::WithFileMetadata { data, .. }
-        | Plan::Zoned { data, .. }
+        Plan::Zoned { data, .. }
         | Plan::Indexed { data, .. }
         | Plan::Selected { data, .. }
         | Plan::Deleted { data, .. } => decode_selection(

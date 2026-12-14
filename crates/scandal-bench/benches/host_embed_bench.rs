@@ -1256,16 +1256,14 @@ async fn open_vortex_zoned_plan_sans_io(
     };
 
     let base = match raw_plan.as_ref() {
-        Plan::WithFileMetadata { data, .. }
-        | Plan::Zoned { data, .. }
-        | Plan::Indexed { data, .. } => data,
+        Plan::Zoned { data, .. } | Plan::Indexed { data, .. } => data,
         _ => &raw_plan,
     };
     if let Plan::Concat(scandal::plan::PartitionSequence::Stored(children)) = base.as_ref() {
         let mut zoned_children = Vec::with_capacity(children.len());
         let mut row_pos = 0u64;
         for child in children {
-            let c_len = child.estimated_physical_rows();
+            let c_len = child.row_domain().estimated_rows();
             let c_end = row_pos + c_len;
             let mut lo_opt: Option<i64> = None;
             let mut hi_opt: Option<i64> = None;
@@ -1288,14 +1286,14 @@ async fn open_vortex_zoned_plan_sans_io(
             } else {
                 (None, None)
             };
-            zoned_children.push(Arc::new(Plan::Zoned {
-                data: Arc::clone(child),
-                zones: Arc::new(VortexOrderkeyZoneSource {
+            zoned_children.push(Arc::new(Plan::zoned(
+                Arc::clone(child),
+                Arc::new(VortexOrderkeyZoneSource {
                     rows: c_len,
                     min,
                     max,
                 }),
-            }));
+            )));
             row_pos = c_end;
         }
         return Ok(Plan::try_from_partitions(
@@ -1626,8 +1624,7 @@ fn collect_leaf_requests(
                 collect_inner_leaf(&child, &rows, out);
             }
         }
-        Plan::WithFileMetadata { data, .. }
-        | Plan::Zoned { data, .. }
+        Plan::Zoned { data, .. }
         | Plan::Indexed { data, .. }
         | Plan::Selected { data, .. }
         | Plan::Deleted { data, .. } => {
@@ -1639,9 +1636,9 @@ fn collect_leaf_requests(
             }
         }
         Plan::Dict { codes, values, .. } => {
-            let c_rows = RowSet::from_range(0..codes.estimated_physical_rows());
+            let c_rows = RowSet::from_range(0..codes.row_domain().estimated_rows());
             collect_inner_leaf(codes, &c_rows, out);
-            let v_rows = RowSet::from_range(0..values.estimated_physical_rows());
+            let v_rows = RowSet::from_range(0..values.row_domain().estimated_rows());
             collect_inner_leaf(values, &v_rows, out);
         }
         _ => {}
@@ -1654,7 +1651,7 @@ fn collect_inner_leaf(plan: &Plan, rows: &RowSet, out: &mut Vec<IoRequest>) {
         Plan::Leaf(leaf) => leaf.reads(rows, out),
         Plan::Dict { codes, values, .. } => {
             collect_inner_leaf(codes, rows, out);
-            let v_rows = RowSet::from_range(0..values.estimated_physical_rows());
+            let v_rows = RowSet::from_range(0..values.row_domain().estimated_rows());
             collect_inner_leaf(values, &v_rows, out);
         }
         _ => {}

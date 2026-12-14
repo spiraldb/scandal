@@ -340,10 +340,10 @@ pub(super) fn build(c: &Case) -> VortexResult<Engine> {
             }),
         });
         if layout.evidence {
-            data = Arc::new(Plan::Zoned {
+            data = Arc::new(Plan::zoned(
                 data,
-                zones: Arc::new(Scores::new(c, span.clone(), &dtype)?),
-            });
+                Arc::new(Scores::new(c, span.clone(), &dtype)?),
+            ));
         }
         partitions.push(data.with_file_deletes(Some(&file_deletes), span.start as u64)?);
     }

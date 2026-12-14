@@ -49,19 +49,19 @@ impl LazyNode for Window<dyn LazyNode> {
     }
     fn accepts_root_deletes(&self) -> bool {
         // The window consumes the local mask after slicing the parent.
-        self.has_exact_physical_rows()
+        self.row_domain().exact_rows().is_some()
     }
 
     fn dtype(&self) -> &DType {
         self.inner.dtype()
     }
 
-    fn estimated_physical_rows(&self) -> u64 {
-        self.rows.end - self.rows.start
-    }
-
-    fn has_exact_physical_rows(&self) -> bool {
-        self.inner.has_exact_physical_rows()
+    fn row_domain(&self) -> crate::RowDomain {
+        if self.inner.row_domain().exact_rows().is_some() {
+            crate::RowDomain::Exact(self.rows.end - self.rows.start)
+        } else {
+            crate::RowDomain::Estimated(self.rows.end - self.rows.start)
+        }
     }
 
     fn expand<'a>(
@@ -70,17 +70,16 @@ impl LazyNode for Window<dyn LazyNode> {
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         Box::pin(async move {
-            if !self.has_exact_physical_rows() {
+            let Some(rows) = self.inner.row_domain().exact_rows() else {
                 vortex_bail!("cannot address a lazy window with an estimated extent");
-            }
+            };
             let parent = request.for_window(self.dtype());
             let expanded = self.inner.expand(&parent, io).await?;
-            if expanded.estimated_physical_rows() == 0 && expanded.has_exact_physical_rows() {
+            let actual = expanded.row_domain().exact_rows();
+            if actual == Some(0) {
                 return Ok(expanded);
             }
-            if !expanded.has_exact_physical_rows()
-                || expanded.estimated_physical_rows() != self.inner.estimated_physical_rows()
-            {
+            if actual != Some(rows) {
                 vortex_bail!("lazy window lost its physical row coordinates");
             }
             let data = WindowedPlan::slice(&expanded, self.rows.clone())?;

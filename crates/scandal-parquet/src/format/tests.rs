@@ -155,7 +155,7 @@ impl File {
             &self.bytes,
             file.plan_file(&request, &mut io),
         )?;
-        Ok((file_plan.plan.estimated_physical_rows(), gets, bytes))
+        Ok((file_plan.plan.row_domain().estimated_rows(), gets, bytes))
     }
 
     /// Plans every row by row address, as top-k hydration does, returning the plan's morsel
@@ -191,8 +191,7 @@ fn morsels(plan: &Arc<Plan>) -> VortexResult<usize> {
         Plan::Concat(PartitionSequence::OnDemand(seq)) => (0..seq.partition_count())
             .map(|idx| morsels(&seq.partition_plan(idx, None)?))
             .sum(),
-        Plan::WithFileMetadata { data, .. }
-        | Plan::Zoned { data, .. }
+        Plan::Zoned { data, .. }
         | Plan::Indexed { data, .. }
         | Plan::Selected { data, .. }
         | Plan::Deleted { data, .. } => morsels(data),
@@ -216,6 +215,9 @@ fn expansion_exposes_page_answers_only_for_their_file_domain() -> VortexResult<(
     for how in [Open::FooterOnly, Open::All] {
         let (file, _) = fixture.open(how)?;
         let questions = min_max(&file, FieldId(0))?;
+        let groups = file
+            .zone_aggregates(&questions, ZoneGrain::Reorderable)
+            .ok_or_else(|| vortex_err!("missing row group answers"))?;
         for lower in [None, Some(GROUP_ROWS)] {
             let dtype = file.dtype();
             let filter = lower.map(|v| bound::gt_eq(bound::col("k", dtype.clone()), bound::lit(v)));
@@ -236,15 +238,25 @@ fn expansion_exposes_page_answers_only_for_their_file_domain() -> VortexResult<(
             )?;
             let table = plan.zone_aggregates(&questions, ZoneGrain::Finest);
             if lower.is_some() {
-                assert!(plan.estimated_physical_rows() < file.estimated_physical_rows());
+                assert!(plan.row_domain().estimated_rows() < file.row_domain().estimated_rows());
                 assert!(table.is_none());
+                assert!(
+                    plan.zone_aggregates(&questions, ZoneGrain::Reorderable)
+                        .is_none()
+                );
             } else {
-                assert!(matches!(plan.as_ref(), Plan::WithFileMetadata { .. }));
+                assert!(matches!(plan.as_ref(), Plan::Zoned { .. }));
                 let table = table.ok_or_else(|| vortex_err!("missing full-file page answers"))?;
                 assert!(table.fine);
+                let reordered = plan
+                    .zone_aggregates(&questions, ZoneGrain::Reorderable)
+                    .ok_or_else(|| vortex_err!("lost row group answers"))?;
+                assert_eq!(reordered.zone_row_counts, groups.zone_row_counts);
+                assert_eq!(reordered.fine, groups.fine);
+                assert!(table.zone_count() > reordered.zone_count());
                 assert_eq!(
                     table.zone_row_counts.iter().sum::<u64>(),
-                    file.estimated_physical_rows()
+                    file.row_domain().estimated_rows()
                 );
             }
         }

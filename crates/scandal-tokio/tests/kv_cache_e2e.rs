@@ -776,8 +776,8 @@ mod kv_cache_e2e_suite {
     }
 
     impl LazyNode for CountingLazyNode {
-        fn estimated_physical_rows(&self) -> u64 {
-            self.inner.estimated_physical_rows()
+        fn row_domain(&self) -> scandal::RowDomain {
+            scandal::RowDomain::Estimated(self.inner.row_domain().estimated_rows())
         }
 
         fn dtype(&self) -> &DType {
@@ -808,7 +808,7 @@ mod kv_cache_e2e_suite {
             .cache_identity()
             .ok_or_else(|| vortex_err!("missing cache_identity"))?;
         let filter = lt(col("x"), lit(0_i64)).bind(&fixture.dtype)?;
-        let emit = Emit::Aggregate(vec![
+        let emit = Emit::scalar_aggregate(vec![
             AggRequest::row_count(),
             AggRequest::column(
                 &fixture.dtype,
@@ -904,7 +904,7 @@ mod kv_cache_e2e_suite {
         ];
         let program = Arc::new(ScanProgram::compile_emit(
             Some(filter),
-            Emit::Aggregate(aggs),
+            Emit::scalar_aggregate(aggs),
         ));
 
         let backend: Arc<dyn KvCache> = Arc::new(MemoryKvCache::new(32 * 1024 * 1024));

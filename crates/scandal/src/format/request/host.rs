@@ -125,7 +125,7 @@ impl ScanRequest {
         self.program.emit()
     }
 
-    /// Batch schema for a producing scan. Scalar reductions return no batches.
+    /// Default batch schema. Scalar reductions deliver batches only with `start_partials`.
     #[must_use]
     pub fn expected_output_dtype(&self) -> Option<DType> {
         self.program.expected_output_dtype()
@@ -141,9 +141,7 @@ impl ScanRequest {
     /// Input columns needed to decode this output after filtering.
     #[must_use]
     pub fn decode_columns(&self) -> &ColMask {
-        self.program
-            .masks()
-            .decode_cols(self.program.is_aggregate())
+        &self.program.masks().output_cols
     }
 
     /// Top-level columns referenced by dynamic filter conjuncts. Hosts can
@@ -232,7 +230,7 @@ impl ScanRequest {
             session: session.clone(),
             request: self,
             demand: None,
-            bound_merge_orders: None,
+            bound_merge_strategies: None,
             file_metadata_sink: None,
             index_probes: None,
             pruned: None,

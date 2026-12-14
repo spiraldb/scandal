@@ -31,6 +31,7 @@ pub(super) struct DeferredPath {
     c_idx: usize,
     sources: Sources,
     data: Arc<Plan>,
+    data_rows: u64,
     zones: Option<EvidenceCost>,
     binding: EvidenceBinding,
     generation: Option<u64>,
@@ -39,6 +40,7 @@ pub(super) struct DeferredPath {
 
 #[derive(Debug)]
 pub(super) struct SubtreeEvidence {
+    pub(super) physical_rows: u64,
     pub(super) zones: Option<(Arc<dyn ZoneSource>, ZoneBounds)>,
     pub(super) generations: Option<SmallVec<[u64; 4]>>,
 }
@@ -100,8 +102,11 @@ impl ScanWorker {
         let Some(leaf) = resolve_path_in_plan(&execution.morsel.plan, path)? else {
             return Ok(None);
         };
-        let (sources, data) = Sources::gather(&leaf.leaf_plan);
-        if !sources.available() || !data.has_exact_physical_rows() {
+        let Some(data_rows) = leaf.leaf_plan.row_domain().exact_rows() else {
+            return Ok(None);
+        };
+        let (sources, data) = Sources::gather(&leaf.leaf_plan, Some(data_rows));
+        if !sources.available() {
             return Ok(None);
         };
         let path = path.clone();
@@ -123,9 +128,7 @@ impl ScanWorker {
         ) else {
             return Ok(None);
         };
-        if !execution.morsel.plan.has_exact_physical_rows()
-            || execution.morsel.plan.estimated_physical_rows() != data.estimated_physical_rows()
-        {
+        if execution.morsel.plan.row_domain().exact_rows() != Some(data_rows) {
             return Ok(None);
         }
         let zones = sources.cost();
@@ -162,6 +165,7 @@ impl ScanWorker {
             c_idx,
             sources,
             data,
+            data_rows,
             zones,
             binding,
             generation,
@@ -194,6 +198,7 @@ impl ScanWorker {
             c_idx,
             sources,
             data,
+            data_rows,
             zones,
             binding,
             generation,
@@ -227,12 +232,8 @@ impl ScanWorker {
                 bounds.as_ref().map_or(0, ZoneBounds::len),
                 self.planner.request.program().conjuncts.len(),
             );
-            let task = self.evidence_task(
-                sources.zones,
-                0..data.estimated_physical_rows(),
-                vec![(c_idx, plan)],
-                progress,
-            );
+            let task =
+                self.evidence_task(sources.zones, 0..data_rows, vec![(c_idx, plan)], progress);
             tasks.push(PreFilterEvidenceTask {
                 c_idx,
                 generation,
@@ -249,6 +250,7 @@ impl ScanWorker {
         binding: EvidenceBinding,
         sources: &Sources,
         subtree: &PendingSubtree,
+        rows: u64,
         zone_cost: Option<EvidenceCost>,
     ) -> EvidencePlan {
         let lookup = sources.lookup(&binding.predicate, |source| {
@@ -267,7 +269,7 @@ impl ScanWorker {
                 self.evidence_cost_inputs(
                     &subtree.plan,
                     &subtree.subtree_context,
-                    &subtree.rows(),
+                    &subtree.rows(rows),
                     FilterInput::Root(predicate, columns),
                 )
             },
@@ -305,6 +307,7 @@ impl ScanWorker {
         subtree: &PendingSubtree,
         sources: &Sources,
         demand: EvidenceUse,
+        rows: u64,
     ) -> VortexResult<EvidencePoll> {
         let bounds = sources.bounds();
         let zone_count = bounds.map_or(0, ZoneBounds::len);
@@ -312,12 +315,11 @@ impl ScanWorker {
             // Pure projection needs neither a rejection vector nor a live
             // mask. Ranking can consult a sparse subset of the facts later.
             return Ok(EvidencePoll::Ready(
-                (bounds.is_some() && self.planner.request.program().is_reduction()).then(|| {
+                (bounds.is_some() && self.planner.request.program().is_aggregate()).then(|| {
                     PruningEvidence::new(zone_count, self.planner.request.program().conjuncts.len())
                 }),
             ));
         }
-        let data = subtree.plan.as_ref();
         self.refresh_all_dynamic_proofs();
         let n = self.planner.request.program().conjuncts.len();
         let mut progress = PruningEvidence::new(zone_count, n);
@@ -352,24 +354,19 @@ impl ScanWorker {
                     continue;
                 }
             }
-            let plan = self.plan_evidence(idx, binding, sources, subtree, zone_cost);
+            let plan = self.plan_evidence(idx, binding, sources, subtree, rows, zone_cost);
             pending.push(idx, plan);
         }
         if pending.is_empty() {
             return Ok(EvidencePoll::Ready(Some(progress)));
         }
-        progress.restrict_acquisition(&subtree.rows(), data.estimated_physical_rows());
+        progress.restrict_acquisition(&subtree.rows(rows), rows);
         if progress.exhausted_in(bounds) {
             return Ok(EvidencePoll::Ready(Some(progress)));
         }
         let bytes = pending.bytes();
         let pending = pending.into_ordered();
-        let task = self.evidence_task(
-            sources.zones.clone(),
-            0..data.estimated_physical_rows(),
-            pending,
-            progress,
-        );
+        let task = self.evidence_task(sources.zones.clone(), 0..rows, pending, progress);
         Ok(EvidencePoll::Pending { task, bytes })
     }
 

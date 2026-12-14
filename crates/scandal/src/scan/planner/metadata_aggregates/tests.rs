@@ -1,4 +1,4 @@
-use crate::compile::program::PartialMergeOrder;
+use crate::compile::program::PartialMergeStrategy;
 use crate::plan::ConjunctSatisfaction;
 use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_array::scalar::Scalar;
@@ -47,9 +47,9 @@ fn constant_keys_require_unambiguous_null_population() -> VortexResult<()> {
         let dtype = DType::Primitive(PType::I32, nullable);
         let program = ScanProgram::compile_emit(
             None,
-            Emit::GroupBy {
+            Emit::Aggregate {
                 keys: vec![root().bind(&dtype)?],
-                aggs: Vec::new(),
+                measures: Vec::new(),
             },
         );
         let group = GroupRequest::new(&program).unwrap();
@@ -88,16 +88,21 @@ fn coverage_is_local_to_the_slot_and_exact_eligible_zones() {
         0,
         &exact,
         vec![value.clone(), value.clone()],
-        PartialMergeOrder::Ordered,
+        PartialMergeStrategy::Ordered,
     );
-    inputs.offer(1, &partial, vec![value.clone()], PartialMergeOrder::Ordered);
+    inputs.offer(
+        1,
+        &partial,
+        vec![value.clone()],
+        PartialMergeStrategy::Ordered,
+    );
     inputs.offer(
         2,
         &exact,
         vec![value.clone(), None],
-        PartialMergeOrder::Ordered,
+        PartialMergeStrategy::Ordered,
     );
-    inputs.offer(3, &exact, vec![value], PartialMergeOrder::Ordered);
+    inputs.offer(3, &exact, vec![value], PartialMergeStrategy::Ordered);
     assert_eq!(
         inputs.partials[0].as_slice(),
         &[Scalar::from(42_u64), Scalar::from(42_u64)]
@@ -108,14 +113,14 @@ fn coverage_is_local_to_the_slot_and_exact_eligible_zones() {
         1,
         &partial,
         vec![Some(Scalar::from(42_u64))],
-        PartialMergeOrder::Reorderable,
+        PartialMergeStrategy::Reorderable,
     );
     assert_eq!(inputs.remaining[1], RowSet::from_ranges([0..2, 5..6]));
     inputs.offer(
         1,
         &exact,
         vec![Some(Scalar::from(5_u64)), Some(Scalar::from(9_u64))],
-        PartialMergeOrder::Reorderable,
+        PartialMergeStrategy::Reorderable,
     );
     assert_eq!(inputs.remaining[1], RowSet::from_range(5..6));
     assert_eq!(

@@ -74,13 +74,7 @@ impl VortexFileNode {
                     self.footer.statistics().cloned().map(Arc::new),
                     root.dtype().clone(),
                 );
-                return Ok((
-                    Arc::new(Plan::Zoned {
-                        data,
-                        zones: Arc::new(evidence),
-                    }),
-                    dyn_pruned,
-                ));
+                return Ok((Arc::new(Plan::zoned(data, Arc::new(evidence))), dyn_pruned));
             }
             return Ok((data, dyn_pruned));
         }
@@ -233,10 +227,7 @@ impl VortexFileNode {
                     }
                 }
             };
-            children.push(Arc::new(Plan::Zoned {
-                data,
-                zones: Arc::new(evidence),
-            }));
+            children.push(Arc::new(Plan::zoned(data, Arc::new(evidence))));
         }
         Ok((self.concat(children)?, dyn_pruned))
     }

@@ -1077,12 +1077,12 @@ impl LazyNode for ParquetLazyFileNode {
         true
     }
 
-    fn has_exact_physical_rows(&self) -> bool {
-        self.exact_rows
-    }
-
-    fn estimated_physical_rows(&self) -> u64 {
-        self.row_count
+    fn row_domain(&self) -> scandal::RowDomain {
+        if self.exact_rows {
+            scandal::RowDomain::Exact(self.row_count)
+        } else {
+            scandal::RowDomain::Estimated(self.row_count)
+        }
     }
 
     fn dtype(&self) -> &DType {

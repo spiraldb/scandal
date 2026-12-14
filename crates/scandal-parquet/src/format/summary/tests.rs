@@ -231,7 +231,7 @@ fn reordered_footer_folds_without_reads_but_widening_requires_data() -> VortexRe
     }
 
     let layout = directory.opened(physical).into_snapshot()?;
-    let request = ScanRequest::new(None, scandal::plan::Emit::Aggregate(vec![a]));
+    let request = ScanRequest::new(None, scandal::plan::Emit::scalar_aggregate(vec![a]));
     let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
     let scan = layout
         .prepare(request, ScanOrder::Unordered)?

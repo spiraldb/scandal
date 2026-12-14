@@ -102,11 +102,8 @@ impl LazyNode for Directory {
         Some(&self.0)
     }
 
-    fn estimated_physical_rows(&self) -> u64 {
-        4
-    }
-    fn has_exact_physical_rows(&self) -> bool {
-        true
+    fn row_domain(&self) -> scandal::RowDomain {
+        scandal::RowDomain::Exact(4)
     }
     fn dtype(&self) -> &DType {
         &ID
@@ -210,13 +207,10 @@ fn sparse_directory_selection_precedes_external_evidence() -> VortexResult<()> {
         let source = Plan::from_partition_source(Arc::new(MillionChildren::default()));
         let deletes = RowSet::from_ranges(vec![
             1..CHILD_ROWS,
-            CHILD_ROWS + 1..source.estimated_physical_rows(),
+            CHILD_ROWS + 1..source.row_domain().estimated_rows(),
         ]);
         let plan = Arc::new(Plan::Deleted {
-            data: Arc::new(Plan::Zoned {
-                data: source,
-                zones: Arc::new(Unopened),
-            }),
+            data: Arc::new(Plan::zoned(source, Arc::new(Unopened))),
             deletes: Arc::new(ResolvedDeleteSource::new(deletes)),
         });
         let index = Arc::new(ExcludePrefix::default());

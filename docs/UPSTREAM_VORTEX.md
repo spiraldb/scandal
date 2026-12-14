@@ -102,3 +102,19 @@ Running log of upstream Vortex API gaps, performance traps, and resolved frictio
 - **`ByteBuffer::slice_ref_with_alignment` (`vortex-buffer`)**: Panics when `parent.alignment() == 1` (e.g. `Bytes::into()`) even if `alignment.is_ptr_aligned(sub_slice.as_ptr())` holds.
 - **`VortexSession::empty()` (`vortex-session`)**: Allocates fresh registries (`~125 µs` churn per call; `74%` of scan CPU if called per morsel instead of hoisted per scan).
 - **`vortex-arrow` `from_arrow_field`**: Rejects `DataType::Map` and non-UUID `DataType::FixedSizeBinary(N)` (handled in `scandal-parquet` via recursive schema/stats mapping).
+
+## Candidate for discussion — guarantees for merging aggregate states
+
+The [pinned aggregate interface](https://github.com/vortex-data/vortex/blob/f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f/vortex-array/src/aggregate_fn/vtable.rs#L198-L213) orders the two inputs to a merge. Engines also need to know whether they can change the grouping of those operations or permute the inputs. A parallel reduction can change either, even if every individual merge respects the interface.
+
+Consider an `AggregateFnVTable::partial_merge_order` method for the bound function, input dtype and options, also exposed on `AggregateFnRef`. The guarantee must include empty inputs, nulls and observable errors.
+
+| Intrinsic guarantee | What an engine may do |
+|---|---|
+| `NeedsProof` | Keep the evaluation tree unless there is additional evidence. Default for extensions. |
+| `InputOrder` | Regroup adjacent states while preserving physical input order. This allows untagged first and last. |
+| `AnyOrder` | Regroup and permute states freely under the specified result and error semantics. |
+
+Test checked signed addition with `[MAX, 1, -1]` and floating-point cancellation with `[1e20, -1e20, 1]`. Both expose changes under regrouping. Unsigned counts may qualify for arbitrary order when error behavior is invariant. A composite function must respect every component's guarantee and any extra constraints on the combined state. Include an unknown extension in the conformance suite to exercise the conservative default.
+
+Scandal keeps its [execution strategy](../crates/scandal/src/compile/program/partials.rs) separate. Carrying source positions can recover ordered winners. A host can accept numeric tolerance or prove overflow impossible for specific inputs. Dynamic generation, snapshot stability and mixing decoded rows with metadata all require local checks. Keep these checks until a bound intrinsic guarantee covers the same cases.

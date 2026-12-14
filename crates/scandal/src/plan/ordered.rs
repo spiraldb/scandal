@@ -58,7 +58,7 @@ impl OrderedWindow {
         let mut runs = Vec::new();
         let mut children = Vec::with_capacity(prefix.parts.len());
         for (child, rows) in prefix.parts {
-            let end = offset + child.estimated_physical_rows();
+            let end = offset + child.require_exact_physical_rows("ordered windows")?;
             let span = RowSpan::new(offset..end);
             runs.extend(
                 rows.to_runs_vec()
@@ -92,9 +92,7 @@ impl Prefix {
             return Ok(None);
         }
         match plan.as_ref() {
-            Plan::WithFileMetadata { data, .. }
-            | Plan::Zoned { data, .. }
-            | Plan::Indexed { data, .. } => self.visit(data, rows),
+            Plan::Zoned { data, .. } | Plan::Indexed { data, .. } => self.visit(data, rows),
             Plan::Selected { data, restriction } => {
                 restriction.validate(data)?;
                 self.visit(data, restriction.apply(&rows))
