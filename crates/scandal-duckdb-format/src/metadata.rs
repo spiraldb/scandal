@@ -1,8 +1,7 @@
 //! A metadata block has one physical owner. Deferred operations share
 //! parsed segment descriptors, never execution-funded raw fills.
 use bytes::Bytes;
-use futures::future::BoxFuture;
-use scandal::io::{ByteRead, FetchPriority, FormatBatch, ObjectId, ReadTarget};
+use scandal::io::{ByteRead, FetchPriority, ObjectId, ReadTarget};
 use scandal::plan::IoCx;
 use std::sync::Arc;
 use vortex_array::buffer::BufferHandle;
@@ -80,83 +79,97 @@ impl Block {
         Ok(())
     }
 
-    pub(crate) fn stage<'s>(blocks: Vec<Self>, object: ObjectId, io: &mut IoCx<'s>) -> Pending<'s> {
+    /// Keep the batch in the format future. Only complete, verified
+    /// payloads can become visible to another operation on this store.
+    pub(crate) async fn fetch(
+        blocks: Vec<Self>,
+        object: ObjectId,
+        store: &MetadataBlockStore,
+        io: &mut IoCx<'_>,
+    ) -> VortexResult<()> {
         debug_assert!(!blocks.is_empty());
         let batch = io.submit_fetch(
             blocks.iter().map(|block| block.target(object)),
             FetchPriority::Pioneer,
         );
-        Pending { blocks, batch }
-    }
-}
-
-pub(crate) struct Pending<'s> {
-    blocks: Vec<Block>,
-    batch: FormatBatch<'s>,
-}
-
-impl Pending<'_> {
-    pub(crate) async fn finish(self, store: &MetadataBlockStore) -> VortexResult<()> {
-        let handles = self.batch.wait().await?;
-        debug_assert_eq!(self.blocks.len(), handles.len());
-        for (block, handle) in self.blocks.into_iter().zip(handles) {
-            store.insert(block.id, block.verify(host_bytes(&handle)?)?);
+        let handles = batch.wait().await?;
+        let verified = io
+            .compute(move |_| {
+                debug_assert_eq!(blocks.len(), handles.len());
+                blocks
+                    .into_iter()
+                    .zip(handles)
+                    .map(|(block, handle)| Ok((block.id, block.verify(host_bytes(&handle)?)?)))
+                    .collect::<VortexResult<Vec<_>>>()
+            })
+            .await?;
+        for (id, payload) in verified {
+            store.insert(id, payload);
         }
         Ok(())
     }
 }
 
 impl DuckDbTableMeta {
-    /// Stage the first missing blocks synchronously. A continuation owns
-    /// its private fills until all requested columns have been parsed.
-    pub(crate) fn resolve_columns<'a>(
-        &'a self,
+    /// A continuation owns its private fills until all requested columns
+    /// have been parsed, including continuations across metadata blocks.
+    pub(crate) async fn resolve_columns(
+        self: &Arc<Self>,
         base: &Arc<MetadataBlockStore>,
-        object: Option<ObjectId>,
+        object: ObjectId,
         row_group: usize,
         columns: Vec<usize>,
-        io: &'a mut IoCx<'_>,
-    ) -> BoxFuture<'a, VortexResult<()>> {
+        io: &mut IoCx<'_>,
+    ) -> VortexResult<()> {
+        if columns.is_empty() {
+            return Ok(());
+        }
         let store = if metered(io) {
             base.operation()
         } else {
             base.as_ref().clone()
         };
-        let stage =
-            move |store: &MetadataBlockStore| -> VortexResult<Option<(Vec<Block>, ObjectId)>> {
-                loop {
-                    let mut ids = Vec::new();
-                    for &col in &columns {
-                        match self.load_column_segments(store, row_group, col) {
-                            Ok(_) => {}
-                            Err(MetaReadError::NeedBlock(id)) => ids.push(id),
-                            Err(MetaReadError::Corrupt(e)) => return Err(e),
-                        }
-                    }
-                    if ids.is_empty() {
-                        return Ok(None);
-                    }
-                    let object = object.ok_or_else(|| {
-                        vortex_err!("missing prefetched DuckDB metadata block {}", ids[0])
-                    })?;
-                    let header = store
-                        .header()
-                        .ok_or_else(|| vortex_err!("missing DuckDB header"))?;
-                    let blocks = Block::missing(header, store, ids)?;
-                    if !blocks.is_empty() {
-                        return Ok(Some((blocks, object)));
-                    }
-                    // A concurrent fill won between parsing and staging.
-                }
-            };
-        let first = stage(&store).map(|next| next.map(|(blocks, id)| Block::stage(blocks, id, io)));
-        Box::pin(async move {
-            let mut pending = first?;
-            while let Some(batch) = pending {
-                batch.finish(&store).await?;
-                pending = stage(&store)?.map(|(blocks, id)| Block::stage(blocks, id, io));
+        let columns = Arc::new(columns);
+        loop {
+            let table = Arc::clone(self);
+            let inputs = store.clone();
+            let requested = Arc::clone(&columns);
+            let blocks = io
+                .compute(move |_| table.parse_columns(&inputs, row_group, &requested))
+                .await?;
+            if blocks.is_empty() {
+                return Ok(());
             }
-            Ok(())
-        })
+            Block::fetch(blocks, object, &store, io).await?;
+        }
+    }
+
+    fn parse_columns(
+        &self,
+        store: &MetadataBlockStore,
+        row_group: usize,
+        columns: &[usize],
+    ) -> VortexResult<Vec<Block>> {
+        loop {
+            let mut ids = Vec::new();
+            for &col in columns {
+                match self.load_column_segments(store, row_group, col) {
+                    Ok(_) => {}
+                    Err(MetaReadError::NeedBlock(id)) => ids.push(id),
+                    Err(MetaReadError::Corrupt(e)) => return Err(e),
+                }
+            }
+            if ids.is_empty() {
+                return Ok(Vec::new());
+            }
+            let header = store
+                .header()
+                .ok_or_else(|| vortex_err!("missing DuckDB header"))?;
+            let blocks = Block::missing(header, store, ids)?;
+            if !blocks.is_empty() {
+                return Ok(blocks);
+            }
+            // A concurrent fill won between parsing and staging.
+        }
     }
 }

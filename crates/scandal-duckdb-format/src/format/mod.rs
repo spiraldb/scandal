@@ -16,7 +16,7 @@ use futures::future::BoxFuture;
 use scandal::compile::{CompiledConjunct, EvidenceEvaluator};
 use scandal::format::ExpandedFile;
 use scandal::format::{ExpansionRequest, FileFormat, ZoneAnswerCache, ZoneAnswers, ZoneGrain};
-use scandal::io::ObjectSpec;
+use scandal::io::{ObjectId, ObjectSpec};
 use scandal::plan::LazyNode;
 use scandal::plan::{AggRequest, IoCx, MetadataRequest, ValueBound, ZoneSource};
 use vortex_array::ExecutionCtx;
@@ -111,22 +111,26 @@ impl DuckDbFile {
         let spec = object.clone();
         let object = io.bind_object(&spec)?;
         let db = DuckDbDatabase::open_with_options(object, options, io).await?;
-        let meta = db.catalog().table(table).ok_or_else(|| {
-            vortex_err!(
-                "DuckDB table {table:?} not found in catalog (available: {:?})",
-                db.catalog()
-                    .tables
-                    .iter()
-                    .map(|t| format!("{}.{}", t.schema_name, t.table_name))
-                    .collect::<Vec<_>>()
-            )
-        })?;
-        Ok(Self::new(
-            spec,
-            Arc::new(meta.clone()),
-            Arc::clone(db.metadata_store()),
-            options.lazy_row_groups,
-        ))
+        let table = table.to_owned();
+        io.compute(move |_| {
+            let meta = db.catalog().table(&table).ok_or_else(|| {
+                vortex_err!(
+                    "DuckDB table {table:?} not found in catalog (available: {:?})",
+                    db.catalog()
+                        .tables
+                        .iter()
+                        .map(|t| format!("{}.{}", t.schema_name, t.table_name))
+                        .collect::<Vec<_>>()
+                )
+            })?;
+            Ok(Self::new(
+                spec,
+                Arc::new(meta.clone()),
+                Arc::clone(db.metadata_store()),
+                options.lazy_row_groups,
+            ))
+        })
+        .await
     }
 
     /// Metadata for `table` of the file `object`, whose blocks are in `meta_store`;
@@ -174,9 +178,8 @@ impl DuckDbFile {
     fn surviving_row_groups(
         &self,
         request: &ExpansionRequest,
-        io: &mut IoCx<'_>,
+        ctx: &mut ExecutionCtx,
     ) -> (Vec<usize>, u64, u64) {
-        let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
         let mut surviving = Vec::with_capacity(self.table.row_groups.len());
         let mut static_pruned = 0_u64;
         let mut dynamic_pruned = 0_u64;
@@ -189,10 +192,10 @@ impl DuckDbFile {
                 Arc::clone(&self.meta_store),
                 rg,
             );
-            if !falsifies(request.open_conjuncts(), &evidence, io, &mut ctx) {
+            if !falsifies(request.open_conjuncts(), &evidence, ctx) {
                 surviving.push(rg);
             } else if request.has_open_dynamic_conjuncts()
-                && !falsifies(request.static_conjuncts(), &evidence, io, &mut ctx)
+                && !falsifies(request.static_conjuncts(), &evidence, ctx)
             {
                 dynamic_pruned += 1;
             } else {
@@ -207,15 +210,18 @@ impl DuckDbFile {
 fn falsifies(
     conjuncts: &[CompiledConjunct],
     evidence: &DuckDbRowGroupEvidence,
-    io: &mut IoCx<'_>,
     ctx: &mut ExecutionCtx,
 ) -> bool {
     let bounds = evidence.zone_bounds();
     conjuncts.iter().any(|conjunct| {
         conjunct.falsify_proof.as_ref().is_some_and(|proof| {
             matches!(
-                EvidenceEvaluator::eval_compiled_proof_now(proof, evidence, &bounds, io, ctx),
-                Some(Ok(mask)) if !mask.is_empty() && mask.value(0)
+                EvidenceEvaluator::eval_compiled_proof_in_memory(
+                    proof, &bounds,
+                    |input, agg, dtype| evidence.bind_resident(input, agg, dtype),
+                    ctx,
+                ),
+                Ok(mask) if !mask.is_empty() && mask.value(0)
             )
         })
     })
@@ -264,45 +270,49 @@ impl LazyNode for DuckDbFile {
         request: &'a ExpansionRequest,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<scandal::plan::Plan>>> {
-        let planned = self.plan_for(request, io);
-        async move { Ok(planned.await?.into_plan(request)) }.boxed()
+        Box::pin(async move {
+            let object = io.bind_object(&self.object)?;
+            let file = self.clone();
+            let snapshot = request.clone();
+            let planned = io
+                .compute(move |ctx| file.plan_for(object, &snapshot, ctx))
+                .await?;
+            Ok(planned.into_plan(request))
+        })
     }
 }
 
 impl DuckDbFile {
     /// Plans the file for `request`, with what planning learned.
-    fn plan_for<'a>(
-        &'a self,
-        request: &'a ExpansionRequest,
-        io: &'a mut IoCx<'_>,
-    ) -> BoxFuture<'a, VortexResult<ExpandedFile>> {
-        async move {
-            let object = io.bind_object(&self.object)?;
-            // A table's row groups are not placed in table rows when planned, so deletes from
-            // outside the file cannot be sliced; its own deleted tuples are applied as usual.
-            if request.deletes().is_some() {
-                vortex_bail!("DuckDB tables cannot apply deletes from outside the file");
-            }
-            let builder = DuckDbPlanBuilder::new(
-                object,
-                Arc::clone(&self.table),
-                Arc::clone(&self.meta_store),
-            )
-            .with_lazy_row_groups(self.lazy_row_groups);
-            if !request.allows_open_pruning() {
-                // Row addresses span the whole table, so nothing is pruned at open time.
-                return Ok(ExpandedFile::new(builder.build()?)
-                    .with_file_zones(request, || Arc::new(self.clone())));
-            }
-            let (surviving, static_zones_pruned, dynamic_zones_pruned) =
-                self.surviving_row_groups(request, io);
-            let plan = ExpandedFile {
-                static_zones_pruned,
-                dynamic_zones_pruned,
-                plan: builder.with_surviving_row_groups(surviving).build()?,
-            };
-            Ok(plan.with_file_zones(request, || Arc::new(self.clone())))
+    fn plan_for(
+        &self,
+        object: ObjectId,
+        request: &ExpansionRequest,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ExpandedFile> {
+        // A table's row groups are not placed in table rows when planned, so deletes from
+        // outside the file cannot be sliced; its own deleted tuples are applied as usual.
+        if request.deletes().is_some() {
+            vortex_bail!("DuckDB tables cannot apply deletes from outside the file");
         }
-        .boxed()
+        let builder = DuckDbPlanBuilder::new(
+            object,
+            Arc::clone(&self.table),
+            Arc::clone(&self.meta_store),
+        )
+        .with_lazy_row_groups(self.lazy_row_groups);
+        if !request.allows_open_pruning() {
+            // Row addresses span the whole table, so nothing is pruned at open time.
+            return Ok(ExpandedFile::new(builder.build()?)
+                .with_file_zones(request, || Arc::new(self.clone())));
+        }
+        let (surviving, static_zones_pruned, dynamic_zones_pruned) =
+            self.surviving_row_groups(request, ctx);
+        let plan = ExpandedFile {
+            static_zones_pruned,
+            dynamic_zones_pruned,
+            plan: builder.with_surviving_row_groups(surviving).build()?,
+        };
+        Ok(plan.with_file_zones(request, || Arc::new(self.clone())))
     }
 }

@@ -354,22 +354,23 @@ impl LazyNode for PendingPages {
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         Box::pin(async move {
-            let indexed = self
+            let metadata = self
                 .pages
                 .read(
                     self.layout.builder.object_id,
                     &self.layout.metadata,
-                    &self.layout.schema_map,
                     &[self.id],
                     io,
                 )
                 .await?;
-            self.layout.windows(
-                self.id,
-                &indexed.metadata,
-                &Arc::new(indexed.schema_map),
-                true,
-            )
+            let layout = Arc::clone(&self.layout);
+            let pages = Arc::clone(&self.pages);
+            let id = self.id;
+            io.compute(move |_| {
+                let indexed = pages.indexed(&layout.schema_map, metadata)?;
+                layout.windows(id, &indexed.metadata, &Arc::new(indexed.schema_map), true)
+            })
+            .await
         })
     }
 }

@@ -9,7 +9,7 @@ use parquet::DecodeResult;
 use parquet::basic::Type as PhysicalType;
 use parquet::bloom_filter::{BITSET_MAX_LENGTH, Sbbf, SbbfPushDecoder};
 use parquet::file::metadata::{ColumnChunkMetaData, ParquetMetaData};
-use parquet::schema::types::ColumnDescriptor;
+use parquet::schema::types::ColumnDescPtr;
 use rustc_hash::FxHashMap;
 use vortex_array::expr::BoundExpression;
 use vortex_error::VortexResult;
@@ -29,9 +29,9 @@ const UNKNOWN_FILTER_BYTES: usize = BITSET_MAX_LENGTH + 1024;
 
 type SbbfCacheMap = FxHashMap<(usize, usize), Option<Arc<Sbbf>>>;
 
-struct BloomProbe<'a> {
+struct BloomProbe {
     leaf: usize,
-    descriptor: &'a ColumnDescriptor,
+    descriptor: ColumnDescPtr,
     bytes: usize,
     clause: MembershipClause,
 }
@@ -136,19 +136,19 @@ impl ParquetBloomStore {
     }
 
     /// Costing and probing must resolve the same non-repeated leaf in file order.
-    fn probes<'a>(
-        &'a self,
+    fn probes(
+        metadata: &ParquetMetaData,
         group: usize,
         schema: &ParquetSchemaMap,
         predicate: &BoundExpression,
-    ) -> impl Iterator<Item = BloomProbe<'a>> {
+    ) -> impl Iterator<Item = BloomProbe> {
         MembershipClause::extract_all(predicate)
             .into_iter()
             .filter_map(move |clause| {
                 let leaf = Self::membership_leaf(schema, &clause)?;
-                let chunk = self.metadata.column_chunk(group, leaf).ok()?;
+                let chunk = metadata.column_chunk(group, leaf).ok()?;
                 let bytes = Self::filter_bytes(chunk)?;
-                let descriptor = chunk.column_descr();
+                let descriptor = chunk.column_descr_ptr();
                 Some(BloomProbe {
                     leaf,
                     descriptor,
@@ -164,8 +164,7 @@ impl ParquetBloomStore {
         schema: &ParquetSchemaMap,
         predicate: &BoundExpression,
     ) -> Option<EvidenceCost> {
-        let estimated_bytes = self
-            .probes(group, schema, predicate)
+        let estimated_bytes = Self::probes(&self.metadata, group, schema, predicate)
             .filter_map(|probe| match self.cache.read().get(&(group, probe.leaf)) {
                 Some(None) => None,
                 Some(Some(_)) => Some(0),
@@ -180,38 +179,56 @@ impl ParquetBloomStore {
     }
 
     /// A negative probe covers every window of this physical row group.
-    /// Return the refuting physical leaf so its own partition gets credit.
-    /// A positive probe cannot discharge the predicate.
-    pub(crate) async fn refuting_leaf(
+    /// Count the refuting leaf's zones in the same job. A second suspension
+    /// for telemetry would give a racing payload an extra chance to win.
+    pub(crate) async fn refutes(
         &self,
         group: usize,
         schema: &ParquetSchemaMap,
         predicate: &BoundExpression,
         io: &mut IoCx<'_>,
-    ) -> VortexResult<Option<usize>> {
-        for probe in self.probes(group, schema, predicate) {
+        rejected_zones: impl Fn(usize) -> usize + Clone + Send + 'static,
+    ) -> VortexResult<bool> {
+        let metadata = Arc::clone(&self.metadata);
+        let schema = schema.clone();
+        let predicate = predicate.clone();
+        let probes = io
+            .compute(move |_| {
+                Ok(Self::probes(&metadata, group, &schema, &predicate).collect::<Vec<_>>())
+            })
+            .await?;
+        for probe in probes {
             let Some(sbbf) = self.get_or_load(group, probe.leaf, io).await? else {
                 continue;
             };
+            let count = self.counters.as_ref().map(|_| rejected_zones.clone());
+            let (absent, zones) = io
+                .compute(move |_| {
+                    let absent = Self::all_literals_absent(
+                        &sbbf,
+                        &probe.descriptor,
+                        &probe.clause.literals,
+                        probe.clause.float_order,
+                    );
+                    let zones = if absent {
+                        count.map(|count| count(probe.leaf))
+                    } else {
+                        None
+                    };
+                    Ok((absent, zones))
+                })
+                .await?;
             if let Some(counters) = &self.counters {
                 counters.record_probe();
+                if let Some(zones) = zones {
+                    counters.record_pruned(u64::try_from(zones).unwrap_or(u64::MAX));
+                }
             }
-            if Self::all_literals_absent(
-                &sbbf,
-                probe.descriptor,
-                &probe.clause.literals,
-                probe.clause.float_order,
-            ) {
-                return Ok(Some(probe.leaf));
+            if absent {
+                return Ok(true);
             }
         }
-        Ok(None)
-    }
-
-    pub(crate) fn record_pruned(&self, zones: impl FnOnce() -> usize) {
-        if let Some(counters) = &self.counters {
-            counters.record_pruned(u64::try_from(zones()).unwrap_or(u64::MAX));
-        }
+        Ok(false)
     }
 
     /// Cache unusable optional filters as well as decoded ones. Transport and
@@ -235,8 +252,12 @@ impl ParquetBloomStore {
         };
         let mut remaining = budget as u64;
         let filter = if let Ok(Some(mut decoder)) = SbbfPushDecoder::try_new(chunk) {
+            // Without input the decoder can only name its first range.
+            // Every turn with bytes (including an older writer's header)
+            // runs on compute. Only completed filters enter the cache.
+            let mut step = decoder.try_decode();
             loop {
-                match decoder.try_decode() {
+                match step {
                     Ok(DecodeResult::Data(filter)) => break Some(Arc::new(filter)),
                     Ok(DecodeResult::NeedsData(ranges)) => {
                         let requested = ranges.iter().try_fold(0_u64, |sum, range| {
@@ -259,7 +280,13 @@ impl ParquetBloomStore {
                             io,
                         )
                         .await?;
-                        decoder.push_ranges(ranges, bufs).map_err(pq_err)?;
+                        (decoder, step) = io
+                            .compute(move |_| {
+                                decoder.push_ranges(ranges, bufs).map_err(pq_err)?;
+                                let step = decoder.try_decode();
+                                Ok((decoder, step))
+                            })
+                            .await?;
                     }
                     Ok(DecodeResult::Finished) | Err(_) => break None,
                 }

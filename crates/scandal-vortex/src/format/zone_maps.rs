@@ -216,15 +216,19 @@ impl VortexFileNode {
                 Ok((segments, wanted))
             })
             .await?;
-        if !wanted.is_empty() {
-            let targets = wanted.iter().map(|&(_, target)| target);
-            let handles = io
-                .submit_fetch(targets, FetchPriority::Pioneer)
-                .wait()
-                .await?;
-            segments.extend(wanted.into_iter().map(|(id, _)| id).zip(handles));
+        if wanted.is_empty() {
+            return Ok(segments);
         }
-        Ok(segments)
+        let targets = wanted.iter().map(|&(_, target)| target);
+        let handles = io
+            .submit_fetch(targets, FetchPriority::Pioneer)
+            .wait()
+            .await?;
+        io.compute(move |_| {
+            segments.extend(wanted.into_iter().map(|(id, _)| id).zip(handles));
+            Ok(segments)
+        })
+        .await
     }
 
     /// Requests the zone-map segment of every zoned top-level column from `segments`.

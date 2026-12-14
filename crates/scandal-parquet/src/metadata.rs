@@ -618,14 +618,27 @@ impl ParquetRangeSlicer {
         if targets.is_empty() {
             return Ok(vec![Bytes::new(); ranges.len()]);
         }
-        let entries = io
-            .fetch_with_options(targets, priority, false)
-            .await?
-            .into_entries();
-        ranges
-            .iter()
-            .map(|r| Self::slice_exact(r, &entries))
-            .collect()
+        let mut handles = io
+            .submit_fetch(targets.iter().copied(), priority)
+            .wait()
+            .await?;
+        // One contiguous response is a cheap buffer view. Multi-range lookup
+        // and stitching split ranges can walk or copy the entire response.
+        if let [range] = ranges
+            && let [target] = targets.as_slice()
+            && let Some(handle) = handles.pop()
+        {
+            return Ok(vec![Self::slice_exact(range, &[(*target, handle)])?]);
+        }
+        let ranges = ranges.to_vec();
+        io.compute(move |_| {
+            let entries: Vec<_> = targets.into_iter().zip(handles).collect();
+            ranges
+                .iter()
+                .map(|r| Self::slice_exact(r, &entries))
+                .collect()
+        })
+        .await
     }
 }
 
@@ -785,6 +798,22 @@ impl ParquetMetadataLoader {
         .await
     }
 
+    pub(crate) async fn load_all_page_indexes(
+        &self,
+        metadata: Arc<ParquetMetaData>,
+        tail: Option<(Range<u64>, Bytes)>,
+        io: &mut IoCx<'_>,
+    ) -> VortexResult<Arc<ParquetMetaData>> {
+        self.decode(io, tail, move |len| {
+            Ok(ParquetMetaDataPushDecoder::try_new_with_metadata(
+                len,
+                Arc::unwrap_or_clone(metadata),
+            )?
+            .with_page_index_policy(PageIndexPolicy::Optional))
+        })
+        .await
+    }
+
     pub(crate) async fn load_page_indexes_with_tail(
         &self,
         metadata: Arc<ParquetMetaData>,
@@ -935,27 +964,36 @@ impl ParquetMetadataLoader {
         session: &VortexSession,
         io: &mut IoCx<'_>,
     ) -> VortexResult<(Arc<ParquetMetaData>, ParquetSchemaMap, Vec<usize>)> {
-        let schema_map =
-            ParquetSchemaMap::for_scan(&base_meta, cols, conjuncts, extra_indexed_cols, session)?;
-
-        // Only resident facts can reject groups during file discovery.
-        let surviving_rgs =
-            ParquetStatsExtractor::prune_row_groups(&base_meta, &schema_map, conjuncts, session)?;
-        if surviving_rgs.is_empty() {
-            return Ok((base_meta, schema_map, surviving_rgs));
-        }
-
-        let Some(leaves) = PageIndexLeaves::for_scan(
-            &base_meta,
-            &schema_map,
-            PageIndexScan {
-                cols,
-                conjuncts,
-                extra_indexed_cols,
-                load_offset_index,
-                surviving_row_groups: surviving_rgs.len(),
-            },
-        ) else {
+        let cols = cols.clone();
+        let conjuncts = conjuncts.to_vec();
+        let extra = extra_indexed_cols.to_vec();
+        let session = session.clone();
+        let (base_meta, schema_map, surviving_rgs, leaves) = io
+            .compute(move |_| {
+                let schema_map =
+                    ParquetSchemaMap::for_scan(&base_meta, &cols, &conjuncts, &extra, &session)?;
+                // Only resident facts can reject groups during file discovery.
+                let groups = ParquetStatsExtractor::prune_row_groups(
+                    &base_meta,
+                    &schema_map,
+                    &conjuncts,
+                    &session,
+                )?;
+                let leaves = PageIndexLeaves::for_scan(
+                    &base_meta,
+                    &schema_map,
+                    PageIndexScan {
+                        cols: &cols,
+                        conjuncts: &conjuncts,
+                        extra_indexed_cols: &extra,
+                        load_offset_index,
+                        surviving_row_groups: groups.len(),
+                    },
+                );
+                Ok((base_meta, schema_map, groups, leaves))
+            })
+            .await?;
+        let Some(leaves) = leaves else {
             return Ok((base_meta, schema_map, surviving_rgs));
         };
 

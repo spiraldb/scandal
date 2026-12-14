@@ -4,6 +4,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
+use futures::future::BoxFuture;
 use vortex_array::ArrayRef;
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
@@ -12,8 +13,8 @@ use vortex_error::{VortexResult, vortex_bail};
 use crate::compile::ZoneStats;
 use crate::format::{FileZone, FileZones, ZoneAnswers};
 use crate::plan::{
-    AggRequest, DynamicExprUpdates, MetadataRequest, ResidentAggregates, ValueBound, ZoneBounds,
-    ZoneSelection, ZoneSource, ZoneStatRequest,
+    AggRequest, DynamicExprUpdates, IoCx, MetadataRequest, ResidentAggregates, ValueBound,
+    ZoneBounds, ZoneSelection, ZoneSource, ZoneStatRequest,
 };
 
 /// Immutable statistics projected onto one source's physical zones. A missing
@@ -26,6 +27,39 @@ pub struct ZoneFacts {
 }
 
 impl ZoneFacts {
+    /// Bind resident statistics as one CPU operation. Use this in
+    /// [ZoneSource::bind_zone_stats] when obtaining the facts themselves
+    /// may decode a table. Never combine columns from different partitions.
+    pub(crate) fn bind_batch(
+        source: Arc<dyn ZoneSource>,
+        requests: &[ZoneStatRequest<'_>],
+        io: &IoCx<'_>,
+    ) -> BoxFuture<'static, VortexResult<Vec<Option<ArrayRef>>>> {
+        let requests: Vec<_> = requests
+            .iter()
+            .map(|r| (r.input.clone(), r.agg.clone(), r.stat_dtype.clone()))
+            .collect();
+        Box::pin(io.compute(move |_| {
+            let bounds = source.zone_bounds();
+            requests
+                .iter()
+                .map(|(input, agg, stat_dtype)| {
+                    let Some(facts) = source.resident_zone_facts(Some(input))? else {
+                        return Ok(None);
+                    };
+                    if !facts.matches_bounds(&bounds) {
+                        return Ok(None);
+                    }
+                    facts.bind(ZoneStatRequest {
+                        input,
+                        agg,
+                        stat_dtype,
+                    })
+                })
+                .collect()
+        }))
+    }
+
     /// Evaluate an ordered batch over a source whose exact answers come
     /// entirely from resident facts. Acquire and validate the physical
     /// partition on the CPU executor, including any window projection.

@@ -11,7 +11,7 @@ use vortex_error::VortexResult;
 use vortex_layout::segments::SegmentSource;
 
 use super::{VortexFileNode, VortexScanParams};
-use crate::stats::{VortexFileZoneSource, VortexZonePruner, VortexZoneSource};
+use crate::stats::{PrunedWindows, VortexFileZoneSource, VortexZonePruner, VortexZoneSource};
 use crate::{
     StructLowerer, UnreachableSegmentSource, VortexLowerCx, VortexLowererRegistry,
     VortexPlanBuilder, VortexSharedState,
@@ -23,13 +23,6 @@ const ROWS_PER_PRUNED_ZONE: u64 = 8_192;
 static BUILTIN_LOWERERS: LazyLock<VortexLowererRegistry> =
     LazyLock::new(VortexLowererRegistry::with_builtins);
 
-/// The row windows that survive open-time pruning.
-struct Pruned {
-    windows: Vec<Range<u64>>,
-    rows: u64,
-    dynamic_zones_pruned: u64,
-}
-
 impl VortexFileNode {
     /// Plans a scan laid out by `params`, returning the plan and the zones dynamic conjuncts
     /// pruned.
@@ -39,8 +32,7 @@ impl VortexFileNode {
         params: &VortexScanParams<'_>,
         io: &mut IoCx<'_>,
     ) -> VortexResult<(Arc<Plan>, u64)> {
-        let pruned = self.prune(object, params, io).await?;
-        let dyn_pruned = pruned.dynamic_zones_pruned;
+        let (pruned, dyn_pruned) = self.prune(object, params, io).await?;
         if pruned.windows.is_empty() {
             return Ok((self.empty_plan(), dyn_pruned));
         }
@@ -142,13 +134,13 @@ impl VortexFileNode {
         object: ObjectId,
         params: &VortexScanParams<'_>,
         io: &mut IoCx<'_>,
-    ) -> VortexResult<Pruned> {
+    ) -> VortexResult<(PrunedWindows, u64)> {
         let full_rows = self.footer.layout().row_count();
         let has_dyn = params.has_open_dynamic_conjuncts;
         let static_rows = if !has_dyn || params.static_conjuncts.is_empty() {
             full_rows
         } else {
-            let windows = VortexZonePruner::prune_windows_cached(
+            VortexZonePruner::prune_for_scan(
                 &self.footer,
                 params.static_conjuncts,
                 &self.zone_segments,
@@ -157,13 +149,13 @@ impl VortexFileNode {
                 &self.session,
                 io,
             )
-            .await?;
-            window_rows(&windows)
+            .await?
+            .rows
         };
-        let windows = if params.open_conjuncts.is_empty() {
-            std::iter::once(0..full_rows).collect()
+        let pruned = if params.open_conjuncts.is_empty() {
+            PrunedWindows::all(full_rows)
         } else {
-            VortexZonePruner::prune_windows_cached(
+            VortexZonePruner::prune_for_scan(
                 &self.footer,
                 params.open_conjuncts,
                 &self.zone_segments,
@@ -174,17 +166,12 @@ impl VortexFileNode {
             )
             .await?
         };
-        let rows = window_rows(&windows);
-        let dynamic_zones_pruned = if has_dyn && static_rows > rows {
-            ((static_rows - rows) / ROWS_PER_PRUNED_ZONE).max(1)
+        let dynamic_zones_pruned = if has_dyn && static_rows > pruned.rows {
+            ((static_rows - pruned.rows) / ROWS_PER_PRUNED_ZONE).max(1)
         } else {
             0
         };
-        Ok(Pruned {
-            windows,
-            rows,
-            dynamic_zones_pruned,
-        })
+        Ok((pruned, dynamic_zones_pruned))
     }
 
     fn lower_cx(
@@ -193,7 +180,7 @@ impl VortexFileNode {
         params: &VortexScanParams<'_>,
         io: &IoCx<'_>,
     ) -> VortexLowerCx {
-        let state = VortexSharedState::with_preloaded_segments((*self.zone_segments).clone())
+        let state = VortexSharedState::with_shared_segments(Arc::clone(&self.zone_segments))
             .with_zone_stats_cache(Arc::clone(&self.zone_stats))
             .with_defer_canonical(true)
             .with_expected_workers(params.expected_workers);
@@ -242,10 +229,6 @@ impl VortexFileNode {
         }
         Plan::try_from_partitions(self.footer.layout().dtype().clone(), children)
     }
-}
-
-fn window_rows(windows: &[Range<u64>]) -> u64 {
-    windows.iter().map(|w| w.end.saturating_sub(w.start)).sum()
 }
 
 /// Intersects each surviving window with the file's natural chunks.

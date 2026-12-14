@@ -49,10 +49,11 @@ impl DeleteSource for DuckDbDeleteSource {
     fn fetch_deleted(
         &self,
         surviving: &RowSet,
-        _io: &mut IoCx<'_>,
+        io: &mut IoCx<'_>,
     ) -> BoxFuture<'_, VortexResult<RowSet>> {
-        let out = self.deleted_rows.intersect(surviving);
-        Box::pin(async move { Ok(out) })
+        let deleted = self.deleted_rows.clone();
+        let surviving = surviving.clone();
+        Box::pin(io.compute(move |_| Ok(deleted.intersect(&surviving))))
     }
 }
 

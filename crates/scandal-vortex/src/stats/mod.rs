@@ -24,6 +24,7 @@ use scandal::plan::{IoCx, Plan};
 
 use crate::registry::{VortexLayoutLowerer, VortexLowerCx};
 
+pub(crate) use pruner::PrunedWindows;
 pub use pruner::VortexZonePruner;
 pub use source::{VortexFileZoneSource, VortexZoneSource};
 
