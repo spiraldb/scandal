@@ -16,5 +16,6 @@
 5. **High-Signal Testing Only**:
    - Ban trivial getter tests, mock tautologies, and duplicate happy-path cases.
    - Invest in differential property tests on `kernel/` against brute-force oracles across skewed selectivities (`0%`, `0.1%`, `50%`, `99.9%`, `100%`), explicit state-machine + `S0`–`S9` edge-case fault tests, and Loom tests for `Cursor`, `FlightTable`, and `Waiter` (gated on `all(loom, feature = "loom")`: run with `RUSTFLAGS="--cfg loom"` and `--features loom`).
+   - Before reporting a change to scan/split/io/probe/merge as clean, run `SCANDAL_CASE_COUNT=2000` of `generated_cases` (about 20–30 s; see `docs/SCAN_TESTING.md`) and add any failure as a regression JSON.
 6. **File Hygiene**:
    - Keep files focused (~150–400 LOC), module-level `use` imports only, and promote `foo.rs` to `foo/mod.rs` + `foo/tests.rs` as tests grow.

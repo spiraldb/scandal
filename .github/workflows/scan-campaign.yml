@@ -23,7 +23,7 @@ jobs:
       matrix:
         shard: ${{ fromJSON(github.event_name == 'push' && '[0]' || '[0,1,2,3]') }}
     runs-on: runs-on=${{ github.run_id }}-${{ github.run_attempt }}-scan-${{ matrix.shard }}/family=c8a+m8a/cpu=8/image=ubuntu24-full-x64/spot=false/extras=s3-cache/volume=80gb
-    timeout-minutes: 50
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -31,13 +31,17 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with:
           cache-key: workspace
-      - name: Run bounded shard
-        timeout-minutes: 40
+      # Each run number owns a million seeds: nightly shards 0-3 take 100,000
+      # each from offset 0, develop 20,000 from offset 400,000.
+      - name: Run seed range
+        timeout-minutes: 100
         env:
           SCANDAL_CASE_DIR: ${{ runner.temp }}/execution
           SHARD: ${{ matrix.shard }}
-          MODE: ${{ github.event_name == 'push' && 'develop' || 'nightly' }}
-        run: scripts/scan-campaign.sh "$MODE"
+          PUSH: ${{ github.event_name == 'push' }}
+        run: |
+          if [[ $PUSH == true ]]; then offset=400000 count=20000; else offset=$((SHARD * 100000)) count=100000; fi
+          scripts/scan-campaign.sh range $((GITHUB_RUN_NUMBER * 1000000 + offset)) "$count"
       - name: Retain ranges, counters and replay files
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
