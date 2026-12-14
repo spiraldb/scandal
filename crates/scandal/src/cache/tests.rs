@@ -41,7 +41,7 @@ use super::{
 };
 #[cfg(feature = "tokio")]
 use super::{CacheWritePayload, MemoryKvCache, NullKvCache, ScanKvCache};
-use crate::compile::ScanProgram;
+use crate::operator::scan::ScanRequest;
 
 fn test_session() -> VortexSession {
     let session = VortexSession::empty();
@@ -140,31 +140,23 @@ fn canonical_fingerprinting_commutativity_types_versions_and_dynamic_rejection()
     let pred_a = gt(col("a"), lit(10_i32)).bind(&root_dt)?;
     let pred_b = lt(col("b"), lit(500_i64)).bind(&root_dt)?;
     let pred_c = eq(col("c"), lit("urgent")).bind(&root_dt)?;
-    let emit_proj = ScanProgram::compile_emit(None, Emit::project_fields(&root_dt, ["a", "c"])?);
-
-    let k_abc = CanonicalFingerprint::scan_result_key(
-        &plan_v1,
-        &[pred_a.clone(), pred_b.clone(), pred_c.clone()],
-        &emit_proj,
-        &root_dt,
-    )
-    .expect("static scan_result_key");
-    let k_cba = CanonicalFingerprint::scan_result_key(
-        &plan_v1,
-        &[pred_c.clone(), pred_b.clone(), pred_a.clone()],
-        &emit_proj,
-        &root_dt,
-    )
-    .expect("reordered scan_result_key");
+    let emit_proj = Emit::project_fields(&root_dt, ["a", "c"])?;
     let nested_and = bound::and(pred_b.clone(), bound::and(pred_c.clone(), pred_a.clone()));
-    let k_nested = CanonicalFingerprint::scan_result_key(
-        &plan_v1,
-        std::slice::from_ref(&nested_and),
-        &emit_proj,
-        &root_dt,
-    )
-    .expect("nested AND scan_result_key");
-
+    let request = ScanRequest::new(Some(nested_and), emit_proj.clone());
+    let k_nested = CanonicalFingerprint::scan_result_key(&plan_v1, &request, &root_dt)
+        .expect("nested AND scan_result_key");
+    let residual = |filters: &[crate::plan::BoundExpression]| {
+        CanonicalFingerprint::residual_result_key(
+            &plan_v1,
+            filters.iter(),
+            &request.program,
+            &root_dt,
+        )
+        .expect("static residual key")
+    };
+    let k_abc = residual(&[pred_a.clone(), pred_b.clone(), pred_c.clone()]);
+    let k_cba = residual(&[pred_c.clone(), pred_b.clone(), pred_a.clone()]);
+    assert_ne!(k_nested, residual(&[pred_a.clone(), pred_b.clone()]));
     assert_eq!(k_abc.namespace, CacheNamespace::ScanResult);
     assert_eq!(k_abc, k_cba);
     assert_eq!(k_abc, k_nested);
@@ -179,32 +171,24 @@ fn canonical_fingerprinting_commutativity_types_versions_and_dynamic_rejection()
     );
 
     // 2. Different literal types (`i32(42)` vs `i64(42)`) and `-0.0` vs `+0.0` MUST produce distinct keys!
-    let proj_lit_i32 = ScanProgram::compile_emit(None, Emit::Project(lit(42_i32).bind(&root_dt)?));
-    let proj_lit_i64 = ScanProgram::compile_emit(None, Emit::Project(lit(42_i64).bind(&root_dt)?));
+    let proj_lit_i32 = ScanRequest::new(None, Emit::Project(lit(42_i32).bind(&root_dt)?));
+    let proj_lit_i64 = ScanRequest::new(None, Emit::Project(lit(42_i64).bind(&root_dt)?));
     assert_ne!(
-        CanonicalFingerprint::scan_result_key(&plan_v1, &[], &proj_lit_i32, &root_dt),
-        CanonicalFingerprint::scan_result_key(&plan_v1, &[], &proj_lit_i64, &root_dt),
+        CanonicalFingerprint::scan_result_key(&plan_v1, &proj_lit_i32, &root_dt),
+        CanonicalFingerprint::scan_result_key(&plan_v1, &proj_lit_i64, &root_dt),
         "i32(42) and i64(42) literals must never collide"
     );
 
-    let proj_neg_zero =
-        ScanProgram::compile_emit(None, Emit::Project(lit(-0.0_f64).bind(&root_dt)?));
-    let proj_pos_zero =
-        ScanProgram::compile_emit(None, Emit::Project(lit(0.0_f64).bind(&root_dt)?));
+    let proj_neg_zero = ScanRequest::new(None, Emit::Project(lit(-0.0_f64).bind(&root_dt)?));
+    let proj_pos_zero = ScanRequest::new(None, Emit::Project(lit(0.0_f64).bind(&root_dt)?));
     assert_ne!(
-        CanonicalFingerprint::scan_result_key(&plan_v1, &[], &proj_neg_zero, &root_dt),
-        CanonicalFingerprint::scan_result_key(&plan_v1, &[], &proj_pos_zero, &root_dt),
+        CanonicalFingerprint::scan_result_key(&plan_v1, &proj_neg_zero, &root_dt),
+        CanonicalFingerprint::scan_result_key(&plan_v1, &proj_pos_zero, &root_dt),
         "-0.0 and +0.0 literals must have distinct IEEE-754 bit fingerprints"
     );
 
     // 3. Version change and delete-digest change produce distinct keys.
-    let k_v2 = CanonicalFingerprint::scan_result_key(
-        &plan_v2,
-        std::slice::from_ref(&pred_a),
-        &emit_proj,
-        &root_dt,
-    )
-    .expect("v2 key");
+    let k_v2 = CanonicalFingerprint::scan_result_key(&plan_v2, &request, &root_dt).expect("v2 key");
     assert_ne!(k_abc, k_v2);
 
     let del_rs_1 = RowSet::from_indices(vec![5, 19, 42]);
@@ -227,6 +211,18 @@ fn canonical_fingerprinting_commutativity_types_versions_and_dynamic_rejection()
         CanonicalFingerprint::conjunct_key(&plan_with_del, &pred_a, &root_dt)
     );
 
+    // An unbound request cannot infer placement from a plan identity, even
+    // when the delete source exposes its own digest.
+    for digest in [None, Some([0xAB; 32])] {
+        let pending = request
+            .clone()
+            .with_deletes(Arc::new(StubDeletes { digest }));
+        assert!(CanonicalFingerprint::scan_result_key(&plan_v1, &pending, &root_dt).is_none());
+    }
+    let bound = CanonicalFingerprint::scan_result_key(&plan_with_del, &request, &root_dt)
+        .expect("bound deletes belong to the plan identity");
+    assert_ne!(bound, k_abc);
+
     // 4. Aggregate emit routes to `CacheNamespace::AggregatePartial`.
     let sum_req = AggRequest::column(
         &root_dt,
@@ -235,8 +231,10 @@ fn canonical_fingerprinting_commutativity_types_versions_and_dynamic_rejection()
     )?;
     let agg_key = CanonicalFingerprint::scan_result_key(
         &plan_v1,
-        std::slice::from_ref(&pred_a),
-        &ScanProgram::compile_aggregates(None, vec![AggRequest::row_count(), sum_req]),
+        &ScanRequest::new(
+            Some(pred_a.clone()),
+            Emit::scalar_aggregate(vec![AggRequest::row_count(), sum_req]),
+        ),
         &root_dt,
     )
     .expect("agg key");
@@ -246,17 +244,23 @@ fn canonical_fingerprinting_commutativity_types_versions_and_dynamic_rejection()
         lit(0.1_f64).bind(&root_dt)?,
         SumV2.bind(NumericalAggregateOpts::default()),
     );
-    let strict = ScanProgram::compile_aggregates(None, vec![fp]);
+    let strict = ScanRequest::new(None, Emit::scalar_aggregate(vec![fp]));
     let loose = strict
         .clone()
         .with_reorderable_aggregates(AggRequest::is_floating_sum);
-    let key = |request: &ScanProgram| {
-        CanonicalFingerprint::scan_result_key(&plan_v1, &[], request, &root_dt)
+    let key = |request: &ScanRequest| {
+        CanonicalFingerprint::scan_result_key(&plan_v1, request, &root_dt)
             .expect("cacheable reduction")
     };
     assert_ne!(key(&strict), key(&loose));
-    assert_eq!(key(&loose), key(&loose.with_filter(None)));
-    assert_eq!(key(&strict), key(&loose.with_emit(strict.emit().clone())));
+    assert_eq!(
+        key(&loose),
+        key(&loose.clone().with_skip_unselective_dynamic(true))
+    );
+    assert_eq!(
+        key(&strict),
+        key(&loose.with_reorderable_aggregates(|_| false))
+    );
 
     // 5. Dynamic expressions (`DynamicExpression` and `DynamicComparison`) MUST return `false` / `None`.
     let dyn_expr = dynamic_expression(
@@ -277,10 +281,11 @@ fn canonical_fingerprinting_commutativity_types_versions_and_dynamic_rejection()
     assert!(!CanonicalFingerprint::is_cacheable_expr(&dyn_cmp));
     assert!(CanonicalFingerprint::conjunct_key(&plan_v1, &dyn_expr, &root_dt).is_none());
     assert!(CanonicalFingerprint::conjunct_key(&plan_v1, &dyn_cmp, &root_dt).is_none());
-    assert!(
-        CanonicalFingerprint::scan_result_key(&plan_v1, &[pred_a, dyn_expr], &emit_proj, &root_dt)
-            .is_none()
-    );
+    let filtered = ScanRequest::new(Some(bound::and(pred_a, dyn_expr)), emit_proj);
+    let projected = ScanRequest::new(None, Emit::Project(dyn_cmp));
+    for request in [filtered, projected] {
+        assert!(CanonicalFingerprint::scan_result_key(&plan_v1, &request, &root_dt).is_none());
+    }
     Ok(())
 }
 

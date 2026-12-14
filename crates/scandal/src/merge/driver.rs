@@ -23,7 +23,7 @@ use crate::plan::{ColMask, FieldId, Plan};
 use crate::probe::sorted::key_spans::{KeySpanInputs, KeySpanReadPlan, PendingKeySpanReads};
 
 use super::cluster::MergeRunCursor;
-use super::compute::{Computed, KeyInputs};
+use super::compute::{KeyInputs, MergeOutput};
 use super::key::MergeKey;
 use super::overlap::Overlap;
 use super::plan_io::MergePlanIo;
@@ -40,7 +40,7 @@ enum MergeWave<K> {
     Keys(Pending<(Overlap<K>, Vec<Option<OrderedWindow>>)>),
     Payloads(Pending<MergeSelection>),
     Computing,
-    Ready(Computed<K>),
+    Ready(MergeOutput<K>),
     Done,
 }
 
@@ -70,7 +70,7 @@ pub struct Merge<K = i64> {
     wave: MergeWave<K>,
     next: Box<ReadScope>,
     canonical_slots: Arc<CanonicalSlots>,
-    compute: SerialCompute<Computed<K>>,
+    compute: SerialCompute<MergeOutput<K>>,
     stats: MergeStats,
 }
 
@@ -427,7 +427,7 @@ impl<K: MergeKey> Merge<K> {
                         return Ok(MergeProgress::Compute(self.compute.issue(move |ctx| {
                             selection
                                 .assemble(&projection, mode, &buffers, &slots, ctx)
-                                .map(Computed::Batch)
+                                .map(MergeOutput::Batch)
                         })));
                     }
                 },
@@ -435,9 +435,9 @@ impl<K: MergeKey> Merge<K> {
         }
     }
 
-    fn resume(&mut self, result: Computed<K>) -> VortexResult<Option<MergeProgress>> {
+    fn resume(&mut self, result: MergeOutput<K>) -> VortexResult<Option<MergeProgress>> {
         match result {
-            Computed::Window {
+            MergeOutput::Window {
                 planner,
                 window,
                 metadata,
@@ -478,7 +478,7 @@ impl<K: MergeKey> Merge<K> {
                     }
                 }
             }
-            Computed::Keys {
+            MergeOutput::Keys {
                 overlap,
                 payload,
                 stats,
@@ -496,7 +496,7 @@ impl<K: MergeKey> Merge<K> {
                     self.overlap.is_some(),
                 ));
             }
-            Computed::Batch(batch) => {
+            MergeOutput::Batch(batch) => {
                 self.stats.merged_windows += 1;
                 self.stats.rows_emitted += batch.len() as u64;
                 return Ok(Some(MergeProgress::Batch(batch)));
@@ -527,7 +527,7 @@ impl<K: MergeKey> Merge<K> {
                 planner.install(inputs.decode(order)?);
             }
             let window = planner.prepare(active, page_rows, &projection)?;
-            Ok(Computed::Window {
+            Ok(MergeOutput::Window {
                 planner,
                 window,
                 metadata,

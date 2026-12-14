@@ -658,8 +658,6 @@ impl ScandalExec {
                 all_preds.push(pred);
             }
         }
-        let proj_mask =
-            ColMask::from_indices(self.projection.iter().copied().map(FieldId).collect());
         let is_static_unmasked = custom_compile_request.is_none()
             && all_preds.len() == self.pushed_predicates.len()
             && self.nested_field_masks.is_none();
@@ -692,9 +690,16 @@ impl ScandalExec {
                     )
                 })
             } else if let Some(ref masks) = self.nested_field_masks {
-                ScanRequest::project_masks(dtype, filter, masks)
+                ScanRequest::project_masks_with_session(dtype, filter, masks, &self.vortex_session)
             } else {
-                ScanRequest::project_columns(dtype, filter, proj_mask.clone())
+                let columns =
+                    ColMask::from_indices(self.projection.iter().copied().map(FieldId).collect());
+                ScanRequest::project_columns_with_session(
+                    dtype,
+                    filter,
+                    columns,
+                    &self.vortex_session,
+                )
             }
             .map_err(vortex_to_df_err)?;
             Ok(compiled.with_skip_unselective_dynamic(true))

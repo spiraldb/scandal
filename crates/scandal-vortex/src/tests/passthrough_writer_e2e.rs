@@ -69,7 +69,6 @@ use vortex_layout::session::LayoutSession;
 use vortex_session::VortexSession;
 
 use crate::{VortexMergeExt, VortexPassthroughWriter, VortexPlanBuilder};
-use scandal::compile::ScanProgram;
 use scandal::host::{HostIoDriver, LocalFileDriver, MemoryObjectDriver};
 use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::kernel::{DuplicateKeyPolicy, SortOrder, ZoneKeySpan};
@@ -395,7 +394,7 @@ async fn read_with_scandal_vortex(
             bound::lt_eq(bound::col("key", root_dt.clone()), bound::lit(hi)),
         )
     });
-    let program = Arc::new(ScanProgram::compile(&root_dt, pred, ColMask::all())?);
+    let request = ScanRequest::project_columns(&root_dt, pred, ColMask::all())?;
 
     let scope = scheduler.scope();
     let mut io_sess = scope.session();
@@ -405,7 +404,11 @@ async fn read_with_scandal_vortex(
     let mut open_fut = Box::pin(async {
         let mut node_io = IoCx::new(&scope, &mut io_sess);
         builder
-            .open_pruned_sans_io(Some(file_len), program.conjuncts(), &mut node_io)
+            .open_pruned_sans_io(
+                Some(file_len),
+                request.for_expansion(session).open_conjuncts(),
+                &mut node_io,
+            )
             .await
     });
     let (_footer, plan) = loop {
@@ -423,14 +426,9 @@ async fn read_with_scandal_vortex(
 
     let gets_after_open = driver.total_gets();
     let scan = Arc::new(
-        Scan::builder_with_scheduler(
-            plan,
-            ScanRequest::from(program),
-            Arc::clone(&scheduler),
-            ScanOrder::RowOrdered,
-        )?
-        .with_session(session.clone())
-        .start(),
+        Scan::builder_with_scheduler(plan, request, Arc::clone(&scheduler), ScanOrder::RowOrdered)?
+            .with_session(session.clone())
+            .start(),
     );
     let mut w = scan.worker();
     let mut ctx = session.create_execution_ctx();

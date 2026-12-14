@@ -24,6 +24,7 @@ use vortex_functions::lower_bound::{LowerBound as LowerBoundFn, LowerBoundKind};
 use crate::compile::{ScanProgram, program::PartialMergeStrategy};
 use crate::io::ObjectIdentity;
 use crate::kernel::RowSet;
+use crate::operator::scan::ScanRequest;
 use crate::plan::{AggRequest, DynamicExprUpdates, Emit, UnnestNullHandling, UnnestSpec};
 
 use super::{CacheKey, CacheNamespace};
@@ -158,9 +159,13 @@ impl CanonicalFingerprint {
         ))
     }
 
-    /// Fingerprints a full scan or aggregate request `(plan_id, static_conjuncts, emit, root_dtype)`
+    /// Fingerprints all compiled predicates and the normalized output of a request
     /// into [`CacheNamespace::AggregatePartial`] (for scalar aggregates) or
     /// [`CacheNamespace::ScanResult`] (for projections, grouped partials and `Unnest`).
+    ///
+    /// Dynamic expressions and file-relative deletes awaiting placement have
+    /// no stable result key. A plan with stored deletes includes their digest
+    /// in its identity after the format binds them to the physical rows.
     ///
     /// Flattens top-level `BooleanOperator::And` trees and sorts individual conjunct digests
     /// lexicographically + deduplicates them so `WHERE a AND b` and `WHERE b AND a` always map to
@@ -168,7 +173,27 @@ impl CanonicalFingerprint {
     #[must_use]
     pub fn scan_result_key(
         plan_id: &PlanCacheIdentity,
-        static_conjuncts: &[BoundExpression],
+        request: &ScanRequest,
+        root_dtype: &DType,
+    ) -> Option<CacheKey> {
+        // A request-level delete has file coordinates. Its extent and
+        // relationship to this plan are unknown until expansion.
+        if request.deletes.is_some() {
+            return None;
+        }
+        let program = &request.program;
+        Self::residual_result_key(
+            plan_id,
+            program.conjuncts().iter().map(|c| &c.eval),
+            program,
+            root_dtype,
+        )
+    }
+
+    /// Only the worker can discharge predicates using local evidence.
+    pub(crate) fn residual_result_key<'a>(
+        plan_id: &PlanCacheIdentity,
+        static_conjuncts: impl ExactSizeIterator<Item = &'a BoundExpression>,
         request: &ScanProgram,
         root_dtype: &DType,
     ) -> Option<CacheKey> {

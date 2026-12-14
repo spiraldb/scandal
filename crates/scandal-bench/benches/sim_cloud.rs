@@ -41,7 +41,6 @@ use parquet::arrow::arrow_reader::{ArrowPredicateFn, ArrowReaderOptions, RowFilt
 )]
 use parquet::arrow::async_reader::{ParquetObjectReader, ParquetRecordBatchStreamBuilder};
 use parquet::file::metadata::PageIndexPolicy;
-use scandal::compile::ScanProgram;
 use scandal::format::{FileFormat, ScanHints};
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
@@ -53,7 +52,7 @@ use scandal::{
     IoIntent, IoLimits, IoRequest, IoScheduler, LeafNode, ObjectId, ObjectIdentity, ObjectSpec,
     PhysicalReadResult, Plan, ReadBuffers, ReadHint, ReadTarget, RowSet,
 };
-use scandal_bench::open::expand_program;
+use scandal_bench::open::expand_request;
 use scandal_bench::{
     ClientMetrics, DatasetGen, DatasetKind, HttpRangeObjectStore, HttpRangeProxyServer,
     ScandalRunner, SimObjectStore, ToxicConfig,
@@ -858,10 +857,10 @@ fn print_rung2_row(
     );
 }
 
-fn build_pre_open_scandal_program(
+fn build_pre_open_scandal_request(
     spec: &Rung2QuerySpec,
     proj_mask: &ColMask,
-) -> BenchResult<Option<Arc<ScanProgram>>> {
+) -> BenchResult<Option<ScanRequest>> {
     match spec.filter {
         Rung2Filter::None => Ok(None),
         Rung2Filter::LineitemShipDiscount => {
@@ -876,11 +875,11 @@ fn build_pre_open_scandal_program(
                 ),
             )
             .bind(&dt)?;
-            Ok(Some(Arc::new(ScanProgram::compile(
+            Ok(Some(ScanRequest::project_columns(
                 &dt,
                 Some(flt),
                 proj_mask.clone(),
-            )?)))
+            )?))
         }
         Rung2Filter::ClickbenchLikeVortex => {
             let dt = DatasetGen::clickbench_dtype();
@@ -889,11 +888,11 @@ fn build_pre_open_scandal_program(
                 like(col("URL"), lit("%vortex%")),
             )
             .bind(&dt)?;
-            Ok(Some(Arc::new(ScanProgram::compile(
+            Ok(Some(ScanRequest::project_columns(
                 &dt,
                 Some(flt),
                 proj_mask.clone(),
-            )?)))
+            )?))
         }
     }
 }
@@ -1056,7 +1055,7 @@ async fn run_scandal_parquet_once(
         Some(file_len),
     );
     let proj_mask = ColMask::from_indices(spec.project_cols.iter().map(|&c| FieldId(c)).collect());
-    let pre_program = build_pre_open_scandal_program(spec, &proj_mask)?;
+    let pre_request = build_pre_open_scandal_request(spec, &proj_mask)?;
 
     let open_scope = scheduler.scope();
     let mut open_sess = open_scope.session();
@@ -1065,10 +1064,10 @@ async fn run_scandal_parquet_once(
         let format = ParquetFormat::new(session.clone());
         let open_fut = async {
             let node = format.open(&obj_spec, &mut node_io).await?;
-            expand_program(
+            expand_request(
                 node.as_ref(),
                 session,
-                pre_program,
+                pre_request,
                 proj_mask,
                 ScanHints {
                     target_morsel_rows: Some(65_536),
@@ -1113,7 +1112,7 @@ async fn run_scandal_vortex_once(
     let scheduler = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
     let obj_spec = ObjectSpec::object_storage(location.as_ref(), None);
     let proj_mask = ColMask::from_indices(spec.project_cols.iter().map(|&c| FieldId(c)).collect());
-    let pre_program = build_pre_open_scandal_program(spec, &proj_mask)?;
+    let pre_request = build_pre_open_scandal_request(spec, &proj_mask)?;
 
     let open_scope = scheduler.scope();
     let mut open_sess = open_scope.session();
@@ -1121,10 +1120,10 @@ async fn run_scandal_vortex_once(
         let mut node_io = IoCx::new(&open_scope, &mut open_sess);
         let open_fut = async {
             let node = VortexFileNode::open(&obj_spec, session.clone(), &mut node_io).await?;
-            let (request, plan) = expand_program(
+            let (request, plan) = expand_request(
                 &node,
                 session,
-                pre_program,
+                pre_request,
                 proj_mask,
                 ScanHints::default(),
                 &mut node_io,

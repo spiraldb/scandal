@@ -73,7 +73,7 @@ use vortex_session::VortexSession;
 use crate::{
     FlatLowerer, VortexLayoutLowerer, VortexLazyTableFile, VortexLowerCx, VortexLowererRegistry,
 };
-use scandal::compile::{ScanProgram, ZoneStats};
+use scandal::compile::ZoneStats;
 use scandal::host::{HostIoDriver, MemoryObjectDriver};
 use scandal::io::{IoLimits, IoRequest, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::operator::scan::ScanRequest;
@@ -612,14 +612,14 @@ fn custom_vortex_layout_lowerer_runs_through_scan_splitter_and_host_stream_dynam
     let root_dt = custom_plan.dtype().clone();
     let split_filter = bound::gt_eq(bound::col("id", root_dt.clone()), bound::lit(11_536_i64));
     // Project ONLY `[FieldId(0), FieldId(2)]` — `FieldId(1)` (`unprojected_col`) must NEVER be lowered!
-    let program_split = Arc::new(ScanProgram::compile(
+    let request_split = ScanRequest::project_columns(
         &root_dt,
         Some(split_filter),
         ColMask::from_indices(vec![FieldId(0), FieldId(2)]),
-    )?);
+    )?;
 
     let mut splitter = Scan::splitter(Arc::clone(&custom_plan), 4)
-        .with_request(ScanRequest::from(Arc::clone(&program_split)))
+        .with_request(request_split.clone())
         .with_scheduler(Arc::clone(&scheduler));
     let splits = loop {
         match splitter.step()? {
@@ -652,7 +652,7 @@ fn custom_vortex_layout_lowerer_runs_through_scan_splitter_and_host_stream_dynam
     for sp in splits {
         let sp_scan = Arc::new(Scan::open_with_scheduler(
             sp.plan,
-            ScanRequest::from(Arc::clone(&program_split)),
+            request_split.clone(),
             Arc::clone(&scheduler),
             ScanOrder::RowOrdered,
         )?);
@@ -711,14 +711,14 @@ fn custom_vortex_layout_lowerer_runs_through_scan_splitter_and_host_stream_dynam
     )
     .bind(&root_dt)?;
 
-    let program_dyn = Arc::new(ScanProgram::compile(
+    let request_dyn = ScanRequest::project_columns(
         &root_dt,
         Some(dyn_pred),
         ColMask::from_indices(vec![FieldId(0), FieldId(2)]),
-    )?);
+    )?;
     let dyn_scan = Arc::new(Scan::open_with_scheduler(
         custom_plan,
-        ScanRequest::from(program_dyn),
+        request_dyn,
         Arc::clone(&scheduler),
         ScanOrder::RowOrdered,
     )?);

@@ -15,7 +15,6 @@ use vortex_array::aggregate_fn::fns::{max::Max, min::Min};
 use vortex_array::aggregate_fn::{AggregateFnVTableExt, NumericalAggregateOpts};
 use vortex_error::{VortexResult, vortex_err};
 
-use scandal::compile::ScanProgram;
 use scandal::format::{ScanHints, ScanRequirements, ZoneGrain};
 use scandal::io::{IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
 use scandal::operator::scan::ScanRequest;
@@ -136,17 +135,16 @@ impl File {
             bound::gt_eq(k(), bound::lit(lo)),
             bound::lt_eq(k(), bound::lit(hi)),
         );
-        let program = ScanProgram::compile(
+        let request = ScanRequest::project_columns(
             &dtype,
             Some(filter),
             ColMask::from_indices(vec![FieldId(1)]),
-        )?;
-        let request = ScanRequest::from(Arc::new(program))
-            .with_hints(ScanHints {
-                expected_workers: 4,
-                ..ScanHints::default()
-            })
-            .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
+        )?
+        .with_hints(ScanHints {
+            expected_workers: 4,
+            ..ScanHints::default()
+        })
+        .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
         let scope = self.scheduler.scope();
         let mut session = scope.session();
         let mut io = IoCx::new(&scope, &mut session);
@@ -161,8 +159,7 @@ impl File {
     /// Plans every row by row address, as top-k hydration does, returning the plan's morsel
     /// count and the reads planning took.
     fn plan_row_addresses(&self, file: &ParquetFile) -> VortexResult<(usize, usize)> {
-        let program = ScanProgram::compile(file.dtype(), None, ColMask::all())?;
-        let request = ScanRequest::from(Arc::new(program))
+        let request = ScanRequest::project_columns(file.dtype(), None, ColMask::all())?
             .with_requirements(ScanRequirements {
                 row_address: true,
                 ..ScanRequirements::default()
@@ -221,8 +218,7 @@ fn expansion_exposes_page_answers_only_for_their_file_domain() -> VortexResult<(
         for lower in [None, Some(GROUP_ROWS)] {
             let dtype = file.dtype();
             let filter = lower.map(|v| bound::gt_eq(bound::col("k", dtype.clone()), bound::lit(v)));
-            let query = ScanProgram::compile(dtype, filter, ColMask::all())?;
-            let request = ScanRequest::from(Arc::new(query))
+            let request = ScanRequest::project_columns(dtype, filter, ColMask::all())?
                 .with_requirements(ScanRequirements {
                     finest_zones: vec![FieldId(0)],
                     ..ScanRequirements::default()

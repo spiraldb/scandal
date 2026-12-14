@@ -54,8 +54,7 @@ use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
 use scandal::compile::{
-    DictPushdownCompiler, DictPushdownEligibility, EvidenceEvaluator, IneligibleReason,
-    ScanProgram, ZoneStats,
+    DictPushdownCompiler, DictPushdownEligibility, EvidenceEvaluator, IneligibleReason, ZoneStats,
 };
 use scandal::io::{
     ByteRead, FetchPriority, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectId, ObjectIdentity,
@@ -63,6 +62,7 @@ use scandal::io::{
 };
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
+use scandal::plan::Emit;
 use scandal::plan::{
     AggRequest, AggregateArgs, AggregateEmptyOptions, AggregateFnId, AggregateFnRef,
     AggregateFnVTable, AggregateFnVTableExt, Arity, BoundExpression, ChildName, ColMask, DecodeCx,
@@ -876,17 +876,13 @@ fn duckdb_checked_div_rejected_from_dict_pushdown_and_safe_on_unreferenced_zero(
         }),
     });
 
-    let program = Arc::new(ScanProgram::compile(
+    let request = ScanRequest::project_columns(
         &struct_dtype,
         Some(pred_div),
         ColMask::from_indices(vec![FieldId(1)]),
-    )?);
-    let scan = Scan::open_with_scheduler(
-        root_plan,
-        ScanRequest::from(Arc::clone(&program)),
-        scheduler,
-        ScanOrder::RowOrdered,
     )?;
+    let scan =
+        Scan::open_with_scheduler(root_plan, request.clone(), scheduler, ScanOrder::RowOrdered)?;
     let (batches, _, _) = drive_scan_sans_io(&scan)?;
     assert_eq!(batches.len(), 1);
     let mut ctx = make_exec_ctx();
@@ -919,12 +915,7 @@ fn duckdb_checked_div_rejected_from_dict_pushdown_and_safe_on_unreferenced_zero(
             c1: payload_plan2,
         }),
     });
-    let bad_scan = Scan::open_with_scheduler(
-        bad_root,
-        ScanRequest::from(program),
-        bad_sched,
-        ScanOrder::RowOrdered,
-    )?;
+    let bad_scan = Scan::open_with_scheduler(bad_root, request, bad_sched, ScanOrder::RowOrdered)?;
     let err = drive_scan_sans_io(&bad_scan).expect_err("live denom == 0 must fail");
     assert!(
         err.to_string().contains("Division by zero"),
@@ -961,11 +952,11 @@ fn clickhouse_ascii_lower_eq_pushes_to_dict_values_and_executes_in_emit_project(
         DictPushdownEligibility::Eligible(FieldId(0))
     );
 
-    let program_miss = Arc::new(ScanProgram::compile(
+    let request_miss = ScanRequest::project_columns(
         &struct_dtype,
         Some(pred_miss),
         ColMask::from_indices(vec![FieldId(1)]),
-    )?);
+    )?;
 
     // 2. `Plan::Dict` `all_false` -> `ClickHouseAsciiLowerEq` runs ONCE over `D = 4` dictionary
     //    values and short-circuits with **ZERO `codes` I/O and ZERO `payload` I/O**!
@@ -1009,12 +1000,8 @@ fn clickhouse_ascii_lower_eq_pushes_to_dict_values_and_executes_in_emit_project(
         }),
     });
 
-    let scan_miss = Scan::open_with_scheduler(
-        root_miss,
-        ScanRequest::from(program_miss),
-        sched_miss,
-        ScanOrder::RowOrdered,
-    )?;
+    let scan_miss =
+        Scan::open_with_scheduler(root_miss, request_miss, sched_miss, ScanOrder::RowOrdered)?;
     let (miss_batches, miss_phys_reads, _) = drive_scan_sans_io(&scan_miss)?;
     assert!(
         miss_batches.is_empty(),
@@ -1060,7 +1047,7 @@ fn clickhouse_ascii_lower_eq_pushes_to_dict_values_and_executes_in_emit_project(
     )
     .bind(&struct_dtype)?;
 
-    let program_hit = Arc::new(ScanProgram::compile_project(Some(pred_hit), proj_expr));
+    let request_hit = ScanRequest::new(Some(pred_hit), Emit::Project(proj_expr));
     let sched_hit = Arc::new(IoScheduler::new(IoLimits::default(), None));
     let obj_hit_vals = register_obj(&sched_hit, "mem://ch_hit_vals");
     let obj_hit_codes = register_obj(&sched_hit, "mem://ch_hit_codes");
@@ -1076,12 +1063,8 @@ fn clickhouse_ascii_lower_eq_pushes_to_dict_values_and_executes_in_emit_project(
             c1: payload_plan2,
         }),
     });
-    let scan_hit = Scan::open_with_scheduler(
-        root_hit,
-        ScanRequest::from(program_hit),
-        sched_hit,
-        ScanOrder::RowOrdered,
-    )?;
+    let scan_hit =
+        Scan::open_with_scheduler(root_hit, request_hit, sched_hit, ScanOrder::RowOrdered)?;
     let (hit_batches, _, _) = drive_scan_sans_io(&scan_hit)?;
     assert_eq!(codes_reads2.load(Ordering::Relaxed), 1);
     assert_eq!(ch_hit_calls.load(Ordering::Relaxed), 1);
@@ -1215,13 +1198,11 @@ fn duckdb_total_order_max_zero_io_when_nan_free_and_automatic_fallback_when_nan_
         all_clean_zones,
     ));
 
-    let program_agg = Arc::new(
-        ScanProgram::compile_aggregates(None, vec![req_max.clone()])
-            .with_reorderable_aggregates(|req| req.func.is::<DuckDbTotalOrderMax>()),
-    );
+    let request_agg = ScanRequest::new(None, Emit::scalar_aggregate(vec![req_max.clone()]))
+        .with_reorderable_aggregates(|req| req.func.is::<DuckDbTotalOrderMax>());
     let scan_clean = Scan::open_with_scheduler(
         zoned_clean_plan,
-        ScanRequest::from(Arc::clone(&program_agg)),
+        request_agg.clone(),
         sched_clean,
         ScanOrder::RowOrdered,
     )?;
@@ -1307,7 +1288,7 @@ fn duckdb_total_order_max_zero_io_when_nan_free_and_automatic_fallback_when_nan_
 
     let scan_mixed = Scan::open_with_scheduler(
         zoned_mixed_plan,
-        ScanRequest::from(program_agg),
+        request_agg,
         sched_mixed,
         ScanOrder::RowOrdered,
     )?;

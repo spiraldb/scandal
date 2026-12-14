@@ -90,7 +90,7 @@ fn tightening_rebinds_a_previously_satisfied_conjunct() -> VortexResult<()> {
     let session = EvidenceEvaluator::default_session();
     let mut ctx = ExecutionCtx::new(session.clone());
     let mut planner = Planner::new(
-        Arc::new(ScanRequest::from(Arc::clone(&program)).for_execution(session)),
+        Arc::new(ScanRequest::from_program(Arc::clone(&program)).for_execution(session)),
         session,
         &mut ctx,
     );
@@ -230,7 +230,7 @@ fn equal_length_residuals_retain_their_compiled_slots_across_updates() -> Vortex
     let session = EvidenceEvaluator::default_session();
     let mut ctx = ExecutionCtx::new(session.clone());
     let mut planner = Planner::new(
-        Arc::new(ScanRequest::from(Arc::clone(&program)).for_execution(session)),
+        Arc::new(ScanRequest::from_program(Arc::clone(&program)).for_execution(session)),
         session,
         &mut ctx,
     );

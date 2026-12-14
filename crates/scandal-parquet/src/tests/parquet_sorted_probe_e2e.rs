@@ -30,7 +30,7 @@ use crate::{
     ParquetFormat, ParquetIoPump, ParquetPlanBuilder, ParquetSchemaMap, ParquetSession,
     ParquetStatsExtractor,
 };
-use scandal::compile::{EvidenceEvaluator, ScanProgram};
+use scandal::compile::EvidenceEvaluator;
 use scandal::format::{FileFormat, OrderedScanRequirement, ScanHints, ScanRequirements};
 use scandal::io::{IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
 use scandal::kernel::{NullsOrder, SortDirection, SortOrder, ZoneKeySpan};
@@ -148,19 +148,22 @@ fn measure_full_parquet_scan_io(
         .ok_or_else(|| vortex_err!("the object is not registered"))?;
     let (file, mut total_io) =
         drive_sans_io(&scheduler, file_bytes, format.open(&spec, &mut node_io))?;
-    let program = Arc::new(ScanProgram::compile(file.dtype(), None, proj)?);
-    let request = ScanRequest::from(Arc::clone(&program)).with_hints(ScanHints {
+    let request = ScanRequest::project_columns(file.dtype(), None, proj)?;
+    let expansion = request.clone().with_hints(ScanHints {
         target_morsel_rows: Some(PAGE_ROWS as u64),
         ..ScanHints::default()
     });
-    let request = request.for_expansion(EvidenceEvaluator::default_session());
-    let (planned, plan_io) =
-        drive_sans_io(&scheduler, file_bytes, file.expand(&request, &mut node_io))?;
+    let expansion = expansion.for_expansion(EvidenceEvaluator::default_session());
+    let (planned, plan_io) = drive_sans_io(
+        &scheduler,
+        file_bytes,
+        file.expand(&expansion, &mut node_io),
+    )?;
     total_io.add(plan_io.gets, plan_io.bytes);
 
     let scan = Scan::open_with_scheduler(
         planned,
-        ScanRequest::from(program),
+        request,
         Arc::clone(&scheduler),
         ScanOrder::Unordered,
     )?;
@@ -222,17 +225,18 @@ fn open_with_spans<K: ProbeKey>(
         Some(cols) => ColMask::from_indices(cols.iter().copied().chain([key_col]).collect()),
         None => ColMask::all(),
     };
-    let program = ScanProgram::compile(file.dtype(), None, read_cols)?;
-    let request = ScanRequest::from(Arc::new(program)).with_requirements(ScanRequirements {
-        ordered: Some(OrderedScanRequirement {
-            column: key_col,
-            descending: order.direction == SortDirection::Descending,
-            verify_within_zones: false,
-            fine_zones: true,
-        }),
-        finest_zones: vec![key_col],
-        ..ScanRequirements::default()
-    });
+    let request = ScanRequest::project_columns(file.dtype(), None, read_cols)?.with_requirements(
+        ScanRequirements {
+            ordered: Some(OrderedScanRequirement {
+                column: key_col,
+                descending: order.direction == SortDirection::Descending,
+                verify_within_zones: false,
+                fine_zones: true,
+            }),
+            finest_zones: vec![key_col],
+            ..ScanRequirements::default()
+        },
+    );
     let request = request.for_expansion(EvidenceEvaluator::default_session());
     let (planned, plan_io) =
         drive_sans_io(&scheduler, file_bytes, file.expand(&request, &mut node_io))?;

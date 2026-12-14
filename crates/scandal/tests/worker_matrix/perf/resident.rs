@@ -7,11 +7,12 @@ use std::ops::Range;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-use scandal::compile::{EvidenceEvaluator, ScanProgram};
+use scandal::compile::EvidenceEvaluator;
 use scandal::format::SubtreeDemand;
 use scandal::io::IoRequest;
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder};
+use scandal::plan::Emit;
 use scandal::plan::{
     ArrayExprExt, BoundExpression, DecodeCx, LeafNode, PartitionRowIndex, PartitionSource, Plan,
     ReadBuffers, RowSet, col, gt_eq, lit,
@@ -175,15 +176,11 @@ impl Path {
             Self::Lazy => Some(Plan::from_partition_source(Arc::<Input>::clone(input))),
         };
         let scan = if let Some(root) = root {
-            let query = ScanProgram::compile_project(filter.clone(), project.clone());
+            let request = ScanRequest::new(filter.clone(), Emit::Project(project.clone()));
             Some(
-                Scan::builder(
-                    root,
-                    ScanRequest::from(Arc::new(query)),
-                    ScanOrder::Unordered,
-                )?
-                .with_expected_workers(workers)
-                .start(),
+                Scan::builder(root, request, ScanOrder::Unordered)?
+                    .with_expected_workers(workers)
+                    .start(),
             )
         } else {
             None

@@ -12,7 +12,6 @@ use parquet::arrow::ArrowWriter;
 use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData, ParquetMetaDataReader};
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet::schema::types::ColumnPath;
-use scandal::compile::ScanProgram;
 use scandal::format::{ScanRequirements, ZoneGrain};
 use scandal::io::{IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
 use scandal::kernel::ObjectLatencyProfile;
@@ -157,12 +156,16 @@ fn unequal_cuts_filter_before_windows_at_runtime_and_when_split() -> VortexResul
             (0..120).filter(|&r| a(r) >= 1 && b(r) == 2).collect(),
         ),
     ] {
-        let program = ScanProgram::compile(dtype, Some(predicate), payload.clone())?;
+        let request = ScanRequest::project_columns(dtype, Some(predicate), payload.clone())?;
         let compacted = file
             .builder()
-            .with_page_filters(program.conjuncts(), true)
+            .with_page_filters(
+                request
+                    .for_expansion(scandal::compile::EvidenceEvaluator::default_session())
+                    .open_conjuncts(),
+                true,
+            )
             .build(Arc::clone(&file.meta))?;
-        let request = ScanRequest::from(Arc::new(program));
         assert_eq!(
             compacted.row_domain().estimated_rows(),
             expected.len() as u64
@@ -495,14 +498,19 @@ fn rank_clipped_pages_from_open_without_materializing_key() -> VortexResult<()> 
     let dtype = schema.dtype();
     let key = bound::col("a", dtype.clone());
     let payload = ColMask::from_indices(vec![FieldId(2)]);
-    let program = ScanProgram::compile(
+    let request = ScanRequest::project_columns(
         dtype,
         Some(bound::lt(key.clone(), bound::lit(3_u64))),
         payload.clone(),
     )?;
     let plan = file
         .builder()
-        .with_page_filters(program.conjuncts(), true)
+        .with_page_filters(
+            request
+                .for_expansion(scandal::compile::EvidenceEvaluator::default_session())
+                .open_conjuncts(),
+            true,
+        )
         .build(Arc::clone(&file.meta))?;
     // Deliberately stack windows. Each layer should translate its own
     // coordinates without probing the same ranking source recursively.

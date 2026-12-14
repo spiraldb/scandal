@@ -32,7 +32,6 @@ use vortex_array::scalar::PValue;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use crate::stats::ParquetColumnZoneSource;
-use scandal::compile::ScanProgram;
 use scandal::format::ZoneGrain;
 use scandal::io::{ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
@@ -133,14 +132,19 @@ fn two_phase_metadata_prunes_row_groups_and_skips_unneeded_page_indexes() -> Vor
         bound::lt_eq(bound::col("k", root_dt.clone()), bound::lit(1200_i32)),
     );
     let proj_cols = ColMask::from_indices(vec![FieldId(1)]);
-    let program = ScanProgram::compile(&root_dt, Some(pred), proj_cols.clone())?;
+    let request = ScanRequest::project_columns(&root_dt, Some(pred), proj_cols.clone())?;
 
     let loader = ParquetMetadataLoader::new(obj_id, file_len).with_tail_prefetch(0);
     let mut node_io = IoCx::new(&scope, &mut io_sess);
     let ((meta, _map, surviving), _gets, _bytes) = run_sans_io(
         &scheduler,
         &file_bytes,
-        loader.load_pruned(&proj_cols, program.conjuncts(), &session, &mut node_io),
+        loader.load_pruned(
+            &proj_cols,
+            request.for_expansion(&session).open_conjuncts(),
+            &session,
+            &mut node_io,
+        ),
     )?;
 
     assert_eq!(
@@ -315,11 +319,11 @@ fn statistics_converter_gotchas_and_ieee754_float_pruning_without_nan_count() ->
         bound::col("f_clean", root_dt.clone()),
         bound::lit(5.0_f64),
     );
-    let program_flt = ScanProgram::compile(&root_dt, Some(float_lt_pred), ColMask::all())?;
+    let request_flt = ScanRequest::project_columns(&root_dt, Some(float_lt_pred), ColMask::all())?;
     let surv = ParquetStatsExtractor::prune_row_groups(
         &patched_meta,
         &schema_map,
-        program_flt.conjuncts(),
+        request_flt.for_expansion(&session).open_conjuncts(),
         &session,
     )?;
     assert!(
@@ -828,9 +832,15 @@ fn native_column_zones_footer_and_page_range_coalescing() -> VortexResult<()> {
         bound::get_item("key", bound::root(schema_map.vortex_dtype().clone())),
         bound::lit(100i32),
     );
-    let program = ScanProgram::compile(schema_map.vortex_dtype(), Some(pred), ColMask::all())?;
-    let relevant =
-        ParquetZoneSource::collect_relevant_leaves(&schema_map, &meta, program.conjuncts(), &[]);
+    let request =
+        ScanRequest::project_columns(schema_map.vortex_dtype(), Some(pred), ColMask::all())?;
+    let expansion = request.for_expansion(&session);
+    let relevant = ParquetZoneSource::collect_relevant_leaves(
+        &schema_map,
+        &meta,
+        expansion.open_conjuncts(),
+        &[],
+    );
     assert_eq!(relevant.as_ref(), &[0]);
 
     let scoped = ParquetZoneSource::new(
@@ -877,14 +887,14 @@ fn native_column_zones_footer_and_page_range_coalescing() -> VortexResult<()> {
     assert!(merged_metric.is_exact);
 
     // Independent queries reuse physical facts, never predicate masks.
-    let live = scoped.prune_pages_sync(program.conjuncts())?;
+    let live = scoped.prune_pages_sync(expansion.open_conjuncts())?;
     assert_eq!(live, RowSet::from_range(100..200));
     let surv_win = 100..200;
     let windowed = scoped.window(surv_win);
     let win_bounds = windowed.zone_bounds();
     assert_eq!(win_bounds.len(), 1);
     assert_eq!(
-        windowed.prune_pages_sync(program.conjuncts())?,
+        windowed.prune_pages_sync(expansion.open_conjuncts())?,
         RowSet::from_range(0..100)
     );
 

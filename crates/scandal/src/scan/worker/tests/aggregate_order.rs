@@ -87,7 +87,7 @@ impl Siblings {
         let request = ScanProgram::compile_aggregates(None, measures);
         let scan = Scan::open_with_scheduler(
             plan,
-            ScanRequest::from(Arc::new(request)),
+            ScanRequest::from_program(Arc::new(request)),
             Arc::clone(&self.scheduler),
             ScanOrder::Unordered,
         )?;
@@ -158,11 +158,11 @@ fn floating_sum_permission_releases_the_suffix_while_the_prefix_is_blocked() -> 
             dtype.clone(),
             SumV2.bind(NumericalAggregateOpts::include_nans()),
         );
-        let request = ScanProgram::compile_aggregates(None, vec![req])
+        let request = ScanRequest::new(None, Emit::scalar_aggregate(vec![req]))
             .with_reorderable_aggregates(|r| parallel && r.is_floating_sum());
         let scan = Scan::open_with_scheduler(
             Plan::from_partitions(dtype, vec![part(io.early, 0.25_f64), part(io.late, 0.5)]),
-            ScanRequest::from(Arc::new(request)),
+            request,
             io.scheduler.clone(),
             ScanOrder::Unordered,
         )?;
@@ -294,7 +294,7 @@ fn selector_scan(plan: Arc<Plan>) -> Scan {
     let request = ScanProgram::compile_aggregates(None, measures);
     Scan::open(
         plan,
-        ScanRequest::from(Arc::new(request)),
+        ScanRequest::from_program(Arc::new(request)),
         ScanOrder::Unordered,
     )
     .expect("valid scan")
@@ -413,7 +413,7 @@ fn checked_sum_scan(parts: Vec<Arc<Plan>>) -> Scan {
     let request = ScanProgram::compile_aggregates(None, vec![sum]);
     Scan::open(
         Plan::from_partitions(dtype, parts),
-        ScanRequest::from(Arc::new(request)),
+        ScanRequest::from_program(Arc::new(request)),
         ScanOrder::Unordered,
     )
     .expect("valid scan")
@@ -626,7 +626,7 @@ fn checked_sum_inherits_one_expansion_permit_through_nested_files() -> VortexRes
     let request = ScanProgram::compile_aggregates(None, vec![sum]);
     let scan = Scan::builder(
         manifest,
-        ScanRequest::from(Arc::new(request)),
+        ScanRequest::from_program(Arc::new(request)),
         ScanOrder::Unordered,
     )?
     .with_options(ScanOptions::new().with_max_expansion_permits_per_scan(1))

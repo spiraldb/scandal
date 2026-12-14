@@ -34,10 +34,8 @@ pub struct ScanRequest {
     pub deletes: Option<Arc<dyn DeleteSource>>,
 }
 
-/// Expert callers that already inspected or transformed a compiled program
-/// can reuse it without recompiling. Normal hosts use [ScanRequest::new].
-impl From<Arc<ScanProgram>> for ScanRequest {
-    fn from(program: Arc<ScanProgram>) -> Self {
+impl ScanRequest {
+    pub(crate) fn from_program(program: Arc<ScanProgram>) -> Self {
         Self {
             program,
             table_dtype: None,
@@ -46,9 +44,7 @@ impl From<Arc<ScanProgram>> for ScanRequest {
             deletes: None,
         }
     }
-}
 
-impl ScanRequest {
     /// Compile once with the default expression rules. Clones share the
     /// compiled program and its dynamic inputs, with independent snapshot options.
     ///
@@ -66,7 +62,7 @@ impl ScanRequest {
     /// ```
     #[must_use]
     pub fn new(filter: Option<BoundExpression>, emit: Emit) -> Self {
-        Self::from(Arc::new(ScanProgram::compile_emit(filter, emit)))
+        Self::from_program(Arc::new(ScanProgram::compile_emit(filter, emit)))
     }
 
     /// Compile with extension rules registered on this session. Execution
@@ -77,7 +73,7 @@ impl ScanRequest {
         emit: Emit,
         session: &VortexSession,
     ) -> Self {
-        Self::from(Arc::new(ScanProgram::compile_emit_with_session(
+        Self::from_program(Arc::new(ScanProgram::compile_emit_with_session(
             filter, emit, session,
         )))
     }
@@ -88,8 +84,23 @@ impl ScanRequest {
         filter: Option<BoundExpression>,
         columns: ColMask,
     ) -> VortexResult<Self> {
-        Ok(Self::from(Arc::new(ScanProgram::compile(
-            dtype, filter, columns,
+        Ok(Self::from_program(Arc::new(ScanProgram::compile_columns(
+            dtype, filter, columns, None,
+        )?)))
+    }
+
+    /// Project columns with the expression rules registered on this session.
+    pub fn project_columns_with_session(
+        dtype: &DType,
+        filter: Option<BoundExpression>,
+        columns: ColMask,
+        session: &VortexSession,
+    ) -> VortexResult<Self> {
+        Ok(Self::from_program(Arc::new(ScanProgram::compile_columns(
+            dtype,
+            filter,
+            columns,
+            Some(session),
         )?)))
     }
 
@@ -99,13 +110,30 @@ impl ScanRequest {
         filter: Option<BoundExpression>,
         masks: &[FieldMask],
     ) -> VortexResult<Self> {
-        Ok(Self::from(Arc::new(ScanProgram::compile_masks(
-            dtype, filter, masks,
+        Ok(Self::from_program(Arc::new(ScanProgram::compile_masks(
+            dtype, filter, masks, None,
+        )?)))
+    }
+
+    /// Project masks with the expression rules registered on this session.
+    pub fn project_masks_with_session(
+        dtype: &DType,
+        filter: Option<BoundExpression>,
+        masks: &[FieldMask],
+        session: &VortexSession,
+    ) -> VortexResult<Self> {
+        Ok(Self::from_program(Arc::new(ScanProgram::compile_masks(
+            dtype,
+            filter,
+            masks,
+            Some(session),
         )?)))
     }
 
     /// Permit arbitrary merge order only for measures the host accepts under
     /// all evaluation trees, including combinations of metadata and decoded rows.
+    /// Floating sums can change even between finite, infinite and NaN results.
+    /// The accumulator width and handling of empty input are unchanged.
     #[must_use]
     pub fn with_reorderable_aggregates(mut self, accepts: impl Fn(&AggRequest) -> bool) -> Self {
         Arc::make_mut(&mut self.program).set_reorderable_aggregates(accepts);

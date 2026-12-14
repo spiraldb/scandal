@@ -30,7 +30,6 @@ use vortex_arrow::{ArrowSessionExt, ExecuteArrowExt};
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
-use scandal::compile::ScanProgram;
 use scandal::io::{
     ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec,
     PhysicalReadResult, ReadTarget,
@@ -580,11 +579,12 @@ fn selective_dict_multi_conjunct_float_and_int_filter_scan() -> VortexResult<()>
             bound::lit(0.03_f64),
         ),
     );
-    let program = Arc::new(ScanProgram::compile(
+    let request = ScanRequest::project_columns(
         &root_dt,
         Some(filter),
         ColMask::from_indices(vec![FieldId(0), FieldId(1), FieldId(2)]),
-    )?);
+    )?;
+    let expansion = request.for_expansion(&session);
     let mut node_io = IoCx::new(&scope, &mut io_sess);
     let (plan, _, _) = run_sans_io(
         &scheduler,
@@ -593,18 +593,14 @@ fn selective_dict_multi_conjunct_float_and_int_filter_scan() -> VortexResult<()>
             .with_target_morsel_rows(Some(1_000))
             .open_pruned(
                 file_len,
-                &program.masks().total_cols,
-                program.conjuncts(),
+                &request.input_masks().total_cols,
+                expansion.open_conjuncts(),
                 &mut node_io,
             ),
     )?;
 
-    let scan = Scan::open_with_scheduler(
-        plan,
-        ScanRequest::from(program),
-        Arc::clone(&scheduler),
-        ScanOrder::Unordered,
-    )?;
+    let scan =
+        Scan::open_with_scheduler(plan, request, Arc::clone(&scheduler), ScanOrder::Unordered)?;
     let mut worker = scan.worker();
     let mut total = 0usize;
     for _ in 0..256 {
@@ -814,20 +810,19 @@ fn nested_field_mask_prunes_parquet_struct_and_shredded_variant_leaves_with_zero
         "zip",
         bound::get_item("address", bound::col("user", plan.dtype().clone())),
     );
-    let program = ScanProgram::compile(
+    let request = ScanRequest::project_columns(
         plan.dtype(),
         Some(bound::gt_eq(zip, bound::lit(10_384_i32))),
         ColMask::from_indices(vec![FieldId(1)]),
     )?;
     assert_eq!(
-        zone_src.prune_pages_sync(program.conjuncts())?,
+        zone_src.prune_pages_sync(request.for_expansion(&session).open_conjuncts())?,
         RowSet::from_range(128..256)
     );
     let filtered = ParquetPlanBuilder::new(session.clone(), obj_id)
         .with_file_len(file_len)
         .with_target_morsel_rows(None)
         .build(Arc::clone(&meta))?;
-    let request = ScanRequest::from(Arc::new(program));
     for (input, expected, pruned) in [
         (WindowedPlan::slice(&filtered, 79..224)?, 96, 1),
         (filtered, 128, 2),

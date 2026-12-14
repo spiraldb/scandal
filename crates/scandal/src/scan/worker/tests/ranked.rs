@@ -608,7 +608,7 @@ fn billion_indexed_positions_start_with_and_without_a_pending_threshold() -> Vor
         let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
         let scan = Scan::builder_with_scheduler(
             input,
-            ScanRequest::from(Arc::new(request)),
+            ScanRequest::from_program(Arc::new(request)),
             scheduler.clone(),
             ScanOrder::Unordered,
         )?

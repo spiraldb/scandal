@@ -65,9 +65,13 @@ fn unnest_resumes_many_fully_pruned_pages_of_one_view() -> VortexResult<()> {
         })],
     });
     let (plan, program, reads, decodes) = element_view(ELEMENTS, evidence)?;
-    let scan = Scan::builder(plan, ScanRequest::from(program), ScanOrder::RowOrdered)?
-        .with_chunking(Chunking::Aligned { max_rows: 1 })
-        .start();
+    let scan = Scan::builder(
+        plan,
+        ScanRequest::from_program(program),
+        ScanOrder::RowOrdered,
+    )?
+    .with_chunking(Chunking::Aligned { max_rows: 1 })
+    .start();
     let (batches, stats) = collect_all_batches(&scan)?;
     assert!(batches.is_empty());
     assert_eq!(stats.static_zones_pruned, ELEMENTS.div_ceil(4));
@@ -128,7 +132,7 @@ fn ordered_paged_parents_cannot_decode_past_a_stalled_prefix() -> VortexResult<(
         }
         let scan = Scan::builder(
             Plan::from_partitions(dtype.clone(), children),
-            ScanRequest::from(program.clone()),
+            ScanRequest::from_program(program.clone()),
             mode,
         )?
         .with_row_limit(4)
@@ -184,7 +188,7 @@ fn ordered_paged_parents_cannot_decode_past_a_stalled_prefix() -> VortexResult<(
             };
             let builder = Scan::builder(
                 Plan::from_partitions(dtype.clone(), children),
-                ScanRequest::from(filtered.clone()),
+                ScanRequest::from_program(filtered.clone()),
                 mode,
             )?
             .with_chunking(Chunking::Aligned { max_rows: 2 });
@@ -266,7 +270,7 @@ fn ordered_paged_parents_cannot_decode_past_a_stalled_prefix() -> VortexResult<(
                 vec![early, late]
             };
             let input = Plan::from_partitions(dtype.clone(), children);
-            let builder = Scan::builder(input, ScanRequest::from(program.clone()), mode)?
+            let builder = Scan::builder(input, ScanRequest::from_program(program.clone()), mode)?
                 .with_chunking(Chunking::Aligned { max_rows: 8 });
             let scan = if let Some(n) = limit {
                 builder.with_row_limit(n)
@@ -360,7 +364,7 @@ fn root_list_residual_retains_its_physical_page_cursor() -> VortexResult<()> {
         )?;
         let spec = UnnestSpec::new(FieldPath::root(), root().bind(&item)?);
         let program = ScanProgram::compile_emit(Some(predicate), Emit::unnest(spec));
-        let scan = Scan::builder(plan, ScanRequest::from(Arc::new(program)), mode)?
+        let scan = Scan::builder(plan, ScanRequest::from_program(Arc::new(program)), mode)?
             .with_row_limit(4)
             .with_chunking(Chunking::Aligned { max_rows: 2 })
             .start();
@@ -456,7 +460,7 @@ fn stream_constant_parent(predicate: Option<bool>) -> VortexResult<()> {
     let program = ScanProgram::compile_emit(filter, Emit::unnest(spec));
     let scan = Scan::builder(
         plan,
-        ScanRequest::from(Arc::new(program)),
+        ScanRequest::from_program(Arc::new(program)),
         ScanOrder::RowOrdered,
     )?
     .with_chunking(Chunking::Aligned { max_rows: 2 })

@@ -7,7 +7,6 @@
 
 use std::sync::Arc;
 
-use scandal::compile::ScanProgram;
 use scandal::format::{FileFormat, ScanHints};
 use scandal::io::ObjectSpec;
 use scandal::operator::scan::ScanRequest;
@@ -16,21 +15,21 @@ use vortex::dtype::DType;
 use vortex::error::VortexResult;
 use vortex_session::VortexSession;
 
-/// Use the same program for expansion, read announcements and scanning.
+/// Use the same request for expansion, read announcements and scanning.
 /// A projection without a precompiled query needs the newly opened file's schema.
-pub async fn expand_program(
+pub async fn expand_request(
     node: &dyn LazyNode,
     session: &VortexSession,
-    program: Option<Arc<ScanProgram>>,
+    request: Option<ScanRequest>,
     projection: ColMask,
     hints: ScanHints,
     io: &mut IoCx<'_>,
 ) -> VortexResult<(ScanRequest, Arc<Plan>)> {
-    let program = match program {
-        Some(program) => program,
-        None => Arc::new(ScanProgram::compile(node.dtype(), None, projection)?),
+    let request = match request {
+        Some(request) => request,
+        None => ScanRequest::project_columns(node.dtype(), None, projection)?,
     };
-    let request = ScanRequest::from(program).with_hints(hints);
+    let request = request.with_hints(hints);
     let plan = node.expand(&request.for_expansion(session), io).await?;
     Ok((request, plan))
 }

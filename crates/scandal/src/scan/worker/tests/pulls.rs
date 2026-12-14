@@ -277,7 +277,7 @@ fn cold_element_proofs_resume_without_restarting_or_borrowing_a_buffered_pull() 
     let (root, program, reads, decodes) = super::pruned_pages::element_view(4, proof.clone())?;
     let scan = Scan::builder_with_scheduler(
         root,
-        ScanRequest::from(program),
+        ScanRequest::from_program(program),
         io.clone(),
         ScanOrder::RowOrdered,
     )?

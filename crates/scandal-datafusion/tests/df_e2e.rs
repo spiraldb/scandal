@@ -4542,7 +4542,7 @@ async fn duckdb_native_tpch_decimal_date_and_nullable_varchar_sql_parity() -> Vo
     );
 
     // 2b. Verify same-column static + HashJoin dynamic pruning (`l.l_orderkey >= 1` merges in place
-    //     with `HashJoin`'s dynamic `l_orderkey` bounds inside `ScanProgram::compile`, so `open_conjuncts.len() == static_conjuncts.len()`)!
+    //     with `HashJoin`'s dynamic `l_orderkey` bounds during request compilation, so `open_conjuncts.len() == static_conjuncts.len()`)!
     let same_col_join_sql = "SELECT o.o_orderpriority, COUNT(*) AS cnt, \
                                     SUM(l.l_extendedprice * (1 - l.l_discount)) AS rev \
                              FROM orders o \

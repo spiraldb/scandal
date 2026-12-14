@@ -149,11 +149,11 @@ fn lazy_summaries_and_retired_states_merge_on_the_executor() -> VortexResult<()>
         dtype.clone(),
         SummaryTotal(thread::current().id()).bind(EmptyOptions),
     );
-    let program =
-        ScanProgram::compile_aggregates(None, vec![measure]).with_reorderable_aggregates(|_| true);
+    let program = ScanRequest::new(None, Emit::scalar_aggregate(vec![measure]))
+        .with_reorderable_aggregates(|_| true);
     let scan = Scan::open(
         Plan::from_partitions(dtype, parts.into()),
-        ScanRequest::from(Arc::new(program)),
+        program,
         ScanOrder::Unordered,
     )?;
     let mut first = scan.worker();

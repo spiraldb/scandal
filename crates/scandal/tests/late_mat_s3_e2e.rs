@@ -32,7 +32,7 @@ use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_buffer::{Buffer, ByteBuffer};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure};
 
-use scandal::compile::{EvidenceEvaluator, ScanProgram};
+use scandal::compile::EvidenceEvaluator;
 use scandal::host::HostScanTelemetry;
 use scandal::io::{
     ByteRead, CoalesceConfig, FetchPriority, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectId,
@@ -223,20 +223,16 @@ struct RunOutcome {
 
 fn drive_simulated_scan(
     plan: Arc<Plan>,
-    program: Arc<ScanProgram>,
+    request: ScanRequest,
     scheduler: Arc<IoScheduler>,
     options: ScanOptions,
     driver: &mut SimulatedStorageDriver,
     payload_offset_threshold: u64,
 ) -> VortexResult<RunOutcome> {
-    let scan = Scan::builder_with_scheduler(
-        plan,
-        ScanRequest::from(program),
-        Arc::clone(&scheduler),
-        ScanOrder::RowOrdered,
-    )?
-    .with_options(options)
-    .start();
+    let scan =
+        Scan::builder_with_scheduler(plan, request, Arc::clone(&scheduler), ScanOrder::RowOrdered)?
+            .with_options(options)
+            .start();
     let mut worker = scan.worker();
     let mut exec_ctx: ExecutionCtx = EvidenceEvaluator::pruning_execution_ctx();
     let mut rows_out = Vec::new();
@@ -411,7 +407,7 @@ fn build_q6_columnar_plan(
     (concat, payload_region_base, payload_decodes)
 }
 
-fn compile_q6_program(plan: &Plan) -> VortexResult<Arc<ScanProgram>> {
+fn compile_q6_request(plan: &Plan) -> VortexResult<ScanRequest> {
     let pred = and(
         and(
             gt_eq(col("shipdate"), lit(100i32)),
@@ -421,11 +417,7 @@ fn compile_q6_program(plan: &Plan) -> VortexResult<Arc<ScanProgram>> {
     )
     .bind(plan.dtype())?;
     let proj = ColMask::from_indices(vec![FieldId(3)]);
-    Ok(Arc::new(ScanProgram::compile(
-        plan.dtype(),
-        Some(pred),
-        proj,
-    )?))
+    ScanRequest::project_columns(plan.dtype(), Some(pred), proj)
 }
 
 #[cfg(test)]
@@ -454,11 +446,11 @@ mod tests {
             &matches,
             payload_bytes_per_morsel,
         );
-        let program_late = compile_q6_program(&plan_late)?;
+        let request_late = compile_q6_request(&plan_late)?;
         let mut drv_late = SimulatedStorageDriver::s3_50ms();
         let out_late = drive_simulated_scan(
             plan_late,
-            program_late,
+            request_late,
             sched_late,
             ScanOptions::new().with_late_materialization_mode(LateMaterializationMode::AlwaysLate),
             &mut drv_late,
@@ -479,11 +471,11 @@ mod tests {
             &matches,
             payload_bytes_per_morsel,
         );
-        let program_adap = compile_q6_program(&plan_adap)?;
+        let request_adap = compile_q6_request(&plan_adap)?;
         let mut drv_adap = SimulatedStorageDriver::s3_50ms();
         let out_adap = drive_simulated_scan(
             plan_adap,
-            program_adap,
+            request_adap,
             sched_adap,
             ScanOptions::new(),
             &mut drv_adap,
@@ -565,11 +557,11 @@ mod tests {
             &matches,
             payload_bytes_per_morsel,
         );
-        let program_late = compile_q6_program(&plan_late)?;
+        let request_late = compile_q6_request(&plan_late)?;
         let mut drv_late = SimulatedStorageDriver::s3_50ms();
         let out_late = drive_simulated_scan(
             plan_late,
-            program_late,
+            request_late,
             sched_late,
             ScanOptions::new().with_late_materialization_mode(LateMaterializationMode::AlwaysLate),
             &mut drv_late,
@@ -588,11 +580,11 @@ mod tests {
             &matches,
             payload_bytes_per_morsel,
         );
-        let program_adap = compile_q6_program(&plan_adap)?;
+        let request_adap = compile_q6_request(&plan_adap)?;
         let mut drv_adap = SimulatedStorageDriver::s3_50ms();
         let out_adap = drive_simulated_scan(
             plan_adap,
-            program_adap,
+            request_adap,
             sched_adap,
             ScanOptions::new(),
             &mut drv_adap,
@@ -644,11 +636,11 @@ mod tests {
             &matches,
             payload_bytes_per_morsel,
         );
-        let program_adap = compile_q6_program(&plan_adap)?;
+        let request_adap = compile_q6_request(&plan_adap)?;
         let mut drv_adap = SimulatedStorageDriver::s3_50ms();
         let out_adap = drive_simulated_scan(
             plan_adap,
-            program_adap,
+            request_adap,
             sched_adap,
             ScanOptions::new(),
             &mut drv_adap,
@@ -688,11 +680,11 @@ mod tests {
             &matches,
             payload_bytes_per_morsel,
         );
-        let program_fuse = compile_q6_program(&plan_fuse)?;
+        let request_fuse = compile_q6_request(&plan_fuse)?;
         let mut drv_fuse = SimulatedStorageDriver::s3_50ms();
         let out_fuse = drive_simulated_scan(
             plan_fuse,
-            program_fuse,
+            request_fuse,
             sched_fuse,
             ScanOptions::new()
                 .with_late_materialization_mode(LateMaterializationMode::AlwaysFuseSingleRtt),
@@ -742,11 +734,11 @@ mod tests {
                 &matches,
                 payload_bytes_per_morsel,
             );
-            let program = compile_q6_program(&plan)?;
+            let request = compile_q6_request(&plan)?;
             let mut drv = SimulatedStorageDriver::nvme_50us();
             let out = drive_simulated_scan(
                 plan,
-                program,
+                request,
                 sched,
                 ScanOptions::new(),
                 &mut drv,
@@ -817,12 +809,12 @@ mod tests {
             &matches,
             payload_bytes_per_morsel,
         );
-        let program = compile_q6_program(&plan)?;
+        let request = compile_q6_request(&plan)?;
         let gate = LateMatCostGate::new();
         let mut drv = SimulatedStorageDriver::s3_50ms();
         let out = drive_simulated_scan(
             plan,
-            program,
+            request,
             sched,
             ScanOptions::new().with_late_mat_gate(gate),
             &mut drv,
@@ -921,13 +913,13 @@ mod tests {
         };
 
         let drive_nested = |plan: Arc<Plan>,
-                            program: Arc<ScanProgram>,
+                            request: ScanRequest,
                             sched: Arc<IoScheduler>,
                             opts: ScanOptions|
          -> VortexResult<(usize, usize)> {
             let scan = Scan::builder_with_scheduler(
                 plan,
-                ScanRequest::from(program),
+                request,
                 Arc::clone(&sched),
                 ScanOrder::RowOrdered,
             )?
@@ -972,14 +964,14 @@ mod tests {
         let sched_late = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
         let obj_late = sched_late.register(ObjectSpec::object_storage("s3://b/nested-late", None));
         let (plan_late, _) = build_nested_plan(obj_late, 64 * 1024, false);
-        let program_late = Arc::new(ScanProgram::compile(
+        let request_late = ScanRequest::project_columns(
             plan_late.dtype(),
             None,
             ColMask::from_indices(vec![FieldId(1)]),
-        )?);
+        )?;
         let (rows_late, waves_late) = drive_nested(
             plan_late,
-            program_late,
+            request_late,
             sched_late,
             ScanOptions::new().with_late_materialization_mode(LateMaterializationMode::AlwaysLate),
         )?;
@@ -992,13 +984,13 @@ mod tests {
         let sched_adap = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
         let obj_adap = sched_adap.register(ObjectSpec::object_storage("s3://b/nested-adap", None));
         let (plan_adap, _) = build_nested_plan(obj_adap, 64 * 1024, false);
-        let program_adap = Arc::new(ScanProgram::compile(
+        let request_adap = ScanRequest::project_columns(
             plan_adap.dtype(),
             None,
             ColMask::from_indices(vec![FieldId(1)]),
-        )?);
+        )?;
         let (rows_adap, waves_adap) =
-            drive_nested(plan_adap, program_adap, sched_adap, ScanOptions::new())?;
+            drive_nested(plan_adap, request_adap, sched_adap, ScanOptions::new())?;
         assert_eq!(rows_adap, 64);
         assert_eq!(
             waves_adap, 1,
@@ -1031,13 +1023,13 @@ mod tests {
                 plan_flt
             };
             let pred_flt = lt(col("tag"), lit(2i32)).bind(plan_flt.dtype())?;
-            let program_flt = Arc::new(ScanProgram::compile(
+            let request_flt = ScanRequest::project_columns(
                 plan_flt.dtype(),
                 Some(pred_flt),
                 ColMask::from_indices(vec![FieldId(1)]),
-            )?);
+            )?;
             let (rows_flt, waves_flt) =
-                drive_nested(plan_flt, program_flt, sched_flt, ScanOptions::new())?;
+                drive_nested(plan_flt, request_flt, sched_flt, ScanOptions::new())?;
             assert_eq!(rows_flt, 2);
             assert_eq!(
                 waves_flt, 1,
@@ -1051,13 +1043,13 @@ mod tests {
         let obj_big = sched_big.register(ObjectSpec::object_storage("s3://b/nested-big", None));
         let (plan_big, big_elem_decodes) = build_nested_plan(obj_big, 2 * 1024 * 1024, true);
         let pred_big = lt(col("tag"), lit(0i32)).bind(plan_big.dtype())?;
-        let program_big = Arc::new(ScanProgram::compile(
+        let request_big = ScanRequest::project_columns(
             plan_big.dtype(),
             Some(pred_big),
             ColMask::from_indices(vec![FieldId(1)]),
-        )?);
+        )?;
         let (rows_big, waves_big) =
-            drive_nested(plan_big, program_big, sched_big, ScanOptions::new())?;
+            drive_nested(plan_big, request_big, sched_big, ScanOptions::new())?;
         assert_eq!(rows_big, 0);
         assert_eq!(waves_big, 1);
         let total_big_decodes: usize = big_elem_decodes

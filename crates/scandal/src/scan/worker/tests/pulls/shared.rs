@@ -28,7 +28,7 @@ fn cancellation_is_local_even_on_a_single_shared_transfer() -> VortexResult<()> 
             let open = || -> VortexResult<_> {
                 Ok(Scan::builder_with_scheduler(
                     root.clone(),
-                    ScanRequest::from(program.clone()),
+                    ScanRequest::from_program(program.clone()),
                     io.clone(),
                     ScanOrder::RowOrdered,
                 )?

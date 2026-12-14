@@ -187,7 +187,7 @@ mod tests {
         });
         let scan = Scan::open(
             dummy_plan,
-            ScanRequest::from(Arc::clone(&program)),
+            ScanRequest::from_program(Arc::clone(&program)),
             ScanOrder::RowOrdered,
         )
         .expect("valid scan");
@@ -201,8 +201,12 @@ mod tests {
         let s0 = make_struct(obj, 100);
         let s1 = make_struct(obj, 100);
         let real_plan = Plan::from_partitions(struct_dtype, vec![s0, s1]);
-        let scan = Scan::open(real_plan, ScanRequest::from(program), ScanOrder::RowOrdered)
-            .expect("valid scan");
+        let scan = Scan::open(
+            real_plan,
+            ScanRequest::from_program(program),
+            ScanOrder::RowOrdered,
+        )
+        .expect("valid scan");
         let _obj = scan.scheduler().register(ObjectSpec::new(
             ObjectIdentity::named("mem://test2.bin"),
             192,
@@ -533,8 +537,12 @@ mod tests {
             )
             .expect("compile"),
         );
-        let scan = Scan::open(plan, ScanRequest::from(program), ScanOrder::RowOrdered)
-            .expect("valid scan");
+        let scan = Scan::open(
+            plan,
+            ScanRequest::from_program(program),
+            ScanOrder::RowOrdered,
+        )
+        .expect("valid scan");
         let mut w = scan.worker();
         loop {
             match w.step().expect("step") {
@@ -637,7 +645,7 @@ mod tests {
         );
         let scan = Scan::open_with_scheduler(
             plan,
-            ScanRequest::from(program),
+            ScanRequest::from_program(program),
             scheduler,
             ScanOrder::RowOrdered,
         )
@@ -908,7 +916,7 @@ mod tests {
         let program_b = Arc::new(ScanProgram::compile_aggregates(None, aggs));
         let scan_b = Scan::open_with_scheduler(
             plan_b,
-            ScanRequest::from(program_b),
+            ScanRequest::from_program(program_b),
             Arc::clone(&scheduler_b),
             ScanOrder::Unordered,
         )
@@ -1027,7 +1035,7 @@ mod tests {
         );
         let scan = Scan::open_with_scheduler(
             plan,
-            ScanRequest::from(program),
+            ScanRequest::from_program(program),
             Arc::clone(&scheduler),
             ScanOrder::RowOrdered,
         )

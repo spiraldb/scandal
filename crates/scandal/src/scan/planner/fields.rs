@@ -270,7 +270,7 @@ mod tests {
         let session = EvidenceEvaluator::default_session();
         let mut planner = Planner::new(
             Arc::new(
-                ScanRequest::from(Arc::clone(&program))
+                ScanRequest::from_program(Arc::clone(&program))
                     .for_expansion(crate::compile::EvidenceEvaluator::default_session()),
             ),
             session,

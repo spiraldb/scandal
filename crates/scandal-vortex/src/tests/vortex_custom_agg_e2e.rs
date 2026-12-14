@@ -22,7 +22,6 @@ use std::sync::Arc;
 
 use crate::VortexPlanBuilder;
 use bytes::Bytes;
-use scandal::compile::ScanProgram;
 use scandal::host::{HostIoDriver, MemoryObjectDriver};
 use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, PhysicalRead};
 use scandal::operator::scan::ScanRequest;
@@ -296,7 +295,7 @@ fn vortex_zoned_layout_folds_custom_aggregate_fn_vtable_in_zero_data_io() -> Vor
             VortexSumOfSquares.bind(AggregateEmptyOptions),
         )?,
     ];
-    let program = Arc::new(ScanProgram::compile_aggregates(Some(pred), reqs));
+    let request = ScanRequest::new(Some(pred), scandal::plan::Emit::scalar_aggregate(reqs));
 
     let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
     let obj = scheduler.register(ObjectSpec::new(
@@ -314,9 +313,10 @@ fn vortex_zoned_layout_folds_custom_aggregate_fn_vtable_in_zero_data_io() -> Vor
         let mut node_io = IoCx::new(&scope, &mut io_sess);
         let builder = VortexPlanBuilder::new(session.clone(), obj)
             .with_target_morsel_rows(Some(ZONE_ROWS as u64));
+        let expansion = request.for_expansion(&session);
         let mut fut = std::pin::pin!(builder.open_pruned_sans_io(
             Some(vx_bytes.len() as u64),
-            program.conjuncts(),
+            expansion.open_conjuncts(),
             &mut node_io,
         ));
         let waker = std::task::Waker::noop();
@@ -337,14 +337,10 @@ fn vortex_zoned_layout_folds_custom_aggregate_fn_vtable_in_zero_data_io() -> Vor
     };
 
     let open_gets = drv.object_gets(obj);
-    let scan = Scan::builder_with_scheduler(
-        plan,
-        ScanRequest::from(program),
-        Arc::clone(&scheduler),
-        ScanOrder::Unordered,
-    )?
-    .with_session(session)
-    .start();
+    let scan =
+        Scan::builder_with_scheduler(plan, request, Arc::clone(&scheduler), ScanOrder::Unordered)?
+            .with_session(session)
+            .start();
     let mut worker = scan.worker();
     loop {
         match worker.step()? {
