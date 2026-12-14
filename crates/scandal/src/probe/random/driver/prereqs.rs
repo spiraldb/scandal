@@ -86,8 +86,20 @@ impl RandomProbe {
                 let key_cols = ks.key_cols.clone();
                 for fi in 0..self.files.len() {
                     for ci in 0..self.files[fi].chunks.len() {
-                        if self.files[fi].chunks[ci].zones.is_empty()
-                            && let Some(fields) = unwrap_top_struct(&self.files[fi].chunks[ci].plan)
+                        let chunk = &mut self.files[fi].chunks[ci];
+                        // A key field can have tighter bounds even when the
+                        // chunk spans just one page of a larger footer zone.
+                        // Choose before caching any source-relative ordinals.
+                        if chunk.cached_col_bounds.is_empty()
+                            && let Some(fields) = unwrap_top_struct(&chunk.plan)
+                            && chunk.zones.last().is_none_or(|(source, offset)| {
+                                let rows = chunk.local_range.end - chunk.local_range.start;
+                                source
+                                    .zone_bounds()
+                                    .overlapping(*offset..*offset + rows)
+                                    .len()
+                                    == 1
+                            })
                         {
                             let col_indices: Vec<usize> = key_cols.iter().map(|c| c.0).collect();
                             let masks =
@@ -99,7 +111,7 @@ impl RandomProbe {
                                 for (idx, child_plan) in fetched {
                                     if let Some((data, evidence)) = child_plan.zone_partition() {
                                         let b = evidence.zone_bounds();
-                                        if b.covers_plan(&self.files[fi].chunks[ci].plan)
+                                        if b.covers_plan(&chunk.plan)
                                             && b.covers_plan(data)
                                             && common_bounds
                                                 .as_ref()
@@ -120,7 +132,7 @@ impl RandomProbe {
                                         bounds,
                                         cols: col_evs,
                                     });
-                                    self.files[fi].chunks[ci].zones.push((adapter, 0));
+                                    chunk.zones.push((adapter, 0));
                                 }
                             }
                         }
