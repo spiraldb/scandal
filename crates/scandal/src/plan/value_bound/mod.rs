@@ -122,6 +122,19 @@ impl MetadataRequest {
         FieldMaskOps::physical_field(self.input()?, physical)
     }
 
+    /// After validating a physical field mapping, ask the same question
+    /// against the decoded field as a standalone column.
+    pub(crate) fn on_field(&self) -> Option<Self> {
+        let root = BoundExpression::new_root(self.input()?.dtype().clone());
+        Some(match self {
+            Self::Exact(req) => Self::Exact(AggRequest::expr(root, req.func.clone())),
+            Self::Bound(req) => Self::Bound(ValueBound {
+                input: root,
+                upper: req.upper,
+            }),
+        })
+    }
+
     /// Resolve a nonempty batch against one physical column.
     #[must_use]
     pub fn shared_physical_field(requests: &[Self], physical: &DType) -> Option<FieldId> {

@@ -150,7 +150,11 @@ impl PartitionRun {
         morsel: &mut Morsel,
         order: &SubtreeRanking,
     ) -> VortexResult<Option<Self>> {
-        let mut offered = morsel.subtree_context.zone_ranking.take();
+        let mut offered = morsel
+            .subtree_context
+            .zone_ranking
+            .take()
+            .or_else(|| ZoneRankingSource::for_field(&morsel.plan, &morsel.live_rows, order));
         while let Some(zone_ranking) = offered {
             offered = zone_ranking.outer.clone();
             if !morsel

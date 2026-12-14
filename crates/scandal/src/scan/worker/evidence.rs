@@ -86,6 +86,63 @@ impl ScanWorker {
         })
     }
 
+    /// A comparison of fields (or a path inside a packed leaf) has no
+    /// single executable child. Evaluate each root proof on its own cuts.
+    fn field_proofs(
+        &mut self,
+        idx: usize,
+        execution: &mut MorselExecution,
+        active: &mut RowSet,
+    ) -> VortexResult<()> {
+        self.refresh_all_dynamic_proofs();
+        let generation = self.bound_generation(idx);
+        if !execution.evaluated_col_evidence.insert((
+            idx,
+            FieldPath::root(),
+            generation.unwrap_or_default(),
+        )) {
+            return Ok(());
+        }
+        let Some(binding) = self.planner.evidence_binding(
+            idx,
+            EvidenceScope::Root,
+            &execution.satisfaction_by_slot,
+        ) else {
+            return Ok(());
+        };
+        for (satisfies, proof) in [(false, binding.falsify), (true, binding.satisfy)] {
+            let Some(proof) = proof else { continue };
+            let Some(result) = execution
+                .morsel
+                .plan
+                .evaluate_field_proof(&proof, &mut self.exec_ctx)?
+            else {
+                continue;
+            };
+            let mut progress = PruningEvidence::new(
+                result.bounds.len(),
+                self.planner.request.program().conjuncts.len(),
+            );
+            if satisfies {
+                progress.satisfy(idx, result.mask, binding.strength);
+            } else {
+                progress.falsify(&result.mask, binding.strength);
+            }
+            if !self.apply_column_evidence(
+                idx,
+                generation,
+                Some(&result.bounds),
+                progress,
+                active,
+                &mut execution.satisfaction_by_slot,
+            ) {
+                break;
+            }
+        }
+        FieldDemand::promote_partial(&mut execution.satisfaction_by_slot, idx, active);
+        Ok(())
+    }
+
     /// Keep the bound snapshot while sibling proofs narrow the selection.
     /// Price the remaining paths only after all inline checks have run.
     pub(super) fn path_evidence(
@@ -97,9 +154,11 @@ impl ScanWorker {
         let program = self.planner.request.program();
         let program_count = program.conjuncts.len();
         let Some((path, _)) = &program.conjuncts[c_idx].single_path_expr else {
+            self.field_proofs(c_idx, execution, active_rows)?;
             return Ok(None);
         };
         let Some(leaf) = resolve_path_in_plan(&execution.morsel.plan, path)? else {
+            self.field_proofs(c_idx, execution, active_rows)?;
             return Ok(None);
         };
         let Some(data_rows) = leaf.leaf_plan.row_domain().exact_rows() else {

@@ -66,6 +66,7 @@ impl RunSource {
 pub(super) struct ZoneRankingSource {
     pub(super) source: Arc<dyn ZoneSource>,
     pub(super) bounds: ZoneBounds,
+    field: bool,
     pub(super) outer: Option<Arc<ZoneRankingSource>>,
 }
 
@@ -83,6 +84,7 @@ impl SubtreeContext {
             self.zone_ranking = Some(Arc::new(ZoneRankingSource {
                 source: source.clone(),
                 bounds: bounds.clone(),
+                field: false,
                 outer: self.zone_ranking.take(),
             }));
         }
@@ -90,6 +92,34 @@ impl SubtreeContext {
 }
 
 impl ZoneRankingSource {
+    /// Prefer a warmed physical sort column. A ranked claim revisits its
+    /// owner with a selection confined to one zone and must not rank again.
+    pub(super) fn for_field(
+        plan: &Plan,
+        live: &RowSet,
+        order: &SubtreeRanking,
+    ) -> Option<Arc<Self>> {
+        let request = order.bound_request();
+        let column = plan.resident_column(&request)?;
+        let (data, source) = column.zone_partition()?;
+        source.zone_ranking_hints(&request.on_field()?, &[0])?;
+        let bounds = source.zone_bounds();
+        let rows = data.row_domain().exact_rows()?;
+        if bounds.len() < 2
+            || rows / (bounds.len() as u64) < order.min_zone_rows
+            || !bounds.covers(rows)
+            || bounds.overlapping(live.bounds()?).len() < 2
+        {
+            return None;
+        }
+        Some(Arc::new(Self {
+            source: source.clone(),
+            bounds,
+            field: true,
+            outer: None,
+        }))
+    }
+
     pub(super) fn describes(&self, rows: u64) -> bool {
         self.bounds
             .zone_row_range(self.bounds.len() - 1)
@@ -132,7 +162,14 @@ impl ZoneRankingSource {
         if zones.is_empty() {
             return None;
         }
-        let ask = |req: &_| {
+        let ask = |req: &crate::plan::MetadataRequest| {
+            let local;
+            let req = if self.field {
+                local = req.on_field()?;
+                &local
+            } else {
+                req
+            };
             self.source
                 .zone_ranking_hints(req, &zones)
                 .filter(|v| v.len() == zones.len())

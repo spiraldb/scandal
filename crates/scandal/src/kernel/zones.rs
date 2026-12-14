@@ -9,6 +9,46 @@ use super::RowSet;
 use crate::plan::ZoneBounds;
 
 impl ZoneBounds {
+    /// Sweep only validated, participating partitions of the same domain.
+    pub(crate) fn refinement<'a>(partitions: impl Iterator<Item = &'a Self>) -> Option<Self> {
+        let mut cursors = partitions.map(|bounds| (bounds, 0)).collect::<Vec<_>>();
+        let first = cursors.first()?.0;
+        if cursors.iter().all(|(bounds, _)| *bounds == first) {
+            return Some(first.clone());
+        }
+        let mut start = 0;
+        let mut spans = Vec::new();
+        while cursors[0].1 < first.len() {
+            let mut end = u64::MAX;
+            for (bounds, index) in &cursors {
+                end = end.min(bounds.zone_row_range(*index)?.end);
+            }
+            for (bounds, index) in &mut cursors {
+                if bounds.zone_row_range(*index)?.end == end {
+                    *index += 1;
+                }
+            }
+            spans.push(start..end);
+            start = end;
+        }
+        Some(Self::Ragged(spans.into()))
+    }
+
+    /// Clip an already validated partition and rebase it to the split origin.
+    pub(crate) fn window(&self, window: &Range<u64>) -> Self {
+        let spans = self
+            .overlapping(window.clone())
+            .filter_map(|i| {
+                let span = self.zone_row_range(i)?;
+                Some(
+                    span.start.saturating_sub(window.start)
+                        ..span.end.min(window.end) - window.start,
+                )
+            })
+            .collect();
+        Self::Ragged(spans)
+    }
+
     /// Zone ordinals intersecting a source span. Ragged partitions must
     /// already have been checked with `covers` at acquisition.
     #[must_use]
@@ -142,5 +182,42 @@ impl<'a> ZoneWindow<'a> {
             *live = live.difference(&RowSet::from_sorted_disjoint_runs(removed));
         }
         count
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ZoneBounds;
+
+    #[test]
+    fn refinement_matches_rowwise_changes_of_page_identity() {
+        // Exhaust every pair of partitions on seven rows, including one
+        // page, singleton pages, coincident cuts and skewed page sizes.
+        let partitions = (0..64_u64)
+            .map(|bits| {
+                let mut start = 0;
+                let spans = (1..=7)
+                    .filter(|end| *end == 7 || bits & (1 << (end - 1)) != 0)
+                    .map(|end| {
+                        let span = start..end;
+                        start = end;
+                        span
+                    })
+                    .collect();
+                ZoneBounds::Ragged(spans)
+            })
+            .collect::<Vec<_>>();
+        for left in &partitions {
+            for right in &partitions {
+                let result =
+                    ZoneBounds::refinement([left, right].into_iter()).expect("nonempty inputs");
+                assert!(result.covers(7));
+                let page = |bounds: &ZoneBounds, row| bounds.overlapping(row..row + 1).start;
+                for row in 1..7 {
+                    let changed = |bounds: &ZoneBounds| page(bounds, row - 1) != page(bounds, row);
+                    assert_eq!(changed(&result), changed(left) || changed(right));
+                }
+            }
+        }
     }
 }

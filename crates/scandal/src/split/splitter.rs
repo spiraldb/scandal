@@ -854,6 +854,41 @@ impl Splitter {
                             );
                         }
                     }
+                    Plan::Struct { .. } if has_filters => {
+                        let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
+                        for conjunct in request.open_conjuncts() {
+                            let Some(proof) = &conjunct.falsify_proof else {
+                                continue;
+                            };
+                            let Some(result) = plan_ref.evaluate_field_proof(proof, &mut ctx)?
+                            else {
+                                continue;
+                            };
+                            stats.zones_evaluated += result.bounds.len();
+                            if result.mask.all_false() {
+                                continue;
+                            }
+                            let before = seg.estimated_live_rows;
+                            // Keep stored visibility independent of the request.
+                            seg.restrict(RowRestriction::Exclude(result.rows()));
+                            stats.pruned_rows = stats
+                                .pruned_rows
+                                .saturating_add(before - seg.estimated_live_rows);
+                            if seg.estimated_live_rows == 0 {
+                                break;
+                            }
+                        }
+                        if seg.estimated_live_rows == 0 {
+                            stats.segments_pruned += 1;
+                        } else {
+                            Self::finalize_or_fetch_deletes(
+                                seg,
+                                scheduler,
+                                &mut next,
+                                &mut changed,
+                            );
+                        }
+                    }
                     Plan::Struct { .. }
                     | Plan::Leaf(_)
                     | Plan::Dict { .. }

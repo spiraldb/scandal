@@ -1,6 +1,7 @@
 //! Resident physical facts. A source owns the snapshot and its coordinate system.
 //! Only the source can supply facts to a proof or fold. No request mask is cached.
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use vortex_array::ArrayRef;
@@ -20,11 +21,17 @@ use crate::plan::{
 /// they are too imprecise to produce a Vortex aggregate partial.
 #[derive(Debug)]
 pub struct ZoneFacts {
-    bounds: ZoneBounds,
-    column: Option<(BoundExpression, Vec<Option<ZoneStats>>)>,
+    pub(super) bounds: ZoneBounds,
+    column: Option<(BoundExpression, Arc<[Option<ZoneStats>]>)>,
 }
 
 impl ZoneFacts {
+    /// The native partition of these facts.
+    #[must_use]
+    pub const fn bounds(&self) -> &ZoneBounds {
+        &self.bounds
+    }
+
     /// Supply only physical row counts, with no implicit column facts.
     #[must_use]
     pub fn rows(bounds: ZoneBounds) -> Self {
@@ -41,6 +48,16 @@ impl ZoneFacts {
         input: BoundExpression,
         zones: Vec<Option<ZoneStats>>,
     ) -> VortexResult<Self> {
+        Self::shared_column(bounds, input, zones.into())
+    }
+
+    /// Share one immutable physical vector across validated bindings to
+    /// the same field. Windows with different coverage require new facts.
+    pub fn shared_column(
+        bounds: ZoneBounds,
+        input: BoundExpression,
+        zones: Arc<[Option<ZoneStats>]>,
+    ) -> VortexResult<Self> {
         if DynamicExprUpdates::new(&input).is_some() {
             vortex_bail!("Dynamic inputs cannot be cached as physical column facts");
         }
@@ -51,6 +68,68 @@ impl ZoneFacts {
             bounds,
             column: Some((input, zones)),
         })
+    }
+
+    pub(crate) fn describes(&self, input: &BoundExpression) -> bool {
+        self.column.as_ref().is_some_and(|(key, _)| key == input)
+    }
+
+    pub(crate) fn for_field(&self, input: &BoundExpression) -> Self {
+        Self {
+            bounds: self.bounds.clone(),
+            column: self
+                .column
+                .as_ref()
+                .map(|(_, stats)| (input.clone(), stats.clone())),
+        }
+    }
+
+    pub(crate) fn window(&self, window: &Range<u64>) -> Self {
+        let bounds = self.bounds.window(window);
+        let column = self.column.as_ref().map(|(input, stats)| {
+            let selected = self
+                .bounds
+                .overlapping(window.clone())
+                .enumerate()
+                .map(|(idx, parent)| {
+                    let child = bounds.zone_row_range(idx)?;
+                    let span = self.bounds.zone_row_range(parent)?;
+                    Some(
+                        stats[parent]
+                            .as_ref()?
+                            .project_to_subrange(child.end - child.start, span.end - span.start),
+                    )
+                })
+                .collect();
+            (input.clone(), selected)
+        });
+        Self { bounds, column }
+    }
+
+    /// Both partitions have already been validated over the same rows.
+    pub(super) fn refine(&self, bounds: &ZoneBounds) -> VortexResult<Self> {
+        let Some((input, zones)) = &self.column else {
+            return Ok(Self::rows(bounds.clone()));
+        };
+        let mut parent = 0;
+        let stats = (0..bounds.len())
+            .map(|idx| {
+                let child = bounds.zone_row_range(idx)?;
+                let span = self.bounds.zone_row_range(parent)?;
+                let stat = &zones[parent];
+                if child.end == span.end {
+                    parent += 1;
+                }
+                if child.start < span.start || child.end > span.end {
+                    return None;
+                }
+                Some(
+                    stat.as_ref()?
+                        .project_to_subrange(child.end - child.start, span.end - span.start),
+                )
+            })
+            .collect();
+        Self::column(bounds.clone(), input.clone(), stats)
     }
 
     pub(crate) fn bind(&self, request: ZoneStatRequest<'_>) -> VortexResult<Option<ArrayRef>> {

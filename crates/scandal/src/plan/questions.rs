@@ -71,6 +71,23 @@ impl Plan {
         self.evidence().value_bound(request)
     }
 
+    /// Only use a field whose physical mapping is already available. Asking
+    /// a planning or ranking question must never force child discovery.
+    pub(crate) fn resident_column(&self, question: &MetadataRequest) -> Option<Arc<Self>> {
+        let Self::Struct { fields, row_count } = self else {
+            return None;
+        };
+        let field = question.physical_field(fields.dtype())?;
+        let column = fields.resident_field_plan(field)?;
+        if column.row_domain().exact_rows() != Some(*row_count)
+            || column.dtype() != question.input()?.dtype()
+            || fields.validity().ok()?.is_some()
+        {
+            return None;
+        }
+        Some(column)
+    }
+
     /// Answers `requests` zone by zone at `grain` over the plan's rows, concatenating a
     /// concatenation's children in plan order, fine only if every child's are; `None` when any
     /// part cannot. See [`super::LazyNode::zone_aggregates`].
@@ -81,6 +98,15 @@ impl Plan {
         grain: ZoneGrain,
     ) -> Option<ZoneAnswers> {
         let rows = self.row_domain().exact_rows()?;
+        if matches!(self, Self::Struct { .. }) && grain == ZoneGrain::Finest {
+            MetadataRequest::shared_physical_field(requests, self.dtype())?;
+            let column = self.resident_column(requests.first()?)?;
+            let local = requests
+                .iter()
+                .map(MetadataRequest::on_field)
+                .collect::<Option<Vec<_>>>()?;
+            return column.zone_aggregates(&local, grain);
+        }
         match self.evidence() {
             EvidenceView::Indexed { data, .. } => data.zone_aggregates(requests, grain),
             EvidenceView::Zoned { data, zones } => {

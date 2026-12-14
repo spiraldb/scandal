@@ -4,10 +4,17 @@
 
 use std::sync::{Arc, Weak};
 
+use vortex_array::ExecutionCtx;
 use vortex_array::scalar::Scalar;
+use vortex_error::VortexResult;
 
-use super::{FieldId, LazyNode, MetadataRequest, Plan, SchemaProjection, ZoneSource};
+use super::{
+    BoundExpression, EvidenceCost, FieldId, FieldMaskOps, LazyNode, MetadataRequest, Plan,
+    SchemaProjection, ZoneSource,
+};
+use crate::compile::evidence::{CompiledProof, ResidentProof};
 use crate::format::{ZoneAnswers, ZoneGrain};
+use crate::scan::compute::resolve_path_in_plan;
 
 /// Construct through [Plan::zoned]. Replacing the child, even with an
 /// equal-length plan, invalidates both resident facts and execution proofs.
@@ -166,5 +173,49 @@ impl Provider {
                 source.ranking_hint(&projection.rebind(request)?, budget)
             }
         }
+    }
+}
+
+impl Plan {
+    pub(crate) fn evaluate_field_proof(
+        self: &Arc<Self>,
+        proof: &CompiledProof,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<ResidentProof>> {
+        let Plan::Struct { row_count, fields } = self.as_ref() else {
+            return Ok(None);
+        };
+        proof.evaluate_resident(
+            *row_count,
+            |input| {
+                let Some(path) = FieldMaskOps::pure_field_path(input) else {
+                    return Ok(None);
+                };
+                let Some(field) = resolve_path_in_plan(self, &path)? else {
+                    // An opaque struct leaf can still have physical statistics
+                    // that include the validity of every intermediate parent.
+                    return fields.packed_field_facts(input);
+                };
+                let Some((data, source)) = field.leaf_plan.zone_partition() else {
+                    return Ok(None);
+                };
+                if field.any_ancestor_nullable
+                    || data.row_domain().exact_rows() != Some(*row_count)
+                    || source.zone_stat_cost() != Some(EvidenceCost::InMemory)
+                    || data.dtype() != input.dtype()
+                {
+                    return Ok(None);
+                }
+                let root = BoundExpression::new_root(data.dtype().clone());
+                let Some(facts) = source.resident_zone_facts(Some(&root))? else {
+                    return Ok(None);
+                };
+                if !facts.describes(&root) || !facts.matches_bounds(&source.zone_bounds()) {
+                    return Ok(None);
+                }
+                Ok(Some(Arc::new(facts.for_field(input))))
+            },
+            ctx,
+        )
     }
 }

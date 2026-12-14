@@ -253,7 +253,7 @@ impl ParquetPlanBuilder {
         self
     }
 
-    /// Select page boundaries for worker evidence. Only compact during
+    /// Bind predicates for open-time pruning and byte estimates. Only compact during
     /// lowering when the caller can discard physical positions.
     #[must_use]
     pub(crate) fn with_page_filters(mut self, filters: &[CompiledConjunct], prune: bool) -> Self {
@@ -289,8 +289,7 @@ impl ParquetPlanBuilder {
         self
     }
 
-    /// Wraps listed top-level columns with a per-column [`crate::stats::ParquetColumnZoneSource`] inside
-    /// `Plan::Struct` so mid-scan dynamic filters prune leaves in 0 I/O even under worker lookahead.
+    /// Include future dynamic inputs in the row-group byte estimate.
     #[must_use]
     pub fn with_dynamic_zone_cols(mut self, cols: Vec<FieldId>) -> Self {
         self.dynamic_zone_cols = cols;
@@ -462,7 +461,6 @@ impl ParquetPlanBuilder {
             schema_map: Arc::new(schema_map),
             positions,
             total_rows,
-            relevant_leaves,
             projected_leaves,
             next_share_id: Arc::new(AtomicU64::new(1)),
             builder: self,

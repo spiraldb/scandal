@@ -585,6 +585,7 @@ fn nested_field_mask_prunes_parquet_struct_and_shredded_variant_leaves_with_zero
 
     let props = WriterProperties::builder()
         .set_data_page_row_count_limit(64)
+        .set_write_batch_size(64)
         .set_statistics_enabled(EnabledStatistics::Page)
         .build();
     let batch = RecordBatch::try_new(
@@ -673,6 +674,45 @@ fn nested_field_mask_prunes_parquet_struct_and_shredded_variant_leaves_with_zero
         .with_file_len(file_len)
         .with_target_morsel_rows(Some(64))
         .build(Arc::clone(&meta))?;
+
+    // The nested pack is a single leaf in the plan. Its non-repeated
+    // ZIP pages still refer to physical parent rows.
+    let zip = bound::get_item(
+        "zip",
+        bound::get_item("address", bound::col("user", plan.dtype().clone())),
+    );
+    let program = ScanProgram::compile(
+        plan.dtype(),
+        Some(bound::gt_eq(zip, bound::lit(10_384_i32))),
+        ColMask::from_indices(vec![FieldId(1)]),
+    )?;
+    assert_eq!(
+        zone_src.prune_pages_sync(program.conjuncts())?,
+        RowSet::from_range(128..256)
+    );
+    let filtered = ParquetPlanBuilder::new(session.clone(), obj_id)
+        .with_file_len(file_len)
+        .with_target_morsel_rows(None)
+        .build(Arc::clone(&meta))?;
+    let scan = Scan::open_with_scheduler(
+        filtered,
+        ScanRequest::from(Arc::new(program)),
+        Arc::clone(&scheduler),
+        ScanOrder::RowOrdered,
+    )?;
+    let mut worker = scan.worker();
+    let mut rows = 0;
+    for _ in 0..256 {
+        match worker.step()? {
+            ScanWorkerProgress::Done => break,
+            ScanWorkerProgress::Batch(batch) => rows += batch.len(),
+            ScanWorkerProgress::Blocked(_) | ScanWorkerProgress::Yield => {
+                ParquetIoPump::pump_in_memory(&scheduler, &file_bytes);
+            }
+        }
+    }
+    assert_eq!(rows, 128);
+    assert_eq!(scan.telemetry().static_zones_pruned, 2);
 
     let ev_kept_path = FieldPath::from_name("ev").push("kept");
     let masks = vec![FieldMask::Exact(zip_path), FieldMask::Exact(ev_kept_path)];

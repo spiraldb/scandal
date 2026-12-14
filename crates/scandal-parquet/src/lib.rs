@@ -2,7 +2,8 @@
 //!
 //! Lowers unmodified Parquet v1/v2 files into:
 //! `Plan::Concat[RowGroups / PageMorsels]` -> `Plan::Zoned(ParquetZoneSource)` ->
-//! `Plan::Struct(ParquetRowGroupFieldSource)` -> `{ParquetColumnChunk, Plan::Dict, ShreddedPack}`.
+//! `Plan::Struct(ParquetRowGroupFieldSource)`. The outer zone contains footer facts.
+//! Eligible fields attach their own page zones around a decoded leaf or dictionary.
 
 mod bloom;
 mod builder;

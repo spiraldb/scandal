@@ -5,6 +5,7 @@
 //! zero redundant rows and zero manual VTables (`AGENTS.md` #1).
 
 mod deferred;
+mod zones;
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -276,7 +277,11 @@ impl FieldSource for WindowedFieldSource {
         let raw_fields = self.fields.field_plans(masks)?;
         let mut out = Vec::with_capacity(raw_fields.len());
         for (idx, field_plan) in raw_fields {
-            out.push((idx, WindowedPlan::slice(&field_plan, self.window.clone())?));
+            let sliced = WindowedPlan::slice(&field_plan, self.window.clone())?;
+            out.push((
+                idx,
+                zones::WindowedZones::attach(&field_plan, sliced, &self.window),
+            ));
         }
         Ok(out)
     }
