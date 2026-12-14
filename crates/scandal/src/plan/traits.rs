@@ -2452,6 +2452,14 @@ pub trait ZoneSource: Send + Sync + fmt::Debug + 'static {
     /// Supports both fixed Vortex `rows_per_zone` and ragged Parquet `ColumnIndex` page spans.
     fn zone_bounds(&self) -> ZoneBounds;
 
+    /// Restrict this source to a contiguous interval of its current rows.
+    /// Return a fresh zero-based view that can still acquire its own evidence.
+    /// Never fetch or decode anything here. By default a split can preserve
+    /// only resident column facts, with exactness weakened on clipped edges.
+    fn window(&self, _rows: Range<u64>) -> Option<Arc<dyn ZoneSource>> {
+        None
+    }
+
     /// Resident statistics for this exact layout snapshot, physical row mapping
     /// and input (None requests physical row counts). Never cache request masks,
     /// dynamic expressions or proofs here. A window or new zone partition must

@@ -4,12 +4,11 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 
 use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxHashMap;
 use vortex_array::ArrayRef;
-use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::arrays::StructArray;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
@@ -20,7 +19,6 @@ use vortex_layout::layouts::chunked::ChunkedLayout;
 use vortex_layout::segments::SegmentSource;
 use vortex_layout::{DynLayout, LayoutId, LayoutRef};
 use vortex_mask::Mask;
-use vortex_scan::plan::Zoned as ScanZonedPlan;
 use vortex_session::VortexSession;
 
 use scandal::compile::ZoneStats;
@@ -463,7 +461,15 @@ pub struct PrebuiltZoneStatColumns {
     pub nan_count_arr: Option<ArrayRef>,
 }
 
-type CachedZoneStatsEntry = (StructArray, Arc<[ZoneStats]>, Arc<PrebuiltZoneStatColumns>);
+#[derive(Clone, Debug)]
+struct CachedZoneStatsEntry {
+    table: StructArray,
+    // Sparse aggregates and prebuilt proof columns can use the table without
+    // unpacking every scalar. Share the first unpack across all source windows.
+    stats: Arc<OnceLock<VortexResult<Arc<[ZoneStats]>>>>,
+    prebuilt: Arc<PrebuiltZoneStatColumns>,
+}
+
 type CachedSlotEntry = (LayoutRef, Option<LayoutRef>);
 type CachedChunkOffsetsEntry = (LayoutRef, Arc<[u64]>);
 type CachedMorselWindowsEntry = (
@@ -473,7 +479,6 @@ type CachedMorselWindowsEntry = (
     Arc<[Range<u64>]>,
 );
 type CachedListElementsEntry = (LayoutRef, Option<Arc<SubtreeDemand>>, Weak<Plan>);
-type CachedZonedAggFnsEntry = (LayoutRef, Arc<[AggregateFnRef]>);
 
 /// Concurrent cache of decoded `ZonedLayout` statistics tables and extracted [`ZoneStats`]
 /// keyed by `(ObjectId, SegmentId)`.
@@ -518,10 +523,8 @@ impl DecodedZoneStatsCache {
         object_id: ObjectId,
         segment_id: u32,
     ) -> Option<(StructArray, Arc<[ZoneStats]>)> {
-        self.entries
-            .read()
-            .get(&(object_id, segment_id))
-            .map(|(st, zs, _)| (st.clone(), Arc::clone(zs)))
+        let (table, stats, _) = self.get_full_for_object(object_id, segment_id)?;
+        Some((table, stats))
     }
 
     /// Looks up the full cached `(StructArray, Arc<[ZoneStats]>, Arc<PrebuiltZoneStatColumns>)` entry (`ObjectId(0)`).
@@ -540,7 +543,43 @@ impl DecodedZoneStatsCache {
         object_id: ObjectId,
         segment_id: u32,
     ) -> Option<(StructArray, Arc<[ZoneStats]>, Arc<PrebuiltZoneStatColumns>)> {
-        self.entries.read().get(&(object_id, segment_id)).cloned()
+        let entry = self.entries.read().get(&(object_id, segment_id)).cloned()?;
+        let stats = entry
+            .stats
+            .get()
+            .and_then(|result| result.as_ref().ok())
+            .cloned()
+            .unwrap_or_default();
+        Some((entry.table, stats, entry.prebuilt))
+    }
+
+    /// Ranking is opportunistic. Never unpack a table or wait for its decoder.
+    pub(crate) fn try_stats_for_object(
+        &self,
+        object_id: ObjectId,
+        segment_id: u32,
+    ) -> Option<Arc<[ZoneStats]>> {
+        let entries = self.entries.try_read()?;
+        let stats = entries.get(&(object_id, segment_id))?.stats.get()?;
+        stats.as_ref().ok().cloned()
+    }
+
+    /// Upgrade a table-only entry without holding the map lock during extraction.
+    pub(crate) fn get_or_extract_for_object(
+        &self,
+        object_id: ObjectId,
+        segment_id: u32,
+        extract: impl FnOnce(&StructArray) -> VortexResult<Vec<ZoneStats>>,
+    ) -> VortexResult<Arc<[ZoneStats]>> {
+        let Some(entry) = self.entries.read().get(&(object_id, segment_id)).cloned() else {
+            vortex_bail!("missing decoded zone table for segment {segment_id}");
+        };
+        // The table is immutable. Extraction and any decode error are
+        // deterministic, with no I/O or waits on a host future.
+        entry
+            .stats
+            .get_or_init(|| extract(&entry.table).map(Arc::from))
+            .clone()
     }
 
     /// Inserts a decoded `(StructArray, Arc<[ZoneStats]>)` under `segment_id` (`ObjectId(0)`).
@@ -577,7 +616,15 @@ impl DecodedZoneStatsCache {
         self.entries
             .write()
             .entry((object_id, segment_id))
-            .or_insert((table, stats, prebuilt));
+            .or_insert_with(|| CachedZoneStatsEntry {
+                table,
+                stats: Arc::new(if stats.is_empty() {
+                    OnceLock::new()
+                } else {
+                    OnceLock::from(Ok(stats))
+                }),
+                prebuilt,
+            });
     }
 
     /// Returns the number of distinct `(ObjectId, SegmentId)` entries decoded into this cache.
@@ -643,7 +690,6 @@ pub struct VortexSharedState {
     slot_cache: RwLock<FxHashMap<(usize, usize), CachedSlotEntry>>,
     chunk_offsets: RwLock<FxHashMap<usize, CachedChunkOffsetsEntry>>,
     morsel_windows: RwLock<FxHashMap<MorselWindowsKey, CachedMorselWindowsEntry>>,
-    zoned_agg_fns: RwLock<FxHashMap<usize, CachedZonedAggFnsEntry>>,
     #[allow(clippy::mutable_key_type)]
     zone_proof_cache: RwLock<FxHashMap<(ObjectId, u32, ExactBoundExpr), Mask>>,
     decoded_segments: Arc<DecodedSegmentCache>,
@@ -691,7 +737,6 @@ impl VortexSharedState {
             slot_cache: RwLock::new(FxHashMap::default()),
             chunk_offsets: RwLock::new(FxHashMap::default()),
             morsel_windows: RwLock::new(FxHashMap::default()),
-            zoned_agg_fns: RwLock::new(FxHashMap::default()),
             zone_proof_cache: RwLock::new(FxHashMap::default()),
             decoded_segments: Arc::new(DecodedSegmentCache::new()),
             decoded_zone_stats: Arc::new(DecodedZoneStatsCache::new()),
@@ -958,29 +1003,6 @@ impl VortexSharedState {
         Arc::clone(stored)
     }
 
-    /// Memoizes a `ZonedLayout`'s aggregate function list across morsels so `ZonedLowerer` never
-    /// allocates `layout.new_plan()` per morsel.
-    #[must_use]
-    pub fn get_or_init_zoned_agg_fns(&self, layout: &LayoutRef) -> Arc<[AggregateFnRef]> {
-        let key = Arc::as_ptr(layout) as *const () as usize;
-        if let Some((_, cached)) = self.zoned_agg_fns.read().get(&key) {
-            return Arc::clone(cached);
-        }
-        let agg_fns = layout
-            .new_plan()
-            .ok()
-            .and_then(|p| {
-                p.as_opt::<ScanZonedPlan>()
-                    .map(|z| Arc::clone(z.aggregate_fns()))
-            })
-            .unwrap_or_default();
-        let mut guard = self.zoned_agg_fns.write();
-        let (_, stored) = guard
-            .entry(key)
-            .or_insert_with(|| (Arc::clone(layout), Arc::clone(&agg_fns)));
-        Arc::clone(stored)
-    }
-
     /// Looks up a previously evaluated file-wide static zone proof mask by `(stats_seg_id, proof)` (`ObjectId(0)`).
     #[must_use]
     #[allow(clippy::mutable_key_type)]
@@ -1242,11 +1264,11 @@ impl VortexLowerCx {
         self
     }
 
-    /// Offsets and validity are physical metadata. For data layouts the
-    /// same layout demand determines evidence needs in both Vortex entry points.
+    /// Only physical metadata such as offsets and validity omits zone descriptors.
+    /// A narrowed projection can still supply evidence to a parent aggregate or filter.
     #[must_use]
     pub fn should_skip_zone_evidence(&self) -> bool {
-        self.skip_zone_evidence || self.demand().is_some_and(|demand| !demand.needs_evidence())
+        self.skip_zone_evidence
     }
 
     /// Attaches an optional `[lo..hi)` row window and shared state for morsel-partitioned lowering.
@@ -1414,6 +1436,7 @@ pub trait VortexLayoutLowerer: Send + Sync + fmt::Debug + 'static {
 #[derive(Debug, Default, Clone)]
 pub struct VortexLowererRegistry {
     lowerers: Arc<FxHashMap<LayoutId, Arc<dyn VortexLayoutLowerer>>>,
+    builtin: bool,
 }
 
 impl VortexLowererRegistry {
@@ -1436,11 +1459,18 @@ impl VortexLowererRegistry {
             .register(Arc::new(ZonedLowerer))
             .register(Arc::new(LegacyStatsLowerer))
             .register(Arc::new(IndexedLowerer));
+        reg.builtin = true;
         reg
+    }
+
+    /// Only the unmodified built-ins guarantee the native physical row mapping.
+    pub(crate) const fn is_builtin(&self) -> bool {
+        self.builtin
     }
 
     /// Registers (or replaces) a [`VortexLayoutLowerer`] for its [`LayoutId`].
     pub fn register(&mut self, lowerer: Arc<dyn VortexLayoutLowerer>) -> &mut Self {
+        self.builtin = false;
         Arc::make_mut(&mut self.lowerers).insert(lowerer.id(), lowerer);
         self
     }

@@ -35,7 +35,8 @@ impl ZoneBounds {
     }
 
     /// Clip an already validated partition and rebase it to the split origin.
-    pub(crate) fn window(&self, window: &Range<u64>) -> Self {
+    #[must_use]
+    pub fn window(&self, window: &Range<u64>) -> Self {
         let spans = self
             .overlapping(window.clone())
             .filter_map(|i| {

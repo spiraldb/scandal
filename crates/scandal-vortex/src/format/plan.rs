@@ -1,22 +1,19 @@
 //! Planning one scan of an opened Vortex file: prune zones with the request's conjuncts, then
-//! lower the surviving row windows into morsels, attaching per-zone statistics where dynamic
-//! filters need them.
+//! lower the surviving row windows independently of the fields’ statistics partitions.
 
 use std::ops::Range;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, LazyLock};
 
-use rustc_hash::FxHashMap;
 use scandal::io::ObjectId;
-use scandal::plan::{ColMask, FieldId, FieldMaskOps, IoCx, Plan, ZoneBounds};
+use scandal::plan::{ColMask, FieldId, FieldMaskOps, IoCx, Plan};
 use vortex_error::VortexResult;
 use vortex_layout::segments::SegmentSource;
 
-use super::window::VortexWindowZoneStats;
-use super::{VortexFileNode, VortexScanParams, VortexZoneStatEntry};
-use crate::stats::{VortexFileZoneSource, VortexZonePruner};
+use super::{VortexFileNode, VortexScanParams};
+use crate::stats::{VortexFileZoneSource, VortexZonePruner, VortexZoneSource};
 use crate::{
-    DEFAULT_VORTEX_MORSEL_ROWS, UnreachableSegmentSource, VortexLowerCx, VortexLowererRegistry,
+    StructLowerer, UnreachableSegmentSource, VortexLowerCx, VortexLowererRegistry,
     VortexPlanBuilder, VortexSharedState,
 };
 
@@ -25,15 +22,6 @@ const ROWS_PER_PRUNED_ZONE: u64 = 8_192;
 
 static BUILTIN_LOWERERS: LazyLock<VortexLowererRegistry> =
     LazyLock::new(VortexLowererRegistry::with_builtins);
-
-/// A column's decoded zone statistics: its zone length and one entry per zone.
-type ZoneStatColumn = (FieldId, u64, Arc<[VortexZoneStatEntry]>);
-
-/// Per-zone statistics of each column, for one window.
-type WindowZoneStats = (
-    Vec<Range<u64>>,
-    FxHashMap<FieldId, Arc<[VortexZoneStatEntry]>>,
-);
 
 /// The row windows that survive open-time pruning.
 struct Pruned {
@@ -51,9 +39,6 @@ impl VortexFileNode {
         params: &VortexScanParams<'_>,
         io: &mut IoCx<'_>,
     ) -> VortexResult<(Arc<Plan>, u64)> {
-        if !params.dynamic_zone_cols.is_empty() {
-            return self.plan_dynamic_zones(object, params, io).await;
-        }
         let root = self.footer.layout();
         let full_rows = root.row_count();
         let pruned = self.prune(object, params, io).await?;
@@ -62,13 +47,38 @@ impl VortexFileNode {
             return Ok((self.empty_plan(), dyn_pruned));
         }
 
-        let base_cx = self.lower_cx(object, params, true, io);
+        let base_cx = self.lower_cx(object, params, io);
+        // Ordered readers require independently addressable key windows.
+        // The core ranks a bounded set of physical partitions at a time.
+        // A key zone can cross data chunks without expanding their plans.
+        let key_rows = params.ordered_key.and_then(|key| self.zone_len(key));
+        if let Some(key) = params.ranking_key
+            && root.encoding_id() == crate::layout_ids::struct_()
+            && let Some(field) = self.field_layout(key)
+            && field.row_count() == full_rows
+            && let Some(source) = VortexZoneSource::for_layout(&field, &base_cx)?
+        {
+            source.prepare_stats(io).await?;
+            let source: Arc<dyn scandal::plan::ZoneSource> = Arc::new(source);
+            let children = pruned
+                .windows
+                .into_iter()
+                .map(|rows| {
+                    let first = rows.start;
+                    StructLowerer::ranked(root, &base_cx, rows, key, Arc::clone(&source))
+                        .with_file_deletes(params.deletes, first)
+                })
+                .collect::<VortexResult<Vec<_>>>()?;
+            return Ok((self.concat(children)?, dyn_pruned));
+        }
 
-        if pruned.windows.len() == 1 && pruned.windows[0] == (0..full_rows) {
+        if key_rows.is_none() && pruned.windows.len() == 1 && pruned.windows[0] == (0..full_rows) {
             let data = BUILTIN_LOWERERS
                 .lower(root, &base_cx)?
                 .with_file_deletes(params.deletes, 0)?;
-            if params.one_zone_per_morsel && params.static_conjuncts.is_empty() {
+            if (params.ordered_key.is_some() || params.ranking_key.is_some())
+                && params.static_conjuncts.is_empty()
+            {
                 let evidence = VortexFileZoneSource::new(
                     full_rows,
                     self.footer.statistics().cloned().map(Arc::new),
@@ -84,11 +94,11 @@ impl VortexFileNode {
         } else {
             let mut morsels = Vec::new();
             for win in pruned.windows {
-                match params.target_morsel_rows {
-                    Some(target) if target > 0 && pruned.rows > 65_536 => {
+                match key_rows.or(params.target_morsel_rows) {
+                    Some(target) if target > 0 && (key_rows.is_some() || pruned.rows > 65_536) => {
                         let mut pos = win.start;
                         while pos < win.end {
-                            let next = (pos + target).min(win.end);
+                            let next = pos.saturating_add(target - pos % target).min(win.end);
                             morsels.push(pos..next);
                             pos = next;
                         }
@@ -98,6 +108,16 @@ impl VortexFileNode {
             }
             morsels
         };
+        Ok((self.lower_windows(base_cx, morsels, params)?, dyn_pruned))
+    }
+
+    fn lower_windows(
+        &self,
+        base_cx: VortexLowerCx,
+        morsels: Vec<Range<u64>>,
+        params: &VortexScanParams<'_>,
+    ) -> VortexResult<Arc<Plan>> {
+        let root = self.footer.layout();
         let children = morsels
             .into_iter()
             .map(|win| {
@@ -108,128 +128,7 @@ impl VortexFileNode {
                     .with_file_deletes(params.deletes, first_row)
             })
             .collect::<VortexResult<Vec<_>>>()?;
-        Ok((self.concat(children)?, dyn_pruned))
-    }
-
-    /// Plans a scan whose morsels carry per-zone statistics of `params.dynamic_zone_cols`, so
-    /// dynamic filters can skip zones as they tighten.
-    pub(crate) async fn plan_dynamic_zones(
-        &self,
-        object: ObjectId,
-        params: &VortexScanParams<'_>,
-        io: &mut IoCx<'_>,
-    ) -> VortexResult<(Arc<Plan>, u64)> {
-        let root = self.footer.layout();
-        let pruned = self.prune(object, params, io).await?;
-        let dyn_pruned = pruned.dynamic_zones_pruned;
-        if pruned.windows.is_empty() {
-            return Ok((self.empty_plan(), dyn_pruned));
-        }
-
-        let mut decoded: Vec<ZoneStatColumn> = Vec::new();
-        for &col in params.dynamic_zone_cols {
-            if let Some((zone_len, entries)) = self.zone_stat_column(col, object, io).await? {
-                decoded.push((col, zone_len, entries));
-            }
-        }
-        let base_cx = self.lower_cx(object, params, false, io);
-
-        let base_zl = decoded
-            .iter()
-            .map(|&(_, zl, _)| zl)
-            .min()
-            .unwrap_or(ROWS_PER_PRUNED_ZONE)
-            .max(1);
-        let morsel_step = if params.one_zone_per_morsel {
-            base_zl
-        } else {
-            let raw = params
-                .target_morsel_rows
-                .unwrap_or(DEFAULT_VORTEX_MORSEL_ROWS)
-                .max(1);
-            if raw >= base_zl {
-                (raw / base_zl).max(1).saturating_mul(base_zl)
-            } else {
-                raw
-            }
-        };
-        let uniform_cols = decoded.iter().all(|&(_, zl, _)| zl == base_zl).then(|| {
-            Arc::new(
-                decoded
-                    .iter()
-                    .map(|(col, _, entries)| (*col, Arc::clone(entries)))
-                    .collect::<FxHashMap<_, _>>(),
-            )
-        });
-
-        let morsels = if let Some(chunks) = self.natural_chunks(params)? {
-            split_along_natural_chunks(&pruned.windows, &chunks)
-        } else if !params.one_zone_per_morsel && params.target_morsel_rows.is_none() {
-            pruned.windows
-        } else {
-            let mut morsels = Vec::new();
-            for win in pruned.windows {
-                let mut pos = win.start;
-                while pos < win.end {
-                    let end = ((pos / morsel_step) + 1)
-                        .saturating_mul(morsel_step)
-                        .min(win.end);
-                    morsels.push(pos..end);
-                    pos = end;
-                }
-            }
-            morsels
-        };
-
-        let mut children = Vec::with_capacity(morsels.len());
-        for win in morsels {
-            let (pos, end) = (win.start, win.end);
-            let rows = end.saturating_sub(pos);
-            if rows == 0 {
-                continue;
-            }
-            let data = base_cx
-                .with_row_window(Some(win))
-                .lower(root)?
-                .with_file_deletes(params.deletes, pos)?;
-            if decoded.is_empty() {
-                children.push(data);
-                continue;
-            }
-            let zone_aligned = pos.is_multiple_of(base_zl);
-            let whole_zones =
-                zone_aligned && (end.is_multiple_of(base_zl) || end == root.row_count());
-            let fixed = ZoneBounds::Fixed {
-                rows_per_zone: base_zl,
-                row_count: rows,
-            };
-            let evidence = match &uniform_cols {
-                Some(cols) if whole_zones => VortexWindowZoneStats {
-                    projected: Default::default(),
-                    bounds: fixed,
-                    zone_offset: usize::try_from(pos / base_zl).unwrap_or(usize::MAX),
-                    struct_dtype: root.dtype().clone(),
-                    cols: Arc::clone(cols),
-                },
-                _ => {
-                    let (sub_ranges, cols) =
-                        window_zone_stats(&decoded, pos, end, base_zl, root.row_count());
-                    VortexWindowZoneStats {
-                        projected: Default::default(),
-                        bounds: if zone_aligned {
-                            fixed
-                        } else {
-                            ZoneBounds::Ragged(Arc::from(sub_ranges))
-                        },
-                        zone_offset: 0,
-                        struct_dtype: root.dtype().clone(),
-                        cols: Arc::new(cols),
-                    }
-                }
-            };
-            children.push(Arc::new(Plan::zoned(data, Arc::new(evidence))));
-        }
-        Ok((self.concat(children)?, dyn_pruned))
+        self.concat(children)
     }
 
     /// Prunes zones with the open-time conjuncts, counting those the dynamic ones pruned.
@@ -244,7 +143,7 @@ impl VortexFileNode {
         let static_rows = if !has_dyn || params.static_conjuncts.is_empty() {
             full_rows
         } else {
-            let (windows, _) = VortexZonePruner::prune_windows_cached(
+            let windows = VortexZonePruner::prune_windows_cached(
                 &self.footer,
                 params.static_conjuncts,
                 &self.zone_segments,
@@ -269,7 +168,6 @@ impl VortexFileNode {
                 io,
             )
             .await?
-            .0
         };
         let rows = window_rows(&windows);
         let dynamic_zones_pruned = if has_dyn && static_rows > rows {
@@ -288,15 +186,12 @@ impl VortexFileNode {
         &self,
         object: ObjectId,
         params: &VortexScanParams<'_>,
-        size_for_workers: bool,
         io: &IoCx<'_>,
     ) -> VortexLowerCx {
-        let mut state = VortexSharedState::with_preloaded_segments((*self.zone_segments).clone())
+        let state = VortexSharedState::with_preloaded_segments((*self.zone_segments).clone())
             .with_zone_stats_cache(Arc::clone(&self.zone_stats))
-            .with_defer_canonical(true);
-        if size_for_workers {
-            state = state.with_expected_workers(params.expected_workers);
-        }
+            .with_defer_canonical(true)
+            .with_expected_workers(params.expected_workers);
         let segments: Arc<dyn SegmentSource> = Arc::new(UnreachableSegmentSource);
         VortexLowerCx::new(
             &BUILTIN_LOWERERS,
@@ -316,7 +211,7 @@ impl VortexFileNode {
         &self,
         params: &VortexScanParams<'_>,
     ) -> VortexResult<Option<Vec<Range<u64>>>> {
-        if !params.prefer_natural_chunks || params.one_zone_per_morsel {
+        if !params.prefer_natural_chunks {
             return Ok(None);
         }
         let root = self.footer.layout();
@@ -341,50 +236,6 @@ impl VortexFileNode {
         }
         Plan::try_from_partitions(self.footer.layout().dtype().clone(), children)
     }
-}
-
-/// Per-zone statistics of `decoded` columns for the window `pos..end`, split at `zone_len`
-/// boundaries, with zones of coarser columns unioned to fit.
-pub(super) fn window_zone_stats(
-    decoded: &[ZoneStatColumn],
-    pos: u64,
-    end: u64,
-    zone_len: u64,
-    file_rows: u64,
-) -> WindowZoneStats {
-    let mut sub_ranges = Vec::new();
-    let mut per_col: FxHashMap<FieldId, Vec<VortexZoneStatEntry>> = FxHashMap::default();
-    let mut sub_pos = pos;
-    while sub_pos < end {
-        let sub_end = ((sub_pos / zone_len) + 1).saturating_mul(zone_len).min(end);
-        sub_ranges.push((sub_pos - pos)..(sub_end - pos));
-        for (col, col_zl, entries) in decoded {
-            // The base zone is the shortest, so at most two source zones overlap.
-            // Project each overlap before combining counts and bounds.
-            let project = |start: u64, stop: u64| {
-                let index = start / col_zl;
-                let parent_rows = (*col_zl).min(file_rows - index * col_zl);
-                let entry = entries.get(usize::try_from(index).ok()?)?;
-                Some(entry.project_to_subrange(stop - start, parent_rows))
-            };
-            let boundary = sub_pos.saturating_add(col_zl - sub_pos % col_zl);
-            let entry = if boundary >= sub_end {
-                project(sub_pos, sub_end)
-            } else {
-                project(sub_pos, boundary)
-                    .zip(project(boundary, sub_end))
-                    .and_then(|(left, right)| VortexZoneStatEntry::union(&[left, right]))
-            }
-            .unwrap_or_else(VortexZoneStatEntry::unknown);
-            per_col.entry(*col).or_default().push(entry);
-        }
-        sub_pos = sub_end;
-    }
-    let cols = per_col
-        .into_iter()
-        .map(|(col, entries)| (col, Arc::from(entries)))
-        .collect();
-    (sub_ranges, cols)
 }
 
 fn window_rows(windows: &[Range<u64>]) -> u64 {

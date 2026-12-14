@@ -23,7 +23,6 @@ impl VortexZoneSource {
         table: &StructArray,
         req: &AggRequest,
         live: &ZoneSelection,
-        base: usize,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Vec<Option<Scalar>>> {
         let bounds = self.zone_bounds();
@@ -44,7 +43,7 @@ impl VortexZoneSource {
 
         let mut out = Vec::with_capacity(live.selected_count());
         for z in live.ordinals() {
-            let Some(idx) = base.checked_add(z).filter(|&i| i < table.len()) else {
+            let Some(idx) = self.window.whole_index(z) else {
                 out.push(None);
                 continue;
             };

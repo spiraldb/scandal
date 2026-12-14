@@ -16,7 +16,6 @@ use vortex_array::serde::SerializedArray;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use vortex_file::SegmentSpec;
 use vortex_layout::layouts::flat::FlatLayout;
-use vortex_layout::layouts::zoned::Zoned;
 use vortex_layout::{LayoutId, LayoutRef};
 use vortex_session::VortexSession;
 
@@ -46,43 +45,13 @@ impl VortexLayoutLowerer for ZonedLowerer {
             return Ok(data);
         }
 
-        let Some(zoned) = layout.as_opt::<Zoned>() else {
-            vortex_bail!(
-                "expected vortex.zoned layout, got `{}`",
-                layout.encoding_id()
-            );
-        };
-        let Some(zone_map_spec) = zoned.zone_maps().first() else {
+        let Some(source) = VortexZoneSource::for_layout(layout, cx)? else {
             return Ok(data);
         };
-        let Ok(zone_len) = u64::try_from(zone_map_spec.zone_len()) else {
-            return Ok(data);
-        };
-        if zone_len == 0 {
+        if data.row_domain().exact_rows() != Some(source.row_count()) {
             return Ok(data);
         }
-        let aggregate_fns = Arc::clone(zone_map_spec.aggregate_fns());
-        let Some(row_count) = data.row_domain().exact_rows() else {
-            return Ok(data);
-        };
-        let stats_layout = cx.shared_state().get_or_try_slot(layout, 1)?;
-        let zone_base_idx = compute_zone_base_idx(cx.row_window(), zone_len, layout.row_count());
-
-        let evidence = Arc::new(VortexZoneSource::new(
-            zone_len,
-            row_count,
-            layout.row_count(),
-            data_layout.dtype().clone(),
-            aggregate_fns,
-            zone_base_idx,
-            stats_layout,
-            Arc::clone(cx.segment_map()),
-            cx.object_id(),
-            Arc::clone(cx.shared_state()),
-            cx.session().clone(),
-        ));
-
-        Ok(Arc::new(Plan::zoned(data, evidence)))
+        Ok(Arc::new(Plan::zoned(data, Arc::new(source))))
     }
 }
 
@@ -100,22 +69,6 @@ impl VortexLayoutLowerer for LegacyStatsLowerer {
             vortex_bail!("LegacyStatsLayout missing data child slot 0");
         };
         cx.lower(&data_layout)
-    }
-}
-
-fn compute_zone_base_idx(
-    row_window: Option<std::ops::Range<u64>>,
-    zone_len: u64,
-    full_rows: u64,
-) -> Option<usize> {
-    match row_window {
-        None => Some(0usize),
-        Some(win)
-            if win.start % zone_len == 0 && (win.end == full_rows || win.end % zone_len == 0) =>
-        {
-            usize::try_from(win.start / zone_len).ok()
-        }
-        Some(_) => None,
     }
 }
 

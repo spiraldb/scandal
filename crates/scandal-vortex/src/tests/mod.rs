@@ -17,6 +17,7 @@ use std::future::poll_fn;
 use std::sync::Arc;
 use std::task::Poll;
 
+use futures::FutureExt;
 use rustc_hash::FxHashMap;
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
 use vortex_array::aggregate_fn::fns::max::Max;
@@ -738,17 +739,20 @@ fn vortex_zero_io_aggregates_and_zoned_pruning() -> VortexResult<()> {
 }
 
 #[test]
-fn uniform_prebuilt_zone_pruner_tracks_per_column_satisfiable_cols() -> VortexResult<()> {
+fn file_pruner_attributes_satisfaction_only_on_live_rows() -> VortexResult<()> {
     vx_block_on(|handle| async {
         let session = make_vortex_session().with_handle(handle);
-        // 3 zones of 8,192 rows = 24,576 rows:
-        // - c0 ("k"): [0..24576) -> zone 0=[0..8191], zone 1=[8192..16383], zone 2=[16384..24575]
-        // - c1 ("v"): alternating 0/100 inside every zone -> min=0, max=100 in all 3 zones!
+        // Only the first zone satisfies v < 50. The other two are mixed.
         let n = 24_576_i32;
         let k_arr = PrimitiveArray::from_iter(0..n).into_array();
-        let v_arr =
-            PrimitiveArray::from_iter((0..n).map(|i| if i % 2 == 0 { 0_i32 } else { 100_i32 }))
-                .into_array();
+        let v_arr = PrimitiveArray::from_iter((0..n).map(|i| {
+            if i < 8192 || i % 2 == 0 {
+                0_i32
+            } else {
+                100_i32
+            }
+        }))
+        .into_array();
         let st = StructArray::try_new(
             FieldNames::from(["k", "v"]),
             vec![k_arr, v_arr],
@@ -779,16 +783,12 @@ fn uniform_prebuilt_zone_pruner_tracks_per_column_satisfiable_cols() -> VortexRe
         let mut io_sess = scope.session();
         let mut node_io = IoCx::new(&scope, &mut io_sess);
 
-        // Filter: `k >= 8192 AND v < 50`:
-        // - `k >= 8192` falsifies zone 0 (`[0..8192)`) and SATISFIES zones 1 & 2 -> `FieldId(0)` IS satisfiable!
-        // - `v < 50` neither falsifies nor satisfies any zone (`min=0, max=100`) -> `FieldId(1)` is NOT satisfiable!
+        // The first zone is rejected by k, so v cannot claim satisfaction.
         let root_dt = vxf.footer().layout().dtype().clone();
         let pred =
             and(gt_eq(col("k"), lit(8_192_i32)), lt(col("v"), lit(50_i32))).bind(&root_dt)?;
         let program = ScanProgram::compile(&root_dt, Some(pred), ColMask::all())?;
 
-        // Preload all segments into map so `prune_windows_with_satisfiable_cols` runs 0-I/O
-        // and exercises both cache populate (pass 1) and `PrebuiltZoneStatColumns` hit (pass 2)!
         let mut preloaded = FxHashMap::default();
         for (idx, spec) in vxf.footer().segment_map().iter().enumerate() {
             let s = usize::try_from(spec.offset).unwrap_or(0);
@@ -799,22 +799,68 @@ fn uniform_prebuilt_zone_pruner_tracks_per_column_satisfiable_cols() -> VortexRe
                 BufferHandle::new_host(slice),
             );
         }
-        let z_cache = DecodedZoneStatsCache::new();
-        for _ in 0..2 {
+        let decoded = DecodedZoneStatsCache::new();
+        let tables = DecodedZoneStatsCache::new();
+        for cache in [&decoded, &tables] {
             let (surviving, sat_cols) = VortexZonePruner::prune_windows_with_satisfiable_cols(
                 vxf.footer(),
                 program.conjuncts(),
                 &preloaded,
-                Some(&z_cache),
+                Some(cache),
                 obj_id,
                 &session,
                 &mut node_io,
             )
-            .await?;
+            .now_or_never()
+            .expect("preloaded or decoded statistics require no I/O")?;
             assert_eq!(surviving, vec![8_192..24_576]);
             assert!(sat_cols.contains(&FieldId(0)));
             assert!(!sat_cols.contains(&FieldId(1)));
+
+            // Reopen with the runtime source's cache shape, a decoded table
+            // and prebuilt columns but no scalar facts or raw buffers.
+            for (id, _) in preloaded.drain() {
+                if let Some((table, _, columns)) = decoded.get_full_for_object(obj_id, id) {
+                    tables.insert_with_prebuilt_for_object(
+                        obj_id,
+                        id,
+                        table,
+                        Arc::from([]),
+                        columns,
+                    );
+                }
+            }
         }
+
+        // Two separate proofs on k reject complementary zones. Stop before
+        // requesting v, even though the footer cannot reject either bound.
+        let reject = and(
+            and(
+                gt_eq(col("k"), lit(8_192_i32)),
+                lt(col("k"), lit(8_192_i32)),
+            ),
+            lt(col("v"), lit(50_i32)),
+        )
+        .bind(&root_dt)?;
+        let reject = ScanProgram::project_all(&root_dt, Some(reject));
+        let first = DecodedZoneStatsCache::new();
+        let k = vxf.footer().layout().slot(1)?.expect("k layout");
+        let map = k.slot(1)?.expect("k zone map");
+        let id = *map.segment_ids()[0];
+        let (table, stats, columns) = decoded.get_full_for_object(obj_id, id).expect("k stats");
+        first.insert_with_prebuilt_for_object(obj_id, id, table, stats, columns);
+        let (surviving, sat_cols) = VortexZonePruner::prune_windows_with_satisfiable_cols(
+            vxf.footer(),
+            reject.conjuncts(),
+            &preloaded,
+            Some(&first),
+            obj_id,
+            &session,
+            &mut node_io,
+        )
+        .now_or_never()
+        .expect("no pending read for v after rejecting all rows")?;
+        assert!(surviving.is_empty() && sat_cols.is_empty());
         Ok(())
     })
 }

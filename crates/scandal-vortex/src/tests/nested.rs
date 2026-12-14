@@ -620,9 +620,8 @@ fn nested_struct_zoned_field_retains_zone_source_and_prunes_dead_zones_at_zero_i
                 Arc::clone(&shared_state),
             )?;
 
-        // 1. Verify lowered Plan structure directly on window 0:
-        //    `a.b` (nested child 3) MUST wrap in `Plan::Zoned` (`VortexZoneSource`), whereas
-        //    `a.f0` (nested child 0, same index as root `a`!) MUST NOT wrap in `Plan::Zoned`!
+        // Both children describe their physical zones. Only the predicate
+        // on a.b can require a map read. The projection of a.f0 cannot.
         let first_win = match plan.as_ref() {
             Plan::Concat(PartitionSequence::OnDemand(seq)) => seq.partition_plan(
                 0,
@@ -665,8 +664,8 @@ fn nested_struct_zoned_field_retains_zone_source_and_prunes_dead_zones_at_zero_i
             .find_map(|(idx, p)| (*idx == 3).then(|| Arc::clone(p)))
             .ok_or_else(|| vortex_err!("missing nested field a.b"))?;
         assert!(
-            !matches!(f0_plan.as_ref(), Plan::Zoned { .. }),
-            "unfiltered nested field a.f0 must NOT retain VortexZoneSource: {f0_plan:?}"
+            matches!(f0_plan.as_ref(), Plan::Zoned { .. }),
+            "missing physical zones for projected field a.f0: {f0_plan:?}"
         );
         assert!(
             matches!(b_plan.as_ref(), Plan::Zoned { .. }),
@@ -715,6 +714,18 @@ fn nested_struct_zoned_field_retains_zone_source_and_prunes_dead_zones_at_zero_i
             dead_leaf_ranges.len()
         );
 
+        let projected_stats = a_layout
+            .slot(1)?
+            .and_then(|field| field.slot(1).ok().flatten())
+            .ok_or_else(|| vortex_err!("missing a.f0 zone map"))?;
+        let stats_id = projected_stats
+            .segment_ids()
+            .first()
+            .copied()
+            .ok_or_else(|| vortex_err!("missing a.f0 stats segment"))?;
+        let spec = &seg_map[*stats_id as usize];
+        let unused_stats = spec.offset..spec.offset + u64::from(spec.length);
+
         // 2. Drive end-to-end `Scan` with `coalesce: None` and verify dead zones of `a.b` are
         //    pruned via `VortexZoneSource` with ZERO physical reads on dead leaf segments!
         let scan = Scan::builder_with_scheduler(
@@ -762,6 +773,10 @@ fn nested_struct_zoned_field_retains_zone_source_and_prunes_dead_zones_at_zero_i
             scan.telemetry().static_zones_pruned
         );
         for rd in &read_ranges {
+            assert!(
+                rd.end <= unused_stats.start || rd.start >= unused_stats.end,
+                "projecting a.f0 should not fetch its zone map"
+            );
             for dead in &dead_leaf_ranges {
                 let overlaps = rd.start < dead.end && dead.start < rd.end;
                 assert!(
