@@ -480,6 +480,19 @@ impl PartitionRun {
         self
     }
 
+    /// Only local traversal can overlap chunks within an opened input.
+    /// Keep the prefix head conservative and avoid calling a provider under its lock.
+    pub(in crate::scan) fn local_step(&self, ordinal: usize) -> SubtreeStep {
+        if !self.may_need_expansion_permit
+            && self.subtree_context.zone_rechecks.is_empty()
+            && let Some(PartitionSequence::OnDemand(source)) = self.source.children()
+            && source.is_chunk_sequence()
+        {
+            return SubtreeStep::Chunk;
+        }
+        self.next_step(ordinal)
+    }
+
     pub(in crate::scan) fn next_step(&self, ordinal: usize) -> SubtreeStep {
         match self.source.children() {
             None => SubtreeStep::Recheck,

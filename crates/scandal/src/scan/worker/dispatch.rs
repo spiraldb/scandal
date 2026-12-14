@@ -81,6 +81,7 @@ impl ScanWorker {
         let demand = self.planner.traversal_constraints(
             self.registration.frontier.uses_prefix(),
             self.registration.output.has_row_limit(),
+            self.stats.batches_emitted == 0,
             self.subtree_ranking.as_ref(),
         );
         let mut progressed = false;
@@ -203,7 +204,13 @@ impl ScanWorker {
                         decision,
                         turn,
                         purpose,
-                        run.next_step(ordinal),
+                        // Exclude local continuations such as evidence waits.
+                        // Only pending deque entries are known payload reads.
+                        if decision.overlap_chunks && self.slots.is_empty() {
+                            run.local_step(ordinal)
+                        } else {
+                            run.next_step(ordinal)
+                        },
                         Some(run.ordinal_count),
                         self.registration.peers(),
                     ) {
