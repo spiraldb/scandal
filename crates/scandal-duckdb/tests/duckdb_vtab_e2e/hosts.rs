@@ -1,4 +1,6 @@
 //! The same SQL and files as the DataFusion --only hosts benchmark.
+//! For cold discovery run one process per query with SCANDAL_DIRECT_SQL=1
+//! and SCANDAL_QUERIES=H-COUNT. The default view setup binds outside the timer.
 
 use std::env;
 use std::io::{Read, Write};
@@ -68,9 +70,16 @@ fn qualify() -> VortexResult<()> {
         engines.reverse();
     }
     let readers = filter("SCANDAL_READERS", &engines.map(|(name, _)| name));
-    let lines = include_str!("../../../../scripts/evidence_hosts.tsv");
-    let labels: Vec<_> = lines
+    let explicit = env::var_os("SCANDAL_QUERIES").is_some();
+    let lines = include_str!("../../../../scripts/evidence_hosts.tsv")
         .lines()
+        .chain(
+            include_str!("../../../../scripts/evidence_startup.tsv")
+                .lines()
+                .filter(|_| explicit),
+        );
+    let labels: Vec<_> = lines
+        .clone()
         .filter_map(|s| s.split_once('\t').map(|p| p.0))
         .collect();
     let queries = filter("SCANDAL_QUERIES", &labels);
@@ -78,12 +87,13 @@ fn qualify() -> VortexResult<()> {
         .unwrap_or_else(|_| "1".into())
         .parse()
         .map_err(|e| vortex_err!("invalid warm count: {e}"))?;
+    let direct = env::var_os("SCANDAL_DIRECT_SQL").is_some();
     let port = env::var("SCANDAL_HTTP_PORT")
         .ok()
         .map(|s| s.parse::<u16>())
         .transpose()
         .map_err(|e| vortex_err!("invalid HTTP port: {e}"))?;
-    for line in lines.lines() {
+    for line in lines {
         let (query, sql) = line
             .split_once('\t')
             .ok_or_else(|| vortex_err!("invalid host query"))?;
@@ -136,9 +146,15 @@ fn qualify() -> VortexResult<()> {
                 conn.query("SET GLOBAL enable_external_file_cache = false")?;
                 conn.query("LOAD httpfs")?;
             }
-            conn.query(&format!(
-                "CREATE VIEW hits AS SELECT * FROM {engine}('{path}')"
-            ))?;
+            // Direct SQL includes cold file discovery in the measured query.
+            let source = format!("{engine}('{path}')");
+            let statement = if direct {
+                assert!(sql.contains("FROM hits"));
+                sql.replace("FROM hits", &format!("FROM {source}"))
+            } else {
+                conn.query(&format!("CREATE VIEW hits AS SELECT * FROM {source}"))?;
+                sql.to_owned()
+            };
             for iteration in 0..=warm {
                 let state = if iteration == 0 {
                     "fresh-session"
@@ -151,7 +167,7 @@ fn qualify() -> VortexResult<()> {
                 // duckdb_query materializes the whole result. Value extraction
                 // and comparison are outside the clock for both SQL engines.
                 let start = Instant::now();
-                let result = conn.query(sql)?;
+                let result = conn.query(&statement)?;
                 let final_ms = start.elapsed().as_secs_f64() * 1_000.0;
                 let store = match port {
                     Some(port) => control(port, "end")?,
@@ -173,7 +189,7 @@ fn qualify() -> VortexResult<()> {
             if matches!(query, "H-TOPK" | "H-MIXED")
                 && env::var_os("SCANDAL_BENCH_PHASES").is_some()
             {
-                let plan = collect_rows(conn.query(&format!("EXPLAIN ANALYZE {sql}"))?)?
+                let plan = collect_rows(conn.query(&format!("EXPLAIN ANALYZE {statement}"))?)?
                     .iter()
                     .map(|row| as_string(&row[1]))
                     .collect::<VortexResult<Vec<_>>>()?
