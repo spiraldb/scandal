@@ -252,7 +252,7 @@ fn table_dtype(format: &Arc<dyn FileFormat>, bytes: &Bytes) -> VortexResult<DTyp
 
 fn data_spec(bytes: &Bytes) -> ObjectSpec {
     ObjectSpec::new(
-        ObjectIdentity::versioned("s3://tbl/data/0.parquet", "v1"),
+        ObjectIdentity::immutable("s3://tbl/data/0.parquet", "v1"),
         16,
         None,
         Some(bytes.len() as u64),
@@ -307,7 +307,7 @@ fn manifest_pruned_file_reads_neither_data_nor_deletes() -> VortexResult<()> {
     let dtype = table_dtype(&format, &bytes)?;
     let dv = Bytes::from(PuffinDv::encode(&RoaringTreemap::from_iter([1_u64, 2]))?);
     let dv_spec = ObjectSpec::new(
-        ObjectIdentity::versioned("s3://tbl/dv.puffin", "v1"),
+        ObjectIdentity::immutable("s3://tbl/dv.puffin", "v1"),
         4,
         None,
         None,
@@ -412,7 +412,7 @@ fn check_file_relative_deletes(reordered: bool) -> VortexResult<()> {
     let mut puffin = vec![0_u8; 32];
     puffin.extend_from_slice(&dv);
     let dv_spec = ObjectSpec::new(
-        ObjectIdentity::versioned("s3://tbl/dv.puffin", "v1"),
+        ObjectIdentity::immutable("s3://tbl/dv.puffin", "v1"),
         4,
         None,
         None,
@@ -480,7 +480,7 @@ fn puffin_dv_file_still_prunes_row_groups() -> VortexResult<()> {
     let dtype = table_dtype(&format, &bytes)?;
     let dv = Bytes::from(PuffinDv::encode(&RoaringTreemap::from_iter([3_u64, 900]))?);
     let dv_spec = ObjectSpec::new(
-        ObjectIdentity::versioned("s3://tbl/dv.puffin", "v1"),
+        ObjectIdentity::immutable("s3://tbl/dv.puffin", "v1"),
         4,
         None,
         None,
@@ -533,7 +533,7 @@ fn count_star_observes_puffin_deletes_under_row_group_evidence() -> VortexResult
     let deleted = RoaringTreemap::from_iter([1_u64, 2, 250, 499, 500, 750, 999]);
     let dv = Bytes::from(PuffinDv::encode(&deleted)?);
     let object = ObjectSpec::new(
-        ObjectIdentity::versioned("s3://tbl/dv.puffin", "v1"),
+        ObjectIdentity::immutable("s3://tbl/dv.puffin", "v1"),
         4,
         None,
         None,
@@ -703,7 +703,7 @@ fn table_expands_only_addressed_files() -> VortexResult<()> {
             n
         };
         let spec = ObjectSpec::new(
-            ObjectIdentity::versioned(format!("s3://tbl/data/{i}.parquet"), "v1"),
+            ObjectIdentity::immutable(format!("s3://tbl/data/{i}.parquet"), "v1"),
             16,
             None,
             Some(bytes.len() as u64),
@@ -781,7 +781,7 @@ fn table_prunes_files_by_manifest_without_reading_them() -> VortexResult<()> {
     let dtype = table_dtype(&format, &bytes)?;
     let dv = Bytes::from(PuffinDv::encode(&RoaringTreemap::from_iter([1_u64]))?);
     let dv_spec = ObjectSpec::new(
-        ObjectIdentity::versioned("s3://tbl/dv.puffin", "v1"),
+        ObjectIdentity::immutable("s3://tbl/dv.puffin", "v1"),
         4,
         None,
         None,
@@ -801,7 +801,7 @@ fn table_prunes_files_by_manifest_without_reading_them() -> VortexResult<()> {
         &DType::Primitive(vortex_array::dtype::PType::I64, Nullability::NonNullable),
     );
     let pruned_spec = ObjectSpec::new(
-        ObjectIdentity::versioned("s3://tbl/data/1.parquet", "v1"),
+        ObjectIdentity::immutable("s3://tbl/data/1.parquet", "v1"),
         16,
         None,
         Some(bytes.len() as u64),
@@ -875,7 +875,7 @@ fn streaming_table_limit_opens_only_the_admitted_file() -> VortexResult<()> {
                 data_spec(&bytes)
             } else {
                 ObjectSpec::new(
-                    ObjectIdentity::versioned(format!("s3://unbound/{i}"), "v1"),
+                    ObjectIdentity::immutable(format!("s3://unbound/{i}"), "v1"),
                     16,
                     None,
                     Some(bytes.len() as u64),

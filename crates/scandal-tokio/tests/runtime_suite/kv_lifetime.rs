@@ -61,7 +61,7 @@ fn a_cross_block_probe_owns_only_one_transient_block() -> VortexResult<()> {
             let io = rt.scheduler();
             let driver = YieldingAsyncDriver::new(0);
             let id = rt.register_custom_object(
-                ObjectSpec::new(ObjectIdentity::versioned("span", "1"), 1, None, Some(11)),
+                ObjectSpec::new(ObjectIdentity::immutable("span", "1"), 1, None, Some(11)),
                 driver.clone(),
             );
             driver.insert(id, Bytes::from_static(b"abcdefghijk"));
@@ -115,7 +115,7 @@ fn a_sync_route_stays_local_when_the_pump_changes_driver_mode() -> VortexResult<
             .build();
         let driver = Arc::new(MemoryObjectDriver::new());
         let id = rt.register_custom_object(
-            ObjectSpec::new(ObjectIdentity::versioned("local", "1"), 1, None, Some(8)),
+            ObjectSpec::new(ObjectIdentity::immutable("local", "1"), 1, None, Some(8)),
             driver.clone(),
         );
         driver.insert(id, Bytes::from_static(b"12345678"));
@@ -167,7 +167,7 @@ fn a_driver_view_cannot_pin_its_owner_after_route_retirement() -> VortexResult<(
                 let source = Bytes::from_owner(Owner(data.clone()));
                 let lease = rt.register_custom_object_leased(
                     ObjectSpec::new(
-                        ObjectIdentity::versioned("owned", "v"),
+                        ObjectIdentity::immutable("owned", "v"),
                         1,
                         None,
                         Some(source.len() as u64),

@@ -531,14 +531,14 @@ pub struct PhysicalReadResult {
 /// A conflicting extent describes a different object. Narrowing the
 /// request cannot make it a valid response for this registration.
 #[derive(Debug)]
-struct ExtentConflict;
+struct ObjectConflict(String);
 
-impl std::fmt::Display for ExtentConflict {
+impl std::fmt::Display for ObjectConflict {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("conflicting length for registered object")
+        f.write_str(&self.0)
     }
 }
-impl Error for ExtentConflict {}
+impl Error for ObjectConflict {}
 
 impl PhysicalReadResult {
     /// Check the actual pointer before accepting an extent or seeding a cache.
@@ -555,9 +555,18 @@ impl PhysicalReadResult {
         if let (Some(expected), Some(actual)) = (known, self.object_len_bytes)
             && expected != actual
         {
-            return Err(std::sync::Arc::new(VortexError::external(ExtentConflict)));
+            return Err(std::sync::Arc::new(Self::object_conflict(
+                "conflicting length for registered object",
+            )));
         }
         Ok(())
+    }
+
+    /// Mark a revision or extent mismatch as terminal, even for a
+    /// speculative coalesced read. Narrowing cannot restore the snapshot.
+    #[must_use]
+    pub fn object_conflict(message: impl Into<String>) -> VortexError {
+        VortexError::external(ObjectConflict(message.into()))
     }
 
     /// Only failures specific to a wider physical read can be retried
@@ -566,7 +575,7 @@ impl PhysicalReadResult {
     pub fn conflicts(error: &VortexError) -> bool {
         error
             .source()
-            .is_some_and(|source| source.is::<ExtentConflict>())
+            .is_some_and(|source| source.is::<ObjectConflict>())
     }
 
     /// Wraps a completed `BufferHandle` with optional discovered `object_len_bytes`.

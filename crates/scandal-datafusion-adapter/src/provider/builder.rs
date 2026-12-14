@@ -29,7 +29,7 @@ pub async fn resolve_entry_size(
     store: &Arc<dyn ObjectStore>,
     entry: ScandalObjectEntry,
 ) -> DFResult<ScandalObjectEntry> {
-    if entry.size().is_some() && entry.is_versioned() {
+    if entry.size().is_some() && entry.revision().is_pinned() {
         return Ok(entry);
     }
     let meta = store

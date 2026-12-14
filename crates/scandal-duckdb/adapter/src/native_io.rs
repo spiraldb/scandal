@@ -81,9 +81,10 @@ fn is_local_location(location: &str) -> bool {
     !location.contains("://") || location.starts_with("file://")
 }
 
-/// Reads byte ranges of objects by id and location.
+/// Resolves reads against the full object identity, including revision and scope.
 pub trait ObjectReader: Send + Sync {
-    /// Performs `read` of `object_id` at `location`. A `Suffix` result carries the object's length.
+    /// Reject a revision the reader cannot enforce, including on a cache hit.
+    /// A suffix result carries the object's length.
     fn read(
         &self,
         object_id: ObjectId,

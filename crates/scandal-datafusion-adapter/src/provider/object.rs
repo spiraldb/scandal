@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use object_store::ObjectMeta;
 use object_store::path::Path as ObjectPath;
-use scandal::io::ObjectIdentity;
-use scandal_tokio::object_store_driver::ObjectRevision;
+use scandal::io::{ObjectIdentity, ObjectRevision};
+use scandal_tokio::object_store_driver::object_revision;
 
 /// Object-store snapshot registered with [`super::ScandalTableProvider`]. The cache
 /// identity and conditional GETs are derived from the same immutable revision.
@@ -12,14 +12,7 @@ use scandal_tokio::object_store_driver::ObjectRevision;
 pub struct ScandalObjectEntry {
     path: ObjectPath,
     size: Option<u64>,
-    version: EntryVersion,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum EntryVersion {
-    Unversioned,
-    Asserted(Arc<str>),
-    Metadata(Arc<ObjectRevision>),
+    revision: ObjectRevision,
 }
 
 impl ScandalObjectEntry {
@@ -29,7 +22,7 @@ impl ScandalObjectEntry {
         Self {
             path: path.into(),
             size: None,
-            version: EntryVersion::Unversioned,
+            revision: ObjectRevision::Unversioned,
         }
     }
 
@@ -44,14 +37,10 @@ impl ScandalObjectEntry {
 
     /// Assert that the path is immutable for this opaque cache token. This
     /// replaces any metadata conditions. The token is never sent to the store.
+    /// An empty token leaves the path unpinned.
     #[must_use]
-    pub fn with_version(mut self, version: impl Into<Arc<str>>) -> Self {
-        let token = version.into();
-        self.version = if token.is_empty() {
-            EntryVersion::Unversioned
-        } else {
-            EntryVersion::Asserted(token)
-        };
+    pub fn with_immutable_token(mut self, token: impl Into<Arc<str>>) -> Self {
+        self.revision = ObjectRevision::immutable(token);
         self
     }
 
@@ -63,11 +52,8 @@ impl ScandalObjectEntry {
 
     pub(super) fn with_metadata(mut self, meta: &ObjectMeta) -> Self {
         self.size = Some(meta.size);
-        if !matches!(self.version, EntryVersion::Asserted(_)) {
-            self.version = match ObjectRevision::from_meta(meta) {
-                Some(revision) => EntryVersion::Metadata(Arc::new(revision)),
-                None => EntryVersion::Unversioned,
-            };
+        if !self.revision.is_pinned() {
+            self.revision = object_revision(meta);
         }
         self
     }
@@ -84,37 +70,16 @@ impl ScandalObjectEntry {
         self.size
     }
 
-    /// Cache token derived from the backend revision or asserted by the caller.
+    /// Store validators, an explicit immutability assertion, or an unpinned path.
     #[must_use]
-    pub fn version(&self) -> Option<Arc<str>> {
-        match &self.version {
-            EntryVersion::Unversioned => None,
-            EntryVersion::Asserted(token) => Some(Arc::clone(token)),
-            EntryVersion::Metadata(revision) => Some(revision.cache_token()),
-        }
-    }
-
-    pub fn is_versioned(&self) -> bool {
-        !matches!(self.version, EntryVersion::Unversioned)
-    }
-
-    pub(super) fn revision(&self) -> Option<Arc<ObjectRevision>> {
-        match &self.version {
-            EntryVersion::Metadata(revision) => Some(Arc::clone(revision)),
-            EntryVersion::Unversioned | EntryVersion::Asserted(_) => None,
-        }
+    pub fn revision(&self) -> &ObjectRevision {
+        &self.revision
     }
 
     /// Identity before applying the backing store's namespace.
     #[must_use]
     pub fn object_identity(&self) -> ObjectIdentity {
-        let mut identity = ObjectIdentity::named(self.path.as_ref());
-        identity.version = self.version();
-        // A caller's opaque token must not alias a conditional store route.
-        if matches!(self.version, EntryVersion::Metadata(_)) {
-            identity.scope = Arc::from(&b"object-meta"[..]);
-        }
-        identity
+        ObjectIdentity::named(self.path.as_ref()).with_revision(self.revision.clone())
     }
 }
 

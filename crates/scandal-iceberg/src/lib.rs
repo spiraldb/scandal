@@ -408,17 +408,17 @@ mod tests {
         // 3. Versioned Puffin DV blob / positional delete file digests change when path, version,
         //    offset, length, or preloaded deleted rows change.
         let puffin_v1_off0 = DeleteFileIdentity::puffin_blob(
-            ObjectIdentity::versioned("s3://tbl/deletes.puffin", "etag-1:1024"),
+            ObjectIdentity::immutable("s3://tbl/deletes.puffin", "etag-1:1024"),
             64,
             128,
         );
         let puffin_v1_off1 = DeleteFileIdentity::puffin_blob(
-            ObjectIdentity::versioned("s3://tbl/deletes.puffin", "etag-1:1024"),
+            ObjectIdentity::immutable("s3://tbl/deletes.puffin", "etag-1:1024"),
             256,
             128,
         );
         let puffin_v2_off0 = DeleteFileIdentity::puffin_blob(
-            ObjectIdentity::versioned("s3://tbl/deletes.puffin", "etag-2:1024"),
+            ObjectIdentity::immutable("s3://tbl/deletes.puffin", "etag-2:1024"),
             64,
             128,
         );
@@ -506,7 +506,7 @@ mod tests {
         let base_leaf = Arc::new(Plan::Leaf(Arc::new(IdentLeaf {
             rows: 100,
             dtype: dtype.clone(),
-            ident: ObjectIdentity::versioned("s3://tbl/data-0.vortex", "etag-data-1"),
+            ident: ObjectIdentity::immutable("s3://tbl/data-0.vortex", "etag-data-1"),
         })));
 
         let snap_identified = IcebergSnapshotNode::try_new(

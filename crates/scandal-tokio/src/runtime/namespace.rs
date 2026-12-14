@@ -69,7 +69,7 @@ impl StoreNamespace {
         Self(prefix.into())
     }
 
-    /// Extend the scope while preserving the original location and version.
+    /// Extend the scope while preserving the original location and revision.
     /// Both prefix variants are self-delimiting, so arbitrary inner scopes are safe.
     #[must_use]
     pub fn scope(&self, mut identity: ObjectIdentity) -> ObjectIdentity {
@@ -120,10 +120,10 @@ mod tests {
 
     #[test]
     fn names_and_inner_scopes_have_unambiguous_boundaries() {
-        let mut object = ObjectIdentity::versioned("part", "v1");
+        let mut object = ObjectIdentity::immutable("part", "v1");
         object.scope = Arc::from(&b"bc"[..]);
         let scoped = StoreNamespace::named("a").scope(object.clone());
-        assert_eq!(scoped.version, object.version);
+        assert_eq!(scoped.revision, object.revision);
         assert_eq!(scoped.location, object.location);
         assert_eq!(scoped, StoreNamespace::named("a").scope(object.clone()));
         object.scope = Arc::from(&b"c"[..]);

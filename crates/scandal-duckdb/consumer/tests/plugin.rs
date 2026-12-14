@@ -7,7 +7,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 mod sequence;
 use scandal::format::Directory;
-use scandal::io::{ByteRead, ObjectId, ObjectIdentity, ObjectSpec, PhysicalReadResult};
+use scandal::io::{
+    ByteRead, ObjectId, ObjectIdentity, ObjectRevision, ObjectSpec, PhysicalReadResult,
+};
 use scandal::plan::{Plan, RowIdLeaf};
 use scandal_duckdb_adapter::{
     ConnectionRef, Database, ExtractedValue, ObjectReader, PlanBinding, TableScan,
@@ -136,7 +138,7 @@ impl ObjectReader for Versions {
         identity: &ObjectIdentity,
         read: ByteRead,
     ) -> VortexResult<PhysicalReadResult> {
-        let seed = match (identity.version.as_deref(), identity.scope.as_ref()) {
+        let seed = match (identity.revision.immutable_token(), identity.scope.as_ref()) {
             (Some("v1"), [1]) => 31u8,
             (Some("v2"), [1]) => 32u8,
             (Some("v1"), [2]) => 41u8,
@@ -151,15 +153,15 @@ impl ObjectReader for Versions {
 }
 
 #[test]
-fn plan_reader_distinguishes_version_and_scope_at_one_location() -> VortexResult<()> {
+fn plan_reader_distinguishes_revision_and_scope_at_one_location() -> VortexResult<()> {
     let db = Database::open_in_memory()?;
     db.register_table_scan(
         "versions",
         TableScan::plan(0, |_| {
             let mut directory = Directory::new(Sequence::new(0).dtype);
-            for (version, scope) in [("v1", 1), ("v2", 1), ("v1", 2)] {
+            for (token, scope) in [("v1", 1), ("v2", 1), ("v1", 2)] {
                 let mut spec = ObjectSpec::nvme("catalog-entry", Some(1));
-                spec.identity.version = Some(Arc::from(version));
+                spec.identity.revision = ObjectRevision::immutable(token);
                 spec.identity.scope = Arc::from([scope]);
                 directory = directory.unopened(spec, Arc::new(SequenceFormat(0)));
             }
@@ -174,6 +176,44 @@ fn plan_reader_distinguishes_version_and_scope_at_one_location() -> VortexResult
         )?,
         [31, 32, 41]
     );
+    Ok(())
+}
+
+#[test]
+fn native_reader_rejects_unenforceable_identities_on_a_readable_path() -> VortexResult<()> {
+    let dir = tempdir()?;
+    let path = dir.path().join("seed.bin");
+    fs::write(&path, [17])?;
+    let db = Database::open_in_memory()?;
+    db.register_table_scan(
+        "catalog_seed",
+        TableScan::plan(1, move |input| {
+            let mut spec = ObjectSpec::nvme(path.to_string_lossy().as_ref(), Some(1));
+            match input.args[0].as_str() {
+                "path" => {}
+                "immutable" => spec.identity.revision = ObjectRevision::immutable("snapshot"),
+                "validated" => {
+                    spec.identity.revision = ObjectRevision::validated(Some("\"etag\""), None)
+                        .expect("a strong ETag is a validator");
+                }
+                "scoped" => spec.identity.scope = Arc::from([1]),
+                _ => return Err(vortex_err!("unknown identity")),
+            }
+            let directory =
+                Directory::new(Sequence::new(0).dtype).unopened(spec, Arc::new(SequenceFormat(0)));
+            Ok(directory.into_plan()?.into())
+        }),
+    )?;
+    let conn = db.connect()?;
+    let sql = |kind| format!("SELECT payload FROM catalog_seed('{kind}') WHERE id = 0");
+    assert_eq!(values(&conn, &sql("path"))?, [17]);
+    for kind in ["immutable", "validated", "scoped"] {
+        let err = conn.query(&sql(kind)).expect_err("identity was ignored");
+        assert!(
+            err.to_string().contains("pinned or scoped objects"),
+            "{err}"
+        );
+    }
     Ok(())
 }
 

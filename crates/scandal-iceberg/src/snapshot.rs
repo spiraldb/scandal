@@ -174,7 +174,7 @@ impl DeleteSource for ChainedDeleteSource {
         }
         let mut acc = PlanCacheIdentity::new(
             "iceberg.chained_deletes",
-            ObjectIdentity::versioned("iceberg://chained_deletes", "v1"),
+            ObjectIdentity::immutable("iceberg://chained_deletes", "v1"),
             0..u64::try_from(self.sources.len()).unwrap_or(u64::MAX),
         )
         .with_delete_digest(first);

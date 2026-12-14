@@ -30,7 +30,6 @@ enum Destination {
 #[derive(Debug)]
 struct Route {
     id: ObjectId,
-    size: Option<u64>,
     _lease: Option<ObjectLease>,
 }
 
@@ -154,8 +153,10 @@ impl ObjectBinding for Routes {
         // Publish the ID only once the driver can service it. Registration is
         // synchronous, including the runtime's ownership claim.
         let mut active = self.active.lock();
-        if let Some(route) = active.get_mut(&object.identity) {
-            route.size = reconcile_size(route.size, object.object_len_bytes)?;
+        if let Some(route) = active.get(&object.identity) {
+            if let Some(size) = object.object_len_bytes {
+                scheduler.check_object_len(route.id, size)?;
+            }
             return Ok(route.id);
         }
         let ordinal = object
@@ -200,23 +201,24 @@ impl ObjectBinding for Routes {
                     .get(ordinal)
                     .unwrap_or_else(|| &sidecars[ordinal - objects.len()]);
                 let path = entry.path().clone();
-                let revision = entry.revision();
                 match destination {
                     Destination::Store(driver) => {
                         let id = scheduler.register_with_default_latency(
                             spec,
                             ObjectLatencyProfile::object_store(),
                         );
-                        driver.register_path_with_revision(id, path, revision);
+                        if let Some(size) = size {
+                            scheduler.check_object_len(id, size)?;
+                        }
+                        driver.register_path_with_size(id, path, size);
                         (id, None)
                     }
                     Destination::Runtime(runtime) => {
-                        let lease = runtime.register_object_store_revision_leased(
+                        let lease = runtime.register_object_store_with_spec_leased(
                             spec,
                             Arc::clone(store),
                             path,
-                            revision,
-                        );
+                        )?;
                         (lease.id(), Some(lease))
                     }
                     Destination::Local(_) => vortex_bail!("store object on a local driver"),
@@ -226,14 +228,7 @@ impl ObjectBinding for Routes {
                 vortex_bail!("local file on a store driver")
             }
         };
-        active.insert(
-            object.identity.clone(),
-            Route {
-                id,
-                size,
-                _lease: lease,
-            },
-        );
+        active.insert(object.identity.clone(), Route { id, _lease: lease });
         Ok(id)
     }
 }
@@ -276,7 +271,9 @@ mod tests {
             assert_eq!(runtime.io_router().registered_count(), 0);
             let first = binding.bind(io.scheduler(), &specs[0])?;
             assert_eq!(binding.bind(io.scheduler(), &specs[1])?, first);
+            assert_eq!(io.scheduler().object_len(first), Some(1024));
             assert!(binding.bind(io.scheduler(), &specs[2]).is_err());
+            assert_eq!(io.scheduler().object_len(first), Some(1024));
             assert_eq!(runtime.io_router().registered_count(), 1);
         }
         Ok(())

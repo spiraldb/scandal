@@ -11,11 +11,109 @@ use super::types::CoalesceConfig;
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ObjectId(pub u32);
 
-/// Logical identity of a registered storage object (`location`, optional `version` ETag, `scope`).
+/// The revision a read must address. This also determines whether the object
+/// can participate in a cache shared by independently opened snapshots.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ObjectRevision {
+    /// No freshness guarantee. Isolate the registration to its snapshot.
+    #[default]
+    Unversioned,
+    /// The host guarantees that the same scoped token always names the same bytes.
+    /// It is opaque to storage drivers.
+    Immutable(ImmutableToken),
+    /// Every read must address or verify the supplied storage validators.
+    Validated(Arc<ObjectValidators>),
+}
+
+/// Nonempty host assertion constructed with [`ObjectRevision::immutable`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ImmutableToken(Arc<str>);
+
+impl AsRef<str> for ImmutableToken {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Backend read conditions. At least one is present. Neither field is a
+/// substitute for the other and both participate in cache identity.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub struct ObjectValidators {
+    etag: Option<Box<str>>,
+    version: Option<Box<str>>,
+}
+
+impl ObjectValidators {
+    /// Exact entity tag, including any quotes required by the store.
+    pub fn etag(&self) -> Option<&str> {
+        self.etag.as_deref()
+    }
+
+    /// Backend version selector, such as an object generation.
+    pub fn version(&self) -> Option<&str> {
+        self.version.as_deref()
+    }
+
+    /// Every requested condition must be confirmed by the response.
+    pub fn matches(&self, etag: Option<&str>, version: Option<&str>) -> bool {
+        (self.etag.is_none() || self.etag() == etag)
+            && (self.version.is_none() || self.version() == version)
+    }
+}
+
+impl ObjectRevision {
+    /// An empty assertion confers no identity across opens.
+    #[must_use]
+    pub fn immutable(token: impl Into<Arc<str>>) -> Self {
+        let token = token.into();
+        if token.is_empty() {
+            Self::Unversioned
+        } else {
+            Self::Immutable(ImmutableToken(token))
+        }
+    }
+
+    /// Supply a strong entity tag, a backend version or both. Preserve the
+    /// original bytes. Weak tags and wildcards cannot pin an exact representation.
+    #[must_use]
+    pub fn validated(etag: Option<&str>, version: Option<&str>) -> Option<Self> {
+        let etag = etag.filter(|tag| {
+            !tag.trim().is_empty() && tag.trim() != "*" && !tag.trim_start().starts_with("W/")
+        });
+        let version = version.filter(|version| !version.is_empty());
+        (etag.is_some() || version.is_some()).then(|| {
+            Self::Validated(Arc::new(ObjectValidators {
+                etag: etag.map(Into::into),
+                version: version.map(Into::into),
+            }))
+        })
+    }
+
+    pub const fn is_pinned(&self) -> bool {
+        !matches!(self, Self::Unversioned)
+    }
+
+    pub fn validators(&self) -> Option<&ObjectValidators> {
+        match self {
+            Self::Validated(conditions) => Some(conditions),
+            Self::Unversioned | Self::Immutable(_) => None,
+        }
+    }
+
+    pub fn immutable_token(&self) -> Option<&str> {
+        match self {
+            Self::Immutable(token) => Some(token.as_ref()),
+            Self::Unversioned | Self::Validated(_) => None,
+        }
+    }
+}
+
+/// Logical identity of a registered storage object. The host supplies the scope
+/// needed to keep distinct stores or snapshots from sharing data.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ObjectIdentity {
     pub location: Arc<str>,
-    pub version: Option<Arc<str>>,
+    pub revision: ObjectRevision,
     /// Opaque host-defined bytes. Every byte participates in identity and cache keys.
     pub scope: Arc<[u8]>,
 }
@@ -23,24 +121,27 @@ pub struct ObjectIdentity {
 static NEXT_UNIQUE_OBJECT_SEQ: AtomicU64 = AtomicU64::new(1);
 
 impl ObjectIdentity {
-    /// Constructs an `ObjectIdentity` for a URI / path `location`.
+    /// Constructs an unversioned identity for a URI or path.
     #[must_use]
     pub fn named(location: impl Into<Arc<str>>) -> Self {
         Self {
             location: location.into(),
-            version: None,
+            revision: ObjectRevision::Unversioned,
             scope: Arc::from([]),
         }
     }
 
-    /// Constructs a version-pinned `ObjectIdentity` (e.g., S3 ETag / generation).
+    /// Assert that the host provides immutable bytes for this token.
     #[must_use]
-    pub fn versioned(location: impl Into<Arc<str>>, version: impl Into<Arc<str>>) -> Self {
-        Self {
-            location: location.into(),
-            version: Some(version.into()),
-            scope: Arc::from([]),
-        }
+    pub fn immutable(location: impl Into<Arc<str>>, token: impl Into<Arc<str>>) -> Self {
+        Self::named(location).with_revision(ObjectRevision::immutable(token))
+    }
+
+    /// Select a revision without changing the storage namespace.
+    #[must_use]
+    pub fn with_revision(mut self, revision: ObjectRevision) -> Self {
+        self.revision = revision;
+        self
     }
 
     /// Constructs a guaranteed-unique anonymous `ObjectIdentity` (e.g., host-owned file handle).
@@ -49,7 +150,7 @@ impl ObjectIdentity {
         let seq = NEXT_UNIQUE_OBJECT_SEQ.fetch_add(1, Ordering::Relaxed);
         Self {
             location: Arc::from(kind),
-            version: None,
+            revision: ObjectRevision::Unversioned,
             scope: Arc::from(seq.to_le_bytes().as_slice()),
         }
     }

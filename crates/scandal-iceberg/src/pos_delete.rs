@@ -191,7 +191,7 @@ impl DeleteSource for PosDeleteSource {
                 let first = iter.next()?.digest()?;
                 let mut acc = PlanCacheIdentity::new(
                     "iceberg.pos_deletes",
-                    ObjectIdentity::versioned("iceberg://pos_deletes", "v1"),
+                    ObjectIdentity::immutable("iceberg://pos_deletes", "v1"),
                     0..u64::try_from(files.len()).unwrap_or(u64::MAX),
                 )
                 .with_delete_digest(first);

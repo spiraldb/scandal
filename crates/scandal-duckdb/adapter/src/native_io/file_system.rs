@@ -221,10 +221,10 @@ impl ObjectReader for DuckDbFileSystem {
         identity: &ObjectIdentity,
         read: ByteRead,
     ) -> VortexResult<PhysicalReadResult> {
-        if identity.version.is_some() || !identity.scope.is_empty() {
-            vortex_bail!(
-                "versioned or scoped objects require a reader that resolves their identity"
-            );
+        // OpenFile and positional Read take no revision precondition. A
+        // handle's optional version tag cannot pin reads across reopens.
+        if identity.revision.is_pinned() || !identity.scope.is_empty() {
+            vortex_bail!("pinned or scoped objects require a reader that resolves their identity");
         }
         let guard = self.local_shard(object_id).slots.load();
         if let Some((_, shared)) = guard.iter().find(|(id, _)| *id == object_id) {

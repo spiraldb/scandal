@@ -235,7 +235,7 @@ fn replacement_waits_for_retired_object_credit_across_generations() {
         IoLimits::unlimited(),
         Some(budget.clone()),
     ));
-    let identity = ObjectIdentity::versioned("file", "snapshot");
+    let identity = ObjectIdentity::immutable("file", "snapshot");
     let spec = |limit| ObjectSpec::new(identity.clone(), limit, None, None);
     let scope = sched.scope();
     let mut session = scope.session();

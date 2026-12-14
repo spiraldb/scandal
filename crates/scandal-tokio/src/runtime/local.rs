@@ -29,7 +29,7 @@ impl LocalFileSnapshot {
         let byte_len = metadata.len();
         let location = format!("file://{}", path.display());
         #[cfg(unix)]
-        let identity = ObjectIdentity::versioned(
+        let identity = ObjectIdentity::immutable(
             location,
             format!(
                 "dev:{}:ino:{}:mtime:{}:{}:len:{byte_len}",

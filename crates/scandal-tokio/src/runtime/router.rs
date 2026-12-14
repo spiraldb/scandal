@@ -18,7 +18,6 @@ use tokio::runtime::Handle as TokioHandle;
 use vortex_error::{SharedVortexResult, vortex_err};
 
 use crate::ObjectStoreDriver;
-use crate::object_store_driver::ObjectRevision;
 use scandal::cache::{CacheKey, ScanKvCache};
 use scandal::host::{HostIoDriver, LocalFileDriver, MemoryObjectDriver};
 use scandal::io::{IoScheduler, MemoryPlacement, ObjectId, PhysicalRead, PhysicalReadResult};
@@ -308,17 +307,6 @@ impl RuntimeIoRouter {
         path: ObjectPath,
         size: Option<u64>,
     ) {
-        self.register_store_revision(id, store, path, size, None);
-    }
-
-    pub(super) fn register_store_revision(
-        &self,
-        id: ObjectId,
-        store: Arc<dyn ObjectStore>,
-        path: ObjectPath,
-        size: Option<u64>,
-        revision: Option<Arc<ObjectRevision>>,
-    ) {
         let store_key = Arc::as_ptr(&store).addr();
         let store_drv = {
             let fast = self
@@ -343,7 +331,7 @@ impl RuntimeIoRouter {
                 }
             }
         };
-        store_drv.register_path_with_revision(id, path, revision);
+        store_drv.register_path_with_size(id, path, size);
         self.insert_route(id, store_drv, size, true);
     }
 

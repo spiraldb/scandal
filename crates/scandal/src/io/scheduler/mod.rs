@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use hashbrown::HashMap;
 use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxBuildHasher;
-use vortex_error::vortex_err;
+use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
 use crate::budget::SegmentBudget;
 use crate::io::object::{ObjectId, ObjectIdentity, ObjectSpec};
@@ -366,6 +366,7 @@ impl IoScheduler {
     pub fn registration(&self, id: ObjectId) -> Option<ObjectSpec> {
         let shard = self.shard(id)?;
         let mut spec = shard.spec.clone();
+        spec.object_len_bytes = shard.object_len();
         let rtt = shard.latency_rtt_ns.load(Ordering::Relaxed);
         let bw = shard.latency_bw_bps.load(Ordering::Relaxed);
         let current = ObjectLatencyProfile::new(rtt, bw);
@@ -720,6 +721,19 @@ impl IoScheduler {
     #[must_use]
     pub fn object_len(&self, object_id: ObjectId) -> Option<u64> {
         self.shard(object_id)?.object_len()
+    }
+
+    /// Reconcile a length supplied by a later binding of the same identity
+    /// with concurrent discovery and any already accepted length.
+    pub fn check_object_len(&self, object_id: ObjectId, size: u64) -> VortexResult<()> {
+        let shard = self
+            .shard(object_id)
+            .ok_or_else(|| vortex_err!("unregistered object {object_id:?}"))?;
+        vortex_ensure!(
+            shard.accept_length(size),
+            "conflicting length for registered object {object_id:?}"
+        );
+        Ok(())
     }
 
     /// Confirm an addressed host response before making its bytes available
