@@ -41,14 +41,10 @@ pub fn eligible(c: &Case) -> Vec<Output> {
 }
 
 pub fn check(c: &Case, actual: &[Output], cancelled: bool) -> Check<()> {
-    compare(c, actual, cancelled, true)
+    check_progress(c, actual, cancelled, true)
 }
 
-pub fn prefix(c: &Case, actual: &[Output]) -> Check<()> {
-    compare(c, actual, false, false)
-}
-
-fn compare(c: &Case, actual: &[Output], cancelled: bool, complete: bool) -> Check<()> {
+pub fn check_progress(c: &Case, actual: &[Output], cancelled: bool, complete: bool) -> Check<()> {
     let mut allowed = eligible(c);
     // The cancellation contract stops before any input can complete.
     let required = if cancelled {

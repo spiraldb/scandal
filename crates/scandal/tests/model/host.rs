@@ -433,7 +433,7 @@ impl<'a> Host<'a> {
             ));
         }
         self.output.extend(rows);
-        oracle::prefix(self.case, &self.output)?;
+        oracle::check_progress(self.case, &self.output, false, false)?;
         Ok(Observed::Batch(len))
     }
 
