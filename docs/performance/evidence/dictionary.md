@@ -54,6 +54,14 @@ never exercise. The separate I/O regression reverses completion order,
 checks buffer coverage, and exercises enabled and disabled scans on the
 same binary. It requires code decodes to return after rollback.
 
+An [independent timing repeat](dictionary-reviewed.csv) on the reviewed
+implementation at d17a1857 includes both final guards. The same eight
+pairs of processes and all 28 shapes reproduced the code counts. All-match
+fell from 754 to 664 µs with 16 entries (−11.7% paired), and from 978 to
+694 µs with 4,096 entries (−29.2%). Mixed fell 9.2% and 16.3% respectively.
+The largest increase on plain controls was 1.2%. These runs used CPU 30
+while other workloads shared the node.
+
 ## Profiles and boundaries
 
 Linux perf sampled user CPU at 499 Hz with call chains. All four profiles

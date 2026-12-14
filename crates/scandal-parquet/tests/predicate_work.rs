@@ -20,6 +20,7 @@ use arrow_array::{ArrayRef, RecordBatch, StringArray, UInt32Array, UInt64Array};
 use bytes::Bytes;
 use parquet::arrow::ArrowWriter;
 use parquet::basic::Compression;
+use parquet::file::metadata::KeyValue;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet::schema::types::ColumnPath;
 use scandal::format::ScanHints;
@@ -41,6 +42,7 @@ const ROWS: u64 = 30_720;
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Case {
     Aligned,
+    AlignedA,
     Misaligned,
     Satisfied,
     Clustered,
@@ -72,7 +74,7 @@ impl Case {
         }
     }
 
-    fn write(self) -> VortexResult<Bytes> {
+    fn write(self, pad_footer: bool) -> VortexResult<Bytes> {
         let rows = 0..ROWS;
         let wide = "x".repeat(96);
         let b: ArrayRef = if self == Self::Wide {
@@ -109,10 +111,19 @@ impl Case {
             .set_dictionary_enabled(false)
             .set_data_page_row_count_limit(512)
             .set_write_batch_size(64);
+        // Keep page indexes out of the speculative footer tail so opening
+        // without resident indexes requires a real read in the delayed test.
+        if pad_footer {
+            props = props.set_key_value_metadata(Some(vec![KeyValue::new(
+                "padding".into(),
+                "x".repeat(64 << 10),
+            )]));
+        }
         if self != Self::Aligned {
-            props = props
-                .set_column_data_page_size_limit(ColumnPath::from("a"), 1_500)
-                .set_column_data_page_size_limit(ColumnPath::from("unused"), 31_000);
+            if self != Self::AlignedA {
+                props = props.set_column_data_page_size_limit(ColumnPath::from("a"), 1_500);
+            }
+            props = props.set_column_data_page_size_limit(ColumnPath::from("unused"), 31_000);
             if self == Self::Dictionary {
                 props = props
                     .set_column_dictionary_enabled(ColumnPath::from("b"), true)
@@ -143,6 +154,7 @@ impl Case {
             .ok_or_else(|| vortex_err!("missing indexes"))?;
         let steps = match self {
             Self::Aligned => [512; 4],
+            Self::AlignedA => [512, 512, 256, 320],
             Self::Dictionary => [512, 384, 512, 320],
             _ => [512, 384, 256, 320],
         };
@@ -211,16 +223,18 @@ impl HostMemoryAccountant for Reservations {
     }
 }
 
-fn open(spec: &ObjectSpec, bytes: &Bytes) -> VortexResult<ParquetFile> {
+fn open(spec: &ObjectSpec, bytes: &Bytes, resident: bool) -> VortexResult<ParquetFile> {
     let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
     let scope = scheduler.scope();
     let mut session = scope.session();
     let mut io = IoCx::new(&scope, &mut session);
-    let mut future = std::pin::pin!(ParquetFile::open_with_page_indexes(
-        spec,
-        ParquetSession::new(),
-        &mut io
-    ));
+    let mut future = std::pin::pin!(async {
+        if resident {
+            ParquetFile::open_with_page_indexes(spec, ParquetSession::new(), &mut io).await
+        } else {
+            ParquetFile::open(spec, ParquetSession::new(), &mut io).await
+        }
+    });
     let mut cx = Context::from_waker(Waker::noop());
     for _ in 0..1024 {
         if let Poll::Ready(result) = future.as_mut().poll(&mut cx) {
@@ -248,7 +262,7 @@ fn trial(case: Case, bytes: &Bytes, profile: ObjectLatencyProfile) -> VortexResu
         Some(u64::try_from(bytes.len())?),
     )
     .with_latency_profile(profile);
-    let file = open(&spec, bytes)?;
+    let file = open(&spec, bytes, true)?;
     case.check_layout(&file)?;
     let meta = Arc::clone(file.metadata());
     let request = case.request(&file)?;
@@ -441,7 +455,7 @@ fn predicate_work() -> VortexResult<()> {
         Case::Asymmetric,
         Case::Wide,
     ] {
-        let bytes = case.write()?;
+        let bytes = case.write(false)?;
         for profile in [
             ObjectLatencyProfile::in_memory(),
             ObjectLatencyProfile::object_store(),
