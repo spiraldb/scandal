@@ -60,8 +60,8 @@ impl FieldBatches {
                     continue;
                 };
                 if resolved.any_ancestor_nullable
-                    || data.row_count() != plan.row_count()
-                    || !data.has_exact_row_count()
+                    || data.estimated_physical_rows() != plan.estimated_physical_rows()
+                    || !data.has_exact_physical_rows()
                     || !data.preserves_physical_rows()
                     || evidence.zone_stat_cost() != Some(EvidenceCost::InMemory)
                 {

@@ -37,7 +37,7 @@ fn stolen_children_inherit_only_their_physical_proofs() {
                         .unwrap()
                         .unwrap();
                     let residual = proofs[0].unsatisfied_rows(&selection.live_rows);
-                    let span = child.row_placement.physical();
+                    let span = child.row_placement.physical_row_range().unwrap();
                     let mut local: Vec<_> = selection
                         .live_rows
                         .to_runs_vec()

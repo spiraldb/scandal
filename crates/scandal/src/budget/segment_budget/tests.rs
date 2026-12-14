@@ -62,8 +62,8 @@ fn s0_tight_2mib_budget_16_workers_row_ordered_chaos() {
                     if m as u64 >= TOTAL_MORSELS {
                         break;
                     }
-                    let row_start = (m as u64) * ROWS_PER_MORSEL;
-                    let range = row_start..(row_start + ROWS_PER_MORSEL);
+                    let delivery_row_start = (m as u64) * ROWS_PER_MORSEL;
+                    let range = delivery_row_start..(delivery_row_start + ROWS_PER_MORSEL);
                     let guard = ob.guard(range);
 
                     // Every 5th morsel is 0-I/O pruned (drops SpanGuard directly -> Empty(range)).
@@ -72,7 +72,7 @@ fn s0_tight_2mib_budget_16_workers_row_ordered_chaos() {
                         continue;
                     }
 
-                    let key = PioneerKey::new(row_start, 0, worker_id as u32);
+                    let key = PioneerKey::new(delivery_row_start, 0, worker_id as u32);
                     let _pioneer_reg = b.register_pioneer(key);
                     let req_bytes = if m % 17 == 0 {
                         1_600_000 // > 75% of 2 MiB budget — forces Pioneer coordination!
@@ -94,7 +94,7 @@ fn s0_tight_2mib_budget_16_workers_row_ordered_chaos() {
                     };
 
                     // Exercise ListReadState-style depth escalation on Pioneer (depth=1).
-                    let elem_key = PioneerKey::new(row_start, 1, worker_id as u32);
+                    let elem_key = PioneerKey::new(delivery_row_start, 1, worker_id as u32);
                     let elem_permit = loop {
                         match b.try_acquire(64 * 1024, BudgetIntent::Demand(elem_key)) {
                             BudgetAcquire::Granted(p) => break p,
@@ -108,7 +108,7 @@ fn s0_tight_2mib_budget_16_workers_row_ordered_chaos() {
                     };
                     drop(permit); // Drop offsets permit before completing elements (`S4`)!
 
-                    guard.emit_batch(ROWS_PER_MORSEL, row_start, 0);
+                    guard.emit_batch(ROWS_PER_MORSEL, delivery_row_start, 0);
                     drop(elem_permit);
                 }
             });
@@ -126,7 +126,7 @@ fn s0_tight_2mib_budget_16_workers_row_ordered_chaos() {
         loop {
             match order_buf.pop_next() {
                 OrderedStep::Batch {
-                    range,
+                    delivery_row_range: range,
                     emitted_rows,
                     payload,
                     ..

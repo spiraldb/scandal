@@ -262,7 +262,7 @@ impl DecodeCache {
                     self.collect_inputs(
                         program,
                         &child,
-                        &part.rows,
+                        &part.local_rows,
                         masks,
                         &plan_path.push(PlanStep::Child(part.index)),
                         cur_path,

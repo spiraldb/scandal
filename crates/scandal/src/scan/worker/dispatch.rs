@@ -207,7 +207,7 @@ impl ScanWorker {
                     }
                     if ahead
                         && run
-                            .row_range(ordinal)
+                            .delivery_range_hint(ordinal)
                             .is_none_or(|range| self.is_past_limit_cutoff(range.start))
                     {
                         continue;

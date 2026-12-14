@@ -57,7 +57,7 @@ mod tests {
     impl ZoneSource for SingleColZones {
         fn zone_bounds(&self) -> ZoneBounds {
             ZoneBounds::Fixed {
-                zone_len: 100,
+                rows_per_zone: 100,
                 row_count: (self.zones.len() as u64) * 100,
             }
         }

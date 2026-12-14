@@ -137,12 +137,12 @@ impl LazyNode for ProjectedNode {
         self.input.is_reusable_metadata()
     }
 
-    fn row_count(&self) -> u64 {
-        self.input.row_count()
+    fn estimated_physical_rows(&self) -> u64 {
+        self.input.estimated_physical_rows()
     }
 
-    fn has_exact_row_count(&self) -> bool {
-        self.input.has_exact_row_count()
+    fn has_exact_physical_rows(&self) -> bool {
+        self.input.has_exact_physical_rows()
     }
 
     fn dtype(&self) -> &DType {

@@ -59,7 +59,7 @@ impl DuckDbRowGroupEvidence {
         let rg_rows = rg.tuple_count;
         let has_deletes = rg.deleted_rows.is_some();
         let bounds = ZoneBounds::Fixed {
-            zone_len: rg_rows,
+            rows_per_zone: rg_rows,
             row_count: rg_rows,
         };
         Self {

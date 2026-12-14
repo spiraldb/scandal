@@ -55,7 +55,7 @@ impl ProbeBuild {
                 // Deferred chunks must inherit a resolved slice of the file mask.
                 preload_deletes: true,
                 // Only inherit spans when both expansions preserve physical positions.
-                row_address: table.has_exact_row_count(),
+                row_address: table.has_exact_physical_rows(),
                 // The probe skips by the key's finest zones.
                 finest_zones: vec![key],
                 ..LayoutRequirements::default()
@@ -69,13 +69,13 @@ impl ProbeBuild {
         // File-local probes do not need table offsets. Rebase table
         // summaries only when the snapshot establishes those offsets.
         let mut ctx = ExecutionCtx::new(self.probe_source.vortex_session().clone());
-        let (files, table_spans) = if table.has_exact_row_count() {
+        let (files, table_spans) = if table.has_exact_physical_rows() {
             let parts = drive_with_pump(table.expand_parts(&expansion, &mut io, 1), pump)
                 .await
                 .map_err(vortex_to_df_err)?;
             let files = parts
                 .into_iter()
-                .map(|part| (part.plan, Some(part.rows)))
+                .map(|part| (part.plan, Some(part.parent_row_range)))
                 .collect::<Vec<_>>();
             (
                 files,
@@ -95,13 +95,13 @@ impl ProbeBuild {
                 .map_err(vortex_to_df_err)?;
             // Compaction can rebase the file's coordinates. Prefer final
             // plan spans and inherit only from a matching physical domain.
-            let count = plan.row_domain().exact_count();
+            let count = plan.row_domain().exact_rows();
             let spans = ZoneKeySpan::<K>::for_plan(&plan, key, self.sort_order, &mut ctx)
                 .or_else(|| {
                     if expansion.requires_positions()
                         && !Arc::ptr_eq(&plan, &file)
                         && count.is_some()
-                        && file.row_domain().exact_count() == count
+                        && file.row_domain().exact_rows() == count
                     {
                         ZoneKeySpan::<K>::for_plan(&file, key, self.sort_order, &mut ctx)
                     } else {

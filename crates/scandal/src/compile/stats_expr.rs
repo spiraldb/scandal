@@ -425,7 +425,9 @@ impl ZoneStats {
 
         if agg.is::<NullCount>() {
             let arr = PrimitiveArray::from_option_iter(zones.iter().enumerate().map(|(z, opt)| {
-                let z_rows = bounds.range(z).map_or(0, |r| r.end.saturating_sub(r.start));
+                let z_rows = bounds
+                    .zone_row_range(z)
+                    .map_or(0, |r| r.end.saturating_sub(r.start));
                 opt.as_ref()
                     .and_then(|st| st.null_count)
                     .filter(|&nc| nc <= z_rows)
@@ -436,7 +438,9 @@ impl ZoneStats {
         if agg.is::<NanCount>() {
             let is_flt = col_dtype.is_float();
             let arr = PrimitiveArray::from_option_iter(zones.iter().enumerate().map(|(z, opt)| {
-                let z_rows = bounds.range(z).map_or(0, |r| r.end.saturating_sub(r.start));
+                let z_rows = bounds
+                    .zone_row_range(z)
+                    .map_or(0, |r| r.end.saturating_sub(r.start));
                 opt.as_ref()
                     .and_then(|st| if is_flt { st.nan_count } else { Some(0) })
                     .filter(|&nc| nc <= z_rows)
@@ -465,7 +469,9 @@ impl ZoneStats {
 
         if agg.is::<AllNull>() {
             let arr = BoolArray::from_iter(zones.iter().enumerate().map(|(z, opt)| {
-                let z_rows = bounds.range(z).map_or(0, |r| r.end.saturating_sub(r.start));
+                let z_rows = bounds
+                    .zone_row_range(z)
+                    .map_or(0, |r| r.end.saturating_sub(r.start));
                 opt.as_ref()
                     .and_then(|st| st.null_count)
                     .filter(|&nc| nc <= z_rows)
@@ -486,7 +492,9 @@ impl ZoneStats {
         if agg.is::<AllNan>() {
             let is_flt = col_dtype.is_float();
             let arr = BoolArray::from_iter(zones.iter().enumerate().map(|(z, opt)| {
-                let z_rows = bounds.range(z).map_or(0, |r| r.end.saturating_sub(r.start));
+                let z_rows = bounds
+                    .zone_row_range(z)
+                    .map_or(0, |r| r.end.saturating_sub(r.start));
                 if !is_flt {
                     return Some(false);
                 }

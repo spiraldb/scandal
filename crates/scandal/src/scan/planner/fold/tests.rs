@@ -14,7 +14,7 @@ fn partial_proofs_and_selections_leave_exact_residuals() -> VortexResult<()> {
     let filter = lt(root(), lit(10_i32)).bind(&dtype)?;
     let program = ScanProgram::compile_aggregates(Some(filter), vec![AggRequest::row_count()]);
     let bounds = ZoneBounds::Fixed {
-        zone_len: 4,
+        rows_per_zone: 4,
         row_count: 12,
     };
     let rows = RowSet::from_ranges([0..5, 7..12]);
@@ -76,7 +76,7 @@ fn constant_keys_require_unambiguous_null_population() -> VortexResult<()> {
 fn coverage_is_local_to_the_slot_and_exact_selection() {
     let aligned = ZoneBounds::Ragged(vec![0..2, 2..5, 5..9].into());
     let cut = ZoneBounds::Fixed {
-        zone_len: 3,
+        rows_per_zone: 3,
         row_count: 9,
     };
     let rows = RowSet::from_ranges([0..2, 5..9]);

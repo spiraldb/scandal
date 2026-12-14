@@ -49,7 +49,7 @@ impl FileFormat for BrokenFooter {
 struct QueryBound(Arc<File>);
 
 impl PartitionSource for QueryBound {
-    fn region_count(&self) -> usize {
+    fn partition_count(&self) -> usize {
         2
     }
 

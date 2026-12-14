@@ -38,6 +38,8 @@ mod tests {
         ReadBuffers, RowSet, ZoneBounds, ZoneSource,
     };
 
+    use crate::probe::ProbeCache;
+
     use super::{KeySchema, RandomProbe, RandomProbeProgress, RandomProbeWave, RowAddress};
 
     #[derive(Debug)]
@@ -199,11 +201,34 @@ mod tests {
             }))),
             deletes: Arc::new(RemoteDelete(target)),
         });
-        let mut probe = RandomProbe::open(plan, ColMask::all(), Arc::clone(&scheduler));
+        let first = Arc::new(Plan::Leaf(Arc::new(MemLeaf {
+            dtype: DType::Primitive(PType::I64, Nullability::NonNullable),
+            values: vec![5],
+        })));
+        let mut probe = RandomProbe::open_files_with_cache(
+            vec![
+                Arc::clone(&first),
+                plan,
+                Arc::new(Plan::Deleted {
+                    data: first,
+                    deletes: Arc::new(crate::split::ResolvedDeleteSource::new(RowSet::from_range(
+                        0..1,
+                    ))),
+                }),
+            ],
+            ColMask::all(),
+            None,
+            Arc::clone(&scheduler),
+            ProbeCache::for_scheduler(&scheduler),
+        );
         probe
             .push_input(RandomProbeWave::from_row_ids(vec![
+                RowAddress::global(2),
+                RowAddress::new(1, 0), // Deleted, as is its global alias below.
                 RowAddress::global(0),
                 RowAddress::global(1),
+                RowAddress::new(1, 1),
+                RowAddress::global(3), // Only checked after the remote delete resumes.
             ]))
             .expect("push wave");
         probe.finish_input();
@@ -225,7 +250,13 @@ mod tests {
         let RandomProbeProgress::Batch(batch) = probe.step().expect("resume probe") else {
             panic!("expected batch");
         };
-        assert_eq!(batch.request_indices, vec![1]);
+        assert_eq!(batch.request_indices, [0, 2, 4]);
+        let mut ctx = ExecutionCtx::new(crate::scan::worker::WORKER_SESSION.clone());
+        let values = batch
+            .batch
+            .execute::<PrimitiveArray>(&mut ctx)
+            .expect("values");
+        assert_eq!(values.as_slice::<i64>(), &[20, 5, 20]);
     }
 
     #[derive(Debug)]
@@ -273,7 +304,7 @@ mod tests {
                         values,
                     }))),
                     zones: Arc::new(ProbeZones(ZoneBounds::Fixed {
-                        zone_len: 1,
+                        rows_per_zone: 1,
                         row_count: 2,
                     })),
                 });

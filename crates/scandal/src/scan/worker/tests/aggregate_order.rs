@@ -18,7 +18,7 @@ enum LaterFact {
 impl ZoneSource for LaterFact {
     fn zone_bounds(&self) -> ZoneBounds {
         ZoneBounds::Fixed {
-            zone_len: 2,
+            rows_per_zone: 2,
             row_count: 2,
         }
     }
@@ -516,11 +516,11 @@ impl LazyNode for Manifest {
     fn dtype(&self) -> &DType {
         self.0.dtype()
     }
-    fn has_exact_row_count(&self) -> bool {
+    fn has_exact_physical_rows(&self) -> bool {
         true
     }
-    fn row_count(&self) -> u64 {
-        self.0.row_count()
+    fn estimated_physical_rows(&self) -> u64 {
+        self.0.estimated_physical_rows()
     }
     fn expand<'a>(
         &'a self,

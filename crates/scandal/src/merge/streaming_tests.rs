@@ -14,7 +14,7 @@ use crate::io::{IoLimits, IoScheduler};
 use crate::kernel::{CompositeKeySpec, DuplicateKeyPolicy, SortKeyColumn, SortOrder};
 use crate::plan::combinators::ConstantLeaf;
 use crate::plan::test_rows::{read_tags, tagged_run};
-use crate::plan::{ColMask, FieldId, PartitionIndex, PartitionSource, Plan};
+use crate::plan::{ColMask, FieldId, PartitionRowIndex, PartitionSource, Plan};
 use crate::scan::worker::WORKER_SESSION;
 
 use super::run_tests::nullable_pair;
@@ -30,11 +30,11 @@ struct InterleavedRun {
 }
 
 impl PartitionSource for InterleavedRun {
-    fn region_count(&self) -> usize {
+    fn partition_count(&self) -> usize {
         1_000_000_000
     }
 
-    fn positions(&self) -> Option<&dyn PartitionIndex> {
+    fn row_index(&self) -> Option<&dyn PartitionRowIndex> {
         Some(self)
     }
 
@@ -53,9 +53,9 @@ impl PartitionSource for InterleavedRun {
     }
 }
 
-impl PartitionIndex for InterleavedRun {
+impl PartitionRowIndex for InterleavedRun {
     fn row_count(&self) -> u64 {
-        self.region_count() as u64
+        self.partition_count() as u64
     }
 
     fn child_row_range(&self, idx: usize) -> Range<u64> {

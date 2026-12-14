@@ -33,7 +33,7 @@ struct Source {
 impl ZoneSource for Source {
     fn zone_bounds(&self) -> ZoneBounds {
         ZoneBounds::Fixed {
-            zone_len: 4,
+            rows_per_zone: 4,
             row_count: 10,
         }
     }
@@ -182,7 +182,7 @@ struct MissingFirst;
 impl ZoneSource for MissingFirst {
     fn zone_bounds(&self) -> ZoneBounds {
         ZoneBounds::Fixed {
-            zone_len: 1,
+            rows_per_zone: 1,
             row_count: 3,
         }
     }

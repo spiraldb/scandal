@@ -1028,7 +1028,7 @@ async fn run_direct_segment_budget_suite(
                         &pump,
                     )
                     .await?;
-                    if p.row_count() > 0 {
+                    if p.estimated_physical_rows() > 0 {
                         child_plans.push(p);
                     }
                 }

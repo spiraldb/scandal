@@ -40,10 +40,10 @@ impl LazyNode for OpenChild {
     fn layout(&self) -> LazyLayout<'_> {
         LazyLayout::Opaque
     }
-    fn row_count(&self) -> u64 {
+    fn estimated_physical_rows(&self) -> u64 {
         1
     }
-    fn has_exact_row_count(&self) -> bool {
+    fn has_exact_physical_rows(&self) -> bool {
         true
     }
     fn expand<'a>(
@@ -218,7 +218,7 @@ struct ColdZone(ReadTarget, AtomicUsize);
 impl ZoneSource for ColdZone {
     fn zone_bounds(&self) -> ZoneBounds {
         ZoneBounds::Fixed {
-            zone_len: 4,
+            rows_per_zone: 4,
             row_count: 4,
         }
     }

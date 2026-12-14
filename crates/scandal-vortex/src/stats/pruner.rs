@@ -270,7 +270,7 @@ impl VortexZonePruner {
             }
             let uniform_ev = VortexUniformZoneEvidence {
                 bounds: ZoneBounds::Fixed {
-                    zone_len,
+                    rows_per_zone: zone_len,
                     row_count: full_rows,
                 },
                 root_dtype: root_layout.dtype().clone(),

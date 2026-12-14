@@ -121,7 +121,7 @@ impl PartitionRun {
         seek_granularity: SeekGranularity,
     ) -> Self {
         let (count, may_open_files) = match &source {
-            RunSource::Partitions(seq) => (seq.region_count(), seq.may_open_files()),
+            RunSource::Partitions(seq) => (seq.partition_count(), seq.may_open_files()),
             RunSource::ZoneSpans { bounds, .. } => (bounds.len(), false),
         };
         Self {
@@ -149,8 +149,8 @@ impl PartitionRun {
         let mut offered = morsel.subtree_context.zone_ranking.take();
         while let Some(zone_ranking) = offered {
             offered = zone_ranking.outer.clone();
-            if !zone_ranking.describes(morsel.plan.row_count())
-                || !morsel.plan.has_exact_row_count()
+            if !zone_ranking.describes(morsel.plan.estimated_physical_rows())
+                || !morsel.plan.has_exact_physical_rows()
             {
                 continue;
             }
@@ -192,7 +192,11 @@ impl PartitionRun {
         let mut offered = zone_ranking.as_deref();
         let mut projected = None;
         while let Some(h) = offered {
-            if self.row_placement().count().is_some_and(|n| h.describes(n)) {
+            if self
+                .row_placement()
+                .exact_physical_rows()
+                .is_some_and(|n| h.describes(n))
+            {
                 projected = h.order(
                     order,
                     &self.source,
@@ -308,21 +312,21 @@ impl PartitionRun {
         let mut row_end = self
             .source
             .partition_span(physical_indices.start)?
-            .rows()
+            .parent_row_range()
             .end;
         rows.try_visit_candidate_spans(|span| -> VortexResult<()> {
             if span.end <= row_end {
                 return Ok(());
             }
             let (last, last_span) = self.source.locate(span.end - 1)?;
-            let next = last_span.rows();
+            let next = last_span.parent_row_range();
             let (first, start) = if span.start <= row_end {
                 (current.physical_end, row_end)
             } else if next.contains(&span.start) {
                 (last, next.start)
             } else {
                 let (index, span) = self.source.locate(span.start)?;
-                (index, span.rows().start)
+                (index, span.parent_row_range().start)
             };
             if first < current.physical_end || first > last || start < row_end {
                 vortex_bail!("inconsistent partition lookup for {span:?}");
@@ -332,7 +336,7 @@ impl PartitionRun {
                     .row_placement()
                     .child(Some(RowSpan::new(row_end..start)))?;
                 groups.push(OrdinalRange {
-                    gap: Some(RowSpan::new(gap.delivery())),
+                    gap: Some(RowSpan::new(gap.require_delivery_row_range()?)),
                     ..current
                 });
             }
@@ -357,7 +361,7 @@ impl PartitionRun {
     ) -> VortexResult<(Self, Range<u64>)> {
         let total = self
             .row_placement()
-            .count()
+            .exact_physical_rows()
             .ok_or_else(|| vortex_err!("cannot address rows in estimated partitions"))?;
         let bounds = live_rows
             .bounds()
@@ -369,7 +373,7 @@ impl PartitionRun {
         let mut physical_indices = 0..self.ordinal_count;
         if bounds != covered || live_rows.needs_candidate_spans() {
             let (first, head) = self.source.locate(bounds.start)?;
-            let (last, tail) = if head.rows().contains(&(bounds.end - 1)) {
+            let (last, tail) = if head.parent_row_range().contains(&(bounds.end - 1)) {
                 (first, head)
             } else {
                 self.source.locate(bounds.end - 1)?
@@ -378,12 +382,12 @@ impl PartitionRun {
                 vortex_bail!("invalid selection boundaries");
             }
             physical_indices = first..last + 1;
-            covered = head.rows().start..tail.rows().end;
+            covered = head.parent_row_range().start..tail.parent_row_range().end;
         }
         let covered = self
             .row_placement()
             .child(Some(RowSpan::new(covered)))?
-            .delivery();
+            .require_delivery_row_range()?;
         let range = if let Some(groups) =
             self.selected_groups(&live_rows, physical_indices.clone())?
         {
@@ -406,11 +410,12 @@ impl PartitionRun {
 
     /// Cached outside the frontier lock so prefix admission never calls a format.
     pub(super) fn first_delivery_row_start(&self) -> u64 {
-        self.selection
-            .as_ref()
-            .map_or(self.row_placement().delivery().start, |s| {
-                s.first_delivery_row_start
-            })
+        self.selection.as_ref().map_or(
+            self.row_placement()
+                .delivery_row_range()
+                .map_or(0, |range| range.start),
+            |s| s.first_delivery_row_start,
+        )
     }
 
     /// An ordered sparse claim retires the gap before its successor. This
@@ -429,7 +434,7 @@ impl PartitionRun {
             .ok()?;
         groups[i]
             .gap
-            .map(RowSpan::rows)
+            .map(RowSpan::parent_row_range)
             .filter(|rows| !rows.is_empty())
     }
 
@@ -505,13 +510,13 @@ impl PartitionRun {
         // invalid span unclaimed so only a required ordinal reports it.
         let span = sequence.known_span(physical_index).ok()?;
         let row_placement = self.row_placement().child(span).ok()?;
-        if row_placement.count() == Some(0) {
+        if row_placement.exact_physical_rows() == Some(0) {
             return None;
         }
-        if node.has_exact_row_count()
+        if node.has_exact_physical_rows()
             && row_placement
-                .count()
-                .is_some_and(|count| count != node.row_count())
+                .exact_physical_rows()
+                .is_some_and(|count| count != node.estimated_physical_rows())
         {
             return None;
         }
@@ -521,7 +526,7 @@ impl PartitionRun {
     /// Scheduling coordinates for an ordinal, or `None` if out of bounds.
     /// An unplaced ordinal can have an empty range and still produce rows.
     #[must_use]
-    pub fn row_range(&self, ordinal: usize) -> Option<Range<u64>> {
+    pub fn delivery_range_hint(&self, ordinal: usize) -> Option<Range<u64>> {
         if ordinal >= self.ordinal_count
             || self
                 .window
@@ -530,14 +535,16 @@ impl PartitionRun {
         {
             return None;
         }
-        if self.row_placement().count().is_none() {
+        if self.row_placement().exact_physical_rows().is_none() {
             return Some(0..0);
         }
-        let range = self.source.scheduling_range(self.physical_index(ordinal));
+        let range = self
+            .source
+            .estimated_parent_row_range(self.physical_index(ordinal));
         self.row_placement()
             .child(Some(RowSpan::new(range)))
             .ok()
-            .map(RowPlacement::delivery)
+            .and_then(RowPlacement::delivery_row_range)
     }
 
     /// Only on-demand materialization needs a query binding.
@@ -550,11 +557,13 @@ impl PartitionRun {
     }
 
     /// Materialize a child without binding execution state.
-    pub fn materialize_child(
+    /// An in-bounds child can still lack a delivery interval until discovery.
+    #[cfg(test)]
+    pub(crate) fn materialize_child(
         &self,
         ordinal: usize,
         demand: Option<&LayoutDemand>,
-    ) -> VortexResult<Option<(Range<u64>, Arc<Plan>)>> {
+    ) -> VortexResult<Option<(Option<Range<u64>>, Arc<Plan>)>> {
         if ordinal >= self.ordinal_count
             || self
                 .window
@@ -567,7 +576,7 @@ impl PartitionRun {
         let plan = child.materialize(demand)?;
         let mut row_placement = child.row_placement;
         row_placement.resolve(&plan, self.selection.is_some())?;
-        Ok(Some((row_placement.delivery(), plan)))
+        Ok(Some((row_placement.delivery_row_range(), plan)))
     }
 }
 
@@ -593,19 +602,22 @@ impl RunChild<'_> {
             .ok_or_else(|| vortex_err!("selected partition has no physical boundaries"))?;
         let (rows, origin) = match self.run.source {
             RunSource::ZoneSpans { .. } => {
-                subtree_context.owner_row_offset = span.rows().start;
-                (selection.live_rows.intersect_range(span.rows()), 0)
+                subtree_context.owner_row_offset = span.parent_row_range().start;
+                (
+                    selection.live_rows.intersect_range(span.parent_row_range()),
+                    0,
+                )
             }
             RunSource::Partitions(_) => {
                 subtree_context.aggregates.descend(span);
                 (
                     span.local_selection(&selection.live_rows),
-                    span.rows().start,
+                    span.parent_row_range().start,
                 )
             }
         };
         for proof in satisfaction_by_slot {
-            *proof = proof.slice_to_window(origin, span.rows().end, &rows);
+            *proof = proof.slice_to_window(origin, span.parent_row_range().end, &rows);
         }
         Ok(Some(super::SubtreeSelection {
             live_rows: rows,

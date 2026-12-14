@@ -262,7 +262,9 @@ impl ZoneSource for MockZoneSource {
         Box::pin(async move {
             let mut out = Vec::with_capacity(live_zones.selected_count());
             for z in live_zones.ordinals() {
-                let z_rows = bounds.range(z).map_or(0, |r| r.end.saturating_sub(r.start));
+                let z_rows = bounds
+                    .zone_row_range(z)
+                    .map_or(0, |r| r.end.saturating_sub(r.start));
                 if req.is_row_count() {
                     out.push(req.try_satisfy_from_zone_stats(None, z_rows, None));
                     continue;
@@ -335,7 +337,7 @@ impl LazyNode for SummarizableLazyNode {
         LazyLayout::Opaque
     }
 
-    fn row_count(&self) -> u64 {
+    fn estimated_physical_rows(&self) -> u64 {
         self.row_count
     }
 

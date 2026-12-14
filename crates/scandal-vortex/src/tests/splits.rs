@@ -96,15 +96,15 @@ fn natural_splits_subdivide_131k_tpch_and_merge_soft_slivers() -> VortexResult<(
     let plan_128k = registry.lower(&one_128k, &cx)?;
     match plan_128k.as_ref() {
         Plan::RowSequence(RowSequence::OnDemand(seq)) => {
-            assert_eq!(seq.region_count(), 2);
+            assert_eq!(seq.partition_count(), 2);
             assert_eq!(
-                seq.positions()
+                seq.row_index()
                     .ok_or_else(|| vortex_err!("expected exact physical positions"))?
                     .child_row_range(0),
                 0..65_536
             );
             assert_eq!(
-                seq.positions()
+                seq.row_index()
                     .ok_or_else(|| vortex_err!("expected exact physical positions"))?
                     .child_row_range(1),
                 65_536..131_072
@@ -300,15 +300,15 @@ fn nested_list_splits_ignore_unreferenced_element_fields_and_chunked_list_uses_r
     )?;
     match lowered.as_ref() {
         Plan::RowSequence(RowSequence::OnDemand(seq)) => {
-            assert_eq!(seq.region_count(), 2);
+            assert_eq!(seq.partition_count(), 2);
             assert_eq!(
-                seq.positions()
+                seq.row_index()
                     .ok_or_else(|| vortex_err!("expected exact physical positions"))?
                     .child_row_range(0),
                 0..131_072
             );
             assert_eq!(
-                seq.positions()
+                seq.row_index()
                     .ok_or_else(|| vortex_err!("expected exact physical positions"))?
                     .child_row_range(1),
                 131_072..262_144
@@ -387,15 +387,15 @@ fn sub_2m_tables_preserve_natural_chunks_and_narrow_active_columns() -> VortexRe
     let lowered_small = builder.build(&small, Arc::new(UnreachableSegmentSource), Arc::from([]))?;
     match lowered_small.as_ref() {
         Plan::RowSequence(RowSequence::OnDemand(seq)) => {
-            assert_eq!(seq.region_count(), 2);
+            assert_eq!(seq.partition_count(), 2);
             assert_eq!(
-                seq.positions()
+                seq.row_index()
                     .ok_or_else(|| vortex_err!("expected exact physical positions"))?
                     .child_row_range(0),
                 0..65_536
             );
             assert_eq!(
-                seq.positions()
+                seq.row_index()
                     .ok_or_else(|| vortex_err!("expected exact physical positions"))?
                     .child_row_range(1),
                 65_536..100_000
@@ -466,9 +466,9 @@ fn pruned_struct_reuses_splits_and_clips_only_boundary_chunks() -> VortexResult<
                 })?;
         // Cache, sequence and this local handle all reference the same file index.
         assert_eq!(Arc::strong_count(&index), 3);
-        assert_eq!(seq.region_count(), 3);
+        assert_eq!(seq.partition_count(), 3);
         assert_eq!(
-            seq.positions()
+            seq.row_index()
                 .ok_or_else(|| vortex_err!("expected exact physical positions"))?
                 .row_count(),
             16_386
@@ -478,13 +478,13 @@ fn pruned_struct_reuses_splits_and_clips_only_boundary_chunks() -> VortexResult<
             .enumerate()
         {
             assert_eq!(
-                seq.positions()
+                seq.row_index()
                     .ok_or_else(|| vortex_err!("expected exact physical positions"))?
                     .child_row_range(idx),
                 expected
             );
             assert_eq!(
-                seq.materialize(idx, None)?.row_count(),
+                seq.materialize(idx, None)?.estimated_physical_rows(),
                 expected.end - expected.start
             );
         }
@@ -502,7 +502,7 @@ fn pruned_struct_reuses_splits_and_clips_only_boundary_chunks() -> VortexResult<
         let empty = view
             .with_row_window(Some(start + 1..start + 1))
             .lower(&layout)?;
-        assert_eq!(empty.row_count(), 0);
+        assert_eq!(empty.estimated_physical_rows(), 0);
     }
     // A larger target changes the partition even with the same layout and shared state.
     let large = cx

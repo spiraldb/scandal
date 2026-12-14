@@ -385,7 +385,7 @@ pub(super) fn build_prebuilt_stat_columns(
     }
     let opt_zones: Vec<Option<ZoneStats>> = extracted.iter().cloned().map(Some).collect();
     let bounds = ZoneBounds::Fixed {
-        zone_len: zone_len.max(1),
+        rows_per_zone: zone_len.max(1),
         row_count,
     };
     let val_dt = col_dtype.as_nullable();

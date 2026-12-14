@@ -121,7 +121,7 @@ impl Facts {
 impl ZoneSource for Facts {
     fn zone_bounds(&self) -> ZoneBounds {
         ZoneBounds::Fixed {
-            zone_len: 2,
+            rows_per_zone: 2,
             row_count: 6,
         }
     }
@@ -187,7 +187,7 @@ impl Fields {
         let types = vec![columns[0].dtype().clone(), columns[1].dtype().clone()];
         let dtype = DType::Struct(StructFields::new(names, types), Nullability::NonNullable);
         Arc::new(Plan::Struct {
-            row_count: columns[0].row_count(),
+            row_count: columns[0].estimated_physical_rows(),
             fields: Arc::new(Self { dtype, columns }),
         })
     }
@@ -426,7 +426,7 @@ impl PairSums {
 impl ZoneSource for PairSums {
     fn zone_bounds(&self) -> ZoneBounds {
         ZoneBounds::Fixed {
-            zone_len: 2,
+            rows_per_zone: 2,
             row_count: 6,
         }
     }

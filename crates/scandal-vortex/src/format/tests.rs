@@ -169,7 +169,7 @@ fn window_facts_separate_offsets_bounds_and_complete_partials() -> VortexResult<
     let window = |zone_offset, row_count| VortexWindowZoneStats {
         projected: Default::default(),
         bounds: ZoneBounds::Fixed {
-            zone_len: 2,
+            rows_per_zone: 2,
             row_count,
         },
         zone_offset,
@@ -229,7 +229,7 @@ fn sparse_visit_hints_use_window_coordinates_without_projecting_a_column() {
     let window = VortexWindowZoneStats {
         projected: Default::default(),
         bounds: ZoneBounds::Fixed {
-            zone_len: 2,
+            rows_per_zone: 2,
             row_count: 10_000,
         },
         zone_offset: 1,

@@ -218,7 +218,9 @@ impl UnopenedFile {
             .await?;
         // Preserve the original physical extent for consumers collecting
         // placed parts. Open-time pruning can change the expanded length.
-        let rows = file.has_exact_row_count().then(|| file.row_count());
+        let rows = file
+            .has_exact_physical_rows()
+            .then(|| file.estimated_physical_rows());
         let plan = if request.folds_from(file.as_ref()) {
             Arc::new(Plan::Lazy(file))
         } else {
@@ -247,7 +249,7 @@ impl LazyNode for UnopenedFile {
         true
     }
 
-    fn row_count(&self) -> u64 {
+    fn estimated_physical_rows(&self) -> u64 {
         self.rows
     }
 

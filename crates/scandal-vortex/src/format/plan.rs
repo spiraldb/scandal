@@ -67,7 +67,7 @@ impl VortexFileNode {
         if pruned.windows.len() == 1 && pruned.windows[0] == (0..full_rows) {
             let data = BUILTIN_LOWERERS
                 .lower(root, &base_cx)?
-                .with_file_deletes(params.deletes, 0);
+                .with_file_deletes(params.deletes, 0)?;
             if params.one_zone_per_morsel && params.static_conjuncts.is_empty() {
                 let evidence = VortexFileZoneSource::new(
                     full_rows,
@@ -108,10 +108,10 @@ impl VortexFileNode {
             .into_iter()
             .map(|win| {
                 let first_row = win.start;
-                Ok(base_cx
+                base_cx
                     .with_row_window(Some(win))
                     .lower(root)?
-                    .with_file_deletes(params.deletes, first_row))
+                    .with_file_deletes(params.deletes, first_row)
             })
             .collect::<VortexResult<Vec<_>>>()?;
         Ok((self.concat(children)?, dyn_pruned))
@@ -197,7 +197,7 @@ impl VortexFileNode {
             let data = base_cx
                 .with_row_window(Some(win))
                 .lower(root)?
-                .with_file_deletes(params.deletes, pos);
+                .with_file_deletes(params.deletes, pos)?;
             if decoded.is_empty() {
                 children.push(data);
                 continue;
@@ -206,7 +206,7 @@ impl VortexFileNode {
             let whole_zones =
                 zone_aligned && (end.is_multiple_of(base_zl) || end == root.row_count());
             let fixed = ZoneBounds::Fixed {
-                zone_len: base_zl,
+                rows_per_zone: base_zl,
                 row_count: rows,
             };
             let evidence = match &uniform_cols {

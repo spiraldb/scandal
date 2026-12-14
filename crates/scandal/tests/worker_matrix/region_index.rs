@@ -102,10 +102,10 @@ impl LazyNode for Directory {
         LazyLayout::ResidentDirectory(&self.0)
     }
 
-    fn row_count(&self) -> u64 {
+    fn estimated_physical_rows(&self) -> u64 {
         4
     }
-    fn has_exact_row_count(&self) -> bool {
+    fn has_exact_physical_rows(&self) -> bool {
         true
     }
     fn dtype(&self) -> &DType {
@@ -123,7 +123,7 @@ impl LazyNode for Directory {
 #[derive(Debug)]
 struct Unplaced;
 impl PartitionSource for Unplaced {
-    fn region_count(&self) -> usize {
+    fn partition_count(&self) -> usize {
         2
     }
     fn dtype(&self) -> &DType {
@@ -208,7 +208,10 @@ fn sparse_directory_selection_precedes_external_evidence() -> VortexResult<()> {
     let request = ScanRequest::new(Some(filter), scandal::plan::Emit::project_all(&ID));
     for host in [Host::Fixed, Host::Tokio] {
         let source = Plan::from_partition_source(Arc::new(MillionChildren::default()));
-        let deletes = RowSet::from_ranges(vec![1..CHILD_ROWS, CHILD_ROWS + 1..source.row_count()]);
+        let deletes = RowSet::from_ranges(vec![
+            1..CHILD_ROWS,
+            CHILD_ROWS + 1..source.estimated_physical_rows(),
+        ]);
         let plan = Arc::new(Plan::Deleted {
             data: Arc::new(Plan::Zoned {
                 data: source,

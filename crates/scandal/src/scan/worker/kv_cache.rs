@@ -99,7 +99,8 @@ impl ScanWorker {
     ) -> bool {
         // A root can represent the entire scan before its extent is known.
         self.cacheable_result(
-            lazy.has_exact_row_count().then(|| lazy.row_count()),
+            lazy.has_exact_physical_rows()
+                .then(|| lazy.estimated_physical_rows()),
             !subtree_context.partitioned && self.is_lazy_root(lazy),
         )
     }
@@ -134,7 +135,7 @@ impl ScanWorker {
     }
 
     /// Returns `true` when the active `ScanProgram` emit depends on `vortex.row_idx`
-    /// (`row_idx_offset + row_range.start`), which varies with global scan position and therefore
+    /// (`row_idx_offset + physical_row_range.start`), which varies with global scan position and therefore
     /// bypasses location-independent Tier-2 `ScanResult` caching.
     pub(super) fn emit_depends_on_global_row_idx(&self) -> bool {
         self.planner.request.program().emit.depends_on_row_idx()
@@ -173,7 +174,7 @@ impl ScanWorker {
     pub(super) fn lazy_lookup(
         &self,
         meta: &PendingResultCacheMeta,
-        range: &Range<u64>,
+        delivery_row_range: Option<&Range<u64>>,
     ) -> Option<Arc<ScanKvCache>> {
         let kv = self.kv_cache.as_ref()?;
         let ctx = CacheLookupCtx {
@@ -182,8 +183,13 @@ impl ScanWorker {
             row_count: meta.rows_scanned,
             has_version_token: meta.has_version_token,
         };
-        (!self.registration.bindings.crosses_segment(range) && kv.should_lookup(&ctx))
-            .then(|| kv.clone())
+        // A whole unordered result can be cached before metadata establishes
+        // its extent. Ordered delivery needs the original interval to retire.
+        let can_deliver = match delivery_row_range {
+            Some(range) => !self.registration.bindings.crosses_segment(range),
+            None => self.registration.output.order_buffer().is_none(),
+        };
+        (can_deliver && kv.should_lookup(&ctx)).then(|| kv.clone())
     }
 
     pub(super) fn lookup_subtree_result(
@@ -243,7 +249,7 @@ impl ScanWorker {
             key,
             has_version_token: plan_id.has_version_token(),
             object_rtt_ns,
-            rows_scanned: lazy.row_count(),
+            rows_scanned: lazy.estimated_physical_rows(),
             storage_bytes_read: 0,
         })
     }
@@ -257,8 +263,8 @@ impl ScanWorker {
         let kv = self.kv_cache.as_ref()?;
         let morsel = &execution.morsel;
         let whole_input = !morsel.subtree_context.partitioned
-            && morsel.delivery_row_range() == (0..morsel.plan.row_count())
-            && morsel.live_rows.len() == morsel.plan.row_count();
+            && morsel.delivery_row_range() == (0..morsel.plan.estimated_physical_rows())
+            && morsel.live_rows.len() == morsel.plan.estimated_physical_rows();
         if !self.cacheable_result(Some(morsel.live_rows.len()), whole_input)
             || self
                 .registration
@@ -270,7 +276,7 @@ impl ScanWorker {
             return None;
         }
         let mut plan_id = execution.morsel.plan.cache_identity()?;
-        let plan_rows = execution.morsel.plan.row_count();
+        let plan_rows = execution.morsel.plan.estimated_physical_rows();
         if execution.morsel.live_rows.len() < plan_rows {
             let live_digest =
                 CanonicalFingerprint::delete_rowset_digest(&execution.morsel.live_rows, true);
@@ -328,8 +334,8 @@ impl ScanWorker {
     }
 
     /// Computes the Tier-1 (`PredicateBitmap`) store metadata for static conjunct `c_idx` ONLY
-    /// when `eval_rows` covers ALL rows `0..plan.row_count()` (`!is_partial && eval_rows.len() ==
-    /// plan.row_count()`), guaranteeing pre-narrowed bitmaps are NEVER stored!
+    /// when `eval_rows` covers ALL rows `0..plan.estimated_physical_rows()` (`!is_partial && eval_rows.len() ==
+    /// plan.estimated_physical_rows()`), guaranteeing pre-narrowed bitmaps are NEVER stored!
     pub(super) fn build_filter_bitmap_store_meta(
         &self,
         execution: &MorselExecution,
@@ -342,7 +348,7 @@ impl ScanWorker {
         if is_partial || self.planner.has_any_dynamic_conjunct() {
             return None;
         }
-        let plan_rows = execution.morsel.plan.row_count();
+        let plan_rows = execution.morsel.plan.estimated_physical_rows();
         if plan_rows == 0 || eval_rows.len() != plan_rows {
             return None;
         }
@@ -369,7 +375,7 @@ impl ScanWorker {
     }
 
     /// Extracts the underlying physical [`PlanCacheIdentity`] WITHOUT delete-mask digests so a
-    /// full-plan `0..plan.row_count()` Tier-1 `PredicateBitmap` can be intersected cleanly with
+    /// full-plan `0..plan.estimated_physical_rows()` Tier-1 `PredicateBitmap` can be intersected cleanly with
     /// any current `execution.morsel.live_rows` (including deleted rows) across queries!
     fn raw_plan_identity_without_deletes(plan: &Plan) -> Option<PlanCacheIdentity> {
         let mut id = match plan {
@@ -413,7 +419,7 @@ impl ScanWorker {
         let ctx = CacheLookupCtx {
             namespace: CacheNamespace::PredicateBitmap,
             object_rtt_ns,
-            row_count: execution.morsel.plan.row_count(),
+            row_count: execution.morsel.plan.estimated_physical_rows(),
             has_version_token: base_plan_id.has_version_token(),
         };
         execution.kv_probed_conjuncts.push(c_idx);
@@ -460,7 +466,7 @@ impl ScanWorker {
             } => {
                 if let Some(bytes) = hit_opt
                     && self.try_apply_cached_subtree_result(
-                        subtree.subtree_context.row_placement.delivery(),
+                        subtree.subtree_context.row_placement.delivery_row_range(),
                         &subtree.subtree_context.position,
                         bytes,
                     )?
@@ -488,7 +494,7 @@ impl ScanWorker {
             } => {
                 if let Some(bytes) = hit_opt
                     && self.try_apply_cached_subtree_result(
-                        execution.morsel.delivery_row_range(),
+                        Some(execution.morsel.delivery_row_range()),
                         &execution.morsel.subtree_context.position,
                         bytes,
                     )?
@@ -521,14 +527,14 @@ impl ScanWorker {
                         .ewma
                         .record(c_idx, 0, 100, sel_ppm);
                     if next_rows.is_empty() {
-                        let row_range = execution.morsel.delivery_row_range();
+                        let delivery_row_range = execution.morsel.delivery_row_range();
                         let result_cache = execution.pending_result_cache.take();
                         drop(carried_bufs);
                         drop(execution);
                         if let Some(rc) = result_cache {
                             self.maybe_enqueue_empty_result_cache(rc);
                         }
-                        self.registration.output.mark_pruned(row_range);
+                        self.registration.output.mark_pruned(delivery_row_range);
                         return Ok(());
                     }
                     if next_rows.len() < prev_len {
@@ -595,15 +601,18 @@ impl ScanWorker {
 
     fn try_apply_cached_subtree_result(
         &mut self,
-        row_range: Range<u64>,
+        delivery_row_range: Option<Range<u64>>,
         position: &SourcePosition,
         bytes: ByteBuffer,
     ) -> VortexResult<bool> {
         if self.planner.request.program().is_aggregate() {
-            if !self.try_fold_cached_aggregate(&position.at_row(row_range.start), bytes)? {
+            let start = delivery_row_range.as_ref().map_or(0, |range| range.start);
+            if !self.try_fold_cached_aggregate(&position.at_row(start), bytes)? {
                 return Ok(false);
             }
-            self.registration.output.mark_pruned(row_range);
+            self.registration
+                .output
+                .retire_if_placed(delivery_row_range);
             return Ok(true);
         }
 
@@ -613,7 +622,7 @@ impl ScanWorker {
         let Ok(arr) = decode_array(bytes, &expected_dt, self.registration.request.session()) else {
             return Ok(false);
         };
-        self.stage_folded_batch(row_range, arr)?;
+        self.stage_folded_batch(delivery_row_range, arr)?;
         Ok(true)
     }
 

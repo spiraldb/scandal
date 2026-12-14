@@ -18,14 +18,14 @@ impl ZoneBounds {
         }
         match self {
             Self::Fixed {
-                zone_len,
+                rows_per_zone,
                 row_count,
             } => {
-                if *zone_len == 0 || rows.start >= *row_count {
+                if *rows_per_zone == 0 || rows.start >= *row_count {
                     return 0..0;
                 }
-                let start = usize::try_from(rows.start / zone_len).unwrap_or(usize::MAX);
-                let end = usize::try_from(rows.end.min(*row_count).div_ceil(*zone_len))
+                let start = usize::try_from(rows.start / rows_per_zone).unwrap_or(usize::MAX);
+                let end = usize::try_from(rows.end.min(*row_count).div_ceil(*rows_per_zone))
                     .unwrap_or(usize::MAX);
                 start..end
             }
@@ -57,7 +57,7 @@ impl<'a> ZoneWindow<'a> {
         if child.is_empty() || falsified.len() != bounds.len() {
             return None;
         }
-        let last = bounds.range(bounds.len().checked_sub(1)?)?;
+        let last = bounds.zone_row_range(bounds.len().checked_sub(1)?)?;
         (child.end <= last.end).then_some(Self {
             bounds,
             falsified,
@@ -77,7 +77,7 @@ impl<'a> ZoneWindow<'a> {
     /// containing its first physical row, even when this child gets zero credit.
     pub(crate) fn fully_pruned(&self) -> Option<u64> {
         let zones = self.bounds.overlapping(self.child.clone());
-        let split = self.bounds.range(zones.start)?.start < self.child.start;
+        let split = self.bounds.zone_row_range(zones.start)?.start < self.child.start;
         let credit = zones.len() as u64 - u64::from(split);
         self.all_falsified(zones).then_some(credit)
     }
@@ -110,7 +110,7 @@ impl<'a> ZoneWindow<'a> {
             let zones = self.bounds.overlapping(rows.clone());
             if exact
                 && self.all_falsified(zones.clone())
-                && let Some(first) = self.bounds.range(zones.start)
+                && let Some(first) = self.bounds.zone_row_range(zones.start)
             {
                 let split = first.start < credit_from || credited == Some(zones.start);
                 count += zones.len() as u64 - u64::from(split);
@@ -122,7 +122,7 @@ impl<'a> ZoneWindow<'a> {
                 if !self.falsified.value(z) {
                     continue;
                 }
-                let Some(zone) = self.bounds.range(z) else {
+                let Some(zone) = self.bounds.zone_row_range(z) else {
                     continue;
                 };
                 let local = zone.start.max(rows.start) - self.child.start

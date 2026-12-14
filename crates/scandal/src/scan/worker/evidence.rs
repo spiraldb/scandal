@@ -101,7 +101,7 @@ impl ScanWorker {
             return Ok(None);
         };
         let (sources, data) = Sources::gather(&leaf.leaf_plan);
-        if !sources.available() || !data.has_exact_row_count() {
+        if !sources.available() || !data.has_exact_physical_rows() {
             return Ok(None);
         };
         let path = path.clone();
@@ -123,8 +123,8 @@ impl ScanWorker {
         ) else {
             return Ok(None);
         };
-        if !execution.morsel.plan.has_exact_row_count()
-            || execution.morsel.plan.row_count() != data.row_count()
+        if !execution.morsel.plan.has_exact_physical_rows()
+            || execution.morsel.plan.estimated_physical_rows() != data.estimated_physical_rows()
         {
             return Ok(None);
         }
@@ -229,7 +229,7 @@ impl ScanWorker {
             );
             let task = self.evidence_task(
                 sources.zones,
-                0..data.row_count(),
+                0..data.estimated_physical_rows(),
                 vec![(c_idx, plan)],
                 progress,
             );
@@ -358,7 +358,7 @@ impl ScanWorker {
         if pending.is_empty() {
             return Ok(Acquisition::Ready(Some(progress)));
         }
-        progress.restrict_acquisition(&subtree.rows(), data.row_count());
+        progress.restrict_acquisition(&subtree.rows(), data.estimated_physical_rows());
         if progress.exhausted_in(bounds) {
             return Ok(Acquisition::Ready(Some(progress)));
         }
@@ -366,7 +366,7 @@ impl ScanWorker {
         let pending = pending.into_ordered();
         let task = self.evidence_task(
             sources.zones.clone(),
-            0..data.row_count(),
+            0..data.estimated_physical_rows(),
             pending,
             progress,
         );

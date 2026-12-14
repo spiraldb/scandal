@@ -124,7 +124,7 @@ fn paired_discovery() -> VortexResult<()> {
                         f.driver.object_gets(f.object),
                         f.driver.object_bytes(f.object),
                         pool.as_ref().map_or(0, SegmentBudget::total_bytes),
-                        plan.row_count(),
+                        plan.estimated_physical_rows(),
                     );
                     if let Some(prior) = physical.replace(work) {
                         assert_eq!(prior, work);
@@ -351,7 +351,7 @@ fn optional_structural_entries_yield_to_an_unrelated_required_read() -> VortexRe
     drop(cached(&f, &cache)?);
     balance(&pool, &ledger, BLOCK + HEADER);
     let db = open(&other, DuckDbOpenOptions::new())?;
-    assert_eq!(db.table_plan("t")?.row_count(), 300_000);
+    assert_eq!(db.table_plan("t")?.estimated_physical_rows(), 300_000);
     assert!(cache.stats().pinned_bytes <= HEADER);
     drop(db);
     cache.clear();

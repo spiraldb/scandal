@@ -130,14 +130,14 @@ impl ScandalTableProvider {
         let table = ScandalTable::from_metadata(Arc::new(Plan::Lazy(Arc::clone(&node))))
             .with_formats(format_names)
             .with_deletes(
-                config.has_deletes || has_deletion_vectors || live != Some(node.row_count()),
+                config.has_deletes || has_deletion_vectors || node.may_have_deletes(live),
             );
         Ok(Self {
             table,
             total_bytes: storage.total_bytes(),
             storage,
             schema,
-            total_rows: live.unwrap_or_else(|| node.row_count()),
+            total_rows: live.unwrap_or_else(|| node.estimated_physical_rows()),
             rows_exact: live.is_some(),
             lazy_files: false,
             file_int_bounds,

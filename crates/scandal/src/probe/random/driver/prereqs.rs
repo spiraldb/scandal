@@ -15,11 +15,10 @@ use crate::plan::{
     AggRequest, FieldId, FieldMaskOps, IoCx, NodeTask, Plan, PreloadedDeletes, RowSet, ZoneBounds,
     ZoneSelection, ZoneSource,
 };
-use crate::probe::random::batch::RandomProbeWave;
 
 use super::decode::unwrap_top_struct;
 use super::key_match::{shift_row_set_left, shift_row_set_right, surviving_arg_from};
-use super::{RandomProbe, RandomProbePhase};
+use super::{ChunkRequest, RandomProbe, RandomProbePhase, ResolvedWave};
 
 #[derive(Debug)]
 struct PerColumnStructZoneSource {
@@ -52,27 +51,33 @@ impl ZoneSource for PerColumnStructZoneSource {
 impl RandomProbe {
     pub(super) fn prepare_wave_prereqs(
         &mut self,
-        wave: RandomProbeWave,
-    ) -> VortexResult<Option<RandomProbePhase>> {
+        wave: ResolvedWave,
+    ) -> VortexResult<RandomProbePhase> {
         match &wave {
-            RandomProbeWave::RowIds(addrs) => {
-                let mut touched: Vec<(usize, usize)> = Vec::with_capacity(addrs.len());
-                for &addr in addrs {
-                    if let Some((fi, ci, _)) = self.resolve_row_address(addr) {
-                        touched.push((fi, ci));
+            ResolvedWave::Rows {
+                wave_len,
+                requests,
+                next,
+            } => {
+                let mut next = *next;
+                for group in requests[next..].chunk_by(ChunkRequest::same_chunk) {
+                    next += group.len();
+                    if let Some(state) = self.maybe_start_delete_fetch(
+                        || ResolvedWave::Rows {
+                            wave_len: *wave_len,
+                            requests: Arc::clone(requests),
+                            next,
+                        },
+                        group[0].file_idx,
+                        group[0].chunk_idx,
+                    ) {
+                        return Ok(state);
                     }
                 }
-                touched.sort_unstable();
-                touched.dedup();
-                for (fi, ci) in touched {
-                    if let Some(del_state) = self.maybe_start_delete_fetch(&wave, fi, ci) {
-                        return Ok(Some(del_state));
-                    }
-                }
-                Ok(Some(self.start_row_id_wave(wave)?))
+                self.start_row_id_wave(*wave_len, requests)
             }
 
-            RandomProbeWave::Keys(_) => {
+            ResolvedWave::Keys(keys) => {
                 let Some(ks) = &self.key_schema else {
                     vortex_bail!(
                         "RandomProbe::with_key_schema(...) must be configured before pushing RandomProbeWave::Keys"
@@ -150,7 +155,7 @@ impl RandomProbe {
                                             Arc::new(self.io_scope.child()),
                                             |z, (rq, mk), io_cx| z.eval_aggregate(rq, mk, io_cx),
                                         );
-                                        return Ok(Some(RandomProbePhase::ResolvingZoneBounds {
+                                        return Ok(RandomProbePhase::ResolvingZoneBounds {
                                             pending_wave: wave,
                                             file_idx: fi,
                                             chunk_idx: ci,
@@ -160,24 +165,26 @@ impl RandomProbe {
                                             nzones,
                                             acc_mins: Vec::new(),
                                             task,
-                                        }));
+                                        });
                                     }
                                 }
                             }
                         }
-                        if let Some(del_state) = self.maybe_start_delete_fetch(&wave, fi, ci) {
-                            return Ok(Some(del_state));
+                        if let Some(del_state) =
+                            self.maybe_start_delete_fetch(|| wave.clone(), fi, ci)
+                        {
+                            return Ok(del_state);
                         }
                     }
                 }
-                Ok(Some(self.start_key_wave(wave)?))
+                self.start_key_wave(keys)
             }
         }
     }
 
     pub(super) fn maybe_start_delete_fetch(
         &mut self,
-        wave: &RandomProbeWave,
+        pending_wave: impl FnOnce() -> ResolvedWave,
         fi: usize,
         ci: usize,
     ) -> Option<RandomProbePhase> {
@@ -190,14 +197,14 @@ impl RandomProbe {
             .end
             .saturating_sub(chunk.local_range.start);
         let surviving = RowSet::from_range(0..chunk_rows);
-        self.advance_delete_chain(wave, fi, ci, 0, surviving)
+        self.advance_delete_chain(pending_wave, fi, ci, 0, surviving)
     }
 
     /// Resolves any synchronous [`DeleteSource::preloaded`] (`Excluded` or `Included`) in 0 I/O,
     /// pausing in `RandomProbePhase::ResolvingDeletes` only when [`PreloadedDeletes::Lazy`].
     pub(super) fn advance_delete_chain(
         &mut self,
-        wave: &RandomProbeWave,
+        pending_wave: impl FnOnce() -> ResolvedWave,
         fi: usize,
         ci: usize,
         mut del_idx: usize,
@@ -238,7 +245,7 @@ impl RandomProbe {
                 |del_src, surv, io_cx| del_src.fetch_deleted(surv, io_cx),
             );
             return Some(RandomProbePhase::ResolvingDeletes {
-                pending_wave: wave.clone(),
+                pending_wave: pending_wave(),
                 file_idx: fi,
                 chunk_idx: ci,
                 del_idx,

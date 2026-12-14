@@ -26,7 +26,7 @@ impl ExpansionRequest {
         if !program.is_aggregate() {
             return;
         }
-        let Some(rows) = root.row_domain().exact_count() else {
+        let Some(rows) = root.row_domain().exact_rows() else {
             return;
         };
         let requests = program.aggregates();

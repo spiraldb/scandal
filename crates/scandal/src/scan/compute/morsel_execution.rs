@@ -251,7 +251,7 @@ impl MorselExecution {
                     self.collect_speculative_list_candidates_at_path(
                         program,
                         &child,
-                        &part.rows,
+                        &part.local_rows,
                         masks,
                         &plan_path.push(PlanStep::Child(part.index)),
                         is_root,
@@ -281,7 +281,7 @@ impl MorselExecution {
                     }
                     return Ok(());
                 }
-                if let Some(count) = elements.row_domain().exact_count()
+                if let Some(count) = elements.row_domain().exact_rows()
                     && let Some((single_segment_elements, elem_reqs)) =
                         preview_elements(elements, &RowSet::from_range(0..count), &elem_masks)
                 {
@@ -407,7 +407,7 @@ impl MorselExecution {
                     if self.has_ready_unresolved_lists_at_plan_path(
                         program,
                         &child,
-                        &part.rows,
+                        &part.local_rows,
                         masks,
                         &plan_path.push(PlanStep::Child(part.index)),
                         is_root,

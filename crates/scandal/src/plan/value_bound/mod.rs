@@ -201,7 +201,7 @@ impl MetadataRequest {
             zones
                 .iter()
                 .map(|&z| {
-                    let range = bounds.range(z)?;
+                    let range = bounds.zone_row_range(z)?;
                     let rows = range.end.checked_sub(range.start)?;
                     self.metadata_partial(Some(stats(z)?.borrow()), rows, None)
                 })

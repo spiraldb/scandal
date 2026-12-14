@@ -32,7 +32,7 @@ impl LazyNode for PrunedFile {
         LazyLayout::Opaque
     }
 
-    fn row_count(&self) -> u64 {
+    fn estimated_physical_rows(&self) -> u64 {
         self.rows
     }
 

@@ -39,7 +39,7 @@ use self::chunks::FileEntry;
 use self::key_match::{expand_row_set_ordinals, prune_chunk_zones_for_keys, shift_row_set_left};
 use super::batch::{
     CompositeKey, RandomProbeBatch, RandomProbeProgress, RandomProbeState, RandomProbeStats,
-    RandomProbeWave, RowAddress,
+    RandomProbeWave, RowCoordinates,
 };
 
 type CachedColBoundsMap = FxHashMap<FieldId, Vec<(Option<Scalar>, Option<Scalar>)>>;
@@ -149,12 +149,38 @@ pub(super) struct MatchedKeyChunk {
     pub(super) req_mappings: Vec<(u64, u32)>,
 }
 
+/// Sorting by stable chunk slot groups duplicates without losing their input ordinals.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct ChunkRequest {
+    file_idx: usize,
+    chunk_idx: usize,
+    local_row: u64,
+    request_idx: u32,
+}
+
+impl ChunkRequest {
+    fn same_chunk(&self, other: &Self) -> bool {
+        self.file_idx == other.file_idx && self.chunk_idx == other.chunk_idx
+    }
+}
+
+#[derive(Debug, Clone)]
+enum ResolvedWave {
+    Rows {
+        wave_len: usize,
+        requests: Arc<[ChunkRequest]>,
+        /// First request whose chunk still needs delete resolution.
+        next: usize,
+    },
+    Keys(Arc<[CompositeKey]>),
+}
+
 #[derive(Debug)]
-pub(super) enum RandomProbePhase {
+enum RandomProbePhase {
     Idle,
     OpenFailed(VortexError),
     ResolvingDeletes {
-        pending_wave: RandomProbeWave,
+        pending_wave: ResolvedWave,
         file_idx: usize,
         chunk_idx: usize,
         del_idx: usize,
@@ -162,7 +188,7 @@ pub(super) enum RandomProbePhase {
         task: NodeTask<RowSet>,
     },
     ResolvingZoneBounds {
-        pending_wave: RandomProbeWave,
+        pending_wave: ResolvedWave,
         file_idx: usize,
         chunk_idx: usize,
         zone_src_idx: usize,
@@ -243,7 +269,7 @@ impl RandomProbe {
             Err(e) => RandomProbePhase::OpenFailed(e),
         };
         for plan in file_plans {
-            let Some(row_count) = plan.row_domain().exact_count() else {
+            let Some(row_count) = plan.row_domain().exact_rows() else {
                 phase = RandomProbePhase::OpenFailed(vortex_err!(
                     "point probes require exact physical row counts"
                 ));
@@ -296,7 +322,7 @@ impl RandomProbe {
             RandomProbePhase::Idle
             | RandomProbePhase::FetchingPayload { .. }
             | RandomProbePhase::ResolvingDeletes {
-                pending_wave: RandomProbeWave::RowIds(_),
+                pending_wave: ResolvedWave::Rows { .. },
                 ..
             } => {
                 self.key_types = None;
@@ -324,6 +350,9 @@ impl RandomProbe {
     pub fn push_input(&mut self, wave: RandomProbeWave) -> VortexResult<()> {
         if self.finished_input {
             vortex_bail!("cannot submit a wave after RandomProbe::finish_input()");
+        }
+        if u32::try_from(wave.len().saturating_sub(1)).is_err() {
+            vortex_bail!("request indices in a random probe wave must fit in u32");
         }
         self.queued_waves.push_back(wave);
         Ok(())
@@ -426,14 +455,10 @@ impl RandomProbe {
                             }
                         }
                     }
-                    if let Err(err) = self.resolve_wave_chunks(&wave) {
+                    let wave = self.resolve_wave_chunks(wave).inspect_err(|err| {
                         self.phase = RandomProbePhase::OpenFailed(err.clone());
-                        return Err(err);
-                    }
-                    if let Some(next_phase) = self.prepare_wave_prereqs(wave)? {
-                        self.phase = next_phase;
-                        continue;
-                    }
+                    })?;
+                    self.phase = self.prepare_wave_prereqs(wave)?;
                 }
 
                 RandomProbePhase::ResolvingDeletes {
@@ -464,7 +489,7 @@ impl RandomProbe {
                             );
                             let next_surv = surviving.difference(&local_del);
                             if let Some(cont_phase) = self.advance_delete_chain(
-                                &pending_wave,
+                                || pending_wave.clone(),
                                 file_idx,
                                 chunk_idx,
                                 del_idx + 1,
@@ -473,10 +498,7 @@ impl RandomProbe {
                                 self.phase = cont_phase;
                                 continue;
                             }
-                            if let Some(next_phase) = self.prepare_wave_prereqs(pending_wave)? {
-                                self.phase = next_phase;
-                                continue;
-                            }
+                            self.phase = self.prepare_wave_prereqs(pending_wave)?;
                         }
                         Poll::Ready(Err(e)) => return Err(e),
                         Poll::Pending => {
@@ -539,9 +561,7 @@ impl RandomProbe {
                                     self.files[file_idx].chunks[chunk_idx]
                                         .cached_col_bounds
                                         .insert(col_id, vec![(None, None); nzones]);
-                                    self.phase = self
-                                        .prepare_wave_prereqs(pending_wave)?
-                                        .unwrap_or(RandomProbePhase::Idle);
+                                    self.phase = self.prepare_wave_prereqs(pending_wave)?;
                                     continue;
                                 };
                                 let mask = ZoneSelection::all(nzones);
@@ -571,10 +591,7 @@ impl RandomProbe {
                                 .cached_col_bounds
                                 .insert(col_id, pairs);
 
-                            if let Some(next_phase) = self.prepare_wave_prereqs(pending_wave)? {
-                                self.phase = next_phase;
-                                continue;
-                            }
+                            self.phase = self.prepare_wave_prereqs(pending_wave)?;
                         }
                         Poll::Ready(Err(e)) => return Err(e),
                         Poll::Pending => {
@@ -670,62 +687,43 @@ impl RandomProbe {
         })
     }
 
-    pub(super) fn start_row_id_wave(
+    fn start_row_id_wave(
         &mut self,
-        wave: RandomProbeWave,
+        wave_len: usize,
+        requests: &[ChunkRequest],
     ) -> VortexResult<RandomProbePhase> {
-        let RandomProbeWave::RowIds(addrs) = wave else {
-            vortex_bail!("expected RandomProbeWave::RowIds");
-        };
-        let wave_len = addrs.len();
-
-        let mut grouped: Vec<(usize, usize, u64, u32)> = Vec::with_capacity(wave_len);
-        for (req_i, &addr) in addrs.iter().enumerate() {
-            if let Some((fi, ci, local_row)) = self.resolve_row_address(addr) {
-                grouped.push((fi, ci, local_row, u32::try_from(req_i).unwrap_or(u32::MAX)));
-            }
-        }
-        grouped.sort_unstable_by_key(|&(fi, ci, r, req_i)| (fi, ci, r, req_i));
-
-        let mut tasks: Vec<MatchedKeyChunk> = Vec::new();
-
-        let mut idx = 0;
-        while idx < grouped.len() {
-            let (fi, ci, _, _) = grouped[idx];
-            let mut end = idx + 1;
-            while end < grouped.len() && grouped[end].0 == fi && grouped[end].1 == ci {
-                end += 1;
-            }
-            let slice = &grouped[idx..end];
-            let mut unique_rows = Vec::with_capacity(slice.len());
-            let mut mappings = Vec::with_capacity(slice.len());
-            for &(_, _, local_r, req_i) in slice {
-                if unique_rows.last().copied() != Some(local_r) {
-                    unique_rows.push(local_r);
+        let mut tasks = Vec::new();
+        for group in requests.chunk_by(ChunkRequest::same_chunk) {
+            let fi = group[0].file_idx;
+            let ci = group[0].chunk_idx;
+            let deleted = &self.files[fi].chunks[ci].resolved_deleted;
+            let mut unique_rows = Vec::with_capacity(group.len());
+            let mut mappings = Vec::with_capacity(group.len());
+            for request in group {
+                let row = request.local_row;
+                if deleted.as_ref().is_some_and(|rows| rows.contains(row)) {
+                    continue;
                 }
-                mappings.push((local_r, req_i));
+                if unique_rows.last().copied() != Some(row) {
+                    unique_rows.push(row);
+                }
+                mappings.push((row, request.request_idx));
             }
-            let row_set = RowSet::from_sorted_unique_indices(unique_rows);
+            if mappings.is_empty() {
+                continue;
+            }
             self.stats.zones_touched += 1;
             tasks.push(MatchedKeyChunk {
                 file_idx: fi,
                 chunk_idx: ci,
-                unique_local_rows: row_set,
+                unique_local_rows: RowSet::from_sorted_unique_indices(unique_rows),
                 req_mappings: mappings,
             });
-            idx = end;
         }
-
         self.payload(wave_len, tasks, ReadBuffers::empty())
     }
 
-    pub(super) fn start_key_wave(
-        &mut self,
-        wave: RandomProbeWave,
-    ) -> VortexResult<RandomProbePhase> {
-        let RandomProbeWave::Keys(keys) = wave else {
-            vortex_bail!("expected RandomProbeWave::Keys");
-        };
+    fn start_key_wave(&mut self, keys: &[CompositeKey]) -> VortexResult<RandomProbePhase> {
         let wave_len = keys.len();
         let Some(ks) = self.key_schema.clone() else {
             vortex_bail!("missing KeySchema");
@@ -747,7 +745,7 @@ impl RandomProbe {
                 }
 
                 let (cands, cand_rows, pruned_z, touched_z) =
-                    prune_chunk_zones_for_keys(chunk, chunk_rows, &ks.key_cols, &keys);
+                    prune_chunk_zones_for_keys(chunk, chunk_rows, &ks.key_cols, keys);
                 self.stats.zones_pruned += pruned_z;
                 self.stats.zones_touched += touched_z;
 

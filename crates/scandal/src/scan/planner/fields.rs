@@ -149,7 +149,10 @@ impl FieldDemand {
         plan: &Arc<Plan>,
         live_rows: u64,
     ) -> VortexResult<Option<(Arc<Plan>, DType)>> {
-        if !program.conjuncts.is_empty() || live_rows == 0 || live_rows != plan.row_count() {
+        if !program.conjuncts.is_empty()
+            || live_rows == 0
+            || live_rows != plan.estimated_physical_rows()
+        {
             return Ok(None);
         }
         let Emit::GroupBy { keys, aggs } = program.emit() else {
@@ -187,7 +190,7 @@ impl FieldDemand {
             return Ok(None);
         };
         if codes.dtype().is_nullable()
-            || values.row_count() == 0
+            || values.estimated_physical_rows() == 0
             || plan_contains_list_or_lazy(values)
         {
             return Ok(None);

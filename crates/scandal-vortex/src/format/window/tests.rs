@@ -53,7 +53,7 @@ fn sparse_window_aggregates_keep_physical_ordinals_across_interleaved_requests()
     let window = VortexWindowZoneStats {
         projected: Default::default(),
         bounds: ZoneBounds::Fixed {
-            zone_len: 2,
+            rows_per_zone: 2,
             row_count: 2 * ZONES as u64,
         },
         zone_offset: 1,

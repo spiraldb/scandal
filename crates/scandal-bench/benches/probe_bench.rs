@@ -1038,7 +1038,7 @@ fn partition_sorted_plan_and_keys<'a>(
     let Plan::RowSequence(RowSequence::Stored(children)) = plan.as_ref() else {
         return vec![(Arc::clone(plan), spans.to_vec(), keys)];
     };
-    let Some(ends) = children.ends() else {
+    let Some(ends) = children.physical_row_ends() else {
         return vec![(Arc::clone(plan), spans.to_vec(), keys)];
     };
     let w = num_shards.max(1).min(children.len());

@@ -53,7 +53,9 @@ impl ReadyCompute {
             operation,
         } = match self.task {
             ComputeTask::Morsel(work) => *work,
-            ComputeTask::AggregatePartial(work) => return work.execute(self.row_start, exec_ctx),
+            ComputeTask::AggregatePartial(work) => {
+                return work.execute(self.delivery_row_start, exec_ctx);
+            }
         };
 
         let file_permit = execution
@@ -94,13 +96,13 @@ impl ReadyCompute {
                         .is_some_and(|b| b.value() != Some(true))
                     {
                         snapshot.record_conjunct_ewma(c_idx, 100, 0);
-                        let row_range = execution.morsel.delivery_row_range();
+                        let delivery_row_range = execution.morsel.delivery_row_range();
                         drop(buffers);
                         drop(execution);
                         return Ok(ComputeOutput {
                             file_permit,
                             outcome: Box::new(ComputeOutcome::Pruned {
-                                row_range,
+                                delivery_row_range,
                                 kv_empty_filter: None,
                                 result_cache: None,
                             }),
@@ -185,23 +187,23 @@ impl ReadyCompute {
                             kv_filter_bitmap,
                         }
                     } else {
-                        let row_range = execution.morsel.delivery_row_range();
+                        let delivery_row_range = execution.morsel.delivery_row_range();
                         let result_cache = execution.pending_result_cache.take();
                         drop(buffers);
                         drop(execution);
                         ComputeOutcome::Pruned {
-                            row_range,
+                            delivery_row_range,
                             kv_empty_filter: kv_store_meta,
                             result_cache,
                         }
                     }
                 } else {
-                    let row_range = execution.morsel.delivery_row_range();
+                    let delivery_row_range = execution.morsel.delivery_row_range();
                     let result_cache = execution.pending_result_cache.take();
                     drop(buffers);
                     drop(execution);
                     ComputeOutcome::Pruned {
-                        row_range,
+                        delivery_row_range,
                         kv_empty_filter: kv_store_meta,
                         result_cache,
                     }
@@ -351,14 +353,14 @@ impl ReadyCompute {
                                 });
                             }
                         }
-                        let row_range = execution.morsel.delivery_row_range();
+                        let delivery_row_range = execution.morsel.delivery_row_range();
                         let result_cache = execution.pending_result_cache.take();
                         drop(buffers);
                         drop(execution);
                         return Ok(ComputeOutput {
                             file_permit,
                             outcome: Box::new(ComputeOutcome::Pruned {
-                                row_range,
+                                delivery_row_range,
                                 kv_empty_filter: None,
                                 result_cache,
                             }),
@@ -465,23 +467,23 @@ impl ReadyCompute {
                             kv_filter_bitmap,
                         }
                     } else {
-                        let row_range = execution.morsel.delivery_row_range();
+                        let delivery_row_range = execution.morsel.delivery_row_range();
                         let result_cache = execution.pending_result_cache.take();
                         drop(buffers);
                         drop(execution);
                         ComputeOutcome::Pruned {
-                            row_range,
+                            delivery_row_range,
                             kv_empty_filter: kv_store_meta,
                             result_cache,
                         }
                     }
                 } else {
-                    let row_range = execution.morsel.delivery_row_range();
+                    let delivery_row_range = execution.morsel.delivery_row_range();
                     let result_cache = execution.pending_result_cache.take();
                     drop(buffers);
                     drop(execution);
                     ComputeOutcome::Pruned {
-                        row_range,
+                        delivery_row_range,
                         kv_empty_filter: kv_store_meta,
                         result_cache,
                     }
@@ -568,7 +570,7 @@ impl ReadyCompute {
                     }
                 } else {
                     ComputeOutcome::Pruned {
-                        row_range: execution.morsel.delivery_row_range(),
+                        delivery_row_range: execution.morsel.delivery_row_range(),
                         kv_empty_filter: None,
                         result_cache: execution.pending_result_cache.take(),
                     }
@@ -622,26 +624,26 @@ impl ReadyCompute {
                     .into_array();
                     DecodedOutput::Project(st)
                 };
-                let row_range = execution.morsel.delivery_row_range();
+                let delivery_row_range = execution.morsel.delivery_row_range();
                 let result_cache = execution.pending_result_cache.take();
                 drop(buffers);
                 drop(execution);
                 ComputeOutcome::Decoded {
-                    row_range,
+                    delivery_row_range,
                     output: decoded,
                     result_cache,
                 }
             }
             MorselOperation::Decode => {
                 let decoded = decode_morsel(&mut execution, &snapshot, &buffers, exec_ctx)?;
-                let row_range = execution.morsel.delivery_row_range();
+                let delivery_row_range = execution.morsel.delivery_row_range();
                 let result_cache = execution.pending_result_cache.take();
                 // Drop `buffers` and per-morsel caches immediately so `SegmentBudget` permits return
                 // right when CPU decode completes!
                 drop(buffers);
                 drop(execution);
                 ComputeOutcome::Decoded {
-                    row_range,
+                    delivery_row_range,
                     output: decoded,
                     result_cache,
                 }
@@ -659,12 +661,12 @@ impl ReadyCompute {
                     exec_ctx,
                 )?;
                 if offsets_plan.raw_elem_rows.is_empty() && !offsets_plan.has_any_synth_null {
-                    let row_range = execution.morsel.delivery_row_range();
+                    let delivery_row_range = execution.morsel.delivery_row_range();
                     let result_cache = execution.pending_result_cache.take();
                     drop(buffers);
                     drop(execution);
                     ComputeOutcome::Decoded {
-                        row_range,
+                        delivery_row_range,
                         output: DecodedOutput::Empty,
                         result_cache,
                     }
@@ -743,12 +745,12 @@ impl ReadyCompute {
                     }
                 } else {
                     let output = DecodedOutput::Empty;
-                    let row_range = execution.morsel.delivery_row_range();
+                    let delivery_row_range = execution.morsel.delivery_row_range();
                     let result_cache = execution.pending_result_cache.take();
                     drop(buffers);
                     drop(execution);
                     ComputeOutcome::Decoded {
-                        row_range,
+                        delivery_row_range,
                         output,
                         result_cache,
                     }
@@ -818,12 +820,12 @@ impl ReadyCompute {
                     }
                 } else {
                     let output = decoded.map_or(DecodedOutput::Empty, DecodedOutput::Project);
-                    let row_range = execution.morsel.delivery_row_range();
+                    let delivery_row_range = execution.morsel.delivery_row_range();
                     let result_cache = execution.pending_result_cache.take();
                     drop(buffers);
                     drop(execution);
                     ComputeOutcome::Decoded {
-                        row_range,
+                        delivery_row_range,
                         output,
                         result_cache,
                     }
@@ -861,7 +863,7 @@ fn execute_single_filter_step(
     let conjunct = &program.conjuncts[c_idx];
 
     if use_full_span {
-        let morsel_rows = execution.morsel.plan.row_count();
+        let morsel_rows = execution.morsel.plan.estimated_physical_rows();
         let morsel_len = usize::try_from(morsel_rows).unwrap_or(0);
         let full_rows = RowSet::from_range(0..morsel_rows);
         let mut eval_cols: Vec<(FieldId, ArrayRef)> = Vec::with_capacity(filter_fields.len());
@@ -1247,7 +1249,7 @@ fn run_sync_filter_loop(
         return Ok(true);
     }
     let decode_cols = &FieldDemand::payload(program, &execution.morsel);
-    let morsel_rows = plan_arc.row_count();
+    let morsel_rows = plan_arc.estimated_physical_rows();
 
     while *cur_step + 1 < order.len() {
         let next_step = *cur_step + 1;
@@ -1534,10 +1536,10 @@ fn try_chain_morsel_decode(
     }
     execution.morsel.live_rows = active_rows.clone();
     let decoded = decode_morsel(execution, snapshot, buffers, exec_ctx)?;
-    let row_range = execution.morsel.delivery_row_range();
+    let delivery_row_range = execution.morsel.delivery_row_range();
     let result_cache = execution.pending_result_cache.take();
     Ok(Some(ComputeOutcome::Decoded {
-        row_range,
+        delivery_row_range,
         output: decoded,
         result_cache,
     }))

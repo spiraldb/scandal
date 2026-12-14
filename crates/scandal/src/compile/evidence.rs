@@ -631,7 +631,7 @@ impl EvidenceEvaluator {
         let nzones = bounds.len();
         PrimitiveArray::from_iter((0..nzones).map(|z| {
             bounds
-                .range(z)
+                .zone_row_range(z)
                 .map_or(0_u64, |r| r.end.saturating_sub(r.start))
         }))
         .into_array()

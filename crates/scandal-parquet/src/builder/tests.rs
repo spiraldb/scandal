@@ -88,17 +88,17 @@ fn sparse_groups_keep_file_deletes_across_page_windows() -> VortexResult<()> {
     let Plan::RowSequence(RowSequence::OnDemand(groups)) = planned.plan.as_ref() else {
         vortex_bail!("expected lazy row groups after footer pruning");
     };
-    assert_eq!(groups.region_count(), 2);
+    assert_eq!(groups.partition_count(), 2);
     assert_eq!(
         groups
-            .positions()
+            .row_index()
             .ok_or_else(|| vortex_err!("expected exact physical positions"))?
             .child_row_range(0),
         0..512
     );
     assert_eq!(
         groups
-            .positions()
+            .row_index()
             .ok_or_else(|| vortex_err!("expected exact physical positions"))?
             .child_row_range(1),
         512..1024
@@ -143,7 +143,7 @@ fn sparse_groups_keep_file_deletes_across_page_windows() -> VortexResult<()> {
     let Plan::Selected { data, restriction } = group.as_ref() else {
         vortex_bail!("expected page candidates")
     };
-    assert_eq!(group.row_count(), 512);
+    assert_eq!(group.estimated_physical_rows(), 512);
     assert_eq!(
         restriction,
         &scandal::RowRestriction::Include(RowSet::from_range(256..512))

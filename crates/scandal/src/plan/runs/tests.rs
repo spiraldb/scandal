@@ -9,7 +9,9 @@ use vortex_mask::Mask;
 
 use crate::format::LayoutDemand;
 use crate::io::IoRequest;
-use crate::plan::{EvalCx, LeafNode, PartitionIndex, PartitionSource, Plan, ReadBuffers, RowSet};
+use crate::plan::{
+    EvalCx, LeafNode, PartitionRowIndex, PartitionSource, Plan, ReadBuffers, RowSet,
+};
 use crate::plan::{RowDomain, RowSequence, SeekGranularity};
 use crate::scan::PartitionRun;
 use crate::split::{ExpansionDepth, Splitter, SplitterProgress, WindowedPlan};
@@ -20,11 +22,11 @@ struct UnevenSequence {
 }
 
 impl PartitionSource for UnevenSequence {
-    fn region_count(&self) -> usize {
+    fn partition_count(&self) -> usize {
         1_000_000
     }
 
-    fn positions(&self) -> Option<&dyn PartitionIndex> {
+    fn row_index(&self) -> Option<&dyn PartitionRowIndex> {
         Some(self)
     }
 
@@ -37,7 +39,7 @@ impl PartitionSource for UnevenSequence {
     }
 }
 
-impl PartitionIndex for UnevenSequence {
+impl PartitionRowIndex for UnevenSequence {
     fn row_count(&self) -> u64 {
         2_000_000
     }
@@ -60,10 +62,13 @@ fn reverse_lookup_probes_only_requested_ranges() {
         SeekGranularity::Row,
     );
     assert_eq!(source.probes.load(Ordering::Relaxed), 0);
-    assert_eq!(reversed.row_range(0), Some(0..5));
-    assert_eq!(reversed.row_range(1), Some(5..5));
-    assert_eq!(reversed.row_range(2), Some(5..7));
-    assert_eq!(reversed.row_range(999_999), Some(1_999_999..2_000_000));
+    assert_eq!(reversed.delivery_range_hint(0), Some(0..5));
+    assert_eq!(reversed.delivery_range_hint(1), Some(5..5));
+    assert_eq!(reversed.delivery_range_hint(2), Some(5..7));
+    assert_eq!(
+        reversed.delivery_range_hint(999_999),
+        Some(1_999_999..2_000_000)
+    );
     assert_eq!(source.probes.load(Ordering::Relaxed), 4);
     assert_eq!(source.child_index_at_row(999_994), Some(499_997));
     assert!(source.probes.load(Ordering::Relaxed) <= 25);
@@ -109,10 +114,10 @@ impl CountingSequence {
 }
 
 impl PartitionSource for CountingSequence {
-    fn region_count(&self) -> usize {
+    fn partition_count(&self) -> usize {
         self.rows.len()
     }
-    fn positions(&self) -> Option<&dyn PartitionIndex> {
+    fn row_index(&self) -> Option<&dyn PartitionRowIndex> {
         Some(self)
     }
 
@@ -125,7 +130,7 @@ impl PartitionSource for CountingSequence {
     }
 }
 
-impl PartitionIndex for CountingSequence {
+impl PartitionRowIndex for CountingSequence {
     fn row_count(&self) -> u64 {
         self.rows.iter().sum()
     }
@@ -148,7 +153,7 @@ fn assert_partition(runs: &[super::PlanRun], total: u64, parts: usize) {
     let mut next = 0;
     for (plan, range) in runs {
         assert_eq!(range.start, next);
-        assert_eq!(plan.row_count(), rows(range.clone()));
+        assert_eq!(plan.estimated_physical_rows(), rows(range.clone()));
         next = range.end;
     }
     assert_eq!(next, total);
@@ -187,14 +192,17 @@ fn sequence_slices_without_materializing_children() {
             panic!("a sequence splits into sequences");
         };
         let mut next = 0;
-        for idx in 0..slice.region_count() {
-            let child = slice.positions().unwrap().child_row_range(idx);
+        for idx in 0..slice.partition_count() {
+            let child = slice.row_index().unwrap().child_row_range(idx);
             assert_eq!(child.start, next);
             let original =
                 seq.child_row_range(seq.child_index_at_row(range.start + child.start).unwrap());
             assert_eq!(rows(child.clone()), rows(original));
             assert_eq!(
-                slice.materialize(idx, None).unwrap().row_count(),
+                slice
+                    .materialize(idx, None)
+                    .unwrap()
+                    .estimated_physical_rows(),
                 rows(child.clone())
             );
             next = child.end;
@@ -219,11 +227,11 @@ fn weights_spread_costly_children_across_runs() {
 struct BrokenSequence;
 
 impl PartitionSource for BrokenSequence {
-    fn region_count(&self) -> usize {
+    fn partition_count(&self) -> usize {
         2
     }
 
-    fn positions(&self) -> Option<&dyn PartitionIndex> {
+    fn row_index(&self) -> Option<&dyn PartitionRowIndex> {
         Some(self)
     }
 
@@ -239,7 +247,7 @@ impl PartitionSource for BrokenSequence {
     }
 }
 
-impl PartitionIndex for BrokenSequence {
+impl PartitionRowIndex for BrokenSequence {
     fn row_count(&self) -> u64 {
         10
     }
@@ -267,8 +275,8 @@ fn sequence_errors_survive_splitting_and_windowing() -> VortexResult<()> {
     let Plan::RowSequence(RowSequence::OnDemand(seq)) = window.as_ref() else {
         vortex_bail!("expected a sequence window");
     };
-    assert_eq!(seq.materialize(0, None)?.row_count(), 3);
-    assert_eq!(seq.positions().unwrap().child_row_range(1), 3..6);
+    assert_eq!(seq.materialize(0, None)?.estimated_physical_rows(), 3);
+    assert_eq!(seq.row_index().unwrap().child_row_range(1), 3..6);
     assert!(
         matches!(seq.materialize(1, None), Err(error) if error.to_string().contains("failed second child"))
     );
@@ -322,8 +330,8 @@ fn every_selection_encoding_preserves_ragged_partition_coordinates() -> VortexRe
                 let mut actual = Vec::new();
                 for part in seq.selected(rows) {
                     let part = part?;
-                    for local in part.rows.to_runs_vec().into_iter().flatten() {
-                        actual.push((part.index, part.span.rows(), local));
+                    for local in part.local_rows.to_runs_vec().into_iter().flatten() {
+                        actual.push((part.index, part.parent_row_span.parent_row_range(), local));
                     }
                 }
                 assert_eq!(actual, expected, "selection {rows:?}");
@@ -352,10 +360,10 @@ fn sparse_partitions_seek_across_empty_gaps_without_building_children() -> Vorte
 struct BadBoundary(u64);
 
 impl PartitionSource for BadBoundary {
-    fn region_count(&self) -> usize {
+    fn partition_count(&self) -> usize {
         2
     }
-    fn positions(&self) -> Option<&dyn PartitionIndex> {
+    fn row_index(&self) -> Option<&dyn PartitionRowIndex> {
         Some(self)
     }
 
@@ -369,7 +377,7 @@ impl PartitionSource for BadBoundary {
     }
 }
 
-impl PartitionIndex for BadBoundary {
+impl PartitionRowIndex for BadBoundary {
     fn row_count(&self) -> u64 {
         5
     }
@@ -395,7 +403,7 @@ fn gaps_and_overlaps_fail_even_when_the_child_is_pruned() {
 struct Unindexed;
 
 impl PartitionSource for Unindexed {
-    fn region_count(&self) -> usize {
+    fn partition_count(&self) -> usize {
         2
     }
 

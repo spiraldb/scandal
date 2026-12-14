@@ -156,7 +156,7 @@ mod tests {
         assert_eq!(
             zs.zone_bounds(),
             ZoneBounds::Fixed {
-                zone_len: 10_000,
+                rows_per_zone: 10_000,
                 row_count: 20_000
             }
         );

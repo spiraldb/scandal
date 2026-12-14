@@ -29,13 +29,13 @@ impl Plan {
     }
 
     /// Resolve trust in the full domain, including concatenation boundaries.
-    /// Use [`Self::row_count`] alone for costing to avoid visiting children.
+    /// Use [`Self::estimated_physical_rows`] alone for costing to avoid visiting children.
     #[must_use]
     pub fn row_domain(&self) -> RowDomain {
-        if self.has_exact_row_count() {
-            RowDomain::Exact(self.row_count())
+        if self.has_exact_physical_rows() {
+            RowDomain::Exact(self.estimated_physical_rows())
         } else {
-            RowDomain::Estimated(self.row_count())
+            RowDomain::Estimated(self.estimated_physical_rows())
         }
     }
 }
@@ -43,7 +43,7 @@ impl Plan {
 impl RowDomain {
     /// Count suitable for cost estimates only.
     #[must_use]
-    pub const fn estimate(self) -> u64 {
+    pub const fn estimated_rows(self) -> u64 {
         match self {
             Self::Exact(rows) | Self::Estimated(rows) => rows,
         }
@@ -51,7 +51,7 @@ impl RowDomain {
 
     /// Count suitable for positional operations.
     #[must_use]
-    pub const fn exact_count(self) -> Option<u64> {
+    pub const fn exact_rows(self) -> Option<u64> {
         match self {
             Self::Exact(rows) => Some(rows),
             Self::Estimated(_) => None,
@@ -60,8 +60,8 @@ impl RowDomain {
 
     /// The whole layout in its own coordinates, once known.
     #[must_use]
-    pub fn span(self) -> Option<RowSpan> {
-        self.exact_count().map(|rows| RowSpan::new(0..rows))
+    pub fn exact_row_span(self) -> Option<RowSpan> {
+        self.exact_rows().map(|rows| RowSpan::new(0..rows))
     }
 }
 
@@ -85,7 +85,7 @@ impl RowSpan {
 
     /// Physical positions in the parent.
     #[must_use]
-    pub const fn rows(self) -> Range<u64> {
+    pub const fn parent_row_range(self) -> Range<u64> {
         self.start..self.end
     }
 
@@ -131,7 +131,8 @@ impl RowSpan {
         {
             return rows.shifted_back(self.start);
         }
-        rows.intersect_range(self.rows()).shifted_back(self.start)
+        rows.intersect_range(self.parent_row_range())
+            .shifted_back(self.start)
     }
 
     /// Lift selected child ordinals into their parent, dropping out-of-range rows.
@@ -180,20 +181,25 @@ mod tests {
                     let window = start..end;
                     let child = RowSpan::new(parent.to_parent(window.clone()));
                     let expected: Vec<_> = parent
-                        .rows()
+                        .parent_row_range()
                         .filter(|row| window.contains(&(row - base)))
                         .collect();
-                    assert_eq!(child.rows().collect::<Vec<_>>(), expected);
-                    assert_eq!(parent.to_local(child.rows()), window);
+                    assert_eq!(child.parent_row_range().collect::<Vec<_>>(), expected);
+                    assert_eq!(parent.to_local(child.parent_row_range()), window);
                     let reversed = RowSpan::new(window).reversed(8);
-                    let reflected: Vec<_> = reversed.rows().map(|i| base + (7 - i)).collect();
+                    let reflected: Vec<_> = reversed
+                        .parent_row_range()
+                        .map(|i| base + (7 - i))
+                        .collect();
                     assert_eq!(
                         reflected,
                         expected.iter().rev().copied().collect::<Vec<_>>()
                     );
                     for bits in 0..256_u64 {
                         let selected = |row: &u64| bits & (1 << (*row - base)) != 0;
-                        let mask = RowSet::from_indices(parent.rows().filter(selected).collect());
+                        let mask = RowSet::from_indices(
+                            parent.parent_row_range().filter(selected).collect(),
+                        );
                         let local = child.local_selection(&mask);
                         let lifted = child.parent_selection(&local);
                         let oracle: Vec<_> = expected.iter().copied().filter(selected).collect();

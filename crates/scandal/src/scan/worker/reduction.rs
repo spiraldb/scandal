@@ -13,7 +13,7 @@ impl ScanWorker {
     ) -> VortexResult<bool> {
         let zones = scope.zones.as_ref();
         let bounds = zones.map(|(_, bounds)| bounds);
-        let total_rows = subtree.plan.row_count();
+        let total_rows = subtree.plan.estimated_physical_rows();
         if let Some(progress) = progress
             && (self.planner.request.program().is_reduction() || !progress.unchanged())
         {
@@ -27,9 +27,12 @@ impl ScanWorker {
             let decision = progress.finish(bounds, rows, &mut subtree.satisfaction_by_slot);
             self.record_evidence(&decision, self.planner.request.program().is_aggregate());
             if decision.candidate_rows.is_empty() {
-                self.registration
-                    .output
-                    .mark_pruned(subtree.subtree_context.row_placement.delivery());
+                self.registration.output.mark_pruned(
+                    subtree
+                        .subtree_context
+                        .row_placement
+                        .require_delivery_row_range()?,
+                );
                 return Ok(false);
             }
             // Earlier morsels may still have reads pending. A selected
@@ -39,9 +42,12 @@ impl ScanWorker {
                     self.fold_region(subtree, evidence.as_ref(), bounds, &decision)?
             {
                 if reduction.residual.is_empty() {
-                    let range = subtree.subtree_context.row_placement.delivery();
+                    let range = subtree
+                        .subtree_context
+                        .row_placement
+                        .require_delivery_row_range()?;
                     if let Some(batch) = reduction.batch {
-                        self.stage_folded_batch(range, batch)?;
+                        self.stage_folded_batch(Some(range), batch)?;
                     } else {
                         self.registration.output.mark_pruned(range);
                     }
@@ -64,7 +70,11 @@ impl ScanWorker {
             subtree.subtree_context.zone_rechecks.push(ZoneRecheck::new(
                 evidence.clone(),
                 bounds.clone(),
-                subtree.subtree_context.row_placement.physical().start,
+                subtree
+                    .subtree_context
+                    .row_placement
+                    .require_physical_row_range()?
+                    .start,
                 gens.clone(),
             ));
         }

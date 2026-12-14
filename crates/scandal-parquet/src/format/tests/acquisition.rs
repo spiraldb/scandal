@@ -307,7 +307,7 @@ fn trial(bytes: &Bytes, policy: EvidencePolicy, count: bool) -> VortexResult<()>
     let (plan, gets, _) = run_sans_io(&scheduler, bytes, file.plan_file(&request, &mut io))?;
     assert_eq!(gets, 0, "planning must leave both index tiers cold");
     assert_eq!(scheduler.admission().queued_reads, 0, "plan queued a read");
-    assert_eq!(plan.plan.row_count(), 128);
+    assert_eq!(plan.plan.estimated_physical_rows(), 128);
     let scan = Scan::builder_with_scheduler(
         plan.plan,
         base_request,

@@ -155,7 +155,7 @@ pub(super) struct MorselTask {
 /// Unissued work can be queued, revalidated, handed off or stolen.
 pub(crate) struct ReadyCompute {
     unlocks_io: bool,
-    row_start: u64,
+    delivery_row_start: u64,
     pub(super) task: ComputeTask,
 }
 
@@ -163,7 +163,7 @@ impl fmt::Debug for ReadyCompute {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ReadyCompute")
             .field("unlocks_io", &self.unlocks_io)
-            .field("row_start", &self.row_start)
+            .field("delivery_row_start", &self.delivery_row_start)
             .finish_non_exhaustive()
     }
 }
@@ -176,7 +176,7 @@ impl ReadyCompute {
         buffers: ReadBuffers,
         operation: MorselOperation,
     ) -> Self {
-        let row_start = execution.morsel.delivery_row_range().start;
+        let delivery_row_start = execution.morsel.delivery_row_range().start;
         Self {
             unlocks_io: !matches!(
                 operation,
@@ -184,7 +184,7 @@ impl ReadyCompute {
                     | MorselOperation::DecodeDistinctDictValues { .. }
                     | MorselOperation::UnnestDecode { .. }
             ),
-            row_start,
+            delivery_row_start,
             task: ComputeTask::Morsel(Box::new(MorselTask {
                 snapshot,
                 execution,
@@ -205,8 +205,8 @@ impl ReadyCompute {
     /// Logical starting row of the underlying morsel (used for Pioneer / FIFO prioritization).
     #[inline]
     #[must_use]
-    pub const fn row_start(&self) -> u64 {
-        self.row_start
+    pub const fn delivery_row_start(&self) -> u64 {
+        self.delivery_row_start
     }
 }
 
@@ -251,7 +251,7 @@ impl ComputeSnapshot {
     pub(crate) fn row_idx_base(&self, morsel: &Morsel) -> u64 {
         self.bindings
             .row_idx_offset
-            .saturating_add(morsel.subtree_context.row_placement.physical().start)
+            .saturating_add(morsel.physical_row_range().start)
     }
 
     #[inline]
@@ -381,7 +381,7 @@ pub(crate) enum ComputeOutcome {
         next: Option<(ReadyCompute, usize)>,
     },
     Pruned {
-        row_range: Range<u64>,
+        delivery_row_range: Range<u64>,
         kv_empty_filter: Option<PendingResultCacheMeta>,
         result_cache: Option<PendingResultCacheMeta>,
     },
@@ -443,7 +443,7 @@ pub(crate) enum ComputeOutcome {
         output: Option<ArrayRef>,
     },
     Decoded {
-        row_range: Range<u64>,
+        delivery_row_range: Range<u64>,
         output: DecodedOutput,
         result_cache: Option<PendingResultCacheMeta>,
     },

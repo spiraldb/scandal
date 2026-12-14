@@ -260,11 +260,17 @@ struct ElementZones {
 
 impl ElementZones {
     fn new(data: &Plan, enclosing: Option<u64>, bounds: ZoneBounds, rows: &RowSet) -> Option<Self> {
-        if !bounds.covers_plan(data) || enclosing.is_some_and(|n| n != data.row_count()) {
+        if !bounds.covers_plan(data)
+            || enclosing.is_some_and(|n| n != data.estimated_physical_rows())
+        {
             return None;
         }
         let live = (0..bounds.len())
-            .map(|z| bounds.range(z).is_some_and(|r| rows.overlaps_range(r)))
+            .map(|z| {
+                bounds
+                    .zone_row_range(z)
+                    .is_some_and(|r| rows.overlaps_range(r))
+            })
             .collect();
         Some(Self {
             bounds,
@@ -294,7 +300,7 @@ impl ElementZones {
             .into_iter()
             .enumerate()
             .filter(|(_, live)| *live)
-            .filter_map(|(z, _)| self.bounds.range(z));
+            .filter_map(|(z, _)| self.bounds.zone_row_range(z));
         (rows.intersect(&RowSet::from_ranges(surviving)), self.pruned)
     }
 }
@@ -376,7 +382,7 @@ pub(crate) fn prune_elem_zones<'a>(
                     {
                         let Some(mut zones) = ElementZones::new(
                             data,
-                            Some(elem_plan.row_count()),
+                            Some(elem_plan.estimated_physical_rows()),
                             evidence.zone_bounds(),
                             &cur_rows,
                         ) else {
@@ -411,12 +417,13 @@ pub(crate) fn prune_elem_zones<'a>(
                         continue;
                     }
                     let (rows, pruned) =
-                        prune_elem_zones(&child, part.rows, elem_conjuncts, io, exec_ctx).await?;
+                        prune_elem_zones(&child, part.local_rows, elem_conjuncts, io, exec_ctx)
+                            .await?;
                     total_pruned += pruned;
                     survivors.extend(
                         rows.to_runs_vec()
                             .into_iter()
-                            .map(|range| part.span.to_parent(range)),
+                            .map(|range| part.parent_row_span.to_parent(range)),
                     );
                 }
                 Ok((RowSet::from_ranges(survivors), total_pruned))

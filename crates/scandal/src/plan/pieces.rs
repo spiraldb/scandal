@@ -47,7 +47,7 @@ impl Plan {
         let mut row = first_row;
         for child in children {
             child.visit_pieces(row, visit)?;
-            row += child.row_count();
+            row += child.estimated_physical_rows();
         }
         Ok(())
     }
@@ -63,7 +63,7 @@ impl Plan {
         let mut mapped = Vec::with_capacity(children.len());
         for child in children {
             mapped.push(child.map_pieces_from(row, map)?);
-            row += child.row_count();
+            row += child.estimated_physical_rows();
         }
         let dtype = match (children.first(), mapped.first()) {
             (Some(before), Some(after)) if before.dtype() != after.dtype() => after.dtype().clone(),
@@ -108,7 +108,7 @@ mod tests {
     fn pieces_flatten_nested_concatenations_at_their_rows() -> Result<(), Infallible> {
         let mut seen = Vec::new();
         nested().for_each_piece(|piece, first_row| {
-            seen.push((first_row, piece.row_count()));
+            seen.push((first_row, piece.estimated_physical_rows()));
             Ok::<_, Infallible>(())
         })?;
         assert_eq!(seen, [(0, 3), (3, 2), (5, 0), (5, 4)]);
@@ -124,19 +124,19 @@ mod tests {
         let mapped = nested().map_pieces(|piece, first_row| {
             given.push(first_row);
             Ok::<_, Infallible>(
-                ConstantLeaf::new(Scalar::from(0_u8), piece.row_count()).into_plan(),
+                ConstantLeaf::new(Scalar::from(0_u8), piece.estimated_physical_rows()).into_plan(),
             )
         })?;
         assert_eq!(given, [0, 3, 5, 5]);
 
         let mut seen = Vec::new();
         mapped.for_each_piece(|piece, first_row| {
-            seen.push((first_row, piece.row_count()));
+            seen.push((first_row, piece.estimated_physical_rows()));
             Ok::<_, Infallible>(())
         })?;
         assert_eq!(seen, [(0, 3), (3, 2), (5, 0), (5, 4)]);
         assert_eq!(
-            (mapped.row_count(), mapped.dtype()),
+            (mapped.estimated_physical_rows(), mapped.dtype()),
             (9, &DType::Primitive(PType::U8, Nullability::NonNullable))
         );
         Ok(())

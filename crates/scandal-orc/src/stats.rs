@@ -88,7 +88,7 @@ impl OrcRowIndexZoneSource {
 impl ZoneSource for OrcRowIndexZoneSource {
     fn zone_bounds(&self) -> ZoneBounds {
         ZoneBounds::Fixed {
-            zone_len: self.stride,
+            rows_per_zone: self.stride,
             row_count: self.row_count,
         }
     }
@@ -129,7 +129,9 @@ impl ZoneSource for OrcRowIndexZoneSource {
         }
         let mut out = Vec::with_capacity(live_zones.selected_count());
         for z in live_zones.ordinals() {
-            let z_rows = bounds.range(z).map_or(0, |r| r.end.saturating_sub(r.start));
+            let z_rows = bounds
+                .zone_row_range(z)
+                .map_or(0, |r| r.end.saturating_sub(r.start));
             out.push(req.try_satisfy_from_zone_stats(self.zone_stats.get(z), z_rows, None));
         }
         Box::pin(async move { Ok(out) })

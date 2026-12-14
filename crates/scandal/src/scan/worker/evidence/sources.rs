@@ -20,7 +20,7 @@ impl Sources {
         };
         while let Plan::Zoned { data, zones } = child.as_ref() {
             child = data;
-            if !data.has_exact_row_count() {
+            if !data.has_exact_physical_rows() {
                 continue;
             }
             let bounds = zones.zone_bounds();

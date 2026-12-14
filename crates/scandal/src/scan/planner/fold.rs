@@ -95,7 +95,7 @@ impl<'a> ZoneFold<'a> {
         }
         let mut removed: Vec<Range<u64>> = Vec::new();
         for (z, &done) in self.eligible.ordinals().zip(folded) {
-            if done && let Some(zone) = self.bounds.range(z) {
+            if done && let Some(zone) = self.bounds.zone_row_range(z) {
                 if let Some(prev) = removed.last_mut()
                     && prev.end == zone.start
                 {
@@ -127,7 +127,7 @@ impl<'a> ZoneFold<'a> {
         self.eligible
             .ordinals()
             .map(|z| {
-                let span = self.bounds.range(z)?;
+                let span = self.bounds.zone_row_range(z)?;
                 request.try_satisfy_from_zone_stats(None, span.end - span.start, None)
             })
             .collect()

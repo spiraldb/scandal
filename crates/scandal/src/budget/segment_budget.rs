@@ -39,25 +39,25 @@ pub trait HostMemoryAccountant: fmt::Debug + Send + Sync + 'static {
     fn shrink(&self, bytes: usize);
 }
 
-/// Deterministic Global Pioneer rank `(row_start, depth)` (`DESIGN.md` §4.2, `R3`, `S0`).
+/// Deterministic Global Pioneer rank `(delivery_row_start, depth)` (`DESIGN.md` §4.2, `R3`, `S0`).
 ///
-/// Orders active workers lexicographically by `(row_start ASC, depth DESC)` so the worker holding
-/// the lowest logical `row_start` — and deepest nested step (e.g., `NeedElements` at `depth=1`
+/// Orders active workers lexicographically by `(delivery_row_start ASC, depth DESC)` so the worker holding
+/// the lowest logical `delivery_row_start` — and deepest nested step (e.g., `NeedElements` at `depth=1`
 /// ahead of `NeedOffsets` at `depth=0` for the same parent range) — is uniquely elected the
 /// Global Pioneer and guaranteed forward progress without deadlock even on tiny budgets (`2 MiB`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct PioneerKey {
-    pub row_start: u64,
+    pub delivery_row_start: u64,
     pub depth: u16,
     pub worker_id: u32,
 }
 
 impl PioneerKey {
-    /// Constructs a `PioneerKey` for `(row_start, depth, worker_id)`.
+    /// Constructs a `PioneerKey` for `(delivery_row_start, depth, worker_id)`.
     #[must_use]
-    pub const fn new(row_start: u64, depth: u16, worker_id: u32) -> Self {
+    pub const fn new(delivery_row_start: u64, depth: u16, worker_id: u32) -> Self {
         Self {
-            row_start,
+            delivery_row_start,
             depth,
             worker_id,
         }
@@ -65,8 +65,12 @@ impl PioneerKey {
 
     #[inline]
     const fn sort_tuple(self) -> (u64, u16, u32) {
-        // Higher `depth` wins on identical `row_start`, so invert `depth`.
-        (self.row_start, u16::MAX - self.depth, self.worker_id)
+        // Higher `depth` wins on identical `delivery_row_start`, so invert `depth`.
+        (
+            self.delivery_row_start,
+            u16::MAX - self.depth,
+            self.worker_id,
+        )
     }
 }
 
@@ -772,10 +776,10 @@ impl SegmentBudget {
     }
 }
 
-/// RAII registration of an active worker's `(row_start, depth)` rank in [`SegmentBudget`].
+/// RAII registration of an active worker's `(delivery_row_start, depth)` rank in [`SegmentBudget`].
 ///
 /// When the current Global Pioneer finishes or advances its rank, dropping/updating wakes blocked
-/// workers so the next lowest `(row_start, depth)` worker immediately becomes Pioneer (`S0`).
+/// workers so the next lowest `(delivery_row_start, depth)` worker immediately becomes Pioneer (`S0`).
 pub struct PioneerGuard {
     inner: Arc<SegmentBudgetInner>,
     key: PioneerKey,
@@ -797,7 +801,7 @@ impl PioneerGuard {
         self.key
     }
 
-    /// Updates this guard's `(row_start, depth)` (e.g., transitioning `NeedOffsets` `depth=0` ->
+    /// Updates this guard's `(delivery_row_start, depth)` (e.g., transitioning `NeedOffsets` `depth=0` ->
     /// `NeedElements` `depth=1`, or advancing to the next morsel), waking waiters if Pioneer rank shifted.
     pub fn update(&mut self, next_key: PioneerKey) {
         if self.key == next_key {

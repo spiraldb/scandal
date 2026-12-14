@@ -44,7 +44,7 @@ use crate::plan::{
     AggRequest, AggregateFnRef, Chunking, ColMask, CompareOperator, DeleteSource,
     DynamicExpression, DynamicExpressionOptions, DynamicExpressionSource, Emit, EvalCx,
     EvidenceCost, Field, FieldId, FieldMask, FieldMaskOps, FieldPath, FieldTable, IndexEvidence,
-    IoCx, LazyLayout, LazyNode, LeafNode, PartitionIndex, PartitionSource, Plan, ReadBuffers,
+    IoCx, LazyLayout, LazyNode, LeafNode, PartitionRowIndex, PartitionSource, Plan, ReadBuffers,
     RowSet, ScalarFnExprExt, ScalarFnVTable, SecondaryIndex, SeekGranularity, ShareId,
     UnnestNullHandling, UnnestSpec, ZoneBounds, ZoneSelection, ZoneSource, and, cast, col, dynamic,
     eq, get_item, gt, gt_eq, is_null, lit, lt, lt_eq, not_eq, or, pack, root,
@@ -418,11 +418,11 @@ impl LazyNode for EphemeralDictLazyNode {
         LazyLayout::Opaque
     }
 
-    fn has_exact_row_count(&self) -> bool {
+    fn has_exact_physical_rows(&self) -> bool {
         true
     }
 
-    fn row_count(&self) -> u64 {
+    fn estimated_physical_rows(&self) -> u64 {
         2
     }
 
@@ -548,7 +548,7 @@ impl LazyNode for IoBlockingLazy {
         LazyLayout::Opaque
     }
 
-    fn row_count(&self) -> u64 {
+    fn estimated_physical_rows(&self) -> u64 {
         0
     }
 
@@ -1017,7 +1017,7 @@ fn decoupled_poll_overlaps_next_lazy_file_footer_before_current_file_cpu_decode(
             LazyLayout::Opaque
         }
 
-        fn row_count(&self) -> u64 {
+        fn estimated_physical_rows(&self) -> u64 {
             0
         }
 
@@ -2168,7 +2168,7 @@ struct FixedI64ZoneSource {
 impl ZoneSource for FixedI64ZoneSource {
     fn zone_bounds(&self) -> ZoneBounds {
         ZoneBounds::Fixed {
-            zone_len: 4,
+            rows_per_zone: 4,
             row_count: (self.zones.len() as u64) * 4,
         }
     }
@@ -2214,12 +2214,12 @@ impl LazyNode for QueryRecordingLazyFile {
         LazyLayout::Opaque
     }
 
-    fn has_exact_row_count(&self) -> bool {
-        self.inner.has_exact_row_count()
+    fn has_exact_physical_rows(&self) -> bool {
+        self.inner.has_exact_physical_rows()
     }
 
-    fn row_count(&self) -> u64 {
-        self.inner.row_count()
+    fn estimated_physical_rows(&self) -> u64 {
+        self.inner.estimated_physical_rows()
     }
 
     fn dtype(&self) -> &DType {
@@ -2946,7 +2946,7 @@ impl FieldTable for NullableVecFieldTable {
 
 #[derive(Debug)]
 struct FixedElemZoneSource {
-    zone_len: u64,
+    rows_per_zone: u64,
     total_rows: u64,
     col_dtype: DType,
     zones: Vec<Option<ZoneStats>>,
@@ -2955,7 +2955,7 @@ struct FixedElemZoneSource {
 impl ZoneSource for FixedElemZoneSource {
     fn zone_bounds(&self) -> ZoneBounds {
         ZoneBounds::Fixed {
-            zone_len: self.zone_len,
+            rows_per_zone: self.rows_per_zone,
             row_count: self.total_rows,
         }
     }
@@ -2988,7 +2988,9 @@ impl ZoneSource for FixedElemZoneSource {
         let mut out = Vec::with_capacity(live_zones.selected_count());
         for z in live_zones.ordinals() {
             let opt = &self.zones[z];
-            let z_rows = bounds.range(z).map_or(0, |r| r.end.saturating_sub(r.start));
+            let z_rows = bounds
+                .zone_row_range(z)
+                .map_or(0, |r| r.end.saturating_sub(r.start));
             out.push(req.try_satisfy_from_zone_stats(opt.as_ref(), z_rows, Some(&self.col_dtype)));
         }
         ready(Ok(out)).boxed()
@@ -3040,7 +3042,7 @@ fn unnest_plan_list_prunes_element_zones_late_materializes_subfields_and_emits_r
     let (o_custkey, ck_reads, ck_decodes, _) =
         TrackingLeaf::new(PrimitiveArray::from_iter([10_i64, 20, 30, 40]).into_array());
 
-    // 8 elements across 4 zones (`zone_len = 2`), 2 elements per parent order (`[0, 2, 4, 6, 8]`):
+    // 8 elements across 4 zones (`rows_per_zone = 2`), 2 elements per parent order (`[0, 2, 4, 6, 8]`):
     // - Zone 0 (`[0..2)`): `[1, 2]` -> max 2 < 5 (pruned!)
     // - Zone 1 (`[2..4)`): `[4, 6]` -> overlaps `>= 5` (row 2 fails, row 3 passes!)
     // - Zone 2 (`[4..6)`): `[7, 8]` -> overlaps `>= 5` (rows 4 and 5 pass!)
@@ -3080,7 +3082,7 @@ fn unnest_plan_list_prunes_element_zones_late_materializes_subfields_and_emits_r
     let disc_indexed = Arc::new(Plan::Zoned {
         data: disc_leaf,
         zones: Arc::new(FixedElemZoneSource {
-            zone_len: 2,
+            rows_per_zone: 2,
             total_rows: 8,
             col_dtype: DType::Primitive(PType::I32, Nullability::NonNullable),
             zones,
@@ -3806,7 +3808,7 @@ fn unnest_post_filter_preserves_run_end_and_respects_row_limit_and_chunking() ->
     );
 
     // 2. `with_row_limit(3)`: early parent rows `0..4` have empty lists (`0` output rows), so
-    //    parent-row speculative cutoff MUST NOT prune Morsel 2 (`row_start == 4 >= 3`)!
+    //    parent-row speculative cutoff MUST NOT prune Morsel 2 (`delivery_row_start == 4 >= 3`)!
     for mode in [OrderMode::RowOrdered, OrderMode::Unordered] {
         let limited_scan = Scan::builder(
             build_concat(),
@@ -4594,7 +4596,7 @@ fn nested_struct_indexed_zone_pruning_and_nullable_ancestor_soundness() -> Vorte
         let b_indexed = Arc::new(Plan::Zoned {
             data: b_leaf,
             zones: Arc::new(FixedElemZoneSource {
-                zone_len: 2,
+                rows_per_zone: 2,
                 total_rows: 8,
                 col_dtype: i64_dt.clone(),
                 zones: zones.clone(),
@@ -4878,7 +4880,7 @@ fn nested_struct_group_by_constant_zone_folding_and_distinct_dict_values() -> Vo
         let b_idx = Arc::new(Plan::Zoned {
             data: b_leaf,
             zones: Arc::new(FixedElemZoneSource {
-                zone_len: 2,
+                rows_per_zone: 2,
                 total_rows: 4,
                 col_dtype: i64_dt.clone(),
                 zones: key_zones.clone(),
@@ -4887,7 +4889,7 @@ fn nested_struct_group_by_constant_zone_folding_and_distinct_dict_values() -> Vo
         let v_idx = Arc::new(Plan::Zoned {
             data: v_leaf,
             zones: Arc::new(FixedElemZoneSource {
-                zone_len: 2,
+                rows_per_zone: 2,
                 total_rows: 4,
                 col_dtype: i64_dt.clone(),
                 zones: val_zones.clone(),

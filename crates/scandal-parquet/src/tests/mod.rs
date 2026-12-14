@@ -585,9 +585,9 @@ fn r18_dict_gate_zero_codes_io_and_eager_special_encodings() -> VortexResult<()>
     let Plan::Struct { fields, .. } = data.as_ref() else {
         vortex_bail!("Expected Plan::Struct");
     };
-    let rows = RowSet::from_range(0..data.row_count());
+    let rows = RowSet::from_range(0..data.estimated_physical_rows());
     assert!(matches!(
-        fields.preview_reads(FieldId(0), data.row_count(), &rows),
+        fields.preview_reads(FieldId(0), data.estimated_physical_rows(), &rows),
         Some(ReadPreview::Estimate(reads)) if !reads.is_empty()
     ));
     assert!(fields.resident_field(FieldId(0)).is_none());
@@ -1102,7 +1102,7 @@ fn parquet_cache_identity_distinct_across_row_groups_windows_and_versions() -> V
                 }
             }
             Plan::RowSequence(RowSequence::OnDemand(seq)) => {
-                for idx in 0..seq.region_count() {
+                for idx in 0..seq.partition_count() {
                     let child = seq.materialize(idx, None)?;
                     collect_window_plans(&child, out)?;
                 }

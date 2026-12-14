@@ -274,7 +274,7 @@ impl WorkerDeque {
     }
 
     /// Pops the highest-priority `ReadyCompute` from this worker's own deque (`UnlockIo` first,
-    /// then lowest `row_start`), respecting `best_local_key` if the owner already has a better
+    /// then lowest `delivery_row_start`), respecting `best_local_key` if the owner already has a better
     /// local candidate.
     pub(crate) fn pop_best_ready_compute(
         &self,
@@ -292,7 +292,7 @@ impl WorkerDeque {
             let mut best_key: (u8, u64) = upper_bound_key.unwrap_or((u8::MAX, u64::MAX));
             for (idx, slot) in guard.slots.iter().enumerate() {
                 if let StealableTask::ReadyCompute { work, .. } = slot {
-                    let key = (u8::from(!work.unlocks_io()), work.row_start());
+                    let key = (u8::from(!work.unlocks_io()), work.delivery_row_start());
                     if key < best_key {
                         best_idx = Some(idx);
                         best_key = key;
@@ -339,7 +339,7 @@ impl WorkerDeque {
 
     /// Attempts to steal the highest-priority ready item from the FIFO (oldest) end:
     /// 1. `ReadyCompute` with `unlocks_io == true`
-    /// 2. `ReadyCompute` (`EmitBatch`) — earliest `row_start`, already in RAM
+    /// 2. `ReadyCompute` (`EmitBatch`) — earliest `delivery_row_start`, already in RAM
     /// 3. Completed `PendingMorselReads` (`batch.is_ready() == true`) — bytes already in RAM
     ///
     /// Never steals an in-flight `PendingMorselReads` that is still waiting for I/O.
@@ -562,7 +562,7 @@ impl StealPool {
     fn eligible(&self, pending: &PendingMorselReads) -> bool {
         self.order
             .as_ref()
-            .is_none_or(|order| !order.await_head(pending.row_start(), true))
+            .is_none_or(|order| !order.await_head(pending.delivery_row_start(), true))
     }
 
     fn ready(&self, pending: &PendingMorselReads) -> bool {

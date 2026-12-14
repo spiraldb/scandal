@@ -572,7 +572,8 @@ impl<K: ProbeKey> SortedProbe<K> {
                     for (file_idx, file_state) in self.files.iter_mut().enumerate() {
                         let candidate_chunks = file_state.probe_wave(&wave_runs);
                         for (chunk_idx, key_indices) in candidate_chunks {
-                            let chunk_plan = &file_state.chunks()[chunk_idx].plan;
+                            let chunk = &file_state.chunks()[chunk_idx];
+                            let chunk_plan = &chunk.plan;
                             let field;
                             let dtype = if !is_composite && chunk_plan.dtype().is_struct() {
                                 field = chunk_plan
@@ -590,7 +591,7 @@ impl<K: ProbeKey> SortedProbe<K> {
                             if key_count == 0 {
                                 continue;
                             }
-                            let all_rows = RowSet::from_range(0..chunk_plan.row_count());
+                            let all_rows = RowSet::from_range(0..chunk.row_count());
                             let projection_id =
                                 wave.bind(chunk_plan, &all_rows, &key_col_mask, &self.io_scope)?;
                             tasks.push(ChunkProbeTask {
@@ -756,20 +757,18 @@ impl<K: ProbeKey> SortedProbe<K> {
                         continue;
                     }
                     for chunk_idx in start..seal_end {
-                        let chunk_plan = Arc::clone(&self.files[file_idx].chunks()[chunk_idx].plan);
-                        let preloaded_del = self.files[file_idx].chunks()[chunk_idx]
-                            .preloaded_deleted
-                            .clone();
-                        let chunk_rows = chunk_plan.row_count();
+                        let chunk = &self.files[file_idx].chunks()[chunk_idx];
+                        let preloaded_del = &chunk.preloaded_deleted;
+                        let chunk_rows = chunk.row_count();
                         let excluded =
                             std::mem::take(&mut self.exclude_matched[file_idx][chunk_idx]);
-                        let candidates = self.files[file_idx].chunks()[chunk_idx]
+                        let candidates = chunk
                             .candidates
                             .clone()
                             .unwrap_or_else(|| RowSet::from_range(0..chunk_rows));
                         let mut surviving = candidates.difference(&excluded);
                         if !preloaded_del.is_empty() {
-                            surviving = surviving.difference(&preloaded_del);
+                            surviving = surviving.difference(preloaded_del);
                         }
                         if surviving.is_empty() {
                             continue;

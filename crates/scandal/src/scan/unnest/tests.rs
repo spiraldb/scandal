@@ -28,7 +28,7 @@ fn element_zones_require_full_coverage_even_for_sparse_selections() {
     let rows = RowSet::from_ranges([0..1, 3..4, 5..6]);
     let gap = ZoneBounds::Ragged([0..2, 4..6].into());
     let short = ZoneBounds::Fixed {
-        zone_len: 2,
+        rows_per_zone: 2,
         row_count: 4,
     };
     for enclosing in [None, Some(6)] {
@@ -45,7 +45,7 @@ fn element_proofs_only_remove_selected_rows_in_matching_zones() {
     let data = ConstantLeaf::new(Scalar::from(0_i64), 8).into_plan();
     let rows = RowSet::from_ranges([1..3, 6..7]);
     let bounds = ZoneBounds::Fixed {
-        zone_len: 2,
+        rows_per_zone: 2,
         row_count: 8,
     };
     let mut zones = ElementZones::new(&data, Some(8), bounds, &rows).unwrap();

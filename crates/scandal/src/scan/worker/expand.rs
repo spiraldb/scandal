@@ -24,7 +24,10 @@ impl ScanWorker {
         subtree_context: &mut SubtreeContext,
         selection: &mut Option<SubtreeSelection>,
     ) -> VortexResult<bool> {
-        let physical = subtree_context.row_placement.physical();
+        let Some(physical) = subtree_context.row_placement.physical_row_range() else {
+            // No positions to recheck until discovery establishes a domain.
+            return Ok(selection.as_ref().is_none_or(|s| !s.live_rows.is_empty()));
+        };
         match selection {
             Some(selection) => self.prune_live_rows_with_retained_evidence(
                 &physical,
@@ -43,14 +46,17 @@ impl ScanWorker {
     ) -> VortexResult<()> {
         self.ensure_satisfaction_len(&mut subtree.satisfaction_by_slot);
         self.revalidate_satisfaction(&mut subtree.satisfaction_by_slot);
-        let range = subtree.subtree_context.row_placement.delivery();
-        if self.is_past_limit_cutoff(range.start) {
+        let range = subtree.subtree_context.row_placement.delivery_row_range();
+        if range
+            .as_ref()
+            .is_some_and(|rows| self.is_past_limit_cutoff(rows.start))
+        {
             self.registration.telemetry.mark_cancelled_early();
-            self.registration.output.mark_pruned(range);
+            self.registration.output.retire_if_placed(range);
             return Ok(());
         }
         if !self.recheck_subtree(&mut subtree.subtree_context, &mut subtree.selection)? {
-            self.registration.output.mark_pruned(range);
+            self.registration.output.retire_if_placed(range);
             return Ok(());
         }
         // Only a lazy head was admitted as an open. Wrappers may reveal
@@ -58,7 +64,7 @@ impl ScanWorker {
         let admitted_open = matches!(subtree.plan.execution_data().as_ref(), Plan::Lazy(_));
         for _ in 0..dispatch::PLANNING_QUANTUM {
             if subtree.plan.is_proven_empty() {
-                self.registration.output.mark_pruned(range);
+                self.registration.output.retire_if_placed(range);
                 return Ok(());
             }
             if matches!(subtree.plan.as_ref(), Plan::WithFileMetadata { .. }) {
@@ -72,12 +78,12 @@ impl ScanWorker {
             match plan.as_ref() {
                 Plan::WithFileMetadata { .. } => unreachable!("resident metadata already removed"),
                 Plan::Empty { .. } => {
-                    self.registration.output.mark_pruned(range);
+                    self.registration.output.retire_if_placed(range);
                     return Ok(());
                 }
                 Plan::RowSequence(sequence) => {
-                    if sequence.region_count() == 0 {
-                        if !range.is_empty() {
+                    if sequence.partition_count() == 0 {
+                        if range.is_some_and(|rows| !rows.is_empty()) {
                             vortex_error::vortex_bail!(
                                 "empty directory declares a nonempty physical extent"
                             );
@@ -89,6 +95,9 @@ impl ScanWorker {
                         let covered;
                         (run, covered) =
                             run.with_selection(selection.live_rows, selection.has_opaque_deletes)?;
+                        let range = range.ok_or_else(|| {
+                            vortex_error::vortex_err!("selected sequence lacks a delivery interval")
+                        })?;
                         if range.start < covered.start {
                             self.registration
                                 .output
@@ -112,16 +121,16 @@ impl ScanWorker {
                     });
                     selection.live_rows = restriction.apply(&selection.live_rows);
                     if selection.live_rows.is_empty() {
-                        self.registration.output.mark_pruned(range);
+                        self.registration.output.retire_if_placed(range);
                         return Ok(());
                     }
                     subtree.subtree_context.query_restricted = true;
                     subtree.plan = Arc::clone(data);
                 }
                 Plan::Deleted { data, deletes } => {
-                    let count = match subtree.subtree_context.row_placement.count() {
+                    let count = match subtree.subtree_context.row_placement.exact_physical_rows() {
                         Some(rows) => rows,
-                        None => data.require_row_count("positional deletes")?,
+                        None => data.require_exact_physical_rows("positional deletes")?,
                     };
                     subtree.plan = Arc::clone(data);
                     let selection = subtree.selection.get_or_insert_with(|| SubtreeSelection {
@@ -132,7 +141,7 @@ impl ScanWorker {
                     match DeleteAction::choose(deletes.preloaded(), &selection.live_rows) {
                         DeleteAction::Keep(rows) => {
                             if rows.is_empty() {
-                                self.registration.output.mark_pruned(range);
+                                self.registration.output.retire_if_placed(range);
                                 return Ok(());
                             }
                             selection.live_rows = rows;
@@ -157,11 +166,11 @@ impl ScanWorker {
                 Plan::Zoned { .. } | Plan::Indexed { .. } => {
                     let (sources, data) = Sources::gather(&subtree.plan);
                     subtree.plan = data;
-                    if !subtree.plan.has_exact_row_count() {
+                    if !subtree.plan.has_exact_physical_rows() {
                         continue;
                     }
                     let demand = ZoneDemand::choose(
-                        subtree.plan.row_count(),
+                        subtree.plan.estimated_physical_rows(),
                         sources.available(),
                         self.registration.output.order_buffer().is_some(),
                         || self.has_unsatisfied_conjuncts(&subtree.satisfaction_by_slot),
@@ -169,7 +178,7 @@ impl ScanWorker {
                     match demand {
                         ZoneDemand::Descend => continue,
                         ZoneDemand::Prune => {
-                            self.registration.output.mark_pruned(range);
+                            self.registration.output.retire_if_placed(range);
                             return Ok(());
                         }
                         ZoneDemand::Evaluate | ZoneDemand::FoldOnly => {}
@@ -234,7 +243,7 @@ impl ScanWorker {
         ahead: bool,
     ) -> VortexResult<()> {
         let pending_deletes = self.planner.request.deletes().is_some() && self.is_lazy_root(lazy);
-        let range = subtree.subtree_context.row_placement.delivery();
+        let range = subtree.subtree_context.row_placement.delivery_row_range();
         let whole = subtree.selection.is_none();
         if !pending_deletes && matches!(lazy.layout(), crate::plan::LazyLayout::Descriptor(_)) {
             // A descriptor can reject the region before a required open.
@@ -253,7 +262,7 @@ impl ScanWorker {
                 if subtree_request.is_empty()
                     || lazy.prune(&subtree_request) == crate::plan::PruneDecision::CannotMatch
                 {
-                    self.registration.output.mark_pruned(range);
+                    self.registration.output.retire_if_placed(range);
                     return Ok(());
                 }
             }
@@ -280,7 +289,7 @@ impl ScanWorker {
                 .and_then(|s| s.as_primitive_opt()?.as_::<u64>())
                 == Some(0)
             {
-                self.registration.output.mark_pruned(range);
+                self.registration.output.retire_if_placed(range);
 
                 return Ok(());
             }
@@ -295,7 +304,8 @@ impl ScanWorker {
                             && self.reduction.window().is_none_or(|window| {
                                 window.permits(
                                     slot,
-                                    lazy.has_exact_row_count().then(|| lazy.row_count()),
+                                    lazy.has_exact_physical_rows()
+                                        .then(|| lazy.estimated_physical_rows()),
                                 )
                             })
                         {
@@ -316,7 +326,10 @@ impl ScanWorker {
                 }
                 let count = requests.len();
                 if !summaries.is_empty() {
-                    let position = subtree.subtree_context.position.at_row(range.start);
+                    let position = subtree
+                        .subtree_context
+                        .position
+                        .at_row(range.as_ref().map_or(0, |rows| rows.start));
                     self.reduce_ready(&position, None, |state, _| {
                         for (slot, partial) in summaries {
                             state.fold_partial(slot, &partial)?;
@@ -329,7 +342,7 @@ impl ScanWorker {
                 if complete {
                     self.stats.zones_folded_zero_io += 1;
                     self.flush_telemetry();
-                    self.registration.output.mark_pruned(range);
+                    self.registration.output.retire_if_placed(range);
 
                     return Ok(());
                 }
@@ -344,7 +357,7 @@ impl ScanWorker {
         if subtree_request.is_empty()
             || lazy.prune(&subtree_request) == crate::plan::PruneDecision::CannotMatch
         {
-            self.registration.output.mark_pruned(range);
+            self.registration.output.retire_if_placed(range);
             return Ok(());
         }
         if !pending_deletes && let Some(files) = Self::directory(lazy.as_ref())? {
@@ -373,7 +386,7 @@ impl ScanWorker {
         };
         let cache = match cache {
             Some(meta) => {
-                if let Some(kv) = self.lazy_lookup(&meta, &range) {
+                if let Some(kv) = self.lazy_lookup(&meta, range.as_ref()) {
                     return self.lookup_subtree_result(
                         kv,
                         subtree,

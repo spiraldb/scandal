@@ -11,7 +11,7 @@ use crate::ScanRequest;
 use crate::format::LayoutDemand;
 use crate::plan::{
     ConstantEvidenceSource, ConstantLeaf, FieldId, FieldMask, FieldPath, FieldTable,
-    PartitionIndex, PartitionSource, Plan, ReadPreview, RowSet, ShareId, col, eq, lit,
+    PartitionRowIndex, PartitionSource, Plan, ReadPreview, RowSet, ShareId, col, eq, lit,
 };
 
 use super::SchemaProjection;
@@ -47,11 +47,11 @@ struct File {
 }
 
 impl PartitionSource for File {
-    fn region_count(&self) -> usize {
+    fn partition_count(&self) -> usize {
         2
     }
 
-    fn positions(&self) -> Option<&dyn PartitionIndex> {
+    fn row_index(&self) -> Option<&dyn PartitionRowIndex> {
         Some(self)
     }
 
@@ -86,7 +86,7 @@ impl PartitionSource for File {
     }
 }
 
-impl PartitionIndex for File {
+impl PartitionRowIndex for File {
     fn row_count(&self) -> u64 {
         8
     }
@@ -193,12 +193,12 @@ fn adapts_only_requested_regions_and_preserves_projected_subfields() -> VortexRe
         &schema([("x", DType::Bool(Nullable))]).as_nullable()
     );
     assert_eq!(plans[1].1.dtype(), &DType::Utf8(Nullable));
-    assert_eq!(plans[1].1.row_count(), 4);
+    assert_eq!(plans[1].1.estimated_physical_rows(), 4);
     let Plan::Dict { codes, values, .. } = plans[2].1.as_ref() else {
         panic!()
     };
-    assert_eq!(codes.row_count(), 4);
-    assert_eq!(values.row_count(), 1);
+    assert_eq!(codes.estimated_physical_rows(), 4);
+    assert_eq!(values.estimated_physical_rows(), 1);
     assert_eq!(values.dtype(), &DType::Primitive(PType::I64, Nullable));
     assert!(sequence.materialize(0, None).is_err());
     Ok(())

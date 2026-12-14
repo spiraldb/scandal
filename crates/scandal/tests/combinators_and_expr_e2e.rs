@@ -656,7 +656,7 @@ fn schema_evolution_remap_cast_defaults_and_exact_row_id_across_zoned_deleted_co
 
     let f1_zones = Arc::new(MultiZoneStatsSource {
         bounds: ZoneBounds::Fixed {
-            zone_len: 3,
+            rows_per_zone: 3,
             row_count: 9,
         },
         per_zone: vec![
@@ -1006,7 +1006,7 @@ fn col_cmp_cross_column_zone_pruning_and_late_materialization_skips_payload_io()
         plan_struct(m0_ft, 4),
         Arc::new(MultiZoneStatsSource {
             bounds: ZoneBounds::Fixed {
-                zone_len: 4,
+                rows_per_zone: 4,
                 row_count: 4,
             },
             per_zone: vec![vec![
@@ -1062,7 +1062,7 @@ fn col_cmp_cross_column_zone_pruning_and_late_materialization_skips_payload_io()
         ),
         Arc::new(MultiZoneStatsSource {
             bounds: ZoneBounds::Fixed {
-                zone_len: 4,
+                rows_per_zone: 4,
                 row_count: 4,
             },
             per_zone: vec![vec![
@@ -1143,7 +1143,7 @@ fn col_cmp_cross_column_zone_pruning_and_late_materialization_skips_payload_io()
         ),
         Arc::new(MultiZoneStatsSource {
             bounds: ZoneBounds::Fixed {
-                zone_len: 2,
+                rows_per_zone: 2,
                 row_count: 2,
             },
             per_zone: vec![vec![
@@ -1236,7 +1236,7 @@ fn starts_with_ends_with_dict_pushdown_utf8_bounds_and_custom_predicate_late_mat
     let eval_single_utf8_proof = |proof: &BoundExpression, st: ZoneStats| -> bool {
         let src = MultiZoneStatsSource {
             bounds: ZoneBounds::Fixed {
-                zone_len: 10,
+                rows_per_zone: 10,
                 row_count: 10,
             },
             per_zone: vec![vec![(FieldId(0), st)]],

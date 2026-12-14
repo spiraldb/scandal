@@ -30,10 +30,10 @@ impl Plan {
 
 impl RowSequence {
     #[must_use]
-    pub fn region_count(&self) -> usize {
+    pub fn partition_count(&self) -> usize {
         match self {
-            Self::Stored(children) => children.region_count(),
-            Self::OnDemand(source) => source.region_count(),
+            Self::Stored(children) => children.partition_count(),
+            Self::OnDemand(source) => source.partition_count(),
         }
     }
 
@@ -42,8 +42,8 @@ impl RowSequence {
         match self {
             Self::Stored(children) => children.domain(),
             Self::OnDemand(source) => source
-                .positions()
-                .filter(|p| p.region_count() == source.region_count())
+                .row_index()
+                .filter(|p| p.partition_count() == source.partition_count())
                 .map_or(RowDomain::Estimated(0), |index| {
                     RowDomain::Exact(index.row_count())
                 }),
@@ -52,8 +52,8 @@ impl RowSequence {
 
     /// Estimate for costing. Use [Self::partition_span] for addresses.
     #[must_use]
-    pub fn row_count(&self) -> u64 {
-        self.domain().estimate()
+    pub fn estimated_physical_rows(&self) -> u64 {
+        self.domain().estimated_rows()
     }
 
     #[must_use]
@@ -74,12 +74,12 @@ impl RowSequence {
     }
 
     /// Scheduling can use estimates even before a file's footer arrives.
-    pub(crate) fn scheduling_range(&self, index: usize) -> Range<u64> {
+    pub(crate) fn estimated_parent_row_range(&self, index: usize) -> Range<u64> {
         match self {
-            Self::Stored(children) => children.scheduling_range(index),
+            Self::Stored(children) => children.estimated_parent_row_range(index),
             Self::OnDemand(source) => source
-                .positions()
-                .filter(|positions| index < positions.region_count())
+                .row_index()
+                .filter(|positions| index < positions.partition_count())
                 .map_or(0..0, |positions| positions.child_row_range(index)),
         }
     }
@@ -91,21 +91,21 @@ impl RowSequence {
     }
 
     pub(crate) fn known_span(&self, index: usize) -> VortexResult<Option<RowSpan>> {
-        if index >= self.region_count() {
+        if index >= self.partition_count() {
             vortex_bail!("partition {index} is outside the sequence");
         }
         let (total, range, positions) = match self {
             Self::Stored(children) => {
-                let Some(total) = children.domain().exact_count() else {
+                let Some(total) = children.domain().exact_rows() else {
                     return Ok(None);
                 };
-                (total, children.scheduling_range(index), None)
+                (total, children.estimated_parent_row_range(index), None)
             }
             Self::OnDemand(source) => {
-                let Some(positions) = source.positions() else {
+                let Some(positions) = source.row_index() else {
                     return Ok(None);
                 };
-                if source.region_count() != positions.region_count() {
+                if source.partition_count() != positions.partition_count() {
                     vortex_bail!("partition count does not match its position index");
                 }
                 (
@@ -118,7 +118,7 @@ impl RowSequence {
         if range.start > range.end
             || range.end > total
             || (index == 0 && range.start != 0)
-            || (index + 1 == self.region_count() && range.end != total)
+            || (index + 1 == self.partition_count() && range.end != total)
         {
             vortex_bail!("invalid span {range:?} for partition {index} of {total} rows");
         }
@@ -126,7 +126,7 @@ impl RowSequence {
         // ranges, so check both seams without enumerating other partitions.
         if let Some(source) = positions
             && ((index > 0 && source.child_row_range(index - 1).end != range.start)
-                || (index + 1 < source.region_count()
+                || (index + 1 < source.partition_count()
                     && source.child_row_range(index + 1).start != range.end))
         {
             vortex_bail!("non-contiguous span {range:?} at partition {index}");
@@ -140,8 +140,8 @@ impl RowSequence {
         match self {
             Self::Stored(children) => children.locate(row).map(|(index, _)| index),
             Self::OnDemand(source) => source
-                .positions()
-                .filter(|p| p.region_count() == source.region_count())?
+                .row_index()
+                .filter(|p| p.partition_count() == source.partition_count())?
                 .child_index_at_row(row),
         }
     }
@@ -153,11 +153,11 @@ impl RowSequence {
         index: usize,
         demand: Option<&LayoutDemand>,
     ) -> VortexResult<Arc<Plan>> {
-        if self.domain().exact_count().is_none() {
+        if self.domain().exact_rows().is_none() {
             vortex_bail!("positional materialization requires exact partition boundaries");
         }
         let child = self.discover(index, demand)?;
-        if !child.has_exact_row_count() {
+        if !child.has_exact_physical_rows() {
             vortex_bail!("partition {index} still has an unknown physical extent");
         }
         Ok(child)
@@ -229,7 +229,7 @@ impl RowSequence {
             .child_index_at_row(row)
             .ok_or_else(|| vortex_err!("no partition covers physical row {row}"))?;
         let span = self.partition_span(index)?;
-        if !span.rows().contains(&row) {
+        if !span.parent_row_range().contains(&row) {
             vortex_bail!("invalid partition lookup for physical row {row}");
         }
         Ok((index, span))
@@ -249,7 +249,7 @@ impl RowSequence {
             let result = self.select_partition(rows, row, adjacent);
             if let Ok(part) = &result {
                 adjacent = part.index + 1;
-                next = rows.first_at_or_after(part.span.rows().end);
+                next = rows.first_at_or_after(part.parent_row_span.parent_row_range().end);
             }
             Some(result)
         })
@@ -261,9 +261,9 @@ impl RowSequence {
         row: u64,
         adjacent: usize,
     ) -> VortexResult<SelectedPartition<'a>> {
-        let (index, span) = if adjacent < self.region_count()
+        let (index, span) = if adjacent < self.partition_count()
             && let span = self.partition_span(adjacent)?
-            && span.rows().contains(&row)
+            && span.parent_row_range().contains(&row)
         {
             (adjacent, span)
         } else {
@@ -276,8 +276,8 @@ impl RowSequence {
         Ok(SelectedPartition {
             parent: self,
             index,
-            span,
-            rows: span.local_selection(rows),
+            parent_row_span: span,
+            local_rows: span.local_selection(rows),
         })
     }
 }
@@ -288,9 +288,9 @@ impl RowSequence {
 pub struct SelectedPartition<'a> {
     parent: &'a RowSequence,
     pub(crate) index: usize,
-    pub(crate) span: RowSpan,
+    pub(crate) parent_row_span: RowSpan,
     /// Child-local ordinals, before applying child-local deletes.
-    pub(crate) rows: RowSet,
+    pub(crate) local_rows: RowSet,
 }
 
 impl SelectedPartition<'_> {
@@ -302,14 +302,14 @@ impl SelectedPartition<'_> {
 
     /// Parent coordinates before pruning and deletes.
     #[must_use]
-    pub const fn span(&self) -> RowSpan {
-        self.span
+    pub const fn parent_row_span(&self) -> RowSpan {
+        self.parent_row_span
     }
 
     /// Rows to read in child-local coordinates.
     #[must_use]
-    pub const fn rows(&self) -> &RowSet {
-        &self.rows
+    pub const fn local_rows(&self) -> &RowSet {
+        &self.local_rows
     }
 
     pub fn materialize(&self, demand: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {

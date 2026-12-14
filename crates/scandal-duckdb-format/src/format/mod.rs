@@ -230,7 +230,7 @@ impl LazyNode for DuckDbFile {
         self.meta_store.reusable()
     }
 
-    fn has_exact_row_count(&self) -> bool {
+    fn has_exact_physical_rows(&self) -> bool {
         true
     }
 
@@ -240,7 +240,7 @@ impl LazyNode for DuckDbFile {
 
     /// The table's physical rows, deleted tuples included, as its plans and zones address them.
     /// The rows that survive its committed deletes are what `exact_summary` answers for `count`.
-    fn row_count(&self) -> u64 {
+    fn estimated_physical_rows(&self) -> u64 {
         self.physical_rows
     }
 

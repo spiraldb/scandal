@@ -175,7 +175,7 @@ impl LazyNode for ParquetFile {
         true
     }
 
-    fn has_exact_row_count(&self) -> bool {
+    fn has_exact_physical_rows(&self) -> bool {
         true
     }
 
@@ -183,7 +183,7 @@ impl LazyNode for ParquetFile {
         self.schema_map.vortex_dtype()
     }
 
-    fn row_count(&self) -> u64 {
+    fn estimated_physical_rows(&self) -> u64 {
         self.row_count
     }
 

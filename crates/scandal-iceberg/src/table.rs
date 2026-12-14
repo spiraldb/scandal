@@ -45,7 +45,7 @@ impl IcebergTable {
             .map(|file| {
                 live_rows = live_rows
                     .filter(|_| !file.has_deletes())
-                    .and_then(|rows| rows.checked_add(file.row_count()));
+                    .and_then(|rows| rows.checked_add(file.estimated_physical_rows()));
                 Arc::new(Plan::Lazy(Arc::clone(file) as Arc<dyn LazyNode>))
             })
             .collect();
@@ -81,12 +81,12 @@ impl LazyNode for IcebergTable {
         LazyLayout::ResidentDirectory(&self.files)
     }
 
-    fn has_exact_row_count(&self) -> bool {
+    fn has_exact_physical_rows(&self) -> bool {
         true
     }
 
-    fn row_count(&self) -> u64 {
-        self.files.row_count()
+    fn estimated_physical_rows(&self) -> u64 {
+        self.files.estimated_physical_rows()
     }
 
     fn dtype(&self) -> &DType {
@@ -120,7 +120,7 @@ impl LazyNode for IcebergTable {
             ZoneGrain::Reorderable => ZoneAnswers::concat(
                 self.data_files
                     .iter()
-                    .filter(|file| file.row_count() != 0)
+                    .filter(|file| file.estimated_physical_rows() != 0)
                     .map(|file| file.manifest_zone(requests))
                     .collect::<Option<Vec<_>>>()?,
             )

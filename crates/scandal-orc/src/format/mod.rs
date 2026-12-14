@@ -108,7 +108,7 @@ impl LazyNode for OrcFile {
         true
     }
 
-    fn has_exact_row_count(&self) -> bool {
+    fn has_exact_physical_rows(&self) -> bool {
         true
     }
 
@@ -116,7 +116,7 @@ impl LazyNode for OrcFile {
         &self.dtype
     }
 
-    fn row_count(&self) -> u64 {
+    fn estimated_physical_rows(&self) -> u64 {
         self.row_count
     }
 

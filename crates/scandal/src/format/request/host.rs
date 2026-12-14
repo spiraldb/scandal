@@ -24,13 +24,12 @@ pub struct ScanRequest {
     /// How the engine would like the plan laid out: a format may ignore any of it.
     pub hints: LayoutHints,
     /// Rows deleted from the file by something outside it (an Iceberg deletion vector, say), as
-    /// node row ordinals: row `n` is the `n`th row of [`LazyNode::row_count`].
+    /// zero-based physical ordinals in the original file, before any filtering.
     ///
     /// A format applies them to whatever part of the file it plans, wrapping each chunk it keeps
     /// in a [`crate::plan::Plan::Deleted`] over [`ChunkDeletes`] so pruning still works. A format
     /// that cannot place its chunks in file rows must fail the plan rather than ignore them.
     ///
-    /// [`LazyNode::row_count`]: crate::plan::LazyNode::row_count
     /// [`ChunkDeletes`]: crate::plan::ChunkDeletes
     pub deletes: Option<Arc<dyn DeleteSource>>,
 }

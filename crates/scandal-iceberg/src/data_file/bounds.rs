@@ -113,7 +113,7 @@ impl ManifestBounds {
 impl ZoneSource for ManifestBounds {
     fn zone_bounds(&self) -> ZoneBounds {
         ZoneBounds::Fixed {
-            zone_len: self.row_count.max(1),
+            rows_per_zone: self.row_count.max(1),
             row_count: self.row_count,
         }
     }

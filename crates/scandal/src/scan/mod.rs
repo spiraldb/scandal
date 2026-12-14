@@ -271,7 +271,7 @@ mod tests {
         impl ZoneSource for BoundedZoneEvidence {
             fn zone_bounds(&self) -> ZoneBounds {
                 ZoneBounds::Fixed {
-                    zone_len: 100,
+                    rows_per_zone: 100,
                     row_count: 100,
                 }
             }
@@ -783,7 +783,7 @@ mod tests {
         impl ZoneSource for AggZones {
             fn zone_bounds(&self) -> ZoneBounds {
                 ZoneBounds::Fixed {
-                    zone_len: 500,
+                    rows_per_zone: 500,
                     row_count: 1_000,
                 }
             }
@@ -951,7 +951,7 @@ mod tests {
         impl ZoneSource for KeepAllZones {
             fn zone_bounds(&self) -> ZoneBounds {
                 ZoneBounds::Fixed {
-                    zone_len: self.len,
+                    rows_per_zone: self.len,
                     row_count: self.len,
                 }
             }

@@ -122,7 +122,7 @@ impl ConstantEvidenceSource {
     /// Bind constant columns to the field ordinals and row domain of `data`.
     #[must_use]
     pub fn new(data: &Plan, columns: impl IntoIterator<Item = (FieldId, Scalar)>) -> Self {
-        let row_count = data.row_count();
+        let row_count = data.estimated_physical_rows();
         let mut cols = FxHashMap::default();
         for (id, val) in columns {
             let stats = scalar_to_exact_zone_stats(&val, row_count);
@@ -135,7 +135,7 @@ impl ConstantEvidenceSource {
         }
     }
 
-    /// Wraps `data` in `Plan::Zoned` with a [`ConstantEvidenceSource`] over `data.row_count()`.
+    /// Wraps `data` in `Plan::Zoned` with a [`ConstantEvidenceSource`] over `data.estimated_physical_rows()`.
     #[must_use]
     pub fn wrap(
         data: Arc<Plan>,
@@ -158,7 +158,7 @@ impl ConstantEvidenceSource {
 impl ZoneSource for ConstantEvidenceSource {
     fn zone_bounds(&self) -> ZoneBounds {
         ZoneBounds::Fixed {
-            zone_len: self.row_count.max(1),
+            rows_per_zone: self.row_count.max(1),
             row_count: self.row_count,
         }
     }

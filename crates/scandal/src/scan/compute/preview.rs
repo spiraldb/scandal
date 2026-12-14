@@ -88,19 +88,19 @@ impl Preview {
             Plan::RowSequence(seq) => {
                 // Reject oversized whole-domain previews without even
                 // opening the first partition. Sparse selections can seek.
-                if seq.region_count() > self.remaining
-                    && rows.len() == seq.domain().exact_count()?
+                if seq.partition_count() > self.remaining
+                    && rows.len() == seq.domain().exact_rows()?
                 {
                     return None;
                 }
-                self.single_segment &= seq.region_count() <= 1;
+                self.single_segment &= seq.partition_count() <= 1;
                 for part in seq.selected(rows) {
                     if self.remaining == 0 {
                         return None;
                     }
                     let part = part.ok()?;
                     let child = part.materialize(None).ok()?;
-                    self.visit(&child, part.rows(), masks)?;
+                    self.visit(&child, part.local_rows(), masks)?;
                 }
             }
             Plan::List {
@@ -121,7 +121,7 @@ impl Preview {
                 if let Some(validity) = validity {
                     self.visit(validity, &selection.parents, &[FieldMask::All])?;
                 }
-                let all = RowSet::from_range(0..elements.row_domain().exact_count()?);
+                let all = RowSet::from_range(0..elements.row_domain().exact_rows()?);
                 self.visit(elements, &all, &step_list_element_masks(masks))?;
             }
             Plan::Nested(_) | Plan::Lazy(_) => return None,

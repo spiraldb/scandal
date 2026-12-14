@@ -168,7 +168,7 @@ struct LaterFirst;
 impl ZoneSource for LaterFirst {
     fn zone_bounds(&self) -> ZoneBounds {
         ZoneBounds::Fixed {
-            zone_len: 5,
+            rows_per_zone: 5,
             row_count: 10,
         }
     }
@@ -225,7 +225,7 @@ struct LaterSums;
 impl ZoneSource for LaterSums {
     fn zone_bounds(&self) -> ZoneBounds {
         ZoneBounds::Fixed {
-            zone_len: 1,
+            rows_per_zone: 1,
             row_count: 3,
         }
     }

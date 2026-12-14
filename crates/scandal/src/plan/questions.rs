@@ -87,7 +87,7 @@ impl Plan {
         requests: &[MetadataRequest],
         grain: ZoneGrain,
     ) -> Option<ZoneAnswers> {
-        let rows = self.row_domain().exact_count()?;
+        let rows = self.row_domain().exact_rows()?;
         match self.evidence() {
             EvidenceView::Indexed { data, .. } | EvidenceView::Zoned { data, .. } => {
                 data.zone_aggregates(requests, grain)
@@ -161,7 +161,7 @@ impl EvidenceView<'_> {
                 if matches!(request, MetadataRequest::Exact(_)) && !data.preserves_physical_rows() {
                     return None;
                 }
-                let rows = data.row_domain().exact_count()?;
+                let rows = data.row_domain().exact_rows()?;
                 if matches!(request, MetadataRequest::Exact(req) if req.is_row_count()) {
                     return Some(Scalar::from(rows));
                 }

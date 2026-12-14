@@ -9,7 +9,7 @@ use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
 use vortex_error::{VortexResult, vortex_bail};
 
 use crate::format::LayoutDemand;
-use crate::plan::{PartitionIndex, PartitionSource, Plan, RowSet};
+use crate::plan::{PartitionRowIndex, PartitionSource, Plan, RowSet};
 use crate::probe::random::{RandomProbe, RandomProbeProgress, RandomProbeWave, RowAddress};
 use crate::scan::worker::WORKER_SESSION;
 use crate::split::ResolvedDeleteSource;
@@ -27,11 +27,11 @@ struct SparseSource {
 }
 
 impl PartitionSource for SparseSource {
-    fn region_count(&self) -> usize {
+    fn partition_count(&self) -> usize {
         LAST + 1
     }
 
-    fn positions(&self) -> Option<&dyn PartitionIndex> {
+    fn row_index(&self) -> Option<&dyn PartitionRowIndex> {
         Some(self)
     }
 
@@ -70,9 +70,9 @@ impl PartitionSource for SparseSource {
     }
 }
 
-impl PartitionIndex for SparseSource {
+impl PartitionRowIndex for SparseSource {
     fn row_count(&self) -> u64 {
-        self.region_count() as u64 * 4
+        self.partition_count() as u64 * 4
     }
 
     fn child_row_range(&self, idx: usize) -> Range<u64> {

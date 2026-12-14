@@ -19,7 +19,7 @@ struct Partitions {
     dtype: DType,
     children: Box<[Arc<Plan>]>,
     domain: RowDomain,
-    ends: Box<[u64]>,
+    physical_row_ends: Box<[u64]>,
     /// Both files and manifests need a slot before descent. A manifest
     /// returns its provisional slot when publishing independent children.
     may_open_file_mask: Mask,
@@ -86,7 +86,7 @@ impl Plan {
             return Ok(Arc::new(Self::Empty { dtype }));
         }
         let mut rows = 0_u64;
-        let mut ends = Vec::with_capacity(children.len());
+        let mut physical_row_ends = Vec::with_capacity(children.len());
         let may_open_file_mask =
             Mask::from_iter(children.iter().map(|child| child.may_open_files()));
         let mut may_require_nested_stage = false;
@@ -99,10 +99,10 @@ impl Plan {
             }
             let domain = child.row_domain();
             rows = rows
-                .checked_add(domain.estimate())
+                .checked_add(domain.estimated_rows())
                 .ok_or_else(|| vortex_err!("partition {i} exceeds the u64 row domain"))?;
-            exact &= domain.exact_count().is_some();
-            ends.push(rows);
+            exact &= domain.exact_rows().is_some();
+            physical_row_ends.push(rows);
             may_require_nested_stage |= child.may_require_nested_stage();
             has_lazy_nodes |= child.has_lazy_nodes();
             preserves_physical_rows &= child.preserves_physical_rows() && child.dtype() == &dtype;
@@ -119,7 +119,7 @@ impl Plan {
             } else {
                 RowDomain::Estimated(rows)
             },
-            ends: ends.into_boxed_slice(),
+            physical_row_ends: physical_row_ends.into_boxed_slice(),
         }));
         Ok(Arc::new(Self::RowSequence(RowSequence::Stored(list))))
     }
@@ -148,7 +148,7 @@ impl RowSequence {
 
 impl PartitionList {
     #[must_use]
-    pub fn region_count(&self) -> usize {
+    pub fn partition_count(&self) -> usize {
         self.0.children.len()
     }
 
@@ -164,8 +164,10 @@ impl PartitionList {
 
     /// Exclusive physical ends, including repeated ends for empty partitions.
     #[must_use]
-    pub fn ends(&self) -> Option<&[u64]> {
-        self.domain().exact_count().map(|_| self.0.ends.as_ref())
+    pub fn physical_row_ends(&self) -> Option<&[u64]> {
+        self.domain()
+            .exact_rows()
+            .map(|_| self.0.physical_row_ends.as_ref())
     }
 
     pub(super) fn preserves_physical_rows(&self) -> bool {
@@ -188,24 +190,24 @@ impl PartitionList {
         self.partitions_that_may_open_files() != 0
     }
 
-    /// Scheduling offsets may be estimated. Only `ends` and `locate`
+    /// Scheduling offsets may be estimated. Only `physical_row_ends` and `locate`
     /// expose addresses to consumers that depend on physical positions.
-    pub(crate) fn scheduling_range(&self, index: usize) -> Range<u64> {
+    pub(crate) fn estimated_parent_row_range(&self, index: usize) -> Range<u64> {
         let start = if index == 0 {
             0
         } else {
-            self.0.ends[index - 1]
+            self.0.physical_row_ends[index - 1]
         };
-        start..self.0.ends[index]
+        start..self.0.physical_row_ends[index]
     }
 
     /// Find the partition containing a physical ordinal. Empty partitions own no rows.
     #[must_use]
     pub fn locate(&self, row: u64) -> Option<(usize, Range<u64>)> {
-        let ends = self.ends()?;
-        let index = ends.partition_point(|&end| end <= row);
-        ends.get(index)?;
-        Some((index, self.scheduling_range(index)))
+        let physical_row_ends = self.physical_row_ends()?;
+        let index = physical_row_ends.partition_point(|&end| end <= row);
+        physical_row_ends.get(index)?;
+        Some((index, self.estimated_parent_row_range(index)))
     }
 }
 

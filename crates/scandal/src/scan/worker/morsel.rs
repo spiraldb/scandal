@@ -16,14 +16,10 @@ impl ScanWorker {
         subtree: PendingSubtree,
         cache: Option<PendingResultCacheMeta>,
     ) -> VortexResult<()> {
-        // Validate before converting a whole input into an addressable mask.
-        // In particular, a dictionary's estimated zero cannot answer COUNT(*).
-        if let Plan::Dict { codes, .. } = subtree.plan.as_ref() {
-            codes.require_row_count("dictionary codes")?;
-        }
-        let (mut morsel, satisfaction_by_slot) = subtree.into_morsel();
+        let (mut morsel, satisfaction_by_slot) = subtree.into_morsel()?;
+        let physical_row_range = morsel.physical_row_range();
         if !self.prune_live_rows_with_retained_evidence(
-            &morsel.subtree_context.row_placement.physical(),
+            &physical_row_range,
             &mut morsel.live_rows,
             &mut morsel.subtree_context,
         )? {

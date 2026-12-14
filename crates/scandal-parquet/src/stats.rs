@@ -773,7 +773,7 @@ impl ResolvedWindowBounds {
                 continue;
             }
             for z_idx in raw_bounds.overlapping(win.clone()) {
-                let Some(raw_sub) = raw_bounds.range(z_idx) else {
+                let Some(raw_sub) = raw_bounds.zone_row_range(z_idx) else {
                     continue;
                 };
                 let ov_start = raw_sub.start.max(win.start);
@@ -794,7 +794,7 @@ impl ResolvedWindowBounds {
 
         let bounds = if compacted_ranges.is_empty() {
             ZoneBounds::Fixed {
-                zone_len: 0,
+                rows_per_zone: 0,
                 row_count: 0,
             }
         } else {
@@ -811,7 +811,7 @@ impl ResolvedWindowBounds {
     fn orig_subrange(&self, z_idx: usize) -> Option<Range<u64>> {
         match &self.window_map {
             Some(m) => m.get(z_idx).map(|entry| entry.orig_range.clone()),
-            None => self.bounds.range(z_idx),
+            None => self.bounds.zone_row_range(z_idx),
         }
     }
 }
@@ -1085,13 +1085,13 @@ impl ParquetZoneSource {
     ) -> ZoneBounds {
         if rg_rows == 0 {
             return ZoneBounds::Fixed {
-                zone_len: 0,
+                rows_per_zone: 0,
                 row_count: 0,
             };
         }
         let Some(page_index) = metadata.page_index() else {
             return ZoneBounds::Fixed {
-                zone_len: rg_rows,
+                rows_per_zone: rg_rows,
                 row_count: rg_rows,
             };
         };
@@ -1125,7 +1125,7 @@ impl ParquetZoneSource {
         }
         if cuts.is_empty() {
             return ZoneBounds::Fixed {
-                zone_len: rg_rows,
+                rows_per_zone: rg_rows,
                 row_count: rg_rows,
             };
         }
@@ -1139,7 +1139,7 @@ impl ParquetZoneSource {
             .collect();
         if elementary.len() <= 1 {
             ZoneBounds::Fixed {
-                zone_len: rg_rows,
+                rows_per_zone: rg_rows,
                 row_count: rg_rows,
             }
         } else {
@@ -1446,7 +1446,7 @@ impl ParquetZoneSource {
             let mut falsified_runs = Vec::new();
             for z_idx in 0..nzones.min(mask.len()) {
                 if mask.value(z_idx)
-                    && let Some(sub) = bounds.range(z_idx)
+                    && let Some(sub) = bounds.zone_row_range(z_idx)
                 {
                     falsified_runs.push(sub);
                 }
@@ -1477,7 +1477,7 @@ impl ParquetZoneSource {
         zone_idx: usize,
         col: FieldId,
     ) -> Option<std::borrow::Cow<'_, ZoneStats>> {
-        let compacted_sub = self.bounds_ref().range(zone_idx)?;
+        let compacted_sub = self.bounds_ref().zone_row_range(zone_idx)?;
         let orig_sub = self.orig_subrange(zone_idx).unwrap_or(compacted_sub);
         let data = self.get_or_extract_column(col).ok()?;
         Self::stats_for_subrange(&data, &orig_sub, self.rg_rows).map(std::borrow::Cow::Owned)
@@ -1491,7 +1491,7 @@ impl ParquetZoneSource {
         path: &scandal::plan::FieldPath,
         _root_dtype: Option<&DType>,
     ) -> Option<std::borrow::Cow<'_, ZoneStats>> {
-        let compacted_sub = self.bounds_ref().range(zone_idx)?;
+        let compacted_sub = self.bounds_ref().zone_row_range(zone_idx)?;
         let orig_sub = self.orig_subrange(zone_idx).unwrap_or(compacted_sub);
         let parquet_schema = self.metadata.file_metadata().schema_descr();
         let (leaf_idx, arrow_field) = self
@@ -1831,7 +1831,7 @@ impl ZoneSource for ParquetColumnZoneSource {
         let nzones = bounds.len();
         let mut zones = Vec::with_capacity(nzones);
         for z_idx in 0..nzones {
-            let Some(compacted_sub) = bounds.range(z_idx) else {
+            let Some(compacted_sub) = bounds.zone_row_range(z_idx) else {
                 zones.push(None);
                 continue;
             };

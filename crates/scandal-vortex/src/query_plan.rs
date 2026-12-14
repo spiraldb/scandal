@@ -529,7 +529,7 @@ impl VortexLazyTableFile {
         self
     }
 
-    /// Attaches a known row count so `LazyNode::row_count` is exact before opening the footer.
+    /// Attaches a known row count so `LazyNode::estimated_physical_rows` is exact before opening the footer.
     #[must_use]
     pub fn with_known_row_count(mut self, row_count: u64) -> Self {
         self.known_row_count = Some(row_count);
@@ -640,8 +640,8 @@ impl VortexLazyTableFile {
             && self.registry.is_none()
             && needs_evidence
             && file_rows > 0
-            && plan.has_exact_row_count()
-            && plan.row_count() == file_rows
+            && plan.has_exact_physical_rows()
+            && plan.estimated_physical_rows() == file_rows
             && let Some(stats) = footer.statistics()
         {
             let evidence = VortexFileZoneSource::new(
@@ -663,11 +663,11 @@ impl LazyNode for VortexLazyTableFile {
         LazyLayout::Opaque
     }
 
-    fn has_exact_row_count(&self) -> bool {
+    fn has_exact_physical_rows(&self) -> bool {
         self.known_row_count.is_some()
     }
 
-    fn row_count(&self) -> u64 {
+    fn estimated_physical_rows(&self) -> u64 {
         let Some(file_rows) = self.known_row_count else {
             return 0;
         };
@@ -1274,7 +1274,7 @@ mod tests {
             else {
                 vortex_error::vortex_bail!("expected multi-window Plan::RowSequence");
             };
-            assert!(seq_a.region_count() >= 3);
+            assert!(seq_a.partition_count() >= 3);
 
             let win0_a = seq_a
                 .materialize(0, None)?

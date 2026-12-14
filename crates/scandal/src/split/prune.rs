@@ -131,7 +131,7 @@ impl ZonePruner {
             if !is_live {
                 continue;
             }
-            if let Some(r) = self.bounds.range(z)
+            if let Some(r) = self.bounds.zone_row_range(z)
                 && r.start < r.end
             {
                 if let Some(last) = runs.last_mut()

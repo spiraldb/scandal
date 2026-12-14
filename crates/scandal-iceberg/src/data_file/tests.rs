@@ -123,7 +123,7 @@ impl Store {
         )??;
         Ok(parts
             .into_iter()
-            .map(|part| (part.rows, part.plan.row_count()))
+            .map(|part| (part.parent_row_range, part.plan.estimated_physical_rows()))
             .collect())
     }
 
@@ -406,7 +406,10 @@ fn check_file_relative_deletes(reordered: bool) -> VortexResult<()> {
         // residual evaluation. Require a real pruning witness on the
         // identical ordered schema and identical answers on both.
         if !reordered {
-            assert_eq!(planned.plan.row_count(), groups * ROW_GROUP_ROWS as u64);
+            assert_eq!(
+                planned.plan.estimated_physical_rows(),
+                groups * ROW_GROUP_ROWS as u64
+            );
         }
         assert_eq!(store.gets(dv_obj), 0, "planning fetched deletes");
         let [ids, payloads] = store.scan_columns::<2>(planned.plan, req.clone())?;
@@ -462,7 +465,10 @@ fn puffin_dv_file_still_prunes_row_groups() -> VortexResult<()> {
         let dv_obj = store.put(dv_spec.clone(), dv.clone());
         let planned = store.plan(file, &req)?;
         // Only the last row group (rows 750..1000) can hold `id >= 800`.
-        assert_eq!(planned.plan.row_count(), ROW_GROUP_ROWS as u64);
+        assert_eq!(
+            planned.plan.estimated_physical_rows(),
+            ROW_GROUP_ROWS as u64
+        );
         let got = store.scan_ids(planned.plan, req.clone())?;
         let expected: Vec<i64> = (800..ROWS)
             .filter(|&id| !(std::ptr::eq(file, &with_dv) && id == 900))
@@ -697,7 +703,7 @@ fn table_expands_only_addressed_files() -> VortexResult<()> {
     assert_eq!(
         parts
             .into_iter()
-            .map(|part| (part.rows, part.plan.row_count()))
+            .map(|part| (part.parent_row_range, part.plan.estimated_physical_rows()))
             .collect::<Vec<_>>(),
         [(0..n, n), (last..last + n, n)]
     );

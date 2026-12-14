@@ -1106,7 +1106,7 @@ pub struct KeySlice<'a> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ZoneBounds {
     /// Fixed-width zones (e.g. Vortex `ZonedLayout`), avoiding O(Z) allocation.
-    Fixed { zone_len: u64, row_count: u64 },
+    Fixed { rows_per_zone: u64, row_count: u64 },
     /// Ragged per-zone row ranges (e.g. Parquet `ColumnIndex` page spans).
     Ragged(Arc<[Range<u64>]>),
 }
@@ -1115,7 +1115,7 @@ impl ZoneBounds {
     /// Only a complete partition of known physical positions can prove rows absent.
     #[must_use]
     pub fn covers_plan(&self, data: &Plan) -> bool {
-        data.has_exact_row_count() && self.covers(data.row_count())
+        data.has_exact_physical_rows() && self.covers(data.estimated_physical_rows())
     }
 
     /// Whether the zones form a disjoint partition of exactly this domain.
@@ -1124,12 +1124,12 @@ impl ZoneBounds {
     pub fn covers(&self, row_count: u64) -> bool {
         match self {
             Self::Fixed {
-                zone_len,
+                rows_per_zone,
                 row_count: rows,
             } => {
-                *zone_len > 0
+                *rows_per_zone > 0
                     && *rows == row_count
-                    && usize::try_from(row_count.div_ceil(*zone_len)).is_ok()
+                    && usize::try_from(row_count.div_ceil(*rows_per_zone)).is_ok()
             }
             Self::Ragged(ranges) => {
                 let mut cursor = 0;
@@ -1149,13 +1149,13 @@ impl ZoneBounds {
     pub fn len(&self) -> usize {
         match self {
             Self::Fixed {
-                zone_len,
+                rows_per_zone,
                 row_count,
             } => {
-                if *zone_len == 0 || *row_count == 0 {
+                if *rows_per_zone == 0 || *row_count == 0 {
                     0
                 } else {
-                    usize::try_from(row_count.div_ceil(*zone_len)).unwrap_or(usize::MAX)
+                    usize::try_from(row_count.div_ceil(*rows_per_zone)).unwrap_or(usize::MAX)
                 }
             }
             Self::Ragged(zones) => zones.len(),
@@ -1170,20 +1170,20 @@ impl ZoneBounds {
 
     /// Returns the row range `[start..end)` for zone `idx`, if in bounds.
     #[must_use]
-    pub fn range(&self, idx: usize) -> Option<Range<u64>> {
+    pub fn zone_row_range(&self, idx: usize) -> Option<Range<u64>> {
         match self {
             Self::Fixed {
-                zone_len,
+                rows_per_zone,
                 row_count,
             } => {
-                if *zone_len == 0 {
+                if *rows_per_zone == 0 {
                     return None;
                 }
-                let start = u64::try_from(idx).ok()?.checked_mul(*zone_len)?;
+                let start = u64::try_from(idx).ok()?.checked_mul(*rows_per_zone)?;
                 if start >= *row_count {
                     return None;
                 }
-                let end = start.saturating_add(*zone_len).min(*row_count);
+                let end = start.saturating_add(*rows_per_zone).min(*row_count);
                 Some(start..end)
             }
             Self::Ragged(zones) => zones.get(idx).cloned(),
@@ -2122,11 +2122,11 @@ pub trait LazyNode: Send + Sync + fmt::Debug + 'static {
     /// The rows the node's plans address, before any deletes. A node that cannot know them
     /// without reading (an unopened file) answers an estimate and no `count` from
     /// [`Self::exact_summary`].
-    fn row_count(&self) -> u64;
-    /// Whether [`Self::row_count`] is the exact physical extent before deletes.
+    fn estimated_physical_rows(&self) -> u64;
+    /// Whether [`Self::estimated_physical_rows`] is the exact physical extent before deletes.
     /// Splitters need this guarantee to assign ordinal ranges. A live count from
     /// [`Self::exact_summary`] alone cannot establish it.
-    fn has_exact_row_count(&self) -> bool {
+    fn has_exact_physical_rows(&self) -> bool {
         false
     }
     /// The node's rows, a struct.
@@ -2218,8 +2218,8 @@ pub trait LazyNode: Send + Sync + fmt::Debug + 'static {
         None
     }
 
-    /// Plans the node for `request` like [`Self::expand`], as parts placed in the node's row
-    /// domain `0..row_count()`: their ranges partition it in row order, and their plans,
+    /// Plans the node for `request` like [`Self::expand`], as parts placed in the node's
+    /// physical row domain. Their ranges establish its exact extent in row order. Their plans,
     /// concatenated, are the node's plan. A host that addresses the node's rows (row addresses,
     /// row-ranged indexes, sorted runs) asks for this instead of looking inside the node.
     ///
@@ -2254,8 +2254,8 @@ pub trait PartitionSource: Send + Sync + fmt::Debug + 'static {
         true
     }
 
-    /// Total number of child plans (`0..region_count()`).
-    fn region_count(&self) -> usize;
+    /// Total number of child plans (`0..partition_count()`).
+    fn partition_count(&self) -> usize;
 
     /// Resident scheduling hints for a bounded set of physical children. Return
     /// one entry per requested ordinal, in request order, including repeats.
@@ -2272,7 +2272,7 @@ pub trait PartitionSource: Send + Sync + fmt::Debug + 'static {
 
     /// Returns `true` if the sequence has zero children.
     fn is_empty(&self) -> bool {
-        self.region_count() == 0
+        self.partition_count() == 0
     }
 
     /// Output `DType` of every child plan.
@@ -2280,7 +2280,7 @@ pub trait PartitionSource: Send + Sync + fmt::Debug + 'static {
 
     /// Resident, exact physical boundaries, when available. A wrapper
     /// preserving all physical positions can forward the underlying index.
-    fn positions(&self) -> Option<&dyn PartitionIndex> {
+    fn row_index(&self) -> Option<&dyn PartitionRowIndex> {
         None
     }
 
@@ -2315,7 +2315,7 @@ pub trait PartitionSource: Send + Sync + fmt::Debug + 'static {
 /// An exact index over a partition source, independent of query pruning.
 /// Only use the index for positions. Resolve children on the original source
 /// so wrappers can still apply projections, evidence and pruning.
-pub trait PartitionIndex: PartitionSource {
+pub trait PartitionRowIndex: PartitionSource {
     /// Total physical row count before pruning or deletes.
     fn row_count(&self) -> u64;
 
@@ -2326,7 +2326,7 @@ pub trait PartitionIndex: PartitionSource {
 
     /// Binary-searches the child index containing `row` (`0..row_count()`).
     fn child_index_at_row(&self, row: u64) -> Option<usize> {
-        let n = self.region_count();
+        let n = self.partition_count();
         if n == 0 || row >= self.row_count() {
             return None;
         }
@@ -2379,7 +2379,7 @@ pub trait RootIndex: Send + Sync + fmt::Debug + 'static {
 }
 
 pub trait ZoneSource: Send + Sync + fmt::Debug + 'static {
-    /// Supports both fixed Vortex `zone_len` and ragged Parquet `ColumnIndex` page spans.
+    /// Supports both fixed Vortex `rows_per_zone` and ragged Parquet `ColumnIndex` page spans.
     fn zone_bounds(&self) -> ZoneBounds;
 
     /// Resident statistics for this exact layout snapshot, physical row mapping

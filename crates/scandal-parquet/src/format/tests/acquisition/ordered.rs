@@ -79,7 +79,7 @@ fn ordered_verification_keeps_filter_page_evidence() -> VortexResult<()> {
                 &mut io,
             ),
         )?;
-        assert_eq!(plan.plan.row_count(), 48);
+        assert_eq!(plan.plan.estimated_physical_rows(), 48);
         let Plan::Zoned {
             zones: evidence, ..
         } = plan.plan.without_indexes()

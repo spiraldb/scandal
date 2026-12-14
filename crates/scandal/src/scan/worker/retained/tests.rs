@@ -10,7 +10,7 @@ use crate::plan::{RowSet, ZoneBounds};
 fn sparse_children_seek_into_a_billion_zones() -> Result<(), &'static str> {
     let origin = u64::MAX - 1_000_000_000;
     let bounds = ZoneBounds::Fixed {
-        zone_len: 1,
+        rows_per_zone: 1,
         row_count: 1_000_000_000,
     };
     let proof = Mask::new_true(bounds.len());
@@ -73,11 +73,11 @@ fn fragmented_selections_match_physical_rows_across_generations() -> Result<(), 
     }
     for bounds in [
         ZoneBounds::Fixed {
-            zone_len: 1,
+            rows_per_zone: 1,
             row_count: count,
         },
         ZoneBounds::Fixed {
-            zone_len: 13,
+            rows_per_zone: 13,
             row_count: count,
         },
         ZoneBounds::Ragged(ragged.into()),
@@ -103,7 +103,7 @@ fn fragmented_selections_match_physical_rows_across_generations() -> Result<(), 
                 let mut residual = Vec::new();
                 let mut credit = 0;
                 for z in 0..bounds.len() {
-                    let zone = bounds.range(z).ok_or("missing zone")?;
+                    let zone = bounds.zone_row_range(z).ok_or("missing zone")?;
                     let mut hit = false;
                     for row in zone.clone() {
                         if child.contains(&row)
@@ -133,13 +133,13 @@ fn fragmented_selections_match_physical_rows_across_generations() -> Result<(), 
 #[test]
 fn overlap_clips_spans_at_partition_edges() {
     let empty = ZoneBounds::Fixed {
-        zone_len: 0,
+        rows_per_zone: 0,
         row_count: 8,
     };
     assert!(empty.overlapping(0..1).is_empty());
     for bounds in [
         ZoneBounds::Fixed {
-            zone_len: 3,
+            rows_per_zone: 3,
             row_count: 8,
         },
         ZoneBounds::Ragged([0..3, 3..6, 6..8].into()),
@@ -154,7 +154,7 @@ fn overlap_clips_spans_at_partition_edges() {
 #[test]
 fn owner_relative_subtrees_credit_a_zone_only_at_its_start() -> Result<(), &'static str> {
     let bounds = ZoneBounds::Fixed {
-        zone_len: 8,
+        rows_per_zone: 8,
         row_count: 16,
     };
     let mask = Mask::new_true(2);

@@ -196,7 +196,7 @@ struct SingleZoneEvidence {
 impl ZoneSource for SingleZoneEvidence {
     fn zone_bounds(&self) -> ZoneBounds {
         ZoneBounds::Fixed {
-            zone_len: self.zone_rows.max(1),
+            rows_per_zone: self.zone_rows.max(1),
             row_count: self.zone_rows,
         }
     }
@@ -1617,12 +1617,12 @@ fn lazy_window_and_lazy_table_file_expand_query_late_pushdown() -> VortexResult<
         match plan.as_ref() {
             Plan::RowSequence(RowSequence::OnDemand(seq)) => {
                 assert_eq!(
-                    seq.region_count(),
+                    seq.partition_count(),
                     n_chunks,
                     "80-chunk StructLayout lowers to 80-item Plan::RowSequence"
                 );
                 assert_eq!(
-                    seq.positions()
+                    seq.row_index()
                         .ok_or_else(|| vortex_err!("expected exact physical positions"))?
                         .row_count(),
                     total_rows as u64

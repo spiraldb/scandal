@@ -70,13 +70,13 @@ fn unfiltered_plan_scans_every_written_row() -> VortexResult<()> {
     for nulls in [Nulls::None, Nulls::SecondStride] {
         let fixture = Fixture::new(columns(nulls))?;
         let file = fixture.open()?;
-        assert_eq!(file.row_count(), ROWS as u64);
+        assert_eq!(file.estimated_physical_rows(), ROWS as u64);
         let host_request = build_request(file.as_ref(), None)?;
         let plan = fixture.plan(
             file.as_ref(),
             &host_request.for_expansion(scandal::compile::EvidenceEvaluator::default_session()),
         )?;
-        assert_eq!(plan.plan.row_count(), ROWS as u64);
+        assert_eq!(plan.plan.estimated_physical_rows(), ROWS as u64);
         assert_rows(&fixture, &fixture.scan(&plan, &host_request)?, |_| true)?;
     }
     Ok(())
@@ -93,7 +93,7 @@ fn filtered_plan_prunes_refuted_strides_and_keeps_matching_rows() -> VortexResul
         file.as_ref(),
         &host_request.for_expansion(scandal::compile::EvidenceEvaluator::default_session()),
     )?;
-    assert_eq!(plan.plan.row_count(), (ROWS - 10_000) as u64);
+    assert_eq!(plan.plan.estimated_physical_rows(), (ROWS - 10_000) as u64);
     assert_eq!(plan.dynamic_zones_pruned, 0);
     assert_rows(&fixture, &fixture.scan(&plan, &host_request)?, |r| {
         r >= 15_000
@@ -128,7 +128,7 @@ fn expanded_zones_cover_retained_strides_in_both_open_modes() -> VortexResult<()
             let plan = fixture
                 .with_io(|io| fixture.block_on(layout.root().expand_files(&request, io, 1)))?;
             let expected = &[10_000_u64, 10_000, 5_003][first..];
-            assert_eq!(plan.row_count(), expected.iter().sum::<u64>());
+            assert_eq!(plan.estimated_physical_rows(), expected.iter().sum::<u64>());
             for grain in [ZoneGrain::Finest, ZoneGrain::Reorderable] {
                 let table = plan.zone_aggregates(std::slice::from_ref(&minimum), grain);
                 if expected.is_empty() {
@@ -160,7 +160,7 @@ fn plan_refuting_every_stride_scans_nothing() -> VortexResult<()> {
         file.as_ref(),
         &host_request.for_expansion(scandal::compile::EvidenceEvaluator::default_session()),
     )?;
-    assert_eq!(plan.plan.row_count(), 0);
+    assert_eq!(plan.plan.estimated_physical_rows(), 0);
     assert_rows(&fixture, &fixture.scan(&plan, &host_request)?, |_| false)?;
     Ok(())
 }
@@ -185,7 +185,7 @@ fn dynamic_pruning_is_counted_and_row_addresses_disable_pruning() -> VortexResul
     let request =
         base_request.for_expansion(scandal::compile::EvidenceEvaluator::default_session());
     let plan = fixture.plan(file.as_ref(), &request)?;
-    assert_eq!(plan.plan.row_count(), (ROWS - 10_000) as u64);
+    assert_eq!(plan.plan.estimated_physical_rows(), (ROWS - 10_000) as u64);
     assert_eq!(plan.dynamic_zones_pruned, 1);
 
     let addressed = base_request
@@ -195,7 +195,7 @@ fn dynamic_pruning_is_counted_and_row_addresses_disable_pruning() -> VortexResul
         })
         .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
     let plan = fixture.plan(file.as_ref(), &addressed)?;
-    assert_eq!(plan.plan.row_count(), ROWS as u64);
+    assert_eq!(plan.plan.estimated_physical_rows(), ROWS as u64);
     assert_rows(&fixture, &fixture.scan(&plan, &host_request)?, |r| {
         r >= 15_000
     })?;

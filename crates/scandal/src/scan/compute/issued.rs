@@ -148,8 +148,8 @@ impl IssuedCompute {
     }
 
     /// Logical starting row of the morsel.
-    pub const fn row_start(&self) -> u64 {
-        self.ready.row_start()
+    pub const fn delivery_row_start(&self) -> u64 {
+        self.ready.delivery_row_start()
     }
 
     /// Execute using the scan's session.

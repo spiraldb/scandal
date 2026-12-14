@@ -48,7 +48,7 @@ impl VortexZoneSource {
                 out.push(None);
                 continue;
             };
-            let Some(range) = bounds.range(z) else {
+            let Some(range) = bounds.zone_row_range(z) else {
                 out.push(None);
                 continue;
             };

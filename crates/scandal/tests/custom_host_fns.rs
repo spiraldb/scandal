@@ -1166,7 +1166,7 @@ fn duckdb_total_order_max_zero_io_when_nan_free_and_automatic_fallback_when_nan_
 
     let all_clean_zones = Arc::new(TestFloatZoneSource {
         bounds: ZoneBounds::Fixed {
-            zone_len: 4,
+            rows_per_zone: 4,
             row_count: 12,
         },
         zones: vec![
@@ -1256,7 +1256,7 @@ fn duckdb_total_order_max_zero_io_when_nan_free_and_automatic_fallback_when_nan_
 
     let mixed_zones = Arc::new(TestFloatZoneSource {
         bounds: ZoneBounds::Fixed {
-            zone_len: 4,
+            rows_per_zone: 4,
             row_count: 12,
         },
         zones: vec![

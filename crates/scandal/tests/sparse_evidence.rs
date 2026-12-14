@@ -63,7 +63,7 @@ impl LeafNode for SparseFile {
 impl ZoneSource for SparseFile {
     fn zone_bounds(&self) -> ZoneBounds {
         ZoneBounds::Fixed {
-            zone_len: 1,
+            rows_per_zone: 1,
             row_count: self.row_count(),
         }
     }

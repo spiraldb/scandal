@@ -199,7 +199,7 @@ struct DataFileKeyEvidence {
 impl ZoneSource for DataFileKeyEvidence {
     fn zone_bounds(&self) -> ZoneBounds {
         ZoneBounds::Fixed {
-            zone_len: self.row_count.max(1),
+            rows_per_zone: self.row_count.max(1),
             row_count: self.row_count,
         }
     }
@@ -345,9 +345,9 @@ impl IcebergSnapshotNode {
 
             let has_deletes = f.delete_source.is_some();
             let preserve_rows = has_deletes || !prune;
-            if preserve_rows && f.data_plan.has_exact_row_count() {
+            if preserve_rows && f.data_plan.has_exact_physical_rows() {
                 vortex_ensure!(
-                    f.data_plan.row_count() == f.row_count,
+                    f.data_plan.estimated_physical_rows() == f.row_count,
                     "Iceberg manifest and data plan disagree on physical row count"
                 );
             }
@@ -361,7 +361,8 @@ impl IcebergSnapshotNode {
             };
             if preserve_rows {
                 vortex_ensure!(
-                    data_plan.row_count() == f.row_count && data_plan.has_exact_row_count(),
+                    data_plan.estimated_physical_rows() == f.row_count
+                        && data_plan.has_exact_physical_rows(),
                     "Iceberg file lost its physical row coordinates during expansion"
                 );
             }
@@ -372,8 +373,10 @@ impl IcebergSnapshotNode {
 
             let node = match &f.delete_source {
                 Some(del) => {
-                    let validated =
-                        ValidatedDeleteSource::try_new(Arc::clone(del), data_plan.row_count())?;
+                    let validated = ValidatedDeleteSource::try_new(
+                        Arc::clone(del),
+                        data_plan.estimated_physical_rows(),
+                    )?;
                     Arc::new(Plan::Deleted {
                         data: data_plan,
                         deletes: validated,
@@ -402,11 +405,11 @@ impl LazyNode for IcebergSnapshotNode {
         LazyLayout::Opaque
     }
 
-    fn has_exact_row_count(&self) -> bool {
+    fn has_exact_physical_rows(&self) -> bool {
         true
     }
 
-    fn row_count(&self) -> u64 {
+    fn estimated_physical_rows(&self) -> u64 {
         self.row_count
     }
 

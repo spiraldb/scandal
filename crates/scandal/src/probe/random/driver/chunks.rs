@@ -12,7 +12,7 @@ use crate::plan::{
     DeleteSource, Plan, RowSequence, RowSet, RowSpan, SelectedPartition, ZoneSource,
 };
 
-use super::{ChunkDesc, RandomProbe, RandomProbeWave, RowAddress};
+use super::{ChunkDesc, ChunkRequest, RandomProbe, RandomProbeWave, ResolvedWave, RowCoordinates};
 
 #[derive(Debug)]
 struct ResolvedSpan {
@@ -133,7 +133,7 @@ impl FileEntry {
         zones: &mut Vec<(Arc<dyn ZoneSource>, u64)>,
         deletes: &mut Vec<(Arc<dyn DeleteSource>, u64)>,
     ) -> VortexResult<()> {
-        let range = span.rows();
+        let range = span.parent_row_range();
         match plan.as_ref() {
             Plan::WithFileMetadata { data, .. } | Plan::Indexed { data, .. } => {
                 self.visit(data, span, depth, rows, candidates, zones, deletes)?;
@@ -179,21 +179,24 @@ impl FileEntry {
             Plan::RowSequence(sequence) if !plan.is_proven_empty() => {
                 for part in sequence.selected(rows) {
                     let part = part?;
-                    let child_span = RowSpan::new(span.to_parent(part.span.rows()));
+                    let child_span =
+                        RowSpan::new(span.to_parent(part.parent_row_span.parent_row_range()));
                     let child = match sequence {
                         RowSequence::Stored(_) => part.materialize(None)?,
-                        RowSequence::OnDemand(_) => {
-                            self.resolve_deferred(&part, depth, child_span.rows().start)?
-                        }
+                        RowSequence::OnDemand(_) => self.resolve_deferred(
+                            &part,
+                            depth,
+                            child_span.parent_row_range().start,
+                        )?,
                     };
                     let local = candidates
                         .as_ref()
-                        .map(|rows| part.span.local_selection(rows));
+                        .map(|rows| part.parent_row_span.local_selection(rows));
                     self.visit(
                         &child,
                         child_span,
                         depth + 1,
-                        &part.rows,
+                        &part.local_rows,
                         local,
                         zones,
                         deletes,
@@ -237,74 +240,84 @@ impl FileEntry {
 }
 
 impl RandomProbe {
-    fn file_address(&self, addr: RowAddress) -> Option<(usize, u64)> {
-        if addr.is_global() {
-            if addr.local_row >= self.total_rows {
-                return None;
+    fn file_address(&self, addr: RowCoordinates) -> Option<(usize, u64)> {
+        match addr {
+            RowCoordinates::File {
+                file_index,
+                row_in_file,
+            } => {
+                let index = usize::try_from(file_index).ok()?;
+                (row_in_file < self.files.get(index)?.row_count).then_some((index, row_in_file))
             }
-            let index = self
-                .files
-                .partition_point(|f| f.global_row_start + f.row_count <= addr.local_row);
-            Some((index, addr.local_row - self.files[index].global_row_start))
-        } else {
-            let index = usize::try_from(addr.file_idx).ok()?;
-            (addr.local_row < self.files.get(index)?.row_count).then_some((index, addr.local_row))
+            RowCoordinates::Global { row_in_table } => {
+                if row_in_table >= self.total_rows {
+                    return None;
+                }
+                // The first exclusive end beyond this row skips any empty files.
+                let index = self
+                    .files
+                    .partition_point(|f| f.global_row_start + f.row_count <= row_in_table);
+                Some((index, row_in_table - self.files[index].global_row_start))
+            }
         }
     }
 
-    pub(super) fn resolve_wave_chunks(&mut self, wave: &RandomProbeWave) -> VortexResult<()> {
-        match wave {
-            RandomProbeWave::RowIds(addrs) => {
-                if self.files.len() == 1 && self.files[0].complete {
-                    return Ok(());
-                }
-                let mut misses: FxHashMap<usize, Vec<u64>> = FxHashMap::default();
-                for &addr in addrs {
-                    if let Some((fi, row)) = self.file_address(addr)
-                        && !self.files[fi].complete
-                        && self.files[fi].span_at(row).is_none()
-                    {
-                        misses.entry(fi).or_default().push(row);
-                    }
-                }
-                for (fi, rows) in misses {
-                    self.files[fi].resolve(&RowSet::from_indices(rows))?;
-                }
-            }
-            RandomProbeWave::Keys(_) if self.key_schema.is_some() => {
+    pub(super) fn resolve_wave_chunks(
+        &mut self,
+        wave: RandomProbeWave,
+    ) -> VortexResult<ResolvedWave> {
+        let addresses = match wave {
+            RandomProbeWave::RowIds(addresses) => addresses,
+            RandomProbeWave::Keys(keys) => {
                 for file in &mut self.files {
                     file.resolve_all()?;
                 }
+                return Ok(ResolvedWave::Keys(keys.into()));
             }
-            RandomProbeWave::Keys(_) => {}
-        }
-        Ok(())
-    }
-
-    pub(super) fn resolve_row_address(&self, addr: RowAddress) -> Option<(usize, usize, u64)> {
-        let (fi, row) = self.file_address(addr)?;
-        let file = &self.files[fi];
-        let ci = if file.complete
-            && file.chunks.len() == 1
-            && file.chunks[0].local_range == (0..file.row_count)
-        {
-            0
-        } else {
-            file.span_at(row)?.chunk?
         };
-        let chunk = &file.chunks[ci];
-        let local = row - chunk.local_range.start;
-        if chunk
-            .candidates
-            .as_ref()
-            .is_some_and(|rows| !rows.contains(local))
-            || chunk
-                .resolved_deleted
-                .as_ref()
-                .is_some_and(|del| del.contains(local))
-        {
-            return None;
+        let wave_len = addresses.len();
+        let mut by_file: FxHashMap<usize, Vec<(u64, u32)>> = FxHashMap::default();
+        for (index, address) in (0..=u32::MAX).zip(addresses) {
+            if let Some((file, row)) = self.file_address(address.into()) {
+                by_file.entry(file).or_default().push((row, index));
+            }
         }
-        Some((fi, ci, local))
+
+        let mut requests = Vec::with_capacity(wave_len);
+        for (file_idx, rows) in by_file {
+            let file = &mut self.files[file_idx];
+            if !file.complete {
+                let misses = rows
+                    .iter()
+                    .filter_map(|&(row, _)| file.span_at(row).is_none().then_some(row))
+                    .collect();
+                file.resolve(&RowSet::from_indices(misses))?;
+            }
+            for (row, request_idx) in rows {
+                let Some(chunk_idx) = file.span_at(row).and_then(|span| span.chunk) else {
+                    continue;
+                };
+                let chunk = &file.chunks[chunk_idx];
+                let local_row = row - chunk.local_range.start;
+                if chunk
+                    .candidates
+                    .as_ref()
+                    .is_none_or(|rows| rows.contains(local_row))
+                {
+                    requests.push(ChunkRequest {
+                        file_idx,
+                        chunk_idx,
+                        local_row,
+                        request_idx,
+                    });
+                }
+            }
+        }
+        requests.sort_unstable();
+        Ok(ResolvedWave::Rows {
+            wave_len,
+            requests: requests.into(),
+            next: 0,
+        })
     }
 }

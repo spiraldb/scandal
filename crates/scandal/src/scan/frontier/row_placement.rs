@@ -3,7 +3,7 @@
 
 use crate::plan::{Plan, RowDomain, RowSpan};
 use std::ops::Range;
-use vortex_error::{VortexResult, vortex_bail};
+use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) enum RowPlacement {
@@ -12,51 +12,65 @@ pub(crate) enum RowPlacement {
     ReversePending,
     Local(RowSpan),
     Root {
-        span: RowSpan,
-        reverse: Option<RowSpan>,
+        physical_span: RowSpan,
+        reverse_root_span: Option<RowSpan>,
     },
 }
 
 impl RowPlacement {
     pub(crate) fn root(start: u64, domain: RowDomain, reverse: bool) -> Self {
-        let Some(count) = domain.exact_count() else {
+        let Some(count) = domain.exact_rows() else {
             return if reverse {
                 Self::ReversePending
             } else {
                 Self::Pending
             };
         };
-        let span = RowSpan::new(start..start.saturating_add(count));
+        let physical_span = RowSpan::new(start..start.saturating_add(count));
         Self::Root {
-            span,
-            reverse: reverse.then_some(span),
+            physical_span,
+            reverse_root_span: reverse.then_some(physical_span),
         }
     }
 
-    pub(crate) fn count(self) -> Option<u64> {
+    fn placed_span(self) -> Option<RowSpan> {
         match self {
             Self::Pending | Self::ReversePending => None,
-            Self::Root { span, .. } | Self::Local(span) => Some(span.row_count()),
+            Self::Root { physical_span, .. } => Some(physical_span),
+            Self::Local(local_span) => Some(local_span),
         }
     }
 
-    pub(crate) fn physical(self) -> Range<u64> {
-        match self {
-            Self::Pending | Self::ReversePending => 0..0,
-            Self::Root { span, .. } | Self::Local(span) => span.rows(),
-        }
+    pub(crate) fn exact_physical_rows(self) -> Option<u64> {
+        self.placed_span().map(RowSpan::row_count)
     }
 
-    pub(crate) fn delivery(self) -> Range<u64> {
+    /// Local or root coordinates. Only a Root placement can bind a root index.
+    pub(crate) fn physical_row_range(self) -> Option<Range<u64>> {
+        self.placed_span().map(RowSpan::parent_row_range)
+    }
+
+    pub(crate) fn delivery_row_range(self) -> Option<Range<u64>> {
+        let physical = self.physical_row_range()?;
         if let Self::Root {
-            span,
-            reverse: Some(root),
+            reverse_root_span: Some(root),
+            ..
         } = self
         {
-            let local = RowSpan::new(root.to_local(span.rows()));
-            return root.to_parent(local.reversed(root.row_count()).rows());
+            let local_span = RowSpan::new(root.to_local(physical));
+            return Some(root.to_parent(local_span.reversed(root.row_count()).parent_row_range()));
         }
-        self.physical()
+        Some(physical)
+    }
+
+    pub(crate) fn require_delivery_row_range(self) -> VortexResult<Range<u64>> {
+        self.delivery_row_range()
+            .ok_or_else(|| vortex_err!("delivery requires a placed row span"))
+    }
+
+    pub(crate) fn require_physical_row_range(self) -> VortexResult<Range<u64>> {
+        self.physical_row_range()
+            .ok_or_else(|| vortex_err!("physical positions are still unknown"))
     }
 
     pub(super) fn reversed(self) -> bool {
@@ -64,7 +78,7 @@ impl RowPlacement {
             self,
             Self::ReversePending
                 | Self::Root {
-                    reverse: Some(_),
+                    reverse_root_span: Some(_),
                     ..
                 }
         )
@@ -74,17 +88,21 @@ impl RowPlacement {
         let Some(local) = local else {
             return Ok(Self::Pending);
         };
-        let parent = match self {
-            Self::Pending | Self::ReversePending => vortex_bail!("partition has no placed parent"),
-            Self::Root { span, .. } | Self::Local(span) => span,
-        };
-        if local.rows().end > parent.row_count() {
+        let parent = self
+            .placed_span()
+            .ok_or_else(|| vortex_err!("partition has no placed parent"))?;
+        if local.parent_row_range().end > parent.row_count() {
             vortex_bail!("partition exceeds the physical row address space");
         }
-        let span = RowSpan::new(parent.to_parent(local.rows()));
+        let physical_span = RowSpan::new(parent.to_parent(local.parent_row_range()));
         Ok(match self {
-            Self::Root { reverse, .. } => Self::Root { span, reverse },
-            _ => Self::Local(span),
+            Self::Root {
+                reverse_root_span, ..
+            } => Self::Root {
+                physical_span,
+                reverse_root_span,
+            },
+            _ => Self::Local(physical_span),
         })
     }
 
@@ -92,10 +110,10 @@ impl RowPlacement {
     /// inherit a stronger extent from the directory's validated seams.
     pub(crate) fn check_discovery(self, descriptor: &Plan, opened: &Plan) -> VortexResult<()> {
         let expected = self
-            .count()
-            .or_else(|| descriptor.row_domain().exact_count());
+            .exact_physical_rows()
+            .or_else(|| descriptor.row_domain().exact_rows());
         if let Some(expected) = expected
-            && let Some(actual) = opened.row_domain().exact_count()
+            && let Some(actual) = opened.row_domain().exact_rows()
             && actual != expected
         {
             vortex_bail!("discovery changed physical extent from {expected} to {actual}");
@@ -106,28 +124,72 @@ impl RowPlacement {
     /// A pruned child retires its original span. A compacting expansion
     /// without positional demand may instead start a new local domain.
     pub(crate) fn resolve(&mut self, plan: &Plan, required: bool) -> VortexResult<()> {
-        let count = plan.row_domain().exact_count();
+        let count = plan.row_domain().exact_rows();
         // A schema projection or window may hide the raw metadata operation.
         // An exact parent still places the lazy child until expansion supplies
         // its own extent. Never manufacture positions for a directory with
         // unknown internal seams.
-        if count.is_none() && self.count().is_some() && plan.lazy_layout().is_some() {
+        if count.is_none() && self.exact_physical_rows().is_some() && plan.lazy_layout().is_some() {
             return Ok(());
         }
         if count == Some(0) {
+            // A known seam survives pruning. Without one, only the empty
+            // local result is known, never a position in the root.
+            if self.placed_span().is_none() {
+                *self = Self::Local(RowSpan::new(0..0));
+            }
             return Ok(());
         }
-        if let Self::Root { span, .. } | Self::Local(span) = *self {
+        if let Some(physical_span) = self.placed_span() {
             if required {
-                return plan.check_extent(span.row_count());
+                return plan.check_extent(physical_span.row_count());
             }
-            if count == Some(span.row_count()) {
+            if count == Some(physical_span.row_count()) {
                 return Ok(());
             }
         } else if required {
             vortex_bail!("position-dependent scan requires an exact physical placement");
         }
         *self = count.map_or(Self::Pending, |n| Self::Local(RowSpan::new(0..n)));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plan::RowIdLeaf;
+
+    #[test]
+    fn reverse_reflection_preserves_seams_through_pruning_and_compaction() -> VortexResult<()> {
+        let root = RowPlacement::root(40, RowDomain::Exact(100), true);
+        let parent = root.child(Some(RowSpan::new(10..60)))?;
+        let mut child = parent.child(Some(RowSpan::new(10..20)))?;
+        assert_eq!(child.physical_row_range(), Some(60..70));
+        assert_eq!(child.delivery_row_range(), Some(110..120));
+
+        let compacted = RowIdLeaf::new(0, 2).into_plan();
+        let empty = Plan::Empty {
+            dtype: compacted.dtype().clone(),
+        };
+        child.resolve(&empty, true)?;
+        assert_eq!(child.delivery_row_range(), Some(110..120));
+        assert!(child.resolve(&compacted, true).is_err());
+        child.resolve(&compacted, false)?;
+        assert!(matches!(child, RowPlacement::Local(_)));
+        assert_eq!(child.physical_row_range(), Some(0..2));
+        assert_eq!(child.delivery_row_range(), Some(0..2));
+
+        for reverse in [false, true] {
+            let mut pending = RowPlacement::root(40, RowDomain::Estimated(0), reverse);
+            assert_eq!(pending.physical_row_range(), None);
+            assert_eq!(pending.delivery_row_range(), None);
+            assert!(pending.resolve(&compacted, true).is_err());
+            pending.resolve(&empty, false)?;
+            assert!(matches!(pending, RowPlacement::Local(_)));
+            assert_eq!(pending.physical_row_range(), Some(0..0));
+            assert_eq!(pending.delivery_row_range(), Some(0..0));
+        }
         Ok(())
     }
 }

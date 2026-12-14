@@ -14,7 +14,7 @@ use scandal::io::{IoLimits, IoScheduler};
 use scandal::kernel::LateMaterializationMode;
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{OrderMode, Scan, WorkerProgress};
-use scandal::plan::{ListMapping, PartitionIndex, PartitionSource, Plan, RowIdLeaf};
+use scandal::plan::{ListMapping, PartitionRowIndex, PartitionSource, Plan, RowIdLeaf};
 
 static ELEMENT_DTYPE: DType = DType::Primitive(PType::U64, Nullability::NonNullable);
 
@@ -25,11 +25,11 @@ struct SparseElements {
 }
 
 impl PartitionSource for SparseElements {
-    fn region_count(&self) -> usize {
+    fn partition_count(&self) -> usize {
         4096
     }
 
-    fn positions(&self) -> Option<&dyn PartitionIndex> {
+    fn row_index(&self) -> Option<&dyn PartitionRowIndex> {
         Some(self)
     }
 
@@ -48,9 +48,9 @@ impl PartitionSource for SparseElements {
     }
 }
 
-impl PartitionIndex for SparseElements {
+impl PartitionRowIndex for SparseElements {
     fn row_count(&self) -> u64 {
-        self.region_count() as u64 * 4
+        self.partition_count() as u64 * 4
     }
 
     fn child_row_range(&self, idx: usize) -> Range<u64> {

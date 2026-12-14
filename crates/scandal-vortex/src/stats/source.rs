@@ -293,7 +293,7 @@ impl ZoneSource for VortexZoneSource {
 
     fn zone_bounds(&self) -> ZoneBounds {
         ZoneBounds::Fixed {
-            zone_len: self.zone_len,
+            rows_per_zone: self.zone_len,
             row_count: self.row_count,
         }
     }
@@ -516,7 +516,7 @@ impl ZoneSource for VortexZoneSource {
                 return Ok(live
                     .ordinals()
                     .map(|z| {
-                        let range = bounds.range(z)?;
+                        let range = bounds.zone_row_range(z)?;
                         req.try_satisfy_from_zone_stats(None, range.end - range.start, None)
                     })
                     .collect());
@@ -583,7 +583,7 @@ impl ZoneSource for VortexZoneSource {
 
             let mut out = Vec::with_capacity(n);
             for z in live.ordinals() {
-                let Some(range) = bounds.range(z) else {
+                let Some(range) = bounds.zone_row_range(z) else {
                     out.push(None);
                     continue;
                 };
@@ -820,7 +820,7 @@ impl ZoneSource for VortexFileZoneSource {
 
     fn zone_bounds(&self) -> ZoneBounds {
         ZoneBounds::Fixed {
-            zone_len: self.row_count.max(1),
+            rows_per_zone: self.row_count.max(1),
             row_count: self.row_count,
         }
     }

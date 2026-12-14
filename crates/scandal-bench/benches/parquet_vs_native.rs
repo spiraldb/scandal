@@ -1390,9 +1390,9 @@ fn collect_announce_reads(
             }
         }
         Plan::Dict { codes, values, .. } => {
-            let c_rows = RowSet::from_range(0..codes.row_count());
+            let c_rows = RowSet::from_range(0..codes.estimated_physical_rows());
             collect_leaf_reads(codes, &c_rows, out);
-            let v_rows = RowSet::from_range(0..values.row_count());
+            let v_rows = RowSet::from_range(0..values.estimated_physical_rows());
             collect_leaf_reads(values, &v_rows, out);
         }
         _ => {}
@@ -1405,7 +1405,7 @@ fn collect_leaf_reads(plan: &Plan, rows: &RowSet, out: &mut Vec<IoRequest>) {
         Plan::Leaf(leaf) => leaf.reads(rows, out),
         Plan::Dict { codes, values, .. } => {
             collect_leaf_reads(codes, rows, out);
-            let v_rows = RowSet::from_range(0..values.row_count());
+            let v_rows = RowSet::from_range(0..values.estimated_physical_rows());
             collect_leaf_reads(values, &v_rows, out);
         }
         _ => {}

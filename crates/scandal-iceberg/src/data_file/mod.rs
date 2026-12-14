@@ -113,12 +113,14 @@ impl IcebergDataFile {
             return Ok(inner);
         }
         let opened = self.format.open(&self.object, io).await?;
-        if opened.row_count() != self.bounds.row_count {
+        if opened.has_exact_physical_rows()
+            && opened.estimated_physical_rows() != self.bounds.row_count
+        {
             vortex_bail!(
                 "Iceberg manifest lists {} rows but the {} data file holds {}",
                 self.bounds.row_count,
                 self.format.name(),
-                opened.row_count()
+                opened.estimated_physical_rows()
             );
         }
         // A missing name can be a rename or a field with a non-null initial
@@ -144,7 +146,11 @@ impl IcebergDataFile {
     ) -> VortexResult<Arc<Plan>> {
         let inner = Arc::clone(self.inner(io).await?);
         let request = request
-            .bind_file_deletes(deletes.source(&self.deletion_vector), inner.row_count(), io)
+            .bind_file_deletes(
+                deletes.source(&self.deletion_vector),
+                self.bounds.row_count,
+                io,
+            )
             .await?;
         request.expand_table_file(self.dtype(), &inner, io).await
     }
@@ -172,7 +178,7 @@ impl LazyNode for IcebergDataFile {
         LazyLayout::Opaque
     }
 
-    fn has_exact_row_count(&self) -> bool {
+    fn has_exact_physical_rows(&self) -> bool {
         true
     }
 
@@ -180,7 +186,7 @@ impl LazyNode for IcebergDataFile {
         &self.bounds.dtype
     }
 
-    fn row_count(&self) -> u64 {
+    fn estimated_physical_rows(&self) -> u64 {
         self.bounds.row_count
     }
 

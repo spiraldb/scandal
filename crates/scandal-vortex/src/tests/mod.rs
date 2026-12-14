@@ -268,7 +268,7 @@ fn e2e_scan_real_vortex_file_with_lazy_projection() -> VortexResult<()> {
             tbl_vxf.segment_source(),
             Arc::clone(tbl_vxf.footer().segment_map()),
         )?;
-        assert_eq!(tbl_plan.row_count(), 4);
+        assert_eq!(tbl_plan.estimated_physical_rows(), 4);
 
         // Project ONLY columns 0 ("a") and 2 ("c"), skipping column 1 ("b")!
         let proj = ColMask::from_indices(vec![FieldId(0), FieldId(2)]);
@@ -707,9 +707,9 @@ fn vortex_zero_io_aggregates_and_zoned_pruning() -> VortexResult<()> {
             }
         };
         assert!(
-            pruned_plan.row_count() <= 8_192,
+            pruned_plan.estimated_physical_rows() <= 8_192,
             "expected 3 of 4 zones pruned, got row_count={}",
-            pruned_plan.row_count()
+            pruned_plan.estimated_physical_rows()
         );
         let scan_flt = Scan::open_with_scheduler(
             pruned_plan,

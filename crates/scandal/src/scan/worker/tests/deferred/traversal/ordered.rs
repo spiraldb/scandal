@@ -154,7 +154,7 @@ fn ordered_handoff(mode: OrderMode, limit: Option<usize>, replace_peer: bool) ->
         }
     }
     assert!(buffer.buffered_bytes() >= buffer.reorder_ceiling_bytes());
-    assert_eq!(buffer.next_expected_row(), 0);
+    assert_eq!(buffer.next_delivery_row(), 0);
     let wait = parked_peer.expect("peer blocked behind the missing head");
     let mut replacement = if replace_peer {
         drop(owner);
@@ -169,7 +169,7 @@ fn ordered_handoff(mode: OrderMode, limit: Option<usize>, replace_peer: bool) ->
             WorkerProgress::Yield => continue,
             WorkerProgress::Blocked(wait) => {
                 assert!(buffer.buffered_bytes() >= buffer.reorder_ceiling_bytes());
-                assert_eq!(buffer.next_expected_row(), 0);
+                assert_eq!(buffer.next_delivery_row(), 0);
                 let notice = Arc::new(Notice::default());
                 let Some(registration) = wait.register_scoped(Waker::from(notice.clone())) else {
                     continue;
@@ -203,10 +203,10 @@ fn ordered_handoff(mode: OrderMode, limit: Option<usize>, replace_peer: bool) ->
 struct OneChild(Arc<Plan>, u64);
 
 impl PartitionSource for OneChild {
-    fn region_count(&self) -> usize {
+    fn partition_count(&self) -> usize {
         1
     }
-    fn positions(&self) -> Option<&dyn PartitionIndex> {
+    fn row_index(&self) -> Option<&dyn PartitionRowIndex> {
         Some(self)
     }
     fn dtype(&self) -> &DType {
@@ -218,7 +218,7 @@ impl PartitionSource for OneChild {
     }
 }
 
-impl PartitionIndex for OneChild {
+impl PartitionRowIndex for OneChild {
     fn row_count(&self) -> u64 {
         self.1
     }
@@ -261,10 +261,10 @@ impl LazyNode for Chunk {
         crate::plan::LazyLayout::InFile
     }
 
-    fn row_count(&self) -> u64 {
-        self.0.row_count()
+    fn estimated_physical_rows(&self) -> u64 {
+        self.0.estimated_physical_rows()
     }
-    fn has_exact_row_count(&self) -> bool {
+    fn has_exact_physical_rows(&self) -> bool {
         true
     }
     fn dtype(&self) -> &DType {

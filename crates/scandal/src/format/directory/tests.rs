@@ -41,11 +41,11 @@ impl LazyNode for StubFile {
         self.reusable
     }
 
-    fn has_exact_row_count(&self) -> bool {
+    fn has_exact_physical_rows(&self) -> bool {
         true
     }
 
-    fn row_count(&self) -> u64 {
+    fn estimated_physical_rows(&self) -> u64 {
         self.rows
     }
 
@@ -258,7 +258,7 @@ fn unopened_files_open_on_expand_and_are_kept() -> VortexResult<()> {
         );
     }
     let plan = directory.into_plan()?;
-    assert_eq!(plan.row_count(), 40);
+    assert_eq!(plan.estimated_physical_rows(), 40);
 
     let expanded = expand(&plan, &kept)?;
     assert!(matches!(expanded.as_ref(), Plan::Empty { .. }));
