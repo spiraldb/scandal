@@ -94,7 +94,10 @@ impl SubtreeContext {
             return;
         }
         match plan.as_ref() {
-            Plan::RowSequence(_) | Plan::Indexed { .. } | Plan::Deleted { .. } => return,
+            Plan::RowSequence(_)
+            | Plan::WithFileMetadata { .. }
+            | Plan::Indexed { .. }
+            | Plan::Deleted { .. } => return,
             Plan::Lazy(node)
                 if !root_deletes
                     && (matches!(

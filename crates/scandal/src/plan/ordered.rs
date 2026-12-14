@@ -88,7 +88,9 @@ impl Prefix {
             return Ok(None);
         }
         match plan.as_ref() {
-            Plan::Indexed { data, .. } => self.visit(data, rows),
+            Plan::WithFileMetadata { data, .. } | Plan::Indexed { data, .. } => {
+                self.visit(data, rows)
+            }
             Plan::Deleted { data, deletes } => {
                 let Some(bounds) = rows.bounds() else {
                     return Ok(None);

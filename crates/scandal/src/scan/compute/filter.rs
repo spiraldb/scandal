@@ -28,7 +28,9 @@ use super::{
 pub(crate) fn plan_is_rowgroup_granular(plan: &Plan) -> bool {
     match plan {
         Plan::Leaf(l) => l.prefers_full_span_eval(),
-        Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => plan_is_rowgroup_granular(data),
+        Plan::WithFileMetadata { data, .. }
+        | Plan::Indexed { data, .. }
+        | Plan::Deleted { data, .. } => plan_is_rowgroup_granular(data),
         Plan::Dict { codes, .. } => plan_is_rowgroup_granular(codes),
         _ => false,
     }

@@ -150,6 +150,8 @@ impl SchemaProjection {
             );
         }
         match plan.as_ref() {
+            // Only apply_file can certify the request still preserves file positions.
+            Plan::WithFileMetadata { data, .. } => self.apply(data),
             Plan::Lazy(node) if self.mappings.is_some() => {
                 Ok(Arc::new(Plan::Lazy(self.project_node(Arc::clone(node)))))
             }

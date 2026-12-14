@@ -80,7 +80,9 @@ pub(super) fn resolve_lists(
     }
     match plan {
         Plan::Leaf(_) | Plan::Nested(_) | Plan::Lazy(_) | Plan::Empty { .. } => Ok(false),
-        Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => resolve_lists(
+        Plan::WithFileMetadata { data, .. }
+        | Plan::Indexed { data, .. }
+        | Plan::Deleted { data, .. } => resolve_lists(
             state, runtime, data, rows, masks, plan_path, is_root, bufs, exec_ctx,
         ),
         Plan::Struct { fields, row_count } => {

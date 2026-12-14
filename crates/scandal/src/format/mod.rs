@@ -34,7 +34,7 @@ use futures::future::BoxFuture;
 use vortex_error::VortexResult;
 
 pub use self::directory::{Directory, FileCatalog, FileSchema, KeepOpened};
-pub use self::file_plan::FilePlan;
+pub use self::file_plan::{FilePlan, FileZoneMetadata, FileZoneSource};
 pub use self::index::{IndexProbeCounters, IndexProbeCounts};
 pub use self::layout::Layout;
 pub use self::parts::PlanPart;

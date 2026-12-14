@@ -20,7 +20,9 @@ impl ReadGoal {
         match plan {
             Plan::Nested(_) => true,
             Plan::Leaf(_) => false,
-            Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => visit(data, masks),
+            Plan::WithFileMetadata { data, .. }
+            | Plan::Indexed { data, .. }
+            | Plan::Deleted { data, .. } => visit(data, masks),
             Plan::Dict { codes, values, .. } => {
                 visit(codes, &[FieldMask::All]) || visit(values, masks)
             }

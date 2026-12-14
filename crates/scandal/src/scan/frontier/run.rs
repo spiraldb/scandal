@@ -482,7 +482,7 @@ impl PartitionRun {
         let sequence = self.source.children()?;
         let node = match sequence {
             RowSequence::Stored(children) => {
-                let Plan::Lazy(node) = children[physical_index].as_ref() else {
+                let Plan::Lazy(node) = children[physical_index].execution_data().as_ref() else {
                     return None;
                 };
                 Arc::clone(node)

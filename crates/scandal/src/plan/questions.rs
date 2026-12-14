@@ -9,7 +9,7 @@ use super::{
     AggRequest, EvidenceSource, FieldId, LazyNode, MetadataRequest, Plan, RowSequence, ValueBound,
     ZoneSelection,
 };
-use crate::format::{ZoneAnswers, ZoneGrain};
+use crate::format::{FileZoneMetadata, ZoneAnswers, ZoneGrain};
 
 #[cfg(test)]
 mod tests;
@@ -20,6 +20,7 @@ mod tests;
 #[derive(Clone, Copy)]
 pub enum EvidenceView<'a> {
     Footer(&'a dyn LazyNode),
+    FileMetadata(&'a FileZoneMetadata),
     Indexed {
         data: &'a Plan,
         source: &'a dyn EvidenceSource,
@@ -36,6 +37,9 @@ impl Plan {
     pub fn evidence(&self) -> EvidenceView<'_> {
         match self {
             Self::Lazy(node) => EvidenceView::Footer(node.as_ref()),
+            Self::WithFileMetadata { data, metadata } if metadata.describes(data) => {
+                EvidenceView::FileMetadata(metadata)
+            }
             Self::Indexed { data, evidence } => EvidenceView::Indexed {
                 data,
                 source: evidence.as_ref(),
@@ -72,6 +76,9 @@ impl Plan {
     ) -> Option<ZoneAnswers> {
         let rows = self.row_domain().exact_count()?;
         match self.evidence() {
+            EvidenceView::FileMetadata(metadata) => metadata
+                .zone_aggregates(requests, grain)
+                .filter(|answers| answers.covers(requests, rows)),
             EvidenceView::Footer(node) => node
                 .zone_aggregates(requests, grain)
                 .filter(|answers| answers.covers(requests, rows)),
@@ -94,6 +101,7 @@ impl Plan {
     #[must_use]
     pub fn has_membership_index(&self, column: FieldId) -> bool {
         match self.evidence() {
+            EvidenceView::FileMetadata(metadata) => metadata.has_membership_index(column),
             EvidenceView::Footer(node) => node.has_membership_index(column),
             EvidenceView::Partitions(children) => children
                 .iter()

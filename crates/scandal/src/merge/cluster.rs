@@ -94,7 +94,9 @@ impl ZoneClusterPlanner {
                     && child.dtype() == children.dtype()
                     && Self::can_splice(child, &(rows.start - span.start..rows.end - span.start))
             }
-            Plan::Indexed { data, .. } => Self::can_splice(data, rows),
+            Plan::WithFileMetadata { data, .. } | Plan::Indexed { data, .. } => {
+                Self::can_splice(data, rows)
+            }
             Plan::Deleted { data, deletes } => {
                 let visible = match deletes.preloaded() {
                     PreloadedDeletes::Excluded(mask) => !mask.overlaps_range(rows.clone()),

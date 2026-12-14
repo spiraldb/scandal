@@ -26,7 +26,9 @@ impl Probe {
 pub(super) fn unwrap_top_struct(plan: &Plan) -> Option<&Arc<dyn FieldTable>> {
     match plan {
         Plan::Struct { fields, .. } => Some(fields),
-        Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => unwrap_top_struct(data),
+        Plan::WithFileMetadata { data, .. }
+        | Plan::Indexed { data, .. }
+        | Plan::Deleted { data, .. } => unwrap_top_struct(data),
         _ => None,
     }
 }

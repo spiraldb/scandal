@@ -1172,7 +1172,7 @@ fn execute_single_filter_step(
 
 fn peel_indexed(plan: &Arc<Plan>) -> Arc<Plan> {
     let mut cur = plan;
-    while let Plan::Indexed { data, .. } = cur.as_ref() {
+    while let Plan::Indexed { data, .. } | Plan::WithFileMetadata { data, .. } = cur.as_ref() {
         cur = data;
     }
     Arc::clone(cur)

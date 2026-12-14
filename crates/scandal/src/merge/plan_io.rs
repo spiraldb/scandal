@@ -34,7 +34,7 @@ impl MergePlanIo {
     pub(crate) fn check_root(mut plan: &Plan) -> VortexResult<()> {
         loop {
             match plan {
-                Plan::Indexed { data, .. } => plan = data,
+                Plan::WithFileMetadata { data, .. } | Plan::Indexed { data, .. } => plan = data,
                 Plan::Deleted { data, deletes } => {
                     if matches!(deletes.preloaded(), PreloadedDeletes::Lazy) {
                         vortex_bail!("Merge requires preloaded deletes before resolving winners");
@@ -81,7 +81,9 @@ impl MergePlanIo {
         }
         match plan {
             Plan::Leaf(leaf) => leaf.reads(rows, out),
-            Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
+            Plan::WithFileMetadata { data, .. }
+            | Plan::Indexed { data, .. }
+            | Plan::Deleted { data, .. } => {
                 Self::collect_plan_reads(data, rows, cols, include_struct_validity, out)?;
             }
             Plan::Struct { fields, .. } => {
@@ -169,18 +171,18 @@ impl MergePlanIo {
                 }
                 Ok(())
             }
-            Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
-                Self::decode_projected_col_chunks(
-                    data,
-                    rows,
-                    proj_fids,
-                    col_mask,
-                    bufs,
-                    canonical_slots,
-                    col_cache,
-                    out_cols,
-                )
-            }
+            Plan::WithFileMetadata { data, .. }
+            | Plan::Indexed { data, .. }
+            | Plan::Deleted { data, .. } => Self::decode_projected_col_chunks(
+                data,
+                rows,
+                proj_fids,
+                col_mask,
+                bufs,
+                canonical_slots,
+                col_cache,
+                out_cols,
+            ),
             Plan::Struct { fields, .. } => {
                 let masks = col_mask.to_field_masks(fields.dtype());
                 let projected = fields.fields(&masks)?;
@@ -272,14 +274,16 @@ impl MergePlanIo {
             Plan::Deleted { .. } => {
                 vortex_bail!("Merge cannot align deletes nested inside a column")
             }
-            Plan::Indexed { data, .. } => Self::decode_scalar_col_chunks(
-                data,
-                rows,
-                bufs,
-                canonical_slots,
-                col_cache,
-                out_chunks,
-            ),
+            Plan::WithFileMetadata { data, .. } | Plan::Indexed { data, .. } => {
+                Self::decode_scalar_col_chunks(
+                    data,
+                    rows,
+                    bufs,
+                    canonical_slots,
+                    col_cache,
+                    out_chunks,
+                )
+            }
             Plan::Dict { codes, values, .. } => {
                 let mut code_chunks = Vec::new();
                 Self::decode_scalar_col_chunks(
@@ -483,7 +487,9 @@ impl MergePlanIo {
             return Ok(None);
         }
         match plan {
-            Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
+            Plan::WithFileMetadata { data, .. }
+            | Plan::Indexed { data, .. }
+            | Plan::Deleted { data, .. } => {
                 Self::decode_struct_validity(data, rows, bufs, canonical_slots, col_cache, exec_ctx)
             }
             Plan::Struct { fields, .. } => {

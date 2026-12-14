@@ -32,7 +32,15 @@ impl SchemaProjection {
         })
     }
 
-    fn unchanged_column(&self, column: FieldId) -> Option<FieldId> {
+    pub(crate) fn rebind_zones(
+        &self,
+        requests: &[MetadataRequest],
+    ) -> Option<Vec<MetadataRequest>> {
+        MetadataRequest::shared_physical_field(requests, &self.table)?;
+        requests.iter().map(|r| self.rebind(r)).collect()
+    }
+
+    pub(crate) fn unchanged_column(&self, column: FieldId) -> Option<FieldId> {
         let physical = &self.physical;
         if self.table.is_nullable() || physical.is_nullable() {
             return None;
@@ -121,12 +129,8 @@ impl LazyNode for ProjectedNode {
         requests: &[MetadataRequest],
         grain: ZoneGrain,
     ) -> Option<ZoneAnswers> {
-        MetadataRequest::shared_physical_field(requests, &self.projection.table)?;
-        let rebound = requests
-            .iter()
-            .map(|r| self.projection.rebind(r))
-            .collect::<Option<Vec<_>>>()?;
-        self.input.zone_aggregates(&rebound, grain)
+        self.input
+            .zone_aggregates(&self.projection.rebind_zones(requests)?, grain)
     }
 
     fn is_reusable_metadata(&self) -> bool {

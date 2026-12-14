@@ -93,7 +93,7 @@ pub(crate) fn try_resolve_unnest_list_target(
 }
 
 fn peel_wrappers(mut plan: Arc<Plan>) -> Arc<Plan> {
-    while let Plan::Indexed { data, .. } = plan.as_ref() {
+    while let Plan::Indexed { data, .. } | Plan::WithFileMetadata { data, .. } = plan.as_ref() {
         plan = Arc::clone(data);
     }
     plan
@@ -102,7 +102,9 @@ fn peel_wrappers(mut plan: Arc<Plan>) -> Arc<Plan> {
 fn plan_contains_deleted(plan: &Plan) -> bool {
     match plan {
         Plan::Deleted { .. } => true,
-        Plan::Indexed { data, .. } => plan_contains_deleted(data),
+        Plan::WithFileMetadata { data, .. } | Plan::Indexed { data, .. } => {
+            plan_contains_deleted(data)
+        }
         Plan::Dict { codes, values, .. } => {
             plan_contains_deleted(codes) || plan_contains_deleted(values)
         }

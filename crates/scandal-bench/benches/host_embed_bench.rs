@@ -1257,7 +1257,7 @@ async fn open_vortex_zoned_plan_sans_io(
     };
 
     let base = match raw_plan.as_ref() {
-        Plan::Indexed { data, .. } => data,
+        Plan::WithFileMetadata { data, .. } | Plan::Indexed { data, .. } => data,
         _ => &raw_plan,
     };
     if let Plan::RowSequence(scandal::plan::RowSequence::Stored(children)) = base.as_ref() {
@@ -2540,7 +2540,7 @@ async fn ensure_s7_four_format_files(
 
 fn attach_dv_to_plan(plan: &Arc<Plan>, dv: &RowSet) -> Arc<Plan> {
     let base = match plan.as_ref() {
-        Plan::Indexed { data, .. } => data,
+        Plan::WithFileMetadata { data, .. } | Plan::Indexed { data, .. } => data,
         _ => plan,
     };
     if let Plan::RowSequence(scandal::plan::RowSequence::Stored(children)) = base.as_ref() {
@@ -2660,7 +2660,9 @@ fn collect_leaf_requests(
                 collect_inner_leaf(&child, &rows, out);
             }
         }
-        Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
+        Plan::WithFileMetadata { data, .. }
+        | Plan::Indexed { data, .. }
+        | Plan::Deleted { data, .. } => {
             collect_leaf_requests(data, cols, out)?;
         }
         Plan::RowSequence(scandal::plan::RowSequence::Stored(children)) => {

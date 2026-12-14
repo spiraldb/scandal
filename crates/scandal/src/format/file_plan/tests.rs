@@ -1,0 +1,241 @@
+use std::sync::Arc;
+
+use futures::future::BoxFuture;
+use vortex_array::IntoArray;
+use vortex_array::aggregate_fn::fns::null_count::NullCount;
+use vortex_array::aggregate_fn::{AggregateFnVTableExt, EmptyOptions};
+use vortex_array::arrays::ConstantArray;
+use vortex_array::dtype::{DType, Nullability, PType};
+use vortex_array::scalar::Scalar;
+use vortex_error::VortexResult;
+
+use super::FilePlan;
+use crate::compile::{Blueprint, EvidenceEvaluator};
+use crate::format::{ScanNeeds, ScanRequest, ScanSpec, ZoneAnswers, ZoneGrain};
+use crate::io::{IoLimits, IoScheduler};
+use crate::plan::{
+    AggRequest, ConstantLeaf, EvidenceView, FieldId, IoCx, LazyLayout, LazyNode, MetadataRequest,
+    Plan, RowSet, SchemaProjection,
+};
+use crate::scan::{OrderMode, Progress, Scan};
+use crate::split::{ResolvedDeleteSource, WindowedPlan};
+
+const KEY: DType = DType::Primitive(PType::I64, Nullability::NonNullable);
+
+#[derive(Debug)]
+struct Footer {
+    dtype: DType,
+    lengths: Vec<u64>,
+}
+
+impl LazyNode for Footer {
+    fn layout(&self) -> LazyLayout<'_> {
+        LazyLayout::Opaque
+    }
+
+    fn row_count(&self) -> u64 {
+        4
+    }
+
+    fn has_exact_row_count(&self) -> bool {
+        true
+    }
+
+    fn dtype(&self) -> &DType {
+        &self.dtype
+    }
+
+    fn has_membership_index(&self, column: FieldId) -> bool {
+        column == FieldId(0)
+    }
+
+    fn exact_summary(&self, request: &AggRequest) -> Option<Scalar> {
+        request.is_row_count().then(|| Scalar::from(4_u64))
+    }
+
+    fn zone_aggregates(&self, requests: &[MetadataRequest], _: ZoneGrain) -> Option<ZoneAnswers> {
+        if MetadataRequest::shared_physical_field(requests, &self.dtype)? != FieldId(0) {
+            return None;
+        }
+        let count = Scalar::from(0_u64).into_nullable();
+        Some(ZoneAnswers {
+            rows: self.lengths.iter().copied().collect(),
+            columns: vec![ConstantArray::new(count, self.lengths.len()).into_array()],
+            fine: true,
+        })
+    }
+
+    fn expand<'a>(
+        &'a self,
+        _: &'a ScanRequest,
+        _: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
+        unreachable!("metadata lookup and projection must never open a file")
+    }
+}
+
+fn spec(dtype: &DType, positional: bool) -> ScanSpec {
+    ScanSpec::new(Arc::new(Blueprint::project_all(dtype, None))).with_needs(ScanNeeds {
+        row_address: positional,
+        finest_zones: vec![FieldId(0)],
+        ..ScanNeeds::default()
+    })
+}
+
+fn footer(dtype: DType) -> Arc<dyn LazyNode> {
+    Arc::new(Footer {
+        dtype,
+        lengths: vec![1, 3],
+    })
+}
+
+fn rows() -> Arc<Plan> {
+    let part = |n: i64| ConstantLeaf::new(Scalar::from(n), 2).into_plan();
+    Plan::from_partitions(KEY, vec![part(1), part(2)])
+}
+
+#[test]
+fn file_answers_stay_with_the_original_rows_and_execution_visits_only_data() -> VortexResult<()> {
+    let spec = spec(&KEY, true);
+    let request = spec
+        .clone()
+        .into_request(EvidenceEvaluator::default_session());
+    let mut plan = FilePlan::new(rows())
+        .with_file_zones(&request, || footer(KEY))
+        .plan;
+    let questions = [MetadataRequest::Exact(AggRequest::root(
+        KEY,
+        NullCount.bind(EmptyOptions),
+    ))];
+    let ask = |p: &Plan| p.zone_aggregates(&questions, ZoneGrain::Finest);
+    assert!(matches!(plan.evidence(), EvidenceView::FileMetadata(_)));
+    assert!(plan.has_membership_index(FieldId(0)));
+    assert!(plan.exact_summary(&AggRequest::row_count()).is_none());
+    assert!(!plan.has_lazy_nodes());
+    assert!(!plan.needs_file_permit());
+    assert_eq!(plan.work_units(), 2);
+    let mut splitter = Scan::splitter(Arc::clone(&plan), 2).with_child_sources(["first", "second"]);
+    let crate::split::SplitProgress::Done(splits) = splitter.step()? else {
+        panic!("resident data blocked on an open")
+    };
+    assert_eq!(splitter.stats().lazy_expansions, 0);
+    assert_eq!(
+        splits
+            .into_iter()
+            .map(|part| part.row_range)
+            .collect::<Vec<_>>(),
+        [0..2, 2..4]
+    );
+    let full = WindowedPlan::slice(&plan, 0..4)?;
+    let partial = WindowedPlan::slice(&plan, 1..4)?;
+    assert_eq!(ask(&full).unwrap().rows.as_slice(), &[1, 3]);
+    assert!(ask(&partial).is_none());
+    let runs = plan.split_runs(2, None)?;
+    assert_eq!(runs.len(), 2);
+    assert!(runs.iter().all(|(run, _)| ask(run).is_none()));
+
+    let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
+    let scan =
+        Scan::open_with_scheduler(Arc::clone(&plan), spec, scheduler, OrderMode::RowOrdered)?;
+    let mut worker = scan.worker();
+    let mut count = 0;
+    loop {
+        match worker.step()? {
+            Progress::Batch(batch) => count += batch.len(),
+            Progress::Yield | Progress::Blocked(_) => {}
+            Progress::Done => break,
+        }
+    }
+    assert_eq!(count, 4);
+
+    let Plan::WithFileMetadata { data, .. } = Arc::make_mut(&mut plan) else {
+        unreachable!()
+    };
+    *data = ConstantLeaf::new(Scalar::from(42_i64), 4).into_plan();
+    assert!(ask(&plan).is_none());
+    assert!(!plan.has_membership_index(FieldId(0)));
+    Ok(())
+}
+
+#[test]
+fn mismatched_domains_external_deletes_and_malformed_tables_decline() {
+    let session = EvidenceEvaluator::default_session();
+    let request = spec(&KEY, true).into_request(session);
+    let deleted = spec(&KEY, true)
+        .with_deletes(Arc::new(ResolvedDeleteSource::new(RowSet::from_range(
+            1..2,
+        ))))
+        .into_request(session);
+    let short = ConstantLeaf::new(Scalar::from(1_i64), 3).into_plan();
+    let wrong_type = ConstantLeaf::new(Scalar::from(1_u64), 4).into_plan();
+    for (data, query) in [
+        (short, &request),
+        (wrong_type, &request),
+        (rows(), &deleted),
+    ] {
+        let plan = FilePlan::new(Arc::clone(&data)).with_file_zones(query, || footer(KEY));
+        assert!(Arc::ptr_eq(&plan.plan, &data));
+    }
+    let questions = [MetadataRequest::Exact(AggRequest::root(
+        KEY,
+        NullCount.bind(EmptyOptions),
+    ))];
+    for lengths in [vec![0, 4], vec![1, 2], vec![u64::MAX, 5]] {
+        let plan = FilePlan::new(rows())
+            .with_file_zones(&request, || {
+                Arc::new(Footer {
+                    dtype: KEY,
+                    lengths,
+                })
+            })
+            .plan;
+        assert!(
+            plan.zone_aggregates(&questions, ZoneGrain::Finest)
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn projection_rebinds_only_unchanged_columns_and_preserves_real_opens() -> VortexResult<()> {
+    let physical = DType::Struct(
+        [("key", KEY)].into_iter().collect(),
+        Nullability::NonNullable,
+    );
+    let table = DType::Struct(
+        [("added", KEY.as_nullable()), ("key", KEY)]
+            .into_iter()
+            .collect(),
+        Nullability::NonNullable,
+    );
+    let projection = SchemaProjection::try_new(&table, &physical)?.unwrap();
+    let request = spec(&physical, true).into_request(EvidenceEvaluator::default_session());
+    let deferred = Arc::new(Plan::Lazy(footer(physical.clone())));
+    let plan = FilePlan::new(Arc::clone(&deferred))
+        .with_file_zones(&request, || footer(physical.clone()))
+        .plan;
+    let projected = projection.apply_file(&plan, &request)?;
+    assert!(projected.needs_file_permit());
+    assert!(projected.has_membership_index(FieldId(1)));
+    assert!(!projected.has_membership_index(FieldId(0)));
+    let questions = [MetadataRequest::top_field(
+        &table,
+        FieldId(1),
+        NullCount.bind(EmptyOptions),
+    )?];
+    assert!(
+        projected
+            .zone_aggregates(&questions, ZoneGrain::Finest)
+            .is_some()
+    );
+    let pruning = spec(&physical, false).into_request(EvidenceEvaluator::default_session());
+    assert!(matches!(
+        projection.apply_file(&plan, &pruning)?.as_ref(),
+        Plan::Lazy(_)
+    ));
+    assert!(matches!(
+        projection.apply_file(&deferred, &request)?.as_ref(),
+        Plan::Lazy(_)
+    ));
+    Ok(())
+}

@@ -53,7 +53,9 @@ impl Preview {
                 }
                 self.single_segment &= self.reads.len() <= start + 1;
             }
-            Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
+            Plan::WithFileMetadata { data, .. }
+            | Plan::Indexed { data, .. }
+            | Plan::Deleted { data, .. } => {
                 self.visit(data, rows, masks)?;
             }
             Plan::Dict { codes, values, .. } => {

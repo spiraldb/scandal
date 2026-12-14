@@ -5,11 +5,13 @@ use std::sync::Arc;
 
 use futures::future::BoxFuture;
 use scandal::compile::{CompiledConjunct, EvidenceEvaluator, ZoneStats};
-use scandal::format::{FilePlan, FileZone, FileZones, ScanRequest, ZoneAnswers, ZoneGrain};
+use scandal::format::{
+    FilePlan, FileZone, FileZoneSource, FileZones, ScanRequest, ZoneAnswers, ZoneGrain,
+};
 use scandal::io::ObjectId;
 use scandal::plan::{
-    AggRequest, EvidenceSource, FieldMaskOps, IoCx, LazyLayout, LazyNode, MetadataRequest, Plan,
-    ZoneBounds, ZoneSelection,
+    AggRequest, EvidenceSource, FieldMaskOps, IoCx, MetadataRequest, Plan, ZoneBounds,
+    ZoneSelection,
 };
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::dtype::DType;
@@ -78,15 +80,18 @@ impl OrcFile {
             1 => children.swap_remove(0),
             _ => Plan::from_partitions(self.dtype.clone(), children),
         };
-        let plan = if retained.is_empty() {
-            plan
-        } else {
-            Arc::new(Plan::Lazy(Arc::new(PlannedStrides { plan, retained })))
-        };
-        FilePlan {
+        let result = FilePlan {
             static_zones_pruned,
             dynamic_zones_pruned,
             plan,
+        };
+        if retained.is_empty() {
+            result
+        } else {
+            result.with_retained_zones(Arc::new(RetainedStrides {
+                dtype: self.dtype.clone(),
+                retained,
+            }))
         }
     }
 
@@ -107,34 +112,18 @@ impl OrcFile {
 /// The very same stride evidence as the surviving children, in scan order.
 /// Strides are both the finest and the reorderable units in ORC.
 #[derive(Debug)]
-struct PlannedStrides {
-    plan: Arc<Plan>,
+struct RetainedStrides {
+    dtype: DType,
     retained: Vec<Arc<StrideEvidence>>,
 }
 
-impl LazyNode for PlannedStrides {
-    fn layout(&self) -> LazyLayout<'_> {
-        LazyLayout::InFile
-    }
-
-    fn has_exact_row_count(&self) -> bool {
-        true
-    }
-
-    fn row_count(&self) -> u64 {
-        self.plan.row_count()
-    }
-
-    fn dtype(&self) -> &DType {
-        self.plan.dtype()
-    }
-
+impl FileZoneSource for RetainedStrides {
     fn zone_aggregates(
         &self,
         requests: &[MetadataRequest],
         _grain: ZoneGrain,
     ) -> Option<ZoneAnswers> {
-        let col = MetadataRequest::shared_physical_field(requests, self.dtype())?;
+        let col = MetadataRequest::shared_physical_field(requests, &self.dtype)?;
         let dtype = requests.first()?.input()?.dtype().clone();
         let zones = self
             .retained
@@ -150,14 +139,6 @@ impl LazyNode for PlannedStrides {
         FileZones { zones, fine: false }
             .answer(requests, &dtype)
             .ok()
-    }
-
-    fn expand<'a>(
-        &'a self,
-        _request: &'a ScanRequest,
-        _io: &'a mut IoCx<'_>,
-    ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
-        Box::pin(async move { Ok(Arc::clone(&self.plan)) })
     }
 }
 

@@ -65,7 +65,7 @@ impl ScanRequest {
     ) -> VortexResult<Arc<Plan>> {
         let request = self.physical_request(projection.table_dtype(), file.dtype(), projection)?;
         let plan = file.expand(&request, io).await?;
-        projection.apply_file(&plan, &request, io).await
+        projection.apply_file(&plan, &request)
     }
 
     /// The columns this region needs, resolved against the file. Table

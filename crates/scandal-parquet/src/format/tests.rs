@@ -190,7 +190,9 @@ fn morsels(plan: &Arc<Plan>) -> VortexResult<usize> {
         Plan::RowSequence(RowSequence::OnDemand(seq)) => (0..seq.region_count())
             .map(|idx| morsels(&seq.materialize(idx, None)?))
             .sum(),
-        Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => morsels(data),
+        Plan::WithFileMetadata { data, .. }
+        | Plan::Indexed { data, .. }
+        | Plan::Deleted { data, .. } => morsels(data),
         _ => Ok(1),
     }
 }
@@ -234,6 +236,7 @@ fn expansion_exposes_page_answers_only_for_their_file_domain() -> VortexResult<(
                 assert!(plan.row_count() < file.row_count());
                 assert!(table.is_none());
             } else {
+                assert!(matches!(plan.as_ref(), Plan::WithFileMetadata { .. }));
                 let table = table.ok_or_else(|| vortex_err!("missing full-file page answers"))?;
                 assert!(table.fine);
                 assert_eq!(table.rows.iter().sum::<u64>(), file.row_count());

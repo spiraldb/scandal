@@ -289,7 +289,9 @@ impl WindowedPlan {
                 false,
                 *share_id,
             )),
-            Plan::Indexed { data, .. } => Self::slice(data, clamped)?,
+            Plan::WithFileMetadata { data, .. } | Plan::Indexed { data, .. } => {
+                Self::slice(data, clamped)?
+            }
             Plan::Deleted { data, deletes } => {
                 let sliced_data = Self::slice(data, clamped.clone())?;
                 match deletes.preloaded() {
@@ -419,7 +421,9 @@ impl WindowedPlan {
                 }
             }
             Plan::Dict { codes, .. } => Self::seek_granularity(codes),
-            Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => Self::seek_granularity(data),
+            Plan::WithFileMetadata { data, .. }
+            | Plan::Indexed { data, .. }
+            | Plan::Deleted { data, .. } => Self::seek_granularity(data),
             Plan::RowSequence(seq @ RowSequence::OnDemand(_)) => {
                 if seq.region_count() > 0
                     && let Ok(first) = seq.materialize(0, None)
@@ -514,9 +518,9 @@ impl WindowedPlan {
             Plan::Dict { codes, values, .. } => {
                 Self::visit_objects(codes, found) && Self::visit_objects(values, found)
             }
-            Plan::Indexed { data, .. } | Plan::Deleted { data, .. } => {
-                Self::visit_objects(data, found)
-            }
+            Plan::WithFileMetadata { data, .. }
+            | Plan::Indexed { data, .. }
+            | Plan::Deleted { data, .. } => Self::visit_objects(data, found),
             // Resolving descriptors just to guess the source can open pruned
             // partitions. Discover object IDs after selecting children instead.
             Plan::RowSequence(RowSequence::OnDemand(_)) => false,

@@ -36,7 +36,9 @@ impl Search<'_> {
                 }
                 Ok(matches)
             }
-            Plan::Indexed { data, .. } => self.probe_plan(data, keys, order),
+            Plan::WithFileMetadata { data, .. } | Plan::Indexed { data, .. } => {
+                self.probe_plan(data, keys, order)
+            }
             Plan::RowSequence(seq) => {
                 let mut runs = Vec::new();
                 let rows = RowSet::from_range(0..seq.row_count());
