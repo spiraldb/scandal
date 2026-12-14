@@ -27,7 +27,7 @@ pub use iceberg::{IcebergDataFormat, IcebergPartitionEntry, IcebergPuffinLocatio
 
 /// A file format this workspace implements, by name.
 ///
-/// Cargo features gate the private stripe fixture and DuckDB variants.
+/// A Cargo feature gates the DuckDB variant.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ScandalFormat {
@@ -35,9 +35,6 @@ pub enum ScandalFormat {
     Vortex,
     /// Apache Parquet files.
     Parquet,
-    /// Private single-stripe `SCORC001` fixtures. Apache ORC files are unsupported.
-    #[cfg(feature = "orc")]
-    Orc,
     /// One table of each `.duckdb` (v1.5.2) database file, named by
     /// [`ScandalTableConfig::duckdb_table`].
     #[cfg(feature = "duckdb")]
@@ -51,8 +48,6 @@ impl ScandalFormat {
         match self {
             Self::Vortex => "vortex",
             Self::Parquet => "parquet",
-            #[cfg(feature = "orc")]
-            Self::Orc => "orc",
             #[cfg(feature = "duckdb")]
             Self::DuckDb => "duckdb",
         }
@@ -85,8 +80,6 @@ impl ScandalFormat {
             Self::Parquet => {
                 Arc::new(ParquetFormat::new(session.clone()).with_eager_page_indexes(kept))
             }
-            #[cfg(feature = "orc")]
-            Self::Orc => Arc::new(scandal_orc::OrcFormat),
             #[cfg(feature = "duckdb")]
             Self::DuckDb => {
                 let table = config.duckdb_table.as_deref().ok_or_else(|| {
@@ -200,9 +193,6 @@ pub enum ScandalPartition {
     Vortex(ScandalObjectEntry),
     /// An Apache Parquet file.
     Parquet(ScandalObjectEntry),
-    /// A private `SCORC001` fixture.
-    #[cfg(feature = "orc")]
-    Orc(ScandalObjectEntry),
     /// A table of a `.duckdb` file.
     #[cfg(feature = "duckdb")]
     DuckDb(DuckDbPartitionEntry),
@@ -253,8 +243,6 @@ impl ScandalPartition {
         match self {
             Self::Vortex(object) => plain(object, ScandalFormat::Vortex),
             Self::Parquet(object) => plain(object, ScandalFormat::Parquet),
-            #[cfg(feature = "orc")]
-            Self::Orc(object) => plain(object, ScandalFormat::Orc),
             #[cfg(feature = "duckdb")]
             Self::DuckDb(entry) => Ok(PartitionFile {
                 has_deletes: entry.has_deletes,

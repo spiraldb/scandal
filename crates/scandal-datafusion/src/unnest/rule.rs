@@ -37,7 +37,7 @@ use crate::expr::{PushedPredicate, is_infallible, remap_physical_expr_to_table};
 
 /// Physical optimizer rule pushing DataFusion [`UnnestExec`] (+ surrounding subfield projections
 /// and element/mixed filters) onto [`ScandalUnnestExec`] (`Emit::Unnest`) across Vortex, Parquet,
-/// Iceberg, ORC, DuckDB, and Mixed tables.
+/// Iceberg, DuckDB, and Mixed tables.
 #[derive(Debug, Default, Clone)]
 pub struct ScandalUnnestRule;
 

@@ -1276,7 +1276,7 @@ impl UpperBound {
 /// Cost classification of a [`SecondaryIndex`] for the two-factor Tier-1 `eval_index` ROI gate.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub enum EvidenceCost {
-    /// Zero-I/O in-memory metadata (Parquet footer/ColumnIndex, ORC RowIndex, preloaded Vortex stats).
+    /// Zero-I/O in-memory metadata (Parquet footer/ColumnIndex, preloaded Vortex stats).
     #[default]
     InMemory,
     /// Secondary index or external stats requiring `estimated_bytes` of physical I/O.

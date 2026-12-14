@@ -1,6 +1,6 @@
 //! DataFusion 56 [`ExecutionPlan`] (`ScandalGroupByExec`) executing compressed streaming partial
 //! `GROUP BY` and `DISTINCT` (`Emit::GroupBy`) format-agnostically across Vortex, Parquet,
-//! Iceberg, ORC, DuckDB, and Mixed tables backed by [`ScandalExec`].
+//! Iceberg, DuckDB, and Mixed tables backed by [`ScandalExec`].
 
 mod partial;
 

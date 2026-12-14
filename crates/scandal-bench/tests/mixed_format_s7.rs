@@ -3,7 +3,6 @@
 //!   1. A real Vortex file (`VortexFormat`)
 //!   2. A real Parquet file (`ParquetFormat`)
 //!   3. An Iceberg `Plan::Deleted` child (`PuffinDvSource`)
-//!   4. An ORC `OrcGroup` child
 //!
 //! Verifies exact combined rows + cross-engine aggregate parity (`DuckDB i128`, `Spark ANSI i64`, `ClickHouse Wrap+Zero`).
 
@@ -20,7 +19,6 @@ use arrow_array::{Int32Array, RecordBatch};
 use arrow_schema::{DataType, Field, Schema};
 use bytes::Bytes;
 use parquet::arrow::ArrowWriter;
-use scandal::compile::ZoneStats;
 use scandal::format::LayoutHints;
 use scandal::io::{
     ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, PhysicalReadResult,
@@ -30,7 +28,6 @@ use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
 use scandal::plan::Plan;
 use scandal_bench::open::open_full;
 use scandal_iceberg::PosDeleteSource;
-use scandal_orc::OrcRowIndexZoneSource;
 use scandal_parquet::ParquetFormat;
 use scandal_vortex::VortexFormat;
 use vortex_array::arrays::struct_::StructArrayExt;
@@ -89,15 +86,6 @@ fn make_parquet_bytes(vals: &[i32]) -> Bytes {
     Bytes::from(out)
 }
 
-fn make_orc_stripe_bytes(vals: &[i32]) -> Bytes {
-    // Minimal uncompressed little-endian i32 stream for `OrcGroup`
-    let mut out = Vec::with_capacity(vals.len() * 4);
-    for &v in vals {
-        out.extend_from_slice(&v.to_le_bytes());
-    }
-    Bytes::from(out)
-}
-
 fn drive_scheduler(scheduler: &IoScheduler, objects: &[(scandal::io::ObjectId, Bytes)]) {
     let mut reads = Vec::new();
     scheduler.take_reads(64, &mut reads);
@@ -134,7 +122,7 @@ fn drive_scheduler(scheduler: &IoScheduler, objects: &[(scandal::io::ObjectId, B
 }
 
 #[test]
-fn s7_mixed_format_vortex_parquet_iceberg_orc_single_scan() {
+fn s7_mixed_format_vortex_parquet_iceberg_single_scan() {
     let session = VortexSession::empty();
     let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
 
@@ -165,20 +153,10 @@ fn s7_mixed_format_vortex_parquet_iceberg_orc_single_scan() {
         Some(u64::try_from(ice_bytes.len()).unwrap_or(0)),
     ));
 
-    // 4. ORC OrcGroup child: [100, 110]
-    let orc_bytes = make_orc_stripe_bytes(&[100, 110]);
-    let orc_id = scheduler.register(ObjectSpec::new(
-        ObjectIdentity::named("s7-orc"),
-        4,
-        Some(CoalesceConfig::in_memory()),
-        Some(u64::try_from(orc_bytes.len()).unwrap_or(0)),
-    ));
-
     let objects = vec![
         (vx_id, vx_bytes.clone()),
         (pq_id, pq_bytes.clone()),
         (ice_id, ice_bytes.clone()),
-        (orc_id, orc_bytes.clone()),
     ];
 
     let io_scope = scheduler.scope();
@@ -256,99 +234,14 @@ fn s7_mixed_format_vortex_parquet_iceberg_orc_single_scan() {
         )),
     });
 
-    // Lower ORC child (Plan::Leaf backed by IoScheduler over ORC stripe bytes)
     let struct_dtype = DType::struct_(
         [("c0", DType::Primitive(PType::I32, Nullability::NonNullable))],
         Nullability::NonNullable,
     );
-    #[derive(Debug)]
-    struct OrcStripeLeaf {
-        object: scandal::io::ObjectId,
-        dtype: DType,
-    }
-    impl scandal::plan::LeafNode for OrcStripeLeaf {
-        fn row_count(&self) -> u64 {
-            2
-        }
-        fn dtype(&self) -> &DType {
-            &self.dtype
-        }
-        fn reads(&self, _rows: &scandal::kernel::RowSet, out: &mut Vec<scandal::plan::IoRequest>) {
-            out.push(scandal::plan::IoRequest::new(
-                scandal::io::ReadTarget {
-                    object: self.object,
-                    read: ByteRead::Range {
-                        byte_offset: 0,
-                        len_bytes: 8,
-                        alignment: vortex_buffer::Alignment::new(4),
-                    },
-                },
-                scandal::io::IoIntent::Fetch(scandal::io::FetchPriority::Normal),
-            ));
-        }
-        fn decode(
-            &self,
-            rows: &scandal::kernel::RowSet,
-            bufs: &scandal::plan::ReadBuffers,
-            _cx: &mut scandal::plan::LeafDecodeContext<'_>,
-        ) -> vortex_error::VortexResult<vortex_array::ArrayRef> {
-            let target = scandal::io::ReadTarget {
-                object: self.object,
-                read: ByteRead::Range {
-                    byte_offset: 0,
-                    len_bytes: 8,
-                    alignment: vortex_buffer::Alignment::new(4),
-                },
-            };
-            let handle = bufs
-                .get(&target)
-                .ok_or_else(|| vortex_error::vortex_err!("missing orc buffer"))?;
-            let host = handle
-                .as_host_opt()
-                .ok_or_else(|| vortex_error::vortex_err!("expected host orc buffer"))?;
-            let bytes = host.as_slice();
-            let mut vals = Vec::with_capacity(usize::try_from(rows.len()).unwrap_or(2));
-            for r in rows.to_runs_vec() {
-                for idx in r {
-                    let off = usize::try_from(idx).unwrap_or(0) * 4;
-                    vals.push(i32::from_le_bytes(
-                        bytes[off..off + 4].try_into().unwrap_or([0; 4]),
-                    ));
-                }
-            }
-            let col = PrimitiveArray::from_iter(vals).into_array();
-            Ok(StructArray::try_new(
-                FieldNames::from(["c0"]),
-                vec![col],
-                usize::try_from(rows.len()).unwrap_or(2),
-                Validity::NonNullable,
-            )?
-            .into_array())
-        }
-    }
-    let orc_leaf = Arc::new(Plan::Leaf(Arc::new(OrcStripeLeaf {
-        object: orc_id,
-        dtype: struct_dtype.clone(),
-    })));
-    let orc_plan = Arc::new(Plan::Zoned {
-        data: orc_leaf,
-        zones: Arc::new(OrcRowIndexZoneSource::new(
-            2,
-            2,
-            vec![ZoneStats {
-                min: Some(vortex_array::scalar::Scalar::from(100_i32)),
-                max: Some(vortex_array::scalar::Scalar::from(110_i32)),
-                null_count: Some(0),
-                nan_count: Some(0),
-                is_exact: true,
-            }],
-        )),
-    });
 
-    // Combine all 4 formats in ONE Plan::RowSequence and ONE Scan!
+    // Combine all 3 formats in ONE Plan::RowSequence and ONE Scan!
     let request = ScanRequest::new(None, scandal::plan::Emit::project_all(&struct_dtype));
-    let combined_plan =
-        Plan::from_partitions(struct_dtype, vec![vx_plan, pq_plan, ice_plan, orc_plan]);
+    let combined_plan = Plan::from_partitions(struct_dtype, vec![vx_plan, pq_plan, ice_plan]);
     let scan = Scan::open_with_scheduler(
         combined_plan,
         request,
@@ -374,9 +267,9 @@ fn s7_mixed_format_vortex_parquet_iceberg_orc_single_scan() {
         drive_scheduler(&scheduler, &objects);
     }
 
-    // Exact combined rows across Vortex + Parquet + Iceberg + ORC:
-    // [10, 20, 30, 40, 50, 60, 70, 90, 100, 110]
-    assert_eq!(collected, vec![10, 20, 30, 40, 50, 60, 70, 90, 100, 110]);
+    // Exact combined rows across Vortex + Parquet + Iceberg:
+    // [10, 20, 30, 40, 50, 60, 70, 90]
+    assert_eq!(collected, vec![10, 20, 30, 40, 50, 60, 70, 90]);
 }
 
 #[test]

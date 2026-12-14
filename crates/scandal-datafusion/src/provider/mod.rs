@@ -31,7 +31,7 @@ use vortex_session::VortexSession;
 
 use crate::exec::ScandalExec;
 use crate::expr::{TranslatedFilter, translate_logical_expr};
-#[cfg(any(feature = "orc", feature = "duckdb"))]
+#[cfg(feature = "duckdb")]
 use crate::formats::ScandalFormat;
 use crate::formats::{PartitionFile, ScandalPartition, TableFormat};
 
@@ -700,16 +700,6 @@ impl ScandalTableProvider {
         Self::try_from_object_store(format, store, entries, config).await
     }
 
-    /// Opens private `SCORC001` fixtures on `store`. Apache ORC files are unsupported.
-    #[cfg(feature = "orc")]
-    pub async fn try_from_orc_object_store(
-        store: Arc<dyn ObjectStore>,
-        objects: impl IntoIterator<Item = impl Into<ScandalObjectEntry>>,
-        config: ScandalTableConfig,
-    ) -> DFResult<Self> {
-        Self::try_from_object_store(ScandalFormat::Orc, store, objects, config).await
-    }
-
     /// Opens table `table` of a local `.duckdb` v1.5.2 database file via `pread`.
     #[cfg(feature = "duckdb")]
     pub async fn try_from_duckdb_path(
@@ -751,7 +741,7 @@ impl ScandalTableProvider {
     }
 
     /// Opens a table whose files on `store` each have their own format (Vortex, Parquet,
-    /// DuckDB, the private `SCORC001` fixture, or a caller's), served through one [`ScandalExec`].
+    /// DuckDB, or a caller's), served through one [`ScandalExec`].
     pub async fn try_from_mixed(
         store: Arc<dyn ObjectStore>,
         partitions: impl IntoIterator<Item = ScandalPartition>,

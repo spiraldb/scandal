@@ -1,7 +1,5 @@
 //! DataFusion 56 integration for `scandal` over any [`scandal::format::FileFormat`]: Vortex,
 //! Parquet, Iceberg and DuckDB through [`formats`], or a caller's own.
-//! The opt-in `orc` feature allows registration of the private `SCORC001` fixture.
-//! Apache ORC files are unsupported.
 //!
 //! - [`register_scandal_table_functions`]: `scandal_parquet(path)`, `scandal_vortex(path)` and
 //!   (with the `duckdb` feature) `scandal_duckdb(path, table)` SQL table functions
