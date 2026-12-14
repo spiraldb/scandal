@@ -123,6 +123,8 @@ pub(super) struct Open {
     pub(super) plan: Arc<Plan>,
     pub(super) target: ReadTarget,
     pub(super) opaque: bool,
+    /// What the footer reports before opening: exact rows or an estimate.
+    pub(super) domain: scandal::RowDomain,
     /// Rows and per-column statistics of each footer row group.
     pub(super) groups: Vec<(u64, Vec<ZoneStats>)>,
 }
@@ -169,7 +171,7 @@ impl LazyNode for Open {
     }
 
     fn row_domain(&self) -> scandal::RowDomain {
-        scandal::RowDomain::Exact(self.plan.row_domain().estimated_rows())
+        self.domain
     }
 
     fn dtype(&self) -> &DType {

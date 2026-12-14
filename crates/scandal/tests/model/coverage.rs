@@ -142,6 +142,14 @@ fn features(c: &Case) -> BTreeSet<String> {
                     seen.insert("node:dict".into());
                 }
             }
+            Node::Lazy {
+                estimate: Some(e),
+                child,
+                ..
+            } => {
+                let side = ["under", "exact", "over"][(e.cmp(&child.rows()) as i8 + 1) as usize];
+                seen.insert(format!("node:estimate_{side}"));
+            }
             _ => {}
         }
         nodes.extend(node.children());

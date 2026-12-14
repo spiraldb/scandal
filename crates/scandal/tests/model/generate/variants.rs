@@ -97,7 +97,7 @@ pub fn variants(c: &Case) -> Vec<(&'static str, Case)> {
         }
         1 => {
             let fields = c.columns.len() + 1;
-            neighbor.plan = c.plan.clone().map_leaves(&mut |dict| {
+            neighbor.plan.for_leaves(&mut |dict| {
                 dict.resize(fields, false);
                 dict.iter_mut().for_each(|d| *d = !*d);
             });
@@ -118,6 +118,7 @@ pub fn variants(c: &Case) -> Vec<(&'static str, Case)> {
         4 => {
             neighbor.plan = Node::Lazy {
                 opaque: c.seed.is_multiple_of(2),
+                estimate: None,
                 child: Box::new(c.plan.clone()),
             };
             "lazy"
@@ -153,6 +154,9 @@ pub fn variants(c: &Case) -> Vec<(&'static str, Case)> {
         (cancel.budget, cancel.faults) = (Budget::Unlimited, None);
         cases.push(("cancel", cancel));
     }
+    for (_, case) in &mut cases {
+        case.plan.settle_estimates(case.positional());
+    }
     cases
 }
 
@@ -169,59 +173,22 @@ impl Node {
     pub(super) fn unrestricted(self) -> Self {
         match self {
             Self::Selected { child, .. } | Self::Deleted { child, .. } => child.unrestricted(),
-            Self::Partitions(parts) => {
-                Self::Partitions(parts.into_iter().map(Self::unrestricted).collect())
+            mut node => {
+                for child in node.children_mut() {
+                    *child = std::mem::replace(child, Self::Empty).unrestricted();
+                }
+                node
             }
-            Self::Zoned { zones, child } => Self::Zoned {
-                zones,
-                child: Box::new(child.unrestricted()),
-            },
-            Self::Lazy { opaque, child } => Self::Lazy {
-                opaque,
-                child: Box::new(child.unrestricted()),
-            },
-            leaf => leaf,
         }
     }
 
     /// Apply `f` to the dictionary flags of every leaf, one per field.
-    fn map_leaves(self, f: &mut dyn FnMut(&mut Vec<bool>)) -> Self {
-        let boxed =
-            |child: Box<Self>, f: &mut dyn FnMut(&mut Vec<bool>)| Box::new(child.map_leaves(f));
-        match self {
-            Self::Columns {
-                rows,
-                cuts,
-                mut dict,
-            } => {
-                f(&mut dict);
-                Self::Columns { rows, cuts, dict }
-            }
-            Self::Partitions(children) => {
-                Self::Partitions(children.into_iter().map(|c| c.map_leaves(f)).collect())
-            }
-            Self::Zoned { zones, child } => Self::Zoned {
-                zones,
-                child: boxed(child, f),
-            },
-            Self::Selected {
-                include,
-                rows,
-                child,
-            } => Self::Selected {
-                include,
-                rows,
-                child: boxed(child, f),
-            },
-            Self::Deleted { rows, child } => Self::Deleted {
-                rows,
-                child: boxed(child, f),
-            },
-            Self::Lazy { opaque, child } => Self::Lazy {
-                opaque,
-                child: boxed(child, f),
-            },
-            Self::Empty => Self::Empty,
+    fn for_leaves(&mut self, f: &mut dyn FnMut(&mut Vec<bool>)) {
+        if let Self::Columns { dict, .. } = self {
+            f(dict);
+        }
+        for child in self.children_mut() {
+            child.for_leaves(f);
         }
     }
 }

@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
 
+use scandal::RowDomain;
 use scandal::compile::ZoneStats;
 use scandal::compile::evidence::ZoneFacts;
 use scandal::io::{ByteRead, ObjectId, ReadTarget};
@@ -230,7 +231,11 @@ impl Writer<'_> {
                 let data = self.plan(child, start)?;
                 Ok(Arc::new(Plan::Deleted { data, deletes }))
             }
-            Node::Lazy { opaque, child } => {
+            Node::Lazy {
+                opaque,
+                estimate,
+                child,
+            } => {
                 let plan = self.plan(child, start)?;
                 let groups = self.groups(child, start);
                 let at = self.bytes.len();
@@ -240,6 +245,10 @@ impl Writer<'_> {
                     plan,
                     target,
                     opaque: *opaque,
+                    domain: match *estimate {
+                        Some(rows) => RowDomain::Estimated(rows as u64),
+                        None => RowDomain::Exact(child.rows() as u64),
+                    },
                     groups,
                 }))))
             }
