@@ -36,16 +36,22 @@ pub async fn resolve_entry_size(
         .head(entry.path())
         .await
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
-    if let Some(expected) = entry.size()
-        && expected != meta.size
-    {
-        return Err(DataFusionError::Plan(format!(
-            "object size changed for {} (expected {expected}, found {})",
-            entry.path(),
-            meta.size
-        )));
+    entry.checked_metadata(&meta)
+}
+
+impl ScandalObjectEntry {
+    pub(super) fn checked_metadata(self, meta: &object_store::ObjectMeta) -> DFResult<Self> {
+        if let Some(expected) = self.size()
+            && expected != meta.size
+        {
+            return Err(DataFusionError::Plan(format!(
+                "object size changed for {} (expected {expected}, found {})",
+                self.path(),
+                meta.size
+            )));
+        }
+        Ok(self.with_metadata(meta))
     }
-    Ok(entry.with_metadata(&meta))
 }
 
 /// Maps `VortexError` to `DataFusionError::External`.

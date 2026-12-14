@@ -219,7 +219,7 @@ async fn lazy_snapshot_rejects_replacement_even_when_the_new_revision_is_cached(
 }
 
 #[tokio::test]
-async fn eager_open_rejects_stale_length_before_binding_head_revision() {
+async fn eager_open_rejects_stale_length_before_binding_suffix_revision() {
     let store = Arc::new(InMemory::new());
     let path = Path::from("resized.parquet");
     let data = file(ScandalFormat::Parquet, 10);

@@ -57,6 +57,10 @@ impl FileFormat for VortexFormat {
         "vortex"
     }
 
+    fn opening_tail_bytes(&self, _size: Option<u64>, recommended: u32) -> Option<u32> {
+        Some(recommended)
+    }
+
     fn open<'a>(
         &'a self,
         object: &'a ObjectSpec,

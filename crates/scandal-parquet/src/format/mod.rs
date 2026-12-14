@@ -67,6 +67,15 @@ impl FileFormat for ParquetFormat {
         "parquet"
     }
 
+    fn opening_tail_bytes(&self, size: Option<u64>, recommended: u32) -> Option<u32> {
+        match size {
+            Some(len) => {
+                u32::try_from(crate::metadata::ParquetMetadataLoader::tail_bytes(len)).ok()
+            }
+            None => Some(recommended),
+        }
+    }
+
     fn open<'a>(
         &'a self,
         object: &'a ObjectSpec,

@@ -5,7 +5,6 @@ use std::sync::Arc;
 use arrow_schema::SchemaRef;
 use datafusion::common::{DataFusionError, Result as DFResult};
 use futures::StreamExt;
-use futures::future::try_join_all;
 use object_store::ObjectStore;
 use object_store::path::Path as ObjectPath;
 use rustc_hash::FxHashMap;
@@ -17,7 +16,7 @@ use super::builder::normalize_exposed_schema;
 use super::register::PendingFile;
 use super::{
     PartitionFile, ScandalObjectEntry, ScandalStorage, ScandalTable, ScandalTableConfig,
-    ScandalTableProvider, resolve_entry_size, vortex_to_df_err,
+    ScandalTableProvider, vortex_to_df_err,
 };
 
 impl ScandalTableProvider {
@@ -171,8 +170,9 @@ impl ScandalTableProvider {
         Self::try_from_local_paths(format, paths, config).await
     }
 
-    /// Opens one or more objects on an `ObjectStore` (`ObjectStoreDriver`), resolving missing
-    /// object sizes and reading their metadata concurrently via `SharedIoPump`.
+    /// Open each object through the shared pump. Readers that opt into
+    /// [`FileFormat::opening_tail_bytes`] can discover a missing size or revision
+    /// from the footer GET. Other readers resolve missing metadata with HEAD.
     pub async fn try_from_object_store(
         format: Arc<dyn FileFormat>,
         store: Arc<dyn ObjectStore>,
@@ -218,17 +218,9 @@ impl ScandalTableProvider {
                 "ScandalTableProvider requires at least one ObjectStore entry".to_string(),
             ));
         }
-        let resolved = try_join_all(files.into_iter().map(|mut file| {
-            let store = Arc::clone(&store);
-            async move {
-                file.object = resolve_entry_size(&store, file.object).await?;
-                Ok::<_, DataFusionError>(file)
-            }
-        }))
-        .await?;
-        let mut objects = Vec::with_capacity(resolved.len());
-        let mut pending = Vec::with_capacity(resolved.len());
-        for file in resolved {
+        let mut objects = Vec::with_capacity(files.len());
+        let mut pending = Vec::with_capacity(files.len());
+        for file in files {
             objects.push(file.object);
             pending.push(PendingFile {
                 format: file.format,

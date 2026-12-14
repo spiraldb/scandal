@@ -25,11 +25,14 @@ use rustc_hash::FxHashMap;
 use vortex_error::VortexResult;
 
 use crate::SharedIoPump;
+use crate::object_store_driver::DiscoveryReceipt;
 use crate::shared_pump::PumpActivityGuard;
 use scandal::budget::{S3FifoStats, SegmentBudget};
 use scandal::cache::{CacheWriterGuard, ScanKvCache};
 use scandal::host::HostIoDriver;
-use scandal::io::{CoalesceConfig, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
+use scandal::io::{
+    CoalesceConfig, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectRevision, ObjectSpec,
+};
 use scandal::kernel::ObjectLatencyProfile;
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanBuilder, ScanOrder};
@@ -514,6 +517,23 @@ impl ScanRuntime {
             self.scheduler.object_len(lease.id),
         );
         Ok(lease)
+    }
+
+    /// Register one isolated, uncached suffix read to discover an object
+    /// before opening it. Drop the lease after successful batch delivery,
+    /// then bind the verified descriptor for any further requests.
+    pub fn register_object_store_discovery(
+        &self,
+        store: Arc<dyn ObjectStore>,
+        path: ObjectPath,
+        revision: ObjectRevision,
+        coalesce: Option<CoalesceConfig>,
+    ) -> (ObjectLease, Arc<DiscoveryReceipt>) {
+        let identity = ObjectIdentity::unique(path.as_ref()).with_revision(revision);
+        let spec = ObjectSpec::new(identity, 1, coalesce, None);
+        let lease = self.register_leased(spec, None, ObjectLatencyProfile::object_store());
+        let receipt = self.io_router.register_discovery(lease.id(), store, path);
+        (lease, receipt)
     }
 
     /// Retains the buffer for the lifetime of its [`ObjectLease`] and any other owners.

@@ -146,7 +146,7 @@ async fn table_provider_forwards_kv_cache_and_validated_object_identity_to_exec(
     ))));
     let cfg = ScandalTableConfig::new().with_kv_cache(Arc::clone(&kv));
 
-    // Supplying a size alone still resolves the revision via HEAD.
+    // Supplying a size alone still resolves the revision from the first GET.
     let meta = store.head(&obj_path).await?;
     let provider = ScandalTableProvider::try_from_object_store(
         Arc::new(scandal_parquet::ParquetFormat::new(

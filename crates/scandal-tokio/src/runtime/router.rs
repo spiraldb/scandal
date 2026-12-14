@@ -18,6 +18,7 @@ use tokio::runtime::Handle as TokioHandle;
 use vortex_error::{SharedVortexResult, vortex_err};
 
 use crate::ObjectStoreDriver;
+use crate::object_store_driver::DiscoveryReceipt;
 use scandal::cache::{CacheKey, ScanKvCache};
 use scandal::host::{HostIoDriver, LocalFileDriver, MemoryObjectDriver};
 use scandal::io::{IoScheduler, MemoryPlacement, ObjectId, PhysicalRead, PhysicalReadResult};
@@ -307,8 +308,28 @@ impl RuntimeIoRouter {
         path: ObjectPath,
         size: Option<u64>,
     ) {
+        let store_drv = self.store_driver(store);
+        store_drv.register_path_with_size(id, path, size);
+        self.insert_route(id, store_drv, size, true);
+    }
+
+    pub(super) fn register_discovery(
+        &self,
+        id: ObjectId,
+        store: Arc<dyn ObjectStore>,
+        path: ObjectPath,
+    ) -> Arc<DiscoveryReceipt> {
+        let driver = self.store_driver(store);
+        let receipt = driver.register_discovery_path(id, path);
+        // A probe needs the backend response itself. Never widen or cache it
+        // under the temporary identity, even for an immutable manifest entry.
+        self.insert_route(id, driver, None, false);
+        receipt
+    }
+
+    fn store_driver(&self, store: Arc<dyn ObjectStore>) -> Arc<ObjectStoreDriver> {
         let store_key = Arc::as_ptr(&store).addr();
-        let store_drv = {
+        {
             let fast = self
                 .store_drivers
                 .read()
@@ -330,9 +351,7 @@ impl RuntimeIoRouter {
                     }
                 }
             }
-        };
-        store_drv.register_path_with_size(id, path, size);
-        self.insert_route(id, store_drv, size, true);
+        }
     }
 
     fn lookup_route(&self, id: ObjectId) -> Option<RegisteredRoute> {

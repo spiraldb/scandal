@@ -435,3 +435,39 @@ async fn unchanged_key_prunes_despite_payload_evolution() -> TestResult<()> {
     assert_eq!(measure(true).await?, baseline);
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_eager_open_retires_the_probe_before_the_footer_arrives() -> TestResult<()> {
+    let gate = Arc::new(FooterGate::new());
+    let store = Arc::new(CountingObjectStore {
+        gate: Some(Arc::clone(&gate)),
+        ..CountingObjectStore::new()
+    });
+    let path = ObjectPath::from("0001.parquet");
+    store.put(&path, Fixture::new()?.hit.into()).await?;
+    let runtime = scandal_tokio::ScanRuntimeBuilder::new().build();
+    let mut opening = Box::pin(ScandalTableProvider::try_from_object_store(
+        ScandalFormat::Parquet,
+        Arc::<CountingObjectStore>::clone(&store),
+        [ScandalObjectEntry::new(path)],
+        ScandalTableConfig::new().with_runtime(Arc::clone(&runtime)),
+    ));
+    timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            () = gate.started.notified() => (),
+            _ = &mut opening => panic!("footer was blocked"),
+        }
+    })
+    .await?;
+    assert_eq!(runtime.io_router().registered_count(), 1);
+    drop(opening);
+    assert_eq!(runtime.io_router().registered_count(), 0);
+    gate.release.close();
+    timeout(Duration::from_secs(5), async {
+        while runtime.scheduler().in_flight_reads() != 0 || runtime.budget().total_bytes() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    Ok(())
+}

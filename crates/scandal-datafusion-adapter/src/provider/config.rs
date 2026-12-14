@@ -49,7 +49,7 @@ pub struct ScandalTableConfig {
     /// Declared physical sort order `(column_name, SortOrder)` for sorted tables (enables
     /// `SortedProbeJoinRule` semi/anti-join pushdown).
     pub sort_order: Vec<(String, SortOrder)>,
-    /// Maximum concurrent `Plan::Lazy` footer expansions when scanning lazy small-file tables (`32` default).
+    /// Maximum concurrent file opens at registration and lazy footer expansions (`32` default).
     pub lazy_footer_concurrency: usize,
     /// Require the declared Vortex type for every lazy file. See [`Self::with_exact_lazy_schema`].
     pub exact_lazy_schema: bool,
@@ -159,7 +159,7 @@ impl ScandalTableConfig {
         self
     }
 
-    /// Overrides the bounded concurrency cap for `Plan::Lazy` small-file footer expansion (`32` default).
+    /// Bounds concurrent registration opens and lazy footer expansions (`32` by default).
     #[must_use]
     pub const fn with_lazy_footer_concurrency(mut self, concurrency: usize) -> Self {
         self.lazy_footer_concurrency = if concurrency == 0 { 1 } else { concurrency };
