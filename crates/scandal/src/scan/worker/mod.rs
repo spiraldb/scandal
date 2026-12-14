@@ -83,7 +83,7 @@ use super::compute::{
     AsyncLeafCacheKey, CachedDictFilter, ComputeIssuer, ComputeOutcome, ComputeOutput,
     ComputeResult, ComputeSnapshot, DecodedOutput, DictValuesKey, MorselExecution, MorselOperation,
     PendingAsyncLeaf, PlanPath, ReadGoal, ReadyCompute, ScanWorkerProgress, WorkerExecutor,
-    col_mask_contains_path, masks_for_plan, resolve_path_in_plan,
+    masks_for_plan, resolve_path_in_plan,
 };
 use super::driver::{OutputControl, SharedScan, SubtreeRanking, WorkerRegistration};
 use super::frontier::{

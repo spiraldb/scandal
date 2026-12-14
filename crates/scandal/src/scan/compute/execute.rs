@@ -22,8 +22,8 @@ use super::decode::decode_plan_with_cols;
 use super::project::decode_morsel;
 use super::{
     CachedDictFilter, ComputeOutcome, ComputeOutput, ComputeSnapshot, ComputeTask, DecodedOutput,
-    DictValuesKey, MorselExecution, MorselOperation, MorselTask, PlanPath, ReadGoal, ReadyCompute,
-    apply_dict_codes_filter, cache_remaining_filter_cols, compute_live_slots, decode_column_plan,
+    DictValuesKey, LiveInputs, MorselExecution, MorselOperation, MorselTask, PlanPath, ReadGoal,
+    ReadyCompute, apply_dict_codes_filter, cache_remaining_filter_cols, decode_column_plan,
     decode_plan_at_plan_path, eval_conjunct_mask, eval_dict_values_mask, masks_for_plan,
     narrow_active_rows, resolve_ready_lists, resolve_ready_lists_at_plan_path,
     should_use_full_span, subset_positional_mask,
@@ -130,8 +130,7 @@ impl ReadyCompute {
                     &snapshot,
                     &program,
                     decode_cols,
-                    &order,
-                    step,
+                    c_idx,
                     &mut active_rows,
                     &eval_rows,
                     is_partial,
@@ -294,8 +293,6 @@ impl ReadyCompute {
                             &snapshot,
                             &program,
                             c_idx,
-                            &order,
-                            step,
                             &mut active_rows,
                             &target_path,
                             top_col,
@@ -397,8 +394,6 @@ impl ReadyCompute {
                     &snapshot,
                     &program,
                     c_idx,
-                    &order,
-                    step,
                     &mut active_rows,
                     &target_path,
                     top_col,
@@ -841,8 +836,7 @@ fn execute_single_filter_step(
     snapshot: &ComputeSnapshot,
     program: &ScanProgram,
     decode_cols: &crate::plan::ColMask,
-    order: &[usize],
-    step: usize,
+    c_idx: usize,
     active_rows: &mut RowSet,
     eval_rows: &RowSet,
     is_partial: bool,
@@ -854,7 +848,6 @@ fn execute_single_filter_step(
     buffers: &ReadBuffers,
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<bool> {
-    let c_idx = order[step];
     let conjunct = &program.conjuncts[c_idx];
 
     if use_full_span {
@@ -886,19 +879,14 @@ fn execute_single_filter_step(
                 exec_ctx,
             )?;
             if is_full_child {
-                let root_dtype = execution.morsel.plan.dtype();
-                let in_decode = decode_cols.contains_in_dtype(id, root_dtype);
-                let in_later = order[step + 1..].iter().any(|&next_c| {
-                    let referenced = program.conjuncts[next_c]
-                        .filter_cols
-                        .contains_in_dtype(id, root_dtype);
-                    referenced
-                        && execution
-                            .satisfaction_by_slot
-                            .get(next_c)
-                            .is_none_or(|s| !s.is_all())
-                });
-                if in_decode || in_later {
+                let live = LiveInputs::new(
+                    program,
+                    decode_cols,
+                    snapshot.residuals(&execution.satisfaction_by_slot),
+                    Some(c_idx),
+                    &execution.morsel.plan,
+                );
+                if live.field(id) {
                     execution.decode_cache.col_cache.insert_full(
                         slot,
                         morsel_rows,
@@ -955,30 +943,30 @@ fn execute_single_filter_step(
             let prev_rows = active_rows.clone();
             *active_rows = RowSet::from_mask(0, Mask::from_buffer(combined));
             if !execution.decode_cache.col_cache.is_empty() {
-                let live_slots = compute_live_slots(
+                let live = LiveInputs::new(
                     program,
                     decode_cols,
-                    &order[step + 1..],
-                    &execution.satisfaction_by_slot,
-                    execution.morsel.plan.dtype(),
+                    snapshot.residuals(&execution.satisfaction_by_slot),
+                    Some(c_idx),
+                    &execution.morsel.plan,
                 );
                 if execution
                     .decode_cache
                     .col_cache
-                    .has_live_narrowed(|slot| live_slots.get(slot.0).copied().unwrap_or(false))
+                    .has_live_narrowed(|slot| live.slot(slot))
                 {
                     let rel_mask = subset_positional_mask(&prev_rows, active_rows);
                     execution.decode_cache.col_cache.narrow_rows_live(
                         &prev_rows,
                         active_rows,
                         &rel_mask,
-                        |slot| live_slots.get(slot.0).copied().unwrap_or(false),
+                        |slot| live.slot(slot),
                     );
                 } else {
                     execution
                         .decode_cache
                         .col_cache
-                        .retain_live(|slot| live_slots.get(slot.0).copied().unwrap_or(false));
+                        .retain_live(|slot| live.slot(slot));
                 }
             }
         }
@@ -1102,18 +1090,18 @@ fn execute_single_filter_step(
             let prev_rows = active_rows.clone();
             *active_rows = narrow_active_rows(&prev_rows, &eval_mask, surv_eval_count);
             if !execution.decode_cache.col_cache.is_empty() {
-                let live_slots = compute_live_slots(
+                let live = LiveInputs::new(
                     program,
                     decode_cols,
-                    &order[step + 1..],
-                    &execution.satisfaction_by_slot,
-                    execution.morsel.plan.dtype(),
+                    snapshot.residuals(&execution.satisfaction_by_slot),
+                    Some(c_idx),
+                    &execution.morsel.plan,
                 );
                 execution.decode_cache.col_cache.narrow_rows_live(
                     &prev_rows,
                     active_rows,
                     &eval_mask,
-                    |slot| live_slots.get(slot.0).copied().unwrap_or(false),
+                    |slot| live.slot(slot),
                 );
             }
             cache_remaining_filter_cols(
@@ -1121,8 +1109,7 @@ fn execute_single_filter_step(
                 snapshot,
                 program,
                 decode_cols,
-                order,
-                step,
+                c_idx,
                 &prev_rows,
                 active_rows,
                 full_decoded_cols,
@@ -1134,8 +1121,7 @@ fn execute_single_filter_step(
                 snapshot,
                 program,
                 decode_cols,
-                order,
-                step,
+                c_idx,
                 active_rows,
                 active_rows,
                 full_decoded_cols,
@@ -1155,18 +1141,18 @@ fn execute_single_filter_step(
         }
         let keep_mask = subset_positional_mask(active_rows, &new_active);
         if !execution.decode_cache.col_cache.is_empty() {
-            let live_slots = compute_live_slots(
+            let live = LiveInputs::new(
                 program,
                 decode_cols,
-                &order[step + 1..],
-                &execution.satisfaction_by_slot,
-                execution.morsel.plan.dtype(),
+                snapshot.residuals(&execution.satisfaction_by_slot),
+                Some(c_idx),
+                &execution.morsel.plan,
             );
             execution.decode_cache.col_cache.narrow_rows_live(
                 active_rows,
                 &new_active,
                 &keep_mask,
-                |slot| live_slots.get(slot.0).copied().unwrap_or(false),
+                |slot| live.slot(slot),
             );
         }
         if !full_decoded_cols.is_empty() {
@@ -1175,8 +1161,7 @@ fn execute_single_filter_step(
                 snapshot,
                 program,
                 decode_cols,
-                order,
-                step,
+                c_idx,
                 active_rows,
                 &new_active,
                 full_decoded_cols,
@@ -1191,8 +1176,7 @@ fn execute_single_filter_step(
             snapshot,
             program,
             decode_cols,
-            order,
-            step,
+            c_idx,
             active_rows,
             active_rows,
             full_decoded_cols,
@@ -1319,8 +1303,6 @@ fn run_sync_filter_loop(
                     snapshot,
                     program,
                     next_c,
-                    order,
-                    next_step,
                     active_rows,
                     target_path,
                     next_filter_fields[0].0,
@@ -1419,8 +1401,7 @@ fn run_sync_filter_loop(
             snapshot,
             program,
             decode_cols,
-            order,
-            next_step,
+            next_c,
             active_rows,
             &next_eval_rows,
             next_is_partial,

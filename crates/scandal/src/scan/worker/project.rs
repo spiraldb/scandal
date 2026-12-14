@@ -1,6 +1,7 @@
 //! Select a projection strategy and collect the reads needed to decode it.
 
 use super::*;
+use crate::scan::compute::LiveInputs;
 use crate::scan::planner::fields::{FieldDemand, Projection};
 
 impl ScanWorker {
@@ -17,6 +18,23 @@ impl ScanWorker {
                 &mut execution.satisfaction_by_slot,
             )
             .promote(idx);
+        }
+        // A final all-true step or a sibling proof may have retired a
+        // consumer without shrinking rows. Release before payload I/O.
+        if !execution.decode_cache.col_cache.is_empty() {
+            let program = self.planner.request.program();
+            let payload = FieldDemand::payload(program, &execution.morsel);
+            let live = LiveInputs::new(
+                program,
+                &payload,
+                self.planner.residuals(&execution.satisfaction_by_slot),
+                None,
+                &execution.morsel.plan,
+            );
+            execution
+                .decode_cache
+                .col_cache
+                .retain_live(|slot| live.slot(slot));
         }
         if let Some((target, parents)) = FieldDemand::physical_list(
             self.planner.request.program(),

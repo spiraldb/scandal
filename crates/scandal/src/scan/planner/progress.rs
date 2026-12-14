@@ -21,7 +21,8 @@ pub(in crate::scan) struct PruningEvidence {
     dynamic: ZoneSet,
     // A field probe usually contributes to just one slot. Only the lease
     // owns a dense satisfaction vector across all predicates.
-    satisfied: FxHashMap<usize, ZoneSet>,
+    first: Option<(usize, ZoneSet)>,
+    others: FxHashMap<usize, ZoneSet>,
     candidates: Option<RowSet>,
     exact: smallvec::SmallVec<[usize; 2]>,
 }
@@ -40,7 +41,8 @@ impl PruningEvidence {
             zone_count: zones,
             rejected: ZoneSet::default(),
             dynamic: ZoneSet::default(),
-            satisfied: FxHashMap::default(),
+            first: None,
+            others: FxHashMap::default(),
             candidates: None,
             exact: Default::default(),
         }
@@ -88,16 +90,29 @@ impl PruningEvidence {
     pub(in crate::scan) fn satisfy(&mut self, idx: usize, mask: Mask, strength: ProofStrength) {
         if strength == ProofStrength::Static && mask.len() == self.zone_count && !mask.all_false() {
             let incoming = ZoneSet::from_mask(mask);
-            self.satisfied
-                .entry(idx)
-                .and_modify(|previous| *previous = previous.union(&incoming))
-                .or_insert(incoming);
+            match self.first.as_mut() {
+                None => self.first = Some((idx, incoming)),
+                Some((first, proof)) if *first == idx => *proof = proof.union(&incoming),
+                Some(_) => {
+                    self.others
+                        .entry(idx)
+                        .and_modify(|previous| *previous = previous.union(&incoming))
+                        .or_insert(incoming);
+                }
+            }
+        }
+    }
+
+    fn satisfied(&self, idx: usize) -> Option<&ZoneSet> {
+        match &self.first {
+            Some((first, proof)) if *first == idx => Some(proof),
+            _ => self.others.get(&idx),
         }
     }
 
     pub(in crate::scan) fn proven(&self, idx: usize) -> bool {
         self.exact.contains(&idx)
-            || self.satisfied.get(&idx).is_some_and(|proof| {
+            || self.satisfied(idx).is_some_and(|proof| {
                 proof.count() == self.zone_count
                     || (!self.rejected.is_empty()
                         && self.rejected.union(proof).count() == self.zone_count)
@@ -113,7 +128,7 @@ impl PruningEvidence {
         demand: Cow<'a, RowSet>,
     ) -> Cow<'a, RowSet> {
         let Some(bounds) = bounds else { return demand };
-        let proof = self.satisfied.get(&idx);
+        let proof = self.satisfied(idx);
         if self.rejected.is_empty() && proof.is_none() {
             return demand;
         }
@@ -150,7 +165,7 @@ impl PruningEvidence {
     }
 
     pub(in crate::scan) fn unchanged(&self) -> bool {
-        self.rejected.is_empty() && self.candidates.is_none() && self.satisfied.is_empty()
+        self.rejected.is_empty() && self.candidates.is_none() && self.first.is_none()
     }
 
     /// Intersect with the current selection, which may have narrowed while
@@ -199,7 +214,7 @@ impl PruningEvidence {
         let removed = touched.intersection(&self.rejected).count();
         let dynamic_pruned = touched.intersection(&self.dynamic).count();
         if !live.is_empty() {
-            for (idx, proof) in self.satisfied {
+            for (idx, proof) in self.first.into_iter().chain(self.others) {
                 if residuals.get(idx).is_none_or(ConjunctSatisfaction::is_all) {
                     continue;
                 }

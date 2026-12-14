@@ -14,16 +14,13 @@ use vortex_mask::Mask;
 
 use crate::compile::{CompiledConjunct, DictPushdownEligibility, ScanProgram, apply_bound_rebound};
 use crate::morsel::CanonicalSlots;
-use crate::plan::{
-    ColMask, ConjunctSatisfaction, FieldId, FieldMask, FieldMaskOps, Plan, ReadBuffers, RowSet,
-    ShareId,
-};
+use crate::plan::{ColMask, FieldId, FieldMask, Plan, ReadBuffers, RowSet, ShareId};
 use crate::scan::planner::Selection;
 use crate::scan::planner::fields::FieldDemand;
 
 use super::{
-    CachedDictFilter, ComputeSnapshot, MorselExecution, col_mask_contains_path, decode_column_plan,
-    narrow_active_rows, subset_positional_mask,
+    CachedDictFilter, ComputeSnapshot, LiveInputs, MorselExecution, col_mask_contains_path,
+    decode_column_plan, narrow_active_rows, subset_positional_mask,
 };
 
 pub(crate) fn plan_is_rowgroup_granular(plan: &Plan) -> bool {
@@ -93,55 +90,13 @@ pub(crate) fn should_use_full_span(
     active_rows.len().saturating_mul(scale) >= morsel_rows
 }
 
-pub(crate) fn compute_live_slots(
-    program: &ScanProgram,
-    decode_cols: &ColMask,
-    remaining_order: &[usize],
-    satisfaction_by_slot: &[ConjunctSatisfaction],
-    root_dtype: &DType,
-) -> Vec<bool> {
-    let num_root = root_dtype
-        .as_struct_fields_opt()
-        .map_or(0, |sf| sf.nfields());
-    let max_slot = program.slots.len() + num_root + 16;
-    let mut live = vec![false; max_slot];
-
-    let mark_mask = |mask: &ColMask, live: &mut Vec<bool>| {
-        for (slot_idx, path) in program.slots.iter().enumerate() {
-            if col_mask_contains_path(mask, path, root_dtype) {
-                if slot_idx >= live.len() {
-                    live.resize(slot_idx + 1, false);
-                }
-                live[slot_idx] = true;
-            }
-        }
-        let fmasks = mask.to_field_masks(root_dtype);
-        for fid in FieldMaskOps::resolve_struct_indices(root_dtype, &fmasks) {
-            let slot = program.slot_for_field_id(FieldId(fid)).0;
-            if slot >= live.len() {
-                live.resize(slot + 1, false);
-            }
-            live[slot] = true;
-        }
-    };
-
-    mark_mask(decode_cols, &mut live);
-    for &next_c in remaining_order {
-        if satisfaction_by_slot.get(next_c).is_none_or(|s| !s.is_all()) {
-            mark_mask(&program.conjuncts[next_c].filter_cols, &mut live);
-        }
-    }
-    live
-}
-
 #[expect(clippy::too_many_arguments)]
 pub(crate) fn cache_remaining_filter_cols(
     execution: &mut MorselExecution,
-    _runtime: &ComputeSnapshot,
+    snapshot: &ComputeSnapshot,
     program: &ScanProgram,
     decode_cols: &ColMask,
-    order: &[usize],
-    step: usize,
+    c_idx: usize,
     prev_rows: &RowSet,
     target_rows: &RowSet,
     full_decoded_cols: Vec<(FieldId, ArrayRef)>,
@@ -152,16 +107,14 @@ pub(crate) fn cache_remaining_filter_cols(
         if execution.decode_cache.col_cache.has(slot, target_rows) {
             continue;
         }
-        let in_decode = decode_cols.contains_in_dtype(id, execution.morsel.plan.dtype());
-        let still_needed = in_decode
-            || order[step + 1..].iter().any(|&next_c| {
-                execution
-                    .satisfaction_by_slot
-                    .get(next_c)
-                    .is_none_or(|s| !s.is_all())
-                    && program.conjuncts[next_c].filter_cols.contains(id)
-            });
-        if !still_needed {
+        let live = LiveInputs::new(
+            program,
+            decode_cols,
+            snapshot.residuals(&execution.satisfaction_by_slot),
+            Some(c_idx),
+            &execution.morsel.plan,
+        );
+        if !live.field(id) {
             continue;
         }
         match filter_mask {
@@ -348,8 +301,6 @@ pub(crate) fn apply_dict_codes_filter(
     snapshot: &ComputeSnapshot,
     program: &ScanProgram,
     c_idx: usize,
-    order: &[usize],
-    step: usize,
     active_rows: &mut RowSet,
     target_path: &FieldPath,
     top_col: FieldId,
@@ -410,18 +361,14 @@ pub(crate) fn apply_dict_codes_filter(
     let decode_cols = FieldDemand::payload(program, &execution.morsel);
     let root_dtype = execution.morsel.plan.dtype();
     let in_decode = col_mask_contains_path(&decode_cols, target_path, root_dtype);
-    let still_needed = in_decode
-        || order[step + 1..].iter().any(|&next_c| {
-            execution
-                .satisfaction_by_slot
-                .get(next_c)
-                .is_none_or(|s| !s.is_all())
-                && col_mask_contains_path(
-                    &program.conjuncts[next_c].filter_cols,
-                    target_path,
-                    root_dtype,
-                )
-        });
+    let live = LiveInputs::new(
+        program,
+        &decode_cols,
+        snapshot.residuals(&execution.satisfaction_by_slot),
+        Some(c_idx),
+        &execution.morsel.plan,
+    );
+    let still_needed = in_decode || live.filter_path(top_col, target_path);
     let canon_col = program.should_canonicalize_dict_path(target_path);
     let target_slot_opt = if target_path.parts().len() <= 1 {
         Some(program.slot_for_field_id(top_col))
@@ -432,18 +379,11 @@ pub(crate) fn apply_dict_codes_filter(
         let prev_rows = active_rows.clone();
         *active_rows = narrow_active_rows(&prev_rows, &mask, surv);
         if !execution.decode_cache.col_cache.is_empty() {
-            let live_slots = compute_live_slots(
-                program,
-                &decode_cols,
-                &order[step + 1..],
-                &execution.satisfaction_by_slot,
-                root_dtype,
-            );
             execution.decode_cache.col_cache.narrow_rows_live(
                 &prev_rows,
                 active_rows,
                 &mask,
-                |slot| live_slots.get(slot.0).copied().unwrap_or(false),
+                |slot| live.slot(slot),
             );
         }
         if still_needed && let Some(target_slot) = target_slot_opt {

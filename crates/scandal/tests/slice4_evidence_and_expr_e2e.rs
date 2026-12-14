@@ -45,7 +45,7 @@ use scandal::plan::{
     Arity, BoundExpression, ChildName, ColMask, DecodeCx, EvidenceCost, ExecutionArgs, FieldId,
     FieldMask, FieldMaskOps, FieldSource, IndexEvidence, IoCx, LeafNode, NumericOperator, Plan,
     ReadBuffers, RowSet, ScalarFnExecutionResult, ScalarFnExprExt, ScalarFnId, ScalarFnVTable,
-    SecondaryIndex, ZoneBounds, and, col, gt, lit, numeric, pack,
+    SecondaryIndex, ZoneBounds, and, col, gt, lit, not_eq, numeric, pack,
 };
 use vortex_array::AnyColumnar;
 use vortex_array::arrays::bool::BoolArrayExt;
@@ -1320,5 +1320,48 @@ fn is_constant_stat_array_preserves_three_valued_null_when_unknown() -> VortexRe
         arr.execute_scalar(3, &mut ctx)?.is_null(),
         "Unknown null_count with min==max IsConstant must be NULL!"
     );
+    Ok(())
+}
+
+#[test]
+fn packed_root_survives_the_last_filter_for_a_different_projected_field() -> VortexResult<()> {
+    let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
+    let object = scheduler.register(ObjectSpec::new(
+        ObjectIdentity::unique("packed"),
+        64,
+        None,
+        Some(64),
+    ));
+    let array = StructArray::try_new(
+        FieldNames::from(["x", "pay"]),
+        vec![
+            PrimitiveArray::from_iter([1_i64, 2, 3]).into_array(),
+            PrimitiveArray::from_iter([30_i64, 25, 20]).into_array(),
+        ],
+        3,
+        Validity::NonNullable,
+    )?
+    .into_array();
+    let filter =
+        and(not_eq(col("x"), lit(4_i64)), not_eq(col("x"), lit(5_i64))).bind(array.dtype())?;
+    let request = ScanRequest::project_columns(
+        array.dtype(),
+        Some(filter),
+        ColMask::from_indices(vec![FieldId(1)]),
+    )?;
+    let (plan, _, decodes) = IoBackedLeaf::new(object, 0..64, array);
+    let scan =
+        Scan::open_with_scheduler(plan, request, Arc::clone(&scheduler), ScanOrder::RowOrdered)?;
+    let (batches, ranges) = drive_scan(&scan, &scheduler)?;
+    assert_eq!(ranges, vec![0..64]);
+    assert_eq!(decodes.load(Ordering::Relaxed), 1);
+    assert_eq!(batches.len(), 1);
+    let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
+    let output = batches[0].clone().execute::<StructArray>(&mut ctx)?;
+    let pay = output
+        .unmasked_field(0)
+        .clone()
+        .execute::<PrimitiveArray>(&mut ctx)?;
+    assert_eq!(pay.as_slice::<i64>(), &[30, 25, 20]);
     Ok(())
 }

@@ -3,7 +3,7 @@
 use super::evidence::FieldWave;
 use super::reads::ReadDependencies;
 use super::*;
-use crate::scan::compute::should_use_full_span;
+use crate::scan::compute::{LiveInputs, should_use_full_span};
 use crate::scan::planner::evaluation::{DictionaryInput, Evaluation};
 use crate::scan::planner::fields::FieldDemand;
 
@@ -648,19 +648,16 @@ impl ScanWorker {
         }
         let root_dtype = execution.morsel.plan.dtype();
         let decode_cols = FieldDemand::payload(&program, &execution.morsel);
-        let in_decode = col_mask_contains_path(&decode_cols, &target_path, root_dtype);
-        let still_needed = in_decode
-            || order[step + 1..].iter().any(|&next_c| {
-                execution
-                    .satisfaction_by_slot
-                    .get(next_c)
-                    .is_none_or(|s| !s.is_all())
-                    && col_mask_contains_path(
-                        &program.conjuncts[next_c].filter_cols,
-                        &target_path,
-                        root_dtype,
-                    )
-            });
+        let still_needed =
+            crate::scan::compute::col_mask_contains_path(&decode_cols, &target_path, root_dtype)
+                || LiveInputs::new(
+                    &program,
+                    &decode_cols,
+                    self.planner.residuals(&execution.satisfaction_by_slot),
+                    Some(c_idx),
+                    &execution.morsel.plan,
+                )
+                .filter_path(top_col, &target_path);
         if cached.val_mask.all_true()
             && !WindowedPlan::dtype(&codes_plan).is_nullable()
             && ancestor_validities.is_empty()

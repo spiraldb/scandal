@@ -19,6 +19,8 @@ pub(crate) use delivery::OutputBatch;
 mod dictionary_cache;
 mod fields;
 mod filter;
+mod live;
+pub(in crate::scan) use live::LiveInputs;
 mod lists;
 pub(super) mod metadata;
 mod morsel_execution;
@@ -65,7 +67,7 @@ pub(crate) use self::dictionary_cache::MAX_DICT_FILTER_CACHE_TOTAL_ENTRIES;
 pub(crate) use self::dictionary_cache::{CachedDictFilter, DictValuesKey, DictionaryCache};
 pub(crate) use self::filter::{
     apply_dict_codes_filter, apply_residual_filters_to_decoded, cache_remaining_filter_cols,
-    compute_live_slots, eval_conjunct_mask, eval_dict_values_mask, should_use_full_span,
+    eval_conjunct_mask, eval_dict_values_mask, should_use_full_span,
 };
 pub(crate) use self::lists::{resolve_ready_lists, resolve_ready_lists_at_plan_path};
 pub(crate) use self::morsel_execution::{MorselExecution, ResultCacheCandidate};
