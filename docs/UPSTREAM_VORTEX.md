@@ -7,7 +7,7 @@ Running log of upstream Vortex API gaps, performance traps, and resolved frictio
 ## Resolved / Eliminated in Slices 1–5 (Direct Upstream Reuse)
 
 - **Open Function & Expression Vocabulary (`vortex-array` / `vortex-expr`)**: `scandal` eliminated its closed `PredicateExpr`, `AggOp`, `StatOp`, `FalsifyExpr`, and `SatisfyExpr` enums and now compiles arbitrary `BoundExpression` trees, `ScalarFnVTable` (`is_null_sensitive`, `is_fallible`), `AggregateFnRef` / `AccumulatorRef`, and `vortex_expr::stats::{falsify, satisfy, bind_stats}` directly. *(Supersedes the closed-enum blocker in former Item #1; only minor per-function property refinements remain below.)*
-- **DataFusion Expression Pushdown (`vortex-datafusion`)**: `vortex_datafusion::convert::DefaultExpressionConverter` is `pub` in `abf3b3aaf` and now powers `crates/scandal-datafusion/src/expr.rs` directly across `LIKE`, `ILIKE`, `CAST`, `CASE`, `IN`, checked arithmetic, and column-to-column comparisons.
+- **DataFusion Expression Pushdown (`vortex-datafusion`)**: `vortex_datafusion::convert::DefaultExpressionConverter` is `pub` in `abf3b3aaf` and runs in the bundled integration through `crates/scandal-datafusion/src/expressions.rs` across `LIKE`, `ILIKE`, `CAST`, `CASE`, `IN`, checked arithmetic, and column-to-column comparisons.
 - **Nested Path Projection (`vortex-dtype`)**: `vortex_array::dtype::{FieldMask, FieldPath}` replaced `scandal`'s flat `ColMask`, enabling `O(K)` nested struct and shredded `Variant` pruning.
 
 ---
@@ -45,11 +45,11 @@ Running log of upstream Vortex API gaps, performance traps, and resolved frictio
 
 ## Open `vortex-datafusion` Gaps
 
-`scandal-datafusion` depends on upstream `vortex-datafusion` at the pinned Vortex rev for its public `convert` module. The vendored fork, which existed only to reach `#[doc(hidden)] _scan_engine` internals, was removed on 2026-12-08.
+`scandal-datafusion` depends on upstream `vortex-datafusion` at the pinned Vortex rev for its public `convert` module. That dependency enables file readers. The standalone `scandal-datafusion-adapter` converts basic predicates itself and leaves unsupported expressions in DataFusion unless the application installs a converter. The vendored fork, which existed only to reach `#[doc(hidden)] _scan_engine` internals, was removed on 2026-12-08.
 
 ### 9. Make `is_infallible` Public (`vortex-datafusion/src/convert/exprs/mod.rs`)
 - **Problem**: `is_infallible(&Expression)`, which `ExpressionConverter::try_convert_dynamic` uses, is `pub(crate)`.
-- **Impact**: `crates/scandal-datafusion/src/expr.rs` keeps its own copy so the unnest rule can hoist element filters only when they cannot fail.
+- **Impact**: `crates/scandal-datafusion-adapter/src/expr.rs` keeps its own copy so the unnest rule can hoist element filters only when they cannot fail.
 - **Proposed Upstream Fix**: Make it `pub` (or a method on `Expression`) next to `ExpressionConverter`.
 
 ---

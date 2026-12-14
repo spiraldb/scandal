@@ -9,6 +9,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use scandal::format::FileFormat;
+use scandal_datafusion_adapter::provider::PartitionFile;
 use scandal_parquet::ParquetFormat;
 use scandal_vortex::VortexFormat;
 use vortex_session::VortexSession;
@@ -108,10 +109,11 @@ impl ScandalFormat {
     pub fn configure(self, config: ScandalTableConfig, args: &[String]) -> ScandalTableConfig {
         match self {
             #[cfg(feature = "duckdb")]
-            Self::DuckDb => ScandalTableConfig {
-                duckdb_table: args.first().cloned(),
-                ..config
-            },
+            Self::DuckDb => {
+                let mut config = config;
+                config.duckdb_table = args.first().cloned();
+                config
+            }
             _ => {
                 let _ = args;
                 config
@@ -203,27 +205,6 @@ pub enum ScandalPartition {
         /// Its format.
         format: Arc<dyn FileFormat>,
     },
-}
-
-/// A file as the provider registers it: an object, its format, and what it needs besides.
-pub(crate) struct PartitionFile {
-    /// The file's object.
-    pub(crate) object: ScandalObjectEntry,
-    /// Opens and plans the file.
-    pub(crate) format: Arc<dyn FileFormat>,
-    /// The caller says the file deletes rows.
-    pub(crate) has_deletes: bool,
-}
-
-impl PartitionFile {
-    /// `object`, read through `format` alone.
-    pub(crate) fn new(object: ScandalObjectEntry, format: Arc<dyn FileFormat>) -> Self {
-        Self {
-            object,
-            format,
-            has_deletes: false,
-        }
-    }
 }
 
 impl ScandalPartition {

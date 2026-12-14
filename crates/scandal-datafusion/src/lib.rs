@@ -1,5 +1,8 @@
 //! DataFusion 56 integration for `scandal` over any [`scandal::format::FileFormat`]: Vortex,
 //! Parquet, Iceberg and DuckDB through [`formats`], or a caller's own.
+//! For an application supplying its own formats or plans, depend on
+//! [`scandal_datafusion_adapter`] directly. This distribution adds named
+//! readers, a Bloom sidecar and upstream expression conversion.
 //!
 //! - [`register_scandal_table_functions`]: `scandal_parquet(path)`, `scandal_vortex(path)` and
 //!   (with the `duckdb` feature) `scandal_duckdb(path, table)` SQL table functions
@@ -35,54 +38,27 @@
 //! Reuse the table across concurrent queries with separate physical plans.
 //! Reset a physical plan only after its previous execution has ended.
 
-pub mod agg_exec;
-pub mod agg_pushdown;
-pub mod exec;
-pub mod expr;
+mod expressions;
 pub mod formats;
-pub mod group_by_exec;
-pub mod nested_proj;
-pub mod optimizer;
-#[cfg(feature = "probe")]
-pub mod probe_exec;
 pub mod provider;
-pub mod rules;
-pub mod runtime;
+mod sidecar;
 pub mod table_function;
-pub mod unnest;
 
-pub use agg_exec::{ScandalAggExec, ScandalAggExpr, ScandalAggTelemetry};
-pub use exec::{ScandalExec, ScandalExecTelemetry};
-pub use expr::{
-    PushedPredicate, TranslatedFilter, contains_dynamic_filter, extract_dynamic_field_ids,
-    remap_physical_expr_to_table, translate_logical_expr, translate_physical_expr,
-};
 #[cfg(feature = "duckdb")]
 pub use formats::{DuckDbPartitionEntry, IntoDuckDbObjects};
 #[cfg(feature = "iceberg")]
 pub use formats::{IcebergDataFormat, IcebergPartitionEntry, IcebergPuffinLocation};
 pub use formats::{ScandalFormat, ScandalPartition, TableFormat};
-pub use group_by_exec::ScandalGroupByExec;
-#[cfg(feature = "probe")]
-pub use optimizer::SortedProbeJoinRule;
-pub use optimizer::{
-    AggregatePushdownRule, NestedFieldProjectionRule, ScandalOptimizerRules,
-    SessionStateBuilderExt, TopKZoneOrderRule, register_scandal_rules, scandal_optimizer_rules,
-};
-#[cfg(feature = "probe")]
-pub use probe_exec::{ScandalSortedProbeExec, ScandalSortedProbeTelemetry};
-pub use provider::{
-    ScandalObjectEntry, ScandalStorage, ScandalTable, ScandalTableConfig, ScandalTableProvider,
-    default_scandal_session,
-};
-pub use rules::{
-    ReverseScanRule, RuntimeBloomAttachment, RuntimeBloomFilterPushdown, RuntimeBloomTelemetry,
-    ScandalProbeHydrateExec, ScandalProbeHydrateTelemetry, TopKLateMaterializeProbeRule,
-    VortexZoneBloomIndex, ZonemapSortEliminationRule, register_scandal_new_rules,
-    scandal_new_rules,
-};
-pub use runtime::DataFusionMemoryAccountant;
-pub use scandal::host::HostScanTelemetry;
-pub use scandal::{HostMemoryAccountant, ScanKvCache};
+pub use provider::{ScandalTableConfig, ScandalTableProvider, default_scandal_session};
+pub use scandal_datafusion_adapter::*;
+pub use sidecar::VortexZoneBloomIndex;
 pub use table_function::{ScandalTableFunction, register_scandal_table_functions};
-pub use unnest::{ScandalUnnestExec, ScandalUnnestRule};
+
+pub mod rules {
+    pub use crate::VortexZoneBloomIndex;
+    pub use scandal_datafusion_adapter::rules::*;
+    pub mod runtime_bloom {
+        pub use crate::VortexZoneBloomIndex;
+        pub use scandal_datafusion_adapter::rules::runtime_bloom::*;
+    }
+}

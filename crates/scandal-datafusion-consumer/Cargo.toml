@@ -1,0 +1,24 @@
+[package]
+name = "scandal-datafusion-consumer"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+scandal-datafusion-adapter = { path = "../scandal-datafusion-adapter" }
+scandal.workspace = true
+datafusion = { workspace = true, features = ["sql"] }
+futures.workspace = true
+vortex-array.workspace = true
+vortex-arrow.workspace = true
+vortex-error.workspace = true
+
+[dev-dependencies]
+object_store.workspace = true
+scandal-tokio.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+
+[lints]
+workspace = true

@@ -9,26 +9,17 @@ license.workspace = true
 default = []
 duckdb = ["dep:scandal-duckdb-format"]
 iceberg = ["dep:scandal-iceberg"]
-probe = ["scandal/probe", "scandal-vortex/probe", "scandal-parquet/probe"]
+probe = ["scandal-datafusion-adapter/probe", "scandal/probe", "scandal-vortex/probe", "scandal-parquet/probe"]
 
 [dependencies]
+scandal-datafusion-adapter = { path = "../scandal-datafusion-adapter" }
 scandal = { workspace = true, features = ["vortex-io", "probe"] }
 scandal-tokio = { workspace = true }
 scandal-vortex = { workspace = true }
 scandal-parquet = { path = "../scandal-parquet", default-features = false }
 scandal-duckdb-format = { workspace = true, optional = true }
 scandal-iceberg = { path = "../scandal-iceberg", optional = true }
-datafusion = { workspace = true, features = ["sql", "string_expressions"] }
-datafusion-common.workspace = true
-datafusion-datasource.workspace = true
-datafusion-execution.workspace = true
-datafusion-expr.workspace = true
-datafusion-functions.workspace = true
-datafusion-physical-expr.workspace = true
-datafusion-physical-expr-adapter.workspace = true
-datafusion-physical-expr-common.workspace = true
-datafusion-physical-optimizer.workspace = true
-datafusion-physical-plan.workspace = true
+datafusion = { workspace = true, features = ["sql", "string_expressions", "parquet"] }
 arrow-array.workspace = true
 arrow-cast.workspace = true
 arrow-ord.workspace = true
@@ -42,7 +33,6 @@ parking_lot.workspace = true
 parquet.workspace = true
 rustc-hash.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"] }
-tracing = { workspace = true, features = ["std", "attributes"] }
 vortex = { workspace = true, features = ["files", "object_store", "tokio", "zstd"] }
 vortex-array.workspace = true
 vortex-arrow.workspace = true
@@ -52,10 +42,7 @@ vortex-error.workspace = true
 vortex-expr.workspace = true
 vortex-file.workspace = true
 vortex-layout.workspace = true
-vortex-parquet-variant.workspace = true
 vortex-session.workspace = true
-vortex-temporal.workspace = true
-vortex-utils = { workspace = true, features = ["dashmap"] }
 vortex-uuid.workspace = true
 
 [dev-dependencies]

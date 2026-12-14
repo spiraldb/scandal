@@ -106,11 +106,11 @@ impl IcebergDataFile {
     }
 
     /// The inner file's node, opening it through `io` on first use.
-    async fn inner(&self, io: &mut IoCx<'_>) -> VortexResult<&Arc<dyn LazyNode>> {
+    async fn inner(&self, io: &mut IoCx<'_>) -> VortexResult<Arc<dyn LazyNode>> {
         // Cached metadata can outlive the host which opened it.
         io.bind_object(&self.object)?;
         if let Some(inner) = self.inner.get() {
-            return Ok(inner);
+            return Ok(Arc::clone(inner));
         }
         let opened = self.format.open(&self.object, io).await?;
         if let Some(rows) = opened.row_domain().exact_rows()
@@ -133,7 +133,12 @@ impl IcebergDataFile {
                 "Iceberg field IDs must be resolved before scanning files with different names"
             );
         }
-        Ok(self.inner.get_or_init(|| opened))
+        // A format may return a transient node bound to this scheduler.
+        // Only independently bindable metadata can survive the expansion.
+        if !opened.is_reusable_metadata() {
+            return Ok(opened);
+        }
+        Ok(Arc::clone(self.inner.get_or_init(|| opened)))
     }
 
     /// Expands the surviving file through its inner format, which applies the file's deletes
@@ -144,7 +149,7 @@ impl IcebergDataFile {
         request: &ExpansionRequest,
         io: &mut IoCx<'_>,
     ) -> VortexResult<Arc<Plan>> {
-        let inner = Arc::clone(self.inner(io).await?);
+        let inner = self.inner(io).await?;
         let request = request
             .bind_file_deletes(
                 deletes.source(&self.deletion_vector),
@@ -174,6 +179,11 @@ impl IcebergDataFile {
 }
 
 impl LazyNode for IcebergDataFile {
+    fn is_reusable_metadata(&self) -> bool {
+        // A host-provided positional callback has no restartability contract.
+        !matches!(self.deletes, Some(IcebergDeletes::Positional(_)))
+    }
+
     fn accepts_root_deletes(&self) -> bool {
         true
     }
@@ -252,7 +262,7 @@ impl LazyNode for IcebergDataFile {
             match &self.deletes {
                 Some(deletes) => self.expand_with_deletes(deletes, request, io).await,
                 None => {
-                    let inner = Arc::clone(self.inner(io).await?);
+                    let inner = self.inner(io).await?;
                     request.expand_table_file(self.dtype(), &inner, io).await
                 }
             }

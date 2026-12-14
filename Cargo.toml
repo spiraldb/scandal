@@ -8,6 +8,8 @@ members = [
     "crates/scandal-iceberg",
     "crates/scandal-duckdb-format",
     "crates/scandal-datafusion",
+    "crates/scandal-datafusion-adapter",
+    "crates/scandal-datafusion-consumer",
     "crates/scandal-bench",
     "crates/scandal-ffi",
 ]
@@ -50,17 +52,10 @@ arrow-row = "60.2"
 arrow-schema = "60.2"
 arrow-select = "60.2"
 parquet = { version = "60.2", default-features = false, features = ["arrow", "snap", "brotli", "flate2-zlib-rs", "lz4", "zstd", "base64", "simdutf8"] }
-datafusion = { version = "56.0.0", default-features = false, features = ["parquet", "nested_expressions", "unicode_expressions", "regex_expressions", "datetime_expressions", "compression", "crypto_expressions"] }
-datafusion-common = "56.0.0"
+datafusion = { version = "56.0.0", default-features = false, features = ["nested_expressions", "unicode_expressions", "regex_expressions", "datetime_expressions", "compression", "crypto_expressions"] }
 datafusion-datasource = { version = "56.0.0", default-features = false }
-datafusion-execution = "56.0.0"
-datafusion-expr = "56.0.0"
 datafusion-functions = "56.0.0"
-datafusion-physical-expr = "56.0.0"
-datafusion-physical-expr-adapter = "56.0.0"
 datafusion-physical-expr-common = "56.0.0"
-datafusion-physical-optimizer = "56.0.0"
-datafusion-physical-plan = "56.0.0"
 
 # Storage & Async
 async-trait = "0.1.89"
@@ -86,7 +81,6 @@ smallvec = "1.15.2"
 hashbrown = "0.17.1"
 rustc-hash = "2.1.1"
 uuid = "1"
-tracing = { version = "0.1.41", default-features = false }
 
 # Benchmarking & Testing
 divan = "0.1.21"
