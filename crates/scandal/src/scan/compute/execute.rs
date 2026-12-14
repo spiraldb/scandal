@@ -486,6 +486,7 @@ impl ReadyCompute {
                 col_needs_full,
             } => {
                 let program = Arc::clone(&snapshot.bindings.program);
+                let mut resolved = false;
                 for ((id, child, child_masks), read_full) in
                     filter_fields.iter().zip(col_needs_full)
                 {
@@ -495,7 +496,7 @@ impl ReadyCompute {
                         && (!is_partial
                             || !execution.decode_cache.col_cache.has(slot, &active_rows))
                     {
-                        let _ = resolve_ready_lists_at_plan_path(
+                        resolved |= resolve_ready_lists_at_plan_path(
                             &mut execution,
                             &snapshot,
                             child,
@@ -509,7 +510,7 @@ impl ReadyCompute {
                     }
                 }
                 if let Some(vp) = &root_validity_plan {
-                    let _ = resolve_ready_lists_at_plan_path(
+                    resolved |= resolve_ready_lists_at_plan_path(
                         &mut execution,
                         &snapshot,
                         vp,
@@ -520,6 +521,9 @@ impl ReadyCompute {
                         &buffers,
                         exec_ctx,
                     )?;
+                }
+                if !resolved {
+                    vortex_bail!("Filter has an unresolved list without pending inputs");
                 }
                 ComputeOutcome::FilterStep {
                     execution,
@@ -562,25 +566,10 @@ impl ReadyCompute {
                     }
                 }
             }
-            MorselOperation::ResolveProjectLists { masks, input } => {
-                let plan = Arc::clone(&execution.morsel.plan);
-                let rows = execution.morsel.live_rows.clone();
-                let _ = resolve_ready_lists(
-                    &mut execution,
-                    &snapshot,
-                    &plan,
-                    &rows,
-                    &masks,
-                    true,
-                    &buffers,
-                    exec_ctx,
-                )?;
-                ComputeOutcome::ProjectListsResolved {
-                    execution,
-                    buffers,
-                    input,
-                }
-            }
+            MorselOperation::Project {
+                input,
+                speculate_lists,
+            } => execution.project(&snapshot, input, buffers, speculate_lists, exec_ctx)?,
             MorselOperation::DecodeDistinctDictValues {
                 values_plan,
                 key_dtype,
@@ -623,20 +612,7 @@ impl ReadyCompute {
             MorselOperation::Reduce(reduction) => {
                 reduction.execute(execution, &snapshot, buffers, exec_ctx)?
             }
-            MorselOperation::Decode => {
-                let decoded = decode_morsel(&mut execution, &snapshot, &buffers, exec_ctx)?;
-                let delivery_row_range = execution.morsel.delivery_row_range();
-                let result_cache = execution.pending_result_cache.take();
-                // Drop `buffers` and per-morsel caches immediately so `SegmentBudget` permits return
-                // right when CPU decode completes!
-                drop(buffers);
-                drop(execution);
-                ComputeOutcome::Decoded {
-                    delivery_row_range,
-                    output: decoded,
-                    result_cache,
-                }
-            }
+            MorselOperation::Decode => execution.decode_output(&snapshot, &buffers, exec_ctx)?,
             MorselOperation::UnnestResolveOffsets { target } => {
                 let Some(spec) = snapshot.bindings.program.unnest_spec().cloned() else {
                     vortex_bail!("Internal error: UnnestResolveOffsets on non-Unnest ScanProgram");

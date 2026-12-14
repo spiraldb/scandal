@@ -9,17 +9,16 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use futures::FutureExt;
 use futures::future::BoxFuture;
 use vortex_error::{VortexResult, vortex_err};
 
-use super::{DeleteSource, IoCx, Plan, PreloadedDeletes, RowSet};
+use super::{DeleteSource, IoCx, Plan, PreloadedDeletes, RowSet, RowSpan};
 
 /// The deletes of file rows `rows`, numbered from the chunk's first row.
 #[derive(Debug)]
 pub struct ChunkDeletes {
     file: Arc<dyn DeleteSource>,
-    rows: Range<u64>,
+    span: RowSpan,
     preloaded: ChunkPreloaded,
 }
 
@@ -35,22 +34,21 @@ impl ChunkDeletes {
     /// The deletes `file` makes among file rows `rows`.
     #[must_use]
     pub fn new(file: Arc<dyn DeleteSource>, rows: Range<u64>) -> Self {
+        let span = RowSpan::new(rows);
         let preloaded = match file.preloaded() {
             PreloadedDeletes::Lazy => ChunkPreloaded::Lazy,
-            PreloadedDeletes::Excluded(set) => ChunkPreloaded::Excluded(Self::slice(set, &rows)),
-            PreloadedDeletes::Included(set) => ChunkPreloaded::Included(Self::slice(set, &rows)),
+            PreloadedDeletes::Excluded(set) => {
+                ChunkPreloaded::Excluded(span.selection_to_local(set))
+            }
+            PreloadedDeletes::Included(set) => {
+                ChunkPreloaded::Included(span.selection_to_local(set))
+            }
         };
         Self {
             file,
-            rows,
+            span,
             preloaded,
         }
-    }
-
-    /// The rows of `set` within `rows`, numbered from `rows.start`.
-    fn slice(set: &RowSet, rows: &Range<u64>) -> RowSet {
-        set.intersect(&RowSet::from_range(rows.clone()))
-            .shifted_back(rows.start)
     }
 
     /// Whether the chunk is known to lose no rows, so it needs no wrapping.
@@ -58,8 +56,32 @@ impl ChunkDeletes {
         match &self.preloaded {
             ChunkPreloaded::Lazy => false,
             ChunkPreloaded::Excluded(deleted) => deleted.is_empty(),
-            ChunkPreloaded::Included(kept) => kept.len() == self.rows.end - self.rows.start,
+            ChunkPreloaded::Included(kept) => kept.len() == self.span.row_count(),
         }
+    }
+}
+
+impl RowSpan {
+    /// A chunk and a split window have identical physical coordinates.
+    /// The parent owns the read and only sees positions within this span.
+    pub(crate) fn fetch_deleted<'a>(
+        self,
+        source: &'a dyn DeleteSource,
+        surviving: &RowSet,
+        io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<RowSet>> {
+        let surviving = surviving.clone();
+        Box::pin(async move {
+            let parent = io
+                .compute(move |_| Ok(self.selection_to_parent(&surviving)))
+                .await?;
+            if parent.is_empty() {
+                return Ok(RowSet::empty());
+            }
+            let deleted = source.fetch_deleted(&parent, io).await?;
+            io.compute(move |_| Ok(self.selection_to_local(&deleted)))
+                .await
+        })
     }
 }
 
@@ -77,12 +99,7 @@ impl DeleteSource for ChunkDeletes {
         surviving: &'a RowSet,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<RowSet>> {
-        async move {
-            let in_file = surviving.shifted_forward(self.rows.start);
-            let deleted = self.file.fetch_deleted(&in_file, io).await?;
-            Ok(Self::slice(&deleted, &self.rows))
-        }
-        .boxed()
+        self.span.fetch_deleted(self.file.as_ref(), surviving, io)
     }
 
     fn cache_digest(&self) -> Option<[u8; 32]> {
@@ -90,8 +107,8 @@ impl DeleteSource for ChunkDeletes {
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"scandal.chunk_deletes.v1");
         hasher.update(&file);
-        hasher.update(&self.rows.start.to_le_bytes());
-        hasher.update(&self.rows.end.to_le_bytes());
+        hasher.update(&self.span.parent_row_range().start.to_le_bytes());
+        hasher.update(&self.span.parent_row_range().end.to_le_bytes());
         Some(*hasher.finalize().as_bytes())
     }
 }

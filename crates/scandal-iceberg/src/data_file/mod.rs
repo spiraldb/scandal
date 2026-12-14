@@ -66,7 +66,7 @@ impl IcebergManifestEntry {
 pub struct IcebergDataFile {
     /// The data file.
     object: ObjectSpec,
-    bounds: ManifestBounds,
+    bounds: Arc<ManifestBounds>,
     deletes: Option<IcebergDeletes>,
     format: Arc<dyn FileFormat>,
     /// The inner file's node, opened by the first expansion that survives manifest pruning.
@@ -89,11 +89,11 @@ impl IcebergDataFile {
     ) -> Self {
         Self {
             object,
-            bounds: ManifestBounds {
+            bounds: Arc::new(ManifestBounds {
                 row_count: entry.row_count,
                 dtype: table_dtype,
                 columns: entry.columns,
-            },
+            }),
             deletes: entry.deletes,
             format,
             inner: OnceLock::new(),
@@ -162,14 +162,37 @@ impl IcebergDataFile {
 
     /// Whether the manifest's bounds prove the request's open-time conjuncts false for every
     /// row: then the file costs no reads, neither its footer nor its deletes.
-    pub(crate) fn pruned_by_manifest(&self, request: &ExpansionRequest, io: &mut IoCx<'_>) -> bool {
-        if !request.allows_open_pruning() || !self.bounds.prunes(request.open_conjuncts(), io) {
-            return false;
+    async fn pruned_by_manifest(
+        &self,
+        request: &ExpansionRequest,
+        io: &mut IoCx<'_>,
+    ) -> VortexResult<bool> {
+        if !request.allows_open_pruning()
+            || self.bounds.columns.is_empty()
+            || !request
+                .open_conjuncts()
+                .iter()
+                .any(|c| c.falsify_proof.is_some())
+        {
+            return Ok(false);
         }
-        let dynamic = request.has_open_dynamic_conjuncts()
-            && !self.bounds.prunes(request.static_conjuncts(), io);
-        request.record_pruned(u64::from(!dynamic), u64::from(dynamic));
-        true
+        let bounds = Arc::clone(&self.bounds);
+        let snapshot = request.clone();
+        let pruned = io
+            .compute(move |ctx| {
+                if !bounds.prunes(snapshot.open_conjuncts(), ctx) {
+                    return Ok(None);
+                }
+                Ok(Some(
+                    snapshot.has_open_dynamic_conjuncts()
+                        && !bounds.prunes(snapshot.static_conjuncts(), ctx),
+                ))
+            })
+            .await?;
+        if let Some(dynamic) = pruned {
+            request.record_pruned(u64::from(!dynamic), u64::from(dynamic));
+        }
+        Ok(pruned.is_some())
     }
 
     /// The manifest's answers to `requests` as one zone covering the file.
@@ -254,7 +277,7 @@ impl LazyNode for IcebergDataFile {
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         async move {
-            if self.pruned_by_manifest(request, io) {
+            if self.pruned_by_manifest(request, io).await? {
                 return Ok(Arc::new(Plan::Empty {
                     dtype: self.bounds.dtype.clone(),
                 }));

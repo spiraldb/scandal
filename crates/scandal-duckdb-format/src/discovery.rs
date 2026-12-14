@@ -53,7 +53,7 @@ impl Discovery {
 
     // Only this walk decides which blocks are required. Deferred opens let
     // the catalog parser request the root and any continuations directly.
-    fn advance(&mut self) -> VortexResult<Step> {
+    fn advance(&mut self, tail: Option<(u64, &Bytes)>) -> VortexResult<Step> {
         loop {
             let ids = match self.phase {
                 Phase::Seed => {
@@ -83,7 +83,16 @@ impl Discovery {
                     Err(MetaReadError::Corrupt(e)) => return Err(e),
                 },
             };
-            let missing = Block::missing(&self.header, &self.store, ids)?;
+            let mut missing = Vec::new();
+            for block in Block::missing(&self.header, &self.store, ids)? {
+                if let Some((offset, bytes)) = tail
+                    && let Some(idx) = block.offset.checked_sub(offset)
+                {
+                    block.load(&self.store, bytes, idx)?;
+                } else {
+                    missing.push(block);
+                }
+            }
             if !missing.is_empty() {
                 return Ok(Step::Need(missing));
             }
@@ -107,7 +116,20 @@ impl Discovery {
         source: Source<'_>,
     ) -> VortexResult<DuckDbDatabase> {
         loop {
-            let blocks = match self.advance()? {
+            // Keep parsing through all resident blocks in one job, including
+            // checksums for any new block discovered in the speculative tail.
+            let tail = match &source {
+                Source::Cache(_) => None,
+                Source::Storage(tail) => tail.clone(),
+            };
+            let (next, step) = io
+                .compute(move |_| {
+                    let step = self.advance(tail.as_ref().map(|(off, bytes)| (*off, bytes)))?;
+                    Ok((self, step))
+                })
+                .await?;
+            self = next;
+            let blocks = match step {
                 Step::Ready(catalog) => {
                     return Ok(self.finish(object, options, catalog).bind_registry(io));
                 }
@@ -125,20 +147,8 @@ impl Discovery {
                         self.store.insert(block.id, payload);
                     }
                 }
-                Source::Storage(tail) => {
-                    let mut reads = Vec::new();
-                    for block in blocks {
-                        if let Some((offset, bytes)) = tail
-                            && let Some(idx) = block.offset.checked_sub(*offset)
-                        {
-                            block.load(&self.store, bytes, idx)?;
-                        } else {
-                            reads.push(block);
-                        }
-                    }
-                    if !reads.is_empty() {
-                        Block::stage(reads, object, io).finish(&self.store).await?;
-                    }
+                Source::Storage(_) => {
+                    Block::fetch(blocks, object, &self.store, io).await?;
                 }
             }
         }
@@ -157,16 +167,10 @@ pub(crate) fn from_image(
 ) -> VortexResult<DuckDbDatabase> {
     // All registered blocks are already resident even for a deferred plan.
     let mut open = Discovery::new(DuckDbFileHeader::parse_prefix(bytes)?, true, false);
-    loop {
-        match open.advance()? {
-            Step::Ready(catalog) => return Ok(open.finish(object, options, catalog)),
-            Step::Need(blocks) => {
-                for block in blocks {
-                    block.load(&open.store, bytes, block.offset)?;
-                }
-            }
-        }
-    }
+    let Step::Ready(catalog) = open.advance(Some((0, bytes)))? else {
+        return Err(vortex_err!("incomplete DuckDB image"));
+    };
+    Ok(open.finish(object, options, catalog))
 }
 
 impl DuckDbDatabase {
@@ -245,9 +249,14 @@ impl DuckDbDatabase {
                 let bytes = host_bytes(&handles[0])?;
                 if let Some(len) = whole {
                     vortex_ensure!(bytes.len() == len as usize, "short whole-file DuckDB read");
-                    return Ok(from_image(object, &bytes, options)?.bind_registry(io));
+                    let db = io
+                        .compute(move |_| from_image(object, &bytes, options))
+                        .await?;
+                    return Ok(db.bind_registry(io));
                 }
-                let header = DuckDbFileHeader::parse_prefix(&bytes)?;
+                let header = io
+                    .compute(move |_| DuckDbFileHeader::parse_prefix(&bytes))
+                    .await?;
                 let tail = if let Some((off, len)) = tail
                     && header.active_db.block_alloc_size == DEFAULT_BLOCK_ALLOC_SIZE
                 {

@@ -11,6 +11,8 @@
 mod tests;
 
 mod admission;
+mod application;
+use application::{AppliedFields, AppliedSubtree, ColumnEvidence};
 mod dependencies;
 mod dispatch;
 pub use dependencies::WorkerDependencies;
@@ -72,10 +74,9 @@ use crate::plan::{
 };
 use crate::scan::AccumulatorSet;
 use crate::scan::agg::PartialWindow;
-use crate::scan::compute::{ComputeTask, OutputBatch};
+use crate::scan::compute::{ComputeTask, OutputBatch, ProjectResume};
 use crate::scan::driver::{DeferredInputProgressGuard, OrderedBatch, ResultDelivery};
 use crate::scan::planner::expansion::DeleteAction;
-use crate::scan::planner::fields::ProjectInput;
 use crate::split::WindowedPlan;
 use crate::sync::{OrderBuffer, OrderedStep, WaitQueue, WaitRegistration, Waiter};
 
@@ -149,10 +150,18 @@ enum PendingEvidence {
         execution: MorselExecution,
         order: Vec<usize>,
         step: usize,
-        active_rows: RowSet,
+        selection: FieldSelection,
         carried_bufs: ReadBuffers,
         tasks: SmallVec<[PreFilterEvidenceTask; 1]>,
     },
+}
+
+// A wave owns exactly one selection. Later siblings cannot apply against
+// stale rows while an earlier result is being intersected.
+#[derive(Debug)]
+enum FieldSelection {
+    Ready(RowSet),
+    Applying(NodeTask<AppliedFields>),
 }
 
 #[derive(Clone, Debug)]
@@ -216,6 +225,7 @@ enum PendingNodeTask {
 #[derive(Debug)]
 enum MorselResumePoint {
     Filter {
+        binding: Box<filter::BoundFields>,
         order: Vec<usize>,
         step: usize,
         active_rows: RowSet,
@@ -260,7 +270,7 @@ enum MorselResumePoint {
         target: super::unnest::UnnestListTarget,
         final_plan: super::unnest::UnnestFinalPlan,
     },
-    Project(ProjectInput),
+    Project(ProjectResume),
 }
 
 #[derive(Debug)]
@@ -815,6 +825,8 @@ impl ScanWorker {
 
     /// Advance planning, poll I/O and publish completed batches. Independent
     /// work can be issued concurrently and completed in any order.
+    /// Return results as they become available. Once the pipeline is full,
+    /// this worker waits for a completion before issuing more work.
     pub fn step(&mut self) -> VortexResult<ScanWorkerProgress> {
         self.transition(|worker| {
             let mut turn = worker.begin_turn();
@@ -847,8 +859,9 @@ impl ScanWorker {
         let mut pulling = false;
         let mut step = if !self.registration.needs_input() {
             ReadyStep::Report(ScanWorkerProgress::Done)
-        } else if self.reduction_phase == WorkerReductionPhase::Driving
-            && self.compute_issuer.pending()
+        } else if self.compute_issuer.outstanding() >= super::scheduling::turn::MAX_PIPELINED_TASKS
+            || (self.reduction_phase == WorkerReductionPhase::Driving
+                && self.compute_issuer.pending())
         {
             self.wait_for_compute()
         } else if let Some(step) = self
@@ -1516,15 +1529,15 @@ impl ScanWorker {
                 }
                 Ok(None)
             }
-            ComputeOutcome::ProjectListsResolved {
+            ComputeOutcome::ProjectPending {
                 mut execution,
-                input,
+                dependencies,
                 buffers,
             } => {
                 if self.revalidate_satisfaction(&mut execution.satisfaction_by_slot) {
                     self.rerun_invalidated_dynamic_filter(execution, &buffers)?;
                 } else {
-                    self.project_columns(execution, input, &buffers, true)?;
+                    self.register_projection(execution, dependencies, buffers)?;
                 }
                 Ok(None)
             }
@@ -2124,7 +2137,8 @@ impl ScanWorker {
                 order,
                 step,
                 active_rows,
-            } => self.advance_filter_step(execution, order, step, active_rows, &buffers),
+                binding,
+            } => self.queue_bound_filter(execution, order, step, active_rows, buffers, *binding),
             MorselResumePoint::DictValues {
                 order,
                 step,
@@ -2204,9 +2218,7 @@ impl ScanWorker {
             MorselResumePoint::UnnestProject { target, final_plan } => {
                 self.finish_unnest_project_io(execution, target, final_plan, &buffers, false)
             }
-            MorselResumePoint::Project(input) => {
-                self.project_columns(execution, input, &buffers, false)
-            }
+            MorselResumePoint::Project(resume) => self.resume_project(execution, resume, buffers),
         }
     }
 

@@ -155,9 +155,20 @@ fn trial(
         _ => None,
     };
     let batches = host.drive_tasks(std::iter::once(async move {
-        let ScanWorkerProgress::Blocked(waiter) = worker.step().expect("request key") else {
-            panic!("expected key read");
+        let waiter = loop {
+            match worker.step().expect("request key") {
+                ScanWorkerProgress::Compute(work) if work.unlocks_io() => {
+                    let dependencies = work.execute().expect("plan key and optional payload");
+                    assert_eq!(io.resource_snapshot().queued_logical_reads, 0);
+                    worker
+                        .complete(dependencies)
+                        .expect("register filter reads");
+                }
+                ScanWorkerProgress::Blocked(waiter) => break waiter,
+                other => panic!("expected key planning or storage wait, got {other:?}"),
+            }
         };
+        assert_eq!(key_decodes.load(Ordering::Relaxed), 0);
         let mut reads = Vec::new();
         let mut held = None;
         let queued = delivery == Delivery::Queued;

@@ -70,7 +70,7 @@ impl<'a> ProofBatch<'a> {
         let mut task = Context::from_waker(Waker::noop());
         // A one-shot proof must never enqueue a job whose receiver is
         // about to be dropped. Cold answers remain in the evidence queue.
-        let mut immediate = io.immediate();
+        let mut immediate = io.immediate_proof();
         let mut future = std::pin::pin!(self.eval(proof, &mut immediate, ctx));
         match future.as_mut().poll(&mut task) {
             Poll::Ready(result) => Some(result),
@@ -199,7 +199,7 @@ impl<'a> ProofBatch<'a> {
         {
             return Ok(Mask::new_false(nzones));
         }
-        if !io.schedules_compute() {
+        if io.inline_compute() {
             return proof.apply(fields, self.bounds, &mut self.row_counts, ctx);
         }
         let proof = proof.clone();
@@ -262,7 +262,7 @@ impl<'a> ProofBatch<'a> {
             array
         };
         let zero_count = agg.is::<AllNonNull>() || agg.is::<AllNonNan>();
-        if !io.schedules_compute() {
+        if io.inline_compute() {
             return Self::summary(counts, zero_count, self.bounds, &mut self.row_counts, ctx);
         }
         let bounds = self.bounds.clone();

@@ -95,6 +95,10 @@ impl TrackedLeaf {
 }
 
 impl LeafNode for TrackedLeaf {
+    fn has_fixed_inputs(&self) -> bool {
+        true
+    }
+
     fn row_count(&self) -> u64 {
         u64::try_from(self.array.len()).unwrap_or(0)
     }

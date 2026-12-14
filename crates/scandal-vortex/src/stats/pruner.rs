@@ -33,6 +33,22 @@ use super::{decode_flat_stats_handle, resolve_preloaded_or_fetch_segment};
 /// Sans-IO file-level and per-zone `ZonedLayout` statistics pruner for Vortex scans.
 pub struct VortexZonePruner;
 
+/// Surviving file-relative windows and their cardinality, computed together.
+#[derive(Default)]
+pub(crate) struct PrunedWindows {
+    pub(crate) windows: Vec<Range<u64>>,
+    pub(crate) rows: u64,
+}
+
+impl PrunedWindows {
+    pub(crate) fn all(rows: u64) -> Self {
+        Self {
+            windows: iter::once(0..rows).collect(),
+            rows,
+        }
+    }
+}
+
 impl VortexZonePruner {
     /// Evaluates `conjuncts` against `Footer::statistics()` (Tier 1, 0 I/O) and per-column
     /// `ZonedLayout` zone maps (Tier 2, fetched on demand unless already resident),
@@ -59,11 +75,29 @@ impl VortexZonePruner {
         session: &VortexSession,
         io: &mut IoCx<'_>,
     ) -> VortexResult<Vec<Range<u64>>> {
+        Self::prune_for_scan(
+            footer, conjuncts, preloaded, zone_cache, object_id, session, io,
+        )
+        .await
+        .map(|pruned| pruned.windows)
+    }
+
+    /// Preserve the count with the windows so the driver never has to
+    /// traverse the runs to attribute open-time pruning.
+    pub(crate) async fn prune_for_scan(
+        footer: &Footer,
+        conjuncts: &[CompiledConjunct],
+        preloaded: &FxHashMap<u32, BufferHandle>,
+        zone_cache: Option<&DecodedZoneStatsCache>,
+        object_id: ObjectId,
+        session: &VortexSession,
+        io: &mut IoCx<'_>,
+    ) -> VortexResult<PrunedWindows> {
         Self::evaluate::<false>(
             footer, conjuncts, preloaded, zone_cache, object_id, session, io,
         )
         .await
-        .map(|(windows, _)| windows)
+        .map(|(pruned, _)| pruned)
     }
 
     /// Evaluates `conjuncts` using an optional [`DecodedZoneStatsCache`] (populating it on miss),
@@ -81,6 +115,7 @@ impl VortexZonePruner {
             footer, conjuncts, preloaded, zone_cache, object_id, session, io,
         )
         .await
+        .map(|(pruned, satisfiable)| (pruned.windows, satisfiable))
     }
 
     async fn evaluate<const SATISFACTION: bool>(
@@ -91,18 +126,18 @@ impl VortexZonePruner {
         object_id: ObjectId,
         session: &VortexSession,
         io: &mut IoCx<'_>,
-    ) -> VortexResult<(Vec<Range<u64>>, FxHashSet<FieldId>)> {
+    ) -> VortexResult<(PrunedWindows, FxHashSet<FieldId>)> {
         let root_layout = footer.layout();
         let full_rows = root_layout.row_count();
         if full_rows == 0 {
-            return Ok((Vec::new(), FxHashSet::default()));
+            return Ok(Default::default());
         }
         if conjuncts.is_empty()
             || !conjuncts
                 .iter()
                 .any(|c| c.falsify_proof.is_some() || c.satisfy_proof.is_some())
         {
-            return Ok((iter::once(0..full_rows).collect(), FxHashSet::default()));
+            return Ok((PrunedWindows::all(full_rows), FxHashSet::default()));
         }
 
         // The footer can reject the whole file before we request a single zone map.
@@ -133,7 +168,7 @@ impl VortexZonePruner {
                 })
                 .await?;
             if rejected {
-                return Ok((Vec::new(), FxHashSet::default()));
+                return Ok(Default::default());
             }
         }
 
@@ -155,7 +190,7 @@ impl VortexZonePruner {
                     })
                     .await?;
                 if live.is_empty() {
-                    return Ok((Vec::new(), FxHashSet::default()));
+                    return Ok(Default::default());
                 }
             }
         }
@@ -163,30 +198,36 @@ impl VortexZonePruner {
         // A zone proven true may have been eliminated by another conjunct
         // with different cuts. Only attribute satisfaction on surviving rows.
         let mut satisfiable = FxHashSet::default();
-        if !SATISFACTION {
-            return Ok((live.to_runs_vec(), satisfiable));
-        }
-        for conjunct in conjuncts {
-            if let Some(proof) = &conjunct.satisfy_proof
-                && {
-                    let live = live.clone();
-                    maps.evaluate(proof, io, move |proven| {
-                        proven.is_some_and(|rows| !live.intersect(&rows).is_empty())
-                    })
-                    .await?
-                }
-            {
-                match conjunct.filter_cols.indices() {
-                    Some(ids) => satisfiable.extend(ids.iter().copied()),
-                    None => {
-                        let fields = root_layout.dtype().as_struct_fields_opt();
-                        satisfiable.extend((0..fields.map_or(1, |f| f.nfields())).map(FieldId));
+        if SATISFACTION {
+            for conjunct in conjuncts {
+                if let Some(proof) = &conjunct.satisfy_proof
+                    && {
+                        let live = live.clone();
+                        maps.evaluate(proof, io, move |proven| {
+                            proven.is_some_and(|rows| !live.intersect(&rows).is_empty())
+                        })
+                        .await?
+                    }
+                {
+                    match conjunct.filter_cols.indices() {
+                        Some(ids) => satisfiable.extend(ids.iter().copied()),
+                        None => {
+                            let fields = root_layout.dtype().as_struct_fields_opt();
+                            satisfiable.extend((0..fields.map_or(1, |f| f.nfields())).map(FieldId));
+                        }
                     }
                 }
             }
         }
-        io.compute(move |_| Ok((live.to_runs_vec(), satisfiable)))
-            .await
+        let pruned = io
+            .compute(move |_| {
+                Ok(PrunedWindows {
+                    rows: live.len(),
+                    windows: live.to_runs_vec(),
+                })
+            })
+            .await?;
+        Ok((pruned, satisfiable))
     }
 }
 

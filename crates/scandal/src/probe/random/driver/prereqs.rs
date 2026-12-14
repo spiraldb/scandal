@@ -15,8 +15,8 @@ use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_err};
 
 use crate::plan::{
-    AggRequest, DeleteSource, FieldId, FieldMaskOps, IoCx, NodeTask, PreloadedDeletes, RowSet,
-    ZoneBounds, ZoneSelection, ZoneSource,
+    AggRequest, ColMask, DeleteSource, FieldId, FieldMaskOps, IoCx, NodeTask, PreloadedDeletes,
+    RowSet, ZoneBounds, ZoneSelection, ZoneSource,
 };
 
 use super::compute::RandomOutput;
@@ -163,6 +163,7 @@ impl Prerequisites {
         mut self,
         mut files: Vec<FileEntry>,
         answer: Option<Answer>,
+        projection: &ColMask,
     ) -> VortexResult<RandomOutput> {
         if let Some(answer) = answer {
             self.apply(&mut files[self.file].chunks[self.chunk], answer)?;
@@ -176,8 +177,8 @@ impl Prerequisites {
                     next,
                 } if self.surviving.is_none() => {
                     let Some(first) = requests.get(*next) else {
-                        let matches = RandomProbe::match_rows(&files, requests);
-                        return Ok(RandomOutput::Rows(files, *wave_len, matches));
+                        let payload = RandomProbe::match_rows(&files, requests, projection)?;
+                        return Ok(RandomOutput::Rows(files, *wave_len, payload));
                     };
                     self.file = first.file_idx;
                     self.chunk = first.chunk_idx;
@@ -189,7 +190,7 @@ impl Prerequisites {
                 }
                 ResolvedWave::Keys(keys) => {
                     let Some(file) = files.get(self.file) else {
-                        let candidates = RandomProbe::prune_keys(&files, &self.columns, keys);
+                        let candidates = RandomProbe::prune_keys(&files, &self.columns, keys)?;
                         return Ok(RandomOutput::Keys(files, keys.len(), candidates));
                     };
                     if self.chunk == file.chunks.len() {

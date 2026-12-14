@@ -196,18 +196,28 @@ impl LazyNode for DuckDbLazyRowGroup {
                 )
             });
         }
-        let demand = &*request.demand_for(self.dtype());
-        let col_indices =
-            FieldMaskOps::resolve_struct_indices(&self.table.struct_dtype, demand.field_masks());
-        let load = self.table.resolve_columns(
-            &self.meta_store,
-            Some(self.object_id),
-            self.row_group_idx,
-            col_indices,
-            io,
-        );
         Box::pin(async move {
-            load.await?;
+            let snapshot = request.clone();
+            let table = Arc::clone(&self.table);
+            let columns = io
+                .compute(move |_| {
+                    let demand = snapshot.demand_for(&table.struct_dtype);
+                    Ok(FieldMaskOps::resolve_struct_indices(
+                        &table.struct_dtype,
+                        demand.field_masks(),
+                    ))
+                })
+                .await?;
+            self.table
+                .resolve_columns(
+                    &self.meta_store,
+                    self.object_id,
+                    self.row_group_idx,
+                    columns,
+                    io,
+                )
+                .await?;
+            // Only attach descriptors here. Segment parsing is complete.
             Ok(build_single_row_group_plan(
                 self.object_id,
                 &self.table,
@@ -302,18 +312,22 @@ impl LazyNode for DuckDbLazyTable {
                 )
             });
         }
-        let opening = DuckDbDatabase::open_with_options(self.object_id, self.options, io);
         Box::pin(async move {
-            let db = opening.await?;
-            let plan = db.table_plan(&self.table_name)?;
-            vortex_ensure!(
-                plan.dtype() == &self.dtype,
-                "DuckDbLazyTable dtype mismatch for {:?}: expected {}, found {}",
-                self.table_name,
-                self.dtype,
-                plan.dtype()
-            );
-            Ok(plan)
+            let db = DuckDbDatabase::open_with_options(self.object_id, self.options, io).await?;
+            let name = self.table_name.clone();
+            let dtype = self.dtype.clone();
+            io.compute(move |_| {
+                let plan = db.table_plan(&name)?;
+                vortex_ensure!(
+                    plan.dtype() == &dtype,
+                    "DuckDbLazyTable dtype mismatch for {:?}: expected {}, found {}",
+                    name,
+                    dtype,
+                    plan.dtype()
+                );
+                Ok(plan)
+            })
+            .await
         })
     }
 }

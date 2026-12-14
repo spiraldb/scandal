@@ -320,13 +320,22 @@ mod tests {
         ] {
             for rule in rules {
                 // One full 8,192-row output batch per group avoids host coalescing.
-                // Each local sort can contribute two rows to the merged result.
                 let single_ctx =
                     SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1));
                 let single = provider.scan(&single_ctx.state(), None, &[], None).await?;
                 let distributed =
                     RepartitionExec::try_new(single, Partitioning::RoundRobinBatch(2))?;
-                let sorted = local(Arc::new(distributed), Some(2));
+                // DataFusion shares a TopK threshold across partitions. Keep
+                // just the largest qualifying key in the second group. Only
+                // the first group fills its heap, and its threshold always
+                // admits that key, regardless of which group runs first.
+                let predicate = Arc::new(BinaryExpr::new(
+                    Arc::clone(&id),
+                    Operator::LtEq,
+                    lit(8193_i64),
+                ));
+                let filtered = FilterExecBuilder::new(predicate, Arc::new(distributed)).build()?;
+                let sorted = local(Arc::new(filtered), Some(2));
                 let projection =
                     ProjectionExec::try_new([ProjectionExpr::new(Arc::clone(&id), "id")], sorted)?;
                 let projected: Plan = Arc::new(BufferExec::new(Arc::new(projection), 2));
@@ -338,9 +347,7 @@ mod tests {
                     "{rule:?} {global:?}"
                 );
                 assert_eq!(result.schema(), projected.schema());
-                // DF shares a threshold across local heaps. Visit the group
-                // with smaller keys first so the second can still contribute.
-                let expected = &[16_384, 16_383, 8192, 8191][..global.unwrap_or(4)];
+                let expected = &[8193, 8192, 8191][..global.unwrap_or(3)];
                 assert_eq!(ids(result, &ctx).await?, expected, "{rule:?} {global:?}");
             }
         }

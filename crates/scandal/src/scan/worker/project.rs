@@ -1,8 +1,9 @@
 //! Select a projection strategy and collect the reads needed to decode it.
 
 use super::*;
-use crate::scan::compute::LiveInputs;
-use crate::scan::planner::fields::{FieldDemand, Projection};
+use crate::kernel::LateMaterializationMode;
+use crate::scan::compute::{LiveInputs, ProjectDependencies};
+use crate::scan::planner::fields::{FieldDemand, ProjectInput, Projection};
 
 impl ScanWorker {
     pub(super) fn start_project_phase(
@@ -49,8 +50,7 @@ impl ScanWorker {
                         columns,
                         target: Box::new(target),
                     },
-                    buffers,
-                    true,
+                    buffers.clone(),
                 );
             }
             return self.start_unnest_offsets_phase(execution, target, buffers);
@@ -122,117 +122,90 @@ impl ScanWorker {
             }
         }
 
-        self.project_columns(execution, ProjectInput::Output(needed_cols), buffers, true)
+        self.project_columns(
+            execution,
+            ProjectInput::Output(needed_cols),
+            buffers.clone(),
+        )
     }
 
-    pub(super) fn project_columns(
+    fn project_columns(
         &mut self,
         execution: MorselExecution,
         input: ProjectInput,
-        buffers: &ReadBuffers,
-        check_missing_reads: bool,
+        mut buffers: ReadBuffers,
     ) -> VortexResult<()> {
-        let needed_cols = input.columns();
-        let masks = masks_for_plan(&execution.morsel.plan, needed_cols);
-        if execution.has_ready_unresolved_lists(
-            self.planner.request.program(),
-            &execution.morsel.plan,
-            &execution.morsel.live_rows,
-            &masks,
-            true,
+        let declared = match execution.morsel.plan.as_ref() {
+            Plan::Leaf(leaf) => leaf.has_fixed_inputs(),
+            Plan::AsyncLeaf(_) | Plan::Empty { .. } => true,
+            _ => false,
+        };
+        if declared {
+            let dependencies =
+                execution.leaf_dependencies(&self.compute_snapshot(), input, &mut buffers)?;
+            return self.register_projection(execution, dependencies, buffers);
+        }
+        let speculate_lists = !self.planner.request.program().is_unnest()
+            && self.registration.options.late_mat_gate.mode != LateMaterializationMode::AlwaysLate
+            && self.registration.scheduler.prefetch_headroom_bytes() > 0;
+        self.queue_decode(
+            execution,
             buffers,
-        )? {
-            let estimated_bytes = buffers.total_bytes();
-            let work = ReadyCompute::new(
-                self.compute_snapshot(),
-                execution,
-                buffers.clone(),
-                MorselOperation::ResolveProjectLists { masks, input },
-            );
-            self.push_ready_compute(work, estimated_bytes);
-            return Ok(());
-        }
+            MorselOperation::Project {
+                input,
+                speculate_lists,
+            },
+        );
+        Ok(())
+    }
 
-        if check_missing_reads {
-            let mut reqs = Vec::new();
-            let program = self.planner.request.program();
-            if let Some(inputs) = &execution.aggregate_inputs
-                && !self
-                    .planner
-                    .residuals(&execution.satisfaction_by_slot)
-                    .any_remaining()
-            {
-                for projection in &inputs.projections {
-                    if projection.columns.is_empty() {
-                        continue;
-                    }
-                    execution.collect_reads_masked(
-                        program,
-                        &execution.morsel.plan,
-                        &projection.rows,
-                        &projection.columns,
-                        &mut reqs,
-                    )?;
-                }
-            } else {
-                execution.collect_reads_masked(
-                    program,
-                    &execution.morsel.plan,
-                    &execution.morsel.live_rows,
-                    needed_cols,
-                    &mut reqs,
-                )?;
-            }
-            if !reqs.is_empty() {
-                let (carried, mut missing) = buffers.prepare_reads(reqs);
-                if missing.is_empty() {
-                    return self.project_columns(execution, input, &carried, false);
-                }
-                self.maybe_append_speculative_list_reads(
-                    &execution,
-                    needed_cols,
-                    &carried,
-                    &mut missing,
-                );
-                return self.submit_io(
-                    execution,
-                    MorselResumePoint::Project(input),
-                    missing,
-                    carried,
-                );
-            }
+    pub(super) fn register_projection(
+        &mut self,
+        execution: MorselExecution,
+        dependencies: ProjectDependencies,
+        buffers: ReadBuffers,
+    ) -> VortexResult<()> {
+        let ProjectDependencies {
+            resume,
+            mut reads,
+            candidates,
+        } = dependencies;
+        if reads.is_empty() {
+            return self.resume_project(execution, resume, buffers);
         }
+        self.maybe_append_speculative_list_reads(candidates, &buffers, &mut reads);
+        self.submit_io(
+            execution,
+            MorselResumePoint::Project(resume),
+            reads,
+            buffers,
+        )
+    }
 
-        let mut uncached_async_leaves = Vec::new();
-        execution.collect_uncached_async_leaves(
-            self.planner.request.program(),
-            &execution.morsel.plan,
-            &execution.morsel.live_rows,
-            &masks,
-            true,
-            &mut uncached_async_leaves,
-        )?;
-        if !uncached_async_leaves.is_empty() {
+    pub(super) fn resume_project(
+        &mut self,
+        execution: MorselExecution,
+        mut resume: ProjectResume,
+        buffers: ReadBuffers,
+    ) -> VortexResult<()> {
+        if !resume.async_leaves.is_empty() {
             return self.submit_async_leaves(
                 execution,
-                buffers,
-                uncached_async_leaves,
-                MorselResumePoint::Project(input),
+                &buffers,
+                std::mem::take(&mut resume.async_leaves),
+                MorselResumePoint::Project(resume),
             );
         }
-        match input {
-            ProjectInput::Output(_) => {
-                self.queue_decode(execution, buffers.clone(), MorselOperation::Decode)
-            }
-            ProjectInput::Parents { columns, target } => {
-                let work = ReadyCompute::new(
-                    self.compute_snapshot(),
-                    execution,
-                    buffers.clone(),
-                    MorselOperation::FilterParents { columns, target },
-                );
-                self.push_ready_compute(work, buffers.total_bytes());
-            }
+        if resume.lists {
+            self.project_columns(execution, resume.input, buffers)?;
+        } else {
+            let operation = match resume.input {
+                ProjectInput::Output(_) => MorselOperation::Decode,
+                ProjectInput::Parents { columns, target } => {
+                    MorselOperation::FilterParents { columns, target }
+                }
+            };
+            self.queue_decode(execution, buffers, operation);
         }
         Ok(())
     }

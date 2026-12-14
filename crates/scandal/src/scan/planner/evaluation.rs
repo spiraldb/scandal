@@ -7,7 +7,6 @@ use std::sync::Arc;
 use vortex_array::expr::BoundExpression;
 use vortex_error::VortexResult;
 
-use super::Planner;
 use super::fields::FieldDemand;
 use crate::compile::{
     CompiledConjunct, DictPushdownCompiler, DictPushdownEligibility, IneligibleReason, ScanProgram,
@@ -16,7 +15,7 @@ use crate::plan::{
     AsyncLeafNode, Field, FieldId, FieldMask, FieldMaskOps, FieldPath, Plan, RowSet, ShareId,
 };
 use crate::scan::compute::{
-    LiveInputs, MorselExecution, ReadGoal, peel_dict_plan, resolve_path_in_plan,
+    ComputeSnapshot, LiveInputs, MorselExecution, ReadGoal, peel_dict_plan, resolve_path_in_plan,
 };
 use crate::split::WindowedPlan;
 
@@ -100,7 +99,7 @@ impl Evaluation {
     }
 }
 
-impl Planner {
+impl ComputeSnapshot {
     /// Use dictionary values only when the exact input isn't already decoded.
     /// Code and ancestor nullability govern which expressions can run on values.
     pub(in crate::scan) fn dictionary_input(
@@ -111,7 +110,7 @@ impl Planner {
         live: &RowSet,
         partial: bool,
     ) -> VortexResult<Option<DictionaryInput>> {
-        let program = self.request.program();
+        let program = &self.bindings.program;
         let conjunct = &program.conjuncts[idx];
         let Some((path, _)) = &conjunct.single_path_expr else {
             return Ok(None);
@@ -119,7 +118,7 @@ impl Planner {
         // Scoped codes cannot serve another consumer of the complete
         // field. Preserve the shared decode path and dynamic snapshots.
         if partial
-            && (self.updates.get(idx).is_some_and(Option::is_some)
+            && (program.dyn_updates().get(idx).is_some_and(Option::is_some)
                 || LiveInputs::new(
                     program,
                     &FieldDemand::payload(program, &execution.morsel),
@@ -161,7 +160,7 @@ impl Planner {
                 DictPushdownCompiler::check_path_with_nullability(&conjunct.eval, false)
             }
             DictPushdownEligibility::Ineligible(IneligibleReason::NotNullStrict)
-                if self.updates.get(idx).is_some_and(Option::is_some) =>
+                if program.dyn_updates().get(idx).is_some_and(Option::is_some) =>
             {
                 DictPushdownCompiler::check_path_with_nullability(
                     &ScanProgram::snapshot_dynamic_expr(&conjunct.eval),

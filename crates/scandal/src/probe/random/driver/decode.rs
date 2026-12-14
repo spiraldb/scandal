@@ -43,7 +43,7 @@ impl RandomProbeBatch {
         let mut concat_offset = 0_u64;
 
         for spec in chunk_specs {
-            if spec.rows.is_empty() {
+            if wave.rows(spec.projection_id).is_empty() {
                 continue;
             }
             let decoded = wave.decode(spec.projection_id, slots, ctx)?;
@@ -72,7 +72,7 @@ impl RandomProbeBatch {
                     }
                 }
             } else {
-                let unique_ordinals = expand_row_set_ordinals(&spec.rows);
+                let unique_ordinals = expand_row_set_ordinals(wave.rows(spec.projection_id));
                 for &(local_r, req_idx) in &spec.mappings {
                     if let Ok(pos) = unique_ordinals.binary_search(&local_r) {
                         let global_pos = concat_offset + (pos as u64);

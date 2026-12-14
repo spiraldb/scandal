@@ -29,6 +29,7 @@ use crate::tests::run_sans_io;
 use crate::{ParquetMetadataLoader, ParquetSession};
 
 mod deletes;
+mod dispatch;
 mod frontier;
 mod native;
 mod ordered;
@@ -87,6 +88,7 @@ enum Timing {
 struct Trace {
     payload: Vec<u64>,
     reads: Vec<Range<u64>>,
+    compute_turns: usize,
     rounds: usize,
     before_first_completion: usize,
 }
@@ -118,6 +120,7 @@ impl Trace {
         for _ in 0..1024 {
             let mut repoll = match worker.step()? {
                 ScanWorkerProgress::Compute(work) => {
+                    trace.compute_turns += 1;
                     worker.complete(work.execute()?)?;
                     continue;
                 }
@@ -163,6 +166,7 @@ impl Trace {
                         }
                         repoll = match worker.step()? {
                             ScanWorkerProgress::Compute(work) => {
+                                trace.compute_turns += 1;
                                 worker.complete(work.execute()?)?;
                                 continue;
                             }
@@ -299,7 +303,7 @@ fn open_file(
     Ok((scheduler, object, file))
 }
 
-fn trial(bytes: &Bytes, policy: EvidencePolicy, count: bool) -> VortexResult<()> {
+fn trial(bytes: &Bytes, policy: EvidencePolicy, count: bool) -> VortexResult<Trace> {
     let (scheduler, object, file) = cold_file(bytes, ObjectLatencyProfile::in_memory())?;
     let metadata = file.metadata();
     assert_eq!(metadata.num_row_groups(), 2);
@@ -354,15 +358,17 @@ fn trial(bytes: &Bytes, policy: EvidencePolicy, count: bool) -> VortexResult<()>
         IndexProbeSnapshot::default()
     };
     assert_eq!(counters.snapshot(), expected);
-    Ok(())
+    Ok(trace)
 }
 
 #[test]
 fn waiting_for_high_bit_u64_bloom_skips_rejected_group_page_indexes() -> VortexResult<()> {
     let bytes = write_file()?;
-    for count in [false, true] {
-        trial(&bytes, EvidencePolicy::WaitForEvidence, count)?;
-    }
+    let plain = trial(&bytes, EvidencePolicy::WaitForEvidence, false)?;
+    let counted = trial(&bytes, EvidencePolicy::WaitForEvidence, true)?;
+    // A telemetry-only suspension can let a racing payload overtake the proof.
+    assert_eq!(plain.compute_turns, counted.compute_turns);
+    assert_eq!(plain.reads, counted.reads);
     Ok(())
 }
 

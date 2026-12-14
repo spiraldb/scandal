@@ -79,6 +79,10 @@ impl ConstantLeaf {
 }
 
 impl LeafNode for ConstantLeaf {
+    fn has_fixed_inputs(&self) -> bool {
+        true
+    }
+
     fn row_count(&self) -> u64 {
         self.row_count
     }
@@ -151,6 +155,14 @@ impl ConstantEvidenceSource {
 }
 
 impl ZoneSource for ConstantEvidenceSource {
+    fn resident_aggregates(
+        self: Arc<Self>,
+        requests: &[crate::plan::AggRequest],
+        live: &crate::plan::ZoneSelection,
+    ) -> Option<crate::plan::ResidentAggregates> {
+        Some(ZoneFacts::aggregate_job(self, requests, live))
+    }
+
     fn zone_bounds(&self) -> ZoneBounds {
         ZoneBounds::Fixed {
             rows_per_zone: self.row_count.max(1),
@@ -284,6 +296,10 @@ impl RowIdLeaf {
 }
 
 impl LeafNode for RowIdLeaf {
+    fn has_fixed_inputs(&self) -> bool {
+        true
+    }
+
     fn row_count(&self) -> u64 {
         self.row_count
     }
@@ -406,6 +422,10 @@ impl CastLeaf {
 }
 
 impl LeafNode for CastLeaf {
+    fn has_fixed_inputs(&self) -> bool {
+        self.input.has_fixed_inputs()
+    }
+
     fn row_count(&self) -> u64 {
         self.input.row_count()
     }
