@@ -100,7 +100,7 @@ fn a_panicking_completion_wake_cannot_publish_a_truncated_success() -> VortexRes
 }
 
 #[test]
-fn a_rejected_ticket_cannot_poison_the_receiver_on_unwind() -> VortexResult<()> {
+fn a_rejected_completion_cannot_poison_the_receiver_on_unwind() -> VortexResult<()> {
     let io = Arc::new(IoScheduler::default());
     let (_source, mut owner, foreign) = progress::load(&io, "foreign")?;
     let (target, mut receiver, own) = progress::load(&io, "own")?;

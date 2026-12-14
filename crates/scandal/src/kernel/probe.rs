@@ -112,7 +112,7 @@ impl<'a> FsstSymbolTable<'a> {
     /// Escape byte (`0xFF`) indicating the next byte in `compressed` is a verbatim literal byte.
     pub const ESCAPE_CODE: u8 = FSST_ESCAPE_CODE;
 
-    /// Creates a `FsstSymbolTable` padded once to [`FSST_SYMBOL_TABLE_LEN`] entries for
+    /// Creates a `FsstSymbolTable` padded once to `FSST_SYMBOL_TABLE_LEN` entries for
     /// zero-allocation [`fsst::Decompressor`] execution.
     #[must_use]
     pub fn new(symbols: &'a [u64], symbol_lengths: &'a [u8]) -> Self {

@@ -115,12 +115,12 @@ impl LeafNode for Page {
 }
 
 #[derive(Debug)]
-struct Region {
+struct PartitionFields {
     dtype: DType,
     columns: [Arc<Plan>; 3],
 }
 
-impl FieldTable for Region {
+impl FieldTable for PartitionFields {
     fn dtype(&self) -> &DType {
         &self.dtype
     }
@@ -133,7 +133,7 @@ impl FieldTable for Region {
     }
 }
 
-/// Intersect global cuts with one region, retaining file coordinates.
+/// Intersect global cuts with one partition, retaining file coordinates.
 fn spans(range: Range<usize>, cuts: &[usize]) -> impl Iterator<Item = Range<usize>> {
     let mut start = range.start;
     cuts.iter()
@@ -321,7 +321,7 @@ pub(super) fn build(c: &Case) -> VortexResult<Engine> {
     );
     let deleted = RowSet::from_ranges(c.deletes.iter().map(|&row| row as u64..row as u64 + 1));
     let file_deletes: Arc<dyn DeleteSource> = Arc::new(ResolvedDeleteSource::new(deleted));
-    let mut regions = Vec::new();
+    let mut partitions = Vec::new();
     for span in spans(0..c.rows.len(), &layout.partitions) {
         let columns = [
             writer.column(span.clone(), &layout.scores, layout.dictionary, |i| {
@@ -334,7 +334,7 @@ pub(super) fn build(c: &Case) -> VortexResult<Engine> {
         ];
         let mut data = Arc::new(Plan::Struct {
             row_count: span.len() as u64,
-            fields: Arc::new(Region {
+            fields: Arc::new(PartitionFields {
                 dtype: dtype.clone(),
                 columns,
             }),
@@ -345,7 +345,7 @@ pub(super) fn build(c: &Case) -> VortexResult<Engine> {
                 zones: Arc::new(Scores::new(c, span.clone(), &dtype)?),
             });
         }
-        regions.push(data.with_file_deletes(Some(&file_deletes), span.start as u64)?);
+        partitions.push(data.with_file_deletes(Some(&file_deletes), span.start as u64)?);
     }
     let predicate = c.predicate.expression().bind(&dtype)?;
     let fields = if c.ordinal {
@@ -370,7 +370,7 @@ pub(super) fn build(c: &Case) -> VortexResult<Engine> {
         Materialization::Late => LateMaterializationMode::AlwaysLate,
     };
     let mut builder = Scan::builder_with_scheduler(
-        Plan::try_from_partitions(dtype, regions)?,
+        Plan::try_from_partitions(dtype, partitions)?,
         ScanRequest::from(Arc::new(program)),
         Arc::clone(&io),
         order,

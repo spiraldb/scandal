@@ -178,7 +178,7 @@ impl ScanRuntimeBuilder {
 
     /// Attaches a pluggable [`ScanKvCache`] for Tier-0 (`Block` in [`RuntimeIoRouter`]), Tier-1
     /// (`PredicateBitmap`), and Tier-2 (`ScanResult` / `AggregatePartial`) caching, automatically
-    /// spawning a scoped background [`crate::cache::CacheWriteDriver`] on the I/O executor
+    /// spawning a scoped background [`scandal::cache::CacheWriteDriver`] on the I/O executor
     /// (stopped cleanly on [`ScanRuntime`] drop without closing the shared `ScanKvCache`).
     #[must_use]
     pub fn with_kv_cache(mut self, kv_cache: Arc<ScanKvCache>) -> Self {

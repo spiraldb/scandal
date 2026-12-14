@@ -56,19 +56,19 @@ WHERE quantity &gt; 10
 ORDER BY id ASC LIMIT 2</code></pre>
     <p>The view <code>orders_p</code> exposes the file position as <code>id</code>. In <a href="why.html#why">file P</a>, blocks A through D each hold two consecutive rows. The values of <code>quantity</code> are 1 and 8 in A, then 15 and 30 in B. The first two qualifying IDs are therefore 2 and 3. Once B supplies 2 and 3 we can stop. A speculative result from D stays behind the earlier ranges until they finish or are proved empty. Without an ordering requirement, two qualifying rows from D and C can satisfy demand immediately.</p>
 
-    <h2 id="topk">Visit order and result order</h2>
+    <h2 id="topk">Subtree ranking and result order</h2>
     <pre><code>SELECT id, description FROM orders_p
 WHERE quantity &gt; 10
 ORDER BY price DESC NULLS LAST, id ASC LIMIT 2</code></pre>
-    <p>ScanDAL chooses the <strong>visit order</strong> using the highest price each block can contain. A high price helps establish a cutoff early. The query still requires sorting the qualifying rows by price and then by ID. All prices in this file are non-null.</p>
+    <p>ScanDAL chooses the <strong>subtree ranking</strong> using the highest price each block can contain. A high price helps establish a cutoff early. The query still requires sorting the qualifying rows by price and then by ID. All prices in this file are non-null.</p>
     <div class="tbl-scroll">
       <table class="tbl stack">
-        <thead><tr><th>Visit</th><th>Bound</th><th>Qualifying rows so far</th><th>Next decision</th></tr></thead>
+        <thead><tr><th>Block</th><th>Bound</th><th>Qualifying rows so far</th><th>Next decision</th></tr></thead>
         <tbody>
-          <tr><td data-th="Visit">D</td><td data-th="Bound">700</td><td data-th="Qualifying rows so far">6 at 700</td><td data-th="Next decision">One slot is still empty. Visit C.</td></tr>
-          <tr><td data-th="Visit">C</td><td data-th="Bound">500</td><td data-th="Qualifying rows so far">6 at 700, 5 at 500</td><td data-th="Next decision">The second price sets a cutoff of 500.</td></tr>
-          <tr><td data-th="Visit">B</td><td data-th="Bound">450</td><td data-th="Qualifying rows so far">Unchanged</td><td data-th="Next decision">Skip prices and descriptions.</td></tr>
-          <tr><td data-th="Visit">A</td><td data-th="Bound">300</td><td data-th="Qualifying rows so far">Unchanged</td><td data-th="Next decision">Fails <code>quantity &gt; 10</code>.</td></tr>
+          <tr><td data-th="Block">D</td><td data-th="Bound">700</td><td data-th="Qualifying rows so far">6 at 700</td><td data-th="Next decision">One slot is still empty. Visit C.</td></tr>
+          <tr><td data-th="Block">C</td><td data-th="Bound">500</td><td data-th="Qualifying rows so far">6 at 700, 5 at 500</td><td data-th="Next decision">The second price sets a cutoff of 500.</td></tr>
+          <tr><td data-th="Block">B</td><td data-th="Bound">450</td><td data-th="Qualifying rows so far">Unchanged</td><td data-th="Next decision">Skip prices and descriptions.</td></tr>
+          <tr><td data-th="Block">A</td><td data-th="Bound">300</td><td data-th="Qualifying rows so far">Unchanged</td><td data-th="Next decision">Fails <code>quantity &gt; 10</code>.</td></tr>
         </tbody>
       </table>
     </div>
@@ -80,7 +80,11 @@ ORDER BY price DESC NULLS LAST, id ASC LIMIT 2</code></pre>
     <p>ScanDAL retains each candidate’s sort key and its address in the snapshot. Once the winners are known, the format maps their addresses to the ranges needed for descriptions. Those reads can finish in either order. In the original example C’s description belongs in slot 1 even if it arrives before D’s, because row 6 ranks ahead of row 5.</p>
     <p>On a million-file table the two winners may need only two descriptions. Finding them can still require inspecting a million bounds. A manifest with a maximum of 450 lets the planner exclude all its children once the cutoff reaches 500, even if none of their individual bounds have been read.</p>
 
+    <p>DataFusion’s experimental Top-K rewrite can wrap a narrow scan and a <code>scandal::operator::probe::RandomProbe</code> in one query. The host submits a <code>RandomProbeWave</code> with <code>push_input</code> and closes input with <code>finish_input()</code>. A <code>RandomProbeBatch</code> retains request indices, the found mask and original wave length, even when every lookup misses. The C adapter can instead return on <code>NeedInput</code> and reuse the probe for later calls.</p>
+
     <h2 id="sorted-probe">Sorted probes</h2>
+    <p><code>scandal::operator::probe::SortedProbe</code> accepts ordered key slices. Both probes return <code>Batch</code>, <code>Yield</code>, <code>Blocked</code>, <code>NeedInput</code> or <code>Done</code> from <code>step()</code>. At <code>NeedInput</code>, submit another input with <code>push_input</code> or call <code>finish_input()</code>. A pending upstream source needs its own wake. Closing input releases a trailing run of equal keys. Keep stepping until <code>Done</code> because an anti-join can still emit an unmatched tail.</p>
+    <p>Before submitting more keys, <code>probe.cursor().seek_row_hint</code> gives the minimum physical row hint across runs. <code>probe.seek_key_hint()</code> borrows a key bound.</p>
     <p>A <a class="term" data-term="semi-join" href="glossary.html#g-semi-join">semi-join</a> against the sorted keys [2, 3, 6] keeps three rows. Its <a class="term" data-term="anti-join" href="glossary.html#g-anti-join">anti-join</a> counterpart keeps [0, 1, 4, 5, 7]. Here IDs are non-null and we use EXISTS semantics. SQL NOT IN with a null in the lookup set needs a different rule.</p>
     <p>A <a class="term" data-term="sorted-probe" href="glossary.html#g-sorted-probe">sorted probe</a> advances a cursor over block maxima [1, 3, 5, 7]. Key 2 skips A and opens B. Key 3 reuses B. Key 6 skips C and opens D. For the anti-join, A and C pass intact. In both cases key overlap identifies where comparisons remain necessary.</p>
     <p>For a large jump the cursor can <a class="term" data-term="gallop" href="glossary.html#g-gallop">gallop</a> forward, doubling the search distance until a maximum can reach the key, then searching that interval by bisection. If equal keys span two zones, keep both. An unsorted probe stream needs sorting or a lookup that can move backward.</p>
@@ -101,6 +105,7 @@ ORDER BY price DESC NULLS LAST, id ASC LIMIT 2</code></pre>
   <section class="prose">
 
     <h2 id="merge">Overlapping sorted runs</h2>
+    <p>A writer opens <code>scandal::operator::merge::Merge</code> with <code>open_runs</code> and calls <code>step()</code>. Alongside batches, yields, waits and completion, it can receive <code>MergeProgress::PassthroughZone</code>. Verify the source, schema and projection before copying <code>source_row_range</code> in physical coordinates. Keep servicing scheduler and budget wakes when waiting.</p>
     <p>A <a class="term" data-term="k-way-merge" href="glossary.html#g-k-way-merge">merge</a> combines ordered runs. In this price table each update produces a run with one value per key.</p>
     <pre><code>older     [1, 2]    [4, 6]    [10, 11]
 newer               [6, 8]             [13, 14]</code></pre>

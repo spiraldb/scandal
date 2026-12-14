@@ -171,7 +171,7 @@ impl ConjunctSatisfaction {
             Self::All => Self::All,
             Self::AllAtGen(g) => Self::AllAtGen(*g),
             Self::Partial(sat) => {
-                // A visit can retain the owner's coordinates. Clip before
+                // A subtree can retain the owner's coordinates. Clip before
                 // intersecting two fragmented masks so each claim only touches
                 // the proof runs that overlap its live rows.
                 let shifted = if offset == 0 {
@@ -2193,7 +2193,7 @@ pub trait LazyNode: Send + Sync + fmt::Debug + 'static {
         None
     }
 
-    /// Advisory physical statistic for ranking one visit. Unlike
+    /// Advisory physical statistic for ranking one subtree. Unlike
     /// [`Self::exact_summary`], this may describe a superset of the live rows.
     /// Use only resident metadata and decline if computing a hint would
     /// inspect more than `max_summaries` summaries. Never open a child.
@@ -2398,9 +2398,9 @@ pub struct ZoneStatRequest<'a> {
 }
 
 /// Evidence supplied in the physical row domain of the root plan. Core
-/// binds a source only for a verified span, as that region becomes ready.
+/// binds a source only for a verified span, as that subtree becomes ready.
 /// Binding must be synchronous and must not read payloads or enumerate the
-/// rest of the root. Return None for uncovered regions. Source coordinates
+/// rest of the root. Return None for uncovered spans. Source coordinates
 /// start at zero within the supplied range.
 pub trait RootIndex: Send + Sync + fmt::Debug + 'static {
     /// Describe evidence for precisely these absolute physical rows.
@@ -2425,7 +2425,7 @@ pub trait ZoneSource: Send + Sync + fmt::Debug + 'static {
         Ok(None)
     }
 
-    /// Optional, resident visit-order hints for a directional bound or null
+    /// Optional, resident zone ranking hints for a directional bound or null
     /// count. Return one entry per requested zone in request order, with None
     /// for unknowns. Never use these hints to skip rows or answer aggregates.
     /// Implement this only if the requested entries can be accessed directly,

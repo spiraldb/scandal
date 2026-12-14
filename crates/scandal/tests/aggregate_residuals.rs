@@ -159,10 +159,10 @@ impl ZoneSource for Facts {
     }
 }
 
-fn check(region: Facts, fields: Facts, a_rows: &[u64], b_rows: &[u64]) -> VortexResult<()> {
+fn check(subtree: Facts, fields: Facts, a_rows: &[u64], b_rows: &[u64]) -> VortexResult<()> {
     let a = Column::new([7, 4, 6, 2, 9, 5]);
     let b = Column::new([40, 30, 70, 60, 90, 80]);
-    let plan = region.attach(fields.table(&a, &b));
+    let plan = subtree.attach(fields.table(&a, &b));
     check_min_max(plan)?;
     a.assert_rows(a_rows);
     b.assert_rows(b_rows);
@@ -246,7 +246,7 @@ fn run_aggregates(plan: Arc<Plan>, query: ScanProgram) -> VortexResult<Vec<Scala
 fn partial_windows_follow_each_measures_own_residual_selection() -> VortexResult<()> {
     let a = Column::new([7, 4, 6, 2, 9, 5]);
     let b = Column::new([40, 30, 70, 60, 90, 80]);
-    let region = Facts {
+    let subtree = Facts {
         min_a: [Some(4), None, None],
         max_b: [None, Some(70), None],
     };
@@ -254,7 +254,7 @@ fn partial_windows_follow_each_measures_own_residual_selection() -> VortexResult
         min_a: [None, None, Some(5)],
         ..Facts::default()
     };
-    let plan = region.attach(fields.table(&a, &b));
+    let plan = subtree.attach(fields.table(&a, &b));
     let requests = vec![
         AggRequest::row_count(),
         AggRequest::top_field(
@@ -351,18 +351,18 @@ fn struct_leaf_decodes_the_union_of_overlapping_holes_once() -> VortexResult<()>
         decoded: Mutex::default(),
     });
     // Both measures need the middle zone. Only MIN needs the final zone.
-    let region = Facts {
+    let subtree = Facts {
         min_a: [Some(4), None, None],
         max_b: [Some(40), None, Some(90)],
     };
-    check_min_max(region.attach(Arc::new(Plan::Leaf(Arc::<Column>::clone(&leaf)))))?;
+    check_min_max(subtree.attach(Arc::new(Plan::Leaf(Arc::<Column>::clone(&leaf)))))?;
     leaf.assert_rows(&[2, 3, 4, 5]);
     Ok(())
 }
 
 #[test]
-fn field_facts_fill_region_holes_without_recounting_overlapping_zones() -> VortexResult<()> {
-    let region = Facts {
+fn field_facts_fill_subtree_holes_without_recounting_overlapping_zones() -> VortexResult<()> {
+    let subtree = Facts {
         min_a: [Some(4), Some(2), None],
         max_b: [Some(40), None, Some(90)],
     };
@@ -370,11 +370,11 @@ fn field_facts_fill_region_holes_without_recounting_overlapping_zones() -> Vorte
         min_a: [Some(4), None, Some(5)],
         max_b: [Some(40), Some(70), None],
     };
-    check(region, fields, &[], &[])
+    check(subtree, fields, &[], &[])
 }
 
 #[test]
-fn region_holes_rebase_into_each_child_even_when_the_union_is_dense() -> VortexResult<()> {
+fn subtree_holes_rebase_into_each_child_even_when_the_union_is_dense() -> VortexResult<()> {
     let a0 = Column::new([7, 4, 6]);
     let b0 = Column::new([40, 30, 70]);
     let a1 = Column::new([2, 9, 5]);
@@ -383,11 +383,11 @@ fn region_holes_rebase_into_each_child_even_when_the_union_is_dense() -> VortexR
     let right = Facts::default().table(&a1, &b1);
     let sequence = Plan::from_partitions(left.dtype().clone(), vec![left, right]);
     // The middle zone straddles the child boundary. Only b needs it.
-    let region = Facts {
+    let subtree = Facts {
         min_a: [None, Some(2), None],
         max_b: [Some(40), None, Some(90)],
     };
-    check_min_max(region.attach(sequence))?;
+    check_min_max(subtree.attach(sequence))?;
     a0.assert_rows(&[0, 1]);
     b0.assert_rows(&[2]);
     a1.assert_rows(&[1, 2]);
@@ -399,12 +399,12 @@ fn region_holes_rebase_into_each_child_even_when_the_union_is_dense() -> VortexR
 fn signed_sum_preserves_input_order_without_reading_a_covered_max() -> VortexResult<()> {
     let a = Column::new([-1, i64::MAX, 1, -i64::MAX, 9, 24]);
     let b = Column::new([40, 30, 70, 60, 90, 80]);
-    let region = Facts {
+    let subtree = Facts {
         max_b: [Some(40), Some(70), Some(90)],
         ..Facts::default()
     };
     check_aggregates(
-        region.attach(Facts::default().table(&a, &b)),
+        subtree.attach(Facts::default().table(&a, &b)),
         SumV2.bind(NumericalAggregateOpts::default()),
         33,
     )?;
@@ -476,14 +476,14 @@ impl ZoneSource for PairSums {
 #[test]
 fn a_covered_checked_sum_survives_an_uncovered_companion() -> VortexResult<()> {
     let values = [4, 3, -7, -2, 10, 9];
-    for region in [true, false] {
+    for subtree in [true, false] {
         let a = Column::new(values);
         let b = Column::new([40, 30, 70, 60, 90, 80]);
         let facts = PairSums {
             values,
             with_max: false,
         };
-        let table = if region {
+        let table = if subtree {
             facts.attach(Facts::default().table(&a, &b))
         } else {
             Fields::table([
@@ -511,7 +511,7 @@ fn a_complete_sum_column_must_not_hide_intermediate_overflow() -> VortexResult<(
         with_max: false,
     }
     .attach(Arc::clone(&table));
-    let region = PairSums {
+    let subtree = PairSums {
         values,
         with_max: true,
     }
@@ -540,9 +540,9 @@ fn a_complete_sum_column_must_not_hide_intermediate_overflow() -> VortexResult<(
     )?;
     for (source, plan) in [
         ("raw", table),
-        ("region", region),
+        ("subtree", subtree),
         ("fields", fields),
-        ("region without MAX", incomplete),
+        ("subtree without MAX", incomplete),
     ] {
         for requests in [
             vec![sum.clone()],

@@ -1,5 +1,5 @@
 //! A single generation of the format-facing query and its file-open proofs.
-//! Only this module can attach an executable predicate set to a region.
+//! Only this module can attach an executable predicate set to a subtree.
 
 use std::ops::Deref;
 use std::sync::Arc;

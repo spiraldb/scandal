@@ -1700,7 +1700,7 @@ mod runtime_suite {
     }
 
     #[test]
-    fn lost_compute_returns_its_payload_before_the_ticket_wakes_waiters() -> VortexResult<()> {
+    fn lost_compute_returns_its_payload_before_the_obligation_wakes_waiters() -> VortexResult<()> {
         struct Retry(Arc<ScanRuntime>);
         impl Wake for Retry {
             fn wake(self: Arc<Self>) {

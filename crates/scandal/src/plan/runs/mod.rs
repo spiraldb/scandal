@@ -45,9 +45,9 @@ impl Plan {
     /// sorted disjoint candidate ranges, or by all rows if no ranges are known.
     /// Candidates affect scheduling only. Runs always partition the full input.
     ///
-    /// Stored descriptors are grouped, on-demand sources are sliced without opening any child,
-    /// and an `Indexed` root is split through its data: its evidence describes the whole plan, so
-    /// the runs carry none. Any other plan is a single run. Expand directories
+    /// Group stored descriptors and slice on-demand sources without opening any child.
+    /// Splitting a sequence drops root `Zoned`, `Indexed` and `WithFileMetadata` wrappers
+    /// because they describe the whole input. Other plans stay intact. Expand directories
     /// with unknown physical boundaries before requesting runs.
     pub fn split_runs(
         self: &Arc<Self>,

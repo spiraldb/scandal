@@ -123,7 +123,7 @@ impl LeafNode for PayloadByte {
 }
 
 #[test]
-fn snapshot_grant_covers_payload_until_retirement_or_cancel() -> VortexResult<()> {
+fn snapshot_file_permit_covers_payload_until_retirement_or_cancel() -> VortexResult<()> {
     for cancel in [false, true] {
         let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
         let dtype = DType::Primitive(PType::U8, Nullability::NonNullable);

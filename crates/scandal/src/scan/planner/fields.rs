@@ -48,7 +48,7 @@ pub(in crate::scan) struct FieldDemand {
 }
 
 impl FieldDemand {
-    /// Look ahead only to measures still owed by this region. Rebuild the
+    /// Look ahead only to measures still owed by this subtree. Rebuild the
     /// union from surviving expressions so shared inputs remain available.
     pub(in crate::scan) fn payload<'a>(
         program: &'a ScanProgram,

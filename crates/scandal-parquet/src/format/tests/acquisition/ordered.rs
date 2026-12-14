@@ -84,7 +84,7 @@ fn ordered_verification_keeps_filter_page_evidence() -> VortexResult<()> {
             zones: evidence, ..
         } = plan.plan.without_indexes()
         else {
-            return Err(vortex_err!("expected a single indexed row group"));
+            return Err(vortex_err!("expected a single zoned row group"));
         };
         assert_eq!(evidence.zone_bounds().len(), 3);
 

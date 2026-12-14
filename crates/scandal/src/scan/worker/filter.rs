@@ -923,7 +923,12 @@ impl ScanWorker {
     /// bandwidth during this scan (`active_slots + deque_slots + local_run_remaining + frontier_unclaimed`),
     /// capped at `late_mat_gate.max_wave_amortization_ways`.
     pub(super) fn estimate_pipelined_wave_morsels(&self) -> u64 {
-        let cap = self.late_mat_gate.max_wave_amortization_ways.max(1);
+        let cap = self
+            .registration
+            .options
+            .late_mat_gate
+            .max_wave_amortization_ways
+            .max(1);
         if cap <= 1 {
             return 1;
         }
@@ -948,7 +953,7 @@ impl ScanWorker {
         total.saturating_add(unclaimed).min(cap)
     }
 
-    /// Use [`LateMatCostGate`] to overlap later filters and payload reads with
+    /// Use [`crate::kernel::LateMatCostGate`] to overlap later filters and payload reads with
     /// the current filter. Only the original filter reads block this step.
     /// Later steps plan their own demand if speculative data is unavailable.
     #[expect(clippy::too_many_arguments)]
@@ -975,14 +980,15 @@ impl ScanWorker {
             .scheduler
             .latency_profile(first_obj_id)
             .unwrap_or_else(ObjectLatencyProfile::in_memory);
-        match self.late_mat_gate.mode {
+        let gate = self.registration.options.late_mat_gate;
+        match gate.mode {
             crate::kernel::LateMaterializationMode::AlwaysLate => {
                 execution.late_mat_recorded = true;
                 self.stats.morsels_with_deferred_reads += 1;
                 return false;
             }
             crate::kernel::LateMaterializationMode::Adaptive
-                if !self.late_mat_gate.can_consider_adaptive_fusion(profile) =>
+                if !gate.can_consider_adaptive_fusion(profile) =>
             {
                 execution.late_mat_recorded = true;
                 self.stats.morsels_with_deferred_reads += 1;
@@ -1002,7 +1008,7 @@ impl ScanWorker {
             }
             observed_ppms.push(self.registration.bindings.ewma.selectivity_ppm(c_idx, 0));
         }
-        let row_sel_ppm = self.late_mat_gate.combined_selectivity_ppm(&observed_ppms);
+        let row_sel_ppm = gate.combined_selectivity_ppm(&observed_ppms);
         let remaining_conjuncts = observed_ppms.len().saturating_sub(1) as u64;
         let decode_col_count = decode_cols
             .indices()
@@ -1015,12 +1021,10 @@ impl ScanWorker {
             .saturating_mul(8)
             .saturating_mul(remaining_cols);
         let step_sel_ppm = observed_ppms.first().copied().flatten().unwrap_or(500_000);
-        if self.late_mat_gate.mode == crate::kernel::LateMaterializationMode::Adaptive
-            && profile.rtt_ns < self.late_mat_gate.min_rtt_ns_for_fusion
+        if gate.mode == crate::kernel::LateMaterializationMode::Adaptive
+            && profile.rtt_ns < gate.min_rtt_ns_for_fusion
             && remaining_conjuncts == 0
-            && self
-                .late_mat_gate
-                .should_short_circuit_nvme(&profile, remaining_bytes, row_sel_ppm)
+            && gate.should_short_circuit_nvme(&profile, remaining_bytes, row_sel_ppm)
         {
             execution.late_mat_recorded = true;
             self.stats.morsels_with_deferred_reads += 1;
@@ -1152,8 +1156,7 @@ impl ScanWorker {
                 / 1_000_000) as u64;
             let expected_live = expected_live.max(1).min(cand.list_row_count.max(1));
             let rem_headroom = headroom_bytes.saturating_sub(used_list_headroom);
-            if self
-                .late_mat_gate
+            if gate
                 .evaluate_list_elements_prefetch(
                     cand_profile,
                     elem_bytes,
@@ -1195,7 +1198,7 @@ impl ScanWorker {
         } else {
             filter_extra_bytes
         };
-        let decision = self.late_mat_gate.evaluate_pipelined(
+        let decision = gate.evaluate_pipelined(
             profile,
             eval_bytes,
             active_rows.len(),
@@ -1219,9 +1222,8 @@ impl ScanWorker {
             // 2-RTT late materialization takes strictly 2 RTTs (`filter wave` -> `payload wave`)
             // instead of `K + 1` sequential RTTs!
             if has_extra_filters
-                && self.late_mat_gate.mode == crate::kernel::LateMaterializationMode::Adaptive
-                && (self
-                    .late_mat_gate
+                && gate.mode == crate::kernel::LateMaterializationMode::Adaptive
+                && (gate
                     .evaluate_pipelined(
                         profile,
                         filter_extra_bytes,
@@ -1231,7 +1233,7 @@ impl ScanWorker {
                         pipelined_morsels,
                     )
                     .should_fuse()
-                    || self.late_mat_gate.should_fuse_filter_reads(
+                    || gate.should_fuse_filter_reads(
                         step_sel_ppm,
                         true,
                         filter_extra_bytes,

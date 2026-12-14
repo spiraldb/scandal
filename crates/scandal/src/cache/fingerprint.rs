@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Deterministic, collision-resistant BLAKE3 fingerprinting for [`Plan`] storage identities,
+//! Deterministic, collision-resistant BLAKE3 fingerprinting for [`Plan`](crate::Plan) storage identities,
 //! static [`BoundExpression`] conjuncts, and [`Emit`] scan outputs (`Project`, `Aggregate`,
 //! `GroupBy`, `Unnest`).
 

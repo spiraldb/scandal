@@ -7,7 +7,7 @@ use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 
 use super::{ExpansionRequest, LayoutHints, LayoutRequirements, OpenPredicates};
-use crate::compile::ScanProgram;
+use crate::compile::{ScanMasks, ScanProgram};
 use crate::plan::{
     AggRequest, BoundExpression, ColMask, DeleteSource, Emit, FieldId, FieldMask, FieldMaskOps,
 };
@@ -131,6 +131,13 @@ impl ScanRequest {
         self.program.expected_output_dtype()
     }
 
+    /// Input dependencies for hosts that plan read-ahead. Each filter mask
+    /// corresponds to one conjunct, including predicates with no field reads.
+    #[must_use]
+    pub fn input_masks(&self) -> &ScanMasks {
+        self.program.masks()
+    }
+
     /// Input columns needed to decode this output after filtering.
     #[must_use]
     pub fn decode_columns(&self) -> &ColMask {
@@ -216,7 +223,7 @@ impl ScanRequest {
         expansion
     }
 
-    /// Workers bind the open predicates when planning the first region
+    /// Workers bind the open predicates when planning the first subtree
     /// of a generation. Do not read a live predicate just to discard it.
     pub(crate) fn for_execution(self, session: &VortexSession) -> ExpansionRequest {
         ExpansionRequest {

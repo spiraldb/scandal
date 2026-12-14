@@ -22,20 +22,17 @@
   <section class="prose">
 
     <h2 id="pull">The poll interface</h2>
-    <p>A <a class="term" data-term="run" href="glossary.html#g-run">run</a> binds an immutable plan to an object registry, resource account and event source. Each poll gives the <a class="term" data-term="worker" href="glossary.html#g-worker">worker</a> a bounded turn to process events. The result can include several read intents together with <a class="term" data-term="compute-work" href="glossary.html#g-compute-work">CPU work</a>, an output batch or a reason to wait.</p>
-    <pre><code>struct Turn {
-    reads: Vec&lt;ReadIntent&gt;,
-    next: Step,
-}
-enum Step {
-    Compute(Job),
-    Batch(Output),
-    Blocked(Waiter),
-    Yield,
-    Done,
-}</code></pre>
-    <p>We return the reads separately from the next step so the host can submit them before starting a <code>Compute</code> job. Even if the host runs that job inline, storage and computation can then proceed concurrently.</p>
-    <p>Both <code>Yield</code> and <a class="term" data-term="blocked" href="glossary.html#g-blocked"><code>Blocked</code></a> give the worker back to the host. With <code>Yield</code> we’ve used up our allowance for this turn and another poll can make progress. With <code>Blocked</code> we need the named dependency to change first.</p>
+    <p>Each <a class="term" data-term="run" href="glossary.html#g-run">run</a> has a shared <code>Scan</code>. The host drives each <a class="term" data-term="worker" href="glossary.html#g-worker">ScanWorker</a> through <code>scandal::operator::scan</code>. Its choice of call determines who executes the <a class="term" data-term="compute-work" href="glossary.html#g-compute-work">CPU work</a>.</p>
+    <pre><code>step() or drive(ctx, executor) → WorkerProgress
+    Batch(ArrayRef) | Yield | Blocked(Waiter) | Done
+
+poll() → WorkerStep
+    Batch(ArrayRef) | Compute(IssuedCompute) | Blocked(Waiter) | Done
+complete(result) → optional batch</code></pre>
+    <p>Choose <code>ScanOrder</code> at binding. <code>RowOrdered</code> and <code>Reverse</code> require exact physical boundaries. <code>Unordered</code> and <code>WorkerOrdered</code> allow incremental discovery unless another requirement needs exact positions. Ranking can prioritize a subtree without proving output order.</p>
+    <p>Every call can also return an error. The host drains reads from <code>scan.scheduler()</code>. On <code>Compute</code>, kick I/O first, execute the job and return its result to the issuing worker through <code>complete</code>. Consume any batch it returns. The inline <code>drive</code> method supports the same overlap through executor hooks.</p>
+    <p>After <code>Yield</code>, schedule another turn without waiting for a wake. After <a class="term" data-term="blocked" href="glossary.html#g-blocked"><code>Blocked</code></a>, service queued I/O and register for the dependency. Retry if its epoch already advanced. The low-level poll path can also return an already-ready waiter at a cooperative boundary.</p>
+    <p><code>Done</code> ends this worker. Peers can still have work. A host that publishes a partition before attaching its worker can hold a <code>ScanLease</code> across the gap. Call <code>pause()</code> before suspending a runnable worker. A scalar aggregate host takes its accumulators once after completion. Streaming partials arrive in batches.</p>
     <p>The host supplies buffers, scratch space and timestamps. We can update a cost estimate from the interval between submission and completion without ever reading a clock in the core. This also makes it possible to replay the same sequence of events with exactly the same timings.</p>
   </section>
   <figure class="fig" id="fig-pull-loop" data-fig="18.1" data-h="260" data-h-sm="260" data-illustrative>
@@ -69,7 +66,7 @@ enum Step {
 
     <h2 id="drain">Cancellation and late completions</h2>
     <p>Cancellation can arrive just after the host submits the price read <code>p</code>. The run closes discovery, releases queued work and requests cancellation of the read. If the host reports eight successful bytes anyway, the run matches the ticket, discards the buffer and releases its reservation once. The cancelled run emits no further output.</p>
-    <p>A failed read has different consequences depending on which operation needed it. If position 5 still contributes, losing its price makes the sum unknowable. The run reports one terminal error and drains outstanding tickets. If an optional index is unavailable but the underlying object is intact, the planner can fall back to evaluating the data.</p>
+    <p>A failed read has different consequences depending on which operation needed it. If position 5 still contributes, losing its price makes the sum unknowable. The run reports one terminal error and drains outstanding work. An index can return <code>IndexEvidence::Unknown</code> to leave the predicate for evaluation on the data. An error returned by the provider propagates to the scan.</p>
 
     <h3 id="tickets">Shared reads</h3>
     <p>Two morsels share ticket 41 for [64, 72). A proof eliminates the first morsel, so ScanDAL detaches its waiter. The second morsel still needs the price. Cancelling the entire run detaches that last waiter and lets the host cancel the transfer.</p>

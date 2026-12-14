@@ -190,6 +190,7 @@ fn s7_mixed_format_vortex_parquet_iceberg_orc_single_scan() {
         let format = VortexFormat::new(session.clone());
         let spec = scheduler.object_spec(vx_id).expect("registered");
         let mut fut = Box::pin(open_full(
+            &session,
             &format,
             &spec,
             LayoutHints::default(),
@@ -211,6 +212,7 @@ fn s7_mixed_format_vortex_parquet_iceberg_orc_single_scan() {
         let format = ParquetFormat::new(session.clone());
         let spec = scheduler.object_spec(pq_id).expect("registered");
         let mut fut = Box::pin(open_full(
+            &session,
             &format,
             &spec,
             LayoutHints::default(),
@@ -232,6 +234,7 @@ fn s7_mixed_format_vortex_parquet_iceberg_orc_single_scan() {
         let format = VortexFormat::new(session.clone());
         let spec = scheduler.object_spec(ice_id).expect("registered");
         let mut fut = Box::pin(open_full(
+            &session,
             &format,
             &spec,
             LayoutHints::default(),
@@ -420,6 +423,7 @@ fn s3_nullable_vortex_struct_validity_propagation() {
         let format = VortexFormat::new(session.clone());
         let spec = scheduler.object_spec(vx_id).expect("registered");
         let mut fut = Box::pin(open_full(
+            &session,
             &format,
             &spec,
             LayoutHints::default(),

@@ -1,12 +1,12 @@
 # Replaying scan execution
 
-The `generated_execution` integration test builds a fresh virtual object and scan per case. It runs alongside the existing `schedule_replay` tests. The two suites have independent seed ranges. Use the normal trusted local Ohm environment from AGENTS.md for the commands below.
+The `generated_execution` integration test builds a fresh virtual object and scan per case. It runs alongside the existing `schedule_replay` tests. The two suites have independent seed ranges. Run the commands below from the workspace root.
 
 ## Run a range
 
 ```sh
 SCANDAL_CASE_START=10000 SCANDAL_CASE_COUNT=1000 SCANDAL_CASE_DIR="$PWD/target/campaigns/10000" \
-  cargo +ohm test --profile ci --locked -p scandal --test generated_execution generated_cases -- --exact --nocapture
+  cargo test --profile ci --locked -p scandal --test generated_execution generated_cases -- --exact --nocapture
 ```
 
 The default range is 0 through 31. Each seed runs a plain reference layout, a neighbor that changes one choice and the generated layout. A subset of nonempty inputs adds cancellation after issue. Each run gets its own scalar check. Ordered output must equal the required prefix, including nulls and duplicates. An unordered LIMIT may take any eligible submultiset of the requested size. Each position in the JSON rows is an original source ordinal. Cuts and deletes refer to those positions. The worked fixture encodes a through d as 97 through 100.
@@ -17,7 +17,7 @@ Use one output directory per concurrent shard and feature configuration. `progre
 
 ```sh
 export SCANDAL_CASE="$PWD/crates/scandal/tests/regressions/execution/nullable.json"
-cargo +ohm test --profile ci --locked -p scandal --test generated_execution replay_case -- --exact --nocapture
+cargo test --profile ci --locked -p scandal --test generated_execution replay_case -- --exact --nocapture
 ```
 
 Use an absolute path because Cargo starts the test in the package directory. A plain case runs the declared schedule including its seeded prefix. A record includes every action and observation. Strict replay consumes those events without making new scheduling decisions and checks the first failure too. Missing prerequisites, extra actions and changed outcomes fail replay. Keep the original record and its metadata. Reproduce in a fresh process with the same features, then rerun with `SCANDAL_REDUCE=1` and a dedicated `SCANDAL_CASE_DIR`. Reproducing a failure exits unsuccessfully, including when a reduced record was written. Verify that record independently. Reduction is bounded and preserves the diagnostic and observed interactions. It offers no guarantee of global minimality.
@@ -26,17 +26,19 @@ To try this without an engine defect, run the following in a fresh shell.
 
 ```sh
 export SCANDAL_CASE_DIR="$PWD/target/controls"
-SCANDAL_SAVE_CONTROLS=1 cargo +ohm test --profile ci --locked -p scandal --test generated_execution controls_detect_and_reduce_a_single_divergence -- --exact
-SCANDAL_CASE="$SCANDAL_CASE_DIR/17-WrongPayload.json" cargo +ohm test --profile ci --locked -p scandal --test generated_execution replay_case -- --exact --nocapture
+SCANDAL_SAVE_CONTROLS=1 cargo test --profile ci --locked -p scandal --test generated_execution controls_detect_and_reduce_a_single_divergence -- --exact
+SCANDAL_CASE="$SCANDAL_CASE_DIR/17-WrongPayload.json" cargo test --profile ci --locked -p scandal --test generated_execution replay_case -- --exact --nocapture
 ```
 
 The second command must reproduce an answer mismatch at unchanged cardinality. The other controls are `SuppressWake` and `ExtraByte`. Each also writes a one-row `-minimal.json` example. These controls affect only the test host or oracle.
 
 ## What the trace proves
 
-The worker can run after yielding, observing an advanced epoch at registration, or receiving a real waiter callback. A sleeping worker owns its registration. Retirement replaces the worker under a fixed cap. A scan lease keeps publication rights alive during handoff. Cancellation requires workers to finish before a late acknowledgement can rescue a missing wake. After every transition the host sums issued extents and compares them with submitted reads and bytes. Final checks cover both logical drain and outstanding physical work.
+The worker can run after yielding, observing an advanced epoch at registration, or receiving a real waiter callback. A sleeping worker owns its registration. Retirement replaces the worker under a fixed cap. A `ScanLease` from `scan.acquire_lease()` on an `Arc<Scan>` keeps publication rights alive during handoff. Cancellation requires workers to finish before a late acknowledgement can rescue a missing wake. After every transition the host sums issued extents and compares them with `in_flight_reads` and `in_flight_bytes` in the scheduler resource snapshot. Final checks cover both logical drain and outstanding physical work.
 
-The campaign reports actual completion inversions, parked handoffs, advanced epochs and late acknowledgements separately from requested variants. The named tests also establish that resident evidence can eliminate all reads, that eager projection can read rejected payloads, and that coalescing can merge physical requests. The virtual host uses one immutable object, static predicates and unmetered memory. It can also issue compute tickets, hold and return completed work independently, or observe abandonment. Interaction counters describe events in the same execution. They do not imply a particular relative order unless the name specifies one.
+The host drives `scandal::operator::scan::ScanWorker`. Inline `step` and `drive` return `WorkerProgress`. The deferred path uses `poll` and returns every required `ComputeResult` to its issuing worker through `complete`. A `Yield` needs another turn. A `Blocked` needs a registration check. A worker’s `Done` alone cannot prove the run drained.
+
+The campaign reports actual completion inversions, parked handoffs, advanced epochs and late acknowledgements separately from requested variants. The named tests also establish that resident evidence can eliminate all reads, that eager projection can read rejected payloads, and that coalescing can merge physical requests. The virtual host uses one immutable object, static predicates and unmetered memory. It can also receive `WorkerStep::Compute(IssuedCompute)`, hold and return completed work independently, or observe abandonment. Interaction counters describe events in the same execution. They do not imply a particular relative order unless the name specifies one.
 
 ## Coverage and boundaries
 

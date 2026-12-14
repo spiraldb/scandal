@@ -75,7 +75,7 @@ impl Trial {
         } = *self;
         let bytes = Arc::new(HostBytes::default());
         // With one pending page per owner the 75% speculative ceiling
-        // leaves less than one more minimum visit per worker.
+        // leaves less than one more minimum morsel per worker.
         let limit = if owners > 1 { 4096 * batches } else { 64 << 20 };
         let mut budget = SegmentBudget::new(limit);
         if metered {

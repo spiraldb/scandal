@@ -370,6 +370,7 @@ fn open_eager_multi_file_plan(
         let mut fut = Box::pin(async {
             let mut node_io = NodeIo::new(&scope, &mut io_sess);
             open_planned(
+                session,
                 format.as_ref(),
                 &spec,
                 |dtype| {

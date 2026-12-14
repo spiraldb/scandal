@@ -762,7 +762,7 @@ async fn bench_sorted_probe_parquet(
                             finest_zones: vec![FieldId(0)],
                             ..LayoutRequirements::default()
                         })
-                        .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
+                        .for_expansion(session);
                 let plan = file.expand(&expansion, &mut node_io).await?;
                 Ok::<_, vortex::error::VortexError>((plan, spans))
             };
@@ -1059,12 +1059,16 @@ async fn bench_full_scan_vortex(
 
         let field = build_arrow_target_field_fast(session, &dtype, cols)?;
         let request = ScanRequest::project_columns(&dtype, None, proj_mask.clone())?;
-        let scan = Arc::new(Scan::open_with_scheduler(
-            plan,
-            request,
-            Arc::clone(&scheduler),
-            ScanOrder::Unordered,
-        )?);
+        let scan = Arc::new(
+            Scan::builder_with_scheduler(
+                plan,
+                request,
+                Arc::clone(&scheduler),
+                ScanOrder::Unordered,
+            )?
+            .with_session(session.clone())
+            .start(),
+        );
         let got_rows = run_scan_workers(
             scan,
             &scheduler,
@@ -1136,20 +1140,21 @@ async fn bench_full_scan_parquet(
             Some(p) => Some((Arc::new(File::open(p)?), file_size)),
             None => None,
         };
-        let plan = {
+        let (request, plan) = {
             let scope = scheduler.scope();
             let mut sess = scope.session();
             let fut = async {
                 let mut node_io = NodeIo::new(&scope, &mut sess);
                 let file = ParquetFile::open(&spec, session.clone(), &mut node_io).await?;
-                let expansion =
-                    ScanRequest::project_columns(file.dtype(), None, proj_mask.clone())?
-                        .with_hints(LayoutHints {
-                            target_morsel_rows: Some(65_536),
-                            ..LayoutHints::default()
-                        })
-                        .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
-                file.expand(&expansion, &mut node_io).await
+                let request = ScanRequest::project_columns(file.dtype(), None, proj_mask.clone())?
+                    .with_hints(LayoutHints {
+                        target_morsel_rows: Some(65_536),
+                        ..LayoutHints::default()
+                    });
+                let plan = file
+                    .expand(&request.for_expansion(session), &mut node_io)
+                    .await?;
+                Ok((request, plan))
             };
             drive_generic_io_future(
                 fut,
@@ -1178,13 +1183,16 @@ async fn bench_full_scan_parquet(
         }
         retain_scope.flush(&mut retain_sess);
 
-        let request = ScanRequest::project_columns(plan.dtype(), None, proj_mask.clone())?;
-        let scan = Arc::new(Scan::open_with_scheduler(
-            plan,
-            request,
-            Arc::clone(&scheduler),
-            ScanOrder::Unordered,
-        )?);
+        let scan = Arc::new(
+            Scan::builder_with_scheduler(
+                plan,
+                request,
+                Arc::clone(&scheduler),
+                ScanOrder::Unordered,
+            )?
+            .with_session(session.clone())
+            .start(),
+        );
         let got_rows = run_scan_workers(
             scan,
             &scheduler,
@@ -2140,12 +2148,16 @@ async fn bench_puffin_dv_vortex_nvme(
 
         let field = build_arrow_target_field_fast(session, &dtype, cols)?;
         let request = ScanRequest::project_columns(&dtype, None, proj_mask.clone())?;
-        let scan = Arc::new(Scan::open_with_scheduler(
-            deleted_plan,
-            request,
-            Arc::clone(&scheduler),
-            ScanOrder::Unordered,
-        )?);
+        let scan = Arc::new(
+            Scan::builder_with_scheduler(
+                deleted_plan,
+                request,
+                Arc::clone(&scheduler),
+                ScanOrder::Unordered,
+            )?
+            .with_session(session.clone())
+            .start(),
+        );
         let got_rows = run_scan_workers(
             scan,
             &scheduler,
@@ -2350,12 +2362,16 @@ async fn bench_pruned_iceberg_zero_delete_io_s3(
         let split_plans: Vec<Arc<Plan>> = splits.into_iter().map(|s| s.plan).collect();
         let surv_root = Plan::try_from_partitions(dt.clone(), split_plans)?;
         let field = build_arrow_target_field_fast(vx_session, &dt, &[0, 1, 2])?;
-        let scan = Arc::new(Scan::open_with_scheduler(
-            surv_root,
-            request.clone(),
-            Arc::clone(&scheduler),
-            ScanOrder::Unordered,
-        )?);
+        let scan = Arc::new(
+            Scan::builder_with_scheduler(
+                surv_root,
+                request.clone(),
+                Arc::clone(&scheduler),
+                ScanOrder::Unordered,
+            )?
+            .with_session(vx_session.clone())
+            .start(),
+        );
         // Execute against multi-object S3 store:
         let live_rows =
             run_multi_obj_cloud_scan(scan, &scheduler, &store, &by_id_path, vx_session, field, 4)
@@ -2630,7 +2646,7 @@ async fn open_vortex_plan(
             target_morsel_rows,
             ..LayoutHints::default()
         })
-        .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
+        .for_expansion(session);
     let plan = node.expand(&request, io).await?;
     Ok((node.footer().clone(), plan))
 }

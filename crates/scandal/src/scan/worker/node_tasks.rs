@@ -121,7 +121,7 @@ impl ScanWorker {
         rows: RowSet,
         masks: Vec<FieldMask>,
     ) -> NodeTask<ArrayRef> {
-        let gate = self.late_mat_gate;
+        let gate = self.registration.options.late_mat_gate;
         NodeTask::for_worker(
             nested,
             (rows, masks),
@@ -153,7 +153,7 @@ impl ScanWorker {
         rows: RowSet,
         predicate: BoundExpression,
     ) -> NodeTask<Option<RowSet>> {
-        let gate = self.late_mat_gate;
+        let gate = self.registration.options.late_mat_gate;
         NodeTask::for_worker(
             nested,
             (rows, predicate),

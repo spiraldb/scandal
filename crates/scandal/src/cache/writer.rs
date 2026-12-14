@@ -131,7 +131,7 @@ mod tests;
 pub use sink::CacheWriteSink;
 use sink::Pending;
 
-/// RAII guard for a scoped background [`CacheWriteDriver`] task (e.g. owned by a [`crate::runtime::ScanRuntime`]).
+/// RAII guard for a scoped background [`CacheWriteDriver`] task (e.g. owned by a `scandal_tokio::ScanRuntime`).
 ///
 /// Dropping this guard aborts in-flight puts and leaves the shared sink open.
 /// Use [`CacheWriterGuard::shutdown`] to drain a snapshot of pending writes.

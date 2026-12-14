@@ -694,7 +694,7 @@ async fn measure_scandal_vortex_median(
             let mut io_sess = scope.session();
             let mut open_fut = Box::pin(async {
                 let mut node_io = NodeIo::new(&scope, &mut io_sess);
-                open_full(&format, &spec, hints, &mut node_io).await
+                open_full(session, &format, &spec, hints, &mut node_io).await
             });
             let (node, plan) = loop {
                 let drv_waiter = scheduler.driver_waiter();
@@ -749,12 +749,11 @@ async fn measure_scandal_vortex_median(
         } else {
             let arrow_target_field = build_arrow_target_field(session, &dtype, cols)?;
             let request = ScanRequest::project_columns(&dtype, None, proj_mask)?;
-            let scan = Arc::new(Scan::open_with_scheduler(
-                plan,
-                request,
-                scheduler,
-                ScanOrder::Unordered,
-            )?);
+            let scan = Arc::new(
+                Scan::builder_with_scheduler(plan, request, scheduler, ScanOrder::Unordered)?
+                    .with_session(session.clone())
+                    .start(),
+            );
             run_scandal_cloud_to_arrow(
                 scan,
                 Arc::clone(&store),
@@ -950,12 +949,11 @@ async fn run_scandal_nvme_to_arrow(
 
     let target_field = build_arrow_target_field(&session, dtype, cols)?;
     let request = ScanRequest::project_columns(dtype, None, proj_mask)?;
-    let scan = Arc::new(Scan::open_with_scheduler(
-        plan,
-        request,
-        Arc::clone(&scheduler),
-        ScanOrder::Unordered,
-    )?);
+    let scan = Arc::new(
+        Scan::builder_with_scheduler(plan, request, Arc::clone(&scheduler), ScanOrder::Unordered)?
+            .with_session(session.clone())
+            .start(),
+    );
 
     let mut arrow_total_rows = 0usize;
     let mut stats = Vec::with_capacity(workers_n);
@@ -1623,20 +1621,21 @@ async fn bench_scandal_vortex_filtered_or_agg(
         #[cfg(not(unix))]
         let opened_local_fd: Option<Arc<File>> = None;
 
-        let (dtype, plan) = {
+        let (dtype, plan, request) = {
             let scope = scheduler.scope();
             let mut io_sess = scope.session();
             let mut open_fut = Box::pin(async {
                 let mut node_io = NodeIo::new(&scope, &mut io_sess);
                 open_planned(
+                    session,
                     &format,
                     &spec,
-                    |_| Ok(request.clone().with_hints(hints)),
+                    |_| Ok(request.with_hints(hints)),
                     &mut node_io,
                 )
                 .await
             });
-            let (node, plan) = loop {
+            let (node, plan, request) = loop {
                 let drv_waiter = scheduler.driver_waiter();
                 let poll_res = poll_fn(|cx| match open_fut.as_mut().poll(cx) {
                     Poll::Ready(r) => Poll::Ready(Some(r)),
@@ -1663,16 +1662,20 @@ async fn bench_scandal_vortex_filtered_or_agg(
                     drv_waiter.wait().await;
                 }
             };
-            (node.dtype().clone(), plan)
+            (node.dtype().clone(), plan, request)
         };
 
         if is_agg {
-            let scan = Arc::new(Scan::open_with_scheduler(
-                plan,
-                request,
-                Arc::clone(&scheduler),
-                ScanOrder::Unordered,
-            )?);
+            let scan = Arc::new(
+                Scan::builder_with_scheduler(
+                    plan,
+                    request,
+                    Arc::clone(&scheduler),
+                    ScanOrder::Unordered,
+                )?
+                .with_session(session.clone())
+                .start(),
+            );
             let mut w = scan.worker();
             loop {
                 match w.step()? {
@@ -1718,12 +1721,16 @@ async fn bench_scandal_vortex_filtered_or_agg(
         let effective_workers = max_workers.min(plan_parallelism(&plan)).max(1);
 
         let arrow_target_field = build_arrow_target_field(session, &dtype, proj_cols)?;
-        let scan = Arc::new(Scan::open_with_scheduler(
-            plan,
-            request,
-            Arc::clone(&scheduler),
-            ScanOrder::Unordered,
-        )?);
+        let scan = Arc::new(
+            Scan::builder_with_scheduler(
+                plan,
+                request,
+                Arc::clone(&scheduler),
+                ScanOrder::Unordered,
+            )?
+            .with_session(session.clone())
+            .start(),
+        );
 
         let mut run_metrics = if let Some(local_fd) = opened_local_fd {
             run_vortex_scan_nvme_to_arrow(

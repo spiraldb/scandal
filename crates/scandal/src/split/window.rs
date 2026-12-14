@@ -715,7 +715,7 @@ mod tests {
     }
 
     #[test]
-    fn discover_single_object_unwraps_dict_indexed_deleted_and_cached_leading_fields() {
+    fn discover_single_object_unwraps_dict_zoned_deleted_and_cached_leading_fields() {
         let sched = IoScheduler::new(IoLimits::default(), None);
         let obj_a = sched.register(ObjectSpec::new(
             ObjectIdentity::named("s3://bucket/a.vortex"),
@@ -740,9 +740,9 @@ mod tests {
             4,
         ))));
         let dict_plan = Arc::new(Plan::dict(codes_leaf, cached_vals, true, ShareId(1)));
-        let indexed_plan = ConstantEvidenceSource::wrap(dict_plan, []);
+        let zoned_plan = ConstantEvidenceSource::wrap(dict_plan, []);
         let deleted_plan = Arc::new(Plan::Deleted {
-            data: indexed_plan,
+            data: zoned_plan,
             deletes: Arc::new(ResolvedDeleteSource::new(RowSet::from_range(0..10))),
         });
         assert_eq!(

@@ -534,7 +534,7 @@ fn positive_probe_reprices_and_races_only_the_remaining_key() -> VortexResult<()
     Ok(())
 }
 
-/// One proof can retire the region while another field's format future
+/// One proof can retire the subtree while another field's format future
 /// still has published requests. Keep the scan and its scope alive.
 #[test]
 fn sibling_rejection_withdraws_the_other_fields_demand() -> VortexResult<()> {

@@ -41,7 +41,7 @@
   var CB10M = "ClickBench, 10M rows, DataFusion 56";
   var DDB5 = "6M-row lineitem, 5 queries, DuckDB v2.0.0, 16 threads";
   var BASEGET = "A baseline GET is one 1 MiB-gap-merged span inside one object_store get_ranges call; a ScanDAL GET is one scheduler read.";
-  var DYNCOUNT = "Dynamic join-filter pruning, summed over the sweep. The counter mixes estimates, so compare within a format, not across: when a file is opened, a Vortex file counts the rows a runtime filter removes per 8,192, a Parquet file counts each dropped row group as its page count and page-pruned rows per 65,536; workers add the zones they drop mid-scan (scandal-datafusion exec/stream.rs:129, :242, :367).";
+  var DYNCOUNT = "Dynamic join-filter pruning, summed over the sweep. The counter mixes estimates, so compare within a format, not across: when a file is opened, a Vortex file counts the rows a runtime filter removes per 8,192, a Parquet file counts each dropped row group as its page count and page-pruned rows per 65,536; workers add the zones they drop mid-scan (scandal-datafusion exec/stream.rs, :242, :367).";
 
   var canon = {
     // ---- TPC-H SF=1 on simulated S3, all 22 queries (BENCHMARKS.md section 1) ----
@@ -296,8 +296,8 @@
     "wide_1k.s3.gets": c("1", "GET", { scale: "1,000-column table, 5 projected", storage: S3, src: BENCH + " :: `54.35 ms` in **1 HTTP GET** (`734 KiB`)" }),
     "lazy.files": c("1,000", "files", { scale: "lazy small-file table", machine: "", src: BENCH + " :: **1,000-file lazy table open**" }),
     "lazy.eager_gets": c("0", "GETs", { scale: "lazy small-file table", machine: "", src: BENCH + " :: **0 eager metadata GETs**" }),
-    "vortex.initial_read_mib": c("1", "MiB", { scale: "constant", storage: "object storage, file size unknown", machine: "", src: "crates/scandal-vortex/src/lib.rs:152 :: pub const OBJECT_STORE_INITIAL_READ_SIZE: u32 = 1 << 20;", note: "Used when the file size is unknown and the registered coalescing distance is at least 512 KiB (crates/scandal-vortex/src/builder.rs:439-452)." }),
-    "vortex.morsel_rows": c("16,384", "rows", { scale: "constant", machine: "", src: "crates/scandal-vortex/src/lib.rs:139 :: pub const DEFAULT_VORTEX_MORSEL_ROWS: u64 = 16_384;" }),
+    "vortex.initial_read_mib": c("1", "MiB", { scale: "constant", storage: "object storage, file size unknown", machine: "", src: "crates/scandal-vortex/src/lib.rs :: pub const OBJECT_STORE_INITIAL_READ_SIZE: u32 = 1 << 20;", note: "Used when the file size is unknown and the registered coalescing distance is at least 512 KiB (crates/scandal-vortex/src/builder.rs)." }),
+    "vortex.morsel_rows": c("16,384", "rows", { scale: "constant", machine: "", src: "crates/scandal-vortex/src/lib.rs :: pub const DEFAULT_VORTEX_MORSEL_ROWS: u64 = 16_384;" }),
 
     // ---- Interface and hosts ----
     "host.sync_pull_pct": c("0.4", "%", { scale: "raw Scan vs adapter", storage: NVME, text: "+0.4%", src: MXN + " :: `SyncPullScanner` **`+0.4%`", note: "Wave-log figure; CAPABILITIES.md prints the stream overhead only." }),
@@ -312,9 +312,9 @@
     "s3.ttfb_ms": c("50", "ms", { scale: "simulated S3 profile", storage: "in-process throttled object store", machine: "", src: BENCH + " :: `50 ms` time-to-first-byte (TTFB)" }),
     "q6.rg_rows": c("1,000,000", "rows", { scale: "Q6 model", machine: "", tag: "I", src: "docs/explainer/data.js :: zoneRows: 8192, rgRows: 1000000" }),
     "q6.zone_rows": c("8,192", "rows", { scale: "Q6 model", machine: "", tag: "I", src: "docs/explainer/data.js :: zoneRows: 8192, rgRows: 1000000" }),
-    "probe.cache.data_mib": c("32", "MiB", { scale: "default probe S3-FIFO data tier", machine: "", tag: "M", src: "crates/scandal/src/probe/random/driver/mod.rs:48 :: const DEFAULT_DATA_CACHE_BYTES: usize = 32 * 1024 * 1024;" }),
-    "probe.cache.pinned_mib": c("8", "MiB", { scale: "default probe S3-FIFO pinned tier", machine: "", tag: "M", src: "crates/scandal/src/probe/random/driver/mod.rs:49 :: const DEFAULT_PINNED_CACHE_BYTES: usize = 8 * 1024 * 1024;" }),
-    "probe.s3.wave_ids": c("1,000", "row ids", { scale: "point-lookup bench", machine: "", tag: "M", src: "crates/scandal-bench/benches/probe_bench.rs:369 :: const WAVE_LEN: usize = 1_000;" }),
+    "probe.cache.data_mib": c("32", "MiB", { scale: "default probe S3-FIFO data tier", machine: "", tag: "M", src: "crates/scandal/src/probe/cache.rs :: Self::for_block_size(scheduler, 32 << 20, 8 << 20, 256 << 10)" }),
+    "probe.cache.pinned_mib": c("8", "MiB", { scale: "default probe S3-FIFO pinned tier", machine: "", tag: "M", src: "crates/scandal/src/probe/cache.rs :: Self::for_block_size(scheduler, 32 << 20, 8 << 20, 256 << 10)" }),
+    "probe.s3.wave_ids": c("1,000", "row ids", { scale: "point-lookup bench", machine: "", tag: "M", src: "crates/scandal-bench/benches/probe_bench.rs :: const WAVE_LEN: usize = 1_000;" }),
     "router.hot_key_pct": c("18", "%", { scale: "ProbeRouter bench, 16 nodes", machine: "", tag: "M", src: BENCH + " :: 18% hot-key skew across 16 nodes" }),
     "method.datafusion": c("56", "", { scale: "DataFusion version", machine: "", tag: "M", src: "Cargo.toml :: datafusion = { version = \"56.0.0\"" }),
     "method.duckdb": c("2.0.0", "", { scale: "DuckDB version used for host results", machine: "", tag: "M", src: BENCH + " :: DuckDB `v2.0.0` `read_parquet`", note: "The previous results used 1.5.2." }),
@@ -322,12 +322,12 @@
     "method.ttfb_ms": c("50", "ms", { scale: "simulated S3", machine: "", tag: "M", src: BENCH + " :: `50 ms` time-to-first-byte (TTFB)" }),
     "method.bandwidth_mib_s": c("100", "MiB/s", { scale: "simulated S3", machine: "", tag: "M", src: BENCH + " :: `100 MiB/s` throughput" }),
     "method.bdp_mib": c("5", "MiB", { scale: "bandwidth-delay product (bucket level after the pre-iteration drain)", machine: "", tag: "M", src: BENCH + " :: `5 MiB` token bucket", note: "A fresh bucket starts full at 100 MiB. Before each timed iteration the harness drains all but 5 MiB with concurrent GETs, whose 50 ms first-byte waits let it refill, so a timed run starts with roughly 5 to 10 MiB (datafusion_tpch_clickbench.rs reset_steady_state)." }),
-    "method.scandal_df_gap_kib": c("256", "KiB", { scale: "ScanDAL DataFusion adapter coalescing gap, object storage", machine: "", tag: "M", src: "crates/scandal-datafusion/src/provider/mod.rs:415 :: CoalesceConfig::new(256 * 1024, 16 * 1024 * 1024).with_unconditional_gap_bytes(64 * 1024)", note: "16 MiB maximum read and a 64 KiB unconditional gap; beyond 64 KiB a merge must keep the span within twice its useful bytes." }),
-    "parquet.page_rows": c("8,192", "rows", { scale: "benchmark Parquet data page row limit", machine: "", tag: "M", src: "crates/scandal-bench/src/tpch_gen.rs:384 :: set_data_page_row_count_limit(8_192)" }),
+    "method.scandal_df_gap_kib": c("256", "KiB", { scale: "ScanDAL DataFusion adapter coalescing gap, object storage", machine: "", tag: "M", src: "crates/scandal-datafusion/src/provider/mod.rs :: CoalesceConfig::new(256 * 1024, 16 * 1024 * 1024)", note: "16 MiB maximum read and a 64 KiB unconditional gap; beyond 64 KiB a merge must keep the span within twice its useful bytes." }),
+    "parquet.page_rows": c("8,192", "rows", { scale: "benchmark Parquet data page row limit", machine: "", tag: "M", src: "crates/scandal-bench/src/tpch_gen.rs :: set_data_page_row_count_limit(8_192)" }),
     "method.coalesce_mib": c("1", "MiB", { scale: "object_store default coalescing gap", machine: "", tag: "M", src: BENCH + " :: vs `object_store` `1 MiB` gap", note: "Applies to baseline engines through get_ranges (no size cap). ScanDAL's driver issues one get_opts per scheduler read and does not use this merge." }),
     "method.rg_rows": c("1,000,000", "rows", { scale: "bench Parquet row group, TPC-H SF=1 S3 headline sweep", machine: "", tag: "M", src: BENCH + " :: --parquet-rg-rows 1000000 --df-pushdown-filters false" }),
-    "method.rg_rows_default": c("122,880", "rows", { scale: "bench Parquet row group, generator and harness default", machine: "", tag: "M", src: "crates/scandal-bench/benches/datafusion_tpch_clickbench.rs:110 :: let mut parquet_rg_rows = 122_880usize;", note: "The NVMe, SF=10 and ClickBench runs predate the --parquet-rg-rows flag and used this size." }),
-    "method.df_pushdown_filters": c("false", "", { scale: "DataFusion pushdown_filters in the headline sweeps (its default)", machine: "", tag: "M", src: BENCH + " :: default `pushdown_filters = false`; `1M`-row and `122K`-row Parquet RGs both reported below", note: "The harness flag --df-pushdown-filters defaults to false (datafusion_tpch_clickbench.rs:109). Earlier sweeps, including the NVMe, SF=10 and ClickBench tables, hard-coded true." }),
+    "method.rg_rows_default": c("122,880", "rows", { scale: "bench Parquet row group, generator and harness default", machine: "", tag: "M", src: "crates/scandal-bench/benches/datafusion_tpch_clickbench.rs :: let mut parquet_rg_rows = 122_880usize;", note: "The NVMe, SF=10 and ClickBench runs predate the --parquet-rg-rows flag and used this size." }),
+    "method.df_pushdown_filters": c("false", "", { scale: "DataFusion pushdown_filters in the headline sweeps (its default)", machine: "", tag: "M", src: BENCH + " :: default `pushdown_filters = false`; `1M`-row and `122K`-row Parquet RGs both reported below", note: "The harness flag --df-pushdown-filters defaults to false (datafusion_tpch_clickbench.rs). Earlier sweeps, including the NVMe, SF=10 and ClickBench tables, hard-coded true." }),
 
     // ---- Execution ----
     "session.before_ms": c("15.48", "ms", { scale: "clickbench_like scan", storage: NVME, src: NOTES + " :: (`15.48 ms -> 1.37 ms` = `11.3×` win)", note: "Historical wave-log figure." }),
@@ -479,7 +479,7 @@
       { id: "parquet", name: "Parquet" },
       { id: "iceberg", name: "Iceberg" },
       { id: "duckdb", name: ".duckdb" },
-      { id: "orc", name: "ORC" }
+      { id: "orc", name: "SCORC001" }
     ],
     hosts: [
       { id: "datafusion", name: "DataFusion" },

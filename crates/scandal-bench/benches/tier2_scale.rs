@@ -40,9 +40,7 @@ use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use scandal::compile::ScanProgram;
 use scandal::format::LayoutHints;
 use scandal::host::HostIoDriver;
-use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
-use scandal::plan::LazyNode;
 use scandal::plan::{
     AggRequest, AggregateFnVTableExt, CompareOperator, FloatOrder, NumericalAggregateOpts,
     ScalarCompareMode, and, col, compare_with_mode, eq, gt_eq, lit, lt,
@@ -51,6 +49,7 @@ use scandal::{
     ByteRead, CoalesceConfig, ColMask, FieldId, IoIntent, IoLimits, IoRequest, IoScheduler, NodeIo,
     ObjectIdentity, ObjectSpec, PhysicalReadResult, Plan, ReadHint, RowSet,
 };
+use scandal_bench::open::expand_program;
 use scandal_bench::{DatasetGen, DatasetKind, RunMetrics, ThrottledMetrics, ThrottledObjectStore};
 use scandal_parquet::{ParquetFile, ParquetSession};
 use scandal_tokio::ObjectStoreDriver;
@@ -1450,7 +1449,7 @@ async fn run_single_scandal_parquet(
 
     let open_scope = scheduler.scope();
     let mut open_sess = open_scope.session();
-    let plan = {
+    let (request, plan) = {
         let mut node_io = NodeIo::new(&open_scope, &mut open_sess);
         let morsel_target = if is_agg {
             None
@@ -1466,17 +1465,18 @@ async fn run_single_scandal_parquet(
         };
         let open_fut = async {
             let file = ParquetFile::open(&spec, session.clone(), &mut node_io).await?;
-            let program = match &pre_program {
-                Some(program) => Arc::clone(program),
-                None => Arc::new(ScanProgram::compile(file.dtype(), None, proj_mask.clone())?),
-            };
-            let request = ScanRequest::from(program)
-                .with_hints(LayoutHints {
+            expand_program(
+                &file,
+                session,
+                pre_program,
+                proj_mask,
+                LayoutHints {
                     target_morsel_rows: morsel_target,
                     ..LayoutHints::default()
-                })
-                .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
-            file.expand(&request, &mut node_io).await
+                },
+                &mut node_io,
+            )
+            .await
         };
         drive_open_future(
             open_fut,
@@ -1489,18 +1489,18 @@ async fn run_single_scandal_parquet(
         )
         .await?
     };
-    let program = match pre_program {
-        Some(program) => program,
-        None => Arc::new(ScanProgram::compile(plan.dtype(), None, proj_mask)?),
-    };
 
     if let QueryMode::LineitemZeroIoAgg { expected_count } = mode {
-        let scan = Arc::new(Scan::open_with_scheduler(
-            plan,
-            ScanRequest::from(program),
-            Arc::clone(&scheduler),
-            ScanOrder::Unordered,
-        )?);
+        let scan = Arc::new(
+            Scan::builder_with_scheduler(
+                plan,
+                request,
+                Arc::clone(&scheduler),
+                ScanOrder::Unordered,
+            )?
+            .with_session(session.clone())
+            .start(),
+        );
         let mut w = scan.worker();
         loop {
             match w.step()? {
@@ -1544,10 +1544,10 @@ async fn run_single_scandal_parquet(
         // columns upfront so Stage 2 late materialization fetches strictly matching payload pages!
         let unioned_flt: ColMask;
         let ann_cols = if is_heavy_filtered {
-            unioned_flt = union_col_masks(&program.masks().filter_cols);
+            unioned_flt = union_col_masks(&request.input_masks().filter_cols);
             &unioned_flt
         } else {
-            &program.masks().total_cols
+            &request.input_masks().total_cols
         };
         let mut reqs = Vec::new();
         collect_announce_reads(&plan, ann_cols, &mut reqs)?;
@@ -1559,13 +1559,14 @@ async fn run_single_scandal_parquet(
         }
     } else {
         let unioned_flt: ColMask;
-        let pf_cols =
-            if is_heavy_filtered || (!program.conjuncts().is_empty() && file_len >= (4 << 20)) {
-                unioned_flt = union_col_masks(&program.masks().filter_cols);
-                &unioned_flt
-            } else {
-                &program.masks().total_cols
-            };
+        let pf_cols = if is_heavy_filtered
+            || (!request.input_masks().filter_cols.is_empty() && file_len >= (4 << 20))
+        {
+            unioned_flt = union_col_masks(&request.input_masks().filter_cols);
+            &unioned_flt
+        } else {
+            &request.input_masks().total_cols
+        };
         let mut reqs = Vec::new();
         collect_announce_reads(&plan, pf_cols, &mut reqs)?;
         for r in reqs {
@@ -1574,12 +1575,11 @@ async fn run_single_scandal_parquet(
         retain_scope.flush(&mut retain_sess);
     }
 
-    let scan = Arc::new(Scan::open_with_scheduler(
-        plan,
-        ScanRequest::from(program),
-        Arc::clone(&scheduler),
-        ScanOrder::Unordered,
-    )?);
+    let scan = Arc::new(
+        Scan::builder_with_scheduler(plan, request, Arc::clone(&scheduler), ScanOrder::Unordered)?
+            .with_session(session.clone())
+            .start(),
+    );
 
     let stop_prefetch = Arc::new(AtomicBool::new(false));
     #[cfg(unix)]
@@ -2053,27 +2053,28 @@ async fn run_single_scandal_vortex(
     #[cfg(not(unix))]
     let opened_local_fd: Option<Arc<File>> = None;
 
-    let (dtype, plan) = {
+    let (dtype, request, plan) = {
         let scope = scheduler.scope();
         let mut io_sess = scope.session();
         let mut open_fut = Box::pin(async {
             let mut node_io = NodeIo::new(&scope, &mut io_sess);
             let node = VortexFileNode::open(&spec, session.clone(), &mut node_io).await?;
-            let program = match &pre_program {
-                Some(program) => Arc::clone(program),
-                None => Arc::new(ScanProgram::compile(node.dtype(), None, proj_mask.clone())?),
-            };
             // Object storage favours whole zones per morsel over the default target.
-            let request = ScanRequest::from(program)
-                .with_hints(LayoutHints {
+            let (request, plan) = expand_program(
+                &node,
+                session,
+                pre_program,
+                proj_mask,
+                LayoutHints {
                     coarse_morsels: is_cloud,
                     ..LayoutHints::default()
-                })
-                .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
-            let plan = node.expand(&request, &mut node_io).await?;
-            Ok::<_, vortex::error::VortexError>((node.footer().clone(), plan))
+                },
+                &mut node_io,
+            )
+            .await?;
+            Ok::<_, vortex::error::VortexError>((node.footer().clone(), request, plan))
         });
-        let (footer, plan) = loop {
+        let (footer, request, plan) = loop {
             let drv_waiter = scheduler.driver_waiter();
             let poll_res = poll_fn(|cx| match open_fut.as_mut().poll(cx) {
                 Poll::Ready(r) => Poll::Ready(Some(r)),
@@ -2100,20 +2101,20 @@ async fn run_single_scandal_vortex(
                 drv_waiter.wait().await;
             }
         };
-        (footer.layout().dtype().clone(), plan)
-    };
-    let program = match pre_program {
-        Some(program) => program,
-        None => Arc::new(ScanProgram::compile(&dtype, None, proj_mask)?),
+        (footer.layout().dtype().clone(), request, plan)
     };
 
     if let QueryMode::LineitemZeroIoAgg { expected_count } = mode {
-        let scan = Arc::new(Scan::open_with_scheduler(
-            plan,
-            ScanRequest::from(program),
-            Arc::clone(&scheduler),
-            ScanOrder::Unordered,
-        )?);
+        let scan = Arc::new(
+            Scan::builder_with_scheduler(
+                plan,
+                request,
+                Arc::clone(&scheduler),
+                ScanOrder::Unordered,
+            )?
+            .with_session(session.clone())
+            .start(),
+        );
         let mut w = scan.worker();
         loop {
             match w.step()? {
@@ -2145,12 +2146,11 @@ async fn run_single_scandal_vortex(
 
     let arrow_target_field = build_arrow_target_field_fast(session, &dtype, cols)?;
     let effective_workers = num_workers.max(1).min(count_plan_morsels(&plan).max(1));
-    let scan = Arc::new(Scan::open_with_scheduler(
-        plan,
-        ScanRequest::from(program),
-        Arc::clone(&scheduler),
-        ScanOrder::Unordered,
-    )?);
+    let scan = Arc::new(
+        Scan::builder_with_scheduler(plan, request, Arc::clone(&scheduler), ScanOrder::Unordered)?
+            .with_session(session.clone())
+            .start(),
+    );
 
     let mut run_metrics = if let Some(local_fd) = opened_local_fd {
         run_vx_nvme_scan(
@@ -2488,16 +2488,16 @@ async fn run_vx_cloud_scan(
     })
 }
 
-async fn drive_open_future<F>(
+async fn drive_open_future<F, T>(
     fut: F,
     scheduler: &Arc<IoScheduler>,
     store: &Arc<dyn ObjectStore>,
     location: &ObjPath,
     #[cfg(unix)] local_fd: Option<&(Arc<File>, u64)>,
     max_io: usize,
-) -> vortex::error::VortexResult<Arc<Plan>>
+) -> vortex::error::VortexResult<T>
 where
-    F: std::future::Future<Output = vortex::error::VortexResult<Arc<Plan>>>,
+    F: std::future::Future<Output = vortex::error::VortexResult<T>>,
 {
     futures::pin_mut!(fut);
     let mut in_flight = FuturesUnordered::new();

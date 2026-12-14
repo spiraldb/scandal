@@ -196,18 +196,20 @@ impl ParquetFile {
         } else {
             (self.zones_outside(&open_rgs), 0)
         };
-        let fold_zones =
+        let prefer_zone_aggregation =
             prune && request.hints().zone_aggregation && !request.requires_field_tables();
         // Page cuts remain useful to the worker even when the file's
         // physical coordinates must survive lowering unchanged.
-        let builder = if fold_zones || (!prune && predicates.is_empty()) {
+        let builder = if prefer_zone_aggregation || (!prune && predicates.is_empty()) {
             builder
         } else {
             builder.with_page_filters(predicates, prune)
         };
-        let footer_only = open_rgs.is_empty() || (fold_zones && metadata.num_row_groups() > 1);
-        let complete = (!prune || fold_zones || predicates.is_empty() || open_rgs.len() == 1)
-            && open_rgs.iter().copied().eq(0..metadata.num_row_groups());
+        let footer_only =
+            open_rgs.is_empty() || (prefer_zone_aggregation && metadata.num_row_groups() > 1);
+        let complete =
+            (!prune || prefer_zone_aggregation || predicates.is_empty() || open_rgs.len() == 1)
+                && open_rgs.iter().copied().eq(0..metadata.num_row_groups());
         let surviving_rows: u64 = open_rgs
             .iter()
             .map(|&rg| u64::try_from(metadata.row_group(rg).num_rows()).unwrap_or(0))

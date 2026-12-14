@@ -247,7 +247,7 @@ impl ScanWorker {
     }
 
     /// Finish planning when the morsel selection is known. Field facts refine
-    /// the same obligations that survived region evidence and lazy summaries.
+    /// the same obligations that survived subtree evidence and lazy summaries.
     pub(super) fn plan_aggregate_inputs(
         &mut self,
         execution: &mut MorselExecution,

@@ -57,19 +57,23 @@ impl ScanWorker {
             }
             PendingEvidence::Subtree {
                 mut subtree,
-                evidence,
+                subtree_evidence,
                 discovery_guard,
                 mut task,
             } => {
                 if let Poll::Ready(result) = task.poll(&mut cx) {
-                    if self.apply_subtree_evidence(&mut subtree, &evidence, Some(result?))? {
+                    if self.apply_subtree_evidence(
+                        &mut subtree,
+                        &subtree_evidence,
+                        Some(result?),
+                    )? {
                         self.registration.frontier.publish(subtree, None);
                     }
                     return Ok(true);
                 }
                 PendingEvidence::Subtree {
                     subtree,
-                    evidence,
+                    subtree_evidence,
                     discovery_guard,
                     task,
                 }

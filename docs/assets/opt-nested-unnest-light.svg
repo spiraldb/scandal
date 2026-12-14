@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1280" height="606" viewBox="0 0 1280 606" role="img" aria-labelledby="t d">
 <title id="t">ScanDAL optimizer rules: nested field projection and UNNEST pushdown</title>
-<desc id="d">A: NestedFieldProjectionRule turns GetField(user, 'address', 'zip') over a full struct scan into a FieldPath pushed into Plan::Struct or a shredded Variant leaf, reading only user.address.zip (0 B sibling I/O, 27.8x less S3 MiB, 393 to 2 S3 GETs on a 38-leaf Variant). B: UNNEST pushdown replaces UnnestExec over materialized parent ListArray batches with Scan(Emit::Unnest), which compacts offsets before elements inside scan workers and streams flat vectors zero-copy to the host (DataFusion VortexUnnestOptimizeRule, DuckDB unnest_pushdown).</desc>
+<desc id="d">A: NestedFieldProjectionRule turns GetField(user, 'address', 'zip') over a full struct scan into a FieldPath pushed into Plan::Struct or a shredded Variant leaf, reading only user.address.zip (0 B sibling I/O, 27.8x less S3 MiB, 393 to 2 S3 GETs on a 38-leaf Variant). B: UNNEST pushdown replaces UnnestExec over materialized parent ListArray batches with Scan(Emit::Unnest), which compacts offsets before elements inside scan workers and streams flat vectors zero-copy to the host (DataFusion ScandalUnnestRule, DuckDB unnest_pushdown).</desc>
 <defs>
 <linearGradient id="core" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#1d0fed"/><stop offset="1" stop-color="#5a4ff3"/></linearGradient>
 <filter id="sh" x="-10%" y="-10%" width="120%" height="130%"><feDropShadow dx="0" dy="1" stdDeviation="1.5" flood-color="#000" flood-opacity="0.07"/></filter>
@@ -90,7 +90,7 @@
 <rect x="672" y="132" width="22" height="22" rx="6" fill="#f4f3ff" stroke="#c9c5fb" stroke-width="0.8"/>
 <text x="683" y="147" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="700" fill="#1d0fed" text-anchor="middle">B</text>
 <text x="706" y="148" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="14.5" font-weight="700" fill="#171716" text-anchor="start">UNNEST → Emit::Unnest</text>
-<text x="706" y="168" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#6b6b68" text-anchor="start">DataFusion VortexUnnestOptimizeRule · DuckDB unnest_pushdown</text>
+<text x="706" y="168" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#6b6b68" text-anchor="start">DataFusion ScandalUnnestRule · DuckDB unnest_pushdown</text>
 <rect x="672" y="184" width="556" height="140" rx="10" fill="#fcfcf9" stroke="#e3e3de"/>
 <rect x="686" y="198" width="62" height="22" rx="11" fill="#fff1ea"/>
 <text x="717" y="213" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="700" fill="#d9480f" text-anchor="middle" letter-spacing="0.8">BEFORE</text>
@@ -107,7 +107,7 @@
 <text x="754" y="387" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="500" fill="#3c3c3a" text-anchor="start">Unnest + compaction run inside scan workers</text>
 <rect x="686" y="492" width="169.3" height="46" rx="8" fill="#ffffff" stroke="#dedbfb"/>
 <text x="698" y="513" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="15" font-weight="700" fill="#1d0fed" text-anchor="start">DataFusion</text>
-<text x="698" y="529" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="9.5" font-weight="500" fill="#6b6b68" text-anchor="start">VortexUnnestOptimizeRule</text>
+<text x="698" y="529" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="9.5" font-weight="500" fill="#6b6b68" text-anchor="start">ScandalUnnestRule</text>
 <rect x="865.3" y="492" width="169.3" height="46" rx="8" fill="#ffffff" stroke="#dedbfb"/>
 <text x="877.3" y="513" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="15" font-weight="700" fill="#1d0fed" text-anchor="start">DuckDB</text>
 <text x="877.3" y="529" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="9.5" font-weight="500" fill="#6b6b68" text-anchor="start">unnest_pushdown</text>

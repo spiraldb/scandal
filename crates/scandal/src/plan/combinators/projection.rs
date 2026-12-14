@@ -1,4 +1,4 @@
-//! Validate a file schema once, then adapt its expanded regions on demand.
+//! Validate a file schema once, then adapt its expanded partitions on demand.
 
 mod lazy;
 

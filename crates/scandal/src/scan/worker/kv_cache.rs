@@ -176,7 +176,7 @@ impl ScanWorker {
         meta: &ResultCacheCandidate,
         delivery_row_range: Option<&Range<u64>>,
     ) -> Option<Arc<ScanKvCache>> {
-        let kv = self.kv_cache.as_ref()?;
+        let kv = self.registration.options.kv_cache.as_ref()?;
         let ctx = CacheLookupCandidate {
             namespace: meta.key.namespace,
             object_rtt_ns: meta.object_rtt_ns,
@@ -223,7 +223,7 @@ impl ScanWorker {
         satisfaction_by_slot: &[ConjunctSatisfaction],
         subtree_context: &SubtreeContext,
     ) -> Option<ResultCacheCandidate> {
-        let _ = self.kv_cache.as_ref()?;
+        let _ = self.registration.options.kv_cache.as_ref()?;
         if subtree_context.query_restricted
             || !self.cacheable_lazy_result(lazy, subtree_context)
             || self.registration.output.has_row_limit()
@@ -260,7 +260,7 @@ impl ScanWorker {
         &self,
         execution: &mut MorselExecution,
     ) -> Option<(Arc<ScanKvCache>, ResultCacheCandidate)> {
-        let kv = self.kv_cache.as_ref()?;
+        let kv = self.registration.options.kv_cache.as_ref()?;
         let morsel = &execution.morsel;
         let whole_input = !morsel.subtree_context.partitioned
             && morsel.delivery_row_range() == (0..morsel.plan.estimated_physical_rows())
@@ -344,7 +344,7 @@ impl ScanWorker {
         is_partial: bool,
         filter_req_bytes: u64,
     ) -> Option<ResultCacheCandidate> {
-        let _ = self.kv_cache.as_ref()?;
+        let _ = self.registration.options.kv_cache.as_ref()?;
         if is_partial || self.planner.has_any_dynamic_conjunct() {
             return None;
         }
@@ -398,7 +398,7 @@ impl ScanWorker {
         execution: &mut MorselExecution,
         c_idx: usize,
     ) -> Option<(Arc<ScanKvCache>, CacheKey)> {
-        let kv = self.kv_cache.as_ref()?;
+        let kv = self.registration.options.kv_cache.as_ref()?;
         if self.planner.has_any_dynamic_conjunct() || execution.kv_probed_conjuncts.contains(&c_idx)
         {
             return None;
@@ -634,7 +634,7 @@ impl ScanWorker {
         meta: ResultCacheCandidate,
         matched_rows: RowSet,
     ) {
-        let Some(kv) = &self.kv_cache else {
+        let Some(kv) = &self.registration.options.kv_cache else {
             return;
         };
         let rows_output = matched_rows.len();
@@ -658,7 +658,7 @@ impl ScanWorker {
         meta: ResultCacheCandidate,
         arr: &ArrayRef,
     ) {
-        let Some(kv) = &self.kv_cache else {
+        let Some(kv) = &self.registration.options.kv_cache else {
             return;
         };
         if meta.key.namespace != CacheNamespace::ScanResult {
@@ -686,7 +686,7 @@ impl ScanWorker {
 
     /// Enqueues a non-blocking out-of-band Tier-2 write for an empty result (`0` surviving rows).
     pub(super) fn maybe_enqueue_empty_result_cache(&self, meta: ResultCacheCandidate) {
-        let Some(_kv) = &self.kv_cache else {
+        let Some(_kv) = &self.registration.options.kv_cache else {
             return;
         };
         match meta.key.namespace {
@@ -755,7 +755,7 @@ impl ScanWorker {
         partials: Vec<Option<Scalar>>,
         rows_output: u64,
     ) {
-        let Some(kv) = &self.kv_cache else {
+        let Some(kv) = &self.registration.options.kv_cache else {
             return;
         };
         if meta.key.namespace != CacheNamespace::AggregatePartial

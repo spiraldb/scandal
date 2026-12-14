@@ -68,7 +68,7 @@ impl ExpansionRequest {
         projection.apply_file(&plan, &request)
     }
 
-    /// The columns this region needs, resolved against the file. Table
+    /// The columns this subtree needs, resolved against the file. Table
     /// ordinals may be unrelated to the column order in a particular footer.
     #[must_use]
     pub fn physical_columns(&self) -> ColMask {

@@ -141,6 +141,20 @@ pub enum ScandalAggExpr {
 }
 
 impl ScandalAggExpr {
+    /// Whether to request zone statistics for this measure. Requested columns
+    /// become layout requirements. Exact answers still need coverage and
+    /// compatible aggregate state.
+    pub(crate) fn prefers_zone_stats(&self) -> bool {
+        matches!(
+            self,
+            Self::CountStar
+                | Self::CountCol { .. }
+                | Self::Min { .. }
+                | Self::Max { .. }
+                | Self::Sum { .. }
+        )
+    }
+
     /// Appends all referenced top-level table columns into `out`.
     pub fn collect_referenced_cols(&self, out: &mut Vec<FieldId>) {
         match self {
@@ -568,17 +582,8 @@ impl ScandalAggExec {
     ) -> DFResult<SharedAggScanState> {
         let streaming = aggs.iter().any(ScandalAggExpr::requires_streaming_partial);
         let pushed_preds = source.pushed_predicates();
-        let all_aggs_zone_foldable = aggs.iter().all(|a| {
-            matches!(
-                a,
-                ScandalAggExpr::CountStar
-                    | ScandalAggExpr::CountCol { .. }
-                    | ScandalAggExpr::Min { .. }
-                    | ScandalAggExpr::Max { .. }
-                    | ScandalAggExpr::Sum { .. }
-            )
-        });
-        let all_preds_zone_provable = pushed_preds.is_empty()
+        let prefer_zone_stats = aggs.iter().all(ScandalAggExpr::prefers_zone_stats);
+        let predicates_support_pruning = pushed_preds.is_empty()
             || pushed_preds.iter().all(|p| {
                 p.expr()
                     .bind(source.table().plan().dtype())
@@ -588,10 +593,10 @@ impl ScandalAggExec {
             });
         // A DISTINCT measure needs keys, but its companions can still use
         // metadata. Request statistics only for the independent measures.
-        let can_zone_fold = (streaming || all_aggs_zone_foldable) && all_preds_zone_provable;
+        let request_zone_stats = (streaming || prefer_zone_stats) && predicates_support_pruning;
 
         let mut zone_cols = Vec::new();
-        if can_zone_fold {
+        if request_zone_stats {
             for pred in pushed_preds {
                 zone_cols.extend_from_slice(pred.referenced_cols());
             }

@@ -62,7 +62,7 @@ impl IoScheduler {
 /// Host I/O execution adapter bridging `scandal`'s sans-IO [`IoScheduler`] to async or blocking storage.
 pub trait HostIoDriver: Send + Sync + fmt::Debug + 'static {
     /// Returns `true` when this driver satisfies reads synchronously on the calling thread in minimal
-    /// CPU time (e.g. [`MemoryObjectDriver`] or [`LocalFileDriver`] `pread`), allowing [`super::SharedIoPump`]
+    /// CPU time (e.g. [`MemoryObjectDriver`] or [`LocalFileDriver`] `pread`), allowing `scandal_tokio::SharedIoPump`
     /// and `PartitionStream` to pump inline without async task hops.
     fn is_synchronous(&self) -> bool {
         false
@@ -78,7 +78,7 @@ pub trait HostIoDriver: Send + Sync + fmt::Debug + 'static {
     }
 
     /// Executes a single popped [`PhysicalRead`] and returns its [`PhysicalReadResult`] without completing it
-    /// on `scheduler` yet (used by [`super::SharedIoPump`] for continuous `FuturesUnordered` pipelining
+    /// on `scheduler` yet (used by `scandal_tokio::SharedIoPump` for continuous `FuturesUnordered` pipelining
     /// and exact `physical_gets` / `bytes_read` / `max_in_flight_reads` accounting).
     fn execute_read<'a>(
         &'a self,

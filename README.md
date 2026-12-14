@@ -23,7 +23,7 @@ With N query engines and M formats, separate readers can mean N × M implementat
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="docs/assets/architecture-light.svg">
-  <img alt="DataFusion, DuckDB, and custom hosts use one Scandal core to scan Vortex, Parquet, Iceberg, DuckDB, and ORC." src="docs/assets/architecture-light.svg" width="100%">
+  <img alt="DataFusion, DuckDB, and custom hosts use one Scandal core to scan Vortex, Parquet, Iceberg, DuckDB, and the private stripe fixture." src="docs/assets/architecture-light.svg" width="100%">
 </picture>
 
 - **Format authors** describe partitions, fields, encodings, and available statistics. The engine can expand a file or a column only when a query needs it.
@@ -55,9 +55,9 @@ Every capability below links directly to its technical deep dive in [**`docs/CAP
 | **Implementation coverage** | **🟢 Implemented** | **🟢 Scan path complete** (rewrites opt-in) | **🟡 Core + Pushdowns** | **🟢 Implemented** |
 | ***[Execution, Scheduling & Memory](docs/CAPABILITIES.md#execution-scheduling--memory)*** | *Core* | *DataFusion 56* | *DuckDB v2.0* | *Custom Host* |
 | [Sans-IO driver loop & 1-Scan N-Worker work-stealing](docs/CAPABILITIES.md#sans-io-execution-core--work-stealing) | 🟢 | 🟢 | 🟢 | 🟢 |
-| [Bounded memory & host pool accounting (`FairSpillPool` / `DuckDbAllocator` / Pioneer)](docs/CAPABILITIES.md#bounded-memory-budgets--host-pool-accounting) | 🟢 | 🟡 (`FairSpillPool` via opt-in `DataFusionMemoryAccountant` runtime) | 🟡 (`DuckDbAllocator`; `DuckDbMemoryAccountant` counts but is uncapped) | 🟢 (`HostMemoryAccountant`) |
+| [Bounded memory & host pool accounting (`FairSpillPool` / `DuckDbAllocator` / Pioneer)](docs/CAPABILITIES.md#bounded-memory-budgets--host-pool-accounting) | 🟢 | 🟡 (`FairSpillPool` via opt-in `DataFusionMemoryAccountant` runtime) | 🟡 (`DuckDbAllocator` and a separate per-query segment budget) | 🟢 (`HostMemoryAccountant`) |
 | [Shared `ScanRuntime`, S3-FIFO block cache & detach-on-retain](docs/CAPABILITIES.md#shared-scanruntime-s3-fifo-block-cache--detach-on-retain) | 🟢 | 🟡 (opt-in `ScandalTableConfig::with_runtime`) | 🔴 (per-query scheduler; only Vortex footers reused) | 🟢 |
-| [Bidirectional coalescing, waste guard & shared I/O pump / AIMD](docs/CAPABILITIES.md#bidirectional-range-coalescing-waste-guard--aimd-concurrency) | 🟢 | 🟢 (`SharedIoPump`) | 🟡 (`DuckDbVfs` / HTTP) | 🟢 |
+| [Bidirectional coalescing, waste guard & shared I/O pump](docs/CAPABILITIES.md#bidirectional-range-coalescing-waste-guard--concurrency-limits) | 🟢 | 🟢 (`SharedIoPump`) | 🟡 (`DuckDbVfs` / HTTP) | 🟢 |
 | [Host VFS / object-store bridge (`ObjectStore` / `DuckDbVfs`)](docs/CAPABILITIES.md#host-vfs--object-store-interop) | 🟢 (`HostIoDriver`) | 🟢 (`ObjectStore` + NVMe) | 🟢 (`DuckDbVfs` + HTTP) | 🟢 |
 | [GPU-direct placement & split Host/VRAM budget](docs/CAPABILITIES.md#gpu-direct-placement--split-hostvram-budget) | 🟢 (`MemoryPlacement`) | 🔴 | 🔴 | 🟢 |
 | ***[Filter Pushdown, Pruning & Runtime Dynamic Filters](docs/CAPABILITIES.md#filter-pushdown-pruning--runtime-dynamic-filters)*** | *Core* | *DataFusion 56* | *DuckDB v2.0* | *Custom Host* |
@@ -66,37 +66,37 @@ Every capability below links directly to its technical deep dive in [**`docs/CAP
 | [`OR` common-conjunct factoring](docs/CAPABILITIES.md#or-common-conjunct-factoring) | 🟢 | 🟢 | 🟢 | 🟢 |
 | [Fused native `DynamicExpression` runtime join/Top-K pruning](docs/CAPABILITIES.md#fused-native-dynamic-runtime-filters) | 🟢 | 🟢 | 🟡 (Vortex table scan) | 🟢 |
 | [Dictionary-values pushdown & cross-chunk `ShareId` reuse](docs/CAPABILITIES.md#dictionary-values-filter-pushdown--cross-chunk-sharing) | 🟢 | 🟢 | 🟢 | 🟢 |
-| [Cost-gated secondary index / Bloom ROI gate](docs/CAPABILITIES.md#secondary-index--bloom-filter-cost-gated-roi-gate) | 🟢 | 🟡 (Parquet SBBF pruning; index path via test-only `RuntimeBloomFilterPushdown`) | 🟡 (Parquet SBBF pruning) | 🟢 |
+| [Cost-gated secondary index / Bloom ROI gate](docs/CAPABILITIES.md#secondary-index--bloom-filter-cost-gated-roi-gate) | 🟢 | 🟡 (Parquet SBBF pruning, Vortex sidecar via experimental `RuntimeBloomFilterPushdown`) | 🟡 (Parquet SBBF pruning) | 🟢 |
 | ***[Projection, Encodings & Nested Pushdowns](docs/CAPABILITIES.md#projection-encodings--complex-nested-pushdowns)*** | *Core* | *DataFusion 56* | *DuckDB v2.0* | *Custom Host* |
 | [Arbitrary-depth `FieldMask` sub-field & shredded Variant pruning](docs/CAPABILITIES.md#arbitrary-depth-fieldmask-dremel-levels--shredded-variant-pruning) | 🟢 | 🟢 (`NestedFieldProjectionRule`) | 🟢 | 🟢 |
 | [Narrowed `LayoutDemand` pushdown & two-phase list assembly](docs/CAPABILITIES.md#narrowed-layoutdemand-pushdown--two-phase-list-assembly) | 🟢 | 🟢 | 🟢 | 🟢 |
 | [Zero-copy encoding-preserving export (`Arrow` / DuckDB `ArrayExporter`) & virtual `row_idx`](docs/CAPABILITIES.md#zero-copy-encoding-preserving-export--virtual-row_idx) | 🟢 (`ArrayRef`) | 🟢 (Arrow zero-copy) | 🟢 (C++ `ArrayExporter`) | 🟢 |
 | ***[Optimizer Rewrites & Access Patterns](docs/CAPABILITIES.md#optimizer-rewrites-deletes-schema-evolution--splits)*** | *Core* | *DataFusion 56* | *DuckDB v2.0* | *Custom Host* |
 | [Best-first `TopK` file & zone scheduling (`SubtreeRanking`)](docs/CAPABILITIES.md#best-first-topk-file--zone-scheduling) | 🟢 | 🟡 (`TopKZoneOrderRule`) | 🔴 | 🟢 |
-| [Zero-I/O metadata & compressed aggregate pushdown](docs/CAPABILITIES.md#zero-io-metadata--compressed-aggregate-pushdown) | 🟢 | 🟡 (`AggregatePushdownRule`) | 🟡 (`aggregate_fn_pushdown`) | 🟢 |
+| [Metadata & compressed aggregate pushdown](docs/CAPABILITIES.md#metadata--compressed-aggregate-pushdown) | 🟢 | 🟡 (`AggregatePushdownRule`) | 🟡 (`aggregate_fn_pushdown`) | 🟢 |
 | [Compressed-domain `DISTINCT` & Dictionary `GROUP BY`](docs/CAPABILITIES.md#compressed-domain-distinct--dictionary-group-by) | 🟢 | 🟡 (`ScandalGroupByExec`, single key) | 🔴 | 🟢 |
 | [`UNNEST` pushdown (`Emit::Unnest`)](docs/CAPABILITIES.md#unnest-pushdown) | 🟢 | 🟡 (`ScandalUnnestRule`) | 🟡 (`unnest_pushdown`) | 🟢 |
 | [Reverse scan & zonemap sort elimination](docs/CAPABILITIES.md#reverse-scan--zonemap-sort-elimination) | 🟢 | 🟡 (`ZonemapSortEliminationRule` / `ReverseScanRule`, experimental) | 🔴 | 🟢 |
 | [Exact scan statistics & cardinality (`JoinSelection`)](docs/CAPABILITIES.md#exact-scan-statistics--cardinality-reporting) | 🟢 | 🟢 | 🟢 (cardinality) | 🟢 |
-| [Balanced remote splits (`Splitter`, `0` footer GETs)](docs/CAPABILITIES.md#schema-evolution-default-columns--distributed-splits) | 🟢 | 🟡 (`ScandalPartition`) | 🟡 (morsel work-stealing) | 🟢 |
+| [Distributed splits (`Splitter`)](docs/CAPABILITIES.md#schema-evolution-default-columns--distributed-splits) | 🟢 | 🔴 | 🔴 | 🟢 |
 | [**`RandomProbe`** (point lookups + `S3-FIFO`)](docs/CAPABILITIES.md#randomprobe-point-lookups-and-vector-hydration) | 🟢 | 🟡 (`TopKLateMaterializeProbeRule`, experimental) | 🔴 | 🟢 (`scandal-ffi`) |
 | [**`SortedProbe`** (compressed-domain semi/anti-join)](docs/CAPABILITIES.md#sortedprobe-compressed-domain-semi-join--anti-join) | 🟢 | 🟡 (`SortedProbeJoinRule`, `probe` feature) | 🔴 | 🟢 |
 | [**`Merge`** (zero-recompression LSM compaction)](docs/CAPABILITIES.md#merge-zero-recompression-k-way-lsm-compaction) | 🟢 | ⚪ | ⚪ | 🟢 |
 
 ### Storage & Table Format Matrix
 
-| Capability | Vortex (`scandal-vortex`) | Parquet (`scandal-parquet`) | Iceberg (`scandal-iceberg`) | `.duckdb` (`scandal-duckdb-format`) | ORC (`scandal-orc`) |
+| Capability | Vortex (`scandal-vortex`) | Parquet (`scandal-parquet`) | Iceberg (`scandal-iceberg`) | `.duckdb` (`scandal-duckdb-format`) | Private fixture (`scandal-orc`) |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | **Implementation coverage** | **🟢 Implemented** | **🟢 Implemented** | **🟡 Table Layer** | **🟡 Experimental** | **🟡 Experimental** |
 | [Zero-eager-I/O lazy 1-RTT open (`Plan::Lazy` / `ByteRead::Suffix`)](docs/CAPABILITIES.md#zero-eager-io-lazy-open--ok-struct-pruning) | 🟢 | 🟢 | 🟢 (snapshot/manifest) | 🟢 (1-RTT pipelined) | 🟢 |
 | [`O(K)` lazy struct column pruning (`FieldTable`)](docs/CAPABILITIES.md#zero-eager-io-lazy-open--ok-struct-pruning) | 🟢 | 🟢 | 🟢 (delegates) | 🟢 | 🟢 |
-| [Bidirectional coalescing & narrow-projection waste guard](docs/CAPABILITIES.md#bidirectional-range-coalescing-waste-guard--aimd-concurrency) | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 |
+| [Bidirectional coalescing & narrow-projection waste guard](docs/CAPABILITIES.md#bidirectional-range-coalescing-waste-guard--concurrency-limits) | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 |
 | [Cross-chunk dictionary sharing & value-before-code pushdown (`Plan::Dict`)](docs/CAPABILITIES.md#dictionary-values-filter-pushdown--cross-chunk-sharing) | 🟢 | 🟢 | 🟢 (delegates) | 🟡 (dict segments) | 🔴 |
 | [Nested `Struct`/`List`, Dremel levels & shredded Variant leaf pruning](docs/CAPABILITIES.md#arbitrary-depth-fieldmask-dremel-levels--shredded-variant-pruning) | 🟢 | 🟢 (Dremel + Variant) | 🟢 (delegates) | 🟡 (flat + core types) | 🟡 (flat types) |
 | [3VL zone stats (`falsify` + `satisfy` interior skip + IEEE-754 float)](docs/CAPABILITIES.md#3vl-zone-pruning--partial-satisfaction) | 🟢 | 🟢 (RG + PageIndex) | 🟢 (partition + file stats) | 🟢 (row-group min/max) | 🟢 (stripe stats) |
-| [Secondary index & Bloom ROI gate (`EvidenceSource::eval_index`)](docs/CAPABILITIES.md#secondary-index--bloom-filter-cost-gated-roi-gate) | 🟡 (test-only per-zone Bloom index) | 🟢 (PageIndex + SBBF) | 🟡 (reuses Parquet Bloom store) | 🔴 | 🔴 |
+| [Secondary lookups & Bloom pruning (`SecondaryIndex::eval_index`)](docs/CAPABILITIES.md#secondary-index--bloom-filter-cost-gated-roi-gate) | 🟡 (test-only per-zone Bloom index) | 🟢 (SBBF) | 🟡 (reuses Parquet Bloom store) | 🔴 | 🔴 |
 | [Nested element zonemap & `LayoutDemand` sub-layout pushdown](docs/CAPABILITIES.md#narrowed-layoutdemand-pushdown--two-phase-list-assembly) | 🟢 | 🟡 (leaf Dremel pruning) | 🟢 (delegates) | 🔴 | 🔴 |
-| [Zero-I/O metadata aggregate folding](docs/CAPABILITIES.md#zero-io-metadata--compressed-aggregate-pushdown) | 🟢 | 🟢 | 🟢 | 🟢 | 🟡 |
+| [Aggregate answers from metadata](docs/CAPABILITIES.md#metadata--compressed-aggregate-pushdown) | 🟢 | 🟢 | 🟢 | 🟢 | 🟡 |
 | [Best-first `SubtreeRanking` extreme-stat scheduling](docs/CAPABILITIES.md#best-first-topk-file--zone-scheduling) | 🟢 | 🟢 | 🟢 (delegates) | 🟢 | 🟡 |
 | [Row-level positional deletes & Roaring deletion vectors (`Plan::Deleted`)](docs/CAPABILITIES.md#positional-deletes--roaring-deletion-vectors) | 🟢 | 🟢 | 🟢 (pos deletes + Puffin DV) | 🟢 (delete vectors) | ⚪ |
 | [Schema evolution & default column synthesis (`RemapFieldTable`)](docs/CAPABILITIES.md#schema-evolution-default-columns--distributed-splits) | 🔴 (core type, tests only) | 🔴 | 🔴 | 🔴 | 🔴 |
@@ -110,7 +110,7 @@ Every capability below links directly to its technical deep dive in [**`docs/CAP
 
 ## Roadmap: Future Hosts & Formats
 
-The `N + M` architecture is designed to grow on both sides of the core without multiplying integration effort. Beyond DataFusion, DuckDB, and the five formats implemented today, we intend to support:
+The `N + M` architecture is designed to grow on both sides of the core without multiplying integration effort. Beyond DataFusion, DuckDB, and the current format adapters, we intend to support:
 
 ### Target Host Engines
 
@@ -135,13 +135,15 @@ The `N + M` architecture is designed to grow on both sides of the core without m
 
 ## Architecture: Three First-Class Access Patterns
 
-The [executable host loops](crates/scandal/tests/operators.rs) use `scandal::operator::scan`, `scandal::operator::probe` and `scandal::operator::merge`. Each driver returns its own progress enum. Both probes accept `push_input` and `finish_input`. After finishing input, keep stepping until `Done` to drain pending output.
+A physical [`Plan`](crates/scandal/src/plan/mod.rs) describes data. The host chooses an API in `scandal::operator` and wraps the concrete type in its own stream, execution node, table function or writer.
 
-Everything in [`crates/scandal`](crates/scandal) compiles into a single concrete `enum Plan` (no manual vtables, no syscalls, no hidden runtime spawns inside the core) and executes through three access patterns:
+| Public module | How a host uses it |
+| --- | --- |
+| `scandal::operator::scan` | DataFusion and DuckDB start a `Scan`, attach `ScanWorker`s and let them share pending subtrees. A morsel can yield zero or many batches. |
+| `scandal::operator::probe` (feature `probe`) | A Top-K plan can scan narrow keys and fetch the winners with `RandomProbe`. A semi-join or anti-join can feed ordered keys to `SortedProbe<K>`. |
+| `scandal::operator::merge` (feature `merge`) | A writer steps `Merge<K>` over sorted runs and consumes decoded batches or verified passthrough zones. |
 
-1. **`Scan`** — Unordered or ordered analytical scans with work-stealing morsels, adaptive EWMA conjunct ordering, late materialization, `Plan::Dict` value-before-code filtering, `Emit::Unnest`, and live dynamic runtime join-filter pruning.
-2. **Probes** — `RandomProbe` for high-throughput point lookups backed by a scan-resistant S3-FIFO block cache; `SortedProbe` for merge-style semi-join (`Include`) and anti-join (`Exclude`) lookups over sorted keys.
-3. **`Merge`** — K-way sorted LSM compaction via a loser tree that detects non-overlapping key zones and forwards compressed segments directly as zero-decode, zero-recompression `PassthroughZone`s.
+The [executable host loops](crates/scandal/tests/operators.rs) call `step()` and match the progress enum for each operation. Both probes request input with `NeedInput` and accept it through `push_input`. After `finish_input()`, keep stepping until `Done`. See the [host protocol](docs/DESIGN.md#23-driving-the-operators) for scheduling, cancellation and compute offload. A [`Splitter`](crates/scandal/src/split/splitter.rs) prepares independently executable plans for distribution.
 
 ---
 
@@ -149,34 +151,53 @@ Everything in [`crates/scandal`](crates/scandal) compiles into a single concrete
 
 | Layer | Crate | Description |
 | :--- | :--- | :--- |
-| **Core** | [`crates/scandal`](crates/scandal) | Sans-IO scan core (`Plan`, `Scan`, `RandomProbe`, `SortedProbe`, `Merge`, `IoScheduler`, `SegmentBudget`, `FairSpillPool`, `S3FifoCache`, `ScanRuntime`, pure `kernel/` algorithms) |
-| **Formats** | [`crates/scandal-vortex`](crates/scandal-vortex) | Vortex file & layout lowerer (zone maps, `Plan::Dict`, Evidence ROI gate, `RandomProbe`, `SortedProbe`, `Merge`) |
-| **Formats** | [`crates/scandal-parquet`](crates/scandal-parquet) | Parquet lowerer (PageIndex, Bloom filters, Dremel nested/Variant, `Plan::Dict`, `RandomProbe`, `SortedProbe`) |
+| **Core** | [`crates/scandal`](crates/scandal) | Sans-IO scan core (`Plan`, `Scan`, probes, `Merge`, `IoScheduler`, `SegmentBudget`, `S3FifoCache`, pure `kernel/` algorithms) |
+| **Formats** | [`crates/scandal-vortex`](crates/scandal-vortex) | Vortex file & layout lowerer (zone maps, `Plan::Dict`, zone evidence, probes, `Merge`) |
+| **Formats** | [`crates/scandal-parquet`](crates/scandal-parquet) | Parquet lowerer (PageIndex, Bloom filters, Dremel nested/Variant, `Plan::Dict`, probes) |
 | **Formats** | [`crates/scandal-iceberg`](crates/scandal-iceberg) | Iceberg table layer (manifest pruning, positional deletes, Puffin Roaring deletion vectors) |
-| **Formats** | [`crates/scandal-duckdb-format`](crates/scandal-duckdb-format) | Pure-Rust `.duckdb` storage reader (`Scan`, `RandomProbe`, `SortedProbe`, `Merge`, deletes, 1-RTT cloud open) |
-| **Formats** | [`crates/scandal-orc`](crates/scandal-orc) | Experimental ORC stripe lowerer (stripe statistics; no Bloom filters yet) |
+| **Formats** | [`crates/scandal-duckdb-format`](crates/scandal-duckdb-format) | Pure-Rust `.duckdb` storage reader (`Scan`, probes, `Merge`, deletes, 1-RTT cloud open) |
+| **Formats** | [`crates/scandal-orc`](crates/scandal-orc) | Private `SCORC001` stripe fixture, available in DataFusion with the opt-in `orc` feature. It cannot read Apache ORC files. |
+| **Hosts** | [`crates/scandal-tokio`](crates/scandal-tokio) | Async streams, `ScanRuntime`, the shared I/O pump and object-store integration |
 | **Hosts** | [`crates/scandal-datafusion`](crates/scandal-datafusion) | DataFusion 56 `TableProvider`, `scandal_parquet` / `scandal_vortex` / `scandal_duckdb` (`duckdb` feature) SQL table functions (a file, directory or local glob scanned as one table), `ScandalExec`, `ScanRuntime`, and opt-in physical optimizer rules. `register_scandal_rules` installs `ScandalOptimizerRules` (`ScandalUnnest`, `TopKZoneOrder`, `NestedFieldProjection`, `AggregatePushdown` incl. single-key `GROUP BY`/`DISTINCT` via `ScandalGroupByExec`; `SortedProbeJoin` with the `probe` feature). Experimental `register_scandal_new_rules` (`ZonemapSortElimination`/`ReverseScan`, `TopKLateMaterializeProbe`, `RuntimeBloomFilterPushdown`) is exercised by tests only. A plain `ScandalTableProvider` installs no rules |
 | **Hosts** | [`crates/scandal-ffi`](crates/scandal-ffi) | Thin C ABI (`cdylib`/`staticlib`, [`include/scandal.h`](crates/scandal-ffi/include/scandal.h)) exporting `Scan`, `RandomProbe`, `Splitter`, and custom C I/O callbacks over the Arrow C Data Interface (`FFI_ArrowArrayStream`) |
 | **Hosts** | [`crates/scandal-duckdb`](crates/scandal-duckdb) | DuckDB v2.0 extension: the C++ bridge (`ArrayExporter`, `DuckDbAllocator`, `DuckDbVfs`, filter/aggregate/unnest pushdown) behind `read_vortex`, plus one Scandal table scan over a `Plan::RowSequence` of lazily opened files, parameterized by a `TableFormat`, behind `scandal_vortex` / `scandal_parquet` / `scandal_duckdb` *(standalone crate: it builds and links DuckDB)* |
-| **Benchmarks** | [`crates/scandal-bench`](crates/scandal-bench) | Full TPC-H, ClickBench, Cloud S3, multi-query runtime, `RandomProbe`, `SortedProbe`, `Merge`, and memory-budget benchmark suite |
+| **Benchmarks** | [`crates/scandal-bench`](crates/scandal-bench) | Full TPC-H, ClickBench, Cloud S3, multi-query runtime, probes, `Merge`, and memory-budget benchmark suite |
 
 ---
 
 ## Quickstart
 
-### Registering a Format
+### Prepare a scan
 
-`scandal-duckdb` reads Vortex, Parquet and `.duckdb` tables out of the box. To add your own, implement
-its `TableFormat` trait and register it as a table-scan function:
+With a `Layout`, an optional bound predicate, an `Emit` and a scheduler, a host can prepare once and start a fresh execution for each run. Multiple pull streams can share that execution.
 
 ```rust
-db.register_table_scan("my_scan", MyTableFormat)?;
+use scandal::operator::scan::{Scan, ScanOrder, ScanRequest};
+use scandal::plan::{BoundExpression, Emit};
+use scandal::{IoScheduler, Layout};
+use std::sync::Arc;
+use vortex_error::VortexResult;
+
+fn start_scan(
+    layout: &Layout,
+    filter: Option<BoundExpression>,
+    emit: Emit,
+    scheduler: Arc<IoScheduler>,
+) -> VortexResult<Scan> {
+    let request = ScanRequest::new(filter, emit);
+    let prepared = layout.prepare(request, ScanOrder::Unordered)?;
+    Ok(prepared.start(scheduler))
+}
 ```
+
+For a direct physical root call `Scan::open(plan, request, order)?`. Start workers with `scan.worker()` and service reads from `scan.scheduler()`. Format authors can follow the [format contracts](docs/DESIGN.md#21-writing-a-format).
 
 ### Run the Test Suite
 
+Run these commands from the workspace root.
+
 ```bash
-# Core, all 5 format lowerers, DataFusion integration, and benchmark E2E tests
+# Core, format lowerers, DataFusion integration, and benchmark E2E tests
 cargo test --workspace
 
 # DuckDB extension & native C++ bridge tests (standalone crate)
@@ -188,8 +209,8 @@ cargo test --manifest-path crates/scandal-duckdb/Cargo.toml
 See [the v1 comparison](docs/V1.md#reproduce) for the build profile, worker sweep and storage controls. To run the local suites, generate both datasets with DataFusion first. DuckDB reads those same files.
 
 ```bash
-cargo +ohm bench -p scandal-bench --bench datafusion_tpch_clickbench -- --sf 1 --cb-rows 10000000 --df-pushdown-filters true --first-batch --store nvme --partitions 8 --iters 5
-cargo +ohm run --manifest-path crates/scandal-duckdb/Cargo.toml --profile samply --example duckdb_tpch_clickbench -- --suite all --threads 8 --iters 5
+cargo bench -p scandal-bench --bench datafusion_tpch_clickbench -- --sf 1 --cb-rows 10000000 --df-pushdown-filters true --first-batch --store nvme --partitions 8 --iters 5
+cargo run --manifest-path crates/scandal-duckdb/Cargo.toml --profile samply --example duckdb_tpch_clickbench -- --suite all --threads 8 --iters 5
 
 # Standalone Parquet vs parquet-rs
 cargo bench -p scandal-bench --bench parquet_vs_native
@@ -199,8 +220,8 @@ cargo bench -p scandal-bench --bench parquet_vs_native
 
 ## Documentation
 
-- [**`docs/CAPABILITIES.md`**](docs/CAPABILITIES.md) — Complete technical reference for every execution, I/O coalescing, S3-FIFO caching, 3VL pruning, nested pushdown, optimizer rule, `RandomProbe`, `SortedProbe`, and `Merge` capability in Scandal.
-- [**`docs/BENCHMARKS.md`**](docs/BENCHMARKS.md) — Full per-query TPC-H, ClickBench, DuckDB, standalone Parquet, multi-query runtime, `RandomProbe`, `SortedProbe`, and `Merge` benchmark tables and reproduction commands.
+- [**`docs/CAPABILITIES.md`**](docs/CAPABILITIES.md) — Complete technical reference for every execution, I/O coalescing, S3-FIFO caching, 3VL pruning, nested pushdown, optimizer rule, probes, and `Merge` capability in Scandal.
+- [**`docs/BENCHMARKS.md`**](docs/BENCHMARKS.md) — Full per-query TPC-H, ClickBench, DuckDB, standalone Parquet, multi-query runtime, probes, and `Merge` benchmark tables and reproduction commands.
 - [**`docs/DESIGN.md`**](docs/DESIGN.md) — Architecture specification of the sans-IO `Plan` IR, scheduling, I/O coalescing, and memory budgeting.
 - [**`docs/BLOG_SCAN_ENGINE_MXN.md`**](docs/BLOG_SCAN_ENGINE_MXN.md) — Deep dive on collapsing the `N × M` scan problem into `N + M`.
 - [**`docs/explainer/`**](docs/explainer/index.html) — *The Scandal Explainer*, a multi-page visual tutorial with a TPC-H Q6 walkthrough. GitHub Pages serves it from `docs/`; open `docs/explainer/index.html` locally.

@@ -1,7 +1,7 @@
 //! A format describes physical layout and implements discovery and decoding.
 //! A table adapter can assemble these nodes into a root [crate::Plan]. The
 //! execution host supplies resources and drives the scan without knowing how
-//! the root is stored. Core derives an [ExpansionRequest] for each region from the
+//! the root is stored. Core derives an [ExpansionRequest] for each subtree from the
 //! engine's [crate::ScanRequest] and the current proofs and row restrictions.
 //!
 //! File-backed nodes use two operations.

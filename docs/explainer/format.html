@@ -24,12 +24,12 @@
     <h2 id="leaf">A minimal decoder</h2>
     <p>File P contains eight rows in 416 bytes. We know the schema and row count, so we can describe the whole file as a single struct array. The simplified <code>LeafNode</code> interface separates locating the bytes from decoding them. That gives the scheduler a chance to combine reads from several leaves before any decoder runs.</p>
     <pre><code>trait LeafNode {
-    fn extent(&amp;self) -&gt; Extent;
+    fn row_count(&amp;self) -&gt; u64;
     fn dtype(&amp;self) -&gt; &amp;DType;
-    fn reads(&amp;self, rows: &amp;RowSet) -&gt; Vec&lt;Range&gt;;
+    fn reads(&amp;self, rows: &amp;RowSet, out: &amp;mut Vec&lt;IoRequest&gt;);
     fn decode(&amp;self, rows: &amp;RowSet,
-              input: &amp;ReadBuffers, cx: &amp;mut LeafDecodeContext)
-              -&gt; Result&lt;ArrayRef&gt;;
+              bufs: &amp;ReadBuffers, cx: &amp;mut LeafDecodeContext&lt;'_&gt;)
+              -&gt; VortexResult&lt;ArrayRef&gt;;
 }</code></pre>
     <p>Our first implementation requests [0, 416) for any nonempty selection. The host supplies those bytes and the scratch space. We decode the struct and return the selected positions in increasing physical order. A caller that needs duplicates or a different order retains a <a href="domains.html#selection">gather permutation</a>.</p>
 

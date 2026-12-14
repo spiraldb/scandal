@@ -1003,7 +1003,7 @@ async fn run_direct_segment_budget_suite(
                 } else {
                     Arc::new(scandal_vortex::VortexFormat::new(vx_session.clone()))
                 };
-                let open_request = request.clone().with_hints(LayoutHints {
+                let request = request.with_hints(LayoutHints {
                     target_morsel_rows: Some(65_536),
                     ..LayoutHints::default()
                 });
@@ -1016,11 +1016,12 @@ async fn run_direct_segment_budget_suite(
                     let scope = scheduler.scope();
                     let mut sess_io = scope.session();
                     let mut node_io = NodeIo::new(&scope, &mut sess_io);
-                    let (_node, p) = drive_with_io_pump(
+                    let (_node, p, _) = drive_with_io_pump(
                         open_planned(
+                            vx_session,
                             format.as_ref(),
                             &spec,
-                            |_| Ok(open_request.clone()),
+                            |_| Ok(request.clone()),
                             &mut node_io,
                         ),
                         &pump,

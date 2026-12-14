@@ -1243,10 +1243,10 @@ impl VortexLowerCx {
     }
 
     /// Offsets and validity are physical metadata. For data layouts the
-    /// same region decides evidence demand in both Vortex entry points.
+    /// same layout demand determines evidence needs in both Vortex entry points.
     #[must_use]
     pub fn should_skip_zone_evidence(&self) -> bool {
-        self.skip_zone_evidence || self.demand().is_some_and(|q| !q.needs_evidence())
+        self.skip_zone_evidence || self.demand().is_some_and(|demand| !demand.needs_evidence())
     }
 
     /// Attaches an optional `[lo..hi)` row window and shared state for morsel-partitioned lowering.

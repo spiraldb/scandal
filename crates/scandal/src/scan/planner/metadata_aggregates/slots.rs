@@ -91,7 +91,7 @@ impl<'a> MeasureRequests<'a> {
     }
 }
 
-/// Move-only staging for a region or a terminal batch. No states are shared
+/// Move-only staging for a subtree or a terminal batch. No states are shared
 /// with a split or stolen child. Projection groups are built only for a
 /// terminal batch that still needs physical inputs.
 #[derive(Debug)]

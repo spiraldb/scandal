@@ -961,11 +961,11 @@ fn scoped_elementary_zones_proof_cache_and_page_range_coalescing() -> VortexResu
     };
     assert_eq!(evidence.zone_bounds().len(), 1);
 
-    let unindexed_plan = ParquetPlanBuilder::new(session, reg_id)
+    let unzoned_plan = ParquetPlanBuilder::new(session, reg_id)
         .with_target_morsel_rows(None)
         .with_skip_runtime_zone_index(true)
         .build_with_schema_map(Arc::clone(&meta), schema_map)?;
-    let Plan::Struct { fields, row_count } = unindexed_plan.as_ref() else {
+    let Plan::Struct { fields, row_count } = unzoned_plan.as_ref() else {
         vortex_bail!("Expected Plan::Struct");
     };
 
@@ -999,11 +999,11 @@ fn scoped_elementary_zones_proof_cache_and_page_range_coalescing() -> VortexResu
     );
 
     let scoped = Arc::new(scoped);
-    let indexed = Plan::Zoned {
-        data: Arc::clone(&unindexed_plan),
+    let zoned = Plan::Zoned {
+        data: Arc::clone(&unzoned_plan),
         zones: Arc::<ParquetZoneSource>::clone(&scoped),
     };
-    let answer = indexed.exact_summary(&max);
+    let answer = zoned.exact_summary(&max);
     assert_eq!(
         answer.as_ref().and_then(|s| s.as_primitive_opt()?.pvalue()),
         Some(PValue::I32(199))
@@ -1021,7 +1021,7 @@ fn scoped_elementary_zones_proof_cache_and_page_range_coalescing() -> VortexResu
         FieldId(0),
         Max.bind(NumericalAggregateOpts::default()),
     )?;
-    let metric_max = indexed.exact_summary(&metric);
+    let metric_max = zoned.exact_summary(&metric);
     assert_eq!(
         metric_max
             .as_ref()

@@ -430,7 +430,7 @@ impl ScandalTableConfig {
 }
 
 /// DataFusion 56 [`TableProvider`] backed by `scandal` over one table plan, usually a
-/// directory of files in any [`FileFormat`], each file in its own.
+/// directory of files in a supported [`FileFormat`](scandal::format::FileFormat).
 #[derive(Clone, Debug)]
 pub struct ScandalTableProvider {
     table: ScandalTable,
@@ -700,7 +700,7 @@ impl ScandalTableProvider {
         Self::try_from_object_store(format, store, entries, config).await
     }
 
-    /// Opens an Apache ORC table of single-stripe objects on `store`.
+    /// Opens private `SCORC001` fixtures on `store`. Apache ORC files are unsupported.
     #[cfg(feature = "orc")]
     pub async fn try_from_orc_object_store(
         store: Arc<dyn ObjectStore>,
@@ -750,8 +750,8 @@ impl ScandalTableProvider {
         .await
     }
 
-    /// Opens a table whose files on `store` each have their own format (Vortex, Parquet, ORC,
-    /// DuckDB, or a caller's), served through one [`ScandalExec`].
+    /// Opens a table whose files on `store` each have their own format (Vortex, Parquet,
+    /// DuckDB, the private `SCORC001` fixture, or a caller's), served through one [`ScandalExec`].
     pub async fn try_from_mixed(
         store: Arc<dyn ObjectStore>,
         partitions: impl IntoIterator<Item = ScandalPartition>,

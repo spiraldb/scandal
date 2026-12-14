@@ -71,29 +71,20 @@ WHERE quantity &gt; 10</code></pre>
 
   <section class="prose">
     <h2 id="falsify">Sources of evidence</h2>
-    <p><a href="interface.html#statistics"><code>Layout::Indexed</code></a> pairs a child with an <code>EvidenceSource</code>. Here the Parquet reader has read the footer, so the row group statistics are already in memory. The indexes and dictionary are still on disk.</p>
-    <pre><code>Indexed             row group statistics
-└─ Struct
-   ├─ Indexed       page index · 24 KiB
-   │  └─ Leaf       quantity
-   ├─ Indexed       Bloom filter · 64 KiB
-   │  └─ Leaf       customer ID
-   ├─ Dict          country
-   │  ├─ Leaf       codes
-   │  └─ Leaf       dictionary · 128 KiB
-   └─ Leaf          price</code></pre>
+    <p><a href="interface.html#statistics"><code>Plan::Zoned</code></a> pairs a child with a <code>ZoneSource</code>. Here the Parquet reader has read the footer, so the row group statistics are already in memory. The indexes and dictionary are still on disk.</p>
+    <pre><code>Indexed                customer ID Bloom filter · 64 KiB
+└─ Zoned               row group statistics
+   └─ Struct
+      ├─ Zoned         page index · 24 KiB
+      │  └─ Leaf       quantity
+      ├─ Leaf          customer ID
+      ├─ Dict          country
+      │  ├─ Leaf       codes
+      │  └─ Leaf       dictionary · 128 KiB
+      └─ Leaf          price</code></pre>
     <p>The page index for <code>quantity</code> occupies 24&nbsp;KiB. Its location and size are in the footer, so the reader can tell ScanDAL what it costs to fetch the index before issuing a read. If the row group statistics already rule out the group, we can skip that read entirely.</p>
-    <p>In this simplified interface, a request identifies a statistic, an index test or an aggregate state. An empty list leaves the planner to obtain the information from another source or evaluate the rows.</p>
-    <pre><code>trait EvidenceSource {
-    fn offers(&amp;self, region: RegionId, need: &amp;FactRequest)
-        -&gt; Vec&lt;Offer&gt;;
-}
-
-enum Offer {
-    Resident(Fact),
-    Discover { recipe: Recipe, estimate: Cost },
-}</code></pre>
-    <p>The maximum of <code>quantity</code> is already in memory. A membership test for customer 1234 instead returns a recipe for fetching and probing the Bloom filter. The planner can compare that operation with reading customer IDs directly. Only an admitted operation reaches the host, and two tests on different IDs can share the same 64 KiB transfer.</p>
+    <p>The Bloom filter uses a separate <code>Plan::Indexed</code> wrapper. A <code>SecondaryIndex</code> can offer a cost with <code>index_cost</code> and answer through <code>eval_index</code>. A provider that can reuse work across lookups may instead return a <code>PreparedIndex</code> from <code>prepare_index</code>. Neither interface requires a zone map.</p>
+    <p>The maximum of <code>quantity</code> is resident. A test for customer 1234 may require a 64 KiB read. The scheduler can compare that cost with reading customer IDs directly. Two tests on different IDs can share one physical transfer.</p>
 
     <h3 id="scope">The scope of a statistic</h3>
     <p>We identify a statistic by the expression it summarizes and the Vortex aggregate applied to that expression. This lets a format offer <code>Min(price * quantity)</code> without requiring ScanDAL to keep a list of all the statistics a format might conceivably store. The bound expression in this simplified sketch includes the types and arithmetic rules that give the product its meaning.</p>
@@ -113,6 +104,7 @@ struct StatColumn {
     precision: Precision,
 }</code></pre>
     <p>The domain identifies the coordinate system and snapshot. Within that domain, <a class="term" data-term="coverage" href="glossary.html#g-coverage">coverage</a> specifies which positions contributed after selections and deletes. Columns over the same rows share that description. Each statistic separately records whether its value is exact or a conservative bound.</p>
+    <p>In the Rust API <code>exact_summary</code> can answer a compatible aggregate. A <code>value_bound</code> can justify a safe exclusion. A <code>ranking_hint</code> can only influence which subtree gets attention first.</p>
     <p>B’s exact maximum price of 450 rules out <code>price &gt; 500</code>, answers <code>MAX(price)</code> and caps the price of a possible winner in <code>ORDER BY price DESC</code>.</p>
     <div class="tbl-scroll">
       <table class="tbl stack">
@@ -186,6 +178,7 @@ min &gt; 10 &amp;&amp; nulls = 0  0   1   0   0</code></pre>
     <p>With <a class="term" data-term="aggregate-pushdown" href="glossary.html#g-aggregate-pushdown">aggregate pushdown</a>, the planner can combine stored states with states computed from selected rows. The coverage of those states must partition the input to the aggregate.</p>
     <p>For <code>SUM(price) WHERE quantity &gt; 10</code> the required positions are {2, 3, 5, 6}. B’s partial covers {2, 3}. C and D contribute {5} and {6} from data. Their union covers the request exactly once. A second partial over {3, 5} counts row 3 twice. That overlap invalidates the combination even though both rows pass. A loose upper bound is useful for pruning, but only an <a class="term" data-term="exact-statistic" href="glossary.html#g-exact-statistic">exact statistic</a> can answer a maximum.</p>
     <p>A missing partial leaves a gap in coverage. A <a href="aggregation.html#empty">valid empty state</a> certifies that the region contributes no values. If the metadata covers the entire input, the result is a <a class="term" data-term="zero-io-aggregate" href="glossary.html#g-zero-io-aggregate">zero-I/O aggregate</a> once that metadata is resident.</p>
+    <p>The worker counts zones rejected by evidence in <code>aggregate_zones_pruned</code>. It tracks whole lazy nodes in <code>nodes_answered_from_metadata</code> and fully answered live zones in <code>zones_answered_from_metadata</code>. A node may cover many zones. Measure physical reads separately.</p>
     <p>A request for both <code>SUM(price)</code> and <code>MAX(price)</code> needs separate coverage for each. If B has a sum but no maximum, we still need B’s prices. The planner can compute both aggregates in that pass. If it keeps the sum partial, it excludes B from the rows accumulated for SUM even as those rows feed MAX.</p>
     <p>Clustering the filter key increases the chance that a zone qualifies in full. In Figure 6.3, each fully qualifying zone contributes its stored row count to <code>COUNT(*)</code>. Only zones that straddle the cutoff require a selection.</p>
   </section>

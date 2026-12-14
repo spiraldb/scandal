@@ -267,7 +267,7 @@ fn skewed_masks_and_resident_proofs_have_witnesses() {
         c.layout.evidence = false;
         let plain = checked(&c);
         c.layout.evidence = true;
-        let indexed = checked(&c);
+        let zoned = checked(&c);
         if n == 0 {
             let reads = |r: &Record| {
                 r.events
@@ -276,7 +276,7 @@ fn skewed_masks_and_resident_proofs_have_witnesses() {
                     .count()
             };
             assert!(reads(&plain) > 0);
-            assert_eq!(reads(&indexed), 0);
+            assert_eq!(reads(&zoned), 0);
         }
     }
 }

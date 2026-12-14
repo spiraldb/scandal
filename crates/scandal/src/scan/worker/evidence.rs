@@ -80,7 +80,7 @@ impl ScanWorker {
             conjunct,
             generation,
             field_path,
-            policy: self.evidence_policy,
+            policy: self.registration.options.evidence_policy,
         })
     }
 

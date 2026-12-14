@@ -236,11 +236,11 @@ fn ancestor_seam_survives_wrapped_estimated_zero_until_file_open() -> VortexResu
             decision: PruneDecision::MayMatch,
             exact: false,
         })));
-        let indexed = Arc::new(Plan::Zoned {
+        let zoned = Arc::new(Plan::Zoned {
             data: file.clone(),
             zones: Arc::new(FixedI64ZoneSource { zones: Vec::new() }),
         });
-        for child in [file, indexed] {
+        for child in [file, zoned] {
             let input = Arc::new(Plan::Deleted {
                 data: Plan::from_partition_source(Arc::new(OneChild(child, 4))),
                 deletes: Arc::new(StaticDeleteSource(RowSet::from_range(1..3))),

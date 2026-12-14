@@ -90,18 +90,20 @@ type BenchResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 /// Opens the registered object `obj_id` through `format`, planning `cols` of every row with
 /// `needs` and `tuning`.
 async fn open_projected(
+    session: &VortexSession,
     format: &dyn FileFormat,
     obj_id: ObjectId,
     cols: &ColMask,
     requirements: LayoutRequirements,
     hints: LayoutHints,
     io: &mut NodeIo<'_>,
-) -> vortex::error::VortexResult<Arc<Plan>> {
+) -> vortex::error::VortexResult<(Arc<Plan>, ScanRequest)> {
     let spec = io
         .scheduler()
         .object_spec(obj_id)
         .ok_or_else(|| vortex::error::vortex_err!("object {obj_id:?} is not registered"))?;
-    let (_, plan) = open_planned(
+    let (_, plan, request) = open_planned(
+        session,
         format,
         &spec,
         |dtype| {
@@ -112,7 +114,7 @@ async fn open_projected(
         io,
     )
     .await?;
-    Ok(plan)
+    Ok((plan, request))
 }
 
 /// [`LayoutHints`] asking for `rows`-row morsels.
@@ -449,13 +451,14 @@ async fn bench_host_shape_nvme(
         let driver = Arc::new(NvmePreadDriver::new());
         driver.register_file(obj_id, file, file_len);
 
-        let plan = if is_vortex {
+        let (plan, request) = if is_vortex {
             let scope = scheduler.scope();
             let mut sess = scope.session();
             let format = VortexFormat::new(session.clone());
             let mut fut = Box::pin(async {
                 let mut node_io = NodeIo::new(&scope, &mut sess);
                 open_projected(
+                    session,
                     &format,
                     obj_id,
                     &proj_mask,
@@ -473,6 +476,7 @@ async fn bench_host_shape_nvme(
             let mut fut = Box::pin(async {
                 let mut node_io = NodeIo::new(&scope, &mut sess);
                 open_projected(
+                    session,
                     &format,
                     obj_id,
                     &proj_mask,
@@ -514,13 +518,16 @@ async fn bench_host_shape_nvme(
             }));
         }
 
-        let request = ScanRequest::project_columns(plan.dtype(), None, proj_mask.clone())?;
-        let scan = Arc::new(Scan::open_with_scheduler(
-            plan,
-            request,
-            Arc::clone(&scheduler),
-            ScanOrder::Unordered,
-        )?);
+        let scan = Arc::new(
+            Scan::builder_with_scheduler(
+                plan,
+                request,
+                Arc::clone(&scheduler),
+                ScanOrder::Unordered,
+            )?
+            .with_session(session.clone())
+            .start(),
+        );
 
         let rows = match shape {
             HostShape::RawScan => {
@@ -1036,6 +1043,7 @@ async fn bench_dynamic_filter_case(
             let mut fut = Box::pin(async {
                 let mut node_io = NodeIo::new(&scope, &mut sess);
                 open_projected(
+                    session,
                     &format,
                     obj_id,
                     &proj_mask,
@@ -1045,7 +1053,9 @@ async fn bench_dynamic_filter_case(
                 )
                 .await
             });
-            drive_host_driver_future(fut.as_mut(), &scheduler, host_drv.as_ref()).await?
+            drive_host_driver_future(fut.as_mut(), &scheduler, host_drv.as_ref())
+                .await?
+                .0
         };
 
         // On unpruned S3 baseline, announce full plan reads so unpruned full scan gets optimal 1-wave S3 coalescing!
@@ -1106,12 +1116,16 @@ async fn bench_dynamic_filter_case(
             None
         };
         let request = ScanRequest::project_columns(plan.dtype(), dyn_filter, proj_mask.clone())?;
-        let scan = Arc::new(Scan::open_with_scheduler(
-            plan,
-            request,
-            Arc::clone(&scheduler),
-            ScanOrder::Unordered,
-        )?);
+        let scan = Arc::new(
+            Scan::builder_with_scheduler(
+                plan,
+                request,
+                Arc::clone(&scheduler),
+                ScanOrder::Unordered,
+            )?
+            .with_session(session.clone())
+            .start(),
+        );
         let published = Arc::new(AtomicBool::new(false));
         let min_k = spec.min_key;
         let max_k = spec.max_key;
@@ -1217,7 +1231,7 @@ async fn open_vortex_zoned_plan_sans_io(
         let node = VortexFileNode::open(&spec, session.clone(), &mut node_io).await?;
         let request = ScanRequest::project_columns(node.dtype(), None, ColMask::all())?
             .with_hints(morsels_of(if is_cloud { 65_536 } else { 8_192 }))
-            .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
+            .for_expansion(session);
         let plan = node.expand(&request, &mut node_io).await?;
         Ok::<_, vortex::error::VortexError>((node.footer().clone(), plan))
     });
@@ -1437,13 +1451,14 @@ async fn bench_row_limit_case(
             None => Arc::clone(&nvme_drv) as _,
         };
 
-        let plan = if is_vortex {
+        let (plan, request) = if is_vortex {
             let scope = scheduler.scope();
             let mut sess = scope.session();
             let format = VortexFormat::new(session.clone());
             let mut fut = Box::pin(async {
                 let mut node_io = NodeIo::new(&scope, &mut sess);
                 open_projected(
+                    session,
                     &format,
                     obj_id,
                     &proj_mask,
@@ -1461,6 +1476,7 @@ async fn bench_row_limit_case(
             let mut fut = Box::pin(async {
                 let mut node_io = NodeIo::new(&scope, &mut sess);
                 open_projected(
+                    session,
                     &format,
                     obj_id,
                     &proj_mask,
@@ -1489,9 +1505,9 @@ async fn bench_row_limit_case(
         } else {
             ScanOrder::Unordered
         };
-        let request = ScanRequest::project_columns(plan.dtype(), None, proj_mask.clone())?;
         let mut builder =
-            Scan::builder_with_scheduler(plan, request, Arc::clone(&scheduler), order_mode)?;
+            Scan::builder_with_scheduler(plan, request, Arc::clone(&scheduler), order_mode)?
+                .with_session(session.clone());
         if let Some(lim) = row_limit {
             builder = builder.with_row_limit(lim);
         }
@@ -2226,6 +2242,7 @@ async fn bench_four_format_unified_stream(
             let mut f_vx = Box::pin(async {
                 let mut cx = NodeIo::new(&scope, &mut s1);
                 open_projected(
+                    vx_session,
                     &vx_format,
                     vx_id,
                     &all_cols,
@@ -2238,6 +2255,7 @@ async fn bench_four_format_unified_stream(
             let mut f_pq = Box::pin(async {
                 let mut cx = NodeIo::new(&scope, &mut s2);
                 open_projected(
+                    pq_session,
                     &pq_format,
                     pq_id,
                     &all_cols,
@@ -2250,6 +2268,7 @@ async fn bench_four_format_unified_stream(
             let mut f_ice = Box::pin(async {
                 let mut cx = NodeIo::new(&scope, &mut s3);
                 open_projected(
+                    vx_session,
                     &vx_format,
                     ice_id,
                     &all_cols,
@@ -2268,17 +2287,17 @@ async fn bench_four_format_unified_stream(
                 if r_vx.is_none()
                     && let Some(res) = poll_once(f_vx.as_mut()).await
                 {
-                    r_vx = Some(res?);
+                    r_vx = Some(res?.0);
                 }
                 if r_pq.is_none()
                     && let Some(res) = poll_once(f_pq.as_mut()).await
                 {
-                    r_pq = Some(res?);
+                    r_pq = Some(res?.0);
                 }
                 if r_ice.is_none()
                     && let Some(res) = poll_once(f_ice.as_mut()).await
                 {
-                    r_ice = Some(res?);
+                    r_ice = Some(res?.0);
                 }
                 if r_dv.is_none()
                     && let ReadBatchStep::Ready(res) = dv_batch.poll()

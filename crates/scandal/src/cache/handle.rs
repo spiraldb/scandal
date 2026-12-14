@@ -272,7 +272,7 @@ impl ScanKvCache {
 
     /// Host runtime helper: spawns a scoped background [`CacheWriteDriver`] returning an RAII
     /// [`CacheWriterGuard`] that stops this writer task on drop without closing [`CacheWriteSink`]
-    /// (safe when multiple [`crate::runtime::ScanRuntime`] instances share one `Arc<ScanKvCache>`).
+    /// (safe when multiple `scandal_tokio::ScanRuntime` instances share one `Arc<ScanKvCache>`).
     #[cfg(feature = "tokio")]
     pub fn spawn_scoped_background_writer(
         &self,

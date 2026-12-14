@@ -118,7 +118,7 @@ pub fn window_selection(selection: &Selection, active_range: &Range<u64>) -> Win
 }
 
 impl VortexLowerCx {
-    /// Lower a physical window in the region supplied by the scan. Split
+    /// Lower a physical window using the scan’s local demand. Split
     /// columns and nested evidence follow that same view, even after schema
     /// adaptation or discharge of an ancestor predicate.
     pub(crate) fn lower_selected(

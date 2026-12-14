@@ -414,7 +414,7 @@ impl IoScheduler {
     }
 
     /// Recommends an initial footer / tail prefetch size in bytes for `object_id`, derived from
-    /// its live [`ObjectLatencyProfile`] (`rtt_ns`, `bandwidth_bytes_per_sec`) and [`CoalesceConfig`],
+    /// its live [`ObjectLatencyProfile`] (`rtt_ns`, `bandwidth_bytes_per_sec`) and [`crate::io::CoalesceConfig`],
     /// clamped to `file_len` (or the object's known length) when available.
     #[must_use]
     pub fn recommended_footer_tail_bytes(&self, object_id: ObjectId, file_len: Option<u64>) -> u32 {

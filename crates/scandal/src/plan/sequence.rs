@@ -1,5 +1,5 @@
 //! A horizontal layout has one physical coordinate system. Storage of
-//! descriptors, resolution of file metadata and visit order are independent.
+//! descriptors, resolution of file metadata and traversal order are independent.
 
 use std::ops::Range;
 use std::sync::Arc;

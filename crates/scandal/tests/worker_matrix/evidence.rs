@@ -241,14 +241,14 @@ fn with_fallback(first: Arc<Plan>, manifest: bool) -> Arc<Plan> {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum Region {
-    Subtree,
+enum EvidenceTarget {
+    PendingSubtree,
     SelectedMorsel,
 }
 
 fn trial(
     host: Host,
-    region: Region,
+    target: EvidenceTarget,
     manifest: bool,
     policy: EvidencePolicy,
     value: u8,
@@ -256,12 +256,12 @@ fn trial(
     repoll_first: bool,
 ) -> VortexResult<()> {
     let io = Arc::new(IoScheduler::new(IoLimits::default(), None));
-    let target = |path, len| {
+    let read_target = |path, len| {
         let object = io.register(ObjectSpec::object_storage(path, Some(u64::from(len))));
         ReadTarget::new(object, ByteRead::range(0, len))
     };
-    let index = target("s3://fixture/index", 1);
-    let page = target("s3://fixture/page", PAGE_BYTES);
+    let index = read_target("s3://fixture/index", 1);
+    let page = read_target("s3://fixture/page", PAGE_BYTES);
     let decodes = Arc::new(AtomicUsize::new(0));
     let first = Arc::new(Plan::Indexed {
         index: Arc::new(PositiveIndex(index)),
@@ -271,9 +271,9 @@ fn trial(
             decodes: Arc::clone(&decodes),
         }))),
     });
-    let first = match region {
-        Region::Subtree => first,
-        Region::SelectedMorsel => Arc::new(Plan::Deleted {
+    let first = match target {
+        EvidenceTarget::PendingSubtree => first,
+        EvidenceTarget::SelectedMorsel => Arc::new(Plan::Deleted {
             data: first,
             deletes: Arc::new(ResolvedDeleteSource::new(RowSet::empty())),
         }),
@@ -303,7 +303,7 @@ fn trial(
         Host::Tokio => "tokio",
     };
     eprintln!(
-        "{name} {region:?} manifest={manifest} {policy:?} value={value} late={late} probes={} skipped={} wasted_bytes={} decodes={calls} stalls={}",
+        "{name} {target:?} manifest={manifest} {policy:?} value={value} late={late} probes={} skipped={} wasted_bytes={} decodes={calls} stalls={}",
         trace.probes,
         usize::from(trace.pages == 0),
         trace.wasted_bytes,
@@ -327,7 +327,7 @@ fn trial(
     let io = scan.resource_snapshot().scheduler;
     assert_eq!(
         io.reclaimable_host_bytes, 0,
-        "no page retained beyond its region"
+        "no page retained beyond its subtree"
     );
     assert_eq!(
         (
@@ -351,10 +351,13 @@ fn optional_evidence_at_the_payload_dispatch_boundary() -> VortexResult<()> {
             ] {
                 for value in [0, 2] {
                     for late in [false, true] {
-                        for region in [Region::Subtree, Region::SelectedMorsel] {
-                            trial(host, region, manifest, policy, value, late, false)?;
+                        for target in [
+                            EvidenceTarget::PendingSubtree,
+                            EvidenceTarget::SelectedMorsel,
+                        ] {
+                            trial(host, target, manifest, policy, value, late, false)?;
                             if late && policy == EvidencePolicy::Adaptive {
-                                trial(host, region, manifest, policy, value, late, true)?;
+                                trial(host, target, manifest, policy, value, late, true)?;
                             }
                         }
                     }
@@ -392,14 +395,14 @@ fn negative_probe_races_only_one_resident_filter_read() -> VortexResult<()> {
         for structured in [false, true] {
             for late in [false, true] {
                 let io = Arc::new(IoScheduler::new(IoLimits::default(), None));
-                let target = |path, len| {
+                let read_target = |path, len| {
                     let object =
                         io.register(ObjectSpec::object_storage(path, Some(u64::from(len))));
                     ReadTarget::new(object, ByteRead::range(0, len))
                 };
-                let index = target("s3://fixture/index", 1);
-                let page = target("s3://fixture/key", PAGE_BYTES);
-                let extra = target("s3://fixture/extra", PAGE_BYTES);
+                let index = read_target("s3://fixture/index", 1);
+                let page = read_target("s3://fixture/key", PAGE_BYTES);
+                let extra = read_target("s3://fixture/extra", PAGE_BYTES);
                 let decodes = Arc::new(AtomicUsize::new(0));
                 let key = Arc::new(Plan::Leaf(Arc::new(Page {
                     data: DataPage(page),
