@@ -78,7 +78,7 @@ pub enum MergeProgress {
     },
     /// Materialized merged `ArrayRef` batch from an overlapping key window.
     Batch(ArrayRef),
-    /// Cooperative yield between state transitions.
+    /// Service queued I/O and resume on another turn. No external wake is promised.
     Yield,
     /// Blocked on `IoScheduler` completions (`Waiter`).
     Blocked(Waiter),

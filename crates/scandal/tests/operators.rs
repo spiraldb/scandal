@@ -78,6 +78,7 @@ fn scan_preserves_physical_order_across_partitions() -> VortexResult<()> {
             WorkerProgress::Done => break,
         }
     }
+    assert_eq!(worker.stats().rows_emitted, sink.keys.len() as u64);
     assert_eq!(sink.keys, [8, 2, 8, 1]);
     Ok(())
 }
@@ -110,6 +111,10 @@ fn random_probe_maps_hits_back_to_each_input_wave() -> VortexResult<()> {
         }
     }
     assert_eq!(mappings, [(3, vec![0, 2]), (1, vec![0])]);
+    let stats = probe.stats();
+    assert_eq!(stats.waves_completed, mappings.len() as u64);
+    assert_eq!(stats.requests_missing, 1);
+    assert_eq!(stats.rows_emitted, sink.keys.len() as u64);
     assert_eq!(sink.keys, [1, 1, 8]);
     Ok(())
 }
@@ -147,6 +152,9 @@ fn sorted_probe_drains_the_anti_join_tail() -> VortexResult<()> {
     }
     assert_eq!(hints.len(), 3);
     assert!(hints.is_sorted());
+    let stats = probe.stats();
+    assert_eq!(stats.duplicate_keys_collapsed, 1);
+    assert_eq!(stats.rows_matched, sink.keys.len() as u64);
     assert_eq!(sink.keys, [1, 5]);
     Ok(())
 }
@@ -198,6 +206,12 @@ fn merge_interleaves_copied_prefixes_and_decoded_rows() -> VortexResult<()> {
             MergeProgress::Done => break,
         }
     }
+    let stats = merge.stats();
+    assert_eq!(stats.passthrough_rows, copied as u64);
+    assert_eq!(
+        stats.rows_emitted + stats.passthrough_rows,
+        sink.keys.len() as u64
+    );
     assert_eq!(copied, 2);
     assert_eq!(sink.keys, [-1, 0, 1, 2, 3, 3, 4, 5]);
     Ok(())

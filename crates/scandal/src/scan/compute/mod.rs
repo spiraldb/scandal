@@ -85,7 +85,7 @@ pub enum WorkerStep {
     Compute(IssuedCompute),
     /// All active pipelines are waiting on I/O, `SegmentBudget`, `OrderBuffer`, or `Frontier`.
     Blocked(Waiter),
-    /// Scan is exhausted or cancelled.
+    /// This worker has finished. Other workers may still have output.
     Done,
 }
 
@@ -101,7 +101,7 @@ pub enum WorkerProgress {
     Yield,
     /// All active pipelines are waiting on I/O, `SegmentBudget`, `OrderBuffer`, or `Frontier`.
     Blocked(Waiter),
-    /// Scan is exhausted or cancelled.
+    /// This worker has finished. Other workers may still have output.
     Done,
 }
 

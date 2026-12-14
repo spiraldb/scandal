@@ -49,18 +49,22 @@ pub enum SortedProbeState {
     NeedInput,
     /// Actively probing zones/leaves, awaiting `IoScheduler` reads, or draining emitted batches.
     Probing,
-    /// Key stream is exhausted and all output batches have been emitted.
+    /// No further output is possible after exhaustion or a reported error.
     Done,
 }
 
 /// 5-arm progress result from [`super::SortedProbe::step`].
 #[derive(Debug)]
 pub enum SortedProbeProgress {
+    /// A ready output batch.
     Batch(ArrayRef),
+    /// Service queued I/O and resume on another turn. No external wake is promised.
     Yield,
     /// Read `probe.cursor().seek_row_hint` before supplying more keys or finishing input.
     NeedInput,
+    /// Service I/O and wake on progress. Retry if the waiter already advanced.
     Blocked(Waiter),
+    /// This probe has finished.
     Done,
 }
 
