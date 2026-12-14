@@ -179,15 +179,16 @@ impl ParquetBloomStore {
         })
     }
 
-    /// A negative probe covers every window of this physical row group. A positive
-    /// probe cannot discharge the predicate, even when the window has only one row.
-    pub(crate) async fn falsifies_row_group(
+    /// A negative probe covers every window of this physical row group.
+    /// Return the refuting physical leaf so its own partition gets credit.
+    /// A positive probe cannot discharge the predicate.
+    pub(crate) async fn refuting_leaf(
         &self,
         group: usize,
         schema: &ParquetSchemaMap,
         predicate: &BoundExpression,
         io: &mut IoCx<'_>,
-    ) -> VortexResult<bool> {
+    ) -> VortexResult<Option<usize>> {
         for probe in self.probes(group, schema, predicate) {
             let Some(sbbf) = self.get_or_load(group, probe.leaf, io).await? else {
                 continue;
@@ -201,15 +202,15 @@ impl ParquetBloomStore {
                 &probe.clause.literals,
                 probe.clause.float_order,
             ) {
-                return Ok(true);
+                return Ok(Some(probe.leaf));
             }
         }
-        Ok(false)
+        Ok(None)
     }
 
-    pub(crate) fn record_pruned(&self, zones: usize) {
+    pub(crate) fn record_pruned(&self, zones: impl FnOnce() -> usize) {
         if let Some(counters) = &self.counters {
-            counters.record_pruned(u64::try_from(zones).unwrap_or(u64::MAX));
+            counters.record_pruned(u64::try_from(zones()).unwrap_or(u64::MAX));
         }
     }
 

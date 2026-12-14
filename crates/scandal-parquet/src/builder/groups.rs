@@ -36,7 +36,6 @@ pub(super) struct RowGroups {
     pub(super) positions: Vec<(usize, u64)>,
     pub(super) file_row_offsets: Option<Vec<u64>>,
     pub(super) total_rows: u64,
-    pub(super) relevant_leaves: Option<Arc<[usize]>>,
     pub(super) projected_leaves: Option<Arc<[usize]>>,
     pub(super) next_share_id: Arc<AtomicU64>,
 }
@@ -175,7 +174,6 @@ impl RowGroups {
             self.builder.session.clone(),
             Arc::clone(&self.bloom_store),
         )
-        .with_relevant_leaves(self.relevant_leaves.clone())
     }
 
     fn windows(
@@ -240,8 +238,8 @@ impl RowGroups {
 
         let membership = self.builder.has_membership(metadata, rg_idx);
         let runtime_stats = !self.builder.skip_runtime_zone_index || refined;
-        let need_evidence =
-            runtime_stats || membership || !self.builder.dynamic_zone_cols.is_empty();
+        let field_pages = metadata.page_index().is_some();
+        let need_evidence = runtime_stats || membership || field_pages;
         let mut win_plans = Vec::with_capacity(windows.len());
 
         for win in windows {
@@ -263,8 +261,7 @@ impl RowGroups {
                     self.builder.session.clone(),
                     Arc::clone(&self.bloom_store),
                     rg_zone_cache.clone(),
-                )
-                .with_relevant_leaves(self.relevant_leaves.clone());
+                );
                 Arc::new(if refined && let Some(pages) = &self.builder.pages {
                     zones.after_group(Arc::clone(&pages.offered))
                 } else {
@@ -275,13 +272,7 @@ impl RowGroups {
             let table = ParquetRowGroupFieldSource::from_shared(Arc::clone(&shared_rg), win)
                 .with_sorted_key_col(self.builder.sorted_key_col)
                 .with_dict_pushdown_cols(self.builder.dict_pushdown_cols.clone())
-                .with_dynamic_zone_source(
-                    zones
-                        .as_ref()
-                        .filter(|_| !self.builder.dynamic_zone_cols.is_empty())
-                        .map(Arc::clone),
-                    self.builder.dynamic_zone_cols.clone(),
-                );
+                .with_zone_source(zones.as_ref().filter(|_| field_pages).cloned());
 
             let data_plan = Arc::new(Plan::Struct {
                 row_count: win_len,

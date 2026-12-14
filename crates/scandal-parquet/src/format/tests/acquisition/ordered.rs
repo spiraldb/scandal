@@ -12,7 +12,7 @@ use scandal::format::{OrderedScanRequirement, ScanRequirements};
 use scandal::kernel::ObjectLatencyProfile;
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder};
-use scandal::plan::{ColMask, FieldId, IoCx, LazyNode, Plan, bound};
+use scandal::plan::{ColMask, FieldId, FieldMaskOps, IoCx, LazyNode, Plan, bound};
 use vortex_error::{VortexResult, vortex_err};
 
 use super::{Trace, cold_file};
@@ -90,7 +90,22 @@ fn ordered_verification_keeps_filter_page_evidence() -> VortexResult<()> {
         assert_eq!(
             evidence
                 .partition(data)
-                .ok_or_else(|| vortex_err!("missing executable partition"))?
+                .ok_or_else(|| vortex_err!("detached statistics"))?
+                .zone_bounds()
+                .len(),
+            1
+        );
+        let Plan::Struct { fields, .. } = data.as_ref() else {
+            return Err(vortex_err!("missing group fields"));
+        };
+        let filter = fields.field_plans(&FieldMaskOps::from_field_indices(fields.dtype(), &[1]))?;
+        let Plan::Zoned { data, zones } = filter[0].1.as_ref() else {
+            return Err(vortex_err!("missing native filter pages"));
+        };
+        assert_eq!(
+            zones
+                .partition(data)
+                .ok_or_else(|| vortex_err!("detached statistics"))?
                 .zone_bounds()
                 .len(),
             3

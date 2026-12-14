@@ -719,7 +719,7 @@ fn eager_int96_timestamp_decode() -> VortexResult<()> {
 }
 
 #[test]
-fn scoped_elementary_zones_proof_cache_and_page_range_coalescing() -> VortexResult<()> {
+fn native_column_zones_footer_and_page_range_coalescing() -> VortexResult<()> {
     let arrow_schema = Arc::new(Schema::new(vec![
         Field::new("key", DataType::Int32, false),
         Field::new("metric", DataType::Int32, false),
@@ -775,7 +775,7 @@ fn scoped_elementary_zones_proof_cache_and_page_range_coalescing() -> VortexResu
     ));
     let bloom_store = Arc::new(ParquetBloomStore::new(reg_id, Arc::clone(&meta)));
 
-    // 1. Unscoped zone source unions `comment`'s many pages; scoped to `key` keeps only `key`'s pages!
+    // The row group remains intact even when the comment has many pages.
     let unscoped = ParquetZoneSource::new(
         0,
         Arc::clone(&meta),
@@ -783,14 +783,7 @@ fn scoped_elementary_zones_proof_cache_and_page_range_coalescing() -> VortexResu
         session.clone(),
         Arc::clone(&bloom_store),
     );
-    let unscoped_zones = unscoped.zone_bounds().len();
-    assert!(
-        unscoped_zones >= 6,
-        "Expected comment pages to fragment unscoped bounds, got {unscoped_zones}"
-    );
-
-    // A shared proof may split a key page along comment boundaries.
-    // Resident values and aggregate states must use only key's two pages.
+    assert_eq!(unscoped.zone_bounds().len(), 1);
     let key_pages = ParquetColumnZoneSource::new(Arc::new(unscoped), FieldId(0));
     let dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
     let key_max = AggRequest::root(dtype.clone(), Max.bind(NumericalAggregateOpts::default()));
@@ -837,10 +830,9 @@ fn scoped_elementary_zones_proof_cache_and_page_range_coalescing() -> VortexResu
         schema_map.clone(),
         session.clone(),
         Arc::clone(&bloom_store),
-    )
-    .with_relevant_leaves(Some(Arc::clone(&relevant)));
+    );
     let scoped_bounds = scoped.zone_bounds();
-    assert_eq!(scoped_bounds.len(), 2);
+    assert_eq!(scoped_bounds.len(), 1);
 
     let upper = MetadataRequest::Bound(ValueBound::top_field(
         schema_map.vortex_dtype(),
@@ -850,16 +842,8 @@ fn scoped_elementary_zones_proof_cache_and_page_range_coalescing() -> VortexResu
     // Ranking alone must not trigger a full page-column conversion.
     assert!(scoped.zone_ranking_hints(&upper, &[1]).is_none());
 
-    // Multi-page `stats_for_subrange` merge: even if `relevant_leaves` is empty (`1` whole-RG zone),
-    // `zone_stats` on 2-page `metric` merges min (`1000`) and max (`1000 + 199*3 = 1597`) across pages!
-    let single_zone = ParquetZoneSource::new(
-        0,
-        Arc::clone(&meta),
-        schema_map.clone(),
-        session.clone(),
-        Arc::clone(&bloom_store),
-    )
-    .with_relevant_leaves(Some(Arc::from([] as [usize; 0])));
+    // Footer facts retain whole-group precision independently of the page cache.
+    let single_zone = &scoped;
     assert_eq!(single_zone.zone_bounds().len(), 1);
     let merged_metric = single_zone
         .zone_stats(0, FieldId(1))
@@ -883,19 +867,9 @@ fn scoped_elementary_zones_proof_cache_and_page_range_coalescing() -> VortexResu
     assert_eq!(merged_metric.null_count, Some(0));
     assert!(merged_metric.is_exact);
 
-    // 2. `prune_pages_sync` populates static proof cache and windowed morsel hits `try_cached_proof` in O(1)!
+    // Independent queries reuse physical facts, never predicate masks.
     let live = scoped.prune_pages_sync(program.conjuncts())?;
     assert_eq!(live, RowSet::from_range(100..200));
-    let falsify_proof = program.conjuncts()[0]
-        .falsify_proof
-        .as_ref()
-        .ok_or_else(|| vortex_err!("Expected falsify_proof"))?;
-    assert!(
-        scoped
-            .try_cached_proof(&falsify_proof.raw_proof, &scoped_bounds)
-            .is_some()
-    );
-
     let surv_win = 100..200;
     let windowed = ParquetZoneSource::new_for_windows_with_cache(
         0,
@@ -905,17 +879,16 @@ fn scoped_elementary_zones_proof_cache_and_page_range_coalescing() -> VortexResu
         session.clone(),
         Arc::clone(&bloom_store),
         scoped.shared_cache(),
-    )
-    .with_relevant_leaves(Some(Arc::clone(&relevant)));
+    );
     let win_bounds = windowed.zone_bounds();
     assert_eq!(win_bounds.len(), 1);
-    let win_cached = windowed
-        .try_cached_proof(&falsify_proof.raw_proof, &win_bounds)
-        .ok_or_else(|| vortex_err!("Expected windowed try_cached_proof hit"))?;
-    assert!(!win_cached.value(0));
+    assert_eq!(
+        windowed.prune_pages_sync(program.conjuncts())?,
+        RowSet::from_range(0..100)
+    );
 
-    // Independently compiled MAX(key) must share the proof input's projected
-    // facts. A window with the same zone count cannot borrow its exact maximum.
+    // Independent requests share physical statistics. A window with the
+    // same zone count cannot borrow the parent's exact maximum.
     let key = bound::get_item("key", bound::root(schema_map.vortex_dtype().clone()));
     let max = AggRequest::top_field(
         schema_map.vortex_dtype(),
@@ -933,30 +906,14 @@ fn scoped_elementary_zones_proof_cache_and_page_range_coalescing() -> VortexResu
         session.clone(),
         Arc::clone(&bloom_store),
         scoped.shared_cache(),
-    )
-    .with_relevant_leaves(Some(Arc::clone(&relevant)));
+    );
     let clipped = Arc::new(clipped);
     let clipped_pages = ParquetColumnZoneSource::new(Arc::clone(&clipped), FieldId(0));
-    let clipped_facts = clipped_pages
-        .resident_zone_facts(key_max.input.as_ref())?
-        .ok_or_else(|| vortex_err!("missing clipped facts"))?;
-    assert_eq!(
-        clipped_facts.partials(&key_max, &ZoneSelection::all(1)),
-        [None]
-    );
-    assert_eq!(
-        clipped_pages
-            .zone_aggregates(&questions, ZoneGrain::Finest)
-            .ok_or_else(|| vortex_err!("missing clipped answers"))?
-            .zone_row_counts
-            .as_slice(),
-        &[50]
-    );
     // The shared cache has decoded both pages. A clipped window still
     // inherits the second page's upper bound, but not its exact maximum.
     assert_eq!(clipped.zone_bounds().len(), 1);
-    let hints = clipped
-        .zone_ranking_hints(&upper, &[0, 1])
+    let hints = clipped_pages
+        .zone_ranking_hints(&rank, &[0, 1])
         .ok_or_else(|| vortex_err!("missing cached window hints"))?;
     assert_eq!(
         hints[0]
@@ -970,14 +927,30 @@ fn scoped_elementary_zones_proof_cache_and_page_range_coalescing() -> VortexResu
             .zone_ranking_hints(&MetadataRequest::Exact(max.clone()), &[0])
             .is_none()
     );
+    let clipped_facts = clipped_pages
+        .resident_zone_facts(key_max.input.as_ref())?
+        .ok_or_else(|| vortex_err!("missing window facts"))?;
+    assert_eq!(
+        clipped_facts.partials(&key_max, &ZoneSelection::all(1)),
+        [None]
+    );
+    assert_eq!(
+        clipped_pages
+            .zone_aggregates(&questions, ZoneGrain::Finest)
+            .ok_or_else(|| vortex_err!("missing window answers"))?
+            .zone_row_counts
+            .as_slice(),
+        &[50]
+    );
     let scope = scheduler.scope();
     let mut session_io = scope.session();
     let mut io = IoCx::new(&scope, &mut session_io);
     let one = ZoneSelection::all(1);
+    let windowed = ParquetColumnZoneSource::new(Arc::new(windowed), FieldId(0));
     let (full, _, _) = run_sans_io(
         &scheduler,
         &file_bytes,
-        windowed.eval_aggregate(&max, &one, &mut io),
+        windowed.eval_aggregate(&key_max, &one, &mut io),
     )?;
     assert_eq!(
         full[0]
@@ -1044,7 +1017,18 @@ fn scoped_elementary_zones_proof_cache_and_page_range_coalescing() -> VortexResu
     assert!(fields.resident_field_plan(FieldId(0)).is_none());
     let masks = FieldMaskOps::from_field_indices(fields.dtype(), &[0]);
     let selected = fields.field_plans(&masks)?;
-    let Plan::Leaf(leaf) = selected[0].1.as_ref() else {
+    let Plan::Zoned { data, zones } = selected[0].1.as_ref() else {
+        vortex_bail!("Expected key pages even without a footer wrapper");
+    };
+    assert_eq!(
+        zones
+            .partition(data)
+            .ok_or_else(|| vortex_err!("detached statistics"))?
+            .zone_bounds()
+            .len(),
+        2
+    );
+    let Plan::Leaf(leaf) = data.as_ref() else {
         vortex_bail!("Expected flat key leaf");
     };
     let mut demand = Vec::new();
@@ -1095,7 +1079,8 @@ fn scoped_elementary_zones_proof_cache_and_page_range_coalescing() -> VortexResu
     let reused = scoped
         .resident_zone_facts(max.input.as_ref())?
         .ok_or_else(|| vortex_err!("lost key facts"))?;
-    assert!(Arc::ptr_eq(&facts, &reused));
+    assert_eq!(facts.partials(&max, &one), [answer]);
+    assert_eq!(reused.partials(&max, &one), facts.partials(&max, &one));
 
     // 4. `PageRangePlanner::plan_ranges` coalesces all contiguous `comment` pages into 1 byte range!
     let pi = meta

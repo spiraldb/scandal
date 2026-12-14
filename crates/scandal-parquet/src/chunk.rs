@@ -1028,7 +1028,6 @@ pub struct ParquetRowGroupFieldSource {
     window_range: Range<u64>,
     sorted_key_col: Option<FieldId>,
     dict_pushdown_cols: Option<ColMask>,
-    dynamic_zone_cols: Vec<FieldId>,
     zone_source: Option<Arc<crate::stats::ParquetZoneSource>>,
     cached_fields: RwLock<FxHashMap<usize, Arc<Plan>>>,
 }
@@ -1052,7 +1051,6 @@ impl ParquetRowGroupFieldSource {
             window_range,
             sorted_key_col: None,
             dict_pushdown_cols: None,
-            dynamic_zone_cols: Vec::new(),
             zone_source: None,
             cached_fields: RwLock::new(FxHashMap::default()),
         }
@@ -1074,16 +1072,11 @@ impl ParquetRowGroupFieldSource {
         self
     }
 
-    /// Attaches a shared RowGroup [`crate::stats::ParquetZoneSource`] and per-column dynamic zone columns so
-    /// mid-scan dynamic filters prune single-column leaves in 0 I/O even after worker lookahead.
-    #[must_use]
-    pub fn with_dynamic_zone_source(
+    pub(crate) fn with_zone_source(
         mut self,
-        zone_source: Option<Arc<crate::stats::ParquetZoneSource>>,
-        dynamic_zone_cols: Vec<FieldId>,
+        source: Option<Arc<crate::ParquetZoneSource>>,
     ) -> Self {
-        self.zone_source = zone_source;
-        self.dynamic_zone_cols = dynamic_zone_cols;
+        self.zone_source = source;
         self
     }
 
@@ -1093,12 +1086,7 @@ impl ParquetRowGroupFieldSource {
         }
         let mut lowered = self.lower_single_field(field_id)?;
         if let Some(ref zones) = self.zone_source
-            && self.dynamic_zone_cols.contains(&field_id)
-            && self
-                .shared
-                .schema_map
-                .leaf_range(field_id)
-                .is_some_and(|r| r.len() == 1)
+            && crate::stats::ParquetColumnZoneSource::available(zones, field_id)
         {
             lowered = Arc::new(Plan::zoned(
                 lowered,
@@ -1371,6 +1359,23 @@ impl ParquetRowGroupFieldSource {
 }
 
 impl FieldSource for ParquetRowGroupFieldSource {
+    fn cached_field_facts(
+        &self,
+        input: &vortex_array::expr::BoundExpression,
+    ) -> Option<Arc<scandal::compile::evidence::ZoneFacts>> {
+        self.zone_source.as_ref()?.cached_page_facts(input)
+    }
+
+    fn resident_field_facts(
+        &self,
+        input: &vortex_array::expr::BoundExpression,
+    ) -> VortexResult<Option<Arc<scandal::compile::evidence::ZoneFacts>>> {
+        match &self.zone_source {
+            Some(source) => source.page_facts(input),
+            None => Ok(None),
+        }
+    }
+
     fn preview_reads(&self, field: FieldId, row_count: u64, rows: &RowSet) -> Option<ReadPreview> {
         let shared = &self.shared;
         let leaves = shared.schema_map.leaf_range(field)?;

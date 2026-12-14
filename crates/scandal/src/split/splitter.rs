@@ -8,6 +8,7 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
+use vortex_array::ExecutionCtx;
 use vortex_error::{VortexResult, vortex_bail};
 
 use crate::compile::EvidenceEvaluator;
@@ -845,6 +846,41 @@ impl Splitter {
                                     Self::push_child(&seg, child, &part, &mut next);
                                 }
                             }
+                        } else {
+                            Self::finalize_or_fetch_deletes(
+                                seg,
+                                scheduler,
+                                &mut next,
+                                &mut changed,
+                            );
+                        }
+                    }
+                    Plan::Struct { .. } if has_filters => {
+                        let mut ctx = ExecutionCtx::new(request.session().clone());
+                        let mut fields = plan_ref.field_proofs();
+                        for conjunct in request.open_conjuncts() {
+                            let Some(proof) = &conjunct.falsify_proof else {
+                                continue;
+                            };
+                            let Some(result) = fields.evaluate(proof, &mut ctx)? else {
+                                continue;
+                            };
+                            stats.zones_evaluated += result.bounds.len();
+                            if result.mask.all_false() {
+                                continue;
+                            }
+                            let before = seg.estimated_live_rows;
+                            // Keep stored visibility independent of the request.
+                            seg.restrict(RowRestriction::Exclude(result.rows()));
+                            stats.pruned_rows = stats
+                                .pruned_rows
+                                .saturating_add(before - seg.estimated_live_rows);
+                            if seg.estimated_live_rows == 0 {
+                                break;
+                            }
+                        }
+                        if seg.estimated_live_rows == 0 {
+                            stats.segments_pruned += 1;
                         } else {
                             Self::finalize_or_fetch_deletes(
                                 seg,

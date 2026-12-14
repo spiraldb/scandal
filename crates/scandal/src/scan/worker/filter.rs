@@ -326,42 +326,40 @@ impl ScanWorker {
             }
 
             if let Some(filter_fields) = filter_fields_opt {
-                // 1. Per-column / nested-path `Plan::Zoned` inspection.
-                if filter_fields.len() == 1 {
-                    if let Some(candidate) =
-                        self.path_evidence(c_idx, &mut execution, &mut active_rows)?
-                        && let Some((tasks, estimated_bytes)) = self.spawn_path_evidence(
-                            [candidate],
-                            &mut execution,
-                            &order[step..],
-                            &active_rows,
-                        )
-                    {
-                        let _ = self.poll_pending_evidence_slot(
-                            PendingEvidence::Fields {
-                                execution,
-                                order,
-                                step,
-                                active_rows,
-                                carried_bufs: buffers.clone(),
-                                tasks,
-                            },
-                            estimated_bytes,
-                        )?;
-                        return Ok(());
-                    }
-                    if active_rows.is_empty() {
-                        self.prune_morsel(execution);
-                        return Ok(());
-                    }
-                    if execution
-                        .satisfaction_by_slot
-                        .get(c_idx)
-                        .is_some_and(ConjunctSatisfaction::is_all)
-                    {
-                        step += 1;
-                        continue;
-                    }
+                // Independent column paths and comparisons of several fields.
+                if let Some(candidate) =
+                    self.path_evidence(c_idx, &mut execution, &mut active_rows)?
+                    && let Some((tasks, estimated_bytes)) = self.spawn_path_evidence(
+                        [candidate],
+                        &mut execution,
+                        &order[step..],
+                        &active_rows,
+                    )
+                {
+                    let _ = self.poll_pending_evidence_slot(
+                        PendingEvidence::Fields {
+                            execution,
+                            order,
+                            step,
+                            active_rows,
+                            carried_bufs: buffers.clone(),
+                            tasks,
+                        },
+                        estimated_bytes,
+                    )?;
+                    return Ok(());
+                }
+                if active_rows.is_empty() {
+                    self.prune_morsel(execution);
+                    return Ok(());
+                }
+                if execution
+                    .satisfaction_by_slot
+                    .get(c_idx)
+                    .is_some_and(ConjunctSatisfaction::is_all)
+                {
+                    step += 1;
+                    continue;
                 }
 
                 let eval_rows = execution

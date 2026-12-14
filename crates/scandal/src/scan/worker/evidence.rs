@@ -7,6 +7,7 @@ use super::alternative::FilterReadRace;
 use super::opportunity::FilterInput;
 use super::*;
 use crate::compile::evidence::ProofBatch;
+use crate::plan::FieldProofs;
 use crate::scan::EvidenceEvent;
 use crate::scan::planner::expansion::EvidenceUse;
 use crate::scan::planner::fields::FieldDemand;
@@ -86,6 +87,81 @@ impl ScanWorker {
         })
     }
 
+    /// A comparison of fields (or a path inside a packed leaf) has no
+    /// single executable child. Evaluate each root proof on its own cuts.
+    fn field_proofs(
+        &mut self,
+        idx: usize,
+        execution: &mut MorselExecution,
+        active: &mut RowSet,
+    ) -> VortexResult<bool> {
+        self.refresh_all_dynamic_proofs();
+        let generation = self.bound_generation(idx);
+        let key = (idx, FieldPath::root(), generation.unwrap_or_default());
+        if execution.evaluated_col_evidence.contains(&key) {
+            return Ok(true);
+        }
+        let found = self.apply_field_proofs(
+            idx,
+            &mut execution.morsel.plan.field_proofs(),
+            active,
+            &mut execution.satisfaction_by_slot,
+        )?;
+        if found {
+            execution.evaluated_col_evidence.insert(key);
+        }
+        Ok(found)
+    }
+
+    /// A field proof only transfers row selections and static satisfaction
+    /// to its owner. Dynamic snapshots may narrow rows but cannot satisfy.
+    fn apply_field_proofs(
+        &mut self,
+        idx: usize,
+        fields: &mut FieldProofs<'_>,
+        active: &mut RowSet,
+        satisfaction: &mut SatisfactionBySlot,
+    ) -> VortexResult<bool> {
+        let Some(binding) = self
+            .planner
+            .evidence_binding(idx, EvidenceScope::Root, satisfaction)
+        else {
+            return Ok(false);
+        };
+        let generation = self.bound_generation(idx);
+        let mut found = false;
+        for (satisfies, proof) in [(false, binding.falsify), (true, binding.satisfy)] {
+            let Some(proof) = proof else { continue };
+            let Some(result) = fields.evaluate(&proof, &mut self.exec_ctx)? else {
+                continue;
+            };
+            found = true;
+            let mut progress = PruningEvidence::new(
+                result.bounds.len(),
+                self.planner.request.program().conjuncts.len(),
+            );
+            if satisfies {
+                progress.satisfy(idx, result.mask, binding.strength);
+            } else {
+                progress.falsify(&result.mask, binding.strength);
+            }
+            if !self.apply_column_evidence(
+                idx,
+                generation,
+                Some(&result.bounds),
+                progress,
+                active,
+                satisfaction,
+            ) {
+                break;
+            }
+        }
+        if found {
+            FieldDemand::promote_partial(satisfaction, idx, active);
+        }
+        Ok(found)
+    }
+
     /// Keep the bound snapshot while sibling proofs narrow the selection.
     /// Price the remaining paths only after all inline checks have run.
     pub(super) fn path_evidence(
@@ -97,9 +173,14 @@ impl ScanWorker {
         let program = self.planner.request.program();
         let program_count = program.conjuncts.len();
         let Some((path, _)) = &program.conjuncts[c_idx].single_path_expr else {
+            self.field_proofs(c_idx, execution, active_rows)?;
             return Ok(None);
         };
-        let Some(leaf) = resolve_path_in_plan(&execution.morsel.plan, path)? else {
+        let path = path.clone();
+        if path.parts().len() > 1 && self.field_proofs(c_idx, execution, active_rows)? {
+            return Ok(None);
+        }
+        let Some(leaf) = resolve_path_in_plan(&execution.morsel.plan, &path)? else {
             return Ok(None);
         };
         let Some(data_rows) = leaf.leaf_plan.row_domain().exact_rows() else {
@@ -109,7 +190,6 @@ impl ScanWorker {
         if !sources.available() {
             return Ok(None);
         };
-        let path = path.clone();
         self.refresh_all_dynamic_proofs();
         let generation = self.bound_generation(c_idx);
         if !execution
@@ -302,9 +382,38 @@ impl ScanWorker {
         Ok(())
     }
 
+    /// Check the already resident child partitions before admitting a
+    /// lookup or a delete read. Deletes preserve physical coordinates.
+    pub(super) fn prune_before_io(
+        &mut self,
+        mut plan: &Arc<Plan>,
+        satisfaction: &mut SatisfactionBySlot,
+        active: &mut RowSet,
+    ) -> VortexResult<()> {
+        while let Plan::Deleted { data, .. } = plan.as_ref() {
+            plan = data;
+        }
+        if !matches!(plan.as_ref(), Plan::Struct { .. }) {
+            return Ok(());
+        }
+        self.refresh_all_dynamic_proofs();
+        let mut fields = plan.field_proofs();
+        for idx in 0..self.planner.request.program().conjuncts.len() {
+            self.apply_field_proofs(idx, &mut fields, active, satisfaction)?;
+            if active.is_empty() {
+                return Ok(());
+            }
+        }
+        // A later rejection may leave only rows covered by an earlier proof.
+        for idx in 0..satisfaction.len() {
+            FieldDemand::promote_partial(satisfaction, idx, active);
+        }
+        Ok(())
+    }
+
     pub(super) fn acquire_subtree_evidence(
         &mut self,
-        subtree: &PendingSubtree,
+        subtree: &mut PendingSubtree,
         sources: &Sources,
         demand: EvidenceUse,
         rows: u64,
@@ -360,8 +469,23 @@ impl ScanWorker {
         if pending.is_empty() {
             return Ok(EvidencePoll::Ready(Some(progress)));
         }
-        progress.restrict_acquisition(&subtree.rows(rows), rows);
-        if progress.exhausted_in(bounds) {
+        let mut active = subtree.rows(rows).into_owned();
+        self.prune_before_io(
+            &subtree.plan,
+            &mut subtree.satisfaction_by_slot,
+            &mut active,
+        )?;
+        progress.restrict_acquisition(&active, rows);
+        // Keep the scope of each proof attached even if a competing read
+        // retires an outstanding probe before it returns.
+        subtree.restrict(active, rows);
+        pending.retain(|idx| {
+            !matches!(
+                subtree.satisfaction_by_slot.get(idx),
+                Some(ConjunctSatisfaction::All)
+            )
+        });
+        if pending.is_empty() || progress.exhausted_in(bounds) {
             return Ok(EvidencePoll::Ready(Some(progress)));
         }
         let bytes = pending.bytes();

@@ -173,3 +173,54 @@ fn incomplete_bounds_cannot_prune_the_first_match() -> VortexResult<()> {
     assert_eq!(batch.request_indices, [0]);
     Ok(())
 }
+
+#[test]
+fn a_single_inherited_zone_does_not_hide_local_key_partitions() -> VortexResult<()> {
+    let dtype = DType::Primitive(PType::I64, Nullability::NonNullable);
+    let schema = DType::Struct(
+        StructFields::new(FieldNames::from(["k"]), vec![dtype.clone()]),
+        Nullability::NonNullable,
+    );
+    let field = Plan::zoned(
+        Arc::new(Plan::Leaf(Arc::new(MemLeaf {
+            dtype,
+            values: vec![10, 20],
+        }))),
+        Arc::new(Metadata(ObjectSpec::nvme("key pages", None))),
+    );
+    let chunk = Arc::new(Plan::Struct {
+        fields: Arc::new(SingleColTable {
+            dtype: schema.clone(),
+            leaf: Arc::new(field),
+        }),
+        row_count: 2,
+    });
+    // Both chunks lie inside one valid parent zone. The second chunk's
+    // field positions still start at zero, including on a warm wave.
+    let plan = Arc::new(Plan::zoned(
+        Plan::from_partitions(schema, vec![Arc::clone(&chunk), chunk]),
+        Arc::new(super::ProbeZones(ZoneBounds::Fixed {
+            rows_per_zone: 4,
+            row_count: 4,
+        })),
+    ));
+    let scheduler = Arc::new(IoScheduler::default());
+    let routes = Arc::new(Routes::default());
+    let mut probe = RandomProbe::open_files_in_scope(
+        vec![plan],
+        ColMask::all(),
+        Some(KeySchema::single(FieldId(0))),
+        scheduler.scope().with_object_binding(routes.clone()),
+        ProbeCache::for_scheduler(&scheduler),
+    );
+    for key in [10_i64, 20] {
+        probe.push_input(RandomProbeWave::from_scalar_keys([key]))?;
+        let RandomProbeProgress::Batch(batch) = probe.step()? else {
+            panic!("expected a key batch");
+        };
+        assert_eq!(batch.request_indices, [0, 0]);
+        assert_eq!(routes.0.load(Ordering::Relaxed), 4);
+    }
+    assert_eq!(probe.stats().zones_pruned, 4);
+    Ok(())
+}

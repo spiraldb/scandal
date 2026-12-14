@@ -111,7 +111,10 @@ impl ScanWorker {
             return !active_rows.is_empty();
         }
         let decision = progress.finish(bounds, active_rows, satisfaction_by_slot);
-        self.record_evidence(&decision, false);
+        self.record_evidence(
+            &decision,
+            self.planner.request.program().is_scalar_aggregate(),
+        );
         *active_rows = decision.candidate_rows;
         // An index can reject every row without any zone partition.
         // Credit the bound generation only if it is still current.

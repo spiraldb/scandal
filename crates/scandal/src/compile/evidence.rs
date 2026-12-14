@@ -2,6 +2,8 @@
 
 mod batch;
 mod facts;
+mod resident;
+pub use resident::ResidentProof;
 
 pub(crate) use batch::ProofBatch;
 

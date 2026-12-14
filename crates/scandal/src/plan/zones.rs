@@ -4,9 +4,15 @@
 
 use std::sync::{Arc, Weak};
 
+use vortex_array::ExecutionCtx;
 use vortex_array::scalar::Scalar;
+use vortex_error::VortexResult;
 
-use super::{FieldId, LazyNode, MetadataRequest, Plan, SchemaProjection, ZoneSource};
+use super::{
+    BoundExpression, EvidenceCost, FieldId, LazyNode, MetadataRequest, Plan, SchemaProjection,
+    ZoneSource,
+};
+use crate::compile::evidence::{CompiledProof, ResidentProof, ZoneFacts};
 use crate::format::{ZoneAnswers, ZoneGrain};
 
 /// Construct through [Plan::zoned]. Replacing the child, even with an
@@ -166,5 +172,71 @@ impl Provider {
                 source.ranking_hint(&projection.rebind(request)?, budget)
             }
         }
+    }
+}
+
+/// Bind the inputs of related proofs once, including misses. A split or
+/// acquisition decision only consults resident metadata.
+pub(crate) struct FieldProofs<'a> {
+    plan: &'a Plan,
+    inputs: Vec<(BoundExpression, Option<Arc<ZoneFacts>>)>,
+}
+
+impl Plan {
+    fn resident_column_facts(
+        &self,
+        input: &BoundExpression,
+    ) -> VortexResult<Option<Arc<ZoneFacts>>> {
+        let Some(column) = self.resident_column(input) else {
+            return Ok(None);
+        };
+        let Some((_, source)) = column.zone_partition() else {
+            return Ok(None);
+        };
+        if source.zone_stat_cost() != Some(EvidenceCost::InMemory) {
+            return Ok(None);
+        }
+        let root = BoundExpression::new_root(input.dtype().clone());
+        let Some(facts) = source.resident_zone_facts(Some(&root))? else {
+            return Ok(None);
+        };
+        if !facts.describes(&root) || !facts.matches_bounds(&source.zone_bounds()) {
+            return Ok(None);
+        }
+        Ok(Some(Arc::new(facts.for_field(input))))
+    }
+
+    pub(crate) fn field_proofs(&self) -> FieldProofs<'_> {
+        FieldProofs {
+            plan: self,
+            inputs: Vec::new(),
+        }
+    }
+}
+
+impl FieldProofs<'_> {
+    pub(crate) fn evaluate(
+        &mut self,
+        proof: &CompiledProof,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<ResidentProof>> {
+        let Plan::Struct { row_count, fields } = self.plan else {
+            return Ok(None);
+        };
+        proof.evaluate_resident(
+            *row_count,
+            |input| {
+                if let Some((_, hit)) = self.inputs.iter().find(|(key, _)| key == input) {
+                    return Ok(hit.clone());
+                }
+                let facts = match fields.resident_field_facts(input)? {
+                    Some(facts) => Some(facts),
+                    None => self.plan.resident_column_facts(input)?,
+                };
+                self.inputs.push((input.clone(), facts.clone()));
+                Ok(facts)
+            },
+            ctx,
+        )
     }
 }

@@ -31,6 +31,7 @@ use crate::{ParquetMetadataLoader, ParquetSession};
 
 mod deletes;
 mod frontier;
+mod native;
 mod ordered;
 
 const PROBE: u64 = (1 << 63) + 10_005;
@@ -464,7 +465,7 @@ fn membership_arriving_during_page_index_io_revisits_the_selected_group() -> Vor
         trace.touches(bloom..bloom + 1),
         "missed the first group Bloom"
     );
-    // The predicate arrived after the group was refined into four 16-row zones.
+    // The predicate arrived after the key's four 16-row pages became resident.
     assert_eq!(counters.snapshot().zones_pruned, 4);
     for column in metadata.row_group(0).columns() {
         let (start, size) = column.byte_range();
