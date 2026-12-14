@@ -6,14 +6,14 @@ use std::sync::Arc;
 use rustc_hash::FxHashMap;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
-use vortex_buffer::ByteBuffer;
+use vortex_buffer::{Alignment, ByteBuffer};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use vortex_file::{DeserializeStep, EOF_SIZE, Footer, SegmentSpec};
 use vortex_layout::LayoutRef;
 use vortex_layout::segments::{SegmentFuture, SegmentId, SegmentSource};
 use vortex_session::VortexSession;
 
-use scandal::budget::DetachPolicy;
+use scandal::budget::{DetachPolicy, SegmentBudget};
 use scandal::compile::CompiledConjunct;
 use scandal::io::{ByteRead, FetchPriority, ObjectId, ObjectIdentity, ReadTarget};
 use scandal::plan::{ColMask, Field, FieldMask, FieldMaskOps, IoCx, Plan};
@@ -427,9 +427,9 @@ pub async fn open_footer_sans_io(
 ) -> VortexResult<(Footer, FxHashMap<u32, BufferHandle>)> {
     let (footer, tail) =
         read_footer(object_id, known_file_size, initial_read_size, session, io).await?;
-    let Some(tail) = tail else {
+    if tail.budget.is_some() {
         return Ok((footer, FxHashMap::default()));
-    };
+    }
     // Alignment and detachment can copy every covered segment in a small file.
     io.compute(move |_| {
         let mut preloaded = FxHashMap::default();
@@ -445,9 +445,10 @@ pub async fn open_footer_sans_io(
     .await
 }
 
-/// A transient opportunity to reuse bytes from an unmetered open.
-/// Select segments before making any alignment or detachment copies.
+/// The final extent of this open. A metered tail may fund independent
+/// zone-map copies, but must never become a long-lived segment alias.
 pub(crate) struct FooterTail {
+    budget: Option<SegmentBudget>,
     start: u64,
     bytes: ByteBuffer,
 }
@@ -458,11 +459,12 @@ pub(crate) async fn read_footer(
     initial_read_size: Option<u32>,
     session: &VortexSession,
     io: &mut IoCx<'_>,
-) -> VortexResult<(Footer, Option<FooterTail>)> {
-    let reserved = io
+) -> VortexResult<(Footer, FooterTail)> {
+    let budget = io
         .scheduler()
         .budget()
-        .is_some_and(|b| b.reserves_host_io());
+        .filter(|b| b.reserves_host_io())
+        .cloned();
     let default_tail = if let Some(explicit) = initial_read_size {
         explicit.max(u32::try_from(EOF_SIZE).unwrap_or(8))
     } else {
@@ -517,7 +519,7 @@ pub(crate) async fn read_footer(
         prefix = None;
         match step {
             DeserializeStep::NeedMoreData { offset, len } => {
-                if reserved {
+                if budget.is_some() {
                     // Vortex concatenates a prefix by allocating a second
                     // complete tail. Release the first grant before asking
                     // for the contiguous metadata extent instead.
@@ -543,10 +545,11 @@ pub(crate) async fn read_footer(
             DeserializeStep::Done(footer) => break footer,
         }
     };
-    let tail = (!reserved).then(|| FooterTail {
+    let tail = FooterTail {
+        budget,
         start: file_size.saturating_sub(deserializer.buffer().len() as u64),
         bytes: deserializer.buffer().clone(),
-    });
+    };
     Ok((footer, tail))
 }
 
@@ -571,12 +574,27 @@ impl FooterTail {
             .checked_add(spec.length as usize)
             .filter(|&end| end <= self.bytes.len())
             .ok_or_else(|| vortex_err!("covered segment slice out of bounds"))?;
-        Ok(Some(BufferHandle::new_host(DetachPolicy::slice_host(
-            &self.bytes,
-            start..end,
-            spec.alignment,
-            true,
-        ))))
+        let bytes = if let Some(budget) = &self.budget {
+            // A hard accountant may need the remaining credit for a required
+            // read. These copies cannot be evicted while the file is open.
+            // attach_host imports at most the default alignment. Leave
+            // stricter requests to the ordinary aligned read path.
+            if budget.accountant().is_some()
+                || start == end
+                || spec.alignment > Alignment::DEFAULT_ALIGNMENT
+            {
+                return Ok(None);
+            }
+            let Some(grant) = budget.try_reserve_resident_bytes(end - start) else {
+                return Ok(None);
+            };
+            let copy =
+                ByteBuffer::copy_from_aligned(&self.bytes.as_slice()[start..end], spec.alignment);
+            grant.attach_host(copy)?
+        } else {
+            DetachPolicy::slice_host(&self.bytes, start..end, spec.alignment, true)
+        };
+        Ok(Some(BufferHandle::new_host(bytes)))
     }
 }
 

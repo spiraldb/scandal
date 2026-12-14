@@ -182,7 +182,7 @@ impl VortexFileNode {
     pub(super) async fn prefetch_zone_segments(
         footer: &Footer,
         object: ObjectId,
-        tail: Option<FooterTail>,
+        tail: FooterTail,
         io: &mut IoCx<'_>,
     ) -> VortexResult<FxHashMap<u32, BufferHandle>> {
         let footer = footer.clone();
@@ -195,9 +195,7 @@ impl VortexFileNode {
                         .segment_map()
                         .get(id as usize)
                         .ok_or_else(|| vortex_err!("unknown zone map segment {id}"))?;
-                    if let Some(tail) = &tail
-                        && let Some(handle) = tail.segment(spec)?
-                    {
+                    if let Some(handle) = tail.segment(spec)? {
                         segments.insert(id, handle);
                     } else {
                         wanted.push((
@@ -213,6 +211,8 @@ impl VortexFileNode {
                         ));
                     }
                 }
+                // Release the original extent before requesting any misses.
+                drop(tail);
                 Ok((segments, wanted))
             })
             .await?;
@@ -266,3 +266,6 @@ impl VortexFileNode {
         Ok(ids)
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -6,6 +6,7 @@ use std::thread::{self, ThreadId};
 
 use futures::future::BoxFuture;
 use scandal::RowDomain;
+use scandal::budget::SegmentBudget;
 use scandal::format::ExpansionRequest;
 use scandal::io::{IoLimits, IoScheduler, ObjectSpec};
 use scandal::operator::scan::{Scan, ScanOrder, ScanRequest, ScanWorkerProgress};
@@ -13,14 +14,14 @@ use scandal::plan::{ColMask, FieldId, IoCx, LazyNode, Plan};
 use vortex_array::IntoArray;
 use vortex_array::arrays::{PrimitiveArray, StructArray};
 use vortex_array::dtype::DType;
-use vortex_buffer::ByteBufferMut;
+use vortex_buffer::{Alignment, ByteBuffer, ByteBufferMut};
 use vortex_error::{VortexResult, vortex_bail};
-use vortex_file::WriteOptionsSessionExt;
+use vortex_file::{SegmentSpec, WriteOptionsSessionExt};
 use vortex_io::runtime::single::block_on as vx_block_on;
 use vortex_io::session::RuntimeSessionExt;
 use vortex_layout::{LayoutId, LayoutRef};
 
-use super::VortexPlanBuilder;
+use super::{FooterTail, VortexPlanBuilder};
 use crate::tests::{ObjectStoreIoPump, make_vortex_session};
 use crate::{StructLowerer, VortexLayoutLowerer, VortexLowerCx};
 
@@ -130,4 +131,22 @@ fn lazy_open_dispatches_lowering_and_reuses_tail() -> VortexResult<()> {
         }
         vortex_bail!("lazy Vortex open failed to make progress")
     })
+}
+
+#[test]
+fn metered_tail_declines_alignment_beyond_the_grant() -> VortexResult<()> {
+    let budget = SegmentBudget::new(4096);
+    let tail = FooterTail {
+        budget: Some(budget.clone()),
+        start: 0,
+        bytes: ByteBuffer::full(0, 1024),
+    };
+    let spec = SegmentSpec {
+        offset: 0,
+        length: 512,
+        alignment: Alignment::new(512),
+    };
+    assert!(tail.segment(&spec)?.is_none());
+    assert_eq!(budget.total_bytes(), 0);
+    Ok(())
 }
