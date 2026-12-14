@@ -817,3 +817,6 @@ fn duckdb_scandal_multi_format_limit_join_and_aggregate_parity() -> VortexResult
 
     Ok(())
 }
+
+#[path = "duckdb_vtab_e2e/hosts.rs"]
+mod hosts;

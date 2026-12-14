@@ -61,6 +61,10 @@ struct CountingLeaf {
 }
 
 impl LeafNode for CountingLeaf {
+    fn has_fixed_inputs(&self) -> bool {
+        true
+    }
+
     fn row_count(&self) -> u64 {
         self.arr.len() as u64
     }
@@ -717,6 +721,10 @@ fn budget_driven_lookahead_coalesces_column_major_chunks_and_leaks_zero_bytes() 
     }
 
     impl LeafNode for RangedLeaf {
+        fn has_fixed_inputs(&self) -> bool {
+            true
+        }
+
         fn row_count(&self) -> u64 {
             self.arr.len() as u64
         }
@@ -981,6 +989,10 @@ fn decoupled_poll_overlaps_next_lazy_file_footer_before_current_file_cpu_decode(
     }
 
     impl LeafNode for RangedLeaf {
+        fn has_fixed_inputs(&self) -> bool {
+            true
+        }
+
         fn row_count(&self) -> u64 {
             self.arr.len() as u64
         }
@@ -1118,9 +1130,9 @@ fn decoupled_poll_overlaps_next_lazy_file_footer_before_current_file_cpu_decode(
         )),
     );
 
-    // 2. Next poll expands File 0 into its 2 chunks AND immediately queues File 1's footer read
-    //    before ANY CPU decode of File 0 has run!
-    assert!(matches!(worker.step()?, ScanWorkerProgress::Blocked(_)));
+    // File 0's dependency jobs stage both chunks. File 1's footer must
+    // overlap with them before the first terminal decode.
+    worker.plan_until_blocked()?;
     prs.clear();
     sched.take_reads(64, &mut prs);
     let saw_obj0_chunks = prs.iter().any(|pr| pr.object == obj0);
@@ -1195,6 +1207,10 @@ fn unlock_io_compute_work_prioritized_before_terminal_emit_batch() -> VortexResu
     }
 
     impl LeafNode for RangedLeaf {
+        fn has_fixed_inputs(&self) -> bool {
+            true
+        }
+
         fn row_count(&self) -> u64 {
             self.arr.len() as u64
         }
@@ -1282,8 +1298,8 @@ fn unlock_io_compute_work_prioritized_before_terminal_emit_batch() -> VortexResu
     let scan = Scan::open_with_scheduler(root, request, Arc::clone(&sched), ScanOrder::Unordered)?;
     let mut worker = scan.worker();
 
-    // 1. Poll submits BOTH Chunk 0's and Chunk 1's filter reads concurrently.
-    assert!(matches!(worker.step()?, ScanWorkerProgress::Blocked(_)));
+    // Plan both filter reads before allowing either to complete.
+    worker.plan_until_blocked()?;
     let mut prs = Vec::new();
     sched.take_reads(64, &mut prs);
     assert_eq!(prs.len(), 2);
@@ -1301,13 +1317,14 @@ fn unlock_io_compute_work_prioritized_before_terminal_emit_batch() -> VortexResu
         )),
     );
 
-    // 2. Run Chunk 0's filter `ComputeWork` (`unlocks_io == true`), which queues Chunk 0's payload read!
+    // 2. Run Chunk 0's filter and discover its payload dependencies.
     let w_f0 = match worker.step()? {
         ScanWorkerProgress::Compute(w) => w,
         other => panic!("expected Chunk 0 Filter ComputeWork, got {other:?}"),
     };
     assert!(w_f0.unlocks_io());
     worker.complete(w_f0.execute()?)?;
+    worker.run_unlock()?;
 
     // 3. Complete BOTH Chunk 0's payload read (making Chunk 0 terminal `EmitBatch` ready!)
     //    AND Chunk 1's filter read (making Chunk 1 `UnlockIo` filter ready!) simultaneously!
@@ -1340,6 +1357,7 @@ fn unlock_io_compute_work_prioritized_before_terminal_emit_batch() -> VortexResu
         "UnlockIo filter work must be prioritized ahead of terminal EmitBatch work"
     );
     worker.complete(first.execute()?)?;
+    worker.run_unlock()?;
 
     // Now Chunk 1's payload read is ALREADY queued in `IoScheduler` before Chunk 0 decodes!
     prs.clear();
@@ -1439,8 +1457,14 @@ fn read_batch_waiter_is_nondestructive_when_already_ready() {
 }
 
 #[test]
-fn idle_peer_steals_coalesced_lookahead_chunks_from_worker_deque_and_wakes_on_drain()
--> VortexResult<()> {
+fn idle_peer_steals_lookahead_under_batched_and_immediate_io_submission() -> VortexResult<()> {
+    for immediate in [false, true] {
+        steal_lookahead(immediate)?;
+    }
+    Ok(())
+}
+
+fn steal_lookahead(immediate: bool) -> VortexResult<()> {
     #[derive(Debug)]
     struct RangedLeaf {
         arr: ArrayRef,
@@ -1450,6 +1474,10 @@ fn idle_peer_steals_coalesced_lookahead_chunks_from_worker_deque_and_wakes_on_dr
     }
 
     impl LeafNode for RangedLeaf {
+        fn has_fixed_inputs(&self) -> bool {
+            true
+        }
+
         fn row_count(&self) -> u64 {
             self.arr.len() as u64
         }
@@ -1514,24 +1542,34 @@ fn idle_peer_steals_coalesced_lookahead_chunks_from_worker_deque_and_wakes_on_dr
         ScanRequest::project_columns(&st_dt, None, ColMask::from_indices(vec![FieldId(0)]))?;
     let scan = Scan::open_with_scheduler(root, request, Arc::clone(&sched), ScanOrder::Unordered)?;
 
-    // Worker 0 stages all eight unclaimed chunks in one coalesced read.
+    // Drain after every completion or wait for a complete lookahead
+    // window. Only reads queued together can share a physical transfer.
     let mut w0 = scan.worker();
-    assert!(matches!(w0.step()?, ScanWorkerProgress::Blocked(_)));
-
     let mut prs = Vec::new();
+    loop {
+        match w0.step()? {
+            ScanWorkerProgress::Compute(work) if work.unlocks_io() => {
+                w0.complete(work.execute()?)?;
+                if immediate {
+                    sched.take_reads(64, &mut prs);
+                }
+            }
+            ScanWorkerProgress::Blocked(_) => break,
+            other => panic!("expected dependency work or storage wait, got {other:?}"),
+        }
+    }
     sched.take_reads(64, &mut prs);
-    assert_eq!(
-        prs.len(),
-        1,
-        "all 8 chunks must coalesce into 1 PhysicalRead"
-    );
+    if !immediate {
+        assert_eq!(prs.len(), 1, "the queued window must coalesce");
+    }
+    assert_eq!(prs.iter().map(|r| r.read.len()).sum::<usize>(), 32 * 1024);
     assert_eq!(
         scan.unclaimed_work(),
         8,
         "every unclaimed input must remain visible to host thread-join checks"
     );
 
-    // Worker 1 joins while the coalesced read is still in flight: must block on StealPool, NOT Done!
+    // The peer must wait for stealable work while the reads are in flight.
     let mut w1 = scan.worker();
     let w1_waiter = match w1.step()? {
         ScanWorkerProgress::Blocked(w) => w,
@@ -1541,15 +1579,15 @@ fn idle_peer_steals_coalesced_lookahead_chunks_from_worker_deque_and_wakes_on_dr
     };
     assert!(!w1_waiter.has_advanced());
 
-    // Complete the 1 coalesced PhysicalRead -> must immediately wake Worker 1!
-    let len = prs[0].read.len();
-    sched.complete(
-        prs[0].id,
-        Ok(PhysicalReadResult::new(
-            BufferHandle::new_host(ByteBuffer::zeroed(len)),
-            None,
-        )),
-    );
+    for read in prs {
+        sched.complete(
+            read.id,
+            Ok(PhysicalReadResult::new(
+                BufferHandle::new_host(ByteBuffer::zeroed(read.read.len())),
+                None,
+            )),
+        );
+    }
     assert!(
         w1_waiter.has_advanced(),
         "completing a stealable PendingMorselReads must wake parked peer workers"
@@ -2451,6 +2489,10 @@ fn dynamic_filter_keeps_pre_batch_lookahead_active() -> VortexResult<()> {
     }
 
     impl LeafNode for RangedLeaf {
+        fn has_fixed_inputs(&self) -> bool {
+            true
+        }
+
         fn row_count(&self) -> u64 {
             self.arr.len() as u64
         }
@@ -2549,6 +2591,8 @@ fn dynamic_filter_keeps_pre_batch_lookahead_active() -> VortexResult<()> {
     let scan =
         Scan::open_with_scheduler(root_plan, request, Arc::clone(&sched), ScanOrder::Unordered)?;
     let mut worker = scan.worker();
+    // Let both cold filter plans register before the host drains.
+    worker.plan_until_blocked()?;
     let mut first_wave = true;
     loop {
         match worker.step_inline()? {
@@ -2577,22 +2621,38 @@ fn dynamic_filter_keeps_pre_batch_lookahead_active() -> VortexResult<()> {
         }
     }
 
-    // Immediately upon returning Batch 0 (before the caller polls again), pre-batch lookahead
-    // must already have submitted the first read for the next chunk.
+    // The third chunk must have begun planning by the batch boundary.
+    // Complete only dependency jobs. Returning a terminal job in the
+    // same turn that publishes a read is fine, executing it is not needed.
     assert!(!first_wave);
-    let mut staged_lookahead = Vec::new();
-    sched.take_reads(64, &mut staged_lookahead);
-    assert!(
-        !staged_lookahead.is_empty(),
-        "stage_pre_batch_lookahead must stage next-wave I/O even when dynamic filters are present!"
-    );
-    assert!(matches!(
-        staged_lookahead[0].read,
-        ByteRead::Range {
-            byte_offset: 16384,
-            ..
+    assert!(worker.has_ready_unlock() || sched.has_formable_io());
+    let mut staged = Vec::new();
+    for _ in 0..8 {
+        if sched.take_reads(64, &mut staged) > 0 {
+            break;
         }
-    ));
+        let next = worker.step()?;
+        if sched.take_reads(64, &mut staged) > 0 {
+            scan.cancel();
+            drop(next);
+            break;
+        }
+        let ScanWorkerProgress::Compute(work) = next else {
+            panic!("lookahead stalled before third filter")
+        };
+        assert!(work.unlocks_io(), "unrelated decode before filter demand");
+        worker.complete(work.execute()?)?;
+    }
+    assert!(
+        staged.iter().any(|r| matches!(
+            r.read,
+            ByteRead::Range {
+                byte_offset: 16384,
+                ..
+            }
+        )),
+        "missing third filter: {staged:?}"
+    );
     Ok(())
 }
 
@@ -2900,6 +2960,10 @@ impl TrackingLeaf {
 }
 
 impl LeafNode for TrackingLeaf {
+    fn has_fixed_inputs(&self) -> bool {
+        true
+    }
+
     fn row_count(&self) -> u64 {
         self.arr.len() as u64
     }
@@ -3946,6 +4010,10 @@ struct RawArrayLeaf {
 }
 
 impl LeafNode for RawArrayLeaf {
+    fn has_fixed_inputs(&self) -> bool {
+        true
+    }
+
     fn row_count(&self) -> u64 {
         self.arr.len() as u64
     }
@@ -6096,6 +6164,10 @@ fn wave1_resolved_followup_reads_flush_promptly_despite_ready_unlock_io() -> Vor
         target: ReadTarget,
     }
     impl LeafNode for AsyncRangeLeaf {
+        fn has_fixed_inputs(&self) -> bool {
+            true
+        }
+
         fn row_count(&self) -> u64 {
             self.arr.len() as u64
         }
@@ -6168,17 +6240,21 @@ fn wave1_resolved_followup_reads_flush_promptly_despite_ready_unlock_io() -> Vor
     let scan = Scan::open_with_scheduler(plan, request, Arc::clone(&sched), ScanOrder::RowOrdered)?;
     let mut w = scan.worker();
 
-    // First poll admits both chunks and returns chunk 0's `FilterStep` (`UnlockIo`),
-    // while chunk 1's `FilterStep` (`UnlockIo`) is also ready in the worker's queue.
-    let work0 = match w.step()? {
-        ScanWorkerProgress::Compute(work) => {
-            assert!(work.unlocks_io());
-            work
+    // Finish dependency planning up to the first morsel filter.
+    let work0 = loop {
+        let ScanWorkerProgress::Compute(work) = w.step()? else {
+            panic!("expected planning work or a filter")
+        };
+        assert!(work.unlocks_io());
+        if let Some(row) = work.delivery_row_start() {
+            assert_eq!(row, 0);
+            break work;
         }
-        other => panic!("expected first FilterStep compute, got {other:?}"),
+        w.complete(work.execute()?)?;
     };
     let res0 = work0.execute()?;
     w.complete(res0)?;
+    w.run_unlock()?;
 
     // Follow-up demand must be visible even if the host does not poll again.
     let mut dispatched = Vec::new();
@@ -6580,6 +6656,26 @@ mod list_access;
 mod pruned_pages;
 
 impl super::ScanWorker {
+    fn run_unlock(&mut self) -> VortexResult<()> {
+        let ScanWorkerProgress::Compute(work) = self.step()? else {
+            panic!("expected dependency computation before terminal decode");
+        };
+        assert!(work.unlocks_io());
+        self.complete(work.execute()?)
+    }
+
+    fn plan_until_blocked(&mut self) -> VortexResult<()> {
+        loop {
+            match self.step()? {
+                ScanWorkerProgress::Compute(work) if work.unlocks_io() => {
+                    self.complete(work.execute()?)?;
+                }
+                ScanWorkerProgress::Blocked(_) => return Ok(()),
+                other => panic!("expected dependency work or I/O wait, got {other:?}"),
+            }
+        }
+    }
+
     fn expect_batch(&mut self) -> VortexResult<ArrayRef> {
         match self.step()? {
             ScanWorkerProgress::Batch(batch) => Ok(batch),

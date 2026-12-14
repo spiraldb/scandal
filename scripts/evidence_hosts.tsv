@@ -1,0 +1,4 @@
+H-SELECT	SELECT watch_id, user_id, region_id FROM hits WHERE adv_engine_id <> 0 AND region_id < 50 ORDER BY watch_id
+H-LIMIT	SELECT watch_id, user_id FROM hits WHERE adv_engine_id <> 0 ORDER BY watch_id LIMIT 100
+H-TOPK	SELECT event_time, watch_id FROM hits ORDER BY event_time DESC LIMIT 32
+H-MIXED	SELECT COUNT(*), MIN(watch_id), MAX(event_time), SUM(region_id) FROM hits

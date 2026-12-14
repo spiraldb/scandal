@@ -100,7 +100,11 @@ impl DeleteSource for LazyPuffinDv {
         surviving: &'a RowSet,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<RowSet>> {
-        Box::pin(async move { Ok(self.deleted(io).await?.intersect(surviving)) })
+        Box::pin(async move {
+            let deleted = self.deleted(io).await?.clone();
+            let surviving = surviving.clone();
+            io.compute(move |_| Ok(deleted.intersect(&surviving))).await
+        })
     }
 
     fn cache_digest(&self) -> Option<[u8; 32]> {

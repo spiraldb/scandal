@@ -21,7 +21,7 @@ pub(crate) struct Trace {
     events: mpsc::Receiver<EvidenceEvent>,
     requests: Vec<(u64, Range<u64>)>,
     reads: FxHashMap<u64, Transfer>,
-    pages: Vec<PageDecode>,
+    pub(crate) pages: Vec<PageDecode>,
     rejected: u64,
     proven: u64,
     expired: u64,

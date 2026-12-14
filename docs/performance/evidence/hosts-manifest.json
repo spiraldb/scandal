@@ -1,0 +1,60 @@
+{
+  "binaries": {
+    "df": {
+      "sha256": "62250ffda7bf109f53ab0e60b6a832380036cf522eee822acbfb36c878aede9f",
+      "target": "datafusion_tpch_clickbench"
+    },
+    "duck": {
+      "sha256": "a8fbc40667ea632fe333b8f0151856280da171e99a70b82d9c431366afc59115",
+      "target": "duckdb_vtab_e2e"
+    }
+  },
+  "files": {
+    "parquet": "0d151359dca27b25038faff70776480b16666231652797fa1c280d3dffb64384",
+    "vortex": "212dd116c7e694ff5d5c9965f5701d23b9c1d24b7fd25069831542178bca9f3f"
+  },
+  "readers": {
+    "df": {
+      "parquet": [
+        "df-parquet",
+        "scandal-df-pq+opt"
+      ],
+      "vortex": [
+        "vortex-datafusion",
+        "scandal-df-vx+opt"
+      ]
+    },
+    "duck": {
+      "parquet": [
+        "read_parquet",
+        "scandal_parquet"
+      ],
+      "vortex": [
+        "read_vortex",
+        "scandal_vortex"
+      ]
+    }
+  },
+  "cpus": [
+    0,
+    1,
+    2,
+    4,
+    5,
+    6,
+    7,
+    8
+  ],
+  "trials": 6,
+  "workers": [
+    1,
+    2,
+    4,
+    8
+  ],
+  "ohm": "1.100.0-16",
+  "build_profile": "samply, codegen-units=16, debug=false",
+  "input_rows_per_execution": 1000000,
+  "timed_executions": 2304,
+  "core_ref": "d17a1857"
+}

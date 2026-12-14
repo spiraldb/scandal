@@ -6,7 +6,9 @@ use arrow_array::RecordBatchOptions;
 use arrow_array::{Int64Array, RecordBatch};
 #[cfg(target_pointer_width = "64")]
 use arrow_schema::Schema;
-use scandal::plan::{ConstantLeaf, FieldId, eq, get_item, lit, root};
+use scandal::format::{IndexProbeCounters, IndexProbeSnapshot};
+use scandal::operator::scan::{Scan, ScanOrder, ScanRequest, ScanWorkerProgress};
+use scandal::plan::{ConstantLeaf, Emit, FieldId, Plan, RootIndex, eq, get_item, lit, root};
 use vortex::VortexSessionDefault;
 use vortex_arrow::ArrowSessionExt;
 use vortex_session::VortexSession;
@@ -71,6 +73,80 @@ fn sidecar_rejects_wrapped_row_offsets_within_and_across_files() -> Result<(), B
         let result =
             VortexZoneBloomIndex::try_from_file_batches(&root, &schema, &input, &[], 8192, 0.01);
         assert!(result.is_err_and(|err| err.to_string().contains("row offset overflow")));
+    }
+    Ok(())
+}
+
+#[test]
+fn clipped_bloom_probe_is_published_only_on_resume() -> Result<(), Box<dyn Error>> {
+    let batch = RecordBatch::try_from_iter([(
+        "a",
+        Arc::new(Int64Array::from(vec![7; 5])) as arrow_array::ArrayRef,
+    )])?;
+    let dtype = VortexSession::default()
+        .arrow()
+        .from_arrow_schema(&batch.schema())?;
+    let snapshot = ConstantLeaf::null(dtype.clone(), 10).into_plan();
+    let index = Arc::new(
+        VortexZoneBloomIndex::try_from_file_batches(
+            &snapshot,
+            &batch.schema(),
+            &[vec![batch.clone()], vec![batch]],
+            &[0],
+            2,
+            0.001,
+        )?
+        .with_io_roi_gate(false),
+    );
+    let filter = eq(get_item("a", root()), lit(19_i64)).bind(&dtype)?;
+    for cancel in [true, false] {
+        let counts = Arc::new(IndexProbeCounters::default());
+        let bound = Arc::new(BoundSidecar::new(
+            Arc::clone(&index),
+            dtype.clone(),
+            Arc::clone(&counts),
+        ));
+        let index = bound.bind_physical_rows(3..8).ok_or("missing index")?;
+        let plan = Arc::new(Plan::Indexed {
+            data: ConstantLeaf::null(dtype.clone(), 5).into_plan(),
+            index,
+        });
+        let scan = Scan::open(
+            plan,
+            ScanRequest::new(Some(filter.clone()), Emit::project_all(&dtype)),
+            ScanOrder::RowOrdered,
+        )?;
+        let mut worker = scan.worker();
+        let ScanWorkerProgress::Compute(work) = worker.step()? else {
+            return Err("resident Bloom probe must be dispatched".into());
+        };
+        let result = std::thread::spawn(move || work.execute())
+            .join()
+            .map_err(|_| "Bloom worker panicked")??;
+        assert_eq!(counts.snapshot(), IndexProbeSnapshot::default());
+        if cancel {
+            drop(worker);
+            drop(result);
+            assert_eq!(counts.snapshot(), IndexProbeSnapshot::default());
+            continue;
+        }
+        worker.complete(result)?;
+        for _ in 0..16 {
+            match worker.step()? {
+                ScanWorkerProgress::Done => break,
+                ScanWorkerProgress::Yield => {}
+                ScanWorkerProgress::Compute(work) => worker.complete(work.execute()?)?,
+                _ => return Err("sidecar should reject all rows before payload".into()),
+            }
+        }
+        assert!(matches!(worker.step()?, ScanWorkerProgress::Done));
+        assert_eq!(
+            counts.snapshot(),
+            IndexProbeSnapshot {
+                probes: 4,
+                zones_pruned: 4
+            }
+        );
     }
     Ok(())
 }

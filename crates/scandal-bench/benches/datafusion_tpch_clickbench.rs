@@ -14,6 +14,8 @@
 //! - `--iters <N>` (default `3`)
 //! - `--partitions <P>` sets both Tokio workers and target partitions (default `16`)
 //! - `--only <tpch|clickbench|Q1,Q2,...>`
+//! - `--only hosts --first-batch` runs the SQL in scripts/evidence_hosts.tsv in
+//!   the supplied `--engine` order. All readers must match the first one.
 //! - `--query Q1,Q6,CB-Q2` selects SQL labels. CB-SUM and CB-AVG isolate the two measures in CB-Q2.
 //! - `--query CB-FP` exercises parallel reduction with a fractional Float64 sum.
 //! - `--store <nvme|s3|all>` (default `all`). The s3 model uses 30 ms, 100 MiB/s and a 3 MiB burst.
@@ -54,6 +56,8 @@ use datafusion::datasource::listing::{
 use datafusion::datasource::provider::DefaultTableFactory;
 use datafusion::execution::SessionStateBuilder;
 use datafusion::execution::object_store::ObjectStoreUrl;
+use datafusion::physical_expr::utils::collect_columns;
+use datafusion::physical_expr_common::physical_expr::snapshot_physical_expr;
 use datafusion::physical_plan::{ExecutionPlan, collect, execute_stream};
 use datafusion::prelude::{SessionConfig, SessionContext};
 use futures::stream::{BoxStream, StreamExt};
@@ -68,7 +72,7 @@ use scandal_bench::plan_metrics::{ScandalPlanMetrics, extract_scandal_plan_metri
 use scandal_bench::tpch_gen::{SqlBenchDatasets, SqlDatasetGen, TableFiles, tpch_queries};
 use scandal_bench::{ThrottledMetrics, ThrottledObjectStore};
 use scandal_datafusion::{
-    ScandalFormat, ScandalObjectEntry, ScandalTableConfig, ScandalTableProvider,
+    ScandalExec, ScandalFormat, ScandalObjectEntry, ScandalTableConfig, ScandalTableProvider,
     SessionStateBuilderExt,
 };
 use vortex::VortexSessionDefault;
@@ -152,7 +156,10 @@ impl CliArgs {
                 }
                 "--only" if i + 1 < raw.len() => {
                     let val = raw[i + 1].as_str();
-                    if val.eq_ignore_ascii_case("tpch") || val.eq_ignore_ascii_case("clickbench") {
+                    if matches!(
+                        val.to_ascii_lowercase().as_str(),
+                        "tpch" | "clickbench" | "hosts"
+                    ) {
                         only_suite = Some(val.to_ascii_lowercase());
                     } else {
                         push_queries(&mut query_filter, val);
@@ -639,7 +646,7 @@ fn main() -> BenchResult {
             EngineVariant::ScandalVortexOpt,
         ]
     };
-    let variants: Vec<EngineVariant> = match &args.engine_filter {
+    let mut variants: Vec<EngineVariant> = match &args.engine_filter {
         Some(keep) => variants
             .into_iter()
             .filter(|v| keep.iter().any(|k| k.eq_ignore_ascii_case(v.label())))
@@ -663,11 +670,31 @@ fn main() -> BenchResult {
         StoreFilter::All => vec![StorageBackend::Nvme, StorageBackend::S3],
     };
 
+    let hosts = args.only_suite.as_deref() == Some("hosts");
+    let host_queries;
+    let hits_queries = if hosts {
+        if !args.first_batch {
+            return Err("--only hosts requires --first-batch".into());
+        }
+        if let Some(order) = &args.engine_filter {
+            variants.sort_by_key(|v| order.iter().position(|k| k.eq_ignore_ascii_case(v.label())));
+        }
+        host_queries = include_str!("../../../scripts/evidence_hosts.tsv")
+            .lines()
+            .map(|line| {
+                let (id, sql) = line.split_once('\t').ok_or("missing host query label")?;
+                Ok(SqlQuerySpec { id, sql })
+            })
+            .collect::<BenchResult<Vec<_>>>()?;
+        host_queries.as_slice()
+    } else {
+        CLICKBENCH_QUERIES
+    };
     let tpch_query_specs = build_tpch_query_specs(args.sf);
     let run_tpch = args.only_suite.as_deref().is_none_or(|s| s == "tpch")
         && tpch_query_specs.iter().any(|q| args.matches_query(q.id));
-    let run_cb = args.only_suite.as_deref().is_none_or(|s| s == "clickbench")
-        && CLICKBENCH_QUERIES.iter().any(|q| args.matches_query(q.id));
+    let run_cb = (hosts || args.only_suite.as_deref().is_none_or(|s| s == "clickbench"))
+        && hits_queries.iter().any(|q| args.matches_query(q.id));
 
     for &backend in &backends {
         if run_tpch {
@@ -686,10 +713,10 @@ fn main() -> BenchResult {
         if run_cb {
             let cb_slice = std::slice::from_ref(&datasets.clickbench_hits);
             rt.block_on(run_suite(
-                "ClickBench",
+                if hosts { "Hosts" } else { "ClickBench" },
                 args.sf,
                 cb_slice,
-                CLICKBENCH_QUERIES,
+                hits_queries,
                 &variants,
                 backend,
                 &abs_cache_dir,
@@ -773,7 +800,7 @@ async fn run_suite(
     );
 
     if args.first_batch {
-        if !matches!(variants.first(), Some(EngineVariant::DfParquet)) || variants.len() < 2 {
+        if !variants.contains(&EngineVariant::DfParquet) || variants.len() < 2 {
             return Err("--first-batch requires df-parquet and at least one comparison".into());
         }
         for q in queries.iter().filter(|q| args.matches_query(q.id)) {
@@ -1155,6 +1182,49 @@ fn print_partition_rows(plan: &dyn ExecutionPlan, depth: usize) {
     }
 }
 
+// These queries have one source each. Verify the intended operator ran
+// even if a fallback would have produced the same values.
+fn host_metrics(plan: &dyn ExecutionPlan, query: &str) -> BenchResult<String> {
+    let mut source = plan;
+    while let Some(child) = source.children().into_iter().next() {
+        source = child.as_ref();
+    }
+    let expected = if query == "H-MIXED" {
+        "ScandalAggExec"
+    } else {
+        "ScandalExec"
+    };
+    if source.name() != expected {
+        return Err(format!("{query} expected {expected}, got {}", source.name()).into());
+    }
+    if query != "H-TOPK" {
+        return Ok(String::new());
+    }
+    let scan = (source as &dyn std::any::Any)
+        .downcast_ref::<ScandalExec>()
+        .ok_or("missing scan")?;
+    let [filter] = scan.dynamic_filters() else {
+        return Err("expected a single Top-K dynamic filter".into());
+    };
+    // The initial TRUE placeholder already has a generation. Only a
+    // snapshot referring to the ordering column demonstrates publication.
+    let bound = snapshot_physical_expr(Arc::clone(filter))?;
+    let published = collect_columns(&bound)
+        .iter()
+        .any(|col| col.name() == "event_time");
+    let rows = scan
+        .metrics()
+        .and_then(|m| m.output_rows())
+        .ok_or("missing scan rows")?;
+    let zones = extract_scandal_plan_metrics(scan)
+        .scan
+        .ok_or("missing zone metrics")?
+        .dynamic_zones_pruned;
+    Ok(format!(
+        " published={published} scan_rows={rows} dynamic_zones={zones}"
+    ))
+}
+
 impl EngineContext {
     async fn measure_first_batch(
         &self,
@@ -1228,9 +1298,15 @@ impl EngineContext {
                     m.gets, m.heads, m.bytes, m.max_in_flight, args.cached_head
                 )
             });
+            let metrics =
+                if args.only_suite.as_deref() == Some("hosts") && self.variant.uses_opt_rules() {
+                    host_metrics(plan.as_ref(), query.id)?
+                } else {
+                    String::new()
+                };
             println!(
                 "latency store={} query={} engine={engine} state={state} iter={iteration} \
-                 plan_ms={plan_ms:.3} first_ms={first_ms} final_ms={final_ms:.3} rows={rows}{physical}",
+                 plan_ms={plan_ms:.3} first_ms={first_ms} final_ms={final_ms:.3} rows={rows}{physical}{metrics}",
                 backend.label(),
                 query.id,
             );
@@ -1345,7 +1421,7 @@ fn verify_batches_parity(
 ) -> BenchResult {
     if expected.num_rows() != actual.num_rows() {
         return Err(format!(
-            "[{qid}] {engine_label} row count mismatch vs df-parquet: expected {}, got {}",
+            "[{qid}] {engine_label} row count mismatch vs reference: expected {}, got {}",
             expected.num_rows(),
             actual.num_rows()
         )
@@ -1353,7 +1429,7 @@ fn verify_batches_parity(
     }
     if expected.num_columns() != actual.num_columns() {
         return Err(format!(
-            "[{qid}] {engine_label} column count mismatch vs df-parquet: expected {}, got {}",
+            "[{qid}] {engine_label} column count mismatch vs reference: expected {}, got {}",
             expected.num_columns(),
             actual.num_columns()
         )

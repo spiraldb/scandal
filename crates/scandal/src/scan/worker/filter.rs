@@ -1,11 +1,16 @@
 //! Static & dynamic filter stepping, dictionary pushdown cache, and pre-filter evidence waves.
 
-use super::evidence::FieldWave;
+mod bind;
+mod offers;
+use super::evidence::{FieldWave, Resident};
 use super::reads::ReadDependencies;
 use super::*;
-use crate::scan::compute::should_use_full_span;
+use crate::scan::compute::{LiveInputs, should_use_full_span};
 use crate::scan::planner::evaluation::{DictionaryInput, Evaluation};
 use crate::scan::planner::fields::FieldDemand;
+pub(super) use bind::{BoundFields, Prepared};
+use bind::{DictionaryValues, Exact};
+pub(super) use offers::{Admission, Offers};
 
 impl ScanWorker {
     pub(super) fn lookup_dict_filter_cache(
@@ -104,22 +109,54 @@ impl ScanWorker {
         self.start_field_wave(wave, execution, order, 0, active_rows, ReadBuffers::empty())
     }
 
+    pub(super) fn accept_filter(&mut self, prepared: Prepared) -> VortexResult<()> {
+        let Prepared {
+            mut execution,
+            order,
+            step,
+            active_rows,
+            buffers,
+            exact,
+        } = prepared;
+        // A new predicate snapshot invalidates proof-derived scope and
+        // cached answers. A physical column binding remains usable. The
+        // code evaluator already refreshes its mask against the live version.
+        let stale_mask = matches!(&exact, Exact::Dictionary(_, DictionaryValues::Cached(cached))
+            if cached.dyn_gen != self.conjunct_dyn_gen(order[step]));
+        if self.revalidate_satisfaction(&mut execution.satisfaction_by_slot) || stale_mask {
+            execution.morsel.live_rows = active_rows;
+            return self.rerun_invalidated_dynamic_filter(execution, &buffers);
+        }
+        self.advance_bound(execution, order, step, active_rows, &buffers, Some(exact))
+    }
+
     /// The cursor only orders attempts. A declined strategy does not
     /// discharge the predicate. Projection derives its own inputs from
     /// the remaining proofs, including attempts before this cursor.
     pub(super) fn advance_filter_step(
+        &mut self,
+        execution: MorselExecution,
+        order: Vec<usize>,
+        step: usize,
+        active_rows: RowSet,
+        buffers: &ReadBuffers,
+    ) -> VortexResult<()> {
+        self.advance_bound(execution, order, step, active_rows, buffers, None)
+    }
+
+    fn advance_bound(
         &mut self,
         mut execution: MorselExecution,
         order: Vec<usize>,
         mut step: usize,
         mut active_rows: RowSet,
         buffers: &ReadBuffers,
+        mut prepared: Option<Exact>,
     ) -> VortexResult<()> {
         if !self.resolve_dynamic_snapshots_on_morsel(&mut execution) {
             return Ok(());
         }
         let program = Arc::clone(self.planner.request.program());
-        let decode_cols = FieldDemand::payload(&program, &execution.morsel);
 
         while step < order.len() {
             let c_idx = order[step];
@@ -129,6 +166,7 @@ impl ScanWorker {
                 .residuals(&execution.satisfaction_by_slot)
                 .covers(c_idx)
             {
+                prepared = None;
                 step += 1;
                 continue;
             }
@@ -157,136 +195,233 @@ impl ScanWorker {
                 }
             }
 
-            let is_struct_root = matches!(execution.morsel.plan.as_ref(), Plan::Struct { .. });
-            let (filter_fields, root_validity_plan) =
-                match Evaluation::bind(&execution.morsel.plan, conjunct)? {
-                    Evaluation::WithProjection => {
-                        step += 1;
-                        continue;
-                    }
-                    Evaluation::AsyncLeaf(node, predicate) => {
-                        let eval_rows = self
-                            .planner
-                            .residuals(&execution.satisfaction_by_slot)
-                            .outstanding(c_idx, &active_rows)
-                            .into_owned();
-                        let generation = self
-                            .planner
-                            .updates
-                            .get(c_idx)
-                            .and_then(Option::as_ref)
-                            .map(|updates| updates.version());
-                        let mut task =
-                            self.spawn_async_leaf_filter_task(node, eval_rows.clone(), predicate);
-                        // Keep immediate completions in this loop, including unsupported hooks.
-                        // Only a suspended filter needs to own the morsel and its continuation.
-                        let waker = Waker::from(Arc::clone(&self.wake_queue));
-                        match task.poll(&mut Context::from_waker(&waker))? {
-                            Poll::Pending => {
-                                self.slots.push(WorkerTask::PendingNodeTask {
-                                    estimated_bytes: buffers.total_bytes(),
-                                    pending: PendingNodeTask::AsyncLeafFilter {
-                                        generation,
+            let exact = if let Some(exact) = prepared.take() {
+                exact
+            } else {
+                let mut wave = FieldWave::default();
+                self.path_evidence(c_idx, &mut execution, &mut wave)?;
+                if !wave.is_empty() {
+                    return self.start_field_wave(
+                        wave,
+                        execution,
+                        order,
+                        step,
+                        active_rows,
+                        buffers.clone(),
+                    );
+                }
+                let eval_rows = self
+                    .planner
+                    .residuals(&execution.satisfaction_by_slot)
+                    .outstanding(c_idx, &active_rows)
+                    .into_owned();
+                if eval_rows.is_empty() {
+                    Selection::new(&active_rows, &mut execution.satisfaction_by_slot)
+                        .promote(c_idx);
+                    step += 1;
+                    continue;
+                }
+
+                // A cached bitmap can discharge this predicate before any filter reads.
+                if let Some((kv, key)) = self.bitmap_lookup(&mut execution, c_idx) {
+                    let active = Self::spawn_kv_lookup(
+                        &kv,
+                        key,
+                        KvLookupContinuation::MorselFilterBitmap {
+                            execution,
+                            order,
+                            step,
+                            c_idx,
+                            active_rows,
+                            carried_bufs: buffers.clone(),
+                        },
+                    );
+                    self.poll_pending_kv_slot(active, buffers.total_bytes())?;
+                    return Ok(());
+                }
+
+                let snapshot = self.compute_snapshot();
+                let direct = match execution.morsel.plan.as_ref() {
+                    Plan::Leaf(leaf) => leaf.has_fixed_inputs(),
+                    Plan::AsyncLeaf(_) => true,
+                    _ => false,
+                };
+                if !direct {
+                    let buffers = buffers.clone();
+                    return self.poll_resident(buffers.total_bytes(), move |io| {
+                        Box::pin(async move {
+                            let prepared = io
+                                .compute(move |_| {
+                                    let exact = Exact::bind(
+                                        &snapshot,
+                                        &execution,
+                                        c_idx,
+                                        &active_rows,
+                                        eval_rows,
+                                    )?;
+                                    Ok(Box::new(Prepared {
                                         execution,
                                         order,
                                         step,
                                         active_rows,
-                                        eval_rows,
-                                        carried_bufs: buffers.clone(),
-                                        task,
-                                    },
-                                });
+                                        buffers,
+                                        exact,
+                                    }))
+                                })
+                                .await?;
+                            Ok(Resident::Filter(prepared))
+                        })
+                    });
+                }
+                Exact::bind(&snapshot, &execution, c_idx, &active_rows, eval_rows)?
+            };
+            match exact {
+                Exact::WithProjection => {
+                    step += 1;
+                    continue;
+                }
+                Exact::AsyncLeaf(node, predicate) => {
+                    let eval_rows = self
+                        .planner
+                        .residuals(&execution.satisfaction_by_slot)
+                        .outstanding(c_idx, &active_rows)
+                        .into_owned();
+                    let generation = self
+                        .planner
+                        .updates
+                        .get(c_idx)
+                        .and_then(Option::as_ref)
+                        .map(|updates| updates.version());
+                    let mut task =
+                        self.spawn_async_leaf_filter_task(node, eval_rows.clone(), predicate);
+                    // Keep immediate completions in this loop, including unsupported hooks.
+                    // Only a suspended filter needs to own the morsel and its continuation.
+                    let waker = Waker::from(Arc::clone(&self.wake_queue));
+                    match task.poll(&mut Context::from_waker(&waker))? {
+                        Poll::Pending => {
+                            self.slots.push(WorkerTask::PendingNodeTask {
+                                estimated_bytes: buffers.total_bytes(),
+                                pending: PendingNodeTask::AsyncLeafFilter {
+                                    generation,
+                                    execution,
+                                    order,
+                                    step,
+                                    active_rows,
+                                    eval_rows,
+                                    carried_bufs: buffers.clone(),
+                                    task,
+                                },
+                            });
+                            return Ok(());
+                        }
+                        Poll::Ready(None) => {} // Leave the conjunct in the residual.
+                        Poll::Ready(Some(matched)) => {
+                            active_rows = self.apply_async_leaf_filter(
+                                &mut execution,
+                                c_idx,
+                                generation,
+                                &active_rows,
+                                &eval_rows,
+                                matched,
+                            );
+                            if active_rows.is_empty() {
+                                self.prune_morsel(execution);
                                 return Ok(());
                             }
-                            Poll::Ready(None) => {} // Leave the conjunct in the residual.
-                            Poll::Ready(Some(matched)) => {
-                                active_rows = self.apply_async_leaf_filter(
-                                    &mut execution,
-                                    c_idx,
-                                    generation,
-                                    &active_rows,
-                                    &eval_rows,
-                                    matched,
-                                );
-                                if active_rows.is_empty() {
-                                    self.prune_morsel(execution);
-                                    return Ok(());
-                                }
-                                if self.revalidate_satisfaction(&mut execution.satisfaction_by_slot)
-                                {
-                                    execution.morsel.live_rows = active_rows;
-                                    return self
-                                        .rerun_invalidated_dynamic_filter(execution, buffers);
-                                }
-                                if !self.resolve_dynamic_snapshots_on_morsel(&mut execution) {
-                                    return Ok(());
-                                }
+                            if self.revalidate_satisfaction(&mut execution.satisfaction_by_slot) {
+                                execution.morsel.live_rows = active_rows;
+                                return self.rerun_invalidated_dynamic_filter(execution, buffers);
+                            }
+                            if !self.resolve_dynamic_snapshots_on_morsel(&mut execution) {
+                                return Ok(());
                             }
                         }
-                        step += 1;
-                        continue;
                     }
-                    Evaluation::Fields { fields, validity } => (fields, validity),
-                };
-            let mut wave = FieldWave::default();
-            self.path_evidence(c_idx, &mut execution, &mut wave)?;
-            if !wave.is_empty() {
-                return self.start_field_wave(
-                    wave,
-                    execution,
-                    order,
-                    step,
-                    active_rows,
-                    buffers.clone(),
-                );
-            }
-            let eval_rows = self
-                .planner
-                .residuals(&execution.satisfaction_by_slot)
-                .outstanding(c_idx, &active_rows)
-                .into_owned();
-            if eval_rows.is_empty() {
-                Selection::new(&active_rows, &mut execution.satisfaction_by_slot).promote(c_idx);
-                step += 1;
-                continue;
-            }
-
-            let is_partial = eval_rows.len() < active_rows.len();
-
-            // A cached bitmap can discharge this predicate before any filter reads.
-            if let Some((kv, key)) = self.bitmap_lookup(&mut execution, c_idx) {
-                let active = Self::spawn_kv_lookup(
-                    &kv,
-                    key,
-                    KvLookupContinuation::MorselFilterBitmap {
+                    step += 1;
+                    continue;
+                }
+                Exact::Dictionary(
+                    DictionaryInput {
+                        target_path,
+                        top_col,
+                        ancestor_validities,
+                        codes_plan,
+                        values_plan,
+                        share_id,
+                    },
+                    values,
+                ) => {
+                    let val_reqs = match values {
+                        DictionaryValues::Cached(cached) => {
+                            return self.apply_cached_dict_values_step(
+                                execution,
+                                order,
+                                step,
+                                active_rows,
+                                target_path,
+                                top_col,
+                                ancestor_validities,
+                                codes_plan,
+                                share_id,
+                                cached,
+                                buffers,
+                            );
+                        }
+                        DictionaryValues::Reads(requests) => requests,
+                    };
+                    let (carried, missing_vals) = buffers.prepare_reads(val_reqs);
+                    if !missing_vals.is_empty() {
+                        return self.submit_filter_io(
+                            execution,
+                            MorselResumePoint::DictValues {
+                                order,
+                                step,
+                                active_rows,
+                                target_path,
+                                top_col,
+                                ancestor_validities,
+                                codes_plan,
+                                values_plan,
+                                share_id,
+                            },
+                            missing_vals,
+                            carried,
+                        );
+                    }
+                    return self.queue_dict_values_compute(
                         execution,
                         order,
                         step,
-                        c_idx,
                         active_rows,
-                        carried_bufs: buffers.clone(),
-                    },
-                );
-                self.poll_pending_kv_slot(active, buffers.total_bytes())?;
-                return Ok(());
-            }
+                        target_path,
+                        top_col,
+                        ancestor_validities,
+                        codes_plan,
+                        values_plan,
+                        share_id,
+                        carried,
+                    );
+                }
 
-            if !is_partial
-                && let [(field, _, _)] = filter_fields.as_slice()
-                && let Some(DictionaryInput {
+                Exact::Codes {
                     target_path,
                     top_col,
                     ancestor_validities,
                     codes_plan,
-                    values_plan,
                     share_id,
-                }) = self
-                    .planner
-                    .dictionary_input(&execution, c_idx, *field, &active_rows)?
-            {
-                if let Some(cached) = self.lookup_dict_filter_cache(share_id, &values_plan, c_idx) {
-                    return self.apply_cached_dict_values_step(
-                        execution,
+                    cached,
+                    scope,
+                    reads,
+                } => {
+                    let kv_store_meta = self.build_filter_bitmap_store_meta(
+                        &execution,
+                        c_idx,
+                        &scope,
+                        scope.len() < active_rows.len(),
+                        ReadDependencies::bytes(&reads),
+                    );
+                    let (carried, missing) = buffers.prepare_reads(reads);
+                    let resume = MorselResumePoint::DictCodes {
                         order,
                         step,
                         active_rows,
@@ -296,261 +431,38 @@ impl ScanWorker {
                         codes_plan,
                         share_id,
                         cached,
-                        buffers,
-                    );
-                }
-                let val_rows = values_plan.dictionary_value_rows()?;
-                let mut val_reqs = Vec::new();
-                execution.collect_reads(
-                    self.planner.request.program(),
-                    &values_plan,
-                    &val_rows,
-                    &mut val_reqs,
-                )?;
-                let (carried, mut missing_vals) = buffers.prepare_reads(val_reqs);
-                if !missing_vals.is_empty() {
-                    let fused = self.maybe_fuse_late_mat_reads(
-                        &mut execution,
-                        &decode_cols,
-                        &order,
-                        step,
-                        &active_rows,
-                        &carried,
-                        Some((&codes_plan, &ancestor_validities)),
-                        &mut missing_vals,
-                    );
-                    if fused {
-                        self.flush_telemetry();
+                        kv_store_meta,
+                    };
+                    if missing.is_empty() {
+                        return self.resume_morsel(execution, resume, carried);
                     }
-                    return self.submit_io(
-                        execution,
-                        MorselResumePoint::DictValues {
+                    return self.submit_filter_io(execution, resume, missing, carried);
+                }
+                Exact::Fields(binding, requests) => {
+                    let (carried, missing) = buffers.prepare_reads(requests);
+                    if missing.is_empty() {
+                        return self.queue_bound_filter(
+                            execution,
                             order,
                             step,
                             active_rows,
-                            target_path,
-                            top_col,
-                            ancestor_validities,
-                            codes_plan,
-                            values_plan,
-                            share_id,
+                            carried,
+                            binding,
+                        );
+                    }
+                    return self.submit_filter_io(
+                        execution,
+                        MorselResumePoint::Filter {
+                            order,
+                            step,
+                            active_rows,
+                            binding: Box::new(binding),
                         },
-                        missing_vals,
+                        missing,
                         carried,
                     );
                 }
-                return self.queue_dict_values_compute(
-                    execution,
-                    order,
-                    step,
-                    active_rows,
-                    target_path,
-                    top_col,
-                    ancestor_validities,
-                    codes_plan,
-                    values_plan,
-                    share_id,
-                    carried,
-                );
             }
-
-            // Bind physical reads for the exact evaluation.
-            let morsel_rows = execution
-                .morsel
-                .plan
-                .require_exact_physical_rows("morsel filters")?;
-            let use_full_span = !is_partial
-                && should_use_full_span(
-                    &execution,
-                    &program,
-                    conjunct,
-                    is_struct_root,
-                    root_validity_plan.as_ref(),
-                    &filter_fields,
-                    &active_rows,
-                    morsel_rows,
-                );
-            let full_rows = use_full_span.then(|| RowSet::from_range(0..morsel_rows));
-            let mut col_needs_full: Vec<bool> = Vec::with_capacity(filter_fields.len());
-            let mut reqs = Vec::new();
-            for (id, child, child_masks) in &filter_fields {
-                if let Some(full_rs) = &full_rows {
-                    col_needs_full.push(true);
-                    let slot = program.slot_for_field_id(*id);
-                    if execution
-                        .decode_cache
-                        .col_cache
-                        .get_full(slot, morsel_rows)
-                        .is_none()
-                    {
-                        let field_plan_path = PlanPath::root_field(id.0);
-                        execution.collect_reads_at_plan_path(
-                            self.planner.request.program(),
-                            child,
-                            full_rs,
-                            child_masks,
-                            &field_plan_path,
-                            None,
-                            &mut reqs,
-                        )?;
-                    }
-                    continue;
-                }
-                let is_full_child = child_masks.iter().any(FieldMask::matches_all);
-                let root_dtype = execution.morsel.plan.dtype();
-                let in_decode = decode_cols.contains_in_dtype(*id, root_dtype);
-                // A later predicate on this field may have a different
-                // unresolved subset. Its demand cannot justify reading rows
-                // already proven for both. Only the payload needs all survivors.
-                let read_full = !is_partial || (is_full_child && in_decode);
-                col_needs_full.push(read_full);
-                let target_rows = if read_full { &active_rows } else { &eval_rows };
-                let slot = program.slot_for_field_id(*id);
-                if !execution.decode_cache.col_cache.has(slot, target_rows)
-                    && (!is_partial || !execution.decode_cache.col_cache.has(slot, &active_rows))
-                {
-                    let field_plan_path = PlanPath::root_field(id.0);
-                    execution.collect_reads_at_plan_path(
-                        self.planner.request.program(),
-                        child,
-                        target_rows,
-                        child_masks,
-                        &field_plan_path,
-                        None,
-                        &mut reqs,
-                    )?;
-                }
-            }
-            if let Some(vp) = &root_validity_plan {
-                let val_plan_path = PlanPath::root_validity();
-                execution.collect_reads_at_plan_path(
-                    self.planner.request.program(),
-                    vp,
-                    &eval_rows,
-                    &[FieldMask::All],
-                    &val_plan_path,
-                    None,
-                    &mut reqs,
-                )?;
-            }
-
-            let filter_req_bytes: u64 = reqs
-                .iter()
-                .map(|r| u64::try_from(r.target.read.len()).unwrap_or(u64::MAX))
-                .fold(0_u64, u64::saturating_add);
-            let (carried, mut missing) = buffers.prepare_reads(reqs);
-            if !missing.is_empty() {
-                let fused = self.maybe_fuse_late_mat_reads(
-                    &mut execution,
-                    &decode_cols,
-                    &order,
-                    step,
-                    &active_rows,
-                    &carried,
-                    None,
-                    &mut missing,
-                );
-                if fused {
-                    self.flush_telemetry();
-                }
-                return self.submit_io(
-                    execution,
-                    MorselResumePoint::Filter {
-                        order,
-                        step,
-                        active_rows,
-                    },
-                    missing,
-                    carried,
-                );
-            }
-
-            // Check if any filter column has unresolved `Plan::List` offsets ready to decode.
-            let mut has_ready_list = false;
-            for ((id, child, child_masks), &read_full) in filter_fields.iter().zip(&col_needs_full)
-            {
-                let target_rows = if read_full { &active_rows } else { &eval_rows };
-                let slot = program.slot_for_field_id(*id);
-                if !execution.decode_cache.col_cache.has(slot, target_rows)
-                    && (!is_partial || !execution.decode_cache.col_cache.has(slot, &active_rows))
-                    && execution.has_ready_unresolved_lists_at_plan_path(
-                        self.planner.request.program(),
-                        child,
-                        target_rows,
-                        child_masks,
-                        &PlanPath::root_field(id.0),
-                        false,
-                        &carried,
-                    )?
-                {
-                    has_ready_list = true;
-                    break;
-                }
-            }
-            if !has_ready_list
-                && let Some(vp) = &root_validity_plan
-                && execution.has_ready_unresolved_lists_at_plan_path(
-                    self.planner.request.program(),
-                    vp,
-                    &eval_rows,
-                    &[FieldMask::All],
-                    &PlanPath::root_validity(),
-                    false,
-                    &carried,
-                )?
-            {
-                has_ready_list = true;
-            }
-            if has_ready_list {
-                let estimated_bytes = carried.total_bytes();
-                let work = ReadyCompute::new(
-                    self.compute_snapshot(),
-                    execution,
-                    carried,
-                    MorselOperation::ResolveFilterLists {
-                        order,
-                        step,
-                        active_rows,
-                        eval_rows,
-                        is_partial,
-                        root_validity_plan,
-                        filter_fields,
-                        col_needs_full,
-                    },
-                );
-                self.push_ready_compute(work, estimated_bytes);
-                return Ok(());
-            }
-
-            // Hand pure-CPU filter decode + evaluation back to the host as `ReadyCompute`!
-            let kv_store_meta = self.build_filter_bitmap_store_meta(
-                &execution,
-                c_idx,
-                &eval_rows,
-                is_partial,
-                filter_req_bytes,
-            );
-            let estimated_bytes = carried.total_bytes();
-            let work = ReadyCompute::new(
-                self.compute_snapshot(),
-                execution,
-                carried,
-                MorselOperation::FilterStep {
-                    order,
-                    step,
-                    active_rows,
-                    eval_rows,
-                    is_partial,
-                    is_struct_root,
-                    root_validity_plan,
-                    filter_fields,
-                    col_needs_full,
-                    use_full_span,
-                    kv_store_meta,
-                },
-            );
-            self.push_ready_compute(work, estimated_bytes);
-            return Ok(());
         }
 
         execution.morsel.live_rows = active_rows;
@@ -634,6 +546,17 @@ impl ScanWorker {
             .get(c_idx)
             .and_then(Option::as_ref)
             .is_some();
+        let residual = self.planner.residuals(&execution.satisfaction_by_slot);
+        let scope = residual.outstanding(c_idx, &active_rows);
+        let partial = scope.len() < active_rows.len();
+        let decode_cols = FieldDemand::payload(&program, &execution.morsel);
+        let live = LiveInputs::new(
+            &program,
+            &decode_cols,
+            residual,
+            Some(c_idx),
+            &execution.morsel.plan,
+        );
         if cached.val_mask.true_count() == 0 {
             self.registration.bindings.ewma.record(c_idx, 0, 1_000, 0);
             if is_dyn {
@@ -643,24 +566,24 @@ impl ScanWorker {
                     0,
                 );
             }
+            if partial {
+                let kept = live.apply_scoped_matches(
+                    &mut execution.decode_cache.col_cache,
+                    &active_rows,
+                    &scope,
+                    &RowSet::empty(),
+                );
+                Selection::new(&kept, &mut execution.satisfaction_by_slot).resolve(c_idx, None);
+                return self.advance_filter_step(execution, order, step + 1, kept, buffers);
+            }
             self.prune_morsel(execution);
             return Ok(());
         }
-        let root_dtype = execution.morsel.plan.dtype();
-        let decode_cols = FieldDemand::payload(&program, &execution.morsel);
-        let in_decode = col_mask_contains_path(&decode_cols, &target_path, root_dtype);
-        let still_needed = in_decode
-            || order[step + 1..].iter().any(|&next_c| {
-                execution
-                    .satisfaction_by_slot
-                    .get(next_c)
-                    .is_none_or(|s| !s.is_all())
-                    && col_mask_contains_path(
-                        &program.conjuncts[next_c].filter_cols,
-                        &target_path,
-                        root_dtype,
-                    )
-            });
+        let still_needed = crate::scan::compute::col_mask_contains_path(
+            &decode_cols,
+            &target_path,
+            execution.morsel.plan.dtype(),
+        ) || live.filter_path(top_col, &target_path);
         if cached.val_mask.all_true()
             && !WindowedPlan::dtype(&codes_plan).is_nullable()
             && ancestor_validities.is_empty()
@@ -681,65 +604,41 @@ impl ScanWorker {
                 .resolve(c_idx, is_dyn.then_some(cached.dyn_gen));
             return self.advance_filter_step(execution, order, step + 1, active_rows, buffers);
         }
-        let mut codes_reqs = Vec::new();
-        execution.collect_reads(
-            self.planner.request.program(),
-            &codes_plan,
-            &active_rows,
-            &mut codes_reqs,
-        )?;
-        for val_plan in &ancestor_validities {
-            execution.collect_reads(
-                self.planner.request.program(),
-                val_plan,
-                &active_rows,
-                &mut codes_reqs,
-            )?;
-        }
-        let codes_req_bytes: u64 = codes_reqs
-            .iter()
-            .map(|r| u64::try_from(r.target.read.len()).unwrap_or(u64::MAX))
-            .fold(0_u64, u64::saturating_add);
-        let kv_store_meta = self.build_filter_bitmap_store_meta(
-            &execution,
-            c_idx,
-            &active_rows,
-            false,
-            codes_req_bytes,
-        );
-        let (carried, mut missing_codes) = buffers.prepare_reads(codes_reqs);
-        if !missing_codes.is_empty() {
-            let fused = self.maybe_fuse_late_mat_reads(
-                &mut execution,
-                &decode_cols,
-                &order,
-                step,
-                &active_rows,
-                &carried,
-                None,
-                &mut missing_codes,
-            );
-            if fused {
-                self.flush_telemetry();
-            }
-        }
-        let resume_point = MorselResumePoint::DictCodes {
-            order,
-            step,
-            active_rows,
-            target_path,
-            top_col,
-            ancestor_validities,
-            codes_plan,
-            share_id,
-            cached,
-            kv_store_meta,
-        };
-        if missing_codes.is_empty() {
-            self.resume_morsel(execution, resume_point, carried)
-        } else {
-            self.submit_io(execution, resume_point, missing_codes, carried)
-        }
+        // Only a surviving mask can demand codes. Its selection may need
+        // page planning, including an independently encoded ancestor validity.
+        let scope = scope.into_owned();
+        let buffers = buffers.clone();
+        self.poll_resident(buffers.total_bytes(), move |io| {
+            Box::pin(async move {
+                let prepared = io
+                    .compute(move |_| {
+                        let mut reads = Vec::new();
+                        execution.collect_reads(&program, &codes_plan, &scope, &mut reads)?;
+                        for validity in &ancestor_validities {
+                            execution.collect_reads(&program, validity, &scope, &mut reads)?;
+                        }
+                        Ok(Box::new(Prepared {
+                            execution,
+                            order,
+                            step,
+                            active_rows,
+                            buffers,
+                            exact: Exact::Codes {
+                                target_path,
+                                top_col,
+                                ancestor_validities,
+                                codes_plan,
+                                share_id,
+                                cached,
+                                scope,
+                                reads,
+                            },
+                        }))
+                    })
+                    .await?;
+                Ok(Resident::Filter(prepared))
+            })
+        })
     }
 
     /// Estimates the live pipelined morsel concurrency (`>= 1`) sharing the object's transfer
@@ -774,291 +673,5 @@ impl ScanWorker {
         let unclaimed =
             u64::try_from(self.registration.frontier.unclaimed_work()).unwrap_or(u64::MAX);
         total.saturating_add(unclaimed).min(cap)
-    }
-
-    /// Use [`crate::kernel::LateMatCostGate`] to overlap later filters and payload reads with
-    /// the current filter. Only the original filter reads block this step.
-    /// Later steps plan their own demand if speculative data is unavailable.
-    #[expect(clippy::too_many_arguments)]
-    fn maybe_fuse_late_mat_reads(
-        &mut self,
-        execution: &mut MorselExecution,
-        decode_cols: &ColMask,
-        order: &[usize],
-        step: usize,
-        active_rows: &RowSet,
-        buffers: &ReadBuffers,
-        dict_codes: Option<(&Arc<Plan>, &[Arc<Plan>])>,
-        reads: &mut ReadDependencies,
-    ) -> bool {
-        if self.planner.request.program().is_unnest()
-            || reads.required().is_empty()
-            || execution.late_mat_recorded
-        {
-            return false;
-        }
-        let first_obj_id = reads.required()[0].target.object;
-        let profile = self
-            .registration
-            .scheduler
-            .latency_profile(first_obj_id)
-            .unwrap_or_else(ObjectLatencyProfile::in_memory);
-        let gate = self.registration.options.late_mat_gate;
-        match gate.mode {
-            crate::kernel::LateMaterializationMode::AlwaysLate => {
-                execution.late_mat_recorded = true;
-                self.stats.morsels_with_deferred_reads += 1;
-                return false;
-            }
-            crate::kernel::LateMaterializationMode::Adaptive
-                if !gate.can_consider_adaptive_fusion(profile) =>
-            {
-                execution.late_mat_recorded = true;
-                self.stats.morsels_with_deferred_reads += 1;
-                return false;
-            }
-            _ => {}
-        }
-        let mut observed_ppms: SmallVec<[Option<u64>; 8]> = SmallVec::new();
-        for &c_idx in order.get(step..).unwrap_or(&[]) {
-            Selection::new(active_rows, &mut execution.satisfaction_by_slot).promote(c_idx);
-            if self
-                .planner
-                .residuals(&execution.satisfaction_by_slot)
-                .covers(c_idx)
-            {
-                continue;
-            }
-            observed_ppms.push(self.registration.bindings.ewma.selectivity_ppm(c_idx, 0));
-        }
-        let row_sel_ppm = gate.combined_selectivity_ppm(&observed_ppms);
-        let remaining_conjuncts = observed_ppms.len().saturating_sub(1) as u64;
-        let decode_col_count = decode_cols
-            .indices()
-            .map(<[_]>::len)
-            .or_else(|| decode_cols.field_masks().map(<[_]>::len))
-            .unwrap_or(1) as u64;
-        let remaining_cols = remaining_conjuncts.saturating_add(decode_col_count).max(1);
-        let remaining_bytes = active_rows
-            .len()
-            .saturating_mul(8)
-            .saturating_mul(remaining_cols);
-        let step_sel_ppm = observed_ppms.first().copied().flatten().unwrap_or(500_000);
-        if gate.mode == crate::kernel::LateMaterializationMode::Adaptive
-            && profile.rtt_ns < gate.min_rtt_ns_for_fusion
-            && remaining_conjuncts == 0
-            && gate.should_short_circuit_nvme(&profile, remaining_bytes, row_sel_ppm)
-        {
-            execution.late_mat_recorded = true;
-            self.stats.morsels_with_deferred_reads += 1;
-            return false;
-        }
-
-        // Skip fusion when all projected/aggregated outputs can be answered without payload leaf reads
-        // (e.g. `COUNT(*)` with empty `decode_cols`).
-        if decode_cols.is_empty() && dict_codes.is_none() && remaining_conjuncts == 0 {
-            return false;
-        }
-
-        // A staged input keeps payload (including list previews) and dictionary
-        // codes on their normal path. Independent filter reads can still overlap
-        // this step, but only for rows on which each predicate remains unresolved.
-        let plan = &execution.morsel.plan;
-        let program = self.planner.request.program();
-        let decode_masks = masks_for_plan(plan, decode_cols);
-        let mut staged = ReadGoal::Collect.needs_stage(plan, &decode_masks);
-        let mut extra_filter_raw = Vec::new();
-        for &next_c in &order[step + 1..] {
-            let scope = self
-                .planner
-                .residuals(&execution.satisfaction_by_slot)
-                .outstanding(next_c, active_rows);
-            if scope.is_empty() {
-                continue;
-            }
-            let masks = masks_for_plan(plan, &program.conjuncts[next_c].filter_cols);
-            if ReadGoal::Decode.needs_stage(plan, &masks) {
-                staged = true;
-                continue;
-            }
-            ReadDependencies::collect_optional(&mut extra_filter_raw, |out| {
-                execution.collect_reads_with_masks(program, plan, &scope, &masks, true, out)
-            });
-        }
-        if !staged && let Some((codes_plan, ancestor_validities)) = dict_codes {
-            let siblings = extra_filter_raw.len();
-            ReadDependencies::collect_optional(&mut extra_filter_raw, |out| {
-                execution.collect_reads(program, codes_plan, active_rows, out)?;
-                for validity in ancestor_validities {
-                    execution.collect_reads(program, validity, active_rows, out)?;
-                }
-                Ok(())
-            });
-            // Keep the current dictionary first for latency profile selection.
-            extra_filter_raw.rotate_left(siblings);
-        }
-        let headroom_bytes = self.registration.scheduler.prefetch_headroom_bytes() as u64;
-        let pipelined_morsels = self.estimate_pipelined_wave_morsels();
-
-        let mut extra_payload_raw = Vec::new();
-        let mut list_cands = Vec::new();
-        if !staged && !decode_cols.is_empty() {
-            ReadDependencies::collect_optional(&mut extra_payload_raw, |out| {
-                execution.collect_reads_with_masks(
-                    program,
-                    plan,
-                    active_rows,
-                    &decode_masks,
-                    true,
-                    out,
-                )
-            });
-            if headroom_bytes != 0 {
-                ReadDependencies::collect_optional(&mut list_cands, |out| {
-                    execution.collect_speculative_list_candidates(
-                        program,
-                        &execution.morsel.plan,
-                        active_rows,
-                        decode_cols,
-                        out,
-                    )
-                });
-            }
-        }
-        let base_end = reads.required().len();
-        reads.extend_missing(extra_filter_raw, buffers);
-        let filter_end = reads.requests().len();
-        reads.extend_missing(extra_payload_raw, buffers);
-
-        // Gate each list on its additional element bytes at the expected selectivity.
-        let mut used_list_headroom = 0_u64;
-        for cand in list_cands {
-            let start = reads.requests().len();
-            reads.extend_missing(cand.reqs, buffers);
-            let added = &reads.requests()[start..];
-            let elem_bytes = ReadDependencies::bytes(added);
-            if elem_bytes == 0 {
-                reads.truncate(start);
-                continue;
-            }
-            let cand_obj = added[0].target.object;
-            let cand_profile = self
-                .registration
-                .scheduler
-                .latency_profile(cand_obj)
-                .unwrap_or_else(ObjectLatencyProfile::in_memory);
-            let expected_live = ((u128::from(cand.live_rows_len)
-                .saturating_mul(u128::from(row_sel_ppm)))
-                / 1_000_000) as u64;
-            let expected_live = expected_live.max(1).min(cand.list_row_count.max(1));
-            let rem_headroom = headroom_bytes.saturating_sub(used_list_headroom);
-            if gate
-                .evaluate_list_elements_prefetch(
-                    cand_profile,
-                    elem_bytes,
-                    expected_live,
-                    cand.list_row_count,
-                    cand.single_segment_elements,
-                    rem_headroom,
-                    pipelined_morsels,
-                )
-                .should_fuse()
-            {
-                used_list_headroom = used_list_headroom.saturating_add(elem_bytes);
-            } else {
-                reads.truncate(start);
-            }
-        }
-
-        if reads.optional().is_empty() {
-            if staged {
-                execution.late_mat_recorded = true;
-                self.stats.morsels_with_deferred_reads += 1;
-            }
-            return false;
-        }
-        let extra_filters = &reads.requests()[base_end..filter_end];
-        let payload = &reads.requests()[filter_end..];
-        let has_extra_filters = !extra_filters.is_empty();
-        let filter_extra_bytes = ReadDependencies::bytes(extra_filters);
-        let payload_only_bytes = ReadDependencies::bytes(payload);
-        let total_extra_bytes = filter_extra_bytes.saturating_add(payload_only_bytes);
-        let obj_id = payload
-            .first()
-            .or_else(|| extra_filters.first())
-            .map_or(first_obj_id, |r| r.target.object);
-        let profile = self
-            .registration
-            .scheduler
-            .latency_profile(obj_id)
-            .unwrap_or_else(ObjectLatencyProfile::in_memory);
-
-        let eval_bytes = if payload_only_bytes > 0 {
-            total_extra_bytes
-        } else {
-            filter_extra_bytes
-        };
-        let decision = gate.evaluate_pipelined(
-            profile,
-            eval_bytes,
-            active_rows.len(),
-            row_sel_ppm,
-            headroom_bytes,
-            pipelined_morsels,
-        );
-
-        if !staged && decision.should_fuse() {
-            if has_extra_filters {
-                execution.wave1_fused_filters = true;
-            }
-            execution.late_mat_recorded = true;
-            execution.wave1_fused_payload = true;
-            self.stats.morsels_offered_fused_reads += 1;
-            true
-        } else {
-            // Admit independent filters under the same policy even when an
-            // opaque child requires a later payload stage. In that case the
-            // initial decision already priced only the sibling filters.
-            let filters_fit = || {
-                let fits_wave = if staged {
-                    decision.should_fuse()
-                } else {
-                    gate.evaluate_pipelined(
-                        profile,
-                        filter_extra_bytes,
-                        active_rows.len(),
-                        row_sel_ppm,
-                        headroom_bytes,
-                        pipelined_morsels,
-                    )
-                    .should_fuse()
-                };
-                fits_wave
-                    || gate.should_fuse_filter_reads(
-                        step_sel_ppm,
-                        true,
-                        filter_extra_bytes,
-                        usize::try_from(pipelined_morsels).unwrap_or(usize::MAX),
-                        headroom_bytes,
-                    )
-            };
-            if has_extra_filters
-                && ((staged && decision.should_fuse())
-                    || (gate.mode == crate::kernel::LateMaterializationMode::Adaptive
-                        && filters_fit()))
-            {
-                reads.truncate(filter_end);
-                // Read-ahead is independent of permission to chain synchronous
-                // computation across the remaining predicates.
-                execution.wave1_fused_filters = !staged;
-            } else {
-                reads.truncate(base_end);
-            }
-            if staged || step == 0 {
-                execution.late_mat_recorded = true;
-                self.stats.morsels_with_deferred_reads += 1;
-            }
-            false
-        }
     }
 }

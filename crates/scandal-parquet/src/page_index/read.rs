@@ -24,11 +24,11 @@ use crate::ParquetRangeSlicer;
 
 /// The page indexes to read: `ColumnIndex` of `column_index_leaves` and `OffsetIndex` of
 /// `offset_index_leaves`, in each of `row_groups`.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct ChunkIndexes<'a> {
-    pub row_groups: &'a [usize],
-    pub column_index_leaves: &'a [usize],
-    pub offset_index_leaves: &'a [usize],
+#[derive(Debug)]
+pub(crate) struct ChunkIndexes {
+    pub row_groups: Vec<usize>,
+    pub column_index_leaves: Arc<[usize]>,
+    pub offset_index_leaves: Arc<[usize]>,
 }
 
 /// One serialized index of one column chunk.
@@ -40,7 +40,18 @@ struct Entry {
     range: Range<u64>,
 }
 
-impl ChunkIndexes<'_> {
+struct IndexRead {
+    entries: Vec<Entry>,
+    metadata: Arc<ParquetMetaData>,
+    tail: Option<(Range<u64>, Bytes)>,
+}
+
+enum IndexStep {
+    Ready(Arc<ParquetMetaData>),
+    Fetch(IndexRead, Vec<Range<u64>>),
+}
+
+impl ChunkIndexes {
     /// Reads these indexes of `metadata`'s file, registered as `object`, and returns `metadata`
     /// carrying them over the page indexes it already had; `metadata` itself when the footer
     /// locates none of them. Entries inside `tail`, bytes already read from the end of the file,
@@ -52,33 +63,60 @@ impl ChunkIndexes<'_> {
         tail: Option<&(Range<u64>, Bytes)>,
         io: &mut IoCx<'_>,
     ) -> VortexResult<Arc<ParquetMetaData>> {
-        let entries = self.entries(metadata);
-        if entries.is_empty() {
-            return Ok(Arc::clone(metadata));
-        }
-        let in_tail = |entry: &Entry| {
-            tail.is_some_and(|(range, _)| {
-                range.start <= entry.range.start && entry.range.end <= range.end
+        let metadata = Arc::clone(metadata);
+        let tail = tail.cloned();
+        let step = io
+            .compute(move |_| {
+                let entries = self.entries(&metadata);
+                if entries.is_empty() {
+                    return Ok(IndexStep::Ready(metadata));
+                }
+                let read = IndexRead {
+                    entries,
+                    metadata,
+                    tail,
+                };
+                let missing: Vec<_> = read
+                    .entries
+                    .iter()
+                    .filter(|entry| !read.in_tail(entry))
+                    .map(|entry| entry.range.clone())
+                    .collect();
+                if missing.is_empty() {
+                    return read.decode(Vec::new()).map(IndexStep::Ready);
+                }
+                Ok(IndexStep::Fetch(read, missing))
             })
-        };
-        let missing: Vec<Range<u64>> = entries
-            .iter()
-            .filter(|entry| !in_tail(entry))
-            .map(|entry| entry.range.clone())
-            .collect();
-        let mut fetched = if missing.is_empty() {
-            Vec::new()
-        } else {
-            ParquetRangeSlicer::fetch_ranges(object, &missing, FetchPriority::Pioneer, io).await?
+            .await?;
+        match step {
+            IndexStep::Ready(metadata) => Ok(metadata),
+            IndexStep::Fetch(read, missing) => {
+                let fetched =
+                    ParquetRangeSlicer::fetch_ranges(object, &missing, FetchPriority::Pioneer, io)
+                        .await?;
+                io.compute(move |_| read.decode(fetched)).await
+            }
         }
-        .into_iter();
+    }
+}
+
+impl IndexRead {
+    fn in_tail(&self, entry: &Entry) -> bool {
+        self.tail.as_ref().is_some_and(|(range, _)| {
+            range.start <= entry.range.start && entry.range.end <= range.end
+        })
+    }
+
+    fn decode(self, fetched: Vec<Bytes>) -> VortexResult<Arc<ParquetMetaData>> {
+        let mut fetched = fetched.into_iter();
+        let metadata = &self.metadata;
 
         let num_leaves = metadata.file_metadata().schema_descr().num_columns();
         let mut builder = PageIndexBuilder::try_new(metadata.num_row_groups(), num_leaves)
             .map_err(|e| vortex_err!("{e}"))?;
-        for entry in &entries {
-            let bytes = match tail {
-                Some((range, bytes)) if in_tail(entry) => {
+        for entry in &self.entries {
+            let bytes = match &self.tail {
+                Some((range, bytes)) if self.in_tail(entry) => {
                     let start = usize::try_from(entry.range.start - range.start)?;
                     let end = usize::try_from(entry.range.end - range.start)?;
                     bytes.slice(start..end)
@@ -104,17 +142,19 @@ impl ChunkIndexes<'_> {
                 .build(),
         ))
     }
+}
 
+impl ChunkIndexes {
     /// Every chosen index the footer locates, in file order.
     fn entries(&self, metadata: &ParquetMetaData) -> Vec<Entry> {
         let mut entries = Vec::new();
-        for &row_group in self.row_groups {
+        for &row_group in &self.row_groups {
             let Some(rg) = metadata.row_groups().get(row_group) else {
                 continue;
             };
             for (leaves, column_index) in [
-                (self.column_index_leaves, true),
-                (self.offset_index_leaves, false),
+                (&self.column_index_leaves, true),
+                (&self.offset_index_leaves, false),
             ] {
                 for &leaf in leaves.iter().filter(|&&leaf| leaf < rg.num_columns()) {
                     let chunk = rg.column(leaf);

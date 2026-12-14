@@ -17,6 +17,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use rustc_hash::{FxHashMap, FxHashSet};
+use smallvec::SmallVec;
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::min::Min;
 use vortex_array::arrays::bool::BoolArrayExt;
@@ -100,6 +101,9 @@ pub(crate) struct ScanProgram {
     pub(crate) slots: Arc<[FieldPath]>,
     slot_by_path: FxHashMap<FieldPath, SlotId>,
     slot_by_field_id: FxHashMap<FieldId, SlotId>,
+    /// Inverse of flat filter masks. A nested path or whole-root predicate
+    /// needs layout-specific matching, so leave that case unindexed.
+    field_consumers: Option<FxHashMap<FieldId, SmallVec<[usize; 1]>>>,
     /// `Some(col)` for a scalar aggregate where all measures are `Min`/`Max` on the
     /// exact same top-level `col` (enabling single-column extremal self-pruning).
     pub(crate) extremal_self_prune_col: Option<FieldId>,
@@ -281,6 +285,22 @@ impl ScanProgram {
             })
             .collect();
         masks.filter_cols = conjuncts.iter().map(|c| c.filter_cols.clone()).collect();
+        let field_consumers = if conjuncts.len() > 1 {
+            let mut consumers = FxHashMap::<FieldId, SmallVec<[usize; 1]>>::default();
+            masks
+                .filter_cols
+                .iter()
+                .enumerate()
+                .try_for_each(|(idx, cols)| {
+                    for &id in cols.indices()? {
+                        consumers.entry(id).or_default().push(idx);
+                    }
+                    Some(())
+                })
+                .map(|()| consumers)
+        } else {
+            None
+        };
         let dict_pushdown_only_paths = Self::compute_dict_pushdown_only_paths(&emit, &conjuncts);
         let dyn_updates = SharedDynamicUpdates(
             conjuncts
@@ -343,6 +363,7 @@ impl ScanProgram {
             slots: Arc::from(slots_vec),
             slot_by_path,
             slot_by_field_id,
+            field_consumers,
             extremal_self_prune_col,
             dict_pushdown_only_paths,
             dyn_updates,
@@ -715,6 +736,24 @@ impl ScanProgram {
                         .saturating_add(field_id.0),
                 )
             })
+    }
+
+    /// Inverse of slot_for_field_id. Nested slots have their own paths.
+    pub(crate) fn field_for_slot(&self, slot: SlotId) -> Option<FieldId> {
+        let index = slot.0.checked_sub(self.slots.len())?;
+        let field = self
+            .masks
+            .total_cols
+            .indices()
+            .and_then(|fields| fields.get(index).copied())
+            .unwrap_or_else(|| FieldId(index - self.slot_by_field_id.len()));
+        debug_assert_eq!(self.slot_for_field_id(field), slot);
+        Some(field)
+    }
+
+    pub(crate) fn field_consumers(&self, id: FieldId) -> Option<&[usize]> {
+        let consumers = self.field_consumers.as_ref()?;
+        Some(consumers.get(&id).map_or(&[], SmallVec::as_slice))
     }
 
     /// Normalizes `Select(Exclude)` into `Select(Include)` so `decode_morsel` can decode

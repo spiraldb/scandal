@@ -3,18 +3,19 @@
 use super::key_match::{KeyType, prune_chunk_zones_for_keys};
 use super::prereqs::{Answer, Prerequisites, Request};
 use super::{
-    ChunkRequest, CompositeKey, FileEntry, KeyChunkTask, MatchedKeyChunk, RandomProbe,
-    RandomProbeBatch, RandomProbePhase, RandomProbeProgress,
+    ChunkRequest, CompositeKey, FileEntry, KeyChunkTask, Payload, RandomProbe, RandomProbeBatch,
+    RandomProbePhase, RandomProbeProgress,
 };
-use crate::plan::{ColMask, FieldId, ReadBuffers, RowSet};
+use crate::plan::{ColMask, FieldId, RowSet};
 use crate::probe::projection::{ListResolution, ProjectionBatch, ProjectionPoll};
 use std::mem;
 use std::sync::Arc;
-use vortex_error::{VortexError, VortexResult, vortex_bail, vortex_err};
+use vortex_error::{VortexError, VortexResult, vortex_bail};
 
 #[derive(Default)]
 pub(super) struct KeyCandidates {
-    chunks: Vec<KeyChunkTask>,
+    tasks: Vec<KeyChunkTask>,
+    wave: ProjectionBatch,
     zones_touched: u64,
     zones_pruned: u64,
 }
@@ -28,11 +29,11 @@ pub(super) enum RandomOutput {
     ),
     Request(Vec<FileEntry>, Prerequisites, Request),
     Continue(Vec<FileEntry>, Prerequisites),
-    Rows(Vec<FileEntry>, usize, Vec<MatchedKeyChunk>),
+    Rows(Vec<FileEntry>, usize, Payload),
     Keys(Vec<FileEntry>, usize, KeyCandidates),
     Format(crate::plan::FormatReply),
     Lists(ListResolution),
-    Matches(usize, Vec<MatchedKeyChunk>, ReadBuffers),
+    Matches(usize, Payload),
     Batch(RandomProbeBatch),
 }
 
@@ -77,10 +78,13 @@ impl RandomProbe {
             RandomOutput::Lists(lists) => {
                 let wave = match &mut self.phase {
                     RandomProbePhase::FetchingKeyColumns { wave, .. }
-                    | RandomProbePhase::FetchingPayload { wave, .. } => wave,
+                    | RandomProbePhase::FetchingPayload {
+                        payload: Payload { wave, .. },
+                        ..
+                    } => wave,
                     _ => vortex_bail!("missing point probe projection"),
                 };
-                return wave.resume_lists(lists, &self.io_scope);
+                return wave.resume_lists(lists);
             }
             RandomOutput::InvalidWave(files, error) => {
                 // The input was rejected before discovery mutated the index.
@@ -105,35 +109,24 @@ impl RandomProbe {
                 self.files = files;
                 RandomProbePhase::Preparing(cursor)
             }
-            RandomOutput::Rows(files, wave_len, matches) => {
+            RandomOutput::Rows(files, wave_len, payload) => {
                 self.files = files;
-                self.stats.zones_touched += matches.len() as u64;
-                self.payload(wave_len, matches, ReadBuffers::empty())?
+                self.stats.zones_touched += payload.chunks.len() as u64;
+                RandomProbePhase::FetchingPayload { wave_len, payload }
             }
             RandomOutput::Keys(files, wave_len, candidates) => {
                 self.files = files;
                 self.stats.zones_touched += candidates.zones_touched;
                 self.stats.zones_pruned += candidates.zones_pruned;
-                let ks = self
-                    .key_schema
-                    .as_ref()
-                    .ok_or_else(|| vortex_err!("missing KeySchema"))?;
-                let mask = ColMask::from_indices(ks.key_cols.clone());
-                let mut wave = ProjectionBatch::default();
-                let mut tasks = Vec::with_capacity(candidates.chunks.len());
-                for chunk in candidates.chunks {
-                    let plan = &self.files[chunk.file_idx].chunks[chunk.chunk_idx].plan;
-                    let projection_id =
-                        wave.bind(plan, &chunk.candidate_rows, &mask, &self.io_scope)?;
-                    tasks.push((projection_id, chunk));
-                }
                 RandomProbePhase::FetchingKeyColumns {
                     wave_len,
-                    tasks,
-                    wave,
+                    tasks: candidates.tasks,
+                    wave: candidates.wave,
                 }
             }
-            RandomOutput::Matches(len, matches, buffers) => self.payload(len, matches, buffers)?,
+            RandomOutput::Matches(wave_len, payload) => {
+                RandomProbePhase::FetchingPayload { wave_len, payload }
+            }
             RandomOutput::Batch(batch) => {
                 let found = batch.found.true_count() as u64;
                 self.stats.waves_completed += 1;
@@ -154,18 +147,24 @@ impl RandomProbe {
     ) -> RandomProbeProgress {
         let files = mem::take(&mut self.files);
         self.phase = RandomProbePhase::Computing;
-        RandomProbeProgress::Compute(self.compute.issue(move |_| cursor.advance(files, answer)))
+        let columns = Arc::clone(&self.proj_cols);
+        RandomProbeProgress::Compute(
+            self.compute
+                .issue(move |_| cursor.advance(files, answer, &columns)),
+        )
     }
 
     pub(super) fn match_rows(
         files: &[FileEntry],
         requests: &[ChunkRequest],
-    ) -> Vec<MatchedKeyChunk> {
-        let mut tasks = Vec::new();
+        columns: &ColMask,
+    ) -> VortexResult<Payload> {
+        let mut payload = Payload::default();
         for group in requests.chunk_by(ChunkRequest::same_chunk) {
             let fi = group[0].file_idx;
             let ci = group[0].chunk_idx;
-            let deleted = &files[fi].chunks[ci].resolved_deleted;
+            let chunk = &files[fi].chunks[ci];
+            let deleted = &chunk.resolved_deleted;
             let mut unique_rows = Vec::with_capacity(group.len());
             let mut mappings = Vec::with_capacity(group.len());
             for request in group {
@@ -181,23 +180,24 @@ impl RandomProbe {
             if mappings.is_empty() {
                 continue;
             }
-            tasks.push(MatchedKeyChunk {
-                file_idx: fi,
-                chunk_idx: ci,
-                unique_local_rows: RowSet::from_sorted_unique_indices(unique_rows),
-                req_mappings: mappings,
-            });
+            payload.push(
+                &chunk.plan,
+                RowSet::from_sorted_unique_indices(unique_rows),
+                mappings,
+                columns,
+            )?;
         }
-        tasks
+        Ok(payload)
     }
 
     pub(super) fn prune_keys(
         files: &[FileEntry],
         columns: &[FieldId],
         keys: &[CompositeKey],
-    ) -> KeyCandidates {
+    ) -> VortexResult<KeyCandidates> {
         let mut result = KeyCandidates::default();
-        for (fi, file) in files.iter().enumerate() {
+        let mask = ColMask::from_indices(columns.to_vec());
+        for file in files {
             for ci in file.physical_order() {
                 let chunk = &file.chunks[ci];
                 let chunk_rows = chunk
@@ -229,14 +229,13 @@ impl RandomProbe {
                     continue;
                 }
 
-                result.chunks.push(KeyChunkTask {
-                    file_idx: fi,
-                    chunk_idx: ci,
+                let projection_id = result.wave.bind(&chunk.plan, live_cand_rows, &mask)?;
+                result.tasks.push(KeyChunkTask {
+                    projection_id,
                     candidates: cands,
-                    candidate_rows: live_cand_rows,
                 });
             }
         }
-        result
+        Ok(result)
     }
 }

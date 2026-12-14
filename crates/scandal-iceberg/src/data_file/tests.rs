@@ -328,7 +328,34 @@ fn manifest_pruned_file_reads_neither_data_nor_deletes() -> VortexResult<()> {
     let data = store.put(data_spec(&bytes), bytes);
     let dv_obj = store.put(dv_spec, dv);
     let req = request(&dtype, ROWS);
-    let planned = store.plan(&file, &req)?;
+    let file: Arc<dyn LazyNode> = Arc::new(file);
+    let scan = Scan::open(
+        Arc::new(Plan::Lazy(Arc::clone(&file))),
+        req.clone(),
+        ScanOrder::Unordered,
+    )?;
+    let mut worker = scan.worker();
+    let mut issued = false;
+    for _ in 0..32 {
+        match worker.step()? {
+            ScanWorkerProgress::Compute(work) => {
+                let result = std::thread::spawn(move || work.execute())
+                    .join()
+                    .map_err(|_| vortex_err!("manifest worker panicked"))??;
+                assert!(matches!(
+                    worker.step()?,
+                    ScanWorkerProgress::Blocked(_) | ScanWorkerProgress::Yield
+                ));
+                issued = true;
+                worker.complete(result)?;
+            }
+            ScanWorkerProgress::Yield => {}
+            ScanWorkerProgress::Done => break,
+            other => vortex_bail!("manifest rejection after issue={issued} produced {other:?}"),
+        }
+    }
+    assert!(issued && matches!(worker.step()?, ScanWorkerProgress::Done));
+    let planned = store.plan(file.as_ref(), &req)?;
     assert!(matches!(planned.plan.as_ref(), Plan::Empty { .. }));
     assert_eq!(
         store.scan_ids(planned.plan, req.clone())?,

@@ -16,7 +16,7 @@ pub(in crate::scan) const MIN_PENDING_BYTES: usize = 4096;
 
 // Bound the number of small payloads independently of bytes. Logical reads can
 // coalesce, so only the physical scheduler spends object or transport slots.
-const MAX_PIPELINED_TASKS: usize = 128;
+pub(in crate::scan) const MAX_PIPELINED_TASKS: usize = 128;
 
 /// Which obligation was advanced by the most recent successful claim.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

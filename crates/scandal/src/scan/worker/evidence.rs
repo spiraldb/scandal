@@ -1,5 +1,7 @@
 //! Bind evidence once and execute only the remaining operations.
 
+mod pricing;
+use pricing::Offer;
 mod resident;
 mod subtree;
 pub(super) use resident::{FieldWave, Resident};
@@ -7,10 +9,11 @@ mod sources;
 pub(super) use sources::Sources;
 
 use super::alternative::FilterReadRace;
-use super::opportunity::FilterInput;
+use super::opportunity::{FilterInput, InputPreview};
 use super::*;
 use crate::compile::evidence::ProofBatch;
 use crate::scan::EvidenceEvent;
+use crate::scan::EvidencePolicy;
 use crate::scan::planner::{CachedDynamicProofs, EvidenceBinding, EvidenceScope};
 use crate::scan::scheduling::BindingTrace;
 use crate::scan::scheduling::{Acquisition, EvidencePlan, EvidenceQueue, IndexProbe};
@@ -129,7 +132,9 @@ impl ScanWorker {
             };
             // Price already described inputs together before an intervening
             // CPU turn can publish reads. A preceding proof keeps its place.
-            if wave.fields.is_empty() && wave.pending.is_empty() {
+            // Only an empty path is already bound. A resident field used
+            // for pricing cannot establish its ancestor validity.
+            if path.parts().is_empty() && wave.fields.is_empty() && wave.pending.is_empty() {
                 let Some(leaf) = resolve_path_in_plan(&execution.morsel.plan, path)? else {
                     return Ok(());
                 };
@@ -223,23 +228,23 @@ impl PathCandidate {
     }
 }
 
-impl ScanWorker {
-    fn spawn_path_evidence(
+impl ComputeSnapshot {
+    fn path_offers(
         &self,
+        policy: EvidencePolicy,
         paths: impl IntoIterator<Item = DeferredPath>,
         execution: &mut MorselExecution,
         active_rows: &RowSet,
-    ) -> Option<(SmallVec<[PreFilterEvidenceTask; 1]>, usize)> {
+    ) -> Vec<(Offer, Sources, u64)> {
         for idx in 0..execution.satisfaction_by_slot.len() {
             Selection::new(active_rows, &mut execution.satisfaction_by_slot).promote(idx);
         }
-        let residuals = self.planner.residuals(&execution.satisfaction_by_slot);
+        let residuals = self.residuals(&execution.satisfaction_by_slot);
         // One regional page cannot cover a wave of outstanding filters.
         // Independent work can still justify acquiring several proofs together.
         let single_residual = residuals.remaining().nth(1).is_none();
 
-        let mut tasks = SmallVec::new();
-        let mut bytes = 0usize;
+        let mut offers = Vec::new();
         for DeferredPath {
             c_idx,
             sources,
@@ -251,27 +256,38 @@ impl ScanWorker {
             nullable_parent,
         } in paths
         {
-            if residuals.covers(c_idx)
-                || generation.is_some_and(|g| g != self.conjunct_dyn_gen(c_idx))
-            {
+            if residuals.covers(c_idx) || generation != self.generation(c_idx) {
                 continue;
             }
-            let Acquisition::Probe(plan) = binding.plan_path(
-                zones,
-                self.binding_trace(c_idx, true, generation),
-                |predicate| sources.lookup(predicate, |_| None),
-                || {
-                    self.evidence_cost_inputs(
-                        &execution.morsel.plan,
-                        &execution.morsel.subtree_context,
-                        &residuals.outstanding(c_idx, active_rows),
-                        FilterInput::Field {
-                            data: &data,
-                            can_race: single_residual && !nullable_parent,
-                        },
-                    )
-                },
-            ) else {
+            let lookup = sources.lookup(&binding.predicate, |_| None);
+            let offer = Offer::new(c_idx, generation, binding, zones, lookup, policy, |_| {
+                InputPreview::collect(
+                    &execution.morsel.plan,
+                    &residuals.outstanding(c_idx, active_rows),
+                    FilterInput::Field {
+                        data: &data,
+                        can_race: single_residual && !nullable_parent,
+                    },
+                )
+            });
+            offers.push((offer, sources, data_rows));
+        }
+        offers
+    }
+}
+
+impl ScanWorker {
+    fn spawn_path_evidence(
+        &self,
+        offers: Vec<(Offer, Sources, u64)>,
+        context: &SubtreeContext,
+    ) -> Option<(SmallVec<[PreFilterEvidenceTask; 1]>, usize)> {
+        let mut tasks = SmallVec::new();
+        let mut bytes = 0usize;
+        for (offer, sources, data_rows) in offers {
+            let c_idx = offer.idx;
+            let generation = offer.generation;
+            let Acquisition::Probe(plan) = offer.admit(self, context, true) else {
                 continue;
             };
             bytes = bytes.saturating_add(plan.deferred_bytes().unwrap_or(0));
@@ -309,7 +325,7 @@ impl ScanWorker {
                 let evidence_observer = evidence_observer.as_deref();
                 let mut ctx = ExecutionCtx::new(session);
                 let bounds = zones.as_ref().map(|(_, bounds)| bounds);
-                let source = zones.as_ref().map(|(source, _)| source.as_ref());
+                let source = zones.as_ref().map(|(source, _)| source);
                 let mut batch = zones.as_ref().map(|(source, bounds)| {
                     ProofBatch::new(
                         source.as_ref(),
@@ -323,16 +339,19 @@ impl ScanWorker {
                 let mut waited_for_cold = false;
                 for (idx, mut plan) in pending {
                     if waited_for_cold
-                        && !plan.reprice(
-                            io.scheduler(),
-                            source,
-                            competing.as_deref().and_then(FilterReadRace::peers),
-                            evidence_observer,
-                        )
+                        && !plan
+                            .reprice(
+                                io,
+                                source,
+                                || competing.as_deref().and_then(FilterReadRace::peers),
+                                evidence_observer,
+                            )
+                            .await?
                     {
                         continue;
                     }
                     waited_for_cold |= plan.deferred_bytes().is_some();
+                    let mut lookup = None;
                     let operation = async {
                         if let (Some(proof), Some(batch)) = (&plan.falsify, &mut batch) {
                             let mask = batch.eval(proof, io, &mut ctx).await?;
@@ -366,14 +385,7 @@ impl ScanWorker {
                                     id: plan.decision_id,
                                 });
                             }
-                            let result = probe
-                                .probe(row_range.clone(), io)
-                                .await?
-                                .within_child(row_range.end);
-                            if let Some(evidence_observer) = evidence_observer {
-                                evidence_observer.finish(plan.decision_id, &result);
-                            }
-                            progress.index(idx, result, plan.strength);
+                            lookup = Some(probe.probe(row_range.clone(), io).await?);
                         }
                         Ok(())
                     };
@@ -386,6 +398,26 @@ impl ScanWorker {
                         }
                     } else {
                         operation.await?;
+                    }
+                    // Settle the race before transferring accumulated proofs.
+                    // Dropping a losing operation cannot undo an earlier proof.
+                    if let Some(answer) = lookup {
+                        let rows = row_range.end;
+                        let id = plan.decision_id;
+                        let observe = evidence_observer.is_some();
+                        let (updated, event) = io
+                            .compute(move |_| {
+                                let answer = answer.within_child(rows);
+                                let event =
+                                    observe.then(|| EvidenceEvent::probe_finished(id, &answer));
+                                progress.index(idx, answer, plan.strength);
+                                Ok((progress, event))
+                            })
+                            .await?;
+                        progress = updated;
+                        if let (Some(observer), Some(event)) = (evidence_observer, event) {
+                            observer.emit(event);
+                        }
                     }
                     if progress.exhausted_in(bounds) {
                         break;

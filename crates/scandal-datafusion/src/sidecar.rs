@@ -6,7 +6,7 @@ use futures::future::BoxFuture;
 use parquet::bloom_filter::Sbbf;
 use rustc_hash::FxHashMap;
 use scandal::compile::MembershipClause;
-use scandal::format::IndexProbeCounters;
+use scandal::format::{IndexProbeCounters, IndexProbeSnapshot};
 use scandal::plan::{
     BoundExpression, EvidenceCost, FieldId, IndexEvidence, IoCx, Plan, RootIndex, RowSet,
     SecondaryIndex,
@@ -220,23 +220,33 @@ impl VortexZoneBloomIndex {
             .filter(|range| !range.rows.is_empty())
     }
 
-    /// The zones overlapping the table's rows `rows`, in row order, each clipped to `rows`.
+    /// Cost and execution must count clipped edge zones the same way.
+    fn zone_ranges(
+        &self,
+        rows: Range<u64>,
+    ) -> impl Iterator<Item = (&RangeBloomFilters, Range<u64>)> {
+        self.overlapping(rows.clone()).map(move |range| {
+            let start = rows.start.max(range.rows.start) - range.rows.start;
+            let end = rows.end.min(range.rows.end) - range.rows.start;
+            (range, start / self.zone_rows..end.div_ceil(self.zone_rows))
+        })
+    }
+
     fn zones_over(&self, rows: Range<u64>) -> impl Iterator<Item = ZoneSegment<'_>> {
         let z_rows = self.zone_rows;
-        self.overlapping(rows.clone()).flat_map(move |range| {
-            let start = rows.start.max(range.rows.start);
-            let end = rows.end.min(range.rows.end);
-            let first = (start - range.rows.start) / z_rows;
-            let last = (end - 1 - range.rows.start) / z_rows;
-            (first..=last).map(move |zone| {
-                let zone_start = range.rows.start + zone * z_rows;
-                ZoneSegment {
-                    range,
-                    zone: usize::try_from(zone).unwrap_or(usize::MAX),
-                    rows: zone_start.max(start)..zone_start.saturating_add(z_rows).min(end),
-                }
+        self.zone_ranges(rows.clone())
+            .flat_map(move |(range, zones)| {
+                let start = rows.start.max(range.rows.start);
+                let end = rows.end.min(range.rows.end);
+                zones.map(move |zone| {
+                    let zone_start = range.rows.start + zone * z_rows;
+                    ZoneSegment {
+                        range,
+                        zone: usize::try_from(zone).unwrap_or(usize::MAX),
+                        rows: zone_start.max(start)..zone_start.saturating_add(z_rows).min(end),
+                    }
+                })
             })
-        })
     }
 
     /// Configured zone row length.
@@ -323,9 +333,10 @@ impl SecondaryIndex for VortexBloomEvidenceSource {
     fn index_cost(&self, predicate: &BoundExpression) -> Option<EvidenceCost> {
         let clauses = self.sidecar.clauses(predicate);
         let mut filter_bytes = None::<u64>;
-        for zone in self.sidecar.index.zones_over(self.rows.clone()) {
+        for (range, zones) in self.sidecar.index.zone_ranges(self.rows.clone()) {
             for (column, _) in &clauses {
-                if let Some(&bytes) = zone.range.bytes_per_zone.get(column) {
+                if let Some(&unit) = range.bytes_per_zone.get(column) {
+                    let bytes = unit.saturating_mul(zones.end - zones.start);
                     filter_bytes = Some(filter_bytes.unwrap_or(0).saturating_add(bytes));
                 }
             }
@@ -344,47 +355,60 @@ impl SecondaryIndex for VortexBloomEvidenceSource {
         &self,
         conjunct: &BoundExpression,
         row_range: Range<u64>,
-        _io: &mut IoCx<'_>,
+        io: &mut IoCx<'_>,
     ) -> BoxFuture<'_, VortexResult<IndexEvidence>> {
-        let clauses = self.sidecar.clauses(conjunct);
-        if clauses.is_empty() || self.rows.is_empty() {
-            return Box::pin(async { Ok(IndexEvidence::Unknown) });
-        }
-
-        // The data's rows that no zone's filters rule out, in the data's own rows; rows no range
-        // covers survive.
         let start = self.rows.start;
-        let mut surviving = Vec::new();
         let request = start.saturating_add(row_range.start)
             ..start.saturating_add(row_range.end).min(self.rows.end);
         if request.is_empty() {
             return Box::pin(async { Ok(IndexEvidence::Unknown) });
         }
+        let sidecar = Arc::clone(&self.sidecar);
+        let predicate = conjunct.clone();
+        let probe = io.compute(move |_| Ok(sidecar.probe(&predicate, start, request)));
+        Box::pin(async move {
+            let (evidence, counts) = probe.await?;
+            self.sidecar.counters.record_probes(counts.probes);
+            self.sidecar.counters.record_pruned(counts.zones_pruned);
+            Ok(evidence)
+        })
+    }
+}
+
+impl BoundSidecar {
+    /// Preserve gaps between covered zones and return child-local rows.
+    fn probe(
+        &self,
+        predicate: &BoundExpression,
+        start: u64,
+        request: Range<u64>,
+    ) -> (IndexEvidence, IndexProbeSnapshot) {
+        let clauses = self.clauses(predicate);
+        let mut counts = IndexProbeSnapshot::default();
+        let mut surviving = Vec::new();
         let mut next = request.start;
-        let mut pruned_zones = 0_u64;
-        for zone in self.sidecar.index.zones_over(request.clone()) {
+        for zone in self.index.zones_over(request.clone()) {
             if clauses
                 .iter()
                 .any(|(id, _)| zone.range.columns.contains_key(id))
             {
-                self.sidecar.counters.record_probe();
+                counts.probes += 1;
             }
             if zone.falsified_by(&clauses) {
                 surviving.push(next - start..zone.rows.start - start);
                 next = zone.rows.end;
-                pruned_zones += 1;
+                counts.zones_pruned += 1;
             }
         }
         surviving.push(next - start..request.end - start);
 
-        let evidence = if pruned_zones > 0 {
-            self.sidecar.counters.record_pruned(pruned_zones);
+        let evidence = if counts.zones_pruned > 0 {
             surviving.retain(|rows| !rows.is_empty());
             IndexEvidence::Candidates(RowSet::from_ranges(surviving))
         } else {
             IndexEvidence::Unknown
         };
-        Box::pin(async move { Ok(evidence) })
+        (evidence, counts)
     }
 }
 

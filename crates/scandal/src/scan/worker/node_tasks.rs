@@ -242,10 +242,12 @@ impl ScanWorker {
 }
 
 // Local format work follows the continuation, unlike a stealable payload.
-// Visit every sibling because each may have stopped at a different read.
+// A sibling may finish while the host holds a reduction. Its reply only
+// becomes runnable when the selection can accept the next answer.
 impl WorkerTask {
     fn visit_nodes<T>(
         &self,
+        include_parked: bool,
         mut visit: impl FnMut(&crate::plan::NodeResources) -> Option<T>,
     ) -> Option<T> {
         match self {
@@ -253,9 +255,19 @@ impl WorkerTask {
                 PendingEvidence::Resident(task) => visit(&task.resources),
                 PendingEvidence::Retained(task) => visit(&task.resources),
                 PendingEvidence::Subtree { task, .. } => visit(&task.node.resources),
-                PendingEvidence::Fields { tasks, .. } => tasks
-                    .iter()
-                    .find_map(|field| visit(&field.task.node.resources)),
+                PendingEvidence::Fields {
+                    tasks, selection, ..
+                } => {
+                    if let FieldSelection::Applying(task) = selection {
+                        let found = visit(&task.resources);
+                        if found.is_some() || !include_parked {
+                            return found;
+                        }
+                    }
+                    tasks
+                        .iter()
+                        .find_map(|field| visit(&field.task.node.resources))
+                }
             },
             Self::PendingNodeTask { pending, .. } => match pending {
                 PendingNodeTask::Delete { task, .. } => visit(&task.resources),
@@ -271,17 +283,19 @@ impl WorkerTask {
     }
 
     pub(super) fn take_format_job(&self) -> Option<crate::plan::FormatJob> {
-        self.visit_nodes(|node| node.compute.as_ref()?.take())
+        self.visit_nodes(false, |node| node.compute.as_ref()?.take())
     }
 
     pub(super) fn has_runnable_node(&self) -> bool {
-        self.visit_nodes(|node| node.compute.as_ref()?.runnable().then_some(()))
-            .is_some()
+        self.visit_nodes(false, |node| {
+            node.compute.as_ref()?.runnable().then_some(())
+        })
+        .is_some()
     }
 
     pub(super) fn queued_format_jobs(&self) -> usize {
         let mut count = 0;
-        self.visit_nodes::<()>(|node| {
+        self.visit_nodes::<()>(false, |node| {
             count += node.compute.as_ref()?.ready();
             None
         });
@@ -290,7 +304,8 @@ impl WorkerTask {
 
     pub(super) fn sponsor(&self, wait: &Arc<InputWait>) -> bool {
         let mut active = false;
-        self.visit_nodes::<()>(|node| {
+        // Pending reads keep their sponsor while their sibling owns the selection.
+        self.visit_nodes::<()>(true, |node| {
             active |= node.sponsor(wait);
             None
         });

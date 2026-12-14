@@ -244,8 +244,14 @@ impl ScanWorker {
                     }
                 }
                 PendingEvidence::Fields {
-                    tasks, execution, ..
+                    tasks,
+                    execution,
+                    selection,
+                    ..
                 } => {
+                    if matches!(selection, FieldSelection::Applying(_)) {
+                        continue;
+                    }
                     for task in tasks {
                         if let Some(alt) = &task.task.filter_read_race {
                             alt.consider(&mut idle, &mut execution.morsel.subtree_context);

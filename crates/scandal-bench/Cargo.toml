@@ -129,6 +129,10 @@ path = "src/bin/r2_proxy.rs"
 name = "directory_bench"
 harness = false
 
+[[bench]]
+name = "predicate_scaling"
+harness = false
+
 [features]
 taxi-s3 = ["object_store/aws", "datafusion/math_expressions"]
 
