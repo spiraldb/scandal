@@ -27,8 +27,8 @@ pub struct ObjectLatencyProfile {
 }
 
 impl ObjectLatencyProfile {
-    /// Default cloud object-store (`S3` / `GCS` / `ADLS`) TTFB (`50 ms`).
-    pub const DEFAULT_OBJECT_STORE_RTT_NS: u64 = 50_000_000;
+    /// Default cloud object-store (`S3` / `GCS` / `ADLS`) TTFB (`30 ms`).
+    pub const DEFAULT_OBJECT_STORE_RTT_NS: u64 = 30_000_000;
     /// Default cloud object-store per-stream bandwidth (`100 MiB/s`).
     pub const DEFAULT_OBJECT_STORE_BW_BPS: u64 = 100 * 1024 * 1024;
 
@@ -58,7 +58,7 @@ impl ObjectLatencyProfile {
         Self::new(Self::DEFAULT_NVME_RTT_NS, Self::DEFAULT_NVME_BW_BPS)
     }
 
-    /// Preset for high-TTFB cloud object storage (`50 ms` RTT, `100 MiB/s` bandwidth).
+    /// Preset for high-TTFB cloud object storage (`30 ms` RTT, `100 MiB/s` bandwidth).
     #[must_use]
     pub const fn object_store() -> Self {
         Self::new(
@@ -80,7 +80,7 @@ impl ObjectLatencyProfile {
 
     /// Infers a conservative [`ObjectLatencyProfile`] from an optional [`CoalesceConfig`] when no
     /// explicit latency profile was attached to an [`crate::io::ObjectSpec`]:
-    /// - `max_gap_bytes >= 256 KiB` (cloud object store presets) -> [`Self::object_store()`] (`50 ms`, `100 MiB/s`)
+    /// - `max_gap_bytes >= 256 KiB` (cloud object store presets) -> [`Self::object_store()`] (`30 ms`, `100 MiB/s`)
     /// - `0 < max_gap_bytes < 256 KiB` (NVMe / point-probe presets) -> [`Self::nvme()`] (`50 µs`, `3 GiB/s`)
     /// - `None` or `max_gap_bytes == 0` (in-memory / custom test mocks) -> [`Self::in_memory()`] (`0 ns`)
     #[must_use]
@@ -458,7 +458,7 @@ impl LateMatCostGate {
     /// together, a dependent Wave-2 round-trip (`profile.rtt_ns`) is amortized across the `W`
     /// morsels (`effective_rtt_ns = rtt_ns / W`), whereas `expected_saved_bytes` is paid on every
     /// morsel:
-    /// - Small payloads (`<= ~512 KiB` on `50 ms / 100 MiB/s` S3) fuse into **1-RTT** immediately
+    /// - Small payloads (`<= ~512 KiB` on `30 ms / 100 MiB/s` S3) fuse into **1-RTT** immediately
     ///   even on `8`-way multi-morsel waves and cold Morsel 0 (`1.0%` prior)!
     /// - Moderate selectivity (`>= 15–20%`) collapses `expected_saved_bytes -> ~0`, fusing even
     ///   multi-MiB payloads into **1-RTT** across multi-morsel waves!
@@ -685,33 +685,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn s3_50ms_fuses_moderate_selectivity_and_small_payload_but_defers_selective_large_payload() {
+    fn s3_30ms_fuses_moderate_selectivity_and_small_payload_but_defers_selective_large_payload() {
         let gate = LateMatCostGate::new();
-        let s3 = ObjectLatencyProfile::object_store(); // 50 ms RTT, 100 MiB/s -> 5 MiB breakeven
+        let s3 = ObjectLatencyProfile::object_store(); // 30 ms RTT, 100 MiB/s -> 3 MiB breakeven
         let nvme = ObjectLatencyProfile::nvme(); // 50 µs RTT, 3 GiB/s
         let mem = ObjectLatencyProfile::in_memory(); // 0 ns RTT
         let headroom = 64 * 1024 * 1024;
 
-        // 1. Moderate selectivity (20% = 200,000 ppm) on 50 ms S3 with 2 MiB payload -> 1-RTT wins
+        // 1. Moderate selectivity (20% = 200,000 ppm) on 30 ms S3 with 2 MiB payload -> 1-RTT wins
         //    even across an 8-way pipelined morsel wave!
         let d_mod = gate.evaluate_pipelined(s3, 2 * 1024 * 1024, 8_192, 200_000, headroom, 8);
         assert!(
             d_mod.should_fuse(),
-            "20% selectivity on 50 ms S3 must fuse into 1-RTT even at 8-way wave concurrency: {d_mod:?}"
+            "20% selectivity on 30 ms S3 must fuse into 1-RTT even at 8-way wave concurrency: {d_mod:?}"
         );
 
-        // 2. Small payload (256 KiB) on 50 ms S3 on cold Morsel 0 (`None` EWMA -> 1.0% prior)
+        // 2. Small payload (256 KiB) on 30 ms S3 on cold Morsel 0 (`None` EWMA -> 1.0% prior)
         //    even across an 8-way pipelined morsel wave -> 1-RTT wins immediately from Morsel 0!
         let cold_ppm = gate.combined_selectivity_ppm(&[None, None]);
         assert_eq!(cold_ppm, 10_000);
         let d_small = gate.evaluate_pipelined(s3, 256 * 1024, 8_192, cold_ppm, headroom, 8);
         assert!(
             d_small.should_fuse(),
-            "256 KiB payload on 50 ms S3 must fuse from cold Morsel 0: {d_small:?}"
+            "256 KiB payload on 30 ms S3 must fuse from cold Morsel 0: {d_small:?}"
         );
 
         // 3. Highly selective request (1.0% = 10,000 ppm AND 0.1% = 1,000 ppm) with large 2 MiB
-        //    payload across an 8-way pipelined wave on 50 ms S3 -> stays 2-RTT from Morsel 0!
+        //    payload across an 8-way pipelined wave on 30 ms S3 -> stays 2-RTT from Morsel 0!
         let d_sel_1pct = gate.evaluate_pipelined(s3, 2 * 1024 * 1024, 8_192, 10_000, headroom, 8);
         assert!(
             !d_sel_1pct.should_fuse(),
@@ -720,10 +720,10 @@ mod tests {
         let d_sel_large = gate.evaluate(s3, 6 * 1024 * 1024, 8_192, 1_000, headroom);
         assert!(
             !d_sel_large.should_fuse(),
-            "0.1% selective request with 6 MiB payload on 50 ms S3 must stay 2-RTT: {d_sel_large:?}"
+            "0.1% selective request with 6 MiB payload on 30 ms S3 must stay 2-RTT: {d_sel_large:?}"
         );
 
-        // 4. Zero-match EWMA (`0 ppm`) with 6 MiB payload on 50 ms S3 -> 2-RTT wins (0 payload I/O)!
+        // 4. Zero-match EWMA (`0 ppm`) with 6 MiB payload on 30 ms S3 -> 2-RTT wins (0 payload I/O)!
         let d_zero = gate.evaluate(s3, 6 * 1024 * 1024, 8_192, 0, headroom);
         assert!(!d_zero.should_fuse());
 
@@ -764,7 +764,7 @@ mod tests {
     #[test]
     fn differential_cost_oracle_monotonicity_across_skewed_selectivities() {
         let gate = LateMatCostGate::new().with_max_fused_payload_bytes(64 * 1024 * 1024);
-        let profile = ObjectLatencyProfile::new(50_000_000, 100 * 1024 * 1024);
+        let profile = ObjectLatencyProfile::object_store();
         let headroom = 128 * 1024 * 1024;
         // Skewed selectivities required by AGENTS.md #5: 0%, 0.1%, 50%, 99.9%, 100%.
         let selectivities = [0_u64, 1_000, 10_000, 150_000, 500_000, 999_000, 1_000_000];
@@ -828,17 +828,17 @@ mod tests {
     #[test]
     fn explicit_timestamps_and_joint_selectivity_edge_cases() {
         let fb = ObjectLatencyProfile::nvme();
-        // 50 ms TTFB (100ms -> 150ms), then 10 MiB transferred over 100 ms (150ms -> 250ms) = 100 MiB/s.
+        // 30 ms TTFB (100ms -> 130ms), then 10 MiB transferred over 100 ms (130ms -> 230ms) = 100 MiB/s.
         let obs = ObjectLatencyProfile::from_timestamps_ns(
             100_000_000,
-            150_000_000,
-            250_000_000,
+            130_000_000,
+            230_000_000,
             10 * 1024 * 1024,
             fb,
         );
-        assert_eq!(obs.rtt_ns, 50_000_000);
+        assert_eq!(obs.rtt_ns, 30_000_000);
         assert_eq!(obs.bandwidth_bytes_per_sec, 100 * 1024 * 1024);
-        assert_eq!(obs.breakeven_bytes(), 5 * 1024 * 1024);
+        assert_eq!(obs.breakeven_bytes(), 3 * 1024 * 1024);
 
         let gate = LateMatCostGate::new().with_cold_prior_selectivity_ppm(120_000);
         assert_eq!(gate.combined_selectivity_ppm(&[None, None]), 120_000);
@@ -900,8 +900,8 @@ mod tests {
         );
 
         // 3. S3 selective (1% live) across multi-segment elements:
-        //    - Small 400 KiB elements (< 5 MiB breakeven): FuseSingleRtt!
-        //    - Large 7 MiB multi-segment elements (~6.93 MiB wasted > 5 MiB): DeferTwoRtt!
+        //    - Small 400 KiB elements (< 3 MiB breakeven): FuseSingleRtt!
+        //    - Large 7 MiB multi-segment elements (~6.93 MiB wasted > 3 MiB): DeferTwoRtt!
         //    - Giant 16 MiB elements (> 8 MiB max_fused_payload_bytes): DeferTwoRtt even at 100%!
         assert!(
             gate.evaluate_list_elements_prefetch(s3, 400 * 1024, 100, 10_000, false, headroom, 1)

@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1280" height="606" viewBox="0 0 1280 606" role="img" aria-labelledby="t d">
 <title id="t">ScanDAL optimizer rules: nested field projection and UNNEST pushdown</title>
-<desc id="d">A: NestedFieldProjectionRule turns GetField(user, 'address', 'zip') over a full struct scan into a FieldPath pushed into Plan::Struct or a shredded Variant leaf, reading only user.address.zip (0 B sibling I/O, 27.8x less S3 MiB, 393 to 2 S3 GETs on a 38-leaf Variant). B: UNNEST pushdown replaces UnnestExec over materialized parent ListArray batches with Scan(Emit::Unnest), which compacts offsets before elements inside scan workers and streams flat vectors zero-copy to the host (DataFusion ScandalUnnestRule, DuckDB unnest_pushdown).</desc>
+<desc id="d">A: NestedFieldProjectionRule turns GetField(user, 'address', 'zip') over a full struct scan into a FieldPath pushed into Plan::Struct or a shredded Variant leaf, reading only user.address.zip (0 B sibling I/O). B: UNNEST pushdown replaces UnnestExec over materialized parent ListArray batches with Scan(Emit::Unnest), which compacts offsets before elements inside scan workers and streams flat vectors zero-copy to the host (DataFusion ScandalUnnestRule, DuckDB unnest_pushdown).</desc>
 <defs>
 <linearGradient id="core" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#2c20f0"/><stop offset="1" stop-color="#6b62f7"/></linearGradient>
 <filter id="sh" x="-10%" y="-10%" width="120%" height="130%"><feDropShadow dx="0" dy="1" stdDeviation="1.5" flood-color="#000" flood-opacity="0.0"/></filter>
@@ -37,11 +37,11 @@
 <text x="78" y="513" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="15" font-weight="700" fill="#a9a3ff" text-anchor="start">0 B</text>
 <text x="78" y="529" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="400" fill="#8d96a0" text-anchor="start">sibling-column I/O</text>
 <rect x="245.3" y="492" width="169.3" height="46" rx="8" fill="#1b1a35" stroke="#33306a"/>
-<text x="257.3" y="513" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="15" font-weight="700" fill="#a9a3ff" text-anchor="start">27.8×</text>
-<text x="257.3" y="529" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="400" fill="#8d96a0" text-anchor="start">less S3 MiB read</text>
+<text x="257.3" y="513" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="15" font-weight="700" fill="#a9a3ff" text-anchor="start">6.54×</text>
+<text x="257.3" y="529" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="400" fill="#8d96a0" text-anchor="start">Parquet speedup · NVMe</text>
 <rect x="424.7" y="492" width="169.3" height="46" rx="8" fill="#1b1a35" stroke="#33306a"/>
-<text x="436.7" y="513" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="15" font-weight="700" fill="#a9a3ff" text-anchor="start">393 → 2</text>
-<text x="436.7" y="529" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="400" fill="#8d96a0" text-anchor="start">S3 GETs · 38-leaf Variant</text>
+<text x="436.7" y="513" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="15" font-weight="700" fill="#a9a3ff" text-anchor="start">2.76×</text>
+<text x="436.7" y="529" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="400" fill="#8d96a0" text-anchor="start">Vortex speedup · NVMe</text>
 <rect x="66" y="232" width="226" height="30" rx="8" fill="#141a22" stroke="#2a313c"/>
 <text x="179" y="250.8" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="600" fill="#f0f3f6" text-anchor="middle">GetField(user, 'address', 'zip')</text>
 <line x1="179" y1="276" x2="179" y2="265" stroke="#7d8590" stroke-width="1.4" stroke-linecap="round"/>

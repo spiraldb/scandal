@@ -5,11 +5,11 @@
 //!    partition shape) vs `host::SyncPullScanner` (DuckDB `TableFunction` / ClickHouse `ISource` shape)
 //!    across BOTH **Vortex** and **Parquet**.
 //! 2. **Suite 2 — Mid-Scan dynamic filter pushdown for hash joins** (`lineitem_sf1_orderkey`, `6,000,000` rows,
-//!    NVMe `8T` & `s3_50ms` `8T`):
+//!    NVMe `8T` & `s3_30ms` `8T`):
 //!    Probe `RecordBatchStream` begins scanning; immediately after Batch #0 arrives, HashJoin build finishes
 //!    and publishes `publish_bounds` + `publish_bloom` (`0.1%`, `1%`, `10%` selectivities) — pruning remaining
 //!    Vortex & Parquet zones in `0` leaf I/O with exact joined-row + `u128` key-sum parity vs unpruned scan.
-//! 3. **Suite 3 — `LIMIT 100` & `LIMIT 10_000` Early-Cancel** (`lineitem_sf1`, `6,000,000` rows, NVMe & `s3_50ms`):
+//! 3. **Suite 3 — `LIMIT 100` & `LIMIT 10_000` Early-Cancel** (`lineitem_sf1`, `6,000,000` rows, NVMe & `s3_30ms`):
 //!    `RecordBatchStream` + `ScanBuilder::with_row_limit`, proving early I/O cancellation, `cancelled_early == true`,
 //!    and **`0 B` leaked `SegmentBudget` permits** (`budget.active_bytes() == 0`).
 //!
@@ -27,10 +27,10 @@ use arrow_array::cast::AsArray;
 use arrow_array::{ArrayRef as ArrowArrayRef, Float64Array, Int32Array, Int64Array, RecordBatch};
 use arrow_schema::{DataType, Field, Schema};
 use futures::future::{BoxFuture, poll_fn};
-use futures::stream::{FuturesUnordered, StreamExt};
+use futures::stream::StreamExt;
+use object_store::ObjectStore;
 use object_store::local::LocalFileSystem;
 use object_store::path::Path as ObjPath;
-use object_store::{ObjectStore, ObjectStoreExt};
 use parking_lot::RwLock;
 use parquet::arrow::ArrowWriter;
 use parquet::basic::{Compression, ZstdLevel};
@@ -41,6 +41,7 @@ use scandal::compile::ZoneStats;
 use scandal::format::{FileFormat, ScanHints, ScanRequirements};
 use scandal::host::HostIoDriver;
 use scandal::io::{PhysicalRead, ReadBatchStep};
+use scandal::kernel::ObjectLatencyProfile;
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
 use scandal::plan::{
@@ -72,9 +73,6 @@ use vortex_arrow::{ArrowExportOptions, ArrowSessionExt, CompactBuffers, ExecuteA
 use vortex_file::{WriteOptionsSessionExt, WriteStrategyBuilder};
 use vortex_io::session::RuntimeSessionExt;
 use vortex_session::VortexSession;
-
-const S3_TTFB: Duration = Duration::from_millis(50);
-const S3_BW_BYTES_PER_SEC: u64 = 100 * 1024 * 1024;
 
 type BenchResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -889,7 +887,7 @@ fn run_dynamic_filter_suite(
     println!("{}", "-".repeat(98));
 
     for &(fmt_lbl, is_vortex) in &[("vortex", true), ("parquet", false)] {
-        for &(store_lbl, is_cloud) in &[("nvme_8T", false), ("s3_50ms_8T", true)] {
+        for &(store_lbl, is_cloud) in &[("nvme_8T", false), ("s3_30ms_8T", true)] {
             // 1. Unpruned scan baseline (same HashJoin probe on emitted batches, dynamic filter NOT published).
             let (base_ms, base_gets, base_bytes, _) = rt.block_on(bench_dynamic_filter_case(
                 if is_vortex { vx_session } else { pq_session },
@@ -958,16 +956,7 @@ async fn bench_dynamic_filter_case(
     let mut samples = Vec::with_capacity(iters);
 
     for iter in 0..=iters {
-        let th = is_cloud.then(|| {
-            Arc::new(ThrottledObjectStore::new(
-                Arc::clone(local),
-                S3_TTFB,
-                S3_BW_BYTES_PER_SEC,
-            ))
-        });
-        if let Some(ref t) = th {
-            prime_s3_bdp(t, obj_path, file_len).await?;
-        }
+        let th = is_cloud.then(|| Arc::new(ThrottledObjectStore::s3(Arc::clone(local))));
         let t0 = Instant::now();
 
         let scheduler = Arc::new(IoScheduler::new(
@@ -992,12 +981,19 @@ async fn bench_dynamic_filter_case(
         } else {
             None
         };
-        let obj_id = scheduler.register(ObjectSpec::new(
-            ObjectIdentity::unique(obj_path.as_ref()),
-            if is_cloud { 64 } else { 128 },
-            coalesce,
-            Some(file_len),
-        ));
+        let obj_id = scheduler.register(
+            ObjectSpec::new(
+                ObjectIdentity::unique(obj_path.as_ref()),
+                if is_cloud { 64 } else { 128 },
+                coalesce,
+                Some(file_len),
+            )
+            .with_latency_profile(if is_cloud {
+                ObjectLatencyProfile::object_store()
+            } else {
+                ObjectLatencyProfile::nvme()
+            }),
+        );
 
         let nvme_drv = Arc::new(NvmePreadDriver::new());
         if !is_cloud {
@@ -1339,7 +1335,7 @@ fn run_row_limit_suite(
     println!("{}", "-".repeat(94));
 
     for &(fmt_lbl, is_vortex) in &[("vortex", true), ("parquet", false)] {
-        for &(store_lbl, is_cloud) in &[("nvme", false), ("s3_50ms", true)] {
+        for &(store_lbl, is_cloud) in &[("nvme", false), ("s3_30ms", true)] {
             for &(lbl, limit_opt, exp_rows) in &[
                 ("full_scan", None, 6_000_000usize),
                 ("LIMIT 100", Some(100u64), 100usize),
@@ -1386,16 +1382,7 @@ async fn bench_row_limit_case(
     let mut samples = Vec::with_capacity(iters);
 
     for iter in 0..=iters {
-        let th = is_cloud.then(|| {
-            Arc::new(ThrottledObjectStore::new(
-                Arc::clone(local),
-                S3_TTFB,
-                S3_BW_BYTES_PER_SEC,
-            ))
-        });
-        if let Some(ref t) = th {
-            prime_s3_bdp(t, obj_path, file_len).await?;
-        }
+        let th = is_cloud.then(|| Arc::new(ThrottledObjectStore::s3(Arc::clone(local))));
         let t0 = Instant::now();
 
         let budget = SegmentBudget::new(64 * 1024 * 1024);
@@ -1416,12 +1403,19 @@ async fn bench_row_limit_case(
         } else {
             None
         };
-        let obj_id = scheduler.register(ObjectSpec::new(
-            ObjectIdentity::unique(obj_path.as_ref()),
-            if is_cloud { 64 } else { 128 },
-            coalesce,
-            Some(file_len),
-        ));
+        let obj_id = scheduler.register(
+            ObjectSpec::new(
+                ObjectIdentity::unique(obj_path.as_ref()),
+                if is_cloud { 64 } else { 128 },
+                coalesce,
+                Some(file_len),
+            )
+            .with_latency_profile(if is_cloud {
+                ObjectLatencyProfile::object_store()
+            } else {
+                ObjectLatencyProfile::nvme()
+            }),
+        );
 
         let nvme_drv = Arc::new(NvmePreadDriver::new());
         if !is_cloud {
@@ -1660,24 +1654,4 @@ fn collect_inner_leaf(plan: &Plan, rows: &RowSet, out: &mut Vec<IoRequest>) {
         }
         _ => {}
     }
-}
-
-async fn prime_s3_bdp(
-    throttled: &Arc<ThrottledObjectStore>,
-    sample_path: &ObjPath,
-    sample_size: u64,
-) -> BenchResult {
-    let chunk = sample_size.clamp(1, 5 * 1024 * 1024);
-    let count = S3_BW_BYTES_PER_SEC.div_ceil(chunk);
-    let mut futs = FuturesUnordered::new();
-    for _ in 0..count {
-        let th_c = Arc::clone(throttled);
-        let p_c = sample_path.clone();
-        futs.push(async move { th_c.get_range(&p_c, 0..chunk).await });
-    }
-    while let Some(res) = futs.next().await {
-        let _ = res?;
-    }
-    throttled.reset_metrics();
-    Ok(())
 }

@@ -3,7 +3,7 @@
 //!
 //! Evaluates `6,000,000` rows (`75` multi-zone RowGroup morsels × `10` zones × `8,000` rows/zone
 //! = `750` zones) through real [`scandal::io::IoScheduler`] + [`LocalFileDriver`] (NVMe `pread`)
-//! and [`ObjectStoreDriver`] over [`ThrottledObjectStore`] (`35 ms` S3 TTFB, `2.5 GB/s`,
+//! and [`ObjectStoreDriver`] over [`ThrottledObjectStore`] (`30 ms` S3 TTFB, `2.5 GB/s`,
 //! `CoalesceConfig::object_store()`), verifying **100% exact output digest parity** across:
 //! 1. **`Baseline` (`satisfied_mask: u64`)**: whole-morsel satisfaction only.
 //! 2. **`PartialLattice` (`ConjunctSatisfaction::{None, All, Partial(RowSet)}`)**: zero-alloc
@@ -411,7 +411,7 @@ impl ActiveHarness {
                 let throttled: Arc<dyn object_store::ObjectStore> =
                     Arc::new(ThrottledObjectStore::new(
                         Arc::clone(s3_store) as Arc<dyn object_store::ObjectStore>,
-                        Duration::from_millis(35),
+                        Duration::from_millis(30),
                         2_500_000_000,
                     ));
                 let scheduler = Arc::new(IoScheduler::new(
@@ -1442,13 +1442,13 @@ fn main() -> BenchResult {
         println!(
             "=== Slice 4 Evidence & Multi-Layer ROI Benchmark (`{TOTAL_ROWS}` rows = `{NUM_MORSELS}` morsels × `{ZONES_PER_MORSEL}` zones × `{ZONE_ROWS}` rows) ==="
         );
-        println!("NVMe iters = {nvme_iters}, SimS3 (35 ms TTFB, 2.5 GB/s) iters = {s3_iters}\n");
+        println!("NVMe iters = {nvme_iters}, SimS3 (30 ms TTFB, 2.5 GB/s) iters = {s3_iters}\n");
 
         for (backend, b_label, morsels, iters) in [
             (BackendKind::Nvme, "NVMe (LocalFileDriver, 8 workers)", NUM_MORSELS, nvme_iters),
             (
                 BackendKind::SimS3,
-                "35ms S3 (ThrottledObjectStore, CoalesceConfig::object_store, 32 workers)",
+                "30ms S3 (ThrottledObjectStore, CoalesceConfig::object_store, 32 workers)",
                 32_usize,
                 s3_iters,
             ),

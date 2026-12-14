@@ -51,11 +51,11 @@ pub struct ToxicConfig {
 }
 
 impl ToxicConfig {
-    /// Clean S3-like latency preset (`35ms` TTFB, `10ms` jitter, `100 MB/s`, zero faults).
+    /// Clean S3-like latency preset (`30ms` TTFB, `10ms` jitter, `100 MiB/s`, zero faults).
     #[must_use]
     pub const fn s3_latency_only() -> Self {
         Self {
-            ttfb_ms: 35,
+            ttfb_ms: 30,
             jitter_ms: 10,
             bytes_per_sec: 100 * 1024 * 1024,
             reset_peer_every_n: 0,

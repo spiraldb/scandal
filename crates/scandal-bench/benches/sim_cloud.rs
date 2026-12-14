@@ -223,7 +223,7 @@ async fn verify_and_bench_s3_coalescing() -> BenchResult {
     ] {
         let sim = Arc::new(SimObjectStore::new(
             Arc::clone(&mem) as Arc<dyn ObjectStore>,
-            50_000_000, // 50ms virtual TTFB
+            30_000_000, // 30ms virtual TTFB
             100 * 1024 * 1024,
         ));
         let sched = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
@@ -299,7 +299,7 @@ async fn verify_and_bench_announce_piggyback() -> BenchResult {
 
     let sim = Arc::new(SimObjectStore::new(
         Arc::clone(&mem) as Arc<dyn ObjectStore>,
-        50_000_000,
+        30_000_000,
         100 * 1024 * 1024,
     ));
 
@@ -399,7 +399,7 @@ async fn verify_and_bench_row_ordered_limit_100() -> BenchResult {
 
     let sim = Arc::new(SimObjectStore::new(
         Arc::clone(&mem) as Arc<dyn ObjectStore>,
-        50_000_000,
+        30_000_000,
         100 * 1024 * 1024,
     ));
     let sched = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
@@ -621,7 +621,7 @@ impl Wake for ThreadUnparker {
 
 /// 6. Rung-2 Real Loopback TCP/HTTP/1.1 `Range:` Head-to-Head (`S8`):
 ///    Races `parquet-rs`, `vortex-v1`, `scandal-parquet`, and `scandal-vortex` over
-///    `HttpRangeProxyServer` (`25ms` TTFB + `5ms` jitter + `reset_peer_every_n = 7` TCP reset
+///    `HttpRangeProxyServer` (`30ms` TTFB + `5ms` jitter + `reset_peer_every_n = 7` TCP reset
 ///    injection!) across `lineitem_sf01`, `lineitem_flt`, `clickbench_like`, and `wide_1k`.
 async fn bench_rung2_native_vs_http_range() -> BenchResult {
     let cache_dir = PathBuf::from("target/bench-data");
@@ -684,7 +684,7 @@ async fn bench_rung2_native_vs_http_range() -> BenchResult {
     let local_dir = Arc::new(LocalFileSystem::new_with_prefix(&abs_dir)?);
     let bind: SocketAddr = "127.0.0.1:0".parse()?;
     let toxics = ToxicConfig {
-        ttfb_ms: 25,
+        ttfb_ms: 30,
         jitter_ms: 5,
         bytes_per_sec: 100 * 1024 * 1024,
         reset_peer_every_n: 7,
@@ -695,7 +695,7 @@ async fn bench_rung2_native_vs_http_range() -> BenchResult {
     let http_store = Arc::new(proxy.client(Duration::from_millis(800), 6));
 
     println!(
-        "=== 2. Rung-2 Loopback TCP/HTTP/1.1 Range Head-to-Head (`25ms` TTFB + `reset_peer_every_n=7`) ==="
+        "=== 2. Rung-2 Loopback TCP/HTTP/1.1 Range Head-to-Head (`30ms` TTFB + `reset_peer_every_n=7`) ==="
     );
     println!(
         "{:<15} | {:<15} | {:>9} | {:>12} | {:>5} | {:>10} | {:>10} | {:>6} | {:>8}",

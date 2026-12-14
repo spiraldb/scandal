@@ -13,6 +13,7 @@ use object_store::{
     ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult, Result,
 };
 use parking_lot::Mutex;
+use scandal::kernel::ObjectLatencyProfile;
 
 /// Snapshot of `ThrottledObjectStore` metrics.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -86,6 +87,19 @@ impl fmt::Display for ThrottledObjectStore {
 }
 
 impl ThrottledObjectStore {
+    /// Use the same remote latency and bandwidth as scan planning. Limit
+    /// the initial and refill credit to one bandwidth-delay product.
+    #[must_use]
+    pub fn s3(inner: Arc<dyn ObjectStore>) -> Self {
+        let profile = ObjectLatencyProfile::object_store();
+        Self::new(
+            inner,
+            Duration::from_nanos(profile.rtt_ns),
+            profile.bandwidth_bytes_per_sec,
+        )
+        .with_burst_bytes(profile.breakeven_bytes())
+    }
+
     /// Creates a new `ThrottledObjectStore` with `ttfb` and `bytes_per_sec`.
     #[must_use]
     pub fn new(inner: Arc<dyn ObjectStore>, ttfb: Duration, bytes_per_sec: u64) -> Self {

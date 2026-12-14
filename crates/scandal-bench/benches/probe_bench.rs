@@ -1,19 +1,19 @@
 //! Random point probes with and without the S3-FIFO cache and
 //! `SortedProbe` (`MatchMode::Include` vs `MatchMode::Exclude`) Scale Benchmarks (`6,000,000` rows):
 //!
-//! 1. **Suite 1 — `RandomProbe` Streaming Zipf(1.1) + Cold Scan-Pollution Waves (`NVMe` & `s3_50ms`)**:
+//! 1. **Suite 1 — `RandomProbe` Streaming Zipf(1.1) + Cold Scan-Pollution Waves (`NVMe` & `s3_30ms`)**:
 //!    - 10 streaming waves × `1,000` unsorted `_row_id`s over `6,000,000`-row `lineitem_sf1_orderkey`
 //!      (Vortex & Parquet, `733` blocks/pages of `8,192` rows, Waves 4 & 8 inject cold 1-hit scan bursts).
 //!    - Compares **`RandomProbe + S3FifoCache` (with `CacheTier::Pinned` Dict/Index tier)** vs
 //!      **`Uncached RandomProbe`** (`S3FifoCache(0, 0)`) vs **Full `Scan` (one pass extrapolated)**, asserting exact
 //!      row-by-row value parity and reporting p50/p99 warm wave latency, cache hit rate, GETs, and bytes!
-//! 2. **Suite 3 — `SortedProbe` `MatchMode::Include` vs `MatchMode::Exclude` (`NVMe` & `s3_50ms`)**:
+//! 2. **Suite 3 — `SortedProbe` `MatchMode::Include` vs `MatchMode::Exclude` (`NVMe` & `s3_30ms`)**:
 //!    - `6,000,000`-row sorted `lineitem_sf1_orderkey` (Vortex & Parquet) at `0.01%`, `1.00%`, and `10.0%`
 //!      key selectivity (up to 8 range-sharded workers), asserting exact anti-join complement parity
 //!      (`include_rows + exclude_rows == 6_000_000` & `include_sum + exclude_sum == TOTAL_SHIPDATE_SUM`)
 //!      and `0` key-probe I/O on all skipped disjoint zones in `MatchMode::Exclude`!
 //!
-//! Supports `--only random|exclude`, `--format vortex|parquet`, `--store nvme|s3_50ms` and `--iters N`.
+//! Supports `--only random|exclude`, `--format vortex|parquet`, `--store nvme|s3_30ms` and `--iters N`.
 
 use std::fs::File;
 use std::ops::Range;
@@ -27,9 +27,9 @@ use arrow_array::cast::AsArray;
 use arrow_array::{ArrayRef as ArrowArrayRef, Float64Array, Int32Array, Int64Array, RecordBatch};
 use arrow_schema::{DataType, Field, Schema};
 use futures::future::poll_fn;
+use object_store::ObjectStore;
 use object_store::local::LocalFileSystem;
 use object_store::path::Path as ObjPath;
-use object_store::{ObjectStore, ObjectStoreExt};
 use parquet::arrow::ArrowWriter;
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
@@ -38,6 +38,7 @@ use scandal::host::{HostIoDriver, LocalFileDriver};
 use scandal::io::{
     CoalesceConfig, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, ReadBatchStep,
 };
+use scandal::kernel::ObjectLatencyProfile;
 use scandal::kernel::{SortDirection, SortOrder, ZoneKeySpan};
 use scandal::operator::probe::ProbeCache;
 use scandal::operator::probe::{
@@ -64,8 +65,6 @@ const CHUNK_ROWS: usize = 600_000;
 const TOTAL_ROWS: u64 = 6_000_000;
 const BLOCK_ROWS: u64 = 8_192;
 const NUM_BLOCKS: usize = 733; // ceil(6_000_000 / 8_192)
-const S3_TTFB: Duration = Duration::from_millis(50);
-const S3_BW_BYTES_PER_SEC: u64 = 100 * 1024 * 1024;
 
 type BenchResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -276,19 +275,6 @@ fn ensure_sorted_lineitem_sf1(
     }
 
     Ok((pq_path, vx_path))
-}
-
-async fn prime_s3_bdp(
-    throttled: &Arc<ThrottledObjectStore>,
-    path: &ObjPath,
-    file_size: u64,
-) -> BenchResult {
-    let warm_len = file_size.min(4 * 1024 * 1024);
-    if warm_len > 0 {
-        let _ = throttled.get_range(path, 0..warm_len).await?;
-    }
-    throttled.reset_metrics();
-    Ok(())
 }
 
 async fn drive_io_future<T, F>(
@@ -562,7 +548,7 @@ async fn bench_random_probe_mode(
 
     for iter in 0..=iters {
         if let Some(t) = s3_store {
-            prime_s3_bdp(t, obj_path, file_size).await?;
+            t.reset_metrics();
         }
 
         let limits = IoLimits {
@@ -574,12 +560,19 @@ async fn bench_random_probe_mode(
             }
         };
         let scheduler = Arc::new(IoScheduler::new(limits, None));
-        let obj_id = scheduler.register(ObjectSpec::new(
-            ObjectIdentity::unique(obj_path.as_ref()),
-            128,
-            Some(CoalesceConfig::point_probe()),
-            Some(file_size),
-        ));
+        let obj_id = scheduler.register(
+            ObjectSpec::new(
+                ObjectIdentity::unique(obj_path.as_ref()),
+                128,
+                Some(CoalesceConfig::point_probe()),
+                Some(file_size),
+            )
+            .with_latency_profile(if is_cloud {
+                ObjectLatencyProfile::object_store()
+            } else {
+                ObjectLatencyProfile::nvme()
+            }),
+        );
 
         let (driver, local_ref): (Arc<dyn HostIoDriver>, Option<Arc<LocalFileDriver>>) =
             if let Some(t) = s3_store {
@@ -694,7 +687,7 @@ async fn bench_full_scan_single_pass(
 ) -> BenchResult<(f64, usize, f64)> {
     let is_cloud = s3_store.is_some();
     if let Some(t) = s3_store {
-        prime_s3_bdp(t, obj_path, file_size).await?;
+        t.reset_metrics();
     }
     let proj_mask = ColMask::from_indices(vec![FieldId(0), FieldId(1), FieldId(2)]);
     let scheduler = Arc::new(IoScheduler::new(
@@ -870,17 +863,11 @@ async fn run_suite1_random_probe(
             continue;
         }
         for is_cloud in [false, true] {
-            let store_lbl = if is_cloud { "s3_50ms" } else { "nvme" };
+            let store_lbl = if is_cloud { "s3_30ms" } else { "nvme" };
             if store_filter.is_some_and(|sf| sf != store_lbl) {
                 continue;
             }
-            let throttled = is_cloud.then(|| {
-                Arc::new(ThrottledObjectStore::new(
-                    Arc::clone(local),
-                    S3_TTFB,
-                    S3_BW_BYTES_PER_SEC,
-                ))
-            });
+            let throttled = is_cloud.then(|| Arc::new(ThrottledObjectStore::s3(Arc::clone(local))));
 
             let cached = bench_random_probe_mode(
                 is_vx,
@@ -1138,7 +1125,7 @@ async fn bench_sorted_probe_mode(
 
     for iter in 0..=iters {
         if let Some(t) = s3_store {
-            prime_s3_bdp(t, obj_path, file_size).await?;
+            t.reset_metrics();
         }
         let t0 = Instant::now();
 
@@ -1159,12 +1146,19 @@ async fn bench_sorted_probe_mode(
             None
         };
         let scheduler = Arc::new(IoScheduler::new(limits, None));
-        let obj_id = scheduler.register(ObjectSpec::new(
-            ObjectIdentity::unique(obj_path.as_ref()),
-            128,
-            coalesce,
-            Some(file_size),
-        ));
+        let obj_id = scheduler.register(
+            ObjectSpec::new(
+                ObjectIdentity::unique(obj_path.as_ref()),
+                128,
+                coalesce,
+                Some(file_size),
+            )
+            .with_latency_profile(if is_cloud {
+                ObjectLatencyProfile::object_store()
+            } else {
+                ObjectLatencyProfile::nvme()
+            }),
+        );
 
         let (driver, local_ref): (Arc<dyn HostIoDriver>, Option<Arc<LocalFileDriver>>) =
             if let Some(t) = s3_store {
@@ -1463,17 +1457,11 @@ async fn run_suite3_sorted_include_vs_exclude(
             continue;
         }
         for is_cloud in [false, true] {
-            let store_lbl = if is_cloud { "s3_50ms" } else { "nvme" };
+            let store_lbl = if is_cloud { "s3_30ms" } else { "nvme" };
             if store_filter.is_some_and(|sf| sf != store_lbl) {
                 continue;
             }
-            let throttled = is_cloud.then(|| {
-                Arc::new(ThrottledObjectStore::new(
-                    Arc::clone(local),
-                    S3_TTFB,
-                    S3_BW_BYTES_PER_SEC,
-                ))
-            });
+            let throttled = is_cloud.then(|| Arc::new(ThrottledObjectStore::s3(Arc::clone(local))));
 
             for q in &queries {
                 let inc = bench_sorted_probe_mode(
@@ -1570,7 +1558,12 @@ async fn run_suite3_sorted_include_vs_exclude(
 
 fn main() -> BenchResult {
     let only = parse_arg_val("--only");
-    let store_filter = parse_arg_val("--store");
+    let store_filter = match parse_arg_val("--store").as_deref() {
+        None | Some("all") => None,
+        Some("nvme") => Some("nvme"),
+        Some("s3" | "s3_30ms") => Some("s3_30ms"),
+        Some(other) => return Err(format!("unknown storage model {other}").into()),
+    };
     let iters: usize = parse_arg_val("--iters")
         .and_then(|s| s.parse().ok())
         .unwrap_or(3)
@@ -1614,7 +1607,7 @@ fn main() -> BenchResult {
                 &local,
                 &pq_path,
                 &vx_path,
-                store_filter.as_deref(),
+                store_filter,
                 iters,
             )
             .await?;
@@ -1626,7 +1619,7 @@ fn main() -> BenchResult {
                 &local,
                 &pq_path,
                 &vx_path,
-                store_filter.as_deref(),
+                store_filter,
                 iters,
             )
             .await?;

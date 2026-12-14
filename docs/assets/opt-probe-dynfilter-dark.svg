@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1280" height="606" viewBox="0 0 1280 606" role="img" aria-labelledby="t d">
 <title id="t">ScanDAL optimizer rules: sorted semi/anti-join probes and dynamic join-filter pushdown</title>
-<desc id="d">A: SortedProbeJoinRule replaces a semi/anti HashJoin that scans the whole probe side with SortedProbe(Include / Exclude), galloping sorted build keys over zone min/max to skip 99.2% of non-matching blocks (9.9x less NVMe I/O, 65x fewer S3 bytes). B: when a HashJoin build side completes it broadcasts a live DynamicExpression (min/max, InSet, Bloom) into the active Scan, so mid-flight workers prune remaining zones before I/O (4,194 Vortex zones and 664 Parquet row groups on TPC-H SF=1 over S3).</desc>
+<desc id="d">A: SortedProbeJoinRule replaces a semi/anti HashJoin that scans the whole probe side with SortedProbe(Include / Exclude), galloping sorted build keys over zone min/max to skip 99.2% of non-matching blocks (NVMe semi-join speedups of 9.87× on Parquet and 8.34× on Vortex). B: when a HashJoin build side completes it broadcasts a live DynamicExpression (min/max, InSet, Bloom) into the active Scan, so mid-flight workers prune remaining zones before I/O.</desc>
 <defs>
 <linearGradient id="core" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#2c20f0"/><stop offset="1" stop-color="#6b62f7"/></linearGradient>
 <filter id="sh" x="-10%" y="-10%" width="120%" height="130%"><feDropShadow dx="0" dy="1" stdDeviation="1.5" flood-color="#000" flood-opacity="0.0"/></filter>
@@ -37,11 +37,11 @@
 <text x="78" y="513" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="15" font-weight="700" fill="#a9a3ff" text-anchor="start">99.2%</text>
 <text x="78" y="529" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="400" fill="#8d96a0" text-anchor="start">non-matching blocks skipped</text>
 <rect x="245.3" y="492" width="169.3" height="46" rx="8" fill="#1b1a35" stroke="#33306a"/>
-<text x="257.3" y="513" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="15" font-weight="700" fill="#a9a3ff" text-anchor="start">9.9×</text>
-<text x="257.3" y="529" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="400" fill="#8d96a0" text-anchor="start">less NVMe I/O</text>
+<text x="257.3" y="513" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="15" font-weight="700" fill="#a9a3ff" text-anchor="start">9.87×</text>
+<text x="257.3" y="529" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="400" fill="#8d96a0" text-anchor="start">Parquet semi-join · NVMe</text>
 <rect x="424.7" y="492" width="169.3" height="46" rx="8" fill="#1b1a35" stroke="#33306a"/>
-<text x="436.7" y="513" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="15" font-weight="700" fill="#a9a3ff" text-anchor="start">65×</text>
-<text x="436.7" y="529" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="400" fill="#8d96a0" text-anchor="start">fewer S3 bytes</text>
+<text x="436.7" y="513" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="15" font-weight="700" fill="#a9a3ff" text-anchor="start">8.34×</text>
+<text x="436.7" y="529" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="400" fill="#8d96a0" text-anchor="start">Vortex semi-join · NVMe</text>
 <rect x="66" y="232" width="218" height="28" rx="8" fill="#141a22" stroke="#2a313c"/>
 <text x="175" y="250" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="600" fill="#f0f3f6" text-anchor="middle">HashJoin (Semi / Anti)</text>
 <path d="M175 260 V270 M107 280 V270 H221 V280" fill="none" stroke="#4d5664" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/>
@@ -161,14 +161,14 @@
 <text x="714" y="387" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="700" fill="#a9a3ff" text-anchor="middle" letter-spacing="0.8">AFTER</text>
 <text x="754" y="387" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="500" fill="#c9d1d9" text-anchor="start">Build side broadcasts a live filter mid-flight</text>
 <rect x="686" y="492" width="169.3" height="46" rx="8" fill="#1b1a35" stroke="#33306a"/>
-<text x="698" y="513" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="15" font-weight="700" fill="#a9a3ff" text-anchor="start">4,194</text>
+<text x="698" y="513" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="15" font-weight="700" fill="#a9a3ff" text-anchor="start">725 of 733</text>
 <text x="698" y="529" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="400" fill="#8d96a0" text-anchor="start">Vortex zones pruned</text>
 <rect x="865.3" y="492" width="169.3" height="46" rx="8" fill="#1b1a35" stroke="#33306a"/>
-<text x="877.3" y="513" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="15" font-weight="700" fill="#a9a3ff" text-anchor="start">664</text>
-<text x="877.3" y="529" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="400" fill="#8d96a0" text-anchor="start">Parquet row groups pruned</text>
+<text x="877.3" y="513" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="15" font-weight="700" fill="#a9a3ff" text-anchor="start">16.5×</text>
+<text x="877.3" y="529" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="400" fill="#8d96a0" text-anchor="start">speedup · NVMe</text>
 <rect x="1044.7" y="492" width="169.3" height="46" rx="8" fill="#1b1a35" stroke="#33306a"/>
-<text x="1056.7" y="513" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="15" font-weight="700" fill="#a9a3ff" text-anchor="start">SF=1</text>
-<text x="1056.7" y="529" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="400" fill="#8d96a0" text-anchor="start">TPC-H on S3, mid-flight</text>
+<text x="1056.7" y="513" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="15" font-weight="700" fill="#a9a3ff" text-anchor="start">70×</text>
+<text x="1056.7" y="529" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="400" fill="#8d96a0" text-anchor="start">fewer bytes · NVMe</text>
 <rect x="686" y="232" width="218" height="28" rx="8" fill="#141a22" stroke="#2a313c"/>
 <text x="795" y="249.8" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="600" fill="#f0883e" text-anchor="middle">Scan(probe) · static predicate</text>
 <line x1="795" y1="262" x2="795" y2="278" stroke="#7d8590" stroke-width="1.4" stroke-linecap="round"/>

@@ -86,7 +86,7 @@ impl ScanWorker {
 
     /// Resolves the storage RTT (`ns`) for a plan slice, consulting `plan_id.object`, registered
     /// `ObjectId`s inside `plan`, `self.scheduling.rtt_ns`, and `scheduler.object_rtt_ns_hint()`
-    /// so cold Tier-1 / Tier-2 cache lookups know S3 is `50 ms` BEFORE the first physical GET!
+    /// so cold Tier-1 / Tier-2 cache lookups know S3 is `30 ms` BEFORE the first physical GET!
     pub(super) fn resolve_object_rtt_ns(
         &self,
         plan_id: &PlanCacheIdentity,

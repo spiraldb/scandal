@@ -491,7 +491,7 @@ fn policies_cost_benefit_second_hit_always_store_and_read_only() {
     };
 
     let policy = CostBenefitPolicy::new().with_default_ttl_secs(Some(300));
-    let s3_rtt = 50_000_000; // 50 ms
+    let s3_rtt = 30_000_000; // 30 ms
     let nvme_rtt = 50_000; // 50 us (< 1 ms default threshold)
 
     // Lookup boundaries: requires version token and >= 1ms RTT.
@@ -703,7 +703,7 @@ async fn out_of_band_writer_never_blocks_readers_and_drops_cleanly_when_full() -
         CacheStoreCandidate {
             namespace: CacheNamespace::PredicateBitmap,
             key: CacheKey::new(CacheNamespace::PredicateBitmap, [seed; 32]),
-            object_rtt_ns: 50_000_000,
+            object_rtt_ns: 30_000_000,
             storage_bytes_read: 4096,
             rows_scanned: 1000,
             rows_output: 50,

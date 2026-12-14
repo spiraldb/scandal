@@ -1,4 +1,4 @@
-//! Head-to-head Cloud S3 (`50 ms` TTFB, `100 MiB/s`) nested `List` & `List<Struct<List>>` benchmark:
+//! Head-to-head Cloud S3 (`30 ms` TTFB, `100 MiB/s`) nested `List` & `List<Struct<List>>` benchmark:
 //!
 //! Compares on identical nested datasets:
 //! 1. `scandal-vx (adaptive)`: ScanDAL over Vortex `ListLayout` with default `LateMaterializationMode::Adaptive`
@@ -11,7 +11,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use arrow_array::builder::{BinaryBuilder, Int32Builder, Int64Builder, ListBuilder, StructBuilder};
 use arrow_array::{
@@ -50,9 +50,6 @@ use vortex_layout::LayoutStrategy;
 use vortex_layout::layouts::list::writer::ListLayoutStrategy;
 use vortex_layout::layouts::table::TableStrategy;
 use vortex_session::VortexSession;
-
-const S3_TTFB: Duration = Duration::from_millis(50);
-const S3_BW_BYTES_PER_SEC: u64 = 100 * 1024 * 1024;
 
 type BenchResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -593,13 +590,9 @@ fn main() -> BenchResult {
         .await?;
 
         let local: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new());
-        let s3 = Arc::new(ThrottledObjectStore::new(
-            local,
-            S3_TTFB,
-            S3_BW_BYTES_PER_SEC,
-        ));
+        let s3 = Arc::new(ThrottledObjectStore::s3(local));
 
-        println!("=== Nested Cloud S3 Benchmark (50 ms TTFB, 100 MiB/s, iters={iters}) ===\n");
+        println!("=== Nested Cloud S3 Benchmark (30 ms TTFB, 100 MiB/s, iters={iters}) ===\n");
         println!(
             "{:<24} | {:<23} | {:>9} | {:>6} | {:>8} | {:>7}",
             "workload", "engine", "med_ms", "gets", "s3_mib", "rows"

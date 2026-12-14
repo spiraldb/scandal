@@ -299,7 +299,7 @@ impl EvidenceAction {
         // A remote probe costs another TTFB on the critical path unless
         // useful work can hide it or a bounded filter read can race it.
         // For an isolated request, require a fifth of the measured BDP
-        // (1 MiB at the default 50 ms / 100 MiB/s backend profile).
+        // (0.6 MiB at the default 30 ms / 100 MiB/s backend profile).
         if cost_inputs.profile.is_high_latency()
             && !cost_inputs.independent_work
             && cost_inputs.race(estimated_bytes).is_none()

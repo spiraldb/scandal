@@ -1,4 +1,4 @@
-//! Cloud S3 (`50 ms` TTFB, `100 MiB/s` bandwidth, `CoalesceConfig::object_store()`) benchmark &
+//! Cloud S3 (`30 ms` TTFB, `100 MiB/s` bandwidth, `CoalesceConfig::object_store()`) benchmark &
 //! parity suite for pure-Rust `scandal-duckdb-format` over `6M`-row `tpch_sf1.duckdb`.
 #![allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 
@@ -42,7 +42,7 @@ use vortex_error::{SharedVortexResult, VortexResult, vortex_bail, vortex_ensure,
 use vortex_temporal::datetime::{Date, TimeUnit};
 
 const DUCKDB_BIN: &str = "/opt/homebrew/bin/duckdb";
-const S3_TTFB: Duration = Duration::from_millis(50);
+const S3_TTFB: Duration = Duration::from_millis(30);
 const S3_BYTES_PER_SEC: u64 = 100 * 1024 * 1024; // 100 MiB/s
 const NUM_WORKERS: usize = 16;
 
@@ -67,7 +67,7 @@ impl TokenBucket {
         Self {
             // Start with 0 banked burst tokens so every byte transferred honors 100 MiB/s!
             tokens: 0.0,
-            capacity: (4 * 1024 * 1024) as f64,
+            capacity: S3_TTFB.as_secs_f64() * bytes_per_sec as f64,
             bytes_per_sec: rate,
             last_refill: Instant::now(),
         }
@@ -87,7 +87,7 @@ impl TokenBucket {
     }
 }
 
-/// Real-time `50 ms` TTFB + `100 MiB/s` token-bucket Cloud S3 [`HostIoDriver`] (`0` unsafe, `0` C deps).
+/// Real-time `30 ms` TTFB + `100 MiB/s` token-bucket Cloud S3 [`HostIoDriver`] (`0` unsafe, `0` C deps).
 #[derive(Debug)]
 struct SimS3Driver {
     objects: Mutex<FxHashMap<ObjectId, Bytes>>,
@@ -499,7 +499,7 @@ async fn main() -> VortexResult<()> {
     let (idx_shipmode, _) = find_col("l_shipmode")?;
     let shipdate_is_date = matches!(dt_shipdate, DType::Extension(_));
 
-    println!("=== Pure-Rust `.duckdb` v1.5.2 Cloud S3 (`s3_50ms`) Benchmark ===");
+    println!("=== Pure-Rust `.duckdb` v1.5.2 Cloud S3 (`s3_30ms`) Benchmark ===");
     println!(
         "  File: {} ({file_mib:.2} MiB, storage v{}, {} RowGroups, {} cols, {} total blocks, {} metadata block(s))",
         db_path.display(),
@@ -510,13 +510,13 @@ async fn main() -> VortexResult<()> {
         meta_blocks.len(),
     );
     println!(
-        "  Network Model: SimS3Driver (50 ms TTFB + 100 MiB/s steady-state token bucket, CoalesceConfig::object_store(), {NUM_WORKERS} workers)\n"
+        "  Network Model: SimS3Driver (30 ms TTFB + 100 MiB/s steady-state token bucket, CoalesceConfig::object_store(), {NUM_WORKERS} workers)\n"
     );
 
     // =========================================================================
-    // Part 1: Metadata Open Comparison on `s3_50ms`
+    // Part 1: Metadata Open Comparison on `s3_30ms`
     // =========================================================================
-    println!("--- Part 1: `.duckdb` Metadata Open on Cloud S3 (`50 ms` RTT, `100 MiB/s`) ---");
+    println!("--- Part 1: `.duckdb` Metadata Open on Cloud S3 (`30 ms` RTT, `100 MiB/s`) ---");
     println!(
         "| {:<34} | {:>9} | {:>7} | {:>9} | {:<28} |",
         "Open Mode", "Wall ms", "S3 GETs", "S3 MiB", "Notes"
@@ -1246,7 +1246,7 @@ async fn main() -> VortexResult<()> {
     }
 
     println!(
-        "\n--- Part 2: `6M`-Row `tpch_sf1.duckdb` (`{file_mib:.2} MiB`) Cloud S3 (`s3_50ms`) Results ---"
+        "\n--- Part 2: `6M`-Row `tpch_sf1.duckdb` (`{file_mib:.2} MiB`) Cloud S3 (`s3_30ms`) Results ---"
     );
     println!(
         "  (1-RTT S3 Open baseline: {s3_open_ms:.2} ms, {s3_open_gets} GETs, {:.3} MiB)",
