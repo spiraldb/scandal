@@ -37,9 +37,13 @@ use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
-use super::{Budget, Case, Direction, IntSum, Materialization, Measure, Output, Type, Value};
+use super::{
+    Budget, Case, Direction, IntSum, Materialization, Measure, Node, Operator, Output, Type, Value,
+};
 use address::row_address;
 pub(super) use codec::answer;
+#[cfg_attr(not(feature = "merge"), allow(unused_imports))]
+pub(super) use codec::scalar;
 use codec::{INDEX, dtype, name, value};
 use writer::Writer;
 
@@ -57,6 +61,9 @@ pub(super) struct Engine {
     pub meter: Option<Arc<Meter>>,
     /// Planning failed for memory, so no scan runs.
     pub unplanned: Option<String>,
+    #[cfg_attr(not(feature = "merge"), allow(dead_code))]
+    /// The plan of each merge run, or the whole plan.
+    pub runs: Vec<Arc<Plan>>,
     launch: Launch,
 }
 
@@ -209,7 +216,22 @@ pub(super) fn build(c: &Case) -> VortexResult<Engine> {
         object,
         bytes: Vec::new(),
     };
-    let root = writer.plan(&c.plan, 0)?;
+    let runs = match (&c.operator, &c.plan) {
+        (Some(Operator::Merge { .. }), Node::Partitions(parts)) => {
+            let mut start = 0;
+            let mut runs = vec![];
+            for part in parts {
+                runs.push(writer.plan(part, start)?);
+                start += part.rows();
+            }
+            runs
+        }
+        _ => vec![writer.plan(&c.plan, 0)?],
+    };
+    let root = match runs.as_slice() {
+        [only] => Arc::clone(only),
+        _ => Plan::try_from_partitions(dtype.clone(), runs.clone())?,
+    };
     let predicate = c.predicate.expression(c.float_order).bind(&dtype)?;
     let mask = c.ordinal.then_some(FieldId(0)).into_iter();
     let mask = mask
@@ -303,6 +325,7 @@ pub(super) fn build(c: &Case) -> VortexResult<Engine> {
         window,
         meter,
         unplanned: None,
+        runs,
         launch: Launch {
             request: ScanRequest::from(Arc::new(program)),
             order,

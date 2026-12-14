@@ -1,8 +1,15 @@
 //! Scalar references for split scans and aggregates. Engine-free like `oracle`.
+#![allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    reason = "validated cases hold at most 1024 rows and 16 keys"
+)]
 use std::ops::Range;
 
-use super::oracle::{Stop, eligible, matching, same_rows};
-use super::{Aggregate, Case, Check, Finding, Float, Kind, Measure, Output, Type, Value};
+use super::oracle::{self, Stop, eligible, key_cmp, matching, same_rows};
+use super::{
+    Aggregate, Case, Check, Finding, Float, Kind, Measure, Operator, Output, Probe, Type, Value,
+};
 
 /// A finalized aggregate value. `None` in an answer slot is SQL NULL.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -173,4 +180,118 @@ pub fn check_splits(c: &Case, splits: &[SplitOutput]) -> Check<()> {
         })?;
     }
     Ok(())
+}
+
+/// Table row `i` with its ordinal and the projection.
+#[cfg_attr(not(feature = "merge"), allow(dead_code))]
+pub fn row(c: &Case, i: usize) -> Output {
+    let values = c.projection.iter().map(|&p| c.columns[p].values[i].clone());
+    Output {
+        ordinal: Some(i as u32),
+        values: values.collect(),
+    }
+}
+
+/// The rows a probe or merge must return, and whether their order counts:
+/// - `SortedProbe` emits each live row whose key equals some probe key
+///   (or none, for `exclude`) once. Key-ordered output is in sort order,
+///   which is physical order since the data is stored sorted.
+/// - `RandomProbe` emits every live match of each request, tagged with the
+///   request (a prepended `I32`); rows within a request are unordered, so
+///   both sides are compared sorted. Without a sorted primary key it uses
+///   SQL equality: NaN never matches.
+/// - `Merge` (`DuplicateKeyPolicy`) emits the live rows stably sorted by
+///   key, ties by run then position (`KeepAll`), or per equal key only the
+///   newest run's row (`LastWriteWins`).
+#[cfg_attr(not(feature = "merge"), allow(dead_code))]
+pub fn keyed(c: &Case, op: &Operator) -> (Vec<Output>, bool) {
+    let mut rows = vec![];
+    oracle::live(&c.plan, 0, &mut rows);
+    let (Operator::Probe { column, order, .. } | Operator::Merge { column, order, .. }) = *op;
+    let cell = |i: usize| c.columns[column].values[i].as_ref();
+    let (kind, keys) = match op {
+        Operator::Probe { kind, keys, .. } => (*kind, keys),
+        Operator::Merge { newest, .. } => {
+            rows.sort_by(|&a, &b| key_cmp(order, cell(a), cell(b)));
+            if *newest {
+                // Keys are unique per run, so the last equal row is newest.
+                let same = |a: usize, b: usize| key_cmp(order, cell(a), cell(b)).is_eq();
+                let next = rows.iter().skip(1).map(Some).chain([None]);
+                let kept = rows
+                    .iter()
+                    .zip(next)
+                    .filter(|(a, b)| b.is_none_or(|b| !same(**a, *b)));
+                rows = kept.map(|(&a, _)| a).collect();
+            }
+            return (rows.into_iter().map(|i| row(c, i)).collect(), true);
+        }
+    };
+    let nan_eq = order.nan_eq && kind != (Probe::Keys { primary: false });
+    let hit = |i: usize, key: &Value| match (kind, key) {
+        (Probe::Rows, Value::I32(id)) => i as i32 == *id,
+        _ => key_eq(nan_eq, cell(i), key),
+    };
+    if let Probe::Sorted { exclude, ordered } = kind {
+        let kept = rows
+            .into_iter()
+            .filter(|&i| keys.iter().any(|k| hit(i, k)) != exclude);
+        return (kept.map(|i| row(c, i)).collect(), ordered);
+    }
+    let mut tagged = vec![];
+    for (r, key) in keys.iter().enumerate() {
+        for &i in rows.iter().filter(|&&i| hit(i, key)) {
+            let mut o = row(c, i);
+            o.values.insert(0, Some(Value::I32(r as i32)));
+            tagged.push(o);
+        }
+    }
+    tagged.sort();
+    (tagged, false)
+}
+
+/// A probe or merge answer. A failure may stop early: a prefix in order,
+/// a sub-multiset otherwise. A random probe reports a request found
+/// exactly when it has a live match; a failure leaves later waves unanswered.
+#[cfg_attr(not(feature = "merge"), allow(dead_code))]
+pub fn check_keyed(
+    c: &Case,
+    op: &Operator,
+    rows: &[Output],
+    found: &[bool],
+    stop: Stop,
+) -> Check<()> {
+    let (expected, ordered) = keyed(c, op);
+    if let Operator::Probe {
+        kind: Probe::Keys { .. } | Probe::Rows,
+        keys,
+        ..
+    } = op
+    {
+        let tag = |r: usize| Some(Value::I32(r as i32));
+        let wanted: Vec<_> = (0..keys.len())
+            .map(|r| expected.iter().any(|o| o.values[0] == tag(r)))
+            .collect();
+        if found.len() > keys.len()
+            || stop == Stop::Finished && found.len() != keys.len()
+            || wanted[..found.len()] != *found
+        {
+            let detail = format!("found bits expected {wanted:?}, observed {found:?}");
+            return Err(Finding::new(Kind::Answer, detail));
+        }
+    }
+    let mut view = c.clone();
+    view.direction = [super::Direction::Unordered, super::Direction::Forward][usize::from(ordered)];
+    same_rows(&view, expected, rows, stop)
+}
+
+/// Key equality (`SortOrder::float_eq`): SQL NULL never matches, `-0 = +0`,
+/// and NaN matches NaN only under `nan_eq`.
+pub fn key_eq(nan_eq: bool, a: Option<&Value>, b: &Value) -> bool {
+    match (a, b) {
+        (Some(Value::F64(Float(x))), Value::F64(Float(y))) if x.is_nan() || y.is_nan() => {
+            nan_eq && x.is_nan() && y.is_nan()
+        }
+        (Some(Value::F64(Float(x))), Value::F64(Float(y))) => x == y,
+        (a, b) => a == Some(b),
+    }
 }

@@ -15,6 +15,8 @@ use serde::{Deserialize, Serialize};
 use vortex_array::ExecutionCtx;
 
 mod checks;
+#[cfg(feature = "merge")]
+mod operator;
 mod step;
 
 use super::layout::{self, Engine};
@@ -46,7 +48,8 @@ pub enum Action {
     Cancel,
 }
 
-/// `Error`: the worker reported an error and the host dropped it.
+/// `Input`: a probe took its next key wave. `Copied`: a merge passed rows
+/// through. `Error`: the worker reported an error and the host dropped it.
 /// `Withheld`: the scheduler held back queued reads, for memory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Observed {
@@ -61,6 +64,8 @@ pub enum Observed {
     Read { offset: usize, bytes: usize },
     Cancelled { woken: usize },
     Late,
+    Input,
+    Copied(usize),
     Error,
     Withheld,
     Ok,
@@ -83,9 +88,15 @@ enum State {
         _guard: WaitRegistration,
     },
 }
+#[allow(clippy::large_enum_variant, reason = "one per actor")]
+enum Worker {
+    Scan(ScanWorker),
+    #[cfg(feature = "merge")]
+    Op(Box<dyn operator::Operated>),
+}
 struct Actor {
     state: State,
-    worker: ScanWorker,
+    worker: Worker,
 }
 struct Read {
     offset: usize,
@@ -101,8 +112,8 @@ enum Task {
 
 /// The scan of the current split. Splits run one after another.
 struct Current {
-    scan: Arc<Scan>,
-    _resume_lease: ScanLease,
+    /// `None` while a probe or merge runs instead.
+    scan: Option<(Arc<Scan>, ScanLease)>,
     range: std::ops::Range<u64>,
     estimate: u64,
 }
@@ -132,6 +143,9 @@ pub(super) struct Host<'a> {
     withheld: Option<(Arc<Bell>, WaitRegistration)>,
     /// The case runs again on the same engine after its first pass.
     pass: usize,
+    /// Found bits of each answered random-probe request.
+    #[cfg_attr(not(feature = "merge"), allow(dead_code))]
+    found: Vec<bool>,
 }
 
 impl<'a> Host<'a> {
@@ -166,13 +180,15 @@ impl<'a> Host<'a> {
             failure: Failure::default(),
             withheld: None,
             pass: 0,
+            found: vec![],
         };
         host.begin()?;
         Ok(host)
     }
 
     fn scan(&self) -> &Arc<Scan> {
-        &self.current.as_ref().expect("a scan is running").scan
+        let current = self.current.as_ref().expect("a scan is running");
+        &current.scan.as_ref().expect("not an operator").0
     }
 
     /// Start the next split's scan, if any, with a fresh set of workers.
@@ -180,23 +196,36 @@ impl<'a> Host<'a> {
         let Some((range, estimate, plan)) = self.engine.pending.pop_front() else {
             return Ok(());
         };
-        let scan = Arc::new(self.engine.start(plan, range.start)?);
-        self.ctx = ExecutionCtx::new(scan.session().clone());
-        self.actors = (0..self.case.workers)
-            .map(|id| {
-                let worker = scan.worker();
-                let state = State::Ready;
-                (id, Actor { worker, state })
-            })
-            .collect();
         self.retired = false;
         self.failure = Failure {
             refusals: self.engine.refusals(),
             ..Failure::default()
         };
+        #[cfg(feature = "merge")]
+        if let Some(op) = &self.case.operator {
+            let runs = self.engine.runs.clone();
+            let worker = operator::open(self.case, op, runs, Arc::clone(&self.engine.io));
+            let (worker, state) = (Worker::Op(worker), State::Ready);
+            self.actors = [(0, Actor { worker, state })].into();
+            self.found.clear();
+            self.current = Some(Current {
+                scan: None,
+                range,
+                estimate,
+            });
+            return Ok(());
+        }
+        let scan = Arc::new(self.engine.start(plan, range.start)?);
+        self.ctx = ExecutionCtx::new(scan.session().clone());
+        self.actors = (0..self.case.workers)
+            .map(|id| {
+                let worker = Worker::Scan(scan.worker());
+                let state = State::Ready;
+                (id, Actor { worker, state })
+            })
+            .collect();
         self.current = Some(Current {
-            _resume_lease: scan.acquire_lease(),
-            scan,
+            scan: Some((Arc::clone(&scan), scan.acquire_lease())),
             range,
             estimate,
         });
