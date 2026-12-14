@@ -2,6 +2,8 @@
 
 Comprehensive benchmark results comparing **ScanDAL** (*Scanning Data Access Layer*) integrations directly against native query engine and format readers across local NVMe and simulated cloud object storage.
 
+For a controlled comparison of physical reads, repeated decodes and first-batch latency, see [Predicate evidence and Parquet scheduling windows](performance/predicate-work.md).
+
 ---
 
 ## Test Environment & Methodology

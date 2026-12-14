@@ -1,0 +1,168 @@
+--- a/crates/scandal-parquet/src/chunk.rs
++++ b/crates/scandal-parquet/src/chunk.rs
+@@ -501,7 +501,7 @@
+         {
+             return Ok(cached);
+         }
+-        if let Some(page) = FastPageDecompressor::try_decode_page(&raw, &self.col_meta)? {
++        if let Some(page) = FastPageDecompressor::try_decode_page(&raw, off, &self.col_meta)? {
+             // Cache the decompressed page in thread-local LRU so if this key page matched AND is
+             // projected in Stage 2, `SkippedPageDecoder` reuses `page` with 0 re-decompression!
+             DecompressedPageCache::insert(
+@@ -572,7 +572,7 @@
+         let raw_dict = reader.slice_range(dict_off, dict_len)?;
+
+         let (dict_page, used_fast) =
+-            if let Some(p) = FastPageDecompressor::try_decode_page(&raw_dict, &self.col_meta)? {
++            if let Some(p) = FastPageDecompressor::try_decode_page(&raw_dict, dict_off, &self.col_meta)? {
+                 (p, true)
+             } else {
+                 let mut stream =
+--- a/crates/scandal-parquet/src/pages/array_reader.rs
++++ b/crates/scandal-parquet/src/pages/array_reader.rs
+@@ -185,7 +185,7 @@
+             let dict_len = usize::try_from(dr.end.saturating_sub(dr.start))
+                 .map_err(|e| ParquetError::General(format!("Dict length overflow: {e}")))?;
+             if let Ok(raw_dict) = reader.slice_range(dr.start, dict_len)
+-                && let Some(page) = FastPageDecompressor::try_decode_page(&raw_dict, col_meta)
++                && let Some(page) = FastPageDecompressor::try_decode_page(&raw_dict, dr.start, col_meta)
+                     .map_err(|e| ParquetError::General(e.to_string()))?
+                 && page.is_dictionary_page()
+             {
+@@ -237,7 +237,7 @@
+         {
+             return Ok(cached);
+         }
+-        if let Some(page) = FastPageDecompressor::try_decode_page(&raw, col_meta)
++        if let Some(page) = FastPageDecompressor::try_decode_page(&raw, off, col_meta)
+             .map_err(|e| ParquetError::General(e.to_string()))?
+         {
+             if cache_page {
+@@ -375,7 +375,7 @@
+                 )?;
+                 Ok(Some(page))
+             }
+-            Self::Sequential { reader } => reader.get_next_page(),
++            Self::Sequential { reader } => reader.get_next_page().inspect(|page| assert!(page.is_none(), "unmeasured fallback page")),
+         }
+     }
+
+--- a/crates/scandal-parquet/src/pages/decompress.rs
++++ b/crates/scandal-parquet/src/pages/decompress.rs
+@@ -469,7 +469,7 @@
+     /// Reads and decompresses (`UNCOMPRESSED`, `SNAPPY`, `ZSTD`, `LZ4_RAW`, `GZIP`, `BROTLI`) the next page.
+     pub fn next_page(&mut self) -> VortexResult<Option<Page>> {
+         self.inner
+-            .get_next_page()
++            .get_next_page().inspect(|page| assert!(page.is_none(), "unmeasured fallback page"))
+             .map_err(|e| vortex_err!("Failed to read/decompress Parquet page: {e}"))
+     }
+
+@@ -494,7 +494,7 @@
+             && let Ok(dict_off) = u64::try_from(dict_off_i64)
+             && let Ok(dict_len) = usize::try_from(first_data_loc.offset - dict_off_i64)
+             && let Ok(raw_dict) = reader.slice_range(dict_off, dict_len)
+-            && let Some(page) = FastPageDecompressor::try_decode_page(&raw_dict, col_meta)?
++            && let Some(page) = FastPageDecompressor::try_decode_page(&raw_dict, dict_off, col_meta)?
+             && page.is_dictionary_page()
+         {
+             return Ok(Some(page));
+@@ -731,7 +731,7 @@
+     /// page slice. Returns `Ok(None)` for encrypted, CRC-checked, `INDEX_PAGE`, or non-standard
+     /// headers so callers seamlessly fall back to [`PageStream`].
+     pub(crate) fn try_decode_page(
+-        raw: &Bytes,
++        raw: &Bytes, offset: u64,
+         col_meta: &ColumnChunkMetaData,
+     ) -> VortexResult<Option<Page>> {
+         let Some((header_len, uncomp_len, comp_len, sub)) = Self::parse_header(raw.as_ref()) else {
+@@ -838,6 +838,11 @@
+                 is_sorted,
+             },
+         };
++
++        let codec_bytes = if can_decompress && !matches!(compression, Compression::UNCOMPRESSED) {
++            uncomp_len - prefix_len
++        } else { 0 };
++        PAGE_EVENTS.lock().unwrap().push((offset, page.is_dictionary_page(), uncomp_len, codec_bytes));
+         Ok(Some(page))
+     }
+
+@@ -1135,3 +1140,5 @@
+     });
+     PageBufferPool::trim_thread_local();
+ }
++
++pub static PAGE_EVENTS: std::sync::Mutex<Vec<(u64,bool,usize,usize)>> = std::sync::Mutex::new(Vec::new());
+--- a/crates/scandal-parquet/src/pages/mod.rs
++++ b/crates/scandal-parquet/src/pages/mod.rs
+@@ -122,7 +122,7 @@
+         value_dtype: &DType,
+     ) -> VortexResult<ArrayRef> {
+         if let Some(page) =
+-            decompress::FastPageDecompressor::try_decode_page(&dict_bytes, col_meta)?
++            decompress::FastPageDecompressor::try_decode_page(&dict_bytes, dict_range.start, col_meta)?
+             && page.is_dictionary_page()
+         {
+             let decoded = ParquetDictDecoder::decode_dictionary_page(&page, descr, value_dtype)?;
+@@ -136,7 +136,7 @@
+         let mut page_reader = SerializedPageReader::new(reader, col_meta, 1, None)
+             .map_err(|e| vortex_err!("Failed to open dictionary SerializedPageReader: {e}"))?;
+         let Some(page) = page_reader
+-            .get_next_page()
++            .get_next_page().inspect(|page| assert!(page.is_none(), "unmeasured fallback page"))
+             .map_err(|e| vortex_err!("Failed to read Parquet dictionary page: {e}"))?
+         else {
+             vortex_bail!("Missing Parquet dictionary page at {dict_range:?}");
+--- a/crates/scandal-parquet/src/pages/skipped.rs
++++ b/crates/scandal-parquet/src/pages/skipped.rs
+@@ -948,7 +948,7 @@
+                     DecompressedPageCache::get(page_cache_id, file_len, off, compression, phys, len)
+             {
+                 resolved.push(Some(cached));
+-            } else if let Some(page) = FastPageDecompressor::try_decode_page(&raw, col_meta)? {
++            } else if let Some(page) = FastPageDecompressor::try_decode_page(&raw, off, col_meta)? {
+                 if straddles_window {
+                     DecompressedPageCache::insert(
+                         page_cache_id,
+--- a/crates/scandal-parquet/tests/predicate_work.rs
++++ b/crates/scandal-parquet/tests/predicate_work.rs
+@@ -265,6 +265,8 @@
+     let mut first = 0;
+     let mut first_rounds = 0;
+     trim_thread_local_page_caches();
++    let events = &scandal_parquet::pages::decompress::PAGE_EVENTS;
++    events.lock().unwrap().clear();
+     let cpu = thread_cpu_ns();
+     let start = Instant::now();
+     let scan = Scan::open_with_scheduler(plan, request, scheduler, ScanOrder::RowOrdered)?;
+@@ -321,6 +323,21 @@
+         .zip(cpu)
+         .map_or_else(|| "NA".to_owned(), |(end, start)| (end - start).to_string());
+     drop(worker);
++    let events = std::mem::take(&mut *events.lock().unwrap());
++    let mut seen = std::collections::HashSet::new();
++    let (mut dict, mut bodies, mut calls, mut output, mut repeats, mut repeat_calls) = (0usize,0usize,0usize,0usize,0usize,0usize);
++    for &(offset, dictionary, body, codec) in &events {
++        dict += usize::from(dictionary);
++        bodies += body;
++        calls += usize::from(codec > 0);
++        output += codec;
++        if !seen.insert(offset) {
++            repeats += 1;
++            repeat_calls += usize::from(codec > 0);
++        }
++    }
++    assert!(!events.is_empty());
++    println!("decode,{case:?},{},{},{dict},{bodies},{calls},{output},{repeats},{repeat_calls}", profile.rtt_ns, events.len()-dict);
+     drop(scan);
+     drop(budget);
+     assert_eq!(reservations.current.load(Ordering::Relaxed), 0);
+@@ -377,6 +394,7 @@
+ #[test]
+ #[ignore = "physical scan work and timing comparison"]
+ fn predicate_work() -> VortexResult<()> {
++    println!("decode,case,rtt_ns,data_pages,dictionary_pages,page_body_bytes,codec_calls,codec_output_bytes,repeat_pages,repeat_codec_calls");
+     println!(
+         "work,case,rtt_ns,rows,batches,reads,bytes,rounds,row_reads,a_reads,b_reads,data_page_hits,distinct_pages,peak_reserved_bytes,sampled_segment_bytes,first_ns,first_rounds,wall_ns,cpu_ns,wall_plus_rtt_ns"
+     );
