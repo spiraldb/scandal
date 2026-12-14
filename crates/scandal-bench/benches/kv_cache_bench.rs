@@ -705,7 +705,7 @@ async fn main() -> BenchResult {
 
     let vx_obj = ObjPath::from("kv_bench.vortex");
     let vx_len = std::fs::metadata(&vx_path)?.len();
-    let vx_ident = ObjectIdentity::versioned("s3://kv-bench/kv_bench.vortex", "v1");
+    let vx_ident = ObjectIdentity::immutable("s3://kv-bench/kv_bench.vortex", "v1");
     let vx_plan = open_file_plan(
         &vx_path,
         vx_ident.clone(),
@@ -715,7 +715,7 @@ async fn main() -> BenchResult {
     let pq_obj = ObjPath::from("kv_bench.parquet");
     let pq_len = std::fs::metadata(&pq_path)?.len();
     let pq_session = ParquetSession::new();
-    let pq_ident = ObjectIdentity::versioned("s3://kv-bench/kv_bench.parquet", "v1");
+    let pq_ident = ObjectIdentity::immutable("s3://kv-bench/kv_bench.parquet", "v1");
     let pq_plan = open_file_plan(
         &pq_path,
         pq_ident.clone(),

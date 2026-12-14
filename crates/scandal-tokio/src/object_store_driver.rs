@@ -13,54 +13,26 @@ use rustc_hash::FxHashMap;
 use scandal::host::HostIoDriver;
 #[cfg(not(target_arch = "wasm32"))]
 use scandal::host::LocalFileDriver;
-use scandal::io::{ByteRead, IoScheduler, ObjectId, PhysicalRead, PhysicalReadResult};
+use scandal::io::{
+    ByteRead, IoScheduler, ObjectId, ObjectRevision, PhysicalRead, PhysicalReadResult,
+};
 use tokio::runtime::Handle as TokioHandle;
 use tokio::time::Instant;
 use vortex_array::buffer::BufferHandle;
 use vortex_buffer::{ByteBuffer, ByteBufferMut};
 use vortex_error::{SharedVortexResult, vortex_err};
 
-/// Backend conditions for reads of a particular object snapshot. An opaque
-/// cache token alone never implies a backend version or an ETag.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ObjectRevision {
-    if_match: Option<String>,
-    version: Option<String>,
-    size: u64,
-}
-
-impl ObjectRevision {
-    /// Modification times and length alone cannot identify a revision.
-    #[must_use]
-    pub fn from_meta(meta: &ObjectMeta) -> Option<Self> {
-        let if_match = meta.e_tag.as_ref().filter(|s| !s.is_empty()).cloned();
-        let version = meta.version.as_ref().filter(|s| !s.is_empty()).cloned();
-        (if_match.is_some() || version.is_some()).then_some(Self {
-            if_match,
-            version,
-            size: meta.size,
-        })
-    }
-
-    /// Length-prefix the ETag because both identifiers can contain delimiters.
-    #[must_use]
-    pub fn cache_token(&self) -> Arc<str> {
-        let tag = self.if_match.as_deref().unwrap_or_default();
-        let version = self.version.as_deref().unwrap_or_default();
-        format!("{}:{}:{tag}{version}", self.size, tag.len()).into()
-    }
-
-    fn matches(&self, meta: &ObjectMeta) -> bool {
-        self.size == meta.size
-            && (self.if_match.is_none() || self.if_match == meta.e_tag)
-            && (self.version.is_none() || self.version == meta.version)
-    }
+/// Capture the conditions reported by a listing, HEAD or ranged GET.
+/// Size is an extent check, never a freshness validator.
+#[must_use]
+pub fn object_revision(meta: &ObjectMeta) -> ObjectRevision {
+    ObjectRevision::validated(meta.e_tag.as_deref(), meta.version.as_deref()).unwrap_or_default()
 }
 
 #[derive(Clone)]
 struct StorePath {
     path: ObjectPath,
-    revision: Option<Arc<ObjectRevision>>,
+    size: Option<u64>,
 }
 
 /// `object_store::ObjectStore`-backed [`HostIoDriver`] for S3, GCS, Azure, HTTP, and local FS.
@@ -111,17 +83,13 @@ impl ObjectStoreDriver {
 
     /// Maps an [`ObjectId`] registered in `IoScheduler` to its [`ObjectPath`] in `ObjectStore`.
     pub fn register_path(&self, id: ObjectId, path: impl Into<ObjectPath>) {
-        self.register_path_with_revision(id, path.into(), None);
+        self.register_path_with_size(id, path.into(), None);
     }
 
-    /// Apply the same snapshot conditions to every range and suffix GET.
-    pub fn register_path_with_revision(
-        &self,
-        id: ObjectId,
-        path: ObjectPath,
-        revision: Option<Arc<ObjectRevision>>,
-    ) {
-        self.paths.write().insert(id, StorePath { path, revision });
+    /// Map the scheduler ID to the backend path and its expected extent.
+    /// The read itself always supplies the revision, even without a route.
+    pub fn register_path_with_size(&self, id: ObjectId, path: ObjectPath, size: Option<u64>) {
+        self.paths.write().insert(id, StorePath { path, size });
     }
 
     /// Unregisters the [`ObjectPath`] mapping for `id`.
@@ -150,6 +118,24 @@ impl ObjectStoreDriver {
         self.total_bytes.load(Ordering::Acquire)
     }
 
+    fn get_options(pr: &PhysicalRead) -> GetOptions {
+        let range = match pr.read {
+            ByteRead::Range {
+                byte_offset: offset,
+                len_bytes: len,
+                ..
+            } => GetRange::Bounded(offset..offset.saturating_add(u64::from(len))),
+            ByteRead::Suffix { len_bytes: len } => GetRange::Suffix(u64::from(len)),
+        };
+        let validators = pr.identity.revision.validators();
+        GetOptions {
+            range: Some(range),
+            if_match: validators.and_then(|v| v.etag()).map(str::to_owned),
+            version: validators.and_then(|v| v.version()).map(str::to_owned),
+            ..GetOptions::default()
+        }
+    }
+
     async fn fetch_result(
         &self,
         pr: PhysicalRead,
@@ -163,35 +149,34 @@ impl ObjectStoreDriver {
                 "object store route is no longer registered"
             )));
         }
-        let StorePath { path, revision } = path_opt.unwrap_or_else(|| StorePath {
+        let StorePath { path, size } = path_opt.unwrap_or_else(|| StorePath {
             path: ObjectPath::from(pr.identity.location.as_ref()),
-            revision: None,
+            size: None,
         });
         self.total_gets.fetch_add(1, Ordering::AcqRel);
-        let range = match pr.read {
-            ByteRead::Range {
-                byte_offset: offset,
-                len_bytes: len,
-                ..
-            } => GetRange::Bounded(offset..offset.saturating_add(u64::from(len))),
-            ByteRead::Suffix { len_bytes: len } => GetRange::Suffix(u64::from(len)),
-        };
-        let opts = GetOptions {
-            range: Some(range),
-            if_match: revision.as_ref().and_then(|r| r.if_match.clone()),
-            version: revision.as_ref().and_then(|r| r.version.clone()),
-            ..GetOptions::default()
-        };
+        let opts = Self::get_options(&pr);
+        let validators = pr.identity.revision.validators();
         let dispatch = Instant::now();
-        let result = self
-            .store
-            .get_opts(&path, opts)
-            .await
-            .map_err(|e| Arc::new(vortex_err!("{e}")))?;
-        // Some stores ignore GET conditions. Check before returning any bytes
-        // to the scheduler or publishing a cache block under the original key.
-        if revision.as_ref().is_some_and(|r| !r.matches(&result.meta)) {
-            return Err(Arc::new(vortex_err!("object revision changed for {path}")));
+        let result = self.store.get_opts(&path, opts).await.map_err(|e| {
+            Arc::new(match e {
+                object_store::Error::Precondition { .. } => {
+                    PhysicalReadResult::object_conflict(e.to_string())
+                }
+                _ => vortex_err!("{e}"),
+            })
+        })?;
+        // Some stores ignore selectors. Verify before even receiving the
+        // payload, including reads widened by the block cache.
+        let meta = &result.meta;
+        if validators.is_some_and(|v| !v.matches(meta.e_tag.as_deref(), meta.version.as_deref())) {
+            return Err(Arc::new(PhysicalReadResult::object_conflict(format!(
+                "object revision changed for {path}"
+            ))));
+        }
+        if size.is_some_and(|expected| expected != meta.size) {
+            return Err(Arc::new(PhysicalReadResult::object_conflict(format!(
+                "conflicting length for registered object {path}"
+            ))));
         }
         self.receive(&pr, scheduler, dispatch, result).await
     }

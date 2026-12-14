@@ -260,7 +260,13 @@ impl IoScope {
     pub(crate) fn bind_object(&self, object: &ObjectSpec) -> VortexResult<ObjectId> {
         match &self.binding {
             Some(binding) => binding.bind(&self.scheduler, object),
-            None => Ok(self.scheduler.register(object.clone())),
+            None => {
+                let id = self.scheduler.register(object.clone());
+                if let Some(size) = object.object_len_bytes {
+                    self.scheduler.check_object_len(id, size)?;
+                }
+                Ok(id)
+            }
         }
     }
 

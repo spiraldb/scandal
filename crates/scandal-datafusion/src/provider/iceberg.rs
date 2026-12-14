@@ -37,7 +37,7 @@ where
     let pending = entries
         .iter_mut()
         .map(|entry| &mut entry.data_file)
-        .filter(|file| file.size().is_none() || !file.is_versioned());
+        .filter(|file| file.size().is_none() || !file.revision().is_pinned());
     stream::iter(pending)
         .map(Ok)
         .try_for_each_concurrent(concurrency.max(1), |file| {
@@ -153,7 +153,7 @@ mod tests {
             let file = ScandalObjectEntry::with_size(path, 4);
             let file = if path == "pinned" {
                 // Absent from the store. This file must never enter the resolution queue.
-                let pinned = file.with_version("snapshot");
+                let pinned = file.with_immutable_token("snapshot");
                 expected.push(pinned.clone());
                 pinned
             } else {
@@ -171,7 +171,7 @@ mod tests {
         let active = Cell::new(0);
         let peak = Cell::new(0);
         resolve_data_files(&mut entries, 2, |file| async {
-            assert!(!file.is_versioned());
+            assert!(!file.revision().is_pinned());
             active.set(active.get() + 1);
             peak.set(peak.get().max(active.get()));
             tokio::task::yield_now().await;

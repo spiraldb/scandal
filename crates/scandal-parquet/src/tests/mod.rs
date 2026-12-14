@@ -1187,8 +1187,8 @@ fn parquet_cache_identity_distinct_across_row_groups_windows_and_versions() -> V
 
     // 2. With versioned `object_identity`: distinct fingerprints across RowGroups, intra-RG windows,
     //    and file versions; identical across two independent opens of the same versioned file.
-    let id_v1 = ObjectIdentity::versioned("s3://bucket/part-0.parquet", "etag-1");
-    let id_v2 = ObjectIdentity::versioned("s3://bucket/part-0.parquet", "etag-2");
+    let id_v1 = ObjectIdentity::immutable("s3://bucket/part-0.parquet", "etag-1");
+    let id_v2 = ObjectIdentity::immutable("s3://bucket/part-0.parquet", "etag-2");
 
     let plan_v1_a = ParquetPlanBuilder::with_default_session(scandal::io::ObjectId(1))
         .with_file_len(file_len)
@@ -1198,7 +1198,7 @@ fn parquet_cache_identity_distinct_across_row_groups_windows_and_versions() -> V
     let plan_v1_b = ParquetPlanBuilder::with_default_session(scandal::io::ObjectId(2))
         .with_file_len(file_len)
         .with_target_morsel_rows(Some(200))
-        .with_object_identity(ObjectIdentity::versioned(
+        .with_object_identity(ObjectIdentity::immutable(
             "s3://bucket/part-0.parquet",
             "etag-1",
         ))

@@ -22,7 +22,7 @@ use vortex_functions::list_transform::{ListTransform, ListTransformOptions};
 use vortex_functions::lower_bound::{LowerBound as LowerBoundFn, LowerBoundKind};
 
 use crate::compile::{ScanProgram, program::PartialMergeStrategy};
-use crate::io::ObjectIdentity;
+use crate::io::{ObjectIdentity, ObjectRevision};
 use crate::kernel::RowSet;
 use crate::operator::scan::ScanRequest;
 use crate::plan::{AggRequest, DynamicExprUpdates, Emit, UnnestNullHandling, UnnestSpec};
@@ -83,11 +83,11 @@ impl PlanCacheIdentity {
         self
     }
 
-    /// Returns `true` iff the underlying [`ObjectIdentity`] carries an explicit version/ETag token.
+    /// Returns `true` iff the underlying [`ObjectIdentity`] is pinned to a revision.
     #[inline]
     #[must_use]
     pub fn has_version_token(&self) -> bool {
-        self.object.version.as_ref().is_some_and(|v| !v.is_empty())
+        self.object.revision.is_pinned()
     }
 
     /// Computes a canonical 32-byte BLAKE3 digest of this plan slice identity.
@@ -255,13 +255,29 @@ impl CanonicalFingerprint {
         CacheKey::new(CacheNamespace::Metadata, *h.finalize().as_bytes())
     }
 
-    /// Computes a [`CacheNamespace::Block`] key for `(identity, block_idx, block_size)`.
+    /// Include the object extent in a [`CacheNamespace::Block`] key. A later
+    /// registration with a contradictory length must miss, even when its
+    /// purported tail coincides with an entire cached interior block.
     #[must_use]
-    pub fn block_key(identity: &ObjectIdentity, block_idx: u64, block_size: u32) -> CacheKey {
+    pub fn block_key(
+        identity: &ObjectIdentity,
+        object_len: Option<u64>,
+        block_idx: u64,
+        block_size: u32,
+    ) -> CacheKey {
         let mut h = Hasher::new();
         h.update(FP_DOMAIN_VERSION);
         h.update(b":block:");
         hash_object_identity(&mut h, identity);
+        match object_len {
+            Some(len) => {
+                h.update(&[1]);
+                h.update(&len.to_le_bytes());
+            }
+            None => {
+                h.update(&[0]);
+            }
+        }
         h.update(&block_idx.to_le_bytes());
         h.update(&block_size.to_le_bytes());
         CacheKey::new(CacheNamespace::Block, *h.finalize().as_bytes())
@@ -876,13 +892,21 @@ const fn ptype_byte(pt: PType) -> u8 {
 
 fn hash_object_identity(h: &mut Hasher, obj: &ObjectIdentity) {
     hash_str(h, &obj.location);
-    match &obj.version {
-        None => {
-            h.update(&[0u8]);
+    // Retain the existing encoding of unversioned and host-asserted objects.
+    // Tag conditional reads separately, including which validator is present.
+    match &obj.revision {
+        ObjectRevision::Unversioned => {
+            h.update(&[0]);
         }
-        Some(ver) => {
-            h.update(&[1u8]);
-            hash_str(h, ver);
+        ObjectRevision::Immutable(token) => {
+            h.update(&[1]);
+            hash_str(h, token.as_ref());
+        }
+        ObjectRevision::Validated(conditions) => {
+            h.update(&[2]);
+            // Empty strings cannot be stored and represent absent fields.
+            hash_str(h, conditions.etag().unwrap_or_default());
+            hash_str(h, conditions.version().unwrap_or_default());
         }
     }
     hash_bytes(h, &obj.scope);

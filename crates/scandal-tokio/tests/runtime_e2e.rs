@@ -1226,7 +1226,7 @@ mod runtime_suite {
                 resume: Notify::new(),
             });
             let id = rt.register_custom_object(
-                ObjectSpec::new(ObjectIdentity::versioned("race", "A"), 2, None, None),
+                ObjectSpec::new(ObjectIdentity::immutable("race", "A"), 2, None, None),
                 gate.clone(),
             );
             gate.driver.insert(id, Bytes::from_static(b"rejected"));
@@ -1410,7 +1410,7 @@ mod runtime_suite {
                         });
                         let id = rt.register_custom_object(
                             ObjectSpec::new(
-                                ObjectIdentity::versioned("discovery", "v"),
+                                ObjectIdentity::immutable("discovery", "v"),
                                 1,
                                 None,
                                 (!discovery).then_some(8),
@@ -1569,7 +1569,7 @@ mod runtime_suite {
                     driver: YieldingAsyncDriver::new(0),
                     resume: Notify::new(),
                 });
-                let identity = ObjectIdentity::versioned("extent", "A");
+                let identity = ObjectIdentity::immutable("extent", "A");
                 let id = rt.register_custom_object(
                     ObjectSpec::new(identity.clone(), 1, None, Some(8)),
                     gate.clone(),
@@ -1602,7 +1602,10 @@ mod runtime_suite {
                     };
                     assert_eq!(out[0].as_host().as_slice(), b"d");
                     let key = RuntimeBlockKey::Versioned(CanonicalFingerprint::block_key(
-                        &identity, 0, 8,
+                        &identity,
+                        Some(8),
+                        0,
+                        8,
                     ));
                     let alias = rt.block_cache().unwrap().get(&key);
                     assert_eq!(alias.is_some(), expanded);
@@ -2309,7 +2312,7 @@ mod runtime_suite {
             // Verify `known_size = None` read extending past EOF (`100 KiB` object read at `0..192 KiB`
             // covering past-EOF block `b = 2`) caches 0 empty blocks and bills 0 phantom bytes!
             let eof_payload = Bytes::from(vec![7_u8; 100 * 1024]);
-            let eof_identity = ObjectIdentity::versioned("s3://bucket/unknown_len_eof.bin", "v1");
+            let eof_identity = ObjectIdentity::immutable("s3://bucket/unknown_len_eof.bin", "v1");
             let obj_eof = runtime.register_custom_object(
                 ObjectSpec::new(eof_identity.clone(), 4, None, None),
                 Arc::clone(&driver) as Arc<dyn HostIoDriver>,
@@ -2341,6 +2344,7 @@ mod runtime_suite {
             let block_key = |index| {
                 RuntimeBlockKey::Versioned(CanonicalFingerprint::block_key(
                     &eof_identity,
+                    Some(100 * 1024),
                     index,
                     BLOCK_BYTES as u32,
                 ))

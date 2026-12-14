@@ -183,8 +183,8 @@ mod tests {
             .registration(oid)
             .ok_or("missing registered ObjectSpec on ScanRuntime")?;
         assert!(
-            spec.identity.version.is_some(),
-            "ScanRuntime-backed cloud tables must register a versioned ObjectIdentity!"
+            spec.identity.revision.is_pinned(),
+            "ScanRuntime-backed cloud tables must register a pinned ObjectIdentity!"
         );
         assert_eq!(
             spec.coalesce,

@@ -21,12 +21,13 @@ use vortex_error::SharedVortexResult;
 use scandal::host::{HostIoDriver, MemoryObjectDriver};
 use scandal::io::{
     ByteRead, CoalesceConfig, DispatchPriority, FetchPriority, IoIntent, IoScheduler,
-    MemoryPlacement, ObjectId, ObjectIdentity, ObjectSpec, PhysicalRead, PhysicalReadId,
-    PhysicalReadResult, ReadTarget,
+    MemoryPlacement, ObjectId, ObjectIdentity, ObjectRevision, ObjectSpec, PhysicalRead,
+    PhysicalReadId, PhysicalReadResult, ReadTarget,
 };
 use scandal::kernel::ObjectLatencyProfile;
 
 use super::{ObjectLease, RuntimeBlockCache, RuntimeIoRouter, ScanRuntime};
+use crate::object_store_driver::object_revision;
 
 // Force the last old lease to drop exactly when the new route is being installed.
 #[derive(Debug)]
@@ -187,13 +188,15 @@ fn object_lease_unregisters_scheduler_closes_local_driver_and_drops_weak_object_
     // 2. Weak<ObjectStoreDriver>: dropping ObjectLease releases the ObjectStore immediately!
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let weak_store = Arc::downgrade(&store);
-    let store_lease = runtime.register_object_store_path_leased(
-        store,
-        ObjectPath::from("part-0.vortex"),
-        Some(4096),
-        16,
-        Some(CoalesceConfig::object_store()),
-    );
+    let store_lease = runtime
+        .register_object_store_path_leased(
+            store,
+            ObjectPath::from("part-0.vortex"),
+            Some(4096),
+            16,
+            Some(CoalesceConfig::object_store()),
+        )
+        .expect("register");
     let store_obj_id = store_lease.id();
     assert_eq!(runtime.io_router().live_store_driver_count(), 1);
     assert!(!runtime.io_router().is_synchronous());
@@ -214,13 +217,15 @@ fn store_registration_seeds_from_backend_and_keeps_transfer_samples() {
     let runtime = ScanRuntime::new(1024 * 1024);
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let register = |coalesce| {
-        runtime.register_object_store_path_leased(
-            Arc::clone(&store),
-            ObjectPath::from("sample.bin"),
-            Some(4096),
-            16,
-            Some(coalesce),
-        )
+        runtime
+            .register_object_store_path_leased(
+                Arc::clone(&store),
+                ObjectPath::from("sample.bin"),
+                Some(4096),
+                16,
+                Some(coalesce),
+            )
+            .expect("register")
     };
     let initial = register(CoalesceConfig::nvme());
     let scheduler = runtime.scheduler();
@@ -260,7 +265,9 @@ async fn only_successful_storage_misses_train_the_transfer_profile() {
     let spec = ObjectSpec::object_storage("sample.bin", Some(2048))
         .with_latency_profile(ObjectLatencyProfile::in_memory());
     let identity = spec.identity.clone();
-    let object = runtime.register_object_store_with_spec(spec, throttled, path.clone());
+    let object = runtime
+        .register_object_store_with_spec(spec, throttled, path.clone())
+        .expect("register");
     let scheduler = runtime.scheduler();
     let read = |seq| {
         runtime.io_router().execute_read_with_scheduler(
@@ -324,13 +331,13 @@ fn shared_cache_isolates_reused_object_ids_scopes_and_block_sizes() {
     let unversioned = ObjectIdentity::named("file");
     read(unversioned.clone(), 4, 1);
     read(unversioned, 4, 2);
-    let mut scoped = ObjectIdentity::versioned("file", "v1");
+    let mut scoped = ObjectIdentity::immutable("file", "v1");
     read(scoped.clone(), 4, 3);
     scoped.scope = Arc::from([1]);
     read(scoped.clone(), 4, 4);
     // A 4-byte hit for the first 8-byte block would truncate this read.
     read(scoped.clone(), 8, 4);
-    scoped.version = Some(Arc::from("v2"));
+    scoped.revision = ObjectRevision::immutable("v2");
     read(scoped, 8, 5);
 }
 
@@ -342,13 +349,15 @@ async fn versioned_suffix_stays_warm_across_route_retirement() {
     let path = ObjectPath::from("file");
     let store = Arc::new(InMemory::new());
     store.put(&path, vec![42; 8].into()).await.expect("seed");
-    let identity = ObjectIdentity::versioned("file", "v1");
+    let identity = ObjectIdentity::immutable("file", "v1");
     let register = |size| {
-        runtime.register_object_store_with_spec_leased(
-            ObjectSpec::new(identity.clone(), 1, None, size),
-            Arc::<InMemory>::clone(&store),
-            path.clone(),
-        )
+        runtime
+            .register_object_store_with_spec_leased(
+                ObjectSpec::new(identity.clone(), 1, None, size),
+                Arc::<InMemory>::clone(&store),
+                path.clone(),
+            )
+            .expect("register")
     };
     let first = register(None);
     let old_id = first.id();
@@ -382,14 +391,14 @@ async fn retired_route_cannot_fill_a_versioned_block_from_an_unconditional_read(
     let store = Arc::new(InMemory::new());
     store.put(&path, vec![42; 8].into()).await.expect("seed");
     let meta = store.head(&path).await.expect("head");
-    let revision = super::ObjectRevision::from_meta(&meta).expect("etag");
-    let identity = ObjectIdentity::versioned("file", revision.cache_token());
-    let lease = runtime.register_object_store_revision_leased(
-        ObjectSpec::new(identity.clone(), 1, None, Some(8)),
-        Arc::<InMemory>::clone(&store),
-        path.clone(),
-        Some(Arc::new(revision)),
-    );
+    let identity = ObjectIdentity::named("file").with_revision(object_revision(&meta));
+    let lease = runtime
+        .register_object_store_with_spec_leased(
+            ObjectSpec::new(identity.clone(), 1, None, Some(8)),
+            Arc::<InMemory>::clone(&store),
+            path.clone(),
+        )
+        .expect("register");
     let pending =
         runtime
             .io_router()
@@ -398,4 +407,45 @@ async fn retired_route_cannot_fill_a_versioned_block_from_an_unconditional_read(
     store.put(&path, vec![99; 8].into()).await.expect("replace");
     assert!(pending.await.is_err());
     assert_eq!(runtime.block_cache_resident_bytes(), 0);
+}
+
+#[tokio::test]
+async fn retired_route_cannot_reinterpret_an_interior_block_as_a_suffix() {
+    let runtime = ScanRuntime::builder()
+        .with_block_cache_tiered(1024, 1024, 4)
+        .build();
+    let path = ObjectPath::from("file");
+    let store = Arc::new(InMemory::new());
+    store.put(&path, "abcdefgh".into()).await.expect("seed");
+    let meta = store.head(&path).await.expect("head");
+    let identity = ObjectIdentity::named("file").with_revision(object_revision(&meta));
+    let register = |size| {
+        runtime
+            .register_object_store_with_spec_leased(
+                ObjectSpec::new(identity.clone(), 1, None, size),
+                Arc::<InMemory>::clone(&store),
+                path.clone(),
+            )
+            .expect("register")
+    };
+    let read = |id, len| {
+        runtime
+            .io_router()
+            .execute_read(block_read(id, identity.clone(), ByteRead::suffix(len)))
+    };
+    let first = register(None);
+    let bytes = read(first.id(), 8).await.expect("read");
+    assert_eq!(bytes.bytes.as_host().as_slice(), b"abcdefgh");
+    assert_eq!(runtime.block_cache_resident_bytes(), 8);
+    drop(first);
+
+    for len in [4, 7] {
+        let conflicting = register(Some(len));
+        let err = read(conflicting.id(), 4).await.expect_err("wrong tail");
+        assert!(PhysicalReadResult::conflicts(&err), "{err}");
+    }
+    store.delete(&path).await.expect("remove backing object");
+    let correct = register(Some(8));
+    let bytes = read(correct.id(), 4).await.expect("cached tail");
+    assert_eq!(bytes.bytes.as_host().as_slice(), b"efgh");
 }

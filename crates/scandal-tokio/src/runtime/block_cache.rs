@@ -33,7 +33,7 @@ impl<'a> BlockKeys<'a> {
         // or publish an unversioned route to a shared KV backend.
         let shared = u32::try_from(block_size)
             .ok()
-            .filter(|_| identity.version.as_ref().is_some_and(|v| !v.is_empty()))
+            .filter(|_| identity.revision.is_pinned())
             .map(|size| (identity, size));
         Self {
             generation,
@@ -42,10 +42,11 @@ impl<'a> BlockKeys<'a> {
         }
     }
 
-    fn key(&self, block_index: u64) -> RuntimeBlockKey {
+    fn key(&self, block_index: u64, object_len: Option<u64>) -> RuntimeBlockKey {
         match self.shared {
             Some((identity, size)) => RuntimeBlockKey::Versioned(CanonicalFingerprint::block_key(
                 identity,
+                object_len,
                 block_index,
                 size,
             )),
@@ -159,7 +160,10 @@ impl<'a> ReadThrough<'a> {
         };
         if preflight
             && past > first + 1
-            && !(first..past).all(|b| self.cache.is_some_and(|c| c.contains(&self.keys.key(b))))
+            && !(first..past).all(|b| {
+                self.cache
+                    .is_some_and(|c| c.contains(&self.keys.key(b, self.size)))
+            })
         {
             return None;
         }
@@ -175,7 +179,7 @@ impl<'a> ReadThrough<'a> {
     // misses nor the block size requires another allocation.
     fn next_miss(&self, fill: &mut Fill, preflight: bool) -> Option<u64> {
         while let Some(b) = fill.blocks.next() {
-            let key = self.keys.key(b);
+            let key = self.keys.key(b, self.size);
             let cached = self.cache.and_then(|c| {
                 if preflight {
                     c.get_if_present(&key)
@@ -205,7 +209,7 @@ impl<'a> ReadThrough<'a> {
             return None;
         }
         while let Some(b) = missing {
-            let key = self.keys.key(b);
+            let key = self.keys.key(b, self.size);
             let RuntimeBlockKey::Versioned(token) = key else {
                 return None;
             };
@@ -302,7 +306,7 @@ impl<'a> ReadThrough<'a> {
             &host.as_slice()[relative],
             self.request.read.alignment(),
         );
-        let key = self.keys.key(expansion.block);
+        let key = self.keys.key(expansion.block, self.size);
         if let Some((kv, cost)) = self.kv {
             maybe_enqueue_kv_block(kv, key, cost, host.clone());
         }
@@ -357,7 +361,7 @@ impl<'a> ReadThrough<'a> {
                 continue;
             };
             let bytes = host.slice_unaligned(part);
-            let key = self.keys.key(b);
+            let key = self.keys.key(b, size);
             if let Some(cache) = self.cache
                 && !cache.contains(&key)
             {

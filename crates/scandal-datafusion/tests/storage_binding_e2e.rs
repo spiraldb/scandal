@@ -124,7 +124,8 @@ async fn warm_cache_distinguishes_matching_first_puts_in_separate_stores() {
         let bytes = file(ScandalFormat::Parquet, start);
         let size = bytes.len() as u64;
         let tag = store.put(&path, bytes.into()).await.unwrap().e_tag.unwrap();
-        let entry = ScandalObjectEntry::with_size(path.clone(), size).with_version(tag.clone());
+        let entry =
+            ScandalObjectEntry::with_size(path.clone(), size).with_immutable_token(tag.clone());
         let provider = ScandalTableProvider::try_from_lazy_files(
             ScandalFormat::Parquet,
             schema(),
@@ -176,10 +177,22 @@ async fn lazy_snapshot_rejects_replacement_even_when_the_new_revision_is_cached(
     let direct = table((&old).into(), ScandalTableConfig::new());
     let cached = table((&old).into(), shared.clone());
     store.put(&path, replacement.into()).await.unwrap();
-    let latest = table(store.head(&path).await.unwrap().into(), shared.clone());
+    let current = store.head(&path).await.unwrap();
+    let latest = table((&current).into(), shared.clone());
     let sql = "SELECT id FROM t ORDER BY id";
     assert_eq!(values(&latest, sql).await, [20, 21, 22]);
     assert!(runtime.block_cache_resident_bytes() > 0);
+
+    // A contradictory length must fail on a direct GET and before a
+    // second table can borrow a cached block or replace the live route.
+    let mut truncated = current.clone();
+    truncated.size -= 1;
+    for config in [ScandalTableConfig::new(), shared.clone()] {
+        let ctx = table((&truncated).into(), config);
+        let error = ctx.sql(sql).await.unwrap().collect().await.unwrap_err();
+        assert!(error.to_string().contains("conflicting length"), "{error}");
+    }
+    assert_eq!(values(&latest, sql).await, [20, 21, 22]);
 
     for ctx in [direct, cached] {
         let error = ctx.sql(sql).await.unwrap().collect().await.unwrap_err();
@@ -189,17 +202,19 @@ async fn lazy_snapshot_rejects_replacement_even_when_the_new_revision_is_cached(
         );
     }
 
-    // InMemory ignores version selectors. The response still must confirm
-    // the requested version before any result reaches the block cache.
-    let mut unsupported = old;
-    unsupported.e_tag = None;
-    unsupported.version = Some("missing".to_string());
-    let ctx = table(unsupported.into(), shared);
-    let error = ctx.sql(sql).await.unwrap().collect().await.unwrap_err();
-    assert!(
-        error.to_string().contains("object revision changed"),
-        "{error}"
-    );
+    // InMemory ignores version selectors. A matching ETag and a warm
+    // block for that ETag alone must not bypass the version check.
+    for etag in [None, current.e_tag.clone()] {
+        let mut unsupported = current.clone();
+        unsupported.e_tag = etag;
+        unsupported.version = Some("missing".to_string());
+        let ctx = table(unsupported.into(), shared.clone());
+        let error = ctx.sql(sql).await.unwrap().collect().await.unwrap_err();
+        assert!(
+            error.to_string().contains("object revision changed"),
+            "{error}"
+        );
+    }
     assert_eq!(values(&latest, sql).await, [20, 21, 22]);
 }
 

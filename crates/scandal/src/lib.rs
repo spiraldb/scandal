@@ -87,8 +87,8 @@ pub use cache::{
 pub use io::{
     ByteRead, DeviceId, DispatchPriority, FetchPriority, IoIntent, IoLimits, IoRequest,
     IoRequestId, IoResponse, IoScheduler, IoScope, IoSession, MemoryPlacement, ObjectId,
-    ObjectIdentity, ObjectSpec, PhysicalRead, PhysicalReadId, PhysicalReadResult, ReadBatch,
-    ReadHint, ReadTarget,
+    ObjectIdentity, ObjectRevision, ObjectSpec, ObjectValidators, PhysicalRead, PhysicalReadId,
+    PhysicalReadResult, ReadBatch, ReadHint, ReadTarget,
 };
 pub use kernel::{
     CoalesceConfig, CompressedProbe, Cursor, DuplicateKeyPolicy, KeyEncode, KeyMergeResult, KeyRun,

@@ -1420,9 +1420,9 @@ mod tests {
             // 2. Two independent opens of the same versioned file produce identical fingerprints,
             //    distinct windows produce distinct fingerprints, and distinct versions produce
             //    distinct fingerprints.
-            let id_v1_a = ObjectIdentity::versioned("s3://bucket/data.vortex", "etag-v1");
-            let id_v1_b = ObjectIdentity::versioned("s3://bucket/data.vortex", "etag-v1");
-            let id_v2 = ObjectIdentity::versioned("s3://bucket/data.vortex", "etag-v2");
+            let id_v1_a = ObjectIdentity::immutable("s3://bucket/data.vortex", "etag-v1");
+            let id_v1_b = ObjectIdentity::immutable("s3://bucket/data.vortex", "etag-v1");
+            let id_v2 = ObjectIdentity::immutable("s3://bucket/data.vortex", "etag-v2");
 
             let plan_a = open_one(Some(id_v1_a.clone()))?;
             let plan_b = open_one(Some(id_v1_b))?;
@@ -1479,7 +1479,7 @@ mod tests {
             );
             let lazy_b = Arc::new(
                 VortexLazyTableFile::new(ObjectId(2), root_dt.clone(), session.clone())
-                    .with_object_identity(ObjectIdentity::versioned(
+                    .with_object_identity(ObjectIdentity::immutable(
                         "s3://bucket/data.vortex",
                         "etag-v1",
                     ))

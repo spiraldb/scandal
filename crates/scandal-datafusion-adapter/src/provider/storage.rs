@@ -113,7 +113,7 @@ impl ScandalStorage {
         }
     }
 
-    /// Scope path and version tokens to the backing store instance.
+    /// Scope paths and revisions to the backing store instance.
     #[must_use]
     pub fn object_store(
         store: Arc<dyn ObjectStore>,
@@ -123,7 +123,7 @@ impl ScandalStorage {
         Self::in_namespace(store, objects, namespace)
     }
 
-    /// Share versioned data across store instances or process restarts only
+    /// Share pinned data across store instances or process restarts only
     /// when the caller can name a common, immutable object namespace.
     /// Unversioned objects must stay immutable during use and are never
     /// deduplicated across independently constructed tables.
@@ -331,7 +331,7 @@ impl ScandalObjectEntry {
         namespace: &SnapshotNamespace,
         coalesce: Option<CoalesceConfig>,
     ) -> ObjectSpec {
-        let scope = if self.is_versioned() {
+        let scope = if self.revision().is_pinned() {
             &namespace.store
         } else {
             &namespace.unversioned

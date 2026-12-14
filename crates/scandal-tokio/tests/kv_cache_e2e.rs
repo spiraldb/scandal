@@ -324,7 +324,7 @@ mod kv_cache_e2e_suite {
             }
             let blob = ByteBuffer::from(raw);
 
-            let identity = ObjectIdentity::versioned("s3://kv-e2e-bucket/four_col.vortex", version);
+            let identity = ObjectIdentity::immutable("s3://kv-e2e-bucket/four_col.vortex", version);
             let mut spec = ObjectSpec::object_storage(
                 "s3://kv-e2e-bucket/four_col.vortex",
                 Some(total_bytes as u64),
@@ -1634,7 +1634,7 @@ mod kv_cache_e2e_suite {
         let shared_kv = Arc::new(ScanKvCache::new(backend));
 
         let versioned_spec = ObjectSpec::new(
-            ObjectIdentity::versioned("s3://bucket/warehouse/tier0_blocks.bin", "etag-b0-v1"),
+            ObjectIdentity::immutable("s3://bucket/warehouse/tier0_blocks.bin", "etag-b0-v1"),
             16,
             Some(CoalesceConfig::object_store()),
             Some(total_len),
@@ -1703,7 +1703,12 @@ mod kv_cache_e2e_suite {
 
         let l1 = rt2.block_cache().ok_or_else(|| vortex_err!("missing L1"))?;
         for index in 0..4 {
-            let key = CanonicalFingerprint::block_key(&versioned_spec.identity, index, 32 * 1024);
+            let key = CanonicalFingerprint::block_key(
+                &versioned_spec.identity,
+                versioned_spec.object_len_bytes,
+                index,
+                32 * 1024,
+            );
             assert!(
                 l1.contains(&RuntimeBlockKey::Versioned(key)),
                 "KV block {index} was not promoted"
@@ -1716,7 +1721,7 @@ mod kv_cache_e2e_suite {
         let pure_cloud = CountingCloudObjectDriver::new(Bytes::from(vec![0xAB; 64 * 1024]));
         let pure_vals: Vec<i64> = vec![i64::from_le_bytes([0xAB; 8]); 8_192];
         let spec_no_l1 = ObjectSpec::new(
-            ObjectIdentity::versioned("s3://bucket/warehouse/tier0_pure_kv.bin", "etag-pure-v1"),
+            ObjectIdentity::immutable("s3://bucket/warehouse/tier0_pure_kv.bin", "etag-pure-v1"),
             16,
             Some(CoalesceConfig::object_store()),
             Some(64 * 1024),
@@ -1768,7 +1773,7 @@ mod kv_cache_e2e_suite {
             .await
             .map_err(|e| vortex_err!("InMemory::put failed: {e}"))?;
         let os_identity =
-            ObjectIdentity::versioned("s3://bucket/warehouse/real_objstore.bin", "etag-os-v1");
+            ObjectIdentity::immutable("s3://bucket/warehouse/real_objstore.bin", "etag-os-v1");
         let os_spec = ObjectSpec::new(
             os_identity.clone(),
             16,
@@ -1778,7 +1783,8 @@ mod kv_cache_e2e_suite {
 
         // Pre-seed a corrupt truncated block (`3 bytes` instead of `64 KiB`) in `shared_kv` to
         // verify Tier-0 `Block` validation rejects corrupt lengths and falls back cleanly to `ObjectStore`!
-        let corrupt_bkey = CanonicalFingerprint::block_key(&os_identity, 0, 256 * 1024);
+        let corrupt_bkey =
+            CanonicalFingerprint::block_key(&os_identity, os_spec.object_len_bytes, 0, 256 * 1024);
         shared_kv
             .backend()
             .put(corrupt_bkey, ByteBuffer::copy_from(b"BAD"), None, 0)
@@ -1788,7 +1794,7 @@ mod kv_cache_e2e_suite {
             .without_block_cache()
             .with_kv_cache(Arc::clone(&shared_kv))
             .build();
-        let obj5 = rt5.register_object_store_with_spec(os_spec, mem_store, os_path);
+        let obj5 = rt5.register_object_store_with_spec(os_spec, mem_store, os_path)?;
         let initial = rt5.scheduler().latency_profile(obj5);
         let (plan5, request5) = build_unidentified_single_col_plan(obj5, &os_vals);
         let scan5 = rt5.open_scan(plan5, request5, ScanOrder::RowOrdered)?;

@@ -87,15 +87,27 @@ read, but writers must still avoid in-place mutation. Clones bound to the same
 `ScanRuntime` share registrations. A stream retains the routes it needs even
 if the provider goes away.
 
-Use `ScandalObjectEntry::from_object_meta` for a listed revision. Each GET
-uses the supplied version or ETag and checks the returned metadata. A custom
-`with_version` token is a caller guarantee of immutable contents. Unversioned
-entries must stay stable during use. Their registrations belong to one table
-snapshot and their blocks cannot enter the persistent cache. By default,
-versioned entries can share cache keys across clones of one store. To reuse
-them across processes, supply a stable `StoreNamespace::named` that uniquely
-identifies the store, including the bucket and any path prefix. The v2
-fingerprint deliberately misses entries written with the previous scope rules.
+**Object revisions.** Each physical read carries the full `ObjectIdentity`.
+Its location, revision and host scope also determine metadata, block and
+plan cache keys. The size on `ObjectSpec` checks extents. A size or a
+modification time alone cannot identify a revision.
+
+- `Unversioned` paths must stay stable for the snapshot. DataFusion isolates
+  them per table snapshot and excludes their blocks from persistent caching.
+- `Immutable` is the host's guarantee of stable bytes for an opaque token.
+  `ScandalObjectEntry::with_immutable_token` supplies this guarantee. The
+  driver never sends this token to storage.
+- `Validated` carries a strong entity tag, a backend version selector, or both.
+  `ScandalObjectEntry::from_object_meta` preserves these independently. Each
+  store GET sends the available conditions and checks the returned metadata
+  before any cache admission. A revision conflict ends the read. A store that
+  ignores a selector must still confirm it in the response.
+
+By default, pinned entries can share keys across clones of one store. To
+reuse them across processes, supply a stable `StoreNamespace::named` that
+uniquely identifies the store, including the bucket and any path prefix.
+DuckDB's default filesystem bridge accepts unversioned paths. Supply an
+`ObjectReader` that can enforce the requested identity for pinned inputs.
 
 **I/O scopes.** Create a scope with `scheduler.scope()`, a session with
 `scope.session()` and a format context with `IoCx::new(&scope, &mut session)`.

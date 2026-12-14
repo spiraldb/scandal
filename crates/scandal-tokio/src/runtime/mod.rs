@@ -22,9 +22,9 @@ use object_store::ObjectStore;
 use object_store::path::Path as ObjectPath;
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
+use vortex_error::VortexResult;
 
 use crate::SharedIoPump;
-use crate::object_store_driver::ObjectRevision;
 use crate::shared_pump::PumpActivityGuard;
 use scandal::budget::{S3FifoStats, SegmentBudget};
 use scandal::cache::{CacheWriterGuard, ScanKvCache};
@@ -340,7 +340,7 @@ impl ScanRuntime {
     }
 
     /// Registers a local file onto the shared [`IoScheduler`] and `pread` [`RuntimeIoRouter`],
-    /// pinning `mtime + len` into [`ObjectIdentity::version`] when reported by the OS.
+    /// using the open handle and its host snapshot identity.
     pub fn register_local_file(
         &self,
         path: impl AsRef<Path>,
@@ -362,9 +362,9 @@ impl ScanRuntime {
         size: Option<u64>,
         concurrency: usize,
         coalesce: Option<CoalesceConfig>,
-    ) -> ObjectId {
+    ) -> VortexResult<ObjectId> {
         self.register_object_store_path_leased(store, path, size, concurrency, coalesce)
-            .into_raw()
+            .map(ObjectLease::into_raw)
     }
 
     /// The identity [`Self::register_object_store_path`] registers `path` of `store` under:
@@ -380,16 +380,16 @@ impl ScanRuntime {
     /// Registers a caller-supplied identity. Equal identities must refer to the
     /// same immutable bytes across every runtime using the cache. Apply
     /// [`StoreNamespace::scope`] to separate stores with overlapping paths.
-    /// The version is a cache token. Use [`Self::register_object_store_revision_leased`]
-    /// to enforce a backend precondition on reads.
+    /// Validated revisions supply the backend conditions for each read.
+    /// Registration rejects conflicting lengths for an already active revision.
     pub fn register_object_store_with_spec(
         &self,
         spec: ObjectSpec,
         store: Arc<dyn ObjectStore>,
         path: ObjectPath,
-    ) -> ObjectId {
+    ) -> VortexResult<ObjectId> {
         self.register_object_store_with_spec_leased(spec, store, path)
-            .into_raw()
+            .map(ObjectLease::into_raw)
     }
 
     /// Registers an in-memory `Bytes` object onto the shared [`IoScheduler`] and [`RuntimeIoRouter`].
@@ -488,7 +488,7 @@ impl ScanRuntime {
         size: Option<u64>,
         concurrency: usize,
         coalesce: Option<CoalesceConfig>,
-    ) -> ObjectLease {
+    ) -> VortexResult<ObjectLease> {
         let identity = Self::object_store_path_identity(&store, &path);
         let spec = ObjectSpec::new(identity, concurrency, coalesce, size);
         self.register_object_store_with_spec_leased(spec, store, path)
@@ -500,25 +500,20 @@ impl ScanRuntime {
         spec: ObjectSpec,
         store: Arc<dyn ObjectStore>,
         path: ObjectPath,
-    ) -> ObjectLease {
-        self.register_object_store_revision_leased(spec, store, path, None)
-    }
-
-    /// Bind a store route to the backend revision represented by the spec's identity.
-    /// As with [`Self::register_object_store_with_spec`], the caller supplies the
-    /// complete identity and must distinguish revisions even on cache hits.
-    pub fn register_object_store_revision_leased(
-        &self,
-        spec: ObjectSpec,
-        store: Arc<dyn ObjectStore>,
-        path: ObjectPath,
-        revision: Option<Arc<ObjectRevision>>,
-    ) -> ObjectLease {
+    ) -> VortexResult<ObjectLease> {
         let size = spec.object_len_bytes;
         let lease = self.register_leased(spec, size, ObjectLatencyProfile::object_store());
-        self.io_router
-            .register_store_revision(lease.id, store, path, size, revision);
-        lease
+        // Reject inconsistent aliases before touching the incumbent route.
+        if let Some(size) = size {
+            self.scheduler.check_object_len(lease.id, size)?;
+        }
+        self.io_router.register_object_store_path_with_size(
+            lease.id,
+            store,
+            path,
+            self.scheduler.object_len(lease.id),
+        );
+        Ok(lease)
     }
 
     /// Retains the buffer for the lifetime of its [`ObjectLease`] and any other owners.

@@ -25,7 +25,7 @@ use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_bail};
 use vortex_session::VortexSession;
 
-use crate::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
+use crate::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectRevision, ObjectSpec};
 use crate::kernel::{ObjectLatencyProfile, RowSet};
 use crate::plan::{
     AggRequest, CompareOperator, ConstantEvidenceSource, DecodeCx, DeleteSource,
@@ -70,9 +70,44 @@ impl DynamicExpressionSource for DummyDynamicSource {
 }
 
 #[test]
+fn revision_roles_and_validator_boundaries_isolate_every_cache() -> VortexResult<()> {
+    let validated = |tag, version| {
+        ObjectRevision::validated(tag, version)
+            .ok_or_else(|| vortex_error::vortex_err!("expected validators"))
+    };
+    let revisions = [
+        ObjectRevision::Unversioned,
+        ObjectRevision::immutable("x"),
+        validated(Some("x"), None)?,
+        validated(None, Some("x"))?,
+        validated(Some("x"), Some("y:z"))?,
+        validated(Some("x:y"), Some("z"))?,
+    ];
+    let scheduler = IoScheduler::new(IoLimits::default(), None);
+    let mut keys = Vec::new();
+    for revision in revisions {
+        let identity = ObjectIdentity::named("path").with_revision(revision);
+        let id = scheduler.register(ObjectSpec::new(identity.clone(), 1, None, None));
+        let metadata = CanonicalFingerprint::metadata_key(&identity, "footer");
+        let block = CanonicalFingerprint::block_key(&identity, Some(8192), 0, 4096);
+        let plan = PlanCacheIdentity::new("vortex", identity.clone(), 0..4);
+        assert_eq!(plan.has_version_token(), !keys.is_empty());
+        let fingerprint = plan.fingerprint_bytes();
+        for (other_id, other_metadata, other_block, other_plan) in &keys {
+            assert_ne!(id, *other_id);
+            assert_ne!(metadata, *other_metadata);
+            assert_ne!(block, *other_block);
+            assert_ne!(fingerprint, *other_plan);
+        }
+        keys.push((id, metadata, block, fingerprint));
+    }
+    Ok(())
+}
+
+#[test]
 fn opaque_scope_survives_latency_overrides_and_isolates_caches() {
     let scheduler = IoScheduler::new(IoLimits::default(), None);
-    let plain = ObjectIdentity::versioned("file", "v1");
+    let plain = ObjectIdentity::immutable("file", "v1");
     let scoped = ObjectIdentity {
         // This is exactly the shape formerly reserved for a latency override.
         scope: Arc::from(&b"0123456789abcdefSCLAT001"[..]),
@@ -104,8 +139,8 @@ fn opaque_scope_survives_latency_overrides_and_isolates_caches() {
         CanonicalFingerprint::metadata_key(&scoped, "footer")
     );
     assert_ne!(
-        CanonicalFingerprint::block_key(&plain, 0, 4096),
-        CanonicalFingerprint::block_key(&scoped, 0, 4096)
+        CanonicalFingerprint::block_key(&plain, Some(8192), 0, 4096),
+        CanonicalFingerprint::block_key(&scoped, Some(8192), 0, 4096)
     );
     assert_ne!(
         PlanCacheIdentity::new("vortex", plain, 0..10).fingerprint_bytes(),
@@ -128,8 +163,8 @@ fn canonical_fingerprinting_commutativity_types_versions_and_dynamic_rejection()
         Nullability::NonNullable,
     );
 
-    let obj_v1 = ObjectIdentity::versioned("s3://bucket/table/part-0.vortex", "etag-v1");
-    let obj_v2 = ObjectIdentity::versioned("s3://bucket/table/part-0.vortex", "etag-v2");
+    let obj_v1 = ObjectIdentity::immutable("s3://bucket/table/part-0.vortex", "etag-v1");
+    let obj_v2 = ObjectIdentity::immutable("s3://bucket/table/part-0.vortex", "etag-v2");
 
     let plan_v1 = PlanCacheIdentity::new("vortex", obj_v1, 0..10_000);
     let plan_v2 = PlanCacheIdentity::new("vortex", obj_v2, 0..10_000);
@@ -885,7 +920,7 @@ fn plan_cache_identity_propagates_through_indexed_and_fails_closed_on_deleted() 
     let dt = DType::Primitive(PType::I64, Nullability::NonNullable);
     let base_id = PlanCacheIdentity::new(
         "parquet",
-        ObjectIdentity::versioned("s3://b/f.parquet", "v1"),
+        ObjectIdentity::immutable("s3://b/f.parquet", "v1"),
         0..100,
     );
     let leaf_plan = Arc::new(Plan::Leaf(Arc::new(IdentLeaf {

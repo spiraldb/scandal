@@ -49,7 +49,9 @@ async fn check_routes(source: Source) -> TestResult {
         let path = Path::from(format!("{i:04}.parquet"));
         let bytes = if i == 0 { &hit } else { &miss };
         store.put(&path, bytes.clone().into()).await?;
-        files.push(ScandalObjectEntry::with_size(path, bytes.len() as u64).with_version("fixed"));
+        files.push(
+            ScandalObjectEntry::with_size(path, bytes.len() as u64).with_immutable_token("fixed"),
+        );
     }
     let config = ScandalTableConfig::new()
         .with_runtime(Arc::clone(&runtime))

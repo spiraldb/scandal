@@ -158,7 +158,7 @@ impl Fixture {
             entries.push(if matches!(mode, Registration::SizeOnly) {
                 entry
             } else {
-                entry.with_version("fixture")
+                entry.with_immutable_token("fixture")
             });
         }
         let config = ScandalTableConfig::new().with_lazy_footer_concurrency(4);
