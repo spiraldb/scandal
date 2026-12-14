@@ -41,7 +41,7 @@ fn nullable_proofs_and_sibling_residuals_agree_with_scalar_rows() -> VortexResul
         if reverse {
             values.reverse();
         }
-        for width in [1, 2, 3] {
+        for width in [1, 2, 3, values.len()] {
             let bounds = ZoneBounds::Fixed {
                 rows_per_zone: width as u64,
                 row_count: values.len() as u64,

@@ -12,7 +12,7 @@ use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::min::Min;
 use vortex_array::aggregate_fn::fns::nan_count::NanCount;
 use vortex_array::aggregate_fn::fns::null_count::NullCount;
-use vortex_array::arrays::{BoolArray, PrimitiveArray};
+use vortex_array::arrays::{BoolArray, ConstantArray, PrimitiveArray};
 use vortex_array::builders::builder_with_capacity_in;
 use vortex_array::dtype::{DType, Nullability};
 use vortex_array::expr::BoundExpression;
@@ -378,46 +378,50 @@ impl ZoneStats {
         stat_dtype: &DType,
     ) -> VortexResult<Option<ArrayRef>> {
         let nzones = zones.len();
-        let target_dt = stat_dtype.as_nullable();
-
-        if agg.is::<Min>() {
-            let mut builder =
-                builder_with_capacity_in(&target_dt, nzones, BufferAllocatorRef::static_ref());
-            for opt in zones {
-                match opt.as_ref().and_then(|st| st.min.as_ref()) {
-                    Some(sc) if !sc.is_null() && !Self::is_nan_scalar(sc) => {
-                        let widened = Self::widen_min_zero(sc).into_nullable();
-                        let aligned = if widened.dtype() == &target_dt {
-                            widened
+        let minimum = agg.is::<Min>();
+        if minimum || agg.is::<Max>() {
+            let target = stat_dtype.as_nullable();
+            let bound = |zone: &Option<Self>| -> VortexResult<Option<Scalar>> {
+                let Some(stats) = zone else { return Ok(None) };
+                let valid = |s: &Scalar| !s.is_null() && !Self::is_nan_scalar(s);
+                // Never use an unincremented truncated prefix as a maximum.
+                let value = if minimum {
+                    stats
+                        .min
+                        .as_ref()
+                        .filter(|s| valid(s))
+                        .map(Self::widen_min_zero)
+                } else {
+                    stats
+                        .upper_bound()
+                        .filter(|b| valid(b.scalar()))
+                        .map(|b| Self::widen_max_zero(b.scalar()))
+                };
+                value
+                    .map(|s| {
+                        let s = s.into_nullable();
+                        if s.dtype() == &target {
+                            Ok(s)
                         } else {
-                            widened.cast(&target_dt)?
-                        };
-                        builder.append_scalar(&aligned)?;
-                    }
-                    _ => builder.append_null(),
-                }
+                            s.cast(&target)
+                        }
+                    })
+                    .transpose()
+            };
+            // A one-zone proof can stay scalar throughout expression evaluation.
+            // Keep missing bounds on the ordinary nullable path. A constant
+            // null has a separate meaning to the proof evaluator.
+            if let [zone] = zones
+                && let Some(value) = bound(zone)?
+            {
+                return Ok(Some(ConstantArray::new(value, 1).into_array()));
             }
-            return Ok(Some(builder.finish()));
-        }
-
-        if agg.is::<Max>() {
             let mut builder =
-                builder_with_capacity_in(&target_dt, nzones, BufferAllocatorRef::static_ref());
-            for opt in zones {
-                // `upper_bound()` suppresses unincremented truncated bounds (`!is_exact && min == max`),
-                // where `max` is NOT a valid upper bound and would unsafely trigger `falsify` or `satisfy`
-                // on `<=`, `<`, `==`, or `!=`!
-                match opt.as_ref().and_then(Self::upper_bound) {
-                    Some(ub) if !ub.scalar().is_null() && !Self::is_nan_scalar(ub.scalar()) => {
-                        let widened = Self::widen_max_zero(ub.scalar()).into_nullable();
-                        let aligned = if widened.dtype() == &target_dt {
-                            widened
-                        } else {
-                            widened.cast(&target_dt)?
-                        };
-                        builder.append_scalar(&aligned)?;
-                    }
-                    _ => builder.append_null(),
+                builder_with_capacity_in(&target, nzones, BufferAllocatorRef::static_ref());
+            for zone in zones {
+                match bound(zone)? {
+                    Some(value) => builder.append_scalar(&value)?,
+                    None => builder.append_null(),
                 }
             }
             return Ok(Some(builder.finish()));
