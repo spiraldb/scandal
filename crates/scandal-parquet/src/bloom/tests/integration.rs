@@ -16,7 +16,6 @@ use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_err};
 
-use scandal::compile::ScanProgram;
 use scandal::format::{IndexProbeCounters, IndexProbeSnapshot, ScanRequirements, ZoneGrain};
 use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::operator::scan::ScanRequest;
@@ -112,10 +111,9 @@ impl BloomFile {
         filter: Option<BoundExpression>,
         counters: &Arc<IndexProbeCounters>,
     ) -> VortexResult<Arc<Plan>> {
-        let program = ScanProgram::compile(&self.dtype(), filter, ColMask::all())?;
         // The probe arrives after planning. Name the physical column whose
         // evidence must remain available, independently of instrumentation.
-        let request = ScanRequest::from(Arc::new(program))
+        let request = ScanRequest::project_columns(&self.dtype(), filter, ColMask::all())?
             .with_requirements(ScanRequirements {
                 dynamic_zone_cols: vec![FieldId(0)],
                 ..Default::default()
@@ -361,10 +359,10 @@ fn selective_lazy_open_preserves_reordered_physical_schema() -> VortexResult<()>
         file.dtype(),
         ParquetSession::new(),
     ));
-    let query = ScanProgram::compile(&table, None, ColMask::from_indices(vec![FieldId(1)]))?;
-    let request = ScanRequest::from(Arc::new(query))
-        .with_table_dtype(table.clone())
-        .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
+    let request =
+        ScanRequest::project_columns(&table, None, ColMask::from_indices(vec![FieldId(1)]))?
+            .with_table_dtype(table.clone())
+            .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
     let scope = file.scheduler.scope();
     let mut session = scope.session();
     let mut io = IoCx::new(&scope, &mut session);

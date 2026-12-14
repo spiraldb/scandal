@@ -17,10 +17,10 @@ use vortex_array::scalar::Scalar;
 use vortex_array::{ArrayRef, IntoArray};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
-use scandal::compile::ScanProgram;
 use scandal::io::IoRequest;
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress, SubtreeRanking};
+use scandal::plan::Emit;
 use scandal::plan::{
     AggRequest, AggregateFnVTableExt, BoundExpression, DecodeCx, EvidenceCost, IndexEvidence, IoCx,
     LeafNode, NumericalAggregateOpts, Plan, ReadBuffers, RowSet, SecondaryIndex, ZoneBounds,
@@ -113,7 +113,7 @@ fn exact_hits_survive_partial_zone_folding_and_missing_metadata() -> VortexResul
                 values.dtype().clone(),
                 SumV2.bind(NumericalAggregateOpts::default()),
             );
-            let query = ScanProgram::compile_aggregates(Some(filter), vec![sum]);
+            let request = ScanRequest::new(Some(filter), Emit::scalar_aggregate(vec![sum]));
             let leaf = Arc::clone(&values);
             let source = Arc::new(LessThanTen { has_partial });
             let plan = Plan::Indexed {
@@ -131,11 +131,7 @@ fn exact_hits_survive_partial_zone_folding_and_missing_metadata() -> VortexResul
             } else {
                 plan
             };
-            let scan = Scan::open(
-                Arc::new(plan),
-                ScanRequest::from(Arc::new(query)),
-                ScanOrder::Unordered,
-            )?;
+            let scan = Scan::open(Arc::new(plan), request, ScanOrder::Unordered)?;
             let mut worker = scan.worker();
             for step in 0..256 {
                 if matches!(worker.step_inline()?, ScanWorkerProgress::Done) {
@@ -201,13 +197,9 @@ fn later_metadata_does_not_win_first_over_earlier_data() -> VortexResult<()> {
         decoded: Mutex::default(),
     });
     let first = AggRequest::root(values.dtype().clone(), First.bind(EmptyOptions));
-    let query = ScanProgram::compile_aggregates(None, vec![first]);
+    let request = ScanRequest::new(None, Emit::scalar_aggregate(vec![first]));
     let plan = Plan::zoned(Arc::new(Plan::Leaf(values)), Arc::new(LaterFirst));
-    let scan = Scan::open(
-        Arc::new(plan),
-        ScanRequest::from(Arc::new(query)),
-        ScanOrder::Unordered,
-    )?;
+    let scan = Scan::open(Arc::new(plan), request, ScanOrder::Unordered)?;
     let mut worker = scan.worker();
     for _ in 0..256 {
         if matches!(worker.step_inline()?, ScanWorkerProgress::Done) {
@@ -270,11 +262,10 @@ fn signed_sum_keeps_the_earlier_negative_term_before_the_overflow_boundary() -> 
         values.dtype().clone(),
         SumV2.bind(NumericalAggregateOpts::default()),
     );
-    let query = ScanProgram::compile_aggregates(None, vec![sum]);
+    let request = ScanRequest::new(None, Emit::scalar_aggregate(vec![sum]));
     let plan = Plan::zoned(Arc::new(Plan::Leaf(values)), Arc::new(LaterSums));
     let order = SubtreeRanking::descending(root().bind(plan.dtype())?).with_min_zone_rows(1);
     let plan = Arc::new(plan);
-    let request = ScanRequest::from(Arc::new(query));
     for ranked in [false, true] {
         let builder = Scan::builder(Arc::clone(&plan), request.clone(), ScanOrder::Unordered)?;
         let scan = if ranked {

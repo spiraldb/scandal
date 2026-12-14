@@ -4,7 +4,6 @@ use arrow_array::{ArrayRef, Int32Array, RecordBatch};
 use bytes::Bytes;
 use parquet::arrow::ArrowWriter;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
-use scandal::compile::ScanProgram;
 use scandal::format::ScanHints;
 use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::operator::scan::ScanRequest;
@@ -76,8 +75,7 @@ fn sparse_groups_keep_file_deletes_across_page_windows() -> VortexResult<()> {
         1805..1806,
     ])));
     let predicate = bound::eq(bound::col("k", file.dtype().clone()), bound::lit(1_i32));
-    let program = ScanProgram::compile(file.dtype(), Some(predicate), ColMask::all())?;
-    let request = ScanRequest::from(Arc::new(program))
+    let request = ScanRequest::project_columns(file.dtype(), Some(predicate), ColMask::all())?
         .with_hints(ScanHints {
             target_morsel_rows: Some(256),
             ..ScanHints::default()

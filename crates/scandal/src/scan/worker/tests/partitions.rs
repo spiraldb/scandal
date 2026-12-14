@@ -287,7 +287,7 @@ fn async_leaf_filter_dependencies_survive_on_demand_partitioning() -> VortexResu
             ScanProgram::compile_emit(Some(predicate), Emit::Project(col("x").bind(&dtype)?));
         let (batches, _) = collect_all_batches(&Scan::open(
             input,
-            ScanRequest::from(Arc::new(program)),
+            ScanRequest::from_program(Arc::new(program)),
             ScanOrder::RowOrdered,
         )?)?;
         let mut ctx = ExecutionCtx::new(EvidenceEvaluator::default_session().clone());
@@ -320,7 +320,7 @@ fn projected_field_cannot_compact_away_parent_positions() -> VortexResult<()> {
     let program = ScanProgram::compile_emit(None, Emit::Project(col("x").bind(&dtype)?));
     let result = collect_all_batches(&Scan::open(
         input,
-        ScanRequest::from(Arc::new(program)),
+        ScanRequest::from_program(Arc::new(program)),
         ScanOrder::RowOrdered,
     )?);
     let Err(error) = result else {

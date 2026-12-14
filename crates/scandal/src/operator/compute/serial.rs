@@ -86,7 +86,7 @@ impl<R: Send + 'static> SerialCompute<R> {
         ComputeWork(Work::Serial(Job {
             session: self.session.clone(),
             run: Box::new(move |ctx| Ok(Box::new(run(ctx)?) as Value)),
-            completion: Completion(Some(Arc::clone(&self.origin))),
+            completion: SerialCompletion(Some(Arc::clone(&self.origin))),
         }))
     }
 
@@ -123,7 +123,7 @@ impl<R: Send + 'static> SerialCompute<R> {
 pub(super) struct Job {
     run: Run,
     pub(super) session: Option<VortexSession>,
-    completion: Completion,
+    completion: SerialCompletion,
 }
 
 impl Job {
@@ -138,12 +138,12 @@ impl Job {
 
 pub(super) struct Completed {
     value: Value,
-    completion: Completion,
+    completion: SerialCompletion,
 }
 
-struct Completion(Option<Arc<Origin>>);
+struct SerialCompletion(Option<Arc<Origin>>);
 
-impl Drop for Completion {
+impl Drop for SerialCompletion {
     fn drop(&mut self) {
         if let Some(origin) = self.0.take() {
             let _callbacks = CallbackPanicGuard::enter();

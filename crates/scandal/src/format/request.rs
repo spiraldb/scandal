@@ -316,7 +316,7 @@ impl ZonePruningCounters {
     }
 }
 
-/// What the engine needs of a plan beyond the rows its [`ScanProgram`] selects: an order, zone
+/// What the engine needs of a plan beyond the rows its request selects: an order, zone
 /// evidence it will ask for, row addresses.
 ///
 /// The contract: a format honours every need, is trivially satisfied by its snapshot (a file of a

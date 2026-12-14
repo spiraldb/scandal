@@ -5,7 +5,6 @@ use std::sync::Arc;
 
 use arrow_array::UInt64Array;
 use bytes::Bytes;
-use scandal::compile::ScanProgram;
 use scandal::kernel::{LateMaterializationMode, ObjectLatencyProfile};
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{EvidencePolicy, Scan, ScanOptions, ScanOrder};
@@ -26,7 +25,7 @@ fn run(
         open_file(bytes, ObjectLatencyProfile::object_store(), resident)?;
     let metadata = Arc::clone(file.metadata());
     let filter = bound::eq(bound::col("id", file.dtype().clone()), bound::lit(probe));
-    let query = ScanProgram::compile(
+    let request = ScanRequest::project_columns(
         file.dtype(),
         Some(filter),
         ColMask::from_indices(vec![FieldId(1)]),
@@ -38,7 +37,7 @@ fn run(
         .with_late_materialization_mode(LateMaterializationMode::AlwaysLate);
     let scan = Scan::builder_with_scheduler(
         Arc::new(Plan::Lazy(Arc::new(file))),
-        ScanRequest::from(Arc::new(query)),
+        request,
         scheduler,
         ScanOrder::RowOrdered,
     )?

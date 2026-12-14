@@ -7,7 +7,6 @@ use bytes::Bytes;
 use parquet::arrow::ArrowWriter;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet::schema::types::ColumnPath;
-use scandal::compile::ScanProgram;
 use scandal::format::{OrderedScanRequirement, ScanRequirements};
 use scandal::kernel::ObjectLatencyProfile;
 use scandal::operator::scan::ScanRequest;
@@ -61,16 +60,16 @@ fn ordered_verification_keeps_filter_page_evidence() -> VortexResult<()> {
         }
         let filter = bound::gt_eq(bound::col("f", file.dtype().clone()), bound::lit(2_u64));
         let projection = ColMask::from_indices(vec![FieldId(0)]);
-        let query = ScanProgram::compile(file.dtype(), Some(filter), projection)?;
-        let request = ScanRequest::from(Arc::new(query)).with_requirements(ScanRequirements {
-            ordered: Some(OrderedScanRequirement {
-                column: FieldId(0),
-                descending: false,
-                verify_within_zones: true,
-                fine_zones: false,
-            }),
-            ..ScanRequirements::default()
-        });
+        let request = ScanRequest::project_columns(file.dtype(), Some(filter), projection)?
+            .with_requirements(ScanRequirements {
+                ordered: Some(OrderedScanRequirement {
+                    column: FieldId(0),
+                    descending: false,
+                    verify_within_zones: true,
+                    fine_zones: false,
+                }),
+                ..ScanRequirements::default()
+            });
         let (plan, _, _) = run_sans_io(
             &scheduler,
             &bytes,

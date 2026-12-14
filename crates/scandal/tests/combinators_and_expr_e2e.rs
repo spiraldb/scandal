@@ -48,8 +48,7 @@ use vortex_buffer::{Buffer, ByteBuffer};
 use vortex_error::{VortexResult, vortex_ensure};
 
 use scandal::compile::{
-    DictPushdownCompiler, DictPushdownEligibility, EvidenceEvaluator, IneligibleReason,
-    ScanProgram, ZoneStats,
+    DictPushdownCompiler, DictPushdownEligibility, EvidenceEvaluator, IneligibleReason, ZoneStats,
 };
 use scandal::io::{
     ByteRead, FetchPriority, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectId, ObjectIdentity,
@@ -57,6 +56,7 @@ use scandal::io::{
 };
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
+use scandal::plan::Emit;
 use scandal::plan::{
     AggRequest, AggregateEmptyOptions, AggregateFnRef, AggregateFnVTableExt, ArrayExprExt,
     BoundExpression, CastLeaf, ColMask, ConstantEvidenceSource, ConstantLeaf, DecodeCx,
@@ -509,14 +509,14 @@ fn hive_partition_constant_zone_prunes_dead_partition_and_satisfies_filter_zero_
     let pred = eq(col("dt"), lit("2025-01-01")).bind(&struct_dt)?;
 
     // Subtest A: `SELECT payload FROM t WHERE dt = '2025-01-01'`
-    let program_proj = Arc::new(ScanProgram::compile(
+    let request_proj = ScanRequest::project_columns(
         &struct_dt,
         Some(pred.clone()),
         ColMask::from_indices(vec![FieldId(1)]),
-    )?);
+    )?;
     let scan_proj = Scan::open_with_scheduler(
         Arc::clone(&root_plan),
-        ScanRequest::from(program_proj),
+        request_proj,
         Arc::clone(&scheduler),
         ScanOrder::RowOrdered,
     )?;
@@ -553,16 +553,12 @@ fn hive_partition_constant_zone_prunes_dead_partition_and_satisfies_filter_zero_
     // Subtest B: `SELECT COUNT(*) FROM t WHERE dt = '2025-01-01'` -> 0 payload I/O on BOTH partitions!
     payload_reads_a.store(0, Ordering::Relaxed);
     payload_reads_b.store(0, Ordering::Relaxed);
-    let program_cnt = Arc::new(ScanProgram::compile_aggregates(
+    let request_cnt = ScanRequest::new(
         Some(pred),
-        vec![AggRequest::row_count()],
-    ));
-    let scan_cnt = Scan::open_with_scheduler(
-        root_plan,
-        ScanRequest::from(program_cnt),
-        scheduler,
-        ScanOrder::Unordered,
-    )?;
+        Emit::scalar_aggregate(vec![AggRequest::row_count()]),
+    );
+    let scan_cnt =
+        Scan::open_with_scheduler(root_plan, request_cnt, scheduler, ScanOrder::Unordered)?;
     let mut w = scan_cnt.worker();
     for _ in 0..64 {
         if matches!(w.step_inline()?, ScanWorkerProgress::Done) {
@@ -1366,7 +1362,7 @@ fn starts_with_ends_with_dict_pushdown_utf8_bounds_and_custom_predicate_late_mat
         like(col("p_type"), lit("%BRASS")),
     )
     .bind(&schema_dt)?;
-    // `ScanProgram::compile` splits top-level `AND`, so also verify a single-conjunct `OR` / `LIKE` on `p_type`:
+    // `ScanRequest::project_columns` splits top-level `AND`, so also verify a single-conjunct `OR` / `LIKE` on `p_type`:
     let promo_and_brass_single = and(
         like(col("p_type"), lit("PROMO%")),
         like(col("p_type"), lit("%BRASS")),

@@ -14,7 +14,7 @@ The scan core in [`crates/scandal`](../crates/scandal) is strictly **sans-IO**: 
 ### Bounded Memory Budgets & Host Pool Accounting
 `SegmentBudget` accounts for raw payloads by placement. Host payload bytes equal `active_bytes() + resident_bytes()` at a fixed instant. The device pool has `device_active_bytes()` and `device_resident_bytes()`. Concurrent samples can straddle a transition. Decoded arrays, executor scratch and transport overhead require separate accounting.
 - **Progress**. Ranked demand can get priority under pressure. An isolated required transfer may exceed soft capacity. A hard host reservation can still fail. Speculation must yield to demand.
-- **Host memory-pool accounting**: DataFusion can reserve scan memory in its `MemoryPool` (e.g. `FairSpillPool`) through `DataFusionMemoryAccountant` (`crates/scandal-datafusion-adapter/src/runtime.rs`); this is opt-in, via `DataFusionMemoryAccountant::build_runtime` and `ScandalTableConfig::with_runtime`. On DuckDB, `DuckDbAllocator` (`crates/scandal-duckdb/src/allocator.rs`) routes Vortex buffer allocations through DuckDB's C allocator (`duckdb_malloc`), not its buffer manager. The scan's `SegmentBudget` is its own, per query (`32 MiB` per DuckDB thread, at least `128 MiB`; `crates/scandal-duckdb/src/scan_v3.rs`), and is not tied to DuckDB's `memory_limit`.
+- **Host memory-pool accounting**: DataFusion can reserve scan memory in its `MemoryPool` (e.g. `FairSpillPool`) through `DataFusionMemoryAccountant` (`crates/scandal-datafusion-adapter/src/runtime.rs`); this is opt-in, via `DataFusionMemoryAccountant::build_runtime` and `ScandalTableConfig::with_runtime`. On DuckDB, `DuckDbAllocator` (`crates/scandal-duckdb/adapter/src/allocator.rs`) routes Vortex buffer allocations through DuckDB's C allocator (`duckdb_malloc`), not its buffer manager. The scan's `SegmentBudget` is its own, per query (`32 MiB` per DuckDB thread, at least `128 MiB`; `crates/scandal-duckdb/adapter/src/scan_v3.rs`), and is not tied to DuckDB's `memory_limit`.
 
 ### Shared ScanRuntime, S3-FIFO Block Cache & Detach-on-Retain
 [`ScanRuntime`](../crates/scandal-tokio/src/runtime/mod.rs) lets concurrent queries share an `IoScheduler`, deduplicate in-flight reads and reuse blocks in an in-memory [`S3FifoCache`](../crates/scandal/src/budget/s3_fifo.rs).
@@ -22,7 +22,7 @@ The scan core in [`crates/scandal`](../crates/scandal) is strictly **sans-IO**: 
 **S3-FIFO** names the [eviction algorithm by Yang et al. (SOSP 2023)](https://www.pdl.cmu.edu/PDL-FTP/Storage/FIFOqueues-SOSP23_abs.shtml). It works with local and remote data and has no dependency on Amazon S3. The Small queue gives new blocks a short trial. The Main queue retains reused blocks. The Ghost queue remembers recently evicted keys so a returning block can enter Main directly. This limits how much a sequential scan displaces frequently used blocks.
 
 - **Pinned tier**. Scandal reserves a separate budget for metadata such as footers and indexes.
-- **Hosts**: DataFusion uses a shared runtime only when the host passes one (`ScandalTableConfig::with_runtime`). `scandal-duckdb` does not use `ScanRuntime`: each query gets its own `IoScheduler` and budget. The [table scan metadata cache](../crates/scandal-duckdb/src/table_scan/cache.rs) reuses local metadata across queries while file length and modification time match. Remote metadata lives only as long as the bound table.
+- **Hosts**: DataFusion uses a shared runtime only when the host passes one (`ScandalTableConfig::with_runtime`). `scandal-duckdb` does not use `ScanRuntime`: each query gets its own `IoScheduler` and budget. The [file binding](../crates/scandal-duckdb/adapter/src/table_scan/files.rs) retains the schema and paths across prepared executions. Local and remote paths lack immutable versions here. Each execution reopens the objects it needs.
 - **Detach-on-Retain**. A small view into a large read can be copied into separately funded storage. Any remaining alias of the original allocation keeps its charge, even after eviction.
 
 ### Bidirectional Range Coalescing, Waste Guard & Concurrency Limits
@@ -36,7 +36,7 @@ Only a fetch subscribes to a response. A prefetch hint can initiate a speculativ
 ### Host VFS & Object-Store Interop
 Because I/O execution sits behind the `HostIoDriver` trait (`crates/scandal/src/host/io_driver.rs`), each host brings its own storage stack, credentials, and VFS:
 - **DataFusion**: bridges `object_store::ObjectStore` (`ObjectStoreDriver`) and local files (`LocalFileDriver`).
-- **DuckDB**: `DuckDbVfs` and `DuckDbIo` (`crates/scandal-duckdb/src/native_io.rs`) route every `read_vortex` and `scandal_*` read through DuckDB's native `FileSystem` / `httpfs` / S3 credential manager.
+- **DuckDB**: `DuckDbVfs` and `DuckDbIo` (`crates/scandal-duckdb/adapter/src/native_io.rs`) route every `read_vortex` and `scandal_*` read through DuckDB's native `FileSystem` / `httpfs` / S3 credential manager.
 - **C ABI**: `scandal-ffi` (`crates/scandal-ffi/include/scandal.h`) lets a non-Rust host supply reads through `ScandalIoCallbacks` (`read_range_fn`, `file_size_fn`, `drop_ctx_fn`) passed to `scandal_runtime_with_io_callbacks`, or register local files with `scandal_register_local_file`.
 
 ### GPU-Direct Placement & Split Host/VRAM Budget
@@ -80,7 +80,7 @@ The compiler (`crates/scandal/src/compile/`) normalizes complex boolean predicat
 ### Secondary Index & Bloom Filter Cost-Gated ROI Gate
 `Plan::Zoned` supplies statistics through `ZoneSource`. `Plan::Indexed` supplies predicate lookups through `SecondaryIndex`. A child can carry either, both or neither. The worker can evaluate the predicate directly when the optional lookup is unavailable or too costly.
 
-[ParquetZoneSource](../crates/scandal-parquet/src/stats.rs) implements both traits. Page bounds and row-group Bloom probes have separate contracts. A negative split-block Bloom test can exclude the group. A possible hit leaves the predicate to check. The provider avoids re-offering predicates already considered at open. DataFusion’s [Vortex Bloom sidecar](../crates/scandal-datafusion/src/sidecar.rs) uses a `RootIndex` bound to verified physical ranges.
+[ParquetZoneSource](../crates/scandal-parquet/src/stats/pages.rs) provides row-group statistics and Bloom lookup. Each [ParquetColumnZoneSource](../crates/scandal-parquet/src/stats/pages/column.rs) supplies page bounds for one physical column. A negative split-block Bloom test can exclude the group. A possible hit leaves the predicate to check. The provider avoids re-offering predicates already considered at open. DataFusion’s [Vortex Bloom sidecar](../crates/scandal-datafusion/src/sidecar.rs) uses a `RootIndex` bound to verified physical ranges.
 
 A provider can implement `index_cost` and `eval_index`, or return a cost and a `PreparedIndex` from `prepare_index`. Scheduling weighs the offer against filter reads, outstanding work and the storage profile. Earlier experiments reported `2.71×` faster execution on heavy cold indexes with a 20% cost gate and avoided `+48%` GET amplification with a 1 MiB savings floor. These measurements describe those experiments.
 
@@ -104,7 +104,7 @@ The planner passes a scoped `format::SubtreeDemand` to synchronous pruning and o
 
 ### Zero-Copy Encoding-Preserving Export & Virtual row_idx
 - **DataFusion**: exports Vortex batches to Arrow `RecordBatch` zero-copy with `+0.7%–+4.6%` stream overhead.
-- **DuckDB**: exports Vortex `StructArray` batches directly into DuckDB `DataChunk`s via C++ `ArrayExporter` (`crates/scandal-duckdb/src/exporter/`), preserving `Dictionary`, `Constant`, `RunEnd`, `Sequence`, and zero-copy `StringView` encodings with **zero Arrow detour**.
+- **DuckDB**: exports Vortex `StructArray` batches directly into DuckDB `DataChunk`s via C++ `ArrayExporter` (`crates/scandal-duckdb/adapter/src/exporter/`), preserving `Dictionary`, `Constant`, `RunEnd`, `Sequence`, and zero-copy `StringView` encodings with **zero Arrow detour**.
 - **Virtual `row_idx`**: emits forward physical positions in the scan root plus `row_idx_offset`. Positions continue across files in the same root. The Vortex DataSource bridge binds partition-local positions. Position deletes use file-local coordinates.
 
 ### Zero-Eager-IO Lazy Open & O(K) Struct Pruning
@@ -149,7 +149,7 @@ Constant zones can yield a single group from metadata. When every dictionary ent
 The core's `ScanOrder::Reverse` (`crates/scandal/src/scan/driver.rs`) emits rows last-to-first: children are visited in reverse and each batch is reversed with a `take`, while decoding stays forward. There is no reverse-order encoding canonicalization. In DataFusion, the experimental `ZonemapSortEliminationRule` / `ReverseScanRule` (`crates/scandal-datafusion-adapter/src/rules/sort_elim.rs`) remove a sort over a Vortex or Parquet scan when zone statistics prove the zones are monotonic and non-overlapping, switching the scan to `RowOrdered` or `Reverse`. Without proof of order inside each zone they sort each zone batch, and decline when a zone exceeds `262,144` rows. They are installed only by `register_scandal_new_rules`, which only tests call, and are not benchmarked.
 
 ### Exact Scan Statistics & Cardinality Reporting
-Formats expose exact row counts, column byte sizes, and min/max/null statistics back to the host planner (`JoinSelection` in DataFusion; in DuckDB the scan reports an exact row count only for one unfiltered file and an estimate otherwise, `crates/scandal-duckdb/src/table_function.rs`). In TPC-H, accurate scan stats prevent inverted hash-join build sides (cutting `Q21` from `50.6 ms` to `18.5 ms` by avoiding a `492 MB` `CollectLeft` build). The `scandal-duckdb` table functions also take a `row_limit := N` named parameter, which stops the scan after `N` rows and caps the reported cardinality.
+DataFusion can use row counts, column byte sizes and min/max/null statistics in `JoinSelection`. DuckDB’s [file scan](../crates/scandal-duckdb/adapter/src/table_scan/files.rs) reports an estimate even for one file because its contents can change after binding. In TPC-H, accurate scan stats prevent inverted hash-join build sides (cutting `Q21` from `50.6 ms` to `18.5 ms` by avoiding a `492 MB` `CollectLeft` build). The `scandal-duckdb` table functions also take a `row_limit := N` named parameter, which stops the scan after `N` rows and caps the reported cardinality.
 
 ### Positional Deletes & Roaring Deletion Vectors
 `Plan::Deleted` wraps any child plan with a lazy `DeleteSource` (`crates/scandal-iceberg/`, `crates/scandal-duckdb-format/`):

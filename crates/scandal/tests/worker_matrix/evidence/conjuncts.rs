@@ -6,7 +6,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 
 use futures::future::BoxFuture;
-use scandal::compile::ScanProgram;
 use scandal::io::{
     ByteRead, FetchPriority, IoIntent, IoLimits, IoScheduler, ObjectSpec, PhysicalRead,
     PhysicalReadResult, ReadTarget,
@@ -15,6 +14,7 @@ use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{
     EvidenceEvent, EvidencePolicy, Scan, ScanOptions, ScanOrder, ScanWorkerProgress,
 };
+use scandal::plan::Emit;
 use scandal::plan::{
     BoundExpression, EvidenceCost, FieldId, FieldMask, FieldMaskOps, FieldSource, IndexEvidence,
     IoCx, Plan, RowSet, SecondaryIndex, and, col, gt, lit, not_eq, root,
@@ -115,8 +115,9 @@ fn trial(
     } else {
         and(positive, other)
     };
-    let program = ScanProgram::project_all(&ID, Some(filter.bind(&ID)?));
-    assert_eq!(program.conjuncts().len(), 2);
+    let request = ScanRequest::new(Some(filter.bind(&ID)?), Emit::project_all(&ID));
+    let expansion = request.for_expansion(&vortex_session::VortexSession::empty());
+    assert_eq!(expansion.open_conjuncts().len(), 2);
     let decodes = Arc::new(AtomicUsize::new(0));
     let first = Arc::new(Plan::Indexed {
         index: Arc::<TwoIndexes>::clone(&evidence),
@@ -128,7 +129,7 @@ fn trial(
     });
     let scan = Scan::builder_with_scheduler(
         with_fallback(first, manifest),
-        ScanRequest::from(Arc::new(program)),
+        request,
         Arc::clone(&io),
         ScanOrder::RowOrdered,
     )?
@@ -270,10 +271,11 @@ fn pair_with_field_index(cheap_first: bool, field_index: bool) -> VortexResult<P
     } else {
         and(expensive, cheap)
     };
-    let program = ScanProgram::project_all(&dtype, Some(filter.bind(&dtype)?));
-    assert_eq!(program.conjuncts().len(), 2);
+    let request = ScanRequest::new(Some(filter.bind(&dtype)?), Emit::project_all(&dtype));
+    let expansion = request.for_expansion(&vortex_session::VortexSession::empty());
+    assert_eq!(expansion.open_conjuncts().len(), 2);
     assert_eq!(
-        program.conjuncts()[0].eval == evidence.positive,
+        expansion.open_conjuncts()[0].eval == evidence.positive,
         cheap_first
     );
 
@@ -306,15 +308,10 @@ fn pair_with_field_index(cheap_first: bool, field_index: bool) -> VortexResult<P
         index: Arc::<TwoIndexes>::clone(&evidence),
     });
     let (tx, rx) = mpsc::channel();
-    let scan = Scan::builder_with_scheduler(
-        plan,
-        ScanRequest::from(Arc::new(program)),
-        Arc::clone(&io),
-        ScanOrder::RowOrdered,
-    )?
-    .with_options(ScanOptions::new().with_evidence_policy(EvidencePolicy::Adaptive))
-    .with_evidence_observer(move |event| tx.send(event).expect("live observer"))
-    .start();
+    let scan = Scan::builder_with_scheduler(plan, request, Arc::clone(&io), ScanOrder::RowOrdered)?
+        .with_options(ScanOptions::new().with_evidence_policy(EvidencePolicy::Adaptive))
+        .with_evidence_observer(move |event| tx.send(event).expect("live observer"))
+        .start();
     Ok(Pair {
         scan,
         io,
@@ -572,7 +569,7 @@ fn sibling_rejection_withdraws_the_other_fields_demand() -> VortexResult<()> {
             Nullability::NonNullable,
         );
         let filter = and(gt(col("x"), lit(0_u64)), gt(col("y"), lit(0_u64))).bind(&dtype)?;
-        let program = ScanProgram::project_all(&dtype, Some(filter));
+        let request = ScanRequest::new(Some(filter), Emit::project_all(&dtype));
         let indexes = ["left-index", "right-index"].map(target);
         let keys = std::array::from_fn(|i| {
             let payload = target(["left-page", "right-page"][i]);
@@ -589,14 +586,12 @@ fn sibling_rejection_withdraws_the_other_fields_demand() -> VortexResult<()> {
                 lowerings: Arc::default(),
             }),
         });
-        let scan = Scan::builder_with_scheduler(
-            plan,
-            ScanRequest::from(Arc::new(program)),
-            Arc::clone(&io),
-            ScanOrder::Unordered,
-        )?
-        .with_options(ScanOptions::new().with_evidence_policy(EvidencePolicy::WaitForEvidence))
-        .start();
+        let scan =
+            Scan::builder_with_scheduler(plan, request, Arc::clone(&io), ScanOrder::Unordered)?
+                .with_options(
+                    ScanOptions::new().with_evidence_policy(EvidencePolicy::WaitForEvidence),
+                )
+                .start();
         let mut worker = scan.worker();
         assert!(matches!(
             super::step_inline(&mut worker)?,

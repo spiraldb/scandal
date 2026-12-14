@@ -140,7 +140,7 @@ fn table_projection_and_direct_expansion_share_compiled_dependencies() -> Vortex
     assert!(rows_only.demand_for(&table).field_masks().is_empty());
     assert!(rows_only.physical_columns().is_empty());
     let program = ScanProgram::compile(&table, None, ColMask::from_indices(vec![FieldId(1)]))?;
-    let request = ScanRequest::from(Arc::new(program))
+    let request = ScanRequest::from_program(Arc::new(program))
         .with_table_dtype(table.clone())
         .for_expansion(crate::compile::EvidenceEvaluator::default_session());
     let expected = vec![FieldMask::Exact(FieldPath::from_name("b"))];
@@ -227,8 +227,8 @@ fn cloned_request_keeps_nested_dynamic_inputs_and_independent_policy() -> Vortex
     .bind(&table)?;
     let base = ScanRequest::new(Some(predicate), Emit::Project(col("value", table)));
     let advisory = base.clone().with_skip_unselective_dynamic(true);
-    assert!(!base.program.skip_unselective_dynamic());
-    assert!(advisory.program.skip_unselective_dynamic());
+    assert!(!base.program.conjuncts()[0].advisory_dynamic);
+    assert!(advisory.program.conjuncts()[0].advisory_dynamic);
     assert_eq!(advisory.dynamic_filter_columns(), [FieldId(1)]);
     assert_eq!(base.dynamic_filter_columns(), [FieldId(1)]);
     Ok(())

@@ -16,30 +16,11 @@ use crate::plan::{DynamicExprUpdates, Emit};
 use super::ScanProgram;
 
 impl ScanProgram {
-    /// Enables or disables adaptive unselective backoff for advisory dynamic conjuncts
-    /// (`DynamicExpression` / `DynamicComparison`).
-    ///
-    /// Off by default so exact dynamic filters are never skipped; enable ONLY when the producer
-    /// (e.g. DataFusion `SortExec(TopK)` or `HashJoinExec`) re-applies the dynamic predicate upstream.
-    #[must_use]
-    pub fn with_skip_unselective_dynamic(mut self, enabled: bool) -> Self {
-        self.set_skip_unselective_dynamic(enabled);
-        self
-    }
-
     pub(crate) fn set_skip_unselective_dynamic(&mut self, enabled: bool) {
-        self.skip_unselective_dynamic = enabled;
         let can_skip = enabled && matches!(self.emit(), Emit::Project(_) | Emit::Unnest(_));
         for conj in &mut self.conjuncts {
             conj.advisory_dynamic = can_skip && Self::is_pure_dynamic_conjunct(&conj.eval);
         }
-    }
-
-    /// Returns whether adaptive unselective dynamic-filter backoff is enabled on this `ScanProgram`.
-    #[inline]
-    #[must_use]
-    pub const fn skip_unselective_dynamic(&self) -> bool {
-        self.skip_unselective_dynamic
     }
 
     /// Snapshots any live `DynamicComparison` or `DynamicExpression` nodes inside `expr` into

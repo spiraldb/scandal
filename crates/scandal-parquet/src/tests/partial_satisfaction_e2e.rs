@@ -27,7 +27,6 @@ use parquet::arrow::ArrowWriter;
 use parquet::basic::Compression;
 use parquet::file::metadata::{PageIndexPolicy, ParquetMetaDataReader};
 use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersion};
-use scandal::compile::ScanProgram;
 use scandal::host::{HostIoDriver, MemoryObjectDriver};
 use scandal::io::{
     ByteRead, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, PhysicalRead,
@@ -211,7 +210,7 @@ mod tests {
                 bound::col("filter_col", probe_dt.clone()),
                 bound::lit(50_i64),
             );
-            let program_probe = ScanProgram::compile(
+            let request_probe = ScanRequest::project_columns(
                 &probe_dt,
                 Some(pred_probe),
                 ColMask::from_indices(vec![FieldId(1)]),
@@ -225,7 +224,7 @@ mod tests {
                 builder.open_pruned(
                     file_len,
                     &needed_all,
-                    program_probe.conjuncts(),
+                    request_probe.for_expansion(&pq_session1).open_conjuncts(),
                     &mut node_io,
                 ),
             )?
@@ -236,18 +235,14 @@ mod tests {
             bound::col("filter_col", schema_dt.clone()),
             bound::lit(50_i64),
         );
-        let program1 = Arc::new(ScanProgram::compile(
+        let request1 = ScanRequest::project_columns(
             &schema_dt,
             Some(pred1),
             ColMask::from_indices(vec![FieldId(1)]),
-        )?);
-
-        let scan1 = Scan::open_with_scheduler(
-            plan1,
-            ScanRequest::from(program1),
-            Arc::clone(&sched1),
-            ScanOrder::RowOrdered,
         )?;
+
+        let scan1 =
+            Scan::open_with_scheduler(plan1, request1, Arc::clone(&sched1), ScanOrder::RowOrdered)?;
         let mut worker1 = scan1.worker();
         let mut scan1_read_ranges: Vec<Range<u64>> = Vec::new();
         let mut scan1_batches = Vec::new();
@@ -323,32 +318,34 @@ mod tests {
             bound::col("filter_col", schema_dt.clone()),
             bound::lit(50_i64),
         );
-        let program2 = Arc::new(ScanProgram::compile(
+        let request2 = ScanRequest::project_columns(
             &schema_dt,
             Some(pred2),
             ColMask::from_indices(vec![FieldId(0), FieldId(1)]),
-        )?);
+        )?;
 
         let plan2 = {
             let scope = sched2.scope();
             let mut open_sess = scope.session();
             let mut node_io = IoCx::new(&scope, &mut open_sess);
+            let expansion = request2.for_expansion(&pq_session2);
             let builder = ParquetPlanBuilder::new(pq_session2, obj2)
                 .with_tail_prefetch(512)
                 .with_target_morsel_rows(Some(TOTAL_ROWS as u64));
             drive_open(
                 &sched2,
                 &pq_bytes,
-                builder.open_pruned(file_len, &needed_all, program2.conjuncts(), &mut node_io),
+                builder.open_pruned(
+                    file_len,
+                    &needed_all,
+                    expansion.open_conjuncts(),
+                    &mut node_io,
+                ),
             )?
         };
 
-        let scan2 = Scan::open_with_scheduler(
-            plan2,
-            ScanRequest::from(program2),
-            Arc::clone(&sched2),
-            ScanOrder::RowOrdered,
-        )?;
+        let scan2 =
+            Scan::open_with_scheduler(plan2, request2, Arc::clone(&sched2), ScanOrder::RowOrdered)?;
         let mut worker2 = scan2.worker();
         let mut scan2_read_ranges: Vec<Range<u64>> = Vec::new();
         let mut scan2_batches = Vec::new();

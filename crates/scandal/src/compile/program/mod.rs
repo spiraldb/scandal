@@ -34,8 +34,8 @@ use vortex_functions::select::{FieldSelection, Select};
 use vortex_session::VortexSession;
 
 use crate::plan::{
-    AggRequest, ColMask, DynamicExprUpdates, Emit, Field, FieldId, FieldMask, FieldMaskOps,
-    FieldPath, SlotId, UnnestSpec,
+    AggRequest, ColMask, DynamicExprUpdates, Emit, Field, FieldId, FieldMask, FieldPath, SlotId,
+    UnnestSpec,
 };
 
 use super::dict_pushdown::{DictPushdownCompiler, DictPushdownEligibility};
@@ -70,7 +70,7 @@ impl Eq for SharedDynamicUpdates {}
 
 /// Precompiled element conjuncts and partitioned parent/element masks for [`Emit::Unnest`].
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CompiledUnnest {
+pub(crate) struct CompiledUnnest {
     pub masks: UnnestMaskSplit,
     pub elem_conjuncts: Vec<CompiledConjunct>,
     updates: SharedDynamicUpdates,
@@ -86,8 +86,7 @@ impl CompiledUnnest {
 
 /// Immutable compiled request program produced by Stage 1 compilation.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ScanProgram {
-    raw_filter: Option<BoundExpression>,
+pub(crate) struct ScanProgram {
     pub(crate) conjuncts: Vec<CompiledConjunct>,
     /// Static prior cost (nanoseconds/row proxy) aligned 1-to-1 with `self.conjuncts`.
     pub(crate) conjunct_priors: Vec<u64>,
@@ -104,39 +103,42 @@ pub struct ScanProgram {
     /// `Some(col)` for a scalar aggregate where all measures are `Min`/`Max` on the
     /// exact same top-level `col` (enabling single-column extremal self-pruning).
     pub(crate) extremal_self_prune_col: Option<FieldId>,
-    /// Top-level `FieldId`s whose `Plan::Dict` `values` are ONLY consumed by negative-cost,
-    /// safe-on-values projection subexpressions (e.g. `cast(byte_length($.URL) as i64?)`),
-    /// allowing `Dict::values` to skip eager `CanonicalSlots` decompression.
-    pub(super) dict_pushdown_only_cols: FxHashSet<FieldId>,
     /// Arbitrary-depth [`FieldPath`]s whose `Plan::Dict` `values` are ONLY consumed by
     /// negative-cost, safe-on-values projection subexpressions (e.g. `cast(byte_length($.a.b.url) as i64?)`).
     pub(super) dict_pushdown_only_paths: FxHashSet<FieldPath>,
     /// Scan-shared monotonic `DynamicExprUpdates` trackers aligned 1-to-1 with `self.conjuncts`
     /// so lazily-spawned workers observe the exact same `dyn_gen` as existing workers.
     dyn_updates: SharedDynamicUpdates,
-    /// Whether purely-dynamic pushdown conjuncts (`DynamicExpression` / `DynamicComparison`) may
-    /// adaptively back off when unselective (off by default; host engines whose upstream operators
-    /// re-apply dynamic filters opt in via [`Self::with_skip_unselective_dynamic`]).
-    pub(super) skip_unselective_dynamic: bool,
 }
 
 impl ScanProgram {
     /// Compiles an optional bound filter predicate and a `ColMask` projection against `root_dtype`
     /// into an immutable `ScanProgram` (`Emit::Project(BoundExpression)`).
+    #[cfg(test)]
     pub fn compile(
         root_dtype: &DType,
         filter: Option<BoundExpression>,
         project_cols: ColMask,
+    ) -> VortexResult<Self> {
+        Self::compile_columns(root_dtype, filter, project_cols, None)
+    }
+
+    pub(crate) fn compile_columns(
+        root_dtype: &DType,
+        filter: Option<BoundExpression>,
+        project_cols: ColMask,
+        session: Option<&VortexSession>,
     ) -> VortexResult<Self> {
         let emit = Emit::project_col_mask(root_dtype, &project_cols)?;
         Ok(Self::compile_emit_inner(
             filter,
             emit,
             project_cols.field_masks(),
-            None,
+            session,
         ))
     }
 
+    #[cfg(test)]
     /// Compiles an optional bound filter predicate with full-row projection (`root()`) against `root_dtype`.
     #[must_use]
     pub fn project_all(root_dtype: &DType, filter: Option<BoundExpression>) -> Self {
@@ -146,6 +148,7 @@ impl ScanProgram {
     /// Compiles an optional bound filter predicate and an already-bound projection `BoundExpression`
     /// (`Emit::Project`).
     #[must_use]
+    #[cfg(test)]
     pub fn compile_project(filter: Option<BoundExpression>, project: BoundExpression) -> Self {
         Self::compile_emit(filter, Emit::Project(project))
     }
@@ -155,18 +158,20 @@ impl ScanProgram {
         root_dtype: &DType,
         filter: Option<BoundExpression>,
         project_masks: &[FieldMask],
+        session: Option<&VortexSession>,
     ) -> VortexResult<Self> {
         let emit = Emit::project_masks(root_dtype, project_masks)?;
         Ok(Self::compile_emit_inner(
             filter,
             emit,
             Some(project_masks),
-            None,
+            session,
         ))
     }
 
     /// Compiles an optional bound filter predicate and open [`AggRequest`]s into a `ScanProgram` (`Emit::Aggregate`).
     #[must_use]
+    #[cfg(test)]
     pub fn compile_aggregates(
         filter: Option<BoundExpression>,
         aggregates: Vec<AggRequest>,
@@ -276,8 +281,7 @@ impl ScanProgram {
             })
             .collect();
         masks.filter_cols = conjuncts.iter().map(|c| c.filter_cols.clone()).collect();
-        let (dict_pushdown_only_paths, dict_pushdown_only_cols) =
-            Self::compute_dict_pushdown_only_paths(&emit, &conjuncts);
+        let dict_pushdown_only_paths = Self::compute_dict_pushdown_only_paths(&emit, &conjuncts);
         let dyn_updates = SharedDynamicUpdates(
             conjuncts
                 .iter()
@@ -331,7 +335,6 @@ impl ScanProgram {
 
         Self {
             partials: AggregatePartialPolicy::compile(&emit),
-            raw_filter: filter,
             conjuncts,
             conjunct_priors,
             masks,
@@ -341,10 +344,8 @@ impl ScanProgram {
             slot_by_path,
             slot_by_field_id,
             extremal_self_prune_col,
-            dict_pushdown_only_cols,
             dict_pushdown_only_paths,
             dyn_updates,
-            skip_unselective_dynamic: false,
         }
     }
 
@@ -622,23 +623,10 @@ impl ScanProgram {
         &self.dyn_updates.0
     }
 
-    /// Returns the original bound filter predicate, if any.
-    #[inline]
-    #[must_use]
-    pub const fn filter(&self) -> Option<&BoundExpression> {
-        self.raw_filter.as_ref()
-    }
-
     /// Compiled predicates in the same order as the filter masks and cost priors.
     #[must_use]
     pub const fn conjuncts(&self) -> &[CompiledConjunct] {
         self.conjuncts.as_slice()
-    }
-
-    /// Initial per-row cost estimates for each compiled predicate.
-    #[must_use]
-    pub const fn conjunct_priors(&self) -> &[u64] {
-        self.conjunct_priors.as_slice()
     }
 
     /// Column requirements derived from the filter and output.
@@ -651,34 +639,6 @@ impl ScanProgram {
     #[must_use]
     pub fn emit(&self) -> &Emit {
         &self.emit
-    }
-
-    /// Interned field paths in slot order.
-    #[must_use]
-    pub fn slots(&self) -> &[FieldPath] {
-        &self.slots
-    }
-
-    /// Common column for single-column min/max self-pruning, when applicable.
-    #[must_use]
-    pub const fn extremal_self_prune_col(&self) -> Option<FieldId> {
-        self.extremal_self_prune_col
-    }
-
-    /// Returns a copy of this `ScanProgram` re-compiled with `filter` while preserving `self.emit`.
-    #[must_use]
-    pub fn with_filter(&self, filter: Option<BoundExpression>) -> Self {
-        let mut compiled = Self::compile_emit(filter, self.emit().clone())
-            .with_skip_unselective_dynamic(self.skip_unselective_dynamic);
-        compiled.partials.copy_from_slice(&self.partials);
-        compiled
-    }
-
-    /// Returns a copy of this `ScanProgram` re-compiled for `emit` while preserving `self.raw_filter`.
-    #[must_use]
-    pub fn with_emit(&self, emit: Emit) -> Self {
-        Self::compile_emit(self.raw_filter.clone(), emit)
-            .with_skip_unselective_dynamic(self.skip_unselective_dynamic)
     }
 
     /// Whether this request aggregates rows, with or without grouping keys.
@@ -723,16 +683,6 @@ impl ScanProgram {
         self.unnest.as_ref()
     }
 
-    /// Returns the projection [`BoundExpression`] when `self.emit` is [`Emit::Project`].
-    #[inline]
-    #[must_use]
-    pub fn projection(&self) -> Option<&BoundExpression> {
-        match self.emit() {
-            Emit::Project(expr) => Some(expr),
-            Emit::Aggregate { .. } | Emit::Unnest(_) => None,
-        }
-    }
-
     /// Measures for either aggregate shape, in slot order.
     #[must_use]
     pub fn aggregates(&self) -> &[AggRequest] {
@@ -749,61 +699,6 @@ impl ScanProgram {
     #[must_use]
     pub fn slot_for_path(&self, path: &FieldPath) -> Option<SlotId> {
         self.slot_by_path.get(path).copied()
-    }
-
-    /// Returns the set of top-level struct [`FieldId`]s that can actually benefit from per-zone
-    /// statistics (`falsify`, `satisfy`, dynamic filter updates, or aggregate pushdown).
-    #[must_use]
-    pub fn zone_evidence_field_ids(&self, root_dtype: &DType) -> FxHashSet<FieldId> {
-        let mut cols = FxHashSet::default();
-        for c in &self.conjuncts {
-            if c.falsify_proof.is_some()
-                || c.satisfy_proof.is_some()
-                || c.single_path_falsify.is_some()
-                || c.single_path_satisfy.is_some()
-                || DynamicExprUpdates::new(&c.eval).is_some()
-            {
-                let masks = c.filter_cols.to_field_masks(root_dtype);
-                for idx in FieldMaskOps::resolve_struct_indices(root_dtype, &masks) {
-                    cols.insert(FieldId(idx));
-                }
-            }
-        }
-        if self.is_aggregate() {
-            let masks = self.masks.output_cols.to_field_masks(root_dtype);
-            for idx in FieldMaskOps::resolve_struct_indices(root_dtype, &masks) {
-                cols.insert(FieldId(idx));
-            }
-        }
-        if let (Emit::Unnest(spec), Some(cu)) = (self.emit(), &self.unnest)
-            && cu.elem_conjuncts.iter().any(|c| {
-                c.falsify_proof.is_some()
-                    || c.satisfy_proof.is_some()
-                    || c.single_path_falsify.is_some()
-                    || c.single_path_satisfy.is_some()
-                    || DynamicExprUpdates::new(&c.eval).is_some()
-            })
-            && let Some(Field::Name(top)) = spec.list_path.parts().first()
-            && let Some(sf) = root_dtype.as_struct_fields_opt()
-            && let Some(idx) = sf.find(top)
-        {
-            cols.insert(FieldId(idx));
-        }
-        cols
-    }
-
-    /// Returns the sorted top-level struct [`FieldId`]s referenced by this request's filter,
-    /// projection, or aggregates.
-    #[must_use]
-    pub fn referenced_field_ids(&self, root_dtype: &DType) -> Vec<FieldId> {
-        let masks = self.masks.total_cols.to_field_masks(root_dtype);
-        let mut ids: Vec<FieldId> = FieldMaskOps::resolve_struct_indices(root_dtype, &masks)
-            .into_iter()
-            .map(FieldId)
-            .collect();
-        ids.sort_unstable();
-        ids.dedup();
-        ids
     }
 
     /// Returns a collision-free [`SlotId`] for top-level `field_id` (used by `ColumnCache`).

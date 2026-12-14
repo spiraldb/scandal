@@ -156,19 +156,15 @@ fn changed_retained_proof_skips_materialization_but_validates_seams() -> VortexR
             DynamicExpressionOptions::new(source.filter.clone()),
             [col("k").bind(&dtype)?],
         )?;
-        let program = ScanProgram::compile(
+        let request = ScanRequest::project_columns(
             &dtype,
             Some(predicate),
             ColMask::from_indices(vec![FieldId(0)]),
         )?
         .with_skip_unselective_dynamic(false);
-        let scan = Scan::builder(
-            plan,
-            ScanRequest::from(Arc::new(program)),
-            ScanOrder::RowOrdered,
-        )?
-        .with_options(ScanOptions::new().with_max_expansion_permits_per_scan(1))
-        .start();
+        let scan = Scan::builder(plan, request, ScanOrder::RowOrdered)?
+            .with_options(ScanOptions::new().with_max_expansion_permits_per_scan(1))
+            .start();
         let result = collect_all_batches(&scan);
         assert_eq!(scan.resource_snapshot().active_expansion_permits, 0);
         if invalid_seam {
@@ -231,19 +227,15 @@ fn reverse_update_rechecks_physical_spans_before_opening_uneven_children() -> Vo
         [col("k").bind(&dtype)?],
     )?;
 
-    let program = ScanProgram::compile_emit(
+    let request = ScanRequest::new(
         Some(predicate),
         Emit::Project(test_row_idx_expr().bind(&dtype)?),
     )
     .with_skip_unselective_dynamic(false);
-    let scan = Scan::builder(
-        plan,
-        ScanRequest::from(Arc::new(program)),
-        ScanOrder::Reverse,
-    )?
-    .with_options(ScanOptions::new().with_max_expansion_permits_per_scan(1))
-    .with_row_idx_offset(1000)
-    .start();
+    let scan = Scan::builder(plan, request, ScanOrder::Reverse)?
+        .with_options(ScanOptions::new().with_max_expansion_permits_per_scan(1))
+        .with_row_idx_offset(1000)
+        .start();
     let (batches, stats) = collect_all_batches(&scan)?;
     assert_eq!(*source.opened.lock(), [3, 2, 0]);
     assert_eq!(stats.dynamic_zones_pruned, 1);

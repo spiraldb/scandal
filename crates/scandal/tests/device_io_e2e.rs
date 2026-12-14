@@ -49,8 +49,6 @@ use vortex_buffer::{Alignment, Buffer, ByteBuffer};
 use vortex_error::{SharedVortexResult, VortexResult, vortex_bail, vortex_err};
 
 use scandal::budget::{HostMemoryAccountant, SegmentBudget};
-#[cfg(feature = "vortex-io")]
-use scandal::compile::ScanProgram;
 use scandal::host::HostIoDriver;
 use scandal::io::{
     ByteRead, CoalesceConfig, DeviceId, DispatchPriority, FetchPriority, IoIntent, IoLimits,
@@ -1567,17 +1565,13 @@ mod tests {
             row_count: 32,
             fields: SingleColTable::new("x", Arc::new(Plan::Leaf(leaf_a))),
         });
-        let program_a = Arc::new(ScanProgram::compile(
+        let request_a = ScanRequest::project_columns(
             root_a.dtype(),
             None,
             ColMask::from_indices(vec![FieldId(0)]),
-        )?);
-        let scan_a = Scan::open_with_scheduler(
-            root_a,
-            ScanRequest::from(program_a),
-            scheduler_a,
-            ScanOrder::RowOrdered,
         )?;
+        let scan_a =
+            Scan::open_with_scheduler(root_a, request_a, scheduler_a, ScanOrder::RowOrdered)?;
         let out_a = drive_scan(&scan_a, &read_at_driver, 2)?;
         assert_eq!(out_a, vals_a);
         assert_eq!(read_at_driver.total_gets(), 2);
@@ -1650,17 +1644,13 @@ mod tests {
             ),
         });
         let root_b = Plan::from_partitions(struct_dt, vec![c0, c1]);
-        let program_b = Arc::new(ScanProgram::compile(
+        let request_b = ScanRequest::project_columns(
             root_b.dtype(),
             None,
             ColMask::from_indices(vec![FieldId(0)]),
-        )?);
-        let scan_b = Scan::open_with_scheduler(
-            root_b,
-            ScanRequest::from(program_b),
-            scheduler_b,
-            ScanOrder::RowOrdered,
         )?;
+        let scan_b =
+            Scan::open_with_scheduler(root_b, request_b, scheduler_b, ScanOrder::RowOrdered)?;
         let out_b = drive_scan(&scan_b, &seg_driver, 2)?;
         assert_eq!(out_b, vec![10, 20, 30, 40, 50, 60, 70, 80]);
         assert_eq!(seg_driver.total_requests(), 2);

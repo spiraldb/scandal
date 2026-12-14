@@ -120,7 +120,7 @@ impl ScanWorker {
         self.planner.request.program().emit.depends_on_row_idx()
     }
 
-    /// Builds the unsatisfied static conjunct slice for Tier-2 `scan_result_key`, returning `None`
+    /// Builds the unsatisfied static conjunct slice for Tier-2 `residual_result_key`, returning `None`
     /// if any conjunct is only `Partial(...)`-satisfied (since partial zone satisfaction depends on
     /// enclosing evidence state not encoded in `unsatisfied_exprs`).
     pub(super) fn collect_unsatisfied_static_conjuncts(
@@ -218,9 +218,9 @@ impl ScanWorker {
             .program()
             .root_dtype()
             .unwrap_or_else(|| lazy.dtype());
-        let key = CanonicalFingerprint::scan_result_key(
+        let key = CanonicalFingerprint::residual_result_key(
             &plan_id,
-            &unsatisfied,
+            unsatisfied.iter(),
             self.planner.request.program(),
             root_dt,
         )?;
@@ -281,9 +281,9 @@ impl ScanWorker {
             .program()
             .root_dtype()
             .unwrap_or_else(|| execution.morsel.plan.dtype());
-        let key = CanonicalFingerprint::scan_result_key(
+        let key = CanonicalFingerprint::residual_result_key(
             &plan_id,
-            &unsatisfied,
+            unsatisfied.iter(),
             self.planner.request.program(),
             root_dt,
         )?;

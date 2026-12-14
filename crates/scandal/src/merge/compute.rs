@@ -41,7 +41,7 @@ impl MergeStats {
 }
 
 #[derive(Debug)]
-pub(super) enum Computed<K> {
+pub(super) enum MergeOutput<K> {
     Window {
         planner: Box<WindowPlanner<K>>,
         window: Window<K>,
@@ -67,7 +67,7 @@ pub(super) struct KeyInputs<K> {
 }
 
 impl<K: MergeKey> KeyInputs<K> {
-    pub fn resolve(mut self, ctx: &mut ExecutionCtx) -> VortexResult<Computed<K>> {
+    pub fn resolve(mut self, ctx: &mut ExecutionCtx) -> VortexResult<MergeOutput<K>> {
         let mut stats = KeyStats::default();
         for (source, window) in std::mem::take(&mut self.windows).into_iter().enumerate() {
             if let Some(window) = window {
@@ -87,7 +87,7 @@ impl<K: MergeKey> KeyInputs<K> {
             let reads = selection.reads(&self.projection)?;
             Some((selection, reads))
         };
-        Ok(Computed::Keys {
+        Ok(MergeOutput::Keys {
             overlap: (!active.exhausted()).then_some(active),
             payload,
             stats,

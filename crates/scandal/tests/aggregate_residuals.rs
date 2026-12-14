@@ -16,10 +16,10 @@ use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
-use scandal::compile::ScanProgram;
 use scandal::io::IoRequest;
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{AccumulatorSet, Scan, ScanOrder, ScanWorkerProgress};
+use scandal::plan::Emit;
 use scandal::plan::{
     AggRequest, AggregateFnRef, AggregateFnVTableExt, DecodeCx, FieldId, FieldMask, FieldMaskOps,
     FieldSource, IoCx, LeafNode, NumericalAggregateOpts, Plan, ReadBuffers, RowSet, ZoneBounds,
@@ -201,9 +201,9 @@ fn check_min_max(plan: Arc<Plan>) -> VortexResult<()> {
 
 fn check_aggregates(plan: Arc<Plan>, measure: AggregateFnRef, expected: i64) -> VortexResult<()> {
     let dtype = plan.dtype();
-    let query = ScanProgram::compile_aggregates(
+    let request = ScanRequest::new(
         None,
-        vec![
+        Emit::scalar_aggregate(vec![
             AggRequest::row_count(),
             AggRequest::top_field(dtype, FieldId(0), measure)?,
             AggRequest::top_field(
@@ -211,10 +211,10 @@ fn check_aggregates(plan: Arc<Plan>, measure: AggregateFnRef, expected: i64) -> 
                 FieldId(1),
                 Max.bind(NumericalAggregateOpts::default()),
             )?,
-        ],
+        ]),
     );
     assert_eq!(
-        run_aggregates(plan, query)?,
+        run_aggregates(plan, request)?,
         [
             Scalar::from(6_u64),
             Scalar::primitive(expected, Nullability::Nullable),
@@ -224,12 +224,8 @@ fn check_aggregates(plan: Arc<Plan>, measure: AggregateFnRef, expected: i64) -> 
     Ok(())
 }
 
-fn run_aggregates(plan: Arc<Plan>, query: ScanProgram) -> VortexResult<Vec<Scalar>> {
-    let scan = Scan::open(
-        plan,
-        ScanRequest::from(Arc::new(query)),
-        ScanOrder::Unordered,
-    )?;
+fn run_aggregates(plan: Arc<Plan>, request: ScanRequest) -> VortexResult<Vec<Scalar>> {
+    let scan = Scan::open(plan, request, ScanOrder::Unordered)?;
     let mut worker = scan.worker();
     for _ in 0..256 {
         if matches!(worker.step_inline()?, ScanWorkerProgress::Done) {
@@ -266,13 +262,9 @@ fn partial_windows_follow_each_measures_own_residual_selection() -> VortexResult
         )?,
     ];
     let mut merged = AccumulatorSet::try_new(&requests)?;
-    let query = ScanProgram::compile_aggregates(None, requests);
-    let scan = Scan::builder(
-        plan,
-        ScanRequest::from(Arc::new(query)),
-        ScanOrder::Unordered,
-    )?
-    .start_partials(NonZeroUsize::MIN)?;
+    let request = ScanRequest::new(None, Emit::scalar_aggregate(requests));
+    let scan =
+        Scan::builder(plan, request, ScanOrder::Unordered)?.start_partials(NonZeroUsize::MIN)?;
     let mut worker = scan.worker();
     let mut ctx = ExecutionCtx::new(scan.session().clone());
     let mut batches = 0;
@@ -548,8 +540,8 @@ fn a_complete_sum_column_must_not_hide_intermediate_overflow() -> VortexResult<(
             vec![AggRequest::row_count(), sum.clone(), max.clone()],
         ] {
             let measures = requests.len();
-            let query = ScanProgram::compile_aggregates(None, requests);
-            let result = run_aggregates(Arc::clone(&plan), query);
+            let request = ScanRequest::new(None, Emit::scalar_aggregate(requests));
+            let result = run_aggregates(Arc::clone(&plan), request);
             let Err(err) = result else {
                 vortex_bail!("{source}, {measures} measures hid signed SUM overflow: {result:?}")
             };

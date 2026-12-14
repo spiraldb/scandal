@@ -4,7 +4,7 @@ pub mod dict_pushdown;
 pub mod evidence;
 pub mod mask;
 pub mod membership;
-pub mod program;
+pub(crate) mod program;
 #[cfg(test)]
 mod properties;
 pub mod stats_expr;
@@ -13,7 +13,8 @@ pub use dict_pushdown::{DictPushdownCompiler, DictPushdownEligibility, Ineligibl
 pub use evidence::EvidenceEvaluator;
 pub use mask::{ScanMasks, UnnestMaskSplit, apply_bound_rebound, rebind_bound_expr};
 pub use membership::MembershipClause;
-pub use program::{CompiledUnnest, EqSet, ScanProgram};
+pub use program::EqSet;
+pub(crate) use program::{CompiledUnnest, ScanProgram};
 pub use stats_expr::{CompiledConjunct, ZoneStats};
 
 #[cfg(test)]
