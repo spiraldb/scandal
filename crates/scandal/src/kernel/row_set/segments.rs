@@ -12,7 +12,7 @@ use super::RowSet;
 #[derive(Debug)]
 pub(crate) struct SelectedSegments {
     selected: RowSet,
-    lease: Range<u64>,
+    morsel: Range<u64>,
     ends: Arc<[u64]>,
     reverse: bool,
     start: u64,
@@ -22,7 +22,7 @@ pub(crate) struct SelectedSegments {
 }
 
 impl RowSet {
-    /// Approximate retained bytes when the selection outlives its lease.
+    /// Approximate retained bytes when the selection outlives its morsel.
     /// Charge shared slices to each owner. Roaring is priced as raw indices
     /// to avoid walking every container during admission.
     pub(crate) fn selection_bytes(&self) -> usize {
@@ -46,12 +46,12 @@ impl RowSet {
         }
     }
 
-    /// Nonempty segments in delivery order. Both the lease and the sorted exclusive
-    /// ends are global delivery coordinates. The selection stays lease-local and
+    /// Nonempty segments in delivery order. Both the morsel and the sorted exclusive
+    /// ends are global delivery coordinates. The selection stays morsel-local and
     /// forward even when the projected array is delivered in reverse.
     pub(crate) fn into_selected_segments(
         self,
-        lease: Range<u64>,
+        morsel: Range<u64>,
         ends: Arc<[u64]>,
         reverse: bool,
     ) -> SelectedSegments {
@@ -61,10 +61,10 @@ impl RowSet {
             _ => 0,
         };
         SelectedSegments {
-            start: lease.start,
-            boundary: ends.partition_point(|&end| end <= lease.start),
+            start: morsel.start,
+            boundary: ends.partition_point(|&end| end <= morsel.start),
             selected: self,
-            lease,
+            morsel,
             ends,
             reverse,
             entries: 0..len,
@@ -76,13 +76,13 @@ impl Iterator for SelectedSegments {
     type Item = (Range<u64>, u64);
 
     fn next(&mut self) -> Option<Self::Item> {
-        while self.start < self.lease.end {
+        while self.start < self.morsel.end {
             let end = self.ends.get(self.boundary).copied().unwrap_or(u64::MAX);
-            let segment = self.start..end.min(self.lease.end);
+            let segment = self.start..end.min(self.morsel.end);
             let local = if self.reverse {
-                self.lease.end - segment.end..self.lease.end - segment.start
+                self.morsel.end - segment.end..self.morsel.end - segment.start
             } else {
-                segment.start - self.lease.start..segment.end - self.lease.start
+                segment.start - self.morsel.start..segment.end - self.morsel.start
             };
             self.start = segment.end;
             self.boundary += 1;
@@ -90,14 +90,14 @@ impl Iterator for SelectedSegments {
             if count != 0 {
                 return Some((segment, count));
             }
-            if self.start == self.lease.end {
+            if self.start == self.morsel.end {
                 return None;
             }
 
             // Seek only after a miss. Galloping bounds the search by the
             // gap crossed, even for alternating empty and occupied cuts.
             let Some(row) = self.next_delivery_row() else {
-                self.start = self.lease.end;
+                self.start = self.morsel.end;
                 return None;
             };
             let remaining = &self.ends[self.boundary..];
@@ -182,12 +182,12 @@ impl SelectedSegments {
             let row = match &self.selected {
                 RowSet::Runs(runs) => runs.get(self.entries.start)?.start,
                 RowSet::Indices(rows) => *rows.get(self.entries.start)?,
-                other => other.first_at_or_after(self.start - self.lease.start)?,
+                other => other.first_at_or_after(self.start - self.morsel.start)?,
             };
-            return self.lease.start.checked_add(row);
+            return self.morsel.start.checked_add(row);
         }
 
-        let last = self.lease.end - self.start - 1;
+        let last = self.morsel.end - self.start - 1;
         let row = match &self.selected {
             RowSet::Empty => return None,
             RowSet::Range(range) => range.end.checked_sub(1)?,
@@ -210,7 +210,7 @@ impl SelectedSegments {
                 base.checked_add(offset as u64)?
             }
         };
-        self.lease.end.checked_sub(row)?.checked_sub(1)
+        self.morsel.end.checked_sub(row)?.checked_sub(1)
     }
 }
 

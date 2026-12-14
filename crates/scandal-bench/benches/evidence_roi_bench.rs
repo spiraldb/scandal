@@ -1,13 +1,13 @@
 //! Standalone A/B Benchmark for Slice 4 Multi-Layer `Evidence`, `ConjunctSatisfaction`,
 //! Projected-Filter Read Coalescing, and `index_bytes / leaf_bytes` ROI Gating (`#533`).
 //!
-//! Evaluates `6,000,000` rows (`75` multi-zone RowGroup leases × `10` zones × `8,000` rows/zone
+//! Evaluates `6,000,000` rows (`75` multi-zone RowGroup morsels × `10` zones × `8,000` rows/zone
 //! = `750` zones) through real [`scandal::io::IoScheduler`] + [`LocalFileDriver`] (NVMe `pread`)
 //! and [`ObjectStoreDriver`] over [`ThrottledObjectStore`] (`35 ms` S3 TTFB, `2.5 GB/s`,
 //! `CoalesceConfig::object_store()`), verifying **100% exact output digest parity** across:
-//! 1. **`Baseline` (`satisfied_mask: u64`)**: whole-lease satisfaction only.
+//! 1. **`Baseline` (`satisfied_mask: u64`)**: whole-morsel satisfaction only.
 //! 2. **`PartialLattice` (`ConjunctSatisfaction::{None, All, Partial(RowSet)}`)**: zero-alloc
-//!    `None`/`All` fast path + per-zone `RowSet` difference on straddling leases, comparing
+//!    `None`/`All` fast path + per-zone `RowSet` difference on straddling morsels, comparing
 //!    **Coalesced** vs **Fragmented** reads when a filter column is also projected.
 //! 3. **`RoiMultiLayer`**: Tier-0 in-memory min/max -> Tier-1 I/O-backed zone index gated by
 //!    `index_bytes / leaf_bytes < threshold` (`0.00`, `0.05`, `0.25`, `0.50`, `inf`) -> Tier-2
@@ -43,11 +43,11 @@ use scandal_tokio::ObjectStoreDriver;
 use vortex_array::buffer::BufferHandle;
 
 const ZONE_ROWS: usize = 8_000;
-const ZONES_PER_LEASE: usize = 10;
-const LEASE_ROWS: usize = ZONE_ROWS * ZONES_PER_LEASE; // 80,000 rows/lease
-const NUM_LEASES: usize = 75;
-const TOTAL_ZONES: usize = NUM_LEASES * ZONES_PER_LEASE; // 750 zones
-const TOTAL_ROWS: usize = NUM_LEASES * LEASE_ROWS; // 6,000,000 rows
+const ZONES_PER_MORSEL: usize = 10;
+const MORSEL_ROWS: usize = ZONE_ROWS * ZONES_PER_MORSEL; // 80,000 rows/morsel
+const NUM_MORSELS: usize = 75;
+const TOTAL_ZONES: usize = NUM_MORSELS * ZONES_PER_MORSEL; // 750 zones
+const TOTAL_ROWS: usize = NUM_MORSELS * MORSEL_ROWS; // 6,000,000 rows
 const UTF8_STR_BYTES: usize = 32; // 256 KiB / zone for c_comment
 
 const SHIPDATE_LO: i32 = 105;
@@ -58,7 +58,7 @@ const COMMENT_NEEDLE: &[u8] = b"urgent_escalation_ticket";
 type BenchResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 /// Proposed Slice 4 per-conjunct satisfaction lattice: zero heap allocation on `None` and `All`,
-/// allocating `RowSet` strictly when a multi-zone lease straddles satisfied and uncertain zones.
+/// allocating `RowSet` strictly when a multi-zone morsel straddles satisfied and uncertain zones.
 #[derive(Clone, Debug)]
 enum ConjunctSatisfaction {
     None,
@@ -223,14 +223,14 @@ fn build_or_load_dataset(dir: &Path) -> BenchResult<Arc<PreparedDataset>> {
         zones[z].rand_max = hi;
     });
 
-    // 2. `c_shipdate: i32` (32 KiB/zone) — sorted within each 80K-row append lease across 0..1000:
+    // 2. `c_shipdate: i32` (32 KiB/zone) — sorted within each 80K-row append morsel across 0..1000:
     //    - Zone 0: [0..99]       -> falsified (< 105)
     //    - Zone 1: [100..199]    -> uncertain lower boundary (straddles 105)
     //    - Zones 2..8: [200..799]-> 6 interior zones (75% of live!) 100% SATISFIED!
     //    - Zone 8: [800..899]    -> uncertain upper boundary (straddles 895)
     //    - Zone 9: [900..999]    -> falsified (> 895)
     let col_shipdate = append_column_region(&mut buf, ZONE_ROWS * 4, |z, dst| {
-        let local_z = z % ZONES_PER_LEASE;
+        let local_z = z % ZONES_PER_MORSEL;
         let zone_base_day = i32::try_from(local_z * 100).unwrap_or(0);
         let mut lo = i32::MAX;
         let mut hi = i32::MIN;
@@ -644,10 +644,10 @@ async fn run_single_iteration(
     s3_store: &Arc<InMemory>,
     workload: Workload,
     strategy: Strategy,
-    num_leases: usize,
+    num_morsels: usize,
 ) -> BenchResult<BenchMetrics> {
     let harness = ActiveHarness::new(ds, backend, s3_store).await;
-    let next_lease = Arc::new(AtomicUsize::new(0));
+    let next_morsel = Arc::new(AtomicUsize::new(0));
     let total_cpu_ns = Arc::new(AtomicU64::new(0));
     let ewma = Arc::new(ConjunctEwmaTable::new());
 
@@ -658,7 +658,7 @@ async fn run_single_iteration(
         let ds = Arc::clone(ds);
         let sched = Arc::clone(&harness.scheduler);
         let drv = Arc::clone(&harness.driver);
-        let cursor = Arc::clone(&next_lease);
+        let cursor = Arc::clone(&next_morsel);
         let cpu_acc = Arc::clone(&total_cpu_ns);
         let ewma_tbl = Arc::clone(&ewma);
         let obj_id = harness.obj_id;
@@ -671,19 +671,19 @@ async fn run_single_iteration(
             let finder = memmem::Finder::new(COMMENT_NEEDLE);
 
             loop {
-                let lease_idx = cursor.fetch_add(1, Ordering::Relaxed);
-                if lease_idx >= num_leases {
+                let morsel_idx = cursor.fetch_add(1, Ordering::Relaxed);
+                if morsel_idx >= num_morsels {
                     break;
                 }
-                let base_z = lease_idx * ZONES_PER_LEASE;
+                let base_z = morsel_idx * ZONES_PER_MORSEL;
 
                 match workload {
                     Workload::AUnsortedZeroSatisfied => {
                         let cpu_t = Instant::now();
-                        let mut live_zones = Vec::with_capacity(ZONES_PER_LEASE);
+                        let mut live_zones = Vec::with_capacity(ZONES_PER_MORSEL);
                         let mut sat_ranges = Vec::new();
                         let mut all_sat = true;
-                        for lz in 0..ZONES_PER_LEASE {
+                        for lz in 0..ZONES_PER_MORSEL {
                             let gz = base_z + lz;
                             let zm = ds.zones[gz];
                             if zm.rand_min >= 500_000 {
@@ -777,7 +777,7 @@ async fn run_single_iteration(
                         let mut boundary_zones = Vec::new();
                         let mut sat_ranges = Vec::new();
                         let mut all_sat = true;
-                        for lz in 0..ZONES_PER_LEASE {
+                        for lz in 0..ZONES_PER_MORSEL {
                             let gz = base_z + lz;
                             let zm = ds.zones[gz];
                             if zm.ship_max < SHIPDATE_LO || zm.ship_min > SHIPDATE_HI {
@@ -889,7 +889,7 @@ async fn run_single_iteration(
                         let mut boundary_zones = Vec::new();
                         let mut interior_zones = Vec::new();
                         let mut sat_ranges = Vec::new();
-                        for lz in 0..ZONES_PER_LEASE {
+                        for lz in 0..ZONES_PER_MORSEL {
                             let gz = base_z + lz;
                             let zm = ds.zones[gz];
                             if zm.ship_max < SHIPDATE_LO || zm.ship_min > SHIPDATE_HI {
@@ -1105,7 +1105,7 @@ async fn run_single_iteration(
                             f64::from(threshold_bps) / 10_000.0
                         };
 
-                        let mut live_zones: Vec<usize> = (0..ZONES_PER_LEASE).collect();
+                        let mut live_zones: Vec<usize> = (0..ZONES_PER_MORSEL).collect();
 
                         // Tier-1 ROI Gate:
                         // - Conjunct 0 (`c_token_int`, 32 KiB leaf, 10 KiB index -> ratio 0.3125)
@@ -1311,7 +1311,7 @@ async fn run_single_iteration(
                         idx_pos,
                         probe_index,
                     } => {
-                        let mut live_zones: Vec<usize> = (0..ZONES_PER_LEASE).collect();
+                        let mut live_zones: Vec<usize> = (0..ZONES_PER_MORSEL).collect();
                         if probe_index {
                             let idx_layout = &ds.crossover_indices[idx_pos].1;
                             let idx_targets: Vec<ReadTarget> = live_zones
@@ -1394,16 +1394,16 @@ async fn measure_median(
     s3_store: &Arc<InMemory>,
     workload: Workload,
     strategy: Strategy,
-    num_leases: usize,
+    num_morsels: usize,
     iters: usize,
 ) -> BenchResult<BenchMetrics> {
     // Discard 1 warmup iteration.
-    let _ = run_single_iteration(ds, backend, s3_store, workload, strategy, num_leases).await?;
+    let _ = run_single_iteration(ds, backend, s3_store, workload, strategy, num_morsels).await?;
 
     let mut samples = Vec::with_capacity(iters);
     for _ in 0..iters {
         samples.push(
-            run_single_iteration(ds, backend, s3_store, workload, strategy, num_leases).await?,
+            run_single_iteration(ds, backend, s3_store, workload, strategy, num_morsels).await?,
         );
     }
     samples.sort_by(|a, b| a.wall_ms.total_cmp(&b.wall_ms));
@@ -1440,12 +1440,12 @@ fn main() -> BenchResult {
             .await?;
 
         println!(
-            "=== Slice 4 Evidence & Multi-Layer ROI Benchmark (`{TOTAL_ROWS}` rows = `{NUM_LEASES}` leases × `{ZONES_PER_LEASE}` zones × `{ZONE_ROWS}` rows) ==="
+            "=== Slice 4 Evidence & Multi-Layer ROI Benchmark (`{TOTAL_ROWS}` rows = `{NUM_MORSELS}` morsels × `{ZONES_PER_MORSEL}` zones × `{ZONE_ROWS}` rows) ==="
         );
         println!("NVMe iters = {nvme_iters}, SimS3 (35 ms TTFB, 2.5 GB/s) iters = {s3_iters}\n");
 
-        for (backend, b_label, leases, iters) in [
-            (BackendKind::Nvme, "NVMe (LocalFileDriver, 8 workers)", NUM_LEASES, nvme_iters),
+        for (backend, b_label, morsels, iters) in [
+            (BackendKind::Nvme, "NVMe (LocalFileDriver, 8 workers)", NUM_MORSELS, nvme_iters),
             (
                 BackendKind::SimS3,
                 "35ms S3 (ThrottledObjectStore, CoalesceConfig::object_store, 32 workers)",
@@ -1453,7 +1453,7 @@ fn main() -> BenchResult {
                 s3_iters,
             ),
         ] {
-            println!("### Backend: {b_label} (`{}` rows)", leases * LEASE_ROWS);
+            println!("### Backend: {b_label} (`{}` rows)", morsels * MORSEL_ROWS);
             println!(
                 "| Workload | Strategy | Wall ms | Speedup vs Base | MiB Read | GETs | Decode CPU ms | Rows |"
             );
@@ -1468,7 +1468,7 @@ fn main() -> BenchResult {
                 &s3_store,
                 Workload::AUnsortedZeroSatisfied,
                 Strategy::Baseline,
-                leases,
+                morsels,
                 iters,
             )
             .await?;
@@ -1478,7 +1478,7 @@ fn main() -> BenchResult {
                 &s3_store,
                 Workload::AUnsortedZeroSatisfied,
                 Strategy::PartialCoalesced,
-                leases,
+                morsels,
                 iters,
             )
             .await?;
@@ -1502,7 +1502,7 @@ fn main() -> BenchResult {
                 &s3_store,
                 Workload::BClusteredUnprojected,
                 Strategy::Baseline,
-                leases,
+                morsels,
                 iters,
             )
             .await?;
@@ -1512,7 +1512,7 @@ fn main() -> BenchResult {
                 &s3_store,
                 Workload::BClusteredUnprojected,
                 Strategy::PartialCoalesced,
-                leases,
+                morsels,
                 iters,
             )
             .await?;
@@ -1536,7 +1536,7 @@ fn main() -> BenchResult {
                 &s3_store,
                 Workload::CClusteredProjected,
                 Strategy::Baseline,
-                leases,
+                morsels,
                 iters,
             )
             .await?;
@@ -1546,7 +1546,7 @@ fn main() -> BenchResult {
                 &s3_store,
                 Workload::CClusteredProjected,
                 Strategy::PartialFragmented,
-                leases,
+                morsels,
                 iters,
             )
             .await?;
@@ -1556,7 +1556,7 @@ fn main() -> BenchResult {
                 &s3_store,
                 Workload::CClusteredProjected,
                 Strategy::PartialCoalesced,
-                leases,
+                morsels,
                 iters,
             )
             .await?;
@@ -1585,7 +1585,7 @@ fn main() -> BenchResult {
                 &s3_store,
                 Workload::DMultiLayerMixed,
                 Strategy::RoiMultiLayer(0),
-                leases,
+                morsels,
                 iters,
             )
             .await?;
@@ -1605,7 +1605,7 @@ fn main() -> BenchResult {
                         &s3_store,
                         Workload::DMultiLayerMixed,
                         Strategy::RoiMultiLayer(bps),
-                        leases,
+                        morsels,
                         iters,
                     )
                     .await?;
@@ -1633,7 +1633,7 @@ fn main() -> BenchResult {
                     probe_index: false,
                 },
                 Strategy::Baseline,
-                leases,
+                morsels,
                 iters,
             )
             .await?;
@@ -1655,7 +1655,7 @@ fn main() -> BenchResult {
                         probe_index: true,
                     },
                     Strategy::RoiMultiLayer(u32::MAX),
-                    leases,
+                    morsels,
                     iters,
                 )
                 .await?;

@@ -1,4 +1,4 @@
-//! Prepare lease read batches, speculative list reads and coalescing hints.
+//! Prepare morsel read batches, speculative list reads and coalescing hints.
 
 #[cfg(test)]
 mod tests;
@@ -11,9 +11,9 @@ use crate::scan::planner::fields::FieldDemand;
 impl Worker {
     pub(super) fn maybe_append_speculative_list_reads(
         &self,
-        state: &LeaseState,
+        execution: &MorselExecution,
         needed_cols: &ColMask,
-        bufs: &ReadBuffers,
+        buffers: &ReadBuffers,
         reads: &mut ReadDependencies,
     ) {
         if self.planner.request.blueprint().is_unnest()
@@ -26,11 +26,11 @@ impl Worker {
             return;
         }
         let mut candidates = Vec::new();
-        if state
+        if execution
             .collect_speculative_list_candidates(
                 self.planner.request.blueprint(),
-                &state.lease.plan,
-                &state.lease.live_rows,
+                &execution.morsel.plan,
+                &execution.morsel.live_rows,
                 needed_cols,
                 &mut candidates,
             )
@@ -45,7 +45,7 @@ impl Worker {
         let mut used_headroom = 0_u64;
         for cand in candidates {
             let start = reads.requests().len();
-            reads.extend_missing(cand.reqs, bufs);
+            reads.extend_missing(cand.reqs, buffers);
             let added = &reads.requests()[start..];
             let Some(first) = added.first() else {
                 continue;
@@ -77,24 +77,24 @@ impl Worker {
 
     pub(super) fn submit_io(
         &mut self,
-        mut state: LeaseState,
-        phase: LeasePhase,
+        mut execution: MorselExecution,
+        resume_point: MorselResumePoint,
         mut reads: ReadDependencies,
         carried_bufs: ReadBuffers,
     ) -> VortexResult<()> {
         // A sibling can require a stronger alignment for an existing demand.
         // Resolve this before freezing the fetch batch. New siblings remain hints.
         let prefetch = reads.optional().len();
-        self.collect_sibling_reads(&state, &phase, &carried_bufs, &mut reads);
+        self.collect_sibling_reads(&execution, &resume_point, &carried_bufs, &mut reads);
         let required_bytes = ReadDependencies::bytes(reads.required());
-        state.record_storage_bytes_read(required_bytes);
+        execution.record_storage_bytes_read(required_bytes);
         if let Some(first) = reads.required().first()
             && let Some(profile) = self.shared.scheduler.latency_profile(first.target.object)
         {
             self.scheduling.rtt_ns = profile.rtt_ns;
         }
 
-        let priority = if self.is_pioneer(state.lease.row_range().start) {
+        let priority = if self.is_pioneer(execution.morsel.delivery_row_range().start) {
             Priority::Pioneer
         } else {
             Priority::Demand
@@ -127,10 +127,10 @@ impl Worker {
             .total_bytes()
             .saturating_add(usize::try_from(required_bytes).unwrap_or(usize::MAX))
             .saturating_add(proposed);
-        self.push_pending_io(
-            PendingIo {
-                state,
-                phase,
+        self.push_pending_morsel_reads(
+            PendingMorselReads {
+                execution,
+                resume_point,
                 batch: batch.with_hints(ahead),
                 carried_bufs,
             },
@@ -143,22 +143,22 @@ impl Worker {
     // issuing standalone reads for columns the filter might eliminate.
     fn collect_sibling_reads(
         &self,
-        state: &LeaseState,
-        phase: &LeasePhase,
+        execution: &MorselExecution,
+        resume_point: &MorselResumePoint,
         carried_bufs: &ReadBuffers,
         reads: &mut ReadDependencies,
     ) {
-        let (LeasePhase::Filter {
+        let (MorselResumePoint::Filter {
             order,
             step,
             active_rows,
         }
-        | LeasePhase::DictValues {
+        | MorselResumePoint::DictValues {
             order,
             step,
             active_rows,
             ..
-        }) = phase
+        }) = resume_point
         else {
             return;
         };
@@ -172,27 +172,27 @@ impl Worker {
         let mut reqs = Vec::new();
 
         if selectivity > 0
-            && let LeasePhase::DictValues {
+            && let MorselResumePoint::DictValues {
                 ancestor_validities,
                 codes_plan,
                 ..
-            } = phase
+            } = resume_point
         {
             ReadDependencies::collect_optional(&mut reqs, |out| {
-                state.collect_reads(blueprint, codes_plan, active_rows, out)?;
+                execution.collect_reads(blueprint, codes_plan, active_rows, out)?;
                 for validity in ancestor_validities {
-                    state.collect_reads(blueprint, validity, active_rows, out)?;
+                    execution.collect_reads(blueprint, validity, active_rows, out)?;
                 }
                 Ok(())
             });
         }
         if selectivity > 500_000 {
             ReadDependencies::collect_optional(&mut reqs, |out| {
-                state.collect_reads_masked(
+                execution.collect_reads_masked(
                     blueprint,
-                    &state.lease.plan,
+                    &execution.morsel.plan,
                     active_rows,
-                    &FieldDemand::payload(blueprint, &state.lease),
+                    &FieldDemand::payload(blueprint, &execution.morsel),
                     out,
                 )
             });

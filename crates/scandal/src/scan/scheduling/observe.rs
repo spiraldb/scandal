@@ -65,7 +65,7 @@ pub enum EvidenceEvent {
     /// table can serve both rejection and satisfaction.
     ZonesEvaluated {
         id: u64,
-        conjunct_satisfaction: bool,
+        satisfaction_by_slot: bool,
     },
     /// The input is available. Retire this pending optimization and keep its residual.
     InputReady {

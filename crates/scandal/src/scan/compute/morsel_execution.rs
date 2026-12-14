@@ -1,28 +1,21 @@
-use std::sync::Arc;
-
-use parking_lot::RwLock;
-use rustc_hash::{FxHashMap, FxHashSet};
-use smallvec::{SmallVec, smallvec};
-use vortex_array::ArrayRef;
+use rustc_hash::FxHashSet;
+use smallvec::SmallVec;
 use vortex_array::dtype::FieldPath;
 use vortex_error::VortexResult;
-use vortex_mask::Mask;
 
 use crate::cache::CacheKey;
 use crate::compile::Blueprint;
 use crate::io::{IoRequest, scheduler::ReadAhead};
-use crate::morsel::CanonicalSlots;
 use crate::plan::{
-    ColMask, Field, FieldId, FieldMask, FieldMaskOps, LeafNode, NestedNode, PinnedArcKey, Plan,
-    ReadBuffers, RowSet, ShareId,
+    ColMask, Field, FieldId, FieldMask, FieldMaskOps, LeafNode, Plan, ReadBuffers, RowSet,
 };
-use crate::scan::frontier::{Lease, SatisfactionVec};
+use crate::scan::frontier::{Morsel, SatisfactionBySlot};
 use crate::scan::unnest::UnnestResume;
 
-use super::SelectionState;
 use super::fields::ProjectedFields;
 use super::lists::ListMetadata;
 use super::preview::preview_elements;
+use super::{DecodeCache, PendingNestedNode, PlanPath, PlanStep};
 use super::{dtype_contains_list, masks_for_plan, step_list_element_masks};
 
 /// Speculative Wave-1 element prefetch candidate for one unresolved [`Plan::List`] node.
@@ -33,222 +26,8 @@ pub(crate) struct SpeculativeListCandidate {
     pub(crate) reqs: Vec<IoRequest>,
 }
 
-/// Structural step down a [`Plan`] tree within a single [`Lease`], allowing [`LeaseState`]
-/// caches (`list_resolved`, `nested_cache`) to hit deterministically even when a synthesizing
-/// [`crate::plan::FieldTable`] or [`crate::plan::PartitionSource`] returns fresh `Arc<Plan>` nodes
-/// on every `.fields()` / `.materialize()` call.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum PlanStep {
-    Root,
-    SubRoot,
-    Field(usize),
-    Group(usize),
-    StructValidity,
-    Child(usize),
-    DictCodes,
-    DictValues,
-    ListOffsets,
-    ListSizes,
-    ListValidity,
-    ListElements,
-}
-
-/// Compact inline-allocated structural path identifying a sub-plan node inside a [`Lease`].
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct PlanPath(SmallVec<[PlanStep; 4]>);
-
-impl PlanPath {
-    pub(crate) fn in_list(&self) -> bool {
-        self.0.iter().any(|step| {
-            matches!(
-                step,
-                PlanStep::ListOffsets
-                    | PlanStep::ListSizes
-                    | PlanStep::ListValidity
-                    | PlanStep::ListElements
-            )
-        })
-    }
-
-    pub(crate) fn in_list_metadata(&self) -> bool {
-        self.0.iter().any(|step| {
-            matches!(
-                step,
-                PlanStep::ListOffsets | PlanStep::ListSizes | PlanStep::ListValidity
-            )
-        })
-    }
-
-    pub(crate) fn in_dictionary(&self) -> bool {
-        self.0.contains(&PlanStep::DictValues)
-    }
-
-    #[inline]
-    #[must_use]
-    pub(crate) fn root() -> Self {
-        Self(smallvec![PlanStep::Root])
-    }
-
-    #[inline]
-    #[must_use]
-    pub(crate) fn sub_root() -> Self {
-        Self(smallvec![PlanStep::SubRoot])
-    }
-
-    #[inline]
-    #[must_use]
-    pub(crate) fn root_field(idx: usize) -> Self {
-        Self(smallvec![PlanStep::Root, PlanStep::Field(idx),])
-    }
-
-    #[inline]
-    #[must_use]
-    pub(crate) fn root_validity() -> Self {
-        Self(smallvec![PlanStep::Root, PlanStep::StructValidity])
-    }
-
-    #[inline]
-    #[must_use]
-    pub(crate) fn push(&self, step: PlanStep) -> Self {
-        let mut next = self.0.clone();
-        next.push(step);
-        Self(next)
-    }
-}
-
-/// Pinned identity key for dictionary values [`Plan`] / [`LeafNode`] instances in
-/// [`DictionaryCache`], preventing ABA pointer reuse without raw `usize` addresses.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum DictValuesKey {
-    Leaf(PinnedArcKey<dyn LeafNode>),
-    Plan(PinnedArcKey<Plan>),
-}
-
-impl DictValuesKey {
-    #[must_use]
-    pub(crate) fn from_values_plan(values: &Arc<Plan>) -> Self {
-        match values.as_ref() {
-            Plan::Leaf(leaf) => Self::Leaf(PinnedArcKey::new(Arc::clone(leaf))),
-            Plan::WithFileMetadata { data, .. }
-            | Plan::Indexed { data, .. }
-            | Plan::Selected { data, .. }
-            | Plan::Deleted { data, .. } => Self::from_values_plan(data),
-            _ => Self::Plan(PinnedArcKey::new(Arc::clone(values))),
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct CachedDictFilter {
-    pub(crate) values_arr: ArrayRef,
-    pub(crate) val_mask: Mask,
-    pub(crate) dyn_gen: u64,
-}
-
-pub(crate) const DICT_FILTER_CACHE_SHARDS: usize = 64;
-pub(crate) const MAX_DICT_FILTER_CACHE_ENTRIES_PER_SHARD: usize = 64;
-#[cfg(test)]
-pub(crate) const MAX_DICT_FILTER_CACHE_TOTAL_ENTRIES: usize =
-    DICT_FILTER_CACHE_SHARDS * MAX_DICT_FILTER_CACHE_ENTRIES_PER_SHARD;
-
-#[repr(align(64))]
-#[derive(Debug, Default)]
-struct DictFilterShard {
-    map: RwLock<FxHashMap<(ShareId, DictValuesKey, usize), CachedDictFilter>>,
-}
-
-/// 64-way cache-line-padded sharded cache of dictionary-values filter evaluations
-/// (`(ShareId, DictValuesKey, c_idx)` -> `(values_arr, val_mask, val_bools)`), avoiding
-/// duplicate `Like(OnPair)` / `Like(FSST)` work and cross-core `.write()` eviction thrashing
-/// across concurrent worker threads scanning the same file.
-#[derive(Debug)]
-pub(crate) struct DictionaryCache {
-    pub(crate) values: CanonicalSlots,
-    shards: Box<[DictFilterShard; DICT_FILTER_CACHE_SHARDS]>,
-}
-
-impl Default for DictionaryCache {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl DictionaryCache {
-    #[must_use]
-    pub(crate) fn new() -> Self {
-        Self {
-            values: CanonicalSlots::new(),
-            shards: Box::new(std::array::from_fn(|_| DictFilterShard::default())),
-        }
-    }
-
-    #[inline]
-    fn shard_for(key: &(ShareId, DictValuesKey, usize)) -> usize {
-        use std::hash::{Hash, Hasher};
-        let mut h = rustc_hash::FxHasher::default();
-        key.hash(&mut h);
-        (h.finish() as usize) & (DICT_FILTER_CACHE_SHARDS - 1)
-    }
-
-    pub(crate) fn get(
-        &self,
-        key: &(ShareId, DictValuesKey, usize),
-        cur_gen: u64,
-    ) -> Option<CachedDictFilter> {
-        let shard = &self.shards[Self::shard_for(key)];
-        let guard = shard.map.read();
-        let entry = guard.get(key)?;
-        (entry.dyn_gen == cur_gen).then(|| entry.clone())
-    }
-
-    pub(crate) fn insert(&self, key: (ShareId, DictValuesKey, usize), cached: CachedDictFilter) {
-        let shard = &self.shards[Self::shard_for(&key)];
-        // The keys pin arbitrary format nodes. Drop replaced keys and
-        // arrays only after unlocking, including on capacity eviction.
-        let displaced = {
-            let mut guard = shard.map.write();
-            if self.values.is_closed() {
-                return;
-            }
-            let old = guard.remove_entry(&key).or_else(|| {
-                if guard.len() < MAX_DICT_FILTER_CACHE_ENTRIES_PER_SHARD {
-                    return None;
-                }
-                let victim = guard.keys().next()?.clone();
-                guard.remove_entry(&victim)
-            });
-            guard.insert(key, cached);
-            old
-        };
-        drop(displaced);
-    }
-
-    pub(crate) fn close(&self) {
-        self.values.close();
-        for shard in self.shards.iter() {
-            // PinnedArcKey hashes pointer identity, independent of node contents.
-            #[expect(clippy::mutable_key_type)]
-            let old = std::mem::take(&mut *shard.map.write());
-            drop(old);
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
-        self.shards.iter().map(|s| s.map.read().len()).sum()
-    }
-}
-
-pub(crate) type NestedCacheKey = (PlanPath, RowSet, Vec<FieldMask>);
-pub(crate) type PendingNestedNode = (
-    PlanPath,
-    RowSet,
-    Vec<FieldMask>,
-    PinnedArcKey<dyn NestedNode>,
-);
-
-/// Metadata retained on a [`LeaseState`] after a Tier-2 (`ScanResult` / `AggregatePartial`)
-/// lookup miss so terminal lease decode can enqueue an out-of-band cache write without blocking.
+/// Metadata retained on a [`MorselExecution`] after a Tier-2 (`ScanResult` / `AggregatePartial`)
+/// lookup miss so terminal morsel decode can enqueue an out-of-band cache write without blocking.
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct PendingResultCacheMeta {
     pub(crate) key: CacheKey,
@@ -258,38 +37,38 @@ pub(crate) struct PendingResultCacheMeta {
     pub(crate) storage_bytes_read: u64,
 }
 
-/// Self-contained per-lease state so a [`crate::scan::Worker`] can advance multiple leases
-/// concurrently and move an individual lease cleanly into a `Send` [`super::ComputeWork`].
+/// Self-contained per-morsel state so a [`crate::scan::Worker`] can advance multiple morsels
+/// concurrently and move an individual morsel cleanly into a `Send` [`super::IssuedCompute`].
 #[derive(Debug)]
-pub(crate) struct LeaseState {
-    pub(crate) lease: Lease,
+pub(crate) struct MorselExecution {
+    pub(crate) morsel: Morsel,
     pub(crate) aggregate_inputs: Option<Box<super::AggregateInputs>>,
-    pub(crate) conjunct_satisfaction: SatisfactionVec,
-    pub(crate) selection: SelectionState,
+    pub(crate) satisfaction_by_slot: SatisfactionBySlot,
+    pub(crate) decode_cache: DecodeCache,
     pub(crate) evaluated_col_evidence: FxHashSet<(usize, FieldPath, u64)>,
     pub(crate) unnest_resume: Option<UnnestResume>,
-    /// Tracks whether this lease has already been credited in `fused_single_rtt_morsels` or
+    /// Tracks whether this morsel has already been credited in `fused_single_rtt_morsels` or
     /// `late_mat_morsels` once it reached row-level filter I/O scheduling.
     pub(crate) late_mat_recorded: bool,
     /// Drop outstanding optional interests with their last possible consumer.
     pub(crate) read_ahead: Option<ReadAhead>,
     pub(crate) wave1_fused_filters: bool,
     pub(crate) wave1_fused_payload: bool,
-    /// Optional Tier-2 result cache write metadata established at `start_payload` on a cache miss.
+    /// Optional Tier-2 result cache write metadata established at `start_morsel` on a cache miss.
     pub(crate) pending_result_cache: Option<PendingResultCacheMeta>,
-    /// Static conjunct ordinals already probed against Tier-1 (`PredicateBitmap`) on this lease.
+    /// Static conjunct ordinals already probed against Tier-1 (`PredicateBitmap`) on this morsel.
     pub(crate) kv_probed_conjuncts: SmallVec<[usize; 4]>,
-    /// Cumulative physical/logical storage read bytes submitted on this lease.
+    /// Cumulative physical/logical storage read bytes submitted on this morsel.
     pub(crate) storage_bytes_read: u64,
 }
 
-impl LeaseState {
+impl MorselExecution {
     #[must_use]
-    pub(crate) fn new(lease: Lease, conjunct_satisfaction: SatisfactionVec) -> Self {
+    pub(crate) fn new(morsel: Morsel, satisfaction_by_slot: SatisfactionBySlot) -> Self {
         Self {
-            lease,
-            conjunct_satisfaction,
-            selection: SelectionState::default(),
+            morsel,
+            satisfaction_by_slot,
+            decode_cache: DecodeCache::default(),
             evaluated_col_evidence: FxHashSet::default(),
             unnest_resume: None,
             late_mat_recorded: false,
@@ -311,10 +90,10 @@ impl LeaseState {
         }
     }
 
-    /// A page owns all its selections, including column and format caches.
+    /// A page owns its decode cache, including column and format entries.
     /// Published arrays keep their own references across page retirement.
     pub(crate) fn finish_unnest_page(&mut self) {
-        self.selection = SelectionState::default();
+        self.decode_cache = DecodeCache::default();
     }
 
     pub(crate) fn collect_reads(
@@ -327,7 +106,7 @@ impl LeaseState {
         self.collect_reads_with_masks(blueprint, plan, rows, &[FieldMask::All], false, out)
     }
 
-    /// The same mask gate applies before a lease exists and during execution.
+    /// The same mask gate applies before a morsel exists and during execution.
     pub(crate) fn collect_leaf_reads_masked(
         leaf: &dyn LeafNode,
         rows: &RowSet,
@@ -388,8 +167,15 @@ impl LeaseState {
         cur_path: Option<&FieldPath>,
         out: &mut Vec<IoRequest>,
     ) -> VortexResult<()> {
-        self.selection
-            .collect_inputs(Some(blueprint), plan, rows, masks, plan_path, cur_path, out)
+        self.decode_cache.collect_inputs(
+            Some(blueprint),
+            plan,
+            rows,
+            masks,
+            plan_path,
+            cur_path,
+            out,
+        )
     }
 
     /// Collects speculative Wave-1 element read candidates for unresolved [`Plan::List`] nodes
@@ -447,7 +233,7 @@ impl LeaseState {
                     };
                     if is_root && child_masks.iter().any(FieldMask::matches_all) {
                         let slot = blueprint.slot_for_field_id(FieldId(idx));
-                        if self.selection.col_cache.has(slot, rows) {
+                        if self.decode_cache.col_cache.has(slot, rows) {
                             continue;
                         }
                     }
@@ -487,7 +273,7 @@ impl LeaseState {
             } => {
                 let elem_masks = step_list_element_masks(masks);
                 let elem_path = plan_path.push(PlanStep::ListElements);
-                if let Some(resolved) = self.selection.get_resolved_list(plan_path, rows) {
+                if let Some(resolved) = self.decode_cache.get_resolved_list(plan_path, rows) {
                     if !resolved.elem_rows.is_empty() {
                         self.collect_speculative_list_candidates_at_path(
                             blueprint,
@@ -532,7 +318,7 @@ impl LeaseState {
         } else {
             PlanPath::sub_root()
         };
-        self.selection.collect_inputs(
+        self.decode_cache.collect_inputs(
             Some(blueprint),
             plan,
             rows,
@@ -544,7 +330,7 @@ impl LeaseState {
     }
 
     /// Returns `true` if `plan` contains at least one unresolved [`Plan::List`] node whose
-    /// `offsets` (+ optional `validity`) bytes are already present in `bufs` (ready for CPU
+    /// `offsets` (+ optional `validity`) bytes are already present in `buffers` (ready for CPU
     /// offset resolution without issuing additional I/O).
     pub(crate) fn has_ready_unresolved_lists(
         &self,
@@ -553,7 +339,7 @@ impl LeaseState {
         rows: &RowSet,
         masks: &[FieldMask],
         is_root: bool,
-        bufs: &ReadBuffers,
+        buffers: &ReadBuffers,
     ) -> VortexResult<bool> {
         let plan_path = if is_root {
             PlanPath::root()
@@ -561,7 +347,7 @@ impl LeaseState {
             PlanPath::sub_root()
         };
         self.has_ready_unresolved_lists_at_plan_path(
-            blueprint, plan, rows, masks, &plan_path, is_root, bufs,
+            blueprint, plan, rows, masks, &plan_path, is_root, buffers,
         )
     }
 
@@ -574,7 +360,7 @@ impl LeaseState {
         masks: &[FieldMask],
         plan_path: &PlanPath,
         is_root: bool,
-        bufs: &ReadBuffers,
+        buffers: &ReadBuffers,
     ) -> VortexResult<bool> {
         if masks.is_empty() || rows.is_empty() || !dtype_contains_list(plan.dtype()) {
             return Ok(false);
@@ -585,7 +371,7 @@ impl LeaseState {
             | Plan::Indexed { data, .. }
             | Plan::Selected { data, .. }
             | Plan::Deleted { data, .. } => self.has_ready_unresolved_lists_at_plan_path(
-                blueprint, data, rows, masks, plan_path, is_root, bufs,
+                blueprint, data, rows, masks, plan_path, is_root, buffers,
             ),
             Plan::Struct { fields, row_count } => {
                 let root = FieldPath::root();
@@ -600,7 +386,7 @@ impl LeaseState {
                     let field = projection.field(*idx)?;
                     if field
                         .slot
-                        .is_some_and(|slot| self.selection.col_cache.has(slot, rows))
+                        .is_some_and(|slot| self.decode_cache.col_cache.has(slot, rows))
                     {
                         continue;
                     }
@@ -612,7 +398,7 @@ impl LeaseState {
                         &field.masks,
                         &next_plan_path,
                         false,
-                        bufs,
+                        buffers,
                     )? {
                         return Ok(true);
                     }
@@ -630,7 +416,7 @@ impl LeaseState {
                         masks,
                         &plan_path.push(PlanStep::Child(part.index)),
                         is_root,
-                        bufs,
+                        buffers,
                     )? {
                         return Ok(true);
                     }
@@ -646,7 +432,7 @@ impl LeaseState {
                     &[FieldMask::All],
                     &codes_path,
                     false,
-                    bufs,
+                    buffers,
                 )? {
                     return Ok(true);
                 }
@@ -659,7 +445,7 @@ impl LeaseState {
                     masks,
                     &values_path,
                     false,
-                    bufs,
+                    buffers,
                 )
             }
             Plan::List {
@@ -669,7 +455,7 @@ impl LeaseState {
                 validity,
                 ..
             } => {
-                if let Some(existing) = self.selection.get_resolved_list(plan_path, rows) {
+                if let Some(existing) = self.decode_cache.get_resolved_list(plan_path, rows) {
                     if existing.elem_rows.is_empty() {
                         return Ok(false);
                     }
@@ -682,15 +468,15 @@ impl LeaseState {
                         &elem_masks,
                         &elem_path,
                         false,
-                        bufs,
+                        buffers,
                     );
                 }
                 let selected = mapping.select(rows, *row_count)?;
                 ListMetadata::new(mapping, &selected, validity.as_deref()).ready(
-                    &self.selection,
+                    &self.decode_cache,
                     Some(blueprint),
                     plan_path,
-                    bufs,
+                    buffers,
                 )
             }
         }

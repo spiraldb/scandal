@@ -96,7 +96,7 @@ impl Worker {
         else {
             return Ok(None);
         };
-        let fold = fold.require_proofs(self.planner.residuals(&subtree.conjunct_satisfaction));
+        let fold = fold.require_proofs(self.planner.residuals(&subtree.satisfaction_by_slot));
         let require_all = !self.planner.request.can_reorder_all();
         if let Some(group) = group {
             if !(require_all && (selected || decision.restricted))
@@ -232,29 +232,29 @@ impl Worker {
         }))
     }
 
-    /// Finish planning when the lease selection is known. Field facts refine
+    /// Finish planning when the morsel selection is known. Field facts refine
     /// the same obligations that survived region evidence and lazy summaries.
     pub(super) fn plan_aggregate_inputs(
         &mut self,
-        state: &mut LeaseState,
+        execution: &mut MorselExecution,
         residual_filter: bool,
     ) -> VortexResult<bool> {
-        let lease = &state.lease;
+        let morsel = &execution.morsel;
         let bp = Arc::clone(self.planner.request.blueprint());
         let requests = bp.aggregates();
-        let inherited = &lease.subtree_context.aggregates;
-        if requests.is_empty() || lease.live_rows.is_empty() {
+        let inherited = &morsel.subtree_context.aggregates;
+        if requests.is_empty() || morsel.live_rows.is_empty() {
             return Ok(false);
         }
         let fields = if residual_filter {
             None
         } else {
-            FieldBatches::bind(&lease.plan, requests, |slot| {
+            FieldBatches::bind(&morsel.plan, requests, |slot| {
                 inherited.outstanding(slot)
                     && self
                         .reduction
                         .window()
-                        .is_none_or(|window| window.permits(slot, Some(lease.live_rows.len())))
+                        .is_none_or(|window| window.permits(slot, Some(morsel.live_rows.len())))
                     && bp.can_fold_slot(slot)
                     && (inherited.needs_whole(slot) || self.planner.request.can_reorder_slot(slot))
             })?
@@ -263,7 +263,7 @@ impl Worker {
         if fields.is_none() && inherited.shared() {
             return Ok(false);
         }
-        let mut inputs = AggregateInputs::new(requests.len(), inherited, &lease.live_rows);
+        let mut inputs = AggregateInputs::new(requests.len(), inherited, &morsel.live_rows);
         if let Some(fields) = fields {
             for slot in fields.counts {
                 inputs.count(slot);
@@ -277,7 +277,7 @@ impl Worker {
                     continue;
                 }
                 let Some(fold) =
-                    ZoneFold::selected(&field.bounds, lease.plan.row_count(), &lease.live_rows)
+                    ZoneFold::selected(&field.bounds, morsel.plan.row_count(), &morsel.live_rows)
                         .filter(|fold| fold.possible(false))
                 else {
                     continue;
@@ -301,8 +301,8 @@ impl Worker {
                             &fold,
                             self.reduction_row_count
                                 .filter(|&rows| {
-                                    lease.plan.row_domain().exact_count() == Some(rows)
-                                        && lease.live_rows.len() == rows
+                                    morsel.plan.row_domain().exact_count() == Some(rows)
+                                        && morsel.live_rows.len() == rows
                                 })
                                 .map(|_| fold.selection()),
                         )?;
@@ -317,7 +317,7 @@ impl Worker {
                 if inherited.shared() {
                     return Ok(false);
                 }
-                inputs = AggregateInputs::new(requests.len(), inherited, &lease.live_rows);
+                inputs = AggregateInputs::new(requests.len(), inherited, &morsel.live_rows);
             }
             // AggregateInputs accepted each partial under that slot's merge
             // law. Decoding a companion cannot revoke an accepted state.
@@ -328,45 +328,45 @@ impl Worker {
                     .zip(requests)
                     .any(|(values, req)| !values.is_empty() && !req.is_row_count())
             {
-                state.aggregate_inputs =
+                execution.aggregate_inputs =
                     Some(
-                        inputs.plan(requests, &lease.plan, &lease.live_rows, |cols| {
+                        inputs.plan(requests, &morsel.plan, &morsel.live_rows, |cols| {
                             residual_filter
                                 || ReadGoal::Decode
-                                    .needs_stage(&lease.plan, &masks_for_plan(&lease.plan, cols))
+                                    .needs_stage(&morsel.plan, &masks_for_plan(&morsel.plan, cols))
                         }),
                     );
             }
             return Ok(false);
         }
-        let position = lease
+        let position = morsel
             .subtree_context
             .position
-            .at_row(lease.row_range().start);
-        let cache = state
+            .at_row(morsel.delivery_row_range().start);
+        let cache = execution
             .pending_result_cache
             .take()
-            .map(|meta| (meta, lease.live_rows.len()));
+            .map(|meta| (meta, morsel.live_rows.len()));
         self.reduce_ready(&position, cache, |state, _| state.fold_partials(&inputs))?;
         Ok(true)
     }
 
     pub(super) fn try_fold_struct_indexed_group_by(
         &mut self,
-        state: &mut LeaseState,
+        execution: &mut MorselExecution,
     ) -> VortexResult<bool> {
         let bp = Arc::clone(self.planner.request.blueprint());
         let Some(group) = GroupRequest::new(&bp) else {
             return Ok(false);
         };
-        let lease = &state.lease;
-        let Some(fields) = FieldBatches::bind(&lease.plan, &group.requests, |_| true)? else {
+        let morsel = &execution.morsel;
+        let Some(fields) = FieldBatches::bind(&morsel.plan, &group.requests, |_| true)? else {
             return Ok(false);
         };
         let Some(bounds) = fields.common_bounds(group.requests.len()) else {
             return Ok(false);
         };
-        let Some(fold) = ZoneFold::selected(bounds, lease.plan.row_count(), &lease.live_rows)
+        let Some(fold) = ZoneFold::selected(bounds, morsel.plan.row_count(), &morsel.live_rows)
         else {
             return Ok(false);
         };
@@ -396,15 +396,15 @@ impl Worker {
             return Ok(false);
         };
         if residual.is_empty() {
-            if let Some(rc) = state.pending_result_cache.take() {
+            if let Some(rc) = execution.pending_result_cache.take() {
                 self.maybe_enqueue_array_result_cache(rc, &batch);
             }
-            self.stage_folded_batch(lease.row_range(), batch)?;
+            self.stage_folded_batch(morsel.delivery_row_range(), batch)?;
             return Ok(true);
         }
-        state.pending_result_cache = None;
+        execution.pending_result_cache = None;
         self.push_ready_batch(batch);
-        state.lease.live_rows = residual;
+        execution.morsel.live_rows = residual;
         Ok(false)
     }
 }

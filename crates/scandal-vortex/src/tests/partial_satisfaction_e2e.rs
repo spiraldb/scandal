@@ -1,7 +1,7 @@
-//! Slice 4A E2E Proof #1 (Vortex): 10-zone partial-lease satisfaction (`ConjunctSatisfaction::Partial`)
+//! Slice 4A E2E Proof #1 (Vortex): 10-zone partial-morsel satisfaction (`ConjunctSatisfaction::Partial`)
 //! and projected-filter coalescing over a real multi-zone Vortex `ZonedLayout` file.
 //!
-//! Layout (`1` single 10-zone morsel/lease `0..2560`, `ZONES = 10`, `ZONE_ROWS = 256`):
+//! Layout (`1` single 10-zone morsel `0..2560`, `ZONES = 10`, `ZONE_ROWS = 256`):
 //! - Zones `0..9` (`0..2304`): `filter_col` in `100..356` (`min >= 100 >= 50` -> 100% satisfied!).
 //! - Zone `9` (`2304..2560`): `filter_col` in `0..256` (`0..50` fails, `50..256` matches -> boundary!).
 //!
@@ -178,7 +178,7 @@ fn ten_zone_vortex_partial_satisfaction_skips_9_interior_zones_and_coalesces_pro
 
     // =========================================================================
     // Case 1: Unprojected filter column (`SELECT payload_col WHERE filter_col >= 50`)
-    // Single 10-zone lease (`target_morsel_rows = TOTAL_ROWS = 2560`)!
+    // Single 10-zone morsel (`target_morsel_rows = TOTAL_ROWS = 2560`)!
     // =========================================================================
     let pred_unproj = bound::gt_eq(
         bound::col("filter_col", schema_dt.clone()),

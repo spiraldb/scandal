@@ -7,18 +7,18 @@ use super::*;
 impl Worker {
     pub(super) fn poll_pending_node_slot(
         &mut self,
-        mut pending: PendingNode,
+        mut pending: PendingNodeTask,
         est_bytes: usize,
     ) -> VortexResult<bool> {
         let waker = Waker::from(Arc::clone(&self.wake_queue));
         let mut cx = Context::from_waker(&waker);
 
         match &mut pending {
-            PendingNode::Delete { task, .. } => match task.poll(&mut cx) {
+            PendingNodeTask::Delete { task, .. } => match task.poll(&mut cx) {
                 Poll::Pending => {}
                 Poll::Ready(result) => {
                     let deleted = result?;
-                    let PendingNode::Delete {
+                    let PendingNodeTask::Delete {
                         mut subtree,
                         discovery_guard: _discovery_guard,
                         ..
@@ -40,10 +40,10 @@ impl Worker {
                     return Ok(true);
                 }
             },
-            PendingNode::Lazy { task, .. } => match task.poll(&mut cx) {
+            PendingNodeTask::Lazy { task, .. } => match task.poll(&mut cx) {
                 Poll::Pending => {}
                 Poll::Ready(result) => {
-                    let PendingNode::Lazy {
+                    let PendingNodeTask::Lazy {
                         mut subtree,
                         discovery_guard: _discovery_guard,
                         step,
@@ -98,12 +98,12 @@ impl Worker {
                     return Ok(true);
                 }
             },
-            PendingNode::UnnestElemZones { task, .. } => match task.poll(&mut cx) {
+            PendingNodeTask::UnnestElemZones { task, .. } => match task.poll(&mut cx) {
                 Poll::Pending => {}
                 Poll::Ready(Err(e)) => return Err(e),
                 Poll::Ready(Ok((pruned_rows, pruned_zones))) => {
-                    let PendingNode::UnnestElemZones {
-                        mut state,
+                    let PendingNodeTask::UnnestElemZones {
+                        mut execution,
                         target,
                         offsets_plan,
                         rem_offsets,
@@ -111,10 +111,10 @@ impl Worker {
                         ..
                     } = pending
                     else {
-                        vortex_bail!("PendingNode variant mismatch");
+                        vortex_bail!("PendingNodeTask variant mismatch");
                     };
-                    if self.revalidate_satisfaction(&mut state.conjunct_satisfaction) {
-                        self.rerun_invalidated_dynamic_filter(state, &carried_bufs)?;
+                    if self.revalidate_satisfaction(&mut execution.satisfaction_by_slot) {
+                        self.rerun_invalidated_dynamic_filter(execution, &carried_bufs)?;
                         return Ok(true);
                     }
                     if pruned_zones > 0 {
@@ -122,7 +122,7 @@ impl Worker {
                         self.flush_telemetry();
                     }
                     self.after_unnest_elem_zones_pruned(
-                        state,
+                        execution,
                         target,
                         offsets_plan,
                         rem_offsets,
@@ -132,14 +132,16 @@ impl Worker {
                     return Ok(true);
                 }
             },
-            PendingNode::LeaseNested { state, tasks, .. } => {
+            PendingNodeTask::MorselNested {
+                execution, tasks, ..
+            } => {
                 let mut i = 0;
                 while i < tasks.len() {
                     match tasks[i].1.poll(&mut cx) {
                         Poll::Ready(Err(e)) => return Err(e),
                         Poll::Ready(Ok(arr)) => {
                             let (key, _) = tasks.swap_remove(i);
-                            state.selection.insert_nested(key, arr);
+                            execution.decode_cache.insert_nested(key, arr);
                         }
                         Poll::Pending => {
                             i += 1;
@@ -147,28 +149,28 @@ impl Worker {
                     }
                 }
                 if tasks.is_empty() {
-                    let PendingNode::LeaseNested {
-                        state,
+                    let PendingNodeTask::MorselNested {
+                        execution,
                         carried_bufs,
-                        phase,
+                        resume_point,
                         ..
                     } = pending
                     else {
-                        vortex_bail!("PendingNode variant mismatch");
+                        vortex_bail!("PendingNodeTask variant mismatch");
                     };
-                    self.resume_phase(state, phase, carried_bufs)?;
+                    self.resume_morsel(execution, resume_point, carried_bufs)?;
                     return Ok(true);
                 }
             }
-            PendingNode::NestedFilter { task, .. } => {
+            PendingNodeTask::NestedFilter { task, .. } => {
                 let Poll::Ready(outcome) = task.poll(&mut cx)? else {
                     self.slots
-                        .push(PipelineSlot::PendingNode { pending, est_bytes });
+                        .push(WorkerTask::PendingNodeTask { pending, est_bytes });
                     return Ok(false);
                 };
-                let PendingNode::NestedFilter {
+                let PendingNodeTask::NestedFilter {
                     generation,
-                    mut state,
+                    mut execution,
                     order,
                     step,
                     active_rows,
@@ -178,12 +180,12 @@ impl Worker {
                     ..
                 } = pending
                 else {
-                    vortex_bail!("PendingNode variant mismatch");
+                    vortex_bail!("PendingNodeTask variant mismatch");
                 };
                 let c_idx = order[step];
                 let next_active = if let Some(matched) = outcome {
                     self.apply_nested_filter(
-                        &mut state,
+                        &mut execution,
                         c_idx,
                         generation,
                         &active_rows,
@@ -195,20 +197,20 @@ impl Worker {
                     active_rows
                 };
                 if next_active.is_empty() {
-                    self.prune_lease(state);
+                    self.prune_morsel(execution);
                     return Ok(true);
                 }
-                if self.revalidate_satisfaction(&mut state.conjunct_satisfaction) {
-                    state.lease.live_rows = next_active;
-                    self.rerun_invalidated_dynamic_filter(state, &carried_bufs)?;
+                if self.revalidate_satisfaction(&mut execution.satisfaction_by_slot) {
+                    execution.morsel.live_rows = next_active;
+                    self.rerun_invalidated_dynamic_filter(execution, &carried_bufs)?;
                     return Ok(true);
                 }
-                self.advance_filter_step(state, order, step + 1, next_active, &carried_bufs)?;
+                self.advance_filter_step(execution, order, step + 1, next_active, &carried_bufs)?;
                 return Ok(true);
             }
         };
         self.slots
-            .push(PipelineSlot::PendingNode { pending, est_bytes });
+            .push(WorkerTask::PendingNodeTask { pending, est_bytes });
         Ok(false)
     }
 }

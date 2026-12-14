@@ -113,7 +113,7 @@ impl Deferred {
             let stage = selections[index]
                 .stage
                 .as_mut()
-                .ok_or_else(|| vortex_err!("nested probe lost its selection state"))?;
+                .ok_or_else(|| vortex_err!("nested probe lost its decode cache"))?;
             let removed = stage.active.remove(&key.0);
             debug_assert!(removed, "each completion retires an outstanding path");
             if key.0.in_list_metadata() {
@@ -123,7 +123,7 @@ impl Deferred {
                     self.dirty.insert(index);
                 }
             }
-            stage.state.insert_nested(key, array);
+            stage.decode_cache.insert_nested(key, array);
         }
     }
 

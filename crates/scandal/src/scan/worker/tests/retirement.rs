@@ -78,7 +78,7 @@ struct ObserveTransfer {
 impl std::task::Wake for ObserveTransfer {
     fn wake(self: Arc<Self>) {
         assert!(
-            !self.scan.is_exhausted(),
+            !self.scan.shared_work_exhausted(),
             "lost work between deque and handoff"
         );
         self.wakes.fetch_add(1, Ordering::Relaxed);

@@ -33,7 +33,7 @@ async fn host_batch_target_cannot_join_distinct_ordered_segments() -> vortex_err
     let request = scandal::format::ScanSpec::new(Arc::new(Blueprint::project_all(&dtype, None)));
     let scan = Arc::new(
         Scan::builder(plan, request, OrderMode::RowOrdered)?
-            .start_segments([3, 2, 4].into_iter())?,
+            .start_segmented_output([3, 2, 4].into_iter())?,
     );
     let pump = SharedIoPump::new(
         Arc::clone(scan.scheduler()),

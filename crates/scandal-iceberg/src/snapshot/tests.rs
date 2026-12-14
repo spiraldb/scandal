@@ -194,7 +194,7 @@ fn snapshot_grant_covers_payload_until_retirement_or_cancel() -> VortexResult<()
         assert!(extra.is_empty());
         assert_eq!(rows, if cancel { 0 } else { 2 });
         assert_eq!(scan.admission().active_file_count, 0);
-        assert!(scan.is_exhausted());
+        assert!(scan.shared_work_exhausted());
     }
     Ok(())
 }

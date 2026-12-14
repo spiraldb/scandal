@@ -3,9 +3,9 @@ use super::faults::Panic;
 use super::*;
 use crate::budget::{BudgetAcquire, BudgetIntent};
 use crate::plan::{FieldMask, NestedNode};
-use crate::scan::steal::StealableSlot;
+use crate::scan::steal::StealableTask;
 use crate::scan::worker::dispatch::PLANNING_QUANTUM;
-use crate::scan::{ComputeWork, Worker};
+use crate::scan::{IssuedCompute, Worker};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 pub(super) fn payload(io: &IoScheduler, name: &'static str) -> Arc<Plan> {
@@ -22,14 +22,14 @@ pub(super) fn payload(io: &IoScheduler, name: &'static str) -> Arc<Plan> {
 pub(super) fn load(
     io: &Arc<IoScheduler>,
     name: &'static str,
-) -> VortexResult<(Arc<Scan>, Worker, ComputeWork)> {
+) -> VortexResult<(Arc<Scan>, Worker, IssuedCompute)> {
     load_plan(io, payload(io, name))
 }
 
 fn load_plan(
     io: &Arc<IoScheduler>,
     plan: Arc<Plan>,
-) -> VortexResult<(Arc<Scan>, Worker, ComputeWork)> {
+) -> VortexResult<(Arc<Scan>, Worker, IssuedCompute)> {
     let spec = ScanSpec::new(Arc::new(Blueprint::project_all(plan.dtype(), None)));
     let scan = Arc::new(
         Scan::builder_with_scheduler(plan, spec, io.clone(), OrderMode::Unordered)?.start(),
@@ -113,7 +113,7 @@ fn stealing_the_only_continuation_transfers_progress_with_its_input() -> VortexR
         owner
             .shared
             .deque
-            .push_back(StealableSlot::ReadyCompute { work, est_bytes: 4 });
+            .push_back(StealableTask::ReadyCompute { work, est_bytes: 4 });
         owner.continue_compute(turn);
         let acquire = || pool.try_acquire_checked(4, BudgetIntent::BackgroundDemand);
         let BudgetAcquire::Blocked(wait) = acquire()? else {
@@ -143,7 +143,7 @@ struct Race {
     scan: Scan,
     first: Worker,
     peer: Worker,
-    held: ComputeWork,
+    held: IssuedCompute,
     pool: SegmentBudget,
     ceiling: Arc<Ceiling>,
 }
@@ -184,7 +184,7 @@ fn race() -> VortexResult<Race> {
 
 struct Interrupted<'a> {
     first: &'a mut Worker,
-    held: Option<ComputeWork>,
+    held: Option<IssuedCompute>,
     delivered: Option<ArrayRef>,
 }
 
@@ -443,7 +443,7 @@ fn a_dormant_partition_owns_the_remaining_ordered_cuts() -> VortexResult<()> {
         let spec = ScanSpec::new(Arc::new(Blueprint::project_all(root.dtype(), None)));
         let scan = Arc::new(
             Scan::builder_with_scheduler(root, spec, io.clone(), OrderMode::RowOrdered)?
-                .start_segments([1, 2, 1].into_iter())?,
+                .start_segmented_output([1, 2, 1].into_iter())?,
         );
         let pending = scan.participate();
         let mut first = scan.worker();
@@ -455,7 +455,7 @@ fn a_dormant_partition_owns_the_remaining_ordered_cuts() -> VortexResult<()> {
         )));
         assert!(matches!(first.step()?,Progress::Batch(a) if a.len()==1));
         drop(first);
-        assert!(!scan.is_exhausted());
+        assert!(!scan.shared_work_exhausted());
         assert_eq!(ceiling.0.load(Ordering::SeqCst), 4);
         if resume {
             let mut peer = scan.worker();

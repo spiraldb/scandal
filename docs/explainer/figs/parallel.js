@@ -3,20 +3,20 @@
 
   // ======================================================================= F17.1
   // Port of the engine's claiming order. An idle worker:
-  //  1. runs the oldest lease in its own lookahead deque;
-  //  2. else steals a READY lease (bytes arrived) from a peer's deque, round-robin from its right;
-  //     a lease still waiting for bytes is never stolen;
+  //  1. runs the oldest morsel in its own lookahead deque;
+  //  2. else steals a READY morsel (bytes arrived) from a peer's deque, round-robin from its right;
+  //     a morsel still waiting for bytes is never stolen;
   //  3. else pops the shared frontier (the root scout, which becomes one run);
-  //  4. else claims from its own run: the lease to run now plus LOOK more, into its deque;
+  //  4. else claims from its own run: the morsel to run now plus LOOK more, into its deque;
   //  5. else steal_run: an unowned run whole, else bisect the run with the most children left
   //     (owner keeps [claimed, mid), thief gets [mid, end)), else share a run with one child left.
-  // A claimed lease's bytes arrive IO ticks after the claim. Durations are schematic ticks.
+  // A claimed morsel's bytes arrive IO ticks after the claim. Durations are schematic ticks.
   var N_CHILD = 24, N_WORK = 4, SLOW = 3, PER = N_CHILD / N_WORK, LOOK = 1, IO = 2;
   function moved(child, w) { return child < PER && w !== 0; }  // worker 0's static share, run elsewhere
   function childCosts() {
     var rnd = Fig.rng(20261204), out = [];
     for (var i = 0; i < N_CHILD; i++) {
-      // Skewed per-lease cost: some leases end after one conjunct (all rows false), some decode a lot.
+      // Skewed per-morsel cost: some morsels end after one conjunct (all rows false), some decode a lot.
       var base = rnd.pick([1, 1, 2, 2, 3, 3, 4, 6]);
       out.push(i < 8 ? base + 2 : base);
     }
@@ -47,9 +47,9 @@
       }
       return null;
     }
-    function runLease(k, t, item, d, stolen) {
+    function runMorsel(k, t, item, d, stolen) {
       var c = kids[item.child], dur = costs[item.child] * d, t0 = Math.max(t, item.readyT);
-      segs.push({ w: k, t0: t, t1: t0 + dur, kind: "lease", child: item.child, stolen: stolen });
+      segs.push({ w: k, t0: t, t1: t0 + dur, kind: "morsel", child: item.child, stolen: stolen });
       c.doneT = t0 + dur; c.w = k;
       return t0 + dur - t;
     }
@@ -59,8 +59,8 @@
         if (wk.until > t) continue;
         if (wk.pending) { wk.pending(); wk.pending = null; }
         var d = slow(k), item;
-        if (wk.dq.length) d = runLease(k, t, wk.dq.shift(), d, false);
-        else if ((item = stealReady(k, t))) { ramSteals++; d = runLease(k, t, item, d, true); }
+        if (wk.dq.length) d = runMorsel(k, t, wk.dq.shift(), d, false);
+        else if ((item = stealReady(k, t))) { ramSteals++; d = runMorsel(k, t, item, d, true); }
         else if (frontier.length) {
           frontier.shift();
           segs.push({ w: k, t0: t, t1: t + d, kind: "expand" });
@@ -97,7 +97,7 @@
       for (var i = w * per; i < Math.min(N_CHILD, (w + 1) * per); i++) {
         var dur = costs[i] * d;
         kids[i].claimT = t; kids[i].w = w;
-        segs.push({ w: w, t0: t, t1: t + dur, kind: "lease", child: i, stolen: false });
+        segs.push({ w: w, t0: t, t1: t + dur, kind: "morsel", child: i, stolen: false });
         t += dur; kids[i].doneT = t;
       }
     }
@@ -113,7 +113,7 @@
     Fig.stepper(ctx.root, { steps: FRAMES, initial: "last", interval: 220, onStep: function (i) { frame = i; draw(); } });
     Fig.legend(ctx.root, [
       { label: "worker 0’s static share, run by another worker", cls: "is-claim" },
-      { label: "lease", cls: "is-keep" },
+      { label: "morsel", cls: "is-keep" },
       { label: "claim or split", cls: "is-muted" }
     ]);
 
@@ -130,10 +130,10 @@
       var now = Math.round(tMax * frame / (FRAMES - 1));
       if (frame === FRAMES - 1) now = tMax;
 
-      // Strip of the 24 leases, coloured by state.
+      // Strip of the 24 morsels, coloured by state.
       var cw = (W - padL - padR) / N_CHILD;
-      if (narrow) el("text", { x: 0, y: 12, text: "24 leases" });
-      else el("text", { x: 0, y: stripY + 12, text: "24 leases" });
+      if (narrow) el("text", { x: 0, y: 12, text: "24 morsels" });
+      else el("text", { x: 0, y: stripY + 12, text: "24 morsels" });
       R.kids.forEach(function (c, i) {
         var st = c.doneT != null && c.doneT <= now ? (moved(i, c.w) ? "is-claim" : "is-keep") : c.claimT != null && c.claimT <= now ? "is-muted" : null;
         el("rect", { x: padL + i * cw + 0.5, y: stripY, width: Math.max(1, cw - 1), height: stripH, rx: 1, "class": st, "data-cell": st ? null : "" });
@@ -151,7 +151,7 @@
         if (!narrow && w === 0) el("text", { x: 0, y: y + laneH / 2 + 18, text: "3× slower" }, g);
         R.segs.forEach(function (s) {
           if (s.w !== w || s.t0 >= now) return;
-          var t1 = Math.min(s.t1, now), full = s.kind === "lease";
+          var t1 = Math.min(s.t1, now), full = s.kind === "morsel";
           var cls = full ? (moved(s.child, s.w) ? "is-claim" : "is-keep") : "is-muted";
           var hh = full ? trackH - 4 : (trackH - 4) * 0.45;
           el("rect", { x: x(s.t0) + 0.5, y: trackY + 2 + (trackH - 4 - hh) / 2, width: Math.max(1, x(t1) - x(s.t0) - 1), height: hh, rx: 1, "class": cls }, g);

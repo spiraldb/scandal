@@ -1,5 +1,5 @@
 //! Execution resources and host bindings. The frontier owns pending subtrees,
-//! leases and runs. A worker owns claimed slots, their proofs and pending node
+//! morsels and runs. A worker owns claimed slots, their proofs and pending node
 //! futures until completion, handoff or drop. The scheduler accounts for I/O
 //! grants and retained bytes through the execution's scope.
 
@@ -16,7 +16,7 @@ use crate::host::telemetry::SharedScanTelemetry;
 use crate::io::{IoScheduler, IoScope, ObjectBinding};
 use crate::morsel::ConjunctEwmaTable;
 use crate::scan::agg::PartialWindow;
-use crate::scan::compute::LeaseBindings;
+use crate::scan::compute::ComputeBindings;
 use crate::scan::frontier::Frontier;
 use crate::scan::steal::StealPool;
 
@@ -59,7 +59,7 @@ pub(in crate::scan) struct Work {
     pub(in crate::scan) steal_pool: Arc<StealPool>,
     pub(in crate::scan) scheduler: Arc<IoScheduler>,
     pub(in crate::scan) io_scope: Arc<IoScope>,
-    pub(in crate::scan) bindings: Arc<LeaseBindings>,
+    pub(in crate::scan) bindings: Arc<ComputeBindings>,
     pub(in crate::scan) telemetry: Arc<SharedScanTelemetry>,
     stop: OnceLock<Mutex<Stop>>,
     deferred: Mutex<Weak<DeferredTurn>>,
@@ -141,7 +141,7 @@ impl Work {
         }
         if !self.output.order_buffer().map_or_else(
             || self.output.is_done(),
-            |buffer| buffer.input_done(super::DeliveryBatch::is_terminal),
+            |buffer| buffer.input_done(super::OrderedBatch::is_terminal),
         ) {
             return true;
         }
@@ -222,12 +222,12 @@ impl Work {
             ),
             scheduler,
             io_scope,
-            bindings: Arc::new(LeaseBindings {
+            bindings: Arc::new(ComputeBindings {
                 blueprint: Arc::clone(request.blueprint()),
                 dictionaries: Default::default(),
                 ewma: config.ewma.unwrap_or_default(),
                 row_idx_offset: options.row_idx_offset,
-                segment_ends: output.segments().map(|s| Arc::clone(s.ends())),
+                delivery_row_ends: output.segments().map(|s| Arc::clone(s.delivery_row_ends())),
                 session: request.session().clone(),
             }),
             telemetry: Arc::new(SharedScanTelemetry::new()),

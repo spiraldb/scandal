@@ -10,7 +10,7 @@ use super::fold::AggregateDemand;
 use crate::compile::blueprint::ResidualConjuncts;
 use crate::compile::{Blueprint, QueryMasks};
 use crate::plan::{ColMask, ConjunctSatisfaction, Emit, FieldMaskOps, Plan, RowSequence, RowSet};
-use crate::scan::Lease;
+use crate::scan::Morsel;
 use crate::scan::compute::{dtype_contains_list, peel_dict_plan, resolve_path_in_plan};
 use crate::scan::unnest::{UnnestListTarget, try_resolve_unnest_list_target};
 
@@ -50,8 +50,8 @@ pub(in crate::scan) struct FieldDemand {
 impl FieldDemand {
     /// Look ahead only to measures still owed by this region. Rebuild the
     /// union from surviving expressions so shared inputs remain available.
-    pub(in crate::scan) fn payload<'a>(bp: &'a Blueprint, lease: &Lease) -> Cow<'a, ColMask> {
-        Self::payload_for(bp, lease.plan.dtype(), &lease.subtree_context.aggregates)
+    pub(in crate::scan) fn payload<'a>(bp: &'a Blueprint, morsel: &Morsel) -> Cow<'a, ColMask> {
+        Self::payload_for(bp, morsel.plan.dtype(), &morsel.subtree_context.aggregates)
     }
 
     pub(super) fn payload_for<'a>(
@@ -217,7 +217,7 @@ mod tests {
     use crate::compile::{Blueprint, EvidenceEvaluator};
     use crate::format::ScanSpec;
     use crate::plan::{AggRequest, ConjunctSatisfaction, Emit, Plan, RowSet, col, eq, lit};
-    use crate::scan::Lease;
+    use crate::scan::Morsel;
     use crate::scan::planner::Planner;
     use vortex_array::ExecutionCtx;
 
@@ -257,13 +257,13 @@ mod tests {
             dtype: dtype.clone(),
         });
         for covered in 0..7 {
-            let mut lease = Lease::new(0..0, RowSet::empty(), Arc::clone(&plan));
+            let mut morsel = Morsel::new(0..0, RowSet::empty(), Arc::clone(&plan));
             let mut remaining = Vec::new();
             for (slot, request) in requests.iter().enumerate() {
                 if covered & (1 << slot) == 0 {
                     remaining.push(request.clone());
                 } else {
-                    lease
+                    morsel
                         .subtree_context
                         .aggregates
                         .consume_whole(slot, requests.len());
@@ -271,7 +271,7 @@ mod tests {
             }
             let expected = Blueprint::compile_aggregates(Some(predicate.clone()), remaining);
             let view =
-                planner.lazy_scan_query(&dtype, &[], false, &lease.subtree_context.aggregates);
+                planner.lazy_scan_query(&dtype, &[], false, &morsel.subtree_context.aggregates);
             assert_eq!(view.aggregates(), expected.aggregates());
             assert_eq!(
                 view.field_masks(),
@@ -291,7 +291,7 @@ mod tests {
                 &dtype,
                 &[ConjunctSatisfaction::All],
                 false,
-                &lease.subtree_context.aggregates,
+                &morsel.subtree_context.aggregates,
             );
             let c = proven.narrow_struct_field("c", &DType::Bool(Nullability::NonNullable));
             assert_eq!(c.aggregate_slot(0), (covered & 4 == 0).then_some(2));
@@ -302,7 +302,7 @@ mod tests {
                     "another measure still needs the original a"
                 );
             }
-            let payload = FieldDemand::payload(&bp, &lease);
+            let payload = FieldDemand::payload(&bp, &morsel);
             assert_eq!(*payload, expected.masks.agg_cols);
             assert_eq!(
                 bp.masks

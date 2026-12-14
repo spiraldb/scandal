@@ -86,7 +86,7 @@ pub enum SeekGranularity {
     RowGroup,
 }
 
-/// Per-conjunct satisfaction state carried across `Scout`s and `Lease`s (`0` heap allocs on `None`/`All`).
+/// Per-conjunct satisfaction state carried across pending subtrees and `Morsel`s (`0` heap allocs on `None`/`All`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum ConjunctSatisfaction {
     /// No rows in the current scope are proven satisfied yet.

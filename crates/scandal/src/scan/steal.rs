@@ -13,9 +13,9 @@ use parking_lot::{Mutex, RwLock};
 use crate::sync::{WaitQueue, WaitRegistration, Waiter};
 
 use super::compute::ReadyCompute;
-use super::driver::{DeferredTurn, DeliveryBatch};
+use super::driver::{DeferredTurn, OrderedBatch};
 use super::scheduling::turn::MIN_PENDING_BYTES;
-use super::worker::PendingIo;
+use super::worker::PendingMorselReads;
 use crate::budget::segment_budget::InputWait;
 use crate::io::read_batch::unclaimed::ParkedPulls;
 use crate::sync::OrderBuffer;
@@ -26,9 +26,9 @@ mod tests;
 /// A worker-agnostic, `Send` pipeline slot that can be executed by any [`super::Worker`] of the
 /// same [`super::Scan`].
 #[derive(Debug)]
-pub(crate) enum StealableSlot {
-    PendingIo {
-        pending: Box<PendingIo>,
+pub(crate) enum StealableTask {
+    PendingMorselReads {
+        pending: Box<PendingMorselReads>,
         pool_wake: Option<WaitRegistration>,
         est_bytes: usize,
     },
@@ -59,10 +59,10 @@ enum Charge {
     Emit(usize),
 }
 
-impl StealableSlot {
+impl StealableTask {
     fn charge(&self) -> Charge {
         match self {
-            Self::PendingIo { est_bytes, .. } => Charge::Pending(*est_bytes),
+            Self::PendingMorselReads { est_bytes, .. } => Charge::Pending(*est_bytes),
             Self::ReadyCompute { work, est_bytes } if work.unlocks_io() => {
                 Charge::Unlock(*est_bytes)
             }
@@ -126,7 +126,7 @@ struct DequeState {
     // Held only across a cooperative yield whose last runnable task
     // can be stolen. The last thief takes it before releasing the queue.
     deferred: Option<Arc<DeferredTurn>>,
-    slots: VecDeque<StealableSlot>,
+    slots: VecDeque<StealableTask>,
     totals: Totals,
 }
 
@@ -135,7 +135,7 @@ impl DequeState {
         self.totals.emit != 0 || self.totals.unlock != 0
     }
 
-    fn remove(&mut self, index: usize) -> Option<StealableSlot> {
+    fn remove(&mut self, index: usize) -> Option<StealableTask> {
         let slot = self.slots.remove(index)?;
         self.totals.remove(slot.charge());
         Some(slot)
@@ -178,10 +178,11 @@ impl WorkerDeque {
 
     /// Pushes a lookahead/overflow slot into this worker's stealable deque.
     ///
-    /// For `PendingIo`, registers `StealPool`'s wake bridge on the batch's non-destructive waiter
+    /// For `PendingMorselReads`, registers `StealPool`'s wake bridge on the batch's non-destructive waiter
     /// so any parked owner or idle thief wakes the instant its I/O completes.
-    pub(crate) fn push_back(&self, slot: StealableSlot) {
-        let shared_input = self.pool.metered && matches!(slot, StealableSlot::PendingIo { .. });
+    pub(crate) fn push_back(&self, slot: StealableTask) {
+        let shared_input =
+            self.pool.metered && matches!(slot, StealableTask::PendingMorselReads { .. });
         let notify_now = {
             let cache = (shared_input && self.pool.order.is_none()).then(|| self.pool.pulls.lock());
             let mut guard = self.state.lock();
@@ -198,7 +199,7 @@ impl WorkerDeque {
             // must see the slot or an already completed batch. Only a parked
             // deque entry needs a subscription to the pool wakeup.
             match guard.slots.back_mut() {
-                Some(StealableSlot::PendingIo {
+                Some(StealableTask::PendingMorselReads {
                     pending, pool_wake, ..
                 }) => {
                     if pool_wake.is_none() {
@@ -234,8 +235,8 @@ impl WorkerDeque {
         (s.has_ready_unlock, s.has_ready_emit, s.pending_count > 0)
     }
 
-    /// Pops `PendingIo` slots whose `ReadBatch` has completed so the owner can advance them.
-    pub(crate) fn drain_ready_io(&self, out: &mut Vec<PendingIo>) {
+    /// Pops `PendingMorselReads` slots whose `ReadBatch` has completed so the owner can advance them.
+    pub(crate) fn drain_ready_io(&self, out: &mut Vec<PendingMorselReads>) {
         if self.len.load(Ordering::Acquire) == 0 {
             return;
         }
@@ -249,9 +250,10 @@ impl WorkerDeque {
             while i < guard.slots.len() {
                 let is_ready = matches!(
                     &guard.slots[i],
-                    StealableSlot::PendingIo { pending, .. } if self.pool.ready(pending)
+                    StealableTask::PendingMorselReads { pending, .. } if self.pool.ready(pending)
                 );
-                if is_ready && let Some(StealableSlot::PendingIo { pending, .. }) = guard.remove(i)
+                if is_ready
+                    && let Some(StealableTask::PendingMorselReads { pending, .. }) = guard.remove(i)
                 {
                     removed += 1;
                     out.push(*pending);
@@ -289,7 +291,7 @@ impl WorkerDeque {
             let mut best_idx: Option<usize> = None;
             let mut best_key: (u8, u64) = upper_bound_key.unwrap_or((u8::MAX, u64::MAX));
             for (idx, slot) in guard.slots.iter().enumerate() {
-                if let StealableSlot::ReadyCompute { work, .. } = slot {
+                if let StealableTask::ReadyCompute { work, .. } = slot {
                     let key = (u8::from(!work.unlocks_io()), work.row_start());
                     if key < best_key {
                         best_idx = Some(idx);
@@ -299,7 +301,7 @@ impl WorkerDeque {
             }
             let idx = best_idx?;
             match guard.remove(idx)? {
-                StealableSlot::ReadyCompute { work, .. } => {
+                StealableTask::ReadyCompute { work, .. } => {
                     self.len.fetch_sub(1, Ordering::Release);
                     work
                 }
@@ -323,7 +325,7 @@ impl WorkerDeque {
             let idx = guard.slots.iter().position(|slot| {
                 matches!(
                     slot,
-                    StealableSlot::ReadyCompute { .. } | StealableSlot::BenchDummy { .. }
+                    StealableTask::ReadyCompute { .. } | StealableTask::BenchDummy { .. }
                 )
             });
             if idx.and_then(|i| guard.remove(i)).is_none() {
@@ -338,10 +340,10 @@ impl WorkerDeque {
     /// Attempts to steal the highest-priority ready item from the FIFO (oldest) end:
     /// 1. `ReadyCompute` with `unlocks_io == true`
     /// 2. `ReadyCompute` (`EmitBatch`) — earliest `row_start`, already in RAM
-    /// 3. Completed `PendingIo` (`batch.is_ready() == true`) — bytes already in RAM
+    /// 3. Completed `PendingMorselReads` (`batch.is_ready() == true`) — bytes already in RAM
     ///
-    /// Never steals an in-flight `PendingIo` that is still waiting for I/O.
-    fn try_steal_ready(&self) -> Option<(StealableSlot, Option<Arc<DeferredTurn>>)> {
+    /// Never steals an in-flight `PendingMorselReads` that is still waiting for I/O.
+    fn try_steal_ready(&self) -> Option<(StealableTask, Option<Arc<DeferredTurn>>)> {
         if self.len.load(Ordering::Relaxed) == 0 {
             return None;
         }
@@ -350,10 +352,10 @@ impl WorkerDeque {
         let mut best_prio: u8 = u8::MAX;
         for (idx, slot) in guard.slots.iter().enumerate() {
             let prio = match slot {
-                StealableSlot::ReadyCompute { work, .. } if work.unlocks_io() => 0,
-                StealableSlot::ReadyCompute { .. } | StealableSlot::BenchDummy { .. } => 1,
-                StealableSlot::PendingIo { pending, .. } if self.pool.ready(pending) => 2,
-                StealableSlot::PendingIo { .. } => continue,
+                StealableTask::ReadyCompute { work, .. } if work.unlocks_io() => 0,
+                StealableTask::ReadyCompute { .. } | StealableTask::BenchDummy { .. } => 1,
+                StealableTask::PendingMorselReads { pending, .. } if self.pool.ready(pending) => 2,
+                StealableTask::PendingMorselReads { .. } => continue,
             };
             if prio < best_prio {
                 best_idx = Some(idx);
@@ -386,24 +388,24 @@ impl WorkerDeque {
             return true;
         }
         guard.slots.iter().any(|slot| match slot {
-            StealableSlot::ReadyCompute { .. } | StealableSlot::BenchDummy { .. } => true,
-            StealableSlot::PendingIo { pending, .. } => self.pool.ready(pending),
+            StealableTask::ReadyCompute { .. } | StealableTask::BenchDummy { .. } => true,
+            StealableTask::PendingMorselReads { pending, .. } => self.pool.ready(pending),
         })
     }
 
     /// Drains and returns all slots in this deque (used when returning unclaimed work on `Drop`).
-    pub(crate) fn drain_all(&self) -> Vec<StealableSlot> {
+    pub(crate) fn drain_all(&self) -> Vec<StealableTask> {
         if self.len.load(Ordering::Acquire) == 0 {
             return Vec::new();
         }
-        let drained: Vec<StealableSlot> = {
+        let drained: Vec<StealableTask> = {
             let cache =
                 (self.pool.metered && self.pool.order.is_none()).then(|| self.pool.pulls.lock());
             let mut guard = self.state.lock();
             if let Some(mut cache) = cache {
                 *cache = Weak::new();
             }
-            let items: Vec<StealableSlot> = guard.slots.drain(..).collect();
+            let items: Vec<StealableTask> = guard.slots.drain(..).collect();
             guard.totals = Totals::default();
             self.len.store(0, Ordering::Release);
             items
@@ -442,7 +444,7 @@ impl Members {
 #[derive(Debug)]
 pub(crate) struct StealPool {
     pub(super) metered: bool,
-    order: Option<Arc<OrderBuffer<DeliveryBatch>>>,
+    order: Option<Arc<OrderBuffer<OrderedBatch>>>,
     pub(super) members: RwLock<Members>,
     // A single pass registers an unordered pull group until publication,
     // handoff or denial changes its scope. Lock order is cache, membership,
@@ -454,7 +456,7 @@ pub(crate) struct StealPool {
 
 impl StealPool {
     #[must_use]
-    pub(super) fn new(metered: bool, order: Option<Arc<OrderBuffer<DeliveryBatch>>>) -> Arc<Self> {
+    pub(super) fn new(metered: bool, order: Option<Arc<OrderBuffer<OrderedBatch>>>) -> Arc<Self> {
         let wake_queue = Arc::new(WaitQueue::new());
         Arc::new(Self {
             metered,
@@ -557,13 +559,13 @@ impl StealPool {
         false
     }
 
-    fn eligible(&self, pending: &PendingIo) -> bool {
+    fn eligible(&self, pending: &PendingMorselReads) -> bool {
         self.order
             .as_ref()
             .is_none_or(|order| !order.await_head(pending.row_start(), true))
     }
 
-    fn ready(&self, pending: &PendingIo) -> bool {
+    fn ready(&self, pending: &PendingMorselReads) -> bool {
         pending.batch.is_ready() && self.eligible(pending)
     }
 
@@ -588,7 +590,7 @@ impl StealPool {
         for deque in self.members.read().deques.iter().filter(|d| !d.is_empty()) {
             let state = deque.state.lock();
             for slot in &state.slots {
-                if let StealableSlot::PendingIo { pending, .. } = slot
+                if let StealableTask::PendingMorselReads { pending, .. } = slot
                     && self.eligible(pending)
                 {
                     armed |= pending.batch.sponsor_payload(wait, group.as_ref());
@@ -609,14 +611,14 @@ impl StealPool {
 
     /// Probes up to `MAX_STEAL_PROBES` peer deques in round-robin starting at `*victim_hint`
     /// using non-blocking `try_lock()` for the highest-priority ready slot (`UnlockIo` >
-    /// `EmitBatch` > completed `PendingIo`).
+    /// `EmitBatch` > completed `PendingMorselReads`).
     ///
     /// Returns `None` in 1 atomic load when `total_len() == 0`.
     pub(crate) fn try_steal(
         &self,
         my_deque: &Arc<WorkerDeque>,
         victim_hint: &mut usize,
-    ) -> Option<StealableSlot> {
+    ) -> Option<StealableTask> {
         if self.total_len.load(Ordering::Acquire) == 0 {
             return None;
         }
@@ -688,7 +690,7 @@ impl Default for BenchStealPool {
 impl BenchWorkerDeque {
     pub fn push_dummy_ready(&self) {
         self.deque
-            .push_back(StealableSlot::BenchDummy { est_bytes: 64 });
+            .push_back(StealableTask::BenchDummy { est_bytes: 64 });
     }
 
     pub fn pop_ready(&self) -> bool {

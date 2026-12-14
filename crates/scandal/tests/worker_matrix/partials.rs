@@ -104,7 +104,7 @@ fn merge(scan: &Scan, batches: &[ArrayRef], cap: usize) -> VortexResult<Vec<Scal
 }
 
 #[test]
-fn one_dense_lease_survives_a_paused_consumer_and_worker_handoff() -> VortexResult<()> {
+fn one_dense_morsel_survives_a_paused_consumer_and_worker_handoff() -> VortexResult<()> {
     let rows = 65_537_u64;
     let plan = RowIdLeaf::new(1, rows).into_plan();
     let builder = || {
@@ -144,7 +144,7 @@ fn one_dense_lease_survives_a_paused_consumer_and_worker_handoff() -> VortexResu
                     }
                 }
                 drop(producer);
-                assert!(!scan.is_exhausted());
+                assert!(!scan.shared_work_exhausted());
                 assert_eq!(scan.unclaimed_work(), 1, "one suspended input batch");
             }
             batches.extend(host.run(&scan, vec![Rendezvous::Solo, Rendezvous::Solo]));

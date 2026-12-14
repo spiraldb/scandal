@@ -245,7 +245,7 @@ fn with_fallback(first: Arc<Plan>, manifest: bool) -> Arc<Plan> {
 #[derive(Clone, Copy, Debug)]
 enum Region {
     Scout,
-    SelectedLease,
+    SelectedMorsel,
 }
 
 fn trial(
@@ -275,7 +275,7 @@ fn trial(
     });
     let first = match region {
         Region::Scout => first,
-        Region::SelectedLease => Arc::new(Plan::Deleted {
+        Region::SelectedMorsel => Arc::new(Plan::Deleted {
             data: first,
             deletes: Arc::new(ResolvedDeleteSource::new(RowSet::empty())),
         }),
@@ -346,7 +346,7 @@ fn optional_evidence_at_the_payload_dispatch_boundary() -> VortexResult<()> {
             ] {
                 for value in [0, 2] {
                     for late in [false, true] {
-                        for region in [Region::Scout, Region::SelectedLease] {
+                        for region in [Region::Scout, Region::SelectedMorsel] {
                             trial(host, region, manifest, policy, value, late, false)?;
                             if late && policy == EvidencePolicy::Adaptive {
                                 trial(host, region, manifest, policy, value, late, true)?;

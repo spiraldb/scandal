@@ -1,6 +1,6 @@
 //! Apply frontier claims to the existing worker state machine.
 
-use super::{LazyStep, PendingNode, Worker};
+use super::{LazyStep, PendingNodeTask, Worker};
 use crate::plan::Plan;
 use crate::scan::frontier::{
     DiscoveryGuard, DiscoveryResult, FilePermit, PartitionRun, PendingSubtree, PrefixWork,
@@ -126,12 +126,12 @@ impl Worker {
             debug_assert!(subtree_context.resources.file_permit.is_none());
             let mut subtree = PendingSubtree::whole(
                 Arc::new(Plan::Lazy(claim.node)),
-                claim.run.conjunct_satisfaction.clone(),
+                claim.run.satisfaction_by_slot.clone(),
                 subtree_context,
             );
             subtree.pending_file_permit = claim.file_permit;
             self.poll_pending_node_slot(
-                PendingNode::Lazy {
+                PendingNodeTask::Lazy {
                     task,
                     subtree,
                     discovery_guard: claim.discovery_guard,
@@ -196,20 +196,20 @@ impl Worker {
         if child.row_placement.count() == Some(0) {
             return Ok(true);
         }
-        let mut conjunct_satisfaction = run.conjunct_satisfaction.clone();
-        let mut selection = child.selection(&mut subtree_context, &mut conjunct_satisfaction)?;
+        let mut satisfaction_by_slot = run.satisfaction_by_slot.clone();
+        let mut selection = child.selection(&mut subtree_context, &mut satisfaction_by_slot)?;
         if !self.recheck_subtree(&mut subtree_context, &mut selection)? {
             self.shared
                 .output
                 .mark_pruned(child.row_placement.delivery());
             return Ok(true);
         }
-        self.revalidate_satisfaction(&mut conjunct_satisfaction);
+        self.revalidate_satisfaction(&mut satisfaction_by_slot);
         let query = run.sequence_dtype().map(|dtype| {
             self.planner
                 .lazy_scan_query(
                     dtype,
-                    &conjunct_satisfaction,
+                    &satisfaction_by_slot,
                     selection.is_some() || !subtree_context.zone_rechecks.is_empty(),
                     &subtree_context.aggregates,
                 )
@@ -226,7 +226,7 @@ impl Worker {
                 pending_file_permit,
                 plan,
                 subtree_context,
-                conjunct_satisfaction,
+                satisfaction_by_slot,
                 selection,
                 cache: None,
             },

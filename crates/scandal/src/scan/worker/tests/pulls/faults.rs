@@ -107,7 +107,7 @@ fn a_rejected_ticket_cannot_poison_the_receiver_on_unwind() -> VortexResult<()> 
     let foreign = foreign.execute()?;
     let own = own.execute()?;
     let Step::Blocked(wait) = owner.poll()? else {
-        panic!("expected parked issuer")
+        panic!("expected parked compute_issuer")
     };
     let _listener = wait.register_scoped(Waker::from(Arc::new(Panic))).unwrap();
     assert!(catch_unwind(AssertUnwindSafe(|| receiver.complete(foreign))).is_err());

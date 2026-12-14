@@ -171,7 +171,7 @@ impl PartitionRun {
     }
 
     pub(crate) fn may_need_file_permit(&self) -> bool {
-        self.is_lazy_parent
+        self.may_open_files
             && self
                 .shared_resources
                 .as_ref()
@@ -187,7 +187,7 @@ impl PartitionRun {
                 }
                 // A sequence may reveal a file only after materialization. Reserve
                 // before advancing its cursor to bound discovery on virtual tables.
-                Some(RowSequence::OnDemand(_)) => self.is_lazy_parent,
+                Some(RowSequence::OnDemand(_)) => self.may_open_files,
             }
     }
 }

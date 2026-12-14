@@ -1,6 +1,6 @@
 //! On-demand diagnostics for a blocked driver. No clock or event sink in the poll path.
 
-use super::{PendingNode, PipelineSlot, Worker};
+use super::{PendingNodeTask, Worker, WorkerTask};
 use crate::scan::{AdmissionStop, WorkSource};
 
 /// Local dependencies behind the latest poll. Several can be active at once.
@@ -43,16 +43,16 @@ impl Worker {
         };
         for slot in &self.slots {
             match slot {
-                PipelineSlot::AwaitHead(_) => result.nested_count += 1,
-                PipelineSlot::ReadyCompute { .. } => result.ready_compute_count += 1,
-                PipelineSlot::PendingEvidence { .. } => result.evidence_count += 1,
-                PipelineSlot::PendingKv { .. } => result.cache_count += 1,
-                PipelineSlot::PendingNode { pending, .. } => match pending {
-                    PendingNode::Lazy { .. } => result.metadata_count += 1,
-                    PendingNode::Delete { .. } => result.delete_count += 1,
-                    PendingNode::LeaseNested { .. }
-                    | PendingNode::NestedFilter { .. }
-                    | PendingNode::UnnestElemZones { .. } => result.nested_count += 1,
+                WorkerTask::AwaitHead(_) => result.nested_count += 1,
+                WorkerTask::ReadyCompute { .. } => result.ready_compute_count += 1,
+                WorkerTask::PendingEvidence { .. } => result.evidence_count += 1,
+                WorkerTask::PendingKv { .. } => result.cache_count += 1,
+                WorkerTask::PendingNodeTask { pending, .. } => match pending {
+                    PendingNodeTask::Lazy { .. } => result.metadata_count += 1,
+                    PendingNodeTask::Delete { .. } => result.delete_count += 1,
+                    PendingNodeTask::MorselNested { .. }
+                    | PendingNodeTask::NestedFilter { .. }
+                    | PendingNodeTask::UnnestElemZones { .. } => result.nested_count += 1,
                 },
             }
         }

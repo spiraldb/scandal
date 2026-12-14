@@ -51,7 +51,7 @@
     members.forEach(function (m) { var k = wanted.indexOf(m); if (k >= 0) wanted.splice(k, 1); });
     return { start: start, end: end, members: members };
   }
-  // The scheduler's view of one object across a lease's I/O rounds. rounds: [[column names]];
+  // The scheduler's view of one object across a morsel's I/O rounds. rounds: [[column names]];
   // with `announce`, every range is registered up front and absorbed ranges are held until the
   // scan ends, so a later round's fetch of a held range is a hit with no I/O. Gap slabs are not
   // modelled: no range in these layouts is re-read from inside a gap.
@@ -92,7 +92,7 @@
     [2, "l_quantity", 28317870, 704782], [2, "l_extendedprice", 29022652, 2881749], [2, "l_discount", 31904401, 333887], [2, "l_shipdate", 32425628, 827381]
   ];
   var RGS = [1, 2];
-  // One lease round per column, filters first, then the projection.
+  // One morsel round per column, filters first, then the projection.
   var ROUNDS = [["l_shipdate"], ["l_discount"], ["l_quantity"], ["l_extendedprice"]];
   var ROUND_LABELS = ["l_shipdate", "l_discount", "l_quantity", "l_extendedprice"];
   // "Bridge": the DataFusion object-storage setting (256 KiB distance, 64 KiB unconditional, 16 MiB

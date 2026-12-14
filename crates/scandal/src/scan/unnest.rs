@@ -37,7 +37,7 @@ use crate::plan::{
 };
 
 use super::compute::{
-    LeaseRuntime, LeaseState, PlanPath, apply_bound_with_row_idx, decode_plan_at_plan_path,
+    ComputeSnapshot, MorselExecution, PlanPath, apply_bound_with_row_idx, decode_plan_at_plan_path,
     decode_plan_with_masks, eval_expr_with_dict_pushdown, execute_projected_array,
     expr_contains_row_idx, narrow_active_rows, resolve_path_in_struct_ref, subset_positional_mask,
 };
@@ -448,13 +448,13 @@ pub(crate) fn synth_null_passes_elem_filter(
 /// unnested rows survive).
 #[expect(clippy::too_many_arguments)]
 pub(crate) fn eval_unnest_elem_filter(
-    state: &mut LeaseState,
-    runtime: &LeaseRuntime,
+    execution: &mut MorselExecution,
+    snapshot: &ComputeSnapshot,
     target: &UnnestListTarget,
     offsets_plan: &UnnestOffsetsPlan,
     elem_rows: RowSet,
     cu: &CompiledUnnest,
-    bufs: &ReadBuffers,
+    buffers: &ReadBuffers,
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<UnnestFinalPlan>> {
     let mut cur_elem_rows = elem_rows;
@@ -468,11 +468,11 @@ pub(crate) fn eval_unnest_elem_filter(
         .into_array()
     } else {
         decode_plan_with_masks(
-            state,
-            runtime,
+            execution,
+            snapshot,
             &target.elements,
             &cur_elem_rows,
-            bufs,
+            buffers,
             &cu.masks.elem_filter_masks,
             false,
             true,
@@ -680,10 +680,10 @@ fn build_ends_array(ends_u64: &[u64], last_end: u64) -> ArrayRef {
 }
 
 /// Collects Wave-U3 I/O requests for surviving parent columns (`parent_masks` on
-/// `surviving_parent_rows`, consulting `state.selection.col_cache` on `orig_parent_rows` first!) and any
+/// `surviving_parent_rows`, consulting `execution.decode_cache.col_cache` on `orig_parent_rows` first!) and any
 /// remaining projected element subfields (`elem_remaining_project_masks` on `final_elem_rows`).
 pub(crate) fn collect_unnest_project_reads(
-    state: &LeaseState,
+    execution: &MorselExecution,
     blueprint: &Blueprint,
     root_plan: &Plan,
     target: &UnnestListTarget,
@@ -693,7 +693,7 @@ pub(crate) fn collect_unnest_project_reads(
 ) -> VortexResult<()> {
     if !cu.masks.parent_masks.is_empty() && !final_plan.surviving_parent_rows.is_empty() {
         collect_parent_reads_with_orig_cache(
-            state,
+            execution,
             blueprint,
             root_plan,
             &final_plan.orig_parent_rows,
@@ -704,7 +704,7 @@ pub(crate) fn collect_unnest_project_reads(
         )?;
     }
     if !cu.masks.elem_remaining_project_masks.is_empty() && !final_plan.final_elem_rows.is_empty() {
-        state.collect_reads_with_masks(
+        execution.collect_reads_with_masks(
             blueprint,
             &target.elements,
             &final_plan.final_elem_rows,
@@ -718,7 +718,7 @@ pub(crate) fn collect_unnest_project_reads(
 
 #[expect(clippy::too_many_arguments)]
 fn collect_parent_reads_with_orig_cache(
-    state: &LeaseState,
+    execution: &MorselExecution,
     blueprint: &Blueprint,
     plan: &Plan,
     orig_parent_rows: &RowSet,
@@ -740,11 +740,14 @@ fn collect_parent_reads_with_orig_cache(
             let is_full_child = child_masks.iter().any(FieldMask::matches_all);
             let slot = blueprint.slot_for_field_id(FieldId(idx));
             let in_cache = is_full_child
-                && (state.selection.col_cache.has(slot, surviving_parent_rows)
-                    || state.selection.col_cache.has(slot, orig_parent_rows));
+                && (execution
+                    .decode_cache
+                    .col_cache
+                    .has(slot, surviving_parent_rows)
+                    || execution.decode_cache.col_cache.has(slot, orig_parent_rows));
             if !in_cache {
                 let field_plan_path = PlanPath::root_field(idx);
-                state.collect_reads_at_plan_path(
+                execution.collect_reads_at_plan_path(
                     blueprint,
                     &child,
                     surviving_parent_rows,
@@ -757,7 +760,7 @@ fn collect_parent_reads_with_orig_cache(
         }
         if let Some(val_plan) = fields.validity()? {
             let val_plan_path = PlanPath::root_validity();
-            state.collect_reads_at_plan_path(
+            execution.collect_reads_at_plan_path(
                 blueprint,
                 &val_plan,
                 surviving_parent_rows,
@@ -775,7 +778,7 @@ fn collect_parent_reads_with_orig_cache(
     | Plan::Deleted { data, .. } = plan
     {
         return collect_parent_reads_with_orig_cache(
-            state,
+            execution,
             blueprint,
             data,
             orig_parent_rows,
@@ -785,21 +788,21 @@ fn collect_parent_reads_with_orig_cache(
             out,
         );
     }
-    state.collect_reads_with_masks(blueprint, plan, surviving_parent_rows, masks, is_root, out)
+    execution.collect_reads_with_masks(blueprint, plan, surviving_parent_rows, masks, is_root, out)
 }
 
 /// Executes Wave-U3 `Plan::List` unnest decode + `RunEndArray` parent assembly + `post_filter` + `projection`.
 pub(crate) fn execute_unnest_decode(
-    state: &mut LeaseState,
-    runtime: &LeaseRuntime,
+    execution: &mut MorselExecution,
+    snapshot: &ComputeSnapshot,
     target: &UnnestListTarget,
     mut final_plan: UnnestFinalPlan,
-    bufs: &ReadBuffers,
+    buffers: &ReadBuffers,
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<ArrayRef>> {
     let (Some(spec), Some(cu)) = (
-        runtime.bindings.blueprint.unnest_spec().cloned(),
-        runtime.bindings.blueprint.compiled_unnest().cloned(),
+        snapshot.bindings.blueprint.unnest_spec().cloned(),
+        snapshot.bindings.blueprint.compiled_unnest().cloned(),
     ) else {
         vortex_bail!("Internal error: execute_unnest_decode called on non-Unnest Blueprint");
     };
@@ -828,11 +831,11 @@ pub(crate) fn execute_unnest_decode(
                 None
             } else {
                 Some(decode_plan_with_masks(
-                    state,
-                    runtime,
+                    execution,
+                    snapshot,
                     &target.elements,
                     &final_plan.final_elem_rows,
-                    bufs,
+                    buffers,
                     &cu.masks.elem_remaining_project_masks,
                     false,
                     true,
@@ -876,18 +879,18 @@ pub(crate) fn execute_unnest_decode(
     };
 
     // 2. Decode surviving sibling parent columns (`P` rows) and wrap in `RunEndArray` (`N` rows)!
-    let root_plan = Arc::clone(&state.lease.plan);
+    let root_plan = Arc::clone(&execution.morsel.plan);
     let parent_struct_opt = if cu.masks.parent_masks.is_empty() {
         None
     } else {
         Some(decode_parent_plan_with_orig_cache(
-            state,
-            runtime,
+            execution,
+            snapshot,
             &root_plan,
             &final_plan.orig_parent_rows,
             &final_plan.surviving_parent_rows,
             &cu.masks.parent_masks,
-            bufs,
+            buffers,
             exec_ctx,
         )?)
     };
@@ -907,14 +910,14 @@ pub(crate) fn execute_unnest_decode(
     )?;
 
     // 4. Apply `post_filter` (preserving `RunEndArray` on parent columns) + `projection`.
-    let parent_base = runtime.row_idx_base(&state.lease);
+    let parent_base = snapshot.row_idx_base(&execution.morsel);
     finish_unnest_virtual_row(
         virtual_row,
         &final_plan.ends_arr,
         &final_plan.surviving_parent_rows,
         parent_base,
         &spec,
-        runtime,
+        snapshot,
         exec_ctx,
     )
 }
@@ -992,13 +995,13 @@ fn merge_elem_structs(
 
 #[expect(clippy::too_many_arguments)]
 fn decode_parent_plan_with_orig_cache(
-    state: &mut LeaseState,
-    runtime: &LeaseRuntime,
+    execution: &mut MorselExecution,
+    snapshot: &ComputeSnapshot,
     plan: &Plan,
     orig_parent_rows: &RowSet,
     surviving_parent_rows: &RowSet,
     masks: &[FieldMask],
-    bufs: &ReadBuffers,
+    buffers: &ReadBuffers,
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
     let mut cur = plan;
@@ -1020,20 +1023,20 @@ fn decode_parent_plan_with_orig_cache(
                 .unwrap_or_else(|| format!("c_{idx}").into());
             let child_masks = FieldMaskOps::step(masks, &Field::Name(name.clone()));
             let is_full_child = child_masks.iter().any(FieldMask::matches_all);
-            let slot = runtime.bindings.blueprint.slot_for_field_id(FieldId(idx));
+            let slot = snapshot.bindings.blueprint.slot_for_field_id(FieldId(idx));
             let child_path = FieldPath::from_name(name.clone());
             names.push(name);
             if is_full_child
-                && let Some(cached_surv) = state
-                    .selection
+                && let Some(cached_surv) = execution
+                    .decode_cache
                     .col_cache
                     .get_or_materialize(slot, surviving_parent_rows)?
             {
                 cols.push(cached_surv);
             } else if is_full_child
                 && surviving_parent_rows != orig_parent_rows
-                && let Some(cached_orig) = state
-                    .selection
+                && let Some(cached_orig) = execution
+                    .decode_cache
                     .col_cache
                     .get_or_materialize(slot, orig_parent_rows)?
             {
@@ -1046,11 +1049,11 @@ fn decode_parent_plan_with_orig_cache(
             } else {
                 let field_plan_path = PlanPath::root_field(idx);
                 let arr = decode_plan_at_plan_path(
-                    state,
-                    runtime,
+                    execution,
+                    snapshot,
                     &child,
                     surviving_parent_rows,
-                    bufs,
+                    buffers,
                     &child_masks,
                     &field_plan_path,
                     Some(&child_path),
@@ -1058,7 +1061,7 @@ fn decode_parent_plan_with_orig_cache(
                     exec_ctx,
                 )?;
                 if is_full_child {
-                    state.selection.col_cache.insert(
+                    execution.decode_cache.col_cache.insert(
                         slot,
                         surviving_parent_rows.clone(),
                         arr.clone(),
@@ -1074,11 +1077,11 @@ fn decode_parent_plan_with_orig_cache(
         let validity = if let Some(val_plan) = fields.validity()? {
             let val_plan_path = PlanPath::root_validity();
             let val_arr = decode_plan_at_plan_path(
-                state,
-                runtime,
+                execution,
+                snapshot,
                 &val_plan,
                 surviving_parent_rows,
-                bufs,
+                buffers,
                 &[FieldMask::All],
                 &val_plan_path,
                 None,
@@ -1097,11 +1100,11 @@ fn decode_parent_plan_with_orig_cache(
     }
 
     decode_plan_with_masks(
-        state,
-        runtime,
+        execution,
+        snapshot,
         plan,
         surviving_parent_rows,
-        bufs,
+        buffers,
         masks,
         true,
         true,
@@ -1239,7 +1242,7 @@ fn finish_unnest_virtual_row(
     surviving_parent_rows: &RowSet,
     parent_base: u64,
     spec: &UnnestSpec,
-    runtime: &LeaseRuntime,
+    snapshot: &ComputeSnapshot,
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<ArrayRef>> {
     // Evaluate both expressions against the same physical parents. The
@@ -1307,22 +1310,22 @@ fn finish_unnest_virtual_row(
             wrap_in_run_end(active_ends, parent_ids_arr, virtual_row.len())
         };
         let rebound = rebind_bound_expr(proj_expr, virtual_row.dtype())?;
-        let applied = if runtime.bindings.blueprint.has_dict_projection_pushdown() {
+        let applied = if snapshot.bindings.blueprint.has_dict_projection_pushdown() {
             eval_expr_with_dict_pushdown(
                 &rebound,
                 &virtual_row,
                 Some(&row_ids_arr),
-                runtime,
+                snapshot,
                 exec_ctx,
             )?
         } else {
             apply_bound_with_row_idx(&rebound, &virtual_row, &row_ids_arr)?
         };
         execute_projected_array(applied, exec_ctx)?
-    } else if runtime.bindings.blueprint.has_dict_projection_pushdown() {
+    } else if snapshot.bindings.blueprint.has_dict_projection_pushdown() {
         let rebound = rebind_bound_expr(proj_expr, virtual_row.dtype())?;
         let applied =
-            eval_expr_with_dict_pushdown(&rebound, &virtual_row, None, runtime, exec_ctx)?;
+            eval_expr_with_dict_pushdown(&rebound, &virtual_row, None, snapshot, exec_ctx)?;
         execute_projected_array(applied, exec_ctx)?
     } else {
         let applied = apply_bound_rebound(virtual_row, proj_expr)?;
@@ -1622,12 +1625,12 @@ pub(crate) fn execute_unnest_on_decoded_batch(
     decoded: ArrayRef,
     parent_rows: &RowSet,
     parent_base: u64,
-    runtime: &LeaseRuntime,
+    snapshot: &ComputeSnapshot,
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<ArrayRef>> {
     let (Some(spec), Some(cu)) = (
-        runtime.bindings.blueprint.unnest_spec().cloned(),
-        runtime.bindings.blueprint.compiled_unnest().cloned(),
+        snapshot.bindings.blueprint.unnest_spec().cloned(),
+        snapshot.bindings.blueprint.compiled_unnest().cloned(),
     ) else {
         vortex_bail!(
             "Internal error: execute_unnest_on_decoded_batch called on non-Unnest Blueprint"
@@ -1844,7 +1847,7 @@ pub(crate) fn execute_unnest_on_decoded_batch(
         &surviving_parent_rows,
         parent_base,
         &spec,
-        runtime,
+        snapshot,
         exec_ctx,
     )
 }

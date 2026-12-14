@@ -109,9 +109,9 @@ impl EvidenceScope {
         idx: usize,
         conjunct: &CompiledConjunct,
         dynamic: Option<&CachedDynamicProofs>,
-        conjunct_satisfaction: &[ConjunctSatisfaction],
+        satisfaction_by_slot: &[ConjunctSatisfaction],
     ) -> Option<EvidenceBinding> {
-        if conjunct_satisfaction
+        if satisfaction_by_slot
             .get(idx)
             .is_some_and(|sat| sat.covers_at(|| dynamic.map(|p| p.dyn_gen)))
         {
@@ -178,13 +178,13 @@ impl Planner {
         &self,
         idx: usize,
         scope: EvidenceScope,
-        conjunct_satisfaction: &[ConjunctSatisfaction],
+        satisfaction_by_slot: &[ConjunctSatisfaction],
     ) -> Option<EvidenceBinding> {
         scope.bind(
             idx,
             &self.request.blueprint().conjuncts[idx],
             self.proofs.get(idx).and_then(Option::as_ref),
-            conjunct_satisfaction,
+            satisfaction_by_slot,
         )
     }
 }

@@ -37,7 +37,7 @@ use crate::plan::{
 use crate::sync::{WaitQueue, Waiter};
 
 /// Inline-allocated per-conjunct satisfaction vector (`0` heap allocs for `<= 8` conjuncts on `None`/`All`).
-pub type SatisfactionVec = SmallVec<[ConjunctSatisfaction; 8]>;
+pub type SatisfactionBySlot = SmallVec<[ConjunctSatisfaction; 8]>;
 
 /// Each descendant tracks which generation it has applied to its own rows.
 /// The physical partition and proof vector span all descendants, including
@@ -77,15 +77,15 @@ impl ZoneRecheck {
 
 /// A terminal payload with physical live rows and inherited subtree facts.
 #[derive(Clone, Debug)]
-pub struct Lease {
+pub struct Morsel {
     pub live_rows: RowSet,
     pub plan: Arc<Plan>,
     pub(crate) subtree_context: SubtreeContext,
     pub(crate) has_opaque_deletes: bool,
 }
 
-impl Lease {
-    /// Creates a new [`Lease`] with no retained outer evidence.
+impl Morsel {
+    /// Creates a new [`Morsel`] with no retained outer evidence.
     #[inline]
     #[must_use]
     pub fn new(row_range: Range<u64>, live_rows: RowSet, plan: Arc<Plan>) -> Self {
@@ -105,7 +105,7 @@ impl Lease {
 
     /// Positions in delivery order. Live rows are always physical ordinals.
     #[must_use]
-    pub fn row_range(&self) -> Range<u64> {
+    pub fn delivery_row_range(&self) -> Range<u64> {
         self.subtree_context.row_placement.delivery()
     }
 }
@@ -124,7 +124,7 @@ pub(crate) struct PendingSubtree {
     pub pending_file_permit: Option<Arc<FilePermit>>,
     pub plan: Arc<Plan>,
     pub subtree_context: SubtreeContext,
-    pub conjunct_satisfaction: SatisfactionVec,
+    pub satisfaction_by_slot: SatisfactionBySlot,
     pub selection: Option<SubtreeSelection>,
     pub cache: Option<super::compute::PendingResultCacheMeta>,
 }
@@ -132,13 +132,13 @@ pub(crate) struct PendingSubtree {
 impl PendingSubtree {
     pub(crate) fn whole(
         plan: Arc<Plan>,
-        conjunct_satisfaction: SatisfactionVec,
+        satisfaction_by_slot: SatisfactionBySlot,
         subtree_context: SubtreeContext,
     ) -> Self {
         Self {
             plan,
             subtree_context,
-            conjunct_satisfaction,
+            satisfaction_by_slot,
             pending_file_permit: None,
             selection: None,
             cache: None,
@@ -180,7 +180,7 @@ impl PendingSubtree {
         } else if rows.len() != self.plan.row_count()
             || !self.subtree_context.aggregates.shared()
             || self
-                .conjunct_satisfaction
+                .satisfaction_by_slot
                 .iter()
                 .any(|s| matches!(s, ConjunctSatisfaction::Partial(_)))
         {
@@ -191,7 +191,7 @@ impl PendingSubtree {
         }
     }
 
-    pub(crate) fn into_lease(self) -> (Lease, SatisfactionVec) {
+    pub(crate) fn into_morsel(self) -> (Morsel, SatisfactionBySlot) {
         debug_assert!(self.pending_file_permit.is_none());
         let SubtreeSelection {
             live_rows: rows,
@@ -201,13 +201,13 @@ impl PendingSubtree {
             has_opaque_deletes: false,
         });
         (
-            Lease {
+            Morsel {
                 live_rows: rows,
                 plan: self.plan,
                 subtree_context: self.subtree_context,
                 has_opaque_deletes,
             },
-            self.conjunct_satisfaction,
+            self.satisfaction_by_slot,
         )
     }
 }
@@ -254,7 +254,7 @@ struct FrontierState {
     runs: Vec<Arc<PartitionRun>>,
     active_discoveries: usize,
     closed: bool,
-    returned: Vec<super::worker::Handoff>,
+    returned: Vec<super::worker::WorkerHandoff>,
     output: VecDeque<vortex_array::ArrayRef>,
     cancelled: bool,
 }
@@ -390,7 +390,7 @@ impl Frontier {
             state.queued_subtrees.push_front(entry);
         } else if let (Some(order), Some(rank)) = (order, &entry.rank) {
             // Only compete with immediately eligible completions. Never
-            // wait for a better estimate or overtake a required lease.
+            // wait for a better estimate or overtake a required morsel.
             let index = if admitted {
                 state
                     .queued_subtrees
@@ -551,7 +551,7 @@ impl Frontier {
         lazy_tier: bool,
     ) -> Option<(Arc<PartitionRun>, bool)> {
         for run in runs.iter() {
-            if run.is_lazy_parent == lazy_tier
+            if run.may_open_files == lazy_tier
                 && run.cursor.remaining() > 0
                 && !run.owned.swap(true, Ordering::AcqRel)
             {
@@ -564,7 +564,7 @@ impl Frontier {
                 .iter()
                 .enumerate()
                 .filter_map(|(idx, r)| {
-                    if r.is_lazy_parent != lazy_tier
+                    if r.may_open_files != lazy_tier
                         || r.ranked()
                         || r.cursor.granularity() == SeekGranularity::RowGroup
                     {
@@ -588,7 +588,7 @@ impl Frontier {
         }
 
         runs.iter()
-            .find(|r| r.is_lazy_parent == lazy_tier && r.cursor.remaining() > 0)
+            .find(|r| r.may_open_files == lazy_tier && r.cursor.remaining() > 0)
             .map(|r| (Arc::clone(r), r.owned.swap(true, Ordering::AcqRel)))
     }
 
@@ -624,7 +624,7 @@ impl Frontier {
         self.close();
     }
 
-    pub(super) fn return_pending(&self, pending: super::worker::Handoff) {
+    pub(super) fn return_pending(&self, pending: super::worker::WorkerHandoff) {
         let mut state = self.state.lock();
         if !state.closed {
             state.returned.push(pending);
@@ -632,7 +632,7 @@ impl Frontier {
         }
     }
 
-    pub(super) fn take_pending(&self) -> Option<super::worker::Handoff> {
+    pub(super) fn take_pending(&self) -> Option<super::worker::WorkerHandoff> {
         if !self.has_returned.load(Ordering::Acquire) {
             return None;
         }
@@ -783,7 +783,7 @@ mod tests {
                         ),
                         ..Default::default()
                     },
-                    conjunct_satisfaction: Default::default(),
+                    satisfaction_by_slot: Default::default(),
                     cache: None,
                     pending_file_permit: None,
                     selection: Some(SubtreeSelection {
@@ -920,7 +920,7 @@ mod tests {
         for i in 0..18 {
             let (run, stolen) = frontier.steal_run().expect("run available");
             assert_eq!(stolen, i > 0);
-            assert_eq!(run.visit_count, 100);
+            assert_eq!(run.ordinal_count, 100);
             runs.push(run);
         }
 

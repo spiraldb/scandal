@@ -141,7 +141,7 @@ impl V3FileScan {
     /// available work less claims that have not yet reached their first poll.
     pub(crate) fn try_join_worker(&self) -> Option<V3WorkerHandle> {
         let scan = self.participant.scan();
-        if self.total_rows == 0 || scan.is_exhausted() {
+        if self.total_rows == 0 || scan.shared_work_exhausted() {
             return None;
         }
         if scan.unclaimed_work() > 1 {
@@ -455,7 +455,7 @@ mod tests {
         let table = V3TableScan::new(scan, Vec::new(), io);
         let mut owner = table.worker();
         let Step::Compute(held) = owner.worker.poll()? else {
-            panic!("expected first lease")
+            panic!("expected first morsel")
         };
         // Private compute can leave all queues empty before any output.
         assert!(table.progress() < 100.0);
@@ -496,7 +496,7 @@ mod tests {
         let table = V3TableScan::new(scan, Vec::new(), io);
         let mut owner = table.worker();
         let Step::Compute(held) = owner.worker.poll()? else {
-            panic!("first lease")
+            panic!("first morsel")
         };
         let mut peer = table.worker();
         assert!(matches!(

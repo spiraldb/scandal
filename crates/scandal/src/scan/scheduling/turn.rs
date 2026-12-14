@@ -7,7 +7,7 @@
 mod tests;
 
 use self::Purpose::{Demand, FirstReady, Metadata, Overlap};
-use self::WorkSource::{Discovery, OrderedPrefix, Partition, ReadyRegion, SharedRun};
+use self::WorkSource::{Discovery, OrderedPrefix, Partition, ReadySubtree, SharedRun};
 use crate::kernel::admission::AdmissionWindow;
 use crate::scan::planner::traversal::{Feedback, SubtreeStep, TraversalConstraints};
 use crate::scan::steal::DequeSummary;
@@ -22,7 +22,7 @@ const MAX_PIPELINED_TASKS: usize = 128;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WorkSource {
     OrderedPrefix,
-    ReadyRegion,
+    ReadySubtree,
     Partition,
     Discovery,
     SharedRun,
@@ -105,9 +105,9 @@ impl Admission {
             &[OrderedPrefix]
         } else {
             match self.payload {
-                Ok(Demand) => &[ReadyRegion, Partition, Discovery, SharedRun],
-                Ok(FirstReady) => &[ReadyRegion, Partition, Discovery],
-                Ok(_) => &[ReadyRegion, Discovery, Partition],
+                Ok(Demand) => &[ReadySubtree, Partition, Discovery, SharedRun],
+                Ok(FirstReady) => &[ReadySubtree, Partition, Discovery],
+                Ok(_) => &[ReadySubtree, Discovery, Partition],
                 Err(_) => &[Discovery],
             }
         }
@@ -285,7 +285,7 @@ impl RunScheduler {
         // The shared byte check already covers all retained work. Only
         // constrain the number of payloads here. An unobserved filter
         // gets the current subtree and one successor before feedback.
-        // Pending lease evidence, cache and nested work may turn into
+        // Pending morsel evidence, cache and nested work may turn into
         // payload without another claim. Metadata opens have a separate allowance.
         debug_assert!(pipeline.opening <= pipeline.work.pending_count);
         let pending = pipeline.work.pending_count - pipeline.opening;

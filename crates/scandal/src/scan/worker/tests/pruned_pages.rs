@@ -214,7 +214,7 @@ fn ordered_paged_parents_cannot_decode_past_a_stalled_prefix() -> VortexResult<(
                         assert!(batch.len() <= 2);
                         if let Some(ticket) = suffix.take() {
                             let charged = scan.admission().ordered_bytes;
-                            assert!(charged > 0 && !scan.is_exhausted());
+                            assert!(charged > 0 && !scan.shared_work_exhausted());
                             workers[1] = scan.worker();
                             drop(ticket);
                             assert!(!scan.is_cancelled());
@@ -228,7 +228,7 @@ fn ordered_paged_parents_cannot_decode_past_a_stalled_prefix() -> VortexResult<(
                         actual.extend_from_slice(items.as_slice::<i64>());
                         turn += 1;
                     }
-                    Progress::Done if scan.is_exhausted() => break,
+                    Progress::Done if scan.shared_work_exhausted() => break,
                     Progress::Done | Progress::Blocked(_) => turn += 1,
                     Progress::Yield => {}
                 }
@@ -243,7 +243,7 @@ fn ordered_paged_parents_cannot_decode_past_a_stalled_prefix() -> VortexResult<(
             }
             assert_eq!(actual, expected, "{mode:?} {n} {limit:?}");
             assert_eq!(scan.admission().ordered_bytes, 0);
-            assert!(scan.is_exhausted());
+            assert!(scan.shared_work_exhausted());
         }
     }
     for mode in [OrderMode::RowOrdered, OrderMode::Reverse] {

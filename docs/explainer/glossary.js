@@ -65,7 +65,6 @@
     "domain": ["row domain", "interface", "storage"],
     "grant": ["grant", "io", "io"],
     "run": ["run", "interface", "execution"],
-    "lease": ["lease", "execution", "execution"],
     "falsify": ["falsify", "plan", "planning"],
     "satisfy": ["satisfy", "plan", "planning"],
     "exact-statistic": ["exact statistic", "plan", "planning"],

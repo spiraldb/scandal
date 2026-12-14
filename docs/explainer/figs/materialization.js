@@ -6,7 +6,7 @@
   // over the kept zones; "decodes" is the values each step decodes. The date conjuncts are proved in on
   // the zones inside the year (chapter 6), so l_shipdate is decoded on the straddling zones only.
   // l_discount was decoded by its filter, so the projection decodes l_extendedprice alone.
-  Fig.mount("fig-lease-phases", function (ctx) {
+  Fig.mount("fig-morsel-phases", function (ctx) {
     var C = ctx.data.canon;
     var kept = C["q6.rows_kept"].v, afterDate = C["q6.rows_date"].v;
     var afterDisc = Math.round(afterDate * 3 / 11), out = C["q6.rows_out"].v;

@@ -41,8 +41,8 @@ impl Worker {
         discovery_guard: DiscoveryGuard,
         ahead: bool,
     ) -> VortexResult<()> {
-        self.ensure_satisfaction_len(&mut subtree.conjunct_satisfaction);
-        self.revalidate_satisfaction(&mut subtree.conjunct_satisfaction);
+        self.ensure_satisfaction_len(&mut subtree.satisfaction_by_slot);
+        self.revalidate_satisfaction(&mut subtree.satisfaction_by_slot);
         let range = subtree.subtree_context.row_placement.delivery();
         if self.is_past_limit_cutoff(range.start) {
             self.shared.telemetry.mark_cancelled_early();
@@ -97,7 +97,7 @@ impl Worker {
                         }
                     }
                     self.adopt_partition_run(Arc::new(
-                        run.with_satisfaction(subtree.conjunct_satisfaction)
+                        run.with_satisfaction(subtree.satisfaction_by_slot)
                             .bind_subtree(self.priority_order.as_ref()),
                     ));
                     return Ok(());
@@ -141,7 +141,7 @@ impl Worker {
                                 selection.live_rows.clone(),
                             );
                             self.poll_pending_node_slot(
-                                PendingNode::Delete {
+                                PendingNodeTask::Delete {
                                     subtree,
                                     discovery_guard,
                                     task,
@@ -168,7 +168,7 @@ impl Worker {
                             0
                         },
                         self.shared.output.order_buffer().is_some(),
-                        || self.has_unsatisfied_conjuncts(&subtree.conjunct_satisfaction),
+                        || self.has_unsatisfied_conjuncts(&subtree.satisfaction_by_slot),
                     );
                     match demand {
                         ZoneDemand::Descend => continue,
@@ -212,7 +212,7 @@ impl Worker {
                 | Plan::Dict { .. }
                 | Plan::List { .. }
                 | Plan::Nested(_) => {
-                    return self.start_payload(subtree, cache);
+                    return self.start_morsel(subtree, cache);
                 }
             }
         }
@@ -240,7 +240,7 @@ impl Worker {
             if !speculative {
                 let query = self.planner.lazy_scan_query(
                     lazy.dtype(),
-                    &subtree.conjunct_satisfaction,
+                    &subtree.satisfaction_by_slot,
                     !whole || !subtree.subtree_context.zone_rechecks.is_empty(),
                     &subtree.subtree_context.aggregates,
                 );
@@ -257,7 +257,7 @@ impl Worker {
                 LazyStep::Metadata
             };
             self.poll_pending_node_slot(
-                PendingNode::Lazy {
+                PendingNodeTask::Lazy {
                     subtree,
                     discovery_guard,
                     task,
@@ -279,7 +279,7 @@ impl Worker {
             }
             let demand = &mut subtree.subtree_context.aggregates;
             if let Some(requests) = self.planner.request.summary_requests(
-                self.planner.residuals(&subtree.conjunct_satisfaction),
+                self.planner.residuals(&subtree.satisfaction_by_slot),
                 pending_deletes,
             ) {
                 let mut summaries: Vec<_> = (0..requests.len())
@@ -330,7 +330,7 @@ impl Worker {
         }
         let query = self.planner.lazy_scan_query(
             lazy.dtype(),
-            &subtree.conjunct_satisfaction,
+            &subtree.satisfaction_by_slot,
             !whole || !subtree.subtree_context.zone_rechecks.is_empty(),
             &subtree.subtree_context.aggregates,
         );
@@ -356,7 +356,7 @@ impl Worker {
         let cache = if whole && !pending_deletes && subtree.subtree_context.aggregates.shared() {
             self.lazy_result_meta(
                 lazy,
-                &subtree.conjunct_satisfaction,
+                &subtree.satisfaction_by_slot,
                 &subtree.subtree_context,
             )
         } else {
@@ -373,7 +373,7 @@ impl Worker {
         };
         let task = self.spawn_lazy_task(lazy.clone(), query);
         self.poll_pending_node_slot(
-            PendingNode::Lazy {
+            PendingNodeTask::Lazy {
                 subtree,
                 discovery_guard,
                 task,

@@ -9,8 +9,8 @@
 <link rel="icon" href="assets/favicon.svg">
 <link rel="stylesheet" href="styles.css">
 <style>
-#fig-lease-phases rect[data-cell] { fill: var(--sp-surface-raised); stroke: var(--sp-edge); stroke-width: 1; }
-#fig-lease-phases .fig-legend { min-height: 1.5rem; }
+#fig-morsel-phases rect[data-cell] { fill: var(--sp-surface-raised); stroke: var(--sp-edge); stroke-width: 1; }
+#fig-morsel-phases .fig-legend { min-height: 1.5rem; }
 </style>
 </head>
 <body data-chapter="materialization">
@@ -65,8 +65,8 @@ Distributed
     <h2 id="counts">Decode counts</h2>
     <p>The <a href="plan.html#fig-zone-strip">date bounds</a> in the TPC-H Q6 layout let ScanDAL skip the date comparison in zones entirely inside the requested year. The discount test supplies one input to the product, so only extended price remains to be fetched for the surviving rows.</p>
   </section>
-  <figure class="fig" id="fig-lease-phases" data-fig="10.1" data-h="300" data-h-sm="360" data-illustrative>
-    <div class="fig-controls" role="group" aria-label="Lease step controls"></div>
+  <figure class="fig" id="fig-morsel-phases" data-fig="10.1" data-h="300" data-h-sm="360" data-illustrative>
+    <div class="fig-controls" role="group" aria-label="Morsel step controls"></div>
     <div class="fig-stage" role="group" aria-label="Q6 rows alive after each filter"></div>
     <div class="fig-readout" aria-live="polite"></div>
     <figcaption><span class="fig-num">Figure 10.1</span>Each filter leaves fewer rows for the next one. We keep the discount values after testing them because we need them again for the final multiplication.</figcaption>

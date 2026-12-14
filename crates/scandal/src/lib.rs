@@ -126,7 +126,7 @@ pub use probe::{
     SortedProbeProgress, SortedProbeState, SortedProbeStats,
 };
 pub use scan::{
-    ComputeResult, ComputeWork, DriveStep, Frontier, InlineExecutor, Lease, OrderMode,
+    ComputeResult, DriveStep, Frontier, InlineExecutor, IssuedCompute, Morsel, OrderMode,
     PriorityOrder, Progress, Scan, ScanBuilder, ScanOptions, ScanPlan, Step, Worker,
     WorkerExecutor, WorkerStats,
 };

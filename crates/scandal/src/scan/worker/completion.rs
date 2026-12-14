@@ -14,7 +14,7 @@ impl Worker {
         let mut progressed = false;
         let pending = match pending {
             PendingEvidence::Fields {
-                mut state,
+                mut execution,
                 order,
                 step,
                 mut active_rows,
@@ -33,20 +33,20 @@ impl Worker {
                                 &done.bounds,
                                 result?,
                                 &mut active_rows,
-                                &mut state.conjunct_satisfaction,
+                                &mut execution.satisfaction_by_slot,
                             ) {
-                                self.prune_lease(state);
+                                self.prune_morsel(execution);
                                 return Ok(true);
                             }
                         }
                     }
                 }
                 if tasks.is_empty() {
-                    self.advance_filter_step(state, order, step, active_rows, &carried_bufs)?;
+                    self.advance_filter_step(execution, order, step, active_rows, &carried_bufs)?;
                     return Ok(true);
                 }
                 PendingEvidence::Fields {
-                    state,
+                    execution,
                     order,
                     step,
                     active_rows,
@@ -75,7 +75,7 @@ impl Worker {
             }
         };
         self.slots
-            .push(PipelineSlot::PendingEvidence { pending, est_bytes });
+            .push(WorkerTask::PendingEvidence { pending, est_bytes });
         Ok(progressed)
     }
 
@@ -97,12 +97,12 @@ impl Worker {
         bounds: &ZoneBounds,
         progress: PruningEvidence,
         active_rows: &mut RowSet,
-        conjunct_satisfaction: &mut SatisfactionVec,
+        satisfaction_by_slot: &mut SatisfactionBySlot,
     ) -> bool {
         if progress.unchanged() {
             return !active_rows.is_empty();
         }
-        let decision = progress.finish(bounds, active_rows, conjunct_satisfaction);
+        let decision = progress.finish(bounds, active_rows, satisfaction_by_slot);
         self.record_evidence(&decision, false);
         *active_rows = decision.candidate_rows;
         if active_rows.is_empty() && decision.dynamic_zones_pruned != 0 {

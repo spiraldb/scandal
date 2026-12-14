@@ -1,23 +1,23 @@
-//! Only the handoff to a host creates a completion obligation. Its owner
-//! is the issuing worker, even when another worker originally planned it.
+//! Each issued task carries a completion obligation owned by the issuing worker,
+//! even when a different worker originally planned it.
 use std::fmt;
 use std::sync::{Arc, Weak};
 
 use vortex_array::ExecutionCtx;
 use vortex_error::{VortexError, VortexResult, vortex_err};
 
-use super::{Computed, ReadyCompute};
+use super::{ComputeOutput, ReadyCompute};
 use crate::budget::segment_budget::ConsumerTurn;
 use crate::scan::driver::{DeferredTurn, Work};
 use crate::sync::Callbacks;
 
 // The worker and its outstanding tickets are the only strong references.
 // Keep this private. Workers can be retired and their host IDs reused.
-struct Origin {
+struct ComputeOrigin {
     run: Weak<Work>,
 }
 
-impl Origin {
+impl ComputeOrigin {
     fn abandon(&self) {
         let _callbacks = Callbacks::enter();
         if let Some(run) = self.run.upgrade() {
@@ -26,11 +26,11 @@ impl Origin {
     }
 }
 
-pub(in crate::scan) struct Issuer(Arc<Origin>);
+pub(in crate::scan) struct ComputeIssuer(Arc<ComputeOrigin>);
 
-impl Issuer {
+impl ComputeIssuer {
     pub(in crate::scan) fn new(run: &Arc<Work>) -> Self {
-        Self(Arc::new(Origin {
+        Self(Arc::new(ComputeOrigin {
             run: Arc::downgrade(run),
         }))
     }
@@ -45,35 +45,35 @@ impl Issuer {
         }
     }
 
-    pub(in crate::scan) fn issue(&self, task: ReadyCompute) -> ComputeWork {
-        ComputeWork {
+    pub(in crate::scan) fn issue(&self, ready: ReadyCompute) -> IssuedCompute {
+        IssuedCompute {
             ticket: Ticket {
                 origin: Some(Arc::clone(&self.0)),
                 input: None,
             },
-            task,
+            ready,
         }
     }
 
-    pub(in crate::scan) fn accept(&self, mut result: ComputeResult) -> VortexResult<Computed> {
+    pub(in crate::scan) fn accept(&self, mut result: ComputeResult) -> VortexResult<ComputeOutput> {
         if !result
             .ticket
             .origin
             .as_ref()
             .is_some_and(|origin| Arc::ptr_eq(origin, &self.0))
         {
-            drop(result.value);
+            drop(result.output);
             return Err(result
                 .ticket
                 .fail(vortex_err!("compute result belongs to a different worker")));
         }
         result.ticket.origin.take();
-        Ok(result.value)
+        Ok(result.output)
     }
 }
 
 struct Ticket {
-    origin: Option<Arc<Origin>>,
+    origin: Option<Arc<ComputeOrigin>>,
     input: Option<Arc<DeferredTurn>>,
 }
 
@@ -88,11 +88,11 @@ impl Ticket {
         cause
     }
 
-    fn finish(mut self, result: VortexResult<Computed>) -> VortexResult<ComputeResult> {
+    fn finish(mut self, result: VortexResult<ComputeOutput>) -> VortexResult<ComputeResult> {
         match result {
-            Ok(value) => Ok(ComputeResult {
+            Ok(output) => Ok(ComputeResult {
                 ticket: self,
-                value,
+                output,
             }),
             Err(error) => Err(self.fail(error)),
         }
@@ -112,20 +112,22 @@ impl Drop for Ticket {
 /// On a local execution error poll the issuing worker for the scan outcome.
 /// A concurrent LIMIT can close input while committed output remains.
 #[must_use]
-pub struct ComputeWork {
+pub struct IssuedCompute {
     // Releasing the ticket can synchronously wake a memory waiter.
     // Discard the task's inputs before relinquishing its consumer turn.
-    task: ReadyCompute,
+    ready: ReadyCompute,
     ticket: Ticket,
 }
 
-impl fmt::Debug for ComputeWork {
+impl fmt::Debug for IssuedCompute {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.task.fmt(f)
+        f.debug_struct("IssuedCompute")
+            .field("ready", &self.ready)
+            .finish_non_exhaustive()
     }
 }
 
-impl ComputeWork {
+impl IssuedCompute {
     pub(in crate::scan) fn handoff(&mut self, run: &Work, turn: Option<ConsumerTurn>) {
         // Nested projections and aggregates may retain host memory through
         // encoded arrays even when they have no raw buffers.
@@ -134,29 +136,29 @@ impl ComputeWork {
 
     /// Whether execution can unlock another I/O wave.
     pub const fn unlocks_io(&self) -> bool {
-        self.task.unlocks_io()
+        self.ready.unlocks_io()
     }
 
-    /// Logical starting row of the lease.
+    /// Logical starting row of the morsel.
     pub const fn row_start(&self) -> u64 {
-        self.task.row_start()
+        self.ready.row_start()
     }
 
     /// Execute using the scan's session.
     pub fn execute(self) -> VortexResult<ComputeResult> {
-        self.ticket.finish(self.task.execute())
+        self.ticket.finish(self.ready.execute())
     }
 
     /// Execute with a reusable context.
     pub fn execute_with(self, ctx: &mut ExecutionCtx) -> VortexResult<ComputeResult> {
-        self.ticket.finish(self.task.execute_with(ctx))
+        self.ticket.finish(self.ready.execute_with(ctx))
     }
 }
 
 /// A completed operation awaiting [`crate::scan::Worker::complete`].
 #[must_use]
 pub struct ComputeResult {
-    value: Computed,
+    output: ComputeOutput,
     ticket: Ticket,
 }
 

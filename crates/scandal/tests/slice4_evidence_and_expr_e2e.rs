@@ -922,11 +922,11 @@ impl scandal::plan::NestedNode for AsyncStructNestedNode {
 fn multi_child_concat_bare_leaf_and_nested_never_skip_filter_conjuncts() -> VortexResult<()> {
     let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
 
-    // 1. Multi-child `Plan::RowSequence` wrapped in `Plan::Deleted` (enters `start_lease` directly as a
-    //    `Lease` whose `.plan` IS a 2-child `Plan::RowSequence`!) with `WHERE x > 15`:
+    // A stored delete mask wraps the two children. Each surviving child must
+    // still apply the residual predicate WHERE x > 15.
     let sched = Arc::new(IoScheduler::new(IoLimits::default(), None));
     let obj = sched.register(ObjectSpec::new(
-        ObjectIdentity::named("mem://concat_lease"),
+        ObjectIdentity::named("mem://concat_morsel"),
         4_096,
         None,
         Some(4_096),
@@ -977,7 +977,7 @@ fn multi_child_concat_bare_leaf_and_nested_never_skip_filter_conjuncts() -> Vort
         }),
     });
     let concat_plan = Plan::from_partitions(struct_dt.clone(), vec![ch0, ch1]);
-    // Wrapping in `Plan::Deleted` forces `expand_scout_step` to push a single `Lease` holding `Plan::RowSequence`!
+    // Traversal must propagate visibility across the partition boundary.
     let wrapped_concat = Arc::new(Plan::Deleted {
         data: concat_plan,
         deletes: Arc::new(scandal::split::ResolvedDeleteSource::new(RowSet::empty())),
@@ -1009,7 +1009,7 @@ fn multi_child_concat_bare_leaf_and_nested_never_skip_filter_conjuncts() -> Vort
     assert_eq!(
         got_concat,
         vec![200, 300],
-        "Multi-child Plan::RowSequence inside a Lease MUST NOT skip filter conjuncts!"
+        "A partitioned plan must preserve residual predicates"
     );
 
     // 2. Bare `Plan::Leaf` (both primitive root AND `DType::Struct` root with 2-column predicate `x > y`):
@@ -1135,7 +1135,7 @@ fn async_and_failing_delete_source_never_drop_deletes_or_errors() -> VortexResul
     let bp = Arc::new(Blueprint::project_all(&prim_dt, None));
 
     // 1. Async `DeleteSource` (`Poll::Pending` on poll #1 until `IoScheduler` completes DV fetch,
-    //    then returns deleted rows `{1, 3}`) — tested in BOTH Scout AND Lease (`Deleted(Deleted)`) paths!
+    //    then returns deleted rows `{1, 3}`) — exercise both single and nested delete wrappers.
     let sched1 = Arc::new(IoScheduler::new(IoLimits::default(), None));
     let obj_data = sched1.register(ObjectSpec::new(
         ObjectIdentity::named("mem://del_data"),
@@ -1150,7 +1150,7 @@ fn async_and_failing_delete_source_never_drop_deletes_or_errors() -> VortexResul
         Some(4_096),
     ));
     let obj_dv2 = sched1.register(ObjectSpec::new(
-        ObjectIdentity::named("mem://puffin_dv_lease"),
+        ObjectIdentity::named("mem://puffin_dv_morsel"),
         4_096,
         None,
         Some(4_096),
@@ -1188,7 +1188,7 @@ fn async_and_failing_delete_source_never_drop_deletes_or_errors() -> VortexResul
     assert_eq!(
         got_ok,
         vec![100, 300, 500],
-        "Async DeleteSource in both Scout and Lease paths MUST exclude deleted rows 1 and 3!"
+        "Async DeleteSource under both wrapper arrangements MUST exclude deleted rows 1 and 3!"
     );
 
     // 2. Failing `DeleteSource` (`Poll::Ready(Err)`) -> MUST return `Err` and emit 0 rows!

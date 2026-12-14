@@ -46,7 +46,7 @@ fn first_ready_can_progress_under_memory_pressure_without_another_open() {
         )
         .unwrap();
     assert!(!choice.allow_file);
-    assert_eq!(choice.purpose(ReadyRegion), Ok(FirstReady));
+    assert_eq!(choice.purpose(ReadySubtree), Ok(FirstReady));
     scheduler.saw_payload = true;
     let choice = scheduler
         .choose(&turn, pending(1 << 16), QUERY, RESOURCES, || false)
@@ -132,7 +132,7 @@ fn a_footer_claim_can_reorder_contributions_even_before_payload_admission() {
 }
 
 #[test]
-fn pending_payloads_spend_the_task_window_while_opens_keep_their_own_allowance() {
+fn pending_morsels_spend_the_task_window_while_opens_keep_their_own_allowance() {
     let scheduler = RunScheduler {
         saw_payload: true,
         ..Default::default()

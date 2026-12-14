@@ -144,11 +144,11 @@ async fn wait_for_transition(waiter: Waiter, trigger: impl FnOnce()) {
 
 async fn collect(mut worker: Worker, role: Rendezvous) -> Vec<ArrayRef> {
     let mut batches = Vec::new();
-    // Hold the sole flat lease until the other worker has actually registered a
+    // Hold the sole flat morsel until the other worker has actually registered a
     // waker on the order buffer. No sleep or scheduler timing decides this race.
     match role {
         Rendezvous::Producer(claimed, registered) => {
-            let Step::Compute(work) = worker.poll().expect("claim flat lease") else {
+            let Step::Compute(work) = worker.poll().expect("claim flat morsel") else {
                 panic!("expected flat decode");
             };
             claimed.send(()).expect("peer alive");
@@ -157,9 +157,9 @@ async fn collect(mut worker: Worker, role: Rendezvous) -> Vec<ArrayRef> {
             batches.extend(worker.complete(result).expect("publish"));
         }
         Rendezvous::Peer(claimed, registered) => {
-            claimed.await.expect("producer claimed lease");
+            claimed.await.expect("producer claimed morsel");
             let Step::Blocked(waiter) = worker.poll().expect("poll peer") else {
-                panic!("expected peer to block behind the held lease");
+                panic!("expected peer to block behind the held morsel");
             };
             wait_for_transition(waiter, || registered.send(()).expect("producer alive")).await;
         }

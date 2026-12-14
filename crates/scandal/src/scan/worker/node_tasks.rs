@@ -1,4 +1,4 @@
-//! Start format operations and route their decoded arrays to the waiting lease.
+//! Start format operations and route their decoded arrays to the waiting morsel.
 
 use vortex_error::vortex_bail;
 
@@ -164,7 +164,7 @@ impl Worker {
     #[expect(clippy::too_many_arguments)]
     pub(super) fn apply_nested_filter(
         &mut self,
-        state: &mut LeaseState,
+        execution: &mut MorselExecution,
         c_idx: usize,
         generation: Option<u64>,
         active_rows: &RowSet,
@@ -182,7 +182,7 @@ impl Worker {
             .bindings
             .ewma
             .record(c_idx, next_active.len(), active_rows.len().max(1), 0);
-        if let Some(slot) = state.conjunct_satisfaction.get_mut(c_idx) {
+        if let Some(slot) = execution.satisfaction_by_slot.get_mut(c_idx) {
             *slot = ConjunctSatisfaction::satisfied_for(generation);
         }
         next_active
@@ -223,31 +223,36 @@ impl Worker {
     /// the same phase as a completed physical read and recheck its inputs.
     pub(super) fn submit_nested(
         &mut self,
-        state: LeaseState,
-        bufs: &ReadBuffers,
+        execution: MorselExecution,
+        buffers: &ReadBuffers,
         uncached: Vec<PendingNestedNode>,
-        phase: LeasePhase,
+        resume_point: MorselResumePoint,
     ) -> VortexResult<()> {
-        let pending = PendingNode::LeaseNested {
-            state,
-            carried_bufs: bufs.clone(),
+        let pending = PendingNodeTask::MorselNested {
+            execution,
+            carried_bufs: buffers.clone(),
             tasks: self.spawn_nested_tasks(uncached),
-            phase,
+            resume_point,
         };
-        self.poll_pending_node_slot(pending, bufs.total_bytes())?;
+        self.poll_pending_node_slot(pending, buffers.total_bytes())?;
         Ok(())
     }
 
-    pub(super) fn queue_decode(&mut self, state: LeaseState, bufs: ReadBuffers, kind: ComputeKind) {
-        let est_bytes = bufs.total_bytes();
-        let work = ReadyCompute::new(false, self.lease_runtime(), state, bufs, kind);
+    pub(super) fn queue_decode(
+        &mut self,
+        execution: MorselExecution,
+        buffers: ReadBuffers,
+        operation: MorselOperation,
+    ) {
+        let est_bytes = buffers.total_bytes();
+        let work = ReadyCompute::new(self.compute_snapshot(), execution, buffers, operation);
         self.push_ready_compute(work, est_bytes);
     }
 }
 
 // Local format work follows the continuation, unlike a stealable payload.
 // Visit every sibling because each may have stopped at a different read.
-impl PipelineSlot {
+impl WorkerTask {
     pub(super) fn sponsor(&self, wait: &Arc<InputWait>) -> bool {
         match self {
             Self::PendingEvidence { pending, .. } => match pending {
@@ -260,12 +265,12 @@ impl PipelineSlot {
                     active
                 }
             },
-            Self::PendingNode { pending, .. } => match pending {
-                PendingNode::Delete { task, .. } => task.sponsor(wait),
-                PendingNode::Lazy { task, .. } => task.sponsor(wait),
-                PendingNode::NestedFilter { task, .. } => task.sponsor(wait),
-                PendingNode::UnnestElemZones { task, .. } => task.sponsor(wait),
-                PendingNode::LeaseNested { tasks, .. } => {
+            Self::PendingNodeTask { pending, .. } => match pending {
+                PendingNodeTask::Delete { task, .. } => task.sponsor(wait),
+                PendingNodeTask::Lazy { task, .. } => task.sponsor(wait),
+                PendingNodeTask::NestedFilter { task, .. } => task.sponsor(wait),
+                PendingNodeTask::UnnestElemZones { task, .. } => task.sponsor(wait),
+                PendingNodeTask::MorselNested { tasks, .. } => {
                     let mut active = false;
                     for (_, task) in tasks {
                         active |= task.sponsor(wait);

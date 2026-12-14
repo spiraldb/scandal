@@ -54,7 +54,7 @@ fn ordered_groups_survive_independent_partitioning_and_filtering() -> VortexResu
                 for peers in [1, 3] {
                     let scan = Scan::builder(Arc::clone(&plan), request.clone(), mode)?
                         .with_expected_workers(peers)
-                        .start_segments(widths.into_iter())?;
+                        .start_segmented_output(widths.into_iter())?;
                     let mut ctx = ExecutionCtx::new(scan.session().clone());
                     let mut actual = Vec::new();
                     for batch in host.run(&scan, (0..peers).map(|_| Rendezvous::Solo).collect()) {
@@ -81,14 +81,14 @@ fn ordered_groups_survive_independent_partitioning_and_filtering() -> VortexResu
 }
 
 #[test]
-fn one_lease_keeps_its_remaining_segments_available_to_a_replacement_worker() -> VortexResult<()> {
+fn one_morsel_keeps_its_remaining_segments_available_to_a_replacement_worker() -> VortexResult<()> {
     let width = 65_536;
     let scan = Scan::builder(
         RowIdLeaf::new(0, width).into_plan(),
         ScanSpec::new(Arc::new(Blueprint::project_all(&ID, None))),
         OrderMode::Reverse,
     )?
-    .start_segments((0..width).map(|_| 1))?;
+    .start_segmented_output((0..width).map(|_| 1))?;
     let mut ctx = ExecutionCtx::new(scan.session().clone());
     for position in 0..3 {
         let mut worker = scan.worker();
@@ -104,7 +104,7 @@ fn one_lease_keeps_its_remaining_segments_available_to_a_replacement_worker() ->
             &[width - 1 - position]
         );
         drop(worker);
-        assert!(!scan.is_exhausted());
+        assert!(!scan.shared_work_exhausted());
         assert!(scan.has_unclaimed_work());
         assert_eq!(
             scan.unclaimed_work(),
@@ -114,7 +114,7 @@ fn one_lease_keeps_its_remaining_segments_available_to_a_replacement_worker() ->
         assert!(scan.admission().ordered_bytes > 0);
     }
     scan.cancel();
-    assert!(scan.is_exhausted());
+    assert!(scan.shared_work_exhausted());
     assert_eq!(scan.admission().ordered_bytes, 0);
     Ok(())
 }

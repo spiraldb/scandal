@@ -25,11 +25,11 @@ use crate::cache::{
 };
 use crate::plan::{BoundExpression, ConjunctSatisfaction, LazyNode, Plan, ReadBuffers, RowSet};
 use crate::scan::ScanAggState;
-use crate::scan::compute::{LeaseState, PendingResultCacheMeta};
-use crate::scan::frontier::{SatisfactionVec, SourcePosition, SubtreeContext};
+use crate::scan::compute::{MorselExecution, PendingResultCacheMeta};
+use crate::scan::frontier::{SourcePosition, SubtreeContext};
 use crate::split::WindowedPlan;
 
-use super::{DiscoveryGuard, PendingNode, PendingSubtree, PipelineSlot, Worker};
+use super::{DiscoveryGuard, PendingNodeTask, PendingSubtree, Worker, WorkerTask};
 
 pub(super) struct ActiveKvLookup {
     fut: BoxFuture<'static, Option<ByteBuffer>>,
@@ -39,7 +39,10 @@ pub(super) struct ActiveKvLookup {
 impl ActiveKvLookup {
     #[inline]
     pub(super) const fn is_scout_lazy(&self) -> bool {
-        matches!(self.continuation, KvLookupContinuation::LazyResult { .. })
+        matches!(
+            self.continuation,
+            KvLookupContinuation::SubtreeResult { .. }
+        )
     }
 }
 
@@ -53,18 +56,18 @@ impl fmt::Debug for ActiveKvLookup {
 
 #[derive(Debug)]
 pub(super) enum KvLookupContinuation {
-    LazyResult {
+    SubtreeResult {
         subtree: PendingSubtree,
         discovery_guard: DiscoveryGuard,
         query: crate::format::Region,
         meta: PendingResultCacheMeta,
     },
-    LeaseResult {
-        state: LeaseState,
+    MorselResult {
+        execution: MorselExecution,
         meta: PendingResultCacheMeta,
     },
-    LeaseFilterBitmap {
-        state: LeaseState,
+    MorselFilterBitmap {
+        execution: MorselExecution,
         order: Vec<usize>,
         step: usize,
         c_idx: usize,
@@ -142,7 +145,7 @@ impl Worker {
     /// enclosing evidence state not encoded in `unsatisfied_exprs`).
     pub(super) fn collect_unsatisfied_static_conjuncts(
         &self,
-        conjunct_satisfaction: &[ConjunctSatisfaction],
+        satisfaction_by_slot: &[ConjunctSatisfaction],
     ) -> Option<Vec<BoundExpression>> {
         let mut out = Vec::new();
         for (idx, conj) in self
@@ -153,7 +156,7 @@ impl Worker {
             .iter()
             .enumerate()
         {
-            match conjunct_satisfaction.get(idx) {
+            match satisfaction_by_slot.get(idx) {
                 Some(ConjunctSatisfaction::All) => {}
                 Some(ConjunctSatisfaction::AllAtGen(_))
                 | Some(ConjunctSatisfaction::Partial(_)) => return None,
@@ -200,7 +203,7 @@ impl Worker {
         let active = Self::spawn_kv_lookup(
             &kv,
             meta.key,
-            KvLookupContinuation::LazyResult {
+            KvLookupContinuation::SubtreeResult {
                 subtree,
                 discovery_guard,
                 query,
@@ -212,12 +215,12 @@ impl Worker {
     }
 
     /// Computes Tier-2 (`ScanResult` / `AggregatePartial`) store metadata for a `Plan::Lazy` node
-    /// even when lookup was skipped by policy (`SecondHitPolicy`), so single-lease `LazyNode`s
+    /// even when lookup was skipped by policy (`SecondHitPolicy`), so single-morsel `LazyNode`s
     /// whose inner expanded plan omits `cache_identity()` still record/populate Tier 2!
     pub(super) fn lazy_result_meta(
         &self,
         lazy: &Arc<dyn LazyNode>,
-        conjunct_satisfaction: &[ConjunctSatisfaction],
+        satisfaction_by_slot: &[ConjunctSatisfaction],
         subtree_context: &SubtreeContext,
     ) -> Option<PendingResultCacheMeta> {
         let _ = self.kv_cache.as_ref()?;
@@ -228,7 +231,7 @@ impl Worker {
             return None;
         }
         let plan_id = lazy.cache_identity()?;
-        let unsatisfied = self.collect_unsatisfied_static_conjuncts(conjunct_satisfaction)?;
+        let unsatisfied = self.collect_unsatisfied_static_conjuncts(satisfaction_by_slot)?;
         let root_dt = self
             .planner
             .request
@@ -251,39 +254,32 @@ impl Worker {
         })
     }
 
-    /// Attempts a Tier-2 (`ScanResult` / `AggregatePartial`) lookup at `start_payload` once
-    /// `Plan::Deleted`, `Plan::Indexed`, and `Plan::Lazy` wrappers have been unwrapped.
-    ///
-    /// Returns `Ok(true)` if handled (either hit or parked on async `ActiveKvLookup`), or
-    /// `Ok(false)` on synchronous miss (populating `state.pending_result_cache` when eligible).
-    pub(super) fn try_start_lease_kv_lookup(
-        &mut self,
-        state: &mut LeaseState,
-    ) -> VortexResult<bool> {
-        let Some(kv) = self.kv_cache.clone() else {
-            return Ok(false);
-        };
-        let lease = &state.lease;
-        let whole_input = !lease.subtree_context.partitioned
-            && lease.row_range() == (0..lease.plan.row_count())
-            && lease.live_rows.len() == lease.plan.row_count();
-        if !self.cacheable_result(Some(lease.live_rows.len()), whole_input)
+    /// Borrow a morsel to decide whether to look up a result. The caller moves
+    /// execution into a continuation only after the policy admits the lookup.
+    pub(super) fn morsel_lookup(
+        &self,
+        execution: &mut MorselExecution,
+    ) -> Option<(Arc<ScanKvCache>, PendingResultCacheMeta)> {
+        let kv = self.kv_cache.as_ref()?;
+        let morsel = &execution.morsel;
+        let whole_input = !morsel.subtree_context.partitioned
+            && morsel.delivery_row_range() == (0..morsel.plan.row_count())
+            && morsel.live_rows.len() == morsel.plan.row_count();
+        if !self.cacheable_result(Some(morsel.live_rows.len()), whole_input)
             || self
                 .shared
                 .bindings
-                .crosses_segment(&state.lease.row_range())
-            || lease.subtree_context.query_restricted
-            || state.lease.has_opaque_deletes
+                .crosses_segment(&execution.morsel.delivery_row_range())
+            || morsel.subtree_context.query_restricted
+            || execution.morsel.has_opaque_deletes
         {
-            return Ok(false);
+            return None;
         }
-        let Some(mut plan_id) = state.lease.plan.cache_identity() else {
-            return Ok(false);
-        };
-        let plan_rows = state.lease.plan.row_count();
-        if state.lease.live_rows.len() < plan_rows {
+        let mut plan_id = execution.morsel.plan.cache_identity()?;
+        let plan_rows = execution.morsel.plan.row_count();
+        if execution.morsel.live_rows.len() < plan_rows {
             let live_digest =
-                CanonicalFingerprint::delete_rowset_digest(&state.lease.live_rows, true);
+                CanonicalFingerprint::delete_rowset_digest(&execution.morsel.live_rows, true);
             let combined_digest = match plan_id.delete_digest {
                 None => live_digest,
                 Some(existing) => {
@@ -297,35 +293,30 @@ impl Worker {
             plan_id = plan_id.with_delete_digest(combined_digest);
         }
 
-        let Some(unsatisfied) =
-            self.collect_unsatisfied_static_conjuncts(&state.conjunct_satisfaction)
-        else {
-            return Ok(false);
-        };
+        let unsatisfied =
+            self.collect_unsatisfied_static_conjuncts(&execution.satisfaction_by_slot)?;
         let root_dt = self
             .planner
             .request
             .blueprint()
             .root_dtype()
-            .unwrap_or_else(|| state.lease.plan.dtype());
-        let Some(key) = CanonicalFingerprint::scan_result_key(
+            .unwrap_or_else(|| execution.morsel.plan.dtype());
+        let key = CanonicalFingerprint::scan_result_key(
             &plan_id,
             &unsatisfied,
             self.planner.request.blueprint(),
             root_dt,
-        ) else {
-            return Ok(false);
-        };
+        )?;
 
-        let object_rtt_ns = self.resolve_object_rtt_ns(&plan_id, Some(&state.lease.plan));
+        let object_rtt_ns = self.resolve_object_rtt_ns(&plan_id, Some(&execution.morsel.plan));
         let has_version_token = plan_id.has_version_token();
-        let rows_scanned = state.lease.live_rows.len();
+        let rows_scanned = execution.morsel.live_rows.len();
         let meta = PendingResultCacheMeta {
             key,
             has_version_token,
             object_rtt_ns,
             rows_scanned,
-            storage_bytes_read: state.storage_bytes_read,
+            storage_bytes_read: execution.storage_bytes_read,
         };
 
         let ctx = CacheLookupCtx {
@@ -335,31 +326,11 @@ impl Worker {
             has_version_token,
         };
         if !kv.should_lookup(&ctx) {
-            state.pending_result_cache = Some(meta);
-            return Ok(false);
+            execution.pending_result_cache = Some(meta);
+            return None;
         }
 
-        let taken_state = std::mem::replace(
-            state,
-            LeaseState::new(
-                crate::scan::frontier::Lease::new(
-                    0..0,
-                    RowSet::empty(),
-                    Arc::clone(&state.lease.plan),
-                ),
-                SatisfactionVec::new(),
-            ),
-        );
-        let active = Self::spawn_kv_lookup(
-            &kv,
-            key,
-            KvLookupContinuation::LeaseResult {
-                state: taken_state,
-                meta,
-            },
-        );
-        let _ = self.poll_pending_kv_slot(active, 0)?;
-        Ok(true)
+        Some((Arc::clone(kv), meta))
     }
 
     /// Computes the Tier-1 (`PredicateBitmap`) store metadata for static conjunct `c_idx` ONLY
@@ -367,7 +338,7 @@ impl Worker {
     /// plan.row_count()`), guaranteeing pre-narrowed bitmaps are NEVER stored!
     pub(super) fn build_filter_bitmap_store_meta(
         &self,
-        state: &LeaseState,
+        execution: &MorselExecution,
         c_idx: usize,
         eval_rows: &RowSet,
         is_partial: bool,
@@ -377,23 +348,23 @@ impl Worker {
         if is_partial || self.planner.has_any_dynamic_conjunct() {
             return None;
         }
-        let plan_rows = state.lease.plan.row_count();
+        let plan_rows = execution.morsel.plan.row_count();
         if plan_rows == 0 || eval_rows.len() != plan_rows {
             return None;
         }
-        let base_plan_id = Self::raw_plan_identity_without_deletes(&state.lease.plan)?;
+        let base_plan_id = Self::raw_plan_identity_without_deletes(&execution.morsel.plan)?;
         let root_dt = self
             .planner
             .request
             .blueprint()
             .root_dtype()
-            .unwrap_or_else(|| state.lease.plan.dtype());
+            .unwrap_or_else(|| execution.morsel.plan.dtype());
         let pred_key = CanonicalFingerprint::conjunct_key(
             &base_plan_id,
             &self.planner.request.blueprint().conjuncts[c_idx].eval,
             root_dt,
         )?;
-        let object_rtt_ns = self.resolve_object_rtt_ns(&base_plan_id, Some(&state.lease.plan));
+        let object_rtt_ns = self.resolve_object_rtt_ns(&base_plan_id, Some(&execution.morsel.plan));
         Some(PendingResultCacheMeta {
             key: pred_key,
             has_version_token: base_plan_id.has_version_token(),
@@ -405,7 +376,7 @@ impl Worker {
 
     /// Extracts the underlying physical [`PlanCacheIdentity`] WITHOUT delete-mask digests so a
     /// full-plan `0..plan.row_count()` Tier-1 `PredicateBitmap` can be intersected cleanly with
-    /// any current `state.live_rows` (including deleted rows) across queries!
+    /// any current `execution.morsel.live_rows` (including deleted rows) across queries!
     fn raw_plan_identity_without_deletes(plan: &Plan) -> Option<PlanCacheIdentity> {
         let mut id = match plan {
             Plan::Struct { fields, .. } => fields.cache_identity(),
@@ -420,76 +391,42 @@ impl Worker {
         Some(id)
     }
 
-    /// Probes Tier-1 (`PredicateBitmap`) before submitting filter I/O for static conjunct `c_idx`.
-    /// Returns `Ok(true)` if a lookup was launched (and either completed or parked in `self.slots`).
-    pub(super) fn try_start_filter_bitmap_kv_lookup(
-        &mut self,
-        state: &mut LeaseState,
-        order: &[usize],
-        step: usize,
+    /// Record the attempt even when policy bypasses the cache.
+    pub(super) fn bitmap_lookup(
+        &self,
+        execution: &mut MorselExecution,
         c_idx: usize,
-        active_rows: &RowSet,
-        bufs: &ReadBuffers,
-    ) -> VortexResult<bool> {
-        let Some(kv) = self.kv_cache.clone() else {
-            return Ok(false);
-        };
-        if self.planner.has_any_dynamic_conjunct() || state.kv_probed_conjuncts.contains(&c_idx) {
-            return Ok(false);
+    ) -> Option<(Arc<ScanKvCache>, CacheKey)> {
+        let kv = self.kv_cache.as_ref()?;
+        if self.planner.has_any_dynamic_conjunct() || execution.kv_probed_conjuncts.contains(&c_idx)
+        {
+            return None;
         }
-        let Some(base_plan_id) = Self::raw_plan_identity_without_deletes(&state.lease.plan) else {
-            return Ok(false);
-        };
+        let base_plan_id = Self::raw_plan_identity_without_deletes(&execution.morsel.plan)?;
         let root_dt = self
             .planner
             .request
             .blueprint()
             .root_dtype()
-            .unwrap_or_else(|| state.lease.plan.dtype());
-        let Some(pred_key) = CanonicalFingerprint::conjunct_key(
+            .unwrap_or_else(|| execution.morsel.plan.dtype());
+        let pred_key = CanonicalFingerprint::conjunct_key(
             &base_plan_id,
             &self.planner.request.blueprint().conjuncts[c_idx].eval,
             root_dt,
-        ) else {
-            return Ok(false);
-        };
-        let object_rtt_ns = self.resolve_object_rtt_ns(&base_plan_id, Some(&state.lease.plan));
+        )?;
+        let object_rtt_ns = self.resolve_object_rtt_ns(&base_plan_id, Some(&execution.morsel.plan));
         let ctx = CacheLookupCtx {
             namespace: CacheNamespace::PredicateBitmap,
             object_rtt_ns,
-            row_count: state.lease.plan.row_count(),
+            row_count: execution.morsel.plan.row_count(),
             has_version_token: base_plan_id.has_version_token(),
         };
-        state.kv_probed_conjuncts.push(c_idx);
+        execution.kv_probed_conjuncts.push(c_idx);
         if !kv.should_lookup(&ctx) {
-            return Ok(false);
+            return None;
         }
 
-        let taken_state = std::mem::replace(
-            state,
-            LeaseState::new(
-                crate::scan::frontier::Lease::new(
-                    0..0,
-                    RowSet::empty(),
-                    Arc::clone(&state.lease.plan),
-                ),
-                SatisfactionVec::new(),
-            ),
-        );
-        let active = Self::spawn_kv_lookup(
-            &kv,
-            pred_key,
-            KvLookupContinuation::LeaseFilterBitmap {
-                state: taken_state,
-                order: order.to_vec(),
-                step,
-                c_idx,
-                active_rows: active_rows.clone(),
-                carried_bufs: bufs.clone(),
-            },
-        );
-        let _ = self.poll_pending_kv_slot(active, bufs.total_bytes())?;
-        Ok(true)
+        Some((Arc::clone(kv), pred_key))
     }
 
     pub(super) fn poll_pending_kv_slot(
@@ -504,7 +441,7 @@ impl Worker {
         match pending.fut.as_mut().poll(&mut cx) {
             Poll::Pending => {
                 self.slots
-                    .push(PipelineSlot::PendingKv { pending, est_bytes });
+                    .push(WorkerTask::PendingKv { pending, est_bytes });
                 Ok(waiter.has_advanced())
             }
             Poll::Ready(hit_opt) => {
@@ -520,7 +457,7 @@ impl Worker {
         hit_opt: Option<ByteBuffer>,
     ) -> VortexResult<()> {
         match continuation {
-            KvLookupContinuation::LazyResult {
+            KvLookupContinuation::SubtreeResult {
                 subtree,
                 discovery_guard,
                 query,
@@ -540,7 +477,7 @@ impl Worker {
                 };
                 let task = self.spawn_lazy_task(lazy.clone(), query);
                 self.poll_pending_node_slot(
-                    PendingNode::Lazy {
+                    PendingNodeTask::Lazy {
                         subtree,
                         discovery_guard,
                         step: super::LazyStep::Expand(Some(meta)),
@@ -550,21 +487,24 @@ impl Worker {
                 )?;
                 Ok(())
             }
-            KvLookupContinuation::LeaseResult { mut state, meta } => {
+            KvLookupContinuation::MorselResult {
+                mut execution,
+                meta,
+            } => {
                 if let Some(bytes) = hit_opt
                     && self.try_apply_cached_subtree_result(
-                        state.lease.row_range(),
-                        &state.lease.subtree_context.position,
+                        execution.morsel.delivery_row_range(),
+                        &execution.morsel.subtree_context.position,
                         bytes,
                     )?
                 {
                     return Ok(());
                 }
-                state.pending_result_cache = Some(meta);
-                self.continue_lease_after_kv_miss(state)
+                execution.pending_result_cache = Some(meta);
+                self.continue_morsel_after_kv_miss(execution)
             }
-            KvLookupContinuation::LeaseFilterBitmap {
-                mut state,
+            KvLookupContinuation::MorselFilterBitmap {
+                mut execution,
                 order,
                 step,
                 c_idx,
@@ -583,10 +523,10 @@ impl Worker {
                         .unwrap_or(0);
                     self.shared.bindings.ewma.record(c_idx, 0, 100, sel_ppm);
                     if next_rows.is_empty() {
-                        let row_range = state.lease.row_range();
-                        let result_cache = state.pending_result_cache.take();
+                        let row_range = execution.morsel.delivery_row_range();
+                        let result_cache = execution.pending_result_cache.take();
                         drop(carried_bufs);
-                        drop(state);
+                        drop(execution);
                         if let Some(rc) = result_cache {
                             self.maybe_enqueue_empty_result_cache(rc);
                         }
@@ -596,17 +536,18 @@ impl Worker {
                     if next_rows.len() < prev_len {
                         let keep_mask =
                             crate::scan::compute::subset_positional_mask(&active_rows, &next_rows);
-                        state
-                            .selection
-                            .col_cache
-                            .narrow_rows(&active_rows, &next_rows, &keep_mask);
+                        execution.decode_cache.col_cache.narrow_rows(
+                            &active_rows,
+                            &next_rows,
+                            &keep_mask,
+                        );
                     }
                     active_rows = next_rows;
-                    if let Some(slot) = state.conjunct_satisfaction.get_mut(c_idx) {
+                    if let Some(slot) = execution.satisfaction_by_slot.get_mut(c_idx) {
                         *slot = ConjunctSatisfaction::All;
                     }
                     return self.advance_filter_step(
-                        state,
+                        execution,
                         order,
                         step + 1,
                         active_rows,
@@ -614,7 +555,7 @@ impl Worker {
                     );
                 }
                 // Miss or corrupt bitmap bytes: evaluate `c_idx` normally against storage!
-                self.advance_filter_step(state, order, step, active_rows, &carried_bufs)
+                self.advance_filter_step(execution, order, step, active_rows, &carried_bufs)
             }
         }
     }

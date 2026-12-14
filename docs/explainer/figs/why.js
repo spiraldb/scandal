@@ -167,7 +167,7 @@
     var N = 40;
     var KEPT = function (i) { return (i >= 6 && i <= 17) || (i >= 22 && i <= 33); };
     var FILTERED = function (i) { return (i >= 10 && i <= 15) || (i >= 28 && i <= 31); };
-    var LEASED = { 6: "W1", 7: "W1", 8: "W1", 22: "W2", 23: "W2", 24: "W2" };
+    var CLAIMED = { 6: "W1", 7: "W1", 8: "W1", 22: "W2", 23: "W2", 24: "W2" };
     var READS = [
       { a: 6, b: 11, inflight: true }, { a: 12, b: 17, after: [16, 17] },
       { a: 22, b: 27, inflight: true }, { a: 28, b: 33, after: [32, 33] }
@@ -193,12 +193,12 @@
 
     function zoneState(i, s) {
       if (s >= 0 && !KEPT(i)) return "skip";
-      if (s >= 3 && FILTERED(i) && !LEASED[i]) return "dropped";
-      if (s >= 2 && LEASED[i]) return "leased";
+      if (s >= 3 && FILTERED(i) && !CLAIMED[i]) return "dropped";
+      if (s >= 2 && CLAIMED[i]) return "claimed";
       return "queued";
     }
-    var CLS = { skip: "is-track", queued: "is-muted", leased: "is-keep", dropped: "is-claim" };
-    var LABEL = { skip: "skipped at open", queued: "queued", leased: "claimed", dropped: "dropped by filter" };
+    var CLS = { skip: "is-track", queued: "is-muted", claimed: "is-keep", dropped: "is-claim" };
+    var LABEL = { skip: "skipped at open", queued: "queued", claimed: "claimed", dropped: "dropped by filter" };
     function readSpan(r, s) { return s >= 4 && r.after ? r.after : [r.a, r.b]; }
     function readState(r, s) { if (s < 1) return null; if (r.inflight && s >= 2) return s >= 4 ? "done" : "inflight"; return "planned"; }
 
@@ -226,9 +226,9 @@
         Fig.el("rect", { x: x0 + i * zw + 0.5, y: zy, width: Math.max(1, zw - 1.5), height: zh, rx: 1, "class": CLS[s] }, g);
         targets.push(g);
       }
-      if (step >= 2) Object.keys(LEASED).forEach(function (k) {
+      if (step >= 2) Object.keys(CLAIMED).forEach(function (k) {
         var i = Number(k);
-        if (i === 6 || i === 22) el("text", { x: x0 + i * zw, y: zy - 5, "class": "mono ink", text: LEASED[k] });
+        if (i === 6 || i === 22) el("text", { x: x0 + i * zw, y: zy - 5, "class": "mono ink", text: CLAIMED[k] });
       });
       READS.forEach(function (r, k) {
         var rs = readState(r, step); if (!rs) return;

@@ -5,7 +5,7 @@ use vortex_error::VortexResult;
 
 use super::decode::{DecodeBindings, decode_selection};
 use super::fields::ProjectedFields;
-use super::{SelectionInputs, SelectionState};
+use super::{DecodeCache, DecodeInputCollector};
 use crate::compile::Blueprint;
 use crate::io::IoRequest;
 use crate::plan::{FieldMask, LeafNode, ListMapping, ListSelection, Plan, ReadBuffers, RowSet};
@@ -14,18 +14,19 @@ mod resolve;
 pub(crate) use resolve::ResolvedList;
 
 use super::{
-    LeaseRuntime, LeaseState, PlanPath, PlanStep, dtype_contains_list, step_list_element_masks,
+    ComputeSnapshot, MorselExecution, PlanPath, PlanStep, dtype_contains_list,
+    step_list_element_masks,
 };
 
 #[expect(clippy::too_many_arguments)]
 pub(crate) fn resolve_ready_lists(
-    state: &mut LeaseState,
-    runtime: &LeaseRuntime,
+    execution: &mut MorselExecution,
+    snapshot: &ComputeSnapshot,
     plan: &Plan,
     rows: &RowSet,
     masks: &[FieldMask],
     is_root: bool,
-    bufs: &ReadBuffers,
+    buffers: &ReadBuffers,
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<bool> {
     let plan_path = if is_root {
@@ -34,45 +35,45 @@ pub(crate) fn resolve_ready_lists(
         PlanPath::sub_root()
     };
     resolve_ready_lists_at_plan_path(
-        state, runtime, plan, rows, masks, &plan_path, is_root, bufs, exec_ctx,
+        execution, snapshot, plan, rows, masks, &plan_path, is_root, buffers, exec_ctx,
     )
 }
 
 #[expect(clippy::too_many_arguments)]
 pub(crate) fn resolve_ready_lists_at_plan_path(
-    state: &mut LeaseState,
-    runtime: &LeaseRuntime,
+    execution: &mut MorselExecution,
+    snapshot: &ComputeSnapshot,
     plan: &Plan,
     rows: &RowSet,
     masks: &[FieldMask],
     plan_path: &PlanPath,
     is_root: bool,
-    bufs: &ReadBuffers,
+    buffers: &ReadBuffers,
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<bool> {
     resolve_lists(
-        &mut state.selection,
-        DecodeBindings::scan(runtime),
+        &mut execution.decode_cache,
+        DecodeBindings::scan(snapshot),
         plan,
         rows,
         masks,
         plan_path,
         is_root,
-        bufs,
+        buffers,
         exec_ctx,
     )
 }
 
 #[expect(clippy::too_many_arguments)]
 pub(super) fn resolve_lists(
-    state: &mut SelectionState,
-    runtime: DecodeBindings<'_>,
+    decode_cache: &mut DecodeCache,
+    bindings: DecodeBindings<'_>,
     plan: &Plan,
     rows: &RowSet,
     masks: &[FieldMask],
     plan_path: &PlanPath,
     is_root: bool,
-    bufs: &ReadBuffers,
+    buffers: &ReadBuffers,
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<bool> {
     if masks.is_empty() || rows.is_empty() || !dtype_contains_list(plan.dtype()) {
@@ -84,7 +85,15 @@ pub(super) fn resolve_lists(
         | Plan::Indexed { data, .. }
         | Plan::Selected { data, .. }
         | Plan::Deleted { data, .. } => resolve_lists(
-            state, runtime, data, rows, masks, plan_path, is_root, bufs, exec_ctx,
+            decode_cache,
+            bindings,
+            data,
+            rows,
+            masks,
+            plan_path,
+            is_root,
+            buffers,
+            exec_ctx,
         ),
         Plan::Struct { fields, row_count } => {
             let root = crate::plan::FieldPath::root();
@@ -93,27 +102,27 @@ pub(super) fn resolve_lists(
                 *row_count,
                 masks,
                 is_root.then_some(&root),
-                runtime.blueprint,
+                bindings.blueprint,
             )?;
             let mut resolved_any = false;
             for (idx, child) in &projection.singles {
                 let field = projection.field(*idx)?;
                 if field
                     .slot
-                    .is_some_and(|slot| state.col_cache.has(slot, rows))
+                    .is_some_and(|slot| decode_cache.col_cache.has(slot, rows))
                 {
                     continue;
                 }
                 let next_plan_path = plan_path.push(field.step());
                 if resolve_lists(
-                    state,
-                    runtime,
+                    decode_cache,
+                    bindings,
                     child,
                     rows,
                     &field.masks,
                     &next_plan_path,
                     false,
-                    bufs,
+                    buffers,
                     exec_ctx,
                 )? {
                     resolved_any = true;
@@ -127,14 +136,14 @@ pub(super) fn resolve_lists(
                 let part = part?;
                 let child = part.materialize(None)?;
                 resolved_any |= resolve_lists(
-                    state,
-                    runtime,
+                    decode_cache,
+                    bindings,
                     &child,
                     &part.rows,
                     masks,
                     &plan_path.push(PlanStep::Child(part.index)),
                     is_root,
-                    bufs,
+                    buffers,
                     exec_ctx,
                 )?;
             }
@@ -143,27 +152,27 @@ pub(super) fn resolve_lists(
         Plan::Dict { codes, values, .. } => {
             let codes_path = plan_path.push(PlanStep::DictCodes);
             let mut resolved_any = resolve_lists(
-                state,
-                runtime,
+                decode_cache,
+                bindings,
                 codes,
                 rows,
                 &[FieldMask::All],
                 &codes_path,
                 false,
-                bufs,
+                buffers,
                 exec_ctx,
             )?;
             let val_rows = values.dictionary_value_rows()?;
             let values_path = plan_path.push(PlanStep::DictValues);
             if resolve_lists(
-                state,
-                runtime,
+                decode_cache,
+                bindings,
                 values,
                 &val_rows,
                 masks,
                 &values_path,
                 false,
-                bufs,
+                buffers,
                 exec_ctx,
             )? {
                 resolved_any = true;
@@ -177,7 +186,7 @@ pub(super) fn resolve_lists(
             elements,
             validity,
         } => {
-            if let Some(existing) = state.get_resolved_list(plan_path, rows) {
+            if let Some(existing) = decode_cache.get_resolved_list(plan_path, rows) {
                 if existing.elem_rows.is_empty() {
                     return Ok(false);
                 }
@@ -185,30 +194,30 @@ pub(super) fn resolve_lists(
                 let elem_masks = step_list_element_masks(masks);
                 let elem_path = plan_path.push(PlanStep::ListElements);
                 return resolve_lists(
-                    state,
-                    runtime,
+                    decode_cache,
+                    bindings,
                     elements,
                     &elem_rows,
                     &elem_masks,
                     &elem_path,
                     false,
-                    bufs,
+                    buffers,
                     exec_ctx,
                 );
             }
 
             let selected = mapping.select(rows, *row_count)?;
             let inputs = ListMetadata::new(mapping, &selected, validity.as_deref());
-            if !inputs.ready(state, runtime.blueprint, plan_path, bufs)? {
+            if !inputs.ready(decode_cache, bindings.blueprint, plan_path, buffers)? {
                 return Ok(false);
             }
             let mut decode = |&(step, plan, rows): &Column<'_>| {
                 decode_selection(
-                    state,
-                    runtime,
+                    decode_cache,
+                    bindings,
                     plan,
                     rows,
-                    bufs,
+                    buffers,
                     &[FieldMask::All],
                     &plan_path.push(step),
                     None,
@@ -229,7 +238,7 @@ pub(super) fn resolve_lists(
                 elements.require_row_count("List element coordinates")?,
                 exec_ctx,
             )?;
-            state.insert_resolved_list(plan_path.clone(), rows.clone(), resolved);
+            decode_cache.insert_resolved_list(plan_path.clone(), rows.clone(), resolved);
             Ok(true)
         }
     }
@@ -241,7 +250,7 @@ struct MetadataInputs {
     pending: bool,
 }
 
-impl SelectionInputs for MetadataInputs {
+impl DecodeInputCollector for MetadataInputs {
     fn leaf(&mut self, leaf: &dyn LeafNode, rows: &RowSet, _: &PlanPath) {
         leaf.reads(rows, &mut self.requests);
     }
@@ -285,13 +294,13 @@ impl<'a> ListMetadata<'a> {
 
     pub(super) fn collect(
         &self,
-        state: &SelectionState,
+        decode_cache: &DecodeCache,
         blueprint: Option<&Blueprint>,
         path: &PlanPath,
-        out: &mut impl SelectionInputs,
+        out: &mut impl DecodeInputCollector,
     ) -> VortexResult<()> {
         for &(step, plan, rows) in self.indices.columns().chain(self.validity.iter()) {
-            state.collect_inputs(
+            decode_cache.collect_inputs(
                 blueprint,
                 plan,
                 rows,
@@ -306,20 +315,20 @@ impl<'a> ListMetadata<'a> {
 
     pub(super) fn ready(
         &self,
-        state: &SelectionState,
+        decode_cache: &DecodeCache,
         blueprint: Option<&Blueprint>,
         path: &PlanPath,
-        bufs: &ReadBuffers,
+        buffers: &ReadBuffers,
     ) -> VortexResult<bool> {
         if self.indices.offsets().2.is_empty() {
             return Ok(false);
         }
         let mut inputs = MetadataInputs::default();
-        self.collect(state, blueprint, path, &mut inputs)?;
+        self.collect(decode_cache, blueprint, path, &mut inputs)?;
         Ok(!inputs.pending
             && inputs
                 .requests
                 .iter()
-                .all(|r| !r.intent.delivers_completion() || bufs.get_request(r).is_some()))
+                .all(|r| !r.intent.delivers_completion() || buffers.get_request(r).is_some()))
     }
 }
