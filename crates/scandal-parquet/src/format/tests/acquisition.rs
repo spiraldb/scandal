@@ -465,8 +465,8 @@ fn membership_arriving_during_page_index_io_revisits_the_selected_group() -> Vor
         trace.touches(bloom..bloom + 1),
         "missed the first group Bloom"
     );
-    // The Bloom rejection covers the group once, independent of field boundaries.
-    assert_eq!(counters.snapshot().zones_pruned, 1);
+    // The predicate arrived after the key's four 16-row pages became resident.
+    assert_eq!(counters.snapshot().zones_pruned, 4);
     for column in metadata.row_group(0).columns() {
         let (start, size) = column.byte_range();
         assert!(!trace.touches(start..start + size), "read rejected group");

@@ -213,6 +213,31 @@ impl ParquetZoneSource {
         })
     }
 
+    /// Bloom proves absence over the group, but telemetry counts the
+    /// rejected leaf's native zones in this window. Never fetch an offset
+    /// index for accounting or use another column's page boundaries.
+    fn rejected_zones(&self, leaf: usize) -> usize {
+        let Some(index) = self
+            .metadata
+            .page_index()
+            .and_then(|pages| pages.offset_index(self.row_group_idx, leaf))
+        else {
+            return 1;
+        };
+        let Some(windows) = &self.windows else {
+            return index.page_locations().len().max(1);
+        };
+        let Some(ranges) = ParquetStatsExtractor::compute_page_row_ranges(index, self.rg_rows)
+        else {
+            return 1;
+        };
+        let bounds = ZoneBounds::Ragged(ranges);
+        windows
+            .iter()
+            .map(|window| bounds.overlapping(window.clone()).len())
+            .sum()
+    }
+
     /// Subtract only proven failures. All remaining rows keep the predicate.
     pub fn prune_pages_sync(&self, conjuncts: &[CompiledConjunct]) -> VortexResult<RowSet> {
         let rows = self.rows();
@@ -320,12 +345,12 @@ impl SecondaryIndex for ParquetZoneSource {
                 .prior_offers
                 .as_ref()
                 .is_some_and(|offers| offers.contains(conjunct))
-                && self
+                && let Some(leaf) = self
                     .bloom_store
-                    .falsifies_row_group(self.row_group_idx, &self.schema_map, conjunct, io)
+                    .refuting_leaf(self.row_group_idx, &self.schema_map, conjunct, io)
                     .await?
             {
-                self.bloom_store.record_pruned(1);
+                self.bloom_store.record_pruned(|| self.rejected_zones(leaf));
                 return Ok(IndexEvidence::Candidates(RowSet::empty()));
             }
             Ok(IndexEvidence::Unknown)

@@ -82,9 +82,9 @@ fn date64_milliseconds_cannot_probe_int32_days() -> VortexResult<()> {
     let (refuted, reads, _) = run_sans_io(
         &scheduler,
         &bytes,
-        store.falsifies_row_group(0, schema, &predicate, &mut io),
+        store.refuting_leaf(0, schema, &predicate, &mut io),
     )?;
-    assert!(!refuted);
+    assert!(refuted.is_none());
     assert_eq!(reads, 0);
     Ok(())
 }
