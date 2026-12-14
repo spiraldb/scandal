@@ -15,6 +15,7 @@ use crate::plan::{
     ConjunctSatisfaction, FieldId, FieldMask, FieldMaskOps, Plan, ReadBuffers, RowSet,
 };
 use crate::scan::group_by::group_by_field_names;
+use crate::scan::planner::Selection;
 use crate::scan::planner::fields::FieldDemand;
 use crate::scan::unnest::{eval_unnest_elem_filter, execute_unnest_decode, resolve_unnest_offsets};
 
@@ -131,14 +132,7 @@ impl ReadyCompute {
 
                 let mut cur_step = step;
                 if survived {
-                    if let Some(slot) = execution.satisfaction_by_slot.get_mut(c_idx) {
-                        *slot = ConjunctSatisfaction::satisfied_for(
-                            snapshot
-                                .conjunct_dyn_gens
-                                .as_ref()
-                                .and_then(|g| g.get(c_idx).copied().flatten()),
-                        );
-                    }
+                    snapshot.resolve(&mut execution, c_idx, &active_rows);
 
                     // Synchronous multi-conjunct loop: evaluate subsequent steps whose buffers
                     // are already present in `buffers` (e.g. from Wave-1 coalescing) without
@@ -299,14 +293,7 @@ impl ReadyCompute {
                             exec_ctx,
                         )?;
                         if survived {
-                            if let Some(slot) = execution.satisfaction_by_slot.get_mut(c_idx) {
-                                *slot = ConjunctSatisfaction::satisfied_for(
-                                    snapshot
-                                        .conjunct_dyn_gens
-                                        .as_ref()
-                                        .and_then(|g| g.get(c_idx).copied().flatten()),
-                                );
-                            }
+                            snapshot.resolve(&mut execution, c_idx, &active_rows);
                             let mut cur_step = step;
                             survived = run_sync_filter_loop(
                                 &mut execution,
@@ -409,14 +396,7 @@ impl ReadyCompute {
                     exec_ctx,
                 )?;
                 if survived {
-                    if let Some(slot) = execution.satisfaction_by_slot.get_mut(c_idx) {
-                        *slot = ConjunctSatisfaction::satisfied_for(
-                            snapshot
-                                .conjunct_dyn_gens
-                                .as_ref()
-                                .and_then(|g| g.get(c_idx).copied().flatten()),
-                        );
-                    }
+                    snapshot.resolve(&mut execution, c_idx, &active_rows);
                     let mut cur_step = step;
                     let mut loop_survived = true;
                     if kv_store_meta.is_none() {
@@ -1153,8 +1133,7 @@ fn execute_single_filter_step(
         } else {
             narrow_active_rows(eval_rows, &eval_mask, surv_eval_count)
         };
-        let failed_rows = eval_rows.difference(&surv_eval_rows);
-        let new_active = active_rows.difference(&failed_rows);
+        let new_active = Selection::survivors(active_rows, eval_rows, &surv_eval_rows);
         if new_active.is_empty() {
             return Ok(false);
         }
@@ -1248,14 +1227,15 @@ fn run_sync_filter_loop(
     while *cur_step + 1 < order.len() {
         let next_step = *cur_step + 1;
         let next_c = order[next_step];
-        if execution
-            .satisfaction_by_slot
-            .get(next_c)
-            .is_some_and(ConjunctSatisfaction::is_all)
-        {
+        let next_eval_rows = snapshot
+            .residuals(&execution.satisfaction_by_slot)
+            .outstanding(next_c, active_rows);
+        if next_eval_rows.is_empty() {
+            Selection::new(active_rows, &mut execution.satisfaction_by_slot).promote(next_c);
             *cur_step = next_step;
             continue;
         }
+        let next_is_partial = next_eval_rows.len() < active_rows.len();
         if snapshot
             .conjunct_dyn_gens
             .as_ref()
@@ -1290,7 +1270,8 @@ fn run_sync_filter_loop(
         }) {
             break;
         }
-        if next_filter_fields.len() == 1
+        if !next_is_partial
+            && next_filter_fields.len() == 1
             && let Plan::Dict {
                 values,
                 codes,
@@ -1338,34 +1319,10 @@ fn run_sync_filter_loop(
                 if !survived {
                     return Ok(false);
                 }
-                if let Some(slot) = execution.satisfaction_by_slot.get_mut(next_c) {
-                    *slot = ConjunctSatisfaction::satisfied_for(
-                        snapshot
-                            .conjunct_dyn_gens
-                            .as_ref()
-                            .and_then(|g| g.get(next_c).copied().flatten()),
-                    );
-                }
+                snapshot.resolve(execution, next_c, active_rows);
                 continue;
             }
         }
-        let next_eval_rows = execution
-            .satisfaction_by_slot
-            .get(next_c)
-            .map_or_else(|| active_rows.clone(), |s| s.unsatisfied_rows(active_rows));
-        if next_eval_rows.is_empty() {
-            if let Some(slot) = execution.satisfaction_by_slot.get_mut(next_c) {
-                *slot = ConjunctSatisfaction::satisfied_for(
-                    snapshot
-                        .conjunct_dyn_gens
-                        .as_ref()
-                        .and_then(|g| g.get(next_c).copied().flatten()),
-                );
-            }
-            *cur_step = next_step;
-            continue;
-        }
-        let next_is_partial = next_eval_rows.len() < active_rows.len();
         let next_use_full_span = should_use_full_span(
             execution,
             program,
@@ -1439,6 +1396,7 @@ fn run_sync_filter_loop(
         for r in &reqs {
             let _ = buffers.ensure_subrange_entry(r);
         }
+        let next_eval_rows = next_eval_rows.into_owned();
         let survived = execute_single_filter_step(
             execution,
             snapshot,
@@ -1461,14 +1419,7 @@ fn run_sync_filter_loop(
         if !survived {
             return Ok(false);
         }
-        if let Some(slot) = execution.satisfaction_by_slot.get_mut(next_c) {
-            *slot = ConjunctSatisfaction::satisfied_for(
-                snapshot
-                    .conjunct_dyn_gens
-                    .as_ref()
-                    .and_then(|g| g.get(next_c).copied().flatten()),
-            );
-        }
+        snapshot.resolve(execution, next_c, active_rows);
     }
     Ok(true)
 }
@@ -1481,13 +1432,7 @@ fn try_chain_morsel_decode(
     buffers: &mut ReadBuffers,
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<ComputeOutcome>> {
-    if program.is_aggregate()
-        || program.is_unnest()
-        || !execution
-            .satisfaction_by_slot
-            .iter()
-            .all(ConjunctSatisfaction::is_all)
-    {
+    if program.is_aggregate() || program.is_unnest() || snapshot.needs_residual_filter(execution) {
         return Ok(None);
     }
     let decode_cols = &program.masks.output_cols;

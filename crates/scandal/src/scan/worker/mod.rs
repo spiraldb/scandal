@@ -96,8 +96,8 @@ use super::frontier::{
 };
 use super::steal::StealableTask;
 
-use super::planner::Planner;
 use super::planner::progress::{PruningEvidence, PruningResult};
+use super::planner::{Planner, Selection};
 
 use super::scheduling::turn::WorkerScheduler;
 

@@ -1,6 +1,8 @@
 //! Residual filter planning for a single scope of surviving rows.
 
-use crate::plan::{ConjunctSatisfaction, DynamicExprUpdates};
+use std::borrow::Cow;
+
+use crate::plan::{ConjunctSatisfaction, DynamicExprUpdates, RowSet};
 
 impl super::ScanProgram {
     pub(crate) fn residuals<'a>(
@@ -62,6 +64,17 @@ impl<'a> ResidualConjuncts<'a> {
         match self.satisfaction.get(idx)? {
             ConjunctSatisfaction::Partial(rows) => Some(rows),
             _ => None,
+        }
+    }
+
+    /// Rows still needing a TRUE result. Borrow the common dense case.
+    pub(crate) fn outstanding<'r>(&self, idx: usize, live: &'r RowSet) -> Cow<'r, RowSet> {
+        if self.covers(idx) {
+            Cow::Owned(RowSet::empty())
+        } else if let Some(proven) = self.proven_rows(idx) {
+            Cow::Owned(live.difference(proven))
+        } else {
+            Cow::Borrowed(live)
         }
     }
 

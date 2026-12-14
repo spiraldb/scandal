@@ -9,9 +9,7 @@ use vortex_error::VortexResult;
 use super::metadata_aggregates::ResidualAggregateRows;
 use crate::compile::program::ResidualConjuncts;
 use crate::compile::{ScanMasks, ScanProgram};
-use crate::plan::{
-    ColMask, ConjunctSatisfaction, Emit, FieldMaskOps, PartitionSequence, Plan, RowSet,
-};
+use crate::plan::{ColMask, Emit, FieldMaskOps, PartitionSequence, Plan};
 use crate::scan::Morsel;
 use crate::scan::compute::{dtype_contains_list, peel_dict_plan, resolve_path_in_plan};
 use crate::scan::unnest::{UnnestListTarget, try_resolve_unnest_list_target};
@@ -79,21 +77,6 @@ impl FieldDemand {
                 .filter_map(|(slot, request)| demand.outstanding(slot).then_some(request)),
             dtype,
         ))
-    }
-
-    /// A sibling predicate or index may have removed the last unproven row.
-    /// Only static proofs can be partial. Leave versioned proofs untouched.
-    pub(in crate::scan) fn promote_partial(
-        proofs: &mut [ConjunctSatisfaction],
-        idx: usize,
-        active: &RowSet,
-    ) {
-        if let Some(ConjunctSatisfaction::Partial(rows)) = proofs.get(idx)
-            && rows.len() >= active.len()
-            && active.difference(rows).is_empty()
-        {
-            proofs[idx] = ConjunctSatisfaction::All;
-        }
     }
 
     pub(in crate::scan) fn filter_first(plan: &Plan, residual: bool) -> bool {
@@ -234,7 +217,7 @@ mod tests {
     use crate::operator::scan::ScanRequest;
     use crate::plan::{AggRequest, ConjunctSatisfaction, Emit, Plan, RowSet, col, eq, lit};
     use crate::scan::Morsel;
-    use crate::scan::planner::Planner;
+    use crate::scan::planner::{Planner, Selection};
     use vortex_array::ExecutionCtx;
 
     #[test]
@@ -354,7 +337,7 @@ mod tests {
                     ConjunctSatisfaction::AllAtGen(8),
                 ];
                 for idx in 0..=2 {
-                    FieldDemand::promote_partial(&mut proofs, idx, &active);
+                    Selection::new(&active, &mut proofs).promote(idx);
                 }
                 assert_eq!(proofs[0].is_all(), live & !known == 0);
                 assert_eq!(proofs[0].unsatisfied_rows(&active), rows(live & !known));

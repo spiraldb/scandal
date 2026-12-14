@@ -18,6 +18,7 @@ use crate::plan::{
     ColMask, ConjunctSatisfaction, FieldId, FieldMask, FieldMaskOps, Plan, ReadBuffers, RowSet,
     ShareId,
 };
+use crate::scan::planner::Selection;
 use crate::scan::planner::fields::FieldDemand;
 
 use super::{
@@ -513,31 +514,31 @@ pub(crate) fn apply_residual_filters_to_decoded(
 ) -> VortexResult<bool> {
     let mut cur_rows = live_rows.clone();
     for (c_idx, conj) in snapshot.bindings.program.conjuncts.iter().enumerate() {
-        if execution
-            .satisfaction_by_slot
-            .get(c_idx)
-            .is_some_and(ConjunctSatisfaction::is_all)
-        {
+        let scope = snapshot
+            .residuals(&execution.satisfaction_by_slot)
+            .outstanding(c_idx, &cur_rows);
+        if scope.is_empty() {
+            Selection::new(&cur_rows, &mut execution.satisfaction_by_slot).promote(c_idx);
             continue;
         }
         let len = decoded.len();
-        if len == 0 {
-            return Ok(false);
-        }
-        let eval_mask = apply_bound_rebound(decoded.clone(), &conj.eval)?
+        let partial = scope.len() < cur_rows.len();
+        let input = if partial {
+            decoded
+                .clone()
+                .filter(subset_positional_mask(&cur_rows, &scope))?
+        } else {
+            decoded.clone()
+        };
+        let eval_mask = apply_bound_rebound(input, &conj.eval)?
             .execute::<BoolArray>(exec_ctx)?
             .to_mask_fill_null_false(exec_ctx)?;
-        let final_mask = match execution.satisfaction_by_slot.get(c_idx) {
-            Some(ConjunctSatisfaction::Partial(sat_rs)) => {
-                let sat_inter = cur_rows.intersect(sat_rs);
-                if sat_inter.is_empty() {
-                    eval_mask
-                } else {
-                    let sat_pos = subset_positional_mask(&cur_rows, &sat_inter);
-                    Mask::from_buffer(&eval_mask.to_bit_buffer() | &sat_pos.to_bit_buffer())
-                }
-            }
-            _ => eval_mask,
+        let final_mask = if partial {
+            let matches = narrow_active_rows(&scope, &eval_mask, eval_mask.true_count());
+            let survivors = Selection::survivors(&cur_rows, &scope, &matches);
+            subset_positional_mask(&cur_rows, &survivors)
+        } else {
+            eval_mask
         };
         let surv = final_mask.true_count();
         let cost_ns = (decoded.nbytes() / 64).max(250);
@@ -545,14 +546,6 @@ pub(crate) fn apply_residual_filters_to_decoded(
             .checked_div(len)
             .map_or(0, |v| u64::try_from(v).unwrap_or(1_000_000));
         snapshot.record_conjunct_ewma(c_idx, cost_ns, sel_ppm);
-        if let Some(proof) = execution.satisfaction_by_slot.get_mut(c_idx) {
-            *proof = ConjunctSatisfaction::satisfied_for(
-                snapshot
-                    .conjunct_dyn_gens
-                    .as_ref()
-                    .and_then(|g| g.get(c_idx).copied().flatten()),
-            );
-        }
         if surv == 0 {
             return Ok(false);
         }
@@ -560,6 +553,7 @@ pub(crate) fn apply_residual_filters_to_decoded(
             *decoded = decoded.filter(final_mask.clone())?;
             cur_rows = narrow_active_rows(&cur_rows, &final_mask, surv);
         }
+        snapshot.resolve(execution, c_idx, &cur_rows);
     }
 
     *live_rows = cur_rows;

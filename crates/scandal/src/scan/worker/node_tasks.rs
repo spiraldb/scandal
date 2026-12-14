@@ -169,11 +169,10 @@ impl ScanWorker {
         is_partial: bool,
         matched: RowSet,
     ) -> RowSet {
-        let matched = matched.intersect(eval_rows);
         let next_active = if is_partial {
-            active_rows.difference(eval_rows).union(&matched)
+            Selection::survivors(active_rows, eval_rows, &matched)
         } else {
-            matched
+            matched.intersect(active_rows)
         };
         self.registration.bindings.ewma.record(
             c_idx,
@@ -181,9 +180,8 @@ impl ScanWorker {
             active_rows.len().max(1),
             0,
         );
-        if let Some(slot) = execution.satisfaction_by_slot.get_mut(c_idx) {
-            *slot = ConjunctSatisfaction::satisfied_for(generation);
-        }
+        Selection::new(&next_active, &mut execution.satisfaction_by_slot)
+            .resolve(c_idx, generation);
         next_active
     }
 
