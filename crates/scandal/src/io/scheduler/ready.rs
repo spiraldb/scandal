@@ -218,6 +218,23 @@ impl ReadyStripes {
 }
 
 impl IoScheduler {
+    /// Conservative latency hint for optional probes. Require an issued
+    /// transfer, a waiting consumer and room for another transfer. Exclude
+    /// queued and forming demand, including seeds parked on an object
+    /// slot, because it can coexist with an unrelated orphan transfer.
+    pub(crate) fn has_io_overlap(&self) -> bool {
+        let issued = self.in_flight_reads();
+        if issued == 0 || issued >= self.limits.concurrency {
+            return false;
+        }
+        let Some(schedule) = self.ready_stripes.schedule.try_lock() else {
+            return false;
+        };
+        schedule.seeded == 0
+            && self.forming_reads.0.load(Ordering::Acquire) == 0
+            && self.has_live_io()
+    }
+
     /// A live subscriber can require a retry, even while another driver
     /// prices or performs its read. Queued hints also need a driver, including
     /// those parked on object slots. Orphaned transfers own their own ack.

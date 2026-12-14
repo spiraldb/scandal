@@ -9,6 +9,7 @@ use crate::compile::evidence::CompiledProof;
 use crate::scan::planner::ProofStrength;
 use crate::scan::planner::fields::FieldDemand;
 use crate::scan::planner::metadata_aggregates::FieldAggregates;
+use crate::scan::worker::filter::{Admission, Offers, Prepared};
 
 pub(super) struct FieldJob {
     idx: usize,
@@ -124,7 +125,11 @@ pub(in crate::scan::worker) struct FilterWave {
 }
 
 pub(in crate::scan::worker) enum Resident {
+    Filter(Box<Prepared>),
+    FilterOffers(Box<(Admission, Offers)>),
     Zones(SubtreeAcquisition),
+    SubtreeOffers(SubtreeAcquisition, Vec<Offer>),
+    PathOffers(FilterWave, Vec<(Offer, Sources, u64)>),
     Aggregates(
         MorselExecution,
         ReadBuffers,
@@ -255,10 +260,23 @@ impl ScanWorker {
         result: Resident,
     ) -> VortexResult<()> {
         match result {
+            Resident::FilterOffers(result) => {
+                let (admission, offers) = *result;
+                self.admit_filter(admission, offers)
+            }
+            Resident::Filter(prepared) => self.accept_filter(*prepared),
             Resident::Aggregates(execution, buffers, demand, fields) => {
                 self.finish_field_aggregates(execution, buffers, demand, fields)
             }
             Resident::Zones(acquisition) => self.check_before_lookup(acquisition),
+            Resident::SubtreeOffers(acquisition, offers) => self.admit_subtree(acquisition, offers),
+            Resident::PathOffers(mut wave, offers) => {
+                if self.revalidate_satisfaction(&mut wave.execution.satisfaction_by_slot) {
+                    wave.execution.morsel.live_rows = wave.active_rows;
+                    return self.rerun_invalidated_dynamic_filter(wave.execution, &wave.buffers);
+                }
+                self.admit_paths(wave, offers)
+            }
             Resident::BeforeIo(next, answers) => self.finish_before_io(next, Some(answers)),
             Resident::Subtree(subtree, guard, evidence, applied) => {
                 self.publish_subtree_evidence(subtree, guard, &evidence, Some(applied))
@@ -282,16 +300,40 @@ impl ScanWorker {
         }
     }
 
-    fn finish_field_wave(&mut self, wave: FilterWave) -> VortexResult<()> {
+    fn finish_field_wave(&mut self, mut wave: FilterWave) -> VortexResult<()> {
+        if wave.paths.is_empty() {
+            return self.admit_paths(wave, Vec::new());
+        }
+        let snapshot = self.compute_snapshot();
+        let policy = self.registration.options.evidence_policy;
+        let bytes = wave.buffers.total_bytes();
+        let price = move |_: &mut ExecutionCtx| {
+            let offers = snapshot.path_offers(
+                policy,
+                std::mem::take(&mut wave.paths),
+                &mut wave.execution,
+                &wave.active_rows,
+            );
+            Ok(Resident::PathOffers(wave, offers))
+        };
+        self.poll_resident(bytes, move |io| Box::pin(io.compute(price)))
+    }
+
+    fn admit_paths(
+        &mut self,
+        wave: FilterWave,
+        offers: Vec<(Offer, Sources, u64)>,
+    ) -> VortexResult<()> {
         let FilterWave {
-            mut execution,
+            execution,
             order,
             step,
             active_rows,
             buffers,
-            paths,
+            ..
         } = wave;
-        if let Some((tasks, bytes)) = self.spawn_path_evidence(paths, &mut execution, &active_rows)
+        if let Some((tasks, bytes)) =
+            self.spawn_path_evidence(offers, &execution.morsel.subtree_context)
         {
             let bytes = bytes.saturating_add(buffers.total_bytes());
             self.poll_pending_evidence_slot(

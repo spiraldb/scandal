@@ -40,6 +40,7 @@ impl ScanWorker {
         field
     }
 
+    #[cfg(test)]
     pub(super) fn evidence_cost_inputs(
         &self,
         plan: &Plan,
@@ -47,20 +48,26 @@ impl ScanWorker {
         live: &RowSet,
         input: FilterInput<'_>,
     ) -> EvidenceCostInputs {
-        let mut cost_inputs = EvidenceCostInputs {
-            policy: self.registration.options.evidence_policy,
-            cold_bytes: 0,
-            profile: ObjectLatencyProfile::in_memory(),
-            independent_work: false,
-            overlap: None,
-            probe_headroom_bytes: None,
-            complete_input: false,
-        };
-        if self.registration.options.evidence_policy != EvidencePolicy::Adaptive {
-            return cost_inputs;
-        }
+        self.price_preview(InputPreview::collect(plan, live, input), subtree_context)
+    }
+}
+
+/// A snapshot of physical alternatives. No scheduler state or commitments
+/// travel with the job that discovers these targets.
+#[derive(Default)]
+pub(super) struct InputPreview {
+    requests: Vec<IoRequest>,
+    estimated_bytes: u64,
+    object: Option<crate::io::ObjectId>,
+    can_overlap: bool,
+    nullable: bool,
+    field: bool,
+}
+
+impl InputPreview {
+    pub(super) fn collect(plan: &Plan, live: &RowSet, input: FilterInput<'_>) -> Self {
         let mut requests = Vec::new();
-        let mut can_overlap = subtree_context.resources.speculative.is_none();
+        let mut can_overlap = true;
         let (mut data, columns) = match input {
             FilterInput::Root(_, columns) => (plan, columns),
             FilterInput::Field { data, can_race } => {
@@ -85,15 +92,15 @@ impl ScanWorker {
                     &mut requests,
                 );
                 if requests.is_empty() {
-                    return cost_inputs;
+                    return Self::default();
                 }
             }
             Plan::Struct { .. } | Plan::Lazy(_) => {
                 let FilterInput::Root(predicate, _) = input else {
-                    return cost_inputs;
+                    return Self::default();
                 };
-                let Some(field) = Self::preview_field(predicate, data.dtype()) else {
-                    return cost_inputs;
+                let Some(field) = ScanWorker::preview_field(predicate, data.dtype()) else {
+                    return Self::default();
                 };
                 let preview = match data {
                     Plan::Struct { fields, row_count } => {
@@ -130,7 +137,7 @@ impl ScanWorker {
                         }
                     };
                     if requests.is_empty() {
-                        return cost_inputs;
+                        return Self::default();
                     }
                 }
             }
@@ -153,19 +160,67 @@ impl ScanWorker {
                         &mut requests,
                     );
                     if requests.is_empty() {
-                        return cost_inputs;
+                        return Self::default();
                     }
                 }
             }
             _ => {}
         }
-        let mut seen = FxHashSet::default();
-        let mut profile = None;
-        for request in &requests {
-            if !matches!(request.intent, IoIntent::Fetch(_))
-                || !seen.insert((request.target, request.placement()))
-                || self.registration.scheduler.read_commitment_hint(*request)
+        let field = matches!(input, FilterInput::Field { .. });
+        let mut preview = Self {
+            can_overlap,
+            nullable: matches!(data, Plan::Struct { .. } | Plan::Lazy(_))
+                && data.dtype().is_nullable(),
+            field,
+            ..Self::default()
+        };
+        if requests.is_empty() {
+            preview.estimated_bytes = live
+                .len()
+                .saturating_mul(ScanWorker::leaf_row_elem_bytes(data, columns));
+            if field
+                && let Plan::Struct { fields, .. } = plan
+                && let Some(ids) = fields.object_ids()
+                && let [id] = ids.as_slice()
             {
+                preview.object = Some(*id);
+            }
+        } else {
+            let mut seen = FxHashSet::default();
+            requests.retain(|r| {
+                matches!(r.intent, IoIntent::Fetch(_)) && seen.insert((r.target, r.placement()))
+            });
+            preview.requests = requests;
+        }
+        preview
+    }
+}
+
+impl ScanWorker {
+    pub(super) fn price_preview(
+        &self,
+        preview: InputPreview,
+        subtree_context: &SubtreeContext,
+    ) -> EvidenceCostInputs {
+        let mut cost_inputs = EvidenceCostInputs {
+            policy: self.registration.options.evidence_policy,
+            cold_bytes: 0,
+            profile: ObjectLatencyProfile::in_memory(),
+            independent_work: false,
+            overlap: None,
+            probe_headroom_bytes: None,
+            complete_input: false,
+        };
+        if self.registration.options.evidence_policy != EvidencePolicy::Adaptive {
+            return cost_inputs;
+        }
+        cost_inputs.cold_bytes = preview.estimated_bytes;
+        let mut profile = preview
+            .object
+            .and_then(|id| self.registration.scheduler.latency_profile(id));
+        let can_overlap = preview.can_overlap && subtree_context.resources.speculative.is_none();
+        for request in &preview.requests {
+            if self.registration.scheduler.read_commitment_hint(*request) {
                 continue;
             }
             let bytes = request.target.read.len();
@@ -192,26 +247,10 @@ impl ScanWorker {
         }
         // Count all distinct fetches, including already committed or
         // device-bound ones. An arbitrary first page cannot settle a filter.
-        cost_inputs.complete_input = cost_inputs.overlap.is_some()
-            && seen.len() == 1
-            && match data {
-                Plan::Struct { .. } | Plan::Lazy(_) => !data.dtype().is_nullable(),
-                _ => true,
-            };
-        if matches!(input, FilterInput::Field { .. }) && !cost_inputs.complete_input {
+        cost_inputs.complete_input =
+            cost_inputs.overlap.is_some() && preview.requests.len() == 1 && !preview.nullable;
+        if preview.field && !cost_inputs.complete_input {
             cost_inputs.overlap = None;
-        }
-        if requests.is_empty() {
-            cost_inputs.cold_bytes = live
-                .len()
-                .saturating_mul(Self::leaf_row_elem_bytes(data, columns));
-            if matches!(input, FilterInput::Field { .. })
-                && let Plan::Struct { fields, .. } = plan
-                && let Some(ids) = fields.object_ids()
-                && let [id] = ids.as_slice()
-            {
-                profile = self.registration.scheduler.latency_profile(*id);
-            }
         }
         cost_inputs.profile = profile.unwrap_or_else(ObjectLatencyProfile::in_memory);
         if cost_inputs.overlap.is_some() {
@@ -221,7 +260,7 @@ impl ScanWorker {
             );
         }
         if cost_inputs.profile.is_high_latency() {
-            cost_inputs.independent_work = self.registration.scheduler.has_live_io()
+            cost_inputs.independent_work = self.registration.scheduler.has_io_overlap()
                 || self.registration.deque.summary().ready_count > 0;
         }
         cost_inputs

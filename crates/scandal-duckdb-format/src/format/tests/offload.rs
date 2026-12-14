@@ -3,11 +3,11 @@ use std::sync::Arc;
 use std::thread;
 
 use scandal::host::HostIoDriver;
-use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
+use scandal::operator::scan::{Scan, ScanOrder, ScanRequest, ScanWorkerProgress};
 use scandal::operator::{ComputeResult, ComputeWork};
 use scandal::plan::{
-    AggRequest, AggregateFnVTableExt, FieldPath, IoCx, NumericalAggregateOpts, Plan, ZoneSelection,
-    ZoneSource,
+    AggRequest, AggregateFnVTableExt, ColMask, FieldId, FieldPath, IoCx, NumericalAggregateOpts,
+    Plan, ZoneSelection, ZoneSource, bound,
 };
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::fns::min::Min;
@@ -15,10 +15,10 @@ use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use super::discovery::{image, source};
-use super::fixture::{Fixture, build_request};
+use super::fixture::{Fixture, build_request, col};
 use crate::header::{BLOCK_START, DEFAULT_BLOCK_ALLOC_SIZE};
 use crate::{
-    DuckDbDatabase, DuckDbFileHeader, DuckDbLazyRowGroup, DuckDbLazyTable, DuckDbOpenOptions,
+    DuckDbDatabase, DuckDbFileHeader, DuckDbLazyTable, DuckDbOpenOptions, DuckDbPlanBuilder,
     DuckDbRowGroupEvidence, DuckDbSession, MetaBlockPointer, MetadataBlockStore,
 };
 
@@ -148,6 +148,28 @@ fn corrupt_catalog_waits_for_the_checksum_result() -> VortexResult<()> {
 
 #[test]
 fn resident_column_segments_are_parsed_only_by_dispatched_work() -> VortexResult<()> {
+    check_column_dispatch(ScanCase::Lazy)
+}
+
+#[test]
+fn eager_projection_dispatches_only_demanded_column_descriptors() -> VortexResult<()> {
+    check_column_dispatch(ScanCase::Eager)
+}
+
+#[test]
+fn eager_filter_and_payload_descriptors_stay_on_compute() -> VortexResult<()> {
+    check_column_dispatch(ScanCase::Filtered)
+}
+
+#[derive(Clone, Copy)]
+enum ScanCase {
+    Lazy,
+    Eager,
+    Filtered,
+}
+
+fn check_column_dispatch(case: ScanCase) -> VortexResult<()> {
+    let lazy = matches!(case, ScanCase::Lazy);
     let bytes = image()?;
     let f = source(bytes.clone(), true, None);
     let db = DuckDbDatabase::from_bytes(f.object, &bytes)?;
@@ -157,14 +179,28 @@ fn resident_column_segments_are_parsed_only_by_dispatched_work() -> VortexResult
             .ok_or_else(|| vortex_err!("missing t"))?
             .clone(),
     );
-    let group = DuckDbLazyRowGroup::new(
+    let plan = DuckDbPlanBuilder::new(
         f.object,
         Arc::clone(&table),
         Arc::clone(db.metadata_store()),
-        0,
-    );
-    let plan = Arc::new(Plan::Lazy(Arc::new(group)));
-    let request = build_request(plan.dtype(), None)?;
+    )
+    .with_surviving_row_groups(vec![0])
+    .with_lazy_row_groups(lazy)
+    .build()?;
+    assert_eq!(matches!(plan.as_ref(), Plan::Lazy(_)), lazy);
+    let request = match case {
+        ScanCase::Lazy => build_request(plan.dtype(), None)?,
+        ScanCase::Eager => ScanRequest::project_columns(
+            plan.dtype(),
+            None,
+            ColMask::from_indices(vec![FieldId(1)]),
+        )?,
+        ScanCase::Filtered => ScanRequest::project_columns(
+            plan.dtype(),
+            Some(bound::gt_eq(col(plan.dtype(), "k"), bound::lit(4_i64))),
+            ColMask::from_indices(vec![FieldId(2)]),
+        )?,
+    };
     let scan = Scan::builder_with_scheduler(
         plan,
         request,
@@ -174,16 +210,17 @@ fn resident_column_segments_are_parsed_only_by_dispatched_work() -> VortexResult
     .with_session(DuckDbSession::new())
     .start();
     let mut worker = scan.worker();
-    let mut parsed = false;
+    let cached = || std::array::from_fn::<_, 3, _>(|idx| table.has_cached_column_segments(0, idx));
+    let mut parsed = [false; 3];
     let mut rows = 0;
     for _ in 0..256 {
         let step = worker.step()?;
-        assert_eq!(table.has_cached_column_segments(0, 0), parsed);
+        assert_eq!(cached(), parsed, "descriptor parsed by driver");
         match step {
             ScanWorkerProgress::Compute(work) => {
                 let result = dispatch(work)?;
-                if !parsed && table.has_cached_column_segments(0, 0) {
-                    parsed = true;
+                let after = cached();
+                if parsed == [false; 3] && after != parsed {
                     assert!(matches!(
                         worker.step()?,
                         ScanWorkerProgress::Blocked(_) | ScanWorkerProgress::Yield
@@ -191,6 +228,7 @@ fn resident_column_segments_are_parsed_only_by_dispatched_work() -> VortexResult
                     assert_eq!(f.driver.object_gets(f.object), 0);
                     assert!(f.scheduler.issue_reads(None, 1).next().is_none());
                 }
+                parsed = after;
                 worker.complete(result)?;
             }
             ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => {
@@ -198,15 +236,28 @@ fn resident_column_segments_are_parsed_only_by_dispatched_work() -> VortexResult
             }
             ScanWorkerProgress::Batch(batch) => rows += batch.len() as u64,
             ScanWorkerProgress::Done => {
-                assert!(parsed);
                 let first = &table.row_groups[0];
-                assert_eq!(
-                    rows,
-                    first.tuple_count - first.deleted_rows.as_ref().map_or(0, |r| r.len())
-                );
+                let survivors =
+                    first.tuple_count - first.deleted_rows.as_ref().map_or(0, |r| r.len());
+                let expected = match case {
+                    ScanCase::Lazy => {
+                        assert!(parsed[0]);
+                        survivors
+                    }
+                    ScanCase::Eager => {
+                        assert_eq!(parsed, [false, true, false]);
+                        survivors
+                    }
+                    ScanCase::Filtered => {
+                        assert_eq!(parsed, [false, true, true]);
+                        // k = i % 7. The file deletes only k = 0.
+                        (0..first.tuple_count).filter(|i| i % 7 >= 4).count() as u64
+                    }
+                };
+                assert_eq!(rows, expected);
                 return Ok(());
             }
         }
     }
-    vortex_bail!("lazy row group did not complete")
+    vortex_bail!("row group did not complete")
 }

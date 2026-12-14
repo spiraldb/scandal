@@ -2098,6 +2098,13 @@ pub trait LeafNode: Send + Sync + fmt::Debug + 'static {
     fn prefers_full_span_eval(&self) -> bool {
         self.seekable_granularity() == SeekGranularity::RowGroup
     }
+    /// Whether every nonempty selection uses the same fixed inputs.
+    /// A direct projection may register these on the issuer. Opt in only
+    /// when `reads` appends predeclared inputs in constant time, without
+    /// inspecting row ranges, parsing metadata or planning page accesses.
+    fn has_fixed_inputs(&self) -> bool {
+        false
+    }
     /// Append the physical inputs needed to decode `rows`. Describe each
     /// required buffer with a fetch. Scan, Merge and Probe ignore hints here,
     /// even when a hint names the same target and placement as a fetch.
@@ -2789,8 +2796,10 @@ pub trait SecondaryIndex: Send + Sync + fmt::Debug + 'static {
         Box::pin(async { Ok(IndexEvidence::Unknown) })
     }
 
-    /// Prepares a stateful [`PreparedIndex`] once for `conjunct` (including its pre-normalized
+    /// Prepares a reusable [`PreparedIndex`] for `conjunct` (including its pre-normalized
     /// [`crate::compile::EqSet`]), returning `Some((cost, prepared))` when an index applies.
+    /// The cursor caches one result per source and conjunct. Concurrent misses
+    /// may prepare independently, so callbacks must tolerate redundant calls.
     ///
     /// Returning `None` (the default) falls back to [`Self::index_cost`] + [`Self::eval_index`].
     fn prepare_index(

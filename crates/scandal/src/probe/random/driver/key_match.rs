@@ -12,51 +12,46 @@ use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_bail};
 
 use crate::kernel::{SortDirection, SortOrder};
-use crate::plan::{FieldId, KeySlice, RowSet};
-use crate::probe::projection::{ProjectionId, ReadyProjection, logical_keys};
+use crate::plan::{ColMask, FieldId, KeySlice, RowSet};
+use crate::probe::projection::{ReadyProjection, logical_keys};
 use crate::probe::random::batch::CompositeKey;
 use crate::probe::search::Search;
 
-use super::{ChunkDesc, KeyChunkTask, KeySchema, MatchedKeyChunk};
+use super::{ChunkDesc, KeyChunkTask, KeySchema, Payload};
 
 type KeyCandidateBucket = Vec<(u32, Vec<DynamicValue>)>;
 
 impl KeySchema {
     pub(super) fn evaluate_key_tasks(
         &self,
-        tasks: &[(ProjectionId, KeyChunkTask)],
-        wave: &mut ReadyProjection,
+        tasks: &[KeyChunkTask],
+        mut wave: ReadyProjection,
         slots: &CanonicalSlots,
+        columns: &ColMask,
         ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Vec<MatchedKeyChunk>> {
-        let mut matched_chunks = Vec::new();
+    ) -> VortexResult<Payload> {
+        let mut payload = Payload::default();
 
-        for (projection_id, task) in tasks {
+        for task in tasks {
+            let id = task.projection_id;
             let primary_col = self.key_cols[0];
 
-            let mut narrowed_rows = task.candidate_rows.clone();
             if let Some(sort_order) = self.primary_sort
-                && let Some(search) = wave.search(*projection_id, primary_col)?
+                && let Some(search) = wave.search(id, primary_col)?
                 && let Some(bounded) =
                     try_probe_sorted_primary(&search, &task.candidates, sort_order)?
             {
                 if bounded.is_empty() {
                     continue;
                 }
-                if wave.narrow(*projection_id, &bounded)? {
-                    narrowed_rows = bounded;
-                }
+                wave.narrow(id, &bounded)?;
             }
 
-            let batch = wave.decode(*projection_id, slots, ctx)?;
-            let decoded_key_cols = logical_keys(
-                batch,
-                wave.plan(*projection_id),
-                self.key_cols.iter().copied(),
-                ctx,
-            )?;
+            let batch = wave.decode(id, slots, ctx)?;
+            let decoded_key_cols =
+                logical_keys(batch, wave.plan(id), self.key_cols.iter().copied(), ctx)?;
 
-            let local_ordinals = expand_row_set_ordinals(&narrowed_rows);
+            let local_ordinals = expand_row_set_ordinals(wave.rows(id));
             if local_ordinals.is_empty() {
                 continue;
             }
@@ -81,15 +76,16 @@ impl KeySchema {
             unique_rows.sort_unstable();
             unique_rows.dedup();
 
-            matched_chunks.push(MatchedKeyChunk {
-                file_idx: task.file_idx,
-                chunk_idx: task.chunk_idx,
-                unique_local_rows: RowSet::from_sorted_unique_indices(unique_rows),
-                req_mappings: matches_in_chunk,
-            });
+            payload.push(
+                wave.plan(id),
+                RowSet::from_sorted_unique_indices(unique_rows),
+                matches_in_chunk,
+                columns,
+            )?;
         }
 
-        Ok(matched_chunks)
+        payload.wave.reuse(wave.into_buffers());
+        Ok(payload)
     }
 }
 

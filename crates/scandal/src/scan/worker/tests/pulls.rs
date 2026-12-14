@@ -130,6 +130,10 @@ fn a_nested_wait_belongs_only_to_the_live_pull_after_handoff() -> VortexResult<(
 #[derive(Debug)]
 struct Export(ReadTarget, DType);
 impl LeafNode for Export {
+    fn has_fixed_inputs(&self) -> bool {
+        true
+    }
+
     fn dtype(&self) -> &DType {
         &self.1
     }

@@ -20,7 +20,10 @@ use super::CountWaker;
 #[test]
 fn useful_io_follows_live_members_while_credit_follows_acknowledgement() {
     let io = Arc::new(IoScheduler::new(IoLimits::new(128, 2), None));
-    let object = io.register(ObjectSpec::object_storage("coalesced", Some(64)));
+    let object = io.register(ObjectSpec {
+        concurrency: 1,
+        ..ObjectSpec::object_storage("coalesced", Some(72))
+    });
     let target = |offset| ReadTarget::new(object, ByteRead::range(offset, 8));
     let subscribe = |offset, intent| {
         let scope = io.scope();
@@ -33,14 +36,44 @@ fn useful_io_follows_live_members_while_credit_follows_acknowledgement() {
     let left = subscribe(0, fetch);
     let passive = subscribe(16, IoIntent::Hint(ReadHint::Announce));
     let right = subscribe(56, fetch);
+    assert!(io.has_live_io());
+    assert!(!io.has_io_overlap(), "all demand is still queued");
     let mut reads = Vec::new();
     assert_eq!(io.take_reads(2, &mut reads), 1);
     assert_eq!(reads[0].read, ByteRead::range(0, 64));
     drop(left);
     assert!(io.has_live_io());
+    assert!(
+        io.has_io_overlap(),
+        "another consumer still needs this transfer"
+    );
     drop(right);
     assert!(!io.has_live_io());
+    assert!(
+        !io.has_io_overlap(),
+        "only the cancellation acknowledgement remains"
+    );
     assert_eq!(io.in_flight_bytes(), 64);
+    let queued_object = io.register(ObjectSpec::object_storage("queued", Some(8)));
+    let queued_scope = io.scope();
+    let mut queued = queued_scope.session();
+    let _ = queued.submit(ReadTarget::new(queued_object, ByteRead::range(0, 8)), fetch);
+    queued_scope.flush(&mut queued);
+    assert!(io.has_live_io());
+    assert!(
+        !io.has_io_overlap(),
+        "queued demand cannot make an orphan useful"
+    );
+    drop(queued);
+    drop(queued_scope);
+    let parked = subscribe(64, fetch);
+    assert!(io.has_live_io());
+    assert!(!io.has_formable_io());
+    assert!(
+        !io.has_io_overlap(),
+        "parked demand cannot make an orphan useful"
+    );
+    drop(parked);
     let a = subscribe(16, fetch);
     let b = subscribe(16, fetch);
     assert!(io.has_live_io());

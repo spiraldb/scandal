@@ -203,6 +203,10 @@ A format stages reads through `IoCx` and submits CPU work by awaiting `io.comput
 
 Resident describes where evidence lives. A cached proof can be returned immediately. Constructing a statistics column, checking Bloom literals or applying a predicate still goes through compute, even for a single zone. A source that answers from resident facts can supply a cheap shared view with `ZoneSource::resident_snapshot`. The default implementation acquires facts and checks the partition inside one job per batch. Sources with deferred inputs keep their acquisition callbacks and can offer a separate `resident_aggregates` job for partials available without I/O. A one-shot inspection can decline work without enqueueing a job for an abandoned receiver.
 
+Projection jobs traverse the selected fields, resolve available list mappings and describe physical inputs. The issuer registers the resulting reads and async leaves. A scan can register a direct leaf immediately when `LeafNode::has_fixed_inputs` guarantees constant-time declarations for every nonempty selection. Leave this capability disabled for row-dependent page or segment planning. Probes carry the selected rows and dependency descriptions out of their existing compute jobs.
+
+Scan counts a task against its dispatch window until the issuing worker accepts the result. Return completed work promptly, including when the next step is blocked. A driver that parks under a hard memory limit must observe both `IoScheduler::driver_waiter()` and `SegmentBudget::waiter()` before attempting dispatch. Releasing consumer credit can change an admission decision without publishing a new read.
+
 **Scan**
 
 `drive(ctx, executor)` runs compute inline using a reusable context and a turn budget. It kicks the host I/O driver before computation and when returning output. `ScanOrder` governs output. `SubtreeRanking` only prioritizes work. A `ZoneRankingHint` cannot establish an `OrderedScanRequirement`. Call `pause` before relinquishing a runnable pull. A scalar aggregate host takes `worker.take_accumulators()?` once after `Done`. Streamed partials arrive as batches.
