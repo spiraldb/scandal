@@ -31,7 +31,7 @@ use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_array::scalar::PValue;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
-use scandal::compile::Blueprint;
+use scandal::compile::ScanProgram;
 use scandal::io::{ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::plan::{
     AggRequest, ColMask, CompareOperator, FieldId, FieldMask, FieldMaskOps, FloatOrder,
@@ -48,7 +48,7 @@ use crate::{
     ParquetPlanBuilder, ParquetSchemaMap, ParquetSession, ParquetStatsExtractor, ParquetZoneSource,
     is_all_dictionary_encoded,
 };
-use scandal::format::ScanSpec;
+use scandal::ScanRequest;
 
 /// Drives an async sans-IO future to completion against an in-memory `Bytes` buffer via `ParquetIoPump`.
 pub(super) fn run_sans_io<T, F: Future<Output = VortexResult<T>>>(
@@ -131,14 +131,14 @@ fn two_phase_metadata_prunes_row_groups_and_skips_unneeded_page_indexes() -> Vor
         bound::lt_eq(bound::col("k", root_dt.clone()), bound::lit(1200_i32)),
     );
     let proj_cols = ColMask::from_indices(vec![FieldId(1)]);
-    let bp = Blueprint::compile(&root_dt, Some(pred), proj_cols.clone())?;
+    let program = ScanProgram::compile(&root_dt, Some(pred), proj_cols.clone())?;
 
     let loader = ParquetMetadataLoader::new(obj_id, file_len).with_tail_prefetch(0);
     let mut io_cx = IoCx::new(&scope, &mut io_sess);
     let ((meta, _map, surviving), _gets, _bytes) = run_sans_io(
         &scheduler,
         &file_bytes,
-        loader.load_pruned(&proj_cols, bp.conjuncts(), &session, &mut io_cx),
+        loader.load_pruned(&proj_cols, program.conjuncts(), &session, &mut io_cx),
     )?;
 
     assert_eq!(
@@ -313,11 +313,11 @@ fn statistics_converter_gotchas_and_ieee754_float_pruning_without_nan_count() ->
         bound::col("f_clean", root_dt.clone()),
         bound::lit(5.0_f64),
     );
-    let bp_flt = Blueprint::compile(&root_dt, Some(float_lt_pred), ColMask::all())?;
+    let program_flt = ScanProgram::compile(&root_dt, Some(float_lt_pred), ColMask::all())?;
     let surv = ParquetStatsExtractor::prune_row_groups(
         &patched_meta,
         &schema_map,
-        bp_flt.conjuncts(),
+        program_flt.conjuncts(),
         &session,
     )?;
     assert!(
@@ -625,13 +625,9 @@ fn r18_dict_gate_zero_codes_io_and_eager_special_encodings() -> VortexResult<()>
     }
 
     // Run full 4-worker `Scan` over all 6 columns and verify all 128 rows emit cleanly!
-    let bp = Arc::new(Blueprint::project_all(plan.dtype(), None));
-    let scan = Scan::open_with_scheduler(
-        plan,
-        ScanSpec::new(bp),
-        Arc::clone(&scheduler),
-        OrderMode::RowOrdered,
-    )?;
+    let request = ScanRequest::new(None, scandal::plan::Emit::project_all(plan.dtype()));
+    let scan =
+        Scan::open_with_scheduler(plan, request, Arc::clone(&scheduler), OrderMode::RowOrdered)?;
     let mut workers: Vec<_> = (0..4).map(|_| scan.worker()).collect();
     let mut emitted_rows = 0usize;
     loop {
@@ -697,13 +693,9 @@ fn eager_int96_timestamp_decode() -> VortexResult<()> {
         Some(u64::try_from(file_bytes.len()).unwrap_or(0)),
     ));
     let plan = ParquetPlanBuilder::with_default_session(obj_id).build(meta)?;
-    let bp = Arc::new(Blueprint::project_all(plan.dtype(), None));
-    let scan = Scan::open_with_scheduler(
-        plan,
-        ScanSpec::new(bp),
-        Arc::clone(&scheduler),
-        OrderMode::Unordered,
-    )?;
+    let request = ScanRequest::new(None, scandal::plan::Emit::project_all(plan.dtype()));
+    let scan =
+        Scan::open_with_scheduler(plan, request, Arc::clone(&scheduler), OrderMode::Unordered)?;
     let mut worker = scan.worker();
     let mut total = 0usize;
     for _ in 0..16 {
@@ -795,9 +787,9 @@ fn scoped_elementary_zones_proof_cache_and_page_range_coalescing() -> VortexResu
         bound::get_item("key", bound::root(schema_map.vortex_dtype().clone())),
         bound::lit(100i32),
     );
-    let bp = Blueprint::compile(schema_map.vortex_dtype(), Some(pred), ColMask::all())?;
+    let program = ScanProgram::compile(schema_map.vortex_dtype(), Some(pred), ColMask::all())?;
     let relevant =
-        ParquetZoneSource::collect_relevant_leaves(&schema_map, &meta, bp.conjuncts(), &[]);
+        ParquetZoneSource::collect_relevant_leaves(&schema_map, &meta, program.conjuncts(), &[]);
     assert_eq!(relevant.as_ref(), &[0]);
 
     let scoped = ParquetZoneSource::new(
@@ -853,9 +845,9 @@ fn scoped_elementary_zones_proof_cache_and_page_range_coalescing() -> VortexResu
     assert!(merged_metric.is_exact);
 
     // 2. `prune_pages_sync` populates static proof cache and windowed morsel hits `try_cached_proof` in O(1)!
-    let live = scoped.prune_pages_sync(bp.conjuncts())?;
+    let live = scoped.prune_pages_sync(program.conjuncts())?;
     assert_eq!(live, RowSet::from_range(100..200));
-    let falsify_proof = bp.conjuncts()[0]
+    let falsify_proof = program.conjuncts()[0]
         .falsify_proof
         .as_ref()
         .ok_or_else(|| vortex_err!("Expected falsify_proof"))?;

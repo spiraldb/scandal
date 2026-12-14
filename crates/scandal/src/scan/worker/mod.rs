@@ -62,8 +62,8 @@ use vortex_session::VortexSession;
 use crate::budget::segment_budget::{ConsumerTurn, InputWait, SegmentBudget};
 use crate::cache::ScanKvCache;
 use crate::compile::{
-    Blueprint, CompiledConjunct, DictPushdownCompiler, DictPushdownEligibility, EvidenceEvaluator,
-    IneligibleReason,
+    CompiledConjunct, DictPushdownCompiler, DictPushdownEligibility, EvidenceEvaluator,
+    IneligibleReason, ScanProgram,
 };
 use crate::host::HostScanTelemetry;
 use crate::io::read_batch::unclaimed::Claim;
@@ -90,7 +90,7 @@ use super::compute::{
     PendingNestedNode, PlanPath, ReadGoal, ReadyCompute, WorkerExecutor, WorkerProgress,
     WorkerStep, col_mask_contains_path, masks_for_plan, peel_dict_plan, resolve_path_in_plan,
 };
-use super::driver::{OutputControl, PriorityOrder, Registration, Work};
+use super::driver::{OutputControl, PriorityOrder, SharedScan, WorkerRegistration};
 use super::frontier::{
     DiscoveryGuard, PartitionRun, PendingSubtree, SatisfactionBySlot, SubtreeContext,
     SubtreeSelection, WorkerReductionPhase, ZoneRecheck,
@@ -403,7 +403,7 @@ pub struct ScanWorker {
     kv_cache: Option<Arc<ScanKvCache>>,
     max_concurrent_lazy_scouts: usize,
     // Retire after the handoff and every private worker field.
-    shared: Registration,
+    registration: WorkerRegistration,
 }
 
 impl fmt::Debug for ScanWorker {
@@ -425,19 +425,19 @@ impl ScanWorker {
     /// Attach worker-local slots, dynamic proofs and pending operations to one execution.
     #[must_use]
     pub(in crate::scan) fn bind(
-        shared: Registration,
+        registration: WorkerRegistration,
         priority_order: Option<PriorityOrder>,
         root: &Plan,
     ) -> Self {
-        let work = &shared.run;
-        let blueprint = work.request.blueprint();
-        let session = work.request.session().clone();
-        let io_session = work.io_scope.session();
+        let shared_scan = &registration.shared_scan;
+        let program = shared_scan.request.program();
+        let session = shared_scan.request.session().clone();
+        let io_session = shared_scan.io_scope.session();
         let wake_queue = Arc::new(WaitQueue::new());
         let mut exec_ctx = ExecutionCtx::new(session.clone());
-        let planner = Planner::new(Arc::clone(&work.request), &session, &mut exec_ctx);
+        let planner = Planner::new(Arc::clone(&shared_scan.request), &session, &mut exec_ctx);
         Self {
-            steal_victim_hint: shared.index.wrapping_add(1),
+            steal_victim_hint: registration.index.wrapping_add(1),
             root: match root {
                 Plan::Lazy(lazy) => Some(Arc::clone(lazy)),
                 _ => None,
@@ -447,10 +447,10 @@ impl ScanWorker {
             } else {
                 None
             },
-            compute_issuer: ComputeIssuer::new(work),
+            compute_issuer: ComputeIssuer::new(shared_scan),
             reduction_phase: if planner.ordered_reduction {
                 WorkerReductionPhase::AwaitOwner
-            } else if blueprint.is_aggregate() {
+            } else if program.is_aggregate() {
                 WorkerReductionPhase::Independent { contributed: false }
             } else {
                 WorkerReductionPhase::Bypass
@@ -467,25 +467,28 @@ impl ScanWorker {
             ready_batches: VecDeque::new(),
             obligation: Obligation::None,
             stats: WorkerStats::default(),
-            reduction: ReductionOutput::new(blueprint, work.partials.clone()),
-            agg_state: ScanAggState::new(blueprint.aggregates()),
+            reduction: ReductionOutput::new(program, shared_scan.partials.clone()),
+            agg_state: ScanAggState::new(program.aggregates()),
             exec_ctx,
             priority_order,
-            chunking: work.options.chunking,
-            late_mat_gate: work.options.late_mat_gate,
-            evidence_policy: work.options.evidence_policy,
-            kv_cache: work.options.kv_cache.clone(),
-            max_concurrent_lazy_scouts: work.options.max_concurrent_lazy_scouts,
-            shared,
+            chunking: shared_scan.options.chunking,
+            late_mat_gate: shared_scan.options.late_mat_gate,
+            evidence_policy: shared_scan.options.evidence_policy,
+            kv_cache: shared_scan.options.kv_cache.clone(),
+            max_concurrent_lazy_scouts: shared_scan.options.max_concurrent_lazy_scouts,
+            registration,
         }
     }
 
     pub(super) fn refresh_all_dynamic_proofs(&mut self) {
         self.planner.refresh(
-            self.shared.request.session(),
+            self.registration.request.session(),
             &mut self.exec_ctx,
             |idx, generation| {
-                self.shared.bindings.ewma.advance_dyn_gen(idx, generation);
+                self.registration
+                    .bindings
+                    .ewma
+                    .advance_dyn_gen(idx, generation);
             },
         );
     }
@@ -517,18 +520,18 @@ impl ScanWorker {
                         }
                     }
                     Some(false) | None => {
-                        self.shared.bindings.ewma.record(
+                        self.registration.bindings.ewma.record(
                             c_idx,
                             0,
                             execution.morsel.live_rows.len(),
                             0,
                         );
-                        self.shared.bindings.ewma.record_dynamic_selectivity(
+                        self.registration.bindings.ewma.record_dynamic_selectivity(
                             c_idx,
                             cached.dyn_gen,
                             0,
                         );
-                        self.shared
+                        self.registration
                             .output
                             .mark_pruned(execution.morsel.delivery_row_range());
                         return false;
@@ -542,14 +545,14 @@ impl ScanWorker {
     #[inline]
     fn compute_snapshot(&self) -> ComputeSnapshot {
         ComputeSnapshot {
-            bindings: Arc::clone(&self.shared.bindings),
+            bindings: Arc::clone(&self.registration.bindings),
             conjunct_dyn_gens: self.planner.current_dyn_gens_arc(),
         }
     }
 
     #[inline]
     fn ensure_satisfaction_len(&self, sat: &mut SatisfactionBySlot) {
-        let want = self.planner.request.blueprint().conjuncts.len();
+        let want = self.planner.request.program().conjuncts.len();
         if sat.len() < want {
             sat.resize(want, ConjunctSatisfaction::None);
         }
@@ -572,7 +575,7 @@ impl ScanWorker {
             zones_folded_zero_io: self.stats.zones_folded_zero_io,
             zones_scanned_fallback: self.stats.zones_scanned_fallback,
         };
-        self.shared
+        self.registration
             .telemetry
             .record_delta(&self.flushed_telemetry, &cur);
         self.flushed_telemetry = cur;
@@ -580,12 +583,12 @@ impl ScanWorker {
 
     #[inline]
     fn is_past_limit_cutoff(&self, row_start: u64) -> bool {
-        if self.planner.request.blueprint().is_unnest() {
+        if self.planner.request.program().is_unnest() {
             // Under `Emit::Unnest`, parent row ordinals do not 1:1 bound unnested output rows
             // (early parent rows can unnest to 0 rows), so disable speculative parent cutoff.
-            return self.shared.output.is_done();
+            return self.registration.output.is_done();
         }
-        self.shared.output.is_past_limit_cutoff(row_start)
+        self.registration.output.is_past_limit_cutoff(row_start)
     }
 
     #[inline]
@@ -597,7 +600,7 @@ impl ScanWorker {
     }
 
     fn stage_unordered(&mut self, arr: ArrayRef) -> VortexResult<()> {
-        if self.planner.request.blueprint().is_unnest() {
+        if self.planner.request.program().is_unnest() {
             if let Some(chunked) = arr.as_opt::<Chunked>() {
                 for sub_chunk in chunked.chunks() {
                     self.stage_unordered(sub_chunk.clone())?;
@@ -621,20 +624,20 @@ impl ScanWorker {
 
     #[inline]
     fn is_pioneer(&self, row_start: u64) -> bool {
-        self.shared.output.is_pioneer(row_start)
+        self.registration.output.is_pioneer(row_start)
     }
 
     #[inline]
     fn has_ready_unlock(&self) -> bool {
         self.slots.iter().any(WorkerTask::is_ready_unlock)
-            || self.shared.deque.summary().has_ready_unlock
+            || self.registration.deque.summary().has_ready_unlock
     }
 
     #[inline]
     fn flush_io_if_dirty(&mut self) -> bool {
         if self.io_dirty {
             self.io_dirty = false;
-            self.shared.io_scope.flush(&mut self.io_session);
+            self.registration.io_scope.flush(&mut self.io_session);
             true
         } else {
             false
@@ -650,7 +653,7 @@ impl ScanWorker {
     /// Returns the `ConjunctEwmaTable`.
     #[must_use]
     pub fn ewma(&self) -> &Arc<ConjunctEwmaTable> {
-        &self.shared.bindings.ewma
+        &self.registration.bindings.ewma
     }
 
     /// Returns a snapshot of `WorkerStats`.
@@ -669,8 +672,8 @@ impl ScanWorker {
     /// retirement transfers the contribution inside the scan. Collecting
     /// an unfinished prefix could split a checked sum across an overflow.
     pub fn take_agg_state(&mut self) -> VortexResult<ScanAggState> {
-        if self.shared.cancelled() {
-            if let Some(err) = self.shared.failure() {
+        if self.registration.cancelled() {
+            if let Some(err) = self.registration.failure() {
                 return Err(err);
             }
             vortex_error::vortex_bail!("cannot collect an incomplete reduction after cancellation");
@@ -693,7 +696,7 @@ impl ScanWorker {
             self.slots
                 .push(WorkerTask::ReadyCompute { work, est_bytes });
         } else {
-            self.shared
+            self.registration
                 .deque
                 .push_back(StealableTask::ReadyCompute { work, est_bytes });
         }
@@ -704,7 +707,7 @@ impl ScanWorker {
         if est_bytes > 0 {
             self.scheduling.saw_payload = true;
         }
-        self.shared
+        self.registration
             .deque
             .push_back(StealableTask::PendingMorselReads {
                 pool_wake: None,
@@ -717,7 +720,7 @@ impl ScanWorker {
         self.ready_batches.clear();
         self.local_runs.clear();
         self.slots.clear();
-        self.shared.deque.clear();
+        self.registration.deque.clear();
         self.io_dirty = false;
         self.scheduling = RunScheduler::default();
     }
@@ -730,7 +733,7 @@ impl ScanWorker {
     }
 
     fn in_delivery_order(&self, arr: ArrayRef) -> VortexResult<ArrayRef> {
-        if self.shared.output.is_reverse_rows() && arr.len() > 1 {
+        if self.registration.output.is_reverse_rows() && arr.len() > 1 {
             arr.take(PrimitiveArray::from_iter((0..arr.len() as u64).rev()).into_array())
         } else {
             Ok(arr)
@@ -743,10 +746,10 @@ impl ScanWorker {
         arr: ArrayRef,
     ) -> VortexResult<()> {
         if arr.is_empty() {
-            self.shared.output.mark_pruned(row_range);
+            self.registration.output.mark_pruned(row_range);
             return Ok(());
         }
-        if let Some(buffer) = self.shared.output.order_buffer() {
+        if let Some(buffer) = self.registration.output.order_buffer() {
             self.publish_ordered(buffer, row_range, arr, true)
         } else {
             self.stage_unordered(arr)
@@ -768,7 +771,7 @@ impl ScanWorker {
         }
         let array = self.in_delivery_order(arr)?;
         let rows = array.len() as u64;
-        let payload = if self.planner.request.blueprint().is_unnest() {
+        let payload = if self.planner.request.program().is_unnest() {
             OrderedBatch::Page {
                 array,
                 offset: 0,
@@ -784,13 +787,13 @@ impl ScanWorker {
 
     fn abort_early(&mut self) {
         self.pause();
-        let had_remaining = !self.shared.frontier.is_exhausted()
+        let had_remaining = !self.registration.frontier.is_exhausted()
             || self.local_runs.iter().any(|r| r.cursor.remaining() > 0)
             || !self.slots.is_empty()
-            || !self.shared.deque.is_empty();
-        self.shared.needs_input();
+            || !self.registration.deque.is_empty();
+        self.registration.needs_input();
         if had_remaining {
-            self.shared.telemetry.mark_cancelled_early();
+            self.registration.telemetry.mark_cancelled_early();
         }
         self.release_all_slots();
     }
@@ -818,11 +821,11 @@ impl ScanWorker {
             match obligation {
                 Obligation::None => {}
                 Obligation::Input => {
-                    self.shared
+                    self.registration
                         .fail_input(vortex_error::vortex_err!("worker input panicked"));
                 }
                 Obligation::Delivery => {
-                    self.shared
+                    self.registration
                         .fail(vortex_error::vortex_err!("worker delivery panicked"));
                 }
             }
@@ -842,7 +845,7 @@ impl ScanWorker {
             let step = match worker.poll_turn(true, &mut turn)? {
                 ReadyStep::Compute(ready) => {
                     let mut issued = worker.compute_issuer.issue(ready);
-                    issued.handoff(&worker.shared, turn);
+                    issued.handoff(&worker.registration, turn);
                     WorkerStep::Compute(issued)
                 }
                 ReadyStep::Report(WorkerProgress::Batch(batch)) => WorkerStep::Batch(batch),
@@ -857,7 +860,7 @@ impl ScanWorker {
     // Acquire before disarming a resumed wait. One turn spans all inline
     // continuations, including filter-to-decode and pre-output lookahead.
     fn begin_turn(&self) -> Option<ConsumerTurn> {
-        self.shared
+        self.registration
             .scheduler
             .budget()
             .and_then(SegmentBudget::consumer_turn)
@@ -870,7 +873,7 @@ impl ScanWorker {
     ) -> VortexResult<ReadyStep> {
         self.pause();
         let mut pulling = false;
-        let mut step = if !self.shared.needs_input() {
+        let mut step = if !self.registration.needs_input() {
             ReadyStep::Report(WorkerProgress::Done)
         } else if self.reduction_phase == WorkerReductionPhase::Driving
             && self.compute_issuer.pending()
@@ -878,7 +881,7 @@ impl ScanWorker {
             self.wait_for_compute()
         } else if let Some(step) = self
             .reduction_phase
-            .before_poll(&self.shared.frontier, &mut self.agg_state)
+            .before_poll(&self.registration.frontier, &mut self.agg_state)
         {
             ReadyStep::Report(match step {
                 WorkerProgress::Blocked(turnover) => self
@@ -896,7 +899,7 @@ impl ScanWorker {
                 if self.compute_issuer.pending() {
                     step = self.wait_for_compute();
                 } else {
-                    self.reduction_phase.finish(&self.shared.frontier);
+                    self.reduction_phase.finish(&self.registration.frontier);
                 }
             }
             step
@@ -907,16 +910,16 @@ impl ScanWorker {
                 wait: Some(wait), ..
             }) = &self.suspension
         {
-            let mut active = self.shared.steal_pool.sponsor(wait);
+            let mut active = self.registration.steal_pool.sponsor(wait);
             for slot in &self.slots {
                 active |= slot.sponsor(wait);
             }
             if active {
-                self.shared.scheduler.notify_driver();
+                self.registration.scheduler.notify_driver();
             }
         }
         if !matches!(step, ReadyStep::Report(WorkerProgress::Batch(_)))
-            && !self.shared.needs_input()
+            && !self.registration.needs_input()
         {
             drop(step);
             step = ReadyStep::Report(self.drain_committed()?);
@@ -940,10 +943,10 @@ impl ScanWorker {
 
     fn drain_committed(&mut self) -> VortexResult<WorkerProgress> {
         self.abort_early();
-        if let Some(err) = self.shared.failure() {
+        if let Some(err) = self.registration.failure() {
             return Err(err);
         }
-        if !self.shared.cancelled()
+        if !self.registration.cancelled()
             && let Some(batch) = self.try_pop_ordered_batch()?
         {
             return Ok(WorkerProgress::Batch(batch));
@@ -955,9 +958,9 @@ impl ScanWorker {
     // can make progress even when the worker is blocked on another input.
     fn wait_for_compute(&mut self) -> ReadyStep {
         let waiter = self.wake_queue.waiter();
-        let frontier = &self.shared.frontier;
+        let frontier = &self.registration.frontier;
         let shared = frontier.waiter_at(frontier.epoch());
-        if !self.shared.needs_input() {
+        if !self.registration.needs_input() {
             return ReadyStep::Report(WorkerProgress::Done);
         }
         ReadyStep::Report(
@@ -976,10 +979,10 @@ impl ScanWorker {
         // A waiting peer can also resume on a stolen continuation.
         // Register for this turn before exposing the wake to any source.
         let wait = self
-            .shared
+            .registration
             .scheduler
             .budget()
-            .filter(|_| self.shared.steal_pool.metered)
+            .filter(|_| self.registration.steal_pool.metered)
             .map(|b| b.input_wait(&Arc::new(WaitQueue::new())));
         let bridge = match &wait {
             Some(wait) => Waker::from(Arc::clone(wait)),
@@ -1024,7 +1027,7 @@ impl ScanWorker {
                     self.wake_queue.notify_all();
                 }
             }
-            Some(WorkerSuspension::Queued) => self.shared.deque.pause_queued(),
+            Some(WorkerSuspension::Queued) => self.registration.deque.pause_queued(),
             Some(WorkerSuspension::Private { .. }) | None => {}
         }
     }
@@ -1033,15 +1036,15 @@ impl ScanWorker {
         let Some(turn) = turn else { return };
         debug_assert!(self.suspension.is_none());
         let private = self.slots.iter().any(|slot| !slot.is_pending());
-        if !private && self.shared.deque.is_empty() {
+        if !private && self.registration.deque.is_empty() {
             return;
         }
-        let Some(input) = self.shared.defer(turn) else {
+        let Some(input) = self.registration.defer(turn) else {
             return;
         };
         if private {
             self.suspension = Some(WorkerSuspension::Private { _input: input });
-        } else if self.shared.deque.defer_queued(input) {
+        } else if self.registration.deque.defer_queued(input) {
             self.suspension = Some(WorkerSuspension::Queued);
         }
     }
@@ -1052,24 +1055,24 @@ impl ScanWorker {
         match result {
             Ok(value) => Ok(Some(value)),
             Err(error) => {
-                self.shared.fail_input(error);
+                self.registration.fail_input(error);
                 self.flush_telemetry();
                 self.abort_early();
-                self.shared.failure().map_or(Ok(None), Err)
+                self.registration.failure().map_or(Ok(None), Err)
             }
         }
     }
 
     fn finish_batch(&mut self, batch: ArrayRef) -> VortexResult<Option<ArrayRef>> {
         self.obligation = Obligation::Delivery;
-        if self.shared.needs_input() {
+        if self.registration.needs_input() {
             let lookahead = self.stage_pre_batch_lookahead();
             self.settle_input(lookahead)?;
         }
-        if !self.shared.needs_input() {
+        if !self.registration.needs_input() {
             self.abort_early();
-            if self.shared.cancelled() {
-                return self.shared.failure().map_or(Ok(None), Err);
+            if self.registration.cancelled() {
+                return self.registration.failure().map_or(Ok(None), Err);
             }
         }
         self.pause();
@@ -1099,21 +1102,21 @@ impl ScanWorker {
 
     fn complete_turn(&mut self, result: ComputeOutput) -> VortexResult<Option<ArrayRef>> {
         self.pause();
-        if !self.shared.needs_input() {
+        if !self.registration.needs_input() {
             self.abort_early();
-            return self.shared.failure().map_or(Ok(None), Err);
+            return self.registration.failure().map_or(Ok(None), Err);
         }
         let completed = self.complete_inner(result);
         let out = self.settle_input(completed)?.flatten();
-        if self.shared.needs_input() {
+        if self.registration.needs_input() {
             self.flush_io_if_dirty();
         }
         self.wake_queue.notify_all();
         if let Some(batch) = out {
             self.finish_batch(batch)
-        } else if !self.shared.needs_input() {
+        } else if !self.registration.needs_input() {
             self.abort_early();
-            self.shared.failure().map_or(Ok(None), Err)
+            self.registration.failure().map_or(Ok(None), Err)
         } else {
             Ok(None)
         }
@@ -1124,19 +1127,19 @@ impl ScanWorker {
     /// zero-I/O mocks), overlapping next-chunk reads with downstream CPU even on dynamic-filter scans.
     fn stage_pre_batch_lookahead(&mut self) -> VortexResult<()> {
         if self.reduction.window().is_some()
-            || self.shared.cancelled()
-            || self.shared.output.is_done()
-            || self.shared.output.has_row_limit()
+            || self.registration.cancelled()
+            || self.registration.output.is_done()
+            || self.registration.output.has_row_limit()
             || (!self.scheduling.saw_payload
-                && !self.shared.frontier.has_discovery()
-                && !self.shared.frontier.has_lazy_prefix()
+                && !self.registration.frontier.has_discovery()
+                && !self.registration.frontier.has_lazy_prefix()
                 && !self.local_runs.iter().any(|r| r.may_open_files))
         {
             let _ = self.flush_io_if_dirty();
             return Ok(());
         }
         let has_pending =
-            self.slots.iter().any(WorkerTask::is_pending) || self.shared.deque.flags().2;
+            self.slots.iter().any(WorkerTask::is_pending) || self.registration.deque.flags().2;
         if !has_pending && !self.has_ready_unlock() {
             let mut fuel = dispatch::PLANNING_QUANTUM;
             let _ = self.advance_subtrees(&mut fuel)?;
@@ -1160,18 +1163,18 @@ impl ScanWorker {
                 match worker.poll_turn(!exec.has_buffered_output(), &mut turn)? {
                     ReadyStep::Report(progress) => {
                         if matches!(progress, WorkerProgress::Batch(_))
-                            && worker.shared.scheduler.has_formable_io()
+                            && worker.registration.scheduler.has_formable_io()
                         {
                             exec.kick_io();
                         }
                         return Ok(progress);
                     }
                     ReadyStep::Compute(work) => {
-                        if worker.shared.scheduler.has_formable_io() {
+                        if worker.registration.scheduler.has_formable_io() {
                             exec.kick_io();
                         }
                         if worker.settle_input(exec.before_compute())?.is_none()
-                            || !worker.shared.needs_input()
+                            || !worker.registration.needs_input()
                         {
                             continue;
                         }
@@ -1179,7 +1182,7 @@ impl ScanWorker {
                             continue;
                         };
                         if let Some(arr) = worker.complete_turn(res)? {
-                            if worker.shared.scheduler.has_formable_io() {
+                            if worker.registration.scheduler.has_formable_io() {
                                 exec.kick_io();
                             }
                             return Ok(WorkerProgress::Batch(arr));
@@ -1203,7 +1206,7 @@ impl ScanWorker {
             match worker.poll_turn(true, &mut turn)? {
                 ReadyStep::Report(progress) => Ok(progress),
                 ReadyStep::Compute(work) => {
-                    let mut ctx = ExecutionCtx::new(worker.shared.request.session().clone());
+                    let mut ctx = ExecutionCtx::new(worker.registration.request.session().clone());
                     let Some(res) = worker.settle_input(work.execute_with(&mut ctx))? else {
                         return Ok(WorkerProgress::Yield);
                     };
@@ -1232,7 +1235,7 @@ impl ScanWorker {
                 return Ok(ReadyStep::Report(WorkerProgress::Yield));
             }
             fuel -= 1;
-            if !self.shared.needs_input() {
+            if !self.registration.needs_input() {
                 return Ok(ReadyStep::Report(WorkerProgress::Yield));
             }
             if let Some(batch) = self.pop_ready_batch()? {
@@ -1243,14 +1246,16 @@ impl ScanWorker {
             //    concurrent `PendingNodeTask`, `PendingEvidence`, or stealable `PendingMorselReads` completion
             //    is guaranteed to advance them, then poll all active slots + own deque.
             let wake_epoch = self.wake_queue.epoch();
-            let steal_epoch = self.shared.steal_pool.epoch();
+            let steal_epoch = self.registration.steal_pool.epoch();
             // A peer can complete the current prefix with a tombstone.
             // Observe its epoch before polling parked pages and inspecting output.
             let prefix_waiter = self
-                .shared
+                .registration
                 .output
                 .order_buffer()
-                .filter(|_| self.shared.steal_pool.metered || self.shared.frontier.uses_prefix())
+                .filter(|_| {
+                    self.registration.steal_pool.metered || self.registration.frontier.uses_prefix()
+                })
                 .map(|ob| ob.progress_waiter());
 
             let polled_progress = self.poll_slots()?;
@@ -1261,7 +1266,7 @@ impl ScanWorker {
             if let Some(batch) = self.try_pop_ordered_batch()? {
                 return Ok(ReadyStep::Report(WorkerProgress::Batch(batch)));
             }
-            if self.shared.output.is_done() {
+            if self.registration.output.is_done() {
                 self.abort_early();
                 return Ok(ReadyStep::Report(WorkerProgress::Done));
             }
@@ -1269,11 +1274,12 @@ impl ScanWorker {
             // 3. If idle locally, steal already-ready in-RAM work (`UnlockIo` > `EmitBatch` >
             //    completed `PendingMorselReads`) from peer deques BEFORE bisect-stealing unstarted
             //    `PartitionRun` chunks — draining `SegmentBudget` RAM and eliminating stragglers.
-            if (self.slots.iter().all(WorkerTask::is_pending) && !self.shared.deque.has_any_ready())
+            if (self.slots.iter().all(WorkerTask::is_pending)
+                && !self.registration.deque.has_any_ready())
                 && let Some(stolen) = self
-                    .shared
+                    .registration
                     .steal_pool
-                    .try_steal(&self.shared.deque, &mut self.steal_victim_hint)
+                    .try_steal(&self.registration.deque, &mut self.steal_victim_hint)
             {
                 self.stats.steals += 1;
                 match stolen {
@@ -1296,7 +1302,7 @@ impl ScanWorker {
             }
 
             // 4. Snapshot before checking returned operations or discovering work.
-            let frontier_epoch = self.shared.frontier.epoch();
+            let frontier_epoch = self.registration.frontier.epoch();
             if let Some(batch) = self.pop_ready_batch()? {
                 return Ok(ReadyStep::Report(WorkerProgress::Batch(batch)));
             }
@@ -1304,11 +1310,11 @@ impl ScanWorker {
                 mut slots,
                 queued,
                 fold,
-            }) = self.shared.frontier.take_pending()
+            }) = self.registration.frontier.take_pending()
             {
                 self.slots.append(&mut slots);
                 for slot in queued {
-                    self.shared.deque.push_back(slot);
+                    self.registration.deque.push_back(slot);
                 }
                 if let Some(fold) = fold {
                     self.resume_partial(fold)?;
@@ -1350,10 +1356,10 @@ impl ScanWorker {
             }
 
             // 7. All active local / deque slots are blocked on I/O/async, or all are empty.
-            if !self.slots.is_empty() || !self.shared.deque.is_empty() {
+            if !self.slots.is_empty() || !self.registration.deque.is_empty() {
                 if let Some(waiter) = self.build_blocked_waiter(
                     self.wake_queue.waiter_at(wake_epoch),
-                    self.shared.steal_pool.waiter_at(steal_epoch),
+                    self.registration.steal_pool.waiter_at(steal_epoch),
                     frontier_epoch,
                     prefix_waiter.as_ref(),
                 ) {
@@ -1367,14 +1373,14 @@ impl ScanWorker {
             // A short, nonblocking probe is enough while local work exists.
             // Sleeping requires a stable check of *every* victim and its epoch.
             if self
-                .shared
+                .registration
                 .steal_pool
-                .ready_peer(&self.shared.deque, &mut self.steal_victim_hint)
+                .ready_peer(&self.registration.deque, &mut self.steal_victim_hint)
             {
                 continue;
             }
-            let steal_waiter = self.shared.steal_pool.waiter_at(steal_epoch);
-            if let Some(ob) = self.shared.output.order_buffer().cloned() {
+            let steal_waiter = self.registration.steal_pool.waiter_at(steal_epoch);
+            if let Some(ob) = self.registration.output.order_buffer().cloned() {
                 match self.pop_ordered(&ob)? {
                     OrderedStep::Batch { payload, .. } => {
                         return Ok(ReadyStep::Report(WorkerProgress::Batch(payload)));
@@ -1386,7 +1392,7 @@ impl ScanWorker {
                         }
                         // A retiring peer may transfer an outstanding footer
                         // without advancing the ordered output boundary.
-                        let frontier = self.shared.frontier.waiter_at(frontier_epoch);
+                        let frontier = self.registration.frontier.waiter_at(frontier_epoch);
                         if let Some(wait) =
                             self.park_on(wake_waiter, [waiter, steal_waiter, frontier])
                         {
@@ -1398,18 +1404,18 @@ impl ScanWorker {
                 }
             }
 
-            if !self.shared.needs_input() {
+            if !self.registration.needs_input() {
                 self.abort_early();
                 return Ok(ReadyStep::Report(WorkerProgress::Done));
             }
-            if self.shared.steal_pool.total_len() == 0
-                && self.shared.frontier.is_exhausted()
+            if self.registration.steal_pool.total_len() == 0
+                && self.registration.frontier.is_exhausted()
                 && !steal_waiter.has_advanced()
             {
                 return Ok(ReadyStep::Report(WorkerProgress::Done));
             }
             let wake_waiter = self.wake_queue.waiter_at(wake_epoch);
-            let frontier = self.shared.frontier.waiter_at(frontier_epoch);
+            let frontier = self.registration.frontier.waiter_at(frontier_epoch);
             if let Some(wait) = self.park_on(wake_waiter, [steal_waiter, frontier]) {
                 return Ok(ReadyStep::Report(WorkerProgress::Blocked(wait)));
             }
@@ -1438,7 +1444,7 @@ impl ScanWorker {
                 if let Some(rc) = result_cache {
                     self.maybe_enqueue_empty_result_cache(rc);
                 }
-                self.shared.output.mark_pruned(row_range);
+                self.registration.output.mark_pruned(row_range);
                 Ok(None)
             }
             ComputeOutcome::FilterStep {
@@ -1568,7 +1574,7 @@ impl ScanWorker {
                     if let Some(rc) = result_cache {
                         self.maybe_enqueue_empty_result_cache(rc);
                     }
-                    self.shared.output.mark_pruned(row_range);
+                    self.registration.output.mark_pruned(row_range);
                     Ok(None)
                 }
                 DecodedOutput::AggregateRows(count) => {
@@ -1585,7 +1591,7 @@ impl ScanWorker {
                     {
                         let (work, est_bytes) = ReadyCompute::aggregate_partial(
                             row_range.start,
-                            Arc::clone(&self.shared.bindings),
+                            Arc::clone(&self.registration.bindings),
                             Arc::clone(window),
                             agg_arr,
                             result.file_permit,
@@ -1594,18 +1600,18 @@ impl ScanWorker {
                             .push(WorkerTask::ReadyCompute { work, est_bytes });
                         return Ok(None);
                     }
-                    let bp = Arc::clone(self.planner.request.blueprint());
+                    let program = Arc::clone(self.planner.request.program());
                     let batch = self.reduce(
                         &position,
                         result_cache.map(|rc| (rc, agg_arr.row_count())),
-                        |state, ctx| state.fold_inputs(&agg_arr, bp.aggregates(), ctx),
+                        |state, ctx| state.fold_inputs(&agg_arr, program.aggregates(), ctx),
                     )?;
                     Ok(batch)
                 }
                 DecodedOutput::AcrossSegments(arr, rows) => {
                     let arr = self.in_delivery_order(arr)?;
                     let ob = self
-                        .shared
+                        .registration
                         .output
                         .order_buffer()
                         .ok_or_else(|| vortex_error::vortex_err!("missing ordered output"))?;
@@ -1617,12 +1623,12 @@ impl ScanWorker {
                     if let Some(rc) = result_cache {
                         self.maybe_enqueue_array_result_cache(rc, &arr);
                     }
-                    if let Some(buffer) = self.shared.output.order_buffer() {
+                    if let Some(buffer) = self.registration.output.order_buffer() {
                         self.publish_ordered(buffer, row_range, arr, true)?;
                         self.try_pop_ordered_batch()
-                    } else if !self.shared.output.has_row_limit()
+                    } else if !self.registration.output.has_row_limit()
                         && self.ready_batches.is_empty()
-                        && (!self.planner.request.blueprint().is_unnest()
+                        && (!self.planner.request.program().is_unnest()
                             || arr.len() <= self.unnest_chunk_max_rows())
                     {
                         Ok(Some(arr))
@@ -1636,14 +1642,15 @@ impl ScanWorker {
     }
 
     fn pop_ready_batch(&mut self) -> VortexResult<Option<ArrayRef>> {
-        self.claim_unordered().map_err(|err| self.shared.fail(err))
+        self.claim_unordered()
+            .map_err(|err| self.registration.fail(err))
     }
 
     fn claim_unordered(&mut self) -> VortexResult<Option<ArrayRef>> {
         while let Some(arr) = self
             .ready_batches
             .pop_front()
-            .or_else(|| self.shared.frontier.take_output())
+            .or_else(|| self.registration.frontier.take_output())
         {
             if arr.is_empty() {
                 continue;
@@ -1651,7 +1658,7 @@ impl ScanWorker {
             if let OutputControl::Unordered {
                 remaining: Some(rem),
                 ..
-            } = self.shared.output.clone()
+            } = self.registration.output.clone()
             {
                 let n = u64::try_from(arr.len()).unwrap_or(u64::MAX);
                 let mut cur = rem.load(Ordering::Acquire);
@@ -1676,12 +1683,12 @@ impl ScanWorker {
                 }
                 self.obligation = Obligation::Delivery;
                 if rem.load(Ordering::Acquire) == 0 {
-                    self.shared.needs_input();
+                    self.registration.needs_input();
                 }
                 if claimed < n {
-                    self.shared.telemetry.mark_cancelled_early();
+                    self.registration.telemetry.mark_cancelled_early();
                     let take_usize = usize::try_from(claimed).unwrap_or(arr.len());
-                    if self.planner.request.blueprint().is_unnest() {
+                    if self.planner.request.program().is_unnest() {
                         return Ok(Some(super::unnest::slice_unnest_batch(
                             &arr,
                             0..take_usize,
@@ -1705,7 +1712,7 @@ impl ScanWorker {
         // Both segmented drain and slicing can unwind after advancing
         // the shared prefix. They own delivery throughout the operation.
         self.obligation = Obligation::Delivery;
-        let step = if let Some(segments) = self.shared.output.segments() {
+        let step = if let Some(segments) = self.registration.output.segments() {
             segments.pop_next(buffer)
         } else {
             let max_rows = self.unnest_chunk_max_rows();
@@ -1730,7 +1737,7 @@ impl ScanWorker {
         if !matches!(step, Ok(OrderedStep::Batch { .. })) {
             self.obligation = Obligation::Input;
         }
-        step.map_err(|err| self.shared.fail(err))
+        step.map_err(|err| self.registration.fail(err))
     }
 
     fn delivery_slice(&mut self, payload: OrderedBatch, take: usize) -> VortexResult<ArrayRef> {
@@ -1747,7 +1754,7 @@ impl ScanWorker {
     }
 
     fn try_pop_ordered_batch(&mut self) -> VortexResult<Option<ArrayRef>> {
-        let Some(ob) = self.shared.output.order_buffer().cloned() else {
+        let Some(ob) = self.registration.output.order_buffer().cloned() else {
             return Ok(None);
         };
         match self.pop_ordered(&ob)? {
@@ -1756,7 +1763,7 @@ impl ScanWorker {
         }
     }
 
-    /// Picks the highest-priority [`ReadyCompute`] across `self.slots` and `self.shared.deque`:
+    /// Picks the highest-priority [`ReadyCompute`] across `self.slots` and `self.registration.deque`:
     /// 1. `unlocks_io == true` first (lowest `row_start`) so dependent I/O waves launch before
     ///    entering a terminal `Project` decode.
     /// 2. Earliest `EmitBatch` (lowest `row_start`) so `OrderBuffer` / `Pioneer` advances first.
@@ -1773,7 +1780,7 @@ impl ScanWorker {
             }
         }
         if let Some(work) = self
-            .shared
+            .registration
             .deque
             .pop_best_ready_compute(best_idx.map(|_| best_key))
         {
@@ -1800,11 +1807,11 @@ impl ScanWorker {
     ) -> Option<Waiter> {
         // A sibling can satisfy LIMIT while this worker is waiting for a slow
         // footer. Register against the epochs captured before admission.
-        let limited = self.shared.output.has_row_limit();
-        if limited && self.shared.output.is_done() {
+        let limited = self.registration.output.has_row_limit();
+        if limited && self.registration.output.is_done() {
             return None;
         }
-        let has_deque = !self.shared.deque.is_empty();
+        let has_deque = !self.registration.deque.is_empty();
         // A peer may have taken the last queued read since our poll.
         // Re-enter the idle protocol instead of parking without a wake source.
         if !has_deque && self.slots.is_empty() {
@@ -1812,21 +1819,21 @@ impl ScanWorker {
         }
         // Register before sleeping even for a single pending read. The host
         // may cancel without completing that read until the scan has drained.
-        if self.shared.cancelled() {
+        if self.registration.cancelled() {
             return None;
         }
         if worker_waiter.has_advanced() {
             return None;
         }
-        if (has_deque && self.shared.deque.has_any_ready())
+        if (has_deque && self.registration.deque.has_any_ready())
             || self
-                .shared
+                .registration
                 .steal_pool
-                .ready_peer(&self.shared.deque, &mut self.steal_victim_hint)
+                .ready_peer(&self.registration.deque, &mut self.steal_victim_hint)
         {
             return None;
         }
-        let frontier = self.shared.frontier.waiter_at(frontier_epoch);
+        let frontier = self.registration.frontier.waiter_at(frontier_epoch);
         self.park_on(
             worker_waiter,
             std::iter::once(frontier)
@@ -1878,15 +1885,15 @@ impl ScanWorker {
         self.resume_morsel(pending.execution, pending.resume_point, buffers)
     }
 
-    /// Polls every pending slot in `self.slots` and completed `PendingMorselReads`s in `self.shared.deque`.
+    /// Polls every pending slot in `self.slots` and completed `PendingMorselReads`s in `self.registration.deque`.
     /// Returns `true` if at least one slot transitioned or completed.
     fn poll_slots(&mut self) -> VortexResult<bool> {
         let mut progressed = false;
         // Leave surplus successes in their original slots while compute
         // is ready. A thief may consume them, or pressure may reclaim them.
-        let claim = !self.shared.steal_pool.metered
+        let claim = !self.registration.steal_pool.metered
             || (!self.slots.iter().any(|s| !s.is_pending())
-                && self.shared.deque.summary().ready_count == 0);
+                && self.registration.deque.summary().ready_count == 0);
         // Preserve the allocation on the common synchronous path. The stealable
         // deque still needs polling even when local compute is already ready.
         let slots = match self.slots.as_slice() {
@@ -1897,9 +1904,15 @@ impl ScanWorker {
         while let Some(slot) = iter.next() {
             match slot {
                 WorkerTask::AwaitHead(page) => {
-                    if !self.shared.output.order_buffer().is_some_and(|buffer| {
-                        buffer.await_head(page.execution.morsel.delivery_row_range().start, true)
-                    }) {
+                    if !self
+                        .registration
+                        .output
+                        .order_buffer()
+                        .is_some_and(|buffer| {
+                            buffer
+                                .await_head(page.execution.morsel.delivery_row_range().start, true)
+                        })
+                    {
                         self.resume_unnest_page(*page)?;
                         progressed = true;
                     } else {
@@ -1943,9 +1956,9 @@ impl ScanWorker {
             }
         }
 
-        if claim && !self.shared.deque.is_empty() {
+        if claim && !self.registration.deque.is_empty() {
             let mut ready_io = Vec::new();
-            self.shared.deque.drain_ready_io(&mut ready_io);
+            self.registration.deque.drain_ready_io(&mut ready_io);
             for pending in ready_io {
                 progressed = true;
                 self.complete_pending_morsel_reads(pending)?;
@@ -2019,13 +2032,13 @@ impl ScanWorker {
         mut execution: MorselExecution,
         buffers: &ReadBuffers,
     ) -> VortexResult<()> {
-        if self.planner.request.blueprint().unnest_spec().is_some() {
+        if self.planner.request.program().unnest_spec().is_some() {
             execution.finish_unnest_page();
         }
         if let Some(resume) = execution.unnest_resume {
             execution.morsel.live_rows = resume.remaining(
                 &execution.morsel.live_rows,
-                self.shared.output.is_reverse_rows(),
+                self.registration.output.is_reverse_rows(),
             );
         }
         let physical_row_range = execution.morsel.subtree_context.row_placement.physical();
@@ -2037,11 +2050,15 @@ impl ScanWorker {
             self.prune_morsel(execution);
             return Ok(());
         }
-        let order = self.shared.bindings.ewma.ordered_conjuncts_with_priors(
-            self.planner.request.blueprint().conjuncts.len(),
-            0,
-            &self.planner.request.blueprint().conjunct_priors,
-        );
+        let order = self
+            .registration
+            .bindings
+            .ewma
+            .ordered_conjuncts_with_priors(
+                self.planner.request.program().conjuncts.len(),
+                0,
+                &self.planner.request.program().conjunct_priors,
+            );
         let active_rows = execution.morsel.live_rows.clone();
         self.advance_filter_step(execution, order.to_vec(), 0, active_rows, buffers)
     }
@@ -2153,7 +2170,7 @@ impl ScanWorker {
     }
 
     fn adopt_partition_run(&mut self, run: Arc<PartitionRun>) {
-        let Some(run) = self.shared.frontier.publish_run(run, true) else {
+        let Some(run) = self.registration.frontier.publish_run(run, true) else {
             return;
         };
         self.local_runs.push(run);
@@ -2163,20 +2180,22 @@ impl ScanWorker {
 impl Drop for ScanWorker {
     fn drop(&mut self) {
         let _callbacks = Callbacks::enter();
-        self.shared.handoff = self.begin_turn();
+        self.registration.handoff = self.begin_turn();
         self.compute_issuer.retire();
         // The last deque removal can synchronously wake a peer. Keep
         // discovery live until transferred work is visible on the frontier.
-        let publication = (!self.shared.deque.is_empty()
+        let publication = (!self.registration.deque.is_empty()
             || !self.slots.is_empty()
             || !self.ready_batches.is_empty()
             || !self.local_runs.is_empty())
-        .then(|| self.shared.frontier.publishing());
+        .then(|| self.registration.frontier.publishing());
         self.pause();
         self.flush_telemetry();
-        let preserve_work = self.shared.needs_input();
+        let preserve_work = self.registration.needs_input();
         if preserve_work && !self.ready_batches.is_empty() {
-            self.shared.frontier.return_output(&mut self.ready_batches);
+            self.registration
+                .frontier
+                .return_output(&mut self.ready_batches);
         }
         if preserve_work {
             // Staged demand belongs to the retiring IoSession. A transferred
@@ -2190,10 +2209,10 @@ impl Drop for ScanWorker {
                 }
             }
             let slots = std::mem::take(&mut self.slots);
-            let queued = self.shared.deque.drain_all();
+            let queued = self.registration.deque.drain_all();
             let fold = self.retire_partial();
             if !slots.is_empty() || !queued.is_empty() || fold.is_some() {
-                self.shared.frontier.return_pending(WorkerHandoff {
+                self.registration.frontier.return_pending(WorkerHandoff {
                     slots,
                     queued,
                     fold,
@@ -2201,12 +2220,12 @@ impl Drop for ScanWorker {
                 returned_any = true;
             }
             if returned_any {
-                self.shared.frontier.notify_waiters();
+                self.registration.frontier.notify_waiters();
             }
         }
         drop(publication);
         self.release_all_slots();
         self.reduction_phase
-            .retire(&self.shared.frontier, &mut self.agg_state);
+            .retire(&self.registration.frontier, &mut self.agg_state);
     }
 }

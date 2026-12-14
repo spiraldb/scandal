@@ -45,7 +45,7 @@ impl Relation {
 
 /// What one pass over a file's value zones proves about their bounds.
 #[derive(Debug, Default)]
-pub(super) struct BoundScan {
+pub(super) struct ExecutionInputs {
     /// Value zones whose `min` equals their `max`.
     pub(super) constant: Vec<bool>,
     /// Some value zone's `min` is not `<=` its `max`.
@@ -64,7 +64,7 @@ pub(super) struct BoundScan {
 /// bounds) are ever read.
 pub(super) trait ZoneBounds: Send + Sync {
     /// Compares the bounds of every zone set in `value`, in zone order.
-    fn scan(&self, value: &BitBuffer) -> BoundScan;
+    fn scan(&self, value: &BitBuffer) -> ExecutionInputs;
 
     /// Zone `zone`'s bound on `side` as a [`DynamicValue`].
     fn dynamic(&self, side: Side, zone: usize) -> DynamicValue;
@@ -235,11 +235,11 @@ impl<S> Columns<S> {
 }
 
 impl<T: Bound, S: Deref<Target = [T]> + Send + Sync> ZoneBounds for Columns<S> {
-    fn scan(&self, value: &BitBuffer) -> BoundScan {
+    fn scan(&self, value: &BitBuffer) -> ExecutionInputs {
         let (min, max) = (&*self.min, &*self.max);
-        let mut scan = BoundScan {
+        let mut scan = ExecutionInputs {
             constant: vec![false; min.len()],
-            ..BoundScan::default()
+            ..ExecutionInputs::default()
         };
         let mut prev: Option<usize> = None;
         for z in value.set_indices() {

@@ -14,9 +14,10 @@ use vortex_error::{VortexResult, vortex_bail};
 use super::{ResolvedDeleteSource, SplitProgress, Splitter};
 use vortex_expr::bound::lit;
 
-use crate::compile::Blueprint;
+use crate::ScanRequest;
+use crate::compile::ScanProgram;
+use crate::format::ExpansionRequest;
 use crate::format::LayoutDemand;
-use crate::format::{ExpansionRequest, ScanSpec};
 use crate::kernel::RowSet;
 use crate::plan::{
     DeleteSource, IoCx, LazyLayout, LazyNode, PartitionIndex, PartitionSource, Plan,
@@ -111,7 +112,7 @@ impl LazyNode for File {
                     Ok(Arc::new(Plan::Leaf(Arc::new(RowIdLeaf::new(0, 5)))))
                 }
                 Self::QueryAware
-                    if request.needs().row_address
+                    if request.requirements().row_address
                         && !request.demand_for(&DTYPE).compaction_allowed() =>
                 {
                     Ok(Plan::from_partition_source(Arc::new(Groups)))
@@ -126,11 +127,11 @@ impl LazyNode for File {
 #[test]
 fn split_pruning_and_expansion_use_one_binding() -> VortexResult<()> {
     let file = Arc::new(Plan::Lazy(Arc::new(File::Predicate)));
-    let reject = Arc::new(Blueprint::project_all(&DTYPE, Some(lit(false))));
-    let request = ScanSpec::new(reject);
-    let keep = Arc::new(Blueprint::project_all(&DTYPE, None));
+    let reject = Arc::new(ScanProgram::project_all(&DTYPE, Some(lit(false))));
+    let request = ScanRequest::from(reject);
+    let keep = Arc::new(ScanProgram::project_all(&DTYPE, None));
 
-    let mut splitter = Splitter::new(Arc::clone(&file), 1).with_spec(ScanSpec::new(keep));
+    let mut splitter = Splitter::new(Arc::clone(&file), 1).with_request(ScanRequest::from(keep));
     let SplitProgress::Done(splits) = splitter.step()? else {
         vortex_bail!("unexpected I/O");
     };
@@ -138,7 +139,7 @@ fn split_pruning_and_expansion_use_one_binding() -> VortexResult<()> {
     assert_eq!(splits[0].row_range, 0..5);
     assert_eq!(splitter.stats().lazy_expansions, 1);
 
-    let mut splitter = Splitter::new(file, 1).with_spec(request);
+    let mut splitter = Splitter::new(file, 1).with_request(request);
     assert!(matches!(splitter.step()?, SplitProgress::Done(splits) if splits.is_empty()));
     assert_eq!(splitter.stats().lazy_expansions, 0);
     Ok(())
@@ -284,9 +285,10 @@ fn distributed_ranges_require_stable_file_positions_even_without_deletes() -> Vo
         let split = |file| {
             let mut splitter = Splitter::new(Arc::new(Plan::Lazy(Arc::new(file))), 2);
             if bound {
-                splitter = splitter.with_spec(ScanSpec::new(Arc::new(Blueprint::project_all(
-                    &DTYPE, None,
-                ))));
+                splitter = splitter.with_request(ScanRequest::new(
+                    None,
+                    crate::plan::Emit::project_all(&DTYPE),
+                ));
             }
             splitter.step()
         };
@@ -370,7 +372,7 @@ async fn deferred_windows_keep_parent_positions_and_local_deletes() -> VortexRes
     let Plan::Lazy(node) = window.as_ref() else {
         vortex_bail!("expected lazy window")
     };
-    let request = ScanSpec::new(Arc::new(Blueprint::project_all(&DTYPE, None))).with_deletes(
+    let request = ScanRequest::new(None, crate::plan::Emit::project_all(&DTYPE)).with_deletes(
         Arc::new(ResolvedDeleteSource::new(RowSet::from_range(1..2))),
     );
     let request = request.for_expansion(crate::compile::EvidenceEvaluator::default_session());
@@ -397,7 +399,7 @@ impl ZoneSource for Incomplete {
 
 #[test]
 fn incomplete_evidence_cannot_drop_rows_at_split_time() -> VortexResult<()> {
-    let bp = Arc::new(Blueprint::project_all(
+    let program = Arc::new(ScanProgram::project_all(
         &DTYPE,
         Some(crate::plan::eq(crate::plan::root(), crate::plan::lit(1_u64)).bind(&DTYPE)?),
     ));
@@ -407,7 +409,7 @@ fn incomplete_evidence_cannot_drop_rows_at_split_time() -> VortexResult<()> {
             zones: Arc::new(Incomplete(ZoneBounds::Ragged(ranges.into()))),
         };
         let mut splitter =
-            Splitter::new(Arc::new(plan), 1).with_spec(ScanSpec::new(Arc::clone(&bp)));
+            Splitter::new(Arc::new(plan), 1).with_request(ScanRequest::from(Arc::clone(&program)));
         let SplitProgress::Done(parts) = splitter.step()? else {
             vortex_bail!("unexpected I/O")
         };

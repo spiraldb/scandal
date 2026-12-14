@@ -37,7 +37,7 @@ impl ReadyCompute {
                 .fold(0_u64, |sum, a| sum.saturating_add(a.nbytes())),
         };
         let input_bytes = usize::try_from(input_bytes).unwrap_or(usize::MAX);
-        let state = ScanAggState::try_new(bindings.blueprint.aggregates())?;
+        let state = ScanAggState::try_new(bindings.program.aggregates())?;
         Ok(Self::resume(
             row_start,
             Box::new(AggregatePartialTask {
@@ -72,7 +72,7 @@ impl AggregatePartialTask {
     ) -> VortexResult<ComputeOutput> {
         let more = self.cursor.advance(
             &mut self.state,
-            self.bindings.blueprint.aggregates(),
+            self.bindings.program.aggregates(),
             self.window.max_rows,
             ctx,
         )?;

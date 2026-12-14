@@ -21,8 +21,8 @@ pub use compute::{
     ComputeResult, InlineExecutor, IssuedCompute, WorkerExecutor, WorkerProgress, WorkerStep,
 };
 pub use driver::{
-    EvidencePolicy, OrderMode, PriorityOrder, Scan, ScanAdmission, ScanBuilder, ScanOptions,
-    ScanParticipant, ScanPlan,
+    EvidencePolicy, OrderMode, PreparedScan, PriorityOrder, Scan, ScanAdmission, ScanBuilder,
+    ScanOptions, ScanParticipant,
 };
 pub use frontier::{Frontier, Morsel, PartitionRun, SatisfactionBySlot};
 pub use worker::{ScanWorker, WorkerDependencies, WorkerStats};
@@ -45,8 +45,8 @@ mod tests {
     use vortex_error::VortexResult;
     use vortex_expr::{and, col, eq, gt_eq, lit, root};
 
-    use crate::compile::{Blueprint, ZoneStats};
-    use crate::format::ScanSpec;
+    use crate::ScanRequest;
+    use crate::compile::{ScanProgram, ZoneStats};
     use crate::io::{
         ByteRead, IoIntent, IoRequest, ObjectId, ObjectIdentity, ObjectSpec, Priority, ReadResult,
         ReadTarget,
@@ -183,13 +183,13 @@ mod tests {
             })
         };
 
-        let bp = Arc::new(Blueprint::project_all(&struct_dtype, None));
+        let program = Arc::new(ScanProgram::project_all(&struct_dtype, None));
         let dummy_plan = Arc::new(Plan::Empty {
             dtype: struct_dtype.clone(),
         });
         let scan = Scan::open(
             dummy_plan,
-            ScanSpec::new(Arc::clone(&bp)),
+            ScanRequest::from(Arc::clone(&program)),
             OrderMode::RowOrdered,
         )
         .expect("valid scan");
@@ -203,8 +203,8 @@ mod tests {
         let s0 = make_struct(obj, 100);
         let s1 = make_struct(obj, 100);
         let real_plan = Plan::from_partitions(struct_dtype, vec![s0, s1]);
-        let scan =
-            Scan::open(real_plan, ScanSpec::new(bp), OrderMode::RowOrdered).expect("valid scan");
+        let scan = Scan::open(real_plan, ScanRequest::from(program), OrderMode::RowOrdered)
+            .expect("valid scan");
         let _obj = scan.scheduler().register(ObjectSpec::new(
             ObjectIdentity::named("mem://test2.bin"),
             192,
@@ -319,9 +319,8 @@ mod tests {
             zones: Arc::new(BoundedZoneEvidence),
         });
         let filter = eq(root(), lit(999_i32)).bind(&i32_dtype).expect("bind");
-        let bp = Arc::new(Blueprint::project_all(&i32_dtype, Some(filter)));
-        let scan =
-            Scan::open(indexed, ScanSpec::new(bp), OrderMode::Unordered).expect("valid scan");
+        let request = ScanRequest::new(Some(filter), crate::plan::Emit::project_all(&i32_dtype));
+        let scan = Scan::open(indexed, request, OrderMode::Unordered).expect("valid scan");
         let mut w = scan.worker();
         let mut phys_reads = Vec::new();
         loop {
@@ -379,9 +378,8 @@ mod tests {
             })
             .collect();
         let plan = Plan::from_partitions(i32_dtype.clone(), children);
-        let bp = Arc::new(Blueprint::project_all(&i32_dtype, None));
-        let scan = Scan::open_with_scheduler(plan, ScanSpec::new(bp), scheduler, mode)
-            .expect("valid scan");
+        let request = ScanRequest::new(None, crate::plan::Emit::project_all(&i32_dtype));
+        let scan = Scan::open_with_scheduler(plan, request, scheduler, mode).expect("valid scan");
 
         let mut workers = [scan.worker(), scan.worker(), scan.worker(), scan.worker()];
         let mut total_rows = 0usize;
@@ -526,15 +524,16 @@ mod tests {
         let filter = eq(col("f"), lit(999_i32))
             .bind(&struct_dtype)
             .expect("bind");
-        let bp = Arc::new(
-            Blueprint::compile(
+        let program = Arc::new(
+            ScanProgram::compile(
                 &struct_dtype,
                 Some(filter),
                 ColMask::from_indices(vec![FieldId(1)]),
             )
             .expect("compile"),
         );
-        let scan = Scan::open(plan, ScanSpec::new(bp), OrderMode::RowOrdered).expect("valid scan");
+        let scan = Scan::open(plan, ScanRequest::from(program), OrderMode::RowOrdered)
+            .expect("valid scan");
         let mut w = scan.worker();
         loop {
             match w.step().expect("step") {
@@ -626,17 +625,21 @@ mod tests {
         let filter = and(gt_eq(col("f0"), lit(5_i32)), eq(col("f1"), lit(7_i32)))
             .bind(&struct_dtype)
             .expect("bind");
-        let bp = Arc::new(
-            Blueprint::compile(
+        let program = Arc::new(
+            ScanProgram::compile(
                 &struct_dtype,
                 Some(filter),
                 ColMask::from_indices(vec![FieldId(2)]),
             )
             .expect("compile"),
         );
-        let scan =
-            Scan::open_with_scheduler(plan, ScanSpec::new(bp), scheduler, OrderMode::RowOrdered)
-                .expect("valid scan");
+        let scan = Scan::open_with_scheduler(
+            plan,
+            ScanRequest::from(program),
+            scheduler,
+            OrderMode::RowOrdered,
+        )
+        .expect("valid scan");
         let mut w = scan.worker();
         let mut phys_reads = Vec::new();
         let mut emitted = Vec::new();
@@ -711,12 +714,11 @@ mod tests {
             })
             .collect();
         let plan = Plan::from_partitions(dtype.clone(), children);
-        let bp = Arc::new(Blueprint::project_all(&dtype, None));
-        let scan =
-            Scan::builder_with_scheduler(plan, ScanSpec::new(bp), scheduler, OrderMode::RowOrdered)
-                .expect("valid scan")
-                .with_row_limit(100)
-                .start();
+        let request = ScanRequest::new(None, crate::plan::Emit::project_all(&dtype));
+        let scan = Scan::builder_with_scheduler(plan, request, scheduler, OrderMode::RowOrdered)
+            .expect("valid scan")
+            .with_row_limit(100)
+            .start();
         let mut workers: Vec<crate::scan::ScanWorker> = (0..4).map(|_| scan.worker()).collect();
         let mut phys_reads = Vec::new();
         let mut total_rows = 0usize;
@@ -857,14 +859,10 @@ mod tests {
                 fallback_zone1: false,
             }),
         });
-        let bp = Arc::new(Blueprint::compile_aggregates(None, aggs.clone()));
-        let scan = Scan::open_with_scheduler(
-            plan,
-            ScanSpec::new(bp),
-            Arc::clone(&scheduler),
-            OrderMode::Unordered,
-        )
-        .expect("valid scan");
+        let request = ScanRequest::new(None, crate::plan::Emit::Aggregate(aggs.clone()));
+        let scan =
+            Scan::open_with_scheduler(plan, request, Arc::clone(&scheduler), OrderMode::Unordered)
+                .expect("valid scan");
         let mut w = scan.worker();
         let mut phys_reads = Vec::new();
         for _ in 0..32 {
@@ -903,10 +901,10 @@ mod tests {
                 fallback_zone1: true,
             }),
         });
-        let bp_b = Arc::new(Blueprint::compile_aggregates(None, aggs));
+        let program_b = Arc::new(ScanProgram::compile_aggregates(None, aggs));
         let scan_b = Scan::open_with_scheduler(
             plan_b,
-            ScanSpec::new(bp_b),
+            ScanRequest::from(program_b),
             Arc::clone(&scheduler_b),
             OrderMode::Unordered,
         )
@@ -1023,13 +1021,13 @@ mod tests {
             zones: Arc::new(KeepAllZones { len: 20 }),
         });
 
-        let bp = Arc::new(
-            Blueprint::compile(&full_dtype, None, ColMask::from_indices(vec![FieldId(1)]))
+        let program = Arc::new(
+            ScanProgram::compile(&full_dtype, None, ColMask::from_indices(vec![FieldId(1)]))
                 .expect("compile"),
         );
         let scan = Scan::open_with_scheduler(
             plan,
-            ScanSpec::new(bp),
+            ScanRequest::from(program),
             Arc::clone(&scheduler),
             OrderMode::RowOrdered,
         )

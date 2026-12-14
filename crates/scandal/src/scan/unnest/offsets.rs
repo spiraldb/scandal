@@ -9,7 +9,7 @@ use vortex_array::dtype::{DType, Field, FieldMask, FieldPath};
 use vortex_buffer::BitBuffer;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
-use crate::compile::Blueprint;
+use crate::compile::ScanProgram;
 use crate::io::IoRequest;
 use crate::plan::{ListMapping, Plan, ReadBuffers, RowSet, UnnestSpec};
 use crate::scan::compute::{ComputeSnapshot, MorselExecution, ReadGoal, decode_plan_with_masks};
@@ -144,7 +144,7 @@ impl UnnestListTarget {
 /// Read only selected parents and the endpoints required by their physical mapping.
 pub(crate) fn collect_unnest_offsets_reads(
     execution: &MorselExecution,
-    blueprint: &Blueprint,
+    program: &ScanProgram,
     target: &UnnestListTarget,
     parent_rows: &RowSet,
     out: &mut Vec<IoRequest>,
@@ -154,7 +154,7 @@ pub(crate) fn collect_unnest_offsets_reads(
         return Ok(());
     }
     execution.collect_reads_with_masks(
-        blueprint,
+        program,
         target.mapping.offsets(),
         &selection.offsets,
         &[FieldMask::All],
@@ -168,7 +168,7 @@ pub(crate) fn collect_unnest_offsets_reads(
         .chain(target.validities().map(|(_, plan)| plan))
     {
         execution.collect_reads_with_masks(
-            blueprint,
+            program,
             plan,
             &selection.parents,
             &[FieldMask::All],

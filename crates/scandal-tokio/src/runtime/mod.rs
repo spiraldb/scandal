@@ -25,10 +25,9 @@ use rustc_hash::FxHashMap;
 use crate::SharedIoPump;
 use crate::object_store_driver::ObjectRevision;
 use crate::shared_pump::PumpActivity;
+use scandal::ScanRequest;
 use scandal::budget::{S3FifoStats, SegmentBudget};
 use scandal::cache::{CacheWriterGuard, ScanKvCache};
-use scandal::compile::Blueprint;
-use scandal::format::ScanSpec;
 use scandal::host::HostIoDriver;
 use scandal::io::{CoalesceConfig, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
 use scandal::kernel::ObjectLatencyProfile;
@@ -318,25 +317,21 @@ impl ScanRuntime {
     pub fn open_scan(
         &self,
         plan: Arc<Plan>,
-        blueprint: Arc<Blueprint>,
+        request: ScanRequest,
         order_mode: OrderMode,
     ) -> vortex_error::VortexResult<Scan> {
-        Ok(self.scan_builder(plan, blueprint, order_mode)?.start())
+        Ok(self.scan_builder(plan, request, order_mode)?.start())
     }
 
     /// Configures a scan with this runtime's scheduler and optional cache.
     pub fn scan_builder(
         &self,
         plan: Arc<Plan>,
-        blueprint: Arc<Blueprint>,
+        request: ScanRequest,
         order_mode: OrderMode,
     ) -> vortex_error::VortexResult<ScanBuilder> {
-        let mut builder = Scan::builder_with_scheduler(
-            plan,
-            ScanSpec::new(blueprint),
-            Arc::clone(&self.scheduler),
-            order_mode,
-        )?;
+        let mut builder =
+            Scan::builder_with_scheduler(plan, request, Arc::clone(&self.scheduler), order_mode)?;
         if let Some(kv) = &self.kv_cache {
             builder = builder.with_kv_cache(Arc::clone(kv));
         }

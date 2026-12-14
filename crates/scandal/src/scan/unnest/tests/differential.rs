@@ -5,8 +5,7 @@ use std::sync::Arc;
 use vortex_array::dtype::{DType, FieldNames, FieldPath, Nullability, StructFields};
 use vortex_error::VortexResult;
 
-use crate::compile::Blueprint;
-use crate::format::ScanSpec;
+use crate::ScanRequest;
 use crate::plan::{
     Chunking, Emit, ListMapping, Plan, RowIdLeaf, RowSet, UnnestNullHandling, UnnestSpec, col, eq,
     list_contains, lit, root,
@@ -46,7 +45,7 @@ impl Selection {
         rows
     }
 
-    fn compile(self, dtype: &DType) -> VortexResult<(ScanSpec, DType)> {
+    fn compile(self, dtype: &DType) -> VortexResult<(ScanRequest, DType)> {
         let path = FieldPath::from_name("items");
         let mode = UnnestNullHandling::PreserveNullsAndEmpty;
         let output = UnnestSpec::virtual_row_dtype(dtype, &path, mode)?;
@@ -60,8 +59,8 @@ impl Selection {
             let elem = UnnestSpec::elem_dtype(dtype, &path)?;
             spec = spec.with_element_filter(eq(root(), lit(value)).bind(&elem)?);
         }
-        let bp = Blueprint::compile_emit(filter, Emit::unnest(spec));
-        Ok((ScanSpec::new(Arc::new(bp)), output))
+        let request = ScanRequest::new(filter, Emit::unnest(spec));
+        Ok((request, output))
     }
 }
 

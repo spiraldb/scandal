@@ -1,4 +1,4 @@
-//! A scan runs its request: every lazy node it expands, however late, sees the request's needs and tuning
+//! A scan runs its request: every lazy node it expands, however late, sees the request's requirements and hints
 //! and counts the zones it prunes in the scan's telemetry.
 
 use std::sync::Arc;
@@ -9,22 +9,22 @@ use parking_lot::Mutex;
 use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_error::VortexResult;
 
-use crate::compile::Blueprint;
-use crate::format::{ExpansionRequest, ScanNeeds, ScanSpec, ScanTuning};
+use crate::ScanRequest;
+use crate::format::{ExpansionRequest, LayoutHints, LayoutRequirements};
 use crate::io::{IoLimits, IoScheduler};
-use crate::plan::{ColMask, FieldId, IoCx, LazyLayout, LazyNode, Plan};
+use crate::plan::{Emit, FieldId, IoCx, LazyLayout, LazyNode, Plan};
 
 use super::{OrderMode, Scan, WorkerProgress};
 
 /// A file whose metadata prunes all its zones, `static_zones` of them by static conjuncts and
-/// `dynamic_zones` more by dynamic ones, recording the needs and tuning of each request it expands for.
+/// `dynamic_zones` more by dynamic ones, recording the requirements and hints of each request it expands for.
 #[derive(Debug)]
 struct PrunedFile {
     dtype: DType,
     rows: u64,
     static_zones: u64,
     dynamic_zones: u64,
-    seen: Arc<Mutex<Vec<(ScanNeeds, ScanTuning)>>>,
+    seen: Arc<Mutex<Vec<(LayoutRequirements, LayoutHints)>>>,
 }
 
 impl LazyNode for PrunedFile {
@@ -47,7 +47,7 @@ impl LazyNode for PrunedFile {
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         self.seen
             .lock()
-            .push((request.needs().clone(), request.tuning().clone()));
+            .push((request.requirements().clone(), request.hints().clone()));
         request.record_pruned(self.static_zones, self.dynamic_zones);
         ready(Ok(Arc::new(Plan::Empty {
             dtype: self.dtype.clone(),
@@ -70,43 +70,68 @@ fn deferred_expansions_see_the_request_and_credit_their_pruning() -> VortexResul
         })))
     };
     let plan = Plan::from_partitions(dtype.clone(), vec![file(3, 0), file(1, 2)]);
-    let needs = ScanNeeds {
+    let requirements = LayoutRequirements {
         finest_zones: vec![FieldId(0)],
-        ..ScanNeeds::default()
+        ..LayoutRequirements::default()
     };
-    let tuning = ScanTuning {
+    let hints = LayoutHints {
         expected_workers: 3,
         target_morsel_rows: Some(64),
-        ..ScanTuning::default()
+        ..LayoutHints::default()
     };
-    let request = ScanSpec::new(Arc::new(Blueprint::compile(&dtype, None, ColMask::all())?))
-        .with_needs(needs.clone())
-        .with_tuning(tuning.clone());
+    let request = ScanRequest::new(None, Emit::project_all(&dtype))
+        .with_requirements(requirements.clone())
+        .with_hints(hints.clone());
     let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
-    let scan = Scan::open_with_scheduler(plan, request, scheduler, OrderMode::Unordered)?;
+    let first = Scan::open_with_scheduler(
+        plan.clone(),
+        request.clone(),
+        scheduler.clone(),
+        OrderMode::Unordered,
+    )?;
+    let second_hints = LayoutHints {
+        expected_workers: 1,
+        ..LayoutHints::default()
+    };
+    let second = Scan::open_with_scheduler(
+        plan,
+        request.with_hints(second_hints.clone()),
+        scheduler,
+        OrderMode::Unordered,
+    )?;
 
-    let mut worker = scan.worker();
-    let mut rows = 0;
-    loop {
-        match worker.step()? {
-            WorkerProgress::Batch(batch) => rows += batch.len(),
-            WorkerProgress::Yield | WorkerProgress::Blocked(_) => {}
-            WorkerProgress::Done => break,
+    assert!(std::ptr::eq(first.emit(), second.emit()));
+    for scan in [&first, &second] {
+        let mut worker = scan.worker();
+        loop {
+            match worker.step()? {
+                WorkerProgress::Batch(_) => panic!("all rows pruned"),
+                WorkerProgress::Yield | WorkerProgress::Blocked(_) => {}
+                WorkerProgress::Done => break,
+            }
         }
     }
 
-    assert_eq!(rows, 0);
+    // Starting another scan shares the compiled expressions while layout
+    // overrides and accounting stay local to that execution.
+    for scan in [&first, &second] {
+        let telemetry = scan.telemetry();
+        assert_eq!(
+            (
+                telemetry.zones_pruned_static,
+                telemetry.zones_pruned_dynamic
+            ),
+            (4, 2)
+        );
+    }
     assert_eq!(
         *seen.lock(),
-        [(needs.clone(), tuning.clone()), (needs, tuning)]
-    );
-    let telemetry = scan.telemetry();
-    assert_eq!(
-        (
-            telemetry.zones_pruned_static,
-            telemetry.zones_pruned_dynamic
-        ),
-        (4, 2)
+        [
+            (requirements.clone(), hints.clone()),
+            (requirements.clone(), hints),
+            (requirements.clone(), second_hints.clone()),
+            (requirements, second_hints),
+        ]
     );
     Ok(())
 }

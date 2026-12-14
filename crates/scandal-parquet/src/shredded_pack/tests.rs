@@ -24,8 +24,8 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use crate::metadata::pq_err;
 use crate::{ParquetIoPump, ParquetPlanBuilder, ParquetSession};
-use scandal::compile::Blueprint;
-use scandal::format::ScanSpec;
+use scandal::ScanRequest;
+use scandal::compile::ScanProgram;
 use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::plan::{
     AggRequest, AggregateFnVTableExt, Expression, FieldId, NumericalAggregateOpts, Plan, RowSet,
@@ -53,7 +53,7 @@ fn parse_meta_with_index(
 fn scan_parquet_bytes(
     file_bytes: &Bytes,
     version_index: bool,
-    bp: Option<Arc<Blueprint>>,
+    program: Option<Arc<ScanProgram>>,
 ) -> VortexResult<(Vec<vortex_array::ArrayRef>, Vec<Scalar>, usize)> {
     let file_len = u64::try_from(file_bytes.len()).unwrap_or(0);
     let meta = if version_index {
@@ -82,10 +82,10 @@ fn scan_parquet_bytes(
         .with_file_len(file_len)
         .with_target_morsel_rows(Some(16))
         .build(meta)?;
-    let bp = bp.unwrap_or_else(|| Arc::new(Blueprint::project_all(plan.dtype(), None)));
+    let program = program.unwrap_or_else(|| Arc::new(ScanProgram::project_all(plan.dtype(), None)));
     let scan = Scan::open_with_scheduler(
         plan,
-        ScanSpec::new(bp),
+        ScanRequest::from(program),
         Arc::clone(&scheduler),
         OrderMode::RowOrdered,
     )?;
@@ -102,7 +102,7 @@ fn scan_parquet_bytes(
             }
         }
     }
-    let aggs = if scan.blueprint().is_aggregate() {
+    let aggs = if matches!(scan.emit(), scandal::plan::Emit::Aggregate(_)) {
         worker.finish_aggregates()?
     } else {
         Vec::new()
@@ -372,7 +372,7 @@ fn zero_io_parquet_footer_pushdown_count_min_max() -> VortexResult<()> {
         ],
         Nullability::NonNullable,
     );
-    let bp = Arc::new(Blueprint::compile_aggregates(
+    let program = Arc::new(ScanProgram::compile_aggregates(
         None,
         vec![
             AggRequest::row_count(),
@@ -388,7 +388,7 @@ fn zero_io_parquet_footer_pushdown_count_min_max() -> VortexResult<()> {
             )?,
         ],
     ));
-    let (batches, aggs, leaf_gets) = scan_parquet_bytes(&file_bytes, false, Some(bp))?;
+    let (batches, aggs, leaf_gets) = scan_parquet_bytes(&file_bytes, false, Some(program))?;
     assert!(
         batches.is_empty(),
         "Pure aggregate scan must emit 0 data batches"
@@ -685,10 +685,13 @@ fn differential_map_and_fixed_size_binary_flat_and_nested_vs_oracle() -> VortexR
                         .as_ref()
                         .map(|p| p.clone().bind(plan.dtype()))
                         .transpose()?;
-                    let bp = Arc::new(Blueprint::project_all(plan.dtype(), bound_pred));
+                    let request = ScanRequest::new(
+                        bound_pred,
+                        scandal::plan::Emit::project_all(plan.dtype()),
+                    );
                     let scan = Scan::open_with_scheduler(
                         plan,
-                        ScanSpec::new(bp),
+                        request,
                         Arc::clone(&scheduler),
                         OrderMode::RowOrdered,
                     )?;

@@ -22,7 +22,7 @@ use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_buffer::{BitBuffer, Buffer};
 use vortex_error::VortexResult;
 
-use self::bounds::{BoundScan, Relation, Side, ZoneBounds, zone_bounds};
+use self::bounds::{ExecutionInputs, Relation, Side, ZoneBounds, zone_bounds};
 use crate::expr::DynamicValue;
 
 /// The per-zone aggregates the zone-order rules ask a file about one column, by index.
@@ -254,7 +254,7 @@ impl ZoneOrder {
             }
             let scan = match &file.bounds {
                 Some(bounds) => bounds.scan(&file.value),
-                None => BoundScan::default(),
+                None => ExecutionInputs::default(),
             };
             for z in 0..zones {
                 let (rows, nulls, value) = (file.rows[z], file.nulls[z], file.value.value(z));

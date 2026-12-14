@@ -34,8 +34,8 @@ use std::sync::Arc;
 
 use crate::VortexPlanBuilder;
 use bytes::Bytes;
-use scandal::compile::Blueprint;
-use scandal::format::ScanSpec;
+use scandal::ScanRequest;
+use scandal::compile::ScanProgram;
 use scandal::host::{HostIoDriver, MemoryObjectDriver};
 use scandal::io::{ByteRead, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, PhysicalRead};
 use scandal::plan::{ColMask, FieldId, IoCx, bound};
@@ -184,7 +184,7 @@ fn ten_zone_vortex_partial_satisfaction_skips_9_interior_zones_and_coalesces_pro
         bound::col("filter_col", schema_dt.clone()),
         bound::lit(50_i64),
     );
-    let bp_unproj = Arc::new(Blueprint::compile(
+    let program_unproj = Arc::new(ScanProgram::compile(
         &schema_dt,
         Some(pred_unproj),
         ColMask::from_indices(vec![FieldId(1)]),
@@ -209,7 +209,7 @@ fn ten_zone_vortex_partial_satisfaction_skips_9_interior_zones_and_coalesces_pro
             .with_target_morsel_rows(Some(TOTAL_ROWS as u64));
         let mut fut = std::pin::pin!(builder.open_pruned_sans_io(
             Some(vx_bytes.len() as u64),
-            bp_unproj.conjuncts(),
+            program_unproj.conjuncts(),
             &mut io_cx,
         ));
         let waker = std::task::Waker::noop();
@@ -240,7 +240,7 @@ fn ten_zone_vortex_partial_satisfaction_skips_9_interior_zones_and_coalesces_pro
 
     let scan1 = Scan::builder_with_scheduler(
         plan1,
-        ScanSpec::new(bp_unproj),
+        ScanRequest::from(program_unproj),
         Arc::clone(&sched1),
         OrderMode::RowOrdered,
     )?
@@ -307,7 +307,7 @@ fn ten_zone_vortex_partial_satisfaction_skips_9_interior_zones_and_coalesces_pro
         bound::col("filter_col", schema_dt.clone()),
         bound::lit(50_i64),
     );
-    let bp_proj = Arc::new(Blueprint::compile(
+    let program_proj = Arc::new(ScanProgram::compile(
         &schema_dt,
         Some(pred_proj),
         ColMask::from_indices(vec![FieldId(0), FieldId(1)]),
@@ -331,7 +331,9 @@ fn ten_zone_vortex_partial_satisfaction_skips_9_interior_zones_and_coalesces_pro
             .with_initial_read_size(256)
             .with_target_morsel_rows(Some(TOTAL_ROWS as u64));
         let mut fut =
-            std::pin::pin!(builder.open_pruned_sans_io(None, bp_proj.conjuncts(), &mut io_cx,));
+            std::pin::pin!(
+                builder.open_pruned_sans_io(None, program_proj.conjuncts(), &mut io_cx,)
+            );
         let waker = std::task::Waker::noop();
         let mut cx = std::task::Context::from_waker(waker);
         loop {
@@ -351,7 +353,7 @@ fn ten_zone_vortex_partial_satisfaction_skips_9_interior_zones_and_coalesces_pro
 
     let scan2 = Scan::builder_with_scheduler(
         plan2,
-        ScanSpec::new(bp_proj),
+        ScanRequest::from(program_proj),
         Arc::clone(&sched2),
         OrderMode::RowOrdered,
     )?
@@ -496,7 +498,7 @@ fn staggered_zone_partial_null_never_false_prunes_is_not_null() -> VortexResult<
         scandal::plan::gt_eq(scandal::plan::col("b"), scandal::plan::lit(0_i64)),
     )
     .bind(&schema_dt)?;
-    let bp = Arc::new(Blueprint::compile(
+    let program = Arc::new(ScanProgram::compile(
         &schema_dt,
         Some(pred),
         ColMask::from_indices(vec![FieldId(0)]),
@@ -519,7 +521,7 @@ fn staggered_zone_partial_null_never_false_prunes_is_not_null() -> VortexResult<
         let builder = VortexPlanBuilder::new(session.clone(), obj);
         let mut fut = std::pin::pin!(builder.open_pruned_sans_io(
             Some(vx_bytes.len() as u64),
-            bp.conjuncts(),
+            program.conjuncts(),
             &mut io_cx,
         ));
         let waker = std::task::Waker::noop();
@@ -541,7 +543,7 @@ fn staggered_zone_partial_null_never_false_prunes_is_not_null() -> VortexResult<
 
     let scan = Scan::builder_with_scheduler(
         plan,
-        ScanSpec::new(bp),
+        ScanRequest::from(program),
         Arc::clone(&sched),
         OrderMode::RowOrdered,
     )?

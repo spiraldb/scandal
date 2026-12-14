@@ -1,4 +1,4 @@
-//! Immutable `Blueprint` produced by Stage 1 compilation over open `BoundExpression`s.
+//! Immutable `ScanProgram` produced by Stage 1 compilation over open `BoundExpression`s.
 
 mod dict_projection;
 mod dynamic;
@@ -40,7 +40,7 @@ use crate::plan::{
 
 use super::dict_pushdown::{DictPushdownCompiler, DictPushdownEligibility};
 use super::evidence::EvidenceEvaluator;
-use super::mask::{QueryMasks, UnnestMaskSplit, apply_bound_rebound};
+use super::mask::{ScanMasks, UnnestMaskSplit, apply_bound_rebound};
 use super::stats_expr::{CompiledConjunct, CompiledSubStructExpr};
 use partials::PartialPolicy;
 
@@ -84,14 +84,14 @@ impl CompiledUnnest {
     }
 }
 
-/// Immutable compiled query blueprint produced by Stage 1 compilation.
+/// Immutable compiled query program produced by Stage 1 compilation.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Blueprint {
+pub struct ScanProgram {
     raw_filter: Option<BoundExpression>,
     pub(crate) conjuncts: Vec<CompiledConjunct>,
     /// Static prior cost (nanoseconds/row proxy) aligned 1-to-1 with `self.conjuncts`.
     pub(crate) conjunct_priors: Vec<u64>,
-    pub(crate) masks: QueryMasks,
+    pub(crate) masks: ScanMasks,
     pub(crate) emit: Arc<Emit>,
     /// Aligned with aggregate requests, independent of interned field paths.
     partials: Box<[PartialPolicy]>,
@@ -120,9 +120,9 @@ pub struct Blueprint {
     pub(super) skip_unselective_dynamic: bool,
 }
 
-impl Blueprint {
+impl ScanProgram {
     /// Compiles an optional bound filter predicate and a `ColMask` projection against `root_dtype`
-    /// into an immutable `Blueprint` (`Emit::Project(BoundExpression)`).
+    /// into an immutable `ScanProgram` (`Emit::Project(BoundExpression)`).
     pub fn compile(
         root_dtype: &DType,
         filter: Option<BoundExpression>,
@@ -165,7 +165,7 @@ impl Blueprint {
         ))
     }
 
-    /// Compiles an optional bound filter predicate and open [`AggRequest`]s into a `Blueprint` (`Emit::Aggregate`).
+    /// Compiles an optional bound filter predicate and open [`AggRequest`]s into a `ScanProgram` (`Emit::Aggregate`).
     #[must_use]
     pub fn compile_aggregates(
         filter: Option<BoundExpression>,
@@ -203,7 +203,7 @@ impl Blueprint {
             Some(f) => Self::split_conjuncts(f),
             None => Vec::new(),
         };
-        let mut masks = QueryMasks::compute_for_emit_with_explicit_masks(
+        let mut masks = ScanMasks::compute_for_emit_with_explicit_masks(
             &raw_conjuncts,
             &emit,
             explicit_project_masks,
@@ -255,7 +255,7 @@ impl Blueprint {
         conjuncts.sort_by_key(|c| {
             (
                 u8::from(c.single_path_expr.is_none()),
-                u8::from(QueryMasks::referenced_field_masks(&c.eval).len() > 1),
+                u8::from(ScanMasks::referenced_field_masks(&c.eval).len() > 1),
             )
         });
         let conjunct_priors: Vec<u64> = conjuncts
@@ -289,11 +289,11 @@ impl Blueprint {
 
         let unnest = match &emit {
             Emit::Unnest(spec) => {
-                let split = QueryMasks::split_unnest_masks(spec);
+                let split = ScanMasks::split_unnest_masks(spec);
                 let mut elem_conjuncts = Vec::new();
                 if let Some(ef) = &spec.element_filter {
                     let raw_elem = Self::split_conjuncts(ef);
-                    let elem_masks_q = QueryMasks::compute_for_emit(
+                    let elem_masks_q = ScanMasks::compute_for_emit(
                         &raw_elem,
                         &Emit::Project(BoundExpression::new_root(
                             Self::find_expr_root_dtype(ef)
@@ -311,7 +311,7 @@ impl Blueprint {
                     elem_conjuncts.sort_by_key(|c| {
                         (
                             u8::from(c.single_path_expr.is_none()),
-                            u8::from(QueryMasks::referenced_field_masks(&c.eval).len() > 1),
+                            u8::from(ScanMasks::referenced_field_masks(&c.eval).len() > 1),
                         )
                     });
                 }
@@ -595,7 +595,7 @@ impl Blueprint {
         }
     }
 
-    /// Computes the output [`DType`] emitted by batches of this `Blueprint` for non-aggregate
+    /// Computes the output [`DType`] emitted by batches of this `ScanProgram` for non-aggregate
     /// modes (`Project`, `GroupBy`, `Unnest`), or `None` for [`Emit::Aggregate`].
     #[must_use]
     pub fn expected_output_dtype(&self) -> Option<DType> {
@@ -660,7 +660,7 @@ impl Blueprint {
 
     /// Column requirements derived from the filter and output.
     #[must_use]
-    pub const fn masks(&self) -> &QueryMasks {
+    pub const fn masks(&self) -> &ScanMasks {
         &self.masks
     }
 
@@ -682,7 +682,7 @@ impl Blueprint {
         self.extremal_self_prune_col
     }
 
-    /// Returns a copy of this `Blueprint` re-compiled with `filter` while preserving `self.emit`.
+    /// Returns a copy of this `ScanProgram` re-compiled with `filter` while preserving `self.emit`.
     #[must_use]
     pub fn with_filter(&self, filter: Option<BoundExpression>) -> Self {
         let mut compiled = Self::compile_emit(filter, self.emit().clone())
@@ -691,7 +691,7 @@ impl Blueprint {
         compiled
     }
 
-    /// Returns a copy of this `Blueprint` re-compiled for `emit` while preserving `self.raw_filter`.
+    /// Returns a copy of this `ScanProgram` re-compiled for `emit` while preserving `self.raw_filter`.
     #[must_use]
     pub fn with_emit(&self, emit: Emit) -> Self {
         Self::compile_emit(self.raw_filter.clone(), emit)
@@ -766,14 +766,7 @@ impl Blueprint {
     #[inline]
     #[must_use]
     pub fn aggregates(&self) -> &[AggRequest] {
-        Self::aggregate_requests(&self.emit)
-    }
-
-    fn aggregate_requests(emit: &Emit) -> &[AggRequest] {
-        match emit {
-            Emit::Project(_) | Emit::Unnest(_) => &[],
-            Emit::Aggregate(reqs) | Emit::GroupBy { aggs: reqs, .. } => reqs,
-        }
+        self.emit.aggregates()
     }
 
     /// Returns the `(keys, aggs)` pair when `self.emit` is [`Emit::GroupBy`].

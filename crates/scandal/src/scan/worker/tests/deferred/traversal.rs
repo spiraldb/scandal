@@ -1,6 +1,6 @@
 //! PendingSubtree ownership and physical extent across metadata and payload boundaries.
 use super::*;
-use crate::format::KeepOpened;
+use crate::format::FileMetadataSink;
 use crate::plan::{FileDiscovery, PruneDecision};
 use vortex_error::vortex_err;
 
@@ -151,7 +151,7 @@ impl LazyNode for Descriptor {
 impl FileDiscovery for Descriptor {
     fn open<'a>(
         &'a self,
-        _: Option<&'a dyn KeepOpened>,
+        _: Option<&'a dyn FileMetadataSink>,
         _: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>> {
         if self.decision == PruneDecision::CannotMatch {

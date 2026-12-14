@@ -24,11 +24,11 @@ fn cancellation_is_local_even_on_a_single_shared_transfer() -> VortexResult<()> 
             );
             let dtype = DType::Primitive(PType::U8, Nullability::NonNullable);
             let root = Arc::new(Plan::Leaf(Arc::new(Export(target, dtype.clone()))));
-            let bp = Arc::new(Blueprint::project_all(&dtype, None));
+            let program = Arc::new(ScanProgram::project_all(&dtype, None));
             let open = || -> VortexResult<_> {
                 Ok(Scan::builder_with_scheduler(
                     root.clone(),
-                    ScanSpec::new(bp.clone()),
+                    ScanRequest::from(program.clone()),
                     io.clone(),
                     OrderMode::RowOrdered,
                 )?

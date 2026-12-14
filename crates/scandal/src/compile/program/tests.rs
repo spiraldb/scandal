@@ -16,7 +16,7 @@ use crate::plan::{
     compare_with_mode, gt_eq, lit, lt_eq, or,
 };
 
-use super::Blueprint;
+use super::ScanProgram;
 
 fn eval_tri_bool(arr: &ArrayRef, expr: &BoundExpression) -> VortexResult<Vec<Option<bool>>> {
     let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
@@ -65,17 +65,17 @@ fn touching_and_overlapping_intervals_collapse_with_exact_3vl_nan_and_zero_parit
     )
     .bind(&st_dt)?;
 
-    let bp = Blueprint::compile(
+    let program = ScanProgram::compile(
         &st_dt,
         Some(q19_or.clone()),
         ColMask::from_indices(vec![FieldId(0)]),
     )?;
-    assert_eq!(bp.conjuncts.len(), 1);
+    assert_eq!(program.conjuncts.len(), 1);
     assert!(
-        bp.conjuncts[0].falsify_proof.is_some(),
+        program.conjuncts[0].falsify_proof.is_some(),
         "Collapsed [1, 30] interval must compile a static ZoneStats falsify proof!"
     );
-    assert!(bp.conjuncts[0].satisfy_proof.is_some());
+    assert!(program.conjuncts[0].satisfy_proof.is_some());
 
     let probe_vals = vec![
         None,
@@ -106,7 +106,7 @@ fn touching_and_overlapping_intervals_collapse_with_exact_3vl_nan_and_zero_parit
     .into_array();
 
     assert_eq!(
-        eval_tri_bool(&batch, &bp.conjuncts[0].eval)?,
+        eval_tri_bool(&batch, &program.conjuncts[0].eval)?,
         eval_tri_bool(&batch, &q19_or)?,
     );
 
@@ -115,9 +115,9 @@ fn touching_and_overlapping_intervals_collapse_with_exact_3vl_nan_and_zero_parit
         mk_iv(10.0, CompareOperator::Gt, 20.0, CompareOperator::Lte, ieee),
     )
     .bind(&st_dt)?;
-    let bp_hole = Blueprint::compile(&st_dt, Some(open_hole.clone()), ColMask::all())?;
+    let program_hole = ScanProgram::compile(&st_dt, Some(open_hole.clone()), ColMask::all())?;
     assert_eq!(
-        eval_tri_bool(&batch, &bp_hole.conjuncts[0].eval)?,
+        eval_tri_bool(&batch, &program_hole.conjuncts[0].eval)?,
         eval_tri_bool(&batch, &open_hole)?,
     );
 
@@ -128,9 +128,9 @@ fn touching_and_overlapping_intervals_collapse_with_exact_3vl_nan_and_zero_parit
         mk_iv(0.0, CompareOperator::Gte, 1.0, CompareOperator::Lte, total),
     )
     .bind(&st_dt)?;
-    let bp_total = Blueprint::compile(&st_dt, Some(signed_total.clone()), ColMask::all())?;
+    let program_total = ScanProgram::compile(&st_dt, Some(signed_total.clone()), ColMask::all())?;
     assert_eq!(
-        eval_tri_bool(&batch, &bp_total.conjuncts[0].eval)?,
+        eval_tri_bool(&batch, &program_total.conjuncts[0].eval)?,
         eval_tri_bool(&batch, &signed_total)?,
     );
 
@@ -151,9 +151,9 @@ fn touching_and_overlapping_intervals_collapse_with_exact_3vl_nan_and_zero_parit
         ),
     )
     .bind(&st_dt)?;
-    let bp_zeq = Blueprint::compile(&st_dt, Some(signed_zeq.clone()), ColMask::all())?;
+    let program_zeq = ScanProgram::compile(&st_dt, Some(signed_zeq.clone()), ColMask::all())?;
     assert_eq!(
-        eval_tri_bool(&batch, &bp_zeq.conjuncts[0].eval)?,
+        eval_tri_bool(&batch, &program_zeq.conjuncts[0].eval)?,
         eval_tri_bool(&batch, &signed_zeq)?,
     );
 
@@ -165,8 +165,8 @@ fn touching_and_overlapping_intervals_collapse_with_exact_3vl_nan_and_zero_parit
         ),
     )
     .bind(&st_dt)?;
-    let bp_diff_col = Blueprint::compile(&st_dt, Some(diff_col.clone()), ColMask::all())?;
-    assert_eq!(bp_diff_col.conjuncts[0].eval, diff_col);
+    let program_diff_col = ScanProgram::compile(&st_dt, Some(diff_col.clone()), ColMask::all())?;
+    assert_eq!(program_diff_col.conjuncts[0].eval, diff_col);
 
     let diff_mode = or(
         mk_iv(1.0, CompareOperator::Gte, 11.0, CompareOperator::Lte, ieee),
@@ -179,8 +179,8 @@ fn touching_and_overlapping_intervals_collapse_with_exact_3vl_nan_and_zero_parit
         ),
     )
     .bind(&st_dt)?;
-    let bp_diff_mode = Blueprint::compile(&st_dt, Some(diff_mode.clone()), ColMask::all())?;
-    assert_eq!(bp_diff_mode.conjuncts[0].eval, diff_mode);
+    let program_diff_mode = ScanProgram::compile(&st_dt, Some(diff_mode.clone()), ColMask::all())?;
+    assert_eq!(program_diff_mode.conjuncts[0].eval, diff_mode);
 
     Ok(())
 }
@@ -229,9 +229,9 @@ fn fuses_same_column_conjunctive_ranges_q6_and_3vl_float_date_parity() -> Vortex
     .expect("non-empty conjuncts")
     .bind(&st_dt)?;
 
-    let bp = Blueprint::compile(&st_dt, Some(q6_filter.clone()), ColMask::all())?;
-    assert_eq!(bp.conjuncts.len(), 3);
-    for c in &bp.conjuncts {
+    let program = ScanProgram::compile(&st_dt, Some(q6_filter.clone()), ColMask::all())?;
+    assert_eq!(program.conjuncts.len(), 3);
+    for c in &program.conjuncts {
         assert!(c.single_col_expr.is_some());
         assert!(c.falsify_proof.is_some());
         assert!(c.satisfy_proof.is_some());
@@ -260,7 +260,7 @@ fn fuses_same_column_conjunctive_ranges_q6_and_3vl_float_date_parity() -> Vortex
     )?
     .into_array();
 
-    let fused_all = bp
+    let fused_all = program
         .conjuncts
         .iter()
         .map(|c| c.eval.clone())
@@ -287,12 +287,12 @@ fn fuses_same_column_conjunctive_ranges_q6_and_3vl_float_date_parity() -> Vortex
     ])
     .expect("2 bounds")
     .bind(&st_dt)?;
-    let bp_between = Blueprint::compile(&st_dt, Some(nonnull_ship.clone()), ColMask::all())?;
-    assert_eq!(bp_between.conjuncts.len(), 1);
-    assert!(bp_between.conjuncts[0].eval.is::<Between>());
-    assert!(!bp.conjuncts[1].eval.is::<Between>());
+    let program_between = ScanProgram::compile(&st_dt, Some(nonnull_ship.clone()), ColMask::all())?;
+    assert_eq!(program_between.conjuncts.len(), 1);
+    assert!(program_between.conjuncts[0].eval.is::<Between>());
+    assert!(!program.conjuncts[1].eval.is::<Between>());
     assert_eq!(
-        eval_tri_bool(&batch, &bp_between.conjuncts[0].eval)?,
+        eval_tri_bool(&batch, &program_between.conjuncts[0].eval)?,
         eval_tri_bool(&batch, &nonnull_ship)?
     );
 
@@ -341,21 +341,21 @@ fn conjunct_priors_rank_q6_and_q12_tight_before_open_and_multicolumn() -> Vortex
         lt(col("l_quantity"), lit(24.0_f64)),
     )
     .bind(&st_dt)?;
-    let bp_q6 = Blueprint::compile(&st_dt, Some(q6_filter), ColMask::all())?;
-    assert_eq!(bp_q6.conjuncts.len(), 3);
-    let open_idx = bp_q6
+    let program_q6 = ScanProgram::compile(&st_dt, Some(q6_filter), ColMask::all())?;
+    assert_eq!(program_q6.conjuncts.len(), 3);
+    let open_idx = program_q6
         .conjuncts
         .iter()
         .position(|c| !c.eval.is::<Between>())
         .unwrap_or(usize::MAX);
     assert!(open_idx < 3, "expected one open range conjunct in Q6");
-    for (i, c) in bp_q6.conjuncts.iter().enumerate() {
+    for (i, c) in program_q6.conjuncts.iter().enumerate() {
         if c.eval.is::<Between>() {
             assert!(
-                bp_q6.conjunct_priors[i] < bp_q6.conjunct_priors[open_idx],
+                program_q6.conjunct_priors[i] < program_q6.conjunct_priors[open_idx],
                 "Between conjunct {i} prior {} must beat open range {open_idx} prior {}",
-                bp_q6.conjunct_priors[i],
-                bp_q6.conjunct_priors[open_idx]
+                program_q6.conjunct_priors[i],
+                program_q6.conjunct_priors[open_idx]
             );
         }
     }
@@ -379,20 +379,20 @@ fn conjunct_priors_rank_q6_and_q12_tight_before_open_and_multicolumn() -> Vortex
         ),
     )
     .bind(&st_dt)?;
-    let bp_q12 = Blueprint::compile(&st_dt, Some(q12_filter), ColMask::all())?;
+    let program_q12 = ScanProgram::compile(&st_dt, Some(q12_filter), ColMask::all())?;
     // Single-col tight (l_shipmode = 'MAIL' OR l_shipmode = 'SHIP') must rank ahead of multi-col predicates.
-    let shipmode_idx = bp_q12
+    let shipmode_idx = program_q12
         .conjuncts
         .iter()
         .position(|c| c.single_col_expr.is_some() && !c.eval.is::<Between>());
-    let multi_idx = bp_q12
+    let multi_idx = program_q12
         .conjuncts
         .iter()
         .position(|c| c.single_col_expr.is_none());
     assert!(shipmode_idx.is_some());
     assert!(multi_idx.is_some());
     if let (Some(s), Some(m)) = (shipmode_idx, multi_idx) {
-        assert!(bp_q12.conjunct_priors[s] < bp_q12.conjunct_priors[m]);
+        assert!(program_q12.conjunct_priors[s] < program_q12.conjunct_priors[m]);
     }
 
     Ok(())

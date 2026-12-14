@@ -74,9 +74,9 @@ fn a_nested_wait_belongs_only_to_the_live_pull_after_handoff() -> VortexResult<(
             TrackingLeaf::new(PrimitiveArray::from_iter([10_i64]).into_array()).0,
             target,
         ))));
-        let spec = ScanSpec::new(Arc::new(Blueprint::project_all(plan.dtype(), None)));
+        let request = ScanRequest::new(None, crate::plan::Emit::project_all(plan.dtype()));
         let scan =
-            Scan::builder_with_scheduler(plan, spec, io.clone(), OrderMode::Unordered)?.start();
+            Scan::builder_with_scheduler(plan, request, io.clone(), OrderMode::Unordered)?.start();
         let mut owner = scan.worker();
         let mut peer = scan.worker();
         let mut ctx = ExecutionCtx::new(scan.session().clone());
@@ -164,9 +164,9 @@ fn metadata_can_overlap_output_but_cannot_fail_while_output_owns_the_grant() -> 
         let next = TrackingLeaf::new(PrimitiveArray::from_iter([7_u8]).into_array()).0;
         let last = Arc::new(Plan::Lazy(Arc::new(OpenChild(next, footer))));
         let root = Plan::from_partitions(dtype.clone(), vec![first, last]);
-        let spec = ScanSpec::new(Arc::new(Blueprint::project_all(&dtype, None)));
+        let request = ScanRequest::new(None, crate::plan::Emit::project_all(&dtype));
         let scan =
-            Scan::builder_with_scheduler(root, spec, io.clone(), OrderMode::RowOrdered)?.start();
+            Scan::builder_with_scheduler(root, request, io.clone(), OrderMode::RowOrdered)?.start();
         let mut worker = scan.worker();
         assert!(matches!(worker.step()?, WorkerProgress::Blocked(_)));
         let (read, ack) = io
@@ -260,10 +260,14 @@ fn cold_element_proofs_resume_without_restarting_or_borrowing_a_buffered_pull() 
         ByteRead::range(0, 4),
     );
     let proof = Arc::new(ColdZone(target, AtomicUsize::new(0)));
-    let (root, bp, reads, decodes) = super::pruned_pages::element_view(4, proof.clone())?;
-    let scan =
-        Scan::builder_with_scheduler(root, ScanSpec::new(bp), io.clone(), OrderMode::RowOrdered)?
-            .start();
+    let (root, program, reads, decodes) = super::pruned_pages::element_view(4, proof.clone())?;
+    let scan = Scan::builder_with_scheduler(
+        root,
+        ScanRequest::from(program),
+        io.clone(),
+        OrderMode::RowOrdered,
+    )?
+    .start();
     let mut worker = scan.worker();
     let mut ctx = ExecutionCtx::new(scan.session().clone());
     ceiling.try_grow(4)?;
@@ -311,9 +315,10 @@ fn dormant_claims_preserve_one_discovery_across_worker_turnover() -> VortexResul
                 TrackingLeaf::new(PrimitiveArray::from_iter([42_i64]).into_array()).0,
                 target,
             ))));
-            let spec = ScanSpec::new(Arc::new(Blueprint::project_all(plan.dtype(), None)));
+            let request = ScanRequest::new(None, crate::plan::Emit::project_all(plan.dtype()));
             let scan = Arc::new(
-                Scan::builder_with_scheduler(plan, spec, io.clone(), OrderMode::Unordered)?.start(),
+                Scan::builder_with_scheduler(plan, request, io.clone(), OrderMode::Unordered)?
+                    .start(),
             );
             let pending = scan.participate();
             let mut owner = scan.try_worker(1).unwrap();
@@ -366,28 +371,29 @@ fn a_pull_cannot_refuse_detached_payload_until_republished() -> VortexResult<()>
         progress::payload(&io, "right"),
     ];
     let root = Plan::from_partitions(pages[0].dtype().clone(), pages);
-    let spec = ScanSpec::new(Arc::new(Blueprint::project_all(root.dtype(), None)));
-    let scan = Scan::builder_with_scheduler(root, spec, io.clone(), OrderMode::Unordered)?.start();
+    let request = ScanRequest::new(None, crate::plan::Emit::project_all(root.dtype()));
+    let scan =
+        Scan::builder_with_scheduler(root, request, io.clone(), OrderMode::Unordered)?.start();
     let mut left = scan.worker();
     let mut right = scan.worker();
     assert!(matches!(left.poll()?, WorkerStep::Blocked(_)));
     assert!(matches!(right.poll()?, WorkerStep::Blocked(_)));
-    assert_eq!(left.shared.deque.len(), 1);
-    assert_eq!(right.shared.deque.len(), 1);
+    assert_eq!(left.registration.deque.len(), 1);
+    assert_eq!(right.registration.deque.len(), 1);
     left.pause();
     right.pause();
     let sponsor = || {
         let wait = budget.input_wait(&Arc::new(WaitQueue::new()));
-        assert!(left.shared.steal_pool.sponsor(&wait));
+        assert!(left.registration.steal_pool.sponsor(&wait));
         wait
     };
     sponsor().invalidate();
-    let mut detached = left.shared.deque.drain_all();
+    let mut detached = left.registration.deque.drain_all();
     let peer = sponsor();
     assert_eq!(io.issue_reads(Some(left.session_id()), 1).len(), 0);
     assert_eq!(io.admission().queued_reads, 2);
     peer.invalidate();
-    right.shared.deque.push_back(detached.pop().unwrap());
+    right.registration.deque.push_back(detached.pop().unwrap());
     let _live = sponsor();
     assert_eq!(io.issue_reads(Some(left.session_id()), 1).len(), 0);
     assert_eq!(io.admission().queued_reads, 1);

@@ -13,11 +13,11 @@ pub(super) enum ReductionOutput {
 }
 
 impl ReductionOutput {
-    pub(super) fn new(bp: &Blueprint, window: Option<Arc<PartialWindow>>) -> Self {
+    pub(super) fn new(program: &ScanProgram, window: Option<Arc<PartialWindow>>) -> Self {
         if let Some(window) = window {
             Self::Stream(window)
-        } else if bp.needs_source_positions() {
-            Self::Positioned(SelectorScratch::new(bp.aggregates()))
+        } else if program.needs_source_positions() {
+            Self::Positioned(SelectorScratch::new(program.aggregates()))
         } else {
             Self::Accumulate
         }
@@ -68,8 +68,8 @@ impl ScanWorker {
             self.agg_state.swap_selectors(scratch);
         }
         if let Some((meta, count)) = cache {
-            let bp = self.planner.request.blueprint();
-            let mut local = ScanAggState::try_new(bp.aggregates())?;
+            let program = self.planner.request.program();
+            let mut local = ScanAggState::try_new(program.aggregates())?;
             fold(&mut local, &mut self.exec_ctx)?;
             if let Ok(partials) = local.export_partials() {
                 self.maybe_enqueue_agg_partials_cache(meta, partials, count);

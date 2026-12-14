@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 
 use crate::io::IoLimits;
-use crate::session::ScanV3SessionExt;
+use crate::session::ScanSessionExt;
 use vortex_array::ExecutionCtx;
 use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
 use vortex_array::scalar::Scalar;
@@ -13,8 +13,8 @@ use vortex_session::VortexSession;
 use super::fields::{FieldDemand, Projection};
 use super::fold::AggregateDemand;
 use super::{EvidenceScope, Planner};
-use crate::compile::{Blueprint, EvidenceEvaluator};
-use crate::format::ScanSpec;
+use crate::ScanRequest;
+use crate::compile::{EvidenceEvaluator, ScanProgram};
 use crate::plan::{
     AggRequest, CompareOperator, ConjunctSatisfaction, Emit, EvidenceCost, FieldPath,
     IndexEvidence, LayoutOutput, PredicateId, RowSet, UnnestSpec, col, dynamic, is_null, lit, lt,
@@ -36,8 +36,8 @@ fn schema() -> DType {
 #[test]
 fn path_proofs_respect_parent_validity_and_null_matches() -> VortexResult<()> {
     let dtype = schema().as_nullable();
-    let bp = Blueprint::project_all(&dtype, Some(lt(col("k"), lit(7_i64)).bind(&dtype)?));
-    let conjunct = &bp.conjuncts[0];
+    let program = ScanProgram::project_all(&dtype, Some(lt(col("k"), lit(7_i64)).bind(&dtype)?));
+    let conjunct = &program.conjuncts[0];
     let path = |nullable_parent| EvidenceScope::Path {
         conjunct: 0,
         nullable_parent,
@@ -62,7 +62,7 @@ fn path_proofs_respect_parent_validity_and_null_matches() -> VortexResult<()> {
         IndexEvidence::Candidates(rows)
     );
 
-    let accepts_null = Blueprint::project_all(&dtype, Some(is_null(col("k")).bind(&dtype)?));
+    let accepts_null = ScanProgram::project_all(&dtype, Some(is_null(col("k")).bind(&dtype)?));
     let conjunct = &accepts_null.conjuncts[0];
     assert!(path(false).bind(0, conjunct, None, &[]).is_some());
     assert!(path(true).bind(0, conjunct, None, &[]).is_none());
@@ -82,15 +82,15 @@ fn tightening_rebinds_a_previously_satisfied_conjunct() -> VortexResult<()> {
         col("k"),
     )
     .bind(&dtype)?;
-    let bp = Arc::new(Blueprint::compile_aggregates(
+    let program = Arc::new(ScanProgram::compile_aggregates(
         Some(filter),
         vec![AggRequest::row_count()],
     ));
-    let conjunct = &bp.conjuncts[0];
+    let conjunct = &program.conjuncts[0];
     let session = EvidenceEvaluator::default_session();
     let mut ctx = ExecutionCtx::new(session.clone());
     let mut planner = Planner::new(
-        Arc::new(ScanSpec::new(Arc::clone(&bp)).for_execution(session)),
+        Arc::new(ScanRequest::from(Arc::clone(&program)).for_execution(session)),
         session,
         &mut ctx,
     );
@@ -119,7 +119,7 @@ fn tightening_rebinds_a_previously_satisfied_conjunct() -> VortexResult<()> {
     assert!(!child.has_open_dynamic_conjuncts());
 
     assert_eq!(
-        FieldDemand::choose(&bp, planner.residuals(&sat)).projection,
+        FieldDemand::choose(&program, planner.residuals(&sat)).projection,
         Projection::RowsOnly
     );
     assert!(
@@ -132,7 +132,7 @@ fn tightening_rebinds_a_previously_satisfied_conjunct() -> VortexResult<()> {
     // Tighten while a child is waiting on its footer. Replaying the old proof
     // must leave the new filter in the child, even before refreshing indexes.
     cutoff.store(5, Ordering::Relaxed);
-    let fallback = FieldDemand::choose(&bp, planner.residuals(&sat));
+    let fallback = FieldDemand::choose(&program, planner.residuals(&sat));
     assert_eq!(fallback.projection, Projection::Decode);
     assert!(!fallback.columns.is_empty());
     assert!(
@@ -222,18 +222,22 @@ fn equal_length_residuals_retain_their_compiled_slots_across_updates() -> Vortex
     )
     .bind(&dtype)?;
     let fixed = lt(col("k"), lit(42_i64)).bind(&dtype)?;
-    let bp = Arc::new(Blueprint::project_all(
+    let program = Arc::new(ScanProgram::project_all(
         &dtype,
         Some(and(live, fixed.clone())),
     ));
     let session = EvidenceEvaluator::default_session();
     let mut ctx = ExecutionCtx::new(session.clone());
     let mut planner = Planner::new(
-        Arc::new(ScanSpec::new(Arc::clone(&bp)).for_execution(session)),
+        Arc::new(ScanRequest::from(Arc::clone(&program)).for_execution(session)),
         session,
         &mut ctx,
     );
-    let slot = bp.dyn_updates().iter().position(Option::is_some).unwrap();
+    let slot = program
+        .dyn_updates()
+        .iter()
+        .position(Option::is_some)
+        .unwrap();
     let generation = planner.current_dyn_gens_vec()[slot].unwrap();
     let mut static_only = [ConjunctSatisfaction::None, ConjunctSatisfaction::None];
     static_only[slot] = ConjunctSatisfaction::AllAtGen(generation);
@@ -290,10 +294,7 @@ fn standalone_and_planner_capture_unnest_hints_at_different_boundaries() -> Vort
         UnnestSpec::virtual_row_dtype(&table, &path, crate::plan::UnnestNullHandling::Drop)?;
     let unnest =
         UnnestSpec::new(path, col("items").bind(&virtual_row)?).with_element_filter(filter);
-    let request = ScanSpec::new(Arc::new(Blueprint::compile_emit(
-        None,
-        Emit::unnest(unnest),
-    )));
+    let request = ScanRequest::new(None, Emit::unnest(unnest));
     let limits = IoLimits::new(1024, 2);
     let session = VortexSession::empty().with_scan_io_limits(limits);
     let standalone = request.for_expansion(&session);

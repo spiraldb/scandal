@@ -8,8 +8,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use futures::future::BoxFuture;
-use scandal::compile::Blueprint;
-use scandal::format::{ExpansionRequest, ScanSpec};
+use scandal::ScanRequest;
+use scandal::compile::ScanProgram;
+use scandal::format::ExpansionRequest;
 use scandal::plan::{
     AggRequest, AggregateFnVTableExt, IoCx, LazyLayout, LazyNode, NumericalAggregateOpts, Plan,
     RowIdLeaf,
@@ -37,15 +38,15 @@ fn committed_windows_allow_dynamic_selection_but_require_stable_measures() -> Vo
         root(),
     )
     .bind(&ID)?;
-    let start = |bp| {
+    let start = |program| {
         Scan::builder(
             Arc::clone(&plan),
-            ScanSpec::new(Arc::new(bp)),
+            ScanRequest::from(Arc::new(program)),
             OrderMode::Unordered,
         )?
         .start_partials(NonZeroUsize::MIN)
     };
-    let bp = Blueprint::compile_aggregates(
+    let program = ScanProgram::compile_aggregates(
         None,
         vec![AggRequest::expr(
             predicate.clone(),
@@ -53,8 +54,11 @@ fn committed_windows_allow_dynamic_selection_but_require_stable_measures() -> Vo
         )],
     )
     .with_reorderable_aggregates(|req| req.func.is::<AllNull>());
-    assert!(start(bp).is_err());
-    let scan = start(measures(&ID).blueprint().with_filter(Some(predicate)))?;
+    assert!(start(program).is_err());
+    let scan = start(ScanProgram::compile_aggregates(
+        Some(predicate),
+        requests(&ID),
+    ))?;
     let states = Host::Fixed.run(&scan, vec![Rendezvous::Solo]);
     let values = merge(&scan, &states, 1)?;
     assert_eq!(values[0], Scalar::from(3_u64));
@@ -67,15 +71,12 @@ fn requests(dtype: &DType) -> Vec<AggRequest> {
     vec![AggRequest::row_count(), sum]
 }
 
-fn measures(dtype: &DType) -> ScanSpec {
-    ScanSpec::new(Arc::new(Blueprint::compile_aggregates(
-        None,
-        requests(dtype),
-    )))
+fn measures(dtype: &DType) -> ScanRequest {
+    ScanRequest::new(None, scandal::plan::Emit::Aggregate(requests(dtype)))
 }
 
 fn merge(scan: &Scan, batches: &[ArrayRef], cap: usize) -> VortexResult<Vec<Scalar>> {
-    let requests = scan.blueprint().aggregates();
+    let requests = scan.emit().aggregates();
     let types = requests
         .iter()
         .map(|req| req.partial_dtype().expect("mergeable aggregate"))
@@ -340,7 +341,7 @@ fn suspended_partial_holds_the_file_grant_until_the_last_window() -> VortexResul
 fn partials_require_an_unordered_reduction_with_every_slot_reorderable() {
     let unsigned = RowIdLeaf::new(0, 8).into_plan();
     let signed = RowIdLeaf::new_i64(0, 8).into_plan();
-    let project = ScanSpec::new(Arc::new(Blueprint::project_all(&ID, None)));
+    let project = ScanRequest::new(None, scandal::plan::Emit::project_all(&ID));
     for builder in [
         Scan::builder(Arc::clone(&unsigned), measures(&ID), OrderMode::RowOrdered)
             .expect("valid scan"),

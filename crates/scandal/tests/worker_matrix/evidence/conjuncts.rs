@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 
 use futures::future::BoxFuture;
-use scandal::compile::Blueprint;
-use scandal::format::ScanSpec;
+use scandal::ScanRequest;
+use scandal::compile::ScanProgram;
 use scandal::io::{
     ByteRead, IoIntent, IoLimits, IoScheduler, ObjectSpec, PhysicalRead, Priority, ReadResult,
     ReadTarget,
@@ -113,8 +113,8 @@ fn trial(
     } else {
         and(positive, other)
     };
-    let blueprint = Blueprint::project_all(&ID, Some(filter.bind(&ID)?));
-    assert_eq!(blueprint.conjuncts().len(), 2);
+    let program = ScanProgram::project_all(&ID, Some(filter.bind(&ID)?));
+    assert_eq!(program.conjuncts().len(), 2);
     let decodes = Arc::new(AtomicUsize::new(0));
     let first = Arc::new(Plan::Indexed {
         index: Arc::<TwoIndexes>::clone(&evidence),
@@ -126,7 +126,7 @@ fn trial(
     });
     let scan = Scan::builder_with_scheduler(
         with_fallback(first, manifest),
-        ScanSpec::new(Arc::new(blueprint)),
+        ScanRequest::from(Arc::new(program)),
         Arc::clone(&io),
         OrderMode::RowOrdered,
     )?
@@ -264,10 +264,10 @@ fn pair_with_field_index(cheap_first: bool, field_index: bool) -> VortexResult<P
     } else {
         and(expensive, cheap)
     };
-    let blueprint = Blueprint::project_all(&dtype, Some(filter.bind(&dtype)?));
-    assert_eq!(blueprint.conjuncts().len(), 2);
+    let program = ScanProgram::project_all(&dtype, Some(filter.bind(&dtype)?));
+    assert_eq!(program.conjuncts().len(), 2);
     assert_eq!(
-        blueprint.conjuncts()[0].eval == evidence.positive,
+        program.conjuncts()[0].eval == evidence.positive,
         cheap_first
     );
 
@@ -302,7 +302,7 @@ fn pair_with_field_index(cheap_first: bool, field_index: bool) -> VortexResult<P
     let (tx, rx) = mpsc::channel();
     let scan = Scan::builder_with_scheduler(
         plan,
-        ScanSpec::new(Arc::new(blueprint)),
+        ScanRequest::from(Arc::new(program)),
         Arc::clone(&io),
         OrderMode::RowOrdered,
     )?
@@ -545,7 +545,7 @@ fn sibling_rejection_withdraws_the_other_fields_demand() -> VortexResult<()> {
             Nullability::NonNullable,
         );
         let filter = and(gt(col("x"), lit(0_u64)), gt(col("y"), lit(0_u64))).bind(&dtype)?;
-        let bp = Blueprint::project_all(&dtype, Some(filter));
+        let program = ScanProgram::project_all(&dtype, Some(filter));
         let indexes = ["left-index", "right-index"].map(target);
         let keys = std::array::from_fn(|i| {
             let payload = target(["left-page", "right-page"][i]);
@@ -564,7 +564,7 @@ fn sibling_rejection_withdraws_the_other_fields_demand() -> VortexResult<()> {
         });
         let scan = Scan::builder_with_scheduler(
             plan,
-            ScanSpec::new(Arc::new(bp)),
+            ScanRequest::from(Arc::new(program)),
             Arc::clone(&io),
             OrderMode::Unordered,
         )?

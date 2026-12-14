@@ -63,7 +63,7 @@ impl ScanWorker {
             } => {
                 if let Poll::Ready(result) = task.poll(&mut cx) {
                     if self.apply_subtree_evidence(&mut subtree, &evidence, Some(result?))? {
-                        self.shared.frontier.publish(subtree, None);
+                        self.registration.frontier.publish(subtree, None);
                     }
                     return Ok(true);
                 }
@@ -113,8 +113,8 @@ impl ScanWorker {
             && let Some(generation) = generation
             && generation == self.conjunct_dyn_gen(c_idx)
         {
-            self.shared.bindings.ewma.record(c_idx, 0, 100, 0);
-            self.shared
+            self.registration.bindings.ewma.record(c_idx, 0, 100, 0);
+            self.registration
                 .bindings
                 .ewma
                 .record_dynamic_selectivity(c_idx, generation, 0);

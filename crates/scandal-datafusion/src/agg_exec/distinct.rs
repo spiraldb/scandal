@@ -219,8 +219,7 @@ impl AggregateFnVTable for DistinctCount {
 mod tests {
     use std::cell::Cell;
 
-    use scandal::compile::Blueprint;
-    use scandal::format::ScanSpec;
+    use scandal::ScanRequest;
     use scandal::plan::{AggRequest, AggregateFnVTableExt, RowIdLeaf};
     use scandal::scan::{OrderMode, Scan, WorkerProgress};
 
@@ -248,9 +247,9 @@ mod tests {
                 root.dtype().clone(),
                 DistinctCount.bind(AggregateEmptyOptions),
             );
-            let bp = Blueprint::compile_aggregates(None, vec![request])
+            let request = ScanRequest::new(None, scandal::plan::Emit::Aggregate(vec![request]))
                 .with_reorderable_aggregates(|req| req.func.is::<DistinctCount>());
-            let scan = Scan::builder(root, ScanSpec::new(Arc::new(bp)), OrderMode::Unordered)?
+            let scan = Scan::builder(root, request, OrderMode::Unordered)?
                 .start_partials(MAX_INPUT_ROWS)?;
             let mut worker = scan.worker();
             let mut ctx = ExecutionCtx::new(scan.session().clone());

@@ -30,9 +30,9 @@ use scandal::cache::{
     AlwaysStorePolicy, CacheKey, CostBenefitPolicy, KvCache, MemoryKvCache, ScanKvCache,
     SecondHitPolicy,
 };
-use scandal::compile::Blueprint;
-use scandal::format::{FileFormat, ScanSpec};
+use scandal::format::FileFormat;
 use scandal::host::HostIoDriver;
+use scandal::operator::scan::ScanRequest;
 use scandal::plan::{
     AggRequest, BoundExpression, Emit, IoCx, NumericalAggregateOpts, col, lit, lt,
 };
@@ -229,7 +229,7 @@ async fn run_scan_once(
     ident: &ObjectIdentity,
     file_len: u64,
     plan: &Arc<scandal::plan::Plan>,
-    bp: &Arc<Blueprint>,
+    request: &ScanRequest,
     vx_session: &VortexSession,
     kv: Option<&Arc<ScanKvCache>>,
 ) -> BenchResult<(f64, u64, f64, usize)> {
@@ -254,7 +254,7 @@ async fn run_scan_once(
 
     let mut builder = Scan::builder_with_scheduler(
         Arc::clone(plan),
-        ScanSpec::new(Arc::clone(bp)),
+        request.clone(),
         Arc::clone(&sched),
         OrderMode::Unordered,
     )?
@@ -264,7 +264,7 @@ async fn run_scan_once(
     }
     let scan = builder.start();
 
-    let rows = if bp.is_aggregate() {
+    let rows = if matches!(request.emit(), Emit::Aggregate(_)) {
         let mut agg_state = pump.drive_aggregate(Arc::new(scan)).await?;
         let scalars = agg_state.finish()?;
         scalars
@@ -297,9 +297,9 @@ async fn bench_format(
     ident: &ObjectIdentity,
     file_len: u64,
     plan: &Arc<scandal::plan::Plan>,
-    bp_scan_a: &Arc<Blueprint>,
-    bp_scan_b: &Arc<Blueprint>,
-    bp_agg: &Arc<Blueprint>,
+    request_scan_a: &ScanRequest,
+    request_scan_b: &ScanRequest,
+    request_agg: &ScanRequest,
     vx_session: &VortexSession,
     iters: usize,
     results: &mut Vec<RowStat>,
@@ -310,7 +310,14 @@ async fn bench_format(
         let (mut gets, mut mib, mut rows) = (0, 0.0, 0);
         for _ in 0..iters {
             let (ms, g, m, r) = run_scan_once(
-                store, obj_path, ident, file_len, plan, bp_scan_a, vx_session, None,
+                store,
+                obj_path,
+                ident,
+                file_len,
+                plan,
+                request_scan_a,
+                vx_session,
+                None,
             )
             .await?;
             times.push(ms);
@@ -340,7 +347,7 @@ async fn bench_format(
             ident,
             file_len,
             plan,
-            bp_scan_a,
+            request_scan_a,
             vx_session,
             Some(&kv),
         )
@@ -369,7 +376,7 @@ async fn bench_format(
                 ident,
                 file_len,
                 plan,
-                bp_scan_a,
+                request_scan_a,
                 vx_session,
                 Some(&kv),
             )
@@ -409,7 +416,7 @@ async fn bench_format(
             ident,
             file_len,
             plan,
-            bp_agg,
+            request_agg,
             vx_session,
             Some(&kv),
         )
@@ -438,7 +445,7 @@ async fn bench_format(
                 ident,
                 file_len,
                 plan,
-                bp_agg,
+                request_agg,
                 vx_session,
                 Some(&kv),
             )
@@ -469,7 +476,14 @@ async fn bench_format(
     // 3. Tier-1 Cross-Query Conjunct Reuse: col_b WHERE tag < 2000 after col_a WHERE tag < 2000
     {
         let (c_ms, c_gets, c_mib, c_rows) = run_scan_once(
-            store, obj_path, ident, file_len, plan, bp_scan_b, vx_session, None,
+            store,
+            obj_path,
+            ident,
+            file_len,
+            plan,
+            request_scan_b,
+            vx_session,
+            None,
         )
         .await?;
         assert_eq!(c_rows, 2_000);
@@ -495,7 +509,7 @@ async fn bench_format(
             ident,
             file_len,
             plan,
-            bp_scan_a,
+            request_scan_a,
             vx_session,
             Some(&kv),
         )
@@ -509,7 +523,7 @@ async fn bench_format(
             ident,
             file_len,
             plan,
-            bp_scan_b,
+            request_scan_b,
             vx_session,
             Some(&kv),
         )
@@ -549,7 +563,7 @@ async fn bench_format(
             ident,
             file_len,
             plan,
-            bp_scan_a,
+            request_scan_a,
             vx_session,
             Some(&kv),
         )
@@ -575,7 +589,7 @@ async fn bench_format(
             ident,
             file_len,
             plan,
-            bp_scan_a,
+            request_scan_a,
             vx_session,
             Some(&kv),
         )
@@ -604,7 +618,7 @@ async fn bench_format(
             ident,
             file_len,
             plan,
-            bp_scan_a,
+            request_scan_a,
             vx_session,
             Some(&kv),
         )
@@ -684,17 +698,17 @@ async fn main() -> BenchResult {
             SumV2.bind(NumericalAggregateOpts::default()),
         )?,
     ];
-    let bp_scan_a = Arc::new(Blueprint::compile(
+    let request_scan_a = ScanRequest::project_columns(
         &vx_dtype,
         Some(filter.clone()),
         scandal::ColMask::from_indices(vec![scandal::FieldId(1)]),
-    )?);
-    let bp_scan_b = Arc::new(Blueprint::compile(
+    )?;
+    let request_scan_b = ScanRequest::project_columns(
         &vx_dtype,
         Some(filter.clone()),
         scandal::ColMask::from_indices(vec![scandal::FieldId(2)]),
-    )?);
-    let bp_agg = Arc::new(Blueprint::compile_emit(Some(filter), Emit::Aggregate(aggs)));
+    )?;
+    let request_agg = ScanRequest::new(Some(filter), Emit::Aggregate(aggs));
 
     let vx_obj = ObjPath::from("kv_bench.vortex");
     let vx_len = std::fs::metadata(&vx_path)?.len();
@@ -723,9 +737,9 @@ async fn main() -> BenchResult {
         &vx_ident,
         vx_len,
         &vx_plan,
-        &bp_scan_a,
-        &bp_scan_b,
-        &bp_agg,
+        &request_scan_a,
+        &request_scan_b,
+        &request_agg,
         &vx_session,
         iters,
         &mut results,
@@ -738,9 +752,9 @@ async fn main() -> BenchResult {
         &pq_ident,
         pq_len,
         &pq_plan,
-        &bp_scan_a,
-        &bp_scan_b,
-        &bp_agg,
+        &request_scan_a,
+        &request_scan_b,
+        &request_agg,
         &pq_session,
         iters,
         &mut results,

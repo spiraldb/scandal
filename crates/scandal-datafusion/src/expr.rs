@@ -1438,7 +1438,7 @@ pub(crate) fn convert_dynamic_filter_to_vortex(
 mod tests {
     use super::*;
     use arrow_array::Int32Array;
-    use scandal::compile::{Blueprint, MembershipClause};
+    use scandal::compile::{MembershipClause, ScanProgram};
 
     use vortex::VortexSessionDefault;
     use vortex_array::arrays::bool::BoolArrayExt;
@@ -1479,7 +1479,7 @@ mod tests {
             Arc::new(DynamicFilterPhysicalExpr::new(keys, current));
         let pred = convert_dynamic_filter_to_vortex(&dynamic, &[0, 1], &schema, &schema, &session)
             .ok_or("missing dynamic expression")?;
-        let snapshot = Blueprint::snapshot_dynamic_expr(&pred.bind(&dtype)?);
+        let snapshot = ScanProgram::snapshot_dynamic_expr(&pred.bind(&dtype)?);
         let clauses = MembershipClause::extract_all(&snapshot);
         assert_eq!(clauses.len(), 2);
         assert_eq!(clauses[0].column, FieldId(0));

@@ -28,7 +28,7 @@ fn tracked(values: &[i64]) -> (Arc<Plan>, Arc<AtomicUsize>) {
 
 fn drain(input: Arc<Plan>, order: PriorityOrder) -> VortexResult<Vec<i64>> {
     let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
-    let request = ScanSpec::new(Arc::new(Blueprint::project_all(input.dtype(), None)));
+    let request = ScanRequest::new(None, crate::plan::Emit::project_all(input.dtype()));
     let scan =
         Scan::builder_with_scheduler(input, request, scheduler.clone(), OrderMode::Unordered)?
             .with_priority_order(order.with_min_zone_rows(1))
@@ -229,7 +229,7 @@ fn cold_indexed_child_remains_unopened_when_a_known_sibling_satisfies_limit() ->
     let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
     let scan = Scan::builder_with_scheduler(
         input,
-        ScanSpec::new(Arc::new(Blueprint::project_all(&schema(), None))),
+        ScanRequest::new(None, crate::plan::Emit::project_all(&schema())),
         scheduler.clone(),
         OrderMode::Unordered,
     )?

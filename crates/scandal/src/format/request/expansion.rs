@@ -7,7 +7,7 @@ use std::sync::Arc;
 use vortex_array::dtype::{DType, FieldMask};
 
 use super::{ExpansionRequest, OpenPredicates};
-use crate::compile::blueprint::ResidualConjuncts;
+use crate::compile::program::ResidualConjuncts;
 use crate::format::LayoutDemand;
 
 /// The planner caches full demand per schema and generation. Narrowing
@@ -23,8 +23,11 @@ impl OpenSnapshot {
         let mut source = request.clone();
         // Keep the schema that gave these masks their ordinals. A file
         // projection replaces it with its physical schema before opening.
-        source.spec.table_dtype.get_or_insert_with(|| dtype.clone());
-        source.open = OpenPredicates::snapshot(&source.spec.blueprint, request.session());
+        source
+            .request
+            .table_dtype
+            .get_or_insert_with(|| dtype.clone());
+        source.open = OpenPredicates::snapshot(&source.request.program, request.session());
         let demand = source.root_demand(dtype);
         Self {
             source: Arc::new(source),
@@ -33,7 +36,7 @@ impl OpenSnapshot {
     }
 
     pub(crate) fn root_dtype<'a>(&'a self, physical: &'a DType) -> &'a DType {
-        self.source.spec.table_dtype.as_ref().unwrap_or(physical)
+        self.source.request.table_dtype.as_ref().unwrap_or(physical)
     }
 
     pub(crate) fn residual(
@@ -100,7 +103,7 @@ impl ExpansionRequest {
         child.demand = Some(Arc::new(
             Arc::unwrap_or_clone(self.demand_for(dtype)).with_row_restriction(),
         ));
-        child.spec.needs.row_address = true;
+        child.request.requirements.row_address = true;
         child
     }
 

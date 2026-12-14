@@ -6,7 +6,7 @@ use rustc_hash::FxHashSet;
 use vortex_array::dtype::{DType, Nullability, StructFields};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
-use crate::compile::Blueprint;
+use crate::compile::ScanProgram;
 use crate::plan::{
     Field, FieldId, FieldMask, FieldMaskOps, FieldName, FieldPath, FieldTable, Plan, SlotId,
 };
@@ -37,7 +37,7 @@ pub(super) struct ProjectedFields<'a> {
     schema: &'a StructFields,
     masks: &'a [FieldMask],
     path: Option<&'a FieldPath>,
-    blueprint: Option<&'a Blueprint>,
+    program: Option<&'a ScanProgram>,
     pub groups: Vec<ProjectedGroup<'a>>,
     pub singles: Vec<(usize, Arc<Plan>)>,
 }
@@ -48,7 +48,7 @@ impl<'a> ProjectedFields<'a> {
         row_count: u64,
         masks: &'a [FieldMask],
         path: Option<&'a FieldPath>,
-        blueprint: Option<&'a Blueprint>,
+        program: Option<&'a ScanProgram>,
     ) -> VortexResult<Self> {
         let schema = table
             .dtype()
@@ -59,7 +59,7 @@ impl<'a> ProjectedFields<'a> {
             schema,
             masks,
             path,
-            blueprint,
+            program,
             groups: Vec::with_capacity(groups.len()),
             singles: Vec::new(),
         };
@@ -135,13 +135,13 @@ impl<'a> ProjectedFields<'a> {
             vortex_bail!("FieldTable returned unrequested field {index}");
         }
         let path = self.path.map(|p| p.clone().push(field));
-        let slot = self.blueprint.and_then(|bp| {
+        let slot = self.program.and_then(|program| {
             if !masks.iter().any(FieldMask::matches_all) {
                 None
             } else if self.path.is_some_and(FieldPath::is_root) {
-                Some(bp.slot_for_field_id(FieldId(index)))
+                Some(program.slot_for_field_id(FieldId(index)))
             } else {
-                path.as_ref().and_then(|p| bp.slot_for_path(p))
+                path.as_ref().and_then(|p| program.slot_for_path(p))
             }
         });
         Ok(ProjectedField {

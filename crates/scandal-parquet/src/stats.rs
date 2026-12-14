@@ -497,7 +497,7 @@ impl ParquetStatsExtractor {
             if c.falsify_proof.is_none() {
                 continue;
             }
-            if let Ok(paths) = scandal::compile::QueryMasks::referenced_field_paths(&c.eval) {
+            if let Ok(paths) = scandal::compile::ScanMasks::referenced_field_paths(&c.eval) {
                 for path in paths.into_iter() {
                     if path_stats.contains_key(&path) {
                         continue;

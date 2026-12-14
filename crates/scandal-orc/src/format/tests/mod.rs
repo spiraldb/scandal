@@ -10,9 +10,10 @@ use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
 use bytes::Bytes;
-use scandal::compile::{Blueprint, EvidenceEvaluator};
+use scandal::ScanRequest;
+use scandal::compile::EvidenceEvaluator;
 use scandal::format::ExpandedFile;
-use scandal::format::{ExpansionRequest, FileFormat, ScanSpec};
+use scandal::format::{ExpansionRequest, FileFormat};
 use scandal::host::{HostIoDriver, MemoryObjectDriver};
 use scandal::io::{IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, PhysicalRead};
 use scandal::plan::IoCx;
@@ -208,11 +209,11 @@ impl Fixture {
         self.with_io(|io| self.block_on(ExpandedFile::expand(file, request, io)))
     }
 
-    /// Scans `plan` with `blueprint`, in row order.
-    fn scan(&self, plan: &ExpandedFile, blueprint: &Arc<Blueprint>) -> VortexResult<Vec<ArrayRef>> {
+    /// Scans `plan` with `host_request`, in row order.
+    fn scan(&self, plan: &ExpandedFile, host_request: &ScanRequest) -> VortexResult<Vec<ArrayRef>> {
         let scan = Scan::open_with_scheduler(
             Arc::clone(&plan.plan),
-            ScanSpec::new(Arc::clone(blueprint)),
+            host_request.clone(),
             Arc::clone(&self.scheduler),
             OrderMode::RowOrdered,
         )?;

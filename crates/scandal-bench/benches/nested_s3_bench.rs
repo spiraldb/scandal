@@ -29,9 +29,9 @@ use parquet::arrow::{ArrowWriter, ProjectionMask};
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::metadata::PageIndexPolicy;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
-use scandal::compile::Blueprint;
-use scandal::format::{FileFormat, ScanSpec};
+use scandal::format::FileFormat;
 use scandal::kernel::LateMaterializationMode;
+use scandal::operator::scan::ScanRequest;
 use scandal::plan::{LazyNode, Plan, col, lit, lt};
 use scandal::{ColMask, FieldId, IoCx, IoLimits, IoScheduler, ObjectSpec, OrderMode, Scan};
 use scandal_bench::ThrottledObjectStore;
@@ -301,21 +301,16 @@ async fn bench_scandal_vortex(
             Some(bound) => Some(lt(col("tag"), lit(bound)).bind(plan.dtype())?),
             None => None,
         };
-        let bp = Arc::new(Blueprint::compile(
+        let request = ScanRequest::project_columns(
             plan.dtype(),
             pred,
             ColMask::from_indices(vec![FieldId(1)]),
-        )?);
+        )?;
         let scan = Arc::new(
-            Scan::builder_with_scheduler(
-                plan,
-                ScanSpec::new(bp),
-                Arc::clone(&sched),
-                OrderMode::Unordered,
-            )?
-            .with_session(session.clone())
-            .with_late_materialization_mode(late_mat_mode)
-            .start(),
+            Scan::builder_with_scheduler(plan, request, Arc::clone(&sched), OrderMode::Unordered)?
+                .with_session(session.clone())
+                .with_late_materialization_mode(late_mat_mode)
+                .start(),
         );
         let mut stream = PartitionStream::new(scan, Arc::clone(&pump));
         let mut rows = 0usize;
@@ -387,20 +382,15 @@ async fn bench_scandal_parquet(
             Some(bound) => Some(lt(col("tag"), lit(bound)).bind(plan.dtype())?),
             None => None,
         };
-        let bp = Arc::new(Blueprint::compile(
+        let request = ScanRequest::project_columns(
             plan.dtype(),
             pred,
             ColMask::from_indices(vec![FieldId(1)]),
-        )?);
+        )?;
         let scan = Arc::new(
-            Scan::builder_with_scheduler(
-                plan,
-                ScanSpec::new(bp),
-                Arc::clone(&sched),
-                OrderMode::Unordered,
-            )?
-            .with_session(pq_session.clone())
-            .start(),
+            Scan::builder_with_scheduler(plan, request, Arc::clone(&sched), OrderMode::Unordered)?
+                .with_session(pq_session.clone())
+                .start(),
         );
         let mut stream = PartitionStream::new(scan, Arc::clone(&pump));
         let mut rows = 0usize;

@@ -1,5 +1,6 @@
 use crate::plan::{
-    BoundExpression, DynamicExpression, DynamicExpressionOptions, DynamicExpressionSource,
+    BoundExpression, CompareOperator, DynamicExpression, DynamicExpressionOptions,
+    DynamicExpressionSource, dynamic, get_item,
 };
 use std::fmt;
 use std::sync::Arc;
@@ -7,11 +8,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use vortex_expr::ScalarFnExprExt;
 
 use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
+use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 use vortex_expr::bound::{col, lit};
 
-use super::{OpenSnapshot, ScanNeeds, ScanSpec, ScanTuning};
-use crate::compile::Blueprint;
+use super::{LayoutHints, LayoutRequirements, OpenSnapshot, ScanRequest};
+use crate::compile::ScanProgram;
 use crate::plan::{
     AggRequest, ColMask, ConjunctSatisfaction, Emit, FieldId, FieldMask, FieldPath, RowSet,
 };
@@ -20,11 +22,11 @@ use crate::split::ResolvedDeleteSource;
 #[test]
 fn only_file_relative_deletes_allow_pruning_whole_zones() {
     let dtype = DType::Primitive(PType::U64, Nullability::NonNullable);
-    let request = ScanSpec::new(Arc::new(Blueprint::project_all(&dtype, Some(lit(false)))))
-        .with_tuning(ScanTuning {
+    let request = ScanRequest::new(Some(lit(false)), crate::plan::Emit::project_all(&dtype))
+        .with_hints(LayoutHints {
             random_access: true,
             coarse_morsels: true,
-            ..ScanTuning::default()
+            ..LayoutHints::default()
         });
     let base = request
         .for_expansion(crate::compile::EvidenceEvaluator::default_session())
@@ -44,19 +46,19 @@ fn only_file_relative_deletes_allow_pruning_whole_zones() {
     // The parent retains the mask. Its child cannot renumber any rows.
     let child = OpenSnapshot::snapshot(&file, &dtype)
         .residual(
-            &file.spec.blueprint.residuals(&[ConjunctSatisfaction::All]),
+            &file.request.program.residuals(&[ConjunctSatisfaction::All]),
             true,
         )
         .into_expansion_request()
         .after_file_expansion();
     assert!(child.open_conjuncts().is_empty());
-    assert!(child.spec.deletes.is_none());
+    assert!(child.request.deletes.is_none());
     assert!(child.demand_for(&dtype).has_opaque_filters());
     assert!(!child.allows_open_pruning());
 
-    let addressed = request.with_needs(ScanNeeds {
+    let addressed = request.with_requirements(LayoutRequirements {
         row_address: true,
-        ..ScanNeeds::default()
+        ..LayoutRequirements::default()
     });
     let addressed = addressed.for_expansion(crate::compile::EvidenceEvaluator::default_session());
     assert!(!addressed.allows_open_pruning());
@@ -67,45 +69,57 @@ fn only_file_relative_deletes_allow_pruning_whole_zones() {
 
 #[test]
 fn whole_node_summary_requires_proof_for_every_row() {
-    let request = ScanSpec::new(Arc::new(Blueprint::compile_aggregates(
+    let request = ScanRequest::new(
         Some(lit(false)),
-        vec![AggRequest::row_count()],
-    )))
+        crate::plan::Emit::Aggregate(vec![AggRequest::row_count()]),
+    )
     .for_expansion(crate::compile::EvidenceEvaluator::default_session());
-    let bp = Arc::clone(&request.spec.blueprint);
+    let program = Arc::clone(request.program());
     let partial = [ConjunctSatisfaction::Partial(RowSet::from_range(0..1))];
     let all = [ConjunctSatisfaction::All];
-    assert!(request.summary_requests(bp.residuals(&[]), false).is_none());
     assert!(
         request
-            .summary_requests(bp.residuals(&partial), false)
+            .summary_requests(program.residuals(&[]), false)
             .is_none()
     );
-    assert!(request.summary_requests(bp.residuals(&all), true).is_none());
     assert!(
         request
-            .summary_requests(bp.residuals(&all), false)
+            .summary_requests(program.residuals(&partial), false)
+            .is_none()
+    );
+    assert!(
+        request
+            .summary_requests(program.residuals(&all), true)
+            .is_none()
+    );
+    assert!(
+        request
+            .summary_requests(program.residuals(&all), false)
             .is_some()
     );
 
     let base = OpenSnapshot::snapshot(&request, &DType::Null);
     let resolved = base
-        .residual(&bp.residuals(&[]), false)
+        .residual(&program.residuals(&[]), false)
         .into_expansion_request();
     assert!(
         resolved
-            .summary_requests(bp.residuals(&all), false)
+            .summary_requests(program.residuals(&all), false)
             .is_some()
     );
     assert!(
         resolved
-            .summary_requests(bp.residuals(&partial), false)
+            .summary_requests(program.residuals(&partial), false)
             .is_none()
     );
     let child = base
-        .residual(&bp.residuals(&all), true)
+        .residual(&program.residuals(&all), true)
         .into_expansion_request();
-    assert!(child.summary_requests(bp.residuals(&all), false).is_none());
+    assert!(
+        child
+            .summary_requests(program.residuals(&all), false)
+            .is_none()
+    );
 }
 
 #[test]
@@ -121,21 +135,18 @@ fn table_projection_and_direct_expansion_share_compiled_dependencies() -> Vortex
     };
     let table = schema(["a", "b"]);
     let file = schema(["b", "a"]);
-    let rows_only = ScanSpec::new(Arc::new(Blueprint::compile_masks(&table, None, &[])?))
+    let rows_only = ScanRequest::project_masks(&table, None, &[])?
         .for_expansion(crate::compile::EvidenceEvaluator::default_session());
     assert!(rows_only.demand_for(&table).field_masks().is_empty());
     assert!(rows_only.physical_columns().is_empty());
-    let bp = Blueprint::compile(&table, None, ColMask::from_indices(vec![FieldId(1)]))?;
-    let request = ScanSpec::new(Arc::new(bp))
+    let program = ScanProgram::compile(&table, None, ColMask::from_indices(vec![FieldId(1)]))?;
+    let request = ScanRequest::from(Arc::new(program))
         .with_table_dtype(table.clone())
         .for_expansion(crate::compile::EvidenceEvaluator::default_session());
     let expected = vec![FieldMask::Exact(FieldPath::from_name("b"))];
     assert_eq!(request.demand_for(&file).field_masks(), expected);
-    let host = ScanSpec::new(Arc::new(Blueprint::compile_emit(
-        None,
-        Emit::Project(col("b", table.clone())),
-    )))
-    .with_table_dtype(table.clone());
+    let host = ScanRequest::new(None, Emit::Project(col("b", table.clone())))
+        .with_table_dtype(table.clone());
     let direct = host.for_expansion(crate::compile::EvidenceEvaluator::default_session());
     assert_eq!(direct.demand_for(&file).field_masks(), expected);
     let restarted = host.for_expansion(direct.session());
@@ -173,7 +184,7 @@ fn failed_snapshot_keeps_the_residual_without_publishing_a_live_filter() -> Vort
         DynamicExpressionOptions::new(source.clone()),
         [BoundExpression::new_root(dtype.clone())],
     )?;
-    let request = ScanSpec::new(Arc::new(Blueprint::project_all(&dtype, Some(expr))));
+    let request = ScanRequest::new(Some(expr), Emit::project_all(&dtype));
     source.0.store(1, Ordering::Release);
     let session = crate::compile::EvidenceEvaluator::default_session();
     let frozen = request.for_expansion(session);
@@ -189,5 +200,36 @@ fn failed_snapshot_keeps_the_residual_without_publishing_a_live_filter() -> Vort
         request.for_expansion(session).open_conjuncts()[0].eval,
         lit(false)
     );
+    Ok(())
+}
+
+#[test]
+fn cloned_request_keeps_nested_dynamic_inputs_and_independent_policy() -> VortexResult<()> {
+    let key = DType::Primitive(PType::I64, Nullability::NonNullable);
+    let nested = DType::Struct(
+        StructFields::new(FieldNames::from(["key"]), vec![key.clone()]),
+        Nullability::NonNullable,
+    );
+    let table = DType::Struct(
+        StructFields::new(
+            FieldNames::from(["value", "nested"]),
+            vec![key.clone(), nested],
+        ),
+        Nullability::NonNullable,
+    );
+    let predicate = dynamic(
+        CompareOperator::Lt,
+        || Scalar::from(7_i64).into_value(),
+        key,
+        true,
+        get_item("key", crate::plan::col("nested")),
+    )
+    .bind(&table)?;
+    let base = ScanRequest::new(Some(predicate), Emit::Project(col("value", table)));
+    let advisory = base.clone().with_skip_unselective_dynamic(true);
+    assert!(!base.program.skip_unselective_dynamic());
+    assert!(advisory.program.skip_unselective_dynamic());
+    assert_eq!(advisory.dynamic_filter_columns(), [FieldId(1)]);
+    assert_eq!(base.dynamic_filter_columns(), [FieldId(1)]);
     Ok(())
 }

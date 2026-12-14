@@ -15,8 +15,9 @@ use vortex_array::aggregate_fn::fns::{max::Max, min::Min};
 use vortex_array::aggregate_fn::{AggregateFnVTableExt, NumericalAggregateOpts};
 use vortex_error::{VortexResult, vortex_err};
 
-use scandal::compile::Blueprint;
-use scandal::format::{ScanNeeds, ScanSpec, ScanTuning, ZoneGrain};
+use scandal::ScanRequest;
+use scandal::compile::ScanProgram;
+use scandal::format::{LayoutHints, LayoutRequirements, ZoneGrain};
 use scandal::io::{IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
 use scandal::plan::LazyNode;
 use scandal::plan::{ColMask, FieldId, IoCx, MetadataRequest, Plan, RowSequence, bound};
@@ -135,15 +136,15 @@ impl File {
             bound::gt_eq(k(), bound::lit(lo)),
             bound::lt_eq(k(), bound::lit(hi)),
         );
-        let blueprint = Blueprint::compile(
+        let program = ScanProgram::compile(
             &dtype,
             Some(filter),
             ColMask::from_indices(vec![FieldId(1)]),
         )?;
-        let request = ScanSpec::new(Arc::new(blueprint))
-            .with_tuning(ScanTuning {
+        let request = ScanRequest::from(Arc::new(program))
+            .with_hints(LayoutHints {
                 expected_workers: 4,
-                ..ScanTuning::default()
+                ..LayoutHints::default()
             })
             .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
         let scope = self.scheduler.scope();
@@ -160,15 +161,15 @@ impl File {
     /// Plans every row by row address, as top-k hydration does, returning the plan's morsel
     /// count and the reads planning took.
     fn plan_row_addresses(&self, file: &ParquetFile) -> VortexResult<(usize, usize)> {
-        let blueprint = Blueprint::compile(file.dtype(), None, ColMask::all())?;
-        let request = ScanSpec::new(Arc::new(blueprint))
-            .with_needs(ScanNeeds {
+        let program = ScanProgram::compile(file.dtype(), None, ColMask::all())?;
+        let request = ScanRequest::from(Arc::new(program))
+            .with_requirements(LayoutRequirements {
                 row_address: true,
-                ..ScanNeeds::default()
+                ..LayoutRequirements::default()
             })
-            .with_tuning(ScanTuning {
+            .with_hints(LayoutHints {
                 random_access: true,
-                ..ScanTuning::default()
+                ..LayoutHints::default()
             })
             .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
         let scope = self.scheduler.scope();
@@ -218,11 +219,11 @@ fn expansion_exposes_page_answers_only_for_their_file_domain() -> VortexResult<(
         for lower in [None, Some(GROUP_ROWS)] {
             let dtype = file.dtype();
             let filter = lower.map(|v| bound::gt_eq(bound::col("k", dtype.clone()), bound::lit(v)));
-            let query = Blueprint::compile(dtype, filter, ColMask::all())?;
-            let request = ScanSpec::new(Arc::new(query))
-                .with_needs(ScanNeeds {
+            let query = ScanProgram::compile(dtype, filter, ColMask::all())?;
+            let request = ScanRequest::from(Arc::new(query))
+                .with_requirements(LayoutRequirements {
                     finest_zones: vec![FieldId(0)],
-                    ..ScanNeeds::default()
+                    ..LayoutRequirements::default()
                 })
                 .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
             let scope = fixture.scheduler.scope();

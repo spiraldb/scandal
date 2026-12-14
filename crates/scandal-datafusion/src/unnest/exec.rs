@@ -28,7 +28,7 @@ use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::statistics::StatisticsArgs;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use datafusion_physical_expr_common::physical_expr::is_volatile;
-use scandal::compile::Blueprint;
+use scandal::ScanRequest;
 use scandal::plan::{Emit, FieldId, FieldPath, UnnestNullHandling, UnnestSpec};
 use vortex_array::dtype::DType;
 use vortex_datafusion::convert::{DefaultExpressionConverter, ExpressionConverter};
@@ -139,11 +139,11 @@ impl ScandalUnnestExec {
         self.streams.telemetry()
     }
 
-    fn compile_blueprint_for_dtype(
+    fn compile_request_for_dtype(
         &self,
         dtype: &DType,
         preds: &[PushedPredicate],
-    ) -> DFResult<Arc<Blueprint>> {
+    ) -> DFResult<ScanRequest> {
         let bound_parent_filter =
             PushedPredicate::bind_conjunction(preds, dtype).map_err(vortex_to_df_err)?;
         let elem_dtype =
@@ -174,25 +174,23 @@ impl ScandalUnnestExec {
             .with_element_filter(bound_elem_filter)
             .with_post_filter(bound_post_filter);
 
-        Ok(Arc::new(
-            Blueprint::compile_emit_with_session(
-                bound_parent_filter,
-                Emit::unnest(spec),
-                self.source.vortex_session(),
-            )
-            .with_skip_unselective_dynamic(true),
-        ))
+        Ok(ScanRequest::new_with_session(
+            bound_parent_filter,
+            Emit::unnest(spec),
+            self.source.vortex_session(),
+        )
+        .with_skip_unselective_dynamic(true))
     }
 
     async fn init_shared_state(&self) -> DFResult<SharedScanState> {
         let open_dyn = extract_open_time_dynamic_pruning(self.source.dynamic_filters());
 
-        let opened = self.source.open_plan_for_custom_blueprint(
+        let opened = self.source.open_plan_for_custom_request(
             &[],
             &[],
             self.out_partitions,
             &open_dyn,
-            |dt, preds| self.compile_blueprint_for_dtype(dt, preds),
+            |dt, preds| self.compile_request_for_dtype(dt, preds),
         )?;
 
         let scan = opened.builder.start();

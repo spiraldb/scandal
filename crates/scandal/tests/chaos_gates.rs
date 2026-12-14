@@ -19,11 +19,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bytes::Bytes;
+use scandal::ScanRequest;
 use scandal::budget::{DetachPolicy, SegmentBudget};
 use scandal::compile::{
-    Blueprint, DictPushdownCompiler, DictPushdownEligibility, IneligibleReason,
+    DictPushdownCompiler, DictPushdownEligibility, IneligibleReason, ScanProgram,
 };
-use scandal::format::ScanSpec;
 use scandal::io::IoRequest;
 use scandal::morsel::{CanonicalSlots, DictShortCircuit, ListReadState, ListRegime};
 use scandal::plan::{
@@ -140,8 +140,9 @@ fn s2_ultra_wide_10k_columns_projects_ok() {
         FieldId(5000),
         FieldId(9999),
     ]);
-    let bp = Arc::new(Blueprint::compile(plan.dtype(), None, proj).expect("compile"));
-    let scan = Scan::open(plan, ScanSpec::new(bp), OrderMode::RowOrdered).expect("valid scan");
+    let program = Arc::new(ScanProgram::compile(plan.dtype(), None, proj).expect("compile"));
+    let scan =
+        Scan::open(plan, ScanRequest::from(program), OrderMode::RowOrdered).expect("valid scan");
     let mut w = scan.worker();
     let mut emitted = Vec::new();
     loop {
@@ -324,15 +325,16 @@ fn s5_filtered_fixed_size_list_1536_skips_unmatched_vectors() {
         }),
     });
     let filter = eq(col("f0"), lit(17_i32)).bind(plan.dtype()).expect("bind");
-    let bp = Arc::new(
-        Blueprint::compile(
+    let program = Arc::new(
+        ScanProgram::compile(
             plan.dtype(),
             Some(filter),
             ColMask::from_indices(vec![FieldId(1)]),
         )
         .expect("compile"),
     );
-    let scan = Scan::open(plan, ScanSpec::new(bp), OrderMode::RowOrdered).expect("valid scan");
+    let scan =
+        Scan::open(plan, ScanRequest::from(program), OrderMode::RowOrdered).expect("valid scan");
     let mut w = scan.worker();
     loop {
         if matches!(w.step().expect("step"), WorkerProgress::Done) {

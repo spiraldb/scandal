@@ -10,8 +10,9 @@ use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 
 use super::ExpandedFile;
-use crate::compile::{Blueprint, EvidenceEvaluator};
-use crate::format::{ExpansionRequest, ScanNeeds, ScanSpec, ZoneAnswers, ZoneGrain};
+use crate::ScanRequest;
+use crate::compile::EvidenceEvaluator;
+use crate::format::{ExpansionRequest, LayoutRequirements, ZoneAnswers, ZoneGrain};
 use crate::io::{IoLimits, IoScheduler};
 use crate::plan::{
     AggRequest, ConstantLeaf, EvidenceView, FieldId, IoCx, LazyLayout, LazyNode, MetadataRequest,
@@ -74,12 +75,14 @@ impl LazyNode for Footer {
     }
 }
 
-fn spec(dtype: &DType, positional: bool) -> ScanSpec {
-    ScanSpec::new(Arc::new(Blueprint::project_all(dtype, None))).with_needs(ScanNeeds {
-        row_address: positional,
-        finest_zones: vec![FieldId(0)],
-        ..ScanNeeds::default()
-    })
+fn build_request(dtype: &DType, positional: bool) -> ScanRequest {
+    ScanRequest::new(None, crate::plan::Emit::project_all(dtype)).with_requirements(
+        LayoutRequirements {
+            row_address: positional,
+            finest_zones: vec![FieldId(0)],
+            ..LayoutRequirements::default()
+        },
+    )
 }
 
 fn footer(dtype: DType) -> Arc<dyn LazyNode> {
@@ -96,8 +99,8 @@ fn rows() -> Arc<Plan> {
 
 #[test]
 fn file_answers_stay_with_the_original_rows_and_execution_visits_only_data() -> VortexResult<()> {
-    let spec = spec(&KEY, true);
-    let request = spec.for_expansion(EvidenceEvaluator::default_session());
+    let host = build_request(&KEY, true);
+    let request = host.for_expansion(EvidenceEvaluator::default_session());
     let mut plan = ExpandedFile::new(rows())
         .with_file_zones(&request, || footer(KEY))
         .plan;
@@ -134,7 +137,7 @@ fn file_answers_stay_with_the_original_rows_and_execution_visits_only_data() -> 
 
     let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
     let scan =
-        Scan::open_with_scheduler(Arc::clone(&plan), spec, scheduler, OrderMode::RowOrdered)?;
+        Scan::open_with_scheduler(Arc::clone(&plan), host, scheduler, OrderMode::RowOrdered)?;
     let mut worker = scan.worker();
     let mut count = 0;
     loop {
@@ -158,8 +161,8 @@ fn file_answers_stay_with_the_original_rows_and_execution_visits_only_data() -> 
 #[test]
 fn mismatched_domains_external_deletes_and_malformed_tables_decline() {
     let session = EvidenceEvaluator::default_session();
-    let request = spec(&KEY, true).for_expansion(session);
-    let deleted = spec(&KEY, true)
+    let request = build_request(&KEY, true).for_expansion(session);
+    let deleted = build_request(&KEY, true)
         .with_deletes(Arc::new(ResolvedDeleteSource::new(RowSet::from_range(
             1..2,
         ))))
@@ -207,7 +210,8 @@ fn projection_rebinds_only_unchanged_columns_and_preserves_real_opens() -> Vorte
         Nullability::NonNullable,
     );
     let projection = SchemaProjection::try_new(&table, &physical)?.unwrap();
-    let request = spec(&physical, true).for_expansion(EvidenceEvaluator::default_session());
+    let request =
+        build_request(&physical, true).for_expansion(EvidenceEvaluator::default_session());
     let deferred = Arc::new(Plan::Lazy(footer(physical.clone())));
     let plan = ExpandedFile::new(Arc::clone(&deferred))
         .with_file_zones(&request, || footer(physical.clone()))
@@ -226,7 +230,8 @@ fn projection_rebinds_only_unchanged_columns_and_preserves_real_opens() -> Vorte
             .zone_aggregates(&questions, ZoneGrain::Finest)
             .is_some()
     );
-    let pruning = spec(&physical, false).for_expansion(EvidenceEvaluator::default_session());
+    let pruning =
+        build_request(&physical, false).for_expansion(EvidenceEvaluator::default_session());
     assert!(matches!(
         projection.apply_file(&plan, &pruning)?.as_ref(),
         Plan::Lazy(_)

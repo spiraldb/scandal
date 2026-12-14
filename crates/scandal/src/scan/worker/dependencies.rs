@@ -26,13 +26,13 @@ impl ScanWorker {
     /// Inspect scheduling dependencies without advancing the worker or polling a future.
     #[must_use]
     pub fn dependencies(&self) -> WorkerDependencies {
-        let deque = self.shared.deque.summary();
+        let deque = self.registration.deque.summary();
         let mut result = WorkerDependencies {
             read_batch_count: deque.pending_count,
             ready_compute_count: deque.ready_count,
             waiting_for_file_grant: self.scheduling.stopped == Some(AdmissionStop::FileGrant),
             ordered_head: self
-                .shared
+                .registration
                 .output
                 .order_buffer()
                 .map(|buffer| buffer.next_expected_row()),

@@ -2,7 +2,7 @@
 
 use crate::plan::{ConjunctSatisfaction, DynamicExprUpdates};
 
-impl super::Blueprint {
+impl super::ScanProgram {
     pub(crate) fn residuals<'a>(
         &self,
         satisfaction: &'a [ConjunctSatisfaction],

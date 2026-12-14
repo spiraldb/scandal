@@ -163,13 +163,17 @@ impl ScanWorker {
         for request in &requests {
             if !matches!(request.intent, IoIntent::Fetch(_))
                 || !seen.insert((request.target, request.placement()))
-                || self.shared.scheduler.read_is_committed(*request)
+                || self.registration.scheduler.read_is_committed(*request)
             {
                 continue;
             }
             let bytes = request.target.read.len();
             offer.cold_bytes = offer.cold_bytes.saturating_add(bytes as u64);
-            let Some(backend) = self.shared.scheduler.latency_profile(request.target.object) else {
+            let Some(backend) = self
+                .registration
+                .scheduler
+                .latency_profile(request.target.object)
+            else {
                 continue;
             };
             profile.get_or_insert(backend);
@@ -205,16 +209,19 @@ impl ScanWorker {
                 && let Some(ids) = fields.object_ids()
                 && let [id] = ids.as_slice()
             {
-                profile = self.shared.scheduler.latency_profile(*id);
+                profile = self.registration.scheduler.latency_profile(*id);
             }
         }
         offer.profile = profile.unwrap_or_else(ObjectLatencyProfile::in_memory);
         if offer.overlap.is_some() {
-            offer.price_race(&self.shared.scheduler, Some(self.shared.peers()));
+            offer.price_race(
+                &self.registration.scheduler,
+                Some(self.registration.peers()),
+            );
         }
         if offer.profile.is_high_latency() {
-            offer.independent_work =
-                self.shared.scheduler.has_live_io() || self.shared.deque.summary().ready_count > 0;
+            offer.independent_work = self.registration.scheduler.has_live_io()
+                || self.registration.deque.summary().ready_count > 0;
         }
         offer
     }

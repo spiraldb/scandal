@@ -3,8 +3,8 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use scandal::compile::Blueprint;
-use scandal::format::ScanSpec;
+use scandal::ScanRequest;
+use scandal::compile::ScanProgram;
 use scandal::io::{
     ByteRead, IoLimits, IoRequest, IoScheduler, ObjectSpec, PhysicalRead, PhysicalReadId,
     ReadResult, ReadTarget,
@@ -131,7 +131,7 @@ fn trial(
             )))),
         ],
     });
-    let query = Blueprint::compile_project(
+    let query = ScanProgram::compile_project(
         Some(gt(col("key"), lit(0_u64)).bind(fields.dtype())?),
         col("payload").bind(fields.dtype())?,
     );
@@ -140,7 +140,7 @@ fn trial(
             row_count: 1,
             fields,
         }),
-        ScanSpec::new(Arc::new(query)),
+        ScanRequest::from(Arc::new(query)),
         Arc::clone(&io),
         OrderMode::RowOrdered,
     )?

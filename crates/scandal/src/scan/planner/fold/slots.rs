@@ -9,8 +9,8 @@ use vortex_array::scalar::Scalar;
 
 use super::ZoneFold;
 use super::projections::{AggregateProjection, ProjectionLayout};
-use crate::compile::QueryMasks;
-use crate::compile::blueprint::MergeLaw;
+use crate::compile::ScanMasks;
+use crate::compile::program::MergeLaw;
 use crate::kernel::zone_set::ZoneSet;
 use crate::plan::{AggRequest, ColMask, Plan, RowSet, RowSpan};
 
@@ -215,7 +215,7 @@ impl AggregateInputs {
         shared_batch: impl FnOnce(&ColMask) -> bool,
     ) -> Box<Self> {
         let dtype = plan.dtype();
-        self.columns = QueryMasks::aggregate_columns(
+        self.columns = ScanMasks::aggregate_columns(
             requests
                 .iter()
                 .zip(&self.remaining)

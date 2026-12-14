@@ -31,7 +31,7 @@ use crate::native_io::WorkerWaitState;
 
 /// A joined V3 worker handle that releases its one-shot pending-claimer token on first step or
 /// drop so extra DuckDB threads stop joining as soon as all frontier units are covered.
-pub struct V3WorkerHandle {
+pub struct ScandalWorker {
     // Unsubscribe the host task before worker retirement wakes peers.
     wait_state: WorkerWaitState,
     worker: ScanWorker,
@@ -39,7 +39,7 @@ pub struct V3WorkerHandle {
     pending_claim: Option<PendingClaim>,
 }
 
-impl V3WorkerHandle {
+impl ScandalWorker {
     /// Takes this worker's accumulated `Emit::Aggregate` state when the scan finishes.
     pub(crate) fn take_agg_state(&mut self) -> VortexResult<ScanAggState> {
         self.worker.take_agg_state()
@@ -101,7 +101,7 @@ pub(crate) fn default_io_limits(is_remote: bool) -> IoLimits {
 
 /// One file's V3 scan, shared cooperatively across DuckDB worker threads scanning the file and
 /// reading through the query's [`DuckDbIo`] (`FileSystem` + DuckDB async tasks).
-pub(crate) struct V3FileScan {
+pub(crate) struct ScandalFileScan {
     participant: ScanParticipant,
     io: DuckDbIo,
     _registered_object: Option<RegisteredObject>,
@@ -110,10 +110,10 @@ pub(crate) struct V3FileScan {
     initial_unit_hint: usize,
     max_workers: usize,
     pending_claimers: Arc<AtomicUsize>,
-    scout_expanded: AtomicBool,
+    use_live_work_count: AtomicBool,
 }
 
-impl V3FileScan {
+impl ScandalFileScan {
     /// DuckDB asks for worker admission before the first poll. The scan
     /// supplies an initial estimate and reports actual ready work thereafter.
     pub(crate) fn new(
@@ -133,22 +133,22 @@ impl V3FileScan {
             initial_unit_hint,
             max_workers,
             pending_claimers: Arc::new(AtomicUsize::new(0)),
-            scout_expanded: AtomicBool::new(false),
+            use_live_work_count: AtomicBool::new(false),
         }
     }
 
     /// Admit workers against the estimate during discovery, then against
     /// available work less claims that have not yet reached their first poll.
-    pub(crate) fn try_join_worker(&self) -> Option<V3WorkerHandle> {
+    pub(crate) fn try_join_worker(&self) -> Option<ScandalWorker> {
         let scan = self.participant.scan();
         if self.total_rows == 0 || scan.shared_work_exhausted() {
             return None;
         }
         if scan.unclaimed_work() > 1 {
-            self.scout_expanded.store(true, Ordering::Release);
+            self.use_live_work_count.store(true, Ordering::Release);
         }
 
-        let expanded = self.scout_expanded.load(Ordering::Acquire);
+        let expanded = self.use_live_work_count.load(Ordering::Acquire);
         let worker_cap = if expanded {
             self.max_workers
         } else {
@@ -161,7 +161,7 @@ impl V3FileScan {
             worker_cap
         };
         let pending = PendingClaim::reserve(&self.pending_claimers, available)?;
-        Some(V3WorkerHandle {
+        Some(ScandalWorker {
             worker: scan.try_worker(worker_cap)?,
             exec_ctx: ExecutionCtx::new(scan.session().clone()),
             wait_state: WorkerWaitState::default(),
@@ -185,7 +185,7 @@ impl V3FileScan {
     /// finishes, errors, or blocks on DuckDB async I/O tasks / task parking.
     pub(crate) fn next_array(
         &self,
-        handle: &mut V3WorkerHandle,
+        handle: &mut ScandalWorker,
         waiting: Waiting<'_>,
     ) -> Polled<VortexResult<ArrayRef>> {
         let polled = self.io.step_worker(
@@ -197,7 +197,7 @@ impl V3FileScan {
         handle.pending_claim = None;
         match &polled {
             Polled::Ready(Some(Ok(array))) => {
-                self.scout_expanded.store(true, Ordering::Release);
+                self.use_live_work_count.store(true, Ordering::Release);
                 self.rows_emitted
                     .fetch_add(array.len() as u64, Ordering::Relaxed);
             }
@@ -212,7 +212,7 @@ impl V3FileScan {
 
 /// One multi-file table scan backed by a single `scandal` [`Scan`] over `Plan::RowSequence` of
 /// lazy per-file nodes, reading metadata and data through DuckDB's [`DuckDbIo`].
-pub(crate) struct V3TableScan {
+pub(crate) struct ScandalTableScan {
     participant: ScanParticipant,
     io: DuckDbIo,
     _registered_objects: Vec<RegisteredObject>,
@@ -221,7 +221,7 @@ pub(crate) struct V3TableScan {
     max_progress_bps: AtomicUsize,
 }
 
-impl V3TableScan {
+impl ScandalTableScan {
     /// Hold the resources that must outlive all worker handles.
     pub(crate) fn new(scan: Scan, registered_objects: Vec<RegisteredObject>, io: DuckDbIo) -> Self {
         let initial_units = scan.initial_work_units().max(1);
@@ -235,9 +235,9 @@ impl V3TableScan {
         }
     }
 
-    /// Creates a new work-stealing [`V3WorkerHandle`] attached to this table-wide scan.
-    pub(crate) fn worker(&self) -> V3WorkerHandle {
-        V3WorkerHandle {
+    /// Creates a new work-stealing [`ScandalWorker`] attached to this table-wide scan.
+    pub(crate) fn worker(&self) -> ScandalWorker {
+        ScandalWorker {
             worker: self.participant.scan().worker(),
             pending_claim: None,
             exec_ctx: ExecutionCtx::new(self.participant.scan().session().clone()),
@@ -249,7 +249,7 @@ impl V3TableScan {
     /// errors, or blocks on DuckDB async I/O tasks / task parking.
     pub(crate) fn next_array(
         &self,
-        worker: &mut V3WorkerHandle,
+        worker: &mut ScandalWorker,
         waiting: Waiting<'_>,
     ) -> Polled<VortexResult<ArrayRef>> {
         let polled = self.io.step_worker(
@@ -306,9 +306,8 @@ mod tests {
     use std::sync::atomic::Ordering;
     use std::thread;
 
-    use scandal::compile::Blueprint;
-    use scandal::format::ScanSpec;
-    use scandal::format::ScanTuning;
+    use scandal::ScanRequest;
+    use scandal::format::LayoutHints;
     use scandal::io::ByteRead;
     use scandal::io::IoLimits;
     use scandal::io::IoScheduler;
@@ -336,8 +335,8 @@ mod tests {
     use vortex::file::WriteOptionsSessionExt as _;
     use vortex::io::runtime::BlockingRuntime as _;
 
-    use super::V3FileScan;
-    use super::V3TableScan;
+    use super::ScandalFileScan;
+    use super::ScandalTableScan;
     use super::default_io_limits;
     use super::default_segment_budget;
     use super::is_remote_path;
@@ -420,13 +419,13 @@ mod tests {
         filter: Option<BoundExpression>,
         projection: BoundExpression,
         workers: usize,
-    ) -> ScanSpec {
-        let blueprint =
-            Blueprint::compile_emit_with_session(filter, Emit::Project(projection), &SESSION);
-        ScanSpec::new(Arc::new(blueprint)).with_tuning(ScanTuning {
-            expected_workers: workers,
-            ..ScanTuning::default()
-        })
+    ) -> ScanRequest {
+        ScanRequest::new_with_session(filter, Emit::Project(projection), &SESSION).with_hints(
+            LayoutHints {
+                expected_workers: workers,
+                ..LayoutHints::default()
+            },
+        )
     }
 
     struct ParkCounter(Arc<AtomicUsize>);
@@ -445,14 +444,14 @@ mod tests {
     {
         let io = test_duckdb_io(2);
         let root = RowIdLeaf::new(0, 1).into_plan();
-        let spec = ScanSpec::new(Arc::new(Blueprint::project_all(root.dtype(), None)));
+        let request = ScanRequest::new(None, Emit::project_all(root.dtype()));
         let scan = Scan::open_with_scheduler(
             root,
-            spec,
+            request,
             Arc::clone(io.scheduler()),
             OrderMode::RowOrdered,
         )?;
-        let table = V3TableScan::new(scan, Vec::new(), io);
+        let table = ScandalTableScan::new(scan, Vec::new(), io);
         let mut owner = table.worker();
         let WorkerStep::Compute(held) = owner.worker.poll()? else {
             panic!("expected first morsel")
@@ -486,14 +485,14 @@ mod tests {
     fn unordered_local_eof_does_not_finish_another_workers_private_batch() -> VortexResult<()> {
         let io = test_duckdb_io(2);
         let root = RowIdLeaf::new(0, 1).into_plan();
-        let spec = ScanSpec::new(Arc::new(Blueprint::project_all(root.dtype(), None)));
+        let request = ScanRequest::new(None, Emit::project_all(root.dtype()));
         let scan = Scan::open_with_scheduler(
             root,
-            spec,
+            request,
             Arc::clone(io.scheduler()),
             OrderMode::Unordered,
         )?;
-        let table = V3TableScan::new(scan, Vec::new(), io);
+        let table = ScandalTableScan::new(scan, Vec::new(), io);
         let mut owner = table.worker();
         let WorkerStep::Compute(held) = owner.worker.poll()? else {
             panic!("first morsel")
@@ -670,12 +669,12 @@ mod tests {
         let layout = table.layout(&paths).unwrap();
         assert_eq!(layout.dtype(), &dtype);
         assert!(!layout.root().has_exact_row_count());
-        let table_scan = V3TableScan::new(
+        let table_scan = ScandalTableScan::new(
             layout
-                .plan(request, OrderMode::Unordered)
+                .prepare(request, OrderMode::Unordered)
                 .unwrap()
                 .builder(Arc::clone(io.scheduler()))
-                .with_keep_opened(Arc::<TableFiles>::clone(&table))
+                .with_file_metadata_sink(Arc::<TableFiles>::clone(&table))
                 .with_session(SESSION.clone())
                 .start(),
             registered,
@@ -779,7 +778,7 @@ mod tests {
         let projection = optimize_and_bind(root(), &dtype).unwrap();
         let request = request(None, projection, 4);
 
-        // 1. Dropping `V3FileScan` must unregister its `ObjectId` from the shared `IoScheduler`.
+        // 1. Dropping `ScandalFileScan` must unregister its `ObjectId` from the shared `IoScheduler`.
         let io = test_duckdb_io(4);
         let v3_scan = bind_reader_scan(
             vortex_file_node(&path, file.footer(), &*file.scan_file().segments).unwrap(),
@@ -798,7 +797,7 @@ mod tests {
         drop(v3_scan);
         assert!(
             !io.scheduler().unregister(obj_id),
-            "V3FileScan::drop should have already unregistered its ObjectId"
+            "ScandalFileScan::drop should have already unregistered its ObjectId"
         );
 
         // 2. A `Plan::Lazy` file starts at `initial_unit_hint == 1` before expansion, then lifts
@@ -821,7 +820,7 @@ mod tests {
             .with_expected_workers(4)
             .start(),
         );
-        let lazy_v3 = V3FileScan {
+        let lazy_v3 = ScandalFileScan {
             participant: scan.participate(),
             io: lazy_io,
             _registered_object: Some(registered),
@@ -830,7 +829,7 @@ mod tests {
             initial_unit_hint: 1,
             max_workers: 4,
             pending_claimers: Arc::new(AtomicUsize::new(0)),
-            scout_expanded: AtomicBool::new(false),
+            use_live_work_count: AtomicBool::new(false),
         };
 
         let mut w0 = lazy_v3

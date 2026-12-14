@@ -7,8 +7,9 @@ use bytes::Bytes;
 use parquet::arrow::ArrowWriter;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet::schema::types::ColumnPath;
-use scandal::compile::Blueprint;
-use scandal::format::{OrderedScanHint, ScanNeeds, ScanSpec};
+use scandal::ScanRequest;
+use scandal::compile::ScanProgram;
+use scandal::format::{LayoutRequirements, OrderedScanHint};
 use scandal::kernel::ObjectLatencyProfile;
 use scandal::plan::{ColMask, FieldId, IoCx, LazyNode, Plan, bound};
 use scandal::scan::{OrderMode, Scan};
@@ -60,15 +61,15 @@ fn ordered_verification_keeps_filter_page_evidence() -> VortexResult<()> {
         }
         let filter = bound::gt_eq(bound::col("f", file.dtype().clone()), bound::lit(2_u64));
         let projection = ColMask::from_indices(vec![FieldId(0)]);
-        let query = Blueprint::compile(file.dtype(), Some(filter), projection)?;
-        let request = ScanSpec::new(Arc::new(query)).with_needs(ScanNeeds {
+        let query = ScanProgram::compile(file.dtype(), Some(filter), projection)?;
+        let request = ScanRequest::from(Arc::new(query)).with_requirements(LayoutRequirements {
             ordered: Some(OrderedScanHint {
                 column: FieldId(0),
                 descending: false,
                 verify_within_zones: true,
                 fine_zones: false,
             }),
-            ..ScanNeeds::default()
+            ..LayoutRequirements::default()
         });
         let (plan, _, _) = run_sans_io(
             &scheduler,

@@ -15,7 +15,7 @@ impl ScanWorker {
         let bounds = zones.map(|(_, bounds)| bounds);
         let total_rows = subtree.plan.row_count();
         if let Some(progress) = progress
-            && (self.planner.request.blueprint().is_reduction() || !progress.unchanged())
+            && (self.planner.request.program().is_reduction() || !progress.unchanged())
         {
             let whole;
             let rows = if let Some(selected) = &subtree.selection {
@@ -25,9 +25,9 @@ impl ScanWorker {
                 &whole
             };
             let decision = progress.finish(bounds, rows, &mut subtree.satisfaction_by_slot);
-            self.record_evidence(&decision, self.planner.request.blueprint().is_aggregate());
+            self.record_evidence(&decision, self.planner.request.program().is_aggregate());
             if decision.candidate_rows.is_empty() {
-                self.shared
+                self.registration
                     .output
                     .mark_pruned(subtree.subtree_context.row_placement.delivery());
                 return Ok(false);
@@ -43,7 +43,7 @@ impl ScanWorker {
                     if let Some(batch) = reduction.batch {
                         self.stage_folded_batch(range, batch)?;
                     } else {
-                        self.shared.output.mark_pruned(range);
+                        self.registration.output.mark_pruned(range);
                     }
                     return Ok(false);
                 }

@@ -11,8 +11,8 @@ use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 use vortex_mask::Mask;
 
-use crate::compile::{Blueprint, EvidenceEvaluator};
-use crate::format::ScanSpec;
+use crate::ScanRequest;
+use crate::compile::{EvidenceEvaluator, ScanProgram};
 use crate::plan::{
     Chunking, ConstantLeaf, Emit, FieldMaskOps, FieldTable, Lambda, ListMapping, Plan, RowIdLeaf,
     RowSet, UnnestNullHandling, UnnestSpec, ZoneBounds, col, get_item, is_null, list_contains,
@@ -121,7 +121,7 @@ fn overlapping_views_replay_selected_elements_in_parent_order_across_pages() -> 
     let virtual_dtype = UnnestSpec::virtual_row_dtype(&dtype, &path, mode)?;
     let spec = UnnestSpec::new(path, root().bind(&virtual_dtype)?).with_null_handling(mode);
     let filter = not_eq(col("id"), lit(1_u64)).bind(&dtype)?;
-    let bp = Arc::new(Blueprint::compile_emit(Some(filter), Emit::unnest(spec)));
+    let program = Arc::new(ScanProgram::compile_emit(Some(filter), Emit::unnest(spec)));
     for order in [OrderMode::RowOrdered, OrderMode::Reverse] {
         let mut expected = vec![
             (0, Some(4)),
@@ -137,9 +137,13 @@ fn overlapping_views_replay_selected_elements_in_parent_order_across_pages() -> 
             expected.reverse();
         }
         for max_rows in [1, 3, 5, 8] {
-            let scan = Scan::builder(Arc::clone(&plan), ScanSpec::new(Arc::clone(&bp)), order)?
-                .with_chunking(Chunking::Aligned { max_rows })
-                .start();
+            let scan = Scan::builder(
+                Arc::clone(&plan),
+                ScanRequest::from(Arc::clone(&program)),
+                order,
+            )?
+            .with_chunking(Chunking::Aligned { max_rows })
+            .start();
             let actual = collect_rows(&scan, &virtual_dtype, max_rows)?;
             assert_eq!(actual, expected, "{order:?}, page size {max_rows}");
         }
@@ -208,14 +212,14 @@ fn root_views_project_element_fields_instead_of_parent_fields() -> VortexResult<
     });
     let spec = UnnestSpec::new(FieldPath::root(), col("x").bind(&dtype)?)
         .with_element_filter(not_eq(col("y"), lit(22_u64)).bind(&dtype)?);
-    let bp = Arc::new(Blueprint::compile_emit(None, Emit::unnest(spec)));
-    let masks = &bp.compiled_unnest().unwrap().masks;
+    let program = Arc::new(ScanProgram::compile_emit(None, Emit::unnest(spec)));
+    let masks = &program.compiled_unnest().unwrap().masks;
     assert!(masks.parent_masks.is_empty());
     assert_eq!(
         masks.elem_project_masks,
         [FieldMask::Exact(FieldPath::from_name("x"))]
     );
-    let scan = Scan::builder(views, ScanSpec::new(bp), OrderMode::RowOrdered)?
+    let scan = Scan::builder(views, ScanRequest::from(program), OrderMode::RowOrdered)?
         .with_chunking(Chunking::Aligned { max_rows: 3 })
         .start();
     let mut worker = scan.worker();
@@ -298,11 +302,22 @@ fn preserve_nulls_distinguishes_a_null_struct_from_a_null_list() -> VortexResult
             if filter {
                 spec = spec.with_post_filter(is_null(col("outer")).bind(&dtype)?);
             }
-            let bp = Arc::new(Blueprint::compile_emit(None, Emit::unnest(spec)));
-            assert!(bp.compiled_unnest().unwrap().masks.parent_masks.is_empty());
-            let scan = Scan::builder(Arc::clone(&plan), ScanSpec::new(bp), OrderMode::RowOrdered)?
-                .with_chunking(Chunking::Aligned { max_rows: 3 })
-                .start();
+            let program = Arc::new(ScanProgram::compile_emit(None, Emit::unnest(spec)));
+            assert!(
+                program
+                    .compiled_unnest()
+                    .unwrap()
+                    .masks
+                    .parent_masks
+                    .is_empty()
+            );
+            let scan = Scan::builder(
+                Arc::clone(&plan),
+                ScanRequest::from(program),
+                OrderMode::RowOrdered,
+            )?
+            .with_chunking(Chunking::Aligned { max_rows: 3 })
+            .start();
             let mut worker = scan.worker();
             let mut actual = Vec::new();
             loop {
@@ -369,9 +384,10 @@ fn partial_element_cache_keeps_nested_list_projections_in_one_decode() -> Vortex
     ] {
         let spec = UnnestSpec::new(FieldPath::root(), expr.bind(&elem)?)
             .with_element_filter(filter.clone());
-        let bp = Blueprint::compile_emit(None, Emit::unnest(spec));
+        let program = ScanProgram::compile_emit(None, Emit::unnest(spec));
         assert_eq!(
-            bp.compiled_unnest()
+            program
+                .compiled_unnest()
                 .unwrap()
                 .masks
                 .elem_remaining_project_masks,

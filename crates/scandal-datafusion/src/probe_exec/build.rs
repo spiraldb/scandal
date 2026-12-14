@@ -12,7 +12,7 @@ use crate::exec::execution::Opening;
 type Build = Opening<PreparedProbe>;
 
 #[derive(Debug)]
-enum Phase {
+enum ProbeBuildPhase {
     Unopened,
     Pending(Weak<Build>),
     Ready(Arc<Build>),
@@ -20,24 +20,24 @@ enum Phase {
 }
 
 #[derive(Debug)]
-struct Claims {
+struct ProbePartitionRegistry {
     partitions: Vec<bool>,
     remaining: usize,
-    phase: Phase,
+    phase: ProbeBuildPhase,
 }
 
 #[derive(Debug)]
 pub(super) struct ProbeExecution {
-    claims: Mutex<Claims>,
+    registry: Mutex<ProbePartitionRegistry>,
 }
 
 impl ProbeExecution {
     pub(super) fn new(partitions: usize) -> Self {
         Self {
-            claims: Mutex::new(Claims {
+            registry: Mutex::new(ProbePartitionRegistry {
                 partitions: vec![false; partitions],
                 remaining: partitions,
-                phase: Phase::Unopened,
+                phase: ProbeBuildPhase::Unopened,
             }),
         }
     }
@@ -50,38 +50,38 @@ impl ProbeExecution {
         spec: &Arc<ProbeBuild>,
         context: &Arc<TaskContext>,
     ) -> DFResult<Arc<Build>> {
-        let mut claims = self.claims.lock();
-        if std::mem::replace(&mut claims.partitions[partition], true) {
+        let mut registry = self.registry.lock();
+        if std::mem::replace(&mut registry.partitions[partition], true) {
             return Err(DataFusionError::Execution(format!(
                 "Sorted probe partition {partition} already claimed. Use reset_plan_states to rerun"
             )));
         }
-        claims.remaining -= 1;
-        let build = match &claims.phase {
-            Phase::Unopened => {
+        registry.remaining -= 1;
+        let build = match &registry.phase {
+            ProbeBuildPhase::Unopened => {
                 let spec = Arc::clone(spec);
                 let context = Arc::clone(context);
                 let build = Arc::new(Opening::new(async move {
                     spec.init_shared_probe(context).await
                 }));
-                claims.phase = Phase::Pending(Arc::downgrade(&build));
+                registry.phase = ProbeBuildPhase::Pending(Arc::downgrade(&build));
                 build
             }
-            Phase::Pending(weak) => weak.upgrade().ok_or_else(|| {
+            ProbeBuildPhase::Pending(weak) => weak.upgrade().ok_or_else(|| {
                 DataFusionError::Execution(
                     "Sorted probe build cancelled. Use reset_plan_states to rerun".into(),
                 )
             })?,
-            Phase::Ready(build) => Arc::clone(build),
-            Phase::Retired => {
+            ProbeBuildPhase::Ready(build) => Arc::clone(build),
+            ProbeBuildPhase::Retired => {
                 return Err(DataFusionError::Internal(
                     "Sorted probe already retired".into(),
                 ));
             }
         };
-        if claims.remaining == 0 {
+        if registry.remaining == 0 {
             // Every stream now owns its claim, even if the build hasn't started.
-            claims.phase = Phase::Retired;
+            registry.phase = ProbeBuildPhase::Retired;
         }
         Ok(build)
     }
@@ -90,9 +90,9 @@ impl ProbeExecution {
         let result = build.start().await;
         // Publish success or failure for sequential claims before this stream
         // can drop its handle. Never restore a retired build on late completion.
-        let mut claims = self.claims.lock();
-        if matches!(claims.phase, Phase::Pending(_)) {
-            claims.phase = Phase::Ready(build);
+        let mut registry = self.registry.lock();
+        if matches!(registry.phase, ProbeBuildPhase::Pending(_)) {
+            registry.phase = ProbeBuildPhase::Ready(build);
         }
         result.map_err(DataFusionError::Shared)
     }

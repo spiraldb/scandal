@@ -5,8 +5,7 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use scandal::compile::Blueprint;
-use scandal::format::ScanSpec;
+use scandal::ScanRequest;
 use scandal::plan::{
     AggRequest, AggregateFnVTableExt, BoundExpression, DynamicExpressionSource,
     NumericalAggregateOpts, case_when, dynamic_expression, eq, get_item, gt_eq, lit, root,
@@ -38,7 +37,7 @@ impl DynamicExpressionSource for Cutoff {
     }
 }
 
-fn query(cutoff: Arc<Cutoff>) -> VortexResult<ScanSpec> {
+fn query(cutoff: Arc<Cutoff>) -> VortexResult<ScanRequest> {
     let filter = dynamic_expression(cutoff, [root()]).bind(&ID)?;
     let mut requests = requests(&ID);
     // One base-seven digit per source ordinal. With COUNT <= 6 no digit can carry.
@@ -49,10 +48,10 @@ fn query(cutoff: Arc<Cutoff>) -> VortexResult<ScanSpec> {
         weight.bind(&ID)?,
         SumV2.bind(NumericalAggregateOpts::default()),
     ));
-    Ok(ScanSpec::new(Arc::new(Blueprint::compile_aggregates(
+    Ok(ScanRequest::new(
         Some(filter),
-        requests,
-    ))))
+        scandal::plan::Emit::Aggregate(requests),
+    ))
 }
 
 #[test]

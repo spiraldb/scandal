@@ -9,7 +9,7 @@ use vortex_array::aggregate_fn::{AggregateFnRef, AggregateFnVTableExt, Numerical
 use vortex_array::dtype::{DType, PType};
 use vortex_array::scalar::Scalar;
 
-use crate::compile::Blueprint;
+use crate::compile::ScanProgram;
 use crate::plan::{AggRequest, DynamicExprUpdates};
 
 pub(in crate::scan) struct GroupRequest<'a> {
@@ -18,12 +18,12 @@ pub(in crate::scan) struct GroupRequest<'a> {
 }
 
 impl<'a> GroupRequest<'a> {
-    pub(in crate::scan) fn new(bp: &'a Blueprint) -> Option<Self> {
-        let (keys, aggs) = bp.group_by()?;
+    pub(in crate::scan) fn new(program: &'a ScanProgram) -> Option<Self> {
+        let (keys, aggs) = program.group_by()?;
         let [key] = keys else { return None };
         if key.dtype().is_float()
             || DynamicExprUpdates::new(key).is_some()
-            || (0..aggs.len()).any(|slot| !bp.can_fold_slot(slot))
+            || (0..aggs.len()).any(|slot| !program.can_fold_slot(slot))
         {
             return None;
         }

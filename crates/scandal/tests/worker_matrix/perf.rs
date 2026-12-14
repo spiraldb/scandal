@@ -14,9 +14,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use futures::future::BoxFuture;
-use scandal::compile::{Blueprint, EvidenceEvaluator};
+use scandal::ScanRequest;
+use scandal::compile::EvidenceEvaluator;
 use scandal::format::LayoutDemand;
-use scandal::format::ScanSpec;
 use scandal::morsel::{CanonicalSlots, ColumnCache};
 use scandal::plan::{
     ArrayExprExt, BoundExpression, EvalCx, LeafNode, PartitionIndex, PartitionSource, Plan,
@@ -250,7 +250,7 @@ impl Path {
             )),
         };
         let scan = root.map(|root| {
-            let request = ScanSpec::new(Arc::new(Blueprint::project_all(&ID, filter.clone())));
+            let request = ScanRequest::new(filter.clone(), scandal::plan::Emit::project_all(&ID));
 
             if prefix {
                 Scan::builder(root, request, OrderMode::RowOrdered)

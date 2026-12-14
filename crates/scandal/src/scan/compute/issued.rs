@@ -8,20 +8,20 @@ use vortex_error::{VortexError, VortexResult, vortex_err};
 
 use super::{ComputeOutput, ReadyCompute};
 use crate::budget::segment_budget::ConsumerTurn;
-use crate::scan::driver::{DeferredTurn, Work};
+use crate::scan::driver::{DeferredTurn, SharedScan};
 use crate::sync::Callbacks;
 
 // The worker and its outstanding tickets are the only strong references.
 // Keep this private. Workers can be retired and their host IDs reused.
 struct ComputeOrigin {
-    run: Weak<Work>,
+    shared_scan: Weak<SharedScan>,
 }
 
 impl ComputeOrigin {
     fn abandon(&self) {
         let _callbacks = Callbacks::enter();
-        if let Some(run) = self.run.upgrade() {
-            run.fail_input(vortex_err!("worker lost an outstanding computation"));
+        if let Some(shared_scan) = self.shared_scan.upgrade() {
+            shared_scan.fail_input(vortex_err!("worker lost an outstanding computation"));
         }
     }
 }
@@ -29,9 +29,9 @@ impl ComputeOrigin {
 pub(in crate::scan) struct ComputeIssuer(Arc<ComputeOrigin>);
 
 impl ComputeIssuer {
-    pub(in crate::scan) fn new(run: &Arc<Work>) -> Self {
+    pub(in crate::scan) fn new(shared_scan: &Arc<SharedScan>) -> Self {
         Self(Arc::new(ComputeOrigin {
-            run: Arc::downgrade(run),
+            shared_scan: Arc::downgrade(shared_scan),
         }))
     }
 
@@ -80,8 +80,12 @@ struct Ticket {
 impl Ticket {
     fn fail(&mut self, error: VortexError) -> VortexError {
         let _callbacks = Callbacks::enter();
-        let cause = match self.origin.as_ref().and_then(|origin| origin.run.upgrade()) {
-            Some(run) => run.fail_input(error),
+        let cause = match self
+            .origin
+            .as_ref()
+            .and_then(|origin| origin.shared_scan.upgrade())
+        {
+            Some(shared_scan) => shared_scan.fail_input(error),
             None => error,
         };
         self.origin.take();
@@ -128,10 +132,14 @@ impl fmt::Debug for IssuedCompute {
 }
 
 impl IssuedCompute {
-    pub(in crate::scan) fn handoff(&mut self, run: &Work, turn: Option<ConsumerTurn>) {
+    pub(in crate::scan) fn handoff(
+        &mut self,
+        shared_scan: &SharedScan,
+        turn: Option<ConsumerTurn>,
+    ) {
         // Nested projections and aggregates may retain host memory through
         // encoded arrays even when they have no raw buffers.
-        self.ticket.input = turn.and_then(|turn| run.defer(turn));
+        self.ticket.input = turn.and_then(|turn| shared_scan.defer(turn));
     }
 
     /// Whether execution can unlock another I/O wave.

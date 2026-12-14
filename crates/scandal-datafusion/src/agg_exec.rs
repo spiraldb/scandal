@@ -28,7 +28,8 @@ use datafusion::physical_plan::metrics::{
 use datafusion::physical_plan::statistics::StatisticsArgs;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
-use scandal::compile::{Blueprint, EvidenceEvaluator};
+use scandal::ScanRequest;
+use scandal::compile::EvidenceEvaluator;
 use scandal::plan::{
     AggRequest, AggregateEmptyOptions, AggregateFnRef, AggregateFnVTableExt, Emit, FieldId,
     IntegerSum, NumericalAggregateOpts, SumWidth, TotalOrderFloatExtremum, TotalOrderFloatOpts,
@@ -312,7 +313,7 @@ impl ScandalExec {
         preds: &[PushedPredicate],
         aggs: &[ScandalAggExpr],
         key: Option<&Expression>,
-    ) -> DFResult<Arc<Blueprint>> {
+    ) -> DFResult<ScanRequest> {
         let filter = PushedPredicate::bind_conjunction(preds, dtype).map_err(vortex_to_df_err)?;
         let mut requests = Vec::with_capacity(aggs.len() * 2);
         for agg in aggs {
@@ -331,11 +332,11 @@ impl ScandalExec {
         };
         // Set union is exact. DataFusion also permits floating reductions to
         // round differently across batch boundaries and parallel partitions.
-        let blueprint = Blueprint::compile_emit_with_session(filter, emit, self.vortex_session())
+        let request = ScanRequest::new_with_session(filter, emit, self.vortex_session())
             .with_reorderable_aggregates(|req| {
                 req.func.is::<DistinctCount>() || req.is_floating_sum()
             });
-        Ok(Arc::new(blueprint))
+        Ok(request)
     }
 }
 
@@ -578,7 +579,7 @@ impl ScandalAggExec {
             zone_cols.dedup();
         }
 
-        let opened = source.open_plan_for_custom_blueprint(
+        let opened = source.open_plan_for_custom_request(
             &zone_cols,
             &[],
             output_partitions,

@@ -14,7 +14,6 @@ use vortex_error::SharedVortexResult;
 
 use object_store::memory::InMemory;
 use scandal::budget::SegmentBudget;
-use scandal::compile::Blueprint;
 
 use crate::{ObjectStoreDriver, ScanArrayStream, SharedIoPump};
 use scandal::host::HostIoDriver;
@@ -30,7 +29,7 @@ async fn host_batch_target_cannot_join_distinct_ordered_segments() -> vortex_err
 {
     let plan = RowIdLeaf::new(0, 9).into_plan();
     let dtype = plan.dtype().clone();
-    let request = scandal::format::ScanSpec::new(Arc::new(Blueprint::project_all(&dtype, None)));
+    let request = scandal::ScanRequest::new(None, scandal::plan::Emit::project_all(&dtype));
     let scan = Arc::new(
         Scan::builder(plan, request, OrderMode::RowOrdered)?
             .start_segmented_output([3, 2, 4].into_iter())?,
@@ -85,7 +84,7 @@ async fn clean_stream_completion_releases_announcements_while_scan_and_participa
     let scan = Arc::new(
         Scan::open_with_scheduler(
             scandal::plan::ConstantLeaf::null(DType::Null, 10).into_plan(),
-            scandal::format::ScanSpec::new(Arc::new(Blueprint::project_all(&DType::Null, None))),
+            scandal::ScanRequest::new(None, scandal::plan::Emit::project_all(&DType::Null)),
             Arc::clone(&scheduler),
             OrderMode::Unordered,
         )
@@ -151,15 +150,10 @@ fn last_unstarted_consumer_releases_scan_announcements_without_a_pump() {
     let pump = SharedIoPump::new(Arc::clone(&sched), driver);
 
     let plan = scandal::plan::ConstantLeaf::null(DType::Null, 100).into_plan();
-    let bp = Arc::new(Blueprint::project_all(&DType::Null, None));
+    let request = scandal::ScanRequest::new(None, scandal::plan::Emit::project_all(&DType::Null));
     let scan = Arc::new(
-        Scan::open_with_scheduler(
-            plan,
-            scandal::format::ScanSpec::new(bp),
-            Arc::clone(&sched),
-            OrderMode::Unordered,
-        )
-        .expect("valid scan"),
+        Scan::open_with_scheduler(plan, request, Arc::clone(&sched), OrderMode::Unordered)
+            .expect("valid scan"),
     );
 
     scan.announce_reads([IoRequest::new(

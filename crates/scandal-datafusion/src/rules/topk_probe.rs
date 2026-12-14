@@ -41,8 +41,8 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use futures::TryStreamExt;
 use rustc_hash::FxHashMap;
-use scandal::compile::Blueprint;
-use scandal::format::{PlanPart, ScanNeeds, ScanSpec, ScanTuning};
+use scandal::ScanRequest;
+use scandal::format::{LayoutHints, LayoutRequirements, PlanPart};
 use scandal::io::CoalesceConfig;
 use scandal::plan::{ColMask, FieldPath, IoCx};
 use scandal::probe::ProbeCache;
@@ -788,15 +788,15 @@ async fn plan_for_row_addresses(
     host: &TableIo,
 ) -> DFResult<Vec<PlanPart>> {
     let plan = source.table().plan();
-    let blueprint = Blueprint::compile(plan.dtype(), None, projection).map_err(vortex_to_df_err)?;
-    let request = ScanSpec::new(Arc::new(blueprint))
-        .with_needs(ScanNeeds {
+    let request = ScanRequest::project_columns(plan.dtype(), None, projection)
+        .map_err(vortex_to_df_err)?
+        .with_requirements(LayoutRequirements {
             row_address: true,
-            ..ScanNeeds::default()
+            ..LayoutRequirements::default()
         })
-        .with_tuning(ScanTuning {
+        .with_hints(LayoutHints {
             random_access: true,
-            ..ScanTuning::default()
+            ..LayoutHints::default()
         })
         .for_expansion(source.vortex_session());
     let scope = host.scope();

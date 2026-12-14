@@ -636,7 +636,7 @@ mod tests {
     use vortex_array::{ArrayRef, IntoArray};
     use vortex_error::VortexResult;
 
-    use crate::compile::{Blueprint, EvidenceEvaluator};
+    use crate::compile::{EvidenceEvaluator, ScanProgram};
     use crate::io::{
         ByteRead, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec,
         Priority, ReadTarget,
@@ -837,10 +837,10 @@ mod tests {
 
     fn drain_scan_u64(plan: Arc<Plan>) -> Vec<u64> {
         let u64_dt = DType::Primitive(PType::U64, Nullability::NonNullable);
-        let bp = Arc::new(Blueprint::project_all(&u64_dt, None));
+        let program = Arc::new(ScanProgram::project_all(&u64_dt, None));
         let scan = Scan::open(
             plan,
-            crate::format::ScanSpec::new(bp),
+            crate::ScanRequest::from(program),
             OrderMode::RowOrdered,
         )
         .expect("valid scan");

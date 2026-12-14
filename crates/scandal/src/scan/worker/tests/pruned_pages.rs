@@ -5,7 +5,7 @@ pub(super) fn element_view(
     evidence: Arc<dyn ZoneSource>,
 ) -> VortexResult<(
     Arc<Plan>,
-    Arc<Blueprint>,
+    Arc<ScanProgram>,
     Arc<AtomicUsize>,
     Arc<AtomicUsize>,
 )> {
@@ -43,9 +43,9 @@ pub(super) fn element_view(
             cols: vec![list],
         }),
     });
-    let bp = Arc::new(Blueprint::compile_emit(None, Emit::unnest(spec)));
+    let program = Arc::new(ScanProgram::compile_emit(None, Emit::unnest(spec)));
 
-    Ok((plan, bp, reads, decodes))
+    Ok((plan, program, reads, decodes))
 }
 
 #[test]
@@ -65,8 +65,8 @@ fn unnest_resumes_many_fully_pruned_pages_of_one_view() -> VortexResult<()> {
             is_exact: true,
         })],
     });
-    let (plan, bp, reads, decodes) = element_view(ELEMENTS, evidence)?;
-    let scan = Scan::builder(plan, ScanSpec::new(bp), OrderMode::RowOrdered)?
+    let (plan, program, reads, decodes) = element_view(ELEMENTS, evidence)?;
+    let scan = Scan::builder(plan, ScanRequest::from(program), OrderMode::RowOrdered)?
         .with_chunking(Chunking::Aligned { max_rows: 1 })
         .start();
     let (batches, stats) = collect_all_batches(&scan)?;
@@ -90,7 +90,7 @@ fn ordered_paged_parents_cannot_decode_past_a_stalled_prefix() -> VortexResult<(
     let virtual_dt = UnnestSpec::virtual_row_dtype(&dtype, &path, UnnestNullHandling::Drop)?;
     let projection = pack([("item", col("items"))], Nullability::NonNullable).bind(&virtual_dt)?;
     let spec = UnnestSpec::new(path, projection);
-    let bp = Arc::new(Blueprint::compile_emit(None, Emit::unnest(spec.clone())));
+    let program = Arc::new(ScanProgram::compile_emit(None, Emit::unnest(spec.clone())));
     let parent = |first: i64, count: i64| {
         let (elements, _, _, decoded) =
             TrackingLeaf::new(PrimitiveArray::from_iter(first..first + count).into_array());
@@ -129,7 +129,7 @@ fn ordered_paged_parents_cannot_decode_past_a_stalled_prefix() -> VortexResult<(
         }
         let scan = Scan::builder(
             Plan::from_partitions(dtype.clone(), children),
-            ScanSpec::new(bp.clone()),
+            ScanRequest::from(program.clone()),
             mode,
         )?
         .with_row_limit(4)
@@ -166,7 +166,7 @@ fn ordered_paged_parents_cannot_decode_past_a_stalled_prefix() -> VortexResult<(
     }
     let pass =
         gt_eq(root(), lit(0_i64)).bind(&DType::Primitive(PType::I64, Nullability::NonNullable))?;
-    let filtered = Arc::new(Blueprint::compile_emit(
+    let filtered = Arc::new(ScanProgram::compile_emit(
         None,
         Emit::unnest(spec.with_element_filter(pass)),
     ));
@@ -181,7 +181,7 @@ fn ordered_paged_parents_cannot_decode_past_a_stalled_prefix() -> VortexResult<(
             };
             let builder = Scan::builder(
                 Plan::from_partitions(dtype.clone(), children),
-                ScanSpec::new(filtered.clone()),
+                ScanRequest::from(filtered.clone()),
                 mode,
             )?
             .with_chunking(Chunking::Aligned { max_rows: 2 });
@@ -259,7 +259,7 @@ fn ordered_paged_parents_cannot_decode_past_a_stalled_prefix() -> VortexResult<(
                 vec![early, late]
             };
             let input = Plan::from_partitions(dtype.clone(), children);
-            let builder = Scan::builder(input, ScanSpec::new(bp.clone()), mode)?
+            let builder = Scan::builder(input, ScanRequest::from(program.clone()), mode)?
                 .with_chunking(Chunking::Aligned { max_rows: 8 });
             let scan = if let Some(n) = limit {
                 builder.with_row_limit(n)
@@ -346,8 +346,8 @@ fn root_list_residual_retains_its_physical_page_cursor() -> VortexResult<()> {
             [root().bind(&dtype)?],
         )?;
         let spec = UnnestSpec::new(FieldPath::root(), root().bind(&item)?);
-        let bp = Blueprint::compile_emit(Some(predicate), Emit::unnest(spec));
-        let scan = Scan::builder(plan, ScanSpec::new(Arc::new(bp)), mode)?
+        let program = ScanProgram::compile_emit(Some(predicate), Emit::unnest(spec));
+        let scan = Scan::builder(plan, ScanRequest::from(Arc::new(program)), mode)?
             .with_row_limit(4)
             .with_chunking(Chunking::Aligned { max_rows: 2 })
             .start();
@@ -436,10 +436,14 @@ fn stream_constant_parent(predicate: Option<bool>) -> VortexResult<()> {
     });
     let spec = UnnestSpec::new(FieldPath::root(), root().bind(&item)?);
     let filter = predicate.map(|keep| lit(keep).bind(&dtype)).transpose()?;
-    let bp = Blueprint::compile_emit(filter, Emit::unnest(spec));
-    let scan = Scan::builder(plan, ScanSpec::new(Arc::new(bp)), OrderMode::RowOrdered)?
-        .with_chunking(Chunking::Aligned { max_rows: 2 })
-        .start();
+    let program = ScanProgram::compile_emit(filter, Emit::unnest(spec));
+    let scan = Scan::builder(
+        plan,
+        ScanRequest::from(Arc::new(program)),
+        OrderMode::RowOrdered,
+    )?
+    .with_chunking(Chunking::Aligned { max_rows: 2 })
+    .start();
     let (batches, _) = collect_all_batches(&scan)?;
     if predicate == Some(false) {
         assert!(batches.is_empty());

@@ -15,7 +15,7 @@ impl ScanWorker {
         NodeTask::for_worker(
             deletes,
             live_rows,
-            Arc::new(self.shared.io_scope.child()),
+            Arc::new(self.registration.io_scope.child()),
             |del, rows, io_cx| del.fetch_deleted(rows, io_cx),
         )
     }
@@ -49,13 +49,13 @@ impl ScanWorker {
     ) -> NodeTask<Arc<Plan>> {
         NodeTask::for_worker(
             lazy,
-            self.planner.request.keep_opened.clone(),
+            self.planner.request.file_metadata_sink.clone(),
             if speculative {
                 // A declined batch may still have other published slots.
                 // Drop just this subtree's remaining interest on completion.
-                Arc::new(self.shared.io_scope.speculative_child())
+                Arc::new(self.registration.io_scope.speculative_child())
             } else {
-                Arc::clone(&self.shared.io_scope)
+                Arc::clone(&self.registration.io_scope)
             },
             |node, keep, io| {
                 Box::pin(async move {
@@ -89,7 +89,7 @@ impl ScanWorker {
         NodeTask::for_worker(
             lazy,
             request,
-            Arc::clone(&self.shared.io_scope),
+            Arc::clone(&self.registration.io_scope),
             |node, q, io_cx| {
                 Box::pin(async move {
                     let plan = node.expand(q, io_cx).await?;
@@ -116,7 +116,7 @@ impl ScanWorker {
         NodeTask::for_worker(
             nested,
             (rows, masks),
-            Arc::clone(&self.shared.io_scope),
+            Arc::clone(&self.registration.io_scope),
             move |node, (r, m), io_cx| {
                 io_cx.set_late_mat_gate(gate);
                 node.execute(r, m, io_cx)
@@ -148,7 +148,7 @@ impl ScanWorker {
         NodeTask::for_worker(
             nested,
             (rows, predicate),
-            Arc::clone(&self.shared.io_scope),
+            Arc::clone(&self.registration.io_scope),
             move |node, (r, pred), io_cx| {
                 io_cx.set_late_mat_gate(gate);
                 Box::pin(async move {
@@ -178,10 +178,12 @@ impl ScanWorker {
         } else {
             matched
         };
-        self.shared
-            .bindings
-            .ewma
-            .record(c_idx, next_active.len(), active_rows.len().max(1), 0);
+        self.registration.bindings.ewma.record(
+            c_idx,
+            next_active.len(),
+            active_rows.len().max(1),
+            0,
+        );
         if let Some(slot) = execution.satisfaction_by_slot.get_mut(c_idx) {
             *slot = ConjunctSatisfaction::satisfied_for(generation);
         }
@@ -197,12 +199,12 @@ impl ScanWorker {
         let args = UnnestElemZonesTaskArgs {
             elem_rows,
             elem_conjuncts,
-            session: self.shared.request.session().clone(),
+            session: self.registration.request.session().clone(),
         };
         NodeTask::for_worker(
             elem_plan,
             args,
-            Arc::new(self.shared.io_scope.child()),
+            Arc::new(self.registration.io_scope.child()),
             |plan, a, io_cx| {
                 Box::pin(async move {
                     let mut exec_ctx = ExecutionCtx::new(a.session.clone());

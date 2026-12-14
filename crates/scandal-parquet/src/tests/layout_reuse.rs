@@ -7,8 +7,9 @@ use arrow_array::{Int64Array, RecordBatch};
 use bytes::Bytes;
 use parquet::arrow::ArrowWriter;
 use parquet::file::properties::WriterProperties;
-use scandal::compile::Blueprint;
-use scandal::format::{Directory, ScanSpec};
+use scandal::ScanRequest;
+use scandal::compile::ScanProgram;
+use scandal::format::Directory;
 use scandal::host::{HostIoDriver, MemoryObjectDriver};
 use scandal::io::{IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
 use scandal::plan::{ColMask, CompareOperator, FieldId, IoCx, LazyNode, Plan, bound, col, dynamic};
@@ -116,8 +117,8 @@ fn opened_layout_rebinds_objects_and_isolates_queries() -> VortexResult<()> {
             bound::lt_eq(key(), bound::lit(hi)),
         );
         let projection = ColMask::from_indices(vec![field]);
-        let bp = Blueprint::compile(&dtype, Some(filter), projection)?;
-        layout.plan(ScanSpec::new(Arc::new(bp)), order)
+        let request = ScanRequest::project_columns(&dtype, Some(filter), projection)?;
+        layout.prepare(request, order)
     };
     let early = query(3, 35, FieldId(1), OrderMode::RowOrdered)?;
     let late = query(93, 121, FieldId(0), OrderMode::RowOrdered)?;
@@ -132,7 +133,7 @@ fn opened_layout_rebinds_objects_and_isolates_queries() -> VortexResult<()> {
     let id_b = b.register(spec.clone());
     assert_ne!(id_a, id_b);
 
-    // Direct trees have no Layout::plan call to set positional requirements.
+    // Direct trees have no Layout::prepare call to set positional requirements.
     // Rejecting the first three groups must still advance the ordered buffer.
     let direct = ParquetLazyFileNode::new_exact(
         ParquetMetadataLoader::new(
@@ -144,14 +145,14 @@ fn opened_layout_rebinds_objects_and_isolates_queries() -> VortexResult<()> {
         ParquetSession::new(),
     );
     let filter = bound::gt_eq(bound::col("k", dtype.clone()), bound::lit(99_i64));
-    let bp = Blueprint::compile(
+    let program = ScanProgram::compile(
         &dtype,
         Some(filter),
         ColMask::from_indices(vec![FieldId(0)]),
     )?;
     let scan = Scan::open_with_scheduler(
         Arc::new(Plan::Lazy(Arc::new(direct))),
-        ScanSpec::new(Arc::new(bp)),
+        ScanRequest::from(Arc::new(program)),
         Arc::clone(&a),
         OrderMode::RowOrdered,
     )?;
@@ -185,12 +186,12 @@ fn opened_layout_rebinds_objects_and_isolates_queries() -> VortexResult<()> {
         col("k"),
     )
     .bind(&dtype)?;
-    let bp = Blueprint::compile(
+    let request = ScanRequest::project_columns(
         &dtype,
         Some(filter),
         ColMask::from_indices(vec![FieldId(0)]),
     )?;
-    let live = layout.plan(ScanSpec::new(Arc::new(bp)), OrderMode::Unordered)?;
+    let live = layout.prepare(request, OrderMode::Unordered)?;
     for (scheduler, id, cutoff) in [(&a, id_a, 120), (&b, id_b, 10), (&a, id_a, 85)] {
         let scan = live.start(Arc::clone(scheduler));
         limit.store(cutoff, Ordering::Relaxed);
@@ -204,13 +205,14 @@ fn opened_layout_rebinds_objects_and_isolates_queries() -> VortexResult<()> {
     let late = query(93, 121, FieldId(0), OrderMode::Unordered)?;
     let early_scan = early.start(Arc::clone(&a));
     // The new filter needs groups the original query can discard.
-    let replacement = early_scan.blueprint().with_filter(Some(bound::gt_eq(
-        bound::col("k", dtype.clone()),
-        bound::lit(120_i64),
-    )));
-    let replaced = layout
-        .plan(ScanSpec::new(Arc::new(replacement)), OrderMode::Unordered)?
-        .start(a);
+    let replacement = ScanRequest::new(
+        Some(bound::gt_eq(
+            bound::col("k", dtype.clone()),
+            bound::lit(120_i64),
+        )),
+        early_scan.emit().clone(),
+    );
+    let replaced = layout.prepare(replacement, OrderMode::Unordered)?.start(a);
     for (scan, object, expected) in [
         (
             early_scan,

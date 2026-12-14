@@ -76,7 +76,7 @@ impl ScanWorker {
         generation: Option<u64>,
     ) -> Option<BindingTrace<'_>> {
         Some(BindingTrace {
-            observer: self.shared.observer.as_deref()?,
+            observer: self.registration.observer.as_deref()?,
             conjunct,
             generation,
             field_path,
@@ -92,9 +92,9 @@ impl ScanWorker {
         execution: &mut MorselExecution,
         active_rows: &mut RowSet,
     ) -> VortexResult<Option<DeferredPath>> {
-        let bp = self.planner.request.blueprint();
-        let bp_count = bp.conjuncts.len();
-        let Some((path, _)) = &bp.conjuncts[c_idx].single_path_expr else {
+        let program = self.planner.request.program();
+        let program_count = program.conjuncts.len();
+        let Some((path, _)) = &program.conjuncts[c_idx].single_path_expr else {
             return Ok(None);
         };
         let Some(leaf) = resolve_path_in_plan(&execution.morsel.plan, path)? else {
@@ -132,7 +132,7 @@ impl ScanWorker {
         if zones == Some(EvidenceCost::InMemory)
             && let Some((evidence, bounds)) = &sources.zones
         {
-            let mut result = PruningEvidence::new(bounds.len(), bp_count);
+            let mut result = PruningEvidence::new(bounds.len(), program_count);
             let mut batch = ProofBatch::new(
                 evidence.as_ref(),
                 bounds,
@@ -225,7 +225,7 @@ impl ScanWorker {
             let bounds = sources.bounds().cloned();
             let progress = PruningEvidence::new(
                 bounds.as_ref().map_or(0, ZoneBounds::len),
-                self.planner.request.blueprint().conjuncts.len(),
+                self.planner.request.program().conjuncts.len(),
             );
             let task = self.evidence_task(
                 sources.zones,
@@ -283,7 +283,7 @@ impl ScanWorker {
         batch: &mut ProofBatch<'_>,
         progress: &mut PruningEvidence,
     ) -> VortexResult<()> {
-        let mut io = IoCx::new(&self.shared.io_scope, &mut self.io_session);
+        let mut io = IoCx::new(&self.registration.io_scope, &mut self.io_session);
         if let Some(proof) = &binding.falsify
             && let Some(mask) = batch.eval_now(proof, &mut io, &mut self.exec_ctx)
         {
@@ -312,24 +312,21 @@ impl ScanWorker {
             // Pure projection needs neither a rejection vector nor a live
             // mask. Ranking can consult a sparse subset of the facts later.
             return Ok(Acquisition::Ready(
-                (bounds.is_some() && self.planner.request.blueprint().is_reduction()).then(|| {
-                    PruningEvidence::new(
-                        zone_count,
-                        self.planner.request.blueprint().conjuncts.len(),
-                    )
+                (bounds.is_some() && self.planner.request.program().is_reduction()).then(|| {
+                    PruningEvidence::new(zone_count, self.planner.request.program().conjuncts.len())
                 }),
             ));
         }
         let data = subtree.plan.as_ref();
         self.refresh_all_dynamic_proofs();
-        let n = self.planner.request.blueprint().conjuncts.len();
+        let n = self.planner.request.program().conjuncts.len();
         let mut progress = PruningEvidence::new(zone_count, n);
         let mut batch = sources.batch(
             n > 1
                 || self
                     .planner
                     .request
-                    .blueprint()
+                    .program()
                     .conjuncts
                     .first()
                     .is_some_and(|c| c.satisfy_proof.is_some() && c.falsify_proof.is_some()),
@@ -383,14 +380,14 @@ impl ScanWorker {
         pending: Vec<(usize, EvidencePlan)>,
         mut progress: PruningEvidence,
     ) -> EvidenceTask {
-        let alternative = Alternative::for_queue(&pending, &self.shared.run);
+        let alternative = Alternative::for_queue(&pending, &self.registration.shared_scan);
         let competing = alternative.clone();
         let scope = alternative.as_ref().map_or_else(
-            || Arc::clone(&self.shared.io_scope),
-            |_| Arc::new(self.shared.io_scope.child()),
+            || Arc::clone(&self.registration.io_scope),
+            |_| Arc::new(self.registration.io_scope.child()),
         );
-        let session = self.shared.request.session().clone();
-        let observer = self.shared.observer.clone();
+        let session = self.registration.request.session().clone();
+        let observer = self.registration.observer.clone();
         let node = NodeTask::for_worker(Arc::new(zones), (), scope, move |zones, _, io| {
             Box::pin(async move {
                 let observer = observer.as_deref();

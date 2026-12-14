@@ -7,8 +7,8 @@ use vortex_array::dtype::DType;
 use vortex_error::VortexResult;
 
 use super::fold::AggregateDemand;
-use crate::compile::blueprint::ResidualConjuncts;
-use crate::compile::{Blueprint, QueryMasks};
+use crate::compile::program::ResidualConjuncts;
+use crate::compile::{ScanMasks, ScanProgram};
 use crate::plan::{ColMask, ConjunctSatisfaction, Emit, FieldMaskOps, Plan, RowSequence, RowSet};
 use crate::scan::Morsel;
 use crate::scan::compute::{dtype_contains_list, peel_dict_plan, resolve_path_in_plan};
@@ -50,20 +50,28 @@ pub(in crate::scan) struct FieldDemand {
 impl FieldDemand {
     /// Look ahead only to measures still owed by this region. Rebuild the
     /// union from surviving expressions so shared inputs remain available.
-    pub(in crate::scan) fn payload<'a>(bp: &'a Blueprint, morsel: &Morsel) -> Cow<'a, ColMask> {
-        Self::payload_for(bp, morsel.plan.dtype(), &morsel.subtree_context.aggregates)
+    pub(in crate::scan) fn payload<'a>(
+        program: &'a ScanProgram,
+        morsel: &Morsel,
+    ) -> Cow<'a, ColMask> {
+        Self::payload_for(
+            program,
+            morsel.plan.dtype(),
+            &morsel.subtree_context.aggregates,
+        )
     }
 
     pub(super) fn payload_for<'a>(
-        bp: &'a Blueprint,
+        program: &'a ScanProgram,
         dtype: &DType,
         demand: &AggregateDemand,
     ) -> Cow<'a, ColMask> {
         if demand.shared() {
-            return Cow::Borrowed(bp.masks.decode_cols(bp.is_aggregate()));
+            return Cow::Borrowed(program.masks.decode_cols(program.is_aggregate()));
         }
-        Cow::Owned(QueryMasks::aggregate_columns(
-            bp.aggregates()
+        Cow::Owned(ScanMasks::aggregate_columns(
+            program
+                .aggregates()
                 .iter()
                 .enumerate()
                 .filter_map(|(slot, request)| demand.outstanding(slot).then_some(request)),
@@ -93,18 +101,18 @@ impl FieldDemand {
     }
 
     pub(in crate::scan) fn physical_list(
-        bp: &Blueprint,
+        program: &ScanProgram,
         plan: &Arc<Plan>,
         residuals: ResidualConjuncts<'_>,
     ) -> VortexResult<Option<(UnnestListTarget, Option<ColMask>)>> {
-        let Some(spec) = bp.unnest_spec() else {
+        let Some(spec) = program.unnest_spec() else {
             return Ok(None);
         };
         let Some(target) = try_resolve_unnest_list_target(plan, &spec.list_path)? else {
             return Ok(None);
         };
         let parents = residuals.any_remaining().then(|| {
-            bp.masks.with_filters(
+            program.masks.with_filters(
                 &ColMask::from_indices(Vec::new()),
                 plan.dtype(),
                 residuals.remaining(),
@@ -113,16 +121,16 @@ impl FieldDemand {
         Ok(Some((target, parents)))
     }
 
-    pub(in crate::scan) fn choose(bp: &Blueprint, residuals: ResidualConjuncts<'_>) -> Self {
+    pub(in crate::scan) fn choose(program: &ScanProgram, residuals: ResidualConjuncts<'_>) -> Self {
         if residuals.any_remaining() {
             return Self {
-                columns: bp.masks.total_cols.clone(),
+                columns: program.masks.total_cols.clone(),
                 projection: Projection::Decode,
             };
         }
 
-        let columns = bp.masks.decode_cols(bp.is_aggregate()).clone();
-        let projection = match bp.emit() {
+        let columns = program.masks.decode_cols(program.is_aggregate()).clone();
+        let projection = match program.emit() {
             Emit::Aggregate(_) if columns.is_empty() => Projection::RowsOnly,
             Emit::Aggregate(_) => Projection::FoldAggregates,
             Emit::GroupBy { .. } => Projection::FoldGroups,
@@ -137,14 +145,14 @@ impl FieldDemand {
     /// Recheck coverage after zone folding, which may already have consumed some rows.
     /// A DISTINCT on values alone is valid only when every value is referenced by a live code.
     pub(in crate::scan) fn distinct_values(
-        bp: &Blueprint,
+        program: &ScanProgram,
         plan: &Arc<Plan>,
         live_rows: u64,
     ) -> VortexResult<Option<(Arc<Plan>, DType)>> {
-        if !bp.conjuncts.is_empty() || live_rows == 0 || live_rows != plan.row_count() {
+        if !program.conjuncts.is_empty() || live_rows == 0 || live_rows != plan.row_count() {
             return Ok(None);
         }
-        let Emit::GroupBy { keys, aggs } = bp.emit() else {
+        let Emit::GroupBy { keys, aggs } = program.emit() else {
             return Ok(None);
         };
         if keys.len() != 1 || !aggs.is_empty() {
@@ -218,8 +226,8 @@ mod tests {
     use vortex_error::VortexResult;
 
     use super::{FieldDemand, Projection};
-    use crate::compile::{Blueprint, EvidenceEvaluator};
-    use crate::format::ScanSpec;
+    use crate::ScanRequest;
+    use crate::compile::{EvidenceEvaluator, ScanProgram};
     use crate::plan::{AggRequest, ConjunctSatisfaction, Emit, Plan, RowSet, col, eq, lit};
     use crate::scan::Morsel;
     use crate::scan::planner::Planner;
@@ -244,14 +252,14 @@ mod tests {
                 ))
             })
             .collect::<VortexResult<Vec<_>>>()?;
-        let bp = Arc::new(Blueprint::compile_aggregates(
+        let program = Arc::new(ScanProgram::compile_aggregates(
             Some(predicate.clone()),
             requests.clone(),
         ));
         let session = EvidenceEvaluator::default_session();
         let mut planner = Planner::new(
             Arc::new(
-                ScanSpec::new(Arc::clone(&bp))
+                ScanRequest::from(Arc::clone(&program))
                     .for_expansion(crate::compile::EvidenceEvaluator::default_session()),
             ),
             session,
@@ -273,7 +281,7 @@ mod tests {
                         .consume_whole(slot, requests.len());
                 }
             }
-            let expected = Blueprint::compile_aggregates(Some(predicate.clone()), remaining);
+            let expected = ScanProgram::compile_aggregates(Some(predicate.clone()), remaining);
             let subtree_request =
                 planner.subtree_request(&dtype, &[], false, &morsel.subtree_context.aggregates);
             assert_eq!(subtree_request.aggregates(), expected.aggregates());
@@ -307,11 +315,12 @@ mod tests {
                     "another measure still needs the original a"
                 );
             }
-            let payload = FieldDemand::payload(&bp, &morsel);
+            let payload = FieldDemand::payload(&program, &morsel);
             assert_eq!(*payload, expected.masks.agg_cols);
             assert_eq!(
-                bp.masks
-                    .with_filters(&payload, &dtype, bp.residuals(&[]).remaining()),
+                program
+                    .masks
+                    .with_filters(&payload, &dtype, program.residuals(&[]).remaining()),
                 expected.masks.total_cols,
             );
         }
@@ -357,8 +366,8 @@ mod tests {
         );
         let pred = eq(col("active"), lit(true)).bind(&dtype)?;
         let count =
-            Blueprint::compile_aggregates(Some(pred.clone()), vec![AggRequest::row_count()]);
-        let groups = Blueprint::compile_emit(
+            ScanProgram::compile_aggregates(Some(pred.clone()), vec![AggRequest::row_count()]);
+        let groups = ScanProgram::compile_emit(
             Some(pred),
             Emit::GroupBy {
                 keys: vec![col("key").bind(&dtype)?],
@@ -366,11 +375,11 @@ mod tests {
             },
         );
         let partial = [ConjunctSatisfaction::Partial(RowSet::from_range(1..4))];
-        for bp in [&count, &groups] {
+        for program in [&count, &groups] {
             for proofs in [&[][..], &partial[..]] {
-                let fallback = FieldDemand::choose(bp, bp.residuals(proofs));
+                let fallback = FieldDemand::choose(program, program.residuals(proofs));
                 assert_eq!(fallback.projection, Projection::Decode);
-                assert_eq!(fallback.columns, bp.masks.total_cols);
+                assert_eq!(fallback.columns, program.masks.total_cols);
                 assert!(!fallback.columns.is_empty());
             }
         }

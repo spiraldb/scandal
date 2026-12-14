@@ -52,7 +52,7 @@ use vortex_io::session::{RuntimeSession, RuntimeSessionExt};
 use vortex_layout::session::LayoutSession;
 use vortex_session::VortexSession;
 
-use scandal::format::{FileFormat, ScanNeeds, ScanTuning};
+use scandal::format::{FileFormat, LayoutHints, LayoutRequirements};
 use scandal::io::{
     ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec,
     ReadResult,
@@ -263,8 +263,8 @@ fn open_plan(
     scheduler: &Arc<IoScheduler>,
     obj_id: ObjectId,
     file_bytes: &Bytes,
-    needs: ScanNeeds,
-    tuning: ScanTuning,
+    requirements: LayoutRequirements,
+    hints: LayoutHints,
 ) -> VortexResult<Arc<Plan>> {
     let mut objs = FxHashMap::default();
     objs.insert(obj_id, file_bytes.clone());
@@ -279,7 +279,11 @@ fn open_plan(
             open_planned(
                 format,
                 &spec,
-                |dtype| Ok(full_request(dtype)?.with_needs(needs).with_tuning(tuning)),
+                |dtype| {
+                    Ok(full_request(dtype)?
+                        .with_requirements(requirements)
+                        .with_hints(hints))
+                },
                 &mut io_cx,
             )
             .await
@@ -313,11 +317,11 @@ fn open_vortex_zoned_plan(
         scheduler,
         obj_id,
         file_bytes,
-        ScanNeeds {
+        LayoutRequirements {
             dynamic_zone_cols: indexed_cols.to_vec(),
-            ..ScanNeeds::default()
+            ..LayoutRequirements::default()
         },
-        ScanTuning::default(),
+        LayoutHints::default(),
     )
 }
 
@@ -334,13 +338,13 @@ fn open_parquet_plan(
         scheduler,
         obj_id,
         file_bytes,
-        ScanNeeds {
+        LayoutRequirements {
             dynamic_zone_cols: vec![FieldId(0), FieldId(1)],
-            ..ScanNeeds::default()
+            ..LayoutRequirements::default()
         },
-        ScanTuning {
+        LayoutHints {
             target_morsel_rows: Some(ZONE_ROWS as u64),
-            ..ScanTuning::default()
+            ..LayoutHints::default()
         },
     )
 }

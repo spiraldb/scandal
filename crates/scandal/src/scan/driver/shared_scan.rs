@@ -24,7 +24,7 @@ use super::{OutputControl, ScanOptions};
 use crate::scan::scheduling::observe::Observer;
 
 #[derive(Debug, Default)]
-pub(super) struct WorkConfig {
+pub(super) struct ExecutionConfig {
     pub(super) root_index: Option<Arc<dyn crate::plan::RootIndex>>,
     pub(super) observer: Option<Arc<Observer>>,
     pub(super) object_binding: Option<Arc<dyn ObjectBinding>>,
@@ -35,7 +35,7 @@ pub(super) struct WorkConfig {
 
 // Input closure still permits delivery of committed ordered slices.
 // Cancellation and failure end both lifetimes.
-enum Stop {
+enum ScanStopReason {
     InputClosed,
     Cancelled,
     Failed(VortexError),
@@ -52,7 +52,7 @@ impl std::fmt::Debug for DeferredTurn {
     }
 }
 
-pub(in crate::scan) struct Work {
+pub(in crate::scan) struct SharedScan {
     pub(in crate::scan) observer: Option<Arc<Observer>>,
     pub(in crate::scan) partials: Option<Arc<PartialWindow>>,
     pub(in crate::scan) frontier: Arc<Frontier>,
@@ -61,19 +61,19 @@ pub(in crate::scan) struct Work {
     pub(in crate::scan) io_scope: Arc<IoScope>,
     pub(in crate::scan) bindings: Arc<ComputeBindings>,
     pub(in crate::scan) telemetry: Arc<SharedScanTelemetry>,
-    stop: OnceLock<Mutex<Stop>>,
+    stop_reason: OnceLock<Mutex<ScanStopReason>>,
     deferred: Mutex<Weak<DeferredTurn>>,
     pub(in crate::scan) options: ScanOptions,
     pub(in crate::scan) output: OutputControl,
     pub(in crate::scan) request: Arc<ExpansionRequest>,
 }
 
-impl Work {
+impl SharedScan {
     /// Serialize publication with terminal cleanup. No late handoff can
     /// install a consumer after the terminal sweep has passed.
     pub(in crate::scan) fn defer(&self, turn: ConsumerTurn) -> Option<Arc<DeferredTurn>> {
         let mut deferred = self.deferred.lock();
-        if self.stop.get().is_some() {
+        if self.stop_reason.get().is_some() {
             return None;
         }
         if let Some(active) = deferred.upgrade() {
@@ -89,7 +89,7 @@ impl Work {
     fn close_input(&self, discard_output: bool) {
         let _callbacks = Callbacks::enter();
         let _cleanup = self.scheduler.budget().and_then(|b| b.consumer_turn());
-        debug_assert!(self.stop.get().is_some());
+        debug_assert!(self.stop_reason.get().is_some());
         let active = std::mem::take(&mut *self.deferred.lock()).upgrade();
         if let Some(active) = active {
             let turn = active.0.lock().take();
@@ -120,14 +120,14 @@ impl Work {
     }
 
     pub(in crate::scan) fn cancelled(&self) -> bool {
-        self.stop
+        self.stop_reason
             .get()
-            .is_some_and(|s| !matches!(*s.lock(), Stop::InputClosed))
+            .is_some_and(|s| !matches!(*s.lock(), ScanStopReason::InputClosed))
     }
 
     pub(in crate::scan) fn failure(&self) -> Option<VortexError> {
-        match &*self.stop.get()?.lock() {
-            Stop::Failed(err) => Some(err.clone()),
+        match &*self.stop_reason.get()?.lock() {
+            ScanStopReason::Failed(err) => Some(err.clone()),
             _ => None,
         }
     }
@@ -136,7 +136,7 @@ impl Work {
     /// these resources before exposing that batch, even if the host never
     /// polls again. Ordered slices already committed are still deliverable.
     pub(in crate::scan) fn needs_input(&self) -> bool {
-        if self.stop.get().is_some() {
+        if self.stop_reason.get().is_some() {
             return false;
         }
         if !self.output.order_buffer().map_or_else(
@@ -145,7 +145,11 @@ impl Work {
         ) {
             return true;
         }
-        if self.stop.set(Mutex::new(Stop::InputClosed)).is_ok() {
+        if self
+            .stop_reason
+            .set(Mutex::new(ScanStopReason::InputClosed))
+            .is_ok()
+        {
             if self.output.has_row_limit() && !self.frontier.is_exhausted() {
                 self.telemetry.mark_cancelled_early();
             }
@@ -157,14 +161,19 @@ impl Work {
     /// Offloaded computations and pending reads cannot invalidate an
     /// already committed LIMIT. Their local caller can still inspect errors.
     pub(in crate::scan) fn fail_input(&self, err: VortexError) -> VortexError {
-        if self.needs_input() && self.stop.set(Mutex::new(Stop::Failed(err.clone()))).is_ok() {
+        if self.needs_input()
+            && self
+                .stop_reason
+                .set(Mutex::new(ScanStopReason::Failed(err.clone())))
+                .is_ok()
+        {
             self.discard();
         }
         self.failure().unwrap_or(err)
     }
 
     pub(in crate::scan) fn fail(&self, err: VortexError) -> VortexError {
-        if self.record_stop(Stop::Failed(err.clone())) {
+        if self.record_stop(ScanStopReason::Failed(err.clone())) {
             self.discard();
         }
         self.failure().unwrap_or(err)
@@ -177,15 +186,15 @@ impl Work {
     }
 
     pub(super) fn request_cancel(&self) -> bool {
-        self.record_stop(Stop::Cancelled)
+        self.record_stop(ScanStopReason::Cancelled)
     }
 
-    fn record_stop(&self, reason: Stop) -> bool {
-        if let Err(reason) = self.stop.set(Mutex::new(reason))
-            && let Some(stop) = self.stop.get()
+    fn record_stop(&self, reason: ScanStopReason) -> bool {
+        if let Err(reason) = self.stop_reason.set(Mutex::new(reason))
+            && let Some(stop_reason) = self.stop_reason.get()
         {
-            let mut current = stop.lock();
-            if !matches!(*current, Stop::InputClosed) {
+            let mut current = stop_reason.lock();
+            if !matches!(*current, ScanStopReason::InputClosed) {
                 return false;
             }
             *current = reason.into_inner();
@@ -204,16 +213,16 @@ impl Work {
         request: Arc<ExpansionRequest>,
         scheduler: Arc<IoScheduler>,
         output: OutputControl,
-        config: WorkConfig,
+        execution_config: ExecutionConfig,
     ) -> Self {
         let scope = scheduler.scope().with_cancellation_group();
-        let io_scope = Arc::new(match config.object_binding {
+        let io_scope = Arc::new(match execution_config.object_binding {
             Some(binding) => scope.with_object_binding(binding),
             None => scope,
         });
-        let options = config.options;
+        let options = execution_config.options;
         Self {
-            observer: config.observer,
+            observer: execution_config.observer,
             partials: None,
             frontier,
             steal_pool: StealPool::new(
@@ -223,15 +232,15 @@ impl Work {
             scheduler,
             io_scope,
             bindings: Arc::new(ComputeBindings {
-                blueprint: Arc::clone(request.blueprint()),
+                program: Arc::clone(request.program()),
                 dictionaries: Default::default(),
-                ewma: config.ewma.unwrap_or_default(),
+                ewma: execution_config.ewma.unwrap_or_default(),
                 row_idx_offset: options.row_idx_offset,
                 delivery_row_ends: output.segments().map(|s| Arc::clone(s.delivery_row_ends())),
                 session: request.session().clone(),
             }),
             telemetry: Arc::new(SharedScanTelemetry::new()),
-            stop: OnceLock::new(),
+            stop_reason: OnceLock::new(),
             deferred: Mutex::default(),
             options,
             output,

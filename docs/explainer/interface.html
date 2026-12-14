@@ -102,7 +102,7 @@ Snapshot H                UK only              Scores 196 … 101
 First demand in H         None                 IDs and descriptions
 First demand in P         Codes and quantity   Scores
 Next demand in P          Price at 5           Payload at 3, 5, 6, 7</code></pre>
-    <p>We can safely cache H’s UK destination under the snapshot and file version. Caching the decision to skip H under that same key loses 96 winners in the ranking query. That decision belongs to the <a href="contract.html#blueprint">compiled query</a>.</p>
+    <p>We can safely cache H’s UK destination under the snapshot and file version. Caching the decision to skip H under that same key loses 96 winners in the ranking query. That decision belongs to the <a href="contract.html#program">compiled query</a>.</p>
     <p>Each execution binds its own object handles, requests and resource account. A cached description of P survives cancellation of the sum because it belongs to the immutable snapshot. A pending request for P’s prices belongs to the sum and can be dropped without disturbing the ranking scan.</p>
 
     <h2 id="traits">Leaf access</h2>

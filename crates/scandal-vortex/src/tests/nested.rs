@@ -19,7 +19,7 @@ use vortex_layout::layouts::flat::writer::FlatLayoutStrategy;
 use vortex_layout::layouts::list::writer::ListLayoutStrategy;
 use vortex_layout::layouts::table::TableStrategy;
 
-use scandal::compile::Blueprint;
+use scandal::compile::ScanProgram;
 use scandal::io::{ByteRead, IoLimits, IoRequest, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::kernel::RowSet;
 use scandal::plan::{
@@ -31,7 +31,7 @@ use scandal::scan::{OrderMode, Scan, WorkerProgress};
 use crate::{VortexLowerCx, VortexPlanBuilder, VortexSharedState, WindowSelection};
 
 use super::{ObjectStoreIoPump, make_vortex_session, slice_in_memory_read};
-use scandal::format::ScanSpec;
+use scandal::ScanRequest;
 
 /// Deep nested `StructLayout` leaf pruning via `&[FieldMask]`.
 ///
@@ -135,12 +135,12 @@ fn nested_field_mask_prunes_unreferenced_vortex_struct_leaves_with_zero_io() -> 
         )?;
 
         let masks = vec![FieldMask::Exact(zip_path.clone())];
-        let bp = Arc::new(Blueprint::compile_masks(plan.dtype(), None, &masks)?);
-        assert_eq!(bp.slot_for_path(&zip_path), Some(SlotId(0)));
+        let program = Arc::new(ScanProgram::compile_masks(plan.dtype(), None, &masks)?);
+        assert_eq!(program.slot_for_path(&zip_path), Some(SlotId(0)));
 
         let scan = Scan::open_with_scheduler(
             plan,
-            ScanSpec::new(bp),
+            ScanRequest::from(program),
             Arc::clone(&scheduler),
             OrderMode::RowOrdered,
         )?;
@@ -294,11 +294,7 @@ fn multi_morsel_nested_list_scan_survives_transient_cache_eviction() -> VortexRe
             Nullability::NonNullable,
         )
         .bind(&root_dt)?;
-        let qplan = ScanSpec::new(Arc::new(Blueprint::compile_emit_with_session(
-            Some(filter),
-            Emit::Project(proj),
-            &session,
-        )));
+        let qplan = ScanRequest::new_with_session(Some(filter), Emit::Project(proj), &session);
 
         let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
         let obj_id = scheduler.register(ObjectSpec::nvme(
@@ -470,11 +466,7 @@ fn vortex_file_unnest_prunes_element_zones_and_preserves_run_end_parents() -> Vo
         )
         .bind(&vrow_dt)?;
         let spec = UnnestSpec::new(list_path, proj).with_element_filter(elem_filter);
-        let qplan = ScanSpec::new(Arc::new(Blueprint::compile_emit_with_session(
-            None,
-            Emit::unnest(spec),
-            &session,
-        )));
+        let qplan = ScanRequest::new_with_session(None, Emit::unnest(spec), &session);
 
         let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
         let obj_id = scheduler.register(ObjectSpec::nvme(
@@ -598,11 +590,7 @@ fn nested_struct_zoned_field_retains_zone_source_and_prunes_dead_zones_at_zero_i
             Nullability::NonNullable,
         )
         .bind(&root_dt)?;
-        let qplan = ScanSpec::new(Arc::new(Blueprint::compile_emit_with_session(
-            Some(filter),
-            Emit::Project(proj),
-            &session,
-        )));
+        let qplan = ScanRequest::new_with_session(Some(filter), Emit::Project(proj), &session);
 
         let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
         let obj_id = scheduler.register(ObjectSpec::new(
@@ -864,11 +852,7 @@ fn in_list_elements_partial_span_retains_raw_segment_for_single_physical_read() 
             Nullability::NonNullable,
         )
         .bind(&root_dt)?;
-        let qplan = ScanSpec::new(Arc::new(Blueprint::compile_emit_with_session(
-            None,
-            Emit::Project(proj),
-            &session,
-        )));
+        let qplan = ScanRequest::new_with_session(None, Emit::Project(proj), &session);
 
         let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
         let obj_id = scheduler.register(ObjectSpec::new(

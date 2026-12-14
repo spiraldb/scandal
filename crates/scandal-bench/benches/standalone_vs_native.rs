@@ -24,9 +24,9 @@ use object_store::{GetOptions, GetRange, ObjectStore, ObjectStoreExt};
 use parquet::arrow::ProjectionMask;
 #[allow(deprecated)]
 use parquet::arrow::async_reader::{ParquetObjectReader, ParquetRecordBatchStreamBuilder};
-use scandal::compile::Blueprint;
-use scandal::format::{ScanSpec, ScanTuning};
+use scandal::format::LayoutHints;
 use scandal::host::HostIoDriver;
+use scandal::operator::scan::ScanRequest;
 use scandal::plan::{
     AggRequest, AggregateFnVTableExt, CompareOperator, FloatOrder, NumericalAggregateOpts,
     ScalarCompareMode, and, col, compare_with_mode, gt_eq, like, lit,
@@ -676,9 +676,9 @@ async fn measure_scandal_vortex_median(
         };
         scheduler.register(spec.clone());
         let format = VortexFormat::new(session.clone());
-        let tuning = ScanTuning {
+        let hints = LayoutHints {
             coarse_morsels: is_cloud,
-            ..ScanTuning::default()
+            ..LayoutHints::default()
         };
 
         #[cfg(unix)]
@@ -694,7 +694,7 @@ async fn measure_scandal_vortex_median(
             let mut io_sess = scope.session();
             let mut open_fut = Box::pin(async {
                 let mut io_cx = IoCx::new(&scope, &mut io_sess);
-                open_full(&format, &spec, tuning, &mut io_cx).await
+                open_full(&format, &spec, hints, &mut io_cx).await
             });
             let (node, plan) = loop {
                 let drv_waiter = scheduler.driver_waiter();
@@ -748,10 +748,10 @@ async fn measure_scandal_vortex_median(
             .await?
         } else {
             let arrow_target_field = build_arrow_target_field(session, &dtype, cols)?;
-            let blueprint = Arc::new(Blueprint::compile(&dtype, None, proj_mask)?);
+            let request = ScanRequest::project_columns(&dtype, None, proj_mask)?;
             let scan = Arc::new(Scan::open_with_scheduler(
                 plan,
-                ScanSpec::new(blueprint),
+                request,
                 scheduler,
                 OrderMode::Unordered,
             )?);
@@ -949,10 +949,10 @@ async fn run_scandal_nvme_to_arrow(
     }
 
     let target_field = build_arrow_target_field(&session, dtype, cols)?;
-    let blueprint = Arc::new(Blueprint::compile(dtype, None, proj_mask)?);
+    let request = ScanRequest::project_columns(dtype, None, proj_mask)?;
     let scan = Arc::new(Scan::open_with_scheduler(
         plan,
-        ScanSpec::new(blueprint),
+        request,
         Arc::clone(&scheduler),
         OrderMode::Unordered,
     )?);
@@ -1558,15 +1558,15 @@ async fn bench_scandal_vortex_filtered_or_agg(
         };
         scheduler.register(spec.clone());
         let format = VortexFormat::new(session.clone());
-        let tuning = ScanTuning {
+        let hints = LayoutHints {
             coarse_morsels: is_cloud,
             target_morsel_rows: (!is_cloud && matches!(qkind, FilteredQueryKind::ClickbenchLike))
                 .then_some(65_536),
-            ..ScanTuning::default()
+            ..LayoutHints::default()
         };
 
         let proj_mask = ColMask::from_indices(proj_cols.iter().map(|&c| FieldId(c)).collect());
-        let blueprint = match qkind {
+        let request = match qkind {
             FilteredQueryKind::LineitemFlt => {
                 let dt = DatasetGen::lineitem_dtype();
                 let pred = and(
@@ -1579,7 +1579,7 @@ async fn bench_scandal_vortex_filtered_or_agg(
                     ),
                 )
                 .bind(&dt)?;
-                Arc::new(Blueprint::compile(&dt, Some(pred), proj_mask)?)
+                ScanRequest::project_columns(&dt, Some(pred), proj_mask)?
             }
             FilteredQueryKind::ClickbenchLike => {
                 let dt = DatasetGen::clickbench_dtype();
@@ -1588,7 +1588,7 @@ async fn bench_scandal_vortex_filtered_or_agg(
                     like(col("URL"), lit("%vortex%")),
                 )
                 .bind(&dt)?;
-                Arc::new(Blueprint::compile(&dt, Some(pred), proj_mask)?)
+                ScanRequest::project_columns(&dt, Some(pred), proj_mask)?
             }
             FilteredQueryKind::LineitemAgg => {
                 use vortex_array::aggregate_fn::fns::{max::Max, min::Min};
@@ -1608,7 +1608,7 @@ async fn bench_scandal_vortex_filtered_or_agg(
                 ) {
                     aggs.push(r);
                 }
-                Arc::new(Blueprint::compile_aggregates(None, aggs))
+                ScanRequest::new(None, scandal::plan::Emit::Aggregate(aggs))
             }
         };
 
@@ -1628,7 +1628,7 @@ async fn bench_scandal_vortex_filtered_or_agg(
                 open_planned(
                     &format,
                     &spec,
-                    |_| Ok(ScanSpec::new(Arc::clone(&blueprint)).with_tuning(tuning)),
+                    |_| Ok(request.clone().with_hints(hints)),
                     &mut io_cx,
                 )
                 .await
@@ -1666,7 +1666,7 @@ async fn bench_scandal_vortex_filtered_or_agg(
         if is_agg {
             let scan = Arc::new(Scan::open_with_scheduler(
                 plan,
-                ScanSpec::new(blueprint),
+                request,
                 Arc::clone(&scheduler),
                 OrderMode::Unordered,
             )?);
@@ -1717,7 +1717,7 @@ async fn bench_scandal_vortex_filtered_or_agg(
         let arrow_target_field = build_arrow_target_field(session, &dtype, proj_cols)?;
         let scan = Arc::new(Scan::open_with_scheduler(
             plan,
-            ScanSpec::new(blueprint),
+            request,
             Arc::clone(&scheduler),
             OrderMode::Unordered,
         )?);

@@ -29,8 +29,8 @@ use vortex_buffer::{Buffer, ByteBuffer};
 use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 
-use scandal::compile::Blueprint;
-use scandal::format::ScanSpec;
+use scandal::ScanRequest;
+use scandal::compile::ScanProgram;
 use scandal::io::{
     ByteRead, IoLimits, IoRequest, IoScheduler, ObjectId, ObjectSpec, Priority, ReadBatchBuilder,
     ReadResult, ReadTarget,
@@ -255,18 +255,13 @@ fn check_nested_filter(threshold: Option<i32>) -> VortexResult<()> {
         ),
     };
     let pred = predicate.bind(&struct_dt)?;
-    let bp = Arc::new(Blueprint::compile(
+    let request = ScanRequest::project_columns(
         &struct_dt,
         Some(pred),
         ColMask::from_indices(vec![FieldId(1)]),
-    )?);
-    let sched = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
-    let scan = Scan::open_with_scheduler(
-        plan,
-        ScanSpec::new(bp),
-        Arc::clone(&sched),
-        OrderMode::RowOrdered,
     )?;
+    let sched = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
+    let scan = Scan::open_with_scheduler(plan, request, Arc::clone(&sched), OrderMode::RowOrdered)?;
     let (batches, _, _) = drive_scan_sync(&scan, &sched, &[])?;
 
     assert_eq!(eval_filter_calls.load(Ordering::Relaxed), expected_calls);
@@ -373,13 +368,8 @@ fn morsel_nested_overlaps_io_across_multiple_nested_fields() -> VortexResult<()>
         }),
     });
 
-    let bp = Arc::new(Blueprint::compile(&struct_dt, None, ColMask::all())?);
-    let scan = Scan::open_with_scheduler(
-        plan,
-        ScanSpec::new(bp),
-        Arc::clone(&sched),
-        OrderMode::RowOrdered,
-    )?;
+    let request = ScanRequest::project_columns(&struct_dt, None, ColMask::all())?;
+    let scan = Scan::open_with_scheduler(plan, request, Arc::clone(&sched), OrderMode::RowOrdered)?;
     let backing = vec![0u8; 4096];
     let (batches, rtt_waves, reads_per_wave) = drive_scan_sync(&scan, &sched, &backing)?;
 
@@ -518,14 +508,9 @@ fn scan_packed_group(
         }),
     });
 
-    let bp = Arc::new(Blueprint::compile(&table_dt, None, ColMask::all())?);
+    let request = ScanRequest::project_columns(&table_dt, None, ColMask::all())?;
     let sched = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
-    let scan = Scan::open_with_scheduler(
-        plan,
-        ScanSpec::new(bp),
-        Arc::clone(&sched),
-        OrderMode::RowOrdered,
-    )?;
+    let scan = Scan::open_with_scheduler(plan, request, Arc::clone(&sched), OrderMode::RowOrdered)?;
     let (batches, _, _) = drive_scan_sync(&scan, &sched, &[])?;
     Ok(batches)
 }
@@ -707,10 +692,10 @@ fn configurable_max_concurrent_lazy_scouts_overlaps_lazy_opens() -> VortexResult
 
     // Default: max_concurrent_lazy_scouts == 1 -> first wave opens 1 lazy child.
     let sched_default = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
-    let bp1 = Arc::new(Blueprint::compile(&i32_dt, None, ColMask::all())?);
+    let program1 = Arc::new(ScanProgram::compile(&i32_dt, None, ColMask::all())?);
     let scan_default = Scan::open_with_scheduler(
         make_plan(&sched_default),
-        ScanSpec::new(bp1),
+        ScanRequest::from(program1),
         Arc::clone(&sched_default),
         OrderMode::RowOrdered,
     )?;
@@ -719,10 +704,10 @@ fn configurable_max_concurrent_lazy_scouts_overlaps_lazy_opens() -> VortexResult
 
     // Configured: max_concurrent_lazy_scouts == 4 -> first wave overlaps multiple lazy opens.
     let sched_parallel = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
-    let bp2 = Arc::new(Blueprint::compile(&i32_dt, None, ColMask::all())?);
+    let program2 = Arc::new(ScanProgram::compile(&i32_dt, None, ColMask::all())?);
     let scan_parallel = Scan::builder_with_scheduler(
         make_plan(&sched_parallel),
-        ScanSpec::new(bp2),
+        ScanRequest::from(program2),
         Arc::clone(&sched_parallel),
         OrderMode::RowOrdered,
     )?

@@ -17,8 +17,8 @@ use num_traits::AsPrimitive;
 use parking_lot::Mutex;
 use prost::Message;
 use scandal::ScanEngineMode;
-use scandal::ScanV3SessionExt;
-use scandal::compile::Blueprint;
+use scandal::ScanRequest;
+use scandal::ScanSessionExt;
 use scandal::io::IoScheduler;
 use scandal::plan::AggRequest;
 use scandal::plan::Emit;
@@ -96,7 +96,7 @@ use crate::projection::Projection;
 use crate::projection::ProjectionInput;
 use crate::projection::extract_schema_from_dtype;
 use crate::projection::is_optional_table_filter;
-use crate::scan_v3::V3WorkerHandle;
+use crate::scan_v3::ScandalWorker;
 use crate::scan_v3::default_io_limits;
 use crate::scan_v3::default_segment_budget;
 
@@ -288,7 +288,7 @@ pub struct GlobalState {
     pub(crate) native_io: Option<DuckDbIo>,
     /// The query's projection, filter and emit, compiled once per query in `init_global` and
     /// planned against each file through its format.
-    pub(crate) v3_blueprint: Option<Arc<Blueprint>>,
+    pub(crate) base_request: Option<ScanRequest>,
     /// Configured DuckDB worker thread count for this query.
     pub(crate) max_threads: usize,
     /// Whether initialization probes the legacy layout pruning path.
@@ -318,7 +318,7 @@ pub enum Split {
     /// Chunks of the file's V2 scan, taken by the thread until the scan has none left.
     V2,
     /// A work-stealing V3 worker attached to the file's V3 scan.
-    V3(Box<V3WorkerHandle>),
+    V3(Box<ScandalWorker>),
 }
 
 /// field position, accumulator
@@ -580,7 +580,7 @@ pub(crate) fn init_global_with_scan_v3(
             Arc::new(reader),
         )
     });
-    let v3_blueprint = if scan_v3 {
+    let base_request = if scan_v3 {
         if let Some((unnest, list_path, elem_dtype, virtual_dtype, _)) = unnest_resolved {
             let elem_filter = and_collect(
                 unnest
@@ -598,17 +598,17 @@ pub(crate) fn init_global_with_scan_v3(
                 .with_null_handling(UnnestNullHandling::Drop)
                 .with_element_filter(elem_filter)
                 .with_post_filter(post_filter);
-            Some(Arc::new(Blueprint::compile_emit_with_session(
+            Some(ScanRequest::new_with_session(
                 filter.filter.clone(),
                 Emit::unnest(spec),
                 &SESSION,
-            )))
+            ))
         } else if bind_data.aggregates.is_empty() {
-            Some(Arc::new(Blueprint::compile_emit_with_session(
+            Some(ScanRequest::new_with_session(
                 filter.filter.clone(),
                 Emit::Project(projection.clone()),
                 &SESSION,
-            )))
+            ))
         } else {
             let mut agg_reqs = Vec::with_capacity(bind_data.aggregates.len());
             for spec in &bind_data.aggregates {
@@ -630,7 +630,7 @@ pub(crate) fn init_global_with_scan_v3(
                     }
                 }
             }
-            let blueprint = Blueprint::compile_emit_with_session(
+            let request = ScanRequest::new_with_session(
                 filter.filter.clone(),
                 Emit::Aggregate(agg_reqs),
                 &SESSION,
@@ -638,16 +638,16 @@ pub(crate) fn init_global_with_scan_v3(
             .with_reorderable_aggregates(|request| {
                 request.is_floating_sum() || request.func.is::<Combined<IntegerMean>>()
             });
-            Some(Arc::new(blueprint))
+            Some(request)
         }
     } else {
         None
     };
     let mut agg_state = AggregateState::default();
-    if let Some(blueprint) = &v3_blueprint
-        && blueprint.is_aggregate()
+    if let Some(request) = &base_request
+        && let Emit::Aggregate(measures) = request.emit()
     {
-        agg_state.v3_agg_state = Some(ScanAggState::new(blueprint.aggregates()));
+        agg_state.v3_agg_state = Some(ScanAggState::new(measures));
     }
     // For projections without input fields, the layout probe starts zone reads before V2
     // planning. Keep that overlap for V1/V2; V3 evaluates and caches zone proofs once per file
@@ -666,7 +666,7 @@ pub(crate) fn init_global_with_scan_v3(
         scan_v2,
         scan_v3,
         native_io,
-        v3_blueprint,
+        base_request,
         max_threads,
         layout_pruning,
     })

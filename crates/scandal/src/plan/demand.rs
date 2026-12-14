@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Scoped layout demand derived from a compiled Blueprint and one execution
+//! Scoped layout demand derived from a compiled ScanProgram and one execution
 //! snapshot. Lowering can narrow demand but cannot create a new root binding.
 
 use std::sync::Arc;
@@ -29,11 +29,11 @@ use vortex_functions::list_sum::ListSum;
 use vortex_functions::list_transform::{ListTransform, ListTransformOptions};
 use vortex_functions::select::Select;
 
-use crate::compile::Blueprint;
+use crate::compile::ScanProgram;
 use crate::plan::{AggRequest, Emit, FieldMaskOps, UnnestSpec};
 
 /// Identity in compiled order. Never use a position in a residual slice as
-/// a Blueprint ordinal. An unnest predicate has a separate coordinate space.
+/// a ScanProgram ordinal. An unnest predicate has a separate coordinate space.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PredicateId {
     Filter(usize),
@@ -179,7 +179,7 @@ impl LayoutDemand {
     }
 
     pub(crate) fn from_snapshots(
-        blueprint: &Blueprint,
+        program: &ScanProgram,
         root_dtype: &DType,
         snapshot: &[CompiledConjunct],
         elements: Option<Arc<[LayoutPredicate]>>,
@@ -187,10 +187,10 @@ impl LayoutDemand {
         // A live UNNEST can change after a format captures this demand.
         // Hand out original input masks and only the frozen pruning hints.
         // A constant snapshot must never shrink element dependencies.
-        let live_output = blueprint
+        let live_output = program
             .compiled_unnest()
             .is_some_and(|u| u.updates().next().is_some());
-        let unnest = blueprint
+        let unnest = program
             .unnest_spec()
             .zip(elements)
             .map(|(spec, predicates)| (spec.list_path.clone(), predicates));
@@ -207,12 +207,12 @@ impl LayoutDemand {
             output: if live_output {
                 LayoutOutput::Inputs
             } else {
-                LayoutOutput::Evaluate(Arc::clone(&blueprint.emit))
+                LayoutOutput::Evaluate(Arc::clone(&program.emit))
             },
-            field_masks: blueprint.masks.total_cols.to_field_masks(root_dtype).into(),
+            field_masks: program.masks.total_cols.to_field_masks(root_dtype).into(),
             // A live predicate may tighten after lowering, even if a proof
             // currently discharges it. Its original inputs must survive.
-            has_opaque_filters: live_output || blueprint.dyn_updates().iter().any(Option::is_some),
+            has_opaque_filters: live_output || program.dyn_updates().iter().any(Option::is_some),
             unnest,
             coordinates: Coordinates::Rows,
         }
@@ -769,7 +769,7 @@ fn narrow_emit_to_struct_field(
                 // to a child `Emit::Project` covering the narrowed I/O field masks (`stepped_path`
                 // element subfields + any sibling subfields inside `field_name`), while the root
                 // scan executes the actual `UNNEST` + `post_filter` + `projection`.
-                let split = crate::compile::QueryMasks::split_unnest_masks(spec);
+                let split = crate::compile::ScanMasks::split_unnest_masks(spec);
                 let sub_masks = FieldMaskOps::step(
                     &split.physical_root_masks,
                     &Field::Name(field_name.clone()),
@@ -1119,8 +1119,7 @@ fn unbind_lambda_body(expr: &BoundExpression, params: &[FieldName]) -> VortexRes
 
 #[cfg(test)]
 mod tests {
-    use crate::compile::Blueprint;
-    use crate::format::ScanSpec;
+    use crate::ScanRequest;
     use std::sync::Arc;
 
     use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
@@ -1219,7 +1218,7 @@ mod tests {
         .with_element_filter(elem_filter.clone())
         .with_post_filter(post_filter)
         .with_null_handling(UnnestNullHandling::Drop);
-        let demand = ScanSpec::new(Arc::new(Blueprint::compile_emit(None, Emit::unnest(spec))))
+        let demand = ScanRequest::new(None, Emit::unnest(spec))
             .for_expansion(crate::compile::EvidenceEvaluator::default_session())
             .demand_for(&root_dt);
         assert!(!demand.emit().expect("emit").is_reduction());

@@ -56,7 +56,7 @@ impl<T> Run<T> {
     }
 }
 
-enum Phase<T> {
+enum ScanRunPhase<T> {
     Unopened,
     // Only live partition tickets keep the initializer alive. In particular
     // the initializer can hold a descriptor of the plan without a cycle.
@@ -68,8 +68,8 @@ enum Phase<T> {
     Failed(Failure),
 }
 
-struct Claims<T> {
-    phase: Phase<T>,
+struct ScanPartitionRegistry<T> {
+    phase: ScanRunPhase<T>,
     claimed: Vec<bool>,
     count: usize,
     live: usize,
@@ -77,10 +77,10 @@ struct Claims<T> {
     delivered: bool,
 }
 
-impl<T> Default for Claims<T> {
+impl<T> Default for ScanPartitionRegistry<T> {
     fn default() -> Self {
         Self {
-            phase: Phase::Unopened,
+            phase: ScanRunPhase::Unopened,
             claimed: Vec::new(),
             count: 0,
             live: 0,
@@ -90,10 +90,10 @@ impl<T> Default for Claims<T> {
     }
 }
 
-/// A fresh physical plan gets a fresh set of claims. Clones used as stream
+/// A fresh physical plan gets a fresh partition registry. Clones used as stream
 /// descriptors share the set. No mutex is held while polling, waking or
 /// dropping an initializer.
-pub(crate) struct Execution<T>(Arc<Mutex<Claims<T>>>);
+pub(crate) struct Execution<T>(Arc<Mutex<ScanPartitionRegistry<T>>>);
 
 impl<T> Clone for Execution<T> {
     fn clone(&self) -> Self {
@@ -110,8 +110,8 @@ impl<T> Default for Execution<T> {
 impl<T: RunState> Execution<T> {
     pub(super) fn current(&self) -> Option<Arc<T>> {
         let run = match &self.0.lock().phase {
-            Phase::Active(run) => run.upgrade()?,
-            Phase::Paused(run) => Arc::clone(run),
+            ScanRunPhase::Active(run) => run.upgrade()?,
+            ScanRunPhase::Paused(run) => Arc::clone(run),
             _ => return None,
         };
         run.state().map(Arc::clone)
@@ -131,61 +131,63 @@ impl<T: RunState> Execution<T> {
             )));
         }
         let mut retired = None;
-        let mut claims = self.0.lock();
-        if claims.claimed.is_empty() {
-            claims.claimed.resize(partition_count, false);
-        } else if claims.claimed.len() != partition_count {
+        let mut registry = self.0.lock();
+        if registry.claimed.is_empty() {
+            registry.claimed.resize(partition_count, false);
+        } else if registry.claimed.len() != partition_count {
             return Err(DataFusionError::Internal(
                 "scan partition count changed during execution".into(),
             ));
         }
-        if claims.claimed[partition] {
+        if registry.claimed[partition] {
             // Preserve direct replay after early LIMIT cancellation or complete
             // consumption. Never split an active query or silently replace a
             // drained run before its other partitions have arrived.
-            if claims.live != 0
-                || (claims.completed
-                    && claims.count != partition_count
-                    && matches!(claims.phase, Phase::Drained))
+            if registry.live != 0
+                || (registry.completed
+                    && registry.count != partition_count
+                    && matches!(registry.phase, ScanRunPhase::Drained))
             {
                 return Err(DataFusionError::Execution(format!(
                     "Scan partition {partition} already claimed. Use reset_plan_states for independent executions"
                 )));
             }
-            claims.claimed.fill(false);
-            claims.count = 0;
-            claims.completed = false;
-            claims.delivered = false;
-            if let Phase::Paused(run) = std::mem::replace(&mut claims.phase, Phase::Unopened) {
+            registry.claimed.fill(false);
+            registry.count = 0;
+            registry.completed = false;
+            registry.delivered = false;
+            if let ScanRunPhase::Paused(run) =
+                std::mem::replace(&mut registry.phase, ScanRunPhase::Unopened)
+            {
                 retired = Some(run);
             }
         }
-        claims.claimed[partition] = true;
-        claims.count += 1;
-        let run = match &claims.phase {
-            Phase::Unopened => {
+        registry.claimed[partition] = true;
+        registry.count += 1;
+        let run = match &registry.phase {
+            ScanRunPhase::Unopened => {
                 let open = Opening::new(init());
                 let run = Arc::new(Run {
                     open,
                     state: OnceLock::new(),
                     failure: OnceLock::new(),
                 });
-                claims.phase = Phase::Active(Arc::downgrade(&run));
+                registry.phase = ScanRunPhase::Active(Arc::downgrade(&run));
                 run
             }
-            Phase::Active(run) => run.upgrade().ok_or_else(|| {
+            ScanRunPhase::Active(run) => run.upgrade().ok_or_else(|| {
                 DataFusionError::Internal("active execution lost its participants".into())
             })?,
-            Phase::Paused(run) => {
+            ScanRunPhase::Paused(run) => {
                 let run = Arc::clone(run);
-                claims.phase = Phase::Active(Arc::downgrade(&run));
+                registry.phase = ScanRunPhase::Active(Arc::downgrade(&run));
                 run
             }
-            Phase::Drained => return Ok(None),
-            Phase::Failed(err) => return Err(DataFusionError::Shared(Arc::clone(err))),
+            ScanRunPhase::Drained => return Ok(None),
+            ScanRunPhase::Failed(err) => return Err(DataFusionError::Shared(Arc::clone(err))),
         };
-        claims.live += 1;
-        drop(claims);
+        registry.live += 1;
+        drop(registry);
         if let Some(state) = retired.as_ref().and_then(|r| r.state()) {
             state.scan().cancel();
             state.finish();
@@ -267,11 +269,11 @@ impl<T: RunState> Drop for Partition<T> {
                 "aggregate partition dropped before it returned its partial state".into(),
             ));
         }
-        let mut claims = self.execution.0.lock();
-        claims.delivered |= self.delivered;
-        claims.completed |= matches!(self.disposition, Disposition::Complete);
-        claims.live -= 1;
-        if claims.live != 0 {
+        let mut registry = self.execution.0.lock();
+        registry.delivered |= self.delivered;
+        registry.completed |= matches!(self.disposition, Disposition::Complete);
+        registry.live -= 1;
+        if registry.live != 0 {
             return;
         }
         let state = self.run.state();
@@ -280,29 +282,29 @@ impl<T: RunState> Drop for Partition<T> {
         // last batch and drop its stream without ever polling EOF.
         let drained = state.map(|state| state.scan().is_drained()).transpose();
         let abandoned = matches!(drained, Ok(Some(false))) && self.run.failure.get().is_none();
-        if abandoned && claims.delivered && claims.count < claims.claimed.len() {
+        if abandoned && registry.delivered && registry.count < registry.claimed.len() {
             // An unseen local LIMIT partition can still resume this work.
-            claims.phase = Phase::Paused(Arc::clone(&self.run));
+            registry.phase = ScanRunPhase::Paused(Arc::clone(&self.run));
             return;
         }
-        claims.phase = if let Some(error) = self.run.failure.get() {
-            Phase::Failed(Arc::clone(error))
+        registry.phase = if let Some(error) = self.run.failure.get() {
+            ScanRunPhase::Failed(Arc::clone(error))
         } else if let Err(err) = drained {
-            Phase::Failed(Arc::new(vortex_to_df_err(err)))
-        } else if abandoned && !claims.delivered {
+            ScanRunPhase::Failed(Arc::new(vortex_to_df_err(err)))
+        } else if abandoned && !registry.delivered {
             // No output escaped. Let a later participant open again without
             // pinning a GET and its routes on a retained inactive plan.
-            Phase::Unopened
+            ScanRunPhase::Unopened
         } else if abandoned {
-            Phase::Failed(Arc::new(DataFusionError::Execution(
+            ScanRunPhase::Failed(Arc::new(DataFusionError::Execution(
                 "scan abandoned before exhaustion".into(),
             )))
         } else if state.is_some() {
-            Phase::Drained
+            ScanRunPhase::Drained
         } else {
-            Phase::Unopened
+            ScanRunPhase::Unopened
         };
-        drop(claims);
+        drop(registry);
         if let Some(state) = state {
             if abandoned {
                 state.scan().cancel();

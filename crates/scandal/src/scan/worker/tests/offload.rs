@@ -10,8 +10,8 @@ fn projection(order: OrderMode, values: &[i64]) -> VortexResult<ScanBuilder> {
         .map(|&v| TrackingLeaf::new(PrimitiveArray::from_iter([v]).into_array()).0)
         .collect();
     let dt = parts[0].dtype().clone();
-    let spec = ScanSpec::new(Arc::new(Blueprint::project_all(&dt, None)));
-    Scan::builder(Plan::from_partitions(dt, parts), spec, order)
+    let request = ScanRequest::new(None, crate::plan::Emit::project_all(&dt));
+    Scan::builder(Plan::from_partitions(dt, parts), request, order)
 }
 
 fn issue(worker: &mut ScanWorker) -> VortexResult<IssuedCompute> {
@@ -183,10 +183,10 @@ fn offloaded_decode_failure_is_published_before_any_suffix() -> VortexResult<()>
     let last = TrackingLeaf::new(PrimitiveArray::from_iter([22_i64]).into_array()).0;
     let dtype = last.dtype().clone();
     let first = Arc::new(Plan::Leaf(Arc::new(RejectDecode(dtype.clone()))));
-    let spec = ScanSpec::new(Arc::new(Blueprint::project_all(&dtype, None)));
+    let request = ScanRequest::new(None, crate::plan::Emit::project_all(&dtype));
     let scan = Scan::builder(
         Plan::from_partitions(dtype, vec![first, last]),
-        spec,
+        request,
         OrderMode::RowOrdered,
     )?
     .start();
@@ -221,10 +221,10 @@ fn host_completion_wakes_a_worker_parked_on_unrelated_io() -> VortexResult<()> {
         })))
     });
     let dtype = parts[0].dtype().clone();
-    let spec = ScanSpec::new(Arc::new(Blueprint::project_all(&dtype, None)));
+    let request = ScanRequest::new(None, crate::plan::Emit::project_all(&dtype));
     let scan = Scan::builder_with_scheduler(
         Plan::from_partitions(dtype, parts.into()),
-        spec,
+        request,
         Arc::clone(&scheduler),
         OrderMode::Unordered,
     )?
@@ -257,10 +257,10 @@ fn a_late_failure_cannot_reopen_terminal_input() -> VortexResult<()> {
         let first = TrackingLeaf::new(PrimitiveArray::from_iter([11_i64]).into_array()).0;
         let dtype = first.dtype().clone();
         let last = Arc::new(Plan::Leaf(Arc::new(RejectDecode(dtype.clone()))));
-        let spec = ScanSpec::new(Arc::new(Blueprint::project_all(&dtype, None)));
+        let request = ScanRequest::new(None, crate::plan::Emit::project_all(&dtype));
         let scan = Scan::builder(
             Plan::from_partitions(dtype, vec![first, last]),
-            spec,
+            request,
             OrderMode::Unordered,
         )?
         .with_row_limit(1)
@@ -323,10 +323,10 @@ impl crate::scan::WorkerExecutor for CancelAtDispatch<'_> {
 #[test]
 fn inline_dispatch_obeys_the_same_cancellation_as_offload() -> VortexResult<()> {
     let dtype = DType::Primitive(PType::I64, Nullability::NonNullable);
-    let spec = ScanSpec::new(Arc::new(Blueprint::project_all(&dtype, None)));
+    let request = ScanRequest::new(None, crate::plan::Emit::project_all(&dtype));
     let scan = Scan::builder(
         Arc::new(Plan::Leaf(Arc::new(RejectDecode(dtype)))),
-        spec,
+        request,
         OrderMode::Unordered,
     )?
     .start();
@@ -346,13 +346,13 @@ fn final_limit_batch_releases_undispatched_grants_without_repoll() -> VortexResu
         .map(|v| TrackingLeaf::new(PrimitiveArray::from_iter([v]).into_array()).0)
         .collect::<Vec<_>>();
     let dtype = groups[0].dtype().clone();
-    let spec = ScanSpec::new(Arc::new(Blueprint::project_all(&dtype, None)));
+    let request = ScanRequest::new(None, crate::plan::Emit::project_all(&dtype));
     let root = Arc::new(Plan::Lazy(Arc::new(QueryRecordingLazyFile {
         inner: Plan::from_partitions(dtype.clone(), groups),
         dtype,
         recorded_filters: Arc::default(),
     })));
-    let scan = Scan::builder(root, spec, OrderMode::Unordered)?
+    let scan = Scan::builder(root, request, OrderMode::Unordered)?
         .with_row_limit(1)
         .with_options(ScanOptions::new().with_max_scan_lazy_scouts(1))
         .start();

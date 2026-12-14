@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 /// (DataFusion `MetricsSet`, DuckDB `TableFunction` profiling, ClickHouse `ProfileEvents`).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct HostScanTelemetry {
-    /// Zones pruned in 0 leaf I/O by static Stage-1 `Blueprint` conjuncts.
+    /// Zones pruned in 0 leaf I/O by static Stage-1 `ScanProgram` conjuncts.
     pub zones_pruned_static: u64,
     /// Zones pruned mid-scan in 0 leaf I/O by runtime [`super::DynamicFilter`] pushdown.
     pub zones_pruned_dynamic: u64,

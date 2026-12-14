@@ -41,10 +41,11 @@ use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use roaring::RoaringTreemap;
 use rustc_hash::{FxHashMap, FxHashSet};
 use scandal::budget::SegmentBudget;
-use scandal::compile::{Blueprint, ZoneStats};
-use scandal::format::{FileFormat, ScanNeeds, ScanSpec, ScanTuning};
+use scandal::compile::ZoneStats;
+use scandal::format::{FileFormat, LayoutHints, LayoutRequirements};
 use scandal::host::HostIoDriver;
 use scandal::io::{PhysicalRead, ReadBatchBuilder, ReadBatchStep, ReadTarget};
+use scandal::operator::scan::ScanRequest;
 use scandal::plan::{
     AggRequest, AggregateFnRef, BoundExpression, DynamicExpression, DynamicExpressionOptions,
     DynamicExpressionSource, EvalCx, FieldMaskOps, FieldPath, LazyNode, LeafNode, ReadBuffers,
@@ -91,8 +92,8 @@ async fn open_projected(
     format: &dyn FileFormat,
     obj_id: ObjectId,
     cols: &ColMask,
-    needs: ScanNeeds,
-    tuning: ScanTuning,
+    requirements: LayoutRequirements,
+    hints: LayoutHints,
     io: &mut IoCx<'_>,
 ) -> vortex::error::VortexResult<Arc<Plan>> {
     let spec = io
@@ -103,11 +104,9 @@ async fn open_projected(
         format,
         &spec,
         |dtype| {
-            Ok(
-                ScanSpec::new(Arc::new(Blueprint::compile(dtype, None, cols.clone())?))
-                    .with_needs(needs)
-                    .with_tuning(tuning),
-            )
+            Ok(ScanRequest::project_columns(dtype, None, cols.clone())?
+                .with_requirements(requirements)
+                .with_hints(hints))
         },
         io,
     )
@@ -115,11 +114,11 @@ async fn open_projected(
     Ok(plan)
 }
 
-/// [`ScanTuning`] asking for `rows`-row morsels.
-fn morsels_of(rows: u64) -> ScanTuning {
-    ScanTuning {
+/// [`LayoutHints`] asking for `rows`-row morsels.
+fn morsels_of(rows: u64) -> LayoutHints {
+    LayoutHints {
         target_morsel_rows: Some(rows),
-        ..ScanTuning::default()
+        ..LayoutHints::default()
     }
 }
 
@@ -456,7 +455,7 @@ async fn bench_host_shape_nvme(
                     &format,
                     obj_id,
                     &proj_mask,
-                    ScanNeeds::default(),
+                    LayoutRequirements::default(),
                     morsels_of(65_536),
                     &mut io_cx,
                 )
@@ -473,7 +472,7 @@ async fn bench_host_shape_nvme(
                     &format,
                     obj_id,
                     &proj_mask,
-                    ScanNeeds::default(),
+                    LayoutRequirements::default(),
                     morsels_of(65_536),
                     &mut io_cx,
                 )
@@ -511,10 +510,10 @@ async fn bench_host_shape_nvme(
             }));
         }
 
-        let bp = Arc::new(Blueprint::compile(plan.dtype(), None, proj_mask.clone())?);
+        let request = ScanRequest::project_columns(plan.dtype(), None, proj_mask.clone())?;
         let scan = Arc::new(Scan::open_with_scheduler(
             plan,
-            ScanSpec::new(bp),
+            request,
             Arc::clone(&scheduler),
             OrderMode::Unordered,
         )?);
@@ -1022,13 +1021,13 @@ async fn bench_dynamic_filter_case(
             let scope = scheduler.scope();
             let mut sess = scope.session();
             let format = ParquetFormat::new(session.clone());
-            let needs = ScanNeeds {
+            let requirements = LayoutRequirements {
                 dynamic_zone_cols: if publish_dynamic {
                     vec![FieldId(0)]
                 } else {
                     Vec::new()
                 },
-                ..ScanNeeds::default()
+                ..LayoutRequirements::default()
             };
             let mut fut = Box::pin(async {
                 let mut io_cx = IoCx::new(&scope, &mut sess);
@@ -1036,7 +1035,7 @@ async fn bench_dynamic_filter_case(
                     &format,
                     obj_id,
                     &proj_mask,
-                    needs,
+                    requirements,
                     morsels_of(100_000),
                     &mut io_cx,
                 )
@@ -1102,14 +1101,10 @@ async fn bench_dynamic_filter_case(
         } else {
             None
         };
-        let bp = Arc::new(Blueprint::compile(
-            plan.dtype(),
-            dyn_filter,
-            proj_mask.clone(),
-        )?);
+        let request = ScanRequest::project_columns(plan.dtype(), dyn_filter, proj_mask.clone())?;
         let scan = Arc::new(Scan::open_with_scheduler(
             plan,
-            ScanSpec::new(bp),
+            request,
             Arc::clone(&scheduler),
             OrderMode::Unordered,
         )?);
@@ -1216,13 +1211,9 @@ async fn open_vortex_zoned_plan_sans_io(
     let mut open_fut = Box::pin(async {
         let mut io_cx = IoCx::new(&scope, &mut sess);
         let node = VortexFileNode::open(&spec, session.clone(), &mut io_cx).await?;
-        let request = ScanSpec::new(Arc::new(Blueprint::compile(
-            node.dtype(),
-            None,
-            ColMask::all(),
-        )?))
-        .with_tuning(morsels_of(if is_cloud { 65_536 } else { 8_192 }))
-        .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
+        let request = ScanRequest::project_columns(node.dtype(), None, ColMask::all())?
+            .with_hints(morsels_of(if is_cloud { 65_536 } else { 8_192 }))
+            .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
         let plan = node.expand(&request, &mut io_cx).await?;
         Ok::<_, vortex::error::VortexError>((node.footer().clone(), plan))
     });
@@ -1449,7 +1440,7 @@ async fn bench_row_limit_case(
                     &format,
                     obj_id,
                     &proj_mask,
-                    ScanNeeds::default(),
+                    LayoutRequirements::default(),
                     morsels_of(8_192),
                     &mut io_cx,
                 )
@@ -1466,7 +1457,7 @@ async fn bench_row_limit_case(
                     &format,
                     obj_id,
                     &proj_mask,
-                    ScanNeeds::default(),
+                    LayoutRequirements::default(),
                     morsels_of(if row_limit.is_some() { 8_192 } else { 65_536 }),
                     &mut io_cx,
                 )
@@ -1491,13 +1482,9 @@ async fn bench_row_limit_case(
         } else {
             OrderMode::Unordered
         };
-        let bp = Arc::new(Blueprint::compile(plan.dtype(), None, proj_mask.clone())?);
-        let mut builder = Scan::builder_with_scheduler(
-            plan,
-            ScanSpec::new(bp),
-            Arc::clone(&scheduler),
-            order_mode,
-        )?;
+        let request = ScanRequest::project_columns(plan.dtype(), None, proj_mask.clone())?;
+        let mut builder =
+            Scan::builder_with_scheduler(plan, request, Arc::clone(&scheduler), order_mode)?;
         if let Some(lim) = row_limit {
             builder = builder.with_row_limit(lim);
         }
@@ -1907,7 +1894,7 @@ async fn bench_orc_1rtt_vs_multi_rtt(
         ],
         Nullability::NonNullable,
     );
-    let bp = Arc::new(Blueprint::project_all(&orc_dtype, None));
+    let request = ScanRequest::new(None, scandal::plan::Emit::project_all(&orc_dtype));
     let mut samples = Vec::with_capacity(iters);
 
     for iter in 0..=iters {
@@ -2066,7 +2053,7 @@ async fn bench_orc_1rtt_vs_multi_rtt(
         let plan = Plan::try_from_partitions(orc_dtype.clone(), children)?;
         let scan = Arc::new(Scan::open_with_scheduler(
             plan,
-            ScanSpec::new(Arc::clone(&bp)),
+            request.clone(),
             Arc::clone(&scheduler),
             OrderMode::Unordered,
         )?);
@@ -2143,7 +2130,7 @@ async fn bench_four_format_unified_stream(
         ],
         Nullability::NonNullable,
     );
-    let bp = Arc::new(Blueprint::project_all(&orc_dtype, None));
+    let request = ScanRequest::new(None, scandal::plan::Emit::project_all(&orc_dtype));
 
     let mut samples = Vec::with_capacity(iters);
     for iter in 0..=iters {
@@ -2232,8 +2219,8 @@ async fn bench_four_format_unified_stream(
                     &vx_format,
                     vx_id,
                     &all_cols,
-                    ScanNeeds::default(),
-                    ScanTuning::default(),
+                    LayoutRequirements::default(),
+                    LayoutHints::default(),
                     &mut cx,
                 )
                 .await
@@ -2244,8 +2231,8 @@ async fn bench_four_format_unified_stream(
                     &pq_format,
                     pq_id,
                     &all_cols,
-                    ScanNeeds::default(),
-                    ScanTuning::default(),
+                    LayoutRequirements::default(),
+                    LayoutHints::default(),
                     &mut cx,
                 )
                 .await
@@ -2256,8 +2243,8 @@ async fn bench_four_format_unified_stream(
                     &vx_format,
                     ice_id,
                     &all_cols,
-                    ScanNeeds::default(),
-                    ScanTuning::default(),
+                    LayoutRequirements::default(),
+                    LayoutHints::default(),
                     &mut cx,
                 )
                 .await
@@ -2346,7 +2333,7 @@ async fn bench_four_format_unified_stream(
 
         let scan = Arc::new(Scan::open_with_scheduler(
             unified_root,
-            ScanSpec::new(Arc::clone(&bp)),
+            request.clone(),
             Arc::clone(&scheduler),
             OrderMode::Unordered,
         )?);

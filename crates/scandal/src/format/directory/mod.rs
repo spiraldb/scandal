@@ -18,26 +18,26 @@ use crate::plan::{FileDiscovery, IoCx, LazyLayout, LazyNode, Plan, RowSequence, 
 
 /// Keeps the files a directory opens while the scan runs, so the host can hand them to later
 /// directories already open.
-pub trait KeepOpened: Send + Sync + fmt::Debug {
+pub trait FileMetadataSink: Send + Sync + fmt::Debug {
     /// `file` is reusable metadata for the file at `object`, just opened.
-    fn keep(&self, object: &ObjectSpec, file: &Arc<dyn LazyNode>);
+    fn record(&self, object: &ObjectSpec, file: &Arc<dyn LazyNode>);
 }
 
 /// How each newly opened file relates to its declared table schema.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FileSchema {
+pub enum FileSchemaPolicy {
     /// Every file must expose exactly the table type.
     Exact,
     /// Resolve fields by name, with checked widening and nullable defaults.
     Resolve,
 }
 
-impl FileSchema {
+impl FileSchemaPolicy {
     fn resolve(
         self,
         table: &DType,
         file: Arc<dyn LazyNode>,
-        retain: Option<(&dyn KeepOpened, &ObjectSpec)>,
+        retain: Option<(&dyn FileMetadataSink, &ObjectSpec)>,
     ) -> VortexResult<Arc<dyn LazyNode>> {
         let projection = match self {
             Self::Exact if file.dtype() != table => {
@@ -51,10 +51,10 @@ impl FileSchema {
         };
         // Cache only validated physical metadata. Another directory may
         // resolve this file against a different table schema.
-        if let Some((keep, object)) = retain
+        if let Some((sink, object)) = retain
             && file.is_reusable_metadata()
         {
-            keep.keep(object, &file);
+            sink.record(object, &file);
         }
         Ok(match projection {
             Some(projection) => projection.project_node(file),
@@ -73,7 +73,7 @@ pub struct Directory {
     dtype: DType,
     files: Vec<Arc<dyn LazyNode>>,
     unopened_rows: u64,
-    schema: FileSchema,
+    schema: FileSchemaPolicy,
 }
 
 impl Directory {
@@ -84,7 +84,7 @@ impl Directory {
             dtype,
             files: Vec::new(),
             unopened_rows: 0,
-            schema: FileSchema::Exact,
+            schema: FileSchemaPolicy::Exact,
         }
     }
 
@@ -93,7 +93,7 @@ impl Directory {
     #[must_use]
     pub fn resolving(dtype: DType) -> Self {
         Self {
-            schema: FileSchema::Resolve,
+            schema: FileSchemaPolicy::Resolve,
             ..Self::new(dtype)
         }
     }
@@ -179,13 +179,13 @@ struct UnopenedFile {
     dtype: DType,
     /// The rows the file is expected to hold, until it is open.
     rows: u64,
-    schema: FileSchema,
+    schema: FileSchemaPolicy,
 }
 
 impl UnopenedFile {
     async fn open_metadata(
         &self,
-        keep: Option<&dyn KeepOpened>,
+        sink: Option<&dyn FileMetadataSink>,
         io: &mut IoCx<'_>,
     ) -> VortexResult<Arc<dyn LazyNode>> {
         let descriptor;
@@ -204,7 +204,7 @@ impl UnopenedFile {
             .validate_opened()
             .map_err(|err| vortex_err!("{}: {err}", object.identity.location))?;
         self.schema
-            .resolve(&self.dtype, file, keep.map(|keep| (keep, object)))
+            .resolve(&self.dtype, file, sink.map(|sink| (sink, object)))
             .map_err(|err| vortex_err!("{}: {err}", object.identity.location))
     }
 
@@ -214,7 +214,7 @@ impl UnopenedFile {
         io: &mut IoCx<'_>,
     ) -> VortexResult<(Arc<Plan>, Option<u64>)> {
         let file = self
-            .open_metadata(request.keep_opened.as_deref(), io)
+            .open_metadata(request.file_metadata_sink.as_deref(), io)
             .await?;
         // Preserve the original physical extent for consumers collecting
         // placed parts. Open-time pruning can change the expanded length.
@@ -231,10 +231,10 @@ impl UnopenedFile {
 impl FileDiscovery for UnopenedFile {
     fn open<'a>(
         &'a self,
-        keep: Option<&'a dyn KeepOpened>,
+        sink: Option<&'a dyn FileMetadataSink>,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>> {
-        self.open_metadata(keep, io).boxed()
+        self.open_metadata(sink, io).boxed()
     }
 }
 

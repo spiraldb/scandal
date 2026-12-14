@@ -7,7 +7,7 @@ use std::sync::Arc;
 use vortex_array::dtype::DType;
 use vortex_error::VortexResult;
 
-use super::{FileFormat, FileSchema, FileSource, Layout, UnopenedFile};
+use super::{FileFormat, FileSchemaPolicy, FileSource, Layout, UnopenedFile};
 use crate::format::LayoutDemand;
 use crate::io::ObjectSpec;
 use crate::plan::{LazyNode, PartitionSource, Plan};
@@ -26,14 +26,18 @@ pub trait FileCatalog: fmt::Debug + Send + Sync + 'static {
 struct CatalogPartitions {
     catalog: Arc<dyn FileCatalog>,
     dtype: DType,
-    schema: FileSchema,
+    schema: FileSchemaPolicy,
 }
 
 impl Layout {
     /// A snapshot whose files and extents have not yet been discovered.
     /// Construction does not visit any file, even for a single-file catalog.
     #[must_use]
-    pub fn from_catalog(dtype: DType, catalog: Arc<dyn FileCatalog>, schema: FileSchema) -> Self {
+    pub fn from_catalog(
+        dtype: DType,
+        catalog: Arc<dyn FileCatalog>,
+        schema: FileSchemaPolicy,
+    ) -> Self {
         let count = catalog.file_count();
         let partitions = CatalogPartitions {
             catalog,

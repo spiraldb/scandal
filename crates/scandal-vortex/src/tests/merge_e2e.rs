@@ -65,8 +65,7 @@ use vortex_session::VortexSession;
 use crate::{
     VortexCompositeMergeExt, VortexMergeExt, VortexPassthroughWriter, VortexPlanBuilder, VortexRun,
 };
-use scandal::compile::Blueprint;
-use scandal::format::ScanSpec;
+use scandal::ScanRequest;
 use scandal::host::MemoryObjectDriver;
 use scandal::io::{
     ByteRead, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, ReadResult,
@@ -339,13 +338,9 @@ fn materialize_passthrough_for_oracle(
     objects: &FxHashMap<String, ByteBuffer>,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Vec<LsmRow>> {
-    let bp = Arc::new(Blueprint::project_all(plan.dtype(), None));
-    let scan = Scan::open_with_scheduler(
-        plan,
-        ScanSpec::new(bp),
-        Arc::clone(scheduler),
-        OrderMode::RowOrdered,
-    )?;
+    let request = ScanRequest::new(None, scandal::plan::Emit::project_all(plan.dtype()));
+    let scan =
+        Scan::open_with_scheduler(plan, request, Arc::clone(scheduler), OrderMode::RowOrdered)?;
     let mut w = scan.worker();
     let mut all_rows = Vec::new();
     loop {
@@ -426,10 +421,10 @@ fn measure_full_3file_scan_io(
     let mut total = PumpMetrics::default();
     for vr in runs {
         let plan = vr.plan_on(&scheduler)?;
-        let bp = Arc::new(Blueprint::project_all(plan.dtype(), None));
+        let request = ScanRequest::new(None, scandal::plan::Emit::project_all(plan.dtype()));
         let scan = Scan::open_with_scheduler(
             plan,
-            ScanSpec::new(bp),
+            request,
             Arc::clone(&scheduler),
             OrderMode::RowOrdered,
         )?;

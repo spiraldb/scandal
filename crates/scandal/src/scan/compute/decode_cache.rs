@@ -8,7 +8,7 @@ use vortex_array::dtype::FieldPath;
 use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_error::VortexResult;
 
-use crate::compile::Blueprint;
+use crate::compile::ScanProgram;
 use crate::io::IoRequest;
 use crate::morsel::{CanonicalSlots, ColumnCache};
 use crate::plan::{FieldId, FieldMask, LeafNode, PinnedArcKey, Plan, ReadBuffers, RowSet};
@@ -168,7 +168,7 @@ impl DecodeCache {
     #[expect(clippy::too_many_arguments)]
     pub(crate) fn collect_inputs(
         &self,
-        blueprint: Option<&Blueprint>,
+        program: Option<&ScanProgram>,
         plan: &Plan,
         rows: &RowSet,
         masks: &[FieldMask],
@@ -180,12 +180,12 @@ impl DecodeCache {
         match plan {
             Plan::Leaf(leaf) => {
                 let cached = is_root
-                    && blueprint.is_some_and(|bp| {
+                    && program.is_some_and(|program| {
                         self.col_cache
-                            .get(bp.slot_for_field_id(FieldId(0)), rows)
+                            .get(program.slot_for_field_id(FieldId(0)), rows)
                             .is_some()
                     });
-                if !cached && (blueprint.is_none() || !masks.is_empty()) && !rows.is_empty() {
+                if !cached && (program.is_none() || !masks.is_empty()) && !rows.is_empty() {
                     out.leaf(leaf.as_ref(), rows, plan_path);
                 }
                 Ok(())
@@ -196,7 +196,7 @@ impl DecodeCache {
                     *row_count,
                     masks,
                     cur_path,
-                    blueprint,
+                    program,
                 )?;
                 for group in &projected.groups {
                     if group.fields.iter().all(|field| {
@@ -207,7 +207,7 @@ impl DecodeCache {
                         continue;
                     }
                     self.collect_inputs(
-                        blueprint,
+                        program,
                         &group.plan,
                         rows,
                         &[FieldMask::All],
@@ -225,7 +225,7 @@ impl DecodeCache {
                         continue;
                     }
                     self.collect_inputs(
-                        blueprint,
+                        program,
                         child,
                         rows,
                         &field.masks,
@@ -237,7 +237,7 @@ impl DecodeCache {
                 if let Some(val_plan) = fields.validity()? {
                     let val_plan_path = plan_path.push(PlanStep::StructValidity);
                     self.collect_inputs(
-                        blueprint,
+                        program,
                         &val_plan,
                         rows,
                         &[FieldMask::All],
@@ -253,14 +253,14 @@ impl DecodeCache {
             | Plan::Indexed { data, .. }
             | Plan::Selected { data, .. }
             | Plan::Deleted { data, .. } => {
-                self.collect_inputs(blueprint, data, rows, masks, plan_path, cur_path, out)
+                self.collect_inputs(program, data, rows, masks, plan_path, cur_path, out)
             }
             Plan::RowSequence(seq) => {
                 for part in seq.selected(rows) {
                     let part = part?;
                     let child = part.materialize(None)?;
                     self.collect_inputs(
-                        blueprint,
+                        program,
                         &child,
                         &part.rows,
                         masks,
@@ -272,12 +272,12 @@ impl DecodeCache {
                 Ok(())
             }
             Plan::Dict { codes, values, .. } => {
-                if blueprint.is_some() && masks.is_empty() {
+                if program.is_some() && masks.is_empty() {
                     return Ok(());
                 }
                 let codes_path = plan_path.push(PlanStep::DictCodes);
                 self.collect_inputs(
-                    blueprint,
+                    program,
                     codes,
                     rows,
                     &[FieldMask::All],
@@ -287,7 +287,7 @@ impl DecodeCache {
                 )?;
                 let val_rows = values.dictionary_value_rows()?;
                 let values_path = plan_path.push(PlanStep::DictValues);
-                self.collect_inputs(blueprint, values, &val_rows, masks, &values_path, None, out)
+                self.collect_inputs(program, values, &val_rows, masks, &values_path, None, out)
             }
             Plan::List {
                 row_count,
@@ -305,7 +305,7 @@ impl DecodeCache {
                         let elem_masks = step_list_element_masks(masks);
                         let elem_path = plan_path.push(PlanStep::ListElements);
                         return self.collect_inputs(
-                            blueprint,
+                            program,
                             elements,
                             &elem_rows,
                             &elem_masks,
@@ -319,7 +319,7 @@ impl DecodeCache {
                 out.unresolved_list();
                 let selected = mapping.select(rows, *row_count)?;
                 ListMetadata::new(mapping, &selected, validity.as_deref())
-                    .collect(self, blueprint, plan_path, out)?;
+                    .collect(self, program, plan_path, out)?;
                 Ok(())
             }
             Plan::Nested(nested) => {

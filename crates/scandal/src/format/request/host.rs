@@ -1,0 +1,227 @@
+//! Cloneable host input, independent of physical layout and execution.
+
+use std::sync::Arc;
+
+use vortex_array::dtype::DType;
+use vortex_error::VortexResult;
+use vortex_session::VortexSession;
+
+use super::{ExpansionRequest, LayoutHints, LayoutRequirements, OpenPredicates};
+use crate::compile::ScanProgram;
+use crate::plan::{
+    AggRequest, BoundExpression, ColMask, DeleteSource, Emit, FieldId, FieldMask, FieldMaskOps,
+};
+
+/// Query semantics that survive a restart. The compiled expression tree owns
+/// every filter, output expression and projection dependency. A table type
+/// resolves names when a file exposes a different schema.
+#[derive(Clone, Debug)]
+pub struct ScanRequest {
+    pub(crate) program: Arc<ScanProgram>,
+    pub(super) table_dtype: Option<DType>,
+    /// What the engine needs of the plan: a format honours each or fails the plan.
+    pub requirements: LayoutRequirements,
+    /// How the engine would like the plan laid out: a format may ignore any of it.
+    pub hints: LayoutHints,
+    /// Rows deleted from the file by something outside it (an Iceberg deletion vector, say), as
+    /// node row ordinals: row `n` is the `n`th row of [`LazyNode::row_count`].
+    ///
+    /// A format applies them to whatever part of the file it plans, wrapping each chunk it keeps
+    /// in a [`crate::plan::Plan::Deleted`] over [`ChunkDeletes`] so pruning still works. A format
+    /// that cannot place its chunks in file rows must fail the plan rather than ignore them.
+    ///
+    /// [`LazyNode::row_count`]: crate::plan::LazyNode::row_count
+    /// [`ChunkDeletes`]: crate::plan::ChunkDeletes
+    pub deletes: Option<Arc<dyn DeleteSource>>,
+}
+
+/// Expert callers that already inspected or transformed a compiled program
+/// can reuse it without recompiling. Normal hosts use [ScanRequest::new].
+impl From<Arc<ScanProgram>> for ScanRequest {
+    fn from(program: Arc<ScanProgram>) -> Self {
+        Self {
+            program,
+            table_dtype: None,
+            requirements: LayoutRequirements::default(),
+            hints: LayoutHints::default(),
+            deletes: None,
+        }
+    }
+}
+
+impl ScanRequest {
+    /// Compile once with the default expression rules. Clones share the
+    /// compiled program and its dynamic inputs, with independent layout options.
+    ///
+    /// ```
+    /// use scandal::{Layout, OrderMode};
+    /// use scandal::operator::scan::{PreparedScan, ScanRequest};
+    /// use scandal::plan::{BoundExpression, Emit};
+    /// use vortex_error::VortexResult;
+    ///
+    /// fn prepare(layout: &Layout, filter: Option<BoundExpression>, emit: Emit)
+    ///     -> VortexResult<PreparedScan>
+    /// {
+    ///     layout.prepare(ScanRequest::new(filter, emit), OrderMode::Unordered)
+    /// }
+    /// ```
+    #[must_use]
+    pub fn new(filter: Option<BoundExpression>, emit: Emit) -> Self {
+        Self::from(Arc::new(ScanProgram::compile_emit(filter, emit)))
+    }
+
+    /// Compile with extension rules registered on this session. Execution
+    /// resources arrive at start. The planner captures predicates on demand.
+    #[must_use]
+    pub fn new_with_session(
+        filter: Option<BoundExpression>,
+        emit: Emit,
+        session: &VortexSession,
+    ) -> Self {
+        Self::from(Arc::new(ScanProgram::compile_emit_with_session(
+            filter, emit, session,
+        )))
+    }
+
+    /// Preserve explicit input column masks when deriving a projection.
+    pub fn project_columns(
+        dtype: &DType,
+        filter: Option<BoundExpression>,
+        columns: ColMask,
+    ) -> VortexResult<Self> {
+        Ok(Self::from(Arc::new(ScanProgram::compile(
+            dtype, filter, columns,
+        )?)))
+    }
+
+    /// Preserve explicit nested field masks when deriving a projection.
+    pub fn project_masks(
+        dtype: &DType,
+        filter: Option<BoundExpression>,
+        masks: &[FieldMask],
+    ) -> VortexResult<Self> {
+        Ok(Self::from(Arc::new(ScanProgram::compile_masks(
+            dtype, filter, masks,
+        )?)))
+    }
+
+    /// Permit arbitrary merge order only for measures the host accepts under
+    /// all evaluation trees, including combinations of metadata and decoded rows.
+    #[must_use]
+    pub fn with_reorderable_aggregates(mut self, accepts: impl Fn(&AggRequest) -> bool) -> Self {
+        Arc::make_mut(&mut self.program).set_reorderable_aggregates(accepts);
+        self
+    }
+
+    /// Allow skipping unselective dynamic filters when the host rechecks them.
+    #[must_use]
+    pub fn with_skip_unselective_dynamic(mut self, enabled: bool) -> Self {
+        Arc::make_mut(&mut self.program).set_skip_unselective_dynamic(enabled);
+        self
+    }
+
+    /// The normalized output, including any scalar or grouped measures.
+    #[must_use]
+    pub fn emit(&self) -> &Emit {
+        self.program.emit()
+    }
+
+    /// Batch schema for a producing scan. Scalar reductions return no batches.
+    #[must_use]
+    pub fn expected_output_dtype(&self) -> Option<DType> {
+        self.program.expected_output_dtype()
+    }
+
+    /// Input columns needed to decode this output after filtering.
+    #[must_use]
+    pub fn decode_columns(&self) -> &ColMask {
+        self.program
+            .masks()
+            .decode_cols(self.program.is_aggregate())
+    }
+
+    /// Top-level columns referenced by dynamic filter conjuncts. Hosts can
+    /// request per-zone statistics on these columns before expansion.
+    #[must_use]
+    pub fn dynamic_filter_columns(&self) -> Vec<FieldId> {
+        let dtype = self.program.root_dtype().or(self.table_dtype.as_ref());
+        let mut columns = Vec::new();
+        for (conjunct, update) in self
+            .program
+            .conjuncts()
+            .iter()
+            .zip(self.program.dyn_updates().iter())
+        {
+            if update.is_none() {
+                continue;
+            }
+            if let Some(ids) = conjunct.filter_cols.indices() {
+                columns.extend_from_slice(ids);
+            } else if let Some(dtype) = dtype {
+                let masks = conjunct.filter_cols.to_field_masks(dtype);
+                columns.extend(
+                    FieldMaskOps::resolve_struct_indices(dtype, &masks)
+                        .into_iter()
+                        .map(FieldId),
+                );
+            }
+        }
+        columns.sort_unstable();
+        columns.dedup();
+        columns
+    }
+
+    /// Resolve the compiled dependencies against a table schema before file expansion.
+    #[must_use]
+    pub fn with_table_dtype(mut self, dtype: DType) -> Self {
+        self.table_dtype = Some(dtype);
+        self
+    }
+
+    /// Replaces what the request needs of the plan.
+    #[must_use]
+    pub fn with_requirements(mut self, requirements: LayoutRequirements) -> Self {
+        self.requirements = requirements;
+        self
+    }
+
+    /// Replaces how the request would like the plan laid out.
+    #[must_use]
+    pub fn with_hints(mut self, hints: LayoutHints) -> Self {
+        self.hints = hints;
+        self
+    }
+
+    /// Deletes `deletes`, in file row ordinals, from the planned file.
+    #[must_use]
+    pub fn with_deletes(mut self, deletes: Arc<dyn DeleteSource>) -> Self {
+        self.deletes = Some(deletes);
+        self
+    }
+
+    /// Snapshot predicates for a standalone format operation, outside a scan.
+    /// Reuse the result for every file in the operation. Call again to see
+    /// later dynamic updates. Regular scans capture their own generations.
+    #[must_use]
+    pub fn for_expansion(&self, session: &VortexSession) -> ExpansionRequest {
+        let mut expansion = self.clone().for_execution(session);
+        expansion.open = OpenPredicates::snapshot(&self.program, session);
+        expansion
+    }
+
+    /// Workers bind the open predicates when planning the first region
+    /// of a generation. Do not read a live predicate just to discard it.
+    pub(crate) fn for_execution(self, session: &VortexSession) -> ExpansionRequest {
+        ExpansionRequest {
+            require_field_tables: false,
+            open: None,
+            session: session.clone(),
+            request: self,
+            demand: None,
+            bound_merges: None,
+            file_metadata_sink: None,
+            index_probes: None,
+            pruned: None,
+        }
+    }
+}

@@ -16,8 +16,8 @@ use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
-use scandal::compile::Blueprint;
-use scandal::format::ScanSpec;
+use scandal::ScanRequest;
+use scandal::compile::ScanProgram;
 use scandal::io::IoRequest;
 use scandal::plan::{
     AggRequest, AggregateFnRef, AggregateFnVTableExt, EvalCx, FieldId, FieldMask, FieldMaskOps,
@@ -199,7 +199,7 @@ fn check_min_max(plan: Arc<Plan>) -> VortexResult<()> {
 
 fn check_aggregates(plan: Arc<Plan>, measure: AggregateFnRef, expected: i64) -> VortexResult<()> {
     let dtype = plan.dtype();
-    let query = Blueprint::compile_aggregates(
+    let query = ScanProgram::compile_aggregates(
         None,
         vec![
             AggRequest::row_count(),
@@ -222,8 +222,12 @@ fn check_aggregates(plan: Arc<Plan>, measure: AggregateFnRef, expected: i64) -> 
     Ok(())
 }
 
-fn run_aggregates(plan: Arc<Plan>, query: Blueprint) -> VortexResult<Vec<Scalar>> {
-    let scan = Scan::open(plan, ScanSpec::new(Arc::new(query)), OrderMode::Unordered)?;
+fn run_aggregates(plan: Arc<Plan>, query: ScanProgram) -> VortexResult<Vec<Scalar>> {
+    let scan = Scan::open(
+        plan,
+        ScanRequest::from(Arc::new(query)),
+        OrderMode::Unordered,
+    )?;
     let mut worker = scan.worker();
     for _ in 0..256 {
         if matches!(worker.step()?, WorkerProgress::Done) {
@@ -260,9 +264,13 @@ fn partial_windows_follow_each_measures_own_residual_selection() -> VortexResult
         )?,
     ];
     let mut merged = ScanAggState::try_new(&requests)?;
-    let query = Blueprint::compile_aggregates(None, requests);
-    let scan = Scan::builder(plan, ScanSpec::new(Arc::new(query)), OrderMode::Unordered)?
-        .start_partials(NonZeroUsize::MIN)?;
+    let query = ScanProgram::compile_aggregates(None, requests);
+    let scan = Scan::builder(
+        plan,
+        ScanRequest::from(Arc::new(query)),
+        OrderMode::Unordered,
+    )?
+    .start_partials(NonZeroUsize::MIN)?;
     let mut worker = scan.worker();
     let mut ctx = ExecutionCtx::new(scan.session().clone());
     let mut batches = 0;
@@ -537,7 +545,7 @@ fn a_complete_sum_column_must_not_hide_intermediate_overflow() -> VortexResult<(
             vec![AggRequest::row_count(), sum.clone(), max.clone()],
         ] {
             let measures = requests.len();
-            let query = Blueprint::compile_aggregates(None, requests);
+            let query = ScanProgram::compile_aggregates(None, requests);
             let result = run_aggregates(Arc::clone(&plan), query);
             let Err(err) = result else {
                 vortex_bail!("{source}, {measures} measures hid signed SUM overflow: {result:?}")

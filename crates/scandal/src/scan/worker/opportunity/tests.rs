@@ -1,6 +1,6 @@
 use super::*;
+use crate::ScanRequest;
 use crate::budget::SegmentBudget;
-use crate::format::ScanSpec;
 use crate::io::{
     ByteRead, DeviceId, IoLimits, IoScheduler, MemoryPlacement, ObjectSpec, ReadResult, ReadTarget,
 };
@@ -102,10 +102,7 @@ fn cold_field_pricing_respects_physical_schema_placement_and_in_flight_reads() -
     };
     let scan = Scan::open_with_scheduler(
         Arc::new(plan([read; 2], true)),
-        ScanSpec::new(Arc::new(Blueprint::project_all(
-            &table,
-            Some(filter.clone()),
-        ))),
+        ScanRequest::new(Some(filter.clone()), crate::plan::Emit::project_all(&table)),
         Arc::clone(&scheduler),
         OrderMode::Unordered,
     )?;

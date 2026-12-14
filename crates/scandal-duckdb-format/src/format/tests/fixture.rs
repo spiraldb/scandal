@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
 use bytes::Bytes;
-use scandal::compile::Blueprint;
-use scandal::format::{ExpansionRequest, FileFormat, ScanSpec};
+use scandal::ScanRequest;
+use scandal::format::{ExpansionRequest, FileFormat};
 use scandal::host::{HostIoDriver, MemoryObjectDriver};
 use scandal::io::{IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
 use scandal::plan::LazyNode;
@@ -145,12 +145,12 @@ impl Fixture {
     pub(super) fn scan(
         &self,
         plan: Arc<Plan>,
-        blueprint: Arc<Blueprint>,
+        host_request: ScanRequest,
     ) -> VortexResult<Vec<Row>> {
         let session = DuckDbSession::new();
         let scan = Scan::builder_with_scheduler(
             plan,
-            ScanSpec::new(blueprint),
+            host_request,
             Arc::clone(&self.scheduler),
             OrderMode::RowOrdered,
         )?
@@ -218,13 +218,13 @@ pub(super) fn col(dtype: &DType, name: &str) -> BoundExpression {
     bound::col(name, dtype.clone())
 }
 
-pub(super) fn blueprint(
+pub(super) fn build_request(
     dtype: &DType,
     filter: Option<BoundExpression>,
-) -> VortexResult<Arc<Blueprint>> {
-    Ok(Arc::new(Blueprint::compile(
+) -> VortexResult<ScanRequest> {
+    ScanRequest::project_columns(
         dtype,
         filter,
         ColMask::from_indices((0..COLUMNS.len()).map(FieldId).collect()),
-    )?))
+    )
 }

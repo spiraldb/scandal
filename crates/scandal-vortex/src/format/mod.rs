@@ -269,8 +269,8 @@ impl<'a> VortexScanParams<'a> {
     /// carries no [`LayoutDemand`].
     #[must_use]
     pub fn for_request(request: &'a ExpansionRequest, dtype: &DType) -> Self {
-        let (needs, tuning) = (request.needs(), request.tuning());
-        let one_zone_per_morsel = request.ranks_dynamic_zones() || needs.ordered.is_some();
+        let (requirements, hints) = (request.requirements(), request.hints());
+        let one_zone_per_morsel = request.ranks_dynamic_zones() || requirements.ordered.is_some();
         let prune = request.allows_open_pruning();
         Self {
             static_conjuncts: if prune {
@@ -280,12 +280,12 @@ impl<'a> VortexScanParams<'a> {
             },
             open_conjuncts: if prune { request.open_conjuncts() } else { &[] },
             has_open_dynamic_conjuncts: prune && request.has_open_dynamic_conjuncts(),
-            dynamic_zone_cols: &needs.dynamic_zone_cols,
+            dynamic_zone_cols: &requirements.dynamic_zone_cols,
             demand: Some(request.demand_for(dtype)),
-            target_morsel_rows: tuning.target_morsel_rows,
-            prefer_natural_chunks: tuning.target_morsel_rows.is_none() && !one_zone_per_morsel,
+            target_morsel_rows: hints.target_morsel_rows,
+            prefer_natural_chunks: hints.target_morsel_rows.is_none() && !one_zone_per_morsel,
             one_zone_per_morsel,
-            expected_workers: tuning.expected_workers,
+            expected_workers: hints.expected_workers,
             deletes: request.deletes(),
         }
     }
@@ -303,7 +303,7 @@ impl VortexFileNode {
             let mut params = VortexScanParams::for_request(request, self.dtype());
             // An ordered scan over fine zones gets one morsel per zone of the key's zone map,
             // so each morsel lines up with the zone statistics `zone_aggregates` answers from.
-            if let Some(ordered) = request.needs().ordered
+            if let Some(ordered) = request.requirements().ordered
                 && ordered.fine_zones
                 && params.target_morsel_rows.is_none()
                 && let Some(zone_len) = self.zone_len(ordered.column)

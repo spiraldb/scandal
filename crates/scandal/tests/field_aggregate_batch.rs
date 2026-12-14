@@ -14,8 +14,8 @@ use vortex_array::scalar::Scalar;
 use vortex_array::{ArrayRef, IntoArray};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
-use scandal::compile::Blueprint;
-use scandal::format::ScanSpec;
+use scandal::ScanRequest;
+use scandal::compile::ScanProgram;
 use scandal::io::IoRequest;
 use scandal::plan::{
     AggRequest, AggregateFnVTableExt, EvalCx, FieldId, FieldMask, FieldMaskOps, FieldTable, IoCx,
@@ -179,10 +179,10 @@ fn missing_or_unindexed_sibling_does_not_force_a_covered_column_read() -> Vortex
                 ],
             }),
         };
-        let query = Blueprint::compile_aggregates(None, requests);
+        let query = ScanProgram::compile_aggregates(None, requests);
         let scan = Scan::open(
             Arc::new(plan),
-            ScanSpec::new(Arc::new(query)),
+            ScanRequest::from(Arc::new(query)),
             OrderMode::Unordered,
         )?;
         let mut worker = scan.worker();

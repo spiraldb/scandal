@@ -23,7 +23,7 @@ impl ScanWorker {
         admission.admits(step)?;
         if purpose == Purpose::Overlap
             && let Some(ordinal_count) = ordinal_count
-            && !self.shared.frontier.has_discovery()
+            && !self.registration.frontier.has_discovery()
             && turn.local_share_used(
                 ordinal_count,
                 peers,
@@ -43,14 +43,14 @@ impl ScanWorker {
         mut purpose: Purpose,
         stop: &mut AdmissionStop,
     ) -> VortexResult<bool> {
-        let Some(buffer) = self.shared.output.order_buffer() else {
+        let Some(buffer) = self.registration.output.order_buffer() else {
             return Ok(false);
         };
         // The frontier invokes the admission check under its own lock.
         // Snapshot advisory membership before entering that transaction.
-        let peers = self.shared.peers();
+        let peers = self.registration.peers();
         let Some((work, file_permit, discovery_guard)) =
-            self.shared
+            self.registration
                 .frontier
                 .take_prefix(|start, step, ordinal_count| {
                     let expected = buffer.admit_child(start)?;
@@ -90,7 +90,8 @@ impl ScanWorker {
         admitted: usize,
         purpose: Purpose,
     ) -> VortexResult<bool> {
-        let Some((file_permit, discovery_guard)) = self.shared.frontier.begin_child(run, admitted)
+        let Some((file_permit, discovery_guard)) =
+            self.registration.frontier.begin_child(run, admitted)
         else {
             return Ok(false);
         };
@@ -114,7 +115,7 @@ impl ScanWorker {
                 *stop = AdmissionStop::FileGrant;
                 return Ok(false);
             }
-            let Some(claim) = self.shared.frontier.discover_metadata() else {
+            let Some(claim) = self.registration.frontier.discover_metadata() else {
                 *stop = AdmissionStop::AwaitFeedback;
                 return Ok(false);
             };
@@ -141,7 +142,7 @@ impl ScanWorker {
             )?;
             return Ok(true);
         }
-        match self.shared.frontier.discover(allow_file) {
+        match self.registration.frontier.discover(allow_file) {
             DiscoveryResult::Empty => Ok(false),
             DiscoveryResult::Blocked => {
                 *stop = AdmissionStop::FileGrant;
@@ -182,14 +183,14 @@ impl ScanWorker {
         // A provisional reservation belongs to the claim until the physical
         // boundary is known. The run can only supply an inherited file permit.
         let mut subtree_context = run.child_context(child.physical_index, child.row_placement);
-        if self.shared.output.order_buffer().is_some() {
+        if self.registration.output.order_buffer().is_some() {
             let mut next = child.row_placement.delivery().end;
             if let Some(gap) = run.gap_after(ordinal) {
                 debug_assert_eq!(gap.start, next);
                 next = gap.end;
-                self.shared.output.mark_pruned(gap);
+                self.registration.output.mark_pruned(gap);
             }
-            self.shared.frontier.advance_prefix(run, next);
+            self.registration.frontier.advance_prefix(run, next);
         }
         // Exact empty seams retire the ordinal. An estimate of zero
         // remains discoverable, including below a known nonempty seam.
@@ -199,7 +200,7 @@ impl ScanWorker {
         let mut satisfaction_by_slot = run.satisfaction_by_slot.clone();
         let mut selection = child.selection(&mut subtree_context, &mut satisfaction_by_slot)?;
         if !self.recheck_subtree(&mut subtree_context, &mut selection)? {
-            self.shared
+            self.registration
                 .output
                 .mark_pruned(child.row_placement.delivery());
             return Ok(true);

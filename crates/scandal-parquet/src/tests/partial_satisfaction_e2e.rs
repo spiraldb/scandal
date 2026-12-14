@@ -27,8 +27,8 @@ use parquet::arrow::ArrowWriter;
 use parquet::basic::Compression;
 use parquet::file::metadata::{PageIndexPolicy, ParquetMetaDataReader};
 use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersion};
-use scandal::compile::Blueprint;
-use scandal::format::ScanSpec;
+use scandal::ScanRequest;
+use scandal::compile::ScanProgram;
 use scandal::host::{HostIoDriver, MemoryObjectDriver};
 use scandal::io::{
     ByteRead, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, PhysicalRead,
@@ -211,7 +211,7 @@ mod tests {
                 bound::col("filter_col", probe_dt.clone()),
                 bound::lit(50_i64),
             );
-            let bp_probe = Blueprint::compile(
+            let program_probe = ScanProgram::compile(
                 &probe_dt,
                 Some(pred_probe),
                 ColMask::from_indices(vec![FieldId(1)]),
@@ -222,7 +222,7 @@ mod tests {
             drive_open(
                 &sched1,
                 &pq_bytes,
-                builder.open_pruned(file_len, &needed_all, bp_probe.conjuncts(), &mut io_cx),
+                builder.open_pruned(file_len, &needed_all, program_probe.conjuncts(), &mut io_cx),
             )?
         };
 
@@ -231,7 +231,7 @@ mod tests {
             bound::col("filter_col", schema_dt.clone()),
             bound::lit(50_i64),
         );
-        let bp1 = Arc::new(Blueprint::compile(
+        let program1 = Arc::new(ScanProgram::compile(
             &schema_dt,
             Some(pred1),
             ColMask::from_indices(vec![FieldId(1)]),
@@ -239,7 +239,7 @@ mod tests {
 
         let scan1 = Scan::open_with_scheduler(
             plan1,
-            ScanSpec::new(bp1),
+            ScanRequest::from(program1),
             Arc::clone(&sched1),
             OrderMode::RowOrdered,
         )?;
@@ -309,7 +309,7 @@ mod tests {
             bound::col("filter_col", schema_dt.clone()),
             bound::lit(50_i64),
         );
-        let bp2 = Arc::new(Blueprint::compile(
+        let program2 = Arc::new(ScanProgram::compile(
             &schema_dt,
             Some(pred2),
             ColMask::from_indices(vec![FieldId(0), FieldId(1)]),
@@ -325,13 +325,13 @@ mod tests {
             drive_open(
                 &sched2,
                 &pq_bytes,
-                builder.open_pruned(file_len, &needed_all, bp2.conjuncts(), &mut io_cx),
+                builder.open_pruned(file_len, &needed_all, program2.conjuncts(), &mut io_cx),
             )?
         };
 
         let scan2 = Scan::open_with_scheduler(
             plan2,
-            ScanSpec::new(bp2),
+            ScanRequest::from(program2),
             Arc::clone(&sched2),
             OrderMode::RowOrdered,
         )?;

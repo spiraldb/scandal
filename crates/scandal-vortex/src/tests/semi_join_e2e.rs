@@ -58,8 +58,7 @@ use crate::{
     VortexCompositeSortedProbeExt, VortexPlanBuilder, VortexRun, VortexSemiJoinZones,
     VortexSortedProbeExt,
 };
-use scandal::compile::Blueprint;
-use scandal::format::ScanSpec;
+use scandal::ScanRequest;
 use scandal::io::{ByteRead, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, ReadResult};
 use scandal::kernel::{
     CompositeKeySpec, NullsOrder, RowKey, SortDirection, SortKeyColumn, SortOrder, ZoneKeySpan,
@@ -218,13 +217,9 @@ fn measure_full_scan_io(
     let (scheduler, file, mut io_stats) =
         open_vortex_uncoalesced(session, file_bytes, Some(ZONE_ROWS as u64))?;
     let plan = file.plan_on(&scheduler)?;
-    let bp = Arc::new(Blueprint::compile(plan.dtype(), None, proj_cols)?);
-    let scan = Scan::open_with_scheduler(
-        plan,
-        ScanSpec::new(bp),
-        Arc::clone(&scheduler),
-        OrderMode::Unordered,
-    )?;
+    let request = ScanRequest::project_columns(plan.dtype(), None, proj_cols)?;
+    let scan =
+        Scan::open_with_scheduler(plan, request, Arc::clone(&scheduler), OrderMode::Unordered)?;
     let mut worker = scan.worker();
     let mut total_rows = 0usize;
     loop {

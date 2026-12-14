@@ -1,5 +1,5 @@
 use super::*;
-use crate::format::ScanNeeds;
+use crate::format::LayoutRequirements;
 use crate::plan::RowSequence;
 use crate::scan::{InlineExecutor, PartitionRun, WorkerProgress};
 
@@ -51,8 +51,8 @@ fn leaf(values: &[i64]) -> Arc<Plan> {
     TrackingLeaf::new(PrimitiveArray::from_iter(values.iter().copied()).into_array()).0
 }
 
-fn request(plan: &Plan) -> ScanSpec {
-    ScanSpec::new(Arc::new(Blueprint::project_all(plan.dtype(), None)))
+fn request(plan: &Plan) -> ScanRequest {
+    ScanRequest::new(None, crate::plan::Emit::project_all(plan.dtype()))
 }
 
 fn values(scan: &Scan) -> VortexResult<Vec<i64>> {
@@ -112,9 +112,9 @@ fn deferred_positions_are_rejected_before_discovery() {
             OrderMode::Reverse,
             OrderMode::Unordered,
         ] {
-            let req = request(&input).with_needs(ScanNeeds {
+            let req = request(&input).with_requirements(LayoutRequirements {
                 row_address: matches!(mode, OrderMode::Unordered),
-                ..ScanNeeds::default()
+                ..LayoutRequirements::default()
             });
             let Err(error) = Scan::open(input.clone(), req, mode) else {
                 panic!("assigned a position in a deferred directory")
@@ -161,9 +161,13 @@ fn count_cannot_skip_an_unplaced_dictionary_codes_domain() {
         true,
         ShareId(1),
     ));
-    let count = Blueprint::compile_aggregates(None, vec![AggRequest::row_count()]);
-    let scan = Scan::open(input, ScanSpec::new(Arc::new(count)), OrderMode::Unordered)
-        .expect("valid scan");
+    let count = ScanProgram::compile_aggregates(None, vec![AggRequest::row_count()]);
+    let scan = Scan::open(
+        input,
+        ScanRequest::from(Arc::new(count)),
+        OrderMode::Unordered,
+    )
+    .expect("valid scan");
     let Err(error) = collect_all_batches(&scan) else {
         panic!("COUNT(*) accepted an estimated zero for dictionary codes")
     };
@@ -357,8 +361,8 @@ impl PartitionIndex for SparseSplit {
 #[test]
 fn split_preserves_row_addresses_across_omitted_children() -> VortexResult<()> {
     let data = Plan::from_partition_source(Arc::new(SparseSplit(leaf(&[1, 2, 3, 4]))));
-    let blueprint =
-        Blueprint::compile_emit(None, Emit::Project(test_row_idx_expr().bind(data.dtype())?));
+    let program =
+        ScanProgram::compile_emit(None, Emit::Project(test_row_idx_expr().bind(data.dtype())?));
     let root = Arc::new(Plan::Selected {
         data,
         restriction: crate::RowRestriction::Include(RowSet::from_indices(vec![0, 8])),
@@ -370,7 +374,7 @@ fn split_preserves_row_addresses_across_omitted_children() -> VortexResult<()> {
     let split = splits.remove(0);
     assert_eq!(split.row_range, 0..12);
     assert_eq!(split.estimated_rows, 2);
-    let request = ScanSpec::new(Arc::new(blueprint));
+    let request = ScanRequest::from(Arc::new(program));
     for (order, expected) in [
         (OrderMode::RowOrdered, [0, 8]),
         (OrderMode::Reverse, [8, 0]),

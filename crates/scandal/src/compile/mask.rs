@@ -41,14 +41,14 @@ pub struct UnnestMaskSplit {
 
 /// Minimal column/nested-path masks extracted during Stage 1 compilation.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct QueryMasks {
+pub struct ScanMasks {
     pub filter_cols: Vec<ColMask>,
     pub project_cols: ColMask,
     pub agg_cols: ColMask,
     pub total_cols: ColMask,
 }
 
-impl QueryMasks {
+impl ScanMasks {
     /// Computes `filter_cols[i]`, `project_cols`, `agg_cols`, and `total_cols` from open
     /// `BoundExpression` conjuncts and `Emit`.
     #[must_use]
@@ -717,8 +717,8 @@ impl NodeFolderContext for ReferencedFieldPaths {
             {
                 let body_paths = body_collector.finish();
                 let mut narrowed = Vec::new();
-                for bp in body_paths {
-                    match bp.parts().split_first() {
+                for program in body_paths {
+                    match program.parts().split_first() {
                         None => {
                             narrowed.clear();
                             narrowed.push(FieldPath::root());

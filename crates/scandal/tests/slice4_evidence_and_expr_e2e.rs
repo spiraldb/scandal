@@ -32,8 +32,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bytes::Bytes;
 use futures::future::BoxFuture;
-use scandal::compile::{Blueprint, EvidenceEvaluator};
-use scandal::format::ScanSpec;
+use scandal::ScanRequest;
+use scandal::compile::{EvidenceEvaluator, ScanProgram};
 use scandal::io::{
     ByteRead, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec,
     PhysicalRead, Priority, ReadResult, ReadTarget,
@@ -412,7 +412,7 @@ fn external_scalar_fn_in_filter_and_project_with_compound_expr_and_dynamic_sourc
     )
     .bind(&schema_dt)?;
 
-    let bp = Arc::new(Blueprint::compile_project(Some(filter_expr), proj_expr));
+    let program = Arc::new(ScanProgram::compile_project(Some(filter_expr), proj_expr));
     let sched = Arc::new(IoScheduler::new(IoLimits::default(), None));
     let obj = sched.register(ObjectSpec::new(
         ObjectIdentity::named("mem://slice4_expr"),
@@ -436,7 +436,7 @@ fn external_scalar_fn_in_filter_and_project_with_compound_expr_and_dynamic_sourc
 
     let scan = Scan::open_with_scheduler(
         root,
-        ScanSpec::new(bp),
+        ScanRequest::from(program),
         Arc::clone(&sched),
         OrderMode::RowOrdered,
     )?;
@@ -574,7 +574,7 @@ fn run_indexed_scan_case(
         Nullability::NonNullable,
     );
     let pred = scandal::plan::eq(col("k"), lit(777_i64)).bind(&schema_dt)?;
-    let bp = Arc::new(Blueprint::compile(
+    let program = Arc::new(ScanProgram::compile(
         &schema_dt,
         Some(pred),
         ColMask::from_indices(vec![FieldId(1)]),
@@ -623,7 +623,7 @@ fn run_indexed_scan_case(
 
     let scan = Scan::open_with_scheduler(
         root,
-        ScanSpec::new(bp),
+        ScanRequest::from(program),
         Arc::clone(&sched),
         OrderMode::RowOrdered,
     )?;
@@ -980,14 +980,14 @@ fn multi_child_concat_bare_leaf_and_nested_never_skip_filter_conjuncts() -> Vort
     });
 
     let pred_concat = gt(col("x"), lit(15_i64)).bind(&struct_dt)?;
-    let bp_concat = Arc::new(Blueprint::compile(
+    let program_concat = Arc::new(ScanProgram::compile(
         &struct_dt,
         Some(pred_concat),
         ColMask::from_indices(vec![FieldId(1)]),
     )?);
     let scan_concat = Scan::open_with_scheduler(
         wrapped_concat,
-        ScanSpec::new(bp_concat),
+        ScanRequest::from(program_concat),
         Arc::clone(&sched),
         OrderMode::RowOrdered,
     )?;
@@ -1016,10 +1016,10 @@ fn multi_child_concat_bare_leaf_and_nested_never_skip_filter_conjuncts() -> Vort
         PrimitiveArray::from_iter([5_i64, 15, 25, 35]).into_array(),
     );
     let pred_prim = gt(scandal::plan::root(), lit(20_i64)).bind(&prim_dt)?;
-    let bp_prim = Arc::new(Blueprint::project_all(&prim_dt, Some(pred_prim)));
+    let program_prim = Arc::new(ScanProgram::project_all(&prim_dt, Some(pred_prim)));
     let scan_prim = Scan::open_with_scheduler(
         bare_prim,
-        ScanSpec::new(bp_prim),
+        ScanRequest::from(program_prim),
         Arc::clone(&sched),
         OrderMode::RowOrdered,
     )?;
@@ -1042,14 +1042,14 @@ fn multi_child_concat_bare_leaf_and_nested_never_skip_filter_conjuncts() -> Vort
     .into_array();
     let (bare_struct_leaf, _, _) = IoBackedLeaf::new(obj, 320..384, bare_struct_arr);
     let pred_bare_st = gt(col("x"), col("pay")).bind(&struct_dt)?;
-    let bp_bare_st = Arc::new(Blueprint::compile(
+    let program_bare_st = Arc::new(ScanProgram::compile(
         &struct_dt,
         Some(pred_bare_st),
         ColMask::from_indices(vec![FieldId(0)]),
     )?);
     let scan_bare_st = Scan::open_with_scheduler(
         bare_struct_leaf,
-        ScanSpec::new(bp_bare_st),
+        ScanRequest::from(program_bare_st),
         Arc::clone(&sched),
         OrderMode::RowOrdered,
     )?;
@@ -1093,14 +1093,14 @@ fn multi_child_concat_bare_leaf_and_nested_never_skip_filter_conjuncts() -> Vort
         array: nested_arr,
     })));
     let pred_nested = gt(col("x"), lit(15_i64)).bind(&struct_dt)?;
-    let bp_nested = Arc::new(Blueprint::compile(
+    let program_nested = Arc::new(ScanProgram::compile(
         &struct_dt,
         Some(pred_nested),
         ColMask::from_indices(vec![FieldId(1)]),
     )?);
     let scan_nested = Scan::open_with_scheduler(
         nested_plan,
-        ScanSpec::new(bp_nested),
+        ScanRequest::from(program_nested),
         Arc::clone(&sched_nested),
         OrderMode::RowOrdered,
     )?;
@@ -1128,7 +1128,7 @@ fn multi_child_concat_bare_leaf_and_nested_never_skip_filter_conjuncts() -> Vort
 fn async_and_failing_delete_source_never_drop_deletes_or_errors() -> VortexResult<()> {
     let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
     let prim_dt = DType::Primitive(PType::I64, Nullability::NonNullable);
-    let bp = Arc::new(Blueprint::project_all(&prim_dt, None));
+    let program = Arc::new(ScanProgram::project_all(&prim_dt, None));
 
     // 1. Async `DeleteSource` (`Poll::Pending` on poll #1 until `IoScheduler` completes DV fetch,
     //    then returns deleted rows `{1, 3}`) — exercise both single and nested delete wrappers.
@@ -1172,7 +1172,7 @@ fn async_and_failing_delete_source_never_drop_deletes_or_errors() -> VortexResul
     });
     let scan_ok = Scan::open_with_scheduler(
         outer_del,
-        ScanSpec::new(Arc::clone(&bp)),
+        ScanRequest::from(Arc::clone(&program)),
         Arc::clone(&sched1),
         OrderMode::RowOrdered,
     )?;
@@ -1199,7 +1199,7 @@ fn async_and_failing_delete_source_never_drop_deletes_or_errors() -> VortexResul
     });
     let scan_fail = Scan::open_with_scheduler(
         fail_plan,
-        ScanSpec::new(Arc::clone(&bp)),
+        ScanRequest::from(Arc::clone(&program)),
         Arc::clone(&sched1),
         OrderMode::RowOrdered,
     )?;
@@ -1243,7 +1243,7 @@ fn async_and_failing_delete_source_never_drop_deletes_or_errors() -> VortexResul
     });
     let scan_zero = Scan::open_with_scheduler(
         zero_plan,
-        ScanSpec::new(bp),
+        ScanRequest::from(program),
         sched_zero,
         OrderMode::RowOrdered,
     )?;

@@ -10,7 +10,7 @@ use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_bail};
 use vortex_mask::Mask;
 
-use crate::compile::Blueprint;
+use crate::compile::ScanProgram;
 use crate::plan::{
     ConjunctSatisfaction, FieldId, FieldMask, FieldMaskOps, Plan, ReadBuffers, RowSet,
 };
@@ -76,9 +76,9 @@ impl ReadyCompute {
                 use_full_span,
                 kv_store_meta,
             } => {
-                let bp = Arc::clone(&snapshot.bindings.blueprint);
+                let program = Arc::clone(&snapshot.bindings.program);
                 let c_idx = order[step];
-                let conjunct = &bp.conjuncts[c_idx];
+                let conjunct = &program.conjuncts[c_idx];
                 if !is_partial
                     && snapshot
                         .conjunct_dyn_gens
@@ -87,7 +87,7 @@ impl ReadyCompute {
                         .and_then(Option::as_ref)
                         .is_some()
                 {
-                    let live_eval = Blueprint::snapshot_dynamic_expr(&conjunct.eval);
+                    let live_eval = ScanProgram::snapshot_dynamic_expr(&conjunct.eval);
                     if live_eval
                         .as_opt::<Literal>()
                         .and_then(|s| s.as_bool_opt())
@@ -107,11 +107,11 @@ impl ReadyCompute {
                         });
                     }
                 }
-                let decode_cols = &FieldDemand::payload(&bp, &execution.morsel);
+                let decode_cols = &FieldDemand::payload(&program, &execution.morsel);
                 let mut survived = execute_single_filter_step(
                     &mut execution,
                     &snapshot,
-                    &bp,
+                    &program,
                     decode_cols,
                     &order,
                     step,
@@ -145,7 +145,7 @@ impl ReadyCompute {
                         survived = run_sync_filter_loop(
                             &mut execution,
                             &snapshot,
-                            &bp,
+                            &program,
                             &order,
                             &mut cur_step,
                             &mut active_rows,
@@ -156,12 +156,12 @@ impl ReadyCompute {
                     if survived {
                         if cur_step + 1 >= order.len()
                             && kv_store_meta.is_none()
-                            && !bp.is_aggregate()
-                            && !bp.is_unnest()
+                            && !program.is_aggregate()
+                            && !program.is_unnest()
                             && let Some(outcome) = try_chain_morsel_decode(
                                 &mut execution,
                                 &snapshot,
-                                &bp,
+                                &program,
                                 &active_rows,
                                 &mut buffers,
                                 exec_ctx,
@@ -219,7 +219,7 @@ impl ReadyCompute {
                 share_id,
                 gen_before,
             } => {
-                let bp = Arc::clone(&snapshot.bindings.blueprint);
+                let program = Arc::clone(&snapshot.bindings.program);
                 let c_idx = order[step];
                 let values_key = DictValuesKey::from_values_plan(&values_plan);
                 let cached_hit = snapshot
@@ -229,7 +229,7 @@ impl ReadyCompute {
                 let cached = if let Some(hit) = cached_hit {
                     hit
                 } else {
-                    let conjunct = &bp.conjuncts[c_idx];
+                    let conjunct = &program.conjuncts[c_idx];
                     let val_rows = values_plan.dictionary_value_rows()?;
                     let values_arr = decode_column_plan(
                         &mut execution,
@@ -264,12 +264,12 @@ impl ReadyCompute {
                     let mut active_rows = active_rows.clone();
                     let mut codes_reqs = Vec::new();
                     let mut codes_ok = execution
-                        .collect_reads(&bp, &codes_plan, &active_rows, &mut codes_reqs)
+                        .collect_reads(&program, &codes_plan, &active_rows, &mut codes_reqs)
                         .is_ok();
                     if codes_ok {
                         for val_plan in &ancestor_validities {
                             if execution
-                                .collect_reads(&bp, val_plan, &active_rows, &mut codes_reqs)
+                                .collect_reads(&program, val_plan, &active_rows, &mut codes_reqs)
                                 .is_err()
                             {
                                 codes_ok = false;
@@ -284,7 +284,7 @@ impl ReadyCompute {
                         let mut survived = apply_dict_codes_filter(
                             &mut execution,
                             &snapshot,
-                            &bp,
+                            &program,
                             c_idx,
                             &order,
                             step,
@@ -311,7 +311,7 @@ impl ReadyCompute {
                             survived = run_sync_filter_loop(
                                 &mut execution,
                                 &snapshot,
-                                &bp,
+                                &program,
                                 &order,
                                 &mut cur_step,
                                 &mut active_rows,
@@ -320,12 +320,12 @@ impl ReadyCompute {
                             )?;
                             if survived {
                                 if cur_step + 1 >= order.len()
-                                    && !bp.is_aggregate()
-                                    && !bp.is_unnest()
+                                    && !program.is_aggregate()
+                                    && !program.is_unnest()
                                     && let Some(outcome) = try_chain_morsel_decode(
                                         &mut execution,
                                         &snapshot,
-                                        &bp,
+                                        &program,
                                         &active_rows,
                                         &mut buffers,
                                         exec_ctx,
@@ -391,12 +391,12 @@ impl ReadyCompute {
                 cached,
                 kv_store_meta,
             } => {
-                let bp = Arc::clone(&snapshot.bindings.blueprint);
+                let program = Arc::clone(&snapshot.bindings.program);
                 let c_idx = order[step];
                 let survived = apply_dict_codes_filter(
                     &mut execution,
                     &snapshot,
-                    &bp,
+                    &program,
                     c_idx,
                     &order,
                     step,
@@ -425,7 +425,7 @@ impl ReadyCompute {
                         loop_survived = run_sync_filter_loop(
                             &mut execution,
                             &snapshot,
-                            &bp,
+                            &program,
                             &order,
                             &mut cur_step,
                             &mut active_rows,
@@ -436,12 +436,12 @@ impl ReadyCompute {
                     if loop_survived {
                         if cur_step + 1 >= order.len()
                             && kv_store_meta.is_none()
-                            && !bp.is_aggregate()
-                            && !bp.is_unnest()
+                            && !program.is_aggregate()
+                            && !program.is_unnest()
                             && let Some(outcome) = try_chain_morsel_decode(
                                 &mut execution,
                                 &snapshot,
-                                &bp,
+                                &program,
                                 &active_rows,
                                 &mut buffers,
                                 exec_ctx,
@@ -497,12 +497,12 @@ impl ReadyCompute {
                 filter_fields,
                 col_needs_full,
             } => {
-                let bp = Arc::clone(&snapshot.bindings.blueprint);
+                let program = Arc::clone(&snapshot.bindings.program);
                 for ((id, child, child_masks), read_full) in
                     filter_fields.iter().zip(col_needs_full)
                 {
                     let target_rows = if read_full { &active_rows } else { &eval_rows };
-                    let slot = bp.slot_for_field_id(*id);
+                    let slot = program.slot_for_field_id(*id);
                     if !execution.decode_cache.col_cache.has(slot, target_rows)
                         && (!is_partial
                             || !execution.decode_cache.col_cache.has(slot, &active_rows))
@@ -647,8 +647,8 @@ impl ReadyCompute {
                 }
             }
             MorselOperation::UnnestResolveOffsets { target } => {
-                let Some(spec) = snapshot.bindings.blueprint.unnest_spec().cloned() else {
-                    vortex_bail!("Internal error: UnnestResolveOffsets on non-Unnest Blueprint");
+                let Some(spec) = snapshot.bindings.program.unnest_spec().cloned() else {
+                    vortex_bail!("Internal error: UnnestResolveOffsets on non-Unnest ScanProgram");
                 };
                 let offsets_plan = resolve_unnest_offsets(
                     &mut execution,
@@ -683,7 +683,7 @@ impl ReadyCompute {
                 elem_rows,
                 rem_offsets,
             } => {
-                if let Some(cu) = snapshot.bindings.blueprint.compiled_unnest() {
+                if let Some(cu) = snapshot.bindings.program.compiled_unnest() {
                     let _ = resolve_ready_lists(
                         &mut execution,
                         &snapshot,
@@ -710,8 +710,8 @@ impl ReadyCompute {
                 elem_rows,
                 rem_offsets,
             } => {
-                let Some(cu) = snapshot.bindings.blueprint.compiled_unnest().cloned() else {
-                    vortex_bail!("Internal error: UnnestEvalElemFilter on non-Unnest Blueprint");
+                let Some(cu) = snapshot.bindings.program.compiled_unnest().cloned() else {
+                    vortex_bail!("Internal error: UnnestEvalElemFilter on non-Unnest ScanProgram");
                 };
                 let final_opt = eval_unnest_elem_filter(
                     &mut execution,
@@ -755,7 +755,7 @@ impl ReadyCompute {
                 }
             }
             MorselOperation::ResolveUnnestProjectLists { target, final_plan } => {
-                if let Some(cu) = snapshot.bindings.blueprint.compiled_unnest() {
+                if let Some(cu) = snapshot.bindings.program.compiled_unnest() {
                     let root_plan = Arc::clone(&execution.morsel.plan);
                     if !cu.masks.parent_masks.is_empty()
                         && !final_plan.surviving_parent_rows.is_empty()
@@ -842,7 +842,7 @@ impl ReadyCompute {
 fn execute_single_filter_step(
     execution: &mut MorselExecution,
     snapshot: &ComputeSnapshot,
-    bp: &Blueprint,
+    program: &ScanProgram,
     decode_cols: &crate::plan::ColMask,
     order: &[usize],
     step: usize,
@@ -858,7 +858,7 @@ fn execute_single_filter_step(
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<bool> {
     let c_idx = order[step];
-    let conjunct = &bp.conjuncts[c_idx];
+    let conjunct = &program.conjuncts[c_idx];
 
     if use_full_span {
         let morsel_rows = execution.morsel.plan.row_count();
@@ -867,7 +867,7 @@ fn execute_single_filter_step(
         let mut eval_cols: Vec<(FieldId, ArrayRef)> = Vec::with_capacity(filter_fields.len());
 
         for (id, child, child_masks) in filter_fields {
-            let slot = bp.slot_for_field_id(id);
+            let slot = program.slot_for_field_id(id);
             if let Some(full_arr) = execution.decode_cache.col_cache.get_full(slot, morsel_rows) {
                 eval_cols.push((id, full_arr));
                 continue;
@@ -889,7 +889,7 @@ fn execute_single_filter_step(
                 let root_dtype = execution.morsel.plan.dtype();
                 let in_decode = decode_cols.contains_in_dtype(id, root_dtype);
                 let in_later = order[step + 1..].iter().any(|&next_c| {
-                    let referenced = bp.conjuncts[next_c]
+                    let referenced = program.conjuncts[next_c]
                         .filter_cols
                         .contains_in_dtype(id, root_dtype);
                     referenced
@@ -962,7 +962,7 @@ fn execute_single_filter_step(
             *active_rows = RowSet::from_mask(0, Mask::from_buffer(combined));
             if !execution.decode_cache.col_cache.is_empty() {
                 let live_slots = compute_live_slots(
-                    bp,
+                    program,
                     decode_cols,
                     &order[step + 1..],
                     &execution.satisfaction_by_slot,
@@ -1002,7 +1002,7 @@ fn execute_single_filter_step(
 
     for ((id, child, child_masks), read_full) in filter_fields.into_iter().zip(col_needs_full) {
         let is_full_child = child_masks.iter().any(FieldMask::matches_all);
-        let slot = bp.slot_for_field_id(id);
+        let slot = program.slot_for_field_id(id);
         let field_plan_path = PlanPath::root_field(id.0);
         if let Some(full_arr) = execution
             .decode_cache
@@ -1108,7 +1108,7 @@ fn execute_single_filter_step(
             *active_rows = narrow_active_rows(&prev_rows, &eval_mask, surv_eval_count);
             if !execution.decode_cache.col_cache.is_empty() {
                 let live_slots = compute_live_slots(
-                    bp,
+                    program,
                     decode_cols,
                     &order[step + 1..],
                     &execution.satisfaction_by_slot,
@@ -1124,7 +1124,7 @@ fn execute_single_filter_step(
             cache_remaining_filter_cols(
                 execution,
                 snapshot,
-                bp,
+                program,
                 decode_cols,
                 order,
                 step,
@@ -1137,7 +1137,7 @@ fn execute_single_filter_step(
             cache_remaining_filter_cols(
                 execution,
                 snapshot,
-                bp,
+                program,
                 decode_cols,
                 order,
                 step,
@@ -1162,7 +1162,7 @@ fn execute_single_filter_step(
         let keep_mask = subset_positional_mask(active_rows, &new_active);
         if !execution.decode_cache.col_cache.is_empty() {
             let live_slots = compute_live_slots(
-                bp,
+                program,
                 decode_cols,
                 &order[step + 1..],
                 &execution.satisfaction_by_slot,
@@ -1179,7 +1179,7 @@ fn execute_single_filter_step(
             cache_remaining_filter_cols(
                 execution,
                 snapshot,
-                bp,
+                program,
                 decode_cols,
                 order,
                 step,
@@ -1195,7 +1195,7 @@ fn execute_single_filter_step(
         cache_remaining_filter_cols(
             execution,
             snapshot,
-            bp,
+            program,
             decode_cols,
             order,
             step,
@@ -1223,7 +1223,7 @@ fn strip_evidence(plan: &Arc<Plan>) -> Arc<Plan> {
 fn run_sync_filter_loop(
     execution: &mut MorselExecution,
     snapshot: &ComputeSnapshot,
-    bp: &Blueprint,
+    program: &ScanProgram,
     order: &[usize],
     cur_step: &mut usize,
     active_rows: &mut RowSet,
@@ -1246,7 +1246,7 @@ fn run_sync_filter_loop(
     if fields.validity()?.is_some() {
         return Ok(true);
     }
-    let decode_cols = &FieldDemand::payload(bp, &execution.morsel);
+    let decode_cols = &FieldDemand::payload(program, &execution.morsel);
     let morsel_rows = plan_arc.row_count();
 
     while *cur_step + 1 < order.len() {
@@ -1269,7 +1269,7 @@ fn run_sync_filter_loop(
         {
             break;
         }
-        let next_conjunct = &bp.conjuncts[next_c];
+        let next_conjunct = &program.conjuncts[next_c];
         let f_masks = next_conjunct.filter_cols.to_field_masks(fields.dtype());
         let sf_opt = fields.dtype().as_struct_fields_opt();
         let Ok(resolved_raw) = fields.fields(&f_masks) else {
@@ -1314,7 +1314,7 @@ fn run_sync_filter_loop(
         {
             let mut codes_reqs = Vec::new();
             if execution
-                .collect_reads(bp, codes, active_rows, &mut codes_reqs)
+                .collect_reads(program, codes, active_rows, &mut codes_reqs)
                 .is_ok()
                 && codes_reqs.iter().all(|r| buffers.satisfies_request(r))
             {
@@ -1324,7 +1324,7 @@ fn run_sync_filter_loop(
                 let survived = apply_dict_codes_filter(
                     execution,
                     snapshot,
-                    bp,
+                    program,
                     next_c,
                     order,
                     next_step,
@@ -1372,7 +1372,7 @@ fn run_sync_filter_loop(
         let next_is_partial = next_eval_rows.len() < active_rows.len();
         let next_use_full_span = should_use_full_span(
             execution,
-            bp,
+            program,
             next_conjunct,
             true,
             None,
@@ -1385,7 +1385,7 @@ fn run_sync_filter_loop(
         let mut reqs = Vec::new();
         let mut collect_ok = true;
         for (id, child, child_masks) in &next_filter_fields {
-            let slot = bp.slot_for_field_id(*id);
+            let slot = program.slot_for_field_id(*id);
             if let Some(full_rs) = &full_rows {
                 next_col_needs_full.push(true);
                 if execution
@@ -1395,7 +1395,7 @@ fn run_sync_filter_loop(
                     .is_none()
                     && execution
                         .collect_reads_at_plan_path(
-                            bp,
+                            program,
                             child,
                             full_rs,
                             child_masks,
@@ -1423,7 +1423,7 @@ fn run_sync_filter_loop(
                 && (!next_is_partial || !execution.decode_cache.col_cache.has(slot, active_rows))
                 && execution
                     .collect_reads_at_plan_path(
-                        bp,
+                        program,
                         child,
                         target_rows,
                         child_masks,
@@ -1446,7 +1446,7 @@ fn run_sync_filter_loop(
         let survived = execute_single_filter_step(
             execution,
             snapshot,
-            bp,
+            program,
             decode_cols,
             order,
             next_step,
@@ -1480,14 +1480,14 @@ fn run_sync_filter_loop(
 fn try_chain_morsel_decode(
     execution: &mut MorselExecution,
     snapshot: &ComputeSnapshot,
-    bp: &Blueprint,
+    program: &ScanProgram,
     active_rows: &RowSet,
     buffers: &mut ReadBuffers,
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<ComputeOutcome>> {
-    if bp.is_aggregate()
-        || bp.is_group_by()
-        || bp.is_unnest()
+    if program.is_aggregate()
+        || program.is_group_by()
+        || program.is_unnest()
         || !execution
             .satisfaction_by_slot
             .iter()
@@ -1495,14 +1495,14 @@ fn try_chain_morsel_decode(
     {
         return Ok(None);
     }
-    let decode_cols = bp.masks.decode_cols(bp.is_aggregate());
+    let decode_cols = program.masks.decode_cols(program.is_aggregate());
     if !execution.wave1_fused_payload {
         let all_cached = decode_cols.indices().is_some_and(|ids| {
             ids.iter().all(|&id| {
                 execution
                     .decode_cache
                     .col_cache
-                    .has(bp.slot_for_field_id(id), active_rows)
+                    .has(program.slot_for_field_id(id), active_rows)
             })
         });
         if !all_cached {
@@ -1518,7 +1518,7 @@ fn try_chain_morsel_decode(
     let mut decode_reqs = Vec::new();
     let decode_ready = execution
         .collect_reads_masked(
-            bp,
+            program,
             &execution.morsel.plan,
             active_rows,
             decode_cols,

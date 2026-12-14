@@ -8,13 +8,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use vortex_array::dtype::DType;
 use vortex_session::VortexSession;
 
+use crate::ScanRequest;
 use crate::cache::ScanKvCache;
-use crate::compile::Blueprint;
-use crate::format::ScanSpec;
 use crate::host::HostScanTelemetry;
 use crate::io::{IoAdmission, IoIntent, IoRequest, IoScheduler};
 use crate::kernel::LateMatCostGate;
 use crate::morsel::ConjunctEwmaTable;
+use crate::plan::Emit;
 use crate::plan::{Chunking, Plan};
 use crate::split::Splitter;
 use crate::sync::{OrderBuffer, RowLimit};
@@ -25,18 +25,18 @@ use super::worker::ScanWorker;
 mod builder;
 mod options;
 mod participation;
-pub(super) use participation::Registration;
 pub use participation::ScanParticipant;
+pub(super) use participation::WorkerRegistration;
 mod plan;
 mod segments;
 pub(in crate::scan) use segments::OrderedBatch;
 use segments::OutputSegmentBuffer;
-mod work;
+mod shared_scan;
 pub use builder::ScanBuilder;
 pub use options::{EvidencePolicy, ScanOptions};
-pub use plan::ScanPlan;
-use plan::ScanShape;
-pub(super) use work::{DeferredTurn, Work};
+pub use plan::PreparedScan;
+use plan::ScanTraversal;
+pub(super) use shared_scan::{DeferredTurn, SharedScan};
 
 mod priority;
 pub use priority::PriorityOrder;
@@ -171,21 +171,24 @@ pub struct ScanAdmission {
 /// A single execution, including its host bindings and outstanding work.
 ///
 /// The query is fixed before expansion, which can prune rows or entire files.
-/// To change the filter or output, bind a new blueprint to the original layout
-/// with [`crate::format::Layout::plan`].
+/// To change the filter or output, bind a new request to the original layout
+/// with [`crate::format::Layout::prepare`].
 pub struct Scan {
-    shape: ScanShape,
-    work: Arc<Work>,
+    traversal: ScanTraversal,
+    shared_scan: Arc<SharedScan>,
 }
 
 impl fmt::Debug for Scan {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Scan")
-            .field("order_mode", &self.shape.order_mode)
-            .field("requested_limit", &self.shape.requested_limit)
-            .field("expected_workers", &self.work.options.expected_workers)
-            .field("row_idx_offset", &self.work.options.row_idx_offset)
-            .field("chunking", &self.work.options.chunking)
+            .field("order_mode", &self.traversal.order_mode)
+            .field("requested_limit", &self.traversal.requested_limit)
+            .field(
+                "expected_workers",
+                &self.shared_scan.options.expected_workers,
+            )
+            .field("row_idx_offset", &self.shared_scan.options.row_idx_offset)
+            .field("chunking", &self.shared_scan.options.chunking)
             .finish_non_exhaustive()
     }
 }
@@ -196,55 +199,62 @@ impl Scan {
     /// Vortex state types of the corresponding aggregate requests.
     #[must_use]
     pub fn partial_output_dtype(&self) -> Option<&DType> {
-        self.work.partials.as_ref().map(|window| &window.dtype)
+        self.shared_scan
+            .partials
+            .as_ref()
+            .map(|window| &window.dtype)
     }
 
     /// Default emitted batch chunking (`Aligned { max_rows: 65_536 }`).
     pub const DEFAULT_CHUNKING: Chunking = Chunking::Aligned { max_rows: 65_536 };
 
     /// Validate a direct root and start it on a default scheduler.
-    pub fn open(plan: Arc<Plan>, spec: ScanSpec, order_mode: OrderMode) -> VortexResult<Self> {
-        Ok(Self::builder(plan, spec, order_mode)?.start())
+    pub fn open(
+        plan: Arc<Plan>,
+        request: ScanRequest,
+        order_mode: OrderMode,
+    ) -> VortexResult<Self> {
+        Ok(Self::builder(plan, request, order_mode)?.start())
     }
 
     /// Validate a direct root and start it on the supplied scheduler.
     pub fn open_with_scheduler(
         plan: Arc<Plan>,
-        spec: ScanSpec,
+        request: ScanRequest,
         scheduler: Arc<IoScheduler>,
         order_mode: OrderMode,
     ) -> VortexResult<Self> {
-        Ok(Self::builder_with_scheduler(plan, spec, scheduler, order_mode)?.start())
+        Ok(Self::builder_with_scheduler(plan, request, scheduler, order_mode)?.start())
     }
 
     /// Returns the active [`ScanOptions`] configured on this [`Scan`].
     #[must_use]
     pub fn options(&self) -> ScanOptions {
-        self.work.options.clone()
+        self.shared_scan.options.clone()
     }
 
     /// Returns the optional [`ScanKvCache`] attached to this [`Scan`].
     #[must_use]
     pub fn kv_cache(&self) -> Option<&Arc<ScanKvCache>> {
-        self.work.options.kv_cache.as_ref()
+        self.shared_scan.options.kv_cache.as_ref()
     }
 
     /// Returns the configured [`LateMatCostGate`].
     #[must_use]
     pub fn late_mat_gate(&self) -> LateMatCostGate {
-        self.work.options.late_mat_gate
+        self.shared_scan.options.late_mat_gate
     }
 
     /// Returns the configured [`Chunking`] contract.
     #[must_use]
     pub fn chunking(&self) -> Chunking {
-        self.work.options.chunking
+        self.shared_scan.options.chunking
     }
 
     /// Returns the expected concurrent worker count for this scan.
     #[must_use]
     pub fn expected_workers(&self) -> usize {
-        self.work.options.expected_workers
+        self.shared_scan.options.expected_workers
     }
 
     /// Initial concurrency estimate for hosts that must admit workers
@@ -253,7 +263,7 @@ impl Scan {
     /// expanding any children. This estimate is never a correctness bound.
     #[must_use]
     pub fn initial_work_units(&self) -> usize {
-        let root = &self.shape.root;
+        let root = &self.traversal.root;
         let units = root.work_units();
         if units == 1
             && root.has_lazy_nodes()
@@ -269,15 +279,15 @@ impl Scan {
     /// Returns the scan's requested row limit, if any.
     #[must_use]
     pub const fn requested_limit(&self) -> Option<u64> {
-        self.shape.requested_limit
+        self.traversal.requested_limit
     }
 
     /// Returns `true` when any pushed conjunct carries a dynamic filter subscription.
     #[must_use]
     pub fn has_dynamic_filters(&self) -> bool {
-        self.work
+        self.shared_scan
             .request
-            .blueprint()
+            .program()
             .dyn_updates()
             .iter()
             .any(Option::is_some)
@@ -287,13 +297,13 @@ impl Scan {
     /// a segment-local operation must preserve these batch boundaries.
     #[must_use]
     pub fn has_output_segments(&self) -> bool {
-        self.work.output.segments().is_some()
+        self.shared_scan.output.segments().is_some()
     }
 
     /// Returns `true` when this scan runs with a TopK / priority ordering.
     #[must_use]
     pub const fn has_priority_order(&self) -> bool {
-        self.shape.priority_order.is_some()
+        self.traversal.priority_order.is_some()
     }
 
     /// Return early batches promptly when a consumer can use them to
@@ -302,7 +312,7 @@ impl Scan {
     pub fn has_result_feedback(&self) -> bool {
         self.has_dynamic_filters()
             || self
-                .shape
+                .traversal
                 .priority_order
                 .as_ref()
                 .is_some_and(|p| p.external_feedback)
@@ -311,13 +321,13 @@ impl Scan {
     /// Returns the scan's shared [`ConjunctEwmaTable`].
     #[must_use]
     pub fn ewma(&self) -> &Arc<ConjunctEwmaTable> {
-        &self.work.bindings.ewma
+        &self.shared_scan.bindings.ewma
     }
 
     /// Returns the [`VortexSession`] configured on this `Scan`.
     #[must_use]
     pub fn session(&self) -> &VortexSession {
-        self.work.request.session()
+        self.shared_scan.request.session()
     }
 
     /// Creates a `Splitter` to partition `plan` into `n` distributed splits.
@@ -338,9 +348,9 @@ impl Scan {
     #[must_use]
     pub fn try_worker(&self, cap: usize) -> Option<ScanWorker> {
         Some(ScanWorker::bind(
-            self.work.register(cap)?,
-            self.shape.priority_order.clone(),
-            &self.shape.root,
+            self.shared_scan.register(cap)?,
+            self.traversal.priority_order.clone(),
+            &self.traversal.root,
         ))
     }
 
@@ -348,7 +358,7 @@ impl Scan {
     /// [`IoIntent::Announce`] (`seed_priority == None`), enabling column-major coalescing across
     /// chunks on the first worker's `Fetch` without initiating speculative physical reads.
     pub fn announce_reads(&self, reqs: impl IntoIterator<Item = IoRequest>) {
-        let mut session = self.work.io_scope.session();
+        let mut session = self.shared_scan.io_scope.session();
         let mut any = false;
         for req in reqs {
             let _ = session.submit_placed(req.target, IoIntent::Announce, req.placement());
@@ -360,10 +370,10 @@ impl Scan {
             any = true;
         }
         if any {
-            self.work.io_scope.flush(&mut session);
+            self.shared_scan.io_scope.flush(&mut session);
             // The final worker can retire while the host publishes hints.
-            if self.is_cancelled() || self.work.inputs_drained() {
-                self.work.io_scope.clear();
+            if self.is_cancelled() || self.shared_scan.inputs_drained() {
+                self.shared_scan.io_scope.clear();
             }
         }
     }
@@ -372,13 +382,13 @@ impl Scan {
     /// retained `IoScope` buffers, buffered `OrderBuffer` batches, `CanonicalSlots`, and
     /// `dict_filter_cache` entries (`P0-3`).
     pub fn cancel(&self) {
-        self.work.cancel();
+        self.shared_scan.cancel();
     }
 
     /// Returns `true` if [`Self::cancel`] has been called.
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
-        self.work.cancelled()
+        self.shared_scan.cancelled()
     }
 
     /// Returns `true` while the scan still has unclaimed work units (or active discoveries /
@@ -386,9 +396,9 @@ impl Scan {
     #[must_use]
     pub fn has_unclaimed_work(&self) -> bool {
         !self.is_cancelled()
-            && (self.work.steal_pool.total_len() > 0
-                || self.work.frontier.has_unclaimed_work()
-                || self.work.queued_delivery() > 0)
+            && (self.shared_scan.steal_pool.total_len() > 0
+                || self.shared_scan.frontier.has_unclaimed_work()
+                || self.shared_scan.queued_delivery() > 0)
     }
 
     /// Returns the number of unclaimed work units currently queued on the scan frontier plus
@@ -398,11 +408,11 @@ impl Scan {
         if self.is_cancelled() {
             0
         } else {
-            self.work
+            self.shared_scan
                 .frontier
                 .unclaimed_work()
-                .saturating_add(self.work.steal_pool.total_len())
-                .saturating_add(self.work.queued_delivery())
+                .saturating_add(self.shared_scan.steal_pool.total_len())
+                .saturating_add(self.shared_scan.queued_delivery())
         }
     }
 
@@ -413,31 +423,31 @@ impl Scan {
     #[must_use]
     pub fn shared_work_exhausted(&self) -> bool {
         self.is_cancelled()
-            || (self.work.steal_pool.total_len() == 0
-                && self.work.frontier.is_exhausted()
-                && self.work.queued_delivery() == 0)
+            || (self.shared_scan.steal_pool.total_len() == 0
+                && self.shared_scan.frontier.is_exhausted()
+                && self.shared_scan.queued_delivery() == 0)
     }
 
     /// Reads counters on demand without adding a clock or a metrics sink to the worker.
     #[must_use]
     pub fn admission(&self) -> ScanAdmission {
-        let (active_file_count, peak_file_count) = self.work.frontier.file_permit_counts();
-        let budget = self.work.scheduler.budget();
+        let (active_file_count, peak_file_count) = self.shared_scan.frontier.file_permit_counts();
+        let budget = self.shared_scan.scheduler.budget();
         ScanAdmission {
             active_file_count,
             peak_file_count,
             ordered_bytes: self
-                .work
+                .shared_scan
                 .output
                 .order_buffer()
                 .map_or(0, |buffer| buffer.buffered_bytes())
                 .saturating_add(
-                    self.work
+                    self.shared_scan
                         .output
                         .segments()
                         .map_or(0, |s| s.buffered_bytes()),
                 ),
-            scheduler: self.work.scheduler.admission(),
+            scheduler: self.shared_scan.scheduler.admission(),
             segment_bytes: budget.map(|b| b.in_use_bytes()),
             cached_bytes: budget.map(|b| b.cached_bytes()),
         }
@@ -446,8 +456,8 @@ impl Scan {
     /// Returns a live [`HostScanTelemetry`] snapshot aggregated across all workers.
     #[must_use]
     pub fn telemetry(&self) -> HostScanTelemetry {
-        let mut telemetry = self.work.telemetry.snapshot();
-        if let Some(pruned) = &self.work.request.pruned {
+        let mut telemetry = self.shared_scan.telemetry.snapshot();
+        if let Some(pruned) = &self.shared_scan.request.pruned {
             telemetry.zones_pruned_static += pruned.static_zones();
             telemetry.zones_pruned_dynamic += pruned.dynamic_zones();
         }
@@ -457,7 +467,7 @@ impl Scan {
     /// Membership index counters for this execution, if requested.
     #[must_use]
     pub fn index_probes(&self) -> Option<crate::format::IndexProbeCounts> {
-        self.work
+        self.shared_scan
             .request
             .index_probes
             .as_ref()
@@ -467,29 +477,29 @@ impl Scan {
     /// Returns the shared IoScheduler.
     #[must_use]
     pub fn scheduler(&self) -> &Arc<IoScheduler> {
-        &self.work.scheduler
+        &self.shared_scan.scheduler
     }
 
     /// Returns the `OrderMode`.
     #[must_use]
     pub fn order_mode(&self) -> OrderMode {
-        self.shape.order_mode
+        self.traversal.order_mode
     }
 
-    /// Returns the `Blueprint`.
+    /// Output specification used for this execution.
     #[must_use]
-    pub fn blueprint(&self) -> &Arc<Blueprint> {
-        self.work.request.blueprint()
+    pub fn emit(&self) -> &Emit {
+        self.shared_scan.request.program().emit()
     }
 
     /// Returns the root `Plan`.
     #[must_use]
     pub fn plan(&self) -> &Arc<Plan> {
-        &self.shape.root
+        &self.traversal.root
     }
 }
 
-impl Work {
+impl SharedScan {
     fn queued_delivery(&self) -> usize {
         let Some(buffer) = self.output.order_buffer() else {
             return 0;

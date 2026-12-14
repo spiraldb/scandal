@@ -1,19 +1,19 @@
 //! Stage 1 query compilation, `BoundExpression` analysis, and vectorized `EvidenceEvaluator`.
 
-pub mod blueprint;
 pub mod dict_pushdown;
 pub mod evidence;
 pub mod mask;
 pub mod membership;
+pub mod program;
 #[cfg(test)]
 mod properties;
 pub mod stats_expr;
 
-pub use blueprint::{Blueprint, CompiledUnnest, EqSet};
 pub use dict_pushdown::{DictPushdownCompiler, DictPushdownEligibility, IneligibleReason};
 pub use evidence::EvidenceEvaluator;
-pub use mask::{QueryMasks, UnnestMaskSplit, apply_bound_rebound, rebind_bound_expr};
+pub use mask::{ScanMasks, UnnestMaskSplit, apply_bound_rebound, rebind_bound_expr};
 pub use membership::MembershipClause;
+pub use program::{CompiledUnnest, EqSet, ScanProgram};
 pub use stats_expr::{CompiledConjunct, ZoneStats};
 
 #[cfg(test)]
@@ -44,8 +44,8 @@ mod tests {
     };
 
     use super::{
-        Blueprint, DictPushdownCompiler, DictPushdownEligibility, EvidenceEvaluator,
-        IneligibleReason, ZoneStats,
+        DictPushdownCompiler, DictPushdownEligibility, EvidenceEvaluator, IneligibleReason,
+        ScanProgram, ZoneStats,
     };
 
     #[derive(Debug)]
@@ -342,7 +342,7 @@ mod tests {
     }
 
     #[test]
-    fn blueprint_folds_aggregate_cols_and_computes_extremal_self_prune() {
+    fn program_folds_aggregate_cols_and_computes_extremal_self_prune() {
         let i64_dt = DType::Primitive(PType::I64, Nullability::Nullable);
         let root_dt = DType::struct_(
             [
@@ -366,9 +366,10 @@ mod tests {
             Max.bind(NumericalAggregateOpts::default()),
         )
         .expect("max req");
-        let bp_extremal = Blueprint::compile_aggregates(None, vec![min_req.clone(), max_req]);
-        assert!(bp_extremal.masks.total_cols.contains(FieldId(3)));
-        assert_eq!(bp_extremal.extremal_self_prune_col, Some(FieldId(3)));
+        let program_extremal =
+            ScanProgram::compile_aggregates(None, vec![min_req.clone(), max_req]);
+        assert!(program_extremal.masks.total_cols.contains(FieldId(3)));
+        assert_eq!(program_extremal.extremal_self_prune_col, Some(FieldId(3)));
 
         let sum_req = AggRequest::top_field(
             &root_dt,
@@ -376,10 +377,10 @@ mod tests {
             SumV2.bind(NumericalAggregateOpts::default()),
         )
         .expect("sum req");
-        let bp_mixed = Blueprint::compile_aggregates(None, vec![min_req, sum_req]);
-        assert!(bp_mixed.masks.total_cols.contains(FieldId(3)));
-        assert!(bp_mixed.masks.total_cols.contains(FieldId(4)));
-        assert_eq!(bp_mixed.extremal_self_prune_col, None);
+        let program_mixed = ScanProgram::compile_aggregates(None, vec![min_req, sum_req]);
+        assert!(program_mixed.masks.total_cols.contains(FieldId(3)));
+        assert!(program_mixed.masks.total_cols.contains(FieldId(4)));
+        assert_eq!(program_mixed.extremal_self_prune_col, None);
     }
 
     #[test]
@@ -435,33 +436,33 @@ mod tests {
         );
         let q19_filter = or(or(b0, b1), b2).bind(&root_dt)?;
 
-        let bp = Blueprint::compile(
+        let program = ScanProgram::compile(
             &root_dt,
             Some(q19_filter.clone()),
             crate::plan::ColMask::from_indices(vec![FieldId(3)]),
         )?;
 
         assert_eq!(
-            bp.conjuncts.len(),
+            program.conjuncts.len(),
             3,
             "Q19 3-branch OR must factor into [shipinstruct, shipmode, residual_qty_or]"
         );
         assert_eq!(
-            bp.conjuncts[0].dict_pushdown(),
+            program.conjuncts[0].dict_pushdown(),
             DictPushdownEligibility::Eligible(FieldId(0)),
             "l_shipinstruct = 'DELIVER IN PERSON' must be DictPushdownEligibility::Eligible(FieldId(0))"
         );
         assert_eq!(
-            bp.conjuncts[1].dict_pushdown(),
+            program.conjuncts[1].dict_pushdown(),
             DictPushdownEligibility::Eligible(FieldId(1)),
             "l_shipmode IN ('AIR', 'REG AIR') must be DictPushdownEligibility::Eligible(FieldId(1))"
         );
         assert_eq!(
-            bp.conjuncts[2].filter_cols,
+            program.conjuncts[2].filter_cols,
             crate::plan::ColMask::from_indices(vec![FieldId(2)]),
             "Residual OR must reference ONLY l_quantity (FieldId(2))"
         );
-        assert!(bp.conjuncts[2].single_col_expr.is_some());
+        assert!(program.conjuncts[2].single_col_expr.is_some());
 
         // Verify exact Kleene 3VL parity across NULLs, hits, and misses against raw unfactored `q19_filter`!
         let batch = StructArray::try_new(
@@ -526,7 +527,7 @@ mod tests {
             .apply_bound(&q19_filter)?
             .execute::<BoolArray>(&mut ctx)?
             .to_mask_fill_null_false(&mut ctx)?;
-        let factored_expr = bp
+        let factored_expr = program
             .conjuncts
             .iter()
             .map(|c| c.eval.clone())

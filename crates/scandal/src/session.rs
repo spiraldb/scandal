@@ -1,17 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Session-scoped Scan v3 runtime, memory budget, and cache configuration on [`VortexSession`].
-//!
-//! Mirrors [`vortex_array::memory::MemorySessionExt`] and [`vortex_io::session::RuntimeSessionExt`]:
-//! callers configure a shared [`ScanRuntime`], [`SegmentBudget`], or [`SegmentPageCache`] (backed
-//! by the storage-agnostic S3-FIFO eviction algorithm from Yang et al., SOSP '23) once on
-//! [`VortexSession`], and host integrations (`scandal-datafusion`, `scandal-duckdb`,
-//! `VortexV3DataSource`) inherit it automatically with zero extra per-table plumbing.
-//!
-//! By default (`VortexSession::default()`), no background cache is allocated; callers opt in
-//! explicitly via [`ScanV3SessionExt::with_scan_runtime`],
-//! [`ScanV3SessionExt::with_scan_budget`], or [`ScanV3SessionExt::with_scan_page_cache`].
+//! Optional [SegmentBudget] and [IoLimits] for hosts using a [VortexSession].
+//! The session also coordinates one-time pruning rule registration. Each
+//! adapter chooses its scheduler and owns its runtime and caches.
 
 use std::any::Any;
 use std::sync::Arc;
@@ -25,15 +17,15 @@ use vortex_session::VortexSession;
 use crate::budget::SegmentBudget;
 use crate::io::IoLimits;
 
-/// Session-scoped Scan v3 runtime, memory budget, and page-cache configuration.
+/// Scan defaults and one-time rule registration for a Vortex session.
 #[derive(Clone, Debug)]
-pub struct ScanV3Session {
+pub struct ScanSession {
     budget: Option<SegmentBudget>,
     io_limits: Option<IoLimits>,
     prune_rules_once: Arc<Once>,
 }
 
-impl Default for ScanV3Session {
+impl Default for ScanSession {
     fn default() -> Self {
         Self {
             budget: None,
@@ -43,7 +35,7 @@ impl Default for ScanV3Session {
     }
 }
 
-impl ScanV3Session {
+impl ScanSession {
     /// Runs `register` at most once across all threads sharing this session, synchronizing
     /// concurrent callers so none observes partially registered rules.
     pub(crate) fn ensure_prune_rules_once(&self, register: impl FnOnce()) {
@@ -66,13 +58,13 @@ impl ScanV3Session {
         self.io_limits
     }
 
-    /// Sets explicit [`IoLimits`] for Scan v3 schedulers created under this session.
+    /// Sets explicit [`IoLimits`] for scan schedulers created under this session.
     pub fn set_io_limits(&mut self, limits: Option<IoLimits>) {
         self.io_limits = limits;
     }
 }
 
-impl SessionVar for ScanV3Session {
+impl SessionVar for ScanSession {
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -82,44 +74,44 @@ impl SessionVar for ScanV3Session {
     }
 }
 
-/// Extension methods for configuring session-scoped Scan v3 runtime, budget, and caches on
+/// Extension methods for configuring scan budgets and I/O limits on
 /// [`VortexSession`].
-pub trait ScanV3SessionExt: SessionExt {
-    /// Returns the session's [`ScanV3Session`] configuration.
-    fn scan_v3(&self) -> SessionGuard<'_, ScanV3Session> {
-        self.get::<ScanV3Session>()
+pub trait ScanSessionExt: SessionExt {
+    /// Returns the session's [`ScanSession`] configuration.
+    fn scan_session(&self) -> SessionGuard<'_, ScanSession> {
+        self.get::<ScanSession>()
     }
 
     /// Returns the effective [`SegmentBudget`], if configured on the session.
     fn scan_budget(&self) -> Option<SegmentBudget> {
-        self.scan_v3().budget()
+        self.scan_session().budget()
     }
 
-    /// Returns the effective [`IoLimits`], if configured on the session or its runtime.
+    /// Returns the effective [`IoLimits`], if configured on the session.
     fn scan_io_limits(&self) -> Option<IoLimits> {
-        self.scan_v3().io_limits()
+        self.scan_session().io_limits()
     }
 
     /// Attaches a shared [`SegmentBudget`] to this session and returns the session.
     fn with_scan_budget(self, budget: SegmentBudget) -> VortexSession {
         let session = self.session();
-        let mut cfg = session.get::<ScanV3Session>().clone();
+        let mut cfg = session.get::<ScanSession>().clone();
         cfg.set_budget(Some(budget));
         session.register(cfg);
         session
     }
 
-    /// Attaches [`IoLimits`] for Scan v3 schedulers on this session and returns the session.
+    /// Attaches [`IoLimits`] for scan schedulers on this session and returns the session.
     fn with_scan_io_limits(self, limits: IoLimits) -> VortexSession {
         let session = self.session();
-        let mut cfg = session.get::<ScanV3Session>().clone();
+        let mut cfg = session.get::<ScanSession>().clone();
         cfg.set_io_limits(Some(limits));
         session.register(cfg);
         session
     }
 }
 
-impl<S: SessionExt> ScanV3SessionExt for S {}
+impl<S: SessionExt> ScanSessionExt for S {}
 
 #[cfg(test)]
 mod tests {

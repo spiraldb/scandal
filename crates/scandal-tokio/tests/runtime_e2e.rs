@@ -26,7 +26,7 @@
 
 mod runtime_suite {
     mod kv_lifetime;
-    use scandal::format::ScanSpec;
+    use scandal::ScanRequest;
     use scandal::plan::{AggRequest, AggregateFnVTableExt, NumericalAggregateOpts};
     use scandal::scan::{WorkerExecutor, WorkerProgress, WorkerStep};
     use std::num::NonZeroUsize;
@@ -43,7 +43,7 @@ mod runtime_suite {
     use rustc_hash::FxHashMap;
     use scandal::budget::{BudgetAcquire, BudgetIntent, PioneerKey};
     use scandal::cache::CanonicalFingerprint;
-    use scandal::compile::Blueprint;
+    use scandal::compile::ScanProgram;
     use scandal::host::HostIoDriver;
     use scandal::io::{
         ByteRead, CoalesceConfig, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectId,
@@ -318,7 +318,7 @@ mod runtime_suite {
             object: ObjectId,
             morsels: usize,
             rows_per_morsel: u64,
-        ) -> (Arc<Plan>, Arc<Blueprint>) {
+        ) -> (Arc<Plan>, Arc<ScanProgram>) {
             let col_dtype = DType::Primitive(PType::I64, Nullability::NonNullable);
             let struct_dtype = DType::struct_([("val", col_dtype)], Nullability::NonNullable);
             let mut children = Vec::with_capacity(morsels);
@@ -335,11 +335,11 @@ mod runtime_suite {
                 }));
             }
             let root = Plan::from_partitions(struct_dtype.clone(), children);
-            let bp = Arc::new(
-                Blueprint::compile(&struct_dtype, None, ColMask::from_indices(vec![FieldId(0)]))
-                    .unwrap_or_else(|_| Blueprint::project_all(&struct_dtype, None)),
+            let program = Arc::new(
+                ScanProgram::compile(&struct_dtype, None, ColMask::from_indices(vec![FieldId(0)]))
+                    .unwrap_or_else(|_| ScanProgram::project_all(&struct_dtype, None)),
             );
-            (root, bp)
+            (root, program)
         }
     }
 
@@ -421,10 +421,14 @@ mod runtime_suite {
     async fn drain_scan_values(
         runtime: &Arc<ScanRuntime>,
         plan: Arc<Plan>,
-        blueprint: Arc<Blueprint>,
+        program: Arc<ScanProgram>,
         partitions: usize,
     ) -> VortexResult<Vec<i64>> {
-        let scan = Arc::new(runtime.open_scan(plan, blueprint, OrderMode::Unordered)?);
+        let scan = Arc::new(runtime.open_scan(
+            plan,
+            scandal::ScanRequest::from(program),
+            OrderMode::Unordered,
+        )?);
         let mut futs = Vec::with_capacity(partitions);
         for _ in 0..partitions {
             let rt = Arc::clone(runtime);
@@ -480,9 +484,9 @@ mod runtime_suite {
                     Arc::clone(&async_driver) as Arc<dyn HostIoDriver>,
                 );
                 async_driver.insert(obj_id, payload);
-                let (plan, bp) =
+                let (plan, program) =
                     SingleI64Table::build_morsel_plan(obj_id, MORSELS, ROWS_PER_MORSEL);
-                scan_specs.push((base, plan, bp));
+                scan_specs.push((base, plan, program));
             }
 
             let (s0, s1, s2) = {
@@ -574,11 +578,15 @@ mod runtime_suite {
                 }
                 announce_scope.flush(&mut announce_sess);
 
-                let (plan, bp) =
+                let (plan, program) =
                     SingleI64Table::build_morsel_plan(obj_id, MORSELS, ROWS_PER_MORSEL);
                 let scan = Arc::new(
                     runtime
-                        .scan_builder(plan, bp, OrderMode::RowOrdered)?
+                        .scan_builder(
+                            plan,
+                            scandal::ScanRequest::from(program),
+                            OrderMode::RowOrdered,
+                        )?
                         .with_row_limit(10)
                         .start(),
                 );
@@ -593,9 +601,13 @@ mod runtime_suite {
 
             // 2. Test abrupt mid-stream consumer drop (`max_batches = Some(1)`) while background reads are in flight!
             {
-                let (plan, bp) =
+                let (plan, program) =
                     SingleI64Table::build_morsel_plan(obj_id, MORSELS, ROWS_PER_MORSEL);
-                let scan = Arc::new(runtime.open_scan(plan, bp, OrderMode::Unordered)?);
+                let scan = Arc::new(runtime.open_scan(
+                    plan,
+                    scandal::ScanRequest::from(program),
+                    OrderMode::Unordered,
+                )?);
                 let vals = drive_worker_values(&runtime, Arc::clone(&scan), Some(1)).await?;
                 vortex_ensure!(!vals.is_empty(), "Expected at least one batch before drop");
                 scan.cancel();
@@ -711,8 +723,8 @@ mod runtime_suite {
                 ),
                 payload,
             );
-            let (plan, bp) = SingleI64Table::build_morsel_plan(obj_id, 1, 8_192);
-            let scan_err = drain_scan_values(&tiny_rt, plan, bp, 1).await;
+            let (plan, program) = SingleI64Table::build_morsel_plan(obj_id, 1, 8_192);
+            let scan_err = drain_scan_values(&tiny_rt, plan, program, 1).await;
             vortex_ensure!(
                 scan_err.is_err(),
                 "Expected scan over 64 KiB morsel with 16 KiB hard accountant to surface OOM Err"
@@ -885,8 +897,12 @@ mod runtime_suite {
             ),
             data,
         );
-        let (plan, bp) = SingleI64Table::build_morsel_plan(obj, 16, 2048);
-        let scan = rt.open_scan(plan, bp, OrderMode::Unordered)?;
+        let (plan, program) = SingleI64Table::build_morsel_plan(obj, 16, 2048);
+        let scan = rt.open_scan(
+            plan,
+            scandal::ScanRequest::from(program),
+            OrderMode::Unordered,
+        )?;
         let mut first = scan.worker();
         assert!(matches!(first.step()?, WorkerProgress::Blocked(_)));
         let mut peer = scan.worker();
@@ -961,8 +977,12 @@ mod runtime_suite {
                 ),
                 encode_i64_payload(0, 4096),
             );
-            let (plan, bp) = SingleI64Table::build_morsel_plan(obj, 2, 2048);
-            let scan = rt.open_scan(plan, bp, OrderMode::Unordered)?;
+            let (plan, program) = SingleI64Table::build_morsel_plan(obj, 2, 2048);
+            let scan = rt.open_scan(
+                plan,
+                scandal::ScanRequest::from(program),
+                OrderMode::Unordered,
+            )?;
             let mut owner = scan.worker();
             let io = rt.scheduler();
             assert!(matches!(owner.step()?, WorkerProgress::Blocked(_)));
@@ -1048,8 +1068,8 @@ mod runtime_suite {
                         ObjectSpec::object_storage("adopt", Some((2 * CAP) as u64)),
                         encode_i64_payload(0, 4096),
                     );
-                    let (plan, bp) = SingleI64Table::build_morsel_plan(obj, 2, 2048);
-                    let scan = rt.open_scan(plan, bp, order)?;
+                    let (plan, program) = SingleI64Table::build_morsel_plan(obj, 2, 2048);
+                    let scan = rt.open_scan(plan, scandal::ScanRequest::from(program), order)?;
                     let mut owner = scan.worker();
                     assert!(matches!(owner.step()?, WorkerProgress::Blocked(_)));
                     let io = rt.scheduler();
@@ -1163,10 +1183,10 @@ mod runtime_suite {
                 leaf.dtype().clone(),
                 SumV2.bind(NumericalAggregateOpts::default()),
             );
-            let bp = Arc::new(Blueprint::compile_aggregates(None, vec![sum]));
+            let request = ScanRequest::new(None, scandal::plan::Emit::Aggregate(vec![sum]));
             let scan = Arc::new(rt.open_scan(
                 Arc::new(Plan::Leaf(Arc::new(leaf))),
-                bp,
+                request,
                 OrderMode::Unordered,
             )?);
             let mut first = Box::pin(rt.pump().drive_aggregate(scan.clone()));
@@ -1611,9 +1631,13 @@ mod runtime_suite {
             let obj = rt
                 .register_custom_object(ObjectSpec::nvme("gated", Some(CAP as u64)), gate.clone());
             gate.driver.insert(obj, encode_i64_payload(0, 2048));
-            let (plan, bp) = SingleI64Table::build_morsel_plan(obj, 1, 2048);
+            let (plan, program) = SingleI64Table::build_morsel_plan(obj, 1, 2048);
             let dtype = plan.dtype().clone();
-            let scan = Arc::new(rt.open_scan(plan, bp, OrderMode::Unordered)?);
+            let scan = Arc::new(rt.open_scan(
+                plan,
+                scandal::ScanRequest::from(program),
+                OrderMode::Unordered,
+            )?);
             let mut stream = scandal_tokio::ScanArrayStream::new(scan, rt.pump().clone(), dtype)
                 .with_yield_next(false);
             let signal = Arc::new(Signalled(Notify::new()));
@@ -1691,10 +1715,10 @@ mod runtime_suite {
                 encode_i64_payload(0, 2048),
             );
             let leaf = AliasLeaf(RawI64MorselLeaf::new(obj, 0, 2048));
-            let bp = Arc::new(Blueprint::project_all(leaf.dtype(), None));
+            let request = ScanRequest::new(None, scandal::plan::Emit::project_all(leaf.dtype()));
             let scan = rt.open_scan(
                 Arc::new(Plan::Leaf(Arc::new(leaf))),
-                bp,
+                request,
                 OrderMode::Unordered,
             )?;
             let mut worker = scan.worker();
@@ -1784,12 +1808,12 @@ mod runtime_suite {
                 leaf.dtype().clone(),
                 SumV2.bind(NumericalAggregateOpts::default()),
             );
-            let bp = Blueprint::compile_aggregates(None, vec![sum])
+            let program = ScanProgram::compile_aggregates(None, vec![sum])
                 .with_reorderable_aggregates(|req| req.func.is::<SumV2>());
             let scan = rt
                 .scan_builder(
                     Arc::new(Plan::Leaf(Arc::new(leaf))),
-                    Arc::new(bp),
+                    scandal::ScanRequest::from(Arc::new(program)),
                     OrderMode::Unordered,
                 )?
                 .start_partials(NonZeroUsize::new(2048).unwrap())?;
@@ -1877,7 +1901,11 @@ mod runtime_suite {
                 })
                 .collect();
             let plan = Plan::from_partitions(dtype.clone(), parts);
-            let scan = rt.open_scan(plan, Arc::new(Blueprint::project_all(&dtype, None)), order)?;
+            let scan = rt.open_scan(
+                plan,
+                scandal::ScanRequest::new(None, scandal::plan::Emit::project_all(&dtype)),
+                order,
+            )?;
             let mut head = scan.worker();
             let mut later = scan.worker();
             let io = rt.scheduler();
@@ -1974,9 +2002,9 @@ mod runtime_suite {
                 sync_payload,
             );
 
-            let (sync_plan, sync_bp) =
+            let (sync_plan, sync_program) =
                 SingleI64Table::build_morsel_plan(sync_obj, MORSELS, ROWS_PER_MORSEL);
-            let vals_sync = drain_scan_values(&runtime, sync_plan, sync_bp, 2).await?;
+            let vals_sync = drain_scan_values(&runtime, sync_plan, sync_program, 2).await?;
             vortex_ensure!(vals_sync.len() == total_rows, "sync row count mismatch");
 
             // Now dynamically register an async driver on the SAME runtime and run sync + async together!
@@ -1993,13 +2021,13 @@ mod runtime_suite {
             );
             async_drv.insert(async_obj, async_payload);
 
-            let (p_sync2, bp_sync2) =
+            let (p_sync2, program_sync2) =
                 SingleI64Table::build_morsel_plan(sync_obj, MORSELS, ROWS_PER_MORSEL);
-            let (p_async, bp_async) =
+            let (p_async, program_async) =
                 SingleI64Table::build_morsel_plan(async_obj, MORSELS, ROWS_PER_MORSEL);
             let (v_sync2, v_async) = futures::future::try_join(
-                drain_scan_values(&runtime, p_sync2, bp_sync2, 2),
-                drain_scan_values(&runtime, p_async, bp_async, 2),
+                drain_scan_values(&runtime, p_sync2, program_sync2, 2),
+                drain_scan_values(&runtime, p_async, program_async, 2),
             )
             .await?;
             vortex_ensure!(
@@ -2161,15 +2189,14 @@ mod runtime_suite {
             dyn_range,
         )
         .bind(&st_dt)?;
-        let bp = Arc::new(Blueprint::compile(
+        let request = ScanRequest::project_columns(
             &st_dt,
             Some(filter),
             ColMask::from_indices(vec![FieldId(1)]),
-        )?);
+        )?;
 
         let sched = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
-        let scan =
-            Scan::open_with_scheduler(root_plan, ScanSpec::new(bp), sched, OrderMode::RowOrdered)?;
+        let scan = Scan::open_with_scheduler(root_plan, request, sched, OrderMode::RowOrdered)?;
         let mut worker = scan.worker();
         let mut exec_ctx = scan.session().create_execution_ctx();
         let mut out_vals = Vec::new();
@@ -2247,9 +2274,9 @@ mod runtime_suite {
             assert_eq!(driver.physical_reads(), 0);
 
             // (a) Cold Scan #1 populates all 4 × 64 KiB = 256 KiB blocks in native `RuntimeIoRouter` cache.
-            let (plan_a1, bp_a1) =
+            let (plan_a1, program_a1) =
                 SingleI64Table::build_morsel_plan(obj_a, MORSELS_A, ROWS_PER_MORSEL);
-            let out_a1 = drain_scan_values(&runtime, plan_a1, bp_a1, 4).await?;
+            let out_a1 = drain_scan_values(&runtime, plan_a1, program_a1, 4).await?;
             let expected_a: Vec<i64> = (0..TOTAL_ROWS_A).map(|i| 10_000 + (i as i64)).collect();
             assert_eq!(out_a1, expected_a);
             assert!(driver.physical_reads() > 0);
@@ -2310,9 +2337,9 @@ mod runtime_suite {
             driver.reset_physical_reads();
             let hits_before = runtime.block_cache_hits();
             let misses_before = runtime.block_cache_misses();
-            let (plan_a2, bp_a2) =
+            let (plan_a2, program_a2) =
                 SingleI64Table::build_morsel_plan(obj_a, MORSELS_A, ROWS_PER_MORSEL);
-            let out_a2 = drain_scan_values(&runtime, plan_a2, bp_a2, 4).await?;
+            let out_a2 = drain_scan_values(&runtime, plan_a2, program_a2, 4).await?;
             assert_eq!(out_a2, expected_a);
             assert_eq!(
                 driver.physical_reads(),
@@ -2345,9 +2372,9 @@ mod runtime_suite {
                 Arc::clone(&driver) as Arc<dyn HostIoDriver>,
             );
             driver.insert(obj_b, payload_b);
-            let (plan_b, bp_b) =
+            let (plan_b, program_b) =
                 SingleI64Table::build_morsel_plan(obj_b, MORSELS_B, ROWS_PER_MORSEL);
-            let out_b = drain_scan_values(&runtime, plan_b, bp_b, 4).await?;
+            let out_b = drain_scan_values(&runtime, plan_b, program_b, 4).await?;
             assert_eq!(out_b.len(), TOTAL_ROWS_B);
             let st_after_b = runtime
                 .block_cache_stats()
@@ -2372,9 +2399,9 @@ mod runtime_suite {
 
             // (d2) Re-populate warm blocks and drop `ScanRuntime` WITHOUT calling `clear_caches()` ->
             // `S3FifoInner::drop` must shrink `HostMemoryAccountant` to exact `0 B`!
-            let (plan_a3, bp_a3) =
+            let (plan_a3, program_a3) =
                 SingleI64Table::build_morsel_plan(obj_a, MORSELS_A, ROWS_PER_MORSEL);
-            let out_a3 = drain_scan_values(&runtime, plan_a3, bp_a3, 2).await?;
+            let out_a3 = drain_scan_values(&runtime, plan_a3, program_a3, 2).await?;
             assert_eq!(out_a3, expected_a);
             assert_eq!(runtime.block_cache_resident_bytes(), 256 * 1024);
             assert_eq!(accountant.reserved_bytes(), 256 * 1024);
@@ -2427,8 +2454,9 @@ mod runtime_suite {
             );
             driver.insert(obj_id, payload.clone());
 
-            let (plan, bp) = SingleI64Table::build_morsel_plan(obj_id, MORSELS, ROWS_PER_MORSEL);
-            let out = drain_scan_values(&rt_oom, plan, bp, 2).await?;
+            let (plan, program) =
+                SingleI64Table::build_morsel_plan(obj_id, MORSELS, ROWS_PER_MORSEL);
+            let out = drain_scan_values(&rt_oom, plan, program, 2).await?;
             let expected: Vec<i64> = (0..TOTAL_ROWS).map(|i| 42 + (i as i64)).collect();
             assert_eq!(out, expected);
             assert!(
@@ -2560,12 +2588,12 @@ mod runtime_suite {
                 );
                 let (plan, _) = SingleI64Table::build_morsel_plan(obj, 64, 128);
                 let dtype = plan.dtype().clone();
-                let bp = Blueprint::compile(
+                let request = ScanRequest::project_columns(
                     &dtype,
                     Some(lt(lit(cutoff), col("val")).bind(&dtype)?),
                     ColMask::from_indices(vec![FieldId(0)]),
                 )?;
-                let scan = Arc::new(runtime.open_scan(plan, Arc::new(bp), OrderMode::Unordered)?);
+                let scan = Arc::new(runtime.open_scan(plan, request, OrderMode::Unordered)?);
                 let mut ctx = scan.session().create_execution_ctx();
                 let mut values = Vec::new();
                 let mut stream =
@@ -2604,8 +2632,11 @@ mod runtime_suite {
         let runtime = ScanRuntime::new(4 * 1024 * 1024);
         let plan = resident_morsels(64, 128);
         let dtype = plan.dtype().clone();
-        let bp = Blueprint::project_all(&dtype, Some(lt(root(), lit(0_i64)).bind(&dtype)?));
-        let scan = Arc::new(runtime.open_scan(plan, Arc::new(bp), OrderMode::Unordered)?);
+        let request = ScanRequest::new(
+            Some(lt(root(), lit(0_i64)).bind(&dtype)?),
+            scandal::plan::Emit::project_all(&dtype),
+        );
+        let scan = Arc::new(runtime.open_scan(plan, request, OrderMode::Unordered)?);
         let mut stream =
             scandal_tokio::ScanArrayStream::new(scan, Arc::clone(runtime.pump()), dtype)
                 .with_yield_next(false);
@@ -2643,8 +2674,8 @@ mod runtime_suite {
         for target in [None, Some(1)] {
             let plan = resident_morsels(MORSELS, ROWS_PER_MORSEL);
             let dtype = plan.dtype().clone();
-            let bp = Arc::new(Blueprint::project_all(&dtype, None));
-            let scan = Arc::new(runtime.open_scan(plan, bp, OrderMode::Unordered)?);
+            let request = ScanRequest::new(None, scandal::plan::Emit::project_all(&dtype));
+            let scan = Arc::new(runtime.open_scan(plan, request, OrderMode::Unordered)?);
             let mut exec = scan.session().create_execution_ctx();
             let mut stream =
                 scandal_tokio::ScanArrayStream::new(scan, Arc::clone(runtime.pump()), dtype)

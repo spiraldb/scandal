@@ -4,7 +4,7 @@ use crate::plan::{AggRequest, DynamicExprUpdates, Emit};
 use vortex_array::aggregate_fn::fns::first::First;
 use vortex_array::aggregate_fn::fns::last::Last;
 
-use super::Blueprint;
+use super::ScanProgram;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MergeLaw {
@@ -40,7 +40,7 @@ pub(super) struct PartialPolicy {
 
 impl PartialPolicy {
     pub(super) fn compile(emit: &Emit) -> Box<[Self]> {
-        Blueprint::aggregate_requests(emit)
+        emit.aggregates()
             .iter()
             .map(|req| Self {
                 merge: MergeLaw::for_request(req, |_| false),
@@ -54,7 +54,7 @@ impl PartialPolicy {
     }
 }
 
-impl Blueprint {
+impl ScanProgram {
     /// Permit arbitrary grouping and order of partials for selected measures,
     /// including mixtures of metadata and decoded rows. The host must accept
     /// all such evaluation trees under its SQL semantics. Floating-point sums
@@ -63,11 +63,15 @@ impl Blueprint {
     /// Replacing the emit resets the declaration.
     #[must_use]
     pub fn with_reorderable_aggregates(mut self, accepts: impl Fn(&AggRequest) -> bool) -> Self {
-        let requests = Self::aggregate_requests(&self.emit);
+        self.set_reorderable_aggregates(accepts);
+        self
+    }
+
+    pub(crate) fn set_reorderable_aggregates(&mut self, accepts: impl Fn(&AggRequest) -> bool) {
+        let requests = self.emit.aggregates();
         for (policy, req) in self.partials.iter_mut().zip(requests) {
             policy.merge = MergeLaw::for_request(req, &accepts);
         }
-        self
     }
 
     pub(crate) fn needs_source_positions(&self) -> bool {
@@ -90,6 +94,7 @@ impl Blueprint {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use vortex_array::aggregate_fn::combined::PairOptions;
     use vortex_array::aggregate_fn::fns::all_null::AllNull;
     use vortex_array::aggregate_fn::fns::first::First;
@@ -102,8 +107,8 @@ mod tests {
     use vortex_error::VortexResult;
     use vortex_expr::root;
 
-    use super::Blueprint;
-    use crate::format::ScanSpec;
+    use super::ScanProgram;
+    use crate::ScanRequest;
     use crate::plan::{AggRequest, CompareOperator, Emit, dynamic, gt, lit};
 
     #[test]
@@ -118,8 +123,11 @@ mod tests {
                 Sum.bind(opts),
             ),
         ];
-        let ordered = ScanSpec::new(Blueprint::compile_aggregates(None, measures.clone()).into())
-            .for_expansion(crate::compile::EvidenceEvaluator::default_session());
+        let ordered = ScanRequest::from(Arc::new(ScanProgram::compile_aggregates(
+            None,
+            measures.clone(),
+        )))
+        .for_expansion(crate::compile::EvidenceEvaluator::default_session());
         assert!(ordered.can_concatenate_all());
         assert!(!ordered.can_reorder_all());
         assert!(ordered.can_reorder_slot(2));
@@ -132,7 +140,7 @@ mod tests {
                 Sum.bind(opts),
             ),
         ]);
-        let mixed = ScanSpec::new(Blueprint::compile_aggregates(None, measures).into())
+        let mixed = ScanRequest::from(Arc::new(ScanProgram::compile_aggregates(None, measures)))
             .for_expansion(crate::compile::EvidenceEvaluator::default_session());
         assert!(!mixed.can_concatenate_all());
         for slot in 0..7 {
@@ -159,10 +167,10 @@ mod tests {
                 aggs,
             },
         ] {
-            let bp = Blueprint::compile_emit(None, emit.clone())
+            let program = ScanProgram::compile_emit(None, emit.clone())
                 .with_reorderable_aggregates(|req| req.func.is::<AllNull>())
                 .with_filter(Some(gt(root(), lit(0_i64)).bind(&dtype)?));
-            let request = ScanSpec::new(bp.clone().into())
+            let request = ScanRequest::from(Arc::new(program.clone()))
                 .for_expansion(crate::compile::EvidenceEvaluator::default_session());
             assert!(!request.can_reorder_all());
             assert!(!request.can_reorder_slot(0));
@@ -170,7 +178,7 @@ mod tests {
             assert!(request.can_reorder_slot(2));
             assert!(!request.can_reorder_slot(3));
             assert!(
-                !ScanSpec::new(bp.with_emit(emit).into())
+                !ScanRequest::from(Arc::new(program.with_emit(emit)))
                     .for_expansion(crate::compile::EvidenceEvaluator::default_session())
                     .can_reorder_slot(2)
             );
@@ -189,7 +197,7 @@ mod tests {
             root(),
         )
         .bind(&dtype)?;
-        let bp = Blueprint::compile_aggregates(
+        let program = ScanProgram::compile_aggregates(
             None,
             vec![
                 AggRequest::expr(input, AllNull.bind(EmptyOptions)),
@@ -198,12 +206,12 @@ mod tests {
         )
         .with_reorderable_aggregates(|req| req.func.is::<AllNull>());
         assert!(
-            ScanSpec::new(bp.clone().into())
+            ScanRequest::from(Arc::new(program.clone()))
                 .for_expansion(crate::compile::EvidenceEvaluator::default_session())
                 .can_reorder_all()
         );
-        assert!(!bp.can_fold_slot(0));
-        assert!(bp.can_fold_slot(1));
+        assert!(!program.can_fold_slot(0));
+        assert!(program.can_fold_slot(1));
         Ok(())
     }
 }

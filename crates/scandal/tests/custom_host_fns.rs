@@ -53,11 +53,11 @@ use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
+use scandal::ScanRequest;
 use scandal::compile::{
-    Blueprint, DictPushdownCompiler, DictPushdownEligibility, EvidenceEvaluator, IneligibleReason,
-    ZoneStats,
+    DictPushdownCompiler, DictPushdownEligibility, EvidenceEvaluator, IneligibleReason,
+    ScanProgram, ZoneStats,
 };
-use scandal::format::ScanSpec;
 use scandal::io::{
     ByteRead, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec,
     PhysicalRead, Priority, ReadResult, ReadTarget,
@@ -783,7 +783,7 @@ fn drive_scan_sans_io(
         }
     }
 
-    let aggs = if scan.blueprint().is_aggregate() {
+    let aggs = if matches!(scan.emit(), scandal::plan::Emit::Aggregate(_)) {
         worker.finish_aggregates()?
     } else {
         Vec::new()
@@ -869,14 +869,14 @@ fn duckdb_checked_div_rejected_from_dict_pushdown_and_safe_on_unreferenced_zero(
         }),
     });
 
-    let bp = Arc::new(Blueprint::compile(
+    let program = Arc::new(ScanProgram::compile(
         &struct_dtype,
         Some(pred_div),
         ColMask::from_indices(vec![FieldId(1)]),
     )?);
     let scan = Scan::open_with_scheduler(
         root_plan,
-        ScanSpec::new(Arc::clone(&bp)),
+        ScanRequest::from(Arc::clone(&program)),
         scheduler,
         OrderMode::RowOrdered,
     )?;
@@ -914,7 +914,7 @@ fn duckdb_checked_div_rejected_from_dict_pushdown_and_safe_on_unreferenced_zero(
     });
     let bad_scan = Scan::open_with_scheduler(
         bad_root,
-        ScanSpec::new(bp),
+        ScanRequest::from(program),
         bad_sched,
         OrderMode::RowOrdered,
     )?;
@@ -954,7 +954,7 @@ fn clickhouse_ascii_lower_eq_pushes_to_dict_values_and_executes_in_emit_project(
         DictPushdownEligibility::Eligible(FieldId(0))
     );
 
-    let bp_miss = Arc::new(Blueprint::compile(
+    let program_miss = Arc::new(ScanProgram::compile(
         &struct_dtype,
         Some(pred_miss),
         ColMask::from_indices(vec![FieldId(1)]),
@@ -1004,7 +1004,7 @@ fn clickhouse_ascii_lower_eq_pushes_to_dict_values_and_executes_in_emit_project(
 
     let scan_miss = Scan::open_with_scheduler(
         root_miss,
-        ScanSpec::new(bp_miss),
+        ScanRequest::from(program_miss),
         sched_miss,
         OrderMode::RowOrdered,
     )?;
@@ -1053,7 +1053,7 @@ fn clickhouse_ascii_lower_eq_pushes_to_dict_values_and_executes_in_emit_project(
     )
     .bind(&struct_dtype)?;
 
-    let bp_hit = Arc::new(Blueprint::compile_project(Some(pred_hit), proj_expr));
+    let program_hit = Arc::new(ScanProgram::compile_project(Some(pred_hit), proj_expr));
     let sched_hit = Arc::new(IoScheduler::new(IoLimits::default(), None));
     let obj_hit_vals = register_obj(&sched_hit, "mem://ch_hit_vals");
     let obj_hit_codes = register_obj(&sched_hit, "mem://ch_hit_codes");
@@ -1071,7 +1071,7 @@ fn clickhouse_ascii_lower_eq_pushes_to_dict_values_and_executes_in_emit_project(
     });
     let scan_hit = Scan::open_with_scheduler(
         root_hit,
-        ScanSpec::new(bp_hit),
+        ScanRequest::from(program_hit),
         sched_hit,
         OrderMode::RowOrdered,
     )?;
@@ -1208,13 +1208,13 @@ fn duckdb_total_order_max_zero_io_when_nan_free_and_automatic_fallback_when_nan_
         data: Plan::from_partitions(float_dt.clone(), vec![z0_leaf, z1_leaf, z2_leaf]),
     });
 
-    let bp_agg = Arc::new(
-        Blueprint::compile_aggregates(None, vec![req_max.clone()])
+    let program_agg = Arc::new(
+        ScanProgram::compile_aggregates(None, vec![req_max.clone()])
             .with_reorderable_aggregates(|req| req.func.is::<DuckDbTotalOrderMax>()),
     );
     let scan_clean = Scan::open_with_scheduler(
         zoned_clean_plan,
-        ScanSpec::new(Arc::clone(&bp_agg)),
+        ScanRequest::from(Arc::clone(&program_agg)),
         sched_clean,
         OrderMode::RowOrdered,
     )?;
@@ -1300,7 +1300,7 @@ fn duckdb_total_order_max_zero_io_when_nan_free_and_automatic_fallback_when_nan_
 
     let scan_mixed = Scan::open_with_scheduler(
         zoned_mixed_plan,
-        ScanSpec::new(bp_agg),
+        ScanRequest::from(program_agg),
         sched_mixed,
         OrderMode::RowOrdered,
     )?;

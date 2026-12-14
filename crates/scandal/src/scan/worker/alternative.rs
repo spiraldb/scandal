@@ -34,13 +34,13 @@ enum State {
 pub(super) struct Alternative {
     state: Mutex<State>,
     // The frontier can own this task between worker attachments.
-    owner: Weak<Work>,
+    owner: Weak<SharedScan>,
 }
 
 impl Alternative {
     pub(super) fn for_queue(
         queue: &[(usize, EvidencePlan)],
-        owner: &Arc<Work>,
+        owner: &Arc<SharedScan>,
     ) -> Option<Arc<Self>> {
         // Only subsequent operations can be repriced after a suspension.
         let eligible = queue.iter().enumerate().any(|(i, (_, plan))| {
@@ -106,7 +106,7 @@ impl Alternative {
                 if self
                     .owner
                     .upgrade()
-                    .is_some_and(|work| work.scheduler.read_is_resident(read))
+                    .is_some_and(|shared_scan| shared_scan.scheduler.read_is_resident(read))
                 {
                     Poll::Ready(Ok(true))
                 } else {
@@ -116,8 +116,8 @@ impl Alternative {
             .await?
         };
         if retired {
-            if let Some(work) = self.owner.upgrade()
-                && let Some(observer) = &work.observer
+            if let Some(shared_scan) = self.owner.upgrade()
+                && let Some(observer) = &shared_scan.observer
             {
                 observer.emit(EvidenceEvent::InputReady {
                     id,
@@ -135,7 +135,7 @@ impl Alternative {
     }
 
     fn consider(&self, idle: &mut Idle<'_>, subtree_context: &mut SubtreeContext) {
-        let work = idle.work;
+        let shared_scan = idle.shared_scan;
         let (candidate, arm) = {
             let mut state = self.state.lock();
             match *state {
@@ -150,7 +150,7 @@ impl Alternative {
         let Candidate { id, read, complete } = candidate;
         if arm {
             idle.recheck = true;
-            if let Some(observer) = &work.observer {
+            if let Some(observer) = &shared_scan.observer {
                 observer.emit(EvidenceEvent::Armed {
                     id,
                     target: read.target,
@@ -158,7 +158,7 @@ impl Alternative {
             }
             return;
         }
-        let scheduler = &work.scheduler;
+        let scheduler = &shared_scan.scheduler;
         if subtree_context.resources.speculative.is_some() {
             return;
         }
@@ -171,17 +171,17 @@ impl Alternative {
                 *self.state.lock() = State::Spent;
                 return;
             }
-            work.io_scope.subscribing_child()
+            shared_scan.io_scope.subscribing_child()
         } else {
             let Some(profile) = scheduler.latency_profile(read.target.object) else {
                 return;
             };
             if idle.issued != 0
-                || Opportunity::room(scheduler, read, work.peers(), 1, profile).is_none()
+                || Opportunity::room(scheduler, read, shared_scan.peers(), 1, profile).is_none()
             {
                 return;
             }
-            work.io_scope.speculative_child()
+            shared_scan.io_scope.speculative_child()
         };
         let mut session = scope.session();
         let subscription = if complete {
@@ -204,7 +204,7 @@ impl Alternative {
             return;
         }
         idle.issued = read.target.read.len();
-        if let Some(observer) = &work.observer {
+        if let Some(observer) = &shared_scan.observer {
             observer.emit(EvidenceEvent::Prefetched {
                 id,
                 target: read.target,
@@ -214,7 +214,7 @@ impl Alternative {
 }
 
 struct Idle<'a> {
-    work: &'a Work,
+    shared_scan: &'a SharedScan,
     issued: usize,
     recheck: bool,
 }
@@ -222,7 +222,7 @@ struct Idle<'a> {
 impl ScanWorker {
     pub(super) fn reconsider_evidence(&mut self) {
         let mut idle = Idle {
-            work: &self.shared,
+            shared_scan: &self.registration,
             issued: 0,
             recheck: false,
         };

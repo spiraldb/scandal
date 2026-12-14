@@ -14,11 +14,11 @@ use async_trait::async_trait;
 use futures::StreamExt as _;
 use futures::stream::{self};
 use scandal::ObjectLatencyProfile;
-use scandal::ScanV3SessionExt;
+use scandal::ScanSessionExt;
 use scandal::budget::SegmentBudget;
-use scandal::compile::Blueprint;
 use scandal::host::VortexReadAtDriver;
 use scandal::io::{IoLimits, IoScheduler};
+use scandal::operator::scan::ScanRequest;
 use scandal::plan::Emit;
 use scandal::scan::{OrderMode, Scan, ScanParticipant};
 use vortex_array::dtype::{DType, FieldPath};
@@ -40,9 +40,9 @@ use crate::registry::DecodedSegmentCache;
 
 use scandal_tokio::{ScanArrayStream, SharedIoPump};
 
-/// One file entry inside a [`VortexV3DataSource`].
+/// One file entry inside a [`ScandalDataSource`].
 #[derive(Clone)]
-pub struct VortexV3FileEntry {
+pub struct VortexFileEntry {
     /// Human-readable path or URI identifying this file.
     pub location: Arc<str>,
     /// Underlying async random-access reader for the file.
@@ -57,7 +57,7 @@ pub struct VortexV3FileEntry {
     pub latency_profile: Option<ObjectLatencyProfile>,
 }
 
-impl VortexV3FileEntry {
+impl VortexFileEntry {
     /// The explicit [`Self::latency_profile`], else the one inferred from [`Self::read_at`].
     #[must_use]
     pub fn resolved_latency_profile(&self) -> ObjectLatencyProfile {
@@ -66,9 +66,9 @@ impl VortexV3FileEntry {
     }
 }
 
-impl fmt::Debug for VortexV3FileEntry {
+impl fmt::Debug for VortexFileEntry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("VortexV3FileEntry")
+        f.debug_struct("VortexFileEntry")
             .field("location", &self.location)
             .field("byte_size", &self.byte_size)
             .field("has_cached_footer", &self.cached_footer.is_some())
@@ -81,23 +81,23 @@ impl fmt::Debug for VortexV3FileEntry {
 /// Unordered partitions share a [`Scan`] over lazy file nodes and steal work
 /// across files. Ordered scans execute one partition per file in table order.
 #[derive(Clone)]
-pub struct VortexV3DataSource {
+pub struct ScandalDataSource {
     dtype: DType,
     session: VortexSession,
-    files: Vec<VortexV3FileEntry>,
+    files: Vec<VortexFileEntry>,
 }
 
-impl fmt::Debug for VortexV3DataSource {
+impl fmt::Debug for ScandalDataSource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("VortexV3DataSource")
+        f.debug_struct("ScandalDataSource")
             .field("dtype", &self.dtype)
             .field("file_count", &self.files.len())
             .finish()
     }
 }
 
-impl VortexV3DataSource {
-    /// Creates a [`VortexV3DataSource`] over a single already-opened [`VortexFile`].
+impl ScandalDataSource {
+    /// Creates a [`ScandalDataSource`] over a single already-opened [`VortexFile`].
     #[must_use]
     pub fn from_file(
         file: &VortexFile,
@@ -108,7 +108,7 @@ impl VortexV3DataSource {
         Self {
             dtype: file.dtype().clone(),
             session: file.session().clone(),
-            files: vec![VortexV3FileEntry {
+            files: vec![VortexFileEntry {
                 location: location.into(),
                 read_at,
                 byte_size,
@@ -118,14 +118,14 @@ impl VortexV3DataSource {
         }
     }
 
-    /// Creates a multi-file [`VortexV3DataSource`] over `files` sharing `dtype`.
+    /// Creates a multi-file [`ScandalDataSource`] over `files` sharing `dtype`.
     pub fn from_files(
         dtype: DType,
         session: VortexSession,
-        files: Vec<VortexV3FileEntry>,
+        files: Vec<VortexFileEntry>,
     ) -> VortexResult<Self> {
         if files.is_empty() {
-            vortex_bail!("VortexV3DataSource requires at least one file");
+            vortex_bail!("ScandalDataSource requires at least one file");
         }
         Ok(Self {
             dtype,
@@ -136,12 +136,12 @@ impl VortexV3DataSource {
 
     /// Returns the file entries backing this source.
     #[must_use]
-    pub fn files(&self) -> &[VortexV3FileEntry] {
+    pub fn files(&self) -> &[VortexFileEntry] {
         &self.files
     }
 
     /// Bind an explicit batch-producing output, including a nested unnest.
-    /// The Blueprint determines the batch schema for every partition.
+    /// The scan request determines the batch schema for every partition.
     pub fn scan_with_emit(
         &self,
         scan_request: VortexScanRequest,
@@ -152,12 +152,8 @@ impl VortexV3DataSource {
             .as_ref()
             .map(|f| f.bind(&self.dtype)?.optimize_recursive())
             .transpose()?;
-        let blueprint = Arc::new(Blueprint::compile_emit_with_session(
-            bound_filter,
-            emit,
-            &self.session,
-        ));
-        let Some(output_dtype) = blueprint.expected_output_dtype() else {
+        let request = ScanRequest::new_with_session(bound_filter, emit, &self.session);
+        let Some(output_dtype) = request.expected_output_dtype() else {
             vortex_bail!("Vortex DataSource requires a batch-producing scan");
         };
         let total_files = self.files.len() as u64;
@@ -184,7 +180,7 @@ impl VortexV3DataSource {
         }
 
         if selected_files.is_empty() {
-            return Ok(Box::new(VortexV3DataSourceScan {
+            return Ok(Box::new(ScandalDataSourceScan {
                 dtype: output_dtype,
                 partitions: Vec::new(),
             }));
@@ -222,13 +218,9 @@ impl VortexV3DataSource {
                 lazy_files.push(Arc::new(lazy));
             }
             let plan = VortexLazyTableFile::build_table_plan(lazy_files, self.dtype.clone());
-            let mut builder = Scan::builder_with_scheduler(
-                plan,
-                scandal::format::ScanSpec::new(blueprint),
-                scheduler,
-                OrderMode::Unordered,
-            )?
-            .with_session(self.session.clone());
+            let mut builder =
+                Scan::builder_with_scheduler(plan, request, scheduler, OrderMode::Unordered)?
+                    .with_session(self.session.clone());
             if let Some(limit) = scan_request.limit {
                 builder = builder.with_row_limit(limit);
             }
@@ -244,7 +236,7 @@ impl VortexV3DataSource {
             let total_bytes = self.byte_size();
             let partitions: Vec<PartitionRef> = (0..worker_count)
                 .map(|index| {
-                    let p: PartitionRef = Box::new(VortexV3SharedPartition {
+                    let p: PartitionRef = Box::new(SharedScanPartition {
                         index,
                         participant: scan.participate(),
                         io_poller: Arc::clone(&io_poller),
@@ -263,7 +255,7 @@ impl VortexV3DataSource {
                     p
                 })
                 .collect();
-            return Ok(Box::new(VortexV3DataSourceScan {
+            return Ok(Box::new(ScandalDataSourceScan {
                 dtype: output_dtype,
                 partitions,
             }));
@@ -273,13 +265,13 @@ impl VortexV3DataSource {
         let partitions: Vec<PartitionRef> = selected_files
             .into_iter()
             .map(|(index, entry)| {
-                let p: PartitionRef = Box::new(VortexV3OrderedFilePartition {
+                let p: PartitionRef = Box::new(OrderedFilePartition {
                     index,
                     entry,
                     table_dtype: self.dtype.clone(),
                     output_dtype: output_dtype.clone(),
                     session: self.session.clone(),
-                    blueprint: Arc::clone(&blueprint),
+                    request: request.clone(),
                     row_range: scan_request.row_range.clone(),
                     selection: scan_request.selection.clone(),
                     limit: scan_request.limit,
@@ -288,7 +280,7 @@ impl VortexV3DataSource {
             })
             .collect();
 
-        Ok(Box::new(VortexV3DataSourceScan {
+        Ok(Box::new(ScandalDataSourceScan {
             dtype: output_dtype,
             partitions,
         }))
@@ -296,7 +288,7 @@ impl VortexV3DataSource {
 }
 
 #[async_trait]
-impl DataSource for VortexV3DataSource {
+impl DataSource for ScandalDataSource {
     fn dtype(&self) -> &DType {
         &self.dtype
     }
@@ -336,12 +328,12 @@ impl DataSource for VortexV3DataSource {
     }
 }
 
-struct VortexV3DataSourceScan {
+struct ScandalDataSourceScan {
     dtype: DType,
     partitions: Vec<PartitionRef>,
 }
 
-impl DataSourceScan for VortexV3DataSourceScan {
+impl DataSourceScan for ScandalDataSourceScan {
     fn dtype(&self) -> &DType {
         &self.dtype
     }
@@ -355,7 +347,7 @@ impl DataSourceScan for VortexV3DataSourceScan {
     }
 }
 
-struct VortexV3SharedPartition {
+struct SharedScanPartition {
     index: usize,
     participant: ScanParticipant,
     io_poller: Arc<SharedIoPump>,
@@ -364,7 +356,7 @@ struct VortexV3SharedPartition {
     byte_size: Precision<u64>,
 }
 
-impl Partition for VortexV3SharedPartition {
+impl Partition for SharedScanPartition {
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -390,19 +382,19 @@ impl Partition for VortexV3SharedPartition {
     }
 }
 
-struct VortexV3OrderedFilePartition {
+struct OrderedFilePartition {
     index: usize,
-    entry: VortexV3FileEntry,
+    entry: VortexFileEntry,
     table_dtype: DType,
     output_dtype: DType,
     session: VortexSession,
-    blueprint: Arc<Blueprint>,
+    request: ScanRequest,
     row_range: Option<std::ops::Range<u64>>,
     selection: Selection,
     limit: Option<u64>,
 }
 
-impl Partition for VortexV3OrderedFilePartition {
+impl Partition for OrderedFilePartition {
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -449,13 +441,8 @@ impl Partition for VortexV3OrderedFilePartition {
             // Single worker sequentially drains chunks in file order even without upfront row count.
             OrderMode::Unordered
         };
-        let mut builder = Scan::builder_with_scheduler(
-            plan,
-            scandal::format::ScanSpec::new(self.blueprint),
-            scheduler,
-            order_mode,
-        )?
-        .with_session(self.session);
+        let mut builder = Scan::builder_with_scheduler(plan, self.request, scheduler, order_mode)?
+            .with_session(self.session);
         if let Some(limit) = self.limit {
             builder = builder.with_row_limit(limit);
         }

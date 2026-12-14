@@ -81,10 +81,10 @@ impl Siblings {
         measures: Vec<AggRequest>,
         completion_order: &[ObjectId],
     ) -> VortexResult<()> {
-        let query = Blueprint::compile_aggregates(None, measures);
+        let query = ScanProgram::compile_aggregates(None, measures);
         let scan = Scan::open_with_scheduler(
             plan,
-            ScanSpec::new(Arc::new(query)),
+            ScanRequest::from(Arc::new(query)),
             Arc::clone(&self.scheduler),
             OrderMode::Unordered,
         )?;
@@ -151,11 +151,11 @@ fn floating_sum_permission_releases_the_suffix_while_the_prefix_is_blocked() -> 
             dtype.clone(),
             SumV2.bind(NumericalAggregateOpts::include_nans()),
         );
-        let query = Blueprint::compile_aggregates(None, vec![req])
+        let query = ScanProgram::compile_aggregates(None, vec![req])
             .with_reorderable_aggregates(|r| parallel && r.is_floating_sum());
         let scan = Scan::open_with_scheduler(
             Plan::from_partitions(dtype, vec![part(io.early, 0.25_f64), part(io.late, 0.5)]),
-            ScanSpec::new(Arc::new(query)),
+            ScanRequest::from(Arc::new(query)),
             io.scheduler.clone(),
             OrderMode::Unordered,
         )?;
@@ -280,8 +280,13 @@ fn selectors_and_max(dtype: &DType) -> Vec<AggRequest> {
 fn selector_scan(plan: Arc<Plan>) -> Scan {
     let mut measures = selectors_and_max(plan.dtype());
     measures.push(AggRequest::row_count());
-    let query = Blueprint::compile_aggregates(None, measures);
-    Scan::open(plan, ScanSpec::new(Arc::new(query)), OrderMode::Unordered).expect("valid scan")
+    let query = ScanProgram::compile_aggregates(None, measures);
+    Scan::open(
+        plan,
+        ScanRequest::from(Arc::new(query)),
+        OrderMode::Unordered,
+    )
+    .expect("valid scan")
 }
 
 fn expected(rows: u64) -> [Scalar; 4] {
@@ -383,10 +388,10 @@ fn singleton(value: i64) -> Arc<Plan> {
 fn checked_sum_scan(parts: Vec<Arc<Plan>>) -> Scan {
     let dtype = parts[0].dtype().clone();
     let sum = AggRequest::root(dtype.clone(), SumV2.bind(NumericalAggregateOpts::default()));
-    let query = Blueprint::compile_aggregates(None, vec![sum]);
+    let query = ScanProgram::compile_aggregates(None, vec![sum]);
     Scan::open(
         Plan::from_partitions(dtype, parts),
-        ScanSpec::new(Arc::new(query)),
+        ScanRequest::from(Arc::new(query)),
         OrderMode::Unordered,
     )
     .expect("valid scan")
@@ -546,8 +551,8 @@ fn nested_directory_cannot_revoke_an_opaque_parent_grant() -> VortexResult<()> {
             dtype.clone(),
             vec![directory, singleton(33)],
         ));
-        let spec = ScanSpec::new(Arc::new(Blueprint::project_all(&dtype, None)));
-        let scan = Scan::builder(input, spec, OrderMode::RowOrdered)?
+        let request = ScanRequest::new(None, crate::plan::Emit::project_all(&dtype));
+        let scan = Scan::builder(input, request, OrderMode::RowOrdered)?
             .with_options(ScanOptions::new().with_max_scan_lazy_scouts(1))
             .start();
         let mut worker = scan.worker();
@@ -588,10 +593,10 @@ fn checked_sum_inherits_one_grant_through_nested_files() -> VortexResult<()> {
     let prefix = Arc::new(Plan::Lazy(Arc::new(Manifest(prefix, false))));
     let manifest = lazy(Plan::from_partitions(dtype.clone(), vec![prefix, suffix]));
     let sum = AggRequest::root(dtype, SumV2.bind(NumericalAggregateOpts::default()));
-    let query = Blueprint::compile_aggregates(None, vec![sum]);
+    let query = ScanProgram::compile_aggregates(None, vec![sum]);
     let scan = Scan::builder(
         manifest,
-        ScanSpec::new(Arc::new(query)),
+        ScanRequest::from(Arc::new(query)),
         OrderMode::Unordered,
     )?
     .with_options(ScanOptions::new().with_max_scan_lazy_scouts(1))
@@ -701,7 +706,7 @@ fn failed_compute_invalidates_all_workers() -> VortexResult<()> {
     for scan in final_sums() {
         let mut owner = scan.worker();
         let mut peer = scan.worker();
-        let mut ctx = ExecutionCtx::new(owner.shared.request.session().clone());
+        let mut ctx = ExecutionCtx::new(owner.registration.request.session().clone());
         assert!(owner.drive(&mut ctx, &mut RejectCompute).is_err());
         assert!(owner.take_agg_state().is_err());
         drop(owner);

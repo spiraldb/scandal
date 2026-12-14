@@ -13,8 +13,8 @@ use std::sync::atomic::AtomicU64;
 
 use futures::future::BoxFuture;
 use rustc_hash::{FxHashMap, FxHashSet};
+use scandal::ScanRequest;
 use scandal::cache::PlanCacheIdentity;
-use scandal::compile::Blueprint;
 use scandal::format::LayoutDemand;
 use scandal::io::{ByteRead, IoIntent, IoRequest, ObjectId, ObjectIdentity, ReadTarget};
 use scandal::kernel::RowSet;
@@ -178,7 +178,7 @@ impl VortexLowerCx {
     /// decoded by this query plan directly from `footer`'s layout tree and `segment_map` in
     /// $O(\text{\#projected\_segments})$ without materializing per-morsel [`Plan`] children.
     pub fn collect_projected_segment_announces(
-        blueprint: &Blueprint,
+        request: &ScanRequest,
         footer: &Footer,
         object_id: ObjectId,
     ) -> VortexResult<Vec<IoRequest>> {
@@ -186,7 +186,7 @@ impl VortexLowerCx {
         if root_layout.row_count() == 0 {
             return Ok(Vec::new());
         }
-        let cols = blueprint.masks().decode_cols(blueprint.is_aggregate());
+        let cols = request.decode_columns();
         let masks = cols.to_field_masks(root_layout.dtype());
         if masks.is_empty() {
             return Ok(Vec::new());
@@ -786,9 +786,8 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicI64, Ordering};
 
-    use crate::VortexV3DataSource;
+    use crate::ScandalDataSource;
     use futures::TryStreamExt;
-    use scandal::compile::Blueprint;
     use scandal::io::{
         ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec,
         ReadResult,
@@ -866,7 +865,7 @@ mod tests {
                 .await?;
             let bytes = bytes.freeze();
             let file = session.open_options().open_buffer(bytes.clone())?;
-            let source = VortexV3DataSource::from_file(
+            let source = ScandalDataSource::from_file(
                 &file,
                 Arc::new(bytes.clone()),
                 "in-memory",
@@ -940,17 +939,17 @@ mod tests {
             let vxf = session.open_options().open_buffer(file_bytes.clone())?;
             let root_dt = vxf.dtype().clone();
 
-            let bp_a = Arc::new(Blueprint::compile(
+            let request_a = scandal::ScanRequest::project_columns(
                 &root_dt,
                 None,
                 ColMask::from_indices(vec![FieldId(0)]),
-            )?);
+            )?;
 
-            let bp_b = Arc::new(Blueprint::compile(
+            let request_b = scandal::ScanRequest::project_columns(
                 &root_dt,
                 None,
                 ColMask::from_indices(vec![FieldId(1)]),
-            )?);
+            )?;
 
             let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
             let obj_id = scheduler.register(ObjectSpec::new(
@@ -960,10 +959,16 @@ mod tests {
                 Some(file_bytes.len() as u64),
             ));
 
-            let announces_a =
-                VortexLowerCx::collect_projected_segment_announces(&bp_a, vxf.footer(), obj_id)?;
-            let announces_b =
-                VortexLowerCx::collect_projected_segment_announces(&bp_b, vxf.footer(), obj_id)?;
+            let announces_a = VortexLowerCx::collect_projected_segment_announces(
+                &request_a,
+                vxf.footer(),
+                obj_id,
+            )?;
+            let announces_b = VortexLowerCx::collect_projected_segment_announces(
+                &request_b,
+                vxf.footer(),
+                obj_id,
+            )?;
             assert!(
                 announces_a.len() >= 2,
                 "expected >= 2 chunks for col_a, got {}",
@@ -978,7 +983,7 @@ mod tests {
             }
 
             let shared_state = Arc::new(VortexSharedState::new());
-            let request = scandal::format::ScanSpec::new(bp_a);
+            let request = request_a;
             let plan =
                 VortexLowerCx::for_footer(vxf.footer(), &session, vxf.segment_source(), obj_id)
                     .lower_selected(
@@ -1117,14 +1122,14 @@ mod tests {
                     col("event_time"),
                 )
                 .bind(&root_dt)?;
-                let bp = Arc::new(Blueprint::compile(
+                let request = scandal::ScanRequest::project_columns(
                     &root_dt,
                     Some(predicate),
                     ColMask::from_indices(vec![FieldId(0)]),
-                )?);
+                )?;
                 let scan = Scan::builder_with_scheduler(
                     Arc::clone(&plan),
-                    scandal::format::ScanSpec::new(Arc::clone(&bp)),
+                    request,
                     Arc::clone(&scheduler),
                     OrderMode::Unordered,
                 )?

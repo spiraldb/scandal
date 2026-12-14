@@ -52,10 +52,10 @@ use vortex_layout::session::LayoutSession;
 use vortex_session::VortexSession;
 
 use scandal::budget::SegmentBudget;
-use scandal::compile::Blueprint;
-use scandal::format::{FileFormat, ScanNeeds, ScanSpec, ScanTuning};
+use scandal::format::{FileFormat, LayoutHints, LayoutRequirements};
 use scandal::host::{HostIoDriver, LocalFileDriver, MemoryObjectDriver};
 use scandal::io::{CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
+use scandal::operator::scan::ScanRequest;
 use scandal::plan::{
     BoundExpression, ColMask, DynamicExpression, DynamicExpressionOptions, DynamicExpressionSource,
     Expression, FieldId, Plan, ScalarFnExprExt, and, col, eq, get_item, gt_eq, lit, lt, lt_eq, or,
@@ -78,8 +78,8 @@ fn open_plan_sync(
     scheduler: &Arc<IoScheduler>,
     driver: &dyn HostIoDriver,
     obj_id: scandal::io::ObjectId,
-    needs: ScanNeeds,
-    tuning: ScanTuning,
+    requirements: LayoutRequirements,
+    hints: LayoutHints,
 ) -> VortexResult<Arc<Plan>> {
     let spec = scheduler
         .object_spec(obj_id)
@@ -90,7 +90,11 @@ fn open_plan_sync(
     let mut fut = Box::pin(open_planned(
         format,
         &spec,
-        |dtype| Ok(full_request(dtype)?.with_needs(needs).with_tuning(tuning)),
+        |dtype| {
+            Ok(full_request(dtype)?
+                .with_requirements(requirements)
+                .with_hints(hints))
+        },
         &mut io_cx,
     ));
     let waker = std::task::Waker::noop();
@@ -111,7 +115,7 @@ async fn open_plan_async(
     scheduler: &Arc<IoScheduler>,
     driver: &dyn HostIoDriver,
     obj_id: scandal::io::ObjectId,
-    tuning: ScanTuning,
+    hints: LayoutHints,
 ) -> VortexResult<Arc<Plan>> {
     let spec = scheduler
         .object_spec(obj_id)
@@ -119,7 +123,7 @@ async fn open_plan_async(
     let scope = scheduler.scope();
     let mut io_session = scope.session();
     let mut io_cx = scandal::plan::IoCx::new(&scope, &mut io_session);
-    let mut fut = Box::pin(open_full(format, &spec, tuning, &mut io_cx));
+    let mut fut = Box::pin(open_full(format, &spec, hints, &mut io_cx));
     loop {
         let polled = {
             let waker = std::task::Waker::noop();
@@ -135,10 +139,10 @@ async fn open_plan_async(
     }
 }
 
-fn vortex_tuning() -> ScanTuning {
-    ScanTuning {
+fn vortex_tuning() -> LayoutHints {
+    LayoutHints {
         target_morsel_rows: Some(VORTEX_MORSEL_ROWS),
-        ..ScanTuning::default()
+        ..LayoutHints::default()
     }
 }
 
@@ -153,7 +157,7 @@ fn open_vortex_plan_sync(
         scheduler,
         driver,
         obj_id,
-        ScanNeeds::default(),
+        LayoutRequirements::default(),
         vortex_tuning(),
     )
 }
@@ -354,11 +358,11 @@ fn open_parquet_plan_sync(
         scheduler,
         driver,
         obj_id,
-        ScanNeeds {
+        LayoutRequirements {
             dynamic_zone_cols: vec![FieldId(0)],
-            ..ScanNeeds::default()
+            ..LayoutRequirements::default()
         },
-        ScanTuning::default(),
+        LayoutHints::default(),
     )
 }
 
@@ -409,11 +413,11 @@ fn mid_scan_dynamic_filter_prunes_vortex_and_parquet_zones_with_zero_extra_leaf_
         let pq_bytes = write_zoned_parquet_file(&ids, &scores, &tags, ZONE_ROWS)?;
         let vx_footer = decode_vortex_footer(&session, &vx_bytes)?;
 
-        let bp = Arc::new(Blueprint::compile(
+        let request = ScanRequest::project_columns(
             vx_footer.layout().dtype(),
             None,
             ColMask::from_indices(vec![FieldId(0), FieldId(2)]),
-        )?);
+        )?;
 
         // --- Baseline full scan GET counts (without DynamicFilter) ---
         let full_vx_gets = {
@@ -430,7 +434,7 @@ fn mid_scan_dynamic_filter_prunes_vortex_and_parquet_zones_with_zero_extra_leaf_
             let open_gets = drv.object_gets(obj);
             let scan = Arc::new(Scan::open_with_scheduler(
                 plan,
-                ScanSpec::new(Arc::clone(&bp)),
+                request.clone(),
                 sched,
                 OrderMode::RowOrdered,
             )?);
@@ -452,7 +456,7 @@ fn mid_scan_dynamic_filter_prunes_vortex_and_parquet_zones_with_zero_extra_leaf_
             let open_gets = drv.object_gets(obj);
             let scan = Arc::new(Scan::open_with_scheduler(
                 plan,
-                ScanSpec::new(Arc::clone(&bp)),
+                request.clone(),
                 sched,
                 OrderMode::RowOrdered,
             )?);
@@ -474,17 +478,15 @@ fn mid_scan_dynamic_filter_prunes_vortex_and_parquet_zones_with_zero_extra_leaf_
         let vx_plan = open_vortex_plan_sync(&session, &vx_sched, &vx_drv, vx_obj)?;
         let vx_open_gets = vx_drv.object_gets(vx_obj);
         let vx_dyn = TestDynamicExprSource::new();
-        let vx_bp = Arc::new(
-            Blueprint::compile(
-                vx_footer.layout().dtype(),
-                Some(vx_dyn.bound_expr([col("id").bind(vx_footer.layout().dtype())?])?),
-                ColMask::from_indices(vec![FieldId(0), FieldId(2)]),
-            )?
-            .with_skip_unselective_dynamic(false),
-        );
+        let vx_request = ScanRequest::project_columns(
+            vx_footer.layout().dtype(),
+            Some(vx_dyn.bound_expr([col("id").bind(vx_footer.layout().dtype())?])?),
+            ColMask::from_indices(vec![FieldId(0), FieldId(2)]),
+        )?
+        .with_skip_unselective_dynamic(false);
         let vx_scan = Arc::new(Scan::open_with_scheduler(
             vx_plan,
-            ScanSpec::new(vx_bp),
+            vx_request,
             vx_sched,
             OrderMode::RowOrdered,
         )?);
@@ -550,17 +552,15 @@ fn mid_scan_dynamic_filter_prunes_vortex_and_parquet_zones_with_zero_extra_leaf_
         let pq_open_gets = pq_drv.object_gets(pq_obj);
 
         let pq_dyn = TestDynamicExprSource::new();
-        let pq_bp = Arc::new(
-            Blueprint::compile(
-                vx_footer.layout().dtype(),
-                Some(pq_dyn.bound_expr([col("id").bind(vx_footer.layout().dtype())?])?),
-                ColMask::from_indices(vec![FieldId(0), FieldId(2)]),
-            )?
-            .with_skip_unselective_dynamic(false),
-        );
+        let pq_request = ScanRequest::project_columns(
+            vx_footer.layout().dtype(),
+            Some(pq_dyn.bound_expr([col("id").bind(vx_footer.layout().dtype())?])?),
+            ColMask::from_indices(vec![FieldId(0), FieldId(2)]),
+        )?
+        .with_skip_unselective_dynamic(false);
         let pq_scan = Arc::new(Scan::open_with_scheduler(
             pq_plan,
-            ScanSpec::new(pq_bp),
+            pq_request,
             pq_sched,
             OrderMode::RowOrdered,
         )?);
@@ -659,17 +659,17 @@ fn limit_100_early_cancel_stops_cleanly_with_bounded_io_and_zero_leaked_budget_p
         let plan = open_parquet_plan_sync(&session, &sched, &drv, obj)?;
         let open_gets = drv.object_gets(obj);
 
-        let bp = Arc::new(Blueprint::compile(
+        let request = ScanRequest::project_columns(
             plan.dtype(),
             None,
             ColMask::from_indices(vec![FieldId(0), FieldId(2)]),
-        )?);
+        )?;
 
         // 1. Engine-enforced `LIMIT 100` (`with_row_limit(100)`) via `SyncPullScanner`:
         let scan_lim = Arc::new(
             Scan::builder_with_scheduler(
                 Arc::clone(&plan),
-                ScanSpec::new(Arc::clone(&bp)),
+                request.clone(),
                 Arc::clone(&sched),
                 OrderMode::RowOrdered,
             )?
@@ -728,7 +728,7 @@ fn limit_100_early_cancel_stops_cleanly_with_bounded_io_and_zero_leaked_budget_p
         let drop_plan = open_parquet_plan_sync(&session, &drop_sched, &drop_drv, drop_obj)?;
         let drop_scan = Arc::new(Scan::open_with_scheduler(
             drop_plan,
-            ScanSpec::new(bp),
+            request,
             drop_sched,
             OrderMode::RowOrdered,
         )?);
@@ -773,11 +773,11 @@ fn heterogeneous_vortex_plus_parquet_concat_streams_identical_arrow_batches() ->
         let tbl_dt = vx_footer.layout().dtype();
         let filter =
             and(gt_eq(col("id"), lit(150_i64)), lt(col("id"), lit(1050_i64))).bind(tbl_dt)?;
-        let bp = Arc::new(Blueprint::compile(
+        let request = ScanRequest::project_columns(
             tbl_dt,
             Some(filter),
             ColMask::from_indices(vec![FieldId(0), FieldId(1), FieldId(2)]),
-        )?);
+        )?;
 
         // --- Path A: Async `RecordBatchStream` backed by `ObjectStoreDriver` (`InMemory` ObjectStore) ---
         let mem_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
@@ -817,7 +817,7 @@ fn heterogeneous_vortex_plus_parquet_concat_streams_identical_arrow_batches() ->
             &async_sched,
             obj_driver.as_ref(),
             async_pq_id,
-            ScanTuning::default(),
+            LayoutHints::default(),
         )
         .await?;
 
@@ -825,7 +825,7 @@ fn heterogeneous_vortex_plus_parquet_concat_streams_identical_arrow_batches() ->
             Plan::try_from_partitions(tbl_dt.clone(), vec![async_vx_plan, async_pq_plan])?;
         let async_scan = Arc::new(Scan::open_with_scheduler(
             async_concat,
-            ScanSpec::new(Arc::clone(&bp)),
+            request.clone(),
             async_sched,
             OrderMode::RowOrdered,
         )?);
@@ -859,7 +859,7 @@ fn heterogeneous_vortex_plus_parquet_concat_streams_identical_arrow_batches() ->
             Plan::try_from_partitions(tbl_dt.clone(), vec![sync_vx_plan, sync_pq_plan])?;
         let sync_scan = Arc::new(Scan::open_with_scheduler(
             sync_concat,
-            ScanSpec::new(bp),
+            request,
             sync_sched,
             OrderMode::RowOrdered,
         )?);
@@ -949,21 +949,19 @@ fn dynamic_filter_constant_zone_and_single_leaf() -> VortexResult<()> {
             ),
             eq(get_item("1", root()), lit("hit")),
         ));
-        let bp = Arc::new(
-            Blueprint::compile(
-                plan.dtype(),
-                Some(df.bound_expr([
-                    col("id").bind(plan.dtype())?,
-                    col("tag").bind(plan.dtype())?,
-                ])?),
-                ColMask::from_indices(vec![FieldId(0), FieldId(2)]),
-            )?
-            .with_skip_unselective_dynamic(false),
-        );
+        let request = ScanRequest::project_columns(
+            plan.dtype(),
+            Some(df.bound_expr([
+                col("id").bind(plan.dtype())?,
+                col("tag").bind(plan.dtype())?,
+            ])?),
+            ColMask::from_indices(vec![FieldId(0), FieldId(2)]),
+        )?
+        .with_skip_unselective_dynamic(false);
 
         let scan = Arc::new(Scan::open_with_scheduler(
             plan,
-            ScanSpec::new(bp),
+            request,
             sched,
             OrderMode::RowOrdered,
         )?);
@@ -1012,18 +1010,12 @@ fn dynamic_filter_constant_zone_and_single_leaf() -> VortexResult<()> {
     ))));
     let leaf_df = TestDynamicExprSource::new();
     leaf_df.publish_bounds(20_i64, 55_i64);
-    let leaf_bp = Arc::new(
-        Blueprint::project_all(
-            leaf_plan.dtype(),
-            Some(leaf_df.bound_expr([root().bind(leaf_plan.dtype())?])?),
-        )
-        .with_skip_unselective_dynamic(false),
-    );
-    let leaf_scan = Arc::new(Scan::open(
-        leaf_plan,
-        ScanSpec::new(leaf_bp),
-        OrderMode::RowOrdered,
-    )?);
+    let leaf_request = ScanRequest::new(
+        Some(leaf_df.bound_expr([root().bind(leaf_plan.dtype())?])?),
+        scandal::plan::Emit::project_all(leaf_plan.dtype()),
+    )
+    .with_skip_unselective_dynamic(false);
+    let leaf_scan = Arc::new(Scan::open(leaf_plan, leaf_request, OrderMode::RowOrdered)?);
     let mut leaf_scanner = SyncPullScanner::new(leaf_scan, 1, Arc::new(MemoryObjectDriver::new()));
     let rb = leaf_scanner
         .next_batch()?
@@ -1094,17 +1086,15 @@ fn multi_partition_shared_io_pump_and_sibling_early_drop_isolation() -> VortexRe
         let dyn_src = TestDynamicExprSource::new();
         dyn_src.publish_bounds(0_i64, 4_095_i64);
 
-        let bp = Arc::new(
-            Blueprint::compile(
-                vx_footer.layout().dtype(),
-                Some(dyn_src.bound_expr([col("id").bind(vx_footer.layout().dtype())?])?),
-                ColMask::from_indices(vec![FieldId(0), FieldId(2)]),
-            )?
-            .with_skip_unselective_dynamic(false),
-        );
+        let request = ScanRequest::project_columns(
+            vx_footer.layout().dtype(),
+            Some(dyn_src.bound_expr([col("id").bind(vx_footer.layout().dtype())?])?),
+            ColMask::from_indices(vec![FieldId(0), FieldId(2)]),
+        )?
+        .with_skip_unselective_dynamic(false);
         let scan = Arc::new(Scan::open_with_scheduler(
             zoned_vx,
-            ScanSpec::new(bp),
+            request,
             Arc::clone(&sched),
             OrderMode::Unordered,
         )?);
@@ -1191,14 +1181,14 @@ fn multi_partition_shared_io_pump_and_sibling_early_drop_isolation() -> VortexRe
         let mem_drv = MemoryObjectDriver::new();
         mem_drv.insert(pq_obj, pq_bytes.clone());
         let pq_plan = open_parquet_plan_sync(&session, &sched, &mem_drv, pq_obj)?;
-        let bp = Arc::new(Blueprint::compile(
+        let request = ScanRequest::project_columns(
             vx_footer.layout().dtype(),
             None,
             ColMask::from_indices(vec![FieldId(0), FieldId(2)]),
-        )?);
+        )?;
         let scan = Arc::new(Scan::open_with_scheduler(
             pq_plan,
-            ScanSpec::new(bp),
+            request,
             Arc::clone(&sched),
             OrderMode::Unordered,
         )?);
@@ -1250,11 +1240,11 @@ fn multi_partition_shared_io_pump_and_sibling_early_drop_isolation() -> VortexRe
             open_vortex_plan_async(&session, &sched, obj_driver.as_ref(), vx_obj).await?;
         let vx_plan2 =
             open_vortex_plan_async(&session, &sched, obj_driver.as_ref(), vx_obj).await?;
-        let bp = Arc::new(Blueprint::compile(
+        let request = ScanRequest::project_columns(
             vx_footer.layout().dtype(),
             None,
             ColMask::from_indices(vec![FieldId(0), FieldId(2)]),
-        )?);
+        )?;
 
         // Share ONE `SharedIoPump` across two completely staggered scans (`active_partitions`
         // drops `1 -> 0` after `p0` finishes, then `p1` starts fresh `0 -> 1 -> 0`!):
@@ -1262,7 +1252,7 @@ fn multi_partition_shared_io_pump_and_sibling_early_drop_isolation() -> VortexRe
 
         let scan0 = Arc::new(Scan::open_with_scheduler(
             vx_plan1,
-            ScanSpec::new(Arc::clone(&bp)),
+            request.clone(),
             Arc::clone(&sched),
             OrderMode::RowOrdered,
         )?);
@@ -1278,7 +1268,7 @@ fn multi_partition_shared_io_pump_and_sibling_early_drop_isolation() -> VortexRe
         // Now create & drain `p1` AFTER `p0` finished and dropped (`active_partitions` was 0!):
         let scan1 = Arc::new(Scan::open_with_scheduler(
             vx_plan2,
-            ScanSpec::new(bp),
+            request,
             Arc::clone(&sched),
             OrderMode::RowOrdered,
         )?);

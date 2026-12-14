@@ -12,8 +12,8 @@ use parquet::arrow::ArrowWriter;
 use parquet::file::metadata::ParquetMetaDataReader;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet::schema::types::ColumnPath;
-use scandal::compile::Blueprint;
-use scandal::format::{ExpansionRequest, ScanNeeds, ScanSpec};
+use scandal::ScanRequest;
+use scandal::format::{ExpansionRequest, LayoutRequirements};
 use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::plan::{FieldMask, FieldPath, IoCx, LazyNode, Plan, col, eq, gt_eq, lit};
 use scandal_parquet::{ParquetIoPump, ParquetLazyFileNode, ParquetMetadataLoader, ParquetSession};
@@ -70,12 +70,8 @@ fn expand(
 ) -> VortexResult<(Arc<Plan>, usize)> {
     expand_query(
         node,
-        ScanSpec::new(Arc::new(Blueprint::compile_masks(
-            node.dtype(),
-            None,
-            &[FieldMask::All],
-        )?))
-        .for_expansion(scandal::compile::EvidenceEvaluator::default_session()),
+        ScanRequest::project_masks(node.dtype(), None, &[FieldMask::All])?
+            .for_expansion(scandal::compile::EvidenceEvaluator::default_session()),
         scheduler,
         file,
     )
@@ -169,11 +165,11 @@ fn unknown_length_file_projecting_some_columns_fits_the_table() -> VortexResult<
     let (sched, id) = scheduler_with(None);
     let node =
         ParquetLazyFileNode::with_unknown_len(id, table_dtype(PType::I32), ParquetSession::new());
-    let query = ScanSpec::new(Arc::new(Blueprint::compile_masks(
+    let query = ScanRequest::project_masks(
         node.dtype(),
         None,
         &[FieldMask::Exact(FieldPath::from_name("v"))],
-    )?))
+    )?
     .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
     let (plan, _) = expand_query(&node, query, &sched, &file)?;
     assert_eq!(plan.row_count(), ROWS as u64);
@@ -182,11 +178,11 @@ fn unknown_length_file_projecting_some_columns_fits_the_table() -> VortexResult<
     let (sched, id) = scheduler_with(None);
     let node =
         ParquetLazyFileNode::with_unknown_len(id, table_dtype(PType::I32), ParquetSession::new());
-    let query = ScanSpec::new(Arc::new(Blueprint::compile_masks(
+    let query = ScanRequest::project_masks(
         node.dtype(),
         None,
         &[FieldMask::Exact(FieldPath::from_name("id"))],
-    )?))
+    )?
     .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
     let err = expand_query(&node, query, &sched, &file).map(|_| ());
     assert!(
@@ -203,7 +199,7 @@ fn lazy_file_prunes_only_when_the_request_can_compact_rows() -> VortexResult<()>
     let (sched, id) = scheduler_with(None);
     let dtype = table_dtype(PType::I64);
     let filter = gt_eq(col("id"), lit(ROWS / 2)).bind(&dtype)?;
-    let query = ScanSpec::new(Arc::new(Blueprint::project_all(&dtype, Some(filter))));
+    let query = ScanRequest::new(Some(filter), scandal::plan::Emit::project_all(&dtype));
     let node = ParquetLazyFileNode::with_unknown_len(id, dtype, ParquetSession::new());
 
     // The first row group cannot match. Dropping it would shift the second
@@ -218,9 +214,9 @@ fn lazy_file_prunes_only_when_the_request_can_compact_rows() -> VortexResult<()>
     let (aligned, _) = expand_query(
         &node,
         query
-            .with_needs(ScanNeeds {
+            .with_requirements(LayoutRequirements {
                 row_address: true,
-                ..ScanNeeds::default()
+                ..LayoutRequirements::default()
             })
             .for_expansion(scandal::compile::EvidenceEvaluator::default_session()),
         &sched,
@@ -250,7 +246,7 @@ fn preloaded_footer_defers_bloom_and_page_reads() -> VortexResult<()> {
     let (sched, id) = scheduler_with(Some(len));
     let dtype = table_dtype(PType::I64);
     let filter = eq(col("id"), lit(42_i64)).bind(&dtype)?;
-    let query = ScanSpec::new(Arc::new(Blueprint::project_all(&dtype, Some(filter))))
+    let query = ScanRequest::new(Some(filter), scandal::plan::Emit::project_all(&dtype))
         .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
     let node = ParquetLazyFileNode::with_preloaded_footer(
         id,

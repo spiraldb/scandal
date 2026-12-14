@@ -85,31 +85,22 @@ Reply      quantity &gt; 10 exact, approved(id) in engine
       </table>
     </div>
     <p>A Bloom filter for the <strong>complete</strong> approval registry is a safe prefilter. A filter built before ID 3 enters the registry can rule out a qualifying row. ScanDAL cannot use that filter for exclusion. An engine that needs a particular null ordering, collation, overflow rule or observable error must request it and check the reply. A hint may be ignored without changing any answer.</p>
-    <p>A simplified Rust signature makes the handoff explicit. The agreement records the exact predicates, safe prefilters, <a class="term" data-term="residual" href="glossary.html#g-residual">residual inputs</a> and guarantees. The engine inspects it before rewriting the query. Only starting the plan requires host resources.</p>
-    <pre><code>fn bind(layout: Arc&lt;Layout&gt;, request: ScanRequest)
-    -&gt; Result&lt;(ScanPlan, Agreement)&gt;
-fn start(plan: Arc&lt;ScanPlan&gt;, host: Bindings)
-    -&gt; Result&lt;Run&gt;</code></pre>
-    <p>The split between <code>bind</code> and <code>start</code> lets two runs share the same plan while using different I/O limits, memory grants and sources of dynamic updates.</p>
+    <p>The host adapter decides which operators can disappear and which <a class="term" data-term="residual" href="glossary.html#g-residual">residual inputs</a> it must keep. It sends the agreed filter and output to the scan. Preparation pairs that request with a layout and an output order.</p>
+    <pre><code>use scandal::operator::scan::ScanRequest;
+
+let request = ScanRequest::new(filter, emit);
+let prepared = layout.prepare(request, order)?;
+let scan = prepared.start(scheduler);</code></pre>
+    <p>A <a class="term" data-term="plan" href="glossary.html#g-plan">PreparedScan</a> can start several independent executions with their own schedulers and counters. Clones of a request share its compiled program and can still see updates to shared dynamic inputs.</p>
   </section>
   <section class="prose">
 
-    <h2 id="blueprint">One compiled query</h2>
-    <p>The <a class="term" data-term="plan" href="glossary.html#g-plan">ScanPlan</a> holds a reference to the immutable layout, a compiled Blueprint and the accepted guarantees. A region borrows that blueprint and tracks which predicates it still needs to evaluate. For the <a href="why.html#revenue">revenue query</a>, both rows of B ship to the US and exceed ten units. The view for B can drop both tests and keep the product sum. C still needs to distinguish its two rows.</p>
-    <pre><code>struct ScanPlan {
-    layout: Arc&lt;Layout&gt;,
-    query: Blueprint,
-    guarantees: Guarantees,
-}
-struct RegionView&lt;&#x27;a&gt; {
-    query: &amp;&#x27;a Blueprint,
-    remaining: PredicateMask,
-    positions: Selection,
-}</code></pre>
-    <p>The important detail in this sketch is what the bits of <code>remaining</code> refer to. Every region uses the same expression IDs in the same blueprint, even when the formats resolve the field references differently. When a child proves a predicate, it clears one bit in its own view. Its siblings still have to account for that predicate.</p>
+    <h2 id="program">One compiled query</h2>
+    <p>The internal <code>ScanProgram</code> assigns stable identities to the predicates. A subtree sees the demand left after ancestor proofs. For the <a href="why.html#revenue">revenue query</a>, both rows of B ship to the US and exceed ten units. The view for B can drop both tests and keep the product sum. C still needs to distinguish its two rows.</p>
+    <p>A <code>LayoutDemand</code> can narrow a field or list element while retaining those identities. Proving a predicate for one subtree leaves siblings unchanged. An element hint can rule out a parent list without giving permission to remove elements from a list that survives.</p>
 
     <h2 id="dynamic">Dynamic inputs</h2>
-    <p>A changing cutoff can exclude a block only under a contract that guarantees safe tightening. A stream of join keys still being built can influence priority. It cannot certify absence. Starting another run binds fresh update sources, memory grants and object handles. An old cutoff is never part of the snapshot.</p>
+    <p>A changing cutoff can exclude a block only under a contract that guarantees safe tightening. A stream of join keys still being built can influence priority. It cannot certify absence. Each start snapshots the shared dynamic sources as planning proceeds. Compile a separate request to use independent sources.</p>
   </section>
   <figure class="fig" id="fig-request-anatomy" data-fig="4.1" data-h="286" data-h-sm="286" data-illustrative>
     <div class="fig-controls" role="group" aria-label="Scan capabilities">

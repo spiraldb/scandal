@@ -6,7 +6,7 @@ use std::sync::Arc;
 use arrow_schema::{Schema, SortOptions};
 use datafusion::common::{DataFusionError, Result as DFResult};
 use datafusion::physical_expr::LexOrdering;
-use scandal::format::{OrderedScanHint, ScanNeeds, ZoneOrderHint};
+use scandal::format::{LayoutRequirements, OrderedScanHint, ZoneOrderHint};
 use scandal::plan::FieldId;
 use scandal::scan::OrderMode;
 
@@ -41,14 +41,18 @@ impl Traversal {
         })
     }
 
-    pub(super) fn needs(&self, mut zone_cols: Vec<FieldId>, row_address: bool) -> ScanNeeds {
-        let mut needs = ScanNeeds {
+    pub(super) fn requirements(
+        &self,
+        mut zone_cols: Vec<FieldId>,
+        row_address: bool,
+    ) -> LayoutRequirements {
+        let mut requirements = LayoutRequirements {
             row_address,
-            ..ScanNeeds::default()
+            ..LayoutRequirements::default()
         };
         if let Self::Ordered(spec) = self {
             zone_cols.push(spec.lead_col);
-            needs.ordered = Some(OrderedScanHint {
+            requirements.ordered = Some(OrderedScanHint {
                 column: spec.lead_col,
                 descending: spec.output_ordering.first().options.descending,
                 verify_within_zones: spec.segment_rows.is_some(),
@@ -57,8 +61,8 @@ impl Traversal {
         }
         zone_cols.sort_unstable();
         zone_cols.dedup();
-        needs.dynamic_zone_cols = zone_cols;
-        needs
+        requirements.dynamic_zone_cols = zone_cols;
+        requirements
     }
 
     pub(super) fn segment_rows(&self) -> Option<&[u64]> {

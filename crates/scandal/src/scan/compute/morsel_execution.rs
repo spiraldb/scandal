@@ -4,7 +4,7 @@ use vortex_array::dtype::FieldPath;
 use vortex_error::VortexResult;
 
 use crate::cache::CacheKey;
-use crate::compile::Blueprint;
+use crate::compile::ScanProgram;
 use crate::io::{IoRequest, scheduler::ReadAhead};
 use crate::plan::{
     ColMask, Field, FieldId, FieldMask, FieldMaskOps, LeafNode, Plan, ReadBuffers, RowSet,
@@ -98,12 +98,12 @@ impl MorselExecution {
 
     pub(crate) fn collect_reads(
         &self,
-        blueprint: &Blueprint,
+        program: &ScanProgram,
         plan: &Plan,
         rows: &RowSet,
         out: &mut Vec<IoRequest>,
     ) -> VortexResult<()> {
-        self.collect_reads_with_masks(blueprint, plan, rows, &[FieldMask::All], false, out)
+        self.collect_reads_with_masks(program, plan, rows, &[FieldMask::All], false, out)
     }
 
     /// The same mask gate applies before a morsel exists and during execution.
@@ -120,19 +120,19 @@ impl MorselExecution {
 
     pub(crate) fn collect_reads_masked(
         &self,
-        blueprint: &Blueprint,
+        program: &ScanProgram,
         plan: &Plan,
         rows: &RowSet,
         cols: &ColMask,
         out: &mut Vec<IoRequest>,
     ) -> VortexResult<()> {
         let masks = masks_for_plan(plan, cols);
-        self.collect_reads_with_masks(blueprint, plan, rows, &masks, true, out)
+        self.collect_reads_with_masks(program, plan, rows, &masks, true, out)
     }
 
     pub(crate) fn collect_reads_with_masks(
         &self,
-        blueprint: &Blueprint,
+        program: &ScanProgram,
         plan: &Plan,
         rows: &RowSet,
         masks: &[FieldMask],
@@ -146,7 +146,7 @@ impl MorselExecution {
             PlanPath::sub_root()
         };
         self.collect_reads_at_plan_path(
-            blueprint,
+            program,
             plan,
             rows,
             masks,
@@ -159,7 +159,7 @@ impl MorselExecution {
     #[expect(clippy::too_many_arguments)]
     pub(crate) fn collect_reads_at_plan_path(
         &self,
-        blueprint: &Blueprint,
+        program: &ScanProgram,
         plan: &Plan,
         rows: &RowSet,
         masks: &[FieldMask],
@@ -167,22 +167,15 @@ impl MorselExecution {
         cur_path: Option<&FieldPath>,
         out: &mut Vec<IoRequest>,
     ) -> VortexResult<()> {
-        self.decode_cache.collect_inputs(
-            Some(blueprint),
-            plan,
-            rows,
-            masks,
-            plan_path,
-            cur_path,
-            out,
-        )
+        self.decode_cache
+            .collect_inputs(Some(program), plan, rows, masks, plan_path, cur_path, out)
     }
 
     /// Collects speculative Wave-1 element read candidates for unresolved [`Plan::List`] nodes
     /// reached under `cols` (recursing through nested `List<Struct<List<...>>>` subtrees).
     pub(crate) fn collect_speculative_list_candidates(
         &self,
-        blueprint: &Blueprint,
+        program: &ScanProgram,
         plan: &Plan,
         rows: &RowSet,
         cols: &ColMask,
@@ -193,7 +186,7 @@ impl MorselExecution {
             return Ok(());
         }
         self.collect_speculative_list_candidates_at_path(
-            blueprint,
+            program,
             plan,
             rows,
             &masks,
@@ -206,7 +199,7 @@ impl MorselExecution {
     #[expect(clippy::too_many_arguments)]
     fn collect_speculative_list_candidates_at_path(
         &self,
-        blueprint: &Blueprint,
+        program: &ScanProgram,
         plan: &Plan,
         rows: &RowSet,
         masks: &[FieldMask],
@@ -223,7 +216,7 @@ impl MorselExecution {
             | Plan::Indexed { data, .. }
             | Plan::Selected { data, .. }
             | Plan::Deleted { data, .. } => self.collect_speculative_list_candidates_at_path(
-                blueprint, data, rows, masks, plan_path, is_root, out,
+                program, data, rows, masks, plan_path, is_root, out,
             ),
             Plan::Struct { fields, .. } => {
                 let sf_opt = fields.dtype().as_struct_fields_opt();
@@ -233,14 +226,14 @@ impl MorselExecution {
                         None => vec![FieldMask::All],
                     };
                     if is_root && child_masks.iter().any(FieldMask::matches_all) {
-                        let slot = blueprint.slot_for_field_id(FieldId(idx));
+                        let slot = program.slot_for_field_id(FieldId(idx));
                         if self.decode_cache.col_cache.has(slot, rows) {
                             continue;
                         }
                     }
                     let next_path = plan_path.push(PlanStep::Field(idx));
                     self.collect_speculative_list_candidates_at_path(
-                        blueprint,
+                        program,
                         &child,
                         rows,
                         &child_masks,
@@ -256,7 +249,7 @@ impl MorselExecution {
                     let part = part?;
                     let child = part.materialize(None)?;
                     self.collect_speculative_list_candidates_at_path(
-                        blueprint,
+                        program,
                         &child,
                         &part.rows,
                         masks,
@@ -277,7 +270,7 @@ impl MorselExecution {
                 if let Some(resolved) = self.decode_cache.get_resolved_list(plan_path, rows) {
                     if !resolved.elem_rows.is_empty() {
                         self.collect_speculative_list_candidates_at_path(
-                            blueprint,
+                            program,
                             elements,
                             &resolved.elem_rows,
                             &elem_masks,
@@ -307,7 +300,7 @@ impl MorselExecution {
 
     pub(crate) fn collect_uncached_nested_nodes(
         &self,
-        blueprint: &Blueprint,
+        program: &ScanProgram,
         plan: &Plan,
         rows: &RowSet,
         masks: &[FieldMask],
@@ -320,7 +313,7 @@ impl MorselExecution {
             PlanPath::sub_root()
         };
         self.decode_cache.collect_inputs(
-            Some(blueprint),
+            Some(program),
             plan,
             rows,
             masks,
@@ -335,7 +328,7 @@ impl MorselExecution {
     /// offset resolution without issuing additional I/O).
     pub(crate) fn has_ready_unresolved_lists(
         &self,
-        blueprint: &Blueprint,
+        program: &ScanProgram,
         plan: &Plan,
         rows: &RowSet,
         masks: &[FieldMask],
@@ -348,14 +341,14 @@ impl MorselExecution {
             PlanPath::sub_root()
         };
         self.has_ready_unresolved_lists_at_plan_path(
-            blueprint, plan, rows, masks, &plan_path, is_root, buffers,
+            program, plan, rows, masks, &plan_path, is_root, buffers,
         )
     }
 
     #[expect(clippy::too_many_arguments)]
     pub(crate) fn has_ready_unresolved_lists_at_plan_path(
         &self,
-        blueprint: &Blueprint,
+        program: &ScanProgram,
         plan: &Plan,
         rows: &RowSet,
         masks: &[FieldMask],
@@ -373,7 +366,7 @@ impl MorselExecution {
             | Plan::Indexed { data, .. }
             | Plan::Selected { data, .. }
             | Plan::Deleted { data, .. } => self.has_ready_unresolved_lists_at_plan_path(
-                blueprint, data, rows, masks, plan_path, is_root, buffers,
+                program, data, rows, masks, plan_path, is_root, buffers,
             ),
             Plan::Struct { fields, row_count } => {
                 let root = FieldPath::root();
@@ -382,7 +375,7 @@ impl MorselExecution {
                     *row_count,
                     masks,
                     is_root.then_some(&root),
-                    Some(blueprint),
+                    Some(program),
                 )?;
                 for (idx, child) in &projection.singles {
                     let field = projection.field(*idx)?;
@@ -394,7 +387,7 @@ impl MorselExecution {
                     }
                     let next_plan_path = plan_path.push(field.step());
                     if self.has_ready_unresolved_lists_at_plan_path(
-                        blueprint,
+                        program,
                         child,
                         rows,
                         &field.masks,
@@ -412,7 +405,7 @@ impl MorselExecution {
                     let part = part?;
                     let child = part.materialize(None)?;
                     if self.has_ready_unresolved_lists_at_plan_path(
-                        blueprint,
+                        program,
                         &child,
                         &part.rows,
                         masks,
@@ -428,7 +421,7 @@ impl MorselExecution {
             Plan::Dict { codes, values, .. } => {
                 let codes_path = plan_path.push(PlanStep::DictCodes);
                 if self.has_ready_unresolved_lists_at_plan_path(
-                    blueprint,
+                    program,
                     codes,
                     rows,
                     &[FieldMask::All],
@@ -441,7 +434,7 @@ impl MorselExecution {
                 let val_rows = values.dictionary_value_rows()?;
                 let values_path = plan_path.push(PlanStep::DictValues);
                 self.has_ready_unresolved_lists_at_plan_path(
-                    blueprint,
+                    program,
                     values,
                     &val_rows,
                     masks,
@@ -464,7 +457,7 @@ impl MorselExecution {
                     let elem_masks = step_list_element_masks(masks);
                     let elem_path = plan_path.push(PlanStep::ListElements);
                     return self.has_ready_unresolved_lists_at_plan_path(
-                        blueprint,
+                        program,
                         elements,
                         &existing.elem_rows,
                         &elem_masks,
@@ -476,7 +469,7 @@ impl MorselExecution {
                 let selected = mapping.select(rows, *row_count)?;
                 ListMetadata::new(mapping, &selected, validity.as_deref()).ready(
                     &self.decode_cache,
-                    Some(blueprint),
+                    Some(program),
                     plan_path,
                     buffers,
                 )

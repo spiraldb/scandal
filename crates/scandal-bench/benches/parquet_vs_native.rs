@@ -28,8 +28,9 @@ use parquet::arrow::{ArrowWriter, ProjectionMask};
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::metadata::PageIndexPolicy;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
-use scandal::compile::Blueprint;
-use scandal::format::{ScanSpec, ScanTuning};
+use scandal::compile::ScanProgram;
+use scandal::format::LayoutHints;
+use scandal::operator::scan::ScanRequest;
 use scandal::plan::{
     AggRequest, AggregateFnVTableExt, CompareOperator, FloatOrder, NumericalAggregateOpts,
     ScalarCompareMode, and, col, compare_with_mode, gt_eq, like, lit,
@@ -704,10 +705,10 @@ async fn bench_parquet_rs(
     Ok(rows)
 }
 
-fn build_pre_open_blueprint(
+fn build_pre_open_program(
     spec: &QuerySpec,
     proj_mask: &ColMask,
-) -> BenchResult<Option<Arc<Blueprint>>> {
+) -> BenchResult<Option<Arc<ScanProgram>>> {
     match spec.filter_kind {
         FilterKind::None => Ok(None),
         FilterKind::LineitemAgg => {
@@ -728,7 +729,7 @@ fn build_pre_open_blueprint(
             ) {
                 aggs.push(r);
             }
-            Ok(Some(Arc::new(Blueprint::compile_aggregates(None, aggs))))
+            Ok(Some(Arc::new(ScanProgram::compile_aggregates(None, aggs))))
         }
         FilterKind::LineitemShipDiscount => {
             let dt = DatasetGen::lineitem_dtype();
@@ -742,7 +743,7 @@ fn build_pre_open_blueprint(
                 ),
             )
             .bind(&dt)?;
-            Ok(Some(Arc::new(Blueprint::compile(
+            Ok(Some(Arc::new(ScanProgram::compile(
                 &dt,
                 Some(flt),
                 proj_mask.clone(),
@@ -755,7 +756,7 @@ fn build_pre_open_blueprint(
                 like(col("URL"), lit("%vortex%")),
             )
             .bind(&dt)?;
-            Ok(Some(Arc::new(Blueprint::compile(
+            Ok(Some(Arc::new(ScanProgram::compile(
                 &dt,
                 Some(flt),
                 proj_mask.clone(),
@@ -885,7 +886,7 @@ async fn run_single_scandal_parquet(
     );
 
     let proj_mask = ColMask::from_indices(spec.project_cols.iter().copied().map(FieldId).collect());
-    let pre_blueprint = build_pre_open_blueprint(spec, &proj_mask)?;
+    let pre_program = build_pre_open_program(spec, &proj_mask)?;
 
     #[cfg(unix)]
     let local_fd: Option<(Arc<File>, u64)> = match local_path {
@@ -909,20 +910,20 @@ async fn run_single_scandal_parquet(
             Some(65_536)
         };
         let format = ParquetFormat::new(session.clone());
-        let tuning = ScanTuning {
+        let hints = LayoutHints {
             target_morsel_rows: morsel_target,
-            ..ScanTuning::default()
+            ..LayoutHints::default()
         };
         let open_fut = async {
             let (_, plan) = open_planned(
                 &format,
                 &obj_spec,
                 |dtype| {
-                    let blueprint = match &pre_blueprint {
-                        Some(bp) => Arc::clone(bp),
-                        None => Arc::new(Blueprint::compile(dtype, None, proj_mask.clone())?),
+                    let program = match &pre_program {
+                        Some(program) => Arc::clone(program),
+                        None => Arc::new(ScanProgram::compile(dtype, None, proj_mask.clone())?),
                     };
-                    Ok(ScanSpec::new(blueprint).with_tuning(tuning))
+                    Ok(ScanRequest::from(program).with_hints(hints))
                 },
                 &mut io_cx,
             )
@@ -940,15 +941,15 @@ async fn run_single_scandal_parquet(
         )
         .await?
     };
-    let blueprint = match pre_blueprint {
-        Some(bp) => bp,
-        None => Arc::new(Blueprint::compile(plan.dtype(), None, proj_mask)?),
+    let program = match pre_program {
+        Some(program) => program,
+        None => Arc::new(ScanProgram::compile(plan.dtype(), None, proj_mask)?),
     };
 
     if is_agg {
         let scan = Arc::new(Scan::open_with_scheduler(
             plan,
-            ScanSpec::new(blueprint),
+            ScanRequest::from(program),
             Arc::clone(&scheduler),
             OrderMode::Unordered,
         )?);
@@ -1004,7 +1005,7 @@ async fn run_single_scandal_parquet(
     let mut retain_sess = retain_scope.session();
     if !is_local {
         let mut reqs = Vec::new();
-        collect_announce_reads(&plan, &blueprint.masks().total_cols, &mut reqs)?;
+        collect_announce_reads(&plan, &program.masks().total_cols, &mut reqs)?;
         if !reqs.is_empty() {
             for r in reqs {
                 let _ = retain_sess.submit(r.target, IoIntent::Announce);
@@ -1013,11 +1014,11 @@ async fn run_single_scandal_parquet(
         }
     } else {
         let unioned_flt: ColMask;
-        let pf_cols = if !blueprint.conjuncts().is_empty() && file_len >= (4 << 20) {
-            unioned_flt = union_col_masks(&blueprint.masks().filter_cols);
+        let pf_cols = if !program.conjuncts().is_empty() && file_len >= (4 << 20) {
+            unioned_flt = union_col_masks(&program.masks().filter_cols);
             &unioned_flt
         } else {
-            &blueprint.masks().total_cols
+            &program.masks().total_cols
         };
         let mut reqs = Vec::new();
         collect_announce_reads(&plan, pf_cols, &mut reqs)?;
@@ -1031,7 +1032,7 @@ async fn run_single_scandal_parquet(
 
     let scan = Arc::new(Scan::open_with_scheduler(
         plan,
-        ScanSpec::new(blueprint),
+        ScanRequest::from(program),
         Arc::clone(&scheduler),
         OrderMode::Unordered,
     )?);

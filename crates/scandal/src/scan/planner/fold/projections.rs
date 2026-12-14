@@ -3,7 +3,7 @@
 use rustc_hash::FxHashMap;
 use vortex_array::dtype::DType;
 
-use crate::compile::QueryMasks;
+use crate::compile::ScanMasks;
 use crate::plan::{AggRequest, ColMask, FieldMaskOps, Plan, RowSet};
 
 pub(super) enum ProjectionLayout {
@@ -71,7 +71,7 @@ impl AggregateProjection {
             return Vec::new();
         };
         let columns = |slots: &[usize]| {
-            QueryMasks::aggregate_columns(slots.iter().map(|&slot| &requests[slot]), dtype)
+            ScanMasks::aggregate_columns(slots.iter().map(|&slot| &requests[slot]), dtype)
         };
         let shared_batch = matches!(layout, ProjectionLayout::Shared);
         if shared_batch

@@ -6,12 +6,12 @@ use vortex_array::dtype::DType;
 use vortex_session::VortexSession;
 
 use super::ExpansionRequest;
-use crate::compile::QueryMasks;
+use crate::compile::ScanMasks;
 use crate::format::LayoutDemand;
 use crate::plan::{BoundExpression, DynamicExprUpdates, LayoutPredicate, PredicateId};
 use vortex_expr::bound::lit;
 
-use crate::compile::{Blueprint, CompiledConjunct};
+use crate::compile::{CompiledConjunct, ScanProgram};
 
 #[derive(Debug, Default)]
 pub(super) struct OpenPredicates {
@@ -22,15 +22,15 @@ pub(super) struct OpenPredicates {
 
 impl OpenPredicates {
     /// Build the static subset alongside the active generation. Only the
-    /// original Blueprint ordinal identifies a live predicate after narrowing.
+    /// original ScanProgram ordinal identifies a live predicate after narrowing.
     fn collect(
-        bp: &Blueprint,
+        program: &ScanProgram,
         bindings: impl IntoIterator<Item = (usize, CompiledConjunct)>,
     ) -> Self {
         let mut all = Vec::new();
         let mut static_only = None;
         for (slot, bound) in bindings {
-            if bp.dyn_updates()[slot].is_some() {
+            if program.dyn_updates()[slot].is_some() {
                 static_only.get_or_insert_with(|| all.clone());
             } else if let Some(kept) = &mut static_only {
                 kept.push(bound.clone());
@@ -57,7 +57,7 @@ impl OpenPredicates {
     /// expression. Decline the *whole* conjunct, including under negation,
     /// without dropping its slot, input masks or dynamic attribution.
     fn snapshot_filter(expr: &BoundExpression) -> BoundExpression {
-        let snapshot = Blueprint::snapshot_dynamic_expr(expr);
+        let snapshot = ScanProgram::snapshot_dynamic_expr(expr);
         if DynamicExprUpdates::new(&snapshot).is_some() {
             lit(true)
         } else {
@@ -65,11 +65,11 @@ impl OpenPredicates {
         }
     }
 
-    pub(super) fn snapshot(bp: &Blueprint, session: &VortexSession) -> Option<Arc<Self>> {
-        let updates = bp.dyn_updates();
+    pub(super) fn snapshot(program: &ScanProgram, session: &VortexSession) -> Option<Arc<Self>> {
+        let updates = program.dyn_updates();
         // Capture element hints even when there are no row predicates. A
         // standalone expansion may derive demand repeatedly across files.
-        let elements = bp
+        let elements = program
             .compiled_unnest()
             .filter(|compiled| !compiled.elem_conjuncts.is_empty())
             .map(|compiled| {
@@ -87,9 +87,9 @@ impl OpenPredicates {
             return None;
         }
         let mut ctx = ExecutionCtx::new(session.clone());
-        let bindings = bp.conjuncts().iter().enumerate().map(|(slot, c)| {
+        let bindings = program.conjuncts().iter().enumerate().map(|(slot, c)| {
             let bound = if updates[slot].is_some() {
-                Self::pruning_only(Blueprint::compile_single_conjunct(
+                Self::pruning_only(ScanProgram::compile_single_conjunct(
                     Self::snapshot_filter(&c.eval),
                     c.filter_cols.clone(),
                     Some(session),
@@ -102,7 +102,7 @@ impl OpenPredicates {
         });
         Some(Arc::new(Self {
             elements,
-            ..Self::collect(bp, bindings)
+            ..Self::collect(program, bindings)
         }))
     }
 
@@ -119,9 +119,9 @@ impl OpenPredicates {
             let PredicateId::Filter(slot) = predicate.id else {
                 return None;
             };
-            let masks = QueryMasks::referenced_field_masks(&predicate.expression);
-            let cols = QueryMasks::masks_to_col_mask(&masks, Some(file));
-            let bound = Blueprint::compile_single_conjunct(
+            let masks = ScanMasks::referenced_field_masks(&predicate.expression);
+            let cols = ScanMasks::masks_to_col_mask(&masks, Some(file));
+            let bound = ScanProgram::compile_single_conjunct(
                 predicate.expression.clone(),
                 cols,
                 Some(request.session()),
@@ -129,7 +129,7 @@ impl OpenPredicates {
             );
             Some((slot, Self::pruning_only(bound)))
         });
-        Self::collect(&request.spec.blueprint, bindings)
+        Self::collect(request.program(), bindings)
     }
 
     pub(super) fn residual(
@@ -137,7 +137,7 @@ impl OpenPredicates {
         predicates: &[LayoutPredicate],
     ) -> Arc<Self> {
         let snapshot = request.open_conjuncts();
-        debug_assert_eq!(snapshot.len(), request.spec.blueprint.conjuncts().len());
+        debug_assert_eq!(snapshot.len(), request.program().conjuncts().len());
         let bindings = predicates.iter().filter_map(|predicate| {
             let PredicateId::Filter(slot) = predicate.id else {
                 return None;
@@ -146,6 +146,6 @@ impl OpenPredicates {
             debug_assert_eq!(bound.eval, predicate.expression);
             Some((slot, bound.clone()))
         });
-        Arc::new(Self::collect(&request.spec.blueprint, bindings))
+        Arc::new(Self::collect(request.program(), bindings))
     }
 }

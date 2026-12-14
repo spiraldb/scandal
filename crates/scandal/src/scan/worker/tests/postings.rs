@@ -94,19 +94,18 @@ fn data(wrap_key: impl FnOnce(Arc<Plan>) -> Arc<Plan>) -> (Arc<Plan>, Arc<Atomic
     )
 }
 
-fn query(predicate: BoundExpression) -> VortexResult<ScanSpec> {
-    let bp = Blueprint::compile(
+fn request(predicate: BoundExpression) -> VortexResult<ScanRequest> {
+    Ok(ScanRequest::project_columns(
         &schema(),
         Some(predicate),
         ColMask::from_indices(vec![FieldId(1)]),
     )?
-    .with_skip_unselective_dynamic(false);
-    Ok(ScanSpec::new(Arc::new(bp)))
+    .with_skip_unselective_dynamic(false))
 }
 
-fn scan_rows(plan: Arc<Plan>, spec: ScanSpec, order: OrderMode) -> VortexResult<Vec<i64>> {
+fn scan_rows(plan: Arc<Plan>, request: ScanRequest, order: OrderMode) -> VortexResult<Vec<i64>> {
     let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
-    let scan = Scan::open_with_scheduler(plan, spec, scheduler.clone(), order)?;
+    let scan = Scan::open_with_scheduler(plan, request, scheduler.clone(), order)?;
     let rows = drain_scan_i64(&scan, &scheduler)?;
     // Each 4-row group contains tags on both sides of the static search keys.
     assert_eq!(scan.telemetry().zones_pruned_static, 0);
@@ -182,7 +181,10 @@ fn postings_preserve_residuals_and_physical_order() -> VortexResult<()> {
                         } else {
                             OrderMode::RowOrdered
                         };
-                        assert_eq!(scan_rows(plan, query(predicate.clone())?, order)?, expected);
+                        assert_eq!(
+                            scan_rows(plan, request(predicate.clone())?, order)?,
+                            expected
+                        );
                         assert_eq!(
                             source.probes.load(Ordering::Relaxed),
                             usize::from(layout != 1)
@@ -202,7 +204,7 @@ fn postings_preserve_residuals_and_physical_order() -> VortexResult<()> {
 #[test]
 fn split_and_window_keep_the_child_origin_and_residual() -> VortexResult<()> {
     let predicate = eq(col("tag"), lit(7_i64)).bind(&schema())?;
-    let spec = query(predicate.clone())?;
+    let request = request(predicate.clone())?;
     let source = Postings::new(predicate, 7, 8);
     let (child, _) = data(|key| key);
     let plan = Arc::new(Plan::Indexed {
@@ -211,7 +213,7 @@ fn split_and_window_keep_the_child_origin_and_residual() -> VortexResult<()> {
     });
     let window = WindowedPlan::slice(&plan, 4..12)?;
     assert_eq!(
-        scan_rows(window, spec.clone(), OrderMode::Reverse)?,
+        scan_rows(window, request.clone(), OrderMode::Reverse)?,
         [10, 6]
     );
     assert_eq!(source.probes.load(Ordering::Relaxed), 0);
@@ -219,7 +221,7 @@ fn split_and_window_keep_the_child_origin_and_residual() -> VortexResult<()> {
         data: plan,
         deletes: Arc::new(ResolvedDeleteSource::new(RowSet::from_indices(vec![6, 9]))),
     });
-    let mut splitter = Splitter::new(plan, 2).with_spec(spec.clone());
+    let mut splitter = Splitter::new(plan, 2).with_request(request.clone());
     let SplitProgress::Done(parts) = splitter.step()? else {
         panic!("resident lookup requested I/O")
     };
@@ -227,7 +229,11 @@ fn split_and_window_keep_the_child_origin_and_residual() -> VortexResult<()> {
     assert_eq!(parts.iter().map(|p| p.estimated_rows).sum::<u64>(), 4);
     let mut actual = Vec::new();
     for part in parts {
-        actual.extend(scan_rows(part.plan, spec.clone(), OrderMode::RowOrdered)?);
+        actual.extend(scan_rows(
+            part.plan,
+            request.clone(),
+            OrderMode::RowOrdered,
+        )?);
     }
     assert_eq!(actual, [2, 10]);
     assert_eq!(source.probes.load(Ordering::Relaxed), 1);
@@ -270,7 +276,7 @@ fn dynamic_lookup_cannot_discharge_a_tighter_residual() -> VortexResult<()> {
         index: Arc::new(Tighten(cutoff.clone())),
     });
     assert_eq!(
-        scan_rows(plan, query(predicate)?, OrderMode::RowOrdered)?,
+        scan_rows(plan, request(predicate)?, OrderMode::RowOrdered)?,
         [0, 4, 8, 11]
     );
     assert_eq!(cutoff.load(Ordering::SeqCst), 7);
@@ -310,7 +316,7 @@ impl SecondaryIndex for PreparedPostings {
 
 #[test]
 fn prepared_postings_are_local_to_one_execution_and_must_fit_the_child() -> VortexResult<()> {
-    let spec = query(eq(col("tag"), lit(7_i64)).bind(&schema())?)?;
+    let request = request(eq(col("tag"), lit(7_i64)).bind(&schema())?)?;
     for malformed in [false, true] {
         let source = Arc::new(PreparedPostings {
             preparations: AtomicUsize::new(0),
@@ -328,20 +334,24 @@ fn prepared_postings_are_local_to_one_execution_and_must_fit_the_child() -> Vort
         let plan = Plan::try_from_partitions(schema(), vec![indexed.clone(), indexed.clone()])?;
         for run in 1..=2 {
             assert_eq!(
-                scan_rows(plan.clone(), spec.clone(), OrderMode::RowOrdered)?,
+                scan_rows(plan.clone(), request.clone(), OrderMode::RowOrdered)?,
                 [2, 6, 10, 2, 6, 10]
             );
             assert_eq!(source.preparations.load(Ordering::Relaxed), run);
             assert_eq!(decodes.load(Ordering::Relaxed) > 0, malformed);
         }
         if malformed {
-            let mut splitter = Splitter::new(indexed, 2).with_spec(spec.clone());
+            let mut splitter = Splitter::new(indexed, 2).with_request(request.clone());
             let SplitProgress::Done(parts) = splitter.step()? else {
                 panic!("resident lookup requested I/O")
             };
             let mut rows = Vec::new();
             for part in parts {
-                rows.extend(scan_rows(part.plan, spec.clone(), OrderMode::RowOrdered)?);
+                rows.extend(scan_rows(
+                    part.plan,
+                    request.clone(),
+                    OrderMode::RowOrdered,
+                )?);
             }
             assert_eq!(rows, [2, 6, 10]);
         }

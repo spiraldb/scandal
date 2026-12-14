@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 
-use scandal::compile::Blueprint;
-use scandal::format::ScanSpec;
+use scandal::ScanRequest;
+use scandal::compile::ScanProgram;
 use scandal::io::{ByteRead, IoLimits, IoScheduler, ObjectSpec, ReadResult, ReadTarget};
 use scandal::plan::{FieldId, FieldMask, FieldMaskOps, FieldTable, Plan, and, col, gt, lit};
 use scandal::scan::{EvidenceAction, EvidenceEvent, EvidenceSkip, OrderMode, Scan, WorkerStep};
@@ -65,7 +65,7 @@ async fn trial(at_root: bool, value: u8) -> VortexResult<()> {
         StructFields::new(FieldNames::from(["key"]), vec![ID.clone()]),
         Nullability::NonNullable,
     );
-    let query = Blueprint::compile_project(
+    let query = ScanProgram::compile_project(
         Some(gt(col("key"), lit(0_u64)).bind(&dtype)?),
         col("key").bind(&dtype)?,
     );
@@ -78,7 +78,7 @@ async fn trial(at_root: bool, value: u8) -> VortexResult<()> {
     });
     let scan = Scan::open_with_scheduler(
         if at_root { indexed(table) } else { table },
-        ScanSpec::new(Arc::new(query)),
+        ScanRequest::from(Arc::new(query)),
         Arc::clone(&io),
         OrderMode::RowOrdered,
     )?;
@@ -174,14 +174,14 @@ fn independent_field_probes_cannot_both_claim_the_same_speculative_slot() -> Vor
         Nullability::NonNullable,
     );
     let filter = and(gt(col("a"), lit(0_u64)), gt(col("b"), lit(0_u64)));
-    let query = Blueprint::project_all(&dtype, Some(filter.bind(&dtype)?));
+    let query = ScanProgram::project_all(&dtype, Some(filter.bind(&dtype)?));
     let (tx, rx) = mpsc::channel();
     let scan = Scan::builder_with_scheduler(
         Arc::new(Plan::Struct {
             row_count: 1,
             fields: Arc::new(Keys { dtype, children }),
         }),
-        ScanSpec::new(Arc::new(query)),
+        ScanRequest::from(Arc::new(query)),
         Arc::clone(&io),
         OrderMode::RowOrdered,
     )?

@@ -41,8 +41,9 @@ use parquet::arrow::arrow_reader::{ArrowPredicateFn, ArrowReaderOptions, RowFilt
 )]
 use parquet::arrow::async_reader::{ParquetObjectReader, ParquetRecordBatchStreamBuilder};
 use parquet::file::metadata::PageIndexPolicy;
-use scandal::compile::Blueprint;
-use scandal::format::{ScanSpec, ScanTuning};
+use scandal::compile::ScanProgram;
+use scandal::format::LayoutHints;
+use scandal::operator::scan::ScanRequest;
 use scandal::plan::LazyNode;
 use scandal::plan::{
     CompareOperator, FloatOrder, ScalarCompareMode, and, col, compare_with_mode, gt_eq, like, lit,
@@ -248,10 +249,10 @@ async fn verify_and_bench_s3_coalescing() -> BenchResult {
                 cols: col_plans,
             }),
         });
-        let bp = Arc::new(Blueprint::project_all(&struct_dt, None));
+        let request = ScanRequest::new(None, scandal::plan::Emit::project_all(&struct_dt));
         let scan = Arc::new(Scan::open_with_scheduler(
             plan,
-            ScanSpec::new(bp),
+            request,
             sched,
             OrderMode::Unordered,
         )?);
@@ -424,10 +425,10 @@ async fn verify_and_bench_row_ordered_limit_100() -> BenchResult {
         })
         .collect();
 
-    let bp = Arc::new(Blueprint::project_all(&struct_dt, None));
+    let request = ScanRequest::new(None, scandal::plan::Emit::project_all(&struct_dt));
     let scan = Scan::builder_with_scheduler(
         Plan::from_partitions(struct_dt, children),
-        scandal::format::ScanSpec::new(bp),
+        request,
         Arc::clone(&sched),
         OrderMode::RowOrdered,
     )?
@@ -542,11 +543,11 @@ async fn verify_and_bench_rung2_http_fault_recovery() -> BenchResult {
         })
         .collect();
 
-    let bp = Arc::new(Blueprint::project_all(&struct_dt, None));
+    let request = ScanRequest::new(None, scandal::plan::Emit::project_all(&struct_dt));
     let plan = Plan::try_from_partitions(struct_dt, children)?;
     let scan = Arc::new(Scan::open_with_scheduler(
         plan,
-        ScanSpec::new(bp),
+        request,
         sched,
         OrderMode::Unordered,
     )?);
@@ -840,10 +841,10 @@ fn print_rung2_row(
     );
 }
 
-fn build_pre_open_scandal_blueprint(
+fn build_pre_open_scandal_program(
     spec: &Rung2QuerySpec,
     proj_mask: &ColMask,
-) -> BenchResult<Option<Arc<Blueprint>>> {
+) -> BenchResult<Option<Arc<ScanProgram>>> {
     match spec.filter {
         Rung2Filter::None => Ok(None),
         Rung2Filter::LineitemShipDiscount => {
@@ -858,7 +859,7 @@ fn build_pre_open_scandal_blueprint(
                 ),
             )
             .bind(&dt)?;
-            Ok(Some(Arc::new(Blueprint::compile(
+            Ok(Some(Arc::new(ScanProgram::compile(
                 &dt,
                 Some(flt),
                 proj_mask.clone(),
@@ -871,7 +872,7 @@ fn build_pre_open_scandal_blueprint(
                 like(col("URL"), lit("%vortex%")),
             )
             .bind(&dt)?;
-            Ok(Some(Arc::new(Blueprint::compile(
+            Ok(Some(Arc::new(ScanProgram::compile(
                 &dt,
                 Some(flt),
                 proj_mask.clone(),
@@ -1038,7 +1039,7 @@ async fn run_scandal_parquet_once(
         Some(file_len),
     );
     let proj_mask = ColMask::from_indices(spec.project_cols.iter().map(|&c| FieldId(c)).collect());
-    let pre_blueprint = build_pre_open_scandal_blueprint(spec, &proj_mask)?;
+    let pre_program = build_pre_open_scandal_program(spec, &proj_mask)?;
 
     let open_scope = scheduler.scope();
     let mut open_sess = open_scope.session();
@@ -1050,13 +1051,13 @@ async fn run_scandal_parquet_once(
                 &format,
                 &obj_spec,
                 |dtype| {
-                    let blueprint = match &pre_blueprint {
-                        Some(bp) => Arc::clone(bp),
-                        None => Arc::new(Blueprint::compile(dtype, None, proj_mask.clone())?),
+                    let program = match &pre_program {
+                        Some(program) => Arc::clone(program),
+                        None => Arc::new(ScanProgram::compile(dtype, None, proj_mask.clone())?),
                     };
-                    Ok(ScanSpec::new(blueprint).with_tuning(ScanTuning {
+                    Ok(ScanRequest::from(program).with_hints(LayoutHints {
                         target_morsel_rows: Some(65_536),
-                        ..ScanTuning::default()
+                        ..LayoutHints::default()
                     }))
                 },
                 &mut io_cx,
@@ -1066,15 +1067,15 @@ async fn run_scandal_parquet_once(
         };
         drive_sans_io_future(open_fut, &scheduler, &store, &location, 32).await?
     };
-    let blueprint = match pre_blueprint {
-        Some(bp) => bp,
-        None => Arc::new(Blueprint::compile(plan.dtype(), None, proj_mask)?),
+    let program = match pre_program {
+        Some(program) => program,
+        None => Arc::new(ScanProgram::compile(plan.dtype(), None, proj_mask)?),
     };
 
     let retain_scope = scheduler.scope();
     let mut retain_sess = retain_scope.session();
     let mut announce_reqs = Vec::new();
-    collect_announce_reads(&plan, &blueprint.masks().total_cols, &mut announce_reqs)?;
+    collect_announce_reads(&plan, &program.masks().total_cols, &mut announce_reqs)?;
     if !announce_reqs.is_empty() {
         for r in announce_reqs {
             let _ = retain_sess.submit(r.target, IoIntent::Announce);
@@ -1086,7 +1087,7 @@ async fn run_scandal_parquet_once(
     let workers_n = 8usize.min(morsels);
     let scan = Arc::new(Scan::open_with_scheduler(
         plan,
-        ScanSpec::new(blueprint),
+        ScanRequest::from(program),
         Arc::clone(&scheduler),
         OrderMode::Unordered,
     )?);
@@ -1104,26 +1105,26 @@ async fn run_scandal_vortex_once(
     let scheduler = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
     let obj_spec = ObjectSpec::object_storage(location.as_ref(), None);
     let proj_mask = ColMask::from_indices(spec.project_cols.iter().map(|&c| FieldId(c)).collect());
-    let pre_blueprint = build_pre_open_scandal_blueprint(spec, &proj_mask)?;
+    let pre_program = build_pre_open_scandal_program(spec, &proj_mask)?;
 
     let open_scope = scheduler.scope();
     let mut open_sess = open_scope.session();
-    let (footer, blueprint, plan) = {
+    let (footer, program, plan) = {
         let mut io_cx = IoCx::new(&open_scope, &mut open_sess);
         let open_fut = async {
             let node = VortexFileNode::open(&obj_spec, session.clone(), &mut io_cx).await?;
-            let blueprint = match pre_blueprint {
-                Some(bp) => bp,
-                None => Arc::new(Blueprint::compile(node.dtype(), None, proj_mask)?),
+            let program = match pre_program {
+                Some(program) => program,
+                None => Arc::new(ScanProgram::compile(node.dtype(), None, proj_mask)?),
             };
             let plan = node
                 .expand(
-                    &ScanSpec::new(Arc::clone(&blueprint))
+                    &ScanRequest::from(Arc::clone(&program))
                         .for_expansion(scandal::compile::EvidenceEvaluator::default_session()),
                     &mut io_cx,
                 )
                 .await?;
-            Ok((node.footer().clone(), blueprint, plan))
+            Ok((node.footer().clone(), program, plan))
         };
         drive_sans_io_future(open_fut, &scheduler, &store, &location, 64).await?
     };
@@ -1153,7 +1154,7 @@ async fn run_scandal_vortex_once(
     let workers_n = 8usize.min(morsels);
     let scan = Arc::new(Scan::open_with_scheduler(
         plan,
-        ScanSpec::new(blueprint),
+        ScanRequest::from(program),
         Arc::clone(&scheduler),
         OrderMode::Unordered,
     )?);
