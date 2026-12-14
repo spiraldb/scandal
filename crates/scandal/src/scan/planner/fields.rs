@@ -163,7 +163,10 @@ impl FieldDemand {
         let col_plan = resolved.leaf_plan;
 
         let mut cur = &col_plan;
-        while let Plan::Indexed { data, .. } | Plan::WithFileMetadata { data, .. } = cur.as_ref() {
+        while let Plan::Zoned { data, .. }
+        | Plan::Indexed { data, .. }
+        | Plan::WithFileMetadata { data, .. } = cur.as_ref()
+        {
             cur = data;
         }
         let Plan::Dict {
@@ -190,6 +193,7 @@ fn plan_contains_list_or_lazy(plan: &Plan) -> bool {
         Plan::List { .. } | Plan::Lazy(_) => true,
         Plan::Leaf(_) | Plan::Nested(_) | Plan::Empty { .. } => false,
         Plan::WithFileMetadata { data, .. }
+        | Plan::Zoned { data, .. }
         | Plan::Indexed { data, .. }
         | Plan::Selected { data, .. }
         | Plan::Deleted { data, .. } => plan_contains_list_or_lazy(data),

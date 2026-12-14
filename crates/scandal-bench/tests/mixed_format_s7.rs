@@ -308,9 +308,9 @@ fn s7_mixed_format_vortex_parquet_iceberg_orc_single_scan() {
         object: orc_id,
         dtype: struct_dtype.clone(),
     })));
-    let orc_plan = Arc::new(Plan::Indexed {
+    let orc_plan = Arc::new(Plan::Zoned {
         data: orc_leaf,
-        evidence: Arc::new(OrcRowIndexZoneSource::new(
+        zones: Arc::new(OrcRowIndexZoneSource::new(
             2,
             2,
             vec![ZoneStats {

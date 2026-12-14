@@ -1,4 +1,4 @@
-//! `EvidenceSource`, file-level 0-I/O aggregate pushdown, and per-zone `ZonedLayout` pruning for Vortex.
+//! `ZoneSource`, file-level 0-I/O aggregate pushdown, and per-zone `ZonedLayout` pruning for Vortex.
 
 mod extract;
 mod pruner;
@@ -80,7 +80,10 @@ impl VortexLayoutLowerer for ZonedLowerer {
             cx.session().clone(),
         ));
 
-        Ok(Arc::new(Plan::Indexed { data, evidence }))
+        Ok(Arc::new(Plan::Zoned {
+            data,
+            zones: evidence,
+        }))
     }
 }
 

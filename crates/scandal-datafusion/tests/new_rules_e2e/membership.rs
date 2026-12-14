@@ -88,11 +88,6 @@ async fn incompatible_field_order_cannot_exclude_a_match() -> Result<(), Box<dyn
     // Swap two int64 columns. The amount 10 is absent from hash_id.
     let swapped = facts.project(&[0, 1, 3, 2, 4])?;
     let batches = [vec![swapped.clone()]];
-    let index = |schema: &arrow_schema::Schema| {
-        VortexZoneBloomIndex::try_from_file_batches(schema, &batches, &[3], 4096, 0.001)
-    };
-    assert!(index(&facts.schema()).is_err());
-    let wrong = index(&swapped.schema())?.with_io_roi_gate(false);
     let dir = TempDir::new()?;
     let path = dir.path().join("facts.vortex");
     std::fs::write(
@@ -102,9 +97,22 @@ async fn incompatible_field_order_cannot_exclude_a_match() -> Result<(), Box<dyn
     let provider = ScandalTableProvider::try_from_local_path(
         ScandalFormat::Vortex,
         &path,
-        ScandalTableConfig::default().with_vortex_bloom_index(Arc::new(wrong)),
+        ScandalTableConfig::default(),
     )
     .await?;
+    let index = |schema: &arrow_schema::Schema| {
+        VortexZoneBloomIndex::try_from_file_batches(
+            provider.table().plan(),
+            schema,
+            &batches,
+            &[3],
+            4096,
+            0.001,
+        )
+    };
+    assert!(index(&facts.schema()).is_err());
+    let wrong = index(&swapped.schema())?.with_io_roi_gate(false);
+    let provider = provider.with_vortex_bloom_index(Arc::new(wrong));
     let ctx = make_scandal_ctx(1);
     ctx.register_table("facts", Arc::new(provider))?;
     let plan = ctx
@@ -132,19 +140,20 @@ async fn physical_reordering_preserves_both_projection_and_membership() -> Resul
         write_vortex_bytes(&super::make_vortex_writer_session(), &swapped, 4096)?,
     )?;
     for indexed in [false, true] {
-        let mut config = ScandalTableConfig::default().with_arrow_schema(facts.schema());
+        let config = ScandalTableConfig::default().with_arrow_schema(facts.schema());
+        let mut provider =
+            ScandalTableProvider::try_from_local_path(ScandalFormat::Vortex, &path, config).await?;
         if indexed {
             let index = VortexZoneBloomIndex::try_from_file_batches(
+                provider.table().plan(),
                 &facts.schema(),
                 &[vec![facts.clone()]],
                 &[2, 3],
                 4096,
                 0.001,
             )?;
-            config = config.with_vortex_bloom_index(Arc::new(index.with_io_roi_gate(false)));
+            provider = provider.with_vortex_bloom_index(Arc::new(index.with_io_roi_gate(false)));
         }
-        let provider =
-            ScandalTableProvider::try_from_local_path(ScandalFormat::Vortex, &path, config).await?;
         let ctx = make_scandal_ctx(1);
         ctx.register_table("facts", Arc::new(provider))?;
         for projection in ["amount", "amount, hash_id"] {
@@ -184,5 +193,55 @@ async fn physical_reordering_preserves_both_projection_and_membership() -> Resul
             format_batches_canonical(&[facts.slice(0, 1)])?
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn equal_length_reordered_roots_cannot_share_a_filter() -> Result<(), Box<dyn Error>> {
+    let facts = build_non_monotonic_uuid_fact_batch(2, 4096)?;
+    let reversed = arrow_select::concat::concat_batches(
+        &facts.schema(),
+        &[facts.slice(4096, 4096), facts.slice(0, 4096)],
+    )?;
+    let dir = TempDir::new()?;
+    let original = dir.path().join("original.vortex");
+    let reordered = dir.path().join("reordered.vortex");
+    let session = super::make_vortex_writer_session();
+    for (path, batch) in [(&original, &facts), (&reordered, &reversed)] {
+        std::fs::write(path, write_vortex_bytes(&session, batch, 4096)?)?;
+    }
+    let provider = ScandalTableProvider::try_from_local_path(
+        ScandalFormat::Vortex,
+        &original,
+        ScandalTableConfig::default(),
+    )
+    .await?;
+    let index = VortexZoneBloomIndex::try_from_file_batches(
+        provider.table().plan(),
+        &facts.schema(),
+        &[vec![facts]],
+        &[3],
+        4096,
+        0.001,
+    )?
+    .with_io_roi_gate(false);
+    let other = ScandalTableProvider::try_from_local_path(
+        ScandalFormat::Vortex,
+        &reordered,
+        ScandalTableConfig::default().with_vortex_bloom_index(Arc::new(index)),
+    )
+    .await?;
+    let ctx = make_scandal_ctx(1);
+    ctx.register_table("facts", Arc::new(other))?;
+    let plan = ctx
+        .sql("SELECT amount FROM facts WHERE amount = 10")
+        .await?
+        .create_physical_plan()
+        .await?;
+    let scans = collect_nodes_of_type::<ScandalExec>(&plan);
+    assert_eq!(scans.len(), 1);
+    assert!(scans[0].config().vortex_bloom_index.is_none());
+    let rows = datafusion::physical_plan::collect(plan, ctx.task_ctx()).await?;
+    assert_eq!(format_batches_canonical(&rows)?, vec!["10"]);
     Ok(())
 }

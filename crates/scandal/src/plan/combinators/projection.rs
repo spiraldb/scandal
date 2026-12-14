@@ -12,9 +12,8 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use crate::compile::mask::rebind_bound_expr_to_dtype;
 use crate::plan::{
-    BoundExpression, EvidenceCost, EvidenceSource, Field, FieldId, FieldMask, FieldMaskOps,
-    IndexEvidence, IoCx, MetadataRequest, PartitionIndex, PartitionSource, Plan, RowSequence,
-    ScanQuery, ZoneBounds,
+    BoundExpression, EvidenceCost, Field, FieldId, FieldMask, FieldMaskOps, IndexEvidence, IoCx,
+    MetadataRequest, PartitionIndex, PartitionSource, Plan, RowSequence, ScanQuery, SecondaryIndex,
 };
 
 use super::{CastLeaf, FieldMapping, RemapFieldTable};
@@ -165,14 +164,18 @@ impl SchemaProjection {
                     .ok_or_else(|| vortex_err!("cannot cast struct to {}", self.table))?,
             }
             .into_plan()),
-            Plan::Indexed { data, evidence } => {
+            Plan::Zoned { data, .. } => self.apply(data),
+            Plan::Indexed {
+                data,
+                index: evidence,
+            } => {
                 let data = self.apply(data)?;
                 if self.mappings.is_none() || !evidence.supports_projected_index() {
                     return Ok(data);
                 }
                 Ok(Arc::new(Plan::Indexed {
                     data,
-                    evidence: Arc::new(ProjectedIndex {
+                    index: Arc::new(ProjectedIndex {
                         source: Arc::clone(evidence),
                         projection: Arc::clone(self),
                     }),
@@ -243,7 +246,7 @@ impl SchemaProjection {
 /// references can cross the schema boundary in a table-bound predicate.
 #[derive(Debug)]
 struct ProjectedIndex {
-    source: Arc<dyn EvidenceSource>,
+    source: Arc<dyn SecondaryIndex>,
     projection: Arc<SchemaProjection>,
 }
 
@@ -253,15 +256,7 @@ impl ProjectedIndex {
     }
 }
 
-impl EvidenceSource for ProjectedIndex {
-    fn zone_stat_cost(&self) -> Option<EvidenceCost> {
-        None
-    }
-
-    fn zone_bounds(&self) -> ZoneBounds {
-        self.source.zone_bounds()
-    }
-
+impl SecondaryIndex for ProjectedIndex {
     fn index_cost(&self, predicate: &BoundExpression) -> Option<EvidenceCost> {
         if !self.compatible(predicate) {
             return None;

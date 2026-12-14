@@ -1,4 +1,4 @@
-//! Hardened Parquet row-group & page-index statistics and `EvidenceSource` (`R6`, `R15`, `survey_3`).
+//! Hardened Parquet row-group & page-index statistics and `ZoneSource` (`R6`, `R15`, `survey_3`).
 //!
 //! Eliminates all four `parquet-rs` `StatisticsConverter` soundness/panic traps:
 //! 1. Calls `.with_missing_null_counts_as_zero(false)` so omitted `null_count` stays `None`.
@@ -43,8 +43,8 @@ use scandal::io::{IoLimits, IoScheduler};
 #[cfg(feature = "probe")]
 use scandal::kernel::{ProbeKey, SortOrder, ZoneKeySpan};
 use scandal::plan::{
-    AggRequest, ColMask, DynamicExprUpdates, EvidenceCost, EvidenceSource, FieldId, FieldMaskOps,
-    IndexEvidence, IoCx, MetadataRequest, RowSet, ZoneBounds, ZoneSelection,
+    AggRequest, ColMask, DynamicExprUpdates, EvidenceCost, FieldId, FieldMaskOps, IndexEvidence,
+    IoCx, MetadataRequest, RowSet, SecondaryIndex, ZoneBounds, ZoneSelection, ZoneSource,
 };
 #[cfg(feature = "probe")]
 use scandal::probe::sorted::KeySpanRequest;
@@ -816,7 +816,7 @@ impl ResolvedWindowBounds {
     }
 }
 
-/// Per-RowGroup `EvidenceSource` combining ragged Parquet `ColumnIndex` page stats, RowGroup fallback
+/// Per-RowGroup `ZoneSource` combining ragged Parquet `ColumnIndex` page stats, RowGroup fallback
 /// stats, and Split-Block Bloom Filters (`ParquetBloomStore`).
 pub struct ParquetZoneSource {
     row_group_idx: usize,
@@ -840,12 +840,31 @@ impl std::fmt::Debug for ParquetZoneSource {
         f.debug_struct("ParquetZoneSource")
             .field("row_group_idx", &self.row_group_idx)
             .field("rg_rows", &self.rg_rows)
-            .field("num_zones", &self.bounds_ref().len())
+            .field(
+                "resolved_zones",
+                &self.resolved_bounds.get().map(|r| r.bounds.len()),
+            )
             .finish_non_exhaustive()
     }
 }
 
 impl ParquetZoneSource {
+    pub(crate) fn attach(
+        self: Arc<Self>,
+        data: Arc<scandal::Plan>,
+        membership: bool,
+    ) -> Arc<scandal::Plan> {
+        let data = Arc::new(scandal::Plan::Zoned {
+            data,
+            zones: Arc::<Self>::clone(&self),
+        });
+        if membership {
+            Arc::new(scandal::Plan::Indexed { data, index: self })
+        } else {
+            data
+        }
+    }
+
     /// Constructs a `ParquetZoneSource` for `row_group_idx`, deferring ragged `OffsetIndex` cut-point
     /// computation until zone bounds are actually queried.
     #[must_use]
@@ -1491,7 +1510,7 @@ struct ParquetRowGroupEvidence {
     path_stats: FxHashMap<scandal::plan::FieldPath, Vec<Option<ZoneStats>>>,
 }
 
-impl EvidenceSource for ParquetRowGroupEvidence {
+impl ZoneSource for ParquetRowGroupEvidence {
     fn zone_bounds(&self) -> ZoneBounds {
         self.bounds.clone()
     }
@@ -1516,7 +1535,7 @@ impl EvidenceSource for ParquetRowGroupEvidence {
 
 const MAX_PROJECTED_CELLS: usize = 4096;
 
-impl EvidenceSource for ParquetZoneSource {
+impl SecondaryIndex for ParquetZoneSource {
     fn supports_projected_index(&self) -> bool {
         // Both paths use ParquetBloomStore::probes to resolve typed names.
         true
@@ -1550,13 +1569,19 @@ impl EvidenceSource for ParquetZoneSource {
                     .falsifies_row_group(self.row_group_idx, &self.schema_map, conjunct, io)
                     .await?
             {
-                self.bloom_store.record_pruned(self.bounds_ref().len());
+                // Count the exposed partition if discovered. A standalone
+                // membership index refutes its one physical window without
+                // constructing a page partition for diagnostics.
+                self.bloom_store
+                    .record_pruned(self.resolved_bounds.get().map_or(1, |r| r.bounds.len()));
                 return Ok(IndexEvidence::Candidates(RowSet::empty()));
             }
             Ok(IndexEvidence::Unknown)
         })
     }
+}
 
+impl ZoneSource for ParquetZoneSource {
     fn zone_bounds(&self) -> ZoneBounds {
         self.bounds_ref().clone()
     }
@@ -1724,9 +1749,9 @@ impl EvidenceSource for ParquetZoneSource {
     }
 }
 
-/// Per-column `EvidenceSource` view into a shared [`ParquetZoneSource`] for dynamic mid-scan
+/// Per-column `ZoneSource` view into a shared [`ParquetZoneSource`] for dynamic mid-scan
 /// single-column zone pruning inside `Plan::Struct` (matching Vortex per-column `ZonedLayout`s
-/// even when worker lookahead scouts past the outer RowGroup `Plan::Indexed`).
+/// even when worker lookahead scouts past the outer RowGroup `Plan::Zoned`).
 ///
 /// Computes its `ZoneBounds` strictly from `col`'s own page boundaries (not a 16-column Cartesian
 /// union) so dynamic mid-scan probes evaluate `<= P_col` zones instead of `~100`!
@@ -1746,7 +1771,7 @@ impl std::fmt::Debug for ParquetColumnZoneSource {
 }
 
 impl ParquetColumnZoneSource {
-    /// Creates a single-column `EvidenceSource` sharing `parent`'s cached RowGroup/Page stats.
+    /// Creates a single-column `ZoneSource` sharing `parent`'s cached RowGroup/Page stats.
     #[must_use]
     pub const fn new(parent: Arc<ParquetZoneSource>, col: FieldId) -> Self {
         Self {
@@ -1783,7 +1808,7 @@ impl ParquetColumnZoneSource {
     }
 }
 
-impl EvidenceSource for ParquetColumnZoneSource {
+impl ZoneSource for ParquetColumnZoneSource {
     fn zone_bounds(&self) -> ZoneBounds {
         self.bounds_ref().clone()
     }
@@ -1838,7 +1863,7 @@ mod tests {
     use vortex_error::{VortexResult, vortex_err};
 
     use scandal::io::{IoLimits, IoScheduler, ObjectId};
-    use scandal::plan::{AggRequest, EvidenceSource, FieldId, IoCx, ZoneSelection};
+    use scandal::plan::{AggRequest, FieldId, IoCx, ZoneSelection, ZoneSource};
 
     use super::{MAX_PROJECTED_CELLS, ParquetZoneSource};
     use crate::metadata::pq_err;

@@ -1,6 +1,6 @@
 //! Reusable zero-variant schema-evolution, partition-column, and virtual-column combinators.
 //!
-//! Provides composable [`LeafNode`], [`EvidenceSource`], and [`FieldTable`] building blocks without
+//! Provides composable [`LeafNode`], [`ZoneSource`], and [`FieldTable`] building blocks without
 //! adding any new [`Plan`] enum variants:
 //! - [`ConstantLeaf`] & [`ConstantEvidenceSource`]: zero-I/O partition/default columns (`dt = '2025-01-01'`,
 //!   `_file_name`, missing `NULL`, Iceberg v3 `initial-default`) with 0-I/O `falsify` pruning
@@ -32,9 +32,9 @@ pub(crate) use projection::SchemaProjection;
 
 use super::Plan;
 use super::traits::{
-    AggRequest, AggregateFnRef, BoundExpression, EvalCx, EvidenceSource, Field, FieldId, FieldMask,
-    FieldMaskOps, FieldPath, FieldTable, IoCx, IoRequest, LeafNode, ReadBuffers, ReadPreview,
-    RowSet, SeekGranularity, ZoneBounds, ZoneSelection,
+    AggRequest, AggregateFnRef, BoundExpression, EvalCx, Field, FieldId, FieldMask, FieldMaskOps,
+    FieldPath, FieldTable, IoCx, IoRequest, LeafNode, ReadBuffers, ReadPreview, RowSet,
+    SeekGranularity, ZoneBounds, ZoneSelection, ZoneSource,
 };
 
 // ============================================================================
@@ -103,7 +103,7 @@ impl LeafNode for ConstantLeaf {
     }
 }
 
-/// Zero-I/O [`EvidenceSource`] exposing exact `ZoneStats` for one or more constant columns over
+/// Zero-I/O [`ZoneSource`] exposing exact `ZoneStats` for one or more constant columns over
 /// `[0..row_count)`.
 ///
 /// Pairing [`ConstantEvidenceSource`] with [`ConstantLeaf`] allows predicates like
@@ -135,14 +135,17 @@ impl ConstantEvidenceSource {
         }
     }
 
-    /// Wraps `data` in `Plan::Indexed` with a [`ConstantEvidenceSource`] over `data.row_count()`.
+    /// Wraps `data` in `Plan::Zoned` with a [`ConstantEvidenceSource`] over `data.row_count()`.
     #[must_use]
     pub fn wrap(
         data: Arc<Plan>,
         columns: impl IntoIterator<Item = (FieldId, Scalar)>,
     ) -> Arc<Plan> {
         let evidence = Arc::new(Self::new(&data, columns));
-        Arc::new(Plan::Indexed { data, evidence })
+        Arc::new(Plan::Zoned {
+            data,
+            zones: evidence,
+        })
     }
 
     /// Looks up the precomputed [`ZoneStats`] for `col`, if registered.
@@ -152,7 +155,7 @@ impl ConstantEvidenceSource {
     }
 }
 
-impl EvidenceSource for ConstantEvidenceSource {
+impl ZoneSource for ConstantEvidenceSource {
     fn zone_bounds(&self) -> ZoneBounds {
         ZoneBounds::Fixed {
             zone_len: self.row_count.max(1),
@@ -263,7 +266,7 @@ pub(crate) fn is_float_nan(s: &Scalar) -> bool {
 
 /// Zero-I/O [`LeafNode`] emitting `base_row_id + row_ordinal` directly from `rows: &RowSet`.
 ///
-/// Because `Plan::Indexed`, `Plan::Deleted`, and late-materialization filters preserve uncompacted
+/// Because `Plan::Zoned`, `Plan::Deleted`, and late-materialization filters preserve uncompacted
 /// file-local `[0..row_count)` row ordinals inside `RowSet`, `RowIdLeaf` produces exact row
 /// lineage across zone pruning, deletion vectors, and `Plan::RowSequence` work-stealing.
 #[derive(Clone, Debug)]

@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::WindowedPlan;
 use crate::io::{IoLimits, IoScheduler};
-use crate::plan::{EvidenceSource, FieldMask, NestedNode, ZoneBounds};
+use crate::plan::{FieldMask, NestedNode, ZoneBounds, ZoneSource};
 use futures::future::BoxFuture;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::dtype::{DType, Nullability, PType};
@@ -388,7 +388,7 @@ async fn deferred_windows_keep_parent_positions_and_local_deletes() -> VortexRes
 #[derive(Debug)]
 struct Incomplete(ZoneBounds);
 
-impl EvidenceSource for Incomplete {
+impl ZoneSource for Incomplete {
     fn zone_bounds(&self) -> ZoneBounds {
         self.0.clone()
     }
@@ -401,9 +401,9 @@ fn incomplete_evidence_cannot_drop_rows_at_split_time() -> VortexResult<()> {
         Some(crate::plan::eq(crate::plan::root(), crate::plan::lit(1_u64)).bind(&DTYPE)?),
     ));
     for ranges in [vec![], vec![0..1, 2..4], vec![0..3, 2..4]] {
-        let plan = Plan::Indexed {
+        let plan = Plan::Zoned {
             data: RowIdLeaf::new(0, 4).into_plan(),
-            evidence: Arc::new(Incomplete(ZoneBounds::Ragged(ranges.into()))),
+            zones: Arc::new(Incomplete(ZoneBounds::Ragged(ranges.into()))),
         };
         let mut splitter =
             Splitter::new(Arc::new(plan), 1).with_spec(ScanSpec::new(Arc::clone(&bp)));

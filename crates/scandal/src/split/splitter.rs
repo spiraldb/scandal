@@ -1,6 +1,6 @@
 //! Sans-IO distributed `Splitter` (`Split`, `SplitState`, `SplitProgress`, `Splitter`) (`DESIGN.md` §1).
 //!
-//! Expands only the minimal `Plan::{Lazy, RowSequence, Indexed, Selected, Deleted}` metadata hierarchy required
+//! Expands only the minimal `Plan::{Lazy, RowSequence, Zoned, Indexed, Selected, Deleted}` metadata hierarchy required
 //! to produce `target_splits` load-balanced `Split`s through `IoScheduler`, skipping pruned
 //! files and zones via optional `Blueprint` and embedding `SplitDescriptor`s with pre-fetched
 //! footer bytes for 0-redundant-GET remote execution.
@@ -25,7 +25,7 @@ use crate::scan::OrderMode;
 use crate::sync::{WaitQueue, Waiter};
 use vortex_session::VortexSession;
 
-use super::prune::IndexedPruneDriver;
+use super::prune::{ZonePruner, lookup_rows};
 use super::window::{ResolvedDeleteSource, WindowedDeleteSource, WindowedPlan};
 
 /// A balanced, self-contained distributed partition of a `Plan` (`DESIGN.md` §1).
@@ -151,10 +151,14 @@ enum FrontierSlot {
         seg: PlanSegment,
         task: NodeTask<Arc<Plan>>,
     },
-    PruningIndexed {
+    LookingUpRows {
+        seg: PlanSegment,
+        task: NodeTask<Option<RowSet>>,
+    },
+    PruningZones {
         seg: PlanSegment,
         data: Arc<Plan>,
-        driver: Box<IndexedPruneDriver>,
+        driver: Box<ZonePruner>,
     },
     FetchingDeletes {
         seg: PlanSegment,
@@ -393,7 +397,28 @@ impl Splitter {
                             next_slots.push(FrontierSlot::ExpandingLazy { seg, task });
                         }
                     },
-                    FrontierSlot::PruningIndexed {
+                    FrontierSlot::LookingUpRows { mut seg, mut task } => match task.poll(&mut cx) {
+                        Poll::Ready(result) => {
+                            if let Some(rows) = result? {
+                                let before = seg.estimated_rows;
+                                seg.restrict(RowRestriction::Include(rows));
+                                self.stats.pruned_rows = self
+                                    .stats
+                                    .pruned_rows
+                                    .saturating_add(before.saturating_sub(seg.estimated_rows));
+                            }
+                            if seg.estimated_rows == 0 {
+                                self.stats.segments_pruned += 1;
+                            } else {
+                                next_slots.push(FrontierSlot::Unresolved(seg));
+                            }
+                        }
+                        Poll::Pending => {
+                            any_pending = true;
+                            next_slots.push(FrontierSlot::LookingUpRows { seg, task });
+                        }
+                    },
+                    FrontierSlot::PruningZones {
                         seg,
                         data,
                         mut driver,
@@ -410,7 +435,7 @@ impl Splitter {
                         Poll::Ready(Err(e)) => return Err(e),
                         Poll::Pending => {
                             any_pending = true;
-                            next_slots.push(FrontierSlot::PruningIndexed { seg, data, driver });
+                            next_slots.push(FrontierSlot::PruningZones { seg, data, driver });
                         }
                     },
                     FrontierSlot::FetchingDeletes {
@@ -574,13 +599,32 @@ impl Splitter {
                 }
 
                 let plan_ref = Arc::clone(&seg.plan);
+                if has_filters
+                    && plan_ref.has_exact_row_count()
+                    && matches!(plan_ref.as_ref(), Plan::Zoned { .. } | Plan::Indexed { .. })
+                {
+                    // Collect lookups before zone runs can slice away their mapping.
+                    let (indexes, data) = plan_ref.detach_indexes();
+                    if !indexes.is_empty() {
+                        changed = true;
+                        seg.plan = data;
+                        let task = lookup_rows(
+                            indexes,
+                            Arc::clone(request),
+                            seg.plan.row_count(),
+                            scheduler,
+                        );
+                        next.push(FrontierSlot::LookingUpRows { seg, task });
+                        continue;
+                    }
+                }
                 match plan_ref.as_ref() {
                     Plan::Empty { .. } => {
                         changed = true;
                         stats.segments_pruned += 1;
                         continue;
                     }
-                    Plan::WithFileMetadata { data, .. } => {
+                    Plan::WithFileMetadata { data, .. } | Plan::Indexed { data, .. } => {
                         changed = true;
                         seg.plan = Arc::clone(data);
                         next.push(FrontierSlot::Unresolved(seg));
@@ -677,9 +721,12 @@ impl Splitter {
                             }
                         }
                     }
-                    Plan::Indexed { data, evidence } => {
+                    Plan::Zoned {
+                        data,
+                        zones: evidence,
+                    } => {
                         if has_filters
-                            && let Some(driver) = IndexedPruneDriver::start(
+                            && let Some(driver) = ZonePruner::start(
                                 Arc::clone(evidence),
                                 data,
                                 Arc::clone(request),
@@ -688,7 +735,7 @@ impl Splitter {
                         {
                             changed = true;
                             stats.zones_evaluated += driver.num_zones();
-                            next.push(FrontierSlot::PruningIndexed {
+                            next.push(FrontierSlot::PruningZones {
                                 seg,
                                 data: Arc::clone(data),
                                 driver: Box::new(driver),
@@ -697,7 +744,7 @@ impl Splitter {
                             && seg.estimated_rows <= ideal_split_rows
                             && !Self::contains_unresolved_inner(data, false, !can_stop_lazy)
                         {
-                            // Preserve outer `Plan::Indexed` for 0-I/O aggregate pushdown when whole!
+                            // Preserve outer `Plan::Zoned` for 0-I/O aggregate pushdown when whole!
                             Self::finalize_or_fetch_deletes(
                                 seg,
                                 scheduler,
@@ -891,7 +938,7 @@ impl Splitter {
             }
             Plan::Lazy(_) => expand_lazy,
             Plan::Selected { .. } | Plan::Deleted { .. } => true,
-            Plan::Indexed { data, .. } => {
+            Plan::Zoned { data, .. } | Plan::Indexed { data, .. } => {
                 has_filters || Self::contains_unresolved_inner(data, has_filters, expand_lazy)
             }
             Plan::RowSequence(RowSequence::Stored(children)) => children
@@ -1029,7 +1076,8 @@ impl Splitter {
         match slot {
             FrontierSlot::Unresolved(s)
             | FrontierSlot::ExpandingLazy { seg: s, .. }
-            | FrontierSlot::PruningIndexed { seg: s, .. }
+            | FrontierSlot::LookingUpRows { seg: s, .. }
+            | FrontierSlot::PruningZones { seg: s, .. }
             | FrontierSlot::FetchingDeletes { seg: s, .. }
             | FrontierSlot::Ready(s) => s.estimated_rows,
         }
@@ -1117,6 +1165,7 @@ impl Splitter {
             Plan::WithFileMetadata { data, .. }
             | Plan::Selected { data, .. }
             | Plan::Deleted { data, .. }
+            | Plan::Zoned { data, .. }
             | Plan::Indexed { data, .. } => Self::has_opaque_window(data),
             Plan::Dict { codes, .. } => Self::has_opaque_window(codes),
             Plan::RowSequence(RowSequence::Stored(children)) => {

@@ -231,7 +231,7 @@ impl ScanWorker {
                 continue;
             };
             match pending {
-                PendingEvidence::Index { task, subtree, .. } => {
+                PendingEvidence::Subtree { task, subtree, .. } => {
                     if let Some(alt) = &task.alternative {
                         alt.consider(&mut idle, &mut subtree.subtree_context);
                     }

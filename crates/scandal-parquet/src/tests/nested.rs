@@ -486,7 +486,7 @@ fn selective_dict_multi_conjunct_float_and_int_filter_scan() -> VortexResult<()>
 }
 
 /// Deep nested Parquet `Struct` + shredded `Variant` leaf pruning via `&[FieldMask]`
-/// and nested `FieldPath` 0-I/O `EvidenceSource::bind_zone_stat` lookup.
+/// and nested `FieldPath` 0-I/O `ZoneSource::bind_zone_stat` lookup.
 #[test]
 fn nested_field_mask_prunes_parquet_struct_and_shredded_variant_leaves_with_zero_io()
 -> VortexResult<()> {

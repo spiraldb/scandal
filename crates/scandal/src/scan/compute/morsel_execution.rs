@@ -219,6 +219,7 @@ impl MorselExecution {
         }
         match plan {
             Plan::WithFileMetadata { data, .. }
+            | Plan::Zoned { data, .. }
             | Plan::Indexed { data, .. }
             | Plan::Selected { data, .. }
             | Plan::Deleted { data, .. } => self.collect_speculative_list_candidates_at_path(
@@ -368,6 +369,7 @@ impl MorselExecution {
         match plan {
             Plan::Leaf(_) | Plan::Nested(_) | Plan::Lazy(_) | Plan::Empty { .. } => Ok(false),
             Plan::WithFileMetadata { data, .. }
+            | Plan::Zoned { data, .. }
             | Plan::Indexed { data, .. }
             | Plan::Selected { data, .. }
             | Plan::Deleted { data, .. } => self.has_ready_unresolved_lists_at_plan_path(

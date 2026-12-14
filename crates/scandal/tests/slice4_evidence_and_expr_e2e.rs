@@ -3,7 +3,7 @@
 //!   (`WeightedMarginFn(revenue, cost) > 500`) AND `Emit::Project(BoundExpression)` alongside
 //!   compound arithmetic (`price * (1.0 - discount)`), plus live `DynamicFilter::bind_column_expr`
 //!   bridging into `BoundExpression` via `DynamicExpressionSource`!
-//! - Proof #3: Open secondary-index `EvidenceSource::eval_index` (`Candidates(RowSet)` +
+//! - Proof #3: Open secondary-index `SecondaryIndex::eval_index` (`Candidates(RowSet)` +
 //!   `Exact(RowSet)`) on `Plan::Indexed`, plus two-factor `EvidenceCost::RequiresIo` ROI gate
 //!   acceptance (`<= 0.20` and `>= 1 MiB` on S3) and rejection (`> 0.20` or `< 1 MiB` on S3,
 //!   while NVMe `< 1 MiB` at `<= 0.20` is accepted!).
@@ -40,10 +40,10 @@ use scandal::io::{
 };
 use scandal::kernel::CoalesceConfig;
 use scandal::plan::{
-    Arity, BoundExpression, ChildName, ColMask, EvalCx, EvidenceCost, EvidenceSource,
-    ExecutionArgs, FieldId, FieldMask, FieldMaskOps, FieldTable, IndexEvidence, IoCx, LeafNode,
-    NumericOperator, Plan, ReadBuffers, RowSet, ScalarFnExecutionResult, ScalarFnExprExt,
-    ScalarFnId, ScalarFnVTable, ZoneBounds, and, col, gt, lit, numeric, pack,
+    Arity, BoundExpression, ChildName, ColMask, EvalCx, EvidenceCost, ExecutionArgs, FieldId,
+    FieldMask, FieldMaskOps, FieldTable, IndexEvidence, IoCx, LeafNode, NumericOperator, Plan,
+    ReadBuffers, RowSet, ScalarFnExecutionResult, ScalarFnExprExt, ScalarFnId, ScalarFnVTable,
+    SecondaryIndex, ZoneBounds, and, col, gt, lit, numeric, pack,
 };
 use scandal::scan::{OrderMode, Scan, WorkerProgress};
 use vortex_array::AnyColumnar;
@@ -522,23 +522,18 @@ fn external_scalar_fn_in_filter_and_project_with_compound_expr_and_dynamic_sourc
 }
 
 // ============================================================================
-// Proof #3: Secondary Index `EvidenceSource::eval_index` (`Candidates` + `Exact`)
+// Proof #3: Secondary Index `SecondaryIndex::eval_index` (`Candidates` + `Exact`)
 //           and Two-Factor `EvidenceCost::RequiresIo` ROI Gate!
 // ============================================================================
 
 #[derive(Debug)]
 struct MockSecondaryIndex {
-    bounds: ZoneBounds,
     cost: EvidenceCost,
     response: IndexEvidence,
     probe_calls: Arc<AtomicUsize>,
 }
 
-impl EvidenceSource for MockSecondaryIndex {
-    fn zone_bounds(&self) -> ZoneBounds {
-        self.bounds.clone()
-    }
-
+impl SecondaryIndex for MockSecondaryIndex {
     fn index_cost(&self, _: &BoundExpression) -> Option<EvidenceCost> {
         Some(self.cost)
     }
@@ -617,14 +612,13 @@ fn run_indexed_scan_case(
 
     let probe_calls = Arc::new(AtomicUsize::new(0));
     let idx = Arc::new(MockSecondaryIndex {
-        bounds: ZoneBounds::Ragged(Arc::from([0..256, 256..512, 512..768, 768..1_024])),
         cost,
         response,
         probe_calls: Arc::clone(&probe_calls),
     });
     let root = Arc::new(Plan::Indexed {
         data: struct_plan,
-        evidence: idx,
+        index: idx,
     });
 
     let scan = Scan::open_with_scheduler(

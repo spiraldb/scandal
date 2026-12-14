@@ -154,7 +154,8 @@ impl ScandalExec {
 
         // The external index addresses absolute table rows and field ordinals.
         if let Some(index) = &config.vortex_bloom_index
-            && (!table.plan().has_exact_row_count() || !index.compatible_with(&table_schema))
+            && (!table.plan().has_exact_row_count()
+                || !index.compatible_with(table.plan(), &table_schema))
         {
             config.vortex_bloom_index = None;
         }
@@ -769,7 +770,7 @@ impl ScandalExec {
             .as_ref()
             .map(|attachment| attachment.index_probes());
         if let Some(index) = &self.config.vortex_bloom_index {
-            builder = builder.with_region_index(Arc::new(BoundSidecar::new(
+            builder = builder.with_root_index(Arc::new(BoundSidecar::new(
                 Arc::clone(index),
                 scan_dtype,
                 Arc::clone(counters.get_or_insert_with(Arc::default)),

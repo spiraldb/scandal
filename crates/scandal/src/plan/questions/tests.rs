@@ -13,8 +13,8 @@ use crate::compile::ZoneStats;
 use crate::compile::evidence::ZoneFacts;
 use crate::format::{FileZone, FileZones, ScanRequest, ZoneAnswers, ZoneGrain};
 use crate::plan::{
-    AggRequest, BoundExpression, ConstantLeaf, EvidenceSource, IoCx, LazyLayout, LazyNode,
-    MetadataRequest, NumericalAggregateOpts, Plan, RowDomain, RowSet, ValueBound, ZoneBounds,
+    AggRequest, BoundExpression, ConstantLeaf, IoCx, LazyLayout, LazyNode, MetadataRequest,
+    NumericalAggregateOpts, Plan, RowDomain, RowSet, ValueBound, ZoneBounds, ZoneSource,
 };
 use crate::split::ResolvedDeleteSource;
 
@@ -111,7 +111,7 @@ fn malformed_zone_tables_cannot_prove_a_partition() {
 #[derive(Debug)]
 struct Resident(Arc<ZoneFacts>);
 
-impl EvidenceSource for Resident {
+impl ZoneSource for Resident {
     fn zone_bounds(&self) -> ZoneBounds {
         ZoneBounds::Fixed {
             zone_len: 2,
@@ -160,9 +160,9 @@ fn restricted_partitions_preserve_bounds_but_invalidate_exact_extrema() -> Vorte
             input.clone(),
             vec![Some(stats)],
         )?;
-        Ok(Arc::new(Plan::Indexed {
+        Ok(Arc::new(Plan::Zoned {
             data: ConstantLeaf::new(value, 2).into_plan(),
-            evidence: Arc::new(Resident(Arc::new(facts))),
+            zones: Arc::new(Resident(Arc::new(facts))),
         }))
     };
     let left = partition(7, true)?;

@@ -3,7 +3,7 @@
 //! Proves that a downstream crate using **strictly public `scandal` APIs** can implement custom
 //! [`VortexLayoutLowerer`]s registered in [`VortexLowererRegistry`] / [`VortexLazyTableFile`]:
 //! 1. `CustomTenantStructLowerer` (`vortex.struct`): partitions a Vortex file into per-zone
-//!    `Plan::Indexed` + `Plan::Struct` (`CustomLazyFieldTable` implementing `FieldTable` in $O(K)$),
+//!    `Plan::Zoned` + `Plan::Struct` (`CustomLazyFieldTable` implementing `FieldTable` in $O(K)$),
 //!    delegating each projected field's child `LayoutRef` back into `VortexLowererRegistry::lower`.
 //! 2. `CustomZonedStatsLowerer` (`vortex.zoned`): decodes `slot(1)` zone bounds via public
 //!    `VortexLowerCx` (`segment_map`, `shared_state`, `session`) and delegates `slot(0)` back via
@@ -78,9 +78,9 @@ use scandal::format::ScanSpec;
 use scandal::host::{HostIoDriver, MemoryObjectDriver};
 use scandal::io::{IoLimits, IoRequest, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::plan::{
-    AggRequest, AggregateFnRef, BoundExpression, ColMask, EvalCx, EvidenceSource, FieldId,
-    FieldMaskOps, FieldTable, IoCx, LeafNode, Plan, ReadBuffers, RowSequence, RowSet,
-    SeekGranularity, ZoneBounds, ZoneSelection, bound,
+    AggRequest, AggregateFnRef, BoundExpression, ColMask, EvalCx, FieldId, FieldMaskOps,
+    FieldTable, IoCx, LeafNode, Plan, ReadBuffers, RowSequence, RowSet, SeekGranularity,
+    ZoneBounds, ZoneSelection, ZoneSource, bound,
 };
 use scandal::scan::{OrderMode, Scan};
 use scandal::split::SplitProgress;
@@ -229,7 +229,7 @@ impl VortexLayoutLowerer for CustomZonedDelegator {
 }
 
 // ============================================================================
-// 3. Custom `FieldTable`, `EvidenceSource`, & `VortexLayoutLowerer` for `vortex.struct`
+// 3. Custom `FieldTable`, `ZoneSource`, & `VortexLayoutLowerer` for `vortex.struct`
 // ============================================================================
 
 struct CustomLazyFieldTable {
@@ -282,7 +282,7 @@ struct CustomTenantZoneSource {
     metrics: Arc<CustomLowererMetrics>,
 }
 
-impl EvidenceSource for CustomTenantZoneSource {
+impl ZoneSource for CustomTenantZoneSource {
     fn zone_bounds(&self) -> ZoneBounds {
         ZoneBounds::Fixed {
             zone_len: self.rows.max(1),
@@ -465,9 +465,9 @@ impl VortexLayoutLowerer for CustomTenantStructLowerer {
             }
             let end = (start + zone_len).min(full_rows);
             let struct_child = cx.with_row_window(Some(start..end)).lower(layout)?;
-            children.push(Arc::new(Plan::Indexed {
+            children.push(Arc::new(Plan::Zoned {
                 data: struct_child,
-                evidence: Arc::new(CustomTenantZoneSource {
+                zones: Arc::new(CustomTenantZoneSource {
                     rows: end - start,
                     min_key,
                     max_key,

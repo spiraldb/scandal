@@ -6,8 +6,8 @@ use std::sync::Arc;
 use vortex_array::scalar::Scalar;
 
 use super::{
-    AggRequest, EvidenceSource, FieldId, LazyNode, MetadataRequest, Plan, RowSequence, ValueBound,
-    ZoneSelection,
+    AggRequest, FieldId, LazyNode, MetadataRequest, Plan, RowSequence, ValueBound, ZoneSelection,
+    ZoneSource,
 };
 use crate::format::{FileZoneMetadata, ZoneAnswers, ZoneGrain};
 
@@ -19,11 +19,15 @@ mod tests;
 /// The source owns the snapshot and mapping. A view cannot outlive either.
 #[derive(Clone, Copy)]
 pub enum EvidenceView<'a> {
-    Footer(&'a dyn LazyNode),
+    Lazy(&'a dyn LazyNode),
     FileMetadata(&'a FileZoneMetadata),
     Indexed {
         data: &'a Plan,
-        source: &'a dyn EvidenceSource,
+        index: &'a dyn super::SecondaryIndex,
+    },
+    Zoned {
+        data: &'a Plan,
+        zones: &'a dyn ZoneSource,
     },
     Partitions(&'a [Arc<Plan>]),
     /// A selection preserves bounds, but changes the inputs of exact aggregates.
@@ -36,13 +40,20 @@ impl Plan {
     #[must_use]
     pub fn evidence(&self) -> EvidenceView<'_> {
         match self {
-            Self::Lazy(node) => EvidenceView::Footer(node.as_ref()),
+            Self::Lazy(node) => EvidenceView::Lazy(node.as_ref()),
             Self::WithFileMetadata { data, metadata } if metadata.describes(data) => {
                 EvidenceView::FileMetadata(metadata)
             }
-            Self::Indexed { data, evidence } => EvidenceView::Indexed {
+            Self::Indexed { data, index } => EvidenceView::Indexed {
                 data,
-                source: evidence.as_ref(),
+                index: index.as_ref(),
+            },
+            Self::Zoned {
+                data,
+                zones: evidence,
+            } => EvidenceView::Zoned {
+                data,
+                zones: evidence.as_ref(),
             },
             Self::RowSequence(RowSequence::Stored(children)) => EvidenceView::Partitions(children),
             Self::Selected { data, .. } | Self::Deleted { data, .. } => {
@@ -78,10 +89,13 @@ impl Plan {
     ) -> Option<ZoneAnswers> {
         let rows = self.row_domain().exact_count()?;
         match self.evidence() {
+            EvidenceView::Indexed { data, .. } | EvidenceView::Zoned { data, .. } => {
+                data.zone_aggregates(requests, grain)
+            }
             EvidenceView::FileMetadata(metadata) => metadata
                 .zone_aggregates(requests, grain)
                 .filter(|answers| answers.covers(requests, rows)),
-            EvidenceView::Footer(node) => node
+            EvidenceView::Lazy(node) => node
                 .zone_aggregates(requests, grain)
                 .filter(|answers| answers.covers(requests, rows)),
             EvidenceView::Partitions(children) => {
@@ -103,8 +117,11 @@ impl Plan {
     #[must_use]
     pub fn has_membership_index(&self, column: FieldId) -> bool {
         match self.evidence() {
+            EvidenceView::Indexed { data, .. } | EvidenceView::Zoned { data, .. } => {
+                data.has_membership_index(column)
+            }
             EvidenceView::FileMetadata(metadata) => metadata.has_membership_index(column),
-            EvidenceView::Footer(node) => node.has_membership_index(column),
+            EvidenceView::Lazy(node) => node.has_membership_index(column),
             EvidenceView::Partitions(children) => children
                 .iter()
                 .any(|child| child.has_membership_index(column)),
@@ -128,15 +145,19 @@ impl EvidenceView<'_> {
 
     fn metadata_partial(self, request: &MetadataRequest) -> Option<Scalar> {
         match self {
-            Self::Footer(node) => match request {
+            Self::Lazy(node) => match request {
                 MetadataRequest::Exact(req) => node.exact_summary(req),
                 MetadataRequest::Bound(req) => node.value_bound(req),
             },
+            Self::Indexed { data, .. } => data.evidence().metadata_partial(request),
             Self::Restricted(data) => match request {
                 MetadataRequest::Bound(_) => data.evidence().metadata_partial(request),
                 MetadataRequest::Exact(_) => None,
             },
-            Self::Indexed { data, source } => {
+            Self::Zoned {
+                data,
+                zones: source,
+            } => {
                 if matches!(request, MetadataRequest::Exact(_)) && !data.preserves_physical_rows() {
                     return None;
                 }

@@ -22,7 +22,7 @@ use vortex_session::VortexSession;
 
 use scandal::compile::{CompiledConjunct, EvidenceEvaluator, ZoneStats};
 use scandal::io::ObjectId;
-use scandal::plan::{EvidenceSource, FieldId, FieldMaskOps, IoCx, ZoneBounds};
+use scandal::plan::{FieldId, FieldMaskOps, IoCx, ZoneBounds, ZoneSource};
 
 use crate::registry::{DecodedZoneStatsCache, PrebuiltZoneStatColumns};
 
@@ -47,7 +47,7 @@ struct VortexUniformZoneEvidence {
     cols: FxHashMap<FieldId, UniformPrebuiltEntry>,
 }
 
-impl EvidenceSource for VortexUniformZoneEvidence {
+impl ZoneSource for VortexUniformZoneEvidence {
     fn zone_bounds(&self) -> ZoneBounds {
         self.bounds.clone()
     }
@@ -101,7 +101,7 @@ struct VortexElementaryZoneEvidence {
     col_zones: FxHashMap<FieldId, Vec<Option<ZoneStats>>>,
 }
 
-impl EvidenceSource for VortexElementaryZoneEvidence {
+impl ZoneSource for VortexElementaryZoneEvidence {
     fn zone_bounds(&self) -> ZoneBounds {
         self.bounds.clone()
     }
@@ -392,7 +392,7 @@ impl VortexZonePruner {
 
 fn evaluate_evidence_conjuncts(
     conjuncts: &[CompiledConjunct],
-    evidence: &dyn EvidenceSource,
+    evidence: &dyn ZoneSource,
     bounds: &ZoneBounds,
     nzones: usize,
     num_fields: usize,

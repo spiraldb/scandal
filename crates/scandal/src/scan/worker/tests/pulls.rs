@@ -215,7 +215,7 @@ fn metadata_can_overlap_output_but_cannot_fail_while_output_owns_the_grant() -> 
 
 #[derive(Debug)]
 struct ColdZone(ReadTarget, AtomicUsize);
-impl EvidenceSource for ColdZone {
+impl ZoneSource for ColdZone {
     fn zone_bounds(&self) -> ZoneBounds {
         ZoneBounds::Fixed {
             zone_len: 4,

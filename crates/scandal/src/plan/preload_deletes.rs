@@ -48,9 +48,16 @@ impl Plan {
                     Self::try_from_partitions(children.dtype().clone(), preloaded)?
                 }
                 Self::WithFileMetadata { data, .. } => data.preload_deletes(io).await?,
-                Self::Indexed { data, evidence } => Arc::new(Self::Indexed {
+                Self::Indexed { data, index } => Arc::new(Self::Indexed {
                     data: data.preload_deletes(io).await?,
-                    evidence: Arc::clone(evidence),
+                    index: Arc::clone(index),
+                }),
+                Self::Zoned {
+                    data,
+                    zones: evidence,
+                } => Arc::new(Self::Zoned {
+                    data: data.preload_deletes(io).await?,
+                    zones: Arc::clone(evidence),
                 }),
                 Self::Selected { data, restriction } => Arc::new(Self::Selected {
                     data: data.preload_deletes(io).await?,

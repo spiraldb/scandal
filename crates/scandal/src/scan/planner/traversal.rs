@@ -31,7 +31,7 @@ impl SubtreeStep {
         match plan {
             Plan::WithFileMetadata { data, .. } => Self::for_plan(data, evidence),
             Plan::Lazy(_) => Self::Expand,
-            Plan::Indexed { .. } => Self::Recheck,
+            Plan::Zoned { .. } | Plan::Indexed { .. } => Self::Recheck,
             _ if evidence => Self::Recheck,
             _ => Self::Rows,
         }

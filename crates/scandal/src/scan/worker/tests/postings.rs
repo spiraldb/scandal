@@ -1,0 +1,350 @@
+//! Differential scans against the original physical rows, independent of
+//! posting order, duplicates and where the index sits relative to a zone map.
+use super::*;
+use crate::plan::RowRestriction;
+use crate::split::{ResolvedDeleteSource, SplitProgress, Splitter, WindowedPlan};
+use std::collections::BTreeMap;
+use std::sync::atomic::AtomicI64;
+
+const TAGS: [i64; 12] = [1, 8, 7, 8, 2, 9, 7, 8, 3, 9, 7, 4];
+
+#[derive(Debug)]
+struct Postings {
+    predicate: BoundExpression,
+    term: i64,
+    covered: u64,
+    postings: BTreeMap<i64, Vec<u64>>,
+    probes: AtomicUsize,
+}
+
+impl Postings {
+    fn new(predicate: BoundExpression, term: i64, covered: u64) -> Arc<Self> {
+        let mut postings = BTreeMap::<i64, Vec<u64>>::new();
+        for row in (0..covered).rev() {
+            let docs = postings.entry(TAGS[row as usize]).or_default();
+            docs.push(row);
+            if row == 6 {
+                docs.push(row);
+            }
+        }
+        Arc::new(Self {
+            predicate,
+            term,
+            covered,
+            postings,
+            probes: AtomicUsize::new(0),
+        })
+    }
+}
+
+impl SecondaryIndex for Postings {
+    fn index_cost(&self, expr: &BoundExpression) -> Option<EvidenceCost> {
+        (expr == &self.predicate).then_some(EvidenceCost::InMemory)
+    }
+    fn eval_index<'a>(
+        &'a self,
+        expr: &'a BoundExpression,
+        rows: Range<u64>,
+        _: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {
+        assert_eq!(expr, &self.predicate);
+        self.probes.fetch_add(1, Ordering::Relaxed);
+        let hits = RowSet::from_indices(
+            self.postings
+                .get(&self.term)
+                .into_iter()
+                .flatten()
+                .copied()
+                .filter(|id| rows.contains(id))
+                .collect(),
+        );
+        let answer = if rows.end <= self.covered {
+            IndexEvidence::Exact(hits)
+        } else {
+            let gap = RowSet::from_range(self.covered.max(rows.start)..rows.end);
+            IndexEvidence::Candidates(hits.union(&gap))
+        };
+        ready(Ok(answer)).boxed()
+    }
+}
+
+fn schema() -> DType {
+    DType::Struct(
+        StructFields::new(
+            FieldNames::from(["tag", "row"]),
+            vec![DType::Primitive(PType::I64, Nullability::NonNullable); 2],
+        ),
+        Nullability::NonNullable,
+    )
+}
+
+fn data(wrap_key: impl FnOnce(Arc<Plan>) -> Arc<Plan>) -> (Arc<Plan>, Arc<AtomicUsize>) {
+    let (key, _, decodes, _) = TrackingLeaf::new(PrimitiveArray::from_iter(TAGS).into_array());
+    let (payload, _, _, _) = TrackingLeaf::new(PrimitiveArray::from_iter(0_i64..12).into_array());
+    let fields = VecFieldTable {
+        dtype: schema(),
+        cols: vec![wrap_key(key), payload],
+    };
+    (
+        Arc::new(Plan::Struct {
+            row_count: 12,
+            fields: Arc::new(fields),
+        }),
+        decodes,
+    )
+}
+
+fn query(predicate: BoundExpression) -> VortexResult<ScanSpec> {
+    let bp = Blueprint::compile(
+        &schema(),
+        Some(predicate),
+        ColMask::from_indices(vec![FieldId(1)]),
+    )?
+    .with_skip_unselective_dynamic(false);
+    Ok(ScanSpec::new(Arc::new(bp)))
+}
+
+fn scan_rows(plan: Arc<Plan>, spec: ScanSpec, order: OrderMode) -> VortexResult<Vec<i64>> {
+    let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
+    let scan = Scan::open_with_scheduler(plan, spec, scheduler.clone(), order)?;
+    let rows = drain_scan_i64(&scan, &scheduler)?;
+    // Each 4-row group contains tags on both sides of the static search keys.
+    assert_eq!(scan.telemetry().zones_pruned_static, 0);
+    Ok(rows)
+}
+
+fn zoned(data: Arc<Plan>) -> Arc<Plan> {
+    let zones = TAGS
+        .chunks(4)
+        .map(|chunk| {
+            Some(ZoneStats {
+                min: chunk.iter().min().copied().map(Scalar::from),
+                max: chunk.iter().max().copied().map(Scalar::from),
+                null_count: Some(0),
+                nan_count: Some(0),
+                is_exact: true,
+            })
+        })
+        .collect();
+    Arc::new(Plan::Zoned {
+        data,
+        zones: Arc::new(FixedI64ZoneSource { zones }),
+    })
+}
+
+#[test]
+fn postings_preserve_residuals_and_physical_order() -> VortexResult<()> {
+    for path in [false, true] {
+        for term in [7_i64, 5] {
+            let predicate = eq(col("tag"), lit(term)).bind(&schema())?;
+            let lookup = if path {
+                eq(root(), lit(term))
+                    .bind(&DType::Primitive(PType::I64, Nullability::NonNullable))?
+            } else {
+                predicate.clone()
+            };
+            for covered in [8, 12] {
+                for layout in 0..4 {
+                    for reverse in [false, true] {
+                        let source = Postings::new(lookup.clone(), term, covered);
+                        let indexed = |data| {
+                            Arc::new(Plan::Indexed {
+                                data,
+                                index: source.clone(),
+                            })
+                        };
+                        let wrap = |data| match layout {
+                            0 => indexed(data),
+                            1 => zoned(data),
+                            2 => indexed(zoned(data)),
+                            _ => zoned(indexed(data)),
+                        };
+                        let (plan, decodes) = data(|key| if path { wrap(key) } else { key });
+                        let plan = if path { plan } else { wrap(plan) };
+                        let deleted = RowSet::from_indices(vec![2, 8, 11]);
+                        let plan = Arc::new(Plan::Deleted {
+                            data: plan,
+                            deletes: Arc::new(ResolvedDeleteSource::new(deleted.clone())),
+                        });
+                        let plan = Arc::new(Plan::Selected {
+                            data: plan,
+                            restriction: RowRestriction::Include(RowSet::from_range(1..12)),
+                        });
+                        let mut expected: Vec<i64> = (1..12)
+                            .filter(|&r| !deleted.contains(r) && TAGS[r as usize] == term)
+                            .map(|r| r as i64)
+                            .collect();
+                        if reverse {
+                            expected.reverse();
+                        }
+                        let order = if reverse {
+                            OrderMode::Reverse
+                        } else {
+                            OrderMode::RowOrdered
+                        };
+                        assert_eq!(scan_rows(plan, query(predicate.clone())?, order)?, expected);
+                        assert_eq!(
+                            source.probes.load(Ordering::Relaxed),
+                            usize::from(layout != 1)
+                        );
+                        assert_eq!(
+                            decodes.load(Ordering::Relaxed) == 0,
+                            covered == 12 && layout != 1
+                        );
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn split_and_window_keep_the_child_origin_and_residual() -> VortexResult<()> {
+    let predicate = eq(col("tag"), lit(7_i64)).bind(&schema())?;
+    let spec = query(predicate.clone())?;
+    let source = Postings::new(predicate, 7, 8);
+    let (child, _) = data(|key| key);
+    let plan = Arc::new(Plan::Indexed {
+        data: child,
+        index: source.clone(),
+    });
+    let window = WindowedPlan::slice(&plan, 4..12)?;
+    assert_eq!(
+        scan_rows(window, spec.clone(), OrderMode::Reverse)?,
+        [10, 6]
+    );
+    assert_eq!(source.probes.load(Ordering::Relaxed), 0);
+    let plan = Arc::new(Plan::Deleted {
+        data: plan,
+        deletes: Arc::new(ResolvedDeleteSource::new(RowSet::from_indices(vec![6, 9]))),
+    });
+    let mut splitter = Splitter::new(plan, 2).with_spec(spec.clone());
+    let SplitProgress::Done(parts) = splitter.step()? else {
+        panic!("resident lookup requested I/O")
+    };
+    assert_eq!(splitter.stats().zones_evaluated, 0);
+    assert_eq!(parts.iter().map(|p| p.estimated_rows).sum::<u64>(), 4);
+    let mut actual = Vec::new();
+    for part in parts {
+        actual.extend(scan_rows(part.plan, spec.clone(), OrderMode::RowOrdered)?);
+    }
+    assert_eq!(actual, [2, 10]);
+    assert_eq!(source.probes.load(Ordering::Relaxed), 1);
+    Ok(())
+}
+
+#[derive(Debug)]
+struct Tighten(Arc<AtomicI64>);
+impl SecondaryIndex for Tighten {
+    fn index_cost(&self, _: &BoundExpression) -> Option<EvidenceCost> {
+        Some(EvidenceCost::InMemory)
+    }
+    fn eval_index<'a>(
+        &'a self,
+        _: &'a BoundExpression,
+        rows: Range<u64>,
+        _: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {
+        let previous = self.0.swap(7, Ordering::SeqCst);
+        let hits = RowSet::from_indices(rows.filter(|&r| TAGS[r as usize] < previous).collect());
+        ready(Ok(IndexEvidence::Exact(hits))).boxed()
+    }
+}
+
+#[test]
+fn dynamic_lookup_cannot_discharge_a_tighter_residual() -> VortexResult<()> {
+    let cutoff = Arc::new(AtomicI64::new(8));
+    let current = cutoff.clone();
+    let predicate = dynamic(
+        CompareOperator::Lt,
+        move || Scalar::from(current.load(Ordering::SeqCst)).into_value(),
+        DType::Primitive(PType::I64, Nullability::NonNullable),
+        true,
+        col("tag"),
+    )
+    .bind(&schema())?;
+    let (child, decodes) = data(|key| key);
+    let plan = Arc::new(Plan::Indexed {
+        data: child,
+        index: Arc::new(Tighten(cutoff.clone())),
+    });
+    assert_eq!(
+        scan_rows(plan, query(predicate)?, OrderMode::RowOrdered)?,
+        [0, 4, 8, 11]
+    );
+    assert_eq!(cutoff.load(Ordering::SeqCst), 7);
+    assert!(decodes.load(Ordering::Relaxed) > 0);
+    Ok(())
+}
+
+#[derive(Debug)]
+struct PreparedPostings {
+    preparations: AtomicUsize,
+    hits: RowSet,
+}
+
+#[derive(Debug)]
+struct Matches(RowSet);
+
+impl crate::plan::PreparedIndex for Matches {
+    fn eval<'a>(
+        &'a self,
+        rows: Range<u64>,
+        _: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {
+        assert_eq!(rows, 0..12);
+        ready(Ok(IndexEvidence::Exact(self.0.clone()))).boxed()
+    }
+}
+
+impl SecondaryIndex for PreparedPostings {
+    fn prepare_index(
+        &self,
+        _: &crate::compile::CompiledConjunct,
+    ) -> Option<(EvidenceCost, Box<dyn crate::plan::PreparedIndex>)> {
+        self.preparations.fetch_add(1, Ordering::Relaxed);
+        Some((EvidenceCost::InMemory, Box::new(Matches(self.hits.clone()))))
+    }
+}
+
+#[test]
+fn prepared_postings_are_local_to_one_execution_and_must_fit_the_child() -> VortexResult<()> {
+    let spec = query(eq(col("tag"), lit(7_i64)).bind(&schema())?)?;
+    for malformed in [false, true] {
+        let source = Arc::new(PreparedPostings {
+            preparations: AtomicUsize::new(0),
+            hits: RowSet::from_indices(if malformed {
+                vec![0, 102]
+            } else {
+                vec![2, 6, 10]
+            }),
+        });
+        let (child, decodes) = data(|key| key);
+        let indexed = Arc::new(Plan::Indexed {
+            data: child,
+            index: source.clone(),
+        });
+        let plan = Plan::try_from_partitions(schema(), vec![indexed.clone(), indexed.clone()])?;
+        for run in 1..=2 {
+            assert_eq!(
+                scan_rows(plan.clone(), spec.clone(), OrderMode::RowOrdered)?,
+                [2, 6, 10, 2, 6, 10]
+            );
+            assert_eq!(source.preparations.load(Ordering::Relaxed), run);
+            assert_eq!(decodes.load(Ordering::Relaxed) > 0, malformed);
+        }
+        if malformed {
+            let mut splitter = Splitter::new(indexed, 2).with_spec(spec.clone());
+            let SplitProgress::Done(parts) = splitter.step()? else {
+                panic!("resident lookup requested I/O")
+            };
+            let mut rows = Vec::new();
+            for part in parts {
+                rows.extend(scan_rows(part.plan, spec.clone(), OrderMode::RowOrdered)?);
+            }
+            assert_eq!(rows, [2, 6, 10]);
+        }
+    }
+    Ok(())
+}

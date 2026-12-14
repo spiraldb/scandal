@@ -39,8 +39,8 @@ mod tests {
 
     use crate::io::{IoLimits, IoScheduler};
     use crate::plan::{
-        AggRequest, BoundExpression, EvidenceSource, FieldId, FieldPath, IoCx, ZoneBounds,
-        ZoneSelection,
+        AggRequest, BoundExpression, FieldId, FieldPath, IoCx, ZoneBounds, ZoneSelection,
+        ZoneSource,
     };
 
     use super::{
@@ -54,7 +54,7 @@ mod tests {
         zones: Vec<Option<ZoneStats>>,
     }
 
-    impl EvidenceSource for SingleColZones {
+    impl ZoneSource for SingleColZones {
         fn zone_bounds(&self) -> ZoneBounds {
             ZoneBounds::Fixed {
                 zone_len: 100,

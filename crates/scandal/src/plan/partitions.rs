@@ -36,6 +36,7 @@ impl Plan {
             Self::WithFileMetadata { data, .. }
             | Self::Selected { data, .. }
             | Self::Deleted { data, .. }
+            | Self::Zoned { data, .. }
             | Self::Indexed { data, .. } => data.may_require_nested_stage(),
             Self::RowSequence(seq) => seq.may_require_nested_stage(),
             Self::Dict { codes, values, .. } => {
@@ -52,6 +53,7 @@ impl Plan {
             Self::WithFileMetadata { data, .. }
             | Self::Selected { data, .. }
             | Self::Deleted { data, .. }
+            | Self::Zoned { data, .. }
             | Self::Indexed { data, .. } => data.lazy_layout(),
             _ => None,
         }
@@ -70,6 +72,7 @@ impl Plan {
             Self::WithFileMetadata { data, .. }
             | Self::Selected { data, .. }
             | Self::Deleted { data, .. }
+            | Self::Zoned { data, .. }
             | Self::Indexed { data, .. } => data.may_open_files(),
             Self::Lazy(node) => node.layout().needs_file_permit(),
             _ => false,

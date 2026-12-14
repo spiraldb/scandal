@@ -3,7 +3,7 @@
 //! Zero C/C++ `libduckdb-sys` dependencies, zero Arrow intermediates, `#![forbid(unsafe_code)]`, and zero syscalls
 //! inside the execution core. Lowers `.duckdb` tables into:
 //! `Plan::RowSequence[RowGroups]` -> (`Plan::Lazy(DuckDbLazyRowGroup)` | `Plan::Deleted(DuckDbDeleteSource)` ->
-//! `Plan::Indexed(DuckDbRowGroupEvidence)` -> `Plan::Struct(DuckDbFieldTable)` -> `Plan::Leaf(DuckDbColumnLeaf)`).
+//! `Plan::Zoned(DuckDbRowGroupEvidence)` -> `Plan::Struct(DuckDbFieldTable)` -> `Plan::Leaf(DuckDbColumnLeaf)`).
 
 #![forbid(unsafe_code)]
 

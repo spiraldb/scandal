@@ -34,9 +34,10 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use scandal::compile::Blueprint;
 use scandal::io::{ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::plan::{
-    AggRequest, ColMask, CompareOperator, EvidenceSource, FieldId, FieldMask, FieldMaskOps,
-    FloatOrder, IndexEvidence, IoCx, MetadataRequest, Plan, ReadPreview, RowSequence, RowSet,
-    ScalarCompareMode, SeekGranularity, ValueBound, ZoneSelection, bound,
+    AggRequest, ColMask, CompareOperator, FieldId, FieldMask, FieldMaskOps, FloatOrder,
+    IndexEvidence, IoCx, MetadataRequest, Plan, ReadPreview, RowSequence, RowSet,
+    ScalarCompareMode, SecondaryIndex, SeekGranularity, ValueBound, ZoneSelection, ZoneSource,
+    bound,
 };
 use scandal::scan::{OrderMode, Scan, WorkerProgress};
 
@@ -577,9 +578,9 @@ fn r18_dict_gate_zero_codes_io_and_eager_special_encodings() -> VortexResult<()>
     ));
     let plan = ParquetPlanBuilder::with_default_session(obj_id).build(Arc::clone(&meta))?;
 
-    // Inspect lowered fields in `Plan::Indexed -> Plan::Struct`:
-    let Plan::Indexed { data, .. } = plan.as_ref() else {
-        vortex_bail!("Expected Plan::Indexed");
+    // Inspect lowered fields in `Plan::Zoned -> Plan::Struct`:
+    let Plan::Zoned { data, .. } = plan.without_indexes() else {
+        vortex_bail!("Expected Plan::Zoned");
     };
     let Plan::Struct { fields, .. } = data.as_ref() else {
         vortex_bail!("Expected Plan::Struct");
@@ -955,8 +956,11 @@ fn scoped_elementary_zones_proof_cache_and_page_range_coalescing() -> VortexResu
         .with_target_morsel_rows(None)
         .with_page_filters(&[], true)
         .build_with_schema_map(Arc::clone(&meta), schema_map.clone())?;
-    let Plan::Indexed { ref evidence, .. } = *unfiltered_plan else {
-        vortex_bail!("Expected Plan::Indexed by default");
+    let Plan::Zoned {
+        zones: evidence, ..
+    } = unfiltered_plan.without_indexes()
+    else {
+        vortex_bail!("Expected Plan::Zoned by default");
     };
     assert_eq!(evidence.zone_bounds().len(), 1);
 
@@ -998,9 +1002,9 @@ fn scoped_elementary_zones_proof_cache_and_page_range_coalescing() -> VortexResu
     );
 
     let scoped = Arc::new(scoped);
-    let indexed = Plan::Indexed {
+    let indexed = Plan::Zoned {
         data: Arc::clone(&unindexed_plan),
-        evidence: Arc::<ParquetZoneSource>::clone(&scoped),
+        zones: Arc::<ParquetZoneSource>::clone(&scoped),
     };
     let answer = indexed.exact_summary(&max);
     assert_eq!(

@@ -107,12 +107,12 @@ pub use plan::traits::{
     AggregateFn, AggregateFnId, AggregateFnRef, AggregateFnSatisfaction, AggregateFnVTable,
     AggregateFnVTableExt, ArrayExprExt, Between, BetweenOptions, BoundExpression, ColMask,
     ConjunctSatisfaction, DeleteSource, DynAccumulator, DynamicExprUpdates, DynamicExpression,
-    DynamicExpressionOptions, DynamicExpressionSource, Emit, EvalCx, EvidenceCost, EvidenceSource,
-    Expression, Field, FieldId, FieldMask, FieldMaskOps, FieldName, FieldPath, FieldPathSet,
-    FieldTable, IndexEvidence, IoCx, KeySlice, Lambda, LazyNode, LeafNode, LowerBound, NestedNode,
+    DynamicExpressionOptions, DynamicExpressionSource, Emit, EvalCx, EvidenceCost, Expression,
+    Field, FieldId, FieldMask, FieldMaskOps, FieldName, FieldPath, FieldPathSet, FieldTable,
+    IndexEvidence, IoCx, KeySlice, Lambda, LazyNode, LeafNode, LowerBound, NestedNode,
     NumericalAggregateOpts, PartitionIndex, PartitionSource, PreloadedDeletes, ReadBuffers,
-    ScalarFnExprExt, SeekGranularity, ShareId, SlotId, StrictComparison, UpperBound, ZoneBounds,
-    ZoneSelection,
+    ScalarFnExprExt, SecondaryIndex, SeekGranularity, ShareId, SlotId, StrictComparison,
+    UpperBound, ZoneBounds, ZoneSelection, ZoneSource,
 };
 pub use plan::{
     Chunking, ConstantEvidenceSource, PinnedArcKey, Plan, RowDomain, RowRestriction, RowSpan,

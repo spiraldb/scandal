@@ -17,8 +17,8 @@ use scandal::compile::Blueprint;
 use scandal::format::ScanSpec;
 use scandal::io::IoRequest;
 use scandal::plan::{
-    AggRequest, BoundExpression, EvalCx, EvidenceCost, EvidenceSource, IndexEvidence, IoCx,
-    LeafNode, Plan, ReadBuffers, RowSet, ZoneBounds, ZoneSelection, lit, lt, root,
+    AggRequest, BoundExpression, EvalCx, EvidenceCost, IndexEvidence, IoCx, LeafNode, Plan,
+    ReadBuffers, RowSet, SecondaryIndex, ZoneBounds, ZoneSelection, ZoneSource, lit, lt, root,
 };
 use scandal::scan::{OrderMode, Scan, WorkerProgress};
 
@@ -60,30 +60,12 @@ impl LeafNode for SparseFile {
     }
 }
 
-impl EvidenceSource for SparseFile {
+impl ZoneSource for SparseFile {
     fn zone_bounds(&self) -> ZoneBounds {
         ZoneBounds::Fixed {
             zone_len: 1,
             row_count: self.row_count(),
         }
-    }
-
-    fn index_cost(&self, _: &BoundExpression) -> Option<EvidenceCost> {
-        Some(EvidenceCost::InMemory)
-    }
-
-    fn eval_index<'a>(
-        &'a self,
-        _: &'a BoundExpression,
-        span: Range<u64>,
-        _: &'a mut IoCx<'_>,
-    ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {
-        Box::pin(async move {
-            let hits = RowSet::from_indices(vec![0, self.row_count() - 1]);
-            Ok(IndexEvidence::Exact(
-                hits.intersect(&RowSet::from_range(span)),
-            ))
-        })
     }
 
     fn eval_aggregate<'a>(
@@ -116,9 +98,13 @@ fn two_hits_have_the_same_physical_work_at_any_distance() -> VortexResult<()> {
                 decoded: AtomicUsize::new(0),
                 answered: AtomicUsize::new(0),
             });
-            let plan = Arc::new(Plan::Indexed {
+            let plan = Arc::new(Plan::Zoned {
                 data: Arc::new(Plan::Leaf(Arc::<SparseFile>::clone(&file))),
-                evidence: Arc::<SparseFile>::clone(&file),
+                zones: Arc::<SparseFile>::clone(&file),
+            });
+            let plan = Arc::new(Plan::Indexed {
+                data: plan,
+                index: Arc::<SparseFile>::clone(&file),
             });
             let filter = lt(root(), lit(10_u64)).bind(&ID)?;
             let query = match order {
@@ -160,4 +146,24 @@ fn two_hits_have_the_same_physical_work_at_any_distance() -> VortexResult<()> {
         }
     }
     Ok(())
+}
+
+impl SecondaryIndex for SparseFile {
+    fn index_cost(&self, _: &BoundExpression) -> Option<EvidenceCost> {
+        Some(EvidenceCost::InMemory)
+    }
+
+    fn eval_index<'a>(
+        &'a self,
+        _: &'a BoundExpression,
+        span: Range<u64>,
+        _: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {
+        Box::pin(async move {
+            let hits = RowSet::from_indices(vec![0, self.row_count() - 1]);
+            Ok(IndexEvidence::Exact(
+                hits.intersect(&RowSet::from_range(span)),
+            ))
+        })
+    }
 }

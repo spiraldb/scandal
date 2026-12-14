@@ -18,9 +18,9 @@ use scandal::compile::Blueprint;
 use scandal::format::ScanSpec;
 use scandal::io::IoRequest;
 use scandal::plan::{
-    AggRequest, AggregateFnVTableExt, EvalCx, EvidenceSource, FieldId, FieldMask, FieldMaskOps,
-    FieldTable, IoCx, LeafNode, NumericalAggregateOpts, Plan, ReadBuffers, RowSet, ZoneBounds,
-    ZoneSelection, lit,
+    AggRequest, AggregateFnVTableExt, EvalCx, FieldId, FieldMask, FieldMaskOps, FieldTable, IoCx,
+    LeafNode, NumericalAggregateOpts, Plan, ReadBuffers, RowSet, ZoneBounds, ZoneSelection,
+    ZoneSource, lit,
 };
 use scandal::scan::{OrderMode, Scan, WorkerProgress};
 
@@ -37,9 +37,9 @@ impl Column {
     fn indexed(self: &Arc<Self>) -> Arc<Plan> {
         let leaf = Arc::clone(self);
         let evidence = Arc::clone(self);
-        Arc::new(Plan::Indexed {
+        Arc::new(Plan::Zoned {
             data: Arc::new(Plan::Leaf(leaf)),
-            evidence,
+            zones: evidence,
         })
     }
 }
@@ -69,7 +69,7 @@ impl LeafNode for Column {
     }
 }
 
-impl EvidenceSource for Column {
+impl ZoneSource for Column {
     fn zone_bounds(&self) -> ZoneBounds {
         ZoneBounds::Fixed {
             zone_len: 3,

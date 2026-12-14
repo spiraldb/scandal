@@ -53,8 +53,8 @@ mod tests {
     };
     use crate::plan::{
         AggRequest, AggregateFnRef, AggregateFnVTableExt, BoundExpression, ColMask, EvalCx,
-        EvidenceSource, FieldId, FieldTable, IoCx, LeafNode, NumericalAggregateOpts, Plan,
-        ReadBuffers, RowSet, ZoneBounds, ZoneSelection,
+        FieldId, FieldTable, IoCx, LeafNode, NumericalAggregateOpts, Plan, ReadBuffers, RowSet,
+        ZoneBounds, ZoneSelection, ZoneSource,
     };
 
     use super::{OrderMode, Scan, WorkerProgress};
@@ -268,7 +268,7 @@ mod tests {
         #[derive(Debug)]
         struct BoundedZoneEvidence;
 
-        impl EvidenceSource for BoundedZoneEvidence {
+        impl ZoneSource for BoundedZoneEvidence {
             fn zone_bounds(&self) -> ZoneBounds {
                 ZoneBounds::Fixed {
                     zone_len: 100,
@@ -314,9 +314,9 @@ mod tests {
             rows: 100,
             dtype: i32_dtype.clone(),
         })));
-        let indexed = Arc::new(Plan::Indexed {
+        let indexed = Arc::new(Plan::Zoned {
             data: leaf,
-            evidence: Arc::new(BoundedZoneEvidence),
+            zones: Arc::new(BoundedZoneEvidence),
         });
         let filter = eq(root(), lit(999_i32)).bind(&i32_dtype).expect("bind");
         let bp = Arc::new(Blueprint::project_all(&i32_dtype, Some(filter)));
@@ -778,7 +778,7 @@ mod tests {
             fallback_zone1: bool,
         }
 
-        impl EvidenceSource for AggZones {
+        impl ZoneSource for AggZones {
             fn zone_bounds(&self) -> ZoneBounds {
                 ZoneBounds::Fixed {
                     zone_len: 500,
@@ -846,14 +846,14 @@ mod tests {
             Some(crate::io::CoalesceConfig::in_memory()),
             Some(4_000),
         ));
-        let plan = Arc::new(Plan::Indexed {
+        let plan = Arc::new(Plan::Zoned {
             data: Arc::new(Plan::Leaf(Arc::new(IoLeaf {
                 object: obj_id,
                 offset: 0,
                 rows: 1_000,
                 dtype: dtype.clone(),
             }))),
-            evidence: Arc::new(AggZones {
+            zones: Arc::new(AggZones {
                 fallback_zone1: false,
             }),
         });
@@ -892,14 +892,14 @@ mod tests {
             Some(crate::io::CoalesceConfig::in_memory()),
             Some(4_000),
         ));
-        let plan_b = Arc::new(Plan::Indexed {
+        let plan_b = Arc::new(Plan::Zoned {
             data: Arc::new(Plan::Leaf(Arc::new(IoLeaf {
                 object: obj_b,
                 offset: 0,
                 rows: 1_000,
                 dtype,
             }))),
-            evidence: Arc::new(AggZones {
+            zones: Arc::new(AggZones {
                 fallback_zone1: true,
             }),
         });
@@ -950,7 +950,7 @@ mod tests {
         struct KeepAllZones {
             len: u64,
         }
-        impl EvidenceSource for KeepAllZones {
+        impl ZoneSource for KeepAllZones {
             fn zone_bounds(&self) -> ZoneBounds {
                 ZoneBounds::Fixed {
                     zone_len: self.len,
@@ -1018,9 +1018,9 @@ mod tests {
 
         let children = vec![make_child(0), make_child(80)];
         let concat = Plan::from_partitions(full_dtype.clone(), children);
-        let plan = Arc::new(Plan::Indexed {
+        let plan = Arc::new(Plan::Zoned {
             data: concat,
-            evidence: Arc::new(KeepAllZones { len: 20 }),
+            zones: Arc::new(KeepAllZones { len: 20 }),
         });
 
         let bp = Arc::new(

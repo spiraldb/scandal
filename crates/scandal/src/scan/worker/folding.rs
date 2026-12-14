@@ -21,7 +21,7 @@ impl ScanWorker {
     /// selection to the decode path. Never zip a prefix onto unrelated zones.
     fn resident_partials(
         &mut self,
-        source: &dyn EvidenceSource,
+        source: &dyn ZoneSource,
         requests: &[AggRequest],
         mask: &ZoneSelection,
     ) -> VortexResult<Option<Columns>> {
@@ -47,7 +47,7 @@ impl ScanWorker {
         &mut self,
         slot: usize,
         request: &AggRequest,
-        source: &dyn EvidenceSource,
+        source: &dyn ZoneSource,
         fold: &ZoneFold<'_>,
         whole_domain: Option<&ZoneSelection>,
     ) -> VortexResult<MergeLaw> {
@@ -77,7 +77,7 @@ impl ScanWorker {
     pub(super) fn fold_region(
         &mut self,
         subtree: &mut PendingSubtree,
-        source: &dyn EvidenceSource,
+        source: &dyn ZoneSource,
         bounds: &ZoneBounds,
         decision: &PruningResult,
     ) -> VortexResult<Option<Reduction>> {

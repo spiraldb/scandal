@@ -627,6 +627,7 @@ fn plan_parallelism(plan: &scandal::Plan) -> usize {
             children.len().max(1)
         }
         scandal::Plan::WithFileMetadata { data, .. }
+        | scandal::Plan::Zoned { data, .. }
         | scandal::Plan::Indexed { data, .. }
         | scandal::Plan::Selected { data, .. }
         | scandal::Plan::Deleted { data, .. } => plan_parallelism(data),

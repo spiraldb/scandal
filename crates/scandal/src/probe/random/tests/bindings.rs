@@ -8,8 +8,8 @@ use vortex_error::VortexResult;
 
 use crate::io::{IoLimits, IoScheduler, ObjectBinding, ObjectId, ObjectSpec};
 use crate::plan::{
-    AggRequest, ColMask, DeleteSource, EvidenceSource, FieldId, IoCx, Plan, RowSet, ZoneBounds,
-    ZoneSelection,
+    AggRequest, ColMask, DeleteSource, FieldId, IoCx, Plan, RowSet, ZoneBounds, ZoneSelection,
+    ZoneSource,
 };
 use crate::probe::ProbeCache;
 use crate::probe::{KeySchema, PointProbeProgress, Probe, ProbeWave};
@@ -29,7 +29,7 @@ impl ObjectBinding for Routes {
 #[derive(Debug)]
 struct Metadata(ObjectSpec);
 
-impl EvidenceSource for Metadata {
+impl ZoneSource for Metadata {
     fn zone_bounds(&self) -> ZoneBounds {
         ZoneBounds::Fixed {
             zone_len: 1,
@@ -81,12 +81,12 @@ fn cached_layout_binds_both_key_bounds_and_deletes_per_host() -> VortexResult<()
     };
     let metadata = Arc::new(Metadata(ObjectSpec::nvme("metadata", None)));
     let plan = Arc::new(Plan::Deleted {
-        data: Arc::new(Plan::Indexed {
+        data: Arc::new(Plan::Zoned {
             data: Arc::new(Plan::Struct {
                 fields: Arc::new(fields),
                 row_count: 2,
             }),
-            evidence: metadata.clone(),
+            zones: metadata.clone(),
         }),
         deletes: metadata,
     });
@@ -119,7 +119,7 @@ fn cached_layout_binds_both_key_bounds_and_deletes_per_host() -> VortexResult<()
 #[derive(Debug)]
 struct ShortBounds;
 
-impl EvidenceSource for ShortBounds {
+impl ZoneSource for ShortBounds {
     fn zone_bounds(&self) -> ZoneBounds {
         ZoneBounds::Fixed {
             zone_len: 1,
@@ -151,12 +151,12 @@ fn incomplete_bounds_cannot_prune_the_first_match() -> VortexResult<()> {
         }))),
     };
 
-    let plan = Arc::new(Plan::Indexed {
+    let plan = Arc::new(Plan::Zoned {
         data: Arc::new(Plan::Struct {
             fields: Arc::new(fields),
             row_count: 2,
         }),
-        evidence: Arc::new(ShortBounds),
+        zones: Arc::new(ShortBounds),
     });
     let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
     let mut probe = Probe::open_files_in_scope(

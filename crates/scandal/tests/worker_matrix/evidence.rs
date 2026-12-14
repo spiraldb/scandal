@@ -24,9 +24,9 @@ use scandal::compile::Blueprint;
 use scandal::format::ScanSpec;
 use scandal::io::{ByteRead, IoLimits, IoRequest, IoScheduler, ObjectSpec, ReadResult, ReadTarget};
 use scandal::plan::{
-    BoundExpression, EvalCx, EvidenceCost, EvidenceSource, FieldId, FieldMask, FieldTable,
-    IndexEvidence, IoCx, LeafNode, PartitionIndex, PartitionSource, Plan, ReadBuffers, RowIdLeaf,
-    RowSet, ScanQuery, ZoneBounds, col, gt, lit, root,
+    BoundExpression, EvalCx, EvidenceCost, FieldId, FieldMask, FieldTable, IndexEvidence, IoCx,
+    LeafNode, PartitionIndex, PartitionSource, Plan, ReadBuffers, RowIdLeaf, RowSet, ScanQuery,
+    SecondaryIndex, col, gt, lit, root,
 };
 use scandal::scan::{EvidencePolicy, OrderMode, Scan, ScanOptions, ScanWorker, WorkerStep};
 use scandal::split::ResolvedDeleteSource;
@@ -80,14 +80,7 @@ impl LeafNode for Page {
 #[derive(Debug)]
 struct PositiveIndex(ReadTarget);
 
-impl EvidenceSource for PositiveIndex {
-    fn zone_bounds(&self) -> ZoneBounds {
-        ZoneBounds::Fixed {
-            zone_len: 1,
-            row_count: 1,
-        }
-    }
-
+impl SecondaryIndex for PositiveIndex {
     fn index_cost(&self, _: &BoundExpression) -> Option<EvidenceCost> {
         Some(EvidenceCost::RequiresIo { estimated_bytes: 1 })
     }
@@ -266,7 +259,7 @@ fn trial(
     let page = target("s3://fixture/page", PAGE_BYTES);
     let decodes = Arc::new(AtomicUsize::new(0));
     let first = Arc::new(Plan::Indexed {
-        evidence: Arc::new(PositiveIndex(index)),
+        index: Arc::new(PositiveIndex(index)),
         data: Arc::new(Plan::Leaf(Arc::new(Page {
             data: DataPage(page),
             extra: None,
@@ -433,7 +426,7 @@ fn negative_probe_races_only_one_resident_filter_read() -> VortexResult<()> {
                 let blueprint = Blueprint::project_all(&table, Some(filter));
                 let plan = Arc::new(Plan::Indexed {
                     data,
-                    evidence: Arc::new(PositiveIndex(index)),
+                    index: Arc::new(PositiveIndex(index)),
                 });
                 let request = ScanSpec::new(Arc::new(blueprint));
                 let scan = Scan::builder_with_scheduler(
@@ -465,7 +458,7 @@ fn a_resident_key_never_waits_for_an_optional_remote_index() -> VortexResult<()>
     for host in [Host::Fixed, Host::Tokio] {
         let plan = Arc::new(Plan::Indexed {
             data: RowIdLeaf::new(8, 1).into_plan(),
-            evidence: Arc::new(PositiveIndex(index)),
+            index: Arc::new(PositiveIndex(index)),
         });
         let scan = Scan::open_with_scheduler(
             plan,

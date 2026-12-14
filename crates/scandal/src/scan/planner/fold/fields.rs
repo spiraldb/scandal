@@ -7,7 +7,7 @@ use rustc_hash::FxHashMap;
 use vortex_array::dtype::DType;
 use vortex_error::VortexResult;
 
-use crate::plan::{AggRequest, EvidenceCost, EvidenceSource, FieldPath, Plan, ZoneBounds};
+use crate::plan::{AggRequest, EvidenceCost, FieldPath, Plan, ZoneBounds, ZoneSource};
 use crate::scan::compute::resolve_path_in_plan;
 
 pub(in crate::scan) struct FieldBatches {
@@ -16,7 +16,7 @@ pub(in crate::scan) struct FieldBatches {
 }
 
 pub(in crate::scan) struct FieldBatch {
-    pub(in crate::scan) source: Arc<dyn EvidenceSource>,
+    pub(in crate::scan) source: Arc<dyn ZoneSource>,
     pub(in crate::scan) bounds: ZoneBounds,
     pub(in crate::scan) requests: Vec<AggRequest>,
     pub(in crate::scan) slots: Vec<usize>,
@@ -52,7 +52,11 @@ impl FieldBatches {
                 let Some(resolved) = resolve_path_in_plan(plan, &path)? else {
                     continue;
                 };
-                let Plan::Indexed { data, evidence } = resolved.leaf_plan.as_ref() else {
+                let Plan::Zoned {
+                    data,
+                    zones: evidence,
+                } = resolved.leaf_plan.without_indexes()
+                else {
                     continue;
                 };
                 if resolved.any_ancestor_nullable

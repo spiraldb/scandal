@@ -1102,7 +1102,7 @@ pub struct KeySlice<'a> {
     pub len: usize,
 }
 
-/// Zone row-range boundaries for `EvidenceSource`.
+/// Zone row-range boundaries for `ZoneSource`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ZoneBounds {
     /// Fixed-width zones (e.g. Vortex `ZonedLayout`), avoiding O(Z) allocation.
@@ -1265,7 +1265,7 @@ impl UpperBound {
     }
 }
 
-/// Cost classification of an [`EvidenceSource`] for the two-factor Tier-1 `eval_index` ROI gate.
+/// Cost classification of a [`SecondaryIndex`] for the two-factor Tier-1 `eval_index` ROI gate.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub enum EvidenceCost {
     /// Zero-I/O in-memory metadata (Parquet footer/ColumnIndex, ORC RowIndex, preloaded Vortex stats).
@@ -1275,7 +1275,7 @@ pub enum EvidenceCost {
     RequiresIo { estimated_bytes: usize },
 }
 
-/// Row-level narrowing evidence returned by [`EvidenceSource::eval_index`].
+/// Row-level narrowing evidence returned by [`SecondaryIndex::eval_index`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum IndexEvidence {
     /// Index cannot narrow this conjunct.
@@ -1287,7 +1287,22 @@ pub enum IndexEvidence {
     Exact(RowSet),
 }
 
-/// Aggregate evaluated by a scan, [`LazyNode::exact_summary`] or [`EvidenceSource::eval_aggregate`].
+impl IndexEvidence {
+    /// A lookup uses the child's coordinates even when the child is a window
+    /// into a file. Never clip a malformed answer and then treat it as proof.
+    pub(crate) fn within_child(self, row_count: u64) -> Self {
+        match &self {
+            Self::Candidates(rows) | Self::Exact(rows)
+                if rows.checked_row_count_within(row_count).is_none() =>
+            {
+                Self::Unknown
+            }
+            _ => self,
+        }
+    }
+}
+
+/// Aggregate evaluated by a scan, [`LazyNode::exact_summary`] or [`ZoneSource::eval_aggregate`].
 /// Each partial must represent exactly its input rows. Use [`ValueBound`] for conservative bounds.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct AggRequest {
@@ -2318,7 +2333,7 @@ pub trait PartitionIndex: PartitionSource {
 
 /// Stateful, pre-prepared secondary-index probe bound to a single [`crate::compile::CompiledConjunct`].
 ///
-/// Created once per `(EvidenceSource, CompiledConjunct)` via [`EvidenceSource::prepare_index`],
+/// Created once per `(SecondaryIndex, CompiledConjunct)` via [`SecondaryIndex::prepare_index`],
 /// allowing bloom filters, roaring bitmaps, or inverted indexes to hash `EqSet` / `IN`-list keys
 /// once instead of re-parsing the expression and re-hashing on every row group or morsel.
 pub trait PreparedIndex: Send + Sync + fmt::Debug + 'static {
@@ -2330,7 +2345,7 @@ pub trait PreparedIndex: Send + Sync + fmt::Debug + 'static {
     ) -> BoxFuture<'a, VortexResult<IndexEvidence>>;
 }
 
-/// Batched zone-stat request passed to [`EvidenceSource::bind_zone_stats`].
+/// Batched zone-stat request passed to [`ZoneSource::bind_zone_stats`].
 #[derive(Copy, Clone, Debug)]
 pub struct ZoneStatRequest<'a> {
     pub input: &'a BoundExpression,
@@ -2343,12 +2358,14 @@ pub struct ZoneStatRequest<'a> {
 /// Binding must be synchronous and must not read payloads or enumerate the
 /// rest of the root. Return None for uncovered regions. Source coordinates
 /// start at zero within the supplied range.
-pub trait RegionIndex: Send + Sync + fmt::Debug + 'static {
+pub trait RootIndex: Send + Sync + fmt::Debug + 'static {
     /// Describe evidence for precisely these absolute physical rows.
-    fn bind(self: Arc<Self>, rows: Range<u64>) -> Option<Arc<dyn EvidenceSource>>;
+    /// The caller must verify this index belongs to the immutable root
+    /// snapshot before registering it. A matching extent alone is insufficient.
+    fn bind_physical_rows(self: Arc<Self>, rows: Range<u64>) -> Option<Arc<dyn SecondaryIndex>>;
 }
 
-pub trait EvidenceSource: Send + Sync + fmt::Debug + 'static {
+pub trait ZoneSource: Send + Sync + fmt::Debug + 'static {
     /// Supports both fixed Vortex `zone_len` and ragged Parquet `ColumnIndex` page spans.
     fn zone_bounds(&self) -> ZoneBounds;
 
@@ -2490,12 +2507,16 @@ pub trait EvidenceSource: Send + Sync + fmt::Debug + 'static {
     }
 
     /// Cost to acquire statistics for this source. Resident stats require no I/O.
-    /// Index-only sources return None. They cannot be retained as
-    /// statistics for rechecking a later predicate generation.
     fn zone_stat_cost(&self) -> Option<EvidenceCost> {
         Some(EvidenceCost::InMemory)
     }
+}
 
+/// Predicate lookup bound to the exact snapshot and physical row mapping of
+/// its child. Providers must preserve uncovered rows and return child-local
+/// sets, irrespective of posting order or duplicates. A changed mapping
+/// requires a new binding. Decline if snapshot or coordinates are uncertain.
+pub trait SecondaryIndex: Send + Sync + fmt::Debug + 'static {
     /// Opt in to index lookups after file schema projection. Both cost and
     /// evaluation must resolve columns by name and type, never by query
     /// ordinal. The projection checks that referenced fields are unchanged

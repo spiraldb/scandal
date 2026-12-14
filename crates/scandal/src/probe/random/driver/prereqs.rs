@@ -1,4 +1,4 @@
-//! Wave prerequisite resolution (`DeleteSource::preloaded` / `fetch_deleted` and `EvidenceSource`
+//! Wave prerequisite resolution (`DeleteSource::preloaded` / `fetch_deleted` and `ZoneSource`
 //! `(min, max)` zone-bound extraction) for [`Probe`].
 
 use std::sync::Arc;
@@ -12,8 +12,8 @@ use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_bail};
 
 use crate::plan::{
-    AggRequest, EvidenceSource, FieldId, FieldMaskOps, IoCx, NodeTask, Plan, PreloadedDeletes,
-    RowSet, ZoneBounds, ZoneSelection,
+    AggRequest, FieldId, FieldMaskOps, IoCx, NodeTask, Plan, PreloadedDeletes, RowSet, ZoneBounds,
+    ZoneSelection, ZoneSource,
 };
 use crate::probe::random::batch::ProbeWave;
 
@@ -24,10 +24,10 @@ use super::{Probe, WaveExecState};
 #[derive(Debug)]
 struct PerColumnStructZoneSource {
     bounds: ZoneBounds,
-    cols: FxHashMap<FieldId, (DType, Arc<dyn EvidenceSource>)>,
+    cols: FxHashMap<FieldId, (DType, Arc<dyn ZoneSource>)>,
 }
 
-impl EvidenceSource for PerColumnStructZoneSource {
+impl ZoneSource for PerColumnStructZoneSource {
     fn zone_bounds(&self) -> ZoneBounds {
         self.bounds.clone()
     }
@@ -88,13 +88,15 @@ impl Probe {
                             let masks =
                                 FieldMaskOps::from_field_indices(fields.dtype(), &col_indices);
                             if let Ok(fetched) = fields.fields(&masks) {
-                                let mut col_evs: FxHashMap<
-                                    FieldId,
-                                    (DType, Arc<dyn EvidenceSource>),
-                                > = FxHashMap::default();
+                                let mut col_evs: FxHashMap<FieldId, (DType, Arc<dyn ZoneSource>)> =
+                                    FxHashMap::default();
                                 let mut common_bounds: Option<ZoneBounds> = None;
                                 for (idx, child_plan) in fetched {
-                                    if let Plan::Indexed { data, evidence } = child_plan.as_ref() {
+                                    if let Plan::Zoned {
+                                        data,
+                                        zones: evidence,
+                                    } = child_plan.without_indexes()
+                                    {
                                         let b = evidence.zone_bounds();
                                         if b.covers_plan(&self.files[fi].chunks[ci].plan)
                                             && b.covers_plan(data)

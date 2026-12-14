@@ -92,7 +92,7 @@ impl CountedIndex {
     }
 }
 
-impl EvidenceSource for CountedIndex {
+impl ZoneSource for CountedIndex {
     fn zone_bounds(&self) -> ZoneBounds {
         assert_eq!(self.filter.generation(), 0, "reloaded retained bounds");
         self.stats.zone_bounds()
@@ -145,12 +145,12 @@ fn changed_retained_proof_skips_materialization_but_validates_seams() -> VortexR
         // index can eliminate child 3. Both are revisited for child 2.
         let outer = CountedIndex::new(&source.filter, 3);
         let inner = CountedIndex::new(&source.filter, 1);
-        let plan = Arc::new(Plan::Indexed {
-            data: Arc::new(Plan::Indexed {
+        let plan = Arc::new(Plan::Zoned {
+            data: Arc::new(Plan::Zoned {
                 data: Plan::from_partition_source(source.clone()),
-                evidence: inner.clone(),
+                zones: inner.clone(),
             }),
-            evidence: outer.clone(),
+            zones: outer.clone(),
         });
         let predicate = DynamicExpression.try_new_bound_expr(
             DynamicExpressionOptions::new(source.filter.clone()),
@@ -222,9 +222,9 @@ fn reverse_update_rechecks_physical_spans_before_opening_uneven_children() -> Vo
     // The tail shares an unknown zone with child 2. Tightening there must
     // skip physical rows 4..8, even though delivery runs backwards.
     let index = CountedIndex::new(&source.filter, 3);
-    let plan = Arc::new(Plan::Indexed {
+    let plan = Arc::new(Plan::Zoned {
         data: Plan::from_partition_source(source.clone()),
-        evidence: index.clone(),
+        zones: index.clone(),
     });
     let predicate = DynamicExpression.try_new_bound_expr(
         DynamicExpressionOptions::new(source.filter.clone()),

@@ -6,7 +6,7 @@ use crate::scan::PriorityOrder;
 #[derive(Debug)]
 struct RankedZones;
 
-impl EvidenceSource for RankedZones {
+impl ZoneSource for RankedZones {
     fn zone_bounds(&self) -> ZoneBounds {
         ZoneBounds::Fixed {
             zone_len: 1,
@@ -96,9 +96,9 @@ fn strongest_zone_runs_first_without_rescoring_sibling_partitions() -> VortexRes
                 }
             })
             .collect();
-        let input = Arc::new(Plan::Indexed {
+        let input = Arc::new(Plan::Zoned {
             data: Plan::try_from_partitions(dtype.clone(), partitions)?,
-            evidence: Arc::new(RankedZones),
+            zones: Arc::new(RankedZones),
         });
         let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
         let scan = Scan::builder_with_scheduler(
@@ -365,7 +365,7 @@ struct ResidentRanks {
     probes: AtomicUsize,
 }
 
-impl EvidenceSource for ResidentRanks {
+impl ZoneSource for ResidentRanks {
     fn zone_bounds(&self) -> ZoneBounds {
         self.bounds.clone()
     }
@@ -428,9 +428,9 @@ fn ranked_resident_zones_bound_startup_like_partition_ranking_hints() -> VortexR
                 probes: AtomicUsize::default(),
             });
             let input = if indexed {
-                Arc::new(Plan::Indexed {
+                Arc::new(Plan::Zoned {
                     data,
-                    evidence: evidence.clone(),
+                    zones: evidence.clone(),
                 })
             } else {
                 data
@@ -514,9 +514,9 @@ fn ranked_ragged_zones_preserve_sparse_physical_rows_across_windows() -> VortexR
             cols: vec![column],
         }),
     });
-    let indexed = Arc::new(Plan::Indexed {
+    let indexed = Arc::new(Plan::Zoned {
         data,
-        evidence: Arc::new(ResidentRanks {
+        zones: Arc::new(ResidentRanks {
             facts: Arc::new(ZoneFacts::column(bounds.clone(), key.clone(), zones)?),
             bounds,
             probes: AtomicUsize::default(),
@@ -549,7 +549,7 @@ fn ranked_ragged_zones_preserve_sparse_physical_rows_across_windows() -> VortexR
 #[derive(Debug, Default)]
 struct VirtualZones(AtomicUsize);
 
-impl EvidenceSource for VirtualZones {
+impl ZoneSource for VirtualZones {
     fn zone_bounds(&self) -> ZoneBounds {
         ZoneBounds::Fixed {
             zone_len: 1,
@@ -593,9 +593,9 @@ fn billion_indexed_positions_start_with_and_without_a_pending_threshold() -> Vor
             files: false,
         });
         let evidence = Arc::new(VirtualZones::default());
-        let input = Arc::new(Plan::Indexed {
+        let input = Arc::new(Plan::Zoned {
             data: Plan::from_partition_source(source.clone()),
-            evidence: evidence.clone(),
+            zones: evidence.clone(),
         });
         let key = col("x").bind(&dtype)?;
         let predicate = dynamic

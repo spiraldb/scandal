@@ -1,4 +1,4 @@
-//! Plans a stripe file's scan: one [`Plan::Indexed`] child per `RowIndex` stride that survives the
+//! Plans a stripe file's scan: one [`Plan::Zoned`] child per `RowIndex` stride that survives the
 //! request's conjuncts, each carrying its stride's statistics as evidence for run-time pruning.
 
 use std::sync::Arc;
@@ -10,8 +10,7 @@ use scandal::format::{
 };
 use scandal::io::ObjectId;
 use scandal::plan::{
-    AggRequest, EvidenceSource, FieldMaskOps, IoCx, MetadataRequest, Plan, ZoneBounds,
-    ZoneSelection,
+    AggRequest, FieldMaskOps, IoCx, MetadataRequest, Plan, ZoneBounds, ZoneSelection, ZoneSource,
 };
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::dtype::DType;
@@ -65,12 +64,12 @@ impl OrcFile {
                 columns: Arc::clone(&self.columns),
                 block_cache: Arc::clone(&block_cache),
             };
-            children.push(Arc::new(Plan::Indexed {
+            children.push(Arc::new(Plan::Zoned {
                 data: Arc::new(Plan::Struct {
                     row_count: window.end - window.start,
                     fields: Arc::new(table),
                 }),
-                evidence,
+                zones: evidence,
             }));
         }
         let plan = match children.len() {
@@ -142,7 +141,7 @@ impl FileZoneSource for RetainedStrides {
     }
 }
 
-/// One stride's per-column statistics, as a single-zone [`EvidenceSource`].
+/// One stride's per-column statistics, as a single-zone [`ZoneSource`].
 #[derive(Debug)]
 struct StrideEvidence {
     rows: u64,
@@ -176,7 +175,7 @@ impl StrideEvidence {
     }
 }
 
-impl EvidenceSource for StrideEvidence {
+impl ZoneSource for StrideEvidence {
     fn zone_bounds(&self) -> ZoneBounds {
         ZoneBounds::Fixed {
             zone_len: self.rows.max(1),

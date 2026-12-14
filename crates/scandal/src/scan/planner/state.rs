@@ -14,15 +14,15 @@ use crate::compile::EvidenceEvaluator;
 use crate::compile::blueprint::ResidualConjuncts;
 use crate::format::{Expansion, Region, ScanRequest};
 use crate::plan::{
-    ConjunctSatisfaction, DynamicExprUpdates, EvidenceCost, EvidenceSource, PinnedArcKey,
-    PreparedIndex,
+    ConjunctSatisfaction, DynamicExprUpdates, EvidenceCost, PinnedArcKey, PreparedIndex,
+    SecondaryIndex,
 };
 
 use super::CachedDynamicProofs;
 use super::fields::FieldDemand;
 use super::fold::AggregateDemand;
 
-type PreparedKey = (PinnedArcKey<dyn EvidenceSource>, usize);
+type PreparedKey = (PinnedArcKey<dyn SecondaryIndex>, usize);
 type Prepared = (EvidenceCost, Arc<dyn PreparedIndex>);
 
 /// One independent cursor over a scan's query. Reuse is local to the driver
@@ -122,7 +122,7 @@ impl Planner {
 
     pub(in crate::scan) fn get_or_prepare_index(
         &mut self,
-        evidence: &Arc<dyn EvidenceSource>,
+        evidence: &Arc<dyn SecondaryIndex>,
         c_idx: usize,
     ) -> Option<Prepared> {
         let key = (PinnedArcKey::new(Arc::clone(evidence)), c_idx);

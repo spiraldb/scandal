@@ -1208,9 +1208,12 @@ fn execute_single_filter_step(
     }
 }
 
-fn peel_indexed(plan: &Arc<Plan>) -> Arc<Plan> {
+fn strip_evidence(plan: &Arc<Plan>) -> Arc<Plan> {
     let mut cur = plan;
-    while let Plan::Indexed { data, .. } | Plan::WithFileMetadata { data, .. } = cur.as_ref() {
+    while let Plan::Zoned { data, .. }
+    | Plan::Indexed { data, .. }
+    | Plan::WithFileMetadata { data, .. } = cur.as_ref()
+    {
         cur = data;
     }
     Arc::clone(cur)
@@ -1279,7 +1282,7 @@ fn run_sync_filter_loop(
                     Some(name) => FieldMaskOps::step(&f_masks, &Field::Name(name.clone())),
                     None => vec![FieldMask::All],
                 };
-                (FieldId(idx), peel_indexed(&p), child_masks)
+                (FieldId(idx), strip_evidence(&p), child_masks)
             })
             .collect();
         if !next_filter_fields.iter().all(|(_, p, _)| match p.as_ref() {

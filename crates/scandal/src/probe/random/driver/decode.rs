@@ -27,6 +27,7 @@ pub(super) fn unwrap_top_struct(plan: &Plan) -> Option<&Arc<dyn FieldTable>> {
     match plan {
         Plan::Struct { fields, .. } => Some(fields),
         Plan::WithFileMetadata { data, .. }
+        | Plan::Zoned { data, .. }
         | Plan::Indexed { data, .. }
         | Plan::Selected { data, .. }
         | Plan::Deleted { data, .. } => unwrap_top_struct(data),

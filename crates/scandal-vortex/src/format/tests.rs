@@ -3,8 +3,8 @@ use std::sync::Arc;
 use super::window::VortexWindowZoneStats;
 use scandal::compile::ZoneStats;
 use scandal::plan::{
-    AggRequest, AggregateFnVTableExt, EvidenceSource, FieldId, MetadataRequest,
-    NumericalAggregateOpts, ValueBound, ZoneBounds, ZoneSelection,
+    AggRequest, AggregateFnVTableExt, FieldId, MetadataRequest, NumericalAggregateOpts, ValueBound,
+    ZoneBounds, ZoneSelection, ZoneSource,
 };
 use vortex_array::aggregate_fn::EmptyOptions;
 use vortex_array::aggregate_fn::fns::max::Max;

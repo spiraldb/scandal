@@ -41,7 +41,7 @@ struct Unranked {
     equal: bool,
 }
 
-impl EvidenceSource for Unranked {
+impl ZoneSource for Unranked {
     fn zone_ranking_hints(
         &self,
         _: &MetadataRequest,
@@ -64,9 +64,9 @@ fn deleting_first_row_does_not_fragment_unranked_terminal_decode() -> VortexResu
     let values = [0, 1, 2, 3, 4, 5, 6, 7];
     for (skip, equal) in [(0, false), (1, false), (0, true), (1, true)] {
         let (data, decodes) = tracked(&values);
-        let indexed = Arc::new(Plan::Indexed {
+        let indexed = Arc::new(Plan::Zoned {
             data,
-            evidence: Arc::new(Unranked { equal }),
+            zones: Arc::new(Unranked { equal }),
         });
         let input = if skip == 1 {
             Arc::new(Plan::Deleted {
@@ -133,7 +133,7 @@ struct RaggedHints {
     requested: Mutex<Vec<usize>>,
 }
 
-impl EvidenceSource for RaggedHints {
+impl ZoneSource for RaggedHints {
     fn zone_bounds(&self) -> ZoneBounds {
         ZoneBounds::Ragged(vec![0..2, 2..5, 5..9, 9..11, 11..14, 14..16].into())
     }
@@ -171,9 +171,9 @@ fn ragged_hints_rank_selected_children_without_splitting_them() -> VortexResult<
         });
         let data = Arc::new(Plan::RowSequence(RowSequence::OnDemand(source.clone())));
         let index = |data| {
-            Arc::new(Plan::Indexed {
+            Arc::new(Plan::Zoned {
                 data,
-                evidence: hints.clone(),
+                zones: hints.clone(),
             })
         };
         let delete = |data| {
@@ -209,7 +209,7 @@ fn ragged_hints_rank_selected_children_without_splitting_them() -> VortexResult<
 
 #[derive(Debug)]
 struct ColdIndex;
-impl EvidenceSource for ColdIndex {
+impl ZoneSource for ColdIndex {
     fn zone_bounds(&self) -> ZoneBounds {
         panic!("scoring a sibling forced zone discovery")
     }
@@ -217,13 +217,13 @@ impl EvidenceSource for ColdIndex {
 
 #[test]
 fn cold_indexed_child_remains_unopened_when_a_known_sibling_satisfies_limit() -> VortexResult<()> {
-    let cold = Arc::new(Plan::Indexed {
+    let cold = Arc::new(Plan::Zoned {
         data: tracked(&[0]).0,
-        evidence: Arc::new(ColdIndex),
+        zones: Arc::new(ColdIndex),
     });
-    let hot = Arc::new(Plan::Indexed {
+    let hot = Arc::new(Plan::Zoned {
         data: tracked(&[1]).0,
-        evidence: Arc::new(LeadingHint),
+        zones: Arc::new(LeadingHint),
     });
     let input = Plan::try_from_partitions(schema(), vec![cold, hot])?;
     let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
@@ -242,7 +242,7 @@ fn cold_indexed_child_remains_unopened_when_a_known_sibling_satisfies_limit() ->
 
 #[derive(Debug)]
 struct LeadingHint;
-impl EvidenceSource for LeadingHint {
+impl ZoneSource for LeadingHint {
     fn zone_bounds(&self) -> ZoneBounds {
         ZoneBounds::Fixed {
             zone_len: 1,
@@ -266,7 +266,7 @@ impl EvidenceSource for LeadingHint {
 #[derive(Debug)]
 struct GappedRanks;
 
-impl EvidenceSource for GappedRanks {
+impl ZoneSource for GappedRanks {
     fn zone_bounds(&self) -> ZoneBounds {
         ZoneBounds::Fixed {
             zone_len: 1,
@@ -291,9 +291,9 @@ impl EvidenceSource for GappedRanks {
 fn a_window_of_unknown_scores_keeps_later_ranking_opportunities() -> VortexResult<()> {
     let window = PriorityOrder::WINDOW;
     let mut expected: Vec<_> = (0..3 * window as i64).collect();
-    let input = Arc::new(Plan::Indexed {
+    let input = Arc::new(Plan::Zoned {
         data: tracked(&expected).0,
-        evidence: Arc::new(GappedRanks),
+        zones: Arc::new(GappedRanks),
     });
     expected[..window].reverse();
     expected[2 * window..].reverse();

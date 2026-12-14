@@ -1091,9 +1091,9 @@ impl ParquetRowGroupFieldTable {
                 .leaf_range(field_id)
                 .is_some_and(|r| r.len() == 1)
         {
-            lowered = Arc::new(Plan::Indexed {
+            lowered = Arc::new(Plan::Zoned {
                 data: lowered,
-                evidence: Arc::new(crate::stats::ParquetColumnZoneSource::new(
+                zones: Arc::new(crate::stats::ParquetColumnZoneSource::new(
                     Arc::clone(zones),
                     field_id,
                 )),

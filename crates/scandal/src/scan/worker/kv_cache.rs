@@ -383,6 +383,7 @@ impl ScanWorker {
             Plan::Leaf(leaf) => leaf.cache_identity(),
             Plan::Lazy(lazy) => lazy.cache_identity(),
             Plan::WithFileMetadata { data, .. }
+            | Plan::Zoned { data, .. }
             | Plan::Indexed { data, .. }
             | Plan::Deleted { data, .. } => Self::raw_plan_identity_without_deletes(data),
             _ => None,

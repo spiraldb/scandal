@@ -47,8 +47,8 @@ use scandal::host::HostIoDriver;
 use scandal::io::{PhysicalRead, ReadBatchBuilder, ReadBatchStep, ReadTarget};
 use scandal::plan::{
     AggRequest, AggregateFnRef, BoundExpression, DynamicExpression, DynamicExpressionOptions,
-    DynamicExpressionSource, EvalCx, EvidenceSource, FieldMaskOps, FieldPath, LazyNode, LeafNode,
-    ReadBuffers, ScalarFnExprExt, SeekGranularity, ZoneBounds, ZoneSelection, and, col, get_item,
+    DynamicExpressionSource, EvalCx, FieldMaskOps, FieldPath, LazyNode, LeafNode, ReadBuffers,
+    ScalarFnExprExt, SeekGranularity, ZoneBounds, ZoneSelection, ZoneSource, and, col, get_item,
     gt_eq, lit, lt_eq, root,
 };
 use scandal::{
@@ -648,7 +648,7 @@ struct VortexOrderkeyZoneSource {
     max: Option<Scalar>,
 }
 
-impl EvidenceSource for VortexOrderkeyZoneSource {
+impl ZoneSource for VortexOrderkeyZoneSource {
     fn zone_bounds(&self) -> ZoneBounds {
         ZoneBounds::Fixed {
             zone_len: self.rows.max(1),
@@ -1257,7 +1257,9 @@ async fn open_vortex_zoned_plan_sans_io(
     };
 
     let base = match raw_plan.as_ref() {
-        Plan::WithFileMetadata { data, .. } | Plan::Indexed { data, .. } => data,
+        Plan::WithFileMetadata { data, .. }
+        | Plan::Zoned { data, .. }
+        | Plan::Indexed { data, .. } => data,
         _ => &raw_plan,
     };
     if let Plan::RowSequence(scandal::plan::RowSequence::Stored(children)) = base.as_ref() {
@@ -1287,9 +1289,9 @@ async fn open_vortex_zoned_plan_sans_io(
             } else {
                 (None, None)
             };
-            zoned_children.push(Arc::new(Plan::Indexed {
+            zoned_children.push(Arc::new(Plan::Zoned {
                 data: Arc::clone(child),
-                evidence: Arc::new(VortexOrderkeyZoneSource {
+                zones: Arc::new(VortexOrderkeyZoneSource {
                     rows: c_len,
                     min,
                     max,
@@ -2540,7 +2542,9 @@ async fn ensure_s7_four_format_files(
 
 fn attach_dv_to_plan(plan: &Arc<Plan>, dv: &RowSet) -> Arc<Plan> {
     let base = match plan.as_ref() {
-        Plan::WithFileMetadata { data, .. } | Plan::Indexed { data, .. } => data,
+        Plan::WithFileMetadata { data, .. }
+        | Plan::Zoned { data, .. }
+        | Plan::Indexed { data, .. } => data,
         _ => plan,
     };
     if let Plan::RowSequence(scandal::plan::RowSequence::Stored(children)) = base.as_ref() {
@@ -2661,6 +2665,7 @@ fn collect_leaf_requests(
             }
         }
         Plan::WithFileMetadata { data, .. }
+        | Plan::Zoned { data, .. }
         | Plan::Indexed { data, .. }
         | Plan::Selected { data, .. }
         | Plan::Deleted { data, .. } => {

@@ -161,7 +161,7 @@ impl Case {
         let page = target("s3://fixture/page", PAGE_BYTES);
         let decodes = Arc::new(AtomicUsize::new(0));
         let first = Arc::new(Plan::Indexed {
-            evidence: Arc::new(PositiveIndex(index)),
+            index: Arc::new(PositiveIndex(index)),
             data: Arc::new(Plan::Leaf(Arc::new(Page {
                 data: DataPage(page),
                 extra: None,

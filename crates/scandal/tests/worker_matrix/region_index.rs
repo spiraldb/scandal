@@ -8,8 +8,8 @@ use std::sync::Arc;
 use scandal::compile::Blueprint;
 use scandal::format::{ScanRequest, ScanSpec};
 use scandal::plan::{
-    BoundExpression, EvidenceCost, EvidenceSource, IndexEvidence, IoCx, LazyLayout, LazyNode,
-    PartitionSource, Plan, RegionIndex, RowIdLeaf, RowSet, ScanQuery, ZoneBounds, eq, lit, root,
+    BoundExpression, EvidenceCost, IndexEvidence, IoCx, LazyLayout, LazyNode, PartitionSource,
+    Plan, RootIndex, RowIdLeaf, RowSet, ScanQuery, SecondaryIndex, eq, lit, root,
 };
 use scandal::scan::{OrderMode, Scan};
 use scandal::split::ResolvedDeleteSource;
@@ -23,8 +23,8 @@ use super::{CHILD_ROWS, Host, ID, LIMIT, MillionChildren, Rendezvous, Unopened};
 #[derive(Debug, Default)]
 struct MissingIndex(Mutex<Vec<Range<u64>>>);
 
-impl RegionIndex for MissingIndex {
-    fn bind(self: Arc<Self>, rows: Range<u64>) -> Option<Arc<dyn EvidenceSource>> {
+impl RootIndex for MissingIndex {
+    fn bind_physical_rows(self: Arc<Self>, rows: Range<u64>) -> Option<Arc<dyn SecondaryIndex>> {
         self.0.lock().push(rows);
         None
     }
@@ -41,7 +41,7 @@ fn only_demanded_regions_receive_physical_coordinates() -> VortexResult<()> {
             spec.clone(),
             OrderMode::RowOrdered,
         )?
-        .with_region_index(Arc::<MissingIndex>::clone(&index))
+        .with_root_index(Arc::<MissingIndex>::clone(&index))
         .with_row_limit(LIMIT)
         .start();
         assert!(index.0.lock().is_empty());
@@ -70,7 +70,7 @@ fn only_demanded_regions_receive_physical_coordinates() -> VortexResult<()> {
             ],
         );
         let scan = Scan::builder(plan, spec.clone(), OrderMode::Reverse)?
-            .with_region_index(Arc::<MissingIndex>::clone(&index))
+            .with_root_index(Arc::<MissingIndex>::clone(&index))
             .start();
         let mut ctx = ExecutionCtx::new(scan.session().clone());
         let mut actual = Vec::new();
@@ -85,7 +85,7 @@ fn only_demanded_regions_receive_physical_coordinates() -> VortexResult<()> {
         // A discovered child's exact length cannot prove its table offset.
         let plan = Arc::new(Plan::Lazy(Arc::new(Unopened)));
         let scan = Scan::builder(plan, spec.clone(), OrderMode::Unordered)?
-            .with_region_index(Arc::<MissingIndex>::clone(&index))
+            .with_root_index(Arc::<MissingIndex>::clone(&index))
             .start();
         assert_eq!(host.run(&scan, vec![Rendezvous::Solo])[0].len(), 2);
         assert!(index.0.lock().is_empty());
@@ -135,24 +135,15 @@ impl PartitionSource for Unplaced {
 
 #[derive(Debug, Default)]
 struct ExcludePrefix(Mutex<Vec<Range<u64>>>);
-impl RegionIndex for ExcludePrefix {
-    fn bind(self: Arc<Self>, rows: Range<u64>) -> Option<Arc<dyn EvidenceSource>> {
+impl RootIndex for ExcludePrefix {
+    fn bind_physical_rows(self: Arc<Self>, rows: Range<u64>) -> Option<Arc<dyn SecondaryIndex>> {
         self.0.lock().push(rows.clone());
-        (rows.start == 0).then(|| Arc::new(Absent(rows.end)) as _)
+        (rows.start == 0).then(|| Arc::new(Absent) as _)
     }
 }
 #[derive(Debug)]
-struct Absent(u64);
-impl EvidenceSource for Absent {
-    fn zone_bounds(&self) -> ZoneBounds {
-        ZoneBounds::Fixed {
-            zone_len: 2,
-            row_count: self.0,
-        }
-    }
-    fn zone_stat_cost(&self) -> Option<EvidenceCost> {
-        None
-    }
+struct Absent;
+impl SecondaryIndex for Absent {
     fn index_cost(&self, _: &BoundExpression) -> Option<EvidenceCost> {
         Some(EvidenceCost::InMemory)
     }
@@ -186,7 +177,7 @@ fn an_exact_directory_cannot_place_unpositioned_children() -> VortexResult<()> {
             let plan = Arc::new(Plan::Lazy(Arc::new(Directory(layout))));
             let index = Arc::new(ExcludePrefix::default());
             let scan = Scan::builder(plan, spec.clone(), OrderMode::Unordered)?
-                .with_region_index(Arc::<ExcludePrefix>::clone(&index))
+                .with_root_index(Arc::<ExcludePrefix>::clone(&index))
                 .start();
             let mut ctx = ExecutionCtx::new(scan.session().clone());
             let batches = host.run(&scan, vec![Rendezvous::Solo]);
@@ -218,15 +209,15 @@ fn sparse_directory_selection_precedes_external_evidence() -> VortexResult<()> {
         let source = Plan::from_partition_source(Arc::new(MillionChildren::default()));
         let deletes = RowSet::from_ranges(vec![1..CHILD_ROWS, CHILD_ROWS + 1..source.row_count()]);
         let plan = Arc::new(Plan::Deleted {
-            data: Arc::new(Plan::Indexed {
+            data: Arc::new(Plan::Zoned {
                 data: source,
-                evidence: Arc::new(Unopened),
+                zones: Arc::new(Unopened),
             }),
             deletes: Arc::new(ResolvedDeleteSource::new(deletes)),
         });
         let index = Arc::new(ExcludePrefix::default());
         let scan = Scan::builder(plan, spec.clone(), OrderMode::Reverse)?
-            .with_region_index(Arc::<ExcludePrefix>::clone(&index))
+            .with_root_index(Arc::<ExcludePrefix>::clone(&index))
             .start();
         let mut ctx = ExecutionCtx::new(scan.session().clone());
         let batches = host.run(&scan, vec![Rendezvous::Solo]);

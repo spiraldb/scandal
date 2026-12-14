@@ -21,6 +21,7 @@ impl ReadGoal {
             Plan::Nested(_) => true,
             Plan::Leaf(_) => false,
             Plan::WithFileMetadata { data, .. }
+            | Plan::Zoned { data, .. }
             | Plan::Indexed { data, .. }
             | Plan::Selected { data, .. }
             | Plan::Deleted { data, .. } => visit(data, masks),

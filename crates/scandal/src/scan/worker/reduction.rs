@@ -1,21 +1,18 @@
 //! Apply a planned zone reduction and publish residual work in the required order.
 
-use super::evidence::IndexScope;
+use super::evidence::SubtreeEvidence;
 use super::*;
 
 impl ScanWorker {
-    /// Continue with this same subtree unless the index retired its span.
-    pub(super) fn resolve_index(
+    /// Continue with this same subtree unless the evidence retired its span.
+    pub(super) fn apply_subtree_evidence(
         &mut self,
         subtree: &mut PendingSubtree,
-        index: &IndexScope,
+        scope: &SubtreeEvidence,
         progress: Option<PruningEvidence>,
     ) -> VortexResult<bool> {
-        let IndexScope {
-            source: evidence,
-            bounds,
-            generations,
-        } = index;
+        let zones = scope.zones.as_ref();
+        let bounds = zones.map(|(_, bounds)| bounds);
         let total_rows = subtree.plan.row_count();
         if let Some(progress) = progress
             && (self.planner.request.blueprint().is_reduction() || !progress.unchanged())
@@ -37,8 +34,9 @@ impl ScanWorker {
             }
             // Earlier morsels may still have reads pending. A selected
             // reduction must not overtake an order-sensitive aggregate.
-            if let Some(reduction) =
-                self.fold_region(subtree, evidence.as_ref(), bounds, &decision)?
+            if let Some((evidence, bounds)) = zones
+                && let Some(reduction) =
+                    self.fold_region(subtree, evidence.as_ref(), bounds, &decision)?
             {
                 if reduction.residual.is_empty() {
                     let range = subtree.subtree_context.row_placement.delivery();
@@ -57,7 +55,10 @@ impl ScanWorker {
                 subtree.restrict(decision.candidate_rows);
             }
         }
-        if let Some(gens) = generations
+        let Some((evidence, bounds)) = zones else {
+            return Ok(true);
+        };
+        if let Some(gens) = &scope.generations
             && evidence.zone_stat_cost() == Some(EvidenceCost::InMemory)
         {
             subtree.subtree_context.zone_rechecks.push(ZoneRecheck::new(

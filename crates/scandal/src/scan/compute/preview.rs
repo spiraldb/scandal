@@ -54,6 +54,7 @@ impl Preview {
                 self.single_segment &= self.reads.len() <= start + 1;
             }
             Plan::WithFileMetadata { data, .. }
+            | Plan::Zoned { data, .. }
             | Plan::Indexed { data, .. }
             | Plan::Selected { data, .. }
             | Plan::Deleted { data, .. } => {

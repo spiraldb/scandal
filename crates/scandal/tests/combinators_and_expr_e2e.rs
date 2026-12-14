@@ -4,7 +4,7 @@
 //! 2. `RemapFieldTable` + `CastLeaf` + `ConstantLeaf` + `RowIdLeaf` schema evolution (`FieldId`
 //!    reordering, `Int32 -> Int64` / `Float32 -> Float64` / `Int32 -> Float64` widening including
 //!    `Plan::Dict`, Iceberg v3 `initial-default` & missing `NULL` columns, and exact `_row_id`
-//!    lineage across `Plan::Indexed`, `Plan::Deleted`, and multi-worker `Plan::RowSequence` stealing).
+//!    lineage across `Plan::Zoned`, `Plan::Deleted`, and multi-worker `Plan::RowSequence` stealing).
 //! 3. Cross-column `Compare` (`l_receiptdate > l_commitdate`) zone interval `falsify` / `satisfy` +
 //!    vectorized late-materialization skipping payload I/O (preserving SQL 3VL on `NULL`s).
 //! 4. `Like` (`PROMO%`, `%BRASS`, `\u{10FFFF}%`) `Plan::Dict` value-pushdown + UTF-8 prefix-range
@@ -59,9 +59,9 @@ use scandal::io::{
 use scandal::plan::{
     AggRequest, AggregateEmptyOptions, AggregateFnRef, AggregateFnVTableExt, ArrayExprExt,
     BoundExpression, CastLeaf, ColMask, ConstantEvidenceSource, ConstantLeaf, DeleteSource, EvalCx,
-    EvidenceSource, FieldId, FieldMapping, FieldMaskOps, FieldPath, FieldTable, IoCx, LeafNode,
-    NumericOperator, Plan, ReadBuffers, RemapFieldTable, RowSet, ShareId, ZoneBounds,
-    ZoneSelection, and, col, eq, gt, gt_eq, is_null, like, lit, not, numeric, root,
+    FieldId, FieldMapping, FieldMaskOps, FieldPath, FieldTable, IoCx, LeafNode, NumericOperator,
+    Plan, ReadBuffers, RemapFieldTable, RowSet, ShareId, ZoneBounds, ZoneSelection, ZoneSource,
+    and, col, eq, gt, gt_eq, is_null, like, lit, not, numeric, root,
 };
 use scandal::scan::{OrderMode, Scan, WorkerProgress};
 
@@ -77,8 +77,11 @@ fn plan_struct(fields: Arc<dyn FieldTable>, row_count: u64) -> Arc<Plan> {
     Arc::new(Plan::Struct { row_count, fields })
 }
 
-fn plan_indexed(data: Arc<Plan>, evidence: Arc<dyn EvidenceSource>) -> Arc<Plan> {
-    Arc::new(Plan::Indexed { data, evidence })
+fn plan_indexed(data: Arc<Plan>, evidence: Arc<dyn ZoneSource>) -> Arc<Plan> {
+    Arc::new(Plan::Zoned {
+        data,
+        zones: evidence,
+    })
 }
 
 fn plan_deleted(data: Arc<Plan>, deletes: Arc<dyn DeleteSource>) -> Arc<Plan> {
@@ -284,7 +287,7 @@ struct MultiZoneStatsSource {
     per_zone: Vec<Vec<(FieldId, ZoneStats)>>,
 }
 
-impl EvidenceSource for MultiZoneStatsSource {
+impl ZoneSource for MultiZoneStatsSource {
     fn zone_bounds(&self) -> ZoneBounds {
         self.bounds.clone()
     }
@@ -574,7 +577,7 @@ fn hive_partition_constant_zone_prunes_dead_partition_and_satisfies_filter_zero_
 
 // ============================================================================
 // Test 2: Schema Evolution (`RemapFieldTable` + `CastLeaf` + `ConstantLeaf` + `RowIdLeaf`)
-//         across `Plan::Indexed`, `Plan::Deleted`, `Plan::Dict`, and 4-worker `Plan::RowSequence`
+//         across `Plan::Zoned`, `Plan::Deleted`, `Plan::Dict`, and 4-worker `Plan::RowSequence`
 // ============================================================================
 
 #[test]

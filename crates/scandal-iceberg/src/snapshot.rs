@@ -19,8 +19,7 @@ use scandal::compile::{EvidenceEvaluator, ZoneStats};
 use scandal::format::ScanRequest;
 use scandal::io::ObjectIdentity;
 use scandal::plan::{
-    DeleteSource, EvidenceSource, FieldMaskOps, IoCx, LazyLayout, LazyNode, Plan, RowSet,
-    ZoneBounds,
+    DeleteSource, FieldMaskOps, IoCx, LazyLayout, LazyNode, Plan, RowSet, ZoneBounds, ZoneSource,
 };
 
 /// Iceberg manifest content kind.
@@ -197,7 +196,7 @@ struct DataFileKeyEvidence {
     zone_stats: ZoneStats,
 }
 
-impl EvidenceSource for DataFileKeyEvidence {
+impl ZoneSource for DataFileKeyEvidence {
     fn zone_bounds(&self) -> ZoneBounds {
         ZoneBounds::Fixed {
             zone_len: self.row_count.max(1),

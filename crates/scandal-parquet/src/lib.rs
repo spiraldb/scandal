@@ -1,7 +1,7 @@
 //! Parquet v1/v2 format lowering into Scandal’s sans-IO physical plan.
 //!
 //! Lowers unmodified Parquet v1/v2 files into:
-//! `Plan::RowSequence[RowGroups / PageMorsels]` -> `Plan::Indexed(ParquetZoneSource)` ->
+//! `Plan::RowSequence[RowGroups / PageMorsels]` -> `Plan::Zoned(ParquetZoneSource)` ->
 //! `Plan::Struct(ParquetRowGroupFieldTable)` -> `{ParquetColumnChunk, Plan::Dict, ShreddedPack}`.
 
 mod bloom;

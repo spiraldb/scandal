@@ -94,7 +94,7 @@ fn sparse_indexes_across_a_billion_zones() {
             let zones =
                 usize::from(expected.contains(1)) + usize::from(expected.contains(ROWS - 1));
             assert_eq!(decision.live_zones.count(), zones);
-            assert_eq!(decision.static_zones_pruned, (BILLION - zones) as u64);
+            assert_eq!(decision.static_zones_pruned, 0);
             assert_eq!(decision.dynamic_zones_pruned, 0);
             if !expected.is_empty() {
                 assert_eq!(proofs[0].is_all(), exact);
@@ -241,11 +241,11 @@ fn check_pending(
         }
         assert_eq!(decision.live_zones.contains(z), kept);
         live += usize::from(kept);
-        if selected && !kept {
+        if selected && (first(z) || second(z)) {
             let dynamic = if first(z) {
                 strength == ProofStrength::Dynamic
             } else {
-                second(z) || index_strength == ProofStrength::Dynamic
+                second(z)
             };
             pruned[usize::from(dynamic)] += 1;
         }

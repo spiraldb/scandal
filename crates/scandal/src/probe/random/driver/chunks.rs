@@ -9,7 +9,7 @@ use rustc_hash::FxHashMap;
 use vortex_error::VortexResult;
 
 use crate::plan::{
-    DeleteSource, EvidenceSource, Plan, RowSequence, RowSet, RowSpan, SelectedPartition,
+    DeleteSource, Plan, RowSequence, RowSet, RowSpan, SelectedPartition, ZoneSource,
 };
 
 use super::{ChunkDesc, Probe, ProbeWave, RowAddress};
@@ -106,7 +106,8 @@ impl FileEntry {
         // entire subtree for siblings so traversal replays all ancestor offsets.
         let child = part.materialize(None)?;
         let mut inner = child.as_ref();
-        while let Plan::Indexed { data, .. }
+        while let Plan::Zoned { data, .. }
+        | Plan::Indexed { data, .. }
         | Plan::WithFileMetadata { data, .. }
         | Plan::Selected { data, .. }
         | Plan::Deleted { data, .. } = inner
@@ -129,15 +130,18 @@ impl FileEntry {
         depth: usize,
         rows: &RowSet,
         candidates: Option<RowSet>,
-        zones: &mut Vec<(Arc<dyn EvidenceSource>, u64)>,
+        zones: &mut Vec<(Arc<dyn ZoneSource>, u64)>,
         deletes: &mut Vec<(Arc<dyn DeleteSource>, u64)>,
     ) -> VortexResult<()> {
         let range = span.rows();
         match plan.as_ref() {
-            Plan::WithFileMetadata { data, .. } => {
+            Plan::WithFileMetadata { data, .. } | Plan::Indexed { data, .. } => {
                 self.visit(data, span, depth, rows, candidates, zones, deletes)?;
             }
-            Plan::Indexed { data, evidence } => {
+            Plan::Zoned {
+                data,
+                zones: evidence,
+            } => {
                 if !evidence.zone_bounds().covers_plan(data) {
                     return self.visit(data, span, depth, rows, candidates, zones, deletes);
                 }

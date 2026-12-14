@@ -17,8 +17,8 @@ use crate::compile::{Blueprint, ZoneStats};
 use crate::format::ScanSpec;
 use crate::io::IoRequest;
 use crate::plan::{
-    Emit, EvalCx, EvidenceSource, FieldMask, FieldMaskOps, FieldTable, IoCx, LeafNode, Plan,
-    ReadBuffers, RowSet, ShareId, ZoneBounds, ZoneSelection,
+    Emit, EvalCx, FieldMask, FieldMaskOps, FieldTable, IoCx, LeafNode, Plan, ReadBuffers, RowSet,
+    ShareId, ZoneBounds, ZoneSelection, ZoneSource,
 };
 use crate::scan::{OrderMode, Scan, WorkerProgress};
 
@@ -103,7 +103,7 @@ struct ColZoneEvidence {
     zones: Vec<ZoneStats>,
 }
 
-impl EvidenceSource for ColZoneEvidence {
+impl ZoneSource for ColZoneEvidence {
     fn zone_bounds(&self) -> ZoneBounds {
         self.bounds.clone()
     }
@@ -261,23 +261,23 @@ fn constant_zone_group_by_folds_with_zero_leaf_io() -> VortexResult<()> {
         },
     ];
 
-    let k_plan = Arc::new(Plan::Indexed {
+    let k_plan = Arc::new(Plan::Zoned {
         data: Arc::new(Plan::Leaf(Arc::new(PanicLeaf {
             rows: 200,
             dtype: k_dt.clone(),
         }))),
-        evidence: Arc::new(ColZoneEvidence {
+        zones: Arc::new(ColZoneEvidence {
             bounds: bounds.clone(),
             col_dtype: k_dt,
             zones: k_zones,
         }),
     });
-    let v_plan = Arc::new(Plan::Indexed {
+    let v_plan = Arc::new(Plan::Zoned {
         data: Arc::new(Plan::Leaf(Arc::new(PanicLeaf {
             rows: 200,
             dtype: v_dt.clone(),
         }))),
-        evidence: Arc::new(ColZoneEvidence {
+        zones: Arc::new(ColZoneEvidence {
             bounds,
             col_dtype: v_dt.clone(),
             zones: v_zones,
@@ -537,17 +537,17 @@ fn nullable_struct_does_not_fold_from_unmasked_child_zone_stats() -> VortexResul
     let v_arr = PrimitiveArray::from_iter([10i32; 4]).into_array();
     let val_arr = BoolArray::from_iter([true, false, true, false]).into_array();
 
-    let k_plan = Arc::new(Plan::Indexed {
+    let k_plan = Arc::new(Plan::Zoned {
         data: Arc::new(Plan::Leaf(Arc::new(InMemLeaf { arr: k_arr }))),
-        evidence: Arc::new(ColZoneEvidence {
+        zones: Arc::new(ColZoneEvidence {
             bounds: bounds.clone(),
             col_dtype: k_dt,
             zones: k_zones,
         }),
     });
-    let v_plan = Arc::new(Plan::Indexed {
+    let v_plan = Arc::new(Plan::Zoned {
         data: Arc::new(Plan::Leaf(Arc::new(InMemLeaf { arr: v_arr }))),
-        evidence: Arc::new(ColZoneEvidence {
+        zones: Arc::new(ColZoneEvidence {
             bounds,
             col_dtype: v_dt.clone(),
             zones: v_zones,

@@ -41,11 +41,11 @@ use crate::plan::ListMapping;
 use crate::plan::{
     AggRequest, AggregateFnRef, Chunking, ColMask, CompareOperator, DeleteSource,
     DynamicExpression, DynamicExpressionOptions, DynamicExpressionSource, Emit, EvalCx,
-    EvidenceCost, EvidenceSource, Field, FieldId, FieldMask, FieldMaskOps, FieldPath, FieldTable,
-    IndexEvidence, IoCx, LazyLayout, LazyNode, LeafNode, PartitionIndex, PartitionSource, Plan,
-    ReadBuffers, RowSet, ScalarFnExprExt, ScalarFnVTable, ScanQuery, SeekGranularity, ShareId,
-    UnnestNullHandling, UnnestSpec, ZoneBounds, ZoneSelection, and, cast, col, dynamic, eq,
-    get_item, gt, gt_eq, is_null, lit, lt, lt_eq, not_eq, or, pack, root,
+    EvidenceCost, Field, FieldId, FieldMask, FieldMaskOps, FieldPath, FieldTable, IndexEvidence,
+    IoCx, LazyLayout, LazyNode, LeafNode, PartitionIndex, PartitionSource, Plan, ReadBuffers,
+    RowSet, ScalarFnExprExt, ScalarFnVTable, ScanQuery, SecondaryIndex, SeekGranularity, ShareId,
+    UnnestNullHandling, UnnestSpec, ZoneBounds, ZoneSelection, ZoneSource, and, cast, col, dynamic,
+    eq, get_item, gt, gt_eq, is_null, lit, lt, lt_eq, not_eq, or, pack, root,
 };
 use crate::scan::{EvidencePolicy, OrderMode, Scan, ScanOptions, WorkerProgress, WorkerStep};
 
@@ -115,16 +115,11 @@ impl FieldTable for VecFieldTable {
 
 #[derive(Debug)]
 struct CountingColIoIndex {
-    bounds: ZoneBounds,
     cost: EvidenceCost,
     eval_calls: Arc<AtomicUsize>,
 }
 
-impl EvidenceSource for CountingColIoIndex {
-    fn zone_bounds(&self) -> ZoneBounds {
-        self.bounds.clone()
-    }
-
+impl SecondaryIndex for CountingColIoIndex {
     fn index_cost(&self, _: &BoundExpression) -> Option<EvidenceCost> {
         Some(self.cost)
     }
@@ -378,11 +373,7 @@ fn column_indexed_dict_on_s3_respects_roi_gate_floor() -> VortexResult<()> {
     let eval_calls = Arc::new(AtomicUsize::new(0));
     let indexed_dict = Arc::new(Plan::Indexed {
         data: dict_col,
-        evidence: Arc::new(CountingColIoIndex {
-            bounds: ZoneBounds::Fixed {
-                zone_len: 8192,
-                row_count: n as u64,
-            },
+        index: Arc::new(CountingColIoIndex {
             cost: EvidenceCost::RequiresIo {
                 estimated_bytes: 400,
             },
@@ -856,18 +847,13 @@ fn budget_driven_lookahead_coalesces_column_major_chunks_and_leaks_zero_bytes() 
 fn prefilter_evidence_wave_coalesces_multi_column_zone_stats_into_one_rtt() -> VortexResult<()> {
     #[derive(Debug)]
     struct IoBackedColIndex {
-        bounds: ZoneBounds,
         object: ObjectId,
         offset: u64,
         byte_len: u32,
         result: RowSet,
     }
 
-    impl EvidenceSource for IoBackedColIndex {
-        fn zone_bounds(&self) -> ZoneBounds {
-            self.bounds.clone()
-        }
-
+    impl SecondaryIndex for IoBackedColIndex {
         fn index_cost(&self, _: &BoundExpression) -> Option<EvidenceCost> {
             Some(EvidenceCost::RequiresIo {
                 estimated_bytes: self.byte_len as usize,
@@ -917,11 +903,7 @@ fn prefilter_evidence_wave_coalesces_multi_column_zone_stats_into_one_rtt() -> V
             byte_len: 32 * 1024,
             decodes: Arc::clone(&leaf_decodes),
         }))),
-        evidence: Arc::new(IoBackedColIndex {
-            bounds: ZoneBounds::Fixed {
-                zone_len: 4,
-                row_count: 4,
-            },
+        index: Arc::new(IoBackedColIndex {
             object: obj,
             offset: 0,
             byte_len: 1024,
@@ -935,11 +917,7 @@ fn prefilter_evidence_wave_coalesces_multi_column_zone_stats_into_one_rtt() -> V
             byte_len: 32 * 1024,
             decodes: Arc::clone(&leaf_decodes),
         }))),
-        evidence: Arc::new(IoBackedColIndex {
-            bounds: ZoneBounds::Fixed {
-                zone_len: 4,
-                row_count: 4,
-            },
+        index: Arc::new(IoBackedColIndex {
             object: obj,
             offset: 1024,
             byte_len: 1024,
@@ -2231,7 +2209,7 @@ struct FixedI64ZoneSource {
     zones: Vec<Option<ZoneStats>>,
 }
 
-impl EvidenceSource for FixedI64ZoneSource {
+impl ZoneSource for FixedI64ZoneSource {
     fn zone_bounds(&self) -> ZoneBounds {
         ZoneBounds::Fixed {
             zone_len: 4,
@@ -2371,9 +2349,9 @@ fn dynamic_expression_arbitrary_shape_refreshes_zone_proofs_and_lazy_scan_query(
                 cols: vec![col_plan],
             }),
         });
-        let indexed = Arc::new(Plan::Indexed {
+        let indexed = Arc::new(Plan::Zoned {
             data: st_plan,
-            evidence: Arc::new(FixedI64ZoneSource { zones }),
+            zones: Arc::new(FixedI64ZoneSource { zones }),
         });
         Arc::new(Plan::Lazy(Arc::new(QueryRecordingLazyFile {
             dtype: st_dt.clone(),
@@ -3018,7 +2996,7 @@ struct FixedElemZoneSource {
     zones: Vec<Option<ZoneStats>>,
 }
 
-impl EvidenceSource for FixedElemZoneSource {
+impl ZoneSource for FixedElemZoneSource {
     fn zone_bounds(&self) -> ZoneBounds {
         ZoneBounds::Fixed {
             zone_len: self.zone_len,
@@ -3143,9 +3121,9 @@ fn unnest_plan_list_prunes_element_zones_late_materializes_subfields_and_emits_r
             is_exact: true,
         }),
     ];
-    let disc_indexed = Arc::new(Plan::Indexed {
+    let disc_indexed = Arc::new(Plan::Zoned {
         data: disc_leaf,
-        evidence: Arc::new(FixedElemZoneSource {
+        zones: Arc::new(FixedElemZoneSource {
             zone_len: 2,
             total_rows: 8,
             col_dtype: DType::Primitive(PType::I32, Nullability::NonNullable),
@@ -4649,9 +4627,9 @@ fn nested_struct_indexed_zone_pruning_and_nullable_ancestor_soundness() -> Vorte
         let (b_leaf, b_reads, b_decodes, b_rows) = TrackingLeaf::new(
             PrimitiveArray::from_iter([10_i64, 20, 50, 150, 200, 300, 5, 15]).into_array(),
         );
-        let b_indexed = Arc::new(Plan::Indexed {
+        let b_indexed = Arc::new(Plan::Zoned {
             data: b_leaf,
-            evidence: Arc::new(FixedElemZoneSource {
+            zones: Arc::new(FixedElemZoneSource {
                 zone_len: 2,
                 total_rows: 8,
                 col_dtype: i64_dt.clone(),
@@ -4778,14 +4756,7 @@ fn nested_struct_indexed_zone_pruning_and_nullable_ancestor_soundness() -> Vorte
         exact_rows: RowSet,
     }
 
-    impl EvidenceSource for MockExactIndexSource {
-        fn zone_bounds(&self) -> ZoneBounds {
-            ZoneBounds::Fixed {
-                zone_len: 4,
-                row_count: 4,
-            }
-        }
-
+    impl SecondaryIndex for MockExactIndexSource {
         fn index_cost(&self, _: &BoundExpression) -> Option<EvidenceCost> {
             Some(self.cost)
         }
@@ -4821,7 +4792,7 @@ fn nested_struct_indexed_zone_pruning_and_nullable_ancestor_soundness() -> Vorte
             TrackingLeaf::new(PrimitiveArray::from_iter([0_i64, 42, 0, 42]).into_array());
         let b_idx = Arc::new(Plan::Indexed {
             data: b_leaf,
-            evidence: Arc::new(MockExactIndexSource {
+            index: Arc::new(MockExactIndexSource {
                 cost,
                 exact_rows: RowSet::from_indices(vec![1, 3]),
             }),
@@ -4936,18 +4907,18 @@ fn nested_struct_group_by_constant_zone_folding_and_distinct_dict_values() -> Vo
             TrackingLeaf::new(PrimitiveArray::from_iter([10_i64, 10, 20, 20]).into_array());
         let (v_leaf, _, v_decodes, _) =
             TrackingLeaf::new(PrimitiveArray::from_iter([5_i64, 5, 7, 7]).into_array());
-        let b_idx = Arc::new(Plan::Indexed {
+        let b_idx = Arc::new(Plan::Zoned {
             data: b_leaf,
-            evidence: Arc::new(FixedElemZoneSource {
+            zones: Arc::new(FixedElemZoneSource {
                 zone_len: 2,
                 total_rows: 4,
                 col_dtype: i64_dt.clone(),
                 zones: key_zones.clone(),
             }),
         });
-        let v_idx = Arc::new(Plan::Indexed {
+        let v_idx = Arc::new(Plan::Zoned {
             data: v_leaf,
-            evidence: Arc::new(FixedElemZoneSource {
+            zones: Arc::new(FixedElemZoneSource {
                 zone_len: 2,
                 total_rows: 4,
                 col_dtype: i64_dt.clone(),
@@ -5246,9 +5217,9 @@ fn reverse_row_idx_preserves_physical_positions_across_uneven_files() -> VortexR
     };
     let file = |children: Vec<Arc<Plan>>| Plan::from_partitions(dtype.clone(), children);
     // Zone-local delivery spans must not shift the plan-relative survivors.
-    let indexed = Arc::new(Plan::Indexed {
+    let indexed = Arc::new(Plan::Zoned {
         data: chunk(vec![1, 0, 0, 0, 0, 1, 0, 0]),
-        evidence: Arc::new(FixedI64ZoneSource {
+        zones: Arc::new(FixedI64ZoneSource {
             zones: vec![None, None],
         }),
     });
@@ -5933,7 +5904,7 @@ fn wave1_outer_plan_indexed_prunes_remaining_chunks_on_mid_scan_dynamic_advance(
         Nullability::NonNullable,
     );
 
-    // 4 chunks of 4 rows wrapped by a SINGLE outer `Plan::Indexed` (like Parquet/ORC/DuckDB/Vortex)!
+    // 4 chunks of 4 rows wrapped by a SINGLE outer `Plan::Zoned` (like Parquet/ORC/DuckDB/Vortex)!
     let zone_ranges = [
         (0_i64, 3_i64, [0_i64, 1, 2, 3]),
         (100, 103, [100, 101, 102, 103]),
@@ -5962,13 +5933,13 @@ fn wave1_outer_plan_indexed_prunes_remaining_chunks_on_mid_scan_dynamic_advance(
         }));
     }
     let concat = Plan::from_partitions(dt.clone(), children);
-    let outer_indexed = Arc::new(Plan::Indexed {
+    let outer_indexed = Arc::new(Plan::Zoned {
         data: concat,
-        evidence: Arc::new(FixedI64ZoneSource { zones }),
+        zones: Arc::new(FixedI64ZoneSource { zones }),
     });
 
     // Dynamic filter starts unrestricted (`mode = 0 -> lit(true)` at `dyn_gen == 0`), so outer
-    // The worker expands `Plan::Indexed -> Plan::RowSequence` with 0 zones pruned initially!
+    // The worker expands `Plan::Zoned -> Plan::RowSequence` with 0 zones pruned initially!
     let source = Arc::new(EvolvingDynamicSource {
         generation: AtomicU64::new(0),
         mode: Mutex::new(0),
@@ -6002,7 +5973,7 @@ fn wave1_outer_plan_indexed_prunes_remaining_chunks_on_mid_scan_dynamic_advance(
 
     // Mid-scan dynamic filter tightens to `mode = 1` (`200 <= k <= 299`, `generation = 1`):
     // chunk 1 (`[100..103]`) and chunk 3 (`[300..303]`) MUST be pruned via retained outer
-    // `EvidenceSource` with ZERO leaf decodes on chunk 1 and chunk 3!
+    // `ZoneSource` with ZERO leaf decodes on chunk 1 and chunk 3!
     *source.mode.lock() = 1;
     source.generation.store(1, Ordering::Release);
 
@@ -6024,7 +5995,7 @@ fn wave1_outer_plan_indexed_prunes_remaining_chunks_on_mid_scan_dynamic_advance(
     assert_eq!(
         worker.stats().zones_pruned_dynamic,
         2,
-        "chunks 1 and 3 must be dynamically pruned via retained outer EvidenceSource"
+        "chunks 1 and 3 must be dynamically pruned via retained outer ZoneSource"
     );
     assert_eq!(
         leaf_decodes[1].load(Ordering::Relaxed),
@@ -6558,6 +6529,7 @@ mod boundaries;
 mod deferred;
 mod offload;
 mod partitions;
+mod postings;
 mod preclaim;
 mod pulls;
 mod ranked;

@@ -7,8 +7,7 @@ use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
 use scandal::compile::evidence::ZoneFacts;
 use scandal::plan::{
-    AggRequest, EvidenceSource, FieldId, FieldMaskOps, IoCx, MetadataRequest, ZoneBounds,
-    ZoneSelection,
+    AggRequest, FieldId, FieldMaskOps, IoCx, MetadataRequest, ZoneBounds, ZoneSelection, ZoneSource,
 };
 use vortex_array::dtype::DType;
 use vortex_array::expr::BoundExpression;
@@ -87,7 +86,7 @@ impl VortexWindowZoneStats {
     }
 }
 
-impl EvidenceSource for VortexWindowZoneStats {
+impl ZoneSource for VortexWindowZoneStats {
     fn zone_bounds(&self) -> ZoneBounds {
         self.bounds.clone()
     }

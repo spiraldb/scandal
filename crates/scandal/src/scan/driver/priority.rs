@@ -159,23 +159,23 @@ impl PriorityOrder {
 
     pub(in crate::scan) fn rank(&self, plan: &Plan) -> Rank {
         let mut view = plan.evidence();
-        while let EvidenceView::Restricted(data) = view {
+        while let EvidenceView::Restricted(data) | EvidenceView::Indexed { data, .. } = view {
             view = data.evidence();
         }
         // A single child might itself be a whole table. Do not reduce
         // unrelated partitions just to decide what to visit next.
         let ask = |request: &MetadataRequest| match view {
-            EvidenceView::Footer(node) => node.ranking_hint(request, Self::WINDOW),
+            EvidenceView::Lazy(node) => node.ranking_hint(request, Self::WINDOW),
             // Estimate an unopened partition from its leading zone. Asking
             // even for the zone count can force page-index construction.
             // The estimate never participates in pruning or early termination.
-            EvidenceView::Indexed { source, .. } => {
+            EvidenceView::Zoned { zones: source, .. } => {
                 source.zone_ranking_hints(request, &[0])?.pop().flatten()
             }
             _ => None,
         };
         let bound = ask(&self.bound_request()).or_else(|| match view {
-            EvidenceView::Footer(_) => ask(&self.agg_request()),
+            EvidenceView::Lazy(_) => ask(&self.agg_request()),
             _ => None,
         });
         let nulls = self.null_request().as_ref().and_then(ask);

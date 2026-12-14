@@ -20,9 +20,9 @@ use scandal::compile::Blueprint;
 use scandal::format::ScanSpec;
 use scandal::io::IoRequest;
 use scandal::plan::{
-    AggRequest, AggregateFnRef, AggregateFnVTableExt, EvalCx, EvidenceSource, FieldId, FieldMask,
-    FieldMaskOps, FieldTable, IoCx, LeafNode, NumericalAggregateOpts, Plan, ReadBuffers, RowSet,
-    ZoneBounds, ZoneSelection,
+    AggRequest, AggregateFnRef, AggregateFnVTableExt, EvalCx, FieldId, FieldMask, FieldMaskOps,
+    FieldTable, IoCx, LeafNode, NumericalAggregateOpts, Plan, ReadBuffers, RowSet, ZoneBounds,
+    ZoneSelection, ZoneSource,
 };
 use scandal::scan::{OrderMode, Scan, ScanAggState, WorkerProgress};
 
@@ -111,14 +111,14 @@ impl Facts {
         if self.min_a == [None; 3] && self.max_b == [None; 3] {
             return data;
         }
-        Arc::new(Plan::Indexed {
+        Arc::new(Plan::Zoned {
             data,
-            evidence: Arc::new(self),
+            zones: Arc::new(self),
         })
     }
 }
 
-impl EvidenceSource for Facts {
+impl ZoneSource for Facts {
     fn zone_bounds(&self) -> ZoneBounds {
         ZoneBounds::Fixed {
             zone_len: 2,
@@ -408,14 +408,14 @@ struct PairSums {
 
 impl PairSums {
     fn attach(self, data: Arc<Plan>) -> Arc<Plan> {
-        Arc::new(Plan::Indexed {
+        Arc::new(Plan::Zoned {
             data,
-            evidence: Arc::new(self),
+            zones: Arc::new(self),
         })
     }
 }
 
-impl EvidenceSource for PairSums {
+impl ZoneSource for PairSums {
     fn zone_bounds(&self) -> ZoneBounds {
         ZoneBounds::Fixed {
             zone_len: 2,

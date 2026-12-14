@@ -1,4 +1,4 @@
-//! ORC 10K-row `RowIndex` `EvidenceSource` (`FloatOrder::Ieee754` pruning without `NanCount` + `±0.0` widening).
+//! ORC 10K-row `RowIndex` `ZoneSource` (`FloatOrder::Ieee754` pruning without `NanCount` + `±0.0` widening).
 
 use futures::future::BoxFuture;
 use vortex_array::ArrayRef;
@@ -9,7 +9,7 @@ use vortex_array::scalar::{PValue, Scalar};
 use vortex_error::VortexResult;
 
 use scandal::compile::ZoneStats;
-use scandal::plan::{AggRequest, EvidenceSource, IoCx, ZoneBounds, ZoneSelection};
+use scandal::plan::{AggRequest, IoCx, ZoneBounds, ZoneSelection, ZoneSource};
 
 /// ORC `RowIndex` stride (default 10,000 rows).
 pub const ORC_ROW_INDEX_STRIDE: u64 = 10_000;
@@ -85,7 +85,7 @@ impl OrcRowIndexZoneSource {
     }
 }
 
-impl EvidenceSource for OrcRowIndexZoneSource {
+impl ZoneSource for OrcRowIndexZoneSource {
     fn zone_bounds(&self) -> ZoneBounds {
         ZoneBounds::Fixed {
             zone_len: self.stride,

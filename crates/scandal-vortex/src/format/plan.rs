@@ -75,9 +75,9 @@ impl VortexFileNode {
                     root.dtype().clone(),
                 );
                 return Ok((
-                    Arc::new(Plan::Indexed {
+                    Arc::new(Plan::Zoned {
                         data,
-                        evidence: Arc::new(evidence),
+                        zones: Arc::new(evidence),
                     }),
                     dyn_pruned,
                 ));
@@ -233,9 +233,9 @@ impl VortexFileNode {
                     }
                 }
             };
-            children.push(Arc::new(Plan::Indexed {
+            children.push(Arc::new(Plan::Zoned {
                 data,
-                evidence: Arc::new(evidence),
+                zones: Arc::new(evidence),
             }));
         }
         Ok((self.concat(children)?, dyn_pruned))

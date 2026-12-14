@@ -114,7 +114,7 @@ impl ScanWorker {
         Ok(false)
     }
 
-    /// Re-evaluates any retained outer [`EvidenceSource`]s whose dynamic filter versions have
+    /// Re-evaluates any retained outer [`ZoneSource`]s whose dynamic filter versions have
     /// advanced, subtracting falsified zones from `live_rows` and crediting `zones_pruned_dynamic`.
     /// Returns `Ok(false)` when `live_rows` becomes empty.
     pub(super) fn prune_live_rows_with_retained_evidence(

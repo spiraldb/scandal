@@ -17,7 +17,7 @@ use crate::plan::{
     PredicateId, RowSet, col, dynamic, is_null, lit, lt,
 };
 use crate::scan::scheduling::Opportunity;
-use crate::scan::scheduling::{EvidenceAction, EvidenceSkip, IndexProbe};
+use crate::scan::scheduling::{EvidenceAction, EvidenceSkip};
 
 fn schema() -> DType {
     DType::Struct(
@@ -40,10 +40,7 @@ fn path_proofs_respect_parent_validity_and_null_matches() -> VortexResult<()> {
     };
     let rows = RowSet::from_range(3..8);
     for scope in [EvidenceScope::Root, path(false)] {
-        let plan = scope
-            .bind(0, conjunct, None, &[])
-            .unwrap()
-            .evaluate(EvidenceAction::Probe, None);
+        let plan = scope.bind(0, conjunct, None, &[]).unwrap();
         let exact = IndexEvidence::Exact(rows.clone());
         assert_eq!(plan.strength.restrict(exact.clone()), exact);
         assert!(
@@ -53,10 +50,7 @@ fn path_proofs_respect_parent_validity_and_null_matches() -> VortexResult<()> {
         );
     }
 
-    let plan = path(true)
-        .bind(0, conjunct, None, &[])
-        .unwrap()
-        .evaluate(EvidenceAction::Probe, None);
+    let plan = path(true).bind(0, conjunct, None, &[]).unwrap();
     assert!(plan.falsify.is_some());
     assert!(plan.satisfy.is_none());
     assert_eq!(
@@ -173,9 +167,8 @@ fn tightening_rebinds_a_previously_satisfied_conjunct() -> VortexResult<()> {
     assert!(child.has_open_dynamic_conjuncts());
     let plan = EvidenceScope::Root
         .bind(0, conjunct, Some(&after), &sat)
-        .unwrap()
-        .evaluate(EvidenceAction::Probe, None);
-    assert!(matches!(plan.index, Some(IndexProbe::Direct(expr)) if expr == after.snap_eval));
+        .unwrap();
+    assert_eq!(plan.predicate, after.snap_eval);
     assert!(plan.satisfy.is_none());
     let rows = RowSet::from_range(1..3);
     assert_eq!(

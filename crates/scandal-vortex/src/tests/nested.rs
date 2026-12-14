@@ -627,8 +627,8 @@ fn nested_struct_zoned_field_retains_zone_source_and_prunes_dead_zones_at_zero_i
             )?;
 
         // 1. Verify lowered Plan structure directly on window 0:
-        //    `a.b` (nested child 3) MUST wrap in `Plan::Indexed` (`VortexZoneSource`), whereas
-        //    `a.f0` (nested child 0, same index as root `a`!) MUST NOT wrap in `Plan::Indexed`!
+        //    `a.b` (nested child 3) MUST wrap in `Plan::Zoned` (`VortexZoneSource`), whereas
+        //    `a.f0` (nested child 0, same index as root `a`!) MUST NOT wrap in `Plan::Zoned`!
         let first_win = match plan.as_ref() {
             Plan::RowSequence(RowSequence::OnDemand(seq)) => seq.materialize(
                 0,
@@ -672,11 +672,11 @@ fn nested_struct_zoned_field_retains_zone_source_and_prunes_dead_zones_at_zero_i
             .find_map(|(idx, p)| (*idx == 3).then(|| Arc::clone(p)))
             .ok_or_else(|| vortex_err!("missing nested field a.b"))?;
         assert!(
-            !matches!(f0_plan.as_ref(), Plan::Indexed { .. }),
+            !matches!(f0_plan.as_ref(), Plan::Zoned { .. }),
             "unfiltered nested field a.f0 must NOT retain VortexZoneSource: {f0_plan:?}"
         );
         assert!(
-            matches!(b_plan.as_ref(), Plan::Indexed { .. }),
+            matches!(b_plan.as_ref(), Plan::Zoned { .. }),
             "filtered nested field a.b (child 3 under root 0) MUST retain VortexZoneSource: {b_plan:?}"
         );
 
@@ -1034,6 +1034,7 @@ fn collect_plan_targets(
             }
         }
         Plan::WithFileMetadata { data, .. }
+        | Plan::Zoned { data, .. }
         | Plan::Indexed { data, .. }
         | Plan::Selected { data, .. }
         | Plan::Deleted { data, .. } => {
