@@ -19,18 +19,11 @@ pub enum IneligibleReason {
     Fallible,
 }
 
-/// Eligibility result for pushing a predicate onto top-level `Plan::Dict` `values (0..D)`.
+/// A predicate can run on dictionary values addressed by a top-level [`FieldId`]
+/// or an arbitrary-depth [`FieldPath`]. The decision is `Copy` when the address is.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum DictPushdownEligibility {
-    Eligible(FieldId),
-    Ineligible(IneligibleReason),
-}
-
-/// Arbitrary-depth [`FieldPath`] eligibility result for pushing a predicate onto nested or
-/// top-level `Plan::Dict` `values (0..D)`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum DictPathPushdownEligibility {
-    Eligible(FieldPath),
+pub enum DictPushdownEligibility<T> {
+    Eligible(T),
     Ineligible(IneligibleReason),
 }
 
@@ -42,7 +35,7 @@ pub struct DictPushdownCompiler;
 impl DictPushdownCompiler {
     /// Evaluates pushdown eligibility for `expr` assuming `codes` may be nullable (`nullable_codes = true`).
     #[must_use]
-    pub fn check(expr: &BoundExpression) -> DictPushdownEligibility {
+    pub fn check(expr: &BoundExpression) -> DictPushdownEligibility<FieldId> {
         Self::check_with_nullability(expr, true)
     }
 
@@ -51,20 +44,14 @@ impl DictPushdownCompiler {
     pub fn check_with_nullability(
         expr: &BoundExpression,
         nullable_codes: bool,
-    ) -> DictPushdownEligibility {
-        let Some((col, col_expr)) = Self::rewrite_single_column(expr) else {
-            return DictPushdownEligibility::Ineligible(IneligibleReason::MultiColumn);
-        };
-        match Self::check_col_expr(&col_expr, nullable_codes) {
-            Ok(()) => DictPushdownEligibility::Eligible(col),
-            Err(reason) => DictPushdownEligibility::Ineligible(reason),
-        }
+    ) -> DictPushdownEligibility<FieldId> {
+        Self::check_rewrite(Self::rewrite_single_column(expr).as_ref(), nullable_codes)
     }
 
     /// Evaluates arbitrary-depth [`FieldPath`] pushdown eligibility for `expr` assuming `codes`
     /// (or an enclosing `Plan::Struct`) may be nullable (`nullable_codes = true`).
     #[must_use]
-    pub fn check_path(expr: &BoundExpression) -> DictPathPushdownEligibility {
+    pub fn check_path(expr: &BoundExpression) -> DictPushdownEligibility<FieldPath> {
         Self::check_path_with_nullability(expr, true)
     }
 
@@ -74,13 +61,23 @@ impl DictPushdownCompiler {
     pub fn check_path_with_nullability(
         expr: &BoundExpression,
         nullable_codes: bool,
-    ) -> DictPathPushdownEligibility {
-        let Some((path, col_expr)) = Self::rewrite_single_field_path(expr) else {
-            return DictPathPushdownEligibility::Ineligible(IneligibleReason::MultiColumn);
+    ) -> DictPushdownEligibility<FieldPath> {
+        Self::check_rewrite(
+            Self::rewrite_single_field_path(expr).as_ref(),
+            nullable_codes,
+        )
+    }
+
+    pub(super) fn check_rewrite<T: Clone>(
+        rewritten: Option<&(T, BoundExpression)>,
+        nullable_codes: bool,
+    ) -> DictPushdownEligibility<T> {
+        let Some((target, expr)) = rewritten else {
+            return DictPushdownEligibility::Ineligible(IneligibleReason::MultiColumn);
         };
-        match Self::check_col_expr(&col_expr, nullable_codes) {
-            Ok(()) => DictPathPushdownEligibility::Eligible(path),
-            Err(reason) => DictPathPushdownEligibility::Ineligible(reason),
+        match Self::check_col_expr(expr, nullable_codes) {
+            Ok(()) => DictPushdownEligibility::Eligible(target.clone()),
+            Err(reason) => DictPushdownEligibility::Ineligible(reason),
         }
     }
 

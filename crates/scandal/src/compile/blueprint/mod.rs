@@ -38,9 +38,7 @@ use crate::plan::{
     FieldPath, SlotId, UnnestSpec,
 };
 
-use super::dict_pushdown::{
-    DictPathPushdownEligibility, DictPushdownCompiler, DictPushdownEligibility,
-};
+use super::dict_pushdown::{DictPushdownCompiler, DictPushdownEligibility};
 use super::evidence::EvidenceEvaluator;
 use super::mask::{QueryMasks, UnnestMaskSplit, apply_bound_rebound};
 use super::stats_expr::{CompiledConjunct, CompiledSubStructExpr};
@@ -255,10 +253,7 @@ impl Blueprint {
             .iter()
             .map(|c| {
                 let is_dict = matches!(c.dict_pushdown, DictPushdownEligibility::Eligible(_))
-                    || matches!(
-                        c.dict_pushdown_path,
-                        DictPathPushdownEligibility::Eligible(_)
-                    );
+                    || matches!(c.dict_pushdown_path, DictPushdownEligibility::Eligible(_));
                 let is_single = c.single_col_expr.is_some() || c.single_path_expr.is_some();
                 let is_tight = Self::is_tight_predicate(&c.eval);
                 if is_single {
@@ -375,10 +370,9 @@ impl Blueprint {
         };
         let falsify_proof = compile_falsify(&snap);
         let satisfy_proof = (!is_dynamic).then(|| compile_satisfy(&eval)).flatten();
-        let dict_pushdown = DictPushdownCompiler::check(&eval);
-        let dict_pushdown_path = DictPushdownCompiler::check_path(&eval);
 
         let single_col_expr = DictPushdownCompiler::rewrite_single_column(&eval);
+        let dict_pushdown = DictPushdownCompiler::check_rewrite(single_col_expr.as_ref(), true);
         let (single_col_falsify, single_col_satisfy) = match &single_col_expr {
             Some((_, col_expr)) => {
                 let col_snap = if is_dynamic {
@@ -396,6 +390,8 @@ impl Blueprint {
 
         let root_dt = Self::find_expr_root_dtype(&eval);
         let single_path_expr = DictPushdownCompiler::rewrite_single_field_path(&eval);
+        let dict_pushdown_path =
+            DictPushdownCompiler::check_rewrite(single_path_expr.as_ref(), true);
         let (single_path_falsify, single_path_satisfy, single_path_null_can_satisfy) =
             match &single_path_expr {
                 Some((fp, path_expr)) => {

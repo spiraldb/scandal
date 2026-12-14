@@ -39,7 +39,8 @@ mod tests {
 
     use crate::io::{IoLimits, IoScheduler};
     use crate::plan::{
-        AggRequest, BoundExpression, EvidenceSource, FieldId, IoCx, ZoneBounds, ZoneSelection,
+        AggRequest, BoundExpression, EvidenceSource, FieldId, FieldPath, IoCx, ZoneBounds,
+        ZoneSelection,
     };
 
     use super::{
@@ -316,6 +317,19 @@ mod tests {
         assert_eq!(
             DictPushdownCompiler::check(&or_lit),
             DictPushdownEligibility::Ineligible(IneligibleReason::NotNullStrict)
+        );
+
+        assert_eq!(
+            DictPushdownCompiler::check_path(&or_lit),
+            DictPushdownEligibility::Ineligible(IneligibleReason::NotNullStrict)
+        );
+        assert_eq!(
+            DictPushdownCompiler::check_with_nullability(&or_lit, false),
+            DictPushdownEligibility::Eligible(FieldId(0))
+        );
+        assert_eq!(
+            DictPushdownCompiler::check_path_with_nullability(&or_lit, false),
+            DictPushdownEligibility::Eligible(FieldPath::root())
         );
 
         let not_and_lit = not(vortex_expr::and(lit(false), eq(root(), lit(5_i64))))

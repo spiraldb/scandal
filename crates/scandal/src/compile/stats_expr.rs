@@ -23,7 +23,7 @@ use vortex_error::VortexResult;
 
 use crate::plan::{ColMask, FieldId, FieldPath, LowerBound, UpperBound, ZoneBounds};
 
-use super::dict_pushdown::{DictPathPushdownEligibility, DictPushdownEligibility};
+use super::dict_pushdown::DictPushdownEligibility;
 
 /// Zone-level statistics for a single column.
 ///
@@ -541,9 +541,9 @@ pub struct CompiledConjunct {
     /// Minimal referenced column/path mask for late materialization.
     pub filter_cols: ColMask,
     /// `Plan::Dict` values-pushdown eligibility (`nullable_codes = true` conservative check).
-    pub dict_pushdown: DictPushdownEligibility,
+    pub dict_pushdown: DictPushdownEligibility<FieldId>,
     /// Arbitrary-depth [`FieldPath`] `Plan::Dict` values-pushdown eligibility (`nullable_codes = true`).
-    pub dict_pushdown_path: DictPathPushdownEligibility,
+    pub dict_pushdown_path: DictPushdownEligibility<FieldPath>,
     /// When `eval` references a single top-level column `col_id`, holds `(col_id, col_rooted_expr)`
     /// where `get_item(col_name, root())` has been rewritten to `root()` at `col_dtype`.
     pub single_col_expr: Option<(FieldId, BoundExpression)>,
@@ -579,14 +579,14 @@ impl CompiledConjunct {
     /// Returns top-level `Plan::Dict` pushdown eligibility (`nullable_codes = true`).
     #[inline]
     #[must_use]
-    pub const fn dict_pushdown(&self) -> DictPushdownEligibility {
+    pub const fn dict_pushdown(&self) -> DictPushdownEligibility<FieldId> {
         self.dict_pushdown
     }
 
     /// Returns arbitrary-depth [`FieldPath`] `Plan::Dict` pushdown eligibility (`nullable_codes = true`).
     #[inline]
     #[must_use]
-    pub const fn dict_pushdown_path(&self) -> &DictPathPushdownEligibility {
+    pub const fn dict_pushdown_path(&self) -> &DictPushdownEligibility<FieldPath> {
         &self.dict_pushdown_path
     }
 
