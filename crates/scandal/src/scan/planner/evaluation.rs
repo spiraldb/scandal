@@ -1,5 +1,5 @@
 //! Select an exact evaluation strategy for an outstanding predicate.
-//! The worker owns I/O, cache lookups and continuations. A declined nested
+//! The worker owns I/O, cache lookups and continuations. A declined async leaf
 //! hook leaves the predicate outstanding for the decoded batch.
 
 use std::sync::Arc;
@@ -12,13 +12,13 @@ use crate::compile::{
     CompiledConjunct, DictPushdownCompiler, DictPushdownEligibility, IneligibleReason, ScanProgram,
 };
 use crate::plan::{
-    Field, FieldId, FieldMask, FieldMaskOps, FieldPath, NestedNode, Plan, RowSet, ShareId,
+    AsyncLeafNode, Field, FieldId, FieldMask, FieldMaskOps, FieldPath, Plan, RowSet, ShareId,
 };
 use crate::scan::compute::{MorselExecution, ReadGoal, peel_dict_plan, resolve_path_in_plan};
 use crate::split::WindowedPlan;
 
 pub(in crate::scan) enum Evaluation {
-    Nested(Arc<dyn NestedNode>, BoundExpression),
+    AsyncLeaf(Arc<dyn AsyncLeafNode>, BoundExpression),
     Fields {
         fields: Vec<(FieldId, Arc<Plan>, Vec<FieldMask>)>,
         validity: Option<Arc<Plan>>,
@@ -65,10 +65,10 @@ impl Evaluation {
                 {
                     if validity.is_none()
                         && let [(_, plan, _)] = inputs.as_slice()
-                        && let Plan::Nested(node) = plan.as_ref()
+                        && let Plan::AsyncLeaf(node) = plan.as_ref()
                         && let Some((_, expr)) = &conjunct.single_col_expr
                     {
-                        return Ok(Self::Nested(Arc::clone(node), expr.clone()));
+                        return Ok(Self::AsyncLeaf(Arc::clone(node), expr.clone()));
                     }
                     return Ok(Self::WithProjection);
                 }
@@ -77,8 +77,11 @@ impl Evaluation {
                     validity,
                 })
             }
-            Plan::Nested(node) => Ok(Self::Nested(Arc::clone(node), conjunct.eval.clone())),
-            _ if matches!(plan.as_ref(), Plan::Leaf(_)) || peel_dict_plan(plan).is_some() => {
+            Plan::AsyncLeaf(node) => Ok(Self::AsyncLeaf(Arc::clone(node), conjunct.eval.clone())),
+            _ if matches!(plan.as_ref(), Plan::Leaf(_))
+                || (peel_dict_plan(plan).is_some()
+                    && !ReadGoal::Collect.needs_stage(plan, &[FieldMask::All])) =>
+            {
                 let fields = if conjunct.filter_cols.is_empty() {
                     Vec::new()
                 } else {

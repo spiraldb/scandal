@@ -5486,11 +5486,11 @@ fn cached_filter_conjuncts_preserve_root_validity() -> VortexResult<()> {
 }
 
 #[derive(Debug)]
-struct SynthesizingListAndNestedTable {
+struct SynthesizingListAndAsyncLeafTable {
     dtype: DType,
     offsets_arr: ArrayRef,
     elems_arr: ArrayRef,
-    nested_arr: ArrayRef,
+    async_leaf_arr: ArrayRef,
 }
 
 #[test]
@@ -5529,7 +5529,7 @@ fn empty_projection_keeps_root_validity_across_physical_layouts() -> VortexResul
     )?
     .into_array();
     for plan in [
-        Arc::new(Plan::Nested(Arc::new(FreshNestedNode(packed.clone())))),
+        Arc::new(Plan::AsyncLeaf(Arc::new(FreshAsyncLeaf(packed.clone())))),
         TrackingLeaf::new(packed.clone()).0,
     ] {
         for filter in [Some(eq(lit(1_i32), lit(1_i32)).bind(plan.dtype())?), None] {
@@ -5568,9 +5568,9 @@ fn empty_mask_on_a_scalar_is_a_root_projection() -> VortexResult<()> {
 }
 
 #[derive(Debug)]
-struct FreshNestedNode(ArrayRef);
+struct FreshAsyncLeaf(ArrayRef);
 
-impl crate::plan::NestedNode for FreshNestedNode {
+impl crate::plan::AsyncLeafNode for FreshAsyncLeaf {
     fn row_count(&self) -> u64 {
         self.0.len() as u64
     }
@@ -5596,13 +5596,13 @@ impl crate::plan::NestedNode for FreshNestedNode {
     }
 }
 
-impl FieldSource for SynthesizingListAndNestedTable {
+impl FieldSource for SynthesizingListAndAsyncLeafTable {
     fn dtype(&self) -> &DType {
         &self.dtype
     }
 
     fn field_plans(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
-        // Synthesizes brand-new `Arc<Plan::List>` and `Arc<Plan::Nested>` allocations on EVERY call!
+        // Synthesizes brand-new `Arc<Plan::List>` and `Arc<Plan::AsyncLeaf>` allocations on EVERY call!
         let mut out = Vec::new();
         for idx in FieldMaskOps::resolve_struct_indices(&self.dtype, masks) {
             match idx {
@@ -5627,8 +5627,8 @@ impl FieldSource for SynthesizingListAndNestedTable {
                 1 => {
                     out.push((
                         1,
-                        Arc::new(Plan::Nested(Arc::new(FreshNestedNode(
-                            self.nested_arr.clone(),
+                        Arc::new(Plan::AsyncLeaf(Arc::new(FreshAsyncLeaf(
+                            self.async_leaf_arr.clone(),
                         )))),
                     ));
                 }
@@ -5640,7 +5640,8 @@ impl FieldSource for SynthesizingListAndNestedTable {
 }
 
 #[test]
-fn wave1_synthesizing_field_source_hits_structural_list_and_nested_caches() -> VortexResult<()> {
+fn wave1_synthesizing_field_source_hits_structural_list_and_async_leaf_caches() -> VortexResult<()>
+{
     let mut ctx = ExecutionCtx::new(EvidenceEvaluator::default_session().clone());
     let list_dt = DType::List(
         Arc::new(DType::Primitive(PType::I64, Nullability::NonNullable)),
@@ -5648,7 +5649,7 @@ fn wave1_synthesizing_field_source_hits_structural_list_and_nested_caches() -> V
     );
     let dt = DType::Struct(
         StructFields::new(
-            FieldNames::from(["items", "nested_val"]),
+            FieldNames::from(["items", "async_leaf_val"]),
             vec![
                 list_dt,
                 DType::Primitive(PType::I64, Nullability::NonNullable),
@@ -5658,11 +5659,11 @@ fn wave1_synthesizing_field_source_hits_structural_list_and_nested_caches() -> V
     );
     let plan = Arc::new(Plan::Struct {
         row_count: 3,
-        fields: Arc::new(SynthesizingListAndNestedTable {
+        fields: Arc::new(SynthesizingListAndAsyncLeafTable {
             dtype: dt.clone(),
             offsets_arr: PrimitiveArray::from_iter([0_u32, 2, 3, 5]).into_array(),
             elems_arr: PrimitiveArray::from_iter([10_i64, 20, 30, 40, 50]).into_array(),
-            nested_arr: PrimitiveArray::from_iter([100_i64, 200, 300]).into_array(),
+            async_leaf_arr: PrimitiveArray::from_iter([100_i64, 200, 300]).into_array(),
         }),
     });
 
@@ -5821,7 +5822,7 @@ fn dynamic_parent_tightening_does_not_replay_streamed_unnest_pages() -> VortexRe
 
     // Tighten at a parent boundary, inside a surviving list, and inside
     // a rejected list whose successor must start at its own first element.
-    for (mode, split, tags, nested, expected) in [
+    for (mode, split, tags, async_leaf, expected) in [
         (
             ScanOrder::Unordered,
             2,
@@ -5853,7 +5854,7 @@ fn dynamic_parent_tightening_does_not_replay_streamed_unnest_pages() -> VortexRe
             false,
             vec![9, 8, 4, 3, 2, 1, 0],
         ),
-        // A residual on an unrelated nested field must preserve the list cursor.
+        // A residual on an unrelated async leaf must preserve the list cursor.
         (ScanOrder::RowOrdered, 5, [250, 400], true, (0..5).collect()),
         (
             ScanOrder::Reverse,
@@ -5872,8 +5873,8 @@ fn dynamic_parent_tightening_does_not_replay_streamed_unnest_pages() -> VortexRe
             7
         };
         let tags_arr = PrimitiveArray::from_iter(tags).into_array();
-        let tag = if nested {
-            Arc::new(Plan::Nested(Arc::new(FreshNestedNode(tags_arr))))
+        let tag = if async_leaf {
+            Arc::new(Plan::AsyncLeaf(Arc::new(FreshAsyncLeaf(tags_arr))))
         } else {
             TrackingLeaf::new(tags_arr).0
         };
@@ -5932,7 +5933,10 @@ fn dynamic_parent_tightening_does_not_replay_streamed_unnest_pages() -> VortexRe
                 ScanWorkerProgress::Done => break,
             }
         }
-        assert_eq!(values, expected, "{mode:?}, tags={tags:?}, nested={nested}");
+        assert_eq!(
+            values, expected,
+            "{mode:?}, tags={tags:?}, async_leaf={async_leaf}"
+        );
     }
     Ok(())
 }

@@ -20,7 +20,7 @@ impl Plan {
             Self::Struct { .. }
             | Self::Dict { .. }
             | Self::List { .. }
-            | Self::Nested(_)
+            | Self::AsyncLeaf(_)
             | Self::Leaf(_)
             | Self::Empty { .. } => true,
         }

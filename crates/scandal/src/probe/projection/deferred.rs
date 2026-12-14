@@ -1,5 +1,5 @@
 //! Poll only woken format tasks. A completion can unlock further reads
-//! for its own selection while unrelated flat and nested fields are pending.
+//! for its own selection while other leaves are pending.
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -12,21 +12,21 @@ use vortex_error::{VortexResult, vortex_err};
 
 use crate::io::IoScope;
 use crate::plan::NodeTask;
-use crate::scan::compute::NestedCacheKey;
+use crate::scan::compute::AsyncLeafCacheKey;
 use crate::sync::{WaitQueue, WaitRegistration, Waiter};
 
 use super::{Dependencies, ProbeSelection, Reads};
 
 #[derive(Debug)]
-struct NestedRead {
+struct AsyncLeafRead {
     index: usize,
-    key: Option<NestedCacheKey>,
+    key: Option<AsyncLeafCacheKey>,
     task: NodeTask<ArrayRef>,
     submitted: Arc<AtomicUsize>,
 }
 
-impl Future for NestedRead {
-    type Output = VortexResult<(usize, NestedCacheKey, ArrayRef)>;
+impl Future for AsyncLeafRead {
+    type Output = VortexResult<(usize, AsyncLeafCacheKey, ArrayRef)>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let before = self.task.flushed_fetches();
@@ -39,7 +39,7 @@ impl Future for NestedRead {
             let key = self
                 .key
                 .take()
-                .ok_or_else(|| vortex_err!("nested probe completed twice"))?;
+                .ok_or_else(|| vortex_err!("async leaf read completed twice"))?;
             Ok((self.index, key, arr?))
         })
     }
@@ -50,7 +50,7 @@ pub(super) struct Deferred {
     pub(super) compute: Arc<crate::plan::FormatQueue>,
     pub(super) reads: Reads,
     pub(super) dirty: FxHashSet<usize>,
-    tasks: FuturesUnordered<NestedRead>,
+    tasks: FuturesUnordered<AsyncLeafRead>,
     submitted: Arc<AtomicUsize>,
     wake: Arc<WaitQueue>,
     ordinary_wait: Option<WaitRegistration>,
@@ -68,7 +68,7 @@ impl Deferred {
         let decode = selection.decode.get_or_insert_with(Box::default);
         decode.lists = deps.lists;
         debug_assert_eq!(decode.pending_metadata, 0);
-        for (path, rows, masks, node) in deps.nested {
+        for ((path, rows, masks), node) in deps.async_leaves {
             // A path identifies one row/mask demand within a single immutable
             // binding. Revisiting a sibling must not start that demand twice.
             if !decode.active.insert(path.clone()) {
@@ -81,12 +81,12 @@ impl Deferred {
             child.format_dispatch =
                 crate::plan::FormatDispatch::Operator(Arc::downgrade(&self.compute));
             let task = NodeTask::new_in_scope(
-                Arc::clone(node.arc()),
+                node,
                 (rows.clone(), masks.clone()),
                 Arc::new(child),
                 |node, (rows, masks), io| node.execute(rows, masks, io),
             );
-            self.tasks.push(NestedRead {
+            self.tasks.push(AsyncLeafRead {
                 index,
                 key: Some((path, rows, masks)),
                 task,
@@ -100,7 +100,7 @@ impl Deferred {
         }
     }
 
-    pub(super) fn poll_nested(
+    pub(super) fn poll_async_leaves(
         &mut self,
         selections: &mut [ProbeSelection],
         submitted: &mut usize,
@@ -117,7 +117,7 @@ impl Deferred {
             let decode = selections[index]
                 .decode
                 .as_mut()
-                .ok_or_else(|| vortex_err!("nested probe lost its decode cache"))?;
+                .ok_or_else(|| vortex_err!("async leaf read lost its decode cache"))?;
             let removed = decode.active.remove(&key.0);
             debug_assert!(removed, "each completion retires an outstanding path");
             if key.0.in_list_metadata() {
@@ -127,7 +127,7 @@ impl Deferred {
                     self.dirty.insert(index);
                 }
             }
-            decode.decode_cache.insert_nested(key, array);
+            decode.decode_cache.insert_async_leaf(key, array);
         }
     }
 

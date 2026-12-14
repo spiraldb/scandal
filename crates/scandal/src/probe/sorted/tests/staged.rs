@@ -19,7 +19,7 @@ use crate::io::{
 };
 use crate::kernel::SortOrder;
 use crate::plan::{
-    ColMask, DecodeCx, FieldId, FieldMask, IoCx, LeafNode, ListMapping, NestedNode, Plan,
+    AsyncLeafNode, ColMask, DecodeCx, FieldId, FieldMask, IoCx, LeafNode, ListMapping, Plan,
     ReadBuffers, RowSet,
 };
 use crate::probe::{
@@ -35,7 +35,7 @@ use super::{SortedLeaf, TwoColTable};
 #[derive(Debug)]
 struct Offsets(ReadTarget);
 
-impl NestedNode for Offsets {
+impl AsyncLeafNode for Offsets {
     fn row_count(&self) -> u64 {
         4
     }
@@ -50,8 +50,13 @@ impl NestedNode for Offsets {
     ) -> BoxFuture<'a, VortexResult<ArrayRef>> {
         Box::pin(async move {
             assert_eq!(rows.to_runs_vec(), RowSet::from_range(1..3).to_runs_vec());
-            io.fetch([self.0]).await?;
-            Ok(PrimitiveArray::from_iter([4_u64, 6]).into_array())
+            let buffers = io.fetch([self.0]).await?;
+            let target = self.0;
+            io.compute(move |_| {
+                let start = u64::from(buffers.get(&target).expect("offset page").as_host()[0]) * 4;
+                Ok(PrimitiveArray::from_iter([start, start + 2]).into_array())
+            })
+            .await
         })
     }
 }
@@ -98,7 +103,7 @@ fn layout(io: &IoScheduler) -> Arc<Plan> {
     let payload = Arc::new(Plan::List {
         row_count: 3,
         dtype: DType::List(Arc::new(DTYPE.clone()), Nullability::NonNullable),
-        mapping: ListMapping::Offsets(Arc::new(Plan::Nested(Arc::new(Offsets(at(0)))))),
+        mapping: ListMapping::Offsets(Arc::new(Plan::AsyncLeaf(Arc::new(Offsets(at(0)))))),
         elements: Arc::new(Plan::Leaf(Arc::new(Elements(at(1))))),
         validity: None,
     });
@@ -164,12 +169,31 @@ fn point_wave_resumes_mapping_before_fetching_only_selected_elements() -> Vortex
         .with_key_schema(KeySchema::single(FieldId(0)));
         probe.push_input(wave)?;
         probe.finish_input();
-        for offset in 0..2 {
-            let RandomProbeProgress::Blocked(waiter) = probe.step_inline()? else {
-                panic!("expected blocked stage {offset}")
-            };
-            complete(&io, &waiter, offset);
-        }
+        let RandomProbeProgress::Blocked(offsets) = probe.step_inline()? else {
+            panic!("expected offset page")
+        };
+        complete(&io, &offsets, 0);
+        // The terminal reader suspends on host compute before list resolution.
+        let RandomProbeProgress::Compute(decode) = probe.step()? else {
+            panic!("expected async leaf decode")
+        };
+        let result = std::thread::spawn(move || decode.execute())
+            .join()
+            .expect("decode")?;
+        let RandomProbeProgress::Blocked(waiter) = probe.step()? else {
+            panic!("decode has not been accepted")
+        };
+        assert_eq!(io.take_reads(1, &mut Vec::new()), 0);
+        probe.complete(result)?;
+        assert!(waiter.has_advanced());
+        let RandomProbeProgress::Compute(resolve) = probe.step()? else {
+            panic!("expected list resolution after async leaf decode")
+        };
+        probe.complete(resolve.execute()?)?;
+        let RandomProbeProgress::Blocked(elements) = probe.step()? else {
+            panic!("expected selected elements")
+        };
+        complete(&io, &elements, 1);
         let RandomProbeProgress::Batch(batch) = probe.step_inline()? else {
             panic!("expected payload")
         };
@@ -214,11 +238,11 @@ fn semi_and_anti_probe_stage_only_surviving_list_positions() -> VortexResult<()>
 }
 
 #[derive(Debug)]
-struct NestedFailure {
+struct AsyncLeafFailure {
     yield_once: bool,
 }
 
-impl NestedNode for NestedFailure {
+impl AsyncLeafNode for AsyncLeafFailure {
     fn row_count(&self) -> u64 {
         1
     }
@@ -238,13 +262,13 @@ impl NestedNode for NestedFailure {
                 cx.waker().wake_by_ref();
                 return Poll::Pending;
             }
-            Poll::Ready(Err(vortex_err!("nested failure")))
+            Poll::Ready(Err(vortex_err!("async leaf failure")))
         }))
     }
 }
 
 #[test]
-fn nested_wake_and_error_do_not_wait_for_ordinary_reads() -> VortexResult<()> {
+fn async_leaf_wake_and_error_do_not_wait_for_ordinary_reads() -> VortexResult<()> {
     for yield_once in [false, true] {
         let io = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
         let obj = io.register(ObjectSpec::new(
@@ -260,21 +284,21 @@ fn nested_wake_and_error_do_not_wait_for_ordinary_reads() -> VortexResult<()> {
                 obj,
                 0,
             )))),
-            Arc::new(Plan::Nested(Arc::new(NestedFailure { yield_once }))),
+            Arc::new(Plan::AsyncLeaf(Arc::new(AsyncLeafFailure { yield_once }))),
         );
         let mut probe = RandomProbe::open(plan, ColMask::all(), io.clone());
         probe.push_input(RandomProbeWave::from_global_row_ids([0]))?;
         probe.finish_input();
         if yield_once {
             let RandomProbeProgress::Blocked(waiter) = probe.step_inline()? else {
-                panic!("expected nested yield")
+                panic!("expected async leaf yield")
             };
             assert!(waiter.has_advanced());
         }
         let Err(err) = probe.step_inline() else {
-            panic!("expected nested failure")
+            panic!("expected async leaf failure")
         };
-        assert!(err.to_string().contains("nested failure"));
+        assert!(err.to_string().contains("async leaf failure"));
         assert_eq!(io.take_reads(1, &mut Vec::new()), 0);
         drop(probe);
     }
@@ -319,7 +343,7 @@ impl LeafNode for Offsets {
 #[derive(Debug)]
 struct DelayedSibling(ReadTarget);
 
-impl NestedNode for DelayedSibling {
+impl AsyncLeafNode for DelayedSibling {
     fn row_count(&self) -> u64 {
         3
     }
@@ -341,13 +365,13 @@ impl NestedNode for DelayedSibling {
 
 #[test]
 fn list_elements_can_start_before_sibling_payload_and_without_hints() -> VortexResult<()> {
-    for nested in [false, true] {
-        elements_before_sibling(nested)?;
+    for async_leaf in [false, true] {
+        elements_before_sibling(async_leaf)?;
     }
     Ok(())
 }
 
-fn elements_before_sibling(nested: bool) -> VortexResult<()> {
+fn elements_before_sibling(async_leaf: bool) -> VortexResult<()> {
     let io = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
     let obj = io.register(ObjectSpec::new(
         ObjectIdentity::named("metadata"),
@@ -379,8 +403,8 @@ fn elements_before_sibling(nested: bool) -> VortexResult<()> {
                 ),
                 Nullability::NonNullable,
             ),
-            key: if nested {
-                Arc::new(Plan::Nested(Arc::new(DelayedSibling(ReadTarget::new(
+            key: if async_leaf {
+                Arc::new(Plan::AsyncLeaf(Arc::new(DelayedSibling(ReadTarget::new(
                     slow,
                     ByteRead::range(0, 64),
                 )))))
@@ -472,7 +496,9 @@ fn one_row(key: Arc<Plan>, payload: Arc<Plan>) -> Arc<Plan> {
 
 #[test]
 fn anti_probe_does_not_emit_unverified_rows_after_key_failure() -> VortexResult<()> {
-    let key = Arc::new(Plan::Nested(Arc::new(NestedFailure { yield_once: false })));
+    let key = Arc::new(Plan::AsyncLeaf(Arc::new(AsyncLeafFailure {
+        yield_once: false,
+    })));
     let mut probe = SortedProbe::open(
         one_row(key, leaf(&[42])),
         FieldId(0),
@@ -485,9 +511,9 @@ fn anti_probe_does_not_emit_unverified_rows_after_key_failure() -> VortexResult<
     probe.push_input(&[10_i64])?;
     probe.finish_input();
     let Err(err) = probe.step_inline() else {
-        panic!("expected nested key failure")
+        panic!("expected async leaf key failure")
     };
-    assert!(err.to_string().contains("nested failure"));
+    assert!(err.to_string().contains("async leaf failure"));
     assert!(matches!(probe.step_inline()?, SortedProbeProgress::Done));
     Ok(())
 }

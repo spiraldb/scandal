@@ -80,7 +80,7 @@ pub(super) fn resolve_lists(
         return Ok(false);
     }
     match plan {
-        Plan::Leaf(_) | Plan::Nested(_) | Plan::Lazy(_) | Plan::Empty { .. } => Ok(false),
+        Plan::Leaf(_) | Plan::AsyncLeaf(_) | Plan::Lazy(_) | Plan::Empty { .. } => Ok(false),
         Plan::Zoned { data, .. }
         | Plan::Indexed { data, .. }
         | Plan::Selected { data, .. }
@@ -254,7 +254,7 @@ impl DecodeInputCollector for MetadataInputs {
     fn leaf(&mut self, leaf: &dyn LeafNode, rows: &RowSet, _: &PlanPath) {
         leaf.collect_fetches(rows, &mut self.requests);
     }
-    fn nested(&mut self, _: impl FnOnce() -> super::PendingNestedNode) {
+    fn async_leaf(&mut self, _: impl FnOnce() -> super::PendingAsyncLeaf) {
         self.pending = true;
     }
 }

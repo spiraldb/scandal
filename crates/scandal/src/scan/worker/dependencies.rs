@@ -11,7 +11,10 @@ pub struct WorkerDependencies {
     pub metadata_count: usize,
     pub evidence_count: usize,
     pub delete_count: usize,
-    pub nested_count: usize,
+    /// Outstanding async leaf reads and early filters, including siblings in one morsel.
+    pub async_leaf_count: usize,
+    /// Unnest pages waiting for ordered delivery or element-zone evidence.
+    pub unnest_count: usize,
     pub cache_count: usize,
     pub ready_compute_count: usize,
     pub next_delivery_row: Option<u64>,
@@ -59,16 +62,18 @@ impl ScanWorker {
         for slot in &self.slots {
             result.ready_compute_count += slot.queued_format_jobs();
             match slot {
-                WorkerTask::AwaitHead(_) => result.nested_count += 1,
+                WorkerTask::AwaitHead(_) => result.unnest_count += 1,
                 WorkerTask::ReadyCompute { .. } => result.ready_compute_count += 1,
                 WorkerTask::PendingEvidence { .. } => result.evidence_count += 1,
                 WorkerTask::PendingKv { .. } => result.cache_count += 1,
                 WorkerTask::PendingNodeTask { pending, .. } => match pending {
                     PendingNodeTask::Lazy { .. } => result.metadata_count += 1,
                     PendingNodeTask::Delete { .. } => result.delete_count += 1,
-                    PendingNodeTask::MorselNested { .. }
-                    | PendingNodeTask::NestedFilter { .. }
-                    | PendingNodeTask::UnnestElemZones { .. } => result.nested_count += 1,
+                    PendingNodeTask::AsyncLeafReads { tasks, .. } => {
+                        result.async_leaf_count += tasks.len()
+                    }
+                    PendingNodeTask::AsyncLeafFilter { .. } => result.async_leaf_count += 1,
+                    PendingNodeTask::UnnestElemZones { .. } => result.unnest_count += 1,
                 },
             }
         }

@@ -545,11 +545,11 @@ pub(super) fn decode_selection(
             };
             resolved.assemble(elements_arr, exec_ctx)
         }
-        Plan::Nested(_) => {
-            if let Some(arr) = decode_cache.nested(plan_path, rows, masks) {
+        Plan::AsyncLeaf(_) => {
+            if let Some(arr) = decode_cache.async_leaf(plan_path, rows, masks) {
                 return Ok(arr.clone());
             }
-            vortex_bail!("Internal error: NestedNode cache miss in ComputeWork::execute")
+            vortex_bail!("Internal error: AsyncLeafNode cache miss in ComputeWork::execute")
         }
         Plan::Lazy(_) => {
             vortex_bail!("A lazy child must be expanded before positional column decoding")

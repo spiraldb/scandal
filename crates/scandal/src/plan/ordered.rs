@@ -132,7 +132,7 @@ impl Prefix {
             | Plan::Struct { .. }
             | Plan::Dict { .. }
             | Plan::List { .. }
-            | Plan::Nested(_)
+            | Plan::AsyncLeaf(_)
             | Plan::Empty { .. } => {
                 self.terminals += 1;
                 self.parts.push((Arc::clone(plan), rows));

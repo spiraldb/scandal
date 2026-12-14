@@ -164,13 +164,12 @@ impl ScanWorker {
                         step += 1;
                         continue;
                     }
-                    Evaluation::Nested(node, predicate) => {
+                    Evaluation::AsyncLeaf(node, predicate) => {
                         let eval_rows = self
                             .planner
                             .residuals(&execution.satisfaction_by_slot)
                             .outstanding(c_idx, &active_rows)
                             .into_owned();
-                        let is_partial = eval_rows.len() < active_rows.len();
                         let generation = self
                             .planner
                             .updates
@@ -178,7 +177,7 @@ impl ScanWorker {
                             .and_then(Option::as_ref)
                             .map(|updates| updates.version());
                         let mut task =
-                            self.spawn_nested_filter_task(node, eval_rows.clone(), predicate);
+                            self.spawn_async_leaf_filter_task(node, eval_rows.clone(), predicate);
                         // Keep immediate completions in this loop, including unsupported hooks.
                         // Only a suspended filter needs to own the morsel and its continuation.
                         let waker = Waker::from(Arc::clone(&self.wake_queue));
@@ -186,14 +185,13 @@ impl ScanWorker {
                             Poll::Pending => {
                                 self.slots.push(WorkerTask::PendingNodeTask {
                                     estimated_bytes: buffers.total_bytes(),
-                                    pending: PendingNodeTask::NestedFilter {
+                                    pending: PendingNodeTask::AsyncLeafFilter {
                                         generation,
                                         execution,
                                         order,
                                         step,
                                         active_rows,
                                         eval_rows,
-                                        is_partial,
                                         carried_bufs: buffers.clone(),
                                         task,
                                     },
@@ -202,13 +200,12 @@ impl ScanWorker {
                             }
                             Poll::Ready(None) => {} // Leave the conjunct in the residual.
                             Poll::Ready(Some(matched)) => {
-                                active_rows = self.apply_nested_filter(
+                                active_rows = self.apply_async_leaf_filter(
                                     &mut execution,
                                     c_idx,
                                     generation,
                                     &active_rows,
                                     &eval_rows,
-                                    is_partial,
                                     matched,
                                 );
                                 if active_rows.is_empty() {
@@ -863,8 +860,8 @@ impl ScanWorker {
             return false;
         }
 
-        // Guard against opaque `Plan::Nested` tasks on projected columns (which execute their own
-        // async I/O inside `NestedNode::execute`), while allowing `Plan::List` columns to fuse
+        // Guard against opaque `Plan::AsyncLeaf` tasks on projected columns (which execute their own
+        // async I/O inside `AsyncLeafNode::execute`), while allowing `Plan::List` columns to fuse
         // their Wave-1 offsets + speculative elements when `LateMatCostGate` approves total bytes.
         let decode_masks = masks_for_plan(&execution.morsel.plan, decode_cols);
         if ReadGoal::Collect.needs_stage(&execution.morsel.plan, &decode_masks) {

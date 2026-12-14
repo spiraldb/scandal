@@ -2,7 +2,7 @@
 use super::faults::Panic;
 use super::*;
 use crate::budget::{BudgetAcquire, BudgetIntent};
-use crate::plan::{FieldMask, NestedNode};
+use crate::plan::{AsyncLeafNode, FieldMask};
 use crate::scan::steal::StealableTask;
 use crate::scan::worker::dispatch::PLANNING_QUANTUM;
 use crate::scan::{ComputeWork, ScanWorker};
@@ -267,9 +267,9 @@ fn a_peer_limit_retires_speculation_before_late_acknowledgment() -> VortexResult
 }
 
 #[derive(Debug)]
-struct NestedExport(Export);
+struct AsyncLeafExport(Export);
 
-impl NestedNode for NestedExport {
+impl AsyncLeafNode for AsyncLeafExport {
     fn row_count(&self) -> u64 {
         self.0.row_count()
     }
@@ -293,15 +293,15 @@ impl NestedNode for NestedExport {
 }
 
 #[test]
-fn nested_offload_protects_the_array_without_a_raw_buffer() -> VortexResult<()> {
+fn async_leaf_offload_protects_the_array_without_a_raw_buffer() -> VortexResult<()> {
     let ceiling = Arc::new(Ceiling(AtomicUsize::new(0), 4));
     let pool = SegmentBudget::new(16).with_accountant(ceiling.clone());
     let io = Arc::new(IoScheduler::new(IoLimits::unlimited(), Some(pool.clone())));
     let target = ReadTarget::new(
-        io.register(ObjectSpec::nvme("nested", Some(4))),
+        io.register(ObjectSpec::nvme("async-leaf", Some(4))),
         ByteRead::range(0, 4),
     );
-    let plan = Arc::new(Plan::Nested(Arc::new(NestedExport(Export(
+    let plan = Arc::new(Plan::AsyncLeaf(Arc::new(AsyncLeafExport(Export(
         target,
         DType::Primitive(PType::U8, Nullability::NonNullable),
     )))));

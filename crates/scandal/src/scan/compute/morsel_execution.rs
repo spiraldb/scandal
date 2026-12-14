@@ -15,7 +15,7 @@ use crate::scan::unnest::UnnestResume;
 use super::fields::ProjectedFields;
 use super::lists::ListMetadata;
 use super::preview::preview_elements;
-use super::{DecodeCache, PendingNestedNode, PlanPath, PlanStep};
+use super::{DecodeCache, PendingAsyncLeaf, PlanPath, PlanStep};
 use super::{dtype_contains_list, masks_for_plan, step_list_element_masks};
 
 /// Speculative Wave-1 element prefetch candidate for one unresolved [`Plan::List`] node.
@@ -297,14 +297,14 @@ impl MorselExecution {
         }
     }
 
-    pub(crate) fn collect_uncached_nested_nodes(
+    pub(crate) fn collect_uncached_async_leaves(
         &self,
         program: &ScanProgram,
         plan: &Plan,
         rows: &RowSet,
         masks: &[FieldMask],
         is_root: bool,
-        out: &mut Vec<PendingNestedNode>,
+        out: &mut Vec<PendingAsyncLeaf>,
     ) -> VortexResult<()> {
         let plan_path = if is_root {
             PlanPath::root()
@@ -359,7 +359,7 @@ impl MorselExecution {
             return Ok(false);
         }
         match plan {
-            Plan::Leaf(_) | Plan::Nested(_) | Plan::Lazy(_) | Plan::Empty { .. } => Ok(false),
+            Plan::Leaf(_) | Plan::AsyncLeaf(_) | Plan::Lazy(_) | Plan::Empty { .. } => Ok(false),
             Plan::Zoned { data, .. }
             | Plan::Indexed { data, .. }
             | Plan::Selected { data, .. }

@@ -180,7 +180,7 @@ fn positive_proofs_price_and_prefetch_only_unresolved_pages() -> VortexResult<()
 }
 
 #[test]
-fn declined_nested_hook_keeps_only_the_outstanding_filter_and_payload() -> VortexResult<()> {
+fn declined_async_leaf_hook_keeps_only_the_outstanding_filter_and_payload() -> VortexResult<()> {
     let (key, reads, decodes, _) =
         TrackingLeaf::new(PrimitiveArray::from_iter([1_i64; 4]).into_array());
     let dt = key.dtype().clone();
@@ -203,7 +203,7 @@ fn declined_nested_hook_keeps_only_the_outstanding_filter_and_payload() -> Vorte
             })],
         }),
     ));
-    let b = Arc::new(Plan::Nested(Arc::new(FreshNestedNode(
+    let b = Arc::new(Plan::AsyncLeaf(Arc::new(FreshAsyncLeaf(
         PrimitiveArray::from_iter([1_i64, 0, 2, 0]).into_array(),
     ))));
     let id = TrackingLeaf::new(PrimitiveArray::from_iter(10..14_i64).into_array()).0;
