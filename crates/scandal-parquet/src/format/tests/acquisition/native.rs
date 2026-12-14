@@ -13,7 +13,6 @@ use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData, ParquetMetaDataR
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet::schema::types::ColumnPath;
 use scandal::compile::ScanProgram;
-use scandal::compile::evidence::ZoneFacts;
 use scandal::format::{ScanRequirements, ZoneGrain};
 use scandal::io::{IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
 use scandal::kernel::ObjectLatencyProfile;
@@ -21,8 +20,9 @@ use scandal::operator::scan::{
     EvidencePolicy, Scan, ScanOptions, ScanOrder, ScanRequest, ScanWorkerProgress, SubtreeRanking,
 };
 use scandal::plan::{
-    AggRequest, BoundExpression, ColMask, CompareOperator, DeleteSource, Emit, FieldId, FieldMask,
-    FieldSource, IoCx, MetadataRequest, Plan, RowSet, ValueBound, bound, col, dynamic,
+    AggRequest, BoundExpression, ColMask, CompareOperator, DeleteSource, Emit, FieldId,
+    FieldMapping, FieldMask, FieldSource, IoCx, MetadataRequest, Plan, RemapFieldSource, RowSet,
+    ValueBound, ZoneSource, bound, col, dynamic,
 };
 use scandal::split::WindowedPlan;
 use scandal::{Splitter, SplitterProgress};
@@ -479,9 +479,9 @@ impl FieldSource for RankingFields {
     fn field_plans(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
         self.fields.field_plans(masks)
     }
-    fn cached_field_facts(&self, input: &BoundExpression) -> Option<Arc<ZoneFacts>> {
+    fn field_zones(&self, input: &BoundExpression, rows: u64) -> Option<Arc<dyn ZoneSource>> {
         self.requests.fetch_add(1, Ordering::Relaxed);
-        self.fields.cached_field_facts(input)
+        self.fields.field_zones(input, rows)
     }
 }
 
@@ -501,11 +501,47 @@ fn rank_clipped_pages_from_open_without_materializing_key() -> VortexResult<()> 
         .builder()
         .with_page_filters(program.conjuncts(), true)
         .build(Arc::clone(&file.meta))?;
-    let clipped = WindowedPlan::slice(&plan, 20..100)?;
+    // Deliberately stack windows. Each layer should translate its own
+    // coordinates without probing the same ranking source recursively.
+    let mut clipped = plan;
+    for i in 0..20 {
+        clipped = WindowedPlan::slice(&clipped, 1..(119 - 2 * i))?;
+    }
     let Plan::Struct { fields, row_count } = clipped.as_ref() else {
         vortex_bail!("expected a clipped struct")
     };
     assert!(fields.resident_field_plan(FieldId(0)).is_none());
+    let zones = fields
+        .field_zones(&key, *row_count)
+        .ok_or_else(|| vortex_err!("missing key zones"))?;
+    let upper = MetadataRequest::Bound(ValueBound {
+        input: BoundExpression::new_root(key.dtype().clone()),
+        upper: true,
+    });
+    let hints = zones
+        .zone_ranking_hints(&upper, &[0, 2, 3, usize::MAX])
+        .ok_or_else(|| vortex_err!("missing warmed hints"))?;
+    assert!(hints[0].is_some() && hints[1].is_some());
+    assert!(hints[2..].iter().all(Option::is_none));
+
+    // An unchanged field can still have a different physical ordinal.
+    let remapped = Plan::Struct {
+        row_count: *row_count,
+        fields: Arc::new(RemapFieldSource::new(
+            Arc::clone(fields),
+            *row_count,
+            dtype.clone(),
+            [1, 0, 2]
+                .map(|i| FieldMapping::Physical(FieldId(i)))
+                .to_vec(),
+        )?),
+    };
+    let remapped_key = MetadataRequest::Bound(ValueBound::top_field(dtype, FieldId(0), true)?);
+    let answers = remapped
+        .zone_aggregates(&[remapped_key], ZoneGrain::Finest)
+        .ok_or_else(|| vortex_err!("missing remapped column"))?;
+    assert!(answers.fine);
+    assert_eq!(answers.zone_row_counts.as_slice(), &[10, 30, 30, 10]);
     let observed = Arc::new(RankingFields {
         fields: Arc::clone(fields),
         requests: AtomicUsize::new(0),

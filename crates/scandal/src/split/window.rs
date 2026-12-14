@@ -15,14 +15,13 @@ use vortex_array::ArrayRef;
 use vortex_array::dtype::DType;
 use vortex_error::{VortexResult, vortex_bail};
 
-use crate::compile::evidence::ZoneFacts;
 use crate::format::SubtreeDemand;
 use crate::io::{IoRequest, ObjectId};
 use crate::kernel::RowSet;
 use crate::plan::{
     BoundExpression, DecodeCx, DeleteSource, FieldId, FieldMask, FieldMaskOps, FieldSource, IoCx,
     KeySlice, LeafNode, PartitionSequence, Plan, PreloadedDeletes, ReadBuffers, RowSpan,
-    SeekGranularity, SortOrder,
+    SeekGranularity, SortOrder, ZoneSource,
 };
 use crate::plan::{ListMapping, PartitionRowIndex, PartitionSource};
 
@@ -258,27 +257,31 @@ impl LeafNode for WindowedLeaf {
 /// Lazy $O(K)$ [`FieldSource`] wrapper restricting projected field plans to `window`.
 #[derive(Debug)]
 pub struct WindowedFieldSource {
+    parent_rows: u64,
     fields: Arc<dyn FieldSource>,
     window: Range<u64>,
 }
 
 impl WindowedFieldSource {
     /// Creates a new `WindowedFieldSource` projecting `window` from `fields`.
-    #[must_use]
-    pub fn new(fields: Arc<dyn FieldSource>, window: Range<u64>) -> Self {
-        Self { fields, window }
+    pub fn new(
+        fields: Arc<dyn FieldSource>,
+        parent_rows: u64,
+        window: Range<u64>,
+    ) -> VortexResult<Self> {
+        if window.start > window.end || window.end > parent_rows {
+            vortex_bail!("field window {window:?} exceeds {parent_rows} physical rows");
+        }
+        Ok(Self {
+            fields,
+            parent_rows,
+            window,
+        })
     }
 
     fn slice(&self, field: &Arc<Plan>) -> VortexResult<Arc<Plan>> {
         let sliced = WindowedPlan::slice(field, self.window.clone())?;
         Ok(zones::WindowedZones::attach(field, sliced, &self.window))
-    }
-
-    fn clip(&self, facts: &ZoneFacts) -> Option<Arc<ZoneFacts>> {
-        let bounds = facts.bounds();
-        let rows = bounds.zone_row_range(bounds.len().checked_sub(1)?)?.end;
-        (self.window.end <= rows && bounds.covers(rows))
-            .then(|| Arc::new(facts.window(&self.window)))
     }
 }
 
@@ -299,18 +302,12 @@ impl FieldSource for WindowedFieldSource {
         self.slice(&self.fields.resident_field_plan(field)?).ok()
     }
 
-    fn resident_field_facts(
-        &self,
-        input: &BoundExpression,
-    ) -> VortexResult<Option<Arc<ZoneFacts>>> {
-        Ok(self
-            .fields
-            .resident_field_facts(input)?
-            .and_then(|facts| self.clip(&facts)))
-    }
-
-    fn cached_field_facts(&self, input: &BoundExpression) -> Option<Arc<ZoneFacts>> {
-        self.clip(self.fields.cached_field_facts(input)?.as_ref())
+    fn field_zones(&self, input: &BoundExpression, rows: u64) -> Option<Arc<dyn ZoneSource>> {
+        if self.window.end - self.window.start != rows {
+            return None;
+        }
+        let source = self.fields.field_zones(input, self.parent_rows)?;
+        zones::WindowedZones::clipped(source, self.parent_rows, &self.window)
     }
 
     fn validity(&self) -> VortexResult<Option<Arc<Plan>>> {
@@ -365,7 +362,11 @@ impl WindowedPlan {
             }),
             Plan::Struct { fields, .. } => Arc::new(Plan::Struct {
                 row_count: win_len,
-                fields: Arc::new(WindowedFieldSource::new(Arc::clone(fields), clamped)),
+                fields: Arc::new(WindowedFieldSource::new(
+                    Arc::clone(fields),
+                    total,
+                    clamped,
+                )?),
             }),
             Plan::Leaf(leaf) => Arc::new(Plan::Leaf(Arc::new(WindowedLeaf::new(
                 Arc::clone(leaf),

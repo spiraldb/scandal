@@ -7,7 +7,6 @@ use std::sync::Arc;
 use vortex_error::{VortexResult, vortex_err};
 
 use super::SubtreeContext;
-use crate::compile::evidence::ZoneFacts;
 use crate::plan::{PartitionSequence, Plan, RowSet, RowSpan, ZoneBounds, ZoneSource};
 use crate::scan::SubtreeRanking;
 use crate::scan::driver::SubtreeRank;
@@ -74,7 +73,6 @@ pub(super) struct ZoneRankingSource {
 enum RankingProvider {
     Partition(Arc<dyn ZoneSource>),
     Column(Arc<dyn ZoneSource>),
-    Cached(Arc<ZoneFacts>),
 }
 
 impl SubtreeContext {
@@ -113,19 +111,10 @@ impl ZoneRankingSource {
             return None;
         };
         let rows = *rows;
-        let (source, bounds) = if let Some(facts) = fields.cached_field_facts(request.input()?) {
-            facts.zone_ranking_hints(&request, facts.bounds(), &[0])?;
-            let bounds = facts.bounds().clone();
-            (RankingProvider::Cached(facts), bounds)
-        } else {
-            let column = plan.resident_column(request.input()?)?;
-            let (_, source) = column.zone_partition()?;
-            source.zone_ranking_hints(&request.on_field()?, &[0])?;
-            (
-                RankingProvider::Column(source.clone()),
-                source.zone_bounds(),
-            )
-        };
+        let column = fields.field_zones(request.input()?, rows)?;
+        column.zone_ranking_hints(&request.on_field()?, &[0])?;
+        let bounds = column.zone_bounds();
+        let source = RankingProvider::Column(column);
         if bounds.len() < 2
             || rows / (bounds.len() as u64) < order.min_zone_rows
             || !bounds.covers(rows)
@@ -187,9 +176,6 @@ impl ZoneRankingSource {
                 RankingProvider::Partition(source) => source.zone_ranking_hints(req, &zones),
                 RankingProvider::Column(source) => {
                     source.zone_ranking_hints(&req.on_field()?, &zones)
-                }
-                RankingProvider::Cached(facts) => {
-                    facts.zone_ranking_hints(req, &self.bounds, &zones)
                 }
             }
             .filter(|v| v.len() == zones.len())

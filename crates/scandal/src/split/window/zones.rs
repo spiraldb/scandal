@@ -4,10 +4,11 @@
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
+use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 
 use crate::compile::evidence::ZoneFacts;
-use crate::plan::{BoundExpression, EvidenceCost, Plan, ZoneBounds, ZoneSource};
+use crate::plan::{BoundExpression, EvidenceCost, MetadataRequest, Plan, ZoneBounds, ZoneSource};
 
 #[derive(Debug)]
 pub(super) struct WindowedZones {
@@ -25,21 +26,29 @@ impl WindowedZones {
         let Some(rows) = data.row_domain().exact_rows() else {
             return sliced;
         };
-        if window.end > rows
-            || source.zone_stat_cost() != Some(EvidenceCost::InMemory)
-            || sliced.row_domain() == field.row_domain()
-        {
+        if sliced.row_domain() == field.row_domain() {
             return sliced;
         }
-        Arc::new(Plan::zoned(
-            sliced,
-            Arc::new(Self {
-                source: Arc::clone(source),
-                window: window.clone(),
-                rows,
-                bounds: OnceLock::new(),
-            }),
-        ))
+        match Self::clipped(Arc::clone(source), rows, window) {
+            Some(zones) => Arc::new(Plan::zoned(sliced, zones)),
+            None => sliced,
+        }
+    }
+
+    pub(super) fn clipped(
+        source: Arc<dyn ZoneSource>,
+        rows: u64,
+        window: &Range<u64>,
+    ) -> Option<Arc<dyn ZoneSource>> {
+        if window.end > rows || source.zone_stat_cost() != Some(EvidenceCost::InMemory) {
+            return None;
+        }
+        Some(Arc::new(Self {
+            source,
+            window: window.clone(),
+            rows,
+            bounds: OnceLock::new(),
+        }))
     }
 }
 
@@ -54,6 +63,42 @@ impl ZoneSource for WindowedZones {
                 bounds.window(&self.window)
             })
             .clone()
+    }
+
+    fn requires_fine_zones(&self) -> bool {
+        self.source.requires_fine_zones()
+    }
+
+    fn zone_ranking_hints(
+        &self,
+        request: &MetadataRequest,
+        zones: &[usize],
+    ) -> Option<Vec<Option<Scalar>>> {
+        // Only ask a warm source for its cuts. Remember them so a stack
+        // of windows checks readiness once per level.
+        if self.bounds.get().is_none() {
+            self.source.zone_ranking_hints(request, &[0])?;
+        }
+        let local = self.zone_bounds();
+        let bounds = self.source.zone_bounds();
+        let first = bounds.overlapping(self.window.clone()).next()?;
+        let parent: Vec<_> = zones.iter().map(|z| first.saturating_add(*z)).collect();
+        let mut scores = self.source.zone_ranking_hints(request, &parent)?;
+        if scores.len() != zones.len() {
+            return None;
+        }
+        for ((score, &z), index) in scores.iter_mut().zip(zones).zip(parent) {
+            // A bound still holds over a subrange. A count need not.
+            if z >= local.len()
+                || (matches!(request, MetadataRequest::Exact(_))
+                    && bounds.zone_row_range(index).is_none_or(|span| {
+                        span.start < self.window.start || span.end > self.window.end
+                    }))
+            {
+                *score = None;
+            }
+        }
+        Some(scores)
     }
 
     fn resident_zone_facts(

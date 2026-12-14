@@ -19,7 +19,7 @@ use crate::metadata::pq_err;
 use crate::{ParquetBloomStore, ParquetSchemaMap, ParquetSession};
 
 #[test]
-fn sparse_max_preserves_page_coverage_across_compacted_windows() -> VortexResult<()> {
+fn sparse_max_preserves_page_coverage_across_sibling_windows() -> VortexResult<()> {
     let keys: ArrayRef = Arc::new(Int32Array::from_iter_values(0..16_384));
     let batch = RecordBatch::try_from_iter([("key", keys)]).map_err(|e| vortex_err!("{e}"))?;
     let props = WriterProperties::builder()
@@ -51,25 +51,21 @@ fn sparse_max_preserves_page_coverage_across_compacted_windows() -> VortexResult
     let scope = scheduler.scope();
     let mut io_session = scope.session();
     let mut io = IoCx::new(&scope, &mut io_session);
-    for cuts in [3, 4096] {
-        // Skip alternating rows on page one and retain all of page two.
-        let mut windows: Vec<_> = (0..8192_u64)
-            .step_by(2)
-            .take(cuts)
-            .map(|i| i..i + 1)
-            .collect();
-        windows.push(8192..16_384);
-        let source = ParquetZoneSource::new_for_windows(
-            0,
-            &windows,
-            Arc::clone(&metadata),
-            schema.clone(),
-            session.clone(),
-            Arc::new(ParquetBloomStore::new(ObjectId(0), Arc::clone(&metadata))),
-        );
-        let source = ParquetColumnZoneSource::new(Arc::new(source), FieldId(0));
-        assert_eq!(source.zone_bounds().len(), windows.len());
-        let zones: ZoneSelection = (0..windows.len()).map(|z| z == 1 || z == cuts).collect();
+    let group = ParquetZoneSource::new(
+        0,
+        Arc::clone(&metadata),
+        schema,
+        session,
+        Arc::new(ParquetBloomStore::new(ObjectId(0), metadata)),
+    );
+    // The same physical page can be clipped differently in sibling plans.
+    // A complete second page retains its exact maximum in every window.
+    for start in [1, 3, 4096, 8191] {
+        let source =
+            ParquetColumnZoneSource::new(Arc::new(group.window(start..16_384)), FieldId(0))
+                .ok_or_else(|| vortex_err!("missing page partition"))?;
+        assert_eq!(source.zone_bounds().len(), 2);
+        let zones: ZoneSelection = [true, true].into_iter().collect();
         let result = source
             .eval_aggregate(&max, &zones, &mut io)
             .now_or_never()

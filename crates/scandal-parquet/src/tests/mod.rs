@@ -784,7 +784,8 @@ fn native_column_zones_footer_and_page_range_coalescing() -> VortexResult<()> {
         Arc::clone(&bloom_store),
     );
     assert_eq!(unscoped.zone_bounds().len(), 1);
-    let key_pages = ParquetColumnZoneSource::new(Arc::new(unscoped), FieldId(0));
+    let key_pages = ParquetColumnZoneSource::new(Arc::new(unscoped), FieldId(0))
+        .ok_or_else(|| vortex_err!("missing page partition"))?;
     let dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
     let key_max = AggRequest::root(dtype.clone(), Max.bind(NumericalAggregateOpts::default()));
     let questions = [MetadataRequest::Exact(key_max.clone())];
@@ -871,15 +872,7 @@ fn native_column_zones_footer_and_page_range_coalescing() -> VortexResult<()> {
     let live = scoped.prune_pages_sync(program.conjuncts())?;
     assert_eq!(live, RowSet::from_range(100..200));
     let surv_win = 100..200;
-    let windowed = ParquetZoneSource::new_for_windows_with_cache(
-        0,
-        std::slice::from_ref(&surv_win),
-        Arc::clone(&meta),
-        schema_map.clone(),
-        session.clone(),
-        Arc::clone(&bloom_store),
-        scoped.shared_cache(),
-    );
+    let windowed = scoped.window(surv_win);
     let win_bounds = windowed.zone_bounds();
     assert_eq!(win_bounds.len(), 1);
     assert_eq!(
@@ -898,17 +891,10 @@ fn native_column_zones_footer_and_page_range_coalescing() -> VortexResult<()> {
     let facts = scoped
         .resident_zone_facts(Some(&key))?
         .ok_or_else(|| vortex_err!("missing key facts"))?;
-    let clipped = ParquetZoneSource::new_for_windows_with_cache(
-        0,
-        std::slice::from_ref(&(100..150)),
-        Arc::clone(&meta),
-        schema_map.clone(),
-        session.clone(),
-        Arc::clone(&bloom_store),
-        scoped.shared_cache(),
-    );
+    let clipped = scoped.window(100..150);
     let clipped = Arc::new(clipped);
-    let clipped_pages = ParquetColumnZoneSource::new(Arc::clone(&clipped), FieldId(0));
+    let clipped_pages = ParquetColumnZoneSource::new(Arc::clone(&clipped), FieldId(0))
+        .ok_or_else(|| vortex_err!("missing page partition"))?;
     // The shared cache has decoded both pages. A clipped window still
     // inherits the second page's upper bound, but not its exact maximum.
     assert_eq!(clipped.zone_bounds().len(), 1);
@@ -946,7 +932,8 @@ fn native_column_zones_footer_and_page_range_coalescing() -> VortexResult<()> {
     let mut session_io = scope.session();
     let mut io = IoCx::new(&scope, &mut session_io);
     let one = ZoneSelection::all(1);
-    let windowed = ParquetColumnZoneSource::new(Arc::new(windowed), FieldId(0));
+    let windowed = ParquetColumnZoneSource::new(Arc::new(windowed), FieldId(0))
+        .ok_or_else(|| vortex_err!("missing page partition"))?;
     let (full, _, _) = run_sans_io(
         &scheduler,
         &file_bytes,
