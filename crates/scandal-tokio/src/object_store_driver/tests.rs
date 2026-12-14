@@ -8,15 +8,17 @@ use bytes::Bytes;
 use futures::{FutureExt, stream};
 use object_store::memory::InMemory;
 use object_store::{GetResultPayload, ObjectStoreExt};
+use scandal::budget::SegmentBudget;
 use scandal::host::HostIoDriver;
 use scandal::io::{
-    ByteRead, DispatchPriority, MemoryPlacement, ObjectId, ObjectIdentity, ObjectRevision,
-    PhysicalRead, PhysicalReadId, PhysicalReadResult,
+    ByteRead, DispatchPriority, FetchPriority, IoLimits, IoScheduler, MemoryPlacement, ObjectId,
+    ObjectIdentity, ObjectRevision, ObjectSpec, PhysicalRead, PhysicalReadId, PhysicalReadResult,
+    ReadBatchBuilder, ReadBatchStep, ReadTarget,
 };
 use tokio::time::Instant;
 use vortex_buffer::Alignment;
 
-use super::ObjectStoreDriver;
+use super::{ObjectStoreDriver, object_revision};
 
 #[tokio::test(flavor = "current_thread")]
 async fn an_open_file_completes_in_the_acknowledging_poll() -> Result<(), Box<dyn std::error::Error>>
@@ -49,7 +51,7 @@ async fn an_open_file_completes_in_the_acknowledging_poll() -> Result<(), Box<dy
             .ok_or("missing extent")?;
         get.range = range.clone();
         get.payload = GetResultPayload::File(File::open(&file_path)?, file_path.clone());
-        let result = driver
+        let (result, _) = driver
             .receive(&request, None, Instant::now(), get)
             .now_or_never()
             .ok_or("file transfer escaped its poll")??;
@@ -161,4 +163,79 @@ fn suffix_conditions_preserve_selector_and_strong_tag_independently() {
             }
         }
     }
+}
+
+#[tokio::test]
+async fn issued_suffix_discovers_a_pin_that_rejects_replaced_payload()
+-> Result<(), Box<dyn std::error::Error>> {
+    let budget = SegmentBudget::new(64);
+    let io = Arc::new(IoScheduler::new(
+        IoLimits::unlimited(),
+        Some(budget.clone()),
+    ));
+    let scope = io.scope();
+    let driver = ObjectStoreDriver::new(Arc::new(InMemory::new()), None);
+    let path = object_store::path::Path::from("object");
+    let original = driver.store.put(&path, "1234tail".into()).await?;
+    let mut spec = ObjectSpec::object_storage("store://object", None);
+    spec.identity = ObjectIdentity::unique("store://object");
+    let probe = io.register(spec.clone());
+    driver.register_path(probe, path.clone());
+    let submit = |id, read| {
+        let mut builder = ReadBatchBuilder::default();
+        builder.add_fetch(ReadTarget::new(id, read));
+        scope.submit_batch(&mut scope.session(), builder, FetchPriority::Normal)
+    };
+    let tail = submit(probe, ByteRead::suffix(4));
+    let (read, ack) = io.issue_reads(None, 1).next().ok_or("missing suffix")?;
+    assert_eq!(read.read, ByteRead::suffix(4));
+    let (result, meta) = driver
+        .execute_read_with_metadata(read, Some(ack.scheduler()))
+        .await?;
+    ack.complete(Ok(result));
+    let ReadBatchStep::Ready(Ok(buffers)) = tail.poll() else {
+        return Err("suffix was not delivered".into());
+    };
+    assert_eq!(buffers[0].as_host().as_slice(), b"tail");
+    assert_eq!(meta.size, 8);
+    assert_eq!(io.object_len(probe), Some(meta.size));
+    assert_eq!(meta.e_tag, original.e_tag);
+    assert_eq!(driver.total_gets(), 1);
+    assert_eq!(driver.total_bytes(), 4);
+
+    let mut pinned = spec.clone();
+    pinned.identity.revision = object_revision(&meta);
+    pinned.object_len_bytes = Some(meta.size);
+    let id = io.register(pinned);
+    assert_ne!(id, probe);
+    assert_eq!(
+        io.registration(probe).ok_or("lost probe")?.identity,
+        spec.identity
+    );
+    driver.register_path_with_size(id, path.clone(), Some(meta.size));
+
+    // Retire the discovery route while its caller still owns the footer.
+    assert!(driver.unregister(probe));
+    assert!(io.unregister(probe));
+    assert_eq!(budget.total_bytes(), 4);
+    drop(buffers);
+    assert_eq!(budget.total_bytes(), 0);
+
+    // A same-length overwrite cannot pair new data with the old footer.
+    driver.store.put(&path, "5678tail".into()).await?;
+    let payload = submit(id, ByteRead::range(0, 4));
+    let (read, ack) = io.issue_reads(None, 1).next().ok_or("missing payload")?;
+    assert_eq!(read.identity.scope, spec.identity.scope);
+    let err = driver
+        .execute_read(read)
+        .await
+        .err()
+        .ok_or("stale payload accepted")?;
+    assert!(PhysicalReadResult::conflicts(&err));
+    ack.complete(Err(err));
+    assert!(matches!(payload.poll(), ReadBatchStep::Ready(Err(_))));
+    assert_eq!(io.in_flight_reads(), 0);
+    assert_eq!(io.in_flight_bytes(), 0);
+    assert_eq!(budget.total_bytes(), 0);
+    Ok(())
 }
