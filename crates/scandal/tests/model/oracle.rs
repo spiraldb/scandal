@@ -1,15 +1,45 @@
 //! Scalar reference. No engine types, expression evaluator or masks.
 use std::cmp::Ordering;
 
-use super::{Case, Check, Control, Direction, Finding, Kind, Node, Op, Output, Predicate, Value};
+use super::{
+    Case, Check, Control, Direction, Finding, Float, FloatOrder, Kind, Node, Op, Output, Predicate,
+    Value,
+};
 
-/// The engine's default comparison (vortex `CompareMode` with
-/// `FloatOrder::TotalOrder`, which `lt`/`eq`/... use): integers and strings in
-/// their natural (byte) order, floats by `f64::total_cmp`. So `-0.0 < +0.0`,
-/// `-0.0 != +0.0`, NaN equals NaN and is greater than `+inf`. Zone pruning and
-/// dictionary pushdown must agree with this; a difference is an engine bug.
-pub fn compare(op: Op, value: &Value, literal: &Value) -> bool {
-    let order = value.cmp(literal);
+/// Compare under the host's float order (vortex `FloatOrder`). Integers and
+/// strings always use their natural (byte) order. For floats:
+/// - `TotalOrder` (vortex scalars and statistics): `f64::total_cmp` on bits,
+///   so `-0 < +0`, and NaNs order by sign and payload (negative NaNs below
+///   `-inf`, positive NaNs above `+inf`), equal only when bitwise equal.
+/// - `ZerosEqual` (DataFusion): `-0 = +0`, NaNs as in `TotalOrder`.
+/// - `Canonical` (DuckDB, Spark, Polars): `-0 = +0`, every NaN equals every
+///   other NaN and is greater than all non-NaN values.
+/// - `Ieee754` (PyArrow): `-0 = +0`, any comparison with NaN is false
+///   except `!=`, which is true.
+///
+/// Zone statistics are always total-order; pruning and dictionary pushdown
+/// must still agree with this rule. A difference is an engine bug.
+pub fn compare(order: FloatOrder, op: Op, value: &Value, literal: &Value) -> bool {
+    let ordering = match (value, literal) {
+        (Value::F64(Float(x)), Value::F64(Float(y))) => {
+            let zero = |v: f64| if v == 0.0 { 0.0 } else { v };
+            match order {
+                FloatOrder::TotalOrder => Some(x.total_cmp(y)),
+                FloatOrder::ZerosEqual => Some(zero(*x).total_cmp(&zero(*y))),
+                FloatOrder::Canonical => Some(match (x.is_nan(), y.is_nan()) {
+                    (true, true) => Ordering::Equal,
+                    (true, false) => Ordering::Greater,
+                    (false, true) => Ordering::Less,
+                    _ => x.partial_cmp(y).expect("not NaN"),
+                }),
+                FloatOrder::Ieee754 => x.partial_cmp(y),
+            }
+        }
+        _ => Some(value.cmp(literal)),
+    };
+    let Some(order) = ordering else {
+        return op == Op::Ne;
+    };
     match op {
         Op::Lt => order == Ordering::Less,
         Op::Le => order != Ordering::Greater,
@@ -21,21 +51,25 @@ pub fn compare(op: Op, value: &Value, literal: &Value) -> bool {
 }
 
 /// Three-valued logic. `None` is SQL NULL.
-pub fn evaluate(predicate: &Predicate, row: &dyn Fn(usize) -> Option<Value>) -> Option<bool> {
+pub fn evaluate(
+    order: FloatOrder,
+    predicate: &Predicate,
+    row: &dyn Fn(usize) -> Option<Value>,
+) -> Option<bool> {
     match predicate {
-        Predicate::Cmp(c, op, literal) => row(*c).map(|v| compare(*op, &v, literal)),
+        Predicate::Cmp(c, op, literal) => row(*c).map(|v| compare(order, *op, &v, literal)),
         Predicate::IsNull(c) => Some(row(*c).is_none()),
-        Predicate::And(a, b) => match (evaluate(a, row), evaluate(b, row)) {
+        Predicate::And(a, b) => match (evaluate(order, a, row), evaluate(order, b, row)) {
             (Some(false), _) | (_, Some(false)) => Some(false),
             (Some(true), Some(true)) => Some(true),
             _ => None,
         },
-        Predicate::Or(a, b) => match (evaluate(a, row), evaluate(b, row)) {
+        Predicate::Or(a, b) => match (evaluate(order, a, row), evaluate(order, b, row)) {
             (Some(true), _) | (_, Some(true)) => Some(true),
             (Some(false), Some(false)) => Some(false),
             _ => None,
         },
-        Predicate::Not(a) => evaluate(a, row).map(|b| !b),
+        Predicate::Not(a) => evaluate(order, a, row).map(|b| !b),
     }
 }
 
@@ -80,7 +114,7 @@ pub fn eligible(c: &Case) -> Vec<Output> {
     let mut rows = Vec::new();
     for i in positions {
         let cell = |column: usize| c.columns[column].values[i].clone();
-        if evaluate(&c.predicate, &cell) == Some(true) {
+        if evaluate(c.float_order, &c.predicate, &cell) == Some(true) {
             rows.push(Output {
                 ordinal: c.ordinal.then(|| u32::try_from(i).expect("bounded rows")),
                 values: c.projection.iter().map(|&p| cell(p)).collect(),

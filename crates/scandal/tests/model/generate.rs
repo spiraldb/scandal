@@ -1,8 +1,8 @@
 //! Swarm generation: each case first draws the features it may use, then a
 //! logical table, a plan tree over its rows, a query and a schedule.
 use super::{
-    Case, Column, Contract, Control, Direction, Float, Materialization, Node, Op, Predicate,
-    Schedule, Type, VERSION, Value,
+    Case, Column, Contract, Control, Direction, Float, FloatOrder, Materialization, Node, Op,
+    Predicate, Schedule, Type, VERSION, Value,
 };
 
 /// Separate SplitMix streams for independent sets of choices.
@@ -177,9 +177,10 @@ impl Swarm {
 }
 
 /// A monotone-ish map from small indices to values, including each type's
-/// boundaries: signed zeros, infinities and NaN for floats.
+/// boundaries: signed zeros, infinities and NaNs of both signs and two
+/// payloads for floats.
 fn value(ty: Type, i: usize) -> Value {
-    const F: [f64; 9] = [
+    const F: [f64; 12] = [
         f64::NEG_INFINITY,
         -2.5,
         -0.0,
@@ -189,6 +190,9 @@ fn value(ty: Type, i: usize) -> Value {
         3.0,
         f64::INFINITY,
         f64::NAN,
+        -f64::NAN,
+        f64::from_bits(0x7ff8_0000_0000_0001),
+        f64::from_bits(0xfff8_0000_0000_0001),
     ];
     const S: [&str; 8] = ["", "a", "aa", "ab", "b", "é", "z", "\u{10FFFF}"];
     match ty {
@@ -259,6 +263,12 @@ pub fn case(seed: u64) -> Case {
         columns,
         plan,
         predicate,
+        float_order: [
+            FloatOrder::TotalOrder,
+            FloatOrder::ZerosEqual,
+            FloatOrder::Canonical,
+            FloatOrder::Ieee754,
+        ][query.pick(4)],
         ordinal,
         projection,
         direction: [Direction::Forward, Direction::Reverse, Direction::Unordered][query.pick(3)],

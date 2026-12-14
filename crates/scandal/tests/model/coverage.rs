@@ -149,7 +149,8 @@ fn features(c: &Case) -> BTreeSet<String> {
         for v in column.values.iter().flatten() {
             if let Value::F64(Float(x)) = v {
                 if x.is_nan() {
-                    seen.insert("value:nan".into());
+                    let sign = if x.is_sign_negative() { "-" } else { "+" };
+                    seen.insert(format!("value:{sign}nan:{}", x.to_bits() & 1));
                 } else if *x == 0.0 && x.is_sign_negative() {
                     seen.insert("value:-0".into());
                 }
@@ -167,6 +168,7 @@ fn features(c: &Case) -> BTreeSet<String> {
         });
         predicates.extend(p.children());
     }
+    seen.insert(format!("float_order:{:?}", c.float_order));
     if c.schedule.pct {
         seen.insert("schedule:pct".into());
     }

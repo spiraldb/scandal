@@ -216,6 +216,7 @@ async fn native(c: &Case, format: ScandalFormat, bytes: Bytes) -> Result<Vec<Rec
         let projection = ProjectionMask::roots(reader.parquet_schema(), columns(c));
         let score = ProjectionMask::roots(reader.parquet_schema(), [0]);
         let predicate = c.predicate.clone();
+        let order = c.float_order;
         let filter = ArrowPredicateFn::new(score, move |batch| {
             Ok(BooleanArray::from_iter(
                 batch
@@ -224,7 +225,7 @@ async fn native(c: &Case, format: ScandalFormat, bytes: Bytes) -> Result<Vec<Rec
                     .iter()
                     .map(|score| {
                         let row = |_| score.map(Value::I32);
-                        oracle::evaluate(&predicate, &row)
+                        oracle::evaluate(order, &predicate, &row)
                     }),
             ))
         });

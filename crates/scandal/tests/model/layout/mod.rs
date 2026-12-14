@@ -19,18 +19,23 @@ use scandal::io::{
 use scandal::kernel::LateMaterializationMode;
 use scandal::operator::scan::{Scan, ScanOptions, ScanOrder, ScanRequest};
 use scandal::plan::{
-    ColMask, Expression, FieldId, Plan, RowRestriction, RowSet, ShareId, ZoneBounds, and, col, eq,
-    gt, gt_eq, is_null, lit, lt, lt_eq, not, not_eq, or,
+    ColMask, Expression, FieldId, Plan, RowRestriction, RowSet, ShareId, ZoneBounds, and, col,
+    compare_with_mode, is_null, lit, not, or,
 };
 use scandal::split::ResolvedDeleteSource;
 use vortex_array::arrays::StructArray;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::dtype::{DType, Nullability};
+use vortex_array::scalar_fn::builtin::operators::{
+    CompareMode, CompareOperator, FloatOrder as VxOrder,
+};
 use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
-use super::{Case, Direction, Float, Materialization, Node, Op, Output, Predicate, Value};
+use super::{
+    Case, Direction, Float, FloatOrder, Materialization, Node, Op, Output, Predicate, Value,
+};
 use codec::{Field, INDEX, dtype, encode, name, scalar, value};
 use nodes::{FOOTER, Fields, Open, Page, Zones};
 
@@ -242,23 +247,30 @@ impl Writer<'_> {
 }
 
 impl Predicate {
-    fn expression(&self) -> Expression {
+    fn expression(&self, order: FloatOrder) -> Expression {
         match self {
             Self::Cmp(c, op, value) => {
-                let f = match op {
-                    Op::Lt => lt,
-                    Op::Le => lt_eq,
-                    Op::Eq => eq,
-                    Op::Ne => not_eq,
-                    Op::Ge => gt_eq,
-                    Op::Gt => gt,
+                let op = match op {
+                    Op::Lt => CompareOperator::Lt,
+                    Op::Le => CompareOperator::Lte,
+                    Op::Eq => CompareOperator::Eq,
+                    Op::Ne => CompareOperator::NotEq,
+                    Op::Ge => CompareOperator::Gte,
+                    Op::Gt => CompareOperator::Gt,
                 };
-                f(col(name(*c)), lit(scalar(value)))
+                let order = match order {
+                    FloatOrder::TotalOrder => VxOrder::TotalOrder,
+                    FloatOrder::ZerosEqual => VxOrder::ZerosEqual,
+                    FloatOrder::Canonical => VxOrder::Canonical,
+                    FloatOrder::Ieee754 => VxOrder::Ieee754,
+                };
+                let mode = CompareMode::new(order);
+                compare_with_mode(op, mode, col(name(*c)), lit(scalar(value)))
             }
             Self::IsNull(c) => is_null(col(name(*c))),
-            Self::And(a, b) => and(a.expression(), b.expression()),
-            Self::Or(a, b) => or(a.expression(), b.expression()),
-            Self::Not(a) => not(a.expression()),
+            Self::And(a, b) => and(a.expression(order), b.expression(order)),
+            Self::Or(a, b) => or(a.expression(order), b.expression(order)),
+            Self::Not(a) => not(a.expression(order)),
         }
     }
 }
@@ -295,7 +307,7 @@ pub(super) fn build(c: &Case) -> VortexResult<Engine> {
         bytes: Vec::new(),
     };
     let root = writer.plan(&c.plan, 0)?;
-    let predicate = c.predicate.expression().bind(&dtype)?;
+    let predicate = c.predicate.expression(c.float_order).bind(&dtype)?;
     let mask = c.ordinal.then_some(FieldId(0)).into_iter();
     let mask = mask
         .chain(c.projection.iter().map(|&i| FieldId(i + 1)))

@@ -7,7 +7,7 @@ use std::cmp::Ordering;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 pub const MAX_EVENTS: usize = 32_768;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -18,6 +18,8 @@ pub struct Case {
     pub columns: Vec<Column>,
     pub plan: Node,
     pub predicate: Predicate,
+    /// How the host compares floats in the predicate (see `oracle::compare`).
+    pub float_order: FloatOrder,
     pub ordinal: bool,
     /// Sorted, distinct column indices returned after the optional ordinal.
     pub projection: Vec<usize>,
@@ -30,6 +32,15 @@ pub struct Case {
     pub schedule: Schedule,
     pub contract: Contract,
     pub control: Control,
+}
+
+/// Mirrors vortex `FloatOrder`: the float comparison a host engine uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FloatOrder {
+    TotalOrder,
+    ZerosEqual,
+    Canonical,
+    Ieee754,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,7 +65,8 @@ pub enum Value {
     Utf8(String),
 }
 
-/// Bitwise equality and `total_cmp` order. JSON keeps NaN, infinities and -0.
+/// Bitwise equality and `total_cmp` order. JSON keeps infinities and -0, and
+/// spells NaN as `nan:` plus its hex bit pattern to keep sign and payload.
 #[derive(Clone, Copy, Debug)]
 pub struct Float(pub f64);
 
@@ -76,13 +88,23 @@ impl Ord for Float {
 }
 impl Serialize for Float {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(&self.0.to_string())
+        if self.0.is_nan() {
+            s.serialize_str(&format!("nan:{:016x}", self.0.to_bits()))
+        } else {
+            s.serialize_str(&self.0.to_string())
+        }
     }
 }
 impl<'de> Deserialize<'de> for Float {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let text = String::deserialize(d)?;
-        text.parse().map(Self).map_err(serde::de::Error::custom)
+        let parsed = match text.strip_prefix("nan:") {
+            Some(bits) => u64::from_str_radix(bits, 16).ok().map(f64::from_bits),
+            None => text.parse().ok(),
+        };
+        parsed
+            .map(Self)
+            .ok_or_else(|| serde::de::Error::custom(format!("invalid float {text}")))
     }
 }
 

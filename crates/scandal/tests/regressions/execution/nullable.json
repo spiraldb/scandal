@@ -1,5 +1,5 @@
 {
-  "version": 2,
+  "version": 3,
   "seed": 17,
   "columns": [
     {"ty": "I32", "values": [{"I32":7}, null, {"I32":2}, {"I32":2}, {"I32":9}, {"I32":1}, {"I32":2}]},
@@ -10,6 +10,7 @@
     {"Columns": {"rows": 4, "cuts": [[], [3], [2]]}}
   ]}}},
   "predicate": {"Cmp": [0, "Lt", {"I32": 5}]},
+  "float_order": "TotalOrder",
   "ordinal": true,
   "projection": [1],
   "direction": "Forward",
