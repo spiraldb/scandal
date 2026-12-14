@@ -6,6 +6,7 @@ use std::sync::{Arc, OnceLock};
 use arrow_schema::Field;
 use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
+use vortex_array::dtype::DType;
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
@@ -37,36 +38,16 @@ struct Pages {
 impl Pages {
     fn project(
         &self,
-        windows: Option<&[Range<u64>]>,
+        window: &Range<u64>,
         input: &BoundExpression,
     ) -> VortexResult<Arc<ZoneFacts>> {
-        let Some(windows) = windows else {
-            return ZoneFacts::shared_column(
-                self.bounds.clone(),
-                input.clone(),
-                Arc::clone(&self.stats),
-            )
-            .map(Arc::new);
-        };
-        let mut cursor = 0;
-        let mut spans = Vec::new();
-        let mut stats = Vec::new();
-        for window in windows {
-            for z in self.bounds.overlapping(window.clone()) {
-                let Some(page) = self.bounds.zone_row_range(z) else {
-                    continue;
-                };
-                let len = page.end.min(window.end) - page.start.max(window.start);
-                spans.push(cursor..cursor + len);
-                stats.push(
-                    self.stats[z]
-                        .as_ref()
-                        .map(|s| s.project_to_subrange(len, page.end - page.start)),
-                );
-                cursor += len;
-            }
-        }
-        ZoneFacts::column(ZoneBounds::Ragged(spans.into()), input.clone(), stats).map(Arc::new)
+        let facts =
+            ZoneFacts::shared_column(self.bounds.clone(), input.clone(), Arc::clone(&self.stats))?;
+        let whole = self
+            .bounds
+            .zone_row_range(self.bounds.len().saturating_sub(1))
+            .is_some_and(|last| window.start == 0 && window.end == last.end);
+        Ok(Arc::new(if whole { facts } else { facts.window(window) }))
     }
 }
 
@@ -113,18 +94,11 @@ impl ParquetZoneSource {
         let Some(pages) = self.pages(leaf, &field)? else {
             return Ok(None);
         };
-        pages.project(self.windows.as_deref(), input).map(Some)
+        pages.project(&self.window, input).map(Some)
     }
 
     fn cached_pages(&self, leaf: usize) -> Option<Arc<Pages>> {
         self.shared_cache.0.try_read()?.get(&leaf)?.pages.clone()?
-    }
-
-    pub(crate) fn cached_page_facts(&self, input: &BoundExpression) -> Option<Arc<ZoneFacts>> {
-        let (leaf, _) = self.resolve_stat_leaf(input).ok()??;
-        self.cached_pages(leaf)?
-            .project(self.windows.as_deref(), input)
-            .ok()
     }
 
     pub(super) fn cached_footer(&self, leaf: usize) -> Option<ZoneStats> {
@@ -184,56 +158,68 @@ impl ParquetZoneSource {
 #[derive(Debug)]
 pub struct ParquetColumnZoneSource {
     parent: Arc<ParquetZoneSource>,
-    col: FieldId,
+    leaf: usize,
+    field: Arc<Field>,
+    dtype: DType,
     facts: OnceLock<Arc<ZoneFacts>>,
 }
 
 impl ParquetColumnZoneSource {
-    pub(crate) fn available(parent: &ParquetZoneSource, col: FieldId) -> bool {
-        let Some((leaf, _)) = ParquetStatsExtractor::single_leaf(&parent.schema_map, col) else {
-            return false;
-        };
-        parent.metadata.page_index().is_some_and(|index| {
-            index.column_index(parent.row_group_idx, leaf).is_some()
-                && index.offset_index(parent.row_group_idx, leaf).is_some()
-        })
+    pub fn new(parent: Arc<ParquetZoneSource>, col: FieldId) -> Option<Self> {
+        let schema = &parent.schema_map;
+        let (leaf, field) = ParquetStatsExtractor::single_leaf(schema, col)?;
+        let dtype = schema
+            .vortex_dtype()
+            .as_struct_fields_opt()?
+            .field_by_index(col.0)?;
+        Self::bind(Arc::clone(&parent), leaf, Arc::clone(field), dtype)
     }
 
-    #[must_use]
-    pub const fn new(parent: Arc<ParquetZoneSource>, col: FieldId) -> Self {
-        Self {
-            parent,
-            col,
-            facts: OnceLock::new(),
+    pub(crate) fn for_input(
+        parent: &Arc<ParquetZoneSource>,
+        input: &BoundExpression,
+        rows: u64,
+    ) -> Option<Self> {
+        if rows != parent.rows() {
+            return None;
         }
+        let (leaf, field) = parent.resolve_stat_leaf(input).ok()??;
+        Self::bind(Arc::clone(parent), leaf, field, input.dtype().clone())
+    }
+
+    fn bind(
+        parent: Arc<ParquetZoneSource>,
+        leaf: usize,
+        field: Arc<Field>,
+        dtype: DType,
+    ) -> Option<Self> {
+        let index = parent.metadata.page_index()?;
+        index.column_index(parent.row_group_idx, leaf)?;
+        index.offset_index(parent.row_group_idx, leaf)?;
+        Some(Self {
+            parent,
+            leaf,
+            field,
+            dtype,
+            facts: OnceLock::new(),
+        })
     }
 
     fn facts(&self, cached_only: bool) -> VortexResult<Option<&Arc<ZoneFacts>>> {
         if let Some(facts) = self.facts.get() {
             return Ok(Some(facts));
         }
-        let schema = &self.parent.schema_map;
-        let Some((leaf, field)) = ParquetStatsExtractor::single_leaf(schema, self.col) else {
-            return Ok(None);
-        };
-        let Some(dtype) = schema
-            .vortex_dtype()
-            .as_struct_fields_opt()
-            .and_then(|fields| fields.field_by_index(self.col.0))
-        else {
-            return Ok(None);
-        };
         let pages = if cached_only {
-            self.parent.cached_pages(leaf)
+            self.parent.cached_pages(self.leaf)
         } else {
-            self.parent.pages(leaf, field)?
+            self.parent.pages(self.leaf, &self.field)?
         };
         let Some(pages) = pages else {
             return Ok(None);
         };
         let facts = pages.project(
-            self.parent.windows.as_deref(),
-            &BoundExpression::new_root(dtype),
+            &self.parent.window,
+            &BoundExpression::new_root(self.dtype.clone()),
         )?;
         Ok(Some(self.facts.get_or_init(|| facts)))
     }
@@ -254,16 +240,7 @@ impl ZoneSource for ParquetColumnZoneSource {
         let Some(input) = input else {
             return Ok(Some(Arc::new(ZoneFacts::rows(self.zone_bounds()))));
         };
-        if !input.is_root()
-            || self
-                .parent
-                .schema_map
-                .vortex_dtype()
-                .as_struct_fields_opt()
-                .and_then(|fields| fields.field_by_index(self.col.0))
-                .as_ref()
-                != Some(input.dtype())
-        {
+        if !input.is_root() || input.dtype() != &self.dtype {
             return Ok(None);
         }
         Ok(self.facts(false)?.cloned())

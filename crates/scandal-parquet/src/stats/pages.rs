@@ -29,6 +29,7 @@ pub use column::ParquetColumnZoneSource;
 use column::RowGroupZoneCache;
 
 /// Statistics from the actual row-group footer, plus optional Bloom probes.
+#[derive(Clone)]
 pub struct ParquetZoneSource {
     row_group_idx: usize,
     rg_rows: u64,
@@ -37,7 +38,7 @@ pub struct ParquetZoneSource {
     session: VortexSession,
     bloom_store: Arc<ParquetBloomStore>,
     prior_offers: Option<Arc<[BoundExpression]>>,
-    windows: Option<Arc<[Range<u64>]>>,
+    window: Range<u64>,
     shared_cache: RowGroupZoneCache,
 }
 
@@ -72,24 +73,6 @@ impl ParquetZoneSource {
         session: VortexSession,
         bloom_store: Arc<ParquetBloomStore>,
     ) -> Self {
-        Self::new_with_cache(
-            row_group_idx,
-            metadata,
-            schema_map,
-            session,
-            bloom_store,
-            RowGroupZoneCache::default(),
-        )
-    }
-
-    pub(crate) fn new_with_cache(
-        row_group_idx: usize,
-        metadata: Arc<ParquetMetaData>,
-        schema_map: ParquetSchemaMap,
-        session: VortexSession,
-        bloom_store: Arc<ParquetBloomStore>,
-        shared_cache: RowGroupZoneCache,
-    ) -> Self {
         let rg_rows = u64::try_from(metadata.row_group(row_group_idx).num_rows()).unwrap_or(0);
         Self {
             row_group_idx,
@@ -99,57 +82,19 @@ impl ParquetZoneSource {
             session,
             bloom_store,
             prior_offers: None,
-            windows: None,
-            shared_cache,
+            window: 0..rg_rows,
+            shared_cache: RowGroupZoneCache::default(),
         }
     }
 
-    /// Constructs a `ParquetZoneSource` over statically-pruned `windows` (`0..rg_rows` RowGroup
-    /// coordinates), exposing **compacted** `0..rg_live_rows` `ZoneBounds` matching `data_plan`
-    /// while retaining original RowGroup subranges so `ColumnIndex` page stats resolve accurately.
-    #[must_use]
-    #[cfg(test)]
-    pub(crate) fn new_for_windows(
-        row_group_idx: usize,
-        windows: &[Range<u64>],
-        metadata: Arc<ParquetMetaData>,
-        schema_map: ParquetSchemaMap,
-        session: VortexSession,
-        bloom_store: Arc<ParquetBloomStore>,
-    ) -> Self {
-        Self::new_for_windows_with_cache(
-            row_group_idx,
-            windows,
-            metadata,
-            schema_map,
-            session,
-            bloom_store,
-            RowGroupZoneCache::default(),
-        )
-    }
-
-    pub(crate) fn new_for_windows_with_cache(
-        row_group_idx: usize,
-        windows: &[Range<u64>],
-        metadata: Arc<ParquetMetaData>,
-        schema_map: ParquetSchemaMap,
-        session: VortexSession,
-        bloom_store: Arc<ParquetBloomStore>,
-        shared_cache: RowGroupZoneCache,
-    ) -> Self {
-        let rg_rows = u64::try_from(metadata.row_group(row_group_idx).num_rows()).unwrap_or(0);
-        let mut source = Self::new_with_cache(
-            row_group_idx,
-            metadata,
-            schema_map,
-            session,
-            bloom_store,
-            shared_cache,
-        );
-        if windows.len() != 1 || windows[0] != (0..rg_rows) {
-            source.windows = Some(Arc::from(windows));
+    /// Each plan child covers one contiguous physical interval. Gaps
+    /// belong to the surrounding selection or concatenation.
+    pub(crate) fn window(&self, window: Range<u64>) -> Self {
+        debug_assert!(window.start <= window.end && window.end <= self.rg_rows);
+        Self {
+            window,
+            ..self.clone()
         }
-        source
     }
 
     /// Computes the sorted, deduplicated physical Parquet leaf columns referenced by `conjuncts`
@@ -179,10 +124,6 @@ impl ParquetZoneSource {
         Arc::from(leaves)
     }
 
-    pub(crate) fn shared_cache(&self) -> RowGroupZoneCache {
-        self.shared_cache.clone()
-    }
-
     fn resolve_stat_leaf(
         &self,
         input: &BoundExpression,
@@ -208,9 +149,7 @@ impl ParquetZoneSource {
     }
 
     fn rows(&self) -> u64 {
-        self.windows.as_ref().map_or(self.rg_rows, |wins| {
-            wins.iter().map(|w| w.end - w.start).sum()
-        })
+        self.window.end - self.window.start
     }
 
     /// Bloom proves absence over the group, but telemetry counts the
@@ -224,18 +163,16 @@ impl ParquetZoneSource {
         else {
             return 1;
         };
-        let Some(windows) = &self.windows else {
+        if self.window == (0..self.rg_rows) {
             return index.page_locations().len().max(1);
         };
         let Some(ranges) = ParquetStatsExtractor::compute_page_row_ranges(index, self.rg_rows)
         else {
             return 1;
         };
-        let bounds = ZoneBounds::Ragged(ranges);
-        windows
-            .iter()
-            .map(|window| bounds.overlapping(window.clone()).len())
-            .sum()
+        ZoneBounds::Ragged(ranges)
+            .overlapping(self.window.clone())
+            .len()
     }
 
     /// Subtract only proven failures. All remaining rows keep the predicate.

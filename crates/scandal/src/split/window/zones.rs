@@ -4,10 +4,11 @@
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
+use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 
 use crate::compile::evidence::ZoneFacts;
-use crate::plan::{BoundExpression, EvidenceCost, Plan, ZoneBounds, ZoneSource};
+use crate::plan::{BoundExpression, EvidenceCost, MetadataRequest, Plan, ZoneBounds, ZoneSource};
 
 #[derive(Debug)]
 pub(super) struct WindowedZones {
@@ -25,21 +26,29 @@ impl WindowedZones {
         let Some(rows) = data.row_domain().exact_rows() else {
             return sliced;
         };
-        if window.end > rows
-            || source.zone_stat_cost() != Some(EvidenceCost::InMemory)
-            || sliced.row_domain() == field.row_domain()
-        {
+        if sliced.row_domain() == field.row_domain() {
             return sliced;
         }
-        Arc::new(Plan::zoned(
-            sliced,
-            Arc::new(Self {
-                source: Arc::clone(source),
-                window: window.clone(),
-                rows,
-                bounds: OnceLock::new(),
-            }),
-        ))
+        match Self::clipped(Arc::clone(source), rows, window) {
+            Some(zones) => Arc::new(Plan::zoned(sliced, zones)),
+            None => sliced,
+        }
+    }
+
+    pub(super) fn clipped(
+        source: Arc<dyn ZoneSource>,
+        rows: u64,
+        window: &Range<u64>,
+    ) -> Option<Arc<dyn ZoneSource>> {
+        if window.end > rows || source.zone_stat_cost() != Some(EvidenceCost::InMemory) {
+            return None;
+        }
+        Some(Arc::new(Self {
+            source,
+            window: window.clone(),
+            rows,
+            bounds: OnceLock::new(),
+        }))
     }
 }
 
@@ -54,6 +63,25 @@ impl ZoneSource for WindowedZones {
                 bounds.window(&self.window)
             })
             .clone()
+    }
+
+    fn zone_ranking_hints(
+        &self,
+        request: &MetadataRequest,
+        zones: &[usize],
+    ) -> Option<Vec<Option<Scalar>>> {
+        // Ask the source before touching bounds. A cold source must stay cold.
+        self.source.zone_ranking_hints(request, &[0])?;
+        let first = self
+            .source
+            .zone_bounds()
+            .overlapping(self.window.clone())
+            .next()?;
+        let parent = zones
+            .iter()
+            .map(|z| first.checked_add(*z))
+            .collect::<Option<Vec<_>>>()?;
+        self.source.zone_ranking_hints(request, &parent)
     }
 
     fn resident_zone_facts(

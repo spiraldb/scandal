@@ -1086,15 +1086,10 @@ impl ParquetRowGroupFieldSource {
         }
         let mut lowered = self.lower_single_field(field_id)?;
         if let Some(ref zones) = self.zone_source
-            && crate::stats::ParquetColumnZoneSource::available(zones, field_id)
+            && let Some(column) =
+                crate::stats::ParquetColumnZoneSource::new(Arc::clone(zones), field_id)
         {
-            lowered = Arc::new(Plan::zoned(
-                lowered,
-                Arc::new(crate::stats::ParquetColumnZoneSource::new(
-                    Arc::clone(zones),
-                    field_id,
-                )),
-            ));
+            lowered = Arc::new(Plan::zoned(lowered, Arc::new(column)));
         }
         let mut guard = self.cached_fields.write();
         let entry = guard
@@ -1359,21 +1354,17 @@ impl ParquetRowGroupFieldSource {
 }
 
 impl FieldSource for ParquetRowGroupFieldSource {
-    fn cached_field_facts(
+    fn field_zones(
         &self,
         input: &vortex_array::expr::BoundExpression,
-    ) -> Option<Arc<scandal::compile::evidence::ZoneFacts>> {
-        self.zone_source.as_ref()?.cached_page_facts(input)
-    }
-
-    fn resident_field_facts(
-        &self,
-        input: &vortex_array::expr::BoundExpression,
-    ) -> VortexResult<Option<Arc<scandal::compile::evidence::ZoneFacts>>> {
-        match &self.zone_source {
-            Some(source) => source.page_facts(input),
-            None => Ok(None),
-        }
+        rows: u64,
+    ) -> Option<Arc<dyn scandal::plan::ZoneSource>> {
+        let column = crate::stats::ParquetColumnZoneSource::for_input(
+            self.zone_source.as_ref()?,
+            input,
+            rows,
+        )?;
+        Some(Arc::new(column))
     }
 
     fn preview_reads(&self, field: FieldId, row_count: u64, rows: &RowSet) -> Option<ReadPreview> {

@@ -187,20 +187,17 @@ impl RowGroups {
         // Once a range has been published it cannot shrink. Worker evidence
         // narrows those rows without renumbering them.
         let filters = self.builder.page_filters.as_deref().unwrap_or_default();
-        let (candidate_rows, rg_zone_cache) = if refined || filters.is_empty() {
-            (None, Default::default())
+        let group = self.zones(rg_idx, metadata, schema);
+        let candidate_rows = if refined || filters.is_empty() {
+            None
         } else {
-            let zones = self.zones(rg_idx, metadata, schema);
-            let candidates = zones.prune_pages_sync(filters)?;
+            let candidates = group.prune_pages_sync(filters)?;
             if candidates.is_empty() {
                 return Ok(Arc::new(Plan::Empty {
                     dtype: schema.vortex_dtype().clone(),
                 }));
             }
-            (
-                (candidates.len() < rg_rows).then_some(candidates),
-                zones.shared_cache(),
-            )
+            (candidates.len() < rg_rows).then_some(candidates)
         };
         let compact = candidate_rows
             .as_ref()
@@ -253,15 +250,7 @@ impl RowGroups {
                 .map_or(0, |offsets| offsets[rg_idx] + win.start);
 
             let zones = need_evidence.then(|| {
-                let zones = ParquetZoneSource::new_for_windows_with_cache(
-                    rg_idx,
-                    slice::from_ref(&win),
-                    Arc::clone(metadata),
-                    (**schema).clone(),
-                    self.builder.session.clone(),
-                    Arc::clone(&self.bloom_store),
-                    rg_zone_cache.clone(),
-                );
+                let zones = group.window(win.clone());
                 Arc::new(if refined && let Some(pages) = &self.builder.pages {
                     zones.after_group(Arc::clone(&pages.offered))
                 } else {

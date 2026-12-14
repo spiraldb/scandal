@@ -13,7 +13,6 @@ use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData, ParquetMetaDataR
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet::schema::types::ColumnPath;
 use scandal::compile::ScanProgram;
-use scandal::compile::evidence::ZoneFacts;
 use scandal::format::{ScanRequirements, ZoneGrain};
 use scandal::io::{IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
 use scandal::kernel::ObjectLatencyProfile;
@@ -22,7 +21,7 @@ use scandal::operator::scan::{
 };
 use scandal::plan::{
     AggRequest, BoundExpression, ColMask, CompareOperator, DeleteSource, Emit, FieldId, FieldMask,
-    FieldSource, IoCx, MetadataRequest, Plan, RowSet, ValueBound, bound, col, dynamic,
+    FieldSource, IoCx, MetadataRequest, Plan, RowSet, ValueBound, ZoneSource, bound, col, dynamic,
 };
 use scandal::split::WindowedPlan;
 use scandal::{Splitter, SplitterProgress};
@@ -479,9 +478,9 @@ impl FieldSource for RankingFields {
     fn field_plans(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
         self.fields.field_plans(masks)
     }
-    fn cached_field_facts(&self, input: &BoundExpression) -> Option<Arc<ZoneFacts>> {
+    fn field_zones(&self, input: &BoundExpression, rows: u64) -> Option<Arc<dyn ZoneSource>> {
         self.requests.fetch_add(1, Ordering::Relaxed);
-        self.fields.cached_field_facts(input)
+        self.fields.field_zones(input, rows)
     }
 }
 

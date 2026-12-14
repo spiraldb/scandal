@@ -84,7 +84,10 @@ impl ZoneFacts {
         }
     }
 
-    pub(crate) fn window(&self, window: &Range<u64>) -> Self {
+    /// Rebase a contiguous interval within a validated physical partition.
+    /// Only whole zones retain exact extrema and counts.
+    #[must_use]
+    pub fn window(&self, window: &Range<u64>) -> Self {
         let bounds = self.bounds.window(window);
         let column = self.column.as_ref().map(|(input, stats)| {
             let selected = self

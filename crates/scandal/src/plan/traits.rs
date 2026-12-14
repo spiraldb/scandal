@@ -2686,20 +2686,25 @@ pub trait FieldSource: Send + Sync + fmt::Debug + 'static {
     fn dtype(&self) -> &DType;
     /// Build ONLY projected field plans lazily (strictly O(K), never O(N) on 10,000-column tables).
     fn field_plans(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>>;
-    /// Native facts from resident metadata, including paths inside packed
-    /// fields. Never lower a child. Include all ancestor nulls and retain
-    /// parent row coordinates. Repeated values cannot answer this question.
-    fn resident_field_facts(
-        &self,
-        _input: &BoundExpression,
-    ) -> VortexResult<Option<Arc<ZoneFacts>>> {
-        Ok(None)
+    /// The decoded field's partition over these parent rows. This is the
+    /// same source as on the field plan, addressed at its scalar root.
+    /// A format may expose it before lowering a child, including for a
+    /// packed path whose statistics include all ancestor nulls. Never
+    /// open a field, read validity or wait for metadata to answer this.
+    fn field_zones(&self, input: &BoundExpression, rows: u64) -> Option<Arc<dyn ZoneSource>> {
+        // physical_field excludes nullable parents. A separate validity
+        // lookup could discover a child just to ask an advisory question.
+        let field = FieldMaskOps::physical_field(input, self.dtype())?;
+        let plan = self.resident_field_plan(field)?;
+        if plan.dtype() != input.dtype()
+            || plan.row_domain().exact_rows() != Some(rows)
+            || !plan.proves_all_rows_visible()
+        {
+            return None;
+        }
+        Some(Arc::clone(plan.zone_partition()?.1))
     }
-    /// Advisory ranking may only reuse already converted facts. Never
-    /// discover fields, convert indexes or wait for a contended cache.
-    fn cached_field_facts(&self, _input: &BoundExpression) -> Option<Arc<ZoneFacts>> {
-        None
-    }
+
     /// A previously materialized, independently readable whole field for cost estimation.
     /// Never lower fields or wait on a contended cache here. Group-only fields must
     /// return `None`. The caller uses the same row coordinates as [`Self::field_plans`].

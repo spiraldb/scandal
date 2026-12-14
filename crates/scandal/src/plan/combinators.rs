@@ -553,6 +553,19 @@ impl FieldSource for RemapFieldSource {
         &self.table_dtype
     }
 
+    fn field_zones(&self, input: &BoundExpression, rows: u64) -> Option<Arc<dyn ZoneSource>> {
+        let field = FieldMaskOps::physical_field(input, &self.table_dtype)?;
+        let FieldMapping::Physical(id) = self.mappings.get(field.0)? else {
+            return None;
+        };
+        let dtype = self.physical_fields.dtype();
+        let physical = id.bind_input(dtype).ok()?;
+        if rows != self.row_count || dtype.is_nullable() || physical.dtype() != input.dtype() {
+            return None;
+        }
+        self.physical_fields.field_zones(&physical, rows)
+    }
+
     fn preview_reads(&self, field: FieldId, row_count: u64, rows: &RowSet) -> Option<ReadPreview> {
         if row_count != self.row_count {
             return None;

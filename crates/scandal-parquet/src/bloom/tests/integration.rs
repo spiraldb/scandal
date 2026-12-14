@@ -467,7 +467,7 @@ fn pruned_file_still_probes_the_original_row_groups() -> VortexResult<()> {
 }
 
 #[test]
-fn compacted_windows_share_a_filter_but_do_not_hide_read_errors() -> VortexResult<()> {
+fn sibling_windows_share_a_filter_but_do_not_hide_read_errors() -> VortexResult<()> {
     let file = BloomFile::write()?;
     let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
     let object = scheduler.register(ObjectSpec::new(
@@ -478,14 +478,14 @@ fn compacted_windows_share_a_filter_but_do_not_hide_read_errors() -> VortexResul
     ));
     let metadata = file.file.metadata();
     let store = Arc::new(ParquetBloomStore::new(object, Arc::clone(metadata)));
-    let zone = ParquetZoneSource::new_for_windows(
+    let group = ParquetZoneSource::new(
         1,
-        &[0..1, 2..4],
         Arc::clone(metadata),
         file.file.schema_map().clone(),
         ParquetSession::new(),
         store,
     );
+    let zone = group.window(0..3);
     let probe = |bytes: &Bytes, key| {
         let scope = scheduler.scope();
         let mut session = scope.session();
@@ -516,7 +516,9 @@ fn compacted_windows_share_a_filter_but_do_not_hide_read_errors() -> VortexResul
 
     // After group-level admission the page view cannot offer or replay the same proof.
     let predicate = file.k_eq(1);
-    let pages = zone.after_group(Arc::from([predicate.clone()]));
+    let sibling = group.window(1..4);
+    assert_eq!(sibling.index_cost(&predicate), Some(EvidenceCost::InMemory));
+    let pages = sibling.after_group(Arc::from([predicate.clone()]));
     assert!(pages.index_cost(&file.k_eq(2)).is_some());
     assert!(pages.index_cost(&predicate).is_none());
     let scope = scheduler.scope();
