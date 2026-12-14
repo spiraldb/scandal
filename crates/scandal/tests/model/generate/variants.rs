@@ -1,7 +1,8 @@
 //! Fixed-shape cases and the variants derived from each generated case.
 
 use super::super::{
-    Budget, Case, Column, Contract, Materialization, Node, Op, Predicate, Schedule, Type, Value,
+    Budget, Case, Column, Contract, Materialization, Node, Op, Operator, Predicate, Probe,
+    Schedule, Type, Value,
 };
 use super::{Choices, case};
 
@@ -35,6 +36,7 @@ pub fn flat(seed: u64) -> Case {
     c.plan = Node::leaf(n);
     c.split = None;
     c.aggregate = None;
+    c.operator = None;
     c.predicate = Predicate::Cmp(0, Op::Lt, Value::I32(4));
     c.projection = vec![1];
     c
@@ -50,6 +52,41 @@ pub fn variants(c: &Case) -> Vec<(&'static str, Case)> {
     reference.workers = 1;
     reference.reads = 1;
     let mut neighbor = c.clone();
+    if let Some(op) = &mut neighbor.operator {
+        // Sorted and random probes of the same keys, or a merge with zones.
+        let change = match op {
+            Operator::Probe {
+                kind, keys, order, ..
+            } => {
+                keys.sort_by(|a, b| super::super::oracle::key_cmp(*order, Some(a), Some(b)));
+                *kind = match *kind {
+                    Probe::Sorted { ordered, .. } => Probe::Keys { primary: ordered },
+                    Probe::Keys { primary } => Probe::Sorted {
+                        exclude: false,
+                        ordered: primary,
+                    },
+                    Probe::Rows => Probe::Rows,
+                };
+                "probe:kind"
+            }
+            Operator::Merge { .. } => {
+                neighbor.plan = c.plan.clone().runs(|run| match run.rows() {
+                    0 => run,
+                    _ => Node::Zoned {
+                        zones: vec![],
+                        child: Box::new(run),
+                    },
+                });
+                "merge:zoned"
+            }
+        };
+        reference.plan = c.plan.clone().runs(|run| Node::leaf(run.rows()));
+        return vec![
+            ("reference", reference),
+            (change, neighbor),
+            ("generated", c.clone()),
+        ];
+    }
     let change = match c.seed % 7 {
         0 if n > 0 => {
             neighbor.plan = Node::Zoned {
@@ -120,6 +157,14 @@ pub fn variants(c: &Case) -> Vec<(&'static str, Case)> {
 }
 
 impl Node {
+    /// Replace each merge run, or the whole plan of a probe.
+    fn runs(self, mut f: impl FnMut(Self) -> Self) -> Self {
+        match self {
+            Self::Partitions(runs) => Self::Partitions(runs.into_iter().map(f).collect()),
+            plan => f(plan),
+        }
+    }
+
     /// The same layout without query selections or stored deletes.
     pub(super) fn unrestricted(self) -> Self {
         match self {

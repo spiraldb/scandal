@@ -5,9 +5,11 @@ use super::{
     Predicate, Schedule, Type, VERSION,
 };
 
+use std::cell::Cell;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 
+mod keyed;
 mod table;
 mod variants;
 
@@ -24,6 +26,8 @@ pub use variants::variants;
 pub struct Choices(u64);
 
 thread_local! {
+    /// Set by a host that can drive probes and merges (the `merge` feature).
+    pub static OPERATORS: Cell<bool> = const { Cell::new(false) };
     /// Fuzzer bytes every stream reads in draw order while generating.
     static BYTES: RefCell<Option<VecDeque<u8>>> = const { RefCell::new(None) };
 }
@@ -101,6 +105,7 @@ struct Swarm {
     aggregate: bool,
     faults: bool,
     reuse: bool,
+    operator: bool,
 }
 
 impl Swarm {
@@ -143,6 +148,7 @@ impl Swarm {
             aggregate: c.flip(),
             faults: c.flip(),
             reuse: c.pick(4) == 0,
+            operator: c.pick(4) == 0,
         }
     }
 
@@ -297,7 +303,7 @@ pub fn case(seed: u64) -> Case {
     let pct = schedule.pick(4) != 0;
     let mut change_points: Vec<_> = (0..schedule.pick(4)).map(|_| schedule.pick(256)).collect();
     change_points.sort_unstable();
-    Case {
+    let mut case = Case {
         version: VERSION,
         seed,
         columns,
@@ -336,5 +342,13 @@ pub fn case(seed: u64) -> Case {
         faults,
         budget,
         reuse: swarm.reuse,
+        operator: None,
+    };
+    if swarm.operator && OPERATORS.get() {
+        let mut keys = Choices(seed ^ 0x6b65_7973);
+        keyed::operator(&mut case, &mut keys, |c, rows| {
+            swarm.node(c, rows, k + 1, 2)
+        });
     }
+    case
 }

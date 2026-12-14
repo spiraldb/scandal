@@ -11,11 +11,21 @@ use vortex_error::{VortexError, vortex_err};
 
 use super::super::generate::Choices;
 use super::super::{Budget, Check, Control, Finding, Kind};
-use super::{Action, Actor, Bell, Host, Observed, Read, State, Task};
+use super::{Action, Actor, Bell, Host, Observed, Read, ScanWorker, State, Task, Worker};
+
+impl Worker {
+    fn scan(&mut self) -> &mut ScanWorker {
+        match self {
+            Self::Scan(w) => w,
+            #[cfg(feature = "merge")]
+            Self::Op(_) => unreachable!("operators only poll"),
+        }
+    }
+}
 
 impl Host<'_> {
     /// A host stops driving a worker that reports an error.
-    fn failed(&mut self, id: usize, error: VortexError) -> Observed {
+    pub(super) fn failed(&mut self, id: usize, error: VortexError) -> Observed {
         self.actors.remove(&id);
         self.tasks.retain(|_, (issuer, _)| *issuer != id);
         self.failure.reported.get_or_insert(error.to_string());
@@ -24,20 +34,26 @@ impl Host<'_> {
 
     /// Called only after validating the exact action and its actor against enabled().
     pub(super) fn step(&mut self, action: Action) -> Check<Observed> {
-        let stopped =
-            self.stopped() || (self.current.as_ref()).is_some_and(|c| c.scan.is_cancelled());
+        let stopped = self.stopped()
+            || (self.current.as_ref())
+                .and_then(|c| c.scan.as_ref())
+                .is_some_and(|(s, _)| s.is_cancelled());
         match action {
+            #[cfg(feature = "merge")]
+            Action::Poll(id) if matches!(self.actors[&id].worker, Worker::Op(_)) => {
+                self.poll_op(id)
+            }
             Action::Poll(id) => {
                 let actor = self.actors.get_mut(&id).expect("enabled actor");
                 let polled = if self.case.schedule.offload {
-                    actor.worker.poll().map(|step| match step {
+                    actor.worker.scan().poll().map(|step| match step {
                         WorkerStep::Done => Ok(ScanWorkerProgress::Done),
                         WorkerStep::Blocked(wait) => Ok(ScanWorkerProgress::Blocked(wait)),
                         WorkerStep::Batch(batch) => Ok(ScanWorkerProgress::Batch(batch)),
                         WorkerStep::Compute(work) => Err(work),
                     })
                 } else {
-                    actor.worker.step().map(Ok)
+                    actor.worker.scan().step().map(Ok)
                 };
                 let step = match polled {
                     Err(error) => return Ok(self.failed(id, error)),
@@ -73,7 +89,7 @@ impl Host<'_> {
                             .as_ref()
                             .is_none_or(|a| a.partials.is_some());
                         if !self.cancelled && !streamed {
-                            let mut partial = actor.worker.take_accumulators()?;
+                            let mut partial = actor.worker.scan().take_accumulators()?;
                             self.accumulators.merge_from(&mut partial)?;
                         }
                         self.tasks.retain(|_, (issuer, _)| *issuer != id);
@@ -108,7 +124,7 @@ impl Host<'_> {
                 // A return may publish while parked. Keep the registration
                 // live until the worker's own wake is delivered.
                 let actor = self.actors.get_mut(&issuer).expect("live issuer");
-                match actor.worker.complete(result) {
+                match actor.worker.scan().complete(result) {
                     Ok(Some(batch)) => self.publish(batch),
                     Ok(None) => Ok(Observed::Ok),
                     Err(error) => Ok(self.failed(issuer, error)),
@@ -247,7 +263,7 @@ impl Host<'_> {
                 self.actors.insert(
                     id,
                     Actor {
-                        worker,
+                        worker: Worker::Scan(worker),
                         state: State::Ready,
                     },
                 );

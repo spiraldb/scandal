@@ -13,7 +13,7 @@ mod plan;
 pub use check::{Check, Finding, Kind, Output};
 pub use plan::{Node, Op, Predicate};
 
-pub const VERSION: u32 = 5;
+pub const VERSION: u32 = 6;
 pub const MAX_EVENTS: usize = 32_768;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -57,6 +57,52 @@ pub struct Case {
     /// Run the whole case a second time on the same scheduler and plans.
     #[serde(default)]
     pub reuse: bool,
+    /// Drive a probe or merge over the plan instead of a scan. Ignores the
+    /// predicate; always returns ordinals with the projection.
+    #[serde(default)]
+    pub operator: Option<Operator>,
+}
+
+/// The engine's `SortOrder` over one key column. Data the operator needs
+/// sorted is stored sorted by this order (see `operation::key_cmp`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KeyOrder {
+    pub descending: bool,
+    pub nulls_first: bool,
+    pub nan_eq: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Probe {
+    /// `SortedProbe`: semi-join, or anti-join complement; key-ordered or not.
+    Sorted { exclude: bool, ordered: bool },
+    /// `RandomProbe` scalar key waves, with the sort order as primary key.
+    Keys { primary: bool },
+    /// `RandomProbe` global row ids, the `I32` keys.
+    Rows,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum Operator {
+    /// Push `keys` in waves of `wave`, sorted by `order` for a sorted probe.
+    Probe {
+        kind: Probe,
+        column: usize,
+        order: KeyOrder,
+        keys: Vec<Value>,
+        wave: usize,
+    },
+    /// Merge the root partitions, each sorted by `column`, oldest first.
+    Merge {
+        column: usize,
+        order: KeyOrder,
+        /// `LastWriteWins` instead of `KeepAll`.
+        newest: bool,
+        /// Exact key spans over this many equal zones of each run.
+        zones: usize,
+    },
 }
 
 /// Host memory: the scheduler's in-flight byte window and, when bounded, a

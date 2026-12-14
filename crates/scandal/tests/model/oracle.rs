@@ -2,9 +2,32 @@
 use std::cmp::Ordering;
 
 use super::{
-    Case, Check, Control, Direction, Finding, Float, FloatOrder, Kind, Node, Op, Output, Predicate,
-    Value,
+    Case, Check, Control, Direction, Finding, Float, FloatOrder, KeyOrder, Kind, Node, Op, Output,
+    Predicate, Value,
 };
+
+/// Probe and merge order (vortex `SortOrder::cmp_f64_order`, `cmp_ord`):
+/// nulls first or last regardless of direction; floats with `-0 = +0` and
+/// every NaN equal and above all numbers; strings by bytes.
+pub fn key_cmp(o: KeyOrder, a: Option<&Value>, b: Option<&Value>) -> Ordering {
+    let (a, b) = match (a, b) {
+        (None, None) => return Ordering::Equal,
+        (None, Some(_)) => return [Ordering::Greater, Ordering::Less][usize::from(o.nulls_first)],
+        (Some(_), None) => return [Ordering::Less, Ordering::Greater][usize::from(o.nulls_first)],
+        (Some(a), Some(b)) => (a, b),
+    };
+    let asc = match (a, b) {
+        (Value::F64(Float(x)), Value::F64(Float(y))) => match (x.is_nan(), y.is_nan()) {
+            (true, true) => Ordering::Equal,
+            (true, false) => Ordering::Greater,
+            (false, true) => Ordering::Less,
+            _ if *x == 0.0 && *y == 0.0 => Ordering::Equal,
+            _ => x.total_cmp(y),
+        },
+        _ => a.cmp(b),
+    };
+    if o.descending { asc.reverse() } else { asc }
+}
 
 /// Compare under the host's float order (vortex `FloatOrder`). Integers and
 /// strings always use their natural (byte) order. For floats:

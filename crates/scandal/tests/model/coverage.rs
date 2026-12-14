@@ -4,8 +4,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Serialize;
 
 use super::host::{Action, Observed};
+use super::operation::key_eq;
+use super::oracle::key_cmp;
 use super::replay::Record;
-use super::{Budget, Case, Contract, Float, Node, Predicate, Value};
+use super::{Budget, Case, Contract, Float, Node, Operator, Predicate, Probe, Value};
 
 #[derive(Default, Debug, PartialEq, Eq)]
 pub struct Interactions {
@@ -196,6 +198,8 @@ fn features(c: &Case) -> BTreeSet<String> {
             seen.insert(format!("aggregate:{flag}={on}"));
         }
         seen.insert(format!("aggregate:int_sum={:?}", a.int_sum));
+    } else if let Some(op) = &c.operator {
+        seen.extend(operator(c, op));
     } else if c.split.is_none() {
         seen.insert("operation:scan".into());
     }
@@ -221,6 +225,8 @@ impl Counts {
                 "materialization",
                 "splits",
                 "cancel",
+                "probe:kind",
+                "merge:zoned",
             ]
             .into_iter()
             .map(|label| (label, 0))
@@ -293,6 +299,19 @@ impl Counts {
                 count(|e| e.observed == Some(Observed::Withheld)) > 0,
             ),
             ("reuse_sequential", record.case.reuse),
+            (
+                "operator_input",
+                count(|e| e.observed == Some(Observed::Input)) > 0,
+            ),
+            (
+                "operator_yield",
+                record.case.operator.is_some()
+                    && count(|e| e.observed == Some(Observed::Yield)) > 0,
+            ),
+            (
+                "merge_passthrough",
+                count(|e| matches!(e.observed, Some(Observed::Copied(_)))) > 0,
+            ),
             ("parked_retirement", seen.parked_retirement),
             ("retire_before_registration", seen.before_registration),
             ("replacement", seen.replaced),
@@ -319,4 +338,49 @@ impl Counts {
             *self.observed.entry(label).or_default() += usize::from(hit);
         }
     }
+}
+
+/// Operator kind, merge runs and policy, and where each probe key falls.
+fn operator(c: &Case, op: &Operator) -> Vec<String> {
+    let (column, order) = match op {
+        Operator::Probe { column, order, .. } | Operator::Merge { column, order, .. } => {
+            (*column, *order)
+        }
+    };
+    let (kind, keys) = match (op, &c.plan) {
+        (Operator::Merge { newest, .. }, Node::Partitions(runs)) => {
+            let empty = runs.iter().any(|r| r.rows() == 0);
+            return vec![
+                format!("merge:newest={newest}"),
+                format!("merge:runs={}", runs.len()),
+                format!("merge:empty_run={empty}"),
+            ];
+        }
+        (Operator::Probe { kind, keys, .. }, _) => (kind, keys),
+        _ => return vec![],
+    };
+    let name = format!("{kind:?}");
+    let mut seen = vec![format!(
+        "probe:{}",
+        &name[..name.find(' ').unwrap_or(name.len())]
+    )];
+    let cells = || c.columns[column].values.iter().flatten();
+    for key in keys.iter().filter(|_| *kind != Probe::Rows) {
+        let cmp = |v| key_cmp(order, Some(v), Some(key));
+        seen.push(
+            match () {
+                _ if cells().any(|v| key_eq(order.nan_eq, Some(v), key)) => "probe_key:present",
+                _ if cells().all(|v| cmp(v).is_lt()) => "probe_key:above_max",
+                _ if cells().all(|v| cmp(v).is_gt()) => "probe_key:below_min",
+                _ => "probe_key:absent",
+            }
+            .into(),
+        );
+    }
+    let duplicate = keys.windows(2).any(|p| p[0] == p[1]);
+    seen.push(format!(
+        "probe:keys={} duplicate={duplicate}",
+        keys.len().min(2)
+    ));
+    seen
 }

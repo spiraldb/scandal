@@ -101,7 +101,7 @@ pub(super) fn array(field: Field, cells: Vec<Option<Value>>) -> ArrayRef {
     }
 }
 
-pub(super) fn scalar(value: &Value) -> Scalar {
+pub(in super::super) fn scalar(value: &Value) -> Scalar {
     match value {
         Value::I32(x) => Scalar::from(*x),
         Value::F64(Float(x)) => Scalar::from(*x),

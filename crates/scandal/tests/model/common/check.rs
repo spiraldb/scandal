@@ -101,6 +101,29 @@ impl Case {
         {
             return Err(invalid("invalid or empty projection"));
         }
+        use super::Operator::{Merge, Probe};
+        let bad_op = match &self.operator {
+            None => false,
+            Some(Probe { column, .. } | Merge { column, .. }) if *column >= k => true,
+            Some(Probe {
+                kind,
+                column,
+                keys,
+                wave,
+                ..
+            }) => {
+                let ty =
+                    [self.columns[*column].ty, Type::I32][usize::from(*kind == super::Probe::Rows)];
+                !(1..=8).contains(wave) || keys.len() > 16 || keys.iter().any(|v| v.ty() != ty)
+            }
+            Some(Merge { zones, .. }) => {
+                *zones > 8 || !matches!(self.plan, super::Node::Partitions(_))
+            }
+        };
+        let fixed = !self.ordinal || self.address || self.split.is_some() || self.limit.is_some();
+        if self.operator.is_some() && (bad_op || fixed || !rows_out) {
+            return Err(invalid("invalid probe or merge"));
+        }
         let mut stack = vec![(&self.predicate, 1)];
         while let Some((predicate, depth)) = stack.pop() {
             let typed = match predicate {

@@ -72,10 +72,14 @@ impl Host<'_> {
         let Some(current) = self.current.take() else {
             return Ok(());
         };
-        let scan = &current.scan;
-        let drained = scan.is_drained();
+        // An operator learns of failure only from its own step.
+        let drained = match &current.scan {
+            Some((scan, _)) => scan.is_drained(),
+            None => Ok(true),
+        };
+        let cancelled = current.scan.as_ref().is_some_and(|(s, _)| s.is_cancelled());
         if self.cancelled {
-            if !scan.is_cancelled() || drained.is_ok() {
+            if !cancelled || drained.is_ok() {
                 return Err(Finding::new(Kind::Engine, "cancellation reported success"));
             }
         } else if self.case.contract == Contract::CancelAfterIssue {
@@ -115,9 +119,11 @@ impl Host<'_> {
                 format!("undrained I/O: {gauge:?}"),
             ));
         }
-        let t = scan.telemetry();
-        self.metadata.0 += t.nodes_answered_from_metadata;
-        self.metadata.1 += t.zones_answered_from_metadata;
+        if let Some((scan, _)) = &current.scan {
+            let t = scan.telemetry();
+            self.metadata.0 += t.nodes_answered_from_metadata;
+            self.metadata.1 += t.zones_answered_from_metadata;
+        }
         let stop = match (self.cancelled, &self.failure.reported) {
             (true, _) => Stop::Cancelled,
             (false, Some(_)) => Stop::Failed,
@@ -162,6 +168,12 @@ impl Host<'_> {
             .iter()
             .map(|s| s.stop)
             .find(|&s| s != Stop::Finished);
+        #[cfg(feature = "merge")]
+        if let Some(op) = &c.operator {
+            let rows = self.splits.pop().map(|s| s.rows).unwrap_or_default();
+            let stop = stop.unwrap_or(Stop::Finished);
+            return operation::check_keyed(c, op, &rows, &self.found, stop);
+        }
         if let Some(a) = &c.aggregate {
             // A stopped aggregate produces no total.
             if stop.is_some() {
