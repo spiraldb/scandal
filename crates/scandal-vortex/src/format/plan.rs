@@ -48,21 +48,27 @@ impl VortexFileNode {
         }
 
         let base_cx = self.lower_cx(object, params, io);
-        // Only the key whose order the host will visit can mandate cuts.
-        // Preparing it once also lets every view consult cached ranking hints.
-        let key_rows = params.order_key.and_then(|key| self.zone_len(key));
-        if let Some(key) = params.order_key
+        // Ordered readers require independently addressable key windows.
+        // For advisory ranking, let the core's bounded span cursor visit the
+        // warmed column directly, even when a zone spans several data chunks.
+        let key_rows = params.ordered_key.and_then(|key| self.zone_len(key));
+        if let Some(key) = params.ranking_key
             && let Some(field) = self.field_layout(key)
             && let Some(source) = VortexZoneSource::for_layout(&field, &base_cx)?
         {
             source.prepare_stats(io).await?;
+            let data =
+                self.lower_windows(base_cx.with_partitioned_struct(), pruned.windows, params)?;
+            return Ok((data, dyn_pruned));
         }
 
         if key_rows.is_none() && pruned.windows.len() == 1 && pruned.windows[0] == (0..full_rows) {
             let data = BUILTIN_LOWERERS
                 .lower(root, &base_cx)?
                 .with_file_deletes(params.deletes, 0)?;
-            if params.order_key.is_some() && params.static_conjuncts.is_empty() {
+            if (params.ordered_key.is_some() || params.ranking_key.is_some())
+                && params.static_conjuncts.is_empty()
+            {
                 let evidence = VortexFileZoneSource::new(
                     full_rows,
                     self.footer.statistics().cloned().map(Arc::new),
@@ -92,6 +98,16 @@ impl VortexFileNode {
             }
             morsels
         };
+        Ok((self.lower_windows(base_cx, morsels, params)?, dyn_pruned))
+    }
+
+    fn lower_windows(
+        &self,
+        base_cx: VortexLowerCx,
+        morsels: Vec<Range<u64>>,
+        params: &VortexScanParams<'_>,
+    ) -> VortexResult<Arc<Plan>> {
+        let root = self.footer.layout();
         let children = morsels
             .into_iter()
             .map(|win| {
@@ -102,7 +118,7 @@ impl VortexFileNode {
                     .with_file_deletes(params.deletes, first_row)
             })
             .collect::<VortexResult<Vec<_>>>()?;
-        Ok((self.concat(children)?, dyn_pruned))
+        self.concat(children)
     }
 
     /// Prunes zones with the open-time conjuncts, counting those the dynamic ones pruned.
@@ -117,7 +133,7 @@ impl VortexFileNode {
         let static_rows = if !has_dyn || params.static_conjuncts.is_empty() {
             full_rows
         } else {
-            let (windows, _) = VortexZonePruner::prune_windows_cached(
+            let windows = VortexZonePruner::prune_windows_cached(
                 &self.footer,
                 params.static_conjuncts,
                 &self.zone_segments,
@@ -142,7 +158,6 @@ impl VortexFileNode {
                 io,
             )
             .await?
-            .0
         };
         let rows = window_rows(&windows);
         let dynamic_zones_pruned = if has_dyn && static_rows > rows {

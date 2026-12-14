@@ -9,7 +9,6 @@ use std::sync::{Arc, OnceLock, Weak};
 use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxHashMap;
 use vortex_array::ArrayRef;
-use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::arrays::StructArray;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
@@ -20,7 +19,6 @@ use vortex_layout::layouts::chunked::ChunkedLayout;
 use vortex_layout::segments::SegmentSource;
 use vortex_layout::{DynLayout, LayoutId, LayoutRef};
 use vortex_mask::Mask;
-use vortex_scan::plan::Zoned as ScanZonedPlan;
 use vortex_session::VortexSession;
 
 use scandal::compile::ZoneStats;
@@ -481,7 +479,6 @@ type CachedMorselWindowsEntry = (
     Arc<[Range<u64>]>,
 );
 type CachedListElementsEntry = (LayoutRef, Option<Arc<SubtreeDemand>>, Weak<Plan>);
-type CachedZonedAggFnsEntry = (LayoutRef, Arc<[AggregateFnRef]>);
 
 /// Concurrent cache of decoded `ZonedLayout` statistics tables and extracted [`ZoneStats`]
 /// keyed by `(ObjectId, SegmentId)`.
@@ -693,7 +690,6 @@ pub struct VortexSharedState {
     slot_cache: RwLock<FxHashMap<(usize, usize), CachedSlotEntry>>,
     chunk_offsets: RwLock<FxHashMap<usize, CachedChunkOffsetsEntry>>,
     morsel_windows: RwLock<FxHashMap<MorselWindowsKey, CachedMorselWindowsEntry>>,
-    zoned_agg_fns: RwLock<FxHashMap<usize, CachedZonedAggFnsEntry>>,
     #[allow(clippy::mutable_key_type)]
     zone_proof_cache: RwLock<FxHashMap<(ObjectId, u32, ExactBoundExpr), Mask>>,
     decoded_segments: Arc<DecodedSegmentCache>,
@@ -741,7 +737,6 @@ impl VortexSharedState {
             slot_cache: RwLock::new(FxHashMap::default()),
             chunk_offsets: RwLock::new(FxHashMap::default()),
             morsel_windows: RwLock::new(FxHashMap::default()),
-            zoned_agg_fns: RwLock::new(FxHashMap::default()),
             zone_proof_cache: RwLock::new(FxHashMap::default()),
             decoded_segments: Arc::new(DecodedSegmentCache::new()),
             decoded_zone_stats: Arc::new(DecodedZoneStatsCache::new()),
@@ -1008,29 +1003,6 @@ impl VortexSharedState {
         Arc::clone(stored)
     }
 
-    /// Memoizes a `ZonedLayout`'s aggregate function list across morsels so `ZonedLowerer` never
-    /// allocates `layout.new_plan()` per morsel.
-    #[must_use]
-    pub fn get_or_init_zoned_agg_fns(&self, layout: &LayoutRef) -> Arc<[AggregateFnRef]> {
-        let key = Arc::as_ptr(layout) as *const () as usize;
-        if let Some((_, cached)) = self.zoned_agg_fns.read().get(&key) {
-            return Arc::clone(cached);
-        }
-        let agg_fns = layout
-            .new_plan()
-            .ok()
-            .and_then(|p| {
-                p.as_opt::<ScanZonedPlan>()
-                    .map(|z| Arc::clone(z.aggregate_fns()))
-            })
-            .unwrap_or_default();
-        let mut guard = self.zoned_agg_fns.write();
-        let (_, stored) = guard
-            .entry(key)
-            .or_insert_with(|| (Arc::clone(layout), Arc::clone(&agg_fns)));
-        Arc::clone(stored)
-    }
-
     /// Looks up a previously evaluated file-wide static zone proof mask by `(stats_seg_id, proof)` (`ObjectId(0)`).
     #[must_use]
     #[allow(clippy::mutable_key_type)]
@@ -1292,11 +1264,11 @@ impl VortexLowerCx {
         self
     }
 
-    /// Offsets and validity are physical metadata. For data layouts the
-    /// same layout demand determines evidence needs in both Vortex entry points.
+    /// Only physical metadata such as offsets and validity omits zone descriptors.
+    /// A narrowed projection can still supply evidence to a parent aggregate or filter.
     #[must_use]
     pub fn should_skip_zone_evidence(&self) -> bool {
-        self.skip_zone_evidence || self.demand().is_some_and(|demand| !demand.needs_evidence())
+        self.skip_zone_evidence
     }
 
     /// Attaches an optional `[lo..hi)` row window and shared state for morsel-partitioned lowering.

@@ -45,17 +45,11 @@ impl VortexZonePruner {
         session: &VortexSession,
         io: &mut IoCx<'_>,
     ) -> VortexResult<Vec<Range<u64>>> {
-        let (surviving, _) =
-            Self::prune_windows_cached(footer, conjuncts, preloaded, None, object_id, session, io)
-                .await?;
-        Ok(surviving)
+        Self::prune_windows_cached(footer, conjuncts, preloaded, None, object_id, session, io).await
     }
 
-    /// Evaluates `conjuncts` using an optional [`DecodedZoneStatsCache`] (populating it on miss),
-    /// returning `(surviving_windows, any_zone_satisfiable)`.
-    ///
-    /// Satisfaction is a hint about at least one surviving physical interval.
-    /// It never discharges the predicate across the whole scan.
+    /// Reject windows from cached or newly acquired facts. Skip satisfaction
+    /// proofs when the caller only consumes candidate rows.
     pub async fn prune_windows_cached(
         footer: &Footer,
         conjuncts: &[CompiledConjunct],
@@ -64,17 +58,32 @@ impl VortexZonePruner {
         object_id: ObjectId,
         session: &VortexSession,
         io: &mut IoCx<'_>,
-    ) -> VortexResult<(Vec<Range<u64>>, bool)> {
-        let (surviving, sat_cols) = Self::prune_windows_with_satisfiable_cols(
+    ) -> VortexResult<Vec<Range<u64>>> {
+        Self::evaluate::<false>(
             footer, conjuncts, preloaded, zone_cache, object_id, session, io,
         )
-        .await?;
-        Ok((surviving, !sat_cols.is_empty()))
+        .await
+        .map(|(windows, _)| windows)
     }
 
     /// Evaluates `conjuncts` using an optional [`DecodedZoneStatsCache`] (populating it on miss),
     /// returning `(surviving_windows, satisfiable_cols)`.
     pub async fn prune_windows_with_satisfiable_cols(
+        footer: &Footer,
+        conjuncts: &[CompiledConjunct],
+        preloaded: &FxHashMap<u32, BufferHandle>,
+        zone_cache: Option<&DecodedZoneStatsCache>,
+        object_id: ObjectId,
+        session: &VortexSession,
+        io: &mut IoCx<'_>,
+    ) -> VortexResult<(Vec<Range<u64>>, FxHashSet<FieldId>)> {
+        Self::evaluate::<true>(
+            footer, conjuncts, preloaded, zone_cache, object_id, session, io,
+        )
+        .await
+    }
+
+    async fn evaluate<const SATISFACTION: bool>(
         footer: &Footer,
         conjuncts: &[CompiledConjunct],
         preloaded: &FxHashMap<u32, BufferHandle>,
@@ -146,6 +155,9 @@ impl VortexZonePruner {
         // A zone proven true may have been eliminated by another conjunct
         // with different cuts. Only attribute satisfaction on surviving rows.
         let mut satisfiable = FxHashSet::default();
+        if !SATISFACTION {
+            return Ok((live.to_runs_vec(), satisfiable));
+        }
         for conjunct in conjuncts {
             if let Some(proof) = &conjunct.satisfy_proof
                 && let Some(proven) = maps.evaluate(proof, io, &mut exec_ctx).await?

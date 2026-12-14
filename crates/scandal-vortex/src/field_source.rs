@@ -121,7 +121,7 @@ impl FieldSource for VortexFieldSource {
     fn field_zones(&self, input: &BoundExpression, rows: u64) -> Option<Arc<dyn ZoneSource>> {
         // A custom lowerer can change the meaning of a child. Only the
         // built-in mapping can answer from descriptors before field lowering.
-        if !self.cx.registry().is_builtin() {
+        if self.cx.should_skip_zone_evidence() || !self.cx.registry().is_builtin() {
             return None;
         }
         let field = FieldMaskOps::physical_field(input, self.layout.dtype())?;

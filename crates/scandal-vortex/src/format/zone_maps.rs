@@ -16,6 +16,7 @@ use vortex_error::{VortexResult, vortex_err};
 use vortex_file::Footer;
 use vortex_layout::LayoutRef;
 use vortex_layout::layouts::flat::Flat;
+use vortex_layout::layouts::struct_::Struct;
 use vortex_layout::layouts::zoned::Zoned;
 use vortex_layout::segments::{SegmentId, SegmentSource};
 
@@ -64,7 +65,8 @@ impl VortexFileNode {
     pub(super) fn field_layout(&self, col: FieldId) -> Option<LayoutRef> {
         let root = self.footer.layout();
         if root.dtype().is_struct() {
-            root.slot(col.0 + 1).ok().flatten()
+            root.as_opt::<Struct>()?;
+            root.slot(col.0.checked_add(1)?).ok().flatten()
         } else {
             (col.0 == 0).then(|| Arc::clone(root))
         }

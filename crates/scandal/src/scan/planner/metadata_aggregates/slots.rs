@@ -182,6 +182,17 @@ impl AggregateInputs {
         self.partials.iter().any(|states| !states.is_empty())
     }
 
+    /// A row is still owed if any measure needs its input.
+    pub(in crate::scan) fn residual_rows(&self, active: &RowSet) -> RowSet {
+        if self.remaining.iter().any(|rows| rows.len() == active.len()) {
+            active.clone()
+        } else {
+            self.remaining
+                .iter()
+                .fold(RowSet::empty(), |acc, rows| acc.union(rows))
+        }
+    }
+
     /// Descend on the union. If all slots agree, a single ordinary row
     /// selection once again expresses every obligation.
     pub(in crate::scan) fn split(
@@ -189,13 +200,7 @@ impl AggregateInputs {
         active: &RowSet,
         demand: &mut ResidualAggregateRows,
     ) -> RowSet {
-        let union = if self.remaining.iter().any(|rows| rows.len() == active.len()) {
-            active.clone()
-        } else {
-            self.remaining
-                .iter()
-                .fold(RowSet::empty(), |acc, rows| acc.union(rows))
-        };
+        let union = self.residual_rows(active);
         demand.0 = self
             .remaining
             .iter()

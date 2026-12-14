@@ -316,7 +316,7 @@ impl VortexPlanBuilder {
         let surviving_windows = if conjuncts.is_empty() {
             vec![0..full_rows]
         } else {
-            let (wins, _) = VortexZonePruner::prune_windows_cached(
+            VortexZonePruner::prune_windows_cached(
                 &footer,
                 conjuncts,
                 &preloaded,
@@ -325,8 +325,7 @@ impl VortexPlanBuilder {
                 &self.session,
                 io,
             )
-            .await?;
-            wins
+            .await?
         };
 
         if surviving_windows.is_empty() {

@@ -377,11 +377,16 @@ impl<'a> ScanRun<'a> {
         } else {
             plan
         };
+        let ranked = request.hints.zone_order.is_some();
         let scan = Scan::builder_with_scheduler(
             plan,
             request,
             Arc::clone(&scheduler),
-            ScanOrder::RowOrdered,
+            if ranked {
+                ScanOrder::Unordered
+            } else {
+                ScanOrder::RowOrdered
+            },
         )?
         .with_session(session.clone())
         .start();
@@ -396,7 +401,7 @@ impl<'a> ScanRun<'a> {
                     );
                     // One ordered worker. The already returned window keeps
                     // its original bound, later windows must see the update.
-                    if case == Case::Tighten && got.len() as u64 == windows[0] {
+                    if !ranked && case == Case::Tighten && got.len() as u64 == windows[0] {
                         limit.store(33_001, Ordering::Relaxed);
                     }
                 }
@@ -423,6 +428,10 @@ impl<'a> ScanRun<'a> {
                 }
             }
         }
+        if ranked {
+            assert_eq!(got.first(), Some(&32_768));
+            got.sort_unstable();
+        }
         let expected = rows
             .clone()
             .filter(|&row| {
@@ -430,7 +439,7 @@ impl<'a> ScanRun<'a> {
                 match case {
                     Case::Cross => b(i) < i,
                     Case::Sparse => sparse.contains(&row),
-                    Case::Tighten => row < rows.start + windows[0] || i < 33_001,
+                    Case::Tighten => ranked || row < rows.start + windows[0] || i < 33_001,
                     _ => i >= 21_017 && b(i) >= 9_001,
                 }
             })

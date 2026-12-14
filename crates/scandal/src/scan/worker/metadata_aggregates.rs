@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::compile::program::PartialMergeStrategy;
+use crate::kernel::zone_set::ZoneSet;
 use crate::plan::SumBounds;
 use crate::scan::group_by::build_zone_group_batch;
 use crate::scan::planner::metadata_aggregates::{
@@ -113,8 +114,6 @@ impl ScanWorker {
         let live_count = decision.live_zones.count() as u64;
         let requests = program.aggregates();
         let demand = &mut subtree.subtree_context.residual_aggregate_rows;
-        let mut reduction = None;
-        let mut consumed_zone_count = 0;
         let measures = MeasureRequests::select(requests, |slot| {
             demand.outstanding(slot)
                 && self
@@ -159,19 +158,23 @@ impl ScanWorker {
                 );
                 self.reduce_ready(&position, None, |state, _| state.merge_partials(&inputs))?;
                 let residual_rows = inputs.split(&decision.candidate_rows, demand);
-                consumed_zone_count = live_count
-                    - crate::kernel::zone_set::ZoneSet::touched(bounds, &residual_rows).count()
-                        as u64;
-                reduction = Some(ZoneAggregateResult {
+                self.record_zone_reduction(bounds, live_count, &residual_rows);
+                return Ok(Some(ZoneAggregateResult {
                     batch: None,
                     residual_rows,
-                });
+                }));
             }
         }
-        self.stats.zones_answered_from_metadata += consumed_zone_count;
-        self.stats.zones_with_residual_rows += live_count - consumed_zone_count;
+        // A declined probe leaves every obligation with the child. Its
+        // field partitions may answer the same rows after filtering.
+        Ok(None)
+    }
+
+    fn record_zone_reduction(&mut self, bounds: &ZoneBounds, live: u64, residual: &RowSet) {
+        let pending = ZoneSet::touched(bounds, residual).count() as u64;
+        self.stats.zones_answered_from_metadata += live - pending;
+        self.stats.zones_with_residual_rows += pending;
         self.flush_telemetry();
-        Ok(reduction)
     }
 
     /// Root and field-level grouping consume the same column order. Only
@@ -275,10 +278,10 @@ impl ScanWorker {
             let physical_rows = morsel
                 .plan
                 .require_exact_physical_rows("field aggregates")?;
-            for slot in fields.counts {
+            for &slot in &fields.counts {
                 inputs.count(slot);
             }
-            for field in fields.batches {
+            for field in &fields.batches {
                 if field
                     .slots
                     .iter()
@@ -302,8 +305,8 @@ impl ScanWorker {
                 else {
                     continue;
                 };
-                for ((slot, request), column) in
-                    field.slots.into_iter().zip(&field.requests).zip(columns)
+                for ((&slot, request), column) in
+                    field.slots.iter().zip(&field.requests).zip(columns)
                 {
                     if column.iter().any(Option::is_some) {
                         let permission = self.merge_permission(
@@ -320,6 +323,16 @@ impl ScanWorker {
                         inputs.offer(slot, &coverage, column, permission);
                     }
                 }
+            }
+            // Count each live zone once across measures. Differently cut
+            // fields have no common ordinal, but still reduce independently.
+            if let Some(bounds) = fields.common_bounds(requests.len())
+                && bounds.covers(physical_rows)
+                && (inputs.complete() || !self.planner.has_any_dynamic_conjunct())
+            {
+                let live = ZoneSet::touched(bounds, &morsel.live_rows).count() as u64;
+                let residual = inputs.residual_rows(&morsel.live_rows);
+                self.record_zone_reduction(bounds, live, &residual);
             }
         }
         if !inputs.complete() {

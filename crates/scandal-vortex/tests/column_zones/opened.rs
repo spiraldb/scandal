@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
+use scandal::format::ZoneRankingHint;
 use scandal::io::{ObjectIdentity, ObjectSpec};
 use scandal::operator::scan::ScanRequest;
 use scandal::plan::{FieldId, IoCx, Plan};
@@ -36,6 +37,21 @@ pub(super) async fn check_opened(
     )
     .await?;
     assert_eq!(node.zone_segments().len(), 2);
+
+    // The best surviving key zone [32768, 40960) crosses a physical
+    // chunk cut at 36864. Its two halves must remain one ranked span.
+    let run = ScanRun::new(session, footer, bytes, spec.clone())?;
+    run.limit.store(40_000, Ordering::Relaxed);
+    let mut request = Case::Tighten.request(footer.dtype(), &run.limit)?;
+    request.requirements.dynamic_zone_cols = request.dynamic_filter_columns();
+    request.hints.zone_order = Some(ZoneRankingHint {
+        column: FieldId(0),
+        descending: true,
+        nulls_first: false,
+    });
+    let plan = run.open_plan(&node, &request).await?;
+    assert!(matches!(plan.as_ref(), Plan::Struct { .. }));
+    run.check(plan, request, Split::Warm, Case::Tighten, 0..40_000, &[])?;
 
     for case in [
         Case::Independent,

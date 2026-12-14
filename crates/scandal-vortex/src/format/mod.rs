@@ -248,7 +248,8 @@ pub struct VortexScanParams<'a> {
     prefer_natural_chunks: bool,
     /// A key whose native zones drive the visit order. Other predicates
     /// may narrow rows but cannot choose unrelated work boundaries.
-    order_key: Option<FieldId>,
+    ordered_key: Option<FieldId>,
+    ranking_key: Option<FieldId>,
     /// Workers that will scan the plan concurrently.
     expected_workers: usize,
     /// Rows deleted from the file, in file row ordinals, applied to each planned window.
@@ -261,12 +262,11 @@ impl<'a> VortexScanParams<'a> {
     #[must_use]
     pub fn for_request(request: &'a ExpansionRequest, dtype: &DType) -> Self {
         let (requirements, hints) = (request.requirements(), request.hints());
-        let order_key = requirements.ordered.map(|order| order.column).or_else(|| {
-            hints
-                .zone_order
-                .filter(|_| request.ranks_dynamic_zones())
-                .map(|hint| hint.column)
-        });
+        let ordered_key = requirements.ordered.map(|order| order.column);
+        let ranking_key = hints
+            .zone_order
+            .filter(|_| ordered_key.is_none() && request.ranks_dynamic_zones())
+            .map(|hint| hint.column);
         let prune = request.allows_open_pruning();
         Self {
             static_conjuncts: if prune {
@@ -278,8 +278,9 @@ impl<'a> VortexScanParams<'a> {
             has_open_dynamic_conjuncts: prune && request.has_open_dynamic_conjuncts(),
             demand: Some(request.demand_for(dtype)),
             target_morsel_rows: hints.target_morsel_rows,
-            prefer_natural_chunks: hints.target_morsel_rows.is_none() && order_key.is_none(),
-            order_key,
+            prefer_natural_chunks: hints.target_morsel_rows.is_none() && ordered_key.is_none(),
+            ordered_key,
+            ranking_key,
             expected_workers: hints.expected_workers,
             deletes: request.deletes(),
         }

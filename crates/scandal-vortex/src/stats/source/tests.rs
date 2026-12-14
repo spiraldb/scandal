@@ -242,7 +242,11 @@ fn static_proof_slices_and_dynamic_cutoffs_use_physical_maxima() -> VortexResult
     let mut session = scope.session();
     let mut io = IoCx::new(&scope, &mut session);
     let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
-    let maximum = max(request.input.as_ref().unwrap(), EvidenceEvaluator::default_session()).unwrap();
+    let maximum = max(
+        request.input.as_ref().unwrap(),
+        EvidenceEvaluator::default_session(),
+    )
+    .unwrap();
     let fixed = lt(maximum.clone(), lit(8_i64));
     let cutoff = Arc::new(AtomicI64::new(8));
     let current = Arc::clone(&cutoff);
@@ -255,17 +259,22 @@ fn static_proof_slices_and_dynamic_cutoffs_use_physical_maxima() -> VortexResult
     );
 
     // A local evaluation may not seed the physical cache.
-    let mask = EvidenceEvaluator::eval_proof_now(&fixed, view.as_ref(), &bounds, &mut io, &mut ctx).unwrap()?;
+    let mask = EvidenceEvaluator::eval_proof_now(&fixed, view.as_ref(), &bounds, &mut io, &mut ctx)
+        .unwrap()?;
     assert_eq!(std::array::from_fn(|z| mask.value(z)), [true, false, false]);
     assert!(root.try_cached_proof(&fixed, &root.zone_bounds()).is_none());
-    EvidenceEvaluator::eval_proof_now(&fixed, &root, &root.zone_bounds(), &mut io, &mut ctx).unwrap()?;
+    EvidenceEvaluator::eval_proof_now(&fixed, &root, &root.zone_bounds(), &mut io, &mut ctx)
+        .unwrap()?;
     let cached = view.try_cached_proof(&fixed, &bounds).unwrap();
-    assert_eq!(std::array::from_fn(|z| cached.value(z)), [true, false, false]);
+    assert_eq!(
+        std::array::from_fn(|z| cached.value(z)),
+        [true, false, false]
+    );
     for (value, expected) in [(8, [true, false, false]), (12, [true, true, false])] {
         cutoff.store(value, Ordering::Relaxed);
-        let mask = EvidenceEvaluator::eval_proof_now(
-            &dynamic, view.as_ref(), &bounds, &mut io, &mut ctx,
-        ).unwrap()?;
+        let mask =
+            EvidenceEvaluator::eval_proof_now(&dynamic, view.as_ref(), &bounds, &mut io, &mut ctx)
+                .unwrap()?;
         assert_eq!(std::array::from_fn(|z| mask.value(z)), expected);
         assert!(view.try_cached_proof(&dynamic, &bounds).is_none());
     }
