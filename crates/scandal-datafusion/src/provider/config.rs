@@ -1,0 +1,150 @@
+//! Distribution-specific reader options layered on the execution config.
+use std::ops::{Deref, DerefMut};
+use std::sync::Arc;
+
+use arrow_schema::SchemaRef;
+use scandal::ScanKvCache;
+use scandal::io::{CoalesceConfig, IoLimits};
+use scandal::plan::SortOrder;
+use scandal_datafusion_adapter::ScandalTableConfig as ExecutionConfig;
+use scandal_tokio::ScanRuntime;
+use vortex_session::VortexSession;
+
+use crate::VortexZoneBloomIndex;
+use crate::expressions::VortexExpressions;
+
+#[must_use]
+pub fn default_scandal_session() -> VortexSession {
+    let session = scandal_datafusion_adapter::default_scandal_session();
+    scandal_datafusion_adapter::convert::install(&session, VortexExpressions);
+    session
+}
+
+/// Execution settings plus options for the bundled readers.
+#[derive(Clone, Debug, Default)]
+pub struct ScandalTableConfig {
+    execution: ExecutionConfig,
+    #[cfg(feature = "duckdb")]
+    pub duckdb_table: Option<String>,
+}
+
+impl Deref for ScandalTableConfig {
+    type Target = ExecutionConfig;
+    fn deref(&self) -> &ExecutionConfig {
+        &self.execution
+    }
+}
+
+impl DerefMut for ScandalTableConfig {
+    fn deref_mut(&mut self) -> &mut ExecutionConfig {
+        &mut self.execution
+    }
+}
+
+impl From<ScandalTableConfig> for ExecutionConfig {
+    fn from(config: ScandalTableConfig) -> Self {
+        let session = config.session();
+        config.execution.with_vortex_session(session)
+    }
+}
+
+impl From<ExecutionConfig> for ScandalTableConfig {
+    fn from(execution: ExecutionConfig) -> Self {
+        Self {
+            execution,
+            ..Self::default()
+        }
+    }
+}
+
+impl ScandalTableConfig {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[must_use]
+    pub fn session(&self) -> VortexSession {
+        let session = self.execution.session();
+        scandal_datafusion_adapter::convert::install(&session, VortexExpressions);
+        session
+    }
+
+    #[must_use]
+    pub fn with_vortex_bloom_index(mut self, index: Arc<VortexZoneBloomIndex>) -> Self {
+        self.execution = self.execution.with_membership_index(index);
+        self
+    }
+
+    #[must_use]
+    pub fn with_segment_budget_bytes(mut self, bytes: usize) -> Self {
+        self.execution = self.execution.with_segment_budget_bytes(bytes);
+        self
+    }
+
+    #[must_use]
+    pub fn with_coalesce(mut self, coalesce: CoalesceConfig) -> Self {
+        self.execution = self.execution.with_coalesce(coalesce);
+        self
+    }
+
+    #[must_use]
+    pub fn with_io_limits(mut self, limits: IoLimits) -> Self {
+        self.execution = self.execution.with_io_limits(limits);
+        self
+    }
+
+    #[must_use]
+    pub fn with_target_morsel_rows(mut self, rows: u64) -> Self {
+        self.execution = self.execution.with_target_morsel_rows(rows);
+        self
+    }
+
+    #[must_use]
+    pub fn with_arrow_schema(mut self, schema: SchemaRef) -> Self {
+        self.execution = self.execution.with_arrow_schema(schema);
+        self
+    }
+
+    #[must_use]
+    pub fn with_vortex_session(mut self, session: VortexSession) -> Self {
+        self.execution = self.execution.with_vortex_session(session);
+        self
+    }
+
+    #[must_use]
+    pub fn with_cache_metadata(mut self, cache_metadata: bool) -> Self {
+        self.execution = self.execution.with_cache_metadata(cache_metadata);
+        self
+    }
+
+    #[must_use]
+    pub fn with_sort_order(mut self, col_name: impl Into<String>, order: SortOrder) -> Self {
+        self.execution = self.execution.with_sort_order(col_name, order);
+        self
+    }
+
+    #[must_use]
+    pub fn with_exact_lazy_schema(mut self, exact: bool) -> Self {
+        self.execution = self.execution.with_exact_lazy_schema(exact);
+        self
+    }
+
+    #[must_use]
+    pub fn with_lazy_footer_concurrency(mut self, concurrency: usize) -> Self {
+        self.execution = self.execution.with_lazy_footer_concurrency(concurrency);
+        self
+    }
+
+    #[must_use]
+    pub fn with_runtime(mut self, runtime: Arc<ScanRuntime>) -> Self {
+        self.execution = self.execution.with_runtime(runtime);
+        self
+    }
+
+    #[must_use]
+    pub fn with_kv_cache(mut self, kv_cache: Arc<ScanKvCache>) -> Self {
+        self.execution = self.execution.with_kv_cache(kv_cache);
+        self
+    }
+}

@@ -15,7 +15,7 @@ scandal-vortex = { workspace = true, features = ["probe", "merge"] }
 scandal-parquet = { workspace = true }
 scandal-iceberg = { workspace = true }
 scandal-datafusion = { workspace = true, features = ["probe", "duckdb"] }
-datafusion = { workspace = true, features = ["sql", "string_expressions"] }
+datafusion = { workspace = true, features = ["sql", "string_expressions", "parquet"] }
 vortex-datafusion = { workspace = true }
 arrow-array = { workspace = true }
 arrow-buffer = { workspace = true }

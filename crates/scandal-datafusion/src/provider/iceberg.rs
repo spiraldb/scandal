@@ -6,19 +6,24 @@ use std::sync::Arc;
 use datafusion::common::{DataFusionError, Result as DFResult};
 use futures::{StreamExt, TryStreamExt, stream};
 use object_store::ObjectStore;
-use rustc_hash::FxHashMap;
+
 use scandal::format::FileFormat;
 use scandal::plan::{LazyNode, Plan};
 use scandal_iceberg::IcebergTable;
 use vortex_arrow::ArrowSessionExt;
 
-use super::register::exposed_schema;
-use super::table::{LiveRows, join_format_names};
 use super::{
     ScandalObjectEntry, ScandalStorage, ScandalTable, ScandalTableConfig, ScandalTableProvider,
-    extract_file_int_bounds, resolve_entry_size, vortex_to_df_err,
 };
 use crate::IcebergPartitionEntry;
+use scandal_datafusion_adapter::provider::{
+    ScandalTableProvider as Provider, exposed_schema, join_format_names, resolve_entry_size,
+};
+use vortex_error::VortexError;
+
+fn vortex_to_df_err(err: VortexError) -> DataFusionError {
+    DataFusionError::External(Box::new(err))
+}
 
 // Resolve in place so a slow HEAD neither blocks later requests nor reorders the manifest.
 async fn resolve_data_files<F>(
@@ -51,7 +56,7 @@ impl ScandalTableProvider {
     /// adapter does not handle column renames or reuse of a name for a different field ID.
     ///
     /// Registration issues HEAD for every data file missing a size or revision, even if a
-    /// later scan prunes that file. [`ScandalTableConfig::lazy_footer_concurrency`] limits
+    /// later scan prunes that file. [`ScandalTableConfig::with_lazy_footer_concurrency`] limits
     /// these requests. Supplying the table schema avoids opening the first file's footer
     /// and is required for an empty table. Scans read deletion vectors only for kept files.
     pub async fn try_from_iceberg_partitions(
@@ -81,8 +86,8 @@ impl ScandalTableProvider {
                 .iter()
                 .filter_map(IcebergPartitionEntry::deletes_object)
                 .collect(),
-        );
-        let storage = storage.bind(config.runtime.as_ref());
+        )
+        .map_err(vortex_to_df_err)?;
 
         let dtype = match &config.arrow_schema {
             Some(schema) => session
@@ -90,12 +95,8 @@ impl ScandalTableProvider {
                 .from_arrow_schema(schema)
                 .map_err(vortex_to_df_err)?,
             // The first data file says what the table holds.
-            None => match formats.first().zip(storage.object_specs().next()) {
-                Some((format, object)) => {
-                    let _rt_guard = config.runtime.as_ref().map(|rt| rt.acquire_io_guard());
-                    let io = storage.io(&config, config.effective_coalesce(&storage));
-                    io.open(format.as_ref(), object).await?.dtype().clone()
-                }
+            None => match formats.first() {
+                Some(format) => storage.infer_dtype(format.as_ref(), &config).await?,
                 None => {
                     return Err(DataFusionError::Plan(
                         "an Iceberg table with no data files needs its schema".to_string(),
@@ -122,29 +123,12 @@ impl ScandalTableProvider {
         let node: Arc<dyn LazyNode> =
             Arc::new(IcebergTable::try_new(dtype, files).map_err(vortex_to_df_err)?);
 
-        let live = node.live_row_count();
-        let file_int_bounds = if config.cache_metadata {
-            extract_file_int_bounds(schema.as_ref(), std::slice::from_ref(&node))
-        } else {
-            Arc::new(FxHashMap::default())
-        };
-        let table = ScandalTable::from_metadata(Arc::new(Plan::Lazy(Arc::clone(&node))))
-            .with_formats(format_names)
-            .with_deletes(
-                config.has_deletes || has_deletion_vectors || node.may_have_deletes(live),
-            );
-        Ok(Self {
-            table,
-            total_bytes: storage.total_bytes(),
-            storage,
-            schema,
-            total_rows: live.unwrap_or_else(|| node.row_domain().estimated_rows()),
-            rows_exact: live.is_some(),
-            lazy_files: false,
-            file_int_bounds,
-            vortex_session: session,
-            config,
-        })
+        let mut table =
+            ScandalTable::from_metadata(Arc::new(Plan::Lazy(node)))?.with_formats(format_names);
+        if config.has_deletes || has_deletion_vectors {
+            table = table.with_deletes(true);
+        }
+        Provider::try_from_root(table, storage, schema, config.into()).map(Self)
     }
 }
 

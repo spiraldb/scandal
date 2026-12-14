@@ -74,6 +74,10 @@ impl IcebergTable {
 }
 
 impl LazyNode for IcebergTable {
+    fn is_reusable_metadata(&self) -> bool {
+        self.files.require_restartable().is_ok()
+    }
+
     fn resident_plan(&self) -> Option<&Arc<Plan>> {
         Some(&self.files)
     }

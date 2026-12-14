@@ -1,0 +1,240 @@
+//! Execution resources and policies for a DataFusion scan.
+
+use std::sync::Arc;
+
+use arrow_schema::SchemaRef;
+use scandal::ScanKvCache;
+use scandal::budget::SegmentBudget;
+use scandal::compile::EvidenceEvaluator;
+use scandal::io::{CoalesceConfig, IoLimits};
+use scandal::plan::SortOrder;
+use scandal_tokio::ScanRuntime;
+use vortex::VortexSessionDefault;
+use vortex_session::VortexSession;
+
+use super::ScandalStorage;
+
+/// Default array, expression, extension and statistics registries.
+/// Applications may supply additional encodings through a custom session.
+#[must_use]
+pub fn default_scandal_session() -> VortexSession {
+    let session = VortexSession::default();
+    vortex_temporal::initialize(&session);
+    vortex_parquet_variant::initialize(&session);
+    vortex_uuid::initialize(&session);
+    EvidenceEvaluator::register_rules(&session);
+    session
+}
+
+/// Execution, memory-budget, and I/O coalescing configuration for [`super::ScandalTableProvider`].
+#[derive(Clone, Debug)]
+pub struct ScandalTableConfig {
+    /// Optional per-scan `SegmentBudget` byte cap (`None` runs unbounded).
+    pub segment_budget_bytes: Option<usize>,
+    /// Optional explicit coalescing window (`None` selects `CoalesceConfig::nvme()` on local NVMe
+    /// `pread` and `256 KiB / 16 MiB / 64 KiB` BDP-calibrated coalescing on `ObjectStore`).
+    pub coalesce: Option<CoalesceConfig>,
+    /// Optional explicit `IoScheduler` bandwidth-delay-product and concurrency limits (`None`
+    /// auto-selects based on local vs remote storage).
+    pub io_limits: Option<IoLimits>,
+    /// Optional intra-file morsel row target (`None` uses format/storage-appropriate defaults).
+    pub target_morsel_rows: Option<u64>,
+    /// Optional explicit Arrow table schema override (e.g. preserving `Utf8` vs `Utf8View`).
+    pub arrow_schema: Option<SchemaRef>,
+    /// Optional custom `VortexSession` (defaults to [`default_scandal_session()`]).
+    pub vortex_session: Option<VortexSession>,
+    /// Whether to reuse parsed file footers & zone indexes cached at table registration (`true`
+    /// by default).
+    pub cache_metadata: bool,
+    /// Declared physical sort order `(column_name, SortOrder)` for sorted tables (enables
+    /// `SortedProbeJoinRule` semi/anti-join pushdown).
+    pub sort_order: Vec<(String, SortOrder)>,
+    /// Maximum concurrent `Plan::Lazy` footer expansions when scanning lazy small-file tables (`32` default).
+    pub lazy_footer_concurrency: usize,
+    /// Require the declared Vortex type for every lazy file. See [`Self::with_exact_lazy_schema`].
+    pub exact_lazy_schema: bool,
+    /// Optional shared process-wide [`ScanRuntime`] coordinating `SegmentBudget`, `IoScheduler`,
+    /// `S3FifoCache`, and `SharedIoPump` across concurrent scans and DataFusion `MemoryPool`s.
+    pub runtime: Option<Arc<ScanRuntime>>,
+    /// Whether any inspected table/partition carries committed row-level delete vectors.
+    pub has_deletes: bool,
+    /// Optional membership index for the table snapshot (`RuntimeBloomFilterPushdown`).
+    pub membership_index: Option<Arc<dyn crate::rules::MembershipIndex>>,
+    /// Optional pluggable scan result KV cache forwarded directly to core `scandal`.
+    pub kv_cache: Option<Arc<ScanKvCache>>,
+}
+
+impl Default for ScandalTableConfig {
+    fn default() -> Self {
+        Self {
+            segment_budget_bytes: None,
+            coalesce: None,
+            io_limits: None,
+            target_morsel_rows: None,
+            arrow_schema: None,
+            vortex_session: None,
+            cache_metadata: true,
+            sort_order: Vec::new(),
+            lazy_footer_concurrency: 32,
+            exact_lazy_schema: false,
+            runtime: None,
+
+            has_deletes: false,
+            membership_index: None,
+            kv_cache: None,
+        }
+    }
+}
+
+impl ScandalTableConfig {
+    /// Creates a default [`ScandalTableConfig`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets a per-scan `SegmentBudget` byte cap.
+    #[must_use]
+    pub const fn with_segment_budget_bytes(mut self, bytes: usize) -> Self {
+        self.segment_budget_bytes = Some(bytes);
+        self
+    }
+
+    /// Overrides the physical range coalescing configuration.
+    #[must_use]
+    pub const fn with_coalesce(mut self, coalesce: CoalesceConfig) -> Self {
+        self.coalesce = Some(coalesce);
+        self
+    }
+
+    /// Overrides `IoScheduler` in-flight byte and concurrency limits.
+    #[must_use]
+    pub const fn with_io_limits(mut self, limits: IoLimits) -> Self {
+        self.io_limits = Some(limits);
+        self
+    }
+
+    /// Overrides the intra-file morsel target row count.
+    #[must_use]
+    pub const fn with_target_morsel_rows(mut self, rows: u64) -> Self {
+        self.target_morsel_rows = Some(rows);
+        self
+    }
+
+    /// Overrides the exposed Arrow [`SchemaRef`].
+    #[must_use]
+    pub fn with_arrow_schema(mut self, schema: SchemaRef) -> Self {
+        self.arrow_schema = Some(schema);
+        self
+    }
+
+    /// Overrides the `VortexSession` used for arrays, expressions and extensions.
+    #[must_use]
+    pub fn with_vortex_session(mut self, session: VortexSession) -> Self {
+        self.vortex_session = Some(session);
+        self
+    }
+
+    /// Controls whether parsed file footers & zone indexes are reused across queries (`true` default).
+    #[must_use]
+    pub const fn with_cache_metadata(mut self, cache_metadata: bool) -> Self {
+        self.cache_metadata = cache_metadata;
+        self
+    }
+
+    /// Declares a physical sort column `(col_name, order)` on the backing files (enables
+    /// `SortedProbeJoinRule` rewrite of `HashJoinExec(LeftSemi | LeftAnti)` onto `SortedProbe`).
+    #[must_use]
+    pub fn with_sort_order(mut self, col_name: impl Into<String>, order: SortOrder) -> Self {
+        self.sort_order.push((col_name.into(), order));
+        self
+    }
+
+    /// Require each lazy file to match the declared Vortex type exactly.
+    /// By default a worker can resolve compatible schema differences when it
+    /// opens a file. Strictness does not change when files are discovered.
+    #[must_use]
+    pub const fn with_exact_lazy_schema(mut self, exact: bool) -> Self {
+        self.exact_lazy_schema = exact;
+        self
+    }
+
+    /// Overrides the bounded concurrency cap for `Plan::Lazy` small-file footer expansion (`32` default).
+    #[must_use]
+    pub const fn with_lazy_footer_concurrency(mut self, concurrency: usize) -> Self {
+        self.lazy_footer_concurrency = if concurrency == 0 { 1 } else { concurrency };
+        self
+    }
+
+    /// Attaches a shared [`ScanRuntime`] (inheriting its `IoLimits`, `SegmentBudget`,
+    /// `IoScheduler`, and `S3FifoCache`).
+    #[must_use]
+    pub fn with_runtime(mut self, runtime: Arc<ScanRuntime>) -> Self {
+        self.io_limits = Some(runtime.io_limits());
+        self.runtime = Some(runtime);
+        self
+    }
+
+    /// Returns the attached shared [`ScanRuntime`], if configured.
+    #[must_use]
+    pub const fn runtime(&self) -> Option<&Arc<ScanRuntime>> {
+        self.runtime.as_ref()
+    }
+
+    /// Attaches a membership index for the table snapshot
+    /// (`RuntimeBloomFilterPushdown` / `SecondaryIndex::eval_index`).
+    /// Supply batches from the same immutable table snapshot in physical row order,
+    /// including deleted rows. Schema checks cannot establish snapshot identity.
+    #[must_use]
+    pub fn with_membership_index(mut self, index: Arc<dyn crate::rules::MembershipIndex>) -> Self {
+        self.membership_index = Some(index);
+        self
+    }
+
+    /// Attaches a pluggable [`ScanKvCache`] forwarded directly to core `scandal` scan execution.
+    #[must_use]
+    pub fn with_kv_cache(mut self, kv_cache: Arc<ScanKvCache>) -> Self {
+        self.kv_cache = Some(kv_cache);
+        self
+    }
+
+    /// Returns the attached [`ScanKvCache`], if configured.
+    #[must_use]
+    pub const fn kv_cache(&self) -> Option<&Arc<ScanKvCache>> {
+        self.kv_cache.as_ref()
+    }
+
+    /// The session files decode with: [`Self::vortex_session`], or [`default_scandal_session`].
+    #[must_use]
+    pub fn session(&self) -> VortexSession {
+        self.vortex_session
+            .clone()
+            .unwrap_or_else(default_scandal_session)
+    }
+
+    /// Effective `CoalesceConfig` for `storage`.
+    #[must_use]
+    pub const fn effective_coalesce(&self, storage: &ScandalStorage) -> Option<CoalesceConfig> {
+        if self.coalesce.is_some() {
+            return self.coalesce;
+        }
+        if storage.is_local() {
+            Some(CoalesceConfig::nvme())
+        } else {
+            Some(
+                CoalesceConfig::new(256 * 1024, 16 * 1024 * 1024)
+                    .with_unconditional_gap_bytes(64 * 1024),
+            )
+        }
+    }
+
+    /// Constructs a per-scan `SegmentBudget` if `segment_budget_bytes` is configured (or clones the
+    /// shared [`ScanRuntime`]'s `SegmentBudget`).
+    #[must_use]
+    pub fn build_budget(&self) -> Option<SegmentBudget> {
+        if let Some(ref rt) = self.runtime {
+            return Some((**rt.budget()).clone());
+        }
+        self.segment_budget_bytes.map(SegmentBudget::new)
+    }
+}

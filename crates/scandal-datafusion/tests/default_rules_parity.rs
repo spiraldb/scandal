@@ -973,12 +973,12 @@ async fn default_rules_empty_tables_and_all_null_columns_parity_vortex_parquet()
     scandal_ctx.register_table(
         "zero_files_vx",
         Arc::new(ScandalTableProvider::try_from_table(
-            ScandalTable::new(Arc::new(Plan::Empty {
+            ScandalTable::from_metadata(Arc::new(Plan::Empty {
                 dtype: vx_sess
                     .arrow()
                     .from_arrow_schema(&schema)
                     .map_err(|e| datafusion::error::DataFusionError::External(e.into()))?,
-            })),
+            }))?,
             ScandalStorage::local_files(Vec::new()),
             Arc::clone(&schema),
             0,

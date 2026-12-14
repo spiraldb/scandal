@@ -901,3 +901,81 @@ fn cancelling_a_puffin_read_releases_its_only_slot_on_acknowledgement() {
     scheduler.complete(id, Err(Arc::new(vortex_err!("cancelled"))));
     assert_eq!(scheduler.in_flight_reads(), 0);
 }
+
+#[derive(Debug)]
+struct TransientFormat(DType);
+
+impl FileFormat for TransientFormat {
+    fn name(&self) -> &'static str {
+        "transient"
+    }
+    fn extension(&self) -> &'static str {
+        ""
+    }
+
+    fn open<'a>(
+        &'a self,
+        _: &'a ObjectSpec,
+        io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>> {
+        let node = TransientNode(self.0.clone(), Arc::clone(io.scheduler()));
+        Box::pin(async move { Ok(Arc::new(node) as Arc<dyn LazyNode>) })
+    }
+}
+
+#[derive(Debug)]
+struct TransientNode(DType, Arc<IoScheduler>);
+
+impl LazyNode for TransientNode {
+    fn dtype(&self) -> &DType {
+        &self.0
+    }
+    fn row_domain(&self) -> scandal::RowDomain {
+        scandal::RowDomain::Exact(1)
+    }
+    fn expand<'a>(
+        &'a self,
+        _: &'a scandal::format::ExpansionRequest,
+        io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
+        Box::pin(async move {
+            if !Arc::ptr_eq(&self.1, io.scheduler()) {
+                vortex_bail!("cached a node from a different scheduler");
+            }
+            Ok(Arc::new(Plan::Empty {
+                dtype: self.0.clone(),
+            }))
+        })
+    }
+}
+
+#[test]
+fn reusable_manifest_reopens_transient_metadata_and_rejects_opaque_deletes() -> VortexResult<()> {
+    let dtype = DType::Struct(
+        [("id", Scalar::from(0_i64).dtype().clone())]
+            .into_iter()
+            .collect(),
+        Nullability::NonNullable,
+    );
+    let file = |entry| {
+        IcebergDataFile::new(
+            ObjectSpec::nvme("physical", None),
+            entry,
+            dtype.clone(),
+            Arc::new(TransientFormat(dtype.clone())),
+        )
+    };
+    let manifest = IcebergManifestEntry::new(1);
+    let data = file(manifest.clone());
+    let request = ScanRequest::new(None, scandal::plan::Emit::project_all(&dtype));
+    assert!(data.is_reusable_metadata());
+    Store::new().plan(&data, &request)?;
+    Store::new().plan(&data, &request)?;
+
+    let deletes = IcebergDeletes::Positional(Arc::new(PosDeleteSource::preloaded(
+        scandal::plan::RowSet::from_indices(vec![0]),
+    )));
+    let bound = file(manifest.with_deletes(deletes));
+    assert!(!bound.is_reusable_metadata());
+    Ok(())
+}

@@ -122,7 +122,7 @@ async fn incompatible_field_order_cannot_exclude_a_match() -> Result<(), Box<dyn
         .await?;
     let scans = collect_nodes_of_type::<ScandalExec>(&plan);
     assert_eq!(scans.len(), 1);
-    assert!(scans[0].config().vortex_bloom_index.is_none());
+    assert!(scans[0].config().membership_index.is_none());
     let rows = datafusion::physical_plan::collect(plan, ctx.task_ctx()).await?;
     assert_eq!(format_batches_canonical(&rows)?, vec!["10"]);
     Ok(())
@@ -240,7 +240,7 @@ async fn equal_length_reordered_roots_cannot_share_a_filter() -> Result<(), Box<
         .await?;
     let scans = collect_nodes_of_type::<ScandalExec>(&plan);
     assert_eq!(scans.len(), 1);
-    assert!(scans[0].config().vortex_bloom_index.is_none());
+    assert!(scans[0].config().membership_index.is_none());
     let rows = datafusion::physical_plan::collect(plan, ctx.task_ctx()).await?;
     assert_eq!(format_batches_canonical(&rows)?, vec!["10"]);
     Ok(())

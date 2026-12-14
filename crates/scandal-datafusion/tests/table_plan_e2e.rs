@@ -143,7 +143,7 @@ fn exact_live_count_equal_to_an_estimate_cannot_rule_out_deletes() {
     assert!(!ScandalTable::new(Arc::clone(&empty)).may_have_deletes());
     let unknown = Arc::new(Plan::Lazy(Arc::new(EstimatedTable(empty, dtype))));
     assert!(ScandalTable::new(Arc::clone(&unknown)).may_have_deletes());
-    assert!(ScandalTable::from_metadata(unknown).may_have_deletes());
+    assert!(ScandalTable::from_metadata(unknown).is_err());
 }
 
 #[tokio::test]
