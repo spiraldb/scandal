@@ -11,6 +11,15 @@ use crate::compile::ScanMasks;
 use crate::plan::{ColMask, FieldId, IoCx, LazyNode, Plan, SchemaProjection};
 
 impl ExpansionRequest {
+    pub(crate) fn validate_delete_support(&self, file: &dyn LazyNode) -> VortexResult<()> {
+        if self.deletes().is_some() && !file.accepts_root_deletes() {
+            return Err(vortex_err!(
+                "file-relative deletes require an unexpanded file root"
+            ));
+        }
+        Ok(())
+    }
+
     /// An expansion preserves its declared schema, including the ordinals of
     /// omitted fields. A format may replace an undemanded column with Null.
     #[must_use]
@@ -46,6 +55,7 @@ impl ExpansionRequest {
         file: &Arc<dyn LazyNode>,
         io: &mut IoCx<'_>,
     ) -> VortexResult<Arc<Plan>> {
+        self.validate_delete_support(file.as_ref())?;
         let Some(projection) = SchemaProjection::try_new(table, file.dtype())? else {
             if self.can_answer_from_metadata(file.as_ref()) {
                 return Ok(Arc::new(Plan::Lazy(Arc::clone(file))));

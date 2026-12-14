@@ -55,11 +55,15 @@ use crate::plan::{IoCx, LazyNode};
 /// Keep the object description and immutable metadata here. Scheduler registrations,
 /// host callbacks and request-specific pruning belong to the individual expansion.
 pub trait FileFormat: Send + Sync + fmt::Debug + 'static {
-    /// Short name, such as `"parquet"` or `"vortex"`.
-    fn name(&self) -> &'static str;
+    /// Diagnostic name only. Configured readers can share a name.
+    fn name(&self) -> &'static str {
+        std::any::type_name::<Self>()
+    }
 
-    /// File extension without the dot, such as `"parquet"`.
-    fn extension(&self) -> &'static str;
+    /// Optional suffix suggestion without the dot. Hosts own path matching.
+    fn extension(&self) -> &'static str {
+        ""
+    }
 
     /// Read only the metadata needed to start [`LazyNode::expand`]. Use
     /// [`IoCx::bind_object`] before reading bytes. A reusable node retains the

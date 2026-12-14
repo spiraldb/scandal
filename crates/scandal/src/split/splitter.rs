@@ -776,9 +776,9 @@ impl Splitter {
                         }
                     }
                     Plan::Concat(seq) => {
-                        if let PartitionSequence::OnDemand(_) = seq
+                        if let PartitionSequence::OnDemand(source) = seq
                             && (expansion_depth == ExpansionDepth::MinimalHierarchy
-                                || !seq.may_need_expansion_permit())
+                                || source.is_chunk_sequence())
                             && !has_filters
                             && !seg.has_restrictions()
                             && seq.partition_count() > target_splits
@@ -949,7 +949,7 @@ impl Splitter {
                 .iter()
                 .any(|c| Self::contains_unresolved_inner(c, has_filters, expand_lazy)),
             Plan::Concat(PartitionSequence::OnDemand(source)) => {
-                has_filters || (expand_lazy && source.may_need_expansion_permit())
+                has_filters || (expand_lazy && !source.is_chunk_sequence())
             }
             _ => false,
         }

@@ -64,7 +64,7 @@ impl PartitionSequence {
         }
     }
 
-    /// Whether visiting this sequence can open files, including through nested runs.
+    /// Whether visiting this sequence may require independent capacity, including through nested runs.
     #[must_use]
     pub fn may_need_expansion_permit(&self) -> bool {
         match self {

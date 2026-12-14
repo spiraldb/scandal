@@ -223,9 +223,7 @@ impl UnopenedFile {
         let file = self
             .load_metadata(request.file_metadata_sink.as_deref(), io)
             .await?;
-        if request.deletes().is_some() && !file.accepts_root_deletes() {
-            vortex_bail!("loaded root cannot bind file-relative deletes");
-        }
+        request.validate_delete_support(file.as_ref())?;
         // Preserve the original physical extent for consumers collecting
         // placed parts. Open-time pruning can change the expanded length.
         let rows = file

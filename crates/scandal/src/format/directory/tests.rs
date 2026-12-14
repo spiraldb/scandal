@@ -12,7 +12,7 @@ use super::{Directory, FileMetadataSink};
 use crate::format::{ExpansionRequest, FileFormat, ScanHints};
 use crate::io::{IoLimits, IoScheduler, ObjectSpec};
 use crate::operator::scan::ScanRequest;
-use crate::plan::{IoCx, LazyNode, Plan, RowSet};
+use crate::plan::{DeleteSource, IoCx, LazyNode, Plan, RowSet};
 use crate::scan::{ScanOrder, ScanWorkerProgress};
 use crate::split::{ResolvedDeleteSource, Splitter, SplitterProgress};
 
@@ -386,5 +386,48 @@ fn singleton_catalog_defers_its_descriptor_and_preserves_file_relative_deletes()
     assert!(matches!(worker.step()?, ScanWorkerProgress::Done));
     assert_eq!(catalog.1.load(Ordering::Relaxed), 1);
     assert_eq!(catalog.0.opened.load(Ordering::Relaxed), 1);
+    Ok(())
+}
+
+#[derive(Debug)]
+struct ExecutionDeletes(crate::io::ObjectId);
+
+impl DeleteSource for ExecutionDeletes {
+    fn fetch_deleted<'a>(
+        &'a self,
+        _: &'a RowSet,
+        _: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<RowSet>> {
+        panic!(
+            "must not resolve host-local object {:?} while binding",
+            self.0
+        )
+    }
+}
+
+#[test]
+fn snapshot_cannot_replay_another_schedulers_object_slot() -> VortexResult<()> {
+    let first = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+    let other = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+    let id = first.register(ObjectSpec::nvme("deletes", None));
+    assert_eq!(id, other.register(ObjectSpec::nvme("other", None)));
+    let dtype = int(Nullability::NonNullable);
+    let snapshot = Directory::new(dtype.clone())
+        .opened(Arc::new(StubFile {
+            workers: AtomicUsize::new(0),
+            reusable: true,
+            dtype: dtype.clone(),
+            rows: 4,
+        }))
+        .into_snapshot()?;
+    let request = ScanRequest::new(None, crate::plan::Emit::project_all(&dtype))
+        .with_deletes(Arc::new(ExecutionDeletes(id)));
+    let _builder = crate::scan::Scan::builder_with_scheduler(
+        snapshot.root().clone(),
+        request.clone(),
+        first,
+        ScanOrder::Unordered,
+    )?;
+    assert!(snapshot.prepare(request, ScanOrder::Unordered).is_err());
     Ok(())
 }

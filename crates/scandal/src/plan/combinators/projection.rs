@@ -285,6 +285,10 @@ struct ProjectedPartitions {
 }
 
 impl PartitionSource for ProjectedPartitions {
+    fn is_chunk_sequence(&self) -> bool {
+        self.source.is_chunk_sequence()
+    }
+
     fn may_need_expansion_permit(&self) -> bool {
         self.source.may_need_expansion_permit()
     }

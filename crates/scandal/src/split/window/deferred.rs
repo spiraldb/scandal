@@ -48,7 +48,8 @@ impl LazyNode for Window<dyn LazyNode> {
         self.inner.expansion_scope()
     }
     fn accepts_root_deletes(&self) -> bool {
-        self.inner.accepts_root_deletes()
+        // The window consumes the local mask after slicing the parent.
+        self.has_exact_physical_rows()
     }
 
     fn dtype(&self) -> &DType {

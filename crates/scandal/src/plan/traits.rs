@@ -2110,6 +2110,7 @@ pub trait LazyNode: Send + Sync + fmt::Debug + 'static {
     }
 
     /// Optional discovery before request-specific expansion. Loading may suspend.
+    /// Callers can skip this shortcut, so [`Self::expand`] must also work directly.
     fn metadata_source(&self) -> Option<&dyn MetadataSource> {
         None
     }
@@ -2280,11 +2281,17 @@ pub trait PartitionSource: Send + Sync + fmt::Debug + 'static {
         false
     }
 
-    /// Can materializing a child introduce a new file to open? The conservative
-    /// default reserves discovery capacity before materialization. Formats
-    /// exposing only chunks of an open file can split those chunks directly.
+    /// These children are physical chunks of a single, already expanded input.
+    /// A splitter can retain the sequence intact, and a host requesting one
+    /// plan per input should see a single plan. Independent inputs keep false.
+    fn is_chunk_sequence(&self) -> bool {
+        false
+    }
+
+    /// Conservative admission hint. An overestimate can delay discovery but
+    /// never determines physical boundaries or the number of input plans.
     fn may_need_expansion_permit(&self) -> bool {
-        true
+        !self.is_chunk_sequence()
     }
 
     /// Total number of child plans (`0..partition_count()`).
@@ -2330,7 +2337,7 @@ pub trait PartitionSource: Send + Sync + fmt::Debug + 'static {
     /// This is a cheap, repeatable lookup with no I/O. Returning a descriptor
     /// allows its metadata to be opened before a runtime request is chosen.
     /// It must retain all schema, visibility and row-domain obligations of
-    /// `materialize`. Wrappers that cannot do so leave this unavailable.
+    /// [`Self::partition_plan`]. Wrappers that cannot do so leave this unavailable.
     fn partition_descriptor(&self, _ordinal: usize) -> Option<Arc<dyn LazyNode>> {
         None
     }
@@ -2714,6 +2721,12 @@ pub enum PreloadedDeletes<'a> {
 }
 
 pub trait DeleteSource: Send + Sync + fmt::Debug + 'static {
+    /// Opt in only for immutable visibility data that can be reused by a new
+    /// execution on a different scheduler. A captured object ID is not portable.
+    fn is_reusable_metadata(&self) -> bool {
+        false
+    }
+
     /// Unified 0-I/O preloaded delete view (`Included`, `Excluded`, or `Lazy`).
     fn preloaded(&self) -> PreloadedDeletes<'_> {
         PreloadedDeletes::Lazy

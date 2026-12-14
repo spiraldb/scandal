@@ -10,11 +10,14 @@ use vortex_error::VortexResult;
 
 use super::{Piece, int, lazy};
 use crate::compile::EvidenceEvaluator;
-use crate::format::{ExpandedFile, ExpansionRequest, OrderedScanRequirement, ScanRequirements};
+use crate::format::{
+    ExpandedFile, ExpansionRequest, OrderedScanRequirement, ScanRequirements, SubtreeDemand,
+};
 use crate::io::{IoLimits, IoScheduler};
 use crate::operator::scan::{Scan, ScanOrder, ScanRequest, ScanWorkerProgress};
 use crate::plan::{
-    ConstantLeaf, Emit, ExpansionScope, FieldId, IoCx, LazyNode, Plan, RowRestriction, RowSet,
+    ConstantLeaf, Emit, ExpansionScope, FieldId, IoCx, LazyNode, PartitionSource, Plan,
+    RowRestriction, RowSet,
 };
 use crate::split::ResolvedDeleteSource;
 
@@ -80,6 +83,12 @@ fn expanded_roots_cannot_drop_request_deletes() {
         Arc::new(Plan::Empty { dtype: int() }),
     ] {
         if let Plan::Lazy(node) = plan.as_ref() {
+            assert!(matches!(
+                expansion
+                    .expand_table_file(plan.dtype(), node, &mut io)
+                    .now_or_never(),
+                Some(Err(_))
+            ));
             assert!(matches!(
                 ExpandedFile::expand(node.as_ref(), &expansion, &mut io).now_or_never(),
                 Some(Err(_))
@@ -163,5 +172,52 @@ fn zone_verification_requires_exact_positions_before_and_after_open() -> VortexR
         file.expand_parts(&expansion, &mut io, 1).now_or_never(),
         Some(Err(_))
     ));
+    Ok(())
+}
+
+#[derive(Debug)]
+struct Chunks {
+    reserve: bool,
+    input: Arc<Plan>,
+}
+
+impl PartitionSource for Chunks {
+    fn partition_count(&self) -> usize {
+        3
+    }
+    fn is_chunk_sequence(&self) -> bool {
+        true
+    }
+    fn may_need_expansion_permit(&self) -> bool {
+        self.reserve
+    }
+    fn dtype(&self) -> &DType {
+        self.input.dtype()
+    }
+    fn partition_plan(&self, _: usize, _: Option<&SubtreeDemand>) -> VortexResult<Arc<Plan>> {
+        Ok(self.input.clone())
+    }
+}
+
+#[test]
+fn discovery_capacity_does_not_change_physical_pieces() -> VortexResult<()> {
+    let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+    let scope = scheduler.scope();
+    let mut session = scope.session();
+    let mut io = IoCx::new(&scope, &mut session);
+    let expansion = ScanRequest::new(None, Emit::project_all(&int()))
+        .for_expansion(EvidenceEvaluator::default_session());
+    for reserve in [false, true] {
+        let root = Plan::from_partition_source(Arc::new(Chunks {
+            reserve,
+            input: ConstantLeaf::new(Scalar::from(3_i64), 4).into_plan(),
+        }));
+        let plans = root
+            .expand_file_plans(&expansion, &mut io, 1)
+            .now_or_never()
+            .unwrap_or_else(|| unreachable!("resident chunks"))?;
+        assert_eq!(plans.len(), 1);
+        assert!(Arc::ptr_eq(&plans[0], &root));
+    }
     Ok(())
 }

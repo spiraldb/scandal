@@ -36,15 +36,16 @@ pub struct ScanOptions {
     pub evidence_policy: EvidencePolicy,
     /// Optional shared sans-IO KV cache (`None` default, zero overhead when disabled).
     pub kv_cache: Option<Arc<ScanKvCache>>,
-    /// Soft target for pending opens per worker, including cache lookups (default one).
+    /// Soft target for pending expansions per worker, including cache lookups (default one).
     /// An inherited tail cannot block progress on the next required row.
-    /// Use the scan-wide file limit for a hard bound across handoffs.
+    /// Use the scan-wide expansion limit for a hard bound across handoffs.
     ///
-    /// Increasing this value allows high-RTT object stores to overlap metadata opens across
+    /// Increasing this value allows high-RTT object stores to overlap metadata loads across
     /// multiple lazy files/partitions simultaneously.
     pub target_pending_expansions_per_worker: usize,
-    /// Scan-wide limit on active lazy files in concat runs.
-    /// A expansion permit covers cache lookup, expansion and all descendant work. Defaults to unlimited.
+    /// Scan-wide limit on independently admitted expansions.
+    /// An independent expansion retains capacity through its last descendant. A container
+    /// releases provisional capacity at publication. Defaults to unlimited.
     pub max_expansion_permits_per_scan: usize,
 }
 
@@ -144,14 +145,14 @@ impl ScanOptions {
         self
     }
 
-    /// Sets the per-worker target for pending opens (`>= 1`, default `1`).
+    /// Sets the per-worker target for pending expansions (`>= 1`, default `1`).
     #[must_use]
     pub const fn with_target_pending_expansions_per_worker(mut self, target: usize) -> Self {
         self.target_pending_expansions_per_worker = if target == 0 { 1 } else { target };
         self
     }
 
-    /// Bounds active lazy files across workers in concat runs (minimum one).
+    /// Bounds concurrent expansion permits across all workers (minimum one).
     #[must_use]
     pub const fn with_max_expansion_permits_per_scan(mut self, limit: usize) -> Self {
         self.max_expansion_permits_per_scan = if limit == 0 { 1 } else { limit };

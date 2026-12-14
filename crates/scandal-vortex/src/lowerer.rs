@@ -54,8 +54,8 @@ impl PartitionSource for VortexStructSequence {
         true
     }
 
-    fn may_need_expansion_permit(&self) -> bool {
-        false
+    fn is_chunk_sequence(&self) -> bool {
+        true
     }
 
     fn partition_count(&self) -> usize {

@@ -657,10 +657,6 @@ impl VortexLazyTableFile {
 }
 
 impl LazyNode for VortexLazyTableFile {
-    fn accepts_root_deletes(&self) -> bool {
-        true
-    }
-
     fn has_exact_physical_rows(&self) -> bool {
         self.known_row_count.is_some()
     }

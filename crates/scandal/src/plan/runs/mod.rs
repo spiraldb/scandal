@@ -115,6 +115,10 @@ struct SequenceSlice {
 }
 
 impl PartitionSource for SequenceSlice {
+    fn is_chunk_sequence(&self) -> bool {
+        matches!(&self.sequence, PartitionSequence::OnDemand(source) if source.is_chunk_sequence())
+    }
+
     fn may_need_expansion_permit(&self) -> bool {
         self.sequence.may_need_expansion_permit()
     }

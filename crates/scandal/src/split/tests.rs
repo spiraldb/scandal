@@ -169,8 +169,8 @@ fn split(data: Arc<Plan>, deletes: Arc<dyn DeleteSource>) -> VortexResult<Splitt
 struct SparseGroups(AtomicUsize);
 
 impl PartitionSource for SparseGroups {
-    fn may_need_expansion_permit(&self) -> bool {
-        false
+    fn is_chunk_sequence(&self) -> bool {
+        true
     }
 
     fn partition_count(&self) -> usize {
@@ -367,14 +367,12 @@ async fn deferred_windows_keep_parent_positions_and_local_deletes() -> VortexRes
 
     let lazy = Arc::new(Plan::Lazy(Arc::new(File::QueryAware)));
     let window = WindowedPlan::slice(&lazy, 3..5)?;
-    let Plan::Lazy(node) = window.as_ref() else {
-        vortex_bail!("expected lazy window")
-    };
+
     let request = ScanRequest::new(None, crate::plan::Emit::project_all(&DTYPE)).with_deletes(
         Arc::new(ResolvedDeleteSource::new(RowSet::from_range(1..2))),
     );
     let request = request.for_expansion(crate::compile::EvidenceEvaluator::default_session());
-    let expanded = node.expand(&request, &mut io).await?;
+    let expanded = window.expand_files(&request, &mut io, 1).await?;
     let Plan::Deleted { data, deletes } = expanded.as_ref() else {
         vortex_bail!("lost mask")
     };

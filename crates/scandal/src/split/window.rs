@@ -38,8 +38,8 @@ impl PartitionSource for SkippedRows {
     fn partition_count(&self) -> usize {
         1
     }
-    fn may_need_expansion_permit(&self) -> bool {
-        false
+    fn is_chunk_sequence(&self) -> bool {
+        true
     }
     fn row_index(&self) -> Option<&dyn PartitionRowIndex> {
         Some(self)
@@ -88,6 +88,10 @@ impl ResolvedDeleteSource {
 }
 
 impl DeleteSource for ResolvedDeleteSource {
+    fn is_reusable_metadata(&self) -> bool {
+        true
+    }
+
     fn preloaded(&self) -> PreloadedDeletes<'_> {
         PreloadedDeletes::Excluded(&self.deleted)
     }
@@ -117,6 +121,10 @@ impl ResolvedKeepDeleteSource {
 }
 
 impl DeleteSource for ResolvedKeepDeleteSource {
+    fn is_reusable_metadata(&self) -> bool {
+        true
+    }
+
     fn preloaded(&self) -> PreloadedDeletes<'_> {
         PreloadedDeletes::Included(&self.keep)
     }
@@ -149,6 +157,10 @@ impl WindowedDeleteSource {
 }
 
 impl DeleteSource for WindowedDeleteSource {
+    fn is_reusable_metadata(&self) -> bool {
+        self.deletes.is_reusable_metadata()
+    }
+
     fn fetch_deleted<'a>(
         &'a self,
         surviving: &'a RowSet,

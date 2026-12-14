@@ -74,7 +74,7 @@ impl PartitionSequence {
     fn expand_by_ordinal(&self) -> bool {
         match self {
             Self::Stored(_) => true,
-            Self::OnDemand(source) => source.may_need_expansion_permit(),
+            Self::OnDemand(source) => !source.is_chunk_sequence(),
         }
     }
 

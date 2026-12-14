@@ -222,10 +222,6 @@ fn falsifies(
 }
 
 impl LazyNode for DuckDbFile {
-    fn accepts_root_deletes(&self) -> bool {
-        true
-    }
-
     fn is_reusable_metadata(&self) -> bool {
         self.meta_store.reusable()
     }

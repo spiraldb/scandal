@@ -72,7 +72,8 @@ impl ScanRequest {
 }
 
 impl Plan {
-    pub(crate) fn require_restartable(&self) -> VortexResult<()> {
+    /// Check that independently scheduled executions can safely share this root.
+    pub fn require_restartable(&self) -> VortexResult<()> {
         if !self.is_restartable() {
             vortex_bail!("preparation requires reusable metadata, found an execution-bound node");
         }
@@ -108,6 +109,13 @@ impl DirectorySnapshot {
 
 impl PreparedScan {
     fn bind(root: Arc<Plan>, mut request: ScanRequest, order: ScanOrder) -> VortexResult<Self> {
+        if request
+            .deletes
+            .as_ref()
+            .is_some_and(|source| !source.is_reusable_metadata())
+        {
+            vortex_bail!("preparation requires reusable delete metadata");
+        }
         request.validate_root(&root, order)?;
         Ok(Self {
             traversal: ScanTraversal::new(root, order),
