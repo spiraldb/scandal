@@ -169,6 +169,36 @@ fn features(c: &Case) -> BTreeSet<String> {
         predicates.extend(p.children());
     }
     seen.insert(format!("float_order:{:?}", c.float_order));
+    if let Some(s) = c.split {
+        seen.insert(format!("split:{s}"));
+    }
+    if let Some(a) = &c.aggregate {
+        seen.insert(format!("aggregate:split={}", c.split.is_some()));
+        for m in &a.measures {
+            let name = format!("{m:?}");
+            let ty = m.column().map_or("", |i| match c.columns[i].ty {
+                super::Type::I32 => ":i32",
+                super::Type::F64 => ":f64",
+                super::Type::Utf8 => ":utf8",
+            });
+            seen.insert(format!(
+                "measure:{}{ty}",
+                &name[..name.find('(').unwrap_or(name.len())]
+            ));
+        }
+        for (flag, on) in [
+            ("skip_nans", a.skip_nans),
+            ("total_order", a.total_order),
+            ("reorderable", a.reorderable),
+            ("filtered", a.filtered),
+            ("partials", a.partials.is_some()),
+        ] {
+            seen.insert(format!("aggregate:{flag}={on}"));
+        }
+        seen.insert(format!("aggregate:int_sum={:?}", a.int_sum));
+    } else if c.split.is_none() {
+        seen.insert("operation:scan".into());
+    }
     if c.schedule.pct {
         seen.insert("schedule:pct".into());
     }
@@ -189,6 +219,7 @@ impl Counts {
                 "offload",
                 "lazy",
                 "materialization",
+                "splits",
                 "cancel",
             ]
             .into_iter()
@@ -210,6 +241,33 @@ impl Counts {
         if variant == "generated" {
             for feature in features(&record.case) {
                 *self.generated.entry(feature).or_default() += 1;
+            }
+        }
+        // The reference variant is a plain leaf by design.
+        if let Some(a) = record
+            .case
+            .aggregate
+            .as_ref()
+            .filter(|_| variant != "reference")
+        {
+            let (nodes, zones) = record.metadata;
+            let reads = record
+                .events
+                .iter()
+                .any(|e| matches!(e.action, Action::Issue(_)));
+            let ok = record.failure.is_none() && record.case.contract == Contract::Success;
+            for (label, hit) in [
+                ("aggregate", ok),
+                ("aggregate_lazy_from_metadata", ok && nodes > 0),
+                ("aggregate_zone_from_metadata", ok && zones > 0),
+                ("aggregate_any_from_metadata", ok && nodes + zones > 0),
+                (
+                    "aggregate_whole_from_metadata",
+                    ok && nodes + zones > 0 && !reads,
+                ),
+                ("aggregate_unfiltered", ok && !a.filtered),
+            ] {
+                *self.observed.entry(label).or_default() += usize::from(hit);
             }
         }
         let seen = record.interactions();

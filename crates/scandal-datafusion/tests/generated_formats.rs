@@ -3,9 +3,9 @@
 //! Neither file order nor a winning LIMIT subset is part of this test.
 #![allow(clippy::tests_outside_test_module, clippy::expect_used)]
 
-#[path = "../../scandal/tests/model/common.rs"]
+#[path = "../../scandal/tests/model/common/mod.rs"]
 mod common;
-#[path = "../../scandal/tests/model/generate.rs"]
+#[path = "../../scandal/tests/model/generate/mod.rs"]
 pub mod generate;
 #[path = "../../scandal/tests/model/oracle.rs"]
 mod oracle;

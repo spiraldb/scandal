@@ -1,0 +1,241 @@
+//! Worker state and deterministic delivery of real waiter callbacks. A park
+//! owns its registration. Neither an epoch lookup nor the next turn polls it.
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::Wake;
+
+use scandal::Waiter;
+use scandal::host::ReadCompletion;
+use scandal::operator::scan::{
+    AccumulatorSet, ComputeResult, IssuedCompute, Scan, ScanLease, ScanWorker,
+};
+use scandal::sync::WaitRegistration;
+use serde::{Deserialize, Serialize};
+use vortex_array::ExecutionCtx;
+
+mod checks;
+mod step;
+
+use super::layout::{self, Engine};
+use super::operation::SplitOutput;
+use super::{Case, Check, Contract, Finding, Kind, Output};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Action {
+    Poll(usize),
+    Register(usize, usize),
+    Deliver(usize, usize),
+    Issue(usize),
+    Complete(usize),
+    Execute(usize),
+    Return(usize),
+    Retire(usize),
+    Join(usize),
+    Cancel,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Observed {
+    Batch(usize),
+    Compute { ticket: usize, row: u64 },
+    Yield,
+    Blocked(usize),
+    Done,
+    Parked,
+    AlreadyAwake,
+    Suppressed,
+    Read { offset: usize, bytes: usize },
+    Cancelled { woken: usize },
+    Late,
+    Ok,
+}
+
+#[derive(Default)]
+struct Bell(AtomicBool);
+impl Wake for Bell {
+    fn wake(self: Arc<Self>) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+enum State {
+    Ready,
+    Register(usize, Waiter),
+    Sleeping {
+        park: usize,
+        bell: Arc<Bell>,
+        _guard: WaitRegistration,
+    },
+}
+struct Actor {
+    state: State,
+    worker: ScanWorker,
+}
+struct Read {
+    offset: usize,
+    bytes: usize,
+    ack: ReadCompletion,
+}
+
+enum Task {
+    Issued(IssuedCompute),
+    Executed(ComputeResult),
+}
+
+/// The scan of the current split. Splits run one after another.
+struct Current {
+    scan: Arc<Scan>,
+    _resume_lease: ScanLease,
+    range: std::ops::Range<u64>,
+    estimate: u64,
+}
+
+pub(super) struct Host<'a> {
+    current: Option<Current>,
+    splits: Vec<SplitOutput>,
+    accumulators: AccumulatorSet,
+    /// Lazy nodes and zones the engine answered from metadata, for coverage.
+    pub metadata: (u64, u64),
+    tasks: BTreeMap<usize, (usize, Task)>,
+    next_ticket: usize,
+    case: &'a Case,
+    actors: BTreeMap<usize, Actor>,
+    reads: BTreeMap<usize, Read>,
+    engine: Engine,
+    ctx: ExecutionCtx,
+    output: Vec<Output>,
+    next_park: usize,
+    next_read: usize,
+    retired: bool,
+    replacing: bool,
+    cancelled: bool,
+    suppressed: bool,
+}
+
+impl<'a> Host<'a> {
+    pub fn new(case: &'a Case) -> Check<Self> {
+        let engine = layout::build(case)?;
+        if engine.storage.len() > 65536 {
+            return Err(Finding::new(
+                Kind::InvalidCase,
+                "virtual object exceeds byte cap",
+            ));
+        }
+        let ctx = ExecutionCtx::new(scandal::compile::EvidenceEvaluator::default_session().clone());
+        let mut host = Self {
+            current: None,
+            splits: vec![],
+            accumulators: AccumulatorSet::try_new(&engine.aggregates)?,
+            metadata: (0, 0),
+            case,
+            actors: BTreeMap::new(),
+            reads: BTreeMap::new(),
+            tasks: BTreeMap::new(),
+            next_ticket: 0,
+            engine,
+            ctx,
+            output: vec![],
+            next_park: 0,
+            next_read: 0,
+            retired: false,
+            replacing: false,
+            cancelled: false,
+            suppressed: false,
+        };
+        host.begin()?;
+        Ok(host)
+    }
+
+    fn scan(&self) -> &Arc<Scan> {
+        &self.current.as_ref().expect("a scan is running").scan
+    }
+
+    /// Start the next split's scan, if any, with a fresh set of workers.
+    fn begin(&mut self) -> Check<()> {
+        let Some((range, estimate, plan)) = self.engine.pending.pop_front() else {
+            return Ok(());
+        };
+        let scan = Arc::new(self.engine.start(plan, range.start)?);
+        self.ctx = ExecutionCtx::new(scan.session().clone());
+        self.actors = (0..self.case.workers)
+            .map(|id| {
+                let worker = scan.worker();
+                let state = State::Ready;
+                (id, Actor { worker, state })
+            })
+            .collect();
+        self.retired = false;
+        self.current = Some(Current {
+            _resume_lease: scan.acquire_lease(),
+            scan,
+            range,
+            estimate,
+        });
+        Ok(())
+    }
+
+    fn quiescent(&self) -> bool {
+        self.actors.is_empty() && !self.replacing && self.reads.is_empty() && self.tasks.is_empty()
+    }
+
+    pub fn finished(&self) -> bool {
+        self.quiescent() && self.engine.pending.is_empty()
+    }
+
+    /// Advance, then move to the next split once this one has drained.
+    pub fn apply(&mut self, action: Action) -> Check<Observed> {
+        let observed = self.step(action)?;
+        if self.quiescent() && !self.engine.pending.is_empty() {
+            self.end()?;
+            self.begin()?;
+        }
+        Ok(observed)
+    }
+
+    pub fn enabled(&self) -> Vec<Action> {
+        let mut events = Vec::new();
+        if self.replacing {
+            events.push(Action::Join(self.case.workers));
+        }
+        for (&id, actor) in &self.actors {
+            match &actor.state {
+                State::Ready => events.push(Action::Poll(id)),
+                State::Register(p, _) => events.push(Action::Register(id, *p)),
+                State::Sleeping { park, bell, .. } if bell.0.load(Ordering::Acquire) => {
+                    events.push(Action::Deliver(id, *park))
+                }
+                State::Sleeping { .. } => {}
+            }
+        }
+        if !self.cancelled && self.engine.io.has_formable_io() && self.reads.len() < self.case.reads
+        {
+            events.push(Action::Issue(self.next_read));
+        }
+        if !self.reads.is_empty() && !self.cancelled {
+            if self.case.contract == Contract::CancelAfterIssue {
+                events.push(Action::Cancel);
+                return events;
+            }
+            if self.case.schedule.handoff && !self.retired {
+                for (&id, actor) in &self.actors {
+                    if !self.tasks.values().any(|(issuer, _)| *issuer == id)
+                        && matches!(actor.state, State::Sleeping { .. } | State::Register(..))
+                    {
+                        events.push(Action::Retire(id));
+                    }
+                }
+            }
+        }
+        // A late read must not rescue a missed cancellation wake.
+        if self.cancelled && !self.actors.is_empty() {
+            return events;
+        }
+        events.extend(self.tasks.iter().map(|(&ticket, (_, task))| match task {
+            Task::Issued(_) => Action::Execute(ticket),
+            Task::Executed(_) => Action::Return(ticket),
+        }));
+        events.extend(self.reads.keys().copied().map(Action::Complete));
+        events
+    }
+}
