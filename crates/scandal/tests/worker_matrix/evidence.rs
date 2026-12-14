@@ -20,16 +20,18 @@ use std::thread;
 use std::time::Duration;
 
 use futures::future::BoxFuture;
-use scandal::ScanRequest;
 use scandal::compile::ScanProgram;
 use scandal::format::LayoutDemand;
 use scandal::io::{ByteRead, IoLimits, IoRequest, IoScheduler, ObjectSpec, ReadResult, ReadTarget};
+use scandal::operator::scan::ScanRequest;
+use scandal::operator::scan::{
+    EvidencePolicy, OrderMode, Scan, ScanOptions, ScanWorker, WorkerStep,
+};
 use scandal::plan::{
     BoundExpression, EvalCx, EvidenceCost, FieldId, FieldMask, FieldTable, IndexEvidence, IoCx,
     LeafNode, PartitionIndex, PartitionSource, Plan, ReadBuffers, RowIdLeaf, RowSet,
     SecondaryIndex, col, gt, lit, root,
 };
-use scandal::scan::{EvidencePolicy, OrderMode, Scan, ScanOptions, ScanWorker, WorkerStep};
 use scandal::split::ResolvedDeleteSource;
 use tokio::runtime::Builder;
 use vortex_array::arrays::PrimitiveArray;

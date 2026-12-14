@@ -3,8 +3,8 @@
 
 use std::sync::Arc;
 
-use scandal::ScanRequest;
 use scandal::format::{Directory, LayoutRequirements, ZoneGrain};
+use scandal::operator::scan::ScanRequest;
 use scandal::plan::LazyNode;
 use scandal::plan::{
     AggregateFnVTableExt, ColMask, CompareOperator, FieldId, MetadataRequest,

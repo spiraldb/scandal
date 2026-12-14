@@ -8,7 +8,7 @@
 //! 4. `Plan::Deleted` integration: data min/max pruning runs *before* `DeleteSource::fetch_deleted`
 //!    (`0` delete GETs on pruned files, `R7`), 100%-deleted files are skipped, and surviving splits
 //!    balance by exact post-delete `estimated_rows` with 0 worker delete I/O.
-//! 5. `LazyExpansion::MinimalHierarchy` stops after expanding a top-level manifest `LazyNode`
+//! 5. `ExpansionDepth::MinimalHierarchy` stops after expanding a top-level manifest `LazyNode`
 //!    without expanding child shard/file `LazyNode`s once `target_splits` can already balance.
 
 #![allow(
@@ -36,13 +36,13 @@ use scandal::io::{
 };
 use scandal::kernel::RowSet;
 use scandal::operator::scan::ScanRequest;
+use scandal::operator::scan::{OrderMode, Scan, WorkerProgress};
 use scandal::plan::{
     AggregateFnRef, BoundExpression, ColMask, CompareOperator, DeleteSource, FieldId, FloatOrder,
     IoCx, LazyLayout, LazyNode, Plan, ScalarCompareMode, ZoneBounds, ZoneSource, and, col,
     compare_with_mode, gt_eq, lit, lt, or,
 };
-use scandal::split::{LazyExpansion, Split, SplitProgress, SplitState};
-use scandal::{OrderMode, Scan, WorkerProgress};
+use scandal::split::{ExpansionDepth, Split, SplitterProgress, SplitterState};
 use scandal_bench::open::{full_request, open_planned};
 use scandal_parquet::{ParquetFormat, ParquetLazyFileNode, ParquetMetadataLoader, ParquetSession};
 use scandal_vortex::{VortexFormat, VortexLazyTableFile};
@@ -242,7 +242,7 @@ fn drive_splitter(
     let mut blocked_waves = 0usize;
     loop {
         match splitter.step()? {
-            SplitProgress::Blocked(waiter) => {
+            SplitterProgress::Blocked(waiter) => {
                 blocked_waves += 1;
                 let pumped = store.pump(splitter.scheduler());
                 assert!(
@@ -250,7 +250,7 @@ fn drive_splitter(
                     "Splitter returned Blocked without pending reads or advanced epoch"
                 );
             }
-            SplitProgress::Done(splits) => return Ok((splits, blocked_waves)),
+            SplitterProgress::Done(splits) => return Ok((splits, blocked_waves)),
         }
     }
 }
@@ -451,10 +451,10 @@ fn splitter_balanced_mixed_lazy_vortex_and_parquet_bit_identical_to_unsplit_scan
             "s3://lake/part-2.vortex",
             "s3://lake/part-3.parquet",
         ]);
-    assert_eq!(splitter.state(), SplitState::Pending);
+    assert_eq!(splitter.state(), SplitterState::Pending);
 
     let (splits, waves) = drive_splitter(&mut splitter, &mut store)?;
-    assert_eq!(splitter.state(), SplitState::Done);
+    assert_eq!(splitter.state(), SplitterState::Done);
     assert!(waves >= 1, "expected async sans-IO footer fetch wave");
     assert_eq!(splitter.stats().lazy_expansions, 4);
     assert_eq!(splits.len(), 4);
@@ -879,10 +879,11 @@ fn splitter_minimal_hierarchy_stops_at_manifest_level_without_file_footer_io() -
         expansions: Arc::clone(&manifest_expansions),
     })));
 
-    let mut splitter = Scan::splitter(root, 4).with_lazy_expansion(LazyExpansion::MinimalHierarchy);
+    let mut splitter =
+        Scan::splitter(root, 4).with_expansion_depth(ExpansionDepth::MinimalHierarchy);
     let splits = match splitter.step()? {
-        SplitProgress::Done(s) => s,
-        SplitProgress::Blocked(_) => {
+        SplitterProgress::Done(s) => s,
+        SplitterProgress::Blocked(_) => {
             vortex_error::vortex_bail!("in-memory manifest should expand synchronously")
         }
     };
@@ -1070,7 +1071,7 @@ fn splitter_partial_zone_pruning_rowgroup_granularity_and_io_error_propagation()
     )));
     let mut bad_splitter = Scan::splitter(bad_lazy, 2).with_scheduler(Arc::clone(&err_sched));
     match bad_splitter.step()? {
-        SplitProgress::Blocked(_) => {
+        SplitterProgress::Blocked(_) => {
             let mut pending = Vec::new();
             err_sched.take_reads(usize::MAX, &mut pending);
             for pr in pending {
@@ -1084,9 +1085,9 @@ fn splitter_partial_zone_pruning_rowgroup_granularity_and_io_error_propagation()
                 err_res.is_err(),
                 "expected I/O failure to propagate from Splitter::step"
             );
-            assert_eq!(bad_splitter.state(), SplitState::Done);
+            assert_eq!(bad_splitter.state(), SplitterState::Done);
         }
-        SplitProgress::Done(_) => {
+        SplitterProgress::Done(_) => {
             vortex_error::vortex_bail!("expected Blocked before completing simulated I/O error")
         }
     }
@@ -1245,17 +1246,17 @@ fn splitter_multi_rtt_concurrent_lazy_nodes_and_r6_float_zero_nan_soundness() ->
         )?);
 
     // Step 1 -> RTT 1 Blocked across both concurrent slots!
-    assert!(matches!(splitter.step()?, SplitProgress::Blocked(_)));
+    assert!(matches!(splitter.step()?, SplitterProgress::Blocked(_)));
     assert_eq!(store.pump(&sched), 2);
 
     // Step 2 -> RTT 2 Blocked across both concurrent slots!
-    assert!(matches!(splitter.step()?, SplitProgress::Blocked(_)));
+    assert!(matches!(splitter.step()?, SplitterProgress::Blocked(_)));
     assert_eq!(store.pump(&sched), 2);
 
     // Step 3 -> Done with 4 balanced 500-row splits!
     let splits = match splitter.step()? {
-        SplitProgress::Done(s) => s,
-        SplitProgress::Blocked(_) => {
+        SplitterProgress::Done(s) => s,
+        SplitterProgress::Blocked(_) => {
             vortex_error::vortex_bail!("expected Done after completing 2nd RTT")
         }
     };

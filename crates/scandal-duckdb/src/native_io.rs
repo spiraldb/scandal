@@ -3,7 +3,7 @@
 
 //! Performing sans-IO V3 scan reads through DuckDB's `FileSystem` as DuckDB async tasks.
 //!
-//! A V3 scan steps its [`ScanWorker`](scandal::scan::ScanWorker) synchronously on the DuckDB
+//! A V3 scan steps its [`ScanWorker`](scandal::operator::scan::ScanWorker) synchronously on the DuckDB
 //! thread with zero `block_on`. When the worker blocks on I/O:
 //!
 //! - If the query's [`IoScheduler`] has formable reads, the scan returns `BLOCKED` with one
@@ -45,9 +45,9 @@ use scandal::io::ObjectId;
 use scandal::io::ObjectSpec;
 use scandal::io::PhysicalRead;
 use scandal::io::ReadResult;
-use scandal::scan::InlineExecutor;
-use scandal::scan::ScanWorker;
-use scandal::scan::WorkerProgress;
+use scandal::operator::scan::InlineExecutor;
+use scandal::operator::scan::ScanWorker;
+use scandal::operator::scan::WorkerProgress;
 use scandal::sync::WaitRegistration;
 use vortex::array::ArrayRef;
 use vortex::array::ExecutionCtx;

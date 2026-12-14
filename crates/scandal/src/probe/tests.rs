@@ -6,7 +6,7 @@ use vortex_array::ExecutionCtx;
 use vortex_error::{VortexResult, vortex_bail};
 
 use super::{
-    KeySchema, MatchMode, PointProbeProgress, ProbeWave, RandomProbe, SortedProbe,
+    KeySchema, MatchMode, RandomProbe, RandomProbeProgress, RandomProbeWave, SortedProbe,
     SortedProbeOrderMode, SortedProbeProgress,
 };
 use crate::io::{IoLimits, IoScheduler};
@@ -33,13 +33,18 @@ fn check_point(
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<()> {
     let mut probe = RandomProbe::new(plan).with_key_schema(schema);
-    probe.push_wave(ProbeWave::from_global_row_ids(IDS))?;
-    probe.push_wave(ProbeWave::from_scalar_keys(KEYS))?;
-    probe.finish();
+    probe.push_input(RandomProbeWave::from_global_row_ids(IDS))?;
+    probe.push_input(RandomProbeWave::from_scalar_keys(KEYS))?;
+    probe.finish_input();
+    assert!(
+        probe
+            .push_input(RandomProbeWave::from_global_row_ids([0]))
+            .is_err()
+    );
     let mut next_wave = || {
         for _ in 0..64 {
             match probe.step()? {
-                PointProbeProgress::Yield => continue,
+                RandomProbeProgress::Yield => continue,
                 step => return Ok(step),
             }
         }
@@ -63,7 +68,7 @@ fn check_point(
                 }
             }
         }
-        let PointProbeProgress::Batch(batch) = next_wave()? else {
+        let RandomProbeProgress::Batch(batch) = next_wave()? else {
             vortex_bail!("expected a resident point wave");
         };
         assert_eq!(batch.wave_len, len);
@@ -83,7 +88,7 @@ fn check_point(
         expected.sort_unstable();
         assert_eq!(actual, expected, "{live:?}, key wave {by_key}");
     }
-    assert!(matches!(next_wave()?, PointProbeProgress::Done));
+    assert!(matches!(next_wave()?, RandomProbeProgress::Done));
     Ok(())
 }
 
@@ -110,11 +115,12 @@ fn check_sorted(
     let mut actual = Vec::new();
     for _ in 0..64 {
         match probe.step()? {
-            SortedProbeProgress::NeedKeys { .. } if !finished => {
+            SortedProbeProgress::NeedInput if !finished => {
                 if let Some(key) = input.next() {
-                    probe.push_keys(std::slice::from_ref(key))?;
+                    probe.push_input(std::slice::from_ref(key))?;
                 } else {
-                    probe.finish_keys();
+                    probe.finish_input();
+                    assert!(probe.push_input(&[8]).is_err());
                     finished = true;
                 }
             }

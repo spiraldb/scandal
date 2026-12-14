@@ -125,8 +125,8 @@ fn pruned_partitions_preserve_physical_deletes_and_zone_bounds() -> VortexResult
                 .with_match_mode(mode)
                 .with_zone_spans(spans);
             let scheduler = Arc::clone(probe.scheduler());
-            probe.push_keys(&[2, 3, 8])?;
-            probe.finish_keys();
+            probe.push_input(&[2, 3, 8])?;
+            probe.finish_input();
             let mut actual = Vec::new();
             for batch in drive_probe(&mut probe, &scheduler, &MemoryObjectDriver::new())? {
                 let values = batch.execute::<PrimitiveArray>(&mut ctx)?;
@@ -162,8 +162,8 @@ fn invalid_partition_fails_before_emitting_any_run() -> VortexResult<()> {
         let plan = Pairs(vec![Some(leaf(&[0, 1])), invalid]).into_plan();
         for mode in [MatchMode::Include, MatchMode::Exclude] {
             let mut probe = SortedProbe::<i64>::new(Arc::clone(&plan)).with_match_mode(mode);
-            probe.push_keys(&[0, 2])?;
-            probe.finish_keys();
+            probe.push_input(&[0, 2])?;
+            probe.finish_input();
             assert!(probe.step().is_err());
             assert!(matches!(probe.step()?, SortedProbeProgress::Done));
         }
@@ -207,8 +207,8 @@ fn pruned_column_cannot_supply_positional_rows() -> VortexResult<()> {
             )
             .with_match_mode(mode);
             // Both the matches and their complement need a row from each pair.
-            probe.push_keys(&[0, 2])?;
-            probe.finish_keys();
+            probe.push_input(&[0, 2])?;
+            probe.finish_input();
             let err = drive_probe(&mut probe, &scheduler, &MemoryObjectDriver::new())
                 .expect_err("a pruned column cannot preserve positional alignment");
             assert!(err.to_string().contains("pruned partition 1"), "{err}");
@@ -228,16 +228,16 @@ fn wide_keys_probe_narrow_dictionary_without_truncating() -> VortexResult<()> {
     // An empty UTF-8 key encodes to four zero bytes. Those bytes
     // must never be interpreted as an integer probe.
     let mut wrong = SortedProbe::<String>::new(Arc::clone(&plan));
-    wrong.push_keys(&[String::new()])?;
-    wrong.finish_keys();
+    wrong.push_input(&[String::new()])?;
+    wrong.finish_input();
     assert!(wrong.step().is_err());
 
     let outside = (1_i64 << 32) + 7;
     for (keys, expected) in [(vec![outside], 0), (vec![i64::MIN, 7, outside], 4)] {
         let mut probe = SortedProbe::<i64>::new(Arc::clone(&plan));
         let scheduler = Arc::clone(probe.scheduler());
-        probe.push_keys(&keys)?;
-        probe.finish_keys();
+        probe.push_input(&keys)?;
+        probe.finish_input();
         let batches = drive_probe(&mut probe, &scheduler, &MemoryObjectDriver::new())?;
         assert_eq!(
             batches.iter().map(|batch| batch.len()).sum::<usize>(),
@@ -281,8 +281,8 @@ fn ordered_anti_merge_waits_for_survivors_in_open_runs() -> VortexResult<()> {
         )
         .with_match_mode(MatchMode::Exclude)
         .with_max_wave_keys(1);
-        probe.push_keys(&[6, 11])?;
-        probe.finish_keys();
+        probe.push_input(&[6, 11])?;
+        probe.finish_input();
         let mut result = Vec::new();
         for batch in drive_probe(&mut probe, &scheduler, &MemoryObjectDriver::new())? {
             let values = batch.execute::<PrimitiveArray>(&mut ctx)?;
@@ -330,8 +330,8 @@ fn ordered_projection_merges_mixed_width_keys_before_stripping_them() -> VortexR
         )
         .with_match_mode(mode)
         .with_max_wave_keys(2);
-        probe.push_keys(keys)?;
-        probe.finish_keys();
+        probe.push_input(keys)?;
+        probe.finish_input();
         let mut payloads = Vec::new();
         for batch in drive_probe(&mut probe, &scheduler, &MemoryObjectDriver::new())? {
             let st = batch
@@ -362,8 +362,8 @@ fn ordered_runs_compare_dates_by_days() -> VortexResult<()> {
         SortedProbeOrderMode::KeyOrdered,
         Arc::clone(&scheduler),
     );
-    probe.push_keys(&[-2, 5])?;
-    probe.finish_keys();
+    probe.push_input(&[-2, 5])?;
+    probe.finish_input();
     let mut ctx = ExecutionCtx::new(WORKER_SESSION.clone());
     let mut result = Vec::new();
     for batch in drive_probe(&mut probe, &scheduler, &MemoryObjectDriver::new())? {
@@ -376,19 +376,15 @@ fn ordered_runs_compare_dates_by_days() -> VortexResult<()> {
 }
 
 #[test]
-fn seek_hints_track_physical_cuts_through_gaps() -> VortexResult<()> {
+fn seek_row_hints_track_physical_cuts_through_gaps() -> VortexResult<()> {
     let mut probe = SortedProbe::<i64>::new(leaf(&[1, 3, 9]));
-    probe.push_keys(&[3, 4])?;
+    probe.push_input(&[3, 4])?;
     assert!(matches!(probe.step()?, SortedProbeProgress::Batch(_)));
-    assert!(matches!(
-        probe.step()?,
-        SortedProbeProgress::NeedKeys { seek_hint: 2 }
-    ));
-    probe.push_keys(&[6])?;
-    assert!(matches!(
-        probe.step()?,
-        SortedProbeProgress::NeedKeys { seek_hint: 2 }
-    ));
+    assert!(matches!(probe.step()?, SortedProbeProgress::NeedInput));
+    assert_eq!(probe.cursor().seek_row_hint, 2);
+    probe.push_input(&[6])?;
+    assert!(matches!(probe.step()?, SortedProbeProgress::NeedInput));
+    assert_eq!(probe.cursor().seek_row_hint, 2);
 
     let data = Pairs(vec![Some(leaf(&[1, 2])), Some(leaf(&[8, 9]))]).into_plan();
     let mut probe = SortedProbe::<i64>::new(data)
@@ -411,15 +407,14 @@ fn seek_hints_track_physical_cuts_through_gaps() -> VortexResult<()> {
                 },
             ),
         ]);
-    probe.push_keys(&[4, 5])?;
+    probe.push_input(&[4, 5])?;
     let SortedProbeProgress::Batch(rows) = probe.step()? else {
         return Err(vortex_err!("a gap should seal the earlier zone"));
     };
     assert_eq!(rows.len(), 2);
-    assert!(matches!(
-        probe.step()?,
-        SortedProbeProgress::NeedKeys { seek_hint: 2 }
-    ));
+    assert!(matches!(probe.step()?, SortedProbeProgress::NeedInput));
+    assert_eq!(probe.cursor().seek_row_hint, 2);
+    assert_eq!(probe.seek_key_hint(), Some(&8));
     Ok(())
 }
 
@@ -427,17 +422,14 @@ fn seek_hints_track_physical_cuts_through_gaps() -> VortexResult<()> {
 fn exact_match_retires_unindexed_chunks_after_split_duplicate_run() -> VortexResult<()> {
     let data = Pairs(vec![Some(leaf(&[1, 2])), Some(leaf(&[2, 9]))]).into_plan();
     let mut probe = SortedProbe::<i64>::new(data);
-    probe.push_keys(&[2])?;
-    assert!(matches!(
-        probe.step()?,
-        SortedProbeProgress::NeedKeys { .. }
-    ));
-    probe.push_keys(&[2, 9])?;
+    probe.push_input(&[2])?;
+    assert!(matches!(probe.step()?, SortedProbeProgress::NeedInput));
+    probe.push_input(&[2, 9])?;
     for _ in 0..2 {
         assert!(matches!(probe.step()?, SortedProbeProgress::Batch(_)));
     }
     assert_eq!(probe.cursor().zone_idx, 1);
-    probe.finish_keys();
+    probe.finish_input();
     assert!(matches!(probe.step()?, SortedProbeProgress::Batch(_)));
     assert_eq!(probe.cursor().zone_idx, 2);
     assert!(matches!(probe.step()?, SortedProbeProgress::Done));
@@ -474,8 +466,8 @@ fn partitioned_key_lifts_both_halves_of_a_duplicate_run() -> VortexResult<()> {
         SortedProbeOrderMode::Unordered,
         Arc::clone(&scheduler),
     );
-    probe.push_keys(&[2])?;
-    probe.finish_keys();
+    probe.push_input(&[2])?;
+    probe.finish_input();
     let mut ctx = ExecutionCtx::new(WORKER_SESSION.clone());
     let mut actual = Vec::new();
     for batch in drive_probe(&mut probe, &scheduler, &MemoryObjectDriver::new())? {
@@ -497,8 +489,8 @@ fn partitioned_key_lifts_both_halves_of_a_duplicate_run() -> VortexResult<()> {
 fn sortedness_is_local_to_the_window() -> VortexResult<()> {
     let plan = WindowedPlan::slice(&leaf(&[99, 1, 2, 0]), 1..3)?;
     let mut probe = SortedProbe::<i64>::new(plan);
-    probe.push_keys(&[1])?;
-    probe.finish_keys();
+    probe.push_input(&[1])?;
+    probe.finish_input();
     let io = probe.scheduler().clone();
     let mut ctx = ExecutionCtx::new(WORKER_SESSION.clone());
     let batches = drive_probe(&mut probe, &io, &MemoryObjectDriver::new())?;
@@ -516,10 +508,10 @@ fn sortedness_is_local_to_the_window() -> VortexResult<()> {
 #[test]
 fn failed_key_input_cannot_seal_a_complement() -> VortexResult<()> {
     let mut probe = SortedProbe::<i64>::new(leaf(&[1, 2, 3])).with_match_mode(MatchMode::Exclude);
-    probe.push_keys(&[1])?;
-    assert!(probe.push_keys(&[3, 2]).is_err());
-    assert!(probe.push_keys(&[4]).is_err());
-    probe.finish_keys();
+    probe.push_input(&[1])?;
+    assert!(probe.push_input(&[3, 2]).is_err());
+    assert!(probe.push_input(&[4]).is_err());
+    probe.finish_input();
     assert!(matches!(probe.step()?, SortedProbeProgress::Done));
 
     let mut missing = SortedProbe::<i64>::open(
@@ -531,7 +523,7 @@ fn failed_key_input_cannot_seal_a_complement() -> VortexResult<()> {
         probe.scheduler().clone(),
     )
     .with_match_mode(MatchMode::Exclude);
-    missing.finish_keys();
+    missing.finish_input();
     assert!(missing.step().is_err());
     Ok(())
 }

@@ -219,9 +219,9 @@ impl AggregateFnVTable for DistinctCount {
 mod tests {
     use std::cell::Cell;
 
-    use scandal::ScanRequest;
+    use scandal::operator::scan::ScanRequest;
+    use scandal::operator::scan::{OrderMode, Scan, WorkerProgress};
     use scandal::plan::{AggRequest, AggregateFnVTableExt, RowIdLeaf};
-    use scandal::scan::{OrderMode, Scan, WorkerProgress};
 
     use super::*;
 

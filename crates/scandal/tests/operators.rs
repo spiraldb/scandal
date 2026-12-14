@@ -1,0 +1,204 @@
+//! A single-threaded host driving four operators over resident, partitioned data.
+//! No external work can wake this host, so an outstanding wait means a stall.
+
+#![allow(clippy::tests_outside_test_module)]
+
+use std::sync::Arc;
+
+#[cfg(feature = "merge")]
+use scandal::ZoneKeySpan;
+#[cfg(feature = "merge")]
+use scandal::operator::merge::{DuplicateKeyPolicy, Merge, MergeProgress};
+#[cfg(feature = "probe")]
+use scandal::operator::probe::{
+    MatchMode, RandomProbe, RandomProbeProgress, RandomProbeState, RandomProbeWave, SortedProbe,
+    SortedProbeOrderMode, SortedProbeProgress,
+};
+use scandal::operator::scan::OrderMode;
+use scandal::operator::scan::{Scan, ScanRequest, WorkerProgress};
+use scandal::plan::ConstantLeaf;
+#[cfg(any(feature = "probe", feature = "merge"))]
+use scandal::{ColMask, FieldId, IoLimits, IoScheduler, SortOrder};
+use scandal::{Emit, Plan};
+use vortex_array::arrays::PrimitiveArray;
+use vortex_array::dtype::{DType, Nullability, PType};
+use vortex_array::scalar::Scalar;
+use vortex_array::{ArrayRef, ExecutionCtx};
+use vortex_error::VortexResult;
+use vortex_session::VortexSession;
+
+fn run(keys: &[i64]) -> Arc<Plan> {
+    let partitions = keys
+        .iter()
+        .map(|&key| ConstantLeaf::new(Scalar::from(key), 1).into_plan())
+        .collect();
+    Plan::from_partitions(
+        DType::Primitive(PType::I64, Nullability::NonNullable),
+        partitions,
+    )
+}
+
+#[cfg(any(feature = "probe", feature = "merge"))]
+fn scheduler() -> Arc<IoScheduler> {
+    Arc::new(IoScheduler::new(IoLimits::default(), None))
+}
+
+struct Sink {
+    ctx: ExecutionCtx,
+    keys: Vec<i64>,
+}
+
+impl Sink {
+    fn new() -> Self {
+        Self {
+            ctx: ExecutionCtx::new(VortexSession::empty()),
+            keys: Vec::new(),
+        }
+    }
+
+    fn consume(&mut self, batch: ArrayRef) -> VortexResult<()> {
+        let array = batch.execute::<PrimitiveArray>(&mut self.ctx)?;
+        self.keys.extend_from_slice(array.as_slice::<i64>());
+        Ok(())
+    }
+}
+
+#[test]
+fn scan_preserves_physical_order_across_partitions() -> VortexResult<()> {
+    let plan = run(&[8, 2, 8, 1]);
+    let request = ScanRequest::new(None, Emit::project_all(plan.dtype()));
+    let scan = Scan::open(plan, request, OrderMode::RowOrdered)?;
+    let mut worker = scan.worker();
+    let mut sink = Sink::new();
+    loop {
+        match worker.step()? {
+            WorkerProgress::Batch(batch) => sink.consume(batch)?,
+            WorkerProgress::Yield => continue,
+            WorkerProgress::Blocked(waiter) => assert!(waiter.has_advanced()),
+            WorkerProgress::Done => break,
+        }
+    }
+    assert_eq!(sink.keys, [8, 2, 8, 1]);
+    Ok(())
+}
+
+#[cfg(feature = "probe")]
+#[test]
+fn random_probe_maps_hits_back_to_each_input_wave() -> VortexResult<()> {
+    let mut probe = RandomProbe::open(run(&[8, 2, 1]), ColMask::all(), scheduler());
+    let mut upstream = [
+        RandomProbeWave::from_global_row_ids([2, 9, 2]),
+        RandomProbeWave::from_global_row_ids([0]),
+    ]
+    .into_iter();
+    let mut sink = Sink::new();
+    let mut mappings = Vec::new();
+    loop {
+        match probe.step()? {
+            RandomProbeProgress::Batch(batch) => {
+                assert_eq!(probe.state(), RandomProbeState::NeedInput);
+                mappings.push((batch.wave_len, batch.request_indices));
+                sink.consume(batch.batch)?;
+            }
+            RandomProbeProgress::NeedInput => match upstream.next() {
+                Some(input) => probe.push_input(input)?,
+                None => probe.finish_input(),
+            },
+            RandomProbeProgress::Yield => continue,
+            RandomProbeProgress::Blocked(waiter) => assert!(waiter.has_advanced()),
+            RandomProbeProgress::Done => break,
+        }
+    }
+    assert_eq!(mappings, [(3, vec![0, 2]), (1, vec![0])]);
+    assert_eq!(sink.keys, [1, 1, 8]);
+    Ok(())
+}
+
+#[cfg(feature = "probe")]
+#[test]
+fn sorted_probe_drains_the_anti_join_tail() -> VortexResult<()> {
+    let mut probe = SortedProbe::open(
+        run(&[1, 2, 3, 4, 5]),
+        FieldId(0),
+        ColMask::all(),
+        SortOrder::ascending_sql(),
+        SortedProbeOrderMode::KeyOrdered,
+        scheduler(),
+    )
+    .with_match_mode(MatchMode::Exclude);
+    let keys = [2_i64, 3, 3, 4];
+    let mut upstream = keys.chunks(2);
+    let mut sink = Sink::new();
+    let mut hints = Vec::new();
+    loop {
+        match probe.step()? {
+            SortedProbeProgress::Batch(batch) => sink.consume(batch)?,
+            SortedProbeProgress::NeedInput => {
+                hints.push(probe.cursor().seek_row_hint);
+                match upstream.next() {
+                    Some(input) => probe.push_input(input)?,
+                    None => probe.finish_input(),
+                }
+            }
+            SortedProbeProgress::Yield => continue,
+            SortedProbeProgress::Blocked(waiter) => assert!(waiter.has_advanced()),
+            SortedProbeProgress::Done => break,
+        }
+    }
+    assert_eq!(hints.len(), 3);
+    assert!(hints.is_sorted());
+    assert_eq!(sink.keys, [1, 5]);
+    Ok(())
+}
+
+#[cfg(feature = "merge")]
+#[test]
+fn merge_interleaves_copied_prefixes_and_decoded_rows() -> VortexResult<()> {
+    let sources = [[0_i64, 1, 3, 5], [-1, 2, 3, 4]];
+    let span = |min, max| ZoneKeySpan::Bounded {
+        min,
+        max,
+        has_nulls: false,
+    };
+    let runs = sources
+        .iter()
+        .map(|keys| {
+            let zones = vec![
+                (0..1, span(keys[0], keys[0])),
+                (1..4, span(keys[1], keys[3])),
+            ];
+            (run(keys), Some(zones))
+        })
+        .collect();
+    let mut merge = Merge::open_runs(
+        runs,
+        FieldId(0),
+        ColMask::all(),
+        SortOrder::ascending_sql(),
+        DuplicateKeyPolicy::KeepAll,
+        scheduler(),
+    );
+    let mut sink = Sink::new();
+    let mut copied = 0;
+    loop {
+        match merge.step()? {
+            MergeProgress::Batch(batch) => sink.consume(batch)?,
+            MergeProgress::PassthroughZone {
+                source_idx,
+                source_row_range,
+                ..
+            } => {
+                let rows = usize::try_from(source_row_range.start)?
+                    ..usize::try_from(source_row_range.end)?;
+                copied += rows.len();
+                sink.keys.extend_from_slice(&sources[source_idx][rows]);
+            }
+            MergeProgress::Yield => continue,
+            MergeProgress::Blocked(waiter) => assert!(waiter.has_advanced()),
+            MergeProgress::Done => break,
+        }
+    }
+    assert_eq!(copied, 2);
+    assert_eq!(sink.keys, [-1, 0, 1, 2, 3, 3, 4, 5]);
+    Ok(())
+}

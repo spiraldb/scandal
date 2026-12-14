@@ -87,16 +87,16 @@ use crate::{
     VortexLayoutLowerer, VortexLazyTableFile, VortexLowerCx, VortexLowererRegistry,
     VortexSharedState, WindowSelection,
 };
-use scandal::ScanRequest;
 use scandal::compile::{EvidenceEvaluator, ScanProgram, ZoneStats};
 use scandal::format::LayoutDemand;
 use scandal::io::{
     ByteRead, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, ReadResult,
 };
+use scandal::operator::scan::ScanRequest;
+use scandal::operator::scan::{OrderMode, Scan, WorkerProgress};
 use scandal::plan::{
     AggRequest, ConstantLeaf, Emit, IoCx, LayoutOutput, Plan, RowSequence, ZoneBounds, ZoneSource,
 };
-use scandal::scan::{OrderMode, Scan, WorkerProgress};
 
 const ZONE_LEN: usize = 64;
 

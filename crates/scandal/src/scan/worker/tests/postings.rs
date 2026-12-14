@@ -2,7 +2,7 @@
 //! posting order, duplicates and where the index sits relative to a zone map.
 use super::*;
 use crate::plan::RowRestriction;
-use crate::split::{ResolvedDeleteSource, SplitProgress, Splitter, WindowedPlan};
+use crate::split::{ResolvedDeleteSource, Splitter, SplitterProgress, WindowedPlan};
 use std::collections::BTreeMap;
 use std::sync::atomic::AtomicI64;
 
@@ -222,7 +222,7 @@ fn split_and_window_keep_the_child_origin_and_residual() -> VortexResult<()> {
         deletes: Arc::new(ResolvedDeleteSource::new(RowSet::from_indices(vec![6, 9]))),
     });
     let mut splitter = Splitter::new(plan, 2).with_request(request.clone());
-    let SplitProgress::Done(parts) = splitter.step()? else {
+    let SplitterProgress::Done(parts) = splitter.step()? else {
         panic!("resident lookup requested I/O")
     };
     assert_eq!(splitter.stats().zones_evaluated, 0);
@@ -342,7 +342,7 @@ fn prepared_postings_are_local_to_one_execution_and_must_fit_the_child() -> Vort
         }
         if malformed {
             let mut splitter = Splitter::new(indexed, 2).with_request(request.clone());
-            let SplitProgress::Done(parts) = splitter.step()? else {
+            let SplitterProgress::Done(parts) = splitter.step()? else {
                 panic!("resident lookup requested I/O")
             };
             let mut rows = Vec::new();

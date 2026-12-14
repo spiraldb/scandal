@@ -4,15 +4,15 @@ use std::sync::Arc;
 
 use scandal::io::{IoScheduler, ObjectId, ObjectSpec};
 use scandal::kernel::{CompositeKeySpec, ProbeKey, RowKey, SortOrder};
+use scandal::operator::probe::{KeySpanReadPlan, ZoneKeySpans};
 use scandal::plan::{FieldId, IoCx, Plan};
-use scandal::probe::sorted::{KeySpanFetch, ZoneKeySpans};
 use vortex_array::buffer::BufferHandle;
 use vortex_error::{VortexResult, vortex_bail};
 use vortex_file::Footer;
 use vortex_session::VortexSession;
 
 use super::VortexPlanBuilder;
-use crate::sorted_probe::{VortexSemiJoinZones, VortexZoneMetaSpec};
+use crate::sorted_probe::{VortexKeySpans, VortexZoneMetaSpec};
 
 /// A whole-file plan and the physical metadata from the same open. Object IDs
 /// are local to the scheduler that opened the run.
@@ -59,28 +59,28 @@ impl VortexRun {
     }
 
     /// Describes a primitive key's metadata for a mixed-format merge or sorted probe.
-    pub fn key_span_fetch<K: ProbeKey + 'static>(
+    pub fn key_span_read_plan<K: ProbeKey + 'static>(
         &self,
         key: FieldId,
-    ) -> VortexResult<Option<KeySpanFetch<K>>> {
-        self.group_fetch(key, None, VortexSemiJoinZones::decode_spec::<K>)
+    ) -> VortexResult<Option<KeySpanReadPlan<K>>> {
+        self.group_read_plan(key, None, VortexKeySpans::decode_spec::<K>)
     }
 
-    pub(crate) fn prefix_fetch(
+    pub(crate) fn prefix_read_plan(
         &self,
         key: &CompositeKeySpec,
-    ) -> VortexResult<Option<KeySpanFetch<RowKey>>> {
+    ) -> VortexResult<Option<KeySpanReadPlan<RowKey>>> {
         let prefix = key.clone();
-        self.group_fetch(
+        self.group_read_plan(
             key.leading().field,
             Some(key.clone()),
             move |spec, handle, _| {
-                VortexSemiJoinZones::decode_composite_leading_spec(spec, handle, &prefix)
+                VortexKeySpans::decode_composite_leading_spec(spec, handle, &prefix)
             },
         )
     }
 
-    fn group_fetch<K>(
+    fn group_read_plan<K>(
         &self,
         key: FieldId,
         composite: Option<CompositeKeySpec>,
@@ -92,13 +92,13 @@ impl VortexRun {
         + Clone
         + Send
         + 'static,
-    ) -> VortexResult<Option<KeySpanFetch<K>>> {
+    ) -> VortexResult<Option<KeySpanReadPlan<K>>> {
         let Some(groups) =
-            VortexSemiJoinZones::resolve_specs(&self.footer, key, self.object_id, &self.session)?
+            VortexKeySpans::resolve_specs(&self.footer, key, self.object_id, &self.session)?
         else {
             return Ok(None);
         };
-        let mut fetch = KeySpanFetch::new(
+        let mut read_plan = KeySpanReadPlan::new(
             Arc::clone(&self.plan),
             Arc::clone(&self.scheduler),
             key,
@@ -106,16 +106,16 @@ impl VortexRun {
         );
         for spec in groups {
             let decode = decode.clone();
-            fetch.push(spec.target, move |handle, order| {
+            read_plan.push(spec.target, move |handle, order| {
                 decode(&spec, handle, order)
             });
         }
-        Ok(Some(fetch))
+        Ok(Some(read_plan))
     }
 
     #[cfg(test)]
     pub(crate) fn zone_spec(&self, key: FieldId) -> VortexResult<Option<VortexZoneMetaSpec>> {
-        VortexSemiJoinZones::resolve_spec(&self.footer, key, self.object_id, &self.session)
+        VortexKeySpans::resolve_spec(&self.footer, key, self.object_id, &self.session)
     }
 }
 

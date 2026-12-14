@@ -2,9 +2,9 @@
 
 use std::sync::Arc;
 
-use scandal::ScanRequest;
+use scandal::operator::scan::ScanRequest;
+use scandal::operator::scan::{OrderMode, Scan, WorkerProgress};
 use scandal::plan::{Plan, RowIdLeaf, RowSet, gt, lit, lt, or, root};
-use scandal::scan::{OrderMode, Scan, WorkerProgress};
 use scandal::split::ResolvedDeleteSource;
 use vortex_array::ExecutionCtx;
 use vortex_array::arrays::PrimitiveArray;

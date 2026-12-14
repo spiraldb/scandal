@@ -4,11 +4,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 
-use scandal::ScanRequest;
 use scandal::compile::ScanProgram;
 use scandal::io::{ByteRead, IoLimits, IoScheduler, ObjectSpec, ReadResult, ReadTarget};
+use scandal::operator::scan::ScanRequest;
+use scandal::operator::scan::{
+    EvidenceAction, EvidenceEvent, EvidenceSkip, OrderMode, Scan, WorkerStep,
+};
 use scandal::plan::{FieldId, FieldMask, FieldMaskOps, FieldTable, Plan, and, col, gt, lit};
-use scandal::scan::{EvidenceAction, EvidenceEvent, EvidenceSkip, OrderMode, Scan, WorkerStep};
 use vortex_array::ExecutionCtx;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::buffer::BufferHandle;

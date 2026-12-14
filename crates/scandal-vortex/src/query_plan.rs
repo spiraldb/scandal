@@ -13,11 +13,11 @@ use std::sync::atomic::AtomicU64;
 
 use futures::future::BoxFuture;
 use rustc_hash::{FxHashMap, FxHashSet};
-use scandal::ScanRequest;
 use scandal::cache::PlanCacheIdentity;
 use scandal::format::LayoutDemand;
 use scandal::io::{ByteRead, IoIntent, IoRequest, ObjectId, ObjectIdentity, ReadTarget};
 use scandal::kernel::RowSet;
+use scandal::operator::scan::ScanRequest;
 use scandal::plan::{
     AggRequest, Field, FieldId, FieldMask, FieldMaskOps, IoCx, LazyLayout, LazyNode,
     MetadataRequest, Plan, RowRestriction, ValueBound, ZoneSelection, ZoneSource,
@@ -46,7 +46,7 @@ static GLOBAL_NEXT_SHARE_ID: LazyLock<Arc<AtomicU64>> =
     LazyLock::new(|| Arc::new(AtomicU64::new(1)));
 
 /// Returns a process-wide monotonic `ShareId` counter so distinct files lowered into a shared
-/// [`scandal::scan::Scan`] (e.g. multi-file `VortexLazyTableFile` scans) never assign
+/// [`scandal::operator::scan::Scan`] (e.g. multi-file `VortexLazyTableFile` scans) never assign
 /// colliding `ShareId`s.
 #[must_use]
 pub(crate) fn global_next_share_id() -> Arc<AtomicU64> {
@@ -446,8 +446,8 @@ impl fmt::Debug for VortexLazyTableFile {
 
 impl VortexLazyTableFile {
     /// Combines lazy table files into one [`Plan::RowSequence`] for cross-file work-stealing inside a
-    /// single [`scandal::scan::Scan`]. The layout retains physical file order. Supply ranking
-    /// per execution through [`scandal::scan::ScanBuilder::with_priority_order`].
+    /// single [`scandal::operator::scan::Scan`]. The layout retains physical file order. Supply ranking
+    /// per execution through [`scandal::operator::scan::ScanBuilder::with_priority_order`].
     #[must_use]
     pub fn build_table_plan(files: Vec<Arc<VortexLazyTableFile>>, dtype: DType) -> Arc<Plan> {
         let children: Vec<Arc<Plan>> = files
@@ -793,11 +793,11 @@ mod tests {
         ReadResult,
     };
     use scandal::kernel::RowSet;
+    use scandal::operator::scan::{OrderMode, PriorityOrder, Scan, WorkerProgress};
     use scandal::plan::{
         AggRequest, AggregateFnVTableExt, ColMask, FieldId, LazyNode, MetadataRequest,
         NumericalAggregateOpts, Plan, RowRestriction, ValueBound,
     };
-    use scandal::scan::{OrderMode, PriorityOrder, Scan, WorkerProgress};
     use vortex_array::aggregate_fn::fns::min::Min;
     use vortex_array::aggregate_fn::session::AggregateFnSession;
     use vortex_array::arrays::{PrimitiveArray, StructArray};
@@ -939,13 +939,13 @@ mod tests {
             let vxf = session.open_options().open_buffer(file_bytes.clone())?;
             let root_dt = vxf.dtype().clone();
 
-            let request_a = scandal::ScanRequest::project_columns(
+            let request_a = scandal::operator::scan::ScanRequest::project_columns(
                 &root_dt,
                 None,
                 ColMask::from_indices(vec![FieldId(0)]),
             )?;
 
-            let request_b = scandal::ScanRequest::project_columns(
+            let request_b = scandal::operator::scan::ScanRequest::project_columns(
                 &root_dt,
                 None,
                 ColMask::from_indices(vec![FieldId(1)]),
@@ -1122,7 +1122,7 @@ mod tests {
                     col("event_time"),
                 )
                 .bind(&root_dt)?;
-                let request = scandal::ScanRequest::project_columns(
+                let request = scandal::operator::scan::ScanRequest::project_columns(
                     &root_dt,
                     Some(predicate),
                     ColMask::from_indices(vec![FieldId(0)]),

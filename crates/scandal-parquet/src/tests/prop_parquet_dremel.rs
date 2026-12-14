@@ -20,12 +20,12 @@ use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::basic::{Compression, Encoding};
 use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersion};
-use scandal::ScanRequest;
 use scandal::io::{
     ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, ReadResult,
 };
+use scandal::operator::scan::ScanRequest;
+use scandal::operator::scan::{OrderMode, Scan, WorkerProgress};
 use scandal::plan::{ColMask, Expression, IoCx, col, eq, gt_eq, lit};
-use scandal::{OrderMode, Scan, WorkerProgress};
 use vortex_array::buffer::BufferHandle;
 use vortex_arrow::ExecuteArrowExt;
 use vortex_buffer::ByteBuffer;

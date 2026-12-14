@@ -12,7 +12,7 @@ use crate::io::IoRequest;
 use crate::plan::{EvalCx, LeafNode, PartitionIndex, PartitionSource, Plan, ReadBuffers, RowSet};
 use crate::plan::{RowDomain, RowSequence, SeekGranularity};
 use crate::scan::PartitionRun;
-use crate::split::{LazyExpansion, SplitProgress, Splitter, WindowedPlan};
+use crate::split::{ExpansionDepth, Splitter, SplitterProgress, WindowedPlan};
 
 #[derive(Debug, Default)]
 struct UnevenSequence {
@@ -259,9 +259,9 @@ fn sequence_errors_survive_splitting_and_windowing() -> VortexResult<()> {
         );
     }
     let deferred = Splitter::new(Arc::clone(&plan), 1)
-        .with_lazy_expansion(LazyExpansion::MinimalHierarchy)
+        .with_expansion_depth(ExpansionDepth::MinimalHierarchy)
         .step()?;
-    assert!(matches!(deferred, SplitProgress::Done(parts) if parts.len() == 1));
+    assert!(matches!(deferred, SplitterProgress::Done(parts) if parts.len() == 1));
 
     let window = WindowedPlan::slice(&plan, 2..8)?;
     let Plan::RowSequence(RowSequence::OnDemand(seq)) = window.as_ref() else {

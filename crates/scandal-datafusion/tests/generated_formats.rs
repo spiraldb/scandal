@@ -32,12 +32,12 @@ use parquet::basic::Encoding;
 use parquet::file::metadata::PageIndexPolicy;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet::file::reader::{FileReader, SerializedFileReader};
-use scandal::ScanRequest;
 use scandal::format::Directory;
 use scandal::host::{HostIoDriver, LocalFileDriver, MemoryObjectDriver, SyncArrayScanner};
 use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
+use scandal::operator::scan::ScanRequest;
+use scandal::operator::scan::{OrderMode, Scan};
 use scandal::plan::{ColMask, Expression, FieldId, col, gt_eq, lit, lt};
-use scandal::scan::{OrderMode, Scan};
 use scandal_datafusion::{
     ScandalFormat, ScandalTableConfig, ScandalTableProvider, SessionStateBuilderExt,
     default_scandal_session,

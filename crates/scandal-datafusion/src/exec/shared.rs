@@ -16,7 +16,7 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use futures::{Stream, TryStreamExt, stream};
 use parking_lot::Mutex;
 use scandal::host::HostScanTelemetry;
-use scandal::scan::{Scan, ScanAdmission, ScanParticipant};
+use scandal::operator::scan::{Scan, ScanAdmission, ScanParticipant};
 use scandal_tokio::{IoPumpMetrics, ScanArrayStream};
 use vortex_array::{ExecutionCtx, dtype::DType};
 

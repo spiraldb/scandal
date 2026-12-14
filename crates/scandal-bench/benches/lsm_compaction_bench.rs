@@ -27,8 +27,8 @@ use std::time::{Duration, Instant};
 use futures::TryStreamExt;
 use scandal::host::{HostIoDriver, LocalFileDriver};
 use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
-use scandal::kernel::{LoserTree, MergeOutput, MergePolicy, SortOrder};
-use scandal::merge::{CombineMode, Merge};
+use scandal::kernel::{DuplicateKeyPolicy, KeyMergeResult, LoserTree, SortOrder};
+use scandal::operator::merge::{Merge, PayloadCombineMode};
 use scandal::plan::{ColMask, FieldId, IoCx};
 use scandal_vortex::{VortexMergeExt, VortexPassthroughWriter, VortexRun};
 use vortex::VortexSessionDefault;
@@ -142,11 +142,11 @@ fn main() -> BenchResult {
         );
         println!("{}", "-".repeat(118));
 
-        for policy in [MergePolicy::KeepAll, MergePolicy::LastWriteWins] {
-            let policy_label = match policy {
-                MergePolicy::KeepAll => "KeepAll",
-                MergePolicy::LastWriteWins => "LWW",
-                MergePolicy::Combine => "Combine",
+        for duplicate_key_policy in [DuplicateKeyPolicy::KeepAll, DuplicateKeyPolicy::LastWriteWins] {
+            let policy_label = match duplicate_key_policy {
+                DuplicateKeyPolicy::KeepAll => "KeepAll",
+                DuplicateKeyPolicy::LastWriteWins => "LWW",
+                DuplicateKeyPolicy::Combine => "Combine",
             };
 
             for wl in &workloads {
@@ -160,7 +160,7 @@ fn main() -> BenchResult {
                 let baseline = bench_full_decode_recompress(
                     &session,
                     wl,
-                    policy,
+                    duplicate_key_policy,
                     &full_out_path,
                     iters,
                 )
@@ -168,7 +168,7 @@ fn main() -> BenchResult {
                 let passthrough = bench_zero_recompress_passthrough(
                     &session,
                     wl,
-                    policy,
+                    duplicate_key_policy,
                     &pt_out_path,
                     iters,
                 )
@@ -370,7 +370,7 @@ async fn ensure_workload(
 async fn bench_full_decode_recompress(
     session: &VortexSession,
     wl: &PreparedWorkload,
-    policy: MergePolicy,
+    duplicate_key_policy: DuplicateKeyPolicy,
     out_path: &Path,
     iters: usize,
 ) -> BenchResult<CompactionBenchRow> {
@@ -395,7 +395,7 @@ async fn bench_full_decode_recompress(
 
         // 2. Run 4-way `LoserTree` merge into `ZONE_ROWS`-sized `StructArray` chunks and stream
         //    through `WriteStrategyBuilder` (`ALP` + `FSST` + `FoR` + `ZonedLayout`) to `out_path`.
-        let merged_chunks = loser_tree_merge_decoded_runs(&decoded_runs, policy)?;
+        let merged_chunks = loser_tree_merge_decoded_runs(&decoded_runs, duplicate_key_policy)?;
         let out_dtype = merged_chunks[0].dtype().clone();
         let strategy = WriteStrategyBuilder::from_session(session)
             .with_row_block_size(ZONE_ROWS)
@@ -483,11 +483,11 @@ async fn decode_sst_columns_for_baseline(
 
 fn loser_tree_merge_decoded_runs(
     runs: &[DecodedRunCols],
-    policy: MergePolicy,
+    duplicate_key_policy: DuplicateKeyPolicy,
 ) -> BenchResult<Vec<ArrayRef>> {
     let mut cursors = vec![0usize; runs.len()];
     let heads: Vec<Option<i64>> = runs.iter().map(|r| r.keys.first().copied()).collect();
-    let mut tree = LoserTree::new(heads, policy, Ord::cmp);
+    let mut tree = LoserTree::new(heads, duplicate_key_policy, Ord::cmp);
     let mut out_chunks = Vec::new();
 
     let mut k_buf = BufferMut::<i64>::with_capacity(ZONE_ROWS);
@@ -545,13 +545,14 @@ fn loser_tree_merge_decoded_runs(
             Ord::cmp,
         );
         let chosen = match step {
-            MergeOutput::Single { stream_idx, .. } | MergeOutput::LastWrite { stream_idx, .. } => {
+            KeyMergeResult::Single { stream_idx, .. }
+            | KeyMergeResult::LastWrite { stream_idx, .. } => {
                 Some((stream_idx, cursors[stream_idx] - 1))
             }
-            MergeOutput::Combined { streams, .. } => {
+            KeyMergeResult::Combined { streams, .. } => {
                 streams.last().copied().map(|s| (s, cursors[s] - 1))
             }
-            MergeOutput::Done => None,
+            KeyMergeResult::Done => None,
         };
         let Some((s_idx, r_idx)) = chosen else {
             break;
@@ -575,7 +576,7 @@ fn loser_tree_merge_decoded_runs(
 async fn bench_zero_recompress_passthrough(
     session: &VortexSession,
     wl: &PreparedWorkload,
-    policy: MergePolicy,
+    duplicate_key_policy: DuplicateKeyPolicy,
     out_path: &Path,
     iters: usize,
 ) -> BenchResult<CompactionBenchRow> {
@@ -647,10 +648,10 @@ async fn bench_zero_recompress_passthrough(
             FieldId(0),
             ColMask::all(),
             sort_order,
-            policy,
+            duplicate_key_policy,
             Arc::clone(&scheduler),
         )?
-        .with_combine_mode(CombineMode::SumNumeric);
+        .with_payload_combine_mode(PayloadCombineMode::SumNumeric);
 
         let writer = VortexPassthroughWriter::try_with_zone_block_rows(
             session.clone(),

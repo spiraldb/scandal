@@ -41,6 +41,7 @@ use scandal::compile::ScanProgram;
 use scandal::format::LayoutHints;
 use scandal::host::HostIoDriver;
 use scandal::operator::scan::ScanRequest;
+use scandal::operator::scan::{OrderMode, Scan, WorkerProgress};
 use scandal::plan::LazyNode;
 use scandal::plan::{
     AggRequest, AggregateFnVTableExt, CompareOperator, FloatOrder, NumericalAggregateOpts,
@@ -48,7 +49,7 @@ use scandal::plan::{
 };
 use scandal::{
     ByteRead, CoalesceConfig, ColMask, FieldId, IoCx, IoIntent, IoLimits, IoRequest, IoScheduler,
-    ObjectIdentity, ObjectSpec, OrderMode, Plan, ReadResult, RowSet, Scan, WorkerProgress,
+    ObjectIdentity, ObjectSpec, Plan, ReadResult, RowSet,
 };
 use scandal_bench::{DatasetGen, DatasetKind, RunMetrics, ThrottledMetrics, ThrottledObjectStore};
 use scandal_parquet::{ParquetFile, ParquetSession};

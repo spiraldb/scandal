@@ -16,15 +16,15 @@ use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
-use scandal::ScanRequest;
 use scandal::compile::ScanProgram;
 use scandal::io::IoRequest;
+use scandal::operator::scan::ScanRequest;
+use scandal::operator::scan::{OrderMode, Scan, ScanAggState, WorkerProgress};
 use scandal::plan::{
     AggRequest, AggregateFnRef, AggregateFnVTableExt, EvalCx, FieldId, FieldMask, FieldMaskOps,
     FieldTable, IoCx, LeafNode, NumericalAggregateOpts, Plan, ReadBuffers, RowSet, ZoneBounds,
     ZoneSelection, ZoneSource,
 };
-use scandal::scan::{OrderMode, Scan, ScanAggState, WorkerProgress};
 
 #[derive(Debug)]
 struct Column {

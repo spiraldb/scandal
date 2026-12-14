@@ -8,7 +8,7 @@
 //! - `payload: Utf8` (`FSST` / `Zstd` string compression),
 //! - plus `ZonedLayout` per-zone statistics (`Min`, `Max`, `NanCount`, `NullCount`)!
 //!
-//! Verifies all 3 `MergePolicy` modes (`KeepAll`, `LastWriteWins`, `Combine(SumNumeric)`):
+//! Verifies all 3 `DuplicateKeyPolicy` modes (`KeepAll`, `LastWriteWins`, `Combine(SumNumeric)`):
 //! 1. Writes a real `.vortex` file to disk (`tempfile::NamedTempFile` / `TempDir`).
 //! 2. Reads the compacted `.vortex` file unmodified with **upstream `vortex-file`** (`open_options().open_path(...)`
 //!    including filtered `ZonedLayout` predicate pushdown!).
@@ -69,14 +69,14 @@ use vortex_layout::session::LayoutSession;
 use vortex_session::VortexSession;
 
 use crate::{VortexMergeExt, VortexPassthroughWriter, VortexPlanBuilder};
-use scandal::ScanRequest;
 use scandal::compile::ScanProgram;
 use scandal::host::{HostIoDriver, LocalFileDriver, MemoryObjectDriver};
 use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
-use scandal::kernel::{MergePolicy, SortOrder, ZoneKeySpan};
-use scandal::merge::{CombineMode, Merge, MergeStats};
+use scandal::kernel::{DuplicateKeyPolicy, SortOrder, ZoneKeySpan};
+use scandal::operator::merge::{Merge, MergeStats, PayloadCombineMode};
+use scandal::operator::scan::ScanRequest;
+use scandal::operator::scan::{OrderMode, Scan, WorkerProgress};
 use scandal::plan::{ColMask, FieldId, IoCx, bound};
-use scandal::scan::{OrderMode, Scan, WorkerProgress};
 
 const ZONE_ROWS: usize = 512;
 
@@ -259,9 +259,12 @@ fn make_zone_rows(base_key: i64, stride: i64, run_id: i64) -> Vec<CompactRow> {
         .collect()
 }
 
-fn oracle_compact(runs: &[Vec<CompactRow>], policy: MergePolicy) -> Vec<CompactRow> {
-    match policy {
-        MergePolicy::KeepAll => {
+fn oracle_compact(
+    runs: &[Vec<CompactRow>],
+    duplicate_key_policy: DuplicateKeyPolicy,
+) -> Vec<CompactRow> {
+    match duplicate_key_policy {
+        DuplicateKeyPolicy::KeepAll => {
             let mut tagged: Vec<(i64, usize, CompactRow)> = Vec::new();
             for (r_idx, rows) in runs.iter().enumerate() {
                 for r in rows {
@@ -271,7 +274,7 @@ fn oracle_compact(runs: &[Vec<CompactRow>], policy: MergePolicy) -> Vec<CompactR
             tagged.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
             tagged.into_iter().map(|(_, _, r)| r).collect()
         }
-        MergePolicy::LastWriteWins => {
+        DuplicateKeyPolicy::LastWriteWins => {
             let mut map: BTreeMap<i64, CompactRow> = BTreeMap::new();
             for rows in runs {
                 for r in rows {
@@ -280,7 +283,7 @@ fn oracle_compact(runs: &[Vec<CompactRow>], policy: MergePolicy) -> Vec<CompactR
             }
             map.into_values().collect()
         }
-        MergePolicy::Combine => {
+        DuplicateKeyPolicy::Combine => {
             let mut map: BTreeMap<i64, CompactRow> = BTreeMap::new();
             for rows in runs {
                 for r in rows {
@@ -486,12 +489,12 @@ async fn run_four_sst_compaction_suite(session: &VortexSession) -> VortexResult<
 
     let sort_order = SortOrder::ascending_sql();
 
-    for (label, policy) in [
-        ("keep_all", MergePolicy::KeepAll),
-        ("last_write_wins", MergePolicy::LastWriteWins),
-        ("combine_sum", MergePolicy::Combine),
+    for (label, duplicate_key_policy) in [
+        ("keep_all", DuplicateKeyPolicy::KeepAll),
+        ("last_write_wins", DuplicateKeyPolicy::LastWriteWins),
+        ("combine_sum", DuplicateKeyPolicy::Combine),
     ] {
-        let expected = oracle_compact(&raw_runs, policy);
+        let expected = oracle_compact(&raw_runs, duplicate_key_policy);
 
         // Register all 4 SSTs on a sans-IO `IoScheduler` + `MemoryObjectDriver` (`coalesce: None`
         // + small 512B initial read so segment fetches are tracked with 100% precision).
@@ -539,16 +542,16 @@ async fn run_four_sst_compaction_suite(session: &VortexSession) -> VortexResult<
             FieldId(0),
             ColMask::all(),
             sort_order,
-            policy,
+            duplicate_key_policy,
             Arc::clone(&scheduler),
         )?
-        .with_combine_mode(CombineMode::SumNumeric);
+        .with_payload_combine_mode(PayloadCombineMode::SumNumeric);
         // Deliberately split overlap groups across unaligned physical pages.
-        if policy == MergePolicy::Combine {
+        if duplicate_key_policy == DuplicateKeyPolicy::Combine {
             merge = merge.with_window_rows(193);
         }
 
-        if policy == MergePolicy::KeepAll {
+        if duplicate_key_policy == DuplicateKeyPolicy::KeepAll {
             // A single disjoint run would otherwise splice all four columns
             // even though the merge only requested the key.
             let run = merge_runs[0].clone();
@@ -566,7 +569,7 @@ async fn run_four_sst_compaction_suite(session: &VortexSession) -> VortexResult<
                 FieldId(0),
                 ColMask::from_indices(vec![FieldId(0)]),
                 sort_order,
-                policy,
+                duplicate_key_policy,
                 Arc::clone(&scheduler),
             );
             let partial_writer = VortexPassthroughWriter::try_with_zone_block_rows(
@@ -611,7 +614,7 @@ async fn run_four_sst_compaction_suite(session: &VortexSession) -> VortexResult<
                 FieldId(0),
                 ColMask::all(),
                 sort_order,
-                policy,
+                duplicate_key_policy,
                 Arc::clone(&scheduler),
             )?;
             let make_writer = || {
@@ -648,7 +651,7 @@ async fn run_four_sst_compaction_suite(session: &VortexSession) -> VortexResult<
                 FieldId(0),
                 ColMask::all(),
                 sort_order,
-                policy,
+                duplicate_key_policy,
                 Arc::clone(&scheduler),
             )?;
             let result = make_writer()?
@@ -707,7 +710,7 @@ async fn run_four_sst_compaction_suite(session: &VortexSession) -> VortexResult<
             res.write_stats.passthrough_bytes_copied
         );
         vortex_ensure!(
-            if policy == MergePolicy::Combine {
+            if duplicate_key_policy == DuplicateKeyPolicy::Combine {
                 res.write_stats.recompressed_batches > 2
                     && merge.stats().peak_buffered_rows <= 4 * 193
             } else {
@@ -835,7 +838,7 @@ async fn run_four_sst_compaction_suite(session: &VortexSession) -> VortexResult<
         FieldId(0),
         ColMask::all(),
         sort_order,
-        MergePolicy::LastWriteWins,
+        DuplicateKeyPolicy::LastWriteWins,
         Arc::clone(&l2_sched),
     )?;
     let l2_writer = VortexPassthroughWriter::try_with_zone_block_rows(
@@ -865,7 +868,7 @@ async fn run_four_sst_compaction_suite(session: &VortexSession) -> VortexResult<
             .ok_or_else(|| vortex_err!("missing L2 slot {col_slot}"))?;
         assert!(layout_fully_zoned_covered(&col_layout)?);
     }
-    let mut expected_l2 = oracle_compact(&raw_runs, MergePolicy::LastWriteWins);
+    let mut expected_l2 = oracle_compact(&raw_runs, DuplicateKeyPolicy::LastWriteWins);
     expected_l2.extend(delta_rows);
     assert_eq!(
         read_with_upstream_vortex_file(session, &l2_out_path).await?,
@@ -938,7 +941,7 @@ async fn run_four_sst_compaction_suite(session: &VortexSession) -> VortexResult<
         FieldId(0),
         ColMask::all(),
         sort_order,
-        MergePolicy::LastWriteWins,
+        DuplicateKeyPolicy::LastWriteWins,
         Arc::clone(&scheduler),
     )?;
     let dict_writer = VortexPassthroughWriter::try_with_zone_block_rows(
@@ -961,7 +964,7 @@ async fn run_four_sst_compaction_suite(session: &VortexSession) -> VortexResult<
         "expected hybrid DictLayout SST passthrough to copy primitive/ALP columns verbatim: {:?}",
         dict_res.write_stats
     );
-    let expected_dict = oracle_compact(&dict_runs, MergePolicy::LastWriteWins);
+    let expected_dict = oracle_compact(&dict_runs, DuplicateKeyPolicy::LastWriteWins);
     let upstream_dict = read_with_upstream_vortex_file(session, &dict_out_path).await?;
     assert_eq!(upstream_dict, expected_dict);
     let (scandal_dict, _) = read_with_scandal_vortex(session, &dict_out_path, None).await?;

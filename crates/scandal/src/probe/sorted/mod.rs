@@ -1,4 +1,4 @@
-//! Sorted key-stream `SortedProbe` (`SemiJoin`): `MatchMode`, `KeyStream`, `FileCursor`,
+//! Sorted key-stream `SortedProbe`: `MatchMode`, `KeyStream`, `FileCursor`,
 //! `SortedProbeState`, `SortedProbeProgress`.
 
 pub mod driver;
@@ -8,13 +8,12 @@ pub mod key_stream;
 pub mod state;
 mod wave_keys;
 
-pub use driver::{SemiJoin, SortedProbe};
+pub use driver::SortedProbe;
 pub use file_cursor::{FileCursor, SortedChunkPlan, SortedFileState};
-pub use key_spans::{KeySpanFetch, KeySpanRequest, ZoneKeySpans};
+pub use key_spans::{KeySpanReadPlan, KeySpanRequest, ZoneKeySpans};
 pub use key_stream::{KeyEncode, KeyStream, ProbeKey};
 pub use state::{
-    MatchMode, ProbeProgress, SemiJoinOrderMode, SemiJoinState, SemiJoinStats,
-    SortedProbeOrderMode, SortedProbeProgress, SortedProbeState, SortedProbeStats,
+    MatchMode, SortedProbeOrderMode, SortedProbeProgress, SortedProbeState, SortedProbeStats,
 };
 
 #[cfg(test)]
@@ -44,9 +43,7 @@ mod tests {
         ColMask, EvalCx, FieldId, FieldTable, KeySlice, LeafNode, Plan, ReadBuffers, RowSet,
     };
 
-    use super::{
-        MatchMode, ProbeProgress, SemiJoin, SortedProbe, SortedProbeOrderMode, SortedProbeProgress,
-    };
+    use super::{MatchMode, SortedProbe, SortedProbeOrderMode, SortedProbeProgress};
 
     #[derive(Debug)]
     struct SortedLeaf {
@@ -161,6 +158,15 @@ mod tests {
         scheduler: &IoScheduler,
         driver: &MemoryObjectDriver,
     ) -> VortexResult<Vec<ArrayRef>> {
+        drive_until(probe, scheduler, driver, super::SortedProbeState::Done)
+    }
+
+    fn drive_until<K: super::ProbeKey>(
+        probe: &mut SortedProbe<K>,
+        scheduler: &IoScheduler,
+        driver: &MemoryObjectDriver,
+        expected: super::SortedProbeState,
+    ) -> VortexResult<Vec<ArrayRef>> {
         let mut batches = Vec::new();
         loop {
             match probe.step()? {
@@ -169,38 +175,43 @@ mod tests {
                 SortedProbeProgress::Blocked(_) => {
                     driver.drive_sync(scheduler, 64);
                 }
-                SortedProbeProgress::NeedKeys { .. } | SortedProbeProgress::Done => break,
+                SortedProbeProgress::NeedInput | SortedProbeProgress::Done => break,
             }
         }
+        assert_eq!(probe.state(), expected);
         Ok(batches)
     }
 
     #[test]
-    fn semi_join_collapses_duplicate_keys_and_emits_matched_batches() {
+    fn sorted_probe_collapses_duplicate_keys_and_emits_matched_batches() {
         let dtype = DType::Primitive(PType::I64, Nullability::NonNullable);
         let plan = Arc::new(Plan::Leaf(Arc::new(SortedLeaf::in_mem(
             dtype,
             vec![5, 10, 15, 20, 25, 30, 35],
         ))));
-        let mut sj: SemiJoin<i64> = SemiJoin::new(plan);
+        let mut sorted_probe: SortedProbe<i64> = SortedProbe::new(plan);
 
         assert!(matches!(
-            sj.step().expect("step"),
-            ProbeProgress::NeedKeys { seek_hint: 0 }
+            sorted_probe.step().expect("step"),
+            SortedProbeProgress::NeedInput
         ));
-        sj.push_keys(&[10, 10, 20]).expect("push");
-        sj.push_keys(&[20, 30]).expect("push");
-        sj.finish_keys();
+        assert_eq!(sorted_probe.cursor().seek_row_hint, 0);
+        sorted_probe.push_input(&[10, 10, 20]).expect("push");
+        sorted_probe.push_input(&[20, 30]).expect("push");
+        sorted_probe.finish_input();
 
-        match sj.step().expect("step") {
-            ProbeProgress::Batch(arr) => {
+        match sorted_probe.step().expect("step") {
+            SortedProbeProgress::Batch(arr) => {
                 let mut ctx = ExecutionCtx::new(crate::scan::worker::WORKER_SESSION.clone());
                 let prim = arr.execute::<PrimitiveArray>(&mut ctx).expect("prim");
                 assert_eq!(prim.as_slice::<i64>(), &[10, 20, 30]);
             }
             other => panic!("expected Batch, got {other:?}"),
         }
-        assert!(matches!(sj.step().expect("step"), ProbeProgress::Done));
+        assert!(matches!(
+            sorted_probe.step().expect("step"),
+            SortedProbeProgress::Done
+        ));
     }
 
     #[test]
@@ -291,11 +302,16 @@ mod tests {
         assert_eq!(probe.match_mode(), MatchMode::Exclude);
 
         let mut emitted = Vec::new();
-        probe.push_keys(&[100, 120])?;
-        emitted.extend(drive_probe(&mut probe, &scheduler, &driver)?);
+        probe.push_input(&[100, 120])?;
+        emitted.extend(drive_until(
+            &mut probe,
+            &scheduler,
+            &driver,
+            super::SortedProbeState::NeedInput,
+        )?);
 
-        probe.push_keys(&[120, 130, 200, 210])?;
-        probe.finish_keys();
+        probe.push_input(&[120, 130, 200, 210])?;
+        probe.finish_input();
         emitted.extend(drive_probe(&mut probe, &scheduler, &driver)?);
 
         let mut ctx = ExecutionCtx::new(crate::scan::worker::WORKER_SESSION.clone());
@@ -335,7 +351,7 @@ mod tests {
         )
         .with_match_mode(MatchMode::Exclude)
         .with_zone_spans(spans);
-        empty_probe.finish_keys();
+        empty_probe.finish_input();
         let all_batches = drive_probe(&mut empty_probe, &scheduler, &driver)?;
         let total_rows: usize = all_batches.iter().map(ArrayRef::len).sum();
         assert_eq!(total_rows, 14);
@@ -399,8 +415,8 @@ mod tests {
             SortedProbeOrderMode::KeyOrdered,
             Arc::clone(&scheduler),
         );
-        probe.push_keys(&[5, 10, 20, 30, 40, 50])?;
-        probe.finish_keys();
+        probe.push_input(&[5, 10, 20, 30, 40, 50])?;
+        probe.finish_input();
 
         let batches = drive_probe(&mut probe, &scheduler, &driver)?;
         let mut ctx = ExecutionCtx::new(crate::scan::worker::WORKER_SESSION.clone());

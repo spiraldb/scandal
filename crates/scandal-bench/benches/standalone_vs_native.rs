@@ -27,14 +27,12 @@ use parquet::arrow::async_reader::{ParquetObjectReader, ParquetRecordBatchStream
 use scandal::format::LayoutHints;
 use scandal::host::HostIoDriver;
 use scandal::operator::scan::ScanRequest;
+use scandal::operator::scan::{OrderMode, Scan, WorkerProgress};
 use scandal::plan::{
     AggRequest, AggregateFnVTableExt, CompareOperator, FloatOrder, NumericalAggregateOpts,
     ScalarCompareMode, and, col, compare_with_mode, gt_eq, like, lit,
 };
-use scandal::{
-    ByteRead, ColMask, FieldId, IoCx, IoLimits, IoScheduler, ObjectSpec, OrderMode, ReadResult,
-    Scan, WorkerProgress,
-};
+use scandal::{ByteRead, ColMask, FieldId, IoCx, IoLimits, IoScheduler, ObjectSpec, ReadResult};
 use scandal_bench::open::{open_full, open_planned};
 use scandal_bench::{DatasetGen, DatasetKind, RunMetrics, ThrottledObjectStore};
 use scandal_tokio::ObjectStoreDriver;

@@ -10,7 +10,7 @@ use vortex_error::{VortexResult, vortex_bail};
 
 use crate::format::LayoutDemand;
 use crate::plan::{PartitionIndex, PartitionSource, Plan, RowSet};
-use crate::probe::random::{PointProbeProgress, Probe, ProbeWave, RowAddress};
+use crate::probe::random::{RandomProbe, RandomProbeProgress, RandomProbeWave, RowAddress};
 use crate::scan::worker::WORKER_SESSION;
 use crate::split::ResolvedDeleteSource;
 
@@ -89,7 +89,7 @@ fn sibling_waves_reuse_the_group_and_preserve_nested_delete_origins() -> VortexR
         ..SparseSource::default()
     });
     let far = LAST as u64 * 4;
-    let mut probe = Probe::new(Arc::new(Plan::Selected {
+    let mut probe = RandomProbe::new(Arc::new(Plan::Selected {
         data: Arc::new(Plan::Deleted {
             data: Plan::from_partition_source(source.clone()),
             deletes: Arc::new(ResolvedDeleteSource::new(RowSet::from_range(far..far + 1))),
@@ -98,12 +98,12 @@ fn sibling_waves_reuse_the_group_and_preserve_nested_delete_origins() -> VortexR
     }));
     let mut ctx = ExecutionCtx::new(WORKER_SESSION.clone());
     for (start, survivor) in [(far, 1u32), (far + 2, 0)] {
-        probe.push_wave(ProbeWave::from_row_ids(vec![
+        probe.push_input(RandomProbeWave::from_row_ids(vec![
             RowAddress::global(start),
             RowAddress::global(start + 1),
             RowAddress::global(8), // outside the restriction, its child would fail to open
         ]))?;
-        let PointProbeProgress::Batch(batch) = probe.step()? else {
+        let RandomProbeProgress::Batch(batch) = probe.step()? else {
             panic!("expected a surviving row from each page");
         };
         assert_eq!(batch.request_indices, [survivor]);
@@ -121,7 +121,7 @@ fn sibling_waves_reuse_the_group_and_preserve_nested_delete_origins() -> VortexR
 fn sparse_points_cache_physical_hits_and_pruned_spans_across_waves() -> VortexResult<()> {
     let source = Arc::new(SparseSource::default());
     let far = LAST as u64 * 4;
-    let mut probe = Probe::new(Arc::new(Plan::Deleted {
+    let mut probe = RandomProbe::new(Arc::new(Plan::Deleted {
         data: Plan::from_partition_source(source.clone()),
         deletes: Arc::new(ResolvedDeleteSource::new(RowSet::from_range(
             far + 2..far + 3,
@@ -130,7 +130,7 @@ fn sparse_points_cache_physical_hits_and_pruned_spans_across_waves() -> VortexRe
     assert_eq!(source.opens.load(Ordering::Relaxed), 0);
     let mut ctx = ExecutionCtx::new(WORKER_SESSION.clone());
     for _ in 0..2 {
-        probe.push_wave(ProbeWave::from_row_ids(vec![
+        probe.push_input(RandomProbeWave::from_row_ids(vec![
             RowAddress::global(far + 3),
             RowAddress::new(0, 4),
             RowAddress::global(1),
@@ -139,7 +139,7 @@ fn sparse_points_cache_physical_hits_and_pruned_spans_across_waves() -> VortexRe
             RowAddress::global(far + 4),
             RowAddress::global(far),
         ]))?;
-        let PointProbeProgress::Batch(batch) = probe.step()? else {
+        let RandomProbeProgress::Batch(batch) = probe.step()? else {
             panic!("expected a point batch");
         };
         assert_eq!(batch.request_indices, [0, 2, 3, 6]);
@@ -151,11 +151,11 @@ fn sparse_points_cache_physical_hits_and_pruned_spans_across_waves() -> VortexRe
         assert_eq!(source.opens.load(Ordering::Relaxed), 3);
     }
 
-    probe.push_wave(ProbeWave::from_row_ids(vec![
+    probe.push_input(RandomProbeWave::from_row_ids(vec![
         RowAddress::global(0),
         RowAddress::global(8),
     ]))?;
-    probe.finish();
+    probe.finish_input();
     for _ in 0..2 {
         let Err(error) = probe.step() else {
             panic!("must not serve a partial wave");
@@ -177,15 +177,15 @@ fn projection_read_planning_and_decode_skip_unrequested_field_partitions() -> Vo
         ),
         leaf: Plan::from_partition_source(source),
     };
-    let mut probe = Probe::new(Arc::new(Plan::Struct {
+    let mut probe = RandomProbe::new(Arc::new(Plan::Struct {
         fields: Arc::new(fields),
         row_count,
     }));
-    probe.push_wave(ProbeWave::from_row_ids(vec![
+    probe.push_input(RandomProbeWave::from_row_ids(vec![
         RowAddress::global(row_count - 1),
         RowAddress::global(0),
     ]))?;
-    let PointProbeProgress::Batch(batch) = probe.step()? else {
+    let RandomProbeProgress::Batch(batch) = probe.step()? else {
         panic!("expected a projected point batch");
     };
     let mut ctx = ExecutionCtx::new(WORKER_SESSION.clone());

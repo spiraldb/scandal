@@ -47,7 +47,6 @@ use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_buffer::{Buffer, ByteBuffer};
 use vortex_error::{VortexResult, vortex_ensure};
 
-use scandal::ScanRequest;
 use scandal::compile::{
     DictPushdownCompiler, DictPushdownEligibility, EvidenceEvaluator, IneligibleReason,
     ScanProgram, ZoneStats,
@@ -56,6 +55,8 @@ use scandal::io::{
     ByteRead, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec,
     PhysicalRead, Priority, ReadResult, ReadTarget,
 };
+use scandal::operator::scan::ScanRequest;
+use scandal::operator::scan::{OrderMode, Scan, WorkerProgress};
 use scandal::plan::{
     AggRequest, AggregateEmptyOptions, AggregateFnRef, AggregateFnVTableExt, ArrayExprExt,
     BoundExpression, CastLeaf, ColMask, ConstantEvidenceSource, ConstantLeaf, DeleteSource, EvalCx,
@@ -63,7 +64,6 @@ use scandal::plan::{
     Plan, ReadBuffers, RemapFieldTable, RowSet, ShareId, ZoneBounds, ZoneSelection, ZoneSource,
     and, col, eq, gt, gt_eq, is_null, like, lit, not, numeric, root,
 };
-use scandal::scan::{OrderMode, Scan, WorkerProgress};
 
 fn make_exec_ctx() -> ExecutionCtx {
     EvidenceEvaluator::pruning_execution_ctx()

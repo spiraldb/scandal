@@ -6,9 +6,9 @@ use crate::kernel::{SortDirection, SortOrder, ZoneKeySpan};
 use crate::plan::{ConstantLeaf, Plan, RowSet};
 use crate::split::ResolvedDeleteSource;
 
-use super::{RunState, ZoneClusterPlanner};
+use super::{MergeRunCursor, ZoneClusterPlanner};
 
-fn run(keys: impl IntoIterator<Item = i64>) -> RunState<i64> {
+fn run(keys: impl IntoIterator<Item = i64>) -> MergeRunCursor<i64> {
     let zones = (0_u64..)
         .zip(keys)
         .map(|(row, key)| {
@@ -20,7 +20,7 @@ fn run(keys: impl IntoIterator<Item = i64>) -> RunState<i64> {
             (row..row + 1, Some(span))
         })
         .collect();
-    RunState {
+    MergeRunCursor {
         plan: Plan::from_partitions(DType::Null, Vec::new()),
         zones,
         zone_cursor: 0,

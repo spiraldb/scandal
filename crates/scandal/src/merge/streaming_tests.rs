@@ -11,7 +11,7 @@ use vortex_error::{VortexResult, vortex_bail};
 
 use crate::format::LayoutDemand;
 use crate::io::{IoLimits, IoScheduler};
-use crate::kernel::{CompositeKeySpec, MergePolicy, SortKeyColumn, SortOrder};
+use crate::kernel::{CompositeKeySpec, DuplicateKeyPolicy, SortKeyColumn, SortOrder};
 use crate::plan::combinators::ConstantLeaf;
 use crate::plan::test_rows::{read_tags, tagged_run};
 use crate::plan::{ColMask, FieldId, PartitionIndex, PartitionSource, Plan};
@@ -63,13 +63,13 @@ impl PartitionIndex for InterleavedRun {
     }
 }
 
-fn open(plans: &[Arc<Plan>], policy: MergePolicy, rows: usize) -> Merge<i64> {
+fn open(plans: &[Arc<Plan>], duplicate_key_policy: DuplicateKeyPolicy, rows: usize) -> Merge<i64> {
     Merge::open_runs(
         plans.iter().map(|plan| (Arc::clone(plan), None)).collect(),
         FieldId(0),
         ColMask::all(),
         SortOrder::ascending_sql(),
-        policy,
+        duplicate_key_policy,
         Arc::new(IoScheduler::new(IoLimits::default(), None)),
     )
     .with_window_rows(rows)
@@ -89,9 +89,9 @@ fn billion_partition_runs_touch_the_poisoned_tail_only_on_demand() -> VortexResu
             .clone()
             .map(|source| Plan::from_partition_source(source));
         let extents = || sources.each_ref().map(|s| s.extent.load(Ordering::Relaxed));
-        let mut merge = open(&plans, MergePolicy::KeepAll, PAGE);
+        let mut merge = open(&plans, DuplicateKeyPolicy::KeepAll, PAGE);
         assert_eq!(extents(), [0, 0]);
-        let MergeProgress::Batch(first) = merge.step_io()? else {
+        let MergeProgress::Batch(first) = merge.step()? else {
             vortex_bail!("expected a bounded prefix from resident keys");
         };
         let first = first.execute::<PrimitiveArray>(&mut ctx)?;
@@ -108,7 +108,7 @@ fn billion_partition_runs_touch_the_poisoned_tail_only_on_demand() -> VortexResu
         }
         let mut emitted = keys.len();
         loop {
-            match merge.step_io() {
+            match merge.step() {
                 Ok(MergeProgress::Batch(batch)) => {
                     assert!((1..=2 * PAGE).contains(&batch.len()));
                     emitted += batch.len();
@@ -122,12 +122,12 @@ fn billion_partition_runs_touch_the_poisoned_tail_only_on_demand() -> VortexResu
             }
         }
         assert!(extents().into_iter().any(|n| n > PAGE));
-        assert!(matches!(merge.step_io()?, MergeProgress::Done));
+        assert!(matches!(merge.step()?, MergeProgress::Done));
     }
     Ok(())
 }
 
-fn check_cuts(runs: &[&[i64]], policy: MergePolicy) -> VortexResult<()> {
+fn check_cuts(runs: &[&[i64]], duplicate_key_policy: DuplicateKeyPolicy) -> VortexResult<()> {
     // Tag every row so unstable ties, stale page offsets and wrong winners
     // remain observable even when every key in the current page is identical.
     let mut sorted = Vec::new();
@@ -142,22 +142,22 @@ fn check_cuts(runs: &[&[i64]], policy: MergePolicy) -> VortexResult<()> {
         plans.push(Plan::from_partitions(children[0].dtype().clone(), children));
     }
     let counts: Vec<_> = runs.iter().map(|r| r.len()).collect();
-    check_pages(&plans, sorted, policy, &counts)
+    check_pages(&plans, sorted, duplicate_key_policy, &counts)
 }
 
 fn check_pages(
     plans: &[Arc<Plan>],
     mut sorted: Vec<(i64, Option<i64>)>,
-    policy: MergePolicy,
+    duplicate_key_policy: DuplicateKeyPolicy,
     live_counts: &[usize],
 ) -> VortexResult<()> {
     sorted.sort_by_key(|&(key, _)| key);
     let mut expected = Vec::new();
     for group in sorted.chunk_by(|a, b| a.0 == b.0) {
-        match policy {
-            MergePolicy::KeepAll => expected.extend_from_slice(group),
-            MergePolicy::LastWriteWins => expected.push(group[group.len() - 1]),
-            MergePolicy::Combine => {
+        match duplicate_key_policy {
+            DuplicateKeyPolicy::KeepAll => expected.extend_from_slice(group),
+            DuplicateKeyPolicy::LastWriteWins => expected.push(group[group.len() - 1]),
+            DuplicateKeyPolicy::Combine => {
                 let sum = group.iter().filter_map(|r| r.1).reduce(|a, b| a + b);
                 expected.push((group[0].0, sum));
             }
@@ -166,13 +166,16 @@ fn check_pages(
 
     let mut ctx = ExecutionCtx::new(WORKER_SESSION.clone());
     for cut in [1, 2, 3, 5, 8, 32] {
-        let mut merge = open(plans, policy, cut);
+        let mut merge = open(plans, duplicate_key_policy, cut);
         let mut actual = Vec::new();
         let mut steps = 0;
         loop {
             steps += 1;
-            assert!(steps < 1024, "merge stalled: {policy:?} cut={cut}");
-            match merge.step_io()? {
+            assert!(
+                steps < 1024,
+                "merge stalled: {duplicate_key_policy:?} cut={cut}"
+            );
+            match merge.step()? {
                 MergeProgress::Done => break,
                 MergeProgress::Batch(batch) => {
                     assert!((1..=cut * plans.len()).contains(&batch.len()));
@@ -183,7 +186,10 @@ fn check_pages(
                 other => vortex_bail!("unexpected resident merge progress {other:?}"),
             }
         }
-        assert_eq!(actual, expected, "{policy:?}, page size {cut}");
+        assert_eq!(
+            actual, expected,
+            "{duplicate_key_policy:?}, page size {cut}"
+        );
         let stats = merge.stats();
         assert!((1..=cut * plans.len()).contains(&stats.peak_buffered_rows));
         let min_pages: usize = live_counts.iter().map(|n| n.div_ceil(cut)).sum();
@@ -218,12 +224,12 @@ fn deleted_winners_and_null_payloads_across_page_cuts() -> VortexResult<()> {
             counts.push(run.len() - deleted.len());
             plans.push(tagged_run(run, deleted));
         }
-        for policy in [
-            MergePolicy::KeepAll,
-            MergePolicy::LastWriteWins,
-            MergePolicy::Combine,
+        for duplicate_key_policy in [
+            DuplicateKeyPolicy::KeepAll,
+            DuplicateKeyPolicy::LastWriteWins,
+            DuplicateKeyPolicy::Combine,
         ] {
-            check_pages(&plans, live.clone(), policy, &counts)?;
+            check_pages(&plans, live.clone(), duplicate_key_policy, &counts)?;
         }
     }
     Ok(())
@@ -237,20 +243,23 @@ fn equal_keys_keep_source_and_row_order_across_refills() -> VortexResult<()> {
             &[4, 4, 4, 5],
             &[0, 1, 2, 3, 4, 4, 4, 4, 4, 10],
         ],
-        MergePolicy::KeepAll,
+        DuplicateKeyPolicy::KeepAll,
     )
 }
 
 #[test]
 fn page_boundaries_preserve_newest_winners_and_complete_combine_groups() -> VortexResult<()> {
-    for policy in [MergePolicy::LastWriteWins, MergePolicy::Combine] {
+    for duplicate_key_policy in [
+        DuplicateKeyPolicy::LastWriteWins,
+        DuplicateKeyPolicy::Combine,
+    ] {
         check_cuts(
             &[
                 &[-4, 1, 3, 6, 8, 10, 17, 18, 24, 30],
                 &[1, 6, 17, 30],
                 &[-4, -2, 0, 1, 6, 7, 8, 9, 11, 17, 25],
             ],
-            policy,
+            duplicate_key_policy,
         )?;
     }
     Ok(())
@@ -276,13 +285,13 @@ fn composite_pages_compare_complete_descending_suffixes_and_null_parents() -> Vo
             plans.iter().map(|p| (Arc::clone(p), None)).collect(),
             spec.clone(),
             ColMask::all(),
-            MergePolicy::LastWriteWins,
+            DuplicateKeyPolicy::LastWriteWins,
             Arc::new(IoScheduler::new(IoLimits::default(), None)),
         )
         .with_window_rows(cut);
         let mut values = Vec::new();
         loop {
-            match merge.step_io()? {
+            match merge.step()? {
                 MergeProgress::Done => break,
                 MergeProgress::Batch(batch) => {
                     let valid = batch.validity()?.execute_mask(batch.len(), &mut ctx)?;

@@ -8,7 +8,7 @@ mod partial_satisfaction_e2e;
 #[cfg(feature = "merge")]
 mod passthrough_writer_e2e;
 #[cfg(feature = "probe")]
-mod semi_join_e2e;
+mod sorted_probe_e2e;
 mod splits;
 mod subtree_expr_pushdown_e2e;
 mod vortex_custom_agg_e2e;
@@ -61,17 +61,17 @@ use scandal::compile::ScanProgram;
 use scandal::io::{
     ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, ReadResult,
 };
+use scandal::operator::scan::{OrderMode, Scan, WorkerProgress};
 use scandal::plan::{
     AggRequest, ColMask, CompareOperator, FieldId, FloatOrder, IoCx, NumericalAggregateOpts, Plan,
     ScalarCompareMode, bound,
 };
-use scandal::scan::{OrderMode, Scan, WorkerProgress};
 
 use crate::{
     DEFAULT_TRANSIENT_DECODED_BUDGET_BYTES, DecodedSegmentCache, DecodedZoneStatsCache,
     VortexLayoutLowerer, VortexLowerCx, VortexLowererRegistry, VortexPlanBuilder, VortexZonePruner,
 };
-use scandal::ScanRequest;
+use scandal::operator::scan::ScanRequest;
 
 /// In-memory `IoScheduler` test pump helper for unit tests.
 #[derive(Debug, Default)]

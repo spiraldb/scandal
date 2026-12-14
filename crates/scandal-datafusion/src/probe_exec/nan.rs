@@ -14,7 +14,7 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{ExecutionPlan, execute_input_stream};
 use datafusion_datasource::memory::MemorySourceConfig;
 use futures::TryStreamExt;
-use scandal::probe::sorted::{MatchMode, SortedProbeStats};
+use scandal::operator::probe::{MatchMode, SortedProbeStats};
 
 use super::{PreparedProbe, ProbeBuild, ScandalSortedProbeExec};
 

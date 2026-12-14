@@ -33,8 +33,8 @@ use futures::future::try_join_all;
 use parking_lot::Mutex;
 
 use scandal::kernel::{ProbeKey, SortDirection, SortOrder, ZoneKeySpan};
+use scandal::operator::probe::{MatchMode, SortedProbe, SortedProbeProgress, SortedProbeStats};
 use scandal::plan::{ColMask, FieldId};
-use scandal::probe::sorted::{MatchMode, SortedProbe, SortedProbeProgress, SortedProbeStats};
 
 use vortex_array::VortexSessionExecute;
 use vortex_arrow::{ArrowExportOptions, ExecuteArrowExt};
@@ -625,7 +625,7 @@ impl ExecutionPlan for ScandalSortedProbeExec {
 struct PartitionStreamState<K: ProbeKey> {
     keys: Arc<[K]>,
     queue: VecDeque<SortedProbe<K>>,
-    active: Option<(SortedProbe<K>, bool)>,
+    active: Option<SortedProbe<K>>,
     // Keep the routes alive through cancellation of the probes above.
     io: TableIo,
     exec_ctx: vortex_array::ExecutionCtx,
@@ -640,7 +640,7 @@ struct PartitionStreamState<K: ProbeKey> {
 
 impl<K: ProbeKey> PartitionStreamState<K> {
     fn finish_probe(&mut self) {
-        if let Some((probe, _)) = self.active.take() {
+        if let Some(probe) = self.active.take() {
             let stats = probe.stats();
             self.agg_stats.zones_skipped += stats.zones_skipped;
             self.agg_stats.zones_probed += stats.zones_probed;
@@ -699,14 +699,16 @@ fn build_partition_probe_stream<K: ProbeKey + Send + Sync + 'static>(
     let stream = futures::stream::try_unfold(state, |mut st| async move {
         loop {
             if st.active.is_none() {
-                if let Some(next_probe) = st.queue.pop_front() {
-                    st.active = Some((next_probe, false));
+                if let Some(mut next_probe) = st.queue.pop_front() {
+                    next_probe.push_input(&st.keys).map_err(vortex_to_df_err)?;
+                    next_probe.finish_input();
+                    st.active = Some(next_probe);
                 } else {
                     return Ok(None);
                 }
             }
 
-            let Some((ref mut probe, ref mut pushed)) = st.active else {
+            let Some(ref mut probe) = st.active else {
                 continue;
             };
             match probe.step().map_err(vortex_to_df_err)? {
@@ -714,17 +716,13 @@ fn build_partition_probe_stream<K: ProbeKey + Send + Sync + 'static>(
                     st.io.pump.kick();
                     waiter.wait().await;
                 }
-                SortedProbeProgress::NeedKeys { .. } if !*pushed => {
-                    if !st.keys.is_empty() {
-                        probe.push_keys(&st.keys).map_err(vortex_to_df_err)?;
-                    }
-                    probe.finish_keys();
-                    *pushed = true;
+                SortedProbeProgress::NeedInput => {
+                    return Err(DataFusionError::Internal(
+                        "sorted probe requested keys after finish_input".to_owned(),
+                    ));
                 }
                 SortedProbeProgress::Yield => {}
-                SortedProbeProgress::NeedKeys { .. } | SortedProbeProgress::Done => {
-                    st.finish_probe()
-                }
+                SortedProbeProgress::Done => st.finish_probe(),
                 SortedProbeProgress::Batch(arr) => {
                     if arr.is_empty() {
                         continue;

@@ -8,8 +8,8 @@ use std::sync::Arc;
 use vortex_error::{VortexResult, vortex_err};
 
 use scandal::io::{IoScheduler, ObjectId};
-use scandal::kernel::{MergePolicy, SortOrder, ZoneKeySpan};
-use scandal::merge::{Merge, MergeKey};
+use scandal::kernel::{DuplicateKeyPolicy, SortOrder, ZoneKeySpan};
+use scandal::operator::merge::{Merge, MergeKey};
 use scandal::plan::{ColMask, FieldId, Plan};
 
 use crate::catalog::DuckDbTableMeta;
@@ -99,10 +99,17 @@ impl DuckDbDatabase {
         key_col: FieldId,
         proj_cols: ColMask,
         order: SortOrder,
-        policy: MergePolicy,
+        duplicate_key_policy: DuplicateKeyPolicy,
         scheduler: Arc<IoScheduler>,
     ) -> VortexResult<Merge<K>> {
-        Merge::<K>::open_duckdb_tables(runs, key_col, proj_cols, order, policy, scheduler)
+        Merge::<K>::open_duckdb_tables(
+            runs,
+            key_col,
+            proj_cols,
+            order,
+            duplicate_key_policy,
+            scheduler,
+        )
     }
 }
 
@@ -114,7 +121,7 @@ pub trait DuckDbMergeExt<K: MergeKey>: Sized {
         key_col: FieldId,
         proj_cols: ColMask,
         order: SortOrder,
-        policy: MergePolicy,
+        duplicate_key_policy: DuplicateKeyPolicy,
         scheduler: Arc<IoScheduler>,
     ) -> Self;
 
@@ -124,7 +131,7 @@ pub trait DuckDbMergeExt<K: MergeKey>: Sized {
         key_col: FieldId,
         proj_cols: ColMask,
         order: SortOrder,
-        policy: MergePolicy,
+        duplicate_key_policy: DuplicateKeyPolicy,
         scheduler: Arc<IoScheduler>,
     ) -> VortexResult<Self>;
 }
@@ -135,11 +142,18 @@ impl<K: MergeKey> DuckDbMergeExt<K> for Merge<K> {
         key_col: FieldId,
         proj_cols: ColMask,
         order: SortOrder,
-        policy: MergePolicy,
+        duplicate_key_policy: DuplicateKeyPolicy,
         scheduler: Arc<IoScheduler>,
     ) -> Self {
         let raw_runs = runs.into_iter().map(DuckDbMergeRun::into_raw_run).collect();
-        Self::open_runs(raw_runs, key_col, proj_cols, order, policy, scheduler)
+        Self::open_runs(
+            raw_runs,
+            key_col,
+            proj_cols,
+            order,
+            duplicate_key_policy,
+            scheduler,
+        )
     }
 
     fn open_duckdb_tables(
@@ -147,7 +161,7 @@ impl<K: MergeKey> DuckDbMergeExt<K> for Merge<K> {
         key_col: FieldId,
         proj_cols: ColMask,
         order: SortOrder,
-        policy: MergePolicy,
+        duplicate_key_policy: DuplicateKeyPolicy,
         scheduler: Arc<IoScheduler>,
     ) -> VortexResult<Self> {
         let mut prepared = Vec::with_capacity(runs.len());
@@ -161,7 +175,12 @@ impl<K: MergeKey> DuckDbMergeExt<K> for Merge<K> {
             )?);
         }
         Ok(Self::open_duckdb_runs(
-            prepared, key_col, proj_cols, order, policy, scheduler,
+            prepared,
+            key_col,
+            proj_cols,
+            order,
+            duplicate_key_policy,
+            scheduler,
         ))
     }
 }

@@ -6,7 +6,7 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
-use scandal::{Plan, Split, SplitProgress, Splitter};
+use scandal::{Plan, Split, Splitter, SplitterProgress};
 
 use crate::error::{ScandalError, ScandalStatus, ffi_guard, ffi_void_guard};
 use crate::table::ScandalTable;
@@ -58,8 +58,8 @@ pub extern "C" fn scandal_table_split(
                     format!("failed to split table: {e}"),
                 )
             })? {
-                SplitProgress::Done(splits) => break splits,
-                SplitProgress::Blocked(waiter) => {
+                SplitterProgress::Done(splits) => break splits,
+                SplitterProgress::Blocked(waiter) => {
                     let completed = tbl.io_driver.drive_sync(&scheduler, 64);
                     if completed == 0 && !waiter.has_advanced() {
                         return Err((

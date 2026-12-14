@@ -21,7 +21,9 @@ use crate::plan::{
     ColMask, EvalCx, Field, FieldId, FieldMask, FieldMaskOps, FieldPath, FieldTable, LeafNode,
     Plan, ReadBuffers, RowSet,
 };
-use crate::probe::random::{CompositeKey, KeySchema, PointProbeProgress, Probe, ProbeWave};
+use crate::probe::random::{
+    CompositeKey, KeySchema, RandomProbe, RandomProbeProgress, RandomProbeWave,
+};
 use crate::scan::worker::WORKER_SESSION;
 
 #[derive(Debug)]
@@ -121,15 +123,15 @@ fn layouts(second: ArrayRef, valid: Option<[bool; 2]>) -> VortexResult<Vec<Arc<P
 fn composite_keys_respect_parent_validity_and_schema_order() -> VortexResult<()> {
     let second = PrimitiveArray::from_iter([1_i64, 2]).into_array();
     for plan in layouts(second, Some([false, true]))? {
-        let mut probe = Probe::new(plan)
+        let mut probe = RandomProbe::new(plan)
             .with_key_schema(KeySchema::composite(vec![FieldId(1), FieldId(0)], None));
         let key = |a: i64, b: i64| CompositeKey::new(vec![a.into(), b.into()]);
-        probe.push_wave(ProbeWave::from_composite_keys(vec![
+        probe.push_input(RandomProbeWave::from_composite_keys(vec![
             key(1, 10),
             key(2, 20),
             key(20, 2),
         ]))?;
-        let PointProbeProgress::Batch(batch) = probe.step()? else {
+        let RandomProbeProgress::Batch(batch) = probe.step()? else {
             panic!("expected key batch")
         };
         assert_eq!(batch.request_indices, [1]);
@@ -158,21 +160,35 @@ fn packed_and_split_projections_agree_on_duplicate_rows_and_misses() -> VortexRe
             (ColMask::from_indices(vec![FieldId(1)]), 2),
             (ColMask::from_paths([path]), 1),
         ] {
-            let mut probe = Probe::open(
+            let mut probe = RandomProbe::open(
                 plan.clone(),
                 mask,
                 Arc::new(IoScheduler::new(IoLimits::unlimited(), None)),
             );
-            probe.push_wave(ProbeWave::from_global_row_ids([1, 99, 0, 1]))?;
-            probe.push_wave(ProbeWave::from_global_row_ids([99]))?;
-            let PointProbeProgress::Batch(hit) = probe.step()? else {
+            probe.push_input(RandomProbeWave::from_global_row_ids([1, 99, 0, 1]))?;
+            probe.push_input(RandomProbeWave::from_global_row_ids([99]))?;
+            let RandomProbeProgress::Batch(hit) = probe.step()? else {
                 panic!("expected rows")
             };
             assert_eq!(hit.request_indices, [0, 2, 3]);
-            let PointProbeProgress::Batch(miss) = probe.step()? else {
+            let RandomProbeProgress::Batch(miss) = probe.step()? else {
                 panic!("expected empty batch")
             };
             assert!(miss.request_indices.is_empty());
+            assert_eq!(miss.wave_len, 1);
+            assert!(!miss.found.value(0));
+            assert!(matches!(probe.step()?, RandomProbeProgress::NeedInput));
+            probe.push_input(RandomProbeWave::from_global_row_ids([]))?;
+            probe.finish_input();
+            let RandomProbeProgress::Batch(empty) = probe.step()? else {
+                panic!("an empty wave must still produce a batch")
+            };
+            assert_eq!(empty.wave_len, 0);
+            assert_eq!(empty.found.len(), 0);
+            assert!(empty.request_indices.is_empty());
+            assert_eq!(empty.batch.len(), 0);
+            assert_eq!(empty.batch.dtype(), hit.batch.dtype());
+            assert!(matches!(probe.step()?, RandomProbeProgress::Done));
             assert_eq!(miss.batch.len(), 0);
             assert_eq!(miss.batch.dtype(), hit.batch.dtype());
             let root = hit.batch.execute::<StructArray>(&mut ctx)?;
@@ -220,17 +236,17 @@ fn packed_fixed_list_projects_elements_on_hits_and_misses() -> VortexResult<()> 
     let path = FieldPath::root()
         .push(Field::ElementType)
         .push(Field::Name("x".into()));
-    let mut probe = Probe::open(
+    let mut probe = RandomProbe::open(
         leaf(fixed),
         ColMask::from_paths([path]),
         Arc::new(IoScheduler::new(IoLimits::unlimited(), None)),
     );
-    probe.push_wave(ProbeWave::from_global_row_ids([1, 99, 0, 1]))?;
-    probe.push_wave(ProbeWave::from_global_row_ids([99]))?;
-    let PointProbeProgress::Batch(hit) = probe.step()? else {
+    probe.push_input(RandomProbeWave::from_global_row_ids([1, 99, 0, 1]))?;
+    probe.push_input(RandomProbeWave::from_global_row_ids([99]))?;
+    let RandomProbeProgress::Batch(hit) = probe.step()? else {
         panic!("expected rows")
     };
-    let PointProbeProgress::Batch(miss) = probe.step()? else {
+    let RandomProbeProgress::Batch(miss) = probe.step()? else {
         panic!("expected empty batch")
     };
     assert_eq!(hit.request_indices, [0, 2, 3]);
@@ -268,14 +284,14 @@ fn empty_projection_still_fetches_packed_parent_validity() -> VortexResult<()> {
         Validity::from_iter([false, true]),
     )?
     .into_array();
-    let mut probe = Probe::open(
+    let mut probe = RandomProbe::open(
         Arc::new(Plan::Leaf(Arc::new(Packed(packed, Some(target))))),
         ColMask::from_indices(Vec::new()),
         io.clone(),
     );
-    probe.push_wave(ProbeWave::from_global_row_ids([1, 0]))?;
-    probe.push_wave(ProbeWave::from_global_row_ids([3]))?;
-    assert!(matches!(probe.step()?, PointProbeProgress::Blocked(_)));
+    probe.push_input(RandomProbeWave::from_global_row_ids([1, 0]))?;
+    probe.push_input(RandomProbeWave::from_global_row_ids([3]))?;
+    assert!(matches!(probe.step()?, RandomProbeProgress::Blocked(_)));
     let mut reads = Vec::new();
     assert_eq!(io.take_reads(1, &mut reads), 1);
     io.complete(
@@ -285,10 +301,10 @@ fn empty_projection_still_fetches_packed_parent_validity() -> VortexResult<()> {
             None,
         )),
     );
-    let PointProbeProgress::Batch(hit) = probe.step()? else {
+    let RandomProbeProgress::Batch(hit) = probe.step()? else {
         panic!("expected rows")
     };
-    let PointProbeProgress::Batch(miss) = probe.step()? else {
+    let RandomProbeProgress::Batch(miss) = probe.step()? else {
         panic!("expected empty batch")
     };
     assert_eq!(hit.batch.dtype(), miss.batch.dtype());
@@ -309,12 +325,12 @@ fn physical_narrowing_cannot_change_nan_or_zero_equality() -> VortexResult<()> {
     ] {
         let plan = leaf(PrimitiveArray::from_iter([-0.0_f64, f64::NAN]).into_array());
         let mut probe =
-            Probe::new(plan).with_key_schema(KeySchema::sorted_primary(FieldId(0), order));
-        probe.push_wave(ProbeWave::from_scalar_keys([
+            RandomProbe::new(plan).with_key_schema(KeySchema::sorted_primary(FieldId(0), order));
+        probe.push_input(RandomProbeWave::from_scalar_keys([
             0.0_f64,
             f64::from_bits(f64::NAN.to_bits() + 1),
         ]))?;
-        let PointProbeProgress::Batch(hit) = probe.step()? else {
+        let RandomProbeProgress::Batch(hit) = probe.step()? else {
             panic!("expected matches")
         };
         assert_eq!(hit.request_indices, expected);
@@ -328,11 +344,11 @@ fn scalar_key_does_not_match_a_composite_prefix() -> VortexResult<()> {
         KeySchema::single(FieldId(0)),
         KeySchema::composite(vec![FieldId(0), FieldId(1)], None),
     ] {
-        let mut probe = Probe::new(leaf(PrimitiveArray::from_iter([7_i64]).into_array()))
+        let mut probe = RandomProbe::new(leaf(PrimitiveArray::from_iter([7_i64]).into_array()))
             .with_key_schema(schema);
-        probe.push_wave(ProbeWave::from_composite_keys(vec![CompositeKey::new(
-            vec![7_i64.into(), 99_i64.into()],
-        )]))?;
+        probe.push_input(RandomProbeWave::from_composite_keys(vec![
+            CompositeKey::new(vec![7_i64.into(), 99_i64.into()]),
+        ]))?;
         assert!(probe.step().is_err());
     }
     Ok(())
@@ -350,10 +366,10 @@ fn blocked_lookup_cannot_resume_with_a_different_schema() -> VortexResult<()> {
     let target = ReadTarget::new(object, ByteRead::range(0, 1));
     let array = PrimitiveArray::from_iter([7_i64]).into_array();
     let plan = Arc::new(Plan::Leaf(Arc::new(Packed(array, Some(target)))));
-    let mut probe = Probe::open(plan, ColMask::all(), io.clone())
+    let mut probe = RandomProbe::open(plan, ColMask::all(), io.clone())
         .with_key_schema(KeySchema::single(FieldId(0)));
-    probe.push_wave(ProbeWave::from_scalar_keys([7_i64]))?;
-    assert!(matches!(probe.step()?, PointProbeProgress::Blocked(_)));
+    probe.push_input(RandomProbeWave::from_scalar_keys([7_i64]))?;
+    assert!(matches!(probe.step()?, RandomProbeProgress::Blocked(_)));
     let mut probe = probe.with_key_schema(KeySchema::composite(Vec::new(), None));
     assert_eq!(io.take_reads(1, &mut Vec::new()), 0);
     assert!(probe.step().is_err());
@@ -364,12 +380,12 @@ fn blocked_lookup_cannot_resume_with_a_different_schema() -> VortexResult<()> {
 #[test]
 fn each_wave_checks_key_types_even_after_a_mixed_width_hit() -> VortexResult<()> {
     let plan = leaf(PrimitiveArray::from_iter([7_i64]).into_array());
-    let mut probe = Probe::new(plan).with_key_schema(KeySchema::single(FieldId(0)));
-    probe.push_wave(ProbeWave::from_scalar_keys([
+    let mut probe = RandomProbe::new(plan).with_key_schema(KeySchema::single(FieldId(0)));
+    probe.push_input(RandomProbeWave::from_scalar_keys([
         Scalar::from(7_i32),
         Scalar::null(DType::Null),
     ]))?;
-    let PointProbeProgress::Batch(hit) = probe.step()? else {
+    let RandomProbeProgress::Batch(hit) = probe.step()? else {
         panic!("expected a mixed-width hit")
     };
     assert_eq!(hit.request_indices, [0]);
@@ -379,7 +395,7 @@ fn each_wave_checks_key_types_even_after_a_mixed_width_hit() -> VortexResult<()>
         Nullability::NonNullable,
     );
     for key in [Scalar::from(7_u64), decimal] {
-        probe.push_wave(ProbeWave::from_scalar_keys([key]))?;
+        probe.push_input(RandomProbeWave::from_scalar_keys([key]))?;
         assert!(probe.step().is_err());
     }
     Ok(())

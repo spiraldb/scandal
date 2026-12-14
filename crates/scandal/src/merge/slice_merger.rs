@@ -1,18 +1,18 @@
-//! Specialized flat tournament over non-null `&[K]` key slices producing compact [`MergeRecipePlan`]s.
+//! Specialized flat tournament over non-null `&[K]` key slices producing compact [`MergeRecipe`]s.
 
 use std::cmp::Ordering;
 
 use vortex_array::arrays::BoolArray;
 
-use crate::kernel::{MergePolicy, RowKeyTable, SortOrder};
+use crate::kernel::{DuplicateKeyPolicy, RowKeyTable, SortOrder};
 
-use super::combine::MergeRecipePlan;
+use super::combine::MergeRecipe;
 use super::key::MergeKey;
 
-/// Outcome statistics produced alongside [`MergeRecipePlan`] by [`SliceMerger::merge_slices`].
+/// Outcome statistics produced alongside [`MergeRecipe`] by [`SliceMerger::merge_slices`].
 #[derive(Debug)]
 pub(crate) struct SliceMergeOutcome {
-    pub(crate) plan: MergeRecipePlan,
+    pub(crate) recipe: MergeRecipe,
     pub(crate) winning_counts: Vec<usize>,
     pub(crate) winning_local_indices: Vec<Vec<u64>>,
     pub(crate) superseded_rows: u64,
@@ -27,11 +27,11 @@ impl SliceMerger {
 
     pub(crate) fn merge_slices<K: MergeKey>(
         slices: &[&[K]],
-        policy: MergePolicy,
+        duplicate_key_policy: DuplicateKeyPolicy,
         order: SortOrder,
     ) -> SliceMergeOutcome {
         let k = slices.len();
-        let is_keep_all = policy == MergePolicy::KeepAll;
+        let is_keep_all = duplicate_key_policy == DuplicateKeyPolicy::KeepAll;
         let total_in_rows: usize = slices.iter().map(|s| s.len()).sum();
 
         let mut winning_counts = vec![0usize; k];
@@ -41,10 +41,10 @@ impl SliceMerger {
                 winning_local_indices[s].reserve(sl.len());
             }
         }
-        let mut plan = MergeRecipePlan::with_capacity(total_in_rows / 2 + 16);
+        let mut recipe = MergeRecipe::with_capacity(total_in_rows / 2 + 16);
         if k == 0 || total_in_rows == 0 {
             return SliceMergeOutcome {
-                plan,
+                recipe,
                 winning_counts,
                 winning_local_indices,
                 superseded_rows: 0,
@@ -76,7 +76,7 @@ impl SliceMerger {
                     winners[2 * i + 1],
                     slices,
                     &cursors,
-                    policy,
+                    duplicate_key_policy,
                     order,
                 );
                 tree[half + i] = l;
@@ -90,8 +90,8 @@ impl SliceMerger {
         let mut combined_groups = 0u64;
         let mut combined_buf: Vec<(u32, u32)> = Vec::with_capacity(k);
 
-        match policy {
-            MergePolicy::KeepAll => {
+        match duplicate_key_policy {
+            DuplicateKeyPolicy::KeepAll => {
                 while tree[0] != Self::SENTINEL {
                     let win = tree[0] as usize;
                     let win_slice = slices[win];
@@ -102,7 +102,15 @@ impl SliceMerger {
                     // Peek runner-up key along leaf-to-root path to drain contiguous runs in a tight
                     // inner slice loop before touching the tournament tree!
                     if cur < win_len {
-                        match Self::runner_up(&tree, slices, &cursors, cap, win, policy, order) {
+                        match Self::runner_up(
+                            &tree,
+                            slices,
+                            &cursors,
+                            cap,
+                            win,
+                            duplicate_key_policy,
+                            order,
+                        ) {
                             None => {
                                 let rem = win_len - cur;
                                 run_len =
@@ -116,7 +124,7 @@ impl SliceMerger {
                                         &win_slice[cur],
                                         ru_s,
                                         ru_key,
-                                        policy,
+                                        duplicate_key_policy,
                                         order,
                                     )
                                 {
@@ -129,17 +137,35 @@ impl SliceMerger {
 
                     cursors[win] = cur;
                     winning_counts[win] += run_len as usize;
-                    plan.push_span(win, run_len);
-                    Self::replay_from(&mut tree, slices, &cursors, &lens, cap, win, policy, order);
+                    recipe.push_span(win, run_len);
+                    Self::replay_from(
+                        &mut tree,
+                        slices,
+                        &cursors,
+                        &lens,
+                        cap,
+                        win,
+                        duplicate_key_policy,
+                        order,
+                    );
                 }
             }
-            MergePolicy::LastWriteWins => {
+            DuplicateKeyPolicy::LastWriteWins => {
                 while tree[0] != Self::SENTINEL {
                     let win = tree[0] as usize;
                     let popped_idx = cursors[win];
                     let win_key = slices[win][popped_idx].clone();
                     cursors[win] = popped_idx + 1;
-                    Self::replay_from(&mut tree, slices, &cursors, &lens, cap, win, policy, order);
+                    Self::replay_from(
+                        &mut tree,
+                        slices,
+                        &cursors,
+                        &lens,
+                        cap,
+                        win,
+                        duplicate_key_policy,
+                        order,
+                    );
 
                     while tree[0] != Self::SENTINEL {
                         let next_s = tree[0] as usize;
@@ -152,23 +178,39 @@ impl SliceMerger {
                         }
                         cursors[next_s] += 1;
                         Self::replay_from(
-                            &mut tree, slices, &cursors, &lens, cap, next_s, policy, order,
+                            &mut tree,
+                            slices,
+                            &cursors,
+                            &lens,
+                            cap,
+                            next_s,
+                            duplicate_key_policy,
+                            order,
                         );
                         superseded_rows += 1;
                     }
 
                     winning_counts[win] += 1;
                     winning_local_indices[win].push(popped_idx as u64);
-                    plan.push_span(win, 1);
+                    recipe.push_span(win, 1);
                 }
             }
-            MergePolicy::Combine => {
+            DuplicateKeyPolicy::Combine => {
                 while tree[0] != Self::SENTINEL {
                     let win = tree[0] as usize;
                     let popped_idx = cursors[win];
                     let win_key = slices[win][popped_idx].clone();
                     cursors[win] = popped_idx + 1;
-                    Self::replay_from(&mut tree, slices, &cursors, &lens, cap, win, policy, order);
+                    Self::replay_from(
+                        &mut tree,
+                        slices,
+                        &cursors,
+                        &lens,
+                        cap,
+                        win,
+                        duplicate_key_policy,
+                        order,
+                    );
 
                     let win_pos_0 = winning_counts[win];
                     winning_counts[win] = win_pos_0 + 1;
@@ -193,7 +235,14 @@ impl SliceMerger {
                         let n_popped = cursors[next_s];
                         cursors[next_s] = n_popped + 1;
                         Self::replay_from(
-                            &mut tree, slices, &cursors, &lens, cap, next_s, policy, order,
+                            &mut tree,
+                            slices,
+                            &cursors,
+                            &lens,
+                            cap,
+                            next_s,
+                            duplicate_key_policy,
+                            order,
                         );
 
                         let wp = winning_counts[next_s];
@@ -207,10 +256,10 @@ impl SliceMerger {
                     }
 
                     if combined_buf.len() == 1 {
-                        plan.push_span(win, 1);
+                        recipe.push_span(win, 1);
                     } else {
                         combined_groups += 1;
-                        plan.push_combined(&combined_buf);
+                        recipe.push_combined(&combined_buf);
                     }
                 }
             }
@@ -218,7 +267,7 @@ impl SliceMerger {
         let _ = &mut lens;
 
         SliceMergeOutcome {
-            plan,
+            recipe,
             winning_counts,
             winning_local_indices,
             superseded_rows,
@@ -233,7 +282,7 @@ impl SliceMerger {
         cursors: &[usize],
         cap: usize,
         win: usize,
-        policy: MergePolicy,
+        duplicate_key_policy: DuplicateKeyPolicy,
         order: SortOrder,
     ) -> Option<(usize, &'a K)> {
         let mut best: Option<(usize, &'a K)> = None;
@@ -246,7 +295,14 @@ impl SliceMerger {
                 best = match best {
                     None => Some((l_idx, l_key)),
                     Some((b_idx, b_key)) => {
-                        if Self::stream_wins(l_idx, l_key, b_idx, b_key, policy, order) {
+                        if Self::stream_wins(
+                            l_idx,
+                            l_key,
+                            b_idx,
+                            b_key,
+                            duplicate_key_policy,
+                            order,
+                        ) {
                             Some((l_idx, l_key))
                         } else {
                             best
@@ -268,7 +324,7 @@ impl SliceMerger {
         lens: &[usize],
         cap: usize,
         stream_idx: usize,
-        policy: MergePolicy,
+        duplicate_key_policy: DuplicateKeyPolicy,
         order: SortOrder,
     ) {
         let mut candidate = if cursors[stream_idx] < lens[stream_idx] {
@@ -279,7 +335,14 @@ impl SliceMerger {
         let mut node = (cap + stream_idx) / 2;
         while node >= 1 {
             let opponent = tree[node];
-            let (w, l) = Self::play_match(candidate, opponent, slices, cursors, policy, order);
+            let (w, l) = Self::play_match(
+                candidate,
+                opponent,
+                slices,
+                cursors,
+                duplicate_key_policy,
+                order,
+            );
             tree[node] = l;
             candidate = w;
             node /= 2;
@@ -293,7 +356,7 @@ impl SliceMerger {
         b: u32,
         slices: &[&[K]],
         cursors: &[usize],
-        policy: MergePolicy,
+        duplicate_key_policy: DuplicateKeyPolicy,
         order: SortOrder,
     ) -> (u32, u32) {
         match (a, b) {
@@ -304,7 +367,7 @@ impl SliceMerger {
                 let bu = bi as usize;
                 let ka = &slices[au][cursors[au]];
                 let kb = &slices[bu][cursors[bu]];
-                if Self::stream_wins(au, ka, bu, kb, policy, order) {
+                if Self::stream_wins(au, ka, bu, kb, duplicate_key_policy, order) {
                     (a, b)
                 } else {
                     (b, a)
@@ -319,15 +382,15 @@ impl SliceMerger {
         a_key: &K,
         b_idx: usize,
         b_key: &K,
-        policy: MergePolicy,
+        duplicate_key_policy: DuplicateKeyPolicy,
         order: SortOrder,
     ) -> bool {
         match a_key.cmp_order(b_key, order) {
             Ordering::Less => true,
             Ordering::Greater => false,
-            Ordering::Equal => match policy {
-                MergePolicy::LastWriteWins => a_idx > b_idx,
-                MergePolicy::KeepAll | MergePolicy::Combine => a_idx < b_idx,
+            Ordering::Equal => match duplicate_key_policy {
+                DuplicateKeyPolicy::LastWriteWins => a_idx > b_idx,
+                DuplicateKeyPolicy::KeepAll | DuplicateKeyPolicy::Combine => a_idx < b_idx,
             },
         }
     }
@@ -339,11 +402,11 @@ impl SliceMerger {
     /// and lists without allocating a single per-row `Vec<u8>`, `String`, or `Option<K>`).
     pub(crate) fn merge_row_tables(
         tables: &[Option<&RowKeyTable>],
-        policy: MergePolicy,
+        duplicate_key_policy: DuplicateKeyPolicy,
         validity: &[Option<BoolArray>],
     ) -> SliceMergeOutcome {
         let k = tables.len();
-        let is_keep_all = policy == MergePolicy::KeepAll;
+        let is_keep_all = duplicate_key_policy == DuplicateKeyPolicy::KeepAll;
         let lens: Vec<usize> = tables
             .iter()
             .map(|t| t.map_or(0, RowKeyTable::len))
@@ -357,10 +420,10 @@ impl SliceMerger {
                 winning_local_indices[s].reserve(len);
             }
         }
-        let mut plan = MergeRecipePlan::with_capacity(total_in_rows / 2 + 16);
+        let mut recipe = MergeRecipe::with_capacity(total_in_rows / 2 + 16);
         if k == 0 || total_in_rows == 0 {
             return SliceMergeOutcome {
-                plan,
+                recipe,
                 winning_counts,
                 winning_local_indices,
                 superseded_rows: 0,
@@ -390,7 +453,7 @@ impl SliceMerger {
                     winners[2 * i + 1],
                     tables,
                     &cursors,
-                    policy,
+                    duplicate_key_policy,
                 );
                 tree[half + i] = l;
                 winners[i] = w;
@@ -403,8 +466,8 @@ impl SliceMerger {
         let mut combined_groups = 0u64;
         let mut combined_buf: Vec<(u32, u32)> = Vec::with_capacity(k);
 
-        match policy {
-            MergePolicy::KeepAll => {
+        match duplicate_key_policy {
+            DuplicateKeyPolicy::KeepAll => {
                 while tree[0] != Self::SENTINEL {
                     let win = tree[0] as usize;
                     let win_len = lens[win];
@@ -414,7 +477,14 @@ impl SliceMerger {
                     if cur < win_len
                         && let Some(win_tbl) = tables[win]
                     {
-                        match Self::row_runner_up(&tree, tables, &cursors, cap, win, policy) {
+                        match Self::row_runner_up(
+                            &tree,
+                            tables,
+                            &cursors,
+                            cap,
+                            win,
+                            duplicate_key_policy,
+                        ) {
                             None => {
                                 let rem = win_len - cur;
                                 run_len =
@@ -428,7 +498,7 @@ impl SliceMerger {
                                         win_tbl.bytes_at(cur),
                                         ru_s,
                                         ru_bytes,
-                                        policy,
+                                        duplicate_key_policy,
                                     )
                                 {
                                     cur += 1;
@@ -440,17 +510,33 @@ impl SliceMerger {
 
                     cursors[win] = cur;
                     winning_counts[win] += run_len as usize;
-                    plan.push_span(win, run_len);
-                    Self::replay_row_from(&mut tree, tables, &cursors, &lens, cap, win, policy);
+                    recipe.push_span(win, run_len);
+                    Self::replay_row_from(
+                        &mut tree,
+                        tables,
+                        &cursors,
+                        &lens,
+                        cap,
+                        win,
+                        duplicate_key_policy,
+                    );
                 }
             }
-            MergePolicy::LastWriteWins => {
+            DuplicateKeyPolicy::LastWriteWins => {
                 while tree[0] != Self::SENTINEL {
                     let win = tree[0] as usize;
                     let popped_idx = cursors[win];
                     let win_bytes = tables[win].map_or(&[][..], |t| t.bytes_at(popped_idx));
                     cursors[win] = popped_idx + 1;
-                    Self::replay_row_from(&mut tree, tables, &cursors, &lens, cap, win, policy);
+                    Self::replay_row_from(
+                        &mut tree,
+                        tables,
+                        &cursors,
+                        &lens,
+                        cap,
+                        win,
+                        duplicate_key_policy,
+                    );
 
                     while tree[0] != Self::SENTINEL {
                         let next_s = tree[0] as usize;
@@ -464,24 +550,38 @@ impl SliceMerger {
                         }
                         cursors[next_s] += 1;
                         Self::replay_row_from(
-                            &mut tree, tables, &cursors, &lens, cap, next_s, policy,
+                            &mut tree,
+                            tables,
+                            &cursors,
+                            &lens,
+                            cap,
+                            next_s,
+                            duplicate_key_policy,
                         );
                         superseded_rows += 1;
                     }
 
                     winning_counts[win] += 1;
                     winning_local_indices[win].push(popped_idx as u64);
-                    plan.push_span(win, 1);
+                    recipe.push_span(win, 1);
                 }
             }
-            MergePolicy::Combine => {
+            DuplicateKeyPolicy::Combine => {
                 let mut group = Vec::with_capacity(k);
                 while tree[0] != Self::SENTINEL {
                     let win = tree[0] as usize;
                     let popped_idx = cursors[win];
                     let win_bytes = tables[win].map_or(&[][..], |t| t.bytes_at(popped_idx));
                     cursors[win] = popped_idx + 1;
-                    Self::replay_row_from(&mut tree, tables, &cursors, &lens, cap, win, policy);
+                    Self::replay_row_from(
+                        &mut tree,
+                        tables,
+                        &cursors,
+                        &lens,
+                        cap,
+                        win,
+                        duplicate_key_policy,
+                    );
 
                     group.clear();
                     group.push((win, popped_idx));
@@ -500,7 +600,13 @@ impl SliceMerger {
                         let n_popped = cursors[next_s];
                         cursors[next_s] = n_popped + 1;
                         Self::replay_row_from(
-                            &mut tree, tables, &cursors, &lens, cap, next_s, policy,
+                            &mut tree,
+                            tables,
+                            &cursors,
+                            &lens,
+                            cap,
+                            next_s,
+                            duplicate_key_policy,
                         );
 
                         group.push((next_s, n_popped));
@@ -508,7 +614,7 @@ impl SliceMerger {
                     }
 
                     combined_groups += u64::from(group.len() > 1);
-                    plan.push_group(
+                    recipe.push_group(
                         group.iter().copied(),
                         validity,
                         &mut winning_counts,
@@ -520,7 +626,7 @@ impl SliceMerger {
         }
 
         SliceMergeOutcome {
-            plan,
+            recipe,
             winning_counts,
             winning_local_indices,
             superseded_rows,
@@ -535,7 +641,7 @@ impl SliceMerger {
         cursors: &[usize],
         cap: usize,
         win: usize,
-        policy: MergePolicy,
+        duplicate_key_policy: DuplicateKeyPolicy,
     ) -> Option<(usize, &'a [u8])> {
         let mut best: Option<(usize, &'a [u8])> = None;
         let mut node = (cap + win) / 2;
@@ -547,7 +653,13 @@ impl SliceMerger {
                 best = match best {
                     None => Some((l_idx, l_bytes)),
                     Some((b_idx, b_bytes)) => {
-                        if Self::row_stream_wins(l_idx, l_bytes, b_idx, b_bytes, policy) {
+                        if Self::row_stream_wins(
+                            l_idx,
+                            l_bytes,
+                            b_idx,
+                            b_bytes,
+                            duplicate_key_policy,
+                        ) {
                             Some((l_idx, l_bytes))
                         } else {
                             best
@@ -568,7 +680,7 @@ impl SliceMerger {
         lens: &[usize],
         cap: usize,
         stream_idx: usize,
-        policy: MergePolicy,
+        duplicate_key_policy: DuplicateKeyPolicy,
     ) {
         let mut candidate = if cursors[stream_idx] < lens[stream_idx] {
             u32::try_from(stream_idx).unwrap_or(Self::SENTINEL)
@@ -578,7 +690,8 @@ impl SliceMerger {
         let mut node = (cap + stream_idx) / 2;
         while node >= 1 {
             let opponent = tree[node];
-            let (w, l) = Self::play_row_match(candidate, opponent, tables, cursors, policy);
+            let (w, l) =
+                Self::play_row_match(candidate, opponent, tables, cursors, duplicate_key_policy);
             tree[node] = l;
             candidate = w;
             node /= 2;
@@ -592,7 +705,7 @@ impl SliceMerger {
         b: u32,
         tables: &[Option<&RowKeyTable>],
         cursors: &[usize],
-        policy: MergePolicy,
+        duplicate_key_policy: DuplicateKeyPolicy,
     ) -> (u32, u32) {
         match (a, b) {
             (Self::SENTINEL, _) => (b, a),
@@ -602,7 +715,7 @@ impl SliceMerger {
                 let bu = bi as usize;
                 let ka = tables[au].map_or(&[][..], |t| t.bytes_at(cursors[au]));
                 let kb = tables[bu].map_or(&[][..], |t| t.bytes_at(cursors[bu]));
-                if Self::row_stream_wins(au, ka, bu, kb, policy) {
+                if Self::row_stream_wins(au, ka, bu, kb, duplicate_key_policy) {
                     (a, b)
                 } else {
                     (b, a)
@@ -617,14 +730,14 @@ impl SliceMerger {
         a_bytes: &[u8],
         b_idx: usize,
         b_bytes: &[u8],
-        policy: MergePolicy,
+        duplicate_key_policy: DuplicateKeyPolicy,
     ) -> bool {
         match a_bytes.cmp(b_bytes) {
             Ordering::Less => true,
             Ordering::Greater => false,
-            Ordering::Equal => match policy {
-                MergePolicy::LastWriteWins => a_idx > b_idx,
-                MergePolicy::KeepAll | MergePolicy::Combine => a_idx < b_idx,
+            Ordering::Equal => match duplicate_key_policy {
+                DuplicateKeyPolicy::LastWriteWins => a_idx > b_idx,
+                DuplicateKeyPolicy::KeepAll | DuplicateKeyPolicy::Combine => a_idx < b_idx,
             },
         }
     }

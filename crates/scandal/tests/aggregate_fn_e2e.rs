@@ -47,19 +47,19 @@ use vortex_expr::{col, get_item, lit, numeric};
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
-use scandal::ScanRequest;
 use scandal::compile::{ScanProgram, ZoneStats};
 use scandal::io::{
     ByteRead, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec,
     PhysicalRead, Priority, ReadResult, ReadTarget,
 };
+use scandal::operator::scan::ScanRequest;
+use scandal::operator::scan::{OrderMode, Scan, ScanAggState, WorkerProgress};
 use scandal::plan::{
     AggRequest, AggregateArgs, AggregateEmptyOptions, AggregateFnId, AggregateFnRef,
     AggregateFnVTable, AggregateFnVTableExt, BoundExpression, EvalCx, FieldId, FieldMask,
     FieldMaskOps, FieldTable, IoCx, LazyLayout, LazyNode, LeafNode, NumericalAggregateOpts, Plan,
     ReadBuffers, RowSet, ZoneBounds, ZoneSelection, ZoneSource, bound,
 };
-use scandal::scan::{OrderMode, Scan, ScanAggState, WorkerProgress};
 
 // ============================================================================
 // Sans-IO Tracked Test Fixtures

@@ -24,11 +24,11 @@ use datafusion::physical_plan::statistics::StatisticsArgs;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use rustc_hash::FxHashMap;
 use scandal::ScanKvCache;
-use scandal::ScanRequest;
 use scandal::format::LayoutHints;
+use scandal::operator::scan::ScanAdmission;
+use scandal::operator::scan::ScanRequest;
+use scandal::operator::scan::{OrderMode, Scan};
 use scandal::plan::{ColMask, FieldId, FieldMask, Plan};
-use scandal::scan::ScanAdmission;
-use scandal::scan::{OrderMode, Scan};
 use vortex_expr::{col, pack};
 use vortex_layout::layouts::row_idx::row_idx;
 

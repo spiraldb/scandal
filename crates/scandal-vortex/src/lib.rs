@@ -127,7 +127,7 @@ pub use registry::{
 };
 #[cfg(feature = "probe")]
 pub use sorted_probe::{
-    VortexCompositeSortedProbeExt, VortexSemiJoinZones, VortexSortedProbeExt, VortexZoneMetaFetch,
+    PendingVortexZoneRead, VortexCompositeSortedProbeExt, VortexKeySpans, VortexSortedProbeExt,
     VortexZoneMetaSpec,
 };
 pub use splits::{natural_chunk_boundaries, natural_chunk_boundaries_with_masks};

@@ -18,28 +18,30 @@ use vortex_error::{VortexError, VortexResult, vortex_err};
 
 use crate::io::IoScheduler;
 use crate::kernel::key_span::Endpoint;
-use crate::kernel::{CompositeKeySpec, LoserTree, MergePolicy, RowKey, SortOrder, ZoneKeySpan};
+use crate::kernel::{
+    CompositeKeySpec, DuplicateKeyPolicy, LoserTree, RowKey, SortOrder, ZoneKeySpan,
+};
 use crate::morsel::{CanonicalSlots, ColumnCache};
 use crate::plan::ordered::OrderedWindow;
 use crate::plan::{ColMask, FieldId, Plan, ReadBuffers};
-use crate::probe::sorted::key_spans::{KeySpanFetch, KeySpanWave};
+use crate::probe::sorted::key_spans::{KeySpanReadPlan, PendingKeySpanReads};
 
-use super::cluster::{RunState, ZoneClusterPlanner};
+use super::cluster::{MergeRunCursor, ZoneClusterPlanner};
 use super::key::{ExtractedKeys, MergeKey};
 use super::overlap::Overlap;
 use super::page::KeyPage;
 use super::plan_io::MergePlanIo;
 use super::projection::MergeProjection;
 use super::reads::{PageReads, Pending, ReadScope};
-use super::state::{CombineMode, MergeProgress, MergeState, MergeStats};
-use super::winners::Winners;
+use super::state::{MergeProgress, MergeState, MergeStats, PayloadCombineMode};
+use super::winners::MergeSelection;
 
 #[derive(Debug)]
 enum MergeWave<K> {
     Idle,
-    LazyZoneMeta(KeySpanWave<K>),
+    LoadingKeySpans(PendingKeySpanReads<K>),
     Keys(Pending<Vec<Option<OrderedWindow>>>),
-    Payloads(Pending<Winners>),
+    Payloads(Pending<MergeSelection>),
     Done,
 }
 
@@ -50,7 +52,7 @@ enum MergeWave<K> {
 /// Both policies require unique keys within each run, including across zone cuts.
 #[derive(Debug)]
 pub struct Merge<K = i64> {
-    runs: Vec<RunState<K>>,
+    runs: Vec<MergeRunCursor<K>>,
     overlap: Option<Overlap<K>>,
     page_rows: usize,
     started: bool,
@@ -60,8 +62,8 @@ pub struct Merge<K = i64> {
     composite_spec: Option<CompositeKeySpec>,
     projection: MergeProjection,
     order: SortOrder,
-    policy: MergePolicy,
-    combine_mode: CombineMode,
+    duplicate_key_policy: DuplicateKeyPolicy,
+    payload_combine_mode: PayloadCombineMode,
     keys: PageReads,
     payloads: PageReads,
     wave: MergeWave<K>,
@@ -88,7 +90,7 @@ impl Merge<RowKey> {
         runs: Vec<(Arc<Plan>, Option<Vec<(Range<u64>, ZoneKeySpan<RowKey>)>>)>,
         key_spec: CompositeKeySpec,
         proj_cols: ColMask,
-        policy: MergePolicy,
+        duplicate_key_policy: DuplicateKeyPolicy,
         scheduler: Arc<IoScheduler>,
     ) -> Self {
         let leading = key_spec.leading();
@@ -104,7 +106,7 @@ impl Merge<RowKey> {
             Some(key_spec),
             proj_cols,
             zone_order,
-            policy,
+            duplicate_key_policy,
             scheduler,
         )
     }
@@ -131,10 +133,18 @@ impl<K: MergeKey> Merge<K> {
         key_col: FieldId,
         proj_cols: ColMask,
         order: SortOrder,
-        policy: MergePolicy,
+        duplicate_key_policy: DuplicateKeyPolicy,
         scheduler: Arc<IoScheduler>,
     ) -> Self {
-        Self::open(runs, key_col, None, proj_cols, order, policy, scheduler)
+        Self::open(
+            runs,
+            key_col,
+            None,
+            proj_cols,
+            order,
+            duplicate_key_policy,
+            scheduler,
+        )
     }
 
     fn open(
@@ -143,7 +153,7 @@ impl<K: MergeKey> Merge<K> {
         composite_spec: Option<CompositeKeySpec>,
         proj_cols: ColMask,
         order: SortOrder,
-        policy: MergePolicy,
+        duplicate_key_policy: DuplicateKeyPolicy,
         scheduler: Arc<IoScheduler>,
     ) -> Self {
         let mut projection = MergeProjection::new(key_col, composite_spec.as_ref());
@@ -153,7 +163,7 @@ impl<K: MergeKey> Merge<K> {
                 .map(|(plan, opt_spans)| {
                     let zones = MergePlanIo::build_run_zones(&plan, opt_spans, order)?;
                     MergePlanIo::check_root(&plan)?;
-                    Ok(RunState {
+                    Ok(MergeRunCursor {
                         plan,
                         zones,
                         zone_cursor: 0,
@@ -177,8 +187,8 @@ impl<K: MergeKey> Merge<K> {
             composite_spec,
             projection,
             order,
-            policy,
-            combine_mode: CombineMode::SumNumeric,
+            duplicate_key_policy,
+            payload_combine_mode: PayloadCombineMode::SumNumeric,
             keys: PageReads::default(),
             payloads: PageReads::default(),
             wave: if has_live {
@@ -225,16 +235,19 @@ impl<K: MergeKey> Merge<K> {
     /// Once a wave is pending or a cursor has advanced, additional requests are
     /// ignored. Repartitioning then would invalidate the physical cursor positions.
     #[must_use]
-    pub fn with_pending_zone_fetches(mut self, fetches: Vec<(usize, KeySpanFetch<K>)>) -> Self {
+    pub fn with_key_span_read_plans(
+        mut self,
+        read_plans: Vec<(usize, KeySpanReadPlan<K>)>,
+    ) -> Self {
         if self.open_error.is_some()
             || self.state() != MergeState::Active
-            || fetches.is_empty()
+            || read_plans.is_empty()
             || self.started
         {
             return self;
         }
-        match KeySpanWave::submit(
-            fetches,
+        match PendingKeySpanReads::submit(
+            read_plans,
             |index| self.runs.get(index).map(|run| &run.plan),
             self.key_col,
             self.composite_spec.as_ref(),
@@ -243,7 +256,7 @@ impl<K: MergeKey> Merge<K> {
             &mut self.stats.zone_meta_io_requests,
         ) {
             Ok(Some(wave)) => {
-                self.wave = MergeWave::LazyZoneMeta(wave);
+                self.wave = MergeWave::LoadingKeySpans(wave);
             }
             Ok(None) => {}
             Err(error) => self.open_error = Some(error),
@@ -251,17 +264,17 @@ impl<K: MergeKey> Merge<K> {
         self
     }
 
-    /// Configures [`CombineMode`] for [`MergePolicy::Combine`] runs.
+    /// Configures [`PayloadCombineMode`] for [`DuplicateKeyPolicy::Combine`] runs.
     #[must_use]
-    pub const fn with_combine_mode(mut self, mode: CombineMode) -> Self {
-        self.combine_mode = mode;
+    pub const fn with_payload_combine_mode(mut self, mode: PayloadCombineMode) -> Self {
+        self.payload_combine_mode = mode;
         self
     }
 
-    /// Returns the active [`MergePolicy`].
+    /// Returns the active [`DuplicateKeyPolicy`].
     #[must_use]
-    pub const fn policy(&self) -> MergePolicy {
-        self.policy
+    pub const fn duplicate_key_policy(&self) -> DuplicateKeyPolicy {
+        self.duplicate_key_policy
     }
 
     /// Returns the current [`MergeState`].
@@ -269,7 +282,7 @@ impl<K: MergeKey> Merge<K> {
     pub const fn state(&self) -> MergeState {
         match &self.wave {
             MergeWave::Idle => MergeState::Active,
-            MergeWave::LazyZoneMeta(_) => MergeState::LoadingZones,
+            MergeWave::LoadingKeySpans(_) => MergeState::LoadingZones,
             MergeWave::Keys(_) => MergeState::FetchingKeys,
             MergeWave::Payloads(_) => MergeState::FetchingPayloads,
             MergeWave::Done => MergeState::Done,
@@ -301,8 +314,14 @@ impl<K: MergeKey> Merge<K> {
         self.stats
     }
 
-    /// Advances the sans-IO $K$-way `Merge` state machine by one step (`0` syscalls, `0` blocking).
+    /// Compatibility entry point for callers migrating to [`Self::step`].
+    #[deprecated(note = "use step")]
     pub fn step_io(&mut self) -> VortexResult<MergeProgress> {
+        self.step()
+    }
+
+    /// Advances the sans-IO $K$-way `Merge` state machine by one step (`0` syscalls, `0` blocking).
+    pub fn step(&mut self) -> VortexResult<MergeProgress> {
         self.started = true;
         let result = self.drive();
         if result.is_err() || matches!(result, Ok(MergeProgress::Done)) {
@@ -330,14 +349,14 @@ impl<K: MergeKey> Merge<K> {
                         return Ok(progress);
                     }
                 }
-                MergeWave::LazyZoneMeta(mut wave) => {
+                MergeWave::LoadingKeySpans(mut wave) => {
                     if let Some(waiter) = wave.poll(self.order, |index, spans| {
                         let run = &mut self.runs[index];
                         run.zones =
                             MergePlanIo::build_run_zones(&run.plan, Some(spans), self.order)?;
                         Ok(())
                     })? {
-                        self.wave = MergeWave::LazyZoneMeta(wave);
+                        self.wave = MergeWave::LoadingKeySpans(wave);
                         return Ok(MergeProgress::Blocked(waiter));
                     }
                     self.next.scope.clear();
@@ -361,7 +380,7 @@ impl<K: MergeKey> Merge<K> {
                     Continue(buffers) => {
                         let batch = pending.work.assemble(
                             &self.projection,
-                            self.combine_mode,
+                            self.payload_combine_mode,
                             &buffers,
                             &self.canonical_slots,
                             &mut self.exec_ctx,
@@ -402,7 +421,7 @@ impl<K: MergeKey> Merge<K> {
             return Ok(Some(MergeProgress::PassthroughZone {
                 source_idx: win_s,
                 plan,
-                row_range: z_range,
+                source_row_range: z_range,
             }));
         }
 
@@ -461,22 +480,23 @@ impl<K: MergeKey> Merge<K> {
             }
             return Ok(Some(MergeProgress::Yield));
         }
-        let prefixes = active.take_prefix(self.policy, self.order, &mut self.exec_ctx)?;
+        let prefixes =
+            active.take_prefix(self.duplicate_key_policy, self.order, &mut self.exec_ctx)?;
         if active.exhausted() {
             self.overlap = None;
         }
-        let winners = Winners::select(
+        let selection = MergeSelection::select(
             prefixes,
-            self.policy,
+            self.duplicate_key_policy,
             self.order,
             &mut self.stats,
             &mut self.exec_ctx,
         )?;
-        let requests = winners.reads(&self.projection)?;
+        let requests = selection.reads(&self.projection)?;
         self.stats.payload_io_requests += requests.len();
         self.wave = MergeWave::Payloads(self.payloads.submit(
             &mut self.next,
-            winners,
+            selection,
             requests,
             self.overlap.is_some(),
         ));

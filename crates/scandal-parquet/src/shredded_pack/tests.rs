@@ -24,14 +24,14 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use crate::metadata::pq_err;
 use crate::{ParquetIoPump, ParquetPlanBuilder, ParquetSession};
-use scandal::ScanRequest;
 use scandal::compile::ScanProgram;
 use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
+use scandal::operator::scan::ScanRequest;
+use scandal::operator::scan::{OrderMode, Scan, WorkerProgress};
 use scandal::plan::{
     AggRequest, AggregateFnVTableExt, Expression, FieldId, NumericalAggregateOpts, Plan, RowSet,
     col, eq, lit, lt,
 };
-use scandal::scan::{OrderMode, Scan, WorkerProgress};
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::min::Min;
 use vortex_array::dtype::{DType, Nullability, PType};

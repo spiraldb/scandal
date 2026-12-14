@@ -22,16 +22,16 @@ use vortex_layout::layouts::table::TableStrategy;
 use scandal::compile::ScanProgram;
 use scandal::io::{ByteRead, IoLimits, IoRequest, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::kernel::RowSet;
+use scandal::operator::scan::{OrderMode, Scan, WorkerProgress};
 use scandal::plan::{
     Emit, Field, FieldMask, FieldMaskOps, Lambda, Plan, RowSequence, SlotId, UnnestNullHandling,
     UnnestSpec, list_transform,
 };
-use scandal::scan::{OrderMode, Scan, WorkerProgress};
 
 use crate::{VortexLowerCx, VortexPlanBuilder, VortexSharedState, WindowSelection};
 
 use super::{ObjectStoreIoPump, make_vortex_session, slice_in_memory_read};
-use scandal::ScanRequest;
+use scandal::operator::scan::ScanRequest;
 
 /// Deep nested `StructLayout` leaf pruning via `&[FieldMask]`.
 ///

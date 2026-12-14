@@ -877,7 +877,7 @@ impl ParquetMetadataLoader {
             .await
     }
 
-    /// Two-phase metadata load with extra `ColumnIndex`-fetched root columns (used by sorted `SemiJoin`
+    /// Two-phase metadata load with extra `ColumnIndex`-fetched root columns (used by sorted `SortedProbe`
     /// so `key_col` receives `ColumnIndex` + `OffsetIndex` in 1 S3 GET without fabricating predicates).
     pub async fn load_pruned_with_extra_cols(
         &self,

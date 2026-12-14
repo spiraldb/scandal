@@ -34,12 +34,12 @@ use std::sync::Arc;
 
 use crate::VortexPlanBuilder;
 use bytes::Bytes;
-use scandal::ScanRequest;
 use scandal::compile::ScanProgram;
 use scandal::host::{HostIoDriver, MemoryObjectDriver};
 use scandal::io::{ByteRead, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, PhysicalRead};
+use scandal::operator::scan::ScanRequest;
+use scandal::operator::scan::{OrderMode, Scan, WorkerProgress};
 use scandal::plan::{ColMask, FieldId, IoCx, bound};
-use scandal::scan::{OrderMode, Scan, WorkerProgress};
 use vortex_array::aggregate_fn::session::AggregateFnSession;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{ChunkedArray, PrimitiveArray, StructArray};

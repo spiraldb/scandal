@@ -14,16 +14,16 @@ use bytes::Bytes;
 use futures::future::BoxFuture;
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
-use scandal::ScanRequest;
 use scandal::host::HostIoDriver;
 use scandal::io::{
     ByteRead, IoLimits, IoScheduler, ObjectId, ObjectSpec, PhysicalRead, ReadResult,
 };
+use scandal::operator::scan::ScanRequest;
+use scandal::operator::scan::{OrderMode, Scan, ScanAggState, WorkerProgress};
 use scandal::plan::{
     AggRequest, AggregateFnVTableExt, ColMask, CompareOperator, FieldId, FieldPath, FloatOrder,
     IoCx, NumericOperator, NumericalAggregateOpts, Plan, ScalarCompareMode, bound,
 };
-use scandal::scan::{OrderMode, Scan, ScanAggState, WorkerProgress};
 use scandal_duckdb_format::{
     DuckDbCatalog, DuckDbDatabase, DuckDbLazyTable, DuckDbOpenOptions, DuckDbSession,
 };

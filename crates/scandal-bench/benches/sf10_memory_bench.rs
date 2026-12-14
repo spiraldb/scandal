@@ -52,8 +52,8 @@ use scandal::format::{FileFormat, LayoutHints};
 use scandal::host::LocalFileDriver;
 use scandal::io::{CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::operator::scan::ScanRequest;
+use scandal::operator::scan::{OrderMode, Scan};
 use scandal::plan::{ColMask, FieldId, IoCx, Plan, and_collect, col, gt_eq, lit, lt, lt_eq};
-use scandal::scan::{OrderMode, Scan};
 use scandal_bench::compat::PartitionStream;
 use scandal_bench::open::open_planned;
 use scandal_datafusion::{

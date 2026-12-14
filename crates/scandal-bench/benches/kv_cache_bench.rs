@@ -33,12 +33,11 @@ use scandal::cache::{
 use scandal::format::FileFormat;
 use scandal::host::HostIoDriver;
 use scandal::operator::scan::ScanRequest;
+use scandal::operator::scan::{OrderMode, Scan};
 use scandal::plan::{
     AggRequest, BoundExpression, Emit, IoCx, NumericalAggregateOpts, col, lit, lt,
 };
-use scandal::{
-    CoalesceConfig, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, OrderMode, Scan,
-};
+use scandal::{CoalesceConfig, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
 use scandal_bench::ThrottledObjectStore;
 use scandal_bench::compat::PartitionStream;
 use scandal_parquet::{ParquetFormat, ParquetSession};

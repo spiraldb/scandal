@@ -23,8 +23,8 @@ use crate::plan::{
     ReadBuffers, RowSet,
 };
 use crate::probe::{
-    KeySchema, MatchMode, PointProbeProgress, Probe, ProbeWave, SortedProbe, SortedProbeOrderMode,
-    SortedProbeProgress,
+    KeySchema, MatchMode, RandomProbe, RandomProbeProgress, RandomProbeWave, SortedProbe,
+    SortedProbeOrderMode, SortedProbeProgress,
 };
 use crate::scan::worker::WORKER_SESSION;
 use crate::sync::Waiter;
@@ -149,25 +149,25 @@ fn verify(batch: ArrayRef, expected_rows: usize) -> VortexResult<()> {
 #[test]
 fn point_wave_resumes_mapping_before_fetching_only_selected_elements() -> VortexResult<()> {
     for wave in [
-        ProbeWave::from_global_row_ids([1, 1]),
-        ProbeWave::from_scalar_keys([20_i64, 20]),
+        RandomProbeWave::from_global_row_ids([1, 1]),
+        RandomProbeWave::from_scalar_keys([20_i64, 20]),
     ] {
         let io = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
-        let mut probe = Probe::open(
+        let mut probe = RandomProbe::open(
             layout(&io),
             ColMask::from_indices(vec![FieldId(1)]),
             io.clone(),
         )
         .with_key_schema(KeySchema::single(FieldId(0)));
-        probe.push_wave(wave)?;
-        probe.finish();
+        probe.push_input(wave)?;
+        probe.finish_input();
         for offset in 0..2 {
-            let PointProbeProgress::Blocked(waiter) = probe.step()? else {
+            let RandomProbeProgress::Blocked(waiter) = probe.step()? else {
                 panic!("expected blocked stage {offset}")
             };
             complete(&io, &waiter, offset);
         }
-        let PointProbeProgress::Batch(batch) = probe.step()? else {
+        let RandomProbeProgress::Batch(batch) = probe.step()? else {
             panic!("expected payload")
         };
         assert_eq!(batch.request_indices, [0, 1]);
@@ -193,8 +193,8 @@ fn semi_and_anti_probe_stage_only_surviving_list_positions() -> VortexResult<()>
             io.clone(),
         )
         .with_match_mode(mode);
-        probe.push_keys(&keys)?;
-        probe.finish_keys();
+        probe.push_input(&keys)?;
+        probe.finish_input();
         for offset in 0..2 {
             let SortedProbeProgress::Blocked(waiter) = probe.step()? else {
                 panic!("expected blocked stage {offset}")
@@ -259,11 +259,11 @@ fn nested_wake_and_error_do_not_wait_for_ordinary_reads() -> VortexResult<()> {
             )))),
             Arc::new(Plan::Nested(Arc::new(NestedFailure { yield_once }))),
         );
-        let mut probe = Probe::open(plan, ColMask::all(), io.clone());
-        probe.push_wave(ProbeWave::from_global_row_ids([0]))?;
-        probe.finish();
+        let mut probe = RandomProbe::open(plan, ColMask::all(), io.clone());
+        probe.push_input(RandomProbeWave::from_global_row_ids([0]))?;
+        probe.finish_input();
         if yield_once {
-            let PointProbeProgress::Blocked(waiter) = probe.step()? else {
+            let RandomProbeProgress::Blocked(waiter) = probe.step()? else {
                 panic!("expected nested yield")
             };
             assert!(waiter.has_advanced());
@@ -379,9 +379,9 @@ fn elements_before_sibling(nested: bool) -> VortexResult<()> {
             payload,
         }),
     });
-    let mut probe = Probe::open(plan, ColMask::all(), io.clone());
-    probe.push_wave(ProbeWave::from_global_row_ids([1]))?;
-    let PointProbeProgress::Blocked(wait) = probe.step()? else {
+    let mut probe = RandomProbe::open(plan, ColMask::all(), io.clone());
+    probe.push_input(RandomProbeWave::from_global_row_ids([1]))?;
+    let RandomProbeProgress::Blocked(wait) = probe.step()? else {
         panic!("expected offsets and sibling")
     };
     let mut reads = Vec::new();
@@ -402,11 +402,11 @@ fn elements_before_sibling(nested: bool) -> VortexResult<()> {
         )),
     );
     assert!(wait.has_advanced());
-    let PointProbeProgress::Blocked(elements) = probe.step()? else {
+    let RandomProbeProgress::Blocked(elements) = probe.step()? else {
         panic!("expected elements")
     };
     complete(&io, &elements, 1);
-    let PointProbeProgress::Blocked(sibling) = probe.step()? else {
+    let RandomProbeProgress::Blocked(sibling) = probe.step()? else {
         panic!("expected sibling")
     };
     io.complete(
@@ -417,7 +417,7 @@ fn elements_before_sibling(nested: bool) -> VortexResult<()> {
         )),
     );
     assert!(sibling.has_advanced());
-    let PointProbeProgress::Batch(batch) = probe.step()? else {
+    let RandomProbeProgress::Batch(batch) = probe.step()? else {
         panic!("expected row")
     };
     verify(batch.batch, 1)
@@ -452,8 +452,8 @@ fn anti_probe_does_not_emit_unverified_rows_after_key_failure() -> VortexResult<
         Arc::new(IoScheduler::new(IoLimits::unlimited(), None)),
     )
     .with_match_mode(MatchMode::Exclude);
-    probe.push_keys(&[10_i64])?;
-    probe.finish_keys();
+    probe.push_input(&[10_i64])?;
+    probe.finish_input();
     let Err(err) = probe.step() else {
         panic!("expected nested key failure")
     };
@@ -480,9 +480,9 @@ fn point_read_error_releases_pending_sibling_before_drop() -> VortexResult<()> {
         ))))
     };
     let plan = one_row(flat(valid), flat(ObjectId(999)));
-    let mut probe = Probe::open(plan, ColMask::all(), io.clone());
-    probe.push_wave(ProbeWave::from_global_row_ids([0]))?;
-    probe.finish();
+    let mut probe = RandomProbe::open(plan, ColMask::all(), io.clone());
+    probe.push_input(RandomProbeWave::from_global_row_ids([0]))?;
+    probe.finish_input();
     assert!(probe.step().is_err());
     assert_eq!(io.take_reads(1, &mut Vec::new()), 0);
     drop(probe);

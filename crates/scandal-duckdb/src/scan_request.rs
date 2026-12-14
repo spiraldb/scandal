@@ -10,9 +10,9 @@
 
 use std::ops::Range;
 
-use scandal::ScanRequest;
 use scandal::format::{LayoutHints, LayoutRequirements};
 use scandal::kernel::RowSet;
+use scandal::operator::scan::ScanRequest;
 use scandal::plan::Emit;
 use vortex::error::VortexExpect;
 use vortex::scan::selection::Selection;

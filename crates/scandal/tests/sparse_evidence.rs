@@ -13,14 +13,14 @@ use vortex_array::scalar::Scalar;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_bail};
 
-use scandal::ScanRequest;
 use scandal::compile::ScanProgram;
 use scandal::io::IoRequest;
+use scandal::operator::scan::ScanRequest;
+use scandal::operator::scan::{OrderMode, Scan, WorkerProgress};
 use scandal::plan::{
     AggRequest, BoundExpression, EvalCx, EvidenceCost, IndexEvidence, IoCx, LeafNode, Plan,
     ReadBuffers, RowSet, SecondaryIndex, ZoneBounds, ZoneSelection, ZoneSource, lit, lt, root,
 };
-use scandal::scan::{OrderMode, Scan, WorkerProgress};
 
 const ID: DType = DType::Primitive(PType::U64, Nullability::NonNullable);
 

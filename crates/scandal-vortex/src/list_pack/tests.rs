@@ -26,8 +26,8 @@ use vortex_session::registry::{CachedId, ReadContext};
 use scandal::compile::ScanProgram;
 use scandal::io::{IoLimits, IoScheduler, ObjectId};
 use scandal::kernel::{LateMaterializationMode, RowSet};
+use scandal::operator::scan::{OrderMode, Scan, WorkerProgress};
 use scandal::plan::{ListMapping, Plan};
-use scandal::scan::{OrderMode, Scan, WorkerProgress};
 
 use crate::{
     UnreachableSegmentSource, VortexLowerCx, VortexLowererRegistry, VortexSharedState,
@@ -178,7 +178,7 @@ fn listview_lowering_preserves_out_of_order_overlapping_and_nullable_views() -> 
     let segment_map: Arc<[SegmentSpec]> = Arc::from(specs);
     let scan_views = |program: ScanProgram, selection| -> VortexResult<ArrayRef> {
         let program = Arc::new(program);
-        let request = scandal::ScanRequest::from(program);
+        let request = scandal::operator::scan::ScanRequest::from(program);
         let plan = VortexLowerCx::new(
             &registry,
             Arc::new(UnreachableSegmentSource),
@@ -365,7 +365,7 @@ fn listview_s3_batches_metadata_and_speculatively_prefetches_elements_in_one_wav
         let program = Arc::new(ScanProgram::project_all(&list_dtype, None));
         let scan = Scan::builder_with_scheduler(
             plan,
-            scandal::ScanRequest::from(program),
+            scandal::operator::scan::ScanRequest::from(program),
             Arc::clone(&sched),
             OrderMode::RowOrdered,
         )?

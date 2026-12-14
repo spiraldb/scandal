@@ -35,11 +35,11 @@ use scandal::io::{
     ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, ReadResult,
 };
 use scandal::morsel::{CanonicalSlots, ColumnCache};
+use scandal::operator::scan::{OrderMode, Scan, WorkerProgress};
 use scandal::plan::{
     ColMask, CompareOperator, EvalCx, FieldId, FieldMask, FieldPath, FloatOrder, IoCx, LeafNode,
     NestedNode, ReadBuffers, RowSet, ScalarCompareMode, bound,
 };
-use scandal::scan::{OrderMode, Scan, WorkerProgress};
 
 use crate::metadata::pq_err;
 use crate::{
@@ -48,7 +48,7 @@ use crate::{
 };
 
 use super::run_sans_io;
-use scandal::ScanRequest;
+use scandal::operator::scan::ScanRequest;
 
 #[test]
 fn s4_shredded_pack_50_struct_leaves_shares_dremel_cache_and_s5_fsl_skip() -> VortexResult<()> {

@@ -5,12 +5,12 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use datafusion::common::Result as DFResult;
-use scandal::ScanRequest;
 use scandal::format::{LayoutHints, LayoutRequirements, OrderedScanHint};
 use scandal::io::IoScheduler;
 use scandal::kernel::{ProbeKey, SortDirection, ZoneKeySpan};
+use scandal::operator::probe::{MatchMode, SortedProbe, SortedProbeOrderMode, ZoneKeySpans};
+use scandal::operator::scan::ScanRequest;
 use scandal::plan::{ColMask, IoCx, Plan};
-use scandal::probe::sorted::{MatchMode, SortedProbe, SortedProbeOrderMode, ZoneKeySpans};
 use vortex_array::ExecutionCtx;
 
 use super::{ProbeBuild, slice_and_rebase_spans};

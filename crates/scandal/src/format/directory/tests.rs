@@ -14,7 +14,7 @@ use crate::format::{ExpansionRequest, FileFormat, LayoutHints};
 use crate::io::{IoLimits, IoScheduler, ObjectSpec};
 use crate::plan::{IoCx, LazyLayout, LazyNode, Plan, RowSet};
 use crate::scan::{OrderMode, WorkerProgress};
-use crate::split::{ResolvedDeleteSource, SplitProgress, Splitter};
+use crate::split::{ResolvedDeleteSource, Splitter, SplitterProgress};
 
 /// A format whose files open, with no reads, as `rows` rows of `dtype` that expand to nothing.
 #[derive(Debug)]
@@ -296,7 +296,7 @@ fn splitting_distinguishes_empty_from_unopened_files() -> VortexResult<()> {
     let dtype = int(Nullability::NonNullable);
     let empty = Directory::new(dtype.clone()).into_plan()?;
     assert!(
-        matches!(Splitter::new(empty, 2).step()?, SplitProgress::Done(splits) if splits.is_empty())
+        matches!(Splitter::new(empty, 2).step()?, SplitterProgress::Done(splits) if splits.is_empty())
     );
 
     for estimate in [0, 17] {

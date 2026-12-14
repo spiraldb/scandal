@@ -3,17 +3,17 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use scandal::ScanRequest;
 use scandal::compile::ScanProgram;
 use scandal::io::{
     ByteRead, IoLimits, IoRequest, IoScheduler, ObjectSpec, PhysicalRead, PhysicalReadId,
     ReadResult, ReadTarget,
 };
 use scandal::kernel::LateMaterializationMode::{self, AlwaysFuseSingleRtt, AlwaysLate};
+use scandal::operator::scan::ScanRequest;
+use scandal::operator::scan::{OrderMode, Scan, ScanOptions, WorkerStep};
 use scandal::plan::{
     EvalCx, FieldMask, FieldMaskOps, FieldTable, LeafNode, Plan, ReadBuffers, RowSet, col, gt, lit,
 };
-use scandal::scan::{OrderMode, Scan, ScanOptions, WorkerStep};
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::{DType, FieldNames, Nullability, StructFields};

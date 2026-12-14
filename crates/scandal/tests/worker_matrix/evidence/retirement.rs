@@ -3,13 +3,13 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use scandal::ScanRequest;
 use scandal::io::{
     ByteRead, IoIntent, IoLimits, IoScheduler, ObjectSpec, PhysicalReadId, Priority, ReadResult,
     ReadTarget,
 };
+use scandal::operator::scan::ScanRequest;
+use scandal::operator::scan::{OrderMode, Scan, ScanWorker, WorkerStep};
 use scandal::plan::{Plan, gt, lit, root};
-use scandal::scan::{OrderMode, Scan, ScanWorker, WorkerStep};
 use vortex_array::ExecutionCtx;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::buffer::BufferHandle;

@@ -8,7 +8,10 @@
 //! [`BoundExpression`], [`ScalarFnVTable`], [`AggregateFnRef`], [`FieldMask`], and
 //! [`BufferHandle`](vortex_array::buffer::BufferHandle).
 //!
-//! An engine supplies a root [Plan], a [ScanRequest] and host resources to
+//! Hosts choose concrete [operator] APIs for scans, random and sorted
+//! probes, and merges. Each host owns its wrappers and scheduling.
+//!
+//! An engine supplies a root [Plan], an [operator::scan::ScanRequest] and host resources to
 //! [Scan::builder_with_scheduler]. Binding validates the original physical
 //! domain before a worker can discover, compact or publish any rows.
 //! [Layout::prepare] accepts the same query for reusable metadata. Each
@@ -65,10 +68,6 @@ pub mod plan;
 pub mod probe;
 pub mod scan;
 pub mod session;
-#[cfg(feature = "probe")]
-pub mod semi_join {
-    pub use crate::probe::sorted::*;
-}
 pub mod split;
 pub mod sync;
 
@@ -93,9 +92,10 @@ pub use io::{
     PhysicalReadId, Priority, ReadBatch, ReadResult, ReadTarget,
 };
 pub use kernel::{
-    CoalesceConfig, CompressedProbe, Cursor, KeyEncode, KeyRun, KeyRunEncoder, LateMatCostGate,
-    LateMatDecision, LateMaterializationMode, LoserTree, MergeOutput, MergePolicy, NullsOrder,
-    ObjectLatencyProfile, ProbeKey, RowSet, SortDirection, SortOrder, ZoneGallop, ZoneKeySpan,
+    CoalesceConfig, CompressedProbe, Cursor, DuplicateKeyPolicy, KeyEncode, KeyMergeResult, KeyRun,
+    KeyRunEncoder, LateMatCostGate, LateMatDecision, LateMaterializationMode, LoserTree,
+    NullsOrder, ObjectLatencyProfile, ProbeKey, RowSet, SortDirection, SortOrder, ZoneGallop,
+    ZoneKeySpan,
 };
 #[cfg(any(feature = "probe", feature = "merge"))]
 pub use kernel::{CompositeKeySpec, RowKey, RowKeyTable, RowKeyView, SortKeyColumn};
@@ -122,10 +122,9 @@ pub use plan::{
 };
 #[cfg(feature = "probe")]
 pub use probe::{
-    CompositeKey, FileCursor, KeySchema, KeyStream, MatchMode, PointProbeProgress, PointProbeState,
-    PointProbeStats, Probe, ProbeBatch, ProbeProgress, ProbeWave, RandomProbe, RowAddress,
-    SemiJoin, SemiJoinOrderMode, SemiJoinState, SemiJoinStats, SortedProbe, SortedProbeOrderMode,
-    SortedProbeProgress, SortedProbeState, SortedProbeStats,
+    CompositeKey, FileCursor, KeySchema, KeyStream, MatchMode, RandomProbe, RandomProbeBatch,
+    RandomProbeProgress, RandomProbeState, RandomProbeStats, RandomProbeWave, RowAddress,
+    SortedProbe, SortedProbeOrderMode, SortedProbeProgress, SortedProbeState, SortedProbeStats,
 };
 pub use scan::{
     ComputeResult, Frontier, InlineExecutor, IssuedCompute, Morsel, OrderMode, PreparedScan,
@@ -133,7 +132,7 @@ pub use scan::{
     WorkerStats, WorkerStep,
 };
 pub use session::{ScanSession, ScanSessionExt};
-pub use split::{Split, SplitProgress, SplitState, Splitter};
+pub use split::{Split, Splitter, SplitterProgress, SplitterState};
 pub use sync::{FlightTable, OrderBuffer, RowLimit, SpanGuard, Waiter};
 
 /// Unified Vortex scan engine selection across DataFusion, DuckDB, and benchmark CLIs.

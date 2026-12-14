@@ -1,5 +1,5 @@
 //! Explicit state machines, `MatchMode`, ordering mode, stats, and 5-arm `SortedProbeProgress`
-//! for sorted key-stream probing (`SortedProbe` / `SemiJoin`).
+//! for sorted key-stream probing (`SortedProbe`).
 
 use vortex_array::ArrayRef;
 
@@ -45,8 +45,8 @@ impl From<OrderMode> for SortedProbeOrderMode {
 pub enum SortedProbeState {
     /// Loading per-zone `[min..=max]` key bounds through `IoScheduler` before probing begins.
     LoadingZones,
-    /// Waiting for additional sorted probe keys (or `finish_keys()`).
-    NeedKeys,
+    /// Waiting for additional sorted probe keys (or `finish_input()`).
+    NeedInput,
     /// Actively probing zones/leaves, awaiting `IoScheduler` reads, or draining emitted batches.
     Probing,
     /// Key stream is exhausted and all output batches have been emitted.
@@ -58,7 +58,8 @@ pub enum SortedProbeState {
 pub enum SortedProbeProgress {
     Batch(ArrayRef),
     Yield,
-    NeedKeys { seek_hint: u64 },
+    /// Read `probe.cursor().seek_row_hint` before supplying more keys or finishing input.
+    NeedInput,
     Blocked(Waiter),
     Done,
 }
@@ -83,15 +84,3 @@ pub struct SortedProbeStats {
     /// Total build-side rows emitted across all batches.
     pub rows_matched: u64,
 }
-
-/// Backwards-compatible alias for [`SortedProbeOrderMode`].
-pub type SemiJoinOrderMode = SortedProbeOrderMode;
-
-/// Backwards-compatible alias for [`SortedProbeState`].
-pub type SemiJoinState = SortedProbeState;
-
-/// Backwards-compatible alias for [`SortedProbeProgress`].
-pub type ProbeProgress = SortedProbeProgress;
-
-/// Backwards-compatible alias for [`SortedProbeStats`].
-pub type SemiJoinStats = SortedProbeStats;

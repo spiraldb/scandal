@@ -1,5 +1,5 @@
 //! Zone pruning, sorted-primary `LeafNode::probe_sorted` narrowing, and `DynamicValue` composite
-//! key matching for [`Probe`].
+//! key matching for [`RandomProbe`].
 
 use std::cmp::Ordering;
 use std::ops::Range;
@@ -13,19 +13,19 @@ use vortex_error::{VortexResult, vortex_bail};
 
 use crate::kernel::{SortDirection, SortOrder};
 use crate::plan::{FieldId, KeySlice, RowSet};
-use crate::probe::projection::{Projections, logical_keys};
+use crate::probe::projection::{ProjectionBatch, logical_keys};
 use crate::probe::random::batch::CompositeKey;
 use crate::probe::search::Search;
 
-use super::{ChunkDesc, KeyChunkTask, MatchedKeyChunk, Probe};
+use super::{ChunkDesc, KeyChunkTask, MatchedKeyChunk, RandomProbe};
 
 type KeyCandidateBucket = Vec<(u32, Vec<DynamicValue>)>;
 
-impl Probe {
+impl RandomProbe {
     pub(super) fn evaluate_key_tasks(
         &mut self,
         tasks: &[KeyChunkTask],
-        wave: &mut Projections,
+        wave: &mut ProjectionBatch,
     ) -> VortexResult<Vec<MatchedKeyChunk>> {
         let Some(ks) = self.key_schema.clone() else {
             vortex_bail!("missing KeySchema");
@@ -38,19 +38,23 @@ impl Probe {
 
             let mut narrowed_rows = task.candidate_rows.clone();
             if let Some(sort_order) = ks.primary_sort
-                && let Some(search) = wave.search(task.projection, primary_col)?
+                && let Some(search) = wave.search(task.projection_id, primary_col)?
                 && let Some(bounded) =
                     try_probe_sorted_primary(&search, &task.candidates, sort_order)?
             {
                 if bounded.is_empty() {
                     continue;
                 }
-                if wave.narrow(task.projection, &bounded)? {
+                if wave.narrow(task.projection_id, &bounded)? {
                     narrowed_rows = bounded;
                 }
             }
 
-            let batch = wave.decode(task.projection, &self.canonical_slots, &mut self.exec_ctx)?;
+            let batch = wave.decode(
+                task.projection_id,
+                &self.canonical_slots,
+                &mut self.exec_ctx,
+            )?;
             let decoded_key_cols = logical_keys(
                 batch,
                 &chunk_plan,

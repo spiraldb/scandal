@@ -14,15 +14,15 @@ use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 use std::time::Instant;
 
-use scandal::ScanRequest;
 use scandal::compile::EvidenceEvaluator;
 use scandal::host::{HostIoDriver, LocalFileDriver};
 use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::kernel::CoalesceConfig;
+use scandal::operator::scan::ScanRequest;
+use scandal::operator::scan::{OrderMode, Scan, WorkerProgress};
 use scandal::plan::{
     ColMask, CompareOperator, FieldId, FloatOrder, IoCx, ScalarCompareMode, bound,
 };
-use scandal::scan::{OrderMode, Scan, WorkerProgress};
 use scandal_duckdb::{ConnectionRef, Database, ExtractedValue};
 use scandal_duckdb_format::DuckDbDatabase;
 use vortex_array::ExecutionCtx;
@@ -308,7 +308,7 @@ fn main() -> VortexResult<()> {
         sum_dk_db / sum_sc_db,
     );
 
-    // Section 2: Direct pure-Rust `scandal::Scan` over `.duckdb` (isolating C FFI overhead)
+    // Section 2: Direct pure-Rust `scandal::operator::scan::Scan` over `.duckdb` (isolating C FFI overhead)
     run_direct_scandal_vs_duckdb(&conn, &duckdb_file, iters)?;
 
     Ok(())
@@ -359,7 +359,7 @@ fn run_direct_scandal_vs_duckdb(
     let dtype = li_plan.dtype().clone();
 
     println!(
-        "\n=== Direct Pure-Rust `scandal::Scan(.duckdb)` vs `duckdb-db` (Isolating C FFI Overhead) ==="
+        "\n=== Direct Pure-Rust `scandal::operator::scan::Scan(.duckdb)` vs `duckdb-db` (Isolating C FFI Overhead) ==="
     );
     println!(
         "{:<22} | {:>15} | {:>15} | {:>11}",

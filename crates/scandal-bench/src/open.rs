@@ -3,7 +3,7 @@
 //!
 //! Benches that look at a plan before scanning it (its morsels, its zones, a deletion vector
 //! sliced over it) expand the node here; those that only scan it hand [`Plan::Lazy`] of the node
-//! to [`scandal::scan::Scan`] with their request and let the scan expand it.
+//! to [`scandal::operator::scan::Scan`] with their request and let the scan expand it.
 
 use std::sync::Arc;
 

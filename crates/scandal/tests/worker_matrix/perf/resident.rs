@@ -7,15 +7,15 @@ use std::ops::Range;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-use scandal::ScanRequest;
 use scandal::compile::{EvidenceEvaluator, ScanProgram};
 use scandal::format::LayoutDemand;
 use scandal::io::IoRequest;
+use scandal::operator::scan::ScanRequest;
+use scandal::operator::scan::{OrderMode, Scan};
 use scandal::plan::{
     ArrayExprExt, BoundExpression, EvalCx, LeafNode, PartitionIndex, PartitionSource, Plan,
     ReadBuffers, RowSet, col, gt_eq, lit,
 };
-use scandal::scan::{OrderMode, Scan};
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::{BoolArray, PrimitiveArray, StructArray};
 use vortex_array::dtype::{DType, FieldNames};

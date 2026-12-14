@@ -48,7 +48,6 @@ use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_buffer::{Alignment, Buffer, ByteBuffer};
 use vortex_error::{SharedVortexResult, VortexResult, vortex_bail, vortex_err};
 
-use scandal::ScanRequest;
 use scandal::budget::{HostMemoryAccountant, SegmentBudget};
 use scandal::compile::ScanProgram;
 use scandal::host::HostIoDriver;
@@ -57,10 +56,11 @@ use scandal::io::{
     MemoryPlacement, ObjectId, ObjectIdentity, ObjectSpec, PhysicalRead, Priority,
     ReadBatchBuilder, ReadBatchStep, ReadResult, ReadTarget,
 };
+use scandal::operator::scan::ScanRequest;
+use scandal::operator::scan::{OrderMode, Scan, WorkerProgress};
 use scandal::plan::{
     ColMask, EvalCx, FieldId, FieldTable, IoCx, LeafNode, Plan, ReadBuffers, RowSet,
 };
-use scandal::scan::{OrderMode, Scan, WorkerProgress};
 
 // ============================================================================
 // Mock GPU `DeviceBuffer` tracking host-bounce count (`copy_to_host*`)

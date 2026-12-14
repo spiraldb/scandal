@@ -37,6 +37,7 @@ use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::prelude::SessionConfig;
 use futures::future::BoxFuture;
 use object_store::local::LocalFileSystem;
+use scandal::ColMask;
 use scandal::budget::{BudgetIntent, CacheTier, PinnedKind, S3FifoCache, SegmentBudget};
 use scandal::format::FileFormat;
 use scandal::host::HostIoDriver;
@@ -44,11 +45,12 @@ use scandal::io::{
     ByteRead, IoIntent, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, PhysicalRead, Priority,
     ReadResult, ReadTarget,
 };
+use scandal::operator::scan::OrderMode;
+use scandal::operator::scan::Scan;
 use scandal::operator::scan::ScanRequest;
 use scandal::plan::{IoCx, LazyNode, Plan};
-use scandal::scan::{BenchStealPool, OrderMode};
+use scandal::scan::BenchStealPool;
 use scandal::sync::{FlightAcquire, FlightTable, WaitQueue};
-use scandal::{ColMask, Scan};
 use scandal_bench::compat::SyncPullScanner;
 use scandal_bench::tpch_gen::SqlDatasetGen;
 use scandal_datafusion::{ScandalFormat, ScandalTableConfig, ScandalTableProvider};

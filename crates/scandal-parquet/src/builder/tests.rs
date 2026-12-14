@@ -4,10 +4,10 @@ use arrow_array::{ArrayRef, Int32Array, RecordBatch};
 use bytes::Bytes;
 use parquet::arrow::ArrowWriter;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
-use scandal::ScanRequest;
 use scandal::compile::ScanProgram;
 use scandal::format::LayoutHints;
 use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
+use scandal::operator::scan::ScanRequest;
 use scandal::plan::{
     AggregateFnVTableExt, ColMask, FieldId, IoCx, LazyNode, MetadataRequest,
     NumericalAggregateOpts, Plan, PreloadedDeletes, RowSequence, RowSet, ValueBound, bound,

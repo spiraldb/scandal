@@ -44,14 +44,15 @@ use parquet::file::metadata::PageIndexPolicy;
 use scandal::compile::ScanProgram;
 use scandal::format::LayoutHints;
 use scandal::operator::scan::ScanRequest;
+use scandal::operator::scan::{OrderMode, Scan, WorkerProgress};
 use scandal::plan::LazyNode;
 use scandal::plan::{
     CompareOperator, FloatOrder, ScalarCompareMode, and, col, compare_with_mode, gt_eq, like, lit,
 };
 use scandal::{
     ByteRead, CoalesceConfig, ColMask, EvalCx, FieldId, FieldTable, IoCx, IoIntent, IoLimits,
-    IoRequest, IoScheduler, LeafNode, ObjectId, ObjectIdentity, ObjectSpec, OrderMode, Plan,
-    Priority, ReadBuffers, ReadResult, ReadTarget, RowSet, Scan, WorkerProgress,
+    IoRequest, IoScheduler, LeafNode, ObjectId, ObjectIdentity, ObjectSpec, Plan, Priority,
+    ReadBuffers, ReadResult, ReadTarget, RowSet,
 };
 use scandal_bench::open::open_planned;
 use scandal_bench::{

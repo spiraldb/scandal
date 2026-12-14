@@ -12,19 +12,19 @@ use parquet::arrow::ArrowWriter;
 use parquet::file::properties::WriterProperties;
 use roaring::RoaringTreemap;
 use rustc_hash::FxHashMap;
-use scandal::ScanRequest;
 use scandal::compile::ZoneStats;
 use scandal::format::ExpandedFile;
 use scandal::format::{FileFormat, LayoutRequirements, ZoneGrain};
 use scandal::io::{
     ByteRead, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, ReadResult,
 };
+use scandal::operator::scan::ScanRequest;
+use scandal::operator::scan::{OrderMode, Scan, ScanOptions, WorkerProgress};
 use scandal::plan::LazyNode;
 use scandal::plan::{
     AggRequest, AggregateEmptyOptions, AggregateFnVTableExt, FieldId, IoCx, MetadataRequest,
     NumericalAggregateOpts, Plan, ValueBound, bound,
 };
-use scandal::scan::{OrderMode, Scan, ScanOptions, WorkerProgress};
 use scandal_parquet::{ParquetFormat, ParquetSession};
 use vortex_array::ExecutionCtx;
 use vortex_array::aggregate_fn::fns::min::Min;

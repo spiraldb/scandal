@@ -39,7 +39,7 @@ pub use key_span::ZoneKeySpan;
 pub use late_mat::{
     LateMatCostGate, LateMatDecision, LateMaterializationMode, ObjectLatencyProfile,
 };
-pub use loser_tree::{LoserTree, MergeOutput, MergePolicy};
+pub use loser_tree::{DuplicateKeyPolicy, KeyMergeResult, LoserTree};
 pub use probe::{
     AlpExponents, AlpF64Chunk, CompressedProbe, ForI64Chunk, FsstChunk, FsstSymbolTable, KeyEncode,
     NullsOrder, ProbeKey, SortDirection, SortOrder, SortedNullSpan,

@@ -23,7 +23,7 @@ type Decoder<K> =
 /// from the same snapshot and physical key. The scheduler checks object
 /// consistency across reads but cannot verify a decoder's provenance. Keep
 /// this construction private to the opened format object.
-pub struct KeySpanFetch<K> {
+pub struct KeySpanReadPlan<K> {
     plan: Arc<Plan>,
     scheduler: Arc<IoScheduler>,
     key: FieldId,
@@ -31,7 +31,7 @@ pub struct KeySpanFetch<K> {
     groups: Vec<(ReadTarget, Decoder<K>)>,
 }
 
-impl<K> KeySpanFetch<K> {
+impl<K> KeySpanReadPlan<K> {
     /// Starts a description without submitting I/O. Empty descriptions cost no reads.
     #[must_use]
     pub fn new(
@@ -62,23 +62,23 @@ impl<K> KeySpanFetch<K> {
     }
 }
 
-pub(crate) struct KeySpanWave<K> {
+pub(crate) struct PendingKeySpanReads<K> {
     batch: ReadBatch,
     runs: Vec<(usize, Vec<Decoder<K>>)>,
 }
 
-impl<K> fmt::Debug for KeySpanWave<K> {
+impl<K> fmt::Debug for PendingKeySpanReads<K> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("KeySpanWave")
+        f.debug_struct("PendingKeySpanReads")
             .field("batch", &self.batch)
             .field("runs", &self.runs.len())
             .finish()
     }
 }
 
-impl<K> KeySpanWave<K> {
+impl<K> PendingKeySpanReads<K> {
     pub(crate) fn submit<'a>(
-        fetches: Vec<(usize, KeySpanFetch<K>)>,
+        read_plans: Vec<(usize, KeySpanReadPlan<K>)>,
         plan: impl Fn(usize) -> Option<&'a Arc<Plan>>,
         key: FieldId,
         composite: Option<&CompositeKeySpec>,
@@ -88,23 +88,23 @@ impl<K> KeySpanWave<K> {
     ) -> VortexResult<Option<Self>> {
         let mut builder = ReadBatchBuilder::default();
         let mut runs = Vec::new();
-        for (index, fetch) in fetches {
-            let Some((first, _)) = fetch.groups.first() else {
+        for (index, read_plan) in read_plans {
+            let Some((first, _)) = read_plan.groups.first() else {
                 continue;
             };
             vortex_ensure!(
-                plan(index).is_some_and(|p| Arc::ptr_eq(p, &fetch.plan))
-                    && Arc::ptr_eq(scope.scheduler(), &fetch.scheduler)
-                    && fetch.key == key
-                    && fetch.composite.as_ref() == composite
-                    && fetch
+                plan(index).is_some_and(|p| Arc::ptr_eq(p, &read_plan.plan))
+                    && Arc::ptr_eq(scope.scheduler(), &read_plan.scheduler)
+                    && read_plan.key == key
+                    && read_plan.composite.as_ref() == composite
+                    && read_plan
                         .groups
                         .iter()
                         .all(|(target, _)| target.object == first.object),
                 "Key metadata does not belong to sorted run {index}"
             );
-            let mut decoders = Vec::with_capacity(fetch.groups.len());
-            for (target, decode) in fetch.groups {
+            let mut decoders = Vec::with_capacity(read_plan.groups.len());
+            for (target, decode) in read_plan.groups {
                 builder.add_fetch(target);
                 decoders.push(decode);
             }
@@ -161,7 +161,7 @@ mod tests {
     use vortex_buffer::ByteBuffer;
     use vortex_error::VortexResult;
 
-    use super::{Decoder, KeySpanFetch, KeySpanWave};
+    use super::{Decoder, KeySpanReadPlan, PendingKeySpanReads};
     use crate::io::{
         ByteRead, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, Priority, ReadBatchBuilder,
         ReadResult, ReadTarget,
@@ -176,30 +176,30 @@ mod tests {
         let mut session = scope.session();
         let plan = Arc::new(Plan::Empty { dtype: DType::Null });
         let key = FieldId(0);
-        let fetch = || {
-            let mut fetch =
-                KeySpanFetch::<i64>::new(Arc::clone(&plan), Arc::clone(&scheduler), key, None);
-            fetch.push(
+        let read_plan = || {
+            let mut read_plan =
+                KeySpanReadPlan::<i64>::new(Arc::clone(&plan), Arc::clone(&scheduler), key, None);
+            read_plan.push(
                 ReadTarget::new(ObjectId(0), ByteRead::range(0, 8)),
                 |_, _| Ok(None),
             );
-            fetch
+            read_plan
         };
-        let mut wrong_file = fetch();
+        let mut wrong_file = read_plan();
         wrong_file.plan = Arc::new(Plan::Empty { dtype: DType::Null });
-        let mut wrong_namespace = fetch();
+        let mut wrong_namespace = read_plan();
         wrong_namespace.scheduler = Arc::new(IoScheduler::default());
-        let mut wrong_key = fetch();
+        let mut wrong_key = read_plan();
         wrong_key.key = FieldId(1);
-        let mut mixed_objects = fetch();
+        let mut mixed_objects = read_plan();
         mixed_objects.push(
             ReadTarget::new(ObjectId(1), ByteRead::range(8, 8)),
             |_, _| Ok(None),
         );
         for mismatch in [wrong_file, wrong_namespace, wrong_key, mixed_objects] {
             let mut requests = 0;
-            let result = KeySpanWave::submit(
-                vec![(0, fetch()), (1, mismatch)],
+            let result = PendingKeySpanReads::submit(
+                vec![(0, read_plan()), (1, mismatch)],
                 |_| Some(&plan),
                 key,
                 None,
@@ -247,7 +247,7 @@ mod tests {
         let batch = scope.submit_batch(&mut session, builder, Priority::Demand);
         let mut reads = Vec::new();
         assert_eq!(io.take_reads(5, &mut reads), 5);
-        let mut wave = KeySpanWave {
+        let mut wave = PendingKeySpanReads {
             batch,
             runs: vec![
                 (0, vec![group(0), group(1), group(2)]),

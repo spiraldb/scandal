@@ -21,15 +21,16 @@ use scandal::io::{
     ByteRead, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectSpec, PhysicalRead, Priority,
     ReadResult, ReadTarget,
 };
+use scandal::operator::scan::{OrderMode, Scan};
 use scandal::plan::RowIdLeaf;
-use scandal::scan::{OrderMode, Scan};
 
 #[tokio::test]
 async fn host_batch_target_cannot_join_distinct_ordered_segments() -> vortex_error::VortexResult<()>
 {
     let plan = RowIdLeaf::new(0, 9).into_plan();
     let dtype = plan.dtype().clone();
-    let request = scandal::ScanRequest::new(None, scandal::plan::Emit::project_all(&dtype));
+    let request =
+        scandal::operator::scan::ScanRequest::new(None, scandal::plan::Emit::project_all(&dtype));
     let scan = Arc::new(
         Scan::builder(plan, request, OrderMode::RowOrdered)?
             .start_segmented_output([3, 2, 4].into_iter())?,
@@ -84,7 +85,10 @@ async fn clean_stream_completion_releases_announcements_while_scan_and_participa
     let scan = Arc::new(
         Scan::open_with_scheduler(
             scandal::plan::ConstantLeaf::null(DType::Null, 10).into_plan(),
-            scandal::ScanRequest::new(None, scandal::plan::Emit::project_all(&DType::Null)),
+            scandal::operator::scan::ScanRequest::new(
+                None,
+                scandal::plan::Emit::project_all(&DType::Null),
+            ),
             Arc::clone(&scheduler),
             OrderMode::Unordered,
         )
@@ -150,7 +154,10 @@ fn last_unstarted_consumer_releases_scan_announcements_without_a_pump() {
     let pump = SharedIoPump::new(Arc::clone(&sched), driver);
 
     let plan = scandal::plan::ConstantLeaf::null(DType::Null, 100).into_plan();
-    let request = scandal::ScanRequest::new(None, scandal::plan::Emit::project_all(&DType::Null));
+    let request = scandal::operator::scan::ScanRequest::new(
+        None,
+        scandal::plan::Emit::project_all(&DType::Null),
+    );
     let scan = Arc::new(
         Scan::open_with_scheduler(plan, request, Arc::clone(&sched), OrderMode::Unordered)
             .expect("valid scan"),

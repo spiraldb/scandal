@@ -21,8 +21,8 @@ use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion::physical_plan::{ExecutionPlan, displayable};
 use datafusion::prelude::{SessionConfig, SessionContext};
+use scandal::operator::scan::OrderMode;
 use scandal::plan::{AggregateEmptyOptions, AggregateFnVTableExt, NumericalAggregateOpts};
-use scandal::scan::OrderMode;
 use scandal_datafusion::{
     ScandalExec, ScandalFormat, ScandalTableConfig, ScandalTableProvider,
     register_scandal_new_rules, register_scandal_rules,

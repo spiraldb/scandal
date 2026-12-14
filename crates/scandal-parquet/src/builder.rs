@@ -364,7 +364,7 @@ impl ParquetPlanBuilder {
         self
     }
 
-    /// Configures lowering for sorted `SemiJoin` over `key_col`:
+    /// Configures lowering for sorted `SortedProbe` over `key_col`:
     /// - Cuts intra-RowGroup `Plan::Struct` windows on `key_col`'s exact `OffsetIndex` page
     ///   boundaries so `ZoneGallop` skips unmatched data pages in $O(K \log P)$ with zero page I/O.
     /// - Lowers `key_col` directly to [`crate::ParquetColumnChunk`] so [`scandal::plan::LeafNode::probe_sorted`] probes
@@ -493,7 +493,7 @@ impl ParquetPlanBuilder {
             return vec![0..rg_rows];
         }
 
-        // For sorted `SemiJoin`, cut RowGroup windows at `sorted_key_col`'s exact `OffsetIndex`
+        // For sorted `SortedProbe`, cut RowGroup windows at `sorted_key_col`'s exact `OffsetIndex`
         // page boundaries so every non-empty key page is an independently addressable zone in `ZoneGallop`!
         if self.page_granular_key_zones
             && live_rows.is_none()

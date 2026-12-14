@@ -8,7 +8,7 @@ use std::task::{Wake, Waker};
 use scandal::Waiter;
 use scandal::host::ReadAck;
 use scandal::io::{ByteRead, ReadResult};
-use scandal::scan::{
+use scandal::operator::scan::{
     ComputeResult, IssuedCompute, ScanParticipant, ScanWorker, WorkerProgress, WorkerStep,
 };
 use scandal::sync::WaitRegistration;

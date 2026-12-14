@@ -5,7 +5,7 @@ use std::cell::Cell;
 use std::cmp::Ordering;
 
 use super::safe_prefix;
-use crate::kernel::{MergePolicy, NullsOrder, SortDirection, SortOrder};
+use crate::kernel::{DuplicateKeyPolicy, NullsOrder, SortDirection, SortOrder};
 
 type Key = Option<i32>;
 
@@ -21,7 +21,7 @@ fn physical(order: SortOrder, a: Key, b: Key) -> Ordering {
 fn oracle(
     runs: &[Vec<Key>],
     counts: &[usize],
-    policy: MergePolicy,
+    duplicate_key_policy: DuplicateKeyPolicy,
     order: SortOrder,
 ) -> Vec<usize> {
     let mut used = vec![0; runs.len()];
@@ -40,7 +40,7 @@ fn oracle(
         let Some(&(winner, key)) = heads.first() else {
             return used;
         };
-        if policy == MergePolicy::KeepAll {
+        if duplicate_key_policy == DuplicateKeyPolicy::KeepAll {
             used[winner] += 1;
         } else {
             for (i, value) in heads {
@@ -70,35 +70,35 @@ fn every_page_cut_matches_a_stable_streaming_merge() {
             for run in &mut runs {
                 run.sort_by(|&a, &b| physical(order, a, b));
             }
-            for policy in [
-                MergePolicy::KeepAll,
-                MergePolicy::LastWriteWins,
-                MergePolicy::Combine,
+            for duplicate_key_policy in [
+                DuplicateKeyPolicy::KeepAll,
+                DuplicateKeyPolicy::LastWriteWins,
+                DuplicateKeyPolicy::Combine,
             ] {
-                if policy != MergePolicy::KeepAll {
+                if duplicate_key_policy != DuplicateKeyPolicy::KeepAll {
                     for run in &mut runs {
                         run.dedup();
                     }
                 }
-                check_cuts(&runs, order, policy);
+                check_cuts(&runs, order, duplicate_key_policy);
             }
         }
     }
 }
 
-fn check_cuts(runs: &[Vec<Key>; 4], order: SortOrder, policy: MergePolicy) {
+fn check_cuts(runs: &[Vec<Key>; 4], order: SortOrder, duplicate_key_policy: DuplicateKeyPolicy) {
     for a in 0..=runs[0].len() {
         for b in 0..=runs[1].len() {
             for c in 0..=runs[2].len() {
                 let counts = [a, b, c, 0];
                 let tails: [bool; 4] = std::array::from_fn(|i| counts[i] < runs[i].len());
-                let cuts = safe_prefix(&counts, &tails, policy, |(i, r), (j, s)| {
+                let cuts = safe_prefix(&counts, &tails, duplicate_key_policy, |(i, r), (j, s)| {
                     physical(order, runs[i][..counts[i]][r], runs[j][..counts[j]][s])
                 });
                 assert_eq!(
                     cuts,
-                    oracle(runs, &counts, policy, order),
-                    "{policy:?} {order:?} {counts:?}"
+                    oracle(runs, &counts, duplicate_key_policy, order),
+                    "{duplicate_key_policy:?} {order:?} {counts:?}"
                 );
             }
         }
@@ -112,7 +112,7 @@ fn long_ties_block_only_later_sources_with_logarithmic_comparisons() {
     let cuts = safe_prefix(
         &[n, n, n, n],
         &[false, true, true, false],
-        MergePolicy::KeepAll,
+        DuplicateKeyPolicy::KeepAll,
         |_, _| {
             calls.set(calls.get() + 1);
             Ordering::Equal

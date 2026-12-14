@@ -1,7 +1,7 @@
 //! End-to-end zero-recompression `VortexPassthroughWriter` for LSM compaction (`#[cfg(feature = "merge")]`).
 //!
 //! Consumes [`MergeProgress`] directly from Driver 3 ([`Merge`]):
-//! - On **`MergeProgress::PassthroughZone { source_idx, row_range, .. }`**: fetches the raw
+//! - On **`MergeProgress::PassthroughZone { source_idx, source_row_range, .. }`**: fetches the raw
 //!   compressed Vortex `Segment` bytes for that zone's layout subtree directly from input SST
 //!   `source_idx` via `IoScheduler` and copies the encoded data buffers **verbatim** into the output
 //!   `.vortex` file (**ZERO decompression, ZERO re-compression!**), remapping the zone's
@@ -63,7 +63,7 @@ use scandal::budget::SegmentBudget;
 use scandal::host::HostIoDriver;
 use scandal::io::{ByteRead, IoScheduler, Priority, ReadBatchBuilder, ReadBatchStep};
 use scandal::kernel::ZoneGallop;
-use scandal::merge::{Merge, MergeKey, MergeProgress, MergeStats};
+use scandal::operator::merge::{Merge, MergeKey, MergeProgress, MergeStats};
 
 use crate::VortexRun;
 
@@ -816,14 +816,19 @@ impl VortexPassthroughWriter {
         }
 
         loop {
-            match merge.step_io()? {
+            match merge.step()? {
                 MergeProgress::PassthroughZone {
                     source_idx,
-                    row_range,
+                    source_row_range,
                     ..
                 } => {
-                    self.write_passthrough_zone(source_idx, row_range, merge.scheduler(), driver)
-                        .await?;
+                    self.write_passthrough_zone(
+                        source_idx,
+                        source_row_range,
+                        merge.scheduler(),
+                        driver,
+                    )
+                    .await?;
                 }
                 MergeProgress::Batch(batch) => {
                     self.write_recompressed_batch(batch).await?;
@@ -850,21 +855,21 @@ impl VortexPassthroughWriter {
         })
     }
 
-    /// Copies a disjoint `PassthroughZone` `[row_range.start .. row_range.end)` from `runs[source_idx]`
+    /// Copies a disjoint `PassthroughZone` `[source_row_range.start .. source_row_range.end)` from `runs[source_idx]`
     /// directly into the output file **without decompressing or re-compressing its data buffers**!
     ///
     /// If a column inside `runs[source_idx]` uses a non-spliceable cross-zone layout (such as a
-    /// file-wide `DictLayout` shared across multiple zones where `[row_range)` is not a standalone
+    /// file-wide `DictLayout` shared across multiple zones where `[source_row_range)` is not a standalone
     /// chunk boundary), falls back cleanly on a per-slot basis while splicing all chunk-aligned
     /// `FlatLayout` columns verbatim.
     async fn write_passthrough_zone(
         &mut self,
         source_idx: usize,
-        row_range: Range<u64>,
+        source_row_range: Range<u64>,
         scheduler: &Arc<IoScheduler>,
         driver: &dyn HostIoDriver,
     ) -> VortexResult<()> {
-        if row_range.is_empty() {
+        if source_row_range.is_empty() {
             return Ok(());
         }
         let Some(src) = self.runs.get(source_idx) else {
@@ -895,7 +900,7 @@ impl VortexPassthroughWriter {
             let Some(slot_layout) = root.slot(slot_idx)? else {
                 vortex_bail!("PassthroughZone source root missing slot {slot_idx}");
             };
-            let action = SlotAction::plan(&slot_layout, &row_range)?;
+            let action = SlotAction::plan(&slot_layout, &source_row_range)?;
             match &action {
                 SlotAction::ZeroDecodeFlat { leaves } => {
                     for leaf in leaves {
@@ -906,7 +911,7 @@ impl VortexPassthroughWriter {
                     if slot_idx >= 1 && !nullable_struct {
                         collect_zoned_stats_segments_for_range(
                             &slot_layout,
-                            &row_range,
+                            &source_row_range,
                             &mut needed_seg_ids,
                         )?;
                     }
@@ -974,7 +979,7 @@ impl VortexPassthroughWriter {
                         self.validity_chunks.extend(spliced_leaves);
                     } else {
                         let field_idx = slot_idx - 1;
-                        let zone_rows = row_range.end.saturating_sub(row_range.start);
+                        let zone_rows = source_row_range.end.saturating_sub(source_row_range.start);
                         let field_dt = self
                             .struct_fields
                             .field_by_index(field_idx)
@@ -987,7 +992,7 @@ impl VortexPassthroughWriter {
                                 .ok_or_else(|| vortex_err!("missing struct slot {slot_idx}"))?;
                             self.field_zone_builders[field_idx].extract_from_source_zoned(
                                 &slot_layout,
-                                &row_range,
+                                &source_row_range,
                                 &seg_buffers,
                                 &self.session,
                             )?
@@ -1013,8 +1018,10 @@ impl VortexPassthroughWriter {
                         &self.session,
                         &vortex_layout::LayoutReaderContext::default(),
                     )?;
-                    let len =
-                        usize::try_from(row_range.end.saturating_sub(row_range.start)).unwrap_or(0);
+                    let len = usize::try_from(
+                        source_row_range.end.saturating_sub(source_row_range.start),
+                    )
+                    .unwrap_or(0);
                     let mask = MaskFuture::ready(vortex_mask::Mask::new_true(len));
                     let expr = vortex_expr::root().bind(data_only_layout.dtype())?;
                     let slot_arr = reader.projection_evaluation(&rows, &expr, mask)?.await?;
@@ -1058,7 +1065,7 @@ impl VortexPassthroughWriter {
             }
         }
 
-        let zone_rows = row_range.end.saturating_sub(row_range.start);
+        let zone_rows = source_row_range.end.saturating_sub(source_row_range.start);
         self.total_rows = self.total_rows.saturating_add(zone_rows);
         self.stats.passthrough_zones += 1;
         self.stats.passthrough_rows = self.stats.passthrough_rows.saturating_add(zone_rows);

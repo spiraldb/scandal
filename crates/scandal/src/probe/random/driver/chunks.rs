@@ -12,7 +12,7 @@ use crate::plan::{
     DeleteSource, Plan, RowSequence, RowSet, RowSpan, SelectedPartition, ZoneSource,
 };
 
-use super::{ChunkDesc, Probe, ProbeWave, RowAddress};
+use super::{ChunkDesc, RandomProbe, RandomProbeWave, RowAddress};
 
 #[derive(Debug)]
 struct ResolvedSpan {
@@ -236,7 +236,7 @@ impl FileEntry {
     }
 }
 
-impl Probe {
+impl RandomProbe {
     fn file_address(&self, addr: RowAddress) -> Option<(usize, u64)> {
         if addr.is_global() {
             if addr.local_row >= self.total_rows {
@@ -252,9 +252,9 @@ impl Probe {
         }
     }
 
-    pub(super) fn resolve_wave_chunks(&mut self, wave: &ProbeWave) -> VortexResult<()> {
+    pub(super) fn resolve_wave_chunks(&mut self, wave: &RandomProbeWave) -> VortexResult<()> {
         match wave {
-            ProbeWave::RowIds(addrs) => {
+            RandomProbeWave::RowIds(addrs) => {
                 if self.files.len() == 1 && self.files[0].complete {
                     return Ok(());
                 }
@@ -271,12 +271,12 @@ impl Probe {
                     self.files[fi].resolve(&RowSet::from_indices(rows))?;
                 }
             }
-            ProbeWave::Keys(_) if self.key_schema.is_some() => {
+            RandomProbeWave::Keys(_) if self.key_schema.is_some() => {
                 for file in &mut self.files {
                     file.resolve_all()?;
                 }
             }
-            ProbeWave::Keys(_) => {}
+            RandomProbeWave::Keys(_) => {}
         }
         Ok(())
     }

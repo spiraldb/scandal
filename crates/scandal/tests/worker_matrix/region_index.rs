@@ -5,14 +5,14 @@ use parking_lot::Mutex;
 use std::ops::Range;
 use std::sync::Arc;
 
-use scandal::ScanRequest;
 use scandal::format::ExpansionRequest;
 use scandal::format::LayoutDemand;
+use scandal::operator::scan::ScanRequest;
+use scandal::operator::scan::{OrderMode, Scan};
 use scandal::plan::{
     BoundExpression, EvidenceCost, IndexEvidence, IoCx, LazyLayout, LazyNode, PartitionSource,
     Plan, RootIndex, RowIdLeaf, RowSet, SecondaryIndex, eq, lit, root,
 };
-use scandal::scan::{OrderMode, Scan};
 use scandal::split::ResolvedDeleteSource;
 use vortex_array::ExecutionCtx;
 use vortex_array::arrays::PrimitiveArray;

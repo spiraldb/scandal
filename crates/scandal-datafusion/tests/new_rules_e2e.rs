@@ -9,10 +9,10 @@
 //!    - Verifies 100% soundness on negative cases: `SortExec` IS **preserved** when zones overlap,
 //!      when float columns may contain `NaN`, or on a 1-zone unsorted table without sort metadata,
 //!      and verifies residual `FilterExec` inserts `GlobalLimitExec` rather than truncating pre-filter.
-//! 2. [`TopKLateMaterializeProbeRule`] (`ScandalProbeHydrateExec` / `Probe::Random`):
+//! 2. [`TopKLateMaterializeProbeRule`] (`ScandalProbeHydrateExec` / `RandomProbe`):
 //!    - Verifies wide-table (`12` columns: `id`, `score`, `bucket`, + `9` wide string/binary/numeric
 //!      nullable payload columns) `ORDER BY score DESC LIMIT 20` rewrites into a narrow Phase 1
-//!      `ScandalExec` (`row_address=true`) + Phase 2 `ScandalProbeHydrateExec` (`Probe::Random`),
+//!      `ScandalExec` (`row_address=true`) + Phase 2 `ScandalProbeHydrateExec` (`RandomProbe`),
 //!      producing bit-exact parity (schema, column order, NULLs, single-file & multi-file) with
 //!      native DataFusion while reading dramatically fewer physical bytes than full-projection Top-K!
 //! 3. [`RuntimeBloomFilterPushdown`]:
@@ -49,7 +49,7 @@ use parquet::arrow::ArrowWriter;
 use parquet::basic::Compression;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet::schema::types::ColumnPath;
-use scandal::scan::OrderMode;
+use scandal::operator::scan::OrderMode;
 use scandal_datafusion::{
     ReverseScanRule, ScandalExec, ScandalFormat, ScandalProbeHydrateExec, ScandalTableConfig,
     ScandalTableProvider, TopKLateMaterializeProbeRule, VortexZoneBloomIndex,
@@ -839,7 +839,7 @@ async fn topk_late_materialize_probe_wide_table_vortex_and_parquet() -> VortexRe
             .map(|s| s.telemetry().pump.bytes_read)
             .sum();
 
-        // 2. Optimized WITH `TopKLateMaterializeProbeRule` (`ScandalProbeHydrateExec` + `Probe::Random`).
+        // 2. Optimized WITH `TopKLateMaterializeProbeRule` (`ScandalProbeHydrateExec` + `RandomProbe`).
         let late_prov =
             ScandalTableProvider::try_from_local_paths(fmt, files, ScandalTableConfig::default())
                 .await
@@ -903,7 +903,7 @@ async fn topk_late_materialize_probe_wide_table_vortex_and_parquet() -> VortexRe
         let hydrate_telem = hydrates[0].telemetry();
         vortex_ensure!(
             hydrate_telem.rows_hydrated == 5,
-            "{fmt_label}: expected 5 rows hydrated via Probe::Random, got {}",
+            "{fmt_label}: expected 5 rows hydrated via RandomProbe, got {}",
             hydrate_telem.rows_hydrated
         );
         let phase1_bytes = phase1_scans[0].telemetry().pump.bytes_read;

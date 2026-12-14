@@ -22,7 +22,7 @@ fn stolen_children_inherit_only_their_physical_proofs() {
                     .with_selection(RowSet::from_indices(live.to_vec()), true)
                     .unwrap();
             let run = run.with_satisfaction(smallvec![proof.clone()]);
-            let tail = run.split(run.cursor.try_split().unwrap());
+            let tail = run.with_cursor(run.cursor.try_bisect().unwrap());
             let mut peers = [&run, &tail];
             if stolen_first {
                 peers.reverse();

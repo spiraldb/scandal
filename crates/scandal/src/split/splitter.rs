@@ -1,4 +1,4 @@
-//! Sans-IO distributed `Splitter` (`Split`, `SplitState`, `SplitProgress`, `Splitter`) (`DESIGN.md` §1).
+//! Sans-IO distributed `Splitter` (`Split`, `SplitterState`, `SplitterProgress`, `Splitter`) (`DESIGN.md` §1).
 //!
 //! Expands only the minimal `Plan::{Lazy, RowSequence, Zoned, Indexed, Selected, Deleted}` metadata hierarchy required
 //! to produce `target_splits` load-balanced `Split`s through `IoScheduler`, skipping pruned
@@ -41,7 +41,7 @@ pub struct Split {
 
 /// Explicit observable state of [`Splitter`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum SplitState {
+pub enum SplitterState {
     Pending,
     Expanding,
     Done,
@@ -49,14 +49,14 @@ pub enum SplitState {
 
 /// Progress result returned by [`Splitter::step`].
 #[derive(Debug)]
-pub enum SplitProgress {
+pub enum SplitterProgress {
     Blocked(Waiter),
     Done(Vec<Split>),
 }
 
 /// Controls how deeply [`Splitter`] expands `Plan::Lazy` hierarchies.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum LazyExpansion {
+pub enum ExpansionDepth {
     /// Expands `Plan::Lazy` nodes down to concrete file/chunk plans (capturing footer metadata
     /// and allowing in-process `Scan` execution directly on `Split::plan`), while keeping whole
     /// files/chunks intact whenever they already balance across `target_splits`.
@@ -174,7 +174,7 @@ enum SplitterPhase {
     },
     Expanding {
         request: Arc<ExpansionRequest>,
-        slots: Vec<FrontierSlot>,
+        candidates: Vec<FrontierSlot>,
         source_count: Option<usize>,
     },
     Done,
@@ -184,9 +184,9 @@ impl std::fmt::Debug for SplitterPhase {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Pending { .. } => f.write_str("Pending"),
-            Self::Expanding { slots, .. } => f
+            Self::Expanding { candidates, .. } => f
                 .debug_struct("Expanding")
-                .field("slots", &slots.len())
+                .field("candidates", &candidates.len())
                 .finish(),
             Self::Done => f.write_str("Done"),
         }
@@ -201,7 +201,7 @@ pub struct Splitter {
     request: Option<ScanRequest>,
     session: VortexSession,
     child_sources: Vec<Arc<str>>,
-    lazy_expansion: LazyExpansion,
+    expansion_depth: ExpansionDepth,
     respect_seek_granularity: bool,
     wake_queue: Arc<WaitQueue>,
     stats: SplitterStats,
@@ -219,7 +219,7 @@ impl Splitter {
             request: None,
             session: EvidenceEvaluator::default_session().clone(),
             child_sources: Vec::new(),
-            lazy_expansion: LazyExpansion::ToConcretePlans,
+            expansion_depth: ExpansionDepth::ToConcretePlans,
             respect_seek_granularity: true,
             wake_queue,
             stats: SplitterStats::default(),
@@ -250,7 +250,7 @@ impl Splitter {
     }
 
     /// Associates explicit `source_id`s with the top-level children of `plan` (useful for
-    /// manifest-only `LazyExpansion::MinimalHierarchy` or tiny fully-preloaded test files).
+    /// manifest-only `ExpansionDepth::MinimalHierarchy` or tiny fully-preloaded test files).
     #[must_use]
     pub fn with_child_sources<I, S>(mut self, sources: I) -> Self
     where
@@ -263,8 +263,8 @@ impl Splitter {
 
     /// Configures how deeply `Plan::Lazy` hierarchies are expanded.
     #[must_use]
-    pub const fn with_lazy_expansion(mut self, policy: LazyExpansion) -> Self {
-        self.lazy_expansion = policy;
+    pub const fn with_expansion_depth(mut self, depth: ExpansionDepth) -> Self {
+        self.expansion_depth = depth;
         self
     }
 
@@ -275,13 +275,13 @@ impl Splitter {
         self
     }
 
-    /// Returns the current [`SplitState`].
+    /// Returns the current [`SplitterState`].
     #[must_use]
-    pub const fn state(&self) -> SplitState {
+    pub const fn state(&self) -> SplitterState {
         match self.phase {
-            SplitterPhase::Pending { .. } => SplitState::Pending,
-            SplitterPhase::Expanding { .. } => SplitState::Expanding,
-            SplitterPhase::Done => SplitState::Done,
+            SplitterPhase::Pending { .. } => SplitterState::Pending,
+            SplitterPhase::Expanding { .. } => SplitterState::Expanding,
+            SplitterPhase::Done => SplitterState::Done,
         }
     }
 
@@ -300,7 +300,7 @@ impl Splitter {
     /// Advances sans-IO metadata expansion and split balancing by one step (`0` syscalls).
     ///
     /// Returns an error if a lazy estimate would be used as a physical row boundary.
-    pub fn step(&mut self) -> VortexResult<SplitProgress> {
+    pub fn step(&mut self) -> VortexResult<SplitterProgress> {
         let result = self.try_step();
         if result.is_err() {
             self.phase = SplitterPhase::Done;
@@ -315,7 +315,7 @@ impl Splitter {
         Ok(count)
     }
 
-    fn try_step(&mut self) -> VortexResult<SplitProgress> {
+    fn try_step(&mut self) -> VortexResult<SplitterProgress> {
         if matches!(self.phase, SplitterPhase::Pending { .. })
             && let SplitterPhase::Pending { root_plan } =
                 std::mem::replace(&mut self.phase, SplitterPhase::Done)
@@ -327,7 +327,7 @@ impl Splitter {
             request.requirements.row_address = true;
             request.validate_root(&root_plan, OrderMode::Unordered)?;
             if total == 0 {
-                return Ok(SplitProgress::Done(Vec::new()));
+                return Ok(SplitterProgress::Done(Vec::new()));
             }
             // Transfer file-relative deletes exactly once into the split's
             // physical domain. Descending into a child cannot reapply them.
@@ -342,10 +342,10 @@ impl Splitter {
             let mut request = request.for_expansion(&self.session);
             request.bind_reduction(&plan);
             let request = Arc::new(request);
-            let (slots, source_count) = self.seed_initial_slots(&plan, total, &request)?;
+            let (candidates, source_count) = self.seed_candidates(&plan, total, &request)?;
             self.phase = SplitterPhase::Expanding {
                 request,
-                slots,
+                candidates,
                 source_count,
             };
         }
@@ -353,11 +353,11 @@ impl Splitter {
         loop {
             let SplitterPhase::Expanding {
                 ref request,
-                ref mut slots,
+                ref mut candidates,
                 source_count,
             } = self.phase
             else {
-                return Ok(SplitProgress::Done(Vec::new()));
+                return Ok(SplitterProgress::Done(Vec::new()));
             };
 
             let waiter = self.wake_queue.waiter();
@@ -365,10 +365,10 @@ impl Splitter {
             let mut cx = Context::from_waker(&waker);
 
             // 1. Synchronous structural expansion & task launch pass.
-            Self::classify_slots(
-                slots,
+            Self::classify_candidates(
+                candidates,
                 self.target_splits,
-                self.lazy_expansion,
+                self.expansion_depth,
                 request,
                 &self.scheduler,
                 &mut self.stats,
@@ -376,10 +376,10 @@ impl Splitter {
 
             // 2. Poll all active async tasks concurrently in a single I/O wave.
             let mut any_pending = false;
-            let mut next_slots = Vec::with_capacity(slots.len());
+            let mut next_candidates = Vec::with_capacity(candidates.len());
 
-            for slot in std::mem::take(slots) {
-                match slot {
+            for candidate in std::mem::take(candidates) {
+                match candidate {
                     FrontierSlot::ExpandingLazy { seg, mut task } => match task.poll(&mut cx) {
                         Poll::Ready(Ok(expanded)) => {
                             if let Some(new_seg) = Self::finish_lazy_segment(
@@ -388,13 +388,13 @@ impl Splitter {
                                 &self.scheduler,
                                 &mut self.stats,
                             )? {
-                                next_slots.push(FrontierSlot::Unresolved(new_seg));
+                                next_candidates.push(FrontierSlot::Unresolved(new_seg));
                             }
                         }
                         Poll::Ready(Err(e)) => return Err(e),
                         Poll::Pending => {
                             any_pending = true;
-                            next_slots.push(FrontierSlot::ExpandingLazy { seg, task });
+                            next_candidates.push(FrontierSlot::ExpandingLazy { seg, task });
                         }
                     },
                     FrontierSlot::LookingUpRows { mut seg, mut task } => match task.poll(&mut cx) {
@@ -410,12 +410,12 @@ impl Splitter {
                             if seg.estimated_rows == 0 {
                                 self.stats.segments_pruned += 1;
                             } else {
-                                next_slots.push(FrontierSlot::Unresolved(seg));
+                                next_candidates.push(FrontierSlot::Unresolved(seg));
                             }
                         }
                         Poll::Pending => {
                             any_pending = true;
-                            next_slots.push(FrontierSlot::LookingUpRows { seg, task });
+                            next_candidates.push(FrontierSlot::LookingUpRows { seg, task });
                         }
                     },
                     FrontierSlot::PruningZones {
@@ -428,14 +428,14 @@ impl Splitter {
                                 seg,
                                 data,
                                 runs_opt,
-                                &mut next_slots,
+                                &mut next_candidates,
                                 &mut self.stats,
                             )?;
                         }
                         Poll::Ready(Err(e)) => return Err(e),
                         Poll::Pending => {
                             any_pending = true;
-                            next_slots.push(FrontierSlot::PruningZones { seg, data, driver });
+                            next_candidates.push(FrontierSlot::PruningZones { seg, data, driver });
                         }
                     },
                     FrontierSlot::FetchingDeletes {
@@ -447,21 +447,21 @@ impl Splitter {
                             if let Some(ready_seg) =
                                 Self::finish_deleted_segment(seg, data, deleted, &mut self.stats)
                             {
-                                next_slots.push(FrontierSlot::Unresolved(ready_seg));
+                                next_candidates.push(FrontierSlot::Unresolved(ready_seg));
                             }
                         }
                         Poll::Ready(Err(e)) => return Err(e),
                         Poll::Pending => {
                             any_pending = true;
-                            next_slots.push(FrontierSlot::FetchingDeletes { seg, data, task });
+                            next_candidates.push(FrontierSlot::FetchingDeletes { seg, data, task });
                         }
                     },
-                    other => next_slots.push(other),
+                    other => next_candidates.push(other),
                 }
             }
-            *slots = next_slots;
+            *candidates = next_candidates;
 
-            if slots
+            if candidates
                 .iter()
                 .any(|s| matches!(s, FrontierSlot::Unresolved(_)))
             {
@@ -471,11 +471,11 @@ impl Splitter {
             // Even a synchronous self-wake needs a turn of the host driver.
             // Return the pre-poll epoch so no callback can be missed.
             if any_pending {
-                return Ok(SplitProgress::Blocked(waiter));
+                return Ok(SplitterProgress::Blocked(waiter));
             }
 
-            // All slots are `FrontierSlot::Ready` — extract segments and partition into balanced `Split`s!
-            let ready_segments: Vec<PlanSegment> = std::mem::take(slots)
+            // All candidates are `FrontierSlot::Ready` — extract segments and partition into balanced `Split`s!
+            let ready_segments: Vec<PlanSegment> = std::mem::take(candidates)
                 .into_iter()
                 .filter_map(|s| match s {
                     FrontierSlot::Ready(seg) if seg.estimated_rows > 0 => Some(seg),
@@ -493,11 +493,11 @@ impl Splitter {
             }
             self.phase = SplitterPhase::Done;
             let splits = self.partition_segments(ready_segments)?;
-            return Ok(SplitProgress::Done(splits));
+            return Ok(SplitterProgress::Done(splits));
         }
     }
 
-    fn seed_initial_slots(
+    fn seed_candidates(
         &self,
         root_plan: &Arc<Plan>,
         total: u64,
@@ -552,36 +552,36 @@ impl Splitter {
         Some(spec.identity.location)
     }
 
-    fn classify_slots(
-        slots: &mut Vec<FrontierSlot>,
+    fn classify_candidates(
+        candidates: &mut Vec<FrontierSlot>,
         target_splits: usize,
-        lazy_policy: LazyExpansion,
+        expansion_depth: ExpansionDepth,
         request: &Arc<ExpansionRequest>,
         scheduler: &Arc<IoScheduler>,
         stats: &mut SplitterStats,
     ) -> VortexResult<()> {
         let has_filters = !request.open_conjuncts().is_empty();
         // Loop synchronously to flatten row sequences and peel `Deleted` / `Zoned` wrappers
-        // until every slot is either an active async task or `Ready`.
+        // until every candidate is either an active async task or `Ready`.
         loop {
-            let total_est: u64 = slots.iter().map(Self::slot_estimated_rows).sum();
+            let total_est: u64 = candidates.iter().map(Self::candidate_estimated_rows).sum();
             let k_u64 = (target_splits as u64).max(1);
             let ideal_split_rows = total_est.div_ceil(k_u64).max(1);
-            let can_stop_lazy = lazy_policy == LazyExpansion::MinimalHierarchy
+            let can_stop_lazy = expansion_depth == ExpansionDepth::MinimalHierarchy
                 && !has_filters
-                && slots.len() >= target_splits
-                && slots
+                && candidates.len() >= target_splits
+                && candidates
                     .iter()
-                    .all(|s| Self::slot_estimated_rows(s) <= ideal_split_rows);
+                    .all(|s| Self::candidate_estimated_rows(s) <= ideal_split_rows);
 
             let mut changed = false;
-            let mut next = Vec::with_capacity(slots.len());
+            let mut next = Vec::with_capacity(candidates.len());
 
-            let mut pending = std::mem::take(slots).into_iter();
-            while let Some(slot) = pending.next() {
+            let mut pending = std::mem::take(candidates).into_iter();
+            while let Some(candidate) = pending.next() {
                 let current_count = next.len() + 1 + pending.len();
-                let FrontierSlot::Unresolved(mut seg) = slot else {
-                    next.push(slot);
+                let FrontierSlot::Unresolved(mut seg) = candidate else {
+                    next.push(candidate);
                     continue;
                 };
 
@@ -774,7 +774,7 @@ impl Splitter {
                     }
                     Plan::RowSequence(seq) => {
                         if let RowSequence::OnDemand(_) = seq
-                            && (lazy_policy == LazyExpansion::MinimalHierarchy
+                            && (expansion_depth == ExpansionDepth::MinimalHierarchy
                                 || !seq.may_open_files())
                             && !has_filters
                             && !seg.has_restrictions()
@@ -849,7 +849,7 @@ impl Splitter {
                 }
             }
 
-            *slots = next;
+            *candidates = next;
             if !changed {
                 return Ok(());
             }
@@ -997,12 +997,12 @@ impl Splitter {
         mut seg: PlanSegment,
         data: Arc<Plan>,
         runs_opt: Option<Vec<Range<u64>>>,
-        next_slots: &mut Vec<FrontierSlot>,
+        next_candidates: &mut Vec<FrontierSlot>,
         stats: &mut SplitterStats,
     ) -> VortexResult<()> {
         let Some(runs) = runs_opt else {
             seg.plan = data;
-            next_slots.push(FrontierSlot::Unresolved(seg));
+            next_candidates.push(FrontierSlot::Unresolved(seg));
             return Ok(());
         };
         let before = seg.estimated_rows;
@@ -1013,7 +1013,7 @@ impl Splitter {
             seg.restrict(RowRestriction::Include(RowSet::from_ranges(runs)));
             after = seg.estimated_rows;
             if after > 0 {
-                next_slots.push(FrontierSlot::Unresolved(seg));
+                next_candidates.push(FrontierSlot::Unresolved(seg));
             }
         } else {
             for range in runs {
@@ -1023,7 +1023,7 @@ impl Splitter {
                 );
                 if child.estimated_rows > 0 {
                     after += child.estimated_rows;
-                    next_slots.push(FrontierSlot::Unresolved(child));
+                    next_candidates.push(FrontierSlot::Unresolved(child));
                 }
             }
         }
@@ -1072,8 +1072,8 @@ impl Splitter {
         Some(seg)
     }
 
-    fn slot_estimated_rows(slot: &FrontierSlot) -> u64 {
-        match slot {
+    fn candidate_estimated_rows(candidate: &FrontierSlot) -> u64 {
+        match candidate {
             FrontierSlot::Unresolved(s)
             | FrontierSlot::ExpandingLazy { seg: s, .. }
             | FrontierSlot::LookingUpRows { seg: s, .. }

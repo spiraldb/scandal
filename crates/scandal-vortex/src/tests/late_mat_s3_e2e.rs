@@ -29,13 +29,13 @@ use vortex_layout::session::LayoutSession;
 use vortex_session::VortexSession;
 
 use crate::VortexPlanBuilder;
-use scandal::ScanRequest;
 use scandal::compile::ScanProgram;
 use scandal::host::HostScanTelemetry;
 use scandal::io::{ByteRead, IoLimits, IoScheduler, ObjectSpec, ReadResult};
 use scandal::kernel::{LateMaterializationMode, ObjectLatencyProfile};
+use scandal::operator::scan::ScanRequest;
+use scandal::operator::scan::{OrderMode, Scan, ScanOptions, WorkerProgress};
 use scandal::plan::{ColMask, FieldId, Plan, and, col, gt_eq, lit, lt};
-use scandal::scan::{OrderMode, Scan, ScanOptions, WorkerProgress};
 
 fn make_vortex_session() -> VortexSession {
     let session = VortexSession::empty()

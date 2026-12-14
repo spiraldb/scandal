@@ -25,7 +25,7 @@ use crate::{
     UnreachableSegmentSource, VortexLowerCx, VortexLowererRegistry, VortexPlanBuilder,
     VortexSharedState, natural_chunk_boundaries, natural_chunk_boundaries_with_masks,
 };
-use scandal::ScanRequest;
+use scandal::operator::scan::ScanRequest;
 
 use super::make_vortex_session;
 

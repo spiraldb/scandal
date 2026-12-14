@@ -8,12 +8,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::Poll;
 
-use scandal::ScanRequest;
 use scandal::io::{
     ByteRead, IoLimits, IoScheduler, ObjectSpec, PhysicalRead, ReadResult, ReadTarget,
 };
+use scandal::operator::scan::ScanRequest;
+use scandal::operator::scan::{EvidencePolicy, OrderMode, Scan, ScanOptions, WorkerStep};
 use scandal::plan::{Plan, gt, lit, root};
-use scandal::scan::{EvidencePolicy, OrderMode, Scan, ScanOptions, WorkerStep};
 use vortex_array::ExecutionCtx;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::buffer::BufferHandle;

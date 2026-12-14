@@ -6,17 +6,19 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 
 use futures::future::BoxFuture;
-use scandal::ScanRequest;
 use scandal::compile::ScanProgram;
 use scandal::io::{
     ByteRead, IoIntent, IoLimits, IoScheduler, ObjectSpec, PhysicalRead, Priority, ReadResult,
     ReadTarget,
 };
+use scandal::operator::scan::ScanRequest;
+use scandal::operator::scan::{
+    EvidenceEvent, EvidencePolicy, OrderMode, Scan, ScanOptions, WorkerStep,
+};
 use scandal::plan::{
     BoundExpression, EvidenceCost, FieldId, FieldMask, FieldMaskOps, FieldTable, IndexEvidence,
     IoCx, Plan, RowSet, SecondaryIndex, and, col, gt, lit, not_eq, root,
 };
-use scandal::scan::{EvidenceEvent, EvidencePolicy, OrderMode, Scan, ScanOptions, WorkerStep};
 use vortex_array::ExecutionCtx;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::buffer::BufferHandle;

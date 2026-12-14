@@ -17,15 +17,15 @@ use vortex_array::scalar::Scalar;
 use vortex_array::{ArrayRef, IntoArray};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
-use scandal::ScanRequest;
 use scandal::compile::ScanProgram;
 use scandal::io::IoRequest;
+use scandal::operator::scan::ScanRequest;
+use scandal::operator::scan::{OrderMode, PriorityOrder, Scan, WorkerProgress};
 use scandal::plan::{
     AggRequest, AggregateFnVTableExt, BoundExpression, EvalCx, EvidenceCost, IndexEvidence, IoCx,
     LeafNode, NumericalAggregateOpts, Plan, ReadBuffers, RowSet, SecondaryIndex, ZoneBounds,
     ZoneSelection, ZoneSource, lit, lt, root,
 };
-use scandal::scan::{OrderMode, PriorityOrder, Scan, WorkerProgress};
 use scandal::split::ResolvedDeleteSource;
 
 #[derive(Debug)]

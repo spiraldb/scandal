@@ -5,7 +5,7 @@
 
 use std::cmp::Ordering;
 
-use super::MergePolicy;
+use super::DuplicateKeyPolicy;
 
 /// Return the maximal per-run counts that can be merged before refilling a page.
 ///
@@ -20,7 +20,7 @@ use super::MergePolicy;
 pub(crate) fn safe_prefix(
     counts: &[usize],
     has_tail: &[bool],
-    policy: MergePolicy,
+    duplicate_key_policy: DuplicateKeyPolicy,
     compare: impl Fn((usize, usize), (usize, usize)) -> Ordering,
 ) -> Vec<usize> {
     assert_eq!(counts.len(), has_tail.len());
@@ -47,7 +47,7 @@ pub(crate) fn safe_prefix(
         if run == fence.0 {
             continue;
         }
-        let include_equal = policy != MergePolicy::KeepAll || run < fence.0;
+        let include_equal = duplicate_key_policy != DuplicateKeyPolicy::KeepAll || run < fence.0;
         let mut start = 0;
         while start < *end {
             let mid = start + (*end - start) / 2;

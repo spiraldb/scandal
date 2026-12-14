@@ -4,8 +4,8 @@ use std::sync::Arc;
 use bytes::Bytes;
 use scandal::budget::PinnedKind;
 use scandal::io::{ByteRead, ObjectId, Priority, ReadTarget};
+use scandal::operator::probe::ProbeCache;
 use scandal::plan::IoCx;
-use scandal::probe::ProbeCache;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
 use crate::catalog::DuckDbCatalog;

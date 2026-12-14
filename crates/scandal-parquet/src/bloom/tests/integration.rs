@@ -16,10 +16,10 @@ use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_err};
 
-use scandal::ScanRequest;
 use scandal::compile::ScanProgram;
 use scandal::format::{IndexProbeCounters, IndexProbeCounts, LayoutRequirements, ZoneGrain};
 use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
+use scandal::operator::scan::ScanRequest;
 use scandal::plan::LazyNode;
 use scandal::plan::{
     AggRequest, AggregateEmptyOptions, AggregateFnVTableExt, ColMask, EvidenceCost, FieldId,

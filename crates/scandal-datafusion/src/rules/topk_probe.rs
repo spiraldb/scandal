@@ -1,10 +1,10 @@
 //! [`TopKLateMaterializeProbeRule`] and [`ScandalProbeHydrateExec`]: two-phase Top-K late
-//! materialization over wide [`ScandalExec`] tables powered by ScanDAL's [`RandomProbe`] (`Probe`).
+//! materialization over wide [`ScandalExec`] tables powered by ScanDAL's [`RandomProbe`].
 //!
 //! - **Phase 1**: Narrows [`ScandalExec`] to project strictly the sort-key column(s), any required
 //!   filter columns, and each row's zero-I/O virtual `__scandal_row_idx`, its table row number,
 //!   feeding a global `SortExec(fetch=k)` with an optional best-first scan hint.
-//! - **Phase 2**: [`ScandalProbeHydrateExec`] collects the `<= k` winning row numbers and hydrates all deferred wide payload columns via [`RandomProbe`] (`ProbeWave::RowIds`),
+//! - **Phase 2**: [`ScandalProbeHydrateExec`] collects the `<= k` winning row numbers and hydrates all deferred wide payload columns via [`RandomProbe`] (`RandomProbeWave::RowIds`),
 //!   skipping physical I/O and decompression on 99.9%+ of non-winning payload rows.
 
 use std::any::Any;
@@ -41,12 +41,14 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use futures::TryStreamExt;
 use rustc_hash::FxHashMap;
-use scandal::ScanRequest;
 use scandal::format::{LayoutHints, LayoutRequirements, PlanPart};
 use scandal::io::CoalesceConfig;
+use scandal::operator::probe::ProbeCache;
+use scandal::operator::probe::{
+    RandomProbe, RandomProbeBatch, RandomProbeProgress, RandomProbeWave, RowAddress,
+};
+use scandal::operator::scan::ScanRequest;
 use scandal::plan::{ColMask, FieldPath, IoCx};
-use scandal::probe::ProbeCache;
-use scandal::probe::{PointProbeProgress, Probe, ProbeBatch, ProbeWave, RandomProbe, RowAddress};
 use vortex_array::VortexSessionExecute;
 use vortex_arrow::{ArrowExportOptions, CompactBuffers, ExecuteArrowExt};
 
@@ -65,7 +67,7 @@ pub const DEFAULT_TOPK_PROBE_MAX_FETCH: usize = 1_024;
 pub const DEFAULT_TOPK_PROBE_MIN_PAYLOAD_COLS: usize = 4;
 
 /// Physical optimizer rule rewriting wide-table `SortExec(fetch=k)` over [`ScandalExec`] into a
-/// narrow sort-key + row number scan followed by [`ScandalProbeHydrateExec`] (`Probe::Random`).
+/// narrow sort-key + row number scan followed by [`ScandalProbeHydrateExec`] (`RandomProbe`).
 #[derive(Debug, Clone)]
 pub struct TopKLateMaterializeProbeRule {
     max_fetch: usize,
@@ -133,11 +135,11 @@ impl PhysicalOptimizerRule for TopKLateMaterializeProbeRule {
 /// Telemetry snapshot recorded by [`ScandalProbeHydrateExec`].
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct ScandalProbeHydrateTelemetry {
-    /// Number of winning Top-K rows hydrated via `Probe::Random`.
+    /// Number of winning Top-K rows hydrated via `RandomProbe`.
     pub rows_hydrated: u64,
     /// Number of deferred wide payload columns hydrated in Phase 2.
     pub deferred_columns: u64,
-    /// Total I/O targets fetched by `Probe::Random`.
+    /// Total I/O targets fetched by `RandomProbe`.
     pub probe_io_targets_fetched: u64,
     /// Physical read operations issued by Phase 2's `SharedIoPump`.
     pub physical_gets: u64,
@@ -196,7 +198,7 @@ impl HydrateMetrics {
 }
 
 /// Phase-2 DataFusion [`ExecutionPlan`] hydrating deferred wide payload columns for the `<= k`
-/// winning rows, by table row number, via ScanDAL's [`RandomProbe`] (`Probe::Random`).
+/// winning rows, by table row number, via ScanDAL's [`RandomProbe`].
 #[derive(Debug)]
 pub struct ScandalProbeHydrateExec {
     input: Arc<dyn ExecutionPlan>,
@@ -261,7 +263,7 @@ impl ScandalProbeHydrateExec {
         self.counters.snapshot()
     }
 
-    /// Number of deferred wide payload columns hydrated by `Probe::Random`.
+    /// Number of deferred wide payload columns hydrated by `RandomProbe`.
     #[must_use]
     pub fn deferred_column_count(&self) -> usize {
         self.deferred_table_cols.len()
@@ -424,7 +426,7 @@ impl ExecutionPlan for ScandalProbeHydrateExec {
 
             if hydrated.num_rows() != num_rows {
                 return Err(DataFusionError::Internal(format!(
-                    "ScandalProbeHydrateExec row mismatch: expected {num_rows} rows, Probe::Random hydrated {}",
+                    "ScandalProbeHydrateExec row mismatch: expected {num_rows} rows, RandomProbe hydrated {}",
                     hydrated.num_rows()
                 )));
             }
@@ -537,25 +539,25 @@ async fn hydrate_deferred_columns_via_random_probe(
     let pre_open_metrics = pump.metrics();
     let cache = ProbeCache::new(io.scope().scheduler(), 16 << 20, 4 << 20);
     let mut probe: RandomProbe =
-        Probe::open_files_in_scope(file_plans, proj_mask, None, io.scope(), cache)
+        RandomProbe::open_files_in_scope(file_plans, proj_mask, None, io.scope(), cache)
             .with_session(sess.clone());
 
     probe
-        .push_wave(ProbeWave::from_row_ids(addrs))
+        .push_input(RandomProbeWave::from_row_ids(addrs))
         .map_err(vortex_to_df_err)?;
-    probe.finish();
+    probe.finish_input();
 
-    let probe_batch: ProbeBatch = loop {
+    let probe_batch: RandomProbeBatch = loop {
         match probe.step().map_err(vortex_to_df_err)? {
-            PointProbeProgress::Batch(b) => break b,
-            PointProbeProgress::Yield => continue,
-            PointProbeProgress::Blocked(waiter) => {
+            RandomProbeProgress::Batch(b) => break b,
+            RandomProbeProgress::Yield => continue,
+            RandomProbeProgress::Blocked(waiter) => {
                 pump.kick();
                 waiter.wait().await;
             }
-            PointProbeProgress::Done | PointProbeProgress::NeedWave => {
+            RandomProbeProgress::Done | RandomProbeProgress::NeedInput => {
                 return Err(DataFusionError::Internal(
-                    "Probe::Random finished without emitting ProbeBatch".to_string(),
+                    "RandomProbe finished without emitting RandomProbeBatch".to_string(),
                 ));
             }
         }
@@ -584,7 +586,9 @@ async fn hydrate_deferred_columns_via_random_probe(
         .as_any()
         .downcast_ref::<ArrowStructArray>()
         .ok_or_else(|| {
-            DataFusionError::Internal("ProbeBatch did not export to Arrow StructArray".to_string())
+            DataFusionError::Internal(
+                "RandomProbeBatch did not export to Arrow StructArray".to_string(),
+            )
         })?;
     let raw_rb = RecordBatch::from(struct_arr.clone());
     let identity_perm: Vec<usize> = (0..deferred_table_cols.len()).collect();

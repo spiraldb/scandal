@@ -1,4 +1,4 @@
-//! Request wave descriptors, progress enum, and scatter-gather batch types for Driver 4 (`Probe`).
+//! Request wave descriptors, progress enum, and scatter-gather batch types for Driver 4 (`RandomProbe`).
 
 use vortex_array::ArrayRef;
 use vortex_array::scalar::Scalar;
@@ -138,35 +138,35 @@ fn fnv1a_bytes(bytes: &[u8]) -> u64 {
     h
 }
 
-/// An unsorted micro-batch ("wave") of point-lookup requests submitted to [`super::Probe`].
+/// An unsorted micro-batch ("wave") of point-lookup requests submitted to [`super::RandomProbe`].
 #[derive(Clone, Debug)]
-pub enum ProbeWave {
+pub enum RandomProbeWave {
     /// Physical row-address wave (`_row_id` / `(file_idx, local_row)` / ANN vector hits).
     RowIds(Vec<RowAddress>),
     /// Logical scalar or composite key wave.
     Keys(Vec<CompositeKey>),
 }
 
-impl ProbeWave {
-    /// Constructs a `ProbeWave` from physical `(file_idx, local_row)` addresses.
+impl RandomProbeWave {
+    /// Constructs a `RandomProbeWave` from physical `(file_idx, local_row)` addresses.
     #[must_use]
     pub fn from_row_ids(addrs: Vec<RowAddress>) -> Self {
         Self::RowIds(addrs)
     }
 
-    /// Constructs a `ProbeWave` from global `0..total_rows` `_row_id` ordinals.
+    /// Constructs a `RandomProbeWave` from global `0..total_rows` `_row_id` ordinals.
     #[must_use]
     pub fn from_global_row_ids(ids: impl IntoIterator<Item = u64>) -> Self {
         Self::RowIds(ids.into_iter().map(RowAddress::global).collect())
     }
 
-    /// Constructs a `ProbeWave` from single-column scalar keys.
+    /// Constructs a `RandomProbeWave` from single-column scalar keys.
     #[must_use]
     pub fn from_scalar_keys<T: Into<Scalar>>(keys: impl IntoIterator<Item = T>) -> Self {
         Self::Keys(keys.into_iter().map(CompositeKey::single).collect())
     }
 
-    /// Constructs a `ProbeWave` from multi-column [`CompositeKey`]s.
+    /// Constructs a `RandomProbeWave` from multi-column [`CompositeKey`]s.
     #[must_use]
     pub fn from_composite_keys(keys: Vec<CompositeKey>) -> Self {
         Self::Keys(keys)
@@ -188,9 +188,9 @@ impl ProbeWave {
     }
 }
 
-/// Emitted result of one [`ProbeWave`], scattered back into exact caller `request_idx` order!
+/// Emitted result of one [`RandomProbeWave`], scattered back into exact caller `request_idx` order!
 #[derive(Clone, Debug)]
-pub struct ProbeBatch {
+pub struct RandomProbeBatch {
     /// Matched rows ordered monotonically by caller `request_idx` (`request_indices.len() == batch.len()`).
     /// When duplicate rows match a single key request, `request_indices` repeats that `request_idx`.
     pub batch: ArrayRef,
@@ -199,39 +199,39 @@ pub struct ProbeBatch {
     /// Length-`wave_len` bitmask (`found.value(req_idx) == true` iff request `req_idx` matched >= 1 row;
     /// `false` for missing / deleted keys!).
     pub found: Mask,
-    /// Total number of requests in the originating [`ProbeWave`].
+    /// Total number of requests in the originating [`RandomProbeWave`].
     pub wave_len: usize,
 }
 
-/// Explicit state machine for Driver 4 (`Probe`).
+/// Explicit state machine for Driver 4 (`RandomProbe`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum PointProbeState {
-    /// Waiting for the caller to push a [`ProbeWave`] via `push_wave` (or call `finish`).
-    NeedWave,
+pub enum RandomProbeState {
+    /// Waiting for the caller to push a [`RandomProbeWave`] via `push_input` (or call `finish_input`).
+    NeedInput,
     /// Resolving zone pruning, issuing coalesced `point_probe()` reads, or decoding matched rows.
     ExecutingWave,
     /// Input waves finished and all result batches have been drained.
     Done,
 }
 
-/// 5-arm sans-IO progress enum returned by [`super::Probe::step`].
+/// 5-arm sans-IO progress enum returned by [`super::RandomProbe::step`].
 #[derive(Debug)]
-pub enum PointProbeProgress {
-    /// Completed [`ProbeBatch`] scattered back in caller `request_idx` order.
-    Batch(ProbeBatch),
+pub enum RandomProbeProgress {
+    /// Completed [`RandomProbeBatch`] scattered back in caller `request_idx` order.
+    Batch(RandomProbeBatch),
     /// Internal state transition completed; call `step` again immediately.
     Yield,
-    /// Driver is idle and ready for `push_wave(...)` or `finish()`.
-    NeedWave,
+    /// Driver is idle and ready for `push_input(...)` or `finish_input()`.
+    NeedInput,
     /// Waiting on `IoScheduler` physical reads (register waker on `Waiter` and drive I/O).
     Blocked(Waiter),
-    /// `finish()` was called and all queued waves have been emitted.
+    /// `finish_input()` was called and all queued waves have been emitted.
     Done,
 }
 
-/// Telemetry counters for Driver 4 (`Probe`).
+/// Telemetry counters for Driver 4 (`RandomProbe`).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub struct PointProbeStats {
+pub struct RandomProbeStats {
     pub waves_completed: u64,
     pub requests_probed: u64,
     pub requests_found: u64,
