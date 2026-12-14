@@ -22,7 +22,7 @@ use super::fixture::{Fixture, build_request, run_duckdb};
 use crate::deser::MetaReader;
 use crate::{DuckDbDatabase, DuckDbOpenOptions};
 
-fn image() -> VortexResult<Bytes> {
+pub(super) fn image() -> VortexResult<Bytes> {
     let dir = tempfile::tempdir().map_err(|e| vortex_err!("{e}"))?;
     let file = dir.path().join("discovery.duckdb");
     run_duckdb(
@@ -34,7 +34,7 @@ fn image() -> VortexResult<Bytes> {
         .map_err(|e| vortex_err!("{e}"))
 }
 
-fn source(bytes: Bytes, known: bool, pool: Option<SegmentBudget>) -> Fixture {
+pub(super) fn source(bytes: Bytes, known: bool, pool: Option<SegmentBudget>) -> Fixture {
     let scheduler = Arc::new(IoScheduler::new(IoLimits::nvme(), pool));
     let object = scheduler.register(ObjectSpec::nvme(
         "duckdb",
@@ -312,10 +312,12 @@ fn concurrent_expansions_share_descriptors_without_funding_a_reusable_root() -> 
     let (ledger, pool) = funding(BLOCK);
     let f = source(bytes.clone(), true, Some(pool.clone()));
     let db = DuckDbDatabase::from_bytes(f.object, &bytes)?;
-    let table = db
-        .catalog()
-        .table("t")
-        .ok_or_else(|| vortex_err!("missing t"))?;
+    let table = Arc::new(
+        db.catalog()
+            .table("t")
+            .ok_or_else(|| vortex_err!("missing t"))?
+            .clone(),
+    );
     let base = Arc::new(MetadataBlockStore::with_header(db.catalog().header.clone()));
     let a = f.scheduler.scope();
     let b = f.scheduler.scope();
@@ -323,8 +325,8 @@ fn concurrent_expansions_share_descriptors_without_funding_a_reusable_root() -> 
     let mut sb = b.session();
     let mut io_a = IoCx::new(&a, &mut sa);
     let mut io_b = IoCx::new(&b, &mut sb);
-    let one = table.resolve_columns(&base, Some(f.object), 0, vec![0, 1], &mut io_a);
-    let two = table.resolve_columns(&base, Some(f.object), 0, vec![1, 2], &mut io_b);
+    let one = table.resolve_columns(&base, f.object, 0, vec![0, 1], &mut io_a);
+    let two = table.resolve_columns(&base, f.object, 0, vec![1, 2], &mut io_b);
     f.block_on(futures::future::try_join(one, two))?;
     assert_eq!(f.driver.object_gets(f.object), 1);
     assert!(base.is_empty());

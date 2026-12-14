@@ -20,6 +20,7 @@ use crate::DuckDbSession;
 
 mod discovery;
 mod fixture;
+mod offload;
 
 use fixture::{COLUMNS, Fixture, ROWS, build_request, col};
 /// Which ids a filter keeps.

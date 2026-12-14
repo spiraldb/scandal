@@ -552,6 +552,12 @@ impl From<FieldPathSet> for ColMask {
 }
 
 /// Plan-facing I/O context passed to async plug-in methods.
+///
+/// An operator polls these futures on its driver. Keep I/O, state transitions
+/// and publication there. Submit owned CPU work (parsing, decoding, probing
+/// indexes and evaluating expressions) through [IoCx::compute], including
+/// when the inputs are resident. Child operations inherit this policy via
+/// [IoCx::child_scope].
 #[derive(Debug)]
 pub struct IoCx<'a> {
     pub(super) dispatch: super::FormatDispatch,
@@ -586,6 +592,14 @@ impl<'a> IoCx<'a> {
         }
     }
 
+    pub(crate) fn immediate_proof(&mut self) -> IoCx<'_> {
+        if self.inline_compute() {
+            self.for_metadata(self.file_metadata_sink)
+        } else {
+            self.immediate()
+        }
+    }
+
     pub(crate) fn compute_queue(&self) -> Option<Arc<super::FormatQueue>> {
         match &self.dispatch {
             super::FormatDispatch::Operator(queue) => queue.upgrade(),
@@ -593,8 +607,10 @@ impl<'a> IoCx<'a> {
         }
     }
 
-    pub(crate) fn schedules_compute(&self) -> bool {
-        matches!(self.dispatch, super::FormatDispatch::Operator(_))
+    /// A standalone caller supplies its own execution context. Inspection
+    /// must decline a kernel even though it never queues one.
+    pub(crate) fn inline_compute(&self) -> bool {
+        matches!(self.dispatch, super::FormatDispatch::Inline)
     }
 
     /// Lend the adapter its observer only for the current metadata operation.
@@ -2480,15 +2496,28 @@ pub type ResidentAggregates =
 
 /// Statistics over a partition of the child’s physical row domain.
 pub trait ZoneSource: Send + Sync + fmt::Debug + 'static {
+    /// Return a cheap owned view when [Self::resident_zone_facts] supplies
+    /// all statistics and aggregate partials. The default batch methods then
+    /// acquire facts, validate boundaries and evaluate on the CPU executor.
+    /// Share the same metadata and caches across views. Sources needing I/O
+    /// or custom bindings should implement the corresponding callbacks.
+    fn resident_snapshot(&self) -> Option<Arc<dyn ZoneSource>> {
+        None
+    }
+
     /// Offer substantial evaluation over already available inputs as an
     /// owned CPU operation. Do not issue reads, poll I/O or block in it.
     /// A source without a separate kernel may use the ordinary batch API.
     fn resident_aggregates(
         self: Arc<Self>,
-        _requests: &[AggRequest],
-        _live: &ZoneSelection,
+        requests: &[AggRequest],
+        live: &ZoneSelection,
     ) -> Option<ResidentAggregates> {
-        None
+        Some(ZoneFacts::aggregate_job(
+            self.resident_snapshot()?,
+            requests,
+            live,
+        ))
     }
 
     /// Return the same partition as [Self::zone_bounds] when it is already
@@ -2500,9 +2529,9 @@ pub trait ZoneSource: Send + Sync + fmt::Debug + 'static {
 
     /// Supports both fixed Vortex `rows_per_zone` and ragged Parquet `ColumnIndex` page spans.
     /// Root and field acquisition can discover this partition on compute.
-    /// Keep subsequent access cheap. The default stat binder borrows resident
-    /// facts and checks them against this partition on the driving thread
-    /// before submitting multi-zone column construction to compute.
+    /// Keep subsequent access cheap. The default binder borrows resident
+    /// facts on the driver. If obtaining facts or boundaries requires work,
+    /// supply [Self::resident_snapshot] or override both binding methods.
     fn zone_bounds(&self) -> ZoneBounds;
 
     /// Restrict this source to a contiguous interval of its current rows.
@@ -2571,14 +2600,21 @@ pub trait ZoneSource: Send + Sync + fmt::Debug + 'static {
         stat_dtype: &'a DType,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Option<ArrayRef>>> {
+        if let Some(source) = self.resident_snapshot() {
+            let request = ZoneStatRequest {
+                input,
+                agg,
+                stat_dtype,
+            };
+            let batch = ZoneFacts::bind_batch(source, &[request], io);
+            return Box::pin(async move { Ok(batch.await?.pop().flatten()) });
+        }
         Box::pin(async move {
             let Some(facts) = self.resident_zone_facts(Some(input))? else {
                 return Ok(None);
             };
             let bounds = self.zone_bounds();
-            // Building a statistic column walks the physical partition.
-            // A single footer scalar is already a bounded answer.
-            if bounds.len() > 1 && io.schedules_compute() {
+            if !io.inline_compute() {
                 let input = input.clone();
                 let agg = agg.clone();
                 let stat_dtype = stat_dtype.clone();
@@ -2611,12 +2647,16 @@ pub trait ZoneSource: Send + Sync + fmt::Debug + 'static {
     /// `None` where a column is unavailable. A length mismatch invalidates
     /// the batch because the remaining columns cannot be identified.
     ///
-    /// Defaults to delegating sequentially to [`Self::bind_zone_stat`].
+    /// An owned resident snapshot binds the entire batch in one job. Otherwise
+    /// the default delegates sequentially to [`Self::bind_zone_stat`].
     fn bind_zone_stats<'a>(
         &'a self,
         requests: &'a [ZoneStatRequest<'a>],
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Option<ArrayRef>>>> {
+        if let Some(source) = self.resident_snapshot() {
+            return ZoneFacts::bind_batch(source, requests, io);
+        }
         Box::pin(async move {
             let mut out = Vec::with_capacity(requests.len());
             for req in requests {
@@ -2660,29 +2700,44 @@ pub trait ZoneSource: Send + Sync + fmt::Debug + 'static {
         &'a self,
         req: &'a AggRequest,
         live_zones: &'a ZoneSelection,
-        _io: &'a mut IoCx<'_>,
+        io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
+        if let Some(source) = self.resident_snapshot() {
+            let job = ZoneFacts::aggregate_job(source, std::slice::from_ref(req), live_zones);
+            let batch = io.compute(job);
+            return Box::pin(async move { Ok(batch.await?.pop().unwrap_or_default()) });
+        }
         Box::pin(async move {
-            let Some(facts) = self.resident_zone_facts(req.input.as_ref())? else {
-                return Ok(vec![None; live_zones.selected_count()]);
-            };
-            if !facts.matches_bounds(&self.zone_bounds()) {
-                return Ok(vec![None; live_zones.selected_count()]);
-            }
-            Ok(facts.partials(req, live_zones))
+            let facts = self.resident_zone_facts(req.input.as_ref())?;
+            let bounds = facts.as_ref().map(|_| self.zone_bounds());
+            let req = req.clone();
+            let live = live_zones.clone();
+            io.compute(move |_| {
+                Ok(match (facts, bounds) {
+                    (Some(facts), Some(bounds)) if facts.matches_bounds(&bounds) => {
+                        facts.partials(&req, &live)
+                    }
+                    _ => vec![None; live.selected_count()],
+                })
+            })
+            .await
         })
     }
 
     /// Batched variant of [`Self::eval_aggregate`] that evaluates multiple aggregate requests over
     /// `live_zones` in one call. Return one compact column per request, in request order.
     ///
-    /// Defaults to delegating sequentially to [`Self::eval_aggregate`].
+    /// An owned resident snapshot evaluates the entire batch in one job. Otherwise
+    /// the default delegates sequentially to [`Self::eval_aggregate`].
     fn eval_aggregates<'a>(
         &'a self,
         reqs: &'a [AggRequest],
         live_zones: &'a ZoneSelection,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Vec<Option<Scalar>>>>> {
+        if let Some(source) = self.resident_snapshot() {
+            return Box::pin(io.compute(ZoneFacts::aggregate_job(source, reqs, live_zones)));
+        }
         Box::pin(async move {
             let mut out = Vec::with_capacity(reqs.len());
             for req in reqs {

@@ -20,7 +20,7 @@ use vortex_mask::Mask;
 
 use crate::compile::ZoneStats;
 use crate::io::{IoLimits, IoScheduler};
-use crate::plan::{IoCx, ZoneBounds, ZoneSource, ZoneStatRequest};
+use crate::plan::{FormatDispatch, FormatQueue, IoCx, ZoneBounds, ZoneSource, ZoneStatRequest};
 
 use super::{CompiledProof, EvidenceEvaluator, ProofBatch};
 
@@ -219,5 +219,34 @@ fn missing_first_stat_cannot_change_the_identity_of_the_second() -> VortexResult
     )
     .expect("resident")?;
     assert!(mask.all_false());
+    Ok(())
+}
+
+#[test]
+fn one_shot_operator_inspection_cannot_run_or_orphan_proof_work() -> VortexResult<()> {
+    let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
+    let mut scope = scheduler.scope();
+    let queue = Arc::new(FormatQueue::default());
+    scope.format_dispatch = FormatDispatch::Operator(Arc::downgrade(&queue));
+    let mut session = scope.session();
+    let mut io = IoCx::new(&scope, &mut session);
+    let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
+    let root = BoundExpression::new_root(DType::Primitive(PType::I32, Nullability::Nullable));
+    let proof = CompiledProof::compile(lt(
+        max(&root, EvidenceEvaluator::default_session()).unwrap(),
+        lit(0_i32),
+    ))?;
+    let source = Source::default();
+    let bounds = source.zone_bounds();
+    assert!(
+        EvidenceEvaluator::eval_proof_now(&proof.raw_proof, &source, &bounds, &mut io, &mut ctx,)
+            .is_none()
+    );
+    assert!(
+        EvidenceEvaluator::eval_compiled_proof_now(&proof, &source, &bounds, &mut io, &mut ctx,)
+            .is_none()
+    );
+    assert_eq!(queue.ready(), 0);
+    assert!(!queue.awaiting_reply());
     Ok(())
 }

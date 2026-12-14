@@ -4,18 +4,11 @@
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
-use futures::future::BoxFuture;
-use vortex_array::ArrayRef;
-use vortex_array::aggregate_fn::AggregateFnRef;
-use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 
 use crate::compile::evidence::ZoneFacts;
-use crate::plan::{
-    AggRequest, BoundExpression, EvidenceCost, IoCx, MetadataRequest, Plan, ResidentAggregates,
-    ZoneBounds, ZoneSelection, ZoneSource, ZoneStatRequest,
-};
+use crate::plan::{BoundExpression, EvidenceCost, MetadataRequest, Plan, ZoneBounds, ZoneSource};
 
 #[derive(Clone, Debug)]
 pub(super) struct WindowedZones {
@@ -108,43 +101,8 @@ impl ZoneSource for WindowedZones {
         Some(scores)
     }
 
-    fn resident_aggregates(
-        self: Arc<Self>,
-        requests: &[AggRequest],
-        live: &ZoneSelection,
-    ) -> Option<ResidentAggregates> {
-        Some(ZoneFacts::aggregate_job(self, requests, live))
-    }
-
-    fn bind_zone_stat<'a>(
-        &'a self,
-        input: &'a BoundExpression,
-        agg: &'a AggregateFnRef,
-        stat_dtype: &'a DType,
-        io: &'a mut IoCx<'_>,
-    ) -> BoxFuture<'a, VortexResult<Option<ArrayRef>>> {
-        // Validating the parent and clipping the facts can both walk many
-        // pages, even if the result fits in one zone.
-        let view = self.clone();
-        let input = input.clone();
-        let agg = agg.clone();
-        let dtype = stat_dtype.clone();
-        Box::pin(async move {
-            io.compute(move |_| {
-                let Some(facts) = view.resident_zone_facts(Some(&input))? else {
-                    return Ok(None);
-                };
-                if !facts.matches_bounds(&view.zone_bounds()) {
-                    return Ok(None);
-                }
-                facts.bind(ZoneStatRequest {
-                    input: &input,
-                    agg: &agg,
-                    stat_dtype: &dtype,
-                })
-            })
-            .await
-        })
+    fn resident_snapshot(&self) -> Option<Arc<dyn ZoneSource>> {
+        Some(Arc::new(self.clone()))
     }
 
     fn resident_zone_facts(
@@ -165,6 +123,7 @@ impl ZoneSource for WindowedZones {
 mod tests {
     use super::*;
     use crate::compile::EvidenceEvaluator;
+    use crate::plan::AggRequest;
     use std::thread;
     use vortex_array::ExecutionCtx;
     use vortex_error::vortex_err;

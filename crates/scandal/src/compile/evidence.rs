@@ -616,7 +616,8 @@ impl EvidenceEvaluator {
     ) -> Option<VortexResult<Mask>> {
         let waker = Waker::noop();
         let mut task_cx = Context::from_waker(waker);
-        let mut fut = Self::eval_proof(proof, evidence, bounds, io, ctx);
+        let mut immediate = io.immediate_proof();
+        let mut fut = Self::eval_proof(proof, evidence, bounds, &mut immediate, ctx);
         match fut.as_mut().poll(&mut task_cx) {
             Poll::Ready(res) => Some(res),
             Poll::Pending => None,

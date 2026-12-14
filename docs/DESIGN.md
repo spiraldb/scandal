@@ -199,7 +199,9 @@ All four operators return the same movable `scandal::operator::ComputeWork` insi
 
 If scan work fails, step the issuing worker again. The worker reports the failure unless LIMIT closed input first. In that case, drain the committed output. Propagating the task error immediately can discard this output. Probe and merge task errors are terminal.
 
-A format can stage reads through `IoCx` and then await `io.compute(move |ctx| ...)`. The closure owns its inputs. It cannot borrow the driver, issue reads or block. The suspended format operation retains its I/O session. The issuer delivers the result after accepting completion. This preserves the format’s error and cache policy. Direct format calls and split planning run the closure inline.
+A format stages reads through `IoCx` and submits CPU work by awaiting `io.compute(move |ctx| ...)`. The closure owns its inputs. It cannot borrow the driver, issue reads or block. The suspended format operation retains its I/O session. The issuer delivers the result after accepting completion. This preserves the format’s error and cache policy. Direct format calls and split planning run the closure inline.
+
+Resident describes where evidence lives. A cached proof can be returned immediately. Constructing a statistics column, checking Bloom literals or applying a predicate still goes through compute, even for a single zone. A source that answers from resident facts can supply a cheap shared view with `ZoneSource::resident_snapshot`. The default implementation acquires facts and checks the partition inside one job per batch. Sources with deferred inputs keep their acquisition callbacks and can offer a separate `resident_aggregates` job for partials available without I/O. A one-shot inspection can decline work without enqueueing a job for an abandoned receiver.
 
 **Scan**
 

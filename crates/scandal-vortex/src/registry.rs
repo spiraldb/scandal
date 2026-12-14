@@ -710,7 +710,7 @@ pub struct VortexSharedState {
     decoded_segments: Arc<DecodedSegmentCache>,
     decoded_zone_stats: Arc<DecodedZoneStatsCache>,
     canonical_slots: Arc<CanonicalSlots>,
-    preloaded_segments: FxHashMap<u32, BufferHandle>,
+    preloaded_segments: Arc<FxHashMap<u32, BufferHandle>>,
     preloaded_by_object: RwLock<FxHashMap<(ObjectId, u32), BufferHandle>>,
     max_morsel_rows: Option<u64>,
     defer_canonical: bool,
@@ -746,6 +746,12 @@ impl VortexSharedState {
     /// Creates a `VortexSharedState` pre-populated with raw segment buffers covered by the initial footer read.
     #[must_use]
     pub fn with_preloaded_segments(preloaded_segments: FxHashMap<u32, BufferHandle>) -> Self {
+        Self::with_shared_segments(Arc::new(preloaded_segments))
+    }
+
+    pub(crate) fn with_shared_segments(
+        preloaded_segments: Arc<FxHashMap<u32, BufferHandle>>,
+    ) -> Self {
         Self {
             dict_values: RwLock::new(FxHashMap::default()),
             list_elements: RwLock::new(FxHashMap::default()),

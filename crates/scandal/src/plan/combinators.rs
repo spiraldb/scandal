@@ -151,6 +151,14 @@ impl ConstantEvidenceSource {
 }
 
 impl ZoneSource for ConstantEvidenceSource {
+    fn resident_aggregates(
+        self: Arc<Self>,
+        requests: &[crate::plan::AggRequest],
+        live: &crate::plan::ZoneSelection,
+    ) -> Option<crate::plan::ResidentAggregates> {
+        Some(ZoneFacts::aggregate_job(self, requests, live))
+    }
+
     fn zone_bounds(&self) -> ZoneBounds {
         ZoneBounds::Fixed {
             rows_per_zone: self.row_count.max(1),

@@ -24,10 +24,12 @@ use crate::registry::{
     DecodedZoneStatsCache, VortexLowerCx, VortexLowererRegistry, VortexSharedState,
 };
 use crate::splits::inspect_field_splits;
-use crate::stats::{VortexFileZoneSource, VortexZonePruner};
+use crate::stats::{PrunedWindows, VortexFileZoneSource, VortexZonePruner};
 
 #[cfg(feature = "probe")]
 pub(crate) mod run;
+#[cfg(test)]
+mod tests;
 
 /// Workers a plan's natural chunk windows are split for.
 const EXPECTED_WORKERS: usize = 16;
@@ -312,11 +314,10 @@ impl VortexPlanBuilder {
 
         let full_rows = footer.layout().row_count();
         let zone_stats_cache = Arc::new(DecodedZoneStatsCache::new());
-        #[expect(clippy::single_range_in_vec_init)]
-        let surviving_windows = if conjuncts.is_empty() {
-            vec![0..full_rows]
+        let pruned = if conjuncts.is_empty() {
+            PrunedWindows::all(full_rows)
         } else {
-            VortexZonePruner::prune_windows_cached(
+            VortexZonePruner::prune_for_scan(
                 &footer,
                 conjuncts,
                 &preloaded,
@@ -328,7 +329,7 @@ impl VortexPlanBuilder {
             .await?
         };
 
-        if surviving_windows.is_empty() {
+        if pruned.windows.is_empty() {
             let empty_plan = Arc::new(Plan::Empty {
                 dtype: footer.layout().dtype().clone(),
             });
@@ -359,58 +360,58 @@ impl VortexPlanBuilder {
         .with_object_identity(resolved_identity)
         .with_window_and_state(None, shared_state);
 
-        if surviving_windows.len() == 1 && surviving_windows[0] == (0..full_rows) {
-            let data_plan = self.registry.lower(footer.layout(), &base_cx)?;
-            let plan = if conjuncts.is_empty() {
-                Arc::new(Plan::zoned(
-                    data_plan,
-                    Arc::new(VortexFileZoneSource::new(
-                        full_rows,
-                        footer.statistics().cloned().map(Arc::new),
-                        footer.layout().dtype().clone(),
-                    )),
-                ))
-            } else {
-                data_plan
-            };
-            return Ok((footer, plan));
-        }
-
-        // Partition surviving pruned windows (sub-splitting by `target_morsel_rows` on NVMe only
-        // when total surviving rows exceed `65,536`, keeping selective pruned tails inline!).
-        let raw_surv_rows: u64 = surviving_windows
-            .iter()
-            .map(|w| w.end.saturating_sub(w.start))
-            .sum();
-        let mut morsel_windows = Vec::new();
-        for win in surviving_windows {
-            if let Some(target) = self.target_morsel_rows
-                && target > 0
-                && raw_surv_rows > 65_536
-            {
-                let mut pos = win.start;
-                while pos < win.end {
-                    let next = (pos + target).min(win.end);
-                    morsel_windows.push(pos..next);
-                    pos = next;
-                }
-            } else {
-                morsel_windows.push(win);
+        let use_footer = conjuncts.is_empty();
+        let target_morsel_rows = self.target_morsel_rows;
+        io.compute(move |_| {
+            if pruned.windows.len() == 1 && pruned.windows[0] == (0..full_rows) {
+                let data_plan = base_cx.lower(footer.layout())?;
+                let plan = if use_footer {
+                    Arc::new(Plan::zoned(
+                        data_plan,
+                        Arc::new(VortexFileZoneSource::new(
+                            full_rows,
+                            footer.statistics().cloned().map(Arc::new),
+                            footer.layout().dtype().clone(),
+                        )),
+                    ))
+                } else {
+                    data_plan
+                };
+                return Ok((footer, plan));
             }
-        }
 
-        let mut children = Vec::with_capacity(morsel_windows.len());
-        for win in morsel_windows {
-            children.push(base_cx.with_row_window(Some(win)).lower(footer.layout())?);
-        }
-        let plan = if children.len() == 1
-            && let Some(only) = children.pop()
-        {
-            only
-        } else {
-            Plan::try_from_partitions(footer.layout().dtype().clone(), children)?
-        };
-        Ok((footer, plan))
+            // Keep selective tails intact and split larger windows at the configured target.
+            let mut morsel_windows = Vec::new();
+            for win in pruned.windows {
+                if let Some(target) = target_morsel_rows
+                    && target > 0
+                    && pruned.rows > 65_536
+                {
+                    let mut pos = win.start;
+                    while pos < win.end {
+                        let next = (pos + target).min(win.end);
+                        morsel_windows.push(pos..next);
+                        pos = next;
+                    }
+                } else {
+                    morsel_windows.push(win);
+                }
+            }
+
+            let mut children = Vec::with_capacity(morsel_windows.len());
+            for win in morsel_windows {
+                children.push(base_cx.with_row_window(Some(win)).lower(footer.layout())?);
+            }
+            let plan = if children.len() == 1
+                && let Some(only) = children.pop()
+            {
+                only
+            } else {
+                Plan::try_from_partitions(footer.layout().dtype().clone(), children)?
+            };
+            Ok((footer, plan))
+        })
+        .await
     }
 }
 
@@ -426,8 +427,12 @@ pub async fn open_footer_sans_io(
 ) -> VortexResult<(Footer, FxHashMap<u32, BufferHandle>)> {
     let (footer, tail) =
         read_footer(object_id, known_file_size, initial_read_size, session, io).await?;
-    let mut preloaded = FxHashMap::default();
-    if let Some(tail) = tail {
+    let Some(tail) = tail else {
+        return Ok((footer, FxHashMap::default()));
+    };
+    // Alignment and detachment can copy every covered segment in a small file.
+    io.compute(move |_| {
+        let mut preloaded = FxHashMap::default();
         for (idx, spec) in footer.segment_map().iter().enumerate() {
             if let Ok(id) = u32::try_from(idx)
                 && let Some(handle) = tail.segment(spec)?
@@ -435,8 +440,9 @@ pub async fn open_footer_sans_io(
                 preloaded.insert(id, handle);
             }
         }
-    }
-    Ok((footer, preloaded))
+        Ok((footer, preloaded))
+    })
+    .await
 }
 
 /// A transient opportunity to reuse bytes from an unmetered open.
@@ -484,28 +490,29 @@ pub(crate) async fn read_footer(
     let footer = loop {
         // Keep the parser and its backing grant together across turns. Only
         // the driver can request another range after accepting this result.
-        let (decoder, step) = io.compute(move |_| {
-            if let Some(bytes) = prefix {
-                deserializer.prefix_data(bytes);
-            }
-            let step = deserializer.deserialize()?;
-            if let DeserializeStep::Done(footer) = &step {
-    for (idx, spec) in footer.segment_map().iter().enumerate() {
-        let end = spec
-            .offset
-            .checked_add(u64::from(spec.length))
-            .ok_or_else(|| vortex_err!("SegmentId({idx}) range overflowed u64"))?;
-        if end > file_size {
-            vortex_bail!(
-                "SegmentId({idx}) range {}..{end} exceeds Vortex file size {file_size}",
-                spec.offset
-            );
-        }
-    }
-
-            }
-            Ok((deserializer, step))
-        }).await?;
+        let (decoder, step) = io
+            .compute(move |_| {
+                if let Some(bytes) = prefix {
+                    deserializer.prefix_data(bytes);
+                }
+                let step = deserializer.deserialize()?;
+                if let DeserializeStep::Done(footer) = &step {
+                    for (idx, spec) in footer.segment_map().iter().enumerate() {
+                        let end = spec
+                            .offset
+                            .checked_add(u64::from(spec.length))
+                            .ok_or_else(|| vortex_err!("SegmentId({idx}) range overflowed u64"))?;
+                        if end > file_size {
+                            vortex_bail!(
+                                "SegmentId({idx}) range {}..{end} exceeds Vortex file size {file_size}",
+                                spec.offset
+                            );
+                        }
+                    }
+                }
+                Ok((deserializer, step))
+            })
+            .await?;
         deserializer = decoder;
         prefix = None;
         match step {

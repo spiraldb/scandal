@@ -1,6 +1,7 @@
 //! Sans-IO DuckDB RowGroup `ZoneSource` (`BaseStatistics` zone pruning & 0-I/O aggregate folding).
 
 use std::fmt;
+use std::ops::ControlFlow::{self, Break, Continue};
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
@@ -16,7 +17,8 @@ use vortex_error::{VortexResult, vortex_err};
 use scandal::compile::ZoneStats;
 use scandal::io::ObjectId;
 use scandal::plan::{
-    AggRequest, EvidenceCost, FieldId, FieldMaskOps, IoCx, ZoneBounds, ZoneSelection, ZoneSource,
+    AggRequest, EvidenceCost, FieldId, FieldMaskOps, IoCx, ResidentAggregates, ZoneBounds,
+    ZoneSelection, ZoneSource,
 };
 
 use crate::catalog::{DuckDbColumnSegments, DuckDbStatsVecExt, DuckDbTableMeta};
@@ -25,6 +27,7 @@ use crate::header::DEFAULT_BLOCK_ALLOC_SIZE;
 use crate::types::DuckDbStats;
 
 /// Per-RowGroup `ZoneSource` backed by pre-fetched or lazily-loaded DuckDB `MetadataBlockStore` (`0` data-block I/O).
+#[derive(Clone)]
 pub struct DuckDbRowGroupEvidence {
     object_id: Option<ObjectId>,
     table: Arc<DuckDbTableMeta>,
@@ -33,7 +36,7 @@ pub struct DuckDbRowGroupEvidence {
     rg_rows: u64,
     has_deletes: bool,
     bounds: ZoneBounds,
-    col_cache: RwLock<FxHashMap<FieldId, Option<ZoneStats>>>,
+    col_cache: Arc<RwLock<FxHashMap<FieldId, Option<ZoneStats>>>>,
 }
 
 impl fmt::Debug for DuckDbRowGroupEvidence {
@@ -70,7 +73,7 @@ impl DuckDbRowGroupEvidence {
             rg_rows,
             has_deletes,
             bounds,
-            col_cache: RwLock::new(FxHashMap::default()),
+            col_cache: Arc::default(),
         }
     }
 
@@ -120,32 +123,108 @@ impl DuckDbRowGroupEvidence {
         })
     }
 
-    fn resolve_stats<'a>(
-        &'a self,
-        col: FieldId,
-        io: &'a mut IoCx<'_>,
-    ) -> BoxFuture<'a, VortexResult<Option<ZoneStats>>> {
-        match self.try_column_zone_stats_sync(col) {
-            Ok(stats) => Box::pin(async move { Ok(stats) }),
-            Err(MetaReadError::Corrupt(e)) => Box::pin(async move { Err(e) }),
-            Err(MetaReadError::NeedBlock(_)) => {
-                let load = self.table.resolve_columns(
+    pub(crate) fn bind_resident(
+        &self,
+        input: &BoundExpression,
+        agg: &AggregateFnRef,
+        stat_dtype: &DType,
+    ) -> VortexResult<Option<ArrayRef>> {
+        let Some(col) = FieldMaskOps::physical_field(input, &self.table.struct_dtype) else {
+            return Ok(None);
+        };
+        let Some(st) = self.column_zone_stats(col)? else {
+            return Ok(None);
+        };
+        ZoneStats::bind_stat_array(&[Some(st)], &self.bounds, input.dtype(), agg, stat_dtype)
+    }
+
+    async fn ensure_segments(&self, col: FieldId, io: &mut IoCx<'_>) -> VortexResult<()> {
+        if let Some(object) = self.object_id
+            && !self.col_cache.read().contains_key(&col)
+            && self.table.columns.get(col.0).is_some()
+            && !self
+                .table
+                .has_cached_column_segments(self.row_group_idx, col.0)
+        {
+            self.table
+                .resolve_columns(
                     &self.meta_store,
-                    self.object_id,
+                    object,
                     self.row_group_idx,
                     vec![col.0],
                     io,
-                );
-                Box::pin(async move {
-                    load.await?;
-                    self.column_zone_stats(col)
-                })
-            }
+                )
+                .await?;
         }
+        Ok(())
+    }
+
+    /// A row group has a single zone. Resolve answers independent of
+    /// column metadata before choosing resident or deferred acquisition.
+    fn aggregate_input(
+        &self,
+        request: &AggRequest,
+        live: &ZoneSelection,
+    ) -> ControlFlow<Vec<Option<Scalar>>, FieldId> {
+        let n = live.selected_count();
+        if n == 0 || live.zone_count() != self.bounds.len() || self.has_deletes {
+            return Break(vec![None; n]);
+        }
+        if request.is_row_count() {
+            return Break(vec![request.try_satisfy_from_zone_stats(
+                None,
+                self.rg_rows,
+                None,
+            )]);
+        }
+        match request.physical_field(&self.table.struct_dtype) {
+            Some(col) => Continue(col),
+            None => Break(vec![None]),
+        }
+    }
+
+    fn aggregate_column(
+        &self,
+        request: &AggRequest,
+        stats: Option<&ZoneStats>,
+    ) -> Vec<Option<Scalar>> {
+        vec![request.try_satisfy_from_zone_stats(stats, self.rg_rows, None)]
     }
 }
 
 impl ZoneSource for DuckDbRowGroupEvidence {
+    fn resident_aggregates(
+        self: Arc<Self>,
+        requests: &[AggRequest],
+        live: &ZoneSelection,
+    ) -> Option<ResidentAggregates> {
+        let requests = requests.to_vec();
+        let live = live.clone();
+        Some(Box::new(move |_| {
+            requests
+                .iter()
+                .map(|request| {
+                    let col = match self.aggregate_input(request, &live) {
+                        Break(answer) => return Ok(answer),
+                        Continue(col) => col,
+                    };
+                    // A continuation may cross a block boundary, even when the
+                    // first descriptor is resident. Decline only that answer.
+                    let stats = match self.try_column_zone_stats_sync(col) {
+                        Ok(stats) => stats,
+                        Err(MetaReadError::NeedBlock(_)) => None,
+                        Err(MetaReadError::Corrupt(error)) => return Err(error),
+                    };
+                    Ok(self.aggregate_column(request, stats.as_ref()))
+                })
+                .collect()
+        }))
+    }
+
+    fn known_zone_bounds(&self) -> Option<ZoneBounds> {
+        Some(self.bounds.clone())
+    }
+
     fn zone_bounds(&self) -> ZoneBounds {
         self.bounds.clone()
     }
@@ -196,12 +275,14 @@ impl ZoneSource for DuckDbRowGroupEvidence {
         let Some(col) = FieldMaskOps::physical_field(input, &self.table.struct_dtype) else {
             return Box::pin(async { Ok(None) });
         };
-        let stats = self.resolve_stats(col, io);
         Box::pin(async move {
-            let Some(st) = stats.await? else {
-                return Ok(None);
-            };
-            ZoneStats::bind_stat_array(&[Some(st)], &self.bounds, input.dtype(), agg, stat_dtype)
+            self.ensure_segments(col, io).await?;
+            let source = self.clone();
+            let input = input.clone();
+            let agg = agg.clone();
+            let stat_dtype = stat_dtype.clone();
+            io.compute(move |_| source.bind_resident(&input, &agg, &stat_dtype))
+                .await
         })
     }
 
@@ -211,30 +292,19 @@ impl ZoneSource for DuckDbRowGroupEvidence {
         live_zones: &'a ZoneSelection,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
-        let n = live_zones.selected_count();
-        if live_zones.zone_count() != self.zone_bounds().len() {
-            return Box::pin(async move { Ok(vec![None; n]) });
-        }
-        if n == 0 {
-            return Box::pin(async { Ok(Vec::new()) });
-        }
-        if self.has_deletes {
-            return Box::pin(async move { Ok(vec![None; n]) });
-        }
-        if req.is_row_count() {
-            let partial = req.try_satisfy_from_zone_stats(None, self.rg_rows, None);
-            return Box::pin(async move { Ok(vec![partial]) });
-        }
-        let Some(col) = req.physical_field(&self.table.struct_dtype) else {
-            return Box::pin(async move { Ok(vec![None; n]) });
+        let col = match self.aggregate_input(req, live_zones) {
+            Break(answer) => return Box::pin(async move { Ok(answer) }),
+            Continue(col) => col,
         };
-        let stats = self.resolve_stats(col, io);
         Box::pin(async move {
-            let Some(st) = stats.await? else {
-                return Ok(vec![None; n]);
-            };
-            let partial = req.try_satisfy_from_zone_stats(Some(&st), self.rg_rows, None);
-            Ok(vec![partial])
+            self.ensure_segments(col, io).await?;
+            let source = self.clone();
+            let req = req.clone();
+            io.compute(move |_| {
+                let stats = source.column_zone_stats(col)?;
+                Ok(source.aggregate_column(&req, stats.as_ref()))
+            })
+            .await
         })
     }
 }

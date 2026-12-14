@@ -278,16 +278,25 @@ impl SecondaryIndex for ParquetZoneSource {
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {
         Box::pin(async move {
-            if !self
+            if self
                 .prior_offers
                 .as_ref()
                 .is_some_and(|offers| offers.contains(conjunct))
-                && let Some(leaf) = self
-                    .bloom_store
-                    .refuting_leaf(self.row_group_idx, &self.schema_map, conjunct, io)
-                    .await?
             {
-                self.bloom_store.record_pruned(|| self.rejected_zones(leaf));
+                return Ok(IndexEvidence::Unknown);
+            }
+            let source = self.clone();
+            if self
+                .bloom_store
+                .refutes(
+                    self.row_group_idx,
+                    &self.schema_map,
+                    conjunct,
+                    io,
+                    move |leaf| source.rejected_zones(leaf),
+                )
+                .await?
+            {
                 return Ok(IndexEvidence::Candidates(RowSet::empty()));
             }
             Ok(IndexEvidence::Unknown)
@@ -296,6 +305,10 @@ impl SecondaryIndex for ParquetZoneSource {
 }
 
 impl ZoneSource for ParquetZoneSource {
+    fn resident_snapshot(&self) -> Option<Arc<dyn ZoneSource>> {
+        Some(Arc::new(self.clone()))
+    }
+
     fn known_zone_bounds(&self) -> Option<ZoneBounds> {
         Some(self.zone_bounds())
     }
