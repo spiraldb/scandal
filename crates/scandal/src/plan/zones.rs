@@ -9,12 +9,11 @@ use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 
 use super::{
-    BoundExpression, EvidenceCost, FieldId, FieldMaskOps, LazyNode, MetadataRequest, Plan,
-    SchemaProjection, ZoneSource,
+    BoundExpression, EvidenceCost, FieldId, LazyNode, MetadataRequest, Plan, SchemaProjection,
+    ZoneSource,
 };
-use crate::compile::evidence::{CompiledProof, ResidentProof};
+use crate::compile::evidence::{CompiledProof, ResidentProof, ZoneFacts};
 use crate::format::{ZoneAnswers, ZoneGrain};
-use crate::scan::compute::resolve_path_in_plan;
 
 /// Construct through [Plan::zoned]. Replacing the child, even with an
 /// equal-length plan, invalidates both resident facts and execution proofs.
@@ -176,44 +175,66 @@ impl Provider {
     }
 }
 
+/// Bind the inputs of related proofs once, including misses. A split or
+/// acquisition decision only consults resident metadata.
+pub(crate) struct FieldProofs<'a> {
+    plan: &'a Plan,
+    inputs: Vec<(BoundExpression, Option<Arc<ZoneFacts>>)>,
+}
+
 impl Plan {
-    pub(crate) fn evaluate_field_proof(
-        self: &Arc<Self>,
+    fn resident_column_facts(
+        &self,
+        input: &BoundExpression,
+    ) -> VortexResult<Option<Arc<ZoneFacts>>> {
+        let Some(column) = self.resident_column(input) else {
+            return Ok(None);
+        };
+        let Some((_, source)) = column.zone_partition() else {
+            return Ok(None);
+        };
+        if source.zone_stat_cost() != Some(EvidenceCost::InMemory) {
+            return Ok(None);
+        }
+        let root = BoundExpression::new_root(input.dtype().clone());
+        let Some(facts) = source.resident_zone_facts(Some(&root))? else {
+            return Ok(None);
+        };
+        if !facts.describes(&root) || !facts.matches_bounds(&source.zone_bounds()) {
+            return Ok(None);
+        }
+        Ok(Some(Arc::new(facts.for_field(input))))
+    }
+
+    pub(crate) fn field_proofs(&self) -> FieldProofs<'_> {
+        FieldProofs {
+            plan: self,
+            inputs: Vec::new(),
+        }
+    }
+}
+
+impl FieldProofs<'_> {
+    pub(crate) fn evaluate(
+        &mut self,
         proof: &CompiledProof,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ResidentProof>> {
-        let Plan::Struct { row_count, fields } = self.as_ref() else {
+        let Plan::Struct { row_count, fields } = self.plan else {
             return Ok(None);
         };
         proof.evaluate_resident(
             *row_count,
             |input| {
-                let Some(path) = FieldMaskOps::pure_field_path(input) else {
-                    return Ok(None);
-                };
-                let Some(field) = resolve_path_in_plan(self, &path)? else {
-                    // An opaque struct leaf can still have physical statistics
-                    // that include the validity of every intermediate parent.
-                    return fields.packed_field_facts(input);
-                };
-                let Some((data, source)) = field.leaf_plan.zone_partition() else {
-                    return Ok(None);
-                };
-                if field.any_ancestor_nullable
-                    || data.row_domain().exact_rows() != Some(*row_count)
-                    || source.zone_stat_cost() != Some(EvidenceCost::InMemory)
-                    || data.dtype() != input.dtype()
-                {
-                    return Ok(None);
+                if let Some((_, hit)) = self.inputs.iter().find(|(key, _)| key == input) {
+                    return Ok(hit.clone());
                 }
-                let root = BoundExpression::new_root(data.dtype().clone());
-                let Some(facts) = source.resident_zone_facts(Some(&root))? else {
-                    return Ok(None);
+                let facts = match fields.resident_field_facts(input)? {
+                    Some(facts) => Some(facts),
+                    None => self.plan.resident_column_facts(input)?,
                 };
-                if !facts.describes(&root) || !facts.matches_bounds(&source.zone_bounds()) {
-                    return Ok(None);
-                }
-                Ok(Some(Arc::new(facts.for_field(input))))
+                self.inputs.push((input.clone(), facts.clone()));
+                Ok(facts)
             },
             ctx,
         )

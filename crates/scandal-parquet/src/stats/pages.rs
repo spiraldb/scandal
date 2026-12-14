@@ -8,9 +8,8 @@ use std::sync::Arc;
 
 use arrow_schema::Field;
 use futures::future::BoxFuture;
-use parking_lot::RwLock;
 use parquet::file::metadata::ParquetMetaData;
-use rustc_hash::FxHashMap;
+use vortex_array::ExecutionCtx;
 use vortex_array::dtype::DType;
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
@@ -18,7 +17,7 @@ use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 
 use scandal::compile::evidence::ZoneFacts;
-use scandal::compile::{CompiledConjunct, EvidenceEvaluator, ZoneStats};
+use scandal::compile::{CompiledConjunct, ZoneStats};
 use scandal::plan::{
     ColMask, EvidenceCost, FieldId, FieldMaskOps, IndexEvidence, IoCx, MetadataRequest, RowSet,
     SecondaryIndex, ZoneBounds, ZoneSource,
@@ -40,7 +39,6 @@ pub struct ParquetZoneSource {
     prior_offers: Option<Arc<[BoundExpression]>>,
     windows: Option<Arc<[Range<u64>]>>,
     shared_cache: RowGroupZoneCache,
-    projected: RwLock<FxHashMap<BoundExpression, Arc<ZoneFacts>>>,
 }
 
 impl std::fmt::Debug for ParquetZoneSource {
@@ -103,7 +101,6 @@ impl ParquetZoneSource {
             prior_offers: None,
             windows: None,
             shared_cache,
-            projected: RwLock::default(),
         }
     }
 
@@ -220,7 +217,7 @@ impl ParquetZoneSource {
     pub fn prune_pages_sync(&self, conjuncts: &[CompiledConjunct]) -> VortexResult<RowSet> {
         let rows = self.rows();
         let mut live = RowSet::from_range(0..rows);
-        let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
+        let mut ctx = ExecutionCtx::new(self.session.clone());
         for conjunct in conjuncts {
             let Some(proof) = &conjunct.falsify_proof else {
                 continue;
@@ -352,9 +349,6 @@ impl ZoneSource for ParquetZoneSource {
         let Some(input) = input else {
             return Ok(Some(Arc::new(ZoneFacts::rows(self.zone_bounds()))));
         };
-        if let Some(hit) = self.projected.read().get(input) {
-            return Ok(Some(Arc::clone(hit)));
-        }
         let Some((leaf, field)) = self.resolve_stat_leaf(input)? else {
             return Ok(None);
         };
@@ -366,10 +360,7 @@ impl ZoneSource for ParquetZoneSource {
             input.clone(),
             vec![Some(stat)],
         )?);
-        let mut cache = self.projected.write();
-        Ok(Some(Arc::clone(
-            cache.entry(input.clone()).or_insert(facts),
-        )))
+        Ok(Some(facts))
     }
 
     fn zone_ranking_hints(
@@ -377,9 +368,8 @@ impl ZoneSource for ParquetZoneSource {
         request: &MetadataRequest,
         zones: &[usize],
     ) -> Option<Vec<Option<Scalar>>> {
-        self.projected
-            .try_read()?
-            .get(request.input()?)?
-            .zone_ranking_hints(request, &self.zone_bounds(), zones)
+        let (leaf, _) = self.resolve_stat_leaf(request.input()?).ok()??;
+        let stat = self.cached_footer(leaf)?;
+        request.zone_ranking_hints(&self.zone_bounds(), zones, |z| (z == 0).then_some(&stat))
     }
 }

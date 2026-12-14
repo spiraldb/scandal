@@ -1359,7 +1359,14 @@ impl ParquetRowGroupFieldSource {
 }
 
 impl FieldSource for ParquetRowGroupFieldSource {
-    fn packed_field_facts(
+    fn cached_field_facts(
+        &self,
+        input: &vortex_array::expr::BoundExpression,
+    ) -> Option<Arc<scandal::compile::evidence::ZoneFacts>> {
+        self.zone_source.as_ref()?.cached_page_facts(input)
+    }
+
+    fn resident_field_facts(
         &self,
         input: &vortex_array::expr::BoundExpression,
     ) -> VortexResult<Option<Arc<scandal::compile::evidence::ZoneFacts>>> {

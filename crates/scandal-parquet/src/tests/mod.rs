@@ -887,8 +887,8 @@ fn native_column_zones_footer_and_page_range_coalescing() -> VortexResult<()> {
         RowSet::from_range(0..100)
     );
 
-    // Independently compiled MAX(key) must share the proof input's projected
-    // facts. A window with the same zone count cannot borrow its exact maximum.
+    // Independent requests share physical statistics. A window with the
+    // same zone count cannot borrow the parent's exact maximum.
     let key = bound::get_item("key", bound::root(schema_map.vortex_dtype().clone()));
     let max = AggRequest::top_field(
         schema_map.vortex_dtype(),
@@ -909,21 +909,6 @@ fn native_column_zones_footer_and_page_range_coalescing() -> VortexResult<()> {
     );
     let clipped = Arc::new(clipped);
     let clipped_pages = ParquetColumnZoneSource::new(Arc::clone(&clipped), FieldId(0));
-    let clipped_facts = clipped_pages
-        .resident_zone_facts(key_max.input.as_ref())?
-        .ok_or_else(|| vortex_err!("missing clipped facts"))?;
-    assert_eq!(
-        clipped_facts.partials(&key_max, &ZoneSelection::all(1)),
-        [None]
-    );
-    assert_eq!(
-        clipped_pages
-            .zone_aggregates(&questions, ZoneGrain::Finest)
-            .ok_or_else(|| vortex_err!("missing clipped answers"))?
-            .zone_row_counts
-            .as_slice(),
-        &[50]
-    );
     // The shared cache has decoded both pages. A clipped window still
     // inherits the second page's upper bound, but not its exact maximum.
     assert_eq!(clipped.zone_bounds().len(), 1);
@@ -941,6 +926,21 @@ fn native_column_zones_footer_and_page_range_coalescing() -> VortexResult<()> {
         clipped
             .zone_ranking_hints(&MetadataRequest::Exact(max.clone()), &[0])
             .is_none()
+    );
+    let clipped_facts = clipped_pages
+        .resident_zone_facts(key_max.input.as_ref())?
+        .ok_or_else(|| vortex_err!("missing window facts"))?;
+    assert_eq!(
+        clipped_facts.partials(&key_max, &ZoneSelection::all(1)),
+        [None]
+    );
+    assert_eq!(
+        clipped_pages
+            .zone_aggregates(&questions, ZoneGrain::Finest)
+            .ok_or_else(|| vortex_err!("missing window answers"))?
+            .zone_row_counts
+            .as_slice(),
+        &[50]
     );
     let scope = scheduler.scope();
     let mut session_io = scope.session();
@@ -1079,7 +1079,8 @@ fn native_column_zones_footer_and_page_range_coalescing() -> VortexResult<()> {
     let reused = scoped
         .resident_zone_facts(max.input.as_ref())?
         .ok_or_else(|| vortex_err!("lost key facts"))?;
-    assert!(Arc::ptr_eq(&facts, &reused));
+    assert_eq!(facts.partials(&max, &one), [answer]);
+    assert_eq!(reused.partials(&max, &one), facts.partials(&max, &one));
 
     // 4. `PageRangePlanner::plan_ranges` coalesces all contiguous `comment` pages into 1 byte range!
     let pi = meta

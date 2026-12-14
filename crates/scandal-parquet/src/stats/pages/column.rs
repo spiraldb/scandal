@@ -116,6 +116,28 @@ impl ParquetZoneSource {
         pages.project(self.windows.as_deref(), input).map(Some)
     }
 
+    fn cached_pages(&self, leaf: usize) -> Option<Arc<Pages>> {
+        self.shared_cache.0.try_read()?.get(&leaf)?.pages.clone()?
+    }
+
+    pub(crate) fn cached_page_facts(&self, input: &BoundExpression) -> Option<Arc<ZoneFacts>> {
+        let (leaf, _) = self.resolve_stat_leaf(input).ok()??;
+        self.cached_pages(leaf)?
+            .project(self.windows.as_deref(), input)
+            .ok()
+    }
+
+    pub(super) fn cached_footer(&self, leaf: usize) -> Option<ZoneStats> {
+        let stat = self
+            .shared_cache
+            .0
+            .try_read()?
+            .get(&leaf)?
+            .footer
+            .clone()??;
+        Some(stat.project_to_subrange(self.rows(), self.rg_rows))
+    }
+
     pub(super) fn footer(&self, leaf: usize, field: &Field) -> VortexResult<Option<ZoneStats>> {
         let cached = self
             .shared_cache
@@ -186,7 +208,7 @@ impl ParquetColumnZoneSource {
         }
     }
 
-    fn facts(&self) -> VortexResult<Option<&Arc<ZoneFacts>>> {
+    fn facts(&self, cached_only: bool) -> VortexResult<Option<&Arc<ZoneFacts>>> {
         if let Some(facts) = self.facts.get() {
             return Ok(Some(facts));
         }
@@ -201,7 +223,12 @@ impl ParquetColumnZoneSource {
         else {
             return Ok(None);
         };
-        let Some(pages) = self.parent.pages(leaf, field)? else {
+        let pages = if cached_only {
+            self.parent.cached_pages(leaf)
+        } else {
+            self.parent.pages(leaf, field)?
+        };
+        let Some(pages) = pages else {
             return Ok(None);
         };
         let facts = pages.project(
@@ -214,7 +241,7 @@ impl ParquetColumnZoneSource {
 
 impl ZoneSource for ParquetColumnZoneSource {
     fn zone_bounds(&self) -> ZoneBounds {
-        self.facts().ok().flatten().map_or_else(
+        self.facts(false).ok().flatten().map_or_else(
             || ZoneBounds::Ragged(Arc::from([])),
             |facts| facts.bounds().clone(),
         )
@@ -239,7 +266,7 @@ impl ZoneSource for ParquetColumnZoneSource {
         {
             return Ok(None);
         }
-        Ok(self.facts()?.cloned())
+        Ok(self.facts(false)?.cloned())
     }
 
     fn zone_aggregates(
@@ -250,7 +277,7 @@ impl ZoneSource for ParquetColumnZoneSource {
         if grain != ZoneGrain::Finest {
             return None;
         }
-        let facts = self.facts().ok()??;
+        let facts = self.facts(false).ok()??;
         facts.zone_aggregates(requests, facts.bounds(), facts.bounds().len() > 1)
     }
 
@@ -259,7 +286,7 @@ impl ZoneSource for ParquetColumnZoneSource {
         request: &MetadataRequest,
         zones: &[usize],
     ) -> Option<Vec<Option<Scalar>>> {
-        let facts = self.facts.get()?;
+        let facts = self.facts(true).ok()??;
         facts.zone_ranking_hints(request, facts.bounds(), zones)
     }
 }

@@ -7,6 +7,7 @@ use std::sync::Arc;
 use vortex_error::{VortexResult, vortex_err};
 
 use super::SubtreeContext;
+use crate::compile::evidence::ZoneFacts;
 use crate::plan::{PartitionSequence, Plan, RowSet, RowSpan, ZoneBounds, ZoneSource};
 use crate::scan::SubtreeRanking;
 use crate::scan::driver::SubtreeRank;
@@ -64,10 +65,16 @@ impl RunSource {
 /// Advisory only. All claims still use the owner's validated positions.
 #[derive(Debug)]
 pub(super) struct ZoneRankingSource {
-    pub(super) source: Arc<dyn ZoneSource>,
+    source: RankingProvider,
     pub(super) bounds: ZoneBounds,
-    field: bool,
     pub(super) outer: Option<Arc<ZoneRankingSource>>,
+}
+
+#[derive(Debug)]
+enum RankingProvider {
+    Partition(Arc<dyn ZoneSource>),
+    Column(Arc<dyn ZoneSource>),
+    Cached(Arc<ZoneFacts>),
 }
 
 impl SubtreeContext {
@@ -82,9 +89,8 @@ impl SubtreeContext {
     ) {
         if bounds.len() >= 2 && rows / (bounds.len() as u64) >= order.min_zone_rows {
             self.zone_ranking = Some(Arc::new(ZoneRankingSource {
-                source: source.clone(),
+                source: RankingProvider::Partition(source.clone()),
                 bounds: bounds.clone(),
-                field: false,
                 outer: self.zone_ranking.take(),
             }));
         }
@@ -100,11 +106,27 @@ impl ZoneRankingSource {
         order: &SubtreeRanking,
     ) -> Option<Arc<Self>> {
         let request = order.bound_request();
-        let column = plan.resident_column(&request)?;
-        let (data, source) = column.zone_partition()?;
-        source.zone_ranking_hints(&request.on_field()?, &[0])?;
-        let bounds = source.zone_bounds();
-        let rows = data.row_domain().exact_rows()?;
+        let Plan::Struct {
+            fields,
+            row_count: rows,
+        } = plan
+        else {
+            return None;
+        };
+        let rows = *rows;
+        let (source, bounds) = if let Some(facts) = fields.cached_field_facts(request.input()?) {
+            facts.zone_ranking_hints(&request, facts.bounds(), &[0])?;
+            let bounds = facts.bounds().clone();
+            (RankingProvider::Cached(facts), bounds)
+        } else {
+            let column = plan.resident_column(request.input()?)?;
+            let (_, source) = column.zone_partition()?;
+            source.zone_ranking_hints(&request.on_field()?, &[0])?;
+            (
+                RankingProvider::Column(source.clone()),
+                source.zone_bounds(),
+            )
+        };
         if bounds.len() < 2
             || rows / (bounds.len() as u64) < order.min_zone_rows
             || !bounds.covers(rows)
@@ -113,9 +135,8 @@ impl ZoneRankingSource {
             return None;
         }
         Some(Arc::new(Self {
-            source: source.clone(),
+            source,
             bounds,
-            field: true,
             outer: None,
         }))
     }
@@ -163,16 +184,16 @@ impl ZoneRankingSource {
             return None;
         }
         let ask = |req: &crate::plan::MetadataRequest| {
-            let local;
-            let req = if self.field {
-                local = req.on_field()?;
-                &local
-            } else {
-                req
-            };
-            self.source
-                .zone_ranking_hints(req, &zones)
-                .filter(|v| v.len() == zones.len())
+            match &self.source {
+                RankingProvider::Partition(source) => source.zone_ranking_hints(req, &zones),
+                RankingProvider::Column(source) => {
+                    source.zone_ranking_hints(&req.on_field()?, &zones)
+                }
+                RankingProvider::Cached(facts) => {
+                    facts.zone_ranking_hints(req, &self.bounds, &zones)
+                }
+            }
+            .filter(|v| v.len() == zones.len())
         };
         let bounds = ask(&order.bound_request());
         let nulls = order.null_request().as_ref().and_then(ask);

@@ -2686,11 +2686,19 @@ pub trait FieldSource: Send + Sync + fmt::Debug + 'static {
     fn dtype(&self) -> &DType;
     /// Build ONLY projected field plans lazily (strictly O(K), never O(N) on 10,000-column tables).
     fn field_plans(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>>;
-    /// Native physical facts for a path inside an opaque packed field that
-    /// has no independent child plan. Include all ancestor nulls and retain
+    /// Native facts from resident metadata, including paths inside packed
+    /// fields. Never lower a child. Include all ancestor nulls and retain
     /// parent row coordinates. Repeated values cannot answer this question.
-    fn packed_field_facts(&self, _input: &BoundExpression) -> VortexResult<Option<Arc<ZoneFacts>>> {
+    fn resident_field_facts(
+        &self,
+        _input: &BoundExpression,
+    ) -> VortexResult<Option<Arc<ZoneFacts>>> {
         Ok(None)
+    }
+    /// Advisory ranking may only reuse already converted facts. Never
+    /// discover fields, convert indexes or wait for a contended cache.
+    fn cached_field_facts(&self, _input: &BoundExpression) -> Option<Arc<ZoneFacts>> {
+        None
     }
     /// A previously materialized, independently readable whole field for cost estimation.
     /// Never lower fields or wait on a contended cache here. Group-only fields must

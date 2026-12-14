@@ -93,32 +93,28 @@ impl ScanWorker {
         idx: usize,
         execution: &mut MorselExecution,
         active: &mut RowSet,
-    ) -> VortexResult<()> {
+    ) -> VortexResult<bool> {
         self.refresh_all_dynamic_proofs();
         let generation = self.bound_generation(idx);
-        if !execution.evaluated_col_evidence.insert((
-            idx,
-            FieldPath::root(),
-            generation.unwrap_or_default(),
-        )) {
-            return Ok(());
+        let key = (idx, FieldPath::root(), generation.unwrap_or_default());
+        if execution.evaluated_col_evidence.contains(&key) {
+            return Ok(true);
         }
         let Some(binding) = self.planner.evidence_binding(
             idx,
             EvidenceScope::Root,
             &execution.satisfaction_by_slot,
         ) else {
-            return Ok(());
+            return Ok(false);
         };
+        let mut fields = execution.morsel.plan.field_proofs();
+        let mut found = false;
         for (satisfies, proof) in [(false, binding.falsify), (true, binding.satisfy)] {
             let Some(proof) = proof else { continue };
-            let Some(result) = execution
-                .morsel
-                .plan
-                .evaluate_field_proof(&proof, &mut self.exec_ctx)?
-            else {
+            let Some(result) = fields.evaluate(&proof, &mut self.exec_ctx)? else {
                 continue;
             };
+            found = true;
             let mut progress = PruningEvidence::new(
                 result.bounds.len(),
                 self.planner.request.program().conjuncts.len(),
@@ -139,8 +135,11 @@ impl ScanWorker {
                 break;
             }
         }
-        FieldDemand::promote_partial(&mut execution.satisfaction_by_slot, idx, active);
-        Ok(())
+        if found {
+            execution.evaluated_col_evidence.insert(key);
+            FieldDemand::promote_partial(&mut execution.satisfaction_by_slot, idx, active);
+        }
+        Ok(found)
     }
 
     /// Keep the bound snapshot while sibling proofs narrow the selection.
@@ -157,8 +156,11 @@ impl ScanWorker {
             self.field_proofs(c_idx, execution, active_rows)?;
             return Ok(None);
         };
-        let Some(leaf) = resolve_path_in_plan(&execution.morsel.plan, path)? else {
-            self.field_proofs(c_idx, execution, active_rows)?;
+        let path = path.clone();
+        if path.parts().len() > 1 && self.field_proofs(c_idx, execution, active_rows)? {
+            return Ok(None);
+        }
+        let Some(leaf) = resolve_path_in_plan(&execution.morsel.plan, &path)? else {
             return Ok(None);
         };
         let Some(data_rows) = leaf.leaf_plan.row_domain().exact_rows() else {
@@ -168,7 +170,6 @@ impl ScanWorker {
         if !sources.available() {
             return Ok(None);
         };
-        let path = path.clone();
         self.refresh_all_dynamic_proofs();
         let generation = self.bound_generation(c_idx);
         if !execution
@@ -361,6 +362,54 @@ impl ScanWorker {
         Ok(())
     }
 
+    /// Check the already resident child partitions before admitting a
+    /// lookup or a delete read. Carry only surviving physical positions
+    /// across the boundary, never a child ordinal or a satisfaction mask.
+    pub(super) fn prune_before_io(
+        &mut self,
+        mut plan: &Arc<Plan>,
+        satisfaction: &[ConjunctSatisfaction],
+        active: &mut RowSet,
+    ) -> VortexResult<()> {
+        while let Plan::Deleted { data, .. } = plan.as_ref() {
+            plan = data;
+        }
+        if !matches!(plan.as_ref(), Plan::Struct { .. }) {
+            return Ok(());
+        }
+        self.refresh_all_dynamic_proofs();
+        let mut fields = plan.field_proofs();
+        for idx in 0..self.planner.request.program().conjuncts.len() {
+            let Some(binding) =
+                self.planner
+                    .evidence_binding(idx, EvidenceScope::Root, satisfaction)
+            else {
+                continue;
+            };
+            let Some(proof) = binding.falsify else {
+                continue;
+            };
+            let Some(result) = fields.evaluate(&proof, &mut self.exec_ctx)? else {
+                continue;
+            };
+            if result.mask.all_false() {
+                continue;
+            }
+            let mut progress = PruningEvidence::new(result.bounds.len(), 0);
+            progress.falsify(&result.mask, binding.strength);
+            let decision = progress.finish(&result.bounds, active, &mut []);
+            self.record_evidence(
+                &decision,
+                self.planner.request.program().is_scalar_aggregate(),
+            );
+            *active = decision.candidate_rows;
+            if active.is_empty() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn acquire_subtree_evidence(
         &mut self,
         subtree: &PendingSubtree,
@@ -419,7 +468,9 @@ impl ScanWorker {
         if pending.is_empty() {
             return Ok(EvidencePoll::Ready(Some(progress)));
         }
-        progress.restrict_acquisition(&subtree.rows(rows), rows);
+        let mut active = subtree.rows(rows).into_owned();
+        self.prune_before_io(&subtree.plan, &subtree.satisfaction_by_slot, &mut active)?;
+        progress.restrict_acquisition(&active, rows);
         if progress.exhausted_in(bounds) {
             return Ok(EvidencePoll::Ready(Some(progress)));
         }

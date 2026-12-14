@@ -8,6 +8,7 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
+use vortex_array::ExecutionCtx;
 use vortex_error::{VortexResult, vortex_bail};
 
 use crate::compile::EvidenceEvaluator;
@@ -855,13 +856,13 @@ impl Splitter {
                         }
                     }
                     Plan::Struct { .. } if has_filters => {
-                        let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
+                        let mut ctx = ExecutionCtx::new(request.session().clone());
+                        let mut fields = plan_ref.field_proofs();
                         for conjunct in request.open_conjuncts() {
                             let Some(proof) = &conjunct.falsify_proof else {
                                 continue;
                             };
-                            let Some(result) = plan_ref.evaluate_field_proof(proof, &mut ctx)?
-                            else {
+                            let Some(result) = fields.evaluate(proof, &mut ctx)? else {
                                 continue;
                             };
                             stats.zones_evaluated += result.bounds.len();

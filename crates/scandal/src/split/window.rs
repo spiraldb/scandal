@@ -15,12 +15,14 @@ use vortex_array::ArrayRef;
 use vortex_array::dtype::DType;
 use vortex_error::{VortexResult, vortex_bail};
 
+use crate::compile::evidence::ZoneFacts;
 use crate::format::SubtreeDemand;
 use crate::io::{IoRequest, ObjectId};
 use crate::kernel::RowSet;
 use crate::plan::{
-    DecodeCx, DeleteSource, FieldMask, FieldMaskOps, FieldSource, IoCx, KeySlice, LeafNode,
-    PartitionSequence, Plan, PreloadedDeletes, ReadBuffers, RowSpan, SeekGranularity, SortOrder,
+    BoundExpression, DecodeCx, DeleteSource, FieldId, FieldMask, FieldMaskOps, FieldSource, IoCx,
+    KeySlice, LeafNode, PartitionSequence, Plan, PreloadedDeletes, ReadBuffers, RowSpan,
+    SeekGranularity, SortOrder,
 };
 use crate::plan::{ListMapping, PartitionRowIndex, PartitionSource};
 
@@ -266,6 +268,18 @@ impl WindowedFieldSource {
     pub fn new(fields: Arc<dyn FieldSource>, window: Range<u64>) -> Self {
         Self { fields, window }
     }
+
+    fn slice(&self, field: &Arc<Plan>) -> VortexResult<Arc<Plan>> {
+        let sliced = WindowedPlan::slice(field, self.window.clone())?;
+        Ok(zones::WindowedZones::attach(field, sliced, &self.window))
+    }
+
+    fn clip(&self, facts: &ZoneFacts) -> Option<Arc<ZoneFacts>> {
+        let bounds = facts.bounds();
+        let rows = bounds.zone_row_range(bounds.len().checked_sub(1)?)?.end;
+        (self.window.end <= rows && bounds.covers(rows))
+            .then(|| Arc::new(facts.window(&self.window)))
+    }
 }
 
 impl FieldSource for WindowedFieldSource {
@@ -274,16 +288,29 @@ impl FieldSource for WindowedFieldSource {
     }
 
     fn field_plans(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
-        let raw_fields = self.fields.field_plans(masks)?;
-        let mut out = Vec::with_capacity(raw_fields.len());
-        for (idx, field_plan) in raw_fields {
-            let sliced = WindowedPlan::slice(&field_plan, self.window.clone())?;
-            out.push((
-                idx,
-                zones::WindowedZones::attach(&field_plan, sliced, &self.window),
-            ));
-        }
-        Ok(out)
+        self.fields
+            .field_plans(masks)?
+            .into_iter()
+            .map(|(idx, field)| Ok((idx, self.slice(&field)?)))
+            .collect()
+    }
+
+    fn resident_field_plan(&self, field: FieldId) -> Option<Arc<Plan>> {
+        self.slice(&self.fields.resident_field_plan(field)?).ok()
+    }
+
+    fn resident_field_facts(
+        &self,
+        input: &BoundExpression,
+    ) -> VortexResult<Option<Arc<ZoneFacts>>> {
+        Ok(self
+            .fields
+            .resident_field_facts(input)?
+            .and_then(|facts| self.clip(&facts)))
+    }
+
+    fn cached_field_facts(&self, input: &BoundExpression) -> Option<Arc<ZoneFacts>> {
+        self.clip(self.fields.cached_field_facts(input)?.as_ref())
     }
 
     fn validity(&self) -> VortexResult<Option<Arc<Plan>>> {

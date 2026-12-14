@@ -150,6 +150,15 @@ impl ScanWorker {
                             selection.live_rows = rows;
                         }
                         DeleteAction::Fetch => {
+                            self.prune_before_io(
+                                data,
+                                &subtree.satisfaction_by_slot,
+                                &mut selection.live_rows,
+                            )?;
+                            if selection.live_rows.is_empty() {
+                                self.registration.output.retire_if_placed(range);
+                                return Ok(());
+                            }
                             let task = self.spawn_delete_task(
                                 Arc::clone(deletes),
                                 selection.live_rows.clone(),

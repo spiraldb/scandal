@@ -6,8 +6,8 @@ use std::sync::Arc;
 use vortex_array::scalar::Scalar;
 
 use super::{
-    AggRequest, FieldId, LazyNode, MetadataRequest, PartitionSequence, Plan, ValueBound,
-    ZoneBinding, ZoneSelection,
+    AggRequest, BoundExpression, FieldId, FieldMaskOps, LazyNode, MetadataRequest,
+    PartitionSequence, Plan, ValueBound, ZoneBinding, ZoneSelection,
 };
 use crate::format::{ZoneAnswers, ZoneGrain};
 
@@ -73,14 +73,14 @@ impl Plan {
 
     /// Only use a field whose physical mapping is already available. Asking
     /// a planning or ranking question must never force child discovery.
-    pub(crate) fn resident_column(&self, question: &MetadataRequest) -> Option<Arc<Self>> {
+    pub(crate) fn resident_column(&self, input: &BoundExpression) -> Option<Arc<Self>> {
         let Self::Struct { fields, row_count } = self else {
             return None;
         };
-        let field = question.physical_field(fields.dtype())?;
+        let field = FieldMaskOps::physical_field(input, fields.dtype())?;
         let column = fields.resident_field_plan(field)?;
         if column.row_domain().exact_rows() != Some(*row_count)
-            || column.dtype() != question.input()?.dtype()
+            || column.dtype() != input.dtype()
             || fields.validity().ok()?.is_some()
         {
             return None;
@@ -100,7 +100,7 @@ impl Plan {
         let rows = self.row_domain().exact_rows()?;
         if matches!(self, Self::Struct { .. }) && grain == ZoneGrain::Finest {
             MetadataRequest::shared_physical_field(requests, self.dtype())?;
-            let column = self.resident_column(requests.first()?)?;
+            let column = self.resident_column(requests.first()?.input()?)?;
             let local = requests
                 .iter()
                 .map(MetadataRequest::on_field)

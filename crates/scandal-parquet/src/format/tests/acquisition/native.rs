@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use arrow_array::{ArrayRef, RecordBatch, UInt64Array};
 use bytes::Bytes;
+use futures::future::BoxFuture;
 use parking_lot::Mutex;
 use parquet::arrow::ArrowWriter;
 use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData, ParquetMetaDataReader};
@@ -14,11 +15,14 @@ use scandal::compile::ScanProgram;
 use scandal::format::{ScanRequirements, ZoneGrain};
 use scandal::io::{IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
 use scandal::kernel::ObjectLatencyProfile;
-use scandal::operator::scan::{Scan, ScanOrder, ScanRequest, ScanWorkerProgress, SubtreeRanking};
-use scandal::plan::{
-    AggRequest, ColMask, CompareOperator, Emit, FieldId, MetadataRequest, Plan, RowSet, ValueBound,
-    bound, col, dynamic,
+use scandal::operator::scan::{
+    EvidencePolicy, Scan, ScanOptions, ScanOrder, ScanRequest, ScanWorkerProgress, SubtreeRanking,
 };
+use scandal::plan::{
+    AggRequest, ColMask, CompareOperator, DeleteSource, Emit, FieldId, IoCx, MetadataRequest, Plan,
+    RowSet, ValueBound, bound, col, dynamic,
+};
+use scandal::split::WindowedPlan;
 use scandal::{Splitter, SplitterProgress};
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::fns::max::Max;
@@ -28,7 +32,7 @@ use vortex_array::arrays::{PrimitiveArray, StructArray};
 use vortex_array::scalar::{Scalar, ScalarValue};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
-use super::{Trace, cold_file};
+use super::{Trace, cold_file, open_file, write_keys};
 use crate::metadata::pq_err;
 use crate::{ParquetIoPump, ParquetPlanBuilder, ParquetSession};
 
@@ -364,5 +368,84 @@ fn dynamic_rebind_and_ranking_use_only_the_decoded_key_partition() -> VortexResu
         trace.payload,
         (80..120).chain(40..80).chain(0..40).collect::<Vec<_>>()
     );
+    Ok(())
+}
+
+#[derive(Debug)]
+struct UnexpectedDeletes;
+
+impl DeleteSource for UnexpectedDeletes {
+    fn fetch_deleted<'a>(
+        &'a self,
+        _live: &'a RowSet,
+        _io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<RowSet>> {
+        Box::pin(async { vortex_bail!("resident pages should reject before delete fetch") })
+    }
+}
+
+#[test]
+fn resident_pages_precede_cold_bloom_and_lazy_deletes() -> VortexResult<()> {
+    let bytes = write_keys(UInt64Array::from_iter_values((0..16).chain(100..116)), 32)?;
+    for (bloom, deletes) in [(true, false), (false, true), (true, true)] {
+        let (scheduler, object, file) = open_file(&bytes, ObjectLatencyProfile::in_memory(), true)?;
+        let plan = ParquetPlanBuilder::new(ParquetSession::new(), object)
+            .with_file_len(bytes.len() as u64)
+            .with_target_morsel_rows(None)
+            .with_membership_leaves(if bloom { vec![0] } else { vec![] })
+            .with_file_deletes(deletes.then_some(Arc::new(UnexpectedDeletes)))
+            .build(Arc::clone(file.metadata()))?;
+        let predicate = bound::eq(bound::col("id", plan.dtype().clone()), bound::lit(50_u64));
+        let request = ScanRequest::project_columns(
+            plan.dtype(),
+            Some(predicate),
+            ColMask::from_indices(vec![FieldId(1)]),
+        )?;
+        let scan = Scan::builder_with_scheduler(plan, request, scheduler, ScanOrder::RowOrdered)?
+            .with_options(ScanOptions::new().with_evidence_policy(EvidencePolicy::WaitForEvidence))
+            .start();
+        let trace = Trace::drive(&scan, object, bytes.clone(), |_| {})?;
+        assert!(trace.payload.is_empty());
+        assert!(trace.reads.is_empty(), "{:?}", trace.reads);
+        assert_eq!(scan.telemetry().static_zones_pruned, 2);
+    }
+    Ok(())
+}
+
+#[test]
+fn rank_clipped_pages_from_open_without_materializing_key() -> VortexResult<()> {
+    let file = Fixture::new()?;
+    let schema = file.builder().build(Arc::clone(&file.meta))?;
+    let dtype = schema.dtype();
+    let key = bound::col("a", dtype.clone());
+    let payload = ColMask::from_indices(vec![FieldId(2)]);
+    let program = ScanProgram::compile(
+        dtype,
+        Some(bound::lt(key.clone(), bound::lit(3_u64))),
+        payload.clone(),
+    )?;
+    let plan = file
+        .builder()
+        .with_page_filters(program.conjuncts(), true)
+        .build(Arc::clone(&file.meta))?;
+    let clipped = WindowedPlan::slice(&plan, 20..100)?;
+    let Plan::Struct { fields, .. } = clipped.as_ref() else {
+        vortex_bail!("expected a clipped struct")
+    };
+    assert!(fields.resident_field_plan(FieldId(0)).is_none());
+    let scan = Scan::builder_with_scheduler(
+        Arc::clone(&clipped),
+        ScanRequest::project_columns(dtype, None, payload)?,
+        Arc::clone(&file.scheduler),
+        ScanOrder::Unordered,
+    )?
+    .with_subtree_ranking(SubtreeRanking::descending(key).with_min_zone_rows(1))
+    .start();
+    let trace = Trace::drive(&scan, file.object, file.bytes, |_| {})?;
+    assert_eq!(
+        trace.payload,
+        (80..100).chain(40..80).chain(20..40).collect::<Vec<_>>()
+    );
+    assert!(fields.resident_field_plan(FieldId(0)).is_none());
     Ok(())
 }
