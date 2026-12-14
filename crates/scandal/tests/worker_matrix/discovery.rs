@@ -9,7 +9,7 @@ use std::sync::{Arc, OnceLock};
 use futures::future::BoxFuture;
 use scandal::compile::Blueprint;
 use scandal::format::{
-    Directory, FileCatalog, FileFormat, FileSchema, Layout, ScanRequest, ScanSpec,
+    Directory, ExpansionRequest, FileCatalog, FileFormat, FileSchema, Layout, ScanSpec,
 };
 use scandal::io::{ByteRead, IoLimits, IoScheduler, ObjectSpec, ReadResult, ReadTarget};
 use scandal::plan::{
@@ -116,11 +116,11 @@ impl LazyNode for File {
 
     fn expand<'a>(
         &'a self,
-        request: &'a ScanRequest,
+        request: &'a ExpansionRequest,
         _: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
-        let query = request.query_for(&ID);
-        let [filter] = query.row_predicates() else {
+        let demand = request.demand_for(&ID);
+        let [filter] = demand.row_predicates() else {
             panic!("expected a single residual filter");
         };
         let filter = &filter.expression;

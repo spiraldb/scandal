@@ -10,12 +10,13 @@ use vortex_error::{VortexResult, vortex_bail};
 use vortex_layout::LayoutRef;
 
 use scandal::cache::PlanCacheIdentity;
-use scandal::plan::{FieldTable, Plan, ScanQuery};
+use scandal::format::LayoutDemand;
+use scandal::plan::{FieldTable, Plan};
 
 use super::registry::VortexLowerCx;
 
-/// Shared memo table of narrowed per-field [`ScanQuery`]s across all morsels of one `StructLayout`.
-pub type SharedFieldScanQueries = Arc<RwLock<FxHashMap<usize, Option<Arc<ScanQuery>>>>>;
+/// Shared memo table of narrowed per-field [`LayoutDemand`]s across all morsels of one `StructLayout`.
+pub type SharedFieldDemands = Arc<RwLock<FxHashMap<usize, Option<Arc<LayoutDemand>>>>>;
 
 /// Lazy $O(K)$ [`FieldTable`] backed by a Vortex `StructLayout`.
 ///
@@ -26,7 +27,7 @@ pub type SharedFieldScanQueries = Arc<RwLock<FxHashMap<usize, Option<Arc<ScanQue
 pub struct VortexFieldTable {
     layout: LayoutRef,
     cx: VortexLowerCx,
-    shared_field_queries: Option<SharedFieldScanQueries>,
+    shared_field_demands: Option<SharedFieldDemands>,
     cached_fields: RwLock<FxHashMap<usize, Arc<Plan>>>,
     cached_validity: RwLock<Option<Option<Arc<Plan>>>>,
 }
@@ -48,20 +49,17 @@ impl VortexFieldTable {
         Self {
             layout,
             cx,
-            shared_field_queries: None,
+            shared_field_demands: None,
             cached_fields: RwLock::new(FxHashMap::default()),
             cached_validity: RwLock::new(None),
         }
     }
 
-    /// Attaches a shared per-field narrowed [`ScanQuery`] cache shared across all morsels of one
-    /// `StructLayout`, so `ScanQuery::narrow_struct_field` runs at most once per projected field.
+    /// Attaches a shared per-field narrowed [`LayoutDemand`] cache shared across all morsels of one
+    /// `StructLayout`, so `LayoutDemand::narrow_struct_field` runs at most once per projected field.
     #[must_use]
-    pub(crate) fn with_shared_field_queries(
-        mut self,
-        shared: Option<SharedFieldScanQueries>,
-    ) -> Self {
-        self.shared_field_queries = shared;
+    pub(crate) fn with_shared_field_demands(mut self, shared: Option<SharedFieldDemands>) -> Self {
+        self.shared_field_demands = shared;
         self
     }
 
@@ -88,7 +86,7 @@ impl VortexFieldTable {
             self.layout.dtype(),
             field_idx,
             child.dtype(),
-            self.shared_field_queries.as_ref(),
+            self.shared_field_demands.as_ref(),
         )?;
         let plan = cx.lower(&child)?;
         let mut guard = self.cached_fields.write();
@@ -168,7 +166,7 @@ impl VortexLowerCx {
         parent: &DType,
         field: usize,
         dtype: &DType,
-        cache: Option<&SharedFieldScanQueries>,
+        cache: Option<&SharedFieldDemands>,
     ) -> VortexResult<Self> {
         let Some(name) = parent
             .as_struct_fields_opt()
@@ -176,19 +174,19 @@ impl VortexLowerCx {
         else {
             vortex_bail!("missing field {field} in {parent}");
         };
-        let query = if let Some(cached) = cache.and_then(|cache| cache.read().get(&field).cloned())
+        let demand = if let Some(cached) = cache.and_then(|cache| cache.read().get(&field).cloned())
         {
             cached
         } else {
-            let child = self.scan_query().map(|q| {
-                let query = if parent.is_nullable() {
+            let child = self.demand().map(|q| {
+                let demand = if parent.is_nullable() {
                     q.clone()
                         .under_parent_filter()
                         .narrow_struct_field(name, dtype)
                 } else {
                     q.narrow_struct_field(name, dtype)
                 };
-                Arc::new(query)
+                Arc::new(demand)
             });
             if let Some(cache) = cache {
                 cache.write().insert(field, child.clone());
@@ -199,7 +197,7 @@ impl VortexLowerCx {
             .clone()
             .with_target_morsel_rows(None)
             .with_partitioned_struct()
-            .with_scan_query(query)
+            .with_demand(demand)
             .with_object_identity(None))
     }
 }

@@ -15,11 +15,12 @@ use super::{ResolvedDeleteSource, SplitProgress, Splitter};
 use vortex_expr::bound::lit;
 
 use crate::compile::Blueprint;
-use crate::format::{ScanRequest, ScanSpec};
+use crate::format::LayoutDemand;
+use crate::format::{ExpansionRequest, ScanSpec};
 use crate::kernel::RowSet;
 use crate::plan::{
     DeleteSource, IoCx, LazyLayout, LazyNode, PartitionIndex, PartitionSource, Plan,
-    PreloadedDeletes, PruneDecision, RowIdLeaf, ScanQuery,
+    PreloadedDeletes, PruneDecision, RowIdLeaf,
 };
 
 static DTYPE: DType = DType::Primitive(PType::U64, Nullability::NonNullable);
@@ -39,7 +40,7 @@ impl PartitionSource for Groups {
     fn dtype(&self) -> &DType {
         &DTYPE
     }
-    fn materialize(&self, idx: usize, _: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
+    fn materialize(&self, idx: usize, _: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
         Ok(Arc::new(if idx == 0 {
             Plan::Empty {
                 dtype: DTYPE.clone(),
@@ -83,9 +84,9 @@ impl LazyNode for File {
     fn dtype(&self) -> &DType {
         &DTYPE
     }
-    fn prune(&self, query: &ScanQuery) -> PruneDecision {
+    fn prune(&self, demand: &LayoutDemand) -> PruneDecision {
         if matches!(self, Self::Predicate)
-            && query
+            && demand
                 .row_predicates()
                 .iter()
                 .any(|p| p.expression == lit(false))
@@ -97,21 +98,21 @@ impl LazyNode for File {
     }
     fn expand<'a>(
         &'a self,
-        request: &'a ScanRequest,
+        request: &'a ExpansionRequest,
         _: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         Box::pin(async move {
             match self {
                 Self::Predicate => {
-                    let query = request.query_for(&DTYPE);
-                    assert!(query.row_predicates().is_empty());
+                    let demand = request.demand_for(&DTYPE);
+                    assert!(demand.row_predicates().is_empty());
                     assert!(request.open_conjuncts().is_empty());
-                    assert!(!query.compaction_allowed());
+                    assert!(!demand.compaction_allowed());
                     Ok(Arc::new(Plan::Leaf(Arc::new(RowIdLeaf::new(0, 5)))))
                 }
                 Self::QueryAware
                     if request.needs().row_address
-                        && !request.query_for(&DTYPE).compaction_allowed() =>
+                        && !request.demand_for(&DTYPE).compaction_allowed() =>
                 {
                     Ok(Plan::from_partition_source(Arc::new(Groups)))
                 }
@@ -185,7 +186,7 @@ impl PartitionSource for SparseGroups {
         &DTYPE
     }
 
-    fn materialize(&self, idx: usize, _: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
+    fn materialize(&self, idx: usize, _: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
         self.0.fetch_add(1, Ordering::Relaxed);
         if idx != 1023 {
             vortex_bail!("unavailable partition {idx}");
@@ -372,7 +373,7 @@ async fn deferred_windows_keep_parent_positions_and_local_deletes() -> VortexRes
     let request = ScanSpec::new(Arc::new(Blueprint::project_all(&DTYPE, None))).with_deletes(
         Arc::new(ResolvedDeleteSource::new(RowSet::from_range(1..2))),
     );
-    let request = request.into_request(crate::compile::EvidenceEvaluator::default_session());
+    let request = request.for_expansion(crate::compile::EvidenceEvaluator::default_session());
     let expanded = node.expand(&request, &mut io).await?;
     let Plan::Deleted { data, deletes } = expanded.as_ref() else {
         vortex_bail!("lost mask")

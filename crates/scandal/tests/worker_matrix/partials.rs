@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use futures::future::BoxFuture;
 use scandal::compile::Blueprint;
-use scandal::format::{ScanRequest, ScanSpec};
+use scandal::format::{ExpansionRequest, ScanSpec};
 use scandal::plan::{
     AggRequest, AggregateFnVTableExt, IoCx, LazyLayout, LazyNode, NumericalAggregateOpts, Plan,
     RowIdLeaf,
@@ -247,7 +247,7 @@ impl LazyNode for WindowedFile {
 
     fn expand<'a>(
         &'a self,
-        _: &'a ScanRequest,
+        _: &'a ExpansionRequest,
         _: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         self.opens.fetch_add(1, Ordering::Relaxed);

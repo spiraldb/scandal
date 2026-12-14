@@ -845,7 +845,7 @@ impl LazyNode for CountingManifestNode {
 
     fn expand<'a>(
         &'a self,
-        _request: &'a scandal::format::ScanRequest,
+        _request: &'a scandal::format::ExpansionRequest,
         _io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         self.expansions.fetch_add(1, Ordering::SeqCst);
@@ -1120,7 +1120,7 @@ impl LazyNode for TwoRttLazyNode {
 
     fn expand<'a>(
         &'a self,
-        request: &'a scandal::format::ScanRequest,
+        request: &'a scandal::format::ExpansionRequest,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         Box::pin(async move {
@@ -1129,10 +1129,10 @@ impl LazyNode for TwoRttLazyNode {
                 .await?;
 
             // Both the original request and the same session must survive suspension.
-            let query = request.query_for(self.dtype());
+            let demand = request.demand_for(self.dtype());
             let resolved = scandal::plan::FieldMaskOps::resolve_struct_indices(
                 self.dtype(),
-                query.field_masks(),
+                demand.field_masks(),
             );
             if !resolved.contains(&self.expected_col_check.0) {
                 vortex_error::vortex_bail!("missing expected projected column after first await");

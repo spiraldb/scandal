@@ -13,8 +13,8 @@ use parquet::file::properties::WriterProperties;
 use roaring::RoaringTreemap;
 use rustc_hash::FxHashMap;
 use scandal::compile::{Blueprint, ZoneStats};
-use scandal::format::FilePlan;
-use scandal::format::{FileFormat, ScanNeeds, ScanRequest, ScanSpec, ZoneGrain};
+use scandal::format::ExpandedFile;
+use scandal::format::{FileFormat, ScanNeeds, ScanSpec, ZoneGrain};
 use scandal::io::{
     ByteRead, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, ReadResult,
 };
@@ -85,7 +85,7 @@ impl Store {
     }
 
     /// Plans `request` against `file`.
-    fn plan(&mut self, file: &dyn LazyNode, request: &ScanRequest) -> VortexResult<FilePlan> {
+    fn plan(&mut self, file: &dyn LazyNode, request: &ScanSpec) -> VortexResult<ExpandedFile> {
         let scheduler = Arc::clone(&self.scheduler);
         let scope = scheduler.scope();
         let mut session = scope.session();
@@ -93,7 +93,12 @@ impl Store {
         drive(
             &scheduler,
             &mut self.objects,
-            FilePlan::expand(file, request, &mut io).boxed(),
+            ExpandedFile::expand(
+                file,
+                &request.for_expansion(scandal::compile::EvidenceEvaluator::default_session()),
+                &mut io,
+            )
+            .boxed(),
         )?
     }
 
@@ -101,7 +106,7 @@ impl Store {
     fn parts(
         &mut self,
         node: &dyn LazyNode,
-        request: &ScanRequest,
+        request: &ScanSpec,
     ) -> VortexResult<Vec<(Range<u64>, u64)>> {
         let scheduler = Arc::clone(&self.scheduler);
         let scope = scheduler.scope();
@@ -110,7 +115,10 @@ impl Store {
         let parts = drive(
             &scheduler,
             &mut self.objects,
-            node.expand_parts(request, &mut io),
+            node.expand_parts(
+                &request.for_expansion(scandal::compile::EvidenceEvaluator::default_session()),
+                &mut io,
+            ),
         )??;
         Ok(parts
             .into_iter()
@@ -118,20 +126,20 @@ impl Store {
             .collect())
     }
 
-    /// Scans `plan` with `blueprint`, returning the `id` column in row order.
-    fn scan_ids(&mut self, plan: Arc<Plan>, blueprint: Arc<Blueprint>) -> VortexResult<Vec<i64>> {
-        let [ids] = self.scan_columns::<1>(plan, blueprint)?;
+    /// Scans `plan` with `request`, returning the `id` column in row order.
+    fn scan_ids(&mut self, plan: Arc<Plan>, request: ScanSpec) -> VortexResult<Vec<i64>> {
+        let [ids] = self.scan_columns::<1>(plan, request)?;
         Ok(ids)
     }
 
     fn scan_columns<const N: usize>(
         &mut self,
         plan: Arc<Plan>,
-        blueprint: Arc<Blueprint>,
+        request: ScanSpec,
     ) -> VortexResult<[Vec<i64>; N]> {
         let scan = Scan::open_with_scheduler(
             plan,
-            ScanSpec::new(blueprint),
+            request,
             Arc::clone(&self.scheduler),
             OrderMode::RowOrdered,
         )?;
@@ -248,10 +256,9 @@ fn manifest() -> IcebergManifestEntry {
     IcebergManifestEntry::new(ROWS as u64).with_column_bounds(FieldId(0), stats)
 }
 
-fn request(dtype: &DType, min_id: i64) -> ScanRequest {
+fn request(dtype: &DType, min_id: i64) -> ScanSpec {
     let filter = bound::gt_eq(bound::col("id", dtype.clone()), bound::lit(min_id));
     ScanSpec::new(Arc::new(Blueprint::project_all(dtype, Some(filter))))
-        .into_request(scandal::compile::EvidenceEvaluator::default_session())
 }
 
 fn parquet() -> Arc<dyn FileFormat> {
@@ -270,9 +277,8 @@ fn renamed_nullable_column_needs_iceberg_identity() -> VortexResult<()> {
     let file = IcebergDataFile::new(data_spec(&bytes), manifest(), dtype.clone(), parquet());
     let mut store = Store::new();
     store.put(data_spec(&bytes), bytes);
-    let query = ScanSpec::new(Arc::new(Blueprint::project_all(&dtype, None)))
-        .into_request(scandal::compile::EvidenceEvaluator::default_session());
-    let Err(error) = store.plan(&file, &query) else {
+    let host = ScanSpec::new(Arc::new(Blueprint::project_all(&dtype, None)));
+    let Err(error) = store.plan(&file, &host) else {
         vortex_bail!("missing name incorrectly accepted as a column of nulls");
     };
     assert!(error.to_string().contains("Iceberg field IDs"), "{error}");
@@ -310,7 +316,7 @@ fn manifest_pruned_file_reads_neither_data_nor_deletes() -> VortexResult<()> {
     let planned = store.plan(&file, &req)?;
     assert!(matches!(planned.plan.as_ref(), Plan::Empty { .. }));
     assert_eq!(
-        store.scan_ids(planned.plan, Arc::clone(req.blueprint()))?,
+        store.scan_ids(planned.plan, req.clone())?,
         Vec::<i64>::new()
     );
     assert_eq!((store.gets(data), store.gets(dv_obj)), (0, 0));
@@ -402,7 +408,7 @@ fn check_file_relative_deletes(reordered: bool) -> VortexResult<()> {
             assert_eq!(planned.plan.row_count(), groups * ROW_GROUP_ROWS as u64);
         }
         assert_eq!(store.gets(dv_obj), 0, "planning fetched deletes");
-        let [ids, payloads] = store.scan_columns::<2>(planned.plan, Arc::clone(req.blueprint()))?;
+        let [ids, payloads] = store.scan_columns::<2>(planned.plan, req.clone())?;
         let expected: Vec<_> = (min_id..ROWS)
             .filter(|&id| !deleted.contains(&(id as u64)))
             .collect();
@@ -456,7 +462,7 @@ fn puffin_dv_file_still_prunes_row_groups() -> VortexResult<()> {
         let planned = store.plan(file, &req)?;
         // Only the last row group (rows 750..1000) can hold `id >= 800`.
         assert_eq!(planned.plan.row_count(), ROW_GROUP_ROWS as u64);
-        let got = store.scan_ids(planned.plan, Arc::clone(req.blueprint()))?;
+        let got = store.scan_ids(planned.plan, req.clone())?;
         let expected: Vec<i64> = (800..ROWS)
             .filter(|&id| !(std::ptr::eq(file, &with_dv) && id == 900))
             .collect();
@@ -513,14 +519,7 @@ fn count_star_observes_puffin_deletes_under_row_group_evidence() -> VortexResult
         } else if lazy {
             Arc::new(Plan::Lazy(Arc::new(file)))
         } else {
-            store
-                .plan(
-                    &file,
-                    &request
-                        .clone()
-                        .into_request(scandal::compile::EvidenceEvaluator::default_session()),
-                )?
-                .plan
+            store.plan(&file, &request)?.plan
         };
         let scan = Scan::open_with_scheduler(
             plan,
@@ -565,7 +564,7 @@ fn positional_deletes_match_brute_force() -> VortexResult<()> {
     store.put(data_spec(&bytes), bytes);
     let req = request(&dtype, 300);
     let planned = store.plan(&file, &req)?;
-    let got = store.scan_ids(planned.plan, Arc::clone(req.blueprint()))?;
+    let got = store.scan_ids(planned.plan, req.clone())?;
     let expected: Vec<i64> = (300..ROWS)
         .filter(|&id| !deleted.contains(&(id as u64)))
         .collect();
@@ -688,7 +687,7 @@ fn table_expands_only_addressed_files() -> VortexResult<()> {
         &mut store.objects,
         plan.expand_addressed_parts(
             &winners,
-            &request.into_request(scandal::compile::EvidenceEvaluator::default_session()),
+            &request.for_expansion(scandal::compile::EvidenceEvaluator::default_session()),
             &mut io,
             2,
         )
@@ -767,7 +766,7 @@ fn table_prunes_files_by_manifest_without_reading_them() -> VortexResult<()> {
     // The pruned file, and the kept file's two row groups below 500.
     assert_eq!(planned.static_zones_pruned, 3);
     assert_eq!(
-        store.scan_ids(planned.plan, Arc::clone(req.blueprint()))?,
+        store.scan_ids(planned.plan, req.clone())?,
         (500..ROWS).collect::<Vec<_>>()
     );
     assert!(store.gets(kept_obj) > 0);

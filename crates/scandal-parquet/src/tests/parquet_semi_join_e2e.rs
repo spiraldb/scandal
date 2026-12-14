@@ -151,7 +151,7 @@ fn measure_full_parquet_scan_io(
         target_morsel_rows: Some(PAGE_ROWS as u64),
         ..ScanTuning::default()
     });
-    let request = request.into_request(EvidenceEvaluator::default_session());
+    let request = request.for_expansion(EvidenceEvaluator::default_session());
     let (planned, plan_io) =
         drive_sans_io(&scheduler, file_bytes, file.expand(&request, &mut io_cx))?;
     total_io.add(plan_io.gets, plan_io.bytes);
@@ -227,7 +227,7 @@ fn open_with_spans<K: ProbeKey>(
         finest_zones: vec![key_col],
         ..ScanNeeds::default()
     });
-    let request = request.into_request(EvidenceEvaluator::default_session());
+    let request = request.for_expansion(EvidenceEvaluator::default_session());
     let (planned, plan_io) =
         drive_sans_io(&scheduler, file_bytes, file.expand(&request, &mut io_cx))?;
     let mut ctx = ExecutionCtx::new(EvidenceEvaluator::default_session().clone());

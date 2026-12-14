@@ -69,7 +69,7 @@ Every capability below links directly to its technical deep dive in [**`docs/CAP
 | [Cost-gated secondary index / Bloom ROI gate](docs/CAPABILITIES.md#secondary-index--bloom-filter-cost-gated-roi-gate) | 🟢 | 🟡 (Parquet SBBF pruning; index path via test-only `RuntimeBloomFilterPushdown`) | 🟡 (Parquet SBBF pruning) | 🟢 |
 | ***[Projection, Encodings & Nested Pushdowns](docs/CAPABILITIES.md#projection-encodings--complex-nested-pushdowns)*** | *Core* | *DataFusion 56* | *DuckDB v2.0* | *Custom Host* |
 | [Arbitrary-depth `FieldMask` sub-field & shredded Variant pruning](docs/CAPABILITIES.md#arbitrary-depth-fieldmask-dremel-levels--shredded-variant-pruning) | 🟢 | 🟢 (`NestedFieldProjectionRule`) | 🟢 | 🟢 |
-| [Narrowed `ScanQuery` pushdown & two-phase list assembly](docs/CAPABILITIES.md#narrowed-scanquery-pushdown--two-phase-list-assembly) | 🟢 | 🟢 | 🟢 | 🟢 |
+| [Narrowed `LayoutDemand` pushdown & two-phase list assembly](docs/CAPABILITIES.md#narrowed-layoutdemand-pushdown--two-phase-list-assembly) | 🟢 | 🟢 | 🟢 | 🟢 |
 | [Zero-copy encoding-preserving export (`Arrow` / DuckDB `ArrayExporter`) & virtual `row_idx`](docs/CAPABILITIES.md#zero-copy-encoding-preserving-export--virtual-row_idx) | 🟢 (`ArrayRef`) | 🟢 (Arrow zero-copy) | 🟢 (C++ `ArrayExporter`) | 🟢 |
 | ***[Optimizer Rewrites & Access Patterns](docs/CAPABILITIES.md#optimizer-rewrites-deletes-schema-evolution--splits)*** | *Core* | *DataFusion 56* | *DuckDB v2.0* | *Custom Host* |
 | [Best-first `TopK` file & zone scheduling (`PriorityOrder`)](docs/CAPABILITIES.md#best-first-topk-file--zone-scheduling) | 🟢 | 🟡 (`TopKZoneOrderRule`) | 🔴 | 🟢 |
@@ -95,7 +95,7 @@ Every capability below links directly to its technical deep dive in [**`docs/CAP
 | [Nested `Struct`/`List`, Dremel levels & shredded Variant leaf pruning](docs/CAPABILITIES.md#arbitrary-depth-fieldmask-dremel-levels--shredded-variant-pruning) | 🟢 | 🟢 (Dremel + Variant) | 🟢 (delegates) | 🟡 (flat + core types) | 🟡 (flat types) |
 | [3VL zone stats (`falsify` + `satisfy` interior skip + IEEE-754 float)](docs/CAPABILITIES.md#3vl-zone-pruning--partial-satisfaction) | 🟢 | 🟢 (RG + PageIndex) | 🟢 (partition + file stats) | 🟢 (row-group min/max) | 🟢 (stripe stats) |
 | [Secondary index & Bloom ROI gate (`EvidenceSource::eval_index`)](docs/CAPABILITIES.md#secondary-index--bloom-filter-cost-gated-roi-gate) | 🟡 (test-only per-zone Bloom index) | 🟢 (PageIndex + SBBF) | 🟡 (reuses Parquet Bloom store) | 🔴 | 🔴 |
-| [Nested element zonemap & `ScanQuery` sub-layout pushdown](docs/CAPABILITIES.md#narrowed-scanquery-pushdown--two-phase-list-assembly) | 🟢 | 🟡 (leaf Dremel pruning) | 🟢 (delegates) | 🔴 | 🔴 |
+| [Nested element zonemap & `LayoutDemand` sub-layout pushdown](docs/CAPABILITIES.md#narrowed-layoutdemand-pushdown--two-phase-list-assembly) | 🟢 | 🟡 (leaf Dremel pruning) | 🟢 (delegates) | 🔴 | 🔴 |
 | [Zero-I/O metadata aggregate folding](docs/CAPABILITIES.md#zero-io-metadata--compressed-aggregate-pushdown) | 🟢 | 🟢 | 🟢 | 🟢 | 🟡 |
 | [Best-first `PriorityOrder` extreme-stat scheduling](docs/CAPABILITIES.md#best-first-topk-file--zone-scheduling) | 🟢 | 🟢 | 🟢 (delegates) | 🟢 | 🟡 |
 | [Row-level positional deletes & Roaring deletion vectors (`Plan::Deleted`)](docs/CAPABILITIES.md#positional-deletes--roaring-deletion-vectors) | 🟢 | 🟢 | 🟢 (pos deletes + Puffin DV) | 🟢 (delete vectors) | ⚪ |

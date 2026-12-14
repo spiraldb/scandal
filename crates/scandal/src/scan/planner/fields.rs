@@ -252,7 +252,7 @@ mod tests {
         let mut planner = Planner::new(
             Arc::new(
                 ScanSpec::new(Arc::clone(&bp))
-                    .into_request(crate::compile::EvidenceEvaluator::default_session()),
+                    .for_expansion(crate::compile::EvidenceEvaluator::default_session()),
             ),
             session,
             &mut ExecutionCtx::new(session.clone()),
@@ -274,24 +274,25 @@ mod tests {
                 }
             }
             let expected = Blueprint::compile_aggregates(Some(predicate.clone()), remaining);
-            let view =
-                planner.lazy_scan_query(&dtype, &[], false, &morsel.subtree_context.aggregates);
-            assert_eq!(view.aggregates(), expected.aggregates());
+            let subtree_request =
+                planner.subtree_request(&dtype, &[], false, &morsel.subtree_context.aggregates);
+            assert_eq!(subtree_request.aggregates(), expected.aggregates());
             assert_eq!(
-                view.field_masks(),
+                subtree_request.field_masks(),
                 expected.masks.total_cols.to_field_masks(&dtype)
             );
             let slots: Vec<_> = (0..requests.len())
                 .filter(|slot| covered & (1 << slot) == 0)
                 .collect();
             for (local, slot) in slots.iter().enumerate() {
-                assert_eq!(view.aggregate_slot(local), Some(*slot));
+                assert_eq!(subtree_request.aggregate_slot(local), Some(*slot));
             }
-            let c = view.narrow_struct_field("c", &DType::Bool(Nullability::NonNullable));
+            let c =
+                subtree_request.narrow_struct_field("c", &DType::Bool(Nullability::NonNullable));
             // A sibling filter prevents a local fold even when this measure
             // is the only one that remains.
             assert!(c.aggregates().is_empty());
-            let proven = planner.lazy_scan_query(
+            let proven = planner.subtree_request(
                 &dtype,
                 &[ConjunctSatisfaction::All],
                 false,

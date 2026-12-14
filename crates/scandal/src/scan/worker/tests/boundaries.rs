@@ -121,7 +121,7 @@ impl PartitionSource for Children {
         false
     }
 
-    fn materialize(&self, i: usize, _: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
+    fn materialize(&self, i: usize, _: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
         self.visits.lock().push(i);
         Ok(tracked(&VALUES[i * 4..i * 4 + 4]).0)
     }

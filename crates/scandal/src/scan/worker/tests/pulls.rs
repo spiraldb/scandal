@@ -48,7 +48,7 @@ impl LazyNode for OpenChild {
     }
     fn expand<'a>(
         &'a self,
-        _: &'a ScanRequest,
+        _: &'a ExpansionRequest,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         Box::pin(async move {

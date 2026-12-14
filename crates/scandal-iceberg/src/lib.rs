@@ -116,7 +116,7 @@ mod tests {
         );
         let filter = bound::eq(bound::root(dtype.clone()), bound::lit(999_i64));
         let request = ScanSpec::new(Arc::new(Blueprint::project_all(&dtype, Some(filter))))
-            .into_request(scandal::compile::EvidenceEvaluator::default_session());
+            .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
         let expanded = rt.block_on(snap.expand(&request, &mut io))?;
         assert_eq!(expanded.row_count(), 0);
         assert_eq!(pruned_calls.load(Ordering::Relaxed), 0);
@@ -222,19 +222,19 @@ mod tests {
 
             fn expand<'a>(
                 &'a self,
-                request: &'a scandal::format::ScanRequest,
+                request: &'a scandal::format::ExpansionRequest,
                 _io: &'a mut IoCx<'_>,
             ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
                 assert_eq!(request.needs().finest_zones, [FieldId(0)]);
                 assert_eq!(request.tuning().expected_workers, 7);
-                if let Some(probes) = &request.index_probes {
+                if let Some(probes) = request.index_probes() {
                     probes.record_probe();
                 }
                 request.record_pruned(0, 1);
-                let query = &*request.query_for(self.dtype());
+                let demand = &*request.demand_for(self.dtype());
                 self.saw_filters
-                    .store(query.row_predicates().len(), Ordering::Relaxed);
-                if query.has_opaque_filters() {
+                    .store(demand.row_predicates().len(), Ordering::Relaxed);
+                if demand.has_opaque_filters() {
                     self.saw_opaque.fetch_add(1, Ordering::Relaxed);
                 }
                 let rows = self.rows;
@@ -269,7 +269,7 @@ mod tests {
                 expected_workers: 7,
                 ..ScanTuning::default()
             })
-            .into_request(scandal::compile::EvidenceEvaluator::default_session())
+            .for_expansion(scandal::compile::EvidenceEvaluator::default_session())
             .with_index_probes(Arc::clone(&probes))
             .with_pruned(Arc::clone(&pruned));
 
@@ -300,7 +300,7 @@ mod tests {
                         Arc::clone(&pruned_del_calls),
                     ))),
                 },
-                // File 1: min=51..max=100, no deletes -> receives full live `ScanQuery` filters!
+                // File 1: min=51..max=100, no deletes -> receives full live `LayoutDemand` filters!
                 DataFileEntry {
                     row_count: 100,
                     min_key: Some(51),
@@ -519,7 +519,7 @@ mod tests {
             }],
         );
         let request = ScanSpec::new(Arc::new(Blueprint::project_all(&dtype, None)))
-            .into_request(scandal::compile::EvidenceEvaluator::default_session());
+            .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
         let exp_ok = rt.block_on(snap_identified.expand(&request, &mut io))?;
         let Plan::RowSequence(scandal::plan::RowSequence::Stored(c_ok)) = exp_ok.as_ref() else {
             vortex_bail!("expected Plan::RowSequence");

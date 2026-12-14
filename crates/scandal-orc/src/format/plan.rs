@@ -6,7 +6,7 @@ use std::sync::Arc;
 use futures::future::BoxFuture;
 use scandal::compile::{CompiledConjunct, EvidenceEvaluator, ZoneStats};
 use scandal::format::{
-    FilePlan, FileZone, FileZoneSource, FileZones, ScanRequest, ZoneAnswers, ZoneGrain,
+    ExpandedFile, ExpansionRequest, FileZone, FileZoneSource, FileZones, ZoneAnswers, ZoneGrain,
 };
 use scandal::io::ObjectId;
 use scandal::plan::{
@@ -28,9 +28,9 @@ impl OrcFile {
     pub(super) fn plan_request(
         &self,
         object: ObjectId,
-        request: &ScanRequest,
+        request: &ExpansionRequest,
         io: &mut IoCx<'_>,
-    ) -> FilePlan {
+    ) -> ExpandedFile {
         let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
         let block_cache = Arc::new(OrcBlockCache::new());
         let mut children = Vec::new();
@@ -79,7 +79,7 @@ impl OrcFile {
             1 => children.swap_remove(0),
             _ => Plan::from_partitions(self.dtype.clone(), children),
         };
-        let result = FilePlan {
+        let result = ExpandedFile {
             static_zones_pruned,
             dynamic_zones_pruned,
             plan,

@@ -7,7 +7,8 @@ use std::sync::Arc;
 use vortex_array::dtype::DType;
 use vortex_error::{VortexResult, vortex_err};
 
-use super::{PartitionIndex, PartitionSource, Plan, RowSequence, RowSpan, ScanQuery};
+use super::{PartitionIndex, PartitionSource, Plan, RowSequence, RowSpan};
+use crate::format::LayoutDemand;
 use crate::kernel::partitions::balanced_groups;
 
 /// One run of a split plan: the plan of its rows and their range in the original plan.
@@ -127,10 +128,10 @@ impl PartitionSource for SequenceSlice {
         self.inner.dtype()
     }
 
-    fn materialize(&self, idx: usize, query: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
+    fn materialize(&self, idx: usize, demand: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
         let index = self.children.start + idx;
         let span = self.inner.partition_span(index)?;
-        let child = self.inner.materialize(index, query)?;
+        let child = self.inner.materialize(index, demand)?;
         let local = span.to_local(self.span.rows());
         if local == (0..span.row_count()) {
             return Ok(child);

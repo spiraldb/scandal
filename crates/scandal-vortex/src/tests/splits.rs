@@ -255,7 +255,7 @@ fn nested_list_splits_ignore_unreferenced_element_fields_and_chunked_list_uses_r
     )?;
     assert_eq!(narrowed_bounds.as_ref(), &[0, 131_072, 262_144]);
 
-    // Verify `ScanRequest` -> `StructLowerer` produces the same 2-window `Plan::RowSequence`.
+    // Verify `ExpansionRequest` -> `StructLowerer` produces the same 2-window `Plan::RowSequence`.
     let lambda = Lambda::new(
         ["x"],
         pack(
@@ -279,7 +279,7 @@ fn nested_list_splits_ignore_unreferenced_element_fields_and_chunked_list_uses_r
     )
     .bind(&root_dt)?;
     let qplan = ScanSpec::new(Arc::new(Blueprint::compile_project(None, proj)))
-        .into_request(scandal::compile::EvidenceEvaluator::default_session());
+        .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
     let session = make_vortex_session();
     let scheduler = IoScheduler::new(IoLimits::unlimited(), None);
     let obj_id = scheduler.register(ObjectSpec::nvme("vx-nested-split-test", None));
@@ -294,7 +294,7 @@ fn nested_list_splits_ignore_unreferenced_element_fields_and_chunked_list_uses_r
     )
     .lower_selected(
         &root,
-        qplan.query_for(&root_dt),
+        qplan.demand_for(&root_dt),
         None,
         WindowSelection::All,
         Arc::new(VortexSharedState::new()),

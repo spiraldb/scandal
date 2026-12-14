@@ -12,7 +12,7 @@ use futures::future::BoxFuture;
 use vortex_array::dtype::DType;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
-use super::{FileFormat, Layout, PlanPart, ScanRequest};
+use super::{ExpansionRequest, FileFormat, Layout, PlanPart};
 use crate::io::ObjectSpec;
 use crate::plan::{FileDiscovery, IoCx, LazyLayout, LazyNode, Plan, RowSequence, SchemaProjection};
 
@@ -210,7 +210,7 @@ impl UnopenedFile {
 
     async fn open_and_expand(
         &self,
-        request: &ScanRequest,
+        request: &ExpansionRequest,
         io: &mut IoCx<'_>,
     ) -> VortexResult<(Arc<Plan>, Option<u64>)> {
         let file = self
@@ -257,7 +257,7 @@ impl LazyNode for UnopenedFile {
 
     fn expand<'a>(
         &'a self,
-        request: &'a ScanRequest,
+        request: &'a ExpansionRequest,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         async move { Ok(self.open_and_expand(request, io).await?.0) }.boxed()
@@ -265,7 +265,7 @@ impl LazyNode for UnopenedFile {
 
     fn expand_parts<'a>(
         &'a self,
-        request: &'a ScanRequest,
+        request: &'a ExpansionRequest,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<PlanPart>>> {
         async move {

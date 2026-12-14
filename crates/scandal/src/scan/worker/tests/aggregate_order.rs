@@ -519,7 +519,7 @@ impl LazyNode for Manifest {
     }
     fn expand<'a>(
         &'a self,
-        _: &'a ScanRequest,
+        _: &'a ExpansionRequest,
         _: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         ready(Ok(self.0.clone())).boxed()

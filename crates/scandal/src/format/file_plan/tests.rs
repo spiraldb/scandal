@@ -9,9 +9,9 @@ use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 
-use super::FilePlan;
+use super::ExpandedFile;
 use crate::compile::{Blueprint, EvidenceEvaluator};
-use crate::format::{ScanNeeds, ScanRequest, ScanSpec, ZoneAnswers, ZoneGrain};
+use crate::format::{ExpansionRequest, ScanNeeds, ScanSpec, ZoneAnswers, ZoneGrain};
 use crate::io::{IoLimits, IoScheduler};
 use crate::plan::{
     AggRequest, ConstantLeaf, EvidenceView, FieldId, IoCx, LazyLayout, LazyNode, MetadataRequest,
@@ -67,7 +67,7 @@ impl LazyNode for Footer {
 
     fn expand<'a>(
         &'a self,
-        _: &'a ScanRequest,
+        _: &'a ExpansionRequest,
         _: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         unreachable!("metadata lookup and projection must never open a file")
@@ -97,10 +97,8 @@ fn rows() -> Arc<Plan> {
 #[test]
 fn file_answers_stay_with_the_original_rows_and_execution_visits_only_data() -> VortexResult<()> {
     let spec = spec(&KEY, true);
-    let request = spec
-        .clone()
-        .into_request(EvidenceEvaluator::default_session());
-    let mut plan = FilePlan::new(rows())
+    let request = spec.for_expansion(EvidenceEvaluator::default_session());
+    let mut plan = ExpandedFile::new(rows())
         .with_file_zones(&request, || footer(KEY))
         .plan;
     let questions = [MetadataRequest::Exact(AggRequest::root(
@@ -160,12 +158,12 @@ fn file_answers_stay_with_the_original_rows_and_execution_visits_only_data() -> 
 #[test]
 fn mismatched_domains_external_deletes_and_malformed_tables_decline() {
     let session = EvidenceEvaluator::default_session();
-    let request = spec(&KEY, true).into_request(session);
+    let request = spec(&KEY, true).for_expansion(session);
     let deleted = spec(&KEY, true)
         .with_deletes(Arc::new(ResolvedDeleteSource::new(RowSet::from_range(
             1..2,
         ))))
-        .into_request(session);
+        .for_expansion(session);
     let short = ConstantLeaf::new(Scalar::from(1_i64), 3).into_plan();
     let wrong_type = ConstantLeaf::new(Scalar::from(1_u64), 4).into_plan();
     for (data, query) in [
@@ -173,7 +171,7 @@ fn mismatched_domains_external_deletes_and_malformed_tables_decline() {
         (wrong_type, &request),
         (rows(), &deleted),
     ] {
-        let plan = FilePlan::new(Arc::clone(&data)).with_file_zones(query, || footer(KEY));
+        let plan = ExpandedFile::new(Arc::clone(&data)).with_file_zones(query, || footer(KEY));
         assert!(Arc::ptr_eq(&plan.plan, &data));
     }
     let questions = [MetadataRequest::Exact(AggRequest::root(
@@ -181,7 +179,7 @@ fn mismatched_domains_external_deletes_and_malformed_tables_decline() {
         NullCount.bind(EmptyOptions),
     ))];
     for lengths in [vec![0, 4], vec![1, 2], vec![u64::MAX, 5]] {
-        let plan = FilePlan::new(rows())
+        let plan = ExpandedFile::new(rows())
             .with_file_zones(&request, || {
                 Arc::new(Footer {
                     dtype: KEY,
@@ -209,9 +207,9 @@ fn projection_rebinds_only_unchanged_columns_and_preserves_real_opens() -> Vorte
         Nullability::NonNullable,
     );
     let projection = SchemaProjection::try_new(&table, &physical)?.unwrap();
-    let request = spec(&physical, true).into_request(EvidenceEvaluator::default_session());
+    let request = spec(&physical, true).for_expansion(EvidenceEvaluator::default_session());
     let deferred = Arc::new(Plan::Lazy(footer(physical.clone())));
-    let plan = FilePlan::new(Arc::clone(&deferred))
+    let plan = ExpandedFile::new(Arc::clone(&deferred))
         .with_file_zones(&request, || footer(physical.clone()))
         .plan;
     let projected = projection.apply_file(&plan, &request)?;
@@ -228,7 +226,7 @@ fn projection_rebinds_only_unchanged_columns_and_preserves_real_opens() -> Vorte
             .zone_aggregates(&questions, ZoneGrain::Finest)
             .is_some()
     );
-    let pruning = spec(&physical, false).into_request(EvidenceEvaluator::default_session());
+    let pruning = spec(&physical, false).for_expansion(EvidenceEvaluator::default_session());
     assert!(matches!(
         projection.apply_file(&plan, &pruning)?.as_ref(),
         Plan::Lazy(_)

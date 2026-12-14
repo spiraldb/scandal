@@ -317,7 +317,7 @@ impl VortexFileNode {
         )
         .with_object_identity(io.scheduler().object_identity(object))
         .with_target_morsel_rows(params.target_morsel_rows)
-        .with_scan_query(params.scan_query.clone())
+        .with_demand(params.demand.clone())
         .with_window_and_state(None, Arc::new(state))
     }
 
@@ -329,7 +329,7 @@ impl VortexFileNode {
             return Ok(None);
         }
         let root = self.footer.layout();
-        let active_cols = params.scan_query.as_ref().map(|q| {
+        let active_cols = params.demand.as_ref().map(|q| {
             let ids = FieldMaskOps::resolve_struct_indices(root.dtype(), q.field_masks());
             ColMask::from_indices(ids.into_iter().map(FieldId).collect())
         });

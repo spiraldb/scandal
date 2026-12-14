@@ -40,7 +40,7 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use super::{MetadataRequest, RowSpan, ValueBound};
 use crate::compile::evidence::ZoneFacts;
-use crate::format::{PlanPart, ScanRequest, ZoneAnswers, ZoneGrain};
+use crate::format::{ExpansionRequest, PlanPart, ZoneAnswers, ZoneGrain};
 pub use vortex_expr::{
     ArrayExprExt, Expression, Lambda, ScalarFnExprExt, and, and_collect, bound, cast, checked_add,
     col, compare, compare_with_mode, eq, get_item, gt, gt_eq, is_not_null, lit, lt, lt_eq, mask,
@@ -2086,7 +2086,7 @@ impl LazyLayout<'_> {
 /// whole-node aggregates through [`Self::exact_summary`], per-zone aggregates through
 /// [`Self::zone_aggregates`]); engine rules ask the plan holding it (see
 /// [`Plan::zone_aggregates`]) rather than inspecting footers or manifests. [`Self::expand`]
-/// plans the node for one query's [`ScanRequest`], reading what metadata it needs.
+/// plans the node for one query's [`ExpansionRequest`], reading what metadata it needs.
 pub trait LazyNode: Send + Sync + fmt::Debug + 'static {
     /// The physical boundary of this operation, available before expansion.
     fn layout(&self) -> LazyLayout<'_>;
@@ -2167,7 +2167,7 @@ pub trait LazyNode: Send + Sync + fmt::Debug + 'static {
     /// Lightweight synchronous pre-expansion prune hook checked before calling [`Self::expand`].
     /// Returning [`PruneDecision::CannotMatch`] skips the entire fragment without performing I/O or
     /// constructing field tables/schema maps.
-    fn prune(&self, _query: &super::ScanQuery) -> PruneDecision {
+    fn prune(&self, _demand: &crate::format::LayoutDemand) -> PruneDecision {
         PruneDecision::MayMatch
     }
 
@@ -2192,12 +2192,12 @@ pub trait LazyNode: Send + Sync + fmt::Debug + 'static {
         None
     }
 
-    /// Plans the node for `request`, whose [`ScanRequest::scan_query`] carries what the scan
+    /// Plans the node for `request`, whose [`ExpansionRequest::demand_for`] carries what the scan
     /// still needs below this node (unsatisfied filters, output, field masks), registering the
     /// objects it reads on `io`'s scheduler.
     fn expand<'a>(
         &'a self,
-        request: &'a ScanRequest,
+        request: &'a ExpansionRequest,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>>;
 
@@ -2221,7 +2221,7 @@ pub trait LazyNode: Send + Sync + fmt::Debug + 'static {
     /// and report exact physical ranges before pruning, including ranges for skipped pieces.
     fn expand_parts<'a>(
         &'a self,
-        request: &'a ScanRequest,
+        request: &'a ExpansionRequest,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<PlanPart>>> {
         Box::pin(crate::format::expand_whole(self, request, io))
@@ -2293,10 +2293,14 @@ pub trait PartitionSource: Send + Sync + fmt::Debug + 'static {
         None
     }
 
-    /// Materializes child `idx` on demand, optionally narrowing with a runtime [`super::ScanQuery`]
+    /// Materializes child `idx` on demand, optionally narrowing with a runtime [`crate::format::LayoutDemand`]
     /// (e.g. after parent zone pruning satisfied a conjunct or `Plan::Deleted` restricted rows).
     /// Passing `None` requests physical data without any query-specific substitutions.
-    fn materialize(&self, idx: usize, query: Option<&super::ScanQuery>) -> VortexResult<Arc<Plan>>;
+    fn materialize(
+        &self,
+        idx: usize,
+        demand: Option<&crate::format::LayoutDemand>,
+    ) -> VortexResult<Arc<Plan>>;
 }
 
 /// An exact index over a partition source, independent of query pruning.

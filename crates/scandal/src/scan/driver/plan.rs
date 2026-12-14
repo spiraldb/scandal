@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use vortex_error::{VortexResult, vortex_bail};
 
-use crate::format::{Layout, ScanRequest, ScanSpec};
+use crate::format::{ExpansionRequest, Layout, ScanSpec};
 use crate::io::IoScheduler;
 use crate::plan::{Emit, Plan, RowDomain};
 use crate::scan::compute::expr_contains_row_idx;
@@ -121,7 +121,7 @@ impl ScanShape {
 
     pub(super) fn frontier(
         &self,
-        request: &ScanRequest,
+        request: &ExpansionRequest,
         index: Option<Arc<dyn crate::plan::RootIndex>>,
         output: &super::OutputControl,
         file_limit: usize,

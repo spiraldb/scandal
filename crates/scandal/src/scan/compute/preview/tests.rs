@@ -6,10 +6,11 @@ use vortex_array::ArrayRef;
 use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
+use crate::format::LayoutDemand;
 use crate::io::{ByteRead, IoIntent, IoRequest, ObjectId, Priority, ReadTarget};
 use crate::plan::{
     EvalCx, FieldMask, LeafNode, ListMapping, PartitionIndex, PartitionSource, Plan, ReadBuffers,
-    RowSet, ScanQuery,
+    RowSet,
 };
 
 use super::{MAX_NODES, MAX_REQUESTS, preview_elements};
@@ -75,7 +76,7 @@ impl PartitionSource for Virtual {
         Some(self)
     }
 
-    fn materialize(&self, idx: usize, _: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
+    fn materialize(&self, idx: usize, _: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
         assert!(self.opened.fetch_add(1, Ordering::Relaxed) < MAX_NODES);
         if self.poison == Some(idx) {
             vortex_bail!("cannot lower partition {idx}")

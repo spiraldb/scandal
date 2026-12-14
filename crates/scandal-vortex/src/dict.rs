@@ -40,7 +40,7 @@ impl VortexLayoutLowerer for DictLowerer {
             // Retain decoded `values` segment in `DecodedSegmentCache` across all morsels!
             let vals = cx
                 .with_row_window(None)
-                .with_scan_query(None)
+                .with_demand(None)
                 .with_object_identity(None)
                 .with_retained_segments()
                 .lower(&values_layout)?;
@@ -49,7 +49,7 @@ impl VortexLayoutLowerer for DictLowerer {
 
         let codes = cx
             .with_row_window(cx.row_window())
-            .with_scan_query(None)
+            .with_demand(None)
             .with_object_identity(None)
             .lower(&codes_layout)?;
         let is_full_window = cx

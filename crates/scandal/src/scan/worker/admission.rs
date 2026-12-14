@@ -205,17 +205,17 @@ impl ScanWorker {
             return Ok(true);
         }
         self.revalidate_satisfaction(&mut satisfaction_by_slot);
-        let query = run.sequence_dtype().map(|dtype| {
+        let demand = run.sequence_dtype().map(|dtype| {
             self.planner
-                .lazy_scan_query(
+                .subtree_request(
                     dtype,
                     &satisfaction_by_slot,
                     selection.is_some() || !subtree_context.zone_rechecks.is_empty(),
                     &subtree_context.aggregates,
                 )
-                .into_view()
+                .into_demand()
         });
-        let plan = child.materialize(query.as_deref())?;
+        let plan = child.materialize(demand.as_deref())?;
         self.resolve_row_placement(&mut subtree_context, selection.is_some(), &plan)?;
         let pending_file_permit = file_permit.filter(|_| plan.needs_file_permit());
         debug_assert!(

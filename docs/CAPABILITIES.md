@@ -90,8 +90,8 @@ Fetching cold Bloom filters or secondary indexes on cloud storage can *hurt* lat
   <img alt="ScanDAL nested-data optimizer rules: Panel A shows NestedFieldProjectionRule pushing GetField(user, 'address', 'zip') into Plan::Struct and shredded Variant leaves (0 B sibling I/O, 27.8× less S3 MiB, 393 to 2 S3 GETs on a 38-leaf Variant); Panel B shows UNNEST pushdown (DataFusion VortexUnnestOptimizeRule and DuckDB unnest_pushdown) replacing UnnestExec over materialized ListArrays with Scan(Emit::Unnest) performing offsets-before-elements compaction and streaming flat vectors zero-copy." src="assets/opt-nested-unnest-light.svg" width="100%">
 </picture>
 
-### Narrowed ScanQuery Pushdown & Two-Phase List Assembly
-`ScanQuery` narrows filters, projections, and aggregates into nested or custom sub-layouts (`NestedNode`). For nested lists, two-phase assembly fetches and compacts the list offsets wave *before* fetching the elements wave so pruned parent rows never trigger element I/O.
+### Narrowed LayoutDemand Pushdown & Two-Phase List Assembly
+`LayoutDemand` narrows filters, projections, and aggregates into nested or custom sub-layouts (`NestedNode`). For nested lists, two-phase assembly fetches and compacts the list offsets wave *before* fetching the elements wave so pruned parent rows never trigger element I/O.
 
 ### Zero-Copy Encoding-Preserving Export & Virtual row_idx
 - **DataFusion**: exports Vortex batches to Arrow `RecordBatch` zero-copy with `+0.7%–+4.6%` stream overhead.

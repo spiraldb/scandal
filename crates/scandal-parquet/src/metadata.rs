@@ -28,7 +28,7 @@ use vortex_session::VortexSession;
 
 use scandal::cache::PlanCacheIdentity;
 use scandal::compile::CompiledConjunct;
-use scandal::format::ScanRequest;
+use scandal::format::ExpansionRequest;
 use scandal::io::{ByteRead, ObjectId, ObjectIdentity, Priority, ReadTarget};
 use scandal::plan::{ColMask, FieldId, FieldMaskOps, IoCx, LazyLayout, LazyNode, Plan};
 
@@ -1089,7 +1089,7 @@ impl LazyNode for ParquetLazyFileNode {
 
     fn expand<'a>(
         &'a self,
-        request: &'a ScanRequest,
+        request: &'a ExpansionRequest,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         Box::pin(async move {

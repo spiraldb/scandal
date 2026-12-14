@@ -11,10 +11,10 @@ use vortex_error::{VortexResult, vortex_bail};
 use vortex_layout::layouts::chunked::Chunked;
 use vortex_layout::{LayoutId, LayoutRef};
 
-use scandal::ScanQuery;
+use scandal::format::LayoutDemand;
 use scandal::plan::{PartitionIndex, PartitionSource, Plan};
 
-use crate::field_table::{SharedFieldScanQueries, VortexFieldTable};
+use crate::field_table::{SharedFieldDemands, VortexFieldTable};
 use crate::registry::{VortexLayoutLowerer, VortexLowerCx};
 use crate::splits::{compute_natural_chunk_windows, compute_struct_morsel_windows};
 
@@ -23,15 +23,15 @@ use crate::splits::{compute_natural_chunk_windows, compute_struct_morsel_windows
 /// Shares the file split index with other windows, uses constant space per sequence,
 /// preserves full `N`-worker bisect-on-steal parallelism across `0..indices.len()`, and materializes
 /// each window's [`VortexFieldTable`] only when a worker actually claims it — with late runtime
-/// [`ScanQuery`] pushdown.
+/// [`LayoutDemand`] pushdown.
 struct VortexStructSequence {
     layout: LayoutRef,
     physical: VortexLowerCx,
     exhaustive_morsel_split: bool,
     restrictions: Option<scandal::plan::LayoutRestrictions>,
-    /// 1-entry cache so consecutive windows sharing the same late-narrowed runtime `ScanQuery`
+    /// 1-entry cache so consecutive windows sharing the same late-narrowed runtime `LayoutDemand`
     /// (e.g. after a file-level zone map satisfied a filter conjunct) share one memoized table.
-    last_runtime_queries: Mutex<Option<(Arc<ScanQuery>, SharedFieldScanQueries)>>,
+    last_runtime_demands: Mutex<Option<(Arc<LayoutDemand>, SharedFieldDemands)>>,
     windows: Arc<[Range<u64>]>,
     /// Indices into the shared split index and the file rows covered by this view.
     indices: Range<usize>,
@@ -73,7 +73,7 @@ impl PartitionSource for VortexStructSequence {
     fn materialize(
         &self,
         idx: usize,
-        runtime_query: Option<&ScanQuery>,
+        runtime_demand: Option<&LayoutDemand>,
     ) -> VortexResult<Arc<Plan>> {
         let Some(win) = self.windows[self.indices.clone()].get(idx) else {
             vortex_bail!(
@@ -81,28 +81,28 @@ impl PartitionSource for VortexStructSequence {
                 self.region_count()
             );
         };
-        if runtime_query.is_some_and(ScanQuery::is_empty) {
+        if runtime_demand.is_some_and(LayoutDemand::is_empty) {
             return Ok(Arc::new(Plan::Empty {
                 dtype: self.layout.dtype().clone(),
             }));
         }
         // Only the caller can supply demand. A sequence retains the
         // physical window's constraints, never a fallback query.
-        let (scan_query, shared_queries) = if let Some(runtime) = runtime_query {
-            let mut query = runtime.clone();
+        let (demand, shared_demands) = if let Some(runtime) = runtime_demand {
+            let mut demand = runtime.clone();
             if let Some(scope) = self.restrictions {
-                query.restrict_to(scope);
+                demand.restrict_to(scope);
             }
-            let mut guard = self.last_runtime_queries.lock();
+            let mut guard = self.last_runtime_demands.lock();
             let (cached, fields) = match guard.as_ref() {
-                Some((cached, fields)) if cached.as_ref() == &query => {
+                Some((cached, fields)) if cached.as_ref() == &demand => {
                     (Arc::clone(cached), Arc::clone(fields))
                 }
                 _ => {
-                    let query = Arc::new(query);
+                    let demand = Arc::new(demand);
                     let fields = Arc::new(RwLock::new(FxHashMap::default()));
-                    *guard = Some((Arc::clone(&query), Arc::clone(&fields)));
-                    (query, fields)
+                    *guard = Some((Arc::clone(&demand), Arc::clone(&fields)));
+                    (demand, fields)
                 }
             };
             (Some(cached), Some(fields))
@@ -112,16 +112,14 @@ impl PartitionSource for VortexStructSequence {
         let win = win.start.max(self.rows.start)..win.end.min(self.rows.end);
         let win_rows = win.end - win.start;
         let exhaustive = self.exhaustive_morsel_split
-            && scan_query
-                .as_deref()
-                .is_none_or(|q| !q.has_opaque_filters());
+            && demand.as_deref().is_none_or(|q| !q.has_opaque_filters());
         let cx = self
             .physical
             .window(Some(win))
             .with_exhaustive_morsel_split(exhaustive)
-            .with_scan_query(scan_query);
+            .with_demand(demand);
         let table = VortexFieldTable::new(Arc::clone(&self.layout), cx)
-            .with_shared_field_queries(shared_queries);
+            .with_shared_field_demands(shared_demands);
         Ok(Arc::new(Plan::Struct {
             row_count: win_rows,
             fields: Arc::new(table),
@@ -176,7 +174,7 @@ impl VortexLayoutLowerer for StructLowerer {
             .is_none_or(|w| w.start == 0 && w.end >= full_rows);
         let exhaustive_morsel_split = covers_full_struct;
 
-        let field_masks = cx.scan_query().map(|q| q.field_masks());
+        let field_masks = cx.demand().map(|q| q.field_masks());
         let target = cx.target_morsel_rows();
         let windows = cx.shared_state().get_or_try_morsel_windows(
             layout,
@@ -235,10 +233,10 @@ impl VortexLayoutLowerer for StructLowerer {
         Ok(Plan::from_partition_source(Arc::new(
             VortexStructSequence {
                 layout: Arc::clone(layout),
-                physical: cx.clone().with_scan_query(None),
+                physical: cx.clone().with_demand(None),
                 exhaustive_morsel_split,
-                restrictions: cx.scan_query().map(ScanQuery::restrictions),
-                last_runtime_queries: Mutex::new(None),
+                restrictions: cx.demand().map(LayoutDemand::restrictions),
+                last_runtime_demands: Mutex::new(None),
                 windows,
                 indices,
                 rows,
@@ -298,11 +296,11 @@ impl VortexLayoutLowerer for ChunkedLowerer {
                         }
                         if sub_win.is_some()
                             && !cx.is_exhaustive_morsel_split()
-                            && let Some(sq) = cx.scan_query()
-                            && !sq.has_opaque_filters()
+                            && let Some(demand) = cx.demand()
+                            && !demand.has_opaque_filters()
                         {
                             sub_cx = sub_cx
-                                .with_scan_query(Some(Arc::new(sq.clone().under_parent_filter())));
+                                .with_demand(Some(Arc::new(demand.clone().under_parent_filter())));
                         }
                         children.push(sub_cx.lower(&child_layout)?);
                     }
@@ -336,11 +334,11 @@ impl VortexLayoutLowerer for ChunkedLowerer {
                 }
                 if sub_win.is_some()
                     && !cx.is_exhaustive_morsel_split()
-                    && let Some(sq) = cx.scan_query()
-                    && !sq.has_opaque_filters()
+                    && let Some(demand) = cx.demand()
+                    && !demand.has_opaque_filters()
                 {
                     sub_cx =
-                        sub_cx.with_scan_query(Some(Arc::new(sq.clone().under_parent_filter())));
+                        sub_cx.with_demand(Some(Arc::new(demand.clone().under_parent_filter())));
                 }
                 children.push(sub_cx.lower(child)?);
             }

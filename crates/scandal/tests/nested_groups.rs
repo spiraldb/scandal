@@ -653,7 +653,7 @@ impl LazyNode for AsyncLazyFile {
 
     fn expand<'a>(
         &'a self,
-        _request: &'a scandal::format::ScanRequest,
+        _request: &'a scandal::format::ExpansionRequest,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         let target = ReadTarget::new(

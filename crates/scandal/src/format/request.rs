@@ -1,8 +1,8 @@
-//! [`ScanRequest`]: what an engine asks of one query's scan of a plan node.
+//! [`ExpansionRequest`]: what an engine asks of one query's scan of a plan node.
 
 mod expansion;
 mod file;
-pub(crate) use expansion::{Expansion, Region};
+pub(crate) use expansion::{OpenSnapshot, SubtreeRequest};
 mod predicates;
 mod reduction;
 use predicates::OpenPredicates;
@@ -20,7 +20,8 @@ use vortex_error::{VortexResult, vortex_bail};
 use super::IndexProbeCounters;
 use crate::compile::blueprint::{MergeLaw, ResidualConjuncts};
 use crate::compile::{Blueprint, CompiledConjunct};
-use crate::plan::{AggRequest, DeleteSource, FieldId, IoCx, LazyNode, ScanQuery};
+use crate::format::LayoutDemand;
+use crate::plan::{AggRequest, DeleteSource, FieldId, IoCx, LazyNode};
 
 /// Query semantics that survive a restart. The compiled expression tree owns
 /// every filter, output expression and projection dependency. A table type
@@ -95,22 +96,23 @@ impl ScanSpec {
     }
 
     /// Snapshot predicates for a standalone format operation, outside a scan.
-    /// To run a scan, pass the specification directly to the scan builder.
+    /// Reuse the result for every file in the operation. Call again to see
+    /// later dynamic updates. Regular scans capture their own generations.
     #[must_use]
-    pub fn into_request(self, session: &VortexSession) -> ScanRequest {
-        let mut request = self.for_execution(session);
+    pub fn for_expansion(&self, session: &VortexSession) -> ExpansionRequest {
+        let mut request = self.clone().for_execution(session);
         request.open = OpenPredicates::snapshot(request.blueprint(), session);
         request
     }
 
     /// Workers bind the open predicates when planning the first region
     /// of a generation. Do not read a live predicate just to discard it.
-    pub(crate) fn for_execution(self, session: &VortexSession) -> ScanRequest {
-        ScanRequest {
+    pub(crate) fn for_execution(self, session: &VortexSession) -> ExpansionRequest {
+        ExpansionRequest {
             open: None,
             session: session.clone(),
             spec: self,
-            region: None,
+            demand: None,
             bound_merges: None,
             keep_opened: None,
             index_probes: None,
@@ -123,33 +125,46 @@ impl ScanSpec {
 /// ordinals that hold only inside that region. It cannot start a scan.
 ///
 /// ```compile_fail,E0308
-/// use scandal::format::{Layout, ScanRequest};
+/// use scandal::format::{Layout, ExpansionRequest};
 /// use scandal::OrderMode;
-/// fn restart(layout: &Layout, view: ScanRequest) {
-///     let _ = layout.plan(view, OrderMode::Unordered);
+/// fn restart(layout: &Layout, expansion: ExpansionRequest) {
+///     let _ = layout.plan(expansion, OrderMode::Unordered);
 /// }
 /// ```
 #[derive(Clone, Debug)]
-pub struct ScanRequest {
+pub struct ExpansionRequest {
     spec: ScanSpec,
     session: VortexSession,
-    region: Option<Arc<ScanQuery>>,
+    demand: Option<Arc<LayoutDemand>>,
     /// Execution-local refinement of the compiled merge laws, indexed by
     /// output measure. No allocation when the physical input adds no proof.
     bound_merges: Option<Arc<[MergeLaw]>>,
     open: Option<Arc<OpenPredicates>>,
     pub(crate) keep_opened: Option<Arc<dyn super::KeepOpened>>,
     /// Where membership indexes credit probes for this execution.
-    pub index_probes: Option<Arc<IndexProbeCounters>>,
+    pub(crate) index_probes: Option<Arc<IndexProbeCounters>>,
     /// Where nodes count zones pruned while expanding.
-    pub pruned: Option<Arc<PrunedZones>>,
+    pub(crate) pruned: Option<Arc<PrunedZones>>,
 }
 
-impl ScanRequest {
-    /// The compiled query. For scoped inputs and proofs use [Self::query_for].
+impl ExpansionRequest {
+    /// The compiled query. For scoped inputs and proofs use [Self::demand_for].
     #[must_use]
-    pub fn blueprint(&self) -> &Arc<Blueprint> {
+    pub(crate) fn blueprint(&self) -> &Arc<Blueprint> {
         self.spec.blueprint()
+    }
+
+    /// Whether the original output is a scalar aggregate. A grouped reduction
+    /// or a narrowed projection cannot establish this from local demand.
+    #[must_use]
+    pub fn is_scalar_aggregate(&self) -> bool {
+        self.spec.blueprint.is_aggregate()
+    }
+
+    /// Accounting shared with deferred probes created by this expansion.
+    #[must_use]
+    pub fn index_probes(&self) -> Option<&Arc<IndexProbeCounters>> {
+        self.index_probes.as_ref()
     }
 
     /// Requirements in this region's physical coordinates.
@@ -243,40 +258,41 @@ impl ScanRequest {
     pub fn allows_open_pruning(&self) -> bool {
         !self.requires_positions()
             && self
-                .region
+                .demand
                 .as_deref()
-                .is_none_or(ScanQuery::compaction_allowed)
+                .is_none_or(LayoutDemand::compaction_allowed)
     }
 
-    /// Resolve the subtree query, preserving any enclosing row restrictions.
+    /// Resolve the subtree demand, preserving any enclosing row restrictions.
     /// Even when whole zones can be skipped, rows inside a surviving zone must
     /// stay aligned with the file's deletion vector.
     #[must_use]
-    pub fn query_for(&self, dtype: &DType) -> Arc<ScanQuery> {
-        let mut query = self
-            .region
+    pub fn demand_for(&self, dtype: &DType) -> Arc<LayoutDemand> {
+        let mut demand = self
+            .demand
             .clone()
             .unwrap_or_else(|| Arc::new(self.root_demand(dtype)));
         if self.spec.deletes.is_some()
-            && (!query.has_opaque_filters() || query.compaction_allowed())
+            && (!demand.has_opaque_filters() || demand.compaction_allowed())
         {
-            query = Arc::new(Arc::unwrap_or_clone(query).with_row_restriction());
-        } else if self.requires_positions() && query.compaction_allowed() {
-            query = Arc::new(Arc::unwrap_or_clone(query).preserve_positions());
+            demand = Arc::new(Arc::unwrap_or_clone(demand).with_row_restriction());
+        } else if self.requires_positions() && demand.compaction_allowed() {
+            demand = Arc::new(Arc::unwrap_or_clone(demand).preserve_positions());
         }
-        query
+        demand
     }
 
-    fn root_demand(&self, dtype: &DType) -> ScanQuery {
-        let query = ScanQuery::from_snapshots(
+    fn root_demand(&self, dtype: &DType) -> LayoutDemand {
+        let demand = LayoutDemand::from_snapshots(
             &self.spec.blueprint,
             self.spec.table_dtype.as_ref().unwrap_or(dtype),
             self.open_conjuncts(),
+            self.open.as_ref().and_then(|open| open.elements.clone()),
         );
         if self.requires_positions() {
-            query.preserve_positions()
+            demand.preserve_positions()
         } else {
-            query
+            demand
         }
     }
 
@@ -313,9 +329,9 @@ impl ScanRequest {
             || pending_deletes
             || residuals.any_remaining()
             || self
-                .region
+                .demand
                 .as_deref()
-                .is_some_and(|query| query.has_opaque_filters())
+                .is_some_and(|demand| demand.has_opaque_filters())
         {
             return None;
         }
@@ -330,7 +346,7 @@ impl ScanRequest {
     }
 
     /// Credits `static_zones` pruned by static conjuncts and `dynamic_zones` pruned beyond them
-    /// by dynamic ones to [`Self::pruned`].
+    /// by dynamic ones to this execution.
     pub fn record_pruned(&self, static_zones: u64, dynamic_zones: u64) {
         if let Some(pruned) = &self.pruned {
             pruned.record(static_zones, dynamic_zones);

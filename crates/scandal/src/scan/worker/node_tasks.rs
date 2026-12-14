@@ -3,7 +3,7 @@
 use vortex_error::vortex_bail;
 
 use super::*;
-use crate::format::Region;
+use crate::format::SubtreeRequest;
 use crate::plan::LazyLayout;
 
 impl ScanWorker {
@@ -80,9 +80,9 @@ impl ScanWorker {
     pub(super) fn spawn_lazy_task(
         &self,
         lazy: Arc<dyn LazyNode>,
-        query: Region,
+        subtree_request: SubtreeRequest,
     ) -> NodeTask<Arc<Plan>> {
-        let mut request = query.into_request();
+        let mut request = subtree_request.into_expansion_request();
         if !self.is_lazy_root(&lazy) {
             request = request.after_file_expansion();
         }

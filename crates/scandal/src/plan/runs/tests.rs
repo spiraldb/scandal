@@ -7,10 +7,9 @@ use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_error::{VortexResult, vortex_bail};
 use vortex_mask::Mask;
 
+use crate::format::LayoutDemand;
 use crate::io::IoRequest;
-use crate::plan::{
-    EvalCx, LeafNode, PartitionIndex, PartitionSource, Plan, ReadBuffers, RowSet, ScanQuery,
-};
+use crate::plan::{EvalCx, LeafNode, PartitionIndex, PartitionSource, Plan, ReadBuffers, RowSet};
 use crate::plan::{RowDomain, RowSequence, SeekGranularity};
 use crate::scan::PartitionRun;
 use crate::split::{LazyExpansion, SplitProgress, Splitter, WindowedPlan};
@@ -33,7 +32,7 @@ impl PartitionSource for UnevenSequence {
         &DTYPE
     }
 
-    fn materialize(&self, _: usize, _: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
+    fn materialize(&self, _: usize, _: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
         vortex_bail!("range lookup must never materialize a child")
     }
 }
@@ -120,7 +119,7 @@ impl PartitionSource for CountingSequence {
     fn dtype(&self) -> &DType {
         &DTYPE
     }
-    fn materialize(&self, idx: usize, _query: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
+    fn materialize(&self, idx: usize, _demand: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
         self.materialized.fetch_add(1, Ordering::Relaxed);
         Ok(Arc::new(Plan::Leaf(Arc::new(ShapeLeaf(self.rows[idx])))))
     }
@@ -232,7 +231,7 @@ impl PartitionSource for BrokenSequence {
         &DTYPE
     }
 
-    fn materialize(&self, idx: usize, _: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
+    fn materialize(&self, idx: usize, _: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
         if idx == 1 {
             vortex_bail!("failed second child");
         }
@@ -363,7 +362,7 @@ impl PartitionSource for BadBoundary {
     fn dtype(&self) -> &DType {
         &DTYPE
     }
-    fn materialize(&self, _: usize, _: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
+    fn materialize(&self, _: usize, _: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
         Ok(Arc::new(Plan::Empty {
             dtype: DTYPE.clone(),
         }))
@@ -404,7 +403,7 @@ impl PartitionSource for Unindexed {
         &DTYPE
     }
 
-    fn materialize(&self, idx: usize, _: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
+    fn materialize(&self, idx: usize, _: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
         match idx {
             0 => Ok(Arc::new(Plan::Leaf(Arc::new(ShapeLeaf(7))))),
             1 => Ok(Arc::new(Plan::Empty { dtype: DType::Null })),

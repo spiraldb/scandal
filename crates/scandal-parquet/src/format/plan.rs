@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use rustc_hash::FxHashSet;
 use scandal::compile::MembershipClause;
-use scandal::format::FilePlan;
-use scandal::format::ScanRequest;
+use scandal::format::ExpandedFile;
+use scandal::format::ExpansionRequest;
 use scandal::io::{ObjectId, ObjectIdentity};
 use scandal::plan::{ColMask, FieldMask, FieldPath, IoCx};
 use vortex_array::dtype::DType;
@@ -23,9 +23,9 @@ impl ParquetFile {
     /// Plans this query's scan of the file, registering it on `io`'s scheduler.
     pub(crate) async fn plan_file(
         &self,
-        request: &ScanRequest,
+        request: &ExpansionRequest,
         io: &mut IoCx<'_>,
-    ) -> VortexResult<FilePlan> {
+    ) -> VortexResult<ExpandedFile> {
         let object = io.bind_object(&self.object)?;
         self.plan_bound(object, request, io, None).await
     }
@@ -34,10 +34,10 @@ impl ParquetFile {
     pub(crate) async fn plan_bound(
         &self,
         object: ObjectId,
-        request: &ScanRequest,
+        request: &ExpansionRequest,
         io: &mut IoCx<'_>,
         identity: Option<ObjectIdentity>,
-    ) -> VortexResult<FilePlan> {
+    ) -> VortexResult<ExpandedFile> {
         let builder = self
             .builder(object, request)
             .with_object_identity_opt(identity.or_else(|| io.scheduler().object_identity(object)));
@@ -50,17 +50,16 @@ impl ParquetFile {
         })
     }
 
-    fn builder(&self, object: ObjectId, request: &ScanRequest) -> ParquetPlanBuilder {
+    fn builder(&self, object: ObjectId, request: &ExpansionRequest) -> ParquetPlanBuilder {
         let (needs, tuning) = (request.needs(), request.tuning());
-        let blueprint = request.blueprint();
         let one_zone = tuning.zone_aggregation || needs.ordered.is_some();
         let skip_runtime_zones = needs.dynamic_zone_cols.is_empty()
             && !one_zone
             && request.allows_open_pruning()
-            && !blueprint.is_aggregate();
+            && !request.is_scalar_aggregate();
         let mut builder = ParquetPlanBuilder::new(self.session.clone(), object)
             .with_membership_leaves(self.membership_leaves(request))
-            .with_probe_counters(request.index_probes.clone())
+            .with_probe_counters(request.index_probes().cloned())
             .with_projected_cols(self.open_cols(request))
             .with_expected_workers(tuning.expected_workers)
             .with_dict_pushdown_cols(dict_pushdown_cols(
@@ -93,7 +92,7 @@ impl ParquetFile {
     }
 
     /// The projected columns plus every column the needs ask zone evidence on.
-    pub(super) fn open_cols(&self, request: &ScanRequest) -> ColMask {
+    pub(super) fn open_cols(&self, request: &ExpansionRequest) -> ColMask {
         let total = request.physical_columns();
         let zone_cols = &request.needs().dynamic_zone_cols;
         if zone_cols.is_empty() {
@@ -120,7 +119,7 @@ impl ParquetFile {
 
     /// Bind keys once per file. Keeping a predicate for runtime evidence is
     /// independent of permission to compact rows while opening the file.
-    fn membership_leaves(&self, request: &ScanRequest) -> Vec<usize> {
+    fn membership_leaves(&self, request: &ExpansionRequest) -> Vec<usize> {
         let dynamic = request
             .needs()
             .dynamic_zone_cols
@@ -142,11 +141,11 @@ impl ParquetFile {
     fn deferred_pages(
         &self,
         builder: &ParquetPlanBuilder,
-        request: &ScanRequest,
+        request: &ExpansionRequest,
         groups: &[usize],
     ) -> Option<PageRefinement> {
         if request.requires_field_tables()
-            || request.blueprint().is_aggregate()
+            || request.is_scalar_aggregate()
             || builder.membership_leaves.is_empty()
         {
             return None;
@@ -165,9 +164,9 @@ impl ParquetFile {
         &self,
         builder: ParquetPlanBuilder,
         object: ObjectId,
-        request: &ScanRequest,
+        request: &ExpansionRequest,
         io: &mut IoCx<'_>,
-    ) -> VortexResult<(FilePlan, Option<Self>)> {
+    ) -> VortexResult<(ExpandedFile, Option<Self>)> {
         let prune = request.allows_open_pruning();
         let has_open_dyn = prune && request.has_open_dynamic_conjuncts();
         let metadata = &self.metadata;
@@ -263,7 +262,7 @@ impl ParquetFile {
             None
         };
         Ok((
-            FilePlan {
+            ExpandedFile {
                 plan,
                 static_zones_pruned,
                 dynamic_zones_pruned,
@@ -274,7 +273,7 @@ impl ParquetFile {
 
     /// Prefer newly read page indexes, falling back to the resident ones
     /// only for a plan of every row group in file order.
-    fn file_zones(&self, request: &ScanRequest, planned: Option<Self>) -> Option<Self> {
+    fn file_zones(&self, request: &ExpansionRequest, planned: Option<Self>) -> Option<Self> {
         if request.needs().finest_zones.is_empty() {
             return None;
         }

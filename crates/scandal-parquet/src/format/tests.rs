@@ -145,7 +145,7 @@ impl File {
                 expected_workers: 4,
                 ..ScanTuning::default()
             })
-            .into_request(scandal::compile::EvidenceEvaluator::default_session());
+            .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
         let scope = self.scheduler.scope();
         let mut session = scope.session();
         let mut io = IoCx::new(&scope, &mut session);
@@ -170,7 +170,7 @@ impl File {
                 random_access: true,
                 ..ScanTuning::default()
             })
-            .into_request(scandal::compile::EvidenceEvaluator::default_session());
+            .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
         let scope = self.scheduler.scope();
         let mut session = scope.session();
         let mut io = IoCx::new(&scope, &mut session);
@@ -224,7 +224,7 @@ fn expansion_exposes_page_answers_only_for_their_file_domain() -> VortexResult<(
                     finest_zones: vec![FieldId(0)],
                     ..ScanNeeds::default()
                 })
-                .into_request(scandal::compile::EvidenceEvaluator::default_session());
+                .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
             let scope = fixture.scheduler.scope();
             let mut session = scope.session();
             let mut io = IoCx::new(&scope, &mut session);

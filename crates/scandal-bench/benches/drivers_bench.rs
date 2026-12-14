@@ -761,7 +761,7 @@ async fn bench_semi_join_parquet(
                         finest_zones: vec![FieldId(0)],
                         ..ScanNeeds::default()
                     })
-                    .into_request(scandal::compile::EvidenceEvaluator::default_session());
+                    .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
                 let plan = file.expand(&request, &mut io_cx).await?;
                 Ok::<_, vortex::error::VortexError>((plan, spans))
             };
@@ -1140,7 +1140,7 @@ async fn bench_full_scan_parquet(
                         target_morsel_rows: Some(65_536),
                         ..ScanTuning::default()
                     })
-                    .into_request(scandal::compile::EvidenceEvaluator::default_session());
+                    .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
                 file.expand(&request, &mut io_cx).await
             };
             drive_generic_io_future(
@@ -2600,7 +2600,7 @@ async fn open_vortex_plan(
             target_morsel_rows,
             ..ScanTuning::default()
         })
-        .into_request(scandal::compile::EvidenceEvaluator::default_session());
+        .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
     let plan = node.expand(&request, io).await?;
     Ok((node.footer().clone(), plan))
 }

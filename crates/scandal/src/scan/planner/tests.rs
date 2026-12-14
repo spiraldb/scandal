@@ -1,11 +1,14 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 
+use crate::io::IoLimits;
+use crate::session::ScanV3SessionExt;
 use vortex_array::ExecutionCtx;
 use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
 use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 use vortex_expr::bound::and;
+use vortex_session::VortexSession;
 
 use super::fields::{FieldDemand, Projection};
 use super::fold::AggregateDemand;
@@ -13,8 +16,9 @@ use super::{EvidenceScope, Planner};
 use crate::compile::{Blueprint, EvidenceEvaluator};
 use crate::format::ScanSpec;
 use crate::plan::{
-    AggRequest, CompareOperator, ConjunctSatisfaction, EvidenceCost, IndexEvidence, LayoutOutput,
-    PredicateId, RowSet, col, dynamic, is_null, lit, lt,
+    AggRequest, CompareOperator, ConjunctSatisfaction, Emit, EvidenceCost, FieldPath,
+    IndexEvidence, LayoutOutput, PredicateId, RowSet, UnnestSpec, col, dynamic, is_null, lit, lt,
+    root,
 };
 use crate::scan::scheduling::Opportunity;
 use crate::scan::scheduling::{EvidenceAction, EvidenceSkip};
@@ -86,22 +90,19 @@ fn tightening_rebinds_a_previously_satisfied_conjunct() -> VortexResult<()> {
     let session = EvidenceEvaluator::default_session();
     let mut ctx = ExecutionCtx::new(session.clone());
     let mut planner = Planner::new(
-        Arc::new(
-            ScanSpec::new(Arc::clone(&bp))
-                .into_request(crate::compile::EvidenceEvaluator::default_session()),
-        ),
+        Arc::new(ScanSpec::new(Arc::clone(&bp)).for_execution(session)),
         session,
         &mut ctx,
     );
     // Partial proofs use the original row ordinals even when all rows
     // survive. Compaction would apply them to unrelated rows.
     let partial = [ConjunctSatisfaction::Partial(RowSet::from_range(3..6))];
-    let positioned = planner.lazy_scan_query(&dtype, &partial, false, &AggregateDemand::default());
+    let positioned = planner.subtree_request(&dtype, &partial, false, &AggregateDemand::default());
     assert!(!positioned.compaction_allowed());
     assert!(
         !planner
-            .lazy_scan_query(&dtype, &partial, false, &AggregateDemand::default())
-            .into_request()
+            .subtree_request(&dtype, &partial, false, &AggregateDemand::default())
+            .into_expansion_request()
             .allows_open_pruning()
     );
     let before = planner.proofs[0].clone().expect("dynamic comparison");
@@ -111,9 +112,9 @@ fn tightening_rebinds_a_previously_satisfied_conjunct() -> VortexResult<()> {
             .bind(0, conjunct, Some(&before), &sat)
             .is_none()
     );
-    let satisfied = planner.lazy_scan_query(&dtype, &sat, false, &AggregateDemand::default());
+    let satisfied = planner.subtree_request(&dtype, &sat, false, &AggregateDemand::default());
     assert!(satisfied.row_predicates().is_empty());
-    let child = satisfied.into_request();
+    let child = satisfied.into_expansion_request();
     assert!(child.open_conjuncts().is_empty());
     assert!(!child.has_open_dynamic_conjuncts());
 
@@ -141,8 +142,8 @@ fn tightening_rebinds_a_previously_satisfied_conjunct() -> VortexResult<()> {
             .is_none()
     );
     let rebound = planner
-        .lazy_scan_query(&dtype, &sat, false, &AggregateDemand::default())
-        .into_view();
+        .subtree_request(&dtype, &sat, false, &AggregateDemand::default())
+        .into_demand();
     let mut changes = Vec::new();
     planner.refresh(session, &mut ctx, |idx, generation| {
         changes.push((idx, generation))
@@ -159,8 +160,8 @@ fn tightening_rebinds_a_previously_satisfied_conjunct() -> VortexResult<()> {
     );
     assert_ne!(before.snap_eval, after.snap_eval);
     let child = planner
-        .lazy_scan_query(&dtype, &sat, false, &AggregateDemand::default())
-        .into_request();
+        .subtree_request(&dtype, &sat, false, &AggregateDemand::default())
+        .into_expansion_request();
     assert_eq!(child.open_conjuncts()[0].eval, after.snap_eval);
     assert!(child.open_conjuncts()[0].satisfy_proof.is_none());
     assert!(child.static_conjuncts().is_empty());
@@ -228,10 +229,7 @@ fn equal_length_residuals_retain_their_compiled_slots_across_updates() -> Vortex
     let session = EvidenceEvaluator::default_session();
     let mut ctx = ExecutionCtx::new(session.clone());
     let mut planner = Planner::new(
-        Arc::new(
-            ScanSpec::new(Arc::clone(&bp))
-                .into_request(crate::compile::EvidenceEvaluator::default_session()),
-        ),
+        Arc::new(ScanSpec::new(Arc::clone(&bp)).for_execution(session)),
         session,
         &mut ctx,
     );
@@ -241,8 +239,8 @@ fn equal_length_residuals_retain_their_compiled_slots_across_updates() -> Vortex
     static_only[slot] = ConjunctSatisfaction::AllAtGen(generation);
     let mut live_only = [ConjunctSatisfaction::None, ConjunctSatisfaction::None];
     live_only[1 - slot] = ConjunctSatisfaction::All;
-    let a = planner.lazy_scan_query(&dtype, &static_only, false, &AggregateDemand::default());
-    let b = planner.lazy_scan_query(&dtype, &live_only, true, &AggregateDemand::default());
+    let a = planner.subtree_request(&dtype, &static_only, false, &AggregateDemand::default());
+    let b = planner.subtree_request(&dtype, &live_only, true, &AggregateDemand::default());
     assert_eq!(a.row_predicates()[0].expression, fixed);
     assert_eq!(a.row_predicates()[0].id, PredicateId::Filter(1 - slot));
     assert_eq!(b.row_predicates()[0].id, PredicateId::Filter(slot));
@@ -251,17 +249,88 @@ fn equal_length_residuals_retain_their_compiled_slots_across_updates() -> Vortex
     // A cache lookup can delay expansion past the next dynamic update.
     cutoff.store(8, Ordering::Relaxed);
     let refreshed =
-        planner.lazy_scan_query(&dtype, &static_only, false, &AggregateDemand::default());
+        planner.subtree_request(&dtype, &static_only, false, &AggregateDemand::default());
     assert_eq!(refreshed.row_predicates().len(), 2);
     assert_ne!(refreshed.row_predicates()[slot].expression, previous);
-    let a = a.into_request();
-    let b = b.into_request();
+    let a = a.into_expansion_request();
+    let b = b.into_expansion_request();
     assert_eq!(a.static_conjuncts()[0].eval, fixed);
     assert!(!a.has_open_dynamic_conjuncts());
     assert!(b.static_conjuncts().is_empty());
     assert!(!b.allows_open_pruning());
     assert_eq!(b.open_conjuncts()[0].eval, previous);
-    assert_eq!(b.query_for(&dtype).row_predicates()[0].expression, previous);
+    assert_eq!(
+        b.demand_for(&dtype).row_predicates()[0].expression,
+        previous
+    );
     assert!(b.open_conjuncts()[0].satisfy_proof.is_none());
+    Ok(())
+}
+
+#[test]
+fn standalone_and_planner_capture_unnest_hints_at_different_boundaries() -> VortexResult<()> {
+    let elem = DType::Primitive(PType::I64, Nullability::NonNullable);
+    let list = DType::List(Arc::new(elem.clone()), Nullability::NonNullable);
+    let table = DType::Struct(
+        StructFields::new(FieldNames::from(["items"]), vec![list.clone()]),
+        Nullability::NonNullable,
+    );
+    let cutoff = Arc::new(AtomicI64::new(20));
+    let current = Arc::clone(&cutoff);
+    let filter = dynamic(
+        CompareOperator::Lt,
+        move || Scalar::from(current.load(Ordering::Relaxed)).into_value(),
+        elem.clone(),
+        true,
+        root(),
+    )
+    .bind(&elem)?;
+    let path = FieldPath::from_name("items");
+    let virtual_row =
+        UnnestSpec::virtual_row_dtype(&table, &path, crate::plan::UnnestNullHandling::Drop)?;
+    let unnest =
+        UnnestSpec::new(path, col("items").bind(&virtual_row)?).with_element_filter(filter);
+    let request = ScanSpec::new(Arc::new(Blueprint::compile_emit(
+        None,
+        Emit::unnest(unnest),
+    )));
+    let limits = IoLimits::new(1024, 2);
+    let session = VortexSession::empty().with_scan_io_limits(limits);
+    let standalone = request.for_expansion(&session);
+    let mut ctx = ExecutionCtx::new(session.clone());
+    let mut planner = Planner::new(
+        Arc::new(request.clone().for_execution(&session)),
+        &session,
+        &mut ctx,
+    );
+    let mut next = || {
+        planner
+            .subtree_request(&table, &[], false, &AggregateDemand::default())
+            .into_expansion_request()
+    };
+    let hints = |expansion: &crate::format::ExpansionRequest| {
+        let child = expansion.for_file(&table, false);
+        assert_eq!(child.session().scan_io_limits(), Some(limits));
+        let root = child.demand_for(&table);
+        assert!(root.emit().is_none());
+        assert!(!root.field_masks().is_empty());
+        let demand = root
+            .narrow_struct_field("items", &list)
+            .narrow_list_elements(&elem);
+        assert!(demand.row_predicates().is_empty());
+        assert!(!demand.compaction_allowed());
+        assert_eq!(demand.element_hints()[0].id, PredicateId::Unnest(0));
+        demand.element_hints()[0].expression.clone()
+    };
+    let first = next();
+    let before = hints(&first);
+    cutoff.store(5, Ordering::Relaxed);
+    // Derive standalone demand for the first time only after the update.
+    assert_eq!(hints(&standalone), before);
+    assert_eq!(hints(&first), before);
+    let after = hints(&next());
+    assert_ne!(after, before);
+    assert_eq!(hints(&request.for_expansion(&session)), after);
+    assert_eq!(hints(&standalone), before);
     Ok(())
 }

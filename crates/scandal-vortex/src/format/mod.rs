@@ -19,12 +19,11 @@ use futures::future::BoxFuture;
 use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
 use scandal::compile::CompiledConjunct;
-use scandal::format::FilePlan;
-use scandal::format::{FileFormat, ScanRequest, ZoneAnswerCache, ZoneAnswers, ZoneGrain};
+use scandal::format::ExpandedFile;
+use scandal::format::LayoutDemand;
+use scandal::format::{ExpansionRequest, FileFormat, ZoneAnswerCache, ZoneAnswers, ZoneGrain};
 use scandal::io::ObjectSpec;
-use scandal::plan::{
-    AggRequest, DeleteSource, FieldId, IoCx, MetadataRequest, ScanQuery, ValueBound,
-};
+use scandal::plan::{AggRequest, DeleteSource, FieldId, IoCx, MetadataRequest, ValueBound};
 use scandal::plan::{LazyLayout, LazyNode};
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
@@ -231,7 +230,7 @@ impl LazyNode for VortexFileNode {
 
     fn expand<'a>(
         &'a self,
-        request: &'a ScanRequest,
+        request: &'a ExpansionRequest,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<scandal::plan::Plan>>> {
         let planned = self.plan_for(request, io);
@@ -251,7 +250,7 @@ pub struct VortexScanParams<'a> {
     /// Columns whose per-zone statistics the plan must carry for dynamic filters.
     dynamic_zone_cols: &'a [FieldId],
     /// What to read and evaluate.
-    scan_query: Option<Arc<ScanQuery>>,
+    demand: Option<Arc<LayoutDemand>>,
     /// Preferred rows per morsel.
     target_morsel_rows: Option<u64>,
     /// Split morsels along the file's natural chunk boundaries.
@@ -267,9 +266,9 @@ pub struct VortexScanParams<'a> {
 
 impl<'a> VortexScanParams<'a> {
     /// The layout `request` asks for, resolving projections against `dtype` when the request
-    /// carries no [`ScanQuery`].
+    /// carries no [`LayoutDemand`].
     #[must_use]
-    pub fn for_request(request: &'a ScanRequest, dtype: &DType) -> Self {
+    pub fn for_request(request: &'a ExpansionRequest, dtype: &DType) -> Self {
         let (needs, tuning) = (request.needs(), request.tuning());
         let one_zone_per_morsel = request.ranks_dynamic_zones() || needs.ordered.is_some();
         let prune = request.allows_open_pruning();
@@ -282,7 +281,7 @@ impl<'a> VortexScanParams<'a> {
             open_conjuncts: if prune { request.open_conjuncts() } else { &[] },
             has_open_dynamic_conjuncts: prune && request.has_open_dynamic_conjuncts(),
             dynamic_zone_cols: &needs.dynamic_zone_cols,
-            scan_query: Some(request.query_for(dtype)),
+            demand: Some(request.demand_for(dtype)),
             target_morsel_rows: tuning.target_morsel_rows,
             prefer_natural_chunks: tuning.target_morsel_rows.is_none() && !one_zone_per_morsel,
             one_zone_per_morsel,
@@ -296,9 +295,9 @@ impl VortexFileNode {
     /// Plans the file for `request`, with what planning learned.
     fn plan_for<'a>(
         &'a self,
-        request: &'a ScanRequest,
+        request: &'a ExpansionRequest,
         io: &'a mut IoCx<'_>,
-    ) -> BoxFuture<'a, VortexResult<FilePlan>> {
+    ) -> BoxFuture<'a, VortexResult<ExpandedFile>> {
         async move {
             let object = io.bind_object(&self.object)?;
             let mut params = VortexScanParams::for_request(request, self.dtype());
@@ -313,9 +312,9 @@ impl VortexFileNode {
                 params.prefer_natural_chunks = false;
             }
             let (plan, dynamic_zones_pruned) = self.plan_scan(object, &params, io).await?;
-            let plan = FilePlan {
+            let plan = ExpandedFile {
                 dynamic_zones_pruned,
-                ..FilePlan::new(plan)
+                ..ExpandedFile::new(plan)
             };
             // Without open predicates the windows partition the file in order.
             if params.open_conjuncts.is_empty() {

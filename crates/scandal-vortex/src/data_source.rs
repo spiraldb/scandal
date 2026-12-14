@@ -30,7 +30,7 @@ use vortex_io::VortexReadAt;
 use vortex_scan::selection::Selection;
 use vortex_scan::{
     DataSource, DataSourceScan, DataSourceScanRef, Partition, PartitionRef, PartitionStream,
-    ScanRequest,
+    ScanRequest as VortexScanRequest,
 };
 use vortex_session::VortexSession;
 use vortex_utils::parallelism::get_available_parallelism;
@@ -144,7 +144,7 @@ impl VortexV3DataSource {
     /// The Blueprint determines the batch schema for every partition.
     pub fn scan_with_emit(
         &self,
-        scan_request: ScanRequest,
+        scan_request: VortexScanRequest,
         emit: Emit,
     ) -> VortexResult<DataSourceScanRef> {
         let bound_filter = scan_request
@@ -323,7 +323,7 @@ impl DataSource for VortexV3DataSource {
         Precision::Exact(total)
     }
 
-    async fn scan(&self, scan_request: ScanRequest) -> VortexResult<DataSourceScanRef> {
+    async fn scan(&self, scan_request: VortexScanRequest) -> VortexResult<DataSourceScanRef> {
         let bound_projection = scan_request
             .projection
             .bind(&self.dtype)?

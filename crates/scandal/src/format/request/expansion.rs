@@ -6,29 +6,29 @@ use std::sync::Arc;
 
 use vortex_array::dtype::{DType, FieldMask};
 
-use super::{OpenPredicates, ScanRequest};
+use super::{ExpansionRequest, OpenPredicates};
 use crate::compile::blueprint::ResidualConjuncts;
-use crate::plan::ScanQuery;
+use crate::format::LayoutDemand;
 
-/// The planner caches one full view per schema and generation. Narrowing
+/// The planner caches full demand per schema and generation. Narrowing
 /// selects compiled slots from this snapshot without observing live inputs.
 #[derive(Debug)]
-pub(crate) struct Expansion {
-    source: Arc<ScanRequest>,
-    query: Arc<ScanQuery>,
+pub(crate) struct OpenSnapshot {
+    source: Arc<ExpansionRequest>,
+    demand: Arc<LayoutDemand>,
 }
 
-impl Expansion {
-    pub(crate) fn snapshot(request: &ScanRequest, dtype: &DType) -> Self {
+impl OpenSnapshot {
+    pub(crate) fn snapshot(request: &ExpansionRequest, dtype: &DType) -> Self {
         let mut source = request.clone();
         // Keep the schema that gave these masks their ordinals. A file
         // projection replaces it with its physical schema before opening.
         source.spec.table_dtype.get_or_insert_with(|| dtype.clone());
         source.open = OpenPredicates::snapshot(&source.spec.blueprint, request.session());
-        let query = source.root_demand(dtype);
+        let demand = source.root_demand(dtype);
         Self {
             source: Arc::new(source),
-            query: Arc::new(query),
+            demand: Arc::new(demand),
         }
     }
 
@@ -36,65 +36,69 @@ impl Expansion {
         self.source.spec.table_dtype.as_ref().unwrap_or(physical)
     }
 
-    pub(crate) fn residual(&self, proofs: &ResidualConjuncts<'_>, restricted: bool) -> Region {
-        let mut view = Arc::clone(&self.query);
+    pub(crate) fn residual(
+        &self,
+        proofs: &ResidualConjuncts<'_>,
+        restricted: bool,
+    ) -> SubtreeRequest {
+        let mut demand = Arc::clone(&self.demand);
         if proofs.has_discharged() {
-            Arc::make_mut(&mut view).retain_slots(proofs.remaining());
+            Arc::make_mut(&mut demand).retain_slots(proofs.remaining());
         }
-        if restricted && (!view.has_opaque_filters() || view.compaction_allowed()) {
-            view = Arc::new(Arc::unwrap_or_clone(view).with_row_restriction());
+        if restricted && (!demand.has_opaque_filters() || demand.compaction_allowed()) {
+            demand = Arc::new(Arc::unwrap_or_clone(demand).with_row_restriction());
         }
-        Region {
+        SubtreeRequest {
             source: Arc::clone(&self.source),
-            view,
+            demand,
         }
     }
 }
 
-/// The read-only view is sufficient for synchronous materialization. Keep
+/// The read-only demand is sufficient for synchronous materialization. Keep
 /// the proof binding alongside it while an asynchronous open is pending.
 #[derive(Debug)]
-pub(crate) struct Region {
-    source: Arc<ScanRequest>,
-    view: Arc<ScanQuery>,
+pub(crate) struct SubtreeRequest {
+    source: Arc<ExpansionRequest>,
+    demand: Arc<LayoutDemand>,
 }
 
-impl Deref for Region {
-    type Target = ScanQuery;
+impl Deref for SubtreeRequest {
+    type Target = LayoutDemand;
 
-    fn deref(&self) -> &ScanQuery {
-        &self.view
+    fn deref(&self) -> &LayoutDemand {
+        &self.demand
     }
 }
 
-impl Region {
+impl SubtreeRequest {
     pub(crate) fn retain_aggregates(&mut self, slots: Vec<usize>, masks: Vec<FieldMask>) {
-        Arc::make_mut(&mut self.view).retain_aggregates(slots, masks);
+        Arc::make_mut(&mut self.demand).retain_aggregates(slots, masks);
     }
 
-    pub(crate) fn into_view(self) -> Arc<ScanQuery> {
-        self.view
+    pub(crate) fn into_demand(self) -> Arc<LayoutDemand> {
+        self.demand
     }
 
-    pub(crate) fn into_request(self) -> ScanRequest {
+    pub(crate) fn into_expansion_request(self) -> ExpansionRequest {
         let mut request = Arc::unwrap_or_clone(self.source);
         // Only residual views need a proof subset. Keep each supplied
         // expression paired with its original compiled identity.
-        let predicates = self.view.row_predicates();
+        let predicates = self.demand.row_predicates();
         if predicates.len() != request.open_conjuncts().len() {
             request.open = Some(OpenPredicates::residual(&request, predicates));
         }
-        request.region = Some(self.view);
+        request.demand = Some(self.demand);
         request
     }
 }
 
-impl ScanRequest {
+impl ExpansionRequest {
     /// A parent window retains its row coordinates and its delete vector.
     pub(crate) fn for_window(&self, dtype: &DType) -> Self {
         let mut child = self.clone().after_file_expansion();
-        child.region = Some(Arc::new(
-            Arc::unwrap_or_clone(self.query_for(dtype)).with_row_restriction(),
+        child.demand = Some(Arc::new(
+            Arc::unwrap_or_clone(self.demand_for(dtype)).with_row_restriction(),
         ));
         child.spec.needs.row_address = true;
         child
@@ -105,12 +109,12 @@ impl ScanRequest {
     #[must_use]
     pub fn for_file(&self, dtype: &DType, has_deletes: bool) -> Self {
         let mut child = self.clone().after_file_expansion();
-        let query = self.query_for(dtype);
-        child.region = Some(if has_deletes {
+        let demand = self.demand_for(dtype);
+        child.demand = Some(if has_deletes {
             child.open = Some(Arc::new(OpenPredicates::default()));
-            Arc::new(query.masked_child())
+            Arc::new(demand.masked_child())
         } else {
-            query
+            demand
         });
         child
     }

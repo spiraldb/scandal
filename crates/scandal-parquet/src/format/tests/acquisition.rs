@@ -298,7 +298,7 @@ fn trial(bytes: &Bytes, policy: EvidencePolicy, count: bool) -> VortexResult<()>
         ColMask::from_indices(vec![FieldId(1)]),
     )?;
     let spec = ScanSpec::new(Arc::new(blueprint));
-    let mut request = spec.clone().into_request(&ParquetSession::new());
+    let mut request = spec.for_expansion(&ParquetSession::new());
     let counters = Arc::new(IndexProbeCounters::default());
     if count {
         request = request.with_index_probes(Arc::clone(&counters));

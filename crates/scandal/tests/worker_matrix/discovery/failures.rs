@@ -4,9 +4,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use futures::future::BoxFuture;
+use scandal::format::LayoutDemand;
 use scandal::format::{Directory, FileFormat};
 use scandal::io::{ByteRead, IoLimits, IoScheduler, ObjectSpec, ReadResult, ReadTarget};
-use scandal::plan::{IoCx, LazyNode, PartitionSource, Plan, ScanQuery};
+use scandal::plan::{IoCx, LazyNode, PartitionSource, Plan};
 use scandal::scan::WorkerStep;
 use vortex_array::ExecutionCtx;
 use vortex_array::arrays::PrimitiveArray;
@@ -56,9 +57,9 @@ impl PartitionSource for QueryBound {
         &ID
     }
 
-    fn materialize(&self, idx: usize, query: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
-        assert_eq!(idx, 0, "materialized a query-bound child ahead of LIMIT");
-        assert_eq!(query.expect("dynamic snapshot").row_predicates().len(), 1);
+    fn materialize(&self, idx: usize, demand: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
+        assert_eq!(idx, 0, "materialized a demand-bound child ahead of LIMIT");
+        assert_eq!(demand.expect("dynamic snapshot").row_predicates().len(), 1);
         Ok(Arc::new(Plan::Lazy(Arc::<File>::clone(&self.0))))
     }
 }

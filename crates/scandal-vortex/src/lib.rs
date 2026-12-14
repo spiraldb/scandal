@@ -125,7 +125,6 @@ pub use registry::{
     DecodedSegmentCache, DecodedZoneStatsCache, DictCacheKey, VortexLayoutLowerer, VortexLowerCx,
     VortexLowererRegistry, VortexSharedState,
 };
-pub use scandal::{ScanQuery, ScanQuery as VortexScanQuery};
 #[cfg(feature = "probe")]
 pub use sorted_probe::{
     VortexCompositeSortedProbeExt, VortexSemiJoinZones, VortexSortedProbeExt, VortexZoneMetaFetch,

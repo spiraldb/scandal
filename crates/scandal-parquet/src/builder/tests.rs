@@ -82,7 +82,7 @@ fn sparse_groups_keep_file_deletes_across_page_windows() -> VortexResult<()> {
             ..ScanTuning::default()
         })
         .with_deletes(Arc::<ResolvedKeepDeleteSource>::clone(&deletes))
-        .into_request(scandal::compile::EvidenceEvaluator::default_session());
+        .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
     let (planned, _, _) = run_sans_io(&scheduler, &bytes, file.plan_file(&request, &mut io))?;
     let Plan::RowSequence(RowSequence::OnDemand(groups)) = planned.plan.as_ref() else {
         vortex_bail!("expected lazy row groups after footer pruning");
@@ -127,7 +127,7 @@ fn sparse_groups_keep_file_deletes_across_page_windows() -> VortexResult<()> {
         Some(page_filter),
         ColMask::all(),
     )?))
-    .into_request(scandal::compile::EvidenceEvaluator::default_session());
+    .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
     let object_id = scheduler.register(object);
     let selected = ParquetPlanBuilder::with_default_session(object_id)
         .with_surviving_row_groups(vec![1, 3])

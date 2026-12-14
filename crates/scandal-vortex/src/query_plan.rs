@@ -15,11 +15,12 @@ use futures::future::BoxFuture;
 use rustc_hash::{FxHashMap, FxHashSet};
 use scandal::cache::PlanCacheIdentity;
 use scandal::compile::Blueprint;
+use scandal::format::LayoutDemand;
 use scandal::io::{ByteRead, IoIntent, IoRequest, ObjectId, ObjectIdentity, ReadTarget};
 use scandal::kernel::RowSet;
 use scandal::plan::{
     AggRequest, Field, FieldId, FieldMask, FieldMaskOps, IoCx, LazyLayout, LazyNode,
-    MetadataRequest, Plan, RowRestriction, ScanQuery, ValueBound, ZoneSelection, ZoneSource,
+    MetadataRequest, Plan, RowRestriction, ValueBound, ZoneSelection, ZoneSource,
 };
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
@@ -123,28 +124,28 @@ impl VortexLowerCx {
     pub(crate) fn lower_selected(
         self,
         layout: &LayoutRef,
-        query: Arc<ScanQuery>,
+        demand: Arc<LayoutDemand>,
         row_range: Option<Range<u64>>,
         selection: WindowSelection,
         shared_state: Arc<VortexSharedState>,
     ) -> VortexResult<Arc<Plan>> {
-        if matches!(selection, WindowSelection::Empty) || query.is_empty() {
+        if matches!(selection, WindowSelection::Empty) || demand.is_empty() {
             return Ok(Arc::new(Plan::Empty {
                 dtype: layout.dtype().clone(),
             }));
         }
         let window = row_range.filter(|r| r.start != 0 || r.end < layout.row_count());
-        let query = if window.is_some() || !selection.is_all() {
-            Arc::new(Arc::unwrap_or_clone(query).with_row_restriction())
+        let demand = if window.is_some() || !selection.is_all() {
+            Arc::new(Arc::unwrap_or_clone(demand).with_row_restriction())
         } else {
-            query
+            demand
         };
-        let cols = FieldMaskOps::resolve_struct_indices(layout.dtype(), query.field_masks());
+        let cols = FieldMaskOps::resolve_struct_indices(layout.dtype(), demand.field_masks());
         let split_cols = (!cols.is_empty()).then(|| cols.into_iter().map(FieldId).collect());
         let cx = self
             .with_target_morsel_rows(None)
             .with_split_cols(split_cols)
-            .with_scan_query(Some(query))
+            .with_demand(Some(demand))
             .with_window_and_state(window, shared_state);
         let data = cx.lower(layout)?;
         Ok(match selection {
@@ -586,7 +587,7 @@ impl VortexLazyTableFile {
         &self,
         footer: &Footer,
         preloaded: FxHashMap<u32, BufferHandle>,
-        query: Arc<ScanQuery>,
+        demand: Arc<LayoutDemand>,
     ) -> VortexResult<Arc<Plan>> {
         if footer.dtype() != &self.dtype {
             vortex_bail!(
@@ -601,7 +602,7 @@ impl VortexLazyTableFile {
         });
         let selection = window_selection(&self.selection, &active_range);
         let whole = active_range == (0..file_rows) && selection.is_all();
-        let needs_evidence = query.needs_evidence();
+        let needs_evidence = demand.needs_evidence();
 
         let shared_state = if let Some(shared) = &self.shared_state {
             shared.insert_preloaded_for_object(self.object_id, preloaded);
@@ -628,7 +629,7 @@ impl VortexLazyTableFile {
         .with_object_identity(self.physical_identity())
         .lower_selected(
             footer.layout(),
-            query,
+            demand,
             Some(active_range),
             selection,
             shared_state,
@@ -742,7 +743,7 @@ impl LazyNode for VortexLazyTableFile {
 
     fn expand<'a>(
         &'a self,
-        request: &'a scandal::format::ScanRequest,
+        request: &'a scandal::format::ExpansionRequest,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         if request.deletes().is_some() {
@@ -752,14 +753,14 @@ impl LazyNode for VortexLazyTableFile {
                 )
             });
         }
-        let query = request.query_for(self.dtype());
-        if query.is_empty() {
+        let demand = request.demand_for(self.dtype());
+        if demand.is_empty() {
             let dtype = self.dtype.clone();
             return Box::pin(async move { Ok(Arc::new(Plan::Empty { dtype })) });
         }
         if let Some(footer) = self.cached_footer.clone() {
             return Box::pin(async move {
-                self.lower_opened_footer(&footer, FxHashMap::default(), query)
+                self.lower_opened_footer(&footer, FxHashMap::default(), demand)
             });
         }
         Box::pin(async move {
@@ -774,7 +775,7 @@ impl LazyNode for VortexLazyTableFile {
             if let Some(hook) = &self.on_footer {
                 hook(&footer);
             }
-            self.lower_opened_footer(&footer, preloaded, query)
+            self.lower_opened_footer(&footer, preloaded, demand)
         })
     }
 }
@@ -819,7 +820,7 @@ mod tests {
     use vortex_layout::session::LayoutSession;
     use vortex_scan::selection::Selection;
     use vortex_scan::strict_sorted_buffer::StrictSortedBuffer;
-    use vortex_scan::{DataSource, ScanRequest};
+    use vortex_scan::{DataSource, ScanRequest as VortexScanRequest};
     use vortex_session::VortexSession;
 
     use super::{VortexLazyTableFile, VortexLowerCx, WindowSelection, window_selection};
@@ -877,12 +878,12 @@ mod tests {
                     (7, "value", vec![107_i64]),
                     (7, "key", vec![7]),
                 ] {
-                    let request = ScanRequest {
+                    let request = VortexScanRequest {
                         ordered,
                         filter: Some(eq(col("key"), lit(key))),
                         projection: col(column),
                         split_concurrency: std::num::NonZeroUsize::new(2),
-                        ..ScanRequest::default()
+                        ..VortexScanRequest::default()
                     };
                     let scan = source.scan(request).await?;
                     let dtype = scan.dtype().clone();
@@ -983,9 +984,8 @@ mod tests {
                     .lower_selected(
                         vxf.footer().layout(),
                         request
-                            .clone()
-                            .into_request(scandal::compile::EvidenceEvaluator::default_session())
-                            .query_for(&root_dt),
+                            .for_expansion(scandal::compile::EvidenceEvaluator::default_session())
+                            .demand_for(&root_dt),
                         None,
                         WindowSelection::All,
                         shared_state,

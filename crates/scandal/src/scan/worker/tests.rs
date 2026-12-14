@@ -31,7 +31,8 @@ use vortex_functions::byte_length::ByteLength;
 use vortex_functions::expr::byte_length;
 
 use crate::compile::{Blueprint, EvidenceEvaluator, ZoneStats};
-use crate::format::{ScanRequest, ScanSpec};
+use crate::format::LayoutDemand;
+use crate::format::{ExpansionRequest, ScanSpec};
 use crate::io::{
     ByteRead, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec,
     PhysicalRead, Priority, ReadBatchBuilder, ReadResult, ReadTarget,
@@ -43,7 +44,7 @@ use crate::plan::{
     DynamicExpression, DynamicExpressionOptions, DynamicExpressionSource, Emit, EvalCx,
     EvidenceCost, Field, FieldId, FieldMask, FieldMaskOps, FieldPath, FieldTable, IndexEvidence,
     IoCx, LazyLayout, LazyNode, LeafNode, PartitionIndex, PartitionSource, Plan, ReadBuffers,
-    RowSet, ScalarFnExprExt, ScalarFnVTable, ScanQuery, SecondaryIndex, SeekGranularity, ShareId,
+    RowSet, ScalarFnExprExt, ScalarFnVTable, SecondaryIndex, SeekGranularity, ShareId,
     UnnestNullHandling, UnnestSpec, ZoneBounds, ZoneSelection, ZoneSource, and, cast, col, dynamic,
     eq, get_item, gt, gt_eq, is_null, lit, lt, lt_eq, not_eq, or, pack, root,
 };
@@ -441,7 +442,7 @@ impl LazyNode for EphemeralDictLazyNode {
 
     fn expand<'a>(
         &'a self,
-        _request: &'a crate::format::ScanRequest,
+        _request: &'a crate::format::ExpansionRequest,
         _io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         // Even morsels: code 0 == "AIR", code 1 == "RAIL".
@@ -570,7 +571,7 @@ impl LazyNode for IoBlockingLazy {
 
     fn expand<'a>(
         &'a self,
-        _request: &'a crate::format::ScanRequest,
+        _request: &'a crate::format::ExpansionRequest,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         self.expand_values(io, [10, 20])
@@ -1055,7 +1056,7 @@ fn decoupled_poll_overlaps_next_lazy_file_footer_before_current_file_cpu_decode(
 
         fn expand<'a>(
             &'a self,
-            _request: &'a crate::format::ScanRequest,
+            _request: &'a crate::format::ExpansionRequest,
             io: &'a mut IoCx<'_>,
         ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
             let target = ReadTarget::new(self.object, ByteRead::range(self.footer_offset, 16));
@@ -2272,12 +2273,12 @@ impl LazyNode for QueryRecordingLazyFile {
 
     fn expand<'a>(
         &'a self,
-        request: &'a crate::format::ScanRequest,
+        request: &'a crate::format::ExpansionRequest,
         _io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
-        let query = &*request.query_for(self.dtype());
+        let demand = &*request.demand_for(self.dtype());
         self.recorded_filters.lock().push(
-            query
+            demand
                 .row_predicates()
                 .iter()
                 .map(|p| p.expression.clone())
@@ -2288,7 +2289,7 @@ impl LazyNode for QueryRecordingLazyFile {
 }
 
 #[test]
-fn dynamic_expression_arbitrary_shape_refreshes_zone_proofs_and_lazy_scan_query() -> VortexResult<()>
+fn dynamic_expression_arbitrary_shape_refreshes_zone_proofs_and_subtree_request() -> VortexResult<()>
 {
     let st_dt = DType::Struct(
         StructFields::new(
@@ -2418,7 +2419,7 @@ fn dynamic_expression_arbitrary_shape_refreshes_zone_proofs_and_lazy_scan_query(
 
     // 3. Evolve DynamicExpression to `lit(false)` (gen=2):
     //    File 2's already-queued FilterStep short-circuits at 0 leaf decodes, AND unopened File 3
-    //    expands at gen=2 receiving `lit(false)` in `ScanQuery` and pruning all 4 zones dynamically!
+    //    expands at gen=2 receiving `lit(false)` in `LayoutDemand` and pruning all 4 zones dynamically!
     let decodes_before_gen2 = leaf_decodes.load(Ordering::Relaxed);
     *source.mode.lock() = 2;
     source.generation.store(2, Ordering::Release);
@@ -2442,7 +2443,7 @@ fn dynamic_expression_arbitrary_shape_refreshes_zone_proofs_and_lazy_scan_query(
     );
     assert_eq!(worker.stats().zones_pruned_dynamic, 10);
 
-    // Verify `LazyNode::expand_query` received live concrete snapshots (NOT opaque DynamicExpression)!
+    // Verify `LazyNode::expand` received live concrete snapshots (NOT opaque DynamicExpression)!
     let recorded = recorded_filters.lock();
     assert_eq!(recorded.len(), 4);
     assert_eq!(recorded[0], vec![lit(true).bind(&st_dt)?]);

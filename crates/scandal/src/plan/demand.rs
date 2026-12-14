@@ -86,7 +86,7 @@ pub enum LayoutOutput {
 /// derived from an execution or narrowed from an existing view. It cannot
 /// start a scan or authorize discharging a predicate at its parent.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ScanQuery {
+pub struct LayoutDemand {
     predicates: Arc<[LayoutPredicate]>,
     output: LayoutOutput,
     /// None is the identity mapping in compiled order.
@@ -97,7 +97,7 @@ pub struct ScanQuery {
     coordinates: Coordinates,
 }
 
-impl ScanQuery {
+impl LayoutDemand {
     /// Row predicates never include a condition on a list witness.
     #[must_use]
     pub fn row_predicates(&self) -> &[LayoutPredicate] {
@@ -182,22 +182,18 @@ impl ScanQuery {
         blueprint: &Blueprint,
         root_dtype: &DType,
         snapshot: &[CompiledConjunct],
+        elements: Option<Arc<[LayoutPredicate]>>,
     ) -> Self {
-        let unnest = match (blueprint.emit(), blueprint.compiled_unnest()) {
-            (Emit::Unnest(spec), Some(compiled)) if !compiled.elem_conjuncts.is_empty() => {
-                let predicates = compiled
-                    .elem_conjuncts
-                    .iter()
-                    .enumerate()
-                    .map(|(slot, c)| LayoutPredicate {
-                        id: PredicateId::Unnest(slot),
-                        expression: Blueprint::snapshot_dynamic_expr(&c.eval),
-                    })
-                    .collect();
-                Some((spec.list_path.clone(), predicates))
-            }
-            _ => None,
-        };
+        // A live UNNEST can change after a format captures this demand.
+        // Hand out original input masks and only the frozen pruning hints.
+        // A constant snapshot must never shrink element dependencies.
+        let live_output = blueprint
+            .compiled_unnest()
+            .is_some_and(|u| u.updates().next().is_some());
+        let unnest = blueprint
+            .unnest_spec()
+            .zip(elements)
+            .map(|(spec, predicates)| (spec.list_path.clone(), predicates));
         Self {
             predicates: snapshot
                 .iter()
@@ -208,11 +204,15 @@ impl ScanQuery {
                 })
                 .collect(),
             aggregate_slots: None,
-            output: LayoutOutput::Evaluate(Arc::clone(&blueprint.emit)),
+            output: if live_output {
+                LayoutOutput::Inputs
+            } else {
+                LayoutOutput::Evaluate(Arc::clone(&blueprint.emit))
+            },
             field_masks: blueprint.masks.total_cols.to_field_masks(root_dtype).into(),
             // A live predicate may tighten after lowering, even if a proof
             // currently discharges it. Its original inputs must survive.
-            has_opaque_filters: blueprint.dyn_updates().iter().any(Option::is_some),
+            has_opaque_filters: live_output || blueprint.dyn_updates().iter().any(Option::is_some),
             unnest,
             coordinates: Coordinates::Rows,
         }
@@ -1219,12 +1219,12 @@ mod tests {
         .with_element_filter(elem_filter.clone())
         .with_post_filter(post_filter)
         .with_null_handling(UnnestNullHandling::Drop);
-        let query = ScanSpec::new(Arc::new(Blueprint::compile_emit(None, Emit::unnest(spec))))
-            .into_request(crate::compile::EvidenceEvaluator::default_session())
-            .query_for(&root_dt);
-        assert!(!query.emit().expect("emit").is_reduction());
+        let demand = ScanSpec::new(Arc::new(Blueprint::compile_emit(None, Emit::unnest(spec))))
+            .for_expansion(crate::compile::EvidenceEvaluator::default_session())
+            .demand_for(&root_dt);
+        assert!(!demand.emit().expect("emit").is_reduction());
 
-        let narrowed = query.narrow_struct_field("nested", &nested_dt);
+        let narrowed = demand.narrow_struct_field("nested", &nested_dt);
         // Must lower to `Emit::Project` (NOT mutilated `Emit::Unnest` dropping `post_filter`)
         // AND retain both `items` (from projection) and `gate` (from `post_filter`) while pruning `unused`!
         let Some(Emit::Project(child_proj)) = narrowed.emit() else {
@@ -1248,13 +1248,13 @@ mod tests {
         );
 
         // Stepping further into `items` -> `narrow_list_elements_for_layout` MUST still deliver
-        // `element_filter` into `elem_query.filters` for element zone pruning!
-        let elem_query = narrowed
+        // `element_filter` into `elem_demand.filters` for element zone pruning!
+        let elem_demand = narrowed
             .narrow_struct_field("items", &list_dt)
             .narrow_list_elements_for_layout(&elem_dt, true);
-        assert!(elem_query.row_predicates().is_empty());
-        assert_eq!(elem_query.element_hints()[0].expression, elem_filter);
-        assert!(elem_query.has_opaque_filters);
+        assert!(elem_demand.row_predicates().is_empty());
+        assert_eq!(elem_demand.element_hints()[0].expression, elem_filter);
+        assert!(elem_demand.has_opaque_filters);
         Ok(())
     }
 

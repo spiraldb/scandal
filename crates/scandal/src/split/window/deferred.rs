@@ -9,7 +9,7 @@ use vortex_array::dtype::DType;
 use vortex_error::{VortexResult, vortex_bail};
 
 use super::WindowedPlan;
-use crate::format::ScanRequest;
+use crate::format::ExpansionRequest;
 use crate::plan::{FieldMask, IoCx, LazyLayout, LazyNode, NestedNode, Plan, RowSet};
 
 #[derive(Debug)]
@@ -62,7 +62,7 @@ impl LazyNode for Window<dyn LazyNode> {
 
     fn expand<'a>(
         &'a self,
-        request: &'a ScanRequest,
+        request: &'a ExpansionRequest,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         Box::pin(async move {

@@ -24,9 +24,10 @@ use vortex_scan::plan::Zoned as ScanZonedPlan;
 use vortex_session::VortexSession;
 
 use scandal::compile::ZoneStats;
+use scandal::format::LayoutDemand;
 use scandal::io::ObjectId;
 use scandal::morsel::CanonicalSlots;
-use scandal::plan::{FieldId, FieldMask, PinnedArcKey, Plan, ScanQuery, ShareId};
+use scandal::plan::{FieldId, FieldMask, PinnedArcKey, Plan, ShareId};
 
 use super::leaf::FlatLowerer;
 use super::list_pack::{ListLowerer, ListViewLowerer};
@@ -471,7 +472,7 @@ type CachedMorselWindowsEntry = (
     Option<Box<[FieldMask]>>,
     Arc<[Range<u64>]>,
 );
-type CachedListElementsEntry = (LayoutRef, Option<Arc<ScanQuery>>, Weak<Plan>);
+type CachedListElementsEntry = (LayoutRef, Option<Arc<LayoutDemand>>, Weak<Plan>);
 type CachedZonedAggFnsEntry = (LayoutRef, Arc<[AggregateFnRef]>);
 
 /// Concurrent cache of decoded `ZonedLayout` statistics tables and extracted [`ZoneStats`]
@@ -863,17 +864,17 @@ impl VortexSharedState {
     where
         F: FnOnce() -> VortexResult<Arc<Plan>>,
     {
-        self.get_or_try_insert_list_elements_with_query(elements_layout, object_id, None, build)
+        self.get_or_try_insert_list_elements_with_demand(elements_layout, object_id, None, build)
     }
 
-    /// Memoizes a lowered `ListLayout` elements `Plan` scoped by its narrowed [`ScanQuery`]
+    /// Memoizes a lowered `ListLayout` elements `Plan` scoped by its narrowed [`LayoutDemand`]
     /// so morsels of the same query share one lowered element tree while distinct queries sharing
     /// a [`VortexSharedState`] never observe stale element pruning.
-    pub fn get_or_try_insert_list_elements_with_query<F>(
+    pub fn get_or_try_insert_list_elements_with_demand<F>(
         &self,
         elements_layout: &LayoutRef,
         object_id: ObjectId,
-        scan_query: Option<&Arc<ScanQuery>>,
+        demand: Option<&Arc<LayoutDemand>>,
         build: F,
     ) -> VortexResult<Arc<Plan>>
     where
@@ -886,11 +887,10 @@ impl VortexSharedState {
         // A field table owns its shared state. Retaining its plan here
         // would keep the entire execution alive. Share only live children
         // and retain at most one generation per physical element layout.
-        let active = |(layout, query, plan): &CachedListElementsEntry| {
-            (Arc::ptr_eq(layout, elements_layout)
-                && query.as_deref() == scan_query.map(Arc::as_ref))
-            .then(|| plan.upgrade())
-            .flatten()
+        let active = |(layout, cached, plan): &CachedListElementsEntry| {
+            (Arc::ptr_eq(layout, elements_layout) && cached.as_deref() == demand.map(Arc::as_ref))
+                .then(|| plan.upgrade())
+                .flatten()
         };
         if let Some(plan) = self.list_elements.read().get(&key).and_then(active) {
             return Ok(plan);
@@ -904,7 +904,7 @@ impl VortexSharedState {
             key,
             (
                 Arc::clone(elements_layout),
-                scan_query.cloned(),
+                demand.cloned(),
                 Arc::downgrade(&built),
             ),
         );
@@ -1097,7 +1097,7 @@ pub struct VortexLowerCx {
     is_exhaustive_morsel_split: bool,
     skip_zone_evidence: bool,
     split_cols: Option<Arc<[FieldId]>>,
-    scan_query: Option<Arc<ScanQuery>>,
+    demand: Option<Arc<LayoutDemand>>,
     object_identity: Option<scandal::io::ObjectIdentity>,
     shared_state: Arc<VortexSharedState>,
 }
@@ -1107,7 +1107,7 @@ impl fmt::Debug for VortexLowerCx {
         f.debug_struct("VortexLowerCx")
             .field("object_id", &self.object_id)
             .field("row_window", &self.row_window)
-            .field("has_scan_query", &self.scan_query.is_some())
+            .field("has_demand", &self.demand.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -1138,7 +1138,7 @@ impl VortexLowerCx {
             is_exhaustive_morsel_split: false,
             skip_zone_evidence: false,
             split_cols: None,
-            scan_query: None,
+            demand: None,
             object_identity: None,
             shared_state: Arc::new(VortexSharedState::new()),
         }
@@ -1161,24 +1161,24 @@ impl VortexLowerCx {
         self.object_identity.as_ref()
     }
 
-    /// Attaches an optional narrowed [`ScanQuery`] (`row_predicates`, `LayoutOutput`, and
+    /// Attaches an optional narrowed [`LayoutDemand`] (`row_predicates`, `LayoutOutput`, and
     /// `field_masks`) scoped to the layout currently being lowered.
     #[must_use]
-    pub(crate) fn with_scan_query(mut self, query: Option<Arc<ScanQuery>>) -> Self {
-        self.scan_query = query;
+    pub(crate) fn with_demand(mut self, demand: Option<Arc<LayoutDemand>>) -> Self {
+        self.demand = demand;
         self
     }
 
-    /// Returns the optional [`ScanQuery`] narrowed to the current layout subtree.
+    /// Returns the optional [`LayoutDemand`] narrowed to the current layout subtree.
     #[must_use]
-    pub fn scan_query(&self) -> Option<&ScanQuery> {
-        self.scan_query.as_deref()
+    pub fn demand(&self) -> Option<&LayoutDemand> {
+        self.demand.as_deref()
     }
 
-    /// Returns the `Arc`-wrapped [`ScanQuery`] if configured on this context.
+    /// Returns the `Arc`-wrapped [`LayoutDemand`] if configured on this context.
     #[must_use]
-    pub const fn scan_query_arc(&self) -> Option<&Arc<ScanQuery>> {
-        self.scan_query.as_ref()
+    pub const fn demand_arc(&self) -> Option<&Arc<LayoutDemand>> {
+        self.demand.as_ref()
     }
 
     /// Configures the top-level columns whose chunk boundaries drive `StructLowerer` partitioning
@@ -1246,7 +1246,7 @@ impl VortexLowerCx {
     /// same region decides evidence demand in both Vortex entry points.
     #[must_use]
     pub fn should_skip_zone_evidence(&self) -> bool {
-        self.skip_zone_evidence || self.scan_query().is_some_and(|q| !q.needs_evidence())
+        self.skip_zone_evidence || self.demand().is_some_and(|q| !q.needs_evidence())
     }
 
     /// Attaches an optional `[lo..hi)` row window and shared state for morsel-partitioned lowering.
@@ -1266,9 +1266,11 @@ impl VortexLowerCx {
     pub fn with_row_window(&self, row_window: Option<Range<u64>>) -> Self {
         let mut child = self.window(row_window);
         if child.row_window != self.row_window
-            && let Some(query) = child.scan_query.take()
+            && let Some(demand) = child.demand.take()
         {
-            child.scan_query = Some(Arc::new(Arc::unwrap_or_clone(query).with_row_restriction()));
+            child.demand = Some(Arc::new(
+                Arc::unwrap_or_clone(demand).with_row_restriction(),
+            ));
         }
         child
     }
@@ -1287,7 +1289,7 @@ impl VortexLowerCx {
         self.window(window)
             .with_partitioned_struct()
             .with_skip_zone_evidence(true)
-            .with_scan_query(None)
+            .with_demand(None)
             .with_object_identity(None)
     }
 
@@ -1295,14 +1297,14 @@ impl VortexLowerCx {
     /// can pass a whole-list reduction into the element domain.
     #[must_use]
     pub fn list_elements(&self, dtype: &DType, exhaustive_offsets: bool) -> Self {
-        let query = self
-            .scan_query()
+        let demand = self
+            .demand()
             .map(|q| Arc::new(q.narrow_list_elements_for_layout(dtype, exhaustive_offsets)));
         self.window(None)
             .with_partitioned_struct()
             .with_exhaustive_morsel_split(false)
             .with_in_list_elements()
-            .with_scan_query(query)
+            .with_demand(demand)
             .with_object_identity(None)
     }
 

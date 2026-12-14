@@ -21,7 +21,7 @@ use object_store::path::Path as ObjectPath;
 use object_store::{ObjectStore, ObjectStoreExt};
 use parquet::arrow::ArrowWriter;
 use parquet::file::properties::WriterProperties;
-use scandal::format::{Directory, ScanRequest};
+use scandal::format::{Directory, ExpansionRequest};
 use scandal::plan::{IoCx, LazyLayout, LazyNode, Plan};
 use scandal_datafusion::{
     ScandalFormat, ScandalObjectEntry, ScandalStorage, ScandalTable, ScandalTableConfig,
@@ -124,7 +124,7 @@ impl LazyNode for EstimatedTable {
 
     fn expand<'a>(
         &'a self,
-        request: &'a ScanRequest,
+        request: &'a ExpansionRequest,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         Box::pin(self.0.expand_files(request, io, 2))

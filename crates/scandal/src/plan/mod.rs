@@ -3,7 +3,7 @@
 mod aggregate_order;
 pub(crate) use aggregate_order::SumBounds;
 pub mod combinators;
-pub mod query;
+pub(crate) mod demand;
 mod questions;
 pub mod traits;
 pub mod unnest;
@@ -42,13 +42,13 @@ pub(crate) use combinators::SchemaProjection;
 pub use combinators::{
     CastLeaf, ConstantEvidenceSource, ConstantLeaf, FieldMapping, RemapFieldTable, RowIdLeaf,
 };
+pub use demand::{LayoutOutput, LayoutPredicate, LayoutRestrictions, PredicateId};
 pub use domain::{RowDomain, RowSpan};
 pub use is_sorted_desc::IsSortedDescending;
 pub use list::ListMapping;
 pub(crate) use list::ListSelection;
 pub(crate) use node_task::NodeTask;
 pub use partitions::PartitionList;
-pub use query::{LayoutOutput, LayoutPredicate, LayoutRestrictions, PredicateId, ScanQuery};
 pub use questions::EvidenceView;
 pub use runs::PlanRun;
 pub use sequence::{RowSequence, SelectedPartition};
@@ -189,7 +189,7 @@ pub enum Plan {
         fields: Arc<dyn FieldTable>,
     },
     /// A lowered file with resident plan-time answers. Only the data is executable.
-    /// Construct through [`crate::format::FilePlan::with_file_zones`].
+    /// Construct through [`crate::format::ExpandedFile::with_file_zones`].
     #[non_exhaustive]
     WithFileMetadata {
         data: Arc<Plan>,

@@ -14,8 +14,8 @@ use std::sync::Arc;
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
-use scandal::format::FilePlan;
-use scandal::format::{FileFormat, ScanRequest, ZoneAnswerCache, ZoneAnswers, ZoneGrain};
+use scandal::format::ExpandedFile;
+use scandal::format::{ExpansionRequest, FileFormat, ZoneAnswerCache, ZoneAnswers, ZoneGrain};
 use scandal::io::ObjectSpec;
 use scandal::plan::{AggRequest, IoCx, MetadataRequest, ValueBound};
 use scandal::plan::{LazyLayout, LazyNode};
@@ -141,7 +141,7 @@ impl LazyNode for OrcFile {
 
     fn expand<'a>(
         &'a self,
-        request: &'a ScanRequest,
+        request: &'a ExpansionRequest,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<scandal::plan::Plan>>> {
         let planned = self.plan_for(request, io);
@@ -153,9 +153,9 @@ impl OrcFile {
     /// Plans the file for `request`, with what planning learned.
     fn plan_for<'a>(
         &'a self,
-        request: &'a ScanRequest,
+        request: &'a ExpansionRequest,
         io: &'a mut IoCx<'_>,
-    ) -> BoxFuture<'a, VortexResult<FilePlan>> {
+    ) -> BoxFuture<'a, VortexResult<ExpandedFile>> {
         // Stripes are not placed in file rows when planned, so outside deletes cannot be sliced.
         if request.deletes().is_some() {
             return async { vortex_bail!("ORC files cannot apply deletes from outside the file") }

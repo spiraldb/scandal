@@ -7,7 +7,7 @@ use crate::provider::{ScandalTable, TableIo};
 #[cfg(test)]
 use crate::provider::{drive_with_pump, vortex_to_df_err};
 #[cfg(test)]
-use scandal::format::ScanRequest;
+use scandal::format::ExpansionRequest;
 #[cfg(test)]
 use scandal::plan::{IoCx, Plan};
 #[cfg(test)]
@@ -32,7 +32,7 @@ pub(crate) struct OpenedPlan {
     #[cfg(test)]
     pub(super) root: Arc<Plan>,
     #[cfg(test)]
-    pub(super) request: ScanRequest,
+    pub(super) request: ExpansionRequest,
 }
 
 #[cfg(test)]

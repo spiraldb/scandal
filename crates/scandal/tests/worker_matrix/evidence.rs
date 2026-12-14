@@ -21,11 +21,12 @@ use std::time::Duration;
 
 use futures::future::BoxFuture;
 use scandal::compile::Blueprint;
+use scandal::format::LayoutDemand;
 use scandal::format::ScanSpec;
 use scandal::io::{ByteRead, IoLimits, IoRequest, IoScheduler, ObjectSpec, ReadResult, ReadTarget};
 use scandal::plan::{
     BoundExpression, EvalCx, EvidenceCost, FieldId, FieldMask, FieldTable, IndexEvidence, IoCx,
-    LeafNode, PartitionIndex, PartitionSource, Plan, ReadBuffers, RowIdLeaf, RowSet, ScanQuery,
+    LeafNode, PartitionIndex, PartitionSource, Plan, ReadBuffers, RowIdLeaf, RowSet,
     SecondaryIndex, col, gt, lit, root,
 };
 use scandal::scan::{EvidencePolicy, OrderMode, Scan, ScanOptions, ScanWorker, WorkerStep};
@@ -119,7 +120,7 @@ impl PartitionSource for Manifest {
         &ID
     }
 
-    fn materialize(&self, idx: usize, _: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
+    fn materialize(&self, idx: usize, _: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
         match idx {
             0 => Ok(Arc::clone(&self.0)),
             1 => Ok(RowIdLeaf::new(1, 1).into_plan()),

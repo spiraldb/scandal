@@ -179,9 +179,9 @@ mod tests {
     use vortex_error::VortexResult;
 
     use super::{Frontier, PartitionRun, PrefixWork};
+    use crate::format::LayoutDemand;
     use crate::plan::{
-        ConstantLeaf, PartitionIndex, PartitionSource, Plan, RowSequence, RowSet, ScanQuery,
-        SeekGranularity,
+        ConstantLeaf, PartitionIndex, PartitionSource, Plan, RowSequence, RowSet, SeekGranularity,
     };
 
     #[derive(Debug)]
@@ -204,7 +204,7 @@ mod tests {
             &DType::Null
         }
 
-        fn materialize(&self, index: usize, _: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
+        fn materialize(&self, index: usize, _: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
             assert!(index < self.region_count());
             Ok(ConstantLeaf::new(Scalar::null(DType::Null), 1).into_plan())
         }

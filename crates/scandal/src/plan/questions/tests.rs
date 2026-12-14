@@ -11,7 +11,7 @@ use vortex_error::VortexResult;
 
 use crate::compile::ZoneStats;
 use crate::compile::evidence::ZoneFacts;
-use crate::format::{FileZone, FileZones, ScanRequest, ZoneAnswers, ZoneGrain};
+use crate::format::{ExpansionRequest, FileZone, FileZones, ZoneAnswers, ZoneGrain};
 use crate::plan::{
     AggRequest, BoundExpression, ConstantLeaf, IoCx, LazyLayout, LazyNode, MetadataRequest,
     NumericalAggregateOpts, Plan, RowDomain, RowSet, ValueBound, ZoneBounds, ZoneSource,
@@ -46,7 +46,7 @@ impl LazyNode for File {
 
     fn expand<'a>(
         &'a self,
-        _: &'a ScanRequest,
+        _: &'a ExpansionRequest,
         _: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         unreachable!("resident zone lookup cannot expand files")

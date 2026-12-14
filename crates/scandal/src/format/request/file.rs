@@ -6,11 +6,11 @@ use std::sync::Arc;
 use vortex_array::dtype::DType;
 use vortex_error::{VortexResult, vortex_err};
 
-use super::{OpenPredicates, ScanRequest};
+use super::{ExpansionRequest, OpenPredicates};
 use crate::compile::QueryMasks;
 use crate::plan::{ColMask, FieldId, IoCx, LazyNode, Plan, SchemaProjection};
 
-impl ScanRequest {
+impl ExpansionRequest {
     /// An expansion preserves its declared schema, including the ordinals of
     /// omitted fields. A format may replace an undemanded column with Null.
     #[must_use]
@@ -72,9 +72,9 @@ impl ScanRequest {
     /// ordinals may be unrelated to the column order in a particular footer.
     #[must_use]
     pub fn physical_columns(&self) -> ColMask {
-        match &self.region {
-            Some(view) => {
-                QueryMasks::masks_to_col_mask(view.field_masks(), self.spec.table_dtype.as_ref())
+        match &self.demand {
+            Some(demand) => {
+                QueryMasks::masks_to_col_mask(demand.field_masks(), self.spec.table_dtype.as_ref())
             }
             _ => self.spec.blueprint.masks().total_cols.clone(),
         }
@@ -86,7 +86,7 @@ impl ScanRequest {
         file: &DType,
         projection: &SchemaProjection,
     ) -> VortexResult<Self> {
-        let query = self.query_for(table);
+        let demand = self.demand_for(table);
         let mut child = self.clone();
         child.spec.require_field_tables = true;
         let ids = |columns: &mut Vec<FieldId>| {
@@ -121,14 +121,145 @@ impl ScanRequest {
         let preserve_positions = !self.allows_open_pruning() || !needs.finest_zones.is_empty();
         // The parent still owns the residuals, active row domain and output.
         // Keep file-relative deletes attached until the format consumes them.
-        let mut inputs = projection.input_query(&query, self.allows_open_pruning());
+        let mut inputs = projection.input_demand(&demand, self.allows_open_pruning());
         if preserve_positions {
             child.spec.needs.row_address = true;
             inputs = inputs.preserve_positions();
         }
         child.open = Some(Arc::new(OpenPredicates::for_file(self, file, &inputs)));
-        child.region = Some(Arc::new(inputs));
+        child.demand = Some(Arc::new(inputs));
         child.spec.table_dtype = Some(file.clone());
         Ok(child)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::compile::{Blueprint, EvidenceEvaluator};
+    use crate::format::{ScanNeeds, ScanSpec, ScanTuning};
+    use crate::plan::{
+        ColMask, CompareOperator, FieldId, PredicateId, SchemaProjection, col, dynamic, lit, lt,
+    };
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicI64, Ordering};
+    use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
+    use vortex_array::scalar::Scalar;
+    use vortex_error::VortexResult;
+    use vortex_expr::bound::and;
+
+    #[test]
+    fn reordered_file_keeps_snapshot_slots_and_physical_requirements() -> VortexResult<()> {
+        let int = DType::Primitive(PType::I64, Nullability::NonNullable);
+        let schema = |names: [&str; 2]| {
+            DType::Struct(
+                StructFields::new(FieldNames::from(names), vec![int.clone(); 2]),
+                Nullability::NonNullable,
+            )
+        };
+        let table = schema(["a", "b"]);
+        let file = schema(["b", "a"]);
+        let projection = SchemaProjection::try_new(&table, &file)?.unwrap();
+        let cutoff = Arc::new(AtomicI64::new(20));
+        let current = Arc::clone(&cutoff);
+        let live = dynamic(
+            CompareOperator::Lt,
+            move || Scalar::from(current.load(Ordering::Relaxed)).into_value(),
+            int.clone(),
+            true,
+            col("b"),
+        )
+        .bind(&table)?;
+        let fixed = lt(col("a"), lit(42_i64)).bind(&table)?;
+        let bp = Arc::new(Blueprint::project_all(&table, Some(and(fixed, live))));
+        let live_slot = bp.dyn_updates().iter().position(Option::is_some).unwrap();
+        let request = ScanSpec::new(bp)
+            .with_needs(ScanNeeds {
+                dynamic_zone_cols: vec![FieldId(1)],
+                finest_zones: vec![FieldId(0)],
+                ..ScanNeeds::default()
+            })
+            .with_tuning(ScanTuning {
+                dict_cols: vec![FieldId(1)],
+                ..ScanTuning::default()
+            });
+        let session = EvidenceEvaluator::default_session();
+        let expansion = request.for_expansion(session);
+        cutoff.store(5, Ordering::Relaxed);
+        for (source, threshold) in [
+            (&expansion, 20_i64),
+            (&request.for_expansion(session), 5_i64),
+        ] {
+            let child = source.physical_request(&table, &file, &projection)?;
+            assert_eq!(child.needs().dynamic_zone_cols, [FieldId(0)]);
+            assert_eq!(child.needs().finest_zones, [FieldId(1)]);
+            assert_eq!(child.tuning().dict_cols, [FieldId(0)]);
+            assert!(child.requires_positions());
+            let demand = child.demand_for(&file);
+            let expected = lt(col("b"), lit(threshold)).bind(&file)?;
+            assert_eq!(
+                demand.row_predicates()[live_slot].id,
+                PredicateId::Filter(live_slot)
+            );
+            assert_eq!(demand.row_predicates()[live_slot].expression, expected);
+            assert_eq!(child.open_conjuncts()[live_slot].eval, expected);
+            assert_eq!(child.static_conjuncts().len(), 1);
+            assert_eq!(
+                child.static_conjuncts()[0].eval,
+                lt(col("a"), lit(42_i64)).bind(&file)?
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn widened_first_filter_cannot_renumber_a_surviving_dynamic_slot() -> VortexResult<()> {
+        let int = DType::Primitive(PType::I64, Nullability::NonNullable);
+        let table = DType::Struct(
+            StructFields::new(FieldNames::from(["a", "b"]), vec![int.clone(); 2]),
+            Nullability::NonNullable,
+        );
+        let file = DType::Struct(
+            StructFields::new(
+                FieldNames::from(["unused", "b", "a"]),
+                vec![
+                    int.clone(),
+                    int.clone(),
+                    DType::Primitive(PType::I32, Nullability::NonNullable),
+                ],
+            ),
+            Nullability::NonNullable,
+        );
+        let projection = SchemaProjection::try_new(&table, &file)?.unwrap();
+        let live = dynamic(
+            CompareOperator::Lt,
+            || Scalar::from(20_i64).into_value(),
+            int,
+            true,
+            col("b"),
+        )
+        .bind(&table)?;
+        let fixed = lt(col("a"), lit(42_i64)).bind(&table)?;
+        let bp = Blueprint::compile(
+            &table,
+            Some(and(fixed, live)),
+            ColMask::from_indices(vec![FieldId(1)]),
+        )?;
+        assert!(bp.dyn_updates()[1].is_some());
+        let expansion =
+            ScanSpec::new(Arc::new(bp)).for_expansion(EvidenceEvaluator::default_session());
+        let child = expansion.physical_request(&table, &file, &projection)?;
+        let demand = child.demand_for(&file);
+        assert_eq!(demand.row_predicates().len(), 1);
+        assert_eq!(demand.row_predicates()[0].id, PredicateId::Filter(1));
+        assert!(child.static_conjuncts().is_empty());
+        assert_eq!(
+            child.open_conjuncts()[0].eval,
+            lt(col("b"), lit(20_i64)).bind(&file)?
+        );
+        let columns = child.physical_columns();
+        assert!(!columns.contains_in_dtype(FieldId(0), &file));
+        assert!(columns.contains_in_dtype(FieldId(1), &file));
+        assert!(columns.contains_in_dtype(FieldId(2), &file));
+        Ok(())
     }
 }

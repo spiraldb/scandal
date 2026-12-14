@@ -10,7 +10,7 @@ use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 
 use super::SchemaProjection;
-use crate::format::{ScanRequest, ZoneAnswers, ZoneGrain};
+use crate::format::{ExpansionRequest, ZoneAnswers, ZoneGrain};
 use crate::plan::{
     AggRequest, FieldId, FieldMaskOps, IoCx, LazyLayout, LazyNode, MetadataRequest, Plan,
     ValueBound,
@@ -151,7 +151,7 @@ impl LazyNode for ProjectedNode {
 
     fn expand<'a>(
         &'a self,
-        request: &'a ScanRequest,
+        request: &'a ExpansionRequest,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         request

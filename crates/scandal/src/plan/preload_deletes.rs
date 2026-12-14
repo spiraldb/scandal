@@ -136,7 +136,7 @@ mod tests {
                     preload_deletes,
                     ..ScanNeeds::default()
                 })
-                .into_request(crate::compile::EvidenceEvaluator::default_session());
+                .for_expansion(crate::compile::EvidenceEvaluator::default_session());
             let bound = request
                 .bind_file_deletes(Arc::clone(&source) as Arc<dyn DeleteSource>, 6, &mut io)
                 .now_or_never()

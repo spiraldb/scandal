@@ -14,7 +14,7 @@ use vortex_error::{VortexResult, vortex_bail};
 
 use crate::compile::Blueprint;
 use crate::compile::EvidenceEvaluator;
-use crate::format::{ScanRequest, ScanSpec};
+use crate::format::{ExpansionRequest, ScanSpec};
 use crate::io::{IoLimits, IoScheduler};
 use crate::kernel::RowSet;
 use crate::plan::{
@@ -173,7 +173,7 @@ enum SplitterPhase {
         root_plan: Arc<Plan>,
     },
     Expanding {
-        request: Arc<ScanRequest>,
+        request: Arc<ExpansionRequest>,
         slots: Vec<FrontierSlot>,
         source_count: Option<usize>,
     },
@@ -339,7 +339,7 @@ impl Splitter {
             } else {
                 root_plan
             };
-            let mut request = spec.into_request(&self.session);
+            let mut request = spec.for_expansion(&self.session);
             request.bind_reduction(&plan);
             let request = Arc::new(request);
             let (slots, source_count) = self.seed_initial_slots(&plan, total, &request)?;
@@ -501,17 +501,17 @@ impl Splitter {
         &self,
         root_plan: &Arc<Plan>,
         total: u64,
-        request: &ScanRequest,
+        request: &ExpansionRequest,
     ) -> VortexResult<(Vec<FrontierSlot>, Option<usize>)> {
         if let Plan::RowSequence(seq) = root_plan.execution_data().as_ref()
             && !self.child_sources.is_empty()
             && self.child_sources.len() == seq.region_count()
         {
             let mut out = Vec::with_capacity(seq.region_count());
-            let view = request.query_for(root_plan.dtype());
+            let demand = request.demand_for(root_plan.dtype());
             for part in seq.selected(&RowSet::from_range(0..total)) {
                 let part = part?;
-                let child = part.materialize(Some(&view))?;
+                let child = part.materialize(Some(&demand))?;
                 if child.is_proven_empty() {
                     continue;
                 }
@@ -556,7 +556,7 @@ impl Splitter {
         slots: &mut Vec<FrontierSlot>,
         target_splits: usize,
         lazy_policy: LazyExpansion,
-        request: &Arc<ScanRequest>,
+        request: &Arc<ExpansionRequest>,
         scheduler: &Arc<IoScheduler>,
         stats: &mut SplitterStats,
     ) -> VortexResult<()> {
@@ -646,7 +646,7 @@ impl Splitter {
                         } else {
                             Arc::clone(request)
                         };
-                        if lazy.prune(&bound.query_for(lazy.dtype()))
+                        if lazy.prune(&bound.demand_for(lazy.dtype()))
                             == crate::plan::PruneDecision::CannotMatch
                         {
                             changed = true;
@@ -816,16 +816,16 @@ impl Splitter {
                         {
                             changed = true;
                             let live = seg.live_rows();
-                            let view = if seg.has_restrictions() {
+                            let demand = if seg.has_restrictions() {
                                 request
                                     .for_window(seg.plan.dtype())
-                                    .query_for(seg.plan.dtype())
+                                    .demand_for(seg.plan.dtype())
                             } else {
-                                request.query_for(seg.plan.dtype())
+                                request.demand_for(seg.plan.dtype())
                             };
                             for part in seq.selected(&live) {
                                 let part = part?;
-                                let child = part.materialize(Some(&view))?;
+                                let child = part.materialize(Some(&demand))?;
                                 if !child.is_proven_empty() {
                                     Self::push_child(&seg, child, &part, &mut next);
                                 }

@@ -14,13 +14,14 @@ use vortex_array::ArrayRef;
 use vortex_array::dtype::DType;
 use vortex_error::{VortexResult, vortex_bail};
 
+use crate::format::LayoutDemand;
 use crate::io::{IoRequest, ObjectId};
 use crate::kernel::RowSet;
 use crate::plan::{
     DeleteSource, EvalCx, FieldMask, FieldMaskOps, FieldTable, IoCx, KeySlice, LeafNode, Plan,
     PreloadedDeletes, ReadBuffers, RowSequence, RowSpan, SeekGranularity, SortOrder,
 };
-use crate::plan::{ListMapping, PartitionIndex, PartitionSource, ScanQuery};
+use crate::plan::{ListMapping, PartitionIndex, PartitionSource};
 
 /// A hole in the physical domain of a distributed split. It must keep its
 /// extent for row addresses without retaining or opening the skipped child.
@@ -43,7 +44,7 @@ impl PartitionSource for SkippedRows {
     fn positions(&self) -> Option<&dyn PartitionIndex> {
         Some(self)
     }
-    fn materialize(&self, _: usize, _: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
+    fn materialize(&self, _: usize, _: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
         Ok(Arc::new(Plan::Empty {
             dtype: self.dtype.clone(),
         }))

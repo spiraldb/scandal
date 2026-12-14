@@ -386,7 +386,7 @@ impl LazyNode for SummarizableLazyNode {
 
     fn expand<'a>(
         &'a self,
-        _request: &'a scandal::format::ScanRequest,
+        _request: &'a scandal::format::ExpansionRequest,
         _io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         self.expand_calls.fetch_add(1, Ordering::Relaxed);

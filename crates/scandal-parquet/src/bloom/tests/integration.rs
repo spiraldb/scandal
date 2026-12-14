@@ -119,7 +119,7 @@ impl BloomFile {
                 dynamic_zone_cols: vec![FieldId(0)],
                 ..Default::default()
             })
-            .into_request(scandal::compile::EvidenceEvaluator::default_session())
+            .for_expansion(scandal::compile::EvidenceEvaluator::default_session())
             .with_index_probes(Arc::clone(counters));
         let scope = self.scheduler.scope();
         let mut session = scope.session();
@@ -143,7 +143,7 @@ impl BloomFile {
                 dynamic_zone_cols: vec![FieldId(1)],
                 ..Default::default()
             })
-            .into_request(scandal::compile::EvidenceEvaluator::default_session())
+            .for_expansion(scandal::compile::EvidenceEvaluator::default_session())
             .with_index_probes(Arc::clone(counters));
         let file: Arc<dyn LazyNode> = Arc::new(self.file.clone());
         let scope = self.scheduler.scope();
@@ -363,7 +363,7 @@ fn selective_lazy_open_preserves_reordered_physical_schema() -> VortexResult<()>
     let query = Blueprint::compile(&table, None, ColMask::from_indices(vec![FieldId(1)]))?;
     let request = ScanSpec::new(Arc::new(query))
         .with_table_dtype(table.clone())
-        .into_request(scandal::compile::EvidenceEvaluator::default_session());
+        .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
     let scope = file.scheduler.scope();
     let mut session = scope.session();
     let mut io = IoCx::new(&scope, &mut session);
