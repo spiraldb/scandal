@@ -69,6 +69,19 @@ fn generated_cases() {
     );
 }
 
+/// Coverage-guided search over generator decisions: every input is a valid
+/// case. Plain `cargo test` runs a few random inputs; for libFuzzer (the
+/// pinned stable toolchain, not Ohm) run `cargo install cargo-bolero` then
+/// `cargo +1.100.0 bolero test fuzzed_cases -p scandal --rustc-bootstrap -T 20min -s leak -l 4096 --engine-args=-len_control=0`.
+#[test]
+fn fuzzed_cases() {
+    bolero::check!()
+        .with_iterations(256)
+        .for_each(|bytes: &[u8]| {
+            checked(&generate::from_bytes(bytes));
+        });
+}
+
 #[test]
 fn replay_case() {
     let Some(path) = env::var_os("SCANDAL_CASE") else {

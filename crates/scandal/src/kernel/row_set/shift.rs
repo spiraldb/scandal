@@ -139,24 +139,26 @@ mod tests {
     /// empty to full, every representation, and shifts inside, at and past the set.
     #[test]
     fn shifts_match_oracle_across_densities_and_representations() {
-        let mut oracles: Vec<BTreeSet<u64>> = [0, 1, 500, 999, 1_000]
-            .into_iter()
-            .enumerate()
-            .map(|(seed, permille)| sample(permille, seed as u64))
-            .collect();
-        oracles.push((1_000..1_400).collect());
-        for oracle in &oracles {
-            for set in variants(oracle) {
-                for by in [0, 1, 7, 1_000, 1_399, 1_400, 2_999, UNIVERSE + 5] {
-                    let forward: Vec<u64> = oracle.iter().map(|&r| r + by).collect();
-                    assert_eq!(rows(&set.shifted_forward(by)), forward, "{set:?} + {by}");
-                    let back: Vec<u64> = oracle.range(by..).map(|&r| r - by).collect();
-                    let shifted = set.shifted_back(by);
-                    assert_eq!(rows(&shifted), back, "{set:?} - {by}");
-                    assert_eq!(shifted.len(), back.len() as u64);
+        bolero::check!()
+            .with_type::<(u8, u64, u64)>()
+            .with_iterations(32)
+            .for_each(|&(density, seed, random)| {
+                let oracle = match [0, 1, 500, 999, 1_000].get(usize::from(density % 6)) {
+                    Some(&permille) => sample(permille, seed),
+                    None => (1_000..1_400).collect(),
+                };
+                let edges = [0, 1, 7, 1_000, 1_399, 1_400, 2_999, UNIVERSE + 5];
+                for set in variants(&oracle) {
+                    for by in edges.into_iter().chain([random % (2 * UNIVERSE)]) {
+                        let forward: Vec<u64> = oracle.iter().map(|&r| r + by).collect();
+                        assert_eq!(rows(&set.shifted_forward(by)), forward, "{set:?} + {by}");
+                        let back: Vec<u64> = oracle.range(by..).map(|&r| r - by).collect();
+                        let shifted = set.shifted_back(by);
+                        assert_eq!(rows(&shifted), back, "{set:?} - {by}");
+                        assert_eq!(shifted.len(), back.len() as u64);
+                    }
                 }
-            }
-        }
+            });
     }
 
     #[test]

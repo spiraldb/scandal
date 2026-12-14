@@ -1759,10 +1759,12 @@ mod tests {
         // Selectivities: 0%, 0.1% (10/10_000), 50% (5_000/10_000), 99.9% (9_990/10_000), 100%
         let universe = 4_096u64;
         let rates = [0u64, 10, 5_000, 9_990, 10_000];
-        for (i, &r_a) in rates.iter().enumerate() {
-            for (j, &r_b) in rates.iter().enumerate() {
-                let oa = sample_oracle(universe, r_a, (i as u64 + 1) * 17);
-                let ob = sample_oracle(universe, r_b, (j as u64 + 1) * 31);
+        bolero::check!()
+            .with_type::<(u8, u8, u64, u64)>()
+            .with_iterations(32)
+            .for_each(|&(r_a, r_b, seed_a, seed_b)| {
+                let oa = sample_oracle(universe, rates[usize::from(r_a) % 5], seed_a);
+                let ob = sample_oracle(universe, rates[usize::from(r_b) % 5], seed_b);
                 let expected_inter: BTreeSet<u64> = oa.intersection(&ob).copied().collect();
                 let expected_union: BTreeSet<u64> = oa.union(&ob).copied().collect();
                 let expected_diff: BTreeSet<u64> = oa.difference(&ob).copied().collect();
@@ -1776,8 +1778,7 @@ mod tests {
                     assert_matches_oracle(&rsa.union(&rsb), &expected_union, universe);
                     assert_matches_oracle(&rsa.difference(&rsb), &expected_diff, universe);
                 }
-            }
-        }
+            });
     }
 
     #[test]
