@@ -64,6 +64,24 @@ use crate::duckdb::LogicalType;
 use crate::duckdb::Value;
 use crate::duckdb::ValueRef;
 
+/// Some extensions can be exported in a DataChunk but have no scalar
+/// conversion. A pushed aggregate must be able to publish its result.
+pub(crate) fn supports_scalar_export(dtype: &DType) -> bool {
+    match dtype {
+        DType::Extension(ext) => {
+            ext.metadata_opt::<AnyTemporal>().is_some()
+                || ext.metadata_opt::<WellKnownBinary>().is_some()
+        }
+        DType::List(elem, _) | DType::FixedSizeList(elem, ..) => supports_scalar_export(elem),
+        DType::Struct(fields, _) => fields.fields().all(|field| supports_scalar_export(&field)),
+        DType::Map(map, _) => {
+            supports_scalar_export(&map.key_dtype()) && supports_scalar_export(&map.value_dtype())
+        }
+        DType::FixedSizeBinary(..) | DType::Union(..) | DType::Variant(_) => false,
+        _ => true,
+    }
+}
+
 /// Trait for converting Vortex scalars to DuckDB values.
 pub trait ToDuckDBScalar {
     fn try_to_duckdb_scalar(&self) -> VortexResult<Value>;

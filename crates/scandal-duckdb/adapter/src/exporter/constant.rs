@@ -29,7 +29,7 @@ pub(crate) fn new_exporter_with_validity(
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Box<dyn ColumnExporter>> {
     Ok(match validity.execute_mask(array.len(), ctx)? {
-        Mask::AllTrue(_) => return new_exporter(array),
+        Mask::AllTrue(_) => return new_exporter_with_flatten(array, cache, ctx, false),
         Mask::AllFalse(_) => Box::new(ConstantExporter { value: None }),
         // duckdb cannot have a nullable constant vector
         mask @ Mask::Values(_) => {
@@ -47,7 +47,7 @@ pub(crate) fn new_exporter_with_flatten(
     ctx: &mut ExecutionCtx,
     flatten: bool,
 ) -> VortexResult<Box<dyn ColumnExporter>> {
-    if flatten {
+    if flatten || !crate::convert::supports_scalar_export(array.scalar().dtype()) {
         return canonical::new_exporter(array.into_array(), cache, ctx);
     }
     new_exporter(array)

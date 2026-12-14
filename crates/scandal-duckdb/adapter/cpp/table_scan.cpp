@@ -156,7 +156,7 @@ unique_ptr<FunctionData> TableScanBind(ClientContext &context,
 // DuckDB identifies common subplans by serialization. The arguments alone lose complex
 // predicates removed from DuckDB's plan and can merge scans with different filters.
 void TableScanSerialize(Serializer &serializer, const optional_ptr<FunctionData> data,
-                        const BoundTableFunction &) {
+                        const BoundTableFunction &function) {
     if (!dynamic_cast<BinarySerializer *>(&serializer)) {
         throw SerializationException("Scandal table scan needs a binary serializer");
     }
@@ -166,6 +166,9 @@ void TableScanSerialize(Serializer &serializer, const optional_ptr<FunctionData>
     serializer.WriteProperty(102, "types", bind.source->types);
     serializer.WriteProperty(103, "names", bind.source->names);
     serialize_scan_state(serializer, bind.ffi_bind);
+    // Deserializing starts from the catalog definition, before scan rewrites.
+    serializer.WritePropertyWithDefault<bool>(105, "no_order",
+                                              function.order_preservation_type == OrderPreservationType::NO_ORDER);
 }
 
 unique_ptr<FunctionData> TableScanDeserialize(Deserializer &deserializer, BoundTableFunction &function) {
@@ -179,6 +182,9 @@ unique_ptr<FunctionData> TableScanDeserialize(Deserializer &deserializer, BoundT
     auto expected_types = deserializer.ReadProperty<vector<LogicalType>>(102, "types");
     auto expected_names = deserializer.ReadProperty<vector<string>>(103, "names");
     auto state = deserializer.ReadProperty<string>(104, "vortex_state");
+    if (deserializer.ReadPropertyWithDefault<bool>(105, "no_order")) {
+        function.order_preservation_type = OrderPreservationType::NO_ORDER;
+    }
     vector<LogicalType> types;
     vector<Identifier> names;
     auto bind = BindSource(context, info, std::move(files), std::move(args), types, names);
