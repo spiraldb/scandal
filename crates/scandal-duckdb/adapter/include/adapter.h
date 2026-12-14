@@ -1,0 +1,106 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright the Vortex contributors
+//
+// THIS FILE IS AUTO-GENERATED, DO NOT MAKE EDITS DIRECTLY
+//
+
+// clang-format off
+
+#include "duckdb.h"
+#include "file_system.h"
+#include "table_function.h"
+
+
+#pragma once
+
+#define COUNT_STAR_PROJ_IDX UINT64_MAX
+
+#ifdef __cplusplus
+extern "C" {
+#endif // __cplusplus
+
+extern void duckdb_table_function_to_string(const void *bind, duckdb_vx_string_map map);
+
+extern
+bool duckdb_table_function_pushdown_complex_filter(void *bind,
+                                                   duckdb_vx_expr expr,
+                                                   duckdb_vx_error *error);
+
+extern
+bool duckdb_table_function_pushdown_projection_expression(void *bind,
+                                                          duckdb_vx_expr expr,
+                                                          size_t column_id,
+                                                          duckdb_vx_error *error);
+
+extern
+bool duckdb_table_function_pushdown_projection_aggregates(void *bind,
+                                                          duckdb_vx_agg_input input,
+                                                          duckdb_vx_error *error);
+
+extern bool duckdb_table_function_pushdown_expression(duckdb_vx_expr expr);
+
+extern
+void duckdb_table_function_cardinality(const void *bind,
+                                       uint64_t file_count,
+                                       duckdb_vx_node_statistics *stats);
+
+extern
+duckdb_vx_data duckdb_table_function_serialize(const void *bind,
+                                               const uint8_t **state_out,
+                                               size_t *state_len_out,
+                                               duckdb_vx_error *error_out);
+
+extern
+bool duckdb_table_function_deserialize(void *bind,
+                                       const uint8_t *state,
+                                       size_t state_len,
+                                       const duckdb_logical_type *types,
+                                       size_t types_len,
+                                       duckdb_vx_error *error_out);
+
+extern void duckdb_io_task_execute(void *task, duckdb_vx_error *error);
+
+extern void duckdb_io_task_free(void *task);
+
+extern
+duckdb_vx_data duckdb_table_scan_bind(const void *format,
+                                      duckdb_client_context client_context,
+                                      const char *const *paths,
+                                      const size_t *path_lens,
+                                      size_t path_count,
+                                      const char *const *args,
+                                      const size_t *arg_lens,
+                                      size_t arg_count,
+                                      duckdb_bind_result result,
+                                      duckdb_vx_error *error);
+
+extern void *duckdb_table_scan_bind_state(void *table);
+
+extern duckdb_vx_data duckdb_table_scan_bind_clone(const void *table);
+
+extern uint64_t duckdb_table_scan_file_count(const void *table);
+
+extern
+duckdb_vx_data duckdb_table_scan_init_global(const void *table,
+                                             const duckdb_vx_tfunc_init_input *input,
+                                             duckdb_vx_error *error);
+
+extern idx_t duckdb_table_scan_max_threads(const void *global);
+
+extern double duckdb_table_scan_progress(const void *global);
+
+extern duckdb_vx_data duckdb_table_scan_init_local(const void *global, duckdb_vx_error *error);
+
+extern
+duckdb_vx_scan_status duckdb_table_scan_scan(const void *global,
+                                             void *local,
+                                             duckdb_data_chunk chunk,
+                                             duckdb_vx_async_tasks tasks,
+                                             duckdb_vx_interrupt interrupt,
+                                             duckdb_vx_error *error);
+
+#ifdef __cplusplus
+}  // extern "C"
+#endif  // __cplusplus
+
+// clang-format on

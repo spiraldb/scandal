@@ -45,6 +45,7 @@ use vortex_spatial::extension::WellKnownBinary;
 use wkb::writer::WriteOptions;
 
 use super::load_spatial;
+use crate::DatabaseExt;
 use crate::RUNTIME;
 use crate::SESSION;
 use crate::cpp;

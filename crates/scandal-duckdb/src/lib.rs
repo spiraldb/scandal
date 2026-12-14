@@ -34,42 +34,31 @@ use vortex::io::runtime::current::CurrentThreadRuntime;
 use vortex::io::session::RuntimeSessionExt;
 use vortex::session::VortexSession;
 
-pub use crate::duckdb::Connection;
-pub use crate::duckdb::ConnectionRef;
-pub use crate::duckdb::DataChunk;
-pub use crate::duckdb::DataChunkRef;
-pub use crate::duckdb::Database;
-pub use crate::duckdb::DatabaseRef;
-pub use crate::duckdb::ExtractedValue;
-pub use crate::duckdb::LogicalType;
-pub use crate::duckdb::QueryResult;
-pub use crate::formats::ScandalFormat;
-pub use crate::formats::TableFormat;
-pub use crate::native_io::DuckDbIo;
+use scandal_duckdb_adapter::extension::{
+    convert, exporter, native_io, projection, scan_request, table_scan,
+};
+pub use scandal_duckdb_adapter::{
+    Connection, ConnectionRef, DataChunk, DataChunkRef, Database, DatabaseRef, DuckDbAllocator,
+    DuckDbIo, ExtractedValue, LogicalType, QueryResult, TableScan, duckdb,
+};
 
-mod allocator;
+pub use crate::formats::ScandalFormat;
+pub use crate::registration::DatabaseExt;
 mod column_statistics;
-mod convert;
-pub mod duckdb;
-mod exporter;
 mod ffi;
 mod file_reader;
 mod formats;
-mod native_io;
-mod projection;
-mod scan_request;
+mod registration;
 mod scan_v2;
 mod scan_v3;
 mod table_function;
-mod table_scan;
 
-#[rustfmt::skip]
-#[allow(rustdoc::all)]
-#[path = "./cpp.rs"]
-/// This module provides the FFI interface to our C++ code exposing additional functionality
-/// for DuckDB, such as custom data types and functions.
 /// cbindgen:ignore
-mod cpp;
+#[allow(clippy::absolute_paths)]
+mod cpp {
+    pub use scandal_duckdb_adapter::extension::cpp::*;
+    include!("cpp.rs");
+}
 mod copy;
 #[cfg(test)]
 mod e2e_test;
@@ -104,7 +93,6 @@ static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
 static SCAN_MODE: LazyLock<AtomicU8> =
     LazyLock::new(|| AtomicU8::new(ScanEngineMode::from_env() as u8));
 
-pub use allocator::DuckDbAllocator;
 pub use scandal::ScanEngineMode;
 
 /// Sets the active Vortex scan engine mode (`v1`, `v2`, `v3`, or `v3+opt`) for subsequent scans.

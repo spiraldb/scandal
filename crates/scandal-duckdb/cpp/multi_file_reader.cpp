@@ -19,6 +19,7 @@
 
 unique_ptr<FunctionData> VortexBindData::Copy() const {
     auto result = make_uniq<VortexBindData>();
+    result->missing_footer = missing_footer;
     if (ffi_bind_data) {
         const duckdb_vx_data copy = duckdb_table_function_bind_data_clone(ffi_bind_data->DataPtr());
         result->ffi_bind_data = unique_ptr<CData>(reinterpret_cast<CData *>(copy));

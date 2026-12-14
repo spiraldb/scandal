@@ -3,7 +3,7 @@
 
 #pragma once
 
-#include "data.hpp"
+#include "scan_state.hpp"
 #include "duckdb.h"
 #include "duckdb/common/multi_file/multi_file_data.hpp"
 #include "duckdb/function/function.hpp"
@@ -17,21 +17,8 @@ using namespace duckdb;
 static_assert(sizeof(idx_t) == 8);
 
 bool is_vortex_scan(const BoundTableFunction &function);
-bool is_table_scan(const BoundTableFunction &function);
 bool is_scandal_scan(const BoundTableFunction &function);
-void *table_scan_ffi_bind(const FunctionData *bind_data);
-void serialize_scan_state(Serializer &serializer, void *ffi_bind);
-void deserialize_scan_state(void *ffi_bind, const string &state, vector<LogicalType> &types);
 bool is_multi_file_metadata_col(const LogicalGet &get, idx_t storage_idx);
-
-constexpr inline idx_t COUNT_STAR_PROJ_IDX = std::numeric_limits<idx_t>::max();
-
-struct TableFunctionUngroupedAggregateInput {
-    const LogicalGet &get;
-    // Column scan index -> aggregate expression
-    const vector<std::pair<idx_t, const Expression &>> &projections;
-};
-
 bool aggregate_pushdown(ClientContext &context, const TableFunctionUngroupedAggregateInput &input);
 bool unnest_pushdown(LogicalGet &get,
                      idx_t col_ids_idx,

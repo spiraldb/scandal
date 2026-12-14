@@ -2,7 +2,8 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 #pragma once
 
-#include "data.hpp"
+#include "scan_state.hpp"
+#include "extension.h"
 #include "table_function.h"
 #include "duckdb/common/multi_file/multi_file_function.hpp"
 #include "duckdb/planner/table_filter_state.hpp"
@@ -21,13 +22,10 @@ struct VortexBindData final : TableFunctionData {
     unique_ptr<FunctionData> Copy() const override;
     bool Equals(const FunctionData &other) const override;
 
+    mutable bool missing_footer = false;
     unique_ptr<CData> ffi_bind_data;
 };
 
-struct VortexBindResult {
-    vector<LogicalType> &return_types;
-    vector<Identifier> &names;
-};
 
 struct VortexGlobalState final : GlobalTableFunctionState {
     VortexGlobalState() = default;

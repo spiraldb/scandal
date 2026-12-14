@@ -1,0 +1,33 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+#pragma once
+
+#include "data.hpp"
+#include "duckdb.h"
+#include "duckdb/function/function.hpp"
+#include "duckdb/function/table_function.hpp"
+
+#include <limits>
+
+using namespace duckdb;
+
+static_assert(sizeof(idx_t) == 8);
+
+struct VortexBindResult {
+    vector<LogicalType> &return_types;
+    vector<Identifier> &names;
+};
+
+bool is_table_scan(const BoundTableFunction &function);
+void *table_scan_ffi_bind(const FunctionData *bind_data);
+void serialize_scan_state(Serializer &serializer, void *ffi_bind);
+void deserialize_scan_state(void *ffi_bind, const string &state, vector<LogicalType> &types);
+
+constexpr inline idx_t COUNT_STAR_PROJ_IDX = std::numeric_limits<idx_t>::max();
+
+struct TableFunctionUngroupedAggregateInput {
+    const LogicalGet &get;
+    // Column scan index -> aggregate expression
+    const vector<std::pair<idx_t, const Expression &>> &projections;
+};

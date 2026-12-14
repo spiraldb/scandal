@@ -54,18 +54,18 @@ use crate::duckdb::DataChunkRef;
 use crate::exporter::ArrayExporter;
 use crate::exporter::ConversionCache;
 use crate::formats::vortex_file_node;
-use crate::native_io::IoWait;
 use crate::native_io::Polled;
 use crate::native_io::Waiting;
+use crate::native_io::{IoWait, ReaderScan};
 use crate::projection::Filter;
 use crate::scan_v2::FileScan;
 use crate::scan_v3::ScandalFileScan;
 use crate::scan_v3::is_remote_path;
-use crate::table_function::BindState;
 use crate::table_function::GlobalState;
 use crate::table_function::LocalState;
 use crate::table_function::Split;
 use crate::table_function::convert_result;
+use crate::table_function::{BindState, Cardinality};
 
 // See src/table_function.rs for definition of table function state machine.
 // Duckdb's inner state machine, called by table function state machine, is
@@ -212,12 +212,15 @@ pub fn reader_open(file_path: &str) -> VortexResult<OpenFileReader> {
 /// support schema evolution, so if any file schema doesn't match first schema,
 /// we break.
 pub fn reader_bind(file: &OpenFileReader, result: &mut BindResultRef) -> VortexResult<BindState> {
-    BindState::from_dtype(
+    let mut bind = BindState::from_dtype(
         file.reader().dtype().clone(),
-        file.reader().row_count(),
+        Cardinality::Exact(file.reader().row_count()),
+        SESSION.clone(),
         is_remote_path(&file.scan_state().path),
         result,
-    )
+    )?;
+    bind.extension_mode = Some(u32::from(crate::scan_mode() as u8));
+    Ok(bind)
 }
 
 /// Called once per file by one thread under file-local lock. Determines
@@ -307,7 +310,10 @@ pub(crate) fn bind_reader_scan(
     rows: FileRows,
     max_threads: usize,
 ) -> VortexResult<ScandalFileScan> {
-    let extent = metadata.row_domain().exact_rows().ok_or_else(|| vortex_err!("DuckDB file selections require an exact extent"))?;
+    let extent = metadata
+        .row_domain()
+        .exact_rows()
+        .ok_or_else(|| vortex_err!("DuckDB file selections require an exact extent"))?;
     let (plan, count) = match rows {
         FileRows::All => (Plan::Lazy(metadata), extent),
         FileRows::Some(rows) => {
@@ -352,16 +358,6 @@ fn v2_builder(state: &FileScanState, global: &GlobalState) -> V2ScanBuilder {
         .with_some_filter(filter.filter.clone())
         .with_selection(filter.row_selection.clone())
         .with_row_range(rows)
-}
-
-/// What one call of [`reader_scan`] produced for DuckDB's multi-file reader.
-pub enum ReaderScan {
-    /// The reader has no more rows.
-    Finished,
-    /// The chunk holds rows, or is empty and the reader may produce more.
-    HaveMoreOutput,
-    /// The scan waits on DuckDB async I/O tasks or parked on reads in flight elsewhere.
-    Blocked(IoWait),
 }
 
 /// What a thread's split yields next.
@@ -621,25 +617,21 @@ pub fn reader_get_progress_in_file(file: &OpenFileReader) -> f64 {
 pub fn can_get_partition_stats(bind: &BindState) -> bool {
     // Re-reading footers on every request is costly so we mimic DuckDB's
     // TryLoadCaches for Parquet and load them once per file
-    !bind.no_footer_caches
+
     // This function is called during planning where we haven't read data yet.
     // If there's a filter, we need to read the data to evaluate stats.
     // Even if we could do this fast, we report some filters here as not pushed
     // (see table_function.rs) and stats would be incorrect.
-        && bind.filters.is_empty()
-        && bind.unnest.is_none()
+    bind.filters.is_empty() && bind.unnest.is_none()
 }
 
 /// Called by one thread for every file. When we open files, we cache footers
 /// in MultiFileSession so this function retrieves the cached data if present.
-/// If any footer is not present, it sets a flag in BindState so we won't try
-/// again.
-pub fn footer_get_cached(bind: &mut BindState, path: &str) -> VortexResult<Option<Footer>> {
+pub fn footer_get_cached(path: &str) -> VortexResult<Option<Footer>> {
     let footer = SESSION
         .get_opt::<MultiFileSession>()
         .vortex_expect("MultiFileSession not found")
         .get_footer(path);
-    bind.no_footer_caches |= footer.is_none();
     Ok(footer)
 }
 

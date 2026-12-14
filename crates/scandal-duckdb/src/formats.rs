@@ -1,15 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! The file formats this extension names, and the one place they map to [`FileFormat`]s.
-//!
-//! Everything else in the crate reads files through [`FileFormat`] and [`LazyNode`] alone. A
-//! table-scan function is a [`TableFormat`]: a format this workspace implements, picked by name
-//! ([`ScandalFormat`]), or any caller's [`FileFormat`]. Its SQL arguments after the path (a
-//! `.duckdb` file's table name) and whether its files live in object storage decide the
-//! [`FileFormat`] each scan reads with.
-
-use std::fmt;
+//! SQL aliases, readers and per-worker cleanup supplied by the distribution.
+use crate::TableScan;
 use std::sync::Arc;
 
 use scandal::format::FileFormat;
@@ -67,8 +60,6 @@ impl ScandalFormat {
     pub fn file_format(self, args: &[String], remote: bool) -> VortexResult<Arc<dyn FileFormat>> {
         Ok(match self {
             Self::Vortex => Arc::new(VortexFormat::new(SESSION.clone())),
-            // A table scan keeps every file it opens for later scans (`TableFiles`), so each
-            // opens with the page indexes those scans plan from.
             Self::Parquet => {
                 Arc::new(ParquetFormat::new(SESSION.clone()).with_eager_page_indexes(true))
             }
@@ -87,79 +78,26 @@ impl ScandalFormat {
     }
 }
 
-/// How a table-scan function reads its files: a [`ScandalFormat`] by name, or any
-/// [`FileFormat`].
-#[derive(Clone)]
-pub enum TableFormat {
-    /// A format this workspace implements.
-    Named(ScandalFormat),
-    /// A caller's own format, which takes no arguments after the path.
-    Custom(Arc<dyn FileFormat>),
-}
-
-impl TableFormat {
-    /// The extension DuckDB's glob selects files by, without the dot.
-    #[must_use]
-    pub fn extension(&self) -> &'static str {
+impl ScandalFormat {
+    pub(crate) fn registration(self) -> TableScan {
+        let scan = TableScan::files(self.extension(), self.arguments().len(), move |input| {
+            self.file_format(input.args, input.remote)
+        })
+        .with_session(SESSION.clone())
+        .with_file_replay();
         match self {
-            Self::Named(format) => format.extension(),
-            Self::Custom(format) => format.extension(),
-        }
-    }
-
-    /// Names of the `VARCHAR` arguments after the path.
-    #[must_use]
-    pub fn arguments(&self) -> &'static [&'static str] {
-        match self {
-            Self::Named(format) => format.arguments(),
-            Self::Custom(_) => &[],
-        }
-    }
-
-    /// The format that opens and plans the files of one scan, as [`ScandalFormat::file_format`]
-    /// resolves a named one.
-    pub fn file_format(&self, args: &[String], remote: bool) -> VortexResult<Arc<dyn FileFormat>> {
-        match self {
-            Self::Named(format) => format.file_format(args, remote),
-            Self::Custom(format) => Ok(Arc::clone(format)),
+            Self::Parquet => scan.with_worker_cleanup(trim_thread_local_page_caches),
+            _ => scan,
         }
     }
 }
-
-impl fmt::Debug for TableFormat {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Named(format) => format.fmt(f),
-            Self::Custom(format) => f.write_str(format.name()),
-        }
-    }
-}
-
-impl From<ScandalFormat> for TableFormat {
-    fn from(format: ScandalFormat) -> Self {
-        Self::Named(format)
-    }
-}
-
-impl From<Arc<dyn FileFormat>> for TableFormat {
-    fn from(format: Arc<dyn FileFormat>) -> Self {
-        Self::Custom(format)
-    }
-}
-
-/// A [`TableFormat`] as C++ holds it: a pointer DuckDB keeps for as long as the process runs.
-pub(crate) type FormatRef = &'static TableFormat;
-
-static VORTEX: TableFormat = TableFormat::Named(ScandalFormat::Vortex);
-static PARQUET: TableFormat = TableFormat::Named(ScandalFormat::Parquet);
-static DUCKDB: TableFormat = TableFormat::Named(ScandalFormat::DuckDb);
 
 /// Every built-in table-scan function: its SQL name and format.
-pub(crate) const TABLE_SCAN_FUNCTIONS: [(&str, FormatRef); 4] = [
-    ("vortex_table_scan", &VORTEX),
-    ("scandal_vortex", &VORTEX),
-    ("scandal_parquet", &PARQUET),
-    ("scandal_duckdb", &DUCKDB),
+pub(crate) const TABLE_SCAN_FUNCTIONS: [(&str, ScandalFormat); 4] = [
+    ("vortex_table_scan", ScandalFormat::Vortex),
+    ("scandal_vortex", ScandalFormat::Vortex),
+    ("scandal_parquet", ScandalFormat::Parquet),
+    ("scandal_duckdb", ScandalFormat::DuckDb),
 ];
 
 /// The metadata of the Vortex file at `path`, which `read_vortex` already opened through DuckDB's
@@ -177,9 +115,4 @@ pub(crate) fn vortex_file_node(
         SESSION.clone(),
     ))?;
     Ok(Arc::new(metadata))
-}
-
-/// Releases what the formats cache per thread for the scan this thread just finished.
-pub(crate) fn release_thread_caches() {
-    trim_thread_local_page_caches();
 }

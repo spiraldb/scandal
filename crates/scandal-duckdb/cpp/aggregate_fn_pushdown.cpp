@@ -10,13 +10,6 @@
 
 using enum LogicalOperatorType;
 
-// Match DuckDB's INTEGER and BIGINT AVG, including platforms where long double
-// carries more precision than double. The caller has already handled empty input.
-double duckdb_vx_hugeint_average(duckdb_hugeint sum, uint64_t count) {
-    const hugeint_t value(sum.upper, sum.lower);
-    return static_cast<double>(Hugeint::Cast<long double>(value) / static_cast<long double>(count));
-}
-
 LogicalOperatorPtr TryPushdownAggregateFunctions(ClientContext &context, LogicalOperatorPtr plan) {
     Analyses analyses;
     Projections projections;
