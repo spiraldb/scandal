@@ -5,7 +5,7 @@ use std::sync::Arc;
 use vortex_array::dtype::{DType, FieldNames, FieldPath, Nullability, StructFields};
 use vortex_error::VortexResult;
 
-use crate::ScanRequest;
+use crate::operator::scan::ScanRequest;
 use crate::plan::{
     Chunking, Emit, ListMapping, Plan, RowIdLeaf, RowSet, UnnestNullHandling, UnnestSpec, col, eq,
     list_contains, lit, root,

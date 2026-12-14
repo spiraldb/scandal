@@ -229,8 +229,8 @@ mod tests {
     use vortex_error::VortexResult;
 
     use super::{FieldDemand, Projection};
-    use crate::ScanRequest;
     use crate::compile::{EvidenceEvaluator, ScanProgram};
+    use crate::operator::scan::ScanRequest;
     use crate::plan::{AggRequest, ConjunctSatisfaction, Emit, Plan, RowSet, col, eq, lit};
     use crate::scan::Morsel;
     use crate::scan::planner::Planner;

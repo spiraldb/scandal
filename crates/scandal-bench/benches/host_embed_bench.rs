@@ -4,7 +4,7 @@
 //!    `raw_scan` (`ScanWorker::step`) vs `host::RecordBatchStream` (DataFusion async `SendableRecordBatchStream`
 //!    partition shape) vs `host::SyncPullScanner` (DuckDB `TableFunction` / ClickHouse `ISource` shape)
 //!    across BOTH **Vortex** and **Parquet**.
-//! 2. **Suite 2 — Mid-Scan `DynamicFilter` HashJoin Pushdown** (`lineitem_sf1_orderkey`, `6,000,000` rows,
+//! 2. **Suite 2 — Mid-Scan dynamic filter pushdown for hash joins** (`lineitem_sf1_orderkey`, `6,000,000` rows,
 //!    NVMe `8T` & `s3_50ms` `8T`):
 //!    Probe `RecordBatchStream` begins scanning; immediately after Batch #0 arrives, HashJoin build finishes
 //!    and publishes `publish_bounds` + `publish_bloom` (`0.1%`, `1%`, `10%` selectivities) — pruning remaining
@@ -648,7 +648,7 @@ async fn bench_host_shape_nvme(
 }
 
 // ============================================================================
-// Suite 2: Mid-Scan `DynamicFilter` HashJoin Pushdown (`lineitem_sf1`, 6M Rows)
+// Suite 2: Mid-Scan dynamic filter pushdown for hash joins (`lineitem_sf1`, 6M Rows)
 // ============================================================================
 
 #[derive(Clone, Debug)]
@@ -879,7 +879,7 @@ fn run_dynamic_filter_suite(
     iters: usize,
 ) -> BenchResult {
     println!(
-        "\n=== Wave 5 Suite 2: Mid-Scan `DynamicFilter` HashJoin Pushdown (`lineitem_sf1`, 6,000,000 Rows, 8T) ==="
+        "\n=== Wave 5 Suite 2: Mid-Scan dynamic filter pushdown for hash joins (`lineitem_sf1`, 6,000,000 Rows, 8T) ==="
     );
     let (pq_path, vx_path) = ensure_sorted_orderkey_dataset(cache_dir, vx_session)?;
     let abs_vx = std::fs::canonicalize(&vx_path)?;
@@ -899,7 +899,7 @@ fn run_dynamic_filter_suite(
 
     for &(fmt_lbl, is_vortex) in &[("vortex", true), ("parquet", false)] {
         for &(store_lbl, is_cloud) in &[("nvme_8T", false), ("s3_50ms_8T", true)] {
-            // 1. Unpruned scan baseline (same HashJoin probe on emitted batches, `DynamicFilter` NOT published).
+            // 1. Unpruned scan baseline (same HashJoin probe on emitted batches, dynamic filter NOT published).
             let (base_ms, base_gets, base_bytes, _) = rt.block_on(bench_dynamic_filter_case(
                 if is_vortex { vx_session } else { pq_session },
                 local,

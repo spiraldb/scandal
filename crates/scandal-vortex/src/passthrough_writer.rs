@@ -1,6 +1,6 @@
 //! End-to-end zero-recompression `VortexPassthroughWriter` for LSM compaction (`#[cfg(feature = "merge")]`).
 //!
-//! Consumes [`MergeProgress`] directly from Driver 3 ([`Merge`]):
+//! Consumes [`MergeProgress`] directly from [`Merge`]:
 //! - On **`MergeProgress::PassthroughZone { source_idx, source_row_range, .. }`**: fetches the raw
 //!   compressed Vortex `Segment` bytes for that zone's layout subtree directly from input SST
 //!   `source_idx` via `IoScheduler` and copies the encoded data buffers **verbatim** into the output
@@ -100,7 +100,7 @@ pub struct PassthroughWriteResult {
     pub footer: Footer,
     ///Passthrough vs recompression write telemetry.
     pub write_stats: PassthroughWriteStats,
-    /// Underlying `MergeStats` from Driver 3 (`Merge`).
+    /// Underlying `MergeStats` from `Merge`.
     pub merge_stats: MergeStats,
 }
 

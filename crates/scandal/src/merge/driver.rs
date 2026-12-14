@@ -314,12 +314,6 @@ impl<K: MergeKey> Merge<K> {
         self.stats
     }
 
-    /// Compatibility entry point for callers migrating to [`Self::step`].
-    #[deprecated(note = "use step")]
-    pub fn step_io(&mut self) -> VortexResult<MergeProgress> {
-        self.step()
-    }
-
     /// Advances the sans-IO $K$-way `Merge` state machine by one step (`0` syscalls, `0` blocking).
     pub fn step(&mut self) -> VortexResult<MergeProgress> {
         self.started = true;

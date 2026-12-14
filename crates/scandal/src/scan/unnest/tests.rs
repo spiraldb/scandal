@@ -11,8 +11,8 @@ use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 use vortex_mask::Mask;
 
-use crate::ScanRequest;
 use crate::compile::{EvidenceEvaluator, ScanProgram};
+use crate::operator::scan::ScanRequest;
 use crate::plan::{
     Chunking, ConstantLeaf, Emit, FieldMaskOps, FieldTable, Lambda, ListMapping, Plan, RowIdLeaf,
     RowSet, UnnestNullHandling, UnnestSpec, ZoneBounds, col, get_item, is_null, list_contains,

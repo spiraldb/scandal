@@ -45,11 +45,11 @@ use scandal::io::{
     ByteRead, FetchPriority, IoIntent, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec,
     PhysicalRead, PhysicalReadResult, ReadTarget,
 };
+use scandal::operator::scan::BenchStealPool;
 use scandal::operator::scan::Scan;
 use scandal::operator::scan::ScanOrder;
 use scandal::operator::scan::ScanRequest;
 use scandal::plan::{LazyNode, NodeIo, Plan};
-use scandal::scan::BenchStealPool;
 use scandal::sync::{FlightAcquire, FlightTable, WaitQueue};
 use scandal_bench::compat::SyncPullScanner;
 use scandal_bench::tpch_gen::SqlDatasetGen;

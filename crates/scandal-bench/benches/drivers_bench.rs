@@ -1,9 +1,9 @@
 //! Wave 4 Phase-2/3 Multi-Driver & Iceberg v3 Puffin DV Benchmark Suite (`drivers_bench`):
 //!
-//! 1. **Driver 2 `SortedProbe` vs Full `Scan`** (`lineitem_sf1_sorted`, `6,000,000` rows sorted by `l_orderkey`)
+//! 1. **`SortedProbe` vs Full `Scan`** (`lineitem_sf1_sorted`, `6,000,000` rows sorted by `l_orderkey`)
 //!    across BOTH **Vortex** and **Parquet** at `0.01%` (`600`), `0.1%` (`6,000`), `1%` (`60,000`),
 //!    and `10%` (`600,000`) probe keys on `nvme` (`1T` / `8T`) and `s3_50ms` (`8T`).
-//! 2. **Driver 3 `Merge` (LSM Compaction)** over **8 sorted Vortex SST runs** (`1,048,576` rows,
+//! 2. **`Merge` (LSM Compaction)** over **8 sorted Vortex SST runs** (`1,048,576` rows,
 //!    `128` zones: `62.5%` disjoint `PassthroughZone`s + `37.5%` 8-way overlapping hot window with
 //!    wide payload columns) across `KeepAll`, `LastWriteWins`, and `Combine(SumNumeric)` vs a
 //!    naive decode-all 8-way `LoserTree` merge baseline on `nvme` and `s3_50ms`.
@@ -157,7 +157,7 @@ fn main() -> BenchResult {
 }
 
 // ============================================================================
-// Track A.1: Driver 2 `SortedProbe` vs Full `Scan` (`6M` Rows Sorted by `l_orderkey`)
+// Track A.1: `SortedProbe` vs Full `Scan` (`6M` Rows Sorted by `l_orderkey`)
 // ============================================================================
 
 struct ProbeQuery {
@@ -328,7 +328,7 @@ fn run_sorted_probe_suite(
     iters: usize,
 ) -> BenchResult {
     println!(
-        "\n=== Wave 4 Suite 1: Driver 2 `SortedProbe` vs Full `Scan` (`lineitem_sf1`, 6,000,000 Sorted Rows) ==="
+        "\n=== Wave 4 Suite 1: `SortedProbe` vs Full `Scan` (`lineitem_sf1`, 6,000,000 Sorted Rows) ==="
     );
     let (pq_path, vx_path) = ensure_sorted_lineitem_sf1(cache_dir, vx_session)?;
     let abs_pq = std::fs::canonicalize(&pq_path)?;
@@ -1221,7 +1221,7 @@ async fn bench_full_scan_parquet(
 }
 
 // ============================================================================
-// Track A.2: Driver 3 `Merge` (LSM Compaction over 8 Sorted Vortex SST Runs)
+// Track A.2: `Merge` (LSM Compaction over 8 Sorted Vortex SST Runs)
 // ============================================================================
 
 const NUM_SST_RUNS: usize = 8;
@@ -1350,7 +1350,7 @@ fn run_merge_lsm_suite(
     iters: usize,
 ) -> BenchResult {
     println!(
-        "\n=== Wave 4 Suite 2: Driver 3 `Merge` (8 Sorted Vortex SST Runs, 1,048,576 Rows / 128 Zones) ==="
+        "\n=== Wave 4 Suite 2: `Merge` (8 Sorted Vortex SST Runs, 1,048,576 Rows / 128 Zones) ==="
     );
     let sst_paths = ensure_lsm_sst_runs(cache_dir, vx_session)?;
     let mut abs_paths = Vec::with_capacity(NUM_SST_RUNS);

@@ -137,9 +137,9 @@ impl ExpansionRequest {
 
 #[cfg(test)]
 mod tests {
-    use crate::ScanRequest;
     use crate::compile::{EvidenceEvaluator, ScanProgram};
     use crate::format::{LayoutHints, LayoutRequirements};
+    use crate::operator::scan::ScanRequest;
     use crate::plan::{
         ColMask, CompareOperator, FieldId, PredicateId, SchemaProjection, col, dynamic, lit, lt,
     };

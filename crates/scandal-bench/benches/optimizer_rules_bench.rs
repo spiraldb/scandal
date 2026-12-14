@@ -8,7 +8,7 @@
 //!
 //! 1. `Q1_AggPush` (`AggregatePushdownRule` -> `ScandalAggExec`):
 //!    `SELECT COUNT(*), MIN(l_orderkey), MAX(l_orderkey), ROUND(SUM(l_quantity), 2) FROM lineitem WHERE l_orderkey >= 1000000`
-//! 2. `Q2_TopKZone` (`TopKZoneOrderRule` -> best-first zone order + TopK `DynamicFilter` early prune):
+//! 2. `Q2_TopKZone` (`TopKZoneOrderRule` -> best-first zone order + TopK dynamic filter early prune):
 //!    `SELECT l_orderkey, ROUND(l_extendedprice, 2) FROM lineitem ORDER BY l_orderkey DESC LIMIT 20`
 //! 3. `Q3_SortedSemi` (`SortedProbeJoinRule` -> `ScandalSortedProbeExec(MatchMode::Include)`):
 //!    `SELECT l_orderkey, ROUND(l_extendedprice, 2) FROM lineitem WHERE l_orderkey IN (SELECT p_orderkey FROM probe_keys_32) ORDER BY l_orderkey`
@@ -54,6 +54,7 @@ use parquet::arrow::ArrowWriter;
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use scandal::plan::SortOrder;
+use scandal_bench::plan_metrics::extract_scandal_plan_metrics;
 use scandal_bench::tpch_gen::SqlDatasetGen;
 use scandal_bench::{ThrottledMetrics, ThrottledObjectStore};
 use scandal_datafusion::{
@@ -677,28 +678,6 @@ fn verify_expected_rule_in_plan(
     Ok(())
 }
 
-fn extract_nvme_plan_io(plan: &Arc<dyn ExecutionPlan>) -> (u64, u64) {
-    let mut gets = 0_u64;
-    let mut bytes = 0_u64;
-    let _ = plan.apply(|node| {
-        let any_node = node.as_ref() as &dyn Any;
-        if let Some(sc) = any_node.downcast_ref::<ScandalExec>() {
-            let t = sc.telemetry();
-            gets = gets.saturating_add(t.pump.physical_gets);
-            bytes = bytes.saturating_add(t.pump.bytes_read);
-        } else if let Some(agg) = any_node.downcast_ref::<ScandalAggExec>() {
-            let t = agg.telemetry();
-            gets = gets.saturating_add(t.physical_gets);
-            bytes = bytes.saturating_add(t.bytes_transferred);
-        } else if let Some(pr) = any_node.downcast_ref::<ScandalSortedProbeExec>() {
-            let t = pr.telemetry();
-            gets = gets.saturating_add(t.physical_gets);
-        }
-        Ok(TreeNodeRecursion::Continue)
-    });
-    (gets, bytes)
-}
-
 fn canonicalize_batches(batches: &[RecordBatch], ordered: bool) -> BenchResult<Vec<String>> {
     let mut rows = Vec::new();
     for batch in batches {
@@ -758,9 +737,9 @@ async fn execute_query_bench(
             last_gets = m.gets;
             last_bytes = m.bytes;
         } else {
-            let (g, b) = extract_nvme_plan_io(&phys);
-            last_gets = g;
-            last_bytes = b;
+            let metrics = extract_scandal_plan_metrics(phys.as_ref());
+            last_gets = metrics.physical_gets.unwrap_or_default();
+            last_bytes = metrics.bytes_read.unwrap_or_default();
         }
 
         if iter_idx == 0 {

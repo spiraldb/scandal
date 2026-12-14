@@ -472,7 +472,7 @@ struct S3FifoShard<K, V> {
 
 /// Thread-safe sharded `S3-FIFO` cache with a protected pinned metadata/dictionary tier.
 ///
-/// Designed for Driver 4 (`RandomProbe`) and point-lookup workloads where hot index/dictionary pages and
+/// Designed for `RandomProbe` and point-lookup workloads where hot index/dictionary pages and
 /// Zipfian working-set data segments must survive interleaved cold scan/point-probe bursts.
 ///
 /// Weights limit index residency. Values that own allocations must carry

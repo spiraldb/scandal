@@ -9,9 +9,9 @@ pub mod state;
 mod wave_keys;
 
 pub use driver::SortedProbe;
-pub use file_cursor::{FileCursor, SortedChunkPlan, SortedFileState};
+pub use file_cursor::FileCursor;
 pub use key_spans::{KeySpanReadPlan, KeySpanRequest, ZoneKeySpans};
-pub use key_stream::{KeyEncode, KeyStream, ProbeKey};
+pub use key_stream::{KeyEncode, ProbeKey};
 pub use state::{
     MatchMode, SortedProbeOrderMode, SortedProbeProgress, SortedProbeState, SortedProbeStats,
 };

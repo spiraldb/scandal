@@ -46,7 +46,7 @@ use scandal::plan::{
     SeekGranularity,
 };
 
-use super::chunk::{SharedRowGroupDictCache, slice_range_pairs_from_read_buffers};
+use super::chunk::slice_range_pairs_from_read_buffers;
 use super::metadata::{ParquetRangeSlicer, pq_err};
 use super::pages::decompress::{PageRangePlanner, SparseChunkReader};
 use page_io::{SparseRowGroup, plan_multi_leaf_ranges};
@@ -171,12 +171,6 @@ impl ShreddedPack {
     #[must_use]
     pub fn with_metadata(mut self, metadata: Arc<ParquetMetaData>) -> Self {
         self.metadata = metadata;
-        self
-    }
-
-    /// Attaches RowGroup-shared dictionary cache handle (retained for API compatibility).
-    #[must_use]
-    pub fn with_shared_dicts(self, _shared_dicts: Arc<SharedRowGroupDictCache>) -> Self {
         self
     }
 

@@ -13,9 +13,9 @@ use vortex_array::arrays::{BoolArray, DictArray, VarBinViewArray};
 use vortex_expr::{get_item, root};
 use vortex_session::VortexSession;
 
-use crate::ScanRequest;
 use crate::compile::ZoneStats;
 use crate::io::IoRequest;
+use crate::operator::scan::ScanRequest;
 use crate::plan::{
     Emit, FieldMask, FieldMaskOps, FieldTable, LeafDecodeContext, LeafNode, NodeIo, Plan,
     ReadBuffers, RowSet, ShareId, ZoneBounds, ZoneSelection, ZoneSource,

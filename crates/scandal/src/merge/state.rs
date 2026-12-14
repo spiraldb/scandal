@@ -1,4 +1,4 @@
-//! Explicit state machine, telemetry, `PayloadCombineMode`, and 5-arm `MergeProgress` for Driver 3 (`Merge`).
+//! Explicit state machine, telemetry, `PayloadCombineMode`, and 5-arm `MergeProgress` for `Merge`.
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -8,7 +8,7 @@ use vortex_array::ArrayRef;
 use crate::plan::Plan;
 use crate::sync::Waiter;
 
-/// Explicit state machine for Driver 3 (`Merge`: LSM compaction / Merge-on-Read).
+/// Explicit state machine for `Merge` (LSM compaction / Merge-on-Read).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum MergeState {
     /// Asynchronously fetching per-run `ZonedLayout` statistics segments (`FetchPriority::Pioneer`).

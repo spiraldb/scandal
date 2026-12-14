@@ -64,13 +64,13 @@ pub use crate::unnest::ScandalUnnestRule;
 /// `PushdownSort` and `FilterPushdown(post_optimization)` passes:
 /// 1. **Pre-`PushdownSort` / Pre-`FilterPushdown(Post)`**:
 ///    - [`ScandalUnnestRule`]: fuses `UnnestExec` pipelines into [`ScandalUnnestExec`](crate::ScandalUnnestExec)
-///      so `FilterPushdown(Post)` propagates upstream join `DynamicFilter`s onto parent columns.
+///      so `FilterPushdown(Post)` propagates upstream join dynamic filters onto parent columns.
 ///    - `SortedProbeJoinRule` (`#[cfg(feature = "probe")]`): rewrites sorted semi/anti-joins before
 ///      `PushdownSort` pushes `SortExec` into `HashJoinExec` children.
 ///    - [`TopKZoneOrderRule`]: requests best-first visits before `FilterPushdown(Post)` wires
 ///      `SortExec`'s TopK `DynamicFilterPhysicalExpr` onto [`ScandalExec`].
 /// 2. **Post-`FilterPushdown(Post)`**:
-///    - [`NestedFieldProjectionRule`]: narrows `Struct` `FieldMask`s after runtime `DynamicFilter`s
+///    - [`NestedFieldProjectionRule`]: narrows `Struct` `FieldMask`s after runtime dynamic filters
 ///      are attached to [`ScandalExec`].
 ///    - [`AggregatePushdownRule`]: rewrites ungrouped aggregates onto [`ScandalAggExec`](crate::ScandalAggExec)
 ///      and compressed `DISTINCT` / `GROUP BY` onto [`ScandalGroupByExec`](crate::ScandalGroupByExec)

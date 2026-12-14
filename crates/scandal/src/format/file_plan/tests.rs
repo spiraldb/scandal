@@ -10,10 +10,10 @@ use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 
 use super::ExpandedFile;
-use crate::ScanRequest;
 use crate::compile::EvidenceEvaluator;
 use crate::format::{ExpansionRequest, LayoutRequirements, ZoneAnswers, ZoneGrain};
 use crate::io::{IoLimits, IoScheduler};
+use crate::operator::scan::ScanRequest;
 use crate::plan::{
     AggRequest, ConstantLeaf, EvidenceView, FieldId, LazyLayout, LazyNode, MetadataRequest, NodeIo,
     Plan, RowSet, SchemaProjection,

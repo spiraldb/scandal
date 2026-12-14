@@ -30,7 +30,6 @@ use vortex_error::VortexResult;
 use vortex_functions::byte_length::ByteLength;
 use vortex_functions::expr::byte_length;
 
-use crate::ScanRequest;
 use crate::compile::{EvidenceEvaluator, ScanProgram, ZoneStats};
 use crate::format::ExpansionRequest;
 use crate::format::LayoutDemand;
@@ -39,6 +38,7 @@ use crate::io::{
     ObjectSpec, PhysicalRead, PhysicalReadResult, ReadBatchBuilder, ReadTarget,
 };
 use crate::kernel::CoalesceConfig;
+use crate::operator::scan::ScanRequest;
 use crate::plan::ListMapping;
 use crate::plan::{
     AggRequest, AggregateFnRef, Chunking, ColMask, CompareOperator, DeleteSource,

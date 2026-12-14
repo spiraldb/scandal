@@ -9,9 +9,9 @@ use vortex_array::dtype::{DType, FieldNames, Nullability, StructFields};
 use vortex_error::VortexResult;
 
 use super::{CountKept, int};
-use crate::ScanRequest;
 use crate::format::{Directory, ExpansionRequest, FileFormat, LayoutRequirements};
 use crate::io::{IoLimits, IoScheduler, ObjectSpec};
+use crate::operator::scan::ScanRequest;
 use crate::plan::{FieldId, LazyLayout, LazyNode, NodeIo, Plan, RowSet, col, eq, lit};
 use crate::split::ResolvedDeleteSource;
 

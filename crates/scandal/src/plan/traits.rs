@@ -1848,7 +1848,7 @@ fn multiply_constant_sum_scalar(val: &Scalar, count: u64, return_dtype: &DType) 
     }
 }
 
-/// Output mode of a [`crate::scan::Scan`]: row projection, ungrouped scalar aggregation,
+/// Output mode of a [`crate::operator::scan::Scan`]: row projection, ungrouped scalar aggregation,
 /// streaming partial grouped aggregation (`GROUP BY` / `DISTINCT`), or fused `UNNEST`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Emit {

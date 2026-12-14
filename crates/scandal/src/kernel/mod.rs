@@ -3,9 +3,8 @@
 
 //! Pure synchronous zero-I/O execution kernels.
 //!
-//! Contains selection-set algebra (`RowSet`), per-conjunct pruning `Evidence` + lock-free
-//! `DynamicFilter`, cache-line-aligned Bisect-on-Steal `Cursor`, and
-//! bidirectional aligned range `Coalescer`.
+//! Includes row selection with [RowSet], work splitting with [Cursor] and
+//! range coalescing under [CoalesceConfig].
 
 pub(crate) mod admission;
 pub mod coalesce;

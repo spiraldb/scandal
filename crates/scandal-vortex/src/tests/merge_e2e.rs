@@ -1,4 +1,4 @@
-//! End-to-end Phase 3 Driver 3 (`Merge`: LSM Compaction / Merge-on-Read) tests over $K$ real
+//! End-to-end Phase 3 `Merge` (LSM Compaction / Merge-on-Read) tests over $K$ real
 //! sorted Vortex files (`LoserTree`, `PassthroughZone`, 2-stage winning-row late materialization).
 //!
 //! Exercises:

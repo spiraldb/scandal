@@ -1,4 +1,4 @@
-//! Driver 1 (`Scan`): `Frontier`, `ScanWorker`, `WorkerStep`, `IssuedCompute`, `WorkerStats`, `WorkerProgress`.
+//! `Scan`: `Frontier`, `ScanWorker`, `WorkerStep`, `IssuedCompute`, `WorkerStats`, `WorkerProgress`.
 
 pub mod agg;
 pub mod compute;
@@ -16,7 +16,7 @@ pub use steal::{BenchStealPool, BenchWorkerDeque};
 pub(crate) mod unnest;
 pub mod worker;
 
-pub use agg::{AccumulatorSet, AccumulatorSlot};
+pub use agg::AccumulatorSet;
 pub use compute::{
     ComputeResult, InlineExecutor, IssuedCompute, WorkerExecutor, WorkerProgress, WorkerStep,
 };
@@ -24,7 +24,7 @@ pub use driver::{
     EvidencePolicy, PreparedScan, Scan, ScanBuilder, ScanLease, ScanOptions, ScanOrder,
     ScanResourceSnapshot, SubtreeRanking,
 };
-pub use frontier::{Frontier, Morsel, PartitionRun, SatisfactionBySlot};
+pub(crate) use frontier::Morsel;
 pub use worker::{ScanWorker, WorkerDependencies, WorkerStats};
 
 #[cfg(test)]
@@ -45,12 +45,12 @@ mod tests {
     use vortex_error::VortexResult;
     use vortex_expr::{and, col, eq, gt_eq, lit, root};
 
-    use crate::ScanRequest;
     use crate::compile::{ScanProgram, ZoneStats};
     use crate::io::{
         ByteRead, FetchPriority, IoIntent, IoRequest, ObjectId, ObjectIdentity, ObjectSpec,
         PhysicalReadResult, ReadTarget,
     };
+    use crate::operator::scan::ScanRequest;
     use crate::plan::{
         AggRequest, AggregateFnRef, AggregateFnVTableExt, BoundExpression, ColMask, FieldId,
         FieldTable, LeafDecodeContext, LeafNode, NodeIo, NumericalAggregateOpts, Plan, ReadBuffers,

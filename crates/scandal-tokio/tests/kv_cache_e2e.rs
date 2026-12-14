@@ -11,7 +11,7 @@
 //! 3. **Tier-1 soundness with multi-conjunct filters**: Query A (`WHERE a < 50 AND b < 20`) evaluates
 //!    `b < 20` on a pre-narrowed row subset and MUST NOT corrupt Query B (`WHERE b < 20`)!
 //! 4. **Tier-2 `Emit::Aggregate` & `Plan::Lazy` 0-GET hit**: cached `COUNT` / `SUM` / `MIN` / `MAX`
-//!    over `Plan::Lazy` skips BOTH `LazyNode::expand_query` AND all leaf storage reads!
+//!    over `Plan::Lazy` skips BOTH `LazyNode::expand` AND all leaf storage reads!
 //! 5. **Correctness guards**: version bump invalidates cleanly, `DeleteSource::cache_digest` change
 //!    invalidates cleanly (and `None` digest fails closed), `DynamicExpression` bypasses cache,
 //!    corrupt cached bytes degrade cleanly to storage reads, and `SecondHitPolicy` stores on 2nd run
@@ -982,7 +982,7 @@ mod kv_cache_e2e_suite {
         assert_eq!(
             expand_calls.load(Ordering::Acquire),
             0,
-            "warm Plan::Lazy aggregate hit must skip LazyNode::expand_query completely (0 footer GETs)!"
+            "warm Plan::Lazy aggregate hit must skip LazyNode::expand completely (0 footer GETs)!"
         );
         assert_eq!(
             fixture.physical_gets.load(Ordering::Acquire),

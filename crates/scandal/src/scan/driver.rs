@@ -1,4 +1,4 @@
-//! Driver 1 (`Scan`): `open`, `splitter`, `worker`, `scheduler`, `dynamic_filter`, `telemetry`.
+//! Open a scan, attach workers and manage shared execution resources.
 
 use std::fmt;
 use std::ops::Range;
@@ -8,12 +8,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use vortex_array::dtype::DType;
 use vortex_session::VortexSession;
 
-use crate::ScanRequest;
 use crate::cache::ScanKvCache;
 use crate::host::HostScanTelemetry;
 use crate::io::{IoRequest, IoResourceSnapshot, IoScheduler};
 use crate::kernel::LateMatCostGate;
 use crate::morsel::ConjunctEwmaTable;
+use crate::operator::scan::ScanRequest;
 use crate::plan::Emit;
 use crate::plan::{Chunking, Plan};
 use crate::split::Splitter;
@@ -348,7 +348,7 @@ impl Scan {
         Splitter::new(plan, n)
     }
 
-    /// Spawns a new `ScanWorker` sharing this scan's `Frontier`, `IoScheduler`, `DynamicFilter`, and `CanonicalSlots`.
+    /// Creates a worker sharing the scan frontier, I/O scheduler and dynamic predicates.
     #[must_use]
     pub fn worker(&self) -> ScanWorker {
         self.try_worker(usize::MAX)

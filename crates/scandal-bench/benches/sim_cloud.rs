@@ -9,7 +9,7 @@
 //!    achieving zero extra S3 GETs on subsequent projection fetch!
 //! 3. **`RowOrdered` `LIMIT 100` Early Cutoff**: Multi-morsel `RowOrdered` scan stops at exact
 //!    row `100` in strict ordinal order without reading tail morsels!
-//! 4. **`DynamicFilter` Runtime Pruning**: Publishing tightened `DynamicFilter` falsifications
+//! 4. **dynamic filter Runtime Pruning**: Publishing tightened dynamic filter falsifications
 //!    skips unreached morsels in zero I/O!
 //! 5. **Rung-2 HTTP/1.1 Range + Fault Proxy (`S8`)**: Real loopback TCP/HTTP Range execution
 //!    with `ttfb_ms`, `jitter_ms`, `reset_peer_every_n = 5`, and `timeout` recovery across

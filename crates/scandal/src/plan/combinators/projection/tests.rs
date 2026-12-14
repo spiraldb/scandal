@@ -7,8 +7,8 @@ use vortex_array::dtype::{DType, PType};
 use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 
-use crate::ScanRequest;
 use crate::format::LayoutDemand;
+use crate::operator::scan::ScanRequest;
 use crate::plan::{
     ConstantEvidenceSource, ConstantLeaf, FieldId, FieldMask, FieldPath, FieldTable,
     PartitionRowIndex, PartitionSource, Plan, ReadPreview, RowSet, ShareId, col, eq, lit,

@@ -1,5 +1,5 @@
-//! Phase 3 Host Engine Embedding Kit E2E Proof (`DynamicFilter` + `RecordBatchStream` + `SyncPullScanner`):
-//! 1. Mid-scan `DynamicFilter` published after Batch #0 prunes `8/9` (`88.9% >= 80%`) of remaining
+//! Phase 3 Host Engine Embedding Kit E2E Proof (dynamic filter + `RecordBatchStream` + `SyncPullScanner`):
+//! 1. Mid-scan dynamic filter published after Batch #0 prunes `8/9` (`88.9% >= 80%`) of remaining
 //!    Vortex AND Parquet zones in **0 extra leaf I/O**, while tightening Zone 1's active chunk filter.
 //! 2. `LIMIT 100` (`with_row_limit(100)` and early stream/scanner `Drop`) stops cleanly with bounded
 //!    I/O, `cancelled_early == true`, and **0 leaked `SegmentBudget` permits** (`active_bytes() == 0`).
@@ -471,7 +471,7 @@ fn mid_scan_dynamic_filter_prunes_vortex_and_parquet_zones_with_zero_extra_leaf_
             drv.object_gets(obj) - open_gets
         };
 
-        // --- 1A. Mid-Scan `DynamicFilter` on Vortex via async `RecordBatchStream` ---
+        // --- 1A. Mid-Scan dynamic filter on Vortex via async `RecordBatchStream` ---
         let vx_sched = Arc::new(IoScheduler::new(IoLimits::default(), None));
         let vx_obj = vx_sched.register(ObjectSpec::new(
             ObjectIdentity::named("dyn_vx"),
@@ -544,7 +544,7 @@ fn mid_scan_dynamic_filter_prunes_vortex_and_parquet_zones_with_zero_extra_leaf_
         assert_eq!(vx_rows.len(), ZONE_ROWS + 151);
         assert_eq!(vx_rows.last().map(|(id, _)| *id), Some(450));
 
-        // --- 1B. Mid-Scan `DynamicFilter` (`InSet` + bounds) on Parquet via `SyncPullScanner` ---
+        // --- 1B. Mid-Scan dynamic filter (`InSet` + bounds) on Parquet via `SyncPullScanner` ---
         let pq_sched = Arc::new(IoScheduler::new(IoLimits::default(), None));
         let pq_obj = pq_sched.register(ObjectSpec::new(
             ObjectIdentity::named("dyn_pq"),

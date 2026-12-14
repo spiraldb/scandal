@@ -1280,7 +1280,6 @@ impl ParquetRowGroupFieldTable {
         )
         .with_metadata(Arc::clone(&self.shared.metadata))
         .with_file_len(self.shared.file_len)
-        .with_shared_dicts(Arc::clone(&self.shared.shared_dicts))
     }
 
     fn get_or_init_root_dict(

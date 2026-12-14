@@ -420,9 +420,6 @@
     "interface.html#fig-pull-loop": "hosts.html#fig-pull-loop",
     "interface.html#fig-request-anatomy": "contract.html#fig-request-anatomy",
     "execution.html#fig-morsel-sim": "parallel.html#fig-morsel-sim",
-    "execution.html#fig-lease-phases": "materialization.html#fig-morsel-phases",
-    "materialization.html#fig-lease-phases": "materialization.html#fig-morsel-phases",
-    "glossary.html#g-lease": "glossary.html#g-morsel",
     "execution.html#fig-morsel-phases": "materialization.html#fig-morsel-phases",
     "io.html#io-who": "hosts.html#who-saves"
 };

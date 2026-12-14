@@ -840,7 +840,7 @@ mod tests {
         let program = Arc::new(ScanProgram::project_all(&u64_dt, None));
         let scan = Scan::open(
             plan,
-            crate::ScanRequest::from(program),
+            crate::operator::scan::ScanRequest::from(program),
             ScanOrder::RowOrdered,
         )
         .expect("valid scan");

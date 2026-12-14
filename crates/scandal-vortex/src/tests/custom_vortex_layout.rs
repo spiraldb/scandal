@@ -13,7 +13,7 @@
 //!    applying a zero-I/O on-the-fly decode transform (`+10_000` tenant offset) + audit counters.
 //!
 //! Verified end-to-end through **`Scan`**, **`Splitter`**, and **`host::RecordBatchStream` +
-//! mid-scan `host::DynamicFilter`**.
+//! mid-scan dynamic filter**.
 
 #![allow(
     clippy::absolute_paths,
@@ -481,7 +481,7 @@ impl VortexLayoutLowerer for CustomTenantStructLowerer {
 }
 
 // ============================================================================
-// Test Helpers & End-to-End Proof (`Scan` + `Splitter` + `RecordBatchStream` + `DynamicFilter`)
+// Test Helpers & End-to-End Proof (`Scan` + `Splitter` + `RecordBatchStream` + dynamic filter)
 // ============================================================================
 
 fn make_session() -> VortexSession {

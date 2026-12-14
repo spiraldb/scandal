@@ -907,11 +907,11 @@ async fn topk_late_materialize_probe_wide_table_vortex_and_parquet() -> VortexRe
             hydrate_telem.rows_hydrated
         );
         let phase1_bytes = phase1_scans[0].telemetry().pump.bytes_read;
-        let total_late_bytes = phase1_bytes.saturating_add(hydrate_telem.physical_bytes_read);
+        let total_late_bytes = phase1_bytes.saturating_add(hydrate_telem.bytes_read);
         vortex_ensure!(
             total_late_bytes < eager_bytes_read && total_late_bytes * 2 < total_file_bytes,
             "{fmt_label}: expected substantial byte reduction from Top-K late materialization (late={total_late_bytes} B [phase1={phase1_bytes} B, hydrate={} B] vs eager={eager_bytes_read} B, total_file={total_file_bytes} B)",
-            hydrate_telem.physical_bytes_read
+            hydrate_telem.bytes_read
         );
 
         let sql20 = "SELECT payload_8, id, score, payload_0, payload_1, payload_2, payload_3, payload_4, payload_5, payload_6, payload_7, bucket FROM wide_tbl ORDER BY score DESC LIMIT 20";

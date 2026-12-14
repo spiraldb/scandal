@@ -5,9 +5,9 @@ use std::sync::Arc;
 
 use vortex_error::{VortexResult, vortex_bail};
 
-use crate::ScanRequest;
 use crate::format::{ExpansionRequest, Layout};
 use crate::io::IoScheduler;
+use crate::operator::scan::ScanRequest;
 use crate::plan::{Emit, Plan, RowDomain};
 use crate::scan::compute::expr_contains_row_idx;
 use crate::scan::frontier::{

@@ -1,7 +1,8 @@
 use super::*;
 use crate::format::LayoutRequirements;
 use crate::plan::RowSequence;
-use crate::scan::{InlineExecutor, PartitionRun, WorkerProgress};
+use crate::scan::frontier::PartitionRun;
+use crate::scan::{InlineExecutor, WorkerProgress};
 
 mod traversal;
 

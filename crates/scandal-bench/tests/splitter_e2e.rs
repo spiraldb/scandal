@@ -3,12 +3,10 @@
 //!    `Split` independently via `Scan` and proving bit-identical union with an unsplit `Scan`.
 //! 2. `ScanRequest`-guided file & zone pruning during split expansion (0 splits wasted on dead files,
 //!    0 data GETs on pruned files).
-//! 3. Wire roundtrip of `SplitDescriptor { source_id, root_row_range, prefetched_meta }` + remote worker
-//!    execution on fresh `IoScheduler`s with **0 redundant metadata/footer GETs**.
-//! 4. `Plan::Deleted` integration: data min/max pruning runs *before* `DeleteSource::fetch_deleted`
+//! 3. `Plan::Deleted` integration: data min/max pruning runs *before* `DeleteSource::fetch_deleted`
 //!    (`0` delete GETs on pruned files, `R7`), 100%-deleted files are skipped, and surviving splits
 //!    balance by exact post-delete `estimated_live_rows` with 0 worker delete I/O.
-//! 5. `ExpansionDepth::MinimalHierarchy` stops after expanding a top-level manifest `LazyNode`
+//! 4. `ExpansionDepth::MinimalHierarchy` stops after expanding a top-level manifest `LazyNode`
 //!    without expanding child shard/file `LazyNode`s once `target_splits` can already balance.
 
 #![allow(

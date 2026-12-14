@@ -1,10 +1,10 @@
 use super::*;
-use crate::ScanRequest;
 use crate::budget::SegmentBudget;
 use crate::io::{
     ByteRead, DeviceId, IoLimits, IoScheduler, MemoryPlacement, ObjectSpec, PhysicalReadResult,
     ReadTarget,
 };
+use crate::operator::scan::ScanRequest;
 use crate::plan::{FieldTable, col, gt, lit};
 use crate::scan::{Morsel, Scan, ScanOrder};
 use vortex_array::buffer::BufferHandle;

@@ -64,10 +64,11 @@ use object_store::{
     PutMultipartOptions, PutOptions, PutPayload, PutResult,
 };
 use parking_lot::RwLock;
+use scandal_bench::plan_metrics::{ScandalPlanMetrics, extract_scandal_plan_metrics};
 use scandal_bench::tpch_gen::{SqlBenchDatasets, SqlDatasetGen, TableFiles, tpch_queries};
 use scandal_bench::{ThrottledMetrics, ThrottledObjectStore};
 use scandal_datafusion::{
-    ScandalExec, ScandalFormat, ScandalObjectEntry, ScandalTableConfig, ScandalTableProvider,
+    ScandalFormat, ScandalObjectEntry, ScandalTableConfig, ScandalTableProvider,
     SessionStateBuilderExt,
 };
 use vortex::VortexSessionDefault;
@@ -446,20 +447,6 @@ const CLICKBENCH_QUERIES: &[SqlQuerySpec] = &[
     },
 ];
 
-#[derive(Copy, Clone, Debug, Default)]
-struct ScandalPlanMetrics {
-    present: bool,
-    cpu_pct: f64,
-    io_wait_pct: f64,
-    static_pruned: u64,
-    dyn_pruned: u64,
-    mean_wake_lag_us: u64,
-    max_wake_lag_us: u64,
-    pump_gets: u64,
-    pump_bytes: u64,
-    max_in_flight: usize,
-}
-
 #[derive(Clone, Debug)]
 struct QueryRunStats {
     median_ms: f64,
@@ -832,34 +819,30 @@ async fn run_suite(
 
     if backend == StorageBackend::Nvme {
         println!(
-            "\n{:<7} | {:<22} | {:>9} | {:>9} | {:>6} | {:>5} | {:>5} | {:>11} | {:>12} | {:>6}",
+            "\n{:<7} | {:<22} | {:>9} | {:>9} | {:>6} | {:>11} | {:>12} | {:>9}",
             "query",
             "engine",
             "med_ms",
             "min_ms",
             "rows",
-            "cpu%",
-            "io_w%",
             "stat/dyn_pr",
             "wake_us(m/x)",
-            "max_if"
+            "gets/peak"
         );
-        println!("{}", "-".repeat(112));
+        println!("{}", "-".repeat(99));
     } else {
         println!(
-            "\n{:<7} | {:<22} | {:>9} | {:>7} | {:>8} | {:>6} | {:>5} | {:>5} | {:>11} | {:>12}",
+            "\n{:<7} | {:<22} | {:>9} | {:>7} | {:>8} | {:>6} | {:>11} | {:>12}",
             "query",
             "engine",
             "med_ms",
             "s3_gets",
             "s3_mib",
             "max_if",
-            "cpu%",
-            "io_w%",
             "stat/dyn_pr",
             "wake_us(m/x)"
         );
-        println!("{}", "-".repeat(116));
+        println!("{}", "-".repeat(100));
     }
 
     for q in queries {
@@ -901,65 +884,44 @@ fn print_query_row(
     stats: &QueryRunStats,
 ) {
     let m = &stats.scandal_metrics;
-    let (cpu_s, iow_s, pr_s, wake_s, max_if_s) = if m.present {
+    let (pr_s, wake_s, peak) = if let Some(scan) = m.scan {
         (
-            format!("{:>4.0}%", m.cpu_pct),
-            format!("{:>4.0}%", m.io_wait_pct),
-            format!("{}/{}", m.static_pruned, m.dyn_pruned),
-            format!("{}/{}", m.mean_wake_lag_us, m.max_wake_lag_us),
-            format!("{}", m.max_in_flight),
+            format!("{}/{}", scan.static_zones_pruned, scan.dynamic_zones_pruned),
+            scan.mean_wake_lag_us().map_or_else(
+                || "-".to_owned(),
+                |mean| format!("{mean}/{}", scan.wake_to_dispatch_ns_max / 1_000),
+            ),
+            scan.max_in_flight.to_string(),
         )
     } else {
-        (
-            "-".to_owned(),
-            "-".to_owned(),
-            "-".to_owned(),
-            "-".to_owned(),
-            "-".to_owned(),
-        )
+        ("-".to_owned(), "-".to_owned(), "-".to_owned())
     };
+    let gets_and_peak = m
+        .physical_gets
+        .map_or_else(|| "-".to_owned(), |gets| format!("{gets}/{peak}"));
 
     if backend == StorageBackend::Nvme {
-        let if_or_gets = if m.present {
-            format!("{}/{}", m.pump_gets, m.max_in_flight)
-        } else {
-            max_if_s
-        };
         println!(
-            "{:<7} | {:<22} | {:>9.2} | {:>9.2} | {:>6} | {:>5} | {:>5} | {:>11} | {:>12} | {:>6}",
+            "{:<7} | {:<22} | {:>9.2} | {:>9.2} | {:>6} | {:>11} | {:>12} | {:>9}",
             qid,
             variant.label(),
             stats.median_ms,
             stats.min_ms,
             stats.out_rows,
-            cpu_s,
-            iow_s,
             pr_s,
             wake_s,
-            if_or_gets,
+            gets_and_peak,
         );
     } else {
-        let eff_gets = if stats.s3_metrics.gets > 0 {
-            stats.s3_metrics.gets
-        } else {
-            m.pump_gets
-        };
-        let eff_bytes = if stats.s3_metrics.bytes > 0 {
-            stats.s3_metrics.bytes
-        } else {
-            m.pump_bytes
-        };
-        let s3_mib = (eff_bytes as f64) / (1024.0 * 1024.0);
+        let s3_mib = (stats.s3_metrics.bytes as f64) / (1024.0 * 1024.0);
         println!(
-            "{:<7} | {:<22} | {:>9.2} | {:>7} | {:>8.2} | {:>6} | {:>5} | {:>5} | {:>11} | {:>12}",
+            "{:<7} | {:<22} | {:>9.2} | {:>7} | {:>8.2} | {:>6} | {:>11} | {:>12}",
             qid,
             variant.label(),
             stats.median_ms,
-            eff_gets,
+            stats.s3_metrics.gets,
             s3_mib,
             stats.s3_metrics.max_in_flight,
-            cpu_s,
-            iow_s,
             pr_s,
             wake_s,
         );
@@ -1361,118 +1323,6 @@ async fn execute_query_bench(
             scandal_metrics: last_scandal,
         },
     ))
-}
-
-fn extract_scandal_plan_metrics(plan: &dyn ExecutionPlan) -> ScandalPlanMetrics {
-    let mut static_pruned = 0u64;
-    let mut dyn_pruned = 0u64;
-    let mut max_wake_us = 0u64;
-    let mut sum_wake_us = 0u64;
-    let mut wake_nodes = 0u64;
-    let mut pump_gets = 0u64;
-    let mut pump_bytes = 0u64;
-    let mut max_if = 0usize;
-    let mut found = false;
-
-    visit_plan_metrics(
-        plan,
-        &mut found,
-        &mut static_pruned,
-        &mut dyn_pruned,
-        &mut sum_wake_us,
-        &mut max_wake_us,
-        &mut wake_nodes,
-        &mut pump_gets,
-        &mut pump_bytes,
-        &mut max_if,
-    );
-
-    if !found {
-        return ScandalPlanMetrics::default();
-    }
-
-    ScandalPlanMetrics {
-        present: true,
-        cpu_pct: 0.0,
-        io_wait_pct: 0.0,
-        static_pruned,
-        dyn_pruned,
-        mean_wake_lag_us: sum_wake_us.checked_div(wake_nodes).unwrap_or(0),
-        max_wake_lag_us: max_wake_us,
-        pump_gets,
-        pump_bytes,
-        max_in_flight: max_if,
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn visit_plan_metrics(
-    plan: &dyn ExecutionPlan,
-    found: &mut bool,
-    static_pruned: &mut u64,
-    dyn_pruned: &mut u64,
-    sum_wake_us: &mut u64,
-    max_wake_us: &mut u64,
-    wake_nodes: &mut u64,
-    pump_gets: &mut u64,
-    pump_bytes: &mut u64,
-    max_if: &mut usize,
-) {
-    if let Some(sc_exec) = (plan as &dyn std::any::Any).downcast_ref::<ScandalExec>() {
-        *found = true;
-        let tel = sc_exec.telemetry();
-        *static_pruned += tel.scan.static_zones_pruned;
-        *dyn_pruned += tel.scan.dynamic_zones_pruned;
-        let mean_us = tel.pump.mean_wake_lag_us();
-        let peak_us = tel.pump.max_wake_lag_us();
-        if tel.pump.pump_wakes > 0 {
-            *sum_wake_us += mean_us;
-            *wake_nodes += 1;
-        }
-        *max_wake_us = (*max_wake_us).max(peak_us);
-        *pump_gets += tel.pump.physical_gets;
-        *pump_bytes += tel.pump.bytes_read;
-        *max_if = (*max_if).max(tel.pump.max_in_flight_reads);
-    } else if plan.name().contains("Scandal")
-        && let Some(metrics) = plan.metrics()
-    {
-        *found = true;
-        for entry in metrics.iter() {
-            let name = entry.value().name();
-            let val = entry.value().as_usize() as u64;
-            match name {
-                "zones_pruned_static" => *static_pruned += val,
-                "zones_pruned_dynamic" => *dyn_pruned += val,
-                "io_pump_wake_lag_us" | "io_pump_mean_wake_lag_us" => {
-                    *sum_wake_us += val;
-                    *wake_nodes += 1;
-                    *max_wake_us = (*max_wake_us).max(val);
-                }
-                "io_pump_max_wake_lag_us" => {
-                    *max_wake_us = (*max_wake_us).max(val);
-                }
-                "physical_gets" | "io_physical_gets" => *pump_gets += val,
-                "bytes_read" | "bytes_scanned" => *pump_bytes += val,
-                "max_in_flight" => *max_if = (*max_if).max(entry.value().as_usize()),
-                _ => {}
-            }
-        }
-    }
-
-    for child in plan.children() {
-        visit_plan_metrics(
-            child.as_ref(),
-            found,
-            static_pruned,
-            dyn_pruned,
-            sum_wake_us,
-            max_wake_us,
-            wake_nodes,
-            pump_gets,
-            pump_bytes,
-            max_if,
-        );
-    }
 }
 
 fn merge_non_empty_batches(batches: &[RecordBatch]) -> BenchResult<RecordBatch> {

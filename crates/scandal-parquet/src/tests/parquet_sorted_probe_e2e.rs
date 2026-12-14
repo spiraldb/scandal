@@ -1,4 +1,4 @@
-//! End-to-end Phase 2 Driver 2 (`SortedProbe`) tests over real sorted Parquet v1/v2 files.
+//! End-to-end Phase 2 `SortedProbe` tests over real sorted Parquet v1/v2 files.
 //!
 //! Validates:
 //! - Real multi-RowGroup, multi-page sorted Parquet files (`Int64` in both `PLAIN` and

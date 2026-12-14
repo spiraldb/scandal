@@ -86,10 +86,10 @@ mod tests {
     use vortex_array::scalar::Scalar;
     use vortex_error::VortexResult;
 
-    use crate::ScanRequest;
     use crate::compile::ScanProgram;
     use crate::format::{LayoutRequirements, OrderedScanRequirement};
     use crate::io::{IoLimits, IoScheduler};
+    use crate::operator::scan::ScanRequest;
     use crate::plan::combinators::ConstantLeaf;
     use crate::plan::{DeleteSource, FieldId, NodeIo, Plan, PreloadedDeletes, RowSet};
 
