@@ -7,6 +7,7 @@ mod tests;
 use scandal::compile::ZoneStats;
 use scandal::format::{FileZone, FileZones, ZoneAnswers};
 use scandal::plan::{FieldId, MetadataRequest};
+use std::sync::Arc;
 use vortex_array::VortexSessionExecute as _;
 use vortex_array::aggregate_fn::fns::is_sorted::{IsSorted, IsSortedOptions};
 use vortex_array::aggregate_fn::{AggregateFnRef, AggregateFnVTableExt as _};
@@ -76,38 +77,22 @@ impl VortexFileNode {
     }
 
     /// Column `col`'s zones, from its prefetched zone map or else the footer's statistics.
-    pub(super) fn column_zones(&self, col: FieldId) -> Option<FileZones> {
+    pub(super) fn column_zones(&self, col: FieldId) -> Option<Arc<FileZones>> {
         let rows = self.footer.layout().row_count();
         if rows == 0 {
-            return Some(FileZones::default());
+            return Some(Arc::default());
         }
-        let file_sorted = self.file_proven_sorted(col).then_some(false);
-        let zones = match self.prefetched_zone_stat_column(col) {
-            Some((zone_len, entries)) => entries
-                .iter()
-                .enumerate()
-                .map_while(|(z, entry)| {
-                    let start = u64::try_from(z).ok()?.checked_mul(zone_len)?;
-                    (start < rows).then(|| FileZone {
-                        row_count: zone_len.min(rows - start),
-                        // Bounds include truncated and byte-bounded ones; exactness still
-                        // needs both true extremes.
-                        stats: ZoneStats {
-                            is_exact: entry.min.is_some() && entry.max.is_some(),
-                            ..entry.zone_stats.clone()
-                        },
-                        sorted_descending: file_sorted.or(entry.is_sorted.then_some(false)),
-                    })
-                })
-                .collect(),
-            None if self.has_zone_map(col) => return None,
-            None => vec![FileZone {
+        if self.has_zone_map(col) {
+            return self.prefetched_zones(col);
+        }
+        Some(Arc::new(FileZones {
+            zones: vec![FileZone {
                 row_count: rows,
                 stats: self.file_zone_stats(col)?,
-                sorted_descending: file_sorted,
+                sorted_descending: self.file_proven_sorted(col).then_some(false),
             }],
-        };
-        Some(FileZones { zones, fine: false })
+            fine: false,
+        }))
     }
 
     /// The file's own statistics prove column `col` sorted ascending.

@@ -307,7 +307,9 @@ impl FieldSource for WindowedFieldSource {
             return None;
         }
         let source = self.fields.field_zones(input, self.parent_rows)?;
-        zones::WindowedZones::clipped(source, self.parent_rows, &self.window)
+        source
+            .window(self.window.clone())
+            .or_else(|| zones::WindowedZones::clipped(source, self.parent_rows, &self.window))
     }
 
     fn validity(&self) -> VortexResult<Option<Arc<Plan>>> {
@@ -383,7 +385,17 @@ impl WindowedPlan {
                 false,
                 *share_id,
             )),
-            Plan::Zoned { data, .. } | Plan::Indexed { data, .. } => Self::slice(data, clamped)?,
+            Plan::Zoned { data, zones } => {
+                let sliced = Self::slice(data, clamped.clone())?;
+                match zones
+                    .partition(data)
+                    .and_then(|source| source.window(clamped))
+                {
+                    Some(source) => Arc::new(Plan::zoned(sliced, source)),
+                    None => sliced,
+                }
+            }
+            Plan::Indexed { data, .. } => Self::slice(data, clamped)?,
             Plan::Selected { data, restriction } => {
                 restriction.validate(data)?;
                 Arc::new(Plan::Selected {

@@ -107,7 +107,7 @@ pub use builder::run::VortexRun;
 pub use data_source::{ScandalDataSource, VortexFileEntry};
 pub use dict::DictLowerer;
 pub use field_source::VortexFieldSource;
-pub use format::{VortexFileNode, VortexFormat, VortexScanParams, VortexZoneStatEntry};
+pub use format::{VortexFileNode, VortexFormat, VortexScanParams};
 pub use leaf::{FlatLowerer, VortexFlatLeaf};
 pub use list_pack::{ListLowerer, ListViewLowerer};
 pub use lowerer::{ChunkedLowerer, IndexedLowerer, StructLowerer};

@@ -26,7 +26,7 @@ impl WindowedZones {
         let Some(rows) = data.row_domain().exact_rows() else {
             return sliced;
         };
-        if sliced.row_domain() == field.row_domain() {
+        if sliced.zone_partition().is_some() || sliced.row_domain() == field.row_domain() {
             return sliced;
         }
         match Self::clipped(Arc::clone(source), rows, window) {

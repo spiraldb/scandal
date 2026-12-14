@@ -20,11 +20,9 @@ use vortex_layout::layouts::zoned::Zoned;
 use vortex_layout::segments::{SegmentId, SegmentSource};
 
 use super::zone_table::VortexZoneTable;
-use super::{VortexFileNode, VortexZoneStatEntry};
+use super::{VortexFileNode, zone_stats};
 use crate::builder::FooterTail;
-
-/// A column's zone length and one statistics entry per zone.
-pub(super) type ZoneStatColumn = (u64, Arc<[VortexZoneStatEntry]>);
+use scandal::format::FileZones;
 
 /// Where one column's zone map lives in the file.
 struct ZoneMap {
@@ -33,56 +31,33 @@ struct ZoneMap {
     zone_len: u64,
     zones: usize,
     segment: u32,
-    read: ByteRead,
 }
 
 impl VortexFileNode {
-    /// Column `col`'s zone length and per-zone statistics, decoded from its zone map on first use;
-    /// `None` when the column has no usable zone map.
-    pub(super) async fn zone_stat_column(
-        &self,
-        col: FieldId,
-        object: ObjectId,
-        io: &mut IoCx<'_>,
-    ) -> VortexResult<Option<ZoneStatColumn>> {
-        if let Some(cached) = self.zone_bounds.read().get(&col) {
-            return Ok(cached.clone());
-        }
-        let decoded = match self.locate_zone_map(col)? {
-            None => None,
-            Some(map) => {
-                let handle = match self.zone_segments.get(&map.segment) {
-                    Some(handle) => handle.clone(),
-                    None => {
-                        let target = ReadTarget::new(object, map.read);
-                        io.submit_fetch([target], FetchPriority::Pioneer)
-                            .wait()
-                            .await?
-                            .pop()
-                            .ok_or_else(|| vortex_err!("zone-map read returned no buffer"))?
-                    }
-                };
-                Some((map.zone_len, self.decode_zone_map(&map, handle)?))
-            }
-        };
-        self.zone_bounds.write().insert(col, decoded.clone());
-        Ok(decoded)
-    }
-
-    /// Like [`Self::zone_stat_column`], but without I/O: `None` also when the column's zone map
-    /// was not prefetched or does not decode.
-    pub(super) fn prefetched_zone_stat_column(&self, col: FieldId) -> Option<ZoneStatColumn> {
-        if let Some(cached) = self.zone_bounds.read().get(&col) {
+    /// Decode a resident column only on demand. A missing map stays unknown.
+    pub(super) fn prefetched_zones(&self, col: FieldId) -> Option<Arc<FileZones>> {
+        if let Some(cached) = self.scalar_zones.read().get(&col) {
             return cached.clone();
         }
-        let Some(map) = self.locate_zone_map(col).ok()? else {
-            self.zone_bounds.write().insert(col, None);
-            return None;
-        };
+        let map = self.locate_zone_map(col).ok()??;
         let handle = self.zone_segments.get(&map.segment)?.clone();
-        let decoded = (map.zone_len, self.decode_zone_map(&map, handle).ok()?);
-        self.zone_bounds.write().insert(col, Some(decoded.clone()));
-        Some(decoded)
+        let mut ctx = self.session.create_execution_ctx();
+        let stats = self.decode_stats_table(&map, handle, &mut ctx).ok()?;
+        let zones = zone_stats::decode_zones(
+            &stats,
+            map.zone_len,
+            self.footer.layout().row_count(),
+            self.file_proven_sorted(col),
+            &map.column_dtype,
+            &mut ctx,
+        )
+        .ok()
+        .map(Arc::new);
+        self.scalar_zones
+            .write()
+            .entry(col)
+            .or_insert(zones)
+            .clone()
     }
 
     /// Top-level column `col`'s layout.
@@ -128,7 +103,7 @@ impl VortexFileNode {
             return Ok(None);
         };
         let segment = *segment;
-        let Some(spec) = usize::try_from(segment)
+        let Some(_) = usize::try_from(segment)
             .ok()
             .and_then(|i| self.footer.segment_map().get(i))
         else {
@@ -144,24 +119,7 @@ impl VortexFileNode {
             zone_len,
             zones,
             segment,
-            read: ByteRead::Range {
-                byte_offset: spec.offset,
-                len_bytes: spec.length,
-                alignment: spec.alignment,
-            },
         }))
-    }
-
-    fn decode_zone_map(
-        &self,
-        map: &ZoneMap,
-        handle: BufferHandle,
-    ) -> VortexResult<Arc<[VortexZoneStatEntry]>> {
-        let mut ctx = self.session.create_execution_ctx();
-        let stats = self.decode_stats_table(map, handle, &mut ctx)?;
-        let entries =
-            VortexZoneStatEntry::decode_all(&stats, map.zones, &map.column_dtype, &mut ctx)?;
-        Ok(Arc::from(entries))
     }
 
     /// Column `col`'s prefetched zone map as a canonical zone table, decoded on first use and

@@ -3,9 +3,6 @@
 
 mod plan;
 mod summary;
-#[cfg(test)]
-mod tests;
-mod window;
 mod zone_maps;
 mod zone_stats;
 mod zone_table;
@@ -19,8 +16,8 @@ use futures::future::BoxFuture;
 use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
 use scandal::compile::CompiledConjunct;
-use scandal::format::ExpandedFile;
 use scandal::format::SubtreeDemand;
+use scandal::format::{ExpandedFile, FileZones};
 use scandal::format::{ExpansionRequest, FileFormat, ZoneAnswerCache, ZoneAnswers, ZoneGrain};
 use scandal::io::ObjectSpec;
 use scandal::plan::LazyNode;
@@ -33,7 +30,6 @@ use vortex_file::Footer;
 use vortex_layout::segments::SegmentSource;
 use vortex_session::VortexSession;
 
-pub use self::zone_stats::{CachedVortexZoneBounds, VortexZoneStatEntry};
 pub(crate) use self::zone_table::VortexZoneTable;
 use crate::DecodedZoneStatsCache;
 use crate::builder::read_footer;
@@ -82,13 +78,14 @@ pub struct VortexFileNode {
     object: ObjectSpec,
     footer: Footer,
     zone_segments: Arc<FxHashMap<u32, BufferHandle>>,
-    zone_bounds: Arc<RwLock<CachedVortexZoneBounds>>,
+    scalar_zones: Arc<RwLock<CachedScalarZones>>,
     zone_tables: Arc<RwLock<CachedZoneTables>>,
     zone_answers: Arc<ZoneAnswerCache>,
     zone_stats: Arc<DecodedZoneStatsCache>,
     session: VortexSession,
 }
 
+type CachedScalarZones = FxHashMap<FieldId, Option<Arc<FileZones>>>;
 type CachedZoneTables = FxHashMap<FieldId, Option<Arc<VortexZoneTable>>>;
 
 impl fmt::Debug for VortexFileNode {
@@ -139,7 +136,7 @@ impl VortexFileNode {
             object,
             footer,
             zone_segments: Arc::new(zone_segments),
-            zone_bounds: Arc::default(),
+            scalar_zones: Arc::default(),
             zone_tables: Arc::default(),
             zone_answers: Arc::default(),
             zone_stats: Arc::new(DecodedZoneStatsCache::new()),
@@ -243,18 +240,16 @@ pub struct VortexScanParams<'a> {
     open_conjuncts: &'a [CompiledConjunct],
     /// Whether `open_conjuncts` adds dynamic conjuncts to `static_conjuncts`.
     has_open_dynamic_conjuncts: bool,
-    /// Columns whose per-zone statistics the plan must carry for dynamic filters.
-    dynamic_zone_cols: &'a [FieldId],
     /// What to read and evaluate.
     demand: Option<Arc<SubtreeDemand>>,
     /// Preferred rows per morsel.
     target_morsel_rows: Option<u64>,
     /// Split morsels along the file's natural chunk boundaries.
     prefer_natural_chunks: bool,
-    /// Keep each zone in its own morsel.
-    one_zone_per_morsel: bool,
-    /// Workers that will scan the plan concurrently; sizes [`VortexFileNode::plan_scan`]'s
-    /// shared state, and is ignored when planning dynamic zones.
+    /// A key whose native zones drive the visit order. Other predicates
+    /// may narrow rows but cannot choose unrelated work boundaries.
+    order_key: Option<FieldId>,
+    /// Workers that will scan the plan concurrently.
     expected_workers: usize,
     /// Rows deleted from the file, in file row ordinals, applied to each planned window.
     deletes: Option<&'a Arc<dyn DeleteSource>>,
@@ -266,7 +261,12 @@ impl<'a> VortexScanParams<'a> {
     #[must_use]
     pub fn for_request(request: &'a ExpansionRequest, dtype: &DType) -> Self {
         let (requirements, hints) = (request.requirements(), request.hints());
-        let one_zone_per_morsel = request.ranks_dynamic_zones() || requirements.ordered.is_some();
+        let order_key = requirements.ordered.map(|order| order.column).or_else(|| {
+            hints
+                .zone_order
+                .filter(|_| request.ranks_dynamic_zones())
+                .map(|hint| hint.column)
+        });
         let prune = request.allows_open_pruning();
         Self {
             static_conjuncts: if prune {
@@ -276,11 +276,10 @@ impl<'a> VortexScanParams<'a> {
             },
             open_conjuncts: if prune { request.open_conjuncts() } else { &[] },
             has_open_dynamic_conjuncts: prune && request.has_open_dynamic_conjuncts(),
-            dynamic_zone_cols: &requirements.dynamic_zone_cols,
             demand: Some(request.demand_for(dtype)),
             target_morsel_rows: hints.target_morsel_rows,
-            prefer_natural_chunks: hints.target_morsel_rows.is_none() && !one_zone_per_morsel,
-            one_zone_per_morsel,
+            prefer_natural_chunks: hints.target_morsel_rows.is_none() && order_key.is_none(),
+            order_key,
             expected_workers: hints.expected_workers,
             deletes: request.deletes(),
         }
@@ -296,17 +295,7 @@ impl VortexFileNode {
     ) -> BoxFuture<'a, VortexResult<ExpandedFile>> {
         async move {
             let object = io.bind_object(&self.object)?;
-            let mut params = VortexScanParams::for_request(request, self.dtype());
-            // An ordered scan over fine zones gets one morsel per zone of the key's zone map,
-            // so each morsel lines up with the zone statistics `zone_aggregates` answers from.
-            if let Some(ordered) = request.requirements().ordered
-                && ordered.fine_zones
-                && params.target_morsel_rows.is_none()
-                && let Some(zone_len) = self.zone_len(ordered.column)
-            {
-                params.target_morsel_rows = Some(zone_len);
-                params.prefer_natural_chunks = false;
-            }
+            let params = VortexScanParams::for_request(request, self.dtype());
             let (plan, dynamic_zones_pruned) = self.plan_scan(object, &params, io).await?;
             let plan = ExpandedFile {
                 dynamic_zones_pruned,

@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 
 use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxHashMap;
@@ -463,7 +463,15 @@ pub struct PrebuiltZoneStatColumns {
     pub nan_count_arr: Option<ArrayRef>,
 }
 
-type CachedZoneStatsEntry = (StructArray, Arc<[ZoneStats]>, Arc<PrebuiltZoneStatColumns>);
+#[derive(Clone, Debug)]
+struct CachedZoneStatsEntry {
+    table: StructArray,
+    // Sparse aggregates and prebuilt proof columns can use the table without
+    // unpacking every scalar. Share the first unpack across all source windows.
+    stats: Arc<OnceLock<VortexResult<Arc<[ZoneStats]>>>>,
+    prebuilt: Arc<PrebuiltZoneStatColumns>,
+}
+
 type CachedSlotEntry = (LayoutRef, Option<LayoutRef>);
 type CachedChunkOffsetsEntry = (LayoutRef, Arc<[u64]>);
 type CachedMorselWindowsEntry = (
@@ -518,10 +526,8 @@ impl DecodedZoneStatsCache {
         object_id: ObjectId,
         segment_id: u32,
     ) -> Option<(StructArray, Arc<[ZoneStats]>)> {
-        self.entries
-            .read()
-            .get(&(object_id, segment_id))
-            .map(|(st, zs, _)| (st.clone(), Arc::clone(zs)))
+        let (table, stats, _) = self.get_full_for_object(object_id, segment_id)?;
+        Some((table, stats))
     }
 
     /// Looks up the full cached `(StructArray, Arc<[ZoneStats]>, Arc<PrebuiltZoneStatColumns>)` entry (`ObjectId(0)`).
@@ -540,7 +546,43 @@ impl DecodedZoneStatsCache {
         object_id: ObjectId,
         segment_id: u32,
     ) -> Option<(StructArray, Arc<[ZoneStats]>, Arc<PrebuiltZoneStatColumns>)> {
-        self.entries.read().get(&(object_id, segment_id)).cloned()
+        let entry = self.entries.read().get(&(object_id, segment_id)).cloned()?;
+        let stats = entry
+            .stats
+            .get()
+            .and_then(|result| result.as_ref().ok())
+            .cloned()
+            .unwrap_or_default();
+        Some((entry.table, stats, entry.prebuilt))
+    }
+
+    /// Ranking is opportunistic. Never unpack a table or wait for its decoder.
+    pub(crate) fn try_stats_for_object(
+        &self,
+        object_id: ObjectId,
+        segment_id: u32,
+    ) -> Option<Arc<[ZoneStats]>> {
+        let entries = self.entries.try_read()?;
+        let stats = entries.get(&(object_id, segment_id))?.stats.get()?;
+        stats.as_ref().ok().cloned()
+    }
+
+    /// Upgrade a table-only entry without holding the map lock during extraction.
+    pub(crate) fn get_or_extract_for_object(
+        &self,
+        object_id: ObjectId,
+        segment_id: u32,
+        extract: impl FnOnce(&StructArray) -> VortexResult<Vec<ZoneStats>>,
+    ) -> VortexResult<Arc<[ZoneStats]>> {
+        let Some(entry) = self.entries.read().get(&(object_id, segment_id)).cloned() else {
+            vortex_bail!("missing decoded zone table for segment {segment_id}");
+        };
+        // The table is immutable. Extraction and any decode error are
+        // deterministic, with no I/O or waits on a host future.
+        entry
+            .stats
+            .get_or_init(|| extract(&entry.table).map(Arc::from))
+            .clone()
     }
 
     /// Inserts a decoded `(StructArray, Arc<[ZoneStats]>)` under `segment_id` (`ObjectId(0)`).
@@ -577,7 +619,15 @@ impl DecodedZoneStatsCache {
         self.entries
             .write()
             .entry((object_id, segment_id))
-            .or_insert((table, stats, prebuilt));
+            .or_insert_with(|| CachedZoneStatsEntry {
+                table,
+                stats: Arc::new(if stats.is_empty() {
+                    OnceLock::new()
+                } else {
+                    OnceLock::from(Ok(stats))
+                }),
+                prebuilt,
+            });
     }
 
     /// Returns the number of distinct `(ObjectId, SegmentId)` entries decoded into this cache.
@@ -1414,6 +1464,7 @@ pub trait VortexLayoutLowerer: Send + Sync + fmt::Debug + 'static {
 #[derive(Debug, Default, Clone)]
 pub struct VortexLowererRegistry {
     lowerers: Arc<FxHashMap<LayoutId, Arc<dyn VortexLayoutLowerer>>>,
+    builtin: bool,
 }
 
 impl VortexLowererRegistry {
@@ -1436,11 +1487,18 @@ impl VortexLowererRegistry {
             .register(Arc::new(ZonedLowerer))
             .register(Arc::new(LegacyStatsLowerer))
             .register(Arc::new(IndexedLowerer));
+        reg.builtin = true;
         reg
+    }
+
+    /// Only the unmodified built-ins guarantee the native physical row mapping.
+    pub(crate) const fn is_builtin(&self) -> bool {
+        self.builtin
     }
 
     /// Registers (or replaces) a [`VortexLayoutLowerer`] for its [`LayoutId`].
     pub fn register(&mut self, lowerer: Arc<dyn VortexLayoutLowerer>) -> &mut Self {
+        self.builtin = false;
         Arc::make_mut(&mut self.lowerers).insert(lowerer.id(), lowerer);
         self
     }

@@ -9,9 +9,10 @@ use vortex_array::dtype::DType;
 use vortex_error::{VortexResult, vortex_bail};
 use vortex_layout::LayoutRef;
 
+use crate::stats::VortexZoneSource;
 use scandal::cache::PlanCacheIdentity;
 use scandal::format::SubtreeDemand;
-use scandal::plan::{FieldSource, Plan};
+use scandal::plan::{BoundExpression, FieldMaskOps, FieldSource, Plan, ZoneSource};
 
 use super::registry::VortexLowerCx;
 
@@ -117,6 +118,26 @@ impl VortexFieldSource {
 }
 
 impl FieldSource for VortexFieldSource {
+    fn field_zones(&self, input: &BoundExpression, rows: u64) -> Option<Arc<dyn ZoneSource>> {
+        // A custom lowerer can change the meaning of a child. Only the
+        // built-in mapping can answer from descriptors before field lowering.
+        if !self.cx.registry().is_builtin() {
+            return None;
+        }
+        let field = FieldMaskOps::physical_field(input, self.layout.dtype())?;
+        let child = self.layout.slot(field.0 + 1).ok()??;
+        if child.row_count() != self.layout.row_count() || child.dtype() != input.dtype() {
+            return None;
+        }
+        let view = self.cx.row_window().unwrap_or(0..child.row_count());
+        if view.end.checked_sub(view.start)? != rows || view.end > child.row_count() {
+            return None;
+        }
+        Some(Arc::new(
+            VortexZoneSource::for_layout(&child, &self.cx).ok()??,
+        ))
+    }
+
     fn resident_field_plan(&self, field: scandal::plan::FieldId) -> Option<Arc<Plan>> {
         self.cached_fields.try_read()?.get(&field.0).cloned()
     }
