@@ -48,7 +48,7 @@ use scandal::io::{ObjectId, ObjectIdentity};
 use scandal::operator::scan::InlineExecutor;
 use scandal::operator::scan::ScanWorker;
 use scandal::operator::scan::ScanWorkerProgress;
-use scandal::sync::WaitRegistration;
+use scandal::sync::{WaitRegistration, Waiter};
 use vortex::array::ArrayRef;
 use vortex::array::ExecutionCtx;
 use vortex::array::buffer::BufferHandle;
@@ -460,8 +460,7 @@ impl DuckDbIo {
                     let ScanWorkerProgress::Blocked(waiter) = progress else {
                         continue;
                     };
-                    let progress_waiter = self.0.scheduler.driver_waiter();
-                    let budget_waiter = self.0.scheduler.budget().map(|b| b.waiter());
+                    let (progress_waiter, budget_waiter) = Self::driver_waiters(&self.0.scheduler);
                     let subscribe = |waker: &Waker| {
                         let worker = waiter.register_scoped(waker.clone())?;
                         let io = progress_waiter.register_scoped(waker.clone())?;
@@ -515,6 +514,18 @@ impl DuckDbIo {
                 }
             }
         }
+    }
+
+    // Capture both epochs before sampling demand. New demand wakes the
+    // driver. A refund alone can only unblock existing demand, including
+    // a provisional dispatch that another worker might return to the queue.
+    fn driver_waiters(scheduler: &IoScheduler) -> (Waiter, Option<Waiter>) {
+        let progress = scheduler.driver_waiter();
+        let memory = scheduler
+            .budget()
+            .map(|budget| budget.waiter())
+            .filter(|_| scheduler.needs_driver());
+        (progress, memory)
     }
 
     /// Drains formable reads belonging to `session_id`.
@@ -751,6 +762,11 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
 
+    use super::DuckDbIo;
+    use scandal::budget::SegmentBudget;
+    use scandal::io::{
+        ByteRead, FetchPriority, IoIntent, IoLimits, IoScheduler, ObjectSpec, ReadTarget,
+    };
     use scandal::sync::WaitQueue;
     use std::sync::Barrier;
     use std::task::{Wake, Waker};
@@ -778,6 +794,35 @@ mod tests {
             self.0.wait();
             self.0.wait();
         }
+    }
+
+    #[test]
+    fn idle_driver_observes_new_demand_then_a_refund() {
+        let budget = SegmentBudget::new(64);
+        let scheduler = Arc::new(IoScheduler::new(IoLimits::nvme(), Some(budget.clone())));
+        let object = scheduler.register(ObjectSpec::nvme("queued", Some(64)));
+        let scope = scheduler.scope();
+        let mut session = scope.session();
+        let held = budget.try_force_acquire(64).unwrap();
+        let (driver, memory) = DuckDbIo::driver_waiters(&scheduler);
+        assert!(memory.is_none());
+        let _ = session.submit(
+            ReadTarget::new(object, ByteRead::range(0, 64)),
+            IoIntent::Fetch(FetchPriority::Normal),
+        );
+        scope.flush(&mut session);
+        assert!(driver.has_advanced());
+        assert!(scheduler.issue_reads(None, 1).next().is_none());
+        let (_, memory) = DuckDbIo::driver_waiters(&scheduler);
+        let memory = memory.expect("pending read needs memory");
+        let task = CountingTask(Arc::default());
+        let mut state = WorkerWaitState::default();
+        let (park, waker) = state.park_waker();
+        let _registration = memory.register_scoped(waker).expect("stable budget");
+        assert!(park.park(&task));
+        drop(held);
+        assert_eq!(task.0.load(Ordering::Acquire), 1);
+        assert!(scheduler.issue_reads(None, 1).next().is_some());
     }
 
     #[test]
