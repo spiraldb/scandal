@@ -2,6 +2,8 @@
 //! Setup includes binding, plan construction and worker creation. First and total
 //! are cumulative from that same start through first nonempty materialization
 //! on any worker and receipt of all worker outputs, respectively.
+//! `resident_dispatch` pairs same-thread handoff with inline driving. The
+//! budgets count compute tasks per drive call, without yielding to the runtime.
 
 use std::ops::Range;
 use std::sync::{Arc, mpsc};
@@ -11,7 +13,7 @@ use scandal::compile::EvidenceEvaluator;
 use scandal::format::SubtreeDemand;
 use scandal::io::IoRequest;
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{Scan, ScanOrder};
+use scandal::operator::scan::{Scan, ScanOrder, WorkerExecutor};
 use scandal::plan::Emit;
 use scandal::plan::{
     ArrayExprExt, BoundExpression, DecodeCx, LeafNode, PartitionRowIndex, PartitionSource, Plan,
@@ -151,6 +153,41 @@ enum Path {
     Lazy,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum Dispatch {
+    Step,
+    Drive1,
+    Drive16,
+    DriveUnlimited,
+}
+
+impl Dispatch {
+    fn budget(self) -> Option<usize> {
+        match self {
+            Self::Step => None,
+            Self::Drive1 => Some(1),
+            Self::Drive16 => Some(16),
+            Self::DriveUnlimited => Some(usize::MAX),
+        }
+    }
+}
+
+struct CountingExecutor<'a> {
+    budget: usize,
+    computes: &'a mut usize,
+}
+
+impl WorkerExecutor for CountingExecutor<'_> {
+    fn compute_budget(&self) -> usize {
+        self.budget
+    }
+
+    fn before_compute(&mut self) -> VortexResult<()> {
+        *self.computes += 1;
+        Ok(())
+    }
+}
+
 impl Path {
     fn sample(
         self,
@@ -159,7 +196,9 @@ impl Path {
         input: &Arc<Input>,
         filtered: bool,
         round: usize,
+        mode: Option<Dispatch>,
     ) -> VortexResult<()> {
+        let budget = mode.and_then(Dispatch::budget);
         let start = Instant::now();
         let project = col("payload").bind(input.dtype())?;
         let filter = filtered
@@ -198,9 +237,15 @@ impl Path {
             pool.submit(
                 index,
                 Box::pin(async move {
-                    let result = match worker {
-                        Some(worker) => Output::scan(worker, start, false).await,
-                        None => input.direct(index, workers, &project, filter.as_ref(), start),
+                    let result = match (worker, budget) {
+                        (Some(worker), Some(budget)) => {
+                            Output::scan_with(worker, start, false, |worker, ctx, computes| {
+                                worker.drive(ctx, &mut CountingExecutor { budget, computes })
+                            })
+                            .await
+                        }
+                        (Some(worker), None) => Output::scan(worker, start, false).await,
+                        (None, _) => input.direct(index, workers, &project, filter.as_ref(), start),
                     };
                     tx.send(result).expect("resident collector");
                 }),
@@ -215,6 +260,9 @@ impl Path {
             );
         }
         let total = start.elapsed();
+        if let Some(scan) = &scan {
+            assert!(scan.is_drained()?);
+        }
 
         let first = outputs
             .iter()
@@ -239,13 +287,16 @@ impl Path {
                 Pool::Fixed(_) => "fixed",
                 Pool::Tokio(_) => "tokio",
             };
-            println!(
-                "resident,{host},{workers},{self:?},{},{filtered},{round},{},{},{},{rows},{batches},{active},{computes},{blocked}",
-                input.partition_count(),
-                setup.as_nanos(),
-                first.as_nanos(),
-                total.as_nanos(),
+            let groups = input.partition_count();
+            let run = (total - setup).as_nanos();
+            let (setup, first, total) = (setup.as_nanos(), first.as_nanos(), total.as_nanos());
+            let fields = format_args!(
+                "{host},{workers},{self:?},{groups},{filtered},{round},{setup},{first},{total},{rows},{batches},{active},{computes},{blocked}"
             );
+            match mode {
+                None => println!("resident,{fields}"),
+                Some(mode) => println!("resident_dispatch,{fields},{mode:?},{run}"),
+            }
         }
         Ok(())
     }
@@ -267,11 +318,47 @@ fn resident_matrix() -> VortexResult<()> {
                 for input in &inputs {
                     for filtered in [false, true] {
                         for path in paths {
-                            path.sample(&pool, workers, input, filtered, round)?;
+                            path.sample(&pool, workers, input, filtered, round, None)?;
                         }
                     }
                 }
                 paths.rotate_left(1);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "manual paired resident compute dispatch comparison"]
+fn resident_dispatch() -> VortexResult<()> {
+    println!(
+        "\nresident_dispatch,host,workers,path,input_batches,filtered,round,setup_ns,first_worker_batch_ns,total_ns,output_rows,output_batches,output_workers,compute_steps,blocked_steps,mode,run_ns"
+    );
+    let inputs = [Arc::new(Input::new(1)?), Arc::new(Input::new(GROUPS)?)];
+    for host in [Host::Fixed, Host::Tokio] {
+        for workers in [1, 8] {
+            let pool = Pool::new(host, workers);
+            let mut modes = [
+                Dispatch::Step,
+                Dispatch::Drive1,
+                Dispatch::Drive16,
+                Dispatch::DriveUnlimited,
+            ];
+            // Two warmups, then twelve rounds. Each mode occupies each
+            // position three times for every input, path and selectivity.
+            for iteration in 0_usize..14 {
+                let round = iteration.saturating_sub(1);
+                for input in &inputs {
+                    for filtered in [false, true] {
+                        for path in [Path::Flat, Path::Lazy] {
+                            for mode in modes {
+                                path.sample(&pool, workers, input, filtered, round, Some(mode))?;
+                            }
+                        }
+                    }
+                }
+                modes.rotate_left(1);
             }
         }
     }

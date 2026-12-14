@@ -156,14 +156,31 @@ impl Output {
         Ok(())
     }
 
-    async fn scan(mut worker: ScanWorker, start: Instant, copy: bool) -> VortexResult<Self> {
+    fn scan(
+        worker: ScanWorker,
+        start: Instant,
+        copy: bool,
+    ) -> impl Future<Output = VortexResult<Self>> {
+        Self::scan_with(worker, start, copy, |worker, _, _| worker.step())
+    }
+
+    async fn scan_with(
+        mut worker: ScanWorker,
+        start: Instant,
+        copy: bool,
+        mut next: impl FnMut(
+            &mut ScanWorker,
+            &mut ExecutionCtx,
+            &mut usize,
+        ) -> VortexResult<ScanWorkerProgress>,
+    ) -> VortexResult<Self> {
         let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
         let mut out = Self {
             copy,
             ..Self::default()
         };
         loop {
-            let batch = match worker.step()? {
+            let batch = match next(&mut worker, &mut ctx, &mut out.computes)? {
                 ScanWorkerProgress::Yield => continue,
                 ScanWorkerProgress::Batch(batch) => Some(batch),
                 ScanWorkerProgress::Compute(work) => {
