@@ -5,7 +5,7 @@ use arrow_array::types::{Float64Type, Int64Type, UInt64Type};
 use arrow_array::{Float64Array, Int64Array, UInt64Array};
 use arrow_schema::{DataType, Field, Schema};
 use scandal::plan::FieldId;
-use scandal::scan::group_by::build_zone_folded_group_batch;
+use scandal::scan::group_by::build_zone_group_batch;
 use vortex::VortexSessionDefault as _;
 use vortex_array::ExecutionCtx;
 use vortex_array::aggregate_fn::fns::sum_v2::SumV2;
@@ -71,7 +71,7 @@ fn grouped_sum_and_avg_distinguish_empty_from_zero() -> TestResult {
         })
         .collect::<vortex_error::VortexResult<Vec<_>>>()?;
     let key_dtype = DType::Primitive(PType::U64, Nullability::NonNullable);
-    let batch = build_zone_folded_group_batch(&key_dtype, &requests, &rows)?;
+    let batch = build_zone_group_batch(&key_dtype, &requests, &rows)?;
     let schema = Arc::new(Schema::new(vec![
         Field::new("key", DataType::UInt64, false),
         Field::new("sum", DataType::Int64, true),

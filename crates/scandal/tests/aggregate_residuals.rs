@@ -19,7 +19,7 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use scandal::compile::ScanProgram;
 use scandal::io::IoRequest;
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{OrderMode, Scan, ScanAggState, WorkerProgress};
+use scandal::operator::scan::{AccumulatorSet, OrderMode, Scan, WorkerProgress};
 use scandal::plan::{
     AggRequest, AggregateFnRef, AggregateFnVTableExt, EvalCx, FieldId, FieldMask, FieldMaskOps,
     FieldTable, IoCx, LeafNode, NumericalAggregateOpts, Plan, ReadBuffers, RowSet, ZoneBounds,
@@ -231,7 +231,7 @@ fn run_aggregates(plan: Arc<Plan>, query: ScanProgram) -> VortexResult<Vec<Scala
     let mut worker = scan.worker();
     for _ in 0..256 {
         if matches!(worker.step()?, WorkerProgress::Done) {
-            return worker.take_agg_state()?.finish();
+            return worker.take_accumulators()?.finish();
         }
     }
     vortex_bail!("in-memory scan did not finish")
@@ -263,7 +263,7 @@ fn partial_windows_follow_each_measures_own_residual_selection() -> VortexResult
             Max.bind(NumericalAggregateOpts::default()),
         )?,
     ];
-    let mut merged = ScanAggState::try_new(&requests)?;
+    let mut merged = AccumulatorSet::try_new(&requests)?;
     let query = ScanProgram::compile_aggregates(None, requests);
     let scan = Scan::builder(
         plan,
@@ -283,7 +283,7 @@ fn partial_windows_follow_each_measures_own_residual_selection() -> VortexResult
                         .as_struct()
                         .field_by_idx(slot)
                         .ok_or_else(|| vortex_err!("absent measure"))?;
-                    merged.fold_partial(slot, &value)?;
+                    merged.merge_partial(slot, &value)?;
                 }
                 batches += 1;
             }

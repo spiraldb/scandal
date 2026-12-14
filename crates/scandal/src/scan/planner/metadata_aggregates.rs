@@ -13,7 +13,7 @@ mod tests;
 pub(in crate::scan) use fields::FieldBatches;
 pub(in crate::scan) use groups::GroupRequest;
 pub(in crate::scan) use slots::MeasureRequests;
-pub(crate) use slots::{AggregateDemand, AggregateInputs};
+pub(crate) use slots::{AggregateInputs, ResidualAggregateRows};
 
 use std::ops::Range;
 
@@ -26,13 +26,13 @@ use crate::plan::{AggRequest, RowSet, ZoneBounds, ZoneSelection};
 /// Whole physical zones on which every residual has been discharged.
 /// A partial selection, including an exact bitmap result, is still useful for
 /// pruning, but cannot consume an exact partial for the whole zone.
-pub(in crate::scan) struct ZoneFold<'a> {
+pub(in crate::scan) struct ZoneAggregateCoverage<'a> {
     bounds: &'a ZoneBounds,
     rows: &'a RowSet,
-    eligible: ZoneSelection,
+    eligible_zones: ZoneSelection,
 }
 
-impl<'a> ZoneFold<'a> {
+impl<'a> ZoneAggregateCoverage<'a> {
     pub(in crate::scan) fn selected(
         bounds: &'a ZoneBounds,
         row_count: u64,
@@ -42,11 +42,11 @@ impl<'a> ZoneFold<'a> {
             return None;
         }
         rows.checked_row_count_within(row_count)?;
-        let eligible = ZoneSelection::new(bounds.len(), ZoneSet::whole(bounds, rows));
+        let eligible_zones = ZoneSelection::new(bounds.len(), ZoneSet::whole(bounds, rows));
         Some(Self {
             bounds,
             rows,
-            eligible,
+            eligible_zones,
         })
     }
 
@@ -55,22 +55,22 @@ impl<'a> ZoneFold<'a> {
     pub(in crate::scan) fn require_proofs(mut self, residuals: ResidualConjuncts<'_>) -> Self {
         for idx in residuals.remaining() {
             let Some(rows) = residuals.proven_rows(idx) else {
-                self.eligible.selected = ZoneSet::default();
+                self.eligible_zones.selected = ZoneSet::default();
                 break;
             };
-            self.eligible.selected = self
-                .eligible
+            self.eligible_zones.selected = self
+                .eligible_zones
                 .selected
                 .intersection(&ZoneSet::whole(self.bounds, rows));
-            if self.eligible.selected.is_empty() {
+            if self.eligible_zones.selected.is_empty() {
                 break;
             }
         }
         self
     }
 
-    pub(in crate::scan) fn selection(&self) -> &ZoneSelection {
-        &self.eligible
+    pub(in crate::scan) fn eligible_zones(&self) -> &ZoneSelection {
+        &self.eligible_zones
     }
 
     pub(in crate::scan) fn bounds(&self) -> &ZoneBounds {
@@ -78,23 +78,24 @@ impl<'a> ZoneFold<'a> {
     }
 
     pub(in crate::scan) fn possible(&self, require_all: bool) -> bool {
-        !self.eligible.selected.is_empty()
-            && (!require_all || self.eligible.selected.rows(self.bounds).len() == self.rows.len())
+        !self.eligible_zones.selected.is_empty()
+            && (!require_all
+                || self.eligible_zones.selected.rows(self.bounds).len() == self.rows.len())
     }
 
     /// Response offsets are local to this request. Translate back to the
     /// physical domain only for the zones whose states we actually consumed.
-    pub(in crate::scan) fn residual(&self, folded: &[bool]) -> RowSet {
-        if folded.len() != self.eligible.selected_count() {
+    pub(in crate::scan) fn residual_rows(&self, consumed_zones: &[bool]) -> RowSet {
+        if consumed_zones.len() != self.eligible_zones.selected_count() {
             return self.rows.clone();
         }
-        if folded.iter().all(|&done| done) {
+        if consumed_zones.iter().all(|&done| done) {
             return self
                 .rows
-                .difference(&self.eligible.selected.rows(self.bounds));
+                .difference(&self.eligible_zones.selected.rows(self.bounds));
         }
         let mut removed: Vec<Range<u64>> = Vec::new();
-        for (z, &done) in self.eligible.ordinals().zip(folded) {
+        for (z, &done) in self.eligible_zones.ordinals().zip(consumed_zones) {
             if done && let Some(zone) = self.bounds.zone_row_range(z) {
                 if let Some(prev) = removed.last_mut()
                     && prev.end == zone.start
@@ -110,21 +111,21 @@ impl<'a> ZoneFold<'a> {
     }
 
     pub(in crate::scan) fn complete(&self, columns: &[Vec<Option<Scalar>>]) -> Vec<bool> {
-        let mut folded = vec![true; self.eligible.selected_count()];
+        let mut consumed_zones = vec![true; self.eligible_zones.selected_count()];
         for column in columns {
-            if column.len() != folded.len() {
-                folded.fill(false);
+            if column.len() != consumed_zones.len() {
+                consumed_zones.fill(false);
                 break;
             }
-            for (ok, partial) in folded.iter_mut().zip(column) {
+            for (ok, partial) in consumed_zones.iter_mut().zip(column) {
                 *ok &= partial.is_some();
             }
         }
-        folded
+        consumed_zones
     }
 
     pub(in crate::scan) fn counts(&self, request: &AggRequest) -> Vec<Option<Scalar>> {
-        self.eligible
+        self.eligible_zones
             .ordinals()
             .map(|z| {
                 let span = self.bounds.zone_row_range(z)?;

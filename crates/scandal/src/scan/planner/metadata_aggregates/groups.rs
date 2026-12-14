@@ -23,7 +23,7 @@ impl<'a> GroupRequest<'a> {
         let [key] = keys else { return None };
         if key.dtype().is_float()
             || DynamicExprUpdates::new(key).is_some()
-            || (0..aggs.len()).any(|slot| !program.can_fold_slot(slot))
+            || (0..aggs.len()).any(|slot| !program.has_stable_aggregate_input(slot))
         {
             return None;
         }

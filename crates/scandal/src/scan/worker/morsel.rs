@@ -36,8 +36,13 @@ impl ScanWorker {
         }
         let mut execution = MorselExecution::new(morsel, satisfaction_by_slot);
         execution.pending_result_cache = cache;
-        if !execution.morsel.subtree_context.aggregates.shared() {
-            // A full-query tuple would count previously folded slots twice.
+        if !execution
+            .morsel
+            .subtree_context
+            .residual_aggregate_rows
+            .uses_common_selection()
+        {
+            // A full-query tuple would count previously completed slots twice.
             execution.pending_result_cache = None;
         } else if execution.pending_result_cache.is_none()
             && let Some((kv, meta)) = self.morsel_lookup(&mut execution)

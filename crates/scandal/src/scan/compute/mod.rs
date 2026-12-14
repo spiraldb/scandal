@@ -43,7 +43,7 @@ use crate::sync::Waiter;
 
 use super::frontier::Morsel;
 use super::planner::fields::ProjectInput;
-use super::planner::fold::AggregateInputs;
+use super::planner::metadata_aggregates::AggregateInputs;
 use super::unnest::{UnnestFinalPlan, UnnestListTarget, UnnestOffsetsPlan};
 
 pub(crate) use self::decode::{

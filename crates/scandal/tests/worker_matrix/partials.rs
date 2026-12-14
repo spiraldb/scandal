@@ -12,7 +12,7 @@ use scandal::compile::ScanProgram;
 use scandal::format::ExpansionRequest;
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{
-    OrderMode, Scan, ScanAggState, ScanOptions, WorkerProgress, WorkerStep,
+    AccumulatorSet, OrderMode, Scan, ScanOptions, WorkerProgress, WorkerStep,
 };
 use scandal::plan::{
     AggRequest, AggregateFnVTableExt, IoCx, LazyLayout, LazyNode, NumericalAggregateOpts, Plan,
@@ -89,7 +89,7 @@ fn merge(scan: &Scan, batches: &[ArrayRef], cap: usize) -> VortexResult<Vec<Scal
     let names = FieldNames::from_iter((0..types.len()).map(|i| format!("a{i}")));
     let schema = DType::Struct(StructFields::new(names, types), Nullability::NonNullable);
     let mut ctx = ExecutionCtx::new(scan.session().clone());
-    let mut state = ScanAggState::try_new(requests)?;
+    let mut state = AccumulatorSet::try_new(requests)?;
     for batch in batches.iter().rev() {
         assert_eq!(batch.len(), 1);
         assert_eq!(batch.dtype(), &schema);
@@ -98,9 +98,9 @@ fn merge(scan: &Scan, batches: &[ArrayRef], cap: usize) -> VortexResult<Vec<Scal
         let count = fields.field_by_idx(0).expect("count");
         let rows = count.as_primitive().as_::<u64>().expect("non-null count");
         assert!((1..=cap as u64).contains(&rows), "rows={rows} cap={cap}");
-        state.fold_partial(0, &count)?;
+        state.merge_partial(0, &count)?;
         for slot in 1..requests.len() {
-            state.fold_partial(slot, &fields.field_by_idx(slot).expect("sum state"))?;
+            state.merge_partial(slot, &fields.field_by_idx(slot).expect("sum state"))?;
         }
     }
     state.finish()
@@ -190,7 +190,7 @@ fn pending_host_compute_still_owns_partial_windows() -> VortexResult<()> {
                 WorkerProgress::Blocked(_) => vortex_bail!("unexpected wait after completion"),
             }
         }
-        assert!(worker.take_agg_state().is_err());
+        assert!(worker.take_accumulators().is_err());
         drop(worker);
         assert_eq!(merge(&scan, &batches, 7)?[0], Scalar::from(64_u64));
         assert!(!scan.has_unclaimed_work());
@@ -270,7 +270,7 @@ fn fixed_struct_state_can_answer_more_rows_than_the_window() -> VortexResult<()>
     .start();
     let mut worker = base.worker();
     while !matches!(worker.step()?, WorkerProgress::Done) {}
-    let sum = worker.take_agg_state()?.export_partials()?[1].clone();
+    let sum = worker.take_accumulators()?.export_partials()?[1].clone();
     let opens = Arc::new(AtomicUsize::new(0));
     let root = Arc::new(Plan::Lazy(Arc::new(WindowedFile {
         base: 1,

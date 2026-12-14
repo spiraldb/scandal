@@ -212,7 +212,7 @@ impl ScanWorker {
                     dtype,
                     &satisfaction_by_slot,
                     selection.is_some() || !subtree_context.zone_rechecks.is_empty(),
-                    &subtree_context.aggregates,
+                    &subtree_context.residual_aggregate_rows,
                 )
                 .into_demand()
         });

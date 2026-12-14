@@ -1,6 +1,6 @@
 //! DataFusion 56 [`ExecutionPlan`] (`ScandalAggExec`) executing ungrouped `COUNT(*)`, `COUNT(expr)`,
 //! `MIN(expr)`, `MAX(expr)`, `SUM(expr)`, and `AVG(expr)` via open Vortex v3 `AggRequest` +
-//! `AccumulatorRef` (`ScanAggState` + `Emit::Aggregate`), folding satisfied zones in 0 leaf I/O
+//! `AccumulatorRef` (`AccumulatorSet` + `Emit::Aggregate`), folding satisfied zones in 0 leaf I/O
 //! and scanning only uncertain/fallback zones.
 //! Distinct counts stream bounded key sets to the native DataFusion final aggregate.
 
@@ -446,7 +446,7 @@ impl RunState for SharedAggScanState {
 }
 
 /// DataFusion 56 [`ExecutionPlan`] executing ungrouped aggregates directly over [`ScandalExec`]
-/// via [`scandal::operator::scan::ScanAggState`] (`AggregateFnRef` + `AccumulatorRef`).
+/// via [`scandal::operator::scan::AccumulatorSet`] (`AggregateFnRef` + `AccumulatorRef`).
 pub struct ScandalAggExec {
     source: Arc<ScandalExec>,
     mode: AggregateMode,

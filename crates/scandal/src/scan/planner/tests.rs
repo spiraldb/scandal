@@ -11,7 +11,7 @@ use vortex_expr::bound::and;
 use vortex_session::VortexSession;
 
 use super::fields::{FieldDemand, Projection};
-use super::fold::AggregateDemand;
+use super::metadata_aggregates::ResidualAggregateRows;
 use super::{EvidenceScope, Planner};
 use crate::ScanRequest;
 use crate::compile::{EvidenceEvaluator, ScanProgram};
@@ -97,11 +97,12 @@ fn tightening_rebinds_a_previously_satisfied_conjunct() -> VortexResult<()> {
     // Partial proofs use the original row ordinals even when all rows
     // survive. Compaction would apply them to unrelated rows.
     let partial = [ConjunctSatisfaction::Partial(RowSet::from_range(3..6))];
-    let positioned = planner.subtree_request(&dtype, &partial, false, &AggregateDemand::default());
+    let positioned =
+        planner.subtree_request(&dtype, &partial, false, &ResidualAggregateRows::default());
     assert!(!positioned.compaction_allowed());
     assert!(
         !planner
-            .subtree_request(&dtype, &partial, false, &AggregateDemand::default())
+            .subtree_request(&dtype, &partial, false, &ResidualAggregateRows::default())
             .into_expansion_request()
             .allows_open_pruning()
     );
@@ -112,7 +113,7 @@ fn tightening_rebinds_a_previously_satisfied_conjunct() -> VortexResult<()> {
             .bind(0, conjunct, Some(&before), &sat)
             .is_none()
     );
-    let satisfied = planner.subtree_request(&dtype, &sat, false, &AggregateDemand::default());
+    let satisfied = planner.subtree_request(&dtype, &sat, false, &ResidualAggregateRows::default());
     assert!(satisfied.row_predicates().is_empty());
     let child = satisfied.into_expansion_request();
     assert!(child.open_conjuncts().is_empty());
@@ -142,7 +143,7 @@ fn tightening_rebinds_a_previously_satisfied_conjunct() -> VortexResult<()> {
             .is_none()
     );
     let rebound = planner
-        .subtree_request(&dtype, &sat, false, &AggregateDemand::default())
+        .subtree_request(&dtype, &sat, false, &ResidualAggregateRows::default())
         .into_demand();
     let mut changes = Vec::new();
     planner.refresh(session, &mut ctx, |idx, generation| {
@@ -160,7 +161,7 @@ fn tightening_rebinds_a_previously_satisfied_conjunct() -> VortexResult<()> {
     );
     assert_ne!(before.snap_eval, after.snap_eval);
     let child = planner
-        .subtree_request(&dtype, &sat, false, &AggregateDemand::default())
+        .subtree_request(&dtype, &sat, false, &ResidualAggregateRows::default())
         .into_expansion_request();
     assert_eq!(child.open_conjuncts()[0].eval, after.snap_eval);
     assert!(child.open_conjuncts()[0].satisfy_proof.is_none());
@@ -243,8 +244,13 @@ fn equal_length_residuals_retain_their_compiled_slots_across_updates() -> Vortex
     static_only[slot] = ConjunctSatisfaction::AllAtGen(generation);
     let mut live_only = [ConjunctSatisfaction::None, ConjunctSatisfaction::None];
     live_only[1 - slot] = ConjunctSatisfaction::All;
-    let a = planner.subtree_request(&dtype, &static_only, false, &AggregateDemand::default());
-    let b = planner.subtree_request(&dtype, &live_only, true, &AggregateDemand::default());
+    let a = planner.subtree_request(
+        &dtype,
+        &static_only,
+        false,
+        &ResidualAggregateRows::default(),
+    );
+    let b = planner.subtree_request(&dtype, &live_only, true, &ResidualAggregateRows::default());
     assert_eq!(a.row_predicates()[0].expression, fixed);
     assert_eq!(a.row_predicates()[0].id, PredicateId::Filter(1 - slot));
     assert_eq!(b.row_predicates()[0].id, PredicateId::Filter(slot));
@@ -252,8 +258,12 @@ fn equal_length_residuals_retain_their_compiled_slots_across_updates() -> Vortex
     assert_ne!(previous, fixed);
     // A cache lookup can delay expansion past the next dynamic update.
     cutoff.store(8, Ordering::Relaxed);
-    let refreshed =
-        planner.subtree_request(&dtype, &static_only, false, &AggregateDemand::default());
+    let refreshed = planner.subtree_request(
+        &dtype,
+        &static_only,
+        false,
+        &ResidualAggregateRows::default(),
+    );
     assert_eq!(refreshed.row_predicates().len(), 2);
     assert_ne!(refreshed.row_predicates()[slot].expression, previous);
     let a = a.into_expansion_request();
@@ -306,7 +316,7 @@ fn standalone_and_planner_capture_unnest_hints_at_different_boundaries() -> Vort
     );
     let mut next = || {
         planner
-            .subtree_request(&table, &[], false, &AggregateDemand::default())
+            .subtree_request(&table, &[], false, &ResidualAggregateRows::default())
             .into_expansion_request()
     };
     let hints = |expansion: &crate::format::ExpansionRequest| {

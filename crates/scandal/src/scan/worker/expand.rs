@@ -2,7 +2,7 @@
 //! A pending operation keeps its discovery guard until publication or retirement.
 use super::evidence::{Acquisition, Sources, SubtreeEvidence};
 use super::*;
-use crate::scan::planner::expansion::ZoneDemand;
+use crate::scan::planner::expansion::EvidenceUse;
 
 impl ScanWorker {
     /// Resolve each new physical input once, before it can be published.
@@ -169,19 +169,19 @@ impl ScanWorker {
                     if !subtree.plan.has_exact_physical_rows() {
                         continue;
                     }
-                    let demand = ZoneDemand::choose(
+                    let demand = EvidenceUse::choose(
                         subtree.plan.estimated_physical_rows(),
                         sources.available(),
                         self.registration.output.order_buffer().is_some(),
                         || self.has_unsatisfied_conjuncts(&subtree.satisfaction_by_slot),
                     );
                     match demand {
-                        ZoneDemand::Descend => continue,
-                        ZoneDemand::Prune => {
+                        EvidenceUse::Descend => continue,
+                        EvidenceUse::Prune => {
                             self.registration.output.retire_if_placed(range);
                             return Ok(());
                         }
-                        ZoneDemand::Evaluate | ZoneDemand::FoldOnly => {}
+                        EvidenceUse::Evaluate | EvidenceUse::AggregatesOnly => {}
                     }
                     // Capture the generation before binding. Only chosen lookups
                     // belong in the task. Completion needs just the zone partition.
@@ -257,7 +257,7 @@ impl ScanWorker {
                     lazy.dtype(),
                     &subtree.satisfaction_by_slot,
                     !whole || !subtree.subtree_context.zone_rechecks.is_empty(),
-                    &subtree.subtree_context.aggregates,
+                    &subtree.subtree_context.residual_aggregate_rows,
                 );
                 if subtree_request.is_empty()
                     || lazy.prune(&subtree_request) == crate::plan::PruneDecision::CannotMatch
@@ -293,7 +293,7 @@ impl ScanWorker {
 
                 return Ok(());
             }
-            let demand = &mut subtree.subtree_context.aggregates;
+            let demand = &mut subtree.subtree_context.residual_aggregate_rows;
             if let Some(requests) = self.planner.request.summary_requests(
                 self.planner.residuals(&subtree.satisfaction_by_slot),
                 pending_deletes,
@@ -332,7 +332,7 @@ impl ScanWorker {
                         .at_row(range.as_ref().map_or(0, |rows| rows.start));
                     self.reduce_ready(&position, None, |state, _| {
                         for (slot, partial) in summaries {
-                            state.fold_partial(slot, &partial)?;
+                            state.merge_partial(slot, &partial)?;
                             demand.consume_whole(slot, count);
                         }
                         Ok(())
@@ -352,7 +352,7 @@ impl ScanWorker {
             lazy.dtype(),
             &subtree.satisfaction_by_slot,
             !whole || !subtree.subtree_context.zone_rechecks.is_empty(),
-            &subtree.subtree_context.aggregates,
+            &subtree.subtree_context.residual_aggregate_rows,
         );
         if subtree_request.is_empty()
             || lazy.prune(&subtree_request) == crate::plan::PruneDecision::CannotMatch
@@ -375,7 +375,13 @@ impl ScanWorker {
             self.registration.frontier.publish(subtree, None);
             return Ok(());
         }
-        let cache = if whole && !pending_deletes && subtree.subtree_context.aggregates.shared() {
+        let cache = if whole
+            && !pending_deletes
+            && subtree
+                .subtree_context
+                .residual_aggregate_rows
+                .uses_common_selection()
+        {
             self.lazy_result_meta(
                 lazy,
                 &subtree.satisfaction_by_slot,

@@ -8,7 +8,7 @@ use super::opportunity::FilterInput;
 use super::*;
 use crate::compile::evidence::ProofBatch;
 use crate::scan::EvidenceEvent;
-use crate::scan::planner::expansion::ZoneDemand;
+use crate::scan::planner::expansion::EvidenceUse;
 use crate::scan::planner::fields::FieldDemand;
 use crate::scan::planner::{EvidenceBinding, EvidenceScope};
 use crate::scan::scheduling::BindingTrace;
@@ -304,11 +304,11 @@ impl ScanWorker {
         &mut self,
         subtree: &PendingSubtree,
         sources: &Sources,
-        demand: ZoneDemand,
+        demand: EvidenceUse,
     ) -> VortexResult<Acquisition> {
         let bounds = sources.bounds();
         let zone_count = bounds.map_or(0, ZoneBounds::len);
-        if demand != ZoneDemand::Evaluate {
+        if demand != EvidenceUse::Evaluate {
             // Pure projection needs neither a rejection vector nor a live
             // mask. Ranking can consult a sparse subset of the facts later.
             return Ok(Acquisition::Ready(

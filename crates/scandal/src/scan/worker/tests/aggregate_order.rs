@@ -373,8 +373,8 @@ fn finish_pair(
             }
         }
         if owner_done && peer_done {
-            let mut state = peer.take_agg_state()?;
-            state.merge_from(&mut owner.take_agg_state()?)?;
+            let mut state = peer.take_accumulators()?;
+            state.merge_from(&mut owner.take_accumulators()?)?;
             return state.finish();
         }
     }
@@ -434,8 +434,8 @@ fn checked_sum_finishes_both_lazy_siblings_before_resident_suffix() -> VortexRes
 }
 
 #[derive(Default)]
-struct FoldWake(std::sync::atomic::AtomicBool);
-impl std::task::Wake for FoldWake {
+struct ReductionWake(std::sync::atomic::AtomicBool);
+impl std::task::Wake for ReductionWake {
     fn wake(self: Arc<Self>) {
         self.0.store(true, std::sync::atomic::Ordering::Release);
     }
@@ -452,9 +452,9 @@ fn checked_sum_cannot_dispatch_past_outstanding_compute() -> VortexResult<()> {
     for _ in 0..8 {
         let mut idle = scan.worker();
         let WorkerStep::Blocked(wait) = idle.poll()? else {
-            panic!("checked fold already owned")
+            panic!("ordered reduction already owned")
         };
-        let host = Arc::new(FoldWake::default());
+        let host = Arc::new(ReductionWake::default());
         let _subscription = wait.register_scoped(host.clone().into()).expect("park");
         drop(idle);
         assert_eq!(
@@ -468,7 +468,7 @@ fn checked_sum_cannot_dispatch_past_outstanding_compute() -> VortexResult<()> {
     let WorkerStep::Blocked(turnover) = peer.poll()? else {
         panic!("peer overtook outstanding checked sum")
     };
-    let host = Arc::new(FoldWake::default());
+    let host = Arc::new(ReductionWake::default());
     let _registration = turnover.register_scoped(host.clone().into()).expect("park");
     assert!(owner.complete(first.execute()?)?.is_none());
     assert!(
@@ -487,7 +487,7 @@ fn checked_sum_handoff_preserves_prior_prefix() -> VortexResult<()> {
     let mut owner = scan.worker();
     let mut peer = scan.worker();
     assert!(matches!(owner.step()?, WorkerProgress::Yield));
-    assert!(owner.take_agg_state().is_err());
+    assert!(owner.take_accumulators().is_err());
     assert!(owner.finish_aggregates().is_err());
     let WorkerStep::Blocked(waiter) = peer.poll()? else {
         panic!("scan still has an owner")
@@ -708,7 +708,7 @@ fn failed_compute_invalidates_all_workers() -> VortexResult<()> {
         let mut peer = scan.worker();
         let mut ctx = ExecutionCtx::new(owner.registration.request.session().clone());
         assert!(owner.drive(&mut ctx, &mut RejectCompute).is_err());
-        assert!(owner.take_agg_state().is_err());
+        assert!(owner.take_accumulators().is_err());
         drop(owner);
         assert!(scan.is_cancelled());
         assert!(
@@ -716,7 +716,7 @@ fn failed_compute_invalidates_all_workers() -> VortexResult<()> {
                 .is_err_and(|e| e.to_string().contains("injected host failure"))
         );
         assert!(
-            peer.take_agg_state()
+            peer.take_accumulators()
                 .is_err_and(|e| e.to_string().contains("injected host failure"))
         );
         assert!(!scan.has_unclaimed_work());
@@ -729,16 +729,16 @@ fn a_partial_cannot_be_taken_before_done_or_twice() -> VortexResult<()> {
     for scan in final_sums() {
         let mut owner = scan.worker();
         assert!(matches!(owner.step()?, WorkerProgress::Yield));
-        assert!(owner.take_agg_state().is_err());
+        assert!(owner.take_accumulators().is_err());
         assert!(owner.finish_aggregates().is_err());
         assert!(matches!(owner.poll()?, WorkerStep::Done));
         assert_eq!(
-            owner.take_agg_state()?.finish()?[0]
+            owner.take_accumulators()?.finish()?[0]
                 .as_primitive()
                 .as_::<i64>(),
             Some(17)
         );
-        assert!(owner.take_agg_state().is_err());
+        assert!(owner.take_accumulators().is_err());
         drop(owner);
         assert!(!scan.has_unclaimed_work());
     }

@@ -195,7 +195,7 @@ fn missing_or_unindexed_sibling_does_not_force_a_covered_column_read() -> Vortex
             }
         }
         assert_eq!(
-            worker.take_agg_state()?.finish()?,
+            worker.take_accumulators()?.finish()?,
             [
                 Scalar::primitive(2_i64, Nullability::Nullable),
                 Scalar::from(3_u64),

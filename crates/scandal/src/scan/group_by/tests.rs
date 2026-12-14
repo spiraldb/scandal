@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-use crate::scan::agg::ScanAggState;
+use crate::scan::agg::AccumulatorSet;
 use std::sync::Arc;
 use vortex_array::aggregate_fn::fns::sum_v2::SumV2;
 use vortex_array::dtype::Nullability;
@@ -28,8 +28,8 @@ use super::*;
 fn finish_sum(input: DType, partial: Scalar) -> VortexResult<Scalar> {
     let req = AggRequest::root(input, SumV2.bind(NumericalAggregateOpts::default()));
     assert_eq!(Some(partial.dtype()), req.partial_dtype().as_ref());
-    let mut state = ScanAggState::try_new(&[req])?;
-    state.fold_partial(0, &partial)?;
+    let mut state = AccumulatorSet::try_new(&[req])?;
+    state.merge_partial(0, &partial)?;
     Ok(state.finish()?.remove(0))
 }
 
@@ -313,7 +313,7 @@ fn constant_zone_group_by_folds_with_zero_leaf_io() -> VortexResult<()> {
             WorkerProgress::Batch(b) => batches.push(b),
             WorkerProgress::Yield => {}
             WorkerProgress::Blocked(_) => {
-                panic!("unexpected I/O block on 0-I/O constant zone fold")
+                panic!("unexpected I/O block on resident zone aggregation")
             }
             WorkerProgress::Done => break,
         }
@@ -508,7 +508,7 @@ fn sum_i64_and_u64_overflow_returns_err() -> VortexResult<()> {
 }
 
 #[test]
-fn nullable_struct_does_not_fold_from_unmasked_child_zone_stats() -> VortexResult<()> {
+fn nullable_struct_declines_unmasked_child_zone_stats() -> VortexResult<()> {
     let k_dt = DType::Utf8(Nullability::NonNullable);
     let v_dt = DType::Primitive(PType::I32, Nullability::NonNullable);
     let struct_dt = DType::struct_(
@@ -657,8 +657,8 @@ fn float_min_max_sum_nan_and_skip_nans_are_order_independent() -> VortexResult<(
             let sc = out_nan
                 .unmasked_field(col_idx)
                 .execute_scalar(0, &mut ctx)?;
-            let mut state = ScanAggState::try_new(&aggs_nan[col_idx - 1..col_idx])?;
-            state.fold_partial(0, &sc)?;
+            let mut state = AccumulatorSet::try_new(&aggs_nan[col_idx - 1..col_idx])?;
+            state.merge_partial(0, &sc)?;
             let sc = state.finish()?.remove(0);
             assert!(
                 sc.as_primitive().typed_value::<f64>().unwrap().is_nan(),
@@ -688,8 +688,8 @@ fn float_min_max_sum_nan_and_skip_nans_are_order_independent() -> VortexResult<(
             let sc = out_skip
                 .unmasked_field(col_idx)
                 .execute_scalar(0, &mut ctx)?;
-            let mut state = ScanAggState::try_new(&aggs_skip[col_idx - 1..col_idx])?;
-            state.fold_partial(0, &sc)?;
+            let mut state = AccumulatorSet::try_new(&aggs_skip[col_idx - 1..col_idx])?;
+            state.merge_partial(0, &sc)?;
             let sc = state.finish()?.remove(0);
             assert_eq!(sc.as_primitive().typed_value::<f64>(), Some(1.0));
         }

@@ -1,16 +1,16 @@
 //! An aggregate owes one contribution per selected row. A successful
 //! reduction transfers states to exactly one consumer. Only the remaining
-//! row obligations may be copied into child visits.
+//! row obligations may be copied into child subtrees.
 
 use std::borrow::Cow;
 use std::sync::Arc;
 
 use vortex_array::scalar::Scalar;
 
-use super::ZoneFold;
+use super::ZoneAggregateCoverage;
 use super::projections::{AggregateProjection, ProjectionLayout};
 use crate::compile::ScanMasks;
-use crate::compile::program::MergeLaw;
+use crate::compile::program::PartialMergeOrder;
 use crate::kernel::zone_set::ZoneSet;
 use crate::plan::{AggRequest, ColMask, Plan, RowSet, RowSpan};
 
@@ -18,10 +18,10 @@ use crate::plan::{AggRequest, ColMask, Plan, RowSet, RowSpan};
 /// the current selection. An empty set means a whole-slot answer, which
 /// remains valid even if an unopened file has only an estimated extent.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct AggregateDemand(Option<Arc<Vec<Option<RowSet>>>>);
+pub(crate) struct ResidualAggregateRows(Option<Arc<Vec<Option<RowSet>>>>);
 
-impl AggregateDemand {
-    pub(in crate::scan) fn shared(&self) -> bool {
+impl ResidualAggregateRows {
+    pub(in crate::scan) fn uses_common_selection(&self) -> bool {
         self.0.is_none()
     }
 
@@ -105,7 +105,7 @@ pub(crate) struct AggregateInputs {
 impl AggregateInputs {
     pub(in crate::scan) fn new(
         slot_count: usize,
-        demand: &AggregateDemand,
+        demand: &ResidualAggregateRows,
         active: &RowSet,
     ) -> Self {
         Self {
@@ -129,14 +129,14 @@ impl AggregateInputs {
     pub(in crate::scan) fn offer(
         &mut self,
         slot: usize,
-        fold: &ZoneFold<'_>,
+        coverage: &ZoneAggregateCoverage<'_>,
         column: Vec<Option<Scalar>>,
-        law: MergeLaw,
+        merge_order: PartialMergeOrder,
     ) {
-        if law == MergeLaw::NeedsProof {
+        if merge_order == PartialMergeOrder::NeedsProof {
             return;
         }
-        let selected = fold.selection();
+        let selected = coverage.eligible_zones();
         let remaining = &self.remaining[slot];
         if remaining.is_empty()
             || column.len() != selected.selected_count()
@@ -144,32 +144,32 @@ impl AggregateInputs {
         {
             return;
         }
-        let all = remaining.len() == fold.rows.len();
-        let allowed = (!all).then(|| ZoneSet::whole(fold.bounds(), remaining));
-        let accepted: Vec<_> = selected
+        let all = remaining.len() == coverage.rows.len();
+        let allowed = (!all).then(|| ZoneSet::whole(coverage.bounds(), remaining));
+        let consumed_zones: Vec<_> = selected
             .ordinals()
             .zip(&column)
             .map(|(zone, value)| {
                 value.is_some() && allowed.as_ref().is_none_or(|set| set.contains(zone))
             })
             .collect();
-        if !accepted.contains(&true) {
+        if !consumed_zones.contains(&true) {
             return;
         }
-        let residual = fold.residual(&accepted);
-        let residual = if all {
-            residual
+        let residual_rows = coverage.residual_rows(&consumed_zones);
+        let residual_rows = if all {
+            residual_rows
         } else {
-            remaining.intersect(&residual)
+            remaining.intersect(&residual_rows)
         };
-        if law != MergeLaw::Reorderable && !residual.is_empty() {
+        if merge_order != PartialMergeOrder::Reorderable && !residual_rows.is_empty() {
             return;
         }
-        self.remaining[slot] = residual;
+        self.remaining[slot] = residual_rows;
         self.partials[slot].extend(
             column
                 .into_iter()
-                .zip(accepted)
+                .zip(consumed_zones)
                 .filter_map(|(value, ok)| value.filter(|_| ok)),
         );
     }
@@ -184,7 +184,11 @@ impl AggregateInputs {
 
     /// Descend on the union. If all slots agree, a single ordinary row
     /// selection once again expresses every obligation.
-    pub(in crate::scan) fn split(self, active: &RowSet, demand: &mut AggregateDemand) -> RowSet {
+    pub(in crate::scan) fn split(
+        self,
+        active: &RowSet,
+        demand: &mut ResidualAggregateRows,
+    ) -> RowSet {
         let union = if self.remaining.iter().any(|rows| rows.len() == active.len()) {
             active.clone()
         } else {

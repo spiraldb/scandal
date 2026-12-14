@@ -14,8 +14,8 @@ use std::sync::atomic::Ordering;
 
 use scandal::budget::SegmentBudget;
 use scandal::io::IoLimits;
+use scandal::operator::scan::AccumulatorSet;
 use scandal::operator::scan::Scan;
-use scandal::operator::scan::ScanAggState;
 use scandal::operator::scan::ScanParticipant;
 use scandal::operator::scan::ScanWorker;
 use vortex::array::ArrayRef;
@@ -41,8 +41,8 @@ pub struct ScandalWorker {
 
 impl ScandalWorker {
     /// Takes this worker's accumulated `Emit::Aggregate` state when the scan finishes.
-    pub(crate) fn take_agg_state(&mut self) -> VortexResult<ScanAggState> {
-        self.worker.take_agg_state()
+    pub(crate) fn take_accumulators(&mut self) -> VortexResult<AccumulatorSet> {
+        self.worker.take_accumulators()
     }
 }
 

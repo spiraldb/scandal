@@ -247,9 +247,9 @@ pub(crate) fn table_scan_scan(
             Polled::Ready(None) => {
                 // Publish the partial before surrendering membership. Any
                 // worker observing a drained scan now sees every contribution.
-                let merged = worker.take_agg_state().and_then(|mut partial| {
+                let merged = worker.take_accumulators().and_then(|mut partial| {
                     let mut agg = global.global.aggregate_state.lock();
-                    if let Some(combined) = agg.v3_agg_state.as_mut() {
+                    if let Some(combined) = agg.v3_accumulators.as_mut() {
                         combined.merge_from(&mut partial)?;
                     }
                     Ok(())

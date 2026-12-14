@@ -19,7 +19,7 @@ use prost::Message;
 use scandal::ScanEngineMode;
 use scandal::ScanSessionExt;
 use scandal::io::IoScheduler;
-use scandal::operator::scan::ScanAggState;
+use scandal::operator::scan::AccumulatorSet;
 use scandal::operator::scan::ScanRequest;
 use scandal::plan::AggRequest;
 use scandal::plan::Emit;
@@ -307,7 +307,7 @@ pub struct AggregateState {
     pub active_threads: usize,
     pub output_row_written: bool,
     pub partials: Vec<Partials>,
-    pub v3_agg_state: Option<ScanAggState>,
+    pub v3_accumulators: Option<AccumulatorSet>,
 }
 assert_impl_all!(GlobalState: Send, Sync);
 
@@ -374,7 +374,7 @@ pub fn finalize_scan(global: &GlobalState, chunk: &mut DataChunkRef) -> VortexRe
     }
     state.output_row_written = true;
 
-    if let Some(mut v3_agg) = state.v3_agg_state.take() {
+    if let Some(mut v3_agg) = state.v3_accumulators.take() {
         let scalars = v3_agg.finish()?;
         for (idx, (aggregate, scalar)) in global.aggregates.iter().zip(scalars).enumerate() {
             let value = match aggregate {
@@ -643,11 +643,11 @@ pub(crate) fn init_global_with_scan_v3(
     } else {
         None
     };
-    let mut agg_state = AggregateState::default();
+    let mut aggregate_state = AggregateState::default();
     if let Some(request) = &base_request
         && let Emit::Aggregate(measures) = request.emit()
     {
-        agg_state.v3_agg_state = Some(ScanAggState::new(measures));
+        aggregate_state.v3_accumulators = Some(AccumulatorSet::new(measures));
     }
     // For projections without input fields, the layout probe starts zone reads before V2
     // planning. Keep that overlap for V1/V2; V3 evaluates and caches zone proofs once per file
@@ -660,7 +660,7 @@ pub(crate) fn init_global_with_scan_v3(
         aggregates: bind_data.aggregates.clone(),
         has_count_star,
         aggregate_schema: (!bind_data.aggregates.is_empty()).then(|| bind_data.dtype.clone()),
-        aggregate_state: Mutex::new(agg_state),
+        aggregate_state: Mutex::new(aggregate_state),
         row_count: AtomicU64::new(0),
         file_row_number_column_pos,
         scan_v2,

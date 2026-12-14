@@ -8,25 +8,25 @@ use vortex_array::aggregate_fn::fns::first::First;
 use vortex_array::aggregate_fn::fns::last::Last;
 use vortex_error::{VortexResult, vortex_bail};
 
-use super::{ScanAggSlot, ScanAggState};
+use super::{AccumulatorSet, AccumulatorSlot};
 use crate::plan::{AggRequest, AggregateFnRef};
 use crate::scan::frontier::SourcePosition;
 
 /// A tag belongs to the winning non-null value, never to the accumulator as a
 /// whole. A null contribution cannot move it. An unpositioned winner has no tag.
 #[derive(Debug, Default)]
-pub struct Winner(Option<Box<SourcePosition>>);
+pub struct WinningSourcePosition(Option<Box<SourcePosition>>);
 
-impl Winner {
+impl WinningSourcePosition {
     /// A direct append can only displace a tagged LAST. FIRST already has a value.
     pub(super) fn can_be_replaced(&self, func: &AggregateFnRef) -> bool {
         self.0.is_some() && func.is::<Last>()
     }
 }
 
-/// Keep only the selectors for one region. Other measures fold directly into
+/// Keep only the selectors for one region. Other measures accumulate directly into
 /// their original accumulators, preserving overflow behavior.
-pub(in crate::scan) struct SelectorScratch(Vec<(usize, ScanAggSlot)>);
+pub(in crate::scan) struct SelectorScratch(Vec<(usize, AccumulatorSlot)>);
 
 impl SelectorScratch {
     pub(in crate::scan) fn new(requests: &[AggRequest]) -> Self {
@@ -35,13 +35,13 @@ impl SelectorScratch {
                 .iter()
                 .enumerate()
                 .filter(|(_, req)| req.func.is::<First>() || req.func.is::<Last>())
-                .map(|(idx, req)| (idx, ScanAggSlot::new(req)))
+                .map(|(idx, req)| (idx, AccumulatorSlot::new(req)))
                 .collect(),
         )
     }
 }
 
-impl ScanAggState {
+impl AccumulatorSet {
     pub(in crate::scan) fn swap_selectors(&mut self, scratch: &mut SelectorScratch) {
         for (idx, tmp) in &mut scratch.0 {
             mem::swap(&mut self.slots[*idx], tmp);
@@ -63,7 +63,7 @@ impl ScanAggState {
     }
 }
 
-impl ScanAggSlot {
+impl AccumulatorSlot {
     pub(super) fn merge_slot(
         &mut self,
         src: &mut Self,
@@ -76,13 +76,13 @@ impl ScanAggSlot {
             (
                 Self::Accumulator {
                     acc: a,
-                    winner: Winner(current),
+                    winner: WinningSourcePosition(current),
                     func,
                     ..
                 },
                 Self::Accumulator {
                     acc: b,
-                    winner: Winner(incoming),
+                    winner: WinningSourcePosition(incoming),
                     ..
                 },
             ) => {
@@ -124,7 +124,7 @@ impl ScanAggSlot {
                 *incoming = None;
             }
             (Self::Invalid(msg), _) | (_, Self::Invalid(msg)) => vortex_bail!("{msg}"),
-            _ => vortex_bail!("Mismatched ScanAggSlot variants in merge_from"),
+            _ => vortex_bail!("Mismatched AccumulatorSlot variants in merge_from"),
         }
         Ok(())
     }
@@ -142,6 +142,22 @@ mod tests {
     use crate::compile::EvidenceEvaluator;
 
     #[test]
+    fn incompatible_merge_widths_leave_both_sets_available_for_explicit_mapping() -> VortexResult<()>
+    {
+        let count = AggRequest::row_count();
+        let mut single = AccumulatorSet::try_new(std::slice::from_ref(&count))?;
+        let mut pair = AccumulatorSet::try_new(&[count.clone(), count])?;
+        single.add_row_count(7)?;
+        pair.add_row_count(3)?;
+        assert!(single.merge_from(&mut pair).is_err());
+        assert!(pair.merge_from(&mut single).is_err());
+        pair.merge_slot_from(1, &mut single, 0)?;
+        assert_eq!(pair.finish()?, [Scalar::from(3_u64), Scalar::from(10_u64)]);
+        assert_eq!(single.finish()?, [Scalar::from(0_u64)]);
+        Ok(())
+    }
+
+    #[test]
     fn selector_positions_survive_host_merges_and_reset_on_finish() -> VortexResult<()> {
         let dtype = DType::Primitive(PType::I64, Nullability::Nullable);
         let requests = [
@@ -149,8 +165,8 @@ mod tests {
             AggRequest::root(dtype.clone(), Last.bind(EmptyOptions)),
             AggRequest::row_count(),
         ];
-        let mut host = ScanAggState::try_new(&requests)?;
-        let mut worker = ScanAggState::try_new(&requests)?;
+        let mut host = AccumulatorSet::try_new(&requests)?;
+        let mut worker = AccumulatorSet::try_new(&requests)?;
         let mut scratch = SelectorScratch::new(&requests);
         let scan = SourcePosition::root();
         let value = |v| Scalar::primitive(v, Nullability::Nullable);
@@ -163,9 +179,9 @@ mod tests {
             (40, value(2), value(5)),
         ] {
             worker.swap_selectors(&mut scratch);
-            worker.fold_partial(0, &first)?;
-            worker.fold_partial(1, &last)?;
-            worker.fold_row_count(1)?;
+            worker.merge_partial(0, &first)?;
+            worker.merge_partial(1, &last)?;
+            worker.add_row_count(1)?;
             worker.merge_selectors_at(&mut scratch, &scan.at_row(row))?;
             if row == 30 {
                 host.merge_from(&mut worker)?;
@@ -178,8 +194,8 @@ mod tests {
 
         for (row, first, last) in [(30, 6, 6), (25, 1, 3), (35, 4, 2)] {
             host.swap_selectors(&mut scratch);
-            host.fold_partial(0, &value(first))?;
-            host.fold_partial(1, &value(last))?;
+            host.merge_partial(0, &value(first))?;
+            host.merge_partial(1, &value(last))?;
             host.merge_selectors_at(&mut scratch, &scan.at_row(row))?;
         }
         assert_eq!(host.finish()?, [value(1), value(2), Scalar::from(0_u64)]);
@@ -195,11 +211,11 @@ mod tests {
         ];
         let mut scratch = SelectorScratch::new(&requests);
         let value = |v: i64| Scalar::primitive(v, Nullability::Nullable);
-        let mut region = |scan: &SourcePosition, row, v| -> VortexResult<ScanAggState> {
-            let mut state = ScanAggState::try_new(&requests)?;
+        let mut region = |scan: &SourcePosition, row, v| -> VortexResult<AccumulatorSet> {
+            let mut state = AccumulatorSet::try_new(&requests)?;
             state.swap_selectors(&mut scratch);
-            state.fold_partial(0, &value(v))?;
-            state.fold_partial(1, &value(v))?;
+            state.merge_partial(0, &value(v))?;
+            state.merge_partial(1, &value(v))?;
             state.merge_selectors_at(&mut scratch, &scan.at_row(row))?;
             Ok(state)
         };
@@ -211,10 +227,10 @@ mod tests {
         assert_eq!(host.finish()?, [value(1), value(2)]);
 
         // A scalar prefix survives the first positioned contribution.
-        host.fold_partial(0, &value(4))?;
-        host.fold_partial(1, &value(4))?;
+        host.merge_partial(0, &value(4))?;
+        host.merge_partial(1, &value(4))?;
         host.merge_from(&mut region(&a, 90, 5)?)?;
-        host.fold_partial(1, &Scalar::null(dtype))?;
+        host.merge_partial(1, &Scalar::null(dtype))?;
         host.merge_from(&mut region(&a, 70, 6)?)?;
         assert_eq!(host.finish()?, [value(4), value(5)]);
 
@@ -223,23 +239,23 @@ mod tests {
         for route in 0..3 {
             host.merge_from(&mut region(&a, 90, 7)?)?;
             match route {
-                0 => host.fold_partial(1, &value(8))?,
+                0 => host.merge_partial(1, &value(8))?,
                 1 => {
-                    let mut suffix = ScanAggState::try_new(&requests)?;
-                    suffix.fold_partial(1, &value(8))?;
+                    let mut suffix = AccumulatorSet::try_new(&requests)?;
+                    suffix.merge_partial(1, &value(8))?;
                     host.merge_from(&mut suffix)?;
                 }
                 _ => {
                     let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
                     let batch = ConstantArray::new(value(8), 1).into_array();
-                    host.fold_batch(&batch, &requests, &mut ctx)?;
+                    host.accumulate_batch(&batch, &requests, &mut ctx)?;
                 }
             }
             assert_eq!(host.export_partials()?, [Some(value(7)), Some(value(8))]);
             assert!(matches!(
                 &host.slots[1],
-                ScanAggSlot::Accumulator {
-                    winner: Winner(None),
+                AccumulatorSlot::Accumulator {
+                    winner: WinningSourcePosition(None),
                     ..
                 }
             ));

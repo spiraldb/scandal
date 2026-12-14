@@ -2,18 +2,18 @@
 //! every partial for a contributing zone has been accounted for.
 
 use super::*;
-use crate::compile::program::MergeLaw;
+use crate::compile::program::PartialMergeOrder;
 use crate::plan::SumBounds;
-use crate::scan::group_by::build_zone_folded_group_batch;
-use crate::scan::planner::fold::{
-    AggregateInputs, FieldBatches, GroupRequest, MeasureRequests, ZoneFold,
+use crate::scan::group_by::build_zone_group_batch;
+use crate::scan::planner::metadata_aggregates::{
+    AggregateInputs, FieldBatches, GroupRequest, MeasureRequests, ZoneAggregateCoverage,
 };
 
 type Columns = Vec<Vec<Option<Scalar>>>;
 
-pub(super) struct Reduction {
+pub(super) struct ZoneAggregateResult {
     pub(super) batch: Option<ArrayRef>,
-    pub(super) residual: RowSet,
+    pub(super) residual_rows: RowSet,
 }
 
 impl ScanWorker {
@@ -41,46 +41,47 @@ impl ScanWorker {
     }
 
     /// A partial's coverage establishes which rows it answers. Its merge
-    /// law independently decides whether those rows can be regrouped at
+    /// order independently decides whether those rows can be regrouped at
     /// their position, or combined with residual rows in any order.
     fn merge_permission(
         &mut self,
         slot: usize,
         request: &AggRequest,
         source: &dyn ZoneSource,
-        fold: &ZoneFold<'_>,
+        coverage: &ZoneAggregateCoverage<'_>,
         whole_domain: Option<&ZoneSelection>,
-    ) -> VortexResult<MergeLaw> {
-        let law = self.planner.request.merge_law(slot);
-        if law != MergeLaw::NeedsProof {
-            return Ok(law);
+    ) -> VortexResult<PartialMergeOrder> {
+        let merge_order = self.planner.request.partial_merge_order(slot);
+        if merge_order != PartialMergeOrder::NeedsProof {
+            return Ok(merge_order);
         }
         let Some(proof) = SumBounds::for_request(request) else {
-            return Ok(MergeLaw::NeedsProof);
+            return Ok(PartialMergeOrder::NeedsProof);
         };
-        let selected = whole_domain.unwrap_or_else(|| fold.selection());
+        let selected = whole_domain.unwrap_or_else(|| coverage.eligible_zones());
         let Some(columns) = self.resident_partials(source, &proof.requests, selected)? else {
-            return Ok(MergeLaw::NeedsProof);
+            return Ok(PartialMergeOrder::NeedsProof);
         };
-        if whole_domain.is_some() && proof.permits_reordering(&columns, fold.bounds(), selected) {
-            return Ok(MergeLaw::Reorderable);
+        if whole_domain.is_some() && proof.permits_reordering(&columns, coverage.bounds(), selected)
+        {
+            return Ok(PartialMergeOrder::Reorderable);
         }
         Ok(
-            if proof.permits_concatenation(&columns, fold.bounds(), selected) {
-                MergeLaw::Ordered
+            if proof.permits_concatenation(&columns, coverage.bounds(), selected) {
+                PartialMergeOrder::Ordered
             } else {
-                MergeLaw::NeedsProof
+                PartialMergeOrder::NeedsProof
             },
         )
     }
 
-    pub(super) fn fold_region(
+    pub(super) fn try_aggregate_zones(
         &mut self,
         subtree: &mut PendingSubtree,
         source: &dyn ZoneSource,
         bounds: &ZoneBounds,
         decision: &PruningResult,
-    ) -> VortexResult<Option<Reduction>> {
+    ) -> VortexResult<Option<ZoneAggregateResult>> {
         let program = self.planner.request.program();
         let data = &subtree.plan;
         let selected = subtree.selection.is_some();
@@ -92,44 +93,45 @@ impl ScanWorker {
         if (group.is_none() && !program.is_aggregate()) || !data.preserves_physical_rows() {
             return Ok(None);
         }
-        let Some(fold) = ZoneFold::selected(
+        let Some(coverage) = ZoneAggregateCoverage::selected(
             bounds,
             data.estimated_physical_rows(),
             &decision.candidate_rows,
         ) else {
             return Ok(None);
         };
-        let fold = fold.require_proofs(self.planner.residuals(&subtree.satisfaction_by_slot));
+        let coverage =
+            coverage.require_proofs(self.planner.residuals(&subtree.satisfaction_by_slot));
         let require_all = !self.planner.request.can_reorder_all();
         if let Some(group) = group {
             if !(require_all && (selected || decision.restricted))
-                && fold.possible(require_all)
+                && coverage.possible(require_all)
                 && let Some(columns) =
-                    self.resident_partials(source, &group.requests, fold.selection())?
+                    self.resident_partials(source, &group.requests, coverage.eligible_zones())?
             {
-                return Self::fold_groups(&fold, &group, &columns, require_all);
+                return Self::try_group_zones(&coverage, &group, &columns, require_all);
             }
             return Ok(None);
         }
         let live_count = decision.live_zones.count() as u64;
         let requests = program.aggregates();
-        let demand = &mut subtree.subtree_context.aggregates;
+        let demand = &mut subtree.subtree_context.residual_aggregate_rows;
         let mut reduction = None;
-        let mut folded_count = 0;
+        let mut consumed_zone_count = 0;
         let measures = MeasureRequests::select(requests, |slot| {
             demand.outstanding(slot)
                 && self
                     .reduction
                     .window()
                     .is_none_or(|window| window.permits(slot, Some(decision.candidate_rows.len())))
-                && program.can_fold_slot(slot)
+                && program.has_stable_aggregate_input(slot)
                 && (self.planner.request.can_reorder_slot(slot)
                     || (demand.needs_whole(slot) && !(selected || decision.restricted)))
         });
-        if fold.possible(false)
+        if coverage.possible(false)
             && !measures.requests.is_empty()
             && let Some(columns) =
-                self.resident_partials(source, &measures.requests, fold.selection())?
+                self.resident_partials(source, &measures.requests, coverage.eligible_zones())?
         {
             // A local overflow bound cannot justify reordering across
             // siblings. Include every live zone for a whole-domain proof.
@@ -144,10 +146,10 @@ impl ScanWorker {
                         slot,
                         &requests[slot],
                         source,
-                        &fold,
+                        &coverage,
                         whole_domain.as_ref(),
                     )?;
-                    inputs.offer(slot, &fold, column, permission);
+                    inputs.offer(slot, &coverage, column, permission);
                 }
             }
             if inputs.changed() && (inputs.complete() || !self.planner.has_any_dynamic_conjunct()) {
@@ -158,40 +160,46 @@ impl ScanWorker {
                         .require_physical_row_range()?
                         .start,
                 );
-                self.reduce_ready(&position, None, |state, _| state.fold_partials(&inputs))?;
-                let residual = inputs.split(&decision.candidate_rows, demand);
-                folded_count = live_count
-                    - crate::kernel::zone_set::ZoneSet::touched(bounds, &residual).count() as u64;
-                reduction = Some(Reduction {
+                self.reduce_ready(&position, None, |state, _| state.merge_partials(&inputs))?;
+                let residual_rows = inputs.split(&decision.candidate_rows, demand);
+                consumed_zone_count = live_count
+                    - crate::kernel::zone_set::ZoneSet::touched(bounds, &residual_rows).count()
+                        as u64;
+                reduction = Some(ZoneAggregateResult {
                     batch: None,
-                    residual,
+                    residual_rows,
                 });
             }
         }
-        self.stats.zones_folded_zero_io += folded_count;
-        self.stats.zones_scanned_fallback += live_count - folded_count;
+        self.stats.zones_folded_zero_io += consumed_zone_count;
+        self.stats.zones_scanned_fallback += live_count - consumed_zone_count;
         self.flush_telemetry();
         Ok(reduction)
     }
 
     /// Root and field-level grouping consume the same column order. Only
     /// forward states for zones with a proven constant key.
-    fn fold_groups(
-        fold: &ZoneFold<'_>,
+    fn try_group_zones(
+        coverage: &ZoneAggregateCoverage<'_>,
         group: &GroupRequest<'_>,
         columns: &[Vec<Option<Scalar>>],
         require_all: bool,
-    ) -> VortexResult<Option<Reduction>> {
+    ) -> VortexResult<Option<ZoneAggregateResult>> {
         let [min, max, count, measures @ ..] = columns else {
             return Ok(None);
         };
-        let mut folded = fold.complete(measures);
+        let mut consumed_zones = coverage.complete(measures);
         let mut groups = Vec::new();
-        for (z, (ordinal, complete)) in fold.selection().ordinals().zip(&mut folded).enumerate() {
+        for (z, (ordinal, complete)) in coverage
+            .eligible_zones()
+            .ordinals()
+            .zip(&mut consumed_zones)
+            .enumerate()
+        {
             if !*complete {
                 continue;
             }
-            let Some(span) = fold.bounds().zone_row_range(ordinal) else {
+            let Some(span) = coverage.bounds().zone_row_range(ordinal) else {
                 return Ok(None);
             };
             let Some(key) = group.constant_key(
@@ -208,19 +216,19 @@ impl ScanWorker {
         if groups.is_empty() {
             return Ok(None);
         }
-        let residual = fold.residual(&folded);
-        if require_all && !residual.is_empty() {
+        let residual_rows = coverage.residual_rows(&consumed_zones);
+        if require_all && !residual_rows.is_empty() {
             return Ok(None);
         }
         let aggs = group.aggregates();
         let mut rows = Vec::with_capacity(groups.len());
         for (z, key) in groups {
-            let mut state = ScanAggState::try_new(aggs)?;
+            let mut state = AccumulatorSet::try_new(aggs)?;
             for (slot, column) in measures.iter().enumerate() {
                 let Some(partial) = &column[z] else {
                     return Ok(None);
                 };
-                state.fold_partial(slot, partial)?;
+                state.merge_partial(slot, partial)?;
             }
             let Some(partials) = state
                 .export_partials()?
@@ -231,10 +239,10 @@ impl ScanWorker {
             };
             rows.push((key, partials));
         }
-        let batch = build_zone_folded_group_batch(group.key, aggs, &rows)?;
-        Ok(Some(Reduction {
+        let batch = build_zone_group_batch(group.key, aggs, &rows)?;
+        Ok(Some(ZoneAggregateResult {
             batch: Some(batch),
-            residual,
+            residual_rows,
         }))
     }
 
@@ -248,7 +256,7 @@ impl ScanWorker {
         let morsel = &execution.morsel;
         let program = Arc::clone(self.planner.request.program());
         let requests = program.aggregates();
-        let inherited = &morsel.subtree_context.aggregates;
+        let inherited = &morsel.subtree_context.residual_aggregate_rows;
         if requests.is_empty() || morsel.live_rows.is_empty() {
             return Ok(false);
         }
@@ -261,12 +269,12 @@ impl ScanWorker {
                         .reduction
                         .window()
                         .is_none_or(|window| window.permits(slot, Some(morsel.live_rows.len())))
-                    && program.can_fold_slot(slot)
+                    && program.has_stable_aggregate_input(slot)
                     && (inherited.needs_whole(slot) || self.planner.request.can_reorder_slot(slot))
             })?
             .filter(|f| !f.batches.is_empty())
         };
-        if fields.is_none() && inherited.shared() {
+        if fields.is_none() && inherited.uses_common_selection() {
             return Ok(false);
         }
         let mut inputs = AggregateInputs::new(requests.len(), inherited, &morsel.live_rows);
@@ -282,18 +290,18 @@ impl ScanWorker {
                 {
                     continue;
                 }
-                let Some(fold) = ZoneFold::selected(
+                let Some(coverage) = ZoneAggregateCoverage::selected(
                     &field.bounds,
                     morsel.plan.estimated_physical_rows(),
                     &morsel.live_rows,
                 )
-                .filter(|fold| fold.possible(false)) else {
+                .filter(|coverage| coverage.possible(false)) else {
                     continue;
                 };
                 let Some(columns) = self.resident_partials(
                     field.source.as_ref(),
                     &field.requests,
-                    fold.selection(),
+                    coverage.eligible_zones(),
                 )?
                 else {
                     continue;
@@ -306,15 +314,15 @@ impl ScanWorker {
                             slot,
                             request,
                             field.source.as_ref(),
-                            &fold,
+                            &coverage,
                             self.reduction_row_count
                                 .filter(|&rows| {
                                     morsel.plan.row_domain().exact_rows() == Some(rows)
                                         && morsel.live_rows.len() == rows
                                 })
-                                .map(|_| fold.selection()),
+                                .map(|_| coverage.eligible_zones()),
                         )?;
-                        inputs.offer(slot, &fold, column, permission);
+                        inputs.offer(slot, &coverage, column, permission);
                     }
                 }
             }
@@ -322,14 +330,14 @@ impl ScanWorker {
         if !inputs.complete() {
             if self.planner.has_any_dynamic_conjunct() {
                 // No partial selection can cross a generation boundary.
-                if inherited.shared() {
+                if inherited.uses_common_selection() {
                     return Ok(false);
                 }
                 inputs = AggregateInputs::new(requests.len(), inherited, &morsel.live_rows);
             }
             // AggregateInputs accepted each partial under that slot's merge
-            // law. Decoding a companion cannot revoke an accepted state.
-            if !inherited.shared()
+            // order. Decoding a companion cannot revoke an accepted state.
+            if !inherited.uses_common_selection()
                 || inputs
                     .partials
                     .iter()
@@ -355,11 +363,11 @@ impl ScanWorker {
             .pending_result_cache
             .take()
             .map(|meta| (meta, morsel.live_rows.len()));
-        self.reduce_ready(&position, cache, |state, _| state.fold_partials(&inputs))?;
+        self.reduce_ready(&position, cache, |state, _| state.merge_partials(&inputs))?;
         Ok(true)
     }
 
-    pub(super) fn try_fold_struct_indexed_group_by(
+    pub(super) fn try_group_from_field_zones(
         &mut self,
         execution: &mut MorselExecution,
     ) -> VortexResult<bool> {
@@ -374,7 +382,7 @@ impl ScanWorker {
         let Some(bounds) = fields.common_bounds(group.requests.len()) else {
             return Ok(false);
         };
-        let Some(fold) = ZoneFold::selected(
+        let Some(coverage) = ZoneAggregateCoverage::selected(
             bounds,
             morsel.plan.estimated_physical_rows(),
             &morsel.live_rows,
@@ -382,16 +390,19 @@ impl ScanWorker {
             return Ok(false);
         };
         let require_all = !self.planner.request.can_reorder_all();
-        if !fold.possible(require_all) {
+        if !coverage.possible(require_all) {
             return Ok(false);
         }
         let mut columns = vec![Vec::new(); group.requests.len()];
         for &slot in &fields.counts {
-            columns[slot] = fold.counts(&group.requests[slot]);
+            columns[slot] = coverage.counts(&group.requests[slot]);
         }
         for field in &fields.batches {
-            let Some(values) =
-                self.resident_partials(field.source.as_ref(), &field.requests, fold.selection())?
+            let Some(values) = self.resident_partials(
+                field.source.as_ref(),
+                &field.requests,
+                coverage.eligible_zones(),
+            )?
             else {
                 return Ok(false);
             };
@@ -399,23 +410,23 @@ impl ScanWorker {
                 columns[slot] = column;
             }
         }
-        let Some(Reduction {
+        let Some(ZoneAggregateResult {
             batch: Some(batch),
-            residual,
-        }) = Self::fold_groups(&fold, &group, &columns, require_all)?
+            residual_rows,
+        }) = Self::try_group_zones(&coverage, &group, &columns, require_all)?
         else {
             return Ok(false);
         };
-        if residual.is_empty() {
+        if residual_rows.is_empty() {
             if let Some(rc) = execution.pending_result_cache.take() {
                 self.maybe_enqueue_array_result_cache(rc, &batch);
             }
-            self.stage_folded_batch(Some(morsel.delivery_row_range()), batch)?;
+            self.stage_metadata_batch(Some(morsel.delivery_row_range()), batch)?;
             return Ok(true);
         }
         execution.pending_result_cache = None;
         self.push_ready_batch(batch);
-        execution.morsel.live_rows = residual;
+        execution.morsel.live_rows = residual_rows;
         Ok(false)
     }
 }

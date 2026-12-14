@@ -1,10 +1,10 @@
-use crate::compile::program::MergeLaw;
+use crate::compile::program::PartialMergeOrder;
 use crate::plan::ConjunctSatisfaction;
 use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 
-use super::{AggregateInputs, GroupRequest, ZoneFold};
+use super::{AggregateInputs, GroupRequest, ZoneAggregateCoverage};
 use crate::compile::ScanProgram;
 use crate::plan::{AggRequest, Emit, RowSet, ZoneBounds, lit, lt, root};
 
@@ -18,23 +18,23 @@ fn partial_proofs_and_selections_leave_exact_residuals() -> VortexResult<()> {
         row_count: 12,
     };
     let rows = RowSet::from_ranges([0..5, 7..12]);
-    let fold = ZoneFold::selected(&bounds, 12, &rows)
+    let coverage = ZoneAggregateCoverage::selected(&bounds, 12, &rows)
         .unwrap()
         .require_proofs(
             program.residuals(&[ConjunctSatisfaction::Partial(RowSet::from_range(0..8))]),
         );
-    assert!(fold.possible(false));
-    assert!(!fold.possible(true));
-    assert!(fold.selection().ordinals().eq([0]));
-    let counts = fold.counts(&AggRequest::row_count());
+    assert!(coverage.possible(false));
+    assert!(!coverage.possible(true));
+    assert!(coverage.eligible_zones().ordinals().eq([0]));
+    let counts = coverage.counts(&AggRequest::row_count());
     assert_eq!(counts, [Some(Scalar::from(4_u64))]);
     assert_eq!(
-        fold.residual(&fold.complete(std::slice::from_ref(&counts))),
+        coverage.residual_rows(&coverage.complete(std::slice::from_ref(&counts))),
         RowSet::from_ranges([4..5, 7..12])
     );
     for missing in [vec![None], vec![Some(Scalar::from(4_u64)); 3]] {
         assert_eq!(
-            fold.residual(&fold.complete(&[counts.clone(), missing])),
+            coverage.residual_rows(&coverage.complete(&[counts.clone(), missing])),
             rows
         );
     }
@@ -73,26 +73,31 @@ fn constant_keys_require_unambiguous_null_population() -> VortexResult<()> {
 }
 
 #[test]
-fn coverage_is_local_to_the_slot_and_exact_selection() {
+fn coverage_is_local_to_the_slot_and_exact_eligible_zones() {
     let aligned = ZoneBounds::Ragged(vec![0..2, 2..5, 5..9].into());
     let cut = ZoneBounds::Fixed {
         rows_per_zone: 3,
         row_count: 9,
     };
     let rows = RowSet::from_ranges([0..2, 5..9]);
-    let mut inputs = AggregateInputs::new(4, &super::AggregateDemand::default(), &rows);
-    let exact = ZoneFold::selected(&aligned, 9, &rows).unwrap();
-    let partial = ZoneFold::selected(&cut, 9, &rows).unwrap();
+    let mut inputs = AggregateInputs::new(4, &super::ResidualAggregateRows::default(), &rows);
+    let exact = ZoneAggregateCoverage::selected(&aligned, 9, &rows).unwrap();
+    let partial = ZoneAggregateCoverage::selected(&cut, 9, &rows).unwrap();
     let value = Some(Scalar::from(42_u64));
     inputs.offer(
         0,
         &exact,
         vec![value.clone(), value.clone()],
-        MergeLaw::Ordered,
+        PartialMergeOrder::Ordered,
     );
-    inputs.offer(1, &partial, vec![value.clone()], MergeLaw::Ordered);
-    inputs.offer(2, &exact, vec![value.clone(), None], MergeLaw::Ordered);
-    inputs.offer(3, &exact, vec![value], MergeLaw::Ordered);
+    inputs.offer(1, &partial, vec![value.clone()], PartialMergeOrder::Ordered);
+    inputs.offer(
+        2,
+        &exact,
+        vec![value.clone(), None],
+        PartialMergeOrder::Ordered,
+    );
+    inputs.offer(3, &exact, vec![value], PartialMergeOrder::Ordered);
     assert_eq!(
         inputs.partials[0].as_slice(),
         &[Scalar::from(42_u64), Scalar::from(42_u64)]
@@ -103,14 +108,14 @@ fn coverage_is_local_to_the_slot_and_exact_selection() {
         1,
         &partial,
         vec![Some(Scalar::from(42_u64))],
-        MergeLaw::Reorderable,
+        PartialMergeOrder::Reorderable,
     );
     assert_eq!(inputs.remaining[1], RowSet::from_ranges([0..2, 5..6]));
     inputs.offer(
         1,
         &exact,
         vec![Some(Scalar::from(5_u64)), Some(Scalar::from(9_u64))],
-        MergeLaw::Reorderable,
+        PartialMergeOrder::Reorderable,
     );
     assert_eq!(inputs.remaining[1], RowSet::from_range(5..6));
     assert_eq!(

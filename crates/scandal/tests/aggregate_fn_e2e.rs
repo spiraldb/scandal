@@ -53,7 +53,7 @@ use scandal::io::{
     PhysicalRead, Priority, ReadResult, ReadTarget,
 };
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{OrderMode, Scan, ScanAggState, WorkerProgress};
+use scandal::operator::scan::{AccumulatorSet, OrderMode, Scan, WorkerProgress};
 use scandal::plan::{
     AggRequest, AggregateArgs, AggregateEmptyOptions, AggregateFnId, AggregateFnRef,
     AggregateFnVTable, AggregateFnVTableExt, BoundExpression, EvalCx, FieldId, FieldMask,
@@ -416,7 +416,7 @@ fn drive_aggregate_scan(
 fn drive_reduction(
     scan: &Scan,
     num_workers: usize,
-    mut consumer: Option<ScanAggState>,
+    mut consumer: Option<AccumulatorSet>,
 ) -> VortexResult<(Vec<Scalar>, Vec<PhysicalRead>)> {
     let mut ctx = ExecutionCtx::new(scan.session().clone());
     let mut workers: Vec<_> = (0..num_workers.max(1)).map(|_| scan.worker()).collect();
@@ -442,7 +442,7 @@ fn drive_reduction(
                     let row = batch.execute_scalar(0, &mut ctx)?;
                     for slot in 0..scan.emit().aggregates().len() {
                         let partial = row.as_struct().field_by_idx(slot).expect("partial");
-                        state.fold_partial(slot, &partial)?;
+                        state.merge_partial(slot, &partial)?;
                     }
                 }
                 WorkerProgress::Yield | WorkerProgress::Blocked(_) => {}
@@ -481,9 +481,9 @@ fn drive_reduction(
     let mut first = iter
         .next()
         .ok_or_else(|| vortex_err!("missing worker"))?
-        .take_agg_state()?;
+        .take_accumulators()?;
     for mut other in iter {
-        let mut st = other.take_agg_state()?;
+        let mut st = other.take_accumulators()?;
         first.merge_from(&mut st)?;
     }
     Ok((first.finish()?, phys_reads))
@@ -765,7 +765,7 @@ fn streaming_count_star_keeps_the_zero_read_fast_path() -> VortexResult<()> {
         OrderMode::Unordered,
     )?
     .start_partials(NonZeroUsize::MIN)?;
-    let consumer = ScanAggState::try_new(scan.emit().aggregates())?;
+    let consumer = AccumulatorSet::try_new(scan.emit().aggregates())?;
     let (out, _) = drive_reduction(&scan, 1, Some(consumer))?;
     assert_eq!(out, [Scalar::from(4097_u64)]);
     assert_eq!(reads.load(Ordering::Relaxed), 0);
@@ -848,7 +848,7 @@ fn lazy_counts_do_not_repeat_when_other_measures_descend() -> VortexResult<()> {
     // The lazy counts cover both children. The missing MAX still has to read
     // each child's key and split its decoded rows across emissions.
     let streaming = builder().start_partials(NonZeroUsize::MIN)?;
-    let consumer = ScanAggState::try_new(streaming.emit().aggregates())?;
+    let consumer = AccumulatorSet::try_new(streaming.emit().aggregates())?;
     let (merged, _) = drive_reduction(&streaming, 2, Some(consumer))?;
     assert_eq!(merged, out);
 
@@ -1167,10 +1167,10 @@ fn zero_io_zone_and_lazy_folding_across_builtin_aggregates_and_overflow_err() ->
         Sum.bind(NumericalAggregateOpts::default()),
     ] {
         let req_ovf = AggRequest::root(i64_dt.clone(), func);
-        let mut st = ScanAggState::try_new(std::slice::from_ref(&req_ovf))?;
+        let mut st = AccumulatorSet::try_new(std::slice::from_ref(&req_ovf))?;
         let mut ctx = ExecutionCtx::new(VortexSession::empty());
         let batch_ovf: ArrayRef = PrimitiveArray::from_iter([i64::MAX, 1_i64]).into_array();
-        st.fold_batch(&batch_ovf, &[req_ovf], &mut ctx)?;
+        st.accumulate_batch(&batch_ovf, &[req_ovf], &mut ctx)?;
         let err = st
             .finish()
             .expect_err("i64::MAX + 1 in SUM must return Err, never silent NULL!");

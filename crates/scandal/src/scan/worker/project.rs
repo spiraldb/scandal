@@ -35,8 +35,12 @@ impl ScanWorker {
             self.planner.request.program(),
             self.planner.residuals(&execution.satisfaction_by_slot),
         );
-        if projection == Projection::FoldAggregates
-            || !execution.morsel.subtree_context.aggregates.shared()
+        if projection == Projection::MetadataAggregates
+            || !execution
+                .morsel
+                .subtree_context
+                .residual_aggregate_rows
+                .uses_common_selection()
         {
             let residual = projection == Projection::Decode;
             if self.plan_aggregate_inputs(&mut execution, residual)? {
@@ -57,15 +61,15 @@ impl ScanWorker {
             }
         }
         if projection == Projection::RowsOnly
-            || (projection == Projection::FoldAggregates && needed_cols.is_empty())
+            || (projection == Projection::MetadataAggregates && needed_cols.is_empty())
         {
             self.queue_decode(execution, buffers.clone(), MorselOperation::Decode);
             return Ok(());
         }
         match projection {
-            Projection::Decode | Projection::RowsOnly | Projection::FoldAggregates => {}
-            Projection::FoldGroups => {
-                if self.try_fold_struct_indexed_group_by(&mut execution)? {
+            Projection::Decode | Projection::RowsOnly | Projection::MetadataAggregates => {}
+            Projection::MetadataGroups => {
+                if self.try_group_from_field_zones(&mut execution)? {
                     return Ok(());
                 }
                 if let Some((values_plan, key_dtype)) = FieldDemand::distinct_values(

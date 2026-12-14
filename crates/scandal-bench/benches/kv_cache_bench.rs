@@ -264,8 +264,8 @@ async fn run_scan_once(
     let scan = builder.start();
 
     let rows = if matches!(request.emit(), Emit::Aggregate(_)) {
-        let mut agg_state = pump.drive_aggregate(Arc::new(scan)).await?;
-        let scalars = agg_state.finish()?;
+        let mut accumulators = pump.drive_aggregate(Arc::new(scan)).await?;
+        let scalars = accumulators.finish()?;
         scalars
             .first()
             .and_then(|s| s.as_primitive().as_::<u64>())

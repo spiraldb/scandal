@@ -7,7 +7,7 @@ use vortex_array::aggregate_fn::fns::last::Last;
 use super::ScanProgram;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum MergeLaw {
+pub(crate) enum PartialMergeOrder {
     Reorderable,
     /// Source order is part of the state during execution. Untagged
     /// Vortex partials must still be combined in physical order.
@@ -16,7 +16,7 @@ pub(crate) enum MergeLaw {
     NeedsProof,
 }
 
-impl MergeLaw {
+impl PartialMergeOrder {
     fn for_request(req: &AggRequest, accepts: impl FnOnce(&AggRequest) -> bool) -> Self {
         if req.permits_reordered_partials() || accepts(req) {
             Self::Reorderable
@@ -33,17 +33,17 @@ impl MergeLaw {
 /// Merge order and input stability are independent. Even a commutative
 /// accumulator cannot reuse a partial computed for a different generation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct PartialPolicy {
-    merge: MergeLaw,
+pub(super) struct AggregatePartialPolicy {
+    merge_order: PartialMergeOrder,
     stable_input: bool,
 }
 
-impl PartialPolicy {
+impl AggregatePartialPolicy {
     pub(super) fn compile(emit: &Emit) -> Box<[Self]> {
         emit.aggregates()
             .iter()
             .map(|req| Self {
-                merge: MergeLaw::for_request(req, |_| false),
+                merge_order: PartialMergeOrder::for_request(req, |_| false),
                 stable_input: req
                     .input
                     .as_ref()
@@ -70,7 +70,7 @@ impl ScanProgram {
     pub(crate) fn set_reorderable_aggregates(&mut self, accepts: impl Fn(&AggRequest) -> bool) {
         let requests = self.emit.aggregates();
         for (policy, req) in self.partials.iter_mut().zip(requests) {
-            policy.merge = MergeLaw::for_request(req, &accepts);
+            policy.merge_order = PartialMergeOrder::for_request(req, &accepts);
         }
     }
 
@@ -79,15 +79,15 @@ impl ScanProgram {
             && self
                 .partials
                 .iter()
-                .any(|p| p.merge == MergeLaw::Positioned)
+                .any(|p| p.merge_order == PartialMergeOrder::Positioned)
     }
 
-    pub(crate) fn merge_law(&self, slot: usize) -> MergeLaw {
-        self.partials[slot].merge
+    pub(crate) fn partial_merge_order(&self, slot: usize) -> PartialMergeOrder {
+        self.partials[slot].merge_order
     }
 
     /// The input admits metadata substitution, subject to order and coverage.
-    pub(crate) fn can_fold_slot(&self, slot: usize) -> bool {
+    pub(crate) fn has_stable_aggregate_input(&self, slot: usize) -> bool {
         self.partials[slot].stable_input
     }
 }
@@ -145,7 +145,7 @@ mod tests {
         assert!(!mixed.can_concatenate_all());
         for slot in 0..7 {
             assert_eq!(
-                mixed.merge_law(slot) != super::MergeLaw::NeedsProof,
+                mixed.partial_merge_order(slot) != super::PartialMergeOrder::NeedsProof,
                 slot < 3
             );
         }
@@ -210,8 +210,8 @@ mod tests {
                 .for_expansion(crate::compile::EvidenceEvaluator::default_session())
                 .can_reorder_all()
         );
-        assert!(!program.can_fold_slot(0));
-        assert!(program.can_fold_slot(1));
+        assert!(!program.has_stable_aggregate_input(0));
+        assert!(program.has_stable_aggregate_input(1));
         Ok(())
     }
 }

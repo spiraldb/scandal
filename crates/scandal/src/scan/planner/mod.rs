@@ -13,7 +13,7 @@ pub(super) use state::Planner;
 
 pub(super) mod expansion;
 pub(super) mod fields;
-pub(super) mod fold;
+pub(super) mod metadata_aggregates;
 
 #[cfg(test)]
 mod tests;

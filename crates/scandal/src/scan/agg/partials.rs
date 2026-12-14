@@ -12,7 +12,7 @@ use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, IntoArray};
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
-use super::{ScanAggSlot, ScanAggState};
+use super::{AccumulatorSet, AccumulatorSlot};
 use crate::format::ExpansionRequest;
 use crate::scan::compute::expr_contains_row_idx;
 use crate::scan::group_by::group_by_field_names;
@@ -21,7 +21,7 @@ use crate::scan::group_by::group_by_field_names;
 pub(in crate::scan) struct PartialWindow {
     pub(in crate::scan) dtype: DType,
     names: FieldNames,
-    pub(in crate::scan) max_rows: usize,
+    pub(in crate::scan) max_input_rows: usize,
     fixed: Box<[bool]>,
 }
 
@@ -60,13 +60,13 @@ impl PartialWindow {
                 .iter()
                 .enumerate()
                 .all(|(slot, request)| {
-                    program.can_fold_slot(slot)
+                    program.has_stable_aggregate_input(slot)
                         && !request.input.as_ref().is_some_and(expr_contains_row_idx)
                 }),
             "Partial delivery requires stable, position-independent aggregate inputs"
         );
         let types =
-            ScanAggState::expected_partial_dtypes(program.aggregates()).ok_or_else(|| {
+            AccumulatorSet::expected_partial_dtypes(program.aggregates()).ok_or_else(|| {
                 vortex_err!("Partial delivery requires a mergeable state for every measure")
             })?;
         let fixed = types.iter().map(Self::fixed_state).collect();
@@ -78,7 +78,7 @@ impl PartialWindow {
         Ok(Arc::new(Self {
             dtype,
             names,
-            max_rows: limit.get(),
+            max_input_rows: limit.get(),
             fixed,
         }))
     }
@@ -87,20 +87,20 @@ impl PartialWindow {
     /// measure when the number of inputs to a whole answer is unknown or
     /// larger than the window. Other measures can still use that source.
     pub(in crate::scan) fn permits(&self, slot: usize, rows: Option<u64>) -> bool {
-        self.fixed[slot] || rows.is_some_and(|n| n <= self.max_rows as u64)
+        self.fixed[slot] || rows.is_some_and(|n| n <= self.max_input_rows as u64)
     }
 
     pub(in crate::scan) fn permits_tuple(&self, rows: Option<u64>) -> bool {
-        rows.is_some_and(|n| n <= self.max_rows as u64) || self.fixed.iter().all(|&v| v)
+        rows.is_some_and(|n| n <= self.max_input_rows as u64) || self.fixed.iter().all(|&v| v)
     }
 
-    pub(in crate::scan) fn flush(&self, state: &mut ScanAggState) -> VortexResult<ArrayRef> {
+    pub(in crate::scan) fn flush(&self, state: &mut AccumulatorSet) -> VortexResult<ArrayRef> {
         let mut columns = Vec::with_capacity(state.slots.len());
         for slot in &mut state.slots {
             let value = match slot {
-                ScanAggSlot::CountStar(n) => Scalar::from(std::mem::take(n)),
-                ScanAggSlot::Accumulator { acc, .. } => acc.flush()?,
-                ScanAggSlot::Invalid(msg) => return Err(vortex_err!("{msg}")),
+                AccumulatorSlot::CountStar(n) => Scalar::from(std::mem::take(n)),
+                AccumulatorSlot::Accumulator { acc, .. } => acc.flush()?,
+                AccumulatorSlot::Invalid(msg) => return Err(vortex_err!("{msg}")),
             };
             columns.push(ConstantArray::new(value, 1).into_array());
         }

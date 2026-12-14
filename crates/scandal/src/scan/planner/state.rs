@@ -20,7 +20,7 @@ use crate::plan::{
 
 use super::CachedDynamicProofs;
 use super::fields::FieldDemand;
-use super::fold::AggregateDemand;
+use super::metadata_aggregates::ResidualAggregateRows;
 
 type PreparedKey = (PinnedArcKey<dyn SecondaryIndex>, usize);
 type Prepared = (EvidenceCost, Arc<dyn PreparedIndex>);
@@ -167,7 +167,7 @@ impl Planner {
         lazy_dtype: &DType,
         satisfaction_by_slot: &[ConjunctSatisfaction],
         has_row_restriction: bool,
-        demand: &AggregateDemand,
+        demand: &ResidualAggregateRows,
     ) -> SubtreeRequest {
         let has_row_restriction = has_row_restriction
             || satisfaction_by_slot
@@ -207,7 +207,7 @@ impl Planner {
             *base = OpenSnapshot::snapshot(&self.request, lazy_dtype);
         }
         let program = self.request.program();
-        if demand.shared() || !program.is_aggregate() {
+        if demand.uses_common_selection() || !program.is_aggregate() {
             return base.residual(&residuals, has_row_restriction);
         }
         let slots: Vec<_> = (0..program.aggregates().len())

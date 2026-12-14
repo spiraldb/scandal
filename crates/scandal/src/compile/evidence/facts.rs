@@ -104,7 +104,7 @@ impl ZoneFacts {
         self.matches_bounds(bounds) && bounds.covers(rows)
     }
 
-    /// Only whole physical zones certified by ZoneFold may be selected.
+    /// Only whole physical zones certified by ZoneAggregateCoverage may be selected.
     /// Never reinterpret a pruning array (e.g. widened signed zero) as state.
     #[must_use]
     pub fn partials(&self, req: &AggRequest, whole: &ZoneSelection) -> Vec<Option<Scalar>> {

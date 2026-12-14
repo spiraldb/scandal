@@ -19,8 +19,8 @@ mod completion;
 mod evidence;
 mod expand;
 mod filter;
-mod folding;
 mod kv_cache;
+mod metadata_aggregates;
 mod morsel;
 mod node_tasks;
 mod opportunity;
@@ -75,7 +75,7 @@ use crate::plan::{
     FieldId, FieldMask, FieldMaskOps, FieldPath, IndexEvidence, IoCx, LazyNode, NestedNode,
     NodeTask, Plan, ReadBuffers, RowSet, ShareId, ZoneBounds, ZoneSelection, ZoneSource,
 };
-use crate::scan::ScanAggState;
+use crate::scan::AccumulatorSet;
 use crate::scan::agg::PartialWindow;
 use crate::scan::compute::ComputeTask;
 use crate::scan::driver::{DeferredTurn, OrderedBatch};
@@ -278,7 +278,7 @@ impl PendingMorselReads {
 pub(super) struct WorkerHandoff {
     slots: Vec<WorkerTask>,
     queued: Vec<StealableTask>,
-    fold: Option<ScanAggState>,
+    retired_accumulators: Option<AccumulatorSet>,
 }
 
 /// One active in-flight pipeline slot on a [`ScanWorker`].
@@ -394,7 +394,7 @@ pub struct ScanWorker {
     compute_issuer: ComputeIssuer,
     reduction_phase: WorkerReductionPhase,
     reduction: ReductionOutput,
-    agg_state: ScanAggState,
+    accumulators: AccumulatorSet,
     exec_ctx: ExecutionCtx,
     priority_order: Option<PriorityOrder>,
     chunking: Chunking,
@@ -468,7 +468,7 @@ impl ScanWorker {
             obligation: Obligation::None,
             stats: WorkerStats::default(),
             reduction: ReductionOutput::new(program, shared_scan.partials.clone()),
-            agg_state: ScanAggState::new(program.aggregates()),
+            accumulators: AccumulatorSet::new(program.aggregates()),
             exec_ctx,
             priority_order,
             chunking: shared_scan.options.chunking,
@@ -666,14 +666,14 @@ impl ScanWorker {
 
     /// Returns the worker's accumulated pushdown aggregate state.
     #[must_use]
-    pub fn agg_state(&self) -> &crate::scan::ScanAggState {
-        &self.agg_state
+    pub fn accumulators(&self) -> &crate::scan::AccumulatorSet {
+        &self.accumulators
     }
 
     /// Collect this worker's partial exactly once after `Done`. Earlier
     /// retirement transfers the contribution inside the scan. Collecting
     /// an unfinished prefix could split a checked sum across an overflow.
-    pub fn take_agg_state(&mut self) -> VortexResult<ScanAggState> {
+    pub fn take_accumulators(&mut self) -> VortexResult<AccumulatorSet> {
         if self.registration.cancelled() {
             if let Some(err) = self.registration.failure() {
                 return Err(err);
@@ -684,12 +684,12 @@ impl ScanWorker {
             vortex_error::vortex_bail!("streamed partials are collected through output batches");
         }
         self.reduction_phase.collect()?;
-        Ok(std::mem::take(&mut self.agg_state))
+        Ok(std::mem::take(&mut self.accumulators))
     }
 
     /// Finalize the completed worker's partial instead of merging it in the host.
     pub fn finish_aggregates(&mut self) -> VortexResult<Vec<Scalar>> {
-        self.take_agg_state()?.finish()
+        self.take_accumulators()?.finish()
     }
 
     #[inline]
@@ -742,7 +742,7 @@ impl ScanWorker {
         }
     }
 
-    pub(super) fn stage_folded_batch(
+    pub(super) fn stage_metadata_batch(
         &mut self,
         delivery_row_range: Option<Range<u64>>,
         arr: ArrayRef,
@@ -888,7 +888,7 @@ impl ScanWorker {
             self.wait_for_compute()
         } else if let Some(step) = self
             .reduction_phase
-            .before_poll(&self.registration.frontier, &mut self.agg_state)
+            .before_poll(&self.registration.frontier, &mut self.accumulators)
         {
             ReadyStep::Report(match step {
                 WorkerProgress::Blocked(turnover) => self
@@ -1092,7 +1092,7 @@ impl ScanWorker {
     /// Return a [`ComputeResult`] to the worker that issued its computation.
     ///
     /// Returns `Ok(Some(batch))` immediately if it produced a ready output batch, or `Ok(None)`
-    /// if it narrowed a filter, resolved list offsets, folded an aggregate, or buffered into
+    /// if it narrowed a filter, resolved list offsets, merged a partial, or buffered into
     /// `OrderBuffer`. Any follow-up or pre-batch lookahead I/O wave is staged and flushed into
     /// `IoScheduler` before returning so downstream operators overlap CPU with next-wave I/O!
     pub fn complete(&mut self, result: ComputeResult) -> VortexResult<Option<ArrayRef>> {
@@ -1232,7 +1232,7 @@ impl ScanWorker {
 
     fn poll_inner(&mut self) -> VortexResult<ReadyStep> {
         let mut fuel = dispatch::PLANNING_QUANTUM;
-        self.agg_state.check_valid()?;
+        self.accumulators.check_valid()?;
 
         loop {
             // A format can self-wake until the host drives a read. Bound
@@ -1266,7 +1266,7 @@ impl ScanWorker {
                 .map(|ob| ob.progress_waiter());
 
             let polled_progress = self.poll_slots()?;
-            // 2. Drain any zero-I/O folded batches or ready contiguous `OrderBuffer` batches before extra planning.
+            // 2. Drain any batches answered by metadata or ready contiguous `OrderBuffer` batches before extra planning.
             if let Some(batch) = self.pop_ready_batch()? {
                 return Ok(ReadyStep::Report(WorkerProgress::Batch(batch)));
             }
@@ -1316,15 +1316,15 @@ impl ScanWorker {
             if let Some(WorkerHandoff {
                 mut slots,
                 queued,
-                fold,
+                retired_accumulators,
             }) = self.registration.frontier.take_pending()
             {
                 self.slots.append(&mut slots);
                 for slot in queued {
                     self.registration.deque.push_back(slot);
                 }
-                if let Some(fold) = fold {
-                    self.resume_partial(fold)?;
+                if let Some(retired_accumulators) = retired_accumulators {
+                    self.resume_partial(retired_accumulators)?;
                 }
                 continue;
             }
@@ -1588,13 +1588,14 @@ impl ScanWorker {
                     let batch = self.reduce(
                         &super::frontier::SourcePosition::default(),
                         result_cache.map(|rc| (rc, count)),
-                        |state, _| state.fold_row_count(count),
+                        |state, _| state.add_row_count(count),
                     )?;
                     Ok(batch)
                 }
                 DecodedOutput::AggregateBatch(agg_arr, position) => {
                     if let Some(window) = self.reduction.window()
-                        && (result_cache.is_none() || agg_arr.row_count() > window.max_rows as u64)
+                        && (result_cache.is_none()
+                            || agg_arr.row_count() > window.max_input_rows as u64)
                     {
                         let (work, est_bytes) = ReadyCompute::aggregate_partial(
                             delivery_row_range.start,
@@ -1611,7 +1612,7 @@ impl ScanWorker {
                     let batch = self.reduce(
                         &position,
                         result_cache.map(|rc| (rc, agg_arr.row_count())),
-                        |state, ctx| state.fold_inputs(&agg_arr, program.aggregates(), ctx),
+                        |state, ctx| state.accumulate_inputs(&agg_arr, program.aggregates(), ctx),
                     )?;
                     Ok(batch)
                 }
@@ -2217,12 +2218,12 @@ impl Drop for ScanWorker {
             }
             let slots = std::mem::take(&mut self.slots);
             let queued = self.registration.deque.drain_all();
-            let fold = self.retire_partial();
-            if !slots.is_empty() || !queued.is_empty() || fold.is_some() {
+            let retired_accumulators = self.retire_partial();
+            if !slots.is_empty() || !queued.is_empty() || retired_accumulators.is_some() {
                 self.registration.frontier.return_pending(WorkerHandoff {
                     slots,
                     queued,
-                    fold,
+                    retired_accumulators,
                 });
                 returned_any = true;
             }
@@ -2233,6 +2234,6 @@ impl Drop for ScanWorker {
         drop(publication);
         self.release_all_slots();
         self.reduction_phase
-            .retire(&self.registration.frontier, &mut self.agg_state);
+            .retire(&self.registration.frontier, &mut self.accumulators);
     }
 }

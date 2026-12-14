@@ -47,7 +47,7 @@ impl ExpansionRequest {
         io: &mut IoCx<'_>,
     ) -> VortexResult<Arc<Plan>> {
         let Some(projection) = SchemaProjection::try_new(table, file.dtype())? else {
-            if self.folds_from(file.as_ref()) {
+            if self.can_answer_from_metadata(file.as_ref()) {
                 return Ok(Arc::new(Plan::Lazy(Arc::clone(file))));
             }
             return file.expand(self, io).await;
