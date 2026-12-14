@@ -27,6 +27,7 @@ use crate::compile::{DictPushdownCompiler, ScanProgram, apply_bound_rebound, reb
 use crate::plan::{ColMask, Emit, Field, FieldId, Plan, ReadBuffers, RowSet};
 use crate::scan::agg::AggregateBatch;
 use crate::scan::group_by::eval_group_by_chunk;
+use crate::scan::planner::fields::FieldDemand;
 use crate::scan::unnest::execute_unnest_on_decoded_batch;
 
 use super::decode::{decode_plan_with_cols, rows_only};
@@ -109,16 +110,18 @@ pub(crate) fn decode_morsel(
             return Ok(DecodedOutput::AggregateRows(rows.len()));
         }
         let mut batch = if residual {
-            decode_plan_with_cols(
-                execution,
-                snapshot,
-                &rows,
-                buffers,
-                inputs
-                    .as_ref()
-                    .map_or(&program.masks.total_cols, |inputs| &inputs.columns),
-                exec_ctx,
-            )?
+            let fallback;
+            let columns = if let Some(inputs) = &inputs {
+                &inputs.columns
+            } else {
+                fallback = FieldDemand::residual_columns(
+                    program,
+                    execution.morsel.plan.dtype(),
+                    snapshot.residuals(&execution.satisfaction_by_slot),
+                );
+                &fallback
+            };
+            decode_plan_with_cols(execution, snapshot, &rows, buffers, columns, exec_ctx)?
         } else {
             decode_output_columns(
                 execution,
@@ -160,12 +163,17 @@ pub(crate) fn decode_morsel(
 
     let masks = &snapshot.bindings.program.masks;
     let mut decoded = if residual {
+        let columns = FieldDemand::residual_columns(
+            &snapshot.bindings.program,
+            execution.morsel.plan.dtype(),
+            snapshot.residuals(&execution.satisfaction_by_slot),
+        );
         decode_plan_with_cols(
             execution,
             snapshot,
             &live_rows_orig,
             buffers,
-            &masks.total_cols,
+            &columns,
             exec_ctx,
         )?
     } else {

@@ -120,7 +120,7 @@ fn tightening_rebinds_a_previously_satisfied_conjunct() -> VortexResult<()> {
     assert!(!child.has_open_dynamic_conjuncts());
 
     assert_eq!(
-        FieldDemand::choose(&program, planner.residuals(&sat)).projection,
+        FieldDemand::choose(&program, &dtype, planner.residuals(&sat)).projection,
         Projection::RowsOnly
     );
     assert!(
@@ -133,7 +133,7 @@ fn tightening_rebinds_a_previously_satisfied_conjunct() -> VortexResult<()> {
     // Tighten while a child is waiting on its footer. Replaying the old proof
     // must leave the new filter in the child, even before refreshing indexes.
     cutoff.store(5, Ordering::Relaxed);
-    let fallback = FieldDemand::choose(&program, planner.residuals(&sat));
+    let fallback = FieldDemand::choose(&program, &dtype, planner.residuals(&sat));
     assert_eq!(fallback.projection, Projection::Decode);
     assert!(!fallback.columns.is_empty());
     assert!(

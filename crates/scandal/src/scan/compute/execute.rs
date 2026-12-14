@@ -11,9 +11,7 @@ use vortex_error::{VortexResult, vortex_bail};
 use vortex_mask::Mask;
 
 use crate::compile::ScanProgram;
-use crate::plan::{
-    ConjunctSatisfaction, FieldId, FieldMask, FieldMaskOps, Plan, ReadBuffers, RowSet,
-};
+use crate::plan::{FieldId, FieldMask, FieldMaskOps, Plan, ReadBuffers, RowSet};
 use crate::scan::group_by::group_by_field_names;
 use crate::scan::planner::Selection;
 use crate::scan::planner::fields::FieldDemand;
@@ -903,29 +901,15 @@ fn execute_single_filter_step(
             snapshot.record_conjunct_ewma(c_idx, cost_ns, 1_000_000);
             return Ok(true);
         }
-        if matches!(full_eval_mask, Mask::AllFalse(_))
-            && !matches!(
-                execution.satisfaction_by_slot.get(c_idx),
-                Some(ConjunctSatisfaction::Partial(_))
-            )
-        {
+        if matches!(full_eval_mask, Mask::AllFalse(_)) {
             snapshot.record_conjunct_ewma(c_idx, cost_ns, 0);
             return Ok(false);
         }
         let active_mask = active_rows
             .slice_to_mask(0..morsel_rows)
             .unwrap_or_else(|| Mask::new_false(morsel_len));
-        let combined = if let Some(ConjunctSatisfaction::Partial(sat_rs)) =
-            execution.satisfaction_by_slot.get(c_idx)
-        {
-            let sat_mask = sat_rs
-                .slice_to_mask(0..morsel_rows)
-                .unwrap_or_else(|| Mask::new_false(morsel_len));
-            (&full_eval_mask.to_bit_buffer() | &sat_mask.to_bit_buffer())
-                & &active_mask.to_bit_buffer()
-        } else {
-            &full_eval_mask.to_bit_buffer() & &active_mask.to_bit_buffer()
-        };
+        debug_assert!(!is_partial);
+        let combined = &full_eval_mask.to_bit_buffer() & &active_mask.to_bit_buffer();
         let surv = combined.true_count();
         let active_len = usize::try_from(active_rows.len()).unwrap_or(1).max(1);
         let sel_ppm = (surv * 1_000_000)
@@ -1323,16 +1307,17 @@ fn run_sync_filter_loop(
                 continue;
             }
         }
-        let next_use_full_span = should_use_full_span(
-            execution,
-            program,
-            next_conjunct,
-            true,
-            None,
-            &next_filter_fields,
-            active_rows,
-            morsel_rows,
-        );
+        let next_use_full_span = !next_is_partial
+            && should_use_full_span(
+                execution,
+                program,
+                next_conjunct,
+                true,
+                None,
+                &next_filter_fields,
+                active_rows,
+                morsel_rows,
+            );
         let full_rows = next_use_full_span.then(|| RowSet::from_range(0..morsel_rows));
         let mut next_col_needs_full = Vec::with_capacity(next_filter_fields.len());
         let mut reqs = Vec::new();

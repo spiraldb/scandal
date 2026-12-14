@@ -9,6 +9,15 @@ impl ScanWorker {
         mut execution: MorselExecution,
         buffers: &ReadBuffers,
     ) -> VortexResult<()> {
+        // A later exact answer can discharge an earlier predicate whose
+        // nested hook declined. Recheck before asking for any fallback inputs.
+        for idx in 0..execution.satisfaction_by_slot.len() {
+            Selection::new(
+                &execution.morsel.live_rows,
+                &mut execution.satisfaction_by_slot,
+            )
+            .promote(idx);
+        }
         if let Some((target, parents)) = FieldDemand::physical_list(
             self.planner.request.program(),
             &execution.morsel.plan,
@@ -33,6 +42,7 @@ impl ScanWorker {
             projection,
         } = FieldDemand::choose(
             self.planner.request.program(),
+            execution.morsel.plan.dtype(),
             self.planner.residuals(&execution.satisfaction_by_slot),
         );
         if projection == Projection::MetadataAggregates

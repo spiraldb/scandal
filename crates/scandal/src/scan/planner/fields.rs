@@ -106,10 +106,32 @@ impl FieldDemand {
         Ok(Some((target, parents)))
     }
 
-    pub(in crate::scan) fn choose(program: &ScanProgram, residuals: ResidualConjuncts<'_>) -> Self {
+    /// Keep projection reads and decoded fallback on the same field mask.
+    /// Only a mix of discharged and outstanding slots needs a new union.
+    pub(in crate::scan) fn residual_columns<'a>(
+        program: &'a ScanProgram,
+        dtype: &DType,
+        residuals: ResidualConjuncts<'_>,
+    ) -> Cow<'a, ColMask> {
+        if residuals.has_discharged() {
+            Cow::Owned(program.masks.with_filters(
+                &program.masks.output_cols,
+                dtype,
+                residuals.remaining(),
+            ))
+        } else {
+            Cow::Borrowed(&program.masks.total_cols)
+        }
+    }
+
+    pub(in crate::scan) fn choose(
+        program: &ScanProgram,
+        dtype: &DType,
+        residuals: ResidualConjuncts<'_>,
+    ) -> Self {
         if residuals.any_remaining() {
             return Self {
-                columns: program.masks.total_cols.clone(),
+                columns: Self::residual_columns(program, dtype, residuals).into_owned(),
                 projection: Projection::Decode,
             };
         }
@@ -368,17 +390,17 @@ mod tests {
         let partial = [ConjunctSatisfaction::Partial(RowSet::from_range(1..4))];
         for program in [&count, &groups] {
             for proofs in [&[][..], &partial[..]] {
-                let fallback = FieldDemand::choose(program, program.residuals(proofs));
+                let fallback = FieldDemand::choose(program, &dtype, program.residuals(proofs));
                 assert_eq!(fallback.projection, Projection::Decode);
                 assert_eq!(fallback.columns, program.masks.total_cols);
                 assert!(!fallback.columns.is_empty());
             }
         }
         let all = [ConjunctSatisfaction::All];
-        let rows = FieldDemand::choose(&count, count.residuals(&all));
+        let rows = FieldDemand::choose(&count, &dtype, count.residuals(&all));
         assert_eq!(rows.projection, Projection::RowsOnly);
         assert!(rows.columns.is_empty());
-        let keys = FieldDemand::choose(&groups, groups.residuals(&all));
+        let keys = FieldDemand::choose(&groups, &dtype, groups.residuals(&all));
         assert_eq!(keys.projection, Projection::MetadataGroups);
         assert_eq!(keys.columns, groups.masks.output_cols);
         assert_ne!(keys.columns, groups.masks.total_cols);
