@@ -218,7 +218,9 @@ fn opened_snapshot_rebinds_objects_and_isolates_requests() -> VortexResult<()> {
         )),
         early_scan.emit().clone(),
     );
-    let replaced = snapshot.prepare(replacement, ScanOrder::Unordered)?.start(a);
+    let replaced = snapshot
+        .prepare(replacement, ScanOrder::Unordered)?
+        .start(a);
     for (scan, object, expected) in [
         (
             early_scan,

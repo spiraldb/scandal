@@ -1,9 +1,9 @@
-mod snapshot_reuse;
 mod nested;
 #[cfg(feature = "probe")]
 mod parquet_sorted_probe_e2e;
 mod partial_satisfaction_e2e;
 mod prop_parquet_dremel;
+mod snapshot_reuse;
 
 use std::future::Future;
 use std::sync::Arc;

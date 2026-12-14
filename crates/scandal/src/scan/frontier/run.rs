@@ -507,9 +507,7 @@ impl PartitionRun {
                 node
             }
         };
-        if node.metadata_source().is_none() {
-            return None;
-        }
+        node.metadata_source()?;
         // Validate the same seams as demand materialization. Leave an
         // invalid span unclaimed so only a required ordinal reports it.
         let span = sequence.known_span(physical_index).ok()?;

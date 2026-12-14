@@ -2629,7 +2629,7 @@ pub trait FieldSource: Send + Sync + fmt::Debug + 'static {
     fn field_plans(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>>;
     /// A previously materialized, independently readable whole field for cost estimation.
     /// Never lower fields or wait on a contended cache here. Group-only fields must
-    /// return `None`. The caller uses the same row coordinates as [`Self::fields`].
+    /// return `None`. The caller uses the same row coordinates as [`Self::field_plans`].
     fn resident_field_plan(&self, _field: FieldId) -> Option<Arc<Plan>> {
         None
     }
