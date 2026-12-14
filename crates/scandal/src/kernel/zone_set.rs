@@ -13,6 +13,36 @@ pub(crate) struct ZoneSet(RowSet);
 
 impl ZoneSet {
     pub(crate) fn touched(bounds: &ZoneBounds, rows: &RowSet) -> Self {
+        // A fragmented bitmap may have thousands of runs in a single zone.
+        // Probe by zone only when there are fewer probes than bitmap words
+        // and potential runs. Sparse points and fine cuts keep the run walk.
+        if let RowSet::Bitmap { base, mask } = rows
+            && !matches!(
+                bounds,
+                ZoneBounds::Fixed {
+                    rows_per_zone: 1,
+                    ..
+                }
+            )
+            && !mask.all_true()
+            && !mask.all_false()
+        {
+            let span = *base..base.saturating_add(mask.len() as u64);
+            let zones = bounds.overlapping(span);
+            let probes = zones.len();
+            if probes < mask.len().div_ceil(64)
+                && probes < mask.true_count()
+                && probes <= mask.false_count()
+            {
+                let first = zones.start as u64;
+                let hits = zones.map(|zone| {
+                    bounds
+                        .zone_row_range(zone)
+                        .is_some_and(|range| rows.overlaps_range(range))
+                });
+                return Self(RowSet::from_mask(first, Mask::from_iter(hits)));
+            }
+        }
         Self(project(bounds, rows, |run| {
             let zones = bounds.overlapping(run);
             zones.start as u64..zones.end as u64
@@ -271,6 +301,45 @@ mod tests {
                     RowSet::Indices(points.into()),
                 ] {
                     check(&bounds, &rows);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bitmap_probes_respect_offsets_empty_zones_and_the_last_cut() {
+        let n = 4099;
+        for bounds in [
+            ZoneBounds::Fixed {
+                rows_per_zone: 512,
+                row_count: n,
+            },
+            ZoneBounds::Ragged(
+                vec![0..113, 113..900, 900..1024, 1024..2048, 2048..4096, 4096..n].into(),
+            ),
+        ] {
+            for offset in [1, 7, 63, 64, 65] {
+                // The first and last padding bits outside the view are set.
+                for len in [3197, 3600] {
+                    let mask = Mask::from_iter((0..len + offset + 1).map(|i| {
+                        if i < offset || i == len + offset {
+                            return true;
+                        }
+                        let row = 901 + i - offset;
+                        row % 2 == 0
+                            && if len == 3197 {
+                                (1024..1536).contains(&row) || (2048..3072).contains(&row)
+                            } else {
+                                !(1024..2048).contains(&row)
+                            }
+                    }));
+                    check(
+                        &bounds,
+                        &RowSet::Bitmap {
+                            base: 901,
+                            mask: mask.slice(offset..offset + len),
+                        },
+                    );
                 }
             }
         }
