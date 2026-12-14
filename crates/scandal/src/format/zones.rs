@@ -25,7 +25,7 @@ pub enum ZoneGrain {
     /// The finest zones the format keeps statistics for, such as Parquet pages when every row
     /// group has a page index.
     Finest,
-    /// The zones a plan reorders under [`LayoutHints::zone_order`](super::LayoutHints::zone_order).
+    /// The zones a plan reorders under [`ScanHints::zone_order`](super::ScanHints::zone_order).
     Reorderable,
 }
 
@@ -196,7 +196,7 @@ impl ZoneAnswerCache {
         answer: impl FnOnce() -> Option<ZoneAnswers>,
     ) -> Option<ZoneAnswers> {
         // Display strings conflate e.g. a literal field named "a.b" and
-        // a child b of a. Dynamic snapshots belong to the query planner.
+        // a child b of a. Dynamic snapshots belong to the request planner.
         if requests
             .iter()
             .any(|r| r.input().and_then(DynamicExprUpdates::new).is_some())

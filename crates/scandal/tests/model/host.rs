@@ -9,7 +9,7 @@ use scandal::Waiter;
 use scandal::host::ReadCompletion;
 use scandal::io::{ByteRead, PhysicalReadResult};
 use scandal::operator::scan::{
-    ComputeResult, IssuedCompute, ScanLease, ScanWorker, WorkerProgress, WorkerStep,
+    ComputeResult, IssuedCompute, ScanLease, ScanWorker, ScanWorkerProgress, WorkerStep,
 };
 use scandal::sync::WaitRegistration;
 use serde::{Deserialize, Serialize};
@@ -197,9 +197,9 @@ impl<'a> Host<'a> {
                 let actor = self.actors.get_mut(&id).expect("enabled actor");
                 let step = if self.case.schedule.offload {
                     match actor.worker.poll()? {
-                        WorkerStep::Done => WorkerProgress::Done,
-                        WorkerStep::Blocked(wait) => WorkerProgress::Blocked(wait),
-                        WorkerStep::Batch(batch) => WorkerProgress::Batch(batch),
+                        WorkerStep::Done => ScanWorkerProgress::Done,
+                        WorkerStep::Blocked(wait) => ScanWorkerProgress::Blocked(wait),
+                        WorkerStep::Batch(batch) => ScanWorkerProgress::Batch(batch),
                         WorkerStep::Compute(work) => {
                             if self.cancelled {
                                 return Err(Finding::new(
@@ -217,28 +217,28 @@ impl<'a> Host<'a> {
                 } else {
                     actor.worker.step()?
                 };
-                if self.cancelled && !matches!(step, WorkerProgress::Done) {
+                if self.cancelled && !matches!(step, ScanWorkerProgress::Done) {
                     return Err(Finding::new(
                         Kind::Engine,
                         "worker did not finish after cancellation",
                     ));
                 }
                 match step {
-                    WorkerProgress::Done => {
+                    ScanWorkerProgress::Done => {
                         // Only Done releases speculation. LIMIT may still owe
                         // committed slices even when input has already closed.
                         self.tasks.retain(|_, (issuer, _)| *issuer != id);
                         self.actors.remove(&id);
                         Ok(Observed::Done)
                     }
-                    WorkerProgress::Yield => Ok(Observed::Yield),
-                    WorkerProgress::Blocked(wait) => {
+                    ScanWorkerProgress::Yield => Ok(Observed::Yield),
+                    ScanWorkerProgress::Blocked(wait) => {
                         let p = self.next_park;
                         self.next_park += 1;
                         actor.state = State::Register(p, wait);
                         Ok(Observed::Blocked(p))
                     }
-                    WorkerProgress::Batch(batch) => self.publish(batch),
+                    ScanWorkerProgress::Batch(batch) => self.publish(batch),
                 }
             }
             Action::Execute(ticket) => {

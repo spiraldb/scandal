@@ -38,7 +38,7 @@ pub(super) struct ActiveKvLookup {
 
 impl ActiveKvLookup {
     #[inline]
-    pub(super) const fn counts_as_pending_open(&self) -> bool {
+    pub(super) const fn counts_as_pending_expansion(&self) -> bool {
         matches!(
             self.continuation,
             KvLookupContinuation::SubtreeResult { .. }
@@ -224,7 +224,7 @@ impl ScanWorker {
         subtree_context: &SubtreeContext,
     ) -> Option<ResultCacheCandidate> {
         let _ = self.registration.options.kv_cache.as_ref()?;
-        if subtree_context.query_restricted
+        if subtree_context.request_restricted
             || !self.cacheable_lazy_result(lazy, subtree_context)
             || self.registration.output.has_row_limit()
         {
@@ -270,7 +270,7 @@ impl ScanWorker {
                 .registration
                 .bindings
                 .crosses_segment(&execution.morsel.delivery_row_range())
-            || morsel.subtree_context.query_restricted
+            || morsel.subtree_context.request_restricted
             || execution.morsel.has_opaque_deletes
         {
             return None;
@@ -478,12 +478,16 @@ impl ScanWorker {
                 let Plan::Lazy(lazy) = subtree.plan.as_ref() else {
                     unreachable!()
                 };
+                let scope = lazy.expansion_scope();
                 let task = self.spawn_lazy_task(lazy.clone(), subtree_request);
                 self.poll_pending_node_slot(
                     PendingNodeTask::Lazy {
                         subtree,
                         discovery_guard,
-                        step: super::OpenStep::Expand(Some(meta)),
+                        step: super::ExpansionStep::Expand {
+                            scope,
+                            cache: Some(meta),
+                        },
                         task,
                     },
                     0,

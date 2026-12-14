@@ -33,7 +33,7 @@ use object_store::{ObjectStore, ObjectStoreExt};
 use parquet::arrow::ArrowWriter;
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
-use scandal::format::{LayoutHints, LayoutRequirements, OrderedScanRequirement};
+use scandal::format::{OrderedScanRequirement, ScanHints, ScanRequirements};
 use scandal::host::{HostIoDriver, LocalFileDriver};
 use scandal::io::{
     CoalesceConfig, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, ReadBatchStep,
@@ -45,8 +45,8 @@ use scandal::operator::probe::{
     SortedProbe, SortedProbeOrderMode, SortedProbeProgress,
 };
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
-use scandal::plan::{ColMask, FieldId, LazyNode, NodeIo, Plan, RowSequence};
+use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
+use scandal::plan::{ColMask, FieldId, IoCx, LazyNode, PartitionSequence, Plan};
 use scandal_bench::ThrottledObjectStore;
 use scandal_bench::open::{full_request, open_full, open_planned};
 use scandal_parquet::{ParquetFile, ParquetFormat, ParquetSession, ParquetStatsExtractor};
@@ -427,10 +427,10 @@ async fn open_vortex_probe_plan(
     let spec = registered_spec(scheduler, obj_id)?;
     let format = VortexFormat::new(session.clone());
     let fut = async {
-        let mut node_io = NodeIo::new(&scope, &mut io_sess);
-        let hints = LayoutHints {
+        let mut node_io = IoCx::new(&scope, &mut io_sess);
+        let hints = ScanHints {
             target_morsel_rows: Some(BLOCK_ROWS),
-            ..LayoutHints::default()
+            ..ScanHints::default()
         };
         let (_, plan) = open_full(session, &format, &spec, hints, &mut node_io).await?;
         Ok(plan)
@@ -457,7 +457,7 @@ async fn open_parquet_probe_plan(
     let spec = registered_spec(scheduler, obj_id)?;
     let format = ParquetFormat::new(session.clone());
     let fut = async {
-        let mut node_io = NodeIo::new(&scope, &mut io_sess);
+        let mut node_io = IoCx::new(&scope, &mut io_sess);
         let (_, plan, _) = open_planned(
             session,
             &format,
@@ -465,11 +465,11 @@ async fn open_parquet_probe_plan(
             |dtype| {
                 Ok(
                     ScanRequest::project_columns(dtype, None, proj_mask.clone())?.with_hints(
-                        LayoutHints {
+                        ScanHints {
                             // Exercise the pinned tier with actual dictionary plans. A
                             // filter-free request otherwise lowers every field eagerly.
                             dict_cols: vec![FieldId(1), FieldId(2)],
-                            ..LayoutHints::default()
+                            ..ScanHints::default()
                         },
                     ),
                 )
@@ -726,10 +726,10 @@ async fn bench_full_scan_single_pass(
         let spec = registered_spec(&scheduler, obj_id)?;
         let format = VortexFormat::new(session.clone());
         let fut = async {
-            let mut node_io = NodeIo::new(&keep_scope, &mut io_sess);
-            let hints = LayoutHints {
+            let mut node_io = IoCx::new(&keep_scope, &mut io_sess);
+            let hints = ScanHints {
                 target_morsel_rows: if is_cloud { None } else { Some(16_384) },
-                ..LayoutHints::default()
+                ..ScanHints::default()
             };
             let (_, plan) = open_full(session, &format, &spec, hints, &mut node_io).await?;
             let request = ScanRequest::project_columns(plan.dtype(), None, proj_mask)?;
@@ -741,7 +741,7 @@ async fn bench_full_scan_single_pass(
         let spec = registered_spec(&scheduler, obj_id)?;
         let format = ParquetFormat::new(session.clone());
         let fut = async {
-            let mut node_io = NodeIo::new(&keep_scope, &mut io_sess);
+            let mut node_io = IoCx::new(&keep_scope, &mut io_sess);
             let (_, plan, request) = open_planned(
                 session,
                 &format,
@@ -773,15 +773,15 @@ async fn bench_full_scan_single_pass(
                 continue;
             }
             match w.step()? {
-                WorkerProgress::Batch(arr) => {
+                ScanWorkerProgress::Batch(arr) => {
                     total_rows += arr.len();
                     any_progress = true;
                 }
-                WorkerProgress::Yield => {
+                ScanWorkerProgress::Yield => {
                     any_progress = true;
                 }
-                WorkerProgress::Blocked(_) => {}
-                WorkerProgress::Done => {
+                ScanWorkerProgress::Blocked(_) => {}
+                ScanWorkerProgress::Done => {
                     done[i] = true;
                     any_progress = true;
                 }
@@ -1028,7 +1028,7 @@ fn build_suite3_sorted_queries() -> Vec<SortedQuerySpec> {
 type ZoneSpanList = Vec<(Range<u64>, ZoneKeySpan<i64>)>;
 type SortedShard<'a> = (Arc<Plan>, ZoneSpanList, &'a [i64]);
 
-/// Partitions a top-level `Plan::RowSequence` (and its aligned `(Range<u64>, ZoneKeySpan<i64>)` spans)
+/// Partitions a top-level `Plan::Concat` (and its aligned `(Range<u64>, ZoneKeySpan<i64>)` spans)
 /// into `num_shards` disjoint row/zone shards so BOTH `MatchMode::Include` and `MatchMode::Exclude`
 /// execute in parallel across `8` workers with zero duplicate exclusions!
 fn partition_sorted_plan_and_keys<'a>(
@@ -1037,7 +1037,7 @@ fn partition_sorted_plan_and_keys<'a>(
     keys: &'a [i64],
     num_shards: usize,
 ) -> Vec<SortedShard<'a>> {
-    let Plan::RowSequence(RowSequence::Stored(children)) = plan.as_ref() else {
+    let Plan::Concat(PartitionSequence::Stored(children)) = plan.as_ref() else {
         return vec![(Arc::clone(plan), spans.to_vec(), keys)];
     };
     let Some(ends) = children.physical_row_ends() else {
@@ -1176,12 +1176,12 @@ async fn bench_sorted_probe_mode(
             let spec = registered_spec(&scheduler, obj_id)?;
             let (footer, plan) = drive_io_future(
                 async {
-                    let mut node_io = NodeIo::new(&scope, &mut io_sess);
+                    let mut node_io = IoCx::new(&scope, &mut io_sess);
                     let node = VortexFileNode::open(&spec, session.clone(), &mut node_io).await?;
                     let request = full_request(node.dtype())?
-                        .with_hints(LayoutHints {
+                        .with_hints(ScanHints {
                             target_morsel_rows: Some(BLOCK_ROWS),
-                            ..LayoutHints::default()
+                            ..ScanHints::default()
                         })
                         .for_expansion(session);
                     let plan = node.expand(&request, &mut node_io).await?;
@@ -1198,7 +1198,7 @@ async fn bench_sorted_probe_mode(
                 FieldId(0),
                 obj_id,
                 session,
-                &mut NodeIo::new(&scope, &mut z_sess),
+                &mut IoCx::new(&scope, &mut z_sess),
             )? {
                 let handle = loop {
                     match pending_zone_read.batch.poll() {
@@ -1223,7 +1223,7 @@ async fn bench_sorted_probe_mode(
             let spec = registered_spec(&scheduler, obj_id)?;
             drive_io_future(
                 async {
-                    let mut node_io = NodeIo::new(&scope, &mut io_sess);
+                    let mut node_io = IoCx::new(&scope, &mut io_sess);
                     let file = ParquetFile::open(&spec, session.clone(), &mut node_io).await?;
                     let spans =
                         ParquetStatsExtractor::extract_sorted_probe_spans_for_row_groups::<i64>(
@@ -1236,14 +1236,14 @@ async fn bench_sorted_probe_mode(
                         )?;
                     let expansion =
                         ScanRequest::project_columns(file.dtype(), None, proj_mask.clone())?
-                            .with_requirements(LayoutRequirements {
+                            .with_requirements(ScanRequirements {
                                 ordered: Some(OrderedScanRequirement {
                                     column: FieldId(0),
                                     descending: order.direction == SortDirection::Descending,
                                     verify_within_zones: false,
                                     fine_zones: true,
                                 }),
-                                ..LayoutRequirements::default()
+                                ..ScanRequirements::default()
                             })
                             .for_expansion(session);
                     let plan = file.expand(&expansion, &mut node_io).await?;

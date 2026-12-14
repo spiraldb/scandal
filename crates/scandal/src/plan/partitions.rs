@@ -7,7 +7,7 @@ use vortex_array::dtype::DType;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use vortex_mask::Mask;
 
-use super::{LazyLayout, Plan, RowDomain, RowSequence};
+use super::{ExpansionScope, PartitionSequence, Plan, RowDomain};
 
 /// An immutable list of physical children. The extent and boundaries are derived together,
 /// so a caller cannot accidentally report an empty parent for a nonempty child.
@@ -22,13 +22,26 @@ struct Partitions {
     physical_row_ends: Box<[u64]>,
     /// Both files and manifests need a slot before descent. A manifest
     /// returns its provisional slot when publishing independent children.
-    may_open_file_mask: Mask,
+    may_need_expansion_permit_mask: Mask,
     may_require_nested_stage: bool,
     has_lazy_nodes: bool,
+    restartable: bool,
     preserves_physical_rows: bool,
 }
 
 impl Plan {
+    /// Reuse requires a closed proof over the graph. Concrete leaves, callbacks
+    /// and execution-bound wrappers cannot be moved to a fresh scheduler.
+    pub(crate) fn is_restartable(&self) -> bool {
+        match self {
+            Self::Empty { .. } => true,
+            Self::Lazy(node) => node.is_reusable_metadata(),
+            Self::Concat(PartitionSequence::Stored(parts)) => parts.0.restartable,
+            Self::Concat(PartitionSequence::OnDemand(source)) => source.is_reusable_metadata(),
+            _ => false,
+        }
+    }
+
     /// Conservative descriptor summary, without inspecting any field table.
     fn may_require_nested_stage(&self) -> bool {
         match self {
@@ -38,7 +51,7 @@ impl Plan {
             | Self::Deleted { data, .. }
             | Self::Zoned { data, .. }
             | Self::Indexed { data, .. } => data.may_require_nested_stage(),
-            Self::RowSequence(seq) => seq.may_require_nested_stage(),
+            Self::Concat(seq) => seq.may_require_nested_stage(),
             Self::Dict { codes, values, .. } => {
                 codes.may_require_nested_stage() || values.may_require_nested_stage()
             }
@@ -47,34 +60,34 @@ impl Plan {
     }
 
     /// Masks and evidence leave the physical boundary unchanged.
-    pub(crate) fn lazy_layout(&self) -> Option<LazyLayout<'_>> {
+    pub(crate) fn expansion_scope(&self) -> Option<ExpansionScope> {
         match self {
-            Self::Lazy(node) => Some(node.layout()),
+            Self::Lazy(node) => Some(node.expansion_scope()),
             Self::WithFileMetadata { data, .. }
             | Self::Selected { data, .. }
             | Self::Deleted { data, .. }
             | Self::Zoned { data, .. }
-            | Self::Indexed { data, .. } => data.lazy_layout(),
+            | Self::Indexed { data, .. } => data.expansion_scope(),
             _ => None,
         }
     }
 
     /// An opaque directory needs capacity until it publishes its children.
     /// A resident directory can immediately admit its files independently.
-    pub(crate) fn needs_file_permit(&self) -> bool {
-        self.lazy_layout()
-            .is_some_and(LazyLayout::needs_file_permit)
+    pub(crate) fn needs_expansion_permit(&self) -> bool {
+        self.expansion_scope()
+            .is_some_and(ExpansionScope::needs_expansion_permit)
     }
 
-    fn may_open_files(&self) -> bool {
+    fn may_need_expansion_permit(&self) -> bool {
         match self {
-            Self::RowSequence(seq) => seq.may_open_files(),
+            Self::Concat(seq) => seq.may_need_expansion_permit(),
             Self::WithFileMetadata { data, .. }
             | Self::Selected { data, .. }
             | Self::Deleted { data, .. }
             | Self::Zoned { data, .. }
-            | Self::Indexed { data, .. } => data.may_open_files(),
-            Self::Lazy(node) => node.layout().needs_file_permit(),
+            | Self::Indexed { data, .. } => data.may_need_expansion_permit(),
+            Self::Lazy(node) => node.expansion_scope().needs_expansion_permit(),
             _ => false,
         }
     }
@@ -87,10 +100,14 @@ impl Plan {
         }
         let mut rows = 0_u64;
         let mut physical_row_ends = Vec::with_capacity(children.len());
-        let may_open_file_mask =
-            Mask::from_iter(children.iter().map(|child| child.may_open_files()));
+        let may_need_expansion_permit_mask = Mask::from_iter(
+            children
+                .iter()
+                .map(|child| child.may_need_expansion_permit()),
+        );
         let mut may_require_nested_stage = false;
         let mut has_lazy_nodes = false;
+        let mut restartable = true;
         let mut preserves_physical_rows = true;
         let mut exact = true;
         for (i, child) in children.iter().enumerate() {
@@ -105,12 +122,14 @@ impl Plan {
             physical_row_ends.push(rows);
             may_require_nested_stage |= child.may_require_nested_stage();
             has_lazy_nodes |= child.has_lazy_nodes();
+            restartable &= child.is_restartable();
             preserves_physical_rows &= child.preserves_physical_rows() && child.dtype() == &dtype;
         }
         let list = PartitionList(Arc::new(Partitions {
-            may_open_file_mask,
+            may_need_expansion_permit_mask,
             may_require_nested_stage,
             has_lazy_nodes,
+            restartable,
             preserves_physical_rows,
             dtype,
             children: children.into_boxed_slice(),
@@ -121,7 +140,7 @@ impl Plan {
             },
             physical_row_ends: physical_row_ends.into_boxed_slice(),
         }));
-        Ok(Arc::new(Self::RowSequence(RowSequence::Stored(list))))
+        Ok(Arc::new(Self::Concat(PartitionSequence::Stored(list))))
     }
 
     /// Reassemble partitions with an established schema and extent. Use
@@ -137,7 +156,7 @@ impl Plan {
     }
 }
 
-impl RowSequence {
+impl PartitionSequence {
     pub(crate) fn may_require_nested_stage(&self) -> bool {
         match self {
             Self::Stored(children) => children.0.may_require_nested_stage,
@@ -178,16 +197,16 @@ impl PartitionList {
         self.0.has_lazy_nodes
     }
 
-    pub(crate) fn partitions_that_may_open_files(&self) -> usize {
-        self.0.may_open_file_mask.true_count()
+    pub(crate) fn partitions_that_may_need_expansion_permits(&self) -> usize {
+        self.0.may_need_expansion_permit_mask.true_count()
     }
 
-    pub(crate) fn needs_file_permit(&self, index: usize) -> bool {
-        self.0.may_open_file_mask.value(index)
+    pub(crate) fn needs_expansion_permit(&self, index: usize) -> bool {
+        self.0.may_need_expansion_permit_mask.value(index)
     }
 
-    pub(super) fn may_open_files(&self) -> bool {
-        self.partitions_that_may_open_files() != 0
+    pub(super) fn may_need_expansion_permit(&self) -> bool {
+        self.partitions_that_may_need_expansion_permits() != 0
     }
 
     /// Scheduling offsets may be estimated. Only `physical_row_ends` and `locate`

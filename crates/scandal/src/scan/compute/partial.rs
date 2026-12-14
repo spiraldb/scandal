@@ -1,5 +1,5 @@
 //! Suspend a decoded aggregate at a vector boundary. Each pull is a regular
-//! host compute turn. Keep the input, accumulator and lazy file permit
+//! host compute turn. Keep the input, accumulator and lazy expansion permit
 //! together across suspension and worker handoff.
 
 use std::sync::Arc;
@@ -9,7 +9,7 @@ use vortex_error::VortexResult;
 
 use super::{ComputeBindings, ComputeOutcome, ComputeOutput, ComputeTask, ReadyCompute};
 use crate::scan::agg::{AccumulatorSet, AggregateBatch, PartialCursor, PartialWindow};
-use crate::scan::frontier::FilePermit;
+use crate::scan::frontier::ExpansionPermit;
 
 pub(in crate::scan) struct AggregatePartialTask {
     pub(super) bindings: Arc<ComputeBindings>,
@@ -19,7 +19,7 @@ pub(in crate::scan) struct AggregatePartialTask {
     // throughout the cursor's lifetime, so estimate once before slicing.
     pub(super) estimated_input_bytes: usize,
     state: AccumulatorSet,
-    file_permit: Option<Arc<FilePermit>>,
+    expansion_permit: Option<Arc<ExpansionPermit>>,
 }
 
 impl ReadyCompute {
@@ -28,7 +28,7 @@ impl ReadyCompute {
         bindings: Arc<ComputeBindings>,
         window: Arc<PartialWindow>,
         batch: AggregateBatch,
-        file_permit: Option<Arc<FilePermit>>,
+        expansion_permit: Option<Arc<ExpansionPermit>>,
     ) -> VortexResult<(Self, usize)> {
         let estimated_input_bytes = match &batch {
             AggregateBatch::Dense(array) => array.nbytes(),
@@ -46,7 +46,7 @@ impl ReadyCompute {
                 cursor: PartialCursor::new(batch),
                 estimated_input_bytes,
                 state,
-                file_permit,
+                expansion_permit,
             }),
         ))
     }
@@ -77,13 +77,13 @@ impl AggregatePartialTask {
             ctx,
         )?;
         let batch = self.window.flush(&mut self.state)?;
-        let (file_permit, next) = if more {
+        let (expansion_permit, next) = if more {
             (None, Some(ReadyCompute::resume(delivery_row_start, self)))
         } else {
-            (self.file_permit, None)
+            (self.expansion_permit, None)
         };
         Ok(ComputeOutput {
-            file_permit,
+            expansion_permit,
             outcome: Box::new(ComputeOutcome::AggregatePartial { batch, next }),
         })
     }

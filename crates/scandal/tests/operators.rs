@@ -15,7 +15,7 @@ use scandal::operator::probe::{
     SortedProbeOrderMode, SortedProbeProgress,
 };
 use scandal::operator::scan::ScanOrder;
-use scandal::operator::scan::{Scan, ScanRequest, WorkerProgress};
+use scandal::operator::scan::{Scan, ScanRequest, ScanWorkerProgress};
 use scandal::plan::ConstantLeaf;
 #[cfg(any(feature = "probe", feature = "merge"))]
 use scandal::{ColMask, FieldId, IoLimits, IoScheduler, SortOrder};
@@ -72,10 +72,10 @@ fn scan_preserves_physical_order_across_partitions() -> VortexResult<()> {
     let mut sink = Sink::new();
     loop {
         match worker.step()? {
-            WorkerProgress::Batch(batch) => sink.consume(batch)?,
-            WorkerProgress::Yield => continue,
-            WorkerProgress::Blocked(waiter) => assert!(waiter.has_advanced()),
-            WorkerProgress::Done => break,
+            ScanWorkerProgress::Batch(batch) => sink.consume(batch)?,
+            ScanWorkerProgress::Yield => continue,
+            ScanWorkerProgress::Blocked(waiter) => assert!(waiter.has_advanced()),
+            ScanWorkerProgress::Done => break,
         }
     }
     assert_eq!(worker.stats().rows_emitted, sink.keys.len() as u64);

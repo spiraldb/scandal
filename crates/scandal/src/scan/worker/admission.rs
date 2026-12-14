@@ -3,7 +3,7 @@
 use super::{PendingNodeTask, ScanWorker};
 use crate::plan::Plan;
 use crate::scan::frontier::{
-    DiscoveryGuard, DiscoveryResult, FilePermit, PartitionRun, PendingSubtree, PrefixWork,
+    DiscoveryGuard, DiscoveryResult, ExpansionPermit, PartitionRun, PendingSubtree, PrefixWork,
 };
 use crate::scan::planner::traversal::SubtreeStep;
 use crate::scan::scheduling::turn::{
@@ -56,36 +56,40 @@ impl ScanWorker {
         // The frontier invokes the decision check under its own lock.
         // Snapshot advisory membership before entering that transaction.
         let peers = self.registration.peers();
-        let Some((work, file_permit, discovery_guard)) =
-            self.registration
-                .frontier
-                .take_prefix(|start, step, ordinal_count| {
-                    let expected = buffer.admit_child(start)?;
-                    if start == expected {
-                        purpose = SchedulingPurpose::Demand;
-                    } else {
-                        if let Err(reason) =
-                            self.admit_step(decision, turn, purpose, step, ordinal_count, peers)
-                        {
-                            *stop = reason;
-                            return None;
-                        }
-                        if step == SubtreeStep::Expand
-                            && let Err(reason) = decision.file
-                        {
-                            *stop = reason;
-                            return None;
-                        }
+        let Some((work, expansion_permit, discovery_guard)) = self
+            .registration
+            .frontier
+            .take_prefix(|start, step, ordinal_count| {
+                let expected = buffer.admit_child(start)?;
+                if start == expected {
+                    purpose = SchedulingPurpose::Demand;
+                } else {
+                    if let Err(reason) =
+                        self.admit_step(decision, turn, purpose, step, ordinal_count, peers)
+                    {
+                        *stop = reason;
+                        return None;
                     }
-                    Some(expected)
-                })
+                    if step == SubtreeStep::Expand
+                        && let Err(reason) = decision.expansion
+                    {
+                        *stop = reason;
+                        return None;
+                    }
+                }
+                Some(expected)
+            })
         else {
             return Ok(false);
         };
         match work {
-            PrefixWork::Run(run, ordinal) => {
-                self.start_claimed_child(&run, Some(ordinal), purpose, file_permit, discovery_guard)
-            }
+            PrefixWork::Run(run, ordinal) => self.start_claimed_child(
+                &run,
+                Some(ordinal),
+                purpose,
+                expansion_permit,
+                discovery_guard,
+            ),
             PrefixWork::Ready(item) => {
                 self.advance_subtree(item.subtree, discovery_guard, purpose.lookahead())?;
                 Ok(true)
@@ -99,7 +103,7 @@ impl ScanWorker {
         admitted: usize,
         purpose: SchedulingPurpose,
     ) -> VortexResult<bool> {
-        let Some((file_permit, discovery_guard)) =
+        let Some((expansion_permit, discovery_guard)) =
             self.registration.frontier.begin_child(run, admitted)
         else {
             return Ok(false);
@@ -108,7 +112,7 @@ impl ScanWorker {
             run,
             run.cursor.claim_at(admitted),
             purpose,
-            file_permit,
+            expansion_permit,
             discovery_guard,
         )
     }
@@ -116,27 +120,27 @@ impl ScanWorker {
     pub(super) fn discover_child(
         &mut self,
         purpose: SchedulingPurpose,
-        file: Result<(), SchedulingStopReason>,
+        expansion: Result<(), SchedulingStopReason>,
         stop: &mut SchedulingStopReason,
     ) -> VortexResult<bool> {
         if purpose == SchedulingPurpose::Metadata {
-            debug_assert!(file.is_ok());
+            debug_assert!(expansion.is_ok());
             let Some(claim) = self.registration.frontier.discover_metadata() else {
                 *stop = SchedulingStopReason::AwaitFeedback;
                 return Ok(false);
             };
             self.advance_window(&claim.run);
-            let (step, task) = self.open_metadata(Arc::clone(&claim.node), true);
+            let (step, task) = self.load_metadata(Arc::clone(&claim.node), true);
             let subtree_context = claim
                 .run
                 .child_context(claim.physical_index, claim.row_placement);
-            debug_assert!(subtree_context.resources.file_permit.is_none());
+            debug_assert!(subtree_context.resources.expansion_permit.is_none());
             let mut subtree = PendingSubtree::whole(
                 Arc::new(Plan::Lazy(claim.node)),
                 claim.run.satisfaction_by_slot.clone(),
                 subtree_context,
             );
-            subtree.pending_file_permit = claim.file_permit;
+            subtree.pending_expansion_permit = claim.expansion_permit;
             self.poll_pending_node_slot(
                 PendingNodeTask::Lazy {
                     task,
@@ -148,15 +152,22 @@ impl ScanWorker {
             )?;
             return Ok(true);
         }
-        match self.registration.frontier.discover(file.is_ok()) {
+        match self.registration.frontier.discover(expansion.is_ok()) {
             DiscoveryResult::Empty => Ok(false),
             DiscoveryResult::Blocked => {
-                *stop = file.err().unwrap_or(SchedulingStopReason::FileCapacity);
+                *stop = expansion
+                    .err()
+                    .unwrap_or(SchedulingStopReason::ExpansionCapacity);
                 Ok(false)
             }
-            DiscoveryResult::Child(run, ordinal, file_permit, discovery_guard) => {
-                self.start_claimed_child(&run, Some(ordinal), purpose, file_permit, discovery_guard)
-            }
+            DiscoveryResult::Child(run, ordinal, expansion_permit, discovery_guard) => self
+                .start_claimed_child(
+                    &run,
+                    Some(ordinal),
+                    purpose,
+                    expansion_permit,
+                    discovery_guard,
+                ),
         }
     }
 
@@ -178,7 +189,7 @@ impl ScanWorker {
         run: &Arc<PartitionRun>,
         claimed: Option<usize>,
         purpose: SchedulingPurpose,
-        file_permit: Option<Arc<FilePermit>>,
+        expansion_permit: Option<Arc<ExpansionPermit>>,
         discovery_guard: DiscoveryGuard,
     ) -> VortexResult<bool> {
         let Some(ordinal) = claimed else {
@@ -187,7 +198,7 @@ impl ScanWorker {
         self.advance_window(run);
         let child = run.child(ordinal)?;
         // A provisional reservation belongs to the claim until the physical
-        // boundary is known. The run can only supply an inherited file permit.
+        // boundary is known. The run can only supply an inherited expansion permit.
         let mut subtree_context = run.child_context(child.physical_index, child.row_placement);
         if self.registration.output.order_buffer().is_some() {
             let mut next = child.row_placement.require_delivery_row_range()?.end;
@@ -222,24 +233,30 @@ impl ScanWorker {
                 )
                 .into_demand()
         });
-        let plan = child.materialize(demand.as_deref())?;
+        let plan = child.partition_plan(demand.as_deref())?;
         self.resolve_row_placement(&mut subtree_context, selection.is_some(), &plan)?;
-        let pending_file_permit = file_permit.filter(|_| plan.needs_file_permit());
+        let pending_expansion_permit = expansion_permit.filter(|_| plan.needs_expansion_permit());
         debug_assert!(
-            pending_file_permit.is_none() || subtree_context.resources.file_permit.is_none()
+            pending_expansion_permit.is_none()
+                || subtree_context.resources.expansion_permit.is_none()
         );
-        self.advance_subtree(
-            PendingSubtree {
-                pending_file_permit,
-                plan,
-                subtree_context,
-                satisfaction_by_slot,
-                selection,
-                cache: None,
-            },
-            discovery_guard,
-            purpose.lookahead(),
-        )?;
+        let subtree = PendingSubtree {
+            pending_expansion_permit,
+            plan,
+            subtree_context,
+            satisfaction_by_slot,
+            selection,
+            cache: None,
+        };
+        // A scheduling hint can miss a descriptor uncovered by a wrapper.
+        // Publish it once and let the frontier arbitrate actual capacity.
+        if subtree.needs_expansion_permit()
+            && self.registration.frontier.max_expansion_permits_per_scan() != usize::MAX
+        {
+            self.registration.frontier.publish(subtree, None);
+        } else {
+            self.advance_subtree(subtree, discovery_guard, purpose.lookahead())?;
+        }
         Ok(true)
     }
 }

@@ -8,13 +8,13 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use scandal::compile::{EvidenceEvaluator, ScanProgram};
-use scandal::format::LayoutDemand;
+use scandal::format::SubtreeDemand;
 use scandal::io::IoRequest;
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder};
 use scandal::plan::{
-    ArrayExprExt, BoundExpression, LeafDecodeContext, LeafNode, PartitionRowIndex, PartitionSource,
-    Plan, ReadBuffers, RowSet, col, gt_eq, lit,
+    ArrayExprExt, BoundExpression, DecodeCx, LeafNode, PartitionRowIndex, PartitionSource, Plan,
+    ReadBuffers, RowSet, col, gt_eq, lit,
 };
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::{BoolArray, PrimitiveArray, StructArray};
@@ -43,7 +43,7 @@ impl LeafNode for Batch {
         &self,
         rows: &RowSet,
         _: &ReadBuffers,
-        _: &mut LeafDecodeContext<'_>,
+        _: &mut DecodeCx<'_>,
     ) -> VortexResult<ArrayRef> {
         if rows.len() == ROWS {
             return Ok(self.0.clone());
@@ -111,7 +111,7 @@ impl Input {
 }
 
 impl PartitionSource for Input {
-    fn may_open_files(&self) -> bool {
+    fn may_need_expansion_permit(&self) -> bool {
         false
     }
 
@@ -127,7 +127,7 @@ impl PartitionSource for Input {
         self.0[0].dtype()
     }
 
-    fn materialize(&self, idx: usize, _: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
+    fn partition_plan(&self, idx: usize, _: Option<&SubtreeDemand>) -> VortexResult<Arc<Plan>> {
         Ok(self.leaf(idx))
     }
 }
@@ -137,7 +137,7 @@ impl PartitionRowIndex for Input {
         self.partition_count() as u64 * ROWS
     }
 
-    fn child_row_range(&self, idx: usize) -> Range<u64> {
+    fn partition_row_range(&self, idx: usize) -> Range<u64> {
         let start = idx as u64 * ROWS;
         start..start + ROWS
     }

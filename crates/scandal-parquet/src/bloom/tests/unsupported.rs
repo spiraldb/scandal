@@ -14,7 +14,7 @@ use vortex_temporal::datetime::{Date, TimeUnit};
 
 use scandal::compile::MembershipClause;
 use scandal::io::{IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
-use scandal::plan::{NodeIo, bound};
+use scandal::plan::{IoCx, bound};
 
 use crate::format::ParquetFile;
 use crate::metadata::pq_err;
@@ -46,7 +46,7 @@ fn write_file(scheduler: &Arc<IoScheduler>) -> VortexResult<(Bytes, ObjectId, Pa
     );
     let scope = scheduler.scope();
     let mut session = scope.session();
-    let mut io = NodeIo::new(&scope, &mut session);
+    let mut io = IoCx::new(&scope, &mut session);
     let (file, _, _) = run_sans_io(
         scheduler,
         &bytes,
@@ -78,7 +78,7 @@ fn date64_milliseconds_cannot_probe_int32_days() -> VortexResult<()> {
     assert!(store.index_cost(0, schema, &predicate).is_none());
     let scope = scheduler.scope();
     let mut session = scope.session();
-    let mut io = NodeIo::new(&scope, &mut session);
+    let mut io = IoCx::new(&scope, &mut session);
     let (refuted, reads, _) = run_sans_io(
         &scheduler,
         &bytes,
@@ -115,7 +115,7 @@ fn external_chunk_offsets_do_not_address_the_footer_object() -> VortexResult<()>
     assert!(store.index_cost(0, schema, &predicate).is_none());
     let scope = scheduler.scope();
     let mut session = scope.session();
-    let mut io = NodeIo::new(&scope, &mut session);
+    let mut io = IoCx::new(&scope, &mut session);
     let (filter, reads, _) = run_sans_io(&scheduler, &bytes, store.get_or_load(0, 1, &mut io))?;
     assert!(filter.is_none());
     assert_eq!(reads, 0);

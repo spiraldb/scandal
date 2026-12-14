@@ -33,8 +33,8 @@ use scandal::io::{
     ByteRead, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, PhysicalRead,
 };
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
-use scandal::plan::{ColMask, FieldId, NodeIo, bound};
+use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
+use scandal::plan::{ColMask, FieldId, IoCx, bound};
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{PrimitiveArray, StructArray};
@@ -189,7 +189,7 @@ mod tests {
         let plan1 = {
             let scope = sched1.scope();
             let mut open_sess = scope.session();
-            let mut node_io = NodeIo::new(&scope, &mut open_sess);
+            let mut node_io = IoCx::new(&scope, &mut open_sess);
             // Build conjunct over `{ filter_col: i64, payload_col: i64 }`:
             let probe_dt = vortex_array::dtype::DType::Struct(
                 vortex_array::dtype::StructFields::new(
@@ -253,9 +253,9 @@ mod tests {
         let mut scan1_batches = Vec::new();
         loop {
             match worker1.step()? {
-                WorkerProgress::Batch(arr) => scan1_batches.push(arr),
-                WorkerProgress::Done => break,
-                WorkerProgress::Yield | WorkerProgress::Blocked(_) => {}
+                ScanWorkerProgress::Batch(arr) => scan1_batches.push(arr),
+                ScanWorkerProgress::Done => break,
+                ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => {}
             }
             let mut prs: Vec<PhysicalRead> = Vec::new();
             sched1.take_reads(32, &mut prs);
@@ -328,7 +328,7 @@ mod tests {
         let plan2 = {
             let scope = sched2.scope();
             let mut open_sess = scope.session();
-            let mut node_io = NodeIo::new(&scope, &mut open_sess);
+            let mut node_io = IoCx::new(&scope, &mut open_sess);
             let builder = ParquetPlanBuilder::new(pq_session2, obj2)
                 .with_tail_prefetch(512)
                 .with_target_morsel_rows(Some(TOTAL_ROWS as u64));
@@ -350,9 +350,9 @@ mod tests {
         let mut scan2_batches = Vec::new();
         loop {
             match worker2.step()? {
-                WorkerProgress::Batch(arr) => scan2_batches.push(arr),
-                WorkerProgress::Done => break,
-                WorkerProgress::Yield | WorkerProgress::Blocked(_) => {}
+                ScanWorkerProgress::Batch(arr) => scan2_batches.push(arr),
+                ScanWorkerProgress::Done => break,
+                ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => {}
             }
             let mut prs: Vec<PhysicalRead> = Vec::new();
             sched2.take_reads(32, &mut prs);

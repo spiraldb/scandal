@@ -7,24 +7,24 @@
 //! File-backed nodes use two operations.
 //!
 //! 1. **Open** ([`FileFormat::open`]), once per file and cacheable across queries: read the footer
-//!    through the sans-IO [`NodeIo`] and keep whatever metadata later questions need. How much a format reads up front
+//!    through the sans-IO [`IoCx`] and keep whatever metadata later questions need. How much a format reads up front
 //!    is the format's own option (`ParquetFormat::with_eager_page_indexes`, say), for hosts that
 //!    keep opened files across queries. The node keeps the file's [`ObjectSpec`] but no
-//!    [`crate::io::ObjectId`], because object ids belong to one query's scheduler.
-//! 2. **Expand** ([`LazyNode::expand`]), once per file per query: register the file on the
-//!    query's scheduler and build its row-group/page plan for an [`ExpansionRequest`], pruning with the
-//!    request's conjuncts and honouring its [`LayoutRequirements`]. Expanding may read metadata open left
-//!    behind (Parquet page indexes, say, including those [`LayoutRequirements::finest_zones`] asks for).
+//!    [`crate::io::ObjectId`], because object ids belong to one request's scheduler.
+//! 2. **Expand** ([`LazyNode::expand`]), once per file per request: register the file on the
+//!    request's scheduler and build its row-group/page plan for an [`ExpansionRequest`], pruning with the
+//!    request's conjuncts and honouring its [`ScanRequirements`]. Expanding may read metadata open left
+//!    behind (Parquet page indexes, say, including those [`ScanRequirements::finest_zones`] asks for).
 //!
-//! Every method answers from metadata already in memory except those that take a [`NodeIo`]; the
+//! Every method answers from metadata already in memory except those that take a [`IoCx`]; the
 //! sync ones run inside engine optimizer rules, which cannot wait for I/O.
 
 mod directory;
 mod file_plan;
 mod index;
-mod layout;
 mod parts;
 pub(crate) mod request;
+mod snapshot;
 mod zones;
 
 use std::fmt;
@@ -36,37 +36,41 @@ use vortex_error::VortexResult;
 pub use self::directory::{Directory, FileCatalog, FileMetadataSink, FileSchemaPolicy};
 pub use self::file_plan::{ExpandedFile, FileZoneMetadata, FileZoneSource};
 pub use self::index::{IndexProbeCounters, IndexProbeSnapshot};
-pub use self::layout::Layout;
 pub use self::parts::PlanPart;
 pub(crate) use self::parts::expand_whole;
 pub use self::request::{
-    ExpansionRequest, LayoutHints, LayoutRequirements, OrderedScanRequirement, ZonePruningCounters,
+    ExpansionRequest, OrderedScanRequirement, ScanHints, ScanRequirements, ZonePruningCounters,
     ZoneRankingHint,
 };
 pub(crate) use self::request::{OpenSnapshot, SubtreeRequest};
+pub use self::snapshot::DirectorySnapshot;
 pub use self::zones::{FileZone, FileZones, ZoneAnswerCache, ZoneAnswers, ZoneGrain};
 use crate::io::ObjectSpec;
-pub use crate::plan::demand::LayoutDemand;
-use crate::plan::{LazyNode, NodeIo};
+pub use crate::plan::demand::SubtreeDemand;
+use crate::plan::{IoCx, LazyNode};
 
 /// Opens a file as reusable physical metadata.
 ///
 /// Both the format and the returned node can outlive the host that opened the file.
 /// Keep the object description and immutable metadata here. Scheduler registrations,
-/// host callbacks and query-specific pruning belong to the individual expansion.
+/// host callbacks and request-specific pruning belong to the individual expansion.
 pub trait FileFormat: Send + Sync + fmt::Debug + 'static {
-    /// Short name, such as `"parquet"` or `"vortex"`.
-    fn name(&self) -> &'static str;
+    /// Diagnostic name only. Configured readers can share a name.
+    fn name(&self) -> &'static str {
+        std::any::type_name::<Self>()
+    }
 
-    /// File extension without the dot, such as `"parquet"`.
-    fn extension(&self) -> &'static str;
+    /// Optional suffix suggestion without the dot. Hosts own path matching.
+    fn extension(&self) -> &'static str {
+        ""
+    }
 
     /// Read only the metadata needed to start [`LazyNode::expand`]. Use
-    /// [`NodeIo::bind_object`] before reading bytes. A reusable node retains the
+    /// [`IoCx::bind_object`] before reading bytes. A reusable node retains the
     /// descriptor and binds it again at expansion on the current host.
     fn open<'a>(
         &'a self,
         object: &'a ObjectSpec,
-        io: &'a mut NodeIo<'_>,
+        io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>>;
 }

@@ -22,10 +22,10 @@ use vortex_layout::layouts::table::TableStrategy;
 use scandal::compile::ScanProgram;
 use scandal::io::{ByteRead, IoLimits, IoRequest, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::kernel::RowSet;
-use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
+use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
 use scandal::plan::{
-    Emit, Field, FieldMask, FieldMaskOps, Lambda, Plan, RowSequence, SlotId, UnnestNullHandling,
-    UnnestSpec, list_transform,
+    Emit, Field, FieldMask, FieldMaskOps, Lambda, PartitionSequence, Plan, SlotId,
+    UnnestNullHandling, UnnestSpec, list_transform,
 };
 
 use crate::{VortexLowerCx, VortexPlanBuilder, VortexSharedState, WindowSelection};
@@ -154,9 +154,9 @@ fn nested_field_mask_prunes_unreferenced_vortex_struct_leaves_with_zero_io() -> 
 
         for _ in 0..1024_u64 {
             match worker.step()? {
-                WorkerProgress::Batch(arr) => batches.push(arr),
-                WorkerProgress::Yield => {}
-                WorkerProgress::Blocked(_) => {
+                ScanWorkerProgress::Batch(arr) => batches.push(arr),
+                ScanWorkerProgress::Yield => {}
+                ScanWorkerProgress::Blocked(_) => {
                     let mut reads = Vec::new();
                     scheduler.take_reads(64, &mut reads);
                     for rd in reads {
@@ -173,7 +173,7 @@ fn nested_field_mask_prunes_unreferenced_vortex_struct_leaves_with_zero_io() -> 
                         scheduler.complete(rd.id, res);
                     }
                 }
-                WorkerProgress::Done => break,
+                ScanWorkerProgress::Done => break,
             }
         }
 
@@ -359,7 +359,7 @@ fn multi_morsel_nested_list_scan_survives_transient_cache_eviction() -> VortexRe
                         })?;
                 }
                 match w.step()? {
-                    WorkerProgress::Batch(b) => {
+                    ScanWorkerProgress::Batch(b) => {
                         let st = b.as_opt::<Struct>().expect("StructArray batch");
                         assert!(
                             st.unmasked_field(0).is::<List>(),
@@ -369,11 +369,11 @@ fn multi_morsel_nested_list_scan_survives_transient_cache_eviction() -> VortexRe
                         total_rows += b.len();
                         progressed = true;
                     }
-                    WorkerProgress::Yield => {
+                    ScanWorkerProgress::Yield => {
                         progressed = true;
                     }
-                    WorkerProgress::Blocked(_) => {}
-                    WorkerProgress::Done => {
+                    ScanWorkerProgress::Blocked(_) => {}
+                    ScanWorkerProgress::Done => {
                         done[idx] = true;
                         progressed = true;
                     }
@@ -511,14 +511,14 @@ fn vortex_file_unnest_prunes_element_zones_and_preserves_run_end_parents() -> Vo
         let mut batches = Vec::new();
         loop {
             match worker.step()? {
-                WorkerProgress::Batch(b) => batches.push(b),
-                WorkerProgress::Yield => {}
-                WorkerProgress::Blocked(_) => {
+                ScanWorkerProgress::Batch(b) => batches.push(b),
+                ScanWorkerProgress::Yield => {}
+                ScanWorkerProgress::Blocked(_) => {
                     if ObjectStoreIoPump::pump_in_memory(&scheduler, &file_bytes) == 0 {
                         vortex_bail!("stalled waiting on I/O");
                     }
                 }
-                WorkerProgress::Done => break,
+                ScanWorkerProgress::Done => break,
             }
         }
 
@@ -624,7 +624,7 @@ fn nested_struct_zoned_field_retains_zone_source_and_prunes_dead_zones_at_zero_i
         //    `a.b` (nested child 3) MUST wrap in `Plan::Zoned` (`VortexZoneSource`), whereas
         //    `a.f0` (nested child 0, same index as root `a`!) MUST NOT wrap in `Plan::Zoned`!
         let first_win = match plan.as_ref() {
-            Plan::RowSequence(RowSequence::OnDemand(seq)) => seq.materialize(
+            Plan::Concat(PartitionSequence::OnDemand(seq)) => seq.partition_plan(
                 0,
                 Some(
                     &qplan
@@ -642,7 +642,7 @@ fn nested_struct_zoned_field_retains_zone_source_and_prunes_dead_zones_at_zero_i
             vortex_bail!("expected root Plan::Struct, got {first_win:?}");
         };
         let a_plan = root_fields
-            .fields(&[FieldMask::Exact(FieldPath::from_name("a"))])?
+            .field_plans(&[FieldMask::Exact(FieldPath::from_name("a"))])?
             .into_iter()
             .find_map(|(idx, p)| (idx == 0).then_some(p))
             .ok_or_else(|| vortex_err!("missing root field a"))?;
@@ -652,7 +652,7 @@ fn nested_struct_zoned_field_retains_zone_source_and_prunes_dead_zones_at_zero_i
         else {
             vortex_bail!("expected nested Plan::Struct for a, got {a_plan:?}");
         };
-        let nested_fields = a_fields.fields(&[
+        let nested_fields = a_fields.field_plans(&[
             FieldMask::Exact(FieldPath::from_name("f0")),
             FieldMask::Exact(FieldPath::from_name("b")),
         ])?;
@@ -730,9 +730,9 @@ fn nested_struct_zoned_field_retains_zone_source_and_prunes_dead_zones_at_zero_i
         let mut batches = Vec::new();
         loop {
             match worker.step()? {
-                WorkerProgress::Batch(arr) => batches.push(arr),
-                WorkerProgress::Yield => {}
-                WorkerProgress::Blocked(_) => {
+                ScanWorkerProgress::Batch(arr) => batches.push(arr),
+                ScanWorkerProgress::Yield => {}
+                ScanWorkerProgress::Blocked(_) => {
                     let mut reads = Vec::new();
                     scheduler.take_reads(64, &mut reads);
                     if reads.is_empty() {
@@ -752,7 +752,7 @@ fn nested_struct_zoned_field_retains_zone_source_and_prunes_dead_zones_at_zero_i
                         scheduler.complete(rd.id, res);
                     }
                 }
-                WorkerProgress::Done => break,
+                ScanWorkerProgress::Done => break,
             }
         }
 
@@ -897,16 +897,16 @@ fn in_list_elements_partial_span_retains_raw_segment_for_single_physical_read() 
         // 1. Direct `VortexFlatLeaf::reads` check on `items.elements.x`:
         //    partial span (`0..2_048` of `8_192`) sets `scope_retain == true`, while full span
         //    (`0..8_192`) sets `scope_retain == false`.
-        let Plan::RowSequence(RowSequence::OnDemand(seq)) = plan.as_ref() else {
-            vortex_bail!("expected 4-morsel Plan::RowSequence, got {plan:?}");
+        let Plan::Concat(PartitionSequence::OnDemand(seq)) = plan.as_ref() else {
+            vortex_bail!("expected 4-morsel Plan::Concat, got {plan:?}");
         };
         assert_eq!(seq.partition_count(), 4);
-        let morsel0 = seq.materialize(0, None)?;
+        let morsel0 = seq.partition_plan(0, None)?;
         let Plan::Struct { fields, .. } = morsel0.as_ref() else {
             vortex_bail!("expected morsel Plan::Struct");
         };
         let items_plan = fields
-            .fields(&[FieldMask::Exact(FieldPath::from_name("items"))])?
+            .field_plans(&[FieldMask::Exact(FieldPath::from_name("items"))])?
             .into_iter()
             .find_map(|(idx, p)| (idx == 1).then_some(p))
             .ok_or_else(|| vortex_err!("missing items field"))?;
@@ -921,7 +921,7 @@ fn in_list_elements_partial_span_retains_raw_segment_for_single_physical_read() 
             vortex_bail!("expected Plan::Struct for items.elements, got {elements:?}");
         };
         let elem_x_plan = elem_fields
-            .fields(&[FieldMask::Exact(FieldPath::from_name("x"))])?
+            .field_plans(&[FieldMask::Exact(FieldPath::from_name("x"))])?
             .into_iter()
             .find_map(|(idx, p)| (idx == 0).then_some(p))
             .ok_or_else(|| vortex_err!("missing items.elements.x"))?;
@@ -972,9 +972,9 @@ fn in_list_elements_partial_span_retains_raw_segment_for_single_physical_read() 
         let mut total_rows = 0usize;
         loop {
             match worker.step()? {
-                WorkerProgress::Batch(b) => total_rows += b.len(),
-                WorkerProgress::Yield => {}
-                WorkerProgress::Blocked(_) => {
+                ScanWorkerProgress::Batch(b) => total_rows += b.len(),
+                ScanWorkerProgress::Yield => {}
+                ScanWorkerProgress::Blocked(_) => {
                     let mut reads = Vec::new();
                     scheduler.take_reads(64, &mut reads);
                     if reads.is_empty() {
@@ -997,7 +997,7 @@ fn in_list_elements_partial_span_retains_raw_segment_for_single_physical_read() 
                         scheduler.complete(rd.id, res);
                     }
                 }
-                WorkerProgress::Done => break,
+                ScanWorkerProgress::Done => break,
             }
         }
 
@@ -1023,7 +1023,7 @@ fn collect_plan_targets(
         }
         Plan::Struct { fields, .. } => {
             let sf_opt = fields.dtype().as_struct_fields_opt();
-            for (idx, child) in fields.fields(masks)? {
+            for (idx, child) in fields.field_plans(masks)? {
                 let sub_masks = if let Some(sf) = sf_opt
                     && let Some(fname) = sf.field_name(idx)
                 {
@@ -1042,13 +1042,13 @@ fn collect_plan_targets(
         | Plan::Deleted { data, .. } => {
             collect_plan_targets(data, masks, reqs)?;
         }
-        Plan::RowSequence(RowSequence::OnDemand(seq)) => {
+        Plan::Concat(PartitionSequence::OnDemand(seq)) => {
             for i in 0..seq.partition_count() {
-                let child = seq.materialize(i, None)?;
+                let child = seq.partition_plan(i, None)?;
                 collect_plan_targets(&child, masks, reqs)?;
             }
         }
-        Plan::RowSequence(RowSequence::Stored(children)) => {
+        Plan::Concat(PartitionSequence::Stored(children)) => {
             for child in children {
                 collect_plan_targets(child, masks, reqs)?;
             }

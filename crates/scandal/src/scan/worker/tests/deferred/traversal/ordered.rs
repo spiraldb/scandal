@@ -69,7 +69,7 @@ fn drain(scan: &Scan, mut worker: ScanWorker, retire_at: Option<usize>) -> Vorte
     let mut actual = Vec::new();
     for _ in 0..100 {
         match worker.step()? {
-            WorkerProgress::Batch(batch) => {
+            ScanWorkerProgress::Batch(batch) => {
                 if Some(actual.len() + batch.len()) == retire_at {
                     // The host owns this committed batch even after the winner retires.
                     drop(worker);
@@ -82,18 +82,18 @@ fn drain(scan: &Scan, mut worker: ScanWorker, retire_at: Option<usize>) -> Vorte
                     .execute::<PrimitiveArray>(&mut ctx)?;
                 actual.extend_from_slice(x.as_slice::<i64>());
             }
-            WorkerProgress::Done => {
+            ScanWorkerProgress::Done => {
                 drop(worker);
                 assert!(scan.is_drained()?);
-                assert_eq!(scan.resource_snapshot().active_file_permits, 0);
+                assert_eq!(scan.resource_snapshot().active_expansion_permits, 0);
                 assert_eq!(scan.resource_snapshot().scheduler.in_flight_bytes, 0);
                 return Ok(actual);
             }
-            WorkerProgress::Blocked(wait) => {
+            ScanWorkerProgress::Blocked(wait) => {
                 resume_after(wait, || service_reads(scan));
                 continue;
             }
-            WorkerProgress::Yield => {}
+            ScanWorkerProgress::Yield => {}
         }
         service_reads(scan);
     }
@@ -118,7 +118,7 @@ fn ordered_handoff(mode: ScanOrder, limit: Option<usize>, replace_peer: bool) ->
     let input = Plan::from_partitions(children[0].dtype().clone(), children);
     let builder =
         Scan::builder_with_scheduler(input.clone(), request(&input), scheduler.clone(), mode)?
-            .with_options(ScanOptions::new().with_target_pending_opens_per_worker(1));
+            .with_options(ScanOptions::new().with_target_pending_expansions_per_worker(1));
     let scan = match limit {
         Some(n) => builder.with_row_limit(n as u64),
         None => builder,
@@ -129,10 +129,10 @@ fn ordered_handoff(mode: ScanOrder, limit: Option<usize>, replace_peer: bool) ->
     let buffer = owner.registration.output.order_buffer().unwrap().clone();
     buffer.set_reorder_ceiling_bytes(1);
     let mut reads = Vec::new();
-    assert!(matches!(owner.step()?, WorkerProgress::Blocked(_)));
+    assert!(matches!(owner.step()?, ScanWorkerProgress::Blocked(_)));
     assert_eq!(scheduler.take_reads(8, &mut reads), 1);
     let first = reads.pop().unwrap();
-    let WorkerProgress::Blocked(wait) = peer.step()? else {
+    let ScanWorkerProgress::Blocked(wait) = peer.step()? else {
         panic!("expected a second outstanding read");
     };
     resume_after(wait, || {
@@ -142,14 +142,14 @@ fn ordered_handoff(mode: ScanOrder, limit: Option<usize>, replace_peer: bool) ->
     let mut parked_peer = None;
     for _ in 0..16 {
         match peer.step()? {
-            WorkerProgress::Yield => {}
-            WorkerProgress::Blocked(wait)
+            ScanWorkerProgress::Yield => {}
+            ScanWorkerProgress::Blocked(wait)
                 if buffer.buffered_bytes() > 0 && !wait.has_advanced() =>
             {
                 parked_peer = Some(wait);
                 break;
             }
-            WorkerProgress::Blocked(wait) => resume_after(wait, || service_reads(&scan)),
+            ScanWorkerProgress::Blocked(wait) => resume_after(wait, || service_reads(&scan)),
             other => panic!("head still outstanding: {other:?}"),
         }
     }
@@ -166,8 +166,8 @@ fn ordered_handoff(mode: ScanOrder, limit: Option<usize>, replace_peer: bool) ->
     };
     for _ in 0..8 {
         match replacement.step()? {
-            WorkerProgress::Yield => continue,
-            WorkerProgress::Blocked(wait) => {
+            ScanWorkerProgress::Yield => continue,
+            ScanWorkerProgress::Blocked(wait) => {
                 assert!(buffer.buffered_bytes() >= buffer.reorder_ceiling_bytes());
                 assert_eq!(buffer.next_delivery_row(), 0);
                 let notice = Arc::new(Notice::default());
@@ -212,7 +212,7 @@ impl PartitionSource for OneChild {
     fn dtype(&self) -> &DType {
         self.0.dtype()
     }
-    fn materialize(&self, i: usize, _: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
+    fn partition_plan(&self, i: usize, _: Option<&SubtreeDemand>) -> VortexResult<Arc<Plan>> {
         assert_eq!(i, 0);
         Ok(self.0.clone())
     }
@@ -222,7 +222,7 @@ impl PartitionRowIndex for OneChild {
     fn row_count(&self) -> u64 {
         self.1
     }
-    fn child_row_range(&self, i: usize) -> Range<u64> {
+    fn partition_row_range(&self, i: usize) -> Range<u64> {
         assert_eq!(i, 0);
         0..self.1
     }
@@ -257,8 +257,8 @@ fn ancestor_seam_survives_wrapped_estimated_zero_until_file_open() -> VortexResu
 #[derive(Debug)]
 struct Chunk(Arc<Plan>);
 impl LazyNode for Chunk {
-    fn layout(&self) -> crate::plan::LazyLayout<'_> {
-        crate::plan::LazyLayout::InFile
+    fn expansion_scope(&self) -> crate::plan::ExpansionScope {
+        crate::plan::ExpansionScope::Inherited
     }
 
     fn estimated_physical_rows(&self) -> u64 {
@@ -273,7 +273,7 @@ impl LazyNode for Chunk {
     fn expand<'a>(
         &'a self,
         _: &'a ExpansionRequest,
-        _: &'a mut NodeIo<'_>,
+        _: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         ready(Ok(self.0.clone())).boxed()
     }
@@ -292,7 +292,7 @@ fn check_four_rows(mode: ScanOrder, mut rows: Vec<i64>) {
 }
 
 #[test]
-fn nested_chunk_cannot_wait_for_its_own_file_permit() -> VortexResult<()> {
+fn nested_chunk_cannot_wait_for_its_own_expansion_permit() -> VortexResult<()> {
     for mode in [
         ScanOrder::RowOrdered,
         ScanOrder::Reverse,
@@ -314,16 +314,16 @@ fn nested_chunk_cannot_wait_for_its_own_file_permit() -> VortexResult<()> {
         })));
         let scan =
             Scan::builder_with_scheduler(input.clone(), request(&input), scheduler.clone(), mode)?
-                .with_options(ScanOptions::new().with_max_active_files_per_scan(1))
+                .with_options(ScanOptions::new().with_max_expansion_permits_per_scan(1))
                 .start();
         let mut worker = scan.worker();
-        let WorkerProgress::Blocked(wait) = worker.step()? else {
+        let ScanWorkerProgress::Blocked(wait) = worker.step()? else {
             panic!("expected pending nested discovery");
         };
-        assert_eq!(scan.resource_snapshot().active_file_permits, 1);
+        assert_eq!(scan.resource_snapshot().active_expansion_permits, 1);
         resume_after(wait, || service_reads(&scan));
         check_four_rows(mode, drain(&scan, worker, None)?);
-        assert_eq!(scan.resource_snapshot().peak_file_permits, 1);
+        assert_eq!(scan.resource_snapshot().peak_expansion_permits, 1);
     }
     Ok(())
 }
@@ -343,27 +343,27 @@ fn wrappers_compete_for_the_same_opening_capacity() -> VortexResult<()> {
         let input = Plan::from_partitions(children[0].dtype().clone(), children);
         let scan =
             Scan::builder_with_scheduler(input.clone(), request(&input), scheduler.clone(), mode)?
-                .with_options(ScanOptions::new().with_target_pending_opens_per_worker(2))
+                .with_options(ScanOptions::new().with_target_pending_expansions_per_worker(2))
                 .start();
         let mut worker = scan.worker();
         let mut reads = Vec::new();
         assert!(matches!(
             worker.step()?,
-            WorkerProgress::Blocked(_) | WorkerProgress::Yield
+            ScanWorkerProgress::Blocked(_) | ScanWorkerProgress::Yield
         ));
         assert!((1..=2).contains(&scheduler.take_reads(32, &mut reads)));
         scan.cancel();
         for read in reads {
             complete(&scheduler, read);
         }
-        assert!(matches!(worker.step()?, WorkerProgress::Done));
+        assert!(matches!(worker.step()?, ScanWorkerProgress::Done));
         assert_eq!(scan.resource_snapshot().scheduler.in_flight_bytes, 0);
     }
     Ok(())
 }
 
 #[test]
-fn file_capacity_is_independent_of_directory_depth() -> VortexResult<()> {
+fn expansion_capacity_is_independent_of_directory_depth() -> VortexResult<()> {
     for mode in [
         ScanOrder::Unordered,
         ScanOrder::RowOrdered,
@@ -395,18 +395,18 @@ fn file_capacity_is_independent_of_directory_depth() -> VortexResult<()> {
                 scheduler.clone(),
                 mode,
             )?
-            .with_options(ScanOptions::new().with_max_active_files_per_scan(1))
+            .with_options(ScanOptions::new().with_max_expansion_permits_per_scan(1))
             .start();
             let mut first = scan.worker();
             let mut peer = scan.worker();
-            assert!(matches!(first.step()?, WorkerProgress::Blocked(_)));
-            let WorkerProgress::Blocked(wait) = peer.step()? else {
+            assert!(matches!(first.step()?, ScanWorkerProgress::Blocked(_)));
+            let ScanWorkerProgress::Blocked(wait) = peer.step()? else {
                 panic!("expected peer to wait for file capacity");
             };
             let mut reads = Vec::new();
             let count = scheduler.take_reads(8, &mut reads);
             assert_eq!(
-                (count, scan.resource_snapshot().active_file_permits),
+                (count, scan.resource_snapshot().active_expansion_permits),
                 (1, 1),
                 "{mode:?} wrapped={wrapped}"
             );
@@ -434,7 +434,7 @@ fn first_completion_can_publish_while_later_opens_stall() -> VortexResult<()> {
                 mode,
             )?
             .with_options(
-                ScanOptions::new().with_target_pending_opens_per_worker(if handoff {
+                ScanOptions::new().with_target_pending_expansions_per_worker(if handoff {
                     1
                 } else {
                     4
@@ -449,13 +449,13 @@ fn first_completion_can_publish_while_later_opens_stall() -> VortexResult<()> {
                 .unwrap()
                 .set_reorder_ceiling_bytes(1);
             let mut reads = Vec::new();
-            let WorkerProgress::Blocked(wait) = first.step()? else {
+            let ScanWorkerProgress::Blocked(wait) = first.step()? else {
                 panic!("expected pending discovery");
             };
             if handoff {
                 assert_eq!(scheduler.take_reads(4, &mut reads), 1);
                 let mut peer = scan.worker();
-                assert!(matches!(peer.step()?, WorkerProgress::Blocked(_)));
+                assert!(matches!(peer.step()?, ScanWorkerProgress::Blocked(_)));
                 assert_eq!(scheduler.take_reads(4, &mut reads), 1);
                 drop(peer);
             } else {
@@ -469,7 +469,7 @@ fn first_completion_can_publish_while_later_opens_stall() -> VortexResult<()> {
             let mut published = false;
             for _ in 0..12 {
                 match first.step()? {
-                    WorkerProgress::Batch(batch) => {
+                    ScanWorkerProgress::Batch(batch) => {
                         let mut ctx = ExecutionCtx::new(scan.session().clone());
                         let fields = batch.execute::<StructArray>(&mut ctx)?;
                         let x = fields
@@ -481,9 +481,9 @@ fn first_completion_can_publish_while_later_opens_stall() -> VortexResult<()> {
                         published = true;
                         break;
                     }
-                    WorkerProgress::Yield => {}
-                    WorkerProgress::Blocked(wait) => resume_after(wait, || {}),
-                    WorkerProgress::Done => panic!("later reads are still outstanding"),
+                    ScanWorkerProgress::Yield => {}
+                    ScanWorkerProgress::Blocked(wait) => resume_after(wait, || {}),
+                    ScanWorkerProgress::Done => panic!("later reads are still outstanding"),
                 }
             }
             assert!(published, "{mode:?}, handoff={handoff}");
@@ -491,7 +491,7 @@ fn first_completion_can_publish_while_later_opens_stall() -> VortexResult<()> {
             for read in reads {
                 complete(&scheduler, read);
             }
-            assert!(matches!(first.step()?, WorkerProgress::Done));
+            assert!(matches!(first.step()?, ScanWorkerProgress::Done));
             assert_eq!(scan.resource_snapshot().scheduler.in_flight_bytes, 0);
         }
     }

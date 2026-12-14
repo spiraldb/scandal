@@ -8,12 +8,12 @@ use vortex_array::dtype::DType;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use super::{PartitionList, PartitionSource, Plan, RowDomain, RowSet, RowSpan};
-use crate::format::LayoutDemand;
+use crate::format::SubtreeDemand;
 
 /// Consecutive physical row partitions. Both representations may contain
 /// lazy children. Use the sequence methods for position-dependent work.
 #[derive(Clone, Debug)]
-pub enum RowSequence {
+pub enum PartitionSequence {
     /// The parent already holds the child descriptors.
     Stored(PartitionList),
     /// The format supplies each child descriptor on demand.
@@ -24,11 +24,11 @@ impl Plan {
     /// Describe a sequence without constructing any of its children.
     #[must_use]
     pub fn from_partition_source(source: Arc<dyn PartitionSource>) -> Arc<Self> {
-        Arc::new(Self::RowSequence(RowSequence::OnDemand(source)))
+        Arc::new(Self::Concat(PartitionSequence::OnDemand(source)))
     }
 }
 
-impl RowSequence {
+impl PartitionSequence {
     #[must_use]
     pub fn partition_count(&self) -> usize {
         match self {
@@ -64,12 +64,12 @@ impl RowSequence {
         }
     }
 
-    /// Whether visiting this sequence can open files, including through nested runs.
+    /// Whether visiting this sequence may require independent capacity, including through nested runs.
     #[must_use]
-    pub fn may_open_files(&self) -> bool {
+    pub fn may_need_expansion_permit(&self) -> bool {
         match self {
-            Self::Stored(children) => children.may_open_files(),
-            Self::OnDemand(source) => source.may_open_files(),
+            Self::Stored(children) => children.may_need_expansion_permit(),
+            Self::OnDemand(source) => source.may_need_expansion_permit(),
         }
     }
 
@@ -80,7 +80,7 @@ impl RowSequence {
             Self::OnDemand(source) => source
                 .row_index()
                 .filter(|positions| index < positions.partition_count())
-                .map_or(0..0, |positions| positions.child_row_range(index)),
+                .map_or(0..0, |positions| positions.partition_row_range(index)),
         }
     }
 
@@ -110,7 +110,7 @@ impl RowSequence {
                 }
                 (
                     positions.row_count(),
-                    positions.child_row_range(index),
+                    positions.partition_row_range(index),
                     Some(positions),
                 )
             }
@@ -125,9 +125,9 @@ impl RowSequence {
         // Stored ends are built together. A format supplies independent
         // ranges, so check both seams without enumerating other partitions.
         if let Some(source) = positions
-            && ((index > 0 && source.child_row_range(index - 1).end != range.start)
+            && ((index > 0 && source.partition_row_range(index - 1).end != range.start)
                 || (index + 1 < source.partition_count()
-                    && source.child_row_range(index + 1).start != range.end))
+                    && source.partition_row_range(index + 1).start != range.end))
         {
             vortex_bail!("non-contiguous span {range:?} at partition {index}");
         }
@@ -136,22 +136,22 @@ impl RowSequence {
 
     /// Find a partition by its physical position without opening any children.
     #[must_use]
-    pub fn child_index_at_row(&self, row: u64) -> Option<usize> {
+    pub fn partition_index_at_row(&self, row: u64) -> Option<usize> {
         match self {
             Self::Stored(children) => children.locate(row).map(|(index, _)| index),
             Self::OnDemand(source) => source
                 .row_index()
                 .filter(|p| p.partition_count() == source.partition_count())?
-                .child_index_at_row(row),
+                .partition_index_at_row(row),
         }
     }
 
     /// Resolve a child for positional work. An unopened directory cannot
     /// supply child-local offsets until its internal boundaries are known.
-    pub fn materialize(
+    pub fn partition_plan(
         &self,
         index: usize,
-        demand: Option<&LayoutDemand>,
+        demand: Option<&SubtreeDemand>,
     ) -> VortexResult<Arc<Plan>> {
         if self.domain().exact_rows().is_none() {
             vortex_bail!("positional materialization requires exact partition boundaries");
@@ -169,7 +169,7 @@ impl RowSequence {
     pub(crate) fn discover(
         &self,
         index: usize,
-        demand: Option<&LayoutDemand>,
+        demand: Option<&SubtreeDemand>,
     ) -> VortexResult<Arc<Plan>> {
         Ok(self.discover_with_span(index, demand)?.0)
     }
@@ -179,7 +179,7 @@ impl RowSequence {
     pub(crate) fn discover_with_span(
         &self,
         index: usize,
-        demand: Option<&LayoutDemand>,
+        demand: Option<&SubtreeDemand>,
     ) -> VortexResult<(Arc<Plan>, Option<RowSpan>)> {
         let span = self.known_span(index)?;
         Ok((self.discover_at(index, span, demand)?, span))
@@ -190,7 +190,7 @@ impl RowSequence {
         &self,
         index: usize,
         span: Option<RowSpan>,
-        demand: Option<&LayoutDemand>,
+        demand: Option<&SubtreeDemand>,
     ) -> VortexResult<Arc<Plan>> {
         match self {
             Self::Stored(children) => children
@@ -198,7 +198,7 @@ impl RowSequence {
                 .cloned()
                 .ok_or_else(|| vortex_err!("partition {index} is outside the sequence")),
             Self::OnDemand(source) => {
-                let child = source.materialize(index, demand)?;
+                let child = source.partition_plan(index, demand)?;
                 if child.dtype() != source.dtype() {
                     vortex_bail!(
                         "partition {index} has type {}, expected {}",
@@ -226,7 +226,7 @@ impl RowSequence {
     /// silently remove selected rows before a worker can claim them.
     pub(crate) fn locate(&self, row: u64) -> VortexResult<(usize, RowSpan)> {
         let index = self
-            .child_index_at_row(row)
+            .partition_index_at_row(row)
             .ok_or_else(|| vortex_err!("no partition covers physical row {row}"))?;
         let span = self.partition_span(index)?;
         if !span.parent_row_range().contains(&row) {
@@ -277,7 +277,7 @@ impl RowSequence {
             parent: self,
             index,
             parent_row_span: span,
-            local_rows: span.local_selection(rows),
+            local_rows: span.selection_to_local(rows),
         })
     }
 }
@@ -286,7 +286,7 @@ impl RowSequence {
 /// separate so costing and scheduling can stop at any descriptor.
 #[derive(Debug)]
 pub struct SelectedPartition<'a> {
-    parent: &'a RowSequence,
+    parent: &'a PartitionSequence,
     pub(crate) index: usize,
     pub(crate) parent_row_span: RowSpan,
     /// Child-local ordinals, before applying child-local deletes.
@@ -312,7 +312,7 @@ impl SelectedPartition<'_> {
         &self.local_rows
     }
 
-    pub fn materialize(&self, demand: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
-        self.parent.materialize(self.index, demand)
+    pub fn partition_plan(&self, demand: Option<&SubtreeDemand>) -> VortexResult<Arc<Plan>> {
+        self.parent.partition_plan(self.index, demand)
     }
 }

@@ -11,7 +11,7 @@ use smallvec::SmallVec;
 use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_error::VortexResult;
 
-use crate::scan::{InlineExecutor, Scan, ScanWorker, WorkerProgress};
+use crate::scan::{InlineExecutor, Scan, ScanWorker, ScanWorkerProgress};
 use crate::sync::Waiter;
 
 use super::io_driver::HostIoDriver;
@@ -107,7 +107,7 @@ impl SyncArrayScanner {
                     continue;
                 };
                 match worker.drive(&mut self.exec_ctx, &mut InlineExecutor) {
-                    Ok(WorkerProgress::Batch(arr)) => {
+                    Ok(ScanWorkerProgress::Batch(arr)) => {
                         self.rr_cursor = (idx + 1) % num_w;
                         if arr.is_empty() {
                             saw_yield = true;
@@ -121,11 +121,11 @@ impl SyncArrayScanner {
                         self.pending_waiters.clear();
                         return Ok(Some(arr));
                     }
-                    Ok(WorkerProgress::Yield) => saw_yield = true,
-                    Ok(WorkerProgress::Blocked(waiter)) => {
+                    Ok(ScanWorkerProgress::Yield) => saw_yield = true,
+                    Ok(ScanWorkerProgress::Blocked(waiter)) => {
                         self.pending_waiters.push(waiter);
                     }
-                    Ok(WorkerProgress::Done) => {
+                    Ok(ScanWorkerProgress::Done) => {
                         self.workers[idx] = WorkerSlot::Done;
                     }
                     Err(e) => {

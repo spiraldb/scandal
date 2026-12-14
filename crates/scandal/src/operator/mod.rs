@@ -1,4 +1,4 @@
-//! Concrete access patterns for host query engines.
+//! Concrete access patterns for host request engines.
 //!
 //! A host wraps each operation in its own stream, execution node or writer.
 //! Step a worker for a [scan], or step a probe or merge directly. A batch

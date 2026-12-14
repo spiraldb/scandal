@@ -58,11 +58,11 @@ impl ReadyCompute {
             }
         };
 
-        let file_permit = execution
+        let expansion_permit = execution
             .morsel
             .subtree_context
             .resources
-            .file_permit
+            .expansion_permit
             .clone();
         let outcome = match operation {
             MorselOperation::FilterStep {
@@ -100,7 +100,7 @@ impl ReadyCompute {
                         drop(buffers);
                         drop(execution);
                         return Ok(ComputeOutput {
-                            file_permit,
+                            expansion_permit,
                             outcome: Box::new(ComputeOutcome::Pruned {
                                 delivery_row_range,
                                 kv_empty_filter: None,
@@ -172,7 +172,7 @@ impl ReadyCompute {
                             drop(buffers);
                             drop(execution);
                             return Ok(ComputeOutput {
-                                file_permit,
+                                expansion_permit,
                                 outcome: Box::new(outcome),
                             });
                         }
@@ -336,12 +336,12 @@ impl ReadyCompute {
                                     drop(buffers);
                                     drop(execution);
                                     return Ok(ComputeOutput {
-                                        file_permit,
+                                        expansion_permit,
                                         outcome: Box::new(outcome),
                                     });
                                 }
                                 return Ok(ComputeOutput {
-                                    file_permit,
+                                    expansion_permit,
                                     outcome: Box::new(ComputeOutcome::FilterStep {
                                         execution,
                                         order,
@@ -358,7 +358,7 @@ impl ReadyCompute {
                         drop(buffers);
                         drop(execution);
                         return Ok(ComputeOutput {
-                            file_permit,
+                            expansion_permit,
                             outcome: Box::new(ComputeOutcome::Pruned {
                                 delivery_row_range,
                                 kv_empty_filter: None,
@@ -452,7 +452,7 @@ impl ReadyCompute {
                             drop(buffers);
                             drop(execution);
                             return Ok(ComputeOutput {
-                                file_permit,
+                                expansion_permit,
                                 outcome: Box::new(outcome),
                             });
                         }
@@ -834,7 +834,7 @@ impl ReadyCompute {
         };
 
         Ok(ComputeOutput {
-            file_permit,
+            expansion_permit,
             outcome: Box::new(outcome),
         })
     }
@@ -1274,7 +1274,7 @@ fn run_sync_filter_loop(
         let next_conjunct = &program.conjuncts[next_c];
         let f_masks = next_conjunct.filter_cols.to_field_masks(fields.dtype());
         let sf_opt = fields.dtype().as_struct_fields_opt();
-        let Ok(resolved_raw) = fields.fields(&f_masks) else {
+        let Ok(resolved_raw) = fields.field_plans(&f_masks) else {
             break;
         };
         let next_filter_fields: Vec<(FieldId, Arc<Plan>, Vec<FieldMask>)> = resolved_raw

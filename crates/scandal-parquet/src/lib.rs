@@ -1,8 +1,8 @@
 //! Parquet v1/v2 format lowering into Scandal’s sans-IO physical plan.
 //!
 //! Lowers unmodified Parquet v1/v2 files into:
-//! `Plan::RowSequence[RowGroups / PageMorsels]` -> `Plan::Zoned(ParquetZoneSource)` ->
-//! `Plan::Struct(ParquetRowGroupFieldTable)` -> `{ParquetColumnChunk, Plan::Dict, ShreddedPack}`.
+//! `Plan::Concat[RowGroups / PageMorsels]` -> `Plan::Zoned(ParquetZoneSource)` ->
+//! `Plan::Struct(ParquetRowGroupFieldSource)` -> `{ParquetColumnChunk, Plan::Dict, ShreddedPack}`.
 
 mod bloom;
 mod builder;
@@ -20,7 +20,7 @@ pub(crate) use bloom::ParquetBloomStore;
 pub(crate) use builder::ParquetPlanBuilder;
 pub use builder::{ParquetIoPump, ParquetSession};
 pub use chunk::{
-    ParquetColumnChunk, ParquetDictCodesLeaf, ParquetDictValuesLeaf, ParquetRowGroupFieldTable,
+    ParquetColumnChunk, ParquetDictCodesLeaf, ParquetDictValuesLeaf, ParquetRowGroupFieldSource,
     SharedRowGroupDictCache, is_all_dictionary_encoded,
 };
 pub use format::{ParquetFile, ParquetFormat};

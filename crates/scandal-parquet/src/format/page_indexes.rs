@@ -9,7 +9,7 @@ use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::file::metadata::ParquetMetaData;
 use scandal::format::ExpansionRequest;
 use scandal::io::{ObjectId, ObjectSpec};
-use scandal::plan::{FieldId, NodeIo};
+use scandal::plan::{FieldId, IoCx};
 use vortex_array::expr::BoundExpression;
 use vortex_error::{VortexResult, vortex_err};
 use vortex_session::VortexSession;
@@ -23,10 +23,10 @@ use crate::{
 pub(crate) struct PageIndexed {
     pub(crate) metadata: Arc<ParquetMetaData>,
     pub(crate) schema_map: ParquetSchemaMap,
-    /// Leaves whose page indexes the plan read for [`LayoutRequirements::finest_zones`], beyond those
+    /// Leaves whose page indexes the plan read for [`ScanRequirements::finest_zones`], beyond those
     /// resident.
     ///
-    /// [`LayoutRequirements::finest_zones`]: scandal::format::LayoutRequirements::finest_zones
+    /// [`ScanRequirements::finest_zones`]: scandal::format::ScanRequirements::finest_zones
     finest_read: Vec<usize>,
 }
 
@@ -52,7 +52,7 @@ impl ParquetFile {
         preloaded: Option<&Arc<ParquetMetaData>>,
         request: &ExpansionRequest,
         session: VortexSession,
-        io: &mut NodeIo<'_>,
+        io: &mut IoCx<'_>,
     ) -> VortexResult<Self> {
         let object = io
             .scheduler()
@@ -65,7 +65,7 @@ impl ParquetFile {
         // Field-table consumers resolve a physical schema before they
         // select columns. Null placeholders would change that schema when
         // the table reorders fields or inserts missing columns.
-        let schema = if request.requires_field_tables() {
+        let schema = if request.requires_field_sources() {
             ParquetSchemaMap::try_new(&metadata, ArrowReaderOptions::new(), &session)?
         } else {
             let mut extra = Self::indexed_hint_cols(request);
@@ -97,7 +97,7 @@ impl ParquetFile {
     pub async fn open(
         object: &ObjectSpec,
         session: VortexSession,
-        io: &mut NodeIo<'_>,
+        io: &mut IoCx<'_>,
     ) -> VortexResult<Self> {
         Self::open_with_column_page_indexes(object, &[], session, io).await
     }
@@ -109,7 +109,7 @@ impl ParquetFile {
         object: &ObjectSpec,
         cols: &[FieldId],
         session: VortexSession,
-        io: &mut NodeIo<'_>,
+        io: &mut IoCx<'_>,
     ) -> VortexResult<Self> {
         let spec = object.clone();
         let object = io.bind_object(&spec)?;
@@ -161,7 +161,7 @@ impl ParquetFile {
     pub async fn open_with_page_indexes(
         object: &ObjectSpec,
         session: VortexSession,
-        io: &mut NodeIo<'_>,
+        io: &mut IoCx<'_>,
     ) -> VortexResult<Self> {
         let spec = object.clone();
         let object = io.bind_object(&spec)?;
@@ -207,14 +207,14 @@ impl ParquetFile {
 
     /// The footer and column mapping to plan `row_groups` with: as opened, plus the page indexes
     /// the scan needs that are not resident, read for just those row groups, and those of the
-    /// columns [`LayoutRequirements::finest_zones`](scandal::format::LayoutRequirements::finest_zones) names. The
+    /// columns [`ScanRequirements::finest_zones`](scandal::format::ScanRequirements::finest_zones) names. The
     /// read indexes are not kept, so this file's zone answers stay what it answered when opened.
     pub(super) async fn page_indexed(
         &self,
         object: ObjectId,
         request: &ExpansionRequest,
         row_groups: &[usize],
-        io: &mut NodeIo<'_>,
+        io: &mut IoCx<'_>,
     ) -> VortexResult<PageIndexed> {
         let opened = || PageIndexed {
             metadata: Arc::clone(&self.metadata),
@@ -352,7 +352,7 @@ impl PageRefinement {
         metadata: &Arc<ParquetMetaData>,
         schema: &ParquetSchemaMap,
         row_groups: &[usize],
-        io: &mut NodeIo<'_>,
+        io: &mut IoCx<'_>,
     ) -> VortexResult<PageIndexed> {
         let metadata = ChunkIndexes {
             row_groups,

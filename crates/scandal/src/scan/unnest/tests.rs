@@ -14,11 +14,11 @@ use vortex_mask::Mask;
 use crate::compile::{EvidenceEvaluator, ScanProgram};
 use crate::operator::scan::ScanRequest;
 use crate::plan::{
-    Chunking, ConstantLeaf, Emit, FieldMaskOps, FieldTable, Lambda, ListMapping, Plan, RowIdLeaf,
+    Chunking, ConstantLeaf, Emit, FieldMaskOps, FieldSource, Lambda, ListMapping, Plan, RowIdLeaf,
     RowSet, UnnestNullHandling, UnnestSpec, ZoneBounds, col, get_item, is_null, list_contains,
     list_transform, lit, not_eq, pack, root, var,
 };
-use crate::scan::{Scan, ScanOrder, WorkerProgress};
+use crate::scan::{Scan, ScanOrder, ScanWorkerProgress};
 
 use super::{ElementZones, try_resolve_unnest_list_target};
 
@@ -62,7 +62,7 @@ struct ViewFields<const N: usize> {
     validity: Option<Arc<Plan>>,
 }
 
-impl<const N: usize> FieldTable for ViewFields<N> {
+impl<const N: usize> FieldSource for ViewFields<N> {
     fn validity(&self) -> VortexResult<Option<Arc<Plan>>> {
         Ok(self.validity.clone())
     }
@@ -71,7 +71,7 @@ impl<const N: usize> FieldTable for ViewFields<N> {
         &self.dtype
     }
 
-    fn fields(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
+    fn field_plans(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
         Ok(FieldMaskOps::resolve_struct_indices(&self.dtype, masks)
             .into_iter()
             .map(|i| (i, Arc::clone(&self.columns[i])))
@@ -161,10 +161,10 @@ fn collect_rows(
     let mut actual = Vec::new();
     for _ in 0..1024 {
         let batch = match worker.step()? {
-            WorkerProgress::Batch(batch) => batch,
-            WorkerProgress::Done => return Ok(actual),
-            WorkerProgress::Yield => continue,
-            WorkerProgress::Blocked(_) => vortex_error::vortex_bail!("resident list blocked"),
+            ScanWorkerProgress::Batch(batch) => batch,
+            ScanWorkerProgress::Done => return Ok(actual),
+            ScanWorkerProgress::Yield => continue,
+            ScanWorkerProgress::Blocked(_) => vortex_error::vortex_bail!("resident list blocked"),
         };
         assert!(batch.len() <= max_rows);
         assert_eq!(batch.dtype(), virtual_dtype);
@@ -227,9 +227,9 @@ fn root_views_project_element_fields_instead_of_parent_fields() -> VortexResult<
     let mut actual = Vec::new();
     loop {
         let batch = match worker.step()? {
-            WorkerProgress::Batch(batch) => batch,
-            WorkerProgress::Done => break,
-            WorkerProgress::Yield | WorkerProgress::Blocked(_) => continue,
+            ScanWorkerProgress::Batch(batch) => batch,
+            ScanWorkerProgress::Done => break,
+            ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => continue,
         };
         for row in 0..batch.len() {
             actual.push(
@@ -322,9 +322,9 @@ fn preserve_nulls_distinguishes_a_null_struct_from_a_null_list() -> VortexResult
             let mut actual = Vec::new();
             loop {
                 let batch = match worker.step()? {
-                    WorkerProgress::Batch(batch) => batch,
-                    WorkerProgress::Done => break,
-                    WorkerProgress::Yield | WorkerProgress::Blocked(_) => continue,
+                    ScanWorkerProgress::Batch(batch) => batch,
+                    ScanWorkerProgress::Done => break,
+                    ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => continue,
                 };
                 for row in 0..batch.len() {
                     actual.push(batch.execute_scalar(row, &mut ctx)?.is_null());

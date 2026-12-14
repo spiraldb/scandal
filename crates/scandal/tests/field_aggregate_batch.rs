@@ -17,11 +17,11 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use scandal::compile::ScanProgram;
 use scandal::io::IoRequest;
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
+use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
 use scandal::plan::{
-    AggRequest, AggregateFnVTableExt, FieldId, FieldMask, FieldMaskOps, FieldTable,
-    LeafDecodeContext, LeafNode, NodeIo, NumericalAggregateOpts, Plan, ReadBuffers, RowSet,
-    ZoneBounds, ZoneSelection, ZoneSource, lit,
+    AggRequest, AggregateFnVTableExt, DecodeCx, FieldId, FieldMask, FieldMaskOps, FieldSource,
+    IoCx, LeafNode, NumericalAggregateOpts, Plan, ReadBuffers, RowSet, ZoneBounds, ZoneSelection,
+    ZoneSource, lit,
 };
 
 #[derive(Debug)]
@@ -61,7 +61,7 @@ impl LeafNode for Column {
         &self,
         rows: &RowSet,
         _: &ReadBuffers,
-        _: &mut LeafDecodeContext<'_>,
+        _: &mut DecodeCx<'_>,
     ) -> VortexResult<ArrayRef> {
         assert!(self.min.is_none(), "covered column decoded");
         self.decoded
@@ -86,7 +86,7 @@ impl ZoneSource for Column {
         &'a self,
         requests: &'a [AggRequest],
         zones: &'a ZoneSelection,
-        _: &'a mut NodeIo<'_>,
+        _: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Vec<Option<Scalar>>>>> {
         Box::pin(async move {
             self.batches.fetch_add(1, Ordering::Relaxed);
@@ -113,12 +113,12 @@ struct Fields {
     columns: [Arc<Plan>; 2],
 }
 
-impl FieldTable for Fields {
+impl FieldSource for Fields {
     fn dtype(&self) -> &DType {
         &self.dtype
     }
 
-    fn fields(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
+    fn field_plans(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
         Ok(FieldMaskOps::resolve_struct_indices(&self.dtype, masks)
             .into_iter()
             .map(|i| (i, Arc::clone(&self.columns[i])))
@@ -192,7 +192,7 @@ fn missing_or_unzoned_sibling_does_not_force_a_covered_column_read() -> VortexRe
         )?;
         let mut worker = scan.worker();
         for step in 0..256 {
-            if matches!(worker.step()?, WorkerProgress::Done) {
+            if matches!(worker.step()?, ScanWorkerProgress::Done) {
                 break;
             }
             if step == 255 {

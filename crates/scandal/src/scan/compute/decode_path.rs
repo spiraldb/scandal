@@ -4,8 +4,8 @@ use smallvec::{SmallVec, smallvec};
 
 /// Structural step down a [`crate::plan::Plan`] tree within a single input, allowing decode
 /// caches (`list_resolved`, `nested_cache`) to hit deterministically even when a synthesizing
-/// [`crate::plan::FieldTable`] or [`crate::plan::PartitionSource`] returns fresh `Arc<Plan>` nodes
-/// on every `.fields()` / `.materialize()` call.
+/// [`crate::plan::FieldSource`] or [`crate::plan::PartitionSource`] returns fresh `Arc<Plan>` nodes
+/// on every `.fields()` / `.partition_plan()` call.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum PlanStep {
     Root,

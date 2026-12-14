@@ -155,12 +155,12 @@ mod tests {
 
     use super::EqSet;
     use crate::compile::{CompiledConjunct, ScanProgram, ZoneStats};
-    use crate::format::LayoutDemand;
+    use crate::format::SubtreeDemand;
     use crate::io::{MetadataCache, ObjectIdentity};
     use crate::operator::scan::ScanRequest;
     use crate::plan::{
-        EvidenceCost, IndexEvidence, LazyLayout, LazyNode, NodeIo, Plan, PreparedIndex,
-        PruneDecision, SecondaryIndex, col, eq, in_list, lit, or,
+        EvidenceCost, IndexEvidence, IoCx, LazyNode, Plan, PreparedIndex, PruneDecision,
+        SecondaryIndex, col, eq, in_list, lit, or,
     };
 
     fn test_schema() -> DType {
@@ -304,7 +304,7 @@ mod tests {
         fn eval(
             &self,
             _row_range: Range<u64>,
-            _io: &mut NodeIo<'_>,
+            _io: &mut IoCx<'_>,
         ) -> BoxFuture<'_, VortexResult<IndexEvidence>> {
             self.eval_calls.fetch_add(1, Ordering::Relaxed);
             Box::pin(async { Ok(IndexEvidence::Unknown) })
@@ -355,17 +355,13 @@ mod tests {
     struct PrunableLazy(DType);
 
     impl LazyNode for PrunableLazy {
-        fn layout(&self) -> LazyLayout<'_> {
-            LazyLayout::Opaque
-        }
-
         fn estimated_physical_rows(&self) -> u64 {
             100
         }
         fn dtype(&self) -> &DType {
             &self.0
         }
-        fn prune(&self, demand: &LayoutDemand) -> PruneDecision {
+        fn prune(&self, demand: &SubtreeDemand) -> PruneDecision {
             if !demand.row_predicates().is_empty() {
                 PruneDecision::CannotMatch
             } else {
@@ -375,7 +371,7 @@ mod tests {
         fn expand(
             &self,
             _request: &crate::format::ExpansionRequest,
-            _io: &mut NodeIo<'_>,
+            _io: &mut IoCx<'_>,
         ) -> BoxFuture<'_, VortexResult<Arc<Plan>>> {
             panic!("expand must not be called when prune() returns Prune");
         }

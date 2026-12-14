@@ -16,7 +16,7 @@ use crate::io::{
 };
 use crate::kernel::{DuplicateKeyPolicy, SortOrder};
 use crate::plan::combinators::ConstantLeaf;
-use crate::plan::{ColMask, FieldId, LeafDecodeContext, LeafNode, Plan, ReadBuffers, RowSet};
+use crate::plan::{ColMask, DecodeCx, FieldId, LeafNode, Plan, ReadBuffers, RowSet};
 use crate::scan::worker::WORKER_SESSION;
 
 use super::{Merge, MergeProgress};
@@ -47,7 +47,7 @@ impl LeafNode for Segment {
         &self,
         rows: &RowSet,
         buffers: &ReadBuffers,
-        _: &mut LeafDecodeContext<'_>,
+        _: &mut DecodeCx<'_>,
     ) -> VortexResult<ArrayRef> {
         let bytes = buffers
             .get(&self.0)

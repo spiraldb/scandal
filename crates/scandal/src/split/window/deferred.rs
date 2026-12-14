@@ -10,7 +10,7 @@ use vortex_error::{VortexResult, vortex_bail};
 
 use super::WindowedPlan;
 use crate::format::ExpansionRequest;
-use crate::plan::{FieldMask, LazyLayout, LazyNode, NestedNode, NodeIo, Plan, RowSet};
+use crate::plan::{ExpansionScope, FieldMask, IoCx, LazyNode, NestedNode, Plan, RowSet};
 
 #[derive(Debug)]
 pub(super) struct Window<T: ?Sized> {
@@ -32,7 +32,7 @@ impl NestedNode for Window<dyn NestedNode> {
         &'a self,
         rows: &'a RowSet,
         masks: &'a [FieldMask],
-        io: &'a mut NodeIo<'_>,
+        io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<ArrayRef>> {
         Box::pin(async move {
             let physical = rows
@@ -44,8 +44,12 @@ impl NestedNode for Window<dyn NestedNode> {
 }
 
 impl LazyNode for Window<dyn LazyNode> {
-    fn layout(&self) -> LazyLayout<'_> {
-        self.inner.layout().wrapped()
+    fn expansion_scope(&self) -> ExpansionScope {
+        self.inner.expansion_scope()
+    }
+    fn accepts_root_deletes(&self) -> bool {
+        // The window consumes the local mask after slicing the parent.
+        self.has_exact_physical_rows()
     }
 
     fn dtype(&self) -> &DType {
@@ -63,7 +67,7 @@ impl LazyNode for Window<dyn LazyNode> {
     fn expand<'a>(
         &'a self,
         request: &'a ExpansionRequest,
-        io: &'a mut NodeIo<'_>,
+        io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         Box::pin(async move {
             if !self.has_exact_physical_rows() {

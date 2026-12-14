@@ -9,12 +9,12 @@ use parking_lot::Mutex;
 use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_error::VortexResult;
 
-use crate::format::{ExpansionRequest, LayoutHints, LayoutRequirements};
+use crate::format::{ExpansionRequest, ScanHints, ScanRequirements};
 use crate::io::{IoLimits, IoScheduler};
 use crate::operator::scan::ScanRequest;
-use crate::plan::{Emit, FieldId, LazyLayout, LazyNode, NodeIo, Plan};
+use crate::plan::{Emit, FieldId, IoCx, LazyNode, Plan};
 
-use super::{Scan, ScanOrder, WorkerProgress};
+use super::{Scan, ScanOrder, ScanWorkerProgress};
 
 /// A file whose metadata prunes all its zones, `static_zones` of them by static conjuncts and
 /// `dynamic_zones` more by dynamic ones, recording the requirements and hints of each request it expands for.
@@ -24,14 +24,10 @@ struct PrunedFile {
     rows: u64,
     static_zones: u64,
     dynamic_zones: u64,
-    seen: Arc<Mutex<Vec<(LayoutRequirements, LayoutHints)>>>,
+    seen: Arc<Mutex<Vec<(ScanRequirements, ScanHints)>>>,
 }
 
 impl LazyNode for PrunedFile {
-    fn layout(&self) -> LazyLayout<'_> {
-        LazyLayout::Opaque
-    }
-
     fn estimated_physical_rows(&self) -> u64 {
         self.rows
     }
@@ -43,7 +39,7 @@ impl LazyNode for PrunedFile {
     fn expand<'a>(
         &'a self,
         request: &'a ExpansionRequest,
-        _io: &'a mut NodeIo<'_>,
+        _io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         self.seen
             .lock()
@@ -70,14 +66,14 @@ fn deferred_expansions_see_the_request_and_credit_their_pruning() -> VortexResul
         })))
     };
     let plan = Plan::from_partitions(dtype.clone(), vec![file(3, 0), file(1, 2)]);
-    let requirements = LayoutRequirements {
+    let requirements = ScanRequirements {
         finest_zones: vec![FieldId(0)],
-        ..LayoutRequirements::default()
+        ..ScanRequirements::default()
     };
-    let hints = LayoutHints {
+    let hints = ScanHints {
         expected_workers: 3,
         target_morsel_rows: Some(64),
-        ..LayoutHints::default()
+        ..ScanHints::default()
     };
     let request = ScanRequest::new(None, Emit::project_all(&dtype))
         .with_requirements(requirements.clone())
@@ -89,9 +85,9 @@ fn deferred_expansions_see_the_request_and_credit_their_pruning() -> VortexResul
         scheduler.clone(),
         ScanOrder::Unordered,
     )?;
-    let second_hints = LayoutHints {
+    let second_hints = ScanHints {
         expected_workers: 1,
-        ..LayoutHints::default()
+        ..ScanHints::default()
     };
     let second = Scan::open_with_scheduler(
         plan,
@@ -105,9 +101,9 @@ fn deferred_expansions_see_the_request_and_credit_their_pruning() -> VortexResul
         let mut worker = scan.worker();
         loop {
             match worker.step()? {
-                WorkerProgress::Batch(_) => panic!("all rows pruned"),
-                WorkerProgress::Yield | WorkerProgress::Blocked(_) => {}
-                WorkerProgress::Done => break,
+                ScanWorkerProgress::Batch(_) => panic!("all rows pruned"),
+                ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => {}
+                ScanWorkerProgress::Done => break,
             }
         }
     }

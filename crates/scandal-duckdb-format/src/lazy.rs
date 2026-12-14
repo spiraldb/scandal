@@ -8,7 +8,7 @@ use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_ensure};
 
 use scandal::io::ObjectId;
-use scandal::plan::{AggRequest, FieldMaskOps, LazyLayout, LazyNode, NodeIo, Plan};
+use scandal::plan::{AggRequest, ExpansionScope, FieldMaskOps, IoCx, LazyNode, Plan};
 
 use crate::catalog::DuckDbTableMeta;
 use crate::deser::MetadataBlockStore;
@@ -165,8 +165,8 @@ impl DuckDbLazyRowGroup {
 }
 
 impl LazyNode for DuckDbLazyRowGroup {
-    fn layout(&self) -> LazyLayout<'_> {
-        LazyLayout::InFile
+    fn expansion_scope(&self) -> ExpansionScope {
+        ExpansionScope::Inherited
     }
 
     fn has_exact_physical_rows(&self) -> bool {
@@ -191,7 +191,7 @@ impl LazyNode for DuckDbLazyRowGroup {
     fn expand<'a>(
         &'a self,
         request: &'a scandal::format::ExpansionRequest,
-        io: &'a mut NodeIo<'_>,
+        io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         if request.deletes().is_some() {
             return Box::pin(async {
@@ -279,10 +279,6 @@ impl DuckDbLazyTable {
 }
 
 impl LazyNode for DuckDbLazyTable {
-    fn layout(&self) -> LazyLayout<'_> {
-        LazyLayout::Opaque
-    }
-
     fn has_exact_physical_rows(&self) -> bool {
         true
     }
@@ -305,7 +301,7 @@ impl LazyNode for DuckDbLazyTable {
     fn expand<'a>(
         &'a self,
         request: &'a scandal::format::ExpansionRequest,
-        io: &'a mut NodeIo<'_>,
+        io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         if request.deletes().is_some() {
             return Box::pin(async {

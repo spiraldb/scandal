@@ -24,7 +24,7 @@ use datafusion::physical_plan::statistics::StatisticsArgs;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use rustc_hash::FxHashMap;
 use scandal::ScanKvCache;
-use scandal::format::LayoutHints;
+use scandal::format::ScanHints;
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::ScanResourceSnapshot;
 use scandal::operator::scan::{Scan, ScanOrder};
@@ -733,7 +733,7 @@ impl ScandalExec {
         let request = base
             .with_table_dtype(scan_dtype.clone())
             .with_requirements(requirements)
-            .with_hints(LayoutHints {
+            .with_hints(ScanHints {
                 zone_order: self.traversal.zone_hint(),
                 expected_workers: workers,
                 target_morsel_rows: self.config.target_morsel_rows,
@@ -761,8 +761,8 @@ impl ScandalExec {
         .with_session(self.vortex_session.clone())
         .map_options(|options| {
             options
-                .with_target_pending_opens_per_worker(budget)
-                .with_max_active_files_per_scan(budget)
+                .with_target_pending_expansions_per_worker(budget)
+                .with_max_expansion_permits_per_scan(budget)
         });
         if let Some(kv) = self.kv_cache() {
             builder = builder.with_kv_cache(Arc::clone(kv));

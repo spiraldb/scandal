@@ -39,12 +39,12 @@ impl Search<'_> {
             Plan::WithFileMetadata { data, .. }
             | Plan::Zoned { data, .. }
             | Plan::Indexed { data, .. } => self.probe_plan(data, keys, order),
-            Plan::RowSequence(seq) => {
+            Plan::Concat(seq) => {
                 let mut runs = Vec::new();
                 let rows = RowSet::from_range(0..seq.estimated_physical_rows());
                 for part in seq.selected(&rows) {
                     let part = part?;
-                    let child = part.materialize(None)?;
+                    let child = part.partition_plan(None)?;
                     if child.row_domain().exact_rows() != Some(part.parent_row_span.row_count())
                         || child.dtype() != seq.dtype()
                     {
@@ -53,7 +53,7 @@ impl Search<'_> {
                     let Some(hits) = self.probe_plan(&child, keys, order)? else {
                         return Ok(None);
                     };
-                    hits.visit_runs(|run| runs.push(part.parent_row_span.to_parent(run)));
+                    hits.visit_runs(|run| runs.push(part.parent_row_span.range_to_parent(run)));
                 }
                 Ok(Some(RowSet::from_ranges(runs)))
             }

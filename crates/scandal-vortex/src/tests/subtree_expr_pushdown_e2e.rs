@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! End-to-end integration tests for Phase 7 subtree expression & output pushdown (`LayoutDemand`).
+//! End-to-end integration tests for Phase 7 subtree expression & output pushdown (`SubtreeDemand`).
 //!
 //! Proves that custom [`VortexLayoutLowerer`]s nested inside both `Struct` (`Struct -> Struct ->
 //! Custom`) and `List` (`Struct -> List -> Struct -> Custom`) receive narrowed, child-rooted
-//! [`LayoutDemand`]s (`row_predicates`, `LayoutOutput`, and `field_masks`) via
+//! [`SubtreeDemand`]s (`row_predicates`, `SubtreeOutput`, and `field_masks`) via
 //! [`VortexLowerCx::demand`], prune dead zones in 0 segment I/O, fold `Emit::Aggregate` zone
 //! sums without corrupting `Emit::Project`, and isolate `VortexSharedState` list-element caches
 //! across distinct queries.
@@ -88,14 +88,15 @@ use crate::{
     VortexSharedState, WindowSelection,
 };
 use scandal::compile::{EvidenceEvaluator, ScanProgram, ZoneStats};
-use scandal::format::LayoutDemand;
+use scandal::format::SubtreeDemand;
 use scandal::io::{
     ByteRead, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, PhysicalReadResult,
 };
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
+use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
 use scandal::plan::{
-    AggRequest, ConstantLeaf, Emit, LayoutOutput, NodeIo, Plan, RowSequence, ZoneBounds, ZoneSource,
+    AggRequest, ConstantLeaf, Emit, IoCx, PartitionSequence, Plan, SubtreeOutput, ZoneBounds,
+    ZoneSource,
 };
 
 const ZONE_LEN: usize = 64;
@@ -206,7 +207,7 @@ impl ZoneSource for SingleZoneEvidence {
         _input: &BoundExpression,
         agg: &AggregateFnRef,
         stat_dtype: &DType,
-        _io: &mut NodeIo<'_>,
+        _io: &mut IoCx<'_>,
     ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
         let bounds = self.zone_bounds();
         let res =
@@ -238,7 +239,7 @@ fn eval_zone_proof(proof: &BoundExpression, col_dtype: &DType, zs: ZoneSummary, 
     let sched = Arc::new(IoScheduler::new(IoLimits::default(), None));
     let scope = sched.scope();
     let mut sess = scope.session();
-    let mut node_io = NodeIo::new(&scope, &mut sess);
+    let mut node_io = IoCx::new(&scope, &mut sess);
     let mut exec_ctx = ExecutionCtx::new(EvidenceEvaluator::default_session().clone());
     let bounds = ev.zone_bounds();
     EvidenceEvaluator::eval_proof_now(proof, &ev, &bounds, &mut node_io, &mut exec_ctx)
@@ -249,7 +250,7 @@ fn eval_zone_proof(proof: &BoundExpression, col_dtype: &DType, zs: ZoneSummary, 
 #[derive(Clone, Debug)]
 struct ObservedLowerCall {
     dtype: DType,
-    demand: Option<LayoutDemand>,
+    demand: Option<SubtreeDemand>,
 }
 
 #[derive(Debug, Default)]
@@ -303,7 +304,7 @@ impl VortexLayoutLowerer for CustomZoneSummaryLowerer {
 
         // Only a filter-only subtree can use an element witness in place
         // of the underlying values. A projected list needs every element.
-        let predicates = if matches!(demand.output(), LayoutOutput::PredicateOnly) {
+        let predicates = if matches!(demand.output(), SubtreeOutput::PredicateOnly) {
             demand
                 .row_predicates()
                 .iter()
@@ -361,7 +362,7 @@ impl VortexLayoutLowerer for CustomZoneSummaryLowerer {
                     .is_some_and(|proof| eval_zone_proof(proof, col_dtype, zs, full_zone_rows))
             });
 
-            if all_filters_satisfied && matches!(demand.output(), LayoutOutput::PredicateOnly) {
+            if all_filters_satisfied && matches!(demand.output(), SubtreeOutput::PredicateOnly) {
                 // Filter-only subtree: every row in this zone satisfies all
                 // narrowed conjuncts and no ancestor projects or aggregates this column!
                 self.telemetry.pruned_zones.fetch_add(1, Ordering::Relaxed);
@@ -532,13 +533,13 @@ fn run_scan_collect(
     let mut read_ranges = Vec::new();
     for _ in 0..4096_u64 {
         match worker.step()? {
-            WorkerProgress::Batch(arr) => batches.push(arr),
-            WorkerProgress::Yield => {}
-            WorkerProgress::Blocked(_) => {
+            ScanWorkerProgress::Batch(arr) => batches.push(arr),
+            ScanWorkerProgress::Yield => {}
+            ScanWorkerProgress::Blocked(_) => {
                 let n = pump_reads_recording_ranges(&scheduler, file_bytes, &mut read_ranges);
                 assert!(n > 0, "worker blocked without queued I/O reads");
             }
-            WorkerProgress::Done => {
+            ScanWorkerProgress::Done => {
                 let aggs = if matches!(scan.emit(), scandal::plan::Emit::Aggregate(_)) {
                     Some(worker.finish_aggregates()?)
                 } else {
@@ -766,7 +767,7 @@ fn demand_narrows_into_nested_struct_prunes_and_folds_aggregates() -> VortexResu
             "Emit::Project must NOT fold non-constant Zone 3 into mean scalars!"
         );
 
-        // Verify the narrowed `LayoutDemand` observed at `payload.val`:
+        // Verify the narrowed `SubtreeDemand` observed at `payload.val`:
         {
             let calls = telemetry_proj.calls.lock();
             assert!(!calls.is_empty());
@@ -774,7 +775,7 @@ fn demand_narrows_into_nested_struct_prunes_and_folds_aggregates() -> VortexResu
             let demand = calls[0]
                 .demand
                 .as_ref()
-                .ok_or_else(|| vortex_err!("expected LayoutDemand at payload.val"))?;
+                .ok_or_else(|| vortex_err!("expected SubtreeDemand at payload.val"))?;
             let expected_child_filter = gt_eq(root(), lit(200_i64)).bind(&i64_dt)?;
             assert_eq!(demand.row_predicates()[0].expression, expected_child_filter);
             assert!(!demand.compaction_allowed(), "siblings must stay aligned");
@@ -852,7 +853,7 @@ fn demand_narrows_into_nested_struct_prunes_and_folds_aggregates() -> VortexResu
             let demand = calls[0]
                 .demand
                 .as_ref()
-                .ok_or_else(|| vortex_err!("expected LayoutDemand on Aggregate"))?;
+                .ok_or_else(|| vortex_err!("expected SubtreeDemand on Aggregate"))?;
             assert_eq!(
                 demand.emit(),
                 Some(&Emit::Aggregate(vec![AggRequest::expr(
@@ -866,10 +867,10 @@ fn demand_narrows_into_nested_struct_prunes_and_folds_aggregates() -> VortexResu
         assert_eq!(scalars_1b[0], Scalar::from(Some(expected_sum_1b)));
 
         // --------------------------------------------------------------------
-        // Case 1C: Filter-Only Subtree (`LayoutOutput::PredicateOnly` on `payload.val`)
+        // Case 1C: Filter-Only Subtree (`SubtreeOutput::PredicateOnly` on `payload.val`)
         //   WHERE payload.val >= 200
         //   SELECT region
-        //   -> `payload.val` receives `LayoutOutput::PredicateOnly`, folding Zones 2 & 3 + pruning Zone 0!
+        //   -> `payload.val` receives `SubtreeOutput::PredicateOnly`, folding Zones 2 & 3 + pruning Zone 0!
         // --------------------------------------------------------------------
         let telemetry_flt_only = Arc::new(CustomLowererTelemetry::default());
         let mut reg_flt_only = VortexLowererRegistry::with_builtins();
@@ -903,15 +904,15 @@ fn demand_narrows_into_nested_struct_prunes_and_folds_aggregates() -> VortexResu
         {
             let calls = telemetry_flt_only.calls.lock();
             assert_eq!(
-                calls[0].demand.as_ref().map(LayoutDemand::output),
-                Some(&LayoutOutput::PredicateOnly)
+                calls[0].demand.as_ref().map(SubtreeDemand::output),
+                Some(&SubtreeOutput::PredicateOnly)
             );
         }
 
         // --------------------------------------------------------------------
         // Case 1D: Cross-Column Filtered Aggregate (`WHERE region = 'us'`, `SUM(payload.val)`)
         //   `region = 'us'` selects `[401, 399, 401]` inside Zone 3 (`mean != 400`!).
-        //   `LayoutDemand` MUST set `has_opaque_filters = true` and downgrade `payload.val`'s
+        //   `SubtreeDemand` MUST set `has_opaque_filters = true` and downgrade `payload.val`'s
         //   `output` to `Emit::Project(Root)` so Zone 3 is NEVER unsoundly folded to `400 * 48`!
         // --------------------------------------------------------------------
         let telemetry_opaque = Arc::new(CustomLowererTelemetry::default());
@@ -950,7 +951,7 @@ fn demand_narrows_into_nested_struct_prunes_and_folds_aggregates() -> VortexResu
             let demand = calls[0]
                 .demand
                 .as_ref()
-                .ok_or_else(|| vortex_err!("expected LayoutDemand in Case 1D"))?;
+                .ok_or_else(|| vortex_err!("expected SubtreeDemand in Case 1D"))?;
             assert!(demand.has_opaque_filters());
             assert_eq!(
                 demand.emit(),
@@ -1190,13 +1191,13 @@ fn demand_narrows_into_list_elements_and_isolates_shared_state() -> VortexResult
             let demand = calls[0]
                 .demand
                 .as_ref()
-                .ok_or_else(|| vortex_err!("expected LayoutDemand at items[].weight"))?;
+                .ok_or_else(|| vortex_err!("expected SubtreeDemand at items[].weight"))?;
             assert_eq!(
                 demand.element_hints()[0].expression,
                 gt_eq(root(), lit(500_i64)).bind(&i64_dt)?
             );
             assert!(demand.row_predicates().is_empty());
-            assert_eq!(demand.output(), &LayoutOutput::PredicateOnly);
+            assert_eq!(demand.output(), &SubtreeOutput::PredicateOnly);
             assert_eq!(demand.field_masks(), vec![FieldMask::All]);
         }
 
@@ -1254,7 +1255,7 @@ fn demand_narrows_into_list_elements_and_isolates_shared_state() -> VortexResult
 
         // --------------------------------------------------------------------
         // Case 2B: `SUM(list_sum(list_transform(items, x -> x.weight)))` +
-        //          `VortexSharedState` isolation across distinct `LayoutDemand`s!
+        //          `VortexSharedState` isolation across distinct `SubtreeDemand`s!
         // --------------------------------------------------------------------
         let shared_state = Arc::new(VortexSharedState::new());
         let telemetry_2b = Arc::new(CustomLowererTelemetry::default());
@@ -1322,7 +1323,7 @@ fn demand_narrows_into_list_elements_and_isolates_shared_state() -> VortexResult
         assert_eq!(
             last_weights.as_slice::<i64>(),
             &[599, 601, 599, 601],
-            "Reused VortexSharedState must isolate list element plans by LayoutDemand (not return folded [600, 600, 600, 600])!"
+            "Reused VortexSharedState must isolate list element plans by SubtreeDemand (not return folded [600, 600, 600, 600])!"
         );
 
         // Query 3 on the EXACT SAME `shared_state` + `qplan_agg` with partial `row_range = Some(0..1)`:
@@ -1359,7 +1360,7 @@ fn demand_narrows_into_list_elements_and_isolates_shared_state() -> VortexResult
 }
 
 // ============================================================================
-// Test 3: Algebraic `LayoutDemand` narrowing (`Select`, `Mask`, `GroupBy`, cross-col filters)
+// Test 3: Algebraic `SubtreeDemand` narrowing (`Select`, `Mask`, `GroupBy`, cross-col filters)
 // ============================================================================
 
 #[test]
@@ -1594,7 +1595,7 @@ fn lazy_window_and_lazy_table_file_expand_with_late_pushdown() -> VortexResult<(
         let vxf = session.open_options().open_buffer(file_bytes.clone())?;
         let root_dtype = vxf.dtype().clone();
 
-        // 1. Lowering an 80-chunk file emits a zero-threshold `Plan::RowSequence` (O(1) at open())!
+        // 1. Lowering an 80-chunk file emits a zero-threshold `Plan::Concat` (O(1) at open())!
         let proj = col("id").bind(&root_dtype)?;
         let qplan = ScanRequest::new_with_session(None, Emit::Project(proj), &session);
         let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
@@ -1615,11 +1616,11 @@ fn lazy_window_and_lazy_table_file_expand_with_late_pushdown() -> VortexResult<(
                 Arc::new(VortexSharedState::new()),
             )?;
         match plan.as_ref() {
-            Plan::RowSequence(RowSequence::OnDemand(seq)) => {
+            Plan::Concat(PartitionSequence::OnDemand(seq)) => {
                 assert_eq!(
                     seq.partition_count(),
                     n_chunks,
-                    "80-chunk StructLayout lowers to 80-item Plan::RowSequence"
+                    "80-chunk StructLayout lowers to 80-item Plan::Concat"
                 );
                 assert_eq!(
                     seq.row_index()
@@ -1629,7 +1630,7 @@ fn lazy_window_and_lazy_table_file_expand_with_late_pushdown() -> VortexResult<(
                 );
             }
             other => {
-                panic!("expected Plan::RowSequence for multi-chunk StructLayout, got {other:?}")
+                panic!("expected Plan::Concat for multi-chunk StructLayout, got {other:?}")
             }
         }
 
@@ -1649,26 +1650,26 @@ fn lazy_window_and_lazy_table_file_expand_with_late_pushdown() -> VortexResult<(
         let mut reads = Vec::new();
         for _ in 0..4096_u64 {
             match worker.step()? {
-                WorkerProgress::Batch(arr) => {
+                ScanWorkerProgress::Batch(arr) => {
                     let p = arr.execute::<PrimitiveArray>(&mut exec_ctx)?;
                     got.extend_from_slice(p.as_slice::<i64>());
                 }
-                WorkerProgress::Yield => {}
-                WorkerProgress::Blocked(_) => {
+                ScanWorkerProgress::Yield => {}
+                ScanWorkerProgress::Blocked(_) => {
                     let n = pump_reads_recording_ranges(&scheduler, &file_bytes, &mut reads);
                     assert!(n > 0, "blocked with no pending reads");
                 }
-                WorkerProgress::Done => break,
+                ScanWorkerProgress::Done => break,
             }
         }
         assert_eq!(got, (0..130_i64).collect::<Vec<_>>());
         assert!(
             reads.len() <= 24,
-            "LIMIT 130 over 80-chunk Plan::RowSequence should only read leading chunks, got {} reads",
+            "LIMIT 130 over 80-chunk Plan::Concat should only read leading chunks, got {} reads",
             reads.len()
         );
 
-        // 3. `Plan::Selected` wrapping a `Plan::RowSequence` with `Emit::Aggregate([SUM(val)])` MUST
+        // 3. `Plan::Selected` wrapping a `Plan::Concat` with `Emit::Aggregate([SUM(val)])` MUST
         //    propagate `has_opaque_filters = true` on partial windows so custom zone summaries
         //    never unsoundly fold excluded rows!
         // Wrap `val` in `CustomZoneSummary` on an 80-chunk file where every chunk has exact mean
@@ -1750,7 +1751,7 @@ fn lazy_window_and_lazy_table_file_expand_with_late_pushdown() -> VortexResult<(
         assert_eq!(
             selected_aggs.ok_or_else(|| vortex_err!("missing excluded seq agg"))?[0],
             Scalar::from(Some(expected_sum)),
-            "Plan::Selected wrapping Plan::RowSequence must compute exact sum (not folded zone mean)!"
+            "Plan::Selected wrapping Plan::Concat must compute exact sum (not folded zone mean)!"
         );
         assert_eq!(
             selection_telemetry.folded_agg_zones.load(Ordering::Relaxed),

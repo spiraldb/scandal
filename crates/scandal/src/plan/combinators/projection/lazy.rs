@@ -12,7 +12,7 @@ use vortex_error::VortexResult;
 use super::SchemaProjection;
 use crate::format::{ExpansionRequest, ZoneAnswers, ZoneGrain};
 use crate::plan::{
-    AggRequest, FieldId, FieldMaskOps, LazyLayout, LazyNode, MetadataRequest, NodeIo, Plan,
+    AggRequest, ExpansionScope, FieldId, FieldMaskOps, IoCx, LazyNode, MetadataRequest, Plan,
     ValueBound,
 };
 
@@ -81,8 +81,11 @@ impl SchemaProjection {
 }
 
 impl LazyNode for ProjectedNode {
-    fn layout(&self) -> LazyLayout<'_> {
-        self.input.layout().wrapped()
+    fn expansion_scope(&self) -> ExpansionScope {
+        self.input.expansion_scope()
+    }
+    fn accepts_root_deletes(&self) -> bool {
+        self.input.accepts_root_deletes()
     }
 
     fn exact_summary(&self, request: &AggRequest) -> Option<Scalar> {
@@ -152,7 +155,7 @@ impl LazyNode for ProjectedNode {
     fn expand<'a>(
         &'a self,
         request: &'a ExpansionRequest,
-        io: &'a mut NodeIo<'_>,
+        io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         request
             .expand_projected_file(&self.input, &self.projection, io)

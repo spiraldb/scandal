@@ -10,9 +10,9 @@
 //! Focused tests for:
 //! 1. Nested early payload filtering (`NestedNode::eval_filter`).
 //! 2. Parallel `MorselNested` execution across multiple uncached nested fields.
-//! 3. Colocated field groups (`FieldTable::field_groups`).
-//! 4. `FieldTable` metadata hints (`object_ids` / `seek_granularity`) avoiding unprojected probes.
-//! 5. Configurable `ScanOptions::target_pending_opens_per_worker`.
+//! 3. Colocated field groups (`FieldSource::field_groups`).
+//! 4. `FieldSource` metadata hints (`object_ids` / `seek_granularity`) avoiding unprojected probes.
+//! 5. Configurable `ScanOptions::target_pending_expansions_per_worker`.
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -35,11 +35,11 @@ use scandal::io::{
     PhysicalReadResult, ReadBatchBuilder, ReadTarget,
 };
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{Scan, ScanOptions, ScanOrder, WorkerProgress};
+use scandal::operator::scan::{Scan, ScanOptions, ScanOrder, ScanWorkerProgress};
 use scandal::plan::{
-    BoundExpression, ColMask, FieldGroup, FieldId, FieldMask, FieldMaskOps, FieldTable, LazyLayout,
-    LazyNode, LeafDecodeContext, LeafNode, NestedNode, NodeIo, Plan, ReadBuffers, RowSet,
-    SeekGranularity, and_collect, col, gt, lit, not_eq,
+    BoundExpression, ColMask, DecodeCx, FieldGroup, FieldId, FieldMask, FieldMaskOps, FieldSource,
+    IoCx, LazyNode, LeafNode, NestedNode, Plan, ReadBuffers, RowSet, SeekGranularity, and_collect,
+    col, gt, lit, not_eq,
 };
 use scandal::split::WindowedPlan;
 
@@ -59,9 +59,9 @@ fn drive_scan_sync(
     let mut reqs = Vec::new();
     loop {
         match worker.step()? {
-            WorkerProgress::Batch(b) => batches.push(b),
-            WorkerProgress::Yield => {}
-            WorkerProgress::Blocked(_) => {
+            ScanWorkerProgress::Batch(b) => batches.push(b),
+            ScanWorkerProgress::Yield => {}
+            ScanWorkerProgress::Blocked(_) => {
                 reqs.clear();
                 scheduler.take_reads(usize::MAX, &mut reqs);
                 assert!(
@@ -93,7 +93,7 @@ fn drive_scan_sync(
                     );
                 }
             }
-            WorkerProgress::Done => break,
+            ScanWorkerProgress::Done => break,
         }
     }
     Ok((batches, rtt_waves, reads_per_wave))
@@ -122,7 +122,7 @@ impl LeafNode for CountingLeaf {
         &self,
         rows: &RowSet,
         _bufs: &ReadBuffers,
-        _cx: &mut LeafDecodeContext<'_>,
+        _cx: &mut DecodeCx<'_>,
     ) -> VortexResult<ArrayRef> {
         self.decode_calls.fetch_add(1, Ordering::Relaxed);
         self.decoded_rows
@@ -156,7 +156,7 @@ impl NestedNode for FilterableNestedNode {
         &'a self,
         rows: &'a RowSet,
         _masks: &'a [FieldMask],
-        _io: &'a mut NodeIo<'_>,
+        _io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<ArrayRef>> {
         self.execute_calls.fetch_add(1, Ordering::Relaxed);
         let out: Vec<i32> = row_indices(rows)
@@ -171,7 +171,7 @@ impl NestedNode for FilterableNestedNode {
         &'a self,
         rows: &'a RowSet,
         _predicate: &'a BoundExpression,
-        _io: &'a mut NodeIo<'_>,
+        _io: &'a mut IoCx<'_>,
     ) -> Option<BoxFuture<'a, VortexResult<RowSet>>> {
         self.eval_filter_calls.fetch_add(1, Ordering::Relaxed);
         let threshold = self.threshold?;
@@ -184,17 +184,17 @@ impl NestedNode for FilterableNestedNode {
 }
 
 #[derive(Debug)]
-struct SimpleFieldTable {
+struct SimpleFieldSource {
     dtype: DType,
     cols: Vec<Arc<Plan>>,
 }
 
-impl FieldTable for SimpleFieldTable {
+impl FieldSource for SimpleFieldSource {
     fn dtype(&self) -> &DType {
         &self.dtype
     }
 
-    fn fields(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
+    fn field_plans(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
         let indices = FieldMaskOps::resolve_struct_indices(&self.dtype, masks);
         Ok(indices
             .into_iter()
@@ -244,7 +244,7 @@ fn check_nested_filter(threshold: Option<i32>) -> VortexResult<()> {
     );
     let plan = Arc::new(Plan::Struct {
         row_count: n as u64,
-        fields: Arc::new(SimpleFieldTable {
+        fields: Arc::new(SimpleFieldSource {
             dtype: struct_dt.clone(),
             cols: vec![nested_a, leaf_b],
         }),
@@ -302,7 +302,7 @@ impl NestedNode for AsyncIoNestedNode {
         &'a self,
         rows: &'a RowSet,
         _masks: &'a [FieldMask],
-        io: &'a mut NodeIo<'_>,
+        io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<ArrayRef>> {
         let len = usize::try_from(rows.len()).unwrap();
         let target = ReadTarget::new(
@@ -366,7 +366,7 @@ fn morsel_nested_overlaps_io_across_multiple_nested_fields() -> VortexResult<()>
     );
     let plan = Arc::new(Plan::Struct {
         row_count: 8,
-        fields: Arc::new(SimpleFieldTable {
+        fields: Arc::new(SimpleFieldSource {
             dtype: struct_dt.clone(),
             cols: vec![n0, n1, n2],
         }),
@@ -411,7 +411,7 @@ impl LeafNode for PackedGroupLeaf {
         &self,
         rows: &RowSet,
         _bufs: &ReadBuffers,
-        _cx: &mut LeafDecodeContext<'_>,
+        _cx: &mut DecodeCx<'_>,
     ) -> VortexResult<ArrayRef> {
         self.decode_calls.fetch_add(1, Ordering::Relaxed);
         let a: Vec<i32> = row_indices(rows)
@@ -435,18 +435,18 @@ impl LeafNode for PackedGroupLeaf {
 }
 
 #[derive(Debug)]
-struct GroupedFieldTable {
+struct GroupedFieldSource {
     dtype: DType,
     group_plan: Arc<dyn LeafNode>,
     col_c: Arc<Plan>,
 }
 
-impl FieldTable for GroupedFieldTable {
+impl FieldSource for GroupedFieldSource {
     fn dtype(&self) -> &DType {
         &self.dtype
     }
 
-    fn fields(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
+    fn field_plans(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
         let indices = FieldMaskOps::resolve_struct_indices(&self.dtype, masks);
         let mut out = Vec::new();
         for idx in indices {
@@ -505,7 +505,7 @@ fn scan_packed_group(
 
     let plan = Arc::new(Plan::Struct {
         row_count: 4,
-        fields: Arc::new(GroupedFieldTable {
+        fields: Arc::new(GroupedFieldSource {
             dtype: table_dt.clone(),
             group_plan,
             col_c,
@@ -559,18 +559,18 @@ fn colocated_field_group_decodes_once_for_multiple_columns() -> VortexResult<()>
 }
 
 #[derive(Debug)]
-struct HintedFieldTable {
+struct HintedFieldSource {
     dtype: DType,
     fields_calls: Arc<AtomicUsize>,
     object_id: ObjectId,
 }
 
-impl FieldTable for HintedFieldTable {
+impl FieldSource for HintedFieldSource {
     fn dtype(&self) -> &DType {
         &self.dtype
     }
 
-    fn fields(&self, _masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
+    fn field_plans(&self, _masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
         self.fields_calls.fetch_add(1, Ordering::Relaxed);
         Ok(Vec::new())
     }
@@ -585,7 +585,7 @@ impl FieldTable for HintedFieldTable {
 }
 
 #[test]
-fn windowed_plan_uses_field_table_hints_without_probing_unprojected_columns() {
+fn windowed_plan_uses_field_source_hints_without_probing_unprojected_columns() {
     let i32_dt = DType::Primitive(PType::I32, Nullability::NonNullable);
     let names: FieldNames = (0..10).map(|i| format!("c{i}")).collect();
     let dtypes = vec![i32_dt; 10];
@@ -595,7 +595,7 @@ fn windowed_plan_uses_field_table_hints_without_probing_unprojected_columns() {
     let obj_id = ObjectId(42);
     let plan = Plan::Struct {
         row_count: 1000,
-        fields: Arc::new(HintedFieldTable {
+        fields: Arc::new(HintedFieldSource {
             dtype: table_dt,
             fields_calls: Arc::clone(&fields_calls),
             object_id: obj_id,
@@ -610,7 +610,7 @@ fn windowed_plan_uses_field_table_hints_without_probing_unprojected_columns() {
     assert_eq!(
         fields_calls.load(Ordering::Relaxed),
         0,
-        "WindowedPlan must not probe FieldTable::fields() when object_ids()/seek_granularity() hints are provided"
+        "WindowedPlan must not probe FieldSource::field_plans() when object_ids()/seek_granularity() hints are provided"
     );
 }
 
@@ -624,10 +624,6 @@ struct AsyncLazyFile {
 }
 
 impl LazyNode for AsyncLazyFile {
-    fn layout(&self) -> LazyLayout<'_> {
-        LazyLayout::Opaque
-    }
-
     fn has_exact_physical_rows(&self) -> bool {
         true
     }
@@ -643,7 +639,7 @@ impl LazyNode for AsyncLazyFile {
     fn expand<'a>(
         &'a self,
         _request: &'a scandal::format::ExpansionRequest,
-        io: &'a mut NodeIo<'_>,
+        io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         let target = ReadTarget::new(
             self.object,
@@ -671,7 +667,7 @@ impl LazyNode for AsyncLazyFile {
 }
 
 #[test]
-fn configurable_target_pending_opens_per_worker_overlaps_lazy_opens() -> VortexResult<()> {
+fn configurable_target_pending_expansions_per_worker_overlaps_lazy_opens() -> VortexResult<()> {
     let i32_dt = DType::Primitive(PType::I32, Nullability::NonNullable);
     let make_plan = |sched: &Arc<IoScheduler>| {
         let children: Vec<Arc<Plan>> = (0..4u64)
@@ -694,7 +690,7 @@ fn configurable_target_pending_opens_per_worker_overlaps_lazy_opens() -> VortexR
 
     let backing = vec![0u8; 8192];
 
-    // Default: target_pending_opens_per_worker == 1 -> first wave opens 1 lazy child.
+    // Default: target_pending_expansions_per_worker == 1 -> first wave opens 1 lazy child.
     let sched_default = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
     let program1 = Arc::new(ScanProgram::compile(&i32_dt, None, ColMask::all())?);
     let scan_default = Scan::open_with_scheduler(
@@ -706,7 +702,7 @@ fn configurable_target_pending_opens_per_worker_overlaps_lazy_opens() -> VortexR
     let (_, _, waves_default) = drive_scan_sync(&scan_default, &sched_default, &backing)?;
     assert_eq!(waves_default[0], 1);
 
-    // Configured: target_pending_opens_per_worker == 4 -> first wave overlaps multiple lazy opens.
+    // Configured: target_pending_expansions_per_worker == 4 -> first wave overlaps multiple lazy opens.
     let sched_parallel = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
     let program2 = Arc::new(ScanProgram::compile(&i32_dt, None, ColMask::all())?);
     let scan_parallel = Scan::builder_with_scheduler(
@@ -715,12 +711,12 @@ fn configurable_target_pending_opens_per_worker_overlaps_lazy_opens() -> VortexR
         Arc::clone(&sched_parallel),
         ScanOrder::RowOrdered,
     )?
-    .with_options(ScanOptions::new().with_target_pending_opens_per_worker(4))
+    .with_options(ScanOptions::new().with_target_pending_expansions_per_worker(4))
     .start();
     let (batches, _, waves_parallel) = drive_scan_sync(&scan_parallel, &sched_parallel, &backing)?;
     assert!(
         waves_parallel[0] > 1,
-        "expected > 1 concurrent lazy opens in wave 0 when target_pending_opens_per_worker=4, got {waves_parallel:?}"
+        "expected > 1 concurrent lazy opens in wave 0 when target_pending_expansions_per_worker=4, got {waves_parallel:?}"
     );
     let total_rows: usize = batches.iter().map(ArrayRef::len).sum();
     assert_eq!(total_rows, 64);

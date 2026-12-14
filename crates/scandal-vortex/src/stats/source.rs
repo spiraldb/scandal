@@ -26,8 +26,8 @@ use scandal::compile::evidence::ZoneFacts;
 use scandal::compile::{EvidenceEvaluator, ZoneStats};
 use scandal::io::{ByteRead, FormatBatch, ObjectId, ReadTarget};
 use scandal::plan::{
-    AggRequest, DynamicExprUpdates, EvidenceCost, Field, FieldMaskOps, IntegerSum, MetadataRequest,
-    NodeIo, ZoneBounds, ZoneSelection, ZoneSource,
+    AggRequest, DynamicExprUpdates, EvidenceCost, Field, FieldMaskOps, IntegerSum, IoCx,
+    MetadataRequest, ZoneBounds, ZoneSelection, ZoneSource,
 };
 
 use crate::registry::VortexSharedState;
@@ -193,7 +193,7 @@ impl VortexZoneSource {
         Ok(Some(decoded))
     }
 
-    fn stage_stats_table_fetch<'s>(&self, io: &mut NodeIo<'s>) -> Option<FormatBatch<'s>> {
+    fn stage_stats_table_fetch<'s>(&self, io: &mut IoCx<'s>) -> Option<FormatBatch<'s>> {
         let seg_id = self.stats_segment_id()?;
         let spec = usize::try_from(seg_id)
             .ok()
@@ -207,7 +207,7 @@ impl VortexZoneSource {
 
     fn prepare_stats_table<'s>(
         &self,
-        io: &mut NodeIo<'s>,
+        io: &mut IoCx<'s>,
     ) -> VortexResult<(Option<StructArray>, Option<FormatBatch<'s>>)> {
         match self.try_decode_preloaded_stats()? {
             Some(st) => Ok((Some(st), None)),
@@ -333,7 +333,7 @@ impl ZoneSource for VortexZoneSource {
         input: &'a BoundExpression,
         agg: &'a AggregateFnRef,
         stat_dtype: &'a DType,
-        io: &'a mut NodeIo<'_>,
+        io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Option<ArrayRef>>> {
         let bounds = self.zone_bounds();
         let nzones = bounds.len();
@@ -431,7 +431,7 @@ impl ZoneSource for VortexZoneSource {
         &'a self,
         proof: &'a BoundExpression,
         bounds: &'a ZoneBounds,
-        io: &'a mut NodeIo<'_>,
+        io: &'a mut IoCx<'_>,
         ctx: &'a mut ExecutionCtx,
     ) -> Option<BoxFuture<'a, VortexResult<Option<Mask>>>> {
         if DynamicExprUpdates::new(proof).is_some() {
@@ -491,7 +491,7 @@ impl ZoneSource for VortexZoneSource {
         &'a self,
         req: &'a AggRequest,
         live: &'a ZoneSelection,
-        io: &'a mut NodeIo<'_>,
+        io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
         let bounds = self.zone_bounds();
         let n = live.selected_count();
@@ -860,7 +860,7 @@ impl ZoneSource for VortexFileZoneSource {
         input: &'a BoundExpression,
         agg: &'a AggregateFnRef,
         stat_dtype: &'a DType,
-        _io: &'a mut NodeIo<'_>,
+        _io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Option<ArrayRef>>> {
         let res = self.bind_zone_stat_sync(input, agg, stat_dtype);
         Box::pin(async move { res })
@@ -870,7 +870,7 @@ impl ZoneSource for VortexFileZoneSource {
         &'a self,
         req: &'a AggRequest,
         live_zones: &'a ZoneSelection,
-        _io: &'a mut NodeIo<'_>,
+        _io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
         Box::pin(async move {
             if live_zones.zone_count() != self.zone_bounds().len() {

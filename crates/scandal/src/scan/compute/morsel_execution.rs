@@ -220,7 +220,7 @@ impl MorselExecution {
             ),
             Plan::Struct { fields, .. } => {
                 let sf_opt = fields.dtype().as_struct_fields_opt();
-                for (idx, child) in fields.fields(masks)? {
+                for (idx, child) in fields.field_plans(masks)? {
                     let child_masks = match sf_opt.and_then(|sf| sf.field_name(idx)) {
                         Some(name) => FieldMaskOps::step(masks, &Field::Name(name.clone())),
                         None => vec![FieldMask::All],
@@ -244,10 +244,10 @@ impl MorselExecution {
                 }
                 Ok(())
             }
-            Plan::RowSequence(seq) => {
+            Plan::Concat(seq) => {
                 for part in seq.selected(rows) {
                     let part = part?;
-                    let child = part.materialize(None)?;
+                    let child = part.partition_plan(None)?;
                     self.collect_speculative_list_candidates_at_path(
                         program,
                         &child,
@@ -400,10 +400,10 @@ impl MorselExecution {
                 }
                 Ok(false)
             }
-            Plan::RowSequence(seq) => {
+            Plan::Concat(seq) => {
                 for part in seq.selected(rows) {
                     let part = part?;
-                    let child = part.materialize(None)?;
+                    let child = part.partition_plan(None)?;
                     if self.has_ready_unresolved_lists_at_plan_path(
                         program,
                         &child,

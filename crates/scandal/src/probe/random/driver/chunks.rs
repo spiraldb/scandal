@@ -9,7 +9,7 @@ use rustc_hash::FxHashMap;
 use vortex_error::VortexResult;
 
 use crate::plan::{
-    DeleteSource, Plan, RowSequence, RowSet, RowSpan, SelectedPartition, ZoneSource,
+    DeleteSource, PartitionSequence, Plan, RowSet, RowSpan, SelectedPartition, ZoneSource,
 };
 
 use super::{ChunkDesc, ChunkRequest, RandomProbe, RandomProbeWave, ResolvedWave, RowCoordinates};
@@ -104,7 +104,7 @@ impl FileEntry {
 
         // Terminal plans and pruned spans already live in `spans`. Cache the
         // entire subtree for siblings so traversal replays all ancestor offsets.
-        let child = part.materialize(None)?;
+        let child = part.partition_plan(None)?;
         let mut inner = child.as_ref();
         while let Plan::Zoned { data, .. }
         | Plan::Indexed { data, .. }
@@ -114,7 +114,7 @@ impl FileEntry {
         {
             inner = data;
         }
-        if matches!(inner, Plan::RowSequence(_)) && !inner.is_proven_empty() {
+        if matches!(inner, Plan::Concat(_)) && !inner.is_proven_empty() {
             self.subtrees.insert(key, Arc::clone(&child));
         }
         Ok(child)
@@ -176,14 +176,14 @@ impl FileEntry {
                 self.visit(data, span, depth, rows, candidates, zones, deletes)?;
                 deletes.pop();
             }
-            Plan::RowSequence(sequence) if !plan.is_proven_empty() => {
+            Plan::Concat(sequence) if !plan.is_proven_empty() => {
                 for part in sequence.selected(rows) {
                     let part = part?;
                     let child_span =
-                        RowSpan::new(span.to_parent(part.parent_row_span.parent_row_range()));
+                        RowSpan::new(span.range_to_parent(part.parent_row_span.parent_row_range()));
                     let child = match sequence {
-                        RowSequence::Stored(_) => part.materialize(None)?,
-                        RowSequence::OnDemand(_) => self.resolve_deferred(
+                        PartitionSequence::Stored(_) => part.partition_plan(None)?,
+                        PartitionSequence::OnDemand(_) => self.resolve_deferred(
                             &part,
                             depth,
                             child_span.parent_row_range().start,
@@ -191,7 +191,7 @@ impl FileEntry {
                     };
                     let local = candidates
                         .as_ref()
-                        .map(|rows| part.parent_row_span.local_selection(rows));
+                        .map(|rows| part.parent_row_span.selection_to_local(rows));
                     self.visit(
                         &child,
                         child_span,

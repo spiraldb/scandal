@@ -12,10 +12,10 @@ use futures::future::BoxFuture;
 use vortex_array::dtype::DType;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
-use super::{ExpansionRequest, FileFormat, Layout, PlanPart};
+use super::{DirectorySnapshot, ExpansionRequest, FileFormat, PlanPart};
 use crate::io::ObjectSpec;
 use crate::plan::{
-    FileDiscovery, LazyLayout, LazyNode, NodeIo, Plan, RowSequence, SchemaProjection,
+    ExpansionScope, IoCx, LazyNode, MetadataSource, PartitionSequence, Plan, SchemaProjection,
 };
 
 /// Keeps the files a directory opens while the scan runs, so the host can hand them to later
@@ -115,7 +115,7 @@ impl Directory {
     }
 
     /// Add opened metadata or a transient file node. Only reusable metadata
-    /// from [`FileFormat::open`] can enter a [`Layout`].
+    /// from [`FileFormat::open`] can enter a [`DirectorySnapshot`].
     #[must_use]
     pub fn opened(mut self, file: Arc<dyn LazyNode>) -> Self {
         self.files.push(file);
@@ -136,12 +136,11 @@ impl Directory {
     }
 
     /// Freeze a homogeneous snapshot of reusable metadata without opening files.
-    pub fn into_layout(self) -> VortexResult<Layout> {
-        if self.files.iter().any(|file| !file.is_reusable_metadata()) {
-            vortex_bail!("layout requires reusable metadata, found an execution-bound node");
-        }
+    pub fn into_snapshot(self) -> VortexResult<DirectorySnapshot> {
         let file_count = self.files.len();
-        Ok(Layout::from_directory(self.into_plan()?, file_count))
+        let root = self.into_plan()?;
+        root.require_restartable()?;
+        Ok(DirectorySnapshot::from_directory(root, file_count))
     }
 
     /// Build a direct root, including transient nodes that cannot outlive this execution.
@@ -159,7 +158,7 @@ impl Directory {
             .collect::<VortexResult<_>>()?;
         let root = Plan::try_from_partitions(self.dtype, children)?;
         // A single file owns its delete coordinates and can answer summaries directly.
-        if let Plan::RowSequence(RowSequence::Stored(files)) = root.as_ref()
+        if let Plan::Concat(PartitionSequence::Stored(files)) = root.as_ref()
             && let [file] = &files[..]
         {
             return Ok(Arc::clone(file));
@@ -185,10 +184,10 @@ struct UnopenedFile {
 }
 
 impl UnopenedFile {
-    async fn open_metadata(
+    async fn load_metadata(
         &self,
         sink: Option<&dyn FileMetadataSink>,
-        io: &mut NodeIo<'_>,
+        io: &mut IoCx<'_>,
     ) -> VortexResult<Arc<dyn LazyNode>> {
         let descriptor;
         let (object, format) = match &self.source {
@@ -202,9 +201,15 @@ impl UnopenedFile {
         // how to look up an existing identity on the scheduler.
         io.bind_object(object)?;
         let file = format.open(object, io).await?;
-        file.layout()
-            .validate_opened()
-            .map_err(|err| vortex_err!("{}: {err}", object.identity.location))?;
+        if file.metadata_source().is_some()
+            || file.expansion_scope() != ExpansionScope::Independent
+            || file.resident_plan().is_some()
+        {
+            vortex_bail!(
+                "{}: expected self-contained file metadata",
+                object.identity.location
+            );
+        }
         self.schema
             .resolve(&self.dtype, file, sink.map(|sink| (sink, object)))
             .map_err(|err| vortex_err!("{}: {err}", object.identity.location))
@@ -213,11 +218,12 @@ impl UnopenedFile {
     async fn open_and_expand(
         &self,
         request: &ExpansionRequest,
-        io: &mut NodeIo<'_>,
+        io: &mut IoCx<'_>,
     ) -> VortexResult<(Arc<Plan>, Option<u64>)> {
         let file = self
-            .open_metadata(request.file_metadata_sink.as_deref(), io)
+            .load_metadata(request.file_metadata_sink.as_deref(), io)
             .await?;
+        request.validate_delete_support(file.as_ref())?;
         // Preserve the original physical extent for consumers collecting
         // placed parts. Open-time pruning can change the expanded length.
         let rows = file
@@ -232,19 +238,19 @@ impl UnopenedFile {
     }
 }
 
-impl FileDiscovery for UnopenedFile {
-    fn open<'a>(
-        &'a self,
-        sink: Option<&'a dyn FileMetadataSink>,
-        io: &'a mut NodeIo<'_>,
-    ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>> {
-        self.open_metadata(sink, io).boxed()
+impl MetadataSource for UnopenedFile {
+    fn load<'a>(&'a self, io: &'a mut IoCx<'_>) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>> {
+        self.load_metadata(io.file_metadata_sink.map(Arc::as_ref), io)
+            .boxed()
     }
 }
 
 impl LazyNode for UnopenedFile {
-    fn layout(&self) -> LazyLayout<'_> {
-        LazyLayout::Descriptor(self)
+    fn metadata_source(&self) -> Option<&dyn MetadataSource> {
+        Some(self)
+    }
+    fn accepts_root_deletes(&self) -> bool {
+        true
     }
 
     fn is_reusable_metadata(&self) -> bool {
@@ -262,7 +268,7 @@ impl LazyNode for UnopenedFile {
     fn expand<'a>(
         &'a self,
         request: &'a ExpansionRequest,
-        io: &'a mut NodeIo<'_>,
+        io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         async move { Ok(self.open_and_expand(request, io).await?.0) }.boxed()
     }
@@ -270,7 +276,7 @@ impl LazyNode for UnopenedFile {
     fn expand_parts<'a>(
         &'a self,
         request: &'a ExpansionRequest,
-        io: &'a mut NodeIo<'_>,
+        io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<PlanPart>>> {
         async move {
             let (plan, Some(rows)) = self.open_and_expand(request, io).await? else {

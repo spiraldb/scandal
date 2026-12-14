@@ -5,12 +5,12 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use datafusion::common::Result as DFResult;
-use scandal::format::{LayoutHints, LayoutRequirements, OrderedScanRequirement};
+use scandal::format::{OrderedScanRequirement, ScanHints, ScanRequirements};
 use scandal::io::IoScheduler;
 use scandal::kernel::{ProbeKey, SortDirection, ZoneKeySpan};
 use scandal::operator::probe::{MatchMode, SortedProbe, SortedProbeOrderMode, ZoneKeySpans};
 use scandal::operator::scan::ScanRequest;
-use scandal::plan::{ColMask, NodeIo, Plan};
+use scandal::plan::{ColMask, IoCx, Plan};
 use vortex_array::ExecutionCtx;
 
 use super::{ProbeBuild, slice_and_rebase_spans};
@@ -41,11 +41,11 @@ impl ProbeBuild {
         };
         let expansion = ScanRequest::project_columns(table.dtype(), None, read_cols)
             .map_err(vortex_to_df_err)?
-            .with_hints(LayoutHints {
+            .with_hints(ScanHints {
                 target_morsel_rows,
-                ..LayoutHints::default()
+                ..ScanHints::default()
             })
-            .with_requirements(LayoutRequirements {
+            .with_requirements(ScanRequirements {
                 ordered: Some(OrderedScanRequirement {
                     column: key,
                     descending: self.sort_order.direction == SortDirection::Descending,
@@ -58,13 +58,13 @@ impl ProbeBuild {
                 row_address: table.has_exact_physical_rows(),
                 // The probe skips by the key's finest zones.
                 finest_zones: vec![key],
-                ..LayoutRequirements::default()
+                ..ScanRequirements::default()
             })
             .for_expansion(self.probe_source.vortex_session());
         let scope = host.scope();
         let pump = &host.pump;
         let mut session = scope.session();
-        let mut io = NodeIo::new(&scope, &mut session);
+        let mut io = IoCx::new(&scope, &mut session);
         // One file at a time: each reads only its key's page indexes.
         // File-local probes do not need table offsets. Rebase table
         // summaries only when the snapshot establishes those offsets.

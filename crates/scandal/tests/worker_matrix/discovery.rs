@@ -8,14 +8,13 @@ use std::sync::{Arc, OnceLock};
 
 use futures::future::BoxFuture;
 use scandal::format::{
-    Directory, ExpansionRequest, FileCatalog, FileFormat, FileSchemaPolicy, Layout,
+    Directory, DirectorySnapshot, ExpansionRequest, FileCatalog, FileFormat, FileSchemaPolicy,
 };
 use scandal::io::{ByteRead, IoLimits, IoScheduler, ObjectSpec, PhysicalReadResult, ReadTarget};
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOptions, ScanOrder, WorkerStep};
 use scandal::plan::{
-    BoundExpression, CompareOperator, LazyLayout, LazyNode, NodeIo, Plan, RowIdLeaf, dynamic, eq,
-    lit, root,
+    BoundExpression, CompareOperator, IoCx, LazyNode, Plan, RowIdLeaf, dynamic, eq, lit, root,
 };
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::buffer::BufferHandle;
@@ -70,7 +69,7 @@ impl FileFormat for FooterFormat {
     fn open<'a>(
         &'a self,
         object: &'a ObjectSpec,
-        io: &'a mut NodeIo<'_>,
+        io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>> {
         Box::pin(async move {
             let target = ReadTarget::new(io.bind_object(object)?, footer_read(object));
@@ -103,10 +102,6 @@ struct File {
 }
 
 impl LazyNode for File {
-    fn layout(&self) -> LazyLayout<'_> {
-        LazyLayout::Opaque
-    }
-
     fn estimated_physical_rows(&self) -> u64 {
         self.plan.estimated_physical_rows()
     }
@@ -118,7 +113,7 @@ impl LazyNode for File {
     fn expand<'a>(
         &'a self,
         request: &'a ExpansionRequest,
-        _: &'a mut NodeIo<'_>,
+        _: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         let demand = request.demand_for(&ID);
         let [filter] = demand.row_predicates() else {
@@ -149,7 +144,7 @@ async fn hold_first_footer(
         waiter = next;
     }
     let snapshot = scan.resource_snapshot();
-    assert_eq!(snapshot.active_file_permits, 2);
+    assert_eq!(snapshot.active_expansion_permits, 2);
     assert_eq!(snapshot.scheduler.in_flight_reads, 2);
     assert_eq!(
         snapshot.scheduler.in_flight_bytes,
@@ -170,7 +165,7 @@ async fn hold_first_footer(
     finish(1, 2);
     waiter.wait().await;
     let batches = collect(worker, Rendezvous::Solo).await;
-    assert_eq!(scan.resource_snapshot().active_file_permits, 0);
+    assert_eq!(scan.resource_snapshot().active_expansion_permits, 0);
     finish(0, 0);
     batches
 }
@@ -200,7 +195,7 @@ fn dynamic_filter_preserves_bounded_footer_overlap_on_both_hosts() -> VortexResu
                     opened: AtomicUsize::new(0),
                     lowered: Default::default(),
                 });
-                let layout = Layout::from_catalog(
+                let snapshot = DirectorySnapshot::from_catalog(
                     ID.clone(),
                     Arc::<Catalog>::clone(&catalog),
                     FileSchemaPolicy::Exact,
@@ -221,7 +216,7 @@ fn dynamic_filter_preserves_bounded_footer_overlap_on_both_hosts() -> VortexResu
                     scandal::plan::Emit::project_all(&ID),
                 );
                 let scan = Scan::builder_with_scheduler(
-                    Arc::clone(layout.root()),
+                    Arc::clone(snapshot.root()),
                     request,
                     Arc::clone(&io),
                     ScanOrder::Unordered,
@@ -229,8 +224,8 @@ fn dynamic_filter_preserves_bounded_footer_overlap_on_both_hosts() -> VortexResu
                 .with_options(
                     ScanOptions::new()
                         .with_expected_workers(1)
-                        .with_target_pending_opens_per_worker(4)
-                        .with_max_active_files_per_scan(2),
+                        .with_target_pending_expansions_per_worker(4)
+                        .with_max_expansion_permits_per_scan(2),
                 )
                 .with_row_limit(1)
                 .start();
@@ -242,7 +237,7 @@ fn dynamic_filter_preserves_bounded_footer_overlap_on_both_hosts() -> VortexResu
                 assert!(catalog.lowered[0].get().is_none());
                 assert!(catalog.lowered[1].get().is_some());
                 let snapshot = scan.resource_snapshot();
-                assert_eq!(snapshot.peak_file_permits, 2);
+                assert_eq!(snapshot.peak_expansion_permits, 2);
                 assert_eq!(snapshot.scheduler.queued_logical_reads, 0);
                 assert_eq!(snapshot.scheduler.in_flight_reads, 0);
                 let mut ctx = ExecutionCtx::new(scan.session().clone());
@@ -288,8 +283,8 @@ fn filter_limit(
             .with_options(
                 ScanOptions::new()
                     .with_expected_workers(1)
-                    .with_target_pending_opens_per_worker(4)
-                    .with_max_active_files_per_scan(4),
+                    .with_target_pending_expansions_per_worker(4)
+                    .with_max_expansion_permits_per_scan(4),
             )
             .with_row_limit(1)
             .start(),
@@ -358,7 +353,7 @@ fn metadata_overlaps_large_payload_without_lowering_ahead_of_feedback() -> Vorte
             batches
         };
         let batches = host.drive_tasks(std::iter::once(task));
-        assert_eq!(scan.resource_snapshot().active_file_permits, 0);
+        assert_eq!(scan.resource_snapshot().active_expansion_permits, 0);
         assert_eq!(batches.len(), 1);
         let mut ctx = ExecutionCtx::new(scan.session().clone());
         let ids = batches[0].clone().execute::<PrimitiveArray>(&mut ctx)?;

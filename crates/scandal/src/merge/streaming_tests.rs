@@ -9,7 +9,7 @@ use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_bail};
 
-use crate::format::LayoutDemand;
+use crate::format::SubtreeDemand;
 use crate::io::{IoLimits, IoScheduler};
 use crate::kernel::{CompositeKeySpec, DuplicateKeyPolicy, SortKeyColumn, SortOrder};
 use crate::plan::combinators::ConstantLeaf;
@@ -43,7 +43,7 @@ impl PartitionSource for InterleavedRun {
         &DTYPE
     }
 
-    fn materialize(&self, idx: usize, _: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
+    fn partition_plan(&self, idx: usize, _: Option<&SubtreeDemand>) -> VortexResult<Arc<Plan>> {
         self.extent.fetch_max(idx + 1, Ordering::Relaxed);
         if idx >= PAGE {
             vortex_bail!("poisoned merge tail at {idx}");
@@ -58,7 +58,7 @@ impl PartitionRowIndex for InterleavedRun {
         self.partition_count() as u64
     }
 
-    fn child_row_range(&self, idx: usize) -> Range<u64> {
+    fn partition_row_range(&self, idx: usize) -> Range<u64> {
         idx as u64..idx as u64 + 1
     }
 }

@@ -61,10 +61,10 @@ use scandal::compile::ScanProgram;
 use scandal::io::{
     ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, PhysicalReadResult,
 };
-use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
+use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
 use scandal::plan::{
-    AggRequest, ColMask, CompareOperator, FieldId, FloatOrder, NodeIo, NumericalAggregateOpts,
-    Plan, ScalarCompareMode, bound,
+    AggRequest, ColMask, CompareOperator, FieldId, FloatOrder, IoCx, NumericalAggregateOpts, Plan,
+    ScalarCompareMode, bound,
 };
 
 use crate::{
@@ -168,15 +168,15 @@ fn drive_scan_in_memory(
     let mut batches = Vec::new();
     for _ in 0..4096_u64 {
         match worker.step()? {
-            WorkerProgress::Batch(arr) => batches.push(arr),
-            WorkerProgress::Yield => {}
-            WorkerProgress::Blocked(_) => {
+            ScanWorkerProgress::Batch(arr) => batches.push(arr),
+            ScanWorkerProgress::Yield => {}
+            ScanWorkerProgress::Blocked(_) => {
                 let pumped = ObjectStoreIoPump::pump_in_memory(&scheduler, file_bytes);
                 if pumped == 0 {
                     vortex_bail!("worker blocked with 0 queued PhysicalReads");
                 }
             }
-            WorkerProgress::Done => return Ok(batches),
+            ScanWorkerProgress::Done => return Ok(batches),
         }
     }
     vortex_bail!("Scan did not finish within 4096 steps")
@@ -479,7 +479,7 @@ fn open_sans_io_preloads_tail_and_announces_coalesced_reads() -> VortexResult<()
         let mut open_gets = 0usize;
         let plan = {
             let mut open_fut = Box::pin(async {
-                let mut node_io = NodeIo::new(&open_scope, &mut open_sess);
+                let mut node_io = IoCx::new(&open_scope, &mut open_sess);
                 builder.open_sans_io(None, &mut node_io).await
             });
             loop {
@@ -508,12 +508,12 @@ fn open_sans_io_preloads_tail_and_announces_coalesced_reads() -> VortexResult<()
         let mut rows = 0usize;
         loop {
             match worker.step()? {
-                WorkerProgress::Batch(arr) => rows += arr.len(),
-                WorkerProgress::Yield => {}
-                WorkerProgress::Blocked(_) => {
+                ScanWorkerProgress::Batch(arr) => rows += arr.len(),
+                ScanWorkerProgress::Yield => {}
+                ScanWorkerProgress::Blocked(_) => {
                     scan_gets += ObjectStoreIoPump::pump_in_memory(&scheduler, &file_bytes);
                 }
-                WorkerProgress::Done => break,
+                ScanWorkerProgress::Done => break,
             }
         }
         assert_eq!(rows, 2048);
@@ -546,7 +546,7 @@ fn reserved_footer_reads_release_each_extent_before_the_next_one() -> VortexResu
             let scope = scheduler.scope();
             let mut sess = scope.session();
             let session_id = sess.id();
-            let mut io = NodeIo::new(&scope, &mut sess);
+            let mut io = IoCx::new(&scope, &mut sess);
             let mut open = Box::pin(crate::open_footer_sans_io(
                 id,
                 Some(len),
@@ -609,7 +609,7 @@ fn vortex_zero_io_aggregates_and_zoned_pruning() -> VortexResult<()> {
         let mut open_sess = open_scope.session();
         let plan = {
             let mut fut = Box::pin(async {
-                let mut node_io = NodeIo::new(&open_scope, &mut open_sess);
+                let mut node_io = IoCx::new(&open_scope, &mut open_sess);
                 builder
                     .open_sans_io(Some(file_bytes.len() as u64), &mut node_io)
                     .await
@@ -648,11 +648,11 @@ fn vortex_zero_io_aggregates_and_zoned_pruning() -> VortexResult<()> {
         let mut data_gets = 0usize;
         loop {
             match worker.step()? {
-                WorkerProgress::Batch(_) | WorkerProgress::Yield => {}
-                WorkerProgress::Blocked(_) => {
+                ScanWorkerProgress::Batch(_) | ScanWorkerProgress::Yield => {}
+                ScanWorkerProgress::Blocked(_) => {
                     data_gets += ObjectStoreIoPump::pump_in_memory(&scheduler, &file_bytes);
                 }
-                WorkerProgress::Done => break,
+                ScanWorkerProgress::Done => break,
             }
         }
         assert_eq!(
@@ -685,7 +685,7 @@ fn vortex_zero_io_aggregates_and_zoned_pruning() -> VortexResult<()> {
         )?);
         let pruned_plan = {
             let mut fut = Box::pin(async {
-                let mut node_io = NodeIo::new(&open_scope, &mut open_sess);
+                let mut node_io = IoCx::new(&open_scope, &mut open_sess);
                 builder
                     .open_pruned_sans_io(
                         Some(file_bytes.len() as u64),
@@ -721,12 +721,12 @@ fn vortex_zero_io_aggregates_and_zoned_pruning() -> VortexResult<()> {
         let mut surv_rows = 0usize;
         loop {
             match w_flt.step()? {
-                WorkerProgress::Batch(arr) => surv_rows += arr.len(),
-                WorkerProgress::Yield => {}
-                WorkerProgress::Blocked(_) => {
+                ScanWorkerProgress::Batch(arr) => surv_rows += arr.len(),
+                ScanWorkerProgress::Yield => {}
+                ScanWorkerProgress::Blocked(_) => {
                     let _ = ObjectStoreIoPump::pump_in_memory(&scheduler, &file_bytes);
                 }
-                WorkerProgress::Done => break,
+                ScanWorkerProgress::Done => break,
             }
         }
         let expected = (0..n)
@@ -777,7 +777,7 @@ fn uniform_prebuilt_zone_pruner_tracks_per_column_satisfiable_cols() -> VortexRe
         ));
         let scope = scheduler.scope();
         let mut io_sess = scope.session();
-        let mut node_io = NodeIo::new(&scope, &mut io_sess);
+        let mut node_io = IoCx::new(&scope, &mut io_sess);
 
         // Filter: `k >= 8192 AND v < 50`:
         // - `k >= 8192` falsifies zone 0 (`[0..8192)`) and SATISFIES zones 1 & 2 -> `FieldId(0)` IS satisfiable!

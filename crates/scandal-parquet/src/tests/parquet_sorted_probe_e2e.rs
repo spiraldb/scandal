@@ -31,7 +31,7 @@ use crate::{
     ParquetStatsExtractor,
 };
 use scandal::compile::{EvidenceEvaluator, ScanProgram};
-use scandal::format::{FileFormat, LayoutHints, LayoutRequirements, OrderedScanRequirement};
+use scandal::format::{FileFormat, OrderedScanRequirement, ScanHints, ScanRequirements};
 use scandal::io::{IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
 use scandal::kernel::{NullsOrder, SortDirection, SortOrder, ZoneKeySpan};
 use scandal::operator::probe::{
@@ -39,8 +39,8 @@ use scandal::operator::probe::{
     ZoneKeySpans,
 };
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
-use scandal::plan::{ColMask, FieldId, NodeIo};
+use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
+use scandal::plan::{ColMask, FieldId, IoCx};
 
 const PAGE_ROWS: usize = 1_024;
 const PAGES_PER_RG: usize = 4;
@@ -142,16 +142,16 @@ fn measure_full_parquet_scan_io(
 
     let scope = scheduler.scope();
     let mut open_sess = scope.session();
-    let mut node_io = NodeIo::new(&scope, &mut open_sess);
+    let mut node_io = IoCx::new(&scope, &mut open_sess);
     let spec = scheduler
         .object_spec(obj_id)
         .ok_or_else(|| vortex_err!("the object is not registered"))?;
     let (file, mut total_io) =
         drive_sans_io(&scheduler, file_bytes, format.open(&spec, &mut node_io))?;
     let program = Arc::new(ScanProgram::compile(file.dtype(), None, proj)?);
-    let request = ScanRequest::from(Arc::clone(&program)).with_hints(LayoutHints {
+    let request = ScanRequest::from(Arc::clone(&program)).with_hints(ScanHints {
         target_morsel_rows: Some(PAGE_ROWS as u64),
-        ..LayoutHints::default()
+        ..ScanHints::default()
     });
     let request = request.for_expansion(EvidenceEvaluator::default_session());
     let (planned, plan_io) =
@@ -169,13 +169,13 @@ fn measure_full_parquet_scan_io(
 
     loop {
         match worker.step()? {
-            WorkerProgress::Batch(b) => rows += b.len(),
-            WorkerProgress::Yield => {}
-            WorkerProgress::Blocked(_) => {
+            ScanWorkerProgress::Batch(b) => rows += b.len(),
+            ScanWorkerProgress::Yield => {}
+            ScanWorkerProgress::Blocked(_) => {
                 let (g, b) = ParquetIoPump::pump_in_memory(&scheduler, file_bytes);
                 total_io.add(g, b);
             }
-            WorkerProgress::Done => break,
+            ScanWorkerProgress::Done => break,
         }
     }
     Ok((rows, total_io))
@@ -209,7 +209,7 @@ fn open_with_spans<K: ProbeKey>(
 
     let scope = scheduler.scope();
     let mut open_sess = scope.session();
-    let mut node_io = NodeIo::new(&scope, &mut open_sess);
+    let mut node_io = IoCx::new(&scope, &mut open_sess);
     let spec = scheduler
         .object_spec(obj_id)
         .ok_or_else(|| vortex_err!("the object is not registered"))?;
@@ -219,7 +219,7 @@ fn open_with_spans<K: ProbeKey>(
         None => ColMask::all(),
     };
     let program = ScanProgram::compile(file.dtype(), None, read_cols)?;
-    let request = ScanRequest::from(Arc::new(program)).with_requirements(LayoutRequirements {
+    let request = ScanRequest::from(Arc::new(program)).with_requirements(ScanRequirements {
         ordered: Some(OrderedScanRequirement {
             column: key_col,
             descending: order.direction == SortDirection::Descending,
@@ -227,7 +227,7 @@ fn open_with_spans<K: ProbeKey>(
             fine_zones: true,
         }),
         finest_zones: vec![key_col],
-        ..LayoutRequirements::default()
+        ..ScanRequirements::default()
     });
     let request = request.for_expansion(EvidenceEvaluator::default_session());
     let (planned, plan_io) =

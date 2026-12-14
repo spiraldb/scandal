@@ -8,7 +8,7 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use crate::compile::ScanProgram;
 use crate::plan::{
-    Field, FieldId, FieldMask, FieldMaskOps, FieldName, FieldPath, FieldTable, Plan, SlotId,
+    Field, FieldId, FieldMask, FieldMaskOps, FieldName, FieldPath, FieldSource, Plan, SlotId,
 };
 
 use super::PlanStep;
@@ -44,7 +44,7 @@ pub(super) struct ProjectedFields<'a> {
 
 impl<'a> ProjectedFields<'a> {
     pub fn resolve(
-        table: &'a dyn FieldTable,
+        table: &'a dyn FieldSource,
         row_count: u64,
         masks: &'a [FieldMask],
         path: Option<&'a FieldPath>,
@@ -53,7 +53,7 @@ impl<'a> ProjectedFields<'a> {
         let schema = table
             .dtype()
             .as_struct_fields_opt()
-            .ok_or_else(|| vortex_err!("FieldTable must have a struct dtype"))?;
+            .ok_or_else(|| vortex_err!("FieldSource must have a struct dtype"))?;
         let groups = table.field_groups(masks)?;
         let mut projection = Self {
             schema,
@@ -65,7 +65,7 @@ impl<'a> ProjectedFields<'a> {
         };
         if groups.is_empty() {
             // Keep the format's allocation and bind one field at a time on the common path.
-            projection.singles = table.fields(masks)?;
+            projection.singles = table.field_plans(masks)?;
             if !projection.singles.is_sorted_by_key(|(idx, _)| *idx) {
                 projection.singles.sort_unstable_by_key(|(idx, _)| *idx);
             }
@@ -109,7 +109,7 @@ impl<'a> ProjectedFields<'a> {
 
         let requested = FieldMaskOps::resolve_struct_indices(table.dtype(), masks);
         if requested.iter().any(|idx| !covered.contains(idx)) {
-            projection.singles = table.fields(masks)?;
+            projection.singles = table.field_plans(masks)?;
             projection.singles.retain(|(idx, _)| !covered.contains(idx));
         }
         if covered.len() + projection.singles.len() != requested.len()
@@ -128,11 +128,11 @@ impl<'a> ProjectedFields<'a> {
         let name = self
             .schema
             .field_name(index)
-            .ok_or_else(|| vortex_err!("FieldTable index {index} out of bounds"))?;
+            .ok_or_else(|| vortex_err!("FieldSource index {index} out of bounds"))?;
         let field = Field::Name(name.clone());
         let masks = FieldMaskOps::step(self.masks, &field);
         if masks.is_empty() {
-            vortex_bail!("FieldTable returned unrequested field {index}");
+            vortex_bail!("FieldSource returned unrequested field {index}");
         }
         let path = self.path.map(|p| p.clone().push(field));
         let slot = self.program.and_then(|program| {

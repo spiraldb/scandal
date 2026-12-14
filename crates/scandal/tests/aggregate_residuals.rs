@@ -19,11 +19,11 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use scandal::compile::ScanProgram;
 use scandal::io::IoRequest;
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{AccumulatorSet, Scan, ScanOrder, WorkerProgress};
+use scandal::operator::scan::{AccumulatorSet, Scan, ScanOrder, ScanWorkerProgress};
 use scandal::plan::{
-    AggRequest, AggregateFnRef, AggregateFnVTableExt, FieldId, FieldMask, FieldMaskOps, FieldTable,
-    LeafDecodeContext, LeafNode, NodeIo, NumericalAggregateOpts, Plan, ReadBuffers, RowSet,
-    ZoneBounds, ZoneSelection, ZoneSource,
+    AggRequest, AggregateFnRef, AggregateFnVTableExt, DecodeCx, FieldId, FieldMask, FieldMaskOps,
+    FieldSource, IoCx, LeafNode, NumericalAggregateOpts, Plan, ReadBuffers, RowSet, ZoneBounds,
+    ZoneSelection, ZoneSource,
 };
 
 #[derive(Debug)]
@@ -74,7 +74,7 @@ impl LeafNode for Column {
         &self,
         rows: &RowSet,
         _: &ReadBuffers,
-        _: &mut LeafDecodeContext<'_>,
+        _: &mut DecodeCx<'_>,
     ) -> VortexResult<ArrayRef> {
         self.decoded
             .lock()
@@ -92,12 +92,12 @@ struct Fields {
     columns: [Arc<Plan>; 2],
 }
 
-impl FieldTable for Fields {
+impl FieldSource for Fields {
     fn dtype(&self) -> &DType {
         &self.dtype
     }
 
-    fn fields(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
+    fn field_plans(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
         Ok(FieldMaskOps::resolve_struct_indices(&self.dtype, masks)
             .into_iter()
             .map(|i| (i, Arc::clone(&self.columns[i])))
@@ -135,7 +135,7 @@ impl ZoneSource for Facts {
         &'a self,
         requests: &'a [AggRequest],
         zones: &'a ZoneSelection,
-        _: &'a mut NodeIo<'_>,
+        _: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Vec<Option<Scalar>>>>> {
         Box::pin(async move {
             let mut columns = Vec::new();
@@ -235,7 +235,7 @@ fn run_aggregates(plan: Arc<Plan>, query: ScanProgram) -> VortexResult<Vec<Scala
     )?;
     let mut worker = scan.worker();
     for _ in 0..256 {
-        if matches!(worker.step()?, WorkerProgress::Done) {
+        if matches!(worker.step()?, ScanWorkerProgress::Done) {
             return worker.take_accumulators()?.finish();
         }
     }
@@ -281,7 +281,7 @@ fn partial_windows_follow_each_measures_own_residual_selection() -> VortexResult
     let mut batches = 0;
     loop {
         match worker.step()? {
-            WorkerProgress::Batch(batch) => {
+            ScanWorkerProgress::Batch(batch) => {
                 let row = batch.execute_scalar(0, &mut ctx)?;
                 for slot in 0..3 {
                     let value = row
@@ -292,8 +292,8 @@ fn partial_windows_follow_each_measures_own_residual_selection() -> VortexResult
                 }
                 batches += 1;
             }
-            WorkerProgress::Yield => {}
-            WorkerProgress::Done => break,
+            ScanWorkerProgress::Yield => {}
+            ScanWorkerProgress::Done => break,
             _ => vortex_bail!("unexpected I/O"),
         }
     }
@@ -440,7 +440,7 @@ impl ZoneSource for PairSums {
         &'a self,
         request: &'a AggRequest,
         zones: &'a ZoneSelection,
-        _: &'a mut NodeIo<'_>,
+        _: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
         Box::pin(async move {
             zones

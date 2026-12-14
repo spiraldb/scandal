@@ -3,7 +3,7 @@ mod faults;
 mod progress;
 mod shared;
 use super::*;
-use crate::scan::{WorkerExecutor, WorkerProgress};
+use crate::scan::{ScanWorkerProgress, WorkerExecutor};
 use crate::sync::WaitQueue;
 use crate::{HostMemoryAccountant, SegmentBudget};
 use std::task::{Wake, Waker};
@@ -37,9 +37,6 @@ impl LazyNode for OpenChild {
     fn dtype(&self) -> &DType {
         self.0.dtype()
     }
-    fn layout(&self) -> LazyLayout<'_> {
-        LazyLayout::Opaque
-    }
     fn estimated_physical_rows(&self) -> u64 {
         1
     }
@@ -49,12 +46,12 @@ impl LazyNode for OpenChild {
     fn expand<'a>(
         &'a self,
         _: &'a ExpansionRequest,
-        io: &'a mut NodeIo<'_>,
+        io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         Box::pin(async move {
             let child = io.child_scope();
             let mut session = child.session();
-            NodeIo::new(&child, &mut session).fetch([self.1]).await?;
+            IoCx::new(&child, &mut session).fetch([self.1]).await?;
             Ok(self.0.clone())
         })
     }
@@ -84,13 +81,13 @@ fn a_nested_wait_belongs_only_to_the_live_pull_after_handoff() -> VortexResult<(
         if buffered {
             assert!(matches!(
                 owner.drive(&mut ctx, &mut Buffered)?,
-                WorkerProgress::Blocked(_)
+                ScanWorkerProgress::Blocked(_)
             ));
         } else {
-            assert!(matches!(owner.step()?, WorkerProgress::Blocked(_)));
+            assert!(matches!(owner.step()?, ScanWorkerProgress::Blocked(_)));
             owner.pause();
         }
-        assert!(matches!(peer.step()?, WorkerProgress::Blocked(_)));
+        assert!(matches!(peer.step()?, ScanWorkerProgress::Blocked(_)));
         for _ in 0..3 {
             assert_eq!(io.issue_reads(None, 1).len(), 0);
             assert_eq!(io.resource_snapshot().queued_logical_reads, 1);
@@ -98,7 +95,7 @@ fn a_nested_wait_belongs_only_to_the_live_pull_after_handoff() -> VortexResult<(
         drop(owner);
         assert_eq!(io.issue_reads(None, 1).len(), 0);
         assert_eq!(io.resource_snapshot().queued_logical_reads, 1);
-        let WorkerProgress::Blocked(wait) = peer.step()? else {
+        let ScanWorkerProgress::Blocked(wait) = peer.step()? else {
             panic!("lost nested wait")
         };
         if release {
@@ -110,8 +107,8 @@ fn a_nested_wait_belongs_only_to_the_live_pull_after_handoff() -> VortexResult<(
                 None,
             )));
             assert!(wait.has_advanced());
-            assert!(matches!(peer.step()?, WorkerProgress::Batch(_)));
-            assert!(matches!(peer.step()?, WorkerProgress::Done));
+            assert!(matches!(peer.step()?, ScanWorkerProgress::Batch(_)));
+            assert!(matches!(peer.step()?, ScanWorkerProgress::Done));
         } else {
             assert_eq!(io.issue_reads(None, 1).len(), 0);
             assert!(wait.has_advanced());
@@ -146,7 +143,7 @@ impl LeafNode for Export {
         &self,
         _: &RowSet,
         bufs: &ReadBuffers,
-        _: &mut LeafDecodeContext<'_>,
+        _: &mut DecodeCx<'_>,
     ) -> VortexResult<ArrayRef> {
         let bytes = bufs.get(&self.0).unwrap().as_host().clone();
         Ok(PrimitiveArray::new(bytes, Validity::NonNullable).into_array())
@@ -176,7 +173,7 @@ fn metadata_can_overlap_output_but_cannot_fail_while_output_owns_the_grant() -> 
         let scan =
             Scan::builder_with_scheduler(root, request, io.clone(), ScanOrder::RowOrdered)?.start();
         let mut worker = scan.worker();
-        assert!(matches!(worker.step()?, WorkerProgress::Blocked(_)));
+        assert!(matches!(worker.step()?, ScanWorkerProgress::Blocked(_)));
         let (read, ack) = io
             .issue_reads(Some(worker.session_id()), 1)
             .next()
@@ -189,7 +186,7 @@ fn metadata_can_overlap_output_but_cannot_fail_while_output_owns_the_grant() -> 
             ))
         };
         ack.complete(complete());
-        let WorkerProgress::Batch(first) = worker.step()? else {
+        let ScanWorkerProgress::Batch(first) = worker.step()? else {
             panic!("expected first output")
         };
         assert_eq!(first.len(), 4);
@@ -214,8 +211,8 @@ fn metadata_can_overlap_output_but_cannot_fail_while_output_owns_the_grant() -> 
         );
         ack.complete(complete());
         drop(held);
-        assert!(matches!(worker.step()?,WorkerProgress::Batch(a) if a.len()==1));
-        assert!(matches!(worker.step()?, WorkerProgress::Done));
+        assert!(matches!(worker.step()?,ScanWorkerProgress::Batch(a) if a.len()==1));
+        assert!(matches!(worker.step()?, ScanWorkerProgress::Done));
         assert_eq!(ceiling.0.load(Ordering::SeqCst), 0);
     }
     Ok(())
@@ -234,7 +231,7 @@ impl ZoneSource for ColdZone {
         &'a self,
         _: &'a BoundExpression,
         _: &'a ZoneBounds,
-        io: &'a mut NodeIo<'_>,
+        io: &'a mut IoCx<'_>,
         _: &'a mut ExecutionCtx,
     ) -> Option<BoxFuture<'a, VortexResult<Option<Mask>>>> {
         Some(Box::pin(async move {
@@ -289,7 +286,7 @@ fn cold_element_proofs_resume_without_restarting_or_borrowing_a_buffered_pull() 
         .unwrap();
     assert!(matches!(
         worker.drive(&mut ctx, &mut Buffered)?,
-        WorkerProgress::Blocked(_)
+        ScanWorkerProgress::Blocked(_)
     ));
     assert_eq!(driver.1.load(Ordering::SeqCst), 1);
     assert_eq!(io.resource_snapshot().queued_logical_reads, 1);
@@ -301,7 +298,7 @@ fn cold_element_proofs_resume_without_restarting_or_borrowing_a_buffered_pull() 
         BufferHandle::new_host(ByteBuffer::full(1, 4)),
         None,
     )));
-    assert!(matches!(worker.step()?, WorkerProgress::Done));
+    assert!(matches!(worker.step()?, ScanWorkerProgress::Done));
     assert_eq!(proof.1.load(Ordering::SeqCst), 1);
     assert_eq!(reads.load(Ordering::SeqCst), 0);
     assert_eq!(decodes.load(Ordering::SeqCst), 0);
@@ -333,14 +330,14 @@ fn dormant_claims_preserve_one_discovery_across_worker_turnover() -> VortexResul
             );
             let pending = scan.acquire_lease();
             let mut owner = scan.try_worker(1).unwrap();
-            assert!(matches!(owner.step()?, WorkerProgress::Blocked(_)));
+            assert!(matches!(owner.step()?, ScanWorkerProgress::Blocked(_)));
             assert!(scan.try_worker(1).is_none());
             let dispatch = || io.issue_reads(None, 1).next().expect("missing footer").1;
             let ack = issued.then(dispatch);
             drop(owner);
             for _ in 0..8 {
                 let mut peer = scan.try_worker(1).expect("capacity returned");
-                assert!(matches!(peer.step()?, WorkerProgress::Blocked(_)));
+                assert!(matches!(peer.step()?, ScanWorkerProgress::Blocked(_)));
             }
             assert_eq!(
                 io.resource_snapshot().queued_logical_reads,
@@ -359,14 +356,16 @@ fn dormant_claims_preserve_one_discovery_across_worker_turnover() -> VortexResul
                 )));
             }
             if let Some(worker) = &mut replacement {
-                assert!(matches!(worker.step()?, WorkerProgress::Batch(array) if array.len()==1));
-                assert!(matches!(worker.step()?, WorkerProgress::Done));
+                assert!(
+                    matches!(worker.step()?, ScanWorkerProgress::Batch(array) if array.len()==1)
+                );
+                assert!(matches!(worker.step()?, ScanWorkerProgress::Done));
             }
             drop(replacement);
             assert!(!io.has_pending_io());
             assert_eq!(io.in_flight_bytes(), 0);
             assert_eq!(ceiling.0.load(Ordering::SeqCst), 0);
-            assert_eq!(scan.resource_snapshot().active_file_permits, 0);
+            assert_eq!(scan.resource_snapshot().active_expansion_permits, 0);
             assert_eq!(scan.is_cancelled(), !resume);
         }
     }

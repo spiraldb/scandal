@@ -7,10 +7,10 @@ use vortex_array::dtype::{DType, PType};
 use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 
-use crate::format::LayoutDemand;
+use crate::format::SubtreeDemand;
 use crate::operator::scan::ScanRequest;
 use crate::plan::{
-    ConstantEvidenceSource, ConstantLeaf, FieldId, FieldMask, FieldPath, FieldTable,
+    ConstantEvidenceSource, ConstantLeaf, FieldId, FieldMask, FieldPath, FieldSource,
     PartitionRowIndex, PartitionSource, Plan, ReadPreview, RowSet, ShareId, col, eq, lit,
 };
 
@@ -59,7 +59,11 @@ impl PartitionSource for File {
         &self.dtype
     }
 
-    fn materialize(&self, idx: usize, demand: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
+    fn partition_plan(
+        &self,
+        idx: usize,
+        demand: Option<&SubtreeDemand>,
+    ) -> VortexResult<Arc<Plan>> {
         if idx == 1 {
             let demand = demand.unwrap();
             let masks = demand.field_masks();
@@ -75,7 +79,7 @@ impl PartitionSource for File {
                 demand.row_predicates()[0].expression,
                 eq(col("flag"), lit(true)).bind(&self.dtype)?
             );
-            assert_eq!(demand.output(), &crate::plan::LayoutOutput::Inputs);
+            assert_eq!(demand.output(), &crate::plan::SubtreeOutput::Inputs);
         }
         self.opened.fetch_add(1, Ordering::Relaxed);
         let data = Arc::new(Plan::Struct {
@@ -91,7 +95,7 @@ impl PartitionRowIndex for File {
         8
     }
 
-    fn child_row_range(&self, idx: usize) -> Range<u64> {
+    fn partition_row_range(&self, idx: usize) -> Range<u64> {
         if idx == 0 { 0..4 } else { 4..8 }
     }
 }
@@ -99,7 +103,7 @@ impl PartitionRowIndex for File {
 #[derive(Debug)]
 struct Columns(DType);
 
-impl FieldTable for Columns {
+impl FieldSource for Columns {
     fn dtype(&self) -> &DType {
         &self.0
     }
@@ -111,7 +115,7 @@ impl FieldTable for Columns {
         Some(ReadPreview::Estimate(Vec::new()))
     }
 
-    fn fields(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
+    fn field_plans(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
         assert_eq!(
             masks,
             &[subfield(), FieldMask::Exact(FieldPath::from_name("key"))]
@@ -151,7 +155,7 @@ fn adapts_only_requested_partitions_and_preserves_projected_subfields() -> Vorte
     });
     let projected = projection.apply(&Plan::from_partition_source(file.clone()))?;
     assert_eq!(file.opened.load(Ordering::Relaxed), 0);
-    let Plan::RowSequence(sequence) = projected.as_ref() else {
+    let Plan::Concat(sequence) = projected.as_ref() else {
         panic!()
     };
     let masks = [
@@ -167,7 +171,7 @@ fn adapts_only_requested_partitions_and_preserves_projected_subfields() -> Vorte
         .for_expansion(crate::compile::EvidenceEvaluator::default_session())
         .for_window(&table)
         .demand_for(&table);
-    let partition = sequence.materialize(1, Some(&demand))?;
+    let partition = sequence.partition_plan(1, Some(&demand))?;
     assert_eq!(file.opened.load(Ordering::Relaxed), 1);
     assert_eq!(partition.dtype(), &table);
     let Plan::Struct { fields, .. } = partition.as_ref() else {
@@ -183,7 +187,7 @@ fn adapts_only_requested_partitions_and_preserves_projected_subfields() -> Vorte
         Some(ReadPreview::Exact(reads)) if reads.is_empty()
     ));
     assert!(fields.preview_reads(FieldId(2), 3, &rows).is_none());
-    let plans = fields.fields(&[
+    let plans = fields.field_plans(&[
         subfield(),
         FieldMask::Exact(FieldPath::from_name("added")),
         FieldMask::Exact(FieldPath::from_name("key")),
@@ -200,6 +204,6 @@ fn adapts_only_requested_partitions_and_preserves_projected_subfields() -> Vorte
     assert_eq!(codes.estimated_physical_rows(), 4);
     assert_eq!(values.estimated_physical_rows(), 1);
     assert_eq!(values.dtype(), &DType::Primitive(PType::I64, Nullable));
-    assert!(sequence.materialize(0, None).is_err());
+    assert!(sequence.partition_plan(0, None).is_err());
     Ok(())
 }

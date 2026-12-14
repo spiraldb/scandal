@@ -198,7 +198,7 @@ impl ScanWorker {
                     let f_masks = conjunct.filter_cols.to_field_masks(fields.dtype());
                     let sf_opt = fields.dtype().as_struct_fields_opt();
                     let resolved: Vec<(FieldId, Arc<Plan>, Vec<FieldMask>)> = fields
-                        .fields(&f_masks)?
+                        .field_plans(&f_masks)?
                         .into_iter()
                         .map(|(idx, p)| {
                             let child_masks = match sf_opt.and_then(|sf| sf.field_name(idx)) {

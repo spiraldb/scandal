@@ -61,7 +61,7 @@ impl ScanWorker {
         }
         // Only a lazy head was admitted as an open. Wrappers may reveal
         // one, in which case it must compete for open capacity.
-        let admitted_open = matches!(subtree.plan.execution_data().as_ref(), Plan::Lazy(_));
+        let admitted_expansion = matches!(subtree.plan.execution_data().as_ref(), Plan::Lazy(_));
         for _ in 0..dispatch::PLANNING_QUANTUM {
             if subtree.plan.is_proven_empty() {
                 self.registration.output.retire_if_placed(range);
@@ -81,7 +81,7 @@ impl ScanWorker {
                     self.registration.output.retire_if_placed(range);
                     return Ok(());
                 }
-                Plan::RowSequence(sequence) => {
+                Plan::Concat(sequence) => {
                     if sequence.partition_count() == 0 {
                         if range.is_some_and(|rows| !rows.is_empty()) {
                             vortex_error::vortex_bail!(
@@ -124,7 +124,7 @@ impl ScanWorker {
                         self.registration.output.retire_if_placed(range);
                         return Ok(());
                     }
-                    subtree.subtree_context.query_restricted = true;
+                    subtree.subtree_context.request_restricted = true;
                     subtree.plan = Arc::clone(data);
                 }
                 Plan::Deleted { data, deletes } => {
@@ -222,9 +222,9 @@ impl ScanWorker {
                         }
                     }
                 }
-                Plan::Lazy(_) if !admitted_open => break,
+                Plan::Lazy(_) if !admitted_expansion => break,
                 Plan::Lazy(lazy) => {
-                    return self.open_subtree(subtree, discovery_guard, lazy, ahead);
+                    return self.expand_subtree(subtree, discovery_guard, lazy, ahead);
                 }
                 Plan::Struct { .. }
                 | Plan::Leaf(_)
@@ -239,7 +239,7 @@ impl ScanWorker {
         Ok(())
     }
 
-    fn open_subtree(
+    fn expand_subtree(
         &mut self,
         mut subtree: PendingSubtree,
         discovery_guard: DiscoveryGuard,
@@ -249,12 +249,12 @@ impl ScanWorker {
         let pending_deletes = self.planner.request.deletes().is_some() && self.is_lazy_root(lazy);
         let range = subtree.subtree_context.row_placement.delivery_row_range();
         let whole = subtree.selection.is_none();
-        if !pending_deletes && matches!(lazy.layout(), crate::plan::LazyLayout::Descriptor(_)) {
+        if !pending_deletes && lazy.metadata_source().is_some() {
             // A descriptor can reject the subtree before a required open.
             // Speculation does not bind the subtree request or commit a proof.
             let speculative = whole
                 && ahead
-                && subtree.subtree_context.resources.file_permit.is_none()
+                && subtree.subtree_context.resources.expansion_permit.is_none()
                 && self.registration.output.order_buffer().is_none();
             if !speculative {
                 let subtree_request = self.planner.subtree_request(
@@ -270,7 +270,7 @@ impl ScanWorker {
                     return Ok(());
                 }
             }
-            let (step, task) = self.open_metadata(lazy.clone(), speculative);
+            let (step, task) = self.load_metadata(lazy.clone(), speculative);
             self.poll_pending_node_slot(
                 PendingNodeTask::Lazy {
                     subtree,
@@ -359,13 +359,20 @@ impl ScanWorker {
             self.registration.output.retire_if_placed(range);
             return Ok(());
         }
-        if !pending_deletes && let Some(files) = Self::directory(lazy.as_ref())? {
+        if !pending_deletes && let Some(resident) = lazy.resident_plan() {
+            if resident.dtype() != lazy.dtype() {
+                vortex_error::vortex_bail!(
+                    "resident plan changed its declared type from {} to {}",
+                    lazy.dtype(),
+                    resident.dtype()
+                );
+            }
             subtree
                 .subtree_context
                 .row_placement
-                .check_discovery(&subtree.plan, files)?;
-            subtree.opened(true);
-            subtree.plan = files.clone();
+                .check_discovery(&subtree.plan, resident)?;
+            subtree.expanded(crate::plan::ExpansionScope::Container);
+            subtree.plan = resident.clone();
             self.resolve_row_placement(
                 &mut subtree.subtree_context,
                 subtree.selection.is_some(),
@@ -410,7 +417,10 @@ impl ScanWorker {
                 subtree,
                 discovery_guard,
                 task,
-                step: OpenStep::Expand(cache),
+                step: ExpansionStep::Expand {
+                    scope: lazy.expansion_scope(),
+                    cache,
+                },
             },
             0,
         )?;

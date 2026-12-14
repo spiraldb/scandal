@@ -24,8 +24,8 @@ use scandal::io::{
     ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, PhysicalReadResult,
 };
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
-use scandal::plan::{ColMask, Expression, NodeIo, col, eq, gt_eq, lit};
+use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
+use scandal::plan::{ColMask, Expression, IoCx, col, eq, gt_eq, lit};
 use vortex_array::buffer::BufferHandle;
 use vortex_arrow::ExecuteArrowExt;
 use vortex_buffer::ByteBuffer;
@@ -99,7 +99,7 @@ fn read_with_scandal(
     let io_scope = scheduler.scope();
     let mut io_session = io_scope.session();
     let plan = {
-        let mut node_io = NodeIo::new(&io_scope, &mut io_session);
+        let mut node_io = IoCx::new(&io_scope, &mut io_session);
         let builder = ParquetPlanBuilder::new(session, obj_id);
         let all = ColMask::all();
         let mut fut = Box::pin(builder.open_pruned(len, &all, &[], &mut node_io));
@@ -121,7 +121,7 @@ fn read_with_scandal(
     let mut done = false;
     for _ in 0..10_000 {
         match w.step()? {
-            WorkerProgress::Batch(arr) => {
+            ScanWorkerProgress::Batch(arr) => {
                 let mut ctx = vortex_array::ExecutionCtx::new(VortexSession::empty());
                 let arrow = arr.execute_arrow(None, &mut ctx)?;
                 let st = arrow
@@ -130,17 +130,17 @@ fn read_with_scandal(
                     .ok_or_else(|| vortex_err!("expected StructArray"))?;
                 batches.push(RecordBatch::from(st));
             }
-            WorkerProgress::Done => {
+            ScanWorkerProgress::Done => {
                 done = true;
                 break;
             }
-            WorkerProgress::Yield | WorkerProgress::Blocked(_) => {}
+            ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => {}
         }
         drive_scheduler(&scheduler, obj_id, bytes);
     }
     assert!(
         done,
-        "Scan did not reach WorkerProgress::Done within 10_000 steps"
+        "Scan did not reach ScanWorkerProgress::Done within 10_000 steps"
     );
     if batches.is_empty() {
         Ok(None)

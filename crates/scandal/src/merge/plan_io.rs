@@ -14,8 +14,7 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use crate::kernel::{ProbeKey, SortOrder, ZoneKeySpan};
 use crate::morsel::{CanonicalSlots, ColumnCache};
 use crate::plan::{
-    ColMask, FieldId, FieldMask, IoRequest, LeafDecodeContext, Plan, PreloadedDeletes, ReadBuffers,
-    RowSet,
+    ColMask, DecodeCx, FieldId, FieldMask, IoRequest, Plan, PreloadedDeletes, ReadBuffers, RowSet,
 };
 
 /// `Plan` inspection, `IoRequest` collection, and direct leaf-chunk decoding for `Merge`.
@@ -101,7 +100,7 @@ impl MergePlanIo {
                     Self::collect_plan_reads(&val_plan, rows, &all, true, out)?;
                 }
                 let masks = cols.to_field_masks(fields.dtype());
-                for (_, child) in fields.fields(&masks)? {
+                for (_, child) in fields.field_plans(&masks)? {
                     Self::collect_plan_reads(&child, rows, &all, true, out)?;
                 }
             }
@@ -131,10 +130,10 @@ impl MergePlanIo {
                 let elem_rows = RowSet::from_range(0..Self::physical_count(elements)?);
                 Self::collect_plan_reads(elements, &elem_rows, &all, true, out)?;
             }
-            Plan::RowSequence(seq) => {
+            Plan::Concat(seq) => {
                 for part in seq.selected(rows) {
                     let part = part?;
-                    let child = part.materialize(None)?;
+                    let child = part.partition_plan(None)?;
                     Self::collect_plan_reads(
                         &child,
                         &part.local_rows,
@@ -196,7 +195,7 @@ impl MergePlanIo {
             ),
             Plan::Struct { fields, .. } => {
                 let masks = col_mask.to_field_masks(fields.dtype());
-                let projected = fields.fields(&masks)?;
+                let projected = fields.field_plans(&masks)?;
                 for (idx, child) in projected {
                     if let Some(pos) = proj_fids.iter().position(|f| f.0 == idx) {
                         Self::decode_scalar_col_chunks(
@@ -211,12 +210,12 @@ impl MergePlanIo {
                 }
                 Ok(())
             }
-            Plan::RowSequence(seq) => {
+            Plan::Concat(seq) => {
                 for part in seq.selected(rows) {
                     let part = part?;
                     // A format cache key is local to its physical partition.
                     col_cache.clear();
-                    let child = part.materialize(None)?;
+                    let child = part.partition_plan(None)?;
                     Self::decode_projected_col_chunks(
                         &child,
                         &part.local_rows,
@@ -278,7 +277,7 @@ impl MergePlanIo {
         }
         match plan {
             Plan::Leaf(leaf) => {
-                let mut cx = LeafDecodeContext::new(canonical_slots, col_cache);
+                let mut cx = DecodeCx::new(canonical_slots, col_cache);
                 out_chunks.push(leaf.decode(rows, bufs, &mut cx)?);
                 Ok(())
             }
@@ -337,7 +336,7 @@ impl MergePlanIo {
                     vortex_bail!("Nested Plan::Struct missing StructFields");
                 };
                 let all_masks = [FieldMask::All];
-                let field_plans = fields.fields(&all_masks)?;
+                let field_plans = fields.field_plans(&all_masks)?;
                 let mut col_arrays = Vec::with_capacity(field_plans.len());
                 let mut names = Vec::with_capacity(field_plans.len());
                 for (f_idx, f_plan) in field_plans {
@@ -465,12 +464,12 @@ impl MergePlanIo {
                 }
                 Ok(())
             }
-            Plan::RowSequence(seq) => {
+            Plan::Concat(seq) => {
                 for part in seq.selected(rows) {
                     let part = part?;
                     // A format cache key is local to its physical partition.
                     col_cache.clear();
-                    let child = part.materialize(None)?;
+                    let child = part.partition_plan(None)?;
                     Self::decode_scalar_col_chunks(
                         &child,
                         &part.local_rows,
@@ -529,14 +528,14 @@ impl MergePlanIo {
                 };
                 Ok(Some(arr.execute::<BoolArray>(exec_ctx)?))
             }
-            Plan::RowSequence(seq) => {
+            Plan::Concat(seq) => {
                 let mut parts = Vec::new();
                 let mut saw_validity = false;
                 for part in seq.selected(rows) {
                     let part = part?;
                     // A format cache key is local to its physical partition.
                     col_cache.clear();
-                    let child = part.materialize(None)?;
+                    let child = part.partition_plan(None)?;
                     if let Some(b) = Self::decode_struct_validity(
                         &child,
                         &part.local_rows,

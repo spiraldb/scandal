@@ -16,8 +16,8 @@ use scandal::operator::scan::{
     EvidenceEvent, EvidencePolicy, Scan, ScanOptions, ScanOrder, WorkerStep,
 };
 use scandal::plan::{
-    BoundExpression, EvidenceCost, FieldId, FieldMask, FieldMaskOps, FieldTable, IndexEvidence,
-    NodeIo, Plan, RowSet, SecondaryIndex, and, col, gt, lit, not_eq, root,
+    BoundExpression, EvidenceCost, FieldId, FieldMask, FieldMaskOps, FieldSource, IndexEvidence,
+    IoCx, Plan, RowSet, SecondaryIndex, and, col, gt, lit, not_eq, root,
 };
 use vortex_array::ExecutionCtx;
 use vortex_array::arrays::PrimitiveArray;
@@ -57,7 +57,7 @@ impl SecondaryIndex for TwoIndexes {
         &'a self,
         predicate: &'a BoundExpression,
         rows: Range<u64>,
-        io: &'a mut NodeIo<'_>,
+        io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {
         let positive = predicate == &self.positive;
         let target = if positive {
@@ -193,16 +193,16 @@ struct TwoKeys {
     lowerings: Arc<AtomicUsize>,
 }
 
-impl FieldTable for TwoKeys {
+impl FieldSource for TwoKeys {
     fn dtype(&self) -> &DType {
         &self.dtype
     }
 
-    fn resident_field(&self, field: FieldId) -> Option<Arc<Plan>> {
+    fn resident_field_plan(&self, field: FieldId) -> Option<Arc<Plan>> {
         Some(Arc::clone(&self.keys[field.0]))
     }
 
-    fn fields(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
+    fn field_plans(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
         self.lowerings.fetch_add(1, Ordering::Relaxed);
         Ok(FieldMaskOps::resolve_struct_indices(&self.dtype, masks)
             .into_iter()

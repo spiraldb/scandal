@@ -32,8 +32,8 @@ pub enum WorkSource {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SchedulingStopReason {
     NoCandidate,
-    /// The worker reached its pending-open target or the scan ran out of file permits.
-    FileCapacity,
+    /// The worker reached its pending-open target or the scan ran out of expansion permits.
+    ExpansionCapacity,
     OrderedHead,
     ReductionOrder,
     ReadyCompute,
@@ -60,9 +60,9 @@ pub(in crate::scan) enum SchedulingPurpose {
 pub(in crate::scan) struct PipelineOccupancy {
     pub tasks: DequeSummary,
     /// Includes cache lookups that can lead to a lazy open.
-    pub pending_opens: usize,
+    pub pending_expansions: usize,
     /// Subset of pending opens for metadata or prefetch.
-    pub pending_metadata_opens: usize,
+    pub pending_metadata_loads: usize,
 }
 
 impl PipelineOccupancy {
@@ -79,16 +79,16 @@ impl PipelineOccupancy {
 pub(in crate::scan) struct WorkerCapacity {
     pub headroom_bytes: usize,
     pub fair_share_bytes: usize,
-    pub file_slots: usize,
+    pub expansion_slots: usize,
 }
 
-/// A turn grants payload and file capacity separately. A rejected
+/// A turn grants payload and expansion capacity separately. A rejected
 /// payload still leaves a possible metadata offer for the same subtree.
 #[derive(Clone, Copy, Debug)]
 pub(in crate::scan) struct SchedulingDecision {
     demand: TraversalConstraints,
     payload: Result<SchedulingPurpose, SchedulingStopReason>,
-    pub file: Result<(), SchedulingStopReason>,
+    pub expansion: Result<(), SchedulingStopReason>,
 }
 
 impl SchedulingDecision {
@@ -96,7 +96,7 @@ impl SchedulingDecision {
         Self {
             demand,
             payload: Ok(Demand),
-            file: Ok(()),
+            expansion: Ok(()),
         }
     }
 
@@ -120,12 +120,12 @@ impl SchedulingDecision {
         Self {
             demand,
             payload: Err(stop),
-            file: Err(stop),
+            expansion: Err(stop),
         }
     }
 
     fn has_open_slot(self) -> bool {
-        self.file != Err(SchedulingStopReason::FileCapacity)
+        self.expansion != Err(SchedulingStopReason::ExpansionCapacity)
     }
 
     pub fn fallback(self) -> SchedulingStopReason {
@@ -142,12 +142,12 @@ impl SchedulingDecision {
                 || (self.payload != Ok(Demand) && self.demand.feedback != Feedback::None))
         {
             return self
-                .file
+                .expansion
                 .map(|()| Metadata)
                 .map_err(|reason| self.payload.err().unwrap_or(reason));
         }
         if source == Discovery && !self.has_open_slot() {
-            return Err(SchedulingStopReason::FileCapacity);
+            return Err(SchedulingStopReason::ExpansionCapacity);
         }
         self.payload
     }
@@ -157,7 +157,7 @@ impl SchedulingDecision {
             Demand => Ok(()),
             _ if step == SubtreeStep::RetryOpen => Err(SchedulingStopReason::AwaitFeedback),
             _ if !self.has_open_slot() && step == SubtreeStep::Expand => {
-                Err(SchedulingStopReason::FileCapacity)
+                Err(SchedulingStopReason::ExpansionCapacity)
             }
             Overlap if self.demand.feedback.can_skip(step) => {
                 Err(SchedulingStopReason::AwaitFeedback)
@@ -262,23 +262,27 @@ impl WorkerScheduler {
             return Err(SchedulingStopReason::ReadyCompute);
         }
         let fair_share_bytes = capacity.fair_share_bytes;
-        let file = DiscoveryLimits::new(capacity.file_slots, fair_share_bytes)
-            .check(pipeline.pending_opens, retained_bytes, MIN_PENDING_BYTES)
+        let expansion = DiscoveryLimits::new(capacity.expansion_slots, fair_share_bytes)
+            .check(
+                pipeline.pending_expansions,
+                retained_bytes,
+                MIN_PENDING_BYTES,
+            )
             .map_err(|limit| match limit {
-                DiscoveryLimit::FileSlots => SchedulingStopReason::FileCapacity,
+                DiscoveryLimit::ExpansionSlots => SchedulingStopReason::ExpansionCapacity,
                 DiscoveryLimit::Bytes => SchedulingStopReason::Memory,
             });
         // An open cannot make progress on behalf of an unrelated ready
-        // subtree. A file permit gates the next open, never that subtree's demand.
-        let waiting = if demand.feedback == Feedback::None && capacity.file_slots > 1 {
-            pipeline.pending_opens
+        // subtree. A expansion permit gates the next open, never that subtree's demand.
+        let waiting = if demand.feedback == Feedback::None && capacity.expansion_slots > 1 {
+            pipeline.pending_expansions
         } else {
-            pipeline.pending_metadata_opens
+            pipeline.pending_metadata_loads
         };
         if pipeline.waiting_only_for(waiting) {
             return Ok(SchedulingDecision {
                 demand,
-                file,
+                expansion,
                 payload: Ok(FirstReady),
             });
         }
@@ -292,13 +296,13 @@ impl WorkerScheduler {
         }
         let payload = self.payload_window(pipeline, demand.limited, cold_filter);
         if let Err(stop) = payload
-            && (demand.prefix || file.is_err() || tasks.ready_count != 0)
+            && (demand.prefix || expansion.is_err() || tasks.ready_count != 0)
         {
             return Err(stop);
         }
         Ok(SchedulingDecision {
             demand,
-            file,
+            expansion,
             payload,
         })
     }
@@ -314,8 +318,8 @@ impl WorkerScheduler {
         // gets the current subtree and one successor before feedback.
         // Pending morsel evidence, cache and nested work may turn into
         // payload without another claim. Metadata opens have a separate allowance.
-        debug_assert!(pipeline.pending_opens <= pipeline.tasks.pending_count);
-        let pending = pipeline.tasks.pending_count - pipeline.pending_opens;
+        debug_assert!(pipeline.pending_expansions <= pipeline.tasks.pending_count);
+        let pending = pipeline.tasks.pending_count - pipeline.pending_expansions;
         let task_count = pending.saturating_add(pipeline.tasks.ready_count);
         if limited
             || !self.saw_payload
@@ -335,7 +339,7 @@ pub(in crate::scan) struct SchedulingTurn {
 }
 
 impl SchedulingTurn {
-    /// Share a finite local tail once no independent file is available.
+    /// Share a finite local tail once no independent expansion is available.
     pub fn local_share_used(
         &self,
         ordinal_count: usize,

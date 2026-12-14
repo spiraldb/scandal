@@ -77,8 +77,8 @@ use scandal::operator::merge::{
     Merge, MergeKey, MergeProgress, MergeState, MergeStats, PayloadCombineMode,
 };
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
-use scandal::plan::{ColMask, FieldId, NodeIo, Plan};
+use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
+use scandal::plan::{ColMask, FieldId, IoCx, Plan};
 
 const ZONE_ROWS: usize = 512;
 
@@ -223,7 +223,7 @@ fn open_vortex_runs_on_shared_scheduler(
             .with_initial_read_size(512)
             .with_target_morsel_rows(None);
         let mut fut = Box::pin(async {
-            let mut node_io = NodeIo::new(&scope, &mut io_sess);
+            let mut node_io = IoCx::new(&scope, &mut io_sess);
             builder.open_run(&mut node_io).await
         });
         let run = vx_block_on(|_h| async {
@@ -348,12 +348,12 @@ fn materialize_passthrough_for_oracle(
     let mut all_rows = Vec::new();
     loop {
         match w.step()? {
-            WorkerProgress::Batch(arr) => all_rows.extend(decode_lsm_rows(&arr, ctx)?),
-            WorkerProgress::Yield => {}
-            WorkerProgress::Blocked(_) => {
+            ScanWorkerProgress::Batch(arr) => all_rows.extend(decode_lsm_rows(&arr, ctx)?),
+            ScanWorkerProgress::Yield => {}
+            ScanWorkerProgress::Blocked(_) => {
                 let _ = pump_multi_object_scheduler(scheduler, objects);
             }
-            WorkerProgress::Done => break,
+            ScanWorkerProgress::Done => break,
         }
     }
     let start = usize::try_from(source_row_range.start).unwrap_or(0);
@@ -434,13 +434,13 @@ fn measure_full_3file_scan_io(
         let mut w = scan.worker();
         loop {
             match w.step()? {
-                WorkerProgress::Batch(_) | WorkerProgress::Yield => {}
-                WorkerProgress::Blocked(_) => {
+                ScanWorkerProgress::Batch(_) | ScanWorkerProgress::Yield => {}
+                ScanWorkerProgress::Blocked(_) => {
                     let m = pump_multi_object_scheduler(&scheduler, &obj_map);
                     total.gets += m.gets;
                     total.bytes += m.bytes;
                 }
-                WorkerProgress::Done => break,
+                ScanWorkerProgress::Done => break,
             }
         }
     }

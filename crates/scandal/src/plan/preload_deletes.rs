@@ -7,7 +7,7 @@ use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use vortex_error::VortexResult;
 
-use super::{DeleteSource, NodeIo, Plan, PreloadedDeletes, RowSequence, RowSet};
+use super::{DeleteSource, IoCx, PartitionSequence, Plan, PreloadedDeletes, RowSet};
 use crate::split::ResolvedDeleteSource;
 
 impl dyn DeleteSource {
@@ -15,7 +15,7 @@ impl dyn DeleteSource {
     pub(crate) async fn preload(
         self: &Arc<Self>,
         row_count: u64,
-        io: &mut NodeIo<'_>,
+        io: &mut IoCx<'_>,
     ) -> VortexResult<Arc<Self>> {
         match self.preloaded() {
             PreloadedDeletes::Lazy => {
@@ -36,11 +36,11 @@ impl Plan {
     /// when materialized.
     pub fn preload_deletes<'a>(
         self: &'a Arc<Self>,
-        io: &'a mut NodeIo<'_>,
+        io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Self>>> {
         async move {
             Ok(match self.as_ref() {
-                Self::RowSequence(RowSequence::Stored(children)) => {
+                Self::Concat(PartitionSequence::Stored(children)) => {
                     let mut preloaded = Vec::with_capacity(children.len());
                     for child in children {
                         preloaded.push(child.preload_deletes(io).await?);
@@ -87,11 +87,11 @@ mod tests {
     use vortex_error::VortexResult;
 
     use crate::compile::ScanProgram;
-    use crate::format::{LayoutRequirements, OrderedScanRequirement};
+    use crate::format::{OrderedScanRequirement, ScanRequirements};
     use crate::io::{IoLimits, IoScheduler};
     use crate::operator::scan::ScanRequest;
     use crate::plan::combinators::ConstantLeaf;
-    use crate::plan::{DeleteSource, FieldId, NodeIo, Plan, PreloadedDeletes, RowSet};
+    use crate::plan::{DeleteSource, FieldId, IoCx, Plan, PreloadedDeletes, RowSet};
 
     /// Deletes `deleted`, read only when asked.
     #[derive(Debug)]
@@ -104,7 +104,7 @@ mod tests {
         fn fetch_deleted<'a>(
             &'a self,
             surviving: &'a RowSet,
-            _io: &'a mut NodeIo<'_>,
+            _io: &'a mut IoCx<'_>,
         ) -> BoxFuture<'a, VortexResult<RowSet>> {
             self.fetches.fetch_add(1, Ordering::Relaxed);
             let deleted = surviving.intersect(&self.deleted);
@@ -124,10 +124,10 @@ mod tests {
         let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
         let scope = scheduler.scope();
         let mut session = scope.session();
-        let mut io = NodeIo::new(&scope, &mut session);
+        let mut io = IoCx::new(&scope, &mut session);
         for preload_deletes in [false, true] {
             let request = ScanRequest::from(Arc::clone(&program))
-                .with_requirements(LayoutRequirements {
+                .with_requirements(ScanRequirements {
                     ordered: Some(OrderedScanRequirement {
                         column: FieldId(0),
                         descending: false,
@@ -135,7 +135,7 @@ mod tests {
                         fine_zones: true,
                     }),
                     preload_deletes,
-                    ..LayoutRequirements::default()
+                    ..ScanRequirements::default()
                 })
                 .for_expansion(crate::compile::EvidenceEvaluator::default_session());
             let bound = request
@@ -192,7 +192,7 @@ mod tests {
         let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
         let scope = scheduler.scope();
         let mut session = scope.session();
-        let mut io = NodeIo::new(&scope, &mut session);
+        let mut io = IoCx::new(&scope, &mut session);
         let plan = plan
             .preload_deletes(&mut io)
             .now_or_never()

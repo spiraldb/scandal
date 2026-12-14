@@ -53,7 +53,7 @@ impl ScanWorker {
                         unreachable!()
                     };
                     let result = result.and_then(|plan| {
-                        if !matches!(step, OpenStep::Expand(_)) {
+                        if !matches!(step, ExpansionStep::Expand { .. }) {
                             subtree
                                 .subtree_context
                                 .row_placement
@@ -64,29 +64,32 @@ impl ScanWorker {
                             subtree.selection.is_some(),
                             &plan,
                         )?;
-                        let directory = matches!(
-                            subtree.plan.lazy_layout(),
-                            Some(crate::plan::LazyLayout::Directory)
-                        );
-                        subtree.opened(directory);
+                        // A metadata load continues the same expansion. Its permit
+                        // remains provisional until children are actually published.
+                        if let ExpansionStep::Expand { scope, .. } = &step {
+                            subtree.expanded(*scope);
+                        }
                         Ok(plan)
                     });
                     subtree.plan = match result {
-                        Err(_) if matches!(step, OpenStep::SpeculativeMetadata) => {
-                            self.registration.frontier.retry_open(subtree);
+                        Err(_) if matches!(step, ExpansionStep::SpeculativeMetadata) => {
+                            self.registration.frontier.retry_metadata_load(subtree);
                             return Ok(true);
                         }
                         result => result?,
                     };
                     if subtree.plan.is_proven_empty() {
-                        if let OpenStep::Expand(Some(meta)) = step {
+                        if let ExpansionStep::Expand {
+                            cache: Some(meta), ..
+                        } = step
+                        {
                             self.maybe_enqueue_empty_result_cache(meta);
                         }
                         self.registration.output.retire_if_placed(
                             subtree.subtree_context.row_placement.delivery_row_range(),
                         );
                     } else {
-                        if let OpenStep::Expand(meta) = step
+                        if let ExpansionStep::Expand { cache: meta, .. } = step
                             && subtree.plan.cache_identity().is_none()
                         {
                             subtree.cache = meta;

@@ -23,7 +23,7 @@ fn pruning_the_pioneer_releases_the_next_file_without_repolling() -> VortexResul
         let predicate = gt(root(), lit(0_i64)).bind(&dtype)?;
         let request = ScanRequest::new(Some(predicate), crate::plan::Emit::project_all(&dtype));
         let scan = Scan::builder(Plan::from_partitions(dtype, parts), request, mode)?
-            .with_options(ScanOptions::new().with_max_active_files_per_scan(1))
+            .with_options(ScanOptions::new().with_max_expansion_permits_per_scan(1))
             .start();
         let mut owner = scan.worker();
         let WorkerStep::Compute(head) = owner.poll()? else {
@@ -139,10 +139,10 @@ fn last_deque_removal_cannot_expose_an_empty_frontier_during_handoff() -> Vortex
     let mut rows = 0;
     for _ in 0..32 {
         match peer.step()? {
-            WorkerProgress::Batch(arr) => rows += arr.len(),
-            WorkerProgress::Yield => {}
-            WorkerProgress::Done => break,
-            WorkerProgress::Blocked(_) => panic!("lost completed batch"),
+            ScanWorkerProgress::Batch(arr) => rows += arr.len(),
+            ScanWorkerProgress::Yield => {}
+            ScanWorkerProgress::Done => break,
+            ScanWorkerProgress::Blocked(_) => panic!("lost completed batch"),
         }
     }
     assert_eq!(rows, 8);
@@ -152,9 +152,6 @@ fn last_deque_removal_cannot_expose_an_empty_frontier_during_handoff() -> Vortex
 #[derive(Debug)]
 struct BusyFile(Arc<Plan>, ReadTarget);
 impl LazyNode for BusyFile {
-    fn layout(&self) -> LazyLayout<'_> {
-        LazyLayout::Opaque
-    }
     fn has_exact_physical_rows(&self) -> bool {
         true
     }
@@ -167,7 +164,7 @@ impl LazyNode for BusyFile {
     fn expand<'a>(
         &'a self,
         _: &'a ExpansionRequest,
-        io: &'a mut NodeIo<'_>,
+        io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         let mut batch = io.submit_fetch([self.1], FetchPriority::Normal);
         let mut polls = 0;
@@ -211,11 +208,11 @@ fn self_waking_file_yields_to_its_io_driver() -> VortexResult<()> {
         panic!("cooperative poll should return a ready waiter")
     };
     assert!(waiter.has_advanced());
-    assert!(matches!(worker.step()?, WorkerProgress::Yield));
+    assert!(matches!(worker.step()?, ScanWorkerProgress::Yield));
     let mut ctx = ExecutionCtx::new(scan.session().clone());
     assert!(matches!(
         worker.drive(&mut ctx, &mut crate::scan::InlineExecutor)?,
-        WorkerProgress::Yield
+        ScanWorkerProgress::Yield
     ));
     let mut reads = Vec::new();
     assert_eq!(io.take_reads(1, &mut reads), 1);
@@ -226,8 +223,8 @@ fn self_waking_file_yields_to_its_io_driver() -> VortexResult<()> {
             None,
         )),
     );
-    assert!(matches!(worker.step()?, WorkerProgress::Batch(_)));
-    assert!(matches!(worker.step()?, WorkerProgress::Done));
+    assert!(matches!(worker.step()?, ScanWorkerProgress::Batch(_)));
+    assert!(matches!(worker.step()?, ScanWorkerProgress::Done));
     Ok(())
 }
 

@@ -12,7 +12,7 @@ use futures::future::BoxFuture;
 use scandal::format::{Directory, ExpansionRequest, FileFormat};
 use scandal::io::{IoLimits, IoScheduler, ObjectSpec};
 use scandal::operator::scan::ScanRequest;
-use scandal::plan::{LazyLayout, LazyNode, NodeIo, Plan};
+use scandal::plan::{IoCx, LazyNode, Plan};
 use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_error::VortexResult;
 
@@ -31,8 +31,8 @@ struct StubFormat(DType);
 struct StubFile(DType);
 
 impl LazyNode for StubFile {
-    fn layout(&self) -> LazyLayout<'_> {
-        LazyLayout::Opaque
+    fn accepts_root_deletes(&self) -> bool {
+        true
     }
 
     fn estimated_physical_rows(&self) -> u64 {
@@ -46,7 +46,7 @@ impl LazyNode for StubFile {
     fn expand<'a>(
         &'a self,
         _request: &'a ExpansionRequest,
-        _io: &'a mut NodeIo<'_>,
+        _io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         let plan = Arc::new(Plan::Empty {
             dtype: self.0.clone(),
@@ -67,7 +67,7 @@ impl FileFormat for StubFormat {
     fn open<'a>(
         &'a self,
         _object: &'a ObjectSpec,
-        _io: &'a mut NodeIo<'_>,
+        _io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>> {
         let file: Arc<dyn LazyNode> = Arc::new(StubFile(self.0.clone()));
         async move { Ok(file) }.boxed()
@@ -116,7 +116,7 @@ fn expand_files(bencher: Bencher<'_, '_>, files: usize) {
         .bench_local_values(|plan| {
             let scope = scheduler.scope();
             let mut session = scope.session();
-            let mut io = NodeIo::new(&scope, &mut session);
+            let mut io = IoCx::new(&scope, &mut session);
             plan.expand_files(&request, &mut io, 16)
                 .now_or_never()
                 .expect("stub files expand without waiting")

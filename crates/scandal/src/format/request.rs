@@ -21,8 +21,8 @@ use vortex_error::{VortexResult, vortex_bail};
 use super::IndexProbeCounters;
 use crate::compile::program::{PartialMergeOrder, ResidualConjuncts};
 use crate::compile::{CompiledConjunct, ScanProgram};
-use crate::format::LayoutDemand;
-use crate::plan::{AggRequest, DeleteSource, FieldId, LazyNode, NodeIo};
+use crate::format::SubtreeDemand;
+use crate::plan::{AggRequest, DeleteSource, FieldId, IoCx, LazyNode};
 
 pub use host::ScanRequest;
 
@@ -30,19 +30,19 @@ pub use host::ScanRequest;
 /// ordinals that hold only inside that subtree. It cannot start a scan.
 ///
 /// ```compile_fail,E0308
-/// use scandal::format::{Layout, ExpansionRequest};
+/// use scandal::format::{DirectorySnapshot, ExpansionRequest};
 /// use scandal::operator::scan::ScanOrder;
-/// fn restart(layout: &Layout, expansion: ExpansionRequest) {
-///     let _ = layout.prepare(expansion, ScanOrder::Unordered);
+/// fn restart(snapshot: &DirectorySnapshot, expansion: ExpansionRequest) {
+///     let _ = snapshot.prepare(expansion, ScanOrder::Unordered);
 /// }
 /// ```
 #[derive(Clone, Debug)]
 pub struct ExpansionRequest {
     request: ScanRequest,
     // A projected file must expose fields for the table-schema remap.
-    require_field_tables: bool,
+    require_field_sources: bool,
     session: VortexSession,
-    demand: Option<Arc<LayoutDemand>>,
+    demand: Option<Arc<SubtreeDemand>>,
     /// Execution-local refinement of the compiled partial merge orders, indexed by
     /// output measure. No allocation when the physical input adds no proof.
     bound_merge_orders: Option<Arc<[PartialMergeOrder]>>,
@@ -55,7 +55,7 @@ pub struct ExpansionRequest {
 }
 
 impl ExpansionRequest {
-    /// The compiled query. For scoped inputs and proofs use [Self::demand_for].
+    /// The compiled request. For scoped inputs and proofs use [Self::demand_for].
     #[must_use]
     pub(crate) fn program(&self) -> &Arc<ScanProgram> {
         &self.request.program
@@ -76,13 +76,13 @@ impl ExpansionRequest {
 
     /// Requirements in this subtree's physical coordinates.
     #[must_use]
-    pub fn requirements(&self) -> &LayoutRequirements {
+    pub fn requirements(&self) -> &ScanRequirements {
         &self.request.requirements
     }
 
-    /// Layout preferences for this expansion.
+    /// Scan preferences for this expansion.
     #[must_use]
-    pub fn hints(&self) -> &LayoutHints {
+    pub fn hints(&self) -> &ScanHints {
         &self.request.hints
     }
 
@@ -116,14 +116,14 @@ impl ExpansionRequest {
 
     /// Whether the consumer needs to inspect fields before worker execution.
     #[must_use]
-    pub fn requires_field_tables(&self) -> bool {
-        self.require_field_tables
+    pub fn requires_field_sources(&self) -> bool {
+        self.require_field_sources
             || self.request.hints.random_access
             || self.request.requirements.ordered.is_some()
             || !self.request.requirements.finest_zones.is_empty()
     }
 
-    /// Predicates for opening this subtree, derived solely from the compiled query.
+    /// Predicates for opening this subtree, derived solely from the compiled request.
     #[must_use]
     pub fn open_conjuncts(&self) -> &[CompiledConjunct] {
         self.open
@@ -164,14 +164,14 @@ impl ExpansionRequest {
             && self
                 .demand
                 .as_deref()
-                .is_none_or(LayoutDemand::compaction_allowed)
+                .is_none_or(SubtreeDemand::compaction_allowed)
     }
 
     /// Resolve the subtree demand, preserving any enclosing row restrictions.
     /// Even when whole zones can be skipped, rows inside a surviving zone must
     /// stay aligned with the file's deletion vector.
     #[must_use]
-    pub fn demand_for(&self, dtype: &DType) -> Arc<LayoutDemand> {
+    pub fn demand_for(&self, dtype: &DType) -> Arc<SubtreeDemand> {
         let mut demand = self
             .demand
             .clone()
@@ -186,8 +186,8 @@ impl ExpansionRequest {
         demand
     }
 
-    fn root_demand(&self, dtype: &DType) -> LayoutDemand {
-        let demand = LayoutDemand::from_snapshots(
+    fn root_demand(&self, dtype: &DType) -> SubtreeDemand {
+        let demand = SubtreeDemand::from_snapshots(
             &self.request.program,
             self.request.table_dtype.as_ref().unwrap_or(dtype),
             self.open_conjuncts(),
@@ -270,7 +270,7 @@ impl ExpansionRequest {
         &self,
         deletes: Arc<dyn DeleteSource>,
         row_count: u64,
-        io: &mut NodeIo<'_>,
+        io: &mut IoCx<'_>,
     ) -> VortexResult<Self> {
         if self.request.deletes.is_some() {
             vortex_bail!(
@@ -319,12 +319,12 @@ impl ZonePruningCounters {
 /// What the engine needs of a plan beyond the rows its [`ScanProgram`] selects: an order, zone
 /// evidence it will ask for, row addresses.
 ///
-/// The contract: a format honours every need, is trivially satisfied by its layout (a file of a
+/// The contract: a format honours every need, is trivially satisfied by its snapshot (a file of a
 /// single zone is ordered on any column), or fails the plan. Ignoring a need can return wrong
 /// rows (an unordered merge, addresses that skip pruned rows) or leave the engine without the
 /// evidence it plans its next step from.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct LayoutRequirements {
+pub struct ScanRequirements {
     /// The engine reads rows in this order, so zones must come out in it.
     pub ordered: Option<OrderedScanRequirement>,
     /// Emit each row's address in the file; implies no open-time pruning, because addresses must
@@ -346,7 +346,7 @@ pub struct LayoutRequirements {
     pub finest_zones: Vec<FieldId>,
 }
 
-impl LayoutRequirements {
+impl ScanRequirements {
     /// Zone verification needs the original physical cuts even when the
     /// consumer does not request row addresses in the output.
     #[must_use]
@@ -361,7 +361,7 @@ impl LayoutRequirements {
 /// plan is cut and encoded, never which rows or values it returns, so a format that ignores one
 /// is slower at worst.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct LayoutHints {
+pub struct ScanHints {
     /// Advisory preference for visiting promising subtrees first. This alone
     /// never requires finer partitioning or reading a zone map.
     pub zone_order: Option<ZoneRankingHint>,

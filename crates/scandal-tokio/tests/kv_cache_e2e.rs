@@ -65,12 +65,12 @@ mod kv_cache_e2e_suite {
         ObjectId, ObjectIdentity, ObjectSpec, PhysicalRead, PhysicalReadResult, ReadTarget,
     };
     use scandal::kernel::LateMaterializationMode;
-    use scandal::operator::scan::{Scan, ScanOptions, ScanOrder, WorkerProgress};
+    use scandal::operator::scan::{Scan, ScanOptions, ScanOrder, ScanWorkerProgress};
     use scandal::plan::{
-        AggRequest, BoundExpression, ColMask, DeleteSource, DynamicExpressionSource, Emit,
-        FieldMask, FieldMaskOps, FieldPath, FieldTable, LazyLayout, LazyNode, LeafDecodeContext,
-        LeafNode, NodeIo, NumericalAggregateOpts, Plan, PreloadedDeletes, ReadBuffers, RowSet, and,
-        col, dynamic_expression, get_item, lit, lt, root,
+        AggRequest, BoundExpression, ColMask, DecodeCx, DeleteSource, DynamicExpressionSource,
+        Emit, FieldMask, FieldMaskOps, FieldPath, FieldSource, IoCx, LazyNode, LeafNode,
+        NumericalAggregateOpts, Plan, PreloadedDeletes, ReadBuffers, RowSet, and, col,
+        dynamic_expression, get_item, lit, lt, root,
     };
     use scandal_tokio::ScanRuntime;
     use scandal_tokio::runtime::RuntimeBlockKey;
@@ -220,7 +220,7 @@ mod kv_cache_e2e_suite {
             &self,
             rows: &RowSet,
             bufs: &ReadBuffers,
-            _cx: &mut LeafDecodeContext<'_>,
+            _cx: &mut DecodeCx<'_>,
         ) -> VortexResult<ArrayRef> {
             if rows.is_empty() {
                 return Ok(PrimitiveArray::empty::<i64>(Nullability::NonNullable).into_array());
@@ -263,7 +263,7 @@ mod kv_cache_e2e_suite {
         cache_id: Option<PlanCacheIdentity>,
     }
 
-    impl FieldTable for MultiColTable {
+    impl FieldSource for MultiColTable {
         fn dtype(&self) -> &DType {
             &self.dtype
         }
@@ -272,7 +272,7 @@ mod kv_cache_e2e_suite {
             self.cache_id.clone()
         }
 
-        fn fields(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
+        fn field_plans(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
             let mut out = Vec::new();
             for idx in FieldMaskOps::resolve_struct_indices(&self.dtype, masks) {
                 if let Some(col_plan) = self.cols.get(idx) {
@@ -450,17 +450,17 @@ mod kv_cache_e2e_suite {
         loop {
             fixture.pump_pending_reads();
             match worker.step() {
-                Ok(WorkerProgress::Batch(arr)) => {
+                Ok(ScanWorkerProgress::Batch(arr)) => {
                     if !arr.is_empty() {
                         batches.push(arr);
                     }
                 }
-                Ok(WorkerProgress::Yield) => continue,
-                Ok(WorkerProgress::Blocked(waiter)) => {
+                Ok(ScanWorkerProgress::Yield) => continue,
+                Ok(ScanWorkerProgress::Blocked(waiter)) => {
                     fixture.pump_pending_reads();
                     waiter.wait().await;
                 }
-                Ok(WorkerProgress::Done) => return Ok(std::mem::take(&mut batches)),
+                Ok(ScanWorkerProgress::Done) => return Ok(std::mem::take(&mut batches)),
                 Err(e) => return Err(e),
             }
         }
@@ -475,12 +475,12 @@ mod kv_cache_e2e_suite {
         loop {
             fixture.pump_pending_reads();
             match worker.step() {
-                Ok(WorkerProgress::Batch(_) | WorkerProgress::Yield) => continue,
-                Ok(WorkerProgress::Blocked(waiter)) => {
+                Ok(ScanWorkerProgress::Batch(_) | ScanWorkerProgress::Yield) => continue,
+                Ok(ScanWorkerProgress::Blocked(waiter)) => {
                     fixture.pump_pending_reads();
                     waiter.wait().await;
                 }
-                Ok(WorkerProgress::Done) => return worker.finish_aggregates(),
+                Ok(ScanWorkerProgress::Done) => return worker.finish_aggregates(),
                 Err(e) => return Err(e),
             }
         }
@@ -776,10 +776,6 @@ mod kv_cache_e2e_suite {
     }
 
     impl LazyNode for CountingLazyNode {
-        fn layout(&self) -> LazyLayout<'_> {
-            LazyLayout::Opaque
-        }
-
         fn estimated_physical_rows(&self) -> u64 {
             self.inner.estimated_physical_rows()
         }
@@ -795,7 +791,7 @@ mod kv_cache_e2e_suite {
         fn expand<'a>(
             &'a self,
             _request: &'a scandal::format::ExpansionRequest,
-            _io: &'a mut NodeIo<'_>,
+            _io: &'a mut IoCx<'_>,
         ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
             self.expand_calls.fetch_add(1, Ordering::AcqRel);
             let plan = Arc::clone(&self.inner);
@@ -1072,7 +1068,7 @@ mod kv_cache_e2e_suite {
         fn fetch_deleted(
             &self,
             _live_rows: &RowSet,
-            _io: &mut NodeIo<'_>,
+            _io: &mut IoCx<'_>,
         ) -> BoxFuture<'_, VortexResult<RowSet>> {
             let ex = self.excluded.clone();
             Box::pin(async move { Ok(ex) })
@@ -1557,7 +1553,7 @@ mod kv_cache_e2e_suite {
 
         loop {
             match worker.step() {
-                Ok(WorkerProgress::Batch(arr)) => {
+                Ok(ScanWorkerProgress::Batch(arr)) => {
                     if !arr.is_empty() {
                         let st = match arr.execute::<StructArray>(&mut exec_ctx) {
                             Ok(s) => s,
@@ -1574,12 +1570,12 @@ mod kv_cache_e2e_suite {
                         vals.extend_from_slice(col.as_slice::<i64>());
                     }
                 }
-                Ok(WorkerProgress::Yield) => continue,
-                Ok(WorkerProgress::Blocked(waiter)) => {
+                Ok(ScanWorkerProgress::Yield) => continue,
+                Ok(ScanWorkerProgress::Blocked(waiter)) => {
                     pump.kick();
                     waiter.wait().await;
                 }
-                Ok(WorkerProgress::Done) => return Ok(std::mem::take(&mut vals)),
+                Ok(ScanWorkerProgress::Done) => return Ok(std::mem::take(&mut vals)),
                 Err(e) => return Err(e),
             }
         }

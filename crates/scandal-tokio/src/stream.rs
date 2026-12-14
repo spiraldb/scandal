@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 use futures::Stream;
 use scandal::host::HostScanTelemetry;
 use scandal::operator::scan::{
-    Scan, ScanLease, ScanOrder, ScanResourceSnapshot, ScanWorker, WorkerExecutor, WorkerProgress,
+    Scan, ScanLease, ScanOrder, ScanResourceSnapshot, ScanWorker, ScanWorkerProgress,
+    WorkerExecutor,
 };
 use scandal::sync::WaitRegistration;
 use vortex_array::arrays::ChunkedArray;
@@ -219,9 +220,9 @@ impl PumpExecutor<'_> {
         mut self,
         worker: &mut ScanWorker,
         ctx: &mut ExecutionCtx,
-    ) -> VortexResult<WorkerProgress> {
+    ) -> VortexResult<ScanWorkerProgress> {
         if *self.remaining == 0 {
-            return Ok(WorkerProgress::Yield);
+            return Ok(ScanWorkerProgress::Yield);
         }
         let before = *self.remaining;
         let step = worker.drive(ctx, &mut self)?;
@@ -287,7 +288,7 @@ impl Stream for ScanArrayStream {
                 buffered: !this.pending_batches.is_empty(),
             };
             match exec.drive(worker, &mut this.exec_ctx) {
-                Ok(WorkerProgress::Batch(array)) => {
+                Ok(ScanWorkerProgress::Batch(array)) => {
                     let rows = array.len();
                     if rows == 0 {
                         continue;
@@ -305,7 +306,7 @@ impl Stream for ScanArrayStream {
                         return Poll::Ready(Some(Ok(batch)));
                     }
                 }
-                Ok(WorkerProgress::Yield) => {
+                Ok(ScanWorkerProgress::Yield) => {
                     // A host can discard next() after a self-wake. No
                     // runnable promise survives the executor turn.
                     worker.pause();
@@ -317,7 +318,7 @@ impl Stream for ScanArrayStream {
                     cx.waker().wake_by_ref();
                     return Poll::Pending;
                 }
-                Ok(WorkerProgress::Blocked(waiter)) => {
+                Ok(ScanWorkerProgress::Blocked(waiter)) => {
                     // Withdraw the pull before an inline kick can treat
                     // lookahead as indispensable or resume this worker.
                     if !this.pending_batches.is_empty() {
@@ -338,7 +339,7 @@ impl Stream for ScanArrayStream {
                     this.parked_registration = Some(reg);
                     return Poll::Pending;
                 }
-                Ok(WorkerProgress::Done) => {
+                Ok(ScanWorkerProgress::Done) => {
                     this.state = StreamState::Finished;
                     if let Some(batch) = this.flush_pending() {
                         return Poll::Ready(Some(Ok(batch)));

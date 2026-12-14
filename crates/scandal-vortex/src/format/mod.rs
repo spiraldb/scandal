@@ -20,11 +20,11 @@ use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
 use scandal::compile::CompiledConjunct;
 use scandal::format::ExpandedFile;
-use scandal::format::LayoutDemand;
+use scandal::format::SubtreeDemand;
 use scandal::format::{ExpansionRequest, FileFormat, ZoneAnswerCache, ZoneAnswers, ZoneGrain};
 use scandal::io::ObjectSpec;
-use scandal::plan::{AggRequest, DeleteSource, FieldId, MetadataRequest, NodeIo, ValueBound};
-use scandal::plan::{LazyLayout, LazyNode};
+use scandal::plan::LazyNode;
+use scandal::plan::{AggRequest, DeleteSource, FieldId, IoCx, MetadataRequest, ValueBound};
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
@@ -64,7 +64,7 @@ impl FileFormat for VortexFormat {
     fn open<'a>(
         &'a self,
         object: &'a ObjectSpec,
-        io: &'a mut NodeIo<'_>,
+        io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>> {
         async move {
             let file = VortexFileNode::open(object, self.session.clone(), io).await?;
@@ -106,7 +106,7 @@ impl VortexFileNode {
     pub async fn open(
         object: &ObjectSpec,
         session: VortexSession,
-        io: &mut NodeIo<'_>,
+        io: &mut IoCx<'_>,
     ) -> VortexResult<Self> {
         let id = io.bind_object(object)?;
         let size = io.scheduler().object_len(id);
@@ -167,8 +167,8 @@ impl VortexFileNode {
 }
 
 impl LazyNode for VortexFileNode {
-    fn layout(&self) -> LazyLayout<'_> {
-        LazyLayout::Opaque
+    fn accepts_root_deletes(&self) -> bool {
+        true
     }
 
     fn is_reusable_metadata(&self) -> bool {
@@ -231,7 +231,7 @@ impl LazyNode for VortexFileNode {
     fn expand<'a>(
         &'a self,
         request: &'a ExpansionRequest,
-        io: &'a mut NodeIo<'_>,
+        io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<scandal::plan::Plan>>> {
         let planned = self.plan_for(request, io);
         async move { Ok(planned.await?.into_plan(request)) }.boxed()
@@ -250,7 +250,7 @@ pub struct VortexScanParams<'a> {
     /// Columns whose per-zone statistics the plan must carry for dynamic filters.
     dynamic_zone_cols: &'a [FieldId],
     /// What to read and evaluate.
-    demand: Option<Arc<LayoutDemand>>,
+    demand: Option<Arc<SubtreeDemand>>,
     /// Preferred rows per morsel.
     target_morsel_rows: Option<u64>,
     /// Split morsels along the file's natural chunk boundaries.
@@ -266,7 +266,7 @@ pub struct VortexScanParams<'a> {
 
 impl<'a> VortexScanParams<'a> {
     /// The layout `request` asks for, resolving projections against `dtype` when the request
-    /// carries no [`LayoutDemand`].
+    /// carries no [`SubtreeDemand`].
     #[must_use]
     pub fn for_request(request: &'a ExpansionRequest, dtype: &DType) -> Self {
         let (requirements, hints) = (request.requirements(), request.hints());
@@ -296,7 +296,7 @@ impl VortexFileNode {
     fn plan_for<'a>(
         &'a self,
         request: &'a ExpansionRequest,
-        io: &'a mut NodeIo<'_>,
+        io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<ExpandedFile>> {
         async move {
             let object = io.bind_object(&self.object)?;

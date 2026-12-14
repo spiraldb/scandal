@@ -1,10 +1,10 @@
 //! End-to-end verification of core combinators & open `BoundExpression` pruning/pushdown:
 //! 1. `ConstantLeaf` + `ConstantEvidenceSource` (`falsify` partition pruning + `satisfy`
 //!    filter elision + 0-I/O `COUNT(*)` pushdown).
-//! 2. `RemapFieldTable` + `CastLeaf` + `ConstantLeaf` + `RowIdLeaf` schema evolution (`FieldId`
+//! 2. `RemapFieldSource` + `CastLeaf` + `ConstantLeaf` + `RowIdLeaf` schema evolution (`FieldId`
 //!    reordering, `Int32 -> Int64` / `Float32 -> Float64` / `Int32 -> Float64` widening including
 //!    `Plan::Dict`, Iceberg v3 `initial-default` & missing `NULL` columns, and exact `_row_id`
-//!    lineage across `Plan::Zoned`, `Plan::Deleted`, and multi-worker `Plan::RowSequence` stealing).
+//!    lineage across `Plan::Zoned`, `Plan::Deleted`, and multi-worker `Plan::Concat` stealing).
 //! 3. Cross-column `Compare` (`l_receiptdate > l_commitdate`) zone interval `falsify` / `satisfy` +
 //!    vectorized late-materialization skipping payload I/O (preserving SQL 3VL on `NULL`s).
 //! 4. `Like` (`PROMO%`, `%BRASS`, `\u{10FFFF}%`) `Plan::Dict` value-pushdown + UTF-8 prefix-range
@@ -56,12 +56,12 @@ use scandal::io::{
     ObjectSpec, PhysicalRead, PhysicalReadResult, ReadTarget,
 };
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
+use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
 use scandal::plan::{
     AggRequest, AggregateEmptyOptions, AggregateFnRef, AggregateFnVTableExt, ArrayExprExt,
-    BoundExpression, CastLeaf, ColMask, ConstantEvidenceSource, ConstantLeaf, DeleteSource,
-    FieldId, FieldMapping, FieldMaskOps, FieldPath, FieldTable, LeafDecodeContext, LeafNode,
-    NodeIo, NumericOperator, Plan, ReadBuffers, RemapFieldTable, RowSet, ShareId, ZoneBounds,
+    BoundExpression, CastLeaf, ColMask, ConstantEvidenceSource, ConstantLeaf, DecodeCx,
+    DeleteSource, FieldId, FieldMapping, FieldMaskOps, FieldPath, FieldSource, IoCx, LeafNode,
+    NumericOperator, Plan, ReadBuffers, RemapFieldSource, RowSet, ShareId, ZoneBounds,
     ZoneSelection, ZoneSource, and, col, eq, gt, gt_eq, is_null, like, lit, not, numeric, root,
 };
 
@@ -73,7 +73,7 @@ fn plan_leaf(leaf: Arc<dyn LeafNode>) -> Arc<Plan> {
     Arc::new(Plan::Leaf(leaf))
 }
 
-fn plan_struct(fields: Arc<dyn FieldTable>, row_count: u64) -> Arc<Plan> {
+fn plan_struct(fields: Arc<dyn FieldSource>, row_count: u64) -> Arc<Plan> {
     Arc::new(Plan::Struct { row_count, fields })
 }
 
@@ -147,7 +147,7 @@ impl LeafNode for CountingLeaf {
         &self,
         rows: &RowSet,
         bufs: &ReadBuffers,
-        cx: &mut LeafDecodeContext<'_>,
+        cx: &mut DecodeCx<'_>,
     ) -> VortexResult<ArrayRef> {
         self.decode_count.fetch_add(1, Ordering::Relaxed);
         self.inner.decode(rows, bufs, cx)
@@ -213,7 +213,7 @@ impl LeafNode for MemArrayLeaf {
         &self,
         rows: &RowSet,
         bufs: &ReadBuffers,
-        _cx: &mut LeafDecodeContext<'_>,
+        _cx: &mut DecodeCx<'_>,
     ) -> VortexResult<ArrayRef> {
         if let Some((obj_id, ref range, _)) = self.obj
             && !rows.is_empty()
@@ -246,12 +246,12 @@ impl LeafNode for MemArrayLeaf {
 }
 
 #[derive(Debug)]
-struct VecFieldTable {
+struct VecFieldSource {
     dtype: DType,
     cols: Vec<Arc<Plan>>,
 }
 
-impl VecFieldTable {
+impl VecFieldSource {
     fn new(names: &[&str], cols: Vec<Arc<Plan>>, types: Vec<DType>) -> Arc<Self> {
         let field_names: FieldNames = names.iter().copied().collect();
         let dtype = DType::Struct(
@@ -262,12 +262,15 @@ impl VecFieldTable {
     }
 }
 
-impl FieldTable for VecFieldTable {
+impl FieldSource for VecFieldSource {
     fn dtype(&self) -> &DType {
         &self.dtype
     }
 
-    fn fields(&self, masks: &[scandal::plan::FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
+    fn field_plans(
+        &self,
+        masks: &[scandal::plan::FieldMask],
+    ) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
         let mut out = Vec::new();
         for idx in FieldMaskOps::resolve_struct_indices(&self.dtype, masks) {
             if idx < self.cols.len() {
@@ -294,7 +297,7 @@ impl ZoneSource for MultiZoneStatsSource {
         input: &BoundExpression,
         agg: &AggregateFnRef,
         stat_dtype: &DType,
-        _io: &mut NodeIo<'_>,
+        _io: &mut IoCx<'_>,
     ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
         if !FieldMaskOps::pure_field_path(input).is_some_and(|fp| fp.parts().len() <= 1) {
             return Box::pin(async { Ok(None) });
@@ -327,7 +330,7 @@ impl DeleteSource for StaticDeleteMask {
     fn fetch_deleted(
         &self,
         _surviving: &RowSet,
-        _io: &mut NodeIo<'_>,
+        _io: &mut IoCx<'_>,
     ) -> BoxFuture<'_, VortexResult<RowSet>> {
         let rs = self.0.clone();
         Box::pin(async move { Ok(rs) })
@@ -342,16 +345,16 @@ fn drive_scan_with_mem_io(scan: &Scan, nworkers: usize) -> VortexResult<(Vec<Arr
         let mut all_done = true;
         for w in &mut workers {
             match w.step()? {
-                WorkerProgress::Batch(arr) => {
+                ScanWorkerProgress::Batch(arr) => {
                     all_done = false;
                     if !arr.is_empty() {
                         batches.push(arr);
                     }
                 }
-                WorkerProgress::Yield | WorkerProgress::Blocked(_) => {
+                ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => {
                     all_done = false;
                 }
-                WorkerProgress::Done => {}
+                ScanWorkerProgress::Done => {}
             }
         }
         reads_buf.clear();
@@ -391,7 +394,7 @@ fn partition_null_counts_require_the_same_physical_column() -> VortexResult<()> 
     let int = DType::Primitive(PType::I64, Nullability::Nullable);
     let a = Scalar::null(int.clone());
     let b = Scalar::from(7_i64).into_nullable();
-    let fields = VecFieldTable::new(
+    let fields = VecFieldSource::new(
         &["a", "b"],
         vec![
             plan_leaf(Arc::new(ConstantLeaf::new(a.clone(), 4))),
@@ -404,7 +407,7 @@ fn partition_null_counts_require_the_same_physical_column() -> VortexResult<()> 
     let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
     let scope = scheduler.scope();
     let mut session = scope.session();
-    let mut io = NodeIo::new(&scope, &mut session);
+    let mut io = IoCx::new(&scope, &mut session);
     let mask = ZoneSelection::all(1);
     let mut answer = |req: AggRequest| {
         evidence
@@ -470,12 +473,12 @@ fn hive_partition_constant_zone_prunes_dead_partition_and_satisfies_filter_zero_
         DType::Utf8(Nullability::Nullable),
         DType::Primitive(PType::I64, Nullability::NonNullable),
     ];
-    let ft_a = VecFieldTable::new(
+    let ft_a = VecFieldSource::new(
         &["dt", "payload"],
         vec![plan_leaf(dt_leaf_a), plan_leaf(payload_a)],
         col_types.clone(),
     );
-    let ft_b = VecFieldTable::new(
+    let ft_b = VecFieldSource::new(
         &["dt", "payload"],
         vec![plan_leaf(dt_leaf_b), plan_leaf(payload_b)],
         col_types,
@@ -558,7 +561,7 @@ fn hive_partition_constant_zone_prunes_dead_partition_and_satisfies_filter_zero_
     )?;
     let mut w = scan_cnt.worker();
     for _ in 0..64 {
-        if matches!(w.step()?, WorkerProgress::Done) {
+        if matches!(w.step()?, ScanWorkerProgress::Done) {
             break;
         }
     }
@@ -573,8 +576,8 @@ fn hive_partition_constant_zone_prunes_dead_partition_and_satisfies_filter_zero_
 }
 
 // ============================================================================
-// Test 2: Schema Evolution (`RemapFieldTable` + `CastLeaf` + `ConstantLeaf` + `RowIdLeaf`)
-//         across `Plan::Zoned`, `Plan::Deleted`, `Plan::Dict`, and 4-worker `Plan::RowSequence`
+// Test 2: Schema Evolution (`RemapFieldSource` + `CastLeaf` + `ConstantLeaf` + `RowIdLeaf`)
+//         across `Plan::Zoned`, `Plan::Deleted`, `Plan::Dict`, and 4-worker `Plan::Concat`
 // ============================================================================
 
 #[test]
@@ -626,7 +629,7 @@ fn schema_evolution_remap_cast_defaults_and_exact_row_id_across_zoned_deleted_co
     .into_array();
     let f1_user_i32 =
         PrimitiveArray::from_iter([100_i32, 101, 102, 5, 6, 7, 200, 201, 202]).into_array();
-    let f1_raw_ft = VecFieldTable::new(
+    let f1_raw_ft = VecFieldSource::new(
         &["score_f32", "user_id_i32"],
         vec![
             plan_leaf(MemArrayLeaf::inline(f1_score_f32)),
@@ -637,7 +640,7 @@ fn schema_evolution_remap_cast_defaults_and_exact_row_id_across_zoned_deleted_co
             DType::Primitive(PType::I32, Nullability::NonNullable),
         ],
     );
-    let f1_struct = RemapFieldTable::new(
+    let f1_struct = RemapFieldSource::new(
         f1_raw_ft,
         9,
         table_dtype.clone(),
@@ -720,7 +723,7 @@ fn schema_evolution_remap_cast_defaults_and_exact_row_id_across_zoned_deleted_co
         plan_leaf(MemArrayLeaf::inline(f2_score_vals_i32)),
         2,
     );
-    let f2_raw_ft = VecFieldTable::new(
+    let f2_raw_ft = VecFieldSource::new(
         &["user_id", "country", "score_i32"],
         vec![
             plan_leaf(MemArrayLeaf::inline(f2_user_i64)),
@@ -733,7 +736,7 @@ fn schema_evolution_remap_cast_defaults_and_exact_row_id_across_zoned_deleted_co
             DType::Primitive(PType::I32, Nullability::Nullable),
         ],
     );
-    let f2_struct = RemapFieldTable::new(
+    let f2_struct = RemapFieldSource::new(
         f2_raw_ft,
         6,
         table_dtype.clone(),
@@ -778,8 +781,8 @@ fn schema_evolution_remap_cast_defaults_and_exact_row_id_across_zoned_deleted_co
     );
 
     // --- File 3 (`base_row_id = 9000`, 2 rows) ---
-    let f3_plan = RemapFieldTable::new(
-        VecFieldTable::new(
+    let f3_plan = RemapFieldSource::new(
+        VecFieldSource::new(
             &["uid_i32"],
             vec![plan_leaf(MemArrayLeaf::inline(
                 PrimitiveArray::from_iter([400_i32, 401]).into_array(),
@@ -929,7 +932,7 @@ fn schema_evolution_remap_cast_defaults_and_exact_row_id_across_zoned_deleted_co
         Nullability::NonNullable,
     );
     let nested_struct = plan_struct(
-        VecFieldTable::new(
+        VecFieldSource::new(
             &["x"],
             vec![plan_leaf(MemArrayLeaf::inline(
                 PrimitiveArray::from_iter([1_i32, 2]).into_array(),
@@ -985,7 +988,7 @@ fn col_cmp_cross_column_zone_pruning_and_late_materialization_skips_payload_io()
         obj_m0,
         128..192,
     );
-    let m0_ft = VecFieldTable::new(
+    let m0_ft = VecFieldSource::new(
         &["receipt", "commit", "payload"],
         vec![plan_leaf(m0_rec), plan_leaf(m0_com), plan_leaf(m0_pay)],
         col_types.clone(),
@@ -1050,7 +1053,7 @@ fn col_cmp_cross_column_zone_pruning_and_late_materialization_skips_payload_io()
     );
     let m1 = plan_zoned(
         plan_struct(
-            VecFieldTable::new(
+            VecFieldSource::new(
                 &["receipt", "commit", "payload"],
                 vec![plan_leaf(m1_rec), plan_leaf(m1_com), plan_leaf(m1_pay)],
                 col_types.clone(),
@@ -1104,7 +1107,7 @@ fn col_cmp_cross_column_zone_pruning_and_late_materialization_skips_payload_io()
         128..192,
     );
     let m2 = plan_struct(
-        VecFieldTable::new(
+        VecFieldSource::new(
             &["receipt", "commit", "payload"],
             vec![plan_leaf(m2_rec), plan_leaf(m2_com), plan_leaf(m2_pay)],
             col_types.clone(),
@@ -1131,7 +1134,7 @@ fn col_cmp_cross_column_zone_pruning_and_late_materialization_skips_payload_io()
     );
     let m3 = plan_zoned(
         plan_struct(
-            VecFieldTable::new(
+            VecFieldSource::new(
                 &["receipt", "commit", "payload"],
                 vec![plan_leaf(m3_rec), plan_leaf(m3_com), plan_leaf(m3_pay)],
                 col_types,
@@ -1241,7 +1244,7 @@ fn starts_with_ends_with_dict_pushdown_utf8_bounds_and_custom_predicate_late_mat
         let sched = Arc::new(IoScheduler::new(IoLimits::default(), None));
         let scope = sched.scope();
         let mut sess = scope.session();
-        let mut node_io = NodeIo::new(&scope, &mut sess);
+        let mut node_io = IoCx::new(&scope, &mut sess);
         let mut ctx = make_exec_ctx();
         EvidenceEvaluator::eval_proof_now(proof, &src, &src.bounds, &mut node_io, &mut ctx)
             .expect("ready")
@@ -1342,7 +1345,7 @@ fn starts_with_ends_with_dict_pushdown_utf8_bounds_and_custom_predicate_late_mat
         obj_miss,
         256..320,
     );
-    let m_a_ft = VecFieldTable::new(
+    let m_a_ft = VecFieldSource::new(
         &["p_type", "price", "discount", "payload"],
         vec![
             plan_dict(plan_leaf(m_a_codes), plan_leaf(m_a_vals), 10),
@@ -1411,7 +1414,7 @@ fn starts_with_ends_with_dict_pushdown_utf8_bounds_and_custom_predicate_late_mat
         obj_hit,
         256..320,
     );
-    let m_b_ft = VecFieldTable::new(
+    let m_b_ft = VecFieldSource::new(
         &["p_type", "price", "discount", "payload"],
         vec![
             plan_dict(plan_leaf(m_b_codes), plan_leaf(m_b_vals), 11),

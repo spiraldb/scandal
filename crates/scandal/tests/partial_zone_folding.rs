@@ -20,11 +20,11 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use scandal::compile::ScanProgram;
 use scandal::io::IoRequest;
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{Scan, ScanOrder, SubtreeRanking, WorkerProgress};
+use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress, SubtreeRanking};
 use scandal::plan::{
-    AggRequest, AggregateFnVTableExt, BoundExpression, EvidenceCost, IndexEvidence,
-    LeafDecodeContext, LeafNode, NodeIo, NumericalAggregateOpts, Plan, ReadBuffers, RowSet,
-    SecondaryIndex, ZoneBounds, ZoneSelection, ZoneSource, lit, lt, root,
+    AggRequest, AggregateFnVTableExt, BoundExpression, DecodeCx, EvidenceCost, IndexEvidence, IoCx,
+    LeafNode, NumericalAggregateOpts, Plan, ReadBuffers, RowSet, SecondaryIndex, ZoneBounds,
+    ZoneSelection, ZoneSource, lit, lt, root,
 };
 use scandal::split::ResolvedDeleteSource;
 
@@ -49,7 +49,7 @@ impl LeafNode for Values {
         &self,
         rows: &RowSet,
         _: &ReadBuffers,
-        _: &mut LeafDecodeContext<'_>,
+        _: &mut DecodeCx<'_>,
     ) -> VortexResult<ArrayRef> {
         let mask = rows
             .slice_to_mask(0..self.row_count())
@@ -75,7 +75,7 @@ impl ZoneSource for LessThanTen {
         &'a self,
         req: &'a AggRequest,
         zones: &'a ZoneSelection,
-        _: &'a mut NodeIo<'_>,
+        _: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
         Box::pin(async move {
             assert!(req.func.is::<SumV2>());
@@ -138,7 +138,7 @@ fn exact_hits_survive_partial_zone_folding_and_missing_metadata() -> VortexResul
             )?;
             let mut worker = scan.worker();
             for step in 0..256 {
-                if matches!(worker.step()?, WorkerProgress::Done) {
+                if matches!(worker.step()?, ScanWorkerProgress::Done) {
                     break;
                 }
                 if step == 255 {
@@ -182,7 +182,7 @@ impl ZoneSource for LaterFirst {
         &'a self,
         request: &'a AggRequest,
         selected: &'a ZoneSelection,
-        _: &'a mut NodeIo<'_>,
+        _: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
         assert!(request.func.is::<First>());
         Box::pin(async move {
@@ -213,7 +213,7 @@ fn later_metadata_does_not_win_first_over_earlier_data() -> VortexResult<()> {
     )?;
     let mut worker = scan.worker();
     for _ in 0..256 {
-        if matches!(worker.step()?, WorkerProgress::Done) {
+        if matches!(worker.step()?, ScanWorkerProgress::Done) {
             assert_eq!(
                 worker.finish_aggregates()?,
                 [Scalar::primitive(1_i64, Nullability::Nullable)]
@@ -239,7 +239,7 @@ impl ZoneSource for LaterSums {
         &'a self,
         req: &'a AggRequest,
         selected: &'a ZoneSelection,
-        _: &'a mut NodeIo<'_>,
+        _: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
         Box::pin(async move {
             if req.func.is::<Min>() || req.func.is::<Max>() {
@@ -297,7 +297,7 @@ fn signed_sum_keeps_the_earlier_negative_term_before_the_overflow_boundary() -> 
 fn check_sum(scan: &Scan) -> VortexResult<()> {
     let mut worker = scan.worker();
     for _ in 0..256 {
-        if matches!(worker.step()?, WorkerProgress::Done) {
+        if matches!(worker.step()?, ScanWorkerProgress::Done) {
             assert_eq!(
                 worker.finish_aggregates()?,
                 [Scalar::primitive(i64::MAX, Nullability::Nullable)]
@@ -317,7 +317,7 @@ impl SecondaryIndex for LessThanTen {
         &'a self,
         _: &'a BoundExpression,
         span: Range<u64>,
-        _: &'a mut NodeIo<'_>,
+        _: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {
         Box::pin(async move {
             let hits = RowSet::from_ranges([0..4, 7..8, 10..12]);

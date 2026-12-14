@@ -21,7 +21,7 @@ impl PartitionRowIndex for UpdatingPartitions {
         KEYS.len() as u64 * 4
     }
 
-    fn child_row_range(&self, idx: usize) -> Range<u64> {
+    fn partition_row_range(&self, idx: usize) -> Range<u64> {
         self.children[idx].0.clone()
     }
 }
@@ -39,7 +39,7 @@ impl PartitionSource for UpdatingPartitions {
         Some(self)
     }
 
-    fn materialize(&self, idx: usize, _: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
+    fn partition_plan(&self, idx: usize, _: Option<&SubtreeDemand>) -> VortexResult<Arc<Plan>> {
         self.opened.lock().push(idx);
         if idx == self.update_at {
             // Deterministic even if admission runs ahead of the first batch.
@@ -53,7 +53,7 @@ impl PartitionSource for UpdatingPartitions {
         );
         Ok(Arc::new(Plan::Struct {
             row_count,
-            fields: Arc::new(VecFieldTable {
+            fields: Arc::new(VecFieldSource {
                 dtype: self.dtype.clone(),
                 cols: vec![leaf],
             }),
@@ -110,7 +110,7 @@ impl ZoneSource for CountedZones {
         input: &'a BoundExpression,
         agg: &'a AggregateFnRef,
         dtype: &'a DType,
-        io: &'a mut NodeIo<'_>,
+        io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Option<ArrayRef>>> {
         self.stats.bind_zone_stat(input, agg, dtype, io)
     }
@@ -167,10 +167,10 @@ fn changed_retained_proof_skips_materialization_but_validates_seams() -> VortexR
             ScanRequest::from(Arc::new(program)),
             ScanOrder::RowOrdered,
         )?
-        .with_options(ScanOptions::new().with_max_active_files_per_scan(1))
+        .with_options(ScanOptions::new().with_max_expansion_permits_per_scan(1))
         .start();
         let result = collect_all_batches(&scan);
-        assert_eq!(scan.resource_snapshot().active_file_permits, 0);
+        assert_eq!(scan.resource_snapshot().active_expansion_permits, 0);
         if invalid_seam {
             let Err(error) = result else {
                 panic!("pruned across a malformed physical boundary");
@@ -241,14 +241,14 @@ fn reverse_update_rechecks_physical_spans_before_opening_uneven_children() -> Vo
         ScanRequest::from(Arc::new(program)),
         ScanOrder::Reverse,
     )?
-    .with_options(ScanOptions::new().with_max_active_files_per_scan(1))
+    .with_options(ScanOptions::new().with_max_expansion_permits_per_scan(1))
     .with_row_idx_offset(1000)
     .start();
     let (batches, stats) = collect_all_batches(&scan)?;
     assert_eq!(*source.opened.lock(), [3, 2, 0]);
     assert_eq!(stats.dynamic_zones_pruned, 1);
     assert_eq!(zones.evaluations.load(Ordering::Relaxed), 1);
-    assert_eq!(scan.resource_snapshot().active_file_permits, 0);
+    assert_eq!(scan.resource_snapshot().active_expansion_permits, 0);
     let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
     let mut ids = Vec::new();
     for batch in batches {

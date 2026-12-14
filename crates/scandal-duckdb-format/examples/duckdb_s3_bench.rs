@@ -19,10 +19,10 @@ use scandal::io::{
     ByteRead, IoLimits, IoScheduler, ObjectId, ObjectSpec, PhysicalRead, PhysicalReadResult,
 };
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{AccumulatorSet, Scan, ScanOrder, WorkerProgress};
+use scandal::operator::scan::{AccumulatorSet, Scan, ScanOrder, ScanWorkerProgress};
 use scandal::plan::{
     AggRequest, AggregateFnVTableExt, ColMask, CompareOperator, FieldId, FieldPath, FloatOrder,
-    NodeIo, NumericOperator, NumericalAggregateOpts, Plan, ScalarCompareMode, bound,
+    IoCx, NumericOperator, NumericalAggregateOpts, Plan, ScalarCompareMode, bound,
 };
 use scandal_duckdb_format::{
     DuckDbCatalog, DuckDbDatabase, DuckDbLazyTable, DuckDbOpenOptions, DuckDbSession,
@@ -261,7 +261,7 @@ async fn drive_open_on_pump(
 ) -> VortexResult<DuckDbDatabase> {
     let scope = scheduler.scope();
     let mut sess = scope.session();
-    let mut node_io = NodeIo::new(&scope, &mut sess);
+    let mut node_io = IoCx::new(&scope, &mut sess);
     let mut fut = Box::pin(DuckDbDatabase::open_with_options(
         object_id,
         options,
@@ -350,7 +350,7 @@ where
             .start(),
     );
 
-    // Pre-split root `Plan::RowSequence` onto `Frontier` so all `workers` pop RowGroups concurrently!
+    // Pre-split root `Plan::Concat` onto `Frontier` so all `workers` pop RowGroups concurrently!
     {
         let mut seed_worker = scan.worker();
         let _ = seed_worker.step()?;
@@ -368,18 +368,18 @@ where
             let mut worker = s.worker();
             loop {
                 match worker.step() {
-                    Ok(WorkerProgress::Batch(arr)) => {
+                    Ok(ScanWorkerProgress::Batch(arr)) => {
                         if let Err(e) = accumulate(&mut acc, arr, &mut ctx) {
                             s.cancel();
                             return Err(e);
                         }
                     }
-                    Ok(WorkerProgress::Yield) => continue,
-                    Ok(WorkerProgress::Blocked(waiter)) => {
+                    Ok(ScanWorkerProgress::Yield) => continue,
+                    Ok(ScanWorkerProgress::Blocked(waiter)) => {
                         p.kick();
                         waiter.wait().await;
                     }
-                    Ok(WorkerProgress::Done) => break,
+                    Ok(ScanWorkerProgress::Done) => break,
                     Err(e) => {
                         s.cancel();
                         return Err(e);

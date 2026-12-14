@@ -13,7 +13,7 @@ use scandal::io::{
     ByteRead, FetchPriority, IoLimits, IoScheduler, IoSession, ObjectIdentity, ObjectSpec,
     PhysicalReadResult, ReadBatchStep, ReadTarget,
 };
-use scandal::plan::NodeIo;
+use scandal::plan::IoCx;
 use vortex_array::buffer::BufferHandle;
 use vortex_buffer::ByteBuffer;
 
@@ -78,7 +78,7 @@ fn subscription_lifetimes() {
                 let mut reads = Vec::with_capacity(width);
                 let started = Instant::now();
                 for _ in 0..waves {
-                    let mut cx = NodeIo::new(&scope, &mut session);
+                    let mut cx = IoCx::new(&scope, &mut session);
                     let mut batch =
                         Some(cx.submit_fetch((0..width).map(target), FetchPriority::Normal));
                     let shared = (overlap > 0)
@@ -172,7 +172,7 @@ fn measure_dispatch(objects: usize, parked: usize, width: usize, kind: Drain, ro
         .collect::<HashMap<_, _>>();
     let mut held = Vec::new();
     let mut gate = scope.session();
-    let mut blockers = NodeIo::new(&scope, &mut gate).submit_fetch(
+    let mut blockers = IoCx::new(&scope, &mut gate).submit_fetch(
         ids[..parked]
             .iter()
             .map(|&id| ReadTarget::new(id, ByteRead::range(64, 64))),
@@ -185,7 +185,7 @@ fn measure_dispatch(objects: usize, parked: usize, width: usize, kind: Drain, ro
         } else {
             64
         };
-        NodeIo::new(&scope, session).submit_detached(
+        IoCx::new(&scope, session).submit_detached(
             ReadTarget::new(id, ByteRead::range(0, len)),
             FetchPriority::Normal,
         )

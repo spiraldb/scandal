@@ -42,7 +42,7 @@ impl ScanWorker {
             .residual_aggregate_rows
             .uses_common_selection()
         {
-            // A full-query tuple would count previously completed slots twice.
+            // A full-request tuple would count previously completed slots twice.
             execution.pending_result_cache = None;
         } else if execution.pending_result_cache.is_none()
             && let Some((kv, meta)) = self.morsel_lookup(&mut execution)

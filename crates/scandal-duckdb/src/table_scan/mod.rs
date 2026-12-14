@@ -5,7 +5,7 @@
 //! table cooperatively through DuckDB's `FileSystem` and async task pool.
 //!
 //! `read_vortex` uses DuckDB's multi-file reader (one file scan at a time). Here all files form a
-//! single `Plan::RowSequence` of lazy per-file nodes inside one `Scan`: binding reads only the first
+//! single `Plan::Concat` of lazy per-file nodes inside one `Scan`: binding reads only the first
 //! file's metadata, and every DuckDB thread runs one `ScanWorker` across the whole scan, opening files
 //! on DuckDB's async pool and stealing chunks across files. Every file is opened and planned
 //! through the [`FileFormat`](scandal::format::FileFormat) its function's
@@ -77,7 +77,7 @@ impl TableBindState {
 }
 
 /// Binds a table scan of `format` over `paths`, reading only the first file's metadata, through
-/// the binding query's `FileSystem`.
+/// the binding request's `FileSystem`.
 pub(crate) fn table_scan_bind(
     format: FormatRef,
     client_context: cpp::duckdb_client_context,
@@ -178,8 +178,8 @@ pub(crate) fn table_scan_init_global(
         .iter()
         .map(|path| io.register_object(file_spec(path)))
         .collect();
-    let layout = table.table.layout(&table.paths)?;
-    let prepared = layout.prepare(request, ScanOrder::Unordered)?;
+    let snapshot = table.table.snapshot(&table.paths)?;
+    let prepared = snapshot.prepare(request, ScanOrder::Unordered)?;
     let mut builder = prepared
         .builder(Arc::clone(io.scheduler()))
         .with_file_metadata_sink(Arc::<TableFiles>::clone(&table.table))
@@ -188,8 +188,8 @@ pub(crate) fn table_scan_init_global(
         let budget = io.scheduler().limits().concurrency.max(1);
         builder = builder.map_options(|options| {
             options
-                .with_target_pending_opens_per_worker(budget.min(2))
-                .with_max_active_files_per_scan(budget)
+                .with_target_pending_expansions_per_worker(budget.min(2))
+                .with_max_expansion_permits_per_scan(budget)
         });
     }
     let scan = ScandalTableScan::new(builder.start(), registered, io);
@@ -200,7 +200,7 @@ pub(crate) fn table_scan_init_global(
     })
 }
 
-/// Fails unless the query scans whole files: the table-scan functions advertise no
+/// Fails unless the request scans whole files: the table-scan functions advertise no
 /// `file_row_number` column, so no per-file row filter should arrive.
 fn ensure_whole_files(global: &GlobalState) -> VortexResult<()> {
     if global.filter.row_range.is_some() || !matches!(global.filter.row_selection, Selection::All) {

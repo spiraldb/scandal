@@ -9,7 +9,7 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use super::DecodeCache;
 use crate::compile::ScanProgram;
 use crate::morsel::CanonicalSlots;
-use crate::plan::{ColMask, FieldMask, FieldMaskOps, LeafDecodeContext, Plan, ReadBuffers, RowSet};
+use crate::plan::{ColMask, DecodeCx, FieldMask, FieldMaskOps, Plan, ReadBuffers, RowSet};
 use crate::scan::planner::expansion::DeleteAction;
 
 use super::fields::ProjectedFields;
@@ -201,8 +201,7 @@ pub(super) fn decode_selection(
             bindings.project_leaf(array, masks, is_root, exec_ctx)
         }
         Plan::Leaf(leaf) => {
-            let mut cx =
-                LeafDecodeContext::new(bindings.canonical_slots, &mut decode_cache.col_cache);
+            let mut cx = DecodeCx::new(bindings.canonical_slots, &mut decode_cache.col_cache);
             let array = leaf.decode(rows, buffers, &mut cx)?;
             bindings.project_leaf(array, masks, is_root, exec_ctx)
         }
@@ -334,7 +333,7 @@ pub(super) fn decode_selection(
                 restriction.apply(rows).len() != rows.len()
             } =>
         {
-            vortex_bail!("Nested query selection cannot shift positions within a column")
+            vortex_bail!("Nested request selection cannot shift positions within a column")
         }
         Plan::Deleted { deletes, .. }
             if !matches!(
@@ -360,14 +359,14 @@ pub(super) fn decode_selection(
             allow_canonicalize,
             exec_ctx,
         ),
-        Plan::RowSequence(seq) => {
+        Plan::Concat(seq) => {
             let single = seq.partition_count() == 1;
             // Root slots are keyed by local rows, which can coincide in adjacent partitions.
             let isolate_slots = (is_root || bindings.program.is_none()) && !single;
             let mut chunks = Vec::new();
             for part in seq.selected(rows) {
                 let part = part?;
-                let child = part.materialize(None)?;
+                let child = part.partition_plan(None)?;
                 if child.is_proven_empty() {
                     vortex_bail!(
                         "cannot decode selected rows of pruned partition {}",

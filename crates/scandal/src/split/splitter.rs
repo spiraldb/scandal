@@ -16,7 +16,7 @@ use crate::io::{IoLimits, IoScheduler};
 use crate::kernel::RowSet;
 use crate::operator::scan::ScanRequest;
 use crate::plan::{
-    AggRequest, DeleteSource, NodeTask, Plan, PreloadedDeletes, RowRestriction, RowSequence,
+    AggRequest, DeleteSource, NodeTask, PartitionSequence, Plan, PreloadedDeletes, RowRestriction,
     RowSpan, SeekGranularity, SelectedPartition,
 };
 use crate::scan::ScanOrder;
@@ -117,7 +117,7 @@ impl PlanSegment {
     }
 
     /// Each mask moves to the child's origin independently. Taking a complement
-    /// of the combined live rows would turn query pruning into stored deletes.
+    /// of the combined live rows would turn request pruning into stored deletes.
     fn child(&self, span: RowSpan, plan: Arc<Plan>) -> Self {
         let pending_deletes = self.pending_deletes.as_ref().map(|source| {
             Arc::new(WindowedDeleteSource::new(
@@ -127,16 +127,16 @@ impl PlanSegment {
         });
         let mut child = Self {
             root_row_range: RowSpan::new(self.root_row_range.clone())
-                .to_parent(span.parent_row_range()),
+                .range_to_parent(span.parent_row_range()),
             source_row_range: RowSpan::new(self.source_row_range.clone())
-                .to_parent(span.parent_row_range()),
+                .range_to_parent(span.parent_row_range()),
             source_id: self.source_id.clone(),
             plan,
             pending_deletes,
             deleted: self
                 .deleted
                 .as_ref()
-                .map(|d| span.local_selection(d))
+                .map(|d| span.selection_to_local(d))
                 .filter(|d| !d.is_empty()),
             restriction: self.restriction.as_ref().map(|r| r.local(span)),
             estimated_live_rows: span.row_count(),
@@ -236,7 +236,7 @@ impl Splitter {
         self
     }
 
-    /// Bind the query used for physical expansion and pruning. One snapshot
+    /// Bind the request used for physical expansion and pruning. One snapshot
     /// governs the entire split, including children opened after an I/O wait.
     #[must_use]
     pub fn with_request(mut self, request: ScanRequest) -> Self {
@@ -505,7 +505,7 @@ impl Splitter {
         total: u64,
         request: &ExpansionRequest,
     ) -> VortexResult<(Vec<FrontierSlot>, Option<usize>)> {
-        if let Plan::RowSequence(seq) = root_plan.execution_data().as_ref()
+        if let Plan::Concat(seq) = root_plan.execution_data().as_ref()
             && !self.child_sources.is_empty()
             && self.child_sources.len() == seq.partition_count()
         {
@@ -513,7 +513,7 @@ impl Splitter {
             let demand = request.demand_for(root_plan.dtype());
             for part in seq.selected(&RowSet::from_range(0..total)) {
                 let part = part?;
-                let child = part.materialize(Some(&demand))?;
+                let child = part.partition_plan(Some(&demand))?;
                 if child.is_proven_empty() {
                     continue;
                 }
@@ -716,7 +716,7 @@ impl Splitter {
                                 );
                             }
                             PreloadedDeletes::Lazy => {
-                                // Push `DeleteSource` inward past `Lazy`/`Zoned`/`RowSequence` so data
+                                // Push `DeleteSource` inward past `Lazy`/`Zoned`/`PartitionSequence` so data
                                 // min/max pruning runs BEFORE any delete-file I/O (`DESIGN.md` §0.8 / `R7`)!
                                 seg.plan = Arc::clone(data);
                                 seg.pending_deletes = Some(Arc::clone(deletes));
@@ -775,10 +775,10 @@ impl Splitter {
                             );
                         }
                     }
-                    Plan::RowSequence(seq) => {
-                        if let RowSequence::OnDemand(_) = seq
+                    Plan::Concat(seq) => {
+                        if let PartitionSequence::OnDemand(source) = seq
                             && (expansion_depth == ExpansionDepth::MinimalHierarchy
-                                || !seq.may_open_files())
+                                || source.is_chunk_sequence())
                             && !has_filters
                             && !seg.has_restrictions()
                             && seq.partition_count() > target_splits
@@ -795,8 +795,8 @@ impl Splitter {
                                     continue;
                                 }
                                 next.push(FrontierSlot::Ready(PlanSegment {
-                                    root_row_range: global.to_parent(rows.clone()),
-                                    source_row_range: source.to_parent(rows.clone()),
+                                    root_row_range: global.range_to_parent(rows.clone()),
+                                    source_row_range: source.range_to_parent(rows.clone()),
                                     estimated_live_rows: rows.end - rows.start,
                                     source_id: seg.source_id.clone(),
                                     plan,
@@ -806,7 +806,8 @@ impl Splitter {
                                 }));
                             }
                         } else if seg.pending_deletes.is_none()
-                            && (seg.has_restrictions() && matches!(seq, RowSequence::OnDemand(_))
+                            && (seg.has_restrictions()
+                                && matches!(seq, PartitionSequence::OnDemand(_))
                                 || Self::should_descend_sequence(
                                     &seg.plan,
                                     current_count,
@@ -828,7 +829,7 @@ impl Splitter {
                             };
                             for part in seq.selected(&live) {
                                 let part = part?;
-                                let child = part.materialize(Some(&demand))?;
+                                let child = part.partition_plan(Some(&demand))?;
                                 if !child.is_proven_empty() {
                                     Self::push_child(&seg, child, &part, &mut next);
                                 }
@@ -914,11 +915,11 @@ impl Splitter {
                 expand_lazy,
             );
         }
-        let Plan::RowSequence(seq) = plan else {
+        let Plan::Concat(seq) = plan else {
             return false;
         };
         // Look through stored singletons without opening deferred descriptors.
-        if let RowSequence::Stored(children) = seq
+        if let PartitionSequence::Stored(children) = seq
             && let [only] = &children[..]
         {
             return Self::should_descend_sequence(
@@ -944,11 +945,11 @@ impl Splitter {
             Plan::Zoned { data, .. } | Plan::Indexed { data, .. } => {
                 has_filters || Self::contains_unresolved_inner(data, has_filters, expand_lazy)
             }
-            Plan::RowSequence(RowSequence::Stored(children)) => children
+            Plan::Concat(PartitionSequence::Stored(children)) => children
                 .iter()
                 .any(|c| Self::contains_unresolved_inner(c, has_filters, expand_lazy)),
-            Plan::RowSequence(RowSequence::OnDemand(source)) => {
-                has_filters || (expand_lazy && source.may_open_files())
+            Plan::Concat(PartitionSequence::OnDemand(source)) => {
+                has_filters || (expand_lazy && !source.is_chunk_sequence())
             }
             _ => false,
         }
@@ -1171,7 +1172,7 @@ impl Splitter {
             | Plan::Zoned { data, .. }
             | Plan::Indexed { data, .. } => Self::has_opaque_window(data),
             Plan::Dict { codes, .. } => Self::has_opaque_window(codes),
-            Plan::RowSequence(RowSequence::Stored(children)) => {
+            Plan::Concat(PartitionSequence::Stored(children)) => {
                 children.iter().any(|child| Self::has_opaque_window(child))
             }
             Plan::List {
@@ -1183,7 +1184,7 @@ impl Splitter {
             Plan::Empty { .. }
             | Plan::Struct { .. }
             | Plan::Leaf(_)
-            | Plan::RowSequence(RowSequence::OnDemand(_)) => false,
+            | Plan::Concat(PartitionSequence::OnDemand(_)) => false,
         }
     }
 
@@ -1194,19 +1195,19 @@ impl Splitter {
         if !self.respect_seek_granularity {
             return Ok(true);
         }
-        if let Plan::RowSequence(seq @ RowSequence::OnDemand(_)) = seg.plan.as_ref()
+        if let Plan::Concat(seq @ PartitionSequence::OnDemand(_)) = seg.plan.as_ref()
             && !seg.has_restrictions()
         {
             // An earlier source can leave a partially filled bucket. Cutting
             // at a child boundary is always legal. Only inspect the descriptor
             // containing the cut when the bucket would divide a child.
-            let Some(index) = seq.child_index_at_row(needed) else {
+            let Some(index) = seq.partition_index_at_row(needed) else {
                 vortex_bail!("no partition covers split boundary {needed}");
             };
             if seq.partition_span(index)?.parent_row_range().start == needed {
                 return Ok(true);
             }
-            let child = seq.materialize(index, None)?;
+            let child = seq.partition_plan(index, None)?;
             return Ok(WindowedPlan::seek_granularity(&child) == SeekGranularity::Row);
         }
         Ok(WindowedPlan::seek_granularity(&seg.plan) == SeekGranularity::Row)

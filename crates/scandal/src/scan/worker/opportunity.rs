@@ -18,7 +18,7 @@ pub(super) enum FilterInput<'a> {
 }
 
 impl ScanWorker {
-    // Match the bound input by name and type, not by query ordinal. A bare
+    // Match the bound input by name and type, not by request ordinal. A bare
     // root, nested access or references to multiple physical fields make
     // the price of one column misleading.
     fn preview_field(expr: &BoundExpression, dtype: &DType) -> Option<FieldId> {
@@ -97,7 +97,7 @@ impl ScanWorker {
                 };
                 let preview = match data {
                     Plan::Struct { fields, row_count } => {
-                        let child = fields.resident_field(field);
+                        let child = fields.resident_field_plan(field);
                         if let Some(Plan::Leaf(leaf)) = child.as_deref()
                             && leaf.row_count() == *row_count
                         {

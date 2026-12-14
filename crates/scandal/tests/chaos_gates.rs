@@ -26,10 +26,10 @@ use scandal::compile::{
 use scandal::io::IoRequest;
 use scandal::morsel::{CanonicalSlots, DictShortCircuit, ListReadState, ListRegime};
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
+use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
 use scandal::plan::{
-    ColMask, FieldId, FieldTable, LeafDecodeContext, LeafNode, Plan, ReadBuffers, RowSet,
-    checked_add, col, eq, gt, lit,
+    ColMask, DecodeCx, FieldId, FieldSource, LeafNode, Plan, ReadBuffers, RowSet, checked_add, col,
+    eq, gt, lit,
 };
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::buffer::BufferHandle;
@@ -78,7 +78,7 @@ fn s2_ultra_wide_10k_columns_projects_ok() {
             &self,
             rows: &RowSet,
             _bufs: &ReadBuffers,
-            _cx: &mut LeafDecodeContext<'_>,
+            _cx: &mut DecodeCx<'_>,
         ) -> VortexResult<ArrayRef> {
             self.decoded.fetch_add(1, Ordering::Relaxed);
             let n = usize::try_from(rows.len()).unwrap_or(0);
@@ -92,11 +92,11 @@ fn s2_ultra_wide_10k_columns_projects_ok() {
         leaf_dtype: DType,
         decoded_count: Arc<AtomicUsize>,
     }
-    impl FieldTable for Wide10KTable {
+    impl FieldSource for Wide10KTable {
         fn dtype(&self) -> &DType {
             &self.dtype
         }
-        fn fields(
+        fn field_plans(
             &self,
             masks: &[scandal::plan::FieldMask],
         ) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
@@ -147,9 +147,9 @@ fn s2_ultra_wide_10k_columns_projects_ok() {
     let mut emitted = Vec::new();
     loop {
         match w.step().expect("step") {
-            WorkerProgress::Batch(arr) => emitted.push(arr),
-            WorkerProgress::Done => break,
-            WorkerProgress::Yield | WorkerProgress::Blocked(_) => {}
+            ScanWorkerProgress::Batch(arr) => emitted.push(arr),
+            ScanWorkerProgress::Done => break,
+            ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => {}
         }
     }
     assert_eq!(decoded_count.load(Ordering::Relaxed), 5);
@@ -242,7 +242,7 @@ fn s5_filtered_fixed_size_list_1536_skips_unmatched_vectors() {
             &self,
             rows: &RowSet,
             _bufs: &ReadBuffers,
-            _cx: &mut LeafDecodeContext<'_>,
+            _cx: &mut DecodeCx<'_>,
         ) -> VortexResult<ArrayRef> {
             let mut vals = Vec::with_capacity(usize::try_from(rows.len()).unwrap_or(0));
             for r in rows.to_runs_vec() {
@@ -271,7 +271,7 @@ fn s5_filtered_fixed_size_list_1536_skips_unmatched_vectors() {
             &self,
             rows: &RowSet,
             _bufs: &ReadBuffers,
-            _cx: &mut LeafDecodeContext<'_>,
+            _cx: &mut DecodeCx<'_>,
         ) -> VortexResult<ArrayRef> {
             let n = usize::try_from(rows.len()).unwrap_or(0);
             self.decoded_rows.fetch_add(n, Ordering::Relaxed);
@@ -285,11 +285,11 @@ fn s5_filtered_fixed_size_list_1536_skips_unmatched_vectors() {
         c0: Arc<Plan>,
         c1: Arc<Plan>,
     }
-    impl FieldTable for TwoColTable {
+    impl FieldSource for TwoColTable {
         fn dtype(&self) -> &DType {
             &self.dtype
         }
-        fn fields(
+        fn field_plans(
             &self,
             masks: &[scandal::plan::FieldMask],
         ) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
@@ -337,7 +337,7 @@ fn s5_filtered_fixed_size_list_1536_skips_unmatched_vectors() {
         Scan::open(plan, ScanRequest::from(program), ScanOrder::RowOrdered).expect("valid scan");
     let mut w = scan.worker();
     loop {
-        if matches!(w.step().expect("step"), WorkerProgress::Done) {
+        if matches!(w.step().expect("step"), ScanWorkerProgress::Done) {
             break;
         }
     }

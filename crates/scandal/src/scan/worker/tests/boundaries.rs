@@ -1,6 +1,6 @@
 use super::*;
 use crate::plan::MetadataRequest;
-use crate::plan::RowSequence;
+use crate::plan::PartitionSequence;
 use crate::scan::SubtreeRanking;
 
 fn schema() -> DType {
@@ -18,7 +18,7 @@ fn tracked(values: &[i64]) -> (Arc<Plan>, Arc<AtomicUsize>) {
         TrackingLeaf::new(PrimitiveArray::from_iter(values.iter().copied()).into_array());
     let plan = Plan::Struct {
         row_count: values.len() as u64,
-        fields: Arc::new(VecFieldTable {
+        fields: Arc::new(VecFieldSource {
             dtype: schema(),
             cols: vec![column],
         }),
@@ -98,7 +98,7 @@ impl PartitionRowIndex for Children {
         VALUES.len() as u64
     }
 
-    fn child_row_range(&self, i: usize) -> Range<u64> {
+    fn partition_row_range(&self, i: usize) -> Range<u64> {
         let start = i as u64 * 4;
         start..start + 4
     }
@@ -117,11 +117,11 @@ impl PartitionSource for Children {
         Some(self)
     }
 
-    fn may_open_files(&self) -> bool {
+    fn may_need_expansion_permit(&self) -> bool {
         false
     }
 
-    fn materialize(&self, i: usize, _: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
+    fn partition_plan(&self, i: usize, _: Option<&SubtreeDemand>) -> VortexResult<Arc<Plan>> {
         self.materialized.lock().push(i);
         Ok(tracked(&VALUES[i * 4..i * 4 + 4]).0)
     }
@@ -169,7 +169,7 @@ fn ragged_hints_rank_selected_children_without_splitting_them() -> VortexResult<
             descending,
             requested: Mutex::default(),
         });
-        let data = Arc::new(Plan::RowSequence(RowSequence::OnDemand(source.clone())));
+        let data = Arc::new(Plan::Concat(PartitionSequence::OnDemand(source.clone())));
         let zone = |data| {
             Arc::new(Plan::Zoned {
                 data,

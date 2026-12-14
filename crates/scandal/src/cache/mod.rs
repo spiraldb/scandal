@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 //! Sans-IO pluggable key-value cache (`KvCache`), admission policies (`CachePolicy`), canonical
-//! plan/query fingerprinting, version-tagged binary codecs, and non-blocking out-of-band writer.
+//! plan/request fingerprinting, version-tagged binary codecs, and non-blocking out-of-band writer.
 
 pub mod codec;
 pub mod fingerprint;

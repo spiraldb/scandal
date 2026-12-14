@@ -158,7 +158,7 @@ impl CanonicalFingerprint {
         ))
     }
 
-    /// Fingerprints a full scan or aggregate query `(plan_id, static_conjuncts, emit, root_dtype)`
+    /// Fingerprints a full scan or aggregate request `(plan_id, static_conjuncts, emit, root_dtype)`
     /// into [`CacheNamespace::AggregatePartial`] (for [`Emit::Aggregate`]) or
     /// [`CacheNamespace::ScanResult`] (for `Project`, `GroupBy`, `Unnest`).
     ///
@@ -169,7 +169,7 @@ impl CanonicalFingerprint {
     pub fn scan_result_key(
         plan_id: &PlanCacheIdentity,
         static_conjuncts: &[BoundExpression],
-        query: &ScanProgram,
+        request: &ScanProgram,
         root_dtype: &DType,
     ) -> Option<CacheKey> {
         let mut flat_conjuncts = Vec::with_capacity(static_conjuncts.len());
@@ -195,12 +195,12 @@ impl CanonicalFingerprint {
         for d in &conjunct_digests {
             h.update(d);
         }
-        let emit = query.emit();
+        let emit = request.emit();
         // A result produced with permission to reassociate floating sums
         // cannot satisfy a stricter execution of the same expressions.
-        hash_usize(&mut h, query.aggregates().len());
-        for slot in 0..query.aggregates().len() {
-            h.update(&[match query.partial_merge_order(slot) {
+        hash_usize(&mut h, request.aggregates().len());
+        for slot in 0..request.aggregates().len() {
+            h.update(&[match request.partial_merge_order(slot) {
                 PartialMergeOrder::Reorderable => 0,
                 PartialMergeOrder::Positioned => 1,
                 PartialMergeOrder::Ordered => 2,

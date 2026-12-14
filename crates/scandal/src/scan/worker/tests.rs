@@ -32,7 +32,7 @@ use vortex_functions::expr::byte_length;
 
 use crate::compile::{EvidenceEvaluator, ScanProgram, ZoneStats};
 use crate::format::ExpansionRequest;
-use crate::format::LayoutDemand;
+use crate::format::SubtreeDemand;
 use crate::io::{
     ByteRead, FetchPriority, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectId, ObjectIdentity,
     ObjectSpec, PhysicalRead, PhysicalReadResult, ReadBatchBuilder, ReadTarget,
@@ -41,15 +41,15 @@ use crate::kernel::CoalesceConfig;
 use crate::operator::scan::ScanRequest;
 use crate::plan::ListMapping;
 use crate::plan::{
-    AggRequest, AggregateFnRef, Chunking, ColMask, CompareOperator, DeleteSource,
+    AggRequest, AggregateFnRef, Chunking, ColMask, CompareOperator, DecodeCx, DeleteSource,
     DynamicExpression, DynamicExpressionOptions, DynamicExpressionSource, Emit, EvidenceCost,
-    Field, FieldId, FieldMask, FieldMaskOps, FieldPath, FieldTable, IndexEvidence, LazyLayout,
-    LazyNode, LeafDecodeContext, LeafNode, NodeIo, PartitionRowIndex, PartitionSource, Plan,
-    ReadBuffers, RowSet, ScalarFnExprExt, ScalarFnVTable, SecondaryIndex, SeekGranularity, ShareId,
-    UnnestNullHandling, UnnestSpec, ZoneBounds, ZoneSelection, ZoneSource, and, cast, col, dynamic,
-    eq, get_item, gt, gt_eq, is_null, lit, lt, lt_eq, not_eq, or, pack, root,
+    Field, FieldId, FieldMask, FieldMaskOps, FieldPath, FieldSource, IndexEvidence, IoCx, LazyNode,
+    LeafNode, PartitionRowIndex, PartitionSource, Plan, ReadBuffers, RowSet, ScalarFnExprExt,
+    ScalarFnVTable, SecondaryIndex, SeekGranularity, ShareId, UnnestNullHandling, UnnestSpec,
+    ZoneBounds, ZoneSelection, ZoneSource, and, cast, col, dynamic, eq, get_item, gt, gt_eq,
+    is_null, lit, lt, lt_eq, not_eq, or, pack, root,
 };
-use crate::scan::{EvidencePolicy, Scan, ScanOptions, ScanOrder, WorkerProgress, WorkerStep};
+use crate::scan::{EvidencePolicy, Scan, ScanOptions, ScanOrder, ScanWorkerProgress, WorkerStep};
 
 #[derive(Debug)]
 struct CountingLeaf {
@@ -87,7 +87,7 @@ impl LeafNode for CountingLeaf {
         &self,
         rows: &RowSet,
         _bufs: &ReadBuffers,
-        _cx: &mut LeafDecodeContext<'_>,
+        _cx: &mut DecodeCx<'_>,
     ) -> VortexResult<ArrayRef> {
         self.decodes.fetch_add(1, Ordering::Relaxed);
         let idx: Vec<u64> = rows.to_runs_vec().into_iter().flatten().collect();
@@ -96,17 +96,17 @@ impl LeafNode for CountingLeaf {
 }
 
 #[derive(Debug)]
-struct VecFieldTable {
+struct VecFieldSource {
     dtype: DType,
     cols: Vec<Arc<Plan>>,
 }
 
-impl FieldTable for VecFieldTable {
+impl FieldSource for VecFieldSource {
     fn dtype(&self) -> &DType {
         &self.dtype
     }
 
-    fn fields(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
+    fn field_plans(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
         let indices = FieldMaskOps::resolve_struct_indices(&self.dtype, masks);
         Ok(indices
             .into_iter()
@@ -130,7 +130,7 @@ impl SecondaryIndex for CountingColIoIndex {
         &self,
         _predicate: &BoundExpression,
         _row_span: Range<u64>,
-        _io: &mut NodeIo<'_>,
+        _io: &mut IoCx<'_>,
     ) -> BoxFuture<'_, VortexResult<IndexEvidence>> {
         self.eval_calls.fetch_add(1, Ordering::Relaxed);
         Box::pin(async { Ok(IndexEvidence::Unknown) })
@@ -143,7 +143,7 @@ fn drain_scan_i64(scan: &Scan, sched: &IoScheduler) -> VortexResult<Vec<i64>> {
     let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
     loop {
         match worker.step()? {
-            WorkerProgress::Batch(arr) => {
+            ScanWorkerProgress::Batch(arr) => {
                 let st = arr.execute::<StructArray>(&mut ctx)?;
                 out.extend_from_slice(
                     st.unmasked_field(0)
@@ -152,7 +152,7 @@ fn drain_scan_i64(scan: &Scan, sched: &IoScheduler) -> VortexResult<Vec<i64>> {
                         .as_slice::<i64>(),
                 );
             }
-            WorkerProgress::Yield | WorkerProgress::Blocked(_) => {
+            ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => {
                 let mut prs: Vec<PhysicalRead> = Vec::new();
                 sched.take_reads(64, &mut prs);
                 for pr in prs {
@@ -164,7 +164,7 @@ fn drain_scan_i64(scan: &Scan, sched: &IoScheduler) -> VortexResult<Vec<i64>> {
                     sched.complete(pr.id, Ok(PhysicalReadResult::new(buf, None)));
                 }
             }
-            WorkerProgress::Done => break,
+            ScanWorkerProgress::Done => break,
         }
     }
     Ok(out)
@@ -216,7 +216,7 @@ fn shared_dict_values_cached_across_morsels_and_invalidated_on_dynamic_update() 
         })));
         morsels.push(Arc::new(Plan::Struct {
             row_count: 4,
-            fields: Arc::new(VecFieldTable {
+            fields: Arc::new(VecFieldSource {
                 dtype: st_dt.clone(),
                 cols: vec![dict, pay],
             }),
@@ -294,7 +294,7 @@ fn shared_dict_values_cached_across_morsels_and_invalidated_on_dynamic_update() 
     let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
     let mut first_two = Vec::new();
     while first_two.len() < 2 {
-        if let WorkerProgress::Batch(b) = worker.step()? {
+        if let ScanWorkerProgress::Batch(b) = worker.step()? {
             first_two.push(b);
         }
     }
@@ -304,12 +304,12 @@ fn shared_dict_values_cached_across_morsels_and_invalidated_on_dynamic_update() 
     let mut rem_rows = 0_usize;
     loop {
         match worker.step()? {
-            WorkerProgress::Batch(b) => {
+            ScanWorkerProgress::Batch(b) => {
                 let st = b.execute::<StructArray>(&mut ctx)?;
                 rem_rows += st.len();
             }
-            WorkerProgress::Yield | WorkerProgress::Blocked(_) => {}
-            WorkerProgress::Done => break,
+            ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => {}
+            ScanWorkerProgress::Done => break,
         }
     }
     assert_eq!(
@@ -388,7 +388,7 @@ fn column_indexed_dict_on_s3_respects_roi_gate_floor() -> VortexResult<()> {
     })));
     let root = Arc::new(Plan::Struct {
         row_count: n as u64,
-        fields: Arc::new(VecFieldTable {
+        fields: Arc::new(VecFieldSource {
             dtype: st_dt.clone(),
             cols: vec![indexed_dict, pay_col],
         }),
@@ -415,10 +415,6 @@ struct EphemeralDictLazyNode {
 }
 
 impl LazyNode for EphemeralDictLazyNode {
-    fn layout(&self) -> LazyLayout<'_> {
-        LazyLayout::Opaque
-    }
-
     fn has_exact_physical_rows(&self) -> bool {
         true
     }
@@ -434,7 +430,7 @@ impl LazyNode for EphemeralDictLazyNode {
     fn expand<'a>(
         &'a self,
         _request: &'a crate::format::ExpansionRequest,
-        _io: &'a mut NodeIo<'_>,
+        _io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         // Even morsels: code 0 == "AIR", code 1 == "RAIL".
         // Odd morsels:  code 0 == "RAIL", code 1 == "AIR".
@@ -469,7 +465,7 @@ impl LazyNode for EphemeralDictLazyNode {
         })));
         let plan = Arc::new(Plan::Struct {
             row_count: 2,
-            fields: Arc::new(VecFieldTable {
+            fields: Arc::new(VecFieldSource {
                 dtype: self.dtype.clone(),
                 cols: vec![dict, pay],
             }),
@@ -510,7 +506,7 @@ fn ephemeral_lazy_dicts_with_colliding_share_id_never_aba_and_bound_cache_size()
     let mut got = Vec::new();
     loop {
         match worker.step()? {
-            WorkerProgress::Batch(arr) => {
+            ScanWorkerProgress::Batch(arr) => {
                 let st = arr.execute::<StructArray>(&mut ctx)?;
                 got.extend_from_slice(
                     st.unmasked_field(0)
@@ -519,8 +515,8 @@ fn ephemeral_lazy_dicts_with_colliding_share_id_never_aba_and_bound_cache_size()
                         .as_slice::<i64>(),
                 );
             }
-            WorkerProgress::Yield | WorkerProgress::Blocked(_) => {}
-            WorkerProgress::Done => break,
+            ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => {}
+            ScanWorkerProgress::Done => break,
         }
     }
     let expected: Vec<i64> = (0..80_i64)
@@ -545,10 +541,6 @@ struct IoBlockingLazy {
 }
 
 impl LazyNode for IoBlockingLazy {
-    fn layout(&self) -> LazyLayout<'_> {
-        LazyLayout::Opaque
-    }
-
     fn estimated_physical_rows(&self) -> u64 {
         0
     }
@@ -560,7 +552,7 @@ impl LazyNode for IoBlockingLazy {
     fn expand<'a>(
         &'a self,
         _request: &'a crate::format::ExpansionRequest,
-        io: &'a mut NodeIo<'_>,
+        io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         self.expand_values(io, [10, 20])
     }
@@ -569,7 +561,7 @@ impl LazyNode for IoBlockingLazy {
 impl IoBlockingLazy {
     fn expand_values<'a>(
         &'a self,
-        io: &'a mut NodeIo<'_>,
+        io: &'a mut IoCx<'_>,
         [first, second]: [i64; 2],
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         let target = ReadTarget::new(self.object, ByteRead::range(0, 16));
@@ -589,7 +581,7 @@ impl IoBlockingLazy {
                 })));
                 Arc::new(Plan::Struct {
                     row_count,
-                    fields: Arc::new(VecFieldTable {
+                    fields: Arc::new(VecFieldSource {
                         dtype: dtype.clone(),
                         cols: vec![leaf],
                     }),
@@ -644,12 +636,12 @@ fn idle_worker_waits_for_metadata_open_or_cancellation() -> VortexResult<()> {
     let mut w1 = scan.worker();
 
     // Worker 0 claims the pending subtree and blocks on I/O.
-    assert!(matches!(w0.step()?, WorkerProgress::Blocked(_)));
+    assert!(matches!(w0.step()?, ScanWorkerProgress::Blocked(_)));
 
     // The frontier is empty while worker 0 owns the subtree. Worker 1
     // must block on the frontier waiter until more work becomes available.
     let frontier_waiter = match w1.step()? {
-        WorkerProgress::Blocked(w) => w,
+        ScanWorkerProgress::Blocked(w) => w,
         other => panic!("expected idle worker to block on frontier waiter, got {other:?}"),
     };
     assert!(!frontier_waiter.has_advanced());
@@ -668,7 +660,7 @@ fn idle_worker_waits_for_metadata_open_or_cancellation() -> VortexResult<()> {
     );
     assert!(matches!(
         w0.step()?,
-        WorkerProgress::Yield | WorkerProgress::Batch(_)
+        ScanWorkerProgress::Yield | ScanWorkerProgress::Batch(_)
     ));
     assert!(
         frontier_waiter.has_advanced(),
@@ -684,10 +676,10 @@ fn idle_worker_waits_for_metadata_open_or_cancellation() -> VortexResult<()> {
     )?;
     let mut a = scan2.worker();
     let mut b = scan2.worker();
-    assert!(matches!(a.step()?, WorkerProgress::Blocked(_)));
+    assert!(matches!(a.step()?, ScanWorkerProgress::Blocked(_)));
     let w = match b.step()? {
-        WorkerProgress::Blocked(w) => w,
-        other => panic!("expected WorkerProgress::Blocked, got {other:?}"),
+        ScanWorkerProgress::Blocked(w) => w,
+        other => panic!("expected ScanWorkerProgress::Blocked, got {other:?}"),
     };
     assert!(!w.has_advanced());
     drop(a);
@@ -695,12 +687,12 @@ fn idle_worker_waits_for_metadata_open_or_cancellation() -> VortexResult<()> {
         w.has_advanced(),
         "dropping a worker during a metadata open must wake peers"
     );
-    let WorkerProgress::Blocked(wait) = b.step()? else {
+    let ScanWorkerProgress::Blocked(wait) = b.step()? else {
         panic!("the pending footer must survive worker retirement");
     };
     scan2.cancel();
     assert!(wait.has_advanced());
-    assert!(matches!(b.step()?, WorkerProgress::Done));
+    assert!(matches!(b.step()?, ScanWorkerProgress::Done));
     Ok(())
 }
 
@@ -741,7 +733,7 @@ fn budget_driven_lookahead_coalesces_column_major_chunks_and_leaks_zero_bytes() 
             &self,
             _rows: &RowSet,
             bufs: &ReadBuffers,
-            _cx: &mut LeafDecodeContext<'_>,
+            _cx: &mut DecodeCx<'_>,
         ) -> VortexResult<ArrayRef> {
             let target = ReadTarget::new(self.object, ByteRead::range(self.offset, self.byte_len));
             assert!(
@@ -778,7 +770,7 @@ fn budget_driven_lookahead_coalesces_column_major_chunks_and_leaks_zero_bytes() 
             })));
             Arc::new(Plan::Struct {
                 row_count: 2,
-                fields: Arc::new(VecFieldTable {
+                fields: Arc::new(VecFieldSource {
                     dtype: st_dt.clone(),
                     cols: vec![leaf],
                 }),
@@ -794,9 +786,9 @@ fn budget_driven_lookahead_coalesces_column_major_chunks_and_leaks_zero_bytes() 
     let mut batches = 0usize;
     loop {
         match worker.step()? {
-            WorkerProgress::Batch(_) => batches += 1,
-            WorkerProgress::Yield => {}
-            WorkerProgress::Blocked(_) => {
+            ScanWorkerProgress::Batch(_) => batches += 1,
+            ScanWorkerProgress::Yield => {}
+            ScanWorkerProgress::Blocked(_) => {
                 let mut prs = Vec::new();
                 sched.take_reads(64, &mut prs);
                 physical_reads += prs.len();
@@ -806,7 +798,7 @@ fn budget_driven_lookahead_coalesces_column_major_chunks_and_leaks_zero_bytes() 
                     sched.complete(pr.id, Ok(PhysicalReadResult::new(buf, None)));
                 }
             }
-            WorkerProgress::Done => break,
+            ScanWorkerProgress::Done => break,
         }
     }
     assert_eq!(batches, 8);
@@ -845,7 +837,7 @@ fn prefilter_evidence_wave_coalesces_multi_column_zone_stats_into_one_rtt() -> V
             &'a self,
             _predicate: &'a BoundExpression,
             _row_span: Range<u64>,
-            io: &'a mut NodeIo<'_>,
+            io: &'a mut IoCx<'_>,
         ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {
             let target = ReadTarget::new(self.object, ByteRead::range(self.offset, self.byte_len));
             let mut b = ReadBatchBuilder::with_capacity(1);
@@ -913,7 +905,7 @@ fn prefilter_evidence_wave_coalesces_multi_column_zone_stats_into_one_rtt() -> V
     })));
     let root = Arc::new(Plan::Struct {
         row_count: 4,
-        fields: Arc::new(VecFieldTable {
+        fields: Arc::new(VecFieldSource {
             dtype: st_dt.clone(),
             cols: vec![col_a, col_b, col_p],
         }),
@@ -928,9 +920,9 @@ fn prefilter_evidence_wave_coalesces_multi_column_zone_stats_into_one_rtt() -> V
     let mut rtt_waves = 0usize;
     loop {
         match worker.step()? {
-            WorkerProgress::Batch(arr) => panic!("expected empty scan, got {} rows", arr.len()),
-            WorkerProgress::Yield => {}
-            WorkerProgress::Blocked(_) => {
+            ScanWorkerProgress::Batch(arr) => panic!("expected empty scan, got {} rows", arr.len()),
+            ScanWorkerProgress::Yield => {}
+            ScanWorkerProgress::Blocked(_) => {
                 let mut prs = Vec::new();
                 sched.take_reads(64, &mut prs);
                 assert!(!prs.is_empty());
@@ -941,7 +933,7 @@ fn prefilter_evidence_wave_coalesces_multi_column_zone_stats_into_one_rtt() -> V
                     sched.complete(pr.id, Ok(PhysicalReadResult::new(buf, None)));
                 }
             }
-            WorkerProgress::Done => break,
+            ScanWorkerProgress::Done => break,
         }
     }
     assert_eq!(
@@ -997,7 +989,7 @@ fn decoupled_poll_overlaps_next_lazy_file_footer_before_current_file_cpu_decode(
             &self,
             _rows: &RowSet,
             bufs: &ReadBuffers,
-            _cx: &mut LeafDecodeContext<'_>,
+            _cx: &mut DecodeCx<'_>,
         ) -> VortexResult<ArrayRef> {
             let target = ReadTarget::new(self.object, ByteRead::range(self.offset, self.byte_len));
             assert!(bufs.get(&target).is_some(), "missing chunk buffer");
@@ -1014,10 +1006,6 @@ fn decoupled_poll_overlaps_next_lazy_file_footer_before_current_file_cpu_decode(
     }
 
     impl LazyNode for LazyFile {
-        fn layout(&self) -> LazyLayout<'_> {
-            LazyLayout::Opaque
-        }
-
         fn estimated_physical_rows(&self) -> u64 {
             0
         }
@@ -1029,7 +1017,7 @@ fn decoupled_poll_overlaps_next_lazy_file_footer_before_current_file_cpu_decode(
         fn expand<'a>(
             &'a self,
             _request: &'a crate::format::ExpansionRequest,
-            io: &'a mut NodeIo<'_>,
+            io: &'a mut IoCx<'_>,
         ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
             let target = ReadTarget::new(self.object, ByteRead::range(self.footer_offset, 16));
             let mut b = ReadBatchBuilder::with_capacity(1);
@@ -1052,7 +1040,7 @@ fn decoupled_poll_overlaps_next_lazy_file_footer_before_current_file_cpu_decode(
                     })));
                     children.push(Arc::new(Plan::Struct {
                         row_count: n,
-                        fields: Arc::new(VecFieldTable {
+                        fields: Arc::new(VecFieldSource {
                             dtype: dtype.clone(),
                             cols: vec![leaf],
                         }),
@@ -1222,7 +1210,7 @@ fn unlock_io_compute_work_prioritized_before_terminal_emit_batch() -> VortexResu
             &self,
             rows: &RowSet,
             bufs: &ReadBuffers,
-            _cx: &mut LeafDecodeContext<'_>,
+            _cx: &mut DecodeCx<'_>,
         ) -> VortexResult<ArrayRef> {
             let target = ReadTarget::new(self.object, ByteRead::range(self.offset, self.byte_len));
             assert!(bufs.get(&target).is_some(), "missing buffer");
@@ -1265,7 +1253,7 @@ fn unlock_io_compute_work_prioritized_before_terminal_emit_batch() -> VortexResu
         })));
         Arc::new(Plan::Struct {
             row_count: 2,
-            fields: Arc::new(VecFieldTable {
+            fields: Arc::new(VecFieldSource {
                 dtype: st_dt.clone(),
                 cols: vec![k_col, p_col],
             }),
@@ -1467,7 +1455,7 @@ fn idle_peer_steals_coalesced_lookahead_chunks_from_worker_deque_and_wakes_on_dr
             &self,
             _rows: &RowSet,
             bufs: &ReadBuffers,
-            _cx: &mut LeafDecodeContext<'_>,
+            _cx: &mut DecodeCx<'_>,
         ) -> VortexResult<ArrayRef> {
             let target = ReadTarget::new(self.object, ByteRead::range(self.offset, self.byte_len));
             assert!(bufs.get(&target).is_some(), "missing coalesced buffer");
@@ -1498,7 +1486,7 @@ fn idle_peer_steals_coalesced_lookahead_chunks_from_worker_deque_and_wakes_on_dr
             })));
             Arc::new(Plan::Struct {
                 row_count: 1,
-                fields: Arc::new(VecFieldTable {
+                fields: Arc::new(VecFieldSource {
                     dtype: st_dt.clone(),
                     cols: vec![leaf],
                 }),
@@ -1726,7 +1714,7 @@ fn deep_list_field_mask_prunes_unreferenced_nested_elements_zero_io() -> VortexR
     })));
     let inner_elements = Arc::new(Plan::Struct {
         row_count: 5,
-        fields: Arc::new(VecFieldTable {
+        fields: Arc::new(VecFieldSource {
             dtype: inner_elem_dt,
             cols: vec![keep_leaf, drop_inner_leaf],
         }),
@@ -1752,7 +1740,7 @@ fn deep_list_field_mask_prunes_unreferenced_nested_elements_zero_io() -> VortexR
     })));
     let outer_elements = Arc::new(Plan::Struct {
         row_count: 3,
-        fields: Arc::new(VecFieldTable {
+        fields: Arc::new(VecFieldSource {
             dtype: outer_elem_dt,
             cols: vec![inner_list, drop_outer_leaf],
         }),
@@ -1791,7 +1779,7 @@ fn deep_list_field_mask_prunes_unreferenced_nested_elements_zero_io() -> VortexR
     })));
     let root = Arc::new(Plan::Struct {
         row_count: 2,
-        fields: Arc::new(VecFieldTable {
+        fields: Arc::new(VecFieldSource {
             dtype: root_dt.clone(),
             cols: vec![outer_list, drop_top_leaf],
         }),
@@ -1818,9 +1806,9 @@ fn deep_list_field_mask_prunes_unreferenced_nested_elements_zero_io() -> VortexR
     let mut batches = Vec::new();
     loop {
         match worker.step()? {
-            WorkerProgress::Batch(b) => batches.push(b),
-            WorkerProgress::Yield | WorkerProgress::Blocked(_) => {}
-            WorkerProgress::Done => break,
+            ScanWorkerProgress::Batch(b) => batches.push(b),
+            ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => {}
+            ScanWorkerProgress::Done => break,
         }
     }
     assert_eq!(batches.len(), 1);
@@ -1966,7 +1954,7 @@ fn dict_projection_pushdown_skips_values_canonicalization_and_caches_eval_across
         })));
         morsels.push(Arc::new(Plan::Struct {
             row_count: 16,
-            fields: Arc::new(VecFieldTable {
+            fields: Arc::new(VecFieldSource {
                 dtype: st_dt.clone(),
                 cols: vec![cid_plan, dict_plan],
             }),
@@ -2013,7 +2001,7 @@ fn dict_projection_pushdown_skips_values_canonicalization_and_caches_eval_across
     let mut got_lens = Vec::new();
     loop {
         match worker.step()? {
-            WorkerProgress::Batch(b) => {
+            ScanWorkerProgress::Batch(b) => {
                 if got_lens.is_empty() {
                     assert_eq!(worker.registration.bindings.dictionaries.values.len(), 0);
                     assert_eq!(
@@ -2031,8 +2019,8 @@ fn dict_projection_pushdown_skips_values_canonicalization_and_caches_eval_across
                 let prim = len_col.clone().execute::<PrimitiveArray>(&mut ctx)?;
                 got_lens.extend_from_slice(prim.as_slice::<i64>());
             }
-            WorkerProgress::Yield | WorkerProgress::Blocked(_) => {}
-            WorkerProgress::Done => break,
+            ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => {}
+            ScanWorkerProgress::Done => break,
         }
     }
 
@@ -2056,7 +2044,7 @@ fn dict_projection_pushdown_skips_values_canonicalization_and_caches_eval_across
         PrimitiveArray::from_option_iter([Some(1_u16), None, Some(2)]).into_array();
     let nullable_plan = Arc::new(Plan::Struct {
         row_count: 3,
-        fields: Arc::new(VecFieldTable {
+        fields: Arc::new(VecFieldSource {
             dtype: nullable_st_dt.clone(),
             cols: vec![Arc::new(Plan::dict(
                 Arc::new(Plan::Leaf(Arc::new(CountingLeaf {
@@ -2101,9 +2089,9 @@ fn dict_projection_pushdown_skips_values_canonicalization_and_caches_eval_across
     let mut null_batches = Vec::new();
     loop {
         match null_worker.step()? {
-            WorkerProgress::Batch(b) => null_batches.push(b),
-            WorkerProgress::Yield | WorkerProgress::Blocked(_) => {}
-            WorkerProgress::Done => break,
+            ScanWorkerProgress::Batch(b) => null_batches.push(b),
+            ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => {}
+            ScanWorkerProgress::Done => break,
         }
     }
     assert_eq!(null_batches.len(), 1);
@@ -2179,7 +2167,7 @@ impl ZoneSource for FixedI64ZoneSource {
         _input: &BoundExpression,
         agg: &AggregateFnRef,
         stat_dtype: &DType,
-        _io: &mut NodeIo<'_>,
+        _io: &mut IoCx<'_>,
     ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
         let bounds = self.zone_bounds();
         let col_dt = DType::Primitive(PType::I64, Nullability::NonNullable);
@@ -2197,7 +2185,7 @@ impl ZoneSource for FixedI64ZoneSource {
         &self,
         _req: &AggRequest,
         selected: &ZoneSelection,
-        _io: &mut NodeIo<'_>,
+        _io: &mut IoCx<'_>,
     ) -> BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
         ready(Ok(vec![None; selected.selected_count()])).boxed()
     }
@@ -2211,10 +2199,6 @@ struct QueryRecordingLazyFile {
 }
 
 impl LazyNode for QueryRecordingLazyFile {
-    fn layout(&self) -> LazyLayout<'_> {
-        LazyLayout::Opaque
-    }
-
     fn has_exact_physical_rows(&self) -> bool {
         self.inner.has_exact_physical_rows()
     }
@@ -2230,7 +2214,7 @@ impl LazyNode for QueryRecordingLazyFile {
     fn expand<'a>(
         &'a self,
         request: &'a crate::format::ExpansionRequest,
-        _io: &'a mut NodeIo<'_>,
+        _io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         let demand = &*request.demand_for(self.dtype());
         self.recorded_filters.lock().push(
@@ -2301,7 +2285,7 @@ fn dynamic_expression_arbitrary_shape_refreshes_zone_proofs_and_subtree_request(
         })));
         let st_plan = Arc::new(Plan::Struct {
             row_count: 16,
-            fields: Arc::new(VecFieldTable {
+            fields: Arc::new(VecFieldSource {
                 dtype: st_dt.clone(),
                 cols: vec![col_plan],
             }),
@@ -2341,9 +2325,9 @@ fn dynamic_expression_arbitrary_shape_refreshes_zone_proofs_and_subtree_request(
     //    (1-file pre-batch lookahead also opens File 1 at gen=0 while emitting File 0's batch.)
     let first_batch = loop {
         match worker.step()? {
-            WorkerProgress::Batch(b) => break b,
-            WorkerProgress::Yield | WorkerProgress::Blocked(_) => {}
-            WorkerProgress::Done => panic!("expected File 0 batch"),
+            ScanWorkerProgress::Batch(b) => break b,
+            ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => {}
+            ScanWorkerProgress::Done => panic!("expected File 0 batch"),
         }
     };
     let st0 = first_batch.execute::<StructArray>(&mut ctx)?;
@@ -2358,9 +2342,9 @@ fn dynamic_expression_arbitrary_shape_refreshes_zone_proofs_and_subtree_request(
 
     let second_batch = loop {
         match worker.step()? {
-            WorkerProgress::Batch(b) => break b,
-            WorkerProgress::Yield | WorkerProgress::Blocked(_) => {}
-            WorkerProgress::Done => panic!("expected File 1 batch"),
+            ScanWorkerProgress::Batch(b) => break b,
+            ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => {}
+            ScanWorkerProgress::Done => panic!("expected File 1 batch"),
         }
     };
     let st1 = second_batch.execute::<StructArray>(&mut ctx)?;
@@ -2379,21 +2363,21 @@ fn dynamic_expression_arbitrary_shape_refreshes_zone_proofs_and_subtree_request(
 
     // 3. Evolve DynamicExpression to `lit(false)` (gen=2):
     //    File 2's already-queued FilterStep short-circuits at 0 leaf decodes, AND unopened File 3
-    //    expands at gen=2 receiving `lit(false)` in `LayoutDemand` and pruning all 4 zones dynamically!
+    //    expands at gen=2 receiving `lit(false)` in `SubtreeDemand` and pruning all 4 zones dynamically!
     let decodes_before_gen2 = leaf_decodes.load(Ordering::Relaxed);
     *source.mode.lock() = 2;
     source.generation.store(2, Ordering::Release);
 
     loop {
         match worker.step()? {
-            WorkerProgress::Batch(b) => {
+            ScanWorkerProgress::Batch(b) => {
                 panic!(
                     "Files 2 & 3 must be 100% pruned by lit(false), got {}",
                     b.len()
                 )
             }
-            WorkerProgress::Yield | WorkerProgress::Blocked(_) => {}
-            WorkerProgress::Done => break,
+            ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => {}
+            ScanWorkerProgress::Done => break,
         }
     }
     assert_eq!(
@@ -2454,7 +2438,7 @@ fn dynamic_filter_keeps_pre_batch_lookahead_active() -> VortexResult<()> {
             &self,
             rows: &RowSet,
             bufs: &ReadBuffers,
-            _cx: &mut LeafDecodeContext<'_>,
+            _cx: &mut DecodeCx<'_>,
         ) -> VortexResult<ArrayRef> {
             let target = ReadTarget::new(self.object, ByteRead::range(self.offset, self.byte_len));
             assert!(bufs.get(&target).is_some(), "missing buffer");
@@ -2503,7 +2487,7 @@ fn dynamic_filter_keeps_pre_batch_lookahead_active() -> VortexResult<()> {
         })));
         chunks.push(Arc::new(Plan::Struct {
             row_count: 4,
-            fields: Arc::new(VecFieldTable {
+            fields: Arc::new(VecFieldSource {
                 dtype: st_dt.clone(),
                 cols: vec![k_leaf, v_leaf],
             }),
@@ -2534,8 +2518,8 @@ fn dynamic_filter_keeps_pre_batch_lookahead_active() -> VortexResult<()> {
     let mut first_wave = true;
     loop {
         match worker.step()? {
-            WorkerProgress::Batch(_) => break,
-            WorkerProgress::Yield | WorkerProgress::Blocked(_) => {
+            ScanWorkerProgress::Batch(_) => break,
+            ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => {
                 let mut prs = Vec::new();
                 sched.take_reads(64, &mut prs);
                 if first_wave && !prs.is_empty() {
@@ -2554,7 +2538,7 @@ fn dynamic_filter_keeps_pre_batch_lookahead_active() -> VortexResult<()> {
                     );
                 }
             }
-            WorkerProgress::Done => panic!("expected first batch"),
+            ScanWorkerProgress::Done => panic!("expected first batch"),
         }
     }
 
@@ -2609,7 +2593,7 @@ fn advisory_dynamic_bailout_periodic_reprobe_and_dyn_gen_recovery() -> VortexRes
                 })));
                 Arc::new(Plan::Struct {
                     row_count: 4,
-                    fields: Arc::new(VecFieldTable {
+                    fields: Arc::new(VecFieldSource {
                         dtype: st_dt.clone(),
                         cols: vec![k_col, pay_col],
                     }),
@@ -2745,7 +2729,7 @@ fn advisory_dynamic_bailout_periodic_reprobe_and_dyn_gen_recovery() -> VortexRes
     let mut batches_before = 0usize;
     // Drain 6 batches: Morsels 0..3 warmup, Morsel 4 skipped, Morsel 5 re-probed -> now `remaining_skips == 2`!
     while batches_before < 6 {
-        if let WorkerProgress::Batch(_) = w_c.step()? {
+        if let ScanWorkerProgress::Batch(_) = w_c.step()? {
             batches_before += 1;
         }
     }
@@ -2756,12 +2740,12 @@ fn advisory_dynamic_bailout_periodic_reprobe_and_dyn_gen_recovery() -> VortexRes
     *rhs_c.lock() = Scalar::from(10_i64).into_value();
     loop {
         match w_c.step()? {
-            WorkerProgress::Batch(b) => panic!(
+            ScanWorkerProgress::Batch(b) => panic!(
                 "dyn_gen bump must immediately reset backoff and prune Morsel 6, got {} rows",
                 b.len()
             ),
-            WorkerProgress::Yield | WorkerProgress::Blocked(_) => {}
-            WorkerProgress::Done => break,
+            ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => {}
+            ScanWorkerProgress::Done => break,
         }
     }
     assert_eq!(k_decodes_c.load(Ordering::Relaxed), 11);
@@ -2805,7 +2789,7 @@ fn advisory_dynamic_bailout_periodic_reprobe_and_dyn_gen_recovery() -> VortexRes
         })));
         dict_morsels.push(Arc::new(Plan::Struct {
             row_count: 2,
-            fields: Arc::new(VecFieldTable {
+            fields: Arc::new(VecFieldSource {
                 dtype: dict_st_dt.clone(),
                 cols: vec![dict_col, pay_col],
             }),
@@ -2836,7 +2820,7 @@ fn advisory_dynamic_bailout_periodic_reprobe_and_dyn_gen_recovery() -> VortexRes
     let mut w0 = lazy_scan.worker();
     // w0 evaluates Morsel 0 at dyn_gen == 0 (`None -> AllTrue` cached in `dict_filter_cache` under gen=0):
     loop {
-        if let WorkerProgress::Batch(_) = w0.step()? {
+        if let ScanWorkerProgress::Batch(_) = w0.step()? {
             break;
         }
     }
@@ -2845,12 +2829,12 @@ fn advisory_dynamic_bailout_periodic_reprobe_and_dyn_gen_recovery() -> VortexRes
     let mut w1 = lazy_scan.worker();
     loop {
         match w1.step()? {
-            WorkerProgress::Batch(b) => panic!(
+            ScanWorkerProgress::Batch(b) => panic!(
                 "Lazily spawned worker w1 must share scan-wide dyn_gen=1 (not stale gen=0!), got {} rows",
                 b.len()
             ),
-            WorkerProgress::Yield | WorkerProgress::Blocked(_) => {}
-            WorkerProgress::Done => break,
+            ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => {}
+            ScanWorkerProgress::Done => break,
         }
     }
     Ok(())
@@ -2909,7 +2893,7 @@ impl LeafNode for TrackingLeaf {
         &self,
         rows: &RowSet,
         _bufs: &ReadBuffers,
-        _cx: &mut LeafDecodeContext<'_>,
+        _cx: &mut DecodeCx<'_>,
     ) -> VortexResult<ArrayRef> {
         self.decodes.fetch_add(1, Ordering::Relaxed);
         let idx: Vec<u64> = rows.to_runs_vec().into_iter().flatten().collect();
@@ -2924,18 +2908,18 @@ impl LeafNode for TrackingLeaf {
 }
 
 #[derive(Debug)]
-struct NullableVecFieldTable {
+struct NullableVecFieldSource {
     dtype: DType,
     cols: Vec<Arc<Plan>>,
     validity: Option<Arc<Plan>>,
 }
 
-impl FieldTable for NullableVecFieldTable {
+impl FieldSource for NullableVecFieldSource {
     fn dtype(&self) -> &DType {
         &self.dtype
     }
 
-    fn fields(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
+    fn field_plans(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
         let indices = FieldMaskOps::resolve_struct_indices(&self.dtype, masks);
         Ok(indices
             .into_iter()
@@ -2969,7 +2953,7 @@ impl ZoneSource for FixedElemZoneSource {
         _input: &BoundExpression,
         agg: &AggregateFnRef,
         stat_dtype: &DType,
-        _io: &mut NodeIo<'_>,
+        _io: &mut IoCx<'_>,
     ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
         let bounds = self.zone_bounds();
         ready(ZoneStats::bind_stat_array(
@@ -2986,7 +2970,7 @@ impl ZoneSource for FixedElemZoneSource {
         &self,
         req: &AggRequest,
         live_zones: &ZoneSelection,
-        _io: &mut NodeIo<'_>,
+        _io: &mut IoCx<'_>,
     ) -> BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
         let bounds = self.zone_bounds();
         let mut out = Vec::with_capacity(live_zones.selected_count());
@@ -3006,9 +2990,9 @@ fn collect_all_batches(scan: &Scan) -> VortexResult<(Vec<ArrayRef>, super::Worke
     let mut batches = Vec::new();
     loop {
         match worker.step()? {
-            WorkerProgress::Batch(arr) => batches.push(arr),
-            WorkerProgress::Yield | WorkerProgress::Blocked(_) => {}
-            WorkerProgress::Done => break,
+            ScanWorkerProgress::Batch(arr) => batches.push(arr),
+            ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => {}
+            ScanWorkerProgress::Done => break,
         }
     }
     Ok((batches, worker.stats()))
@@ -3100,7 +3084,7 @@ fn unnest_plan_list_prunes_element_zones_late_materializes_subfields_and_emits_r
 
     let elem_plan = Arc::new(Plan::Struct {
         row_count: 8,
-        fields: Arc::new(VecFieldTable {
+        fields: Arc::new(VecFieldSource {
             dtype: elem_struct_dt.clone(),
             cols: vec![disc_zoned, price_leaf, unused_leaf],
         }),
@@ -3116,7 +3100,7 @@ fn unnest_plan_list_prunes_element_zones_late_materializes_subfields_and_emits_r
     });
     let root_plan = Arc::new(Plan::Struct {
         row_count: 4,
-        fields: Arc::new(VecFieldTable {
+        fields: Arc::new(VecFieldSource {
             dtype: root_dt.clone(),
             cols: vec![o_orderkey, o_custkey, list_plan],
         }),
@@ -3222,7 +3206,7 @@ fn unnest_null_handling_modes_with_nonnullable_struct_subfields() -> VortexResul
             TrackingLeaf::new(PrimitiveArray::from_iter([100_i64, 200, 300]).into_array());
         let elem_plan = Arc::new(Plan::Struct {
             row_count: 3,
-            fields: Arc::new(VecFieldTable {
+            fields: Arc::new(VecFieldSource {
                 dtype: elem_dt.clone(),
                 cols: vec![a_col, b_col],
             }),
@@ -3241,7 +3225,7 @@ fn unnest_null_handling_modes_with_nonnullable_struct_subfields() -> VortexResul
         });
         let root_plan = Arc::new(Plan::Struct {
             row_count: 4,
-            fields: Arc::new(VecFieldTable {
+            fields: Arc::new(VecFieldSource {
                 dtype: root_dt.clone(),
                 cols: vec![id_col, list_plan],
             }),
@@ -3387,7 +3371,7 @@ fn unnest_zero_column_count_star_reads_only_offsets_and_validity() -> VortexResu
     });
     let root_plan = Arc::new(Plan::Struct {
         row_count: 4,
-        fields: Arc::new(VecFieldTable {
+        fields: Arc::new(VecFieldSource {
             dtype: root_dt.clone(),
             cols: vec![px_col, list_plan],
         }),
@@ -3468,7 +3452,7 @@ fn unnest_nested_list_path_and_nullable_ancestor_struct() -> VortexResult<()> {
             TrackingLeaf::new(BoolArray::from_iter([true, false, true]).into_array());
         let outer_plan = Arc::new(Plan::Struct {
             row_count: 3,
-            fields: Arc::new(NullableVecFieldTable {
+            fields: Arc::new(NullableVecFieldSource {
                 dtype: outer_dt.clone(),
                 cols: vec![meta_col, list_plan],
                 validity: Some(outer_val),
@@ -3476,7 +3460,7 @@ fn unnest_nested_list_path_and_nullable_ancestor_struct() -> VortexResult<()> {
         });
         Arc::new(Plan::Struct {
             row_count: 3,
-            fields: Arc::new(VecFieldTable {
+            fields: Arc::new(VecFieldSource {
                 dtype: root_dt.clone(),
                 cols: vec![k_col, outer_plan],
             }),
@@ -3759,7 +3743,7 @@ fn unnest_post_filter_preserves_run_end_and_respects_row_limit_and_chunking() ->
         });
         Arc::new(Plan::Struct {
             row_count: thresholds.len() as u64,
-            fields: Arc::new(VecFieldTable {
+            fields: Arc::new(VecFieldSource {
                 dtype: root_dt.clone(),
                 cols: vec![t_col, lp],
             }),
@@ -3883,9 +3867,9 @@ fn unnest_post_filter_preserves_run_end_and_respects_row_limit_and_chunking() ->
     let mut first_worker = lim_chunked_scan.worker();
     let first_chunk = loop {
         match first_worker.step()? {
-            WorkerProgress::Batch(batch) => break batch,
-            WorkerProgress::Yield | WorkerProgress::Blocked(_) => {}
-            WorkerProgress::Done => panic!("missing first chunk"),
+            ScanWorkerProgress::Batch(batch) => break batch,
+            ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => {}
+            ScanWorkerProgress::Done => panic!("missing first chunk"),
         }
     };
     drop(first_worker);
@@ -3928,7 +3912,7 @@ impl LeafNode for RawArrayLeaf {
         &self,
         rows: &RowSet,
         _bufs: &ReadBuffers,
-        _cx: &mut LeafDecodeContext<'_>,
+        _cx: &mut DecodeCx<'_>,
     ) -> VortexResult<ArrayRef> {
         if rows.len() == self.arr.len() as u64 {
             return Ok(self.arr.clone());
@@ -3949,7 +3933,7 @@ impl DeleteSource for StaticDeleteSource {
     fn fetch_deleted(
         &self,
         _surviving: &RowSet,
-        _io: &mut NodeIo<'_>,
+        _io: &mut IoCx<'_>,
     ) -> BoxFuture<'_, VortexResult<RowSet>> {
         ready(Ok(self.0.clone())).boxed()
     }
@@ -4005,14 +3989,14 @@ fn unnest_regression_tests_for_nested_merge_run_end_elements_and_deleted_wrapper
 
     let nested_plan = Arc::new(Plan::Struct {
         row_count: 3,
-        fields: Arc::new(VecFieldTable {
+        fields: Arc::new(VecFieldSource {
             dtype: nested_dt,
             cols: vec![x_col, y_col],
         }),
     });
     let elem_plan = Arc::new(Plan::Struct {
         row_count: 3,
-        fields: Arc::new(VecFieldTable {
+        fields: Arc::new(VecFieldSource {
             dtype: elem_dt.clone(),
             cols: vec![nested_plan, z_col],
         }),
@@ -4028,7 +4012,7 @@ fn unnest_regression_tests_for_nested_merge_run_end_elements_and_deleted_wrapper
     });
     let root_plan = Arc::new(Plan::Struct {
         row_count: 2,
-        fields: Arc::new(VecFieldTable {
+        fields: Arc::new(VecFieldSource {
             dtype: root_dt.clone(),
             cols: vec![pid_col, Arc::clone(&list_plan)],
         }),
@@ -4041,7 +4025,7 @@ fn unnest_regression_tests_for_nested_merge_run_end_elements_and_deleted_wrapper
     });
     let root_with_inner_del = Arc::new(Plan::Struct {
         row_count: 2,
-        fields: Arc::new(VecFieldTable {
+        fields: Arc::new(VecFieldSource {
             dtype: root_dt.clone(),
             cols: vec![
                 TrackingLeaf::new(PrimitiveArray::from_iter([1_i64, 2]).into_array()).0,
@@ -4134,7 +4118,7 @@ fn unnest_regression_tests_for_nested_merge_run_end_elements_and_deleted_wrapper
     });
     let re_root_plan = Arc::new(Plan::Struct {
         row_count: 2,
-        fields: Arc::new(VecFieldTable {
+        fields: Arc::new(VecFieldSource {
             dtype: re_root_dt.clone(),
             cols: vec![
                 TrackingLeaf::new(PrimitiveArray::from_iter([10_i64, 20]).into_array()).0,
@@ -4294,14 +4278,14 @@ fn nested_struct_dict_filter_and_negative_cost_projection_pushdown_with_nullable
         })));
         let b_plan = Arc::new(Plan::Struct {
             row_count: 16,
-            fields: Arc::new(VecFieldTable {
+            fields: Arc::new(VecFieldSource {
                 dtype: b_dt.clone(),
                 cols: vec![dict_plan, unused_plan],
             }),
         });
         let a_plan = Arc::new(Plan::Struct {
             row_count: 16,
-            fields: Arc::new(VecFieldTable {
+            fields: Arc::new(VecFieldSource {
                 dtype: a_dt.clone(),
                 cols: vec![b_plan],
             }),
@@ -4314,7 +4298,7 @@ fn nested_struct_dict_filter_and_negative_cost_projection_pushdown_with_nullable
         })));
         morsels.push(Arc::new(Plan::Struct {
             row_count: 16,
-            fields: Arc::new(VecFieldTable {
+            fields: Arc::new(VecFieldSource {
                 dtype: root_dt.clone(),
                 cols: vec![cid_plan, a_plan],
             }),
@@ -4358,9 +4342,9 @@ fn nested_struct_dict_filter_and_negative_cost_projection_pushdown_with_nullable
     let mut got_lens = Vec::new();
     loop {
         let b = match worker.step()? {
-            WorkerProgress::Batch(batch) => batch,
-            WorkerProgress::Yield | WorkerProgress::Blocked(_) => continue,
-            WorkerProgress::Done => break,
+            ScanWorkerProgress::Batch(batch) => batch,
+            ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => continue,
+            ScanWorkerProgress::Done => break,
         };
         if got_lens.is_empty() {
             assert_eq!(worker.registration.bindings.dictionaries.values.len(), 0);
@@ -4418,7 +4402,7 @@ fn nested_struct_dict_filter_and_negative_cost_projection_pushdown_with_nullable
         let dict_plan = Arc::new(Plan::dict(codes, vals, true, ShareId(302)));
         let b_plan = Arc::new(Plan::Struct {
             row_count: 4,
-            fields: Arc::new(VecFieldTable {
+            fields: Arc::new(VecFieldSource {
                 dtype: b_dt.clone(),
                 cols: vec![
                     dict_plan,
@@ -4430,7 +4414,7 @@ fn nested_struct_dict_filter_and_negative_cost_projection_pushdown_with_nullable
             TrackingLeaf::new(BoolArray::from_iter([true, false, true, false]).into_array()).0;
         let a_plan = Arc::new(Plan::Struct {
             row_count: 4,
-            fields: Arc::new(NullableVecFieldTable {
+            fields: Arc::new(NullableVecFieldSource {
                 dtype: null_a_dt.clone(),
                 cols: vec![b_plan],
                 validity: Some(a_val),
@@ -4438,7 +4422,7 @@ fn nested_struct_dict_filter_and_negative_cost_projection_pushdown_with_nullable
         });
         Arc::new(Plan::Struct {
             row_count: 4,
-            fields: Arc::new(VecFieldTable {
+            fields: Arc::new(VecFieldSource {
                 dtype: null_root_dt.clone(),
                 cols: vec![
                     TrackingLeaf::new(PrimitiveArray::from_iter([10_i32, 20, 30, 40]).into_array())
@@ -4610,7 +4594,7 @@ fn nested_struct_zone_pruning_and_nullable_ancestor_soundness() -> VortexResult<
             a_validity.map(|bits| TrackingLeaf::new(BoolArray::from_iter(bits).into_array()).0);
         let a_plan = Arc::new(Plan::Struct {
             row_count: 8,
-            fields: Arc::new(NullableVecFieldTable {
+            fields: Arc::new(NullableVecFieldSource {
                 dtype: a_dt,
                 cols: vec![b_zoned],
                 validity: val_plan,
@@ -4618,7 +4602,7 @@ fn nested_struct_zone_pruning_and_nullable_ancestor_soundness() -> VortexResult<
         });
         let root_plan = Arc::new(Plan::Struct {
             row_count: 8,
-            fields: Arc::new(VecFieldTable {
+            fields: Arc::new(VecFieldSource {
                 dtype: root_dt.clone(),
                 cols: vec![id_col, a_plan],
             }),
@@ -4735,7 +4719,7 @@ fn nested_struct_zone_pruning_and_nullable_ancestor_soundness() -> VortexResult<
             &self,
             _predicate: &BoundExpression,
             _row_span: Range<u64>,
-            _io: &mut NodeIo<'_>,
+            _io: &mut IoCx<'_>,
         ) -> BoxFuture<'_, VortexResult<IndexEvidence>> {
             ready(Ok(IndexEvidence::Exact(self.exact_rows.clone()))).boxed()
         }
@@ -4771,7 +4755,7 @@ fn nested_struct_zone_pruning_and_nullable_ancestor_soundness() -> VortexResult<
             TrackingLeaf::new(BoolArray::from_iter([true, false, true, true]).into_array()).0;
         let a_plan = Arc::new(Plan::Struct {
             row_count: 4,
-            fields: Arc::new(NullableVecFieldTable {
+            fields: Arc::new(NullableVecFieldSource {
                 dtype: a_dt,
                 cols: vec![b_idx],
                 validity: Some(a_val),
@@ -4779,7 +4763,7 @@ fn nested_struct_zone_pruning_and_nullable_ancestor_soundness() -> VortexResult<
         });
         let root_plan = Arc::new(Plan::Struct {
             row_count: 4,
-            fields: Arc::new(VecFieldTable {
+            fields: Arc::new(VecFieldSource {
                 dtype: root_dt.clone(),
                 cols: vec![id_col, a_plan],
             }),
@@ -4903,7 +4887,7 @@ fn nested_struct_group_by_constant_zone_aggregation_and_distinct_dict_values() -
             a_validity.map(|bits| TrackingLeaf::new(BoolArray::from_iter(bits).into_array()).0);
         let a_plan = Arc::new(Plan::Struct {
             row_count: 4,
-            fields: Arc::new(NullableVecFieldTable {
+            fields: Arc::new(NullableVecFieldSource {
                 dtype: a_dt,
                 cols: vec![b_idx, v_idx],
                 validity: val_plan,
@@ -4911,7 +4895,7 @@ fn nested_struct_group_by_constant_zone_aggregation_and_distinct_dict_values() -
         });
         let root_plan = Arc::new(Plan::Struct {
             row_count: 4,
-            fields: Arc::new(VecFieldTable {
+            fields: Arc::new(VecFieldSource {
                 dtype: root_dt.clone(),
                 cols: vec![a_plan],
             }),
@@ -5038,7 +5022,7 @@ fn nested_struct_group_by_constant_zone_aggregation_and_distinct_dict_values() -
             a_validity.map(|bits| TrackingLeaf::new(BoolArray::from_iter(bits).into_array()).0);
         let a_plan = Arc::new(Plan::Struct {
             row_count: 4,
-            fields: Arc::new(NullableVecFieldTable {
+            fields: Arc::new(NullableVecFieldSource {
                 dtype: a_dt,
                 cols: vec![dict_plan],
                 validity: val_plan,
@@ -5046,7 +5030,7 @@ fn nested_struct_group_by_constant_zone_aggregation_and_distinct_dict_values() -
         });
         let root_plan = Arc::new(Plan::Struct {
             row_count: 4,
-            fields: Arc::new(VecFieldTable {
+            fields: Arc::new(VecFieldSource {
                 dtype: root_dt.clone(),
                 cols: vec![a_plan],
             }),
@@ -5183,7 +5167,7 @@ fn reverse_row_idx_preserves_physical_positions_across_uneven_files() -> VortexR
         let (leaf, _, _, _) = TrackingLeaf::new(PrimitiveArray::from_iter(values).into_array());
         Arc::new(Plan::Struct {
             row_count,
-            fields: Arc::new(VecFieldTable {
+            fields: Arc::new(VecFieldSource {
                 dtype: dtype.clone(),
                 cols: vec![leaf],
             }),
@@ -5241,7 +5225,7 @@ fn row_limit_applies_to_ordered_projections_but_not_reductions() -> VortexResult
         TrackingLeaf::new(PrimitiveArray::from_iter([10_i64, 20, 30, 40]).into_array());
     let plan = Arc::new(Plan::Struct {
         row_count: 4,
-        fields: Arc::new(VecFieldTable {
+        fields: Arc::new(VecFieldSource {
             dtype: dt.clone(),
             cols: vec![k_leaf, v_leaf],
         }),
@@ -5286,7 +5270,7 @@ fn row_limit_applies_to_ordered_projections_but_not_reductions() -> VortexResult
 }
 
 #[test]
-fn wave1_filter_step_honors_root_field_table_validity_for_eq_and_is_null() -> VortexResult<()> {
+fn wave1_filter_step_honors_root_field_source_validity_for_eq_and_is_null() -> VortexResult<()> {
     let mut ctx = ExecutionCtx::new(EvidenceEvaluator::default_session().clone());
     let dt = DType::Struct(
         StructFields::new(
@@ -5309,7 +5293,7 @@ fn wave1_filter_step_honors_root_field_table_validity_for_eq_and_is_null() -> Vo
             TrackingLeaf::new(BoolArray::from_iter([true, false, true, false]).into_array());
         Arc::new(Plan::Struct {
             row_count: 4,
-            fields: Arc::new(NullableVecFieldTable {
+            fields: Arc::new(NullableVecFieldSource {
                 dtype: dt.clone(),
                 cols: vec![x_leaf, y_leaf],
                 validity: Some(val_leaf),
@@ -5383,7 +5367,7 @@ fn cached_filter_conjuncts_preserve_root_validity() -> VortexResult<()> {
         });
         let plan = Arc::new(Plan::Struct {
             row_count: 4,
-            fields: Arc::new(NullableVecFieldTable {
+            fields: Arc::new(NullableVecFieldSource {
                 dtype: dt.clone(),
                 cols: cols.into(),
                 validity,
@@ -5521,7 +5505,7 @@ impl crate::plan::NestedNode for FreshNestedNode {
         &self,
         rows: &RowSet,
         _masks: &[FieldMask],
-        _io: &mut NodeIo<'_>,
+        _io: &mut IoCx<'_>,
     ) -> BoxFuture<'_, VortexResult<ArrayRef>> {
         let mut idxs = Vec::with_capacity(rows.len() as usize);
         for r in rows.to_runs_vec() {
@@ -5534,12 +5518,12 @@ impl crate::plan::NestedNode for FreshNestedNode {
     }
 }
 
-impl FieldTable for SynthesizingListAndNestedTable {
+impl FieldSource for SynthesizingListAndNestedTable {
     fn dtype(&self) -> &DType {
         &self.dtype
     }
 
-    fn fields(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
+    fn field_plans(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
         // Synthesizes brand-new `Arc<Plan::List>` and `Arc<Plan::Nested>` allocations on EVERY call!
         let mut out = Vec::new();
         for idx in FieldMaskOps::resolve_struct_indices(&self.dtype, masks) {
@@ -5578,7 +5562,7 @@ impl FieldTable for SynthesizingListAndNestedTable {
 }
 
 #[test]
-fn wave1_synthesizing_field_table_hits_structural_list_and_nested_caches() -> VortexResult<()> {
+fn wave1_synthesizing_field_source_hits_structural_list_and_nested_caches() -> VortexResult<()> {
     let mut ctx = ExecutionCtx::new(EvidenceEvaluator::default_session().clone());
     let list_dt = DType::List(
         Arc::new(DType::Primitive(PType::I64, Nullability::NonNullable)),
@@ -5649,7 +5633,7 @@ fn wave1_unnest_paginates_high_fanout_and_preserves_parent_row_idx() -> VortexRe
         });
         Arc::new(Plan::Struct {
             row_count: n,
-            fields: Arc::new(VecFieldTable {
+            fields: Arc::new(VecFieldSource {
                 dtype: dt.clone(),
                 cols: vec![tag_plan, list_plan],
             }),
@@ -5826,7 +5810,7 @@ fn dynamic_parent_tightening_does_not_replay_streamed_unnest_pages() -> VortexRe
         });
         let plan = Arc::new(Plan::Struct {
             row_count: 2,
-            fields: Arc::new(VecFieldTable {
+            fields: Arc::new(VecFieldSource {
                 dtype: dt.clone(),
                 cols: vec![tag, list],
             }),
@@ -5847,7 +5831,7 @@ fn dynamic_parent_tightening_does_not_replay_streamed_unnest_pages() -> VortexRe
         let mut values = Vec::new();
         loop {
             match worker.step()? {
-                WorkerProgress::Batch(batch) => {
+                ScanWorkerProgress::Batch(batch) => {
                     let st = batch.execute::<StructArray>(&mut ctx)?;
                     let page = st
                         .unmasked_field(0)
@@ -5861,9 +5845,9 @@ fn dynamic_parent_tightening_does_not_replay_streamed_unnest_pages() -> VortexRe
                     }
                     values.extend_from_slice(page.as_slice::<i64>());
                 }
-                WorkerProgress::Yield => {}
-                WorkerProgress::Blocked(_) => panic!("in-memory UNNEST unexpectedly blocked"),
-                WorkerProgress::Done => break,
+                ScanWorkerProgress::Yield => {}
+                ScanWorkerProgress::Blocked(_) => panic!("in-memory UNNEST unexpectedly blocked"),
+                ScanWorkerProgress::Done => break,
             }
         }
         assert_eq!(values, expected, "{mode:?}, tags={tags:?}, nested={nested}");
@@ -5904,7 +5888,7 @@ fn wave1_outer_zoned_plan_prunes_remaining_chunks_on_mid_scan_dynamic_advance() 
         }));
         children.push(Arc::new(Plan::Struct {
             row_count: 4,
-            fields: Arc::new(VecFieldTable {
+            fields: Arc::new(VecFieldSource {
                 dtype: dt.clone(),
                 cols: vec![leaf],
             }),
@@ -5917,7 +5901,7 @@ fn wave1_outer_zoned_plan_prunes_remaining_chunks_on_mid_scan_dynamic_advance() 
     });
 
     // Dynamic filter starts unrestricted (`mode = 0 -> lit(true)` at `dyn_gen == 0`), so outer
-    // The worker expands `Plan::Zoned -> Plan::RowSequence` with 0 zones pruned initially!
+    // The worker expands `Plan::Zoned -> Plan::Concat` with 0 zones pruned initially!
     let source = Arc::new(EvolvingDynamicSource {
         generation: AtomicU64::new(0),
         mode: Mutex::new(0),
@@ -6002,14 +5986,14 @@ fn wave1_scan_cancel_purges_slots_dict_cache_order_buffer_and_io_scope() -> Vort
     let dict = Arc::new(Plan::dict(codes, vals, true, ShareId(999)));
     let chunk0 = Arc::new(Plan::Struct {
         row_count: 2,
-        fields: Arc::new(VecFieldTable {
+        fields: Arc::new(VecFieldSource {
             dtype: dt.clone(),
             cols: vec![Arc::clone(&dict)],
         }),
     });
     let chunk1 = Arc::new(Plan::Struct {
         row_count: 2,
-        fields: Arc::new(VecFieldTable {
+        fields: Arc::new(VecFieldSource {
             dtype: dt.clone(),
             cols: vec![dict],
         }),
@@ -6077,7 +6061,7 @@ fn wave1_resolved_followup_reads_flush_promptly_despite_ready_unlock_io() -> Vor
             &self,
             _rows: &RowSet,
             _bufs: &ReadBuffers,
-            _cx: &mut LeafDecodeContext<'_>,
+            _cx: &mut DecodeCx<'_>,
         ) -> VortexResult<ArrayRef> {
             Ok(self.arr.clone())
         }
@@ -6113,14 +6097,14 @@ fn wave1_resolved_followup_reads_flush_promptly_despite_ready_unlock_io() -> Vor
 
     let chunk0 = Arc::new(Plan::Struct {
         row_count: 2,
-        fields: Arc::new(VecFieldTable {
+        fields: Arc::new(VecFieldSource {
             dtype: dt.clone(),
             cols: vec![a0, b0],
         }),
     });
     let chunk1 = Arc::new(Plan::Struct {
         row_count: 2,
-        fields: Arc::new(VecFieldTable {
+        fields: Arc::new(VecFieldSource {
             dtype: dt.clone(),
             cols: vec![a1, b1],
         }),
@@ -6158,7 +6142,7 @@ fn wave1_resolved_followup_reads_flush_promptly_despite_ready_unlock_io() -> Vor
 }
 
 #[test]
-fn sole_poller_can_use_last_file_permit_while_other_footers_stall() -> VortexResult<()> {
+fn sole_poller_can_use_last_expansion_permit_while_other_footers_stall() -> VortexResult<()> {
     let dtype = DType::Struct(
         StructFields::new(
             FieldNames::from(["x"]),
@@ -6193,12 +6177,12 @@ fn sole_poller_can_use_last_file_permit_while_other_footers_stall() -> VortexRes
             .with_expected_workers(4)
             .map_options(|options| {
                 options
-                    .with_target_pending_opens_per_worker(4)
-                    .with_max_active_files_per_scan(4)
+                    .with_target_pending_expansions_per_worker(4)
+                    .with_max_expansion_permits_per_scan(4)
             })
             .start();
     let mut worker = scan.worker();
-    assert!(matches!(worker.step()?, WorkerProgress::Blocked(_)));
+    assert!(matches!(worker.step()?, ScanWorkerProgress::Blocked(_)));
     let mut reads = Vec::new();
     scheduler.take_reads(8, &mut reads);
     assert_eq!(reads.len(), 4);
@@ -6214,8 +6198,8 @@ fn sole_poller_can_use_last_file_permit_while_other_footers_stall() -> VortexRes
     let batch = loop {
         turns += 1;
         match worker.step()? {
-            WorkerProgress::Batch(batch) => break batch,
-            WorkerProgress::Yield if turns < 16 => continue,
+            ScanWorkerProgress::Batch(batch) => break batch,
+            ScanWorkerProgress::Yield if turns < 16 => continue,
             other => {
                 return Err(vortex_error::vortex_err!(
                     "first footer held back ready output: {other:?}"
@@ -6233,12 +6217,12 @@ fn sole_poller_can_use_last_file_permit_while_other_footers_stall() -> VortexRes
             )),
         );
     }
-    assert!(matches!(worker.step()?, WorkerProgress::Done));
+    assert!(matches!(worker.step()?, ScanWorkerProgress::Done));
     Ok(())
 }
 
 #[test]
-fn file_permits_are_shared_and_refill_across_workers() -> VortexResult<()> {
+fn expansion_permits_are_shared_and_refill_across_workers() -> VortexResult<()> {
     let dtype = DType::Struct(
         StructFields::new(
             FieldNames::from(["x"]),
@@ -6247,7 +6231,7 @@ fn file_permits_are_shared_and_refill_across_workers() -> VortexResult<()> {
         Nullability::NonNullable,
     );
     let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
-    // Rebinding a file to a wider table schema cannot waive its file permit.
+    // Rebinding a file to a wider table schema cannot waive its expansion permit.
     let table = DType::Struct(
         StructFields::new(
             FieldNames::from(["x", "added"]),
@@ -6273,18 +6257,18 @@ fn file_permits_are_shared_and_refill_across_workers() -> VortexResult<()> {
         Scan::builder_with_scheduler(root, request, Arc::clone(&scheduler), ScanOrder::Unordered)?
             .with_options(
                 crate::scan::ScanOptions::new()
-                    .with_target_pending_opens_per_worker(2)
-                    .with_max_active_files_per_scan(4),
+                    .with_target_pending_expansions_per_worker(2)
+                    .with_max_expansion_permits_per_scan(4),
             )
             .start();
     let mut workers: Vec<_> = (0..8).map(|_| scan.worker()).collect();
     for worker in &mut workers {
-        assert!(matches!(worker.step()?, WorkerProgress::Blocked(_)));
+        assert!(matches!(worker.step()?, ScanWorkerProgress::Blocked(_)));
     }
     let mut pending = Vec::new();
     scheduler.take_reads(12, &mut pending);
     assert_eq!(pending.len(), 4, "workers must share the four footer slots");
-    assert_eq!(scan.resource_snapshot().active_file_permits, 4);
+    assert_eq!(scan.resource_snapshot().active_expansion_permits, 4);
 
     let finish = |id| {
         scheduler.complete(
@@ -6303,9 +6287,9 @@ fn file_permits_are_shared_and_refill_across_workers() -> VortexResult<()> {
         for _ in 0..16 {
             for worker in &mut workers {
                 match worker.step()? {
-                    WorkerProgress::Batch(batch) => rows += batch.len(),
-                    WorkerProgress::Yield | WorkerProgress::Blocked(_) => {}
-                    WorkerProgress::Done => panic!("worker finished with stalled files"),
+                    ScanWorkerProgress::Batch(batch) => rows += batch.len(),
+                    ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => {}
+                    ScanWorkerProgress::Done => panic!("worker finished with stalled files"),
                 }
             }
             scheduler.take_reads(12, &mut pending);
@@ -6324,12 +6308,12 @@ fn file_permits_are_shared_and_refill_across_workers() -> VortexResult<()> {
         finish(read.id);
     }
     for worker in &mut workers {
-        assert!(matches!(worker.step()?, WorkerProgress::Done));
+        assert!(matches!(worker.step()?, ScanWorkerProgress::Done));
     }
     assert_eq!(scheduler.take_reads(12, &mut pending), 0);
     let drained = scan.resource_snapshot();
-    assert_eq!(drained.active_file_permits, 0);
-    assert_eq!(drained.peak_file_permits, 4);
+    assert_eq!(drained.active_expansion_permits, 0);
+    assert_eq!(drained.peak_expansion_permits, 4);
     assert_eq!(drained.scheduler.in_flight_bytes, 0);
     Ok(())
 }
@@ -6354,7 +6338,7 @@ fn saturated_discovery_cannot_hide_a_ready_child_behind_another_file() -> Vortex
     };
     let eager = Arc::new(Plan::Struct {
         row_count: 1,
-        fields: Arc::new(VecFieldTable {
+        fields: Arc::new(VecFieldSource {
             dtype: dtype.clone(),
             cols: vec![Arc::new(Plan::Leaf(Arc::new(CountingLeaf {
                 arr: PrimitiveArray::from_iter([42_i64]).into_array(),
@@ -6368,13 +6352,13 @@ fn saturated_discovery_cannot_hide_a_ready_child_behind_another_file() -> Vortex
     let request = ScanRequest::new(None, crate::plan::Emit::project_all(&dtype));
     let scan =
         Scan::builder_with_scheduler(plan, request, Arc::clone(&scheduler), ScanOrder::Unordered)?
-            .with_options(crate::scan::ScanOptions::new().with_max_active_files_per_scan(1))
+            .with_options(crate::scan::ScanOptions::new().with_max_expansion_permits_per_scan(1))
             .with_expected_workers(2)
             .with_row_limit(1)
             .start();
     let mut first = scan.worker();
     let mut peer = scan.worker();
-    let WorkerProgress::Blocked(stalled) = first.step()? else {
+    let ScanWorkerProgress::Blocked(stalled) = first.step()? else {
         return Err(vortex_error::vortex_err!("footer should be pending"));
     };
     let mut reads = Vec::new();
@@ -6382,11 +6366,11 @@ fn saturated_discovery_cannot_hide_a_ready_child_behind_another_file() -> Vortex
     let mut count = 0;
     for _ in 0..8 {
         match peer.step()? {
-            WorkerProgress::Batch(batch) => {
+            ScanWorkerProgress::Batch(batch) => {
                 count += batch.len();
                 break;
             }
-            WorkerProgress::Yield => continue,
+            ScanWorkerProgress::Yield => continue,
             other => return Err(vortex_error::vortex_err!("ready child starved: {other:?}")),
         }
     }
@@ -6395,7 +6379,7 @@ fn saturated_discovery_cannot_hide_a_ready_child_behind_another_file() -> Vortex
         stalled.has_advanced(),
         "LIMIT must wake the worker behind the held footer"
     );
-    assert!(matches!(first.step()?, WorkerProgress::Done));
+    assert!(matches!(first.step()?, ScanWorkerProgress::Done));
     scheduler.complete(
         reads[0].id,
         Ok(PhysicalReadResult::new(
@@ -6403,12 +6387,12 @@ fn saturated_discovery_cannot_hide_a_ready_child_behind_another_file() -> Vortex
             None,
         )),
     );
-    assert!(matches!(first.step()?, WorkerProgress::Done));
+    assert!(matches!(first.step()?, ScanWorkerProgress::Done));
     Ok(())
 }
 
 #[test]
-fn file_permit_survives_until_last_descendant_compute_is_published() -> VortexResult<()> {
+fn expansion_permit_survives_until_last_descendant_compute_is_published() -> VortexResult<()> {
     let dtype = DType::Struct(
         StructFields::new(
             FieldNames::from(["x"]),
@@ -6433,7 +6417,7 @@ fn file_permit_survives_until_last_descendant_compute_is_published() -> VortexRe
     let root = Plan::from_partitions(dtype, children);
     let scan =
         Scan::builder_with_scheduler(root, request, Arc::clone(&scheduler), ScanOrder::Unordered)?
-            .with_options(crate::scan::ScanOptions::new().with_max_active_files_per_scan(1))
+            .with_options(crate::scan::ScanOptions::new().with_max_expansion_permits_per_scan(1))
             .start();
     let mut worker = scan.worker();
     let finish = |id| {
@@ -6457,7 +6441,7 @@ fn file_permit_survives_until_last_descendant_compute_is_published() -> VortexRe
     let mut worker = scan.worker();
     assert!(matches!(worker.poll()?, WorkerStep::Blocked(_)));
     assert_eq!(scheduler.take_reads(2, &mut reads), 0);
-    assert_eq!(scan.resource_snapshot().active_file_permits, 1);
+    assert_eq!(scan.resource_snapshot().active_expansion_permits, 1);
     finish(first.id);
 
     // The host finishes both groups but publishes them out of order.
@@ -6475,13 +6459,13 @@ fn file_permit_survives_until_last_descendant_compute_is_published() -> VortexRe
         ));
     };
     assert_eq!(scheduler.take_reads(2, &mut reads), 0);
-    assert_eq!(scan.resource_snapshot().active_file_permits, 1);
+    assert_eq!(scan.resource_snapshot().active_expansion_permits, 1);
     assert!(!waiter.has_advanced());
 
     assert_eq!(worker.complete(held)?.unwrap().len(), 1);
     assert!(
         waiter.has_advanced(),
-        "exhausted run retained the file permit"
+        "exhausted run retained the expansion permit"
     );
     assert!(matches!(worker.poll()?, WorkerStep::Blocked(_)));
     assert_eq!(scheduler.take_reads(2, &mut reads), 1);
@@ -6490,8 +6474,8 @@ fn file_permit_survives_until_last_descendant_compute_is_published() -> VortexRe
     finish(reads[0].id);
     assert!(matches!(worker.poll()?, WorkerStep::Done));
     let drained = scan.resource_snapshot();
-    assert_eq!(drained.active_file_permits, 0);
-    assert_eq!(drained.peak_file_permits, 1);
+    assert_eq!(drained.active_expansion_permits, 0);
+    assert_eq!(drained.peak_expansion_permits, 1);
     assert_eq!(drained.scheduler.in_flight_bytes, 0);
     Ok(())
 }

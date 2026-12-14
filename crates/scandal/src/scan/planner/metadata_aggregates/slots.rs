@@ -49,7 +49,7 @@ impl ResidualAggregateRows {
             return;
         }
         for rows in Arc::make_mut(slots).iter_mut().flatten() {
-            *rows = span.local_selection(rows);
+            *rows = span.selection_to_local(rows);
         }
     }
 

@@ -132,7 +132,7 @@ impl DuckDbTableMeta {
         Ok(spans)
     }
 
-    /// Lowers this DuckDB table into an eager RowGroup-indexed [`Plan`] (`Plan::RowSequence` ->
+    /// Lowers this DuckDB table into an eager RowGroup-indexed [`Plan`] (`Plan::Concat` ->
     /// `Plan::Deleted` -> `Plan::Zoned` -> `Plan::Struct`) suitable for $O(\log R)$ `_row_id`
     /// and key-based [`RandomProbe`] point-lookup waves.
     pub fn random_probe_plan(

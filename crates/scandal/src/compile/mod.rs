@@ -1,4 +1,4 @@
-//! Stage 1 query compilation, `BoundExpression` analysis, and vectorized `EvidenceEvaluator`.
+//! Stage 1 request compilation, `BoundExpression` analysis, and vectorized `EvidenceEvaluator`.
 
 pub mod dict_pushdown;
 pub mod evidence;
@@ -39,7 +39,7 @@ mod tests {
 
     use crate::io::{IoLimits, IoScheduler};
     use crate::plan::{
-        AggRequest, BoundExpression, FieldId, FieldPath, NodeIo, ZoneBounds, ZoneSelection,
+        AggRequest, BoundExpression, FieldId, FieldPath, IoCx, ZoneBounds, ZoneSelection,
         ZoneSource,
     };
 
@@ -67,7 +67,7 @@ mod tests {
             _input: &BoundExpression,
             agg: &AggregateFnRef,
             stat_dtype: &DType,
-            _io: &mut NodeIo<'_>,
+            _io: &mut IoCx<'_>,
         ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
             let bounds = self.zone_bounds();
             let res =
@@ -79,7 +79,7 @@ mod tests {
             &self,
             _req: &AggRequest,
             selected: &ZoneSelection,
-            _io: &mut NodeIo<'_>,
+            _io: &mut IoCx<'_>,
         ) -> BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
             ready(Ok(vec![None; selected.selected_count()])).boxed()
         }
@@ -96,7 +96,7 @@ mod tests {
         let sched = Arc::new(IoScheduler::new(IoLimits::default(), None));
         let scope = sched.scope();
         let mut sess = scope.session();
-        let mut node_io = NodeIo::new(&scope, &mut sess);
+        let mut node_io = IoCx::new(&scope, &mut sess);
         let mut exec_ctx = ExecutionCtx::new(EvidenceEvaluator::default_session().clone());
         let bounds = ev.zone_bounds();
         EvidenceEvaluator::eval_proof_now(proof, &ev, &bounds, &mut node_io, &mut exec_ctx)

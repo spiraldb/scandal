@@ -9,7 +9,7 @@ use crate::provider::{ScandalTable, TableIo};
 #[cfg(test)]
 use scandal::format::ExpansionRequest;
 #[cfg(test)]
-use scandal::plan::{NodeIo, Plan};
+use scandal::plan::{IoCx, Plan};
 #[cfg(test)]
 use std::sync::Arc;
 
@@ -40,7 +40,7 @@ impl OpenedPlan {
     pub(crate) async fn expanded_parts(&self) -> DFResult<Vec<Arc<Plan>>> {
         let scope = self.io.scope();
         let mut session = scope.session();
-        let mut cx = NodeIo::new(&scope, &mut session);
+        let mut cx = IoCx::new(&scope, &mut session);
         self.io
             .pump
             .drive_open(self.root.expand_file_plans(&self.request, &mut cx, 1))

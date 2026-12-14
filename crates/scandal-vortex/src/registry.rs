@@ -24,7 +24,7 @@ use vortex_scan::plan::Zoned as ScanZonedPlan;
 use vortex_session::VortexSession;
 
 use scandal::compile::ZoneStats;
-use scandal::format::LayoutDemand;
+use scandal::format::SubtreeDemand;
 use scandal::io::ObjectId;
 use scandal::morsel::CanonicalSlots;
 use scandal::plan::{FieldId, FieldMask, PinnedArcKey, Plan, ShareId};
@@ -472,7 +472,7 @@ type CachedMorselWindowsEntry = (
     Option<Box<[FieldMask]>>,
     Arc<[Range<u64>]>,
 );
-type CachedListElementsEntry = (LayoutRef, Option<Arc<LayoutDemand>>, Weak<Plan>);
+type CachedListElementsEntry = (LayoutRef, Option<Arc<SubtreeDemand>>, Weak<Plan>);
 type CachedZonedAggFnsEntry = (LayoutRef, Arc<[AggregateFnRef]>);
 
 /// Concurrent cache of decoded `ZonedLayout` statistics tables and extracted [`ZoneStats`]
@@ -867,14 +867,14 @@ impl VortexSharedState {
         self.get_or_try_insert_list_elements_with_demand(elements_layout, object_id, None, build)
     }
 
-    /// Memoizes a lowered `ListLayout` elements `Plan` scoped by its narrowed [`LayoutDemand`]
+    /// Memoizes a lowered `ListLayout` elements `Plan` scoped by its narrowed [`SubtreeDemand`]
     /// so morsels of the same query share one lowered element tree while distinct queries sharing
     /// a [`VortexSharedState`] never observe stale element pruning.
     pub fn get_or_try_insert_list_elements_with_demand<F>(
         &self,
         elements_layout: &LayoutRef,
         object_id: ObjectId,
-        demand: Option<&Arc<LayoutDemand>>,
+        demand: Option<&Arc<SubtreeDemand>>,
         build: F,
     ) -> VortexResult<Arc<Plan>>
     where
@@ -1097,7 +1097,7 @@ pub struct VortexLowerCx {
     is_exhaustive_morsel_split: bool,
     skip_zone_evidence: bool,
     split_cols: Option<Arc<[FieldId]>>,
-    demand: Option<Arc<LayoutDemand>>,
+    demand: Option<Arc<SubtreeDemand>>,
     object_identity: Option<scandal::io::ObjectIdentity>,
     shared_state: Arc<VortexSharedState>,
 }
@@ -1145,7 +1145,7 @@ impl VortexLowerCx {
     }
 
     /// Attaches an optional physical storage [`scandal::io::ObjectIdentity`] propagated to lowered
-    /// top-level [`crate::VortexFieldTable`] and [`crate::VortexFlatLeaf`] plan slices for KV caching.
+    /// top-level [`crate::VortexFieldSource`] and [`crate::VortexFlatLeaf`] plan slices for KV caching.
     #[must_use]
     pub fn with_object_identity(
         mut self,
@@ -1161,23 +1161,23 @@ impl VortexLowerCx {
         self.object_identity.as_ref()
     }
 
-    /// Attaches an optional narrowed [`LayoutDemand`] (`row_predicates`, `LayoutOutput`, and
+    /// Attaches an optional narrowed [`SubtreeDemand`] (`row_predicates`, `SubtreeOutput`, and
     /// `field_masks`) scoped to the layout currently being lowered.
     #[must_use]
-    pub(crate) fn with_demand(mut self, demand: Option<Arc<LayoutDemand>>) -> Self {
+    pub(crate) fn with_demand(mut self, demand: Option<Arc<SubtreeDemand>>) -> Self {
         self.demand = demand;
         self
     }
 
-    /// Returns the optional [`LayoutDemand`] narrowed to the current layout subtree.
+    /// Returns the optional [`SubtreeDemand`] narrowed to the current layout subtree.
     #[must_use]
-    pub fn demand(&self) -> Option<&LayoutDemand> {
+    pub fn demand(&self) -> Option<&SubtreeDemand> {
         self.demand.as_deref()
     }
 
-    /// Returns the `Arc`-wrapped [`LayoutDemand`] if configured on this context.
+    /// Returns the `Arc`-wrapped [`SubtreeDemand`] if configured on this context.
     #[must_use]
-    pub const fn demand_arc(&self) -> Option<&Arc<LayoutDemand>> {
+    pub const fn demand_arc(&self) -> Option<&Arc<SubtreeDemand>> {
         self.demand.as_ref()
     }
 

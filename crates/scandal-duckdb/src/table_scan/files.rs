@@ -3,7 +3,7 @@
 
 //! [`TableFiles`]: a table-scan function's files, read through one [`FileFormat`].
 //!
-//! Binding opens only the first file, whose type becomes the table's. Each query then scans the
+//! Binding opens only the first file, whose type becomes the table's. Each request then scans the
 //! table as one core [`Directory`] plan: a file a scan already opened is its format's node; any
 //! other opens when a worker reaches it, and must have the table's type.
 
@@ -13,11 +13,11 @@ use std::sync::Arc;
 use scandal::format::Directory;
 use scandal::format::FileFormat;
 use scandal::format::FileMetadataSink;
-use scandal::format::Layout;
+use scandal::format::DirectorySnapshot;
 use scandal::io::ObjectSpec;
 use scandal::plan::AggRequest;
 use scandal::plan::LazyNode;
-use scandal::plan::NodeIo;
+use scandal::plan::IoCx;
 use vortex::dtype::DType;
 use vortex::error::VortexResult;
 
@@ -63,7 +63,7 @@ impl TableFiles {
                 let scheduler = Arc::clone(io.scheduler());
                 let scope = scheduler.scope();
                 let mut session = scope.session();
-                let mut cx = NodeIo::new(&scope, &mut session);
+                let mut cx = IoCx::new(&scope, &mut session);
                 let metadata = io.block_on(format.open(&file_spec(&first_path), &mut cx))?;
                 opened.insert(&first_path, version, &metadata);
                 metadata
@@ -93,7 +93,7 @@ impl TableFiles {
 
     /// Snapshot the currently cached files in table order. Deferred opens have no
     /// reference to this table or its cache until the host starts an execution.
-    pub(crate) fn layout(&self, paths: &[Arc<str>]) -> VortexResult<Layout> {
+    pub(crate) fn snapshot(&self, paths: &[Arc<str>]) -> VortexResult<DirectorySnapshot> {
         let mut directory =
             Directory::new(self.dtype.clone()).with_unopened_rows(self.first_file_rows);
         for path in paths {
@@ -106,7 +106,7 @@ impl TableFiles {
                 None => directory.unopened(file_spec(path), Arc::clone(&self.format)),
             };
         }
-        directory.into_layout()
+        directory.into_snapshot()
     }
 }
 

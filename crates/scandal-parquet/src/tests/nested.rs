@@ -35,10 +35,10 @@ use scandal::io::{
     ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, PhysicalReadResult,
 };
 use scandal::morsel::{CanonicalSlots, ColumnCache};
-use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
+use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
 use scandal::plan::{
-    ColMask, CompareOperator, FieldId, FieldMask, FieldPath, FloatOrder, LeafDecodeContext,
-    LeafNode, NestedNode, NodeIo, ReadBuffers, RowSet, ScalarCompareMode, bound,
+    ColMask, CompareOperator, DecodeCx, FieldId, FieldMask, FieldPath, FloatOrder, IoCx, LeafNode,
+    NestedNode, ReadBuffers, RowSet, ScalarCompareMode, bound,
 };
 
 use crate::metadata::pq_err;
@@ -134,7 +134,7 @@ fn s4_shredded_pack_50_struct_leaves_shares_dremel_cache_and_s5_fsl_skip() -> Vo
         Some(file_len),
     ));
 
-    // 1. Verify `S4`: Decode all 50 struct sub-leaves sequentially across one `LeafDecodeContext` (`ColumnCache`),
+    // 1. Verify `S4`: Decode all 50 struct sub-leaves sequentially across one `DecodeCx` (`ColumnCache`),
     //    confirming Dremel offsets/sizes decode ONCE (`misses == 1`) and hit cache 49 times (`hits == 49`)!
     let nested_dtype = session
         .arrow()
@@ -155,7 +155,7 @@ fn s4_shredded_pack_50_struct_leaves_shares_dremel_cache_and_s5_fsl_skip() -> Vo
 
     let canonical_slots = CanonicalSlots::new();
     let mut col_cache = ColumnCache::new();
-    let mut decode_ctx = LeafDecodeContext::new(&canonical_slots, &mut col_cache);
+    let mut decode_ctx = DecodeCx::new(&canonical_slots, &mut col_cache);
     let sel_rows = RowSet::from_ranges([10..25, 140..155]);
 
     let mut sub_decoded = Vec::with_capacity(50);
@@ -196,10 +196,10 @@ fn s4_shredded_pack_50_struct_leaves_shares_dremel_cache_and_s5_fsl_skip() -> Vo
     let reassembled = ShreddedPack::reassemble_shared_list_struct(sub_decoded)?;
     assert_eq!(reassembled.len(), 30);
 
-    // Also test `NestedNode::execute` projecting ONLY K=2 of 50 sub-fields via `NodeIo`!
+    // Also test `NestedNode::execute` projecting ONLY K=2 of 50 sub-fields via `IoCx`!
     let scope = scheduler.scope();
     let mut io_sess = scope.session();
-    let mut node_io = NodeIo::new(&scope, &mut io_sess);
+    let mut node_io = IoCx::new(&scope, &mut io_sess);
     let sub_masks = ColMask::from_indices(vec![FieldId(0), FieldId(49)])
         .to_field_masks(NestedNode::dtype(&pack_50));
     let (proj_arr, _, bytes_2_of_50) = run_sans_io(
@@ -327,9 +327,9 @@ fn s1_variant_and_canonical_extension_types_uuid_json() -> VortexResult<()> {
     let mut batches = Vec::new();
     for _ in 0..32 {
         match worker.step()? {
-            WorkerProgress::Batch(arr) => batches.push(arr),
-            WorkerProgress::Done => break,
-            WorkerProgress::Blocked(_) | WorkerProgress::Yield => {
+            ScanWorkerProgress::Batch(arr) => batches.push(arr),
+            ScanWorkerProgress::Done => break,
+            ScanWorkerProgress::Blocked(_) | ScanWorkerProgress::Yield => {
                 let _ = ParquetIoPump::pump_in_memory(&scheduler, &file_bytes);
             }
         }
@@ -456,7 +456,7 @@ fn selective_dict_multi_conjunct_float_and_int_filter_scan() -> VortexResult<()>
         Some(filter),
         ColMask::from_indices(vec![FieldId(0), FieldId(1), FieldId(2)]),
     )?);
-    let mut node_io = NodeIo::new(&scope, &mut io_sess);
+    let mut node_io = IoCx::new(&scope, &mut io_sess);
     let (plan, _, _) = run_sans_io(
         &scheduler,
         &file_bytes,
@@ -480,9 +480,9 @@ fn selective_dict_multi_conjunct_float_and_int_filter_scan() -> VortexResult<()>
     let mut total = 0usize;
     for _ in 0..256 {
         match worker.step()? {
-            WorkerProgress::Batch(arr) => total += arr.len(),
-            WorkerProgress::Done => break,
-            WorkerProgress::Blocked(_) | WorkerProgress::Yield => {
+            ScanWorkerProgress::Batch(arr) => total += arr.len(),
+            ScanWorkerProgress::Done => break,
+            ScanWorkerProgress::Blocked(_) | ScanWorkerProgress::Yield => {
                 let _ = ParquetIoPump::pump_in_memory(&scheduler, &file_bytes);
             }
         }
@@ -685,9 +685,9 @@ fn nested_field_mask_prunes_parquet_struct_and_shredded_variant_leaves_with_zero
 
     for _ in 0..1024_u64 {
         match worker.step()? {
-            WorkerProgress::Batch(arr) => batches.push(arr),
-            WorkerProgress::Yield => {}
-            WorkerProgress::Blocked(_) => {
+            ScanWorkerProgress::Batch(arr) => batches.push(arr),
+            ScanWorkerProgress::Yield => {}
+            ScanWorkerProgress::Blocked(_) => {
                 let mut reads = Vec::new();
                 scheduler.take_reads(64, &mut reads);
                 for rd in reads {
@@ -712,7 +712,7 @@ fn nested_field_mask_prunes_parquet_struct_and_shredded_variant_leaves_with_zero
                     }
                 }
             }
-            WorkerProgress::Done => break,
+            ScanWorkerProgress::Done => break,
         }
     }
 

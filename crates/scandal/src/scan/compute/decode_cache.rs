@@ -1,4 +1,4 @@
-//! Physical state for one row selection. It has no scheduler, morsel or query lifetime.
+//! Physical state for one row selection. It has no scheduler, morsel or request lifetime.
 //! A scan can bind field slots. A probe can still use the same physical paths,
 //! including synthesized children and list coordinate changes.
 use std::sync::Arc;
@@ -53,7 +53,7 @@ impl DecodeCache {
         col: FieldId,
     ) -> VortexResult<Option<Arc<Plan>>> {
         match plan.as_ref() {
-            Plan::Leaf(_) | Plan::RowSequence(_) if col.0 == 0 && !plan.dtype().is_struct() => {
+            Plan::Leaf(_) | Plan::Concat(_) if col.0 == 0 && !plan.dtype().is_struct() => {
                 Ok(Some(Arc::clone(plan)))
             }
             Plan::WithFileMetadata { data, .. }
@@ -255,10 +255,10 @@ impl DecodeCache {
             | Plan::Deleted { data, .. } => {
                 self.collect_inputs(program, data, rows, masks, plan_path, cur_path, out)
             }
-            Plan::RowSequence(seq) => {
+            Plan::Concat(seq) => {
                 for part in seq.selected(rows) {
                     let part = part?;
-                    let child = part.materialize(None)?;
+                    let child = part.partition_plan(None)?;
                     self.collect_inputs(
                         program,
                         &child,

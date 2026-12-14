@@ -42,20 +42,20 @@ use parquet::arrow::ArrowWriter;
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use roaring::RoaringTreemap;
-use scandal::format::{LayoutHints, LayoutRequirements, OrderedScanRequirement};
+use scandal::format::{OrderedScanRequirement, ScanHints, ScanRequirements};
 use scandal::host::HostIoDriver;
 use scandal::io::{ReadBatchBuilder, ReadBatchStep, ReadTarget};
 use scandal::operator::merge::{Merge, MergeProgress, PayloadCombineMode};
 use scandal::operator::probe::SortedProbeOrderMode;
 use scandal::operator::probe::{SortedProbe, SortedProbeProgress};
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
+use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
 use scandal::plan::LazyNode;
 use scandal::plan::{col, gt_eq, lit};
 use scandal::split::SplitterProgress;
 use scandal::{
     ByteRead, CoalesceConfig, ColMask, DeleteSource, DuplicateKeyPolicy, FetchPriority, FieldId,
-    IoIntent, IoLimits, IoRequest, IoScheduler, KeyMergeResult, LoserTree, NodeIo, ObjectId,
+    IoCx, IoIntent, IoLimits, IoRequest, IoScheduler, KeyMergeResult, LoserTree, ObjectId,
     ObjectIdentity, ObjectSpec, PhysicalReadResult, Plan, ReadHint, RowSet, SortOrder, ZoneKeySpan,
 };
 use scandal_bench::open::full_request;
@@ -582,7 +582,7 @@ async fn bench_sorted_probe_vortex(
             let scope = scheduler.scope();
             let mut sess = scope.session();
             let mut open_fut = Box::pin(async {
-                let mut node_io = NodeIo::new(&scope, &mut sess);
+                let mut node_io = IoCx::new(&scope, &mut sess);
                 open_vortex_plan(&spec, session, Some(8_192), &mut node_io).await
             });
             let (footer, plan) = drive_vortex_open_loop(
@@ -601,7 +601,7 @@ async fn bench_sorted_probe_vortex(
                 FieldId(0),
                 obj_id,
                 session,
-                &mut NodeIo::new(&scope, &mut z_sess),
+                &mut IoCx::new(&scope, &mut z_sess),
             )? {
                 let handle = loop {
                     match pending_zone_read.batch.poll() {
@@ -740,7 +740,7 @@ async fn bench_sorted_probe_parquet(
             let scope = scheduler.scope();
             let mut sess = scope.session();
             let meta_fut = async {
-                let mut node_io = NodeIo::new(&scope, &mut sess);
+                let mut node_io = IoCx::new(&scope, &mut sess);
                 let file = ParquetFile::open(&spec, session.clone(), &mut node_io).await?;
                 let spans = ParquetStatsExtractor::extract_sorted_probe_spans_for_row_groups::<i64>(
                     file.metadata(),
@@ -752,7 +752,7 @@ async fn bench_sorted_probe_parquet(
                 )?;
                 let expansion =
                     ScanRequest::project_columns(file.dtype(), None, proj_mask.clone())?
-                        .with_requirements(LayoutRequirements {
+                        .with_requirements(ScanRequirements {
                             ordered: Some(OrderedScanRequirement {
                                 column: FieldId(0),
                                 descending: false,
@@ -760,7 +760,7 @@ async fn bench_sorted_probe_parquet(
                                 fine_zones: true,
                             }),
                             finest_zones: vec![FieldId(0)],
-                            ..LayoutRequirements::default()
+                            ..ScanRequirements::default()
                         })
                         .for_expansion(session);
                 let plan = file.expand(&expansion, &mut node_io).await?;
@@ -1042,7 +1042,7 @@ async fn bench_full_scan_vortex(
             let scope = scheduler.scope();
             let mut sess = scope.session();
             let mut fut = Box::pin(async {
-                let mut node_io = NodeIo::new(&scope, &mut sess);
+                let mut node_io = IoCx::new(&scope, &mut sess);
                 open_vortex_plan(&spec, session, None, &mut node_io).await
             });
             let (footer, plan) = drive_vortex_open_loop(
@@ -1144,12 +1144,12 @@ async fn bench_full_scan_parquet(
             let scope = scheduler.scope();
             let mut sess = scope.session();
             let fut = async {
-                let mut node_io = NodeIo::new(&scope, &mut sess);
+                let mut node_io = IoCx::new(&scope, &mut sess);
                 let file = ParquetFile::open(&spec, session.clone(), &mut node_io).await?;
                 let request = ScanRequest::project_columns(file.dtype(), None, proj_mask.clone())?
-                    .with_hints(LayoutHints {
+                    .with_hints(ScanHints {
                         target_morsel_rows: Some(65_536),
-                        ..LayoutHints::default()
+                        ..ScanHints::default()
                     });
                 let plan = file
                     .expand(&request.for_expansion(session), &mut node_io)
@@ -1702,7 +1702,7 @@ async fn bench_scandal_merge(
                 let vx_s = session.clone();
                 let scope_r = &open_scope;
                 open_futs.push(Box::pin(async move {
-                    let mut node_io = NodeIo::new(scope_r, sess_i);
+                    let mut node_io = IoCx::new(scope_r, sess_i);
                     VortexRun::open(spec, vx_s, Some(ZONE_LEN as u64), &mut node_io).await
                 }));
             }
@@ -1876,7 +1876,7 @@ impl DeleteSource for LazyObjectPuffinDvSource {
     fn fetch_deleted<'a>(
         &'a self,
         surviving: &'a RowSet,
-        io: &'a mut NodeIo<'_>,
+        io: &'a mut IoCx<'_>,
     ) -> futures::future::BoxFuture<'a, vortex::error::VortexResult<RowSet>> {
         self.fetch_calls.fetch_add(1, Ordering::SeqCst);
         self.bytes_read
@@ -2096,7 +2096,7 @@ async fn bench_puffin_dv_vortex_nvme(
 
             let mut vx_sess = scope.session();
             let mut open_fut = Box::pin(async {
-                let mut node_io = NodeIo::new(&scope, &mut vx_sess);
+                let mut node_io = IoCx::new(&scope, &mut vx_sess);
                 open_vortex_plan(&vx_spec, session, None, &mut node_io).await
             });
 
@@ -2191,7 +2191,7 @@ fn attach_dv_per_morsel(plan: &Arc<Plan>, dv: &RowSet) -> Arc<Plan> {
         | Plan::Indexed { data, .. } => data,
         _ => plan,
     };
-    if let Plan::RowSequence(scandal::plan::RowSequence::Stored(children)) = base.as_ref() {
+    if let Plan::Concat(scandal::plan::PartitionSequence::Stored(children)) = base.as_ref() {
         let mut out_children = Vec::with_capacity(children.len());
         let mut offset = 0u64;
         for child in children {
@@ -2419,18 +2419,18 @@ async fn run_multi_obj_cloud_scan(
                 let mut rows = 0usize;
                 loop {
                     match w.step()? {
-                        WorkerProgress::Batch(arr) => {
+                        ScanWorkerProgress::Batch(arr) => {
                             let arrow = arr.execute_arrow(Some(field_w.as_ref()), &mut exec_ctx)?;
                             let rb = RecordBatch::from(arrow.as_struct().clone());
                             rows += rb.num_rows();
                         }
-                        WorkerProgress::Yield => {}
-                        WorkerProgress::Blocked(waiter) => {
+                        ScanWorkerProgress::Yield => {}
+                        ScanWorkerProgress::Blocked(waiter) => {
                             if let Some(_registration) = waiter.register_scoped(waker.clone()) {
                                 std::thread::park();
                             }
                         }
-                        WorkerProgress::Done => break,
+                        ScanWorkerProgress::Done => break,
                     }
                 }
                 Ok(rows)
@@ -2546,7 +2546,7 @@ async fn run_scan_workers(
                 let mut inline_reads = Vec::with_capacity(4);
                 loop {
                     match w.step()? {
-                        WorkerProgress::Batch(arr) => {
+                        ScanWorkerProgress::Batch(arr) => {
                             let arrow = match field_w.as_deref() {
                                 Some(f) => arr.execute_arrow(Some(f), &mut exec_ctx)?,
                                 None => arr.execute_arrow_with_options(
@@ -2558,8 +2558,8 @@ async fn run_scan_workers(
                             let rb = RecordBatch::from(arrow.as_struct().clone());
                             rows += rb.num_rows();
                         }
-                        WorkerProgress::Yield => {}
-                        WorkerProgress::Blocked(waiter) => {
+                        ScanWorkerProgress::Yield => {}
+                        ScanWorkerProgress::Blocked(waiter) => {
                             #[cfg(unix)]
                             if let Some((ref file, flen)) = fd_w {
                                 inline_reads.clear();
@@ -2577,7 +2577,7 @@ async fn run_scan_workers(
                                 std::thread::park();
                             }
                         }
-                        WorkerProgress::Done => break,
+                        ScanWorkerProgress::Done => break,
                     }
                 }
                 Ok(rows)
@@ -2638,13 +2638,13 @@ async fn open_vortex_plan(
     spec: &ObjectSpec,
     session: &VortexSession,
     target_morsel_rows: Option<u64>,
-    io: &mut NodeIo<'_>,
+    io: &mut IoCx<'_>,
 ) -> vortex::error::VortexResult<(vortex_file::Footer, Arc<Plan>)> {
     let node = VortexFileNode::open(spec, session.clone(), io).await?;
     let request = full_request(node.dtype())?
-        .with_hints(LayoutHints {
+        .with_hints(ScanHints {
             target_morsel_rows,
-            ..LayoutHints::default()
+            ..ScanHints::default()
         })
         .for_expansion(session);
     let plan = node.expand(&request, io).await?;
@@ -2804,7 +2804,7 @@ fn collect_announce_reads(
         Plan::Struct { row_count, fields } => {
             let rows = RowSet::from_range(0..*row_count);
             let masks = cols.to_field_masks(fields.dtype());
-            for (_, child) in fields.fields(&masks)? {
+            for (_, child) in fields.field_plans(&masks)? {
                 collect_leaf_reads(&child, &rows, out);
             }
         }
@@ -2815,7 +2815,7 @@ fn collect_announce_reads(
         | Plan::Deleted { data, .. } => {
             collect_announce_reads(data, cols, out)?;
         }
-        Plan::RowSequence(scandal::plan::RowSequence::Stored(children)) => {
+        Plan::Concat(scandal::plan::PartitionSequence::Stored(children)) => {
             for c in children {
                 collect_announce_reads(c, cols, out)?;
             }

@@ -23,7 +23,7 @@ fn sparse_selection_rebases_bitmap_and_runs_after_skipped_partition() -> VortexR
         first.dtype().clone(),
         vec![first, RowIdLeaf::new(100, 28).into_plan()],
     )?;
-    let Plan::RowSequence(seq) = plan.as_ref() else {
+    let Plan::Concat(seq) = plan.as_ref() else {
         panic!("expected a row sequence");
     };
 

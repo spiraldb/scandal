@@ -58,9 +58,9 @@ use scandal::io::{
     PhysicalRead, PhysicalReadResult, ReadBatchBuilder, ReadBatchStep, ReadHint, ReadTarget,
 };
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
+use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
 use scandal::plan::{
-    ColMask, FieldId, FieldTable, LeafDecodeContext, LeafNode, NodeIo, Plan, ReadBuffers, RowSet,
+    ColMask, DecodeCx, FieldId, FieldSource, IoCx, LeafNode, Plan, ReadBuffers, RowSet,
 };
 
 // ============================================================================
@@ -281,7 +281,7 @@ impl HostIoDriver for MockDeviceIoDriver {
 }
 
 // ============================================================================
-// Device-Placed `LeafNode` & Minimal `FieldTable` + `Scan` Runner
+// Device-Placed `LeafNode` & Minimal `FieldSource` + `Scan` Runner
 // ============================================================================
 
 #[derive(Debug)]
@@ -345,7 +345,7 @@ impl LeafNode for PlacedI64Leaf {
         &self,
         rows: &RowSet,
         bufs: &ReadBuffers,
-        _cx: &mut LeafDecodeContext<'_>,
+        _cx: &mut DecodeCx<'_>,
     ) -> VortexResult<ArrayRef> {
         let target = self.target();
         let Some(handle) = bufs.get_placed(&target, self.placement) else {
@@ -423,12 +423,15 @@ impl SingleColTable {
     }
 }
 
-impl FieldTable for SingleColTable {
+impl FieldSource for SingleColTable {
     fn dtype(&self) -> &DType {
         &self.dtype
     }
 
-    fn fields(&self, masks: &[scandal::plan::FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
+    fn field_plans(
+        &self,
+        masks: &[scandal::plan::FieldMask],
+    ) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
         let indices = scandal::plan::FieldMaskOps::resolve_struct_indices(&self.dtype, masks);
         if indices.contains(&0) {
             Ok(vec![(0, Arc::clone(&self.col))])
@@ -459,7 +462,7 @@ fn drive_scan(scan: &Scan, driver: &dyn HostIoDriver, nworkers: usize) -> Vortex
         let mut all_done = true;
         for w in &mut workers {
             match w.step()? {
-                WorkerProgress::Batch(arr) => {
+                ScanWorkerProgress::Batch(arr) => {
                     all_done = false;
                     if !arr.is_empty() {
                         let st = arr.execute::<StructArray>(&mut exec_ctx)?;
@@ -470,10 +473,10 @@ fn drive_scan(scan: &Scan, driver: &dyn HostIoDriver, nworkers: usize) -> Vortex
                         out_vals.extend_from_slice(col.as_slice::<i64>());
                     }
                 }
-                WorkerProgress::Yield | WorkerProgress::Blocked(_) => {
+                ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => {
                     all_done = false;
                 }
-                WorkerProgress::Done => {}
+                ScanWorkerProgress::Done => {}
             }
         }
         reads_buf.clear();
@@ -805,7 +808,7 @@ mod tests {
         b.add_fetch(a);
         b.add_fetch_placed(a, MemoryPlacement::Device(device));
         b.add_fetch(a);
-        let mut cx = NodeIo::new(&scope, &mut session);
+        let mut cx = IoCx::new(&scope, &mut session);
         let mut batch = cx.submit_batch(b, FetchPriority::Normal);
         let drive = |count| {
             let reads = io.issue_reads(None, count);

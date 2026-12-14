@@ -14,15 +14,15 @@ use roaring::RoaringTreemap;
 use rustc_hash::FxHashMap;
 use scandal::compile::ZoneStats;
 use scandal::format::ExpandedFile;
-use scandal::format::{FileFormat, LayoutRequirements, ZoneGrain};
+use scandal::format::{FileFormat, ScanRequirements, ZoneGrain};
 use scandal::io::{
     ByteRead, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, PhysicalReadResult,
 };
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{Scan, ScanOptions, ScanOrder, WorkerProgress};
+use scandal::operator::scan::{Scan, ScanOptions, ScanOrder, ScanWorkerProgress};
 use scandal::plan::LazyNode;
 use scandal::plan::{
-    AggRequest, AggregateEmptyOptions, AggregateFnVTableExt, FieldId, MetadataRequest, NodeIo,
+    AggRequest, AggregateEmptyOptions, AggregateFnVTableExt, FieldId, IoCx, MetadataRequest,
     NumericalAggregateOpts, Plan, ValueBound, bound,
 };
 use scandal_parquet::{ParquetFormat, ParquetSession};
@@ -81,7 +81,7 @@ impl Store {
         let scheduler = Arc::clone(&self.scheduler);
         let scope = scheduler.scope();
         let mut session = scope.session();
-        let mut io = NodeIo::new(&scope, &mut session);
+        let mut io = IoCx::new(&scope, &mut session);
         drive(&scheduler, &mut self.objects, format.open(object, &mut io))?
     }
 
@@ -90,7 +90,7 @@ impl Store {
         let scheduler = Arc::clone(&self.scheduler);
         let scope = scheduler.scope();
         let mut session = scope.session();
-        let mut io = NodeIo::new(&scope, &mut session);
+        let mut io = IoCx::new(&scope, &mut session);
         drive(
             &scheduler,
             &mut self.objects,
@@ -112,7 +112,7 @@ impl Store {
         let scheduler = Arc::clone(&self.scheduler);
         let scope = scheduler.scope();
         let mut session = scope.session();
-        let mut io = NodeIo::new(&scope, &mut session);
+        let mut io = IoCx::new(&scope, &mut session);
         let parts = drive(
             &scheduler,
             &mut self.objects,
@@ -149,7 +149,7 @@ impl Store {
         let mut columns = std::array::from_fn(|_| Vec::new());
         loop {
             match worker.step()? {
-                WorkerProgress::Batch(batch) => {
+                ScanWorkerProgress::Batch(batch) => {
                     let batch = batch.execute::<StructArray>(&mut ctx)?;
                     for (index, values) in columns.iter_mut().enumerate() {
                         let col = batch
@@ -159,8 +159,8 @@ impl Store {
                         values.extend_from_slice(col.as_slice::<i64>());
                     }
                 }
-                WorkerProgress::Done => return Ok(columns),
-                WorkerProgress::Blocked(_) | WorkerProgress::Yield => self.pump(),
+                ScanWorkerProgress::Done => return Ok(columns),
+                ScanWorkerProgress::Blocked(_) | ScanWorkerProgress::Yield => self.pump(),
             }
         }
     }
@@ -541,9 +541,9 @@ fn count_star_observes_puffin_deletes_under_row_group_evidence() -> VortexResult
         let mut worker = scan.worker();
         loop {
             match worker.step()? {
-                WorkerProgress::Done => break,
-                WorkerProgress::Blocked(_) | WorkerProgress::Yield => store.pump(),
-                WorkerProgress::Batch(_) => vortex_bail!("unexpected batch in aggregate scan"),
+                ScanWorkerProgress::Done => break,
+                ScanWorkerProgress::Blocked(_) | ScanWorkerProgress::Yield => store.pump(),
+                ScanWorkerProgress::Batch(_) => vortex_bail!("unexpected batch in aggregate scan"),
             }
         }
         let count = worker.take_accumulators()?.finish()?;
@@ -672,14 +672,14 @@ fn table_expands_only_addressed_files() -> VortexResult<()> {
     assert!(table.locate_rows(&[0, 9996 * n]).is_none());
     let plan = Arc::new(Plan::Lazy(Arc::new(table)));
     let request = ScanRequest::new(None, scandal::plan::Emit::project_all(&dtype))
-        .with_requirements(LayoutRequirements {
+        .with_requirements(ScanRequirements {
             row_address: true,
-            ..LayoutRequirements::default()
+            ..ScanRequirements::default()
         });
     let scheduler = Arc::clone(&store.scheduler);
     let scope = scheduler.scope();
     let mut session = scope.session();
-    let mut io = NodeIo::new(&scope, &mut session);
+    let mut io = IoCx::new(&scope, &mut session);
     let last = 9995 * n;
     let winners = [
         last,
@@ -842,21 +842,21 @@ fn streaming_table_limit_opens_only_the_admitted_file() -> VortexResult<()> {
         Arc::clone(&store.scheduler),
         ScanOrder::Unordered,
     )?
-    .with_options(ScanOptions::new().with_max_active_files_per_scan(1))
+    .with_options(ScanOptions::new().with_max_expansion_permits_per_scan(1))
     .with_row_limit(1)
     .start();
     let mut worker = scan.worker();
     let mut rows = 0;
     loop {
         match worker.step()? {
-            WorkerProgress::Batch(batch) => rows += batch.len(),
-            WorkerProgress::Blocked(_) | WorkerProgress::Yield => store.pump(),
-            WorkerProgress::Done => break,
+            ScanWorkerProgress::Batch(batch) => rows += batch.len(),
+            ScanWorkerProgress::Blocked(_) | ScanWorkerProgress::Yield => store.pump(),
+            ScanWorkerProgress::Done => break,
         }
     }
     assert_eq!(rows, 1);
     assert!(store.gets(first) > 0);
-    assert_eq!(scan.resource_snapshot().peak_file_permits, 1);
+    assert_eq!(scan.resource_snapshot().peak_expansion_permits, 1);
     Ok(())
 }
 
@@ -873,7 +873,7 @@ fn cancelling_a_puffin_read_releases_its_only_slot_on_acknowledgement() {
     let mut session = scope.session();
     let mut reads = Vec::new();
     {
-        let mut io = NodeIo::new(&scope, &mut session);
+        let mut io = IoCx::new(&scope, &mut session);
         let rows = scandal::plan::RowSet::Range(0..100);
         let mut future = source.fetch_deleted(&rows, &mut io);
         assert!(

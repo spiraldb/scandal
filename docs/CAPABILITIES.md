@@ -17,9 +17,11 @@ The scan core in [`crates/scandal`](../crates/scandal) is strictly **sans-IO**: 
 - **Host memory-pool accounting**: DataFusion can reserve scan memory in its `MemoryPool` (e.g. `FairSpillPool`) through `DataFusionMemoryAccountant` (`crates/scandal-datafusion/src/runtime.rs`); this is opt-in, via `DataFusionMemoryAccountant::build_runtime` and `ScandalTableConfig::with_runtime`. On DuckDB, `DuckDbAllocator` (`crates/scandal-duckdb/src/allocator.rs`) routes Vortex buffer allocations through DuckDB's C allocator (`duckdb_malloc`), not its buffer manager. The scan's `SegmentBudget` is its own, per query (`32 MiB` per DuckDB thread, at least `128 MiB`; `crates/scandal-duckdb/src/scan_v3.rs`), and is not tied to DuckDB's `memory_limit`.
 
 ### Shared ScanRuntime, S3-FIFO Block Cache & Detach-on-Retain
-`ScanRuntime` (`crates/scandal-tokio/src/runtime/mod.rs`) lets concurrent queries share a single `IoScheduler`, cross-query in-flight range deduplication, and an in-memory block cache (`S3FifoCache`, `crates/scandal/src/budget/s3_fifo.rs`):
-- **S3-FIFO eviction** *(Yang et al., SOSP ’23 — 3 static FIFO queues: Small, Main, and Ghost — **not** AWS S3-specific)*: storage-agnostic and scan-resistant, so bulk sequential table scans do not evict hot footer, index, or point-lookup blocks.
-- **Pinned tier**: small metadata/footer/index blocks stay pinned in a dedicated sub-budget.
+[`ScanRuntime`](../crates/scandal-tokio/src/runtime/mod.rs) lets concurrent queries share an `IoScheduler`, deduplicate in-flight reads and reuse blocks in an in-memory [`S3FifoCache`](../crates/scandal/src/budget/s3_fifo.rs).
+
+**S3-FIFO** names the [eviction algorithm by Yang et al. (SOSP 2023)](https://www.pdl.cmu.edu/PDL-FTP/Storage/FIFOqueues-SOSP23_abs.shtml). It works with local and remote data and has no dependency on Amazon S3. The Small queue gives new blocks a short trial. The Main queue retains reused blocks. The Ghost queue remembers recently evicted keys so a returning block can enter Main directly. This limits how much a sequential scan displaces frequently used blocks.
+
+- **Pinned tier**. Scandal reserves a separate budget for metadata such as footers and indexes.
 - **Hosts**: DataFusion uses a shared runtime only when the host passes one (`ScandalTableConfig::with_runtime`). `scandal-duckdb` does not use `ScanRuntime`: each query gets its own `IoScheduler` and budget. The [table scan metadata cache](../crates/scandal-duckdb/src/table_scan/cache.rs) reuses local metadata across queries while file length and modification time match. Remote metadata lives only as long as the bound table.
 - **Detach-on-Retain**. A small view into a large read can be copied into separately funded storage. Any remaining alias of the original allocation keeps its charge, even after eviction.
 
@@ -97,8 +99,8 @@ A provider can implement `index_cost` and `eval_index`, or return a cost and a `
   <img alt="ScanDAL nested-data optimizer rules: Panel A shows NestedFieldProjectionRule pushing GetField(user, 'address', 'zip') into Plan::Struct and shredded Variant leaves (0 B sibling I/O, 27.8× less S3 MiB, 393 to 2 S3 GETs on a 38-leaf Variant); Panel B shows UNNEST pushdown (DataFusion ScandalUnnestRule and DuckDB unnest_pushdown) replacing UnnestExec over materialized ListArrays with Scan(Emit::Unnest) performing offsets-before-elements compaction and streaming flat vectors zero-copy." src="assets/opt-nested-unnest-light.svg" width="100%">
 </picture>
 
-### Narrowed LayoutDemand Pushdown & Two-Phase List Assembly
-The planner passes a scoped `format::LayoutDemand` to synchronous pruning and optionally to partition materialization. Asynchronous expansion takes an `ExpansionRequest` and a separate `NodeIo`. Narrowing retains original predicate identities. A hint that can exclude a parent list cannot remove individual elements from a surviving list. Offsets map selected parent rows into the element domain before assembly.
+### Narrowed SubtreeDemand Pushdown & Two-Phase List Assembly
+The planner passes a scoped `format::SubtreeDemand` to synchronous pruning and optionally to partition materialization. Asynchronous expansion takes an `ExpansionRequest` and a separate `IoCx`. Narrowing retains original predicate identities. A hint that can exclude a parent list cannot remove individual elements from a surviving list. Offsets map selected parent rows into the element domain before assembly.
 
 ### Zero-Copy Encoding-Preserving Export & Virtual row_idx
 - **DataFusion**: exports Vortex batches to Arrow `RecordBatch` zero-copy with `+0.7%–+4.6%` stream overhead.
@@ -109,7 +111,7 @@ The planner passes a scoped `format::LayoutDemand` to synchronous pruning and op
 `Plan::Lazy` defers footer/metadata fetches until a file actually survives partition/manifest pruning and is visited by a worker (`ByteRead::Suffix` tail read):
 - **1,000-file tables open with `0` eager remote GETs**.
 - **`.duckdb` pipelined open**: `scandal-duckdb-format` opens 6M-row `tpch_sf1.duckdb` over S3 in **1 RTT (`2` GETs, `262 KiB`)**.
-- **`O(K)` struct pruning**: `Plan::Struct` + `FieldTable` touches only the `K` referenced columns (scanning 5 of 1,000 columns on S3 takes **1 HTTP GET**, `54.35 ms`).
+- **`O(K)` struct pruning**: `Plan::Struct` + `FieldSource` touches only the `K` referenced columns (scanning 5 of 1,000 columns on S3 takes **1 HTTP GET**, `54.35 ms`).
 
 ---
 
@@ -156,7 +158,7 @@ Formats expose exact row counts, column byte sizes, and min/max/null statistics 
 - Vectorized bitset masking adds `+0.03 ms` (`1.02×`) overhead at 1% deletes and skips fully deleted blocks cleanly (`0.37 ms` at 99% deletes on 6M rows).
 
 ### Schema Evolution, Default Columns & Distributed Splits
-- **`RemapFieldTable`** (`crates/scandal/src/plan/combinators.rs`): maps physical columns by field ID, handles renames and reordering, and synthesizes constant null/default values for newly added columns with zero I/O. Only core tests exercise it today; no format or host wires it in yet.
+- **`RemapFieldSource`** (`crates/scandal/src/plan/combinators.rs`): maps physical columns by field ID, handles renames and reordering, and synthesizes constant null/default values for newly added columns with zero I/O. Only core tests exercise it today; no format or host wires it in yet.
 - **`Splitter`** (`scandal::split`). With `ExpansionDepth::MinimalHierarchy`, balanced file splits can require **`0` remote footer GETs**. Deeper discovery may read metadata. The C ABI exposes `scandal_table_split` and `scandal_scan_open_split`.
 
 ---

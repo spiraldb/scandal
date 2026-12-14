@@ -162,11 +162,11 @@ impl OutputControl {
 /// counters have different scopes. Their byte totals can overlap and must not be summed.
 #[derive(Clone, Copy, Debug)]
 pub struct ScanResourceSnapshot {
-    /// File permits held through cache lookup, expansion and descendant work.
+    /// Expansion permits held through cache lookup, expansion and descendant work.
     /// Unlimited scans acquire no permits and report zero.
-    pub active_file_permits: usize,
-    /// Peak simultaneous file permits, zero when the cap is disabled.
-    pub peak_file_permits: usize,
+    pub active_expansion_permits: usize,
+    /// Peak simultaneous expansion permits, zero when the cap is disabled.
+    pub peak_expansion_permits: usize,
     /// Estimated weight of the order buffer and pending output segments.
     /// Excludes ready worker and frontier batches. A concurrent transfer can
     /// appear in both samples.
@@ -182,9 +182,9 @@ pub struct ScanResourceSnapshot {
 
 /// A single execution, including its host bindings and outstanding work.
 ///
-/// The query is fixed before expansion, which can prune rows or entire files.
-/// To change the filter or output, bind a new request to the original layout
-/// with [`crate::format::Layout::prepare`].
+/// The request is fixed before expansion, which can prune rows or entire files.
+/// To change the filter or output, bind a new request to the original physical root
+/// with [`crate::format::DirectorySnapshot::prepare`].
 pub struct Scan {
     traversal: ScanTraversal,
     shared_scan: Arc<SharedScan>,
@@ -438,12 +438,12 @@ impl Scan {
     /// Reads counters on demand without adding a clock or a metrics sink to the worker.
     #[must_use]
     pub fn resource_snapshot(&self) -> ScanResourceSnapshot {
-        let (active_file_permits, peak_file_permits) =
-            self.shared_scan.frontier.file_permit_counts();
+        let (active_expansion_permits, peak_expansion_permits) =
+            self.shared_scan.frontier.expansion_permit_counts();
         let budget = self.shared_scan.scheduler.budget();
         ScanResourceSnapshot {
-            active_file_permits,
-            peak_file_permits,
+            active_expansion_permits,
+            peak_expansion_permits,
             buffered_output_bytes: self
                 .shared_scan
                 .output

@@ -8,10 +8,10 @@
 use std::sync::Arc;
 
 use scandal::compile::ScanProgram;
-use scandal::format::{FileFormat, LayoutHints};
+use scandal::format::{FileFormat, ScanHints};
 use scandal::io::ObjectSpec;
 use scandal::operator::scan::ScanRequest;
-use scandal::plan::{ColMask, LazyNode, NodeIo, Plan};
+use scandal::plan::{ColMask, IoCx, LazyNode, Plan};
 use vortex::dtype::DType;
 use vortex::error::VortexResult;
 use vortex_session::VortexSession;
@@ -23,8 +23,8 @@ pub async fn expand_program(
     session: &VortexSession,
     program: Option<Arc<ScanProgram>>,
     projection: ColMask,
-    hints: LayoutHints,
-    io: &mut NodeIo<'_>,
+    hints: ScanHints,
+    io: &mut IoCx<'_>,
 ) -> VortexResult<(ScanRequest, Arc<Plan>)> {
     let program = match program {
         Some(program) => program,
@@ -42,7 +42,7 @@ pub async fn open_planned(
     format: &dyn FileFormat,
     object: &ObjectSpec,
     request: impl FnOnce(&DType) -> VortexResult<ScanRequest>,
-    io: &mut NodeIo<'_>,
+    io: &mut IoCx<'_>,
 ) -> VortexResult<(Arc<dyn LazyNode>, Arc<Plan>, ScanRequest)> {
     let node = format.open(object, io).await?;
     let request = request(node.dtype())?;
@@ -56,8 +56,8 @@ pub async fn open_full(
     session: &VortexSession,
     format: &dyn FileFormat,
     object: &ObjectSpec,
-    hints: LayoutHints,
-    io: &mut NodeIo<'_>,
+    hints: ScanHints,
+    io: &mut IoCx<'_>,
 ) -> VortexResult<(Arc<dyn LazyNode>, Arc<Plan>)> {
     let (node, plan, _) = open_planned(
         session,

@@ -9,7 +9,7 @@ use vortex_array::scalar::Scalar;
 use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_error::VortexResult;
 
-use super::{ConstantLeaf, FieldMask, FieldMaskOps, FieldTable, Plan, RowSet};
+use super::{ConstantLeaf, FieldMask, FieldMaskOps, FieldSource, Plan, RowSet};
 use crate::split::ResolvedDeleteSource;
 
 #[derive(Debug)]
@@ -19,7 +19,7 @@ pub(crate) struct TestRow {
     pub(crate) valid: Option<bool>,
 }
 
-impl FieldTable for TestRow {
+impl FieldSource for TestRow {
     fn dtype(&self) -> &DType {
         &self.dtype
     }
@@ -30,7 +30,7 @@ impl FieldTable for TestRow {
             .map(|valid| ConstantLeaf::new(Scalar::from(valid), 1).into_plan()))
     }
 
-    fn fields(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
+    fn field_plans(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
         Ok(FieldMaskOps::resolve_struct_indices(&self.dtype, masks)
             .into_iter()
             .map(|idx| {

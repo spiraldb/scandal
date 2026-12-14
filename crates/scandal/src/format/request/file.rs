@@ -8,9 +8,18 @@ use vortex_error::{VortexResult, vortex_err};
 
 use super::{ExpansionRequest, OpenPredicates};
 use crate::compile::ScanMasks;
-use crate::plan::{ColMask, FieldId, LazyNode, NodeIo, Plan, SchemaProjection};
+use crate::plan::{ColMask, FieldId, IoCx, LazyNode, Plan, SchemaProjection};
 
 impl ExpansionRequest {
+    pub(crate) fn validate_delete_support(&self, file: &dyn LazyNode) -> VortexResult<()> {
+        if self.deletes().is_some() && !file.accepts_root_deletes() {
+            return Err(vortex_err!(
+                "file-relative deletes require an unexpanded file root"
+            ));
+        }
+        Ok(())
+    }
+
     /// An expansion preserves its declared schema, including the ordinals of
     /// omitted fields. A format may replace an undemanded column with Null.
     #[must_use]
@@ -44,8 +53,9 @@ impl ExpansionRequest {
         &self,
         table: &DType,
         file: &Arc<dyn LazyNode>,
-        io: &mut NodeIo<'_>,
+        io: &mut IoCx<'_>,
     ) -> VortexResult<Arc<Plan>> {
+        self.validate_delete_support(file.as_ref())?;
         let Some(projection) = SchemaProjection::try_new(table, file.dtype())? else {
             if self.can_answer_from_metadata(file.as_ref()) {
                 return Ok(Arc::new(Plan::Lazy(Arc::clone(file))));
@@ -61,7 +71,7 @@ impl ExpansionRequest {
         &self,
         file: &Arc<dyn LazyNode>,
         projection: &Arc<SchemaProjection>,
-        io: &mut NodeIo<'_>,
+        io: &mut IoCx<'_>,
     ) -> VortexResult<Arc<Plan>> {
         let request = self.physical_request(projection.table_dtype(), file.dtype(), projection)?;
         let plan = file.expand(&request, io).await?;
@@ -89,7 +99,7 @@ impl ExpansionRequest {
     ) -> VortexResult<Self> {
         let demand = self.demand_for(table);
         let mut child = self.clone();
-        child.require_field_tables = true;
+        child.require_field_sources = true;
         let ids = |columns: &mut Vec<FieldId>| {
             *columns = columns
                 .iter()
@@ -138,7 +148,7 @@ impl ExpansionRequest {
 #[cfg(test)]
 mod tests {
     use crate::compile::{EvidenceEvaluator, ScanProgram};
-    use crate::format::{LayoutHints, LayoutRequirements};
+    use crate::format::{ScanHints, ScanRequirements};
     use crate::operator::scan::ScanRequest;
     use crate::plan::{
         ColMask, CompareOperator, FieldId, PredicateId, SchemaProjection, col, dynamic, lit, lt,
@@ -180,14 +190,14 @@ mod tests {
             .position(Option::is_some)
             .unwrap();
         let request = ScanRequest::from(program)
-            .with_requirements(LayoutRequirements {
+            .with_requirements(ScanRequirements {
                 dynamic_zone_cols: vec![FieldId(1)],
                 finest_zones: vec![FieldId(0)],
-                ..LayoutRequirements::default()
+                ..ScanRequirements::default()
             })
-            .with_hints(LayoutHints {
+            .with_hints(ScanHints {
                 dict_cols: vec![FieldId(1)],
-                ..LayoutHints::default()
+                ..ScanHints::default()
             });
         let session = EvidenceEvaluator::default_session();
         let expansion = request.for_expansion(session);

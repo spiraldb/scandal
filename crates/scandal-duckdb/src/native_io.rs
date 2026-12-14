@@ -47,7 +47,7 @@ use scandal::io::PhysicalRead;
 use scandal::io::PhysicalReadResult;
 use scandal::operator::scan::InlineExecutor;
 use scandal::operator::scan::ScanWorker;
-use scandal::operator::scan::WorkerProgress;
+use scandal::operator::scan::ScanWorkerProgress;
 use scandal::sync::WaitRegistration;
 use vortex::array::ArrayRef;
 use vortex::array::ExecutionCtx;
@@ -430,10 +430,10 @@ impl DuckDbIo {
         wait_state.withdraw();
         loop {
             match worker.drive(exec_ctx, &mut InlineExecutor) {
-                Ok(WorkerProgress::Batch(array)) => return Polled::Ready(Some(Ok(array))),
-                Ok(WorkerProgress::Done) => return Polled::Ready(None),
+                Ok(ScanWorkerProgress::Batch(array)) => return Polled::Ready(Some(Ok(array))),
+                Ok(ScanWorkerProgress::Done) => return Polled::Ready(None),
                 Err(err) => return Polled::Ready(Some(Err(err))),
-                Ok(progress @ (WorkerProgress::Yield | WorkerProgress::Blocked(_))) => {
+                Ok(progress @ (ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_))) => {
                     match self.try_drain_or_defer(worker.session_id()) {
                         DrainOutcome::PerformedInline => continue,
                         DrainOutcome::Blocked(polled) => return polled,
@@ -448,7 +448,7 @@ impl DuckDbIo {
                     }
                     // Format operations can publish reads from a separate
                     // session. Drain those too before resuming a yielded worker.
-                    let WorkerProgress::Blocked(waiter) = progress else {
+                    let ScanWorkerProgress::Blocked(waiter) = progress else {
                         continue;
                     };
                     let progress_waiter = self.0.scheduler.driver_waiter();

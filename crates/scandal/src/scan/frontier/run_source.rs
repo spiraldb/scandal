@@ -7,13 +7,13 @@ use std::sync::Arc;
 use vortex_error::{VortexResult, vortex_err};
 
 use super::SubtreeContext;
-use crate::plan::{Plan, RowSequence, RowSet, RowSpan, ZoneBounds, ZoneSource};
+use crate::plan::{PartitionSequence, Plan, RowSet, RowSpan, ZoneBounds, ZoneSource};
 use crate::scan::SubtreeRanking;
 use crate::scan::driver::SubtreeRank;
 
 #[derive(Clone, Debug)]
 pub(super) enum RunSource {
-    Partitions(RowSequence),
+    Partitions(PartitionSequence),
     /// Only a terminal plan can be revisited by span. Never duplicate
     /// discovery, deletion, or index evaluation at each zone boundary.
     ZoneSpans {
@@ -53,7 +53,7 @@ impl RunSource {
         }
     }
 
-    pub(super) fn children(&self) -> Option<&RowSequence> {
+    pub(super) fn children(&self) -> Option<&PartitionSequence> {
         match self {
             Self::Partitions(seq) => Some(seq),
             Self::ZoneSpans { .. } => None,

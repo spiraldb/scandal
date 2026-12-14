@@ -42,16 +42,16 @@ use parquet::arrow::arrow_reader::{ArrowPredicateFn, ArrowReaderOptions, RowFilt
 use parquet::arrow::async_reader::{ParquetObjectReader, ParquetRecordBatchStreamBuilder};
 use parquet::file::metadata::PageIndexPolicy;
 use scandal::compile::ScanProgram;
-use scandal::format::{FileFormat, LayoutHints};
+use scandal::format::{FileFormat, ScanHints};
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
+use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
 use scandal::plan::{
     CompareOperator, FloatOrder, ScalarCompareMode, and, col, compare_with_mode, gt_eq, like, lit,
 };
 use scandal::{
-    ByteRead, CoalesceConfig, ColMask, FetchPriority, FieldId, FieldTable, IoIntent, IoLimits,
-    IoRequest, IoScheduler, LeafDecodeContext, LeafNode, NodeIo, ObjectId, ObjectIdentity,
-    ObjectSpec, PhysicalReadResult, Plan, ReadBuffers, ReadHint, ReadTarget, RowSet,
+    ByteRead, CoalesceConfig, ColMask, DecodeCx, FetchPriority, FieldId, FieldSource, IoCx,
+    IoIntent, IoLimits, IoRequest, IoScheduler, LeafNode, ObjectId, ObjectIdentity, ObjectSpec,
+    PhysicalReadResult, Plan, ReadBuffers, ReadHint, ReadTarget, RowSet,
 };
 use scandal_bench::open::expand_program;
 use scandal_bench::{
@@ -107,7 +107,7 @@ impl LeafNode for CloudColumnLeaf {
         &self,
         rows: &RowSet,
         bufs: &ReadBuffers,
-        _cx: &mut LeafDecodeContext<'_>,
+        _cx: &mut DecodeCx<'_>,
     ) -> VortexResult<ArrayRef> {
         let byte_len = u32::try_from(self.rows * 4).unwrap_or(u32::MAX);
         let target = ReadTarget::new(self.object, ByteRead::range(self.offset, byte_len));
@@ -141,12 +141,15 @@ struct WideStructTable {
     cols: Vec<Arc<Plan>>,
 }
 
-impl FieldTable for WideStructTable {
+impl FieldSource for WideStructTable {
     fn dtype(&self) -> &DType {
         &self.dtype
     }
 
-    fn fields(&self, masks: &[scandal::plan::FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
+    fn field_plans(
+        &self,
+        masks: &[scandal::plan::FieldMask],
+    ) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
         let mut out = Vec::new();
         for idx in scandal::plan::FieldMaskOps::resolve_struct_indices(&self.dtype, masks) {
             if let Some(plan) = self.cols.get(idx) {
@@ -445,11 +448,11 @@ async fn verify_and_bench_row_ordered_limit_100() -> BenchResult {
     let mut phys_reads = Vec::new();
     for _ in 0..64 {
         match worker.step()? {
-            WorkerProgress::Batch(arr) => {
+            ScanWorkerProgress::Batch(arr) => {
                 emitted_rows += u64::try_from(arr.len()).unwrap_or(0);
             }
-            WorkerProgress::Yield => {}
-            WorkerProgress::Blocked(_) => {
+            ScanWorkerProgress::Yield => {}
+            ScanWorkerProgress::Blocked(_) => {
                 phys_reads.clear();
                 sched.take_reads(4, &mut phys_reads);
                 for pr in phys_reads.drain(..) {
@@ -470,7 +473,7 @@ async fn verify_and_bench_row_ordered_limit_100() -> BenchResult {
                     }
                 }
             }
-            WorkerProgress::Done => {
+            ScanWorkerProgress::Done => {
                 done = true;
                 break;
             }
@@ -1054,7 +1057,7 @@ async fn run_scandal_parquet_once(
     let open_scope = scheduler.scope();
     let mut open_sess = open_scope.session();
     let (request, plan) = {
-        let mut node_io = NodeIo::new(&open_scope, &mut open_sess);
+        let mut node_io = IoCx::new(&open_scope, &mut open_sess);
         let format = ParquetFormat::new(session.clone());
         let open_fut = async {
             let node = format.open(&obj_spec, &mut node_io).await?;
@@ -1063,9 +1066,9 @@ async fn run_scandal_parquet_once(
                 session,
                 pre_program,
                 proj_mask,
-                LayoutHints {
+                ScanHints {
                     target_morsel_rows: Some(65_536),
-                    ..LayoutHints::default()
+                    ..ScanHints::default()
                 },
                 &mut node_io,
             )
@@ -1111,7 +1114,7 @@ async fn run_scandal_vortex_once(
     let open_scope = scheduler.scope();
     let mut open_sess = open_scope.session();
     let (footer, request, plan) = {
-        let mut node_io = NodeIo::new(&open_scope, &mut open_sess);
+        let mut node_io = IoCx::new(&open_scope, &mut open_sess);
         let open_fut = async {
             let node = VortexFileNode::open(&obj_spec, session.clone(), &mut node_io).await?;
             let (request, plan) = expand_program(
@@ -1119,7 +1122,7 @@ async fn run_scandal_vortex_once(
                 session,
                 pre_program,
                 proj_mask,
-                LayoutHints::default(),
+                ScanHints::default(),
                 &mut node_io,
             )
             .await?;
@@ -1246,7 +1249,7 @@ async fn drive_scan_to_arrow(
                 let mut arrow_rows = 0usize;
                 loop {
                     match w.step()? {
-                        WorkerProgress::Batch(arr) => {
+                        ScanWorkerProgress::Batch(arr) => {
                             let arrow = match &field_w {
                                 Some(f) => arr.execute_arrow(Some(f.as_ref()), &mut exec_ctx)?,
                                 None => arr.execute_arrow_with_options(
@@ -1258,13 +1261,13 @@ async fn drive_scan_to_arrow(
                             let rb = RecordBatch::from(arrow.as_struct().clone());
                             arrow_rows = arrow_rows.saturating_add(rb.num_rows());
                         }
-                        WorkerProgress::Yield => {}
-                        WorkerProgress::Blocked(waiter) => {
+                        ScanWorkerProgress::Yield => {}
+                        ScanWorkerProgress::Blocked(waiter) => {
                             if let Some(_registration) = waiter.register_scoped(waker.clone()) {
                                 std::thread::park();
                             }
                         }
-                        WorkerProgress::Done => break,
+                        ScanWorkerProgress::Done => break,
                     }
                 }
                 Ok(arrow_rows)
@@ -1360,7 +1363,7 @@ async fn exec_store_read(
 
 fn count_plan_morsels(plan: &Plan) -> usize {
     match plan {
-        Plan::RowSequence(scandal::plan::RowSequence::Stored(children)) => {
+        Plan::Concat(scandal::plan::PartitionSequence::Stored(children)) => {
             children.iter().map(|c| count_plan_morsels(c)).sum()
         }
         Plan::WithFileMetadata { data, .. }
@@ -1385,7 +1388,7 @@ fn collect_announce_reads(
         Plan::Struct { row_count, fields } => {
             let rows = RowSet::from_range(0..*row_count);
             let masks = cols.to_field_masks(fields.dtype());
-            for (_, child) in fields.fields(&masks)? {
+            for (_, child) in fields.field_plans(&masks)? {
                 collect_leaf_reads(&child, &rows, out);
             }
         }
@@ -1396,7 +1399,7 @@ fn collect_announce_reads(
         | Plan::Deleted { data, .. } => {
             collect_announce_reads(data, cols, out)?;
         }
-        Plan::RowSequence(scandal::plan::RowSequence::Stored(children)) => {
+        Plan::Concat(scandal::plan::PartitionSequence::Stored(children)) => {
             for c in children {
                 collect_announce_reads(c, cols, out)?;
             }

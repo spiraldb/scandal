@@ -17,7 +17,7 @@ use super::FieldMaskOps;
 use crate::compile::ScanProgram;
 use crate::io::IoRequest;
 use crate::morsel::ConjunctEwmaTable;
-use crate::plan::{LeafDecodeContext, LeafNode, ListMapping, Plan, ReadBuffers, RowSet};
+use crate::plan::{DecodeCx, LeafNode, ListMapping, Plan, ReadBuffers, RowSet};
 use crate::scan::Morsel;
 use crate::scan::compute::{
     ComputeBindings, ComputeSnapshot, MorselExecution, decode_plan_with_masks, resolve_ready_lists,
@@ -42,7 +42,7 @@ impl LeafNode for Packed {
         &self,
         rows: &RowSet,
         _: &ReadBuffers,
-        _: &mut LeafDecodeContext<'_>,
+        _: &mut DecodeCx<'_>,
     ) -> VortexResult<ArrayRef> {
         assert_eq!(rows.len(), self.row_count());
         Ok(self.0.clone())
@@ -64,8 +64,8 @@ fn mixed_list_partitions_project_x_without_remapping_elements() -> VortexResult<
     let fixed =
         FixedSizeListArray::try_new(elements.clone(), 3, Validity::NonNullable, 1)?.into_array();
     let fixed_masks = FieldMaskOps::from_field_indices(fixed.dtype(), &[0]);
-    let fixed_query = ScanProgram::compile_masks(fixed.dtype(), None, &fixed_masks)?;
-    let expected = fixed_query
+    let fixed_request = ScanProgram::compile_masks(fixed.dtype(), None, &fixed_masks)?;
+    let expected = fixed_request
         .expected_output_dtype()
         .expect("bound projection");
     let projected = FieldMaskOps::project_leaf(fixed, &fixed_masks, true, &mut ctx)?;

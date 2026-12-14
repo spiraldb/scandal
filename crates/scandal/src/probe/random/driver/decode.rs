@@ -5,7 +5,7 @@ use vortex_array::{ArrayRef, Canonical, IntoArray};
 use vortex_error::VortexResult;
 
 use super::RandomProbe;
-use crate::plan::{FieldMaskOps, FieldTable, Plan};
+use crate::plan::{FieldMaskOps, FieldSource, Plan};
 
 impl RandomProbe {
     pub(super) fn build_empty_output(&self) -> VortexResult<ArrayRef> {
@@ -23,7 +23,7 @@ impl RandomProbe {
     }
 }
 
-pub(super) fn unwrap_top_struct(plan: &Plan) -> Option<&Arc<dyn FieldTable>> {
+pub(super) fn unwrap_top_struct(plan: &Plan) -> Option<&Arc<dyn FieldSource>> {
     match plan {
         Plan::Struct { fields, .. } => Some(fields),
         Plan::WithFileMetadata { data, .. }

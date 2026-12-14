@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use arrow_schema::Schema;
 use datafusion::common::{DataFusionError, Result as DFResult};
-use scandal::format::Layout;
+use scandal::format::DirectorySnapshot;
 use scandal::plan::{AggRequest, LazyNode, Plan};
 use vortex_arrow::ArrowSessionExt;
 use vortex_session::VortexSession;
@@ -34,7 +34,7 @@ enum TableRoot {
     Prebound(Arc<Plan>),
     /// Each operation binds its descriptors through the active I/O context.
     Metadata(Arc<Plan>),
-    Directory(Layout),
+    Directory(DirectorySnapshot),
 }
 
 impl ScandalTable {
@@ -42,8 +42,8 @@ impl ScandalTable {
     /// exactly and they are all it addresses. This constructor registers the
     /// entire storage snapshot before planning to support embedded object IDs.
     /// Embedded numeric IDs must already belong to this scheduler.
-    /// Prefer [`Self::from_layout`] for lazy catalogs or [`Self::from_metadata`]
-    /// when every operation binds its descriptors via [`scandal::plan::NodeIo::bind_object`].
+    /// Prefer [`Self::from_snapshot`] for lazy catalogs or [`Self::from_metadata`]
+    /// when every operation binds its descriptors via [`scandal::plan::IoCx::bind_object`].
     #[must_use]
     pub fn new(plan: Arc<Plan>) -> Self {
         let may_have_deletes = plan.may_have_deletes(plan.live_row_count());
@@ -109,9 +109,9 @@ impl ScandalTable {
     /// A homogeneous snapshot, including a catalog of unopened files.
     /// Supply storage descriptors from [`super::ScandalStorage::object_specs`].
     #[must_use]
-    pub fn from_layout(layout: Layout) -> Self {
+    pub fn from_snapshot(snapshot: DirectorySnapshot) -> Self {
         Self {
-            root: TableRoot::Directory(layout),
+            root: TableRoot::Directory(snapshot),
             formats: Arc::from("scandal"),
             may_have_deletes: false,
         }
@@ -121,7 +121,7 @@ impl ScandalTable {
     #[must_use]
     pub const fn plan(&self) -> &Arc<Plan> {
         match &self.root {
-            TableRoot::Directory(layout) => layout.root(),
+            TableRoot::Directory(snapshot) => snapshot.root(),
             TableRoot::Prebound(plan) | TableRoot::Metadata(plan) => plan,
         }
     }

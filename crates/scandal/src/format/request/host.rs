@@ -1,4 +1,4 @@
-//! Cloneable host input, independent of physical layout and execution.
+//! Cloneable host input, independent of physical snapshot and execution.
 
 use std::sync::Arc;
 
@@ -6,13 +6,13 @@ use vortex_array::dtype::DType;
 use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 
-use super::{ExpansionRequest, LayoutHints, LayoutRequirements, OpenPredicates};
+use super::{ExpansionRequest, OpenPredicates, ScanHints, ScanRequirements};
 use crate::compile::{ScanMasks, ScanProgram};
 use crate::plan::{
     AggRequest, BoundExpression, ColMask, DeleteSource, Emit, FieldId, FieldMask, FieldMaskOps,
 };
 
-/// Query semantics that survive a restart. The compiled expression tree owns
+/// Request semantics that survive a restart. The compiled expression tree owns
 /// every filter, output expression and projection dependency. A table type
 /// resolves names when a file exposes a different schema.
 #[derive(Clone, Debug)]
@@ -20,9 +20,9 @@ pub struct ScanRequest {
     pub(crate) program: Arc<ScanProgram>,
     pub(super) table_dtype: Option<DType>,
     /// What the engine needs of the plan: a format honours each or fails the plan.
-    pub requirements: LayoutRequirements,
+    pub requirements: ScanRequirements,
     /// How the engine would like the plan laid out: a format may ignore any of it.
-    pub hints: LayoutHints,
+    pub hints: ScanHints,
     /// Rows deleted from the file by something outside it (an Iceberg deletion vector, say), as
     /// zero-based physical ordinals in the original file, before any filtering.
     ///
@@ -41,8 +41,8 @@ impl From<Arc<ScanProgram>> for ScanRequest {
         Self {
             program,
             table_dtype: None,
-            requirements: LayoutRequirements::default(),
-            hints: LayoutHints::default(),
+            requirements: ScanRequirements::default(),
+            hints: ScanHints::default(),
             deletes: None,
         }
     }
@@ -50,18 +50,18 @@ impl From<Arc<ScanProgram>> for ScanRequest {
 
 impl ScanRequest {
     /// Compile once with the default expression rules. Clones share the
-    /// compiled program and its dynamic inputs, with independent layout options.
+    /// compiled program and its dynamic inputs, with independent snapshot options.
     ///
     /// ```
-    /// use scandal::format::Layout;
+    /// use scandal::format::DirectorySnapshot;
     /// use scandal::operator::scan::{PreparedScan, ScanOrder, ScanRequest};
     /// use scandal::plan::{BoundExpression, Emit};
     /// use vortex_error::VortexResult;
     ///
-    /// fn prepare(layout: &Layout, filter: Option<BoundExpression>, emit: Emit)
+    /// fn prepare(snapshot: &DirectorySnapshot, filter: Option<BoundExpression>, emit: Emit)
     ///     -> VortexResult<PreparedScan>
     /// {
-    ///     layout.prepare(ScanRequest::new(filter, emit), ScanOrder::Unordered)
+    ///     snapshot.prepare(ScanRequest::new(filter, emit), ScanOrder::Unordered)
     /// }
     /// ```
     #[must_use]
@@ -186,14 +186,14 @@ impl ScanRequest {
 
     /// Replaces what the request needs of the plan.
     #[must_use]
-    pub fn with_requirements(mut self, requirements: LayoutRequirements) -> Self {
+    pub fn with_requirements(mut self, requirements: ScanRequirements) -> Self {
         self.requirements = requirements;
         self
     }
 
     /// Replaces how the request would like the plan laid out.
     #[must_use]
-    pub fn with_hints(mut self, hints: LayoutHints) -> Self {
+    pub fn with_hints(mut self, hints: ScanHints) -> Self {
         self.hints = hints;
         self
     }
@@ -227,7 +227,7 @@ impl ScanRequest {
     /// of a generation. Do not read a live predicate just to discard it.
     pub(crate) fn for_execution(self, session: &VortexSession) -> ExpansionRequest {
         ExpansionRequest {
-            require_field_tables: false,
+            require_field_sources: false,
             open: None,
             session: session.clone(),
             request: self,

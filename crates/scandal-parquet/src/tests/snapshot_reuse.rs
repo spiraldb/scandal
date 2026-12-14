@@ -12,10 +12,8 @@ use scandal::format::Directory;
 use scandal::host::{HostIoDriver, MemoryObjectDriver};
 use scandal::io::{IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
-use scandal::plan::{
-    ColMask, CompareOperator, FieldId, LazyNode, NodeIo, Plan, bound, col, dynamic,
-};
+use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
+use scandal::plan::{ColMask, CompareOperator, FieldId, IoCx, LazyNode, Plan, bound, col, dynamic};
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{PrimitiveArray, StructArray};
@@ -61,7 +59,7 @@ fn collect(
     let mut saw_read = false;
     for _ in 0..1024 {
         match worker.step()? {
-            WorkerProgress::Batch(batch) => {
+            ScanWorkerProgress::Batch(batch) => {
                 let fields = batch.execute::<StructArray>(&mut ctx)?;
                 let column = fields
                     .unmasked_field(0)
@@ -69,11 +67,11 @@ fn collect(
                     .execute::<PrimitiveArray>(&mut ctx)?;
                 values.extend_from_slice(column.as_slice::<i64>());
             }
-            WorkerProgress::Done => {
+            ScanWorkerProgress::Done => {
                 assert!(saw_read);
                 return Ok(values);
             }
-            WorkerProgress::Blocked(_) | WorkerProgress::Yield => {}
+            ScanWorkerProgress::Blocked(_) | ScanWorkerProgress::Yield => {}
         }
         scan.scheduler().take_reads(32, &mut reads);
         for read in reads.drain(..) {
@@ -91,7 +89,7 @@ fn collect(
 }
 
 #[test]
-fn opened_layout_rebinds_objects_and_isolates_queries() -> VortexResult<()> {
+fn opened_snapshot_rebinds_objects_and_isolates_requests() -> VortexResult<()> {
     let bytes = write_file()?;
     let spec = ObjectSpec::new(
         ObjectIdentity::unique("data.parquet"),
@@ -104,14 +102,14 @@ fn opened_layout_rebinds_objects_and_isolates_queries() -> VortexResult<()> {
         opener.register(spec.clone());
         let scope = opener.scope();
         let mut session = scope.session();
-        let mut io = NodeIo::new(&scope, &mut session);
+        let mut io = IoCx::new(&scope, &mut session);
         let open = ParquetFile::open(&spec, ParquetSession::new(), &mut io);
         run_sans_io(&opener, &bytes, open)?.0
     };
     let dtype = file.dtype().clone();
-    let layout = Directory::new(dtype.clone())
+    let snapshot = Directory::new(dtype.clone())
         .opened(Arc::new(file))
-        .into_layout()?;
+        .into_snapshot()?;
     let query = |lo: i64, hi: i64, field, order| -> VortexResult<_> {
         let key = || bound::col("k", dtype.clone());
         let filter = bound::and(
@@ -120,7 +118,7 @@ fn opened_layout_rebinds_objects_and_isolates_queries() -> VortexResult<()> {
         );
         let projection = ColMask::from_indices(vec![field]);
         let request = ScanRequest::project_columns(&dtype, Some(filter), projection)?;
-        layout.prepare(request, order)
+        snapshot.prepare(request, order)
     };
     let early = query(3, 35, FieldId(1), ScanOrder::RowOrdered)?;
     let late = query(93, 121, FieldId(0), ScanOrder::RowOrdered)?;
@@ -140,7 +138,7 @@ fn opened_layout_rebinds_objects_and_isolates_queries() -> VortexResult<()> {
     let id_b = b.register(spec.clone());
     assert_ne!(id_a, id_b);
 
-    // Direct trees have no Layout::prepare call to set positional requirements.
+    // Direct trees have no DirectorySnapshot::prepare call to set positional requirements.
     // Rejecting the first three groups must still advance the ordered buffer.
     let direct = ParquetLazyFileNode::new_exact(
         ParquetMetadataLoader::new(
@@ -199,7 +197,7 @@ fn opened_layout_rebinds_objects_and_isolates_queries() -> VortexResult<()> {
         Some(filter),
         ColMask::from_indices(vec![FieldId(0)]),
     )?;
-    let live = layout.prepare(request, ScanOrder::Unordered)?;
+    let live = snapshot.prepare(request, ScanOrder::Unordered)?;
     for (scheduler, id, cutoff) in [(&a, id_a, 120), (&b, id_b, 10), (&a, id_a, 85)] {
         let scan = live.start(Arc::clone(scheduler));
         limit.store(cutoff, Ordering::Relaxed);
@@ -220,7 +218,9 @@ fn opened_layout_rebinds_objects_and_isolates_queries() -> VortexResult<()> {
         )),
         early_scan.emit().clone(),
     );
-    let replaced = layout.prepare(replacement, ScanOrder::Unordered)?.start(a);
+    let replaced = snapshot
+        .prepare(replacement, ScanOrder::Unordered)?
+        .start(a);
     for (scan, object, expected) in [
         (
             early_scan,

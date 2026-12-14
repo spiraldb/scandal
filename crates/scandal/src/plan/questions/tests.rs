@@ -13,7 +13,7 @@ use crate::compile::ZoneStats;
 use crate::compile::evidence::ZoneFacts;
 use crate::format::{ExpansionRequest, FileZone, FileZones, ZoneAnswers, ZoneGrain};
 use crate::plan::{
-    AggRequest, BoundExpression, ConstantLeaf, LazyLayout, LazyNode, MetadataRequest, NodeIo,
+    AggRequest, BoundExpression, ConstantLeaf, IoCx, LazyNode, MetadataRequest,
     NumericalAggregateOpts, Plan, RowDomain, RowSet, ValueBound, ZoneBounds, ZoneSource,
 };
 use crate::split::ResolvedDeleteSource;
@@ -24,10 +24,6 @@ const KEY: DType = DType::Primitive(PType::I64, Nullability::Nullable);
 struct File(RowDomain, ZoneAnswers);
 
 impl LazyNode for File {
-    fn layout(&self) -> LazyLayout<'_> {
-        LazyLayout::Opaque
-    }
-
     fn estimated_physical_rows(&self) -> u64 {
         self.0.estimated_rows()
     }
@@ -47,7 +43,7 @@ impl LazyNode for File {
     fn expand<'a>(
         &'a self,
         _: &'a ExpansionRequest,
-        _: &'a mut NodeIo<'_>,
+        _: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         unreachable!("resident zone lookup cannot expand files")
     }

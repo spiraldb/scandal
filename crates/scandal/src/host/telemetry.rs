@@ -1,8 +1,8 @@
-//! Lock-free scan telemetry snapshot (`HostScanTelemetry`) exposed to host query engines.
+//! Lock-free scan telemetry snapshot (`HostScanTelemetry`) exposed to host request engines.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-/// Unified scan execution and pruning telemetry exposed to host query engines
+/// Unified scan execution and pruning telemetry exposed to host request engines
 /// (DataFusion `MetricsSet`, DuckDB `TableFunction` profiling, ClickHouse `ProfileEvents`).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct HostScanTelemetry {

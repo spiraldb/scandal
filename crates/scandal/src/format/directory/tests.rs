@@ -9,11 +9,11 @@ use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_error::VortexResult;
 
 use super::{Directory, FileMetadataSink};
-use crate::format::{ExpansionRequest, FileFormat, LayoutHints};
+use crate::format::{ExpansionRequest, FileFormat, ScanHints};
 use crate::io::{IoLimits, IoScheduler, ObjectSpec};
 use crate::operator::scan::ScanRequest;
-use crate::plan::{LazyLayout, LazyNode, NodeIo, Plan, RowSet};
-use crate::scan::{ScanOrder, WorkerProgress};
+use crate::plan::{DeleteSource, IoCx, LazyNode, Plan, RowSet};
+use crate::scan::{ScanOrder, ScanWorkerProgress};
 use crate::split::{ResolvedDeleteSource, Splitter, SplitterProgress};
 
 /// A format whose files open, with no reads, as `rows` rows of `dtype` that expand to nothing.
@@ -33,8 +33,8 @@ struct StubFile {
 }
 
 impl LazyNode for StubFile {
-    fn layout(&self) -> LazyLayout<'_> {
-        LazyLayout::Opaque
+    fn accepts_root_deletes(&self) -> bool {
+        true
     }
 
     fn is_reusable_metadata(&self) -> bool {
@@ -56,7 +56,7 @@ impl LazyNode for StubFile {
     fn expand<'a>(
         &'a self,
         request: &'a ExpansionRequest,
-        _io: &'a mut NodeIo<'_>,
+        _io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         self.workers
             .store(request.hints().expected_workers, Ordering::Relaxed);
@@ -79,7 +79,7 @@ impl FileFormat for StubFormat {
     fn open<'a>(
         &'a self,
         _object: &'a ObjectSpec,
-        _io: &'a mut NodeIo<'_>,
+        _io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>> {
         self.opened.fetch_add(1, Ordering::Relaxed);
         let file: Arc<dyn LazyNode> = Arc::new(StubFile {
@@ -109,7 +109,7 @@ fn expand(plan: &Arc<Plan>, kept: &Arc<CountKept>) -> VortexResult<Arc<Plan>> {
     let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
     let scope = scheduler.scope();
     let mut session = scope.session();
-    let mut io = NodeIo::new(&scope, &mut session);
+    let mut io = IoCx::new(&scope, &mut session);
     let request = ScanRequest::new(None, crate::plan::Emit::project_all(plan.dtype()));
     let mut expansion = request.for_expansion(crate::compile::EvidenceEvaluator::default_session());
     expansion.file_metadata_sink = Some(Arc::clone(kept) as Arc<dyn FileMetadataSink>);
@@ -129,26 +129,26 @@ fn direct_and_reusable_roots_validate_schema_extent_and_lifetime() -> VortexResu
             reusable,
         }) as Arc<dyn LazyNode>
     };
-    let layout = Directory::new(dtype.clone())
+    let snapshot = Directory::new(dtype.clone())
         .opened(opened(dtype.clone(), 1, true))
-        .into_layout()?;
+        .into_snapshot()?;
     let request = ScanRequest::new(None, crate::plan::Emit::project_all(&dtype));
-    layout.prepare(request, ScanOrder::Unordered)?;
+    snapshot.prepare(request, ScanOrder::Unordered)?;
 
     let transient = || Directory::new(dtype.clone()).opened(opened(dtype.clone(), 1, false));
-    assert!(transient().into_layout().is_err());
+    assert!(transient().into_snapshot().is_err());
     transient().into_plan()?;
 
     let mismatched =
         || Directory::new(dtype.clone()).opened(opened(int(Nullability::Nullable), 1, true));
-    assert!(mismatched().into_layout().is_err());
+    assert!(mismatched().into_snapshot().is_err());
     assert!(mismatched().into_plan().is_err());
     let overflow = || {
         Directory::new(dtype.clone())
             .opened(opened(dtype.clone(), u64::MAX, true))
             .opened(opened(dtype.clone(), 1, true))
     };
-    assert!(overflow().into_layout().is_err());
+    assert!(overflow().into_snapshot().is_err());
     assert!(overflow().into_plan().is_err());
     Ok(())
 }
@@ -162,15 +162,15 @@ fn lazy_partitioning_uses_each_executions_worker_count() -> VortexResult<()> {
         rows: 10,
         workers: AtomicUsize::new(0),
     });
-    let layout = Directory::new(dtype.clone())
+    let snapshot = Directory::new(dtype.clone())
         .opened(file.clone())
-        .into_layout()?;
+        .into_snapshot()?;
     let request =
-        ScanRequest::new(None, crate::plan::Emit::project_all(&dtype)).with_hints(LayoutHints {
+        ScanRequest::new(None, crate::plan::Emit::project_all(&dtype)).with_hints(ScanHints {
             expected_workers: 3,
             ..Default::default()
         });
-    let prepared = layout.prepare(request, ScanOrder::Unordered)?;
+    let prepared = snapshot.prepare(request, ScanOrder::Unordered)?;
     for workers in [Some(8), None, Some(0)] {
         let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
         let builder = prepared.builder(scheduler);
@@ -182,7 +182,7 @@ fn lazy_partitioning_uses_each_executions_worker_count() -> VortexResult<()> {
         };
         let mut worker = scan.worker();
         for _ in 0..32 {
-            if !matches!(worker.step()?, WorkerProgress::Yield) {
+            if !matches!(worker.step()?, ScanWorkerProgress::Yield) {
                 break;
             }
         }
@@ -194,19 +194,19 @@ fn lazy_partitioning_uses_each_executions_worker_count() -> VortexResult<()> {
 }
 
 #[test]
-fn layout_releases_each_execution_cache_independently() -> VortexResult<()> {
+fn snapshot_releases_each_execution_cache_independently() -> VortexResult<()> {
     let dtype = int(Nullability::NonNullable);
     let format = Arc::new(StubFormat {
         dtype: dtype.clone(),
         rows: 10,
         opened: AtomicUsize::new(0),
     });
-    let layout = Directory::new(dtype.clone())
+    let snapshot = Directory::new(dtype.clone())
         .unopened(ObjectSpec::nvme("f", None), format)
-        .into_layout()?;
+        .into_snapshot()?;
 
     let request = ScanRequest::new(None, crate::plan::Emit::project_all(&dtype));
-    let prepared = layout.prepare(request, ScanOrder::Unordered)?;
+    let prepared = snapshot.prepare(request, ScanOrder::Unordered)?;
     for _ in 0..2 {
         let kept = Arc::new(CountKept::default());
         let weak = Arc::downgrade(&kept);
@@ -218,12 +218,12 @@ fn layout_releases_each_execution_cache_independently() -> VortexResult<()> {
         let mut worker = scan.worker();
         let mut progress = worker.step()?;
         for _ in 0..32 {
-            if !matches!(progress, WorkerProgress::Yield) {
+            if !matches!(progress, ScanWorkerProgress::Yield) {
                 break;
             }
             progress = worker.step()?;
         }
-        assert!(matches!(progress, WorkerProgress::Done));
+        assert!(matches!(progress, ScanWorkerProgress::Done));
         assert_eq!(kept.0.load(Ordering::Relaxed), 1);
         drop(kept);
         drop(worker);
@@ -310,7 +310,7 @@ fn splitting_distinguishes_empty_from_unopened_files() -> VortexResult<()> {
                     rows,
                 }));
             }
-            let layout = directory
+            let snapshot = directory
                 .unopened(
                     ObjectSpec::nvme("unknown", None),
                     Arc::new(StubFormat {
@@ -319,21 +319,21 @@ fn splitting_distinguishes_empty_from_unopened_files() -> VortexResult<()> {
                         opened: AtomicUsize::new(0),
                     }),
                 )
-                .into_layout()?;
+                .into_snapshot()?;
             let request = ScanRequest::new(None, crate::plan::Emit::project_all(&dtype));
             for order in [ScanOrder::RowOrdered, ScanOrder::Reverse] {
-                assert!(layout.prepare(request.clone(), order).is_err());
+                assert!(snapshot.prepare(request.clone(), order).is_err());
             }
             if prefix.is_some() {
                 let deleted = Arc::new(ResolvedDeleteSource::new(RowSet::from_range(0..1)));
                 assert!(
-                    layout
+                    snapshot
                         .prepare(request.clone().with_deletes(deleted), ScanOrder::Unordered)
                         .is_err()
                 );
             }
-            layout.prepare(request, ScanOrder::Unordered)?;
-            let plan = Arc::clone(layout.root());
+            snapshot.prepare(request, ScanOrder::Unordered)?;
+            let plan = Arc::clone(snapshot.root());
             assert!(
                 matches!(Splitter::new(plan, 2).step(), Err(error) if error.to_string().contains("exact physical row counts"))
             );
@@ -369,7 +369,7 @@ fn singleton_catalog_defers_its_descriptor_and_preserves_file_relative_deletes()
         }),
         AtomicUsize::new(0),
     ));
-    let layout = super::Layout::from_catalog(
+    let snapshot = super::DirectorySnapshot::from_catalog(
         dtype.clone(),
         catalog.clone(),
         super::FileSchemaPolicy::Exact,
@@ -377,14 +377,57 @@ fn singleton_catalog_defers_its_descriptor_and_preserves_file_relative_deletes()
     let request = ScanRequest::new(None, crate::plan::Emit::project_all(&dtype)).with_deletes(
         Arc::new(ResolvedDeleteSource::new(RowSet::from_range(1..3))),
     );
-    let prepared = layout.prepare(request, ScanOrder::Unordered)?;
+    let prepared = snapshot.prepare(request, ScanOrder::Unordered)?;
     let scan = prepared
         .builder(Arc::new(IoScheduler::new(IoLimits::unlimited(), None)))
         .start();
     assert_eq!(catalog.1.load(Ordering::Relaxed), 0);
     let mut worker = scan.worker();
-    assert!(matches!(worker.step()?, WorkerProgress::Done));
+    assert!(matches!(worker.step()?, ScanWorkerProgress::Done));
     assert_eq!(catalog.1.load(Ordering::Relaxed), 1);
     assert_eq!(catalog.0.opened.load(Ordering::Relaxed), 1);
+    Ok(())
+}
+
+#[derive(Debug)]
+struct ExecutionDeletes(crate::io::ObjectId);
+
+impl DeleteSource for ExecutionDeletes {
+    fn fetch_deleted<'a>(
+        &'a self,
+        _: &'a RowSet,
+        _: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<RowSet>> {
+        panic!(
+            "must not resolve host-local object {:?} while binding",
+            self.0
+        )
+    }
+}
+
+#[test]
+fn snapshot_cannot_replay_another_schedulers_object_slot() -> VortexResult<()> {
+    let first = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+    let other = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+    let id = first.register(ObjectSpec::nvme("deletes", None));
+    assert_eq!(id, other.register(ObjectSpec::nvme("other", None)));
+    let dtype = int(Nullability::NonNullable);
+    let snapshot = Directory::new(dtype.clone())
+        .opened(Arc::new(StubFile {
+            workers: AtomicUsize::new(0),
+            reusable: true,
+            dtype: dtype.clone(),
+            rows: 4,
+        }))
+        .into_snapshot()?;
+    let request = ScanRequest::new(None, crate::plan::Emit::project_all(&dtype))
+        .with_deletes(Arc::new(ExecutionDeletes(id)));
+    let _builder = crate::scan::Scan::builder_with_scheduler(
+        snapshot.root().clone(),
+        request.clone(),
+        first,
+        ScanOrder::Unordered,
+    )?;
+    assert!(snapshot.prepare(request, ScanOrder::Unordered).is_err());
     Ok(())
 }

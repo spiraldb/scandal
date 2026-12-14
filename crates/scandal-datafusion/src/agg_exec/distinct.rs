@@ -220,7 +220,7 @@ mod tests {
     use std::cell::Cell;
 
     use scandal::operator::scan::ScanRequest;
-    use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
+    use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
     use scandal::plan::{AggRequest, AggregateFnVTableExt, RowIdLeaf};
 
     use super::*;
@@ -257,7 +257,7 @@ mod tests {
             let mut total = 0;
             loop {
                 match worker.step()? {
-                    WorkerProgress::Batch(batch) => {
+                    ScanWorkerProgress::Batch(batch) => {
                         let row = batch.execute_scalar(0, &mut ctx)?;
                         let value = row
                             .as_struct()
@@ -268,8 +268,8 @@ mod tests {
                         total += keys.len();
                         emitted += 1;
                     }
-                    WorkerProgress::Yield => {}
-                    WorkerProgress::Done => break,
+                    ScanWorkerProgress::Yield => {}
+                    ScanWorkerProgress::Done => break,
                     _ => vortex_bail!("Resident input requested I/O"),
                 }
             }

@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use futures::future::BoxFuture;
 use scandal::compile::ScanProgram;
-use scandal::format::LayoutDemand;
+use scandal::format::SubtreeDemand;
 use scandal::io::{
     ByteRead, IoLimits, IoRequest, IoScheduler, ObjectSpec, PhysicalReadResult, ReadTarget,
 };
@@ -30,9 +30,9 @@ use scandal::operator::scan::{
     EvidencePolicy, Scan, ScanOptions, ScanOrder, ScanWorker, WorkerStep,
 };
 use scandal::plan::{
-    BoundExpression, EvidenceCost, FieldId, FieldMask, FieldTable, IndexEvidence,
-    LeafDecodeContext, LeafNode, NodeIo, PartitionRowIndex, PartitionSource, Plan, ReadBuffers,
-    RowIdLeaf, RowSet, SecondaryIndex, col, gt, lit, root,
+    BoundExpression, DecodeCx, EvidenceCost, FieldId, FieldMask, FieldSource, IndexEvidence, IoCx,
+    LeafNode, PartitionRowIndex, PartitionSource, Plan, ReadBuffers, RowIdLeaf, RowSet,
+    SecondaryIndex, col, gt, lit, root,
 };
 use scandal::split::ResolvedDeleteSource;
 use tokio::runtime::Builder;
@@ -74,7 +74,7 @@ impl LeafNode for Page {
         &self,
         rows: &RowSet,
         bufs: &ReadBuffers,
-        cx: &mut LeafDecodeContext<'_>,
+        cx: &mut DecodeCx<'_>,
     ) -> VortexResult<ArrayRef> {
         self.decodes.fetch_add(1, Ordering::Relaxed);
         self.data.decode(rows, bufs, cx)
@@ -94,7 +94,7 @@ impl SecondaryIndex for PositiveIndex {
         &'a self,
         _: &'a BoundExpression,
         rows: Range<u64>,
-        io: &'a mut NodeIo<'_>,
+        io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {
         Box::pin(async move {
             let buffers = io.fetch([self.0]).await?;
@@ -124,7 +124,7 @@ impl PartitionSource for Manifest {
         &ID
     }
 
-    fn materialize(&self, idx: usize, _: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
+    fn partition_plan(&self, idx: usize, _: Option<&SubtreeDemand>) -> VortexResult<Arc<Plan>> {
         match idx {
             0 => Ok(Arc::clone(&self.0)),
             1 => Ok(RowIdLeaf::new(1, 1).into_plan()),
@@ -138,7 +138,7 @@ impl PartitionRowIndex for Manifest {
         self.partition_count() as u64
     }
 
-    fn child_row_range(&self, idx: usize) -> Range<u64> {
+    fn partition_row_range(&self, idx: usize) -> Range<u64> {
         idx as u64..idx as u64 + 1
     }
 }
@@ -374,17 +374,17 @@ struct Keys {
     key: Arc<Plan>,
 }
 
-impl FieldTable for Keys {
+impl FieldSource for Keys {
     fn dtype(&self) -> &DType {
         &self.dtype
     }
 
-    fn resident_field(&self, field: FieldId) -> Option<Arc<Plan>> {
+    fn resident_field_plan(&self, field: FieldId) -> Option<Arc<Plan>> {
         assert_eq!(field, FieldId(1), "never price the projected payload");
         Some(Arc::clone(&self.key))
     }
 
-    fn fields(&self, _: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
+    fn field_plans(&self, _: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
         panic!("the negative index must win before any field is lowered")
     }
 }

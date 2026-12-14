@@ -53,12 +53,12 @@ use scandal::io::{
     ObjectSpec, PhysicalRead, PhysicalReadResult, ReadTarget,
 };
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{AccumulatorSet, Scan, ScanOrder, WorkerProgress};
+use scandal::operator::scan::{AccumulatorSet, Scan, ScanOrder, ScanWorkerProgress};
 use scandal::plan::{
     AggRequest, AggregateArgs, AggregateEmptyOptions, AggregateFnId, AggregateFnRef,
-    AggregateFnVTable, AggregateFnVTableExt, BoundExpression, FieldId, FieldMask, FieldMaskOps,
-    FieldTable, LazyLayout, LazyNode, LeafDecodeContext, LeafNode, NodeIo, NumericalAggregateOpts,
-    Plan, ReadBuffers, RowSet, ZoneBounds, ZoneSelection, ZoneSource, bound,
+    AggregateFnVTable, AggregateFnVTableExt, BoundExpression, DecodeCx, FieldId, FieldMask,
+    FieldMaskOps, FieldSource, IoCx, LazyNode, LeafNode, NumericalAggregateOpts, Plan, ReadBuffers,
+    RowSet, ZoneBounds, ZoneSelection, ZoneSource, bound,
 };
 
 // ============================================================================
@@ -117,7 +117,7 @@ impl LeafNode for TrackedLeaf {
         &self,
         rows: &RowSet,
         bufs: &ReadBuffers,
-        _cx: &mut LeafDecodeContext<'_>,
+        _cx: &mut DecodeCx<'_>,
     ) -> VortexResult<ArrayRef> {
         let target = ReadTarget::new(self.object, ByteRead::range(self.offset, 64));
         vortex_ensure!(
@@ -153,12 +153,12 @@ impl StaticStructTable {
     }
 }
 
-impl FieldTable for StaticStructTable {
+impl FieldSource for StaticStructTable {
     fn dtype(&self) -> &DType {
         &self.dtype
     }
 
-    fn fields(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
+    fn field_plans(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
         let mut out = Vec::new();
         for idx in FieldMaskOps::resolve_struct_indices(&self.dtype, masks) {
             if let Some(col_plan) = self.cols.get(idx) {
@@ -169,7 +169,7 @@ impl FieldTable for StaticStructTable {
                     let sub_masks =
                         FieldMaskOps::step(masks, &scandal::plan::Field::Name(fname.clone()));
                     if !sub_masks.iter().any(FieldMask::matches_all) {
-                        let sub_fields = fields.fields(&sub_masks)?;
+                        let sub_fields = fields.field_plans(&sub_masks)?;
                         let mut sub_names = Vec::with_capacity(sub_fields.len());
                         let mut sub_plans = Vec::with_capacity(sub_fields.len());
                         if let DType::Struct(child_sf, _) = fields.dtype() {
@@ -230,7 +230,7 @@ impl ZoneSource for MockZoneSource {
         input: &BoundExpression,
         agg: &AggregateFnRef,
         stat_dtype: &DType,
-        _io: &mut NodeIo<'_>,
+        _io: &mut IoCx<'_>,
     ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
         if !FieldMaskOps::pure_field_path(input).is_some_and(|fp| fp.parts().len() <= 1) {
             return Box::pin(async { Ok(None) });
@@ -255,7 +255,7 @@ impl ZoneSource for MockZoneSource {
         &'a self,
         req: &'a AggRequest,
         live_zones: &'a ZoneSelection,
-        _io: &'a mut NodeIo<'_>,
+        _io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
         let bounds = &self.bounds;
         let per_zone = &self.per_zone;
@@ -333,10 +333,6 @@ struct SummarizableLazyNode {
 }
 
 impl LazyNode for SummarizableLazyNode {
-    fn layout(&self) -> LazyLayout<'_> {
-        LazyLayout::Opaque
-    }
-
     fn estimated_physical_rows(&self) -> u64 {
         self.row_count
     }
@@ -389,7 +385,7 @@ impl LazyNode for SummarizableLazyNode {
     fn expand<'a>(
         &'a self,
         _request: &'a scandal::format::ExpansionRequest,
-        _io: &'a mut NodeIo<'_>,
+        _io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         self.expand_calls.fetch_add(1, Ordering::Relaxed);
         let plan = Arc::clone(&self.fallback_plan);
@@ -433,8 +429,8 @@ fn drive_reduction(
                 continue;
             }
             match w.step()? {
-                WorkerProgress::Done => done[idx] = true,
-                WorkerProgress::Batch(batch) => {
+                ScanWorkerProgress::Done => done[idx] = true,
+                ScanWorkerProgress::Batch(batch) => {
                     let Some(state) = &mut consumer else {
                         vortex_bail!("one-shot aggregate emitted a partial");
                     };
@@ -445,7 +441,7 @@ fn drive_reduction(
                         state.merge_partial(slot, &partial)?;
                     }
                 }
-                WorkerProgress::Yield | WorkerProgress::Blocked(_) => {}
+                ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => {}
             }
         }
         scratch.clear();
@@ -1552,7 +1548,7 @@ impl ZoneSource for OverlappingZones {
         &'a self,
         _: &'a AggRequest,
         selected: &'a ZoneSelection,
-        _: &'a mut NodeIo<'_>,
+        _: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
         Box::pin(async move {
             Ok(selected

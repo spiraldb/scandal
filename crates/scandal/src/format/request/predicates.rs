@@ -7,15 +7,15 @@ use vortex_session::VortexSession;
 
 use super::ExpansionRequest;
 use crate::compile::ScanMasks;
-use crate::format::LayoutDemand;
-use crate::plan::{BoundExpression, DynamicExprUpdates, LayoutPredicate, PredicateId};
+use crate::format::SubtreeDemand;
+use crate::plan::{BoundExpression, DynamicExprUpdates, PredicateId, SubtreePredicate};
 use vortex_expr::bound::lit;
 
 use crate::compile::{CompiledConjunct, ScanProgram};
 
 #[derive(Debug, Default)]
 pub(super) struct OpenPredicates {
-    pub(super) elements: Option<Arc<[LayoutPredicate]>>,
+    pub(super) elements: Option<Arc<[SubtreePredicate]>>,
     pub(super) all: Vec<CompiledConjunct>,
     pub(super) static_only: Option<Vec<CompiledConjunct>>,
 }
@@ -77,7 +77,7 @@ impl OpenPredicates {
                     .elem_conjuncts
                     .iter()
                     .enumerate()
-                    .map(|(slot, c)| LayoutPredicate {
+                    .map(|(slot, c)| SubtreePredicate {
                         id: PredicateId::Unnest(slot),
                         expression: Self::snapshot_filter(&c.eval),
                     })
@@ -109,7 +109,7 @@ impl OpenPredicates {
     pub(super) fn for_file(
         request: &ExpansionRequest,
         file: &DType,
-        inputs: &LayoutDemand,
+        inputs: &SubtreeDemand,
     ) -> Self {
         if inputs.row_predicates().is_empty() {
             return Self::default();
@@ -134,7 +134,7 @@ impl OpenPredicates {
 
     pub(super) fn residual(
         request: &ExpansionRequest,
-        predicates: &[LayoutPredicate],
+        predicates: &[SubtreePredicate],
     ) -> Arc<Self> {
         let snapshot = request.open_conjuncts();
         debug_assert_eq!(snapshot.len(), request.program().conjuncts().len());

@@ -10,13 +10,13 @@ Formats describe physical data with `scandal::plan::Plan`. The first 6 traits be
 - `LeafNode` — synchronous decode of an already-fetched leaf chunk
 - `LazyNode` — async metadata/layout expansion
 - `ZoneSource` — zone-map / page-index statistics & pruning
-- `FieldTable` — $O(1)$ lazy projected column lookup
+- `FieldSource` — $O(1)$ lazy projected column lookup
 - `NestedNode` — nested/shredded struct & list lowering
 - `DeleteSource` — load stored deletes after pruning
-- `PartitionSource` — materialize a child with its local `LayoutDemand`
+- `PartitionSource` — materialize a child with its local `SubtreeDemand`
 - `SecondaryIndex` — supply auxiliary evidence for `Plan::Indexed`
 
-A host builds a `ScanRequest` in `scandal::operator::scan`. It passes that request to `Scan::open` for a direct scan or to `Layout::prepare` for a reusable `PreparedScan`. Each `PreparedScan::start` creates a fresh `Scan`. The host calls `Scan::worker` and drives each `ScanWorker` with `step` or `drive`.
+A host builds a `ScanRequest` in `scandal::operator::scan`. It passes that request to `Scan::open` for a direct scan or to `DirectorySnapshot::prepare` for a reusable `PreparedScan`. Each `PreparedScan::start` creates a fresh `Scan`. The host calls `Scan::worker` and drives each `ScanWorker` with `step` or `drive`.
 
 The same physical plan supports `scandal::operator::probe::{SortedProbe, RandomProbe}` and `scandal::operator::merge::Merge`. Hosts step those operators directly. Both probes take `push_input` and drain after `finish_input`. A merge writer can copy a verified source range on `MergeProgress::PassthroughZone`.
 
@@ -61,7 +61,7 @@ The same physical plan supports `scandal::operator::probe::{SortedProbe, RandomP
 | `SegmentBudget` admission | — | `9.5 ns` | **0-alloc** |
 | Read coalescing (5,000 candidates) | — | `251 ns` | **0-alloc** |
 | `RowSet` 4K-run skip | — | `8.8 ns` | **0-alloc** |
-| Multi-worker `Plan::RowSequence` deadlock with `ScanOrder::RowOrdered` | A steal split `runs[0]` before chunk `0` was owned. The worker returned `WorkerProgress::Blocked` while the frontier still had work | The worker claims chunk `0` first and returns `WorkerProgress::Yield` while the frontier or the local run has work | **0 deadlocks**, exact `LIMIT 100` TTFB preserved |
+| Multi-worker `Plan::Concat` deadlock with `ScanOrder::RowOrdered` | A steal split `runs[0]` before chunk `0` was owned. The worker returned `ScanWorkerProgress::Blocked` while the frontier still had work | The worker claims chunk `0` first and returns `ScanWorkerProgress::Yield` while the frontier or the local run has work | **0 deadlocks**, exact `LIMIT 100` TTFB preserved |
 | `vortex-buffer::slice_ref_with_alignment` panic | Panicked when `parent` came from `Bytes` (`align == 1`) and `requested_alignment > 1`, even when pointer was aligned | Added `\|\| parent.alignment() < alignment` in `DetachPolicy::slice_host` + logged upstream | **0 panics** on `Bytes`-backed segments |
 | `StructLayout` `slot(0)` validity off-by-1 | `slot(i)` vs `slot(i + 1)` confusion on nullable `StructLayout`s | Fixed to `layout.slot(field_idx + 1)` + logged typed `field_slot(i)` request upstream | Eliminated silent field/validity misalignment |
 
@@ -105,7 +105,7 @@ The same physical plan supports `scandal::operator::probe::{SortedProbe, RandomP
 | **`lineitem_sf01`** (600K) | 1.78 ms (337M/s) | 1.20 ms (501M/s) | 0.77 ms (778M/s) | **0.63 ms (959M/s)** | 0.71 ms (844M/s) | **2.83×** (`89.4% -> 77.5%` CPU, `8.5%` I/O wait) |
 | **`clickbench_1m`** (1M) | 4.34 ms (230M/s) | 2.33 ms (429M/s) | 1.30 ms (771M/s) | 0.96 ms (1.04B/s) | **0.89 ms (1.12B/s)** | **4.88×** (`93.9% -> 83.5%` CPU, `<8.5%` I/O wait) |
 | **`statpopgen_5k`** (20M list vals) | 2.26 ms (2.21M/s) | 1.32 ms (3.77M/s) | 0.99 ms (5.05M/s) | **0.81 ms (6.19M/s)** | 0.98 ms (5.12M/s) | **2.79×** (`93.4% -> 64.6%` CPU across 20 list morsels) |
-| **`wide_1k`** (1,000 cols, 1 morsel) | **0.62 ms (16.2M/s)** | 0.64 ms (15.6M/s) | **0.62 ms (16.1M/s)** | **0.62 ms (16.2M/s)** | 0.70 ms (14.2M/s) | $O(K=5)$ lazy `VortexFieldTable` (`0.62 ms` sub-ms!) |
+| **`wide_1k`** (1,000 cols, 1 morsel) | **0.62 ms (16.2M/s)** | 0.64 ms (15.6M/s) | **0.62 ms (16.1M/s)** | **0.62 ms (16.2M/s)** | 0.70 ms (14.2M/s) | $O(K=5)$ lazy `VortexFieldSource` (`0.62 ms` sub-ms!) |
 
 **Key Takeaways**:
 - **Wins all 4 NVMe workloads against both `vortex-v1` and `parquet-rs`** (`1.24B rows/s` on `lineitem_sf01`, `1.14B rows/s` on `clickbench_1m`, `6.19M rows/s` / `124B` list vals/s equiv on `statpopgen_5k`, `0.62 ms` warm on `wide_1k`).
@@ -368,7 +368,7 @@ The same physical plan supports `scandal::operator::probe::{SortedProbe, RandomP
 - **Zero-Recompression `VortexPassthroughWriter` + `lsm_compaction_bench.rs`**:
   - `6/6` sweep on 4-way Vortex LSM compaction (`524K` rows, `FoR+BitPacked`/`ALP`/`FSST`): up to **`3.21×`** (`484.2 MiB/s`) on `KeepAll` and **`4.08×`** (`17.35 ms` vs `70.72 ms`, `746.3 MiB/s`) on `LastWriteWins` at `80%` disjoint (`10.39 MiB` spliced verbatim, `< 0.1%` size delta, L1→L2 multi-level zero-decode compaction verified, 100% bit-exact parity via upstream `vortex-file`).
 - **Standalone `crates/scandal-duckdb`**: Multi-threaded DuckDB `v1.5.2` `VTab` (`scandal_parquet`, `scandal_vortex`, projection + `filter := '...'` pushdown); real 7-col TPC-H `Q1` (`scandal-vx` **`19.34 ms`** beats native `duckdb-pq` `20.69 ms`) and `Wide 2-col proj` (`scandal-vx` **`2.88 ms`** beats `duckdb-pq` `3.14 ms`).
-- **Zero-Variant Core Combinators (`scandal::plan::combinators`)**: `ConstantLeaf` + `ConstantEvidenceSource` (`0`-I/O Hive pruning & filter elision from proven predicates), `RowIdLeaf`, `CastLeaf`, `RemapFieldTable` (`O(K)` batched).
+- **Zero-Variant Core Combinators (`scandal::plan::combinators`)**: `ConstantLeaf` + `ConstantEvidenceSource` (`0`-I/O Hive pruning & filter elision from proven predicates), `RowIdLeaf`, `CastLeaf`, `RemapFieldSource` (`O(K)` batched).
 
 ## Wave 12B: DataFusion 56 `PhysicalOptimizerRule`s & Lazy Small-File Open (`crates/scandal-datafusion`)
 

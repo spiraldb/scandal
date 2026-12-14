@@ -28,9 +28,9 @@ use vortex_session::VortexSession;
 use crate::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use crate::kernel::{ObjectLatencyProfile, RowSet};
 use crate::plan::{
-    AggRequest, CompareOperator, ConstantEvidenceSource, DeleteSource, DynamicExpressionSource,
-    Emit, FieldPath, IoRequest, LeafDecodeContext, LeafNode, NodeIo, NumericalAggregateOpts, Plan,
-    ReadBuffers, bound, col, dynamic, dynamic_expression, eq, gt, lit, lt, select,
+    AggRequest, CompareOperator, ConstantEvidenceSource, DecodeCx, DeleteSource,
+    DynamicExpressionSource, Emit, FieldPath, IoCx, IoRequest, LeafNode, NumericalAggregateOpts,
+    Plan, ReadBuffers, bound, col, dynamic, dynamic_expression, eq, gt, lit, lt, select,
 };
 
 use super::{
@@ -250,8 +250,8 @@ fn canonical_fingerprinting_commutativity_types_versions_and_dynamic_rejection()
     let loose = strict
         .clone()
         .with_reorderable_aggregates(AggRequest::is_floating_sum);
-    let key = |query: &ScanProgram| {
-        CanonicalFingerprint::scan_result_key(&plan_v1, &[], query, &root_dt)
+    let key = |request: &ScanProgram| {
+        CanonicalFingerprint::scan_result_key(&plan_v1, &[], request, &root_dt)
             .expect("cacheable reduction")
     };
     assert_ne!(key(&strict), key(&loose));
@@ -846,7 +846,7 @@ impl LeafNode for IdentLeaf {
         &self,
         _rows: &RowSet,
         _bufs: &ReadBuffers,
-        _cx: &mut LeafDecodeContext<'_>,
+        _cx: &mut DecodeCx<'_>,
     ) -> VortexResult<ArrayRef> {
         vortex_bail!("stub")
     }
@@ -865,7 +865,7 @@ impl DeleteSource for StubDeletes {
     fn fetch_deleted(
         &self,
         _surviving: &RowSet,
-        _io: &mut NodeIo<'_>,
+        _io: &mut IoCx<'_>,
     ) -> BoxFuture<'_, VortexResult<RowSet>> {
         Box::pin(async { Ok(RowSet::empty()) })
     }

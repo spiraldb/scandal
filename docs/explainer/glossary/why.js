@@ -12,7 +12,7 @@ SCANDAL_GLOSSARY.define("why", {
   "get": { def: "One HTTP request for an object or byte range. Multiple GETs can overlap in time.", where: "why.html#pushdown", code: "" },
   "ttfb": { def: "Elapsed time from submitting a request until the first bytes arrive.", where: "why.html#pushdown", code: "" },
   "request": { def: "The engine’s offer of requirements and hints. Its agreement with the scan determines which operators the engine keeps.", where: "why.html#boundary", code: "operator::scan::ScanRequest" },
-  "batch": { def: "A group of rows presented to the engine as equal-length vectors. A batch boundary need not coincide with a storage boundary.", where: "contract.html#deep", code: "WorkerProgress::Batch" },
+  "batch": { def: "A group of rows presented to the engine as equal-length vectors. A batch boundary need not coincide with a storage boundary.", where: "contract.html#deep", code: "ScanWorkerProgress::Batch" },
   "scan-engine": { def: "The component that plans and executes a scan from a query request and a layout. It uses evidence and selections to choose among operations exposed by the format.", where: "why.html#boundary", code: "operator::scan::Scan" },
   "query-engine": { def: "The system that plans and executes the complete query. It delegates operations to the scan under an agreed contract and retains the remaining operators.", where: "why.html#boundary", code: "" }
 });

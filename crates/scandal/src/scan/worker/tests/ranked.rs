@@ -36,10 +36,6 @@ struct RankedFile {
 }
 
 impl LazyNode for RankedFile {
-    fn layout(&self) -> crate::plan::LazyLayout<'_> {
-        crate::plan::LazyLayout::Opaque
-    }
-
     fn estimated_physical_rows(&self) -> u64 {
         self.declared
     }
@@ -56,7 +52,7 @@ impl LazyNode for RankedFile {
     fn expand<'a>(
         &'a self,
         _: &'a ExpansionRequest,
-        _: &'a mut NodeIo<'_>,
+        _: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         ready(Ok(self.data.clone())).boxed()
     }
@@ -80,7 +76,7 @@ fn strongest_zone_runs_first_without_rescoring_sibling_partitions() -> VortexRes
                     TrackingLeaf::new(PrimitiveArray::from_iter([x]).into_array());
                 let data = Arc::new(Plan::Struct {
                     row_count: 1,
-                    fields: Arc::new(VecFieldTable {
+                    fields: Arc::new(VecFieldSource {
                         dtype: dtype.clone(),
                         cols: vec![column],
                     }),
@@ -161,7 +157,7 @@ impl PartitionRowIndex for RankedSource {
     fn row_count(&self) -> u64 {
         self.count as u64
     }
-    fn child_row_range(&self, i: usize) -> Range<u64> {
+    fn partition_row_range(&self, i: usize) -> Range<u64> {
         self.positions.fetch_add(1, Ordering::Relaxed);
         i as u64..i as u64 + 1
     }
@@ -177,7 +173,7 @@ impl PartitionSource for RankedSource {
     fn row_index(&self) -> Option<&dyn PartitionRowIndex> {
         Some(self)
     }
-    fn may_open_files(&self) -> bool {
+    fn may_need_expansion_permit(&self) -> bool {
         self.files
     }
     fn partition_ranking_hints(
@@ -193,7 +189,7 @@ impl PartitionSource for RankedSource {
                 .collect(),
         )
     }
-    fn materialize(&self, i: usize, _: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
+    fn partition_plan(&self, i: usize, _: Option<&SubtreeDemand>) -> VortexResult<Arc<Plan>> {
         // A single worker must retire each old map from both its local
         // stack and the shared frontier, even without any steal attempts.
         assert!(self.owner.strong_count() <= 6, "retained exhausted windows");
@@ -202,7 +198,7 @@ impl PartitionSource for RankedSource {
             TrackingLeaf::new(PrimitiveArray::from_iter([i as i64]).into_array());
         Ok(Arc::new(Plan::Struct {
             row_count: 1,
-            fields: Arc::new(VecFieldTable {
+            fields: Arc::new(VecFieldSource {
                 dtype: self.dtype.clone(),
                 cols: vec![column],
             }),
@@ -232,7 +228,7 @@ fn ranked_claims_bound_startup_and_visit_unknowns_once_across_windows() -> Vorte
                 built: AtomicUsize::default(),
                 files,
             });
-            let input = Arc::new(Plan::RowSequence(crate::plan::RowSequence::OnDemand(
+            let input = Arc::new(Plan::Concat(crate::plan::PartitionSequence::OnDemand(
                 source.clone(),
             )));
             let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
@@ -271,7 +267,7 @@ fn ranked_claims_bound_startup_and_visit_unknowns_once_across_windows() -> Vorte
 }
 
 #[test]
-fn ranked_window_handoff_releases_the_only_file_permit() -> VortexResult<()> {
+fn ranked_window_handoff_releases_the_only_expansion_permit() -> VortexResult<()> {
     let dtype = DType::Struct(
         StructFields::new(
             FieldNames::from(["x"]),
@@ -291,13 +287,13 @@ fn ranked_window_handoff_releases_the_only_file_permit() -> VortexResult<()> {
         built: AtomicUsize::default(),
         files: false,
     });
-    let first = Arc::new(Plan::RowSequence(crate::plan::RowSequence::OnDemand(
+    let first = Arc::new(Plan::Concat(crate::plan::PartitionSequence::OnDemand(
         source.clone(),
     )));
     let (column, _, _, _) = TrackingLeaf::new(PrimitiveArray::from_iter([-1_i64]).into_array());
     let second = Arc::new(Plan::Struct {
         row_count: 1,
-        fields: Arc::new(VecFieldTable {
+        fields: Arc::new(VecFieldSource {
             dtype: dtype.clone(),
             cols: vec![column],
         }),
@@ -318,7 +314,7 @@ fn ranked_window_handoff_releases_the_only_file_permit() -> VortexResult<()> {
         Arc::new(IoScheduler::new(IoLimits::default(), None)),
         ScanOrder::Unordered,
     )?
-    .with_options(ScanOptions::new().with_max_active_files_per_scan(1))
+    .with_options(ScanOptions::new().with_max_expansion_permits_per_scan(1))
     .with_subtree_ranking(SubtreeRanking::descending(col("x").bind(&dtype)?))
     .with_expected_workers(2)
     .start();
@@ -326,10 +322,10 @@ fn ranked_window_handoff_releases_the_only_file_permit() -> VortexResult<()> {
     let mut peer = Some(scan.worker());
     let mut rows = Vec::new();
     let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
-    // Both files are resident. No external completion can unblock a leaked file permit.
+    // Both files are resident. No external completion can unblock a leaked expansion permit.
     for _ in 0..count * 10 {
         match worker.step()? {
-            WorkerProgress::Batch(arr) => {
+            ScanWorkerProgress::Batch(arr) => {
                 let st = arr.execute::<StructArray>(&mut ctx)?;
                 rows.extend_from_slice(
                     st.unmasked_field(0)
@@ -339,18 +335,18 @@ fn ranked_window_handoff_releases_the_only_file_permit() -> VortexResult<()> {
                 );
                 if rows.len() == window {
                     worker = peer.take().unwrap();
-                    assert_eq!(scan.resource_snapshot().active_file_permits, 1);
+                    assert_eq!(scan.resource_snapshot().active_expansion_permits, 1);
                 }
             }
-            WorkerProgress::Yield | WorkerProgress::Blocked(_) => continue,
-            WorkerProgress::Done => {
+            ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => continue,
+            ScanWorkerProgress::Done => {
                 assert!(peer.is_none());
                 assert_eq!(source.scored.load(Ordering::Relaxed), count);
                 assert_eq!(source.built.load(Ordering::Relaxed), count);
                 rows.sort_unstable();
                 assert_eq!(rows, (-1..count as i64).collect::<Vec<_>>());
-                assert_eq!(scan.resource_snapshot().peak_file_permits, 1);
-                assert_eq!(scan.resource_snapshot().active_file_permits, 0);
+                assert_eq!(scan.resource_snapshot().peak_expansion_permits, 1);
+                assert_eq!(scan.resource_snapshot().active_expansion_permits, 0);
                 return Ok(());
             }
         }
@@ -403,7 +399,7 @@ fn ranked_resident_zones_bound_startup_like_partition_ranking_hints() -> VortexR
                 built: AtomicUsize::default(),
                 files: false,
             });
-            let data = Arc::new(Plan::RowSequence(crate::plan::RowSequence::OnDemand(
+            let data = Arc::new(Plan::Concat(crate::plan::PartitionSequence::OnDemand(
                 source.clone(),
             )));
             let bounds = ZoneBounds::Fixed {
@@ -509,7 +505,7 @@ fn ranked_ragged_zones_preserve_sparse_physical_rows_across_windows() -> VortexR
         TrackingLeaf::new(PrimitiveArray::from_iter(0..count as i64).into_array());
     let data = Arc::new(Plan::Struct {
         row_count: count,
-        fields: Arc::new(VecFieldTable {
+        fields: Arc::new(VecFieldSource {
             dtype: dtype.clone(),
             cols: vec![column],
         }),
@@ -609,12 +605,12 @@ fn billion_indexed_positions_start_with_and_without_a_pending_threshold() -> Vor
                 )
             })
             .transpose()?;
-        let query =
+        let request =
             ScanProgram::compile(&dtype, predicate, ColMask::from_indices(vec![FieldId(0)]))?;
         let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
         let scan = Scan::builder_with_scheduler(
             input,
-            ScanRequest::from(Arc::new(query)),
+            ScanRequest::from(Arc::new(request)),
             scheduler.clone(),
             ScanOrder::Unordered,
         )?

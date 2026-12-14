@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use crate::kernel::key_span::Endpoint;
 use crate::kernel::{DuplicateKeyPolicy, LoserTree, SortOrder, ZoneKeySpan};
-use crate::plan::{Plan, PreloadedDeletes, RowSequence};
+use crate::plan::{PartitionSequence, Plan, PreloadedDeletes};
 
 use super::key::MergeKey;
 
@@ -85,7 +85,7 @@ impl ZoneClusterPlanner {
         match plan {
             // A delete in one partition cannot invalidate the proof for a
             // sibling. Stay on one path, even for deeply nested sequences.
-            Plan::RowSequence(RowSequence::Stored(children)) => {
+            Plan::Concat(PartitionSequence::Stored(children)) => {
                 let Some((index, span)) = children.locate(rows.start) else {
                     return false;
                 };

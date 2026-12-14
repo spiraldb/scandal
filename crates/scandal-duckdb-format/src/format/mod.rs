@@ -17,8 +17,8 @@ use scandal::compile::{CompiledConjunct, EvidenceEvaluator};
 use scandal::format::ExpandedFile;
 use scandal::format::{ExpansionRequest, FileFormat, ZoneAnswerCache, ZoneAnswers, ZoneGrain};
 use scandal::io::ObjectSpec;
-use scandal::plan::{AggRequest, MetadataRequest, NodeIo, ValueBound, ZoneSource};
-use scandal::plan::{LazyLayout, LazyNode};
+use scandal::plan::LazyNode;
+use scandal::plan::{AggRequest, IoCx, MetadataRequest, ValueBound, ZoneSource};
 use vortex_array::ExecutionCtx;
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
@@ -74,7 +74,7 @@ impl FileFormat for DuckDbFormat {
     fn open<'a>(
         &'a self,
         object: &'a ObjectSpec,
-        io: &'a mut NodeIo<'_>,
+        io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>> {
         async move {
             let metadata = DuckDbFile::open(object, &self.table, self.options, io).await?;
@@ -106,7 +106,7 @@ impl DuckDbFile {
         object: &ObjectSpec,
         table: &str,
         options: DuckDbOpenOptions,
-        io: &mut NodeIo<'_>,
+        io: &mut IoCx<'_>,
     ) -> VortexResult<Self> {
         let spec = object.clone();
         let object = io.bind_object(&spec)?;
@@ -174,7 +174,7 @@ impl DuckDbFile {
     fn surviving_row_groups(
         &self,
         request: &ExpansionRequest,
-        io: &mut NodeIo<'_>,
+        io: &mut IoCx<'_>,
     ) -> (Vec<usize>, u64, u64) {
         let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
         let mut surviving = Vec::with_capacity(self.table.row_groups.len());
@@ -207,7 +207,7 @@ impl DuckDbFile {
 fn falsifies(
     conjuncts: &[CompiledConjunct],
     evidence: &DuckDbRowGroupEvidence,
-    io: &mut NodeIo<'_>,
+    io: &mut IoCx<'_>,
     ctx: &mut ExecutionCtx,
 ) -> bool {
     let bounds = evidence.zone_bounds();
@@ -222,10 +222,6 @@ fn falsifies(
 }
 
 impl LazyNode for DuckDbFile {
-    fn layout(&self) -> LazyLayout<'_> {
-        LazyLayout::Opaque
-    }
-
     fn is_reusable_metadata(&self) -> bool {
         self.meta_store.reusable()
     }
@@ -270,7 +266,7 @@ impl LazyNode for DuckDbFile {
     fn expand<'a>(
         &'a self,
         request: &'a ExpansionRequest,
-        io: &'a mut NodeIo<'_>,
+        io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<scandal::plan::Plan>>> {
         let planned = self.plan_for(request, io);
         async move { Ok(planned.await?.into_plan(request)) }.boxed()
@@ -282,7 +278,7 @@ impl DuckDbFile {
     fn plan_for<'a>(
         &'a self,
         request: &'a ExpansionRequest,
-        io: &'a mut NodeIo<'_>,
+        io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<ExpandedFile>> {
         async move {
             let object = io.bind_object(&self.object)?;

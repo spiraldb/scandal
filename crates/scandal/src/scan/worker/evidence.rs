@@ -19,7 +19,7 @@ impl IndexProbe {
     fn probe<'a>(
         &'a self,
         rows: Range<u64>,
-        io: &'a mut NodeIo<'_>,
+        io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {
         match self {
             Self::Direct(source, predicate) => source.eval_index(predicate, rows, io),
@@ -283,7 +283,7 @@ impl ScanWorker {
         batch: &mut ProofBatch<'_>,
         progress: &mut PruningEvidence,
     ) -> VortexResult<()> {
-        let mut io = NodeIo::new(&self.registration.io_scope, &mut self.io_session);
+        let mut io = IoCx::new(&self.registration.io_scope, &mut self.io_session);
         if let Some(proof) = &binding.falsify
             && let Some(mask) = batch.eval_now(proof, &mut io, &mut self.exec_ctx)
         {

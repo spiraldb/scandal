@@ -16,10 +16,10 @@ use scandal::io::{
     ObjectIdentity, ObjectSpec, PhysicalReadResult, ReadTarget,
 };
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{Scan, ScanOptions, ScanOrder, WorkerProgress};
+use scandal::operator::scan::{Scan, ScanOptions, ScanOrder, ScanWorkerProgress};
 use scandal::plan::{
-    ColMask, FieldId, FieldMask, FieldMaskOps, FieldTable, LeafDecodeContext, LeafNode, Plan,
-    ReadBuffers, RowSet, col, lit, lt,
+    ColMask, DecodeCx, FieldId, FieldMask, FieldMaskOps, FieldSource, LeafNode, Plan, ReadBuffers,
+    RowSet, col, lit, lt,
 };
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{PrimitiveArray, StructArray};
@@ -72,7 +72,7 @@ impl LeafNode for Page {
         &self,
         rows: &RowSet,
         bufs: &ReadBuffers,
-        _cx: &mut LeafDecodeContext<'_>,
+        _cx: &mut DecodeCx<'_>,
     ) -> VortexResult<ArrayRef> {
         let mut values = Vec::new();
         if !rows.is_empty() {
@@ -98,12 +98,12 @@ struct Chunk {
     pages: [Arc<Plan>; 2],
 }
 
-impl FieldTable for Chunk {
+impl FieldSource for Chunk {
     fn dtype(&self) -> &DType {
         &self.dtype
     }
 
-    fn fields(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
+    fn field_plans(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
         Ok(FieldMaskOps::resolve_struct_indices(&self.dtype, masks)
             .into_iter()
             .map(|i| (i, Arc::clone(&self.pages[i])))
@@ -228,7 +228,7 @@ fn replay(seed: u64, cancel: bool) -> VortexResult<()> {
                 scan.cancel();
                 assert!(!scan.has_unclaimed_work());
                 for worker in &mut active {
-                    assert!(matches!(worker.step()?, WorkerProgress::Done));
+                    assert!(matches!(worker.step()?, ScanWorkerProgress::Done));
                 }
                 active.clear();
             } else {
@@ -268,7 +268,7 @@ fn replay(seed: u64, cancel: bool) -> VortexResult<()> {
             if cancel {
                 assert!(late > 0);
                 assert!(actual.is_empty());
-                assert!(matches!(scan.worker().step()?, WorkerProgress::Done));
+                assert!(matches!(scan.worker().step()?, ScanWorkerProgress::Done));
                 trace.passed = true;
                 return Ok(());
             }
@@ -282,7 +282,7 @@ fn replay(seed: u64, cancel: bool) -> VortexResult<()> {
         let index = schedule.choose(active.len());
         trace.record('W', index);
         match active[index].step()? {
-            WorkerProgress::Batch(batch) => {
+            ScanWorkerProgress::Batch(batch) => {
                 let fields = batch.execute::<StructArray>(&mut ctx)?;
                 let ids = fields
                     .unmasked_field(0)
@@ -290,8 +290,8 @@ fn replay(seed: u64, cancel: bool) -> VortexResult<()> {
                     .execute::<PrimitiveArray>(&mut ctx)?;
                 actual.extend_from_slice(ids.as_slice::<u8>());
             }
-            WorkerProgress::Yield | WorkerProgress::Blocked(_) => {}
-            WorkerProgress::Done => {
+            ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => {}
+            ScanWorkerProgress::Done => {
                 active.swap_remove(index);
             }
         }

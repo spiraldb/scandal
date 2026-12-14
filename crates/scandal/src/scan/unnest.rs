@@ -33,7 +33,7 @@ use crate::compile::{
 };
 use crate::io::IoRequest;
 use crate::plan::{
-    ColMask, FieldId, FieldMaskOps, NodeIo, Plan, ReadBuffers, RowSet, UnnestSpec, ZoneBounds,
+    ColMask, FieldId, FieldMaskOps, IoCx, Plan, ReadBuffers, RowSet, UnnestSpec, ZoneBounds,
 };
 
 use super::compute::{
@@ -306,12 +306,12 @@ impl ElementZones {
 }
 
 /// Traverse element evidence once, retaining the same physical position
-/// and query snapshot across both resident and suspended proofs.
+/// and request snapshot across both resident and suspended proofs.
 pub(crate) fn prune_elem_zones<'a>(
     elem_plan: &'a Plan,
     elem_rows: RowSet,
     elem_conjuncts: &'a [CompiledConjunct],
-    io: &'a mut NodeIo<'_>,
+    io: &'a mut IoCx<'_>,
     exec_ctx: &'a mut ExecutionCtx,
 ) -> BoxFuture<'a, VortexResult<(RowSet, u64)>> {
     Box::pin(async move {
@@ -407,12 +407,12 @@ pub(crate) fn prune_elem_zones<'a>(
                 }
                 Ok((cur_rows, pruned_zones))
             }
-            Plan::RowSequence(seq) => {
+            Plan::Concat(seq) => {
                 let mut survivors = Vec::new();
                 let mut total_pruned = 0;
                 for part in seq.selected(&elem_rows) {
                     let part = part?;
-                    let child = part.materialize(None)?;
+                    let child = part.partition_plan(None)?;
                     if child.is_proven_empty() {
                         continue;
                     }
@@ -423,7 +423,7 @@ pub(crate) fn prune_elem_zones<'a>(
                     survivors.extend(
                         rows.to_runs_vec()
                             .into_iter()
-                            .map(|range| part.parent_row_span.to_parent(range)),
+                            .map(|range| part.parent_row_span.range_to_parent(range)),
                     );
                 }
                 Ok((RowSet::from_ranges(survivors), total_pruned))
@@ -747,7 +747,7 @@ fn collect_parent_reads_with_orig_cache(
     }
     if is_root && let Plan::Struct { fields, .. } = plan {
         let sf_opt = fields.dtype().as_struct_fields_opt();
-        for (idx, child) in fields.fields(masks)? {
+        for (idx, child) in fields.field_plans(masks)? {
             let child_masks = match sf_opt.and_then(|sf| sf.field_name(idx)) {
                 Some(name) => FieldMaskOps::step(masks, &Field::Name(name.clone())),
                 None => vec![FieldMask::All],
@@ -1030,7 +1030,7 @@ fn decode_parent_plan_with_orig_cache(
         cur = data;
     }
     if let Plan::Struct { fields, .. } = cur {
-        let projected = fields.fields(masks)?;
+        let projected = fields.field_plans(masks)?;
         let mut names = Vec::with_capacity(projected.len());
         let mut cols = Vec::with_capacity(projected.len());
         let sf_opt = fields.dtype().as_struct_fields_opt();

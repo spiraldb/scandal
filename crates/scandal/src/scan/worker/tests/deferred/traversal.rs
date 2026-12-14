@@ -1,7 +1,6 @@
 //! PendingSubtree ownership and physical extent across metadata and payload boundaries.
 use super::*;
-use crate::format::FileMetadataSink;
-use crate::plan::{FileDiscovery, PruneDecision};
+use crate::plan::{MetadataSource, PruneDecision};
 use vortex_error::vortex_err;
 
 #[derive(Debug)]
@@ -10,8 +9,8 @@ struct SelectedGroups(IoBlockingLazy, [i64; 2]);
 mod ordered;
 
 impl LazyNode for SelectedGroups {
-    fn layout(&self) -> crate::plan::LazyLayout<'_> {
-        crate::plan::LazyLayout::InFile
+    fn expansion_scope(&self) -> crate::plan::ExpansionScope {
+        crate::plan::ExpansionScope::Inherited
     }
 
     fn estimated_physical_rows(&self) -> u64 {
@@ -26,7 +25,7 @@ impl LazyNode for SelectedGroups {
     fn expand<'a>(
         &'a self,
         _: &'a ExpansionRequest,
-        io: &'a mut NodeIo<'_>,
+        io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         self.0.expand_values(io, self.1)
     }
@@ -65,22 +64,22 @@ fn pending_selected_groups_survive_worker_retirement() -> VortexResult<()> {
         scheduler.clone(),
         ScanOrder::Unordered,
     )?
-    .with_options(ScanOptions::new().with_max_active_files_per_scan(1))
+    .with_options(ScanOptions::new().with_max_expansion_permits_per_scan(1))
     .start();
     let mut owner = scan.worker();
     let mut peer = scan.worker();
-    assert!(matches!(owner.step()?, WorkerProgress::Blocked(_)));
+    assert!(matches!(owner.step()?, ScanWorkerProgress::Blocked(_)));
     let mut reads = Vec::new();
     assert_eq!(scheduler.take_reads(2, &mut reads), 1);
-    assert_eq!(scan.resource_snapshot().active_file_permits, 1);
-    let WorkerProgress::Blocked(wait) = peer.step()? else {
+    assert_eq!(scan.resource_snapshot().active_expansion_permits, 1);
+    let ScanWorkerProgress::Blocked(wait) = peer.step()? else {
         panic!("pending selected discovery can still publish work");
     };
     assert!(!wait.has_advanced());
     drop(owner);
     assert!(wait.has_advanced());
-    assert!(matches!(peer.step()?, WorkerProgress::Blocked(_)));
-    assert_eq!(scan.resource_snapshot().active_file_permits, 1);
+    assert!(matches!(peer.step()?, ScanWorkerProgress::Blocked(_)));
+    assert_eq!(scan.resource_snapshot().active_expansion_permits, 1);
     scheduler.complete(
         reads[0].id,
         Ok(PhysicalReadResult::new(
@@ -92,7 +91,7 @@ fn pending_selected_groups_survive_worker_retirement() -> VortexResult<()> {
     let mut actual = Vec::new();
     for _ in 0..32 {
         match peer.step()? {
-            WorkerProgress::Batch(batch) => {
+            ScanWorkerProgress::Batch(batch) => {
                 let fields = batch.execute::<StructArray>(&mut ctx)?;
                 let x = fields
                     .unmasked_field(0)
@@ -100,13 +99,13 @@ fn pending_selected_groups_survive_worker_retirement() -> VortexResult<()> {
                     .execute::<PrimitiveArray>(&mut ctx)?;
                 actual.extend_from_slice(x.as_slice::<i64>());
             }
-            WorkerProgress::Yield => continue,
-            WorkerProgress::Blocked(_) => panic!("only read already completed"),
-            WorkerProgress::Done => {
+            ScanWorkerProgress::Yield => continue,
+            ScanWorkerProgress::Blocked(_) => panic!("only read already completed"),
+            ScanWorkerProgress::Done => {
                 assert_eq!(actual, [20]);
                 let drained = scan.resource_snapshot();
-                assert_eq!(drained.active_file_permits, 0);
-                assert_eq!(drained.peak_file_permits, 1);
+                assert_eq!(drained.active_expansion_permits, 0);
+                assert_eq!(drained.peak_expansion_permits, 1);
                 assert_eq!(drained.scheduler.in_flight_bytes, 0);
                 return Ok(());
             }
@@ -123,8 +122,8 @@ struct Descriptor {
 }
 
 impl LazyNode for Descriptor {
-    fn layout(&self) -> crate::plan::LazyLayout<'_> {
-        crate::plan::LazyLayout::Descriptor(self)
+    fn metadata_source(&self) -> Option<&dyn MetadataSource> {
+        Some(self)
     }
 
     fn estimated_physical_rows(&self) -> u64 {
@@ -136,24 +135,20 @@ impl LazyNode for Descriptor {
     fn dtype(&self) -> &DType {
         self.inner.dtype()
     }
-    fn prune(&self, _: &LayoutDemand) -> PruneDecision {
+    fn prune(&self, _: &SubtreeDemand) -> PruneDecision {
         self.decision
     }
     fn expand<'a>(
         &'a self,
         _: &'a ExpansionRequest,
-        _: &'a mut NodeIo<'_>,
+        _: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         panic!("expanded descriptor without discovery")
     }
 }
 
-impl FileDiscovery for Descriptor {
-    fn open<'a>(
-        &'a self,
-        _: Option<&'a dyn FileMetadataSink>,
-        _: &'a mut NodeIo<'_>,
-    ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>> {
+impl MetadataSource for Descriptor {
+    fn load<'a>(&'a self, _: &'a mut IoCx<'_>) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>> {
         if self.decision == PruneDecision::CannotMatch {
             return ready(Err(vortex_err!("opened pruned descriptor"))).boxed();
         }
@@ -211,7 +206,7 @@ impl PartitionRowIndex for InvalidTail {
     fn row_count(&self) -> u64 {
         2
     }
-    fn child_row_range(&self, idx: usize) -> Range<u64> {
+    fn partition_row_range(&self, idx: usize) -> Range<u64> {
         if idx == 0 {
             0..1
         } else if self.wrong_lookup {
@@ -220,7 +215,7 @@ impl PartitionRowIndex for InvalidTail {
             1..3
         }
     }
-    fn child_index_at_row(&self, _: u64) -> Option<usize> {
+    fn partition_index_at_row(&self, _: u64) -> Option<usize> {
         Some(1)
     }
 }
@@ -235,7 +230,7 @@ impl PartitionSource for InvalidTail {
     fn dtype(&self) -> &DType {
         self.data.dtype()
     }
-    fn materialize(&self, i: usize, _: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
+    fn partition_plan(&self, i: usize, _: Option<&SubtreeDemand>) -> VortexResult<Arc<Plan>> {
         assert_eq!(i, 0, "bad placement reached materialization");
         Ok(self.data.clone())
     }
@@ -249,7 +244,7 @@ fn prefix_keeps_the_next_claim_until_demand_checks_its_seams() -> VortexResult<(
             wrong_lookup: false,
         }));
         let mut builder = Scan::builder(input.clone(), request(&input), ScanOrder::RowOrdered)?
-            .with_options(ScanOptions::new().with_max_active_files_per_scan(1));
+            .with_options(ScanOptions::new().with_max_expansion_permits_per_scan(1));
         if let Some(n) = limit {
             builder = builder.with_row_limit(n);
         }
@@ -260,9 +255,9 @@ fn prefix_keeps_the_next_claim_until_demand_checks_its_seams() -> VortexResult<(
         let mut outcome = None;
         for _ in 0..16 {
             match worker.step() {
-                Ok(WorkerProgress::Batch(batch)) => rows += batch.len(),
-                Ok(WorkerProgress::Yield) => continue,
-                Ok(WorkerProgress::Done) => {
+                Ok(ScanWorkerProgress::Batch(batch)) => rows += batch.len(),
+                Ok(ScanWorkerProgress::Yield) => continue,
+                Ok(ScanWorkerProgress::Done) => {
                     outcome = Some(Ok(rows));
                     break;
                 }
@@ -270,7 +265,7 @@ fn prefix_keeps_the_next_claim_until_demand_checks_its_seams() -> VortexResult<(
                     outcome = Some(Err(e));
                     break;
                 }
-                Ok(WorkerProgress::Blocked(_)) => panic!("no outstanding I/O or peer"),
+                Ok(ScanWorkerProgress::Blocked(_)) => panic!("no outstanding I/O or peer"),
             }
         }
         let outcome = outcome.expect("prefix failed to retire");

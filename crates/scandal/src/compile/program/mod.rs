@@ -84,7 +84,7 @@ impl CompiledUnnest {
     }
 }
 
-/// Immutable compiled query program produced by Stage 1 compilation.
+/// Immutable compiled request program produced by Stage 1 compilation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScanProgram {
     raw_filter: Option<BoundExpression>,
@@ -832,7 +832,7 @@ impl ScanProgram {
         cols
     }
 
-    /// Returns the sorted top-level struct [`FieldId`]s referenced by this query's filter,
+    /// Returns the sorted top-level struct [`FieldId`]s referenced by this request's filter,
     /// projection, or aggregates.
     #[must_use]
     pub fn referenced_field_ids(&self, root_dtype: &DType) -> Vec<FieldId> {

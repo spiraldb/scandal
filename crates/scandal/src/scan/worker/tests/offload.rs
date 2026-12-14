@@ -173,12 +173,7 @@ impl LeafNode for RejectDecode {
         &self.0
     }
     fn reads(&self, _: &RowSet, _: &mut Vec<IoRequest>) {}
-    fn decode(
-        &self,
-        _: &RowSet,
-        _: &ReadBuffers,
-        _: &mut LeafDecodeContext<'_>,
-    ) -> VortexResult<ArrayRef> {
+    fn decode(&self, _: &RowSet, _: &ReadBuffers, _: &mut DecodeCx<'_>) -> VortexResult<ArrayRef> {
         vortex_error::vortex_bail!("injected prefix decode failure")
     }
 }
@@ -339,7 +334,7 @@ fn inline_dispatch_obeys_the_same_cancellation_as_offload() -> VortexResult<()> 
     let mut worker = scan.worker();
     assert!(matches!(
         worker.drive(&mut ctx, &mut CancelAtDispatch(&scan))?,
-        crate::scan::WorkerProgress::Done
+        crate::scan::ScanWorkerProgress::Done
     ));
     assert!(matches!(worker.poll()?, WorkerStep::Done));
     Ok(())
@@ -359,12 +354,12 @@ fn final_limit_batch_releases_undispatched_grants_without_repoll() -> VortexResu
     })));
     let scan = Scan::builder(root, request, ScanOrder::Unordered)?
         .with_row_limit(1)
-        .with_options(ScanOptions::new().with_max_active_files_per_scan(1))
+        .with_options(ScanOptions::new().with_max_expansion_permits_per_scan(1))
         .start();
     let mut worker = scan.worker();
-    assert!(matches!(worker.step()?, WorkerProgress::Batch(_)));
-    assert_eq!(scan.resource_snapshot().peak_file_permits, 1);
-    assert_eq!(scan.resource_snapshot().active_file_permits, 0);
+    assert!(matches!(worker.step()?, ScanWorkerProgress::Batch(_)));
+    assert_eq!(scan.resource_snapshot().peak_expansion_permits, 1);
+    assert_eq!(scan.resource_snapshot().active_expansion_permits, 0);
     assert!(scan.shared_work_exhausted());
     drop(worker);
     Ok(())

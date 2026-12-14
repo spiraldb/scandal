@@ -63,14 +63,18 @@ fn every_representation_pair_survives_unrelated_cuts() {
                 for pair in [0, 11, 63, 64, 66, 127, 141].windows(2).rev() {
                     let cut = base + pair[0]..base + pair[1];
                     let span = RowSpan::new(cut.clone());
-                    let local = span.local_selection(&selected);
+                    let local = span.selection_to_local(&selected);
                     let expected_local = expected
                         .iter()
                         .filter(|&p| cut.contains(p))
                         .map(|p| p - cut.start)
                         .collect::<Vec<_>>();
                     assert_eq!(ordinals(&local), expected_local, "cut={cut:?} pair={i},{j}");
-                    packed.extend(ordinals(&span.parent_selection(&local)).into_iter().rev());
+                    packed.extend(
+                        ordinals(&span.selection_to_parent(&local))
+                            .into_iter()
+                            .rev(),
+                    );
                 }
                 assert!(packed.into_iter().eq(expected.into_iter().rev()));
             }

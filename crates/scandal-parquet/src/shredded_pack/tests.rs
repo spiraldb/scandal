@@ -27,7 +27,7 @@ use crate::{ParquetIoPump, ParquetPlanBuilder, ParquetSession};
 use scandal::compile::ScanProgram;
 use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
+use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
 use scandal::plan::{
     AggRequest, AggregateFnVTableExt, Expression, FieldId, NumericalAggregateOpts, Plan, RowSet,
     col, eq, lit, lt,
@@ -94,9 +94,9 @@ fn scan_parquet_bytes(
     let mut gets = 0usize;
     for _ in 0..256 {
         match worker.step()? {
-            WorkerProgress::Batch(arr) => batches.push(arr),
-            WorkerProgress::Done => break,
-            WorkerProgress::Blocked(_) | WorkerProgress::Yield => {
+            ScanWorkerProgress::Batch(arr) => batches.push(arr),
+            ScanWorkerProgress::Done => break,
+            ScanWorkerProgress::Blocked(_) | ScanWorkerProgress::Yield => {
                 let (g, _) = ParquetIoPump::pump_in_memory(&scheduler, file_bytes);
                 gets += g;
             }
@@ -699,7 +699,7 @@ fn differential_map_and_fixed_size_binary_flat_and_nested_vs_oracle() -> VortexR
                     let mut rbs = Vec::new();
                     for _ in 0..1024 {
                         match worker.step()? {
-                            WorkerProgress::Batch(arr) => {
+                            ScanWorkerProgress::Batch(arr) => {
                                 let mut ctx = vortex_array::ExecutionCtx::new(
                                     vortex_session::VortexSession::empty(),
                                 );
@@ -710,8 +710,8 @@ fn differential_map_and_fixed_size_binary_flat_and_nested_vs_oracle() -> VortexR
                                     .ok_or_else(|| vortex_err!("Expected StructArray"))?;
                                 rbs.push(RecordBatch::from(st.clone()));
                             }
-                            WorkerProgress::Done => break,
-                            WorkerProgress::Blocked(_) | WorkerProgress::Yield => {
+                            ScanWorkerProgress::Done => break,
+                            ScanWorkerProgress::Blocked(_) | ScanWorkerProgress::Yield => {
                                 let _ = ParquetIoPump::pump_in_memory(&scheduler, &file_bytes);
                             }
                         }

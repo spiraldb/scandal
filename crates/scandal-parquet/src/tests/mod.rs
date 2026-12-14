@@ -1,9 +1,9 @@
-mod layout_reuse;
 mod nested;
 #[cfg(feature = "probe")]
 mod parquet_sorted_probe_e2e;
 mod partial_satisfaction_e2e;
 mod prop_parquet_dremel;
+mod snapshot_reuse;
 
 use std::future::Future;
 use std::sync::Arc;
@@ -33,10 +33,10 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use scandal::compile::ScanProgram;
 use scandal::io::{ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
-use scandal::operator::scan::{Scan, ScanOrder, WorkerProgress};
+use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
 use scandal::plan::{
     AggRequest, ColMask, CompareOperator, FieldId, FieldMask, FieldMaskOps, FloatOrder,
-    IndexEvidence, MetadataRequest, NodeIo, Plan, ReadPreview, RowSequence, RowSet,
+    IndexEvidence, IoCx, MetadataRequest, PartitionSequence, Plan, ReadPreview, RowSet,
     ScalarCompareMode, SecondaryIndex, SeekGranularity, ValueBound, ZoneSelection, ZoneSource,
     bound,
 };
@@ -134,7 +134,7 @@ fn two_phase_metadata_prunes_row_groups_and_skips_unneeded_page_indexes() -> Vor
     let program = ScanProgram::compile(&root_dt, Some(pred), proj_cols.clone())?;
 
     let loader = ParquetMetadataLoader::new(obj_id, file_len).with_tail_prefetch(0);
-    let mut node_io = NodeIo::new(&scope, &mut io_sess);
+    let mut node_io = IoCx::new(&scope, &mut io_sess);
     let ((meta, _map, surviving), _gets, _bytes) = run_sans_io(
         &scheduler,
         &file_bytes,
@@ -441,7 +441,7 @@ fn bloom_filter_1rtt_and_2rtt_arrow_sbbf_and_signed_zero_pruning() -> VortexResu
 
     // `tiny == 25` sits INSIDE min..max `[10, 30]`, so min/max CANNOT prune it — ONLY 2-RTT `ArrowSbbf` prunes it!
     let eq_absent = bound::eq(bound::col("tiny", root_dt.clone()), bound::lit(25_i8));
-    let mut node_io = NodeIo::new(&scope, &mut io_sess);
+    let mut node_io = IoCx::new(&scope, &mut io_sess);
     let (answer, gets, _) = run_sans_io(
         &scheduler,
         &file_bytes,
@@ -464,7 +464,7 @@ fn bloom_filter_1rtt_and_2rtt_arrow_sbbf_and_signed_zero_pruning() -> VortexResu
         bound::col("flt", root_dt),
         bound::lit(0.0_f64),
     );
-    let mut node_io2 = NodeIo::new(&scope, &mut io_sess);
+    let mut node_io2 = IoCx::new(&scope, &mut io_sess);
     let (answer, gets, _) = run_sans_io(
         &scheduler,
         &file_bytes,
@@ -590,8 +590,8 @@ fn r18_dict_gate_zero_codes_io_and_eager_special_encodings() -> VortexResult<()>
         fields.preview_reads(FieldId(0), data.estimated_physical_rows(), &rows),
         Some(ReadPreview::Estimate(reads)) if !reads.is_empty()
     ));
-    assert!(fields.resident_field(FieldId(0)).is_none());
-    let all_fields = fields.fields(&[FieldMask::All])?;
+    assert!(fields.resident_field_plan(FieldId(0)).is_none());
+    let all_fields = fields.field_plans(&[FieldMask::All])?;
 
     // Field 0 (`pure_dict`) MUST be `Plan::Dict`, and decoding `values` alone reads ONLY the dict page (< data_page_offset)!
     let Plan::Dict { values, codes, .. } = all_fields[0].1.as_ref() else {
@@ -639,14 +639,14 @@ fn r18_dict_gate_zero_codes_io_and_eager_special_encodings() -> VortexResult<()>
         let mut all_done = true;
         for w in &mut workers {
             match w.step()? {
-                WorkerProgress::Batch(arr) => {
+                ScanWorkerProgress::Batch(arr) => {
                     emitted_rows += arr.len();
                     all_done = false;
                 }
-                WorkerProgress::Blocked(_) | WorkerProgress::Yield => {
+                ScanWorkerProgress::Blocked(_) | ScanWorkerProgress::Yield => {
                     all_done = false;
                 }
-                WorkerProgress::Done => {}
+                ScanWorkerProgress::Done => {}
             }
         }
         let _ = ParquetIoPump::pump_in_memory(&scheduler, &file_bytes);
@@ -705,9 +705,9 @@ fn eager_int96_timestamp_decode() -> VortexResult<()> {
     let mut total = 0usize;
     for _ in 0..16 {
         match worker.step()? {
-            WorkerProgress::Batch(arr) => total += arr.len(),
-            WorkerProgress::Done => break,
-            WorkerProgress::Blocked(_) | WorkerProgress::Yield => {
+            ScanWorkerProgress::Batch(arr) => total += arr.len(),
+            ScanWorkerProgress::Done => break,
+            ScanWorkerProgress::Blocked(_) | ScanWorkerProgress::Yield => {
                 let _ = ParquetIoPump::pump_in_memory(&scheduler, &file_bytes);
             }
         }
@@ -921,7 +921,7 @@ fn scoped_elementary_zones_proof_cache_and_page_range_coalescing() -> VortexResu
     );
     let scope = scheduler.scope();
     let mut session_io = scope.session();
-    let mut io = NodeIo::new(&scope, &mut session_io);
+    let mut io = IoCx::new(&scope, &mut session_io);
     let one = ZoneSelection::all(1);
     let (full, _, _) = run_sans_io(
         &scheduler,
@@ -982,9 +982,9 @@ fn scoped_elementary_zones_proof_cache_and_page_range_coalescing() -> VortexResu
     else {
         vortex_bail!("Expected exact plain page preview");
     };
-    assert!(fields.resident_field(FieldId(0)).is_none());
+    assert!(fields.resident_field_plan(FieldId(0)).is_none());
     let masks = FieldMaskOps::from_field_indices(fields.dtype(), &[0]);
-    let selected = fields.fields(&masks)?;
+    let selected = fields.field_plans(&masks)?;
     let Plan::Leaf(leaf) = selected[0].1.as_ref() else {
         vortex_bail!("Expected flat key leaf");
     };
@@ -1101,14 +1101,14 @@ fn parquet_cache_identity_distinct_across_row_groups_windows_and_versions() -> V
 
     fn collect_window_plans(plan: &Arc<Plan>, out: &mut Vec<Arc<Plan>>) -> VortexResult<()> {
         match plan.as_ref() {
-            Plan::RowSequence(RowSequence::Stored(children)) => {
+            Plan::Concat(PartitionSequence::Stored(children)) => {
                 for child in children {
                     collect_window_plans(child, out)?;
                 }
             }
-            Plan::RowSequence(RowSequence::OnDemand(seq)) => {
+            Plan::Concat(PartitionSequence::OnDemand(seq)) => {
                 for idx in 0..seq.partition_count() {
-                    let child = seq.materialize(idx, None)?;
+                    let child = seq.partition_plan(idx, None)?;
                     collect_window_plans(&child, out)?;
                 }
             }

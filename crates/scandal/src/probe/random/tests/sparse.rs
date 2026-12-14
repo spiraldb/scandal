@@ -8,7 +8,7 @@ use vortex_array::arrays::{PrimitiveArray, StructArray};
 use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
 use vortex_error::{VortexResult, vortex_bail};
 
-use crate::format::LayoutDemand;
+use crate::format::SubtreeDemand;
 use crate::plan::{PartitionRowIndex, PartitionSource, Plan, RowSet};
 use crate::probe::random::{RandomProbe, RandomProbeProgress, RandomProbeWave, RowAddress};
 use crate::scan::worker::WORKER_SESSION;
@@ -39,7 +39,7 @@ impl PartitionSource for SparseSource {
         &DTYPE
     }
 
-    fn materialize(&self, idx: usize, _: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
+    fn partition_plan(&self, idx: usize, _: Option<&SubtreeDemand>) -> VortexResult<Arc<Plan>> {
         self.opens.fetch_add(1, Ordering::Relaxed);
         match idx {
             0 | LAST => {
@@ -75,7 +75,7 @@ impl PartitionRowIndex for SparseSource {
         self.partition_count() as u64 * 4
     }
 
-    fn child_row_range(&self, idx: usize) -> Range<u64> {
+    fn partition_row_range(&self, idx: usize) -> Range<u64> {
         assert!(self.lookups.fetch_add(1, Ordering::Relaxed) < 200);
         let start = idx as u64 * 4;
         start..start + 4

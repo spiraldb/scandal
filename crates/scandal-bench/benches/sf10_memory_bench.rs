@@ -48,12 +48,12 @@ use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet::file::reader::{FileReader, SerializedFileReader};
 use scandal::budget::SegmentBudget;
-use scandal::format::{FileFormat, LayoutHints};
+use scandal::format::{FileFormat, ScanHints};
 use scandal::host::LocalFileDriver;
 use scandal::io::{CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder};
-use scandal::plan::{ColMask, FieldId, NodeIo, Plan, and_collect, col, gt_eq, lit, lt, lt_eq};
+use scandal::plan::{ColMask, FieldId, IoCx, Plan, and_collect, col, gt_eq, lit, lt, lt_eq};
 use scandal_bench::compat::PartitionStream;
 use scandal_bench::open::open_planned;
 use scandal_datafusion::{
@@ -1003,9 +1003,9 @@ async fn run_direct_segment_budget_suite(
                 } else {
                     Arc::new(scandal_vortex::VortexFormat::new(vx_session.clone()))
                 };
-                let request = request.with_hints(LayoutHints {
+                let request = request.with_hints(ScanHints {
                     target_morsel_rows: Some(65_536),
-                    ..LayoutHints::default()
+                    ..ScanHints::default()
                 });
 
                 let mut child_plans: Vec<Arc<Plan>> = Vec::with_capacity(obj_ids.len());
@@ -1015,7 +1015,7 @@ async fn run_direct_segment_budget_suite(
                         .ok_or("lineitem file is not registered")?;
                     let scope = scheduler.scope();
                     let mut sess_io = scope.session();
-                    let mut node_io = NodeIo::new(&scope, &mut sess_io);
+                    let mut node_io = IoCx::new(&scope, &mut sess_io);
                     let (_node, p, _) = drive_with_io_pump(
                         open_planned(
                             vx_session,

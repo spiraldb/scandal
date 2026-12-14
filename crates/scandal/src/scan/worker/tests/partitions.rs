@@ -19,7 +19,7 @@ impl PartitionSource for VirtualManifest {
     fn dtype(&self) -> &DType {
         &self.dtype
     }
-    fn materialize(&self, idx: usize, _: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
+    fn partition_plan(&self, idx: usize, _: Option<&SubtreeDemand>) -> VortexResult<Arc<Plan>> {
         self.materializations.fetch_add(1, Ordering::Relaxed);
         if idx != 0 {
             return Err(vortex_error::vortex_err!(
@@ -35,7 +35,7 @@ impl PartitionRowIndex for VirtualManifest {
         self.directories as u64
     }
 
-    fn child_row_range(&self, idx: usize) -> Range<u64> {
+    fn partition_row_range(&self, idx: usize) -> Range<u64> {
         idx as u64..idx as u64 + 1
     }
 }
@@ -95,16 +95,16 @@ fn discovery_opens_a_file_before_enumerating_sibling_directories() -> VortexResu
         ScanOrder::WorkerOrdered,
     )?
     .with_row_limit(1)
-    .with_options(ScanOptions::new().with_max_active_files_per_scan(1))
+    .with_options(ScanOptions::new().with_max_expansion_permits_per_scan(1))
     .start();
     let mut first = scan.worker();
     let mut second = scan.worker();
-    assert!(matches!(first.step()?, WorkerProgress::Blocked(_)));
-    assert!(matches!(second.step()?, WorkerProgress::Blocked(_)));
+    assert!(matches!(first.step()?, ScanWorkerProgress::Blocked(_)));
+    assert!(matches!(second.step()?, ScanWorkerProgress::Blocked(_)));
     let mut reads = vec![];
     assert_eq!(scheduler.take_reads(4, &mut reads), 1);
     assert_eq!(manifest.materializations.load(Ordering::Relaxed), 1);
-    assert_eq!(scan.resource_snapshot().active_file_permits, 1);
+    assert_eq!(scan.resource_snapshot().active_expansion_permits, 1);
     scan.cancel();
     scheduler.complete(
         reads[0].id,
@@ -126,7 +126,7 @@ struct SparseTail {
 
 #[cfg(target_pointer_width = "64")]
 impl PartitionSource for SparseTail {
-    fn may_open_files(&self) -> bool {
+    fn may_need_expansion_permit(&self) -> bool {
         self.files
     }
 
@@ -142,13 +142,13 @@ impl PartitionSource for SparseTail {
         &self.dtype
     }
 
-    fn materialize(&self, index: usize, _: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
+    fn partition_plan(&self, index: usize, _: Option<&SubtreeDemand>) -> VortexResult<Arc<Plan>> {
         let (value, _, _, _) = TrackingLeaf::new(
             PrimitiveArray::from_iter([i64::try_from(index).unwrap()]).into_array(),
         );
         Ok(Arc::new(Plan::Struct {
             row_count: 1,
-            fields: Arc::new(VecFieldTable {
+            fields: Arc::new(VecFieldSource {
                 dtype: self.dtype.clone(),
                 cols: vec![value],
             }),
@@ -162,7 +162,7 @@ impl PartitionRowIndex for SparseTail {
         self.partition_count() as u64
     }
 
-    fn child_row_range(&self, index: usize) -> Range<u64> {
+    fn partition_row_range(&self, index: usize) -> Range<u64> {
         assert!(
             self.probes.fetch_add(1, Ordering::Relaxed) < 100,
             "walked skipped children"
@@ -205,7 +205,7 @@ fn singleton_survivor_seeks_directly_to_virtual_tail() -> VortexResult<()> {
             Arc::clone(&scheduler),
             order,
         )?
-        .with_options(ScanOptions::new().with_max_active_files_per_scan(1))
+        .with_options(ScanOptions::new().with_max_expansion_permits_per_scan(1))
         .start();
         assert_eq!(
             drain_scan_i64(&scan, &scheduler)?,
@@ -229,7 +229,7 @@ impl PartitionSource for NestedPartitions {
     fn dtype(&self) -> &DType {
         self.0.dtype()
     }
-    fn materialize(&self, index: usize, _: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
+    fn partition_plan(&self, index: usize, _: Option<&SubtreeDemand>) -> VortexResult<Arc<Plan>> {
         if self.1 && index == 0 {
             return Ok(Arc::new(Plan::Empty {
                 dtype: self.dtype().clone(),
@@ -245,7 +245,7 @@ impl PartitionRowIndex for NestedPartitions {
         4
     }
 
-    fn child_row_range(&self, index: usize) -> Range<u64> {
+    fn partition_row_range(&self, index: usize) -> Range<u64> {
         let start = index as u64 * 2;
         start..start + 2
     }
@@ -263,12 +263,15 @@ fn nested_filter_dependencies_survive_on_demand_partitioning() -> VortexResult<(
     );
     let stored = Plan::try_from_partitions(
         parts.dtype().clone(),
-        vec![parts.materialize(0, None)?, parts.materialize(1, None)?],
+        vec![
+            parts.partition_plan(0, None)?,
+            parts.partition_plan(1, None)?,
+        ],
     )?;
     for x in [stored, Plan::from_partition_source(parts)] {
         let input = Arc::new(Plan::Struct {
             row_count: 4,
-            fields: Arc::new(VecFieldTable {
+            fields: Arc::new(VecFieldSource {
                 dtype: dtype.clone(),
                 cols: vec![x],
             }),
@@ -303,7 +306,7 @@ fn projected_field_cannot_compact_away_parent_positions() -> VortexResult<()> {
     );
     let input = Arc::new(Plan::Struct {
         row_count: 4,
-        fields: Arc::new(VecFieldTable {
+        fields: Arc::new(VecFieldSource {
             dtype: dtype.clone(),
             cols: vec![Plan::from_partition_source(parts)],
         }),
@@ -357,7 +360,7 @@ fn zero_prefetch_grant_skips_unrequested_list_elements() -> VortexResult<()> {
     });
     let data = Arc::new(Plan::Struct {
         row_count: 2,
-        fields: Arc::new(VecFieldTable {
+        fields: Arc::new(VecFieldSource {
             dtype: dtype.clone(),
             cols: vec![items],
         }),
@@ -377,9 +380,9 @@ fn zero_prefetch_grant_skips_unrequested_list_elements() -> VortexResult<()> {
     let mut reads = Vec::new();
     for _ in 0..32 {
         match worker.step()? {
-            WorkerProgress::Batch(batch) => rows += batch.len(),
-            WorkerProgress::Yield => {}
-            WorkerProgress::Blocked(_) => {
+            ScanWorkerProgress::Batch(batch) => rows += batch.len(),
+            ScanWorkerProgress::Yield => {}
+            ScanWorkerProgress::Blocked(_) => {
                 scheduler.take_reads(8, &mut reads);
                 for read in reads.drain(..) {
                     assert_eq!(parts.materializations.load(Ordering::Relaxed), 0);
@@ -392,7 +395,7 @@ fn zero_prefetch_grant_skips_unrequested_list_elements() -> VortexResult<()> {
                     );
                 }
             }
-            WorkerProgress::Done => {
+            ScanWorkerProgress::Done => {
                 assert_eq!(rows, 1);
                 assert_eq!(decoded.load(Ordering::Relaxed), 1);
                 return Ok(());
@@ -406,8 +409,8 @@ fn zero_prefetch_grant_skips_unrequested_list_elements() -> VortexResult<()> {
 struct Manifest(Arc<Plan>);
 
 impl LazyNode for Manifest {
-    fn layout(&self) -> crate::plan::LazyLayout<'_> {
-        crate::plan::LazyLayout::Directory
+    fn expansion_scope(&self) -> crate::plan::ExpansionScope {
+        crate::plan::ExpansionScope::Container
     }
 
     fn estimated_physical_rows(&self) -> u64 {
@@ -419,7 +422,7 @@ impl LazyNode for Manifest {
     fn expand<'a>(
         &'a self,
         _: &'a ExpansionRequest,
-        _: &'a mut NodeIo<'_>,
+        _: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         ready(Ok(self.0.clone())).boxed()
     }
@@ -457,16 +460,16 @@ fn a_manifest_permit_cannot_open_every_file_in_a_directory() -> VortexResult<()>
         Arc::clone(&scheduler),
         ScanOrder::Unordered,
     )?
-    .with_options(ScanOptions::new().with_max_active_files_per_scan(1))
+    .with_options(ScanOptions::new().with_max_expansion_permits_per_scan(1))
     .with_expected_workers(2)
     .start();
     let mut workers = [scan.worker(), scan.worker()];
     for worker in &mut workers {
-        assert!(matches!(worker.step()?, WorkerProgress::Blocked(_)));
+        assert!(matches!(worker.step()?, ScanWorkerProgress::Blocked(_)));
     }
     let mut reads = Vec::new();
     scheduler.take_reads(4, &mut reads);
     assert_eq!(reads.len(), 1);
-    assert_eq!(scan.resource_snapshot().active_file_permits, 1);
+    assert_eq!(scan.resource_snapshot().active_expansion_permits, 1);
     Ok(())
 }

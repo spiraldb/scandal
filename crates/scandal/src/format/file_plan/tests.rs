@@ -11,14 +11,14 @@ use vortex_error::VortexResult;
 
 use super::ExpandedFile;
 use crate::compile::EvidenceEvaluator;
-use crate::format::{ExpansionRequest, LayoutRequirements, ZoneAnswers, ZoneGrain};
+use crate::format::{ExpansionRequest, ScanRequirements, ZoneAnswers, ZoneGrain};
 use crate::io::{IoLimits, IoScheduler};
 use crate::operator::scan::ScanRequest;
 use crate::plan::{
-    AggRequest, ConstantLeaf, EvidenceView, FieldId, LazyLayout, LazyNode, MetadataRequest, NodeIo,
-    Plan, RowSet, SchemaProjection,
+    AggRequest, ConstantLeaf, EvidenceView, FieldId, IoCx, LazyNode, MetadataRequest, Plan, RowSet,
+    SchemaProjection,
 };
-use crate::scan::{Scan, ScanOrder, WorkerProgress};
+use crate::scan::{Scan, ScanOrder, ScanWorkerProgress};
 use crate::split::{ResolvedDeleteSource, WindowedPlan};
 
 const KEY: DType = DType::Primitive(PType::I64, Nullability::NonNullable);
@@ -30,8 +30,8 @@ struct Footer {
 }
 
 impl LazyNode for Footer {
-    fn layout(&self) -> LazyLayout<'_> {
-        LazyLayout::Opaque
+    fn accepts_root_deletes(&self) -> bool {
+        true
     }
 
     fn estimated_physical_rows(&self) -> u64 {
@@ -69,7 +69,7 @@ impl LazyNode for Footer {
     fn expand<'a>(
         &'a self,
         _: &'a ExpansionRequest,
-        _: &'a mut NodeIo<'_>,
+        _: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         unreachable!("metadata lookup and projection must never open a file")
     }
@@ -77,10 +77,10 @@ impl LazyNode for Footer {
 
 fn build_request(dtype: &DType, positional: bool) -> ScanRequest {
     ScanRequest::new(None, crate::plan::Emit::project_all(dtype)).with_requirements(
-        LayoutRequirements {
+        ScanRequirements {
             row_address: positional,
             finest_zones: vec![FieldId(0)],
-            ..LayoutRequirements::default()
+            ..ScanRequirements::default()
         },
     )
 }
@@ -113,7 +113,7 @@ fn file_answers_stay_with_the_original_rows_and_execution_visits_only_data() -> 
     assert!(plan.has_membership_index(FieldId(0)));
     assert!(plan.exact_summary(&AggRequest::row_count()).is_none());
     assert!(!plan.has_lazy_nodes());
-    assert!(!plan.needs_file_permit());
+    assert!(!plan.needs_expansion_permit());
     assert_eq!(plan.work_units(), 2);
     let mut splitter = Scan::splitter(Arc::clone(&plan), 2).with_child_sources(["first", "second"]);
     let crate::split::SplitterProgress::Done(splits) = splitter.step()? else {
@@ -142,9 +142,9 @@ fn file_answers_stay_with_the_original_rows_and_execution_visits_only_data() -> 
     let mut count = 0;
     loop {
         match worker.step()? {
-            WorkerProgress::Batch(batch) => count += batch.len(),
-            WorkerProgress::Yield | WorkerProgress::Blocked(_) => {}
-            WorkerProgress::Done => break,
+            ScanWorkerProgress::Batch(batch) => count += batch.len(),
+            ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => {}
+            ScanWorkerProgress::Done => break,
         }
     }
     assert_eq!(count, 4);
@@ -169,12 +169,12 @@ fn mismatched_domains_external_deletes_and_malformed_tables_decline() {
         .for_expansion(session);
     let short = ConstantLeaf::new(Scalar::from(1_i64), 3).into_plan();
     let wrong_type = ConstantLeaf::new(Scalar::from(1_u64), 4).into_plan();
-    for (data, query) in [
+    for (data, request) in [
         (short, &request),
         (wrong_type, &request),
         (rows(), &deleted),
     ] {
-        let plan = ExpandedFile::new(Arc::clone(&data)).with_file_zones(query, || footer(KEY));
+        let plan = ExpandedFile::new(Arc::clone(&data)).with_file_zones(request, || footer(KEY));
         assert!(Arc::ptr_eq(&plan.plan, &data));
     }
     let questions = [MetadataRequest::Exact(AggRequest::root(
@@ -217,7 +217,7 @@ fn projection_rebinds_only_unchanged_columns_and_preserves_real_opens() -> Vorte
         .with_file_zones(&request, || footer(physical.clone()))
         .plan;
     let projected = projection.apply_file(&plan, &request)?;
-    assert!(projected.needs_file_permit());
+    assert!(projected.needs_expansion_permit());
     assert!(projected.has_membership_index(FieldId(1)));
     assert!(!projected.has_membership_index(FieldId(0)));
     let questions = [MetadataRequest::top_field(

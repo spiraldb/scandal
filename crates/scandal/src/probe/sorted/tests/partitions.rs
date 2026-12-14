@@ -12,12 +12,12 @@ use vortex_error::{VortexResult, vortex_err};
 use vortex_temporal::datetime::{Date, TimeUnit};
 
 use super::{SortedLeaf, TwoColTable, drive_probe};
-use crate::format::LayoutDemand;
+use crate::format::SubtreeDemand;
 use crate::host::MemoryObjectDriver;
 use crate::io::{IoLimits, IoScheduler};
 use crate::kernel::{SortOrder, ZoneKeySpan};
 use crate::plan::{
-    ColMask, ConstantLeaf, DeleteSource, FieldId, NodeIo, PartitionRowIndex, PartitionSource, Plan,
+    ColMask, ConstantLeaf, DeleteSource, FieldId, IoCx, PartitionRowIndex, PartitionSource, Plan,
     RowSet, ShareId,
 };
 use crate::probe::sorted::{MatchMode, SortedProbe, SortedProbeOrderMode, SortedProbeProgress};
@@ -58,7 +58,7 @@ impl PartitionSource for Pairs {
         &DTYPE
     }
 
-    fn materialize(&self, idx: usize, _: Option<&LayoutDemand>) -> VortexResult<Arc<Plan>> {
+    fn partition_plan(&self, idx: usize, _: Option<&SubtreeDemand>) -> VortexResult<Arc<Plan>> {
         self.0[idx]
             .as_ref()
             .map(Arc::clone)
@@ -71,7 +71,7 @@ impl PartitionRowIndex for Pairs {
         self.partition_count() as u64 * 2
     }
 
-    fn child_row_range(&self, idx: usize) -> Range<u64> {
+    fn partition_row_range(&self, idx: usize) -> Range<u64> {
         let start = idx as u64 * 2;
         start..start + 2
     }
@@ -146,7 +146,7 @@ impl DeleteSource for Unresolved {
     fn fetch_deleted<'a>(
         &'a self,
         _: &'a RowSet,
-        _: &'a mut NodeIo<'_>,
+        _: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<RowSet>> {
         unreachable!("opening a sorted probe cannot issue delete I/O")
     }

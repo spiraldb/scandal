@@ -3,7 +3,7 @@ use super::*;
 const CAPACITY: WorkerCapacity = WorkerCapacity {
     fair_share_bytes: 1 << 21,
     headroom_bytes: 1 << 21,
-    file_slots: 4,
+    expansion_slots: 4,
 };
 const QUERY: TraversalConstraints = TraversalConstraints {
     prefix: false,
@@ -26,40 +26,43 @@ fn pending(bytes: usize) -> PipelineOccupancy {
 #[test]
 fn first_ready_can_progress_under_memory_pressure_without_another_open() {
     let mut scheduler = WorkerScheduler::default();
-    let pending_opens = PipelineOccupancy {
-        pending_opens: 1,
-        pending_metadata_opens: 1,
+    let pending_expansions = PipelineOccupancy {
+        pending_expansions: 1,
+        pending_metadata_loads: 1,
         ..pending(MIN_PENDING_BYTES)
     };
-    let turn = scheduler.begin(pending_opens);
+    let turn = scheduler.begin(pending_expansions);
     let choice = scheduler
         .choose(
             &turn,
-            pending_opens,
+            pending_expansions,
             QUERY,
             || WorkerCapacity {
                 fair_share_bytes: 0,
                 headroom_bytes: 0,
-                file_slots: 1,
+                expansion_slots: 1,
             },
             || panic!("priced payload during footer"),
         )
         .unwrap();
-    assert_eq!(choice.file, Err(SchedulingStopReason::FileCapacity));
+    assert_eq!(
+        choice.expansion,
+        Err(SchedulingStopReason::ExpansionCapacity)
+    );
     let limited = scheduler
         .choose(
             &turn,
-            pending_opens,
+            pending_expansions,
             QUERY,
             || WorkerCapacity {
                 fair_share_bytes: 0,
                 headroom_bytes: 0,
-                file_slots: 2,
+                expansion_slots: 2,
             },
             || panic!("priced payload during footer"),
         )
         .unwrap();
-    assert_eq!(limited.file, Err(SchedulingStopReason::Memory));
+    assert_eq!(limited.expansion, Err(SchedulingStopReason::Memory));
     assert_eq!(limited.purpose(ReadySubtree), Ok(FirstReady));
     assert_eq!(choice.purpose(ReadySubtree), Ok(FirstReady));
     scheduler.saw_payload = true;
@@ -133,8 +136,8 @@ fn a_footer_claim_can_reorder_contributions_even_before_payload_admission() {
     for pipeline in [
         pending(4096),
         PipelineOccupancy {
-            pending_opens: 1,
-            pending_metadata_opens: 1,
+            pending_expansions: 1,
+            pending_metadata_loads: 1,
             ..pending(4096)
         },
     ] {
@@ -154,8 +157,8 @@ fn pending_morsels_spend_the_task_window_while_opens_keep_their_own_allowance() 
     };
     let mut pipeline = pending(2 * MIN_PENDING_BYTES);
     pipeline.tasks.pending_count = 2;
-    pipeline.pending_opens = 1;
-    pipeline.pending_metadata_opens = 1;
+    pipeline.pending_expansions = 1;
+    pipeline.pending_metadata_loads = 1;
     let full = Err(SchedulingStopReason::Window);
     assert_eq!(
         scheduler.payload_window(pipeline, false, || true),
@@ -174,8 +177,8 @@ fn pending_morsels_spend_the_task_window_while_opens_keep_their_own_allowance() 
         Ok(Overlap)
     );
     // Replace the pending open with a private morsel continuation.
-    pipeline.pending_opens = 0;
-    pipeline.pending_metadata_opens = 0;
+    pipeline.pending_expansions = 0;
+    pipeline.pending_metadata_loads = 0;
     assert_eq!(scheduler.payload_window(pipeline, false, || false), full);
     // A completion changes readiness without retiring the task.
     pipeline.tasks.pending_count -= 1;
