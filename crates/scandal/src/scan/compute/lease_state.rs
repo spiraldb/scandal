@@ -131,6 +131,7 @@ impl DictValuesKey {
             Plan::Leaf(leaf) => Self::Leaf(PinnedArcKey::new(Arc::clone(leaf))),
             Plan::WithFileMetadata { data, .. }
             | Plan::Indexed { data, .. }
+            | Plan::Selected { data, .. }
             | Plan::Deleted { data, .. } => Self::from_values_plan(data),
             _ => Self::Plan(PinnedArcKey::new(Arc::clone(values))),
         }
@@ -433,6 +434,7 @@ impl LeaseState {
         match plan {
             Plan::WithFileMetadata { data, .. }
             | Plan::Indexed { data, .. }
+            | Plan::Selected { data, .. }
             | Plan::Deleted { data, .. } => self.collect_speculative_list_candidates_at_path(
                 blueprint, data, rows, masks, plan_path, is_root, out,
             ),
@@ -581,6 +583,7 @@ impl LeaseState {
             Plan::Leaf(_) | Plan::Nested(_) | Plan::Lazy(_) | Plan::Empty { .. } => Ok(false),
             Plan::WithFileMetadata { data, .. }
             | Plan::Indexed { data, .. }
+            | Plan::Selected { data, .. }
             | Plan::Deleted { data, .. } => self.has_ready_unresolved_lists_at_plan_path(
                 blueprint, data, rows, masks, plan_path, is_root, bufs,
             ),

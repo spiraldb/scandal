@@ -1203,6 +1203,35 @@ mod kv_cache_e2e_suite {
         assert_eq!(fix_v1.physical_gets.load(Ordering::Acquire), 0);
         assert_eq!(d1_warm_cols, d1_cols);
 
+        // Identical visible rows with query provenance cannot reuse a
+        // persisted result keyed by a stored delete mask, even after peeling.
+        for restriction in [
+            scandal::RowRestriction::Exclude(del_set_1.clone()),
+            scandal::RowRestriction::Include(RowSet::from_range(100..1_000)),
+        ] {
+            fix_v1.reset_counters();
+            let plan = Arc::new(Plan::Selected {
+                data: Arc::clone(&fix_v1.plan),
+                restriction,
+            });
+            assert!(plan.cache_identity().is_none());
+            let scan = Scan::builder_with_scheduler(
+                plan,
+                ScanSpec::new(Arc::clone(&bp)),
+                Arc::clone(&fix_v1.scheduler),
+                OrderMode::RowOrdered,
+            )?
+            .with_options(opts.clone())
+            .start();
+            let cols = collect_struct_cols_i64(
+                &run_scan_batches(&fix_v1, &scan).await?,
+                1,
+                &mut exec_ctx,
+            )?;
+            assert_eq!(cols, d1_cols);
+            assert!(fix_v1.col_gets(3) >= 1);
+        }
+
         // Changed delete mask `plan_del_2`: must NOT return stale `d1_cols`!
         let scan_d2 = Scan::builder_with_scheduler(
             plan_del_2,

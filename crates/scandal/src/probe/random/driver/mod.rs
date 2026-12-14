@@ -57,6 +57,8 @@ pub(super) struct ChunkDesc {
     pub(super) cached_col_bounds: CachedColBoundsMap,
     /// Cached in-memory delete set in chunk-local `0..chunk_rows` coordinates once resolved.
     pub(super) resolved_deleted: Option<RowSet>,
+    /// Query candidates in chunk coordinates, independent of delete resolution.
+    pub(super) candidates: Option<RowSet>,
 }
 
 /// Specification of logical key columns for `ProbeWave::Keys`.
@@ -741,6 +743,10 @@ impl Probe {
                     continue;
                 }
 
+                let cand_rows = match &chunk.candidates {
+                    Some(rows) => cand_rows.intersect(rows),
+                    None => cand_rows,
+                };
                 let live_cand_rows = match &chunk.resolved_deleted {
                     Some(del) => cand_rows.difference(del),
                     None => cand_rows,

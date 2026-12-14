@@ -1366,6 +1366,7 @@ fn count_plan_morsels(plan: &Plan) -> usize {
         }
         Plan::WithFileMetadata { data, .. }
         | Plan::Indexed { data, .. }
+        | Plan::Selected { data, .. }
         | Plan::Deleted { data, .. } => count_plan_morsels(data),
         _ => 1,
     }
@@ -1390,6 +1391,7 @@ fn collect_announce_reads(
         }
         Plan::WithFileMetadata { data, .. }
         | Plan::Indexed { data, .. }
+        | Plan::Selected { data, .. }
         | Plan::Deleted { data, .. } => {
             collect_announce_reads(data, cols, out)?;
         }

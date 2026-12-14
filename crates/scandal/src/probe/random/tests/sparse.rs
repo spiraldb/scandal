@@ -88,15 +88,19 @@ fn sibling_waves_reuse_the_group_and_preserve_nested_delete_origins() -> VortexR
         ..SparseSource::default()
     });
     let far = LAST as u64 * 4;
-    let mut probe = Probe::new(Arc::new(Plan::Deleted {
-        data: Plan::from_partition_source(source.clone()),
-        deletes: Arc::new(ResolvedDeleteSource::new(RowSet::from_range(far..far + 1))),
+    let mut probe = Probe::new(Arc::new(Plan::Selected {
+        data: Arc::new(Plan::Deleted {
+            data: Plan::from_partition_source(source.clone()),
+            deletes: Arc::new(ResolvedDeleteSource::new(RowSet::from_range(far..far + 1))),
+        }),
+        restriction: crate::RowRestriction::Include(RowSet::from_range(far..far + 4)),
     }));
     let mut ctx = ExecutionCtx::new(WORKER_SESSION.clone());
     for (start, survivor) in [(far, 1u32), (far + 2, 0)] {
         probe.push_wave(ProbeWave::from_row_ids(vec![
             RowAddress::global(start),
             RowAddress::global(start + 1),
+            RowAddress::global(8), // outside the restriction, its child would fail to open
         ]))?;
         let PointProbeProgress::Batch(batch) = probe.step()? else {
             panic!("expected a surviving row from each page");

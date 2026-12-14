@@ -11,11 +11,7 @@ pub(in crate::scan) enum DeleteAction {
 
 impl DeleteAction {
     pub(in crate::scan) fn choose(mask: PreloadedDeletes<'_>, live: &RowSet) -> Self {
-        match mask {
-            PreloadedDeletes::Included(keep) => Self::Keep(keep.intersect(live)),
-            PreloadedDeletes::Excluded(remove) => Self::Keep(live.difference(remove)),
-            PreloadedDeletes::Lazy => Self::Fetch,
-        }
+        mask.visible(live).map_or(Self::Fetch, Self::Keep)
     }
 }
 

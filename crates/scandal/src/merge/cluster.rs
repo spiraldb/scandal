@@ -97,6 +97,14 @@ impl ZoneClusterPlanner {
             Plan::WithFileMetadata { data, .. } | Plan::Indexed { data, .. } => {
                 Self::can_splice(data, rows)
             }
+            Plan::Selected { data, restriction } => {
+                restriction.validate(data).is_ok()
+                    && restriction
+                        .apply(&crate::RowSet::from_range(rows.clone()))
+                        .len()
+                        == rows.end - rows.start
+                    && Self::can_splice(data, rows)
+            }
             Plan::Deleted { data, deletes } => {
                 let visible = match deletes.preloaded() {
                     PreloadedDeletes::Excluded(mask) => !mask.overlaps_range(rows.clone()),

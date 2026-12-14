@@ -22,6 +22,7 @@ impl ReadGoal {
             Plan::Leaf(_) => false,
             Plan::WithFileMetadata { data, .. }
             | Plan::Indexed { data, .. }
+            | Plan::Selected { data, .. }
             | Plan::Deleted { data, .. } => visit(data, masks),
             Plan::Dict { codes, values, .. } => {
                 visit(codes, &[FieldMask::All]) || visit(values, masks)

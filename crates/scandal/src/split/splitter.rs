@@ -1,6 +1,6 @@
 //! Sans-IO distributed `Splitter` (`Split`, `SplitState`, `SplitProgress`, `Splitter`) (`DESIGN.md` §1).
 //!
-//! Expands only the minimal `Plan::{Lazy, RowSequence, Indexed, Deleted}` metadata hierarchy required
+//! Expands only the minimal `Plan::{Lazy, RowSequence, Indexed, Selected, Deleted}` metadata hierarchy required
 //! to produce `target_splits` load-balanced `Split`s through `IoScheduler`, skipping pruned
 //! files and zones via optional `Blueprint` and embedding `SplitDescriptor`s with pre-fetched
 //! footer bytes for 0-redundant-GET remote execution.
@@ -18,8 +18,8 @@ use crate::format::{ScanRequest, ScanSpec};
 use crate::io::{IoLimits, IoScheduler};
 use crate::kernel::RowSet;
 use crate::plan::{
-    AggRequest, DeleteSource, NodeTask, Plan, PreloadedDeletes, RowSequence, RowSpan,
-    SeekGranularity, SelectedPartition,
+    AggRequest, DeleteSource, NodeTask, Plan, PreloadedDeletes, RowRestriction, RowSequence,
+    RowSpan, SeekGranularity, SelectedPartition,
 };
 use crate::scan::OrderMode;
 use crate::sync::{WaitQueue, Waiter};
@@ -87,12 +87,60 @@ struct PlanSegment {
     plan: Arc<Plan>,
     pending_deletes: Option<Arc<dyn DeleteSource>>,
     deleted: Option<RowSet>,
+    restriction: Option<RowRestriction>,
     estimated_rows: u64,
 }
 
 impl PlanSegment {
-    fn has_deletes(&self) -> bool {
-        self.deleted.is_some() || self.pending_deletes.is_some()
+    fn has_restrictions(&self) -> bool {
+        self.restriction.is_some() || self.deleted.is_some() || self.pending_deletes.is_some()
+    }
+
+    fn live_rows(&self) -> RowSet {
+        let mut rows = RowSet::from_range(0..self.plan.row_count());
+        if let Some(restriction) = &self.restriction {
+            rows = restriction.apply(&rows);
+        }
+        if let Some(deleted) = &self.deleted {
+            rows = rows.difference(deleted);
+        }
+        rows
+    }
+
+    fn restrict(&mut self, restriction: RowRestriction) {
+        self.restriction = Some(match self.restriction.take() {
+            None => restriction,
+            Some(existing) => {
+                let domain = RowSet::from_range(0..self.plan.row_count());
+                RowRestriction::Include(restriction.apply(&existing.apply(&domain)))
+            }
+        });
+        self.estimated_rows = self.live_rows().len();
+    }
+
+    /// Each mask moves to the child's origin independently. Taking a complement
+    /// of the combined live rows would turn query pruning into stored deletes.
+    fn child(&self, span: RowSpan, plan: Arc<Plan>) -> Self {
+        let pending_deletes = self.pending_deletes.as_ref().map(|source| {
+            Arc::new(WindowedDeleteSource::new(Arc::clone(source), span.rows()))
+                as Arc<dyn DeleteSource>
+        });
+        let mut child = Self {
+            global_range: RowSpan::new(self.global_range.clone()).to_parent(span.rows()),
+            source_range: RowSpan::new(self.source_range.clone()).to_parent(span.rows()),
+            source_id: self.source_id.clone(),
+            plan,
+            pending_deletes,
+            deleted: self
+                .deleted
+                .as_ref()
+                .map(|d| span.local_selection(d))
+                .filter(|d| !d.is_empty()),
+            restriction: self.restriction.as_ref().map(|r| r.local(span)),
+            estimated_rows: span.row_count(),
+        };
+        child.estimated_rows = child.live_rows().len();
+        child
     }
 }
 
@@ -450,6 +498,7 @@ impl Splitter {
                     plan: child,
                     pending_deletes: None,
                     deleted: None,
+                    restriction: None,
                     estimated_rows: len,
                 }));
             }
@@ -465,6 +514,7 @@ impl Splitter {
                 plan: Arc::clone(root_plan),
                 pending_deletes: None,
                 deleted: None,
+                restriction: None,
                 estimated_rows: total,
             })],
             None,
@@ -547,7 +597,7 @@ impl Splitter {
                                 stats.pruned_rows.saturating_add(seg.estimated_rows);
                             continue;
                         }
-                        let bound = if seg.has_deletes() {
+                        let bound = if seg.has_restrictions() {
                             Arc::new(request.for_window(lazy.dtype()))
                         } else {
                             Arc::clone(request)
@@ -573,6 +623,21 @@ impl Splitter {
                                 |node, q, io_cx| node.expand(q, io_cx),
                             );
                             next.push(FrontierSlot::ExpandingLazy { seg, task });
+                        }
+                    }
+                    Plan::Selected { data, restriction } => {
+                        changed = true;
+                        restriction.validate(data)?;
+                        let before = seg.estimated_rows;
+                        seg.plan = Arc::clone(data);
+                        seg.restrict(restriction.clone());
+                        stats.pruned_rows = stats
+                            .pruned_rows
+                            .saturating_add(before.saturating_sub(seg.estimated_rows));
+                        if seg.estimated_rows == 0 {
+                            stats.segments_pruned += 1;
+                        } else {
+                            next.push(FrontierSlot::Unresolved(seg));
                         }
                     }
                     Plan::Deleted { data, deletes } => {
@@ -665,7 +730,7 @@ impl Splitter {
                             && (lazy_policy == LazyExpansion::MinimalHierarchy
                                 || !seq.may_open_files())
                             && !has_filters
-                            && !seg.has_deletes()
+                            && !seg.has_restrictions()
                             && seq.region_count() > target_splits
                         {
                             // Cut a large virtual sequence at physical child boundaries. The
@@ -687,10 +752,11 @@ impl Splitter {
                                     plan,
                                     pending_deletes: None,
                                     deleted: None,
+                                    restriction: None,
                                 }));
                             }
                         } else if seg.pending_deletes.is_none()
-                            && (seg.has_deletes() && matches!(seq, RowSequence::OnDemand(_))
+                            && (seg.has_restrictions() && matches!(seq, RowSequence::OnDemand(_))
                                 || Self::should_descend_sequence(
                                     &seg.plan,
                                     current_count,
@@ -702,11 +768,8 @@ impl Splitter {
                                 ))
                         {
                             changed = true;
-                            let mut live = RowSet::from_range(0..seq.row_count());
-                            if let Some(deleted) = &seg.deleted {
-                                live = live.difference(deleted);
-                            }
-                            let view = if seg.has_deletes() {
+                            let live = seg.live_rows();
+                            let view = if seg.has_restrictions() {
                                 request
                                     .for_window(seg.plan.dtype())
                                     .query_for(seg.plan.dtype())
@@ -771,7 +834,7 @@ impl Splitter {
             next.push(FrontierSlot::Ready(seg));
             return;
         };
-        let surviving = RowSet::from_range(0..data.row_count());
+        let surviving = seg.live_rows();
         let task = NodeTask::new(del_src, surviving, scheduler, |ds, surv, io_cx| {
             ds.fetch_deleted(surv, io_cx)
         });
@@ -827,7 +890,7 @@ impl Splitter {
                 Self::contains_unresolved_inner(data, has_filters, expand_lazy)
             }
             Plan::Lazy(_) => expand_lazy,
-            Plan::Deleted { .. } => true,
+            Plan::Selected { .. } | Plan::Deleted { .. } => true,
             Plan::Indexed { data, .. } => {
                 has_filters || Self::contains_unresolved_inner(data, has_filters, expand_lazy)
             }
@@ -847,24 +910,11 @@ impl Splitter {
         part: &SelectedPartition<'_>,
         out: &mut Vec<FrontierSlot>,
     ) {
-        let span = part.span;
-        let count = span.row_count();
-        let estimated_rows = part.rows.len();
-        let deleted =
-            (estimated_rows < count).then(|| RowSet::from_range(0..count).difference(&part.rows));
-        out.push(FrontierSlot::Unresolved(PlanSegment {
-            global_range: RowSpan::new(parent.global_range.clone()).to_parent(span.rows()),
-            source_range: if parent.source_id.is_some() {
-                RowSpan::new(parent.source_range.clone()).to_parent(span.rows())
-            } else {
-                0..count
-            },
-            source_id: parent.source_id.clone(),
-            plan: child,
-            pending_deletes: None,
-            deleted,
-            estimated_rows,
-        }));
+        let mut segment = parent.child(part.span, child);
+        if parent.source_id.is_none() {
+            segment.source_range = 0..part.span.row_count();
+        }
+        out.push(FrontierSlot::Unresolved(segment));
     }
 
     fn finish_lazy_segment(
@@ -877,7 +927,7 @@ impl Splitter {
         let new_rows = Self::require_extent(&expanded)?;
         if new_rows == 0 {
             stats.segments_pruned += 1;
-            stats.pruned_rows = stats.pruned_rows.saturating_add(orig_rows);
+            stats.pruned_rows = stats.pruned_rows.saturating_add(seg.estimated_rows);
             return Ok(None);
         }
         if new_rows != orig_rows {
@@ -892,7 +942,7 @@ impl Splitter {
             seg.source_id = Some(spec.identity.location);
         }
         seg.plan = expanded;
-        seg.estimated_rows = new_rows.saturating_sub(seg.deleted.as_ref().map_or(0, RowSet::len));
+        seg.estimated_rows = seg.live_rows().len();
         Ok(Some(seg))
     }
 
@@ -903,68 +953,38 @@ impl Splitter {
         next_slots: &mut Vec<FrontierSlot>,
         stats: &mut SplitterStats,
     ) -> VortexResult<()> {
-        let full_rows = data.row_count();
         let Some(runs) = runs_opt else {
-            // All zones survived!
             seg.plan = data;
             next_slots.push(FrontierSlot::Unresolved(seg));
             return Ok(());
         };
-        if runs.is_empty() {
-            stats.segments_pruned += 1;
-            stats.pruned_rows = stats.pruned_rows.saturating_add(full_rows);
-            return Ok(());
-        }
-        let live_total: u64 = runs.iter().map(|r| r.end.saturating_sub(r.start)).sum();
-        stats.pruned_rows = stats
-            .pruned_rows
-            .saturating_add(full_rows.saturating_sub(live_total));
-
-        // A lazy or opaque node cannot be sliced until expansion. Keep its
-        // original coordinate system and carry pruning as a physical mask.
+        let before = seg.estimated_rows;
+        let mut after = 0;
+        // A lazy or opaque node retains its original coordinate system.
         if Self::has_opaque_window(&data) {
-            let excluded = RowSet::from_range(0..full_rows).difference(&RowSet::from_ranges(runs));
-            let mask = seg
-                .deleted
-                .take()
-                .map_or_else(|| excluded.clone(), |old| old.union(&excluded));
-            seg.estimated_rows = full_rows.saturating_sub(mask.len());
-            if seg.estimated_rows > 0 {
-                seg.deleted = Some(mask);
-                seg.plan = data;
+            seg.plan = data;
+            seg.restrict(RowRestriction::Include(RowSet::from_ranges(runs)));
+            after = seg.estimated_rows;
+            if after > 0 {
                 next_slots.push(FrontierSlot::Unresolved(seg));
             }
-            return Ok(());
-        }
-
-        let global = RowSpan::new(seg.global_range);
-        let source = RowSpan::new(seg.source_range);
-        for r in runs {
-            let span = RowSpan::new(r.clone());
-            let sliced_plan = WindowedPlan::slice(&data, r.clone())?;
-            let sliced_pending_del = seg.pending_deletes.as_ref().map(|source| {
-                Arc::new(WindowedDeleteSource::new(Arc::clone(source), r.clone()))
-                    as Arc<dyn DeleteSource>
-            });
-            let sliced_del = seg
-                .deleted
-                .as_ref()
-                .map(|d| span.local_selection(d))
-                .filter(|d| !d.is_empty());
-            let est = span
-                .row_count()
-                .saturating_sub(sliced_del.as_ref().map_or(0, RowSet::len));
-            if est > 0 {
-                next_slots.push(FrontierSlot::Unresolved(PlanSegment {
-                    global_range: global.to_parent(span.rows()),
-                    source_range: source.to_parent(span.rows()),
-                    source_id: seg.source_id.clone(),
-                    plan: sliced_plan,
-                    pending_deletes: sliced_pending_del,
-                    deleted: sliced_del,
-                    estimated_rows: est,
-                }));
+        } else {
+            for range in runs {
+                let child = seg.child(
+                    RowSpan::new(range.clone()),
+                    WindowedPlan::slice(&data, range)?,
+                );
+                if child.estimated_rows > 0 {
+                    after += child.estimated_rows;
+                    next_slots.push(FrontierSlot::Unresolved(child));
+                }
             }
+        }
+        stats.pruned_rows = stats
+            .pruned_rows
+            .saturating_add(before.saturating_sub(after));
+        if after == 0 {
+            stats.segments_pruned += 1;
         }
         Ok(())
     }
@@ -987,22 +1007,21 @@ impl Splitter {
     ) -> Option<PlanSegment> {
         let total = data.row_count();
         let valid_domain = RowSet::from_range(0..total);
-        let previously_deleted = seg.deleted.as_ref().map_or(0, RowSet::len);
+        let before = seg.estimated_rows;
         let merged_del = match seg.deleted.take() {
             Some(prev) => prev.union(&mask.intersect(&valid_domain)),
             None => mask.intersect(&valid_domain),
         };
-        let del_count = merged_del.len();
+        seg.plan = data;
+        seg.deleted = (!merged_del.is_empty()).then_some(merged_del);
+        seg.estimated_rows = seg.live_rows().len();
         stats.deleted_rows = stats
             .deleted_rows
-            .saturating_add(del_count - previously_deleted);
-        if del_count >= total {
+            .saturating_add(before.saturating_sub(seg.estimated_rows));
+        if seg.estimated_rows == 0 {
             stats.segments_pruned += 1;
             return None;
         }
-        seg.plan = data;
-        seg.estimated_rows = total - del_count;
-        seg.deleted = (!merged_del.is_empty()).then_some(merged_del);
         Some(seg)
     }
 
@@ -1087,24 +1106,8 @@ impl Splitter {
             }
         }
 
-        // Attach any trailing indivisible remainder into the final split so `splits.len() <= target_splits`.
-        if !queue.is_empty() {
-            let tail_segs: Vec<PlanSegment> = queue.into_iter().collect();
-            let tail_rows: u64 = tail_segs.iter().map(|s| s.estimated_rows).sum();
-            if splits.len() < self.target_splits {
-                splits.push(Self::build_split_from_bucket(tail_segs, tail_rows)?);
-            } else if let Some(last) = splits.last_mut() {
-                let tail_split = Self::build_split_from_bucket(tail_segs, tail_rows)?;
-                last.row_range = last.row_range.start..tail_split.row_range.end;
-                last.estimated_rows += tail_split.estimated_rows;
-                let dtype = last.plan.dtype().clone();
-                last.plan = Plan::try_from_partitions(
-                    dtype,
-                    vec![Arc::clone(&last.plan), tail_split.plan],
-                )?;
-            }
-        }
-
+        // The final bucket drains every remaining segment, including indivisible inputs.
+        debug_assert!(queue.is_empty());
         Ok(splits)
     }
 
@@ -1112,6 +1115,7 @@ impl Splitter {
         match plan {
             Plan::Lazy(_) | Plan::Nested(_) => true,
             Plan::WithFileMetadata { data, .. }
+            | Plan::Selected { data, .. }
             | Plan::Deleted { data, .. }
             | Plan::Indexed { data, .. } => Self::has_opaque_window(data),
             Plan::Dict { codes, .. } => Self::has_opaque_window(codes),
@@ -1139,7 +1143,7 @@ impl Splitter {
             return Ok(true);
         }
         if let Plan::RowSequence(seq @ RowSequence::OnDemand(_)) = seg.plan.as_ref()
-            && seg.deleted.is_none()
+            && !seg.has_restrictions()
         {
             // An earlier source can leave a partially filled bucket. Cutting
             // at a child boundary is always legal. Only inspect the descriptor
@@ -1161,30 +1165,9 @@ impl Splitter {
         live_take: u64,
     ) -> VortexResult<(PlanSegment, PlanSegment)> {
         let total_phys = seg.plan.row_count();
-        let cut = match &seg.deleted {
-            None => live_take.min(total_phys),
-            Some(del) => find_physical_cut_for_live_rows(total_phys, del, live_take),
-        };
-
-        let global = RowSpan::new(seg.global_range);
-        let source = RowSpan::new(seg.source_range);
+        let cut = find_physical_cut_for_live_rows(total_phys, &seg.live_rows(), live_take);
         let slice = |span: RowSpan| -> VortexResult<PlanSegment> {
-            let deleted = seg
-                .deleted
-                .as_ref()
-                .map(|rows| span.local_selection(rows))
-                .filter(|rows| !rows.is_empty());
-            Ok(PlanSegment {
-                global_range: global.to_parent(span.rows()),
-                source_range: source.to_parent(span.rows()),
-                source_id: seg.source_id.clone(),
-                plan: WindowedPlan::slice(&seg.plan, span.rows())?,
-                pending_deletes: None,
-                estimated_rows: span
-                    .row_count()
-                    .saturating_sub(deleted.as_ref().map_or(0, RowSet::len)),
-                deleted,
-            })
+            Ok(seg.child(span, WindowedPlan::slice(&seg.plan, span.rows())?))
         };
         let left = slice(RowSpan::new(0..cut))?;
         let right = slice(RowSpan::new(cut..total_phys))?;
@@ -1200,7 +1183,18 @@ impl Splitter {
 
         let mut children: Vec<Arc<Plan>> = Vec::with_capacity(bucket.len());
 
+        let mut next = g_start;
         for seg in bucket {
+            if seg.global_range.start < next {
+                vortex_bail!("overlapping physical split segments")
+            }
+            if seg.global_range.start > next {
+                children.push(super::window::skipped_interval(
+                    seg.plan.dtype(),
+                    seg.global_range.start - next,
+                ));
+            }
+            next = seg.global_range.end;
             let node_plan = match seg.deleted {
                 Some(del) if !del.is_empty() => Arc::new(Plan::Deleted {
                     data: seg.plan,
@@ -1208,7 +1202,13 @@ impl Splitter {
                 }),
                 _ => seg.plan,
             };
-            children.push(node_plan);
+            children.push(match seg.restriction {
+                Some(restriction) => Arc::new(Plan::Selected {
+                    data: node_plan,
+                    restriction,
+                }),
+                None => node_plan,
+            });
         }
 
         let plan = if children.len() == 1
@@ -1222,6 +1222,9 @@ impl Splitter {
             Plan::try_from_partitions(dtype, children)?
         };
 
+        if plan.row_domain().exact_count() != Some(g_end - g_start) {
+            vortex_bail!("split data does not cover its physical range")
+        }
         Ok(Split {
             row_range: g_start..g_end,
             estimated_rows,
@@ -1230,11 +1233,10 @@ impl Splitter {
     }
 }
 
-fn find_physical_cut_for_live_rows(total_phys: u64, deleted: &RowSet, live_take: u64) -> u64 {
+fn find_physical_cut_for_live_rows(total_phys: u64, live_set: &RowSet, live_take: u64) -> u64 {
     if live_take == 0 {
         return 0;
     }
-    let live_set = RowSet::from_range(0..total_phys).difference(deleted);
     let mut rem = live_take;
     for run in live_set.to_runs_vec() {
         let r_len = run.end - run.start;

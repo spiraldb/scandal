@@ -84,8 +84,8 @@ use vortex_session::VortexSession;
 use vortex_session::registry::{CachedId, ReadContext};
 
 use crate::{
-    SelectionDeletes, VortexLayoutLowerer, VortexLazyTableFile, VortexLowerCx,
-    VortexLowererRegistry, VortexSharedState,
+    VortexLayoutLowerer, VortexLazyTableFile, VortexLowerCx, VortexLowererRegistry,
+    VortexSharedState, WindowSelection,
 };
 use scandal::ScanQuery;
 use scandal::compile::{Blueprint, EvidenceEvaluator, ZoneStats};
@@ -1638,7 +1638,7 @@ fn lazy_window_and_lazy_table_file_expand_query_late_pushdown() -> VortexResult<
                     .into_request(scandal::compile::EvidenceEvaluator::default_session())
                     .query_for(vxf.footer().dtype()),
                 None,
-                SelectionDeletes::KeepAll,
+                WindowSelection::All,
                 Arc::new(VortexSharedState::new()),
             )?;
         match plan.as_ref() {
@@ -1695,11 +1695,11 @@ fn lazy_window_and_lazy_table_file_expand_query_late_pushdown() -> VortexResult<
             reads.len()
         );
 
-        // 3. `Plan::Deleted` wrapping a `Plan::RowSequence` with `Emit::Aggregate([SUM(val)])` MUST
+        // 3. `Plan::Selected` wrapping a `Plan::RowSequence` with `Emit::Aggregate([SUM(val)])` MUST
         //    propagate `has_opaque_filters = true` on partial windows so custom zone summaries
-        //    never unsoundly fold deleted rows!
+        //    never unsoundly fold excluded rows!
         // Wrap `val` in `CustomZoneSummary` on an 80-chunk file where every chunk has exact mean
-        // (`sum % 8 == 0` when rows alternate 99, 101 -> mean 100), then delete row 0 (value 99)!
+        // (`sum % 8 == 0` when rows alternate 99, 101 -> mean 100), then exclude row 0 (value 99)!
         let alt_vals: Vec<i64> = (0..total_rows)
             .map(|i| if i % 2 == 0 { 99 } else { 101 })
             .collect();
@@ -1739,13 +1739,13 @@ fn lazy_window_and_lazy_table_file_expand_query_late_pushdown() -> VortexResult<
             )],
         )
         .into_layout();
-        let del_tel = Arc::new(CustomLowererTelemetry::default());
-        let mut del_reg = VortexLowererRegistry::with_builtins();
-        del_reg.register(Arc::new(CustomZoneSummaryLowerer::new(Arc::clone(
-            &del_tel,
+        let selection_telemetry = Arc::new(CustomLowererTelemetry::default());
+        let mut selection_registry = VortexLowererRegistry::with_builtins();
+        selection_registry.register(Arc::new(CustomZoneSummaryLowerer::new(Arc::clone(
+            &selection_telemetry,
         ))));
-        let del_obj = scheduler.register(ObjectSpec::new(
-            ObjectIdentity::unique("deleted-seq-agg"),
+        let selection_object = scheduler.register(ObjectSpec::new(
+            ObjectIdentity::unique("excluded-seq-agg"),
             8,
             None,
             Some(alt_bytes.len() as u64),
@@ -1757,36 +1757,36 @@ fn lazy_window_and_lazy_table_file_expand_query_late_pushdown() -> VortexResult<
                 SumV2.bind(NumericalAggregateOpts::default()),
             )],
         )));
-        // Delete row 0 (val = 99) -> chunk 0 has 7 surviving rows (sum = 701, NOT 700 = 7 * mean)!
-        let plan_del = Arc::new(Plan::Lazy(Arc::new(
+        // Exclude row 0 (val = 99) -> chunk 0 has 7 surviving rows (sum = 701, NOT 700 = 7 * mean)!
+        let selected_plan = Arc::new(Plan::Lazy(Arc::new(
             custom_file(
                 &custom_alt_root,
                 alt_vxf.footer().segment_map(),
-                &del_reg,
+                &selection_registry,
                 &session,
-                del_obj,
+                selection_object,
             )
             .with_row_filter(
                 None,
                 Selection::ExcludeByIndex(StrictSortedBuffer::try_new(Buffer::from_iter([0_u64]))?),
             ),
         )));
-        let (_, aggs_del, _) = run_scan_collect(
-            plan_del,
+        let (_, selected_aggs, _) = run_scan_collect(
+            selected_plan,
             Arc::clone(qplan_alt.blueprint()),
             Arc::clone(&scheduler),
             &alt_bytes,
         )?;
-        let expected_del_sum: i64 = alt_vals[1..].iter().sum();
+        let expected_sum: i64 = alt_vals[1..].iter().sum();
         assert_eq!(
-            aggs_del.ok_or_else(|| vortex_err!("missing deleted seq agg"))?[0],
-            Scalar::from(Some(expected_del_sum)),
-            "Plan::Deleted wrapping Plan::RowSequence must compute exact sum (not folded zone mean)!"
+            selected_aggs.ok_or_else(|| vortex_err!("missing excluded seq agg"))?[0],
+            Scalar::from(Some(expected_sum)),
+            "Plan::Selected wrapping Plan::RowSequence must compute exact sum (not folded zone mean)!"
         );
         assert_eq!(
-            del_tel.folded_agg_zones.load(Ordering::Relaxed),
+            selection_telemetry.folded_agg_zones.load(Ordering::Relaxed),
             0,
-            "Plan::Deleted must set has_opaque_filters=true and block zone aggregate folding!"
+            "Plan::Selected must set has_opaque_filters=true and block zone aggregate folding!"
         );
 
         // An actual bound query can revisit the same file with a different

@@ -82,6 +82,7 @@ pub(super) fn resolve_lists(
         Plan::Leaf(_) | Plan::Nested(_) | Plan::Lazy(_) | Plan::Empty { .. } => Ok(false),
         Plan::WithFileMetadata { data, .. }
         | Plan::Indexed { data, .. }
+        | Plan::Selected { data, .. }
         | Plan::Deleted { data, .. } => resolve_lists(
             state, runtime, data, rows, masks, plan_path, is_root, bufs, exec_ctx,
         ),

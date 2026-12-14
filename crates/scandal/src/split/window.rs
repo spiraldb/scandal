@@ -16,11 +16,55 @@ use vortex_error::{VortexResult, vortex_bail};
 
 use crate::io::{IoRequest, ObjectId};
 use crate::kernel::RowSet;
-use crate::plan::ListMapping;
 use crate::plan::{
     DeleteSource, EvalCx, FieldMask, FieldMaskOps, FieldTable, IoCx, KeySlice, LeafNode, Plan,
     PreloadedDeletes, ReadBuffers, RowSequence, RowSpan, SeekGranularity, SortOrder,
 };
+use crate::plan::{ListMapping, PartitionIndex, PartitionSource, ScanQuery};
+
+/// A hole in the physical domain of a distributed split. It must keep its
+/// extent for row addresses without retaining or opening the skipped child.
+#[derive(Debug)]
+struct SkippedRows {
+    dtype: DType,
+    count: u64,
+}
+
+impl PartitionSource for SkippedRows {
+    fn dtype(&self) -> &DType {
+        &self.dtype
+    }
+    fn region_count(&self) -> usize {
+        1
+    }
+    fn may_open_files(&self) -> bool {
+        false
+    }
+    fn positions(&self) -> Option<&dyn PartitionIndex> {
+        Some(self)
+    }
+    fn materialize(&self, _: usize, _: Option<&ScanQuery>) -> VortexResult<Arc<Plan>> {
+        Ok(Arc::new(Plan::Empty {
+            dtype: self.dtype.clone(),
+        }))
+    }
+}
+
+impl PartitionIndex for SkippedRows {
+    fn row_count(&self) -> u64 {
+        self.count
+    }
+    fn child_row_range(&self, _: usize) -> Range<u64> {
+        0..self.count
+    }
+}
+
+pub(super) fn skipped_interval(dtype: &DType, count: u64) -> Arc<Plan> {
+    Plan::from_partition_source(Arc::new(SkippedRows {
+        dtype: dtype.clone(),
+        count,
+    }))
+}
 
 /// Pre-resolved 0-I/O [`DeleteSource`] attached to `Split::plan` after coordinator delete resolution.
 #[derive(Clone, Debug)]
@@ -292,6 +336,13 @@ impl WindowedPlan {
             Plan::WithFileMetadata { data, .. } | Plan::Indexed { data, .. } => {
                 Self::slice(data, clamped)?
             }
+            Plan::Selected { data, restriction } => {
+                restriction.validate(data)?;
+                Arc::new(Plan::Selected {
+                    data: Self::slice(data, clamped.clone())?,
+                    restriction: restriction.local(RowSpan::new(clamped)),
+                })
+            }
             Plan::Deleted { data, deletes } => {
                 let sliced_data = Self::slice(data, clamped.clone())?;
                 match deletes.preloaded() {
@@ -423,6 +474,7 @@ impl WindowedPlan {
             Plan::Dict { codes, .. } => Self::seek_granularity(codes),
             Plan::WithFileMetadata { data, .. }
             | Plan::Indexed { data, .. }
+            | Plan::Selected { data, .. }
             | Plan::Deleted { data, .. } => Self::seek_granularity(data),
             Plan::RowSequence(seq @ RowSequence::OnDemand(_)) => {
                 if seq.region_count() > 0
@@ -520,6 +572,7 @@ impl WindowedPlan {
             }
             Plan::WithFileMetadata { data, .. }
             | Plan::Indexed { data, .. }
+            | Plan::Selected { data, .. }
             | Plan::Deleted { data, .. } => Self::visit_objects(data, found),
             // Resolving descriptors just to guess the source can open pruned
             // partitions. Discover object IDs after selecting children instead.

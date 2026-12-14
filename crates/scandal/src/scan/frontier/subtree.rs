@@ -61,6 +61,9 @@ pub(crate) struct SubtreeContext {
     pub(crate) position: SourcePosition,
     /// A physical child may have its own exact extent without covering the scan.
     pub(crate) partitioned: bool,
+    /// Persisted result keys cannot encode a query restriction, even when
+    /// this child happens to be fully selected.
+    pub(crate) query_restricted: bool,
     pub(crate) zone_rechecks: SmallVec<[ZoneRecheck; 1]>,
     /// A ranked span keeps its owner's row origin. Credit only zone starts
     /// within this particular subtree when a dynamic proof advances.
@@ -97,6 +100,7 @@ impl SubtreeContext {
             Plan::RowSequence(_)
             | Plan::WithFileMetadata { .. }
             | Plan::Indexed { .. }
+            | Plan::Selected { .. }
             | Plan::Deleted { .. } => return,
             Plan::Lazy(node)
                 if !root_deletes

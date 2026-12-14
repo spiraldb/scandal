@@ -7,7 +7,7 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use crate::kernel::key_span::Endpoint;
 use crate::kernel::{KeyRun, ProbeKey, SortOrder, ZoneGallop, ZoneKeySpan};
-use crate::plan::{Plan, PreloadedDeletes, RowSet, RowSpan};
+use crate::plan::{Plan, RowSet, RowSpan};
 
 /// Persistent cursor tracking the current zone index and global `seek_hint` across `SortedProbe` steps.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -35,6 +35,8 @@ pub struct SortedChunkPlan<K> {
     pub plan: Arc<Plan>,
     pub span: Option<ZoneKeySpan<K>>,
     pub preloaded_deleted: RowSet,
+    /// Query candidates in chunk coordinates, before stored deletes.
+    pub candidates: Option<RowSet>,
 }
 
 /// Persistent per-run state combining `ZoneGallop`, `FileCursor`, and chunk plans (`R9`).
@@ -62,7 +64,7 @@ impl<K: ProbeKey> SortedFileState<K> {
             .span()
             .ok_or_else(|| vortex_err!("sorted probes require exact physical row counts"))?;
         let mut chunks = Vec::new();
-        flatten_sorted_chunks(plan, file, None, &mut chunks)?;
+        flatten_sorted_chunks(plan, file, None, None, &mut chunks)?;
 
         let n = chunks.len();
         let mut file_state = Self {
@@ -227,37 +229,42 @@ fn flatten_sorted_chunks<K>(
     plan: &Arc<Plan>,
     file_span: RowSpan,
     visible: Option<RowSet>,
+    candidates: Option<RowSet>,
     out: &mut Vec<SortedChunkPlan<K>>,
 ) -> VortexResult<()> {
     match plan.as_ref() {
         Plan::Empty { .. } => {}
         Plan::WithFileMetadata { data, .. } | Plan::Indexed { data, .. } => {
-            flatten_sorted_chunks(data, file_span, visible, out)?;
+            flatten_sorted_chunks(data, file_span, visible, candidates, out)?;
+        }
+        Plan::Selected { data, restriction } => {
+            let count = restriction.validate(data)?;
+            let current = candidates.unwrap_or_else(|| RowSet::from_range(0..count));
+            let candidates = restriction.apply(&current);
+            if !candidates.is_empty() {
+                flatten_sorted_chunks(data, file_span, visible, Some(candidates), out)?;
+            }
         }
         Plan::Deleted { data, deletes } => {
-            let surviving = match deletes.preloaded() {
-                PreloadedDeletes::Excluded(mask) => visible
-                    .unwrap_or_else(|| RowSet::from_range(0..file_span.row_count()))
-                    .difference(mask),
-                PreloadedDeletes::Included(keep) => {
-                    visible.map_or_else(|| keep.clone(), |rows| rows.intersect(keep))
-                }
-                PreloadedDeletes::Lazy => {
-                    vortex_bail!("sorted probes require preloaded deletes")
-                }
+            let current = visible.unwrap_or_else(|| RowSet::from_range(0..file_span.row_count()));
+            let Some(surviving) = deletes.preloaded().visible(&current) else {
+                vortex_bail!("sorted probes require preloaded deletes")
             };
-            flatten_sorted_chunks(data, file_span, Some(surviving), out)?;
+            flatten_sorted_chunks(data, file_span, Some(surviving), candidates, out)?;
         }
         Plan::RowSequence(seq) => {
-            for i in 0..seq.region_count() {
-                let span = seq.partition_span(i)?;
-                let child = seq.materialize(i, None)?;
+            let all = RowSet::from_range(0..file_span.row_count());
+            for part in seq.selected(candidates.as_ref().unwrap_or(&all)) {
+                let part = part?;
+                let span = part.span;
+                let child = part.materialize(None)?;
                 if child.is_proven_empty() {
                     continue;
                 }
                 let child_file_span = RowSpan::new(file_span.to_parent(span.rows()));
                 let child_visible = visible.as_ref().map(|rows| span.local_selection(rows));
-                flatten_sorted_chunks(&child, child_file_span, child_visible, out)?;
+                let local = candidates.as_ref().map(|_| part.rows);
+                flatten_sorted_chunks(&child, child_file_span, child_visible, local, out)?;
             }
         }
         _ if file_span.row_count() > 0 => {
@@ -269,6 +276,7 @@ fn flatten_sorted_chunks<K>(
                 plan: Arc::clone(plan),
                 span: None,
                 preloaded_deleted,
+                candidates,
             });
         }
         _ => {}

@@ -45,7 +45,9 @@ impl Plan {
                 source: evidence.as_ref(),
             },
             Self::RowSequence(RowSequence::Stored(children)) => EvidenceView::Partitions(children),
-            Self::Deleted { data, .. } => EvidenceView::Restricted(data),
+            Self::Selected { data, .. } | Self::Deleted { data, .. } => {
+                EvidenceView::Restricted(data)
+            }
             Self::Empty { .. } => EvidenceView::Empty,
             _ => EvidenceView::Unavailable,
         }

@@ -71,7 +71,7 @@ impl Worker {
         // Deletes can only narrow the physical selection. Price the
         // underlying reads as an upper bound, but wait for visibility
         // before issuing any of them speculatively.
-        while let Plan::Deleted { data: child, .. } = data {
+        while let Plan::Selected { data: child, .. } | Plan::Deleted { data: child, .. } = data {
             can_overlap = false;
             data = child;
         }
@@ -218,6 +218,7 @@ impl Worker {
         match data {
             Plan::WithFileMetadata { data, .. }
             | Plan::Indexed { data, .. }
+            | Plan::Selected { data, .. }
             | Plan::Deleted { data, .. } => Self::leaf_row_elem_bytes(data, filter_cols),
             Plan::Dict { codes, .. } => Self::dtype_elem_bytes(&WindowedPlan::dtype(codes)),
             _ => match data.dtype() {

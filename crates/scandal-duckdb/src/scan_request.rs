@@ -6,7 +6,7 @@
 //! DuckDB pushes a projection (or aggregates, or an unnest) and a filter into the scan; `init_global`
 //! compiles them into one blueprint. The request derives pruning predicates from it. DuckDB
 //! also identifies columns whose statistics it needs for dynamic filters (top-N thresholds,
-//! join keys). A `file_row_number` filter becomes the request's deletes, in file rows.
+//! join keys). A `file_row_number` filter restricts physical rows in the file.
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -15,7 +15,6 @@ use scandal::format::{ScanNeeds, ScanSpec, ScanTuning};
 use scandal::kernel::RowSet;
 use scandal::plan::DynamicExprUpdates;
 use scandal::plan::FieldId;
-use scandal::split::ResolvedDeleteSource;
 use vortex::error::VortexExpect;
 use vortex::scan::selection::Selection;
 
@@ -66,8 +65,8 @@ pub(crate) enum FileRows {
     All,
     /// No row.
     None,
-    /// The rows a `file_row_number` filter keeps; the request deletes the others.
-    Some(Arc<ResolvedDeleteSource>),
+    /// The rows a `file_row_number` filter keeps.
+    Some(RowSet),
 }
 
 impl Filter {
@@ -89,11 +88,10 @@ impl Filter {
         if keep.is_empty() {
             return FileRows::None;
         }
-        let deleted = RowSet::from_range(0..file_rows).difference(&keep);
-        if deleted.is_empty() {
+        if keep.len() == file_rows {
             FileRows::All
         } else {
-            FileRows::Some(Arc::new(ResolvedDeleteSource::new(deleted)))
+            FileRows::Some(keep)
         }
     }
 }

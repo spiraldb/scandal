@@ -15,11 +15,11 @@ use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
-use super::groups::StaticLiveRowsDeleteSource;
 use super::{ParquetPlanBuilder, ParquetSession};
 use crate::ParquetFile;
 use crate::metadata::pq_err;
 use crate::tests::run_sans_io;
+use scandal::split::window::ResolvedKeepDeleteSource;
 
 #[test]
 fn sparse_groups_keep_file_deletes_across_page_windows() -> VortexResult<()> {
@@ -36,8 +36,12 @@ fn sparse_groups_keep_file_deletes_across_page_windows() -> VortexResult<()> {
             }
         }
     }));
-    let batch = RecordBatch::try_from_iter([("k", Arc::new(values) as ArrayRef)])
-        .map_err(|e| vortex_err!("{e}"))?;
+    let page = Int32Array::from_iter_values((0..2048).map(|i| i % 512));
+    let batch = RecordBatch::try_from_iter([
+        ("k", Arc::new(values) as ArrayRef),
+        ("page", Arc::new(page) as ArrayRef),
+    ])
+    .map_err(|e| vortex_err!("{e}"))?;
     let props = WriterProperties::builder()
         .set_max_row_group_row_count(Some(512))
         .set_data_page_row_count_limit(256)
@@ -64,9 +68,12 @@ fn sparse_groups_keep_file_deletes_across_page_windows() -> VortexResult<()> {
         &bytes,
         ParquetFile::open_with_page_indexes(&object, ParquetSession::new(), &mut io),
     )?;
-    let deletes = Arc::new(StaticLiveRowsDeleteSource {
-        live: RowSet::from_ranges([515..516, 775..776, 1547..1548, 1805..1806]),
-    });
+    let deletes = Arc::new(ResolvedKeepDeleteSource::new(RowSet::from_ranges([
+        515..516,
+        775..776,
+        1547..1548,
+        1805..1806,
+    ])));
     let predicate = bound::eq(bound::col("k", file.dtype().clone()), bound::lit(1_i32));
     let blueprint = Blueprint::compile(file.dtype(), Some(predicate), ColMask::all())?;
     let request = ScanSpec::new(Arc::new(blueprint))
@@ -74,7 +81,7 @@ fn sparse_groups_keep_file_deletes_across_page_windows() -> VortexResult<()> {
             target_morsel_rows: Some(256),
             ..ScanTuning::default()
         })
-        .with_deletes(Arc::<StaticLiveRowsDeleteSource>::clone(&deletes))
+        .with_deletes(Arc::<ResolvedKeepDeleteSource>::clone(&deletes))
         .into_request(scandal::compile::EvidenceEvaluator::default_session());
     let (planned, _, _) = run_sans_io(&scheduler, &bytes, file.plan_file(&request, &mut io))?;
     let Plan::RowSequence(RowSequence::OnDemand(groups)) = planned.plan.as_ref() else {
@@ -109,7 +116,43 @@ fn sparse_groups_keep_file_deletes_across_page_windows() -> VortexResult<()> {
     check_windows(groups.materialize(1, None)?.as_ref(), [11, 13])?;
     check_windows(groups.materialize(0, None)?.as_ref(), [3, 7])?;
 
-    let eager = ParquetPlanBuilder::with_default_session(scheduler.register(object))
+    // A page miss eliminates the first half of each group. The other
+    // half contains many false positives and retains its original offsets.
+    let page_filter = bound::eq(
+        bound::col("page", file.dtype().clone()),
+        bound::lit(269_i32),
+    );
+    let page_request = ScanSpec::new(Arc::new(Blueprint::compile(
+        file.dtype(),
+        Some(page_filter),
+        ColMask::all(),
+    )?))
+    .into_request(scandal::compile::EvidenceEvaluator::default_session());
+    let object_id = scheduler.register(object);
+    let selected = ParquetPlanBuilder::with_default_session(object_id)
+        .with_surviving_row_groups(vec![1, 3])
+        .with_skip_runtime_zone_index(true)
+        .with_target_morsel_rows(Some(256))
+        .with_page_filters(page_request.open_conjuncts(), true)
+        .with_file_deletes(Some(
+            Arc::clone(&deletes) as Arc<dyn scandal::plan::DeleteSource>
+        ))
+        .build(Arc::clone(file.metadata()))?;
+    let Plan::RowSequence(sequence) = selected.as_ref() else {
+        vortex_bail!("expected groups")
+    };
+    let group = sequence.materialize(1, None)?;
+    let Plan::Selected { data, restriction } = group.as_ref() else {
+        vortex_bail!("expected page candidates")
+    };
+    assert_eq!(group.row_count(), 512);
+    assert_eq!(
+        restriction,
+        &scandal::RowRestriction::Include(RowSet::from_range(256..512))
+    );
+    check_windows(data, [11, 13])?;
+
+    let eager = ParquetPlanBuilder::with_default_session(object_id)
         .with_surviving_row_groups(vec![3])
         .with_skip_runtime_zone_index(true)
         .with_target_morsel_rows(Some(256))

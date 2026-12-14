@@ -30,6 +30,7 @@ pub(crate) fn plan_is_rowgroup_granular(plan: &Plan) -> bool {
         Plan::Leaf(l) => l.prefers_full_span_eval(),
         Plan::WithFileMetadata { data, .. }
         | Plan::Indexed { data, .. }
+        | Plan::Selected { data, .. }
         | Plan::Deleted { data, .. } => plan_is_rowgroup_granular(data),
         Plan::Dict { codes, .. } => plan_is_rowgroup_granular(codes),
         _ => false,

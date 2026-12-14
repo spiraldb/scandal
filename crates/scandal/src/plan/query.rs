@@ -290,7 +290,7 @@ impl ScanQuery {
     }
 
     /// Returns `true` when downstream lowerers/adapters may compact or drop rows (e.g. via
-    /// pushed-down filters). Automatically `false` under `Plan::Deleted` or inside `Plan::List`
+    /// pushed-down filters). Automatically `false` under `Plan::Selected` or `Plan::Deleted` or inside `Plan::List`
     /// elements where uncompacted row coordinates must be preserved.
     #[inline]
     #[must_use]

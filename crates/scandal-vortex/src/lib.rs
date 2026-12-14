@@ -118,7 +118,7 @@ pub use passthrough_writer::{
     PassthroughWriteResult, PassthroughWriteStats, VortexPassthroughWriter,
 };
 pub use query_plan::{
-    SelectionDeletes, VortexLazyTableFile, builtin_lowerer_registry, selection_to_deletes,
+    VortexLazyTableFile, WindowSelection, builtin_lowerer_registry, window_selection,
 };
 pub use registry::{
     DEFAULT_PINNED_DECODED_BUDGET_BYTES, DEFAULT_TRANSIENT_DECODED_BUDGET_BYTES,

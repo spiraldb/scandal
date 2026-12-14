@@ -709,6 +709,11 @@ impl<K: ProbeKey> SortedProbe<K> {
                     };
                     let mut matched =
                         self.probe_chunk_plan(&chunk_plan, &key_slice, &mut wave, task.projection)?;
+                    if let Some(rows) =
+                        &self.files[task.file_idx].chunks()[task.chunk_idx].candidates
+                    {
+                        matched = matched.intersect(rows);
+                    }
                     if !preloaded_del.is_empty() {
                         matched = matched.difference(&preloaded_del);
                     }
@@ -770,7 +775,11 @@ impl<K: ProbeKey> SortedProbe<K> {
                         let chunk_rows = chunk_plan.row_count();
                         let excluded =
                             std::mem::take(&mut self.exclude_matched[file_idx][chunk_idx]);
-                        let mut surviving = RowSet::from_range(0..chunk_rows).difference(&excluded);
+                        let candidates = self.files[file_idx].chunks()[chunk_idx]
+                            .candidates
+                            .clone()
+                            .unwrap_or_else(|| RowSet::from_range(0..chunk_rows));
+                        let mut surviving = candidates.difference(&excluded);
                         if !preloaded_del.is_empty() {
                             surviving = surviving.difference(&preloaded_del);
                         }

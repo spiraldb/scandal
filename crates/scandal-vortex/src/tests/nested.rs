@@ -28,7 +28,7 @@ use scandal::plan::{
 };
 use scandal::scan::{OrderMode, Progress, Scan};
 
-use crate::{SelectionDeletes, VortexLowerCx, VortexPlanBuilder, VortexSharedState};
+use crate::{VortexLowerCx, VortexPlanBuilder, VortexSharedState, WindowSelection};
 
 use super::{ObjectStoreIoPump, make_vortex_session, slice_in_memory_read};
 use scandal::format::ScanSpec;
@@ -319,7 +319,7 @@ fn multi_morsel_nested_list_scan_survives_transient_cache_eviction() -> VortexRe
                     .into_request(scandal::compile::EvidenceEvaluator::default_session())
                     .query_for(vxf.footer().dtype()),
                 None,
-                SelectionDeletes::KeepAll,
+                WindowSelection::All,
                 Arc::clone(&shared_state),
             )?;
 
@@ -495,7 +495,7 @@ fn vortex_file_unnest_prunes_element_zones_and_preserves_run_end_parents() -> Vo
                     .into_request(scandal::compile::EvidenceEvaluator::default_session())
                     .query_for(vxf.footer().dtype()),
                 None,
-                SelectionDeletes::KeepAll,
+                WindowSelection::All,
                 Arc::clone(&shared_state),
             )?;
 
@@ -622,7 +622,7 @@ fn nested_struct_zoned_field_retains_zone_source_and_prunes_dead_zones_at_zero_i
                     .into_request(scandal::compile::EvidenceEvaluator::default_session())
                     .query_for(vxf.footer().dtype()),
                 None,
-                SelectionDeletes::KeepAll,
+                WindowSelection::All,
                 Arc::clone(&shared_state),
             )?;
 
@@ -897,7 +897,7 @@ fn in_list_elements_partial_span_retains_raw_segment_for_single_physical_read() 
                     .into_request(scandal::compile::EvidenceEvaluator::default_session())
                     .query_for(vxf.footer().dtype()),
                 None,
-                SelectionDeletes::KeepAll,
+                WindowSelection::All,
                 Arc::clone(&shared_state),
             )?;
 
@@ -1035,6 +1035,7 @@ fn collect_plan_targets(
         }
         Plan::WithFileMetadata { data, .. }
         | Plan::Indexed { data, .. }
+        | Plan::Selected { data, .. }
         | Plan::Deleted { data, .. } => {
             collect_plan_targets(data, masks, reqs)?;
         }

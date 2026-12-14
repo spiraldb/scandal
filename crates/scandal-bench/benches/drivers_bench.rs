@@ -2762,6 +2762,7 @@ fn collect_announce_reads(
         }
         Plan::WithFileMetadata { data, .. }
         | Plan::Indexed { data, .. }
+        | Plan::Selected { data, .. }
         | Plan::Deleted { data, .. } => {
             collect_announce_reads(data, cols, out)?;
         }

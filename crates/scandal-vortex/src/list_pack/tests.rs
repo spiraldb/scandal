@@ -30,8 +30,8 @@ use scandal::plan::{ListMapping, Plan};
 use scandal::scan::{OrderMode, Progress, Scan};
 
 use crate::{
-    SelectionDeletes, UnreachableSegmentSource, VortexLowerCx, VortexLowererRegistry,
-    VortexSharedState,
+    UnreachableSegmentSource, VortexLowerCx, VortexLowererRegistry, VortexSharedState,
+    WindowSelection,
 };
 
 #[derive(Clone, Debug)]
@@ -228,7 +228,7 @@ fn listview_lowering_preserves_out_of_order_overlapping_and_nullable_views() -> 
     let sparse_rows = RowSet::from_indices(vec![0, 2, 3, 4]);
     let out_arr = scan_views(
         Blueprint::compile_masks(&list_dtype, None, &[mask_x])?,
-        SelectionDeletes::Keep(sparse_rows),
+        WindowSelection::Restricted(scandal::RowRestriction::Include(sparse_rows)),
     )?;
     let lv = out_arr.execute::<ListViewArray>(&mut ctx)?;
     assert_eq!(lv.len(), 4);
@@ -255,7 +255,7 @@ fn listview_lowering_preserves_out_of_order_overlapping_and_nullable_views() -> 
     // Reuse the layout and caches with a different projection over all five rows.
     let full_lv = scan_views(
         Blueprint::project_all(&list_dtype, None),
-        SelectionDeletes::KeepAll,
+        WindowSelection::All,
     )?
     .execute::<ListViewArray>(&mut ctx)?;
     assert_eq!(full_lv.len(), 5);

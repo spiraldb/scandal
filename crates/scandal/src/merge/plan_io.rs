@@ -35,6 +35,10 @@ impl MergePlanIo {
         loop {
             match plan {
                 Plan::WithFileMetadata { data, .. } | Plan::Indexed { data, .. } => plan = data,
+                Plan::Selected { data, restriction } => {
+                    restriction.validate(data)?;
+                    plan = data;
+                }
                 Plan::Deleted { data, deletes } => {
                     if matches!(deletes.preloaded(), PreloadedDeletes::Lazy) {
                         vortex_bail!("Merge requires preloaded deletes before resolving winners");
@@ -83,6 +87,7 @@ impl MergePlanIo {
             Plan::Leaf(leaf) => leaf.reads(rows, out),
             Plan::WithFileMetadata { data, .. }
             | Plan::Indexed { data, .. }
+            | Plan::Selected { data, .. }
             | Plan::Deleted { data, .. } => {
                 Self::collect_plan_reads(data, rows, cols, include_struct_validity, out)?;
             }
@@ -173,6 +178,7 @@ impl MergePlanIo {
             }
             Plan::WithFileMetadata { data, .. }
             | Plan::Indexed { data, .. }
+            | Plan::Selected { data, .. }
             | Plan::Deleted { data, .. } => Self::decode_projected_col_chunks(
                 data,
                 rows,
@@ -271,8 +277,8 @@ impl MergePlanIo {
                 out_chunks.push(leaf.decode(rows, bufs, &mut cx)?);
                 Ok(())
             }
-            Plan::Deleted { .. } => {
-                vortex_bail!("Merge cannot align deletes nested inside a column")
+            Plan::Selected { .. } | Plan::Deleted { .. } => {
+                vortex_bail!("Merge cannot align row restrictions nested inside a column")
             }
             Plan::WithFileMetadata { data, .. } | Plan::Indexed { data, .. } => {
                 Self::decode_scalar_col_chunks(
@@ -489,6 +495,7 @@ impl MergePlanIo {
         match plan {
             Plan::WithFileMetadata { data, .. }
             | Plan::Indexed { data, .. }
+            | Plan::Selected { data, .. }
             | Plan::Deleted { data, .. } => {
                 Self::decode_struct_validity(data, rows, bufs, canonical_slots, col_cache, exec_ctx)
             }

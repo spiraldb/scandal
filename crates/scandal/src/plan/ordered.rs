@@ -7,7 +7,7 @@ use std::sync::Arc;
 use smallvec::SmallVec;
 use vortex_error::{VortexResult, vortex_bail};
 
-use super::{Plan, PreloadedDeletes, RowSequence, RowSet, RowSpan};
+use super::{Plan, RowSequence, RowSet, RowSpan};
 
 #[cfg(test)]
 mod tests;
@@ -91,27 +91,13 @@ impl Prefix {
             Plan::WithFileMetadata { data, .. } | Plan::Indexed { data, .. } => {
                 self.visit(data, rows)
             }
+            Plan::Selected { data, restriction } => {
+                restriction.validate(data)?;
+                self.visit(data, restriction.apply(&rows))
+            }
             Plan::Deleted { data, deletes } => {
-                let Some(bounds) = rows.bounds() else {
-                    return Ok(None);
-                };
-                // Outer deletes can leave a sparse selection. Bound the work
-                // on every inner file-wide mask to this page as well.
-                let visible = match deletes.preloaded() {
-                    PreloadedDeletes::Excluded(mask) => {
-                        rows.difference(&mask.intersect_range(bounds))
-                    }
-                    PreloadedDeletes::Included(keep) => {
-                        let keep = keep.intersect_range(bounds);
-                        if matches!(rows, RowSet::Range(_)) {
-                            keep
-                        } else {
-                            rows.intersect(&keep)
-                        }
-                    }
-                    PreloadedDeletes::Lazy => {
-                        vortex_bail!("ordered windows require preloaded deletes")
-                    }
+                let Some(visible) = deletes.preloaded().visible(&rows) else {
+                    vortex_bail!("ordered windows require preloaded deletes")
                 };
                 self.visit(data, visible)
             }
