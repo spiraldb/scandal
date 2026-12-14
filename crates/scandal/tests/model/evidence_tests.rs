@@ -82,7 +82,10 @@ fn suspended_generation_change_precedes_output_across_worker_replacement() {
             c.direction = direction;
             let mut r = checked(&c);
             let seen = r.interactions();
-            assert!(seen.tightened_during_read && seen.replaced && seen.probed, "{seen:?}");
+            assert!(
+                seen.tightened_during_read && seen.replaced && seen.probed,
+                "{seen:?}"
+            );
             r.strict().expect("dynamic replay");
             let update = r
                 .events
