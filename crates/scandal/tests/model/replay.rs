@@ -2,11 +2,13 @@
 //! consumes observations too. Only scripted prefixes permit a fresh fair drain.
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use super::generate::Choices;
 use super::host::{Action, Host, Observed};
-use super::{Case, Check, Finding, Kind, MAX_EVENTS};
+use super::{Case, Check, Finding, Kind, MAX_EVENTS, Node, Predicate};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -34,17 +36,47 @@ struct Driver {
     last: usize,
     deferred: usize,
     choices: Choices,
+    priorities: BTreeMap<(u8, usize), u64>,
+    lowest: u64,
+}
+
+/// The actor, read or task an action advances. Priorities follow entities.
+fn entity(action: Action) -> (u8, usize) {
+    match action {
+        Action::Poll(id) | Action::Register(id, _) | Action::Deliver(id, _) => (0, id),
+        Action::Complete(read) => (1, read),
+        Action::Execute(ticket) | Action::Return(ticket) => (2, ticket),
+        Action::Issue(_) | Action::Retire(_) | Action::Join(_) | Action::Cancel => (3, 0),
+    }
 }
 
 impl Driver {
-    fn choose(&mut self, c: &Case, enabled: &[Action], random: bool) -> Action {
+    /// Move an entity below every initial priority, newest demotion lowest.
+    fn demote(&mut self, action: Action) {
+        self.lowest -= 1;
+        self.priorities.insert(entity(action), self.lowest);
+    }
+
+    fn choose(&mut self, c: &Case, step: usize, enabled: &[Action], pct: bool) -> Action {
         let find = |test: fn(&Action) -> bool| enabled.iter().find(|a| test(a)).copied();
         if let Some(a) = find(|a| matches!(a, Action::Cancel | Action::Retire(_) | Action::Join(_)))
         {
             return a;
         }
-        if random {
-            return enabled[self.choices.pick(enabled.len())];
+        if pct {
+            let (priorities, choices) = (&mut self.priorities, &mut self.choices);
+            let chosen = *enabled
+                .iter()
+                .max_by_key(|&&a| {
+                    *priorities
+                        .entry(entity(a))
+                        .or_insert_with(|| (1 << 32) + choices.pick(1 << 30) as u64)
+                })
+                .expect("nonempty");
+            if c.schedule.change_points.contains(&step) {
+                self.demote(chosen);
+            }
+            return chosen;
         }
         let register = find(|a| matches!(a, Action::Register(..)));
         if !c.schedule.late_registration
@@ -108,6 +140,8 @@ fn drive(c: &Case, policy: Policy<'_>, trace: &mut Vec<Event>, budget: usize) ->
         last: usize::MAX,
         deferred: 0,
         choices: Choices::schedule(c.seed),
+        priorities: BTreeMap::new(),
+        lowest: 1 << 31,
     };
     while !host.finished() {
         let step = trace.len();
@@ -140,8 +174,9 @@ fn drive(c: &Case, policy: Policy<'_>, trace: &mut Vec<Event>, budget: usize) ->
             Policy::Prefix(actions) if step < actions.len() => actions[step],
             _ => driver.choose(
                 c,
+                step,
                 &enabled,
-                matches!(policy, Policy::Generate) && step < c.schedule.random_steps,
+                matches!(policy, Policy::Generate) && c.schedule.pct,
             ),
         };
         if !enabled.contains(&action) {
@@ -152,6 +187,9 @@ fn drive(c: &Case, policy: Policy<'_>, trace: &mut Vec<Event>, budget: usize) ->
             observed: None,
         });
         let observed = host.apply(action)?;
+        if observed == Observed::Yield {
+            driver.demote(action);
+        }
         trace[step].observed = Some(observed);
         if let Policy::Strict(events) = policy
             && trace[step] != events[step]
@@ -277,60 +315,32 @@ impl Record {
                 }
             }
         };
-        for field in 0..10 {
+        for field in 0..4 {
             let mut c = best.case.clone();
             match field {
                 0 => c.workers = 1,
                 1 => c.reads = 1,
-                2 => c.layout.partitions.clear(),
-                3 => c.layout.scores.clear(),
-                4 => c.layout.payloads.clear(),
-                5 => c.layout.zones.clear(),
-                6 => c.deletes.clear(),
-                7 => c.layout.merge = 0,
-                8 => c.layout.evidence = false,
-                _ => c.layout.dictionary = false,
+                2 => c.merge = 0,
+                _ => c.plan = Node::leaf(c.rows()),
             }
             try_case(c, &mut best);
         }
-        let mut size = best.case.rows.len() / 2;
-        while size > 0 {
+        let mut size = best.case.rows() / 2;
+        while size > 0 && best.case.plan == Node::leaf(best.case.rows()) {
             let mut c = best.case.clone();
-            c.rows.truncate(size);
-            c.deletes.retain(|&i| i < size);
-            for cuts in [
-                &mut c.layout.partitions,
-                &mut c.layout.scores,
-                &mut c.layout.payloads,
-                &mut c.layout.zones,
-            ] {
-                cuts.retain(|&i| i < size);
-            }
+            c.columns
+                .iter_mut()
+                .for_each(|col| col.values.truncate(size));
+            c.plan = Node::leaf(size);
             try_case(c, &mut best);
             size /= 2;
         }
-        for side in [true, false] {
+        for side in [0, 1] {
             let mut c = best.case.clone();
-            if let super::Predicate::And(left, right) | super::Predicate::Or(left, right) =
-                c.predicate
-            {
-                c.predicate = if side { *left } else { *right };
+            if let Some(child) = c.predicate.children().get(side) {
+                c.predicate = Predicate::clone(child);
                 try_case(c, &mut best);
             }
-        }
-        for score in [true, false] {
-            let mut c = best.case.clone();
-            for row in &mut c.rows {
-                let value = if score {
-                    &mut row.score
-                } else {
-                    &mut row.payload
-                };
-                if value.is_some() {
-                    *value = Some(0);
-                }
-            }
-            try_case(c, &mut best);
         }
         best
     }

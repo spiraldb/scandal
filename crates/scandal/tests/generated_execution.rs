@@ -12,8 +12,8 @@ use std::path::Path;
 use model::host::{Action, Observed};
 use model::replay::{self, Record};
 use model::{
-    Case, Contract, Control, Direction, Kind, Layout, Materialization, Output, Predicate, Row,
-    Schedule, generate, oracle,
+    Case, Column, Contract, Control, Direction, Kind, Materialization, Node, Op, Output, Predicate,
+    Schedule, Type, Value, generate, oracle,
 };
 
 const WORKED: &str = include_str!("regressions/execution/nullable.json");
@@ -124,9 +124,9 @@ fn replay_case() {
 #[test]
 fn deleted_row_and_duplicate_payloads_survive_handoff() {
     let mut c = worked();
-    let row = |i, v| Output {
+    let row = |i, v: Option<i32>| Output {
         ordinal: Some(i),
-        payload: v,
+        values: vec![v.map(Value::I32)],
     };
     let forward = vec![row(3, Some(99)), row(5, None), row(6, Some(99))];
     assert_eq!(oracle::eligible(&c), forward);
@@ -161,22 +161,31 @@ fn deleted_row_and_duplicate_payloads_survive_handoff() {
     );
     c.direction = Direction::Reverse;
     c.limit = Some(2);
-    oracle::check(&c, &[forward[2], forward[1]], false).expect("reverse prefix");
+    oracle::check(&c, &[forward[2].clone(), forward[1].clone()], false).expect("reverse prefix");
     checked(&c);
     c.limit = None;
     c.ordinal = false;
     c.direction = Direction::Unordered;
     let actual = oracle::eligible(&c);
-    assert_eq!(actual.iter().filter(|r| r.payload == Some(99)).count(), 2);
+    assert_eq!(
+        actual
+            .iter()
+            .filter(|r| r.values[0] == Some(Value::I32(99)))
+            .count(),
+        2
+    );
     checked(&c);
     c.limit = Some(2);
-    let [value, null, _] = actual[..] else {
+    let [value, null, _] = &actual[..] else {
         panic!("worked multiset")
     };
     for allowed in [[null, value], [value, value]] {
-        oracle::check(&c, &allowed, false).expect("permitted unordered subset");
+        oracle::check(&c, &allowed.map(Output::clone), false).expect("permitted unordered subset");
     }
-    for invalid in [&[null, null][..], &[value]] {
+    for invalid in [
+        &[null.clone(), null.clone()][..],
+        std::slice::from_ref(value),
+    ] {
         assert_eq!(
             oracle::check(&c, invalid, false)
                 .expect_err("invalid multiset")
@@ -187,20 +196,24 @@ fn deleted_row_and_duplicate_payloads_survive_handoff() {
     checked(&c);
 }
 
+fn ints(values: impl IntoIterator<Item = i32>) -> Column {
+    Column {
+        ty: Type::I32,
+        values: values.into_iter().map(|v| Some(Value::I32(v))).collect(),
+    }
+}
+
+fn less(x: i32) -> Predicate {
+    Predicate::Cmp(0, Op::Lt, Value::I32(x))
+}
+
 fn witness() -> Case {
     let mut c = worked();
-    c.layout = Layout::default();
+    c.plan = Node::leaf(8);
     c.workers = 1;
     c.reads = 1;
-    c.deletes.clear();
     c.schedule = Schedule::default();
-    c.rows = vec![
-        Row {
-            score: Some(1),
-            payload: Some(0)
-        };
-        8
-    ];
+    c.columns = vec![ints([1; 8]), ints([0; 8])];
     c
 }
 
@@ -216,7 +229,7 @@ fn controls_detect_and_reduce_a_single_divergence() {
         let trace = replay::run(&c);
         assert!(trace.failed_as(kind), "{control:?}: {trace:?}");
         let smaller = trace.reduce();
-        assert_eq!(smaller.case.rows.len(), 1);
+        assert_eq!(smaller.case.rows(), 1);
         assert!(
             smaller
                 .strict()
@@ -254,19 +267,17 @@ fn registration_after_completion_and_cancellation_before_ack() {
 #[test]
 fn skewed_masks_and_resident_proofs_have_witnesses() {
     let mut c = witness();
-    c.rows = (0..1000)
-        .map(|i| Row {
-            score: Some(i),
-            payload: Some(i % 3),
-        })
-        .collect();
-    c.layout.zones = vec![31, 32, 63, 64, 65, 999];
+    c.columns = vec![ints(0..1000), ints((0..1000).map(|i| i % 3))];
+    let zoned = Node::Zoned {
+        zones: vec![31, 32, 63, 64, 65, 999],
+        child: Box::new(Node::leaf(1000)),
+    };
     for n in [0, 1, 500, 999, 1000] {
-        c.predicate = Predicate::Less(n);
+        c.predicate = less(n);
         assert_eq!(oracle::eligible(&c).len(), n as usize);
-        c.layout.evidence = false;
+        c.plan = Node::leaf(1000);
         let plain = checked(&c);
-        c.layout.evidence = true;
+        c.plan = zoned.clone();
         let zoned = checked(&c);
         if n == 0 {
             let reads = |r: &Record| {
@@ -284,8 +295,13 @@ fn skewed_masks_and_resident_proofs_have_witnesses() {
 #[test]
 fn materialization_and_coalescing_change_physical_reads() {
     let mut c = witness();
-    c.predicate = Predicate::Less(0);
+    c.predicate = less(0);
     c.reads = 4;
+    let dictionary = |on| Node::Columns {
+        rows: 8,
+        cuts: vec![],
+        dict: vec![false, on, on],
+    };
     let extents = |case: &Case| {
         let mut spans: Vec<_> = checked(case)
             .events
@@ -298,23 +314,24 @@ fn materialization_and_coalescing_change_physical_reads() {
         spans.sort_by_key(|span| span.start);
         spans
     };
-    c.layout.materialization = Materialization::Late;
-    assert_eq!(extents(&c), vec![0..40]);
-    c.layout.dictionary = true;
+    // Each cell is a validity byte and four bytes: ordinals, then c0, then c1.
+    c.materialization = Materialization::Late;
+    assert_eq!(extents(&c), vec![40..80]);
+    c.plan = dictionary(true);
     // With no matching dictionary entry, the values alone reject the page.
-    assert_eq!(extents(&c), vec![32..37]);
+    assert_eq!(extents(&c), vec![80..85]);
     let mut mixed = c.clone();
-    mixed.rows[3].score = Some(-1);
+    mixed.columns[0].values[3] = Some(Value::I32(-1));
     let reads = extents(&mixed);
     assert!(
-        reads.contains(&(0..32)) && reads.contains(&(32..42)),
+        reads.contains(&(40..80)) && reads.contains(&(80..90)),
         "{reads:?}"
     );
-    c.layout.dictionary = false;
-    c.layout.materialization = Materialization::Eager;
-    assert_eq!(extents(&c), vec![0..40, 40..72, 72..112]);
-    c.layout.merge = 65536;
-    assert_eq!(extents(&c), vec![0..112]);
+    c.plan = dictionary(false);
+    c.materialization = Materialization::Eager;
+    assert_eq!(extents(&c), vec![0..40, 40..80, 80..120]);
+    c.merge = 65536;
+    assert_eq!(extents(&c), vec![0..120]);
 }
 
 #[test]
@@ -355,9 +372,9 @@ fn the_only_worker_can_leave_across_a_storage_callback() {
 #[test]
 fn ordered_output_survives_independent_compute_and_return_order() {
     let mut c = witness();
-    c.layout.partitions = vec![4];
-    c.layout.materialization = Materialization::Eager;
-    c.layout.merge = 65536;
+    c.plan = Node::Partitions(vec![Node::leaf(4), Node::leaf(4)]);
+    c.materialization = Materialization::Eager;
+    c.merge = 65536;
     c.schedule.offload = true;
     c.schedule.newest_first = true;
     let r = checked(&c);

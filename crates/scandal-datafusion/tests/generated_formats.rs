@@ -55,6 +55,13 @@ use vortex_session::VortexSession;
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
+fn ints(column: &Column) -> Int32Array {
+    Int32Array::from_iter(column.values.iter().map(|v| match v {
+        Some(Value::I32(x)) => Some(*x),
+        _ => None,
+    }))
+}
+
 fn input(c: &Case) -> Result<RecordBatch> {
     let schema = Schema::new(vec![
         Field::new("score", DataType::Int32, true),
@@ -64,9 +71,9 @@ fn input(c: &Case) -> Result<RecordBatch> {
     Ok(RecordBatch::try_new(
         Arc::new(schema),
         vec![
-            Arc::new(Int32Array::from_iter(c.rows.iter().map(|r| r.score))),
-            Arc::new(UInt32Array::from_iter_values((0_u32..).take(c.rows.len()))),
-            Arc::new(Int32Array::from_iter(c.rows.iter().map(|r| r.payload))),
+            Arc::new(ints(&c.columns[0])),
+            Arc::new(UInt32Array::from_iter_values((0_u32..).take(c.rows()))),
+            Arc::new(ints(&c.columns[1])),
         ],
     )?)
 }
@@ -77,8 +84,8 @@ fn columns(c: &Case) -> Vec<usize> {
 
 fn expression(c: &Case) -> Expression {
     match c.predicate {
-        Predicate::Less(x) => lt(col("score"), lit(x)),
-        Predicate::AtLeast(x) => gt_eq(col("score"), lit(x)),
+        Predicate::Cmp(0, Op::Lt, Value::I32(x)) => lt(col("score"), lit(x)),
+        Predicate::Cmp(0, Op::Ge, Value::I32(x)) => gt_eq(col("score"), lit(x)),
         _ => unreachable!("two complementary range predicates"),
     }
 }
@@ -100,7 +107,7 @@ fn outputs(c: &Case, batches: &[RecordBatch]) -> Result<Vec<Output>> {
                     assert!(a.is_valid(i));
                     a.value(i)
                 }),
-                payload: value,
+                values: vec![value.map(Value::I32)],
             });
         }
     }
@@ -216,11 +223,8 @@ async fn native(c: &Case, format: ScandalFormat, bytes: Bytes) -> Result<Vec<Rec
                     .as_primitive::<Int32Type>()
                     .iter()
                     .map(|score| {
-                        score.map(|s| match predicate {
-                            Predicate::Less(x) => s < x,
-                            Predicate::AtLeast(x) => s >= x,
-                            _ => unreachable!("two complementary range predicates"),
-                        })
+                        let row = |_| score.map(Value::I32);
+                        oracle::evaluate(&predicate, &row)
                     }),
             ))
         });
@@ -355,7 +359,10 @@ async fn sql(cases: &[Case; 2], path: &Path, format: ScandalFormat, rules: bool)
     let eligible = oracle::eligible(&cases[0]);
     let values: Vec<_> = eligible
         .iter()
-        .filter_map(|r| r.payload.map(i64::from))
+        .filter_map(|r| match r.values[0] {
+            Some(Value::I32(x)) => Some(i64::from(x)),
+            _ => None,
+        })
         .collect();
     assert_eq!(
         actual,
@@ -373,33 +380,29 @@ async fn generated_formats() -> Result<()> {
     let dir = TempDir::new()?;
     // Shuffled values with ordinals and repeated values without ordinals.
     for (seed, ordinal) in [(1, true), (19, false)] {
-        let mut c = generate::case(seed);
+        let mut c = generate::flat(seed);
         if std::env::var_os("SCANDAL_LARGE_FORMATS").is_some() {
             // Cross many page, row-group and zone boundaries, with a ragged
             // tail. Give repeated values different payloads in later groups.
-            let original = c.rows.len();
-            c.rows = c
-                .rows
-                .iter()
-                .cycle()
-                .take(1021)
-                .enumerate()
-                .map(|(i, row)| {
-                    let mut row = *row;
-                    if i >= original {
-                        row.payload = row
-                            .payload
-                            .map(|p| p + i32::try_from(i).expect("bounded fixture"));
-                    }
-                    row
-                })
-                .collect();
+            let original = c.rows();
+            for (k, column) in c.columns.iter_mut().enumerate() {
+                let cycled = column.values.iter().cycle().take(1021).enumerate();
+                column.values = cycled
+                    .map(|(i, v)| match v {
+                        Some(Value::I32(p)) if k == 1 && i >= original => {
+                            Some(Value::I32(p + i32::try_from(i).expect("bounded fixture")))
+                        }
+                        v => v.clone(),
+                    })
+                    .collect();
+            }
+            c.plan = Node::leaf(1021);
         }
         c.ordinal = ordinal;
         c.limit = None;
         c.direction = Direction::Unordered;
-        c.deletes.clear();
-        let cases = [Predicate::Less(4), Predicate::AtLeast(4)].map(|predicate| Case {
+        let range = |op| Predicate::Cmp(0, op, Value::I32(4));
+        let cases = [range(Op::Lt), range(Op::Ge)].map(|predicate| Case {
             predicate,
             ..c.clone()
         });
@@ -415,7 +418,7 @@ async fn generated_formats() -> Result<()> {
             for format in [ScandalFormat::Parquet, ScandalFormat::Vortex] {
                 eprintln!(
                     "seed={seed}, rows={}, format={format:?}, fine={fine}",
-                    c.rows.len()
+                    c.rows()
                 );
                 let bytes = if format == ScandalFormat::Vortex {
                     vortex_bytes(&input, if fine { 16 } else { 64 }).await?

@@ -1,33 +1,24 @@
 {
-  "version": 1,
+  "version": 2,
   "seed": 17,
-  "rows": [
-    {"score":7,"payload":97},
-    {"score":null,"payload":98},
-    {"score":2,"payload":99},
-    {"score":2,"payload":99},
-    {"score":9,"payload":100},
-    {"score":1,"payload":null},
-    {"score":2,"payload":99}
+  "columns": [
+    {"ty": "I32", "values": [{"I32":7}, null, {"I32":2}, {"I32":2}, {"I32":9}, {"I32":1}, {"I32":2}]},
+    {"ty": "I32", "values": [{"I32":97}, {"I32":98}, {"I32":99}, {"I32":99}, {"I32":100}, null, {"I32":99}]}
   ],
-  "deletes":[2],
-  "predicate":{"Less":5},
-  "ordinal":true,
-  "direction":"Forward",
-  "limit":null,
-  "layout":{
-    "partitions":[3],
-    "scores":[1,6],
-    "payloads":[2,5],
-    "zones":[2,4,6],
-    "evidence":false,
-    "dictionary":false,
-    "merge":0,
-    "materialization":"Adaptive"
-  },
-  "workers":2,
-  "reads":4,
-  "schedule":{"random_steps":0,"newest_first":true,"handoff":true,"late_registration":false},
-  "contract":"Success",
-  "control":"Clean"
+  "plan": {"Deleted": {"rows": [2], "child": {"Partitions": [
+    {"Columns": {"rows": 3, "cuts": [[], [1], [2]]}},
+    {"Columns": {"rows": 4, "cuts": [[], [3], [2]]}}
+  ]}}},
+  "predicate": {"Cmp": [0, "Lt", {"I32": 5}]},
+  "ordinal": true,
+  "projection": [1],
+  "direction": "Forward",
+  "limit": null,
+  "merge": 0,
+  "materialization": "Adaptive",
+  "workers": 2,
+  "reads": 4,
+  "schedule": {"newest_first": true, "handoff": true, "late_registration": false},
+  "contract": "Success",
+  "control": "Clean"
 }

@@ -386,7 +386,7 @@ impl<'a> Host<'a> {
     fn publish(&mut self, batch: ArrayRef) -> Check<Observed> {
         let rows = layout::decode(batch, self.case, &mut self.ctx)?;
         let len = rows.len();
-        if self.output.len() + len > self.case.rows.len() {
+        if self.output.len() + len > self.case.rows() {
             return Err(Finding::new(
                 Kind::Answer,
                 "emitted more than the entire table",

@@ -3,9 +3,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
 
-use super::Contract;
 use super::host::{Action, Observed};
 use super::replay::Record;
+use super::{Case, Contract, Float, Node, Predicate, Value};
 
 #[derive(Default, Debug, PartialEq, Eq)]
 pub struct Interactions {
@@ -117,6 +117,60 @@ pub struct Counts {
     properties: BTreeMap<&'static str, usize>,
     variants: BTreeMap<&'static str, usize>,
     observed: BTreeMap<&'static str, usize>,
+    generated: BTreeMap<String, usize>,
+}
+
+/// Generated features, so a campaign shows what it actually reached.
+fn features(c: &Case) -> BTreeSet<String> {
+    let mut seen = BTreeSet::new();
+    let mut nodes = vec![&c.plan];
+    while let Some(node) = nodes.pop() {
+        seen.insert(format!("node:{}", node.kind()));
+        match node {
+            Node::Partitions(parts) if parts.iter().any(|p| p.rows() == 0) => {
+                seen.insert("node:empty_partition".into());
+            }
+            Node::Columns { rows, cuts, dict } => {
+                if cuts.iter().flatten().any(|&x| x == 0 || x == *rows)
+                    || cuts.iter().any(|c| c.windows(2).any(|p| p[0] == p[1]))
+                {
+                    seen.insert("node:empty_page".into());
+                }
+                if dict.contains(&true) {
+                    seen.insert("node:dict".into());
+                }
+            }
+            _ => {}
+        }
+        nodes.extend(node.children());
+    }
+    for column in &c.columns {
+        seen.insert(format!("type:{:?}", column.ty));
+        for v in column.values.iter().flatten() {
+            if let Value::F64(Float(x)) = v {
+                if x.is_nan() {
+                    seen.insert("value:nan".into());
+                } else if *x == 0.0 && x.is_sign_negative() {
+                    seen.insert("value:-0".into());
+                }
+            }
+        }
+    }
+    let mut predicates = vec![&c.predicate];
+    while let Some(p) = predicates.pop() {
+        seen.insert(match p {
+            Predicate::Cmp(_, op, v) => format!("op:{op:?}:{:?}", v.ty()),
+            Predicate::IsNull(_) => "op:is_null".into(),
+            Predicate::And(..) => "op:and".into(),
+            Predicate::Or(..) => "op:or".into(),
+            Predicate::Not(_) => "op:not".into(),
+        });
+        predicates.extend(p.children());
+    }
+    if c.schedule.pct {
+        seen.insert("schedule:pct".into());
+    }
+    seen
 }
 
 impl Counts {
@@ -131,7 +185,7 @@ impl Counts {
                 "coalescing",
                 "handoff",
                 "offload",
-                "partitions",
+                "lazy",
                 "materialization",
                 "cancel",
             ]
@@ -151,6 +205,11 @@ impl Counts {
         };
         *self.properties.entry(property).or_default() += 1;
         *self.variants.get_mut(variant).expect("registered variant") += 1;
+        if variant == "generated" {
+            for feature in features(&record.case) {
+                *self.generated.entry(feature).or_default() += 1;
+            }
+        }
         let seen = record.interactions();
         for (label, hit) in [
             ("parked_retirement", seen.parked_retirement),
