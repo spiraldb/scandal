@@ -49,7 +49,7 @@ use scandal::plan::{
     ZoneSelection, ZoneSource, and, col, get_item, gt_eq, lit, lt_eq, root,
 };
 use scandal::{
-    ByteRead, CoalesceConfig, ColMask, FieldId, IoIntent, IoLimits, IoRequest, IoScheduler, IoCx,
+    ByteRead, CoalesceConfig, ColMask, FieldId, IoCx, IoIntent, IoLimits, IoRequest, IoScheduler,
     ObjectId, ObjectIdentity, ObjectSpec, PhysicalReadResult, Plan, ReadHint, RowSet, SortOrder,
     ZoneKeySpan,
 };
