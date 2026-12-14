@@ -334,9 +334,8 @@ impl ParquetPlanBuilder {
         self
     }
 
-    /// Computes the set of Parquet leaf column indices whose uncompressed byte sizes should drive
-    /// byte-volume RowGroup windowing (`projected_cols ∪ relevant_leaves`), returning `None` when
-    /// all columns are projected.
+    /// Scheduling uses the union of projected and predicate leaves. An unknown or
+    /// unrestricted projection (`None`) conservatively includes every leaf.
     fn compute_projected_leaves(
         &self,
         metadata: &ParquetMetaData,
@@ -482,15 +481,17 @@ impl ParquetPlanBuilder {
         live_rows: Option<&RowSet>,
         num_surviving_rgs: usize,
         total_surviving_rows: u64,
-        relevant_leaves: Option<&[usize]>,
+        projected_leaves: Option<&[usize]>,
     ) -> Vec<Range<u64>> {
+        // The absence of an anchor cannot widen an already pruned group.
+        let base_runs = || live_rows.map_or_else(|| vec![0..rg_rows], RowSet::to_runs_vec);
         let Some(pi) = metadata.page_index() else {
-            return vec![0..rg_rows];
+            return base_runs();
         };
         let rg = metadata.row_group(rg_idx);
         let num_cols = rg.num_columns();
         if num_cols == 0 {
-            return vec![0..rg_rows];
+            return base_runs();
         }
 
         // For sorted `SortedProbe`, cut RowGroup windows at `sorted_key_col`'s exact `OffsetIndex`
@@ -513,91 +514,58 @@ impl ParquetPlanBuilder {
             }
         }
 
-        // Anchor morsel cuts on the heaviest indexed column (`uncompressed_size`) with `> 1` pages
-        // so high-compression Zstd/Snappy string pages (e.g. ClickBench `URL`, `37.7 MiB` uncompressed
-        // vs `518 KiB` compressed) are never split across workers and decompressed twice (`#151`, `#196`)!
+        // Align cuts to the heaviest demanded multi-page leaf to avoid decoding
+        // its pages twice. Resident indexes for unused leaves must not affect
+        // the anchor, nested fanout or byte budget.
+        let count = projected_leaves.map_or(num_cols, <[usize]>::len);
+        let mut projected_uncompressed_bytes = 0_u64;
         let mut best_multi: Option<(i64, Arc<[Range<u64>]>)> = None;
-        let mut fallback_single: Option<Arc<[Range<u64>]>> = None;
         let mut max_col_values = rg_rows;
-        for c in 0..num_cols {
+        for i in 0..count {
+            let c = projected_leaves.map_or(i, |leaves| leaves[i]);
+            if c >= num_cols {
+                continue;
+            }
+            let column = rg.column(c);
+            projected_uncompressed_bytes = projected_uncompressed_bytes
+                .saturating_add(u64::try_from(column.uncompressed_size()).unwrap_or(0));
             if let Some(oi) = pi.offset_index(rg_idx, c) {
                 if oi.page_locations().is_empty() {
-                    return vec![0..rg_rows];
+                    return base_runs();
                 }
-                let col_vals = u64::try_from(rg.column(c).num_values()).unwrap_or(0);
+                let col_vals = u64::try_from(column.num_values()).unwrap_or(0);
                 if col_vals > max_col_values {
                     max_col_values = col_vals;
                 }
-                if let Some(ranges) = ParquetStatsExtractor::compute_page_row_ranges(oi, rg_rows) {
-                    if ranges.len() > 1 {
-                        let weight = rg
-                            .column(c)
-                            .uncompressed_size()
-                            .max(rg.column(c).compressed_size());
-                        if best_multi
-                            .as_ref()
-                            .is_none_or(|(best_w, _)| weight > *best_w)
-                        {
-                            best_multi = Some((weight, ranges));
-                        }
-                    } else if fallback_single.is_none() {
-                        fallback_single = Some(ranges);
+                if let Some(ranges) = ParquetStatsExtractor::compute_page_row_ranges(oi, rg_rows)
+                    && ranges.len() > 1
+                {
+                    let weight = column.uncompressed_size().max(column.compressed_size());
+                    if best_multi
+                        .as_ref()
+                        .is_none_or(|(best_w, _)| weight > *best_w)
+                    {
+                        best_multi = Some((weight, ranges));
                     }
                 }
             }
         }
-        let Some(pages) = best_multi.map(|(_, r)| r).or(fallback_single) else {
-            return vec![0..rg_rows];
-        };
-
-        let base_runs: Vec<Range<u64>> = match live_rows {
-            Some(rs) => {
-                if rs.is_empty() {
-                    return Vec::new();
-                }
-                rs.to_runs_vec()
-            }
-            None => vec![0..rg_rows],
+        let base_runs = base_runs();
+        let Some((_, pages)) = best_multi else {
+            return base_runs;
         };
 
         let Some(configured_target) = self.target_morsel_rows else {
             return base_runs;
         };
-        let target = if self.custom_morsel_rows {
-            configured_target
-        } else {
-            let total_uncompressed_bytes: u64 = (0..num_cols)
-                .map(|c| u64::try_from(rg.column(c).uncompressed_size().max(0)).unwrap_or(0))
-                .sum();
-            if total_uncompressed_bytes > 0 && rg_rows > 0 {
-                const TARGET_MORSEL_BYTES: u64 = 8 * 1024 * 1024;
-                let bytes_per_row = (total_uncompressed_bytes / rg_rows).max(1);
-                (TARGET_MORSEL_BYTES / bytes_per_row).clamp(
-                    Self::DEFAULT_MORSEL_ROWS,
-                    rg_rows.max(Self::DEFAULT_MORSEL_ROWS),
-                )
-            } else {
-                configured_target
-            }
-        };
-        if target == 0 || pages.len() <= 1 {
+        if configured_target == 0 {
             return base_runs;
         }
         const TARGET_MORSEL_UNCOMPRESSED_BYTES: u64 = 8 * 1024 * 1024;
-        let projected_uncompressed_bytes: u64 = match relevant_leaves {
-            Some(leaves) => leaves
-                .iter()
-                .filter(|&&c| c < num_cols)
-                .map(|&c| u64::try_from(rg.column(c).uncompressed_size()).unwrap_or(0))
-                .sum(),
-            None => (0..num_cols)
-                .map(|c| u64::try_from(rg.column(c).uncompressed_size()).unwrap_or(0))
-                .sum(),
-        };
         let fanout = (max_col_values / rg_rows.max(1)).max(1);
         let target_rgs = self.expected_workers.clamp(16, 64);
         // When a Parquet file already has >= `target_rgs` surviving RowGroups, no nested list
-        // fanout, and projected uncompressed bytes fit within 2 MiB, preserve whole RowGroup runs
+        // fanout, and projected uncompressed bytes fit within 8 MiB, preserve whole RowGroup runs
         // instead of splitting small RowGroups into sub-RG windows (which re-decompress dict pages).
         if !self.custom_morsel_rows
             && num_surviving_rgs >= target_rgs
@@ -608,7 +576,7 @@ impl ParquetPlanBuilder {
         }
         let min_parent_rows = (65_536 / fanout).clamp(1, 256);
         let effective_target = if self.custom_morsel_rows {
-            (target / fanout).max(min_parent_rows)
+            (configured_target / fanout).max(min_parent_rows)
         } else {
             let workers_4x =
                 u64::try_from(self.expected_workers.saturating_mul(4).max(1)).unwrap_or(u64::MAX);

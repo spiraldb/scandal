@@ -33,6 +33,7 @@ mod deletes;
 mod frontier;
 mod native;
 mod ordered;
+mod windows;
 
 const PROBE: u64 = (1 << 63) + 10_005;
 
