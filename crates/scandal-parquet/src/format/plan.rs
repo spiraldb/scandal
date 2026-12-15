@@ -13,8 +13,8 @@ use vortex_array::dtype::DType;
 use vortex_error::VortexResult;
 
 use super::PageRefinement;
+use super::ParquetFile;
 use super::page_indexes::PageIndexed;
-use super::{ParquetFile, dict_pushdown_cols};
 use crate::{ParquetBloomStore, ParquetPlanBuilder, ParquetStatsExtractor};
 
 /// Rows per page-index zone assumed when a planning prunes pages rather than whole row groups.
@@ -93,10 +93,7 @@ impl ParquetFile {
             .with_probe_counters(request.index_probes().cloned())
             .with_projected_cols(self.open_cols(request))
             .with_expected_workers(hints.expected_workers)
-            .with_dict_pushdown_cols(dict_pushdown_cols(
-                request.open_conjuncts(),
-                &hints.dict_cols,
-            ))
+            .with_dictionary_columns(request, &self.schema_map)
             .with_dynamic_zone_cols(requirements.dynamic_zone_cols.clone())
             .with_skip_runtime_zone_index(skip_runtime_zones)
             .with_file_len(self.file_len)
