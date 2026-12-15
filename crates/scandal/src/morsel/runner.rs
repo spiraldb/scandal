@@ -1,19 +1,26 @@
 //! One estimate per compiled conjunct. Only exact evaluations train the order.
+//! Time predicates on the incoming selection so that an earlier, correlated
+//! term cannot make a cheaper predicate appear useless on its survivors.
 
 use parking_lot::Mutex;
 use smallvec::SmallVec;
 
 use crate::plan::ColMask;
 
+const SAMPLE_INTERVAL: usize = 16;
 const PPM: u64 = 1_000_000;
 
 #[derive(Debug, Default, Clone, Copy)]
 struct Estimate {
     generation: u64,
     samples: usize,
+    since_timing: usize,
     work: f64,
+    // These timed observations cover the incoming rows. The overall
+    // pass estimate below also includes survivors of earlier predicates.
+    incoming_pass: f64,
     pass: f64,
-    no_rejections: u8,
+    low_yield_streak: u8,
     backoff: u8,
     skips: u8,
 }
@@ -30,11 +37,16 @@ impl Estimate {
             };
         }
         if let Some(work) = work {
-            self.work = if self.work == 0.0 {
-                work
+            if self.work == 0.0 || self.since_timing >= SAMPLE_INTERVAL {
+                self.work = work;
+                self.incoming_pass = pass;
             } else {
-                (3.0 * self.work + work) / 4.0
-            };
+                self.work = (3.0 * self.work + work) / 4.0;
+                self.incoming_pass = (3.0 * self.incoming_pass + pass) / 4.0;
+            }
+            self.since_timing = 0;
+        } else {
+            self.since_timing = self.since_timing.saturating_add(1);
         }
         self.pass = if self.samples == 0 {
             pass
@@ -42,10 +54,10 @@ impl Estimate {
             (3.0 * self.pass + pass) / 4.0
         };
         self.samples = self.samples.saturating_add(1);
-        if pass == 1.0 {
-            self.no_rejections = self.no_rejections.saturating_add(1);
+        if pass >= 0.999 {
+            self.low_yield_streak = self.low_yield_streak.saturating_add(1);
         } else {
-            self.no_rejections = 0;
+            self.low_yield_streak = 0;
             self.backoff = 0;
             self.skips = 0;
         }
@@ -71,7 +83,9 @@ impl ConjunctEwmaTable {
         self.entries
             .get(idx)
             .and_then(Mutex::try_lock)
-            .is_some_and(|e| e.samples < 8 || e.samples.is_multiple_of(16))
+            .is_some_and(|e| {
+                e.work == 0.0 || e.samples < 8 || e.since_timing >= SAMPLE_INTERVAL - 1
+            })
     }
 
     pub(crate) fn finish(
@@ -152,35 +166,54 @@ impl ConjunctEwmaTable {
         let mut scores: SmallVec<[_; 8]> = (0..count)
             .map(|idx| {
                 let width = inputs(idx).max(1) as f64;
-                let (work, pass) = self
+                let e = self
                     .entries
                     .get(idx)
                     .and_then(Mutex::try_lock)
-                    .map_or((0.0, 0.0), |e| (e.work, e.pass));
-                if work > 0.0 {
-                    unit = unit.min(work / width);
+                    .map(|e| *e)
+                    .unwrap_or_default();
+                if e.work > 0.0 {
+                    unit = unit.min(e.work / width);
                 }
-                (idx, width, work, pass)
+                (idx, width, e)
             })
             .collect();
-        if !unit.is_finite() {
-            unit = 1.0;
-        }
-        let score = |&(_, width, work, pass): &(usize, f64, f64, f64)| {
-            let cost = if work > 0.0 { work } else { unit * width };
-            cost / (1.0 - pass)
+        let score = |&(_, width, e): &(usize, f64, Estimate)| {
+            if !unit.is_finite() {
+                // Hosts without a clock only have observed selectivity.
+                width / (1.0 - e.pass)
+            } else if e.work == 0.0 {
+                unit * width
+            } else {
+                e.work / (1.0 - e.incoming_pass)
+            }
         };
         scores.sort_by(|a, b| score(a).total_cmp(&score(b)));
+        // A runner-up can otherwise be stuck with an old measurement forever.
+        // Offer one trial per interval. Partial proofs can prevent timing
+        // even in first place, so an unsuccessful trial must yield the lead.
+        if let Some((pos, _)) = scores
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, _, e))| {
+                e.work > 0.0
+                    && e.since_timing != 0
+                    && e.since_timing.is_multiple_of(SAMPLE_INTERVAL)
+            })
+            .max_by_key(|(_, (_, _, e))| e.since_timing)
+        {
+            scores[..=pos].rotate_right(1);
+        }
         scores.into_iter().map(|(idx, ..)| idx).collect()
     }
 
     /// We cannot price joins or other work outside the scan. Only back
-    /// off when a host-rechecked term repeatedly rejects no live rows.
+    /// off when a host-rechecked term repeatedly rejects at most 1 in 1,000 live rows.
     pub(crate) fn should_skip(&self, idx: usize, generation: u64) -> bool {
         let Some(mut e) = self.entries.get(idx).and_then(Mutex::try_lock) else {
             return false;
         };
-        if e.generation != generation || e.no_rejections < 4 {
+        if e.generation != generation || e.low_yield_streak < 4 {
             return false;
         }
         if e.skips < e.backoff.max(1) {
@@ -236,5 +269,67 @@ mod tests {
         }
         assert_eq!(history.selectivity_ppm(0), None);
         assert!(!history.should_skip(0, 8));
+    }
+
+    #[test]
+    fn learn_from_incoming_rows_and_revisit_a_stale_leader() {
+        let history = ConjunctEwmaTable::new(2);
+        history.finish(0, 0, Some(10_000), 1000, 20);
+        // The second term rejects nothing on the survivors of the first.
+        history.finish(1, 0, None, 20, 20);
+        assert_eq!(history.ordered_conjuncts(2).as_slice(), &[1, 0]);
+        history.finish(1, 0, Some(1000), 1000, 100);
+        for _ in 0..super::SAMPLE_INTERVAL {
+            assert_eq!(history.ordered_conjuncts(2).as_slice(), &[1, 0]);
+            history.finish(0, 0, None, 100, 100);
+            history.finish(1, 0, Some(1000), 1000, 100);
+        }
+        // Even a wider term can lead again after the distribution changes.
+        let order = || history.order_by_inputs(2, |i| [2, 1][i]);
+        assert_eq!(order().as_slice(), &[0, 1]);
+        assert!(history.wants_sample(0));
+        // A partial proof prevents a full sample, even in first place.
+        history.finish(0, 0, None, 100, 100);
+        assert_eq!(order().as_slice(), &[1, 0]);
+        for _ in 1..super::SAMPLE_INTERVAL {
+            history.finish(0, 0, None, 100, 100);
+        }
+        assert_eq!(order().as_slice(), &[0, 1]);
+        history.finish(0, 0, Some(500), 1000, 20);
+        assert_eq!(order().as_slice(), &[0, 1]);
+        history.finish(1, 0, None, 20, 20);
+        assert_eq!(order().as_slice(), &[0, 1]);
+    }
+
+    #[test]
+    fn without_timing_keep_observed_rejection_order() {
+        let history = ConjunctEwmaTable::new(2);
+        for _ in 0..2 * super::SAMPLE_INTERVAL {
+            history.finish(0, 0, None, 1000, 20);
+            history.finish(1, 0, None, 20, 20);
+            assert_eq!(history.ordered_conjuncts(2).as_slice(), &[0, 1]);
+        }
+    }
+
+    #[test]
+    fn sparse_rejections_back_off_with_bounded_retries() {
+        let history = ConjunctEwmaTable::new(1);
+        for _ in 0..4 {
+            assert!(!history.should_skip(0, 1));
+            history.finish(0, 1, None, 1_000, 999);
+        }
+        for skips in [1, 2, 4, 8, 16, 32, 32] {
+            for _ in 0..skips {
+                assert!(history.should_skip(0, 1));
+            }
+            assert!(!history.should_skip(0, 1));
+            history.finish(0, 1, None, 2_000, 1_999);
+        }
+        history.advance_dyn_gen(0, 2);
+        history.finish(0, 1, None, 1_000, 999);
+        for _ in 0..8 {
+            assert!(!history.should_skip(0, 2));
+            history.finish(0, 2, None, 999, 998);
+        }
     }
 }
