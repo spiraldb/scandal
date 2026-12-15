@@ -123,6 +123,7 @@ pub(crate) fn compute_split_windows(
     let num_fields = layout.nslots().saturating_sub(1);
     let mut max_fanout = 1u64;
     let mut has_list_col = false;
+    let mut has_zstd_flat = false;
     let mut child_splits = Vec::new();
     if layout.dtype().is_nullable()
         && let Some(validity_layout) = shared_state.get_or_try_slot(layout, 0)?
@@ -134,6 +135,7 @@ pub(crate) fn compute_split_windows(
             &[FieldMask::All],
             &mut max_fanout,
             &mut has_list_col,
+            &mut has_zstd_flat,
         )?);
     }
     let top_fields = resolve_top_split_fields(layout.dtype(), num_fields, split_cols, field_masks);
@@ -147,6 +149,7 @@ pub(crate) fn compute_split_windows(
                 &sub_masks,
                 &mut max_fanout,
                 &mut has_list_col,
+                &mut has_zstd_flat,
             )?);
         }
     }
@@ -207,7 +210,10 @@ pub(crate) fn compute_split_windows(
     let final_bounds = if max_fanout == 1
         && shared_state.max_morsel_rows().is_none()
         && (natural_windows >= expected_workers_min_windows(shared_state.expected_workers())
-            || (natural_windows >= 2 && full_rows <= MAX_NATURAL_CHUNK_ROWS))
+            || (natural_windows >= 2 && full_rows <= MAX_NATURAL_CHUNK_ROWS)
+            || (has_zstd_flat
+                && target_morsel_rows.is_none()
+                && natural_windows >= shared_state.expected_workers()))
     {
         merged
     } else {
@@ -219,6 +225,9 @@ pub(crate) fn compute_split_windows(
                 if workers > 1
                     && natural_windows < min_windows
                     && full_rows > DEFAULT_MIN_MORSEL_ROWS * 2
+                    && !(has_zstd_flat
+                        && target_morsel_rows.is_none()
+                        && natural_windows >= workers)
                 {
                     let max_rows = (full_rows / (min_windows as u64).max(1)).max(65_536);
                     subdivide_large_spans(merged, max_rows)
@@ -431,6 +440,7 @@ fn collect_layout_splits_at(
     field_masks: &[FieldMask],
     max_fanout: &mut u64,
     has_list_col: &mut bool,
+    has_zstd_flat: &mut bool,
 ) -> VortexResult<FieldSplits> {
     let span_end = base_offset
         .saturating_add(layout.row_count())
@@ -451,6 +461,7 @@ fn collect_layout_splits_at(
                 field_masks,
                 max_fanout,
                 has_list_col,
+                has_zstd_flat,
             ),
             None => Ok(FieldSplits {
                 boundaries: vec![span_end],
@@ -467,6 +478,7 @@ fn collect_layout_splits_at(
                 &[FieldMask::All],
                 max_fanout,
                 has_list_col,
+                has_zstd_flat,
             ),
             None => Ok(FieldSplits {
                 boundaries: vec![span_end],
@@ -486,6 +498,7 @@ fn collect_layout_splits_at(
                 &[FieldMask::All],
                 max_fanout,
                 has_list_col,
+                has_zstd_flat,
             )?);
         }
         if field_masks.is_empty() || field_masks.iter().any(FieldMask::matches_all) {
@@ -499,6 +512,7 @@ fn collect_layout_splits_at(
                         &[FieldMask::All],
                         max_fanout,
                         has_list_col,
+                        has_zstd_flat,
                     )?);
                 }
             }
@@ -524,6 +538,7 @@ fn collect_layout_splits_at(
                         &sub_masks,
                         max_fanout,
                         has_list_col,
+                        has_zstd_flat,
                     )?);
                 }
             }
@@ -558,6 +573,7 @@ fn collect_layout_splits_at(
                     field_masks,
                     max_fanout,
                     has_list_col,
+                    has_zstd_flat,
                 )?;
                 boundaries.extend(sub.boundaries);
                 soft.extend(sub.soft);
@@ -600,6 +616,7 @@ fn collect_layout_splits_at(
                 &[FieldMask::All],
                 &mut off_fanout,
                 &mut off_list,
+                has_zstd_flat,
             )?;
             for end in off_splits.boundaries {
                 let mapped = base_offset
@@ -645,6 +662,7 @@ fn collect_layout_splits_at(
                 &elem_masks,
                 &mut inner_fanout,
                 &mut inner_list,
+                has_zstd_flat,
             )?;
             for e in elem_splits.boundaries {
                 let mapped = base_offset
@@ -667,6 +685,15 @@ fn collect_layout_splits_at(
         soft.sort_unstable();
         soft.dedup();
         return Ok(FieldSplits { boundaries, soft });
+    }
+    if let Some(flat) = layout.as_opt::<vortex_layout::layouts::flat::Flat>()
+        && flat
+            .array_ctx()
+            .ids()
+            .iter()
+            .any(|id| id.as_ref() == "vortex.zstd")
+    {
+        *has_zstd_flat = true;
     }
     if matches!(layout.dtype(), DType::List(..)) {
         *has_list_col = true;

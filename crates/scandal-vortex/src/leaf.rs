@@ -85,6 +85,12 @@ impl VortexLayoutLowerer for FlatLowerer {
             cx.object_identity().cloned()
         };
 
+        let has_zstd = flat
+            .array_ctx()
+            .ids()
+            .iter()
+            .any(|id| id.as_ref() == "vortex.zstd");
+
         let leaf = VortexFlatLeaf {
             layout: Arc::clone(layout),
             dtype: layout.dtype().clone(),
@@ -98,6 +104,7 @@ impl VortexLayoutLowerer for FlatLowerer {
             array_tree: flat.array_tree().cloned(),
             cache_segment: cx.retain_segments(),
             defer_canonical: cx.shared_state().defer_canonical(),
+            has_zstd,
             decoded_cache: Arc::clone(cx.shared_state().decoded_segments()),
             object_id: cx.object_id(),
             object_identity,
@@ -124,6 +131,7 @@ pub struct VortexFlatLeaf {
     array_tree: Option<ByteBuffer>,
     cache_segment: bool,
     defer_canonical: bool,
+    has_zstd: bool,
     decoded_cache: Arc<DecodedSegmentCache>,
     object_id: ObjectId,
     object_identity: Option<ObjectIdentity>,
@@ -216,12 +224,13 @@ impl VortexFlatLeaf {
             };
             let mut raw = parts.decode(&self.dtype, full_rows, &self.array_ctx, &self.session)?;
             // For shared cached segments when eager canonicalization is requested (`!defer_canonical`),
-            // canonicalize embedded `DictArray::values()` or retained segments ONCE inside
-            // `DecodedSegmentCache`. When `defer_canonical` is true, preserve compressed encodings
-            // (`FSST`, `OnPair`, `BitPacked`, `Dict`) so filter pushdown kernels (`Like(FSST)`,
-            // `Like(OnPair)`, compressed comparisons) run directly on encoded bytes while dense
-            // projections memoize canonical values on demand via `CanonicalSlots`.
-            if use_cache && !self.defer_canonical {
+            // or when `vortex.zstd` is present (`has_zstd`), canonicalize embedded `DictArray`
+            // components or retained segments ONCE inside `DecodedSegmentCache` so Zstd frames are
+            // not re-decompressed on every morsel slice. When `defer_canonical` is true and
+            // `!has_zstd`, preserve compressed encodings (`FSST`, `OnPair`, `BitPacked`, `Dict`)
+            // so filter pushdown kernels run directly on encoded bytes while dense projections
+            // memoize canonical values on demand via `CanonicalSlots`.
+            if use_cache && (!self.defer_canonical || self.has_zstd) {
                 if let Some(dict) = raw.as_opt::<Dict>() {
                     let mut exec_ctx = self.session.create_execution_ctx();
                     let canon_vals = dict
@@ -229,8 +238,16 @@ impl VortexFlatLeaf {
                         .clone()
                         .execute::<Canonical>(&mut exec_ctx)?
                         .into_array();
-                    raw = DictArray::try_new(dict.codes().clone(), canon_vals)?.into_array();
-                } else if self.cache_segment
+                    let codes = if self.has_zstd {
+                        dict.codes()
+                            .clone()
+                            .execute::<Canonical>(&mut exec_ctx)?
+                            .into_array()
+                    } else {
+                        dict.codes().clone()
+                    };
+                    raw = DictArray::try_new(codes, canon_vals)?.into_array();
+                } else if (self.cache_segment || self.has_zstd)
                     && !self.dtype.is_struct()
                     && !matches!(self.dtype, DType::List(..))
                 {
@@ -324,6 +341,7 @@ impl LeafNode for VortexFlatLeaf {
             array_tree: self.array_tree.clone(),
             cache_segment: self.cache_segment,
             defer_canonical: self.defer_canonical,
+            has_zstd: self.has_zstd,
             decoded_cache: Arc::clone(&self.decoded_cache),
             object_id: self.object_id,
             object_identity: self.object_identity.clone(),
@@ -1166,4 +1184,71 @@ fn parse_alp_metadata(bytes: &[u8]) -> VortexResult<(u8, u8, u64)> {
         }
     }
     Ok((exp_e, exp_f, patch_offset))
+}
+
+#[cfg(test)]
+mod tests {
+    use vortex_array::IntoArray;
+    use vortex_array::arrays::ConstantArray;
+    use vortex_array::serde::SerializeOptions;
+
+    use super::*;
+
+    #[test]
+    fn zstd_flat_leaf_caches_canonical_when_defer_canonical_is_true() -> VortexResult<()> {
+        let session = crate::tests::make_vortex_session();
+        let arr = ConstantArray::new(42i64, 1000).into_array();
+        let write_ctx = vortex_array::ArrayContext::empty();
+        let serialized = arr.serialize(&write_ctx, &session, &SerializeOptions::default())?;
+        let mut bytes = Vec::new();
+        for buf in serialized {
+            bytes.extend_from_slice(buf.as_ref());
+        }
+        let handle = BufferHandle::new_host(ByteBuffer::from(bytes));
+
+        let seg_id = SegmentId::from(0u32);
+        let object_id = ObjectId(1);
+        let decoded_cache = Arc::new(DecodedSegmentCache::default());
+        let array_ctx = ReadContext::new(vec![arr.encoding_id()]);
+        let layout = vortex_layout::layouts::flat::FlatLayout::new(
+            1000,
+            arr.dtype().clone(),
+            seg_id,
+            array_ctx.clone(),
+        )
+        .into_layout();
+
+        let leaf = VortexFlatLeaf {
+            layout,
+            dtype: arr.dtype().clone(),
+            full_row_count: 1000,
+            row_window: 0..500,
+            row_count: 500,
+            segment_ids: vec![seg_id],
+            segment_specs: vec![SegmentSpec {
+                offset: 0,
+                length: u32::try_from(handle.len())
+                    .map_err(|e| vortex_err!("segment length overflow: {e}"))?,
+                alignment: vortex_buffer::Alignment::new(1),
+            }],
+            preloaded: Some(handle),
+            array_ctx,
+            array_tree: None,
+            cache_segment: false,
+            defer_canonical: true,
+            has_zstd: true,
+            decoded_cache: Arc::clone(&decoded_cache),
+            object_id,
+            object_identity: None,
+            session,
+        };
+
+        let decoded = leaf.decode_raw_segment(None, &ReadBuffers::default())?;
+        assert_eq!(decoded.encoding_id().as_ref(), "vortex.primitive");
+        let cached = decoded_cache
+            .get_for_object(object_id, *seg_id)
+            .ok_or_else(|| vortex_err!("expected segment to be cached"))?;
+        assert_eq!(cached.encoding_id().as_ref(), "vortex.primitive");
+        Ok(())
+    }
 }
