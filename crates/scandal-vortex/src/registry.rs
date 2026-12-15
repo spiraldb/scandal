@@ -21,6 +21,7 @@ use vortex_layout::{DynLayout, LayoutId, LayoutRef};
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
+use crate::splits::SplitDemand;
 use scandal::compile::ZoneStats;
 use scandal::format::SubtreeDemand;
 use scandal::io::ObjectId;
@@ -655,7 +656,7 @@ impl DecodedZoneStatsCache {
     }
 }
 
-type MorselWindowsKey = (usize, Option<u64>, Option<u64>, u64, u64);
+type MorselWindowsKey = (usize, Option<u64>, Option<u64>, u64, u64, Vec<FieldId>);
 
 fn hash_split_cols_key(split_cols: Option<&[FieldId]>) -> u64 {
     use std::hash::{Hash, Hasher};
@@ -849,7 +850,7 @@ impl VortexSharedState {
     where
         F: FnOnce() -> VortexResult<Vec<Range<u64>>>,
     {
-        self.get_or_try_morsel_windows(layout, split_cols, field_masks, None, compute)
+        self.get_or_try_morsel_windows(layout, split_cols, &field_masks.into(), None, compute)
     }
 
     /// Share the split index across all surviving row windows. An explicit target uses
@@ -858,7 +859,7 @@ impl VortexSharedState {
         &self,
         layout: &LayoutRef,
         split_cols: Option<&[FieldId]>,
-        field_masks: Option<&[FieldMask]>,
+        demand: &SplitDemand<'_>,
         target: Option<u64>,
         compute: F,
     ) -> VortexResult<Arc<[Range<u64>]>>
@@ -867,6 +868,7 @@ impl VortexSharedState {
     {
         let layout_ptr = Arc::as_ptr(layout) as *const () as usize;
         let cols_key = hash_split_cols_key(split_cols);
+        let field_masks = demand.masks;
         let masks_key = hash_field_masks_key(field_masks);
         let key = (
             layout_ptr,
@@ -874,6 +876,7 @@ impl VortexSharedState {
             target,
             cols_key,
             masks_key,
+            demand.lengths.clone(),
         );
         if let Some((cached_layout, cached_cols, cached_masks, windows)) =
             self.morsel_windows.read().get(&key)

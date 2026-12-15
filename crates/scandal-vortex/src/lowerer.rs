@@ -19,7 +19,7 @@ use scandal::plan::{
 
 use crate::field_source::{SharedFieldDemands, VortexFieldSource};
 use crate::registry::{VortexLayoutLowerer, VortexLowerCx};
-use crate::splits::compute_split_windows;
+use crate::splits::SplitDemand;
 
 enum StructWindows {
     Chunks(Arc<[Range<u64>]>),
@@ -263,22 +263,12 @@ impl VortexLayoutLowerer for StructLowerer {
             .is_none_or(|w| w.start == 0 && w.end >= full_rows);
         let exhaustive_morsel_split = covers_full_struct;
 
-        let field_masks = cx.demand().map(|q| q.field_masks());
-        let target = cx.target_morsel_rows();
-        let windows = cx.shared_state().get_or_try_morsel_windows(
+        let demand = SplitDemand::new(cx.demand(), layout.dtype());
+        let windows = demand.windows(
             layout,
             cx.split_cols(),
-            field_masks,
-            target,
-            || {
-                compute_split_windows(
-                    layout,
-                    target,
-                    cx.split_cols(),
-                    field_masks,
-                    cx.shared_state(),
-                )
-            },
+            cx.target_morsel_rows(),
+            cx.shared_state(),
         )?;
 
         // A pruned scan can call us once per surviving chunk. Keep a view of the shared

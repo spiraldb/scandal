@@ -28,14 +28,9 @@ use vortex_functions::list_length::ListLength;
 use super::{AggRequest, FieldId, FieldMaskOps};
 
 impl AggRequest {
-    /// Answer an integer sum of list lengths given exact counts of non-null
-    /// lists and element positions (including null elements) for a field.
-    /// A total fitting i64 also proves every individual length cast is safe.
-    pub fn try_list_length_sum(
-        &self,
-        physical: &DType,
-        counts: impl FnOnce(FieldId) -> Option<(u64, u64)>,
-    ) -> Option<Scalar> {
+    /// Physical list field for a scalar integer sum of list lengths.
+    #[must_use]
+    pub(super) fn list_length_sum_field(&self, physical: &DType) -> Option<FieldId> {
         if !self.func.is::<IntegerSum>() {
             return None;
         }
@@ -50,7 +45,19 @@ impl AggRequest {
         if list.dtype().is_nullable() && !input.dtype().is_nullable() {
             return None;
         }
-        let field = FieldMaskOps::physical_field(list, physical)?;
+        FieldMaskOps::physical_field(list, physical)
+    }
+
+    /// Answer an integer sum of list lengths given exact counts of non-null
+    /// lists and element positions (including null elements) for a field.
+    /// A total fitting i64 also proves every individual length cast is safe.
+    pub fn try_list_length_sum(
+        &self,
+        physical: &DType,
+        counts: impl FnOnce(FieldId) -> Option<(u64, u64)>,
+    ) -> Option<Scalar> {
+        let field = self.list_length_sum_field(physical)?;
+        let input = self.input.as_ref()?;
         let (lists, elements) = counts(field)?;
         if lists == 0 {
             return Some(Scalar::null(self.partial_dtype()?));
