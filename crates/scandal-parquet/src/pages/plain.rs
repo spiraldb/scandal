@@ -19,16 +19,20 @@ use parquet::encodings::decoding::{
     DeltaLengthByteArrayDecoder, RleValueDecoder, VariableWidthByteStreamSplitDecoder,
 };
 use parquet::schema::types::ColumnDescPtr;
+use vortex_array::arrays::decimal::check_precision;
 use vortex_array::arrays::varbinview::BinaryView;
 use vortex_array::arrays::{
     BoolArray, DecimalArray, ExtensionArray, FixedSizeListArray, PrimitiveArray, VarBinArray,
     VarBinViewArray,
 };
-use vortex_array::dtype::{DType, DecimalDType, DecimalType, Nullability, PType, i256};
+use vortex_array::dtype::{
+    DType, DecimalDType, DecimalType, NativeDecimalType, Nullability, PType, i256,
+};
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, IntoArray};
 use vortex_buffer::{Alignment, BitBuffer, BitBufferMut, Buffer, BufferMut, ByteBuffer};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
+use vortex_mask::Mask;
 
 use super::hybrid_codes::{DefLevelSplitter, PageValidity};
 
@@ -1115,8 +1119,17 @@ impl PlainDecoder {
                 .map(Self::be_twos_complement_to_i256)
                 .collect();
             let buf = Self::scatter_slice(&vals, page_valid);
-            // SAFETY: `buf` has canonical `i256` type and matching `validity` length.
-            return Ok(unsafe { DecimalArray::new_unchecked(buf, dec_dt, validity) }.into_array());
+            return Self::checked_decimal(buf, dec_dt, validity);
+        }
+        if width > 16 {
+            for bytes in raw_bytes.chunks_exact(width) {
+                let (prefix, low) = bytes.split_at(width - 16);
+                let sign = if low[0] & 0x80 == 0 { 0 } else { 0xff };
+                vortex_ensure!(
+                    prefix.iter().all(|&b| b == sign),
+                    "Decimal value overflows i128"
+                );
+            }
         }
         let iter = raw_bytes
             .chunks_exact(width)
@@ -1158,6 +1171,18 @@ impl PlainDecoder {
         i256::from_parts(lo, hi)
     }
 
+    fn checked_decimal<T: NativeDecimalType>(
+        values: Buffer<T>,
+        dtype: DecimalDType,
+        validity: Validity,
+    ) -> VortexResult<ArrayRef> {
+        // Null slots are zero-filled, so we can check every slot without executing validity.
+        check_precision(values.as_slice(), &Mask::AllTrue(values.len()), dtype)?;
+        // SAFETY: Both decoders use the canonical width and scatter to the validity length.
+        // The precision check above covers all present values.
+        Ok(unsafe { DecimalArray::new_unchecked(values, dtype, validity) }.into_array())
+    }
+
     pub(crate) fn build_decimal_from_i128_iter(
         mut iter: impl Iterator<Item = i128>,
         page_valid: &PageValidity,
@@ -1195,11 +1220,7 @@ impl PlainDecoder {
                         }
                     }
                 }
-                // SAFETY: `out` has canonical `$ty` for `dec_dt` and matches `validity` length.
-                Ok(
-                    unsafe { DecimalArray::new_unchecked(out.freeze(), dec_dt, validity) }
-                        .into_array(),
-                )
+                Self::checked_decimal(out.freeze(), dec_dt, validity)
             }};
         }
 
@@ -1233,11 +1254,7 @@ impl PlainDecoder {
                         }
                     }
                 }
-                // SAFETY: `out` has canonical `i256` for `dec_dt` and matches `validity` length.
-                Ok(
-                    unsafe { DecimalArray::new_unchecked(out.freeze(), dec_dt, validity) }
-                        .into_array(),
-                )
+                Self::checked_decimal(out.freeze(), dec_dt, validity)
             }
         }
     }

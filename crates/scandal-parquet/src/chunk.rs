@@ -1098,7 +1098,6 @@ pub struct ParquetRowGroupShared {
 }
 
 enum DictionaryPolicy {
-    All,
     Only(ColMask),
     PreferCompact(ColMask),
 }
@@ -1133,7 +1132,7 @@ impl ParquetRowGroupFieldSource {
             shared,
             window_range,
             sorted_key_col: None,
-            dictionary_policy: DictionaryPolicy::All,
+            dictionary_policy: DictionaryPolicy::Only(ColMask::all()),
             zone_source: None,
             cached_fields: RwLock::new(FxHashMap::default()),
         }
@@ -1151,13 +1150,14 @@ impl ParquetRowGroupFieldSource {
     /// standalone plans retain all eligible dictionaries.
     #[must_use]
     pub fn with_dict_pushdown_cols(mut self, cols: Option<ColMask>) -> Self {
-        self.dictionary_policy = cols.map_or(DictionaryPolicy::All, DictionaryPolicy::Only);
+        self.dictionary_policy = DictionaryPolicy::Only(cols.unwrap_or_else(ColMask::all));
         self
     }
 
     pub(crate) fn with_dictionary_hints(mut self, hints: Option<ColMask>) -> Self {
-        self.dictionary_policy =
-            hints.map_or(DictionaryPolicy::All, DictionaryPolicy::PreferCompact);
+        if let Some(hints) = hints {
+            self.dictionary_policy = DictionaryPolicy::PreferCompact(hints);
+        }
         self
     }
 
@@ -1187,12 +1187,16 @@ impl ParquetRowGroupFieldSource {
         Ok(Arc::clone(entry))
     }
 
-    // The dictionary and packed data together should fit in the space of the
-    // expanded u32 codes alone. Consumers may need to flatten nullable codes.
+    // Skip projections that widen narrow values to u32 codes, or require
+    // flattening nullable codes. Compare chunk size with the code buffer
+    // independent of the logical type (including decimals).
     fn compact_projection(&self, chunk: &ColumnChunkMetaData, dtype: &DType) -> bool {
-        (dtype.is_utf8() || matches!(dtype, DType::Primitive(pt, _) if pt.byte_width() >= 4))
-            && u64::try_from(chunk.uncompressed_size())
-                .is_ok_and(|size| (1..=self.shared.rg_rows.saturating_mul(4)).contains(&size))
+        (dtype.is_utf8()
+            || ((dtype.is_primitive() || dtype.is_decimal())
+                && dtype.element_size().is_some_and(|n| n >= size_of::<u32>())))
+            && u64::try_from(chunk.uncompressed_size()).is_ok_and(|size| {
+                (1..=self.shared.rg_rows.saturating_mul(size_of::<u32>() as u64)).contains(&size)
+            })
             && (chunk.column_descr().max_def_level() == 0
                 || chunk.statistics().and_then(|s| s.null_count_opt()) == Some(0))
     }
@@ -1243,7 +1247,6 @@ impl ParquetRowGroupFieldSource {
                     == PhysicalType::FIXED_LEN_BYTE_ARRAY
                     && matches!(field_dtype, DType::Binary(_));
                 let allow_plan_dict = match &self.dictionary_policy {
-                    DictionaryPolicy::All => true,
                     DictionaryPolicy::Only(mask) => mask.contains(field_id),
                     DictionaryPolicy::PreferCompact(hints) => {
                         // With no usable offset index, codes require the entire chunk,
