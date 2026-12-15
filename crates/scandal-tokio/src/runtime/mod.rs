@@ -335,7 +335,8 @@ impl ScanRuntime {
         order_mode: ScanOrder,
     ) -> vortex_error::VortexResult<ScanBuilder> {
         let mut builder =
-            Scan::builder_with_scheduler(plan, request, Arc::clone(&self.scheduler), order_mode)?;
+            Scan::builder_with_scheduler(plan, request, Arc::clone(&self.scheduler), order_mode)?
+                .with_predicate_timing();
         if let Some(kv) = &self.kv_cache {
             builder = builder.with_kv_cache(Arc::clone(kv));
         }

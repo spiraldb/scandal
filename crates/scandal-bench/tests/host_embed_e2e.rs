@@ -489,8 +489,7 @@ fn mid_scan_dynamic_filter_prunes_vortex_and_parquet_zones_with_zero_extra_leaf_
             vx_footer.layout().dtype(),
             Some(vx_dyn.bound_expr([col("id").bind(vx_footer.layout().dtype())?])?),
             ColMask::from_indices(vec![FieldId(0), FieldId(2)]),
-        )?
-        .with_skip_unselective_dynamic(false);
+        )?;
         let vx_scan = Arc::new(Scan::open_with_scheduler(
             vx_plan,
             vx_request,
@@ -563,8 +562,7 @@ fn mid_scan_dynamic_filter_prunes_vortex_and_parquet_zones_with_zero_extra_leaf_
             vx_footer.layout().dtype(),
             Some(pq_dyn.bound_expr([col("id").bind(vx_footer.layout().dtype())?])?),
             ColMask::from_indices(vec![FieldId(0), FieldId(2)]),
-        )?
-        .with_skip_unselective_dynamic(false);
+        )?;
         let pq_scan = Arc::new(Scan::open_with_scheduler(
             pq_plan,
             pq_request,
@@ -964,8 +962,7 @@ fn dynamic_filter_constant_zone_and_single_leaf() -> VortexResult<()> {
                 col("tag").bind(plan.dtype())?,
             ])?),
             ColMask::from_indices(vec![FieldId(0), FieldId(2)]),
-        )?
-        .with_skip_unselective_dynamic(false);
+        )?;
 
         let scan = Arc::new(Scan::open_with_scheduler(
             plan,
@@ -1021,8 +1018,7 @@ fn dynamic_filter_constant_zone_and_single_leaf() -> VortexResult<()> {
     let leaf_request = ScanRequest::new(
         Some(leaf_df.bound_expr([root().bind(leaf_plan.dtype())?])?),
         scandal::plan::Emit::project_all(leaf_plan.dtype()),
-    )
-    .with_skip_unselective_dynamic(false);
+    );
     let leaf_scan = Arc::new(Scan::open(leaf_plan, leaf_request, ScanOrder::RowOrdered)?);
     let mut leaf_scanner = SyncPullScanner::new(leaf_scan, 1, Arc::new(MemoryObjectDriver::new()));
     let rb = leaf_scanner
@@ -1109,8 +1105,7 @@ fn multi_partition_shared_io_pump_and_sibling_early_drop_isolation() -> VortexRe
             vx_footer.layout().dtype(),
             Some(dyn_src.bound_expr([col("id").bind(vx_footer.layout().dtype())?])?),
             ColMask::from_indices(vec![FieldId(0), FieldId(2)]),
-        )?
-        .with_skip_unselective_dynamic(false);
+        )?;
         let scan = Arc::new(Scan::open_with_scheduler(
             zoned_vx,
             request,

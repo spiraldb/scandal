@@ -197,6 +197,11 @@ impl CanonicalFingerprint {
         request: &ScanProgram,
         root_dtype: &DType,
     ) -> Option<CacheKey> {
+        // A rechecked predicate can be omitted on a subset of morsels.
+        // The resulting rows cannot be reused as the exact result.
+        if request.conjuncts().iter().any(|c| c.is_advisory()) {
+            return None;
+        }
         let mut flat_conjuncts = Vec::with_capacity(static_conjuncts.len());
         for c in static_conjuncts {
             collect_and_leaves(c, &mut flat_conjuncts);

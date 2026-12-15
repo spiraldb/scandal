@@ -68,6 +68,7 @@ impl ScanWorker {
                 .partial_window()
                 .is_none_or(|window| window.permits_tuple(rows))
             && !self.planner.has_any_dynamic_conjunct()
+            && !program.conjuncts.iter().any(|c| c.is_advisory())
             && !self.emit_depends_on_global_row_idx()
     }
 
@@ -131,7 +132,7 @@ impl ScanWorker {
         for (idx, conj) in self.planner.request.program().conjuncts.iter().enumerate() {
             match satisfaction_by_slot.get(idx) {
                 Some(ConjunctSatisfaction::All) => {}
-                Some(ConjunctSatisfaction::AllAtGen(_))
+                Some(ConjunctSatisfaction::Omitted(_) | ConjunctSatisfaction::AllAtGen(_))
                 | Some(ConjunctSatisfaction::Partial(_)) => return None,
                 None | Some(ConjunctSatisfaction::None) => out.push(conj.eval.clone()),
             }

@@ -611,8 +611,9 @@ fn extract_pre_unnest_context(
         }
         for c in split_conjunction(&inlined_pred) {
             if DynamicFilterTracking::classify(c).contains_dynamic_filter() {
-                dynamic_parent_filters.push(Arc::clone(c));
-                continue;
+                // Dynamic conversion may only provide a conservative bound.
+                // Absorbing this FilterExec would discard the exact recheck.
+                return Ok(None);
             }
             let Some(conv) = converter.try_convert(c, table_schema)? else {
                 return Ok(None);

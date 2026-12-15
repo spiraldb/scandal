@@ -1,28 +1,19 @@
-//! Dynamic expression snapshotting and advisory unselective backoff helpers for [`ScanProgram`].
+//! Dynamic expression snapshotting for [`ScanProgram`].
 
 use vortex_array::dtype::{DType, FieldNames, Nullability, StructFields};
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
-use vortex_array::scalar_fn::builtin::boolean::Boolean;
 use vortex_array::scalar_fn::builtin::get_item::GetItem;
-use vortex_array::scalar_fn::builtin::operators::BooleanOperator;
 use vortex_expr::bound::{compare_with_mode as bound_cmp_mode, lit as bound_lit};
 use vortex_expr::traversal::{NodeExt, Transformed};
 use vortex_functions::dynamic::DynamicComparison;
 use vortex_functions::dynamic_expression::{DynamicExpression, input_field_name};
 
-use crate::plan::{DynamicExprUpdates, Emit};
+use crate::plan::DynamicExprUpdates;
 
 use super::ScanProgram;
 
 impl ScanProgram {
-    pub(crate) fn set_skip_unselective_dynamic(&mut self, enabled: bool) {
-        let can_skip = enabled && matches!(self.emit(), Emit::Project(_) | Emit::Unnest(_));
-        for conj in &mut self.conjuncts {
-            conj.advisory_dynamic = can_skip && Self::is_pure_dynamic_conjunct(&conj.eval);
-        }
-    }
-
     /// Snapshots any live `DynamicComparison` or `DynamicExpression` nodes inside `expr` into
     /// their current concrete `BoundExpression`s at the time of the call.
     ///
@@ -101,21 +92,5 @@ impl ScanProgram {
         node.clone()
             .with_children(new_children)
             .unwrap_or_else(|_| node.clone())
-    }
-
-    /// Returns `true` iff `expr` consists solely of `DynamicExpression` / `DynamicComparison`
-    /// predicates (or `Boolean::And` combinations thereof), ensuring exact static predicates or
-    /// mixed `static OR dynamic` disjunctions are NEVER treated as skippable advisory filters.
-    #[must_use]
-    pub fn is_pure_dynamic_conjunct(expr: &BoundExpression) -> bool {
-        if expr.is::<DynamicComparison>() || expr.is::<DynamicExpression>() {
-            return true;
-        }
-        if matches!(expr.as_opt::<Boolean>(), Some(BooleanOperator::And))
-            && !expr.children().is_empty()
-        {
-            return expr.children().iter().all(Self::is_pure_dynamic_conjunct);
-        }
-        false
     }
 }

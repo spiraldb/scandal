@@ -336,36 +336,37 @@ pub(crate) fn apply_dict_codes_filter(
     let scope = snapshot
         .residuals(&execution.satisfaction_by_slot)
         .outstanding(c_idx, active_rows);
-    let codes_arr = decode_column_plan(execution, snapshot, codes_plan, &scope, buffers, exec_ctx)?;
+    let ((codes_arr, mask), elapsed) = snapshot.bindings.measure(c_idx, || {
+        let codes_arr =
+            decode_column_plan(execution, snapshot, codes_plan, &scope, buffers, exec_ctx)?;
+        let val_mask = if let Some(gens) = &snapshot.conjunct_dyn_gens
+            && let Some(Some(cur_gen)) = gens.get(c_idx)
+            && *cur_gen != cached.dyn_gen
+        {
+            eval_dict_values_mask(
+                &program.conjuncts[c_idx],
+                target_path,
+                &cached.values_arr,
+                exec_ctx,
+            )?
+        } else {
+            cached.val_mask
+        };
+        let mut mask = crate::kernel::eval_codes_mask(&codes_arr, &val_mask, exec_ctx)?;
+        for val_plan in ancestor_validities {
+            let anc_arr =
+                decode_column_plan(execution, snapshot, val_plan, &scope, buffers, exec_ctx)?;
+            let anc_mask = anc_arr
+                .execute::<BoolArray>(exec_ctx)?
+                .to_mask_fill_null_false(exec_ctx)?;
+            mask = Mask::from_buffer(&mask.to_bit_buffer() & &anc_mask.to_bit_buffer());
+        }
+        Ok((codes_arr, mask))
+    })?;
     let len = codes_arr.len();
-    let val_mask = if let Some(gens) = &snapshot.conjunct_dyn_gens
-        && let Some(Some(cur_gen)) = gens.get(c_idx)
-        && *cur_gen != cached.dyn_gen
-    {
-        eval_dict_values_mask(
-            &program.conjuncts[c_idx],
-            target_path,
-            &cached.values_arr,
-            exec_ctx,
-        )?
-    } else {
-        cached.val_mask
-    };
-    let mut mask = crate::kernel::eval_codes_mask(&codes_arr, &val_mask, exec_ctx)?;
-    for val_plan in ancestor_validities {
-        let anc_arr = decode_column_plan(execution, snapshot, val_plan, &scope, buffers, exec_ctx)?;
-        let anc_mask = anc_arr
-            .execute::<BoolArray>(exec_ctx)?
-            .to_mask_fill_null_false(exec_ctx)?;
-        mask = Mask::from_buffer(&mask.to_bit_buffer() & &anc_mask.to_bit_buffer());
-    }
     let surv = mask.true_count();
+    snapshot.record_filter(c_idx, elapsed, len as u64, surv as u64);
     snapshot.observe_exact(execution, c_idx, len as u64, surv as u64);
-    let cost_ns = (codes_arr.nbytes() as u64 / 64).max(250);
-    let sel_ppm = (surv * 1_000_000)
-        .checked_div(len)
-        .map_or(0, |v| u64::try_from(v).unwrap_or(1_000_000));
-    snapshot.record_conjunct_ewma(c_idx, cost_ns, sel_ppm);
     if scope.len() < active_rows.len() {
         // Never cache a scoped code array under the complete live selection.
         if surv < len {
@@ -496,32 +497,29 @@ pub(crate) fn apply_residual_filters_to_decoded(
         }
         let len = decoded.len();
         let partial = scope.len() < cur_rows.len();
-        let input = if partial {
-            decoded
-                .clone()
-                .filter(subset_positional_mask(&cur_rows, &scope))?
-        } else {
-            decoded.clone()
-        };
-        let eval_mask = apply_bound_rebound(input, &conj.eval)?
-            .execute::<BoolArray>(exec_ctx)?
-            .to_mask_fill_null_false(exec_ctx)?;
-        if snapshot.bindings.evidence_observer.is_some() {
-            snapshot.observe_exact(execution, c_idx, scope.len(), eval_mask.true_count() as u64);
-        }
+        let (eval_mask, elapsed) = snapshot.bindings.measure(c_idx, || {
+            let input = if partial {
+                decoded
+                    .clone()
+                    .filter(subset_positional_mask(&cur_rows, &scope))?
+            } else {
+                decoded.clone()
+            };
+            apply_bound_rebound(input, &conj.eval)?
+                .execute::<BoolArray>(exec_ctx)?
+                .to_mask_fill_null_false(exec_ctx)
+        })?;
+        let passed = eval_mask.true_count();
+        snapshot.record_filter(c_idx, elapsed, scope.len(), passed as u64);
+        snapshot.observe_exact(execution, c_idx, scope.len(), passed as u64);
         let final_mask = if partial {
-            let matches = narrow_active_rows(&scope, &eval_mask, eval_mask.true_count());
+            let matches = narrow_active_rows(&scope, &eval_mask, passed);
             let survivors = Selection::survivors(&cur_rows, &scope, &matches);
             subset_positional_mask(&cur_rows, &survivors)
         } else {
             eval_mask
         };
         let surv = final_mask.true_count();
-        let cost_ns = (decoded.nbytes() / 64).max(250);
-        let sel_ppm = (surv * 1_000_000)
-            .checked_div(len)
-            .map_or(0, |v| u64::try_from(v).unwrap_or(1_000_000));
-        snapshot.record_conjunct_ewma(c_idx, cost_ns, sel_ppm);
         if surv == 0 {
             return Ok(false);
         }

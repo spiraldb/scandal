@@ -161,7 +161,7 @@ impl ScanWorker {
             .registration
             .bindings
             .ewma
-            .selectivity_ppm(idx, 0)
+            .selectivity_ppm(idx)
             .unwrap_or(0);
         let hint_codes = dictionary && observed > 0;
         let hint_payload =
@@ -311,7 +311,7 @@ impl ScanWorker {
             {
                 continue;
             }
-            observed_ppms.push(self.registration.bindings.ewma.selectivity_ppm(c_idx, 0));
+            observed_ppms.push(self.registration.bindings.ewma.selectivity_ppm(c_idx));
         }
         let row_sel_ppm = gate.combined_selectivity_ppm(&observed_ppms);
         let remaining_conjuncts = observed_ppms.len().saturating_sub(1) as u64;

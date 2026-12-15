@@ -41,10 +41,10 @@ mod tests {
         assert_eq!(ListRegime::classify(20_000_000, 5_000), ListRegime::Large);
         assert_eq!(ListRegime::classify(100_000, 1), ListRegime::Giant);
 
-        let ewma = ConjunctEwmaTable::new();
+        let ewma = ConjunctEwmaTable::new(2);
         ewma.record(0, 42, 10_000, 500_000);
         ewma.record(1, 42, 1_000, 500_000);
-        assert_eq!(ewma.ordered_conjuncts(2, 42).as_slice(), &[1, 0]);
+        assert_eq!(ewma.ordered_conjuncts(2).as_slice(), &[1, 0]);
     }
 
     #[test]

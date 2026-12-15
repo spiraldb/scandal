@@ -113,7 +113,7 @@ impl ScanWorker {
                             self.registration
                                 .bindings
                                 .ewma
-                                .selectivity_ppm(idx, 0)
+                                .selectivity_ppm(idx)
                                 .is_none()
                         })
                 },

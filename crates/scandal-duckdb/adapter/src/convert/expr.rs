@@ -75,6 +75,7 @@ use crate::convert::compare::compare;
 use crate::convert::compare::compare_mode;
 use crate::convert::dtype::FromLogicalType;
 use crate::convert::integer_mean::IntegerMean;
+use crate::convert::table_filter::FilterConjuncts;
 use crate::convert::table_filter::dynamic_filter_expr;
 use crate::cpp::DUCKDB_TYPE;
 use crate::cpp::DUCKDB_VX_EXPR_TYPE;
@@ -402,6 +403,7 @@ fn try_from_bound_function(
     Ok(Some(expr))
 }
 
+#[cfg(feature = "_extension")]
 pub fn try_from_bound_expression(
     value: &ExpressionRef,
     fields: &[DuckdbField],
@@ -419,35 +421,55 @@ pub(super) fn try_from_bound_expression_with_col_sub(
     value: &ExpressionRef,
     col_sub: &Expression,
 ) -> VortexResult<Option<Expression>> {
-    // DuckDB combines required predicates and optional join filters on the
-    // same column. Only top-level AND children can be dropped independently.
-    if let Some(BoundConjunction(conj)) = value.as_class()
-        && conj.op == DUCKDB_VX_EXPR_TYPE::DUCKDB_VX_EXPR_TYPE_CONJUNCTION_AND
-    {
-        let mut children = Vec::new();
-        for child in conj.children() {
-            if let Some(expr) = try_from_bound_expression_with_col_sub(child, col_sub)? {
-                children.push(expr);
-            }
-        }
-        return Ok(and_collect(children));
-    }
-    if value.is_optional_filter()
-        && let Some(filter) = super::join_filter::bind(value, col_sub)
-    {
-        return Ok(Some(filter));
-    }
-    let expr = try_from_expression_inner(
+    try_from_expression_inner(
         value,
         ConvertCtx {
             col_sub: Some(col_sub),
             fields: None,
         },
-    )?;
-    if expr.is_none() && !value.is_optional_filter() {
-        vortex_bail!("cannot execute required DuckDB table filter {value}");
+    )
+}
+
+impl FilterConjuncts {
+    /// A complex pushdown may decline the whole expression. A table filter
+    /// has already been delegated by DuckDB and must execute every required term.
+    pub(crate) fn collect_bound_filter(
+        &mut self,
+        value: &ExpressionRef,
+        col_sub: Option<&Expression>,
+        fields: Option<&[DuckdbField]>,
+    ) -> VortexResult<bool> {
+        if let Some(BoundConjunction(conj)) = value.as_class()
+            && conj.op == DUCKDB_VX_EXPR_TYPE::DUCKDB_VX_EXPR_TYPE_CONJUNCTION_AND
+        {
+            for child in conj.children() {
+                if !self.collect_bound_filter(child, col_sub, fields)? {
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
+        }
+        let optional = matches!(value.as_class(), Some(ExpressionClass::BoundFunction(_)))
+            && value.is_optional_filter();
+        if optional
+            && let Some(col) = col_sub
+            && let Some(filter) = super::join_filter::bind(value, col)
+        {
+            self.push(filter, true);
+            return Ok(true);
+        }
+        if let Some(expr) = try_from_expression_inner(value, ConvertCtx { col_sub, fields })? {
+            self.push(expr, optional);
+            return Ok(true);
+        }
+        if col_sub.is_none() {
+            return Ok(false);
+        }
+        if !optional {
+            vortex_bail!("cannot execute required DuckDB table filter {value}");
+        }
+        Ok(true)
     }
-    Ok(expr)
 }
 
 fn is_supported_length_alias(func: &BoundFunction) -> bool {

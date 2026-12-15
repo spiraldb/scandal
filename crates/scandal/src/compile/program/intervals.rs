@@ -47,7 +47,26 @@ struct ParsedInterval {
 }
 
 impl ScanProgram {
-    pub(super) fn split_conjuncts(expr: &BoundExpression) -> Vec<BoundExpression> {
+    /// Keep required terms first. A fused interval must never make a required
+    /// bound optional or force evaluation of a host-rechecked bound.
+    pub(super) fn split_conjuncts(
+        required: Option<&BoundExpression>,
+        advisory: Option<&BoundExpression>,
+    ) -> (Vec<BoundExpression>, usize) {
+        let required = required.map(Self::distinct_terms).unwrap_or_default();
+        let mut advisory = advisory.map(Self::distinct_terms).unwrap_or_default();
+        advisory.retain(|term| !required.contains(term));
+        let mut terms = Self::fuse_conjunctive_intervals(required);
+        let required_count = terms.len();
+        for term in Self::fuse_conjunctive_intervals(advisory) {
+            if !terms.contains(&term) {
+                terms.push(term);
+            }
+        }
+        (terms, required_count)
+    }
+
+    fn distinct_terms(expr: &BoundExpression) -> Vec<BoundExpression> {
         let mut raw = Vec::new();
         Self::collect_conjuncts(expr, &mut raw);
         let mut out = Vec::with_capacity(raw.len());
@@ -60,7 +79,7 @@ impl ScanProgram {
                 deduped.push(c);
             }
         }
-        Self::fuse_conjunctive_intervals(deduped)
+        deduped
     }
 
     /// Fuses top-level conjunctive range bounds on the same deterministic column target

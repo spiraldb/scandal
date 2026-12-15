@@ -157,7 +157,13 @@ impl ScanBuilder {
         self
     }
 
-    /// Share learned predicate costs across scans.
+    /// Install host timing for sampled multi-predicate evaluation.
+    pub fn with_predicate_timing(mut self) -> Self {
+        self.execution_config.sample = Some(crate::host::HostSampler);
+        self
+    }
+
+    /// Share learned predicate costs across scans of the same program.
     pub fn with_ewma(mut self, ewma: Arc<ConjunctEwmaTable>) -> Self {
         self.execution_config.ewma = Some(ewma);
         self

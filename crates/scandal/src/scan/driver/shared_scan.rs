@@ -30,6 +30,7 @@ pub(super) struct ExecutionConfig {
     pub(super) object_binding: Option<Arc<dyn ObjectBinding>>,
     pub(super) options: ScanOptions,
     pub(super) session: Option<VortexSession>,
+    pub(super) sample: Option<crate::host::HostSampler>,
     pub(super) ewma: Option<Arc<ConjunctEwmaTable>>,
 }
 
@@ -249,7 +250,12 @@ impl SharedScan {
                 evidence_observer: execution_config.evidence_observer,
                 program: Arc::clone(request.program()),
                 dictionaries: Default::default(),
-                ewma: execution_config.ewma.unwrap_or_default(),
+                sample: execution_config
+                    .sample
+                    .filter(|_| request.program().conjuncts.len() > 1),
+                ewma: execution_config.ewma.unwrap_or_else(|| {
+                    Arc::new(ConjunctEwmaTable::new(request.program().conjuncts.len()))
+                }),
                 row_idx_offset: options.row_idx_offset,
                 reverse_rows: output.is_reverse_rows(),
                 unnest_max_rows: request

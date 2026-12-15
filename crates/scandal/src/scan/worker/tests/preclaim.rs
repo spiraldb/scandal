@@ -160,8 +160,7 @@ fn changed_retained_proof_skips_materialization_but_validates_seams() -> VortexR
             &dtype,
             Some(predicate),
             ColMask::from_indices(vec![FieldId(0)]),
-        )?
-        .with_skip_unselective_dynamic(false);
+        )?;
         let scan = Scan::builder(plan, request, ScanOrder::RowOrdered)?
             .with_options(ScanOptions::new().with_max_expansion_permits_per_scan(1))
             .start();
@@ -230,8 +229,7 @@ fn reverse_update_rechecks_physical_spans_before_opening_uneven_children() -> Vo
     let request = ScanRequest::new(
         Some(predicate),
         Emit::Project(test_row_idx_expr().bind(&dtype)?),
-    )
-    .with_skip_unselective_dynamic(false);
+    );
     let scan = Scan::builder(plan, request, ScanOrder::Reverse)?
         .with_options(ScanOptions::new().with_max_expansion_permits_per_scan(1))
         .with_row_idx_offset(1000)

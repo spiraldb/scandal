@@ -78,6 +78,22 @@ impl ScanRequest {
         )))
     }
 
+    /// Compile with session rules and an explicit host recheck contract.
+    /// For projections the host must recheck `advisory` on returned rows.
+    /// Aggregation and unnesting always enforce both filters.
+    /// Required terms always win, including duplicates and dynamic predicates.
+    #[must_use]
+    pub fn new_with_advisory_filter(
+        required: Option<BoundExpression>,
+        advisory: Option<BoundExpression>,
+        emit: Emit,
+        session: &VortexSession,
+    ) -> Self {
+        Self::from_program(Arc::new(ScanProgram::compile_with_advisory_filter(
+            required, advisory, emit, session,
+        )))
+    }
+
     /// Preserve explicit input column masks when deriving a projection.
     pub fn project_columns(
         dtype: &DType,
@@ -137,13 +153,6 @@ impl ScanRequest {
     #[must_use]
     pub fn with_reorderable_aggregates(mut self, accepts: impl Fn(&AggRequest) -> bool) -> Self {
         Arc::make_mut(&mut self.program).set_reorderable_aggregates(accepts);
-        self
-    }
-
-    /// Allow skipping unselective dynamic filters when the host rechecks them.
-    #[must_use]
-    pub fn with_skip_unselective_dynamic(mut self, enabled: bool) -> Self {
-        Arc::make_mut(&mut self.program).set_skip_unselective_dynamic(enabled);
         self
     }
 

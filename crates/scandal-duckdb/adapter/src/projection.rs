@@ -23,6 +23,7 @@ use vortex::scalar::Scalar;
 use vortex::scan::selection::Selection;
 use vortex_utils::aliases::hash_set::HashSet;
 
+use crate::convert::FilterConjuncts;
 use crate::convert::try_from_table_filter;
 use crate::convert::try_from_virtual_column_filter;
 use crate::duckdb::LogicalType;
@@ -206,6 +207,26 @@ fn push_filter_expr(filter_exprs: &mut Vec<Expression>, expr: &Expression) {
     }
 }
 
+impl FilterConjuncts {
+    fn bind(
+        mut self,
+        dtype: &DType,
+        allow_advisory: bool,
+    ) -> VortexResult<(Option<BoundExpression>, Option<BoundExpression>)> {
+        // A required occurrence takes precedence over any optional duplicate.
+        self.advisory.retain(|expr| !self.required.contains(expr));
+        if !allow_advisory {
+            self.required.append(&mut self.advisory);
+        }
+        let bind = |expressions: Vec<Expression>| {
+            and_collect(expressions)
+                .map(|expr| expr.bind(dtype)?.optimize_recursive())
+                .transpose()
+        };
+        Ok((bind(self.required)?, bind(self.advisory)?))
+    }
+}
+
 impl Filter {
     /// Variant of [`Self::new_with_unnest`] for unnest scans: any dynamic/table filter targeting the unnested
     /// `storage_idx` column is converted against `elem_dtype` (`root()` = element) and returned in
@@ -214,11 +235,12 @@ impl Filter {
         table_filter_set: Option<&TableFilterSetRef>,
         column_ids: &[u64],
         column_fields: &[DuckdbField],
-        additional_filters: &[Expression],
+        additional_filters: &FilterConjuncts,
+        allow_advisory: bool,
         dtype: &DType,
         unnest_col: Option<(usize, &DType)>,
-    ) -> VortexResult<(Self, Vec<Expression>)> {
-        let mut table_filter_exprs = Vec::new();
+    ) -> VortexResult<(Self, Vec<Expression>, Option<BoundExpression>)> {
+        let mut filters = FilterConjuncts::default();
         let mut unnest_elem_filter_exprs = Vec::new();
         if let Some(filter) = table_filter_set {
             for (idx, ex) in filter.into_iter().filter(|(idx, _)| {
@@ -236,14 +258,15 @@ impl Filter {
                     continue;
                 }
                 let name = &column_fields.get(col_idx).vortex_expect("exists").name;
-                if let Some(expr) = try_from_table_filter(ex, &col(name.as_str()), dtype)? {
-                    push_filter_expr(&mut table_filter_exprs, &expr);
-                }
+                filters.collect_table_filter(ex, &col(name.as_str()), dtype)?;
             }
         }
 
-        for expr in additional_filters {
-            push_filter_expr(&mut table_filter_exprs, expr);
+        for expr in &additional_filters.required {
+            push_filter_expr(&mut filters.required, expr);
+        }
+        for expr in &additional_filters.advisory {
+            push_filter_expr(&mut filters.advisory, expr);
         }
 
         let mut row_selection = Selection::All;
@@ -257,16 +280,14 @@ impl Filter {
             }
         };
 
-        let filter = and_collect(table_filter_exprs)
-            .map(|expr| expr.bind(dtype)?.optimize_recursive())
-            .transpose()?;
+        let (filter, advisory) = filters.bind(dtype, allow_advisory)?;
 
         let out = Self {
             filter,
             row_selection,
             row_range,
         };
-        Ok((out, unnest_elem_filter_exprs))
+        Ok((out, unnest_elem_filter_exprs, advisory))
     }
 }
 
@@ -293,6 +314,8 @@ pub fn extract_schema_from_dtype(dtype: &DType) -> VortexResult<Vec<DuckdbField>
 #[cfg(test)]
 mod tests {
     use vortex::dtype::DType;
+    use vortex::expr::and;
+    use vortex::expr::gt;
     use vortex::expr::lit;
     use vortex::expr::pack;
     use vortex::expr::root;
@@ -446,6 +469,33 @@ mod tests {
         );
         assert_eq!(result.projection, expected);
         assert_eq!(result.file_row_number_column_pos, Some(1));
+    }
+
+    #[test]
+    fn optional_conjuncts_cannot_weaken_required_filters() -> VortexResult<()> {
+        let dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
+        let required = gt(root(), lit(10i32));
+        let advisory = gt(root(), lit(20i32));
+        let mut filters = FilterConjuncts::default();
+        filters.push(required.clone(), true);
+        filters.push(advisory.clone(), true);
+        filters.push(required.clone(), false);
+
+        let (exact, hint) = filters.clone().bind(&dtype, true)?;
+        assert_eq!(exact, Some(required.bind(&dtype)?.optimize_recursive()?));
+        assert_eq!(hint, Some(advisory.bind(&dtype)?.optimize_recursive()?));
+
+        let (exact, hint) = filters.bind(&dtype, false)?;
+        let combined = and(required, advisory);
+        assert_eq!(exact, Some(combined.bind(&dtype)?.optimize_recursive()?));
+        assert!(hint.is_none());
+
+        let mut virtual_filter = FilterConjuncts::default();
+        let range = gt(row_idx(), lit(3u64));
+        virtual_filter.push(range.clone(), true);
+        assert_eq!(virtual_filter.required, vec![range]);
+        assert!(virtual_filter.advisory.is_empty());
+        Ok(())
     }
 
     #[test]

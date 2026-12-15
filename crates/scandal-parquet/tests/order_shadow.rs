@@ -46,13 +46,12 @@ fn trial(rep: usize, stream: Stream, delay: Duration) -> VortexResult<()> {
     let mut orders = Vec::new();
     permutations(&mut canonical, 0, &mut orders);
     assert_eq!(orders.len(), (1..=width).product::<usize>());
-    let history = Arc::new(ConjunctEwmaTable::new());
+    let history = Arc::new(ConjunctEwmaTable::new(width));
 
     for (index, domain) in Domain::sequence(stream).enumerate() {
         let fixture = Fixture::write(domain, rep, delay)?;
-        // All comparisons are infallible open, single-column predicates.
-        // ScanProgram::compile assigns every one the same cold prior.
-        let current = history.ordered_conjuncts_with_priors(width, 0, &[900; 4]);
+        // Reading the current order never trains the history.
+        let current = history.ordered_conjuncts(width);
         let start = Instant::now();
         let decision = Decision::new(
             &fixture.file,

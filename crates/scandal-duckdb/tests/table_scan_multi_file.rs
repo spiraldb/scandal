@@ -886,8 +886,16 @@ fn prefix_range_filter_reduces_rows_before_the_join() -> VortexResult<()> {
         let source = format!("scandal_{format}('{path}')");
         let sql = "SELECT payload FROM {t} JOIN build USING (k) ORDER BY payload";
         assert_same(&conn, &source, sql)?;
+        // Both clusters contain matches on either side of the required cutoffs.
+        // Dropping the OR admits extra keys, and dropping either arm loses matches.
+        // read_vortex handles the optional join filter outside the Rust scan.
+        let disjunction = "SELECT payload FROM {t} JOIN build USING (k)
+                           WHERE k < -32700 OR k >= 32700 ORDER BY payload";
+        assert_same(&conn, &source, disjunction)?;
         if format == "vortex" {
-            assert_same(&conn, &format!("read_vortex('{path}')"), sql)?;
+            let reader = format!("read_vortex('{path}')");
+            assert_same(&conn, &reader, sql)?;
+            assert_same(&conn, &reader, disjunction)?;
         }
 
         // A plan annotation only proves DuckDB offered a filter. Check actual scan output.

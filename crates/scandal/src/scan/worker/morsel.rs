@@ -69,26 +69,28 @@ impl ScanWorker {
         if !self.resolve_dynamic_snapshots_on_morsel(&mut execution) {
             return Ok(());
         }
-        if !self.registration.output.has_row_limit()
-            && !self.planner.request.program().is_aggregate()
-        {
-            for (c_idx, conj) in self.planner.request.program().conjuncts.iter().enumerate() {
-                if conj.is_advisory_dynamic()
-                    && execution
-                        .satisfaction_by_slot
-                        .get(c_idx)
-                        .is_none_or(|s| !s.is_all())
+        let program = self.planner.request.program();
+        let history = &self.registration.bindings.ewma;
+        if !self.registration.output.has_row_limit() {
+            for (idx, term) in program.conjuncts.iter().enumerate() {
+                if !term.is_advisory()
+                    || self
+                        .planner
+                        .residuals(&execution.satisfaction_by_slot)
+                        .covers(idx)
                 {
-                    let cur_gen = self.conjunct_dyn_gen(c_idx);
-                    if self
-                        .registration
-                        .bindings
-                        .ewma
-                        .should_skip_advisory_dynamic(c_idx, cur_gen)
-                        && let Some(slot) = execution.satisfaction_by_slot.get_mut(c_idx)
-                    {
-                        *slot = ConjunctSatisfaction::AllAtGen(cur_gen);
-                    }
+                    continue;
+                }
+                let generation = self
+                    .planner
+                    .updates
+                    .get(idx)
+                    .and_then(Option::as_ref)
+                    .map(|u| u.version());
+                if history.should_skip(idx, generation.unwrap_or(0))
+                    && let Some(slot) = execution.satisfaction_by_slot.get_mut(idx)
+                {
+                    *slot = ConjunctSatisfaction::Omitted(generation);
                 }
             }
         }
@@ -97,7 +99,8 @@ impl ScanWorker {
             &execution.morsel.plan,
             self.has_unsatisfied_conjuncts(&execution.satisfaction_by_slot),
         ) {
-            return self.start_filter_then_project(execution);
+            let order = history.order_for(&program.masks.filter_cols);
+            return self.start_filter_then_project(execution, order.into_vec());
         }
 
         self.start_project_phase(execution, &ReadBuffers::empty())

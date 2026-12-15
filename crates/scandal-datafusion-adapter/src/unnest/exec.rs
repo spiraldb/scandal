@@ -144,6 +144,8 @@ impl ScandalUnnestExec {
         dtype: &DType,
         preds: &[PushedPredicate],
     ) -> DFResult<ScanRequest> {
+        // Fusion may absorb an inner FilterExec. Every parent term must hold
+        // before expanding the list, including live dynamic predicates.
         let bound_parent_filter =
             PushedPredicate::bind_conjunction(preds, dtype).map_err(vortex_to_df_err)?;
         let elem_dtype =
@@ -178,8 +180,7 @@ impl ScandalUnnestExec {
             bound_parent_filter,
             Emit::unnest(spec),
             self.source.vortex_session(),
-        )
-        .with_skip_unselective_dynamic(true))
+        ))
     }
 
     async fn init_shared_state(&self) -> DFResult<SharedScanState> {

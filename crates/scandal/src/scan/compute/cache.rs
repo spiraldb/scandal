@@ -131,12 +131,6 @@ impl CacheTask {
             let mut rows = active_rows;
             if let Ok(bitmap) = decode_row_set(bytes.as_slice()) {
                 let next = rows.intersect(&bitmap);
-                let selectivity = next
-                    .len()
-                    .saturating_mul(1_000_000)
-                    .checked_div(rows.len())
-                    .unwrap_or(0);
-                bindings.ewma.record(c_idx, 0, 100, selectivity);
                 if next.is_empty() {
                     return Ok(ComputeOutput {
                         expansion_permit,

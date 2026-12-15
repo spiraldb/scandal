@@ -445,7 +445,6 @@ fn membership_arriving_during_page_index_io_revisits_the_selected_group() -> Vor
         Some(filter),
         ColMask::from_indices(vec![FieldId(1)]),
     )?
-    .with_skip_unselective_dynamic(false)
     .with_requirements(ScanRequirements {
         dynamic_zone_cols: vec![FieldId(0)],
         ..Default::default()

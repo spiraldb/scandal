@@ -60,8 +60,10 @@ use vortex::scalar::Scalar;
 use vortex::scan::analysis::referenced_field_paths;
 use vortex_utils::aliases::hash_map::HashMap;
 
+use crate::convert::FilterConjuncts;
 use crate::convert::PushedAggregate;
 use crate::convert::integer_mean::IntegerMean;
+#[cfg(feature = "_extension")]
 use crate::convert::try_from_bound_expression;
 use crate::convert::try_from_projection_aggregate;
 use crate::convert::try_from_projection_expression;
@@ -120,7 +122,7 @@ pub struct BindState {
     pub dtype: DType,
     pub first_cardinality: Cardinality,
     pub session: VortexSession,
-    pub filters: Vec<Expression>,
+    pub filters: FilterConjuncts,
     pub columns: Vec<DuckdbField>,
     // Non-empty iff this scan is aggregate
     pub aggregates: Vec<ColumnAggregate>,
@@ -139,7 +141,7 @@ impl BindState {
             dtype: DType::Struct(StructFields::empty(), Nullability::NonNullable),
             first_cardinality: Cardinality::Estimate(1),
             session: crate::SESSION.clone(),
-            filters: vec![],
+            filters: FilterConjuncts::default(),
             columns: vec![],
             aggregates: vec![],
             is_remote: false,
@@ -164,7 +166,7 @@ impl BindState {
             dtype,
             first_cardinality,
             session,
-            filters: vec![],
+            filters: FilterConjuncts::default(),
             columns,
             aggregates: vec![],
             is_remote,
@@ -223,6 +225,8 @@ struct SerializedBindState {
     // result types even when a newly bound file has a different schema.
     #[prost(message, optional, tag = "14")]
     aggregate_schema: Option<dtype_pb::DType>,
+    #[prost(message, repeated, tag = "15")]
+    advisory_filters: Vec<expr_pb::Expr>,
 }
 
 pub struct GlobalState {
@@ -441,11 +445,12 @@ pub(crate) fn init_scan_with_projection(
     let unnest_filter_col = unnest_resolved
         .as_ref()
         .map(|(unnest, _, elem_dtype, _, _)| (unnest.storage_idx, elem_dtype));
-    let (filter, dynamic_elem_filters) = Filter::new_with_unnest(
+    let (filter, dynamic_elem_filters, advisory) = Filter::new_with_unnest(
         init_input.table_filter_set(),
         column_ids,
         &bind_data.columns,
         &bind_data.filters,
+        use_scandal && unnest_resolved.is_none() && bind_data.aggregates.is_empty(),
         &bind_data.dtype,
         unnest_filter_col,
     )?;
@@ -507,8 +512,9 @@ pub(crate) fn init_scan_with_projection(
                 &bind_data.session,
             ))
         } else if bind_data.aggregates.is_empty() {
-            Some(ScanRequest::new_with_session(
+            Some(ScanRequest::new_with_advisory_filter(
                 filter.filter.clone(),
+                advisory,
                 Emit::Project(projection.clone()),
                 &bind_data.session,
             ))
@@ -650,19 +656,21 @@ pub fn pushdown_complex_filter(
     bind_data: &mut BindState,
     expr: &ExpressionRef,
 ) -> VortexResult<bool> {
-    let Some(expr) = try_from_bound_expression(expr, &bind_data.columns)? else {
-        return Ok(false);
-    };
-
-    // DuckDB must keep evaluating the filter if Vortex cannot bind it to the scan dtype.
-    if let Err(error) = expr.return_dtype(&bind_data.dtype) {
-        debug!(%expr, %error, "leaving filter to DuckDB");
+    let mut filters = FilterConjuncts::default();
+    if !filters.collect_bound_filter(expr, None, Some(&bind_data.columns))? {
         return Ok(false);
     }
-
+    // Commit only after every conjunct binds. DuckDB retains the whole
+    // expression if any part of the pushdown fails.
+    for term in filters.iter() {
+        if let Err(error) = term.return_dtype(&bind_data.dtype) {
+            debug!(%expr, %error, "leaving filter to DuckDB");
+            return Ok(false);
+        }
+    }
     debug!(%expr, "pushed down expression");
-    bind_data.filters.push(expr);
-
+    bind_data.filters.required.extend(filters.required);
+    bind_data.filters.advisory.extend(filters.advisory);
     Ok(true)
 }
 
@@ -784,7 +792,7 @@ pub fn pushdown_projection_aggregates(
     let Some(filters) = aggregate_table_filters(bind_data, input) else {
         return Ok(false);
     };
-    bind_data.filters.extend(filters);
+    bind_data.filters.required.extend(filters);
     bind_data.aggregates = aggregates;
     Ok(true)
 }
@@ -851,7 +859,7 @@ pub(crate) fn cardinality(
         // DuckDB sizes parallel partial aggregation from the input weight.
         return Cardinality::Estimate(input.rows().max(1));
     }
-    let rows = input.filtered(&bind.dtype, &bind.filters, facts);
+    let rows = input.filtered(&bind.dtype, &bind.filters.required, facts);
     if bind.unnest.is_some() {
         // Parent selectivity is useful for planning but never bounds the
         // number of emitted elements. Element filters have a different domain.
@@ -926,7 +934,10 @@ pub fn serialize(bind_data: &BindState) -> VortexResult<Vec<u8>> {
         extension_mode: bind_data.extension_mode,
         ..Default::default()
     };
-    for expr in &bind_data.filters {
+    for expr in &bind_data.filters.advisory {
+        state.advisory_filters.push(expr.serialize_proto()?);
+    }
+    for expr in &bind_data.filters.required {
         state.filters.push(expr.serialize_proto()?);
     }
     if !bind_data.aggregates.is_empty() {
@@ -988,7 +999,12 @@ pub fn deserialize(
     }
 
     bind_data.extension_mode = state.extension_mode.or(bind_data.extension_mode);
-    bind_data.filters = state
+    bind_data.filters.advisory = state
+        .advisory_filters
+        .iter()
+        .map(|expr| Expression::from_proto(expr, &bind_data.session))
+        .collect::<VortexResult<Vec<_>>>()?;
+    bind_data.filters.required = state
         .filters
         .iter()
         .map(|expr| Expression::from_proto(expr, &bind_data.session))
@@ -1170,7 +1186,7 @@ pub fn pushdown_unnest_filter(
             if vx_expr.return_dtype(&bind_data.dtype).is_err() {
                 return Ok(false);
             }
-            bind_data.filters.push(vx_expr);
+            bind_data.filters.required.push(vx_expr);
             Ok(true)
         }
         (true, true) => {
@@ -1250,11 +1266,13 @@ mod tests {
     #[test]
     fn test_bind_state_clone_preserves_filters_and_mode() -> VortexResult<()> {
         let mut state = BindState::empty();
-        state.filters = vec![gt(col("a"), lit(10i32))];
+        state.filters.required = vec![gt(col("a"), lit(10i32))];
+        state.filters.advisory = vec![gt(col("a"), lit(20i32))];
         state.extension_mode = Some(4);
 
         let cloned = state.clone();
-        assert_eq!(cloned.filters, state.filters);
+        assert_eq!(cloned.filters.required, state.filters.required);
+        assert_eq!(cloned.filters.advisory, state.filters.advisory);
         assert_eq!(cloned.extension_mode, Some(4));
 
         let bytes = serialize(&state)?;
@@ -1262,6 +1280,8 @@ mod tests {
         decoded.extension_mode = None;
         deserialize(&mut decoded, &bytes, &[])?;
         assert_eq!(decoded.extension_mode, Some(4));
+        assert_eq!(decoded.filters.required, state.filters.required);
+        assert_eq!(decoded.filters.advisory, state.filters.advisory);
         Ok(())
     }
 }

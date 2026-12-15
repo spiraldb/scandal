@@ -315,8 +315,7 @@ fn dynamic_rebind_and_ranking_use_only_the_decoded_key_partition() -> VortexResu
     )
     .bind(dtype)?;
     let payload = ColMask::from_indices(vec![FieldId(2)]);
-    let request = ScanRequest::project_columns(dtype, Some(filter), payload.clone())?
-        .with_skip_unselective_dynamic(false);
+    let request = ScanRequest::project_columns(dtype, Some(filter), payload.clone())?;
     // The open snapshot sees no threshold. Publish it while the column
     // index is pending and require the worker to bind the new generation.
     let (scheduler, object, cold) = cold_file(&file.bytes, ObjectLatencyProfile::in_memory())?;

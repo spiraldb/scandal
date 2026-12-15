@@ -127,13 +127,15 @@ impl Planner {
     }
 
     pub(in crate::scan) fn expired(&self, idx: usize, proof: &ConjunctSatisfaction) -> bool {
-        matches!(proof, ConjunctSatisfaction::AllAtGen(_))
-            && !proof.covers_at(|| {
-                self.updates
-                    .get(idx)?
-                    .as_ref()
-                    .map(DynamicExprUpdates::version)
-            })
+        matches!(
+            proof,
+            ConjunctSatisfaction::AllAtGen(_) | ConjunctSatisfaction::Omitted(Some(_))
+        ) && !proof.covers_at(|| {
+            self.updates
+                .get(idx)?
+                .as_ref()
+                .map(DynamicExprUpdates::version)
+        })
     }
 
     pub(in crate::scan) fn subtree_request(

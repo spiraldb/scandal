@@ -9,7 +9,6 @@ use crate::scan::planner::metadata_aggregates::{
 
 pub(super) struct ColumnEvidence {
     pub(super) idx: usize,
-    pub(super) generation: Option<u64>,
     pub(super) bounds: Option<ZoneBounds>,
     pub(super) progress: PruningEvidence,
 }
@@ -22,7 +21,6 @@ struct Counts {
 
 struct Credit {
     column: Option<usize>,
-    rejected_at: Option<u64>,
     counts: Option<Counts>,
     static_zones: u64,
     dynamic_zones: u64,
@@ -31,7 +29,6 @@ struct Credit {
 impl Credit {
     fn reduce(
         column: Option<usize>,
-        generation: Option<u64>,
         progress: PruningEvidence,
         bounds: Option<&ZoneBounds>,
         active: &RowSet,
@@ -43,7 +40,7 @@ impl Credit {
         let live = &result.candidate_rows;
         let counts = prior.map(|prior| {
             let count = |proof: &ConjunctSatisfaction| match proof {
-                ConjunctSatisfaction::None => 0,
+                ConjunctSatisfaction::None | ConjunctSatisfaction::Omitted(_) => 0,
                 ConjunctSatisfaction::Partial(rows) => live.intersect(rows).len(),
                 ConjunctSatisfaction::All | ConjunctSatisfaction::AllAtGen(_) => live.len(),
             };
@@ -59,7 +56,6 @@ impl Credit {
         });
         let credit = Self {
             column,
-            rejected_at: generation.filter(|_| live.is_empty()),
             counts,
             static_zones: result.static_zones_pruned,
             dynamic_zones: result.dynamic_zones_pruned,
@@ -88,13 +84,6 @@ impl Credit {
             }
             worker.flush_telemetry();
         }
-        if let (Some(idx), Some(generation)) = (self.column, self.rejected_at)
-            && generation == worker.conjunct_dyn_gen(idx)
-        {
-            let ewma = &worker.registration.bindings.ewma;
-            ewma.record(idx, 0, 100, 0);
-            ewma.record_dynamic_selectivity(idx, generation, 0);
-        }
     }
 }
 
@@ -121,7 +110,6 @@ impl AppliedFields {
             }
             let (decision, credit) = Credit::reduce(
                 Some(column.idx),
-                column.generation,
                 column.progress,
                 column.bounds.as_ref(),
                 &rows,
@@ -173,15 +161,8 @@ impl AppliedSubtree {
         mut satisfaction: SatisfactionBySlot,
         observe: bool,
     ) -> Self {
-        let (decision, credit) = Credit::reduce(
-            None,
-            None,
-            progress,
-            bounds,
-            active,
-            &mut satisfaction,
-            observe,
-        );
+        let (decision, credit) =
+            Credit::reduce(None, progress, bounds, active, &mut satisfaction, observe);
         let coverage = aggregate.and_then(|(program, demand)| {
             let rows = &decision.candidate_rows;
             if rows.is_empty() {
