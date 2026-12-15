@@ -89,6 +89,48 @@ impl MorselExecution {
         columns: &ColMask,
         buffers: &mut ReadBuffers,
     ) -> VortexResult<Inputs> {
+        self.projection_inputs_for_rows(snapshot, &self.morsel.live_rows, columns, buffers)
+    }
+
+    pub(super) fn try_chain_project(
+        mut self,
+        snapshot: &ComputeSnapshot,
+        active_rows: &RowSet,
+        decode_cols: &ColMask,
+        mut buffers: ReadBuffers,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Result<ComputeOutcome, (Self, ReadBuffers)>> {
+        let inputs =
+            self.projection_inputs_for_rows(snapshot, active_rows, decode_cols, &mut buffers)?;
+        if inputs.lists {
+            return Ok(Err((self, buffers)));
+        }
+        self.morsel.live_rows = active_rows.clone();
+        if inputs.requests.is_empty() && inputs.async_leaves.is_empty() {
+            let output = decode_morsel(&mut self, snapshot, &buffers, ctx)?;
+            let delivery_row_range = self.morsel.delivery_row_range();
+            let result_cache = self.pending_result_cache.take();
+            return Ok(Ok(ComputeOutcome::Decoded {
+                delivery_row_range,
+                output,
+                result_cache,
+            }));
+        }
+        let dependencies = inputs.finish(ProjectInput::Output(decode_cols.clone()), Vec::new());
+        Ok(Ok(ComputeOutcome::ProjectPending {
+            execution: self,
+            buffers,
+            dependencies,
+        }))
+    }
+
+    fn projection_inputs_for_rows(
+        &self,
+        snapshot: &ComputeSnapshot,
+        live_rows: &RowSet,
+        columns: &ColMask,
+        buffers: &mut ReadBuffers,
+    ) -> VortexResult<Inputs> {
         let mut inputs = Inputs::default();
         let plan = &self.morsel.plan;
         let mut collect = |rows: &RowSet, columns: &ColMask| {
@@ -111,7 +153,7 @@ impl MorselExecution {
                 }
             }
         } else {
-            collect(&self.morsel.live_rows, columns)?;
+            collect(live_rows, columns)?;
         }
         inputs
             .requests

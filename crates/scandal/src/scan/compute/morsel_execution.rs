@@ -118,18 +118,6 @@ impl MorselExecution {
         }
     }
 
-    pub(crate) fn collect_reads_masked(
-        &self,
-        program: &ScanProgram,
-        plan: &Plan,
-        rows: &RowSet,
-        cols: &ColMask,
-        out: &mut Vec<IoRequest>,
-    ) -> VortexResult<()> {
-        let masks = masks_for_plan(plan, cols);
-        self.collect_reads_with_masks(program, plan, rows, &masks, true, out)
-    }
-
     pub(crate) fn collect_reads_with_masks(
         &self,
         program: &ScanProgram,

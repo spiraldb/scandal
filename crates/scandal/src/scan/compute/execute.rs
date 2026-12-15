@@ -19,7 +19,6 @@ use crate::scan::unnest::{eval_unnest_elem_filter, execute_unnest_decode, resolv
 
 use super::apply_residual_filters_to_decoded;
 use super::decode::decode_plan_with_cols;
-use super::project::decode_morsel;
 use super::{
     CachedDictFilter, ComputeOutcome, ComputeOutput, ComputeSnapshot, ComputeTask, DecodedOutput,
     DictValuesKey, LiveInputs, MorselExecution, MorselOperation, MorselTask, PlanPath, ReadGoal,
@@ -83,7 +82,7 @@ impl ReadyCompute {
             MorselOperation::FilterStep {
                 order,
                 step,
-                mut active_rows,
+                active_rows,
                 eval_rows,
                 is_partial,
                 is_struct_root,
@@ -93,126 +92,23 @@ impl ReadyCompute {
                 use_full_span,
                 kv_store_meta,
             } => {
-                let program = Arc::clone(&snapshot.bindings.program);
-                let c_idx = order[step];
-                let conjunct = &program.conjuncts[c_idx];
-                if !is_partial
-                    && snapshot
-                        .conjunct_dyn_gens
-                        .as_ref()
-                        .and_then(|g| g.get(c_idx))
-                        .and_then(Option::as_ref)
-                        .is_some()
-                {
-                    let live_eval = ScanProgram::snapshot_dynamic_expr(&conjunct.eval);
-                    if live_eval
-                        .as_opt::<Literal>()
-                        .and_then(|s| s.as_bool_opt())
-                        .is_some_and(|b| b.value() != Some(true))
-                    {
-                        snapshot.record_conjunct_ewma(c_idx, 100, 0);
-                        let delivery_row_range = execution.morsel.delivery_row_range();
-                        drop(buffers);
-                        drop(execution);
-                        return Ok(ComputeOutput {
-                            expansion_permit,
-                            outcome: Box::new(ComputeOutcome::Pruned {
-                                delivery_row_range,
-                                kv_empty_filter: None,
-                                result_cache: None,
-                            }),
-                        });
-                    }
-                }
-                let decode_cols = &FieldDemand::payload(&program, &execution.morsel);
-                let mut survived = execute_single_filter_step(
-                    &mut execution,
-                    &snapshot,
-                    &program,
-                    decode_cols,
-                    c_idx,
-                    &mut active_rows,
-                    &eval_rows,
+                return execute_filter_step_outcome(
+                    snapshot,
+                    execution,
+                    buffers,
+                    order,
+                    step,
+                    active_rows,
+                    eval_rows,
                     is_partial,
                     is_struct_root,
-                    root_validity_plan.as_deref(),
+                    root_validity_plan,
                     filter_fields,
                     col_needs_full,
                     use_full_span,
-                    &buffers,
+                    kv_store_meta,
                     exec_ctx,
-                )?;
-
-                let mut cur_step = step;
-                if survived {
-                    snapshot.resolve(&mut execution, c_idx, &active_rows);
-
-                    // Synchronous multi-conjunct loop: evaluate subsequent steps whose buffers
-                    // are already present in `buffers` (e.g. from Wave-1 coalescing) without
-                    // bouncing back through `advance_filter_step`.
-                    if kv_store_meta.is_none() {
-                        survived = run_sync_filter_loop(
-                            &mut execution,
-                            &snapshot,
-                            &program,
-                            &order,
-                            &mut cur_step,
-                            &mut active_rows,
-                            &mut buffers,
-                            exec_ctx,
-                        )?;
-                    }
-                    if survived {
-                        if cur_step + 1 >= order.len()
-                            && kv_store_meta.is_none()
-                            && let Some(outcome) = try_chain_morsel_decode(
-                                &mut execution,
-                                &snapshot,
-                                &program,
-                                &active_rows,
-                                &mut buffers,
-                                exec_ctx,
-                            )?
-                        {
-                            drop(buffers);
-                            drop(execution);
-                            return Ok(ComputeOutput {
-                                expansion_permit,
-                                outcome: Box::new(outcome),
-                            });
-                        }
-                        let kv_filter_bitmap =
-                            kv_store_meta.map(|meta| (meta, active_rows.clone()));
-                        ComputeOutcome::FilterStep {
-                            execution,
-                            order,
-                            next_step: cur_step + 1,
-                            active_rows,
-                            buffers,
-                            kv_filter_bitmap,
-                        }
-                    } else {
-                        let delivery_row_range = execution.morsel.delivery_row_range();
-                        let result_cache = execution.pending_result_cache.take();
-                        drop(buffers);
-                        drop(execution);
-                        ComputeOutcome::Pruned {
-                            delivery_row_range,
-                            kv_empty_filter: kv_store_meta,
-                            result_cache,
-                        }
-                    }
-                } else {
-                    let delivery_row_range = execution.morsel.delivery_row_range();
-                    let result_cache = execution.pending_result_cache.take();
-                    drop(buffers);
-                    drop(execution);
-                    ComputeOutcome::Pruned {
-                        delivery_row_range,
-                        kv_empty_filter: kv_store_meta,
-                        result_cache,
-                    }
-                }
+                );
             }
             MorselOperation::DictValues {
                 order,
@@ -320,22 +216,26 @@ impl ReadyCompute {
                                 exec_ctx,
                             )?;
                             if survived {
-                                if cur_step + 1 >= order.len()
-                                    && let Some(outcome) = try_chain_morsel_decode(
-                                        &mut execution,
+                                if cur_step + 1 >= order.len() {
+                                    match try_chain_morsel_decode(
+                                        execution,
                                         &snapshot,
                                         &program,
                                         &active_rows,
-                                        &mut buffers,
+                                        buffers,
                                         exec_ctx,
-                                    )?
-                                {
-                                    drop(buffers);
-                                    drop(execution);
-                                    return Ok(ComputeOutput {
-                                        expansion_permit,
-                                        outcome: Box::new(outcome),
-                                    });
+                                    )? {
+                                        Ok(outcome) => {
+                                            return Ok(ComputeOutput {
+                                                expansion_permit,
+                                                outcome: Box::new(outcome),
+                                            });
+                                        }
+                                        Err((returned_execution, returned_buffers)) => {
+                                            execution = returned_execution;
+                                            buffers = returned_buffers;
+                                        }
+                                    }
                                 }
                                 return Ok(ComputeOutput {
                                     expansion_permit,
@@ -424,23 +324,26 @@ impl ReadyCompute {
                         )?;
                     }
                     if loop_survived {
-                        if cur_step + 1 >= order.len()
-                            && kv_store_meta.is_none()
-                            && let Some(outcome) = try_chain_morsel_decode(
-                                &mut execution,
+                        if cur_step + 1 >= order.len() && kv_store_meta.is_none() {
+                            match try_chain_morsel_decode(
+                                execution,
                                 &snapshot,
                                 &program,
                                 &active_rows,
-                                &mut buffers,
+                                buffers,
                                 exec_ctx,
-                            )?
-                        {
-                            drop(buffers);
-                            drop(execution);
-                            return Ok(ComputeOutput {
-                                expansion_permit,
-                                outcome: Box::new(outcome),
-                            });
+                            )? {
+                                Ok(outcome) => {
+                                    return Ok(ComputeOutput {
+                                        expansion_permit,
+                                        outcome: Box::new(outcome),
+                                    });
+                                }
+                                Err((returned_execution, returned_buffers)) => {
+                                    execution = returned_execution;
+                                    buffers = returned_buffers;
+                                }
+                            }
                         }
                         let kv_filter_bitmap =
                             kv_store_meta.map(|meta| (meta, active_rows.clone()));
@@ -1189,7 +1092,6 @@ fn run_sync_filter_loop(
         return Ok(true);
     };
     if *cur_step + 1 >= order.len()
-        || (!execution.wave1_fused_filters && execution.decode_cache.col_cache.is_empty())
         || !execution.kv_probed_conjuncts.is_empty()
         || execution.pending_result_cache.is_some()
     {
@@ -1402,60 +1304,179 @@ fn run_sync_filter_loop(
 }
 
 fn try_chain_morsel_decode(
-    execution: &mut MorselExecution,
+    mut execution: MorselExecution,
     snapshot: &ComputeSnapshot,
     program: &ScanProgram,
     active_rows: &RowSet,
-    buffers: &mut ReadBuffers,
+    buffers: ReadBuffers,
     exec_ctx: &mut ExecutionCtx,
-) -> VortexResult<Option<ComputeOutcome>> {
-    if program.is_aggregate() || program.is_unnest() || snapshot.needs_residual_filter(execution) {
-        return Ok(None);
+) -> VortexResult<Result<ComputeOutcome, (MorselExecution, ReadBuffers)>> {
+    if program.is_aggregate() || program.is_unnest() || snapshot.needs_residual_filter(&execution) {
+        return Ok(Err((execution, buffers)));
     }
     let decode_cols = &program.masks.output_cols;
-    if !execution.wave1_fused_payload {
-        let all_cached = decode_cols.indices().is_some_and(|ids| {
-            ids.iter().all(|&id| {
-                execution
-                    .decode_cache
-                    .col_cache
-                    .has(program.slot_for_field_id(id), active_rows)
-            })
-        });
-        if !all_cached {
-            return Ok(None);
-        }
-    }
     if ReadGoal::Decode.needs_stage(
         &execution.morsel.plan,
         &masks_for_plan(&execution.morsel.plan, decode_cols),
     ) {
-        return Ok(None);
+        return Ok(Err((execution, buffers)));
     }
-    let mut decode_reqs = Vec::new();
-    let decode_ready = execution
-        .collect_reads_masked(
+    if !execution.decode_cache.col_cache.is_empty() {
+        let payload = FieldDemand::payload(program, &execution.morsel);
+        let live = LiveInputs::new(
             program,
+            &payload,
+            snapshot.residuals(&execution.satisfaction_by_slot),
+            None,
             &execution.morsel.plan,
-            active_rows,
-            decode_cols,
-            &mut decode_reqs,
-        )
-        .is_ok()
-        && decode_reqs.iter().all(|r| buffers.satisfies_request(r));
-    if !decode_ready {
-        return Ok(None);
+        );
+        execution
+            .decode_cache
+            .col_cache
+            .retain_live(|slot| live.slot(slot));
     }
-    for r in &decode_reqs {
-        let _ = buffers.ensure_subrange_entry(r);
+    execution.try_chain_project(snapshot, active_rows, decode_cols, buffers, exec_ctx)
+}
+
+/// Evaluates a bound filter step and, when subsequent conjuncts and projection
+/// inputs are already resident, chains them into the same compute turn.
+#[expect(clippy::too_many_arguments)]
+pub(in crate::scan) fn execute_filter_step_outcome(
+    snapshot: ComputeSnapshot,
+    mut execution: MorselExecution,
+    mut buffers: ReadBuffers,
+    order: Vec<usize>,
+    step: usize,
+    mut active_rows: RowSet,
+    eval_rows: RowSet,
+    is_partial: bool,
+    is_struct_root: bool,
+    root_validity_plan: Option<Arc<Plan>>,
+    filter_fields: Vec<(FieldId, Arc<Plan>, Vec<FieldMask>)>,
+    col_needs_full: Vec<bool>,
+    use_full_span: bool,
+    kv_store_meta: Option<super::ResultCacheCandidate>,
+    exec_ctx: &mut ExecutionCtx,
+) -> VortexResult<ComputeOutput> {
+    let expansion_permit = execution
+        .morsel
+        .subtree_context
+        .resources
+        .expansion_permit
+        .clone();
+    let program = Arc::clone(&snapshot.bindings.program);
+    let c_idx = order[step];
+    let conjunct = &program.conjuncts[c_idx];
+    if !is_partial
+        && snapshot
+            .conjunct_dyn_gens
+            .as_ref()
+            .and_then(|g| g.get(c_idx))
+            .and_then(Option::as_ref)
+            .is_some()
+    {
+        let live_eval = ScanProgram::snapshot_dynamic_expr(&conjunct.eval);
+        if live_eval
+            .as_opt::<Literal>()
+            .and_then(|s| s.as_bool_opt())
+            .is_some_and(|b| b.value() != Some(true))
+        {
+            snapshot.record_conjunct_ewma(c_idx, 100, 0);
+            let delivery_row_range = execution.morsel.delivery_row_range();
+            drop(buffers);
+            drop(execution);
+            return Ok(ComputeOutput {
+                expansion_permit,
+                outcome: Box::new(ComputeOutcome::Pruned {
+                    delivery_row_range,
+                    kv_empty_filter: None,
+                    result_cache: None,
+                }),
+            });
+        }
     }
-    execution.morsel.live_rows = active_rows.clone();
-    let decoded = decode_morsel(execution, snapshot, buffers, exec_ctx)?;
+    let decode_cols = &FieldDemand::payload(&program, &execution.morsel);
+    let mut survived = execute_single_filter_step(
+        &mut execution,
+        &snapshot,
+        &program,
+        decode_cols,
+        c_idx,
+        &mut active_rows,
+        &eval_rows,
+        is_partial,
+        is_struct_root,
+        root_validity_plan.as_deref(),
+        filter_fields,
+        col_needs_full,
+        use_full_span,
+        &buffers,
+        exec_ctx,
+    )?;
+
+    let mut cur_step = step;
+    if survived {
+        snapshot.resolve(&mut execution, c_idx, &active_rows);
+
+        if kv_store_meta.is_none() {
+            survived = run_sync_filter_loop(
+                &mut execution,
+                &snapshot,
+                &program,
+                &order,
+                &mut cur_step,
+                &mut active_rows,
+                &mut buffers,
+                exec_ctx,
+            )?;
+        }
+        if survived {
+            if cur_step + 1 >= order.len() && kv_store_meta.is_none() {
+                match try_chain_morsel_decode(
+                    execution,
+                    &snapshot,
+                    &program,
+                    &active_rows,
+                    buffers,
+                    exec_ctx,
+                )? {
+                    Ok(outcome) => {
+                        return Ok(ComputeOutput {
+                            expansion_permit,
+                            outcome: Box::new(outcome),
+                        });
+                    }
+                    Err((returned_execution, returned_buffers)) => {
+                        execution = returned_execution;
+                        buffers = returned_buffers;
+                    }
+                }
+            }
+            let kv_filter_bitmap = kv_store_meta.map(|meta| (meta, active_rows.clone()));
+            return Ok(ComputeOutput {
+                expansion_permit,
+                outcome: Box::new(ComputeOutcome::FilterStep {
+                    execution,
+                    order,
+                    next_step: cur_step + 1,
+                    active_rows,
+                    buffers,
+                    kv_filter_bitmap,
+                }),
+            });
+        }
+    }
+
     let delivery_row_range = execution.morsel.delivery_row_range();
     let result_cache = execution.pending_result_cache.take();
-    Ok(Some(ComputeOutcome::Decoded {
-        delivery_row_range,
-        output: decoded,
-        result_cache,
-    }))
+    drop(buffers);
+    drop(execution);
+    Ok(ComputeOutput {
+        expansion_permit,
+        outcome: Box::new(ComputeOutcome::Pruned {
+            delivery_row_range,
+            kv_empty_filter: kv_store_meta,
+            result_cache,
+        }),
+    })
 }

@@ -248,28 +248,79 @@ impl ScanWorker {
                 };
                 if !direct {
                     let buffers = buffers.clone();
+                    let is_partial_hint = eval_rows.len() < active_rows.len();
+                    let kv_store_meta = self.build_filter_bitmap_store_meta(
+                        &execution,
+                        c_idx,
+                        &eval_rows,
+                        is_partial_hint,
+                        0,
+                    );
                     return self.poll_resident(buffers.total_bytes(), move |io| {
                         Box::pin(async move {
-                            let prepared = io
-                                .compute(move |_| {
-                                    let exact = Exact::bind(
-                                        &snapshot,
-                                        &execution,
-                                        c_idx,
-                                        &active_rows,
-                                        eval_rows,
-                                    )?;
-                                    Ok(Box::new(Prepared {
+                            io.compute(move |exec_ctx| {
+                                let exact = Exact::bind(
+                                    &snapshot,
+                                    &execution,
+                                    c_idx,
+                                    &active_rows,
+                                    eval_rows,
+                                )?;
+                                if let Exact::Fields(binding, requests) = exact {
+                                    if !binding.lists
+                                        && requests.iter().all(|req| buffers.satisfies_request(req))
+                                    {
+                                        let carried = if requests.is_empty() {
+                                            buffers
+                                        } else {
+                                            let (carried, _) = buffers.prepare_reads(requests);
+                                            carried
+                                        };
+                                        let kv_store_meta = kv_store_meta.map(|mut meta| {
+                                            meta.storage_bytes_read = binding.filter_req_bytes;
+                                            meta
+                                        });
+                                        let output =
+                                            crate::scan::compute::execute_filter_step_outcome(
+                                                snapshot,
+                                                execution,
+                                                carried,
+                                                order,
+                                                step,
+                                                active_rows,
+                                                binding.eval_rows,
+                                                binding.is_partial,
+                                                binding.is_struct_root,
+                                                binding.root_validity_plan,
+                                                binding.filter_fields,
+                                                binding.col_needs_full,
+                                                binding.use_full_span,
+                                                kv_store_meta,
+                                                exec_ctx,
+                                            )?;
+                                        return Ok(Resident::Outcome(Box::new(output)));
+                                    }
+                                    let prepared = Box::new(Prepared {
                                         execution,
                                         order,
                                         step,
                                         active_rows,
                                         buffers,
-                                        exact,
-                                    }))
-                                })
-                                .await?;
-                            Ok(Resident::Filter(prepared))
+                                        exact: Exact::Fields(binding, requests),
+                                    });
+                                    return Ok(Resident::Filter(prepared));
+                                }
+                                let prepared = Box::new(Prepared {
+                                    execution,
+                                    order,
+                                    step,
+                                    active_rows,
+                                    buffers,
+                                    exact,
+                                });
+                                Ok(Resident::Filter(prepared))
+                            })
+                            .await
                         })
                     });
                 }

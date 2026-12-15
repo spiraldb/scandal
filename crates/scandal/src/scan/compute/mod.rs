@@ -8,6 +8,7 @@
 pub(super) mod cache;
 mod decode;
 mod execute;
+pub(in crate::scan) use execute::execute_filter_step_outcome;
 mod issued;
 pub use crate::operator::{ComputeResult, ComputeWork};
 pub(super) use issued::ComputeIssuer;

@@ -126,6 +126,7 @@ pub(in crate::scan::worker) struct FilterWave {
 
 pub(in crate::scan::worker) enum Resident {
     Filter(Box<Prepared>),
+    Outcome(Box<ComputeOutput>),
     FilterOffers(Box<(Admission, Offers)>),
     Zones(SubtreeAcquisition),
     SubtreeOffers(SubtreeAcquisition, Vec<Offer>),
@@ -265,6 +266,11 @@ impl ScanWorker {
                 self.admit_filter(admission, offers)
             }
             Resident::Filter(prepared) => self.accept_filter(*prepared),
+            Resident::Outcome(output) => {
+                let completed = self.complete_turn::<false>(*output)?;
+                debug_assert!(completed.is_none());
+                Ok(())
+            }
             Resident::Aggregates(execution, buffers, demand, fields) => {
                 self.finish_field_aggregates(execution, buffers, demand, fields)
             }

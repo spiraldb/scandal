@@ -1324,7 +1324,6 @@ fn unlock_io_compute_work_prioritized_before_terminal_emit_batch() -> VortexResu
     };
     assert!(w_f0.unlocks_io());
     worker.complete(w_f0.execute()?)?;
-    worker.run_unlock()?;
 
     // 3. Complete BOTH Chunk 0's payload read (making Chunk 0 terminal `EmitBatch` ready!)
     //    AND Chunk 1's filter read (making Chunk 1 `UnlockIo` filter ready!) simultaneously!
@@ -1357,7 +1356,6 @@ fn unlock_io_compute_work_prioritized_before_terminal_emit_batch() -> VortexResu
         "UnlockIo filter work must be prioritized ahead of terminal EmitBatch work"
     );
     worker.complete(first.execute()?)?;
-    worker.run_unlock()?;
 
     // Now Chunk 1's payload read is ALREADY queued in `IoScheduler` before Chunk 0 decodes!
     prs.clear();
@@ -6240,21 +6238,9 @@ fn wave1_resolved_followup_reads_flush_promptly_despite_ready_unlock_io() -> Vor
     let scan = Scan::open_with_scheduler(plan, request, Arc::clone(&sched), ScanOrder::RowOrdered)?;
     let mut w = scan.worker();
 
-    // Finish dependency planning up to the first morsel filter.
-    let work0 = loop {
-        let ScanWorkerProgress::Compute(work) = w.step()? else {
-            panic!("expected planning work or a filter")
-        };
-        assert!(work.unlocks_io());
-        if let Some(row) = work.delivery_row_start() {
-            assert_eq!(row, 0);
-            break work;
-        }
-        w.complete(work.execute()?)?;
-    };
-    let res0 = work0.execute()?;
-    w.complete(res0)?;
-    w.run_unlock()?;
+    // Drain the two morsels' fused filter+project compute turns; both
+    // follow-up reads must be flushed promptly once the worker blocks on I/O.
+    w.plan_until_blocked()?;
 
     // Follow-up demand must be visible even if the host does not poll again.
     let mut dispatched = Vec::new();
@@ -6657,14 +6643,6 @@ mod list_access;
 mod pruned_pages;
 
 impl super::ScanWorker {
-    fn run_unlock(&mut self) -> VortexResult<()> {
-        let ScanWorkerProgress::Compute(work) = self.step()? else {
-            panic!("expected dependency computation before terminal decode");
-        };
-        assert!(work.unlocks_io());
-        self.complete(work.execute()?)
-    }
-
     fn plan_until_blocked(&mut self) -> VortexResult<()> {
         loop {
             match self.step()? {

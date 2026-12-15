@@ -22,15 +22,15 @@ impl DecodeInputCollector for Requests {
 
 #[derive(Debug)]
 pub(in crate::scan::worker) struct BoundFields {
-    eval_rows: RowSet,
-    is_partial: bool,
-    is_struct_root: bool,
-    root_validity_plan: Option<Arc<Plan>>,
-    filter_fields: Vec<(FieldId, Arc<Plan>, Vec<FieldMask>)>,
-    col_needs_full: Vec<bool>,
-    use_full_span: bool,
-    filter_req_bytes: u64,
-    lists: bool,
+    pub(super) eval_rows: RowSet,
+    pub(super) is_partial: bool,
+    pub(super) is_struct_root: bool,
+    pub(super) root_validity_plan: Option<Arc<Plan>>,
+    pub(super) filter_fields: Vec<(FieldId, Arc<Plan>, Vec<FieldMask>)>,
+    pub(super) col_needs_full: Vec<bool>,
+    pub(super) use_full_span: bool,
+    pub(super) filter_req_bytes: u64,
+    pub(super) lists: bool,
 }
 
 pub(super) enum DictionaryValues {
