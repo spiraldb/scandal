@@ -88,8 +88,7 @@ fn tightening_between_remote_completions_applies_to_both_chunks() -> VortexResul
         &dtype,
         Some(predicate.clone()),
         ColMask::from_indices(vec![FieldId(0)]),
-    )?
-    .with_skip_unselective_dynamic(false);
+    )?;
     let aggregate = ScanRequest::from_program(Arc::new(ScanProgram::compile_aggregates(
         Some(predicate),
         vec![AggRequest::row_count()],

@@ -2316,8 +2316,7 @@ fn dynamic_expression_arbitrary_shape_refreshes_zone_proofs_and_subtree_request(
         &st_dt,
         Some(dyn_pred),
         ColMask::from_indices(vec![FieldId(0)]),
-    )?
-    .with_skip_unselective_dynamic(false);
+    )?;
 
     let recorded_filters: Arc<Mutex<Vec<Vec<BoundExpression>>>> = Arc::new(Mutex::new(Vec::new()));
     let leaf_decodes = Arc::new(AtomicUsize::new(0));
@@ -2698,8 +2697,7 @@ fn advisory_dynamic_bailout_periodic_reprobe_and_dyn_gen_recovery() -> VortexRes
         Plan::from_partitions(st_dt.clone(), children)
     };
 
-    // Soundness guard (OFF by default!): `ScanProgram::compile` without `.with_skip_unselective_dynamic(true)`
-    // treats dynamic filters as exact and evaluates ALL 20 morsels!
+    // A required dynamic predicate must evaluate all 20 morsels.
     let k_decodes_exact = Arc::new(AtomicUsize::new(0));
     let plan_exact = build_morsels(&[5_i64; 20], &k_decodes_exact);
     let rhs_a: Arc<Mutex<Option<ScalarValue>>> =
@@ -2719,7 +2717,7 @@ fn advisory_dynamic_bailout_periodic_reprobe_and_dyn_gen_recovery() -> VortexRes
         Some(pred_a.clone()),
         ColMask::from_indices(vec![FieldId(1)]),
     )?);
-    assert!(!program_exact.conjuncts()[0].is_advisory_dynamic());
+    assert!(!program_exact.conjuncts()[0].is_advisory());
     let scan_exact = Scan::open_with_scheduler(
         plan_exact,
         ScanRequest::from_program(program_exact),
@@ -2729,16 +2727,46 @@ fn advisory_dynamic_bailout_periodic_reprobe_and_dyn_gen_recovery() -> VortexRes
     assert_eq!(drain_scan_i64(&scan_exact, &sched)?.len(), 80);
     assert_eq!(k_decodes_exact.load(Ordering::Relaxed), 20);
 
-    // Case A: Opt-in `.with_skip_unselective_dynamic(true)` over 20 unselective morsels (`k = 5 < 1000`).
+    // A static term may be omitted only when a host rechecks it. Make
+    // the first omitted morsel fail it, followed by a matching morsel.
+    // A pushed limit must never fill up with the failing rows.
+    for limited in [false, true] {
+        let decodes = Arc::new(AtomicUsize::new(0));
+        let plan = build_morsels(&[1, 1, 1, 1, 20, 1], &decodes);
+        let request = ScanRequest::new_with_advisory_filter(
+            None,
+            Some(lt(col("dyn_k"), lit(10_i64)).bind(&st_dt)?),
+            Emit::project_col_mask(&st_dt, &ColMask::from_indices(vec![FieldId(1)]))?,
+            EvidenceEvaluator::default_session(),
+        );
+        let builder =
+            Scan::builder_with_scheduler(plan, request, Arc::clone(&sched), ScanOrder::RowOrdered)?;
+        let scan = if limited {
+            builder.with_row_limit(19)
+        } else {
+            builder
+        }
+        .start();
+        let rows = drain_scan_i64(&scan, &sched)?;
+        if limited {
+            assert_eq!(rows.len(), 19);
+            assert_eq!(&rows[16..], &[5, 5, 5]);
+        } else {
+            assert_eq!(&rows[16..20], &[4, 4, 4, 4]);
+            assert_eq!(decodes.load(Ordering::Relaxed), 5);
+        }
+    }
+
+    // Case A: Host rechecks the predicate over 20 unselective morsels (`k = 5 < 1000`).
     // Evaluates warmup morsels 0,1,2,3 (4) + periodic re-probes at 5, 8, 13 (3) = 7 decodes (< 20!).
     let k_decodes_a = Arc::new(AtomicUsize::new(0));
     let plan_a = build_morsels(&[5_i64; 20], &k_decodes_a);
-    let request_a = ScanRequest::project_columns(
-        &st_dt,
+    let request_a = ScanRequest::new_with_advisory_filter(
+        None,
         Some(pred_a),
-        ColMask::from_indices(vec![FieldId(1)]),
-    )?
-    .with_skip_unselective_dynamic(true);
+        Emit::project_col_mask(&st_dt, &ColMask::from_indices(vec![FieldId(1)]))?,
+        EvidenceEvaluator::default_session(),
+    );
     let scan_a =
         Scan::open_with_scheduler(plan_a, request_a, Arc::clone(&sched), ScanOrder::RowOrdered)?;
     assert_eq!(drain_scan_i64(&scan_a, &sched)?.len(), 80);
@@ -2764,12 +2792,12 @@ fn advisory_dynamic_bailout_periodic_reprobe_and_dyn_gen_recovery() -> VortexRes
         col("dyn_k"),
     )
     .bind(&st_dt)?;
-    let request_b = ScanRequest::project_columns(
-        &st_dt,
+    let request_b = ScanRequest::new_with_advisory_filter(
+        None,
         Some(pred_b),
-        ColMask::from_indices(vec![FieldId(1)]),
-    )?
-    .with_skip_unselective_dynamic(true);
+        Emit::project_col_mask(&st_dt, &ColMask::from_indices(vec![FieldId(1)]))?,
+        EvidenceEvaluator::default_session(),
+    );
     let scan_b =
         Scan::open_with_scheduler(plan_b, request_b, Arc::clone(&sched), ScanOrder::RowOrdered)?;
     let rows_b = drain_scan_i64(&scan_b, &sched)?;
@@ -2794,12 +2822,12 @@ fn advisory_dynamic_bailout_periodic_reprobe_and_dyn_gen_recovery() -> VortexRes
         col("dyn_k"),
     )
     .bind(&st_dt)?;
-    let request_c = ScanRequest::project_columns(
-        &st_dt,
+    let request_c = ScanRequest::new_with_advisory_filter(
+        None,
         Some(pred_c),
-        ColMask::from_indices(vec![FieldId(1)]),
-    )?
-    .with_skip_unselective_dynamic(true);
+        Emit::project_col_mask(&st_dt, &ColMask::from_indices(vec![FieldId(1)]))?,
+        EvidenceEvaluator::default_session(),
+    );
     let scan_c =
         Scan::open_with_scheduler(plan_c, request_c, Arc::clone(&sched), ScanOrder::RowOrdered)?;
     let mut w_c = scan_c.worker();
@@ -6033,8 +6061,7 @@ fn wave1_outer_zoned_plan_prunes_remaining_chunks_on_mid_scan_dynamic_advance() 
         [col("k").bind(&dt)?],
     )?;
     let request =
-        ScanRequest::project_columns(&dt, Some(dyn_pred), ColMask::from_indices(vec![FieldId(0)]))?
-            .with_skip_unselective_dynamic(false);
+        ScanRequest::project_columns(&dt, Some(dyn_pred), ColMask::from_indices(vec![FieldId(0)]))?;
     let scan = Scan::open(outer_zoned, request, ScanOrder::RowOrdered)?;
     let mut worker = scan.worker();
 

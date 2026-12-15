@@ -139,7 +139,7 @@ impl ScanWorker {
                 &execution.satisfaction_by_slot,
             )
         {
-            FieldJob::collect(&mut wave.fields, c_idx, generation, binding);
+            FieldJob::collect(&mut wave.fields, c_idx, binding);
         }
         if let Some(path) = path {
             let mut candidate = PathCandidate {
@@ -303,7 +303,6 @@ impl ScanWorker {
         let mut bytes = 0usize;
         for (offer, sources, data_rows) in offers {
             let c_idx = offer.idx;
-            let generation = offer.generation;
             let Acquisition::Probe(plan) = offer.admit(self, context, true) else {
                 continue;
             };
@@ -314,7 +313,6 @@ impl ScanWorker {
                 self.evidence_task(sources.zones, 0..data_rows, vec![(c_idx, plan)], progress);
             tasks.push(PreFilterEvidenceTask {
                 c_idx,
-                generation,
                 bounds,
                 task,
             });

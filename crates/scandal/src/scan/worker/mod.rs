@@ -125,7 +125,6 @@ pub struct WorkerStats {
 #[derive(Debug)]
 struct PreFilterEvidenceTask {
     c_idx: usize,
-    generation: Option<u64>,
     bounds: Option<ZoneBounds>,
     task: evidence::EvidenceTask,
 }
@@ -536,17 +535,6 @@ impl ScanWorker {
                         }
                     }
                     Some(false) | None => {
-                        self.registration.bindings.ewma.record(
-                            c_idx,
-                            0,
-                            execution.morsel.live_rows.len(),
-                            0,
-                        );
-                        self.registration.bindings.ewma.record_dynamic_selectivity(
-                            c_idx,
-                            cached.dyn_gen,
-                            0,
-                        );
                         self.registration
                             .output
                             .mark_pruned(execution.morsel.delivery_row_range());
@@ -2109,11 +2097,7 @@ impl ScanWorker {
             .registration
             .bindings
             .ewma
-            .ordered_conjuncts_with_priors(
-                self.planner.request.program().conjuncts.len(),
-                0,
-                &self.planner.request.program().conjunct_priors,
-            );
+            .ordered_conjuncts(self.planner.request.program().conjuncts.len());
         let active_rows = execution.morsel.live_rows.clone();
         self.advance_filter_step(execution, order.to_vec(), 0, active_rows, buffers)
     }

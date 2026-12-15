@@ -242,6 +242,7 @@ pub(crate) struct ComputeBindings {
     pub(crate) evidence_observer: Option<Arc<super::scheduling::observe::EvidenceObserver>>,
     pub(crate) program: Arc<ScanProgram>,
     pub(crate) ewma: Arc<ConjunctEwmaTable>,
+    pub(crate) sample: Option<crate::host::HostSampler>,
     pub(crate) dictionaries: DictionaryCache,
     pub(crate) row_idx_offset: u64,
     pub(crate) reverse_rows: bool,
@@ -251,6 +252,21 @@ pub(crate) struct ComputeBindings {
 }
 
 impl ComputeBindings {
+    fn measure<T>(
+        &self,
+        idx: usize,
+        run: impl FnOnce() -> VortexResult<T>,
+    ) -> VortexResult<(T, Option<u64>)> {
+        if let Some(sampler) = self.sample
+            && self.ewma.wants_sample(idx)
+        {
+            let (result, elapsed) = sampler.measure(run);
+            Ok((result?, Some(elapsed)))
+        } else {
+            Ok((run()?, None))
+        }
+    }
+
     /// Cached output and dense arrays no longer have physical positions.
     /// Retain the selection only for projections spanning a delivery boundary.
     pub(crate) fn crosses_segment(&self, range: &Range<u64>) -> bool {
@@ -303,6 +319,36 @@ impl ComputeSnapshot {
         self.has_unsatisfied_conjuncts(&execution.satisfaction_by_slot)
     }
 
+    fn record_filter(&self, idx: usize, elapsed: Option<u64>, input: u64, passed: u64) {
+        self.bindings.ewma.finish(
+            idx,
+            self.generation(idx).unwrap_or(0),
+            elapsed,
+            input,
+            passed,
+        );
+    }
+
+    // Physical telemetry may include inactive rows in a full-span evaluation.
+    // Only changes to the live selection count toward the return on that work.
+    fn run_filter(
+        &self,
+        idx: usize,
+        active: &mut RowSet,
+        input: u64,
+        run: impl FnOnce(&mut RowSet) -> VortexResult<bool>,
+    ) -> VortexResult<bool> {
+        let before = active.len();
+        let (survived, elapsed) = self.bindings.measure(idx, || run(active))?;
+        let passed = if survived {
+            input - (before - active.len())
+        } else {
+            0
+        };
+        self.record_filter(idx, elapsed, input, passed);
+        Ok(survived)
+    }
+
     #[inline]
     pub(super) fn observe_exact(
         &self,
@@ -318,18 +364,6 @@ impl ComputeSnapshot {
                 rows,
                 matches,
             });
-        }
-    }
-
-    #[inline]
-    pub(crate) fn record_conjunct_ewma(&self, c_idx: usize, cost_ns: u64, sel_ppm: u64) {
-        self.bindings.ewma.record(c_idx, 0, cost_ns, sel_ppm);
-        if let Some(gens) = &self.conjunct_dyn_gens
-            && let Some(Some(dyn_gen)) = gens.get(c_idx)
-        {
-            self.bindings
-                .ewma
-                .record_dynamic_selectivity(c_idx, *dyn_gen, sel_ppm);
         }
     }
 }

@@ -246,7 +246,9 @@ pub(crate) fn table_scan_init_global(
     if let Some(binding) = &plan.binding {
         builder = builder.with_object_binding(Arc::clone(binding));
     }
-    let mut builder = builder.with_session(table.bind.session.clone());
+    let mut builder = builder
+        .with_session(table.bind.session.clone())
+        .with_predicate_timing();
     if io.has_remote_objects() {
         let budget = io.scheduler().limits().concurrency.max(1);
         builder = builder.map_options(|options| {

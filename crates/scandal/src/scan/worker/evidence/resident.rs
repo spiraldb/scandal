@@ -13,24 +13,17 @@ use crate::scan::worker::filter::{Admission, Offers, Prepared};
 
 pub(super) struct FieldJob {
     idx: usize,
-    generation: Option<u64>,
     proof: Arc<CompiledProof>,
     satisfies: bool,
     strength: ProofStrength,
 }
 
 impl FieldJob {
-    pub(super) fn collect(
-        jobs: &mut Vec<Self>,
-        idx: usize,
-        generation: Option<u64>,
-        binding: EvidenceBinding,
-    ) {
+    pub(super) fn collect(jobs: &mut Vec<Self>, idx: usize, binding: EvidenceBinding) {
         for (satisfies, proof) in [(false, binding.falsify), (true, binding.satisfy)] {
             if let Some(proof) = proof {
                 jobs.push(Self {
                     idx,
-                    generation,
                     proof,
                     satisfies,
                     strength: binding.strength,
@@ -64,7 +57,6 @@ impl FieldJob {
             let exhausted = progress.exhausted();
             answers.push(ColumnEvidence {
                 idx: job.idx,
-                generation: job.generation,
                 bounds: Some(result.bounds),
                 progress,
             });
@@ -236,7 +228,6 @@ impl ScanWorker {
                             .await?;
                         answers.push(ColumnEvidence {
                             idx: path.c_idx,
-                            generation: path.generation,
                             bounds: Some(bounds.clone()),
                             progress,
                         });

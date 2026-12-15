@@ -110,7 +110,6 @@ impl ReadyCompute {
                         .and_then(|s| s.as_bool_opt())
                         .is_some_and(|b| b.value() != Some(true))
                     {
-                        snapshot.record_conjunct_ewma(c_idx, 100, 0);
                         let delivery_row_range = execution.morsel.delivery_row_range();
                         drop(buffers);
                         drop(execution);
@@ -125,22 +124,29 @@ impl ReadyCompute {
                     }
                 }
                 let decode_cols = &FieldDemand::payload(&program, &execution.morsel);
-                let mut survived = execute_single_filter_step(
-                    &mut execution,
-                    &snapshot,
-                    &program,
-                    decode_cols,
+                let mut survived = snapshot.run_filter(
                     c_idx,
                     &mut active_rows,
-                    &eval_rows,
-                    is_partial,
-                    is_struct_root,
-                    root_validity_plan.as_deref(),
-                    filter_fields,
-                    col_needs_full,
-                    use_full_span,
-                    &buffers,
-                    exec_ctx,
+                    eval_rows.len(),
+                    |active_rows| {
+                        execute_single_filter_step(
+                            &mut execution,
+                            &snapshot,
+                            &program,
+                            decode_cols,
+                            c_idx,
+                            active_rows,
+                            &eval_rows,
+                            is_partial,
+                            is_struct_root,
+                            root_validity_plan.as_deref(),
+                            filter_fields,
+                            col_needs_full,
+                            use_full_span,
+                            &buffers,
+                            exec_ctx,
+                        )
+                    },
                 )?;
 
                 let mut cur_step = step;
@@ -890,23 +896,14 @@ fn execute_single_filter_step(
             is_struct_root,
             exec_ctx,
         )?;
-        let decoded_bytes: u64 = eval_cols.iter().map(|(_, a)| a.nbytes()).sum();
-        let cost_ns = (decoded_bytes / 64).max(250);
-        if snapshot.bindings.evidence_observer.is_some() {
-            snapshot.observe_exact(
-                execution,
-                c_idx,
-                morsel_rows,
-                full_eval_mask.true_count() as u64,
-            );
-        }
-        if matches!(full_eval_mask, Mask::AllTrue(_)) {
-            snapshot.record_conjunct_ewma(c_idx, cost_ns, 1_000_000);
-            return Ok(true);
-        }
-        if matches!(full_eval_mask, Mask::AllFalse(_)) {
-            snapshot.record_conjunct_ewma(c_idx, cost_ns, 0);
-            return Ok(false);
+        snapshot.observe_exact(
+            execution,
+            c_idx,
+            morsel_rows,
+            full_eval_mask.true_count() as u64,
+        );
+        if matches!(full_eval_mask, Mask::AllTrue(_) | Mask::AllFalse(_)) {
+            return Ok(matches!(full_eval_mask, Mask::AllTrue(_)));
         }
         let active_mask = active_rows
             .slice_to_mask(0..morsel_rows)
@@ -915,11 +912,6 @@ fn execute_single_filter_step(
         let combined = &full_eval_mask.to_bit_buffer() & &active_mask.to_bit_buffer();
         let surv = combined.true_count();
         let active_len = usize::try_from(active_rows.len()).unwrap_or(1).max(1);
-        let sel_ppm = (surv * 1_000_000)
-            .checked_div(active_len)
-            .map_or(0, |v| u64::try_from(v).unwrap_or(1_000_000));
-        snapshot.record_conjunct_ewma(c_idx, cost_ns, sel_ppm);
-
         if surv == 0 {
             return Ok(false);
         }
@@ -1060,12 +1052,6 @@ fn execute_single_filter_step(
     )?;
     let surv_eval_count = eval_mask.true_count();
     snapshot.observe_exact(execution, c_idx, eval_rows.len(), surv_eval_count as u64);
-    let decoded_bytes: u64 = eval_cols.iter().map(|(_, a)| a.nbytes()).sum();
-    let cost_ns = (decoded_bytes / 64).max(250);
-    let sel_ppm = (surv_eval_count * 1_000_000)
-        .checked_div(eval_len)
-        .map_or(0, |v| u64::try_from(v).unwrap_or(1_000_000));
-    snapshot.record_conjunct_ewma(c_idx, cost_ns, sel_ppm);
 
     if !is_partial {
         if surv_eval_count == 0 {
@@ -1387,23 +1373,26 @@ fn run_sync_filter_loop(
             let _ = buffers.ensure_subrange_entry(r);
         }
         let next_eval_rows = next_eval_rows.into_owned();
-        let survived = execute_single_filter_step(
-            execution,
-            snapshot,
-            program,
-            decode_cols,
-            next_c,
-            active_rows,
-            &next_eval_rows,
-            next_is_partial,
-            true,
-            None,
-            next_filter_fields,
-            next_col_needs_full,
-            next_use_full_span,
-            buffers,
-            exec_ctx,
-        )?;
+        let survived =
+            snapshot.run_filter(next_c, active_rows, next_eval_rows.len(), |active_rows| {
+                execute_single_filter_step(
+                    execution,
+                    snapshot,
+                    program,
+                    decode_cols,
+                    next_c,
+                    active_rows,
+                    &next_eval_rows,
+                    next_is_partial,
+                    true,
+                    None,
+                    next_filter_fields,
+                    next_col_needs_full,
+                    next_use_full_span,
+                    buffers,
+                    exec_ctx,
+                )
+            })?;
         *cur_step = next_step;
         if !survived {
             return Ok(false);

@@ -161,6 +161,9 @@ pub enum ConjunctSatisfaction {
     All,
     /// Satisfied by a dynamic conjunct at `dyn_gen`; degrades to `None` as soon as `version() != dyn_gen`.
     AllAtGen(u64),
+    /// No scan residual for this morsel. The host rechecks this term.
+    /// This is never evidence that any row satisfied the predicate.
+    Omitted(Option<u64>),
     /// Strict subset of rows proven satisfied (e.g. 9 interior zones satisfied, 1 boundary zone unsatisfied).
     Partial(RowSet),
 }
@@ -171,6 +174,7 @@ impl ConjunctSatisfaction {
         match self {
             Self::All => true,
             Self::AllAtGen(generation) => version() == Some(*generation),
+            Self::Omitted(generation) => version() == *generation,
             Self::None | Self::Partial(_) => false,
         }
     }
@@ -203,7 +207,7 @@ impl ConjunctSatisfaction {
     #[must_use]
     pub fn unsatisfied_rows(&self, active_rows: &RowSet) -> RowSet {
         match self {
-            Self::None => active_rows.clone(),
+            Self::None | Self::Omitted(_) => active_rows.clone(),
             Self::All | Self::AllAtGen(_) => RowSet::empty(),
             Self::Partial(sat) => active_rows.difference(sat),
         }
@@ -215,7 +219,7 @@ impl ConjunctSatisfaction {
             return;
         }
         let combined = match self {
-            Self::None => newly_satisfied.intersect(active_rows),
+            Self::None | Self::Omitted(_) => newly_satisfied.intersect(active_rows),
             Self::All | Self::AllAtGen(_) => return,
             Self::Partial(prev) => prev.union(newly_satisfied).intersect(active_rows),
         };
@@ -232,7 +236,7 @@ impl ConjunctSatisfaction {
     #[must_use]
     pub fn slice_to_window(&self, offset: u64, end: u64, local_live: &RowSet) -> Self {
         match self {
-            Self::None => Self::None,
+            Self::None | Self::Omitted(_) => Self::None,
             Self::All => Self::All,
             Self::AllAtGen(g) => Self::AllAtGen(*g),
             Self::Partial(sat) => {

@@ -180,6 +180,13 @@ fn canonical_fingerprinting_commutativity_types_versions_and_dynamic_rejection()
     let request = ScanRequest::new(Some(nested_and), emit_proj.clone());
     let k_nested = CanonicalFingerprint::scan_result_key(&plan_v1, &request, &root_dt)
         .expect("nested AND scan_result_key");
+    let advisory = ScanRequest::new_with_advisory_filter(
+        Some(bound::and(pred_a.clone(), pred_b.clone())),
+        Some(pred_c.clone()),
+        emit_proj.clone(),
+        &test_session(),
+    );
+    assert!(CanonicalFingerprint::scan_result_key(&plan_v1, &advisory, &root_dt).is_none());
     let residual = |filters: &[crate::plan::BoundExpression]| {
         CanonicalFingerprint::residual_result_key(
             &plan_v1,
@@ -288,10 +295,6 @@ fn canonical_fingerprinting_commutativity_types_versions_and_dynamic_rejection()
             .expect("cacheable reduction")
     };
     assert_ne!(key(&strict), key(&loose));
-    assert_eq!(
-        key(&loose),
-        key(&loose.clone().with_skip_unselective_dynamic(true))
-    );
     assert_eq!(
         key(&strict),
         key(&loose.with_reorderable_aggregates(|_| false))

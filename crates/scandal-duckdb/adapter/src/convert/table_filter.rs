@@ -20,6 +20,7 @@ use vortex::expr::is_not_null;
 use vortex::expr::is_null;
 use vortex::expr::lit;
 use vortex::expr::or_collect;
+use vortex::layout::layouts::row_idx::row_idx;
 use vortex::scalar::Scalar;
 use vortex::scalar_fn::builtin::operators::CompareOperator;
 use vortex::scan::selection::Selection;
@@ -37,21 +38,83 @@ use crate::duckdb::TableFilterClass;
 use crate::duckdb::TableFilterRef;
 use crate::duckdb::ValueRef;
 
+/// DuckDB retains responsibility for predicates explicitly wrapped as optional.
+/// Only independent conjuncts may be skipped during execution.
+#[derive(Clone, Default)]
+pub struct FilterConjuncts {
+    pub required: Vec<Expression>,
+    pub advisory: Vec<Expression>,
+}
+
+impl FilterConjuncts {
+    pub fn is_empty(&self) -> bool {
+        self.required.is_empty() && self.advisory.is_empty()
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &Expression> {
+        self.required.iter().chain(&self.advisory)
+    }
+
+    pub(crate) fn push(&mut self, expr: Expression, optional: bool) {
+        fn references_row_number(expr: &Expression) -> bool {
+            *expr == row_idx() || expr.children().iter().any(references_row_number)
+        }
+        if optional && !references_row_number(&expr) {
+            self.advisory.push(expr);
+        } else {
+            self.required.push(expr);
+        }
+    }
+
+    pub(crate) fn collect_table_filter(
+        &mut self,
+        value: &TableFilterRef,
+        col: &Expression,
+        dtype: &DType,
+    ) -> VortexResult<()> {
+        match value.as_class() {
+            TableFilterClass::ConjunctionAnd(and) => {
+                for child in and.children() {
+                    self.collect_table_filter(child, col, dtype)?;
+                }
+            }
+            TableFilterClass::ExpressionRef(expr) => {
+                self.collect_bound_filter(expr, Some(col), None)?;
+            }
+            TableFilterClass::StructExtract(name, child) => {
+                self.collect_table_filter(child, &get_item(name, col.clone()), dtype)?;
+            }
+            TableFilterClass::Optional(child) => {
+                if let Ok(expr) = convert_term(child.as_class(), col, dtype) {
+                    self.push(expr, true);
+                }
+            }
+            class => self.required.push(convert_term(class, col, dtype)?),
+        }
+        Ok(())
+    }
+}
+
 pub fn try_from_table_filter(
     value: &TableFilterRef,
     col: &Expression,
     scope_dtype: &DType,
 ) -> VortexResult<Option<Expression>> {
-    try_from_table_filter_inner(value, col, scope_dtype, false)
+    let mut filters = FilterConjuncts::default();
+    filters.collect_table_filter(value, col, scope_dtype)?;
+    Ok(and_collect(
+        filters.required.into_iter().chain(filters.advisory),
+    ))
 }
 
-fn try_from_table_filter_inner(
-    value: &TableFilterRef,
+// Once inside a term (especially OR), partial conversion can change its
+// meaning. Only the outer conjunct collector may discard a whole optional term.
+fn convert_term(
+    class: TableFilterClass<'_>,
     col: &Expression,
     scope_dtype: &DType,
-    is_optional: bool,
-) -> VortexResult<Option<Expression>> {
-    Ok(Some(match value.as_class() {
+) -> VortexResult<Expression> {
+    Ok(match class {
         TableFilterClass::ConstantComparison(const_) => {
             let scalar: Scalar = const_.value.try_into()?;
             let dtype = scalar.dtype().clone();
@@ -63,60 +126,27 @@ fn try_from_table_filter_inner(
                 lit(scalar),
             )
         }
-        TableFilterClass::ConjunctionAnd(conj_and) => {
-            if is_optional {
-                let children: Vec<_> = conj_and
-                    .children()
-                    .filter_map(|child| {
-                        try_from_table_filter_inner(child, col, scope_dtype, true)
-                            .ok()
-                            .flatten()
-                    })
-                    .collect();
-                if children.is_empty() {
-                    return Ok(None);
-                }
-                and_collect(children).unwrap_or_else(|| lit(true))
-            } else {
-                let Some(children) = conj_and
-                    .children()
-                    .map(|child| try_from_table_filter_inner(child, col, scope_dtype, false))
-                    .try_collect::<_, Option<Vec<_>>, _>()?
-                else {
-                    return Ok(None);
-                };
-
-                and_collect(children).unwrap_or_else(|| lit(true))
-            }
-        }
-        // This is a disjunction.
-        TableFilterClass::ConjunctionOr(disjuction_or) => {
-            let Some(children) = disjuction_or
+        TableFilterClass::ConjunctionAnd(and) => {
+            let children: Vec<_> = and
                 .children()
-                .map(|child| try_from_table_filter_inner(child, col, scope_dtype, is_optional))
-                .try_collect::<_, Option<Vec<_>>, _>()?
-            else {
-                return Ok(None);
-            };
-
+                .map(|child| convert_term(child.as_class(), col, scope_dtype))
+                .try_collect()?;
+            and_collect(children).unwrap_or_else(|| lit(true))
+        }
+        TableFilterClass::ConjunctionOr(or) => {
+            let children: Vec<_> = or
+                .children()
+                .map(|child| convert_term(child.as_class(), col, scope_dtype))
+                .try_collect()?;
             or_collect(children).unwrap_or_else(|| lit(false))
         }
         TableFilterClass::IsNull => is_null(col.clone()),
         TableFilterClass::IsNotNull => is_not_null(col.clone()),
-        TableFilterClass::StructExtract(name, child_filter) => {
-            return try_from_table_filter_inner(
-                child_filter,
-                &get_item(name, col.clone()),
-                scope_dtype,
-                is_optional,
-            );
+        TableFilterClass::StructExtract(name, child) => {
+            return convert_term(child.as_class(), &get_item(name, col.clone()), scope_dtype);
         }
         TableFilterClass::Optional(child) => {
-            // Optional expressions are optional not yet supported.
-            return try_from_table_filter_inner(child, col, scope_dtype, true).or_else(|_err| {
-                // Failed to convert the optional expression, but it's optional, so who cares?
-                Ok(None)
-            });
+            return convert_term(child.as_class(), col, scope_dtype);
         }
         TableFilterClass::InFilter(values) => {
             let scalars: Vec<_> = values.iter().map(Scalar::try_from).try_collect()?;
@@ -131,19 +161,10 @@ fn try_from_table_filter_inner(
         TableFilterClass::Dynamic(dynamic) => {
             dynamic_filter_expr(dynamic, col.return_dtype(scope_dtype)?, col.clone())?
         }
-        TableFilterClass::ExpressionRef(expr) => {
-            match try_from_bound_expression_with_col_sub(expr, col)? {
-                Some(expression) => expression,
-                None => return Ok(None),
-            }
-        }
-        TableFilterClass::Bloom => {
-            if is_optional {
-                return Ok(None);
-            }
-            vortex_bail!("bloom filter table filter is not supported")
-        }
-    }))
+        TableFilterClass::ExpressionRef(expr) => try_from_bound_expression_with_col_sub(expr, col)?
+            .ok_or_else(|| vortex_err!("cannot execute DuckDB filter term {expr}"))?,
+        TableFilterClass::Bloom => vortex_bail!("bloom filter table filter is not supported"),
+    })
 }
 
 /// A filter expression that rereads shared dynamic filter value on every

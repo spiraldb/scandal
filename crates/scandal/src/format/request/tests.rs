@@ -1,6 +1,6 @@
 use crate::plan::{
     BoundExpression, CompareOperator, DynamicExpression, DynamicExpressionOptions,
-    DynamicExpressionSource, dynamic, get_item,
+    DynamicExpressionSource, and, dynamic, get_item, gt_eq, lt_eq,
 };
 use std::fmt;
 use std::sync::Arc;
@@ -204,7 +204,7 @@ fn failed_snapshot_keeps_the_residual_without_publishing_a_live_filter() -> Vort
 }
 
 #[test]
-fn cloned_request_keeps_nested_dynamic_inputs_and_independent_policy() -> VortexResult<()> {
+fn nested_dynamic_inputs_are_required_unless_explicitly_advisory() -> VortexResult<()> {
     let key = DType::Primitive(PType::I64, Nullability::NonNullable);
     let nested = DType::Struct(
         StructFields::new(FieldNames::from(["key"]), vec![key.clone()]),
@@ -225,11 +225,61 @@ fn cloned_request_keeps_nested_dynamic_inputs_and_independent_policy() -> Vortex
         get_item("key", crate::plan::col("nested")),
     )
     .bind(&table)?;
-    let base = ScanRequest::new(Some(predicate), Emit::Project(col("value", table)));
-    let advisory = base.clone().with_skip_unselective_dynamic(true);
-    assert!(!base.program.conjuncts()[0].advisory_dynamic);
-    assert!(advisory.program.conjuncts()[0].advisory_dynamic);
+    let explicit = ScanRequest::new_with_advisory_filter(
+        Some(predicate.clone()),
+        Some(lt_eq(crate::plan::col("value"), crate::plan::lit(5_i64)).bind(&table)?),
+        Emit::project_all(&table),
+        crate::compile::EvidenceEvaluator::default_session(),
+    );
+    assert!(!explicit.program.conjuncts()[0].is_advisory());
+    assert!(explicit.program.conjuncts()[1].is_advisory());
+    assert_eq!(explicit.dynamic_filter_columns(), [FieldId(1)]);
+
+    let advisory = ScanRequest::new_with_advisory_filter(
+        None,
+        Some(predicate),
+        Emit::Project(col("value", table)),
+        crate::compile::EvidenceEvaluator::default_session(),
+    );
+    assert!(advisory.program.conjuncts()[0].is_advisory());
     assert_eq!(advisory.dynamic_filter_columns(), [FieldId(1)]);
-    assert_eq!(base.dynamic_filter_columns(), [FieldId(1)]);
+    Ok(())
+}
+
+#[test]
+fn duplicate_bounds_stay_required_and_advisory_bounds_cannot_cross_aggregation() -> VortexResult<()>
+{
+    let dtype = DType::Struct(
+        StructFields::new(
+            ["a"].into(),
+            vec![DType::Primitive(PType::I64, Nullability::NonNullable)],
+        ),
+        Nullability::NonNullable,
+    );
+    let lower = gt_eq(crate::plan::col("a"), crate::plan::lit(2_i64));
+    let upper = lt_eq(crate::plan::col("a"), crate::plan::lit(9_i64));
+    let required = lower.clone().bind(&dtype)?;
+    let advisory = and(lower, upper.clone()).bind(&dtype)?;
+    let request = |emit| {
+        ScanRequest::new_with_advisory_filter(
+            Some(required.clone()),
+            Some(advisory.clone()),
+            emit,
+            crate::compile::EvidenceEvaluator::default_session(),
+        )
+    };
+    let projection = request(Emit::project_all(&dtype));
+    let terms = projection.program.conjuncts();
+    assert_eq!(terms.len(), 2);
+    assert_eq!(terms[0].eval, required);
+    assert!(!terms[0].is_advisory());
+    assert_eq!(terms[1].eval, upper.bind(&dtype)?);
+    assert!(terms[1].is_advisory());
+
+    let aggregate = request(Emit::scalar_aggregate(vec![AggRequest::row_count()]));
+    assert_eq!(aggregate.program.conjuncts().len(), 2);
+    for term in aggregate.program.conjuncts() {
+        assert!(!term.is_advisory());
+    }
     Ok(())
 }

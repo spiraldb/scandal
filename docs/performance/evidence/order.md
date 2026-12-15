@@ -33,7 +33,7 @@ field or predicates that need no read.
 Each predicate is an infallible unsigned comparison. Except for Overlap,
 each tests a distinct field against zero.
 Every legal permutation runs on each file with a fresh EWMA table and
-equal structural priors. Two additional scans run on the same bytes.
+equal starting costs. Two additional scans run on the same bytes.
 
 * Current keeps the canonical expression order and shares a real
   `ConjunctEwmaTable` via `with_ewma` within the stream. A new stream

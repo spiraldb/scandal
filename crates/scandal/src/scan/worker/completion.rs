@@ -77,7 +77,6 @@ impl ScanWorker {
                     }
                     let column = ColumnEvidence {
                         idx: done.c_idx,
-                        generation: done.generation,
                         bounds: done.bounds,
                         progress,
                     };

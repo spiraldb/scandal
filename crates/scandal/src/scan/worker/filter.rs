@@ -38,27 +38,13 @@ impl ScanWorker {
     pub(super) fn start_filter_then_project(
         &mut self,
         execution: MorselExecution,
+        order: Vec<usize>,
     ) -> VortexResult<()> {
-        let order = self
-            .registration
-            .bindings
-            .ewma
-            .ordered_conjuncts_with_priors(
-                self.planner.request.program().conjuncts.len(),
-                0,
-                &self.planner.request.program().conjunct_priors,
-            );
         let active_rows = execution.morsel.live_rows.clone();
         if order.len() > 1 && matches!(execution.morsel.plan.as_ref(), Plan::Struct { .. }) {
-            return self.start_prefilter_evidence_wave(execution, order.to_vec(), active_rows);
+            return self.start_prefilter_evidence_wave(execution, order, active_rows);
         }
-        self.advance_filter_step(
-            execution,
-            order.to_vec(),
-            0,
-            active_rows,
-            &ReadBuffers::empty(),
-        )
+        self.advance_filter_step(execution, order, 0, active_rows, &ReadBuffers::empty())
     }
 
     pub(super) fn start_prefilter_evidence_wave(
@@ -94,12 +80,6 @@ impl ScanWorker {
                     .and_then(|s| s.as_bool_opt())
                     .is_some_and(|b| b.value() != Some(true))
                 {
-                    let cur_gen = self.conjunct_dyn_gen(c_idx);
-                    self.registration.bindings.ewma.record(c_idx, 0, 100, 0);
-                    self.registration
-                        .bindings
-                        .ewma
-                        .record_dynamic_selectivity(c_idx, cur_gen, 0);
                     self.prune_morsel(execution);
                     return Ok(());
                 }
@@ -184,12 +164,6 @@ impl ScanWorker {
                     .and_then(|s| s.as_bool_opt())
                     .is_some_and(|b| b.value() != Some(true))
                 {
-                    let cur_gen = self.conjunct_dyn_gen(c_idx);
-                    self.registration.bindings.ewma.record(c_idx, 0, 100, 0);
-                    self.registration
-                        .bindings
-                        .ewma
-                        .record_dynamic_selectivity(c_idx, cur_gen, 0);
                     self.prune_morsel(execution);
                     return Ok(());
                 }
@@ -558,14 +532,6 @@ impl ScanWorker {
             &execution.morsel.plan,
         );
         if cached.val_mask.true_count() == 0 {
-            self.registration.bindings.ewma.record(c_idx, 0, 1_000, 0);
-            if is_dyn {
-                self.registration.bindings.ewma.record_dynamic_selectivity(
-                    c_idx,
-                    cached.dyn_gen,
-                    0,
-                );
-            }
             if partial {
                 let kept = live.apply_scoped_matches(
                     &mut execution.decode_cache.col_cache,
@@ -589,17 +555,6 @@ impl ScanWorker {
             && ancestor_validities.is_empty()
             && !still_needed
         {
-            self.registration
-                .bindings
-                .ewma
-                .record(c_idx, 0, 1_000, 1_000_000);
-            if is_dyn {
-                self.registration.bindings.ewma.record_dynamic_selectivity(
-                    c_idx,
-                    cached.dyn_gen,
-                    1_000_000,
-                );
-            }
             Selection::new(&active_rows, &mut execution.satisfaction_by_slot)
                 .resolve(c_idx, is_dyn.then_some(cached.dyn_gen));
             return self.advance_filter_step(execution, order, step + 1, active_rows, buffers);

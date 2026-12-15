@@ -168,12 +168,6 @@ impl ScanWorker {
         matched: RowSet,
     ) -> RowSet {
         let next_active = Selection::survivors(active_rows, eval_rows, &matched);
-        self.registration.bindings.ewma.record(
-            c_idx,
-            next_active.len(),
-            active_rows.len().max(1),
-            0,
-        );
         Selection::new(&next_active, &mut execution.satisfaction_by_slot)
             .resolve(c_idx, generation);
         next_active

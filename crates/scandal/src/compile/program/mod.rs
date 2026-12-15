@@ -25,8 +25,6 @@ use vortex_array::arrays::{BoolArray, ConstantArray};
 use vortex_array::dtype::DType;
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
-use vortex_array::scalar_fn::builtin::compare::Compare;
-use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_array::{ExecutionCtx, IntoArray};
 use vortex_error::VortexResult;
 use vortex_expr::ScalarFnExprExt;
@@ -39,7 +37,7 @@ use crate::plan::{
     UnnestSpec,
 };
 
-use super::dict_pushdown::{DictPushdownCompiler, DictPushdownEligibility};
+use super::dict_pushdown::DictPushdownCompiler;
 use super::evidence::EvidenceEvaluator;
 use super::mask::{ScanMasks, UnnestMaskSplit, apply_bound_rebound};
 use super::stats_expr::{CompiledConjunct, CompiledSubStructExpr};
@@ -89,8 +87,6 @@ impl CompiledUnnest {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ScanProgram {
     pub(crate) conjuncts: Vec<CompiledConjunct>,
-    /// Static prior cost (nanoseconds/row proxy) aligned 1-to-1 with `self.conjuncts`.
-    pub(crate) conjunct_priors: Vec<u64>,
     pub(crate) masks: ScanMasks,
     pub(crate) emit: Arc<Emit>,
     /// Aligned with aggregate requests, independent of interned field paths.
@@ -136,6 +132,7 @@ impl ScanProgram {
         let emit = Emit::project_col_mask(root_dtype, &project_cols)?;
         Ok(Self::compile_emit_inner(
             filter,
+            None,
             emit,
             project_cols.field_masks(),
             session,
@@ -167,6 +164,7 @@ impl ScanProgram {
         let emit = Emit::project_masks(root_dtype, project_masks)?;
         Ok(Self::compile_emit_inner(
             filter,
+            None,
             emit,
             Some(project_masks),
             session,
@@ -186,7 +184,7 @@ impl ScanProgram {
     /// Compiles an optional bound filter predicate and the requested output.
     #[must_use]
     pub fn compile_emit(filter: Option<BoundExpression>, emit: Emit) -> Self {
-        Self::compile_emit_inner(filter, emit, None, None)
+        Self::compile_emit_inner(filter, None, emit, None, None)
     }
 
     /// Compiles an optional bound filter predicate and [`Emit`] using `session` for
@@ -198,21 +196,29 @@ impl ScanProgram {
         emit: Emit,
         session: &VortexSession,
     ) -> Self {
-        Self::compile_emit_inner(filter, emit, None, Some(session))
+        Self::compile_emit_inner(filter, None, emit, None, Some(session))
+    }
+
+    pub(crate) fn compile_with_advisory_filter(
+        required: Option<BoundExpression>,
+        advisory: Option<BoundExpression>,
+        emit: Emit,
+        session: &VortexSession,
+    ) -> Self {
+        Self::compile_emit_inner(required, advisory, emit, None, Some(session))
     }
 
     fn compile_emit_inner(
-        filter: Option<BoundExpression>,
+        required: Option<BoundExpression>,
+        advisory: Option<BoundExpression>,
         emit: Emit,
         explicit_project_masks: Option<&[FieldMask]>,
         session: Option<&VortexSession>,
     ) -> Self {
         let emit = Self::normalize_emit(emit);
-        let raw_conjuncts: Vec<BoundExpression> = match &filter {
-            Some(f) => Self::split_conjuncts(f),
-            None => Vec::new(),
-        };
-        let mut masks = ScanMasks::compute_for_emit_with_explicit_masks(
+        let (raw_conjuncts, required_count) =
+            Self::split_conjuncts(required.as_ref(), advisory.as_ref());
+        let masks = ScanMasks::compute_for_emit_with_explicit_masks(
             &raw_conjuncts,
             &emit,
             explicit_project_masks,
@@ -252,39 +258,17 @@ impl ScanProgram {
                 .unwrap_or_else(|| EvidenceEvaluator::default_session().clone()),
         );
 
-        let mut conjuncts: Vec<CompiledConjunct> = raw_conjuncts
+        let conjuncts: Vec<CompiledConjunct> = raw_conjuncts
             .into_iter()
             .zip(masks.filter_cols.iter().cloned())
-            .map(|(eval, filter_cols)| {
-                Self::compile_single_conjunct(eval, filter_cols, session, &mut exec_ctx)
+            .enumerate()
+            .map(|(index, (eval, filter_cols))| {
+                let mut conjunct =
+                    Self::compile_single_conjunct(eval, filter_cols, session, &mut exec_ctx);
+                conjunct.advisory = index >= required_count && matches!(emit, Emit::Project(_));
+                conjunct
             })
             .collect();
-        conjuncts.sort_by_key(|c| {
-            (
-                u8::from(c.single_path_expr.is_none()),
-                u8::from(ScanMasks::referenced_field_masks(&c.eval).len() > 1),
-            )
-        });
-        let conjunct_priors: Vec<u64> = conjuncts
-            .iter()
-            .map(|c| {
-                let is_dict = matches!(c.dict_pushdown, DictPushdownEligibility::Eligible(_))
-                    || matches!(c.dict_pushdown_path, DictPushdownEligibility::Eligible(_));
-                let is_single = c.single_col_expr.is_some() || c.single_path_expr.is_some();
-                let is_tight = Self::is_tight_predicate(&c.eval);
-                if is_single {
-                    match (is_dict, is_tight) {
-                        (true, true) => 400,
-                        (false, true) => 500,
-                        (true, false) => 900,
-                        (false, false) => 1_000,
-                    }
-                } else {
-                    2_500
-                }
-            })
-            .collect();
-        masks.filter_cols = conjuncts.iter().map(|c| c.filter_cols.clone()).collect();
         let field_consumers = if conjuncts.len() > 1 {
             let mut consumers = FxHashMap::<FieldId, SmallVec<[usize; 1]>>::default();
             masks
@@ -314,7 +298,7 @@ impl ScanProgram {
                 let split = ScanMasks::split_unnest_masks(spec);
                 let mut elem_conjuncts = Vec::new();
                 if let Some(ef) = &spec.element_filter {
-                    let raw_elem = Self::split_conjuncts(ef);
+                    let (raw_elem, _) = Self::split_conjuncts(Some(ef), None);
                     let elem_masks_q = ScanMasks::compute_for_emit(
                         &raw_elem,
                         &Emit::Project(BoundExpression::new_root(
@@ -330,12 +314,6 @@ impl ScanProgram {
                             Self::compile_single_conjunct(eval, filter_cols, session, &mut exec_ctx)
                         })
                         .collect();
-                    elem_conjuncts.sort_by_key(|c| {
-                        (
-                            u8::from(c.single_path_expr.is_none()),
-                            u8::from(ScanMasks::referenced_field_masks(&c.eval).len() > 1),
-                        )
-                    });
                 }
                 Some(CompiledUnnest {
                     masks: split,
@@ -356,7 +334,6 @@ impl ScanProgram {
         Self {
             partials: AggregatePartialPolicy::compile(&emit),
             conjuncts,
-            conjunct_priors,
             masks,
             emit: Arc::new(emit),
             unnest,
@@ -474,35 +451,11 @@ impl ScanProgram {
             single_path_falsify,
             single_path_satisfy,
             single_path_null_can_satisfy,
-            advisory_dynamic: false,
+            advisory: false,
             eq_set,
             is_infallible,
             sub_struct_expr,
         }
-    }
-
-    /// Returns `true` when `expr` is a tight/selective predicate (`Eq`, `Between`, `InList`,
-    /// `ListContains`, or a disjunctive/conjunctive chain of tight predicates).
-    fn is_tight_predicate(expr: &BoundExpression) -> bool {
-        let Some(sf) = expr.as_scalar() else {
-            return false;
-        };
-        let id = sf.id();
-        let fn_id = id.as_ref();
-        if fn_id == "vortex.between"
-            || fn_id == "vortex.in_list"
-            || fn_id == "vortex.list_contains"
-            || sf
-                .as_opt::<Compare>()
-                .is_some_and(|opts| opts.operator() == CompareOperator::Eq)
-        {
-            return true;
-        }
-        if fn_id == "vortex.or" || fn_id == "vortex.and" {
-            return !expr.children().is_empty()
-                && expr.children().iter().all(Self::is_tight_predicate);
-        }
-        false
     }
 
     fn compile_sub_struct_expr(
@@ -644,7 +597,7 @@ impl ScanProgram {
         &self.dyn_updates.0
     }
 
-    /// Compiled predicates in the same order as the filter masks and cost priors.
+    /// Compiled predicates in the same order as the filter masks.
     #[must_use]
     pub const fn conjuncts(&self) -> &[CompiledConjunct] {
         self.conjuncts.as_slice()

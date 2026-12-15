@@ -95,12 +95,11 @@ fn data(wrap_key: impl FnOnce(Arc<Plan>) -> Arc<Plan>) -> (Arc<Plan>, Arc<Atomic
 }
 
 fn request(predicate: BoundExpression) -> VortexResult<ScanRequest> {
-    Ok(ScanRequest::project_columns(
+    ScanRequest::project_columns(
         &schema(),
         Some(predicate),
         ColMask::from_indices(vec![FieldId(1)]),
-    )?
-    .with_skip_unselective_dynamic(false))
+    )
 }
 
 fn scan_rows(plan: Arc<Plan>, request: ScanRequest, order: ScanOrder) -> VortexResult<Vec<i64>> {

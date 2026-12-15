@@ -21,7 +21,7 @@ enum Generations<'a> {
     Snapshot(&'a [Option<u64>]),
 }
 
-/// Only whole-scope proofs can remove a filter. Missing entries still require evaluation.
+/// A whole-scope proof or explicit host recheck can discharge a residual.
 pub(crate) struct ResidualConjuncts<'a> {
     count: usize,
     satisfaction: &'a [ConjunctSatisfaction],

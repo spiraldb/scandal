@@ -649,7 +649,7 @@ async fn run_single_iteration(
     let harness = ActiveHarness::new(ds, backend, s3_store).await;
     let next_morsel = Arc::new(AtomicUsize::new(0));
     let total_cpu_ns = Arc::new(AtomicU64::new(0));
-    let ewma = Arc::new(ConjunctEwmaTable::new());
+    let ewma = Arc::new(ConjunctEwmaTable::new(2));
 
     let t0 = Instant::now();
     let mut futs = FuturesUnordered::new();
@@ -1154,7 +1154,7 @@ async fn run_single_iteration(
                         }
 
                         // Tier-2 EWMA ROI-ordered leaf conjunct evaluation (`ConjunctEwmaTable::ordered_conjuncts`).
-                        let order = ewma_tbl.ordered_conjuncts(2, 0);
+                        let order = ewma_tbl.ordered_conjuncts(2);
 
                         let mut active_rows = RowSet::from_ranges(
                             live_zones

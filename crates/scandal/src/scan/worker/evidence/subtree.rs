@@ -286,7 +286,7 @@ impl ScanWorker {
                 EvidenceScope::Root,
                 &subtree.satisfaction_by_slot,
             ) {
-                FieldJob::collect(&mut jobs, idx, self.bound_generation(idx), binding);
+                FieldJob::collect(&mut jobs, idx, binding);
             }
         }
         if jobs.is_empty() {

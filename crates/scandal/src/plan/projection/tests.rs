@@ -106,7 +106,8 @@ fn mixed_list_partitions_project_x_without_remapping_elements() -> VortexResult<
         bindings: Arc::new(ComputeBindings {
             evidence_observer: None,
             program: Arc::new(ScanProgram::project_all(plan.dtype(), None)),
-            ewma: Arc::new(ConjunctEwmaTable::new()),
+            sample: None,
+            ewma: Arc::new(ConjunctEwmaTable::new(2)),
             dictionaries: Default::default(),
             row_idx_offset: 0,
             reverse_rows: false,

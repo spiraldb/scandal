@@ -651,9 +651,17 @@ impl ScandalExec {
             if let Some(compile_fn) = custom_compile_request {
                 return compile_fn(dtype, &all_preds);
             }
+            // DataFusion keeps a recheck for the runtime filters appended above
+            // (PushedDown::No). Ordinary pushes, including inexact static terms,
+            // remain required. Preserve explicit nested layout masks as well.
+            let (required, advisory) = if self.nested_field_masks.is_some() {
+                (all_preds.as_slice(), &[][..])
+            } else {
+                all_preds.split_at(self.pushed_predicates.len())
+            };
             let filter =
-                PushedPredicate::bind_conjunction(&all_preds, dtype).map_err(vortex_to_df_err)?;
-            let compiled = if self.with_row_address {
+                PushedPredicate::bind_conjunction(required, dtype).map_err(vortex_to_df_err)?;
+            let emit = if self.with_row_address {
                 // A table address is an output expression. Its input is the
                 // original schema, including in a deferred partition.
                 let mut columns = self.projection.clone();
@@ -667,27 +675,31 @@ impl ScandalExec {
                     })
                     .collect::<Vec<_>>();
                 fields.push((crate::rules::topk_probe::ROW_ADDR_ROW_IDX_COL, row_idx()));
-                pack(fields, dtype.nullability()).bind(dtype).map(|expr| {
-                    ScanRequest::new_with_session(
-                        filter,
-                        scandal::plan::Emit::Project(expr),
-                        &self.vortex_session,
-                    )
-                })
+                pack(fields, dtype.nullability())
+                    .bind(dtype)
+                    .map(scandal::plan::Emit::Project)
             } else if let Some(ref masks) = self.nested_field_masks {
-                ScanRequest::project_masks_with_session(dtype, filter, masks, &self.vortex_session)
+                return ScanRequest::project_masks_with_session(
+                    dtype,
+                    filter,
+                    masks,
+                    &self.vortex_session,
+                )
+                .map_err(vortex_to_df_err);
             } else {
                 let columns =
                     ColMask::from_indices(self.projection.iter().copied().map(FieldId).collect());
-                ScanRequest::project_columns_with_session(
-                    dtype,
-                    filter,
-                    columns,
-                    &self.vortex_session,
-                )
+                scandal::plan::Emit::project_col_mask(dtype, &columns)
             }
             .map_err(vortex_to_df_err)?;
-            Ok(compiled.with_skip_unselective_dynamic(true))
+            let advisory =
+                PushedPredicate::bind_conjunction(advisory, dtype).map_err(vortex_to_df_err)?;
+            Ok(ScanRequest::new_with_advisory_filter(
+                filter,
+                advisory,
+                emit,
+                &self.vortex_session,
+            ))
         };
         let base = if is_static_unmasked {
             if let Some(cached) = self.cached_static_request.get() {
@@ -747,6 +759,7 @@ impl ScandalExec {
         )
         .map_err(vortex_to_df_err)?
         .with_object_binding(io.binding())
+        .with_predicate_timing()
         .with_session(self.vortex_session.clone())
         .map_options(|options| {
             options

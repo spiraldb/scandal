@@ -573,10 +573,8 @@ pub struct CompiledConjunct {
     /// `true` iff evaluating `single_path_expr` on a 1-row `NULL` leaf can yield `true`
     /// (suppresses `single_path_falsify` when an enclosing `Plan::Struct` along `path` is nullable).
     pub single_path_null_can_satisfy: bool,
-    /// `true` iff this conjunct is a purely-dynamic pushdown filter (e.g. Top-K or HashJoin
-    /// `DynamicExpression` / `DynamicComparison`) whose producer re-applies the predicate upstream,
-    /// allowing adaptive unselective backoff with periodic and `dyn_gen` re-probing.
-    pub advisory_dynamic: bool,
+    /// The host rechecks this predicate, so execution may skip it.
+    pub advisory: bool,
     /// Normalized single-column equality / `IN` / `OR`-of-`Eq` / `ListContains` membership set,
     /// consumed by [`crate::plan::SecondaryIndex::prepare_index`].
     pub eq_set: Option<super::program::EqSet>,
@@ -602,10 +600,10 @@ impl CompiledConjunct {
         &self.dict_pushdown_path
     }
 
-    /// Returns `true` iff this conjunct is eligible for advisory unselective dynamic backoff.
+    /// Whether the host rechecks this static or dynamic predicate.
     #[inline]
     #[must_use]
-    pub const fn is_advisory_dynamic(&self) -> bool {
-        self.advisory_dynamic
+    pub const fn is_advisory(&self) -> bool {
+        self.advisory
     }
 }
