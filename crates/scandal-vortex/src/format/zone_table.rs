@@ -24,7 +24,9 @@ use vortex_buffer::{BitBuffer, Buffer};
 use vortex_error::VortexResult;
 use vortex_layout::layouts::zoned::{MAX_IS_TRUNCATED, MIN_IS_TRUNCATED};
 
-use super::zone_stats::{canonical_field, canonical_prefixed, canonical_stat};
+use crate::stats::extract::{
+    align_stat_dtype, canonical_field_col, canonical_prefixed_col, canonical_stat_col,
+};
 
 /// One column's zone map, canonical and cut to the zones that cover the file's rows.
 #[derive(Debug)]
@@ -68,7 +70,8 @@ impl Counts {
         let Some(column) = column else {
             return Ok(None);
         };
-        let column = column.cast(DType::Primitive(PType::U64, Nullability::Nullable))?;
+        let column =
+            align_stat_dtype(column, &DType::Primitive(PType::U64, Nullability::Nullable))?;
         let valid = validity_bits(&column, ctx)?;
         let values = column.execute::<PrimitiveArray>(ctx)?.into_buffer::<u64>();
         Ok(Some(Self { values, valid }))
@@ -112,10 +115,10 @@ impl VortexZoneTable {
                 })
                 .transpose()
         };
-        let min = cut(canonical_stat(stats, Stat::Min, ctx)?)?;
-        let max = cut(canonical_stat(stats, Stat::Max, ctx)?)?;
-        let bounded_min = cut(canonical_prefixed(stats, "vortex.bounded_min", ctx)?)?;
-        let bounded_max = match cut(canonical_prefixed(stats, "vortex.bounded_max", ctx)?)? {
+        let min = cut(canonical_stat_col(stats, Stat::Min, ctx)?)?;
+        let max = cut(canonical_stat_col(stats, Stat::Max, ctx)?)?;
+        let bounded_min = cut(canonical_prefixed_col(stats, "vortex.bounded_min", ctx)?)?;
+        let bounded_max = match cut(canonical_prefixed_col(stats, "vortex.bounded_max", ctx)?)? {
             Some(partial) => {
                 let unknown = partial.get_item(BOUNDED_MAX_UNKNOWN)?;
                 let valid = validity_bits(&unknown, ctx)?;
@@ -126,24 +129,24 @@ impl VortexZoneTable {
             None => None,
         };
         let min_truncated = flags(
-            cut(canonical_field(stats, MIN_IS_TRUNCATED, ctx)?)?,
+            cut(canonical_field_col(stats, MIN_IS_TRUNCATED, ctx)?)?,
             zones,
             ctx,
         )?;
         let max_truncated = flags(
-            cut(canonical_field(stats, MAX_IS_TRUNCATED, ctx)?)?,
+            cut(canonical_field_col(stats, MAX_IS_TRUNCATED, ctx)?)?,
             zones,
             ctx,
         )?;
         let exact_min = present_and_not(min.as_ref(), &min_truncated, zones, ctx)?;
         let exact_max = present_and_not(max.as_ref(), &max_truncated, zones, ctx)?;
         let null_count = if dtype.is_nullable() {
-            Counts::read(cut(canonical_stat(stats, Stat::NullCount, ctx)?)?, ctx)?
+            Counts::read(cut(canonical_stat_col(stats, Stat::NullCount, ctx)?)?, ctx)?
         } else {
             Some(Counts::zeros(zones))
         };
         let nan_count = if dtype.is_float() {
-            Counts::read(cut(canonical_stat(stats, Stat::NaNCount, ctx)?)?, ctx)?
+            Counts::read(cut(canonical_stat_col(stats, Stat::NaNCount, ctx)?)?, ctx)?
         } else {
             Some(Counts::zeros(zones))
         };
@@ -153,10 +156,10 @@ impl VortexZoneTable {
             let mut sorted = BitBuffer::new_unset(zones);
             for strict in [false, true] {
                 let name = IsSorted.bind(IsSortedOptions { strict }).to_string();
-                let column = match canonical_field(stats, &name, ctx)? {
+                let column = match canonical_field_col(stats, &name, ctx)? {
                     Some(column) => Some(column),
-                    None if strict => canonical_field(stats, Stat::IsStrictSorted.name(), ctx)?,
-                    None => canonical_field(stats, Stat::IsSorted.name(), ctx)?,
+                    None if strict => canonical_field_col(stats, Stat::IsStrictSorted.name(), ctx)?,
+                    None => canonical_field_col(stats, Stat::IsSorted.name(), ctx)?,
                 };
                 let proven = sorted_flags(cut(column)?, zones, ctx)?;
                 sorted = &sorted | &proven;
@@ -234,11 +237,7 @@ impl VortexZoneTable {
         };
         column
             .map(|column| {
-                let column = if column.dtype() == &return_dtype {
-                    column
-                } else {
-                    column.cast(return_dtype)?
-                };
+                let column = align_stat_dtype(column, &return_dtype)?;
                 Ok(column.execute::<Canonical>(ctx)?.into_array())
             })
             .transpose()

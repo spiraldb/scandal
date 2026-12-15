@@ -1249,15 +1249,6 @@ fn run_sync_filter_loop(
         }) {
             break;
         }
-        // The worker owns scoped dictionary eligibility, including
-        // projection overlap, cached all/none and nullable ancestors.
-        // Hand the cursor back before consuming any input for this step.
-        if next_is_partial
-            && snapshot.bindings.partial_dictionary_evaluation
-            && matches!(next_filter_fields.as_slice(), [(_, child, _)] if matches!(child.as_ref(), Plan::Dict { .. }))
-        {
-            break;
-        }
         if !next_is_partial
             && next_filter_fields.len() == 1
             && let Plan::Dict {

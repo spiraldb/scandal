@@ -83,10 +83,9 @@ impl Exact {
                 Evaluation::Fields { fields, validity } => (fields, validity),
             };
         let is_partial = eval_rows.len() < active_rows.len();
-        if (!is_partial || snapshot.bindings.partial_dictionary_evaluation)
+        if !is_partial
             && let [(field, _, _)] = filter_fields.as_slice()
-            && let Some(dict) =
-                snapshot.dictionary_input(execution, c_idx, *field, active_rows, is_partial)?
+            && let Some(dict) = snapshot.dictionary_input(execution, c_idx, *field, active_rows)?
         {
             let key = (
                 dict.share_id,

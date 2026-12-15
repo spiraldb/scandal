@@ -1,6 +1,6 @@
 //! `ZoneSource`, file-level 0-I/O aggregate pushdown, and per-zone `ZonedLayout` pruning for Vortex.
 
-mod extract;
+pub(crate) mod extract;
 mod pruner;
 mod source;
 #[cfg(test)]

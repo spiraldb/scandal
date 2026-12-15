@@ -21,7 +21,7 @@ use scandal::plan::{AggRequest, ZoneBounds};
 
 use crate::registry::PrebuiltZoneStatColumns;
 
-pub(super) fn canon_opt(
+pub(crate) fn canon_opt(
     col: Option<&ArrayRef>,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<ArrayRef>> {
@@ -132,6 +132,30 @@ fn finalize_stored_stat_column(stored: &AggregateFnRef, col: &ArrayRef) -> Vorte
     }
 }
 
+pub(crate) fn canonical_stat_col(
+    st: &StructArray,
+    stat: Stat,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<Option<ArrayRef>> {
+    canon_opt(resolve_exact_stat_col(st, &[], stat).as_ref(), ctx)
+}
+
+pub(crate) fn canonical_prefixed_col(
+    st: &StructArray,
+    prefix: &str,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<Option<ArrayRef>> {
+    canon_opt(find_field_with_prefix(st, prefix), ctx)
+}
+
+pub(crate) fn canonical_field_col(
+    st: &StructArray,
+    name: &str,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<Option<ArrayRef>> {
+    canon_opt(st.unmasked_field_by_name_opt(name), ctx)
+}
+
 fn find_field_with_prefix<'a>(st: &'a StructArray, prefix: &str) -> Option<&'a ArrayRef> {
     st.struct_fields()
         .names()
@@ -163,7 +187,7 @@ fn resolve_stat_col(
     }
 }
 
-pub(super) fn resolve_exact_stat_col(
+pub(crate) fn resolve_exact_stat_col(
     st: &StructArray,
     aggregate_fns: &[AggregateFnRef],
     stat: Stat,
@@ -406,7 +430,7 @@ pub(super) fn build_prebuilt_stat_columns(
     }
 }
 
-pub(super) fn align_stat_dtype(arr: ArrayRef, stat_dtype: &DType) -> VortexResult<ArrayRef> {
+pub(crate) fn align_stat_dtype(arr: ArrayRef, stat_dtype: &DType) -> VortexResult<ArrayRef> {
     let target_dt = stat_dtype.as_nullable();
     if arr.dtype() == &target_dt {
         Ok(arr)
@@ -438,6 +462,6 @@ pub(super) fn lookup_prebuilt_stat(
     align_stat_dtype(sliced, stat_dtype).map(Some)
 }
 
-fn scalar_as_u64(s: &Scalar) -> Option<u64> {
+pub(crate) fn scalar_as_u64(s: &Scalar) -> Option<u64> {
     u64::try_from(s).ok()
 }

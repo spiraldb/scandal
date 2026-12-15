@@ -7,7 +7,6 @@ use std::sync::Arc;
 use vortex_array::expr::BoundExpression;
 use vortex_error::VortexResult;
 
-use super::fields::FieldDemand;
 use crate::compile::{
     CompiledConjunct, DictPushdownCompiler, DictPushdownEligibility, IneligibleReason, ScanProgram,
 };
@@ -15,7 +14,7 @@ use crate::plan::{
     AsyncLeafNode, Field, FieldId, FieldMask, FieldMaskOps, FieldPath, Plan, RowSet, ShareId,
 };
 use crate::scan::compute::{
-    ComputeSnapshot, LiveInputs, MorselExecution, ReadGoal, peel_dict_plan, resolve_path_in_plan,
+    ComputeSnapshot, MorselExecution, ReadGoal, peel_dict_plan, resolve_path_in_plan,
 };
 use crate::split::WindowedPlan;
 
@@ -108,28 +107,12 @@ impl ComputeSnapshot {
         idx: usize,
         field: FieldId,
         live: &RowSet,
-        partial: bool,
     ) -> VortexResult<Option<DictionaryInput>> {
         let program = &self.bindings.program;
         let conjunct = &program.conjuncts[idx];
         let Some((path, _)) = &conjunct.single_path_expr else {
             return Ok(None);
         };
-        // Scoped codes cannot serve another consumer of the complete
-        // field. Preserve the shared decode path and dynamic snapshots.
-        if partial
-            && (program.dyn_updates().get(idx).is_some_and(Option::is_some)
-                || LiveInputs::new(
-                    program,
-                    &FieldDemand::payload(program, &execution.morsel),
-                    self.residuals(&execution.satisfaction_by_slot),
-                    Some(idx),
-                    &execution.morsel.plan,
-                )
-                .field(field))
-        {
-            return Ok(None);
-        }
         let cache = &execution.decode_cache.col_cache;
         if cache.has(program.slot_for_field_id(field), live)
             || program
