@@ -25,6 +25,15 @@ dir=$(mktemp -d "$(realpath "$root")/$mode.XXXXXX")
 export SCANDAL_CASE_DIR="$dir"
 echo "Campaign artifacts in $dir"
 
+# Complete discovery before starting any replay. Process substitution would
+# lose find's exit status if one of several input paths was missing.
+if [[ $mode == replay ]]; then
+    (($# > 0)) || { echo "expected record files or directories" >&2; exit 2; }
+    find -H "$@" -type f -name '*.json' ! -name '*.meta.json' ! -name progress.json -print0 |
+        sort -z >"$dir/records.nul"
+    [[ -s $dir/records.nul ]] || { echo "no replay records found" >&2; exit 2; }
+fi
+
 # The PR gate reuses the workspace build from its test step.
 scope=(-p scandal)
 [[ $mode == range ]] || scope=(--workspace --all-features)
@@ -37,11 +46,14 @@ binary=$("${cargo_cmd[@]}" test --profile ci --locked "${scope[@]}" --test gener
     --message-format=json-render-diagnostics |
     jq -er 'select(.target.name == "generated_execution" and .executable) | .executable')
 
-# Strict replay of one record in a fresh process; prints its log, returns its status.
+# A stale --exact filter exits successfully with zero tests. Require the
+# replay marker even on the success path.
 replay() {
-    local log="$dir/${1##*/}.log" status=0
+    local log="$dir/${2:-${1##*/}}.log" status=0
+    printf 'Replay %q -> %s\n' "$1" "$log"
     SCANDAL_CASE="$1" timeout -k 5s 2m "$binary" --exact replay_case --nocapture >"$log" 2>&1 || status=$?
     cat "$log"
+    grep -q '^replayed=1 seed=' "$log" || { echo "incomplete replay of $1" >&2; return 1; }
     return "$status"
 }
 
@@ -54,7 +66,9 @@ controls)
             record="$dir/17-${pair%:*}$suffix.json"
             jq -e --arg c "${pair%:*}" --arg k "${pair#*:}" \
                 '.case.control == $c and .failure.kind == $k and (.events | length) > 0' "$record" >/dev/null
-            if replay "$record"; then echo "control $record passed" >&2; exit 1; fi
+            status=0
+            replay "$record" || status=$?
+            [[ $status == 101 ]] || { echo "unexpected exit $status for $record" >&2; exit 1; }
             grep -q "^reproduced ${pair#*:}:" "$dir/${record##*/}.log"
         done
     done
@@ -78,12 +92,12 @@ range)
     grep -F "completed=$start..=$((start + count - 1))" "$dir/generated.log" | tee "$dir/summary.log"
     ;;
 replay)
-    (($# > 0)) || { echo "expected record files or directories" >&2; exit 2; }
-    failed=0
-    while IFS= read -r record; do
-        replay "$record" || failed=$((failed + 1))
-    done < <(find "$@" -name '*.json' ! -name '*.meta.json' ! -name progress.json | sort)
-    echo "failed=$failed" | tee "$dir/summary.log"
+    attempted=0 failed=0
+    while IFS= read -r -d '' record; do
+        attempted=$((attempted + 1))
+        replay "$record" "replay-$attempted" || failed=$((failed + 1))
+    done <"$dir/records.nul"
+    echo "attempted=$attempted failed=$failed" | tee "$dir/summary.log"
     ((failed == 0))
     ;;
 *)
