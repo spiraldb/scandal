@@ -1,10 +1,9 @@
-//! Vortex as a [`FileFormat`]: opens a file's footer once, then plans each query's
-//! scan from them.
+//! Vortex as a [`FileFormat`]. Open the footer once and read zone maps on demand.
 
 mod plan;
 mod summary;
 mod zone_maps;
-mod zone_stats;
+#[cfg(feature = "probe")]
 mod zone_table;
 mod zones;
 
@@ -13,15 +12,12 @@ use std::sync::Arc;
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
-use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
 use scandal::compile::CompiledConjunct;
-use scandal::format::SubtreeDemand;
-use scandal::format::{ExpandedFile, FileZones};
-use scandal::format::{ExpansionRequest, FileFormat, ZoneAnswerCache, ZoneAnswers, ZoneGrain};
+use scandal::format::{ExpandedFile, ExpansionRequest, FileFormat, SubtreeDemand};
 use scandal::io::ObjectSpec;
 use scandal::plan::LazyNode;
-use scandal::plan::{AggRequest, DeleteSource, FieldId, IoCx, MetadataRequest, ValueBound};
+use scandal::plan::{AggRequest, DeleteSource, FieldId, IoCx, ValueBound};
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
@@ -30,6 +26,7 @@ use vortex_file::Footer;
 use vortex_layout::segments::SegmentSource;
 use vortex_session::VortexSession;
 
+#[cfg(feature = "probe")]
 pub(crate) use self::zone_table::VortexZoneTable;
 use crate::DecodedZoneStatsCache;
 use crate::builder::read_footer;
@@ -82,15 +79,9 @@ pub struct VortexFileNode {
     object: ObjectSpec,
     footer: Footer,
     zone_segments: Arc<FxHashMap<u32, BufferHandle>>,
-    scalar_zones: Arc<RwLock<CachedScalarZones>>,
-    zone_tables: Arc<RwLock<CachedZoneTables>>,
-    zone_answers: Arc<ZoneAnswerCache>,
     zone_stats: Arc<DecodedZoneStatsCache>,
     session: VortexSession,
 }
-
-type CachedScalarZones = FxHashMap<FieldId, Option<Arc<FileZones>>>;
-type CachedZoneTables = FxHashMap<FieldId, Option<Arc<VortexZoneTable>>>;
 
 impl fmt::Debug for VortexFileNode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -111,31 +102,19 @@ impl VortexFileNode {
         let id = io.bind_object(object)?;
         let size = io.scheduler().object_len(id);
         let (footer, tail) = read_footer(id, size, None, &session, io).await?;
-        let metadata = footer.clone();
-        let zone_segments = io
-            .compute(move |_| Self::resident_zone_segments(&metadata, &tail))
-            .await?;
+        let zone_segments = Self::prefetch_zone_segments(&footer, tail, io).await?;
         Ok(Self::new(object.clone(), footer, zone_segments, session))
     }
 
-    /// Reuse a host-opened footer. The scan scheduler supplies any missing maps.
-    #[must_use]
-    pub fn from_footer(object: ObjectSpec, footer: Footer, session: VortexSession) -> Self {
-        Self::new(object, footer, FxHashMap::default(), session)
-    }
-
     /// The metadata of the file `object`, which a host already opened through its own Vortex
-    /// reader, from the reader's `footer`, with every zoned column's zone-map segment requested
-    /// from the reader's `segments` (which often holds them from the footer read), so the file
-    /// is not read twice.
+    /// reader, from the reader's `footer`, without issuing additional I/O for zone maps.
     pub async fn from_reader(
         object: ObjectSpec,
         footer: Footer,
-        segments: &dyn SegmentSource,
+        _segments: &dyn SegmentSource,
         session: VortexSession,
     ) -> VortexResult<Self> {
-        let zone_segments = Self::request_zone_segments(&footer, segments).await?;
-        Ok(Self::new(object, footer, zone_segments, session))
+        Ok(Self::new(object, footer, FxHashMap::default(), session))
     }
 
     fn new(
@@ -148,9 +127,6 @@ impl VortexFileNode {
             object,
             footer,
             zone_segments: Arc::new(zone_segments),
-            scalar_zones: Arc::default(),
-            zone_tables: Arc::default(),
-            zone_answers: Arc::default(),
             zone_stats: Arc::new(DecodedZoneStatsCache::new()),
             session,
         }
@@ -220,17 +196,6 @@ impl LazyNode for VortexFileNode {
 
     fn value_bound(&self, request: &ValueBound) -> Option<Scalar> {
         self.bound_from_footer(request)
-    }
-
-    fn zone_aggregates(
-        &self,
-        requests: &[MetadataRequest],
-        grain: ZoneGrain,
-    ) -> Option<ZoneAnswers> {
-        // Vortex keeps one zone grain per column, so both grains get the same answers.
-        self.zone_answers.get_or_answer(requests, grain, || {
-            self.answer_zones(requests).ok().flatten()
-        })
     }
 
     fn expand<'a>(
@@ -309,23 +274,11 @@ impl VortexFileNode {
         async move {
             let object = io.bind_object(&self.object)?;
             let params = VortexScanParams::for_request(request, self.dtype());
-            let requirements = request.requirements();
-            let columns = requirements
-                .finest_zones
-                .iter()
-                .copied()
-                .chain(params.ordered_key);
-            let file = self.with_required_zones(object, columns, io).await?;
-            let (plan, dynamic_zones_pruned) = file.plan_scan(object, &params, io).await?;
-            let plan = ExpandedFile {
+            let (plan, dynamic_zones_pruned) = self.plan_scan(object, &params, io).await?;
+            Ok(ExpandedFile {
                 dynamic_zones_pruned,
                 ..ExpandedFile::new(plan)
-            };
-            // Without open predicates the windows partition the file in order.
-            if params.open_conjuncts.is_empty() {
-                return Ok(plan.with_file_zones(request, || Arc::new(file)));
-            }
-            Ok(plan)
+            })
         }
         .boxed()
     }

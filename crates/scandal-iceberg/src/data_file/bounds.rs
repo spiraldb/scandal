@@ -2,18 +2,15 @@
 
 use rustc_hash::FxHashMap;
 use scandal::compile::{CompiledConjunct, EvidenceEvaluator, ZoneStats};
-use scandal::format::ZoneAnswers;
-use scandal::plan::{AggRequest, FieldId, FieldMaskOps, MetadataRequest, ValueBound, ZoneBounds};
+use scandal::plan::{AggRequest, FieldId, FieldMaskOps, ValueBound, ZoneBounds};
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::min::Min;
 use vortex_array::aggregate_fn::fns::null_count::NullCount;
-use vortex_array::arrays::ConstantArray;
 use vortex_array::dtype::DType;
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
-use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
-use vortex_buffer::Buffer;
+use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_error::VortexResult;
 
 /// A data file's manifest column statistics (`lower_bounds`, `upper_bounds`,
@@ -81,33 +78,6 @@ impl ManifestBounds {
         }
         let (stats, dtype) = self.column(request)?;
         request.try_satisfy_from_zone_stats(Some(stats), self.row_count, Some(dtype))
-    }
-
-    /// The answers to `requests` as one zone covering the file, null where the manifest cannot
-    /// answer; `None` when a request has no result type.
-    pub(super) fn zone(
-        &self,
-        requests: &[MetadataRequest],
-        has_deletes: bool,
-    ) -> Option<ZoneAnswers> {
-        let columns = requests
-            .iter()
-            .map(|request| {
-                let dtype = request.return_dtype()?.as_nullable();
-                let scalar = match request {
-                    MetadataRequest::Exact(req) => self.exact_summary(req, has_deletes),
-                    MetadataRequest::Bound(req) => self.value_bound(req),
-                }
-                .and_then(|answer| answer.cast(&dtype).ok())
-                .unwrap_or_else(|| Scalar::null(dtype));
-                Some(ConstantArray::new(scalar, 1).into_array())
-            })
-            .collect::<Option<Vec<_>>>()?;
-        Some(ZoneAnswers {
-            zone_row_counts: Buffer::from_iter([self.row_count]),
-            columns,
-            fine: false,
-        })
     }
 
     pub(super) fn value_bound(&self, request: &ValueBound) -> Option<Scalar> {

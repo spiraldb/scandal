@@ -18,8 +18,6 @@
 extern "C" {
 #endif // __cplusplus
 
-extern bool duckdb_vx_scan_v3_opt(void);
-
 extern
 duckdb_vx_data duckdb_table_function_init_global(const duckdb_vx_tfunc_init_input *init_input,
                                                  duckdb_vx_error *error);
@@ -74,8 +72,6 @@ duckdb_vx_scan_status duckdb_reader_scan(const void *file,
                                          const void *global,
                                          void *local,
                                          duckdb_data_chunk chunk,
-                                         duckdb_vx_async_tasks tasks,
-                                         duckdb_vx_interrupt interrupt,
                                          duckdb_vx_error *error);
 
 extern double duckdb_reader_get_progress_in_file(const void *file);

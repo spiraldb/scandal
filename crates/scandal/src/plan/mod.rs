@@ -13,7 +13,6 @@ mod domain;
 mod integer_sum;
 pub use integer_sum::{IntegerSum, SumWidth};
 mod format_compute;
-mod is_sorted_desc;
 mod list;
 pub(crate) use format_compute::{FormatDispatch, FormatJob, FormatQueue, FormatReply};
 mod node_task;
@@ -48,7 +47,6 @@ pub use combinators::{
 };
 pub use demand::{PredicateId, SubtreeOutput, SubtreePredicate, SubtreeRestrictions};
 pub use domain::{RowDomain, RowSpan};
-pub use is_sorted_desc::IsSortedDescending;
 pub use list::ListMapping;
 pub(crate) use list::ListSelection;
 pub(crate) use node_task::{NodeResources, NodeTask};

@@ -2,23 +2,19 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 //! SQL aliases, readers and per-worker cleanup supplied by the distribution.
-use crate::TableScan;
 use std::sync::Arc;
 
 use scandal::format::FileFormat;
-use scandal::plan::LazyNode;
 use scandal_duckdb_format::DuckDbFormat;
 use scandal_duckdb_format::DuckDbOpenOptions;
 use scandal_parquet::ParquetFormat;
 use scandal_parquet::pages::trim_thread_local_page_caches;
-use scandal_vortex::VortexFileNode;
 use scandal_vortex::VortexFormat;
 use vortex::error::VortexResult;
 use vortex::error::vortex_err;
-use vortex::file::Footer;
 
 use crate::SESSION;
-use crate::table_scan::file_spec;
+use crate::TableScan;
 
 /// A file format this workspace implements, by name.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -93,18 +89,8 @@ impl ScandalFormat {
 }
 
 /// Every built-in table-scan function: its SQL name and format.
-pub(crate) const TABLE_SCAN_FUNCTIONS: [(&str, ScandalFormat); 4] = [
-    ("vortex_table_scan", ScandalFormat::Vortex),
+pub(crate) const TABLE_SCAN_FUNCTIONS: [(&str, ScandalFormat); 3] = [
     ("scandal_vortex", ScandalFormat::Vortex),
     ("scandal_parquet", ScandalFormat::Parquet),
     ("scandal_duckdb", ScandalFormat::DuckDb),
 ];
-
-/// Reuse DuckDB's footer and let the scan request its own zone maps.
-pub(crate) fn vortex_file_node(path: &str, footer: &Footer) -> Arc<dyn LazyNode> {
-    Arc::new(VortexFileNode::from_footer(
-        file_spec(path),
-        footer.clone(),
-        SESSION.clone(),
-    ))
-}

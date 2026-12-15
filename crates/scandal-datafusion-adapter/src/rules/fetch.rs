@@ -176,7 +176,7 @@ mod tests {
                     "scandal_restore_fetch"
                         | "FilterPushdown"
                         | "LimitPushdown"
-                        | "scandal_zonemap_sort_elimination"
+                        | "scandal_topk_late_materialize_probe"
                         | "PushdownSort"
                         | "FilterPushdown(Post)"
                         | "scandal_runtime_bloom_filter_pushdown"
@@ -190,7 +190,7 @@ mod tests {
                 "FilterPushdown",
                 "LimitPushdown",
                 "scandal_restore_fetch",
-                "scandal_zonemap_sort_elimination",
+                "scandal_topk_late_materialize_probe",
                 "PushdownSort",
                 "scandal_restore_fetch",
                 "FilterPushdown(Post)",
