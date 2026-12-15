@@ -83,7 +83,20 @@ jobs:
         timeout-minutes: 10
         env:
           SCANDAL_CASE_DIR: ${{ runner.temp }}/execution
-        run: scripts/scan-campaign.sh controls
+        run: |
+          scripts/scan-campaign.sh controls
+          corpus=crates/scandal/tests/regressions/execution
+          scripts/scan-campaign.sh replay "$corpus"
+          empty=$(mktemp -d)
+          touch "$empty/progress.json" "$empty/case.meta.json"
+          if scripts/scan-campaign.sh replay "$empty"; then
+            echo "A directory containing only metadata passed replay" >&2
+            exit 1
+          fi
+          if scripts/scan-campaign.sh replay "$corpus" "$empty/missing"; then
+            echo "A partial download passed replay" >&2
+            exit 1
+          fi
       - name: Preserve execution records
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

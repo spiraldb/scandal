@@ -32,6 +32,13 @@ The default is 256 seeds from 0; 2,000 seeds take about 20 to 30 seconds. `scrip
 
 ## Replay and reduce a failure
 
+Run `scripts/scan-campaign.sh replay PATH...` on downloaded records or directories.
+It skips progress and metadata files, rejects missing paths or an empty selection,
+and runs each input in a fresh process. Saved event traces replay strictly.
+Bare cases run a new schedule. The artifact directory holds one numbered log per
+input in the order listed in the NUL-delimited `records.nul` and an attempted
+and failed count in `summary.log`.
+
 A failure writes `<seed>-original-<hash>.json` to `SCANDAL_CASE_DIR` and prints the replay command. The record holds every scheduling decision and observation.
 
 ```sh
