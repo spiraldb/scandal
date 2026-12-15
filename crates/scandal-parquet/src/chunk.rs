@@ -1187,15 +1187,18 @@ impl ParquetRowGroupFieldSource {
         Ok(Arc::clone(entry))
     }
 
-    // Skip projections that widen narrow values to u32 codes, or require
-    // flattening nullable codes. Compare chunk size with the code buffer
-    // independent of the logical type (including decimals).
+    // For fixed-width projections compare the encoded chunk with the flat
+    // output, including the storage width of dates and other extensions.
+    // For strings we only know the width of the codes.
     fn compact_projection(&self, chunk: &ColumnChunkMetaData, dtype: &DType) -> bool {
-        (dtype.is_utf8()
-            || ((dtype.is_primitive() || dtype.is_decimal())
-                && dtype.element_size().is_some_and(|n| n >= size_of::<u32>())))
+        let width = if dtype.is_utf8() {
+            size_of::<u32>()
+        } else {
+            dtype.element_size().unwrap_or(0)
+        };
+        width >= size_of::<u32>()
             && u64::try_from(chunk.uncompressed_size()).is_ok_and(|size| {
-                (1..=self.shared.rg_rows.saturating_mul(size_of::<u32>() as u64)).contains(&size)
+                (1..=self.shared.rg_rows.saturating_mul(width as u64)).contains(&size)
             })
             && (chunk.column_descr().max_def_level() == 0
                 || chunk.statistics().and_then(|s| s.null_count_opt()) == Some(0))

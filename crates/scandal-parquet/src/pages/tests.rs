@@ -15,9 +15,11 @@ use bytes::Bytes;
 use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_reader::{ParquetRecordBatchReaderBuilder, RowSelection, RowSelector};
 use parquet::basic::{Compression, Encoding, Type as PhysicalType, ZstdLevel};
-use parquet::column::page::Page;
-use parquet::file::metadata::{PageIndexPolicy, ParquetMetaDataReader};
+use parquet::column::page::{CompressedPage, Page, PageWriter};
+use parquet::file::metadata::{ColumnChunkMetaData, PageIndexPolicy, ParquetMetaDataReader};
 use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersion};
+use parquet::file::statistics::Statistics;
+use parquet::file::writer::{SerializedPageWriter, TrackedWrite};
 use parquet::schema::types::{ColumnDescriptor, ColumnPath, Type as SchemaType};
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::chunked::ChunkedArrayExt;
@@ -608,6 +610,55 @@ fn differential_delta_binary_packed_and_byte_stream_split() -> VortexResult<()> 
             got_bss.execute_scalar(r_i, &mut ctx)? == exp_bss.execute_scalar(r_i, &mut ctx)?,
             "BYTE_STREAM_SPLIT mismatch at row {r_i}"
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn empty_dictionary_requires_nullable_codes() -> VortexResult<()> {
+    let page = Page::DictionaryPage {
+        buf: Bytes::new(),
+        num_values: 0,
+        encoding: Encoding::PLAIN,
+        is_sorted: false,
+    };
+    let mut sink = TrackedWrite::new(Vec::new());
+    SerializedPageWriter::new(&mut sink)
+        .write_page(CompressedPage::new(page, 0))
+        .map_err(|e| vortex_err!("{e}"))?;
+    let data = Bytes::from(sink.into_inner().map_err(|e| vortex_err!("{e}"))?);
+    let end = i64::try_from(data.len())?;
+    let dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
+    for (level, nulls) in [(0, None), (1, None), (1, Some(0)), (1, Some(1))] {
+        let ty = SchemaType::primitive_type_builder("k", PhysicalType::INT32)
+            .build()
+            .map_err(|e| vortex_err!("{e}"))?;
+        let descr = Arc::new(ColumnDescriptor::new(
+            Arc::new(ty),
+            level,
+            0,
+            ColumnPath::from("k"),
+        ));
+        let meta = ColumnChunkMetaData::builder(Arc::clone(&descr))
+            .set_statistics(Statistics::int32(None, None, None, nulls, false))
+            .set_num_values(1)
+            .set_dictionary_page_offset(Some(0))
+            .set_data_page_offset(end)
+            .set_total_compressed_size(end)
+            .build()
+            .map_err(|e| vortex_err!("{e}"))?;
+        let decoded = ParquetPageDecoder::decode_dictionary_slice(
+            &meta,
+            &descr,
+            &(0..u64::try_from(end)?),
+            data.clone(),
+            &dtype,
+        );
+        if level == 0 || nulls == Some(0) {
+            assert!(decoded.is_err());
+        } else {
+            assert_eq!(decoded?.len(), 1);
+        }
     }
     Ok(())
 }
