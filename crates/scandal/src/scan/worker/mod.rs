@@ -2097,7 +2097,7 @@ impl ScanWorker {
             .registration
             .bindings
             .ewma
-            .ordered_conjuncts(self.planner.request.program().conjuncts.len());
+            .order_for(&self.planner.request.program().masks.filter_cols);
         let active_rows = execution.morsel.live_rows.clone();
         self.advance_filter_step(execution, order.to_vec(), 0, active_rows, buffers)
     }

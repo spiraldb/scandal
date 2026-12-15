@@ -3,6 +3,8 @@
 use parking_lot::Mutex;
 use smallvec::SmallVec;
 
+use crate::plan::ColMask;
+
 const PPM: u64 = 1_000_000;
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -47,16 +49,6 @@ impl Estimate {
             self.backoff = 0;
             self.skips = 0;
         }
-    }
-
-    // Unknown work gets one equal unit in an untimed scan. Try unobserved
-    // terms first so a short circuit cannot permanently hide a cheaper one.
-    fn score(self) -> f64 {
-        if self.samples == 0 {
-            return 0.0;
-        }
-        let work = if self.work == 0.0 { 1.0 } else { self.work };
-        work / (1.0 - self.pass)
     }
 }
 
@@ -130,23 +122,56 @@ impl ConjunctEwmaTable {
         (e.samples > 0).then(|| (e.pass * PPM as f64).round() as u64)
     }
 
-    /// Stable order by measured work per rejected row.
+    /// Stable order by work per rejected row for equally wide inputs.
     pub fn ordered_conjuncts(&self, count: usize) -> SmallVec<[usize; 8]> {
+        self.order_by_inputs(count, |_| 1)
+    }
+
+    pub(crate) fn order_for(&self, columns: &[ColMask]) -> SmallVec<[usize; 8]> {
+        self.order_by_inputs(columns.len(), |idx| {
+            let mask = &columns[idx];
+            mask.indices()
+                .map(<[_]>::len)
+                .or_else(|| mask.field_masks().map(<[_]>::len))
+                .unwrap_or(1)
+        })
+    }
+
+    fn order_by_inputs(
+        &self,
+        count: usize,
+        inputs: impl Fn(usize) -> usize,
+    ) -> SmallVec<[usize; 8]> {
         if count <= 1 {
             return (0..count).collect();
         }
+        // Estimate unmeasured work in the same units as measured work.
+        // Give unseen terms the best observed cost per input and assume
+        // they can reject every row. A proven short circuit keeps its place.
+        let mut unit = f64::INFINITY;
         let mut scores: SmallVec<[_; 8]> = (0..count)
-            .map(|i| {
-                let score = self
+            .map(|idx| {
+                let width = inputs(idx).max(1) as f64;
+                let (work, pass) = self
                     .entries
-                    .get(i)
+                    .get(idx)
                     .and_then(Mutex::try_lock)
-                    .map_or(0.0, |e| e.score());
-                (i, score)
+                    .map_or((0.0, 0.0), |e| (e.work, e.pass));
+                if work > 0.0 {
+                    unit = unit.min(work / width);
+                }
+                (idx, width, work, pass)
             })
             .collect();
-        scores.sort_by(|a, b| a.1.total_cmp(&b.1));
-        scores.into_iter().map(|(i, _)| i).collect()
+        if !unit.is_finite() {
+            unit = 1.0;
+        }
+        let score = |&(_, width, work, pass): &(usize, f64, f64, f64)| {
+            let cost = if work > 0.0 { work } else { unit * width };
+            cost / (1.0 - pass)
+        };
+        scores.sort_by(|a, b| score(a).total_cmp(&score(b)));
+        scores.into_iter().map(|(idx, ..)| idx).collect()
     }
 
     /// We cannot price joins or other work outside the scan. Only back
@@ -172,6 +197,20 @@ impl ConjunctEwmaTable {
 #[cfg(test)]
 mod tests {
     use super::ConjunctEwmaTable;
+
+    #[test]
+    fn cold_estimates_use_input_count_until_measured() {
+        let history = ConjunctEwmaTable::new(2);
+        let order = || history.order_by_inputs(2, |i| [2, 1][i]);
+        assert_eq!(order().as_slice(), &[1, 0]);
+        history.finish(1, 0, Some(1000), 10, 0);
+        // The unseen two-input predicate cannot displace a cheaper term
+        // just because one observation is measured in nanoseconds.
+        assert_eq!(order().as_slice(), &[1, 0]);
+        assert_eq!(history.selectivity_ppm(0), None);
+        history.finish(0, 0, Some(100), 10, 5);
+        assert_eq!(order().as_slice(), &[0, 1]);
+    }
 
     #[test]
     fn rank_by_work_per_rejection_and_retry_when_the_distribution_changes() {

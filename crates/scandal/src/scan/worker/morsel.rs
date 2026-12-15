@@ -99,7 +99,7 @@ impl ScanWorker {
             &execution.morsel.plan,
             self.has_unsatisfied_conjuncts(&execution.satisfaction_by_slot),
         ) {
-            let order = history.ordered_conjuncts(program.conjuncts.len());
+            let order = history.order_for(&program.masks.filter_cols);
             return self.start_filter_then_project(execution, order.into_vec());
         }
 
