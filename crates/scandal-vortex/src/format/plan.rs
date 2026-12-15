@@ -6,7 +6,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, LazyLock};
 
 use scandal::io::ObjectId;
-use scandal::plan::{ColMask, FieldId, FieldMaskOps, IoCx, Plan};
+use scandal::plan::{IoCx, Plan};
 use vortex_error::VortexResult;
 use vortex_layout::segments::SegmentSource;
 
@@ -14,7 +14,7 @@ use super::{VortexFileNode, VortexScanParams};
 use crate::stats::{PrunedWindows, VortexFileZoneSource, VortexZonePruner, VortexZoneSource};
 use crate::{
     StructLowerer, UnreachableSegmentSource, VortexLowerCx, VortexLowererRegistry,
-    VortexPlanBuilder, VortexSharedState,
+    VortexSharedState,
 };
 
 /// Rows a pruned zone stands for when counting dynamically pruned zones.
@@ -92,26 +92,33 @@ impl VortexFileNode {
                 return Ok((data, dyn_pruned));
             }
 
-            let morsels = if let Some(chunks) = file.natural_chunks(natural, demand.as_deref())? {
-                split_along_natural_chunks(&pruned.windows, &chunks)
-            } else {
+            let morsels = if let Some(target) = key_rows {
                 let mut morsels = Vec::new();
                 for win in pruned.windows {
-                    match key_rows.or(target_rows) {
-                        Some(target)
-                            if target > 0 && (key_rows.is_some() || pruned.rows > 65_536) =>
-                        {
-                            let mut pos = win.start;
-                            while pos < win.end {
-                                let next = pos.saturating_add(target - pos % target).min(win.end);
-                                morsels.push(pos..next);
-                                pos = next;
-                            }
+                    if target > 0 {
+                        let mut pos = win.start;
+                        while pos < win.end {
+                            let next = pos.saturating_add(target - pos % target).min(win.end);
+                            morsels.push(pos..next);
+                            pos = next;
                         }
-                        _ => morsels.push(win),
+                    } else {
+                        morsels.push(win);
                     }
                 }
                 morsels
+            } else if !natural && pruned.rows <= 65_536 {
+                pruned.windows
+            } else {
+                let split_target = if natural { None } else { target_rows };
+                let chunks = crate::splits::compute_split_windows(
+                    root,
+                    split_target,
+                    None,
+                    demand.as_deref().map(|q| q.field_masks()),
+                    base_cx.shared_state(),
+                )?;
+                split_along_natural_chunks(&pruned.windows, &chunks)
             };
             let children = morsels
                 .into_iter()
@@ -119,6 +126,7 @@ impl VortexFileNode {
                     let first_row = win.start;
                     base_cx
                         .with_row_window(Some(win))
+                        .with_partitioned_struct()
                         .lower(root)?
                         .with_file_deletes(deletes.as_ref(), first_row)
                 })
@@ -197,22 +205,6 @@ impl VortexFileNode {
         .with_target_morsel_rows(params.target_morsel_rows)
         .with_demand(params.demand.clone())
         .with_window_and_state(None, Arc::new(state))
-    }
-
-    fn natural_chunks(
-        &self,
-        natural: bool,
-        demand: Option<&scandal::format::SubtreeDemand>,
-    ) -> VortexResult<Option<Vec<Range<u64>>>> {
-        if !natural {
-            return Ok(None);
-        }
-        let root = self.footer.layout();
-        let active_cols = demand.map(|q| {
-            let ids = FieldMaskOps::resolve_struct_indices(root.dtype(), q.field_masks());
-            ColMask::from_indices(ids.into_iter().map(FieldId).collect())
-        });
-        VortexPlanBuilder::natural_chunk_windows_for_cols(root, active_cols.as_ref())
     }
 
     fn empty_plan(&self) -> Arc<Plan> {

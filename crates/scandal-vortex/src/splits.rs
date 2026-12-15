@@ -39,7 +39,7 @@ pub fn natural_chunk_boundaries_with_masks(
         layout,
         split_cols,
         field_masks,
-        || compute_natural_chunk_windows(layout, split_cols, field_masks, shared_state),
+        || compute_split_windows(layout, None, split_cols, field_masks, shared_state),
     )?;
     let mut bounds = Vec::with_capacity(windows.len() + 1);
     bounds.push(0);
@@ -107,15 +107,18 @@ fn resolve_top_split_fields(
     (0..num_fields.min(16)).collect()
 }
 
-pub(crate) fn compute_natural_chunk_windows(
+pub(crate) fn compute_split_windows(
     layout: &LayoutRef,
+    target_morsel_rows: Option<u64>,
     split_cols: Option<&[FieldId]>,
     field_masks: Option<&[FieldMask]>,
     shared_state: &VortexSharedState,
 ) -> VortexResult<Vec<Range<u64>>> {
+    const MAX_NATURAL_CHUNK_ROWS: u64 = 131_072;
+
     let full_rows = layout.row_count();
-    if full_rows == 0 {
-        return Ok(iter::once(0..0).collect());
+    if full_rows == 0 || target_morsel_rows == Some(0) {
+        return Ok(iter::once(0..full_rows).collect());
     }
     let num_fields = layout.nslots().saturating_sub(1);
     let mut max_fanout = 1u64;
@@ -154,18 +157,33 @@ pub(crate) fn compute_natural_chunk_windows(
         .iter()
         .any(|&end| end > 0 && end < full_rows);
 
-    let high_fanout_target = (max_fanout >= 64).then(|| (131_072 / max_fanout).max(16));
-    let single_chunk_list_step = (!has_interior_chunks && has_list_col && full_rows > 16_384)
-        .then(|| (131_072 / max_fanout.max(1)).clamp(16, 16_384));
-
-    let effective_max_rows = match (
-        shared_state.max_morsel_rows(),
-        high_fanout_target.or(single_chunk_list_step),
-    ) {
-        (Some(m), Some(list_cap)) => Some(m.min(list_cap)),
-        (Some(m), None) => Some(m),
-        (None, Some(list_cap)) => Some(list_cap),
-        (None, None) => None,
+    let effective_max_rows = match target_morsel_rows {
+        Some(base_target_rows) => {
+            let target_rows = if max_fanout > 1 {
+                (base_target_rows / max_fanout).clamp(256.min(base_target_rows), base_target_rows)
+            } else {
+                base_target_rows
+            };
+            if full_rows <= target_rows {
+                return Ok(iter::once(0..full_rows).collect());
+            }
+            Some(target_rows)
+        }
+        None => {
+            let high_fanout_target = (max_fanout >= 64).then(|| (131_072 / max_fanout).max(16));
+            let single_chunk_list_step =
+                (!has_interior_chunks && has_list_col && full_rows > 16_384)
+                    .then(|| (131_072 / max_fanout.max(1)).clamp(16, 16_384));
+            match (
+                shared_state.max_morsel_rows(),
+                high_fanout_target.or(single_chunk_list_step),
+            ) {
+                (Some(m), Some(list_cap)) => Some(m.min(list_cap)),
+                (Some(m), None) => Some(m),
+                (None, Some(list_cap)) => Some(list_cap),
+                (None, None) => None,
+            }
+        }
     };
 
     let mut boundaries = Vec::with_capacity(combined.boundaries.len() + 1);
@@ -185,21 +203,28 @@ pub(crate) fn compute_natural_chunk_windows(
         DEFAULT_MIN_MORSEL_ROWS,
         effective_max_rows,
     );
-    let final_bounds = match effective_max_rows {
-        Some(max_rows) if max_rows > 0 => subdivide_large_spans(merged, max_rows),
-        _ => {
-            let workers = shared_state.expected_workers();
-            let min_windows = workers.saturating_mul(2);
-            let natural_windows = merged.len().saturating_sub(1);
-            if workers > 1
-                && natural_windows < min_windows
-                && full_rows > DEFAULT_MIN_MORSEL_ROWS * 2
-            {
-                let max_rows =
-                    (full_rows / (min_windows as u64).max(1)).max(DEFAULT_MIN_MORSEL_ROWS);
-                subdivide_large_spans(merged, max_rows)
-            } else {
-                merged
+    let natural_windows = merged.len().saturating_sub(1);
+    let final_bounds = if max_fanout == 1
+        && shared_state.max_morsel_rows().is_none()
+        && (natural_windows >= expected_workers_min_windows(shared_state.expected_workers())
+            || (natural_windows >= 2 && full_rows <= MAX_NATURAL_CHUNK_ROWS))
+    {
+        merged
+    } else {
+        match effective_max_rows {
+            Some(max_rows) if max_rows > 0 => subdivide_large_spans(merged, max_rows),
+            _ => {
+                let workers = shared_state.expected_workers();
+                let min_windows = workers.saturating_mul(2);
+                if workers > 1
+                    && natural_windows < min_windows
+                    && full_rows > DEFAULT_MIN_MORSEL_ROWS * 2
+                {
+                    let max_rows = (full_rows / (min_windows as u64).max(1)).max(65_536);
+                    subdivide_large_spans(merged, max_rows)
+                } else {
+                    merged
+                }
             }
         }
     };
@@ -333,27 +358,27 @@ fn subdivide_large_spans(boundaries: Vec<u64>, max_span: u64) -> Vec<u64> {
         if span > max_span {
             let sub_count = span.div_ceil(max_span);
             let even_step = span.div_ceil(sub_count);
-            let zone_aligned_step = if lo % ZONE_ROWS == 0 && max_span >= ZONE_ROWS {
+            if max_span >= ZONE_ROWS {
                 let up = even_step.div_ceil(ZONE_ROWS) * ZONE_ROWS;
-                let down = (even_step / ZONE_ROWS) * ZONE_ROWS;
-                if up <= max_span
+                if lo % ZONE_ROWS == 0
+                    && up <= max_span
                     && up.saturating_mul(sub_count - 1) < span
                     && span - up * (sub_count - 1) >= ZONE_ROWS
                 {
-                    Some(up)
-                } else if down >= ZONE_ROWS && span - down.saturating_mul(sub_count - 1) <= max_span
-                {
-                    Some(down)
+                    for k in 1..sub_count {
+                        out.push(lo + k * up);
+                    }
                 } else {
-                    None
-                }
-            } else {
-                None
-            };
-
-            if let Some(aligned) = zone_aligned_step {
-                for k in 1..sub_count {
-                    out.push(lo + k * aligned);
+                    let step = (even_step / ZONE_ROWS).max(1) * ZONE_ROWS;
+                    let mut point = if lo % ZONE_ROWS == 0 {
+                        lo + step
+                    } else {
+                        lo.div_ceil(ZONE_ROWS) * ZONE_ROWS
+                    };
+                    while point < hi {
+                        out.push(point);
+                        point = point.saturating_add(step);
+                    }
                 }
             } else {
                 let mut point = lo + even_step;
@@ -368,155 +393,6 @@ fn subdivide_large_spans(boundaries: Vec<u64>, max_span: u64) -> Vec<u64> {
         out.push(last);
     }
     out
-}
-
-pub(crate) fn compute_struct_morsel_windows(
-    layout: &LayoutRef,
-    base_target_rows: u64,
-    split_cols: Option<&[FieldId]>,
-    field_masks: Option<&[FieldMask]>,
-    shared_state: &VortexSharedState,
-) -> VortexResult<Vec<Range<u64>>> {
-    let full_rows = layout.row_count();
-    if full_rows == 0 || base_target_rows == 0 {
-        return Ok(iter::once(0..full_rows).collect());
-    }
-
-    // Inspect the query's actual touched columns when provided (falling back to the first 8 slots
-    // so open stays O(1) on 1,000+ column tables) to detect high-fanout List columns
-    // (e.g. `statpopgen_5k`: 5,000 rows * 4,000 elems = 20M elems) and natural chunk boundaries.
-    let num_fields = layout.nslots().saturating_sub(1);
-    let mut max_fanout = 1u64;
-    let mut has_list_col = false;
-    let mut chunk_ends: Vec<u64> = Vec::new();
-    let mut field_end_counts: rustc_hash::FxHashMap<u64, usize> = rustc_hash::FxHashMap::default();
-    let mut chunked_fields = 0usize;
-
-    let top_fields = resolve_top_split_fields(layout.dtype(), num_fields, split_cols, field_masks);
-    for idx in top_fields {
-        if let Some(field_layout) = shared_state.get_or_try_slot(layout, idx + 1)? {
-            let sub_masks = step_top_field_masks(layout.dtype(), idx, field_masks);
-            let mut field_ends = Vec::new();
-            inspect_field_splits(
-                &field_layout,
-                full_rows,
-                &sub_masks,
-                &mut max_fanout,
-                &mut has_list_col,
-                &mut field_ends,
-            )?;
-            if !field_ends.is_empty() {
-                field_ends.sort_unstable();
-                field_ends.dedup();
-                chunked_fields += 1;
-                for &end in &field_ends {
-                    *field_end_counts.entry(end).or_insert(0) += 1;
-                }
-                chunk_ends.extend(field_ends);
-            }
-        }
-    }
-
-    let target_rows = if max_fanout > 1 {
-        (base_target_rows / max_fanout).clamp(256.min(base_target_rows), base_target_rows)
-    } else {
-        base_target_rows
-    };
-
-    if full_rows <= target_rows {
-        return Ok(iter::once(0..full_rows).collect());
-    }
-
-    // Prefer natural chunk boundaries when available: preserve exact chunk boundaries whenever
-    // the file already has `>= 32` natural chunks OR `>= 2` natural chunks on a small table
-    // (`full_rows <= 131,072`) with `max_fanout == 1`, avoiding both `DecodedSegmentCache` churn
-    // on large tables and 16-partition tail-straggler starvation on medium tables.
-    if !chunk_ends.is_empty() {
-        const MAX_NATURAL_CHUNK_ROWS: u64 = 131_072;
-        chunk_ends.sort_unstable();
-        chunk_ends.dedup();
-        if max_fanout == 1 {
-            let mut boundaries = Vec::with_capacity(chunk_ends.len() + 2);
-            let mut soft = Vec::new();
-            boundaries.push(0);
-            for &end in &chunk_ends {
-                if end > *boundaries.last().unwrap_or(&0) && end <= full_rows {
-                    boundaries.push(end);
-                    if chunked_fields > 1
-                        && end < full_rows
-                        && field_end_counts.get(&end).copied().unwrap_or(0) < chunked_fields
-                    {
-                        soft.push(end);
-                    }
-                }
-            }
-            if boundaries.last().copied() != Some(full_rows) {
-                boundaries.push(full_rows);
-            }
-            let merged = merge_small_spans(boundaries, &soft, DEFAULT_MIN_MORSEL_ROWS, None);
-            let natural_windows: Vec<Range<u64>> = merged
-                .windows(2)
-                .filter_map(|w| (w[0] < w[1]).then_some(w[0]..w[1]))
-                .collect();
-            if natural_windows.len()
-                >= expected_workers_min_windows(shared_state.expected_workers())
-                || (natural_windows.len() >= 2 && full_rows <= MAX_NATURAL_CHUNK_ROWS)
-            {
-                return Ok(natural_windows);
-            }
-        }
-        let mut windows = Vec::new();
-        let mut cur = 0u64;
-        for &end in &chunk_ends {
-            if end <= cur || end > full_rows {
-                continue;
-            }
-            if end - cur >= target_rows {
-                let mut pos = cur;
-                while end - pos > target_rows * 2 {
-                    let step = align_step(target_rows, max_fanout);
-                    let next = (pos + step).min(end);
-                    windows.push(pos..next);
-                    pos = next;
-                }
-                windows.push(pos..end);
-                cur = end;
-            }
-        }
-        if cur < full_rows {
-            let mut pos = cur;
-            while full_rows - pos > target_rows * 2 {
-                let step = align_step(target_rows, max_fanout);
-                let next = (pos + step).min(full_rows);
-                windows.push(pos..next);
-                pos = next;
-            }
-            windows.push(pos..full_rows);
-        }
-        if windows.len() > 1 {
-            return Ok(windows);
-        }
-    }
-
-    let step = align_step(target_rows, max_fanout);
-    let mut windows = Vec::new();
-    let mut pos = 0u64;
-    while pos < full_rows {
-        let next = (pos + step).min(full_rows);
-        windows.push(pos..next);
-        pos = next;
-    }
-    Ok(windows)
-}
-
-fn align_step(target_rows: u64, max_fanout: u64) -> u64 {
-    if max_fanout > 16 {
-        (target_rows / 64).max(1) * 64
-    } else if target_rows >= 8192 {
-        (target_rows / 8192) * 8192
-    } else {
-        target_rows.max(256)
-    }
 }
 
 fn layout_may_have_interior_splits(layout: &LayoutRef) -> VortexResult<bool> {
@@ -546,24 +422,6 @@ fn layout_may_have_interior_splits(layout: &LayoutRef) -> VortexResult<bool> {
         };
     }
     Ok(false)
-}
-
-pub(crate) fn inspect_field_splits(
-    layout: &LayoutRef,
-    outer_rows: u64,
-    field_masks: &[FieldMask],
-    max_fanout: &mut u64,
-    has_list_col: &mut bool,
-    chunk_ends: &mut Vec<u64>,
-) -> VortexResult<()> {
-    let splits =
-        collect_layout_splits_at(layout, 0, outer_rows, field_masks, max_fanout, has_list_col)?;
-    for end in splits.boundaries {
-        if end > 0 && end < outer_rows {
-            chunk_ends.push(end);
-        }
-    }
-    Ok(())
 }
 
 fn collect_layout_splits_at(

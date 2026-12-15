@@ -100,6 +100,7 @@ pub(crate) mod layout_ids {
 }
 
 pub(crate) use builder::UnreachableSegmentSource;
+#[cfg(test)]
 pub(crate) use builder::VortexPlanBuilder;
 pub use builder::open_footer_sans_io;
 #[cfg(feature = "probe")]

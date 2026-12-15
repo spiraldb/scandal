@@ -19,7 +19,7 @@ use scandal::plan::{
 
 use crate::WindowSelection;
 use crate::query_plan::global_next_share_id;
-use crate::splits::compute_struct_morsel_windows;
+use crate::splits::compute_split_windows;
 use crate::{
     DEFAULT_MAX_MORSEL_ROWS, DEFAULT_MIN_MORSEL_ROWS, DEFAULT_VORTEX_MORSEL_ROWS,
     UnreachableSegmentSource, VortexLowerCx, VortexLowererRegistry, VortexPlanBuilder,
@@ -332,7 +332,7 @@ fn nested_list_splits_ignore_unreferenced_element_fields_and_chunked_list_uses_r
         vec![list],
     )
     .into_layout();
-    let cuts = compute_struct_morsel_windows(&root, 64, None, None, &VortexSharedState::new())?;
+    let cuts = compute_split_windows(&root, Some(64), None, None, &VortexSharedState::new())?;
     assert_eq!(
         cuts.into_iter().flatten().collect::<Vec<_>>(),
         (0..128).collect::<Vec<_>>()
@@ -509,5 +509,98 @@ fn pruned_struct_reuses_splits_and_clips_only_boundary_chunks() -> VortexResult<
         .with_target_morsel_rows(Some(layout.row_count()))
         .lower(&layout)?;
     assert!(matches!(large.as_ref(), Plan::Struct { .. }));
+    Ok(())
+}
+
+#[test]
+fn subdivided_natural_windows_stay_8192_aligned() -> VortexResult<()> {
+    let i32_dt = DType::Primitive(PType::I32, Nullability::NonNullable);
+    // 2 natural chunks of 262,144 rows each (524,288 total): fewer than min_windows so
+    // `compute_split_windows` / `natural_chunk_windows_for_cols_with_workers` must subdivide them,
+    // and every interior boundary must stay 8,192-aligned (`ZoneWindow::aligned()`).
+    let col = make_synthetic_col_layout(&i32_dt, &[262_144, 262_144]);
+    let root = StructLayout::new(
+        524_288,
+        DType::struct_([("a", i32_dt.clone())], Nullability::NonNullable),
+        vec![col],
+    )
+    .into_layout();
+    let windows = VortexPlanBuilder::natural_chunk_windows_for_cols_with_workers(&root, None, 16)?
+        .expect("expected subdivided windows");
+    assert!(windows.len() >= 4);
+    for w in &windows {
+        assert_eq!(w.start % 8_192, 0, "window start {w:?} not 8192-aligned");
+        if w.end < 524_288 {
+            assert_eq!(w.end % 8_192, 0, "window end {w:?} not 8192-aligned");
+        }
+    }
+
+    // Non-power-of-2 row count (1,000,000 rows) with workers = 8 and 16 must also keep
+    // every interior boundary 8,192-aligned.
+    let col_1m = make_synthetic_col_layout(&i32_dt, &[1_000_000]);
+    let root_1m = StructLayout::new(
+        1_000_000,
+        DType::struct_([("a", i32_dt.clone())], Nullability::NonNullable),
+        vec![col_1m],
+    )
+    .into_layout();
+    for workers in [8, 16] {
+        let state = VortexSharedState::new().with_expected_workers(workers);
+        let cuts = compute_split_windows(&root_1m, None, None, None, &state)?;
+        assert!(cuts.len() > 1);
+        for w in &cuts {
+            assert_eq!(
+                w.start % 8_192,
+                0,
+                "workers={workers} start {w:?} not 8192-aligned"
+            );
+            if w.end < 1_000_000 {
+                assert_eq!(
+                    w.end % 8_192,
+                    0,
+                    "workers={workers} end {w:?} not 8192-aligned"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn partitioned_struct_lowerer_does_not_double_split() -> VortexResult<()> {
+    let i32_dt = DType::Primitive(PType::I32, Nullability::NonNullable);
+    let col = make_synthetic_col_layout(&i32_dt, &[131_072, 131_072]);
+    let root = StructLayout::new(
+        262_144,
+        DType::struct_([("a", i32_dt.clone())], Nullability::NonNullable),
+        vec![col],
+    )
+    .into_layout();
+    let session = make_vortex_session();
+    let registry = VortexLowererRegistry::with_builtins();
+    let segments = Arc::new(UnreachableSegmentSource);
+    let cx = VortexLowerCx::new(
+        &registry,
+        segments,
+        Arc::from([]),
+        &session,
+        scandal::io::ObjectId(1),
+        Arc::new(std::sync::atomic::AtomicU64::new(1)),
+    )
+    .with_target_morsel_rows(Some(65_536));
+
+    // Lowering a pre-split morsel window with `with_partitioned_struct()` must produce
+    // `Plan::Struct` directly without re-splitting into a nested `Plan::Partitioned`.
+    let lowered = cx
+        .with_row_window(Some(0..131_072))
+        .with_partitioned_struct()
+        .lower(&root)?;
+    assert!(matches!(
+        lowered.as_ref(),
+        Plan::Struct {
+            row_count: 131_072,
+            ..
+        }
+    ));
     Ok(())
 }
