@@ -828,6 +828,10 @@ fn execute_single_filter_step(
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<bool> {
     let conjunct = &program.conjuncts[c_idx];
+    let static_values = snapshot
+        .generation(c_idx)
+        .is_none()
+        .then_some(&snapshot.bindings.dictionaries.values);
 
     if use_full_span {
         let morsel_rows = execution
@@ -878,6 +882,7 @@ fn execute_single_filter_step(
 
         let full_eval_mask = eval_conjunct_mask(
             conjunct,
+            static_values,
             &eval_cols,
             morsel_len,
             execution.morsel.plan.dtype(),
@@ -1045,6 +1050,7 @@ fn execute_single_filter_step(
     let eval_len = usize::try_from(eval_rows.len()).unwrap_or(0);
     let eval_mask = eval_conjunct_mask(
         conjunct,
+        static_values,
         &eval_cols,
         eval_len,
         execution.morsel.plan.dtype(),
@@ -1262,6 +1268,12 @@ fn run_sync_filter_loop(
                 crate::compile::DictPushdownEligibility::Eligible(_)
             )
             && let Some((target_path, _)) = &next_conjunct.single_path_expr
+            // A previous filter may already have retained these codes.
+            // Evaluate against that column rather than decoding them twice.
+            && !execution.decode_cache.col_cache.has(
+                program.slot_for_field_id(next_filter_fields[0].0),
+                active_rows,
+            )
             && let Some(cached) = snapshot.bindings.dictionaries.get(
                 &(*share_id, DictValuesKey::from_values_plan(values), next_c),
                 0,
@@ -1413,7 +1425,15 @@ fn try_chain_morsel_decode(
         return Ok(None);
     }
     let decode_cols = &program.masks.output_cols;
-    if !execution.wave1_fused_payload {
+    // A packed leaf caches its entire root under one physical slot,
+    // independent of which logical fields the projection selects.
+    let packed_ready = matches!(execution.morsel.plan.as_ref(), Plan::Leaf(_))
+        && !decode_cols.is_empty()
+        && execution
+            .decode_cache
+            .col_cache
+            .has(program.slot_for_field_id(FieldId(0)), active_rows);
+    if !execution.wave1_fused_payload && !packed_ready {
         let all_cached = decode_cols.indices().is_some_and(|ids| {
             ids.iter().all(|&id| {
                 execution
@@ -1422,27 +1442,32 @@ fn try_chain_morsel_decode(
                     .has(program.slot_for_field_id(id), active_rows)
             })
         });
-        if !all_cached {
+        // Try a resident sibling on this compute turn. Still check
+        // actual projected groups, validity and required reads below.
+        if !all_cached && !execution.resident_leaves(decode_cols, |_| true) {
             return Ok(None);
         }
     }
-    if ReadGoal::Decode.needs_stage(
-        &execution.morsel.plan,
-        &masks_for_plan(&execution.morsel.plan, decode_cols),
-    ) {
+    if !packed_ready
+        && ReadGoal::Decode.needs_stage(
+            &execution.morsel.plan,
+            &masks_for_plan(&execution.morsel.plan, decode_cols),
+        )
+    {
         return Ok(None);
     }
     let mut decode_reqs = Vec::new();
-    let decode_ready = execution
-        .collect_reads_masked(
-            program,
-            &execution.morsel.plan,
-            active_rows,
-            decode_cols,
-            &mut decode_reqs,
-        )
-        .is_ok()
-        && decode_reqs.iter().all(|r| buffers.satisfies_request(r));
+    let decode_ready = packed_ready
+        || execution
+            .collect_reads_masked(
+                program,
+                &execution.morsel.plan,
+                active_rows,
+                decode_cols,
+                &mut decode_reqs,
+            )
+            .is_ok()
+            && decode_reqs.iter().all(|r| buffers.satisfies_request(r));
     if !decode_ready {
         return Ok(None);
     }

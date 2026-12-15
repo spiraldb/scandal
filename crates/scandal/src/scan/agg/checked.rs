@@ -7,6 +7,7 @@ use vortex_array::aggregate_fn::fns::sum_v2::SumV2;
 use vortex_array::aggregate_fn::{AggregateFnVTableExt, NumericalAggregateOpts};
 use vortex_array::arrays::{Constant, Primitive, PrimitiveArray};
 use vortex_array::dtype::{DType, PType};
+use vortex_array::stats::{Stat, StatsProviderExt};
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_error::VortexResult;
 
@@ -71,6 +72,31 @@ impl AccumulatorSlot {
             return acc.accumulate(&batch, ctx);
         }
 
+        // Resident extrema bound every prefix, including a reduction from
+        // zero inside an encoding kernel. Never scan for missing statistics.
+        let stats = batch.statistics();
+        if let (Some(lo), Some(hi)) = (
+            stats.get_as::<i64>(Stat::Min).into_inner(),
+            stats.get_as::<i64>(Stat::Max).into_inner(),
+        ) && lo <= hi
+        {
+            let state = acc.partial_scalar()?;
+            let sum = state.as_struct_opt().and_then(|s| s.field("sum"));
+            if let Some(prefix) = sum
+                .as_ref()
+                .unwrap_or(&state)
+                .as_primitive_opt()
+                .and_then(|p| p.as_::<i64>())
+            {
+                let n = batch.len() as i128;
+                if i128::from(prefix.min(0)) + n * i128::from(lo.min(0)) >= i128::from(i64::MIN)
+                    && i128::from(prefix.max(0)) + n * i128::from(hi.max(0)) <= i128::from(i64::MAX)
+                {
+                    return acc.accumulate(&batch, ctx);
+                }
+            }
+        }
+
         // Encoding kernels can return an isolated partial. Give the primitive
         // kernel the running state so cancellation cannot hide an overflow.
         let values = batch.execute::<PrimitiveArray>(ctx)?;
@@ -80,8 +106,9 @@ impl AccumulatorSlot {
 
 #[cfg(test)]
 mod tests {
-    use vortex_array::arrays::ConstantArray;
+    use vortex_array::arrays::{ConstantArray, DictArray};
     use vortex_array::scalar::Scalar;
+    use vortex_array::stats::Precision;
 
     use super::*;
     use crate::compile::EvidenceEvaluator;
@@ -96,6 +123,31 @@ mod tests {
         state.accumulate_batch(&prefix, &requests, &mut ctx)?;
         state.accumulate_batch(rest, &requests, &mut ctx)?;
         Ok(state.finish()?.remove(0))
+    }
+
+    #[test]
+    fn compressed_bounds_must_include_the_incoming_prefix() -> VortexResult<()> {
+        let opts = NumericalAggregateOpts::default();
+        let codes = PrimitiveArray::from_iter([0u8, 1]).into_array();
+        let values = PrimitiveArray::from_iter([1i64, -1]).into_array();
+        let rest = DictArray::try_new(codes, values)?.into_array();
+        rest.statistics().set(Stat::Min, Precision::exact(-1i64));
+        rest.statistics().set(Stat::Max, Precision::exact(1i64));
+        for sum in [Sum.bind(opts), SumV2.bind(opts)] {
+            assert_eq!(
+                reduce(sum.clone(), 17, &rest)?.as_primitive().as_::<i64>(),
+                Some(17)
+            );
+            assert!(
+                reduce(sum, i64::MAX, &rest)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("overflow")
+            );
+        }
+        let mean = Mean::combined().bind(PairOptions(opts, opts));
+        assert!(reduce(mean, i64::MAX, &rest)?.is_null());
+        Ok(())
     }
 
     #[test]

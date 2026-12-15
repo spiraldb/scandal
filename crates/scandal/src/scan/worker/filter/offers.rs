@@ -166,6 +166,27 @@ impl ScanWorker {
         let hint_codes = dictionary && observed > 0;
         let hint_payload =
             !matches!(resume, MorselResumePoint::DictCodes { .. }) && observed > 500_000;
+        // Only a terminal, non-dictionary filter has no other offers.
+        // Consult fixed inputs only. Selection-dependent planning, list
+        // staging and all dictionary work still belong on compute.
+        if step + 1 == order.len()
+            && matches!(resume, MorselResumePoint::Filter { .. })
+            && (fusion.is_some() || hint_payload)
+        {
+            let payload = FieldDemand::payload(self.planner.request.program(), &execution.morsel);
+            let mut inputs = Vec::new();
+            if payload.is_empty()
+                || execution.resident_leaves(&payload, |leaf| {
+                    if !leaf.has_fixed_inputs() {
+                        return false;
+                    }
+                    leaf.collect_fetches(active, &mut inputs);
+                    inputs.is_empty()
+                })
+            {
+                return self.submit_io(execution, resume, reads, buffers);
+            }
+        }
         if fusion.is_none() && !hint_payload && !hint_codes {
             return self.submit_io(execution, resume, reads, buffers);
         }

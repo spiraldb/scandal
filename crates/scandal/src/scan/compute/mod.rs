@@ -19,6 +19,8 @@ pub(crate) use delivery::OutputBatch;
 mod dictionary_cache;
 mod fields;
 mod filter;
+#[cfg(test)]
+pub(in crate::scan) use filter::RETAINED_DICT_EVALS;
 mod live;
 pub(in crate::scan) use live::LiveInputs;
 mod lists;

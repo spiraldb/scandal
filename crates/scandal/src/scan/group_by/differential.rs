@@ -1,13 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use vortex_array::aggregate_fn::combined::PairOptions;
 use vortex_array::aggregate_fn::fns::all_null::AllNull;
 use vortex_array::aggregate_fn::fns::first::First;
+use vortex_array::aggregate_fn::fns::mean::Mean;
 use vortex_array::aggregate_fn::fns::sum_v2::SumV2;
 use vortex_array::aggregate_fn::{AggregateFnVTableExt, EmptyOptions, NumericalAggregateOpts};
 use vortex_array::arrays::{DictArray, VarBinViewArray};
+use vortex_array::dtype::Nullability;
+use vortex_array::stats::{Precision, Stat};
 use vortex_expr::{get_item, root};
 use vortex_session::VortexSession;
+use vortex_temporal::datetime::{Date, TimeUnit};
 
 use super::*;
 use crate::plan::{IntegerSum, SumWidth, TotalOrderFloatOpts};
@@ -33,7 +38,15 @@ fn check_groups(key: ArrayRef, values: ArrayRef, rows: &[&[u32]]) -> VortexResul
         AggRequest::expr(v.clone(), AllNull.bind(EmptyOptions)),
         AggRequest::expr(v.clone(), First.bind(EmptyOptions)),
         AggRequest::expr(v.clone(), SumV2.bind(skip)),
+        AggRequest::expr(v.clone(), Mean::combined().bind(PairOptions(skip, skip))),
+        AggRequest::expr(
+            v.clone(),
+            Mean::combined().bind(PairOptions(skip, NumericalAggregateOpts::include_nans())),
+        ),
     ];
+    if values.dtype().is_signed_int() {
+        aggs.push(AggRequest::expr(v.clone(), IntegerSum.bind(SumWidth::Wide)));
+    }
     if values.dtype().is_int() {
         aggs.push(AggRequest::expr(v, IntegerSum.bind(SumWidth::Wrapping)));
     }
@@ -139,6 +152,35 @@ fn first_preserves_order_when_dictionary_codes_alias() -> VortexResult<()> {
 }
 
 #[test]
+fn distinct_reuses_proven_dictionary_values() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(VortexSession::empty());
+    let codes = PrimitiveArray::from_iter([1u8, 0, 1]).into_array();
+    codes.statistics().set(Stat::Max, Precision::exact(1u8));
+    let values = VarBinViewArray::from_iter_str(["a", "b"]).into_array();
+    let dict = DictArray::try_new(codes, values.clone())?;
+    // SAFETY: both values are referenced.
+    let dict = unsafe { dict.set_all_values_referenced(true) }.into_array();
+    let k = root().bind(dict.dtype())?;
+    let groups =
+        eval_group_by_chunk(&dict, &[k], &[], &mut ctx)?.execute::<StructArray>(&mut ctx)?;
+    assert!(ArrayRef::ptr_eq(groups.unmasked_field(0), &values));
+    Ok(())
+}
+
+#[test]
+fn referenced_values_do_not_prove_code_bounds() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(VortexSession::empty());
+    let codes = PrimitiveArray::from_iter([0u8, 1]).into_array();
+    let values = VarBinViewArray::from_iter_str(["only"]).into_array();
+    let dict = DictArray::try_new(codes, values)?;
+    // SAFETY: the only value is referenced by row zero.
+    let dict = unsafe { dict.set_all_values_referenced(true) }.into_array();
+    let k = root().bind(dict.dtype())?;
+    assert!(eval_group_by_chunk(&dict, &[k], &[], &mut ctx).is_err());
+    Ok(())
+}
+
+#[test]
 fn invalid_dictionary_codes_fail_distinct_and_aggregation() -> VortexResult<()> {
     let mut ctx = ExecutionCtx::new(VortexSession::empty());
     for codes in [
@@ -195,6 +237,32 @@ fn total_order_keeps_signaling_nan_payloads() -> VortexResult<()> {
             value.as_primitive().typed_value::<f32>().unwrap().to_bits(),
             expected.to_bits()
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn temporal_groups_preserve_checked_and_wide_partials() -> VortexResult<()> {
+    let values =
+        PrimitiveArray::from_option_iter([Some(i64::MAX), None, Some(1), Some(-1)]).into_array();
+    let date = Date::new(TimeUnit::Days, Nullability::NonNullable).erased();
+    let days = PrimitiveArray::from_iter([7i32, -1, 7, 7]).into_array();
+    let codes = PrimitiveArray::from_iter([0u8, 1, 0, 0]).into_array();
+    let dictionary = PrimitiveArray::from_iter([7i32, -1]).into_array();
+    for key in [
+        ExtensionArray::try_new(date.clone(), days)?.into_array(),
+        ExtensionArray::try_new(
+            date.clone(),
+            DictArray::try_new(codes.clone(), dictionary.clone())?.into_array(),
+        )?
+        .into_array(),
+        DictArray::try_new(
+            codes,
+            ExtensionArray::try_new(date, dictionary)?.into_array(),
+        )?
+        .into_array(),
+    ] {
+        check_groups(key, values.clone(), &[&[0, 2, 3], &[1]])?;
     }
     Ok(())
 }

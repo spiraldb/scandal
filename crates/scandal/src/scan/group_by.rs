@@ -15,6 +15,7 @@
 mod dictionary;
 mod fast;
 mod groups;
+mod sums;
 
 use dictionary::try_eval_dict_key_group_by;
 use fast::FastAggKind;
@@ -25,6 +26,8 @@ use vortex_array::aggregate_fn::fns::count::Count;
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::min::Min;
 use vortex_array::aggregate_fn::fns::null_count::NullCount;
+use vortex_array::arrays::ExtensionArray;
+use vortex_array::arrays::extension::{Extension, ExtensionArrayExt};
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{
     ChunkedArray, Constant, ConstantArray, Dict, PrimitiveArray, Struct, StructArray,
@@ -38,6 +41,7 @@ use vortex_array::{
     ArrayRef, ArrayView, Canonical, ExecutionCtx, IntoArray, match_each_integer_ptype,
 };
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
+use vortex_temporal::datetime::AnyTemporal;
 
 use crate::compile::apply_bound_rebound;
 use crate::plan::{AggRequest, TotalOrderFloatExtremum};
@@ -167,12 +171,21 @@ pub fn eval_group_by_chunk(
         if let Some(const_key) = key_arr.as_opt::<Constant>() {
             return eval_constant_key_group_by(batch, const_key, aggs, ctx);
         }
-        if let Some(dict_key) = key_arr.as_opt::<Dict>()
-            && let Some(out) = try_eval_dict_key_group_by(batch, dict_key, aggs, ctx)?
+        let temporal = matches!(key_arr.dtype(), DType::Extension(ext)
+            if ext.metadata_opt::<AnyTemporal>().is_some());
+        let extension = key_arr.as_opt::<Extension>();
+        let storage = if temporal && let Some(ext) = extension.as_ref() {
+            ext.storage_array()
+        } else {
+            key_arr
+        };
+        if let Some(dict_key) = storage.as_opt::<Dict>()
+            && let Some(out) =
+                try_eval_dict_key_group_by(batch, dict_key, key_arr.dtype(), aggs, ctx)?
         {
             return Ok(out);
         }
-        if matches!(key_arr.dtype(), DType::Primitive(..))
+        if (matches!(key_arr.dtype(), DType::Primitive(..)) || temporal)
             && let Some(out) = try_eval_primitive_key_group_by(batch, key_arr, aggs, ctx)?
         {
             return Ok(out);
@@ -263,6 +276,29 @@ fn eval_constant_key_group_by(
     Ok(StructArray::try_new(names, cols, 1, Validity::NonNullable)?.into_array())
 }
 
+/// Hash temporal keys by their integer storage, retaining the logical type
+/// (including time unit and timezone) on the emitted keys.
+fn integer_storage(key: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<PrimitiveArray> {
+    if matches!(key.dtype(), DType::Extension(_))
+        && let Canonical::Extension(ext) = key.clone().execute::<Canonical>(ctx)?
+    {
+        return ext.storage_array().clone().execute::<PrimitiveArray>(ctx);
+    }
+    key.clone().execute::<PrimitiveArray>(ctx)
+}
+
+fn wrap_storage(key: ArrayRef, dtype: &DType) -> VortexResult<ArrayRef> {
+    if let DType::Extension(ext) = dtype
+        && !matches!(key.dtype(), DType::Extension(_))
+    {
+        return Ok(
+            ExtensionArray::try_new(ext.with_nullability(key.dtype().nullability()), key)?
+                .into_array(),
+        );
+    }
+    Ok(key)
+}
+
 fn try_eval_primitive_key_group_by(
     batch: &ArrayRef,
     key_arr: &ArrayRef,
@@ -272,7 +308,7 @@ fn try_eval_primitive_key_group_by(
     if key_arr.len() > u32::MAX as usize {
         return Ok(None);
     }
-    let prim = key_arr.clone().execute::<PrimitiveArray>(ctx)?;
+    let prim = integer_storage(key_arr, ctx)?;
     let ptype = prim.ptype();
     if !matches!(
         ptype,
@@ -345,7 +381,7 @@ fn try_eval_primitive_key_group_by(
     let num_groups = group_counts.len();
     let active_slots: Vec<usize> = (0..num_groups).collect();
     let take_idx = PrimitiveArray::from_iter(key_first_row).into_array();
-    let key_col = prim.into_array().take(take_idx)?;
+    let key_col = wrap_storage(prim.into_array().take(take_idx)?, key_arr.dtype())?;
 
     Slots {
         rows: &row_slots,

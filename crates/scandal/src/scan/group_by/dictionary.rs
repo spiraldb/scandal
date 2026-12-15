@@ -4,6 +4,7 @@
 use rustc_hash::FxHashSet;
 use vortex_array::arrays::VarBinViewArray;
 use vortex_array::arrays::dict::{DictArrayExt, DictArraySlotsExt};
+use vortex_array::stats::{Stat, StatsProvider};
 use vortex_mask::Mask;
 
 use super::*;
@@ -48,11 +49,26 @@ impl DictionaryCodes<'_> {
     }
 }
 
-/// Prove uniqueness for common string dictionaries with one hash per
+/// Prove uniqueness for string, integer and temporal dictionaries with one hash per
 /// referenced code. Other representations conservatively decline the proof.
 fn distinct_keys(keys: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<bool> {
     if keys.len() <= 1 {
         return Ok(true);
+    }
+    if keys.dtype().is_int()
+        || matches!(keys.dtype(), DType::Extension(ext)
+        if ext.metadata_opt::<AnyTemporal>().is_some())
+    {
+        let prim = integer_storage(keys, ctx)?;
+        let valid = prim.validity()?.execute_mask(keys.len(), ctx)?;
+        return match_each_integer_ptype!(prim.ptype(), |T| {
+            let mut seen = FxHashSet::default();
+            Ok(prim
+                .as_slice::<T>()
+                .iter()
+                .enumerate()
+                .all(|(i, &value)| seen.insert(valid.value(i).then_some(value))))
+        });
     }
     if !matches!(keys.dtype(), DType::Utf8(_) | DType::Binary(_)) {
         return Ok(false);
@@ -63,14 +79,55 @@ fn distinct_keys(keys: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<bool> 
     Ok((0..keys.len()).all(|i| seen.insert(valid.value(i).then(|| views.bytes_at(i)))))
 }
 
+// Referencing every value says nothing about surplus out-of-bounds codes.
+// Use only resident bounds here. The regular path validates while grouping.
+fn codes_in_bounds(codes: &ArrayRef, len: usize) -> bool {
+    let stats = codes.statistics();
+    let bound = |stat| {
+        stats
+            .get(stat)
+            .into_inner()?
+            .as_primitive()
+            .as_opt::<usize>()?
+    };
+    (!codes.dtype().is_signed_int() || bound(Stat::Min).is_some())
+        && bound(Stat::Max).is_some_and(|max| max < len)
+}
+
 pub(super) fn try_eval_dict_key_group_by(
     batch: &ArrayRef,
     dict: ArrayView<'_, Dict>,
+    key_dtype: &DType,
     aggs: &[AggRequest],
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<ArrayRef>> {
-    let values = dict.values().clone();
+    let values = wrap_storage(dict.values().clone(), key_dtype)?;
     let dict_len = values.len();
+    // The reference proof covers values, not null codes. A null code
+    // can add another group even when every value occurs.
+    if aggs.is_empty()
+        && dict.has_all_values_referenced()
+        && codes_in_bounds(dict.codes(), dict_len)
+        && matches!(
+            dict.codes().validity()?,
+            Validity::NonNullable | Validity::AllValid
+        )
+    {
+        let key = if values.dtype() == key_dtype {
+            values
+        } else {
+            values.cast(key_dtype.clone())?
+        };
+        return Ok(Some(
+            StructArray::try_new(
+                group_by_field_names(1, 0),
+                vec![key],
+                dict_len,
+                Validity::NonNullable,
+            )?
+            .into_array(),
+        ));
+    }
     let codes = dict.codes().clone().execute::<PrimitiveArray>(ctx)?;
     let valid = codes.validity()?.execute_mask(codes.len(), ctx)?;
     let slots = DictionaryCodes {
@@ -86,19 +143,6 @@ pub(super) fn try_eval_dict_key_group_by(
 
     if aggs.is_empty() {
         let names = group_by_field_names(1, 0);
-        if dict.has_all_values_referenced() && slots.valid.all_true() {
-            slots.for_each(|_| {})?;
-            let key_col = if values.dtype() == dict.dtype() {
-                values
-            } else {
-                values.cast(dict.dtype().clone())?
-            };
-            return Ok(Some(
-                StructArray::try_new(names, vec![key_col], dict_len, Validity::NonNullable)?
-                    .into_array(),
-            ));
-        }
-
         let mut seen = vec![false; dict_len];
         let mut saw_null = false;
         slots.for_each(|slot| {
@@ -114,7 +158,7 @@ pub(super) fn try_eval_dict_key_group_by(
             .enumerate()
             .filter_map(|(i, &s)| s.then_some(i as u32))
             .collect();
-        let key_col = materialize_dict_hit_keys(&values, &hit_codes, saw_null, dict.dtype())?;
+        let key_col = materialize_dict_hit_keys(&values, &hit_codes, saw_null, key_dtype)?;
         let out_len = key_col.len();
         return Ok(Some(
             StructArray::try_new(names, vec![key_col], out_len, Validity::NonNullable)?
@@ -139,7 +183,7 @@ pub(super) fn try_eval_dict_key_group_by(
         active_slots.push(dict_len);
     }
 
-    let key_col = materialize_dict_hit_keys(&values, &hit_codes, saw_null, dict.dtype())?;
+    let key_col = materialize_dict_hit_keys(&values, &hit_codes, saw_null, key_dtype)?;
     // Codes need not be unique by logical value. For example a null code
     // and a code pointing at a null value belong to one group. Splitting a
     // group by code can reorder its rows even if each slot is stable.

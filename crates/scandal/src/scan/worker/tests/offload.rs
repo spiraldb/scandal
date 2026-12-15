@@ -461,3 +461,40 @@ fn unreturned_page_plans_fill_the_window_without_parsing_on_the_issuer() -> Vort
     assert_eq!(visits.load(Ordering::Relaxed), window + 1);
     Ok(())
 }
+
+#[test]
+fn packed_filter_projects_a_sibling_in_the_same_offload() -> VortexResult<()> {
+    let input = StructArray::try_new(
+        FieldNames::from(["key", "payload"]),
+        vec![
+            PrimitiveArray::from_iter([0_i64, 1, 0, 1]).into_array(),
+            PrimitiveArray::from_iter([10_i64, 11, 12, 13]).into_array(),
+        ],
+        4,
+        Validity::NonNullable,
+    )?
+    .into_array();
+    let request = ScanRequest::project_columns(
+        input.dtype(),
+        Some(eq(col("key"), lit(1_i64)).bind(input.dtype())?),
+        ColMask::from_indices(vec![FieldId(1)]),
+    )?;
+    let (plan, reads, decodes, _) = TrackingLeaf::new(input);
+    let scan = Scan::builder(plan, request, ScanOrder::RowOrdered)?.start();
+    let mut worker = scan.worker();
+    let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
+    let result = issue(&mut worker)?.execute_with(&mut ctx)?;
+    worker.complete(result)?;
+    let ScanWorkerProgress::Batch(batch) = worker.step()? else {
+        panic!("a packed leaf must not issue evidence or projection work")
+    };
+    let output = batch.execute::<StructArray>(&mut ctx)?;
+    let values = output
+        .unmasked_field(0)
+        .clone()
+        .execute::<PrimitiveArray>(&mut ctx)?;
+    assert_eq!(values.as_slice::<i64>(), &[11, 13]);
+    assert_eq!(reads.load(Ordering::Relaxed), 1);
+    assert_eq!(decodes.load(Ordering::Relaxed), 1);
+    Ok(())
+}
