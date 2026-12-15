@@ -114,7 +114,7 @@ pub use plan::traits::{
     UpperBound, ZoneBounds, ZoneSelection, ZoneSource,
 };
 pub use plan::{
-    Chunking, ConstantEvidenceSource, PinnedArcKey, Plan, RowDomain, RowRestriction, RowSpan,
+    ConstantEvidenceSource, PinnedArcKey, Plan, RowDomain, RowRestriction, RowSpan,
     UnnestNullHandling, UnnestSpec,
 };
 pub use session::{ScanSession, ScanSessionExt};

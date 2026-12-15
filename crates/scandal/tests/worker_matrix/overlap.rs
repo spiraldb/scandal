@@ -15,7 +15,7 @@ use scandal::io::{
 use scandal::kernel::ObjectLatencyProfile;
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder, ScanWorker, ScanWorkerProgress};
-use scandal::plan::{Chunking, Plan};
+use scandal::plan::Plan;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::{ArrayRef, ExecutionCtx};
@@ -246,7 +246,7 @@ impl Trial {
         let mut builder =
             Scan::builder_with_scheduler(plan, query, Arc::clone(io), ScanOrder::Unordered)?
                 .with_expected_workers(workers)
-                .with_chunking(Chunking::Aligned { max_rows: 1 });
+                .with_unnest_max_rows(1);
         if limited {
             builder = builder.with_row_limit(1);
         }

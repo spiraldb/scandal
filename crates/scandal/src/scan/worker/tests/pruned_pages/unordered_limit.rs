@@ -58,7 +58,7 @@ fn unordered_limit_claims_the_first_match_before_starting_the_next_page() -> Vor
             ScanRequest::new(None, Emit::unnest(spec)),
             ScanOrder::Unordered,
         )?
-        .with_chunking(Chunking::Aligned { max_rows: 1 })
+        .with_unnest_max_rows(1)
         .with_row_limit(1)
         .start();
         let mut worker = scan.worker();

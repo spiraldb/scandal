@@ -7,7 +7,7 @@ use vortex_error::VortexResult;
 
 use crate::operator::scan::ScanRequest;
 use crate::plan::{
-    Chunking, Emit, ListMapping, Plan, RowIdLeaf, RowSet, UnnestNullHandling, UnnestSpec, col, eq,
+    Emit, ListMapping, Plan, RowIdLeaf, RowSet, UnnestNullHandling, UnnestSpec, col, eq,
     list_contains, lit, root,
 };
 use crate::scan::{Scan, ScanOrder};
@@ -142,7 +142,7 @@ fn parent_contains_preserves_siblings_across_layouts_and_limits() -> VortexResul
                 }
                 for (max_rows, limit) in [(1, None), (3, Some(2)), (4, None)] {
                     let builder = Scan::builder(Arc::clone(&plan), spec.clone(), order)?
-                        .with_chunking(Chunking::Aligned { max_rows });
+                        .with_unnest_max_rows(max_rows);
                     let scan = match limit {
                         Some(n) => builder.with_row_limit(n).start(),
                         None => builder.start(),
