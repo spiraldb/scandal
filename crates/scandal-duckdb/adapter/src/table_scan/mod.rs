@@ -4,6 +4,7 @@
 //! One cooperative DuckDB scan over a supplied physical plan or a lazily opened directory.
 
 mod files;
+mod statistics;
 
 use std::sync::Arc;
 
@@ -12,9 +13,9 @@ use ::vortex::array::VortexSessionExecute as _;
 use ::vortex::error::VortexExpect;
 use ::vortex::error::VortexResult;
 use ::vortex::error::vortex_bail;
+use ::vortex::error::vortex_err;
 
 use ::vortex::scan::selection::Selection;
-use scandal::io::IoScheduler;
 use scandal::operator::scan::ScanOrder;
 
 use self::files::BoundFiles;
@@ -31,24 +32,20 @@ use crate::native_io::ReaderScan;
 use crate::registration::{Root, Source};
 use crate::table_function::Cardinality;
 use crate::{BindInput, PlanBinding, TableScan};
-use scandal::ScanSessionExt;
 use scandal::operator::scan::Scan;
 use scandal::plan::{AggRequest, Plan};
 use vortex::session::VortexSession;
 
-use crate::native_io::DuckDbFileSystem;
-use crate::native_io::DuckDbIo;
 use crate::native_io::Polled;
 use crate::native_io::Waiting;
 use crate::scan_v3::ScandalTableScan;
 use crate::scan_v3::ScandalWorker;
-use crate::scan_v3::default_io_limits;
 use crate::scan_v3::is_remote_path;
 use crate::table_function::BindState;
 use crate::table_function::GlobalState;
 use crate::table_function::convert_result;
 use crate::table_function::finalize_scan;
-use crate::table_function::init_scan;
+use crate::table_function::init_scan_with_projection;
 
 /// Base rows per thread for narrow scans; scaled down by projected column count for wide scans.
 const BASE_ROWS_PER_THREAD: u64 = 131_072;
@@ -93,6 +90,7 @@ pub(crate) fn table_scan_bind(
     client_context: cpp::duckdb_client_context,
     paths: Vec<String>,
     args: Vec<String>,
+    allow_statistics: bool,
     result: &mut BindResultRef,
 ) -> VortexResult<TableBindState> {
     let session = &registration.session;
@@ -106,26 +104,14 @@ pub(crate) fn table_scan_bind(
     let (source, dtype, rows, is_remote) = match &registration.source {
         Source::Files { bind, .. } => {
             let reader = bind(input)?;
-            // SAFETY: all bind reads complete before DuckDB releases its context.
-            let filesystem =
-                Arc::new(unsafe { DuckDbFileSystem::new(client_context, session.clone()) });
-            let io = DuckDbIo::new(
-                Arc::new(IoScheduler::new(
-                    session
-                        .scan_io_limits()
-                        .unwrap_or_else(|| default_io_limits(remote)),
-                    session.scan_budget(),
-                )),
-                Arc::<DuckDbFileSystem>::clone(&filesystem),
-            );
             let (files, dtype, rows) = BoundFiles::bind(
                 reader,
                 &paths,
                 &args,
                 client_context,
-                &io,
-                &filesystem,
-                registration.footer.as_ref(),
+                registration,
+                remote,
+                allow_statistics,
             )?;
             (BoundSource::Files(files), dtype, rows, remote)
         }
@@ -195,7 +181,26 @@ pub(crate) fn table_scan_init_global(
         }
     };
     let reader = plan.reader.clone();
-    let global = init_scan(init_input, true, reader)?;
+    // A direct table function emits only the requested columns, in projection
+    // order. Filters still address the complete scan column list.
+    let columns = init_input.column_ids();
+    let projected;
+    let output = if init_input.projection_ids().is_empty() {
+        columns
+    } else {
+        projected = init_input
+            .projection_ids()
+            .iter()
+            .map(|&i| {
+                columns
+                    .get(usize::try_from(i)?)
+                    .copied()
+                    .ok_or_else(|| vortex_err!("invalid DuckDB projection index {i}"))
+            })
+            .collect::<VortexResult<Vec<_>>>()?;
+        &projected
+    };
+    let global = init_scan_with_projection(init_input, true, reader, output, &[])?;
     let io = global
         .native_io
         .as_ref()

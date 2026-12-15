@@ -7,17 +7,18 @@
 use std::sync::{Arc, Weak};
 
 use parking_lot::Mutex;
+use scandal::ScanSessionExt;
 use scandal::format::{Directory, FileFormat};
-use scandal::io::{ObjectRevision, ObjectSpec};
+use scandal::io::{IoScheduler, ObjectRevision, ObjectSpec};
 use scandal::plan::{IoCx, LazyNode};
 use vortex::dtype::DType;
 use vortex::error::{VortexResult, vortex_err};
 
-use crate::PlanBinding;
 use crate::cpp;
 use crate::native_io::{DuckDbFileSystem, DuckDbIo};
-use crate::scan_v3::is_remote_path;
+use crate::scan_v3::{default_io_limits, is_remote_path};
 use crate::table_function::Cardinality;
+use crate::{PlanBinding, TableScan};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Query {
@@ -39,8 +40,8 @@ impl Query {
     }
 }
 
-/// One reusable first file per registration. Prepared statements retain only
-/// a weak reference. Eviction always falls back to normal lazy discovery.
+/// One reusable first file per registration. Directory binds hold only a
+/// weak reference, falling back to lazy discovery after eviction.
 #[derive(Default)]
 pub(crate) struct LastFooter(Mutex<Option<Arc<Footer>>>);
 
@@ -65,10 +66,17 @@ impl LastFooter {
     }
 }
 
+enum FirstFile {
+    // The binder forces a fresh plan on EXECUTE. Within the query, use the
+    // same metadata for optimizer proofs and reads, even after cache eviction.
+    Snapshot(Arc<dyn LazyNode>),
+    Cached(Weak<Footer>),
+}
+
 pub(super) struct BoundFiles {
     format: Arc<dyn FileFormat>,
     objects: Vec<ObjectSpec>,
-    first: Option<(Query, Weak<Footer>)>,
+    first: Option<(Query, FirstFile)>,
 }
 
 impl BoundFiles {
@@ -77,24 +85,39 @@ impl BoundFiles {
         paths: &[String],
         args: &[String],
         context: cpp::duckdb_client_context,
-        io: &DuckDbIo,
-        fs: &DuckDbFileSystem,
-        cache: Option<&LastFooter>,
+        registration: &TableScan,
+        remote: bool,
+        allow_statistics: bool,
     ) -> VortexResult<(Self, DType, Cardinality)> {
+        let session = &registration.session;
+        // SAFETY: all bind reads complete before DuckDB releases its context.
+        let filesystem = Arc::new(unsafe { DuckDbFileSystem::new(context, session.clone()) });
+        let io = DuckDbIo::new(
+            Arc::new(IoScheduler::new(
+                session
+                    .scan_io_limits()
+                    .unwrap_or_else(|| default_io_limits(remote)),
+                session.scan_budget(),
+            )),
+            Arc::<DuckDbFileSystem>::clone(&filesystem),
+        );
         let objects: Vec<_> = paths.iter().map(|path| file_spec(path)).collect();
         let first = objects
             .first()
             .ok_or_else(|| vortex_err!("a file scan needs at least one file"))?;
         let lease = io.register_object(first.clone());
-        let reuse = cache
+        let query = Query::current(context);
+        let reuse = registration
+            .footer
+            .as_ref()
             .filter(|_| is_remote_path(&first.identity.location))
-            .and_then(|cache| Query::current(context).map(|query| (cache, query)));
+            .zip(query);
         // A format factory can depend on the entire path list. Revalidate
         // only single-file hits and keep subsequent directory members lazy.
         let hit = if let Some((cache, query)) = reuse
             && let [path] = paths
             && let Some(footer) = cache.candidate(query.connection, path, args)
-            && let Some(version) = fs.footer_version(lease.id(), Some(path))?
+            && let Some(version) = filesystem.footer_version(lease.id(), Some(path))?
             && footer
                 .key
                 .as_ref()
@@ -114,7 +137,7 @@ impl BoundFiles {
             let key = if let Some((_, query)) = reuse
                 && let [path] = paths
                 && metadata.is_reusable_metadata()
-                && let Some(version) = fs.footer_version(lease.id(), None)?
+                && let Some(version) = filesystem.footer_version(lease.id(), None)?
             {
                 Some(FooterKey {
                     connection: query.connection,
@@ -136,9 +159,13 @@ impl BoundFiles {
         };
         let dtype = footer.metadata.dtype().clone();
         let estimate = footer.metadata.row_domain().estimated_rows().max(1);
-        let first = reuse
-            .filter(|_| footer.metadata.is_reusable_metadata())
-            .map(|(_, query)| (query, Arc::downgrade(&footer)));
+        let first = if !footer.metadata.is_reusable_metadata() {
+            None
+        } else if allow_statistics && paths.len() == 1 {
+            query.map(|q| (q, FirstFile::Snapshot(Arc::clone(&footer.metadata))))
+        } else {
+            reuse.map(|(_, q)| (q, FirstFile::Cached(Arc::downgrade(&footer))))
+        };
         Ok((
             Self {
                 format,
@@ -150,6 +177,13 @@ impl BoundFiles {
         ))
     }
 
+    pub(super) fn snapshot(&self) -> Option<&dyn LazyNode> {
+        match &self.first {
+            Some((_, FirstFile::Snapshot(file))) => Some(file.as_ref()),
+            _ => None,
+        }
+    }
+
     pub(super) fn plan(
         &self,
         context: cpp::duckdb_client_context,
@@ -158,12 +192,23 @@ impl BoundFiles {
     ) -> VortexResult<PlanBinding> {
         let mut directory = Directory::new(dtype).with_unopened_rows(estimate);
         let mut remaining = self.objects.as_slice();
-        if let Some((bound, first)) = &self.first
-            && Some(*bound) == Query::current(context)
-            && let Some(footer) = first.upgrade()
-        {
-            directory = directory.opened(Arc::clone(&footer.metadata));
-            remaining = &remaining[1..];
+        if let Some((bound, first)) = &self.first {
+            let same_query = Some(*bound) == Query::current(context);
+            let metadata = match first {
+                // Reopening could invalidate decisions already made by DuckDB.
+                FirstFile::Snapshot(_) if !same_query => {
+                    return Err(vortex_err!("file statistics require a fresh query binding"));
+                }
+                FirstFile::Snapshot(file) => Some(Arc::clone(file)),
+                FirstFile::Cached(file) if same_query => {
+                    file.upgrade().map(|f| Arc::clone(&f.metadata))
+                }
+                FirstFile::Cached(_) => None,
+            };
+            if let Some(metadata) = metadata {
+                directory = directory.opened(metadata);
+                remaining = &remaining[1..];
+            }
         }
         for spec in remaining {
             directory = directory.unopened(spec.clone(), Arc::clone(&self.format));

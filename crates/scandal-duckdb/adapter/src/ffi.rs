@@ -235,6 +235,7 @@ pub unsafe extern "C-unwind" fn duckdb_table_scan_bind(
     args: *const *const c_char,
     arg_lens: *const usize,
     arg_count: usize,
+    uses_snapshot: *mut bool,
     result: cpp::duckdb_bind_result,
     error: *mut cpp::duckdb_vx_error,
 ) -> cpp::duckdb_vx_data {
@@ -244,7 +245,19 @@ pub unsafe extern "C-unwind" fn duckdb_table_scan_bind(
     try_or_null(unsafe { &mut *error }, || {
         let paths = unsafe { utf8_strings(paths, path_lens, path_count) }?;
         let args = unsafe { utf8_strings(args, arg_lens, arg_count) }?;
-        let bind = table_scan_bind(format, client_context, paths, args, result)?;
+        let bind = table_scan_bind(
+            format,
+            client_context,
+            paths,
+            args,
+            !uses_snapshot.is_null(),
+            result,
+        )?;
+        // SAFETY: only a live binder can promise to rebind on EXECUTE.
+        // Deserialization supplies null and receives no optimizer proofs.
+        if let Some(uses_snapshot) = unsafe { uses_snapshot.as_mut() } {
+            *uses_snapshot = bind.snapshot().is_some();
+        }
         Ok(Data::from(Box::new(bind)).as_ptr())
     })
 }
@@ -261,6 +274,28 @@ pub unsafe extern "C-unwind" fn duckdb_table_scan_bind_clone(
 ) -> cpp::duckdb_vx_data {
     let table = unsafe { table.cast::<TableBindState>().as_ref() }.vortex_expect("null pointer");
     Data::from(Box::new(table.clone())).as_ptr()
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub struct DuckDbScanStats {
+    pub minimum: i64,
+    pub maximum: i64,
+    pub has_bounds: bool,
+    pub no_nulls: bool,
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn duckdb_table_scan_statistics(
+    table: *const c_void,
+    column: usize,
+) -> DuckDbScanStats {
+    // SAFETY: the bound table is owned by DuckDB throughout this callback.
+    let table = unsafe { &*table.cast::<TableBindState>() };
+    catch_unwind(AssertUnwindSafe(|| table.statistics(column)))
+        .ok()
+        .flatten()
+        .unwrap_or_default()
 }
 
 #[unsafe(no_mangle)]

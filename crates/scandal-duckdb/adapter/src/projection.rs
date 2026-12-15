@@ -25,7 +25,6 @@ use vortex_utils::aliases::hash_set::HashSet;
 
 use crate::convert::try_from_table_filter;
 use crate::convert::try_from_virtual_column_filter;
-use crate::duckdb::ExpressionClass;
 use crate::duckdb::LogicalType;
 use crate::duckdb::TableFilterClass;
 use crate::duckdb::TableFilterRef;
@@ -213,10 +212,7 @@ fn push_filter_expr(filter_exprs: &mut Vec<Expression>, expr: &Expression) {
 pub(crate) fn is_optional_table_filter(filter: &TableFilterRef) -> bool {
     match filter.as_class() {
         TableFilterClass::Optional(_) => true,
-        TableFilterClass::ExpressionRef(expr) => match expr.as_class() {
-            Some(ExpressionClass::BoundFunction(bfn)) => bfn.optional().is_some(),
-            _ => false,
-        },
+        TableFilterClass::ExpressionRef(expr) => expr.is_optional_filter(),
         _ => false,
     }
 }
