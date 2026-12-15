@@ -110,12 +110,13 @@ impl RowGroups for SparseRowGroup<'_> {
             rg_rows_u64,
             sound_locs,
             0,
+            0,
             rg_rows_u64,
             None,
             None,
             false,
             true,
-            0,
+            None,
         )?;
 
         Ok(Box::new(SingleChunkPageIterator {

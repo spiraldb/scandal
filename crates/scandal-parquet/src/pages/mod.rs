@@ -180,7 +180,7 @@ impl ParquetPageDecoder {
             None,
             None,
             None,
-            0,
+            None,
         )? {
             return Ok(arr);
         }
@@ -229,7 +229,7 @@ impl ParquetPageDecoder {
             None,
             None,
             None,
-            0,
+            None,
         )? {
             return Ok(arr);
         }

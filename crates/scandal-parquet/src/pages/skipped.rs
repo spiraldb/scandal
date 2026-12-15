@@ -29,8 +29,8 @@ use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 use scandal::plan::RowSet;
 
 use super::decompress::{
-    DecompressedPageCache, FastPageDecompressor, PageRangePlanner, PageStream, SparseChunkReader,
-    row_set_overlaps_range,
+    FastPageDecompressor, PageRangePlanner, PageStream, SharedBoundaryPageCache, SparseChunkReader,
+    row_set_overlaps_range, should_cache_boundary_page,
 };
 use super::dict::{DecodedDictValues, ParquetDictDecoder};
 use super::hybrid_codes::{DefLevelSplitter, HybridRleDecoder, PageValidity};
@@ -99,7 +99,7 @@ impl SkippedPageDecoder {
         shared_dict: Option<&OnceLock<Arc<DecodedDictValues>>>,
         eager_dict: bool,
     ) -> VortexResult<ArrayRef> {
-        Self::decode_column_with_cache_id(
+        Self::decode_column_with_cache(
             col_meta,
             descr,
             dtype,
@@ -111,13 +111,13 @@ impl SkippedPageDecoder {
             slices,
             shared_dict,
             eager_dict,
-            0,
+            None,
         )
     }
 
     #[allow(deprecated)]
     #[expect(clippy::too_many_arguments)]
-    pub(crate) fn decode_column_with_cache_id(
+    pub(crate) fn decode_column_with_cache(
         col_meta: &ColumnChunkMetaData,
         descr: &ColumnDescPtr,
         dtype: &DType,
@@ -129,7 +129,7 @@ impl SkippedPageDecoder {
         slices: &[(Range<u64>, Bytes)],
         shared_dict: Option<&OnceLock<Arc<DecodedDictValues>>>,
         eager_dict: bool,
-        page_cache_id: u64,
+        boundary_page_cache: Option<&Arc<SharedBoundaryPageCache>>,
     ) -> VortexResult<ArrayRef> {
         vortex_ensure!(
             descr.max_rep_level() == 0 && descr.max_def_level() <= 1,
@@ -152,7 +152,7 @@ impl SkippedPageDecoder {
             None,
             None,
             None,
-            page_cache_id,
+            boundary_page_cache.map(Arc::clone),
         )? {
             return Ok(arr);
         }
@@ -176,14 +176,18 @@ impl SkippedPageDecoder {
             if work.is_empty() {
                 return Self::empty_column_array(descr, dtype);
             }
+            let req_bounds = rg_runs
+                .first()
+                .map(|r| r.start)
+                .zip(rg_runs.last().map(|r| r.end));
             let pages = Self::load_indexed_pages(
                 &reader,
                 col_meta,
-                file_len,
                 rg_rows,
                 window_range,
+                req_bounds,
                 &work,
-                page_cache_id,
+                boundary_page_cache.map(Arc::as_ref),
             )?;
             for (item, page) in work.iter().zip(pages.iter()) {
                 let chunk = Self::decode_deferred_page(
@@ -326,7 +330,7 @@ impl SkippedPageDecoder {
             window_range,
             rows,
             slices,
-            0,
+            None,
         )
     }
 
@@ -343,7 +347,7 @@ impl SkippedPageDecoder {
         window_range: &Range<u64>,
         rows: &RowSet,
         slices: &[(Range<u64>, Bytes)],
-        page_cache_id: u64,
+        boundary_page_cache: Option<&SharedBoundaryPageCache>,
     ) -> VortexResult<ArrayRef> {
         let codes_dtype = DType::Primitive(
             PType::U32,
@@ -414,11 +418,11 @@ impl SkippedPageDecoder {
             let pages = Self::load_indexed_pages(
                 &reader,
                 col_meta,
-                file_len,
                 rg_rows,
                 window_range,
+                None,
                 &work,
-                page_cache_id,
+                boundary_page_cache,
             )?;
             let mut fused_codes = BufferMut::<u32>::with_capacity(total_sel_rows);
             let mut validity_buf: Option<vortex_buffer::BitBufferMut> = None;
@@ -654,11 +658,11 @@ impl SkippedPageDecoder {
             let pages = Self::load_indexed_pages(
                 &reader,
                 col_meta,
-                file_len,
                 rg_rows,
                 window_range,
+                None,
                 &work,
-                page_cache_id,
+                boundary_page_cache,
             )?;
             for (item, page) in work.iter().zip(pages.iter()) {
                 let is_full =
@@ -923,14 +927,16 @@ impl SkippedPageDecoder {
     fn load_indexed_pages(
         reader: &Arc<SparseChunkReader>,
         col_meta: &ColumnChunkMetaData,
-        file_len: u64,
         rg_rows: u64,
         window_range: &Range<u64>,
+        req_bounds: Option<(u64, u64)>,
         work: &[PlannedPageWork],
-        page_cache_id: u64,
+        boundary_page_cache: Option<&SharedBoundaryPageCache>,
     ) -> VortexResult<Vec<Page>> {
-        let compression = col_meta.compression();
-        let phys = col_meta.column_type();
+        let uncomp = matches!(
+            col_meta.compression(),
+            parquet::basic::Compression::UNCOMPRESSED
+        );
         let mut resolved: Vec<Option<Page>> = Vec::with_capacity(work.len());
         let mut fallback_misses: Vec<(usize, u64, usize, bool)> = Vec::new();
         let mut fallback_locs: Vec<PageLocation> = Vec::new();
@@ -940,25 +946,23 @@ impl SkippedPageDecoder {
                 .map_err(|e| vortex_err!("Invalid page offset: {e}"))?;
             let len = usize::try_from(item.loc.compressed_page_size)
                 .map_err(|e| vortex_err!("Invalid compressed_page_size: {e}"))?;
-            let straddles_window =
-                item.page_start < window_range.start || item.page_end > window_range.end;
+            let straddles_window = !uncomp
+                && should_cache_boundary_page(
+                    item.page_start,
+                    item.page_end,
+                    rg_rows,
+                    window_range,
+                    req_bounds,
+                );
             let raw = reader.slice_range(off, len)?;
             if straddles_window
-                && let Some(cached) =
-                    DecompressedPageCache::get(page_cache_id, file_len, off, compression, phys, len)
+                && let Some(cache) = boundary_page_cache
+                && let Some(cached) = cache.get(off, len)
             {
                 resolved.push(Some(cached));
             } else if let Some(page) = FastPageDecompressor::try_decode_page(&raw, off, col_meta)? {
-                if straddles_window {
-                    DecompressedPageCache::insert(
-                        page_cache_id,
-                        file_len,
-                        off,
-                        compression,
-                        phys,
-                        len,
-                        &page,
-                    );
+                if straddles_window && let Some(cache) = boundary_page_cache {
+                    cache.insert(off, len, &page);
                 }
                 resolved.push(Some(page));
             } else {
@@ -980,16 +984,8 @@ impl SkippedPageDecoder {
                 let page = stream.next_page()?.ok_or_else(|| {
                     vortex_err!("Unexpected EOF reading indexed Parquet page at offset {off}")
                 })?;
-                if is_partial {
-                    DecompressedPageCache::insert(
-                        page_cache_id,
-                        file_len,
-                        off,
-                        compression,
-                        phys,
-                        len,
-                        &page,
-                    );
+                if is_partial && let Some(cache) = boundary_page_cache {
+                    cache.insert(off, len, &page);
                 }
                 resolved[slot_idx] = Some(page);
             }
