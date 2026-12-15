@@ -258,6 +258,9 @@ pub struct VortexScanParams<'a> {
     expected_workers: usize,
     /// Rows deleted from the file, in file row ordinals, applied to each planned window.
     deletes: Option<&'a Arc<dyn DeleteSource>>,
+    /// Whether runtime `Plan::Zoned` wrappers can be skipped if no surviving zones are
+    /// satisfied by zone maps.
+    can_skip_runtime_zones: bool,
 }
 
 impl<'a> VortexScanParams<'a> {
@@ -272,6 +275,15 @@ impl<'a> VortexScanParams<'a> {
             .filter(|_| ordered_key.is_none() && request.ranks_dynamic_zones())
             .map(|hint| hint.column);
         let prune = request.allows_open_pruning();
+        let demand = request.demand_for(dtype);
+        let can_skip_runtime_zones = prune
+            && !request.has_open_dynamic_conjuncts()
+            && requirements.dynamic_zone_cols.is_empty()
+            && ordered_key.is_none()
+            && ranking_key.is_none()
+            && !hints.zone_aggregation
+            && !request.is_scalar_aggregate()
+            && demand.aggregates().is_empty();
         Self {
             static_conjuncts: if prune {
                 request.static_conjuncts()
@@ -280,13 +292,14 @@ impl<'a> VortexScanParams<'a> {
             },
             open_conjuncts: if prune { request.open_conjuncts() } else { &[] },
             has_open_dynamic_conjuncts: prune && request.has_open_dynamic_conjuncts(),
-            demand: Some(request.demand_for(dtype)),
+            demand: Some(demand),
             target_morsel_rows: hints.target_morsel_rows,
             prefer_natural_chunks: hints.target_morsel_rows.is_none() && ordered_key.is_none(),
             ordered_key,
             ranking_key,
             expected_workers: hints.expected_workers,
             deletes: request.deletes(),
+            can_skip_runtime_zones,
         }
     }
 }

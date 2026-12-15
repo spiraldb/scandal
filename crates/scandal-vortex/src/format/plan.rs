@@ -32,12 +32,23 @@ impl VortexFileNode {
         params: &VortexScanParams<'_>,
         io: &mut IoCx<'_>,
     ) -> VortexResult<(Arc<Plan>, u64)> {
-        let (pruned, dyn_pruned) = self.prune(object, params, io).await?;
+        let shared_state = Arc::new(
+            VortexSharedState::with_shared_segments(Arc::clone(&self.zone_segments))
+                .with_zone_stats_cache(Arc::clone(&self.zone_stats))
+                .with_defer_canonical(true)
+                .with_expected_workers(params.expected_workers),
+        );
+        let (pruned, dyn_pruned, has_satisfiable) =
+            self.prune(object, params, &shared_state, io).await?;
         if pruned.windows.is_empty() {
             return Ok((self.empty_plan(), dyn_pruned));
         }
 
-        let base_cx = self.lower_cx(object, params, io);
+        let skip_zone_evidence =
+            params.can_skip_runtime_zones && !params.open_conjuncts.is_empty() && !has_satisfiable;
+        let base_cx = self
+            .lower_cx(object, params, shared_state, io)
+            .with_skip_zone_evidence(skip_zone_evidence);
         let root = self.footer.layout();
         let key_rows = params.ordered_key.and_then(|key| self.zone_len(key));
         let ranking = if let Some(key) = params.ranking_key
@@ -141,57 +152,77 @@ impl VortexFileNode {
         &self,
         object: ObjectId,
         params: &VortexScanParams<'_>,
+        shared_state: &Arc<VortexSharedState>,
         io: &mut IoCx<'_>,
-    ) -> VortexResult<(PrunedWindows, u64)> {
+    ) -> VortexResult<(PrunedWindows, u64, bool)> {
         let full_rows = self.footer.layout().row_count();
         let has_dyn = params.has_open_dynamic_conjuncts;
         let static_rows = if !has_dyn || params.static_conjuncts.is_empty() {
             full_rows
         } else {
-            VortexZonePruner::prune_for_scan(
+            VortexZonePruner::prune_for_scan_with_state::<false>(
                 &self.footer,
                 params.static_conjuncts,
                 &self.zone_segments,
                 Some(&self.zone_stats),
+                shared_state,
                 object,
                 &self.session,
                 io,
             )
             .await?
+            .0
             .rows
         };
-        let pruned = if params.open_conjuncts.is_empty() {
-            PrunedWindows::all(full_rows)
-        } else {
-            VortexZonePruner::prune_for_scan(
+        let check_satisfiable = params.can_skip_runtime_zones
+            && params
+                .open_conjuncts
+                .iter()
+                .any(|c| c.satisfy_proof.is_some());
+        let (pruned, has_satisfiable) = if params.open_conjuncts.is_empty() {
+            (PrunedWindows::all(full_rows), false)
+        } else if check_satisfiable {
+            let (pruned, sat_cols) = VortexZonePruner::prune_for_scan_with_state::<true>(
                 &self.footer,
                 params.open_conjuncts,
                 &self.zone_segments,
                 Some(&self.zone_stats),
+                shared_state,
                 object,
                 &self.session,
                 io,
             )
-            .await?
+            .await?;
+            (pruned, !sat_cols.is_empty())
+        } else {
+            let (pruned, _) = VortexZonePruner::prune_for_scan_with_state::<false>(
+                &self.footer,
+                params.open_conjuncts,
+                &self.zone_segments,
+                Some(&self.zone_stats),
+                shared_state,
+                object,
+                &self.session,
+                io,
+            )
+            .await?;
+            (pruned, false)
         };
         let dynamic_zones_pruned = if has_dyn && static_rows > pruned.rows {
             ((static_rows - pruned.rows) / ROWS_PER_PRUNED_ZONE).max(1)
         } else {
             0
         };
-        Ok((pruned, dynamic_zones_pruned))
+        Ok((pruned, dynamic_zones_pruned, has_satisfiable))
     }
 
     fn lower_cx(
         &self,
         object: ObjectId,
         params: &VortexScanParams<'_>,
+        shared_state: Arc<VortexSharedState>,
         io: &IoCx<'_>,
     ) -> VortexLowerCx {
-        let state = VortexSharedState::with_shared_segments(Arc::clone(&self.zone_segments))
-            .with_zone_stats_cache(Arc::clone(&self.zone_stats))
-            .with_defer_canonical(true)
-            .with_expected_workers(params.expected_workers);
         let segments: Arc<dyn SegmentSource> = Arc::new(UnreachableSegmentSource);
         VortexLowerCx::new(
             &BUILTIN_LOWERERS,
@@ -204,7 +235,7 @@ impl VortexFileNode {
         .with_object_identity(io.scheduler().object_identity(object))
         .with_target_morsel_rows(params.target_morsel_rows)
         .with_demand(params.demand.clone())
-        .with_window_and_state(None, Arc::new(state))
+        .with_window_and_state(None, shared_state)
     }
 
     fn empty_plan(&self) -> Arc<Plan> {

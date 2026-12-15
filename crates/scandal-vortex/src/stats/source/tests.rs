@@ -268,11 +268,11 @@ fn static_proof_slices_and_dynamic_cutoffs_use_physical_maxima() -> VortexResult
         maximum,
     );
 
-    // A local evaluation may not seed the physical cache.
+    // A resident split evaluation now seeds the full-file physical cache.
     let mask = EvidenceEvaluator::eval_proof_now(&fixed, view.as_ref(), &bounds, &mut io, &mut ctx)
         .unwrap()?;
     assert_eq!(std::array::from_fn(|z| mask.value(z)), [true, false, false]);
-    assert!(root.try_cached_proof(&fixed, &root.zone_bounds()).is_none());
+    assert!(root.try_cached_proof(&fixed, &root.zone_bounds()).is_some());
     EvidenceEvaluator::eval_proof_now(&fixed, &root, &root.zone_bounds(), &mut io, &mut ctx)
         .unwrap()?;
     let cached = view.try_cached_proof(&fixed, &bounds).unwrap();
@@ -288,5 +288,51 @@ fn static_proof_slices_and_dynamic_cutoffs_use_physical_maxima() -> VortexResult
         assert_eq!(std::array::from_fn(|z| mask.value(z)), expected);
         assert!(view.try_cached_proof(&dynamic, &bounds).is_none());
     }
+    Ok(())
+}
+
+#[test]
+fn split_morsel_seeds_full_file_proof_cache_when_resident() -> VortexResult<()> {
+    let dtype = DType::Primitive(PType::I64, Nullability::NonNullable);
+    let request = AggRequest::root(dtype, Stat::Max.aggregate_fn().unwrap());
+    let maxima = PrimitiveArray::from_iter([3_i64, 7, 11, 15]).into_array();
+    let table = StructArray::from_fields(&[(request.func.to_string().as_str(), maxima)])?;
+    let root = with_table(table, &request, 0..16);
+    let first_split = root.window(0..8).unwrap();
+    let second_split = root.window(8..16).unwrap();
+
+    let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
+    let scope = scheduler.scope();
+    let mut session = scope.session();
+    let mut io = IoCx::new(&scope, &mut session);
+    let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
+    let maximum = max(
+        request.input.as_ref().unwrap(),
+        EvidenceEvaluator::default_session(),
+    )
+    .unwrap();
+    let fixed = lt(maximum, lit(8_i64));
+
+    // Evaluating on the first split when resident seeds the full-file proof cache.
+    let first_mask = EvidenceEvaluator::eval_proof_now(
+        &fixed,
+        first_split.as_ref(),
+        &first_split.zone_bounds(),
+        &mut io,
+        &mut ctx,
+    )
+    .unwrap()?;
+    assert_eq!(first_mask.len(), 2);
+    assert!(first_mask.value(0));
+    assert!(first_mask.value(1));
+
+    // Both the root and the second split now hit the full-file proof cache.
+    assert!(root.try_cached_proof(&fixed, &root.zone_bounds()).is_some());
+    let second_cached = second_split
+        .try_cached_proof(&fixed, &second_split.zone_bounds())
+        .expect("second split must hit full-file proof cache");
+    assert_eq!(second_cached.len(), 2);
+    assert!(!second_cached.value(0));
+    assert!(!second_cached.value(1));
     Ok(())
 }

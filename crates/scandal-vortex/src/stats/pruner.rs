@@ -9,7 +9,7 @@ use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
-use vortex_array::expr::BoundExpression;
+use vortex_array::expr::{BoundExpression, ExactBoundExpr};
 use vortex_error::VortexResult;
 use vortex_file::Footer;
 use vortex_layout::LayoutRef;
@@ -17,14 +17,17 @@ use vortex_layout::layouts::chunked::Chunked;
 use vortex_layout::layouts::flat::Flat;
 use vortex_layout::layouts::struct_::Struct;
 use vortex_layout::layouts::zoned::Zoned;
+use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
 use scandal::compile::evidence::{CompiledProof, ZoneFacts};
 use scandal::compile::{CompiledConjunct, EvidenceEvaluator, ZoneStats};
 use scandal::io::ObjectId;
-use scandal::plan::{FieldId, FieldMaskOps, IoCx, RowSet, ZoneBounds, ZoneSource};
+use scandal::plan::{
+    DynamicExprUpdates, FieldId, FieldMaskOps, IoCx, RowSet, ZoneBounds, ZoneSource,
+};
 
-use crate::registry::DecodedZoneStatsCache;
+use crate::registry::{DecodedZoneStatsCache, VortexSharedState};
 
 use super::extract::{build_prebuilt_stat_columns, extract_zone_stats_from_struct};
 use super::source::VortexFileZoneSource;
@@ -94,10 +97,34 @@ impl VortexZonePruner {
         io: &mut IoCx<'_>,
     ) -> VortexResult<PrunedWindows> {
         Self::evaluate::<false>(
-            footer, conjuncts, preloaded, zone_cache, object_id, session, io,
+            footer, conjuncts, preloaded, zone_cache, None, object_id, session, io,
         )
         .await
         .map(|(pruned, _)| pruned)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn prune_for_scan_with_state<const SATISFACTION: bool>(
+        footer: &Footer,
+        conjuncts: &[CompiledConjunct],
+        preloaded: &FxHashMap<u32, BufferHandle>,
+        zone_cache: Option<&DecodedZoneStatsCache>,
+        shared_state: &Arc<VortexSharedState>,
+        object_id: ObjectId,
+        session: &VortexSession,
+        io: &mut IoCx<'_>,
+    ) -> VortexResult<(PrunedWindows, FxHashSet<FieldId>)> {
+        Self::evaluate::<SATISFACTION>(
+            footer,
+            conjuncts,
+            preloaded,
+            zone_cache,
+            Some(shared_state),
+            object_id,
+            session,
+            io,
+        )
+        .await
     }
 
     /// Evaluates `conjuncts` using an optional [`DecodedZoneStatsCache`] (populating it on miss),
@@ -112,17 +139,19 @@ impl VortexZonePruner {
         io: &mut IoCx<'_>,
     ) -> VortexResult<(Vec<Range<u64>>, FxHashSet<FieldId>)> {
         Self::evaluate::<true>(
-            footer, conjuncts, preloaded, zone_cache, object_id, session, io,
+            footer, conjuncts, preloaded, zone_cache, None, object_id, session, io,
         )
         .await
         .map(|(pruned, satisfiable)| (pruned.windows, satisfiable))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn evaluate<const SATISFACTION: bool>(
         footer: &Footer,
         conjuncts: &[CompiledConjunct],
         preloaded: &FxHashMap<u32, BufferHandle>,
         zone_cache: Option<&DecodedZoneStatsCache>,
+        shared_state: Option<&Arc<VortexSharedState>>,
         object_id: ObjectId,
         session: &VortexSession,
         io: &mut IoCx<'_>,
@@ -176,6 +205,7 @@ impl VortexZonePruner {
             footer,
             preloaded,
             zone_cache,
+            shared_state,
             object_id,
             session,
             inputs: Vec::new(),
@@ -183,8 +213,9 @@ impl VortexZonePruner {
         let mut live = RowSet::from_range(0..full_rows);
         for conjunct in conjuncts {
             if let Some(proof) = &conjunct.falsify_proof {
+                let cache_key = conjunct.single_path_falsify.as_ref().map(|p| &p.raw_proof);
                 live = maps
-                    .evaluate(proof, io, move |rejected| match rejected {
+                    .evaluate(proof, cache_key, io, move |rejected| match rejected {
                         Some(rows) => live.difference(&rows),
                         None => live,
                     })
@@ -203,7 +234,8 @@ impl VortexZonePruner {
                 if let Some(proof) = &conjunct.satisfy_proof
                     && {
                         let live = live.clone();
-                        maps.evaluate(proof, io, move |proven| {
+                        let cache_key = conjunct.single_path_satisfy.as_ref().map(|p| &p.raw_proof);
+                        maps.evaluate(proof, cache_key, io, move |proven| {
                             proven.is_some_and(|rows| !live.intersect(&rows).is_empty())
                         })
                         .await?
@@ -237,43 +269,95 @@ struct FileZoneMaps<'a> {
     footer: &'a Footer,
     preloaded: &'a FxHashMap<u32, BufferHandle>,
     zone_cache: Option<&'a DecodedZoneStatsCache>,
+    shared_state: Option<&'a Arc<VortexSharedState>>,
     object_id: ObjectId,
     session: &'a VortexSession,
-    inputs: Vec<(BoundExpression, Option<Arc<ZoneFacts>>)>,
+    inputs: Vec<(BoundExpression, Option<Arc<ZoneFacts>>, Option<u32>)>,
 }
 
 impl FileZoneMaps<'_> {
     async fn evaluate<T: Send + 'static>(
         &mut self,
         proof: &Arc<CompiledProof>,
+        cache_key: Option<&BoundExpression>,
         io: &mut IoCx<'_>,
         apply: impl FnOnce(Option<RowSet>) -> T + Send + 'static,
     ) -> VortexResult<T> {
         // Acquire only this proof's physical inputs. Core owns refinement,
         // including the loss of precision at another input's boundaries.
         for slot in &*proof.stat_slots {
-            if self.inputs.iter().any(|(key, _)| key == &slot.input) {
+            if self.inputs.iter().any(|(key, _, _)| key == &slot.input) {
                 continue;
             }
-            let facts = self.column(&slot.input, io).await?;
-            self.inputs.push((slot.input.clone(), facts));
+            let (facts, stats_seg_id) = self.column(&slot.input, io).await?;
+            self.inputs.push((slot.input.clone(), facts, stats_seg_id));
         }
+        let single_seg_id = if let Some(key) = cache_key
+            && !proof.stat_slots.is_empty()
+            && proof
+                .stat_slots
+                .iter()
+                .all(|s| s.input == proof.stat_slots[0].input)
+            && DynamicExprUpdates::new(&proof.raw_proof).is_none()
+        {
+            let input = &proof.stat_slots[0].input;
+            self.inputs
+                .iter()
+                .find(|(k, _, _)| k == input)
+                .and_then(|(_, facts, seg_id)| {
+                    let facts = facts.as_ref()?;
+                    let seg_id = (*seg_id)?;
+                    match facts.bounds() {
+                        ZoneBounds::Fixed {
+                            rows_per_zone,
+                            row_count,
+                        } => Some((seg_id, *rows_per_zone, *row_count, key.clone())),
+                        _ => None,
+                    }
+                })
+        } else {
+            None
+        };
         let inputs = self.inputs.clone();
         let proof = Arc::clone(proof);
         let rows = self.footer.layout().row_count();
         let session = self.session.clone();
+        let shared_state = self.shared_state.cloned();
+        let object_id = self.object_id;
         io.compute(move |_| {
             let result = proof.evaluate_resident(
                 rows,
                 |input| {
                     Ok(inputs
                         .iter()
-                        .find(|(key, _)| key == input)
-                        .and_then(|(_, facts)| facts.clone()))
+                        .find(|(key, _, _)| key == input)
+                        .and_then(|(_, facts, _)| facts.clone()))
                 },
                 &mut session.create_execution_ctx(),
             )?;
-            Ok(apply(result.map(|proof| proof.rows())))
+            let row_set = result.map(|resident| resident.rows());
+            if let (Some(state), Some((seg_id, zone_len, row_count, key)), Some(rs)) =
+                (shared_state, single_seg_id, row_set.as_ref())
+            {
+                let num_zones = usize::try_from(row_count.div_ceil(zone_len)).unwrap_or(0);
+                if num_zones > 0 {
+                    let mut bits = vec![false; num_zones];
+                    for r in rs.to_runs_vec() {
+                        let z_start = usize::try_from(r.start / zone_len).unwrap_or(0);
+                        let z_end = usize::try_from(r.end.div_ceil(zone_len)).unwrap_or(num_zones);
+                        for bit in bits.iter_mut().take(z_end.min(num_zones)).skip(z_start) {
+                            *bit = true;
+                        }
+                    }
+                    state.insert_zone_proof_for_object(
+                        object_id,
+                        seg_id,
+                        ExactBoundExpr(key),
+                        Mask::from_iter(bits),
+                    );
+                }
+            }
+            Ok(apply(row_set))
         })
         .await
     }
@@ -282,32 +366,45 @@ impl FileZoneMaps<'_> {
         &self,
         input: &BoundExpression,
         io: &mut IoCx<'_>,
-    ) -> VortexResult<Option<Arc<ZoneFacts>>> {
+    ) -> VortexResult<(Option<Arc<ZoneFacts>>, Option<u32>)> {
         let root = self.footer.layout();
         let Some(id) = FieldMaskOps::physical_field(input, root.dtype()) else {
-            return Ok(None);
+            return Ok((None, None));
         };
         let field = if input.is_root() {
             Arc::clone(root)
         } else {
             // Only Struct has a validity slot followed by one slot per field.
             if root.as_opt::<Struct>().is_none() {
-                return Ok(None);
+                return Ok((None, None));
             }
             let Some(field) = root.slot(id.0 + 1)? else {
-                return Ok(None);
+                return Ok((None, None));
             };
             field
         };
         if field.row_count() != root.row_count() || field.dtype() != input.dtype() {
-            return Ok(None);
+            return Ok((None, None));
         }
+        let stats_seg_id = if field.as_opt::<Zoned>().is_some() {
+            field
+                .slot(1)?
+                .and_then(|table| table.segment_ids().first().copied())
+                .map(|id| *id)
+        } else {
+            None
+        };
         let Some((bounds, stats)) = self.native_zones(&field, io).await? else {
-            return Ok(None);
+            return Ok((None, None));
         };
         let input = input.clone();
-        io.compute(move |_| Ok(Some(Arc::new(ZoneFacts::column(bounds, input, stats)?))))
-            .await
+        io.compute(move |_| {
+            Ok((
+                Some(Arc::new(ZoneFacts::column(bounds, input, stats)?)),
+                stats_seg_id,
+            ))
+        })
+        .await
     }
 
     /// Each chunk has its own zone boundaries. Keep an unknown range

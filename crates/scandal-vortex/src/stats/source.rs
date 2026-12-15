@@ -391,12 +391,14 @@ impl ZoneSource for VortexZoneSource {
     ) -> Option<BoxFuture<'a, VortexResult<Option<Mask>>>> {
         // Never promote a regional proof to the whole segment or evaluate
         // a whole file on a cache miss for a tiny view.
-        if self.window.rows != (0..self.window.full_rows)
+        let is_full_window = self.window.rows == (0..self.window.full_rows);
+        if (!is_full_window && self.resident_table().is_none())
             || bounds != &self.window.local
             || DynamicExprUpdates::new(proof).is_some()
         {
             return None;
         }
+        let target_bounds = &self.window.physical;
         // Floats require Scandal's ±0.0 widening on the general proof path.
         let staged =
             (!self.col_dtype.is_float()).then(|| self.prepare_table(self.resident_table(), io));
@@ -424,21 +426,47 @@ impl ZoneSource for VortexZoneSource {
                     })
                     .await?;
             }
-            let mask = match zm_mask {
+            let full_mask = match zm_mask {
                 Some(mask) => mask,
                 None => {
-                    EvidenceEvaluator::eval_proof_uncached(proof, self, bounds, io, ctx).await?
+                    if is_full_window {
+                        EvidenceEvaluator::eval_proof_uncached(proof, self, target_bounds, io, ctx)
+                            .await?
+                    } else {
+                        let Some(full_window) = ZoneWindow::new(
+                            self.window.zone_len,
+                            self.window.full_rows,
+                            0..self.window.full_rows,
+                        ) else {
+                            return Ok(None);
+                        };
+                        let mut full_source = self.clone();
+                        full_source.window = full_window;
+                        EvidenceEvaluator::eval_proof_uncached(
+                            proof,
+                            &full_source,
+                            target_bounds,
+                            io,
+                            ctx,
+                        )
+                        .await?
+                    }
                 }
             };
-            if mask.len() != bounds.len() {
+            if full_mask.len() != target_bounds.len() {
                 return Ok(None);
             }
             self.shared_state.insert_zone_proof_for_object(
                 self.object_id,
                 self.segment_id,
                 ExactBoundExpr(proof.clone()),
-                mask.clone(),
+                full_mask.clone(),
             );
+            let mask = if is_full_window {
+                full_mask
+            } else {
+                full_mask.slice(self.window.ordinals.clone())
+            };
             Ok(Some(mask))
         }))
     }
