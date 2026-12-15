@@ -125,7 +125,7 @@ impl VortexFileNode {
                     root,
                     split_target,
                     None,
-                    demand.as_deref().map(|q| q.field_masks()),
+                    &crate::splits::SplitDemand::new(demand.as_deref(), root.dtype()),
                     base_cx.shared_state(),
                 )?;
                 split_along_natural_chunks(&pruned.windows, &chunks)

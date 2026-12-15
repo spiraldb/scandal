@@ -30,7 +30,7 @@ use vortex_functions::list_transform::{ListTransform, ListTransformOptions};
 use vortex_functions::select::Select;
 
 use crate::compile::ScanProgram;
-use crate::plan::{AggRequest, Emit, FieldMaskOps, UnnestSpec};
+use crate::plan::{AggRequest, Emit, FieldId, FieldMaskOps, UnnestSpec};
 
 /// Identity in compiled order. Never use a position in a residual slice as
 /// a ScanProgram ordinal. An unnest predicate has a separate coordinate space.
@@ -348,6 +348,32 @@ impl SubtreeDemand {
     #[must_use]
     pub fn aggregates(&self) -> &[AggRequest] {
         self.emit().map_or(&[], Emit::aggregates)
+    }
+
+    /// Physical fields used exclusively for lengths by a scalar reduction.
+    /// This informs sizing only. A format may still need to read the elements.
+    #[must_use]
+    pub fn length_only_fields(&self, physical: &DType) -> Vec<FieldId> {
+        if self.has_opaque_filters
+            || !self.predicates.is_empty()
+            || self.unnest.is_some()
+            || self.group_by().is_some()
+        {
+            return Vec::new();
+        }
+        let mut fields = Vec::new();
+        for measure in self.aggregates() {
+            if measure.is_row_count() {
+                continue;
+            }
+            let Some(field) = measure.list_length_sum_field(physical) else {
+                return Vec::new();
+            };
+            fields.push(field);
+        }
+        fields.sort_unstable();
+        fields.dedup();
+        fields
     }
 
     /// Group keys and measures when the subtree can preserve grouping.

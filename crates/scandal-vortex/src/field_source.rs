@@ -174,21 +174,19 @@ impl FieldSource for VortexFieldSource {
             .cx
             .row_window()
             .unwrap_or_else(|| 0..self.layout.row_count());
-        let preferred_cuts: Arc<[u64]> = match crate::splits::natural_chunk_boundaries_with_masks(
-            &self.layout,
-            None,
-            Some(masks),
-            self.cx.shared_state(),
-        ) {
-            Ok(bounds) => bounds
-                .iter()
-                .copied()
-                .filter(|&c| c > view.start && c < view.end)
-                .map(|c| c - view.start)
-                .collect::<Vec<_>>()
-                .into(),
-            Err(_) => Arc::from([]),
-        };
+        let mut demand = crate::splits::SplitDemand::new(self.cx.demand(), self.layout.dtype());
+        demand.masks = Some(masks);
+        let preferred_cuts: Arc<[u64]> =
+            match demand.boundaries(&self.layout, None, self.cx.shared_state()) {
+                Ok(bounds) => bounds
+                    .iter()
+                    .copied()
+                    .filter(|&c| c > view.start && c < view.end)
+                    .map(|c| c - view.start)
+                    .collect::<Vec<_>>()
+                    .into(),
+                Err(_) => Arc::from([]),
+            };
         Some(SplitAdvice {
             interior_cost: SplitCost::Moderate,
             alignment_rows: 8_192,

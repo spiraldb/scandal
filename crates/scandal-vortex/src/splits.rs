@@ -10,6 +10,7 @@ use vortex_layout::LayoutRef;
 use vortex_layout::layouts::chunked::Chunked;
 use vortex_layout::layouts::list::List;
 
+use scandal::format::SubtreeDemand;
 use scandal::plan::{Field, FieldId, FieldMask, FieldMaskOps};
 
 use crate::DEFAULT_MIN_MORSEL_ROWS;
@@ -35,20 +36,7 @@ pub fn natural_chunk_boundaries_with_masks(
     field_masks: Option<&[FieldMask]>,
     shared_state: &VortexSharedState,
 ) -> VortexResult<Arc<[u64]>> {
-    let windows = shared_state.get_or_try_natural_windows_with_masks(
-        layout,
-        split_cols,
-        field_masks,
-        || compute_split_windows(layout, None, split_cols, field_masks, shared_state),
-    )?;
-    let mut bounds = Vec::with_capacity(windows.len() + 1);
-    bounds.push(0);
-    for w in windows.iter() {
-        if w.end > *bounds.last().unwrap_or(&0) {
-            bounds.push(w.end);
-        }
-    }
-    Ok(Arc::from(bounds))
+    SplitDemand::from(field_masks).boundaries(layout, split_cols, shared_state)
 }
 
 fn step_top_field_masks(
@@ -107,11 +95,69 @@ fn resolve_top_split_fields(
     (0..num_fields.min(16)).collect()
 }
 
+/// The same field masks can refer to the list itself or just its length.
+/// Cache the sizing decision along with the masks.
+#[derive(Default)]
+pub(crate) struct SplitDemand<'a> {
+    pub masks: Option<&'a [FieldMask]>,
+    pub lengths: Vec<FieldId>,
+}
+
+impl<'a> From<Option<&'a [FieldMask]>> for SplitDemand<'a> {
+    fn from(masks: Option<&'a [FieldMask]>) -> Self {
+        Self {
+            masks,
+            lengths: Vec::new(),
+        }
+    }
+}
+
+impl<'a> SplitDemand<'a> {
+    pub fn new(demand: Option<&'a SubtreeDemand>, dtype: &DType) -> Self {
+        let Some(demand) = demand else {
+            return Self::default();
+        };
+        Self {
+            masks: Some(demand.field_masks()),
+            lengths: demand.length_only_fields(dtype),
+        }
+    }
+
+    pub fn windows(
+        &self,
+        layout: &LayoutRef,
+        split_cols: Option<&[FieldId]>,
+        target: Option<u64>,
+        shared_state: &VortexSharedState,
+    ) -> VortexResult<Arc<[Range<u64>]>> {
+        shared_state.get_or_try_morsel_windows(layout, split_cols, self, target, || {
+            compute_split_windows(layout, target, split_cols, self, shared_state)
+        })
+    }
+
+    pub fn boundaries(
+        &self,
+        layout: &LayoutRef,
+        split_cols: Option<&[FieldId]>,
+        shared_state: &VortexSharedState,
+    ) -> VortexResult<Arc<[u64]>> {
+        let windows = self.windows(layout, split_cols, None, shared_state)?;
+        let mut bounds = Vec::with_capacity(windows.len() + 1);
+        bounds.push(0);
+        for w in windows.iter() {
+            if w.end > *bounds.last().unwrap_or(&0) {
+                bounds.push(w.end);
+            }
+        }
+        Ok(Arc::from(bounds))
+    }
+}
+
 pub(crate) fn compute_split_windows(
     layout: &LayoutRef,
     target_morsel_rows: Option<u64>,
     split_cols: Option<&[FieldId]>,
-    field_masks: Option<&[FieldMask]>,
+    demand: &SplitDemand<'_>,
     shared_state: &VortexSharedState,
 ) -> VortexResult<Vec<Range<u64>>> {
     const MAX_NATURAL_CHUNK_ROWS: u64 = 131_072;
@@ -136,9 +182,25 @@ pub(crate) fn compute_split_windows(
             &mut has_list_col,
         )?);
     }
+    let field_masks = demand.masks;
     let top_fields = resolve_top_split_fields(layout.dtype(), num_fields, split_cols, field_masks);
     for idx in top_fields {
         if let Some(field_layout) = shared_state.get_or_try_slot(layout, idx + 1)? {
+            // Flat lists answer length from their offsets. Synthetic cuts for
+            // element expansion only force an otherwise unnecessary cache copy.
+            if demand.lengths.contains(&FieldId(idx))
+                && target_morsel_rows.is_none()
+                && matches!(field_layout.dtype(), DType::List(..))
+                && is_single_flat(&field_layout)?
+            {
+                // The end still participates in deciding which sibling cuts
+                // are shared by all columns and which can be merged.
+                child_splits.push(FieldSplits {
+                    boundaries: vec![full_rows],
+                    soft: Vec::new(),
+                });
+                continue;
+            }
             let sub_masks = step_top_field_masks(layout.dtype(), idx, field_masks);
             child_splits.push(collect_layout_splits_at(
                 &field_layout,
@@ -393,6 +455,29 @@ fn subdivide_large_spans(boundaries: Vec<u64>, max_span: u64) -> Vec<u64> {
         out.push(last);
     }
     out
+}
+
+pub(crate) fn unwrap_aux_wrappers(layout: &LayoutRef) -> VortexResult<LayoutRef> {
+    let id = layout.encoding_id();
+    if (id == crate::layout_ids::zoned()
+        || id == crate::layout_ids::stats()
+        || id == crate::layout_ids::indexed())
+        && let Some(data) = layout.slot(0)?
+    {
+        return unwrap_aux_wrappers(&data);
+    }
+    Ok(Arc::clone(layout))
+}
+
+fn is_single_flat(layout: &LayoutRef) -> VortexResult<bool> {
+    let data = unwrap_aux_wrappers(layout)?;
+    if let Some(chunks) = data.as_opt::<Chunked>()
+        && chunks.nchildren() == 1
+        && let Some(child) = data.slot(0)?
+    {
+        return is_single_flat(&child);
+    }
+    Ok(data.encoding_id() == crate::layout_ids::flat())
 }
 
 fn layout_may_have_interior_splits(layout: &LayoutRef) -> VortexResult<bool> {

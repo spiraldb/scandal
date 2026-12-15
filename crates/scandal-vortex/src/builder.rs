@@ -96,7 +96,7 @@ impl VortexPlanBuilder {
             root,
             None,
             split_cols.as_deref(),
-            field_masks.as_deref(),
+            &field_masks.as_deref().into(),
             &shared_state,
         )?;
         Ok((windows.len() > 1).then_some(windows))

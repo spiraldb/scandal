@@ -2,8 +2,11 @@ use std::sync::Arc;
 
 use vortex_array::ArrayContext;
 use vortex_array::dtype::{DType, FieldPath, Nullability, PType};
+use vortex_buffer::Alignment;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use vortex_expr::{col, get_item, pack, var};
+use vortex_file::SegmentSpec;
+use vortex_functions::expr::list_length;
 use vortex_layout::layouts::chunked::ChunkedLayout;
 use vortex_layout::layouts::flat::FlatLayout;
 use vortex_layout::layouts::list::ListLayout;
@@ -14,12 +17,13 @@ use vortex_session::registry::ReadContext;
 
 use scandal::io::{IoLimits, IoScheduler, ObjectSpec};
 use scandal::plan::{
-    ColMask, Field, FieldId, FieldMask, Lambda, PartitionSequence, Plan, list_transform,
+    AggRequest, AggregateFnVTableExt, ColMask, Emit, Field, FieldId, FieldMask, IntegerSum, Lambda,
+    PartitionSequence, Plan, RowSet, SumWidth, list_transform,
 };
 
 use crate::WindowSelection;
 use crate::query_plan::global_next_share_id;
-use crate::splits::compute_split_windows;
+use crate::splits::{SplitDemand, compute_split_windows};
 use crate::{
     DEFAULT_MAX_MORSEL_ROWS, DEFAULT_MIN_MORSEL_ROWS, DEFAULT_VORTEX_MORSEL_ROWS,
     UnreachableSegmentSource, VortexLowerCx, VortexLowererRegistry, VortexPlanBuilder,
@@ -332,7 +336,13 @@ fn nested_list_splits_ignore_unreferenced_element_fields_and_chunked_list_uses_r
         vec![list],
     )
     .into_layout();
-    let cuts = compute_split_windows(&root, Some(64), None, None, &VortexSharedState::new())?;
+    let cuts = compute_split_windows(
+        &root,
+        Some(64),
+        None,
+        &Default::default(),
+        &VortexSharedState::new(),
+    )?;
     assert_eq!(
         cuts.into_iter().flatten().collect::<Vec<_>>(),
         (0..128).collect::<Vec<_>>()
@@ -365,6 +375,127 @@ fn nested_list_splits_ignore_unreferenced_element_fields_and_chunked_list_uses_r
     let chunked_bounds = natural_chunk_boundaries(&chunked_root, None, &VortexSharedState::new())?;
     assert_eq!(chunked_bounds.as_ref(), &[0, 131_072, 262_144]);
 
+    Ok(())
+}
+
+#[test]
+fn flat_list_windows_distinguish_length_sum_from_raw_values() -> VortexResult<()> {
+    let elem = DType::Primitive(PType::I32, Nullability::NonNullable);
+    let list = DType::List(Arc::new(elem), Nullability::NonNullable);
+    let dtype = DType::struct_([("xs", list.clone())], Nullability::NonNullable);
+    let root = StructLayout::new(
+        5_000,
+        dtype.clone(),
+        vec![make_synthetic_col_layout(&list, &[5_000])],
+    )
+    .into_layout();
+    let session = make_vortex_session();
+    let demand = |emit| {
+        ScanRequest::new(None, emit)
+            .for_expansion(&session)
+            .demand_for(&dtype)
+    };
+    let raw = demand(Emit::Project(col("xs").bind(&dtype)?));
+    let lengths = demand(Emit::scalar_aggregate(vec![
+        AggRequest::expr(
+            list_length(col("xs")).bind(&dtype)?,
+            IntegerSum.bind(SumWidth::Wide),
+        ),
+        AggRequest::row_count(),
+    ]));
+    assert_eq!(raw.field_masks(), lengths.field_masks());
+
+    let registry = VortexLowererRegistry::with_builtins();
+    let cx = VortexLowerCx::new(
+        &registry,
+        Arc::new(UnreachableSegmentSource),
+        Arc::from([SegmentSpec {
+            offset: 0,
+            length: 1024,
+            alignment: Alignment::none(),
+        }]),
+        &session,
+        scandal::io::ObjectId(1),
+        global_next_share_id(),
+    );
+    let lower = |demand, state| {
+        cx.clone()
+            .lower_selected(&root, demand, None, WindowSelection::All, state)
+    };
+    let shared = Arc::new(VortexSharedState::new());
+    for _ in 0..2 {
+        let values = lower(raw.clone(), shared.clone())?;
+        let Plan::Concat(PartitionSequence::OnDemand(seq)) = values.as_ref() else {
+            vortex_bail!("expected split list values, got {values:?}");
+        };
+        assert!(seq.partition_count() > 1);
+        let counts = lower(lengths.clone(), shared.clone())?;
+        let Plan::Struct { fields, row_count } = counts.as_ref() else {
+            vortex_bail!("expected one length window");
+        };
+        assert_eq!(*row_count, 5_000);
+        assert!(
+            fields
+                .split_advice(lengths.field_masks())
+                .is_some_and(|advice| advice.preferred_cuts.is_empty())
+        );
+        let plans = fields.field_plans(lengths.field_masks())?;
+        let Plan::Leaf(leaf) = plans[0].1.as_ref() else {
+            vortex_bail!("expected flat list");
+        };
+        let mut reads = Vec::new();
+        leaf.reads(&RowSet::from_range(0..5_000), &mut reads);
+        assert_eq!(reads.len(), 1);
+        assert!(!reads[0].scope_retain());
+    }
+
+    let capped = Arc::new(VortexSharedState::new().with_max_morsel_rows(Some(1_000)));
+    let plan = lower(lengths, capped)?;
+    let Plan::Concat(PartitionSequence::OnDemand(seq)) = plan.as_ref() else {
+        vortex_bail!("expected capped windows, got {plan:?}");
+    };
+    let index = seq
+        .row_index()
+        .ok_or_else(|| vortex_err!("missing row index"))?;
+    assert_eq!(index.row_count(), 5_000);
+    for i in 0..seq.partition_count() {
+        let rows = index.partition_row_range(i);
+        assert!(rows.end - rows.start <= 1_000);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_flat_length_input_keeps_short_sibling_boundaries_soft() -> VortexResult<()> {
+    let list = DType::List(
+        Arc::new(DType::Primitive(PType::I32, Nullability::NonNullable)),
+        Nullability::NonNullable,
+    );
+    let dtype = DType::struct_(
+        [("xs", list.clone()), ("ys", list.clone())],
+        Nullability::NonNullable,
+    );
+    let root = StructLayout::new(
+        2_000,
+        dtype.clone(),
+        vec![
+            make_synthetic_col_layout(&list, &[2_000]),
+            make_synthetic_col_layout(&list, &[1_500, 500]),
+        ],
+    )
+    .into_layout();
+    let sum = |name| -> VortexResult<_> {
+        Ok(AggRequest::expr(
+            list_length(col(name)).bind(&dtype)?,
+            IntegerSum.bind(SumWidth::Wide),
+        ))
+    };
+    let demand = ScanRequest::new(None, Emit::scalar_aggregate(vec![sum("xs")?, sum("ys")?]))
+        .for_expansion(&make_vortex_session())
+        .demand_for(&dtype);
+    let splits = SplitDemand::new(Some(&demand), &dtype);
+    let bounds = splits.boundaries(&root, None, &VortexSharedState::new())?;
+    assert_eq!(bounds.as_ref(), &[0, 2_000]);
     Ok(())
 }
 
@@ -459,11 +590,13 @@ fn pruned_struct_reuses_splits_and_clips_only_boundary_chunks() -> VortexResult<
         let Plan::Concat(PartitionSequence::OnDemand(seq)) = plan.as_ref() else {
             vortex_bail!("expected a sequence, got {plan:?}");
         };
-        let index =
-            cx.shared_state()
-                .get_or_try_morsel_windows(&layout, None, None, target, || {
-                    vortex_bail!("split index was not cached")
-                })?;
+        let index = cx.shared_state().get_or_try_morsel_windows(
+            &layout,
+            None,
+            &Default::default(),
+            target,
+            || vortex_bail!("split index was not cached"),
+        )?;
         // Cache, sequence and this local handle all reference the same file index.
         assert_eq!(Arc::strong_count(&index), 3);
         assert_eq!(seq.partition_count(), 3);
@@ -546,7 +679,7 @@ fn subdivided_natural_windows_stay_8192_aligned() -> VortexResult<()> {
     .into_layout();
     for workers in [8, 16] {
         let state = VortexSharedState::new().with_expected_workers(workers);
-        let cuts = compute_split_windows(&root_1m, None, None, None, &state)?;
+        let cuts = compute_split_windows(&root_1m, None, None, &Default::default(), &state)?;
         assert!(cuts.len() > 1);
         for w in &cuts {
             assert_eq!(

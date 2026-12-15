@@ -15,6 +15,7 @@
 //! `FooterSerializer` flatbuffers + postscript + 8-byte `VTXF` EOF), readable unmodified by BOTH
 //! upstream `vortex-file` AND `scandal-vortex`.
 
+use crate::splits::unwrap_aux_wrappers;
 use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::sync::Arc;
@@ -1487,18 +1488,6 @@ fn assemble_column_data_layout(
         return chunks.remove(0);
     }
     ChunkedLayout::new(total_rows, dtype, layout_children(chunks)).into_layout()
-}
-
-fn unwrap_aux_wrappers(layout: &LayoutRef) -> VortexResult<LayoutRef> {
-    let id = layout.encoding_id();
-    if (id == crate::layout_ids::zoned()
-        || id == crate::layout_ids::stats()
-        || id == crate::layout_ids::indexed())
-        && let Some(data) = layout.slot(0)?
-    {
-        return unwrap_aux_wrappers(&data);
-    }
-    Ok(Arc::clone(layout))
 }
 
 /// Seek in Vortex's existing chunk offsets without materializing any children.
