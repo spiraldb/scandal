@@ -1,14 +1,15 @@
 //! Sans-IO Vortex footer opener and [`VortexPlanBuilder`] entry point.
 
+#[cfg(test)]
 use std::ops::Range;
 use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
 use vortex_array::buffer::BufferHandle;
-use vortex_array::dtype::DType;
 use vortex_buffer::{Alignment, ByteBuffer};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use vortex_file::{DeserializeStep, EOF_SIZE, Footer, SegmentSpec};
+#[cfg(test)]
 use vortex_layout::LayoutRef;
 use vortex_layout::segments::{SegmentFuture, SegmentId, SegmentSource};
 use vortex_session::VortexSession;
@@ -16,14 +17,15 @@ use vortex_session::VortexSession;
 use scandal::budget::{DetachPolicy, SegmentBudget};
 use scandal::compile::CompiledConjunct;
 use scandal::io::{ByteRead, FetchPriority, ObjectId, ObjectIdentity, ReadTarget};
-use scandal::plan::{ColMask, Field, FieldMask, FieldMaskOps, IoCx, Plan};
+#[cfg(test)]
+use scandal::plan::ColMask;
+use scandal::plan::{IoCx, Plan};
 
 use crate::DEFAULT_VORTEX_MORSEL_ROWS;
 use crate::query_plan::global_next_share_id;
 use crate::registry::{
     DecodedZoneStatsCache, VortexLowerCx, VortexLowererRegistry, VortexSharedState,
 };
-use crate::splits::inspect_field_splits;
 use crate::stats::{PrunedWindows, VortexFileZoneSource, VortexZonePruner};
 
 #[cfg(feature = "probe")]
@@ -60,6 +62,7 @@ impl VortexPlanBuilder {
     /// inspecting only the active columns selected by `cols` (rather than unconditionally unioning
     /// columns `0..8`, which would mix unprojected variable-width string chunk boundaries into
     /// fixed-width projections).
+    #[cfg(test)]
     pub fn natural_chunk_windows_for_cols(
         root: &LayoutRef,
         cols: Option<&ColMask>,
@@ -69,131 +72,34 @@ impl VortexPlanBuilder {
 
     /// Like [`Self::natural_chunk_windows_for_cols`], scaling the minimum window count
     /// threshold by `expected_workers`.
+    #[cfg(test)]
     pub fn natural_chunk_windows_for_cols_with_workers(
         root: &LayoutRef,
         cols: Option<&ColMask>,
         expected_workers: usize,
     ) -> VortexResult<Option<Vec<Range<u64>>>> {
-        const MAX_NATURAL_CHUNK_ROWS: u64 = 131_072;
-
         let full_rows = root.row_count();
         if full_rows == 0 || !root.dtype().is_struct() {
             return Ok(None);
         }
-        let num_fields = root.nslots().saturating_sub(1);
-        let mut max_fanout = 1_u64;
-        let mut has_list_col = false;
-        let mut chunk_ends: Vec<u64> = Vec::new();
-
-        match cols.filter(|c| !c.is_all() && !c.is_empty()) {
-            Some(mask) => {
-                if let Some(indices) = mask.indices() {
-                    for &fid in indices.iter().take(16) {
-                        if fid.0 < num_fields
-                            && let Some(field_layout) = root.slot(fid.0 + 1)?
-                        {
-                            inspect_field_splits(
-                                &field_layout,
-                                full_rows,
-                                &[FieldMask::All],
-                                &mut max_fanout,
-                                &mut has_list_col,
-                                &mut chunk_ends,
-                            )?;
-                        }
-                    }
-                } else {
-                    let field_masks = mask.to_field_masks(root.dtype());
-                    let top_indices =
-                        FieldMaskOps::resolve_struct_indices(root.dtype(), &field_masks);
-                    let sf_opt = match root.dtype() {
-                        DType::Struct(sf, _) => Some(sf),
-                        _ => None,
-                    };
-                    for idx in top_indices.into_iter().take(16) {
-                        if idx < num_fields
-                            && let Some(field_layout) = root.slot(idx + 1)?
-                        {
-                            let sub_masks = sf_opt
-                                .and_then(|sf| sf.field_name(idx))
-                                .map(|name| {
-                                    FieldMaskOps::step(&field_masks, &Field::Name(name.clone()))
-                                })
-                                .filter(|m| !m.is_empty())
-                                .unwrap_or_else(|| vec![FieldMask::All]);
-                            inspect_field_splits(
-                                &field_layout,
-                                full_rows,
-                                &sub_masks,
-                                &mut max_fanout,
-                                &mut has_list_col,
-                                &mut chunk_ends,
-                            )?;
-                        }
-                    }
-                }
-            }
-            None => {
-                let sample_fields = num_fields.min(8);
-                for idx in 0..sample_fields {
-                    if let Some(field_layout) = root.slot(idx + 1)? {
-                        inspect_field_splits(
-                            &field_layout,
-                            full_rows,
-                            &[FieldMask::All],
-                            &mut max_fanout,
-                            &mut has_list_col,
-                            &mut chunk_ends,
-                        )?;
-                    }
-                }
-            }
-        }
-
-        if max_fanout != 1 || chunk_ends.is_empty() {
-            return Ok(None);
-        }
-        chunk_ends.sort_unstable();
-        chunk_ends.dedup();
-        let mut windows = Vec::with_capacity(chunk_ends.len() + 1);
-        let mut cur = 0_u64;
-        for &end in &chunk_ends {
-            if end > cur && end <= full_rows {
-                windows.push(cur..end);
-                cur = end;
-            }
-        }
-        if cur < full_rows {
-            windows.push(cur..full_rows);
-        }
-        let effective_workers = expected_workers
-            .min(usize::try_from((full_rows / 65_536).max(1)).unwrap_or(usize::MAX))
-            .max(1);
-        let min_windows = effective_workers.saturating_mul(2).clamp(16, 64);
-        if windows.len() >= min_windows
-            || (windows.len() >= 2 && full_rows <= MAX_NATURAL_CHUNK_ROWS)
-        {
-            return Ok(Some(windows));
-        }
-
-        let target_rows = (full_rows / min_windows as u64).max(65_536);
-        let mut subdivided = Vec::with_capacity(windows.len().max(min_windows));
-        for w in windows {
-            let len = w.end - w.start;
-            if len <= target_rows {
-                subdivided.push(w);
+        let mut split_cols = None;
+        let mut field_masks = None;
+        if let Some(mask) = cols.filter(|c| !c.is_all() && !c.is_empty()) {
+            if let Some(indices) = mask.indices() {
+                split_cols = Some(indices.to_vec());
             } else {
-                let parts = len.div_ceil(target_rows);
-                let step = len.div_ceil(parts);
-                let mut pos = w.start;
-                while pos < w.end {
-                    let next = (pos + step).min(w.end);
-                    subdivided.push(pos..next);
-                    pos = next;
-                }
+                field_masks = Some(mask.to_field_masks(root.dtype()));
             }
         }
-        Ok(Some(subdivided))
+        let shared_state = VortexSharedState::new().with_expected_workers(expected_workers);
+        let windows = crate::splits::compute_split_windows(
+            root,
+            None,
+            split_cols.as_deref(),
+            field_masks.as_deref(),
+            &shared_state,
+        )?;
+        Ok((windows.len() > 1).then_some(windows))
     }
 
     /// Creates a new `VortexPlanBuilder` with built-in Vortex layout lowerers.

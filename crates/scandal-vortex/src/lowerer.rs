@@ -19,7 +19,7 @@ use scandal::plan::{
 
 use crate::field_source::{SharedFieldDemands, VortexFieldSource};
 use crate::registry::{VortexLayoutLowerer, VortexLowerCx};
-use crate::splits::{compute_natural_chunk_windows, compute_struct_morsel_windows};
+use crate::splits::compute_split_windows;
 
 enum StructWindows {
     Chunks(Arc<[Range<u64>]>),
@@ -270,20 +270,14 @@ impl VortexLayoutLowerer for StructLowerer {
             cx.split_cols(),
             field_masks,
             target,
-            || match target {
-                Some(target) => compute_struct_morsel_windows(
+            || {
+                compute_split_windows(
                     layout,
                     target,
                     cx.split_cols(),
                     field_masks,
                     cx.shared_state(),
-                ),
-                None => compute_natural_chunk_windows(
-                    layout,
-                    cx.split_cols(),
-                    field_masks,
-                    cx.shared_state(),
-                ),
+                )
             },
         )?;
 
