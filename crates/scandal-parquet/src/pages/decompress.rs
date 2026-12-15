@@ -2,11 +2,14 @@
 //! on-demand `SerializedPageReader` stream with deferred dictionary & zero-decompress page skipping.
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::Arc;
 
+use parking_lot::Mutex;
+
 use bytes::{Buf, Bytes};
-use parquet::basic::{Compression, Encoding, PageType, Type as PhysicalType};
+use parquet::basic::{Compression, Encoding, PageType};
 use parquet::column::page::{Page, PageReader};
 use parquet::compression::{Codec, CodecOptionsBuilder, create_codec};
 use parquet::errors::ParquetError;
@@ -1024,132 +1027,121 @@ impl FastPageDecompressor {
     }
 }
 
-const PAGE_CACHE_SLOTS: usize = 2;
-const MAX_TLS_PAGE_BYTES: usize = 512 * 1024;
+const MAX_BOUNDARY_PAGE_CACHE_ENTRIES: usize = 64;
+const MAX_BOUNDARY_PAGE_CACHE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_BOUNDARY_SINGLE_PAGE_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Clone)]
-struct CachedPage {
-    cache_id: u64,
-    compressed_len: usize,
-    file_len: u64,
+struct CachedBoundaryPage {
     page_offset: u64,
-    compression: Compression,
-    physical_type: PhysicalType,
+    compressed_len: usize,
     page: Page,
+    byte_len: usize,
 }
 
-struct ThreadPageCache {
-    entries: [Option<CachedPage>; PAGE_CACHE_SLOTS],
-    next_slot: usize,
+#[derive(Default)]
+struct BoundaryPageCacheInner {
+    entries: VecDeque<CachedBoundaryPage>,
+    total_bytes: usize,
 }
 
-impl ThreadPageCache {
-    const fn new() -> Self {
-        Self {
-            entries: [const { None }; PAGE_CACHE_SLOTS],
-            next_slot: 0,
-        }
-    }
-}
-
-thread_local! {
-    static DECOMPRESSED_PAGE_CACHE: RefCell<ThreadPageCache> = const { RefCell::new(ThreadPageCache::new()) };
-}
-
-/// Zero-lock thread-local cache of recently decompressed Parquet data pages so pages straddling
-/// adjacent morsel windows (`OffsetIndex` cuts on another column's page boundaries) are
-/// decompressed ONCE instead of 2–6× across consecutive morsels!
+/// RowGroup-shared bounded FIFO cache of decompressed Parquet data pages for straddling
+/// boundary pages and `probe_sorted` lookups.
 ///
-/// Keyed by `(file_len, page_offset, compression, physical_type, compressed_len)` in O(1)
-/// without hashing or pinning raw compressed `Bytes` buffers in TLS. Total cached decompressed
-/// bytes per thread are capped at `MAX_TLS_PAGE_BYTES` (512 KiB).
-pub(crate) struct DecompressedPageCache;
+/// Keyed by `(page_offset, compressed_len)` and bounded to 64 entries / 16 MiB total
+/// (with a 4 MiB single-page cap), automatically freed when the RowGroup's
+/// `Arc<ParquetRowGroupShared>` drops.
+#[derive(Default)]
+pub struct SharedBoundaryPageCache {
+    inner: Mutex<BoundaryPageCacheInner>,
+}
 
-impl DecompressedPageCache {
-    #[inline]
-    pub(crate) fn get(
-        cache_id: u64,
-        file_len: u64,
-        page_offset: u64,
-        compression: Compression,
-        physical_type: PhysicalType,
-        compressed_len: usize,
-    ) -> Option<Page> {
-        if cache_id == 0 || matches!(compression, Compression::UNCOMPRESSED) {
-            return None;
-        }
-        DECOMPRESSED_PAGE_CACHE
-            .try_with(|cell| {
-                let Ok(cache) = cell.try_borrow() else {
-                    return None;
-                };
-                for entry in cache.entries.iter().flatten() {
-                    if entry.cache_id == cache_id
-                        && entry.page_offset == page_offset
-                        && entry.file_len == file_len
-                        && entry.compression == compression
-                        && entry.physical_type == physical_type
-                        && entry.compressed_len == compressed_len
-                    {
-                        return Some(entry.page.clone());
-                    }
-                }
-                None
-            })
-            .ok()
-            .flatten()
+impl std::fmt::Debug for SharedBoundaryPageCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let guard = self.inner.lock();
+        f.debug_struct("SharedBoundaryPageCache")
+            .field("entries", &guard.entries.len())
+            .field("total_bytes", &guard.total_bytes)
+            .finish()
+    }
+}
+
+impl SharedBoundaryPageCache {
+    /// Creates an empty `SharedBoundaryPageCache`.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
     }
 
+    /// Looks up a previously cached decompressed page by `(page_offset, compressed_len)`.
     #[inline]
-    pub(crate) fn insert(
-        cache_id: u64,
-        file_len: u64,
-        page_offset: u64,
-        compression: Compression,
-        physical_type: PhysicalType,
-        compressed_len: usize,
-        page: &Page,
-    ) {
-        let page_bytes = page.buffer().len();
-        if cache_id == 0
-            || matches!(compression, Compression::UNCOMPRESSED)
-            || page_bytes > MAX_TLS_PAGE_BYTES
+    pub(crate) fn get(&self, page_offset: u64, compressed_len: usize) -> Option<Page> {
+        let guard = self.inner.lock();
+        guard
+            .entries
+            .iter()
+            .find(|e| e.page_offset == page_offset && e.compressed_len == compressed_len)
+            .map(|e| e.page.clone())
+    }
+
+    /// Inserts a decompressed page if it fits within `MAX_BOUNDARY_SINGLE_PAGE_BYTES`,
+    /// evicting oldest FIFO entries to stay within entry and byte limits.
+    #[inline]
+    pub(crate) fn insert(&self, page_offset: u64, compressed_len: usize, page: &Page) {
+        let byte_len = page.buffer().len();
+        if byte_len > MAX_BOUNDARY_SINGLE_PAGE_BYTES {
+            return;
+        }
+        let mut guard = self.inner.lock();
+        if guard
+            .entries
+            .iter()
+            .any(|e| e.page_offset == page_offset && e.compressed_len == compressed_len)
         {
             return;
         }
-        let _ = DECOMPRESSED_PAGE_CACHE.try_with(|cell| {
-            let Ok(mut cache) = cell.try_borrow_mut() else {
-                return;
-            };
-            let slot = cache.next_slot % PAGE_CACHE_SLOTS;
-            let other_slot = (slot + 1) % PAGE_CACHE_SLOTS;
-            if let Some(other) = &cache.entries[other_slot]
-                && other.page.buffer().len() + page_bytes > MAX_TLS_PAGE_BYTES
-            {
-                cache.entries[other_slot] = None;
+        while !guard.entries.is_empty()
+            && (guard.entries.len() >= MAX_BOUNDARY_PAGE_CACHE_ENTRIES
+                || guard.total_bytes.saturating_add(byte_len) > MAX_BOUNDARY_PAGE_CACHE_BYTES)
+        {
+            if let Some(evicted) = guard.entries.pop_front() {
+                guard.total_bytes = guard.total_bytes.saturating_sub(evicted.byte_len);
             }
-            cache.next_slot = cache.next_slot.wrapping_add(1);
-            cache.entries[slot] = Some(CachedPage {
-                cache_id,
-                compressed_len,
-                file_len,
-                page_offset,
-                compression,
-                physical_type,
-                page: page.clone(),
-            });
+        }
+        guard.total_bytes = guard.total_bytes.saturating_add(byte_len);
+        guard.entries.push_back(CachedBoundaryPage {
+            page_offset,
+            compressed_len,
+            page: page.clone(),
+            byte_len,
         });
     }
 }
 
-/// Clears all thread-local Parquet page caches (`DECOMPRESSED_PAGE_CACHE` and `PageBufferPool`)
-/// on the calling thread so long-lived hosts can explicitly reclaim 100% of TLS memory.
+/// Returns `true` iff a page spanning `page_start..page_end` should be cached in
+/// `SharedBoundaryPageCache` (straddles `window_range`, or `window_range == 0..rg_rows` and
+/// requested `RowSet` bounds start/end strictly inside the page).
+#[inline]
+pub(crate) fn should_cache_boundary_page(
+    page_start: u64,
+    page_end: u64,
+    rg_rows: u64,
+    window_range: &Range<u64>,
+    row_bounds: Option<(u64, u64)>,
+) -> bool {
+    if page_start < window_range.start || page_end > window_range.end {
+        return true;
+    }
+    if window_range.start == 0
+        && window_range.end == rg_rows
+        && let Some((req_start, req_end)) = row_bounds
+    {
+        return req_start > page_start || req_end < page_end;
+    }
+    false
+}
+
+/// Clears thread-local Parquet page buffer pools on the calling thread.
 pub fn trim_thread_local_page_caches() {
-    let _ = DECOMPRESSED_PAGE_CACHE.try_with(|cell| {
-        if let Ok(mut cache) = cell.try_borrow_mut() {
-            cache.entries = [const { None }; PAGE_CACHE_SLOTS];
-            cache.next_slot = 0;
-        }
-    });
     PageBufferPool::trim_thread_local();
 }
