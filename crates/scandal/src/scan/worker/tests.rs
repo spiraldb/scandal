@@ -3733,6 +3733,25 @@ fn unnest_leaf_fallback_supports_overlapping_out_of_order_listview_and_fixed_siz
         Nullability::NonNullable,
     )
     .bind(&vrow_dt)?;
+    // Projecting only row IDs must retain physical parent coordinates after
+    // filtering out the middle list and expanding a repeated view.
+    let by_id = UnnestSpec::new(lv_path.clone(), test_row_idx_expr().bind(&vrow_dt)?);
+    let query = ScanRequest::new(
+        Some(not_eq(col("id"), lit(200_i64)).bind(&lv_dt)?),
+        Emit::unnest(by_id),
+    );
+    let scan = Scan::builder(lv_plan.clone(), query, ScanOrder::RowOrdered)?
+        .with_row_idx_offset(100)
+        .start();
+    let (ids, _) = collect_all_batches(&scan)?;
+    assert_eq!(
+        ids[0]
+            .clone()
+            .execute::<PrimitiveArray>(&mut ctx)?
+            .as_slice::<u64>(),
+        &[100, 100, 102, 102, 102]
+    );
+
     let spec = UnnestSpec::new(lv_path, proj)
         .with_null_handling(UnnestNullHandling::PreserveNulls)
         .with_element_filter(elem_filter);

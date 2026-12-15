@@ -33,7 +33,7 @@ use crate::compile::{
 };
 use crate::io::IoRequest;
 use crate::plan::{
-    ColMask, FieldId, FieldMaskOps, IoCx, Plan, ReadBuffers, RowSet, UnnestSpec, ZoneBounds,
+    FieldId, FieldMaskOps, IoCx, ListSelection, Plan, ReadBuffers, RowSet, UnnestSpec, ZoneBounds,
     ZoneSource,
 };
 
@@ -57,6 +57,21 @@ enum ParentListEntry {
     /// Distance to the first null ancestor, or zero for a null/empty list.
     SynthNull(usize),
     Span(Range<u64>),
+}
+
+impl ParentListEntry {
+    fn new(
+        span: Option<Range<u64>>,
+        spec: &UnnestSpec,
+        null_distance: impl FnOnce() -> usize,
+    ) -> Self {
+        match span {
+            Some(span) if !span.is_empty() => Self::Span(span),
+            Some(_) if spec.null_handling.expands_empty() => Self::SynthNull(0),
+            None if spec.null_handling.preserves_nulls() => Self::SynthNull(null_distance()),
+            _ => Self::Drop,
+        }
+    }
 }
 
 /// Resolved Wave-U1 offset/validity layout for surviving parent rows.
@@ -489,14 +504,13 @@ pub(crate) fn eval_unnest_elem_filter(
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<UnnestFinalPlan>> {
     if cu.elem_conjuncts.is_empty() {
-        return build_unnest_final_plan(offsets_plan, elem_rows, None, true);
+        return build_unnest_final_plan(offsets_plan, elem_rows, None, true, cu);
     }
-    let mut cur_elem_rows = elem_rows;
-    let mut elem_arr = if cur_elem_rows.is_empty() || cu.masks.elem_filter_masks.is_empty() {
+    let elem_arr = if elem_rows.is_empty() || cu.masks.elem_filter_masks.is_empty() {
         StructArray::try_new(
             FieldNames::default(),
             Vec::new(),
-            usize::try_from(cur_elem_rows.len()).unwrap_or(0),
+            usize::try_from(elem_rows.len()).unwrap_or(0),
             Validity::NonNullable,
         )?
         .into_array()
@@ -505,7 +519,7 @@ pub(crate) fn eval_unnest_elem_filter(
             execution,
             snapshot,
             &target.elements,
-            &cur_elem_rows,
+            &elem_rows,
             buffers,
             &cu.masks.elem_filter_masks,
             false,
@@ -514,36 +528,15 @@ pub(crate) fn eval_unnest_elem_filter(
         )?
     };
 
-    for conj in &cu.elem_conjuncts {
-        let len = elem_arr.len();
-        if len == 0 {
-            cur_elem_rows = RowSet::empty();
-            break;
-        }
-        let live_eval = ScanProgram::snapshot_dynamic_expr(&conj.eval);
-        let mask = apply_bound_rebound(elem_arr.clone(), &live_eval)?
-            .execute::<BoolArray>(exec_ctx)?
-            .to_mask_fill_null_false(exec_ctx)?;
-        let surv = mask.true_count();
-        if surv == 0 {
-            cur_elem_rows = RowSet::empty();
-            break;
-        }
-        if surv < len {
-            elem_arr = elem_arr.filter(mask.clone())?;
-            cur_elem_rows = cur_elem_rows.intersect_by_rank(&mask);
-        }
-    }
-
+    let (cur_elem_rows, filtered) = filter_elements(elem_rows, elem_arr, cu, exec_ctx)?;
     let cached_filtered_elem = if cur_elem_rows.is_empty()
         || cu.masks.elem_project_masks.is_empty()
         || cu.masks.elem_filter_masks.is_empty()
     {
         None
     } else {
-        Some(materialize_filter_preserving_encodings(elem_arr, exec_ctx)?)
+        Some(materialize_filter_preserving_encodings(filtered, exec_ctx)?)
     };
-
     let keep_synth_nulls = if offsets_plan.has_any_synth_null {
         let raw_elem_dtype = target
             .list_dtype
@@ -560,10 +553,41 @@ pub(crate) fn eval_unnest_elem_filter(
         cur_elem_rows,
         cached_filtered_elem,
         keep_synth_nulls,
+        cu,
     )
 }
 
-/// Intersect ordered disjoint spans with surviving runs in a linear pass.
+/// Apply predicates only to referenced children. Keep the packed values and
+/// their physical positions in lockstep as each conjunct narrows the selection.
+fn filter_elements(
+    mut cur_elem_rows: RowSet,
+    mut elem_arr: ArrayRef,
+    cu: &CompiledUnnest,
+    exec_ctx: &mut ExecutionCtx,
+) -> VortexResult<(RowSet, ArrayRef)> {
+    for conj in &cu.elem_conjuncts {
+        let len = elem_arr.len();
+        if len == 0 {
+            return Ok((RowSet::empty(), elem_arr));
+        }
+        let live_eval = ScanProgram::snapshot_dynamic_expr(&conj.eval);
+        let mask = apply_bound_rebound(elem_arr.clone(), &live_eval)?
+            .execute::<BoolArray>(exec_ctx)?
+            .to_mask_fill_null_false(exec_ctx)?;
+        let surv = mask.true_count();
+        if surv == 0 {
+            return Ok((RowSet::empty(), elem_arr));
+        }
+        if surv < len {
+            elem_arr = elem_arr.filter(mask.clone())?;
+            cur_elem_rows = cur_elem_rows.intersect_by_rank(&mask);
+        }
+    }
+
+    Ok((cur_elem_rows, elem_arr))
+}
+
+/// Map each parent span into the compacted element column.
 /// Reordered or overlapping views gather survivors by their rank in the
 /// deduplicated physical page, preserving each logical occurrence.
 fn build_unnest_final_plan(
@@ -571,6 +595,7 @@ fn build_unnest_final_plan(
     final_elem_rows: RowSet,
     cached_filtered_elem: Option<ArrayRef>,
     keep_synth_nulls: bool,
+    cu: &CompiledUnnest,
 ) -> VortexResult<Option<UnnestFinalPlan>> {
     let parent_ordinals = &offsets_plan.parent_ordinals;
     if parent_ordinals.len() != offsets_plan.entries.len() {
@@ -582,8 +607,9 @@ fn build_unnest_final_plan(
     }
 
     let effective_synth_null = offsets_plan.has_any_synth_null && keep_synth_nulls;
-    let need_gather = !offsets_plan.is_monotonic_disjoint
-        || (effective_synth_null && !final_elem_rows.is_empty());
+    let need_gather = !cu.masks.elem_project_masks.is_empty()
+        && !final_elem_rows.is_empty()
+        && (!offsets_plan.is_monotonic_disjoint || effective_synth_null);
 
     let mut surv_parent_runs: Vec<Range<u64>> = Vec::new();
     let mut ends_u64: Vec<u64> = Vec::with_capacity(parent_ordinals.len());
@@ -593,73 +619,48 @@ fn build_unnest_final_plan(
     let mut gather_valid: BitBufferMut = BitBufferMut::empty();
 
     let mut ancestor_nulls = Vec::new();
-    if !need_gather {
-        let elem_runs = final_elem_rows.to_runs_vec();
-        let mut run_idx = 0usize;
-        for (&p_ord, entry) in parent_ordinals.iter().zip(&offsets_plan.entries) {
-            let k: u64 = match entry {
-                ParentListEntry::Drop => 0,
-                ParentListEntry::SynthNull(distance) => {
-                    if keep_synth_nulls && *distance != 0 {
-                        ancestor_nulls.push((*distance, ends_u64.len()));
-                    }
-                    u64::from(keep_synth_nulls)
+    // Pruning and filtering only remove physical rows. With the whole union
+    // intact, each parent already supplies its exact output count.
+    let ranks = (need_gather || final_elem_rows.len() != offsets_plan.raw_elem_rows.len())
+        .then(|| final_elem_rows.ranks());
+    for (&parent, entry) in parent_ordinals.iter().zip(&offsets_plan.entries) {
+        let count = match entry {
+            ParentListEntry::Drop => continue,
+            ParentListEntry::SynthNull(distance) => {
+                if !keep_synth_nulls {
+                    continue;
                 }
-                ParentListEntry::Span(span) => {
-                    while run_idx < elem_runs.len() && elem_runs[run_idx].end <= span.start {
-                        run_idx += 1;
-                    }
-                    let mut c = 0_u64;
-                    let mut probe = run_idx;
-                    while probe < elem_runs.len() && elem_runs[probe].start < span.end {
-                        let lo = elem_runs[probe].start.max(span.start);
-                        let hi = elem_runs[probe].end.min(span.end);
-                        c += hi.saturating_sub(lo);
-                        if elem_runs[probe].end <= span.end {
-                            run_idx = probe + 1;
+                if *distance != 0 {
+                    ancestor_nulls.push((*distance, ends_u64.len()));
+                }
+                if need_gather {
+                    gather_indices.push(0);
+                    gather_valid.append(false);
+                }
+                1
+            }
+            ParentListEntry::Span(span) => {
+                if let Some(ranks) = &ranks {
+                    let start = ranks.before(span.start);
+                    let end = ranks.before(span.end);
+                    if need_gather {
+                        gather_indices.extend(start..end);
+                        if effective_synth_null {
+                            gather_valid.append_n(true, (end - start) as usize);
                         }
-                        probe += 1;
                     }
-                    c
-                }
-            };
-            if k > 0 {
-                push_coalesced_row(&mut surv_parent_runs, p_ord);
-                cum_rows = cum_rows.saturating_add(k);
-                ends_u64.push(cum_rows);
-            }
-        }
-    } else {
-        let ranks = final_elem_rows.ranks();
-        for (&p_ord, entry) in parent_ordinals.iter().zip(&offsets_plan.entries) {
-            let mut k = 0_u64;
-            match entry {
-                ParentListEntry::Drop => {}
-                ParentListEntry::SynthNull(distance) => {
-                    if keep_synth_nulls {
-                        if *distance != 0 {
-                            ancestor_nulls.push((*distance, ends_u64.len()));
-                        }
-                        k = 1;
-                        gather_indices.push(0);
-                        gather_valid.append(false);
-                    }
-                }
-                ParentListEntry::Span(span) => {
-                    let lo_pos = ranks.before(span.start);
-                    let hi_pos = ranks.before(span.end);
-                    for pos in lo_pos..hi_pos {
-                        k += 1;
-                        gather_indices.push(pos);
-                        gather_valid.append(true);
-                    }
+                    end - start
+                } else {
+                    span.end - span.start
                 }
             }
-            if k > 0 {
-                push_coalesced_row(&mut surv_parent_runs, p_ord);
-                cum_rows = cum_rows.saturating_add(k);
-                ends_u64.push(cum_rows);
-            }
+        };
+        if count != 0 {
+            push_coalesced_row(&mut surv_parent_runs, parent);
+            cum_rows = cum_rows
+                .checked_add(count)
+                .ok_or_else(|| vortex_err!("UNNEST row count overflow"))?;
+            ends_u64.push(cum_rows);
         }
     }
 
@@ -835,8 +836,8 @@ pub(crate) fn execute_unnest_decode(
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<ArrayRef>> {
     let (Some(spec), Some(cu)) = (
-        snapshot.bindings.program.unnest_spec().cloned(),
-        snapshot.bindings.program.compiled_unnest().cloned(),
+        snapshot.bindings.program.unnest_spec(),
+        snapshot.bindings.program.compiled_unnest(),
     ) else {
         vortex_bail!("Internal error: execute_unnest_decode called on non-Unnest ScanProgram");
     };
@@ -894,22 +895,7 @@ pub(crate) fn execute_unnest_decode(
             }
         };
 
-        let mut assembled = match (k_elem_opt, &final_plan.elem_gather_indices) {
-            (None, _) => {
-                ConstantArray::new(Scalar::null(projected_elem_dtype.as_nullable()), n).into_array()
-            }
-            (Some(k_arr), None) => k_arr,
-            (Some(k_arr), Some(indices)) => {
-                materialize_gather_take(&k_arr, indices.clone(), exec_ctx)?
-            }
-        };
-        if spec.null_handling.preserves_nulls() && !assembled.dtype().is_nullable() {
-            assembled = execute_projected_array(
-                assembled.cast(assembled.dtype().as_nullable())?,
-                exec_ctx,
-            )?;
-        }
-        Some(assembled)
+        Some(final_plan.assemble_elements(k_elem_opt, &projected_elem_dtype, spec, exec_ctx)?)
     };
 
     // 2. Decode surviving sibling parent columns (`P` rows) and wrap in `RunEndArray` (`N` rows)!
@@ -929,31 +915,83 @@ pub(crate) fn execute_unnest_decode(
         )?)
     };
 
-    // 3. Assemble the virtual-row `StructArray` of length `N` (with `RunEnd` on every sibling parent column!).
-    let virtual_row = VirtualRows {
-        ends: &final_plan.ends_arr,
-        len: n,
-        ancestor_nulls: &final_plan.ancestor_nulls,
-    }
-    .assemble(
+    final_plan.finish(
         parent_struct_opt,
         elem_col_opt,
-        cu.masks.virtual_input.as_ref(),
-        spec.list_path.parts(),
-        exec_ctx,
-    )?;
-
-    // 4. Apply `post_filter` (preserving `RunEndArray` on parent columns) + `projection`.
-    let parent_base = snapshot.row_idx_base(&execution.morsel);
-    finish_unnest_virtual_row(
-        virtual_row,
-        &final_plan.ends_arr,
-        &final_plan.surviving_parent_rows,
-        parent_base,
-        &spec,
+        snapshot.row_idx_base(&execution.morsel),
         snapshot,
         exec_ctx,
     )
+}
+
+impl UnnestFinalPlan {
+    fn assemble_elements(
+        &self,
+        elements: Option<ArrayRef>,
+        dtype: &DType,
+        spec: &UnnestSpec,
+        exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef> {
+        let mut assembled = match (elements, &self.elem_gather_indices) {
+            (None, _) => {
+                ConstantArray::new(Scalar::null(dtype.as_nullable()), self.total_unnested_rows)
+                    .into_array()
+            }
+            (Some(k_arr), None) => k_arr,
+            (Some(k_arr), Some(indices)) => {
+                materialize_gather_take(&k_arr, indices.clone(), exec_ctx)?
+            }
+        };
+        if spec.null_handling.preserves_nulls() && !assembled.dtype().is_nullable() {
+            assembled = execute_projected_array(
+                assembled.cast(assembled.dtype().as_nullable())?,
+                exec_ctx,
+            )?;
+        }
+        Ok(assembled)
+    }
+
+    fn finish(
+        &self,
+        parent_struct_opt: Option<ArrayRef>,
+        elem_col_opt: Option<ArrayRef>,
+        parent_base: u64,
+        snapshot: &ComputeSnapshot,
+        exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<ArrayRef>> {
+        let spec = snapshot
+            .bindings
+            .program
+            .unnest_spec()
+            .ok_or_else(|| vortex_err!("Missing UNNEST spec"))?;
+        let cu = snapshot
+            .bindings
+            .program
+            .compiled_unnest()
+            .ok_or_else(|| vortex_err!("Missing compiled UNNEST"))?;
+        let virtual_row = VirtualRows {
+            ends: &self.ends_arr,
+            len: self.total_unnested_rows,
+            ancestor_nulls: &self.ancestor_nulls,
+        }
+        .assemble(
+            parent_struct_opt,
+            elem_col_opt,
+            cu.masks.virtual_input.as_ref(),
+            spec.list_path.parts(),
+            exec_ctx,
+        )?;
+
+        finish_unnest_virtual_row(
+            virtual_row,
+            &self.ends_arr,
+            &self.surviving_parent_rows,
+            parent_base,
+            spec,
+            snapshot,
+            exec_ctx,
+        )
+    }
 }
 
 fn project_cached_elem_to_masks(
@@ -1598,8 +1636,8 @@ pub(crate) fn execute_unnest_on_decoded_batch(
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<ArrayRef>> {
     let (Some(spec), Some(cu)) = (
-        snapshot.bindings.program.unnest_spec().cloned(),
-        snapshot.bindings.program.compiled_unnest().cloned(),
+        snapshot.bindings.program.unnest_spec(),
+        snapshot.bindings.program.compiled_unnest(),
     ) else {
         vortex_bail!(
             "Internal error: execute_unnest_on_decoded_batch called on non-Unnest ScanProgram"
@@ -1619,202 +1657,124 @@ pub(crate) fn execute_unnest_on_decoded_batch(
         list_arr.execute_until::<NonLazyListLike>(exec_ctx)?
     };
 
-    let (elements, spans, list_valid_mask) =
-        if let Some(list) = list_resolved.as_opt::<vortex_array::arrays::List>() {
-            let elems = list.elements().clone();
-            let offs = list
-                .offsets()
-                .cast(DType::Primitive(PType::U64, Nullability::NonNullable))?
-                .execute::<PrimitiveArray>(exec_ctx)?;
-            let s = offs.as_slice::<u64>();
-            let mut spans = Vec::with_capacity(m);
-            for i in 0..m {
-                let a = usize::try_from(s[i]).unwrap_or(0);
-                let b = usize::try_from(s[i + 1]).unwrap_or(a);
-                spans.push(a..b);
-            }
-            let vm = list.validity()?.execute_mask(m, exec_ctx)?;
-            (elems, spans, vm)
-        } else if let Some(view) = list_resolved.as_opt::<vortex_array::arrays::ListView>() {
-            let elems = view.elements().clone();
-            let offs = view
-                .offsets()
-                .cast(DType::Primitive(PType::U64, Nullability::NonNullable))?
-                .execute::<PrimitiveArray>(exec_ctx)?;
-            let sizes = view
-                .sizes()
-                .cast(DType::Primitive(PType::U64, Nullability::NonNullable))?
-                .execute::<PrimitiveArray>(exec_ctx)?;
-            let o_slice = offs.as_slice::<u64>();
-            let z_slice = sizes.as_slice::<u64>();
-            let mut spans = Vec::with_capacity(m);
-            for i in 0..m {
-                let a = usize::try_from(o_slice[i]).unwrap_or(0);
-                let len = usize::try_from(z_slice[i]).unwrap_or(0);
-                spans.push(a..a.saturating_add(len));
-            }
-            let vm = view.validity()?.execute_mask(m, exec_ctx)?;
-            (elems, spans, vm)
-        } else if let Some(fsl) = list_resolved.as_opt::<vortex_array::arrays::FixedSizeList>() {
-            let elems = fsl.elements().clone();
-            let stride = fsl.list_size() as usize;
-            let mut spans = Vec::with_capacity(m);
-            for i in 0..m {
-                let a = i.saturating_mul(stride);
-                spans.push(a..a.saturating_add(stride));
-            }
-            let vm = fsl.validity()?.execute_mask(m, exec_ctx)?;
-            (elems, spans, vm)
-        } else {
-            vortex_bail!(
-                "Emit::Unnest expected List, ListView, or FixedSizeList at {}, got {}",
-                spec.list_path,
-                list_resolved.encoding_id()
+    // Decoded metadata is packed even when physical parent rows have gaps.
+    let list_valid = list_resolved.validity()?.execute_mask(m, exec_ctx)?;
+    let validity = match &ancestor_valid_bits {
+        Some(ancestors) => Some(ancestors & &list_valid.to_bit_buffer()),
+        None => (!list_valid.all_true()).then(|| list_valid.to_bit_buffer()),
+    };
+    let mut entries = Vec::with_capacity(m);
+    let mut push = |_: u64, span: Option<Range<u64>>| {
+        entries.push(ParentListEntry::new(span, spec, || 0));
+    };
+    let elements = if let Some(fsl) = list_resolved.as_opt::<vortex_array::arrays::FixedSizeList>()
+    {
+        let width = u64::from(fsl.list_size());
+        for i in 0..m {
+            let start = i as u64 * width;
+            push(
+                i as u64,
+                validity
+                    .as_ref()
+                    .is_none_or(|v| v.value(i))
+                    .then_some(start..start + width),
             );
-        };
-
-    let elem_pass_mask: Option<Mask> = if !cu.elem_conjuncts.is_empty() && !elements.is_empty() {
-        let mut combined: Option<BitBuffer> = None;
-        for conj in &cu.elem_conjuncts {
-            let live_eval = ScanProgram::snapshot_dynamic_expr(&conj.eval);
-            let cm = apply_bound_rebound(elements.clone(), &live_eval)?
-                .execute::<BoolArray>(exec_ctx)?
-                .to_mask_fill_null_false(exec_ctx)?;
-            if cm.true_count() == 0 {
-                combined = Some(BitBuffer::new_unset(elements.len()));
-                break;
-            }
-            let bits = cm.to_bit_buffer();
-            combined = Some(match combined {
-                Some(prev) => &prev & &bits,
-                None => bits,
-            });
         }
-        combined.map(Mask::from_buffer)
+        fsl.elements()
     } else {
-        None
-    };
-
-    let keep_synth_nulls = if spec.null_handling.preserves_nulls() {
-        synth_null_passes_elem_filter(elements.dtype(), &cu.elem_conjuncts, exec_ctx)?
-    } else {
-        false
-    };
-
-    let mut parent_keep = BitBufferMut::with_capacity(m);
-    let mut ends_u64: Vec<u64> = Vec::with_capacity(m);
-    let mut cum_rows = 0_u64;
-    let mut gather_indices: BufferMut<u64> = BufferMut::empty();
-    let mut gather_valid: BitBufferMut = BitBufferMut::empty();
-    let mut has_any_synth_null = false;
-
-    for (i, span) in spans.iter().enumerate() {
-        let is_valid =
-            ancestor_valid_bits.as_ref().is_none_or(|b| b.value(i)) && list_valid_mask.value(i);
-        let mut k = 0_u64;
-        if !is_valid {
-            if spec.null_handling.preserves_nulls() && keep_synth_nulls {
-                k = 1;
-                has_any_synth_null = true;
-                gather_indices.push(0);
-                gather_valid.append(false);
-            }
-        } else if span.is_empty() {
-            if spec.null_handling.expands_empty() && keep_synth_nulls {
-                k = 1;
-                has_any_synth_null = true;
-                gather_indices.push(0);
-                gather_valid.append(false);
-            }
-        } else {
-            let hi = span.end.min(elements.len());
-            for e_idx in span.start..hi {
-                let pass = elem_pass_mask.as_ref().is_none_or(|em| em.value(e_idx));
-                if pass {
-                    k += 1;
-                    gather_indices.push(e_idx as u64);
-                    gather_valid.append(true);
-                }
-            }
-        }
-        if k > 0 {
-            parent_keep.append(true);
-            cum_rows += k;
-            ends_u64.push(cum_rows);
-        } else {
-            parent_keep.append(false);
-        }
-    }
-
-    if cum_rows == 0 {
-        return Ok(None);
-    }
-    let total_len = usize::try_from(cum_rows)
-        .map_err(|_| vortex_err!("unnested row count {cum_rows} exceeds usize"))?;
-    let ends_arr = build_ends_array(&ends_u64, cum_rows);
-    let parent_keep_mask = Mask::from_buffer(parent_keep.freeze());
-    let surviving_parent_rows = parent_rows.intersect_by_rank(&parent_keep_mask);
-
-    let elem_col_opt = if cu.masks.elem_project_masks.is_empty() {
-        None
-    } else {
-        let mut assembled = if elements.is_empty() {
-            ConstantArray::new(Scalar::null(elements.dtype().as_nullable()), total_len).into_array()
-        } else {
-            let validity = if has_any_synth_null {
-                Validity::from(gather_valid.freeze())
+        let (elements, offsets, sizes) =
+            if let Some(list) = list_resolved.as_opt::<vortex_array::arrays::List>() {
+                (list.elements(), list.offsets(), None)
+            } else if let Some(view) = list_resolved.as_opt::<vortex_array::arrays::ListView>() {
+                (view.elements(), view.offsets(), Some(view.sizes()))
             } else {
-                Validity::NonNullable
+                vortex_bail!(
+                    "Expected list at {}, got {}",
+                    spec.list_path,
+                    list_resolved.encoding_id()
+                );
             };
-            let idx_arr = PrimitiveArray::new(gather_indices.freeze(), validity).into_array();
-            materialize_gather_take(&elements, idx_arr, exec_ctx)?
-        };
-        if spec.null_handling.preserves_nulls() && !assembled.dtype().is_nullable() {
-            assembled = execute_projected_array(
-                assembled.cast(assembled.dtype().as_nullable())?,
-                exec_ctx,
-            )?;
+        ListSelection {
+            parents: RowSet::from_range(0..m as u64),
+            offsets: RowSet::from_range(0..offsets.len() as u64),
         }
-        Some(assembled)
+        .for_each_span(
+            offsets,
+            sizes,
+            validity.as_ref(),
+            elements.len() as u64,
+            exec_ctx,
+            push,
+        )?;
+        elements
     };
+    let mut ordinals = Vec::with_capacity(m);
+    parent_rows.visit_runs(|run| ordinals.extend(run));
+    let offsets = UnnestOffsetsPlan::from_entries(parent_rows.clone(), ordinals, entries);
+
+    let keep_synth_nulls = offsets.has_any_synth_null
+        && synth_null_passes_elem_filter(elements.dtype(), &cu.elem_conjuncts, exec_ctx)?;
+    let rows = &offsets.raw_elem_rows;
+    let project = !cu.masks.elem_project_masks.is_empty();
+    let (rows, selected) = if rows.is_empty() || (!project && cu.elem_conjuncts.is_empty()) {
+        (rows.clone(), None)
+    } else {
+        let selected = select_elements(elements, rows)?;
+        let (rows, filtered) = filter_elements(rows.clone(), selected, cu, exec_ctx)?;
+        let selected = if project && !rows.is_empty() {
+            Some(materialize_filter_preserving_encodings(filtered, exec_ctx)?)
+        } else {
+            None
+        };
+        (rows, selected)
+    };
+    let Some(plan) = build_unnest_final_plan(&offsets, rows, None, keep_synth_nulls, cu)? else {
+        return Ok(None);
+    };
+    let element = project
+        .then(|| plan.assemble_elements(selected, elements.dtype(), spec, exec_ctx))
+        .transpose()?;
 
     // With no projected siblings the decoded path still owns the validity
     // of nullable structs along the list path.
     let need_ancestors =
-        has_any_synth_null && ancestor_valid_bits.is_some() && cu.masks.virtual_input.is_some();
-    let parent_struct_opt = if cu.masks.parent_masks.is_empty() && !need_ancestors {
+        keep_synth_nulls && ancestor_valid_bits.is_some() && cu.masks.virtual_input.is_some();
+    let parent = if cu.masks.parent_masks.is_empty() && !need_ancestors {
         None
+    } else if plan.surviving_parent_rows.len() == parent_rows.len() {
+        Some(decoded)
     } else {
-        let filtered_parent = if parent_keep_mask.all_true() {
-            decoded
-        } else {
-            materialize_filter_preserving_encodings(decoded.filter(parent_keep_mask)?, exec_ctx)?
-        };
-        Some(filtered_parent)
+        let mask = subset_positional_mask(parent_rows, &plan.surviving_parent_rows);
+        Some(materialize_filter_preserving_encodings(
+            decoded.filter(mask)?,
+            exec_ctx,
+        )?)
     };
+    plan.finish(parent, element, parent_base, snapshot, exec_ctx)
+}
 
-    let virtual_row = VirtualRows {
-        ends: &ends_arr,
-        len: total_len,
-        ancestor_nulls: &[],
+/// Compact the physical union before filtering or replaying list views.
+/// Bound sparse selection storage by the smaller of the index and mask sizes.
+fn select_elements(elements: &ArrayRef, rows: &RowSet) -> VortexResult<ArrayRef> {
+    let span = rows
+        .bounds()
+        .ok_or_else(|| vortex_err!("Missing UNNEST elements"))?;
+    let width = span.end - span.start;
+    if width == rows.len() {
+        return elements.slice(span.start as usize..span.end as usize);
     }
-    .assemble(
-        parent_struct_opt,
-        elem_col_opt,
-        cu.masks.virtual_input.as_ref(),
-        spec.list_path.parts(),
-        exec_ctx,
-    )?;
-
-    finish_unnest_virtual_row(
-        virtual_row,
-        &ends_arr,
-        &surviving_parent_rows,
-        parent_base,
-        &spec,
-        snapshot,
-        exec_ctx,
-    )
+    if rows.len() <= width / u64::from(u64::BITS) {
+        let mut indices = BufferMut::with_capacity(rows.len() as usize);
+        rows.visit_runs(|run| indices.extend(run));
+        return elements
+            .take(PrimitiveArray::new(indices.freeze(), Validity::NonNullable).into_array());
+    }
+    let mask = rows
+        .slice_to_mask(span.clone())
+        .ok_or_else(|| vortex_err!("Missing UNNEST selection"))?;
+    elements
+        .slice(span.start as usize..span.end as usize)?
+        .filter(mask)
 }
 
 fn extract_list_array_and_ancestor_validity(
@@ -1843,9 +1803,6 @@ fn extract_list_array_and_ancestor_validity(
     }
     Ok((cur, valid_bits))
 }
-
-// Unused ColMask helper suppression guard: keep module self-contained.
-const _: Option<fn() -> ColMask> = None;
 
 #[cfg(test)]
 mod tests;

@@ -1,11 +1,24 @@
 //! Rank in a compacted column. Gaps in the physical selection have zero
 //! width in the result, including gaps between overlapping list views.
 
-use super::RowSet;
+use vortex_buffer::BitBuffer;
 use vortex_mask::Mask;
 
-/// Each entry records the exclusive physical and packed ends of a run.
-pub(crate) struct RowRanks(Vec<(u64, u64)>);
+use super::RowSet;
+
+// One cumulative count per cache line of bits. A fragmented filter must not
+// expand into one pair of u64s per surviving run.
+const BLOCK: usize = 512;
+
+pub(crate) enum RowRanks {
+    /// Exclusive physical and packed ends of each run.
+    Runs(Vec<(u64, u64)>),
+    Bitmap {
+        base: u64,
+        bits: BitBuffer,
+        prefix: Vec<u64>,
+    },
+}
 
 impl RowSet {
     /// Restrict the selected rows by a mask in packed row order.
@@ -51,15 +64,26 @@ impl RowSet {
 
     pub(crate) fn ranks(&self) -> RowRanks {
         let mut count = 0;
-        RowRanks(
-            self.to_runs_vec()
-                .into_iter()
-                .map(|run| {
-                    count += run.end - run.start;
-                    (run.end, count)
-                })
-                .collect(),
-        )
+        if let Self::Bitmap { base, mask } = self {
+            let bits = mask.to_bit_buffer();
+            let mut prefix = Vec::with_capacity(bits.len() / BLOCK + 1);
+            prefix.push(0);
+            for end in (BLOCK..=bits.len()).step_by(BLOCK) {
+                count += bits.count_range(end - BLOCK, end) as u64;
+                prefix.push(count);
+            }
+            return RowRanks::Bitmap {
+                base: *base,
+                bits,
+                prefix,
+            };
+        }
+        let mut runs = Vec::new();
+        self.visit_runs(|run| {
+            count += run.end - run.start;
+            runs.push((run.end, count));
+        });
+        RowRanks::Runs(runs)
     }
 }
 
@@ -67,9 +91,17 @@ impl RowRanks {
     /// Number of selected positions strictly below a physical boundary.
     /// The packed image of [a,b) is rank(a)..rank(b), even after filtering.
     pub(crate) fn before(&self, boundary: u64) -> u64 {
-        let index = self.0.partition_point(|&(end, _)| end <= boundary);
-        let prefix = if index == 0 { 0 } else { self.0[index - 1].1 };
-        match self.0.get(index) {
+        let runs = match self {
+            Self::Bitmap { base, bits, prefix } => {
+                let end = boundary.saturating_sub(*base).min(bits.len() as u64) as usize;
+                let block = end / BLOCK;
+                return prefix[block] + bits.count_range(block * BLOCK, end) as u64;
+            }
+            Self::Runs(runs) => runs,
+        };
+        let index = runs.partition_point(|&(end, _)| end <= boundary);
+        let prefix = if index == 0 { 0 } else { runs[index - 1].1 };
+        match runs.get(index) {
             None => prefix,
             Some(&(end, count)) => prefix.max(count.saturating_sub(end - boundary)),
         }
@@ -80,6 +112,20 @@ impl RowRanks {
 mod tests {
     use super::*;
     use vortex_buffer::BitBuffer;
+
+    #[test]
+    fn fragmented_mask_ranks_match_physical_positions() {
+        let mask = Mask::from_iter((0..1050).map(|i| i % 3 == 1));
+        for len in [BLOCK - 1, BLOCK, BLOCK * 2 + 1] {
+            let rows = RowSet::from_mask(17, mask.slice(5..5 + len));
+            let ranks = rows.ranks();
+            let mut count = 0;
+            for i in 0..len as u64 + 25 {
+                assert_eq!(ranks.before(i), count);
+                count += u64::from(rows.contains(i));
+            }
+        }
+    }
 
     #[test]
     fn every_boundary_matches_compaction_including_gaps() {

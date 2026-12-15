@@ -1,3 +1,4 @@
+mod decoded;
 mod differential;
 
 use std::sync::Arc;
