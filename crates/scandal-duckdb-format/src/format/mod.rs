@@ -15,7 +15,7 @@ use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use scandal::compile::{CompiledConjunct, EvidenceEvaluator};
 use scandal::format::ExpandedFile;
-use scandal::format::{ExpansionRequest, FileFormat, ZoneAnswerCache, ZoneAnswers, ZoneGrain};
+use scandal::format::{ExpansionRequest, FileFormat};
 use scandal::io::{ObjectId, ObjectSpec};
 use scandal::plan::LazyNode;
 use scandal::plan::{AggRequest, IoCx, MetadataRequest, ValueBound, ZoneSource};
@@ -95,8 +95,6 @@ pub struct DuckDbFile {
     live_rows: u64,
     /// Rows across every `RowGroup`, deleted tuples included.
     physical_rows: u64,
-    /// Zone answers already computed, shared by clones.
-    zone_answers: Arc<ZoneAnswerCache>,
 }
 
 impl DuckDbFile {
@@ -151,7 +149,6 @@ impl DuckDbFile {
             lazy_row_groups,
             live_rows,
             physical_rows,
-            zone_answers: Arc::default(),
         }
     }
 
@@ -250,17 +247,6 @@ impl LazyNode for DuckDbFile {
         self.metadata_partial(&MetadataRequest::Bound(request.clone()))
     }
 
-    fn zone_aggregates(
-        &self,
-        requests: &[MetadataRequest],
-        grain: ZoneGrain,
-    ) -> Option<ZoneAnswers> {
-        let col = MetadataRequest::shared_physical_field(requests, self.dtype())?;
-        // Every grain is the `RowGroup`: DuckDB keeps no finer statistics.
-        self.zone_answers
-            .get_or_answer(requests, grain, || self.answer_zones(col, requests))
-    }
-
     /// Plans the table's surviving `RowGroup`s, each one zone of evidence with its deletes
     /// applied. Neither needs nor tuning change anything: a `RowGroup` is already the unit DuckDB
     /// addresses, orders and keeps statistics for, so every layout a request asks for is the same
@@ -303,16 +289,14 @@ impl DuckDbFile {
         .with_lazy_row_groups(self.lazy_row_groups);
         if !request.allows_open_pruning() {
             // Row addresses span the whole table, so nothing is pruned at open time.
-            return Ok(ExpandedFile::new(builder.build()?)
-                .with_file_zones(request, || Arc::new(self.clone())));
+            return Ok(ExpandedFile::new(builder.build()?));
         }
         let (surviving, static_zones_pruned, dynamic_zones_pruned) =
             self.surviving_row_groups(request, ctx);
-        let plan = ExpandedFile {
+        Ok(ExpandedFile {
             static_zones_pruned,
             dynamic_zones_pruned,
             plan: builder.with_surviving_row_groups(surviving).build()?,
-        };
-        Ok(plan.with_file_zones(request, || Arc::new(self.clone())))
+        })
     }
 }

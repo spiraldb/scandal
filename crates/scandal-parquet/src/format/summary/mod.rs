@@ -11,7 +11,18 @@ use vortex_array::scalar::Scalar;
 use vortex_session::VortexSession;
 
 use super::ParquetFile;
-use super::zones::known_counts;
+use scandal::compile::ZoneStats;
+use vortex_array::dtype::DType;
+
+fn known_counts(mut stats: ZoneStats, dtype: &DType) -> ZoneStats {
+    if !dtype.is_nullable() {
+        stats.null_count.get_or_insert(0);
+    }
+    if !dtype.is_float() {
+        stats.nan_count.get_or_insert(0);
+    }
+    stats
+}
 use crate::{ParquetSchemaMap, ParquetStatsExtractor};
 
 impl ParquetFile {

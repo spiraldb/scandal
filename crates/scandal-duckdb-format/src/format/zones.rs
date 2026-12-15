@@ -1,16 +1,12 @@
 //! A column's `RowGroup` zones, described from each `RowGroup`'s `BaseStatistics`.
 
-use scandal::format::{FileZone, ZoneAnswers};
+use scandal::compile::ZoneStats;
 use scandal::plan::{FieldId, MetadataRequest};
-use vortex_array::IntoArray;
 use vortex_array::aggregate_fn::fns::count::Count;
 use vortex_array::aggregate_fn::fns::nan_count::NanCount;
 use vortex_array::aggregate_fn::fns::null_count::NullCount;
-use vortex_array::arrays::ConstantArray;
-use vortex_array::builders::builder_with_capacity_in;
-use vortex_array::dtype::{DType, Nullability};
+use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
-use vortex_buffer::BufferAllocatorRef;
 
 use super::DuckDbFile;
 use crate::catalog::DuckDbStatsVecExt;
@@ -18,7 +14,8 @@ use crate::types::DuckDbStats;
 
 /// One `RowGroup` as a zone.
 pub(super) struct RowGroupZone {
-    zone: FileZone,
+    row_count: u64,
+    stats: ZoneStats,
     has_deletes: bool,
     /// Every row, deleted or not, is null.
     all_null: bool,
@@ -34,9 +31,11 @@ impl RowGroupZone {
         if self.has_deletes {
             let func = request;
             if func.is::<NullCount>() || func.is::<NanCount>() {
-                return self.zone.answer(request, dtype).filter(|n| {
-                    n.as_primitive_opt().and_then(|p| p.typed_value::<u64>()) == Some(0)
-                });
+                return request
+                    .metadata_partial(Some(&self.stats), self.row_count, Some(dtype))
+                    .filter(|n| {
+                        n.as_primitive_opt().and_then(|p| p.typed_value::<u64>()) == Some(0)
+                    });
             }
             if func.is::<Count>() {
                 return None;
@@ -46,7 +45,7 @@ impl RowGroupZone {
             // Nothing to bound: null, as `Min` and `Max` answer over an all-null zone.
             return Some(Scalar::null(dtype.as_nullable()));
         }
-        self.zone.answer(request, dtype)
+        request.metadata_partial(Some(&self.stats), self.row_count, Some(dtype))
     }
 }
 
@@ -81,57 +80,13 @@ impl DuckDbFile {
                     &column.vortex_dtype,
                     has_deletes,
                 )?;
-                let zone = FileZone {
+                Some(RowGroupZone {
                     row_count: rg.tuple_count,
                     stats,
-                    sorted_descending: None,
-                };
-                Some(RowGroupZone {
-                    zone,
                     has_deletes,
                     all_null,
                 })
             })
             .collect()
-    }
-
-    /// Answers `requests` on column `col`, one row per `RowGroup`. A table keeps few
-    /// `RowGroup`s (`122,880` rows each), so the table is built zone by zone from scalars.
-    pub(super) fn answer_zones(
-        &self,
-        col: FieldId,
-        requests: &[MetadataRequest],
-    ) -> Option<ZoneAnswers> {
-        let dtype = self.column_dtype(col)?;
-        let zones = self.row_group_zones(col)?;
-        let columns = requests
-            .iter()
-            .map(|request| {
-                // An aggregate with no result over this input proves nothing.
-                let Some(return_dtype) = request.return_dtype().map(|dt| dt.as_nullable()) else {
-                    let unknown = Scalar::null(DType::Bool(Nullability::Nullable));
-                    return Some(ConstantArray::new(unknown, zones.len()).into_array());
-                };
-                let mut builder = builder_with_capacity_in(
-                    &return_dtype,
-                    zones.len(),
-                    BufferAllocatorRef::static_ref(),
-                );
-                for zone in &zones {
-                    match zone.answer(request, dtype) {
-                        Some(value) => builder
-                            .append_scalar(&value.cast(&return_dtype).ok()?)
-                            .ok()?,
-                        None => builder.append_null(),
-                    }
-                }
-                Some(builder.finish())
-            })
-            .collect::<Option<Vec<_>>>()?;
-        Some(ZoneAnswers {
-            zone_row_counts: zones.iter().map(|z| z.zone.row_count).collect(),
-            columns,
-            fine: false,
-        })
     }
 }

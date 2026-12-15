@@ -1,20 +1,19 @@
 //! [`DuckDbFormat`] against DuckDB-written files: plans match the bridge path row for row,
 //! pruning drops `RowGroup`s, and statistics answers match brute force over the scanned rows.
 
-use scandal::format::{ScanRequirements, ZoneGrain};
 use scandal::plan::{
-    self, AggRequest, AggregateEmptyOptions, AggregateFnRef, AggregateFnVTableExt, CompareOperator,
-    FieldPath, MetadataRequest, NumericalAggregateOpts, ValueBound, bound,
+    AggRequest, AggregateEmptyOptions, AggregateFnRef, AggregateFnVTableExt, FieldPath,
+    MetadataRequest, NumericalAggregateOpts, ValueBound, bound,
 };
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::fns::count::Count;
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::min::Min;
 use vortex_array::aggregate_fn::fns::null_count::NullCount;
-use vortex_array::dtype::{DType, Nullability, PType};
+use vortex_array::dtype::DType;
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
-use vortex_error::{VortexResult, vortex_err};
+use vortex_error::VortexResult;
 
 use crate::DuckDbSession;
 
@@ -69,66 +68,6 @@ fn plans_return_the_bridge_rows_filtered_and_unfiltered() -> VortexResult<()> {
             assert_eq!(rows.next(), None, "{table} with {filter:?}");
         }
     }
-    Ok(())
-}
-
-#[test]
-fn open_time_pruning_skips_row_groups() -> VortexResult<()> {
-    let fixture = Fixture::new()?;
-    let metadata = fixture.open("deleted")?;
-    let dt = metadata.dtype().clone();
-    let zones = metadata
-        .zone_aggregates(
-            &[agg(&dt, "id", Min.bind(NumericalAggregateOpts::default()))?],
-            ZoneGrain::Finest,
-        )
-        .ok_or_else(|| vortex_err!("no zones"))?;
-    assert!(zones.zone_count() >= 3, "fixture needs several row groups");
-    let last_zone_rows = *zones
-        .zone_row_counts
-        .last()
-        .ok_or_else(|| vortex_err!("no zones"))?;
-
-    let base_request = build_request(
-        &dt,
-        Some(bound::gt_eq(col(&dt, "id"), bound::lit(250_000_i64))),
-    )?;
-    let request =
-        base_request.for_expansion(scandal::compile::EvidenceEvaluator::default_session());
-    let (plan, dynamic) = fixture.plan("deleted", &request)?;
-    assert_eq!(
-        plan.row_domain().estimated_rows(),
-        last_zone_rows,
-        "only the last row group survives"
-    );
-    assert_eq!(dynamic, 0, "static conjuncts prune statically");
-
-    // The same conjunct arriving as a dynamic filter counts every zone it prunes.
-    let filter = plan::dynamic(
-        CompareOperator::Gte,
-        || Scalar::from(250_000_i64).into_value(),
-        DType::Primitive(PType::I64, Nullability::NonNullable),
-        true,
-        plan::col("id"),
-    )
-    .bind(&dt)?;
-    let dynamic_request = build_request(&dt, Some(filter))?
-        .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
-    let (plan, dynamic) = fixture.plan("deleted", &dynamic_request)?;
-    assert_eq!(plan.row_domain().estimated_rows(), last_zone_rows);
-    assert_eq!(dynamic, u64::try_from(zones.zone_count() - 1).unwrap_or(0));
-
-    // Row addresses cover the whole table, so nothing is pruned.
-    let addressed = base_request.with_requirements(ScanRequirements {
-        row_address: true,
-        ..ScanRequirements::default()
-    });
-    let addressed = addressed.for_expansion(scandal::compile::EvidenceEvaluator::default_session());
-    let (plan, _) = fixture.plan("deleted", &addressed)?;
-    assert_eq!(
-        plan.row_domain().estimated_rows(),
-        zones.zone_row_counts.iter().sum::<u64>()
-    );
     Ok(())
 }
 
@@ -231,11 +170,11 @@ impl Stat {
 }
 
 #[test]
-fn summarize_and_zone_aggregates_match_brute_force() -> VortexResult<()> {
+fn summarize_matches_brute_force() -> VortexResult<()> {
     let fixture = Fixture::new()?;
     let dt = fixture.open("plain")?.dtype().clone();
     let session = DuckDbSession::new();
-    let mut ctx = session.create_execution_ctx();
+    let _ctx = session.create_execution_ctx();
     for table in ["plain", "deleted"] {
         let metadata = fixture.open(table)?;
         let rows = fixture.scan(fixture.bridge_plan(table)?, build_request(&dt, None)?)?;
@@ -267,34 +206,6 @@ fn summarize_and_zone_aggregates_match_brute_force() -> VortexResult<()> {
                     exact,
                     &what,
                 );
-            }
-            let only: Vec<MetadataRequest> = requests.iter().map(|(r, _)| r.clone()).collect();
-            let zones = metadata
-                .zone_aggregates(&only, ZoneGrain::Finest)
-                .ok_or_else(|| vortex_err!("{table}.{column}: no zone answers"))?;
-            // Zones address physical rows, deleted ones included: a row's `id` is its position.
-            assert_eq!(
-                zones.zone_row_counts.iter().sum::<u64>(),
-                ROWS.unsigned_abs()
-            );
-            for (zone, range) in zones.row_ranges().enumerate() {
-                let zone_values: Vec<Option<i64>> = rows
-                    .iter()
-                    .filter(|row| row[0].is_some_and(|id| range.contains(&id.unsigned_abs())))
-                    .map(|row| row[c])
-                    .collect();
-                let zone_values = zone_values.as_slice();
-                for (i, (_, stat)) in requests.iter().enumerate() {
-                    let answer = zones.column(i)?.execute_scalar(zone, &mut ctx)?;
-                    // A null extremum or bound is a proven answer only over an all-null zone.
-                    let all_null = zone_values.iter().all(Option::is_none);
-                    let answer = (!answer.is_null()
-                        || (all_null
-                            && matches!(stat, Stat::Min | Stat::Max | Stat::Lower | Stat::Upper)))
-                    .then_some(answer);
-                    let what = format!("{table}.{column} zone {zone}");
-                    stat.check(answer.as_ref(), zone_values, exact, &what);
-                }
             }
         }
     }

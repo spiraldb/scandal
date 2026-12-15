@@ -16,10 +16,10 @@ use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use rustc_hash::FxHashMap;
 use scandal::compile::ZoneStats;
-use scandal::format::{ExpansionRequest, FileFormat, ZoneAnswers, ZoneGrain};
+use scandal::format::{ExpansionRequest, FileFormat};
 use scandal::io::ObjectSpec;
 use scandal::plan::LazyNode;
-use scandal::plan::{AggRequest, FieldId, IoCx, MetadataRequest, Plan, RowSet, ValueBound};
+use scandal::plan::{AggRequest, FieldId, IoCx, Plan, RowSet, ValueBound};
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_bail};
@@ -194,11 +194,6 @@ impl IcebergDataFile {
         }
         Ok(pruned.is_some())
     }
-
-    /// The manifest's answers to `requests` as one zone covering the file.
-    pub(crate) fn manifest_zone(&self, requests: &[MetadataRequest]) -> Option<ZoneAnswers> {
-        self.bounds.zone(requests, self.deletes.is_some())
-    }
 }
 
 impl LazyNode for IcebergDataFile {
@@ -253,22 +248,6 @@ impl LazyNode for IcebergDataFile {
         self.inner.get().is_some_and(|inner| {
             inner.dtype() == self.dtype() && inner.has_membership_index(column)
         })
-    }
-
-    /// Zones come from the inner file once a plan has opened it, and only without deletes: its
-    /// statistics describe rows the deletes may remove.
-    fn zone_aggregates(
-        &self,
-        requests: &[MetadataRequest],
-        grain: ZoneGrain,
-    ) -> Option<ZoneAnswers> {
-        if self.deletes.is_some() {
-            return None;
-        }
-        self.inner
-            .get()
-            .filter(|file| file.dtype() == self.dtype())?
-            .zone_aggregates(requests, grain)
     }
 
     fn expand<'a>(

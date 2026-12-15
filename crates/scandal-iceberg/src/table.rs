@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
-use scandal::format::{ExpansionRequest, PlanPart, ZoneAnswers, ZoneGrain};
-use scandal::plan::{AggRequest, FieldId, IoCx, LazyNode, MetadataRequest, Plan, ValueBound};
+use scandal::format::{ExpansionRequest, PlanPart};
+use scandal::plan::{AggRequest, FieldId, IoCx, LazyNode, Plan, ValueBound};
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
@@ -19,7 +19,7 @@ pub(crate) const EXPAND_CONCURRENCY: usize = 16;
 /// An Iceberg table of the data files its manifests list, all of type `dtype`.
 ///
 /// It answers from the manifests alone: whole-table aggregates combine the files', and its
-/// zones at [`ZoneGrain::Reorderable`] are its files, each answered from its manifest bounds.
+/// zones are its files, each answered from its manifest bounds.
 /// Its rows are one domain, each file at the prefix sum of the manifests' record counts, and a
 /// host addresses them through [`LazyNode::expand_parts`] or [`LazyNode::locate_rows`]: its files stay its own.
 /// Expanding it drops the files the manifests prove the request's conjuncts false for, at no
@@ -29,7 +29,6 @@ pub(crate) const EXPAND_CONCURRENCY: usize = 16;
 pub struct IcebergTable {
     dtype: DType,
     files: Arc<Plan>,
-    data_files: Vec<Arc<IcebergDataFile>>,
     live_rows: Option<u64>,
 }
 
@@ -50,7 +49,6 @@ impl IcebergTable {
         Ok(Self {
             dtype,
             files: plan,
-            data_files: files,
             live_rows,
         })
     }
@@ -105,26 +103,6 @@ impl LazyNode for IcebergTable {
 
     fn has_membership_index(&self, column: FieldId) -> bool {
         self.files.has_membership_index(column)
-    }
-
-    fn zone_aggregates(
-        &self,
-        requests: &[MetadataRequest],
-        grain: ZoneGrain,
-    ) -> Option<ZoneAnswers> {
-        MetadataRequest::shared_physical_field(requests, self.dtype())?;
-        match grain {
-            ZoneGrain::Reorderable => ZoneAnswers::concat(
-                self.data_files
-                    .iter()
-                    .filter(|file| file.row_domain().exact_rows() != Some(0))
-                    .map(|file| file.manifest_zone(requests))
-                    .collect::<Option<Vec<_>>>()?,
-            )
-            .ok()
-            .flatten(),
-            ZoneGrain::Finest => self.files.zone_aggregates(requests, grain),
-        }
     }
 
     fn expand<'a>(

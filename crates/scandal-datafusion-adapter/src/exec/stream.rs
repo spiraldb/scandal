@@ -9,7 +9,7 @@ use arrow_array::{
 };
 use arrow_schema::{DataType, Field as ArrowField, SchemaRef};
 use datafusion::common::{DataFusionError, Result as DFResult};
-use datafusion::physical_expr::{EquivalenceProperties, LexOrdering, Partitioning};
+use datafusion::physical_expr::{EquivalenceProperties, Partitioning};
 use datafusion::physical_plan::PlanProperties;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 
@@ -458,23 +458,9 @@ pub(super) fn try_dummy_non_null_array(dt: &DataType, len: usize) -> Option<Arro
 }
 
 pub(crate) fn build_plan_properties(schema: &SchemaRef, partitions: usize) -> PlanProperties {
-    build_plan_properties_with_ordering(schema, partitions, None)
-}
-
-pub(super) fn build_plan_properties_with_ordering(
-    schema: &SchemaRef,
-    partitions: usize,
-    ordering: Option<&LexOrdering>,
-) -> PlanProperties {
     let p = partitions.max(1);
-    let eq = match ordering {
-        Some(lex) if p == 1 => {
-            EquivalenceProperties::new_with_orderings(Arc::clone(schema), [lex.clone()])
-        }
-        _ => EquivalenceProperties::new(Arc::clone(schema)),
-    };
     PlanProperties::new(
-        eq,
+        EquivalenceProperties::new(Arc::clone(schema)),
         Partitioning::UnknownPartitioning(p),
         EmissionType::Incremental,
         Boundedness::Bounded,

@@ -1,7 +1,7 @@
 //! A Vortex column's zone map as a zone table: the stats columns of its zone map, one row per
 //! zone, kept canonical so per-zone questions are answered a whole column at a time.
 
-use scandal::plan::{IsSortedDescending, MetadataRequest};
+use scandal::plan::MetadataRequest;
 use vortex_array::aggregate_fn::AggregateFnVTableExt as _;
 use vortex_array::aggregate_fn::fns::bounded_max::{BOUNDED_MAX_BOUND, BOUNDED_MAX_UNKNOWN};
 use vortex_array::aggregate_fn::fns::is_sorted::{IsSorted, IsSortedOptions};
@@ -226,8 +226,6 @@ impl VortexZoneTable {
             Some(self.counts(self.nan_count.as_ref(), |count| count == 0))
         } else if let Some(opts) = request.as_opt::<IsSorted>() {
             Some(self.sorted(false, opts.strict))
-        } else if let Some(opts) = request.as_opt::<IsSortedDescending>() {
-            Some(self.sorted(true, opts.strict))
         } else if let Some(opts) = request.as_opt::<Min>() {
             Some(self.extremum(false, opts.skip_nans, ctx)?)
         } else if let Some(opts) = request.as_opt::<Max>() {

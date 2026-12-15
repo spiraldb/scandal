@@ -11,8 +11,6 @@ use vortex_session::VortexSession;
 
 use scandal::compile::{CompiledConjunct, EvidenceEvaluator, ZoneStats};
 #[cfg(feature = "probe")]
-use scandal::format::{FileZone, FileZones};
-#[cfg(feature = "probe")]
 use scandal::kernel::{ProbeKey, SortOrder, ZoneKeySpan};
 #[cfg(feature = "probe")]
 use scandal::operator::probe::KeySpanRequest;
@@ -171,9 +169,9 @@ impl ParquetStatsExtractor {
         else {
             return Ok(Vec::new());
         };
-        let Some(request) = KeySpanRequest::new(root, key_col) else {
+        if KeySpanRequest::new(root, key_col).is_none() {
             return Ok(Vec::new());
-        };
+        }
         let default_rgs: Vec<usize>;
         let rg_indices = match surviving_row_groups {
             Some(indices) => indices,
@@ -185,7 +183,7 @@ impl ParquetStatsExtractor {
 
         // Preserve the plan's dense row coordinates. A page without usable bounds
         // may inherit its row group's bounds, but not whole-group counts.
-        let mut zones = FileZones::default();
+        let mut zones: Vec<(u64, ZoneStats)> = Vec::new();
         let mut plan_rows = 0_u64;
         for &rg in rg_indices {
             let Some(stats) = rg_stats.get(rg) else {
@@ -216,24 +214,13 @@ impl ParquetStatsExtractor {
                     } else {
                         stats.project_to_subrange(len, rows)
                     };
-                    zones.zones.push(FileZone {
-                        row_count: len,
-                        stats,
-                        sorted_descending: None,
-                    });
+                    zones.push((len, stats));
                 }
             } else {
-                zones.zones.push(FileZone {
-                    row_count: rows,
-                    stats: stats.clone(),
-                    sorted_descending: None,
-                });
+                zones.push((rows, stats.clone()));
             }
         }
-        let answers = zones.answer(request.questions(), &dtype)?;
         let mut ctx = session.create_execution_ctx();
-        Ok(request
-            .resolve(&answers, plan_rows, order, &mut ctx)?
-            .unwrap_or_default())
+        Ok(ZoneKeySpan::from_zone_stats(&zones, &dtype, order, &mut ctx)?.unwrap_or_default())
     }
 }

@@ -24,7 +24,6 @@ const ROWS_PER_PRUNED_ZONE: u64 = 65_536;
 struct GroupPlan {
     builder: ParquetPlanBuilder,
     groups: Vec<usize>,
-    complete: bool,
     static_zones_pruned: u64,
     dynamic_zones_pruned: u64,
     dynamic_page_rows: Option<u64>,
@@ -210,9 +209,6 @@ impl ParquetFile {
         };
         let footer_only =
             open_rgs.is_empty() || (prefer_zone_aggregation && metadata.num_row_groups() > 1);
-        let complete =
-            (!prune || prefer_zone_aggregation || predicates.is_empty() || open_rgs.len() == 1)
-                && open_rgs.iter().copied().eq(0..metadata.num_row_groups());
         let dynamic_page_rows =
             (has_open_dyn && request.static_conjuncts().is_empty()).then(|| {
                 open_rgs
@@ -223,7 +219,6 @@ impl ParquetFile {
         let mut plan = GroupPlan {
             builder,
             groups: open_rgs,
-            complete,
             static_zones_pruned,
             dynamic_zones_pruned,
             dynamic_page_rows,
@@ -249,7 +244,7 @@ impl ParquetFile {
     fn lower_groups(
         &self,
         group_plan: GroupPlan,
-        request: &ExpansionRequest,
+        _request: &ExpansionRequest,
         indexed: PageIndexed,
     ) -> VortexResult<ExpandedFile> {
         let plan = group_plan
@@ -265,21 +260,10 @@ impl ParquetFile {
             dynamic_zones_pruned = dynamic_zones_pruned
                 .saturating_add((page_pruned_rows / ROWS_PER_PRUNED_ZONE).max(1));
         }
-        let file = ExpandedFile {
+        Ok(ExpandedFile {
             plan,
             static_zones_pruned: group_plan.static_zones_pruned,
             dynamic_zones_pruned,
-        };
-        // Page pruning can still reduce the extent, which with_file_zones checks.
-        Ok(if group_plan.complete {
-            file.with_file_zones(request, || {
-                Arc::new(
-                    self.with_planned_zones(indexed)
-                        .unwrap_or_else(|| self.clone()),
-                )
-            })
-        } else {
-            file
         })
     }
 

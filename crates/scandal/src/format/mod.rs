@@ -14,7 +14,7 @@
 //! 2. **Expand** ([`LazyNode::expand`]), once per file per request: register the file on the
 //!    request's scheduler and build its row-group/page plan for an [`ExpansionRequest`], pruning with the
 //!    request's conjuncts and honouring its [`ScanRequirements`]. Expanding may read metadata open left
-//!    behind (Parquet page indexes, say, including those [`ScanRequirements::finest_zones`] asks for).
+//!    behind (Parquet page indexes, say).
 //!
 //! Every method answers from metadata already in memory except those that take a [`IoCx`]; the
 //! sync ones run inside engine optimizer rules, which cannot wait for I/O.
@@ -44,7 +44,7 @@ pub use self::request::{
 };
 pub(crate) use self::request::{OpenSnapshot, SubtreeRequest};
 pub use self::snapshot::DirectorySnapshot;
-pub use self::zones::{FileZone, FileZones, ZoneAnswerCache, ZoneAnswers, ZoneGrain};
+pub use self::zones::ZoneAnswers;
 use crate::io::{ByteRead, FetchPriority, ObjectId, ObjectSpec, ReadTarget};
 pub use crate::plan::demand::SubtreeDemand;
 use crate::plan::{IoCx, LazyNode};

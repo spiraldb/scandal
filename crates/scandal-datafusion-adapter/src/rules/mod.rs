@@ -1,22 +1,16 @@
 //! Section 2B DataFusion 56 physical optimizer rules for `scandal-datafusion`:
 //!
-//! 1. [`ZonemapSortEliminationRule`] & [`ReverseScanRule`] (`sort_elim`): inspect `SortExec` (and
-//!    `SortPreservingMergeExec`, including `fetch = Some(k)`) above [`ScandalExec`](crate::ScandalExec)
-//!    and completely eliminate `SortExec` whenever file/zone `[min, max]` bounds are strictly
-//!    non-overlapping and globally monotonic (`ScanOrder::RowOrdered` or `ScanOrder::Reverse`).
-//! 2. [`TopKLateMaterializeProbeRule`] (`topk_probe`): rewrite wide-table `SortExec(fetch = Some(k))`
+//! 1. [`TopKLateMaterializeProbeRule`] (`topk_probe`): rewrite wide-table `SortExec(fetch = Some(k))`
 //!    over [`ScandalExec`](crate::ScandalExec) into a narrow Phase 1 key + row number scan
 //!    followed by Phase 2 [`ScandalProbeHydrateExec`] (`RandomProbe` / `RandomProbeWave::RowIds`),
 //!    skipping physical I/O and decoding on non-winning wide payload rows.
-//! 3. [`RuntimeBloomFilterPushdown`] marks scans with existing native DataFusion filters
+//! 2. [`RuntimeBloomFilterPushdown`] marks scans with existing native DataFusion filters
 //!    for membership probes against Parquet bloom filters and [`MembershipIndex`].
 
 mod fetch;
 pub mod runtime_bloom;
-pub mod sort_elim;
 mod sorted_input;
 pub mod topk_probe;
-mod zone_order;
 
 use std::sync::Arc;
 
@@ -29,43 +23,35 @@ use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMerge
 pub use runtime_bloom::{
     MembershipIndex, RuntimeBloomAttachment, RuntimeBloomFilterPushdown, RuntimeBloomTelemetry,
 };
-pub use sort_elim::{ReverseScanRule, ZonemapSortEliminationRule};
 pub use topk_probe::{
     DEFAULT_TOPK_PROBE_MAX_FETCH, DEFAULT_TOPK_PROBE_MIN_PAYLOAD_COLS, ScandalProbeHydrateExec,
     ScandalProbeHydrateTelemetry, TopKLateMaterializeProbeRule,
 };
 
 /// Returns the new DataFusion physical optimizer rules in canonical execution order:
-/// 1. [`ZonemapSortEliminationRule`] (includes reverse-scan `ScanOrder::Reverse` elimination first
-///    so zero-sort ordered scans win over two-phase Top-K probe hydration whenever data is sorted!)
-/// 2. [`ReverseScanRule`] (no-op if `ZonemapSortEliminationRule` already eliminated the sort; exposed
-///    for standalone composition)
-/// 3. [`TopKLateMaterializeProbeRule`] (rewrites remaining unsorted wide-table `TopK` scans into
+/// 1. [`TopKLateMaterializeProbeRule`] (rewrites unsorted wide-table `TopK` scans into
 ///    two-phase `RandomProbe` hydration)
-/// 4. [`RuntimeBloomFilterPushdown`] marks scans with native filters for membership probes.
+/// 2. [`RuntimeBloomFilterPushdown`] marks scans with native filters for membership probes.
 ///
 /// This list omits the fetch guards that must run before DataFusion pushes filters.
 /// Use [`register_scandal_new_rules`] to install the rules and guards in their proper phases.
 #[must_use]
 pub fn scandal_new_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
     vec![
-        Arc::new(ZonemapSortEliminationRule::new()),
-        Arc::new(ReverseScanRule::new()),
         Arc::new(TopKLateMaterializeProbeRule::new()),
         Arc::new(RuntimeBloomFilterPushdown::new()),
     ]
 }
 
-/// Registers [`ZonemapSortEliminationRule`], [`ReverseScanRule`], [`TopKLateMaterializeProbeRule`],
-/// and [`RuntimeBloomFilterPushdown`] onto a DataFusion [`SessionStateBuilder`].
+/// Registers [`TopKLateMaterializeProbeRule`] and [`RuntimeBloomFilterPushdown`] onto a DataFusion
+/// [`SessionStateBuilder`].
 ///
 /// The installer protects fused limits before both native filter pushdown phases.
 ///
-/// - [`ZonemapSortEliminationRule`], [`ReverseScanRule`], and [`TopKLateMaterializeProbeRule`] run
-///   immediately before `TopKZoneOrderRule` / `PushdownSort` / post-optimization `FilterPushdown`
-///   so `ProjectionPushdown` and initial `FilterPushdown` have already narrowed scan projections,
-///   while `FilterPushdown(post_optimization)` subsequently pushes `SortExec`'s Top-K
-///   `DynamicFilterPhysicalExpr` into Phase 1 of [`TopKLateMaterializeProbeRule`].
+/// - [`TopKLateMaterializeProbeRule`] runs immediately before `TopKZoneOrderRule` / `PushdownSort` /
+///   post-optimization `FilterPushdown` so `ProjectionPushdown` and initial `FilterPushdown` have
+///   already narrowed scan projections, while `FilterPushdown(post_optimization)` subsequently pushes
+///   `SortExec`'s Top-K `DynamicFilterPhysicalExpr` into Phase 1 of [`TopKLateMaterializeProbeRule`].
 /// - [`RuntimeBloomFilterPushdown`] runs after post-optimization `FilterPushdown` so both
 ///   `HashJoinExec`-attached `DynamicFilterPhysicalExpr`s and pushed `IN`-list predicates are
 ///   already visible on [`ScandalExec`](crate::ScandalExec).
@@ -115,8 +101,6 @@ pub(crate) fn register(
 const BEFORE_SORT: &[&str] = &[
     "scandal_unnest_pushdown",
     "scandal_sorted_probe_join",
-    "scandal_zonemap_sort_elimination",
-    "scandal_reverse_scan",
     "scandal_topk_late_materialize_probe",
     "scandal_topk_zone_order",
 ];

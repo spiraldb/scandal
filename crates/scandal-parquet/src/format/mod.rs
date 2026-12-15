@@ -6,8 +6,8 @@ pub(crate) use page_indexes::PageRefinement;
 mod plan;
 mod summary;
 #[cfg(test)]
+#[cfg(test)]
 mod tests;
-mod zones;
 
 use std::sync::Arc;
 
@@ -16,7 +16,7 @@ use futures::future::BoxFuture;
 use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::file::metadata::ParquetMetaData;
 use scandal::compile::{CompiledConjunct, DictPushdownEligibility};
-use scandal::format::{ExpansionRequest, FileFormat, ZoneAnswerCache, ZoneAnswers, ZoneGrain};
+use scandal::format::{ExpansionRequest, FileFormat};
 use scandal::io::ObjectSpec;
 use scandal::plan::{
     AggRequest, ColMask, FieldId, IoCx, LazyNode, MetadataRequest, Plan, ValueBound,
@@ -111,8 +111,6 @@ pub struct ParquetFile {
     row_count: u64,
     session: VortexSession,
     page_indexes: PageIndexes,
-    /// Zone answers already computed, shared by clones.
-    zone_answers: Arc<ZoneAnswerCache>,
 }
 
 impl ParquetFile {
@@ -152,7 +150,6 @@ impl ParquetFile {
             row_count,
             session,
             page_indexes,
-            zone_answers: Arc::default(),
         }
     }
 
@@ -220,16 +217,6 @@ impl LazyNode for ParquetFile {
 
     fn value_bound(&self, request: &ValueBound) -> Option<Scalar> {
         self.metadata_partial(&MetadataRequest::Bound(request.clone()))
-    }
-
-    fn zone_aggregates(
-        &self,
-        requests: &[MetadataRequest],
-        grain: ZoneGrain,
-    ) -> Option<ZoneAnswers> {
-        let col = MetadataRequest::shared_physical_field(requests, self.dtype())?;
-        self.zone_answers
-            .get_or_answer(requests, grain, || self.answer_zones(col, requests, grain))
     }
 
     fn expand<'a>(

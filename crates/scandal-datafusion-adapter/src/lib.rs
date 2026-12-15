@@ -84,10 +84,9 @@ pub use provider::{
     default_scandal_session,
 };
 pub use rules::{
-    MembershipIndex, ReverseScanRule, RuntimeBloomAttachment, RuntimeBloomFilterPushdown,
-    RuntimeBloomTelemetry, ScandalProbeHydrateExec, ScandalProbeHydrateTelemetry,
-    TopKLateMaterializeProbeRule, ZonemapSortEliminationRule, register_scandal_new_rules,
-    scandal_new_rules,
+    MembershipIndex, RuntimeBloomAttachment, RuntimeBloomFilterPushdown, RuntimeBloomTelemetry,
+    ScandalProbeHydrateExec, ScandalProbeHydrateTelemetry, TopKLateMaterializeProbeRule,
+    register_scandal_new_rules, scandal_new_rules,
 };
 pub use runtime::DataFusionMemoryAccountant;
 pub use scandal::host::HostScanTelemetry;
