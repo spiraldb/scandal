@@ -109,7 +109,6 @@ fn mixed_list_partitions_project_x_without_remapping_elements() -> VortexResult<
             ewma: Arc::new(ConjunctEwmaTable::new()),
             dictionaries: Default::default(),
             row_idx_offset: 0,
-            partial_dictionary_evaluation: false,
             reverse_rows: false,
             unnest_max_rows: None,
             delivery_row_ends: None,

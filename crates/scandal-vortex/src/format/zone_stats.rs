@@ -6,13 +6,16 @@ use vortex_array::aggregate_fn::AggregateFnVTableExt as _;
 use vortex_array::aggregate_fn::fns::bounded_max::BOUNDED_MAX_BOUND;
 use vortex_array::aggregate_fn::fns::is_sorted::{IsSorted, IsSortedOptions};
 use vortex_array::arrays::StructArray;
-use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
-use vortex_array::scalar::{PValue, Scalar};
+use vortex_array::scalar::Scalar;
 use vortex_array::stats::Stat;
-use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
+use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_error::VortexResult;
+
+use crate::stats::extract::{
+    canonical_field_col, canonical_prefixed_col, canonical_stat_col, scalar_as_u64,
+};
 
 /// Decodes every zone's entry from a column's canonical stats table `stats`.
 pub(super) fn decode_zones(
@@ -27,25 +30,27 @@ pub(super) fn decode_zones(
     if zone_len == 0 || rows.div_ceil(zone_len) != nzones as u64 {
         vortex_error::vortex_bail!("zone table does not cover its field");
     }
-    let min_c = canonical_stat(stats, Stat::Min, ctx)?;
-    let max_c = canonical_stat(stats, Stat::Max, ctx)?;
-    let nc_c = canonical_stat(stats, Stat::NullCount, ctx)?;
-    let nan_c = canonical_stat(stats, Stat::NaNCount, ctx)?;
+    let min_c = canonical_stat_col(stats, Stat::Min, ctx)?;
+    let max_c = canonical_stat_col(stats, Stat::Max, ctx)?;
+    let nc_c = canonical_stat_col(stats, Stat::NullCount, ctx)?;
+    let nan_c = canonical_stat_col(stats, Stat::NaNCount, ctx)?;
     let is_sorted = |strict| IsSorted.bind(IsSortedOptions { strict }).to_string();
-    let sorted_c = match canonical_field(stats, &is_sorted(false), ctx)? {
+    let sorted_c = match canonical_field_col(stats, &is_sorted(false), ctx)? {
         Some(c) => Some(c),
-        None => canonical_field(stats, Stat::IsSorted.name(), ctx)?,
+        None => canonical_field_col(stats, Stat::IsSorted.name(), ctx)?,
     };
-    let strict_c = match canonical_field(stats, &is_sorted(true), ctx)? {
+    let strict_c = match canonical_field_col(stats, &is_sorted(true), ctx)? {
         Some(c) => Some(c),
-        None => canonical_field(stats, Stat::IsStrictSorted.name(), ctx)?,
+        None => canonical_field_col(stats, Stat::IsStrictSorted.name(), ctx)?,
     };
-    let min_trunc_c = canonical_field(stats, vortex_layout::layouts::zoned::MIN_IS_TRUNCATED, ctx)?;
-    let max_trunc_c = canonical_field(stats, vortex_layout::layouts::zoned::MAX_IS_TRUNCATED, ctx)?;
+    let min_trunc_c =
+        canonical_field_col(stats, vortex_layout::layouts::zoned::MIN_IS_TRUNCATED, ctx)?;
+    let max_trunc_c =
+        canonical_field_col(stats, vortex_layout::layouts::zoned::MAX_IS_TRUNCATED, ctx)?;
     // Strings and binaries carry byte-bounded `BoundedMin` / `BoundedMax` columns instead of
     // `Min` / `Max`: valid bounds, never exact.
-    let bounded_min_c = canonical_prefixed(stats, "vortex.bounded_min", ctx)?;
-    let bounded_max_c = canonical_prefixed(stats, "vortex.bounded_max", ctx)?
+    let bounded_min_c = canonical_prefixed_col(stats, "vortex.bounded_min", ctx)?;
+    let bounded_max_c = canonical_prefixed_col(stats, "vortex.bounded_max", ctx)?
         .map(|c| c.get_item(BOUNDED_MAX_BOUND))
         .transpose()?;
     let is_float = column_dtype.is_float();
@@ -75,11 +80,11 @@ pub(super) fn decode_zones(
             None => (value(at(&bounded_max_c, z)), true),
         };
         let null_count = if is_nullable {
-            at(&nc_c, z).and_then(|s| scalar_to_u64(&s))
+            at(&nc_c, z).and_then(|s| scalar_as_u64(&s))
         } else {
             Some(0)
         };
-        let has_nan = is_float && at(&nan_c, z).and_then(|s| scalar_to_u64(&s)) != Some(0);
+        let has_nan = is_float && at(&nan_c, z).and_then(|s| scalar_as_u64(&s)) != Some(0);
         let is_sorted = proven_sorted(at(&sorted_c, z)) || proven_sorted(at(&strict_c, z));
         let min_widened = min_bound.as_ref().map(ZoneStats::widen_min_zero);
         let max_widened = max_bound.as_ref().map(ZoneStats::widen_max_zero);
@@ -112,70 +117,4 @@ pub(super) fn proven_sorted(entry: Option<Scalar>) -> bool {
         })
         .and_then(|s| s.as_bool_opt()?.value())
         .unwrap_or(false)
-}
-
-pub(super) fn canonical_stat(
-    stats: &StructArray,
-    stat: Stat,
-    ctx: &mut ExecutionCtx,
-) -> VortexResult<Option<ArrayRef>> {
-    let field = stat
-        .aggregate_fn()
-        .and_then(|f| stats.unmasked_field_by_name_opt(f.to_string()))
-        .or_else(|| stats.unmasked_field_by_name_opt(stat.name()));
-    field
-        .map(|c| {
-            c.clone()
-                .execute::<Canonical>(ctx)
-                .map(IntoArray::into_array)
-        })
-        .transpose()
-}
-
-/// The canonical column of the first stats field whose name starts with `prefix`, for aggregates
-/// whose name carries their options.
-pub(super) fn canonical_prefixed(
-    stats: &StructArray,
-    prefix: &str,
-    ctx: &mut ExecutionCtx,
-) -> VortexResult<Option<ArrayRef>> {
-    let name = stats
-        .struct_fields()
-        .names()
-        .iter()
-        .find(|name| name.as_ref().starts_with(prefix))
-        .cloned();
-    match name {
-        Some(name) => canonical_field(stats, name.as_ref(), ctx),
-        None => Ok(None),
-    }
-}
-
-pub(super) fn canonical_field(
-    stats: &StructArray,
-    name: &str,
-    ctx: &mut ExecutionCtx,
-) -> VortexResult<Option<ArrayRef>> {
-    stats
-        .unmasked_field_by_name_opt(name)
-        .map(|c| {
-            c.clone()
-                .execute::<Canonical>(ctx)
-                .map(IntoArray::into_array)
-        })
-        .transpose()
-}
-
-pub(super) fn scalar_to_u64(s: &Scalar) -> Option<u64> {
-    match s.as_primitive_opt()?.pvalue()? {
-        PValue::U8(v) => Some(u64::from(v)),
-        PValue::U16(v) => Some(u64::from(v)),
-        PValue::U32(v) => Some(u64::from(v)),
-        PValue::U64(v) => Some(v),
-        PValue::I8(v) => u64::try_from(v).ok(),
-        PValue::I16(v) => u64::try_from(v).ok(),
-        PValue::I32(v) => u64::try_from(v).ok(),
-        PValue::I64(v) => u64::try_from(v).ok(),
-        _ => None,
-    }
 }
