@@ -20,7 +20,9 @@ use scandal::format::{ScanHints, ScanRequirements};
 use scandal::io::{IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
 use scandal::operator::scan::ScanRequest;
 use scandal::plan::LazyNode;
-use scandal::plan::{ColMask, FieldId, IoCx, MetadataRequest, PartitionSequence, Plan, bound};
+use scandal::plan::{
+    AggRequest, ColMask, Emit, FieldId, IoCx, MetadataRequest, PartitionSequence, Plan, bound,
+};
 
 use super::ParquetFile;
 use crate::ParquetSession;
@@ -168,8 +170,16 @@ impl File {
             .with_hints(ScanHints {
                 random_access: true,
                 ..ScanHints::default()
-            })
-            .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
+            });
+        self.plan_morsels(file, request)
+    }
+
+    fn plan_morsels(
+        &self,
+        file: &ParquetFile,
+        request: ScanRequest,
+    ) -> VortexResult<(usize, usize)> {
+        let request = request.for_expansion(scandal::compile::EvidenceEvaluator::default_session());
         let scope = self.scheduler.scope();
         let mut session = scope.session();
         let mut io = IoCx::new(&scope, &mut session);
@@ -205,6 +215,32 @@ fn min_max(file: &ParquetFile, col: FieldId) -> VortexResult<Vec<MetadataRequest
     .into_iter()
     .map(|func| MetadataRequest::top_field(file.dtype(), col, func))
     .collect()
+}
+
+#[test]
+fn expression_aggregates_keep_page_windows_even_with_a_direct_measure() -> VortexResult<()> {
+    let input = File::write()?;
+    for open in [Open::FooterOnly, Open::All] {
+        let (file, _) = input.open(open)?;
+        let max = || Max.bind(NumericalAggregateOpts::default());
+        let expr = bound::gt_eq(bound::col("k", file.dtype().clone()), bound::lit(7_i64));
+        let windows = |measures| {
+            let request =
+                ScanRequest::new(None, Emit::scalar_aggregate(measures)).with_hints(ScanHints {
+                    zone_aggregation: true,
+                    target_morsel_rows: Some(PAGE_ROWS as u64),
+                    ..ScanHints::default()
+                });
+            input.plan_morsels(&file, request).map(|(count, _)| count)
+        };
+        let computed = AggRequest::expr(expr, max());
+        let groups = file.metadata().num_row_groups();
+        let field = AggRequest::top_field(file.dtype(), FieldId(0), max())?;
+        assert!(windows(vec![computed.clone()])? > groups);
+        assert!(windows(vec![computed, field.clone()])? > groups);
+        assert_eq!(windows(vec![field])?, groups);
+    }
+    Ok(())
 }
 
 fn footer_only_plans_resident_rows_from_the_footer_tail() -> VortexResult<()> {

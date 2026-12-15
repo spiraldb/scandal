@@ -1,5 +1,6 @@
-//! Whole-file aggregates answered from the footer: row count, and a top-level column's `Min`,
-//! `Max` and `NullCount` combined across every row group's statistics.
+//! Whole-file aggregate answers from row counts, column statistics and list level histograms.
+
+mod list;
 
 #[cfg(test)]
 mod tests;
@@ -32,7 +33,12 @@ impl ParquetFile {
             return request.metadata_partial(None, self.row_count, None);
         }
         if !request.compares_extrema() && !request.is::<NullCount>() {
-            return None;
+            let MetadataRequest::Exact(agg) = request else {
+                return None;
+            };
+            return agg.try_list_length_sum(self.schema_map.vortex_dtype(), |field| {
+                self.list_counts(field)
+            });
         }
         if self.metadata.num_row_groups() == 0 {
             return None;

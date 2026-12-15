@@ -57,12 +57,7 @@ impl ParquetFile {
         let file = self.clone();
         let snapshot = request.clone();
         let planning = io
-            .compute(move |_| {
-                let builder = file
-                    .builder(object, &snapshot)
-                    .with_object_identity_opt(identity);
-                file.plan_groups(builder, &snapshot)
-            })
+            .compute(move |_| file.plan_groups(object, identity, &snapshot))
             .await?;
         match planning {
             GroupPlanning::Ready(file) => Ok(file),
@@ -80,9 +75,14 @@ impl ParquetFile {
         }
     }
 
-    fn builder(&self, object: ObjectId, request: &ExpansionRequest) -> ParquetPlanBuilder {
+    fn builder(
+        &self,
+        object: ObjectId,
+        request: &ExpansionRequest,
+        zone_aggregation: bool,
+    ) -> ParquetPlanBuilder {
         let (requirements, hints) = (request.requirements(), request.hints());
-        let one_zone = hints.zone_aggregation || requirements.ordered.is_some();
+        let one_zone = zone_aggregation || requirements.ordered.is_some();
         let skip_runtime_zones = requirements.dynamic_zone_cols.is_empty()
             && !one_zone
             && request.allows_open_pruning()
@@ -166,9 +166,23 @@ impl ParquetFile {
     /// Apply footer proofs and lower immediately unless page reads are needed.
     fn plan_groups(
         &self,
-        builder: ParquetPlanBuilder,
+        object: ObjectId,
+        identity: Option<ObjectIdentity>,
         request: &ExpansionRequest,
     ) -> VortexResult<GroupPlanning> {
+        // Any remaining computed measure needs payload. Preserve fanout-aware
+        // page cuts even if a sibling measure can use row-group statistics.
+        let zone_aggregation = request.hints().zone_aggregation && {
+            let demand = request.demand_for(self.schema_map.vortex_dtype());
+            let measures = demand.aggregates();
+            !measures.is_empty()
+                && measures
+                    .iter()
+                    .all(|agg| agg.is_row_count() || agg.pure_field_path().is_some())
+        };
+        let builder = self
+            .builder(object, request, zone_aggregation)
+            .with_object_identity_opt(identity);
         let prune = request.allows_open_pruning();
         let has_open_dyn = prune && request.has_open_dynamic_conjuncts();
         let metadata = &self.metadata;
@@ -199,7 +213,7 @@ impl ParquetFile {
             (self.zones_outside(&open_rgs), 0)
         };
         let prefer_zone_aggregation =
-            prune && request.hints().zone_aggregation && !request.requires_field_sources();
+            prune && zone_aggregation && !request.requires_field_sources();
         // Page cuts remain useful to the worker even when the file's
         // physical coordinates must survive lowering unchanged.
         let builder = if prefer_zone_aggregation || (!prune && predicates.is_empty()) {

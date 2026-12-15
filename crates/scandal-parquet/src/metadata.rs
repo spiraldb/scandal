@@ -1203,6 +1203,9 @@ impl LazyNode for ParquetLazyFileNode {
                     self.dtype
                 );
             }
+            if request.can_answer_from_metadata(&file) {
+                return Ok(Arc::new(Plan::Lazy(Arc::new(file))));
+            }
             let plan = file
                 .plan_bound(
                     self.object_id,
