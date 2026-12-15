@@ -21,6 +21,25 @@ impl TableBindState {
         }
     }
 
+    pub(crate) fn integer_bounds(&self, field: FieldId) -> Option<(i64, i64)> {
+        let file = self.snapshot()?;
+        let root = file.dtype();
+        let dtype = root.as_struct_fields_opt()?.field_by_index(field.0)?;
+        if root.is_nullable() || !matches!(dtype, DType::Primitive(p, _) if p.is_int()) {
+            return None;
+        }
+        let bound = |upper| {
+            let request = ValueBound::top_field(root, field, upper).ok()?;
+            let value = file.value_bound_with_budget(&request, MAX_SUMMARIES)?;
+            if value.dtype().as_nullable() != dtype.as_nullable() {
+                return None;
+            }
+            value.as_primitive_opt()?.as_opt::<i64>()?
+        };
+        let (lo, hi) = (bound(false)?, bound(true)?);
+        (lo <= hi).then_some((lo, hi))
+    }
+
     pub(crate) fn statistics(&self, column: usize) -> Option<DuckDbScanStats> {
         if !self.bind.aggregates.is_empty() || self.bind.unnest.is_some() {
             return None;
@@ -46,18 +65,7 @@ impl TableBindState {
             no_nulls: !dtype.is_nullable() || nulls() == Some(0),
             ..Default::default()
         };
-        let bound = |upper| {
-            let request = ValueBound::top_field(root, field, upper).ok()?;
-            let value = file.value_bound_with_budget(&request, MAX_SUMMARIES)?;
-            if value.dtype().as_nullable() != dtype.as_nullable() {
-                return None;
-            }
-            value.as_primitive_opt()?.as_opt::<i64>()?
-        };
-        if matches!(dtype, DType::Primitive(p, _) if p.is_int())
-            && let (Some(lo), Some(hi)) = (bound(false), bound(true))
-            && lo <= hi
-        {
+        if let Some((lo, hi)) = self.integer_bounds(field) {
             stats.has_bounds = true;
             stats.minimum = lo;
             stats.maximum = hi;

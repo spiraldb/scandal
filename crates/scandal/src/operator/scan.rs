@@ -9,6 +9,7 @@
 //! Streamed partials arrive in batches.
 
 pub use crate::format::request::ScanRequest;
+pub use crate::kernel::cardinality::Cardinality;
 #[doc(hidden)]
 pub use crate::scan::group_by::build_zone_group_batch;
 pub use crate::scan::{

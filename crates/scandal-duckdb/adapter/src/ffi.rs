@@ -113,17 +113,16 @@ pub unsafe extern "C-unwind" fn duckdb_table_function_cardinality(
     let bind = unsafe { bind.cast::<BindState>().as_ref() }.vortex_expect("null pointer");
     let stats = unsafe { stats.as_mut() }.vortex_expect("null pointer");
 
-    match cardinality(bind, file_count) {
-        Cardinality::Exact(c) => {
-            stats.has_estimated_cardinality = true;
-            stats.estimated_cardinality = c as _;
-            stats.has_max_cardinality = true;
-            stats.max_cardinality = c as _;
-        }
-        Cardinality::Estimate(c) => {
-            stats.has_estimated_cardinality = true;
-            stats.estimated_cardinality = c as _;
-        }
+    report_cardinality(cardinality(bind, file_count, |_| None), stats);
+}
+
+fn report_cardinality(rows: Cardinality, stats: &mut cpp::duckdb_vx_node_statistics) {
+    // A zero hint on a deferred root means unknown. Exact empty inputs stay precise.
+    stats.has_estimated_cardinality = rows != Cardinality::Estimate(0);
+    stats.estimated_cardinality = rows.rows();
+    if let Cardinality::Exact(count) = rows {
+        stats.has_max_cardinality = true;
+        stats.max_cardinality = count;
     }
 }
 
@@ -299,9 +298,21 @@ pub unsafe extern "C-unwind" fn duckdb_table_scan_statistics(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn duckdb_table_scan_file_count(table: *const c_void) -> u64 {
-    let table = unsafe { table.cast::<TableBindState>().as_ref() }.vortex_expect("null pointer");
-    table.file_count()
+pub unsafe extern "C-unwind" fn duckdb_table_scan_cardinality(
+    table: *const c_void,
+    stats: *mut cpp::duckdb_vx_node_statistics,
+) {
+    // SAFETY: DuckDB borrows the bound table and supplies writable output.
+    let table = unsafe { &*table.cast::<TableBindState>() };
+    let stats = unsafe { &mut *stats };
+    let rows = catch_unwind(AssertUnwindSafe(|| {
+        cardinality(&table.bind, table.file_count(), |field| {
+            table.integer_bounds(field)
+        })
+    }));
+    if let Ok(rows) = rows {
+        report_cardinality(rows, stats);
+    }
 }
 
 #[unsafe(no_mangle)]

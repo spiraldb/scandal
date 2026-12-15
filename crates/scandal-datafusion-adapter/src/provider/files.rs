@@ -9,6 +9,7 @@ use object_store::ObjectStore;
 use object_store::path::Path as ObjectPath;
 use rustc_hash::FxHashMap;
 use scandal::format::{DirectorySnapshot, FileFormat, FileSchemaPolicy};
+use scandal::operator::scan::Cardinality;
 use scandal_tokio::runtime::LocalFileSnapshot;
 use vortex_arrow::ArrowSessionExt;
 
@@ -104,8 +105,7 @@ impl ScandalTableProvider {
             table,
             storage: storage.bind(config.runtime.as_ref()),
             schema: final_schema,
-            total_rows: 0,
-            rows_exact: false,
+            cardinality: Cardinality::Estimate(0),
             total_bytes,
             lazy_files: true,
             file_int_bounds: Arc::new(FxHashMap::default()),

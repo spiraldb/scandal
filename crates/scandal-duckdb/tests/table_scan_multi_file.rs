@@ -779,7 +779,12 @@ fn integer_equality_reaches_duckdb_and_filters_projected_away_keys() -> VortexRe
     conn.query("CREATE TABLE native AS SELECT i::INTEGER k, (i%100)::INTEGER bucket, i+7 payload FROM range(100000) t(i)")?;
     conn.query(&format!("COPY native TO '{path}' (FORMAT parquet)"))?;
     let source = format!("scandal_parquet('{path}')");
-    for (predicate, estimate) in [("k = 100", "~1 row "), ("33 = bucket", "~1,000 rows")] {
+    for (predicate, estimate) in [
+        ("k = 100", "~1 row "),
+        ("33 = bucket", "~1,000 rows"),
+        ("k < 10", "~10 rows"),
+        ("k >= 100 AND k < 110", "~10 rows"),
+    ] {
         let sql = format!("SELECT payload FROM {{t}} WHERE {predicate} ORDER BY payload");
         let explain = format!("EXPLAIN {}", sql.replace("{t}", &source));
         let plan = format!("{:?}", rows(&conn, &explain)?);

@@ -9,7 +9,9 @@ use super::{
     AggRequest, FieldId, LazyNode, MetadataRequest, PartitionSequence, Plan, ValueBound,
     ZoneBinding, ZoneSelection,
 };
+use crate::RowDomain;
 use crate::format::{ZoneAnswers, ZoneGrain};
+use crate::operator::scan::Cardinality;
 
 #[cfg(test)]
 mod tests;
@@ -254,4 +256,41 @@ pub(super) fn combine(
         accumulator.combine_partials(&part).ok()?;
     }
     accumulator.partial_scalar().ok()
+}
+
+impl Cardinality {
+    /// Read a whole plan's live count, falling back to its physical extent.
+    #[must_use]
+    pub fn of(plan: &Plan) -> Self {
+        Self::from_count(
+            plan.exact_summary(&AggRequest::row_count()),
+            plan.row_domain(),
+        )
+    }
+
+    /// Read a resident node's live count without expanding it.
+    #[must_use]
+    pub fn of_node(node: &dyn LazyNode) -> Self {
+        Self::from_count(
+            node.exact_summary(&AggRequest::row_count()),
+            node.row_domain(),
+        )
+    }
+
+    fn from_count(count: Option<Scalar>, domain: RowDomain) -> Self {
+        if let Some(count) = count.as_ref().and_then(Scalar::as_primitive_opt)
+            && count.ptype().is_int()
+            && let Some(Some(rows)) = count.as_opt::<u64>()
+        {
+            return Self::Exact(rows);
+        }
+        Self::Estimate(domain.estimated_rows())
+    }
+
+    /// Compare live rows with the physical domain of the same input.
+    /// Equal estimates are insufficient to establish absence of deletes.
+    #[must_use]
+    pub fn may_have_deletes(self, physical: RowDomain) -> bool {
+        !matches!((self, physical), (Self::Exact(a), RowDomain::Exact(b)) if a == b)
+    }
 }

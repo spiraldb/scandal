@@ -1,10 +1,12 @@
 use std::any::Any;
 use std::sync::Arc;
 
+use crate::expr::PushedPredicate;
 use arrow_array::{ArrayRef, Int32Array, Int64Array, RecordBatch};
 use arrow_schema::{DataType, Field, Schema, SortOptions};
 use datafusion::catalog::TableProvider as _;
 use datafusion::common::config::ConfigOptions;
+use datafusion::common::stats::Precision;
 use datafusion::logical_expr::Operator;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::{
@@ -15,6 +17,7 @@ use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::filter_pushdown::{
     ChildFilterPushdownResult, ChildPushdownResult, FilterPushdownPhase, PushedDown,
 };
+use datafusion::physical_plan::statistics::StatisticsArgs;
 use datafusion::physical_plan::{ExecutionPlan, collect};
 use datafusion::prelude::{SessionConfig, SessionContext, col, lit};
 use futures::{StreamExt, TryStreamExt};
@@ -32,6 +35,69 @@ use crate::{
     ScandalAggExec, ScandalAggExpr, ScandalGroupByExec, ScandalObjectEntry, ScandalTableConfig,
     ScandalTableProvider,
 };
+
+#[tokio::test]
+async fn scan_cardinality_uses_input_columns_and_leaves_residuals_to_datafusion()
+-> Result<(), Box<dyn std::error::Error>> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("payload", DataType::Int64, false),
+        Field::new("k", DataType::Int64, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from(vec![9_i64; 1000])),
+            Arc::new(Int64Array::from_iter_values(0_i64..1000)),
+        ],
+    )?;
+    let mut bytes = Vec::new();
+    let mut writer = ArrowWriter::try_new(&mut bytes, schema, None)?;
+    writer.write(&batch)?;
+    writer.close()?;
+    let store = Arc::new(InMemory::new());
+    let entry = ScandalObjectEntry::with_size("keys.parquet", u64::try_from(bytes.len())?);
+    store.put(entry.path(), bytes.into()).await?;
+    let provider = ScandalTableProvider::try_from_object_store(
+        Arc::new(scandal_parquet::ParquetFormat::new(
+            scandal_parquet::ParquetSession::new(),
+        )),
+        store,
+        [entry],
+        ScandalTableConfig::new(),
+    )
+    .await?;
+    let ctx = SessionContext::new();
+    let low = col("k").gt_eq(lit(3_i64));
+    let high = col("k").lt(lit(13_i64));
+    for filters in [vec![low.clone(), high.clone()], vec![low.and(high)]] {
+        let plan = provider
+            .scan(&ctx.state(), Some(&[0]), &filters, None)
+            .await?;
+        let stats = plan.statistics_from_inputs(&[], &StatisticsArgs::new())?;
+        assert_eq!(stats.num_rows, Precision::Inexact(10));
+        assert_eq!(stats.total_byte_size, Precision::Inexact(80));
+        let scan = (plan.as_ref() as &dyn Any)
+            .downcast_ref::<ScandalExec>()
+            .ok_or("expected scan")?;
+        let residuals = scan
+            .pushed_predicates()
+            .iter()
+            .cloned()
+            .map(PushedPredicate::with_residual)
+            .collect();
+        let residual = scan.clone_with_table_filters(residuals, vec![]);
+        assert!(residual.has_inexact_pushed_filter());
+        assert_eq!(
+            residual
+                .statistics_from_inputs(&[], &StatisticsArgs::new())?
+                .num_rows,
+            Precision::Inexact(1000)
+        );
+        let batches = collect(plan, ctx.task_ctx()).await?;
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 10);
+    }
+    Ok(())
+}
 
 #[tokio::test]
 async fn static_and_live_filters_share_the_lazy_directory_budget()

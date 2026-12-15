@@ -1,11 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-use std::cmp::max;
 use std::fmt::Formatter;
 use std::fmt::{self};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
@@ -16,6 +14,7 @@ use prost::Message;
 use scandal::ScanSessionExt;
 use scandal::io::IoScheduler;
 use scandal::operator::scan::AccumulatorSet;
+pub use scandal::operator::scan::Cardinality;
 use scandal::operator::scan::ScanRequest;
 use scandal::plan::AggRequest;
 use scandal::plan::Emit;
@@ -85,7 +84,6 @@ use crate::projection::Filter;
 use crate::projection::Projection;
 use crate::projection::ProjectionInput;
 use crate::projection::extract_schema_from_dtype;
-use crate::projection::is_optional_table_filter;
 use crate::scan_v3::default_io_limits;
 use crate::scan_v3::default_segment_budget;
 use vortex::session::VortexSession;
@@ -117,15 +115,13 @@ pub struct UnnestPushdown {
     pub projected_subfields: Option<Vec<String>>,
 }
 
+#[derive(Clone)]
 pub struct BindState {
     pub dtype: DType,
     pub first_cardinality: Cardinality,
     pub session: VortexSession,
     pub filters: Vec<Expression>,
     pub columns: Vec<DuckdbField>,
-    // There exists at least one non-optional table filter or at least one
-    // complex filter is pushed down.
-    pub has_non_optional_filter: AtomicBool,
     // Non-empty iff this scan is aggregate
     pub aggregates: Vec<ColumnAggregate>,
     // Whether the bound scan targets remote object storage / HTTP URLs.
@@ -145,7 +141,6 @@ impl BindState {
             session: crate::SESSION.clone(),
             filters: vec![],
             columns: vec![],
-            has_non_optional_filter: AtomicBool::new(false),
             aggregates: vec![],
             is_remote: false,
             extension_mode: None,
@@ -171,31 +166,11 @@ impl BindState {
             session,
             filters: vec![],
             columns,
-            has_non_optional_filter: AtomicBool::new(false),
             aggregates: vec![],
             is_remote,
             extension_mode: None,
             unnest: None,
         })
-    }
-}
-
-impl Clone for BindState {
-    fn clone(&self) -> Self {
-        Self {
-            dtype: self.dtype.clone(),
-            first_cardinality: self.first_cardinality,
-            session: self.session.clone(),
-            filters: self.filters.clone(),
-            columns: self.columns.clone(),
-            has_non_optional_filter: AtomicBool::new(
-                self.has_non_optional_filter.load(Ordering::Relaxed),
-            ),
-            aggregates: self.aggregates.clone(),
-            is_remote: self.is_remote,
-            extension_mode: self.extension_mode,
-            unnest: self.unnest.clone(),
-        }
     }
 }
 
@@ -219,8 +194,7 @@ impl fmt::Debug for BindState {
 const COUNT_STAR_KIND: &str = "count_star";
 #[derive(Clone, PartialEq, prost::Message)]
 struct SerializedBindState {
-    #[prost(bool, tag = "1")]
-    has_non_optional_filter: bool,
+    // Tag 1 retired. The serialized predicates identify scan-owned filters.
     #[prost(message, repeated, tag = "2")]
     filters: Vec<expr_pb::Expr>,
     #[prost(uint64, repeated, tag = "3")]
@@ -292,23 +266,6 @@ pub enum ColumnAggregate {
         aggregate: PushedAggregate,
     },
     CountStar,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub enum Cardinality {
-    /// The exact number of rows.
-    Exact(u64),
-    /// An estimate of the number of rows.
-    Estimate(u64),
-}
-
-impl Cardinality {
-    pub fn rows(self) -> u64 {
-        match self {
-            Self::Exact(n) => n,
-            Self::Estimate(n) => n.max(1),
-        }
-    }
 }
 
 /// Called by every thread when all work is done. May be called multiple times
@@ -492,12 +449,6 @@ pub(crate) fn init_scan_with_projection(
         &bind_data.dtype,
         unnest_filter_col,
     )?;
-    if filter.has_non_optional_filter {
-        bind_data
-            .has_non_optional_filter
-            .store(true, Ordering::Relaxed);
-    }
-
     debug!(
         %projection,
         filter = filter.filter
@@ -709,12 +660,6 @@ pub fn pushdown_complex_filter(
         return Ok(false);
     }
 
-    // Only table filters may be optional, any complex filter is
-    // non-optional by definition.
-    bind_data
-        .has_non_optional_filter
-        .store(true, Ordering::Relaxed);
-
     debug!(%expr, "pushed down expression");
     bind_data.filters.push(expr);
 
@@ -836,14 +781,9 @@ pub fn pushdown_projection_aggregates(
         return Ok(false);
     }
     // TryReplaceAggregate clears table filters, so Vortex evaluates them
-    let Some((filters, has_non_optional_filter)) = aggregate_table_filters(bind_data, input) else {
+    let Some(filters) = aggregate_table_filters(bind_data, input) else {
         return Ok(false);
     };
-    if has_non_optional_filter {
-        bind_data
-            .has_non_optional_filter
-            .store(true, Ordering::Relaxed);
-    }
     bind_data.filters.extend(filters);
     bind_data.aggregates = aggregates;
     Ok(true)
@@ -853,9 +793,8 @@ pub fn pushdown_projection_aggregates(
 fn aggregate_table_filters(
     bind_data: &BindState,
     input: &AggregatePushdownInputRef,
-) -> Option<(Vec<Expression>, bool)> {
+) -> Option<Vec<Expression>> {
     let mut filters = Vec::new();
-    let mut has_non_optional_filter = false;
     for (scan_index, filter) in input.table_filters() {
         let column_id: usize = input.column_id(scan_index).as_();
         let field = bind_data.columns.get(column_id)?;
@@ -863,10 +802,9 @@ fn aggregate_table_filters(
         let expr = try_from_table_filter(filter, &column, &bind_data.dtype)
             .ok()
             .flatten()?;
-        has_non_optional_filter |= !is_optional_table_filter(filter);
         filters.push(expr);
     }
-    Some((filters, has_non_optional_filter))
+    Some(filters)
 }
 
 fn try_push_projection_aggregate(
@@ -901,45 +839,25 @@ fn try_push_projection_aggregate(
     }))
 }
 
-/// Complex predicates accepted into the scan disappear from DuckDB's filter
-/// list. Use its default pass rate once for that group. DuckDB estimates
-/// remaining visible table filters separately, using column statistics where
-/// available. Per-conjunct observations only arrive during execution.
-const DEFAULT_SELECTIVITY: f64 = 0.2;
-pub fn cardinality(bind_data: &BindState, file_count: u64) -> Cardinality {
-    // If we're doing an aggregate scan, we don't change output cardinality to
-    // 1 as we want duckdb to do our aggregation in parallel. That may look
-    // counterintuitive in the plan, though.
-    let has_non_optional_filter = bind_data.has_non_optional_filter.load(Ordering::Relaxed);
-    let total = bind_data
-        .first_cardinality
-        .rows()
-        .saturating_mul(max(file_count, 1));
-    // Even an empty input produces one ungrouped aggregate row.
-    if !bind_data.aggregates.is_empty() {
-        return Cardinality::Estimate(total.max(1));
+/// DuckDB costs ordinary table filters itself. Only the complex predicates
+/// that were removed from its tree belong in the scan estimate.
+pub(crate) fn cardinality(
+    bind: &BindState,
+    files: u64,
+    bounds: impl FnMut(scandal::plan::FieldId) -> Option<(i64, i64)>,
+) -> Cardinality {
+    let input = bind.first_cardinality.extrapolate(files);
+    if !bind.aggregates.is_empty() {
+        // DuckDB sizes parallel partial aggregation from the input weight.
+        return Cardinality::Estimate(input.rows().max(1));
     }
-    // Unnesting expands parent rows into 0..N element rows, so never report
-    // `Cardinality::Exact` (`has_max_cardinality = true`) based on parent row count.
-    if bind_data.unnest.is_some() {
-        let est = if has_non_optional_filter {
-            let post_cardinality = total as f64 * DEFAULT_SELECTIVITY;
-            post_cardinality.as_()
-        } else {
-            total
-        };
-        return Cardinality::Estimate(max(1, est));
+    let rows = input.filtered(&bind.dtype, &bind.filters, bounds);
+    if bind.unnest.is_some() {
+        // Parent selectivity is useful for planning but never bounds the
+        // number of emitted elements. Element filters have a different domain.
+        return Cardinality::Estimate(rows.rows().max(1));
     }
-    if !has_non_optional_filter {
-        return if file_count <= 1 {
-            bind_data.first_cardinality
-        } else {
-            Cardinality::Estimate(total.max(1))
-        };
-    }
-    let post_cardinality = total as f64 * DEFAULT_SELECTIVITY;
-    let post_cardinality: u64 = post_cardinality.as_();
-    Cardinality::Estimate(max(1, post_cardinality))
+    rows
 }
 
 pub fn to_string(bind_data: &BindState, map: &mut DuckdbStringMapRef) {
@@ -1005,7 +923,6 @@ pub fn to_string(bind_data: &BindState, map: &mut DuckdbStringMapRef) {
 
 pub fn serialize(bind_data: &BindState) -> VortexResult<Vec<u8>> {
     let mut state = SerializedBindState {
-        has_non_optional_filter: bind_data.has_non_optional_filter.load(Ordering::Relaxed),
         extension_mode: bind_data.extension_mode,
         ..Default::default()
     };
@@ -1070,9 +987,6 @@ pub fn deserialize(
         );
     }
 
-    bind_data
-        .has_non_optional_filter
-        .store(state.has_non_optional_filter, Ordering::Relaxed);
     bind_data.extension_mode = state.extension_mode.or(bind_data.extension_mode);
     bind_data.filters = state
         .filters
@@ -1247,9 +1161,6 @@ pub fn pushdown_unnest_filter(
             if elem_expr.return_dtype(&elem_dtype).is_err() {
                 return Ok(false);
             }
-            bind_data
-                .has_non_optional_filter
-                .store(true, Ordering::Relaxed);
             if let Some(unnest) = bind_data.unnest.as_mut() {
                 unnest.element_filters.push(elem_expr);
             }
@@ -1259,16 +1170,10 @@ pub fn pushdown_unnest_filter(
             if vx_expr.return_dtype(&bind_data.dtype).is_err() {
                 return Ok(false);
             }
-            bind_data
-                .has_non_optional_filter
-                .store(true, Ordering::Relaxed);
             bind_data.filters.push(vx_expr);
             Ok(true)
         }
         (true, true) => {
-            bind_data
-                .has_non_optional_filter
-                .store(true, Ordering::Relaxed);
             if let Some(unnest) = bind_data.unnest.as_mut() {
                 unnest.post_filters.push(vx_expr);
             }

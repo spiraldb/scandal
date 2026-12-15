@@ -88,7 +88,7 @@ extern duckdb_vx_data duckdb_table_scan_bind_clone(const void *table);
 
 extern DuckDbScanStats duckdb_table_scan_statistics(const void *table, size_t column);
 
-extern uint64_t duckdb_table_scan_file_count(const void *table);
+extern void duckdb_table_scan_cardinality(const void *table, duckdb_vx_node_statistics *stats);
 
 extern
 duckdb_vx_data duckdb_table_scan_init_global(const void *table,

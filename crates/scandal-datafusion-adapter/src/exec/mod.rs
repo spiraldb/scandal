@@ -26,7 +26,7 @@ use scandal::ScanKvCache;
 use scandal::format::ScanHints;
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::ScanResourceSnapshot;
-use scandal::operator::scan::{Scan, ScanOrder};
+use scandal::operator::scan::{Cardinality, Scan, ScanOrder};
 use scandal::plan::{ColMask, FieldId, FieldMask, Plan};
 use vortex_expr::{col, pack};
 use vortex_layout::layouts::row_idx::row_idx;
@@ -35,7 +35,7 @@ use vortex_array::dtype::DType;
 use vortex_session::VortexSession;
 
 use crate::expr::{
-    OpenTimeDynamicPruning, PushedPredicate, TranslatedFilter, contains_dynamic_filter,
+    OpenTimeDynamicPruning, PushedPredicate, contains_dynamic_filter,
     convert_dynamic_filter_to_vortex, extract_dynamic_field_ids, extract_open_time_dynamic_pruning,
     rebind_columns, remap_physical_expr_to_table, translate_physical_expr,
 };
@@ -79,13 +79,12 @@ pub struct ScandalExec {
     col_perm: Arc<[usize]>,
     is_identity_perm: bool,
     pushed_predicates: Vec<PushedPredicate>,
-    has_inexact_pushed_filter: bool,
+    has_untranslated_filter: bool,
     dynamic_filters: Vec<Arc<dyn PhysicalExpr>>,
     limit: Option<usize>,
     output_partitions: usize,
-    total_rows: u64,
+    cardinality: Cardinality,
     total_bytes: u64,
-    rows_exact: bool,
     lazy_files: bool,
     traversal: Traversal,
     with_row_address: bool,
@@ -114,7 +113,7 @@ impl ScandalExec {
         pushed_predicates: Vec<PushedPredicate>,
         limit: Option<usize>,
         output_partitions: usize,
-        total_rows: u64,
+        cardinality: impl Into<Cardinality>,
         total_bytes: u64,
         mut config: ScandalTableConfig,
         vortex_session: VortexSession,
@@ -173,13 +172,12 @@ impl ScandalExec {
             col_perm,
             is_identity_perm,
             pushed_predicates,
-            has_inexact_pushed_filter: false,
+            has_untranslated_filter: false,
             dynamic_filters: Vec::new(),
             limit,
             output_partitions: partitions,
-            total_rows,
+            cardinality: cardinality.into(),
             total_bytes,
-            rows_exact: false,
             lazy_files: false,
             traversal: Traversal::Unordered,
             with_row_address: false,
@@ -201,7 +199,7 @@ impl ScandalExec {
     /// was inexact (preventing `with_fetch` from truncating rows before DataFusion's residual `FilterExec`).
     #[must_use]
     pub const fn with_has_inexact_pushed_filter(mut self, has_inexact: bool) -> Self {
-        self.has_inexact_pushed_filter = has_inexact;
+        self.has_untranslated_filter = has_inexact;
         self
     }
 
@@ -209,14 +207,6 @@ impl ScandalExec {
     #[must_use]
     pub fn with_file_int_bounds(mut self, bounds: Arc<FxHashMap<FieldId, (i64, i64)>>) -> Self {
         self.file_int_bounds = bounds;
-        self
-    }
-
-    /// Marks whether `total_rows` counts the table's live rows exactly, rather than bounding
-    /// them because a file may delete rows its metadata cannot count.
-    #[must_use]
-    pub(crate) const fn with_rows_exact(mut self, rows_exact: bool) -> Self {
-        self.rows_exact = rows_exact;
         self
     }
 
@@ -332,7 +322,7 @@ impl ScandalExec {
     /// Total pre-known row count (`0` when `is_lazy_files()`).
     #[must_use]
     pub const fn total_rows(&self) -> u64 {
-        self.total_rows
+        self.cardinality.rows()
     }
 
     /// Total pre-known byte size.
@@ -349,8 +339,12 @@ impl ScandalExec {
 
     /// Returns `true` if any pushed static predicate is inexact.
     #[must_use]
-    pub const fn has_inexact_pushed_filter(&self) -> bool {
-        self.has_inexact_pushed_filter
+    pub fn has_inexact_pushed_filter(&self) -> bool {
+        self.has_untranslated_filter
+            || self
+                .pushed_predicates
+                .iter()
+                .any(PushedPredicate::has_residual)
     }
 
     /// Returns `true` if the virtual `__scandal_row_idx` column, each row's table row number, is
@@ -535,7 +529,7 @@ impl ScandalExec {
     }
 
     fn can_limit_output(&self) -> bool {
-        !self.has_inexact_pushed_filter
+        !self.has_inexact_pushed_filter()
             && self.dynamic_filters.is_empty()
             && self.traversal.segment_rows().is_none()
     }
@@ -563,13 +557,12 @@ impl ScandalExec {
             col_perm: Arc::clone(&self.col_perm),
             is_identity_perm: self.is_identity_perm,
             pushed_predicates: self.pushed_predicates.clone(),
-            has_inexact_pushed_filter: self.has_inexact_pushed_filter,
+            has_untranslated_filter: self.has_untranslated_filter,
             dynamic_filters: self.dynamic_filters.iter().map(Arc::clone).collect(),
             limit: self.limit,
             output_partitions: self.output_partitions,
-            total_rows: self.total_rows,
+            cardinality: self.cardinality,
             total_bytes: self.total_bytes,
-            rows_exact: self.rows_exact,
             lazy_files: self.lazy_files,
             traversal: self.traversal.clone(),
             with_row_address: self.with_row_address,
@@ -1003,30 +996,22 @@ impl ExecutionPlan for ScandalExec {
                 continue;
             }
 
-            match translate_physical_expr(
+            let translated = translate_physical_expr(
                 &expr,
                 &updated.projection,
                 updated.table_schema.as_ref(),
                 &updated.vortex_session,
-            ) {
-                TranslatedFilter::Exact(pred) => {
-                    if !updated.pushed_predicates.contains(&pred) {
-                        updated.pushed_predicates.push(pred);
-                    }
-                    changed = true;
-                    results.push(PushedDown::Yes);
+            );
+            results.push(if translated.is_exact() {
+                PushedDown::Yes
+            } else {
+                PushedDown::No
+            });
+            if let Some(pred) = translated.into_predicate() {
+                if !updated.pushed_predicates.contains(&pred) {
+                    updated.pushed_predicates.push(pred);
                 }
-                TranslatedFilter::Inexact(pred) => {
-                    if !updated.pushed_predicates.contains(&pred) {
-                        updated.pushed_predicates.push(pred);
-                    }
-                    updated.has_inexact_pushed_filter = true;
-                    changed = true;
-                    results.push(PushedDown::No);
-                }
-                TranslatedFilter::Unsupported => {
-                    results.push(PushedDown::No);
-                }
+                changed = true;
             }
         }
 
@@ -1054,34 +1039,29 @@ impl ExecutionPlan for ScandalExec {
             }
         }
 
-        if self.lazy_files || (!self.rows_exact && self.total_rows == 0) {
+        if self.lazy_files || self.cardinality == Cardinality::Estimate(0) {
             return Ok(Arc::new(Statistics::new_unknown(&self.projected_schema)));
         }
 
-        let has_del = !self.rows_exact;
-        let is_inexact =
-            !self.pushed_predicates.is_empty() || !self.dynamic_filters.is_empty() || has_del;
+        let rows = self.cardinality.filtered(
+            self.table.plan().dtype(),
+            self.pushed_predicates
+                .iter()
+                .filter(|pred| !pred.has_residual())
+                .map(PushedPredicate::expr),
+            |field| self.file_int_bounds.get(&field).copied(),
+        );
         let mut stats = build_schema_statistics(
             self.projected_schema.as_ref(),
             Some(&self.projection),
-            self.total_rows,
+            rows,
             &self.file_int_bounds,
-            has_del,
-            is_inexact,
+            self.cardinality.exact_rows().is_none(),
         );
-        if !self.pushed_predicates.is_empty() {
-            #[allow(clippy::cast_possible_truncation)]
-            let selectivity = 0.2_f64.powi(self.pushed_predicates.len() as i32);
+        // A residual or a late-bound filter may still change the output.
+        // Its selectivity is owned by DataFusion.
+        if self.has_inexact_pushed_filter() || !self.dynamic_filters.is_empty() {
             stats = stats.to_inexact();
-            #[allow(clippy::cast_possible_truncation)]
-            {
-                stats.num_rows = stats
-                    .num_rows
-                    .map(|n| ((n as f64 * selectivity).ceil() as usize).max(1));
-                stats.total_byte_size = stats
-                    .total_byte_size
-                    .map(|b| ((b as f64 * selectivity).ceil() as usize).max(1));
-            }
         }
         if self.limit.is_some() {
             stats = stats.with_fetch(self.limit, 0, 1)?;

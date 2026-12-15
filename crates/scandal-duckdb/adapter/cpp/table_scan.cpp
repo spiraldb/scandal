@@ -369,9 +369,7 @@ unique_ptr<BaseStatistics> TableScanStatistics(ClientContext &, const FunctionDa
 unique_ptr<NodeStatistics> TableScanCardinality(ClientContext &, const FunctionData *bind_data) {
     const TableScanBindData &bind = bind_data->Cast<TableScanBindData>();
     duckdb_vx_node_statistics stats = {};
-    duckdb_table_function_cardinality(bind.ffi_bind,
-                                      duckdb_table_scan_file_count(bind.ffi_table->DataPtr()),
-                                      &stats);
+    duckdb_table_scan_cardinality(bind.ffi_table->DataPtr(), &stats);
     auto out = make_uniq<NodeStatistics>();
     out->has_estimated_cardinality = stats.has_estimated_cardinality;
     out->estimated_cardinality = stats.estimated_cardinality;

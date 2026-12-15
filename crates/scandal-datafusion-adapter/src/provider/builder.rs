@@ -11,6 +11,7 @@ use object_store::ObjectStore;
 use object_store::ObjectStoreExt;
 use rustc_hash::FxHashMap;
 
+use scandal::operator::scan::Cardinality;
 use scandal::plan::LazyNode;
 use scandal::plan::{
     AggRequest, AggregateEmptyOptions, AggregateFnRef, AggregateFnVTableExt, FieldId,
@@ -89,12 +90,11 @@ pub(super) fn normalize_exposed_schema(schema: &SchemaRef) -> SchemaRef {
 pub(crate) fn build_schema_statistics(
     schema: &Schema,
     projection: Option<&[usize]>,
-    total_rows: u64,
+    rows: Cardinality,
     file_int_bounds: &FxHashMap<FieldId, (i64, i64)>,
     has_deletes: bool,
-    is_inexact: bool,
 ) -> Statistics {
-    let rows_usize = usize::try_from(total_rows).unwrap_or(usize::MAX);
+    let rows_usize = usize::try_from(rows.rows()).unwrap_or(usize::MAX);
     let fixed_row_width: Option<usize> = schema.fields().iter().try_fold(0usize, |acc, f| {
         f.data_type().primitive_width().map(|w| acc + w)
     });
@@ -133,7 +133,7 @@ pub(crate) fn build_schema_statistics(
         total_byte_size,
         column_statistics: col_stats,
     };
-    if is_inexact {
+    if matches!(rows, Cardinality::Estimate(_)) {
         stats = stats.to_inexact();
     }
     stats

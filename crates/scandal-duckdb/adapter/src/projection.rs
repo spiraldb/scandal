@@ -26,8 +26,6 @@ use vortex_utils::aliases::hash_set::HashSet;
 use crate::convert::try_from_table_filter;
 use crate::convert::try_from_virtual_column_filter;
 use crate::duckdb::LogicalType;
-use crate::duckdb::TableFilterClass;
-use crate::duckdb::TableFilterRef;
 use crate::duckdb::TableFilterSetRef;
 use crate::table_function::ColumnAggregate;
 
@@ -200,20 +198,11 @@ pub struct Filter {
     pub filter: Option<BoundExpression>,
     pub row_selection: Selection,
     pub row_range: Option<Range<u64>>,
-    pub has_non_optional_filter: bool,
 }
 
 fn push_filter_expr(filter_exprs: &mut Vec<Expression>, expr: &Expression) {
     if !filter_exprs.iter().any(|existing| existing == expr) {
         filter_exprs.push(expr.clone());
-    }
-}
-
-pub(crate) fn is_optional_table_filter(filter: &TableFilterRef) -> bool {
-    match filter.as_class() {
-        TableFilterClass::Optional(_) => true,
-        TableFilterClass::ExpressionRef(expr) => expr.is_optional_filter(),
-        _ => false,
     }
 }
 
@@ -229,8 +218,6 @@ impl Filter {
         dtype: &DType,
         unnest_col: Option<(usize, &DType)>,
     ) -> VortexResult<(Self, Vec<Expression>)> {
-        let mut has_non_optional_filter = false;
-
         let mut table_filter_exprs = Vec::new();
         let mut unnest_elem_filter_exprs = Vec::new();
         if let Some(filter) = table_filter_set {
@@ -238,8 +225,6 @@ impl Filter {
                 let idx_u: usize = idx.as_();
                 !is_virtual_column(column_ids[idx_u])
             }) {
-                has_non_optional_filter |= !is_optional_table_filter(ex);
-
                 let idx_u: usize = idx.as_();
                 let col_idx: usize = column_ids[idx_u].as_();
                 if let Some((unnest_idx, elem_dtype)) = unnest_col
@@ -280,7 +265,6 @@ impl Filter {
             filter,
             row_selection,
             row_range,
-            has_non_optional_filter,
         };
         Ok((out, unnest_elem_filter_exprs))
     }
