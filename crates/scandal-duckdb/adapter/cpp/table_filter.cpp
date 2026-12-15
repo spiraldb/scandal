@@ -2,6 +2,9 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 #include "table_filter.h"
+#include "join_filter.hpp"
+#include <atomic>
+#include <limits>
 #include <mutex>
 
 #include "duckdb/planner/table_filter.hpp"
@@ -202,4 +205,72 @@ extern "C" duckdb_value duckdb_vx_values_vec_get(duckdb_vx_values_vec ffi_vec, s
         return nullptr;
     }
     return reinterpret_cast<duckdb_value>(&(*vec)[idx]);
+}
+
+thread_local JoinScope *JoinScope::active = nullptr;
+
+extern "C" uint64_t duckdb_vx_bind_join_filter(duckdb_vx_expr expr, bool *drop_nulls) {
+    auto scope = JoinScope::active;
+    if (!scope || !scope->binding) {
+        return 0;
+    }
+    try {
+        auto child = reinterpret_cast<Expression *>(duckdb_vx_expr_get_bound_optional(expr));
+        if (!child || child->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+            return 0;
+        }
+        auto &fn = child->Cast<BoundFunctionExpression>();
+        if (fn.Function().GetName() != PrefixRangeScalarFun::NAME || !fn.BindInfo()) {
+            return 0;
+        }
+        auto &data = fn.BindInfo()->Cast<PrefixRangeFunctionData>();
+        auto &outer = reinterpret_cast<Expression *>(expr)->Cast<BoundFunctionExpression>();
+        if (!data.filter || !data.filter->IsInitialized() || !DirectJoinKey(outer, data.key_type) ||
+            !DirectJoinKey(fn, data.key_type)) {
+            return 0;
+        }
+        static std::atomic<uint64_t> next {1};
+        auto id = next.fetch_add(1, std::memory_order_relaxed);
+        scope->binding->push_back({id, data.filter.get(), data.key_type});
+        *drop_nulls = data.filters_null_values;
+        return id;
+    } catch (...) {
+        return 0;
+    }
+}
+
+extern "C" bool duckdb_vx_join_lookup(uint64_t id, const uint8_t *keys, const uint8_t *upper,
+                                      size_t count, size_t width, uint8_t *out) {
+    auto scope = JoinScope::active;
+    if (!scope || !count || count > std::numeric_limits<sel_t>::max()) {
+        return false;
+    }
+    try {
+        for (const auto &filter : scope->filters) {
+            if (filter.id != id || GetTypeIdSize(filter.type.InternalType()) != width) {
+                continue;
+            }
+            // Vector borrows these flat integer buffers only for this read-only call.
+            Vector input(filter.type, const_cast<data_ptr_t>(keys), count);
+            if (upper) {
+                Vector high(filter.type, const_cast<data_ptr_t>(upper), count);
+                for (idx_t i = 0; i < count; i++) {
+                    auto lo = input.GetValue(i);
+                    auto hi = high.GetValue(i);
+                    out[i] = lo <= hi && filter.bitmap->LookupRange(lo, hi) ==
+                                            FilterPropagateResult::FILTER_ALWAYS_FALSE;
+                }
+            } else {
+                SelectionVector selection(count);
+                auto matches = filter.bitmap->LookupKeys(input, selection, count);
+                for (idx_t i = 0; i < matches; i++) {
+                    out[selection.get_index(i)] = 1;
+                }
+            }
+            return true;
+        }
+    } catch (...) {
+        // The hash join always checks matches. An unavailable hint can be ignored.
+    }
+    return false;
 }

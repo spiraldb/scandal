@@ -7,6 +7,7 @@
 #include "error.hpp"
 #include "scan_state.hpp"
 #include "expr.h"
+#include "join_filter.hpp"
 #include "table_function.h"
 #include "adapter.h"
 
@@ -72,6 +73,7 @@ struct TableScanBindData final : TableFunctionData {
 };
 
 struct TableScanGlobalState final : GlobalTableFunctionState {
+    vector<JoinFilter> filters;
     idx_t MaxThreads() const override {
         return max_threads;
     }
@@ -228,12 +230,15 @@ unique_ptr<GlobalTableFunctionState> TableScanInitGlobal(ClientContext &context,
     };
 
     duckdb_vx_error error = nullptr;
-    const duckdb_vx_data ffi_global =
-        duckdb_table_scan_init_global(bind.ffi_table->DataPtr(), &ffi_input, &error);
+    auto result = make_uniq<TableScanGlobalState>();
+    duckdb_vx_data ffi_global;
+    {
+        JoinScope scope(result->filters, &result->filters);
+        ffi_global = duckdb_table_scan_init_global(bind.ffi_table->DataPtr(), &ffi_input, &error);
+    }
     if (error) {
         throw BinderException(IntoErrString(error));
     }
-    auto result = make_uniq<TableScanGlobalState>();
     result->ffi_global = unique_ptr<CData>(reinterpret_cast<CData *>(ffi_global));
     result->max_threads = duckdb_table_scan_max_threads(result->ffi_global->DataPtr());
     return result;
@@ -264,13 +269,17 @@ void TableScanFunction(ClientContext &, TableFunctionInput &input, DataChunk &ou
     while (true) {
         duckdb_vx_error error = nullptr;
         vector<unique_ptr<AsyncTask>> tasks;
-        const duckdb_vx_scan_status status = duckdb_table_scan_scan(
-            global.ffi_global->DataPtr(),
-            local.ffi_local->DataPtr(),
-            reinterpret_cast<duckdb_data_chunk>(&output),
-            reinterpret_cast<duckdb_vx_async_tasks>(&tasks),
-            reinterpret_cast<duckdb_vx_interrupt>(const_cast<InterruptState *>(parkable_task)),
-            &error);
+        duckdb_vx_scan_status status;
+        {
+            JoinScope scope(global.filters);
+            status = duckdb_table_scan_scan(
+                global.ffi_global->DataPtr(),
+                local.ffi_local->DataPtr(),
+                reinterpret_cast<duckdb_data_chunk>(&output),
+                reinterpret_cast<duckdb_vx_async_tasks>(&tasks),
+                reinterpret_cast<duckdb_vx_interrupt>(const_cast<InterruptState *>(parkable_task)),
+                &error);
+        }
         if (error) {
             throw InvalidInputException(IntoErrString(error));
         }

@@ -809,6 +809,76 @@ fn integer_equality_reaches_duckdb_and_filters_projected_away_keys() -> VortexRe
 }
 
 #[test]
+fn prefix_range_filter_reduces_rows_before_the_join() -> VortexResult<()> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    let conn = db.connect()?;
+    scandal_duckdb::initialize(&db)?;
+    conn.query("SET threads=4")?;
+    conn.query(
+        "CREATE TABLE native AS SELECT i AS payload,
+         CASE WHEN i%256 != 0 THEN (i%65536-32768)::INTEGER END AS k FROM range(131072) t(i)",
+    )?;
+    // Two clusters leave a hole spanning 14 of the 16 sorted Parquet row groups.
+    conn.query("CREATE TABLE build(k INTEGER)")?;
+    for (format, options) in [("parquet", ", ROW_GROUP_SIZE 8192"), ("vortex", "")] {
+        conn.query("INSERT INTO build SELECT CASE WHEN i < 128 THEN i-32768 ELSE i+32512 END FROM range(256) t(i)")?;
+        let path = dir.path().join(format!("probe.{format}"));
+        let path = path.display();
+        conn.query(&format!(
+            "COPY (SELECT * FROM native ORDER BY k) TO '{path}' (FORMAT {format}{options})"
+        ))?;
+        let source = format!("scandal_{format}('{path}')");
+        let sql = "SELECT payload FROM {t} JOIN build USING (k) ORDER BY payload";
+        assert_same(&conn, &source, sql)?;
+        if format == "vortex" {
+            assert_same(&conn, &format!("read_vortex('{path}')"), sql)?;
+        }
+
+        // A plan annotation only proves DuckDB offered a filter. Check actual scan output.
+        // Each key occurs twice, and the first build key is null in both copies.
+        let explain = format!(
+            "EXPLAIN (ANALYZE, FORMAT JSON) {}",
+            sql.replace("{t}", &source)
+        );
+        let plan = rows(&conn, &explain)?;
+        let Some(ExtractedValue::Varchar(json)) = plan.first().and_then(|row| row.get(1)) else {
+            return Err(vortex_err!("missing analyzed plan: {plan:?}"));
+        };
+        let (scan, output) = json
+            .as_str()
+            .split_once(&format!("\"scandal_{format}\""))
+            .and_then(|(_, scan)| scan.split_once("\"intermediate_rows\":"))
+            .ok_or_else(|| vortex_err!("missing scan metrics: {plan:?}"))?;
+        assert!(scan.contains(" IN PRF("), "{plan:?}");
+        assert!(output.trim_start().starts_with("510,"), "{plan:?}");
+
+        // Rebuild with different keys. Preserve a required predicate on the same column.
+        let filtered = "SELECT payload FROM {t} JOIN build USING (k) WHERE k < 0 ORDER BY payload";
+        conn.query(&format!(
+            "PREPARE probe AS {}",
+            filtered.replace("{t}", &source)
+        ))?;
+        for pass in 0..2 {
+            if pass == 1 {
+                conn.query("UPDATE build SET k = k // 2")?;
+            }
+            let expected = rows(&conn, &filtered.replace("{t}", "native"))?;
+            let actual = rows(&conn, "EXECUTE probe")?;
+            assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
+        }
+        conn.query("INSERT INTO build VALUES (NULL)")?;
+        assert_same(
+            &conn,
+            &source,
+            "SELECT payload FROM {t} p JOIN build b ON p.k IS NOT DISTINCT FROM b.k ORDER BY payload",
+        )?;
+        conn.query("DELETE FROM build")?;
+    }
+    Ok(())
+}
+
+#[test]
 fn join_bounds_apply_only_to_the_whole_input() -> VortexResult<()> {
     let dir = tempdir()?;
     let db = Database::open_in_memory()?;

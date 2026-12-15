@@ -5,6 +5,7 @@ mod compare;
 mod dtype;
 mod expr;
 pub(crate) mod integer_mean;
+pub(crate) mod join_filter;
 mod scalar;
 mod table_filter;
 #[cfg(feature = "_extension")]
