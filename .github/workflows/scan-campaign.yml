@@ -119,8 +119,8 @@ jobs:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "--cfg loom"
         run: |
           cargo test --profile ci --locked -p scandal --no-default-features --features loom --lib loom \
-            2>&1 | tee "${{ runner.temp }}/execution/loom.log"
-          grep -q '^test .*::loom_.* \.\.\. ok$' "${{ runner.temp }}/execution/loom.log"
+            -- --format=pretty --color never 2>&1 | tee "$RUNNER_TEMP/execution/loom.log"
+          scripts/check-loom-log.sh "$RUNNER_TEMP/execution/loom.log"
       - name: Retain host and concurrency results
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
