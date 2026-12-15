@@ -21,7 +21,7 @@ use crate::kernel::RowSet;
 use crate::plan::{
     BoundExpression, DecodeCx, DeleteSource, FieldId, FieldMask, FieldMaskOps, FieldSource, IoCx,
     KeySlice, LeafNode, PartitionSequence, Plan, PreloadedDeletes, ReadBuffers, RowSpan,
-    SeekGranularity, SortOrder, ZoneSource,
+    SeekGranularity, SortOrder, SplitAdvice, ZoneSource,
 };
 use crate::plan::{ListMapping, PartitionRowIndex, PartitionSource};
 
@@ -203,6 +203,28 @@ impl WindowedLeaf {
     }
 }
 
+fn shift_split_advice(
+    mut advice: SplitAdvice,
+    window: &Range<u64>,
+    parent_rows: u64,
+) -> SplitAdvice {
+    let win_rows = window.end.saturating_sub(window.start);
+    if win_rows < parent_rows && parent_rows > 0 {
+        advice.estimated_bytes = advice.estimated_bytes.saturating_mul(win_rows) / parent_rows;
+    }
+    if !advice.preferred_cuts.is_empty() {
+        let shifted: Vec<u64> = advice
+            .preferred_cuts
+            .iter()
+            .copied()
+            .filter(|&c| c > window.start && c < window.end)
+            .map(|c| c - window.start)
+            .collect();
+        advice.preferred_cuts = Arc::from(shifted);
+    }
+    advice
+}
+
 impl LeafNode for WindowedLeaf {
     fn row_count(&self) -> u64 {
         self.window.end.saturating_sub(self.window.start)
@@ -214,6 +236,28 @@ impl LeafNode for WindowedLeaf {
 
     fn seekable_granularity(&self) -> SeekGranularity {
         self.leaf.seekable_granularity()
+    }
+
+    fn split_advice(&self) -> SplitAdvice {
+        shift_split_advice(
+            self.leaf.split_advice(),
+            &self.window,
+            self.leaf.row_count(),
+        )
+    }
+
+    fn slice_window(&self, rows: Range<u64>) -> Option<Arc<dyn LeafNode>> {
+        let local_len = self.row_count();
+        let start = self.window.start.saturating_add(rows.start.min(local_len));
+        let end = self
+            .window
+            .start
+            .saturating_add(rows.end.min(local_len))
+            .max(start);
+        if let Some(sliced) = self.leaf.slice_window(start..end) {
+            return Some(sliced);
+        }
+        Some(Arc::new(Self::new(Arc::clone(&self.leaf), start..end)))
     }
 
     fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
@@ -330,6 +374,11 @@ impl FieldSource for WindowedFieldSource {
     fn seek_granularity(&self) -> Option<crate::plan::SeekGranularity> {
         self.fields.seek_granularity()
     }
+
+    fn split_advice(&self, masks: &[FieldMask]) -> Option<SplitAdvice> {
+        let advice = self.fields.split_advice(masks)?;
+        Some(shift_split_advice(advice, &self.window, self.parent_rows))
+    }
 }
 
 /// Structural `Plan` slicing, `DType` extraction, `SeekGranularity` inspection, and `ObjectId` discovery.
@@ -364,10 +413,16 @@ impl WindowedPlan {
                     clamped,
                 )?),
             }),
-            Plan::Leaf(leaf) => Arc::new(Plan::Leaf(Arc::new(WindowedLeaf::new(
-                Arc::clone(leaf),
-                clamped,
-            )))),
+            Plan::Leaf(leaf) => {
+                if let Some(sliced) = leaf.slice_window(clamped.clone()) {
+                    Arc::new(Plan::Leaf(sliced))
+                } else {
+                    Arc::new(Plan::Leaf(Arc::new(WindowedLeaf::new(
+                        Arc::clone(leaf),
+                        clamped,
+                    ))))
+                }
+            }
             Plan::Dict {
                 codes,
                 values,
@@ -550,6 +605,25 @@ impl WindowedPlan {
             Plan::List { mapping, .. } => Self::seek_granularity(mapping.offsets()),
             Plan::Lazy(_) | Plan::AsyncLeaf(_) => SeekGranularity::RowGroup,
             Plan::Empty { .. } => SeekGranularity::Row,
+        }
+    }
+
+    /// Returns format-supplied [`SplitAdvice`] for `plan`, peeling wrapper nodes.
+    #[must_use]
+    pub fn split_advice(plan: &Plan, masks: &[FieldMask]) -> Option<SplitAdvice> {
+        match plan {
+            Plan::Leaf(leaf) => Some(leaf.split_advice()),
+            Plan::Struct { fields, .. } => fields.split_advice(masks),
+            Plan::Dict { codes, .. } => Self::split_advice(codes, masks),
+            Plan::Zoned { data, .. }
+            | Plan::Indexed { data, .. }
+            | Plan::Selected { data, .. }
+            | Plan::Deleted { data, .. } => Self::split_advice(data, masks),
+            Plan::Empty { .. }
+            | Plan::Concat(_)
+            | Plan::List { .. }
+            | Plan::Lazy(_)
+            | Plan::AsyncLeaf(_) => None,
         }
     }
 
@@ -939,6 +1013,113 @@ mod tests {
         });
         let sliced_lazy = WindowedPlan::slice(&lazy_plan, 3..8)?;
         assert_eq!(drain_scan_u64(sliced_lazy), vec![4, 6]);
+        Ok(())
+    }
+
+    #[test]
+    fn split_advice_snap_cut_and_choose_anchor() {
+        use crate::plan::{SplitAdvice, SplitCost};
+
+        let page_advice = SplitAdvice {
+            interior_cost: SplitCost::Expensive,
+            alignment_rows: 8_192,
+            preferred_cuts: Arc::from([100_u64, 250, 400]),
+            estimated_bytes: 1_024,
+        };
+        assert_eq!(page_advice.snap_cut(240, 0..500, 20), Some(250));
+        assert_eq!(page_advice.snap_cut(240, 0..500, 5), None);
+        // Must be strictly inside bounds (100 is at bounds.start, so excluded).
+        assert_eq!(page_advice.snap_cut(105, 100..500, 20), None);
+
+        let aligned_advice = SplitAdvice {
+            interior_cost: SplitCost::Moderate,
+            alignment_rows: 64,
+            preferred_cuts: Arc::from([]),
+            estimated_bytes: 2_048,
+        };
+        assert_eq!(aligned_advice.snap_cut(130, 0..300, 10), Some(128));
+        assert_eq!(aligned_advice.snap_cut(60, 64..300, 10), None);
+        assert_eq!(aligned_advice.snap_cut(60, 0..64, 10), None);
+
+        let anchor = SplitAdvice::choose_anchor([
+            aligned_advice,
+            SplitAdvice {
+                interior_cost: SplitCost::Expensive,
+                alignment_rows: 0,
+                preferred_cuts: Arc::from([10_u64]),
+                estimated_bytes: 512,
+            },
+            page_advice.clone(),
+        ]);
+        assert_eq!(anchor, Some(page_advice));
+    }
+
+    #[derive(Debug)]
+    struct NativeSliceableTestLeaf {
+        window: std::ops::Range<u64>,
+    }
+
+    impl LeafNode for NativeSliceableTestLeaf {
+        fn row_count(&self) -> u64 {
+            self.window.end.saturating_sub(self.window.start)
+        }
+
+        fn dtype(&self) -> &DType {
+            static DT: DType = DType::Primitive(PType::U64, Nullability::NonNullable);
+            &DT
+        }
+
+        fn slice_window(&self, rows: std::ops::Range<u64>) -> Option<Arc<dyn LeafNode>> {
+            let len = self.row_count();
+            let start = self.window.start + rows.start.min(len);
+            let end = (self.window.start + rows.end.min(len)).max(start);
+            Some(Arc::new(Self { window: start..end }))
+        }
+
+        fn reads(&self, _rows: &RowSet, _out: &mut Vec<IoRequest>) {}
+
+        fn decode(
+            &self,
+            rows: &RowSet,
+            _bufs: &ReadBuffers,
+            _cx: &mut DecodeCx<'_>,
+        ) -> VortexResult<ArrayRef> {
+            let vals: Vec<u64> = rows
+                .to_runs_vec()
+                .into_iter()
+                .flatten()
+                .map(|r| self.window.start + r)
+                .collect();
+            Ok(PrimitiveArray::from_iter(vals).into_array())
+        }
+
+        fn probe_sorted(
+            &self,
+            _keys: &crate::plan::KeySlice<'_>,
+            _order: &crate::plan::SortOrder,
+            _bufs: &ReadBuffers,
+        ) -> Option<VortexResult<RowSet>> {
+            Some(Ok(RowSet::from_range(0..self.row_count().min(1))))
+        }
+    }
+
+    #[test]
+    fn native_slice_window_preserves_probe_sorted() -> VortexResult<()> {
+        let leaf = Arc::new(Plan::Leaf(Arc::new(NativeSliceableTestLeaf {
+            window: 0..100,
+        })));
+        let sliced = WindowedPlan::slice(&leaf, 20..50)?;
+        let Plan::Leaf(sliced_leaf) = sliced.as_ref() else {
+            return Err(vortex_error::vortex_err!("expected Plan::Leaf"));
+        };
+        assert_eq!(sliced_leaf.row_count(), 30);
+        let keys = crate::plan::KeySlice { len: 0, data: &[] };
+        let probed = sliced_leaf.probe_sorted(
+            &keys,
+            &crate::plan::SortOrder::ascending_sql(),
+            &ReadBuffers::default(),
+        );
+        assert!(matches!(probed, Some(Ok(rows)) if rows == RowSet::from_range(0..1)));
         Ok(())
     }
 }

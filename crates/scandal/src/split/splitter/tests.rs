@@ -123,3 +123,73 @@ fn request_candidates_and_stored_deletes_rebase_independently_at_live_cuts() -> 
     }
     Ok(())
 }
+
+#[derive(Debug)]
+struct AdvisedTestLeaf {
+    rows: u64,
+    preferred_cuts: Arc<[u64]>,
+}
+
+impl crate::plan::LeafNode for AdvisedTestLeaf {
+    fn row_count(&self) -> u64 {
+        self.rows
+    }
+
+    fn dtype(&self) -> &vortex_array::dtype::DType {
+        static DT: vortex_array::dtype::DType = vortex_array::dtype::DType::Primitive(
+            vortex_array::dtype::PType::U64,
+            vortex_array::dtype::Nullability::NonNullable,
+        );
+        &DT
+    }
+
+    fn split_advice(&self) -> crate::plan::SplitAdvice {
+        crate::plan::SplitAdvice {
+            interior_cost: crate::plan::SplitCost::Expensive,
+            alignment_rows: 0,
+            preferred_cuts: Arc::clone(&self.preferred_cuts),
+            estimated_bytes: self.rows * 8,
+        }
+    }
+
+    fn reads(&self, _rows: &RowSet, _out: &mut Vec<crate::io::IoRequest>) {}
+
+    fn decode(
+        &self,
+        _rows: &RowSet,
+        _bufs: &crate::plan::ReadBuffers,
+        _cx: &mut crate::plan::DecodeCx<'_>,
+    ) -> VortexResult<vortex_array::ArrayRef> {
+        vortex_bail!("decode not used in splitter test")
+    }
+}
+
+#[test]
+fn splitter_snaps_cuts_to_split_advice_when_both_sides_have_live_rows() -> VortexResult<()> {
+    let leaf = Arc::new(Plan::Leaf(Arc::new(AdvisedTestLeaf {
+        rows: 100,
+        preferred_cuts: Arc::from([40_u64, 80]),
+    })));
+    // Unfiltered: raw_cut is 50, max_drift is 25, snaps to preferred_cut 40.
+    let SplitterProgress::Done(splits) = Splitter::new(Arc::clone(&leaf), 2).step()? else {
+        vortex_bail!("unexpected I/O")
+    };
+    assert_eq!(splits.len(), 2);
+    assert_eq!(splits[0].root_row_range, 0..40);
+    assert_eq!(splits[1].root_row_range, 40..100);
+
+    // If rows 0..45 are deleted, snapping to 40 would leave 0 live rows on the left.
+    // Splitter must reject the snap and fall back to the raw live cut so both sides make progress.
+    let deleted = Arc::new(Plan::Deleted {
+        data: leaf,
+        deletes: Arc::new(Positions(RowSet::from_range(0..45))),
+    });
+    let SplitterProgress::Done(splits) = Splitter::new(deleted, 2).step()? else {
+        vortex_bail!("unexpected I/O")
+    };
+    assert_eq!(splits.len(), 2);
+    assert!(splits[0].estimated_live_rows > 0);
+    assert!(splits[1].estimated_live_rows > 0);
+    assert_ne!(splits[0].root_row_range.end, 40);
+    Ok(())
+}
