@@ -6,9 +6,10 @@ read payloads. An observed rate can depend on filters already applied, row
 group pruning and dynamic predicates. It cannot stand in for a base-table
 estimate during planning.
 
-The adapter used to expose a row estimate but no column statistics. For
-required complex predicates it accepts, it multiplies the estimate by 0.2
-once. Those predicates disappear from DuckDB's logical filter list. The scan
+The adapter used to expose a row estimate but no column statistics.
+In the version measured here, the adapter discounted the row estimate
+to 20% once for complex predicates accepted by the scan. Those
+predicates disappear from DuckDB's logical filter list. The scan
 can still display them in EXPLAIN. Unsupported predicates stay with DuckDB.
 
 ## What DuckDB can now see
@@ -44,8 +45,9 @@ columns isolate the effect of keeping the predicate visible.
 | `k = 133 AND bucket = 33` | 1 | 20,000 | 1 | 1 |
 | `k < 10` | 10 | 20,000 | 20,000 | 20,000 |
 
-These dense keys are favorable to range inference. Skew, sparse keys,
-correlated filters and range selectivity remain open problems.
+These dense keys are favorable to range inference. The subsequent
+[shared estimator](scan-cardinality.md) changes the scan estimate for
+`k < 10` to 10. Skew, sparse keys and correlation remain limitations.
 
 ## Matched local measurements
 

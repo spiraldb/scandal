@@ -6,13 +6,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use arrow_schema::Schema;
 use datafusion::common::{DataFusionError, Result as DFResult};
 use scandal::format::DirectorySnapshot;
-use scandal::plan::{AggRequest, LazyNode, Plan};
+use scandal::operator::scan::Cardinality;
+use scandal::plan::{LazyNode, Plan};
 use vortex_arrow::ArrowSessionExt;
 use vortex_session::VortexSession;
 
 use super::{TableIo, vortex_to_df_err};
-
-use super::builder::vx_scalar_u64;
 
 /// A table as one declarative [`Plan`], usually a [`scandal::format::Directory`] of its files'
 /// nodes: each file a node its format opened, or one that opens it when a scan reaches it.
@@ -59,7 +58,7 @@ impl ScandalTable {
     }
 
     fn with_execution(plan: Arc<Plan>, execution: Execution) -> Self {
-        let may_have_deletes = plan.may_have_deletes(plan.live_row_count());
+        let may_have_deletes = Cardinality::of(&plan).may_have_deletes(plan.row_domain());
         Self {
             plan,
             execution,
@@ -154,42 +153,6 @@ impl ScandalTable {
     #[must_use]
     pub const fn may_have_deletes(&self) -> bool {
         self.may_have_deletes
-    }
-}
-
-/// Row counts of a plan beyond the rows it addresses.
-pub(crate) trait LiveRows {
-    /// The live rows, when the plan's metadata knows them exactly.
-    fn live_row_count(&self) -> Option<u64>;
-    fn exact_physical_rows(&self) -> Option<u64>;
-
-    /// Absence of deletes needs two exact counts. An equal estimate is insufficient.
-    fn may_have_deletes(&self, live: Option<u64>) -> bool {
-        !matches!(live.zip(self.exact_physical_rows()), Some((a, b)) if a == b)
-    }
-}
-
-impl LiveRows for dyn LazyNode {
-    fn exact_physical_rows(&self) -> Option<u64> {
-        self.row_domain().exact_rows()
-    }
-
-    fn live_row_count(&self) -> Option<u64> {
-        self.exact_summary(&AggRequest::row_count())
-            .as_ref()
-            .and_then(vx_scalar_u64)
-    }
-}
-
-impl LiveRows for Plan {
-    fn exact_physical_rows(&self) -> Option<u64> {
-        self.row_domain().exact_rows()
-    }
-
-    fn live_row_count(&self) -> Option<u64> {
-        self.exact_summary(&AggRequest::row_count())
-            .as_ref()
-            .and_then(vx_scalar_u64)
     }
 }
 

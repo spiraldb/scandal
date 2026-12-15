@@ -33,7 +33,6 @@ use crate::registration::{Root, Source};
 use crate::table_function::Cardinality;
 use crate::{BindInput, PlanBinding, TableScan};
 use scandal::operator::scan::Scan;
-use scandal::plan::{AggRequest, Plan};
 use vortex::session::VortexSession;
 
 use crate::native_io::Polled;
@@ -71,17 +70,6 @@ pub(crate) struct TableBindState {
 impl TableBindState {
     pub(crate) fn file_count(&self) -> u64 {
         self.file_count
-    }
-}
-
-impl Cardinality {
-    fn of(root: &Plan) -> Self {
-        root.exact_summary(&AggRequest::row_count())
-            .and_then(|rows| rows.as_primitive_opt()?.as_::<u64>())
-            .map_or_else(
-                || Self::Estimate(root.row_domain().estimated_rows().max(1)),
-                Self::Exact,
-            )
     }
 }
 
@@ -213,8 +201,8 @@ pub(crate) fn table_scan_init_global(
     let rows = table
         .bind
         .first_cardinality
-        .rows()
-        .saturating_mul(table.file_count().max(1));
+        .extrapolate(table.file_count())
+        .rows();
     let projected_dtype = match base.emit() {
         scandal::plan::Emit::Project(expr) => expr.dtype(),
         _ => &table.bind.dtype,

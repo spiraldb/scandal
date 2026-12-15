@@ -7,6 +7,7 @@
 //! range coalescing under [CoalesceConfig].
 
 pub(crate) mod admission;
+pub(crate) mod cardinality;
 pub mod coalesce;
 pub mod cursor;
 pub mod dict_filter;

@@ -9,13 +9,14 @@ use futures::{StreamExt, TryStreamExt, stream};
 use rustc_hash::FxHashMap;
 use scandal::format::{Directory, FileFormat};
 use scandal::io::ObjectSpec;
+use scandal::operator::scan::Cardinality;
 use scandal::plan::{IoCx, LazyNode};
 
 use vortex_array::dtype::{DType, Nullability, StructFields};
 use vortex_arrow::ArrowSessionExt;
 use vortex_buffer::ByteBuffer;
 
-use super::table::{LiveRows, join_format_names};
+use super::table::join_format_names;
 use super::{
     ScandalObjectEntry, ScandalStorage, ScandalTable, ScandalTableConfig, ScandalTableProvider,
     TableIo, extract_file_int_bounds, normalize_exposed_schema, vortex_to_df_err,
@@ -131,8 +132,7 @@ impl ScandalTableProvider {
         };
         let schema = exposed_schema(&config, &dtype)?;
 
-        let mut total_rows = 0_u64;
-        let mut rows_exact = true;
+        let mut cardinality = Cardinality::Exact(0);
         let mut may_have_deletes = config.has_deletes;
         let mut kept = Vec::with_capacity(files.len());
         let formats = join_format_names(files.iter().map(|file| file.format.name()));
@@ -142,11 +142,9 @@ impl ScandalTableProvider {
             // Validate even when the next scan will reopen this file. A host may
             // answer COUNT from registration statistics without starting a scan.
             let metadata = directory.resolve_file(metadata).map_err(vortex_to_df_err)?;
-            let live = metadata.live_row_count();
-            rows_exact &= live.is_some();
-            total_rows = total_rows
-                .saturating_add(live.unwrap_or_else(|| metadata.row_domain().estimated_rows()));
-            may_have_deletes |= file.has_deletes || metadata.may_have_deletes(live);
+            let live = Cardinality::of_node(metadata.as_ref());
+            cardinality = cardinality.concat(live);
+            may_have_deletes |= file.has_deletes || live.may_have_deletes(metadata.row_domain());
             // Metadata with scheduler-local IDs cannot survive registration.
             // Reopen just that descriptor in the consuming execution.
             if config.cache_metadata {
@@ -173,8 +171,7 @@ impl ScandalTableProvider {
             table,
             storage,
             schema,
-            total_rows,
-            rows_exact,
+            cardinality,
             total_bytes,
             lazy_files: false,
             file_int_bounds,

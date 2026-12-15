@@ -90,6 +90,8 @@ fn expr_any(expr: &Arc<dyn PhysicalExpr>) -> &dyn Any {
 pub struct PushedPredicate {
     expr: Expression,
     cols: Arc<[FieldId]>,
+    // DataFusion retains a FilterExec for this predicate and costs it there.
+    residual: bool,
 }
 
 impl PushedPredicate {
@@ -101,7 +103,17 @@ impl PushedPredicate {
         Self {
             expr,
             cols: Arc::from(cols),
+            residual: false,
         }
+    }
+
+    pub(crate) fn with_residual(mut self) -> Self {
+        self.residual = true;
+        self
+    }
+
+    pub(crate) fn has_residual(&self) -> bool {
+        self.residual
     }
 
     /// Underlying open [`Expression`].
@@ -166,7 +178,8 @@ impl TranslatedFilter {
     #[must_use]
     pub fn into_predicate(self) -> Option<PushedPredicate> {
         match self {
-            Self::Exact(p) | Self::Inexact(p) => Some(p),
+            Self::Exact(p) => Some(p),
+            Self::Inexact(p) => Some(p.with_residual()),
             Self::Unsupported => None,
         }
     }
