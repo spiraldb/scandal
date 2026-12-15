@@ -14,8 +14,8 @@ use vortex_mask::Mask;
 use crate::compile::{EvidenceEvaluator, ScanProgram};
 use crate::operator::scan::ScanRequest;
 use crate::plan::{
-    Chunking, ConstantLeaf, Emit, FieldMaskOps, FieldSource, Lambda, ListMapping, Plan, RowIdLeaf,
-    RowSet, UnnestNullHandling, UnnestSpec, ZoneBounds, col, get_item, is_null, list_contains,
+    ConstantLeaf, Emit, FieldMaskOps, FieldSource, Lambda, ListMapping, Plan, RowIdLeaf, RowSet,
+    UnnestNullHandling, UnnestSpec, ZoneBounds, col, get_item, is_null, list_contains,
     list_transform, lit, not_eq, pack, root, var,
 };
 use crate::scan::{Scan, ScanOrder, ScanWorkerProgress};
@@ -139,7 +139,7 @@ fn overlapping_views_replay_selected_elements_in_parent_order_across_pages() -> 
                 ScanRequest::from_program(Arc::clone(&program)),
                 order,
             )?
-            .with_chunking(Chunking::Aligned { max_rows })
+            .with_unnest_max_rows(max_rows)
             .start();
             let actual = collect_rows(&scan, &virtual_dtype, max_rows)?;
             assert_eq!(actual, expected, "{order:?}, page size {max_rows}");
@@ -225,7 +225,7 @@ fn root_views_project_element_fields_instead_of_parent_fields() -> VortexResult<
         ScanRequest::from_program(program),
         ScanOrder::RowOrdered,
     )?
-    .with_chunking(Chunking::Aligned { max_rows: 3 })
+    .with_unnest_max_rows(3)
     .start();
     let mut worker = scan.worker();
     let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
@@ -325,7 +325,7 @@ fn preserve_nulls_distinguishes_a_null_struct_from_a_null_list() -> VortexResult
                 ScanRequest::from_program(program),
                 ScanOrder::RowOrdered,
             )?
-            .with_chunking(Chunking::Aligned { max_rows: 3 })
+            .with_unnest_max_rows(3)
             .start();
             let mut worker = scan.worker();
             let mut actual = Vec::new();

@@ -1,4 +1,4 @@
-//! Core Plan IR (`Chunking`, `Plan`) and sub-plan helpers.
+//! Core Plan IR (`Plan`) and sub-plan helpers.
 
 mod aggregate_order;
 pub(crate) use aggregate_order::SumBounds;
@@ -145,41 +145,6 @@ impl<T: ?Sized> From<Arc<T>> for PinnedArcKey<T> {
     #[inline]
     fn from(arc: Arc<T>) -> Self {
         Self::new(arc)
-    }
-}
-
-/// Output chunk boundary contract for emitted batches.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum Chunking {
-    /// Slice `StructArray` fields to the local union of projected columns' chunk cuts within a morsel,
-    /// and sub-slice giant compressed runs (e.g., `RunEnd`) to `max_rows` before canonicalization.
-    /// Zero nested `ChunkedArray`s (prevents `vortex-cuda` crashes & preserves DuckDB `ReusableDict`).
-    Aligned { max_rows: usize },
-    /// Fixed target batch size (ideal for 5,000-column ultra-wide Arrow scans where chunk unions fragment).
-    Unaligned { target_rows: usize },
-}
-
-impl Chunking {
-    /// Maximum/target row count per emitted batch for pagination (`>= 1`).
-    #[inline]
-    #[must_use]
-    pub const fn max_rows(self) -> usize {
-        match self {
-            Self::Aligned { max_rows } => {
-                if max_rows == 0 {
-                    1
-                } else {
-                    max_rows
-                }
-            }
-            Self::Unaligned { target_rows } => {
-                if target_rows == 0 {
-                    1
-                } else {
-                    target_rows
-                }
-            }
-        }
     }
 }
 

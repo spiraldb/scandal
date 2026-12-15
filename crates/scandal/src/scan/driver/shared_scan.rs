@@ -256,7 +256,7 @@ impl SharedScan {
                 unnest_max_rows: request
                     .program()
                     .is_unnest()
-                    .then(|| options.chunking.max_rows()),
+                    .then(|| options.unnest_max_rows.max(1)),
                 delivery_row_ends: output.segments().map(|s| Arc::clone(s.delivery_row_ends())),
                 session: request.session().clone(),
             }),

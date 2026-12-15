@@ -42,7 +42,7 @@ use crate::kernel::CoalesceConfig;
 use crate::operator::scan::ScanRequest;
 use crate::plan::ListMapping;
 use crate::plan::{
-    AggRequest, AggregateFnRef, Chunking, ColMask, CompareOperator, DecodeCx, DeleteSource,
+    AggRequest, AggregateFnRef, ColMask, CompareOperator, DecodeCx, DeleteSource,
     DynamicExpression, DynamicExpressionOptions, DynamicExpressionSource, Emit, EvidenceCost,
     Field, FieldId, FieldMask, FieldMaskOps, FieldPath, FieldSource, IndexEvidence, IoCx, LazyNode,
     LeafNode, PartitionRowIndex, PartitionSource, Plan, ReadBuffers, RowSet, ScalarFnExprExt,
@@ -3915,14 +3915,14 @@ fn unnest_post_filter_preserves_run_end_and_respects_row_limit_and_chunking() ->
         assert_eq!(lim_vals, vec![20, 30, 40]);
     }
 
-    // 3. `with_chunking(Chunking::Aligned { max_rows: 4 })`: splits 9-row fan-out morsel into `[4, 4, 1]`
+    // 3. `with_unnest_max_rows(4)`: splits 9-row fan-out morsel into `[4, 4, 1]`
     //    sharing the same encoded page across all three views.
     let chunked_scan = Scan::builder(
         build_concat(),
         ScanRequest::from_program(Arc::clone(&program)),
         ScanOrder::RowOrdered,
     )?
-    .with_chunking(Chunking::Aligned { max_rows: 4 })
+    .with_unnest_max_rows(4)
     .start();
     let (chunked_batches, _) = collect_all_batches(&chunked_scan)?;
     let lens: Vec<usize> = chunked_batches.iter().map(ArrayRef::len).collect();
@@ -3959,7 +3959,7 @@ fn unnest_post_filter_preserves_run_end_and_respects_row_limit_and_chunking() ->
             mode,
         )?
         .with_row_limit(6)
-        .with_chunking(Chunking::Aligned { max_rows: 4 })
+        .with_unnest_max_rows(4)
         .start();
         let mut first_worker = scan.worker();
         let first = loop {
@@ -5797,7 +5797,7 @@ fn wave1_unnest_paginates_high_fanout_and_preserves_parent_row_idx() -> VortexRe
             mode,
         )?
         .with_row_idx_offset(1000)
-        .with_chunking(Chunking::Aligned { max_rows: 3 });
+        .with_unnest_max_rows(3);
         let scan = if limited {
             builder.with_row_limit(4)
         } else {
@@ -5943,7 +5943,7 @@ fn dynamic_parent_tightening_does_not_replay_streamed_unnest_pages() -> VortexRe
         )?;
         let request = ScanRequest::new(Some(pred), Emit::unnest(spec.clone()));
         let scan = Scan::builder(plan, request, mode)?
-            .with_chunking(Chunking::Aligned { max_rows: 2 })
+            .with_unnest_max_rows(2)
             .start();
         let mut worker = scan.worker();
         let mut values = Vec::new();

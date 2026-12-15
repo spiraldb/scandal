@@ -17,7 +17,7 @@ use crate::io::{IoLimits, IoScheduler, ObjectBinding};
 use crate::kernel::{LateMatCostGate, LateMaterializationMode};
 use crate::morsel::ConjunctEwmaTable;
 use crate::operator::scan::ScanRequest;
-use crate::plan::{Chunking, Plan};
+use crate::plan::Plan;
 use crate::sync::{OrderBuffer, RowLimit};
 
 use super::shared_scan::{ExecutionConfig, ResultDelivery};
@@ -212,9 +212,9 @@ impl ScanBuilder {
         self
     }
 
-    /// Configure output batch sizes.
-    pub const fn with_chunking(mut self, chunking: Chunking) -> Self {
-        self.execution_config.options.chunking = chunking;
+    /// Configure output batch sizes for unnest scans (`>= 1`).
+    pub const fn with_unnest_max_rows(mut self, max_rows: usize) -> Self {
+        self.execution_config.options.unnest_max_rows = if max_rows == 0 { 1 } else { max_rows };
         self
     }
 

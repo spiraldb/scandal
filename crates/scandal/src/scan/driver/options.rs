@@ -4,7 +4,6 @@ use std::sync::Arc;
 
 use crate::cache::ScanKvCache;
 use crate::kernel::{LateMatCostGate, LateMaterializationMode};
-use crate::plan::Chunking;
 
 use super::Scan;
 
@@ -24,8 +23,8 @@ pub enum EvidencePolicy {
 /// Declarative sans-IO execution options for [`Scan`].
 #[derive(Clone, Debug)]
 pub struct ScanOptions {
-    /// Emitted batch chunking contract (`Aligned { max_rows: 65_536 }` default).
-    pub chunking: Chunking,
+    /// Maximum row count per emitted unnest batch (`65_536` default, clamped to `>= 1`).
+    pub unnest_max_rows: usize,
     /// Expected number of concurrent [`ScanWorker`](crate::operator::scan::ScanWorker)s joining this scan (`1` default).
     pub expected_workers: usize,
     /// Global row-index base offset added to `vortex.row_idx` projections (`0` default).
@@ -54,7 +53,7 @@ pub struct ScanOptions {
 
 impl PartialEq for ScanOptions {
     fn eq(&self, other: &Self) -> bool {
-        self.chunking == other.chunking
+        self.unnest_max_rows == other.unnest_max_rows
             && self.expected_workers == other.expected_workers
             && self.row_idx_offset == other.row_idx_offset
             && self.evidence_policy == other.evidence_policy
@@ -91,7 +90,7 @@ impl ScanOptions {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            chunking: Scan::DEFAULT_CHUNKING,
+            unnest_max_rows: Scan::DEFAULT_UNNEST_MAX_ROWS,
             expected_workers: 1,
             row_idx_offset: 0,
             late_mat_gate: LateMatCostGate::new(),
@@ -111,10 +110,10 @@ impl ScanOptions {
         self
     }
 
-    /// Overrides the emitted batch [`Chunking`] contract.
+    /// Overrides the maximum row count per emitted unnest batch (`>= 1`).
     #[must_use]
-    pub const fn with_chunking(mut self, chunking: Chunking) -> Self {
-        self.chunking = chunking;
+    pub const fn with_unnest_max_rows(mut self, max_rows: usize) -> Self {
+        self.unnest_max_rows = if max_rows == 0 { 1 } else { max_rows };
         self
     }
 

@@ -145,14 +145,11 @@ impl ScanWorker {
                 .program()
                 .unnest_spec()
                 .is_some_and(|s| s.post_filter.is_some());
+        let unnest_max_rows = self.registration.options.unnest_max_rows.max(1);
         let page_raw_rows = if has_elem_or_post_filter {
-            self.registration
-                .options
-                .chunking
-                .max_rows()
-                .saturating_mul(4)
+            unnest_max_rows.saturating_mul(4)
         } else {
-            self.registration.options.chunking.max_rows()
+            unnest_max_rows
         };
         let Some(page_offsets) =
             offsets_plan.take_next_page(page_raw_rows, self.registration.output.is_reverse_rows())

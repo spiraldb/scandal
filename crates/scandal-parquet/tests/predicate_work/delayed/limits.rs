@@ -1,7 +1,7 @@
 //! Invariant checks only. No host slicing or timed comparisons here.
 use arrow_array::ListArray;
 use arrow_array::types::UInt64Type;
-use scandal::plan::{Chunking, Emit, UnnestNullHandling, UnnestSpec};
+use scandal::plan::{Emit, UnnestNullHandling, UnnestSpec};
 use vortex_array::dtype::FieldPath;
 
 use super::*;
@@ -37,7 +37,7 @@ impl HostMemoryAccountant for HardCap {
 fn checked_scan(
     bytes: &Bytes,
     limit: usize,
-    chunking: Chunking,
+    unnest_max_rows: usize,
     request: impl FnOnce(&ParquetFile) -> VortexResult<ScanRequest>,
 ) -> VortexResult<(Output, Vec<Range<u64>>)> {
     let object = object_spec(bytes)?;
@@ -60,7 +60,7 @@ fn checked_scan(
         scheduler,
         ScanOrder::RowOrdered,
     )?
-    .map_options(|options| options.with_chunking(chunking))
+    .map_options(|options| options.with_unnest_max_rows(unnest_max_rows))
     .start();
     let result = drive(&scan, &driver, &budget, 1, Variant::Base);
     // Check teardown on failure too. The pump joins after its final ack.
@@ -91,13 +91,13 @@ fn hard_limit_retries_exact_grants_and_releases_on_denial() -> VortexResult<()> 
     };
     // The host may refuse the rounded reservation but must fund the
     // exact transfer when it fits. A smaller cap rules out a full input.
-    let (out, _) = checked_scan(&bytes, 512 << 10, Scan::DEFAULT_CHUNKING, request)?;
+    let (out, _) = checked_scan(&bytes, 512 << 10, Scan::DEFAULT_UNNEST_MAX_ROWS, request)?;
     assert!(
         out.rows
             .into_iter()
             .eq((0..ROWS).filter(|&r| case.a(r) > 0 && case.b(r) > 0))
     );
-    let Err(error) = checked_scan(&bytes, 192 << 10, Scan::DEFAULT_CHUNKING, request) else {
+    let Err(error) = checked_scan(&bytes, 192 << 10, Scan::DEFAULT_UNNEST_MAX_ROWS, request) else {
         vortex_bail!("unexpected success below the required input size")
     };
     assert!(error.to_string().contains("Parquet hard cap"), "{error}");
@@ -122,14 +122,13 @@ fn unnest_chunks_before_host_delivery() -> VortexResult<()> {
     let bytes = Bytes::from(data);
     let mut baseline = None;
     for max_rows in [1024, 128] {
-        let (out, reads) =
-            checked_scan(&bytes, 512 << 10, Chunking::Aligned { max_rows }, |file| {
-                let path = FieldPath::from_name("items");
-                let dtype =
-                    UnnestSpec::virtual_row_dtype(file.dtype(), &path, UnnestNullHandling::Drop)?;
-                let spec = UnnestSpec::new(path, bound::root(dtype));
-                Ok(ScanRequest::new(None, Emit::unnest(spec)))
-            })?;
+        let (out, reads) = checked_scan(&bytes, 512 << 10, max_rows, |file| {
+            let path = FieldPath::from_name("items");
+            let dtype =
+                UnnestSpec::virtual_row_dtype(file.dtype(), &path, UnnestNullHandling::Drop)?;
+            let spec = UnnestSpec::new(path, bound::root(dtype));
+            Ok(ScanRequest::new(None, Emit::unnest(spec)))
+        })?;
         eprintln!(
             "engine chunk {max_rows}, batches {}, largest {}",
             out.batches, out.largest_batch

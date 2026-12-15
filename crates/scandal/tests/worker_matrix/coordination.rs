@@ -17,7 +17,7 @@ use scandal::io::{
 };
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder, ScanWorker, ScanWorkerProgress};
-use scandal::plan::{Chunking, Plan};
+use scandal::plan::Plan;
 use vortex_array::ExecutionCtx;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::buffer::BufferHandle;
@@ -101,7 +101,7 @@ impl Trial {
         let scan =
             Scan::builder_with_scheduler(plan, query, Arc::clone(&io), ScanOrder::Unordered)?
                 .with_expected_workers(owners)
-                .with_chunking(Chunking::Aligned { max_rows: 1 })
+                .with_unnest_max_rows(1)
                 .start();
         let mut workers: Vec<_> = (0..owners).map(|_| scan.worker()).collect();
         let publish_start = Instant::now();

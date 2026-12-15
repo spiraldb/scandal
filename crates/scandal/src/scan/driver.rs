@@ -15,7 +15,7 @@ use crate::kernel::LateMatCostGate;
 use crate::morsel::ConjunctEwmaTable;
 use crate::operator::scan::ScanRequest;
 use crate::plan::Emit;
-use crate::plan::{Chunking, Plan};
+use crate::plan::Plan;
 use crate::split::Splitter;
 use crate::sync::{OrderBuffer, RowLimit};
 use vortex_error::VortexResult;
@@ -204,7 +204,7 @@ impl fmt::Debug for Scan {
                 &self.shared_scan.options.expected_workers,
             )
             .field("row_idx_offset", &self.shared_scan.options.row_idx_offset)
-            .field("chunking", &self.shared_scan.options.chunking)
+            .field("unnest_max_rows", &self.shared_scan.options.unnest_max_rows)
             .finish_non_exhaustive()
     }
 }
@@ -221,8 +221,8 @@ impl Scan {
         }
     }
 
-    /// Default emitted batch chunking (`Aligned { max_rows: 65_536 }`).
-    pub const DEFAULT_CHUNKING: Chunking = Chunking::Aligned { max_rows: 65_536 };
+    /// Default maximum row count per emitted unnest batch (`65_536`).
+    pub const DEFAULT_UNNEST_MAX_ROWS: usize = 65_536;
 
     /// Validate a direct root and start it on a default scheduler.
     pub fn open(
@@ -261,10 +261,10 @@ impl Scan {
         self.shared_scan.options.late_mat_gate
     }
 
-    /// Returns the configured [`Chunking`] contract.
+    /// Returns the configured maximum row count per emitted unnest batch.
     #[must_use]
-    pub fn chunking(&self) -> Chunking {
-        self.shared_scan.options.chunking
+    pub fn unnest_max_rows(&self) -> usize {
+        self.shared_scan.options.unnest_max_rows.max(1)
     }
 
     /// Returns the expected concurrent worker count for this scan.
@@ -287,7 +287,7 @@ impl Scan {
         {
             return usize::try_from(rows)
                 .unwrap_or(usize::MAX)
-                .div_ceil(self.chunking().max_rows());
+                .div_ceil(self.unnest_max_rows());
         }
         units
     }
