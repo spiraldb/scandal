@@ -34,6 +34,11 @@ impl Display for ExpressionRef {
 }
 
 impl ExpressionRef {
+    pub(crate) fn is_optional_filter(&self) -> bool {
+        // SAFETY: the expression is borrowed for the duration of the call.
+        unsafe { cpp::duckdb_vx_expr_is_optional_filter(self.as_ptr()) }
+    }
+
     pub fn as_class_id(&self) -> duckdb_vx_expr_class {
         unsafe { cpp::duckdb_vx_expr_get_class(self.as_ptr()) }
     }

@@ -4,6 +4,7 @@
 #include "expr.h"
 #include "duckdb/function/scalar_function.hpp"
 #include "duckdb/function/aggregate_function.hpp"
+#include "duckdb/planner/filter/expression_filter.hpp"
 #include "duckdb/planner/filter/table_filter_functions.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_between_expression.hpp"
@@ -109,6 +110,11 @@ extern "C" duckdb_vx_expr duckdb_vx_expr_get_bound_optional(duckdb_vx_expr ffi) 
         return reinterpret_cast<duckdb_vx_expr>(data.child_filter_expr.get());
     }
     return nullptr;
+}
+
+extern "C" bool duckdb_vx_expr_is_optional_filter(duckdb_vx_expr ffi_expr) {
+    D_ASSERT(ffi_expr);
+    return ExpressionFilter::IsOptionalExpression(*reinterpret_cast<Expression *>(ffi_expr));
 }
 
 extern "C" bool duckdb_vx_expr_is_comparison(duckdb_vx_expr ffi_expr) {

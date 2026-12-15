@@ -769,6 +769,118 @@ fn table_scans_over_http_match_native() -> VortexResult<()> {
 }
 
 #[test]
+fn integer_equality_reaches_duckdb_and_filters_projected_away_keys() -> VortexResult<()> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    let conn = db.connect()?;
+    scandal_duckdb::initialize(&db)?;
+    let path = dir.path().join("keys.parquet");
+    let path = path.display();
+    conn.query("CREATE TABLE native AS SELECT i::INTEGER k, (i%100)::INTEGER bucket, i+7 payload FROM range(100000) t(i)")?;
+    conn.query(&format!("COPY native TO '{path}' (FORMAT parquet)"))?;
+    let source = format!("scandal_parquet('{path}')");
+    for (predicate, estimate) in [("k = 100", "~1 row "), ("33 = bucket", "~1,000 rows")] {
+        let sql = format!("SELECT payload FROM {{t}} WHERE {predicate} ORDER BY payload");
+        let explain = format!("EXPLAIN {}", sql.replace("{t}", &source));
+        let plan = format!("{:?}", rows(&conn, &explain)?);
+        assert!(
+            plan.contains(estimate) && !plan.contains("─ Filter "),
+            "{plan}"
+        );
+        assert_same(&conn, &source, &sql)?;
+    }
+    conn.query("SET debug_verify_serializer=true")?;
+    for sql in [
+        "SELECT payload, k FROM {t} WHERE bucket = 33 AND k = 133",
+        "SELECT COUNT(*), SUM(payload) FROM {t} WHERE bucket = 33",
+        "SELECT k FROM {t} WHERE bucket = 33 AND k > 99000 ORDER BY k",
+        "SELECT a.payload FROM {t} a JOIN {t} b ON a.k = b.k WHERE b.bucket = 33 ORDER BY a.payload",
+        "SELECT a.payload FROM {t} a JOIN (SELECT DISTINCT bucket FROM {t} WHERE k < 50) b
+         USING (bucket) WHERE a.bucket = 33 ORDER BY a.payload",
+    ] {
+        assert_same(&conn, &source, sql)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn join_bounds_apply_only_to_the_whole_input() -> VortexResult<()> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    let conn = db.connect()?;
+    scandal_duckdb::initialize(&db)?;
+    let d = dir.path().display();
+    for start in [0, 100] {
+        conn.query(&format!(
+            "COPY (SELECT i AS k FROM range({start}, {start}+10) t(i)) TO '{d}/{start}.parquet' (FORMAT parquet)"
+        ))?;
+    }
+    let join = |left: &str| {
+        format!(
+            "SELECT l.k FROM scandal_parquet({left}) l JOIN scandal_parquet('{d}/100.parquet') r USING (k) ORDER BY l.k"
+        )
+    };
+    let disjoint = join(&format!("'{d}/0.parquet'"));
+    let plan = rows(&conn, &format!("EXPLAIN {disjoint}"))?;
+    assert!(format!("{plan:?}").contains("Empty Result"), "{plan:?}");
+    conn.query(&format!("PREPARE disjoint AS {disjoint}"))?;
+    assert!(rows(&conn, "EXECUTE disjoint")?.is_empty());
+    let both = join(&format!("['{d}/0.parquet','{d}/100.parquet']"));
+    let expected = rows(&conn, "SELECT i FROM range(100,110) t(i)")?;
+    assert_eq!(
+        format!("{:?}", rows(&conn, &both)?),
+        format!("{expected:?}")
+    );
+    std::fs::copy(dir.path().join("100.parquet"), dir.path().join("0.parquet"))?;
+    assert_eq!(
+        format!("{:?}", rows(&conn, "EXECUTE disjoint")?),
+        format!("{expected:?}")
+    );
+    Ok(())
+}
+
+#[test]
+fn prepared_statistics_follow_replaced_files() -> VortexResult<()> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    let conn = db.connect()?;
+    scandal_duckdb::initialize(&db)?;
+    let path = dir.path().join("replace.parquet");
+    let path = path.display();
+    for (step, values) in ["(1), (2)", "(NULL), (90000)", "(NULL), (NULL)", "(7), (8)"]
+        .into_iter()
+        .enumerate()
+    {
+        let input = format!("SELECT 0 AS padding, x::INTEGER AS k FROM (VALUES {values}) t(x)");
+        conn.query(&format!("COPY ({input}) TO '{path}' (FORMAT parquet)"))?;
+        if step == 0 {
+            conn.query(&format!(
+                "PREPARE filtered AS SELECT k FROM scandal_parquet('{path}') WHERE k > 50000 OR k IS NULL ORDER BY k"
+            ))?;
+            conn.query(&format!(
+                "PREPARE counts AS SELECT COUNT(k), MIN(k), MAX(k) FROM scandal_parquet('{path}')"
+            ))?;
+        }
+        for (name, sql) in [
+            (
+                "filtered",
+                "SELECT k FROM t WHERE k > 50000 OR k IS NULL ORDER BY k",
+            ),
+            ("counts", "SELECT COUNT(k), MIN(k), MAX(k) FROM t"),
+        ] {
+            let expected = rows(&conn, &format!("WITH t AS ({input}) {sql}"))?;
+            let actual = rows(&conn, &format!("EXECUTE {name}"))?;
+            assert_eq!(
+                format!("{actual:?}"),
+                format!("{expected:?}"),
+                "{name} {values}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn prepared_count_reopens_empty_and_nonempty_files() -> VortexResult<()> {
     let dir = tempdir()?;
     let db = Database::open_in_memory()?;
@@ -910,8 +1022,11 @@ fn remote_footer_reuse_respects_connection_query_and_validator() -> VortexResult
     replace("strong.parquet", 41)?;
     check(&conn, "EXECUTE bound", 41, 1)?;
     conn.query("COMMIT")?;
-    check(&conn, &strong, 41, 1)?;
+    // EXECUTE rebound and cached the new footer. Revalidate it with HEAD.
     check(&conn, &strong, 41, 0)?;
+    replace("strong.parquet", 53)?;
+    check(&conn, &strong, 53, 1)?;
+    check(&conn, &strong, 53, 0)?;
     for file in ["weak.parquet", "untagged.parquet"] {
         replace(file, 5)?;
         check(&conn, &sql(file), 5, 1)?;

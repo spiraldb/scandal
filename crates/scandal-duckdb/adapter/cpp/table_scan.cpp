@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+#include <algorithm>
+
 #include "data.hpp"
 #include "error.hpp"
 #include "scan_state.hpp"
@@ -19,7 +21,10 @@
 #include "duckdb/main/capi/capi_internal.hpp"
 #include "duckdb/parallel/task_scheduler.hpp"
 #include "duckdb/parser/parsed_data/create_table_function_info.hpp"
+#include "duckdb/planner/binder.hpp"
+#include "duckdb/planner/expression/bound_comparison_expression.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
+#include "duckdb/storage/statistics/numeric_stats.hpp"
 
 namespace {
 
@@ -88,7 +93,8 @@ unique_ptr<TableScanBindData> BindSource(ClientContext &context,
                                         vector<string> files,
                                         vector<string> arg_values,
                                         vector<LogicalType> &return_types,
-                                        vector<Identifier> &names) {
+                                        vector<Identifier> &names,
+                                        optional_ptr<Binder> binder = nullptr) {
     vector<const char *> paths;
     vector<size_t> path_lens;
     paths.reserve(files.size());
@@ -106,6 +112,7 @@ unique_ptr<TableScanBindData> BindSource(ClientContext &context,
     }
 
     VortexBindResult result = {return_types, names};
+    bool uses_snapshot = false;
     duckdb_vx_error error = nullptr;
     const duckdb_vx_data ffi_table = duckdb_table_scan_bind(info.registration->DataPtr(),
                                                             reinterpret_cast<duckdb_client_context>(&context),
@@ -115,12 +122,18 @@ unique_ptr<TableScanBindData> BindSource(ClientContext &context,
                                                             args.data(),
                                                             arg_lens.data(),
                                                             args.size(),
+                                                            binder ? &uses_snapshot : nullptr,
                                                             reinterpret_cast<duckdb_bind_result>(&result),
                                                             &error);
     if (error) {
         throw BinderException(IntoErrString(error));
     }
     unique_ptr<CData> table(reinterpret_cast<CData *>(ffi_table));
+    // DuckDB may eliminate a join using these bounds. A prepared plan cannot
+    // carry the proof across file replacements, even if no scan survives.
+    if (uses_snapshot) {
+        binder->SetAlwaysRequireRebind();
+    }
     auto source = make_shared_ptr<TableScanSource>();
     source->files = std::move(files);
     source->args = std::move(arg_values);
@@ -150,7 +163,7 @@ unique_ptr<FunctionData> TableScanBind(ClientContext &context,
         }
         arg_values.push_back(StringValue::Get(input.inputs[idx]));
     }
-    return BindSource(context, info, std::move(files), std::move(arg_values), return_types, names);
+    return BindSource(context, info, std::move(files), std::move(arg_values), return_types, names, input.binder);
 }
 
 // DuckDB identifies common subplans by serialization. The arguments alone lose complex
@@ -203,14 +216,12 @@ unique_ptr<GlobalTableFunctionState> TableScanInitGlobal(ClientContext &context,
     const TableScanBindData &bind = input.bind_data->Cast<TableScanBindData>();
 
     vector<idx_t> column_ids(input.column_ids.begin(), input.column_ids.end());
-    const bool prunes_columns =
-        !input.projection_ids.empty() && input.projection_ids.size() != column_ids.size();
     duckdb_vx_tfunc_init_input ffi_input = {
         .bind_data = bind.ffi_bind,
         .column_ids = column_ids.data(),
         .column_ids_count = column_ids.size(),
-        .projection_ids = prunes_columns ? input.projection_ids.data() : nullptr,
-        .projection_ids_count = prunes_columns ? input.projection_ids.size() : 0,
+        .projection_ids = input.projection_ids.data(),
+        .projection_ids_count = input.projection_ids.size(),
         .filters = reinterpret_cast<duckdb_vx_table_filter_set>(input.filters.get()),
         .client_context = reinterpret_cast<duckdb_client_context>(&context),
         .max_threads = static_cast<size_t>(TaskScheduler::GetScheduler(context).NumberOfThreads()),
@@ -294,10 +305,31 @@ void TableScanFunction(ClientContext &, TableFunctionInput &input, DataChunk &ou
     }
 }
 
+// Keep simple integer equalities visible for DuckDB's distinct-count
+// estimate. It sends them back as table filters for Scandal to execute.
+bool IsIntegerEquality(const Expression &expr) {
+    if (expr.GetExpressionType() != ExpressionType::COMPARE_EQUAL) {
+        return false;
+    }
+    const auto &comparison = expr.Cast<BoundFunctionExpression>();
+    const auto &left = BoundComparisonExpression::Left(comparison);
+    const auto &right = BoundComparisonExpression::Right(comparison);
+    const auto a = left.GetExpressionClass();
+    const auto b = right.GetExpressionClass();
+    return left.GetReturnType().IsIntegral() && left.GetReturnType() == right.GetReturnType() &&
+           ((a == ExpressionClass::BOUND_COLUMN_REF && b == ExpressionClass::BOUND_CONSTANT) ||
+            (b == ExpressionClass::BOUND_COLUMN_REF && a == ExpressionClass::BOUND_CONSTANT));
+}
+
 void TableScanPushdownComplexFilter(ClientContext &,
-                                    LogicalGet &,
+                                    LogicalGet &get,
                                     FunctionData *bind_data,
                                     vector<unique_ptr<Expression>> &filters) {
+    // Avoid applying the selectivity fallback twice for mixed predicates.
+    if (!get.table_filters.HasFilters() &&
+        std::all_of(filters.begin(), filters.end(), [](const auto &f) { return IsIntegerEquality(*f); })) {
+        return;
+    }
     void *const ffi_bind = GetFfiBind(bind_data);
     duckdb_vx_error error = nullptr;
     for (auto iter = filters.begin(); iter != filters.end();) {
@@ -310,6 +342,28 @@ void TableScanPushdownComplexFilter(ClientContext &,
         }
         iter = pushed ? filters.erase(iter) : std::next(iter);
     }
+}
+
+unique_ptr<BaseStatistics> TableScanStatistics(ClientContext &, const FunctionData *data, column_t column) {
+    const auto &bind = data->Cast<TableScanBindData>();
+    if (column >= bind.source->types.size()) {
+        return nullptr;
+    }
+    const auto facts = duckdb_table_scan_statistics(bind.ffi_table->DataPtr(), column);
+    const auto &type = bind.source->types[column];
+    if (!facts.has_bounds && !facts.no_nulls) {
+        return nullptr;
+    }
+    auto stats = BaseStatistics::CreateUnknown(type);
+    if (facts.no_nulls) {
+        stats.Set(StatsInfo::CANNOT_HAVE_NULL_VALUES);
+    }
+    // DuckDB distinguishes min/max inference from measured distinct counts.
+    if (facts.has_bounds) {
+        NumericStats::SetMin(stats, Value::Numeric(type, facts.minimum));
+        NumericStats::SetMax(stats, Value::Numeric(type, facts.maximum));
+    }
+    return stats.ToUnique();
 }
 
 unique_ptr<NodeStatistics> TableScanCardinality(ClientContext &, const FunctionData *bind_data) {
@@ -363,6 +417,7 @@ TableFunction MakeTableScan(const shared_ptr<TableScanInfo> &info, idx_t extra_a
     };
     fn.pushdown_complex_filter = TableScanPushdownComplexFilter;
     fn.cardinality = TableScanCardinality;
+    fn.statistics = TableScanStatistics;
     fn.table_scan_progress = TableScanProgress;
     fn.to_string = TableScanToString;
     if (replayable) {

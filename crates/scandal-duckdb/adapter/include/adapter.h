@@ -15,6 +15,13 @@
 
 #define COUNT_STAR_PROJ_IDX UINT64_MAX
 
+typedef struct {
+  int64_t minimum;
+  int64_t maximum;
+  bool has_bounds;
+  bool no_nulls;
+} DuckDbScanStats;
+
 #ifdef __cplusplus
 extern "C" {
 #endif // __cplusplus
@@ -71,12 +78,15 @@ duckdb_vx_data duckdb_table_scan_bind(const void *format,
                                       const char *const *args,
                                       const size_t *arg_lens,
                                       size_t arg_count,
+                                      bool *uses_snapshot,
                                       duckdb_bind_result result,
                                       duckdb_vx_error *error);
 
 extern void *duckdb_table_scan_bind_state(void *table);
 
 extern duckdb_vx_data duckdb_table_scan_bind_clone(const void *table);
+
+extern DuckDbScanStats duckdb_table_scan_statistics(const void *table, size_t column);
 
 extern uint64_t duckdb_table_scan_file_count(const void *table);
 

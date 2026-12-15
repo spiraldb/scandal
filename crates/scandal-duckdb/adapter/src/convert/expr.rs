@@ -419,15 +419,30 @@ pub(super) fn try_from_bound_expression_with_col_sub(
     value: &ExpressionRef,
     col_sub: &Expression,
 ) -> VortexResult<Option<Expression>> {
-    // No fields: scan-time table filters never carry spatial functions, because
-    // `can_push_expression` refuses them.
-    try_from_expression_inner(
+    // DuckDB combines required predicates and optional join filters on the
+    // same column. Only top-level AND children can be dropped independently.
+    if let Some(BoundConjunction(conj)) = value.as_class()
+        && conj.op == DUCKDB_VX_EXPR_TYPE::DUCKDB_VX_EXPR_TYPE_CONJUNCTION_AND
+    {
+        let mut children = Vec::new();
+        for child in conj.children() {
+            if let Some(expr) = try_from_bound_expression_with_col_sub(child, col_sub)? {
+                children.push(expr);
+            }
+        }
+        return Ok(and_collect(children));
+    }
+    let expr = try_from_expression_inner(
         value,
         ConvertCtx {
             col_sub: Some(col_sub),
             fields: None,
         },
-    )
+    )?;
+    if expr.is_none() && !value.is_optional_filter() {
+        vortex_bail!("cannot execute required DuckDB table filter {value}");
+    }
+    Ok(expr)
 }
 
 fn is_supported_length_alias(func: &BoundFunction) -> bool {

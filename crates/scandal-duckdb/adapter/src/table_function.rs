@@ -410,6 +410,23 @@ pub fn init_scan(
     use_scandal: bool,
     reader: Option<Arc<dyn crate::ObjectReader>>,
 ) -> VortexResult<GlobalState> {
+    // DuckDB's MultiFileReader expects a slot for each filter-only column.
+    init_scan_with_projection(
+        init_input,
+        use_scandal,
+        reader,
+        init_input.column_ids(),
+        init_input.projection_ids(),
+    )
+}
+
+pub(crate) fn init_scan_with_projection(
+    init_input: &TableInitInput,
+    use_scandal: bool,
+    reader: Option<Arc<dyn crate::ObjectReader>>,
+    output_columns: &[u64],
+    projection_ids: &[u64],
+) -> VortexResult<GlobalState> {
     let bind_data = init_input.bind_data();
 
     if !use_scandal {
@@ -422,7 +439,6 @@ pub fn init_scan(
         .any(|a| matches!(a, ColumnAggregate::CountStar));
 
     let column_ids = init_input.column_ids();
-    let projection_ids = init_input.projection_ids();
 
     let unnest_resolved = match bind_data.unnest.as_ref() {
         Some(unnest) => {
@@ -456,7 +472,7 @@ pub fn init_scan(
         file_row_number_column_pos,
     } = if bind_data.aggregates.is_empty() {
         let input = ProjectionInput {
-            column_ids,
+            column_ids: output_columns,
             projection_ids,
             column_fields: proj_columns,
         };
@@ -885,15 +901,10 @@ fn try_push_projection_aggregate(
     }))
 }
 
-/// Duckdb requires post-filter cardinality estimates, otherwise join planner
-/// may flip join sides which is a huge regression for some queries i.e. 1000x
-/// for tpcds 85.
-///
-/// See duckdb/src/optimizer/join_order/relation_statistics_helper.cpp
-///
-/// As we don't report distinct values (same as Parquet), the only heuristic
-/// duckdb uses is a 0.2 filter if there is any non-optional filter. We mimic it
-/// here.
+/// Complex predicates accepted into the scan disappear from DuckDB's filter
+/// list. Use its default pass rate once for that group. DuckDB estimates
+/// remaining visible table filters separately, using column statistics where
+/// available. Per-conjunct observations only arrive during execution.
 const DEFAULT_SELECTIVITY: f64 = 0.2;
 pub fn cardinality(bind_data: &BindState, file_count: u64) -> Cardinality {
     // If we're doing an aggregate scan, we don't change output cardinality to
