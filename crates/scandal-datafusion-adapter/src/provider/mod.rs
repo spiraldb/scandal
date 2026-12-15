@@ -17,7 +17,7 @@ use datafusion::common::{Result as DFResult, Statistics};
 use datafusion::logical_expr::{Expr, TableProviderFilterPushDown, TableType};
 use datafusion::physical_plan::ExecutionPlan;
 use rustc_hash::FxHashMap;
-use scandal::operator::scan::Cardinality;
+use scandal::operator::scan::{Cardinality, ColumnFacts};
 use scandal::plan::{FieldId, Plan};
 use scandal_tokio::ScanRuntime;
 use vortex_session::VortexSession;
@@ -26,7 +26,7 @@ use crate::exec::ScandalExec;
 use crate::expr::{TranslatedFilter, translate_logical_expr};
 pub use builder::resolve_entry_size;
 pub(crate) use builder::{build_schema_statistics, vortex_to_df_err};
-use builder::{extract_file_int_bounds, normalize_exposed_schema};
+use builder::{extract_column_facts, normalize_exposed_schema};
 pub use config::{ScandalTableConfig, default_scandal_session};
 pub use object::ScandalObjectEntry;
 pub use register::{PartitionFile, exposed_schema};
@@ -45,7 +45,7 @@ pub struct ScandalTableProvider {
     cardinality: Cardinality,
     total_bytes: u64,
     lazy_files: bool,
-    file_int_bounds: Arc<FxHashMap<FieldId, (i64, i64)>>,
+    column_facts: Arc<FxHashMap<FieldId, ColumnFacts>>,
     config: ScandalTableConfig,
     vortex_session: VortexSession,
 }
@@ -123,9 +123,9 @@ impl ScandalTableProvider {
         let session = config.session();
         table.validate_schema(&session, &final_schema)?;
         let live = Cardinality::of(table.plan());
-        let file_int_bounds = match table.plan().as_ref() {
+        let column_facts = match table.plan().as_ref() {
             Plan::Lazy(node) if config.cache_metadata => {
-                extract_file_int_bounds(&final_schema, std::slice::from_ref(node))
+                extract_column_facts(&final_schema, std::slice::from_ref(node))
             }
             _ => Arc::default(),
         };
@@ -139,7 +139,7 @@ impl ScandalTableProvider {
             },
             total_bytes,
             lazy_files: false,
-            file_int_bounds,
+            column_facts,
             config,
             vortex_session: session,
         })
@@ -220,7 +220,7 @@ impl TableProvider for ScandalTableProvider {
             &self.schema,
             None,
             self.cardinality,
-            &self.file_int_bounds,
+            &self.column_facts,
             self.cardinality.exact_rows().is_none(),
         ))
     }
@@ -298,7 +298,7 @@ impl TableProvider for ScandalTableProvider {
         )?
         .with_lazy_files(self.lazy_files)
         .with_has_inexact_pushed_filter(unsupported)
-        .with_file_int_bounds(Arc::clone(&self.file_int_bounds));
+        .with_column_facts(Arc::clone(&self.column_facts));
         Ok(Arc::new(exec))
     }
 }

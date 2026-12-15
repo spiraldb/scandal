@@ -1,0 +1,187 @@
+//! A union of half-open intervals on one field, plus SQL NULL membership.
+//! Widen i128 coefficients before forming exclusive endpoints. A domain has
+//! at most 2^128 points, so even a u64 row weight fits in the wide product.
+
+use super::ColumnFacts;
+use crate::plan::CompareOperator;
+use std::ops::Range;
+use vortex_array::dtype::i256;
+
+#[derive(Debug)]
+pub(super) struct Selection {
+    values: Values,
+    nulls: bool,
+}
+
+// Bound normalization work for long chains of disjoint ORs or exclusions.
+// On overflow discard the entire range set rather than costing a prefix.
+const MAX_SPANS: usize = 64;
+
+#[derive(Debug)]
+enum Values {
+    Ranges(Vec<Range<i256>>),
+    Typical { negated: bool },
+}
+
+fn universe() -> Range<i256> {
+    i256::from_i128(i128::MIN)..i256::from_i128(i128::MAX) + i256::ONE
+}
+
+impl Selection {
+    pub fn validity(want_null: bool) -> Self {
+        Self {
+            values: Values::Ranges(if want_null { vec![] } else { vec![universe()] }),
+            nulls: want_null,
+        }
+    }
+
+    pub fn comparison(op: CompareOperator, value: i128) -> Self {
+        let v = i256::from_i128(value);
+        let all = universe();
+        let spans = match op {
+            CompareOperator::Eq => vec![v..v + i256::ONE],
+            CompareOperator::NotEq => vec![all.start..v, v + i256::ONE..all.end],
+            CompareOperator::Gt => vec![v + i256::ONE..all.end],
+            CompareOperator::Gte => vec![v..all.end],
+            CompareOperator::Lt => vec![all.start..v],
+            CompareOperator::Lte => vec![all.start..v + i256::ONE],
+        };
+        Self {
+            values: Values::Ranges(spans.into_iter().filter(|s| !s.is_empty()).collect()),
+            nulls: false,
+        }
+    }
+
+    pub fn typical(negated: bool) -> Self {
+        Self {
+            values: Values::Typical { negated },
+            nulls: false,
+        }
+    }
+
+    pub fn combine(&mut self, other: Self, union: bool) {
+        self.nulls = if union {
+            self.nulls || other.nulls
+        } else {
+            self.nulls && other.nulls
+        };
+        // Empty and universal domains apply even to opaque string matches.
+        if let Some(all) = self.values.constant() {
+            if all != union {
+                self.values = other.values;
+            }
+            return;
+        }
+        if let Some(all) = other.values.constant() {
+            if all == union {
+                self.values = other.values;
+            }
+            return;
+        }
+        match (&mut self.values, other.values) {
+            (Values::Ranges(left), Values::Ranges(right)) => {
+                combine_ranges(left, right, union);
+                if left.len() > MAX_SPANS {
+                    self.values = Values::Typical { negated: false };
+                }
+            }
+            (Values::Typical { negated: a }, Values::Typical { negated: b }) => {
+                *a = if union { *a || b } else { *a && b };
+            }
+            _ => self.values = Values::Typical { negated: false },
+        }
+    }
+
+    pub fn estimate(&self, rows: u64, facts: ColumnFacts) -> u64 {
+        let known = facts.nulls.filter(|&n| n <= rows);
+        let non_null = rows - known.unwrap_or(0);
+        let count = self.values.estimate(non_null, facts);
+        if self.nulls {
+            count
+                .saturating_add(known.unwrap_or_else(|| rows.div_ceil(5)))
+                .min(rows)
+        } else {
+            count
+        }
+    }
+}
+
+impl Values {
+    fn constant(&self) -> Option<bool> {
+        match self {
+            Self::Ranges(spans) if spans.is_empty() => Some(false),
+            Self::Ranges(spans) if spans == &[universe()] => Some(true),
+            _ => None,
+        }
+    }
+
+    fn estimate(&self, non_null: u64, facts: ColumnFacts) -> u64 {
+        if let Some(all) = self.constant() {
+            return if all { non_null } else { 0 };
+        }
+        let fallback = |negated: bool| {
+            let positive = non_null.div_ceil(5);
+            if negated && facts.nulls.is_some() {
+                non_null - positive
+            } else {
+                positive
+            }
+        };
+        let spans = match self {
+            Self::Typical { negated } => return fallback(*negated),
+            Self::Ranges(spans) => spans,
+        };
+        let Some((lo, hi)) = facts.bounds else {
+            let all = universe();
+            return fallback(
+                spans.first().is_some_and(|r| r.start == all.start)
+                    && spans.last().is_some_and(|r| r.end == all.end),
+            );
+        };
+        let start = i256::from_i128(lo);
+        let end = i256::from_i128(hi) + i256::ONE;
+        let width = end - start;
+        let overlap = spans.iter().fold(i256::ZERO, |total, r| {
+            total + (r.end.min(end) - r.start.max(start)).max(i256::ZERO)
+        });
+        debug_assert!(overlap <= width);
+        let product = overlap * i256::from_i128(i128::from(non_null));
+        ((product + width - i256::ONE) / width)
+            .maybe_i128()
+            .and_then(|n| u64::try_from(n).ok())
+            .unwrap_or(non_null)
+    }
+}
+
+fn combine_ranges(left: &mut Vec<Range<i256>>, right: Vec<Range<i256>>, union: bool) {
+    if union {
+        left.extend(right);
+        left.sort_unstable_by_key(|r| r.start);
+        left.dedup_by(|later, earlier| {
+            if earlier.end < later.start {
+                return false;
+            }
+            earlier.end = earlier.end.max(later.end);
+            true
+        });
+    } else {
+        let mut spans = Vec::new();
+        let mut rhs = right.iter().peekable();
+        for left in left.iter() {
+            while let Some(right) = rhs.peek() {
+                if right.start >= left.end {
+                    break;
+                }
+                let intersection = left.start.max(right.start)..left.end.min(right.end);
+                if !intersection.is_empty() {
+                    spans.push(intersection);
+                }
+                if right.end > left.end {
+                    break;
+                }
+                rhs.next();
+            }
+        }
+        *left = spans;
+    }
+}

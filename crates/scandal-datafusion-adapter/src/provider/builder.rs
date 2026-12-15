@@ -11,17 +11,9 @@ use object_store::ObjectStore;
 use object_store::ObjectStoreExt;
 use rustc_hash::FxHashMap;
 
-use scandal::operator::scan::Cardinality;
+use scandal::operator::scan::{Cardinality, ColumnFacts};
+use scandal::plan::FieldId;
 use scandal::plan::LazyNode;
-use scandal::plan::{
-    AggRequest, AggregateEmptyOptions, AggregateFnRef, AggregateFnVTableExt, FieldId,
-    NumericalAggregateOpts,
-};
-
-use vortex_array::aggregate_fn::fns::max::Max;
-use vortex_array::aggregate_fn::fns::min::Min;
-use vortex_array::aggregate_fn::fns::null_count::NullCount;
-use vortex_array::scalar::{PValue, Scalar};
 use vortex_error::VortexError;
 
 use super::ScandalObjectEntry;
@@ -91,7 +83,7 @@ pub(crate) fn build_schema_statistics(
     schema: &Schema,
     projection: Option<&[usize]>,
     rows: Cardinality,
-    file_int_bounds: &FxHashMap<FieldId, (i64, i64)>,
+    column_facts: &FxHashMap<FieldId, ColumnFacts>,
     has_deletes: bool,
 ) -> Statistics {
     let rows_usize = usize::try_from(rows.rows()).unwrap_or(usize::MAX);
@@ -109,7 +101,9 @@ pub(crate) fn build_schema_statistics(
             .and_then(|p| p.get(slot).copied())
             .unwrap_or(slot);
         if !has_deletes
-            && let Some(&(lo, hi)) = file_int_bounds.get(&FieldId(tbl_idx))
+            && let Some((lo, hi)) = column_facts
+                .get(&FieldId(tbl_idx))
+                .and_then(|f| f.non_null_extrema())
             && let (Some(lo_sv), Some(hi_sv)) = (
                 i64_to_df_scalar(lo, field.data_type()),
                 i64_to_df_scalar(hi, field.data_type()),
@@ -160,80 +154,22 @@ pub(super) fn i64_to_df_scalar(val: i64, dt: &DataType) -> Option<ScalarValue> {
     }
 }
 
-/// Extracts exact non-null integer `[min, max]` bounds per column across all files for scan statistics.
-pub(super) fn extract_file_int_bounds(
+/// Combine each column over the complete registered snapshot. A file
+/// missing a statistic makes only that fact unavailable.
+pub(super) fn extract_column_facts(
     schema: &Schema,
     files: &[Arc<dyn LazyNode>],
-) -> Arc<FxHashMap<FieldId, (i64, i64)>> {
+) -> Arc<FxHashMap<FieldId, ColumnFacts>> {
     let mut out = FxHashMap::default();
-    if files.is_empty() {
-        return Arc::new(out);
-    }
-    for (col_idx, field) in schema.fields().iter().enumerate() {
-        let bounds = files
+    for col in 0..schema.fields().len() {
+        let field = FieldId(col);
+        if let Some(facts) = files
             .iter()
-            .try_fold((i64::MAX, i64::MIN), |(lo, hi), file| {
-                let (file_lo, file_hi, nulls) =
-                    summarize_int_bounds(file.as_ref(), FieldId(col_idx), field)?;
-                (nulls == 0).then_some((lo.min(file_lo), hi.max(file_hi)))
-            });
-        if let Some(bounds) = bounds {
-            out.insert(FieldId(col_idx), bounds);
+            .map(|node| ColumnFacts::of_node(node.as_ref(), field))
+            .reduce(ColumnFacts::concat)
+        {
+            out.insert(field, facts);
         }
     }
     Arc::new(out)
-}
-
-/// File `file`'s exact `(min, max, null_count)` of integer column `col`, asked through
-/// [`LazyNode::exact_summary`]; `None` unless all three are answered and both bounds convert.
-fn summarize_int_bounds(
-    file: &dyn LazyNode,
-    col: FieldId,
-    field: &Field,
-) -> Option<(i64, i64, u64)> {
-    let ask = |func: AggregateFnRef| {
-        let request = AggRequest::top_field(file.dtype(), col, func).ok()?;
-        file.exact_summary(&request)
-    };
-    let nulls = vx_scalar_u64(&ask(NullCount.bind(AggregateEmptyOptions))?)?;
-    let lo = vx_scalar_to_i64(
-        &ask(Min.bind(NumericalAggregateOpts::default()))?,
-        field.data_type(),
-    )?;
-    let hi = vx_scalar_to_i64(
-        &ask(Max.bind(NumericalAggregateOpts::default()))?,
-        field.data_type(),
-    )?;
-    Some((lo, hi, nulls))
-}
-
-pub(crate) fn vx_scalar_u64(s: &Scalar) -> Option<u64> {
-    match s.as_primitive_opt()?.pvalue()? {
-        PValue::U8(v) => Some(u64::from(v)),
-        PValue::U16(v) => Some(u64::from(v)),
-        PValue::U32(v) => Some(u64::from(v)),
-        PValue::U64(v) => Some(v),
-        PValue::I8(v) => u64::try_from(v).ok(),
-        PValue::I16(v) => u64::try_from(v).ok(),
-        PValue::I32(v) => u64::try_from(v).ok(),
-        PValue::I64(v) => u64::try_from(v).ok(),
-        _ => None,
-    }
-}
-
-pub(super) fn vx_scalar_to_i64(s: &Scalar, dt: &DataType) -> Option<i64> {
-    let storage = s.as_extension_opt().map(|ext| ext.to_storage_scalar());
-    let base = storage.as_ref().unwrap_or(s);
-    let pv = base.as_primitive_opt()?.pvalue()?;
-    match (pv, dt) {
-        (PValue::I8(v), DataType::Int8) => Some(i64::from(v)),
-        (PValue::I16(v), DataType::Int16) => Some(i64::from(v)),
-        (PValue::I32(v), DataType::Int32 | DataType::Date32) => Some(i64::from(v)),
-        (PValue::I64(v), DataType::Int64 | DataType::Date64) => Some(v),
-        (PValue::U8(v), DataType::UInt8) => Some(i64::from(v)),
-        (PValue::U16(v), DataType::UInt16) => Some(i64::from(v)),
-        (PValue::U32(v), DataType::UInt32) => Some(i64::from(v)),
-        (PValue::U64(v), DataType::UInt64) => i64::try_from(v).ok(),
-        _ => None,
-    }
 }

@@ -26,7 +26,7 @@ use scandal::ScanKvCache;
 use scandal::format::ScanHints;
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::ScanResourceSnapshot;
-use scandal::operator::scan::{Cardinality, Scan, ScanOrder};
+use scandal::operator::scan::{Cardinality, ColumnFacts, Scan, ScanOrder};
 use scandal::plan::{ColMask, FieldId, FieldMask, Plan};
 use vortex_expr::{col, pack};
 use vortex_layout::layouts::row_idx::row_idx;
@@ -90,7 +90,7 @@ pub struct ScandalExec {
     with_row_address: bool,
     runtime_bloom: Option<Arc<crate::rules::RuntimeBloomAttachment>>,
     nested_field_masks: Option<Arc<[FieldMask]>>,
-    file_int_bounds: Arc<FxHashMap<FieldId, (i64, i64)>>,
+    column_facts: Arc<FxHashMap<FieldId, ColumnFacts>>,
     kv_cache: Option<Arc<ScanKvCache>>,
     config: ScandalTableConfig,
     vortex_session: VortexSession,
@@ -183,7 +183,7 @@ impl ScandalExec {
             with_row_address: false,
             runtime_bloom: None,
             nested_field_masks: None,
-            file_int_bounds: Arc::new(FxHashMap::default()),
+            column_facts: Arc::new(FxHashMap::default()),
             kv_cache,
             config,
             vortex_session,
@@ -203,10 +203,10 @@ impl ScandalExec {
         self
     }
 
-    /// Attaches exact non-null integer `[min, max]` bounds per column for scan statistics.
+    /// Attaches resident statistics indexed by the full input schema.
     #[must_use]
-    pub fn with_file_int_bounds(mut self, bounds: Arc<FxHashMap<FieldId, (i64, i64)>>) -> Self {
-        self.file_int_bounds = bounds;
+    pub fn with_column_facts(mut self, facts: Arc<FxHashMap<FieldId, ColumnFacts>>) -> Self {
+        self.column_facts = facts;
         self
     }
 
@@ -568,7 +568,7 @@ impl ScandalExec {
             with_row_address: self.with_row_address,
             runtime_bloom: self.runtime_bloom.as_ref().map(Arc::clone),
             nested_field_masks: self.nested_field_masks.as_ref().map(Arc::clone),
-            file_int_bounds: Arc::clone(&self.file_int_bounds),
+            column_facts: Arc::clone(&self.column_facts),
             kv_cache: self.kv_cache.as_ref().map(Arc::clone),
             config: self.config.clone(),
             vortex_session: self.vortex_session.clone(),
@@ -1049,13 +1049,13 @@ impl ExecutionPlan for ScandalExec {
                 .iter()
                 .filter(|pred| !pred.has_residual())
                 .map(PushedPredicate::expr),
-            |field| self.file_int_bounds.get(&field).copied(),
+            |field| self.column_facts.get(&field).copied().unwrap_or_default(),
         );
         let mut stats = build_schema_statistics(
             self.projected_schema.as_ref(),
             Some(&self.projection),
             rows,
-            &self.file_int_bounds,
+            &self.column_facts,
             self.cardinality.exact_rows().is_none(),
         );
         // A residual or a late-bound filter may still change the output.
