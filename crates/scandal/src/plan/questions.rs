@@ -10,7 +10,6 @@ use super::{
     ZoneBinding, ZoneSelection,
 };
 use crate::RowDomain;
-use crate::format::{ZoneAnswers, ZoneGrain};
 use crate::operator::scan::{Cardinality, ColumnFacts};
 use vortex_array::aggregate_fn::fns::{max::Max, min::Min, null_count::NullCount};
 use vortex_array::aggregate_fn::{
@@ -75,72 +74,6 @@ impl Plan {
     #[must_use]
     pub fn value_bound(&self, request: &ValueBound) -> Option<Scalar> {
         self.evidence().value_bound(request)
-    }
-
-    /// Answers `requests` zone by zone at `grain` over the plan's rows, concatenating a
-    /// concatenation's children in plan order, fine only if every child's are; `None` when any
-    /// part cannot. See [`super::LazyNode::zone_aggregates`].
-    #[must_use]
-    pub fn zone_aggregates(
-        &self,
-        requests: &[MetadataRequest],
-        grain: ZoneGrain,
-    ) -> Option<ZoneAnswers> {
-        let rows = self.row_domain().exact_rows()?;
-        if let Self::Struct { fields, .. } = self
-            && grain == ZoneGrain::Finest
-        {
-            MetadataRequest::shared_physical_field(requests, self.dtype())?;
-            let column = fields.field_zones(requests.first()?.input()?, rows)?;
-            let local = requests
-                .iter()
-                .map(MetadataRequest::on_field)
-                .collect::<Option<Vec<_>>>()?;
-            return column
-                .zone_aggregates(&local, grain)
-                .filter(|answers| answers.covers(&local, rows));
-        }
-        match self.evidence() {
-            EvidenceView::Indexed { data, .. } => data.zone_aggregates(requests, grain),
-            EvidenceView::Zoned { data, zones } => {
-                MetadataRequest::shared_physical_field(requests, data.dtype())?;
-                let answers = zones
-                    .zone_aggregates(requests, grain, data)
-                    .filter(|table| table.covers(requests, rows));
-                // A finer table must refine the same rows. Never splice columns,
-                // split a coarse answer, or infer reorderability from zone count.
-                match answers {
-                    Some(table) if grain == ZoneGrain::Finest && !table.fine => Some(
-                        data.zone_aggregates(requests, grain)
-                            .filter(|child| child.refines(&table))
-                            .unwrap_or(table),
-                    ),
-                    Some(table) => Some(table),
-                    None => data.zone_aggregates(requests, grain),
-                }
-            }
-            EvidenceView::Lazy(node) => node
-                .zone_aggregates(requests, grain)
-                .filter(|answers| answers.covers(requests, rows)),
-            EvidenceView::Partitions(children) => {
-                // A short answer and a long answer can sum to the right total while
-                // moving the file boundary. Validate recursively before concatenation.
-                let mut parts = Vec::with_capacity(children.len());
-                let mut start = 0;
-                for (child, &end) in children.iter().zip(children.physical_row_ends()?) {
-                    if end != start {
-                        let answers = child.zone_aggregates(requests, grain)?;
-                        if !answers.covers(requests, end - start) {
-                            return None;
-                        }
-                        parts.push(answers);
-                    }
-                    start = end;
-                }
-                ZoneAnswers::concat(parts).ok().flatten()
-            }
-            _ => None,
-        }
     }
 
     /// Whether any node of the plan keeps a membership index on top-level column `column`. See

@@ -72,22 +72,13 @@ bool unnest_pushdown(LogicalGet &get,
                      idx_t storage_idx,
                      const char *list_col_name,
                      const LogicalType &elem_type) {
-    if (IsVirtualColumn(storage_idx) || is_multi_file_metadata_col(get, storage_idx)) {
+    if (IsVirtualColumn(storage_idx)) {
         return false;
     }
     const auto ffi_elem_type = reinterpret_cast<duckdb_logical_type>(const_cast<LogicalType *>(&elem_type));
-    if (!duckdb_vx_unnest_pushdown(get_scandal_ffi_bind(get), storage_idx, list_col_name, ffi_elem_type)) {
+    if (!duckdb_vx_unnest_pushdown(
+            table_scan_ffi_bind(get.bind_data.get()), storage_idx, list_col_name, ffi_elem_type)) {
         return false;
-    }
-    if (!is_table_scan(get.function)) {
-        auto &bind_data = get.bind_data->Cast<MultiFileBindData>();
-        if (storage_idx < bind_data.types.size()) {
-            bind_data.types[storage_idx] = elem_type;
-        }
-        if (storage_idx < bind_data.columns.size()) {
-            bind_data.columns[storage_idx] = MultiFileColumnDefinition::CreateFromNameAndType(
-                bind_data.columns[storage_idx].name, elem_type);
-        }
     }
     if (storage_idx < get.returned_types.size()) {
         get.returned_types[storage_idx] = elem_type;
@@ -106,7 +97,7 @@ bool unnest_pushdown(LogicalGet &get,
 }
 
 bool unnest_pushdown_filter(const LogicalGet &get, const Expression &expr) {
-    void *const ffi_bind = get_scandal_ffi_bind(get);
+    void *const ffi_bind = table_scan_ffi_bind(get.bind_data.get());
     duckdb_vx_error error_out = nullptr;
     const bool pushed = duckdb_vx_unnest_pushdown_filter(ffi_bind, get_ffi_expr(expr), &error_out);
     if (error_out) {
@@ -116,7 +107,7 @@ bool unnest_pushdown_filter(const LogicalGet &get, const Expression &expr) {
 }
 
 void unnest_set_projected_subfields(const LogicalGet &get, const vector<string> &subfields) {
-    void *const ffi_bind = get_scandal_ffi_bind(get);
+    void *const ffi_bind = table_scan_ffi_bind(get.bind_data.get());
     vector<const char *> ptrs(subfields.size());
     vector<size_t> lens(subfields.size());
     for (size_t i = 0; i < subfields.size(); ++i) {
@@ -335,11 +326,6 @@ static bool projection_expression_pushdown(ClientContext &,
     return ret;
 }
 
-static void vortex_scan(ClientContext &context, TableFunctionInput &input, DataChunk &output) {
-    const VortexParkScope park_scope(input);
-    MultiFileFunction<VortexReaderInterface>::MultiFileScan(context, input, output);
-}
-
 duckdb_state register_table_function(DatabaseInstance &db, LogicalType parameter, const std::string &name) {
     MultiFileFunction<VortexReaderInterface> fn {Identifier(name)};
     FunctionSignature signature;
@@ -350,7 +336,6 @@ duckdb_state register_table_function(DatabaseInstance &db, LogicalType parameter
             .Add("hive_partitioning", LogicalType::BOOLEAN);
     });
     fn.GetSignature() = std::move(signature);
-    fn.function = vortex_scan;
 
     fn.filter_pushdown = true;
     fn.filter_prune = true;

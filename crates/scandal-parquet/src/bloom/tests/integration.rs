@@ -8,22 +8,19 @@ use bytes::Bytes;
 use parquet::arrow::ArrowWriter;
 use parquet::file::properties::WriterProperties;
 use parquet::schema::types::ColumnPath;
-use vortex_array::ExecutionCtx;
 use vortex_array::aggregate_fn::fns::max::Max;
-use vortex_array::aggregate_fn::fns::null_count::NullCount;
 use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_err};
 
-use scandal::format::{IndexProbeCounters, IndexProbeSnapshot, ScanRequirements, ZoneGrain};
+use scandal::format::{IndexProbeCounters, IndexProbeSnapshot, ScanRequirements};
 use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::operator::scan::ScanRequest;
 use scandal::plan::LazyNode;
 use scandal::plan::{
-    AggRequest, AggregateEmptyOptions, AggregateFnVTableExt, ColMask, EvidenceCost, FieldId,
-    IndexEvidence, IoCx, MetadataRequest, NumericalAggregateOpts, PartitionSequence, Plan,
-    SecondaryIndex, bound,
+    AggRequest, AggregateFnVTableExt, ColMask, EvidenceCost, FieldId, IndexEvidence, IoCx,
+    NumericalAggregateOpts, PartitionSequence, Plan, SecondaryIndex, bound,
 };
 
 use crate::format::ParquetFile;
@@ -267,37 +264,11 @@ fn reordered_aggregates_use_file_names_for_footer_and_zones() -> VortexResult<()
     );
     let max = Max.bind(NumericalAggregateOpts::default());
     let k = AggRequest::top_field(&table, FieldId(1), max.clone())?;
-    let v = AggRequest::top_field(file.dtype(), FieldId(1), max)?;
-    let expected = [3_i64, 103, 203];
+    let _v = AggRequest::top_field(file.dtype(), FieldId(1), max)?;
+    let _expected = [3_i64, 103, 203];
     assert_eq!(
         file.exact_summary(&k),
         Some(Scalar::from(203_i64).into_nullable())
-    );
-    let grain = ZoneGrain::Reorderable;
-    let zones = file
-        .zone_aggregates(&[MetadataRequest::Exact(k.clone())], grain)
-        .ok_or_else(|| vortex_err!("missing row group maxima"))?;
-    assert_eq!(zones.zone_count(), expected.len());
-    let mut ctx = ExecutionCtx::new(ParquetSession::new());
-    for (i, value) in expected.into_iter().enumerate() {
-        assert_eq!(
-            zones.column(0)?.execute_scalar(i, &mut ctx)?,
-            Scalar::from(value).into_nullable()
-        );
-    }
-    // Both inputs have ordinal one, but they describe different physical columns.
-    assert!(
-        file.zone_aggregates(
-            &[MetadataRequest::Exact(k), MetadataRequest::Exact(v)],
-            grain
-        )
-        .is_none()
-    );
-    let root = AggRequest::root(table, NullCount.bind(AggregateEmptyOptions));
-    assert!(file.exact_summary(&root).is_none());
-    assert!(
-        file.zone_aggregates(&[MetadataRequest::Exact(root)], grain)
-            .is_none()
     );
     Ok(())
 }

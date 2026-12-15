@@ -32,7 +32,6 @@ use vortex_array::scalar::PValue;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use crate::stats::ParquetColumnZoneSource;
-use scandal::format::ZoneGrain;
 use scandal::io::{ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
 use scandal::plan::{
@@ -807,21 +806,13 @@ fn native_column_zones_footer_and_page_range_coalescing() -> VortexResult<()> {
         .ok_or_else(|| vortex_err!("missing page partition"))?;
     let dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
     let key_max = AggRequest::root(dtype.clone(), Max.bind(NumericalAggregateOpts::default()));
-    let questions = [MetadataRequest::Exact(key_max.clone())];
+    let _questions = [MetadataRequest::Exact(key_max.clone())];
     let rank = MetadataRequest::Bound(ValueBound {
         input: bound::root(dtype),
         upper: true,
     });
     assert!(key_pages.zone_ranking_hints(&rank, &[1]).is_none());
-    let answers = key_pages
-        .zone_aggregates(&questions, ZoneGrain::Finest)
-        .ok_or_else(|| vortex_err!("missing resident column pages"))?;
-    assert_eq!(answers.zone_row_counts.as_slice(), &[100, 100]);
-    assert!(
-        key_pages
-            .zone_aggregates(&questions, ZoneGrain::Reorderable)
-            .is_none()
-    );
+    let _ = key_pages.zone_bounds();
     let ranks = key_pages
         .zone_ranking_hints(&rank, &[1, 0])
         .ok_or_else(|| vortex_err!("missing page ranking"))?;
@@ -944,14 +935,6 @@ fn native_column_zones_footer_and_page_range_coalescing() -> VortexResult<()> {
     assert_eq!(
         clipped_facts.partials(&key_max, &ZoneSelection::all(1)),
         [None]
-    );
-    assert_eq!(
-        clipped_pages
-            .zone_aggregates(&questions, ZoneGrain::Finest)
-            .ok_or_else(|| vortex_err!("missing window answers"))?
-            .zone_row_counts
-            .as_slice(),
-        &[50]
     );
     let scope = scheduler.scope();
     let mut session_io = scope.session();

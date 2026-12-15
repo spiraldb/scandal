@@ -1,15 +1,6 @@
 //! End-to-end DataFusion 56 SQL & physical-plan tests for Section 2B optimizer rules:
 //!
-//! 1. [`ZonemapSortEliminationRule`] & [`ReverseScanRule`]:
-//!    - Verifies `SortExec` and `SortPreservingMergeExec` are **completely removed** from the
-//!      optimized physical plan for `ORDER BY ts ASC LIMIT 10` (`ScanOrder::RowOrdered`) and
-//!      `ORDER BY ts DESC LIMIT 10` (`ScanOrder::Reverse`) across multi-zone and multi-file
-//!      **Vortex** and **Parquet** tables, with bit-exact parity against native DataFusion and
-//!      early-stop zone skipping (`<= 1` zone scanned out of `6`!).
-//!    - Verifies 100% soundness on negative cases: `SortExec` IS **preserved** when zones overlap,
-//!      when float columns may contain `NaN`, or on a 1-zone unsorted table without sort metadata,
-//!      and verifies residual `FilterExec` inserts `GlobalLimitExec` rather than truncating pre-filter.
-//! 2. [`TopKLateMaterializeProbeRule`] (`ScandalProbeHydrateExec` / `RandomProbe`):
+//! 1. [`TopKLateMaterializeProbeRule`] (`ScandalProbeHydrateExec` / `RandomProbe`):
 //!    - Verifies wide-table (`12` columns: `id`, `score`, `bucket`, + `9` wide string/binary/numeric
 //!      nullable payload columns) `ORDER BY score DESC LIMIT 20` rewrites into a narrow Phase 1
 //!      `ScandalExec` (`row_address=true`) + Phase 2 `ScandalProbeHydrateExec` (`RandomProbe`),
@@ -28,9 +19,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use arrow_array::builder::FixedSizeBinaryBuilder;
-use arrow_array::{
-    BinaryArray, BooleanArray, Float64Array, Int32Array, Int64Array, RecordBatch, StringArray,
-};
+use arrow_array::{BinaryArray, BooleanArray, Int32Array, Int64Array, RecordBatch, StringArray};
 use arrow_schema::extension::Uuid;
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use bytes::Bytes;
@@ -41,19 +30,15 @@ use datafusion::datasource::listing::{
 };
 use datafusion::execution::SessionStateBuilder;
 use datafusion::physical_plan::ExecutionPlan;
-use datafusion::physical_plan::limit::GlobalLimitExec;
-use datafusion::physical_plan::sorts::sort::SortExec;
-use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion::prelude::{SessionConfig, SessionContext};
 use parquet::arrow::ArrowWriter;
 use parquet::basic::Compression;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet::schema::types::ColumnPath;
-use scandal::operator::scan::ScanOrder;
 use scandal_datafusion::{
-    ReverseScanRule, ScandalExec, ScandalFormat, ScandalProbeHydrateExec, ScandalTableConfig,
-    ScandalTableProvider, TopKLateMaterializeProbeRule, VortexZoneBloomIndex,
-    ZonemapSortEliminationRule, register_scandal_new_rules, register_scandal_rules,
+    ScandalExec, ScandalFormat, ScandalProbeHydrateExec, ScandalTableConfig, ScandalTableProvider,
+    TopKLateMaterializeProbeRule, VortexZoneBloomIndex, register_scandal_new_rules,
+    register_scandal_rules,
 };
 use tempfile::TempDir;
 use vortex_array::IntoArray;
@@ -252,420 +237,6 @@ fn collect_nodes_of_type<T: ExecutionPlan + 'static>(plan: &Arc<dyn ExecutionPla
 
 fn plan_contains<T: ExecutionPlan + 'static>(plan: &Arc<dyn ExecutionPlan>) -> bool {
     !collect_nodes_of_type::<T>(plan).is_empty()
-}
-
-// ============================================================================
-// 1. ZonemapSortEliminationRule & ReverseScanRule E2E Tests
-// ============================================================================
-
-fn build_sorted_ts_batch(start_row: usize, count: usize) -> VortexResult<RecordBatch> {
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("ts", DataType::Int64, false),
-        Field::new("seq", DataType::Int64, false),
-        Field::new("tag", DataType::Utf8, true),
-        Field::new("metric", DataType::Float64, false),
-    ]));
-    let mut ts_vec = Vec::with_capacity(count);
-    let mut seq_vec = Vec::with_capacity(count);
-    let mut tag_vec = Vec::with_capacity(count);
-    let mut metric_vec = Vec::with_capacity(count);
-
-    for i in 0..count {
-        let g = i64::try_from(start_row + i).unwrap_or(0);
-        // Strictly ascending timestamps across all rows and zones.
-        ts_vec.push(1_700_000_000_000_i64 + g * 10);
-        seq_vec.push(g);
-        if g % 5 == 0 {
-            tag_vec.push(None);
-        } else {
-            tag_vec.push(Some(format!("evt_{}", g % 17)));
-        }
-        #[allow(clippy::cast_precision_loss)]
-        metric_vec.push((g % 100) as f64 * 0.5);
-    }
-
-    RecordBatch::try_new(
-        schema,
-        vec![
-            Arc::new(Int64Array::from(ts_vec)),
-            Arc::new(Int64Array::from(seq_vec)),
-            Arc::new(StringArray::from(tag_vec)),
-            Arc::new(Float64Array::from(metric_vec)),
-        ],
-    )
-    .map_err(|e| vortex_err!("{e}"))
-}
-
-fn build_overlapping_ts_batch(zone_rows: usize, num_zones: usize) -> VortexResult<RecordBatch> {
-    let total = zone_rows * num_zones;
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("ts", DataType::Int64, false),
-        Field::new("seq", DataType::Int64, false),
-    ]));
-    let mut ts_vec = Vec::with_capacity(total);
-    let mut seq_vec = Vec::with_capacity(total);
-
-    for z in 0..num_zones {
-        for r in 0..zone_rows {
-            let g = i64::try_from(z * zone_rows + r).unwrap_or(0);
-            // Each zone spans `[z*500 .. z*500 + 1000]`, deliberately overlapping the next zone!
-            let base = i64::try_from(z).unwrap_or(0) * 500;
-            let offset =
-                i64::try_from(r).unwrap_or(0) * 1000 / i64::try_from(zone_rows.max(1)).unwrap_or(1);
-            ts_vec.push(base + offset);
-            seq_vec.push(g);
-        }
-    }
-
-    RecordBatch::try_new(
-        schema,
-        vec![
-            Arc::new(Int64Array::from(ts_vec)),
-            Arc::new(Int64Array::from(seq_vec)),
-        ],
-    )
-    .map_err(|e| vortex_err!("{e}"))
-}
-
-#[tokio::test]
-async fn zonemap_sort_elimination_and_reverse_scan_vortex_and_parquet() -> VortexResult<()> {
-    let tmp = TempDir::new().map_err(|e| vortex_err!("{e}"))?;
-    let vx_sess = make_vortex_writer_session();
-
-    // Multi-file sorted dataset: 2 files × 3 zones of 1,024 rows = 6,144 rows total.
-    let zone_rows = 1_024_usize;
-    let file0_batch = build_sorted_ts_batch(0, zone_rows * 3)?;
-    let file1_batch = build_sorted_ts_batch(zone_rows * 3, zone_rows * 3)?;
-
-    let pq_dir = tmp.path().join("sorted_pq");
-    std::fs::create_dir_all(&pq_dir).map_err(|e| vortex_err!("{e}"))?;
-    let pq0 = pq_dir.join("part_0.parquet");
-    let pq1 = pq_dir.join("part_1.parquet");
-    std::fs::write(&pq0, write_parquet_bytes(&file0_batch, zone_rows, &[])?)
-        .map_err(|e| vortex_err!("{e}"))?;
-    std::fs::write(&pq1, write_parquet_bytes(&file1_batch, zone_rows, &[])?)
-        .map_err(|e| vortex_err!("{e}"))?;
-
-    let vx0 = tmp.path().join("part_0.vortex");
-    let vx1 = tmp.path().join("part_1.vortex");
-    std::fs::write(&vx0, write_vortex_bytes(&vx_sess, &file0_batch, zone_rows)?)
-        .map_err(|e| vortex_err!("{e}"))?;
-    std::fs::write(&vx1, write_vortex_bytes(&vx_sess, &file1_batch, zone_rows)?)
-        .map_err(|e| vortex_err!("{e}"))?;
-
-    let oracle_ctx = SessionContext::new();
-    register_native_parquet(&oracle_ctx, "events", &pq_dir).await?;
-
-    let pq_provider = ScandalTableProvider::try_from_local_paths(
-        ScandalFormat::Parquet,
-        vec![pq0, pq1],
-        ScandalTableConfig::default(),
-    )
-    .await
-    .map_err(|e| vortex_err!("{e}"))?;
-
-    let vx_provider = ScandalTableProvider::try_from_local_paths(
-        ScandalFormat::Vortex,
-        vec![vx0, vx1],
-        ScandalTableConfig::default(),
-    )
-    .await
-    .map_err(|e| vortex_err!("{e}"))?;
-
-    for (fmt_label, provider) in [("Parquet", pq_provider), ("Vortex", vx_provider)] {
-        let ctx = make_scandal_ctx(4);
-        ctx.register_table("events", Arc::new(provider))
-            .map_err(|e| vortex_err!("{e}"))?;
-
-        for (sql, expected_mode, expect_global_limit) in [
-            (
-                "SELECT ts, seq, tag, metric FROM events ORDER BY ts ASC LIMIT 10",
-                ScanOrder::RowOrdered,
-                false,
-            ),
-            (
-                "SELECT ts, seq, tag, metric FROM events ORDER BY ts DESC LIMIT 10",
-                ScanOrder::Reverse,
-                false,
-            ),
-            (
-                "SELECT ts, seq FROM events WHERE regexp_like(tag, '^evt_[37]$') ORDER BY ts DESC LIMIT 7",
-                ScanOrder::Reverse,
-                true,
-            ),
-        ] {
-            let df = ctx
-                .sql(sql)
-                .await
-                .map_err(|e| vortex_err!("{fmt_label} plan failed on `{sql}`: {e}"))?;
-            let phys = df
-                .create_physical_plan()
-                .await
-                .map_err(|e| vortex_err!("{fmt_label} physical plan failed on `{sql}`: {e}"))?;
-
-            // Assert `SortExec` and `SortPreservingMergeExec` are 100% eliminated!
-            vortex_ensure!(
-                !plan_contains::<SortExec>(&phys)
-                    && !plan_contains::<SortPreservingMergeExec>(&phys),
-                "{fmt_label}: SortExec should be completely eliminated on `{sql}`, got plan:\n{}",
-                datafusion::physical_plan::displayable(phys.as_ref()).indent(true)
-            );
-            // Assert `ScandalProbeHydrateExec` did NOT fire because `ZonemapSortEliminationRule` ran first!
-            vortex_ensure!(
-                !plan_contains::<ScandalProbeHydrateExec>(&phys),
-                "{fmt_label}: ZonemapSortEliminationRule should supersede TopK probe on sorted `{sql}`"
-            );
-
-            let scans = collect_nodes_of_type::<ScandalExec>(&phys);
-            vortex_ensure!(scans.len() == 1, "Expected 1 ScandalExec");
-            vortex_ensure!(
-                scans[0].order_mode() == expected_mode,
-                "{fmt_label}: expected order_mode {expected_mode:?} on `{sql}`, got {:?}",
-                scans[0].order_mode()
-            );
-            vortex_ensure!(
-                scans[0].output_partitions() == 1,
-                "{fmt_label}: ordered scan must expose 1 ordered partition"
-            );
-            // Without intra-zone `is_sorted` stats or declared `with_sort_order`, `verify_intra_zone`
-            // is true so `GlobalLimitExec` MUST stay above `ScandalExec` (preventing pre-sort truncation)
-            // while still early-stopping after Zone 0.
-            let _ = expect_global_limit;
-            vortex_ensure!(
-                scans[0].limit().is_none() && plan_contains::<GlobalLimitExec>(&phys),
-                "{fmt_label}: query `{sql}` without intra-zone sort proof or with residual filter must preserve GlobalLimitExec above ScandalExec"
-            );
-
-            let task_ctx = ctx.task_ctx();
-            let actual_batches = datafusion::physical_plan::collect(Arc::clone(&phys), task_ctx)
-                .await
-                .map_err(|e| vortex_err!("{fmt_label} execute failed on `{sql}`: {e}"))?;
-            let expected_batches = oracle_ctx
-                .sql(sql)
-                .await
-                .map_err(|e| vortex_err!("{e}"))?
-                .collect()
-                .await
-                .map_err(|e| vortex_err!("{e}"))?;
-
-            let actual_rows = format_batches_canonical(&actual_batches)?;
-            let expected_rows = format_batches_canonical(&expected_batches)?;
-            vortex_ensure!(
-                actual_rows == expected_rows,
-                "{fmt_label} ordered row parity mismatch on `{sql}`:\nexpected: {expected_rows:?}\nactual:   {actual_rows:?}"
-            );
-
-            if !expect_global_limit {
-                let telem = scans[0].telemetry();
-                // 6 total zones of 1,024 rows; `LIMIT 10` in `RowOrdered` or `Reverse` mode must
-                // early-stop after scanning at most 2 morsels instead of all 6,144 rows!
-                vortex_ensure!(
-                    telem.scan.rows_emitted <= 2_048,
-                    "{fmt_label}: ordered LIMIT 10 failed to early-stop (rows_emitted={})",
-                    telem.scan.rows_emitted
-                );
-            }
-        }
-    }
-
-    // Also verify standalone `ReverseScanRule` eliminates `DESC` while leaving `ASC` untouched.
-    let rev_only_cfg = SessionConfig::new().with_target_partitions(2);
-    let mut rev_builder = SessionStateBuilder::new()
-        .with_config(rev_only_cfg)
-        .with_default_features();
-    let mut base_opt = rev_builder.physical_optimizers().take().unwrap_or_default();
-    base_opt.rules.insert(0, Arc::new(ReverseScanRule::new()));
-    rev_builder = rev_builder.with_physical_optimizer_rules(base_opt.rules);
-    let rev_ctx = SessionContext::new_with_state(rev_builder.build());
-    let vx_only = ScandalTableProvider::try_from_local_paths(
-        ScandalFormat::Vortex,
-        vec![tmp.path().join("part_0.vortex")],
-        ScandalTableConfig::default(),
-    )
-    .await
-    .map_err(|e| vortex_err!("{e}"))?;
-    rev_ctx
-        .register_table("events_rev", Arc::new(vx_only))
-        .map_err(|e| vortex_err!("{e}"))?;
-
-    let desc_plan = rev_ctx
-        .sql("SELECT ts, seq FROM events_rev ORDER BY ts DESC LIMIT 5")
-        .await
-        .map_err(|e| vortex_err!("{e}"))?
-        .create_physical_plan()
-        .await
-        .map_err(|e| vortex_err!("{e}"))?;
-    vortex_ensure!(
-        !plan_contains::<SortExec>(&desc_plan),
-        "Standalone ReverseScanRule must eliminate DESC SortExec over ASC zones"
-    );
-    let asc_plan = rev_ctx
-        .sql("SELECT ts, seq FROM events_rev ORDER BY ts ASC LIMIT 5")
-        .await
-        .map_err(|e| vortex_err!("{e}"))?
-        .create_physical_plan()
-        .await
-        .map_err(|e| vortex_err!("{e}"))?;
-    vortex_ensure!(
-        plan_contains::<SortExec>(&asc_plan),
-        "Standalone ReverseScanRule must leave forward ASC SortExec untouched"
-    );
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn zonemap_sort_elimination_preserves_sort_on_overlapping_nan_and_single_zone()
--> VortexResult<()> {
-    let tmp = TempDir::new().map_err(|e| vortex_err!("{e}"))?;
-    let vx_sess = make_vortex_writer_session();
-
-    // Case A: Overlapping zones across both Parquet and Vortex -> `SortExec` MUST be preserved!
-    let overlap_batch = build_overlapping_ts_batch(512, 4)?;
-    let overlap_pq = tmp.path().join("overlap.parquet");
-    let overlap_vx = tmp.path().join("overlap.vortex");
-    std::fs::write(&overlap_pq, write_parquet_bytes(&overlap_batch, 512, &[])?)
-        .map_err(|e| vortex_err!("{e}"))?;
-    std::fs::write(
-        &overlap_vx,
-        write_vortex_bytes(&vx_sess, &overlap_batch, 512)?,
-    )
-    .map_err(|e| vortex_err!("{e}"))?;
-
-    let oracle_ctx = SessionContext::new();
-    register_native_parquet(&oracle_ctx, "overlap_tbl", &overlap_pq).await?;
-
-    for (fmt, path) in [
-        (ScandalFormat::Parquet, overlap_pq),
-        (ScandalFormat::Vortex, overlap_vx),
-    ] {
-        let provider =
-            ScandalTableProvider::try_from_local_path(fmt, &path, ScandalTableConfig::default())
-                .await
-                .map_err(|e| vortex_err!("{e}"))?;
-        let ctx = make_scandal_ctx(2);
-        ctx.register_table("overlap_tbl", Arc::new(provider))
-            .map_err(|e| vortex_err!("{e}"))?;
-
-        for dir in ["ASC", "DESC"] {
-            let sql = format!("SELECT ts, seq FROM overlap_tbl ORDER BY ts {dir} LIMIT 12");
-            let df = ctx.sql(&sql).await.map_err(|e| vortex_err!("{e}"))?;
-            let phys = df
-                .create_physical_plan()
-                .await
-                .map_err(|e| vortex_err!("{e}"))?;
-            vortex_ensure!(
-                plan_contains::<SortExec>(&phys),
-                "{fmt:?}: SortExec MUST be preserved when zones overlap (`{sql}`)"
-            );
-            let actual = format_batches_canonical(
-                &datafusion::physical_plan::collect(phys, ctx.task_ctx())
-                    .await
-                    .map_err(|e| vortex_err!("{e}"))?,
-            )?;
-            let expected = format_batches_canonical(
-                &oracle_ctx
-                    .sql(&sql)
-                    .await
-                    .map_err(|e| vortex_err!("{e}"))?
-                    .collect()
-                    .await
-                    .map_err(|e| vortex_err!("{e}"))?,
-            )?;
-            vortex_ensure!(actual == expected, "Overlap query parity mismatch");
-        }
-    }
-
-    // Case B: Float column with possible `NaN` in Parquet (Parquet has no `nan_count == 0` proof)
-    // and actual `NaN` in Vortex -> `SortExec` MUST be preserved!
-    let nan_schema = Arc::new(Schema::new(vec![
-        Field::new("f", DataType::Float64, false),
-        Field::new("id", DataType::Int64, false),
-    ]));
-    let mut f_vals = Vec::with_capacity(1024);
-    let mut id_vals = Vec::with_capacity(1024);
-    for i in 0..1024_usize {
-        if i == 1023 {
-            f_vals.push(f64::NAN);
-        } else {
-            #[allow(clippy::cast_precision_loss)]
-            f_vals.push(i as f64);
-        }
-        id_vals.push(i64::try_from(i).unwrap_or(0));
-    }
-    let nan_batch = RecordBatch::try_new(
-        nan_schema,
-        vec![
-            Arc::new(Float64Array::from(f_vals)),
-            Arc::new(Int64Array::from(id_vals)),
-        ],
-    )
-    .map_err(|e| vortex_err!("{e}"))?;
-    let nan_pq = tmp.path().join("nan.parquet");
-    let nan_vx = tmp.path().join("nan.vortex");
-    std::fs::write(&nan_pq, write_parquet_bytes(&nan_batch, 256, &[])?)
-        .map_err(|e| vortex_err!("{e}"))?;
-    std::fs::write(&nan_vx, write_vortex_bytes(&vx_sess, &nan_batch, 256)?)
-        .map_err(|e| vortex_err!("{e}"))?;
-
-    for (fmt, path) in [
-        (ScandalFormat::Parquet, nan_pq),
-        (ScandalFormat::Vortex, nan_vx),
-    ] {
-        let provider =
-            ScandalTableProvider::try_from_local_path(fmt, &path, ScandalTableConfig::default())
-                .await
-                .map_err(|e| vortex_err!("{e}"))?;
-        let ctx = make_scandal_ctx(1);
-        ctx.register_table("nan_tbl", Arc::new(provider))
-            .map_err(|e| vortex_err!("{e}"))?;
-        let phys = ctx
-            .sql("SELECT f, id FROM nan_tbl ORDER BY f ASC LIMIT 5")
-            .await
-            .map_err(|e| vortex_err!("{e}"))?
-            .create_physical_plan()
-            .await
-            .map_err(|e| vortex_err!("{e}"))?;
-        vortex_ensure!(
-            plan_contains::<SortExec>(&phys),
-            "{fmt:?}: SortExec MUST be preserved on NaN-bearing float column"
-        );
-    }
-
-    // Case C: Single-zone unsorted Parquet table without `sorting_columns` metadata -> `SortExec` MUST be preserved!
-    let single_schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
-    let single_batch = RecordBatch::try_new(
-        single_schema,
-        vec![Arc::new(Int64Array::from(vec![42_i64, 7, 99, 1, 55, 13]))],
-    )
-    .map_err(|e| vortex_err!("{e}"))?;
-    let single_pq = tmp.path().join("single_unsorted.parquet");
-    std::fs::write(&single_pq, write_parquet_bytes(&single_batch, 1024, &[])?)
-        .map_err(|e| vortex_err!("{e}"))?;
-    let single_prov = ScandalTableProvider::try_from_local_path(
-        ScandalFormat::Parquet,
-        &single_pq,
-        ScandalTableConfig::default(),
-    )
-    .await
-    .map_err(|e| vortex_err!("{e}"))?;
-    let single_ctx = make_scandal_ctx(1);
-    single_ctx
-        .register_table("single_tbl", Arc::new(single_prov))
-        .map_err(|e| vortex_err!("{e}"))?;
-    let single_phys = single_ctx
-        .sql("SELECT k FROM single_tbl ORDER BY k ASC")
-        .await
-        .map_err(|e| vortex_err!("{e}"))?
-        .create_physical_plan()
-        .await
-        .map_err(|e| vortex_err!("{e}"))?;
-    vortex_ensure!(
-        plan_contains::<SortExec>(&single_phys),
-        "Single-zone unsorted Parquet file without sorting_columns must preserve SortExec"
-    );
-
-    Ok(())
 }
 
 // ============================================================================
@@ -983,7 +554,6 @@ async fn topk_late_materialize_probe_wide_table_vortex_and_parquet() -> VortexRe
     let _ = TopKLateMaterializeProbeRule::new()
         .with_max_fetch(512)
         .with_min_payload_cols(4);
-    let _ = ZonemapSortEliminationRule::new().with_allow_reverse(true);
 
     Ok(())
 }
@@ -1696,6 +1266,3 @@ async fn unsorted_parquet_without_sbbf_skips_runtime_bloom_and_topk_preserves_pa
 
     Ok(())
 }
-
-#[path = "new_rules_e2e/sort_cases.rs"]
-mod sort_cases;

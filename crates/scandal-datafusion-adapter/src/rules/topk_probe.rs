@@ -623,7 +623,6 @@ fn try_rewrite_topk_probe(
     if !scandal.table().is_reusable()
         || scandal.has_row_address()
         || scandal.table().plan().row_domain().exact_rows().is_none()
-        || scandal.output_ordering().is_some()
         || scandal.is_lazy_files()
         || scandal.nested_field_masks().is_some()
         || scandal.storage().num_files() == 0

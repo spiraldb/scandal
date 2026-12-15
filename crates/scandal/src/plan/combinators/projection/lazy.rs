@@ -10,7 +10,7 @@ use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 
 use super::SchemaProjection;
-use crate::format::{ExpansionRequest, ZoneAnswers, ZoneGrain};
+use crate::format::ExpansionRequest;
 use crate::plan::{
     AggRequest, ExpansionScope, FieldId, FieldMaskOps, IoCx, LazyNode, MetadataRequest, Plan,
     ValueBound,
@@ -30,14 +30,6 @@ impl SchemaProjection {
             input,
             projection: Arc::clone(self),
         })
-    }
-
-    pub(crate) fn rebind_zones(
-        &self,
-        requests: &[MetadataRequest],
-    ) -> Option<Vec<MetadataRequest>> {
-        MetadataRequest::shared_physical_field(requests, &self.table)?;
-        requests.iter().map(|r| self.rebind(r)).collect()
     }
 
     pub(crate) fn unchanged_column(&self, column: FieldId) -> Option<FieldId> {
@@ -125,15 +117,6 @@ impl LazyNode for ProjectedNode {
         self.projection
             .unchanged_column(column)
             .is_some_and(|source| self.input.has_membership_index(source))
-    }
-
-    fn zone_aggregates(
-        &self,
-        requests: &[MetadataRequest],
-        grain: ZoneGrain,
-    ) -> Option<ZoneAnswers> {
-        self.input
-            .zone_aggregates(&self.projection.rebind_zones(requests)?, grain)
     }
 
     fn is_reusable_metadata(&self) -> bool {

@@ -14,7 +14,7 @@ use roaring::RoaringTreemap;
 use rustc_hash::FxHashMap;
 use scandal::compile::ZoneStats;
 use scandal::format::ExpandedFile;
-use scandal::format::{FileFormat, ScanRequirements, ZoneGrain};
+use scandal::format::{FileFormat, ScanRequirements};
 use scandal::io::{
     ByteRead, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, PhysicalReadResult,
 };
@@ -22,8 +22,8 @@ use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOptions, ScanOrder, ScanWorkerProgress};
 use scandal::plan::LazyNode;
 use scandal::plan::{
-    AggRequest, AggregateEmptyOptions, AggregateFnVTableExt, FieldId, IoCx, MetadataRequest,
-    NumericalAggregateOpts, Plan, ValueBound, bound,
+    AggRequest, AggregateEmptyOptions, AggregateFnVTableExt, FieldId, IoCx, NumericalAggregateOpts,
+    Plan, ValueBound, bound,
 };
 use scandal_parquet::{ParquetFormat, ParquetSession};
 use vortex_array::ExecutionCtx;
@@ -844,19 +844,6 @@ fn table_prunes_files_by_manifest_without_reading_them() -> VortexResult<()> {
         [(0..rows, rows / 2), (rows..2 * rows, 0)]
     );
     assert_eq!((store.gets(pruned_obj), store.gets(dv_obj)), (0, 0));
-
-    let min = AggRequest::top_field(
-        &dtype,
-        FieldId(0),
-        Min.bind(NumericalAggregateOpts::default()),
-    )?;
-    let zones = table
-        .zone_aggregates(&[MetadataRequest::Exact(min)], ZoneGrain::Reorderable)
-        .ok_or_else(|| vortex_err!("the manifests answer every file"))?;
-    assert_eq!(
-        zones.zone_row_counts.as_slice(),
-        &[ROWS as u64, ROWS as u64]
-    );
     Ok(())
 }
 

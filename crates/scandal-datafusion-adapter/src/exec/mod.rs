@@ -58,7 +58,6 @@ use opened_plan::OpenedPlan;
 pub use shared::ScandalExecTelemetry;
 pub(crate) use shared::{ScanStreams, SharedScanState};
 pub(crate) use stream::reconcile_batch;
-use stream::*;
 pub(crate) use stream::{
     build_plan_properties, can_construct_placeholder_field, reconcile_column_array,
 };
@@ -402,7 +401,6 @@ impl ScandalExec {
             let table_col = self.projection.get(slot)?;
             projection.iter().position(|col| col == table_col)
         };
-        next.traversal.rebind(&projected_schema, remap)?;
         for expr in &mut next.dynamic_filters {
             *expr = rebind_columns(expr, &projected_schema, remap)?;
         }
@@ -411,10 +409,9 @@ impl ScandalExec {
         next.col_perm = Arc::from(perm_vec);
         next.is_identity_perm = is_identity_perm;
         next.with_row_address = with_row_address;
-        next.cache = Arc::new(build_plan_properties_with_ordering(
+        next.cache = Arc::new(build_plan_properties(
             &next.projected_schema,
             next.output_partitions,
-            next.output_ordering(),
         ));
         Ok(next)
     }
@@ -517,10 +514,7 @@ impl ScandalExec {
     }
 
     pub(crate) fn with_shared_budget(&self, rows: usize) -> Option<Self> {
-        if self.output_ordering().is_some()
-            || !self.can_limit_output()
-            || self.limit.is_some_and(|limit| limit <= rows)
-        {
+        if !self.can_limit_output() || self.limit.is_some_and(|limit| limit <= rows) {
             return None;
         }
         let mut copy = self.fresh_clone();
@@ -529,9 +523,7 @@ impl ScandalExec {
     }
 
     fn can_limit_output(&self) -> bool {
-        !self.has_inexact_pushed_filter()
-            && self.dynamic_filters.is_empty()
-            && self.traversal.segment_rows().is_none()
+        !self.has_inexact_pushed_filter() && self.dynamic_filters.is_empty()
     }
 
     /// A new execution must not publish observations to the previous
@@ -794,16 +786,7 @@ impl ScandalExec {
         if let Some(lim) = self.limit {
             builder = builder.with_row_limit(u64::try_from(lim).unwrap_or(u64::MAX));
         }
-        let scan = match self.traversal.segment_rows() {
-            Some(physical_row_counts)
-                if !open_dyn.always_false && !self.table.plan().is_proven_empty() =>
-            {
-                builder
-                    .start_segmented_output(physical_row_counts.iter().copied())
-                    .map_err(vortex_to_df_err)?
-            }
-            _ => builder.start(),
-        };
+        let scan = builder.start();
         Ok(SharedScanState::new(Arc::new(scan), opened.io))
     }
 }
@@ -850,9 +833,6 @@ impl DisplayAs for ScandalExec {
         }
         if let Some(ref masks) = self.nested_field_masks {
             write!(f, ", nested_masks={}", masks.len())?;
-        }
-        if self.output_ordering().is_some() {
-            write!(f, ", order_mode={:?}", self.order_mode())?;
         }
         if self.with_row_address {
             write!(f, ", row_address=true")?;
@@ -916,9 +896,6 @@ impl ExecutionPlan for ScandalExec {
         target_partitions: usize,
         _config: &ConfigOptions,
     ) -> DFResult<Option<Arc<dyn ExecutionPlan>>> {
-        if self.output_ordering().is_some() {
-            return Ok(None);
-        }
         let next_p = target_partitions.max(1);
         if next_p == self.output_partitions {
             return Ok(None);
@@ -1082,10 +1059,6 @@ impl ExecutionPlan for ScandalExec {
         let projected_schema = Arc::clone(&self.projected_schema);
         let col_perm = Arc::clone(&self.col_perm);
         let is_identity_perm = self.is_identity_perm;
-        let intra_zone_sort = self
-            .traversal
-            .segment_rows()
-            .and_then(|_| self.output_ordering().cloned());
         self.streams.execute(
             partition,
             self.output_partitions,
@@ -1095,14 +1068,7 @@ impl ExecutionPlan for ScandalExec {
                 let exec = Arc::clone(self.init_exec.get_or_init(|| Arc::new(self.fresh_clone())));
                 async move { exec.init_shared_state() }
             },
-            move |batch| {
-                let batch = reconcile_batch(batch, &projected_schema, &col_perm, is_identity_perm)?;
-                if let Some(ordering) = &intra_zone_sort {
-                    crate::rules::sort_elim::ensure_batch_sorted(batch, ordering)
-                } else {
-                    Ok(batch)
-                }
-            },
+            move |batch| reconcile_batch(batch, &projected_schema, &col_perm, is_identity_perm),
         )
     }
 }

@@ -376,23 +376,6 @@ static void ApplyJoinFilters(vector<VortexJoinFilter> &filters, DataChunk &chunk
     chunk.Slice(sel, approved);
 }
 
-namespace {
-// The interrupt state of the task calling the table function on this thread, when a scan may
-// park the task, or null.
-thread_local const InterruptState *parkable_task = nullptr;
-} // namespace
-
-VortexParkScope::VortexParkScope(const TableFunctionInput &input) : previous(parkable_task) {
-    // A synchronous scan must not return BLOCKED without tasks, so it waits on its thread.
-    const bool can_park = input.results_execution_mode == AsyncResultsExecutionMode::TASK_EXECUTOR &&
-                          input.interrupt_state && input.interrupt_state->CanCallback();
-    parkable_task = can_park ? input.interrupt_state.get() : nullptr;
-}
-
-VortexParkScope::~VortexParkScope() {
-    parkable_task = previous;
-}
-
 AsyncResult VortexBaseReader::Scan(ClientContext &context,
                                    GlobalTableFunctionState &global_state,
                                    LocalTableFunctionState &local_state,
@@ -411,15 +394,8 @@ AsyncResult VortexBaseReader::Scan(ClientContext &context,
     const void *const ffi_global = global.ffi_global_state->DataPtr();
     void *const ffi_local = local.ffi_local_state->DataPtr();
     const void *const ffi_file_ptr = ffi_file->DataPtr();
-    vector<unique_ptr<AsyncTask>> tasks;
     const duckdb_vx_scan_status status =
-        duckdb_reader_scan(ffi_file_ptr,
-                           ffi_global,
-                           ffi_local,
-                           ffi_chunk,
-                           reinterpret_cast<duckdb_vx_async_tasks>(&tasks),
-                           reinterpret_cast<duckdb_vx_interrupt>(const_cast<InterruptState *>(parkable_task)),
-                           &error);
+        duckdb_reader_scan(ffi_file_ptr, ffi_global, ffi_local, ffi_chunk, &error);
     if (error) {
         throw InvalidInputException(IntoErrString(error));
     }
@@ -431,17 +407,9 @@ AsyncResult VortexBaseReader::Scan(ClientContext &context,
             ApplyJoinFilters(local.join_filters, chunk);
         }
         return SourceResultType::HAVE_MORE_OUTPUT;
-    case DUCKDB_VX_SCAN_BLOCKED_ON_READS:
-        // The reads run on the async pool, so a wait on the regular pool never holds them up.
-        return AsyncResult(std::move(tasks), TaskSchedulerType::ASYNC);
-    case DUCKDB_VX_SCAN_PARKED: {
-        // A blocked result without tasks: DuckDB parks the task until the scan reschedules it.
-        AsyncResult parked;
-        parked = AsyncResultType::BLOCKED;
-        return parked;
+    default:
+        throw InternalException("unknown Vortex scan status");
     }
-    }
-    throw InternalException("unknown Vortex scan status");
 }
 
 void VortexReaderInterface::GetVirtualColumns(ClientContext &,
