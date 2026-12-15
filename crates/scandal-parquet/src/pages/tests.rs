@@ -8,7 +8,7 @@ use std::sync::{Arc, OnceLock};
 
 use arrow_array::{
     Array, ArrayRef as ArrowArrayRef, BooleanArray, Date32Array, Decimal128Array, Float64Array,
-    Int16Array, Int32Array, Int64Array, RecordBatch, StringArray,
+    Int16Array, Int32Array, Int64Array, RecordBatch, StringArray, UInt64Array,
 };
 use arrow_schema::{DataType, Field, Schema};
 use bytes::Bytes;
@@ -33,7 +33,10 @@ use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 use crate::ParquetSession;
 use scandal::plan::RowSet;
 
-use super::{DecodedDictValues, HybridRleDecoder, ParquetDictDecoder, ParquetPageDecoder};
+use super::{
+    DecodedDictValues, HybridRleDecoder, PageRangePlanner, ParquetDictDecoder, ParquetPageDecoder,
+    SkippedPageDecoder,
+};
 
 fn write_test_parquet(
     batch: &RecordBatch,
@@ -342,6 +345,87 @@ fn differential_plain_dict_across_selectivities_and_codecs() -> VortexResult<()>
             }
         }
     }
+    Ok(())
+}
+
+#[test]
+fn bitmap_dict_codes_preserve_validity_across_page_boundaries() -> VortexResult<()> {
+    // First occurrences assign codes 0..17 in order. Only the middle two pages have nulls.
+    let value =
+        |row: u64| (!(128..384).contains(&row) || !row.is_multiple_of(5)).then_some(row % 17);
+    let keys = UInt64Array::from_iter((0..512).map(value));
+    let batch = RecordBatch::try_from_iter([("key", Arc::new(keys) as ArrowArrayRef)])
+        .map_err(|e| vortex_err!("{e}"))?;
+    let file = write_test_parquet(
+        &batch,
+        Compression::SNAPPY,
+        WriterVersion::PARQUET_2_0,
+        true,
+        None,
+    )?;
+    let meta = ParquetMetaDataReader::new()
+        .with_page_index_policy(PageIndexPolicy::Required)
+        .parse_and_finish(&file)
+        .map_err(|e| vortex_err!("{e}"))?;
+    let column = meta.row_group(0).column(0);
+    let locations = meta
+        .page_index()
+        .and_then(|pi| pi.page_locations(0, 0))
+        .ok_or_else(|| vortex_err!("missing offset index"))?;
+    let file_len = file.len() as u64;
+    let chunk = PageRangePlanner::validate_chunk_bounds(column, file_len)?;
+    assert_eq!(locations.len(), 4);
+    assert!(PageRangePlanner::offset_index_is_sound(
+        locations, &chunk, 512
+    ));
+
+    // Supply only data pages. Start once inside a valid page and once inside a mixed page.
+    let start = u64::try_from(column.data_page_offset())?;
+    let data = file.slice(usize::try_from(start)?..usize::try_from(chunk.end)?);
+    let slices = [(start..chunk.end, data)];
+    let mut ctx = ParquetSession::new().create_execution_ctx();
+    let decode = |locations: &[_], window: &_, rows: &_| {
+        SkippedPageDecoder::decode_dict_codes_column(
+            column,
+            &meta.file_metadata().schema_descr().column(0),
+            Some(17),
+            true,
+            file_len,
+            512,
+            Some(locations),
+            window,
+            rows,
+            &slices,
+        )
+    };
+    for window in [13..499, 141..459, 0..512] {
+        let keep = |row: u64| {
+            if window.start == 0 {
+                !(256..384).contains(&row) || row == 300
+            } else {
+                row % 2 == 1 || (178..290).contains(&row)
+            }
+        };
+        let rows = RowSet::from_mask(0, window.clone().map(keep).collect());
+        assert!(matches!(rows, RowSet::Bitmap { .. }));
+        let decoded = decode(locations, &window, &rows)?;
+        let codes = decoded
+            .as_opt::<Primitive>()
+            .ok_or_else(|| vortex_err!("expected primitive dictionary codes"))?;
+        let actual = codes
+            .as_slice::<u32>()
+            .iter()
+            .enumerate()
+            .map(|(i, &code)| Ok(decoded.is_valid(i, &mut ctx)?.then_some(u64::from(code))))
+            .collect::<VortexResult<Vec<_>>>()?;
+        let expected: Vec<_> = window.clone().filter(|&row| keep(row)).map(value).collect();
+        assert_eq!(actual, expected);
+    }
+
+    let mut shifted = locations.to_vec();
+    shifted[1].first_row_index += 1;
+    let rows = RowSet::from_mask(0, (0..512).map(|i| i % 2 == 0).collect());
+    assert!(decode(&shifted, &(0..512), &rows).is_err());
     Ok(())
 }
 
