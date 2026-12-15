@@ -289,44 +289,15 @@ impl HybridRleDecoder {
     }
 
     /// Decodes `count` dictionary indices of `bit_width` (`0..=32`) directly into an aligned Vortex
-    /// `Buffer<u32>`, validating `code < dict_len` during unpacking with zero extra memory passes!
+    /// `Buffer<u32>`, using a bounds scan only when the accumulated bits cannot prove the bound.
     pub fn decode_u32_checked(
         input: &[u8],
         bit_width: u8,
         count: usize,
         dict_len: Option<usize>,
     ) -> VortexResult<Buffer<u32>> {
-        vortex_ensure!(
-            bit_width <= 32,
-            "Invalid Parquet dictionary bit_width {bit_width} (must be <= 32)"
-        );
-        if count == 0 {
-            return Ok(Buffer::empty());
-        }
-        let mut out = BufferMut::<u32>::with_capacity(count);
-        if bit_width == 0 {
-            if let Some(dlen) = dict_len {
-                vortex_ensure!(dlen > 0, "Empty Parquet dictionary with non-null code 0");
-            }
-            out.push_n(0u32, count);
-            return Ok(out.freeze());
-        }
-
-        let width = usize::from(bit_width);
-        let dst = &mut out.spare_capacity_mut()[..count];
-        let or_mask = Self::decode_u32_into(input, width, dst)?;
-        // SAFETY: `decode_u32_into` returns `Ok` only after initializing every slot in `dst` (`0..count`).
-        unsafe { out.set_len(count) };
-        if let Some(dlen) = dict_len
-            && (usize::try_from(or_mask).unwrap_or(usize::MAX)) >= dlen
-        {
-            for &c in out.as_slice() {
-                vortex_ensure!(
-                    (usize::try_from(c).unwrap_or(usize::MAX)) < dlen,
-                    "Parquet dictionary code {c} exceeds dictionary length {dlen}"
-                );
-            }
-        }
+        let mut out = BufferMut::empty();
+        Self::decode_u32_append(input, bit_width, count, dict_len, &mut out)?;
         Ok(out.freeze())
     }
 

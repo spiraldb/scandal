@@ -353,20 +353,25 @@ fn differential_plain_dict_across_selectivities_and_codecs() -> VortexResult<()>
 }
 
 #[test]
-fn bitmap_dict_codes_preserve_validity_across_page_boundaries() -> VortexResult<()> {
-    // First occurrences assign codes 0..17 in order. Only the middle two pages have nulls.
-    let value =
-        |row: u64| (!(128..384).contains(&row) || !row.is_multiple_of(5)).then_some(row % 17);
+fn dict_codes_preserve_validity_across_page_boundaries() -> VortexResult<()> {
+    for version in [WriterVersion::PARQUET_1_0, WriterVersion::PARQUET_2_0] {
+        check_page_validity(version)?;
+    }
+    Ok(())
+}
+
+fn check_page_validity(version: WriterVersion) -> VortexResult<()> {
+    // First occurrences assign codes 0..17 in order. Mixed and all-null pages
+    // between all-valid pages exercise both sides of the validity bitmap.
+    let value = |row: u64| {
+        (!(128..256).contains(&row) || !row.is_multiple_of(5))
+            .then_some(row % 17)
+            .filter(|_| !(256..384).contains(&row))
+    };
     let keys = UInt64Array::from_iter((0..512).map(value));
     let batch = RecordBatch::try_from_iter([("key", Arc::new(keys) as ArrowArrayRef)])
         .map_err(|e| vortex_err!("{e}"))?;
-    let file = write_test_parquet(
-        &batch,
-        Compression::SNAPPY,
-        WriterVersion::PARQUET_2_0,
-        true,
-        None,
-    )?;
+    let file = write_test_parquet(&batch, Compression::SNAPPY, version, true, None)?;
     let meta = ParquetMetaDataReader::new()
         .with_page_index_policy(PageIndexPolicy::Required)
         .parse_and_finish(&file)
@@ -388,7 +393,11 @@ fn bitmap_dict_codes_preserve_validity_across_page_boundaries() -> VortexResult<
     let data = file.slice(usize::try_from(start)?..usize::try_from(chunk.end)?);
     let slices = [(start..chunk.end, data)];
     let mut ctx = ParquetSession::new().create_execution_ctx();
-    let decode = |locations: &[_], window: &_, rows: &_| {
+    let full = [(
+        chunk.clone(),
+        file.slice(usize::try_from(chunk.start)?..usize::try_from(chunk.end)?),
+    )];
+    let decode = |locations: Option<&[_]>, window: &_, rows: &_| {
         SkippedPageDecoder::decode_dict_codes_column(
             column,
             &meta.file_metadata().schema_descr().column(0),
@@ -396,12 +405,30 @@ fn bitmap_dict_codes_preserve_validity_across_page_boundaries() -> VortexResult<
             true,
             file_len,
             512,
-            Some(locations),
+            locations,
             window,
             rows,
-            &slices,
+            if locations.is_some() { &slices } else { &full },
         )
     };
+    for window in [0..512, 13..499, 128..384, 141..361] {
+        let rows = RowSet::from_range(0..(window.end - window.start));
+        for index in [None, Some(locations.as_slice())] {
+            let decoded = decode(index, &window, &rows)?;
+            let codes = decoded
+                .as_opt::<Primitive>()
+                .ok_or_else(|| vortex_err!("expected primitive codes"))?;
+            assert_eq!(decoded.len() as u64, window.end - window.start);
+            for (i, row) in window.clone().enumerate() {
+                let expected = value(row);
+                assert_eq!(decoded.is_valid(i, &mut ctx)?, expected.is_some());
+                assert_eq!(
+                    u64::from(codes.as_slice::<u32>()[i]),
+                    expected.unwrap_or_default()
+                );
+            }
+        }
+    }
     for window in [13..499, 141..459, 0..512] {
         let keep = |row: u64| {
             if window.start == 0 {
@@ -412,7 +439,7 @@ fn bitmap_dict_codes_preserve_validity_across_page_boundaries() -> VortexResult<
         };
         let rows = RowSet::from_mask(0, window.clone().map(keep).collect());
         assert!(matches!(rows, RowSet::Bitmap { .. }));
-        let decoded = decode(locations, &window, &rows)?;
+        let decoded = decode(Some(locations), &window, &rows)?;
         let codes = decoded
             .as_opt::<Primitive>()
             .ok_or_else(|| vortex_err!("expected primitive dictionary codes"))?;
@@ -429,7 +456,8 @@ fn bitmap_dict_codes_preserve_validity_across_page_boundaries() -> VortexResult<
     let mut shifted = locations.to_vec();
     shifted[1].first_row_index += 1;
     let rows = RowSet::from_mask(0, (0..512).map(|i| i % 2 == 0).collect());
-    assert!(decode(&shifted, &(0..512), &rows).is_err());
+    assert!(decode(Some(&shifted), &(0..512), &rows).is_err());
+    assert!(decode(Some(&shifted), &(0..512), &RowSet::from_range(0..512)).is_err());
     Ok(())
 }
 
@@ -642,6 +670,7 @@ fn deferred_utf8_dict_skips_validation_of_unreferenced_invalid_entries() -> Vort
     );
     let descr = Arc::new(ColumnDescriptor::new(prim_ty, 0, 0, ColumnPath::from("s")));
     let target_dt = DType::Utf8(Nullability::NonNullable);
+    assert!(ParquetDictDecoder::decode_eager_values(&dict_page, &descr, &target_dt).is_err());
     let dict = ParquetDictDecoder::decode_dictionary_page(&dict_page, &descr, &target_dt)?;
 
     // Data page with 3 rows all referencing code `0` (`bit_width = 1`, RLE header `(3 << 1) = 6`, value `0`).
@@ -670,6 +699,54 @@ fn deferred_utf8_dict_skips_validation_of_unreferenced_invalid_entries() -> Vort
     vortex_ensure!(
         ParquetDictDecoder::decode_data_page(&bad_page, &descr, &dict, &target_dt).is_err(),
         "Referencing invalid UTF-8 dictionary entry 1 must fail"
+    );
+    Ok(())
+}
+
+#[test]
+#[allow(deprecated)]
+fn eager_utf8_dictionary_matches_arrow_for_legacy_headers_and_long_views() -> VortexResult<()> {
+    let ty = SchemaType::primitive_type_builder("s", PhysicalType::BYTE_ARRAY)
+        .build()
+        .map_err(|e| vortex_err!("{e}"))?;
+    let descr = Arc::new(ColumnDescriptor::new(
+        Arc::new(ty),
+        0,
+        0,
+        ColumnPath::from("s"),
+    ));
+    let dtype = DType::Utf8(Nullability::Nullable);
+    let decode = |buf, num_values| {
+        ParquetDictDecoder::decode_eager_values(
+            &Page::DictionaryPage {
+                buf,
+                num_values,
+                encoding: Encoding::PLAIN_DICTIONARY,
+                is_sorted: false,
+            },
+            &descr,
+            &dtype,
+        )
+    };
+    let empty = decode(Bytes::new(), 0)?;
+    assert_eq!(empty.len(), 1);
+    assert!(!empty.dtype().is_nullable());
+
+    let long = "é".repeat(65);
+    let entries = ["abc", "", long.as_str(), "🦀"];
+    let mut buf = Vec::new();
+    for entry in entries {
+        buf.extend_from_slice(&u32::try_from(entry.len())?.to_le_bytes());
+        buf.extend_from_slice(entry.as_bytes());
+    }
+    let payload = Bytes::from(buf);
+    assert!(decode(payload.slice(..payload.len() - 1), 4).is_err());
+    let values = decode(payload, 4)?;
+    let mut ctx = ParquetSession::new().create_execution_ctx();
+    let arrow = values.execute_arrow(Some(&Field::new("s", DataType::Utf8, false)), &mut ctx)?;
+    assert_eq!(
+        arrow.as_ref(),
+        &StringArray::from(entries.to_vec()) as &dyn Array
     );
     Ok(())
 }

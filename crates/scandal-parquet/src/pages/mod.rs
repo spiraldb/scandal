@@ -127,8 +127,7 @@ impl ParquetPageDecoder {
             col_meta,
         )? && page.is_dictionary_page()
         {
-            let decoded = ParquetDictDecoder::decode_dictionary_page(&page, descr, value_dtype)?;
-            return decoded.into_eager_array();
+            return ParquetDictDecoder::decode_eager_values(&page, descr, value_dtype);
         }
         let reader = Arc::new(SparseChunkReader::from_contiguous(
             dict_range.end,
@@ -144,11 +143,7 @@ impl ParquetPageDecoder {
         else {
             vortex_bail!("Missing Parquet dictionary page at {dict_range:?}");
         };
-        if !matches!(page, Page::DictionaryPage { .. }) {
-            vortex_bail!("Expected Page::DictionaryPage at {dict_range:?}");
-        }
-        let decoded = ParquetDictDecoder::decode_dictionary_page(&page, descr, value_dtype)?;
-        decoded.into_eager_array()
+        ParquetDictDecoder::decode_eager_values(&page, descr, value_dtype)
     }
 
     /// Decodes `rows` (`0..window_len`) of a flat Parquet column chunk directly into Vortex arrays

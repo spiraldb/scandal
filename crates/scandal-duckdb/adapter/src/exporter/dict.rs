@@ -95,8 +95,6 @@ pub(crate) fn new_exporter_with_flatten(
         );
     }
 
-    let codes = array.codes().clone().execute::<PrimitiveArray>(ctx)?;
-
     if flatten {
         let canonical = cache
             .canonical_cache
@@ -113,7 +111,7 @@ pub(crate) fn new_exporter_with_flatten(
             }
         };
         return new_array_exporter(
-            DictArray::new(array.codes().clone(), canonical.into_array())
+            DictArray::new(codes.clone(), canonical.into_array())
                 .into_array()
                 .execute::<Canonical>(ctx)?
                 .into_array(),
@@ -122,6 +120,7 @@ pub(crate) fn new_exporter_with_flatten(
         );
     }
 
+    let codes = codes.clone().execute::<PrimitiveArray>(ctx)?;
     let values_len = values.len();
     let reusable_dict = cached_values_dict(values.clone(), cache, ctx)?;
 
@@ -300,9 +299,13 @@ mod tests {
     }
 
     #[test]
-    fn test_nullable_dict() -> VortexResult<()> {
+    fn test_nullable_dict_with_encoded_codes() -> VortexResult<()> {
+        let codes = DictArray::try_new(
+            buffer![2u8, 1, 0].into_array(),
+            PrimitiveArray::from_option_iter([Some(1u32), Some(0), None]).into_array(),
+        )?;
         let arr = DictArray::new(
-            PrimitiveArray::from_option_iter([None, Some(0u32), Some(1)]).into_array(),
+            codes.into_array(),
             PrimitiveArray::from_option_iter([Some(10), None]).into_array(),
         );
 
