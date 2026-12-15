@@ -1,4 +1,11 @@
+use std::pin::pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use crate::table::EXPAND_CONCURRENCY;
+use futures::future::BoxFuture;
+use futures::poll;
+use scandal::format::ExpansionRequest;
 
 use bytes::Bytes;
 use scandal::io::{
@@ -233,4 +240,78 @@ fn snapshot_rejects_a_wrapped_manifest_extent() {
         })
         .collect();
     assert!(IcebergSnapshotNode::try_new(dtype, vec![ManifestContent::Data], files).is_err());
+}
+
+#[derive(Debug)]
+struct DelayedFile {
+    opened: Arc<AtomicUsize>,
+    data: Arc<Plan>,
+}
+
+impl LazyNode for DelayedFile {
+    fn row_domain(&self) -> scandal::RowDomain {
+        self.data.row_domain()
+    }
+
+    fn dtype(&self) -> &DType {
+        self.data.dtype()
+    }
+
+    fn expand<'a>(
+        &'a self,
+        _: &'a ExpansionRequest,
+        _: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
+        Box::pin(async move {
+            self.opened.fetch_add(1, Ordering::Relaxed);
+            tokio::task::yield_now().await;
+            if self.data.row_domain().exact_rows() == Some(1) {
+                tokio::task::yield_now().await;
+            }
+            Ok(Arc::clone(&self.data))
+        })
+    }
+}
+
+#[tokio::test]
+async fn batched_bounds_keep_unknown_files_and_bound_out_of_order_opens() -> VortexResult<()> {
+    let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
+    let scope = scheduler.scope();
+    let mut session = scope.session();
+    let mut io = IoCx::new(&scope, &mut session);
+    let dtype = DType::Primitive(PType::I64, Nullability::NonNullable);
+    let opened = Arc::new(AtomicUsize::new(0));
+    let files = (0..EXPAND_CONCURRENCY + 3)
+        .map(|i| {
+            let key = if i == 1 { 9_i64 } else { 7 };
+            let rows = i as u64 + 1;
+            let bound = (i != 2).then_some(key);
+            DataFileEntry {
+                row_count: rows,
+                min_key: bound,
+                max_key: bound,
+                data_plan: Arc::new(Plan::Lazy(Arc::new(DelayedFile {
+                    opened: Arc::clone(&opened),
+                    data: ConstantLeaf::new(Scalar::from(key), rows).into_plan(),
+                }))),
+                delete_source: None,
+            }
+        })
+        .collect();
+    let snapshot = IcebergSnapshotNode::try_new(dtype.clone(), vec![ManifestContent::Data], files)?;
+    let filter = bound::eq(bound::root(dtype.clone()), bound::lit(7_i64));
+    let request = ScanRequest::new(Some(filter), scandal::plan::Emit::project_all(&dtype))
+        .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
+    let mut expansion = pin!(snapshot.expand(&request, &mut io));
+    assert!(poll!(&mut expansion).is_pending());
+    assert_eq!(opened.load(Ordering::Relaxed), EXPAND_CONCURRENCY);
+    let plan = expansion.await?;
+    let Plan::Concat(PartitionSequence::Stored(children)) = plan.as_ref() else {
+        vortex_bail!("expected surviving snapshot files")
+    };
+    let lengths = children
+        .iter()
+        .map(|child| child.row_domain().estimated_rows());
+    assert!(lengths.eq((1..=EXPAND_CONCURRENCY as u64 + 3).filter(|&rows| rows != 2)));
+    Ok(())
 }

@@ -251,8 +251,7 @@ pub fn reader_initialize(file: &mut OpenFileReader, global: &GlobalState) -> Vor
             .as_ref()
             .vortex_expect("scan_v3 global state missing native_io")
             .clone();
-        let metadata =
-            vortex_file_node(&state.path, state.file.footer(), &*state.scan_file.segments)?;
+        let metadata = vortex_file_node(&state.path, state.file.footer());
         let rows = global.filter.file_rows(state.file.footer().row_count());
         let request = global.scan_request(global.max_threads, is_remote_path(&state.path));
         let scan = bind_reader_scan(metadata, &state.path, io, request, rows, global.max_threads)?;

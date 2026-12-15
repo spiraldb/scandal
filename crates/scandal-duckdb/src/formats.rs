@@ -16,10 +16,7 @@ use scandal_vortex::VortexFormat;
 use vortex::error::VortexResult;
 use vortex::error::vortex_err;
 use vortex::file::Footer;
-use vortex::io::runtime::BlockingRuntime as _;
-use vortex::layout::segments::SegmentSource;
 
-use crate::RUNTIME;
 use crate::SESSION;
 use crate::table_scan::file_spec;
 
@@ -103,19 +100,11 @@ pub(crate) const TABLE_SCAN_FUNCTIONS: [(&str, ScandalFormat); 4] = [
     ("scandal_duckdb", ScandalFormat::DuckDb),
 ];
 
-/// The metadata of the Vortex file at `path`, which `read_vortex` already opened through DuckDB's
-/// multi-file reader, from that reader's `footer` and `segments`, so the V3 scan plans it without
-/// reading the footer again.
-pub(crate) fn vortex_file_node(
-    path: &str,
-    footer: &Footer,
-    segments: &dyn SegmentSource,
-) -> VortexResult<Arc<dyn LazyNode>> {
-    let metadata = RUNTIME.block_on(VortexFileNode::from_reader(
+/// Reuse DuckDB's footer and let the scan request its own zone maps.
+pub(crate) fn vortex_file_node(path: &str, footer: &Footer) -> Arc<dyn LazyNode> {
+    Arc::new(VortexFileNode::from_footer(
         file_spec(path),
         footer.clone(),
-        segments,
         SESSION.clone(),
-    ))?;
-    Ok(Arc::new(metadata))
+    ))
 }

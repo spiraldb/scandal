@@ -5,6 +5,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use datafusion::common::Result as DFResult;
+use futures::{StreamExt, TryStreamExt, stream};
 use scandal::format::{OrderedScanRequirement, ScanHints, ScanRequirements};
 use scandal::io::IoScheduler;
 use scandal::kernel::{ProbeKey, SortDirection, ZoneKeySpan};
@@ -66,13 +67,13 @@ impl ProbeBuild {
         let pump = &host.pump;
         let mut session = scope.session();
         let mut io = IoCx::new(&scope, &mut session);
-        // One file at a time: each reads only its key's page indexes.
+        let concurrency = self.probe_source.config().lazy_footer_concurrency.max(1);
         // File-local probes do not need table offsets. Rebase table
         // summaries only when the snapshot establishes those offsets.
         let mut ctx = ExecutionCtx::new(self.probe_source.vortex_session().clone());
         let (files, table_spans) = if row_address {
             let parts = pump
-                .drive_open(table.expand_parts(&expansion, &mut io, 1))
+                .drive_open(table.expand_parts(&expansion, &mut io, concurrency))
                 .await
                 .map_err(vortex_to_df_err)?;
             let files = parts
@@ -85,18 +86,35 @@ impl ProbeBuild {
             )
         } else {
             let plans = pump
-                .drive_open(table.expand_file_plans(&expansion, &mut io, 1))
+                .drive_open(table.expand_file_plans(&expansion, &mut io, concurrency))
                 .await
                 .map_err(vortex_to_df_err)?;
             (plans.into_iter().map(|plan| (plan, None)).collect(), None)
         };
         let splits = splits.div_ceil(files.len().max(1)).max(1);
+        // Bound the whole wave, including deletes. Drain in table order so physical
+        // row spans stay paired with their file even if a later file opens first.
+        let per_file = (concurrency / files.len().max(1)).max(1);
+        let prepared = stream::iter(files)
+            .map(|(file, rows)| {
+                let scope = &scope;
+                let expansion = &expansion;
+                async move {
+                    let mut session = scope.session();
+                    let mut io = IoCx::new(scope, &mut session);
+                    let plan = file.expand_files(expansion, &mut io, per_file).await?;
+                    let resolved = plan.preload_deletes(&mut io).await?;
+                    Ok((file, rows, plan, resolved))
+                }
+            })
+            .buffered(concurrency);
+        futures::pin_mut!(prepared);
         let mut probes = Vec::new();
-        for (file, rows) in files {
-            let plan = pump
-                .drive_open(file.expand_files(&expansion, &mut io, 1))
-                .await
-                .map_err(vortex_to_df_err)?;
+        while let Some((file, rows, plan, resolved)) = pump
+            .drive_open(prepared.try_next())
+            .await
+            .map_err(vortex_to_df_err)?
+        {
             // Compaction can rebase the file's coordinates. Prefer final
             // plan spans and inherit only from a matching physical domain.
             let count = plan.row_domain().exact_rows();
@@ -119,13 +137,8 @@ impl ProbeBuild {
                         .filter(|(_, rows)| count == Some(rows.end - rows.start))
                         .map(|(spans, rows)| slice_and_rebase_spans(spans, rows))
                 });
-            // Resolve any remaining explicit delete wrappers above deferred sequences.
-            let plan = pump
-                .drive_open(plan.preload_deletes(&mut io))
-                .await
-                .map_err(vortex_to_df_err)?;
             probes.extend(self.split_probes(
-                &plan,
+                &resolved,
                 spans,
                 proj_cols,
                 keys,

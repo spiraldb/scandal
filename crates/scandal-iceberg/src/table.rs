@@ -14,7 +14,7 @@ use crate::IcebergDataFile;
 
 /// Concurrency for callers explicitly collecting all parts. Streaming scans
 /// use the scan frontier and its shared per-file admission window.
-const EXPAND_CONCURRENCY: usize = 16;
+pub(crate) const EXPAND_CONCURRENCY: usize = 16;
 
 /// An Iceberg table of the data files its manifests list, all of type `dtype`.
 ///

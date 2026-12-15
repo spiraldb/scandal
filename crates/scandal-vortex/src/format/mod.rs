@@ -1,4 +1,4 @@
-//! Vortex as a [`FileFormat`]: opens a file's footer and zone maps once, then plans each query's
+//! Vortex as a [`FileFormat`]: opens a file's footer once, then plans each query's
 //! scan from them.
 
 mod plan;
@@ -102,8 +102,7 @@ impl fmt::Debug for VortexFileNode {
 }
 
 impl VortexFileNode {
-    /// Reads the footer of the file `object`, registering it on `io`'s scheduler, and prefetches
-    /// the zone-map segment of every zoned column.
+    /// Read the footer and retain only zone maps covered by the same read.
     pub async fn open(
         object: &ObjectSpec,
         session: VortexSession,
@@ -112,8 +111,17 @@ impl VortexFileNode {
         let id = io.bind_object(object)?;
         let size = io.scheduler().object_len(id);
         let (footer, tail) = read_footer(id, size, None, &session, io).await?;
-        let zone_segments = Self::prefetch_zone_segments(&footer, id, tail, io).await?;
+        let metadata = footer.clone();
+        let zone_segments = io
+            .compute(move |_| Self::resident_zone_segments(&metadata, &tail))
+            .await?;
         Ok(Self::new(object.clone(), footer, zone_segments, session))
+    }
+
+    /// Reuse a host-opened footer. The scan scheduler supplies any missing maps.
+    #[must_use]
+    pub fn from_footer(object: ObjectSpec, footer: Footer, session: VortexSession) -> Self {
+        Self::new(object, footer, FxHashMap::default(), session)
     }
 
     /// The metadata of the file `object`, which a host already opened through its own Vortex
@@ -301,14 +309,21 @@ impl VortexFileNode {
         async move {
             let object = io.bind_object(&self.object)?;
             let params = VortexScanParams::for_request(request, self.dtype());
-            let (plan, dynamic_zones_pruned) = self.plan_scan(object, &params, io).await?;
+            let requirements = request.requirements();
+            let columns = requirements
+                .finest_zones
+                .iter()
+                .copied()
+                .chain(params.ordered_key);
+            let file = self.with_required_zones(object, columns, io).await?;
+            let (plan, dynamic_zones_pruned) = file.plan_scan(object, &params, io).await?;
             let plan = ExpandedFile {
                 dynamic_zones_pruned,
                 ..ExpandedFile::new(plan)
             };
             // Without open predicates the windows partition the file in order.
             if params.open_conjuncts.is_empty() {
-                return Ok(plan.with_file_zones(request, || Arc::new(self.clone())));
+                return Ok(plan.with_file_zones(request, || Arc::new(file)));
             }
             Ok(plan)
         }

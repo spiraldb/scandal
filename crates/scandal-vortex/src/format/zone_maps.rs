@@ -1,10 +1,9 @@
-//! Reading zone maps: prefetching every zoned column's stats segment at open, and decoding one
-//! column's per-zone statistics on first use.
+//! Retain maps already in the footer read. Acquire missing evidence on demand.
 
 use std::sync::Arc;
 
 use futures::future::try_join_all;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use scandal::io::{ByteRead, FetchPriority, ObjectId, ReadTarget};
 use scandal::plan::{FieldId, IoCx};
 use vortex_array::arrays::StructArray;
@@ -178,57 +177,61 @@ impl VortexFileNode {
         array.execute::<StructArray>(ctx)
     }
 
-    /// Keep only zone maps from the footer tail and fetch missing maps in one batch.
-    pub(super) async fn prefetch_zone_segments(
+    pub(super) fn resident_zone_segments(
         footer: &Footer,
-        object: ObjectId,
-        tail: FooterTail,
-        io: &mut IoCx<'_>,
+        tail: &FooterTail,
     ) -> VortexResult<FxHashMap<u32, BufferHandle>> {
-        let footer = footer.clone();
-        let (mut segments, wanted) = io
-            .compute(move |_| {
-                let mut segments = FxHashMap::default();
-                let mut wanted = Vec::new();
-                for id in Self::zone_segment_ids(&footer)? {
-                    let spec = footer
-                        .segment_map()
-                        .get(id as usize)
-                        .ok_or_else(|| vortex_err!("unknown zone map segment {id}"))?;
-                    if let Some(handle) = tail.segment(spec)? {
-                        segments.insert(id, handle);
-                    } else {
-                        wanted.push((
-                            id,
-                            ReadTarget::new(
-                                object,
-                                ByteRead::Range {
-                                    byte_offset: spec.offset,
-                                    len_bytes: spec.length,
-                                    alignment: spec.alignment,
-                                },
-                            ),
-                        ));
-                    }
-                }
-                // Release the original extent before requesting any misses.
-                drop(tail);
-                Ok((segments, wanted))
-            })
-            .await?;
-        if wanted.is_empty() {
-            return Ok(segments);
+        let mut segments = FxHashMap::default();
+        for id in Self::zone_segment_ids(footer)? {
+            let spec = footer
+                .segment_map()
+                .get(id as usize)
+                .ok_or_else(|| vortex_err!("unknown zone map segment {id}"))?;
+            if let Some(handle) = tail.segment(spec)? {
+                segments.insert(id, handle);
+            }
         }
-        let targets = wanted.iter().map(|&(_, target)| target);
+        Ok(segments)
+    }
+
+    /// Create an execution-local view for consumers that need synchronous zone
+    /// answers. Predicate proofs and ordinary scans fetch via their zone source.
+    pub(super) async fn with_required_zones(
+        &self,
+        object: ObjectId,
+        columns: impl Iterator<Item = FieldId> + Send,
+        io: &mut IoCx<'_>,
+    ) -> VortexResult<Self> {
+        let mut wanted = FxHashMap::default();
+        for column in columns {
+            let Some(map) = self.locate_zone_map(column)? else {
+                continue;
+            };
+            if !self.zone_segments.contains_key(&map.segment) {
+                let spec = &self.footer.segment_map()[map.segment as usize];
+                wanted.insert(
+                    map.segment,
+                    ReadTarget::new(
+                        object,
+                        ByteRead::range_aligned(spec.offset, spec.length, spec.alignment),
+                    ),
+                );
+            }
+        }
+        if wanted.is_empty() {
+            return Ok(self.clone());
+        }
+        let (ids, targets): (Vec<_>, Vec<_>) = wanted.into_iter().unzip();
         let handles = io
             .submit_fetch(targets, FetchPriority::Pioneer)
             .wait()
             .await?;
-        io.compute(move |_| {
-            segments.extend(wanted.into_iter().map(|(id, _)| id).zip(handles));
-            Ok(segments)
-        })
-        .await
+        let mut file = self.clone();
+        Arc::make_mut(&mut file.zone_segments).extend(ids.into_iter().zip(handles));
+        // A cached absence on the original file does not apply to this view.
+        file.zone_tables = Arc::default();
+        file.zone_answers = Arc::default();
+        Ok(file)
     }
 
     /// Requests the zone-map segment of every zoned top-level column from `segments`.
@@ -245,7 +248,8 @@ impl VortexFileNode {
     /// The zone-map segments of every zoned top-level column, each once.
     fn zone_segment_ids(footer: &Footer) -> VortexResult<Vec<u32>> {
         let root = footer.layout();
-        let mut ids: Vec<u32> = Vec::new();
+        let mut ids = Vec::new();
+        let mut seen = FxHashSet::default();
         for idx in 0..root.nslots().saturating_sub(1) {
             let Some(field_layout) = root.slot(idx + 1)? else {
                 continue;
@@ -258,7 +262,7 @@ impl VortexFileNode {
             };
             for seg_id in stats_layout.segment_ids() {
                 let raw_id = *seg_id;
-                if !ids.contains(&raw_id) {
+                if seen.insert(raw_id) {
                     ids.push(raw_id);
                 }
             }

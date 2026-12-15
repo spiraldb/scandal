@@ -403,12 +403,7 @@ mod tests {
             optimize_and_bind(pack([("a", col("a"))], dtype.nullability()), &dtype).unwrap();
         let multi_scan = |workers| {
             bind_reader_scan(
-                vortex_file_node(
-                    &multi_path,
-                    multi_file.footer(),
-                    &*multi_file.scan_file().segments,
-                )
-                .unwrap(),
+                vortex_file_node(&multi_path, multi_file.footer()),
                 &multi_path,
                 test_duckdb_io(workers),
                 request(Some(filter.clone()), projection.clone(), workers),
@@ -491,12 +486,7 @@ mod tests {
         let (tiny_tmp, tiny_file) = write_test_file(1_000);
         let tiny_path = tiny_tmp.path().to_string_lossy().into_owned();
         let tiny_v3 = bind_reader_scan(
-            vortex_file_node(
-                &tiny_path,
-                tiny_file.footer(),
-                &*tiny_file.scan_file().segments,
-            )
-            .unwrap(),
+            vortex_file_node(&tiny_path, tiny_file.footer()),
             &tiny_path,
             test_duckdb_io(4),
             request(Some(filter), projection, 4),
@@ -663,7 +653,7 @@ mod tests {
         // 1. Dropping `ScandalFileScan` must unregister its `ObjectId` from the shared `IoScheduler`.
         let io = test_duckdb_io(4);
         let v3_scan = bind_reader_scan(
-            vortex_file_node(&path, file.footer(), &*file.scan_file().segments).unwrap(),
+            vortex_file_node(&path, file.footer()),
             &path,
             io.clone(),
             request.clone(),
@@ -686,8 +676,7 @@ mod tests {
         //    the worker cap to `max_workers` once expansion reveals multiple chunks.
         let lazy_io = test_duckdb_io(4);
         let registered = lazy_io.register_object(ObjectSpec::nvme(path.as_str(), None));
-        let lazy_node =
-            vortex_file_node(&path, file.footer(), &*file.scan_file().segments).unwrap();
+        let lazy_node = vortex_file_node(&path, file.footer());
         let lazy_plan = Arc::new(Plan::Lazy(lazy_node));
         assert!(lazy_plan.has_lazy_nodes());
         let scan = Arc::new(

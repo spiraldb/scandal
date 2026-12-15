@@ -569,40 +569,49 @@ impl ParquetRangeSlicer {
         }
 
         // Fallback for multi-GB column chunks split at `MAX_SINGLE_READ_BYTES`: stitch contiguous sub-chunks.
-        let mut assembled = Vec::with_capacity(needed_len);
-        let mut cursor = range.start;
-        while cursor < range.end {
-            let mut progressed = false;
-            for (target, handle) in entries {
-                if let ByteRead::Range {
-                    byte_offset: offset,
-                    len_bytes: len,
+        // The scheduler preserves target order. Public callers can supply
+        // unordered and overlapping chunks, so order those before stitching.
+        let mut chunks: Vec<_> = entries
+            .iter()
+            .filter_map(|(target, handle)| {
+                let ByteRead::Range {
+                    byte_offset,
+                    len_bytes,
                     ..
                 } = target.read
-                {
-                    let buf_end = offset.saturating_add(u64::from(len));
-                    if offset <= cursor && cursor < buf_end {
-                        let host = handle.as_host_opt().ok_or_else(|| {
-                            vortex_err!("Expected host BufferHandle for Parquet decode")
-                        })?;
-                        let rel_start = usize::try_from(cursor - offset)
-                            .map_err(|e| vortex_err!("Slice offset overflow: {e}"))?;
-                        let take_end = buf_end.min(range.end);
-                        let take_len = usize::try_from(take_end - cursor)
-                            .map_err(|e| vortex_err!("Take len overflow: {e}"))?;
-                        assembled
-                            .extend_from_slice(&host.as_slice()[rel_start..rel_start + take_len]);
-                        cursor = take_end;
-                        progressed = true;
-                        break;
-                    }
-                }
+                else {
+                    return None;
+                };
+                Some((
+                    byte_offset,
+                    byte_offset.saturating_add(u64::from(len_bytes)),
+                    handle,
+                ))
+            })
+            .collect();
+        chunks.sort_by_key(|&(offset, _, _)| offset);
+        let mut assembled = Vec::with_capacity(needed_len);
+        let mut cursor = range.start;
+        for (offset, end, handle) in chunks {
+            if offset > cursor || cursor == range.end {
+                break;
             }
-            if !progressed {
-                vortex_bail!(
-                    "Missing fetched bytes for Parquet range {range:?} at offset {cursor}"
-                );
+            if end <= cursor {
+                continue;
             }
+            let host = handle
+                .as_host_opt()
+                .ok_or_else(|| vortex_err!("Expected host BufferHandle for Parquet decode"))?;
+            let stop = end.min(range.end);
+            let part = host
+                .as_slice()
+                .get(usize::try_from(cursor - offset)?..usize::try_from(stop - offset)?)
+                .ok_or_else(|| vortex_err!("Short Parquet response at {cursor}"))?;
+            assembled.extend_from_slice(part);
+            cursor = stop;
+        }
+        if cursor != range.end {
+            vortex_bail!("Missing fetched bytes for Parquet range {range:?} at offset {cursor}");
         }
         Ok(Bytes::from(assembled))
     }
@@ -632,10 +641,21 @@ impl ParquetRangeSlicer {
         }
         let ranges = ranges.to_vec();
         io.compute(move |_| {
+            // submit_fetch returns buffers in target order, including duplicates.
+            // Each range owns consecutive chunks from build_targets.
             let entries: Vec<_> = targets.into_iter().zip(handles).collect();
+            let mut remaining = entries.as_slice();
             ranges
                 .iter()
-                .map(|r| Self::slice_exact(r, &entries))
+                .map(|range| {
+                    let chunks =
+                        usize::try_from((range.end - range.start).div_ceil(MAX_SINGLE_READ_BYTES))?;
+                    let (parts, rest) = remaining
+                        .split_at_checked(chunks)
+                        .ok_or_else(|| vortex_err!("Missing Parquet range buffers"))?;
+                    remaining = rest;
+                    Self::slice_exact(range, parts)
+                })
                 .collect()
         })
         .await
@@ -1004,7 +1024,7 @@ impl ParquetMetadataLoader {
 
         let enriched = self
             .load_page_indexes_with_tail(
-                Arc::clone(&base_meta),
+                base_meta,
                 &surviving_rgs,
                 &leaves.filter,
                 &leaves.offset,

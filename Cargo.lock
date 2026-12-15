@@ -4202,6 +4202,7 @@ dependencies = [
  "arrow-array",
  "arrow-schema",
  "bytes",
+ "crc32fast",
  "futures",
  "parquet",
  "roaring",

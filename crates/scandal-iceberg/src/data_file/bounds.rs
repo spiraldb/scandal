@@ -19,7 +19,7 @@ use vortex_error::VortexResult;
 /// A data file's manifest column statistics (`lower_bounds`, `upper_bounds`,
 /// `null_value_counts`), read as one zone spanning the whole file.
 #[derive(Clone, Debug)]
-pub(super) struct ManifestBounds {
+pub(crate) struct ManifestBounds {
     /// Manifest `record_count`, before deletes.
     pub(super) row_count: u64,
     /// The table schema, a struct whose top-level fields the bounds are keyed by.
@@ -34,16 +34,37 @@ impl ManifestBounds {
             return false;
         }
         let bounds = self.zone_bounds();
-        conjuncts.iter().any(|c| {
-            c.falsify_proof.as_ref().is_some_and(|proof| {
-                matches!(
-                    EvidenceEvaluator::eval_compiled_proof_in_memory(
-                        proof, &bounds, |input, agg, dtype| self.bind(input, agg, dtype), ctx
-                    ),
-                    Ok(mask) if !mask.is_empty() && mask.value(0)
-                )
-            })
-        })
+        Self::rejected(
+            conjuncts,
+            &bounds,
+            |input, agg, dtype| self.bind(input, agg, dtype),
+            ctx,
+        )[0]
+    }
+
+    /// Evaluate each compiled proof once over all physical file ranges.
+    pub(crate) fn rejected(
+        conjuncts: &[CompiledConjunct],
+        bounds: &ZoneBounds,
+        mut bind: impl FnMut(
+            &BoundExpression,
+            &AggregateFnRef,
+            &DType,
+        ) -> VortexResult<Option<ArrayRef>>,
+        ctx: &mut ExecutionCtx,
+    ) -> Vec<bool> {
+        let mut rejected = vec![false; bounds.len()];
+        for proof in conjuncts.iter().filter_map(|c| c.falsify_proof.as_ref()) {
+            if let Ok(mask) =
+                EvidenceEvaluator::eval_compiled_proof_in_memory(proof, bounds, &mut bind, ctx)
+                && mask.len() == rejected.len()
+            {
+                for (i, reject) in rejected.iter_mut().enumerate() {
+                    *reject |= mask.value(i);
+                }
+            }
+        }
+        rejected
     }
 
     /// The manifest describes rows before deletion. Counts and extrema require intact rows.

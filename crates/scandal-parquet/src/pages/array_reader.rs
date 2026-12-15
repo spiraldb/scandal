@@ -14,7 +14,7 @@ use std::sync::{Arc, OnceLock};
 
 use arrow_array::cast::AsArray;
 use arrow_array::{Array, BooleanArray};
-use arrow_buffer::{BooleanBuffer, BooleanBufferBuilder, Buffer as ArrowBuffer};
+use arrow_buffer::{BooleanBuffer, BooleanBufferBuilder};
 use arrow_schema::{DataType as ArrowDataType, TimeUnit as ArrowTimeUnit};
 use bytes::Bytes;
 use parquet::arrow::array_reader::{
@@ -945,101 +945,55 @@ pub(crate) fn try_decode_flat_column_via_array_reader(
     };
 
     let chunk_range = PageRangePlanner::validate_chunk_bounds(col_meta, file_len)?;
-    let is_bitmap = matches!(rows, RowSet::Bitmap { .. });
-    if is_bitmap {
-        let win_len = window_range.end.saturating_sub(window_range.start);
-        if rows.is_empty() || win_len == 0 || window_range.start >= rg_rows {
-            return Ok(None);
-        }
-        let effective_win_len = win_len.min(rg_rows - window_range.start);
-        let Some(local_mask) = rows.slice_to_mask(0..effective_win_len) else {
-            return Ok(None);
-        };
-        let total_selected = local_mask.true_count();
-        if total_selected == 0 {
-            return Ok(None);
-        }
-        let first_rel = u64::try_from(local_mask.first().unwrap_or(0)).unwrap_or(0);
-        let last_rel = u64::try_from(local_mask.last().unwrap_or(0))
-            .unwrap_or(0)
-            .saturating_add(1);
-        let first_needed_row = window_range.start.saturating_add(first_rel);
-        let last_needed_row = window_range.start.saturating_add(last_rel).min(rg_rows);
-        let sound_locs =
-            locations.filter(|l| PageRangePlanner::offset_index_is_sound(l, &chunk_range, rg_rows));
-
-        let (start_page_idx, base_row_offset) = if let Some(locs) = sound_locs {
-            let idx = locs
-                .partition_point(|l| {
-                    u64::try_from(l.first_row_index).unwrap_or(0) <= first_needed_row
-                })
-                .saturating_sub(1);
-            let base = locs
-                .get(idx)
-                .and_then(|l| u64::try_from(l.first_row_index).ok())
-                .unwrap_or(0);
-            (idx, base)
+    // A selected row can start at most one run. Sparse bitmaps can therefore
+    // use the same skip/read driver as explicit runs without counting runs first.
+    let (first_needed_row, last_needed_row, total_selected, runs) =
+        if matches!(rows, RowSet::Bitmap { .. }) {
+            let win_len = window_range.end.saturating_sub(window_range.start);
+            if rows.is_empty() || win_len == 0 || window_range.start >= rg_rows {
+                return Ok(None);
+            }
+            let effective_win_len = win_len.min(rg_rows - window_range.start);
+            let Some(local_mask) = rows.slice_to_mask(0..effective_win_len) else {
+                return Ok(None);
+            };
+            let total_selected = local_mask.true_count();
+            if total_selected == 0 {
+                return Ok(None);
+            }
+            let first_rel = u64::try_from(local_mask.first().unwrap_or(0)).unwrap_or(0);
+            let last_rel = u64::try_from(local_mask.last().unwrap_or(0))
+                .unwrap_or(0)
+                .saturating_add(1);
+            let first_needed_row = window_range.start.saturating_add(first_rel);
+            let last_needed_row = window_range.start.saturating_add(last_rel).min(rg_rows);
+            let span = usize::try_from(last_rel - first_rel)?;
+            let runs = (!prefer_mask(span, total_selected))
+                .then(|| PageRangePlanner::to_rg_row_runs(rows, window_range, rg_rows));
+            (first_needed_row, last_needed_row, total_selected, runs)
         } else {
-            (0, 0)
+            let rg_runs = PageRangePlanner::to_rg_row_runs(rows, window_range, rg_rows);
+            if rg_runs.is_empty() {
+                return Ok(None);
+            }
+
+            let total_selected: usize = rg_runs
+                .iter()
+                .map(|r| usize::try_from(r.end.saturating_sub(r.start)).unwrap_or(0))
+                .sum();
+            if total_selected == 0 {
+                return Ok(None);
+            }
+
+            let first_needed_row = rg_runs[0].start;
+            let last_needed_row = rg_runs.last().map_or(0, |r| r.end);
+            (
+                first_needed_row,
+                last_needed_row,
+                total_selected,
+                Some(rg_runs),
+            )
         };
-
-        let reader = Arc::new(SparseChunkReader::from_slices(file_len, slices)?);
-        let single_rg = SingleColumnRowGroup::try_new(
-            reader,
-            col_meta,
-            descr,
-            file_len,
-            rg_rows,
-            sound_locs,
-            start_page_idx,
-            first_needed_row,
-            last_needed_row,
-            window_range.clone(),
-            shared_dict_page,
-            fast_dict_ok,
-            cached_meta,
-            boundary_page_cache.as_ref().map(Arc::clone),
-        )?;
-
-        let arrow_arr = drive_array_reader_over_bitmap(
-            &single_rg,
-            descr,
-            arrow_target,
-            sound_locs,
-            start_page_idx,
-            base_row_offset,
-            rg_rows,
-            window_range,
-            rows,
-            first_needed_row,
-            last_needed_row,
-        )?;
-
-        vortex_ensure!(
-            arrow_arr.len() == total_selected,
-            "ArrayReader returned {} rows, expected {total_selected}",
-            arrow_arr.len()
-        );
-
-        let vortex_arr = convert_arrow_to_vortex(arrow_arr, descr, dtype)?;
-        return Ok(Some(vortex_arr));
-    }
-
-    let rg_runs = PageRangePlanner::to_rg_row_runs(rows, window_range, rg_rows);
-    if rg_runs.is_empty() {
-        return Ok(None);
-    }
-
-    let total_selected: usize = rg_runs
-        .iter()
-        .map(|r| usize::try_from(r.end.saturating_sub(r.start)).unwrap_or(0))
-        .sum();
-    if total_selected == 0 {
-        return Ok(None);
-    }
-
-    let first_needed_row = rg_runs[0].start;
-    let last_needed_row = rg_runs.last().map_or(0, |r| r.end);
     let sound_locs =
         locations.filter(|l| PageRangePlanner::offset_index_is_sound(l, &chunk_range, rg_rows));
 
@@ -1076,17 +1030,33 @@ pub(crate) fn try_decode_flat_column_via_array_reader(
         boundary_page_cache,
     )?;
 
-    let arrow_arr = drive_array_reader_over_runs(
-        &single_rg,
-        descr,
-        arrow_target,
-        sound_locs,
-        start_page_idx,
-        base_row_offset,
-        rg_rows,
-        &rg_runs,
-        total_selected,
-    )?;
+    let arrow_arr = if let Some(runs) = runs {
+        drive_array_reader_over_runs(
+            &single_rg,
+            descr,
+            arrow_target,
+            sound_locs,
+            start_page_idx,
+            base_row_offset,
+            rg_rows,
+            &runs,
+            total_selected,
+        )?
+    } else {
+        drive_array_reader_over_bitmap(
+            &single_rg,
+            descr,
+            arrow_target,
+            sound_locs,
+            start_page_idx,
+            base_row_offset,
+            rg_rows,
+            window_range,
+            rows,
+            first_needed_row,
+            last_needed_row,
+        )?
+    };
 
     vortex_ensure!(
         arrow_arr.len() == total_selected,
@@ -1185,8 +1155,7 @@ fn drive_array_reader_over_bitmap(
             || vortex_buffer::BitBuffer::new_unset(c_len),
             |m| m.to_bit_buffer(),
         );
-        let arrow_buf = ArrowBuffer::from_slice_ref(bit_buf.inner().as_slice());
-        BooleanBuffer::new(arrow_buf, bit_buf.offset(), bit_buf.len())
+        BooleanBuffer::from(bit_buf)
     } else {
         let mut bit_builder = vortex_buffer::BitBufferMut::with_capacity(total_cluster_rows);
         for c in &clusters {
@@ -1197,14 +1166,18 @@ fn drive_array_reader_over_bitmap(
                 None => bit_builder.append_n(false, c_len),
             }
         }
-        let bit_buf = bit_builder.freeze();
-        let arrow_buf = ArrowBuffer::from_slice_ref(bit_buf.inner().as_slice());
-        BooleanBuffer::new(arrow_buf, bit_buf.offset(), bit_buf.len())
+        BooleanBuffer::from(bit_builder.freeze())
     };
 
     let filter_arr = BooleanArray::from(bool_buf);
     arrow_select::filter::filter(unfiltered.as_ref(), &filter_arr)
         .map_err(|e| vortex_err!("arrow_select::filter failed: {e}"))
+}
+
+// Match parquet-rs Auto: avoid many small skip/read calls when the average
+// run plus gap is shorter than two 32-row selectors.
+fn prefer_mask(span: usize, runs: usize) -> bool {
+    runs > 16 && span < runs.saturating_mul(64)
 }
 
 /// Drives `ArrayReader` across `rg_runs` starting at `base_row_offset`:
@@ -1233,13 +1206,9 @@ fn drive_array_reader_over_runs(
     )
     .unwrap_or(total_selected);
 
-    // Match `parquet-rs` `RowSelectionPolicy::Auto { threshold: 32 }`: when `rg_runs` is fragmented
-    // into many short runs (`> 16` runs and average run+skip selector `< 32`, i.e. `< 64` rows per run),
-    // reading contiguous loaded page spans + vectorized `arrow_select::filter::filter` avoids thousands
-    // of per-run `skip_records` + `read_records` calls!
-    let use_mask_plan = rg_runs.len() > 16 && span_rows < rg_runs.len().saturating_mul(64);
-
-    if use_mask_plan && let Some(locs) = sound_locs {
+    if prefer_mask(span_rows, rg_runs.len())
+        && let Some(locs) = sound_locs
+    {
         let clusters = build_loaded_page_clusters(locs, start_page_idx, rg_rows, rg_runs);
         let total_cluster_rows: usize = clusters
             .iter()
