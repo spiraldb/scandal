@@ -2,11 +2,53 @@
 //! width in the result, including gaps between overlapping list views.
 
 use super::RowSet;
+use vortex_mask::Mask;
 
 /// Each entry records the exclusive physical and packed ends of a run.
 pub(crate) struct RowRanks(Vec<(u64, u64)>);
 
 impl RowSet {
+    /// Restrict the selected rows by a mask in packed row order.
+    #[must_use]
+    pub(crate) fn intersect_by_rank(&self, mask: &Mask) -> Self {
+        debug_assert_eq!(self.len(), mask.len() as u64);
+        let surv = mask.true_count();
+        if surv == 0 {
+            return RowSet::Empty;
+        }
+        if surv == mask.len() {
+            return self.clone();
+        }
+        match self {
+            RowSet::Range(range)
+                if range.end.saturating_sub(range.start)
+                    == u64::try_from(mask.len()).unwrap_or(u64::MAX) =>
+            {
+                return RowSet::from_mask(range.start, mask.clone());
+            }
+            RowSet::Bitmap { base, mask: prev } if prev.true_count() == mask.len() => {
+                return RowSet::from_mask(*base, prev.intersect_by_rank(mask));
+            }
+            _ => {}
+        }
+        let runs = self.to_runs_vec();
+        let mut narrowed = Vec::with_capacity(surv);
+        let mut run_idx = 0usize;
+        let mut prefix = 0usize;
+        for pos in mask.to_bit_buffer().set_indices() {
+            while run_idx < runs.len() {
+                let r_len = usize::try_from(runs[run_idx].end - runs[run_idx].start).unwrap_or(0);
+                if pos < prefix + r_len {
+                    narrowed.push(runs[run_idx].start + u64::try_from(pos - prefix).unwrap_or(0));
+                    break;
+                }
+                prefix += r_len;
+                run_idx += 1;
+            }
+        }
+        RowSet::from_sorted_unique_indices(narrowed)
+    }
+
     pub(crate) fn ranks(&self) -> RowRanks {
         let mut count = 0;
         RowRanks(
@@ -37,7 +79,7 @@ impl RowRanks {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vortex_mask::Mask;
+    use vortex_buffer::BitBuffer;
 
     #[test]
     fn every_boundary_matches_compaction_including_gaps() {
@@ -71,6 +113,59 @@ mod tests {
                     assert_eq!(lifted.value(i as usize), expected);
                     if selected.contains(&i) {
                         assert_eq!(packed.value(ranks.before(i) as usize), expected);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn packed_positions_cross_run_boundaries_without_counting_gaps() {
+        let rows = RowSet::from_ranges([11..14, 50_000..50_003]);
+        let keep = Mask::from_iter([false, false, true, true, false, true]);
+        let actual = rows.intersect_by_rank(&keep);
+        assert_eq!(
+            actual.to_runs_vec(),
+            [13..14, 50_000..50_001, 50_002..50_003]
+        );
+    }
+
+    fn make_mask(len: usize, ppm: u32, offset: usize) -> Mask {
+        let bits: Vec<bool> = (0..len + offset)
+            .map(|i| ((i as u64 * 2654435761) % 1_000_000) < u64::from(ppm))
+            .collect();
+        let buf = BitBuffer::from_iter(bits).slice(offset..offset + len);
+        Mask::from_buffer(buf)
+    }
+
+    #[test]
+    fn intersect_by_rank_matches_physical_rows() {
+        let selectivities = [0u32, 1_000, 50_000, 500_000, 999_000, 1_000_000];
+        for &prev_offset in &[0usize, 3, 17] {
+            for &mask_offset in &[0usize, 5, 13] {
+                for &prev_ppm in &selectivities {
+                    let prev = make_mask(4099, prev_ppm, prev_offset);
+                    let rank_len = prev.true_count();
+                    for &mask_ppm in &selectivities {
+                        let mask = make_mask(rank_len, mask_ppm, mask_offset);
+                        let base = 987;
+                        let expected: Vec<_> = (0..prev.len())
+                            .filter(|&i| prev.value(i))
+                            .enumerate()
+                            .filter(|(rank, _)| mask.value(*rank))
+                            .map(|(_, i)| base + i as u64)
+                            .collect();
+                        let rows = RowSet::from_mask(base, prev.clone());
+                        let got: Vec<_> = rows
+                            .intersect_by_rank(&mask)
+                            .to_runs_vec()
+                            .into_iter()
+                            .flatten()
+                            .collect();
+                        assert_eq!(
+                            got, expected,
+                            "prev={prev_ppm}, mask={mask_ppm}, offsets={prev_offset}/{mask_offset}"
+                        );
                     }
                 }
             }

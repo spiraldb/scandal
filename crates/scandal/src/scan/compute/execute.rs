@@ -25,8 +25,8 @@ use super::{
     DictValuesKey, LiveInputs, MorselExecution, MorselOperation, MorselTask, PlanPath, ReadGoal,
     ReadyCompute, apply_dict_codes_filter, cache_remaining_filter_cols, decode_column_plan,
     decode_plan_at_plan_path, eval_conjunct_mask, eval_dict_values_mask, masks_for_plan,
-    narrow_active_rows, resolve_ready_lists, resolve_ready_lists_at_plan_path,
-    should_use_full_span, subset_positional_mask,
+    resolve_ready_lists, resolve_ready_lists_at_plan_path, should_use_full_span,
+    subset_positional_mask,
 };
 
 impl ReadyCompute {
@@ -1060,7 +1060,7 @@ fn execute_single_filter_step(
         }
         if surv_eval_count < eval_len {
             let prev_rows = active_rows.clone();
-            *active_rows = narrow_active_rows(&prev_rows, &eval_mask, surv_eval_count);
+            *active_rows = prev_rows.intersect_by_rank(&eval_mask);
             if !execution.decode_cache.col_cache.is_empty() {
                 let live = LiveInputs::new(
                     program,
@@ -1102,11 +1102,7 @@ fn execute_single_filter_step(
         }
         Ok(true)
     } else if surv_eval_count < eval_len {
-        let surv_eval_rows = if surv_eval_count == 0 {
-            RowSet::empty()
-        } else {
-            narrow_active_rows(eval_rows, &eval_mask, surv_eval_count)
-        };
+        let surv_eval_rows = eval_rows.intersect_by_rank(&eval_mask);
         let new_active = Selection::survivors(active_rows, eval_rows, &surv_eval_rows);
         if new_active.is_empty() {
             return Ok(false);

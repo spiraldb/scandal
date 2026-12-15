@@ -81,8 +81,8 @@ pub(crate) use self::project::{
     expr_contains_row_idx,
 };
 pub(crate) use self::rows::{
-    col_mask_contains_path, dtype_contains_list, masks_for_plan, narrow_active_rows,
-    peel_dict_plan, resolve_path_in_plan, resolve_path_in_struct_ref, step_list_element_masks,
+    col_mask_contains_path, dtype_contains_list, masks_for_plan, peel_dict_plan,
+    resolve_path_in_plan, resolve_path_in_struct_ref, step_list_element_masks,
     subset_positional_mask,
 };
 

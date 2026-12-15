@@ -20,7 +20,7 @@ use crate::scan::planner::fields::FieldDemand;
 
 use super::{
     CachedDictFilter, ComputeSnapshot, LiveInputs, MorselExecution, col_mask_contains_path,
-    decode_column_plan, narrow_active_rows, subset_positional_mask,
+    decode_column_plan, subset_positional_mask,
 };
 
 #[cfg(test)]
@@ -371,7 +371,7 @@ pub(crate) fn apply_dict_codes_filter(
     if scope.len() < active_rows.len() {
         // Never cache a scoped code array under the complete live selection.
         if surv < len {
-            let matches = narrow_active_rows(&scope, &mask, surv);
+            let matches = scope.intersect_by_rank(&mask);
             let payload = FieldDemand::payload(program, &execution.morsel);
             let live = LiveInputs::new(
                 program,
@@ -411,7 +411,7 @@ pub(crate) fn apply_dict_codes_filter(
     };
     if surv < len {
         let prev_rows = active_rows.clone();
-        *active_rows = narrow_active_rows(&prev_rows, &mask, surv);
+        *active_rows = prev_rows.intersect_by_rank(&mask);
         if !execution.decode_cache.col_cache.is_empty() {
             execution.decode_cache.col_cache.narrow_rows_live(
                 &prev_rows,
@@ -515,7 +515,7 @@ pub(crate) fn apply_residual_filters_to_decoded(
         snapshot.record_filter(c_idx, elapsed, scope.len(), passed as u64);
         snapshot.observe_exact(execution, c_idx, scope.len(), passed as u64);
         let final_mask = if partial {
-            let matches = narrow_active_rows(&scope, &eval_mask, passed);
+            let matches = scope.intersect_by_rank(&eval_mask);
             let survivors = Selection::survivors(&cur_rows, &scope, &matches);
             subset_positional_mask(&cur_rows, &survivors)
         } else {
@@ -527,7 +527,7 @@ pub(crate) fn apply_residual_filters_to_decoded(
         }
         if surv < len {
             *decoded = decoded.filter(final_mask.clone())?;
-            cur_rows = narrow_active_rows(&cur_rows, &final_mask, surv);
+            cur_rows = cur_rows.intersect_by_rank(&final_mask);
         }
         snapshot.resolve(execution, c_idx, &cur_rows);
     }
