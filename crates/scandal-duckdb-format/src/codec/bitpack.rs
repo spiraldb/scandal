@@ -67,261 +67,120 @@ impl DuckDbFastPFor {
         let raw = (32 - max_val.leading_zeros()) as u8;
         if raw + 4 > 32 { 32 } else { raw }
     }
+}
 
-    /// Unpacks `count` `u8` values (`4 x 8` quarters per 32-value group) into `out[..count]`.
-    pub fn unpack_u8(src: &[u8], count: usize, width: u8, out: &mut [u8]) -> VortexResult<()> {
-        vortex_ensure!(width <= 8, "Invalid u8 bitpacking width {width}");
-        vortex_ensure!(out.len() >= count, "unpack_u8 output buffer too small");
-        if count == 0 {
-            return Ok(());
+// DuckDB packs consecutive little-endian bits even when the C++ routines
+// split a block into quarters or halves. A widened load covers any byte
+// alignment. Pad only the final block, never read past the packed slice.
+macro_rules! packed_word {
+    (@flag) => { false };
+    (@flag $flag:ident) => { $flag };
+    ($t:ty, $window:ty, $unpack:ident, $decode:ident $(, $flag:ident)?) => {
+        impl DuckDbFastPFor {
+            pub fn $unpack(src: &[u8], count: usize, width: u8, out: &mut [$t]) -> VortexResult<()> {
+                vortex_ensure!(out.len() >= count, "short unpack output");
+                check_packed::<$t>(src, count, width)?;
+                <$t as Packed>::unpack(src, width, 0, &mut out[..count]);
+                Ok(())
+            }
         }
-        if width == 0 {
-            out[..count].fill(0);
-            return Ok(());
-        }
-        let req = Self::required_size(count, width)?;
-        vortex_ensure!(
-            src.len() >= req,
-            "Truncated u8 bitpack buffer: need {req}, have {}",
-            src.len()
-        );
 
-        let w = usize::from(width);
-        let mask: u16 = (1u16 << width) - 1;
-        let groups = Self::round_up_group(count) / GROUP_SIZE;
-        let mut tmp = [0u8; GROUP_SIZE];
-
-        for g in 0..groups {
-            let group_src = &src[g * (w * 4)..(g + 1) * (w * 4)];
-            for q in 0..4 {
-                let q_src = &group_src[q * w..(q + 1) * w];
-                let mut bit_pos = 0usize;
-                for k in 0..8 {
-                    let byte_idx = bit_pos / 8;
-                    let shift = bit_pos % 8;
-                    let lo = u16::from(q_src[byte_idx]);
-                    let hi = if byte_idx + 1 < w {
-                        u16::from(q_src[byte_idx + 1]) << 8
-                    } else {
-                        0
-                    };
-                    #[expect(clippy::cast_possible_truncation)]
-                    {
-                        tmp[q * 8 + k] = (((lo | hi) >> shift) & mask) as u8;
+        impl Packed for $t {
+            fn unpack(src: &[u8], width: u8, start: usize, out: &mut [Self]) {
+                if width == 0 {
+                    out.fill(0);
+                    return;
+                }
+                let w = usize::from(width);
+                let mask = Self::MAX >> (Self::BITS - u32::from(width));
+                const LOAD: usize = size_of::<$window>();
+                let mut bit = start * w;
+                // The final window may overlap the end of the input. Copy
+                // only the suffix needed by the remaining selected rows.
+                let stop = src.len().saturating_sub(LOAD) * 8;
+                let direct = stop.saturating_sub(bit).div_ceil(w).min(out.len());
+                let (head, tail) = out.split_at_mut(direct);
+                let extract = |bytes: &[u8], bit: usize| {
+                    let pos = bit >> 3;
+                    let shift = bit & 7;
+                    let mut lane = [0; LOAD];
+                    lane.copy_from_slice(&bytes[pos..pos+LOAD]);
+                    let word = <$window>::from_le_bytes(lane);
+                    #[allow(clippy::cast_possible_truncation)]
+                    let value = (word >> shift) as Self;
+                    // HugeInt has no wider native load. At most seven high
+                    // bits come from the next byte for unaligned widths.
+                    if Self::BITS == 128 && w > 121 {
+                        let high = (u128::from(bytes[pos+LOAD]) << (127-shift)) << 1;
+                        #[allow(clippy::cast_possible_truncation, reason = "only reached for u128")]
+                        let result = ((value as u128 | high) & mask as u128) as Self;
+                        return result;
                     }
-                    bit_pos += w;
+                    value & mask
+                };
+                for slot in head {
+                    *slot = extract(src, bit);
+                    bit += w;
                 }
-            }
-            let dst_start = g * GROUP_SIZE;
-            let copy_n = (count - dst_start).min(GROUP_SIZE);
-            out[dst_start..dst_start + copy_n].copy_from_slice(&tmp[..copy_n]);
-        }
-        Ok(())
-    }
-
-    /// Unpacks `count` `u16` values (`2 x 16` halves over `u16` LE words per 32-value group) into `out[..count]`.
-    pub fn unpack_u16(src: &[u8], count: usize, width: u8, out: &mut [u16]) -> VortexResult<()> {
-        vortex_ensure!(width <= 16, "Invalid u16 bitpacking width {width}");
-        vortex_ensure!(out.len() >= count, "unpack_u16 output buffer too small");
-        if count == 0 {
-            return Ok(());
-        }
-        if width == 0 {
-            out[..count].fill(0);
-            return Ok(());
-        }
-        let req = Self::required_size(count, width)?;
-        vortex_ensure!(
-            src.len() >= req,
-            "Truncated u16 bitpack buffer: need {req}, have {}",
-            src.len()
-        );
-
-        let w = usize::from(width);
-        let mask: u32 = (1u32 << width) - 1;
-        let groups = Self::round_up_group(count) / GROUP_SIZE;
-        let mut tmp = [0u16; GROUP_SIZE];
-
-        for g in 0..groups {
-            let group_src = &src[g * (w * 4)..(g + 1) * (w * 4)];
-            for h in 0..2 {
-                let h_src = &group_src[h * (w * 2)..(h + 1) * (w * 2)];
-                let mut bit_pos = 0usize;
-                for k in 0..16 {
-                    let word_idx = bit_pos / 16;
-                    let shift = bit_pos % 16;
-                    let lo = u32::from(read_u16_le_infallible(h_src, word_idx * 2));
-                    let hi = if shift + w > 16 && word_idx + 1 < w {
-                        u32::from(read_u16_le_infallible(h_src, (word_idx + 1) * 2)) << 16
-                    } else {
-                        0
-                    };
-                    #[expect(clippy::cast_possible_truncation)]
-                    {
-                        tmp[h * 16 + k] = (((lo | hi) >> shift) & mask) as u16;
+                if !tail.is_empty() {
+                    let mut padded = [0u8; 2*LOAD+1];
+                    let suffix = &src[bit >> 3..];
+                    padded[..suffix.len()].copy_from_slice(suffix);
+                    bit &= 7;
+                    for slot in tail {
+                        *slot = extract(&padded, bit);
+                        bit += w;
                     }
-                    bit_pos += w;
                 }
             }
-            let dst_start = g * GROUP_SIZE;
-            let copy_n = (count - dst_start).min(GROUP_SIZE);
-            out[dst_start..dst_start + copy_n].copy_from_slice(&tmp[..copy_n]);
-        }
-        Ok(())
-    }
 
-    /// Unpacks `count` `u32` values (`32` values over `u32` LE words per group) into `out[..count]`.
-    pub fn unpack_u32(src: &[u8], count: usize, width: u8, out: &mut [u32]) -> VortexResult<()> {
-        vortex_ensure!(width <= 32, "Invalid u32 bitpacking width {width}");
-        vortex_ensure!(out.len() >= count, "unpack_u32 output buffer too small");
-        if count == 0 {
-            return Ok(());
-        }
-        if width == 0 {
-            out[..count].fill(0);
-            return Ok(());
-        }
-        let req = Self::required_size(count, width)?;
-        vortex_ensure!(
-            src.len() >= req,
-            "Truncated u32 bitpack buffer: need {req}, have {}",
-            src.len()
-        );
-
-        let w = usize::from(width);
-        let mask: u64 = (1u64 << width) - 1;
-        let groups = Self::round_up_group(count) / GROUP_SIZE;
-        let mut tmp = [0u32; GROUP_SIZE];
-
-        for g in 0..groups {
-            let g_src = &src[g * (w * 4)..(g + 1) * (w * 4)];
-            let mut bit_pos = 0usize;
-            for slot in &mut tmp {
-                let word_idx = bit_pos / 32;
-                let shift = bit_pos % 32;
-                let lo = u64::from(read_u32_le_infallible(g_src, word_idx * 4));
-                let hi = if shift + w > 32 && word_idx + 1 < w {
-                    u64::from(read_u32_le_infallible(g_src, (word_idx + 1) * 4)) << 32
-                } else {
-                    0
-                };
-                #[expect(clippy::cast_possible_truncation)]
-                {
-                    *slot = (((lo | hi) >> shift) & mask) as u32;
-                }
-                bit_pos += w;
+            fn read(src: &[u8]) -> Self {
+                let mut lane = [0; size_of::<Self>()];
+                lane.copy_from_slice(&src[..size_of::<Self>()]);
+                Self::from_le_bytes(lane)
             }
-            let dst_start = g * GROUP_SIZE;
-            let copy_n = (count - dst_start).min(GROUP_SIZE);
-            out[dst_start..dst_start + copy_n].copy_from_slice(&tmp[..copy_n]);
-        }
-        Ok(())
-    }
 
-    /// Unpacks `count` `u64` values (`32` values over `u32` LE words per group) into `out[..count]`.
-    pub fn unpack_u64(src: &[u8], count: usize, width: u8, out: &mut [u64]) -> VortexResult<()> {
-        vortex_ensure!(width <= 64, "Invalid u64 bitpacking width {width}");
-        vortex_ensure!(out.len() >= count, "unpack_u64 output buffer too small");
-        if count == 0 {
-            return Ok(());
-        }
-        if width == 0 {
-            out[..count].fill(0);
-            return Ok(());
-        }
-        let req = Self::required_size(count, width)?;
-        vortex_ensure!(
-            src.len() >= req,
-            "Truncated u64 bitpack buffer: need {req}, have {}",
-            src.len()
-        );
-
-        let w = usize::from(width);
-        let mask: u128 = (1u128 << width) - 1;
-        let groups = Self::round_up_group(count) / GROUP_SIZE;
-        let mut tmp = [0u64; GROUP_SIZE];
-
-        for g in 0..groups {
-            let g_src = &src[g * (w * 4)..(g + 1) * (w * 4)];
-            let mut bit_pos = 0usize;
-            for slot in &mut tmp {
-                let word_idx = bit_pos / 32;
-                let shift = bit_pos % 32;
-                let w0 = u128::from(read_u32_le_infallible(g_src, word_idx * 4));
-                let w1 = if shift + w > 32 && word_idx + 1 < w {
-                    u128::from(read_u32_le_infallible(g_src, (word_idx + 1) * 4)) << 32
-                } else {
-                    0
-                };
-                let w2 = if shift + w > 64 && word_idx + 2 < w {
-                    u128::from(read_u32_le_infallible(g_src, (word_idx + 2) * 4)) << 64
-                } else {
-                    0
-                };
-                #[expect(clippy::cast_possible_truncation)]
-                {
-                    *slot = (((w0 | w1 | w2) >> shift) & mask) as u64;
-                }
-                bit_pos += w;
+            fn add(self, other: Self) -> Self {
+                self.wrapping_add(other)
             }
-            let dst_start = g * GROUP_SIZE;
-            let copy_n = (count - dst_start).min(GROUP_SIZE);
-            out[dst_start..dst_start + copy_n].copy_from_slice(&tmp[..copy_n]);
-        }
-        Ok(())
-    }
 
-    /// Unpacks `count` `u128` values (`HugeIntPacker::Unpack` over `u32` LE words) into `out[..count]`.
-    pub fn unpack_u128(src: &[u8], count: usize, width: u8, out: &mut [u128]) -> VortexResult<()> {
-        vortex_ensure!(width <= 128, "Invalid u128 bitpacking width {width}");
-        vortex_ensure!(out.len() >= count, "unpack_u128 output buffer too small");
-        if count == 0 {
-            return Ok(());
-        }
-        if width == 0 {
-            out[..count].fill(0);
-            return Ok(());
-        }
-        let req = Self::required_size(count, width)?;
-        vortex_ensure!(
-            src.len() >= req,
-            "Truncated u128 bitpack buffer: need {req}, have {}",
-            src.len()
-        );
-
-        let w = usize::from(width);
-        let mask: u128 = if width == 128 {
-            u128::MAX
-        } else {
-            (1u128 << width) - 1
-        };
-        let groups = Self::round_up_group(count) / GROUP_SIZE;
-        let mut tmp = [0u128; GROUP_SIZE];
-
-        for g in 0..groups {
-            let g_src = &src[g * (w * 4)..(g + 1) * (w * 4)];
-            let mut bit_pos = 0usize;
-            for slot in &mut tmp {
-                let word_idx = bit_pos / 32;
-                let shift = bit_pos % 32;
-                let mut acc = u128::from(read_u32_le_infallible(g_src, word_idx * 4)) >> shift;
-                let mut filled = 32 - shift;
-                let mut next_word = word_idx + 1;
-                while filled < w && next_word < w {
-                    let word_val = u128::from(read_u32_le_infallible(g_src, next_word * 4));
-                    acc |= word_val << filled;
-                    filled += 32;
-                    next_word += 1;
-                }
-                *slot = acc & mask;
-                bit_pos += w;
+            #[allow(clippy::cast_possible_truncation)]
+            fn scaled(self, i: usize) -> Self {
+                self.wrapping_mul(i as Self)
             }
-            let dst_start = g * GROUP_SIZE;
-            let copy_n = (count - dst_start).min(GROUP_SIZE);
-            out[dst_start..dst_start + copy_n].copy_from_slice(&tmp[..copy_n]);
         }
-        Ok(())
+
+        impl BitPackingDecoder {
+            pub fn $decode(bytes: &[u8], count: usize, rows: &RowSet, $($flag: bool,)? out: &mut Vec<$t>) -> VortexResult<()> {
+                Self::decode(bytes, count, rows, packed_word!(@flag $($flag)?), out)
+            }
+        }
     }
+}
+
+trait Packed: Copy + Default + Into<u128> {
+    fn unpack(src: &[u8], width: u8, start: usize, out: &mut [Self]);
+    fn read(src: &[u8]) -> Self;
+    fn add(self, other: Self) -> Self;
+    fn scaled(self, i: usize) -> Self;
+}
+
+packed_word!(u8, u16, unpack_u8, decode_u8, is_bool);
+packed_word!(u16, u32, unpack_u16, decode_u16);
+packed_word!(u32, u64, unpack_u32, decode_u32);
+packed_word!(u64, u128, unpack_u64, decode_u64);
+packed_word!(u128, u128, unpack_u128, decode_u128);
+
+fn check_packed<T>(src: &[u8], count: usize, width: u8) -> VortexResult<()> {
+    vortex_ensure!(
+        usize::from(width) <= size_of::<T>() * 8,
+        "invalid bit width {width}"
+    );
+    vortex_ensure!(
+        src.len() >= DuckDbFastPFor::required_size(count, width)?,
+        "truncated packed values"
+    );
+    Ok(())
 }
 
 type GroupSpan = (BitPackingMode, usize, usize);
@@ -378,315 +237,81 @@ impl BitPackingDecoder {
         Ok((table_start, groups))
     }
 
-    /// Decodes selected rows `local_rows` (`0..seg_count`) from a `COMPRESSION_BITPACKING` segment of `u8`/`i8`/`bool`.
-    pub fn decode_u8(
-        seg_bytes: &[u8],
-        seg_count: usize,
-        local_rows: &RowSet,
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "rows intersect a usize-sized group"
+    )]
+    fn decode<T: Packed>(
+        bytes: &[u8],
+        count: usize,
+        rows: &RowSet,
         is_bool: bool,
-        out: &mut Vec<u8>,
+        out: &mut Vec<T>,
     ) -> VortexResult<()> {
-        let (_, groups) = Self::parse_group_table(seg_bytes, seg_count)?;
-        let mut grp_buf = [0u8; METADATA_GROUP_SIZE];
-        for (g, &(mode, start, end)) in groups.iter().enumerate() {
-            let g_row_start = g * METADATA_GROUP_SIZE;
-            let g_len = (seg_count - g_row_start).min(METADATA_GROUP_SIZE);
-            let g_range = (g_row_start as u64)..((g_row_start + g_len) as u64);
-            let sub = local_rows.intersect(&RowSet::from_range(g_range));
-            if sub.is_empty() {
+        let (_, groups) = Self::parse_group_table(bytes, count)?;
+        let size = size_of::<T>();
+        for (g, (mode, start, end)) in groups.into_iter().enumerate() {
+            let base = g * METADATA_GROUP_SIZE;
+            let len = (count - base).min(METADATA_GROUP_SIZE);
+            let span = base as u64..(base + len) as u64;
+            if !rows.overlaps_range(span.clone()) {
                 continue;
             }
-            let data = &seg_bytes[start..end];
-            match mode {
-                BitPackingMode::Constant => {
-                    vortex_ensure!(!data.is_empty(), "Empty BitPacking CONSTANT(u8)");
-                    let mut c = data[0];
-                    if is_bool && c == i8::MIN.to_le_bytes()[0] {
-                        c = 0;
-                    }
-                    grp_buf[..g_len].fill(c);
-                }
-                BitPackingMode::ConstantDelta => {
-                    vortex_ensure!(data.len() >= 2, "Short BitPacking CONSTANT_DELTA(u8)");
-                    let f = data[0];
-                    let c = data[1];
-                    for (i, slot) in grp_buf[..g_len].iter_mut().enumerate() {
-                        #[expect(clippy::cast_possible_truncation)]
-                        let idx = i as u8;
-                        *slot = f.wrapping_add(c.wrapping_mul(idx));
-                    }
-                }
-                BitPackingMode::For => {
-                    vortex_ensure!(data.len() >= 2, "Short BitPacking FOR(u8)");
-                    let f = data[0];
-                    let w = data[1];
-                    DuckDbFastPFor::unpack_u8(&data[2..], g_len, w, &mut grp_buf[..g_len])?;
-                    for slot in &mut grp_buf[..g_len] {
-                        *slot = slot.wrapping_add(f);
-                    }
-                }
-                BitPackingMode::DeltaFor => {
-                    vortex_ensure!(data.len() >= 3, "Short BitPacking DELTA_FOR(u8)");
-                    let f = data[0];
-                    let w = data[1];
-                    let d_off = data[2];
-                    DuckDbFastPFor::unpack_u8(&data[3..], g_len, w, &mut grp_buf[..g_len])?;
-                    let mut prev = d_off;
-                    for slot in &mut grp_buf[..g_len] {
-                        prev = prev.wrapping_add(slot.wrapping_add(f));
-                        *slot = prev;
-                    }
-                }
-            }
-            emit_selected_from_group(&grp_buf[..g_len], g_row_start as u64, &sub, out);
-        }
-        Ok(())
-    }
-
-    /// Decodes selected rows from a `COMPRESSION_BITPACKING` segment of `u16`/`i16`.
-    pub fn decode_u16(
-        seg_bytes: &[u8],
-        seg_count: usize,
-        local_rows: &RowSet,
-        out: &mut Vec<u16>,
-    ) -> VortexResult<()> {
-        let (_, groups) = Self::parse_group_table(seg_bytes, seg_count)?;
-        let mut grp_buf = [0u16; METADATA_GROUP_SIZE];
-        for (g, &(mode, start, end)) in groups.iter().enumerate() {
-            let g_row_start = g * METADATA_GROUP_SIZE;
-            let g_len = (seg_count - g_row_start).min(METADATA_GROUP_SIZE);
-            let sub = local_rows.intersect(&RowSet::from_range(
-                (g_row_start as u64)..((g_row_start + g_len) as u64),
-            ));
-            if sub.is_empty() {
+            let sub = rows.intersect(&RowSet::from_range(span));
+            let data = &bytes[start..end];
+            let header = size
+                * match mode {
+                    BitPackingMode::Constant => 1,
+                    BitPackingMode::ConstantDelta | BitPackingMode::For => 2,
+                    BitPackingMode::DeltaFor => 3,
+                };
+            vortex_ensure!(data.len() >= header, "short {mode:?} header");
+            let frame = T::read(data);
+            if mode == BitPackingMode::Constant {
+                let value = if is_bool && frame.into() == 128 {
+                    T::default()
+                } else {
+                    frame
+                };
+                out.resize(out.len() + sub.len() as usize, value);
                 continue;
             }
-            let data = &seg_bytes[start..end];
-            match mode {
-                BitPackingMode::Constant => {
-                    vortex_ensure!(data.len() >= 2, "Short BitPacking CONSTANT(u16)");
-                    grp_buf[..g_len].fill(read_u16_le_infallible(data, 0));
+            let second = T::read(&data[size..]);
+            let runs = sub.to_runs_vec();
+            if mode == BitPackingMode::ConstantDelta {
+                for run in runs {
+                    out.extend(run.map(|row| frame.add(second.scaled(row as usize - base))));
                 }
-                BitPackingMode::ConstantDelta => {
-                    vortex_ensure!(data.len() >= 4, "Short BitPacking CONSTANT_DELTA(u16)");
-                    let f = read_u16_le_infallible(data, 0);
-                    let c = read_u16_le_infallible(data, 2);
-                    for (i, slot) in grp_buf[..g_len].iter_mut().enumerate() {
-                        #[expect(clippy::cast_possible_truncation)]
-                        let idx = i as u16;
-                        *slot = f.wrapping_add(c.wrapping_mul(idx));
-                    }
-                }
-                BitPackingMode::For => {
-                    vortex_ensure!(data.len() >= 4, "Short BitPacking FOR(u16)");
-                    let f = read_u16_le_infallible(data, 0);
-                    #[expect(clippy::cast_possible_truncation)]
-                    let w = read_u16_le_infallible(data, 2) as u8;
-                    DuckDbFastPFor::unpack_u16(&data[4..], g_len, w, &mut grp_buf[..g_len])?;
-                    for slot in &mut grp_buf[..g_len] {
-                        *slot = slot.wrapping_add(f);
-                    }
-                }
-                BitPackingMode::DeltaFor => {
-                    vortex_ensure!(data.len() >= 6, "Short BitPacking DELTA_FOR(u16)");
-                    let f = read_u16_le_infallible(data, 0);
-                    #[expect(clippy::cast_possible_truncation)]
-                    let w = read_u16_le_infallible(data, 2) as u8;
-                    let d_off = read_u16_le_infallible(data, 4);
-                    DuckDbFastPFor::unpack_u16(&data[6..], g_len, w, &mut grp_buf[..g_len])?;
-                    let mut prev = d_off;
-                    for slot in &mut grp_buf[..g_len] {
-                        prev = prev.wrapping_add(slot.wrapping_add(f));
-                        *slot = prev;
-                    }
-                }
-            }
-            emit_selected_from_group(&grp_buf[..g_len], g_row_start as u64, &sub, out);
-        }
-        Ok(())
-    }
-
-    /// Decodes selected rows from a `COMPRESSION_BITPACKING` segment of `u32`/`i32`.
-    pub fn decode_u32(
-        seg_bytes: &[u8],
-        seg_count: usize,
-        local_rows: &RowSet,
-        out: &mut Vec<u32>,
-    ) -> VortexResult<()> {
-        let (_, groups) = Self::parse_group_table(seg_bytes, seg_count)?;
-        let mut grp_buf = [0u32; METADATA_GROUP_SIZE];
-        for (g, &(mode, start, end)) in groups.iter().enumerate() {
-            let g_row_start = g * METADATA_GROUP_SIZE;
-            let g_len = (seg_count - g_row_start).min(METADATA_GROUP_SIZE);
-            let sub = local_rows.intersect(&RowSet::from_range(
-                (g_row_start as u64)..((g_row_start + g_len) as u64),
-            ));
-            if sub.is_empty() {
                 continue;
             }
-            let data = &seg_bytes[start..end];
-            match mode {
-                BitPackingMode::Constant => {
-                    vortex_ensure!(data.len() >= 4, "Short BitPacking CONSTANT(u32)");
-                    grp_buf[..g_len].fill(read_u32_le_infallible(data, 0));
+            let width =
+                u8::try_from(second.into()).map_err(|_| vortex_err!("invalid packed width"))?;
+            let packed = &data[header..];
+            check_packed::<T>(packed, len, width)?;
+            if mode == BitPackingMode::DeltaFor {
+                // Only deltas before the last selected row participate.
+                let Some(last) = runs.last() else { continue };
+                let prefix = last.end as usize - base;
+                let mut deltas = [T::default(); METADATA_GROUP_SIZE];
+                let mut prev = T::read(&data[2 * size..]);
+                T::unpack(packed, width, 0, &mut deltas[..prefix]);
+                for value in &mut deltas[..prefix] {
+                    prev = prev.add(value.add(frame));
+                    *value = prev;
                 }
-                BitPackingMode::ConstantDelta => {
-                    vortex_ensure!(data.len() >= 8, "Short BitPacking CONSTANT_DELTA(u32)");
-                    let f = read_u32_le_infallible(data, 0);
-                    let c = read_u32_le_infallible(data, 4);
-                    for (i, slot) in grp_buf[..g_len].iter_mut().enumerate() {
-                        #[expect(clippy::cast_possible_truncation)]
-                        let idx = i as u32;
-                        *slot = f.wrapping_add(c.wrapping_mul(idx));
-                    }
+                for r in runs {
+                    out.extend_from_slice(&deltas[r.start as usize - base..r.end as usize - base]);
                 }
-                BitPackingMode::For => {
-                    vortex_ensure!(data.len() >= 8, "Short BitPacking FOR(u32)");
-                    let f = read_u32_le_infallible(data, 0);
-                    #[expect(clippy::cast_possible_truncation)]
-                    let w = read_u32_le_infallible(data, 4) as u8;
-                    DuckDbFastPFor::unpack_u32(&data[8..], g_len, w, &mut grp_buf[..g_len])?;
-                    for slot in &mut grp_buf[..g_len] {
-                        *slot = slot.wrapping_add(f);
-                    }
-                }
-                BitPackingMode::DeltaFor => {
-                    vortex_ensure!(data.len() >= 12, "Short BitPacking DELTA_FOR(u32)");
-                    let f = read_u32_le_infallible(data, 0);
-                    #[expect(clippy::cast_possible_truncation)]
-                    let w = read_u32_le_infallible(data, 4) as u8;
-                    let d_off = read_u32_le_infallible(data, 8);
-                    DuckDbFastPFor::unpack_u32(&data[12..], g_len, w, &mut grp_buf[..g_len])?;
-                    let mut prev = d_off;
-                    for slot in &mut grp_buf[..g_len] {
-                        prev = prev.wrapping_add(slot.wrapping_add(f));
-                        *slot = prev;
+            } else {
+                for run in runs {
+                    let start = out.len();
+                    out.resize(start + (run.end - run.start) as usize, T::default());
+                    T::unpack(packed, width, run.start as usize - base, &mut out[start..]);
+                    for value in &mut out[start..] {
+                        *value = value.add(frame);
                     }
                 }
             }
-            emit_selected_from_group(&grp_buf[..g_len], g_row_start as u64, &sub, out);
-        }
-        Ok(())
-    }
-
-    /// Decodes selected rows from a `COMPRESSION_BITPACKING` segment of `u64`/`i64`.
-    pub fn decode_u64(
-        seg_bytes: &[u8],
-        seg_count: usize,
-        local_rows: &RowSet,
-        out: &mut Vec<u64>,
-    ) -> VortexResult<()> {
-        let (_, groups) = Self::parse_group_table(seg_bytes, seg_count)?;
-        let mut grp_buf = [0u64; METADATA_GROUP_SIZE];
-        for (g, &(mode, start, end)) in groups.iter().enumerate() {
-            let g_row_start = g * METADATA_GROUP_SIZE;
-            let g_len = (seg_count - g_row_start).min(METADATA_GROUP_SIZE);
-            let sub = local_rows.intersect(&RowSet::from_range(
-                (g_row_start as u64)..((g_row_start + g_len) as u64),
-            ));
-            if sub.is_empty() {
-                continue;
-            }
-            let data = &seg_bytes[start..end];
-            match mode {
-                BitPackingMode::Constant => {
-                    vortex_ensure!(data.len() >= 8, "Short BitPacking CONSTANT(u64)");
-                    grp_buf[..g_len].fill(read_u64_le_infallible(data, 0));
-                }
-                BitPackingMode::ConstantDelta => {
-                    vortex_ensure!(data.len() >= 16, "Short BitPacking CONSTANT_DELTA(u64)");
-                    let f = read_u64_le_infallible(data, 0);
-                    let c = read_u64_le_infallible(data, 8);
-                    for (i, slot) in grp_buf[..g_len].iter_mut().enumerate() {
-                        *slot = f.wrapping_add(c.wrapping_mul(i as u64));
-                    }
-                }
-                BitPackingMode::For => {
-                    vortex_ensure!(data.len() >= 16, "Short BitPacking FOR(u64)");
-                    let f = read_u64_le_infallible(data, 0);
-                    #[expect(clippy::cast_possible_truncation)]
-                    let w = read_u64_le_infallible(data, 8) as u8;
-                    DuckDbFastPFor::unpack_u64(&data[16..], g_len, w, &mut grp_buf[..g_len])?;
-                    for slot in &mut grp_buf[..g_len] {
-                        *slot = slot.wrapping_add(f);
-                    }
-                }
-                BitPackingMode::DeltaFor => {
-                    vortex_ensure!(data.len() >= 24, "Short BitPacking DELTA_FOR(u64)");
-                    let f = read_u64_le_infallible(data, 0);
-                    #[expect(clippy::cast_possible_truncation)]
-                    let w = read_u64_le_infallible(data, 8) as u8;
-                    let d_off = read_u64_le_infallible(data, 16);
-                    DuckDbFastPFor::unpack_u64(&data[24..], g_len, w, &mut grp_buf[..g_len])?;
-                    let mut prev = d_off;
-                    for slot in &mut grp_buf[..g_len] {
-                        prev = prev.wrapping_add(slot.wrapping_add(f));
-                        *slot = prev;
-                    }
-                }
-            }
-            emit_selected_from_group(&grp_buf[..g_len], g_row_start as u64, &sub, out);
-        }
-        Ok(())
-    }
-
-    /// Decodes selected rows from a `COMPRESSION_BITPACKING` segment of `u128`/`i128` (`HugeIntPacker`).
-    pub fn decode_u128(
-        seg_bytes: &[u8],
-        seg_count: usize,
-        local_rows: &RowSet,
-        out: &mut Vec<u128>,
-    ) -> VortexResult<()> {
-        let (_, groups) = Self::parse_group_table(seg_bytes, seg_count)?;
-        let mut grp_buf = [0u128; METADATA_GROUP_SIZE];
-        for (g, &(mode, start, end)) in groups.iter().enumerate() {
-            let g_row_start = g * METADATA_GROUP_SIZE;
-            let g_len = (seg_count - g_row_start).min(METADATA_GROUP_SIZE);
-            let sub = local_rows.intersect(&RowSet::from_range(
-                (g_row_start as u64)..((g_row_start + g_len) as u64),
-            ));
-            if sub.is_empty() {
-                continue;
-            }
-            let data = &seg_bytes[start..end];
-            match mode {
-                BitPackingMode::Constant => {
-                    vortex_ensure!(data.len() >= 16, "Short BitPacking CONSTANT(u128)");
-                    grp_buf[..g_len].fill(read_u128_le_infallible(data, 0));
-                }
-                BitPackingMode::ConstantDelta => {
-                    vortex_ensure!(data.len() >= 32, "Short BitPacking CONSTANT_DELTA(u128)");
-                    let f = read_u128_le_infallible(data, 0);
-                    let c = read_u128_le_infallible(data, 16);
-                    for (i, slot) in grp_buf[..g_len].iter_mut().enumerate() {
-                        *slot = f.wrapping_add(c.wrapping_mul(i as u128));
-                    }
-                }
-                BitPackingMode::For => {
-                    vortex_ensure!(data.len() >= 32, "Short BitPacking FOR(u128)");
-                    let f = read_u128_le_infallible(data, 0);
-                    #[expect(clippy::cast_possible_truncation)]
-                    let w = read_u128_le_infallible(data, 16) as u8;
-                    DuckDbFastPFor::unpack_u128(&data[32..], g_len, w, &mut grp_buf[..g_len])?;
-                    for slot in &mut grp_buf[..g_len] {
-                        *slot = slot.wrapping_add(f);
-                    }
-                }
-                BitPackingMode::DeltaFor => {
-                    vortex_ensure!(data.len() >= 48, "Short BitPacking DELTA_FOR(u128)");
-                    let f = read_u128_le_infallible(data, 0);
-                    #[expect(clippy::cast_possible_truncation)]
-                    let w = read_u128_le_infallible(data, 16) as u8;
-                    let d_off = read_u128_le_infallible(data, 32);
-                    DuckDbFastPFor::unpack_u128(&data[48..], g_len, w, &mut grp_buf[..g_len])?;
-                    let mut prev = d_off;
-                    for slot in &mut grp_buf[..g_len] {
-                        prev = prev.wrapping_add(slot.wrapping_add(f));
-                        *slot = prev;
-                    }
-                }
-            }
-            emit_selected_from_group(&grp_buf[..g_len], g_row_start as u64, &sub, out);
         }
         Ok(())
     }
@@ -739,3 +364,6 @@ pub(crate) fn read_u128_le_infallible(buf: &[u8], off: usize) -> u128 {
     let hi = u128::from(read_u64_le_infallible(buf, off + 8));
     lo | (hi << 64)
 }
+
+#[cfg(test)]
+mod tests;

@@ -1,6 +1,6 @@
 //! Pure point lookup stages exchange owned selections with the driver.
 //! The physical file index has no pending reads or execution resources.
-use super::key_match::{KeyType, prune_chunk_zones_for_keys};
+use super::key_match::{KeyType, WaveIndex};
 use super::prereqs::{Answer, Prerequisites, Request};
 use super::{
     ChunkRequest, CompositeKey, FileEntry, KeyChunkTask, Payload, RandomProbe, RandomProbeBatch,
@@ -193,9 +193,10 @@ impl RandomProbe {
     pub(super) fn prune_keys(
         files: &[FileEntry],
         columns: &[FieldId],
-        keys: &[CompositeKey],
+        keys: &Arc<[CompositeKey]>,
     ) -> VortexResult<KeyCandidates> {
         let mut result = KeyCandidates::default();
+        let index = WaveIndex::new(keys);
         let mask = ColMask::from_indices(columns.to_vec());
         for file in files {
             for ci in file.physical_order() {
@@ -209,7 +210,7 @@ impl RandomProbe {
                 }
 
                 let (cands, cand_rows, pruned_z, touched_z) =
-                    prune_chunk_zones_for_keys(chunk, chunk_rows, columns, keys);
+                    index.prune(chunk, chunk_rows, columns);
                 result.zones_pruned += pruned_z;
                 result.zones_touched += touched_z;
 
@@ -232,6 +233,7 @@ impl RandomProbe {
                 let projection_id = result.wave.bind(&chunk.plan, live_cand_rows, &mask)?;
                 result.tasks.push(KeyChunkTask {
                     projection_id,
+                    keys: Arc::clone(keys),
                     candidates: cands,
                 });
             }

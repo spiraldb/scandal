@@ -13,7 +13,7 @@ use vortex_array::{ArrayRef, VortexSessionExecute};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 
 use scandal::io::{IoScheduler, ObjectId};
-use scandal::kernel::{ProbeKey, SortOrder, ZoneGallop, ZoneKeySpan};
+use scandal::kernel::{CompressedProbe, ProbeKey, SortOrder, ZoneGallop, ZoneKeySpan};
 use scandal::operator::probe::ProbeCache;
 use scandal::operator::probe::RandomProbe;
 use scandal::operator::probe::{SortedProbe, SortedProbeOrderMode};
@@ -22,6 +22,7 @@ use scandal::plan::{ColMask, FieldId, KeySlice, LeafNode, Plan, ReadBuffers, Row
 use crate::DuckDbSession;
 use crate::catalog::{DuckDbSegmentDesc, DuckDbStatsVecExt, DuckDbTableMeta};
 use crate::codec::DuckDbColumnDecoder;
+
 use crate::deser::{MetaReadError, MetadataBlockStore};
 use crate::plan::{DuckDbColumnLeaf, DuckDbDatabase, DuckDbPlanBuilder};
 use crate::types::{DuckDbCompression, DuckDbStatValue, DuckDbStats};
@@ -343,6 +344,46 @@ impl DuckDbSortedProber {
                 if hit {
                     matched_runs.push(seg.row_start..seg_end);
                 }
+                continue;
+            }
+
+            // Point reads are cheap for directly addressable integers. Keep
+            // the validity-aware search for uncertain nulls and the bulk
+            // decoder for codecs that must expand a full vector per read.
+            if keys.len <= 8
+                && seg.tuple_count > 2048
+                && matches!(
+                    seg.compression,
+                    DuckDbCompression::BitPacking | DuckDbCompression::Uncompressed
+                )
+                && seg.stats.has_no_null
+                && !seg.stats.has_null
+                && validity_has_no_nulls
+                && matches!(
+                    parsed_keys,
+                    ParsedProbeKeys::Signed(_) | ParsedProbeKeys::Unsigned(_)
+                )
+            {
+                let mut point = |row| {
+                    let decoded = DuckDbColumnDecoder::decode_column(
+                        leaf.col_def(),
+                        leaf.segments(),
+                        &block_map,
+                        &RowSet::from_range(row..row + 1),
+                    )?;
+                    peel_extension_storage(decoded, &mut ctx)?.execute_scalar(0, &mut ctx)
+                };
+                let range = seg.row_start..seg_end;
+                let hits = match &parsed_keys {
+                    ParsedProbeKeys::Signed(ks) => {
+                        CompressedProbe::probe_sparse_ord(range, ks, order, &mut point)?
+                    }
+                    ParsedProbeKeys::Unsigned(ks) => {
+                        CompressedProbe::probe_sparse_ord(range, ks, order, &mut point)?
+                    }
+                    _ => unreachable!(),
+                };
+                matched_runs.extend(hits);
                 continue;
             }
 
