@@ -2,26 +2,19 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 //! SQL aliases, readers and per-worker cleanup supplied by the distribution.
-use crate::TableScan;
 use std::sync::Arc;
 
 use scandal::format::FileFormat;
-use scandal::plan::LazyNode;
 use scandal_duckdb_format::DuckDbFormat;
 use scandal_duckdb_format::DuckDbOpenOptions;
 use scandal_parquet::ParquetFormat;
 use scandal_parquet::pages::trim_thread_local_page_caches;
-use scandal_vortex::VortexFileNode;
 use scandal_vortex::VortexFormat;
 use vortex::error::VortexResult;
 use vortex::error::vortex_err;
-use vortex::file::Footer;
-use vortex::io::runtime::BlockingRuntime as _;
-use vortex::layout::segments::SegmentSource;
 
-use crate::RUNTIME;
 use crate::SESSION;
-use crate::table_scan::file_spec;
+use crate::TableScan;
 
 /// A file format this workspace implements, by name.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -96,26 +89,8 @@ impl ScandalFormat {
 }
 
 /// Every built-in table-scan function: its SQL name and format.
-pub(crate) const TABLE_SCAN_FUNCTIONS: [(&str, ScandalFormat); 4] = [
-    ("vortex_table_scan", ScandalFormat::Vortex),
+pub(crate) const TABLE_SCAN_FUNCTIONS: [(&str, ScandalFormat); 3] = [
     ("scandal_vortex", ScandalFormat::Vortex),
     ("scandal_parquet", ScandalFormat::Parquet),
     ("scandal_duckdb", ScandalFormat::DuckDb),
 ];
-
-/// The metadata of the Vortex file at `path`, which `read_vortex` already opened through DuckDB's
-/// multi-file reader, from that reader's `footer` and `segments`, so the V3 scan plans it without
-/// reading the footer again.
-pub(crate) fn vortex_file_node(
-    path: &str,
-    footer: &Footer,
-    segments: &dyn SegmentSource,
-) -> VortexResult<Arc<dyn LazyNode>> {
-    let metadata = RUNTIME.block_on(VortexFileNode::from_reader(
-        file_spec(path),
-        footer.clone(),
-        segments,
-        SESSION.clone(),
-    ))?;
-    Ok(Arc::new(metadata))
-}

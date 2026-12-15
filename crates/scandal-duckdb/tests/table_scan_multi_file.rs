@@ -523,7 +523,7 @@ fn table_scans_match_native_across_files() -> VortexResult<()> {
     };
     let sources = [
         format!("scandal_vortex('{d}/*.vortex')"),
-        format!("vortex_table_scan({})", list("vortex")),
+        format!("scandal_vortex({})", list("vortex")),
         format!("scandal_parquet('{d}/*.parquet')"),
         format!("scandal_parquet({})", list("parquet")),
         format!("scandal_duckdb('{d}/*.duckdb', 't')"),
@@ -1191,4 +1191,366 @@ fn scan_selectivity_respects_nulls_dates_and_decimal_units() -> VortexResult<()>
         assert_same(&conn, &source, &sql)?;
     }
     Ok(())
+}
+
+mod table_scan_unit_tests {
+    use std::io::Read as _;
+    use std::io::Seek as _;
+    use std::io::SeekFrom;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+
+    use scandal::format::Directory;
+    use scandal::format::ScanHints;
+    use scandal::io::IoLimits;
+    use scandal::io::ObjectSpec;
+    use scandal::operator::scan::Scan;
+    use scandal::operator::scan::ScanOrder;
+    use scandal::operator::scan::ScanRequest;
+    use scandal::operator::scan::ScanWorkerProgress;
+    use scandal::plan::Emit;
+    use scandal::plan::Plan;
+    use scandal::plan::RowIdLeaf;
+    use scandal_duckdb::ScandalFormat;
+    use scandal_duckdb_adapter::extension::native_io::DuckDbIo;
+    use scandal_duckdb_adapter::extension::native_io::IoWait;
+    use scandal_duckdb_adapter::extension::native_io::ParkableTask;
+    use scandal_duckdb_adapter::extension::native_io::Polled;
+    use scandal_duckdb_adapter::extension::native_io::RegisteredObject;
+    use scandal_duckdb_adapter::extension::native_io::Rescheduler;
+    use scandal_duckdb_adapter::extension::native_io::Waiting;
+    use scandal_duckdb_adapter::extension::scan_v3::ScandalTableScan;
+    use scandal_duckdb_adapter::extension::scan_v3::default_io_limits;
+    use scandal_duckdb_adapter::extension::scan_v3::default_segment_budget;
+    use scandal_duckdb_adapter::extension::scan_v3::is_remote_path;
+    use tempfile::NamedTempFile;
+    use vortex::VortexSessionDefault;
+    use vortex::array::IntoArray as _;
+    use vortex::array::arrays::PrimitiveArray;
+    use vortex::array::arrays::StructArray;
+    use vortex::array::buffer::BufferHandle;
+    use vortex::buffer::ByteBuffer;
+    use vortex::error::VortexResult;
+    use vortex::expr::BoundExpression;
+    use vortex::expr::Expression;
+    use vortex::expr::root;
+    use vortex::file::VortexWriteOptions;
+    use vortex::io::runtime::BlockingRuntime as _;
+    use vortex::io::runtime::current::CurrentThreadRuntime;
+    use vortex::io::session::RuntimeSessionExt as _;
+    use vortex::session::VortexSession;
+
+    fn test_session() -> VortexSession {
+        VortexSession::default()
+    }
+
+    fn test_duckdb_io(workers: usize) -> DuckDbIo {
+        struct LocalReader;
+        impl scandal_duckdb_adapter::ObjectReader for LocalReader {
+            fn read(
+                &self,
+                _id: scandal::io::ObjectId,
+                identity: &scandal::io::ObjectIdentity,
+                read: scandal::io::ByteRead,
+            ) -> VortexResult<scandal::io::PhysicalReadResult> {
+                let mut file = std::fs::File::open(identity.location.as_ref())?;
+                let file_len = file.metadata()?.len();
+                let (offset, len) = match read {
+                    scandal::io::ByteRead::Range {
+                        byte_offset,
+                        len_bytes,
+                        ..
+                    } => (
+                        byte_offset,
+                        usize::try_from(len_bytes)
+                            .map_err(|e| vortex::error::vortex_err!("{e}"))?,
+                    ),
+                    scandal::io::ByteRead::Suffix { len_bytes } => {
+                        let len = u64::from(len_bytes).min(file_len);
+                        (
+                            file_len - len,
+                            usize::try_from(len).map_err(|e| vortex::error::vortex_err!("{e}"))?,
+                        )
+                    }
+                };
+                file.seek(SeekFrom::Start(offset))?;
+                let mut buf = vec![0u8; len];
+                file.read_exact(&mut buf)?;
+                Ok(scandal::io::PhysicalReadResult {
+                    bytes: BufferHandle::new_host(ByteBuffer::from(buf)),
+                    object_len_bytes: Some(file_len),
+                })
+            }
+        }
+        DuckDbIo::new(
+            Arc::new(scandal::io::IoScheduler::new(
+                IoLimits::nvme(),
+                Some(default_segment_budget(workers)),
+            )),
+            Arc::new(LocalReader),
+        )
+    }
+
+    fn write_test_file(rows: usize) -> (NamedTempFile, vortex::file::VortexFile) {
+        let tmp = NamedTempFile::new().unwrap();
+        let a: Vec<i64> = (0..rows as i64).collect();
+        let b: Vec<i64> = (0..rows as i64).map(|i| i % 1000).collect();
+        let array = StructArray::from_fields(&[
+            ("a", PrimitiveArray::from_iter(a).into_array()),
+            ("b", PrimitiveArray::from_iter(b).into_array()),
+        ])
+        .unwrap()
+        .into_array();
+        use vortex::io::session::RuntimeSessionExt as _;
+        let rt = CurrentThreadRuntime::new();
+        let session = test_session().with_handle(rt.handle());
+        rt.block_on(async {
+            let mut buf = Vec::new();
+            VortexWriteOptions::new(session.clone())
+                .write(&mut buf, array.to_array_stream())
+                .await
+                .unwrap();
+            std::fs::write(tmp.path(), &buf).unwrap();
+        });
+        let file = rt
+            .block_on(
+                vortex::file::OpenOptionsSessionExt::open_options(&session)
+                    .open_path(tmp.path()),
+            )
+            .unwrap();
+        (tmp, file)
+    }
+
+    fn optimize_and_bind(
+        expr: Expression,
+        dtype: &vortex::dtype::DType,
+        _session: &VortexSession,
+    ) -> VortexResult<BoundExpression> {
+        expr.bind(dtype)
+    }
+
+    struct ParkCounter(Arc<AtomicUsize>);
+
+    impl ParkableTask for ParkCounter {
+        fn rescheduler(&self) -> Rescheduler {
+            let calls = Arc::clone(&self.0);
+            Box::new(move || {
+                calls.fetch_add(1, Ordering::SeqCst);
+            })
+        }
+    }
+
+    #[test]
+    fn retiring_a_parked_worker_withdraws_the_duckdb_task_before_waking_peers() -> VortexResult<()>
+    {
+        let io = test_duckdb_io(2);
+        let root = Arc::new(Plan::Leaf(Arc::new(RowIdLeaf::new(0, 1))));
+        let request = ScanRequest::new(None, Emit::project_all(root.dtype()));
+        let scan = Scan::open_with_scheduler(
+            root,
+            request,
+            Arc::clone(io.scheduler()),
+            ScanOrder::RowOrdered,
+        )?;
+        let table = ScandalTableScan::new(scan, Vec::new(), io);
+        let mut owner = table.worker();
+        let ScanWorkerProgress::Compute(held) = owner.worker_mut().step()? else {
+            panic!("expected first morsel")
+        };
+        assert!(table.progress() < 100.0);
+        let counter = ParkCounter(Arc::default());
+        let mut peer = table.worker();
+        assert!(matches!(
+            table.next_array(&mut peer, Waiting::Park(&counter)),
+            Polled::Blocked(IoWait::Parked)
+        ));
+        drop(peer);
+        assert_eq!(counter.0.load(Ordering::SeqCst), 0);
+
+        let mut replacement = table.worker();
+        assert!(matches!(
+            table.next_array(&mut replacement, Waiting::Park(&counter)),
+            Polled::Blocked(IoWait::Parked)
+        ));
+        owner.worker_mut().complete(held.execute()?)?;
+        let ScanWorkerProgress::Batch(batch) = owner.worker_mut().step()? else {
+            panic!("completed work must publish its private batch")
+        };
+        assert_eq!(batch.len(), 1);
+        assert_eq!(counter.0.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            table.next_array(&mut replacement, Waiting::Block),
+            Polled::Ready(None)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn unordered_local_eof_does_not_finish_another_workers_private_batch() -> VortexResult<()> {
+        let io = test_duckdb_io(2);
+        let root = Arc::new(Plan::Leaf(Arc::new(RowIdLeaf::new(0, 1))));
+        let request = ScanRequest::new(None, Emit::project_all(root.dtype()));
+        let scan = Scan::open_with_scheduler(
+            root,
+            request,
+            Arc::clone(io.scheduler()),
+            ScanOrder::Unordered,
+        )?;
+        let table = ScandalTableScan::new(scan, Vec::new(), io);
+        let mut owner = table.worker();
+        let ScanWorkerProgress::Compute(held) = owner.worker_mut().step()? else {
+            panic!("first morsel")
+        };
+        let mut peer = table.worker();
+        assert!(matches!(
+            table.next_array(&mut peer, Waiting::Block),
+            Polled::Ready(None)
+        ));
+        drop(peer);
+        assert!(!table.is_drained()?);
+        assert!(table.progress() < 100.0);
+        owner.worker_mut().complete(held.execute()?)?;
+        let ScanWorkerProgress::Batch(batch) = owner.worker_mut().step()? else {
+            panic!("completed work must publish its private batch")
+        };
+        assert_eq!(batch.len(), 1);
+        drop(owner);
+        assert!(table.is_drained()?);
+        assert!((table.progress() - 100.0).abs() < f64::EPSILON);
+        Ok(())
+    }
+
+    #[test]
+    fn test_table_scan_progress_monotonic_across_lazy_expansion() {
+        let rt = CurrentThreadRuntime::new();
+        let session = test_session().with_handle(rt.handle());
+        let (f0_tmp, f0) = write_test_file(500_000);
+        let (f1_tmp, _f1) = write_test_file(500_000);
+        let paths: Vec<Arc<str>> = vec![
+            Arc::from(f0_tmp.path().to_string_lossy().as_ref()),
+            Arc::from(f1_tmp.path().to_string_lossy().as_ref()),
+        ];
+        let dtype = f0.dtype().clone();
+        let projection = optimize_and_bind(root(), &dtype, &session).unwrap();
+        let request =
+            ScanRequest::new_with_session(None, Emit::Project(projection), &session).with_hints(
+                ScanHints {
+                    expected_workers: 4,
+                    ..ScanHints::default()
+                },
+            );
+        let io = test_duckdb_io(4);
+        let format = ScandalFormat::Vortex.file_format(&[], false).unwrap();
+
+        let registered: Vec<RegisteredObject> = paths
+            .iter()
+            .map(|path| io.register_object(ObjectSpec::nvme(path.as_ref(), None)))
+            .collect();
+        let snapshot = paths
+            .iter()
+            .fold(Directory::new(dtype.clone()), |directory, path| {
+                directory.unopened(ObjectSpec::nvme(path.as_ref(), None), Arc::clone(&format))
+            })
+            .into_snapshot()
+            .unwrap();
+        assert_eq!(snapshot.dtype(), &dtype);
+        assert!(snapshot.root().row_domain().exact_rows().is_none());
+        let table_scan = ScandalTableScan::new(
+            snapshot
+                .prepare(request, ScanOrder::Unordered)
+                .unwrap()
+                .builder(Arc::clone(io.scheduler()))
+                .with_session(session)
+                .start(),
+            registered,
+            io,
+        );
+
+        let mut worker = table_scan.worker();
+        let mut prev_progress = table_scan.progress();
+        let mut batches = 0usize;
+        let mut saw_positive_mid_scan = false;
+        loop {
+            match table_scan.next_array(&mut worker, Waiting::Block) {
+                Polled::Ready(Some(batch)) => {
+                    assert!(!batch.unwrap().is_empty());
+                    batches += 1;
+                    let p = table_scan.progress();
+                    assert!(
+                        p >= prev_progress,
+                        "progress regressed from {prev_progress} to {p} at batch {batches}"
+                    );
+                    if p > 0.0 && p < 100.0 {
+                        saw_positive_mid_scan = true;
+                    }
+                    prev_progress = p;
+                }
+                Polled::Ready(None) => break,
+                Polled::Blocked(IoWait::Reads(mut tasks)) => {
+                    for task in &mut tasks {
+                        task.execute();
+                    }
+                }
+                Polled::Blocked(IoWait::Parked) => unreachable!("Waiting::Block never parks"),
+            }
+        }
+        assert!(
+            batches >= 6,
+            "expected multi-morsel expansion across lazy files"
+        );
+        assert!(
+            saw_positive_mid_scan,
+            "progress must advance above 0% after lazy files expand into Plan::Concat"
+        );
+        drop(worker);
+        assert!((table_scan.progress() - 100.0).abs() < f64::EPSILON);
+        assert!(snapshot.root().row_domain().exact_rows().is_none());
+    }
+
+    #[test]
+    fn test_remote_io_limits_and_thread_scaled_budget() {
+        for remote in [
+            "s3://bucket/part-0.vortex",
+            "gs://bucket/part-0.vortex",
+            "http://example.com/a.vortex",
+            "https://example.com/a.vortex",
+            "az://container/a.vortex",
+            "abfs://container/a.vortex",
+        ] {
+            assert!(is_remote_path(remote), "{remote} should be remote");
+            assert_eq!(
+                default_io_limits(is_remote_path(remote)).concurrency,
+                IoLimits::object_storage().concurrency
+            );
+        }
+        for local in [
+            "/tmp/part-0.vortex",
+            "relative/part-0.vortex",
+            "file:///tmp/part-0.vortex",
+        ] {
+            assert!(!is_remote_path(local), "{local} should be local");
+            assert_eq!(
+                default_io_limits(is_remote_path(local)).concurrency,
+                IoLimits::nvme().concurrency
+            );
+        }
+
+        assert_eq!(
+            default_segment_budget(1).capacity_bytes(),
+            128 * 1024 * 1024
+        );
+        assert_eq!(
+            default_segment_budget(4).capacity_bytes(),
+            128 * 1024 * 1024
+        );
+        assert_eq!(
+            default_segment_budget(8).capacity_bytes(),
+            256 * 1024 * 1024
+        );
+        assert_eq!(
+            default_segment_budget(16).capacity_bytes(),
+            512 * 1024 * 1024
+        );
+    }
 }

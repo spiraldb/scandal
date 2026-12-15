@@ -15,8 +15,8 @@ the upstream fixes that would let it become a plain dependency again. Upstream f
 
 | Function | Formats | Notes |
 | :--- | :--- | :--- |
-| `read_vortex`, `vortex_scan`, `COPY ... (FORMAT vortex)` | Vortex | C++ filter, aggregate, and unnest pushdown; DuckDB `FileSystem` I/O through `DuckDbVfs` |
-| `scandal_vortex(path)` (alias `vortex_table_scan`), `scandal_parquet(path)`, `scandal_duckdb(path, table)` | Vortex, Parquet, `.duckdb` | One ScanDAL scan across every file a path, glob or list names; DuckDB `FileSystem` I/O; native filter, projection and complex-filter pushdown |
+| `read_vortex`, `vortex_scan`, `COPY ... (FORMAT vortex)` | Vortex | C++ filter and aggregate pushdown; DuckDB `FileSystem` I/O through `DuckDbVfs` |
+| `scandal_vortex(path)`, `scandal_parquet(path)`, `scandal_duckdb(path, table)` | Vortex, Parquet, `.duckdb` | One ScanDAL scan across every file a path, glob or list names; DuckDB `FileSystem` I/O; native filter, projection, complex-filter, and unnest pushdown |
 
 `initialize` registers every function. The `scandal_*` functions use
 [TableScan](adapter/src/registration.rs). DuckDB expands globs and lists. Binding reads
@@ -44,9 +44,8 @@ register your reader or plan with `DatabaseRef::register_table_scan`. See the
 [consumer tests](consumer/tests/plugin.rs). For the bundled extension, the alias
 list and factories live in [formats.rs](src/formats.rs).
 
-`VORTEX_SCAN=v1|v2|v3|v3+opt` (or `set_scan_mode`) chooses the executor behind `read_vortex`.
-`v1` and `v2` are the stock Vortex scans, kept as benchmark baselines. `v3` and `v3+opt` run
-ScanDAL.
+`VORTEX_SCAN=v1|v2` (or `set_scan_mode`) chooses the executor behind `read_vortex`.
+`v1` and `v2` are the stock Vortex scans, kept as benchmark baselines.
 
 ## Build and test
 

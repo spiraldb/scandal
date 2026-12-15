@@ -628,7 +628,7 @@ fn test_vortex_scan_v2_matches_v1(#[case] query: &str) -> Result<()> {
 #[case::expression("SELECT a + b FROM ? WHERE a >= 50000 ORDER BY 1")]
 #[case::full_scan("SELECT a FROM ? ORDER BY a")]
 #[case::empty("SELECT a FROM ? WHERE b > 5000")]
-fn test_vortex_scan_v3_matches_v1(#[case] query: &str) -> Result<()> {
+fn test_scandal_vortex_matches_v1(#[case] query: &str) -> Result<()> {
     let rows = 100_000i64;
     let file = RUNTIME.block_on(write_vortex_file(
         [
@@ -646,23 +646,20 @@ fn test_vortex_scan_v3_matches_v1(#[case] query: &str) -> Result<()> {
     let path = file.path().to_string_lossy();
 
     let _scan_v2 = ScanV2Guard::acquire();
-    let prev_v3 = crate::scan_v3();
     crate::set_scan_v2(false);
-    crate::set_scan_v3(false);
     let v1 = query_i64_column(&path, query)?;
-    crate::set_scan_v3(true);
-    let v3 = query_i64_column(&path, query);
-    crate::set_scan_v3(prev_v3);
+    let scandal_query = query.replace('?', &format!("scandal_vortex('{path}')"));
+    let scandal = query_i64_column(&path, &scandal_query)?;
 
-    assert_eq!(v3?, v1);
+    assert_eq!(scandal, v1);
     Ok(())
 }
 
 #[test]
-fn test_vortex_scan_v3_uses_duckdb_filesystem_and_async_tasks() -> Result<()> {
+fn test_scandal_vortex_uses_duckdb_filesystem_and_async_tasks() -> Result<()> {
     use std::sync::atomic::Ordering;
 
-    use crate::native_io::NATIVE_IO_STATS;
+    use scandal_duckdb_adapter::extension::native_io::NATIVE_IO_STATS;
 
     let rows = 200_000i64;
     let file = RUNTIME.block_on(write_vortex_file(
@@ -680,32 +677,27 @@ fn test_vortex_scan_v3_uses_duckdb_filesystem_and_async_tasks() -> Result<()> {
     ));
     let path = file.path().to_string_lossy();
 
-    let _guard = ScanV2Guard::acquire();
-    let prev_v3 = crate::scan_v3();
-    crate::set_scan_v2(false);
-    crate::set_scan_v3(true);
-
     let reads_before = NATIVE_IO_STATS.reads.load(Ordering::Relaxed);
     let inline_before = NATIVE_IO_STATS.inline_reads.load(Ordering::Relaxed);
     let blocked_before = NATIVE_IO_STATS.blocked_on_reads.load(Ordering::Relaxed);
 
-    let res = query_i64_column(&path, "SELECT count(*) FROM ? WHERE b < 50");
-    crate::set_scan_v3(prev_v3);
-
-    let counts = res?;
+    let counts = query_i64_column(
+        &path,
+        &format!("SELECT count(*) FROM scandal_vortex('{path}') WHERE b < 50"),
+    )?;
     assert_eq!(counts, vec![10_000]);
     assert!(
         NATIVE_IO_STATS.reads.load(Ordering::Relaxed) > reads_before,
-        "V3 scan must read segments through DuckDB's FileSystem"
+        "scandal_vortex must read segments through DuckDB's FileSystem"
     );
     assert!(
         NATIVE_IO_STATS.inline_reads.load(Ordering::Relaxed) > inline_before,
-        "local V3 scan must execute preads inline on the calling DuckDB worker thread"
+        "local scandal_vortex must execute preads inline on the calling DuckDB worker thread"
     );
     assert_eq!(
         NATIVE_IO_STATS.blocked_on_reads.load(Ordering::Relaxed),
         blocked_before,
-        "local V3 scan must not bounce local reads onto DuckDB TASK_EXECUTOR"
+        "local scandal_vortex must not bounce local reads onto DuckDB TASK_EXECUTOR"
     );
     assert_eq!(
         NATIVE_IO_STATS.open_files.load(Ordering::Relaxed),
@@ -716,10 +708,10 @@ fn test_vortex_scan_v3_uses_duckdb_filesystem_and_async_tasks() -> Result<()> {
 }
 
 #[test]
-fn test_vortex_table_scan_multi_file_v3_native_io() -> Result<()> {
+fn test_scandal_vortex_multi_file_native_io() -> Result<()> {
     use std::sync::atomic::Ordering;
 
-    use crate::native_io::NATIVE_IO_STATS;
+    use scandal_duckdb_adapter::extension::native_io::NATIVE_IO_STATS;
 
     let dir = tempfile::tempdir()?;
     let rows_per_file = 50_000i64;
@@ -780,13 +772,13 @@ fn test_vortex_table_scan_multi_file_v3_native_io() -> Result<()> {
 
     // 1. Glob multi-file table scan + aggregation
     let total = run_single_i64(&format!(
-        "SELECT count(*)::BIGINT FROM vortex_table_scan('{glob_str}')"
+        "SELECT count(*)::BIGINT FROM scandal_vortex('{glob_str}')"
     ))?;
     assert_eq!(total, rows_per_file * file_count);
 
     // 2. Explicit file-list table scan + filter + projection pushdown
     let filtered_sum = run_single_i64(&format!(
-        "SELECT sum(id)::BIGINT FROM vortex_table_scan([{list_sql}]) WHERE grp < 5 AND id >= 25000"
+        "SELECT sum(id)::BIGINT FROM scandal_vortex([{list_sql}]) WHERE grp < 5 AND id >= 25000"
     ))?;
     let expected_sum = run_single_i64(&format!(
         "SELECT sum(id)::BIGINT FROM read_vortex([{list_sql}]) WHERE grp < 5 AND id >= 25000"
@@ -795,34 +787,34 @@ fn test_vortex_table_scan_multi_file_v3_native_io() -> Result<()> {
 
     // 3. Empty result (filter prunes every row across all files)
     let empty_count = run_single_i64(&format!(
-        "SELECT count(*)::BIGINT FROM vortex_table_scan('{glob_str}') WHERE grp = 999"
+        "SELECT count(*)::BIGINT FROM scandal_vortex('{glob_str}') WHERE grp = 999"
     ))?;
     assert_eq!(empty_count, 0);
 
     // 4. Verify DuckDB's native FileSystem served local reads inline without TASK_EXECUTOR bounce
     assert!(
         NATIVE_IO_STATS.reads.load(Ordering::Relaxed) > reads_before,
-        "vortex_table_scan must read through DuckDB's FileSystem"
+        "scandal_vortex must read through DuckDB's FileSystem"
     );
     assert!(
         NATIVE_IO_STATS.inline_reads.load(Ordering::Relaxed) > inline_before,
-        "local vortex_table_scan must execute preads inline on the calling DuckDB worker thread"
+        "local scandal_vortex must execute preads inline on the calling DuckDB worker thread"
     );
     assert_eq!(
         NATIVE_IO_STATS.blocked_on_reads.load(Ordering::Relaxed),
         blocked_before,
-        "local vortex_table_scan must not bounce local reads onto DuckDB TASK_EXECUTOR"
+        "local scandal_vortex must not bounce local reads onto DuckDB TASK_EXECUTOR"
     );
     assert_eq!(
         NATIVE_IO_STATS.open_files.load(Ordering::Relaxed),
         0,
-        "all pooled DuckDB file handles must close after vortex_table_scan completes"
+        "all pooled DuckDB file handles must close after scandal_vortex completes"
     );
     Ok(())
 }
 
 #[test]
-fn test_vortex_scan_v3_filtered_single_file_parallel_threads() -> Result<()> {
+fn test_scandal_vortex_filtered_single_file_parallel_threads() -> Result<()> {
     let rows = 200_000i64;
     let file = RUNTIME.block_on(write_vortex_file(
         [
@@ -840,18 +832,15 @@ fn test_vortex_scan_v3_filtered_single_file_parallel_threads() -> Result<()> {
     let path = file.path().to_string_lossy();
 
     let _guard = ScanV2Guard::acquire();
-    let prev_v3 = crate::scan_v3();
     crate::set_scan_v2(false);
 
-    crate::set_scan_v3(false);
     let expected_sum = query_i64_column(&path, "SELECT sum(a)::BIGINT FROM ? WHERE b < 250")?;
     let expected_agg = query_i64_column(&path, "SELECT max(a)::BIGINT FROM ? WHERE b < 250")?;
 
-    crate::set_scan_v3(true);
     let run_with_threads = |threads: usize, sql: &str| -> Result<Vec<i64>> {
         let conn = database_connection();
         conn.query(&format!("SET threads = {threads}"))?;
-        let result = conn.query(&sql.replace('?', &format!("'{path}'")))?;
+        let result = conn.query(&sql.replace('?', &format!("scandal_vortex('{path}')")))?;
         let mut out = Vec::new();
         for chunk in result {
             let vec = chunk.get_vector(0);
@@ -860,14 +849,13 @@ fn test_vortex_scan_v3_filtered_single_file_parallel_threads() -> Result<()> {
         Ok(out)
     };
 
-    let sum_1 = run_with_threads(1, "SELECT sum(a)::BIGINT FROM ? WHERE b < 250");
-    let sum_4 = run_with_threads(4, "SELECT sum(a)::BIGINT FROM ? WHERE b < 250");
-    let agg_4 = run_with_threads(4, "SELECT max(a)::BIGINT FROM ? WHERE b < 250");
-    crate::set_scan_v3(prev_v3);
+    let sum_1 = run_with_threads(1, "SELECT sum(a)::BIGINT FROM ? WHERE b < 250")?;
+    let sum_4 = run_with_threads(4, "SELECT sum(a)::BIGINT FROM ? WHERE b < 250")?;
+    let agg_4 = run_with_threads(4, "SELECT max(a)::BIGINT FROM ? WHERE b < 250")?;
 
-    assert_eq!(sum_1?, expected_sum);
-    assert_eq!(sum_4?, expected_sum);
-    assert_eq!(agg_4?, expected_agg);
+    assert_eq!(sum_1, expected_sum);
+    assert_eq!(sum_4, expected_sum);
+    assert_eq!(agg_4, expected_agg);
     Ok(())
 }
 
@@ -896,7 +884,7 @@ fn explain_in_mode(mode: crate::ScanEngineMode, sql: &str) -> Result<String> {
 }
 
 #[test]
-fn test_vortex_scan_v3_opt_unnest_matches_v1_and_v3() -> Result<()> {
+fn test_scandal_vortex_unnest_matches_v1() -> Result<()> {
     let ids = PrimitiveArray::from_iter([10i64, 20, 30, 40]);
     let elems = PrimitiveArray::from_option_iter([Some(1i64), Some(2), Some(3), None, Some(5)]);
     let offsets = PrimitiveArray::from_iter([0u32, 2, 2, 5, 5]);
@@ -939,23 +927,49 @@ fn test_vortex_scan_v3_opt_unnest_matches_v1_and_v3() -> Result<()> {
     };
 
     let v1_rows = run_query(crate::ScanEngineMode::V1)?;
-    let v3_rows = run_query(crate::ScanEngineMode::V3)?;
-    let v3_opt_rows = run_query(crate::ScanEngineMode::V3Opt)?;
+    let scandal_sql = format!(
+        "SELECT id, UNNEST(items) AS elem FROM scandal_vortex('{path_str}') ORDER BY id, elem NULLS FIRST"
+    );
+    let scandal_rows = {
+        let conn = database_connection();
+        let result = conn.query(&scandal_sql)?;
+        let mut out = Vec::new();
+        for chunk in result {
+            let ids = chunk.get_vector(0);
+            let elems = chunk.get_vector(1);
+            let id_slice = ids.as_slice_with_len::<i64>(chunk.len().as_());
+            let elem_slice = elems.as_slice_with_len::<i64>(chunk.len().as_());
+            for (row, (&id, &elem)) in id_slice.iter().zip(elem_slice.iter()).enumerate() {
+                let elem = if elems.row_is_null(row as u64) {
+                    None
+                } else {
+                    Some(elem)
+                };
+                out.push((id, elem));
+            }
+        }
+        out
+    };
 
-    let explain_v3 = explain_in_mode(crate::ScanEngineMode::V3, &sql)?;
-    let explain_v3_opt = explain_in_mode(crate::ScanEngineMode::V3Opt, &sql)?;
+    let explain_v1 = explain_in_mode(crate::ScanEngineMode::V1, &sql)?;
+    let explain_v2 = explain_in_mode(crate::ScanEngineMode::V2, &sql)?;
+    let explain_scandal = explain_in_mode(crate::ScanEngineMode::V1, &scandal_sql)?;
 
     assert!(
-        explain_v3.contains("╭─ Unnest"),
-        "plain V3 should keep DuckDB Unnest operator: {explain_v3}"
+        explain_v1.contains("╭─ Unnest"),
+        "read_vortex V1 should keep DuckDB Unnest operator: {explain_v1}"
     );
     assert!(
-        !explain_v3_opt.contains("╭─ Unnest"),
-        "V3Opt should eliminate DuckDB Unnest operator: {explain_v3_opt}"
+        explain_v2.contains("╭─ Unnest"),
+        "read_vortex V2 should keep DuckDB Unnest operator: {explain_v2}"
     );
     assert!(
-        explain_v3_opt.contains("Unnest: items"),
-        "V3Opt EXPLAIN should display pushed Unnest metadata: {explain_v3_opt}"
+        !explain_scandal.contains("╭─ Unnest"),
+        "scandal_vortex should eliminate DuckDB Unnest operator: {explain_scandal}"
+    );
+    assert!(
+        explain_scandal.contains("Unnest: items"),
+        "scandal_vortex EXPLAIN should display pushed Unnest metadata: {explain_scandal}"
     );
 
     let expected = vec![
@@ -966,14 +980,11 @@ fn test_vortex_scan_v3_opt_unnest_matches_v1_and_v3() -> Result<()> {
         (30, Some(5)),
     ];
     assert_eq!(v1_rows, expected);
-    assert_eq!(v3_rows, expected);
-    assert_eq!(v3_opt_rows, expected);
+    assert_eq!(scandal_rows, expected);
 
     // COUNT(*) over UNNEST must count unnested elements (5), never parent file rows (4).
-    let count_sql =
-        format!("SELECT count(*)::BIGINT FROM (SELECT UNNEST(items) FROM '{path_str}')");
-    let run_count = |mode: crate::ScanEngineMode| -> Result<i64> {
-        crate::set_scan_mode(mode);
+    let run_count = |source: &str| -> Result<i64> {
+        let count_sql = format!("SELECT count(*)::BIGINT FROM (SELECT UNNEST(items) FROM {source})");
         let conn = database_connection();
         let result = conn.query(&count_sql)?;
         let mut out = Vec::new();
@@ -984,9 +995,9 @@ fn test_vortex_scan_v3_opt_unnest_matches_v1_and_v3() -> Result<()> {
         assert_eq!(out.len(), 1);
         Ok(out[0])
     };
-    assert_eq!(run_count(crate::ScanEngineMode::V1)?, 5);
-    assert_eq!(run_count(crate::ScanEngineMode::V3)?, 5);
-    assert_eq!(run_count(crate::ScanEngineMode::V3Opt)?, 5);
+    crate::set_scan_mode(crate::ScanEngineMode::V1);
+    assert_eq!(run_count(&format!("'{path_str}'"))?, 5);
+    assert_eq!(run_count(&format!("scandal_vortex('{path_str}')"))?, 5);
 
     // Single-parent-row 5-element list + LIMIT regression check: `cardinality()` must never report
     // `Cardinality::Exact(1)` (`max_cardinality = 1`) on an unnest scan.
@@ -998,13 +1009,16 @@ fn test_vortex_scan_v3_opt_unnest_matches_v1_and_v3() -> Result<()> {
     )?;
     let one_row_file = RUNTIME.block_on(write_single_column_vortex_file("items", one_row_items));
     let one_row_path = one_row_file.path().to_string_lossy().to_string();
-    let run_one_row = |mode: crate::ScanEngineMode, limit: Option<usize>| -> Result<Vec<i64>> {
-        crate::set_scan_mode(mode);
+    let run_one_row = |use_scandal: bool, limit: Option<usize>| -> Result<Vec<i64>> {
+        crate::set_scan_mode(crate::ScanEngineMode::V1);
         let conn = database_connection();
         let lim = limit.map_or_else(String::new, |n| format!(" LIMIT {n}"));
-        let q = format!(
-            "SELECT u FROM (SELECT UNNEST(items) AS u FROM '{one_row_path}' ORDER BY u){lim}"
-        );
+        let source = if use_scandal {
+            format!("scandal_vortex('{one_row_path}')")
+        } else {
+            format!("'{one_row_path}'")
+        };
+        let q = format!("SELECT u FROM (SELECT UNNEST(items) AS u FROM {source} ORDER BY u){lim}");
         let result = conn.query(&q)?;
         let mut vals = Vec::new();
         for chunk in result {
@@ -1013,32 +1027,17 @@ fn test_vortex_scan_v3_opt_unnest_matches_v1_and_v3() -> Result<()> {
         }
         Ok(vals)
     };
-    assert_eq!(
-        run_one_row(crate::ScanEngineMode::V1, None)?,
-        vec![10, 20, 30, 40, 50]
-    );
-    assert_eq!(
-        run_one_row(crate::ScanEngineMode::V3Opt, None)?,
-        vec![10, 20, 30, 40, 50]
-    );
-    assert_eq!(
-        run_one_row(crate::ScanEngineMode::V1, Some(3))?,
-        vec![10, 20, 30]
-    );
-    assert_eq!(
-        run_one_row(crate::ScanEngineMode::V3Opt, Some(3))?,
-        vec![10, 20, 30]
-    );
-    assert_eq!(run_one_row(crate::ScanEngineMode::V1, Some(1))?, vec![10]);
-    assert_eq!(
-        run_one_row(crate::ScanEngineMode::V3Opt, Some(1))?,
-        vec![10]
-    );
+    assert_eq!(run_one_row(false, None)?, vec![10, 20, 30, 40, 50]);
+    assert_eq!(run_one_row(true, None)?, vec![10, 20, 30, 40, 50]);
+    assert_eq!(run_one_row(false, Some(3))?, vec![10, 20, 30]);
+    assert_eq!(run_one_row(true, Some(3))?, vec![10, 20, 30]);
+    assert_eq!(run_one_row(false, Some(1))?, vec![10]);
+    assert_eq!(run_one_row(true, Some(1))?, vec![10]);
     Ok(())
 }
 
 #[test]
-fn test_vortex_scan_v3_opt_unnest_struct_subfields_and_filters() -> Result<()> {
+fn test_scandal_vortex_unnest_struct_subfields_and_filters() -> Result<()> {
     let ids = PrimitiveArray::from_iter([100i64, 200, 300, 400]);
     let ship_years = PrimitiveArray::from_iter([1994i64, 1995, 1996, 1994]);
     let min_qtys = PrimitiveArray::from_iter([5i64, 15, 2, 10]);
@@ -1114,53 +1113,54 @@ fn test_vortex_scan_v3_opt_unnest_struct_subfields_and_filters() -> Result<()> {
         Ok(out)
     };
 
+    let scandal_src = format!("scandal_vortex('{path_str}')");
+    let v1_src = format!("'{path_str}'");
+
     // 1. Struct subfield pruning + filter-only parent column (`projection_ids` non-empty, like tpch-nested Q1/Q6).
-    let subfield_sql = format!(
-        "SELECT id, (u.qty * u.price)::BIGINT AS rev \
-         FROM (SELECT id, ship_year, unnest(items) AS u FROM '{path_str}') \
-         WHERE ship_year <= 1996 \
-         ORDER BY id, rev"
-    );
+    let subfield_sql = |src: &str| {
+        format!(
+            "SELECT id, (u.qty * u.price)::BIGINT AS rev \
+             FROM (SELECT id, ship_year, unnest(items) AS u FROM {src}) \
+             WHERE ship_year <= 1996 \
+             ORDER BY id, rev"
+        )
+    };
     let expected_subfields = vec![(100, 30), (100, 60), (300, 9), (300, 40), (300, 80)];
     assert_eq!(
-        run_pairs(crate::ScanEngineMode::V1, &subfield_sql)?,
+        run_pairs(crate::ScanEngineMode::V1, &subfield_sql(&v1_src))?,
         expected_subfields
     );
     assert_eq!(
-        run_pairs(crate::ScanEngineMode::V3, &subfield_sql)?,
+        run_pairs(crate::ScanEngineMode::V1, &subfield_sql(&scandal_src))?,
         expected_subfields
     );
-    assert_eq!(
-        run_pairs(crate::ScanEngineMode::V3Opt, &subfield_sql)?,
-        expected_subfields
-    );
-    let explain_subfields = explain_in_mode(crate::ScanEngineMode::V3Opt, &subfield_sql)?;
+    let explain_subfields =
+        explain_in_mode(crate::ScanEngineMode::V1, &subfield_sql(&scandal_src))?;
     assert!(
         !explain_subfields.contains("╭─ Unnest") && explain_subfields.contains("Unnest: items"),
-        "expected pushed struct unnest in V3Opt EXPLAIN: {explain_subfields}"
+        "expected pushed struct unnest in scandal_vortex EXPLAIN: {explain_subfields}"
     );
 
     // 2. Pure element filter pushed into `UnnestSpec::element_filter` (eliminating DuckDB Filter too).
-    let elem_filter_sql = format!(
-        "SELECT (u.qty * u.discount)::BIGINT AS disc_qty \
-         FROM (SELECT ship_year, unnest(items) AS u FROM '{path_str}') \
-         WHERE ship_year >= 1994 AND u.qty < 24 AND u.discount BETWEEN 5 AND 7 \
-         ORDER BY disc_qty"
-    );
+    let elem_filter_sql = |src: &str| {
+        format!(
+            "SELECT (u.qty * u.discount)::BIGINT AS disc_qty \
+             FROM (SELECT ship_year, unnest(items) AS u FROM {src}) \
+             WHERE ship_year >= 1994 AND u.qty < 24 AND u.discount BETWEEN 5 AND 7 \
+             ORDER BY disc_qty"
+        )
+    };
     let expected_elem = vec![6, 40, 60, 140];
     assert_eq!(
-        run_col(crate::ScanEngineMode::V1, &elem_filter_sql)?,
+        run_col(crate::ScanEngineMode::V1, &elem_filter_sql(&v1_src))?,
         expected_elem
     );
     assert_eq!(
-        run_col(crate::ScanEngineMode::V3, &elem_filter_sql)?,
+        run_col(crate::ScanEngineMode::V1, &elem_filter_sql(&scandal_src))?,
         expected_elem
     );
-    assert_eq!(
-        run_col(crate::ScanEngineMode::V3Opt, &elem_filter_sql)?,
-        expected_elem
-    );
-    let explain_elem = explain_in_mode(crate::ScanEngineMode::V3Opt, &elem_filter_sql)?;
+    let explain_elem =
+        explain_in_mode(crate::ScanEngineMode::V1, &elem_filter_sql(&scandal_src))?;
     assert!(
         !explain_elem.contains("╭─ Unnest")
             && !explain_elem.contains("╭─ Filter")
@@ -1169,45 +1169,45 @@ fn test_vortex_scan_v3_opt_unnest_struct_subfields_and_filters() -> Result<()> {
     );
 
     // 3. Mixed parent + element filter (`UnnestSpec::post_filter`) + residual DuckDB filter (`substr`).
-    let post_filter_sql = format!(
-        "SELECT id, u.qty \
-         FROM (SELECT id, min_qty, unnest(items) AS u FROM '{path_str}') \
-         WHERE u.qty > min_qty AND substr(u.comment, 1, 2) = 'ok' \
-         ORDER BY id, u.qty"
-    );
+    let post_filter_sql = |src: &str| {
+        format!(
+            "SELECT id, u.qty \
+             FROM (SELECT id, min_qty, unnest(items) AS u FROM {src}) \
+             WHERE u.qty > min_qty AND substr(u.comment, 1, 2) = 'ok' \
+             ORDER BY id, u.qty"
+        )
+    };
     let expected_post = vec![(100, 10), (100, 30), (300, 20)];
     assert_eq!(
-        run_pairs(crate::ScanEngineMode::V1, &post_filter_sql)?,
+        run_pairs(crate::ScanEngineMode::V1, &post_filter_sql(&v1_src))?,
         expected_post
     );
     assert_eq!(
-        run_pairs(crate::ScanEngineMode::V3, &post_filter_sql)?,
+        run_pairs(crate::ScanEngineMode::V1, &post_filter_sql(&scandal_src))?,
         expected_post
     );
-    assert_eq!(
-        run_pairs(crate::ScanEngineMode::V3Opt, &post_filter_sql)?,
-        expected_post
-    );
-    let explain_post = explain_in_mode(crate::ScanEngineMode::V3Opt, &post_filter_sql)?;
+    let explain_post =
+        explain_in_mode(crate::ScanEngineMode::V1, &post_filter_sql(&scandal_src))?;
     assert!(
         !explain_post.contains("╭─ Unnest") && explain_post.contains("Unnest Post Filters"),
         "expected mixed parent+element filter in Unnest Post Filters: {explain_post}"
     );
 
     // 4. COUNT(*) over struct-list UNNEST (0 projected element subfields).
-    let struct_count_sql = format!(
-        "SELECT count(*)::BIGINT FROM '{path_str}', UNNEST(items) AS t(u) WHERE ship_year <= 1996"
-    );
+    let struct_count_sql = |src: &str| {
+        format!(
+            "SELECT count(*)::BIGINT FROM {src}, UNNEST(items) AS t(u) WHERE ship_year <= 1996"
+        )
+    };
     assert_eq!(
-        run_col(crate::ScanEngineMode::V1, &struct_count_sql)?,
+        run_col(crate::ScanEngineMode::V1, &struct_count_sql(&v1_src))?,
         vec![5]
     );
     assert_eq!(
-        run_col(crate::ScanEngineMode::V3, &struct_count_sql)?,
-        vec![5]
-    );
-    assert_eq!(
-        run_col(crate::ScanEngineMode::V3Opt, &struct_count_sql)?,
+        run_col(
+            crate::ScanEngineMode::V1,
+            &struct_count_sql(&scandal_src)
+        )?,
         vec![5]
     );
 
