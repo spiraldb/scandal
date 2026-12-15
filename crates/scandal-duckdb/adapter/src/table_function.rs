@@ -45,6 +45,7 @@ use vortex::error::vortex_err;
 use vortex::expr::BoundExpression;
 use vortex::expr::Expression;
 use vortex::expr::and_collect;
+#[cfg(feature = "_extension")]
 use vortex::expr::col;
 use vortex::expr::get_item;
 use vortex::expr::lit;
@@ -529,11 +530,7 @@ pub(crate) fn init_scan_with_projection(
                     } => {
                         let column: usize = projection_id.as_();
                         let field = &bind_data.columns[column];
-                        let expr = field
-                            .projection_expr
-                            .clone()
-                            .unwrap_or_else(|| col(field.name.as_str()));
-                        let bound = optimize_and_bind(expr, &bind_data.dtype)?;
+                        let bound = optimize_and_bind(field.expression(), &bind_data.dtype)?;
                         let func = aggregate.to_vortex_fn(bound.dtype());
                         agg_reqs.push(AggRequest::expr(bound, func));
                     }
@@ -806,7 +803,7 @@ fn aggregate_table_filters(
     for (scan_index, filter) in input.table_filters() {
         let column_id: usize = input.column_id(scan_index).as_();
         let field = bind_data.columns.get(column_id)?;
-        let column = col(field.name.as_str());
+        let column = field.expression();
         let expr = try_from_table_filter(filter, &column, &bind_data.dtype)
             .ok()
             .flatten()?;
@@ -903,7 +900,11 @@ pub fn to_string(bind_data: &BindState, map: &mut DuckdbStringMapRef) {
                     aggregate,
                 } => {
                     let projection_id: usize = projection_id.as_();
-                    format!("{aggregate}({})", bind_data.columns[projection_id].name)
+                    let field = &bind_data.columns[projection_id];
+                    match &field.projection_expr {
+                        Some(expr) => format!("{aggregate}({expr})"),
+                        None => format!("{aggregate}({})", field.name),
+                    }
                 }
                 ColumnAggregate::CountStar => "count(*)".to_string(),
             })
@@ -1029,13 +1030,14 @@ pub fn deserialize(
         let column: usize = column.as_();
         let expr = Expression::from_proto(expr, &bind_data.session)?;
         let dtype = expr.return_dtype(&bind_data.dtype)?;
-        let (Some(field), Some(logical_type)) = (
-            bind_data.columns.get_mut(column),
-            types.get(column).copied(),
-        ) else {
+        let Some(field) = bind_data.columns.get_mut(column) else {
             vortex_bail!("pushed projection {column} is out of range");
         };
-        field.logical_type = logical_type.to_owned();
+        field.logical_type = match types.get(column).copied() {
+            Some(lt) => lt.to_owned(),
+            None if types.is_empty() => LogicalType::try_from(&dtype)?,
+            None => vortex_bail!("pushed projection {column} is out of range"),
+        };
         field.dtype = dtype;
         field.projection_expr = Some(expr);
     }

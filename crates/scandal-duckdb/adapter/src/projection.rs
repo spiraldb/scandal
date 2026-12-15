@@ -13,6 +13,7 @@ use vortex::expr::BoundExpression;
 use vortex::expr::Expression;
 use vortex::expr::and_collect;
 use vortex::expr::col;
+#[cfg(test)]
 use vortex::expr::get_item;
 use vortex::expr::lit;
 use vortex::expr::pack;
@@ -54,8 +55,16 @@ pub struct DuckdbField {
     pub logical_type: LogicalType,
     pub dtype: DType,
     /// Expression to use instead of get_item(col, root()), e.g. len(col).
-    /// It does not include column name so it's just "len" and not "len(col)"
     pub projection_expr: Option<Expression>,
+}
+
+impl DuckdbField {
+    /// The value DuckDB sees in this slot, including for late table filters.
+    pub(crate) fn expression(&self) -> Expression {
+        self.projection_expr
+            .clone()
+            .unwrap_or_else(|| col(self.name.as_str()))
+    }
 }
 
 pub struct Projection {
@@ -127,16 +136,8 @@ impl Projection {
             // with (0..column_fields.len()) range.
             is_star &= column_id == real_column_count;
 
-            // Example: if we SELECT len(str), we can't use root() as we try to
-            // pushdown scalar functions.
-            let expr = match &column_field.projection_expr {
-                None => get_item(name, root()),
-                Some(func) => {
-                    is_star = false;
-                    func.clone()
-                }
-            };
-            exprs.push((name, expr));
+            is_star &= column_field.projection_expr.is_none();
+            exprs.push((name, column_field.expression()));
             real_column_count += 1;
         }
         // Duckdb can request less columns than there are in table i.e. [0, 1] with
@@ -173,14 +174,8 @@ impl Projection {
             }
             let projection_id: usize = projection_id.as_();
             let field = &fields[projection_id];
-            let expr = match &field.projection_expr {
-                None => get_item(field.name.as_str(), root()),
-                Some(func) => {
-                    has_columns_with_expr = true;
-                    func.clone()
-                }
-            };
-            exprs.push((field.name.as_str(), expr));
+            has_columns_with_expr |= field.projection_expr.is_some();
+            exprs.push((field.name.as_str(), field.expression()));
         }
         let projection = if has_columns_with_expr {
             pack(exprs, false.into())
@@ -257,8 +252,8 @@ impl Filter {
                     }
                     continue;
                 }
-                let name = &column_fields.get(col_idx).vortex_expect("exists").name;
-                filters.collect_table_filter(ex, &col(name.as_str()), dtype)?;
+                let field = column_fields.get(col_idx).vortex_expect("exists");
+                filters.collect_table_filter(ex, &field.expression(), dtype)?;
             }
         }
 
