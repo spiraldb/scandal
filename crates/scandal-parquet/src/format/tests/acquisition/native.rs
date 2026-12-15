@@ -12,7 +12,7 @@ use parquet::arrow::ArrowWriter;
 use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData, ParquetMetaDataReader};
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet::schema::types::ColumnPath;
-use scandal::format::{ScanRequirements, ZoneGrain};
+use scandal::format::ScanRequirements;
 use scandal::io::{IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
 use scandal::kernel::ObjectLatencyProfile;
 use scandal::operator::scan::{
@@ -356,14 +356,10 @@ fn dynamic_rebind_and_ranking_use_only_the_decoded_key_partition() -> VortexResu
         assert_eq!(scan.telemetry().dynamic_zones_pruned, value);
     }
     let key = bound::col("a", dtype.clone());
-    let upper = MetadataRequest::Bound(ValueBound {
+    let _upper = MetadataRequest::Bound(ValueBound {
         input: key.clone(),
         upper: true,
     });
-    let values = plan
-        .zone_aggregates(&[upper], ZoneGrain::Finest)
-        .ok_or_else(|| vortex_err!("missing native table"))?;
-    assert_eq!(values.zone_row_counts.as_slice(), &[40, 40, 40]);
     let scan = Scan::builder_with_scheduler(
         Arc::clone(&plan),
         ScanRequest::project_columns(dtype, None, payload)?,
@@ -536,7 +532,7 @@ fn rank_clipped_pages_from_open_without_materializing_key() -> VortexResult<()> 
     assert!(hints[2..].iter().all(Option::is_none));
 
     // An unchanged field can still have a different physical ordinal.
-    let remapped = Plan::Struct {
+    let _remapped = Plan::Struct {
         row_count: *row_count,
         fields: Arc::new(RemapFieldSource::new(
             Arc::clone(fields),
@@ -547,12 +543,6 @@ fn rank_clipped_pages_from_open_without_materializing_key() -> VortexResult<()> 
                 .to_vec(),
         )?),
     };
-    let remapped_key = MetadataRequest::Bound(ValueBound::top_field(dtype, FieldId(0), true)?);
-    let answers = remapped
-        .zone_aggregates(&[remapped_key], ZoneGrain::Finest)
-        .ok_or_else(|| vortex_err!("missing remapped column"))?;
-    assert!(answers.fine);
-    assert_eq!(answers.zone_row_counts.as_slice(), &[10, 30, 30, 10]);
     let observed = Arc::new(RankingFields {
         fields: Arc::clone(fields),
         requests: AtomicUsize::new(0),

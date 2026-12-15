@@ -3236,18 +3236,19 @@ async fn shared_scandal_runtime_fair_spill_pool_tracks_live_bytes_and_returns_to
     ctx.register_table("facts_pq", Arc::new(prov_pq))
         .map_err(|e| vortex_err!("{e}"))?;
 
-    // The Vortex provider retains zone-map segments across executions.
-    // Count those aliases for exactly the lifetime of the registered table.
+    // The Vortex provider retains any free zone-map segments already inside
+    // the footer tail across executions (0 bytes when absent or declined),
+    // counted for the lifetime of the registered table.
     settle("registration").await?;
     let registered = runtime.budget().resident_bytes();
-    assert!(registered > 0 && registered < vx_len as usize);
-    let check_registration = || {
+    assert!(registered < vx_len as usize);
+    let check_ledgers = |expected: usize| {
         assert_eq!(runtime.budget().active_bytes(), 0);
-        assert_eq!(runtime.budget().total_bytes(), registered);
-        assert_eq!(accountant.reserved_bytes(), registered);
-        assert_eq!(pool.reserved(), registered);
+        assert_eq!(runtime.budget().total_bytes(), expected);
+        assert_eq!(accountant.reserved_bytes(), expected);
+        assert_eq!(pool.reserved(), expected);
     };
-    check_registration();
+    check_ledgers(registered);
     pool_tracker.scan_peak.store(registered, Ordering::Release);
 
     let sql_q1 = "SELECT region_id, COUNT(*), SUM(amount) FROM facts_vx WHERE active AND id >= 500 GROUP BY region_id ORDER BY region_id";
@@ -3346,7 +3347,9 @@ async fn shared_scandal_runtime_fair_spill_pool_tracks_live_bytes_and_returns_to
     drop(inexact_limit_batches);
 
     settle("query output release").await?;
-    check_registration();
+    let retained = runtime.budget().resident_bytes();
+    assert!(retained > 0 && retained < vx_len as usize);
+    check_ledgers(retained);
     drop(
         ctx.deregister_table("facts_vx")
             .map_err(|e| vortex_err!("{e}"))?,

@@ -57,8 +57,6 @@ impl ProbeBuild {
                 preload_deletes: true,
                 // Only inherit spans when both expansions preserve physical positions.
                 row_address,
-                // The probe skips by the key's finest zones.
-                finest_zones: vec![key],
                 ..ScanRequirements::default()
             })
             .for_expansion(self.probe_source.vortex_session());
@@ -70,58 +68,38 @@ impl ProbeBuild {
         // File-local probes do not need table offsets. Rebase table
         // summaries only when the snapshot establishes those offsets.
         let mut ctx = ExecutionCtx::new(self.probe_source.vortex_session().clone());
-        let (files, table_spans) = if row_address {
-            let parts = pump
-                .drive_open(table.expand_parts(&expansion, &mut io, 1))
+        let files = if row_address {
+            pump.drive_open(table.expand_parts(&expansion, &mut io, 1))
                 .await
-                .map_err(vortex_to_df_err)?;
-            let files = parts
+                .map_err(vortex_to_df_err)?
                 .into_iter()
-                .map(|part| (part.plan, Some(part.parent_row_range)))
-                .collect::<Vec<_>>();
-            (
-                files,
-                ZoneKeySpan::<K>::for_plan(table, key, self.sort_order, &mut ctx),
-            )
+                .map(|part| part.plan)
+                .collect::<Vec<_>>()
         } else {
-            let plans = pump
-                .drive_open(table.expand_file_plans(&expansion, &mut io, 1))
+            pump.drive_open(table.expand_file_plans(&expansion, &mut io, 1))
                 .await
-                .map_err(vortex_to_df_err)?;
-            (plans.into_iter().map(|plan| (plan, None)).collect(), None)
+                .map_err(vortex_to_df_err)?
         };
         let splits = splits.div_ceil(files.len().max(1)).max(1);
         let mut probes = Vec::new();
-        for (file, rows) in files {
+        for file in files {
             let plan = pump
                 .drive_open(file.expand_files(&expansion, &mut io, 1))
                 .await
                 .map_err(vortex_to_df_err)?;
-            // Compaction can rebase the file's coordinates. Prefer final
-            // plan spans and inherit only from a matching physical domain.
-            let count = plan.row_domain().exact_rows();
-            let spans = ZoneKeySpan::<K>::for_plan(&plan, key, self.sort_order, &mut ctx)
-                .or_else(|| {
-                    if expansion.requires_positions()
-                        && !Arc::ptr_eq(&plan, &file)
-                        && count.is_some()
-                        && file.row_domain().exact_rows() == count
-                    {
-                        ZoneKeySpan::<K>::for_plan(&file, key, self.sort_order, &mut ctx)
-                    } else {
-                        None
-                    }
-                })
-                .or_else(|| {
-                    table_spans
-                        .as_ref()
-                        .zip(rows)
-                        .filter(|(_, rows)| count == Some(rows.end - rows.start))
-                        .map(|(spans, rows)| slice_and_rebase_spans(spans, rows))
-                });
             // Resolve any remaining explicit delete wrappers above deferred sequences.
             let plan = pump
                 .drive_open(plan.preload_deletes(&mut io))
+                .await
+                .map_err(vortex_to_df_err)?;
+            let spans = pump
+                .drive_open(ZoneKeySpan::<K>::read_for_plan(
+                    &plan,
+                    key,
+                    self.sort_order,
+                    &mut io,
+                    &mut ctx,
+                ))
                 .await
                 .map_err(vortex_to_df_err)?;
             probes.extend(self.split_probes(

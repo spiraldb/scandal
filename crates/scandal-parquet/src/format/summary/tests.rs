@@ -9,7 +9,7 @@ use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::file::metadata::ParquetMetaDataReader;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet::schema::types::ColumnPath;
-use scandal::format::{Directory, ZoneGrain};
+use scandal::format::Directory;
 use scandal::io::{IoLimits, IoScheduler, ObjectId};
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{ScanOrder, ScanWorkerProgress};
@@ -90,7 +90,6 @@ fn write_file(batch: RecordBatch, props: WriterProperties) -> VortexResult<Parqu
         row_count: batch.num_rows() as u64,
         session,
         page_indexes: PageIndexes::All,
-        zone_answers: Arc::default(),
     })
 }
 
@@ -145,14 +144,11 @@ fn a_single_descendants_nulls_do_not_count_null_structs() -> VortexResult<()> {
         Some(2)
     );
     assert_eq!(ask(&file, 0, null_count()), None);
-    let requests = [MetadataRequest::top_field(
+    let _requests = [MetadataRequest::top_field(
         file.dtype(),
         FieldId(0),
         null_count(),
     )?];
-    for grain in [ZoneGrain::Finest, ZoneGrain::Reorderable] {
-        assert!(file.zone_aggregates(&requests, grain).is_none());
-    }
     Ok(())
 }
 
@@ -178,7 +174,6 @@ fn reordered_footer_folds_without_reads_but_widening_requires_data() -> VortexRe
     let file = directory.resolve_file(Arc::clone(&physical))?;
     let a = AggRequest::top_field(&table, FieldId(1), max())?;
     let b = AggRequest::top_field(&table, FieldId(0), max())?;
-    let grain = ZoneGrain::Reorderable;
     assert!(file.has_membership_index(FieldId(1)));
     assert!(!file.has_membership_index(FieldId(0)));
     assert_eq!(
@@ -204,11 +199,6 @@ fn reordered_footer_folds_without_reads_but_widening_requires_data() -> VortexRe
         file.value_bound(&ValueBound::top_field(&table, FieldId(0), true)?),
         None
     );
-    let requests = &[MetadataRequest::Exact(a.clone())];
-    assert!(
-        file.zone_aggregates(requests, grain)
-            .is_some_and(|zones| zones.covers(requests, 6))
-    );
     let nullable_parent =
         Directory::resolving(table.as_nullable()).resolve_file(Arc::clone(&physical))?;
     assert_eq!(nullable_parent.exact_summary(&a), None);
@@ -220,14 +210,7 @@ fn reordered_footer_folds_without_reads_but_widening_requires_data() -> VortexRe
         AggRequest::top_field(physical.dtype(), FieldId(1), max())?,
     ] {
         assert_eq!(file.exact_summary(&changed), None);
-        assert_eq!(
-            file.ranking_hint(&MetadataRequest::Exact(changed.clone()), 3),
-            None
-        );
-        assert!(
-            file.zone_aggregates(&[MetadataRequest::Exact(changed)], grain)
-                .is_none()
-        );
+        assert_eq!(file.ranking_hint(&MetadataRequest::Exact(changed), 3), None);
     }
 
     let layout = directory.opened(physical).into_snapshot()?;

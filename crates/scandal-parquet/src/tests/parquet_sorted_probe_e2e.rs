@@ -233,20 +233,22 @@ fn open_with_spans<K: ProbeKey>(
                 verify_within_zones: false,
                 fine_zones: true,
             }),
-            finest_zones: vec![key_col],
             ..ScanRequirements::default()
         },
     );
     let request = request.for_expansion(EvidenceEvaluator::default_session());
     let (planned, plan_io) =
         drive_sans_io(&scheduler, file_bytes, file.expand(&request, &mut node_io))?;
-    let mut ctx = ExecutionCtx::new(EvidenceEvaluator::default_session().clone());
-    let spans = ZoneKeySpan::<K>::for_plan(&planned, key_col, order, &mut ctx);
-    // The plan answers the key's zones; expanding it again reads nothing.
     let (plan, _) = drive_sans_io(
         &scheduler,
         file_bytes,
         planned.expand_files(&request, &mut node_io, 1),
+    )?;
+    let mut ctx = ExecutionCtx::new(EvidenceEvaluator::default_session().clone());
+    let (spans, _) = drive_sans_io(
+        &scheduler,
+        file_bytes,
+        ZoneKeySpan::<K>::read_for_plan(&plan, key_col, order, &mut node_io, &mut ctx),
     )?;
     let sorted_probe = SortedProbe::open(
         plan,

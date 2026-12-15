@@ -42,7 +42,7 @@ pub(super) async fn check_opened(
         session.clone(),
     )
     .await?;
-    assert_eq!(node.zone_segments().len(), 2);
+    assert_eq!(node.zone_segments().len(), 0);
 
     // The best surviving key zone [32768, 40960) crosses a physical
     // chunk cut at 36864. Its two halves must remain one ranked span.
@@ -251,7 +251,20 @@ impl ScanRun<'_> {
         let scope = self.scheduler.scope();
         let mut session = scope.session();
         let mut io = IoCx::new(&scope, &mut session);
-        let (plan, _) = node.plan_scan(self.object, &params, &mut io).await?;
+        let mut fut = std::pin::pin!(node.plan_scan(self.object, &params, &mut io));
+        let waker = futures::task::noop_waker();
+        let mut cx = std::task::Context::from_waker(&waker);
+        let (plan, _) = loop {
+            match fut.as_mut().poll(&mut cx) {
+                std::task::Poll::Ready(res) => break res?,
+                std::task::Poll::Pending => {
+                    assert!(
+                        self.driver.drive_sync(&self.scheduler, 16) > 0,
+                        "open_plan stalled with no pending I/O"
+                    );
+                }
+            }
+        };
         Ok(plan)
     }
 }

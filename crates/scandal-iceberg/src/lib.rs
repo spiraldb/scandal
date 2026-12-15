@@ -25,12 +25,12 @@ mod tests {
     use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
     use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
-    use scandal::format::{IndexProbeCounters, ScanHints, ScanRequirements, ZonePruningCounters};
+    use scandal::format::{IndexProbeCounters, ScanHints, ZonePruningCounters};
     use scandal::io::{IoLimits, IoRequest, IoScheduler, ObjectIdentity};
     use scandal::operator::scan::ScanRequest;
     use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
     use scandal::plan::{
-        DecodeCx, DeleteSource, FieldId, IoCx, LazyNode, LeafNode, Plan, ReadBuffers, RowSet, bound,
+        DecodeCx, DeleteSource, IoCx, LazyNode, LeafNode, Plan, ReadBuffers, RowSet, bound,
     };
 
     use super::{
@@ -227,7 +227,6 @@ mod tests {
                 request: &'a scandal::format::ExpansionRequest,
                 _io: &'a mut IoCx<'_>,
             ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
-                assert_eq!(request.requirements().finest_zones, [FieldId(0)]);
                 assert_eq!(request.hints().expected_workers, 7);
                 if let Some(probes) = request.index_probes() {
                     probes.record_probe();
@@ -263,10 +262,6 @@ mod tests {
         let probes = Arc::new(IndexProbeCounters::default());
         let pruned = Arc::new(ZonePruningCounters::default());
         let request = ScanRequest::new(Some(filter), scandal::plan::Emit::project_all(&dtype))
-            .with_requirements(ScanRequirements {
-                finest_zones: vec![FieldId(0)],
-                ..ScanRequirements::default()
-            })
             .with_hints(ScanHints {
                 expected_workers: 7,
                 ..ScanHints::default()

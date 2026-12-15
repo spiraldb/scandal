@@ -739,7 +739,6 @@ async fn bench_sorted_probe_parquet(
                                 verify_within_zones: false,
                                 fine_zones: true,
                             }),
-                            finest_zones: vec![FieldId(0)],
                             ..ScanRequirements::default()
                         })
                         .for_expansion(session);
