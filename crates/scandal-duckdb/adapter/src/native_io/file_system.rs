@@ -13,6 +13,8 @@ use parking_lot::Mutex;
 use scandal::io::ByteRead;
 use scandal::io::PhysicalReadResult;
 use scandal::io::{ObjectId, ObjectIdentity, ObjectRevision};
+use vortex::array::memory::MemorySessionExt;
+use vortex::buffer::BufferMut;
 use vortex::error::VortexResult;
 use vortex::error::vortex_bail;
 use vortex::session::VortexSession;
@@ -20,6 +22,7 @@ use vortex_utils::aliases::hash_map::HashMap;
 
 use super::NATIVE_IO_STATS;
 use super::ObjectReader;
+use super::read_resolved;
 use super::read_with;
 use crate::cpp;
 use crate::duckdb::check_vx_error;
@@ -205,11 +208,24 @@ impl DuckDbFileSystem {
         shared: &SharedLocalFsFile,
         read: ByteRead,
     ) -> VortexResult<PhysicalReadResult> {
-        let result = read_with(
-            &self.session,
+        let result = read_resolved(
             read,
             || shared.0.size(),
-            |buffer, offset| shared.0.read(buffer, offset),
+            |offset, len, alignment| {
+                let mut buffer = BufferMut::<u8>::with_capacity_aligned_in(
+                    len,
+                    alignment,
+                    self.session.allocator(),
+                );
+                let dst = &mut buffer.spare_capacity_mut()[..len];
+                // SAFETY: SharedLocalFsFile guarantees exact local positional reads.
+                // Publish the writable bytes only after DuckDB confirms success.
+                unsafe {
+                    shared.0.read_at(dst.as_mut_ptr().cast(), len, offset)?;
+                    buffer.set_len(len);
+                }
+                Ok(buffer)
+            },
         );
         if result.is_err() {
             self.evict_local_on_err(object_id, shared as *const SharedLocalFsFile);
@@ -223,11 +239,13 @@ impl DuckDbFileSystem {
         file: FsFile,
         read: ByteRead,
     ) -> VortexResult<PhysicalReadResult> {
+        // Keep initialized storage for third-party filesystems, which return no byte count.
         let result = read_with(
             &self.session,
             read,
             || file.size(),
-            |buffer, offset| file.read(buffer, offset),
+            // SAFETY: the slice is writable for the duration of this synchronous call.
+            |buffer, offset| unsafe { file.read_at(buffer.as_mut_ptr(), buffer.len(), offset) },
         );
         if result.is_ok() {
             self.give_back_exclusive(object_id, file);
@@ -356,23 +374,34 @@ impl FsFile {
     fn size(&self) -> VortexResult<u64> {
         let mut error: cpp::duckdb_vx_error = ptr::null_mut();
         let mut size: cpp::idx_t = 0;
-        let _state = unsafe { cpp::duckdb_vx_fs_size(self.0, &raw mut size, &raw mut error) };
+        let state = unsafe { cpp::duckdb_vx_fs_size(self.0, &raw mut size, &raw mut error) };
         unsafe { check_vx_error(error) }?;
+        if state != cpp::duckdb_state::DuckDBSuccess {
+            vortex_bail!("DuckDB could not determine file size");
+        }
         Ok(size)
     }
 
-    fn read(&self, buffer: &mut [u8], offset: u64) -> VortexResult<()> {
-        let mut error: cpp::duckdb_vx_error = ptr::null_mut();
-        let _state = unsafe {
+    /// # Safety
+    /// The caller must provide exclusive access to `len` writable bytes until the read returns.
+    unsafe fn read_at(&self, dst: *mut u8, len: usize, offset: u64) -> VortexResult<()> {
+        let mut error = ptr::null_mut();
+        // SAFETY: the handle is live and the caller provides the destination.
+        let state = unsafe {
             cpp::duckdb_vx_fs_read(
                 self.0,
-                buffer.as_mut_ptr().cast(),
-                buffer.len() as cpp::idx_t,
+                dst.cast(),
+                len as cpp::idx_t,
                 offset,
                 &raw mut error,
             )
         };
-        unsafe { check_vx_error(error) }
+        // TryWrap can fail without allocating an error message.
+        unsafe { check_vx_error(error) }?;
+        if state != cpp::duckdb_state::DuckDBSuccess {
+            vortex_bail!("DuckDB failed to read {len} bytes at offset {offset}");
+        }
+        Ok(())
     }
 }
 

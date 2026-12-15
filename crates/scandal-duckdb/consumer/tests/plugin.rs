@@ -207,6 +207,13 @@ fn native_reader_rejects_unenforceable_identities_on_a_readable_path() -> Vortex
     let conn = db.connect()?;
     let sql = |kind| format!("SELECT payload FROM catalog_seed('{kind}') WHERE id = 0");
     assert_eq!(values(&conn, &sql("path"))?, [17]);
+    // The catalog still promises one byte. A failed positional read must
+    // report an error and leave the connection usable for the next scan.
+    let seed = dir.path().join("seed.bin");
+    fs::write(&seed, [])?;
+    assert!(conn.query(&sql("path")).is_err());
+    fs::write(&seed, [29])?;
+    assert_eq!(values(&conn, &sql("path"))?, [29]);
     for kind in ["immutable", "validated", "scoped"] {
         let err = conn.query(&sql(kind)).expect_err("identity was ignored");
         assert!(
