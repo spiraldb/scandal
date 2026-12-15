@@ -6,6 +6,7 @@
 use crate::budget::segment_budget::InputProgressGuard;
 use crate::sync::CallbackPanicGuard;
 use parking_lot::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use vortex_error::VortexError;
 
@@ -61,6 +62,43 @@ pub(in crate::scan) enum ResultDelivery {
     ScalarPartials(Arc<PartialWindow>),
 }
 
+/// Coordinates the first batch of a ranked scan with an unset dynamic threshold
+/// so one pioneer worker emits batch 0 before peers greedily read N× morsels.
+#[derive(Default)]
+pub(in crate::scan) struct InitialTopkGate(AtomicUsize);
+
+impl InitialTopkGate {
+    const UNCLAIMED: usize = 0;
+    const RELEASED: usize = usize::MAX;
+
+    pub(in crate::scan) fn try_enter(&self, worker_index: usize) -> bool {
+        let tag = worker_index.saturating_add(1);
+        debug_assert_ne!(tag, Self::RELEASED);
+        let cur = self.0.load(Ordering::Acquire);
+        if cur == Self::RELEASED || cur == tag {
+            return true;
+        }
+        if cur == Self::UNCLAIMED {
+            return self
+                .0
+                .compare_exchange(Self::UNCLAIMED, tag, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok();
+        }
+        false
+    }
+
+    pub(in crate::scan) fn release(&self) -> bool {
+        self.0.swap(Self::RELEASED, Ordering::AcqRel) != Self::RELEASED
+    }
+
+    pub(in crate::scan) fn abandon(&self, worker_index: usize) -> bool {
+        let tag = worker_index.saturating_add(1);
+        self.0
+            .compare_exchange(tag, Self::UNCLAIMED, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+}
+
 pub(in crate::scan) struct SharedScan {
     pub(in crate::scan) delivery: ResultDelivery,
     pub(in crate::scan) frontier: Arc<Frontier>,
@@ -69,6 +107,7 @@ pub(in crate::scan) struct SharedScan {
     pub(in crate::scan) io_scope: Arc<IoScope>,
     pub(in crate::scan) bindings: Arc<ComputeBindings>,
     pub(in crate::scan) telemetry: Arc<SharedScanTelemetry>,
+    pub(in crate::scan) topk_gate: InitialTopkGate,
     stop_reason: OnceLock<Mutex<ScanStopReason>>,
     deferred: Mutex<Weak<DeferredInputProgressGuard>>,
     pub(in crate::scan) options: ScanOptions,
@@ -260,6 +299,7 @@ impl SharedScan {
                 session: request.session().clone(),
             }),
             telemetry: Arc::new(SharedScanTelemetry::new()),
+            topk_gate: InitialTopkGate::default(),
             stop_reason: OnceLock::new(),
             deferred: Mutex::default(),
             options,

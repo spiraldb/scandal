@@ -126,6 +126,9 @@ impl Drop for WorkerRegistration {
     fn drop(&mut self) {
         let _callbacks = CallbackPanicGuard::enter();
         self.deque.clear();
+        if self.shared_scan.topk_gate.abandon(self.index) {
+            self.steal_pool.notify_all();
+        }
         self.shared_scan.retire(Departure::Worker(&self.deque));
     }
 }

@@ -625,3 +625,250 @@ fn billion_indexed_positions_start_with_and_without_a_pending_threshold() -> Vor
     }
     Ok(())
 }
+
+#[test]
+fn topk_pioneer_gates_peers_and_skips_pre_batch_lookahead_until_first_bound() -> VortexResult<()> {
+    let dtype = DType::Struct(
+        StructFields::new(
+            FieldNames::from(["x"]),
+            vec![DType::Primitive(PType::I64, Nullability::NonNullable)],
+        ),
+        Nullability::NonNullable,
+    );
+    let key = col("x").bind(&dtype)?;
+    let mut leaves = Vec::with_capacity(4);
+    let mut decodes = Vec::with_capacity(4);
+    for i in 0..4_i64 {
+        let (leaf, _, decode_count, _) =
+            TrackingLeaf::new(PrimitiveArray::from_iter([i, i, i, i]).into_array());
+        decodes.push(decode_count);
+        let st = Arc::new(Plan::Struct {
+            row_count: 4,
+            fields: Arc::new(VecFieldSource {
+                dtype: dtype.clone(),
+                cols: vec![leaf],
+            }),
+        });
+        let zones = Arc::new(FixedI64ZoneSource {
+            zones: vec![Some(ZoneStats {
+                min: Some(Scalar::from(i)),
+                max: Some(Scalar::from(i)),
+                null_count: Some(0),
+                nan_count: Some(0),
+                is_exact: true,
+            })],
+        });
+        leaves.push(Arc::new(Plan::zoned(st, zones)));
+    }
+    let input = Plan::from_partitions(dtype.clone(), leaves);
+    let bound: Arc<parking_lot::Mutex<Option<vortex_array::scalar::ScalarValue>>> =
+        Arc::new(parking_lot::Mutex::new(None));
+    let reader = Arc::clone(&bound);
+    let predicate = crate::plan::dynamic(
+        crate::plan::CompareOperator::Lt,
+        move || reader.lock().clone(),
+        DType::Primitive(PType::I64, Nullability::NonNullable),
+        true,
+        col("x"),
+    )
+    .bind(&dtype)?;
+    let request = ScanProgram::compile(
+        &dtype,
+        Some(predicate),
+        ColMask::from_indices(vec![FieldId(0)]),
+    )?;
+    let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
+    let scan = Scan::builder_with_scheduler(
+        input,
+        ScanRequest::from_program(Arc::new(request)),
+        scheduler,
+        ScanOrder::Unordered,
+    )?
+    .with_subtree_ranking(SubtreeRanking::descending(key).with_min_zone_rows(1))
+    .with_expected_workers(4)
+    .start();
+
+    let mut w0 = scan.worker();
+    let mut w1 = scan.worker();
+    let mut w2 = scan.worker();
+    let mut w3 = scan.worker();
+
+    // Worker 0 claims the pioneer slot and emits the highest-ranked partition
+    // without staging pre-batch lookahead for a second partition.
+    let mut batch0 = None;
+    for _ in 0..8 {
+        match w0.step_inline()? {
+            ScanWorkerProgress::Batch(arr) => {
+                batch0 = Some(arr);
+                break;
+            }
+            ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => continue,
+            ScanWorkerProgress::Compute(_) | ScanWorkerProgress::Done => {
+                unreachable!("unexpected inline progress on pioneer")
+            }
+        }
+    }
+    assert!(batch0.is_some(), "pioneer must emit batch 0");
+    assert_eq!(
+        decodes
+            .iter()
+            .map(|d| d.load(Ordering::Relaxed))
+            .sum::<usize>(),
+        1,
+        "pioneer must decode only 1 partition before returning batch 0"
+    );
+
+    // Once batch 0 is emitted, the gate releases and peers prune against the new bound.
+    *bound.lock() = Some(vortex_array::scalar::ScalarValue::from(0_i64));
+    for w in [&mut w1, &mut w2, &mut w3, &mut w0] {
+        while !matches!(w.step_inline()?, ScanWorkerProgress::Done) {}
+    }
+    assert_eq!(
+        decodes
+            .iter()
+            .map(|d| d.load(Ordering::Relaxed))
+            .sum::<usize>(),
+        1,
+        "remaining partitions must be pruned by the updated Top-K bound"
+    );
+    Ok(())
+}
+
+#[test]
+fn topk_pioneer_gate_blocks_peers_while_pioneer_is_active_and_recovers_on_drop() -> VortexResult<()>
+{
+    let dtype = DType::Struct(
+        StructFields::new(
+            FieldNames::from(["x"]),
+            vec![DType::Primitive(PType::I64, Nullability::NonNullable)],
+        ),
+        Nullability::NonNullable,
+    );
+    let source = Arc::new_cyclic(|owner| RankedSource {
+        owner: owner.clone(),
+        count: 4,
+        dtype: dtype.clone(),
+        positions: AtomicUsize::default(),
+        complete: true,
+        scored: AtomicUsize::default(),
+        built: AtomicUsize::default(),
+        files: false,
+    });
+    let input = Arc::new(Plan::zoned(
+        Plan::from_partition_source(source.clone()),
+        Arc::new(VirtualZones::default()),
+    ));
+    let key = col("x").bind(&dtype)?;
+    let predicate = crate::plan::dynamic(
+        crate::plan::CompareOperator::Gt,
+        || None,
+        DType::Primitive(PType::I64, Nullability::NonNullable),
+        true,
+        col("x"),
+    )
+    .bind(&dtype)?;
+    let request = ScanProgram::compile(
+        &dtype,
+        Some(predicate),
+        ColMask::from_indices(vec![FieldId(0)]),
+    )?;
+    let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
+    let scan = Scan::builder_with_scheduler(
+        input,
+        ScanRequest::from_program(Arc::new(request)),
+        scheduler,
+        ScanOrder::Unordered,
+    )?
+    .with_subtree_ranking(SubtreeRanking::descending(key).with_min_zone_rows(1))
+    .with_expected_workers(2)
+    .start();
+
+    let mut w0 = scan.worker();
+    let mut w1 = scan.worker();
+
+    // w0 claims pioneer via step() (holding ReadyCompute without emitting batch 0 yet).
+    let step0 = w0.step()?;
+    assert!(matches!(step0, ScanWorkerProgress::Compute(_)));
+    assert!(matches!(w1.step_inline()?, ScanWorkerProgress::Blocked(_)));
+    assert_eq!(source.built.load(Ordering::Relaxed), 0);
+
+    // Complete w0's compute so it doesn't fail on drop, then drop w0 before polling for Batch.
+    if let ScanWorkerProgress::Compute(work) = step0 {
+        w0.complete(work.execute()?)?;
+    }
+    drop(w0);
+    let mut w1_emitted = false;
+    for _ in 0..8 {
+        if matches!(w1.step_inline()?, ScanWorkerProgress::Batch(_)) {
+            w1_emitted = true;
+            break;
+        }
+    }
+    assert!(w1_emitted, "peer must proceed after w0 drops");
+    Ok(())
+}
+
+#[test]
+fn topk_pioneer_gate_parks_peer_when_pioneer_holds_ready_deque_task() -> VortexResult<()> {
+    let dtype = DType::Struct(
+        StructFields::new(
+            FieldNames::from(["x"]),
+            vec![DType::Primitive(PType::I64, Nullability::NonNullable)],
+        ),
+        Nullability::NonNullable,
+    );
+    let mut parts = Vec::with_capacity(2);
+    for i in 0..2_i64 {
+        let (leaf, _, _, _) = TrackingLeaf::new(PrimitiveArray::from_iter([i]).into_array());
+        let st = Arc::new(Plan::Struct {
+            row_count: 1,
+            fields: Arc::new(VecFieldSource {
+                dtype: dtype.clone(),
+                cols: vec![leaf],
+            }),
+        });
+        parts.push(Arc::new(Plan::zoned(st, Arc::new(VirtualZones::default()))));
+    }
+    let input = Plan::from_partitions(dtype.clone(), parts);
+    let key = col("x").bind(&dtype)?;
+    let predicate = crate::plan::dynamic(
+        crate::plan::CompareOperator::Gt,
+        || None,
+        DType::Primitive(PType::I64, Nullability::NonNullable),
+        true,
+        col("x"),
+    )
+    .bind(&dtype)?;
+    let request = ScanProgram::compile(
+        &dtype,
+        Some(predicate),
+        ColMask::from_indices(vec![FieldId(0)]),
+    )?;
+    let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
+    let scan = Scan::builder_with_scheduler(
+        input,
+        ScanRequest::from_program(Arc::new(request)),
+        scheduler,
+        ScanOrder::Unordered,
+    )?
+    .with_subtree_ranking(SubtreeRanking::descending(key).with_min_zone_rows(1))
+    .with_expected_workers(2)
+    .start();
+
+    let mut w0 = scan.worker();
+    let mut w1 = scan.worker();
+
+    // w0 claims pioneer and stages ready work into its deque (frontier exhausted,
+    // steal_pool has ready work). w1 must park in Blocked rather than spinning
+    // on ready_peer or returning premature Done.
+    let step0 = w0.step()?;
+    assert!(matches!(step0, ScanWorkerProgress::Compute(_)));
+    assert!(
+        matches!(w1.step_inline()?, ScanWorkerProgress::Blocked(_)),
+        "peer must park in Blocked rather than spinning on ready_peer or returning premature Done"
+    );
+    if let ScanWorkerProgress::Compute(work) = step0 {
+        w0.complete(work.execute()?)?;
+    }
+    Ok(())
+}

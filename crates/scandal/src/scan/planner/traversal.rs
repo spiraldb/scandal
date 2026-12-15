@@ -97,9 +97,8 @@ impl Planner {
 
     // An unset dynamic comparison snapshots to TRUE. Reuse the planner's
     // snapshot so a prebound comparison keeps normal lookahead.
-    fn awaiting_initial_bound(&self) -> bool {
+    pub(in crate::scan) fn has_unset_dynamic_bound(&self) -> bool {
         matches!(self.request.program().emit(), Emit::Project(_))
-            && self.updates.iter().any(Option::is_none)
             && self.proofs.iter().flatten().any(|proof| {
                 proof
                     .snap_eval
@@ -108,5 +107,9 @@ impl Planner {
                     .and_then(|value| value.value())
                     == Some(true)
             })
+    }
+
+    fn awaiting_initial_bound(&self) -> bool {
+        self.updates.iter().any(Option::is_none) && self.has_unset_dynamic_bound()
     }
 }

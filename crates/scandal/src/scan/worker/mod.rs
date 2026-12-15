@@ -1069,6 +1069,9 @@ impl ScanWorker {
         }
         self.stats.batches_emitted += 1;
         self.stats.rows_emitted = self.stats.rows_emitted.saturating_add(batch.len() as u64);
+        if self.subtree_ranking.is_some() && self.registration.topk_gate.release() {
+            self.registration.steal_pool.notify_all();
+        }
         self.flush_telemetry();
         Ok(Some(batch))
     }
@@ -1116,13 +1119,17 @@ impl ScanWorker {
     }
 
     /// Refills and flushes the next lookahead I/O wave right before returning an output batch when
-    /// no background wave is currently in flight (skipping row-limit scans or pure in-memory
-    /// zero-I/O mocks), overlapping next-chunk reads with downstream CPU even on dynamic-filter scans.
+    /// no background wave is currently in flight (skipping row-limit scans, unset dynamic bounds,
+    /// or pure in-memory zero-I/O mocks), overlapping next-chunk reads with downstream CPU.
     fn stage_pre_batch_lookahead(&mut self) -> VortexResult<()> {
         if self.partial_window().is_some()
             || self.registration.cancelled()
             || self.registration.output.is_done()
             || self.registration.output.has_row_limit()
+            || (self.subtree_ranking.is_some() && {
+                self.refresh_all_dynamic_proofs();
+                self.planner.has_unset_dynamic_bound()
+            })
             || (!self.scheduling.saw_payload
                 && !self.registration.frontier.has_discovery()
                 && !self.registration.frontier.has_lazy_prefix()
@@ -1158,6 +1165,35 @@ impl ScanWorker {
     /// can use [Self::drive] for context reuse and I/O kicks.
     pub fn step_inline(&mut self) -> VortexResult<ScanWorkerProgress> {
         self.drive_inline(1, &mut crate::scan::InlineExecutor, ReadyCompute::execute)
+    }
+
+    fn topk_pioneer_blocked(&mut self) -> bool {
+        if self.subtree_ranking.is_none()
+            || self.registration.output.order_buffer().is_some()
+            || !self.planner.has_unset_dynamic_bound()
+        {
+            return false;
+        }
+        self.refresh_all_dynamic_proofs();
+        if !self.planner.has_unset_dynamic_bound() {
+            if self.registration.topk_gate.release() {
+                self.registration.steal_pool.notify_all();
+            }
+            return false;
+        }
+        self.registration.peers() > 1
+            && !self
+                .registration
+                .topk_gate
+                .try_enter(self.registration.index)
+    }
+
+    fn release_topk_pioneer_on_done(&self) {
+        if self.subtree_ranking.is_some()
+            && self.registration.topk_gate.abandon(self.registration.index)
+        {
+            self.registration.steal_pool.notify_all();
+        }
     }
 
     fn drive_inline(
@@ -1254,15 +1290,19 @@ impl ScanWorker {
                 return Ok(ReadyStep::Report(ScanWorkerProgress::Batch(batch)));
             }
             if self.registration.output.is_done() {
+                self.release_topk_pioneer_on_done();
                 self.abort_early();
                 return Ok(ReadyStep::Report(ScanWorkerProgress::Done));
             }
 
+            let pioneer_blocked = self.topk_pioneer_blocked();
+
             // 3. If idle locally, steal already-ready in-RAM work (`UnlockIo` > `EmitBatch` >
             //    completed `PendingMorselReads`) from peer deques BEFORE bisect-stealing unstarted
             //    `PartitionRun` chunks — draining `SegmentBudget` RAM and eliminating stragglers.
-            if (self.slots.iter().all(WorkerTask::is_pending)
-                && !self.registration.deque.has_any_ready())
+            if !pioneer_blocked
+                && (self.slots.iter().all(WorkerTask::is_pending)
+                    && !self.registration.deque.has_any_ready())
                 && let Some(stolen) = self
                     .registration
                     .steal_pool
@@ -1314,7 +1354,11 @@ impl ScanWorker {
             //    overlap) and flush ONCE so `IoScheduler` coalesces the entire wave.
             //    Publish resolved demand promptly whenever `io_dirty` is set, coalescing
             //    what is already available without waiting for unrelated `UnlockIo` compute.
-            let admitted = self.advance_subtrees(&mut fuel)?;
+            let admitted = if pioneer_blocked {
+                false
+            } else {
+                self.advance_subtrees(&mut fuel)?
+            };
             let flushed = self.flush_io_if_dirty();
             if self.scheduling.stop_reason == Some(super::SchedulingStopReason::PublishReads) {
                 return Ok(ReadyStep::Report(ScanWorkerProgress::Yield));
@@ -1359,10 +1403,11 @@ impl ScanWorker {
 
             // A short, nonblocking probe is enough while local work exists.
             // Sleeping requires a stable check of *every* victim and its epoch.
-            if self
-                .registration
-                .steal_pool
-                .ready_peer(&self.registration.deque, &mut self.steal_victim_hint)
+            if !pioneer_blocked
+                && self
+                    .registration
+                    .steal_pool
+                    .ready_peer(&self.registration.deque, &mut self.steal_victim_hint)
             {
                 continue;
             }
@@ -1387,18 +1432,24 @@ impl ScanWorker {
                         }
                         continue;
                     }
-                    OrderedStep::Done => return Ok(ReadyStep::Report(ScanWorkerProgress::Done)),
+                    OrderedStep::Done => {
+                        self.release_topk_pioneer_on_done();
+                        return Ok(ReadyStep::Report(ScanWorkerProgress::Done));
+                    }
                 }
             }
 
             if !self.registration.needs_input() {
+                self.release_topk_pioneer_on_done();
                 self.abort_early();
                 return Ok(ReadyStep::Report(ScanWorkerProgress::Done));
             }
-            if self.registration.steal_pool.total_len() == 0
+            if !pioneer_blocked
+                && self.registration.steal_pool.total_len() == 0
                 && self.registration.frontier.is_exhausted()
                 && !steal_waiter.has_advanced()
             {
+                self.release_topk_pioneer_on_done();
                 return Ok(ReadyStep::Report(ScanWorkerProgress::Done));
             }
             let wake_waiter = self.wake_queue.waiter_at(wake_epoch);
