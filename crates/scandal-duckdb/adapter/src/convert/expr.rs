@@ -432,6 +432,11 @@ pub(super) fn try_from_bound_expression_with_col_sub(
         }
         return Ok(and_collect(children));
     }
+    if value.is_optional_filter()
+        && let Some(filter) = super::join_filter::bind(value, col_sub)
+    {
+        return Ok(Some(filter));
+    }
     let expr = try_from_expression_inner(
         value,
         ConvertCtx {

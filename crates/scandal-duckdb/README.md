@@ -24,6 +24,12 @@ the first file's metadata for the schema. Each execution scans one directory of 
 per-file plans. DuckDB workers open files as needed and share work across files. HTTP
 and S3 paths use DuckDB's filesystem and need `httpfs`.
 
+The generic table scans can apply DuckDB hash joins’ optional prefix range filters
+to direct integer columns. A bitmap miss can reject a row or an entire zone whose
+key interval has no matches. DuckDB still checks the join. The separate
+`read_vortex` multi-file driver evaluates optional join filters, including Bloom
+filters, on exported chunks.
+
 The remote Parquet and Vortex registrations opt into
 `TableScan::with_remote_footer_reuse`. The binding query can use the first
 file's parsed metadata directly. A later single-file bind validates the

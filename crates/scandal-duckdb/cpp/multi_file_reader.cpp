@@ -4,6 +4,7 @@
 #include "multi_file_reader.hpp"
 #include "error.hpp"
 #include "table_function.h"
+#include "join_filter.hpp"
 #include "vortex_duckdb.h"
 #include "file_system.h"
 #include "vortex.h"
@@ -11,10 +12,7 @@
 #include "duckdb/execution/operator/scan/physical_table_scan.hpp"
 #include "duckdb/parallel/task_scheduler.hpp"
 #include "duckdb/planner/expression/bound_conjunction_expression.hpp"
-#include "duckdb/planner/expression/bound_function_expression.hpp"
-#include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
-#include "duckdb/planner/filter/table_filter_functions.hpp"
 #include "duckdb/storage/table/column_segment.hpp"
 
 unique_ptr<FunctionData> VortexBindData::Copy() const {
@@ -293,33 +291,25 @@ bool VortexBaseReader::TryInitializeScan(ClientContext &,
     return duckdb_reader_try_initialize_scan(ffi_local, ffi_file_ptr);
 }
 
-/// Collects the selectivity-optional filters of `expr`, at its root or under an AND. A hash join
-/// pushes its bloom and prefix range filters into the scan as these.
-static void
-CollectJoinFilters(const Expression &expr, const LogicalType &type, vector<unique_ptr<Expression>> &out) {
-    if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
-        expr.Cast<BoundFunctionExpression>().Function().GetName() ==
-            SelectivityOptionalFilterScalarFun::NAME) {
-        const auto &args = expr.Cast<BoundFunctionExpression>().GetChildren();
-        if (args.size() == 1 && args[0]->GetExpressionClass() == ExpressionClass::BOUND_REF &&
-            args[0]->Cast<BoundReferenceExpression>().Index() == 0 && args[0]->GetReturnType() == type) {
-            out.push_back(expr.Copy());
-        }
-        return;
-    }
+// read_vortex uses DuckDB's multi-file driver. Evaluate its optional join filters
+// directly on exported chunks. Only AND children can be applied independently.
+static void AddJoinFilters(ClientContext &context, const Expression &expr, idx_t column,
+                           const LogicalType &type, vector<VortexJoinFilter> &out) {
     if (expr.GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
         for (const auto &child : expr.Cast<BoundConjunctionExpression>().GetChildren()) {
-            CollectJoinFilters(*child, type, out);
+            AddJoinFilters(context, *child, column, type, out);
+        }
+    } else if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+        auto &fn = expr.Cast<BoundFunctionExpression>();
+        if (fn.Function().GetName() == SelectivityOptionalFilterScalarFun::NAME && fn.BindInfo() &&
+            DirectJoinKey(fn, type)) {
+            auto filter = make_uniq<ExpressionFilter>(expr.Copy());
+            auto state = TableFilterState::Initialize(context, *filter);
+            out.push_back(VortexJoinFilter {column, std::move(filter), std::move(state)});
         }
     }
 }
 
-/// The join filters of `reader`'s single-column filters on columns the reader exports as they are.
-///
-/// Vortex prunes and filters with what it can express, and skips an optional filter it cannot,
-/// such as a bloom or prefix range filter. Evaluating these on each chunk, as DuckDB's Parquet
-/// reader does, drops rows the join would discard. A filter Vortex already applied keeps every
-/// row, so DuckDB pauses it.
 static vector<VortexJoinFilter> InitializeJoinFilters(ClientContext &context,
                                                       const BaseFileReader &reader,
                                                       const vector<optional_idx> &exported) {
@@ -349,26 +339,11 @@ static vector<VortexJoinFilter> InitializeJoinFilters(ClientContext &context,
         if (!expression_filter.column_indexes.empty()) {
             continue;
         }
-        vector<unique_ptr<Expression>> join_filters;
         const auto &type = reader.columns[field].type;
         if (local.HasType() && local.GetScanType() != type) {
             continue;
         }
-        CollectJoinFilters(*expression_filter.expr, type, join_filters);
-        if (join_filters.empty()) {
-            continue;
-        }
-        unique_ptr<Expression> expr;
-        if (join_filters.size() == 1) {
-            expr = std::move(join_filters[0]);
-        } else {
-            auto conjunction = make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_AND);
-            conjunction->GetChildrenMutable() = std::move(join_filters);
-            expr = std::move(conjunction);
-        }
-        auto owned = make_uniq<ExpressionFilter>(std::move(expr));
-        auto state = TableFilterState::Initialize(context, *owned);
-        result.push_back(VortexJoinFilter {column, std::move(owned), std::move(state)});
+        AddJoinFilters(context, *expression_filter.expr, column, type, result);
     }
     return result;
 }
