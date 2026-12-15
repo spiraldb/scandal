@@ -21,7 +21,7 @@ impl ScanWorker {
     // Match the bound input by name and type, not by request ordinal. A bare
     // root, nested access or references to multiple physical fields make
     // the price of one column misleading.
-    fn preview_field(expr: &BoundExpression, dtype: &DType) -> Option<FieldId> {
+    pub(super) fn preview_field(expr: &BoundExpression, dtype: &DType) -> Option<FieldId> {
         fn visit(expr: &BoundExpression, dtype: &DType, field: &mut Option<FieldId>) -> Option<()> {
             if expr.is_root() {
                 return None;

@@ -23,6 +23,11 @@ use super::{
     decode_column_plan, narrow_active_rows, subset_positional_mask,
 };
 
+#[cfg(test)]
+thread_local! {
+    pub(in crate::scan) static RETAINED_DICT_EVALS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(crate) fn plan_is_rowgroup_granular(plan: &Plan) -> bool {
     match plan {
         Plan::Leaf(l) => l.prefers_full_span_eval(),
@@ -145,8 +150,10 @@ pub(crate) fn cache_remaining_filter_cols(
     }
 }
 
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn eval_conjunct_mask(
     conjunct: &CompiledConjunct,
+    static_values: Option<&CanonicalSlots>,
     cols: &[(FieldId, ArrayRef)],
     len: usize,
     root_dtype: &DType,
@@ -200,7 +207,22 @@ pub(crate) fn eval_conjunct_mask(
                     .into_array(),
                     None => values,
                 };
-                let val_mask = apply_bound_rebound(eval_values, col_expr)?
+                // Narrowing changes codes but preserves dictionary values.
+                // Pin the actual values, since another plan for this field
+                // can have a different code ordering or reuse a ShareId.
+                // Preserve nulls for projections sharing the expression.
+                let evaluated = if let Some(slots) = static_values {
+                    slots.eval_or_insert_with(&eval_values, col_expr, |values| {
+                        #[cfg(test)]
+                        RETAINED_DICT_EVALS.set(RETAINED_DICT_EVALS.get() + 1);
+                        apply_bound_rebound(values.clone(), col_expr)?
+                            .execute::<BoolArray>(exec_ctx)
+                            .map(IntoArray::into_array)
+                    })?
+                } else {
+                    apply_bound_rebound(eval_values, col_expr)?
+                };
+                let val_mask = evaluated
                     .execute::<BoolArray>(exec_ctx)?
                     .to_mask_fill_null_false(exec_ctx)?;
                 if val_mask.all_false() {

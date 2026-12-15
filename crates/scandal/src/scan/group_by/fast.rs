@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use super::sums::SlotSum;
 use super::*;
 use crate::plan::{IntegerSum, SumWidth};
 use vortex_array::dtype::NativePType;
@@ -20,6 +21,7 @@ pub(super) enum FastAggKind {
     CountExpr,
     NullCount,
     Integer(IntegerOp),
+    Sum(SlotSum),
     MinF64 { skip_nans: bool },
     MaxF64 { skip_nans: bool },
     TotalMinF64,
@@ -39,6 +41,9 @@ impl FastAggKind {
         }
         if req.func.as_opt::<IntegerSum>() == Some(&SumWidth::Wrapping) {
             return Some(Self::Integer(IntegerOp::WrappingSum));
+        }
+        if let Some(sum) = SlotSum::classify(req, input_dtype) {
+            return Some(Self::Sum(sum));
         }
         if let Some(opts) = req.func.as_opt::<Min>() {
             return match input_dtype {
@@ -135,6 +140,12 @@ impl Slots<'_> {
                 }
                 let vals: Vec<u64> = active_slots.iter().map(|&s| counts[s]).collect();
                 Ok(PrimitiveArray::from_iter(vals).into_array())
+            }
+            FastAggKind::Sum(sum) => {
+                let prim = input_arr
+                    .ok_or_else(|| vortex_err!("missing sum input"))?
+                    .execute::<PrimitiveArray>(ctx)?;
+                self.sum(*sum, &prim, out_dt, ctx)
             }
             FastAggKind::Integer(operation) => {
                 let prim = input_arr

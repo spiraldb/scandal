@@ -11,7 +11,8 @@ use crate::compile::{
     CompiledConjunct, DictPushdownCompiler, DictPushdownEligibility, IneligibleReason, ScanProgram,
 };
 use crate::plan::{
-    AsyncLeafNode, Field, FieldId, FieldMask, FieldMaskOps, FieldPath, Plan, RowSet, ShareId,
+    AsyncLeafNode, ColMask, Field, FieldId, FieldMask, FieldMaskOps, FieldPath, LeafNode, Plan,
+    RowSet, ShareId,
 };
 use crate::scan::compute::{
     ComputeSnapshot, MorselExecution, ReadGoal, peel_dict_plan, resolve_path_in_plan,
@@ -99,7 +100,9 @@ impl Evaluation {
 }
 
 impl ComputeSnapshot {
-    /// Use dictionary values only when the exact input isn't already decoded.
+    /// Schedule separate values and codes reads only for an undecoded input.
+    /// A retained dictionary evaluates later predicates over its shared
+    /// values while keeping the survivor codes in their current coordinates.
     /// Code and ancestor nullability govern which expressions can run on values.
     pub(in crate::scan) fn dictionary_input(
         &self,
@@ -167,5 +170,44 @@ impl ComputeSnapshot {
         } else {
             Ok(None)
         }
+    }
+}
+
+impl MorselExecution {
+    /// Advisory only. A resident plan describes a field, not its buffers.
+    /// Avoid opening a child or inspecting parent validity on the issuer.
+    pub(in crate::scan) fn resident_leaves(
+        &self,
+        columns: &ColMask,
+        mut accept: impl FnMut(&dyn LeafNode) -> bool,
+    ) -> bool {
+        let Plan::Struct { fields, row_count } = self.morsel.plan.as_ref() else {
+            return false;
+        };
+        if fields.dtype().is_nullable() || columns.is_empty() {
+            return false;
+        }
+        let mut check = |id| {
+            matches!(fields.resident_field_plan(id).as_deref(),
+                Some(Plan::Leaf(leaf)) if leaf.row_count() == *row_count && accept(leaf.as_ref()))
+        };
+        if let Some(ids) = columns.indices() {
+            return ids.iter().copied().all(check);
+        }
+        let Some(schema) = fields.dtype().as_struct_fields_opt() else {
+            return false;
+        };
+        if let Some(masks) = columns.field_masks() {
+            return masks.iter().all(|mask| {
+                let (FieldMask::Exact(path) | FieldMask::Prefix(path)) = mask else {
+                    return false;
+                };
+                let [Field::Name(name)] = path.parts() else {
+                    return false;
+                };
+                schema.find(name).is_some_and(|idx| check(FieldId(idx)))
+            });
+        }
+        (0..schema.nfields()).all(|idx| check(FieldId(idx)))
     }
 }

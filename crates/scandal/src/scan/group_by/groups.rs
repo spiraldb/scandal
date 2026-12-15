@@ -74,7 +74,18 @@ impl Slots<'_> {
                 .as_ref()
                 .map(|expr| eval_expr_preserving_encoding(batch, expr))
                 .transpose()?;
-            let column = if let Some(kind) = FastAggKind::classify(req, &req.input_dtype()) {
+            let kind = FastAggKind::classify(req, &req.input_dtype());
+            // Vortex groups SumV2 by contiguous valid runs, but Mean uses
+            // masked lanes. Keep those distinct reduction orders for nulls.
+            let masked_float = match (&kind, &input) {
+                (Some(FastAggKind::Sum(_)), Some(arr)) if arr.dtype().is_float() => {
+                    !arr.validity()?.execute_mask(arr.len(), ctx)?.all_true()
+                }
+                _ => false,
+            };
+            let column = if let Some(kind) = kind
+                && !masked_float
+            {
                 self.accumulate(&kind, input, &output_dtype(req)?, ctx)?
             } else {
                 let input = input.ok_or_else(|| vortex_err!("missing aggregate input"))?;
@@ -144,4 +155,70 @@ pub(super) fn singleton_groups(
         cols.push(col);
     }
     Ok(StructArray::try_new(names, cols, n, Validity::NonNullable)?.into_array())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vortex_array::aggregate_fn::combined::PairOptions;
+    use vortex_array::aggregate_fn::fns::mean::Mean;
+    use vortex_array::aggregate_fn::fns::sum_v2::SumV2;
+    use vortex_array::aggregate_fn::{AggregateFnVTableExt, NumericalAggregateOpts};
+    use vortex_expr::root;
+    use vortex_session::VortexSession;
+
+    #[test]
+    fn float_partials_match_vortex_group_order_across_lane_boundaries() -> VortexResult<()> {
+        let mut ctx = ExecutionCtx::new(VortexSession::empty());
+        let skip = NumericalAggregateOpts { skip_nans: true };
+        let include = NumericalAggregateOpts::include_nans();
+        for n in [15usize, 16, 17, 65] {
+            let rows: Vec<_> = (0..n).flat_map(|_| [1u32, 4]).collect();
+            let counts = [0, n as u64, 0, 0, n as u64];
+            let slots = Slots {
+                rows: &rows,
+                counts: &counts,
+                active: &[1, 4],
+            };
+            for masked in [false, true] {
+                // The first three values cancel differently under a left
+                // fold and a tree reduction. A skipped NaN keeps its lane.
+                let input = PrimitiveArray::from_option_iter((0..n).flat_map(|i| {
+                    let value = match i {
+                        0 => 1e30,
+                        1 => 1.0,
+                        2 => -1e30,
+                        7 => f64::NAN,
+                        _ => 1.0,
+                    };
+                    [Some(value), (!(masked && i == 3)).then_some(-value)]
+                }))
+                .into_array();
+                let expr = root().bind(input.dtype())?;
+                let keys = PrimitiveArray::from_iter([1u32, 4]).into_array();
+                let reqs = [
+                    AggRequest::expr(expr.clone(), SumV2.bind(skip)),
+                    AggRequest::expr(expr.clone(), Mean::combined().bind(PairOptions(skip, skip))),
+                    AggRequest::expr(expr, Mean::combined().bind(PairOptions(skip, include))),
+                ];
+                let actual = slots
+                    .aggregate(&input, keys, &reqs, &mut ctx)?
+                    .execute::<StructArray>(&mut ctx)?;
+                let groups = GroupLists::new(&slots).gather(input, &mut ctx)?;
+                for (i, req) in reqs.iter().enumerate() {
+                    let expected = aggregate_lists(req, groups.clone(), &mut ctx)?;
+                    for group in 0..2 {
+                        assert_eq!(
+                            actual
+                                .unmasked_field(i + 1)
+                                .execute_scalar(group, &mut ctx)?,
+                            expected.execute_scalar(group, &mut ctx)?,
+                            "n={n}, masked={masked}, {req:?}"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }

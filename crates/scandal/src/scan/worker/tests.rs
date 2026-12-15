@@ -6651,7 +6651,9 @@ mod preclaim;
 mod proof_compute;
 mod pulls;
 mod ranked;
+mod resident_fields;
 mod retirement;
+mod shared_dictionary;
 
 mod list_access;
 mod pruned_pages;

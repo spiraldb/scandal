@@ -103,9 +103,26 @@ impl ScanWorker {
         wave: &mut FieldWave,
     ) -> VortexResult<()> {
         self.refresh_all_dynamic_proofs();
+        // A packed leaf has no child plans. Any wrapping zones and indexes
+        // were handled during subtree expansion, even for struct dtypes.
+        if matches!(execution.morsel.plan.as_ref(), Plan::Leaf(_)) {
+            return Ok(());
+        }
         let generation = self.bound_generation(c_idx);
         let conjunct = &self.planner.request.program().conjuncts[c_idx];
         let path = conjunct.single_path_expr.as_ref().map(|(path, _)| path);
+        // A plain, already described child has no path index or zones.
+        // This only declines optional evidence. Exact evaluation still
+        // binds the physical field and parent validity on compute.
+        if let Some(path) = path
+            && path.parts().len() == 1
+            && let Plan::Struct { fields, row_count } = execution.morsel.plan.as_ref()
+            && let Some(id) = Self::preview_field(&conjunct.eval, fields.dtype())
+            && let Some(Plan::Leaf(leaf)) = fields.resident_field_plan(id).as_deref()
+            && leaf.row_count() == *row_count
+        {
+            return Ok(());
+        }
         let key = (
             c_idx,
             path.cloned().unwrap_or_else(FieldPath::root),
