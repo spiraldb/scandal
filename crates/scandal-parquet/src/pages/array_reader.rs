@@ -1151,6 +1151,42 @@ fn drive_array_reader_over_bitmap(
         .iter()
         .map(|c| usize::try_from(c.end - c.start).unwrap_or(0))
         .sum();
+    let total_selected =
+        usize::try_from(rows.len()).map_err(|e| vortex_err!("RowSet::Bitmap len overflow: {e}"))?;
+
+    let is_byte_array = matches!(
+        descr.physical_type(),
+        PhysicalType::BYTE_ARRAY | PhysicalType::FIXED_LEN_BYTE_ARRAY
+    );
+    let sparse_byte_array = is_byte_array
+        && total_selected > 0
+        && total_selected.saturating_mul(4) < total_cluster_rows;
+    let sparse_primitive = !is_byte_array
+        && total_selected > 0
+        && total_selected.saturating_mul(16) < total_cluster_rows;
+
+    if sparse_byte_array || sparse_primitive {
+        let rg_runs = PageRangePlanner::to_rg_row_runs(rows, window_range, rg_rows);
+        let span_rows = usize::try_from(
+            rg_runs
+                .last()
+                .map_or(0, |r| r.end)
+                .saturating_sub(base_row_offset),
+        )
+        .unwrap_or(total_selected);
+        let is_coarse = !(rg_runs.len() > 16 && span_rows < rg_runs.len().saturating_mul(64));
+        if sparse_byte_array || is_coarse {
+            return drive_array_reader_direct_runs(
+                single_rg,
+                descr,
+                arrow_target,
+                base_row_offset,
+                &rg_runs,
+                total_selected,
+            );
+        }
+    }
+
     let mut array_reader =
         build_leaf_array_reader(single_rg, descr, arrow_target, total_cluster_rows.max(1))?;
     let mut row_cursor = base_row_offset;
@@ -1306,6 +1342,24 @@ fn drive_array_reader_over_runs(
         }
     }
 
+    drive_array_reader_direct_runs(
+        single_rg,
+        descr,
+        arrow_target,
+        base_row_offset,
+        rg_runs,
+        total_selected,
+    )
+}
+
+fn drive_array_reader_direct_runs(
+    single_rg: &SingleColumnRowGroup<'_>,
+    descr: &ColumnDescPtr,
+    arrow_target: ArrowDataType,
+    base_row_offset: u64,
+    rg_runs: &[Range<u64>],
+    total_selected: usize,
+) -> VortexResult<arrow_array::ArrayRef> {
     let mut array_reader =
         build_leaf_array_reader(single_rg, descr, arrow_target, total_selected.max(1))?;
 
@@ -1496,4 +1550,240 @@ fn build_leaf_array_reader(
         }
     };
     Ok(reader)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow_array::{ArrayRef, BinaryArray, Float64Array, Int64Array, RecordBatch, StringArray};
+    use arrow_schema::{DataType, Field, Schema};
+    use bytes::Bytes;
+    use parquet::arrow::ArrowWriter;
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    use parquet::basic::Compression;
+    use parquet::file::metadata::ParquetMetaDataReader;
+    use parquet::file::properties::WriterProperties;
+    use scandal::plan::RowSet;
+    use vortex_buffer::BitBufferMut;
+
+    use super::*;
+
+    fn build_multipage_parquet(
+        compression: Compression,
+        nullable: bool,
+        num_rows: usize,
+    ) -> VortexResult<(Bytes, RecordBatch)> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("s", DataType::Utf8, nullable),
+            Field::new("b", DataType::Binary, nullable),
+            Field::new("i", DataType::Int64, nullable),
+            Field::new("f", DataType::Float64, nullable),
+        ]));
+
+        let s_vals: Vec<Option<String>> = (0..num_rows)
+            .map(|i| {
+                if nullable && i % 7 == 0 {
+                    None
+                } else {
+                    Some(format!("row_{i:05}_payload"))
+                }
+            })
+            .collect();
+        let b_vals: Vec<Option<Vec<u8>>> = (0..num_rows)
+            .map(|i| {
+                if nullable && i % 11 == 0 {
+                    None
+                } else {
+                    Some(format!("bin_{i:05}").into_bytes())
+                }
+            })
+            .collect();
+        let i_vals: Vec<Option<i64>> = (0..num_rows)
+            .map(|i| {
+                if nullable && i % 5 == 0 {
+                    None
+                } else {
+                    Some(i64::try_from(i).unwrap_or(0) * 17 - 100)
+                }
+            })
+            .collect();
+        let f_vals: Vec<Option<f64>> = (0..num_rows)
+            .map(|i| {
+                if nullable && i % 13 == 0 {
+                    None
+                } else {
+                    Some(f64::from(u32::try_from(i).unwrap_or(0)) * 0.25)
+                }
+            })
+            .collect();
+
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(StringArray::from(s_vals)) as ArrayRef,
+                Arc::new(BinaryArray::from(
+                    b_vals.iter().map(|v| v.as_deref()).collect::<Vec<_>>(),
+                )) as ArrayRef,
+                Arc::new(Int64Array::from(i_vals)) as ArrayRef,
+                Arc::new(Float64Array::from(f_vals)) as ArrayRef,
+            ],
+        )
+        .map_err(|e| vortex_err!("RecordBatch::try_new failed: {e}"))?;
+
+        let props = WriterProperties::builder()
+            .set_compression(compression)
+            .set_data_page_row_count_limit(64)
+            .set_write_batch_size(64)
+            .build();
+
+        let mut buf = Vec::new();
+        {
+            let mut writer = ArrowWriter::try_new(&mut buf, schema, Some(props))
+                .map_err(|e| vortex_err!("ArrowWriter::try_new failed: {e}"))?;
+            writer
+                .write(&batch)
+                .map_err(|e| vortex_err!("ArrowWriter::write failed: {e}"))?;
+            writer
+                .close()
+                .map_err(|e| vortex_err!("ArrowWriter::close failed: {e}"))?;
+        }
+        Ok((Bytes::from(buf), batch))
+    }
+
+    fn make_bitmap_for_selectivity(num_rows: usize, per_mille: usize) -> RowSet {
+        let mut builder = BitBufferMut::with_capacity(num_rows);
+        for i in 0..num_rows {
+            let selected = match per_mille {
+                0 => false,
+                1000 => true,
+                _ => (i.wrapping_mul(2654435761) % 1000) < per_mille,
+            };
+            builder.append(selected);
+        }
+        let bits = builder.freeze();
+        RowSet::Bitmap {
+            base: 0,
+            mask: vortex_mask::Mask::from_buffer(bits),
+        }
+    }
+
+    #[test]
+    fn sparse_bitmap_differential_against_oracle() -> VortexResult<()> {
+        let num_rows = 1024usize;
+        let selectivities_per_mille = [0usize, 1, 10, 100, 250, 500, 999, 1000];
+        let compressions = [Compression::ZSTD(Default::default()), Compression::SNAPPY];
+
+        for compression in compressions {
+            for nullable in [false, true] {
+                let (parquet_bytes, _written) =
+                    build_multipage_parquet(compression, nullable, num_rows)?;
+                let file_len = u64::try_from(parquet_bytes.len())
+                    .map_err(|e| vortex_err!("file_len overflow: {e}"))?;
+
+                let mut reader = ParquetMetaDataReader::new()
+                    .with_page_index_policy(parquet::file::metadata::PageIndexPolicy::Required);
+                reader
+                    .try_parse(&parquet_bytes)
+                    .map_err(|e| vortex_err!("metadata parse failed: {e}"))?;
+                let meta = reader
+                    .finish()
+                    .map_err(|e| vortex_err!("metadata finish failed: {e}"))?;
+
+                let full_batch = ParquetRecordBatchReaderBuilder::try_new(parquet_bytes.clone())
+                    .map_err(|e| vortex_err!("builder failed: {e}"))?
+                    .build()
+                    .map_err(|e| vortex_err!("build failed: {e}"))?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| vortex_err!("collect failed: {e}"))?;
+                let oracle_batch =
+                    arrow_select::concat::concat_batches(&full_batch[0].schema(), &full_batch)
+                        .map_err(|e| vortex_err!("concat failed: {e}"))?;
+
+                let rg = meta.row_group(0);
+                let rg_rows = u64::try_from(rg.num_rows())
+                    .map_err(|e| vortex_err!("rg_rows overflow: {e}"))?;
+                let window_range = 0..rg_rows;
+
+                for per_mille in selectivities_per_mille {
+                    let rows = make_bitmap_for_selectivity(num_rows, per_mille);
+                    let mask_buf = rows.slice_to_mask(0..rg_rows).map_or_else(
+                        || vortex_buffer::BitBuffer::new_unset(num_rows),
+                        |m| m.to_bit_buffer(),
+                    );
+                    let arrow_mask = BooleanArray::from(BooleanBuffer::new(
+                        ArrowBuffer::from_slice_ref(mask_buf.inner().as_slice()),
+                        mask_buf.offset(),
+                        mask_buf.len(),
+                    ));
+
+                    for col_idx in 0..4 {
+                        let col_meta = rg.column(col_idx);
+                        let descr = rg.schema_descr().column(col_idx);
+                        let oracle_type = oracle_batch.schema().field(col_idx).data_type().clone();
+                        let arrow_target = match &oracle_type {
+                            DataType::Utf8 => DataType::Utf8View,
+                            DataType::Binary => DataType::BinaryView,
+                            other => other.clone(),
+                        };
+                        let sound_locs: Option<&[PageLocation]> = None;
+
+                        let (byte_start, byte_len) = col_meta.byte_range();
+                        let start_usize = usize::try_from(byte_start)
+                            .map_err(|e| vortex_err!("byte_start overflow: {e}"))?;
+                        let len_usize = usize::try_from(byte_len)
+                            .map_err(|e| vortex_err!("byte_len overflow: {e}"))?;
+                        let slice = parquet_bytes.slice(start_usize..start_usize + len_usize);
+                        let sparse_reader = Arc::new(SparseChunkReader::from_slices(
+                            file_len,
+                            &[(byte_start..(byte_start + byte_len), slice)],
+                        )?);
+                        let single_rg = SingleColumnRowGroup::try_new(
+                            sparse_reader,
+                            col_meta,
+                            &descr,
+                            file_len,
+                            rg_rows,
+                            sound_locs,
+                            0,
+                            0,
+                            rg_rows,
+                            window_range.clone(),
+                            None,
+                            None,
+                            None,
+                            None,
+                        )?;
+
+                        let actual = drive_array_reader_over_bitmap(
+                            &single_rg,
+                            &descr,
+                            arrow_target,
+                            sound_locs,
+                            0,
+                            0,
+                            rg_rows,
+                            &window_range,
+                            &rows,
+                            0,
+                            rg_rows,
+                        )?;
+                        let actual = arrow_cast::cast(actual.as_ref(), &oracle_type)
+                            .map_err(|e| vortex_err!("arrow_cast failed: {e}"))?;
+                        let expected = arrow_select::filter::filter(
+                            oracle_batch.column(col_idx).as_ref(),
+                            &arrow_mask,
+                        )
+                        .map_err(|e| vortex_err!("oracle filter failed: {e}"))?;
+                        assert_eq!(
+                            actual.as_ref(),
+                            expected.as_ref(),
+                            "mismatch for compression={compression:?}, nullable={nullable}, per_mille={per_mille}, col_idx={col_idx}"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }

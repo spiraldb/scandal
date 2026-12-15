@@ -525,7 +525,7 @@ impl ParquetPlanBuilder {
         // the anchor, nested fanout or byte budget.
         let count = projected_leaves.map_or(num_cols, <[usize]>::len);
         let mut projected_uncompressed_bytes = 0_u64;
-        let mut best_multi: Option<(i64, &[PageLocation])> = None;
+        let mut best_multi: Option<(u64, &[PageLocation])> = None;
         let mut max_col_values = rg_rows;
         for i in 0..count {
             let c = projected_leaves.map_or(i, |leaves| leaves[i]);
@@ -543,7 +543,7 @@ impl ParquetPlanBuilder {
                 if col_vals > max_col_values {
                     max_col_values = col_vals;
                 }
-                let weight = column.uncompressed_size().max(column.compressed_size());
+                let weight = column_anchor_weight(column);
                 if oi.page_locations().len() > 1
                     && best_multi.is_none_or(|(best, _)| weight > best)
                     && let Some(starts) = ParquetStatsExtractor::page_starts(oi, rg_rows)
@@ -743,5 +743,70 @@ impl ParquetIoPump {
                 ))
             }
         }
+    }
+}
+
+fn column_anchor_weight(column: &parquet::file::metadata::ColumnChunkMetaData) -> u64 {
+    use parquet::basic::{Compression, Type as PhysicalType};
+
+    let compressed = u64::try_from(column.compressed_size()).unwrap_or(0);
+    let uncompressed = u64::try_from(column.uncompressed_size()).unwrap_or(0);
+
+    let codec_factor: u64 = match column.compression() {
+        Compression::ZSTD(_) | Compression::GZIP(_) | Compression::BROTLI(_) => 8,
+        Compression::SNAPPY | Compression::LZ4 | Compression::LZ4_RAW => 2,
+        _ => 1,
+    };
+    let decode_factor: u64 = match column.column_type() {
+        PhysicalType::BYTE_ARRAY | PhysicalType::FIXED_LEN_BYTE_ARRAY => 2,
+        _ => 1,
+    };
+
+    compressed
+        .saturating_mul(codec_factor)
+        .saturating_add(uncompressed.saturating_mul(decode_factor))
+}
+
+#[cfg(test)]
+mod anchor_weight_tests {
+    use std::sync::Arc;
+
+    use parquet::basic::{Compression, Type as PhysicalType};
+    use parquet::file::metadata::ColumnChunkMetaData;
+    use parquet::schema::types::{ColumnDescriptor, ColumnPath, Type as SchemaType};
+    use vortex_error::VortexResult;
+
+    use super::column_anchor_weight;
+
+    #[test]
+    fn zstd_column_beats_equal_size_uncompressed_anchor() -> VortexResult<()> {
+        let primitive = Arc::new(
+            SchemaType::primitive_type_builder("col", PhysicalType::INT64)
+                .build()
+                .map_err(|e| vortex_error::vortex_err!("schema build failed: {e}"))?,
+        );
+        let descr = Arc::new(ColumnDescriptor::new(
+            primitive,
+            0,
+            0,
+            ColumnPath::from("col"),
+        ));
+
+        let zstd_col = ColumnChunkMetaData::builder(Arc::clone(&descr))
+            .set_compression(Compression::ZSTD(Default::default()))
+            .set_total_compressed_size(10_000)
+            .set_total_uncompressed_size(10_000)
+            .build()
+            .map_err(|e| vortex_error::vortex_err!("zstd col build failed: {e}"))?;
+
+        let uncompressed_col = ColumnChunkMetaData::builder(descr)
+            .set_compression(Compression::UNCOMPRESSED)
+            .set_total_compressed_size(10_000)
+            .set_total_uncompressed_size(10_000)
+            .build()
+            .map_err(|e| vortex_error::vortex_err!("uncompressed col build failed: {e}"))?;
+
+        assert!(column_anchor_weight(&zstd_col) > column_anchor_weight(&uncompressed_col));
+        Ok(())
     }
 }
