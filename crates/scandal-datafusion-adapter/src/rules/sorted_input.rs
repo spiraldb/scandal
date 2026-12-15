@@ -123,7 +123,6 @@ mod tests {
     use std::sync::Arc;
 
     use arrow_array::{Int64Array, RecordBatch};
-    use arrow_schema::{DataType, Field, Schema};
     use datafusion::catalog::TableProvider;
     use datafusion::common::config::ConfigOptions;
     use datafusion::logical_expr::Operator;
@@ -145,20 +144,9 @@ mod tests {
     };
     use crate::{
         ScandalExec, ScandalTableConfig, ScandalTableProvider, TopKLateMaterializeProbeRule,
-        ZonemapSortEliminationRule,
     };
 
-    enum Columns {
-        Original,
-        Swapped,
-        TextKey,
-        NullableKey,
-    }
-
-    async fn table(
-        columns: Columns,
-        files: usize,
-    ) -> Result<ScandalTableProvider, Box<dyn std::error::Error>> {
+    async fn table(files: usize) -> Result<ScandalTableProvider, Box<dyn std::error::Error>> {
         let store = Arc::new(InMemory::new());
         let mut bytes = Vec::new();
         let batch = RecordBatch::try_from_iter([
@@ -185,25 +173,7 @@ mod tests {
             store.put(&path, bytes.clone().into()).await?;
             paths.push(path);
         }
-        let mut config = ScandalTableConfig::default().with_target_morsel_rows(8192);
-        match columns {
-            Columns::Original => {}
-            Columns::Swapped => config = config.with_arrow_schema(batch.project(&[1, 0])?.schema()),
-            Columns::TextKey | Columns::NullableKey => {
-                config = config.with_arrow_schema(Arc::new(Schema::new(vec![
-                    Field::new(
-                        "id",
-                        if matches!(columns, Columns::TextKey) {
-                            DataType::Utf8
-                        } else {
-                            DataType::Int64
-                        },
-                        true,
-                    ),
-                    Field::new("payload", DataType::Int64, false),
-                ])))
-            }
-        }
+        let config = ScandalTableConfig::default().with_target_morsel_rows(8192);
         let provider = ScandalTableProvider::try_from_object_store(
             Arc::new(scandal_parquet::ParquetFormat::new(
                 scandal_parquet::ParquetSession::new(),
@@ -233,7 +203,7 @@ mod tests {
     #[tokio::test]
     async fn projected_scan_keeps_the_live_filter_on_its_original_field()
     -> Result<(), Box<dyn std::error::Error>> {
-        let provider = table(Columns::Original, 1).await?;
+        let provider = table(1).await?;
         let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1));
         let plan = provider.scan(&ctx.state(), None, &[], None).await?;
         let scan = plan.downcast_ref::<ScandalExec>().ok_or("expected scan")?;
@@ -251,43 +221,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn physical_key_order_cannot_certify_another_column()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let provider = table(Columns::Swapped, 1).await?;
-        let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1));
-        let plan = provider.scan(&ctx.state(), None, &[], None).await?;
-        let key = col("payload", &plan.schema())?;
-        let order = LexOrdering::new([PhysicalSortExpr::new_default(key)]).ok_or("missing key")?;
-        let sort = Arc::new(SortExec::new(order, plan).with_fetch(Some(1)));
-        let optimized =
-            ZonemapSortEliminationRule::new().optimize(sort, &ConfigOptions::default())?;
-        assert_eq!(ids(optimized, &ctx).await?, [16_384]);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn directory_proves_sort_order_in_the_declared_schema()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1));
-        assert!(table(Columns::TextKey, 2).await.is_err());
-        for columns in [Columns::Swapped, Columns::NullableKey] {
-            let provider = table(columns, 2).await?;
-            let plan = provider.scan(&ctx.state(), None, &[], None).await?;
-            let key = col(plan.schema().field(0).name(), &plan.schema())?;
-            let order =
-                LexOrdering::new([PhysicalSortExpr::new_default(key)]).ok_or("missing key")?;
-            let sort = Arc::new(SortExec::new(order, plan).with_fetch(Some(1)));
-            let optimized =
-                ZonemapSortEliminationRule::new().optimize(sort, &ConfigOptions::default())?;
-            assert!(optimized.is::<SortExec>());
-        }
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn only_global_prefixes_can_replace_partition_sorts()
     -> Result<(), Box<dyn std::error::Error>> {
-        let provider = table(Columns::Original, 1).await?;
+        let provider = table(1).await?;
         let ctx = SessionContext::new_with_config(
             SessionConfig::new()
                 .with_target_partitions(2)
@@ -310,8 +246,7 @@ mod tests {
         let sorted = local(Arc::clone(&scan), Some(2));
         assert!(SortedInput::recognize(&sorted).is_none());
         let probe = TopKLateMaterializeProbeRule::new().with_min_payload_cols(1);
-        let eliminate = ZonemapSortEliminationRule::new();
-        let rules: [&dyn PhysicalOptimizerRule; 2] = [&probe, &eliminate];
+        let rules: [&dyn PhysicalOptimizerRule; 1] = [&probe];
         for (global, keep_merge) in [
             (None, true),
             (Some(3), true),

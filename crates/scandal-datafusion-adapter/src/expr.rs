@@ -28,36 +28,6 @@ use datafusion::physical_expr_common::physical_expr::{
 };
 use scandal::plan::FieldId;
 
-/// Lightweight comparable scalar used for zone-stat min/max ordering in `exec` and `rules`.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum DynamicValue {
-    I64(i64),
-    I128(i128),
-    U64(u64),
-    F64(f64),
-    Utf8(Arc<str>),
-    Bytes(bytes::Bytes),
-}
-
-impl DynamicValue {
-    pub(crate) fn partial_cmp_value(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        self.partial_cmp(other)
-    }
-}
-
-impl PartialOrd for DynamicValue {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        match (self, other) {
-            (Self::I64(a), Self::I64(b)) => a.partial_cmp(b),
-            (Self::I128(a), Self::I128(b)) => a.partial_cmp(b),
-            (Self::U64(a), Self::U64(b)) => a.partial_cmp(b),
-            (Self::F64(a), Self::F64(b)) => a.partial_cmp(b),
-            (Self::Utf8(a), Self::Utf8(b)) => a.partial_cmp(b),
-            (Self::Bytes(a), Self::Bytes(b)) => a.partial_cmp(b),
-            _ => None,
-        }
-    }
-}
 use crate::convert::ExpressionConverter;
 use scandal::plan::{
     Arity, ChildName, ExecutionArgs, FloatOrder, ScalarCompareMode, ScalarFnExprExt, ScalarFnId,

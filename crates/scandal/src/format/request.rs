@@ -120,7 +120,6 @@ impl ExpansionRequest {
         self.require_field_sources
             || self.request.hints.random_access
             || self.request.requirements.ordered.is_some()
-            || !self.request.requirements.finest_zones.is_empty()
     }
 
     /// Predicates for opening this subtree, derived solely from the compiled request.
@@ -336,14 +335,6 @@ pub struct ScanRequirements {
     /// Columns whose dynamic filters (join keys, top-k thresholds) tighten during the scan; the
     /// plan must keep per-zone evidence for them even when the open-time conjuncts need none.
     pub dynamic_zone_cols: Vec<FieldId>,
-    /// Columns the engine will ask [`Plan::zone_aggregates`] of at
-    /// [`ZoneGrain::Finest`](super::ZoneGrain::Finest) about the expanded plan, wanting the
-    /// finest zones the file keeps (Parquet pages, say) rather than whatever it answers from what
-    /// it holds. A file opened without them reads them while expanding and returns a plan that
-    /// answers them, for every row the plan keeps.
-    ///
-    /// [`Plan::zone_aggregates`]: crate::plan::Plan::zone_aggregates
-    pub finest_zones: Vec<FieldId>,
 }
 
 impl ScanRequirements {

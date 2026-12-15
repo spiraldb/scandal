@@ -23,11 +23,6 @@ use crate::{
 pub(crate) struct PageIndexed {
     pub(crate) metadata: Arc<ParquetMetaData>,
     pub(crate) schema_map: ParquetSchemaMap,
-    /// Leaves whose page indexes the plan read for [`ScanRequirements::finest_zones`], beyond those
-    /// resident.
-    ///
-    /// [`ScanRequirements::finest_zones`]: scandal::format::ScanRequirements::finest_zones
-    finest_read: Vec<usize>,
 }
 
 /// The page indexes an opened file keeps in memory.
@@ -45,6 +40,11 @@ pub(super) enum PageIndexes {
 }
 
 impl ParquetFile {
+    fn single_leaf(&self, col: scandal::plan::FieldId) -> Option<usize> {
+        let range = self.schema_map.leaf_range(col)?;
+        (range.end == range.start + 1).then_some(range.start)
+    }
+
     /// Open an already bound file for one expansion. Only this path can
     /// omit unused types because its schema is specific to the request.
     pub(crate) async fn open_for_scan(
@@ -72,7 +72,9 @@ impl ParquetFile {
                 ParquetSchemaMap::try_new(&metadata, ArrowReaderOptions::new(), &session)?
             } else {
                 let mut extra = Self::indexed_hint_cols(&request);
-                extra.extend_from_slice(&request.requirements().finest_zones);
+                if let Some(order) = request.requirements().ordered.filter(|o| o.fine_zones) {
+                    extra.push(order.column);
+                }
                 extra.extend_from_slice(&request.hints().dict_cols);
                 ParquetSchemaMap::for_scan(
                     &metadata,
@@ -233,7 +235,6 @@ impl ParquetFile {
         Ok(PageIndexed {
             metadata,
             schema_map,
-            finest_read: Vec::new(),
         })
     }
 
@@ -253,14 +254,13 @@ impl ParquetFile {
                 .filter(|leaf| resident.binary_search(leaf).is_err())
                 .collect()
         };
-        let mut finest: Vec<usize> = request
+        let finest: Vec<usize> = request
             .requirements()
-            .finest_zones
-            .iter()
-            .filter_map(|&col| self.single_leaf(col))
+            .ordered
+            .filter(|o| o.fine_zones)
+            .and_then(|o| self.single_leaf(o.column))
+            .into_iter()
             .collect();
-        finest.sort_unstable();
-        finest.dedup();
         let finest = unread(finest);
         let cols = self.open_cols(request);
         let extra = Self::indexed_hint_cols(request);
@@ -289,34 +289,7 @@ impl ParquetFile {
             column_index_leaves: column_index_leaves.into(),
             offset_index_leaves: offset_index_leaves.into(),
             offered: conjuncts.iter().map(|c| c.eval.clone()).collect(),
-            finest,
             tail: tail.clone(),
-        })
-    }
-
-    /// This file as planning saw it, when planning read the finest zones of `planned` for every
-    /// row group: it answers zone questions from those page indexes too. A fresh answer cache,
-    /// because the cached answers were computed without them.
-    pub(super) fn with_planned_zones(&self, planned: PageIndexed) -> Option<Self> {
-        let PageIndexes::Leaves { resident, tail } = &self.page_indexes else {
-            return None;
-        };
-        if planned.finest_read.is_empty() {
-            return None;
-        }
-        let mut resident = resident.clone();
-        resident.extend(planned.finest_read);
-        resident.sort_unstable();
-        resident.dedup();
-        Some(Self {
-            metadata: planned.metadata,
-            schema_map: planned.schema_map,
-            page_indexes: PageIndexes::Leaves {
-                resident,
-                tail: tail.clone(),
-            },
-            zone_answers: Arc::default(),
-            ..self.clone()
         })
     }
 
@@ -337,7 +310,6 @@ pub(crate) struct PageRefinement {
     pub(crate) offered: Arc<[BoundExpression]>,
     column_index_leaves: Arc<[usize]>,
     offset_index_leaves: Arc<[usize]>,
-    finest: Vec<usize>,
     tail: Option<(Range<u64>, Bytes)>,
 }
 
@@ -383,7 +355,6 @@ impl PageRefinement {
         Ok(PageIndexed {
             metadata,
             schema_map,
-            finest_read: self.finest.clone(),
         })
     }
 }

@@ -8,12 +8,8 @@ use vortex_array::ExecutionCtx;
 use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 
-use super::{
-    BoundExpression, EvidenceCost, FieldId, LazyNode, MetadataRequest, Plan, SchemaProjection,
-    ZoneSource,
-};
+use super::{BoundExpression, EvidenceCost, FieldId, MetadataRequest, Plan, ZoneSource};
 use crate::compile::evidence::{CompiledProof, ResidentProof, ZoneFacts};
-use crate::format::{ZoneAnswers, ZoneGrain};
 
 /// Construct through [Plan::zoned]. Replacing the child, even with an
 /// equal-length plan, invalidates both resident facts and execution proofs.
@@ -26,8 +22,6 @@ pub struct ZoneBinding {
 #[derive(Clone, Debug)]
 enum Provider {
     Partition(Arc<dyn ZoneSource>),
-    Resident(Arc<dyn LazyNode>),
-    Projected(Arc<Provider>, Arc<SchemaProjection>),
 }
 
 impl Plan {
@@ -65,10 +59,6 @@ impl Plan {
 }
 
 impl ZoneBinding {
-    pub(crate) fn resident(data: Arc<Plan>, node: Arc<dyn LazyNode>) -> Arc<Plan> {
-        Arc::new(Provider::Resident(node).bind(data))
-    }
-
     pub(super) fn describes(&self, data: &Arc<Plan>) -> bool {
         std::ptr::eq(self.owner.as_ptr(), Arc::as_ptr(data))
     }
@@ -85,29 +75,6 @@ impl ZoneBinding {
 
     /// A validated schema projection preserves answers on unchanged fields,
     /// but does not translate execution predicates or cached proofs.
-    pub(crate) fn project(
-        &self,
-        data: &Arc<Plan>,
-        projected: Arc<Plan>,
-        projection: &Arc<SchemaProjection>,
-    ) -> Arc<Plan> {
-        let domain = projected.row_domain();
-        if !self.describes(data) || domain.exact_rows().is_none() || domain != data.row_domain() {
-            return projected;
-        }
-        let provider = Provider::Projected(Arc::new(self.provider.clone()), projection.clone());
-        Arc::new(provider.bind(projected))
-    }
-
-    pub(super) fn zone_aggregates(
-        &self,
-        requests: &[MetadataRequest],
-        grain: ZoneGrain,
-        data: &Plan,
-    ) -> Option<ZoneAnswers> {
-        self.provider.answers(requests, grain, data)
-    }
-
     pub(super) fn has_membership_index(&self, column: FieldId) -> bool {
         self.provider.has_membership_index(column)
     }
@@ -128,49 +95,15 @@ impl Provider {
         }
     }
 
-    fn answers(
-        &self,
-        requests: &[MetadataRequest],
-        grain: ZoneGrain,
-        data: &Plan,
-    ) -> Option<ZoneAnswers> {
+    fn has_membership_index(&self, _column: FieldId) -> bool {
         match self {
-            // The file provider certifies visibility even when lowering
-            // retains lazy descendants. Physical facts alone cannot do so.
-            Self::Resident(node) => node.zone_aggregates(requests, grain),
-            Self::Partition(source) => {
-                if requests
-                    .iter()
-                    .any(|r| matches!(r, MetadataRequest::Exact(_)))
-                    && !data.proves_all_rows_visible()
-                {
-                    return None;
-                }
-                source.zone_aggregates(requests, grain)
-            }
-            Self::Projected(source, projection) => {
-                source.answers(&projection.rebind_zones(requests)?, grain, data)
-            }
-        }
-    }
-
-    fn has_membership_index(&self, column: FieldId) -> bool {
-        match self {
-            Self::Resident(node) => node.has_membership_index(column),
             Self::Partition(_) => false,
-            Self::Projected(source, projection) => projection
-                .unchanged_column(column)
-                .is_some_and(|physical| source.has_membership_index(physical)),
         }
     }
 
-    fn ranking_hint(&self, request: &MetadataRequest, budget: usize) -> Option<Scalar> {
+    fn ranking_hint(&self, request: &MetadataRequest, _budget: usize) -> Option<Scalar> {
         match self {
             Self::Partition(source) => source.zone_ranking_hints(request, &[0])?.pop().flatten(),
-            Self::Resident(node) => node.ranking_hint(request, budget),
-            Self::Projected(source, projection) => {
-                source.ranking_hint(&projection.rebind(request)?, budget)
-            }
         }
     }
 }
