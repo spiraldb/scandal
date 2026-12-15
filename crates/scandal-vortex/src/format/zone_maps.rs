@@ -229,6 +229,7 @@ impl VortexFileNode {
         let mut file = self.clone();
         Arc::make_mut(&mut file.zone_segments).extend(ids.into_iter().zip(handles));
         // A cached absence on the original file does not apply to this view.
+        file.scalar_zones = Arc::default();
         file.zone_tables = Arc::default();
         file.zone_answers = Arc::default();
         Ok(file)

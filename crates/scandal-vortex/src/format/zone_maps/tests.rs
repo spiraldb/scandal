@@ -133,6 +133,7 @@ fn only_zone_bytes_survive_a_metered_open() -> VortexResult<()> {
                         plan.zone_aggregates(&questions, ZoneGrain::Finest)
                             .is_some()
                     );
+                    assert!(file.prefetched_zones(col).is_none());
                 }
             }
             assert_eq!(budget.total_bytes(), 0);

@@ -3197,8 +3197,14 @@ async fn shared_scandal_runtime_fair_spill_pool_tracks_live_bytes_and_returns_to
         Ok::<_, vortex_error::VortexError>(())
     };
 
-    // A registration without reusable metadata releases every read
-    // even while the provider itself is still alive.
+    // A hard host budget cannot retain opportunistic zone maps. Both
+    // registrations must charge the footer read and return its credit.
+    let check_released = |phase: &str| {
+        assert_eq!(runtime.budget().active_bytes(), 0, "{phase}");
+        assert_eq!(runtime.budget().resident_bytes(), 0, "{phase}");
+        assert_eq!(accountant.reserved_bytes(), 0, "{phase}");
+        assert_eq!(pool.reserved(), 0, "{phase}");
+    };
     let transient = ScandalTableProvider::try_from_object_store(
         ScandalFormat::Vortex,
         Arc::clone(&mem_store),
@@ -3210,9 +3216,8 @@ async fn shared_scandal_runtime_fair_spill_pool_tracks_live_bytes_and_returns_to
     .await
     .map_err(|e| vortex_err!("{e}"))?;
     settle("uncached registration").await?;
-    assert_eq!(pool.reserved(), 0);
-    assert_eq!(accountant.reserved_bytes(), 0);
-    assert_eq!(runtime.budget().total_bytes(), 0);
+    check_released("uncached registration");
+    assert!(pool_tracker.scan_peak.swap(0, Ordering::AcqRel) > 0);
     drop(transient);
 
     let prov_vx = ScandalTableProvider::try_from_object_store(
@@ -3223,6 +3228,9 @@ async fn shared_scandal_runtime_fair_spill_pool_tracks_live_bytes_and_returns_to
     )
     .await
     .map_err(|e| vortex_err!("{e}"))?;
+    settle("cached Vortex registration").await?;
+    check_released("cached Vortex registration");
+    assert!(pool_tracker.scan_peak.swap(0, Ordering::AcqRel) > 0);
     let prov_pq = ScandalTableProvider::try_from_local_path(
         ScandalFormat::Parquet,
         &pq_path,
@@ -3236,19 +3244,9 @@ async fn shared_scandal_runtime_fair_spill_pool_tracks_live_bytes_and_returns_to
     ctx.register_table("facts_pq", Arc::new(prov_pq))
         .map_err(|e| vortex_err!("{e}"))?;
 
-    // The Vortex provider retains zone-map segments across executions.
-    // Count those aliases for exactly the lifetime of the registered table.
     settle("registration").await?;
-    let registered = runtime.budget().resident_bytes();
-    assert!(registered > 0 && registered < vx_len as usize);
-    let check_registration = || {
-        assert_eq!(runtime.budget().active_bytes(), 0);
-        assert_eq!(runtime.budget().total_bytes(), registered);
-        assert_eq!(accountant.reserved_bytes(), registered);
-        assert_eq!(pool.reserved(), registered);
-    };
-    check_registration();
-    pool_tracker.scan_peak.store(registered, Ordering::Release);
+    check_released("registration");
+    assert!(pool_tracker.scan_peak.swap(0, Ordering::AcqRel) > 0);
 
     let sql_q1 = "SELECT region_id, COUNT(*), SUM(amount) FROM facts_vx WHERE active AND id >= 500 GROUP BY region_id ORDER BY region_id";
     let sql_q2 = "SELECT id, pname, amount FROM facts_pq WHERE region_id IN (1, 3, 7) AND amount > 50.0 ORDER BY id LIMIT 250";
@@ -3301,7 +3299,7 @@ async fn shared_scandal_runtime_fair_spill_pool_tracks_live_bytes_and_returns_to
     let scan_peak_pool = pool_tracker.peak_reserved();
     let scan_peak_scandal = accountant.peak_bytes();
     vortex_ensure!(
-        pool_tracker.scan_peak.load(Ordering::Acquire) > registered
+        pool_tracker.scan_peak.load(Ordering::Acquire) > 0
             && scan_peak_pool >= scan_peak_scandal
             && scan_peak_pool <= POOL_CAP,
         "Expected live segment bytes tracked in FairSpillPool (scandal_peak={scan_peak_scandal} B, pool_peak={scan_peak_pool} B, cap={POOL_CAP} B)"
@@ -3346,29 +3344,14 @@ async fn shared_scandal_runtime_fair_spill_pool_tracks_live_bytes_and_returns_to
     drop(inexact_limit_batches);
 
     settle("query output release").await?;
-    check_registration();
+    check_released("query output release");
     drop(
         ctx.deregister_table("facts_vx")
             .map_err(|e| vortex_err!("{e}"))?,
     );
 
-    // Prove `FairSpillPool::reserved()` AND `DataFusionMemoryAccountant` return to EXACT `0 B`
-    // EVEN WHILE `limit_plan` and `inexact_limit_plan` are still alive on the stack!
-    vortex_ensure!(
-        accountant.reserved_bytes() == 0,
-        "DataFusionMemoryAccountant leaked {} B after queries completed",
-        accountant.reserved_bytes()
-    );
-    vortex_ensure!(
-        pool.reserved() == 0,
-        "FairSpillPool leaked {} B after queries completed",
-        pool.reserved()
-    );
-    vortex_ensure!(
-        runtime.budget().active_bytes() == 0 && runtime.budget().resident_bytes() == 0,
-        "ScanRuntime SegmentBudget non-zero after completion: {:?}",
-        runtime.budget()
-    );
+    // Keep the LIMIT plans alive through the final accounting check.
+    check_released("deregistration");
     drop(limit_plan);
     drop(inexact_limit_plan);
 
