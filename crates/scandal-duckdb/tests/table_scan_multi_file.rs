@@ -863,6 +863,76 @@ fn integer_equality_reaches_duckdb_and_filters_projected_away_keys() -> VortexRe
     Ok(())
 }
 
+fn prefix_range_scan_rows(conn: &ConnectionRef, format: &str, sql: &str) -> VortexResult<u64> {
+    let plan = rows(conn, &format!("EXPLAIN (ANALYZE, FORMAT JSON) {sql}"))?;
+    let Some(ExtractedValue::Varchar(json)) = plan.first().and_then(|row| row.get(1)) else {
+        return Err(vortex_err!("missing analyzed plan: {plan:?}"));
+    };
+    let (scan, output) = json
+        .as_str()
+        .split_once(&format!("\"scandal_{format}\""))
+        .and_then(|(_, scan)| scan.split_once("\"intermediate_rows\":"))
+        .ok_or_else(|| vortex_err!("missing scan metrics: {plan:?}"))?;
+    assert!(scan.contains(" IN PRF("), "{plan:?}");
+    output
+        .split_once(',')
+        .and_then(|(count, _)| count.trim().parse().ok())
+        .ok_or_else(|| vortex_err!("missing scan row count: {plan:?}"))
+}
+
+#[test]
+fn prefix_range_filter_reaches_nullable_bigint_across_many_row_groups() -> VortexResult<()> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    let conn = db.connect()?;
+    scandal_duckdb::initialize(&db)?;
+    conn.query("SET threads=1")?;
+    // 288 groups exceed the old 256-summary limit. All non-null keys fit INTEGER.
+    conn.query(
+        "CREATE TABLE native AS SELECT i AS payload,
+         CASE WHEN i%256 != 0 THEN i-294912 END AS k FROM range(589824) t(i)",
+    )?;
+    let path = dir.path().join("wide.parquet");
+    let path = path.display();
+    conn.query(&format!(
+        "COPY native TO '{path}' (FORMAT parquet, ROW_GROUP_SIZE 2048)"
+    ))?;
+    // The build spans the full probe range, so min/max alone cannot skip the middle.
+    conn.query(
+        "CREATE TABLE build AS SELECT
+         (CASE WHEN i < 128 THEN i-294912 ELSE i+294656 END)::INTEGER AS k
+         FROM range(256) t(i)",
+    )?;
+    let source = format!("scandal_parquet('{path}')");
+    // The optimizer needs every group to prove a disjoint range.
+    let explain = format!("EXPLAIN SELECT payload FROM {source} WHERE k = 400000");
+    let plan = rows(&conn, &explain)?;
+    assert!(format!("{plan:?}").contains("Empty Result"), "{plan:?}");
+
+    let sql =
+        "SELECT payload FROM {t} p JOIN build b ON TRY_CAST(p.k AS INTEGER) = b.k ORDER BY payload";
+    assert_same(&conn, &source, sql)?;
+    let scanned = prefix_range_scan_rows(&conn, "parquet", &sql.replace("{t}", &source))?;
+    // Allow false positives while requiring the scan to discard most of the hole.
+    assert!((255..589824 / 2).contains(&scanned), "{scanned}");
+
+    // An overflow becomes NULL. The join may still match it, including
+    // when the same range also contains ordinary matching keys.
+    conn.query("INSERT INTO native VALUES (589824, 4294967296), (589825, -4294967296)")?;
+    let mixed = dir.path().join("mixed.parquet");
+    let mixed = mixed.display();
+    conn.query(&format!("COPY native TO '{mixed}' (FORMAT parquet)"))?;
+    let mixed = format!("scandal_parquet('{mixed}')");
+    assert_same(&conn, &mixed, sql)?;
+    conn.query("INSERT INTO build VALUES (NULL)")?;
+    assert_same(
+        &conn,
+        &mixed,
+        "SELECT payload FROM {t} p JOIN build b ON TRY_CAST(p.k AS INTEGER) IS NOT DISTINCT FROM b.k ORDER BY payload",
+    )?;
+    Ok(())
+}
+
 #[test]
 fn prefix_range_filter_reduces_rows_before_the_join() -> VortexResult<()> {
     let dir = tempdir()?;
@@ -900,21 +970,8 @@ fn prefix_range_filter_reduces_rows_before_the_join() -> VortexResult<()> {
 
         // A plan annotation only proves DuckDB offered a filter. Check actual scan output.
         // Each key occurs twice, and the first build key is null in both copies.
-        let explain = format!(
-            "EXPLAIN (ANALYZE, FORMAT JSON) {}",
-            sql.replace("{t}", &source)
-        );
-        let plan = rows(&conn, &explain)?;
-        let Some(ExtractedValue::Varchar(json)) = plan.first().and_then(|row| row.get(1)) else {
-            return Err(vortex_err!("missing analyzed plan: {plan:?}"));
-        };
-        let (scan, output) = json
-            .as_str()
-            .split_once(&format!("\"scandal_{format}\""))
-            .and_then(|(_, scan)| scan.split_once("\"intermediate_rows\":"))
-            .ok_or_else(|| vortex_err!("missing scan metrics: {plan:?}"))?;
-        assert!(scan.contains(" IN PRF("), "{plan:?}");
-        assert!(output.trim_start().starts_with("510,"), "{plan:?}");
+        let scanned = prefix_range_scan_rows(&conn, format, &sql.replace("{t}", &source))?;
+        assert_eq!(scanned, 510);
 
         // Rebuild with different keys. Preserve a required predicate on the same column.
         let filtered = "SELECT payload FROM {t} JOIN build USING (k) WHERE k < 0 ORDER BY payload";

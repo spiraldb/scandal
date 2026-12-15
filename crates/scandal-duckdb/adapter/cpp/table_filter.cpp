@@ -7,6 +7,9 @@
 #include <limits>
 #include <mutex>
 
+#include "duckdb/common/vector_operations/vector_operations.hpp"
+#include "duckdb/function/cast/cast_function_set.hpp"
+#include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/table_filter.hpp"
 #include "duckdb/planner/table_filter_set.hpp"
 #include "duckdb/planner/filter/constant_filter.hpp"
@@ -209,6 +212,25 @@ extern "C" duckdb_value duckdb_vx_values_vec_get(duckdb_vx_values_vec ffi_vec, s
 
 thread_local JoinScope *JoinScope::active = nullptr;
 
+// DuckDB can narrow the build key after inferring its domain from file
+// statistics. Match only the built-in, order-preserving integer conversion.
+static bool IsIntegerJoinCast(const BoundFunctionExpression &fn, const LogicalType &source,
+                              const LogicalType &key) {
+    const auto &args = fn.GetChildren();
+    if (args.size() != 1 || !BoundCastExpression::IsCast(*args[0]) ||
+        source != LogicalType::BIGINT || key != LogicalType::INTEGER || source.HasAlias() || key.HasAlias()) {
+        return false;
+    }
+    const auto &cast = args[0]->Cast<BoundFunctionExpression>();
+    if (!BoundCastExpression::HasValidBindData(cast) || !BoundCastExpression::IsTryCast(cast) ||
+        cast.GetReturnType() != key || !DirectJoinKey(cast, source)) {
+        return false;
+    }
+    CastFunctionSet defaults;
+    GetCastFunctionInput input;
+    return BoundCastExpression::GetBoundCast(cast).Equals(defaults.GetCastFunction(source, key, input));
+}
+
 extern "C" uint64_t duckdb_vx_bind_join_filter(duckdb_vx_expr expr, bool *drop_nulls) {
     auto scope = JoinScope::active;
     if (!scope || !scope->binding) {
@@ -225,13 +247,18 @@ extern "C" uint64_t duckdb_vx_bind_join_filter(duckdb_vx_expr expr, bool *drop_n
         }
         auto &data = fn.BindInfo()->Cast<PrefixRangeFunctionData>();
         auto &outer = reinterpret_cast<Expression *>(expr)->Cast<BoundFunctionExpression>();
-        if (!data.filter || !data.filter->IsInitialized() || !DirectJoinKey(outer, data.key_type) ||
-            !DirectJoinKey(fn, data.key_type)) {
+        if (!data.filter || !data.filter->IsInitialized() || outer.GetChildren().size() != 1) {
+            return 0;
+        }
+        const auto &source = outer.GetChildren()[0]->GetReturnType();
+        const bool supported = source == data.key_type ? DirectJoinKey(fn, source)
+                                                       : IsIntegerJoinCast(fn, source, data.key_type);
+        if (!supported || !DirectJoinKey(outer, source)) {
             return 0;
         }
         static std::atomic<uint64_t> next {1};
         auto id = next.fetch_add(1, std::memory_order_relaxed);
-        scope->binding->push_back({id, data.filter.get(), data.key_type});
+        scope->binding->push_back({id, data.filter.get(), source, data.key_type});
         *drop_nulls = data.filters_null_values;
         return id;
     } catch (...) {
@@ -247,13 +274,32 @@ extern "C" bool duckdb_vx_join_lookup(uint64_t id, const uint8_t *keys, const ui
     }
     try {
         for (const auto &filter : scope->filters) {
-            if (filter.id != id || GetTypeIdSize(filter.type.InternalType()) != width) {
+            if (filter.id != id || GetTypeIdSize(filter.source.InternalType()) != width) {
                 continue;
             }
-            // Vector borrows these flat integer buffers only for this read-only call.
-            Vector input(filter.type, const_cast<data_ptr_t>(keys), count);
+            // An out-of-domain value (including a range endpoint) leaves
+            // this optional lookup unavailable. The hash join checks every row.
+            auto prepare = [&](Vector &input) {
+                if (filter.source == filter.key) {
+                    return true;
+                }
+                Vector converted(filter.key, count);
+                string error;
+                if (!VectorOperations::DefaultTryCast(input, converted, count, &error)) {
+                    return false;
+                }
+                input.ReferenceAndSetType(converted);
+                return true;
+            };
+            Vector input(filter.source, const_cast<data_ptr_t>(keys), count);
+            if (!prepare(input)) {
+                return false;
+            }
             if (upper) {
-                Vector high(filter.type, const_cast<data_ptr_t>(upper), count);
+                Vector high(filter.source, const_cast<data_ptr_t>(upper), count);
+                if (!prepare(high)) {
+                    return false;
+                }
                 for (idx_t i = 0; i < count; i++) {
                     auto lo = input.GetValue(i);
                     auto hi = high.GetValue(i);
