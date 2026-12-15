@@ -1,0 +1,70 @@
+use super::*;
+use crate::DuckDbSession;
+use crate::deser::DataBlockPointer;
+use crate::types::DuckDbStats;
+use vortex_array::VortexSessionExecute;
+use vortex_array::arrays::VarBinViewArray;
+use vortex_array::dtype::Nullability;
+use vortex_buffer::{BitBuffer, ByteBuffer};
+
+#[test]
+fn independent_dictionaries_slice_validity_in_selection_order() -> VortexResult<()> {
+    let col = DuckDbColumnDef {
+        name: "key".into(),
+        duckdb_type: DuckDbType::Varchar,
+        nullable: true,
+        vortex_dtype: DType::Utf8(Nullability::Nullable),
+    };
+    let segment = |row_start, block_id, compression| DuckDbSegmentDesc {
+        row_start,
+        tuple_count: 4,
+        block: DataBlockPointer {
+            block_id,
+            offset: 0,
+        },
+        compression,
+        stats: DuckDbStats {
+            has_null: true,
+            has_no_null: true,
+            distinct_count: 1,
+            min_val: None,
+            max_val: None,
+            min_is_exact: false,
+            max_is_exact: false,
+            max_string_length: None,
+        },
+        overflow_blocks: vec![],
+        byte_size: None,
+    };
+    let segments = [
+        segment(0, 1, DuckDbCompression::Dictionary),
+        segment(4, 2, DuckDbCompression::DictFsst),
+    ];
+    let mut blocks = BlockPayloadMap::default();
+    // Code 1 refers to a different value in each segment.
+    let mut dict: Vec<_> = [1u32, 33, 24, 2, 1, 15, 0, 1]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    dict.push(b'a');
+    blocks.insert(1, ByteBuffer::from(dict));
+    let fsst: Vec<_> = [1u32, 2, 0x10100, 0, 98, 0, 2, 0, 15]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    blocks.insert(2, ByteBuffer::from(fsst));
+    let rows = RowSet::from_indices(vec![1, 3, 4, 6, 7]);
+    let validity = DecodedValidity::Bitmap(BitBuffer::from_iter([true, false, false, true, true]));
+    let array = StringDecoder::decode_varbin_column(&col, &segments, &blocks, &rows, &validity)?;
+    let mut ctx = DuckDbSession::new().create_execution_ctx();
+    let values = array.execute::<VarBinViewArray>(&mut ctx)?;
+    let valid = values.validity()?.execute_mask(values.len(), &mut ctx)?;
+    assert_eq!(
+        valid.iter().collect::<Vec<_>>(),
+        [true, false, false, true, true]
+    );
+    assert_eq!(values.bytes_at(0).as_slice(), b"a");
+    assert_eq!(values.bytes_at(3).as_slice(), b"b");
+    assert_eq!(values.bytes_at(4).as_slice(), b"b");
+    Ok(())
+}

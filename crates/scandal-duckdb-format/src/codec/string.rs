@@ -1,7 +1,7 @@
 //! Pure-Rust FSST symbol table importer/decompressor and DuckDB string/blob decoders
 //! (`Constant`, `Uncompressed` + overflow block chains, `Dictionary`, `DictFsst`, `Fsst`).
 
-use vortex_array::arrays::{DictArray, PrimitiveArray};
+use vortex_array::arrays::{ChunkedArray, DictArray, PrimitiveArray};
 use vortex_array::builders::{ArrayBuilder, VarBinViewBuilder};
 use vortex_array::dtype::DType;
 use vortex_array::validity::Validity;
@@ -159,35 +159,49 @@ impl StringDecoder {
 
         let overlaps = overlapping_segments(data_segs, rows);
 
-        // Single-segment zero-materialization `DictArray` fast path for `Dictionary` and `DictFsst`!
-        if overlaps.len() == 1 {
-            let (seg, ref local) = overlaps[0];
-            if seg.compression == DuckDbCompression::Dictionary {
-                return Self::decode_dictionary_as_dict_array(
-                    col, seg, blocks, local, validity, sel_len,
-                );
-            }
-            if seg.compression == DuckDbCompression::DictFsst
-                && let Some(dict_arr) = Self::try_decode_dict_fsst_as_dict_array(
-                    col, seg, blocks, local, validity, sel_len,
-                )?
-            {
-                return Ok(dict_arr);
-            }
-        }
-
-        let check_utf8 = col.vortex_dtype.is_utf8();
-        let child_valid = validity_to_bool_vec(validity, sel_len);
-        let mut builder = new_vbv_builder(col.vortex_dtype.clone(), sel_len);
-        let mut out_row_idx = 0usize;
-
+        // Validity is indexed by selected position, while local rows are
+        // segment-relative source offsets. Keep each segment's code space
+        // independent so repeated strings are decoded only once.
+        let mut chunks = Vec::with_capacity(overlaps.len());
+        let mut offset = 0;
         for (seg, local) in overlaps {
-            let seg_sel = usize::try_from(local.len()).unwrap_or(0);
-            let seg_valid = &child_valid[out_row_idx..out_row_idx + seg_sel];
-            Self::append_string_segment(seg, blocks, &local, seg_valid, check_utf8, &mut builder)?;
-            out_row_idx += seg_sel;
+            let len = usize::try_from(local.len())
+                .map_err(|_| vortex_err!("segment selection overflow"))?;
+            vortex_ensure!(len <= sel_len - offset, "overlapping string segments");
+            let valid = match validity {
+                DecodedValidity::Bitmap(bits) => {
+                    DecodedValidity::Bitmap(bits.slice(offset..offset + len))
+                }
+                other => other.clone(),
+            };
+            let array = match seg.compression {
+                DuckDbCompression::Dictionary => {
+                    Self::decode_dictionary_as_dict_array(col, seg, blocks, &local, &valid, len)?
+                }
+                DuckDbCompression::DictFsst => {
+                    Self::decode_dict_fsst(col, seg, blocks, &local, &valid, len)?
+                }
+                _ => {
+                    let mut builder = new_vbv_builder(col.vortex_dtype.clone(), len);
+                    Self::append_string_segment(
+                        seg,
+                        blocks,
+                        &local,
+                        &validity_to_bool_vec(&valid, len),
+                        col.vortex_dtype.is_utf8(),
+                        &mut builder,
+                    )?;
+                    builder.finish()
+                }
+            };
+            chunks.push(array);
+            offset += len;
         }
-        Ok(builder.finish())
+        vortex_ensure!(offset == sel_len, "missing selected string rows");
+        if chunks.len() == 1 {
+            return Ok(chunks.remove(0));
+        }
+        Ok(ChunkedArray::try_new(chunks, col.vortex_dtype.clone())?.into_array())
     }
 
     fn decode_fixed_16_binary(
@@ -309,21 +323,29 @@ impl StringDecoder {
         Ok(DictArray::try_new(codes_arr, values_arr)?.into_array())
     }
 
-    fn try_decode_dict_fsst_as_dict_array(
+    fn decode_dict_fsst(
         col: &DuckDbColumnDef,
         seg: &DuckDbSegmentDesc,
         blocks: &BlockPayloadMap,
         local_rows: &RowSet,
         validity: &DecodedValidity,
         sel_len: usize,
-    ) -> VortexResult<Option<ArrayRef>> {
+    ) -> VortexResult<ArrayRef> {
         let seg_bytes = blocks.segment_slice(seg)?;
         let seg_count = usize::try_from(seg.tuple_count)
             .map_err(|_| vortex_err!("DictFsst tuple_count overflow"))?;
         let parsed = ParsedDictFsst::parse(seg_bytes, seg_count)?;
         if parsed.mode == 2 {
             // `FSST_ONLY` has 1 unique string per row (no dictionary sharing) -> flat VarBinView!
-            return Ok(None);
+            let mut builder = new_vbv_builder(col.vortex_dtype.clone(), sel_len);
+            Self::append_fsst_only(
+                &parsed,
+                local_rows,
+                &validity_to_bool_vec(validity, sel_len),
+                col.vortex_dtype.is_utf8(),
+                &mut builder,
+            )?;
+            return Ok(builder.finish());
         }
 
         let check_utf8 = col.vortex_dtype.is_utf8();
@@ -388,9 +410,7 @@ impl StringDecoder {
         }
         let codes_arr =
             PrimitiveArray::new(Buffer::from(codes), Validity::NonNullable).into_array();
-        Ok(Some(
-            DictArray::try_new(codes_arr, values_arr)?.into_array(),
-        ))
+        Ok(DictArray::try_new(codes_arr, values_arr)?.into_array())
     }
 
     fn append_string_segment(
@@ -422,12 +442,6 @@ impl StringDecoder {
                 Ok(())
             }
             DuckDbCompression::Uncompressed => Self::append_uncompressed_strings(
-                seg, blocks, seg_count, local_rows, seg_valid, check_utf8, builder,
-            ),
-            DuckDbCompression::Dictionary => Self::append_dictionary_strings(
-                seg, blocks, seg_count, local_rows, seg_valid, check_utf8, builder,
-            ),
-            DuckDbCompression::DictFsst => Self::append_dict_fsst_strings(
                 seg, blocks, seg_count, local_rows, seg_valid, check_utf8, builder,
             ),
             DuckDbCompression::Fsst => Self::append_legacy_fsst_strings(
@@ -522,88 +536,13 @@ impl StringDecoder {
         Ok(())
     }
 
-    fn append_dictionary_strings(
-        seg: &DuckDbSegmentDesc,
-        blocks: &BlockPayloadMap,
-        seg_count: usize,
+    fn append_fsst_only(
+        parsed: &ParsedDictFsst<'_>,
         local_rows: &RowSet,
         seg_valid: &[bool],
         check_utf8: bool,
         builder: &mut VarBinViewBuilder,
     ) -> VortexResult<()> {
-        let seg_bytes = blocks.segment_slice(seg)?;
-        vortex_ensure!(seg_bytes.len() >= 20, "Truncated Dictionary header");
-        let dict_size = read_u32_le_infallible(seg_bytes, 0) as usize;
-        let dict_end = read_u32_le_infallible(seg_bytes, 4) as usize;
-        let index_buf_off = read_u32_le_infallible(seg_bytes, 8) as usize;
-        let index_buf_cnt = read_u32_le_infallible(seg_bytes, 12) as usize;
-        #[expect(clippy::cast_possible_truncation)]
-        let bp_width = read_u32_le_infallible(seg_bytes, 16) as u8;
-        let index_buf_end = index_buf_off
-            .checked_add(index_buf_cnt * 4)
-            .ok_or_else(|| vortex_err!("Dictionary index_buf_end overflow"))?;
-        vortex_ensure!(
-            index_buf_cnt >= 1
-                && bp_width <= 32
-                && index_buf_off >= 20
-                && dict_size <= dict_end
-                && dict_end <= seg_bytes.len()
-                && dict_end - dict_size >= index_buf_end,
-            "Dictionary layout out of bounds"
-        );
-        let dict_bytes = &seg_bytes[dict_end - dict_size..dict_end];
-        let index_slice = &seg_bytes[index_buf_off..index_buf_end];
-        let codes = unpack_selected_u32_codes(
-            &seg_bytes[20..index_buf_off],
-            seg_count,
-            bp_width,
-            local_rows,
-            seg_valid.len(),
-        )?;
-
-        for (code_u32, &is_v) in codes.into_iter().zip(seg_valid.iter()) {
-            if !is_v {
-                builder.append_null();
-                continue;
-            }
-            let k = code_u32 as usize;
-            vortex_ensure!(k < index_buf_cnt, "Dictionary index {k} out of range");
-            if k == 0 {
-                builder.append_value(b"");
-                continue;
-            }
-            let cur_off = read_u32_le_infallible(index_slice, k * 4) as usize;
-            let prev_off = read_u32_le_infallible(index_slice, (k - 1) * 4) as usize;
-            vortex_ensure!(
-                cur_off >= prev_off && cur_off <= dict_size,
-                "Corrupt Dictionary offset"
-            );
-            let len = cur_off - prev_off;
-            let s = if cur_off == 0 {
-                &[][..]
-            } else {
-                &dict_bytes[dict_size - cur_off..dict_size - cur_off + len]
-            };
-            if check_utf8 && std::str::from_utf8(s).is_err() {
-                vortex_bail!("Invalid UTF-8 in Dictionary string");
-            }
-            builder.append_value(s);
-        }
-        Ok(())
-    }
-
-    fn append_dict_fsst_strings(
-        seg: &DuckDbSegmentDesc,
-        blocks: &BlockPayloadMap,
-        seg_count: usize,
-        local_rows: &RowSet,
-        seg_valid: &[bool],
-        check_utf8: bool,
-        builder: &mut VarBinViewBuilder,
-    ) -> VortexResult<()> {
-        let seg_bytes = blocks.segment_slice(seg)?;
-        let parsed = ParsedDictFsst::parse(seg_bytes, seg_count)?;
-
         // Build cumulative forward byte offsets over `parsed.string_lengths[..dict_count]`.
         let mut dict_offsets = Vec::with_capacity(parsed.dict_count + 1);
         let mut acc = 0usize;
@@ -619,30 +558,15 @@ impl StringDecoder {
             "DictFsst cumulative lengths exceed dict_size"
         );
 
-        let codes: Vec<u32> = if parsed.mode == 2 {
-            // `FSST_ONLY`: row `r` maps directly to `r + 1`!
-            let mut out = Vec::with_capacity(seg_valid.len());
-            for r in local_rows.to_runs_vec() {
-                for idx in r {
-                    #[expect(clippy::cast_possible_truncation)]
-                    out.push((idx as u32).saturating_add(1));
-                }
-            }
-            out
-        } else {
-            unpack_selected_u32_codes(
-                parsed.indices_bytes,
-                seg_count,
-                parsed.indices_width,
-                local_rows,
-                seg_valid.len(),
-            )?
-        };
-
         let mut scratch = Vec::new();
-        for (code_u32, &is_v) in codes.into_iter().zip(seg_valid.iter()) {
-            let k = code_u32 as usize;
-            if !is_v || k == 0 {
+        for (row, &is_v) in local_rows
+            .to_runs_vec()
+            .into_iter()
+            .flatten()
+            .zip(seg_valid)
+        {
+            let k = usize::try_from(row + 1).map_err(|_| vortex_err!("FSST row overflow"))?;
+            if !is_v {
                 builder.append_null();
                 continue;
             }
@@ -939,3 +863,6 @@ fn apply_validity_to_zero_code(codes: &mut [u32], validity: &DecodedValidity) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

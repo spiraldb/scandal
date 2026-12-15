@@ -6,6 +6,8 @@
 //! underflow), `Dict` / `RunEnd` / `BitPacked` direct encoded probing, and `FSST` sparse scalar
 //! decode vs dense L1 `VarBinView` decode (since `FSST` symbol codes are NOT order-preserving).
 
+mod sparse;
+
 use std::cmp::Ordering;
 use std::fmt;
 use std::ops::Range;

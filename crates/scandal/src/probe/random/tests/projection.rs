@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use vortex_array::arrays::VarBinViewArray;
 use vortex_array::arrays::fixed_size_list::FixedSizeListArraySlotsExt;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{BoolArray, FixedSizeListArray, PrimitiveArray, StructArray};
@@ -415,5 +416,51 @@ fn each_wave_checks_key_types_even_after_a_mixed_width_hit() -> VortexResult<()>
         panic!("invalid input must not poison the next wave")
     };
     assert_eq!(retry.request_indices, [0]);
+    Ok(())
+}
+
+#[test]
+fn repeated_composite_keys_scatter_nullable_strings_and_mixed_widths() -> VortexResult<()> {
+    let long = "non-inline string";
+    let input = StructArray::try_new(
+        FieldNames::from(["prefix", "name", "flag"]),
+        vec![
+            PrimitiveArray::from_iter([1_i16; 5]).into_array(),
+            VarBinViewArray::from_iter_nullable_str([
+                Some("a"),
+                Some(long),
+                None,
+                Some("a"),
+                Some(long),
+            ])
+            .into_array(),
+            BoolArray::from_iter([true, true, true, false, true]).into_array(),
+        ],
+        5,
+        Validity::NonNullable,
+    )?
+    .into_array();
+    let mut probe = RandomProbe::new(leaf(input)).with_key_schema(KeySchema::composite(
+        vec![FieldId(0), FieldId(1), FieldId(2)],
+        None,
+    ));
+    let key = |name: &'static str, flag: bool| {
+        CompositeKey::new(vec![
+            1_i64.into(),
+            Scalar::utf8(name, Nullability::NonNullable),
+            flag.into(),
+        ])
+    };
+    probe.push_input(RandomProbeWave::from_composite_keys(vec![
+        key(long, true),
+        key("a", false),
+        key(long, true),
+        key("absent", true),
+    ]))?;
+    let RandomProbeProgress::Batch(batch) = probe.step_inline()? else {
+        panic!("missing composite key batch")
+    };
+    assert_eq!(batch.request_indices, [0, 0, 1, 2, 2]);
+    assert!(!batch.found.value(3));
     Ok(())
 }

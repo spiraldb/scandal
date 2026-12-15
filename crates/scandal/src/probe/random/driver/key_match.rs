@@ -6,10 +6,14 @@ use std::cmp::Ordering;
 use std::ops::Range;
 
 use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
+use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::dtype::{DType, PType};
 use vortex_array::scalar::{PValue, Scalar};
-use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
+use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray, match_each_native_ptype};
+use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_bail};
+use vortex_mask::Mask;
 
 use crate::kernel::{SortDirection, SortOrder};
 use crate::plan::{ColMask, FieldId, KeySlice, RowSet};
@@ -19,7 +23,8 @@ use crate::probe::search::Search;
 
 use super::{ChunkDesc, KeyChunkTask, KeySchema, Payload};
 
-type KeyCandidateBucket = Vec<(u32, Vec<DynamicValue>)>;
+mod zones;
+pub(super) use zones::WaveIndex;
 
 impl KeySchema {
     pub(super) fn evaluate_key_tasks(
@@ -38,8 +43,7 @@ impl KeySchema {
 
             if let Some(sort_order) = self.primary_sort
                 && let Some(search) = wave.search(id, primary_col)?
-                && let Some(bounded) =
-                    try_probe_sorted_primary(&search, &task.candidates, sort_order)?
+                && let Some(bounded) = try_probe_sorted_primary(&search, task, sort_order)?
             {
                 if bounded.is_empty() {
                     continue;
@@ -59,7 +63,7 @@ impl KeySchema {
             let matches_in_chunk = match_decoded_keys_to_requests(
                 &decoded_key_cols,
                 &local_ordinals,
-                &task.candidates,
+                task,
                 self.primary_sort.unwrap_or_else(SortOrder::ascending_sql),
                 ctx,
             )?;
@@ -89,113 +93,14 @@ impl KeySchema {
     }
 }
 
-pub(super) fn prune_chunk_zones_for_keys(
-    chunk: &ChunkDesc,
-    chunk_rows: u64,
-    key_cols: &[FieldId],
-    keys: &[CompositeKey],
-) -> (Vec<(u32, CompositeKey)>, RowSet, u64, u64) {
-    let Some((z_src, z_delta)) = chunk.zones.last() else {
-        let all_cands: Vec<(u32, CompositeKey)> =
-            (0..=u32::MAX).zip(keys.iter().cloned()).collect();
-        return (all_cands, RowSet::from_range(0..chunk_rows), 0, 1);
-    };
-
-    let bounds = z_src.zone_bounds();
-    let nzones = bounds.len();
-    if nzones == 0 {
-        return (Vec::new(), RowSet::empty(), 0, 0);
-    }
-
-    let chunk_in_src_start = *z_delta;
-    let chunk_in_src_end = z_delta.saturating_add(chunk_rows);
-
-    let mut zone_has_match = vec![false; nzones];
-    let mut surviving_cands: Vec<(u32, CompositeKey)> = Vec::new();
-
-    for (req_i, key) in (0..=u32::MAX).zip(keys) {
-        let mut any_zone_for_key = false;
-        for (z, z_matched) in zone_has_match.iter_mut().enumerate() {
-            if let Some(zr) = bounds.zone_row_range(z)
-                && (zr.end <= chunk_in_src_start || zr.start >= chunk_in_src_end)
-            {
-                continue;
-            }
-            if key_might_exist_in_zone(chunk, z, key_cols, key) {
-                *z_matched = true;
-                any_zone_for_key = true;
-            }
-        }
-        if any_zone_for_key {
-            surviving_cands.push((req_i, key.clone()));
-        }
-    }
-
-    let mut runs = Vec::new();
-    let mut pruned = 0_u64;
-    let mut touched = 0_u64;
-    for (z, &hit) in zone_has_match.iter().enumerate() {
-        let Some(zr) = bounds.zone_row_range(z) else {
-            continue;
-        };
-        if zr.end <= chunk_in_src_start || zr.start >= chunk_in_src_end {
-            continue;
-        }
-        if hit {
-            touched += 1;
-            let ov_start = zr.start.max(chunk_in_src_start) - chunk_in_src_start;
-            let ov_end = (zr.end.min(chunk_in_src_end) - chunk_in_src_start).min(chunk_rows);
-            if ov_start < ov_end {
-                runs.push(ov_start..ov_end);
-            }
-        } else {
-            pruned += 1;
-        }
-    }
-
-    (surviving_cands, RowSet::from_ranges(runs), pruned, touched)
-}
-
-fn key_might_exist_in_zone(
-    chunk: &ChunkDesc,
-    zone_idx: usize,
-    key_cols: &[FieldId],
-    key: &CompositeKey,
-) -> bool {
-    for (pos, &col_id) in key_cols.iter().enumerate() {
-        let Some(k_scalar) = key.fields().get(pos) else {
-            continue;
-        };
-        let Some(k_dyn) = DynamicValue::from_scalar(k_scalar) else {
-            continue;
-        };
-        if let Some(z_bounds) = chunk.cached_col_bounds.get(&col_id)
-            && let Some((min_opt, max_opt)) = z_bounds.get(zone_idx)
-        {
-            if let Some(lo_s) = min_opt
-                && let Some(lo_dyn) = DynamicValue::from_scalar(lo_s)
-                && k_dyn.partial_cmp_value(&lo_dyn) == Some(Ordering::Less)
-            {
-                return false;
-            }
-            if let Some(hi_s) = max_opt
-                && let Some(hi_dyn) = DynamicValue::from_scalar(hi_s)
-                && k_dyn.partial_cmp_value(&hi_dyn) == Some(Ordering::Greater)
-            {
-                return false;
-            }
-        }
-    }
-    true
-}
-
 fn try_probe_sorted_primary(
     search: &Search<'_>,
-    candidates: &[(u32, CompositeKey)],
+    task: &KeyChunkTask,
     order: SortOrder,
 ) -> VortexResult<Option<RowSet>> {
-    let mut scalar_keys: Vec<&Scalar> = Vec::with_capacity(candidates.len());
-    for (_, ck) in candidates {
+    let mut scalar_keys: Vec<&Scalar> = Vec::with_capacity(task.candidates.len());
+    for &idx in &task.candidates {
+        let ck = &task.keys[idx as usize];
         let Some(first) = ck.fields().first() else {
             return Ok(None);
         };
@@ -311,7 +216,7 @@ fn encode_scalar_key_le(s: &Scalar, leaf_dtype: &DType, out: &mut Vec<u8>) -> bo
 fn match_decoded_keys_to_requests(
     decoded_cols: &[ArrayRef],
     local_ordinals: &[u64],
-    candidates: &[(u32, CompositeKey)],
+    task: &KeyChunkTask,
     primary: SortOrder,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Vec<(u64, u32)>> {
@@ -321,83 +226,99 @@ fn match_decoded_keys_to_requests(
         return Ok(Vec::new());
     }
 
-    let mut canon_cols = Vec::with_capacity(ncols);
+    let mut columns = Vec::with_capacity(ncols);
     for col in decoded_cols {
-        canon_cols.push(col.clone().execute::<Canonical>(ctx)?.into_array());
+        if col.len() != nrows {
+            vortex_bail!("decoded point keys have a different length than their selection");
+        }
+        let array = col.clone().execute::<Canonical>(ctx)?;
+        let valid = array
+            .clone()
+            .into_array()
+            .validity()?
+            .execute_mask(nrows, ctx)?;
+        columns.push(KeyColumn { array, valid });
     }
 
-    let mut key_index: FxHashMap<DynamicValue, KeyCandidateBucket> = FxHashMap::default();
-    for (req_idx, ck) in candidates {
-        let mut dyn_fields = Vec::with_capacity(ncols);
-        let mut valid_key = true;
-        for (pos, f) in ck.fields().iter().enumerate() {
-            let equality = if pos == 0 {
-                primary
-            } else {
-                SortOrder::ascending_sql()
-            };
-            if let Some(dv) = DynamicValue::key(f, equality) {
-                dyn_fields.push(dv);
-            } else {
-                valid_key = false;
-                break;
-            }
+    // Hash the entire tuple. A popular leading field must not force a
+    // linear scan of every request for each matching physical row.
+    type Tuple = SmallVec<[DynamicValue; 2]>;
+    let mut index: FxHashMap<Tuple, SmallVec<[u32; 1]>> = FxHashMap::default();
+    let equality = |pos| {
+        if pos == 0 {
+            primary
+        } else {
+            SortOrder::ascending_sql()
         }
-        if !valid_key || dyn_fields.len() != ncols {
-            continue;
+    };
+    for &idx in &task.candidates {
+        let key = &task.keys[idx as usize];
+        let tuple = key
+            .fields()
+            .iter()
+            .enumerate()
+            .map(|(pos, value)| DynamicValue::key(value, equality(pos)))
+            .collect::<Option<Tuple>>();
+        if let Some(tuple) = tuple {
+            index.entry(tuple).or_default().push(idx);
         }
-        let head = dyn_fields[0].clone();
-        key_index
-            .entry(head)
-            .or_default()
-            .push((*req_idx, dyn_fields));
     }
-    if key_index.is_empty() {
-        return Ok(Vec::new());
-    }
-
     let mut out = Vec::new();
-    for (row_pos, &local_ord) in local_ordinals.iter().enumerate() {
-        let s0 = canon_cols[0].execute_scalar(row_pos, ctx)?;
-        let Some(dv0) = DynamicValue::key(&s0, primary) else {
-            continue;
-        };
-        let Some(bucket) = key_index.get(&dv0) else {
-            continue;
-        };
-
-        let mut row_tail: Option<Vec<DynamicValue>> = None;
-        for (req_idx, target_fields) in bucket {
-            if ncols == 1 {
-                out.push((local_ord, *req_idx));
-                continue;
-            }
-            if row_tail.is_none() {
-                let mut tail = Vec::with_capacity(ncols - 1);
-                let mut all_non_null = true;
-                for c in &canon_cols[1..] {
-                    let sc = c.execute_scalar(row_pos, ctx)?;
-                    if let Some(dv) = DynamicValue::key(&sc, SortOrder::ascending_sql()) {
-                        tail.push(dv);
-                    } else {
-                        all_non_null = false;
-                        break;
-                    }
-                }
-                if !all_non_null {
-                    break;
-                }
-                row_tail = Some(tail);
-            }
-            if let Some(rt) = &row_tail
-                && rt.as_slice() == &target_fields[1..]
-            {
-                out.push((local_ord, *req_idx));
-            }
+    if index.is_empty() {
+        return Ok(out);
+    }
+    let mut tuple = Tuple::with_capacity(ncols);
+    'rows: for (row, &local) in local_ordinals.iter().enumerate() {
+        tuple.clear();
+        for (pos, col) in columns.iter().enumerate() {
+            let Some(value) = col.key(row, equality(pos), ctx)? else {
+                continue 'rows;
+            };
+            tuple.push(value);
+        }
+        if let Some(requests) = index.get(&tuple) {
+            out.extend(requests.iter().map(|&idx| (local, idx)));
         }
     }
-
     Ok(out)
+}
+
+struct KeyColumn {
+    array: Canonical,
+    valid: Mask,
+}
+
+impl KeyColumn {
+    fn key(
+        &self,
+        row: usize,
+        order: SortOrder,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<DynamicValue>> {
+        if !self.valid.value(row) {
+            return Ok(order.null_eq.then_some(DynamicValue::Null));
+        }
+        let value = match &self.array {
+            Canonical::Primitive(array) => match_each_native_ptype!(array.ptype(), |T| {
+                DynamicValue::primitive(PValue::from(array.as_slice::<T>()[row]))
+            }),
+            Canonical::Bool(array) => DynamicValue::Bool(array.to_bit_buffer().value(row)),
+            Canonical::VarBinView(array) => {
+                if matches!(array.dtype(), DType::Utf8(_)) {
+                    DynamicValue::Utf8(array.bytes_at(row))
+                } else {
+                    DynamicValue::Bytes(array.bytes_at(row))
+                }
+            }
+            other => {
+                return Ok(DynamicValue::key(
+                    &other.clone().into_array().execute_scalar(row, ctx)?,
+                    order,
+                ));
+            }
+        };
+        Ok(value.normalize(order))
+    }
 }
 
 pub(super) fn expand_row_set_ordinals(rows: &RowSet) -> Vec<u64> {
@@ -480,8 +401,8 @@ enum DynamicValue {
     U64(u64),
     F64Bits(u64),
     Bool(bool),
-    Utf8(String),
-    Bytes(Vec<u8>),
+    Utf8(ByteBuffer),
+    Bytes(ByteBuffer),
 }
 
 impl DynamicValue {
@@ -489,7 +410,11 @@ impl DynamicValue {
         if s.is_null() {
             return order.null_eq.then_some(Self::Null);
         }
-        match Self::from_scalar(s)? {
+        Self::from_scalar(s)?.normalize(order)
+    }
+
+    fn normalize(self, order: SortOrder) -> Option<Self> {
+        match self {
             Self::F64Bits(bits) if f64::from_bits(bits).is_nan() => {
                 order.nan_eq.then_some(Self::F64Bits(f64::NAN.to_bits()))
             }
@@ -502,48 +427,52 @@ impl DynamicValue {
             return None;
         }
         if let Some(p) = s.as_primitive_opt() {
-            return match p.pvalue()? {
-                PValue::I8(v) => Some(Self::I64(i64::from(v))),
-                PValue::I16(v) => Some(Self::I64(i64::from(v))),
-                PValue::I32(v) => Some(Self::I64(i64::from(v))),
-                PValue::I64(v) => Some(Self::I64(v)),
-                PValue::U8(v) => Some(Self::U64(u64::from(v))),
-                PValue::U16(v) => Some(Self::U64(u64::from(v))),
-                PValue::U32(v) => Some(Self::U64(u64::from(v))),
-                PValue::U64(v) => Some(Self::U64(v)),
-                PValue::F16(v) => {
-                    let f = f64::from(v.to_f32());
-                    Some(Self::F64Bits(if f == 0.0 {
-                        0.0_f64.to_bits()
-                    } else {
-                        f.to_bits()
-                    }))
-                }
-                PValue::F32(v) => {
-                    let f = f64::from(v);
-                    Some(Self::F64Bits(if f == 0.0 {
-                        0.0_f64.to_bits()
-                    } else {
-                        f.to_bits()
-                    }))
-                }
-                PValue::F64(v) => Some(Self::F64Bits(if v == 0.0 {
-                    0.0_f64.to_bits()
-                } else {
-                    v.to_bits()
-                })),
-            };
+            return Some(Self::primitive(p.pvalue()?));
         }
         if let Some(b) = s.as_bool_opt() {
             return b.value().map(Self::Bool);
         }
         if let Some(u) = s.as_utf8_opt() {
-            return u.value().map(|bs| Self::Utf8(bs.as_str().to_owned()));
+            return u.value().map(|bs| Self::Utf8(bs.inner().clone()));
         }
         if let Some(bin) = s.as_binary_opt() {
-            return bin.value().map(|b| Self::Bytes(b.as_slice().to_vec()));
+            return bin.value().map(|b| Self::Bytes(b.clone()));
         }
         None
+    }
+
+    fn primitive(value: PValue) -> Self {
+        match value {
+            PValue::I8(v) => Self::I64(i64::from(v)),
+            PValue::I16(v) => Self::I64(i64::from(v)),
+            PValue::I32(v) => Self::I64(i64::from(v)),
+            PValue::I64(v) => Self::I64(v),
+            PValue::U8(v) => Self::U64(u64::from(v)),
+            PValue::U16(v) => Self::U64(u64::from(v)),
+            PValue::U32(v) => Self::U64(u64::from(v)),
+            PValue::U64(v) => Self::U64(v),
+            PValue::F16(v) => {
+                let f = f64::from(v.to_f32());
+                Self::F64Bits(if f == 0.0 {
+                    0.0_f64.to_bits()
+                } else {
+                    f.to_bits()
+                })
+            }
+            PValue::F32(v) => {
+                let f = f64::from(v);
+                Self::F64Bits(if f == 0.0 {
+                    0.0_f64.to_bits()
+                } else {
+                    f.to_bits()
+                })
+            }
+            PValue::F64(v) => Self::F64Bits(if v == 0.0 {
+                0.0_f64.to_bits()
+            } else {
+                v.to_bits()
+            }),
+        }
     }
 
     fn partial_cmp_value(&self, other: &Self) -> Option<Ordering> {

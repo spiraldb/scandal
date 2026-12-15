@@ -149,7 +149,8 @@ pub(super) struct RandomPayloadProjection {
 #[derive(Debug)]
 pub(super) struct KeyChunkTask {
     projection_id: ProjectionId,
-    pub(super) candidates: Vec<(u32, CompositeKey)>,
+    keys: Arc<[CompositeKey]>,
+    candidates: Vec<u32>,
 }
 
 #[derive(Debug, Default)]
