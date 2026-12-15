@@ -185,8 +185,7 @@ impl DecodedDictValues {
         }
     }
 
-    /// Forces full UTF-8 validation on all dictionary entries (used by standalone `Plan::Dict::values`
-    /// when codes are decoded separately in `Plan::Dict::codes`).
+    /// Consumes a decoded dictionary, validating any deferred UTF-8 entries.
     pub fn into_eager_array(self) -> VortexResult<ArrayRef> {
         match self {
             Self::Ready { array, .. } => Ok(array),
@@ -241,6 +240,39 @@ impl ParquetDictDecoder {
         descr: &ColumnDescPtr,
         target_dtype: &DType,
     ) -> VortexResult<DecodedDictValues> {
+        let (buf, dict_len) = Self::dictionary_payload(dict_page)?;
+        let non_null_dt = target_dtype.as_nonnullable();
+
+        if descr.physical_type() == PhysicalType::BYTE_ARRAY && non_null_dt.is_utf8() {
+            let (views, slices) = Self::parse_plain_byte_views_and_spans(buf, dict_len)?;
+            let backing: Arc<[ByteBuffer]> = Arc::from([ByteBuffer::from(buf.clone())]);
+            return Ok(DecodedDictValues::DeferredUtf8 {
+                raw_bytes: buf.clone(),
+                backing,
+                views,
+                slices,
+                all_utf8_validated: AtomicBool::new(false),
+            });
+        }
+
+        Ok(DecodedDictValues::Ready {
+            array: Self::decode_values(buf, dict_len, descr, &non_null_dt)?,
+            logical_len: dict_len,
+        })
+    }
+
+    /// Standalone values leaves require every entry. Build and validate string
+    /// views in one pass without allocating the deferred decoder's span table.
+    pub(super) fn decode_eager_values(
+        page: &Page,
+        descr: &ColumnDescPtr,
+        dtype: &DType,
+    ) -> VortexResult<ArrayRef> {
+        let (buf, len) = Self::dictionary_payload(page)?;
+        Self::decode_values(buf, len, descr, &dtype.as_nonnullable())
+    }
+
+    fn dictionary_payload(dict_page: &Page) -> VortexResult<(&Bytes, usize)> {
         let Page::DictionaryPage {
             buf,
             num_values,
@@ -262,42 +294,27 @@ impl ParquetDictDecoder {
 
         let dict_len = usize::try_from(*num_values)
             .map_err(|e| vortex_err!("Dictionary num_values overflow: {e}"))?;
-        let non_null_dt = target_dtype.as_nonnullable();
+        Ok((buf, dict_len))
+    }
 
-        if descr.physical_type() == PhysicalType::BYTE_ARRAY && non_null_dt.is_utf8() {
-            let (views, slices) = Self::parse_plain_byte_views_and_spans(buf, dict_len)?;
-            let backing: Arc<[ByteBuffer]> = Arc::from([ByteBuffer::from(buf.clone())]);
-            return Ok(DecodedDictValues::DeferredUtf8 {
-                raw_bytes: buf.clone(),
-                backing,
-                views,
-                slices,
-                all_utf8_validated: AtomicBool::new(false),
-            });
-        }
-
+    fn decode_values(
+        buf: &Bytes,
+        dict_len: usize,
+        descr: &ColumnDescPtr,
+        dtype: &DType,
+    ) -> VortexResult<ArrayRef> {
         if dict_len == 0 {
-            // Create 1 dummy zero entry so all-null pages (`codes = [0], validity = [false]`) can still
-            // form a valid Vortex `DictArray` without out-of-bounds code checks!
-            let dummy = Self::one_zero_value_array(descr, &non_null_dt)?;
-            return Ok(DecodedDictValues::Ready {
-                array: dummy,
-                logical_len: 0,
-            });
+            // All-null pages still need a valid slot for the placeholder code.
+            return Self::one_zero_value_array(descr, dtype);
         }
-
-        let array = PlainDecoder::decode_values_with_validity(
+        PlainDecoder::decode_values_with_validity(
             Encoding::PLAIN,
             descr.physical_type(),
             descr.type_length(),
             buf,
             &PageValidity::NonNullable(dict_len),
-            &non_null_dt,
-        )?;
-        Ok(DecodedDictValues::Ready {
-            array,
-            logical_len: dict_len,
-        })
+            dtype,
+        )
     }
 
     /// Decodes a dictionary-encoded data page (`RLE_DICTIONARY` or `PLAIN_DICTIONARY`) directly into
@@ -350,8 +367,7 @@ impl ParquetDictDecoder {
         Ok(DictArray::try_new(codes_arr, values)?.into_array())
     }
 
-    /// Decodes **only** the `u32` dictionary codes (`PrimitiveArray`) of a dictionary-encoded data page,
-    /// used by `Plan::Dict::codes` (`ParquetDictCodesLeaf`) without materializing dictionary values!
+    /// Decodes a single page into `u32` codes without materializing dictionary values.
     pub fn decode_codes_only(
         data_page: &Page,
         descr: &ColumnDescPtr,

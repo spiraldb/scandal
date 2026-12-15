@@ -16,15 +16,14 @@ use parquet::column::page::Page;
 use parquet::file::metadata::ColumnChunkMetaData;
 use parquet::file::page_index::offset_index::PageLocation;
 use parquet::schema::types::ColumnDescPtr;
-use vortex_array::arrays::bool::BoolArrayExt;
-use vortex_array::arrays::{Bool, ChunkedArray, DictArray, Primitive, PrimitiveArray};
+use vortex_array::arrays::{ChunkedArray, DictArray, PrimitiveArray};
 #[allow(deprecated)]
 use vortex_array::builders::builder_with_capacity;
 use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, IntoArray};
 use vortex_buffer::filter::append_filtered;
-use vortex_buffer::{BitBufferMut, Buffer, BufferMut};
+use vortex_buffer::{BitBuffer, BitBufferMut, Buffer, BufferMut};
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 use vortex_mask::Mask;
 
@@ -439,29 +438,17 @@ impl SkippedPageDecoder {
                 let prior_len = fused_codes.len();
                 let direct = validity.is_all_present() && mask.true_count() == item.page_rows;
                 scratch.clear();
-                if validity.present_count() > 0 {
-                    vortex_ensure!(
-                        matches!(
-                            page.encoding(),
-                            Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY
-                        ),
-                        "Expected dictionary-encoded Parquet data page"
-                    );
-                    let (&width, stream) = encoded
-                        .split_first()
-                        .ok_or_else(|| vortex_err!("Empty Parquet dictionary code stream"))?;
-                    HybridRleDecoder::decode_u32_append(
-                        stream,
-                        width,
-                        validity.present_count(),
-                        dict_len,
-                        if direct {
-                            &mut fused_codes
-                        } else {
-                            &mut scratch
-                        },
-                    )?;
-                }
+                Self::append_present_codes(
+                    page,
+                    &encoded,
+                    validity.present_count(),
+                    dict_len,
+                    if direct {
+                        &mut fused_codes
+                    } else {
+                        &mut scratch
+                    },
+                )?;
                 let span = offset..offset + mask.len();
                 let scattered;
                 let codes = if let PageValidity::Nullable { valid, .. } = &validity {
@@ -524,46 +511,70 @@ impl SkippedPageDecoder {
             .iter()
             .map(|r| usize::try_from(r.end.saturating_sub(r.start)).unwrap_or(0))
             .sum();
-        let sound_locs =
-            locations.filter(|l| PageRangePlanner::offset_index_is_sound(l, &chunk_range, rg_rows));
-        let reader = Arc::new(SparseChunkReader::from_slices(file_len, slices)?);
-
         let mut fused_codes = BufferMut::<u32>::with_capacity(total_sel_rows);
-        let mut validity_buf: Option<vortex_buffer::BitBufferMut> = None;
-        let append_validity = |vbuf: &mut Option<vortex_buffer::BitBufferMut>,
-                               prior_len: usize,
-                               page_val: &Validity,
-                               page_len: usize,
-                               total_cap: usize|
-         -> VortexResult<()> {
-            match page_val {
-                Validity::NonNullable | Validity::AllValid => {
-                    if let Some(b) = vbuf {
-                        b.append_n(true, page_len);
+        let mut validity_buf: Option<BitBufferMut> = None;
+        let mut scratch = BufferMut::<u32>::empty();
+
+        // Indexed reads and streaming reads differ only in how they find the page.
+        let mut append_page =
+            |page: &Page, page_rows: usize, runs: &[Range<usize>]| -> VortexResult<()> {
+                vortex_ensure!(
+                    page.is_data_page() && usize::try_from(page.num_values())? == page_rows,
+                    "Parquet dictionary page row count disagrees with planned rows"
+                );
+                let prior = fused_codes.len();
+                let new_validity = || {
+                    let mut bits = BitBufferMut::with_capacity(total_sel_rows);
+                    bits.append_n(true, prior);
+                    bits
+                };
+                if runs.len() == 1 && runs[0] == (0..page_rows) {
+                    let (encoded, levels) =
+                        DefLevelSplitter::split_flat_page(page, descr.max_def_level())?;
+                    scratch.clear();
+                    Self::append_present_codes(
+                        page,
+                        &encoded,
+                        levels.present_count(),
+                        dict_len,
+                        if levels.is_all_present() {
+                            &mut fused_codes
+                        } else {
+                            &mut scratch
+                        },
+                    )?;
+                    if let PageValidity::Nullable { valid, .. } = levels {
+                        let bits = validity_buf.get_or_insert_with(new_validity);
+                        let mut present = scratch.as_slice().iter();
+                        for live in valid {
+                            bits.append(live);
+                            fused_codes.push(if live {
+                                *present.next().ok_or_else(|| {
+                                    vortex_err!("Missing non-null dictionary code")
+                                })?
+                            } else {
+                                0
+                            });
+                        }
+                        debug_assert!(present.next().is_none());
+                        return Ok(());
+                    }
+                } else {
+                    let (codes, bits, _) =
+                        Self::decode_selected_dict_codes(page, descr, runs, dict_len, false)?;
+                    fused_codes.extend_from_slice(codes.as_slice());
+                    if let Some(bits) = bits {
+                        validity_buf
+                            .get_or_insert_with(new_validity)
+                            .append_buffer(&bits);
+                        return Ok(());
                     }
                 }
-                Validity::AllInvalid => {
-                    let b = vbuf.get_or_insert_with(|| {
-                        let mut nb = vortex_buffer::BitBufferMut::with_capacity(total_cap);
-                        nb.append_n(true, prior_len);
-                        nb
-                    });
-                    b.append_n(false, page_len);
+                if let Some(bits) = &mut validity_buf {
+                    bits.append_n(true, fused_codes.len() - prior);
                 }
-                Validity::Array(arr) => {
-                    let b = vbuf.get_or_insert_with(|| {
-                        let mut nb = vortex_buffer::BitBufferMut::with_capacity(total_cap);
-                        nb.append_n(true, prior_len);
-                        nb
-                    });
-                    let bool_arr = arr
-                        .as_opt::<Bool>()
-                        .ok_or_else(|| vortex_err!("Expected Bool validity array"))?;
-                    b.append_buffer(&bool_arr.to_bit_buffer());
-                }
-            }
-            Ok(())
-        };
+                Ok(())
+            };
 
         if let Some(locs) = sound_locs {
             let work = Self::collect_indexed_work(locs, rg_rows, &rg_runs)?;
@@ -580,70 +591,7 @@ impl SkippedPageDecoder {
                 boundary_page_cache,
             )?;
             for (item, page) in work.iter().zip(pages.iter()) {
-                let is_full =
-                    item.local_runs.len() == 1 && item.local_runs[0] == (0..item.page_rows);
-                if is_full {
-                    let (enc_codes, pv) =
-                        DefLevelSplitter::split_flat_page(page, descr.max_def_level())?;
-                    if pv.is_all_present() {
-                        let present = pv.present_count();
-                        if present > 0 {
-                            let prior_len = fused_codes.len();
-                            let (&bw, stream) = enc_codes
-                                .split_first()
-                                .ok_or_else(|| vortex_err!("Empty Parquet dict code stream"))?;
-                            HybridRleDecoder::decode_u32_append(
-                                stream,
-                                bw,
-                                present,
-                                dict_len,
-                                &mut fused_codes,
-                            )?;
-                            if let Some(b) = validity_buf.as_mut() {
-                                b.append_n(true, fused_codes.len() - prior_len);
-                            }
-                        }
-                        continue;
-                    }
-                    let prior_len = fused_codes.len();
-                    let decoded = ParquetDictDecoder::decode_codes_only(
-                        page,
-                        descr,
-                        dict_len,
-                        nullable_codes,
-                    )?;
-                    let prim = decoded.as_opt::<Primitive>().ok_or_else(|| {
-                        vortex_err!("Expected PrimitiveArray from decode_codes_only")
-                    })?;
-                    fused_codes.extend_from_slice(prim.as_slice::<u32>());
-                    let prim_val = prim.validity()?;
-                    append_validity(
-                        &mut validity_buf,
-                        prior_len,
-                        &prim_val,
-                        prim.len(),
-                        total_sel_rows,
-                    )?;
-                } else {
-                    let prior_len = fused_codes.len();
-                    let (sel_codes, sel_validity, _) = Self::decode_selected_dict_codes(
-                        page,
-                        descr,
-                        &item.local_runs,
-                        dict_len,
-                        nullable_codes,
-                        false,
-                    )?;
-                    let sel_len = sel_codes.len();
-                    fused_codes.extend_from_slice(sel_codes.as_slice());
-                    append_validity(
-                        &mut validity_buf,
-                        prior_len,
-                        &sel_validity,
-                        sel_len,
-                        total_sel_rows,
-                    )?;
-                }
+                append_page(page, item.page_rows, &item.local_runs)?;
             }
         } else {
             let mut stream = PageStream::try_new(reader, col_meta, rg_rows, None)?;
@@ -686,74 +634,18 @@ impl SkippedPageDecoder {
                     continue;
                 }
 
-                let is_full = local_runs.len() == 1 && local_runs[0] == (0..page_rows);
-                if is_full {
-                    let (enc_codes, pv) =
-                        DefLevelSplitter::split_flat_page(&page, descr.max_def_level())?;
-                    if pv.is_all_present() {
-                        let present = pv.present_count();
-                        if present > 0 {
-                            let prior_len = fused_codes.len();
-                            let (&bw, cstream) = enc_codes
-                                .split_first()
-                                .ok_or_else(|| vortex_err!("Empty Parquet dict code stream"))?;
-                            HybridRleDecoder::decode_u32_append(
-                                cstream,
-                                bw,
-                                present,
-                                dict_len,
-                                &mut fused_codes,
-                            )?;
-                            if let Some(b) = validity_buf.as_mut() {
-                                b.append_n(true, fused_codes.len() - prior_len);
-                            }
-                        }
-                        continue;
-                    }
-                    let prior_len = fused_codes.len();
-                    let decoded = ParquetDictDecoder::decode_codes_only(
-                        &page,
-                        descr,
-                        dict_len,
-                        nullable_codes,
-                    )?;
-                    let prim = decoded.as_opt::<Primitive>().ok_or_else(|| {
-                        vortex_err!("Expected PrimitiveArray from decode_codes_only")
-                    })?;
-                    fused_codes.extend_from_slice(prim.as_slice::<u32>());
-                    let prim_val = prim.validity()?;
-                    append_validity(
-                        &mut validity_buf,
-                        prior_len,
-                        &prim_val,
-                        prim.len(),
-                        total_sel_rows,
-                    )?;
-                } else {
-                    let prior_len = fused_codes.len();
-                    let (sel_codes, sel_validity, _) = Self::decode_selected_dict_codes(
-                        &page,
-                        descr,
-                        &local_runs,
-                        dict_len,
-                        nullable_codes,
-                        false,
-                    )?;
-                    let sel_len = sel_codes.len();
-                    fused_codes.extend_from_slice(sel_codes.as_slice());
-                    append_validity(
-                        &mut validity_buf,
-                        prior_len,
-                        &sel_validity,
-                        sel_len,
-                        total_sel_rows,
-                    )?;
-                }
+                append_page(&page, page_rows, &local_runs)?;
             }
         }
-        if fused_codes.is_empty() {
-            return Ok(builder_with_capacity(&codes_dtype, 0).finish());
-        }
+        vortex_ensure!(
+            fused_codes.len() == total_sel_rows,
+            "Incomplete Parquet dictionary code selection"
+        );
+        debug_assert!(
+            validity_buf
+                .as_ref()
+                .is_none_or(|bits| bits.len() == fused_codes.len())
+        );
         let validity = match validity_buf {
             Some(b) => Validity::from(b.freeze()),
             None if nullable_codes => Validity::AllValid,
@@ -973,11 +865,15 @@ impl SkippedPageDecoder {
                 descr,
                 local_runs,
                 Some(dict.len()),
-                dtype.is_nullable(),
                 collect_present_sel,
             )?;
             let values = dict.resolve_values_for_codes(&present_sel_codes)?;
-            let codes_arr = PrimitiveArray::new(sel_codes, sel_validity).into_array();
+            let validity = match sel_validity {
+                Some(bits) => Validity::from(bits),
+                None if dtype.is_nullable() => Validity::AllValid,
+                None => Validity::NonNullable,
+            };
+            let codes_arr = PrimitiveArray::new(sel_codes, validity).into_array();
             return Ok(DictArray::try_new(codes_arr, values)?.into_array());
         }
 
@@ -996,25 +892,44 @@ impl SkippedPageDecoder {
         Ok(ChunkedArray::try_new(parts, dtype.clone())?.into_array())
     }
 
+    #[allow(deprecated)]
+    fn append_present_codes(
+        page: &Page,
+        encoded: &[u8],
+        count: usize,
+        dict_len: Option<usize>,
+        out: &mut BufferMut<u32>,
+    ) -> VortexResult<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        vortex_ensure!(
+            matches!(
+                page.encoding(),
+                Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY
+            ),
+            "Expected dictionary-encoded Parquet data page"
+        );
+        let (&width, stream) = encoded
+            .split_first()
+            .ok_or_else(|| vortex_err!("Empty Parquet dictionary code stream"))?;
+        HybridRleDecoder::decode_u32_append(stream, width, count, dict_len, out)
+    }
+
     fn decode_selected_dict_codes(
         page: &Page,
         descr: &ColumnDescPtr,
         local_runs: &[Range<usize>],
         dict_len: Option<usize>,
-        nullable_codes: bool,
         collect_present_sel: bool,
-    ) -> VortexResult<(Buffer<u32>, Validity, Vec<u32>)> {
+    ) -> VortexResult<(Buffer<u32>, Option<BitBuffer>, Vec<u32>)> {
         let (encoded_codes, page_valid) =
             DefLevelSplitter::split_flat_page(page, descr.max_def_level())?;
         let present = page_valid.present_count();
-        let all_present_codes: Buffer<u32> = if present == 0 {
-            Buffer::empty()
-        } else {
-            let (&bit_width, code_stream) = encoded_codes
-                .split_first()
-                .ok_or_else(|| vortex_err!("Empty Parquet dictionary code stream"))?;
-            HybridRleDecoder::decode_u32(code_stream, bit_width, present)?
-        };
+        // Only selected codes need to be in bounds, so check them after selection.
+        let mut codes = BufferMut::empty();
+        Self::append_present_codes(page, &encoded_codes, present, None, &mut codes)?;
+        let all_present_codes = codes.freeze();
 
         let sel_len: usize = local_runs.iter().map(Range::len).sum();
         let code_slice = all_present_codes.as_slice();
@@ -1031,17 +946,12 @@ impl SkippedPageDecoder {
                     vortex_ensure!((c as usize) < d_len, "Dictionary code {c} >= {d_len}");
                 }
             }
-            let validity = if nullable_codes {
-                Validity::AllValid
-            } else {
-                Validity::NonNullable
-            };
             let present_sel = if collect_present_sel {
                 sub.to_vec()
             } else {
                 Vec::new()
             };
-            return Ok((all_present_codes.slice(r), validity, present_sel));
+            return Ok((all_present_codes.slice(r), None, present_sel));
         }
 
         let mut out_codes = BufferMut::<u32>::with_capacity(sel_len);
@@ -1064,11 +974,7 @@ impl SkippedPageDecoder {
                         }
                     }
                 }
-                if nullable_codes {
-                    Validity::AllValid
-                } else {
-                    Validity::NonNullable
-                }
+                None
             }
             PageValidity::Nullable { valid, .. } => {
                 let mut bits = BitBufferMut::with_capacity(sel_len);
@@ -1101,15 +1007,7 @@ impl SkippedPageDecoder {
                     }
                     valid_cursor = r.end;
                 }
-                if !any_null {
-                    if nullable_codes {
-                        Validity::AllValid
-                    } else {
-                        Validity::NonNullable
-                    }
-                } else {
-                    Validity::from(bits.freeze())
-                }
+                any_null.then(|| bits.freeze())
             }
         };
 
