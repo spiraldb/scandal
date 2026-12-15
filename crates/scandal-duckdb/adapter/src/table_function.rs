@@ -13,9 +13,9 @@ use parking_lot::Mutex;
 use prost::Message;
 use scandal::ScanSessionExt;
 use scandal::io::IoScheduler;
-use scandal::operator::scan::AccumulatorSet;
 pub use scandal::operator::scan::Cardinality;
 use scandal::operator::scan::ScanRequest;
+use scandal::operator::scan::{AccumulatorSet, ColumnFacts};
 use scandal::plan::AggRequest;
 use scandal::plan::Emit;
 use scandal::plan::IntegerSum;
@@ -844,14 +844,14 @@ fn try_push_projection_aggregate(
 pub(crate) fn cardinality(
     bind: &BindState,
     files: u64,
-    bounds: impl FnMut(scandal::plan::FieldId) -> Option<(i64, i64)>,
+    facts: impl FnMut(scandal::plan::FieldId) -> ColumnFacts,
 ) -> Cardinality {
     let input = bind.first_cardinality.extrapolate(files);
     if !bind.aggregates.is_empty() {
         // DuckDB sizes parallel partial aggregation from the input weight.
         return Cardinality::Estimate(input.rows().max(1));
     }
-    let rows = input.filtered(&bind.dtype, &bind.filters, bounds);
+    let rows = input.filtered(&bind.dtype, &bind.filters, facts);
     if bind.unnest.is_some() {
         // Parent selectivity is useful for planning but never bounds the
         // number of emitted elements. Element filters have a different domain.

@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-use scandal::plan::{AggRequest, FieldId, LazyNode, ValueBound};
-use vortex::aggregate_fn::fns::null_count::NullCount;
-use vortex::aggregate_fn::{AggregateFnVTableExt, EmptyOptions};
+use scandal::operator::scan::ColumnFacts;
+use scandal::plan::{FieldId, LazyNode};
 use vortex::dtype::DType;
 
 use super::{BoundSource, TableBindState};
@@ -21,23 +20,10 @@ impl TableBindState {
         }
     }
 
-    pub(crate) fn integer_bounds(&self, field: FieldId) -> Option<(i64, i64)> {
-        let file = self.snapshot()?;
-        let root = file.dtype();
-        let dtype = root.as_struct_fields_opt()?.field_by_index(field.0)?;
-        if root.is_nullable() || !matches!(dtype, DType::Primitive(p, _) if p.is_int()) {
-            return None;
-        }
-        let bound = |upper| {
-            let request = ValueBound::top_field(root, field, upper).ok()?;
-            let value = file.value_bound_with_budget(&request, MAX_SUMMARIES)?;
-            if value.dtype().as_nullable() != dtype.as_nullable() {
-                return None;
-            }
-            value.as_primitive_opt()?.as_opt::<i64>()?
-        };
-        let (lo, hi) = (bound(false)?, bound(true)?);
-        (lo <= hi).then_some((lo, hi))
+    pub(crate) fn column_facts(&self, field: FieldId) -> ColumnFacts {
+        self.snapshot()
+            .map(|node| ColumnFacts::with_budget(node, field, MAX_SUMMARIES))
+            .unwrap_or_default()
     }
 
     pub(crate) fn statistics(&self, column: usize) -> Option<DuckDbScanStats> {
@@ -55,17 +41,14 @@ impl TableBindState {
         {
             return None;
         }
-        let nulls = || {
-            let request = AggRequest::top_field(root, field, NullCount.bind(EmptyOptions)).ok()?;
-            file.exact_summary_with_budget(&request, MAX_SUMMARIES)?
-                .as_primitive_opt()?
-                .as_opt::<u64>()?
-        };
+        let facts = self.column_facts(field);
         let mut stats = DuckDbScanStats {
-            no_nulls: !dtype.is_nullable() || nulls() == Some(0),
+            no_nulls: facts.null_count() == Some(0),
             ..Default::default()
         };
-        if let Some((lo, hi)) = self.integer_bounds(field) {
+        if matches!(dtype,DType::Primitive(p,_) if p.is_int())
+            && let Some((lo, hi)) = facts.integer_bounds()
+        {
             stats.has_bounds = true;
             stats.minimum = lo;
             stats.maximum = hi;

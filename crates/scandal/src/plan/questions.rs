@@ -11,7 +11,11 @@ use super::{
 };
 use crate::RowDomain;
 use crate::format::{ZoneAnswers, ZoneGrain};
-use crate::operator::scan::Cardinality;
+use crate::operator::scan::{Cardinality, ColumnFacts};
+use vortex_array::aggregate_fn::fns::{max::Max, min::Min, null_count::NullCount};
+use vortex_array::aggregate_fn::{
+    AggregateFnRef, AggregateFnVTableExt, EmptyOptions, NumericalAggregateOpts,
+};
 
 #[cfg(test)]
 mod tests;
@@ -292,5 +296,67 @@ impl Cardinality {
     #[must_use]
     pub fn may_have_deletes(self, physical: RowDomain) -> bool {
         !matches!((self, physical), (Self::Exact(a), RowDomain::Exact(b)) if a == b)
+    }
+}
+
+impl ColumnFacts {
+    /// Collect exact statistics during registration from already open metadata.
+    #[must_use]
+    pub fn of_node(node: &dyn LazyNode, field: FieldId) -> Self {
+        Self::read(node, field, None).unwrap_or_default()
+    }
+
+    /// Estimate from conservative bounds and exact null counts, inspecting at
+    /// most the given number of resident summaries per fact.
+    #[must_use]
+    pub fn with_budget(node: &dyn LazyNode, field: FieldId, limit: usize) -> Self {
+        Self::read(node, field, Some(limit)).unwrap_or_default()
+    }
+
+    fn read(node: &dyn LazyNode, field: FieldId, limit: Option<usize>) -> Option<Self> {
+        let root = node.dtype();
+        if root.is_nullable() {
+            return None;
+        }
+        let dtype = root.as_struct_fields_opt()?.field_by_index(field.0)?;
+        let ask = |func: AggregateFnRef| {
+            let req = AggRequest::top_field(root, field, func).ok()?;
+            match limit {
+                Some(n) => node.exact_summary_with_budget(&req, n),
+                None => node.exact_summary(&req),
+            }
+        };
+        let nulls = if dtype.is_nullable() {
+            ask(NullCount.bind(EmptyOptions)).and_then(|s| {
+                let p = s.as_primitive_opt()?;
+                if !p.ptype().is_int() {
+                    return None;
+                }
+                p.as_opt::<u64>()?
+            })
+        } else {
+            Some(0)
+        };
+        let bound = |upper| {
+            let scalar = if let Some(n) = limit {
+                let req = ValueBound::top_field(root, field, upper).ok()?;
+                node.value_bound_with_budget(&req, n)?
+            } else if upper {
+                ask(Max.bind(NumericalAggregateOpts::default()))?
+            } else {
+                ask(Min.bind(NumericalAggregateOpts::default()))?
+            };
+            Self::coordinate(&dtype, &scalar)
+        };
+        let bounds = if Self::supports(&dtype) {
+            bound(false).zip(bound(true)).filter(|(lo, hi)| lo <= hi)
+        } else {
+            None
+        };
+        Some(Self {
+            nulls,
+            bounds,
+            exact_extrema: limit.is_none(),
+        })
     }
 }

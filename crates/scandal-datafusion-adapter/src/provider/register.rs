@@ -19,7 +19,7 @@ use vortex_buffer::ByteBuffer;
 use super::table::join_format_names;
 use super::{
     ScandalObjectEntry, ScandalStorage, ScandalTable, ScandalTableConfig, ScandalTableProvider,
-    TableIo, extract_file_int_bounds, normalize_exposed_schema, vortex_to_df_err,
+    TableIo, extract_column_facts, normalize_exposed_schema, vortex_to_df_err,
 };
 
 /// A file as the provider registers it: an object, its format, and what it needs besides.
@@ -156,8 +156,8 @@ impl ScandalTableProvider {
                 directory.unopened(object, file.format)
             };
         }
-        let file_int_bounds = if config.cache_metadata {
-            extract_file_int_bounds(schema.as_ref(), &kept)
+        let column_facts = if config.cache_metadata {
+            extract_column_facts(schema.as_ref(), &kept)
         } else {
             Arc::new(FxHashMap::default())
         };
@@ -174,7 +174,7 @@ impl ScandalTableProvider {
             cardinality,
             total_bytes,
             lazy_files: false,
-            file_int_bounds,
+            column_facts,
             config,
             vortex_session: session,
         })

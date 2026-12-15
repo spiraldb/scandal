@@ -113,7 +113,7 @@ pub unsafe extern "C-unwind" fn duckdb_table_function_cardinality(
     let bind = unsafe { bind.cast::<BindState>().as_ref() }.vortex_expect("null pointer");
     let stats = unsafe { stats.as_mut() }.vortex_expect("null pointer");
 
-    report_cardinality(cardinality(bind, file_count, |_| None), stats);
+    report_cardinality(cardinality(bind, file_count, |_| Default::default()), stats);
 }
 
 fn report_cardinality(rows: Cardinality, stats: &mut cpp::duckdb_vx_node_statistics) {
@@ -307,7 +307,7 @@ pub unsafe extern "C-unwind" fn duckdb_table_scan_cardinality(
     let stats = unsafe { &mut *stats };
     let rows = catch_unwind(AssertUnwindSafe(|| {
         cardinality(&table.bind, table.file_count(), |field| {
-            table.integer_bounds(field)
+            table.column_facts(field)
         })
     }));
     if let Ok(rows) = rows {

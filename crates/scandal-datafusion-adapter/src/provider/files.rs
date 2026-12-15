@@ -108,7 +108,7 @@ impl ScandalTableProvider {
             cardinality: Cardinality::Estimate(0),
             total_bytes,
             lazy_files: true,
-            file_int_bounds: Arc::new(FxHashMap::default()),
+            column_facts: Arc::new(FxHashMap::default()),
             config,
             vortex_session: session,
         })

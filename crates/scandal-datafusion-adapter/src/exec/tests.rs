@@ -2,9 +2,10 @@ use std::any::Any;
 use std::sync::Arc;
 
 use crate::expr::PushedPredicate;
-use arrow_array::{ArrayRef, Int32Array, Int64Array, RecordBatch};
+use arrow_array::{ArrayRef, Date32Array, Decimal128Array, Int32Array, Int64Array, RecordBatch};
 use arrow_schema::{DataType, Field, Schema, SortOptions};
 use datafusion::catalog::TableProvider as _;
+use datafusion::common::ScalarValue;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::stats::Precision;
 use datafusion::logical_expr::Operator;
@@ -28,6 +29,7 @@ use scandal::io::CoalesceConfig;
 use scandal::kernel::ObjectLatencyProfile;
 use scandal::plan::FieldId;
 use scandal_tokio::ScanRuntimeBuilder;
+use vortex::functions::expr::is_null;
 use vortex_expr::{get_item, root};
 
 use super::ScandalExec;
@@ -42,12 +44,20 @@ async fn scan_cardinality_uses_input_columns_and_leaves_residuals_to_datafusion(
     let schema = Arc::new(Schema::new(vec![
         Field::new("payload", DataType::Int64, false),
         Field::new("k", DataType::Int64, false),
+        Field::new("day", DataType::Date32, false),
+        Field::new("amount", DataType::Decimal128(12, 2), false),
+        Field::new("maybe", DataType::Int64, true),
     ]));
     let batch = RecordBatch::try_new(
         Arc::clone(&schema),
         vec![
             Arc::new(Int64Array::from(vec![9_i64; 1000])),
             Arc::new(Int64Array::from_iter_values(0_i64..1000)),
+            Arc::new(Date32Array::from_iter_values(-500..500)),
+            Arc::new(Decimal128Array::from_iter_values(-500..500).with_precision_and_scale(12, 2)?),
+            Arc::new(Int64Array::from_iter(
+                (0..1000).map(|i| (i >= 10).then_some(i)),
+            )),
         ],
     )?;
     let mut bytes = Vec::new();
@@ -67,14 +77,52 @@ async fn scan_cardinality_uses_input_columns_and_leaves_residuals_to_datafusion(
     )
     .await?;
     let ctx = SessionContext::new();
+    // The basic adapter retains IS NULL above the scan. A host with a native
+    // converter can push it. Only the latter should cost the 10 matching rows.
+    let residual = provider
+        .scan(&ctx.state(), Some(&[0]), &[col("maybe").is_null()], None)
+        .await?;
+    assert_eq!(
+        residual
+            .statistics_from_inputs(&[], &StatisticsArgs::new())?
+            .num_rows,
+        Precision::Inexact(1000)
+    );
+    let plain = provider.scan(&ctx.state(), None, &[], None).await?;
+    let scan = (plain.as_ref() as &dyn Any)
+        .downcast_ref::<ScandalExec>()
+        .ok_or("expected scan")?;
+    let pushed = scan.clone_with_table_filters(
+        vec![PushedPredicate::new(
+            is_null(get_item("maybe", root())),
+            vec![FieldId(4)],
+        )],
+        vec![],
+    );
+    assert_eq!(
+        pushed
+            .statistics_from_inputs(&[], &StatisticsArgs::new())?
+            .num_rows,
+        Precision::Inexact(10)
+    );
+    let batches = collect(Arc::new(pushed), ctx.task_ctx()).await?;
+    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 10);
+
     let low = col("k").gt_eq(lit(3_i64));
     let high = col("k").lt(lit(13_i64));
-    for filters in [vec![low.clone(), high.clone()], vec![low.and(high)]] {
+    for filters in [
+        vec![low.clone(), high.clone()],
+        vec![low.and(high)],
+        vec![col("day").lt(lit(ScalarValue::Date32(Some(-490))))],
+        vec![col("amount").gt_eq(lit(ScalarValue::Decimal128(Some(490), 12, 2)))],
+        vec![col("maybe").lt(lit(20_i64))],
+        vec![col("k").lt(lit(5_i64)).or(col("k").gt_eq(lit(995_i64)))],
+    ] {
         let plan = provider
             .scan(&ctx.state(), Some(&[0]), &filters, None)
             .await?;
         let stats = plan.statistics_from_inputs(&[], &StatisticsArgs::new())?;
-        assert_eq!(stats.num_rows, Precision::Inexact(10));
+        assert_eq!(stats.num_rows, Precision::Inexact(10), "{filters:?}");
         assert_eq!(stats.total_byte_size, Precision::Inexact(80));
         let scan = (plan.as_ref() as &dyn Any)
             .downcast_ref::<ScandalExec>()
