@@ -128,6 +128,7 @@ impl ReadyCompute {
                     c_idx,
                     &mut active_rows,
                     eval_rows.len(),
+                    eval_rows.len() == execution.incoming_rows,
                     |active_rows| {
                         execute_single_filter_step(
                             &mut execution,
@@ -1373,8 +1374,12 @@ fn run_sync_filter_loop(
             let _ = buffers.ensure_subrange_entry(r);
         }
         let next_eval_rows = next_eval_rows.into_owned();
-        let survived =
-            snapshot.run_filter(next_c, active_rows, next_eval_rows.len(), |active_rows| {
+        let survived = snapshot.run_filter(
+            next_c,
+            active_rows,
+            next_eval_rows.len(),
+            next_eval_rows.len() == execution.incoming_rows,
+            |active_rows| {
                 execute_single_filter_step(
                     execution,
                     snapshot,
@@ -1392,7 +1397,8 @@ fn run_sync_filter_loop(
                     buffers,
                     exec_ctx,
                 )
-            })?;
+            },
+        )?;
         *cur_step = next_step;
         if !survived {
             return Ok(false);

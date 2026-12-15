@@ -336,7 +336,8 @@ pub(crate) fn apply_dict_codes_filter(
     let scope = snapshot
         .residuals(&execution.satisfaction_by_slot)
         .outstanding(c_idx, active_rows);
-    let ((codes_arr, mask), elapsed) = snapshot.bindings.measure(c_idx, || {
+    let incoming = scope.len() == execution.incoming_rows;
+    let ((codes_arr, mask), elapsed) = snapshot.bindings.measure(c_idx, incoming, || {
         let codes_arr =
             decode_column_plan(execution, snapshot, codes_plan, &scope, buffers, exec_ctx)?;
         let val_mask = if let Some(gens) = &snapshot.conjunct_dyn_gens
@@ -497,7 +498,8 @@ pub(crate) fn apply_residual_filters_to_decoded(
         }
         let len = decoded.len();
         let partial = scope.len() < cur_rows.len();
-        let (eval_mask, elapsed) = snapshot.bindings.measure(c_idx, || {
+        let incoming = scope.len() == execution.incoming_rows;
+        let (eval_mask, elapsed) = snapshot.bindings.measure(c_idx, incoming, || {
             let input = if partial {
                 decoded
                     .clone()

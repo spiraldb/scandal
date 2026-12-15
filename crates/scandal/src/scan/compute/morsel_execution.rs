@@ -42,6 +42,8 @@ pub(crate) struct ResultCacheCandidate {
 #[derive(Debug)]
 pub(crate) struct MorselExecution {
     pub(crate) morsel: Morsel,
+    /// The live set only shrinks. A smaller exact scope cannot train first-place cost.
+    pub(crate) incoming_rows: u64,
     pub(crate) aggregate_inputs: Option<Box<super::AggregateInputs>>,
     pub(crate) satisfaction_by_slot: SatisfactionBySlot,
     pub(crate) decode_cache: DecodeCache,
@@ -66,6 +68,7 @@ impl MorselExecution {
     #[must_use]
     pub(crate) fn new(morsel: Morsel, satisfaction_by_slot: SatisfactionBySlot) -> Self {
         Self {
+            incoming_rows: morsel.live_rows.len(),
             morsel,
             satisfaction_by_slot,
             decode_cache: DecodeCache::default(),

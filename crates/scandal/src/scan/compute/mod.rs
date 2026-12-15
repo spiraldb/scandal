@@ -255,9 +255,11 @@ impl ComputeBindings {
     fn measure<T>(
         &self,
         idx: usize,
+        incoming: bool,
         run: impl FnOnce() -> VortexResult<T>,
     ) -> VortexResult<(T, Option<u64>)> {
         if let Some(sampler) = self.sample
+            && incoming
             && self.ewma.wants_sample(idx)
         {
             let (result, elapsed) = sampler.measure(run);
@@ -336,10 +338,11 @@ impl ComputeSnapshot {
         idx: usize,
         active: &mut RowSet,
         input: u64,
+        incoming: bool,
         run: impl FnOnce(&mut RowSet) -> VortexResult<bool>,
     ) -> VortexResult<bool> {
         let before = active.len();
-        let (survived, elapsed) = self.bindings.measure(idx, || run(active))?;
+        let (survived, elapsed) = self.bindings.measure(idx, incoming, || run(active))?;
         let passed = if survived {
             input - (before - active.len())
         } else {
