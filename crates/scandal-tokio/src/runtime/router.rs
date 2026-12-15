@@ -364,6 +364,12 @@ impl HostIoDriver for RuntimeIoRouter {
         self.async_route_count.load(Ordering::Acquire) == 0
     }
 
+    fn supports_inline_reads(&self) -> bool {
+        // Pure remote storage without an L1 has nothing to try inline.
+        let remote = self.async_route_count.load(Ordering::Acquire);
+        remote == 0 || self.block_cache.is_some() || self.routes.read().active.len() > remote
+    }
+
     fn unregister_object(&self, id: ObjectId) {
         let _ = self.unregister(id);
     }

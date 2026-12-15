@@ -177,6 +177,10 @@ fn differential_plain_dict_across_selectivities_and_codecs() -> VortexResult<()>
         DType::Decimal(DecimalDType::new(12, 2), Nullability::Nullable),
     ];
 
+    // Rebase a sparse bitmap with an internal offset. Leave whole gaps in
+    // fetched pages and across pages, including for nullable UTF-8.
+    let bitmap = RowSet::from_mask(7, (7..n).map(|i| i % 97 == 33).collect());
+    assert!(matches!(bitmap, RowSet::Bitmap { .. }));
     let sel_1pct = RowSet::from_indices((0..10u64).map(|k| k * 97).collect::<Vec<_>>());
     let sel_10pct = RowSet::from_indices((0..100u64).map(|k| k * 10 + 3).collect::<Vec<_>>());
     let sel_50pct = RowSet::from_ranges(
@@ -213,7 +217,7 @@ fn differential_plain_dict_across_selectivities_and_codecs() -> VortexResult<()>
         let rg_rows = u64::try_from(rg.num_rows()).unwrap_or(0);
         let schema_descr = meta.file_metadata().schema_descr();
 
-        for sel in [&sel_1pct, &sel_10pct, &sel_50pct, &sel_100pct] {
+        for sel in [&bitmap, &sel_1pct, &sel_10pct, &sel_50pct, &sel_100pct] {
             let arrow_sel = row_set_to_arrow_selection(sel, n);
             let expected_batches: Vec<RecordBatch> =
                 ParquetRecordBatchReaderBuilder::try_new(file_bytes.clone())
@@ -247,7 +251,7 @@ fn differential_plain_dict_across_selectivities_and_codecs() -> VortexResult<()>
                         true,
                     )?;
 
-                    if use_offset_idx && sel.len() == 10 && !dict_on {
+                    if use_offset_idx && sel == &sel_1pct && !dict_on {
                         let planned_bytes: u64 = planned.iter().map(|r| r.end - r.start).sum();
                         let (_, full_bytes) = col_meta.byte_range();
                         vortex_ensure!(

@@ -1,5 +1,4 @@
-//! Vortex as a [`FileFormat`]: opens a file's footer and zone maps once, then plans each query's
-//! scan from them.
+//! Vortex as a [`FileFormat`]. Open the footer once and read zone maps on demand.
 
 mod plan;
 mod summary;
@@ -72,8 +71,8 @@ impl FileFormat for VortexFormat {
     }
 }
 
-/// A Vortex file's footer and the zone-map segments of its columns, with per-column zone
-/// statistics decoded on first use and kept for later queries.
+/// A Vortex footer and any resident zone maps. Decode per-column
+/// statistics on demand within the lifetime allowed by the host budget.
 #[derive(Clone)]
 pub struct VortexFileNode {
     /// The file, registered on each plan's scheduler.
@@ -94,8 +93,7 @@ impl fmt::Debug for VortexFileNode {
 }
 
 impl VortexFileNode {
-    /// Reads the footer of the file `object`, registering it on `io`'s scheduler, and prefetches
-    /// the zone-map segment of every zoned column.
+    /// Read the footer and retain only zone maps covered by the same read.
     pub async fn open(
         object: &ObjectSpec,
         session: VortexSession,
@@ -146,7 +144,7 @@ impl VortexFileNode {
         &self.zone_segments
     }
 
-    /// Decoded zone-map tables, shared with the plans built from this file.
+    /// Reusable decoded zone maps. Host-accounted plans use a private cache.
     #[must_use]
     pub const fn zone_stats_cache(&self) -> &Arc<DecodedZoneStatsCache> {
         &self.zone_stats

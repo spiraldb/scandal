@@ -382,8 +382,8 @@ impl SharedIoPump {
         }
     }
 
-    /// Notifies the pump that new formable demand is queued in `IoScheduler`. With a synchronous
-    /// driver (`HostIoDriver::is_synchronous()`) it first executes a bounded batch inline, then
+    /// Notifies the pump that new formable demand is queued in `IoScheduler`. When the driver
+    /// supports inline reads it first tries a bounded batch on the caller, then
     /// overflows any remaining reads to the background pump.
     pub fn kick(self: &Arc<Self>) {
         self.kick_inner(None);
@@ -399,7 +399,7 @@ impl SharedIoPump {
         if self.permanently_closed.load(Ordering::Acquire) {
             return;
         }
-        if self.io_driver.is_synchronous() {
+        if self.io_driver.supports_inline_reads() {
             self.drive_inline_sync(INLINE_SYNC_KICK_BUDGET, session_id);
             if !self.scheduler.needs_driver() {
                 return;
@@ -753,8 +753,8 @@ async fn run_pump_loop(
                 spawned.start(&driver, pr, guard);
             }
         }
-        let sync_driver = driver.is_synchronous();
-        let batch_cap = if sync_driver {
+        let inline = driver.supports_inline_reads();
+        let batch_cap = if inline {
             INLINE_SYNC_TAKE_BATCH
         } else {
             MAX_PUMP_DRAIN_BATCH
@@ -775,7 +775,7 @@ async fn run_pump_loop(
                     break;
                 }
                 let guard = PumpRead::new(ack, &telem);
-                if sync_driver && let Some(res) = driver.execute_read_sync(pr.clone()) {
+                if inline && let Some(res) = driver.execute_read_sync(pr.clone()) {
                     guard.complete(res);
                 } else {
                     spawned.start(&driver, pr, guard);

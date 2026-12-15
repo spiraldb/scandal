@@ -131,13 +131,10 @@ fn a_sync_route_stays_local_when_the_pump_changes_driver_mode() -> VortexResult<
             let mut b = ReadBatchBuilder::default();
             b.add_fetch(ReadTarget::new(id, ByteRead::range(0, 8)));
             let batch = scope.submit_batch(&mut scope.session(), b, FetchPriority::Normal);
-            let (read, ack) = io.issue_reads(None, 1).next().unwrap();
             assert_eq!(rt.io_router().is_synchronous(), !mixed);
-            ack.complete(if mixed {
-                rt.io_router().execute_read(read).await
-            } else {
-                rt.io_router().execute_read_sync(read).unwrap()
-            });
+            rt.pump().kick();
+            // No await on this thread. A background handoff would still be pending.
+            assert!(!rt.pump().is_background_active());
             let ReadBatchStep::Ready(Ok(buffers)) = batch.poll() else {
                 panic!("missing local bytes")
             };
@@ -200,6 +197,46 @@ fn a_driver_view_cannot_pin_its_owner_after_route_retirement() -> VortexResult<(
                 assert_eq!(accountant.reserved_bytes(), 0);
             }
         }
+        Ok(())
+    })
+}
+
+#[test]
+fn warm_async_block_completes_during_kick() -> VortexResult<()> {
+    block_on_rt(async {
+        let rt = ScanRuntime::builder()
+            .with_block_cache_tiered(32, 32, 8)
+            .build();
+        let remote = YieldingAsyncDriver::new(1);
+        let id = rt.register_custom_object(
+            ObjectSpec::new(ObjectIdentity::immutable("remote", "1"), 1, None, Some(8)),
+            remote.clone(),
+        );
+        remote.insert(id, Bytes::from_static(b"abcdefgh"));
+        let io = rt.scheduler();
+        for warm in [false, true] {
+            let scope = io.scope();
+            let mut b = ReadBatchBuilder::default();
+            b.add_fetch(ReadTarget::new(id, ByteRead::range(1, 6)));
+            let batch = scope.submit_batch(&mut scope.session(), b, FetchPriority::Normal);
+            if warm {
+                rt.pump().kick();
+                assert!(!rt.pump().is_background_active());
+            } else {
+                let (read, ack) = io.issue_reads(None, 1).next().unwrap();
+                ack.complete(
+                    rt.io_router()
+                        .execute_read_with_scheduler(read, Some(io))
+                        .await,
+                );
+            }
+            let ReadBatchStep::Ready(Ok(buffers)) = batch.poll() else {
+                panic!("expected a completed read");
+            };
+            assert_eq!(buffers[0].as_host().as_slice(), b"bcdefg");
+        }
+        assert_eq!(remote.physical_reads(), 1);
+        assert_eq!(rt.block_cache_hits(), 1);
         Ok(())
     })
 }

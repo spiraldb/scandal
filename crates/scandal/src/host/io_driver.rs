@@ -68,8 +68,14 @@ pub trait HostIoDriver: Send + Sync + fmt::Debug + 'static {
         false
     }
 
+    /// May some reads complete inline? Mixed transports can decline individual
+    /// requests by returning `None` from [`Self::execute_read_sync`].
+    fn supports_inline_reads(&self) -> bool {
+        self.is_synchronous()
+    }
+
     /// Executes a single popped [`PhysicalRead`] synchronously without boxing a future when supported
-    /// (`Some(res)` when [`Self::is_synchronous`] is `true`, `None` for async drivers).
+    /// (`None` leaves the request for asynchronous submission).
     fn execute_read_sync(
         &self,
         _pr: PhysicalRead,

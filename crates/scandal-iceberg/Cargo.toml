@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+crc32fast = "1"
 scandal = { workspace = true }
 roaring.workspace = true
 rustc-hash.workspace = true

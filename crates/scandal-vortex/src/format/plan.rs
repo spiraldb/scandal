@@ -13,8 +13,8 @@ use vortex_layout::segments::SegmentSource;
 use super::{VortexFileNode, VortexScanParams};
 use crate::stats::{PrunedWindows, VortexFileZoneSource, VortexZonePruner, VortexZoneSource};
 use crate::{
-    StructLowerer, UnreachableSegmentSource, VortexLowerCx, VortexLowererRegistry,
-    VortexSharedState,
+    DecodedZoneStatsCache, StructLowerer, UnreachableSegmentSource, VortexLowerCx,
+    VortexLowererRegistry, VortexSharedState,
 };
 
 /// Rows a pruned zone stands for when counting dynamically pruned zones.
@@ -32,12 +32,23 @@ impl VortexFileNode {
         params: &VortexScanParams<'_>,
         io: &mut IoCx<'_>,
     ) -> VortexResult<(Arc<Plan>, u64)> {
-        let (pruned, dyn_pruned) = self.prune(object, params, io).await?;
+        let mut file = self.clone();
+        // Decoded statistics can alias a fetched segment. Share those
+        // aliases across pruning and lowering, but never keep a host's
+        // reservation in the reusable file after its execution ends.
+        if io
+            .scheduler()
+            .budget()
+            .is_some_and(|b| b.accountant().is_some())
+        {
+            file.zone_stats = Arc::new(DecodedZoneStatsCache::new());
+        }
+        let (pruned, dyn_pruned) = file.prune(object, params, io).await?;
         if pruned.windows.is_empty() {
             return Ok((self.empty_plan(), dyn_pruned));
         }
 
-        let base_cx = self.lower_cx(object, params, io);
+        let base_cx = file.lower_cx(object, params, io);
         let root = self.footer.layout();
         let key_rows = params.ordered_key.and_then(|key| self.zone_len(key));
         let ranking = if let Some(key) = params.ranking_key
@@ -52,7 +63,6 @@ impl VortexFileNode {
             None
         };
 
-        let file = self.clone();
         let deletes = params.deletes.cloned();
         let ordered = params.ordered_key.is_some() || params.ranking_key.is_some();
         let use_footer = ordered && params.static_conjuncts.is_empty();

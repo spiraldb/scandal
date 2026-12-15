@@ -394,11 +394,7 @@ impl LeafNode for VortexFlatLeaf {
         };
 
         let mut array = self.decode_raw_segment(Some(rows), bufs)?;
-        // Handle embedded `DictArray` BEFORE `slice`/`filter` so lazy `SliceArray`/`FilterArray`
-        // wrappers never hide `Dict` from predicate pushdown:
-        // - When filtered `codes.len() < values.len()` (e.g. 4,915 codes vs 10,000 FSST URLs),
-        //   take compressed `values` BEFORE canonicalizing so FSST only decompresses active rows!
-        // - Otherwise preserve `DictArray(canon_codes, canon_vals)` for `O(|values|)` pushdown.
+        // Slice codes directly so a lazy slice cannot hide an embedded dictionary.
         let storage_arr_owned: ArrayRef;
         let (ext_dtype, dict_opt) = if let Some(ext) = array.as_opt::<Extension>() {
             storage_arr_owned = ext.storage_array().clone();
@@ -417,15 +413,19 @@ impl LeafNode for VortexFlatLeaf {
                     None => inner,
                 }
             };
+            // The original dictionary's coverage proof applies only to the
+            // full domain. Rebuilding with try_new clears it for every subset.
+            if self.defer_canonical && window == (0..self.full_row_count) && mask.all_true() {
+                return Ok(array);
+            }
             let mut codes = slice(dict.codes().clone())?;
             if !mask.all_true() {
                 codes = codes.filter(mask)?;
             }
-            // When `defer_canonical` is enabled and active row count exceeds dictionary cardinality
-            // (e.g. low-cardinality `l_shipinstruct` / `l_shipmode` with 4–7 values across 8,192 rows),
-            // keep compressed `BitPacked` codes inside `DictArray` so Vortex's `Dict` kernel evaluates
-            // predicates in O(|values|) + compressed `BitPacked` SIMD without unpacking codes!
-            if self.defer_canonical && codes.len() >= dict.values().len() {
+            // A morsel can be smaller than the shared dictionary. Preserve
+            // compressed values across splits instead of executing a fresh
+            // take (and FSST decompression) in each morsel.
+            if self.defer_canonical {
                 return DictArray::try_new(codes, dict.values().clone())
                     .map(IntoArray::into_array)
                     .map(wrap_ext);

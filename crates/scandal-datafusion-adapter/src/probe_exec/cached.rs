@@ -5,6 +5,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use datafusion::common::Result as DFResult;
+use futures::{StreamExt, TryStreamExt, stream};
 use scandal::format::{OrderedScanRequirement, ScanHints, ScanRequirements};
 use scandal::io::IoScheduler;
 use scandal::kernel::{ProbeKey, SortDirection, ZoneKeySpan};
@@ -55,7 +56,7 @@ impl ProbeBuild {
                 }),
                 // Deferred chunks must inherit a resolved slice of the file mask.
                 preload_deletes: true,
-                // Only inherit spans when both expansions preserve physical positions.
+                // Preserve physical positions when the table has exact row counts.
                 row_address,
                 ..ScanRequirements::default()
             })
@@ -64,44 +65,52 @@ impl ProbeBuild {
         let pump = &host.pump;
         let mut session = scope.session();
         let mut io = IoCx::new(&scope, &mut session);
-        // One file at a time: each reads only its key's page indexes.
-        // File-local probes do not need table offsets. Rebase table
-        // summaries only when the snapshot establishes those offsets.
-        let mut ctx = ExecutionCtx::new(self.probe_source.vortex_session().clone());
+        let concurrency = self.probe_source.config().lazy_footer_concurrency.max(1);
         let files = if row_address {
-            pump.drive_open(table.expand_parts(&expansion, &mut io, 1))
+            pump.drive_open(table.expand_parts(&expansion, &mut io, concurrency))
                 .await
                 .map_err(vortex_to_df_err)?
                 .into_iter()
                 .map(|part| part.plan)
                 .collect::<Vec<_>>()
         } else {
-            pump.drive_open(table.expand_file_plans(&expansion, &mut io, 1))
+            pump.drive_open(table.expand_file_plans(&expansion, &mut io, concurrency))
                 .await
                 .map_err(vortex_to_df_err)?
         };
         let splits = splits.div_ceil(files.len().max(1)).max(1);
+        // Bound expansion, delete resolution and key reads together. Preserve file
+        // order even when a later file finishes first.
+        let per_file = (concurrency / files.len().max(1)).max(1);
+        let prepared = stream::iter(files)
+            .map(|file| {
+                let scope = &scope;
+                let expansion = &expansion;
+                async move {
+                    let mut session = scope.session();
+                    let mut io = IoCx::new(scope, &mut session);
+                    let plan = file.expand_files(expansion, &mut io, per_file).await?;
+                    let plan = plan.preload_deletes(&mut io).await?;
+                    let mut ctx = ExecutionCtx::new(self.probe_source.vortex_session().clone());
+                    let spans = ZoneKeySpan::<K>::read_for_plan(
+                        &plan,
+                        key,
+                        self.sort_order,
+                        &mut io,
+                        &mut ctx,
+                    )
+                    .await?;
+                    Ok((plan, spans))
+                }
+            })
+            .buffered(concurrency);
+        futures::pin_mut!(prepared);
         let mut probes = Vec::new();
-        for file in files {
-            let plan = pump
-                .drive_open(file.expand_files(&expansion, &mut io, 1))
-                .await
-                .map_err(vortex_to_df_err)?;
-            // Resolve any remaining explicit delete wrappers above deferred sequences.
-            let plan = pump
-                .drive_open(plan.preload_deletes(&mut io))
-                .await
-                .map_err(vortex_to_df_err)?;
-            let spans = pump
-                .drive_open(ZoneKeySpan::<K>::read_for_plan(
-                    &plan,
-                    key,
-                    self.sort_order,
-                    &mut io,
-                    &mut ctx,
-                ))
-                .await
-                .map_err(vortex_to_df_err)?;
+        while let Some((plan, spans)) = pump
+            .drive_open(prepared.try_next())
+            .await
+            .map_err(vortex_to_df_err)?
+        {
             probes.extend(self.split_probes(
                 &plan,
                 spans,

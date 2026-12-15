@@ -5,7 +5,7 @@
 //! record count, column bounds and deletes. Answering from the manifest first means a file the
 //! manifest prunes costs no reads at all: not its footer, and not its deletes.
 
-mod bounds;
+pub(crate) mod bounds;
 mod deletes;
 #[cfg(test)]
 mod tests;

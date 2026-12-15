@@ -6,17 +6,22 @@ mod tests;
 
 use std::sync::Arc;
 
+use crate::data_file::bounds::ManifestBounds;
+use crate::table::EXPAND_CONCURRENCY;
 use futures::future::BoxFuture;
+use futures::{StreamExt as _, TryStreamExt as _, stream};
 use vortex_array::ExecutionCtx;
-use vortex_array::dtype::{DType, Field, Nullability};
+use vortex_array::dtype::{DType, Nullability};
 use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 
 use scandal::cache::PlanCacheIdentity;
-use scandal::compile::{EvidenceEvaluator, ZoneStats};
+use scandal::compile::{CompiledConjunct, ZoneStats};
 use scandal::format::ExpansionRequest;
 use scandal::io::ObjectIdentity;
-use scandal::plan::{DeleteSource, FieldMaskOps, IoCx, LazyNode, Plan, RowSet, ZoneBounds};
+use scandal::plan::{
+    DeleteSource, FieldId, FieldMaskOps, IoCx, LazyNode, Plan, RowSet, ZoneBounds,
+};
 
 /// Iceberg manifest content kind.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -154,13 +159,22 @@ impl DeleteSource for ChainedDeleteSource {
         let surv = surviving.clone();
         let parent = io.child_scope();
         Box::pin(async move {
-            let mut combined = RowSet::empty();
-            for src in &self.sources {
+            let mut pending = stream::iter((0..self.sources.len()).map(|index| {
+                let src = &self.sources[index];
                 let scope = parent.child();
-                let mut sess = scope.session();
-                let mut sub_io = IoCx::new(&scope, &mut sess);
-                let del = src.fetch_deleted(&surv, &mut sub_io).await?;
-                combined = sub_io.compute(move |_| Ok(combined.union(&del))).await?;
+                let rows = &surv;
+                async move {
+                    let mut session = scope.session();
+                    src.fetch_deleted(rows, &mut IoCx::new(&scope, &mut session))
+                        .await
+                }
+            }))
+            .buffered(EXPAND_CONCURRENCY);
+            let mut combined = RowSet::empty();
+            let mut session = parent.session();
+            let union_io = IoCx::new(&parent, &mut session);
+            while let Some(del) = pending.try_next().await? {
+                combined = union_io.compute(move |_| Ok(combined.union(&del))).await?;
             }
             Ok(combined)
         })
@@ -214,19 +228,16 @@ impl IcebergSnapshotNode {
         })
     }
 
-    fn is_pruned_by_query_filters(
+    fn prune_files(
         dtype: &DType,
-        entry: &DataFileEntry,
-        filters: &[scandal::compile::CompiledConjunct],
+        entries: &[DataFileEntry],
+        filters: &[CompiledConjunct],
         ctx: &mut ExecutionCtx,
-    ) -> bool {
-        if filters.is_empty() || (entry.min_key.is_none() && entry.max_key.is_none()) {
-            return false;
-        }
+    ) -> Vec<bool> {
         let key_dtype = match dtype {
             DType::Struct(sf, _) => {
                 let Some(dt) = sf.field_by_index(0) else {
-                    return false;
+                    return vec![false; entries.len()];
                 };
                 dt
             }
@@ -241,49 +252,37 @@ impl IcebergSnapshotNode {
                 raw.cast(&target).ok()
             }
         };
-        let min = entry.min_key.and_then(cast_bound);
-        let max = entry.max_key.and_then(cast_bound);
-        if min.is_none() && max.is_none() {
-            return false;
-        }
-        let zones = [Some(ZoneStats {
-            is_exact: min.is_some() && max.is_some(),
-            min,
-            max,
-            null_count: None,
-            nan_count: (!key_dtype.is_float()).then_some(0),
-        })];
-        let bounds = ZoneBounds::Fixed {
-            rows_per_zone: entry.row_count.max(1),
-            row_count: entry.row_count,
-        };
-        filters
+        let mut start = 0;
+        let mut ranges = Vec::with_capacity(entries.len());
+        let zones = entries
             .iter()
-            .filter_map(|filter| filter.falsify_proof.as_ref())
-            .any(|proof| {
-                EvidenceEvaluator::eval_compiled_proof_in_memory(
-                    proof,
-                    &bounds,
-                    |input, agg, stat_dtype| {
-                        let Some(path) = FieldMaskOps::pure_field_path(input) else {
-                            return Ok(None);
-                        };
-                        let key = match path.parts() {
-                            [] => !dtype.is_struct(),
-                            [Field::Name(name)] => {
-                                dtype.as_struct_fields_opt().and_then(|sf| sf.find(name)) == Some(0)
-                            }
-                            _ => false,
-                        };
-                        if !key || input.dtype() != &key_dtype {
-                            return Ok(None);
-                        }
-                        ZoneStats::bind_stat_array(&zones, &bounds, input.dtype(), agg, stat_dtype)
-                    },
-                    ctx,
-                )
-                .is_ok_and(|mask| mask.len() == 1 && mask.value(0))
+            .map(|entry| {
+                // The snapshot constructor checked the sum of physical row counts.
+                ranges.push(start..start + entry.row_count);
+                start += entry.row_count;
+                let min = entry.min_key.and_then(cast_bound);
+                let max = entry.max_key.and_then(cast_bound);
+                (min.is_some() || max.is_some()).then_some(ZoneStats {
+                    is_exact: min.is_some() && max.is_some(),
+                    min,
+                    max,
+                    null_count: None,
+                    nan_count: (!key_dtype.is_float()).then_some(0),
+                })
             })
+            .collect::<Vec<_>>();
+        let bounds = ZoneBounds::Ragged(ranges.into());
+        ManifestBounds::rejected(
+            filters,
+            &bounds,
+            |input, agg, stat_dtype| {
+                if FieldMaskOps::physical_field(input, dtype) != Some(FieldId(0)) {
+                    return Ok(None);
+                }
+                ZoneStats::bind_stat_array(&zones, &bounds, input.dtype(), agg, stat_dtype)
+            },
+            ctx,
+        )
     }
 
     async fn expand_inner(
@@ -313,63 +312,70 @@ impl IcebergSnapshotNode {
             let dtype = self.dtype.clone();
             let filters = file.open_conjuncts().to_vec();
             Some(
-                io.compute(move |ctx| {
-                    Ok(entries
-                        .iter()
-                        .map(|entry| Self::is_pruned_by_query_filters(&dtype, entry, &filters, ctx))
-                        .collect::<Vec<_>>())
-                })
-                .await?,
+                io.compute(move |ctx| Ok(Self::prune_files(&dtype, &entries, &filters, ctx)))
+                    .await?,
             )
         } else {
             None
         };
-        let mut surviving = Vec::new();
-        for (index, f) in self.files.iter().enumerate() {
-            if rejected.as_ref().is_some_and(|mask| mask[index]) {
-                continue;
-            }
-
-            let has_deletes = f.delete_source.is_some();
-            let preserve_rows = has_deletes || !prune;
-            if preserve_rows && let Some(rows) = f.data_plan.row_domain().exact_rows() {
-                vortex_ensure!(
-                    rows == f.row_count,
-                    "Iceberg manifest and data plan disagree on physical row count"
-                );
-            }
-
-            let data_plan = match f.data_plan.as_ref() {
-                Plan::Lazy(lazy) => {
-                    let child = if has_deletes { &deleted_file } else { &file };
-                    lazy.expand(child, io).await?
-                }
-                _ => Arc::clone(&f.data_plan),
+        let eligible = (0..self.files.len())
+            .filter(|index| !rejected.as_ref().is_some_and(|mask| mask[*index]));
+        let surviving = stream::iter(eligible.map(|index| {
+            let f = &self.files[index];
+            let child = if f.delete_source.is_some() {
+                &deleted_file
+            } else {
+                &file
             };
-            let domain = data_plan.row_domain();
-            if preserve_rows {
-                vortex_ensure!(
-                    domain.exact_rows() == Some(f.row_count),
-                    "Iceberg file lost its physical row coordinates during expansion"
-                );
-            }
-
-            if domain.exact_rows() == Some(0) {
-                continue;
-            }
-
-            let node = match &f.delete_source {
-                Some(del) => {
-                    let validated = ValidatedDeleteSource::try_new(Arc::clone(del), f.row_count)?;
-                    Arc::new(Plan::Deleted {
-                        data: data_plan,
-                        deletes: validated,
-                    })
+            let scope = io.child_scope();
+            async move {
+                let has_deletes = f.delete_source.is_some();
+                let preserve_rows = has_deletes || !prune;
+                if preserve_rows && let Some(rows) = f.data_plan.row_domain().exact_rows() {
+                    vortex_ensure!(
+                        rows == f.row_count,
+                        "Iceberg manifest and data plan disagree on physical row count"
+                    );
                 }
-                None => data_plan,
-            };
-            surviving.push(node);
-        }
+
+                let data_plan = match f.data_plan.as_ref() {
+                    Plan::Lazy(lazy) => {
+                        let mut session = scope.session();
+                        lazy.expand(child, &mut IoCx::new(&scope, &mut session))
+                            .await?
+                    }
+                    _ => Arc::clone(&f.data_plan),
+                };
+                let domain = data_plan.row_domain();
+                if preserve_rows {
+                    vortex_ensure!(
+                        domain.exact_rows() == Some(f.row_count),
+                        "Iceberg file lost its physical row coordinates during expansion"
+                    );
+                }
+
+                if domain.exact_rows() == Some(0) {
+                    return Ok(None);
+                }
+
+                let node = match &f.delete_source {
+                    Some(del) => {
+                        let validated =
+                            ValidatedDeleteSource::try_new(Arc::clone(del), f.row_count)?;
+                        Arc::new(Plan::Deleted {
+                            data: data_plan,
+                            deletes: validated,
+                        })
+                    }
+                    None => data_plan,
+                };
+                Ok(Some(node))
+            }
+        }))
+        .buffered(EXPAND_CONCURRENCY)
+        .try_filter_map(|node| futures::future::ready(Ok(node)))
+        .try_collect::<Vec<_>>()
+        .await?;
 
         let data = Plan::try_from_partitions(self.dtype.clone(), surviving)?;
         Ok(match request.deletes() {

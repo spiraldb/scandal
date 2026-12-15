@@ -38,7 +38,7 @@ impl PuffinDv {
             blob[4 + declared_len + 2],
             blob[4 + declared_len + 3],
         ]);
-        let actual_crc = Self::crc32_ieee(body);
+        let actual_crc = crc32fast::hash(body);
         if actual_crc != expected_crc {
             vortex_bail!(
                 "Puffin DV CRC-32 mismatch: expected {expected_crc:#010x}, got {actual_crc:#010x}"
@@ -57,7 +57,7 @@ impl PuffinDv {
         treemap
             .serialize_into(&mut body)
             .map_err(|e| vortex_error::vortex_err!("RoaringTreemap serialize: {e}"))?;
-        let crc = Self::crc32_ieee(&body);
+        let crc = crc32fast::hash(&body);
         let len_u32 = u32::try_from(body.len())
             .map_err(|_| vortex_error::vortex_err!("Puffin DV exceeds u32 length"))?;
         let mut out = Vec::with_capacity(4 + body.len() + 4);
@@ -65,17 +65,5 @@ impl PuffinDv {
         out.extend_from_slice(&body);
         out.extend_from_slice(&crc.to_be_bytes());
         Ok(out)
-    }
-
-    fn crc32_ieee(data: &[u8]) -> u32 {
-        let mut crc: u32 = 0xFFFF_FFFF;
-        for &b in data {
-            crc ^= u32::from(b);
-            for _ in 0..8 {
-                let mask = (crc & 1).wrapping_neg();
-                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-            }
-        }
-        !crc
     }
 }
