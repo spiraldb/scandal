@@ -1,13 +1,9 @@
-//! 6-Way DuckDB v2.0 TPC-H (SF=1, 22q) & ClickBench (10M rows, 9q) Sweep (NVMe):
+//! 4-Way DuckDB v2.0 TPC-H (SF=1, 22q) & ClickBench (10M rows, 9q) Sweep (NVMe):
 //! 1. `duckdb-pq`      : Native DuckDB `read_parquet`
-//! 2. `scandal-pq`     : `scandal_parquet` (`ScanEngineMode::V3`)
-//! 3. `scandal-pq+opt` : `scandal_parquet` (`ScanEngineMode::V3Opt`)
-//! 4. `vortex-v1`      : `read_vortex` (`ScanEngineMode::V1`, upstream baseline)
-//! 5. `scandal-vx`     : `read_vortex` (`ScanEngineMode::V3`)
-//! 6. `scandal-vx+opt` : `read_vortex` (`ScanEngineMode::V3Opt`)
+//! 2. `scandal-pq`     : `scandal_parquet`
+//! 3. `vortex-v1`      : `read_vortex` (`ScanEngineMode::V1`, upstream baseline)
+//! 4. `scandal-vx`     : `scandal_vortex`
 //!
-//! V3Opt also enables UNNEST pushdown. These queries have no UNNEST, so the two
-//! Scandal modes provide a repeatability control. Both can push aggregates.
 //! Use `--query Q1,Q6,CB-Q23` to select queries by their printed labels.
 //! Use `--query CB-Q2,CB-SUM,CB-AVG` to include the two single-aggregate controls.
 //! Set `SCANDAL_BENCH_PHASES=1` to print each engine's plan before warmup.
@@ -33,39 +29,29 @@ const TPCH_TABLES: [&str; 8] = [
 enum Engine {
     DuckDbPq,
     ScandalPq,
-    ScandalPqOpt,
     VortexV1,
     ScandalVx,
-    ScandalVxOpt,
 }
 
 impl Engine {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 4] = [
         Self::DuckDbPq,
         Self::ScandalPq,
-        Self::ScandalPqOpt,
         Self::VortexV1,
         Self::ScandalVx,
-        Self::ScandalVxOpt,
     ];
 
     const fn label(self) -> &'static str {
         match self {
             Self::DuckDbPq => "duckdb-pq",
             Self::ScandalPq => "scandal-pq",
-            Self::ScandalPqOpt => "scandal-pq+opt",
             Self::VortexV1 => "vortex-v1",
             Self::ScandalVx => "scandal-vx",
-            Self::ScandalVxOpt => "scandal-vx+opt",
         }
     }
 
     const fn mode(self) -> ScanEngineMode {
-        match self {
-            Self::DuckDbPq | Self::VortexV1 => ScanEngineMode::V1,
-            Self::ScandalPq | Self::ScandalVx => ScanEngineMode::V3,
-            Self::ScandalPqOpt | Self::ScandalVxOpt => ScanEngineMode::V3Opt,
-        }
+        ScanEngineMode::V1
     }
 
     fn view_sql(self, table: &str, pq_path: &Path, vx_path: &Path) -> String {
@@ -74,12 +60,16 @@ impl Engine {
                 "CREATE OR REPLACE VIEW {table} AS SELECT * FROM read_parquet('{}');",
                 pq_path.display()
             ),
-            Self::ScandalPq | Self::ScandalPqOpt => format!(
+            Self::ScandalPq => format!(
                 "CREATE OR REPLACE VIEW {table} AS SELECT * FROM scandal_parquet('{}');",
                 pq_path.display()
             ),
-            Self::VortexV1 | Self::ScandalVx | Self::ScandalVxOpt => format!(
+            Self::VortexV1 => format!(
                 "CREATE OR REPLACE VIEW {table} AS SELECT * FROM read_vortex('{}');",
+                vx_path.display()
+            ),
+            Self::ScandalVx => format!(
+                "CREATE OR REPLACE VIEW {table} AS SELECT * FROM scandal_vortex('{}');",
                 vx_path.display()
             ),
         }
@@ -585,17 +575,17 @@ fn run_suite(
         "\n=== DuckDB v2.0 {suite_name} ({count}q) (threads={threads}, iters={iters}, med ms) ==="
     );
     println!(
-        "{:<7} | {:>9} | {:>10} | {:>14} | {:>9} | {:>10} | {:>14} | {:>7} | {:>7}",
-        "query", "dk-pq", "sc-pq", "sc-pq+opt", "vx-v1", "sc-vx", "sc-vx+opt", "dk/pq+", "v1/vx+"
+        "{:<7} | {:>9} | {:>10} | {:>9} | {:>10} | {:>7} | {:>7}",
+        "query", "dk-pq", "sc-pq", "vx-v1", "sc-vx", "dk/sc-p", "v1/sc-v"
     );
-    println!("{}", "-".repeat(107));
+    println!("{}", "-".repeat(79));
 
-    let mut sums = [0.0_f64; 6];
-    let mut log_sums = [0.0_f64; 6];
+    let mut sums = [0.0_f64; 4];
+    let mut log_sums = [0.0_f64; 4];
 
     // Pre-create one DB per engine so setup doesn't contaminate per-query numbers,
     // and set the global ScanEngineMode before each engine's execution.
-    let mut dbs = Vec::with_capacity(6);
+    let mut dbs = Vec::with_capacity(4);
     for &engine in &Engine::ALL {
         scandal_duckdb::set_scan_mode(engine.mode());
         let db = Database::open_in_memory()?;
@@ -609,7 +599,7 @@ fn run_suite(
     }
 
     for &(qid, sql) in queries {
-        let mut times = [0.0_f64; 6];
+        let mut times = [0.0_f64; 4];
         let mut native = None;
         for (idx, (engine, _db, conn)) in dbs.iter().enumerate() {
             scandal_duckdb::set_scan_mode(engine.mode());
@@ -652,45 +642,39 @@ fn run_suite(
             log_sums[idx] += med_ms.max(0.001).ln();
         }
         println!(
-            "{:<7} | {:>9.2} | {:>10.2} | {:>14.2} | {:>9.2} | {:>10.2} | {:>14.2} | {:>6.2}x | {:>6.2}x",
+            "{:<7} | {:>9.2} | {:>10.2} | {:>9.2} | {:>10.2} | {:>6.2}x | {:>6.2}x",
             qid,
             times[0],
             times[1],
             times[2],
             times[3],
-            times[4],
-            times[5],
-            times[0] / times[2].max(0.001),
-            times[3] / times[5].max(0.001),
+            times[0] / times[1].max(0.001),
+            times[2] / times[3].max(0.001),
         );
     }
 
     let count = count as f64;
     let gms: Vec<f64> = log_sums.iter().map(|ls| (ls / count).exp()).collect();
-    println!("{}", "-".repeat(107));
+    println!("{}", "-".repeat(79));
     println!(
-        "{:<7} | {:>9.2} | {:>10.2} | {:>14.2} | {:>9.2} | {:>10.2} | {:>14.2} | {:>6.2}x | {:>6.2}x",
+        "{:<7} | {:>9.2} | {:>10.2} | {:>9.2} | {:>10.2} | {:>6.2}x | {:>6.2}x",
         "SUM",
         sums[0],
         sums[1],
         sums[2],
         sums[3],
-        sums[4],
-        sums[5],
-        sums[0] / sums[2].max(0.001),
-        sums[3] / sums[5].max(0.001),
+        sums[0] / sums[1].max(0.001),
+        sums[2] / sums[3].max(0.001),
     );
     println!(
-        "{:<7} | {:>9.2} | {:>10.2} | {:>14.2} | {:>9.2} | {:>10.2} | {:>14.2} | {:>6.2}x | {:>6.2}x",
+        "{:<7} | {:>9.2} | {:>10.2} | {:>9.2} | {:>10.2} | {:>6.2}x | {:>6.2}x",
         "GEOMEAN",
         gms[0],
         gms[1],
         gms[2],
         gms[3],
-        gms[4],
-        gms[5],
-        gms[0] / gms[2].max(0.001),
-        gms[3] / gms[5].max(0.001),
+        gms[0] / gms[1].max(0.001),
+        gms[2] / gms[3].max(0.001),
     );
     Ok(())
 }

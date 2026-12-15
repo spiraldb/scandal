@@ -22,8 +22,6 @@
 
 using enum LogicalOperatorType;
 
-extern "C" bool duckdb_vx_scan_v3_opt();
-
 namespace {
 
 struct RewrittenUnnest {
@@ -149,8 +147,7 @@ protected:
             return nullptr;
         }
         const idx_t storage_idx = col_ids[col_ids_idx].GetPrimaryIndex();
-        if (IsVirtualColumn(storage_idx) || storage_idx >= get_.names.size() ||
-            is_multi_file_metadata_col(get_, storage_idx)) {
+        if (IsVirtualColumn(storage_idx) || storage_idx >= get_.names.size()) {
             valid_ = false;
             return nullptr;
         }
@@ -337,7 +334,7 @@ LogicalOperatorPtr RewriteUnnest(ClientContext &context,
         }
 
         auto &get = unnest.children[0]->Cast<LogicalGet>();
-        if (!is_scandal_scan(get.function) || get.bind_data == nullptr || get.ordinality_idx.IsValid() ||
+        if (!is_table_scan(get.function) || get.bind_data == nullptr || get.ordinality_idx.IsValid() ||
             get.source_ordinality != OrdinalityType::WITHOUT_ORDINALITY ||
             get.table_filters.HasMultiColumnFilters()) {
             return op;
@@ -462,9 +459,6 @@ LogicalOperatorPtr RewriteUnnest(ClientContext &context,
 } // namespace
 
 LogicalOperatorPtr TryPushdownUnnest(ClientContext &context, LogicalOperatorPtr plan) {
-    if (!duckdb_vx_scan_v3_opt()) {
-        return plan;
-    }
     BindingUseCounter use_counts;
     use_counts.VisitOperator(*plan);
     vector<ColumnBinding> exposed_bindings = UnwrapStatementRoot(*plan).GetColumnBindings();
