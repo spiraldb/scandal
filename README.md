@@ -31,16 +31,16 @@ With N query engines and M formats, separate readers can mean N × M implementat
 
 ## Benchmark results
 
-We ran the same SQL and files through each host’s native Parquet reader, upstream **Vortex v1** and Scandal. The table shows Scandal time divided by the corresponding baseline time. **Below 1 is faster.** Each query has equal weight in the geometric mean of five-run warm median ratios.
+We compared Scandal with each host’s native Parquet reader and upstream Vortex v1 on local NVMe. **Below 1 is faster for Scandal.** For each query we divided Scandal’s median SQL time by the corresponding reader’s median, then took the geometric mean across queries.
 
 | Local workload | DataFusion Parquet | DataFusion Vortex | DuckDB Parquet | DuckDB Vortex |
 | --- | ---: | ---: | ---: | ---: |
-| TPC-H SF1 · 22 queries | 0.946 | 0.976 | 0.980 | 0.869 |
-| ClickBench · 9 queries on 10M synthetic rows | 0.725 | 0.770 | 0.768 | 0.912 |
+| TPC-H SF1 · 22 queries | 0.910 | 0.997 | 1.084 | 1.004 |
+| ClickBench · 9 queries on 10M synthetic rows | 0.771 | 0.820 | 1.103 | 1.022 |
 
-These are end-to-end SQL times after registration on an Apple M5 Max with eight workers configured. Scandal used the optimizer-enabled modes. One query combining `SUM`, `COUNT` and `AVG` exposed a serial dependency. Proving the sums safe to combine in parallel brought Scandal’s local DataFusion Parquet time from 14.85 to 3.44 ms. Native Parquet took 4.75 ms in the rerun. On DuckDB the same query still favors upstream Vortex v1, at 1.62 ms against Scandal’s 2.39 ms.
+These runs used eight workers on a GCP Intel Xeon VM, optimizer-enabled Scandal and five warm executions per query after registration. Scandal was 9% faster on DataFusion Parquet for TPC-H and 23% faster for ClickBench. DuckDB Parquet remains a gap, with Scandal taking 8–10% longer. The averages hide variation. On DataFusion Vortex, Scandal was close to even overall on TPC-H but slower on 16 of 22 queries.
 
-[Measurements, raw samples and reproduction](docs/V1.md) cover local scaling through 18 configured workers and separate experiments on simulated storage and public S3. The S3 client ran outside the provider region. **Same-region performance and scaling on high-core-count servers remain unmeasured.**
+[Per-query samples and reproduction](docs/qualification/tokio-turns/README.md) include a separate comparison of Tokio scheduling policies at SF10. The [earlier Apple M5 Max study](docs/V1.md) covers worker scaling, simulated storage and public S3 from outside the provider region. The machines and revisions differ, so the two studies cannot isolate a code change.
 
 ## Feature coverage in this harness
 
