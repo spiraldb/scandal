@@ -22,7 +22,47 @@ use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
-use super::AggRequest;
+use vortex_array::scalar_fn::builtin::cast::Cast;
+use vortex_functions::list_length::ListLength;
+
+use super::{AggRequest, FieldId, FieldMaskOps};
+
+impl AggRequest {
+    /// Answer an integer sum of list lengths given exact counts of non-null
+    /// lists and element positions (including null elements) for a field.
+    /// A total fitting i64 also proves every individual length cast is safe.
+    pub fn try_list_length_sum(
+        &self,
+        physical: &DType,
+        counts: impl FnOnce(FieldId) -> Option<(u64, u64)>,
+    ) -> Option<Scalar> {
+        if !self.func.is::<IntegerSum>() {
+            return None;
+        }
+        let input = self.input.as_ref()?;
+        let length = match input.dtype() {
+            DType::Primitive(PType::I64, _) if input.is::<Cast>() => input.child(0),
+            DType::Primitive(PType::U64, _) => input,
+            _ => return None,
+        };
+        length.as_opt::<ListLength>()?;
+        let list = length.child(0);
+        if list.dtype().is_nullable() && !input.dtype().is_nullable() {
+            return None;
+        }
+        let field = FieldMaskOps::physical_field(list, physical)?;
+        let (lists, elements) = counts(field)?;
+        if lists == 0 {
+            return Some(Scalar::null(self.partial_dtype()?));
+        }
+        let sum = if input.dtype().is_signed_int() {
+            Scalar::primitive(i64::try_from(elements).ok()?, Nullable)
+        } else {
+            Scalar::primitive(elements, Nullable)
+        };
+        self.partial_from_stored_sum(&sum, true)
+    }
+}
 
 /// SQL SUM whose result also represents its mergeable partial. NULL indicates
 /// no non-null inputs. A zero sum always has a value, even after wrapping.

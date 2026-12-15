@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
-use arrow_array::{Int32Array, Int64Array, RecordBatch, StructArray};
+use arrow_array::types::Int32Type;
+use arrow_array::{Array, Int32Array, Int64Array, ListArray, RecordBatch, StructArray};
 use arrow_buffer::NullBuffer;
 use arrow_schema::{DataType, Field, Schema};
 use bytes::Bytes;
@@ -11,21 +12,24 @@ use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet::schema::types::ColumnPath;
 use scandal::format::Directory;
 use scandal::io::{IoLimits, IoScheduler, ObjectId};
-use scandal::operator::scan::ScanRequest;
+use scandal::operator::scan::{Scan, ScanRequest};
 use scandal::operator::scan::{ScanOrder, ScanWorkerProgress};
 use scandal::plan::{
     AggRequest, AggregateEmptyOptions, AggregateFnRef, AggregateFnVTableExt, FieldId, LazyNode,
     MetadataRequest, NumericalAggregateOpts, PartitionSequence, Plan, ValueBound,
 };
+use scandal::plan::{IntegerSum, SumWidth};
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::min::Min;
 use vortex_array::aggregate_fn::fns::null_count::NullCount;
 use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
 use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
+use vortex_expr::{cast, col};
+use vortex_functions::expr::list_length;
 
 use crate::metadata::pq_err;
-use crate::{ParquetPlanBuilder, ParquetSchemaMap, ParquetSession};
+use crate::{ParquetLazyFileNode, ParquetPlanBuilder, ParquetSchemaMap, ParquetSession};
 
 use super::ParquetFile;
 use crate::format::PageIndexes;
@@ -213,12 +217,20 @@ fn reordered_footer_folds_without_reads_but_widening_requires_data() -> VortexRe
         assert_eq!(file.ranking_hint(&MetadataRequest::Exact(changed), 3), None);
     }
 
+    let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
     let layout = directory.opened(physical).into_snapshot()?;
     let request = ScanRequest::new(None, scandal::plan::Emit::scalar_aggregate(vec![a]));
-    let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
     let scan = layout
         .prepare(request, ScanOrder::Unordered)?
         .start(Arc::clone(&scheduler));
+    assert_footer_scan(scan, scheduler, nullable(9_i64))
+}
+
+fn assert_footer_scan(
+    scan: Scan,
+    scheduler: Arc<IoScheduler>,
+    expected: Scalar,
+) -> VortexResult<()> {
     let mut worker = scan.worker();
     let mut reads = Vec::new();
     for _ in 0..32 {
@@ -228,7 +240,7 @@ fn reordered_footer_folds_without_reads_but_widening_requires_data() -> VortexRe
         match progress {
             ScanWorkerProgress::Compute(work) => worker.complete(work.execute()?)?,
             ScanWorkerProgress::Done => {
-                assert_eq!(worker.finish_aggregates()?, [nullable(9_i64)]);
+                assert_eq!(worker.finish_aggregates()?, [expected]);
                 return Ok(());
             }
             ScanWorkerProgress::Yield => {}
@@ -328,4 +340,74 @@ fn sparse_group_summaries_follow_requested_ordinals() -> VortexResult<()> {
     );
     assert_eq!(ask(2, max())?, vec![None; 3]);
     Ok(())
+}
+
+#[test]
+fn list_length_sum_counts_null_elements_but_not_empty_or_absent_parents() -> VortexResult<()> {
+    let lists = ListArray::from_iter_primitive::<Int32Type, _, _>([
+        None,
+        None,
+        Some(vec![]),
+        Some(vec![None, Some(5)]),
+        Some(vec![None]),
+        None,
+    ]);
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "xs",
+        lists.data_type().clone(),
+        true,
+    )]));
+    let batch =
+        RecordBatch::try_new(schema, vec![Arc::new(lists)]).map_err(|e| vortex_err!("{e}"))?;
+    let check = |batch: RecordBatch, stats, expected: Option<Option<i128>>| -> VortexResult<()> {
+        let file = write_file(
+            batch,
+            WriterProperties::builder()
+                .set_max_row_group_row_count(Some(2))
+                .set_statistics_enabled(stats)
+                .build(),
+        )?;
+        let length = list_length(col("xs"));
+        let sum = |ptype| -> VortexResult<AggRequest> {
+            let input = cast(
+                length.clone(),
+                DType::Primitive(ptype, Nullability::Nullable),
+            )
+            .bind(file.dtype())?;
+            Ok(AggRequest::expr(input, IntegerSum.bind(SumWidth::Wide)))
+        };
+        let agg = sum(PType::I64)?;
+        let answer = file.exact_summary(&agg);
+        assert_eq!(
+            answer.as_ref().map(IntegerSum::wide_value).transpose()?,
+            expected
+        );
+        assert!(file.exact_summary(&sum(PType::I32)?).is_none());
+        if let Some(answer) = answer {
+            let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+            let object = scheduler.register(file.object.clone());
+            let lazy = ParquetLazyFileNode::with_preloaded_footer(
+                object,
+                file.file_len,
+                Arc::clone(&file.metadata),
+                file.row_count,
+                file.dtype().clone(),
+                file.session.clone(),
+            );
+            let request = ScanRequest::new(None, scandal::plan::Emit::scalar_aggregate(vec![agg]));
+            let scan = Scan::builder_with_scheduler(
+                Arc::new(Plan::Lazy(Arc::new(lazy))),
+                request,
+                Arc::clone(&scheduler),
+                ScanOrder::Unordered,
+            )?
+            .start();
+            assert_footer_scan(scan, scheduler, answer)?;
+        }
+        Ok(())
+    };
+    check(batch.clone(), EnabledStatistics::Page, Some(Some(3)))?;
+    check(batch.slice(0, 2), EnabledStatistics::Chunk, Some(None))?;
+    check(batch.slice(1, 2), EnabledStatistics::Chunk, Some(Some(0)))?;
+    check(batch, EnabledStatistics::None, None)
 }
