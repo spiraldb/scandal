@@ -550,8 +550,11 @@ fn test_vortex_scan_float_top_n_keeps_all_nans() -> Result<()> {
 
 /// Runs `query` on the file at `path` and collects its single BIGINT output column.
 fn query_i64_column(path: &str, query: &str) -> Result<Vec<i64>> {
-    let conn = database_connection();
-    let result = conn.query(&query.replace('?', &format!("'{path}'")))?;
+    query_i64_on(&database_connection(), &query.replace('?', &format!("'{path}'")))
+}
+
+fn query_i64_on(conn: &Connection, sql: &str) -> Result<Vec<i64>> {
+    let result = conn.query(sql)?;
     let mut values = Vec::new();
     for chunk in result {
         let vec = chunk.get_vector(0);
@@ -869,7 +872,10 @@ impl Drop for ScanModeReset {
 
 fn explain_in_mode(mode: crate::ScanEngineMode, sql: &str) -> Result<String> {
     crate::set_scan_mode(mode);
-    let conn = database_connection();
+    explain_plan(&database_connection(), sql)
+}
+
+fn explain_plan(conn: &Connection, sql: &str) -> Result<String> {
     let result = conn.query(&format!("EXPLAIN {sql}"))?;
     let mut out = String::new();
     for mut chunk in result {
@@ -883,8 +889,7 @@ fn explain_in_mode(mode: crate::ScanEngineMode, sql: &str) -> Result<String> {
     Ok(out)
 }
 
-#[test]
-fn test_scandal_vortex_unnest_matches_v1() -> Result<()> {
+fn nullable_list_file() -> Result<NamedTempFile> {
     let ids = PrimitiveArray::from_iter([10i64, 20, 30, 40]);
     let elems = PrimitiveArray::from_option_iter([Some(1i64), Some(2), Some(3), None, Some(5)]);
     let offsets = PrimitiveArray::from_iter([0u32, 2, 2, 5, 5]);
@@ -895,9 +900,43 @@ fn test_scandal_vortex_unnest_matches_v1() -> Result<()> {
         Validity::from_iter([true, true, true, false]),
         &mut ctx,
     )?;
-    let temp_file = RUNTIME.block_on(write_vortex_file(
+    Ok(RUNTIME.block_on(write_vortex_file(
         [("id", ids.into_array()), ("items", items.into_array())].into_iter(),
-    ));
+    )))
+}
+
+#[test]
+fn test_scandal_vortex_list_lengths() -> Result<()> {
+    let file = nullable_list_file()?;
+    let source = format!("scandal_vortex('{}')", file.path().display());
+    let conn = database_connection();
+    conn.query("SET debug_verify_serializer=true")?;
+    for name in ["len", "length", "array_length"] {
+        let plan = explain_plan(&conn, &format!("SELECT {name}(items) FROM {source}"))?;
+        assert!(plan.contains("SELECT projections"), "{plan}");
+        let sql = format!("SELECT coalesce({name}(items), -1) FROM {source} ORDER BY id");
+        assert_eq!(query_i64_on(&conn, &sql)?, [2, 0, 3, -1]);
+    }
+    let sum = format!("SELECT sum(len(items))::BIGINT FROM {source}");
+    assert_eq!(query_i64_on(&conn, &sum)?, [5]);
+
+    let top = format!("SELECT id FROM {source} ORDER BY len(items) DESC NULLS LAST LIMIT 2");
+    assert_eq!(query_i64_on(&conn, &top)?, [30, 10]);
+    let join = format!(
+        "SELECT id FROM {source} JOIN (VALUES (0::BIGINT), (3::BIGINT)) t(n) ON len(items) = n ORDER BY id"
+    );
+    assert_eq!(query_i64_on(&conn, &join)?, [20, 30]);
+
+    let mixed = format!("SELECT coalesce(len(items) + items[1], -1) FROM {source} ORDER BY id");
+    let plan = explain_plan(&conn, &mixed)?;
+    assert!(!plan.contains("SELECT projections"), "{plan}");
+    assert_eq!(query_i64_on(&conn, &mixed)?, [3, -1, 6, -1]);
+    Ok(())
+}
+
+#[test]
+fn test_scandal_vortex_unnest_matches_v1() -> Result<()> {
+    let temp_file = nullable_list_file()?;
     let path_str = temp_file.path().to_string_lossy().to_string();
 
     let _v2_guard = ScanV2Guard::acquire();
@@ -1001,6 +1040,7 @@ fn test_scandal_vortex_unnest_matches_v1() -> Result<()> {
 
     // Single-parent-row 5-element list + LIMIT regression check: `cardinality()` must never report
     // `Cardinality::Exact(1)` (`max_cardinality = 1`) on an unnest scan.
+    let mut ctx = SESSION.create_execution_ctx();
     let one_row_items = ListArray::try_new(
         PrimitiveArray::from_iter([10i64, 20, 30, 40, 50]).into_array(),
         PrimitiveArray::from_iter([0u32, 5]).into_array(),

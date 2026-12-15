@@ -206,8 +206,7 @@ unique_ptr<FunctionData> TableScanDeserialize(Deserializer &deserializer, BoundT
     if (bind->source->types != expected_types || bind->source->names != expected_names) {
         throw SerializationException("Scandal table schema changed since the scan was bound");
     }
-    // Table scans have no projection-expression pushdown. Let Rust reconstruct the
-    // unnest element type from the schema instead of passing its physical list type.
+    // Recover projected and unnested types from the expressions and physical schema.
     vector<LogicalType> projected_types;
     deserialize_scan_state(bind->ffi_bind, state, projected_types);
     return bind;
@@ -353,6 +352,42 @@ void TableScanPushdownComplexFilter(ClientContext &,
     }
 }
 
+// DuckDB resolves column aliases and rejects conflicting uses of the physical list.
+bool TableScanPushdownListLength(ClientContext &, const TableFunctionProjectionExpressionInput &input) {
+    if (input.expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION ||
+        input.expr.GetReturnType() != LogicalType::BIGINT) {
+        return false;
+    }
+    const auto &expr = input.expr.Cast<BoundFunctionExpression>();
+    const auto &args = expr.GetChildren();
+    if (args.size() != 1 || args[0]->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+        return false;
+    }
+    const auto type = args[0]->GetReturnType().id();
+    if (type != LogicalTypeId::LIST && type != LogicalTypeId::ARRAY) {
+        return false;
+    }
+    const auto &definition = expr.Function().GetDefinition();
+    if (!definition) {
+        return false;
+    }
+    const auto &qualified = definition->GetQualifiedName();
+    if ((!qualified.Catalog().empty() && qualified.Catalog() != SYSTEM_CATALOG) ||
+        (!qualified.Schema().empty() && qualified.Schema() != DEFAULT_SCHEMA)) {
+        return false;
+    }
+
+    const auto column = input.get.GetColumnIds()[input.column_index].GetPrimaryIndex();
+    auto ffi_expr = reinterpret_cast<duckdb_vx_expr>(const_cast<Expression *>(&input.expr));
+    duckdb_vx_error error = nullptr;
+    const bool pushed = duckdb_table_function_pushdown_projection_expression(
+        GetFfiBind(input.get.bind_data.get()), ffi_expr, column, &error);
+    if (error) {
+        throw BinderException(IntoErrString(error));
+    }
+    return pushed;
+}
+
 unique_ptr<BaseStatistics> TableScanStatistics(ClientContext &, const FunctionData *data, column_t column) {
     const auto &bind = data->Cast<TableScanBindData>();
     if (column >= bind.source->types.size()) {
@@ -417,6 +452,7 @@ TableFunction MakeTableScan(const shared_ptr<TableScanInfo> &info, idx_t extra_a
     fn.init_global = TableScanInitGlobal;
     fn.init_local = TableScanInitLocal;
     fn.projection_pushdown = true;
+    fn.projection_expression_pushdown = TableScanPushdownListLength;
     fn.filter_pushdown = true;
     fn.filter_prune = true;
     fn.pushdown_expression = [](auto &, const auto &, Expression &expression) {

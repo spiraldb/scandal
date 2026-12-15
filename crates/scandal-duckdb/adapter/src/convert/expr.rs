@@ -146,8 +146,12 @@ fn unsupported_struct_access(ctx: ConvertCtx<'_>, what: &str) -> VortexResult<Op
 
 /// Wrap `expr` in `list_length`. Since vortex `list_length` returns u64 but duckdb equivalents
 /// return i64, we must cast as well.
-fn build_list_length(expr: Expression, nullability: Nullability) -> Expression {
-    cast(list_length(expr), DType::Primitive(PType::I64, nullability))
+fn build_list_length(expr: Expression) -> Expression {
+    // A nullable root can make even a required list field null.
+    cast(
+        list_length(expr),
+        DType::Primitive(PType::I64, Nullability::Nullable),
+    )
 }
 
 /// Read an `f64` from a constant expression (the `ST_DWithin` radius); `None` for non-constants.
@@ -366,36 +370,14 @@ fn try_from_bound_function(
             };
             Like.new_expr(LikeOptions::default(), [value, lit(pattern)])
         }
-        "array_length" => {
-            let children = func.children().collect::<Vec<_>>();
-            // Only accept array_length(expr) rather than array_length(expr, dim).
-            if children.len() != 1 {
-                return Ok(None);
-            }
-            let Some(col) = try_from_expression_inner(children[0], ctx)? else {
+        "array_length" | "len" | "length" => {
+            let Some(child) = list_length_input(func) else {
                 return Ok(None);
             };
-
-            // We don't know the column's nullability here
-            build_list_length(col, Nullability::Nullable)
-        }
-        // len/length semantics depend on the return type of underlying expr.
-        "len" | "length" => {
-            let children: Vec<_> = func.children().collect();
-            vortex_ensure_eq!(children.len(), 1);
-            let child = children[0];
-
-            if returns_a_list(child) {
-                let Some(col) = try_from_expression_inner(child, ctx)? else {
-                    return Ok(None);
-                };
-
-                // We don't know the column's nullability here
-                let list_len_expr = build_list_length(col, Nullability::Nullable);
-                return Ok(Some(list_len_expr));
-            } else {
+            let Some(col) = try_from_expression_inner(child, ctx)? else {
                 return Ok(None);
-            }
+            };
+            build_list_length(col)
         }
         name => return try_from_spatial_function(name, func, ctx),
     };
@@ -472,9 +454,11 @@ impl FilterConjuncts {
     }
 }
 
-fn is_supported_length_alias(func: &BoundFunction) -> bool {
-    let children: Vec<_> = func.children().collect();
-    children.len() == 1 && returns_a_list(children[0])
+// Exclude string length and array_length(list, dimension).
+fn list_length_input<'a>(func: &BoundFunction<'a>) -> Option<&'a ExpressionRef> {
+    let mut children = func.children();
+    let child = children.next()?;
+    (children.next().is_none() && returns_a_list(child)).then_some(child)
 }
 
 /// Lower `IS NOT DISTINCT FROM`, which unlike `=` is never NULL.
@@ -540,8 +524,7 @@ pub fn can_push_expression(value: &ExpressionRef) -> bool {
                 "strlen" => true,
                 "struct_extract" => children.len() == 2 && from_bound_str(children[1]).is_some(),
                 "contains" | "prefix" | "suffix" => string_matcher_pattern(&children).is_some(),
-                "array_length" => children.len() == 1,
-                "len" | "length" => is_supported_length_alias(&func),
+                "array_length" | "len" | "length" => list_length_input(&func).is_some(),
                 // Spatial functions are absent on purpose: they push only via
                 // `pushdown_complex_filter`, which has the scan's fields to verify the geometry
                 // columns are native.
@@ -573,13 +556,6 @@ pub fn can_push_expression(value: &ExpressionRef) -> bool {
     }
 }
 
-/// Applies `list_length` expression to a duckdb field
-fn list_length_on_field(field: &DuckdbField) -> Expression {
-    let col = get_item(field.name.as_str(), root());
-
-    build_list_length(col, field.dtype.nullability())
-}
-
 pub fn try_from_projection_expression(
     value: &ExpressionRef,
     field: &DuckdbField,
@@ -597,14 +573,8 @@ pub fn try_from_projection_expression(
                     let col = cast(col, dtype);
                     Some(col)
                 }
-                "array_length" => {
-                    // Only accept array_length(expr) rather than array_length(expr, dim).
-                    (func.children().count() == 1).then(|| list_length_on_field(field))
-                }
-                // len/length have different semantics depending on field dtype.
-                "len" | "length" => {
-                    matches!(field.dtype, DType::List(..) | DType::FixedSizeList(..))
-                        .then(|| list_length_on_field(field))
+                "array_length" | "len" | "length" if list_length_input(&func).is_some() => {
+                    Some(build_list_length(get_item(field.name.as_str(), root())))
                 }
                 _ => None,
             }

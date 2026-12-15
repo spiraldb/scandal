@@ -155,8 +155,8 @@ pub unsafe extern "C-unwind" fn duckdb_table_function_deserialize(
 ) -> bool {
     let bind = unsafe { bind.cast::<BindState>().as_mut() }.vortex_expect("null pointer");
     let state = unsafe { std::slice::from_raw_parts(state, state_len) };
-    // A table scan without projection expressions supplies an empty C++ vector,
-    // whose data pointer may be null even though Rust requires a non-null slice.
+    // Table scans infer projected types on replay. Their empty C++ vector
+    // may have a null data pointer, which Rust slices cannot accept.
     let types = if types_len == 0 {
         &[][..]
     } else {
