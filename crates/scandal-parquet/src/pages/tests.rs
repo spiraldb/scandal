@@ -1086,6 +1086,20 @@ fn eager_dict_and_plain_fuse_extension_date32_decimal_and_utf8_on_partial_runs()
 }
 
 #[test]
+fn hybrid_dictionary_bounds_include_rle_high_bits_and_exclude_packed_padding() -> VortexResult<()> {
+    // Unused high bits are invalid even if the dictionary has room.
+    assert!(HybridRleDecoder::decode_u32_checked(&[2, 8], 3, 1, Some(9)).is_err());
+    assert!(HybridRleDecoder::decode_u32_checked(&[2, 0], 1, 1, Some(0)).is_err());
+    // A header for 2^28 groups exceeds Parquet's signed length before clipping.
+    let oversized = [0x81, 0x80, 0x80, 0x80, 0x02, 0];
+    assert!(HybridRleDecoder::decode_u32(&oversized, 1, 1).is_err());
+    // Only the first three bits are a requested code. All padding bits are set.
+    let decoded = HybridRleDecoder::decode_u32_checked(&[3, 0xf9], 3, 1, Some(2))?;
+    assert_eq!(decoded.as_slice(), &[1]);
+    Ok(())
+}
+
+#[test]
 fn differential_all_bit_widths_unpack_and_bounds_check() -> VortexResult<()> {
     // Differential test for `HybridRleDecoder::decode_u32_checked` and `decode_u32_append`
     // across ALL bit-widths 0..=32 (specifically covering 1..=24 including 7, 15, 17).
@@ -1125,7 +1139,7 @@ fn differential_all_bit_widths_unpack_and_bounds_check() -> VortexResult<()> {
         out
     }
 
-    let count = 139usize; // 4 full 32-code blocks + 11-element tail
+    let count = 2059usize; // 64 full 32-code blocks + 11-element tail
     for bw in 0u8..=32 {
         let domain_mask: u64 = if bw == 0 {
             0
@@ -1150,13 +1164,45 @@ fn differential_all_bit_widths_unpack_and_bounds_check() -> VortexResult<()> {
                 }
             })
             .collect();
-        let full_range_stream = pack_lsb_stream(&full_range_expected, usize::from(bw));
+        // Offset the two-byte packed header by one byte for an unaligned payload.
+        let mut bytes = vec![0];
+        bytes.extend(pack_lsb_stream(&full_range_expected, usize::from(bw)));
+        let full_range_stream = &bytes[1..];
         let full_decoded =
-            HybridRleDecoder::decode_u32_checked(&full_range_stream, bw, count, None)?;
+            HybridRleDecoder::decode_u32_checked(full_range_stream, bw, count, None)?;
         vortex_ensure!(
             full_decoded.as_slice() == full_range_expected.as_slice(),
             "Full-range unpack mismatch at bit_width={bw}"
         );
+
+        if bw > 0 {
+            // The first run ends with 24 codes. The next ends on a block
+            // boundary with no bytes beyond the final packed group.
+            let mut runs = pack_lsb_stream(&full_range_expected[..504], usize::from(bw));
+            runs.extend(pack_lsb_stream(
+                &full_range_expected[504..824],
+                usize::from(bw),
+            ));
+            let decoded = HybridRleDecoder::decode_u32(&runs, bw, 824)?;
+            assert_eq!(decoded.as_slice(), &full_range_expected[..824]);
+
+            // Only the packed prefix violates the bound. The scalar suffix is all zero.
+            let mut spike = vec![0u32; count];
+            spike[1007] = 1 << (bw - 1);
+            let stream = pack_lsb_stream(&spike, usize::from(bw));
+            let bound = 1usize << (bw - 1);
+            assert!(HybridRleDecoder::decode_u32_checked(&stream, bw, count, Some(bound)).is_err());
+
+            for take in [1usize, 31, 32, 33, 63, 64, 65, 127, 128, 129] {
+                let mut clipped = pack_lsb_stream(&full_range_expected[..take], usize::from(bw));
+                // These runs have a one-byte header. Omit every unused byte of padding.
+                clipped.truncate(1 + (take * usize::from(bw)).div_ceil(8));
+                let decoded = HybridRleDecoder::decode_u32(&clipped, bw, take)?;
+                assert_eq!(decoded.as_slice(), &full_range_expected[..take]);
+                clipped.pop();
+                assert!(HybridRleDecoder::decode_u32(&clipped, bw, take).is_err());
+            }
+        }
 
         // Next test dictionary bounds-check & gather paths over a materialized dictionary (`<= 140_000` entries so bw=15 & bw=17 use full range!).
         let max_val: usize = if bw == 0 {

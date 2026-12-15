@@ -2153,23 +2153,15 @@ fn probe_dict_present_values(
     keys: &ParsedProbeKeys<'_>,
     order: SortOrder,
 ) -> VortexResult<RowSet> {
-    if present == 0 || dict.is_empty() {
+    if present == 0 {
         return Ok(RowSet::empty());
     }
     let (&bit_width, code_stream) = encoded_codes
         .split_first()
         .ok_or_else(|| vortex_err!("Empty Parquet dictionary code stream (missing bit_width)"))?;
-    let codes_buf = HybridRleDecoder::decode_u32(code_stream, bit_width, present)?;
+    let codes_buf =
+        HybridRleDecoder::decode_u32_checked(code_stream, bit_width, present, Some(dict.len()))?;
     let codes = codes_buf.as_slice();
-    let dict_len = dict.len();
-    vortex_ensure!(
-        codes
-            .iter()
-            .copied()
-            .max()
-            .is_none_or(|max_c| (max_c as usize) < dict_len),
-        "Parquet dictionary code exceeds dictionary length {dict_len}"
-    );
     let non_null = SortedNullSpan::non_null(present);
 
     match (dict, keys) {
