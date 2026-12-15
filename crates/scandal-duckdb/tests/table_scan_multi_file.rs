@@ -890,7 +890,7 @@ fn prefix_range_filter_reaches_nullable_bigint_across_many_row_groups() -> Vorte
     // 288 groups exceed the old 256-summary limit. All non-null keys fit INTEGER.
     conn.query(
         "CREATE TABLE native AS SELECT i AS payload,
-         CASE WHEN i%256 != 0 THEN i-294912 END AS k FROM range(589824) t(i)",
+         CASE WHEN i >= 4096 OR i%256 != 0 THEN i-294912 END AS k FROM range(589824) t(i)",
     )?;
     let path = dir.path().join("wide.parquet");
     let path = path.display();
@@ -916,20 +916,24 @@ fn prefix_range_filter_reaches_nullable_bigint_across_many_row_groups() -> Vorte
     // Allow false positives while requiring the scan to discard most of the hole.
     assert!((255..589824 / 2).contains(&scanned), "{scanned}");
 
-    // An overflow becomes NULL. The join may still match it, including
-    // when the same range also contains ordinary matching keys.
-    conn.query("INSERT INTO native VALUES (589824, 4294967296), (589825, -4294967296)")?;
+    // The second group has disjoint non-null keys and matching nulls.
+    conn.query("INSERT INTO build VALUES (NULL)")?;
+    let null_safe = "SELECT payload FROM {t} p JOIN build b
+                     ON TRY_CAST(p.k AS INTEGER) IS NOT DISTINCT FROM b.k ORDER BY payload";
+    assert_same(&conn, &source, null_safe)?;
+
+    // Keep separate groups where the only matches are nulls, including a
+    // null-free source group whose out-of-domain keys convert to null.
+    conn.query("INSERT INTO native SELECT 589824+i, NULL FROM range(2048) t(i)")?;
+    conn.query("INSERT INTO native VALUES (591872, 4294967296), (591873, -4294967296)")?;
     let mixed = dir.path().join("mixed.parquet");
     let mixed = mixed.display();
-    conn.query(&format!("COPY native TO '{mixed}' (FORMAT parquet)"))?;
+    conn.query(&format!(
+        "COPY native TO '{mixed}' (FORMAT parquet, ROW_GROUP_SIZE 2048)"
+    ))?;
     let mixed = format!("scandal_parquet('{mixed}')");
     assert_same(&conn, &mixed, sql)?;
-    conn.query("INSERT INTO build VALUES (NULL)")?;
-    assert_same(
-        &conn,
-        &mixed,
-        "SELECT payload FROM {t} p JOIN build b ON TRY_CAST(p.k AS INTEGER) IS NOT DISTINCT FROM b.k ORDER BY payload",
-    )?;
+    assert_same(&conn, &mixed, null_safe)?;
     Ok(())
 }
 

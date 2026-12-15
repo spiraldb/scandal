@@ -31,7 +31,9 @@ can still display them in EXPLAIN. Unsupported predicates stay with DuckDB.
 * DuckDB can use those bounds to put a checked BIGINT-to-INTEGER cast
   inside a prefix range join filter. The adapter verifies the built-in cast
   and asks DuckDB to convert the keys or both range endpoints. Conversion
-  failure leaves every candidate for the hash join.
+  failure leaves every candidate for the hash join. When the filter keeps
+  nulls, the scan also needs proof that the group contains no nulls before
+  it can use a disjoint range to skip the group.
 * Groups of plain integer column-to-literal equalities can go through
   [ordinary table filters](https://github.com/duckdb/duckdb/blob/v2.0.0/src/optimizer/pushdown/pushdown_get.cpp#L125-L166).
   DuckDB sees them during estimation and Scandal executes them. A direct
