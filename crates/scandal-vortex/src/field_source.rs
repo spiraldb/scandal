@@ -12,7 +12,9 @@ use vortex_layout::LayoutRef;
 use crate::stats::VortexZoneSource;
 use scandal::cache::PlanCacheIdentity;
 use scandal::format::SubtreeDemand;
-use scandal::plan::{BoundExpression, FieldMaskOps, FieldSource, Plan, ZoneSource};
+use scandal::plan::{
+    BoundExpression, FieldMask, FieldMaskOps, FieldSource, Plan, SplitAdvice, SplitCost, ZoneSource,
+};
 
 use super::registry::VortexLowerCx;
 
@@ -165,6 +167,34 @@ impl FieldSource for VortexFieldSource {
             }
         }
         Ok(out)
+    }
+
+    fn split_advice(&self, masks: &[FieldMask]) -> Option<SplitAdvice> {
+        let view = self
+            .cx
+            .row_window()
+            .unwrap_or_else(|| 0..self.layout.row_count());
+        let preferred_cuts: Arc<[u64]> = match crate::splits::natural_chunk_boundaries_with_masks(
+            &self.layout,
+            None,
+            Some(masks),
+            self.cx.shared_state(),
+        ) {
+            Ok(bounds) => bounds
+                .iter()
+                .copied()
+                .filter(|&c| c > view.start && c < view.end)
+                .map(|c| c - view.start)
+                .collect::<Vec<_>>()
+                .into(),
+            Err(_) => Arc::from([]),
+        };
+        Some(SplitAdvice {
+            interior_cost: SplitCost::Moderate,
+            alignment_rows: 8_192,
+            preferred_cuts,
+            estimated_bytes: 0,
+        })
     }
 
     fn cache_identity(&self) -> Option<PlanCacheIdentity> {

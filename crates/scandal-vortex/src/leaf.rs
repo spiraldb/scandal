@@ -32,6 +32,7 @@ use scandal::kernel::{
 };
 use scandal::plan::{
     DecodeCx, IoRequest, KeySlice, LeafNode, Plan, ReadBuffers, RowSet, SeekGranularity, SortOrder,
+    SplitAdvice, SplitCost,
 };
 
 use super::registry::{DecodedSegmentCache, VortexLayoutLowerer, VortexLowerCx};
@@ -265,6 +266,69 @@ impl LeafNode for VortexFlatLeaf {
 
     fn seekable_granularity(&self) -> SeekGranularity {
         SeekGranularity::Row
+    }
+
+    fn split_advice(&self) -> SplitAdvice {
+        let mut interior_cost = SplitCost::Cheap;
+        for id in self.array_ctx.ids() {
+            match id.as_ref() {
+                "vortex.zstd" => {
+                    interior_cost = SplitCost::Expensive;
+                    break;
+                }
+                "vortex.runend" | "vortex.fsst" | "vortex.dict" => {
+                    interior_cost = interior_cost.max(SplitCost::Moderate);
+                }
+                _ => {}
+            }
+        }
+        let total_bytes: u64 = self
+            .segment_specs
+            .iter()
+            .map(|spec| u64::from(spec.length))
+            .sum();
+        let estimated_bytes = if self.full_row_count > 0 && self.row_count < self.full_row_count {
+            total_bytes.saturating_mul(self.row_count) / self.full_row_count
+        } else {
+            total_bytes
+        };
+        SplitAdvice {
+            interior_cost,
+            alignment_rows: 8_192,
+            preferred_cuts: Arc::from([]),
+            estimated_bytes,
+        }
+    }
+
+    fn slice_window(&self, rows: Range<u64>) -> Option<Arc<dyn LeafNode>> {
+        let start = self
+            .row_window
+            .start
+            .saturating_add(rows.start.min(self.row_count));
+        let end = self
+            .row_window
+            .start
+            .saturating_add(rows.end.min(self.row_count))
+            .max(start);
+        let row_count = end.saturating_sub(start);
+        Some(Arc::new(Self {
+            layout: Arc::clone(&self.layout),
+            dtype: self.dtype.clone(),
+            full_row_count: self.full_row_count,
+            row_window: start..end,
+            row_count,
+            segment_ids: self.segment_ids.clone(),
+            segment_specs: self.segment_specs.clone(),
+            preloaded: self.preloaded.clone(),
+            array_ctx: self.array_ctx.clone(),
+            array_tree: self.array_tree.clone(),
+            cache_segment: self.cache_segment,
+            defer_canonical: self.defer_canonical,
+            decoded_cache: Arc::clone(&self.decoded_cache),
+            object_id: self.object_id,
+            object_identity: self.object_identity.clone(),
+            session: self.session.clone(),
+        }))
     }
 
     fn prefers_full_span_eval(&self) -> bool {

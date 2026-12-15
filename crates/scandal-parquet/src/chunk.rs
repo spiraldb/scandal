@@ -18,7 +18,7 @@ use std::sync::{Arc, OnceLock};
 use bytes::Bytes;
 use parking_lot::RwLock;
 use parquet::arrow::arrow_reader::ArrowReaderMetadata;
-use parquet::basic::{Encoding, PageType, Type as PhysicalType};
+use parquet::basic::{Compression, Encoding, PageType, Type as PhysicalType};
 use parquet::column::page::Page;
 use parquet::file::metadata::{ColumnChunkMetaData, ParquetMetaData};
 use parquet::file::page_index::offset_index::PageLocation;
@@ -35,8 +35,8 @@ use scandal::cache::PlanCacheIdentity;
 use scandal::io::{FetchPriority, IoIntent, IoRequest, ObjectId, ObjectIdentity, ReadBatchBuilder};
 use scandal::kernel::{CompressedProbe, NullsOrder, SortOrder, SortedNullSpan, ZoneGallop};
 use scandal::plan::{
-    ColMask, DecodeCx, FieldId, FieldSource, KeySlice, LeafNode, Plan, ReadBuffers, ReadPreview,
-    RowSet, SeekGranularity, ShareId,
+    ColMask, DecodeCx, FieldId, FieldMask, FieldMaskOps, FieldSource, KeySlice, LeafNode, Plan,
+    ReadBuffers, ReadPreview, RowSet, SeekGranularity, ShareId, SplitAdvice, SplitCost,
 };
 
 use super::metadata::{ParquetRangeSlicer, ParquetSchemaMap, arrow_field_to_vortex_dtype, pq_err};
@@ -274,6 +274,45 @@ impl LeafNode for ParquetColumnChunk {
         } else {
             SeekGranularity::RowGroup
         }
+    }
+
+    fn split_advice(&self) -> SplitAdvice {
+        parquet_column_split_advice(
+            &self.col_meta,
+            &self.col_descr,
+            self.page_locations.as_deref(),
+            self.rg_rows,
+            &self.window_range,
+        )
+    }
+
+    fn slice_window(&self, rows: Range<u64>) -> Option<Arc<dyn LeafNode>> {
+        let local_len = self.row_count();
+        let start = self
+            .window_range
+            .start
+            .saturating_add(rows.start.min(local_len));
+        let end = self
+            .window_range
+            .start
+            .saturating_add(rows.end.min(local_len))
+            .max(start);
+        Some(Arc::new(Self {
+            object_id: self.object_id,
+            file_len: self.file_len,
+            rg_rows: self.rg_rows,
+            window_range: start..end,
+            col_meta: self.col_meta.clone(),
+            col_descr: Arc::clone(&self.col_descr),
+            page_locations: self.page_locations.as_ref().map(Arc::clone),
+            dtype: self.dtype.clone(),
+            shared_dict: Arc::clone(&self.shared_dict),
+            shared_dict_page: Arc::clone(&self.shared_dict_page),
+            fast_dict_ok: Arc::clone(&self.fast_dict_ok),
+            single_col_meta: Arc::clone(&self.single_col_meta),
+            boundary_page_cache: self.boundary_page_cache.as_ref().map(Arc::clone),
+            eager_dict: self.eager_dict,
+        }))
     }
 
     fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
@@ -858,6 +897,41 @@ impl LeafNode for ParquetDictCodesLeaf {
         } else {
             SeekGranularity::RowGroup
         }
+    }
+
+    fn split_advice(&self) -> SplitAdvice {
+        parquet_column_split_advice(
+            &self.col_meta,
+            &self.col_descr,
+            self.page_locations.as_deref(),
+            self.rg_rows,
+            &self.window_range,
+        )
+    }
+
+    fn slice_window(&self, rows: Range<u64>) -> Option<Arc<dyn LeafNode>> {
+        let local_len = self.row_count();
+        let start = self
+            .window_range
+            .start
+            .saturating_add(rows.start.min(local_len));
+        let end = self
+            .window_range
+            .start
+            .saturating_add(rows.end.min(local_len))
+            .max(start);
+        Some(Arc::new(Self {
+            object_id: self.object_id,
+            file_len: self.file_len,
+            rg_rows: self.rg_rows,
+            window_range: start..end,
+            col_meta: self.col_meta.clone(),
+            col_descr: Arc::clone(&self.col_descr),
+            page_locations: self.page_locations.as_ref().map(Arc::clone),
+            nullable_codes: self.nullable_codes,
+            codes_dtype: self.codes_dtype.clone(),
+            boundary_page_cache: self.boundary_page_cache.as_ref().map(Arc::clone),
+        }))
     }
 
     fn reads(&self, rows: &RowSet, out: &mut Vec<IoRequest>) {
@@ -1474,12 +1548,115 @@ impl FieldSource for ParquetRowGroupFieldSource {
         Ok(out)
     }
 
+    fn seek_granularity(&self) -> Option<SeekGranularity> {
+        let Some(page_index) = self.shared.metadata.page_index() else {
+            return Some(SeekGranularity::RowGroup);
+        };
+        let num_cols = self
+            .shared
+            .metadata
+            .row_group(self.shared.row_group_idx)
+            .num_columns();
+        let all_indexed = (0..num_cols).all(|col_idx| {
+            page_index
+                .offset_index(self.shared.row_group_idx, col_idx)
+                .is_some_and(|oi| !oi.page_locations().is_empty())
+        });
+        Some(if all_indexed {
+            SeekGranularity::Row
+        } else {
+            SeekGranularity::RowGroup
+        })
+    }
+
+    fn split_advice(&self, masks: &[FieldMask]) -> Option<SplitAdvice> {
+        let dt = self.shared.schema_map.vortex_dtype();
+        let indices = FieldMaskOps::resolve_struct_indices(dt, masks);
+        let page_index = self.shared.metadata.page_index();
+        let schema_descr = self.shared.metadata.file_metadata().schema_descr();
+        let mut candidates = Vec::new();
+        for idx in indices {
+            let Some(leaves) = self.shared.schema_map.leaf_range(FieldId(idx)) else {
+                continue;
+            };
+            for leaf_idx in leaves {
+                let Ok(col_meta) = self
+                    .shared
+                    .metadata
+                    .column_chunk(self.shared.row_group_idx, leaf_idx)
+                else {
+                    continue;
+                };
+                let col_descr = schema_descr.column(leaf_idx);
+                let page_locations = page_index
+                    .and_then(|pi| pi.offset_index(self.shared.row_group_idx, leaf_idx))
+                    .map(|oi| oi.page_locations().as_slice());
+                candidates.push(parquet_column_split_advice(
+                    col_meta,
+                    &col_descr,
+                    page_locations,
+                    self.shared.rg_rows,
+                    &self.window_range,
+                ));
+            }
+        }
+        SplitAdvice::choose_anchor(candidates)
+    }
+
     fn cache_identity(&self) -> Option<PlanCacheIdentity> {
         let object = self.shared.object_identity.clone()?;
         Some(
             PlanCacheIdentity::new("parquet", object, self.window_range.clone())
                 .with_extra(self.shared.row_group_idx.to_le_bytes().to_vec()),
         )
+    }
+}
+
+fn parquet_column_split_advice(
+    col_meta: &ColumnChunkMetaData,
+    col_descr: &ColumnDescPtr,
+    page_locations: Option<&[PageLocation]>,
+    rg_rows: u64,
+    window_range: &Range<u64>,
+) -> SplitAdvice {
+    let locs = page_locations.filter(|p| !p.is_empty());
+    let interior_cost = if locs.is_none() {
+        SplitCost::Expensive
+    } else {
+        match col_meta.compression() {
+            Compression::ZSTD(_) | Compression::GZIP(_) | Compression::BROTLI(_) => {
+                SplitCost::Expensive
+            }
+            Compression::SNAPPY | Compression::LZ4 | Compression::LZ4_RAW => SplitCost::Moderate,
+            Compression::UNCOMPRESSED => match col_descr.physical_type() {
+                PhysicalType::BYTE_ARRAY => SplitCost::Moderate,
+                _ => SplitCost::Cheap,
+            },
+            _ => SplitCost::Moderate,
+        }
+    };
+    let preferred_cuts: Arc<[u64]> = match locs {
+        Some(locs) => locs
+            .iter()
+            .filter_map(|loc| u64::try_from(loc.first_row_index).ok())
+            .filter(|&r| r > window_range.start && r < window_range.end)
+            .map(|r| r - window_range.start)
+            .collect::<Vec<_>>()
+            .into(),
+        None => Arc::from([]),
+    };
+    let total_bytes = u64::try_from(col_meta.compressed_size().max(0)).unwrap_or(0);
+    let win_rows = window_range.end.saturating_sub(window_range.start);
+    let estimated_bytes = if rg_rows > 0 && win_rows < rg_rows {
+        total_bytes.saturating_mul(win_rows) / rg_rows
+    } else {
+        total_bytes
+    };
+    SplitAdvice {
+        interior_cost,
+        alignment_rows: 0,
+        preferred_cuts,
+        estimated_bytes,
     }
 }
 

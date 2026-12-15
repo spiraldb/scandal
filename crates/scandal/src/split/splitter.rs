@@ -17,8 +17,8 @@ use crate::io::{IoLimits, IoScheduler};
 use crate::kernel::RowSet;
 use crate::operator::scan::ScanRequest;
 use crate::plan::{
-    AggRequest, DeleteSource, NodeTask, PartitionSequence, Plan, PreloadedDeletes, RowRestriction,
-    RowSpan, SeekGranularity, SelectedPartition,
+    AggRequest, DeleteSource, FieldMask, NodeTask, PartitionSequence, Plan, PreloadedDeletes,
+    RowRestriction, RowSpan, SeekGranularity, SelectedPartition,
 };
 use crate::scan::ScanOrder;
 use crate::sync::{WaitQueue, Waiter};
@@ -1174,7 +1174,7 @@ impl Splitter {
 
                 let needed = want - bucket_rows;
                 if needed > 0 && self.can_sub_slice(&seg, needed)? {
-                    let (left, right) = Self::split_segment_at_live_rows(seg, needed)?;
+                    let (left, right) = self.split_segment_at_live_rows(seg, needed)?;
                     bucket_rows += left.estimated_live_rows;
                     bucket.push(left);
                     if right.estimated_live_rows > 0 {
@@ -1262,11 +1262,27 @@ impl Splitter {
     }
 
     fn split_segment_at_live_rows(
+        &self,
         seg: PlanSegment,
         live_take: u64,
     ) -> VortexResult<(PlanSegment, PlanSegment)> {
         let total_phys = seg.physical_rows();
-        let cut = find_physical_cut_for_live_rows(total_phys, &seg.live_rows(), live_take);
+        let live_set = seg.live_rows();
+        let raw_cut = find_physical_cut_for_live_rows(total_phys, &live_set, live_take);
+        let masks = self.request.as_ref().map_or_else(
+            || vec![FieldMask::All],
+            |req| req.decode_columns().to_field_masks(seg.plan.dtype()),
+        );
+        let max_drift = raw_cut.min(total_phys.saturating_sub(raw_cut)) / 2;
+        let cut = if let Some(advice) = WindowedPlan::split_advice(&seg.plan, &masks)
+            && let Some(snapped) = advice.snap_cut(raw_cut, 0..total_phys, max_drift)
+            && !live_set.intersect_range(0..snapped).is_empty()
+            && !live_set.intersect_range(snapped..total_phys).is_empty()
+        {
+            snapped
+        } else {
+            raw_cut
+        };
         let slice = |span: RowSpan| -> VortexResult<PlanSegment> {
             Ok(seg.child(
                 span,

@@ -87,6 +87,70 @@ pub enum SeekGranularity {
     RowGroup,
 }
 
+/// Relative cost of splitting inside an unaligned interior boundary of a leaf or field source.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SplitCost {
+    #[default]
+    Cheap,
+    Moderate,
+    Expensive,
+}
+
+/// Format-supplied split alignment and cost hints used by [`crate::split::Splitter`] to snap
+/// sub-slices onto natural page, block, or vector boundaries.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SplitAdvice {
+    pub interior_cost: SplitCost,
+    pub alignment_rows: u64,
+    pub preferred_cuts: Arc<[u64]>,
+    pub estimated_bytes: u64,
+}
+
+impl SplitAdvice {
+    /// Snaps `target` strictly inside `bounds` (`cut > bounds.start && cut < bounds.end`) to
+    /// the nearest cut in `preferred_cuts` within `max_drift`, or if `preferred_cuts` is empty
+    /// and `alignment_rows > 0`, to the nearest multiple of `alignment_rows` within `max_drift`
+    /// strictly inside `bounds`.
+    #[must_use]
+    pub fn snap_cut(&self, target: u64, bounds: Range<u64>, max_drift: u64) -> Option<u64> {
+        if bounds.start >= bounds.end || bounds.end - bounds.start < 2 {
+            return None;
+        }
+        if !self.preferred_cuts.is_empty() {
+            return self
+                .preferred_cuts
+                .iter()
+                .copied()
+                .filter(|&c| c > bounds.start && c < bounds.end && c.abs_diff(target) <= max_drift)
+                .min_by_key(|&c| (c.abs_diff(target), c));
+        }
+        if self.alignment_rows == 0 {
+            return None;
+        }
+        let a = self.alignment_rows;
+        let q = target / a;
+        let down = q.checked_mul(a);
+        let up = q.checked_add(1).and_then(|k| k.checked_mul(a));
+        let first_in = (bounds.start / a)
+            .checked_add(1)
+            .and_then(|k| k.checked_mul(a));
+        let last_in = ((bounds.end - 1) / a).checked_mul(a);
+        [down, up, first_in, last_in]
+            .into_iter()
+            .flatten()
+            .filter(|&c| c > bounds.start && c < bounds.end && c.abs_diff(target) <= max_drift)
+            .min_by_key(|&c| (c.abs_diff(target), c))
+    }
+
+    /// Selects the highest-priority anchor advice by `(interior_cost, estimated_bytes)`.
+    #[must_use]
+    pub fn choose_anchor(candidates: impl IntoIterator<Item = Self>) -> Option<Self> {
+        candidates
+            .into_iter()
+            .max_by_key(|c| (c.interior_cost, c.estimated_bytes))
+    }
+}
+
 /// Per-conjunct satisfaction state carried across pending subtrees and `Morsel`s (`0` heap allocs on `None`/`All`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum ConjunctSatisfaction {
@@ -2117,6 +2181,23 @@ pub trait LeafNode: Send + Sync + fmt::Debug + 'static {
     fn seekable_granularity(&self) -> SeekGranularity {
         SeekGranularity::Row
     }
+    /// Format-supplied split alignment and cost hints for [`crate::split::Splitter`].
+    fn split_advice(&self) -> SplitAdvice {
+        let interior_cost = if self.seekable_granularity() == SeekGranularity::RowGroup {
+            SplitCost::Expensive
+        } else {
+            SplitCost::Cheap
+        };
+        SplitAdvice {
+            interior_cost,
+            ..SplitAdvice::default()
+        }
+    }
+    /// Natively slices this leaf to local row range `_rows` (`0..self.row_count()`), avoiding
+    /// a `WindowedLeaf` wrapper when `Some` is returned.
+    fn slice_window(&self, _rows: Range<u64>) -> Option<Arc<dyn LeafNode>> {
+        None
+    }
     /// Returns `true` when full-span (`0..morsel_rows`) evaluation on compressed data followed by
     /// mask intersection is preferred over pre-filtering rows before decode (e.g. whole-segment
     /// compressed leaves like Vortex `FlatLayout`), independent of `Splitter` row sub-splittability.
@@ -2919,6 +3000,10 @@ pub trait FieldSource: Send + Sync + fmt::Debug + 'static {
     /// Optional cheap hint reporting the [`SeekGranularity`] of this table without calling
     /// [`FieldSource::field_plans`] on `FieldId(0)`.
     fn seek_granularity(&self) -> Option<SeekGranularity> {
+        None
+    }
+    /// Format-supplied split alignment and cost hints over demanded `masks`.
+    fn split_advice(&self, _masks: &[FieldMask]) -> Option<SplitAdvice> {
         None
     }
     /// Optional physical storage identity for KV caching (`None` disables KV cache on this struct).

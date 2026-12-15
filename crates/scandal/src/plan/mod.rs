@@ -70,12 +70,13 @@ pub use traits::{
     PruneDecision, ReadBuffers, ReadPreview, ResidentAggregates, RootIndex, RowSet,
     ScalarCompareMode, ScalarEmptyOptions, ScalarFnExecutionResult, ScalarFnExprExt, ScalarFnId,
     ScalarFnVTable, ScalarFnVTableExt, SecondaryIndex, SeekGranularity, ShareId, SlotId, SortOrder,
-    StrictComparison, TotalOrderFloatExtremum, TotalOrderFloatOpts, TotalOrderFloatPartial,
-    UpperBound, ZoneBounds, ZoneSelection, ZoneSource, ZoneStatRequest, and, and_collect, between,
-    bound, case_when, cast, checked_add, col, compare, compare_with_mode, dynamic,
-    dynamic_expression, eq, get_item, gt, gt_eq, ilike, in_list, in_list_of, is_nan, is_not_null,
-    is_null, like, list_contains, list_transform, lit, lt, lt_eq, mask, not, not_eq, not_ilike,
-    not_like, numeric, or, or_collect, pack, root, select, select_exclude, var,
+    SplitAdvice, SplitCost, StrictComparison, TotalOrderFloatExtremum, TotalOrderFloatOpts,
+    TotalOrderFloatPartial, UpperBound, ZoneBounds, ZoneSelection, ZoneSource, ZoneStatRequest,
+    and, and_collect, between, bound, case_when, cast, checked_add, col, compare,
+    compare_with_mode, dynamic, dynamic_expression, eq, get_item, gt, gt_eq, ilike, in_list,
+    in_list_of, is_nan, is_not_null, is_null, like, list_contains, list_transform, lit, lt, lt_eq,
+    mask, not, not_eq, not_ilike, not_like, numeric, or, or_collect, pack, root, select,
+    select_exclude, var,
 };
 pub use unnest::{UnnestNullHandling, UnnestSpec};
 pub use value_bound::{MetadataRequest, ValueBound};
