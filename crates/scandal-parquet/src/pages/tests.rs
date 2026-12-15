@@ -585,6 +585,40 @@ fn differential_delta_binary_packed_and_byte_stream_split() -> VortexResult<()> 
 }
 
 #[test]
+fn decimal_dictionary_checks_precision_before_narrowing_wide_values() -> VortexResult<()> {
+    let ty = SchemaType::primitive_type_builder("d", PhysicalType::FIXED_LEN_BYTE_ARRAY)
+        .with_length(17)
+        .with_repetition(parquet::basic::Repetition::REQUIRED)
+        .build()
+        .map_err(|e| vortex_err!("{e}"))?;
+    let descr = Arc::new(ColumnDescriptor::new(
+        Arc::new(ty),
+        0,
+        0,
+        ColumnPath::from("d"),
+    ));
+    let dtype = DType::Decimal(DecimalDType::new(2, 1), Nullability::NonNullable);
+    let decode = |prefix: u8, value: i128| {
+        let mut buf = vec![prefix];
+        buf.extend_from_slice(&value.to_be_bytes());
+        let page = Page::DictionaryPage {
+            buf: Bytes::from(buf),
+            num_values: 1,
+            encoding: Encoding::PLAIN,
+            is_sorted: false,
+        };
+        ParquetDictDecoder::decode_dictionary_page(&page, &descr, &dtype)
+    };
+    decode(0, 99)?;
+    decode(0xff, -99)?;
+    assert!(decode(0, 100).is_err());
+    assert!(decode(0xff, -100).is_err());
+    assert!(decode(1, 99).is_err());
+    assert!(decode(0, -99).is_err());
+    Ok(())
+}
+
+#[test]
 fn deferred_utf8_dict_skips_validation_of_unreferenced_invalid_entries() -> VortexResult<()> {
     // Entry 0 = valid UTF-8 ("ok_entry"), Entry 1 = invalid UTF-8 ([0xff, 0xfe]).
     let mut dict_payload = Vec::new();

@@ -28,8 +28,8 @@ use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::{AggregateFnVTableExt, NumericalAggregateOpts};
 use vortex_array::arrays::struct_::StructArrayExt;
-use vortex_array::arrays::{PrimitiveArray, StructArray};
-use vortex_array::dtype::{DType, Nullability, PType};
+use vortex_array::arrays::{DecimalArray, PrimitiveArray, StructArray};
+use vortex_array::dtype::{DType, DecimalDType, Nullability, PType};
 use vortex_array::scalar::PValue;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
@@ -506,6 +506,7 @@ fn r18_dict_gate_zero_codes_io_and_eager_special_encodings() -> VortexResult<()>
         Field::new("nullable_dict", DataType::Int32, true),
         Field::new("hinted_dict", DataType::Int32, true),
         Field::new("narrow", DataType::Int8, false),
+        Field::new("amount", DataType::Decimal128(18, 2), false),
     ]));
 
     let props = WriterProperties::builder()
@@ -559,6 +560,11 @@ fn r18_dict_gate_zero_codes_io_and_eager_special_encodings() -> VortexResult<()>
             Arc::new(Int8Array::from_iter_values(
                 (0..128).map(|i| i8::from(i % 2 == 0)),
             )),
+            Arc::new(
+                Decimal128Array::from_iter_values((0..128_i128).map(|i| i % 3 - 1))
+                    .with_precision_and_scale(18, 2)
+                    .map_err(|e| vortex_err!("{e}"))?,
+            ),
         ],
     )
     .map_err(|e| vortex_err!("{e}"))?;
@@ -672,6 +678,11 @@ fn check_r18_scan(file_bytes: Bytes, indexed: bool) -> VortexResult<()> {
         matches!(physical(&all_fields[6].1), Plan::Dict { .. }),
         indexed
     );
+    assert!(is_all_dictionary_encoded(meta.row_group(0).column(10)));
+    assert_eq!(
+        matches!(physical(&all_fields[10].1), Plan::Dict { .. }),
+        indexed
+    );
     assert!(is_all_dictionary_encoded(meta.row_group(0).column(9)));
     assert!(matches!(physical(&all_fields[9].1), Plan::Leaf(_)));
     assert!(matches!(physical(&all_fields[7].1), Plan::Leaf(_)));
@@ -698,6 +709,19 @@ fn check_r18_scan(file_bytes: Bytes, indexed: bool) -> VortexResult<()> {
                         .unmasked_field(6)
                         .clone()
                         .execute::<PrimitiveArray>(&mut ctx)?;
+                    let amount = fields.unmasked_field(10);
+                    assert_eq!(
+                        amount.dtype(),
+                        &DType::Decimal(DecimalDType::new(18, 2), Nullability::NonNullable)
+                    );
+                    let amount = amount.clone().execute::<DecimalArray>(&mut ctx)?;
+                    assert!(
+                        amount
+                            .buffer::<i64>()
+                            .iter()
+                            .copied()
+                            .eq(compact.as_slice::<i32>().iter().map(|&n| i64::from(n) - 1))
+                    );
                     emitted.extend_from_slice(compact.as_slice::<i32>());
                     all_done = false;
                 }
