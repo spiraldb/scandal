@@ -1,6 +1,8 @@
 # ScanDAL Benchmarks
 
-These tables compare ScanDAL (*Scanning Data Access Layer*) with native engine and format readers on local NVMe. For simulated object storage with a 30 ms delay, see the [paired DataFusion runs](performance/overlap.md#datafusion-controls).
+For the latest [eight-worker NVMe results](qualification/tokio-turns/README.md), see the DataFusion and DuckDB comparison on Intel Xeon.
+
+These earlier tables compare ScanDAL (*Scanning Data Access Layer*) with native engine and format readers on local NVMe. For simulated object storage with a 30 ms delay, see the [paired DataFusion runs](performance/overlap.md#datafusion-controls).
 
 For a controlled comparison of physical reads, repeated decodes and first-batch latency, see [Predicate evidence and Parquet scheduling windows](performance/predicate-work.md).
 

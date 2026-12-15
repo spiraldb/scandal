@@ -51,7 +51,7 @@ mod runtime_suite {
         IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, PhysicalRead, PhysicalReadResult,
         ReadBatchBuilder, ReadBatchStep, ReadHint, ReadTarget,
     };
-    use scandal::operator::scan::{Scan, ScanOrder};
+    use scandal::operator::scan::{Scan, ScanBuilder, ScanOrder};
     use scandal::plan::{
         ColMask, DecodeCx, FieldId, FieldMask, FieldMaskOps, FieldSource, IoCx, LeafNode, Plan,
         ReadBuffers, RowIdLeaf, RowSet, col, lit, lt, root,
@@ -1800,34 +1800,88 @@ mod runtime_suite {
         }
     }
 
+    fn one_grant_sum(
+        filtered: bool,
+    ) -> VortexResult<(Arc<ScanRuntime>, Arc<StrictHostAccountant>, ScanBuilder)> {
+        const CAP: usize = 2048 * size_of::<i64>();
+        let accountant = StrictHostAccountant::new(CAP);
+        let rt = ScanRuntime::builder()
+            .with_memory_budget_bytes(2 * CAP)
+            .with_accountant(accountant.clone())
+            .with_io_limits(IoLimits::new(CAP, 1))
+            .build();
+        let obj = rt.register_memory_object(
+            ObjectSpec::nvme("sum", Some(CAP as u64)),
+            encode_i64_payload(0, 2048),
+        );
+        let leaf = AliasLeaf(RawI64MorselLeaf::new(obj, 0, 2048));
+        let sum = AggRequest::root(
+            leaf.dtype().clone(),
+            SumV2.bind(NumericalAggregateOpts::default()),
+        );
+        let filter = filtered
+            .then(|| lt(root(), lit(2048_i64)).bind(leaf.dtype()))
+            .transpose()?;
+        let request = ScanRequest::new(filter, Emit::scalar_aggregate(vec![sum]))
+            .with_reorderable_aggregates(|req| req.func.is::<SumV2>());
+        let builder = rt.scan_builder(
+            Arc::new(Plan::Leaf(Arc::new(leaf))),
+            request,
+            ScanOrder::Unordered,
+        )?;
+        Ok((rt, accountant, builder))
+    }
+
+    #[test]
+    fn tokio_does_not_pause_while_reducing_the_only_input_grant() -> VortexResult<()> {
+        block_on_rt(async {
+            for windowed in [false, true] {
+                let (rt, accountant, builder) = one_grant_sum(true)?;
+                let mut run = std::pin::pin!(async {
+                    if windowed {
+                        let scan = builder.start_partials(NonZeroUsize::new(2048).unwrap())?;
+                        let dtype = scan.partial_output_dtype().unwrap().clone();
+                        let mut stream = scandal_tokio::ScanArrayStream::new(
+                            Arc::new(scan),
+                            rt.pump().clone(),
+                            dtype,
+                        )
+                        .with_yield_next(false);
+                        assert_eq!(stream.next().await.unwrap()?.len(), 1);
+                        assert!(stream.next().await.is_none());
+                    } else {
+                        let mut state =
+                            rt.pump().drive_aggregate(Arc::new(builder.start())).await?;
+                        assert_eq!(
+                            state.finish()?[0].as_primitive().as_::<i64>(),
+                            Some((0_i64..2048).sum())
+                        );
+                    }
+                    Ok::<_, vortex_error::VortexError>(())
+                });
+                // Reads complete inline. At a pause the host can cancel this poll,
+                // so a peer must be able to acquire the only grant immediately.
+                futures::future::poll_fn(|cx| {
+                    let result = run.as_mut().poll(cx);
+                    assert_eq!(
+                        accountant.reserved_bytes(),
+                        0,
+                        "paused with a retained input"
+                    );
+                    result
+                })
+                .await?;
+            }
+            Ok(())
+        })
+    }
+
     #[test]
     fn partial_computation_stays_runnable_across_host_turns() -> VortexResult<()> {
         const CAP: usize = 16384;
         for mode in 0..3 {
-            let accountant = StrictHostAccountant::new(CAP);
-            let rt = ScanRuntime::builder()
-                .with_memory_budget_bytes(2 * CAP)
-                .with_accountant(accountant.clone())
-                .with_io_limits(IoLimits::new(CAP, 1))
-                .build();
-            let obj = rt.register_memory_object(
-                ObjectSpec::nvme("sum", Some(CAP as u64)),
-                encode_i64_payload(0, 2048),
-            );
-            let leaf = AliasLeaf(RawI64MorselLeaf::new(obj, 0, 2048));
-            let sum = AggRequest::root(
-                leaf.dtype().clone(),
-                SumV2.bind(NumericalAggregateOpts::default()),
-            );
-            let request = ScanRequest::new(None, Emit::scalar_aggregate(vec![sum]))
-                .with_reorderable_aggregates(|req| req.func.is::<SumV2>());
-            let scan = rt
-                .scan_builder(
-                    Arc::new(Plan::Leaf(Arc::new(leaf))),
-                    request,
-                    ScanOrder::Unordered,
-                )?
-                .start_partials(NonZeroUsize::new(2048).unwrap())?;
+            let (rt, accountant, builder) = one_grant_sum(false)?;
+            let scan = builder.start_partials(NonZeroUsize::new(2048).unwrap())?;
             let mut worker = scan.worker();
             let io = rt.scheduler();
             assert!(matches!(worker.step()?, ScanWorkerProgress::Blocked(_)));
@@ -2685,16 +2739,20 @@ mod runtime_suite {
 
     /// A resident partition can compute without ever waiting for I/O.
     /// `PartitionStream` must still yield to the executor (wake itself, return `Pending`) on its
-    /// first poll and, with a zero yield interval, after every batch, or a sibling task parked in
+    /// first poll and at each turn boundary, or a sibling task parked in
     /// the same Tokio thread's unstealable LIFO slot would not start until this partition had
     /// scanned everything.
     #[test]
     fn partition_stream_yields_before_first_batch_and_after_every_batch() -> VortexResult<()> {
         const MORSELS: usize = 16;
         const ROWS_PER_MORSEL: u64 = 1_024;
-        let runtime = ScanRuntime::new(4 * 1024 * 1024);
         let total_rows = MORSELS * (ROWS_PER_MORSEL as usize);
-        for target in [None, Some(1)] {
+        for (accounted, target) in [(false, None), (true, None), (true, Some(1))] {
+            let mut runtime = ScanRuntime::builder().with_memory_budget_bytes(4 * 1024 * 1024);
+            if accounted {
+                runtime = runtime.with_accountant(StrictHostAccountant::new(4 * 1024 * 1024));
+            }
+            let runtime = runtime.build();
             let plan = resident_morsels(MORSELS, ROWS_PER_MORSEL);
             let dtype = plan.dtype().clone();
             let request = ScanRequest::new(None, Emit::project_all(&dtype));
@@ -2702,9 +2760,11 @@ mod runtime_suite {
             let mut exec = scan.session().create_execution_ctx();
             let mut stream =
                 scandal_tokio::ScanArrayStream::new(scan, Arc::clone(runtime.pump()), dtype)
-                    .with_yield_next(true)
-                    .with_yield_interval(std::time::Duration::ZERO);
+                    .with_yield_next(true);
 
+            if accounted {
+                stream = stream.with_yield_interval(Duration::ZERO);
+            }
             if let Some(size) = target {
                 stream = stream.with_target_batch_rows(size);
             }
@@ -2713,7 +2773,7 @@ mod runtime_suite {
             let mut cx = Context::from_waker(&waker);
             let mut rows = Vec::new();
             let mut batches = 0_usize;
-            let mut largest_batch = 0;
+
             loop {
                 // Every unit of work is preceded by exactly one self-woken yield.
                 let before = wakes.0.load(Ordering::SeqCst);
@@ -2729,7 +2789,6 @@ mod runtime_suite {
                     Poll::Ready(Some(batch)) => {
                         let batch = batch?.execute::<PrimitiveArray>(&mut exec)?;
                         assert!(!batch.is_empty());
-                        largest_batch = largest_batch.max(batch.len());
                         rows.extend_from_slice(batch.as_slice::<i64>());
                         assert!(rows.len() <= total_rows);
                         batches += 1;
@@ -2742,8 +2801,12 @@ mod runtime_suite {
             }
             rows.sort_unstable();
             assert!(rows.into_iter().eq(1..=total_rows as i64));
-            vortex_ensure!(batches > 1, "expected several batches, got {batches}");
-            assert_eq!(largest_batch > ROWS_PER_MORSEL as usize, target.is_none());
+            // Short turns publish each decode even below the coalescing target.
+            if accounted && target.is_none() {
+                assert!((2..MORSELS).contains(&batches));
+            } else {
+                assert_eq!(batches, MORSELS);
+            }
         }
         Ok(())
     }

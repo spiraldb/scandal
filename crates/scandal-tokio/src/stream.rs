@@ -133,6 +133,7 @@ impl ScanArrayStream {
     }
 
     /// Overrides the `ChunkedArray` coalescing row target (default `8_192`, or `1` for ordered/limited).
+    /// Coalescing stops at a scheduling boundary, even below the target.
     /// Segmented output and scalar partials always preserve each handoff.
     #[must_use]
     pub fn with_target_batch_rows(mut self, target_batch_rows: usize) -> Self {
@@ -240,11 +241,24 @@ impl WorkerExecutor for PumpExecutor<'_> {
         self.buffered
     }
     fn compute_budget(&self) -> usize {
-        *self.remaining
+        // Pausing withdraws the promise that this worker can release memory.
+        // With a host accountant, keep the existing bounded turn so a filter
+        // or reduction can consume its input before a peer requests credit.
+        if self
+            .pump
+            .scheduler()
+            .budget()
+            .is_some_and(|b| b.accountant().is_some())
+        {
+            *self.remaining
+        } else {
+            1
+        }
     }
 
     fn before_compute(&mut self) -> VortexResult<()> {
-        *self.remaining -= 1;
+        // A batch can return directly without a core Yield.
+        *self.remaining = self.compute_budget() - 1;
         Ok(())
     }
 
@@ -294,13 +308,17 @@ impl Stream for ScanArrayStream {
                     if rows == 0 {
                         continue;
                     }
-                    if this.pending_batches.is_empty() && rows >= this.target_batch_rows {
+                    // A dropped stream cannot return claimed rows to its peers.
+                    // Publish them before giving Tokio a scheduling opportunity.
+                    if this.pending_batches.is_empty()
+                        && (remaining == 0 || rows >= this.target_batch_rows)
+                    {
                         this.yield_next = remaining == 0 || this.should_yield_now();
                         return Poll::Ready(Some(Ok(array)));
                     }
                     this.pending_rows = this.pending_rows.saturating_add(rows);
                     this.pending_batches.push(array);
-                    if this.pending_rows >= this.target_batch_rows
+                    if (remaining == 0 || this.pending_rows >= this.target_batch_rows)
                         && let Some(batch) = this.flush_pending()
                     {
                         this.yield_next = remaining == 0 || this.should_yield_now();
