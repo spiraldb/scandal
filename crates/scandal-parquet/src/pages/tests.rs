@@ -1086,3 +1086,106 @@ fn differential_all_bit_widths_unpack_and_bounds_check() -> VortexResult<()> {
     }
     Ok(())
 }
+
+#[test]
+fn scattered_and_clustered_utf8_in_window_across_missing_pages_and_dictionary_fallback()
+-> VortexResult<()> {
+    let values: StringArray = (0..1024)
+        .map(|i| match i % 7 {
+            0 => None,
+            1 => Some(String::new()),
+            2 => Some(format!("λ{i}")),
+            _ => Some(format!("https://例.example/long/path/{i}")),
+        })
+        .collect();
+    let batch = RecordBatch::try_from_iter([("url", Arc::new(values) as ArrowArrayRef)])
+        .map_err(|e| vortex_err!("{e}"))?;
+    let window = 13..987;
+    let session = ParquetSession::new();
+    let expected = session
+        .arrow()
+        .from_arrow_array(Arc::clone(batch.column(0)), batch.schema().field(0))?;
+    let mut ctx = session.create_execution_ctx();
+
+    for dictionary in [false, true] {
+        let props = WriterProperties::builder()
+            .set_dictionary_enabled(dictionary)
+            .set_dictionary_page_size_limit(512)
+            .set_data_page_row_count_limit(128)
+            .set_write_batch_size(64)
+            .set_statistics_enabled(EnabledStatistics::Page)
+            .build();
+        let mut buf = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut buf, batch.schema(), Some(props))
+            .map_err(|e| vortex_err!("{e}"))?;
+        writer.write(&batch).map_err(|e| vortex_err!("{e}"))?;
+        writer.close().map_err(|e| vortex_err!("{e}"))?;
+        let file = Bytes::from(buf);
+        let len = file.len() as u64;
+        let meta = ParquetMetaDataReader::new()
+            .with_page_index_policy(PageIndexPolicy::Required)
+            .parse_and_finish(&file)
+            .map_err(|e| vortex_err!("{e}"))?;
+        let col = meta.row_group(0).column(0);
+        assert_eq!(col.dictionary_page_offset().is_some(), dictionary);
+        assert!(!crate::is_all_dictionary_encoded(col));
+        let descr = meta.file_metadata().schema_descr().column(0);
+        let index = meta
+            .page_index()
+            .and_then(|p| p.offset_index(0, 0))
+            .ok_or_else(|| vortex_err!("missing offset index"))?;
+        for clustered in [false, true] {
+            let keep = |i: u64| {
+                !(230..650).contains(&i) && if clustered { i % 128 < 45 } else { i % 11 == 7 }
+            };
+            let domain = 7..window.end - window.start;
+            let selected: Vec<u64> = domain.clone().filter(|&i| keep(i)).collect();
+            let bitmap = RowSet::from_mask(domain.start, domain.map(keep).collect());
+            assert!(matches!(bitmap, RowSet::Bitmap { .. }));
+            let runs = RowSet::from_ranges(selected.iter().map(|&i| i..i + 1));
+            for locations in [Some(index.page_locations().as_slice()), None] {
+                for rows in [&bitmap, &runs] {
+                    let ranges = ParquetPageDecoder::plan_ranges(
+                        col, locations, len, 1024, &window, rows, true,
+                    )?;
+                    let slices = ranges
+                        .into_iter()
+                        .map(|r| {
+                            let bytes = file.slice(
+                                usize::try_from(r.start).unwrap_or(0)
+                                    ..usize::try_from(r.end).unwrap_or(0),
+                            );
+                            (r, bytes)
+                        })
+                        .collect::<Vec<_>>();
+                    let got = super::array_reader::try_decode_flat_column_via_array_reader(
+                        col,
+                        &descr,
+                        &DType::Utf8(Nullability::Nullable),
+                        len,
+                        1024,
+                        locations,
+                        &window,
+                        rows,
+                        &slices,
+                        true,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )?
+                    .ok_or_else(|| vortex_err!("flat UTF-8 reader unavailable"))?;
+                    assert_eq!(got.len(), selected.len());
+                    for (i, &row) in selected.iter().enumerate() {
+                        assert_eq!(
+                            got.execute_scalar(i, &mut ctx)?,
+                            expected
+                                .execute_scalar(usize::try_from(window.start + row)?, &mut ctx)?
+                        );
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}

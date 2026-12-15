@@ -242,16 +242,9 @@ impl LazyNode for ParquetFile {
 /// Columns whose conjuncts can be evaluated on dictionary values, plus `extra`.
 #[must_use]
 pub fn dict_pushdown_cols(conjuncts: &[CompiledConjunct], extra: &[FieldId]) -> ColMask {
-    ColMask::from_indices(
-        dictionary_filters(conjuncts)
-            .chain(extra.iter().copied())
-            .collect(),
-    )
-}
-
-pub(crate) fn dictionary_filters(conjuncts: &[CompiledConjunct]) -> impl Iterator<Item = FieldId> {
-    conjuncts.iter().filter_map(|c| match c.dict_pushdown() {
+    let filters = conjuncts.iter().filter_map(|c| match c.dict_pushdown() {
         DictPushdownEligibility::Eligible(col) => Some(col),
         DictPushdownEligibility::Ineligible(_) => None,
-    })
+    });
+    ColMask::from_indices(filters.chain(extra.iter().copied()).collect())
 }
