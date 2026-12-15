@@ -12,12 +12,11 @@ use std::task::{Context, Poll, Waker};
 use arrow_array::{Decimal128Array, Float64Array, Int8Array, Int32Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use bytes::Bytes;
-use parquet::DecodeResult;
 use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::basic::{ColumnOrder, Encoding};
 use parquet::data_type::{Int96, Int96Type};
-use parquet::file::metadata::{PageIndexPolicy, ParquetMetaDataPushDecoder, ParquetMetaDataReader};
+use parquet::file::metadata::{PageIndexPolicy, ParquetMetaDataReader};
 use parquet::file::page_index::offset_index::OffsetIndexMetaData;
 use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersion};
 use parquet::file::statistics::Statistics;
@@ -25,8 +24,11 @@ use parquet::file::writer::SerializedFileWriter;
 use parquet::schema::parser::parse_message_type;
 use parquet::schema::types::{ColumnPath, SchemaDescriptor};
 use rustc_hash::FxHashSet;
+use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::{AggregateFnVTableExt, NumericalAggregateOpts};
+use vortex_array::arrays::struct_::StructArrayExt;
+use vortex_array::arrays::{PrimitiveArray, StructArray};
 use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_array::scalar::PValue;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
@@ -493,7 +495,6 @@ fn r18_dict_gate_zero_codes_io_and_eager_special_encodings() -> VortexResult<()>
     // - col 3 (`bss_f64`): `BYTE_STREAM_SPLIT`
     // - col 4 (`be_dec`): BE `FIXED_LEN_BYTE_ARRAY` Decimal128(18, 4)
     // - col 5 (`nullable_plain`): nullable `PLAIN` Int32
-    // Also disable page index (`EnabledStatistics::Chunk`) to verify `SeekGranularity::RowGroup`!
     let schema = Arc::new(Schema::new(vec![
         Field::new("pure_dict", DataType::Utf8, false),
         Field::new("mixed_dict_fallback", DataType::Utf8, false),
@@ -501,11 +502,15 @@ fn r18_dict_gate_zero_codes_io_and_eager_special_encodings() -> VortexResult<()>
         Field::new("bss_f64", DataType::Float64, false),
         Field::new("be_dec", DataType::Decimal128(18, 4), false),
         Field::new("nullable_plain", DataType::Int32, true),
+        Field::new("compact", DataType::Int32, false),
+        Field::new("nullable_dict", DataType::Int32, true),
+        Field::new("hinted_dict", DataType::Int32, true),
+        Field::new("narrow", DataType::Int8, false),
     ]));
 
     let props = WriterProperties::builder()
         .set_writer_version(WriterVersion::PARQUET_2_0)
-        .set_statistics_enabled(EnabledStatistics::Chunk)
+        .set_statistics_enabled(EnabledStatistics::Page)
         .set_data_page_row_count_limit(32)
         .set_column_dictionary_enabled("pure_dict".into(), true)
         .set_column_dictionary_enabled("mixed_dict_fallback".into(), true)
@@ -533,6 +538,9 @@ fn r18_dict_gate_zero_codes_io_and_eager_special_encodings() -> VortexResult<()>
         .map_err(|e| vortex_err!("{e}"))?;
     let nullable_plain = Int32Array::from_iter((0..128_i32).map(|i| (i % 3 != 0).then_some(i)));
 
+    let compact = Int32Array::from_iter_values((0..128_i32).map(|i| i % 3));
+    let nullable_dict = Int32Array::from_iter((0..128_i32).map(|i| (i % 3 != 0).then_some(i % 3)));
+
     let mut buf = Vec::new();
     let mut writer =
         ArrowWriter::try_new(&mut buf, Arc::clone(&schema), Some(props)).map_err(pq_err)?;
@@ -545,6 +553,12 @@ fn r18_dict_gate_zero_codes_io_and_eager_special_encodings() -> VortexResult<()>
             Arc::new(bss_f64),
             Arc::new(be_dec),
             Arc::new(nullable_plain),
+            Arc::new(compact),
+            Arc::new(nullable_dict.clone()),
+            Arc::new(nullable_dict),
+            Arc::new(Int8Array::from_iter_values(
+                (0..128).map(|i| i8::from(i % 2 == 0)),
+            )),
         ],
     )
     .map_err(|e| vortex_err!("{e}"))?;
@@ -552,21 +566,22 @@ fn r18_dict_gate_zero_codes_io_and_eager_special_encodings() -> VortexResult<()>
     writer.close().map_err(pq_err)?;
     let file_bytes = Bytes::from(buf);
 
-    // Decode metadata with `PageIndexPolicy::Skip` so `OffsetIndex` is absent -> `SeekGranularity::RowGroup`!
-    let mut meta_dec =
-        ParquetMetaDataPushDecoder::try_new(u64::try_from(file_bytes.len()).unwrap_or(0))
-            .map_err(pq_err)?
-            .with_page_index_policy(PageIndexPolicy::Skip);
-    meta_dec
-        .push_range(
-            0..u64::try_from(file_bytes.len()).unwrap_or(0),
-            file_bytes.clone(),
-        )
-        .map_err(pq_err)?;
-    let DecodeResult::Data(raw_meta) = meta_dec.try_decode().map_err(pq_err)? else {
-        vortex_bail!("Expected metadata");
+    check_r18_scan(file_bytes.clone(), false)?;
+    check_r18_scan(file_bytes, true)
+}
+
+fn check_r18_scan(file_bytes: Bytes, indexed: bool) -> VortexResult<()> {
+    let (policy, granularity) = if indexed {
+        (PageIndexPolicy::Required, SeekGranularity::Row)
+    } else {
+        (PageIndexPolicy::Skip, SeekGranularity::RowGroup)
     };
-    let meta = Arc::new(raw_meta);
+    let meta = Arc::new(
+        ParquetMetaDataReader::new()
+            .with_page_index_policy(policy)
+            .parse_and_finish(&file_bytes)
+            .map_err(pq_err)?,
+    );
 
     assert!(is_all_dictionary_encoded(meta.row_group(0).column(0)));
     assert!(
@@ -585,9 +600,12 @@ fn r18_dict_gate_zero_codes_io_and_eager_special_encodings() -> VortexResult<()>
     let schema_map = ParquetSchemaMap::try_new(&meta, ArrowReaderOptions::new(), &session)?;
     let mut request =
         ScanRequest::project_columns(schema_map.vortex_dtype(), None, ColMask::all())?;
-    request.hints.dict_cols = vec![FieldId(0), FieldId(1)];
+    request.hints.dict_cols = vec![FieldId(1), FieldId(8)];
+    if !indexed {
+        request.hints.dict_cols.push(FieldId(0));
+    }
     let plan = ParquetPlanBuilder::new(session.clone(), obj_id)
-        .with_dictionary_columns(&request.for_expansion(&session), &schema_map)
+        .with_dictionary_columns(&request.for_expansion(&session))
         .build_with_schema_map(Arc::clone(&meta), schema_map)?;
 
     // Inspect lowered fields in `Plan::Zoned -> Plan::Struct`:
@@ -605,8 +623,15 @@ fn r18_dict_gate_zero_codes_io_and_eager_special_encodings() -> VortexResult<()>
     assert!(fields.resident_field_plan(FieldId(0)).is_none());
     let all_fields = fields.field_plans(&[FieldMask::All])?;
 
+    fn physical(plan: &Plan) -> &Plan {
+        match plan {
+            Plan::Zoned { data, .. } => data,
+            _ => plan,
+        }
+    }
+
     // Field 0 (`pure_dict`) MUST be `Plan::Dict`, and decoding `values` alone reads ONLY the dict page (< data_page_offset)!
-    let Plan::Dict { values, codes, .. } = all_fields[0].1.as_ref() else {
+    let Plan::Dict { values, codes, .. } = physical(&all_fields[0].1) else {
         vortex_bail!("Expected Plan::Dict for pure_dict");
     };
     let Plan::Leaf(val_leaf) = values.as_ref() else {
@@ -615,7 +640,7 @@ fn r18_dict_gate_zero_codes_io_and_eager_special_encodings() -> VortexResult<()>
     let Plan::Leaf(codes_leaf) = codes.as_ref() else {
         vortex_bail!("Expected codes Leaf");
     };
-    assert_eq!(codes_leaf.seekable_granularity(), SeekGranularity::RowGroup);
+    assert_eq!(codes_leaf.seekable_granularity(), granularity);
     let mut dict_reqs = Vec::new();
     val_leaf.reads(&RowSet::from_range(0..1), &mut dict_reqs);
     assert_eq!(dict_reqs.len(), 1);
@@ -633,20 +658,32 @@ fn r18_dict_gate_zero_codes_io_and_eager_special_encodings() -> VortexResult<()>
         );
     }
 
-    // Field 1..5 MUST be `Plan::Leaf` with `SeekGranularity::RowGroup` (no OffsetIndex).
+    // Fields 1..5 always decode eagerly.
     for (idx, (_, field_plan)) in all_fields.iter().enumerate().take(6).skip(1) {
-        let Plan::Leaf(leaf) = field_plan.as_ref() else {
+        let Plan::Leaf(leaf) = physical(field_plan) else {
             vortex_bail!("Expected Plan::Leaf for col {idx}");
         };
-        assert_eq!(leaf.seekable_granularity(), SeekGranularity::RowGroup);
+        assert_eq!(leaf.seekable_granularity(), granularity);
     }
 
-    // Run full 4-worker `Scan` over all 6 columns and verify all 128 rows emit cleanly!
+    // Compact projections need no hint. Null codes still require an explicit
+    // reason to preserve the dictionary, even with the same low cardinality.
+    assert_eq!(
+        matches!(physical(&all_fields[6].1), Plan::Dict { .. }),
+        indexed
+    );
+    assert!(is_all_dictionary_encoded(meta.row_group(0).column(9)));
+    assert!(matches!(physical(&all_fields[9].1), Plan::Leaf(_)));
+    assert!(matches!(physical(&all_fields[7].1), Plan::Leaf(_)));
+    assert!(matches!(physical(&all_fields[8].1), Plan::Dict { .. }));
+
+    // Run a full 4-worker scan over all columns.
     let request = ScanRequest::new(None, scandal::plan::Emit::project_all(plan.dtype()));
     let scan =
         Scan::open_with_scheduler(plan, request, Arc::clone(&scheduler), ScanOrder::RowOrdered)?;
     let mut workers: Vec<_> = (0..4).map(|_| scan.worker()).collect();
-    let mut emitted_rows = 0usize;
+    let mut ctx = session.create_execution_ctx();
+    let mut emitted = Vec::new();
     loop {
         let mut all_done = true;
         for w in &mut workers {
@@ -656,7 +693,12 @@ fn r18_dict_gate_zero_codes_io_and_eager_special_encodings() -> VortexResult<()>
                     all_done = false;
                 }
                 ScanWorkerProgress::Batch(arr) => {
-                    emitted_rows += arr.len();
+                    let fields = arr.execute::<StructArray>(&mut ctx)?;
+                    let compact = fields
+                        .unmasked_field(6)
+                        .clone()
+                        .execute::<PrimitiveArray>(&mut ctx)?;
+                    emitted.extend_from_slice(compact.as_slice::<i32>());
                     all_done = false;
                 }
                 ScanWorkerProgress::Blocked(_) | ScanWorkerProgress::Yield => {
@@ -670,7 +712,7 @@ fn r18_dict_gate_zero_codes_io_and_eager_special_encodings() -> VortexResult<()>
             break;
         }
     }
-    assert_eq!(emitted_rows, 128);
+    assert_eq!(emitted, (0..128).map(|i| i % 3).collect::<Vec<_>>());
     Ok(())
 }
 

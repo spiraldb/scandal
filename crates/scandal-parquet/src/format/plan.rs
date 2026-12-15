@@ -92,7 +92,7 @@ impl ParquetFile {
             .with_probe_counters(request.index_probes().cloned())
             .with_projected_cols(self.open_cols(request))
             .with_expected_workers(hints.expected_workers)
-            .with_dictionary_columns(request, &self.schema_map)
+            .with_dictionary_columns(request)
             .with_dynamic_zone_cols(requirements.dynamic_zone_cols.clone())
             .with_skip_runtime_zone_index(skip_runtime_zones)
             .with_file_len(self.file_len)

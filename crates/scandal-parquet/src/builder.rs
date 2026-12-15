@@ -30,7 +30,7 @@ use vortex_temporal::initialize as init_temporal;
 use vortex_uuid::initialize as init_uuid;
 
 mod groups;
-use groups::{DictionaryColumns, RowGroups};
+use groups::RowGroups;
 use scandal::compile::CompiledConjunct;
 use scandal::format::ExpansionRequest;
 use scandal::io::{
@@ -39,7 +39,7 @@ use scandal::io::{
 use scandal::plan::{ColMask, DeleteSource, FieldId, Plan, RowSet};
 
 use crate::bloom::ParquetBloomStore;
-use crate::format::PageRefinement;
+use crate::format::{PageRefinement, dict_pushdown_cols};
 #[cfg(test)]
 use crate::metadata::ParquetMetadataLoader;
 use crate::metadata::ParquetSchemaMap;
@@ -95,7 +95,7 @@ pub(crate) struct ParquetPlanBuilder {
     tail_prefetch_bytes: Option<u64>,
     sorted_key_col: Option<FieldId>,
     page_granular_key_zones: bool,
-    dictionary_columns: Option<DictionaryColumns>,
+    dictionary_columns: Option<ColMask>,
     projected_cols: Option<ColMask>,
     dynamic_zone_cols: Vec<FieldId>,
     skip_runtime_zone_index: bool,
@@ -285,12 +285,11 @@ impl ParquetPlanBuilder {
     }
 
     #[must_use]
-    pub fn with_dictionary_columns(
-        mut self,
-        request: &ExpansionRequest,
-        schema: &ParquetSchemaMap,
-    ) -> Self {
-        self.dictionary_columns = Some(DictionaryColumns::new(request, schema));
+    pub fn with_dictionary_columns(mut self, request: &ExpansionRequest) -> Self {
+        self.dictionary_columns = Some(dict_pushdown_cols(
+            request.open_conjuncts(),
+            &request.hints().dict_cols,
+        ));
         self
     }
 

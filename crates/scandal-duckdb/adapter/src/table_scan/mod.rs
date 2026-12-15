@@ -17,7 +17,7 @@ use ::vortex::error::vortex_err;
 
 use ::vortex::scan::selection::Selection;
 use scandal::operator::scan::ScanOrder;
-use scandal::plan::{Emit, FieldId};
+use scandal::plan::Emit;
 
 use self::files::BoundFiles;
 pub(crate) use self::files::LastFooter;
@@ -223,23 +223,7 @@ pub(crate) fn table_scan_init_global(
         .max(1);
 
     ensure_whole_files(&global)?;
-    let mut request = global.scan_request(expected_workers, table.bind.is_remote);
-    // DuckDB can hash and group dictionary vectors without expanding every string.
-    // Use input ordinals even when the projection reorders or omits fields.
-    if matches!(request.emit(), Emit::Project(_))
-        && let Some(fields) = table.bind.dtype.as_struct_fields_opt()
-    {
-        request.hints.dict_cols = output
-            .iter()
-            .filter_map(|&id| usize::try_from(id).ok())
-            .filter(|&id| {
-                fields
-                    .field_by_index(id)
-                    .is_some_and(|dtype| dtype.is_utf8())
-            })
-            .map(FieldId)
-            .collect();
-    }
+    let request = global.scan_request(expected_workers, table.bind.is_remote);
     let scheduler = Arc::clone(io.scheduler());
     let registered = plan
         .objects

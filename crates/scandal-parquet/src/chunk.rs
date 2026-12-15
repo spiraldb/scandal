@@ -1097,6 +1097,12 @@ pub struct ParquetRowGroupShared {
     pub shared_dicts: Arc<SharedRowGroupDictCache>,
 }
 
+enum DictionaryPolicy {
+    All,
+    Only(ColMask),
+    PreferCompact(ColMask),
+}
+
 /// Lazy $O(K)$ `FieldSource` over a Parquet RowGroup (or page-aligned window `[start..end)`).
 ///
 /// Unprojected columns are **never** allocated or lowered (`S2` 10,000-column guarantee!).
@@ -1104,7 +1110,7 @@ pub struct ParquetRowGroupFieldSource {
     shared: Arc<ParquetRowGroupShared>,
     window_range: Range<u64>,
     sorted_key_col: Option<FieldId>,
-    dict_pushdown_cols: Option<ColMask>,
+    dictionary_policy: DictionaryPolicy,
     zone_source: Option<Arc<crate::stats::ParquetZoneSource>>,
     cached_fields: RwLock<FxHashMap<usize, Arc<Plan>>>,
 }
@@ -1127,7 +1133,7 @@ impl ParquetRowGroupFieldSource {
             shared,
             window_range,
             sorted_key_col: None,
-            dict_pushdown_cols: None,
+            dictionary_policy: DictionaryPolicy::All,
             zone_source: None,
             cached_fields: RwLock::new(FxHashMap::default()),
         }
@@ -1141,11 +1147,17 @@ impl ParquetRowGroupFieldSource {
         self
     }
 
-    /// Restricts `Plan::Dict` lowering to `cols` (e.g. filter columns), eagerly materializing
-    /// non-filtered dictionary columns directly into flat `PrimitiveArray` / `VarBinViewArray`.
+    /// Restrict dictionary lowering to the given columns. Without a mask,
+    /// standalone plans retain all eligible dictionaries.
     #[must_use]
     pub fn with_dict_pushdown_cols(mut self, cols: Option<ColMask>) -> Self {
-        self.dict_pushdown_cols = cols;
+        self.dictionary_policy = cols.map_or(DictionaryPolicy::All, DictionaryPolicy::Only);
+        self
+    }
+
+    pub(crate) fn with_dictionary_hints(mut self, hints: Option<ColMask>) -> Self {
+        self.dictionary_policy =
+            hints.map_or(DictionaryPolicy::All, DictionaryPolicy::PreferCompact);
         self
     }
 
@@ -1173,6 +1185,16 @@ impl ParquetRowGroupFieldSource {
             .entry(field_id.0)
             .or_insert_with(|| Arc::clone(&lowered));
         Ok(Arc::clone(entry))
+    }
+
+    // The dictionary and packed data together should fit in the space of the
+    // expanded u32 codes alone. Consumers may need to flatten nullable codes.
+    fn compact_projection(&self, chunk: &ColumnChunkMetaData, dtype: &DType) -> bool {
+        (dtype.is_utf8() || matches!(dtype, DType::Primitive(pt, _) if pt.byte_width() >= 4))
+            && u64::try_from(chunk.uncompressed_size())
+                .is_ok_and(|size| (1..=self.shared.rg_rows.saturating_mul(4)).contains(&size))
+            && (chunk.column_descr().max_def_level() == 0
+                || chunk.statistics().and_then(|s| s.null_count_opt()) == Some(0))
     }
 
     fn lower_single_field(&self, field_id: FieldId) -> VortexResult<Arc<Plan>> {
@@ -1220,17 +1242,27 @@ impl ParquetRowGroupFieldSource {
                 let is_plain_fixed_binary = col_descr.physical_type()
                     == PhysicalType::FIXED_LEN_BYTE_ARRAY
                     && matches!(field_dtype, DType::Binary(_));
-                let allow_plan_dict = self
-                    .dict_pushdown_cols
-                    .as_ref()
-                    .is_none_or(|mask| mask.contains(field_id));
-                if allow_plan_dict
-                    && self.sorted_key_col != Some(field_id)
+                let allow_plan_dict = match &self.dictionary_policy {
+                    DictionaryPolicy::All => true,
+                    DictionaryPolicy::Only(mask) => mask.contains(field_id),
+                    DictionaryPolicy::PreferCompact(hints) => {
+                        // With no usable offset index, codes require the entire chunk,
+                        // duplicating the values read. Only explicit hints justify that.
+                        hints.contains(field_id)
+                            || (page_locations
+                                .as_ref()
+                                .and_then(|pages| pages.first())
+                                .is_some_and(|page| page.offset == col_meta.data_page_offset())
+                                && self.compact_projection(col_meta, &field_dtype))
+                    }
+                };
+                if self.sorted_key_col != Some(field_id)
                     && !is_plain_fixed_binary
                     && is_all_dictionary_encoded(col_meta)
                     && self.shared.rg_rows > 0
                     && col_meta.statistics().and_then(|s| s.null_count_opt())
                         != Some(self.shared.rg_rows)
+                    && allow_plan_dict
                     && let Some(cached) =
                         self.get_or_init_root_dict(root_idx, col_meta, &col_descr, &field_dtype)
                 {

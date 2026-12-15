@@ -38,6 +38,7 @@ use vortex_array::{ArrayRef, IntoArray};
 use vortex_arrow::convert::from_arrow_dyn;
 use vortex_buffer::{Alignment, Buffer, BufferMut, ByteBuffer};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
+use vortex_mask::AllOr;
 use vortex_temporal::datetime::{AnyTemporal, TemporalMetadata, TimeUnit as VortexTimeUnit};
 
 use scandal::plan::RowSet;
@@ -945,8 +946,6 @@ pub(crate) fn try_decode_flat_column_via_array_reader(
     };
 
     let chunk_range = PageRangePlanner::validate_chunk_bounds(col_meta, file_len)?;
-    // A selected row can start at most one run. Sparse bitmaps can therefore
-    // use the same skip/read driver as explicit runs without counting runs first.
     let (first_needed_row, last_needed_row, total_selected, runs) =
         if matches!(rows, RowSet::Bitmap { .. }) {
             let win_len = window_range.end.saturating_sub(window_range.start);
@@ -968,8 +967,14 @@ pub(crate) fn try_decode_flat_column_via_array_reader(
             let first_needed_row = window_range.start.saturating_add(first_rel);
             let last_needed_row = window_range.start.saturating_add(last_rel).min(rg_rows);
             let span = usize::try_from(last_rel - first_rel)?;
-            let runs = (!prefer_mask(span, total_selected))
-                .then(|| PageRangePlanner::to_rg_row_runs(rows, window_range, rg_rows));
+            // Selected rows bound the run count. Only probe denser bitmaps,
+            // stopping at the first excess run without allocating selectors.
+            let limit = max_direct_runs(span);
+            let fragmented = total_selected > limit
+                && matches!(local_mask.bit_buffer(), AllOr::Some(bits)
+                    if bits.set_slices().nth(limit).is_some());
+            let runs = (!fragmented)
+                .then(|| RowSet::from_mask(window_range.start, local_mask).to_runs_vec());
             (first_needed_row, last_needed_row, total_selected, runs)
         } else {
             let rg_runs = PageRangePlanner::to_rg_row_runs(rows, window_range, rg_rows);
@@ -1174,15 +1179,14 @@ fn drive_array_reader_over_bitmap(
         .map_err(|e| vortex_err!("arrow_select::filter failed: {e}"))
 }
 
-// Match parquet-rs Auto: avoid many small skip/read calls when the average
-// run plus gap is shorter than two 32-row selectors.
-fn prefer_mask(span: usize, runs: usize) -> bool {
-    runs > 16 && span < runs.saturating_mul(64)
+// Keep small selections direct. Otherwise target parquet-rs Auto's
+// 32 rows per selector, counting a skip and a read per run.
+fn max_direct_runs(span: usize) -> usize {
+    (span / 64).max(16)
 }
 
 /// Drives `ArrayReader` across `rg_runs` starting at `base_row_offset`:
-/// - Uses direct `skip_records` + `read_records` when `rg_runs` has coarse runs (average run + skip >= 32,
-///   matching `parquet-rs` `RowSelectionPolicy::Auto { threshold: 32 }`).
+/// - Uses direct `skip_records` + `read_records` for coarse runs.
 /// - Uses loaded-page-cluster mask batching (`read_records` over each contiguous cluster of touched
 ///   pages, skipping untouched page gaps via `skip_records`, followed by a single vectorized
 ///   `arrow_select::filter::filter`) when `rg_runs` is heavily fragmented (thousands of 1..5 row runs).
@@ -1202,11 +1206,11 @@ fn drive_array_reader_over_runs(
         rg_runs
             .last()
             .map_or(0, |r| r.end)
-            .saturating_sub(base_row_offset),
+            .saturating_sub(rg_runs.first().map_or(0, |r| r.start)),
     )
     .unwrap_or(total_selected);
 
-    if prefer_mask(span_rows, rg_runs.len())
+    if rg_runs.len() > max_direct_runs(span_rows)
         && let Some(locs) = sound_locs
     {
         let clusters = build_loaded_page_clusters(locs, start_page_idx, rg_rows, rg_runs);
