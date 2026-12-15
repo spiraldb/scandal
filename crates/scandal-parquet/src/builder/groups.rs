@@ -7,13 +7,13 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
 use futures::future::BoxFuture;
-use parquet::file::metadata::ParquetMetaData;
+use parquet::file::metadata::{ParquetMetaData, RowGroupMetaData};
 use scandal::format::ExpansionRequest;
 use scandal::format::SubtreeDemand;
 use scandal::io::{FetchPriority, IoIntent, IoRequest};
 use scandal::plan::{
-    ExpansionScope, FieldId, IoCx, LazyNode, MetadataRequest, PartitionRowIndex, PartitionSource,
-    Plan, ReadPreview, RowRestriction, RowSet,
+    ColMask, ExpansionScope, FieldId, IoCx, LazyNode, MetadataRequest, PartitionRowIndex,
+    PartitionSource, Plan, ReadPreview, RowRestriction, RowSet,
 };
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
@@ -21,11 +21,62 @@ use vortex_error::{VortexResult, vortex_err};
 
 use super::ParquetPlanBuilder;
 use crate::chunk::{ParquetRowGroupFieldSource, ParquetRowGroupShared, SharedRowGroupDictCache};
+use crate::format::dictionary_filters;
 use crate::pages::PageRangePlanner;
 use crate::{
     ParquetBloomStore, ParquetRangeSlicer, ParquetSchemaMap, ParquetStatsExtractor,
     ParquetZoneSource,
 };
+
+#[derive(Clone, Debug)]
+pub(super) struct DictionaryColumns {
+    always: Vec<FieldId>,
+    strings: Vec<(FieldId, usize)>,
+}
+
+impl DictionaryColumns {
+    pub(super) fn new(request: &ExpansionRequest, schema: &ParquetSchemaMap) -> Self {
+        let mut always = dictionary_filters(request.open_conjuncts()).collect::<Vec<_>>();
+        let mut strings = Vec::new();
+        let extra = &request.hints().dict_cols;
+        let dtype = schema.vortex_dtype();
+        let grouped = !extra.is_empty() && request.demand_for(dtype).group_by().is_some();
+        for &id in extra {
+            if !grouped
+                && let Some(fields) = dtype.as_struct_fields_opt()
+                && fields.field_by_index(id.0).is_some_and(|dt| dt.is_utf8())
+                && let Some(leaf) = schema.leaf_range(id)
+                && leaf.len() == 1
+            {
+                strings.push((id, leaf.start));
+            } else {
+                always.push(id);
+            }
+        }
+        Self { always, strings }
+    }
+
+    fn for_group(&self, group: &RowGroupMetaData) -> ColMask {
+        let mut columns = self.always.clone();
+        for &(id, leaf) in &self.strings {
+            let Some(chunk) = group.columns().get(leaf) else {
+                continue;
+            };
+            // A proxy for reuse available before any reads. The dictionary and packed
+            // data together should fit in the space of the expanded u32 codes alone.
+            // DuckDB flattens codes with nulls. Keep filter and group keys independent.
+            let compact =
+                (1..=group.num_rows().saturating_mul(4)).contains(&chunk.uncompressed_size());
+            if compact
+                && (chunk.column_descr().max_def_level() == 0
+                    || chunk.statistics().and_then(|s| s.null_count_opt()) == Some(0))
+            {
+                columns.push(id);
+            }
+        }
+        ColMask::from_indices(columns)
+    }
+}
 
 #[derive(Debug)]
 pub(super) struct RowGroups {
@@ -237,6 +288,11 @@ impl RowGroups {
         let runtime_stats = !self.builder.skip_runtime_zone_index || refined;
         let field_pages = metadata.page_index().is_some();
         let need_evidence = runtime_stats || membership || field_pages;
+        let dict_cols = self
+            .builder
+            .dictionary_columns
+            .as_ref()
+            .map(|columns| columns.for_group(metadata.row_group(rg_idx)));
         let mut win_plans = Vec::with_capacity(windows.len());
 
         for win in windows {
@@ -260,7 +316,7 @@ impl RowGroups {
 
             let table = ParquetRowGroupFieldSource::from_shared(Arc::clone(&shared_rg), win)
                 .with_sorted_key_col(self.builder.sorted_key_col)
-                .with_dict_pushdown_cols(self.builder.dict_pushdown_cols.clone())
+                .with_dict_pushdown_cols(dict_cols.clone())
                 .with_zone_source(zones.as_ref().filter(|_| field_pages).cloned());
 
             let data_plan = Arc::new(Plan::Struct {

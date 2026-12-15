@@ -582,7 +582,14 @@ fn r18_dict_gate_zero_codes_io_and_eager_special_encodings() -> VortexResult<()>
         Some(CoalesceConfig::nvme()),
         Some(u64::try_from(file_bytes.len()).unwrap_or(0)),
     ));
-    let plan = ParquetPlanBuilder::with_default_session(obj_id).build(Arc::clone(&meta))?;
+    let session = ParquetSession::new();
+    let schema_map = ParquetSchemaMap::try_new(&meta, ArrowReaderOptions::new(), &session)?;
+    let mut request =
+        ScanRequest::project_columns(schema_map.vortex_dtype(), None, ColMask::all())?;
+    request.hints.dict_cols = vec![FieldId(0), FieldId(1)];
+    let plan = ParquetPlanBuilder::new(session.clone(), obj_id)
+        .with_dictionary_columns(&request.for_expansion(&session), &schema_map)
+        .build_with_schema_map(Arc::clone(&meta), schema_map)?;
 
     // Inspect lowered fields in `Plan::Zoned -> Plan::Struct`:
     let Plan::Zoned { data, .. } = plan.without_indexes() else {

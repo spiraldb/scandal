@@ -4,6 +4,7 @@
 
 #![allow(clippy::tests_outside_test_module)]
 
+use std::fs::File;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -13,6 +14,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
+use parquet::arrow::ArrowWriter;
 use scandal::plan::{ConstantLeaf, Plan};
 use scandal_duckdb::{ConnectionRef, Database, ExtractedValue};
 use scandal_duckdb_adapter::PlanBinding;
@@ -452,6 +455,57 @@ fn custom_readers_of_one_database_have_separate_metadata() -> VortexResult<()> {
 }
 
 #[test]
+fn projected_dictionary_strings_follow_each_row_groups_codes()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    let conn = db.connect()?;
+    scandal_duckdb::initialize(&db)?;
+    let path = dir.path().join("labels.parquet");
+    let keys = [
+        "long label shared across groups",
+        "second long dictionary value",
+    ];
+    let batch = |start: i64| {
+        RecordBatch::try_from_iter([
+            (
+                "id",
+                Arc::new(Int64Array::from_iter_values(start..start + 8193)) as ArrayRef,
+            ),
+            (
+                "label",
+                Arc::new(StringArray::from_iter_values(
+                    (start..start + 8193).map(|i| keys[usize::from(i % 2 != 0)]),
+                )),
+            ),
+        ])
+    };
+    // An odd group length reverses dictionary insertion order in the next group.
+    let first = batch(0)?;
+    let mut writer = ArrowWriter::try_new(File::create(&path)?, first.schema(), None)?;
+    writer.write(&first)?;
+    writer.flush()?;
+    writer.write(&batch(8193)?)?;
+    writer.close()?;
+    let path = path.display();
+    conn.query(&format!(
+        "CREATE VIEW native AS SELECT * FROM read_parquet('{path}')"
+    ))?;
+    let source = format!("scandal_parquet('{path}')");
+    assert_same(
+        &conn,
+        &source,
+        "SELECT label, SUM(id) FROM {t} WHERE id % 7 <> 0 GROUP BY label ORDER BY label",
+    )?;
+    assert_same(
+        &conn,
+        &source,
+        "SELECT label, id FROM {t} WHERE id BETWEEN 8188 AND 8197 ORDER BY id",
+    )?;
+    Ok(())
+}
+
+#[test]
 fn table_scans_match_native_across_files() -> VortexResult<()> {
     let dir = tempdir().map_err(|e| vortex_err!("tempdir: {e}"))?;
     let db = Database::open_in_memory()?;
@@ -480,6 +534,7 @@ fn table_scans_match_native_across_files() -> VortexResult<()> {
         "SELECT COUNT(*), SUM(val), MIN(id), MAX(id), COUNT(s) FROM {t} WHERE cat = 3 AND id % 5 <> 0",
         "SELECT cat, COUNT(*), SUM(id) FROM {t} WHERE s LIKE 'f2-%' OR id < 100 GROUP BY cat ORDER BY cat",
         "SELECT s, id FROM {t} WHERE id BETWEEN 69990 AND 70010 ORDER BY id",
+        "SELECT s, COUNT(*), SUM(id) FROM {t} WHERE cat <> 3 GROUP BY s ORDER BY s",
         "SELECT COUNT(*) FROM (SELECT * FROM {t} LIMIT 1234)",
     ];
     for source in &sources {

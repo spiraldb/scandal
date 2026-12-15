@@ -30,8 +30,9 @@ use vortex_temporal::initialize as init_temporal;
 use vortex_uuid::initialize as init_uuid;
 
 mod groups;
-use groups::RowGroups;
+use groups::{DictionaryColumns, RowGroups};
 use scandal::compile::CompiledConjunct;
+use scandal::format::ExpansionRequest;
 use scandal::io::{
     ByteRead, IoScheduler, ObjectId, ObjectIdentity, PhysicalRead, PhysicalReadResult,
 };
@@ -94,7 +95,7 @@ pub(crate) struct ParquetPlanBuilder {
     tail_prefetch_bytes: Option<u64>,
     sorted_key_col: Option<FieldId>,
     page_granular_key_zones: bool,
-    dict_pushdown_cols: Option<ColMask>,
+    dictionary_columns: Option<DictionaryColumns>,
     projected_cols: Option<ColMask>,
     dynamic_zone_cols: Vec<FieldId>,
     skip_runtime_zone_index: bool,
@@ -163,7 +164,7 @@ impl ParquetPlanBuilder {
             tail_prefetch_bytes: None,
             sorted_key_col: None,
             page_granular_key_zones: false,
-            dict_pushdown_cols: None,
+            dictionary_columns: None,
             projected_cols: None,
             dynamic_zone_cols: Vec::new(),
             skip_runtime_zone_index: false,
@@ -283,11 +284,13 @@ impl ParquetPlanBuilder {
         self
     }
 
-    /// Restricts `Plan::Dict` lowering to `cols` (e.g. filter columns), eagerly materializing
-    /// non-filtered dictionary columns directly into fused flat `PrimitiveArray` / `VarBinViewArray`!
     #[must_use]
-    pub fn with_dict_pushdown_cols(mut self, cols: ColMask) -> Self {
-        self.dict_pushdown_cols = Some(cols);
+    pub fn with_dictionary_columns(
+        mut self,
+        request: &ExpansionRequest,
+        schema: &ParquetSchemaMap,
+    ) -> Self {
+        self.dictionary_columns = Some(DictionaryColumns::new(request, schema));
         self
     }
 
