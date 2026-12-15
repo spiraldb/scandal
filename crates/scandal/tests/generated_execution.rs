@@ -50,13 +50,14 @@ fn generated_cases() {
         .and_then(|n| start.checked_add(n))
         .expect("empty or overflowing case range");
     let mut counts = Counts::empty();
-    for seed in start..=last {
+    for (index, seed) in (start..=last).enumerate() {
         for (label, variant) in generate::variants(&generate::case(seed)) {
+            assert_eq!(variant.seed, seed, "wrong seed for {label}");
             checkpoint(&counts, Some((&variant, label)));
             let r = checked(&variant);
             counts.record(label, &r);
         }
-        counts.last_completed_seed = Some(seed);
+        counts.finish_seed(seed, index + 1);
     }
     checkpoint(&counts, None);
     let cases = counts.executed;

@@ -125,7 +125,7 @@ impl Record {
 pub struct Counts {
     pub executed: usize,
     pub events: usize,
-    pub last_completed_seed: Option<u64>,
+    last_completed_seed: Option<u64>,
     properties: BTreeMap<&'static str, usize>,
     variants: BTreeMap<&'static str, usize>,
     observed: BTreeMap<&'static str, usize>,
@@ -253,6 +253,19 @@ impl Counts {
             .collect(),
             ..Self::default()
         }
+    }
+
+    /// Check each boundary so a duplicate in a later seed cannot mask a skip.
+    pub fn finish_seed(&mut self, seed: u64, completed: usize) {
+        for label in ["reference", "generated"] {
+            assert_eq!(
+                self.variants[label], completed,
+                "expected one {label} case per seed through {seed}"
+            );
+        }
+        assert_eq!(self.variants.values().sum::<usize>(), self.executed);
+        assert_eq!(self.properties.values().sum::<usize>(), self.executed);
+        self.last_completed_seed = Some(seed);
     }
 
     pub fn record(&mut self, variant: &'static str, record: &Record) {
