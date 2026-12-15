@@ -41,7 +41,7 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use super::{MetadataRequest, RowSpan, ValueBound};
 use crate::compile::evidence::ZoneFacts;
-use crate::format::{ExpansionRequest, PlanPart, ZoneAnswers, ZoneGrain};
+use crate::format::{ExpansionRequest, PlanPart};
 pub use vortex_expr::{
     ArrayExprExt, Expression, Lambda, ScalarFnExprExt, and, and_collect, bound, cast, checked_add,
     col, compare, compare_with_mode, eq, get_item, gt, gt_eq, is_not_null, lit, lt, lt_eq, mask,
@@ -2288,10 +2288,8 @@ impl ExpansionScope {
 /// one, which plans itself when the scan reaches it.
 ///
 /// A node answers plan-time questions from metadata already in memory (row count, type,
-/// whole-node aggregates through [`Self::exact_summary`], per-zone aggregates through
-/// [`Self::zone_aggregates`]); engine rules ask the plan holding it (see
-/// [`Plan::zone_aggregates`]) rather than inspecting footers or manifests. [`Self::expand`]
-/// plans the node for one request's [`ExpansionRequest`], reading what metadata it needs.
+/// whole-node aggregates through [`Self::exact_summary`]). [`Self::expand`] plans the node for
+/// one request's [`ExpansionRequest`], reading what metadata it needs.
 pub trait LazyNode: Send + Sync + fmt::Debug + 'static {
     /// Stable capacity boundary for the ordinary expansion path.
     fn expansion_scope(&self) -> ExpansionScope {
@@ -2396,21 +2394,6 @@ pub trait LazyNode: Send + Sync + fmt::Debug + 'static {
     /// `column`.
     fn has_membership_index(&self, _column: FieldId) -> bool {
         false
-    }
-
-    /// Answers `requests` zone by zone at `grain` as a zone table: one array per request, one
-    /// row per zone, or `None` when metadata cannot describe every zone.
-    ///
-    /// Every request must aggregate the same top-level column (see
-    /// [`MetadataRequest::shared_physical_field`]); the zones partition that column's rows. Nodes with many
-    /// zones should build each column straight from stored statistics and memoize answers in a
-    /// [`crate::format::ZoneAnswerCache`].
-    fn zone_aggregates(
-        &self,
-        _requests: &[MetadataRequest],
-        _grain: ZoneGrain,
-    ) -> Option<ZoneAnswers> {
-        None
     }
 
     /// Plans the node for `request`, whose [`ExpansionRequest::demand_for`] carries what the scan
@@ -2671,22 +2654,6 @@ pub trait ZoneSource: Send + Sync + fmt::Debug + 'static {
     /// boundaries. Clipping an interval preserves that requirement.
     fn requires_fine_zones(&self) -> bool {
         false
-    }
-
-    /// Final answers from resident statistics only. By default a partition
-    /// can describe its own zones, but only a provider that knows how the
-    /// plan reorders them may opt in to [ZoneGrain::Reorderable]. Override
-    /// this for a runtime partition that differs from a column's own zones.
-    fn zone_aggregates(
-        &self,
-        requests: &[MetadataRequest],
-        grain: ZoneGrain,
-    ) -> Option<ZoneAnswers> {
-        if grain != ZoneGrain::Finest {
-            return None;
-        }
-        let facts = self.resident_zone_facts(requests.first()?.input()).ok()??;
-        facts.zone_aggregates(requests, &self.zone_bounds(), self.requires_fine_zones())
     }
 
     /// Optional, resident zone ranking hints for a directional bound or null

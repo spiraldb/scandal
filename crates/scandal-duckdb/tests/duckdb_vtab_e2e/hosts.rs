@@ -58,7 +58,7 @@ fn qualify() -> VortexResult<()> {
         .map_err(|e| vortex_err!("{e}"))?
         .parse()
         .map_err(|e| vortex_err!("{e}"))?;
-    // read_vortex also supports the Scandal-backed v3 path. Require a v1 control.
+    // Require a v1 control for read_vortex.
     assert_eq!(scandal_duckdb::scan_mode(), ScanEngineMode::V1);
     let mut engines = [
         ("read_parquet", "parquet"),

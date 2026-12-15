@@ -108,7 +108,6 @@ impl ExpansionRequest {
         };
         let requirements = &mut child.request.requirements;
         ids(&mut requirements.dynamic_zone_cols);
-        ids(&mut requirements.finest_zones);
         ids(&mut child.request.hints.dict_cols);
         if let Some(order) = &mut requirements.ordered {
             if let Some(id) = projection.physical_column(order.column) {
@@ -129,8 +128,7 @@ impl ExpansionRequest {
         });
         // A sorted probe uses zones before opening their data. Keep
         // the same coordinate system across both steps.
-        let preserve_positions =
-            !self.allows_open_pruning() || !requirements.finest_zones.is_empty();
+        let preserve_positions = !self.allows_open_pruning();
         // The parent still owns the residuals, active row domain and output.
         // Keep file-relative deletes attached until the format consumes them.
         let mut inputs = projection.input_demand(&demand, self.allows_open_pruning());
@@ -192,7 +190,6 @@ mod tests {
         let request = ScanRequest::from_program(program)
             .with_requirements(ScanRequirements {
                 dynamic_zone_cols: vec![FieldId(1)],
-                finest_zones: vec![FieldId(0)],
                 ..ScanRequirements::default()
             })
             .with_hints(ScanHints {
@@ -208,9 +205,7 @@ mod tests {
         ] {
             let child = source.physical_request(&table, &file, &projection)?;
             assert_eq!(child.requirements().dynamic_zone_cols, [FieldId(0)]);
-            assert_eq!(child.requirements().finest_zones, [FieldId(1)]);
             assert_eq!(child.hints().dict_cols, [FieldId(0)]);
-            assert!(child.requires_positions());
             let demand = child.demand_for(&file);
             let expected = lt(col("b"), lit(threshold)).bind(&file)?;
             assert_eq!(

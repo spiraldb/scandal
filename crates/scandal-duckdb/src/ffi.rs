@@ -46,10 +46,6 @@ use crate::file_reader::reader_initialize;
 use crate::file_reader::reader_open;
 use crate::file_reader::reader_scan;
 use crate::file_reader::reader_try_initialize_scan;
-use crate::native_io::DuckDbTask;
-use crate::native_io::IoWait;
-use crate::native_io::ReaderScan;
-use crate::native_io::Waiting;
 use crate::table_function::BindState;
 use crate::table_function::GlobalState;
 use crate::table_function::LocalState;
@@ -60,7 +56,6 @@ use crate::table_function::init_local;
 use crate::table_function::pushdown_unnest;
 use crate::table_function::pushdown_unnest_filter;
 use crate::table_function::set_unnest_projected_subfields;
-use scandal_duckdb_adapter::extension::push_io_task;
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn duckdb_table_function_init_global(
@@ -225,7 +220,6 @@ pub unsafe extern "C-unwind" fn duckdb_reader_has_projection_expression(
 ) -> bool {
     let bind = unsafe { bind.cast::<BindState>().as_ref() }.vortex_expect("null pointer");
     bind.columns[index].projection_expr.is_some()
-        || bind.unnest.as_ref().is_some_and(|u| u.storage_idx == index)
 }
 
 #[unsafe(no_mangle)]
@@ -250,8 +244,6 @@ pub unsafe extern "C-unwind" fn duckdb_reader_scan(
     global: *const c_void,
     local: *mut c_void,
     chunk: cpp::duckdb_data_chunk,
-    tasks: cpp::duckdb_vx_async_tasks,
-    interrupt: cpp::duckdb_vx_interrupt,
     error: *mut cpp::duckdb_vx_error,
 ) -> cpp::duckdb_vx_scan_status {
     // The local state holds the scan state of its current file, so the file is not needed.
@@ -259,31 +251,14 @@ pub unsafe extern "C-unwind" fn duckdb_reader_scan(
     let global = unsafe { global.cast::<GlobalState>().as_ref() }.vortex_expect("null pointer");
     let local = unsafe { local.cast::<LocalState>().as_mut() }.vortex_expect("null pointer");
     let chunk = unsafe { DataChunk::borrow_mut(chunk) };
-    // SAFETY: `interrupt` is borrowed from the calling DuckDB task for the duration of this call.
-    let task = unsafe { DuckDbTask::from_raw(interrupt) };
-    let waiting = match &task {
-        Some(task) => Waiting::Park(task),
-        None => Waiting::Block,
-    };
-    let scan = match reader_scan(global, local, chunk, waiting) {
-        Ok(scan) => scan,
+    match reader_scan(global, local, chunk) {
+        Ok(true) => cpp::duckdb_vx_scan_status::DUCKDB_VX_SCAN_HAVE_MORE_OUTPUT,
+        Ok(false) => cpp::duckdb_vx_scan_status::DUCKDB_VX_SCAN_FINISHED,
         Err(err) => {
             let msg = err.to_string();
             unsafe { error.write(cpp::duckdb_vx_error_create(msg.as_ptr().cast(), msg.len())) };
-            return cpp::duckdb_vx_scan_status::DUCKDB_VX_SCAN_FINISHED;
+            cpp::duckdb_vx_scan_status::DUCKDB_VX_SCAN_FINISHED
         }
-    };
-    match scan {
-        ReaderScan::Finished => cpp::duckdb_vx_scan_status::DUCKDB_VX_SCAN_FINISHED,
-        ReaderScan::HaveMoreOutput => cpp::duckdb_vx_scan_status::DUCKDB_VX_SCAN_HAVE_MORE_OUTPUT,
-        ReaderScan::Blocked(IoWait::Reads(reads)) => {
-            for read in reads {
-                let io_size = read.io_size();
-                unsafe { push_io_task(tasks, read, io_size) };
-            }
-            cpp::duckdb_vx_scan_status::DUCKDB_VX_SCAN_BLOCKED_ON_READS
-        }
-        ReaderScan::Blocked(IoWait::Parked) => cpp::duckdb_vx_scan_status::DUCKDB_VX_SCAN_PARKED,
     }
 }
 #[unsafe(no_mangle)]
@@ -501,8 +476,7 @@ pub unsafe extern "C-unwind" fn duckdb_vx_unnest_pushdown(
     list_col_name: *const c_char,
     elem_type: cpp::duckdb_logical_type,
 ) -> bool {
-    if !crate::scan_v3_opt()
-        || bind_data.is_null()
+    if bind_data.is_null()
         || list_col_name.is_null()
         || elem_type.is_null()
     {

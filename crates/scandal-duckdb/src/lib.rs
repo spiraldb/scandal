@@ -6,13 +6,12 @@
 //! Two families of table functions share one DuckDB bridge (bindings, C++ glue, exporter,
 //! allocator, and `DuckDbVfs`):
 //!
-//! - `read_vortex` / `vortex_scan` (+ `COPY ... (FORMAT vortex)`): the Vortex extension with
-//!   C++ filter, aggregate, and unnest pushdown. [`ScanEngineMode`] selects its scan executor;
-//!   `v1`/`v2` keep the stock Vortex scans as baselines next to ScanDAL (`v3`, `v3+opt`).
-//! - `scandal_vortex` / `scandal_parquet` / `scandal_duckdb(path, table)` (and `vortex_table_scan`,
-//!   an alias of `scandal_vortex`): one ScanDAL `Plan::Concat` of lazily opened files per scan,
-//!   across Vortex, Parquet and `.duckdb` storage, read through DuckDB's `FileSystem` with native
-//!   filter and projection pushdown. [`initialize`] registers every function.
+//! - `read_vortex` / `vortex_scan` (+ `COPY ... (FORMAT vortex)`): the native Vortex extension
+//!   baseline with C++ filter and aggregate pushdown. [`ScanEngineMode`] selects `v1` or `v2`.
+//! - `scandal_vortex` / `scandal_parquet` / `scandal_duckdb(path, table)`: one ScanDAL `Plan::Concat`
+//!   of lazily opened files per scan, across Vortex, Parquet and `.duckdb` storage, read through
+//!   DuckDB's `FileSystem` with native filter, projection, and unnest pushdown. [`initialize`]
+//!   registers every function.
 
 #![expect(clippy::missing_safety_doc)]
 
@@ -34,9 +33,7 @@ use vortex::io::runtime::current::CurrentThreadRuntime;
 use vortex::io::session::RuntimeSessionExt;
 use vortex::session::VortexSession;
 
-use scandal_duckdb_adapter::extension::{
-    convert, exporter, native_io, projection, scan_request, table_scan,
-};
+use scandal_duckdb_adapter::extension::{convert, exporter, projection};
 pub use scandal_duckdb_adapter::{
     Connection, ConnectionRef, DataChunk, DataChunkRef, Database, DatabaseRef, DuckDbAllocator,
     DuckDbIo, ExtractedValue, LogicalType, QueryResult, TableScan, duckdb,
@@ -50,7 +47,6 @@ mod file_reader;
 mod formats;
 mod registration;
 mod scan_v2;
-mod scan_v3;
 mod table_function;
 
 /// cbindgen:ignore
@@ -88,14 +84,14 @@ static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
     session
 });
 
-/// Active Vortex scan engine mode. Configured via `VORTEX_SCAN=v1|v2|v3|v3+opt` (with
-/// backwards-compatible fallback to `VORTEX_SCAN_V3=1` / `VORTEX_SCAN_V2=1`).
+/// Active Vortex scan engine mode. Configured via `VORTEX_SCAN=v1|v2` (with
+/// backwards-compatible fallback to `VORTEX_SCAN_V2=1`).
 static SCAN_MODE: LazyLock<AtomicU8> =
     LazyLock::new(|| AtomicU8::new(ScanEngineMode::from_env() as u8));
 
 pub use scandal::ScanEngineMode;
 
-/// Sets the active Vortex scan engine mode (`v1`, `v2`, `v3`, or `v3+opt`) for subsequent scans.
+/// Sets the active Vortex scan engine mode (`v1` or `v2`) for subsequent scans.
 pub fn set_scan_mode(mode: ScanEngineMode) {
     SCAN_MODE.store(mode as u8, Ordering::Relaxed);
 }
@@ -117,30 +113,6 @@ pub fn set_scan_v2(enabled: bool) {
 /// Whether scans initialized now use the planner-driven V2 scan executor.
 pub fn scan_v2() -> bool {
     scan_mode().uses_v2()
-}
-
-/// Selects the sans-IO V3 scan executor for scans initialized from now on. Takes precedence over V2.
-pub fn set_scan_v3(enabled: bool) {
-    if enabled {
-        set_scan_mode(ScanEngineMode::V3);
-    } else if scan_mode().uses_v3() {
-        set_scan_mode(ScanEngineMode::V1);
-    }
-}
-
-/// Whether scans initialized now use the sans-IO V3 scan executor (`v3` or `v3+opt`).
-pub fn scan_v3() -> bool {
-    scan_mode().uses_v3()
-}
-
-/// Whether scans initialized now enable the experimental V3 optimizer rules (`v3+opt`).
-pub fn scan_v3_opt() -> bool {
-    scan_mode().uses_v3_opt()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn duckdb_vx_scan_v3_opt() -> bool {
-    scan_v3_opt()
 }
 
 // Duckdb's logger requires a *Context as first argument which

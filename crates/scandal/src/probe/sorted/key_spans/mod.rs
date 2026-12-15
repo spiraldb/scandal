@@ -12,17 +12,23 @@ pub(crate) use read_plan::PendingKeySpanReads;
 
 use std::ops::Range;
 
-use vortex_array::ExecutionCtx;
-use vortex_array::aggregate_fn::fns::nan_count::NanCount;
-use vortex_array::aggregate_fn::fns::null_count::NullCount;
+use vortex_array::aggregate_fn::fns::{
+    max::Max, min::Min, nan_count::NanCount, null_count::NullCount,
+};
 use vortex_array::aggregate_fn::{AggregateFnVTableExt, EmptyOptions};
-use vortex_array::dtype::DType;
+use vortex_array::arrays::ConstantArray;
+use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_array::scalar::Scalar;
+use vortex_array::{ExecutionCtx, IntoArray};
 use vortex_error::VortexResult;
 
-use crate::format::{ZoneAnswers, ZoneGrain};
+use crate::compile::ZoneStats;
+use crate::format::ZoneAnswers;
 use crate::kernel::{CompositeKeySpec, ProbeKey, RowKey, SortDirection, SortOrder, ZoneKeySpan};
-use crate::plan::{FieldId, LazyNode, MetadataRequest, Plan, ValueBound};
+use crate::plan::{
+    BoundExpression, FieldId, IoCx, MetadataRequest, NumericalAggregateOpts, PartitionSequence,
+    Plan, ValueBound, ZoneSource, ZoneStatRequest,
+};
 
 /// Index of each question in the request list.
 const LOWER: usize = 0;
@@ -35,33 +41,246 @@ const NANS: usize = 3;
 pub type ZoneKeySpans<K> = Vec<(Range<u64>, ZoneKeySpan<K>)>;
 
 impl<K: ProbeKey> ZoneKeySpan<K> {
-    /// The key spans of `plan`'s finest zones on column `key`, or `None` when some zone cannot
-    /// be bounded.
-    #[must_use]
-    pub fn for_plan(
-        plan: &Plan,
+    /// Reads key spans for `plan` on column `key` via `ZoneSource::bind_zone_stats` + `IoCx`.
+    pub fn read_for_plan<'a>(
+        plan: &'a Plan,
         key: FieldId,
         order: SortOrder,
-        ctx: &mut ExecutionCtx,
-    ) -> Option<ZoneKeySpans<K>> {
-        let request = KeySpanRequest::new(plan.dtype(), key)?;
-        let answers = plan.zone_aggregates(request.questions(), ZoneGrain::Finest)?;
-        Self::from_answers(&answers, order, ctx).ok().flatten()
+        io: &'a mut IoCx<'_>,
+        ctx: &'a mut ExecutionCtx,
+    ) -> futures::future::BoxFuture<'a, VortexResult<Option<ZoneKeySpans<K>>>> {
+        Box::pin(async move {
+            let Some(rows) = plan.row_domain().exact_rows() else {
+                return Ok(None);
+            };
+            match plan {
+                Plan::Empty { .. } => Ok(Some(Vec::new())),
+                Plan::Struct { fields, .. } => {
+                    let Some(req) = KeySpanRequest::new(plan.dtype(), key) else {
+                        return Ok(None);
+                    };
+                    let Some(expr) = req.questions()[LOWER].input() else {
+                        return Ok(None);
+                    };
+                    let Some(col_source) = fields.field_zones(expr, rows) else {
+                        return Ok(None);
+                    };
+                    let Some(field_dtype) = plan
+                        .dtype()
+                        .as_struct_fields_opt()
+                        .and_then(|s| s.field_by_index(key.0))
+                    else {
+                        return Ok(None);
+                    };
+                    let input = BoundExpression::new_root(field_dtype);
+                    Self::read_from_source(col_source.as_ref(), &input, rows, order, io, ctx).await
+                }
+                Plan::Indexed { data, .. } => Self::read_for_plan(data, key, order, io, ctx).await,
+                Plan::Deleted { data, .. } if data.row_domain().exact_rows() == Some(rows) => {
+                    Self::read_for_plan(data, key, order, io, ctx).await
+                }
+                Plan::Zoned { data, zones } => {
+                    if let Some(inner) = Self::read_for_plan(data, key, order, io, ctx).await? {
+                        return Ok(Some(inner));
+                    }
+                    let Some(source) = zones.partition(data) else {
+                        return Ok(None);
+                    };
+                    let Some(req) = KeySpanRequest::new(plan.dtype(), key) else {
+                        return Ok(None);
+                    };
+                    let Some(input) = req.questions()[LOWER].input() else {
+                        return Ok(None);
+                    };
+                    Self::read_from_source(source.as_ref(), input, rows, order, io, ctx).await
+                }
+                Plan::Concat(PartitionSequence::Stored(children)) => {
+                    let mut out = Vec::new();
+                    let mut start = 0_u64;
+                    for child in children {
+                        let Some(child_rows) = child.row_domain().exact_rows() else {
+                            return Ok(None);
+                        };
+                        if child_rows != 0 {
+                            let Some(spans) =
+                                Self::read_for_plan(child, key, order, io, ctx).await?
+                            else {
+                                return Ok(None);
+                            };
+                            out.extend(
+                                spans
+                                    .into_iter()
+                                    .map(|(r, s)| ((r.start + start)..(r.end + start), s)),
+                            );
+                        }
+                        start += child_rows;
+                    }
+                    if start != rows {
+                        return Ok(None);
+                    }
+                    Ok(Some(out))
+                }
+                Plan::Concat(PartitionSequence::OnDemand(source)) => {
+                    let mut out = Vec::new();
+                    let mut start = 0_u64;
+                    for idx in 0..source.partition_count() {
+                        let child = source.partition_plan(idx, None)?;
+                        let Some(child_rows) = child.row_domain().exact_rows() else {
+                            return Ok(None);
+                        };
+                        if child_rows != 0 {
+                            let Some(spans) =
+                                Self::read_for_plan(&child, key, order, io, ctx).await?
+                            else {
+                                return Ok(None);
+                            };
+                            out.extend(
+                                spans
+                                    .into_iter()
+                                    .map(|(r, s)| ((r.start + start)..(r.end + start), s)),
+                            );
+                        }
+                        start += child_rows;
+                    }
+                    if start != rows {
+                        return Ok(None);
+                    }
+                    Ok(Some(out))
+                }
+                _ => Ok(None),
+            }
+        })
     }
 
-    /// The key spans of `node`'s finest zones on column `key`, from what the node holds, or
-    /// `None` when some zone cannot be bounded.
-    #[must_use]
-    pub fn for_node(
-        node: &dyn LazyNode,
-        key: FieldId,
+    async fn read_from_source(
+        source: &dyn ZoneSource,
+        input: &BoundExpression,
+        rows: u64,
+        order: SortOrder,
+        io: &mut IoCx<'_>,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<ZoneKeySpans<K>>> {
+        let bounds = source.zone_bounds();
+        let zone_row_counts: Vec<u64> = (0..)
+            .map_while(|i| bounds.zone_row_range(i))
+            .map(|r| r.end - r.start)
+            .collect();
+        if zone_row_counts.iter().sum::<u64>() != rows {
+            return Ok(None);
+        }
+        let min_agg = Min.bind(NumericalAggregateOpts::default());
+        let max_agg = Max.bind(NumericalAggregateOpts::default());
+        let null_agg = NullCount.bind(EmptyOptions);
+        let nan_agg = NanCount.bind(EmptyOptions);
+        let count_dtype = DType::Primitive(PType::U64, Nullability::Nullable);
+        let Some(min_dtype) = min_agg.return_dtype(input.dtype()) else {
+            return Ok(None);
+        };
+        let Some(max_dtype) = max_agg.return_dtype(input.dtype()) else {
+            return Ok(None);
+        };
+        let mut reqs = vec![
+            ZoneStatRequest {
+                input,
+                agg: &min_agg,
+                stat_dtype: &min_dtype,
+            },
+            ZoneStatRequest {
+                input,
+                agg: &max_agg,
+                stat_dtype: &max_dtype,
+            },
+            ZoneStatRequest {
+                input,
+                agg: &null_agg,
+                stat_dtype: &count_dtype,
+            },
+        ];
+        if input.dtype().is_float() {
+            reqs.push(ZoneStatRequest {
+                input,
+                agg: &nan_agg,
+                stat_dtype: &count_dtype,
+            });
+        }
+        let mut cols = source.bind_zone_stats(&reqs, io).await?;
+        if cols.len() != reqs.len() || cols[..3].iter().any(Option::is_none) {
+            return Ok(None);
+        }
+        if cols.len() > NANS && cols[NANS].is_none() {
+            cols[NANS] = Some(
+                ConstantArray::new(Scalar::null(count_dtype), zone_row_counts.len()).into_array(),
+            );
+        }
+        let columns: Vec<_> = cols.into_iter().flatten().collect();
+        let answers = ZoneAnswers {
+            zone_row_counts: zone_row_counts.into(),
+            columns,
+            fine: !source.requires_fine_zones(),
+        };
+        Self::from_answers(&answers, order, ctx)
+    }
+
+    /// Builds key spans from a sequence of `(row_count, ZoneStats)` for a column of `dtype`.
+    pub fn from_zone_stats(
+        zones: &[(u64, ZoneStats)],
+        dtype: &DType,
         order: SortOrder,
         ctx: &mut ExecutionCtx,
-    ) -> Option<ZoneKeySpans<K>> {
-        let rows = node.row_domain().exact_rows()?;
-        let request = KeySpanRequest::new(node.dtype(), key)?;
-        let answers = node.zone_aggregates(request.questions(), ZoneGrain::Finest)?;
-        request.resolve(&answers, rows, order, ctx).ok().flatten()
+    ) -> VortexResult<Option<ZoneKeySpans<K>>> {
+        let count_dtype = DType::Primitive(PType::U64, Nullability::Nullable);
+        let min_agg = Min.bind(NumericalAggregateOpts::default());
+        let max_agg = Max.bind(NumericalAggregateOpts::default());
+        let null_agg = NullCount.bind(EmptyOptions);
+        let nan_agg = NanCount.bind(EmptyOptions);
+        let Some(min_dtype) = min_agg.return_dtype(dtype) else {
+            return Ok(None);
+        };
+        let Some(max_dtype) = max_agg.return_dtype(dtype) else {
+            return Ok(None);
+        };
+        let zone_opts: Vec<Option<ZoneStats>> =
+            zones.iter().map(|(_, s)| Some(s.clone())).collect();
+        let mut ranges = Vec::with_capacity(zones.len());
+        let mut acc = 0_u64;
+        for (r, _) in zones {
+            let end = acc + *r;
+            ranges.push(acc..end);
+            acc = end;
+        }
+        let bounds = crate::plan::ZoneBounds::Ragged(ranges.into());
+        let Some(lo) =
+            ZoneStats::bind_stat_array(&zone_opts, &bounds, dtype, &min_agg, &min_dtype)?
+        else {
+            return Ok(None);
+        };
+        let Some(hi) =
+            ZoneStats::bind_stat_array(&zone_opts, &bounds, dtype, &max_agg, &max_dtype)?
+        else {
+            return Ok(None);
+        };
+        let Some(nulls) =
+            ZoneStats::bind_stat_array(&zone_opts, &bounds, dtype, &null_agg, &count_dtype)?
+        else {
+            return Ok(None);
+        };
+        let mut columns = vec![lo, hi, nulls];
+        if dtype.is_float() {
+            let nans =
+                ZoneStats::bind_stat_array(&zone_opts, &bounds, dtype, &nan_agg, &count_dtype)?
+                    .unwrap_or_else(|| {
+                        ConstantArray::new(Scalar::null(count_dtype.clone()), zones.len())
+                            .into_array()
+                    });
+            columns.push(nans);
+        }
+        let zone_row_counts = zones.iter().map(|(r, _)| *r).collect();
+        let answers = ZoneAnswers {
+            zone_row_counts,
+            columns,
+            fine: true,
+        };
+        Self::from_answers(&answers, order, ctx)
     }
 }
 

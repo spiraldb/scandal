@@ -6,10 +6,7 @@ use std::sync::Arc;
 use vortex_error::{VortexResult, vortex_bail};
 
 use super::{ExpansionRequest, ZonePruningCounters};
-use crate::plan::{IoCx, LazyNode, Plan, ZoneBinding};
-
-#[cfg(test)]
-mod tests;
+use crate::plan::{IoCx, LazyNode, Plan};
 
 /// A file's expanded plan and what expanding it learned.
 #[derive(Clone, Debug)]
@@ -62,40 +59,6 @@ impl ExpandedFile {
             static_zones_pruned,
             dynamic_zones_pruned,
         })
-    }
-
-    /// Attach the format's file metadata only when lowering retained every physical
-    /// row in file order. The format must establish that mapping from its own
-    /// selection, never infer it from the row count. The extent check also guards
-    /// against finer pruning during lowering, e.g. pages inside kept row groups.
-    /// The provider must account for visibility rules stored in the file,
-    /// declining exact answers where those rules invalidate them.
-    #[must_use]
-    pub fn with_file_zones(
-        self,
-        request: &ExpansionRequest,
-        file: impl FnOnce() -> Arc<dyn LazyNode>,
-    ) -> Self {
-        if request.requirements().finest_zones.is_empty()
-            || request.deletes().is_some()
-            || self.static_zones_pruned != 0
-            || self.dynamic_zones_pruned != 0
-        {
-            return self;
-        }
-        let provider = file();
-        let Some(rows) = provider.row_domain().exact_rows() else {
-            return self;
-        };
-        if self.plan.row_domain().exact_rows() != Some(rows)
-            || provider.dtype() != self.plan.dtype()
-        {
-            return self;
-        }
-        Self {
-            plan: ZoneBinding::resident(self.plan, provider),
-            ..self
-        }
     }
 
     /// Credit pruning to the request once, when handing the plan to the scan.

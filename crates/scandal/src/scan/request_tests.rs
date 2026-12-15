@@ -12,7 +12,7 @@ use vortex_error::VortexResult;
 use crate::format::{ExpansionRequest, ScanHints, ScanRequirements};
 use crate::io::{IoLimits, IoScheduler};
 use crate::operator::scan::ScanRequest;
-use crate::plan::{Emit, FieldId, IoCx, LazyNode, Plan};
+use crate::plan::{Emit, IoCx, LazyNode, Plan};
 
 use super::{Scan, ScanOrder, ScanWorkerProgress};
 
@@ -66,10 +66,7 @@ fn deferred_expansions_see_the_request_and_credit_their_pruning() -> VortexResul
         })))
     };
     let plan = Plan::from_partitions(dtype.clone(), vec![file(3, 0), file(1, 2)]);
-    let requirements = ScanRequirements {
-        finest_zones: vec![FieldId(0)],
-        ..ScanRequirements::default()
-    };
+    let requirements = ScanRequirements::default();
     let hints = ScanHints {
         expected_workers: 3,
         target_morsel_rows: Some(64),
