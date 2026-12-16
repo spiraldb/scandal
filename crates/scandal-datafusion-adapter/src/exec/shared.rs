@@ -44,6 +44,22 @@ struct Metrics {
     wake_to_dispatch_ns_sum: Count,
     wake_to_dispatch_ns_max: Gauge,
     max_in_flight: Gauge,
+    logical_bytes_requested: Count,
+    physical_bytes_read: Count,
+    coalesced_waste_bytes: Count,
+    physical_read_count: Count,
+    kv_cache_hits: Count,
+    kv_cache_misses: Count,
+    rows_scanned: Count,
+    rows_pruned_zones: Count,
+    rows_pruned_bloom: Count,
+    rows_pruned_deletes: Count,
+    rows_pruned_filters: Count,
+    bloom_probes: Count,
+    bloom_prunes: Count,
+    filter_ns: Count,
+    decode_ns: Count,
+    project_ns: Count,
     last: Mutex<ScandalExecTelemetry>,
 }
 
@@ -63,6 +79,24 @@ impl Metrics {
             wake_to_dispatch_ns_max: MetricBuilder::new(metrics)
                 .gauge("wake_to_dispatch_ns_max", 0),
             max_in_flight: MetricBuilder::new(metrics).gauge("max_in_flight", 0),
+            logical_bytes_requested: MetricBuilder::new(metrics)
+                .global_counter("logical_bytes_requested"),
+            physical_bytes_read: MetricBuilder::new(metrics).global_counter("physical_bytes_read"),
+            coalesced_waste_bytes: MetricBuilder::new(metrics)
+                .global_counter("coalesced_waste_bytes"),
+            physical_read_count: MetricBuilder::new(metrics).global_counter("physical_read_count"),
+            kv_cache_hits: MetricBuilder::new(metrics).global_counter("kv_cache_hits"),
+            kv_cache_misses: MetricBuilder::new(metrics).global_counter("kv_cache_misses"),
+            rows_scanned: MetricBuilder::new(metrics).global_counter("rows_scanned"),
+            rows_pruned_zones: MetricBuilder::new(metrics).global_counter("rows_pruned_zones"),
+            rows_pruned_bloom: MetricBuilder::new(metrics).global_counter("rows_pruned_bloom"),
+            rows_pruned_deletes: MetricBuilder::new(metrics).global_counter("rows_pruned_deletes"),
+            rows_pruned_filters: MetricBuilder::new(metrics).global_counter("rows_pruned_filters"),
+            bloom_probes: MetricBuilder::new(metrics).global_counter("bloom_probes"),
+            bloom_prunes: MetricBuilder::new(metrics).global_counter("bloom_prunes"),
+            filter_ns: MetricBuilder::new(metrics).global_counter("filter_ns"),
+            decode_ns: MetricBuilder::new(metrics).global_counter("decode_ns"),
+            project_ns: MetricBuilder::new(metrics).global_counter("project_ns"),
             last: Mutex::default(),
         }
     }
@@ -103,6 +137,74 @@ impl Metrics {
         self.wake_to_dispatch_ns_max
             .set(usize::try_from(next.pump.wake_to_dispatch_ns_max).unwrap_or(usize::MAX));
         self.max_in_flight.set(next.pump.max_in_flight_reads);
+        add(
+            &self.logical_bytes_requested,
+            prev.scan.logical_bytes_requested,
+            next.scan.logical_bytes_requested,
+        );
+        add(
+            &self.physical_bytes_read,
+            prev.scan.physical_bytes_read,
+            next.scan.physical_bytes_read,
+        );
+        add(
+            &self.coalesced_waste_bytes,
+            prev.scan.coalesced_waste_bytes,
+            next.scan.coalesced_waste_bytes,
+        );
+        add(
+            &self.physical_read_count,
+            prev.scan.physical_read_count,
+            next.scan.physical_read_count,
+        );
+        add(
+            &self.kv_cache_hits,
+            prev.scan.kv_cache_hits,
+            next.scan.kv_cache_hits,
+        );
+        add(
+            &self.kv_cache_misses,
+            prev.scan.kv_cache_misses,
+            next.scan.kv_cache_misses,
+        );
+        add(
+            &self.rows_scanned,
+            prev.scan.rows_scanned,
+            next.scan.rows_scanned,
+        );
+        add(
+            &self.rows_pruned_zones,
+            prev.scan.rows_pruned_zones,
+            next.scan.rows_pruned_zones,
+        );
+        add(
+            &self.rows_pruned_bloom,
+            prev.scan.rows_pruned_bloom,
+            next.scan.rows_pruned_bloom,
+        );
+        add(
+            &self.rows_pruned_deletes,
+            prev.scan.rows_pruned_deletes,
+            next.scan.rows_pruned_deletes,
+        );
+        add(
+            &self.rows_pruned_filters,
+            prev.scan.rows_pruned_filters,
+            next.scan.rows_pruned_filters,
+        );
+        add(
+            &self.bloom_probes,
+            prev.scan.bloom_probes,
+            next.scan.bloom_probes,
+        );
+        add(
+            &self.bloom_prunes,
+            prev.scan.bloom_prunes,
+            next.scan.bloom_prunes,
+        );
+        add(&self.filter_ns, prev.scan.filter_ns, next.scan.filter_ns);
+        add(&self.decode_ns, prev.scan.decode_ns, next.scan.decode_ns);
+        add(&self.project_ns, prev.scan.project_ns, next.scan.project_ns);
     }
 }
 
