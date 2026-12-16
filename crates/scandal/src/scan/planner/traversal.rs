@@ -13,6 +13,8 @@ pub(in crate::scan) enum Feedback {
     /// An updated predicate can recheck queued subtrees, but the next
     /// partition has no retained evidence with which to eliminate it.
     Predicate,
+    /// At least one dynamic predicate still accepts everything.
+    Unbound,
     /// Before this worker's first non-aggregate batch, a static filter can
     /// fragment the input ahead of dynamic feedback.
     InitialFilter,
@@ -51,7 +53,7 @@ impl Feedback {
     pub fn wait_for_update(self, step: SubtreeStep, overlap_chunks: bool) -> bool {
         match self {
             Self::None => false,
-            Self::Predicate | Self::InitialFilter => match step {
+            Self::Predicate | Self::Unbound | Self::InitialFilter => match step {
                 SubtreeStep::Rows => false,
                 SubtreeStep::Chunk => !overlap_chunks,
                 SubtreeStep::Expand | SubtreeStep::RetryOpen | SubtreeStep::Recheck => true,
@@ -82,10 +84,15 @@ impl Planner {
             Feedback::Revisit
         } else if !self.has_any_dynamic_conjunct() {
             Feedback::None
-        } else if before_first_batch && self.awaiting_initial_bound() {
+        } else if !self.awaiting_initial_bound() {
+            Feedback::Predicate
+        } else if before_first_batch
+            && matches!(self.request.program().emit(), Emit::Project(_))
+            && self.updates.iter().any(Option::is_none)
+        {
             Feedback::InitialFilter
         } else {
-            Feedback::Predicate
+            Feedback::Unbound
         };
         TraversalConstraints {
             prefix,
@@ -98,15 +105,13 @@ impl Planner {
     // An unset dynamic comparison snapshots to TRUE. Reuse the planner's
     // snapshot so a prebound comparison keeps normal lookahead.
     fn awaiting_initial_bound(&self) -> bool {
-        matches!(self.request.program().emit(), Emit::Project(_))
-            && self.updates.iter().any(Option::is_none)
-            && self.proofs.iter().flatten().any(|proof| {
-                proof
-                    .snap_eval
-                    .as_opt::<Literal>()
-                    .and_then(|literal| literal.as_bool_opt())
-                    .and_then(|value| value.value())
-                    == Some(true)
-            })
+        self.proofs.iter().flatten().any(|proof| {
+            proof
+                .snap_eval
+                .as_opt::<Literal>()
+                .and_then(|literal| literal.as_bool_opt())
+                .and_then(|value| value.value())
+                == Some(true)
+        })
     }
 }

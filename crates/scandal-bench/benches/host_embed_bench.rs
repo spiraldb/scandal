@@ -5,10 +5,9 @@
 //!    partition shape) vs `host::SyncPullScanner` (DuckDB `TableFunction` / ClickHouse `ISource` shape)
 //!    across BOTH **Vortex** and **Parquet**.
 //! 2. **Suite 2 — Mid-Scan dynamic filter pushdown for hash joins** (`lineitem_sf1_orderkey`, `6,000,000` rows,
-//!    NVMe `8T` & `s3_30ms` `8T`):
-//!    Probe `RecordBatchStream` begins scanning; immediately after Batch #0 arrives, HashJoin build finishes
-//!    and publishes `publish_bounds` + `publish_bloom` (`0.1%`, `1%`, `10%` selectivities) — pruning remaining
-//!    Vortex & Parquet zones in `0` leaf I/O with exact joined-row + `u128` key-sum parity vs unpruned scan.
+//!    NVMe and `s3_30ms` with eight scan workers):
+//!    Publish min/max bounds after the first batch. The host probes the same build set
+//!    with and without pushdown, checking both the joined row count and the key sum.
 //! 3. **Suite 3 — `LIMIT 100` & `LIMIT 10_000` Early-Cancel** (`lineitem_sf1`, `6,000,000` rows, NVMe & `s3_30ms`):
 //!    `RecordBatchStream` + `ScanBuilder::with_row_limit`, proving early I/O cancellation, `cancelled_early == true`,
 //!    and **`0 B` leaked `SegmentBudget` permits** (`budget.active_bytes() == 0`).
@@ -17,8 +16,8 @@
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::task::{Poll, Wake, Waker};
 use std::thread::Thread;
 use std::time::{Duration, Instant};
@@ -37,38 +36,33 @@ use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use rustc_hash::{FxHashMap, FxHashSet};
 use scandal::budget::SegmentBudget;
-use scandal::compile::ZoneStats;
 use scandal::format::{FileFormat, ScanHints, ScanRequirements};
 use scandal::host::HostIoDriver;
-use scandal::io::{PhysicalRead, ReadBatchStep};
+use scandal::io::PhysicalRead;
 use scandal::kernel::ObjectLatencyProfile;
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
 use scandal::plan::{
-    AggRequest, AggregateFnRef, BoundExpression, DynamicExpression, DynamicExpressionOptions,
-    DynamicExpressionSource, FieldMaskOps, FieldPath, LazyNode, ScalarFnExprExt, ZoneBounds,
-    ZoneSelection, ZoneSource, and, col, get_item, gt_eq, lit, lt_eq, root,
+    BoundExpression, DynamicExpression, DynamicExpressionOptions, DynamicExpressionSource,
+    ScalarFnExprExt, and, col, get_item, gt_eq, lit, lt_eq, root,
 };
 use scandal::{
     ByteRead, CoalesceConfig, ColMask, FieldId, IoCx, IoIntent, IoLimits, IoRequest, IoScheduler,
-    ObjectId, ObjectIdentity, ObjectSpec, PhysicalReadResult, Plan, ReadHint, RowSet, SortOrder,
-    ZoneKeySpan,
+    ObjectId, ObjectIdentity, ObjectSpec, PhysicalReadResult, Plan, ReadHint, RowSet,
 };
 use scandal_bench::ThrottledObjectStore;
-use scandal_bench::compat::{RecordBatchStream, SyncPullScanner};
+use scandal_bench::compat::{PartitionStream, RecordBatchStream, SyncPullScanner};
 use scandal_bench::open::open_planned;
 use scandal_bench::runner::pread_exact_uninit;
 use scandal_parquet::{ParquetFormat, ParquetSession};
-use scandal_tokio::ObjectStoreDriver;
-use scandal_vortex::{VortexFileNode, VortexFormat, VortexKeySpans};
+use scandal_tokio::{ObjectStoreDriver, SharedIoPump};
+use scandal_vortex::VortexFormat;
 use vortex::VortexSessionDefault;
 use vortex::buffer::Alignment;
-use vortex::scalar::Scalar;
-use vortex_array::aggregate_fn::fns::{max::Max, min::Min};
+use vortex_array::VortexSessionExecute;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
 use vortex_array::stream::ArrayStreamAdapter;
-use vortex_array::{ArrayRef, VortexSessionExecute};
 use vortex_arrow::{ArrowExportOptions, ArrowSessionExt, CompactBuffers, ExecuteArrowExt};
 use vortex_file::{WriteOptionsSessionExt, WriteStrategyBuilder};
 use vortex_io::session::RuntimeSessionExt;
@@ -640,80 +634,33 @@ async fn bench_host_shape_nvme(
 // Suite 2: Mid-Scan dynamic filter pushdown for hash joins (`lineitem_sf1`, 6M Rows)
 // ============================================================================
 
-#[derive(Clone, Debug)]
-struct VortexOrderkeyZoneSource {
-    rows: u64,
-    min: Option<Scalar>,
-    max: Option<Scalar>,
+/// One publication after the first batch. The occupied cell is the generation.
+#[derive(Debug, Default)]
+struct BenchDynamicBounds(OnceLock<scandal::plan::Expression>);
+
+impl std::fmt::Display for BenchDynamicBounds {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("bench_dynamic_bounds")
+    }
 }
 
-impl ZoneSource for VortexOrderkeyZoneSource {
-    fn zone_bounds(&self) -> ZoneBounds {
-        ZoneBounds::Fixed {
-            rows_per_zone: self.rows.max(1),
-            row_count: self.rows,
-        }
+impl DynamicExpressionSource for BenchDynamicBounds {
+    fn generation(&self) -> u64 {
+        u64::from(self.0.get().is_some())
     }
 
-    fn bind_zone_stat(
-        &self,
-        input: &BoundExpression,
-        agg: &AggregateFnRef,
-        stat_dtype: &DType,
-        _io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, vortex::error::VortexResult<Option<ArrayRef>>> {
-        let bounds = self.zone_bounds();
-        let col_dt = input.dtype().clone();
-        let agg = agg.clone();
-        let stat_dt = stat_dtype.clone();
-        let zones =
-            if FieldMaskOps::pure_field_path(input) == Some(FieldPath::from_name("l_orderkey")) {
-                vec![Some(ZoneStats {
-                    min: self.min.clone(),
-                    max: self.max.clone(),
-                    null_count: (self.min.is_some() && self.max.is_some()).then_some(0),
-                    nan_count: None,
-                    is_exact: true,
-                })]
-            } else {
-                vec![None]
-            };
-        Box::pin(
-            async move { ZoneStats::bind_stat_array(&zones, &bounds, &col_dt, &agg, &stat_dt) },
-        )
-    }
-
-    fn eval_aggregate(
-        &self,
-        req: &AggRequest,
-        live_zones: &ZoneSelection,
-        _io: &mut IoCx<'_>,
-    ) -> BoxFuture<'_, vortex::error::VortexResult<Vec<Option<vortex::scalar::Scalar>>>> {
-        if live_zones.selected_count() == 0 {
-            return Box::pin(async { Ok(Vec::new()) });
-        }
-        let partial = if req.is_row_count() {
-            Some(vortex::scalar::Scalar::from(self.rows))
-        } else if req.top_field_id() == Some(FieldId(0)) {
-            if req.func.is::<Min>() {
-                self.min.clone()
-            } else if req.func.is::<Max>() {
-                self.max.clone()
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        Box::pin(async move { Ok(vec![partial]) })
+    fn current(&self, scope: &DType) -> vortex::error::VortexResult<BoundExpression> {
+        self.0
+            .get()
+            .cloned()
+            .unwrap_or_else(|| lit(true))
+            .bind(scope)
     }
 }
 
 struct HashJoinSpec {
     label: &'static str,
-    #[allow(dead_code)]
-    build_keys: Vec<i64>,
-    build_set: FxHashSet<i64>,
+    build_set: Arc<FxHashSet<i64>>,
     min_key: i64,
     max_key: i64,
     expected_rows: usize,
@@ -722,9 +669,7 @@ struct HashJoinSpec {
 
 fn build_hash_join_specs() -> Vec<HashJoinSpec> {
     // Sorted `l_orderkey = row * 10` for `row in 0..6_000_000`.
-    // Build keys live in the second half (`row >= 3_000_000`) with stride `2` inside `[base .. base + 2*N)`,
-    // so `publish_bounds` prunes all out-of-range zones in 0 I/O AND `publish_bloom` filters the 50%
-    // non-matching odd-stride rows inside surviving zones before payload decode!
+    // The exact join still tests membership inside the published range.
     let configs = [
         ("0.1% (6K)", 6_000usize, 3_500_000u64),
         ("1.0% (60K)", 60_000usize, 3_200_000u64),
@@ -746,8 +691,7 @@ fn build_hash_join_specs() -> Vec<HashJoinSpec> {
         let max_key = keys[keys.len() - 1];
         specs.push(HashJoinSpec {
             label,
-            build_keys: keys,
-            build_set: set,
+            build_set: Arc::new(set),
             min_key,
             max_key,
             expected_rows: count,
@@ -868,7 +812,7 @@ fn run_dynamic_filter_suite(
     iters: usize,
 ) -> BenchResult {
     println!(
-        "\n=== Wave 5 Suite 2: Mid-Scan dynamic filter pushdown for hash joins (`lineitem_sf1`, 6,000,000 Rows, 8T) ==="
+        "\n=== Wave 5 Suite 2: Mid-Scan dynamic filter pushdown for hash joins (`lineitem_sf1`, 6,000,000 Rows, 8 workers) ==="
     );
     let (pq_path, vx_path) = ensure_sorted_orderkey_dataset(cache_dir, vx_session)?;
     let abs_vx = std::fs::canonicalize(&vx_path)?;
@@ -887,50 +831,33 @@ fn run_dynamic_filter_suite(
     println!("{}", "-".repeat(98));
 
     for &(fmt_lbl, is_vortex) in &[("vortex", true), ("parquet", false)] {
-        for &(store_lbl, is_cloud) in &[("nvme_8T", false), ("s3_30ms_8T", true)] {
-            // 1. Unpruned scan baseline (same HashJoin probe on emitted batches, dynamic filter NOT published).
-            let (base_ms, base_gets, base_bytes, _) = rt.block_on(bench_dynamic_filter_case(
-                if is_vortex { vx_session } else { pq_session },
-                local,
-                if is_vortex { &abs_vx } else { &abs_pq },
-                if is_vortex { &vx_obj } else { &pq_obj },
-                if is_vortex { vx_len } else { pq_len },
-                is_vortex,
-                is_cloud,
-                &specs[0],
-                false,
-                iters,
-            ))?;
-            println!(
-                "{:<8} | {:<11} | {:<11} | {:>8.2} | {:>8} | {:>5} | {:>10} | {:>16}",
-                fmt_lbl,
-                "no_dyn_flt",
-                store_lbl,
-                base_ms,
-                specs[0].expected_rows,
-                base_gets,
-                base_bytes,
-                0
-            );
-
-            // 2. Mid-scan `publish_bounds` + `publish_bloom` right after Batch #0 arrives!
+        for &(store_lbl, is_cloud) in &[("nvme_8W", false), ("s3_30ms_8W", true)] {
             for sp in &specs {
-                let (ms, gets, bytes, dyn_pruned) = rt.block_on(bench_dynamic_filter_case(
-                    if is_vortex { vx_session } else { pq_session },
-                    local,
-                    if is_vortex { &abs_vx } else { &abs_pq },
-                    if is_vortex { &vx_obj } else { &pq_obj },
-                    if is_vortex { vx_len } else { pq_len },
-                    is_vortex,
-                    is_cloud,
-                    sp,
-                    true,
-                    iters,
-                ))?;
-                println!(
-                    "{:<8} | {:<11} | {:<11} | {:>8.2} | {:>8} | {:>5} | {:>10} | {:>16}",
-                    fmt_lbl, sp.label, store_lbl, ms, sp.expected_rows, gets, bytes, dyn_pruned
-                );
+                for publish in [false, true] {
+                    let (ms, gets, bytes, dyn_pruned) = rt.block_on(bench_dynamic_filter_case(
+                        if is_vortex { vx_session } else { pq_session },
+                        local,
+                        if is_vortex { &abs_vx } else { &abs_pq },
+                        if is_vortex { &vx_obj } else { &pq_obj },
+                        if is_vortex { vx_len } else { pq_len },
+                        is_vortex,
+                        is_cloud,
+                        sp,
+                        publish,
+                        iters,
+                    ))?;
+                    println!(
+                        "{:<8} | {:<11} | {:<11} | {:>8.2} | {:>8} | {:>5} | {:>10} | {:>16}",
+                        fmt_lbl,
+                        if publish { sp.label } else { "no_dyn_flt" },
+                        store_lbl,
+                        ms,
+                        sp.expected_rows,
+                        gets,
+                        bytes,
+                        dyn_pruned
+                    );
+                }
             }
         }
         println!("{}", "-".repeat(98));
@@ -952,6 +879,7 @@ async fn bench_dynamic_filter_case(
     publish_dynamic: bool,
     iters: usize,
 ) -> BenchResult<(f64, u64, u64, u64)> {
+    const WORKERS: usize = 8;
     let proj_mask = ColMask::from_indices(vec![FieldId(0), FieldId(1), FieldId(3)]);
     let mut samples = Vec::with_capacity(iters);
 
@@ -967,20 +895,7 @@ async fn bench_dynamic_filter_case(
             },
             None,
         ));
-        let coalesce = if is_cloud {
-            if publish_dynamic {
-                let gap = if spec.expected_rows >= 100_000 {
-                    256 * 1024
-                } else {
-                    64 * 1024
-                };
-                Some(CoalesceConfig::new(gap, 4 * 1024 * 1024))
-            } else {
-                Some(CoalesceConfig::object_storage())
-            }
-        } else {
-            None
-        };
+        let coalesce = is_cloud.then(CoalesceConfig::object_storage);
         let obj_id = scheduler.register(
             ObjectSpec::new(
                 ObjectIdentity::unique(obj_path.as_ref()),
@@ -1012,169 +927,89 @@ async fn bench_dynamic_filter_case(
             None => Arc::clone(&nvme_drv) as _,
         };
 
-        let plan = if is_vortex {
-            open_vortex_zoned_plan_sans_io(session, &scheduler, host_drv.as_ref(), obj_id, is_cloud)
-                .await?
+        let dyn_handle = Arc::new(BenchDynamicBounds::default());
+        let format: &dyn FileFormat = if is_vortex {
+            &VortexFormat::new(session.clone())
         } else {
+            &ParquetFormat::new(session.clone())
+        };
+        let object = scheduler
+            .object_spec(obj_id)
+            .ok_or("missing benchmark object")?;
+        let node = {
             let scope = scheduler.scope();
             let mut sess = scope.session();
-            let format = ParquetFormat::new(session.clone());
-            let requirements = ScanRequirements {
-                dynamic_zone_cols: if publish_dynamic {
-                    vec![FieldId(0)]
-                } else {
-                    Vec::new()
-                },
-                ..ScanRequirements::default()
-            };
-            let mut fut = Box::pin(async {
-                let mut node_io = IoCx::new(&scope, &mut sess);
-                open_projected(
-                    session,
-                    &format,
-                    obj_id,
-                    &proj_mask,
-                    requirements,
-                    morsels_of(100_000),
-                    &mut node_io,
-                )
-                .await
-            });
-            drive_host_driver_future(fut.as_mut(), &scheduler, host_drv.as_ref())
-                .await?
-                .0
+            let mut io = IoCx::new(&scope, &mut sess);
+            let mut open = format.open(&object, &mut io);
+            drive_host_driver_future(open.as_mut(), &scheduler, host_drv.as_ref()).await?
         };
-
-        // On unpruned S3 baseline, announce full plan reads so unpruned full scan gets optimal 1-wave S3 coalescing!
-        let stage_scope = scheduler.scope();
-        let mut stage_sess = stage_scope.session();
-        if is_cloud && !publish_dynamic {
-            let mut reqs = Vec::new();
-            collect_leaf_requests(&plan, &proj_mask, &mut reqs)?;
-            for r in reqs {
-                let _ = stage_sess.submit(r.target, IoIntent::Hint(ReadHint::Announce));
-            }
-            stage_scope.flush(&mut stage_sess);
-        }
-
-        #[derive(Debug)]
-        struct BenchDynamicBounds {
-            generation: AtomicU64,
-            expr: RwLock<scandal::plan::Expression>,
-        }
-        impl std::fmt::Display for BenchDynamicBounds {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                write!(f, "bench_dynamic_bounds")
-            }
-        }
-        impl DynamicExpressionSource for BenchDynamicBounds {
-            fn generation(&self) -> u64 {
-                self.generation.load(Ordering::Acquire)
-            }
-            fn current(&self, scope: &DType) -> vortex::error::VortexResult<BoundExpression> {
-                self.expr.read().clone().bind(scope)
-            }
-        }
-        impl BenchDynamicBounds {
-            fn new() -> Arc<Self> {
-                Arc::new(Self {
-                    generation: AtomicU64::new(0),
-                    expr: RwLock::new(lit(true)),
-                })
-            }
-            fn publish_bounds(&self, lo: i64, hi: i64) {
-                *self.expr.write() = and(
-                    gt_eq(get_item("0", root()), lit(lo)),
-                    lt_eq(get_item("0", root()), lit(hi)),
-                );
-                self.generation.fetch_add(1, Ordering::AcqRel);
-            }
-        }
-
-        let dyn_handle = BenchDynamicBounds::new();
-        let dyn_filter = if publish_dynamic {
+        let filter = if publish_dynamic {
             Some(DynamicExpression.try_new_bound_expr(
                 DynamicExpressionOptions::new(
                     Arc::clone(&dyn_handle) as Arc<dyn DynamicExpressionSource>
                 ),
-                [col("l_orderkey").bind(plan.dtype())?],
+                [col("l_orderkey").bind(node.dtype())?],
             )?)
         } else {
             None
         };
-        let request = ScanRequest::project_columns(plan.dtype(), dyn_filter, proj_mask.clone())?;
+        let mut request = ScanRequest::project_columns(node.dtype(), filter, proj_mask.clone())?;
+        request.requirements.dynamic_zone_cols = request.dynamic_filter_columns();
         let scan = Arc::new(
             Scan::builder_with_scheduler(
-                plan,
+                Arc::new(Plan::Lazy(node)),
                 request,
                 Arc::clone(&scheduler),
                 ScanOrder::Unordered,
             )?
+            .with_expected_workers(WORKERS)
             .with_session(session.clone())
             .start(),
         );
-        let published = Arc::new(AtomicBool::new(false));
         let min_k = spec.min_key;
         let max_k = spec.max_key;
 
-        let mut joined_rows = 0usize;
-        let mut joined_sum = 0u128;
-        if is_cloud {
-            let s3_workers = if is_vortex && publish_dynamic { 64 } else { 8 };
-            let mut stream =
-                RecordBatchStream::new(Arc::clone(&scan), s3_workers, Arc::clone(&host_drv));
-            while let Some(item) = stream.next().await {
-                let rb = item?;
-                if publish_dynamic && !published.swap(true, Ordering::AcqRel) {
-                    dyn_handle.publish_bounds(min_k, max_k);
-                }
-                let Some(k_col) = rb.column(0).as_any().downcast_ref::<Int64Array>() else {
-                    return Err("expected Int64 l_orderkey column".into());
-                };
-                for &k in k_col.values() {
-                    if spec.build_set.contains(&k) {
-                        joined_rows += 1;
-                        joined_sum += u128::try_from(k).unwrap_or(0);
+        let pump = SharedIoPump::new(Arc::clone(&scheduler), host_drv);
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..WORKERS {
+            let mut stream = PartitionStream::new(Arc::clone(&scan), Arc::clone(&pump));
+            let bounds = Arc::clone(&dyn_handle);
+            let keys = Arc::clone(&spec.build_set);
+            tasks.spawn(async move {
+                let mut rows = 0usize;
+                let mut sum = 0u128;
+                while let Some(item) = stream.next().await {
+                    let batch = item?;
+                    if publish_dynamic {
+                        bounds.0.get_or_init(|| {
+                            and(
+                                gt_eq(get_item("0", root()), lit(min_k)),
+                                lt_eq(get_item("0", root()), lit(max_k)),
+                            )
+                        });
                     }
-                }
-            }
-        } else {
-            let mut join_handles = Vec::with_capacity(8);
-            for _ in 0..8 {
-                let scan_p = Arc::clone(&scan);
-                let drv_p = Arc::clone(&host_drv);
-                let dyn_p = Arc::clone(&dyn_handle);
-                let pub_p = Arc::clone(&published);
-                join_handles.push(tokio::spawn(async move {
-                    let mut stream = RecordBatchStream::new(scan_p, 1, drv_p);
-                    let mut batches = Vec::new();
-                    while let Some(item) = stream.next().await {
-                        let rb = item?;
-                        if publish_dynamic && !pub_p.swap(true, Ordering::AcqRel) {
-                            dyn_p.publish_bounds(min_k, max_k);
-                        }
-                        batches.push(rb);
-                    }
-                    Ok::<Vec<RecordBatch>, vortex::error::VortexError>(batches)
-                }));
-            }
-            for jh in join_handles {
-                let batches = jh.await??;
-                for rb in batches {
-                    let Some(k_col) = rb.column(0).as_any().downcast_ref::<Int64Array>() else {
-                        return Err("expected Int64 l_orderkey column".into());
-                    };
-                    for &k in k_col.values() {
-                        if spec.build_set.contains(&k) {
-                            joined_rows += 1;
-                            joined_sum += u128::try_from(k).unwrap_or(0);
+                    let column = batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .ok_or("expected Int64 l_orderkey column")?;
+                    for &key in column.values() {
+                        if keys.contains(&key) {
+                            rows += 1;
+                            sum += u128::try_from(key)?;
                         }
                     }
                 }
-            }
+                BenchResult::Ok((rows, sum))
+            });
         }
-        drop(stage_scope);
-
+        let mut joined_rows = 0;
+        let mut joined_sum = 0;
+        while let Some(result) = tasks.join_next().await {
+            let (rows, sum) = result??;
+            joined_rows += rows;
+            joined_sum += sum;
+        }
         if joined_rows != spec.expected_rows || joined_sum != spec.expected_sum {
             return Err(format!(
                 "DynamicFilter HashJoin parity failure ({} / {}): rows={joined_rows} (exp {}), sum={joined_sum} (exp {})",
@@ -1199,110 +1034,6 @@ async fn bench_dynamic_filter_case(
 
     samples.sort_by(|a, b| a.0.total_cmp(&b.0));
     Ok(samples[samples.len() / 2])
-}
-
-async fn open_vortex_zoned_plan_sans_io(
-    session: &VortexSession,
-    scheduler: &Arc<IoScheduler>,
-    driver: &dyn HostIoDriver,
-    obj_id: ObjectId,
-    is_cloud: bool,
-) -> BenchResult<Arc<Plan>> {
-    let scope = scheduler.scope();
-    let mut sess = scope.session();
-    let spec = scheduler
-        .object_spec(obj_id)
-        .ok_or("vortex file is not registered")?;
-    let mut open_fut = Box::pin(async {
-        let mut node_io = IoCx::new(&scope, &mut sess);
-        let node = VortexFileNode::open(&spec, session.clone(), &mut node_io).await?;
-        let request = ScanRequest::project_columns(node.dtype(), None, ColMask::all())?
-            .with_hints(morsels_of(if is_cloud { 65_536 } else { 8_192 }))
-            .for_expansion(session);
-        let plan = node.expand(&request, &mut node_io).await?;
-        Ok::<_, vortex::error::VortexError>((node.footer().clone(), plan))
-    });
-    let (footer, raw_plan) = drive_host_driver_future(open_fut.as_mut(), scheduler, driver).await?;
-
-    let mut z_sess = scope.session();
-    let Some(pending_zone_read) = VortexKeySpans::start_load(
-        &footer,
-        FieldId(0),
-        obj_id,
-        session,
-        &mut IoCx::new(&scope, &mut z_sess),
-    )?
-    else {
-        return Ok(raw_plan);
-    };
-    let handle = loop {
-        match pending_zone_read.batch.poll() {
-            ReadBatchStep::Ready(res) => {
-                let mut hs = res.map_err(|e| format!("{e}"))?;
-                break hs.pop().ok_or("missing vortex zone stats handle")?;
-            }
-            ReadBatchStep::Blocked(_) => {
-                let _ = driver.drive_async(scheduler, 64).await;
-            }
-        }
-    };
-    let Some(spans) = VortexKeySpans::decode_spans::<i64>(
-        &pending_zone_read,
-        handle,
-        SortOrder::ascending_sql(),
-    )?
-    else {
-        return Ok(raw_plan);
-    };
-
-    let base = match raw_plan.as_ref() {
-        Plan::Zoned { data, .. } | Plan::Indexed { data, .. } => data,
-        _ => &raw_plan,
-    };
-    if let Plan::Concat(scandal::plan::PartitionSequence::Stored(children)) = base.as_ref() {
-        let mut zoned_children = Vec::with_capacity(children.len());
-        let mut row_pos = 0u64;
-        for child in children {
-            let c_len = child.row_domain().estimated_rows();
-            let c_end = row_pos + c_len;
-            let mut lo_opt: Option<i64> = None;
-            let mut hi_opt: Option<i64> = None;
-            let mut all_bounded = true;
-            let mut touched = false;
-            for (r, sp) in &spans {
-                if r.end > row_pos && r.start < c_end {
-                    touched = true;
-                    match sp {
-                        ZoneKeySpan::Bounded { min, max, .. } => {
-                            lo_opt = Some(lo_opt.map_or(*min, |cur| cur.min(*min)));
-                            hi_opt = Some(hi_opt.map_or(*max, |cur| cur.max(*max)));
-                        }
-                        ZoneKeySpan::NullOnly => all_bounded = false,
-                    }
-                }
-            }
-            let (min, max) = if touched && all_bounded {
-                (lo_opt.map(Scalar::from), hi_opt.map(Scalar::from))
-            } else {
-                (None, None)
-            };
-            zoned_children.push(Arc::new(Plan::zoned(
-                Arc::clone(child),
-                Arc::new(VortexOrderkeyZoneSource {
-                    rows: c_len,
-                    min,
-                    max,
-                }),
-            )));
-            row_pos = c_end;
-        }
-        return Ok(Plan::try_from_partitions(
-            children.dtype().clone(),
-            zoned_children,
-        )?);
-    }
-
-    Ok(raw_plan)
 }
 
 // ============================================================================
@@ -1560,7 +1291,7 @@ async fn bench_row_limit_case(
 
 async fn poll_once<F, T>(mut fut: std::pin::Pin<&mut F>) -> Option<T>
 where
-    F: std::future::Future<Output = T>,
+    F: std::future::Future<Output = T> + ?Sized,
 {
     poll_fn(|cx| match fut.as_mut().poll(cx) {
         Poll::Ready(v) => Poll::Ready(Some(v)),
@@ -1593,7 +1324,7 @@ async fn drive_host_driver_future<F, T>(
     driver: &dyn HostIoDriver,
 ) -> vortex::error::VortexResult<T>
 where
-    F: std::future::Future<Output = vortex::error::VortexResult<T>>,
+    F: std::future::Future<Output = vortex::error::VortexResult<T>> + ?Sized,
 {
     loop {
         if let Some(res) = poll_once(fut.as_mut()).await {
