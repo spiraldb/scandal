@@ -37,6 +37,8 @@ pub struct ScandalTableConfig {
     /// Optional explicit `IoScheduler` bandwidth-delay-product and concurrency limits (`None`
     /// auto-selects based on local vs remote storage).
     pub io_limits: Option<IoLimits>,
+    /// Evaluate supported computed projections inside the scan (default true).
+    pub projection_pushdown: bool,
     /// Optional intra-file morsel row target (`None` uses format/storage-appropriate defaults).
     pub target_morsel_rows: Option<u64>,
     /// Optional explicit Arrow table schema override (e.g. preserving `Utf8` vs `Utf8View`).
@@ -70,6 +72,7 @@ impl Default for ScandalTableConfig {
             segment_budget_bytes: None,
             coalesce: None,
             io_limits: None,
+            projection_pushdown: true,
             target_morsel_rows: None,
             arrow_schema: None,
             vortex_session: None,
@@ -111,6 +114,14 @@ impl ScandalTableConfig {
     #[must_use]
     pub const fn with_io_limits(mut self, limits: IoLimits) -> Self {
         self.io_limits = Some(limits);
+        self
+    }
+
+    /// Disable for debugging to evaluate computed projections in DataFusion
+    /// while retaining scan column pruning. Enabled by default.
+    #[must_use]
+    pub fn with_projection_pushdown(mut self, enabled: bool) -> Self {
+        self.projection_pushdown = enabled;
         self
     }
 

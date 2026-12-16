@@ -19,6 +19,9 @@ use datafusion::physical_plan::filter_pushdown::{
     PushedDown,
 };
 use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
+use datafusion::physical_plan::projection::{
+    EmbeddedProjection, ProjectionExec, try_embed_projection,
+};
 use datafusion::physical_plan::statistics::StatisticsArgs;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use rustc_hash::FxHashMap;
@@ -49,6 +52,7 @@ use crate::provider::{
 pub mod arrow_stream;
 pub(crate) mod execution;
 mod opened_plan;
+mod project;
 mod shared;
 mod stream;
 #[cfg(test)]
@@ -56,6 +60,7 @@ mod tests;
 mod traversal;
 
 use opened_plan::OpenedPlan;
+pub(crate) use project::ScandalProjectExec;
 pub use shared::ScandalExecTelemetry;
 pub(crate) use shared::{ScanStreams, SharedScanState};
 pub(crate) use stream::reconcile_batch;
@@ -854,6 +859,25 @@ impl DisplayAs for ScandalExec {
     }
 }
 
+impl EmbeddedProjection for ScandalExec {
+    fn with_projection(&self, projection: Option<Vec<usize>>) -> DFResult<Self> {
+        let Some(slots) = projection else {
+            return Ok(self.fresh_clone());
+        };
+        // The planner selects slots of the current output, while the scan
+        // needs ordinals of the underlying table.
+        let columns = slots
+            .into_iter()
+            .map(|slot| {
+                self.projection.get(slot).copied().ok_or_else(|| {
+                    DataFusionError::Plan(format!("Invalid scan projection slot {slot}"))
+                })
+            })
+            .collect::<DFResult<_>>()?;
+        self.clone_with_projection_and_row_address(columns, false)
+    }
+}
+
 impl ExecutionPlan for ScandalExec {
     fn name(&self) -> &'static str {
         "ScandalExec"
@@ -921,6 +945,35 @@ impl ExecutionPlan for ScandalExec {
         copy.output_partitions = next_p;
         copy.cache = Arc::new(build_plan_properties(&copy.projected_schema, next_p));
         Ok(Some(Arc::new(copy)))
+    }
+
+    fn try_swapping_with_projection(
+        &self,
+        projection: &ProjectionExec,
+    ) -> DFResult<Option<Arc<dyn ExecutionPlan>>> {
+        // Static predicates use table ordinals, so a filter-only column can
+        // stay in the scan without being exported to Arrow. Live filters
+        // and specialized outputs may still depend on the original slots.
+        if self.with_row_address
+            || self.nested_field_masks.is_some()
+            || !self.dynamic_filters.is_empty()
+        {
+            return Ok(None);
+        }
+        // DataFusion remaps aliases and computed expressions above the
+        // narrowed scan, removing the projection when it becomes identity.
+        let narrowed = try_embed_projection(projection, self)?
+            .filter(|plan| plan.schema() == projection.schema());
+        let remaining = match &narrowed {
+            Some(plan) => plan.downcast_ref::<ProjectionExec>(),
+            None => Some(projection),
+        };
+        if let Some(proj) = remaining
+            && let Some(exec) = ScandalProjectExec::try_new(proj)?
+        {
+            return Ok(Some(Arc::new(exec)));
+        }
+        Ok(narrowed)
     }
 
     fn with_fetch(&self, limit: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {
