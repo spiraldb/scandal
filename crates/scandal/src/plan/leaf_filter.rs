@@ -2,12 +2,14 @@
 
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
+use vortex_array::scalar_fn::builtin::compare::Compare;
 use vortex_array::scalar_fn::builtin::get_item::GetItem;
+use vortex_array::scalar_fn::builtin::is_not_null::IsNotNull;
 use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_array::scalar_fn::builtin::not::Not;
-use vortex_array::scalar_fn::builtin::operators::{Compare, CompareOperator};
+use vortex_array::scalar_fn::builtin::operators::{CompareMode as ScalarCompareMode, CompareOperator};
 use vortex_array::scalar_fn::builtin::root::Root;
-use vortex_functions::between::Between;
+use vortex_functions::between::{Between, StrictComparison};
 use vortex_functions::is_null::IsNull;
 
 /// A simple single-column predicate extracted from a [`BoundExpression`].
@@ -36,7 +38,7 @@ fn is_single_column_target(expr: &BoundExpression) -> bool {
         return true;
     }
     if expr.is::<GetItem>() && expr.children().len() == 1 {
-        return is_single_column_target(expr.child(0));
+        return expr.child(0).is::<Root>();
     }
     false
 }
@@ -62,6 +64,13 @@ pub fn match_leaf_filter_predicate(expr: &BoundExpression) -> Option<LeafFilterP
         return Some(LeafFilterPredicate::IsNull);
     }
 
+    if expr.is::<IsNotNull>()
+        && expr.children().len() == 1
+        && is_single_column_target(expr.child(0))
+    {
+        return Some(LeafFilterPredicate::IsNotNull);
+    }
+
     if expr.is::<Not>() && expr.children().len() == 1 {
         let inner = expr.child(0);
         if inner.is::<IsNull>()
@@ -75,13 +84,16 @@ pub fn match_leaf_filter_predicate(expr: &BoundExpression) -> Option<LeafFilterP
     if let Some(opts) = expr.as_opt::<Compare>()
         && expr.children().len() == 2
     {
+        if matches!(opts.mode(), ScalarCompareMode::TotalOrder) {
+            return None;
+        }
         let lhs = expr.child(0);
         let rhs = expr.child(1);
         if is_single_column_target(lhs)
             && let Some(lit) = rhs.as_opt::<Literal>()
         {
             return Some(LeafFilterPredicate::Compare {
-                op: opts.operator,
+                op: opts.operator(),
                 literal: lit.clone(),
             });
         }
@@ -89,7 +101,7 @@ pub fn match_leaf_filter_predicate(expr: &BoundExpression) -> Option<LeafFilterP
             && let Some(lit) = lhs.as_opt::<Literal>()
         {
             return Some(LeafFilterPredicate::Compare {
-                op: flip_compare_operator(opts.operator),
+                op: flip_compare_operator(opts.operator()),
                 literal: lit.clone(),
             });
         }
@@ -103,11 +115,113 @@ pub fn match_leaf_filter_predicate(expr: &BoundExpression) -> Option<LeafFilterP
     {
         return Some(LeafFilterPredicate::Between {
             low: low.clone(),
-            low_strict: opts.lower_strict.is_strict(),
+            low_strict: matches!(opts.lower_strict, StrictComparison::Strict),
             high: high.clone(),
-            high_strict: opts.upper_strict.is_strict(),
+            high_strict: matches!(opts.upper_strict, StrictComparison::Strict),
         });
     }
 
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
+    use vortex_expr::{and, between, bound, col, gt, is_not_null, is_null, lit, lt, not, root};
+
+    fn test_struct_dtype() -> DType {
+        DType::Struct(
+            StructFields::new(
+                FieldNames::from(["a", "b"]),
+                vec![
+                    DType::Primitive(PType::I32, Nullability::Nullable),
+                    DType::Struct(
+                        StructFields::new(
+                            FieldNames::from(["c"]),
+                            vec![DType::Primitive(PType::I32, Nullability::Nullable)],
+                        ),
+                        Nullability::NonNullable,
+                    ),
+                ],
+            ),
+            Nullability::NonNullable,
+        )
+    }
+
+    #[test]
+    fn matches_compare_and_flipped_compare() {
+        let dt = test_struct_dtype();
+        let e1 = bound(&gt(col("a"), lit(10i32)), &dt).unwrap();
+        assert!(matches!(
+            match_leaf_filter_predicate(&e1),
+            Some(LeafFilterPredicate::Compare {
+                op: CompareOperator::Gt,
+                ..
+            })
+        ));
+
+        let e2 = bound(&lt(lit(10i32), col("a")), &dt).unwrap();
+        assert!(matches!(
+            match_leaf_filter_predicate(&e2),
+            Some(LeafFilterPredicate::Compare {
+                op: CompareOperator::Gt,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn matches_null_checks_and_between() {
+        let dt = DType::Primitive(PType::I32, Nullability::Nullable);
+        let e_null = bound(&is_null(root()), &dt).unwrap();
+        assert!(matches!(
+            match_leaf_filter_predicate(&e_null),
+            Some(LeafFilterPredicate::IsNull)
+        ));
+
+        let e_not_null = bound(&is_not_null(root()), &dt).unwrap();
+        assert!(matches!(
+            match_leaf_filter_predicate(&e_not_null),
+            Some(LeafFilterPredicate::IsNotNull)
+        ));
+
+        let e_not_is_null = bound(&not(is_null(root())), &dt).unwrap();
+        assert!(matches!(
+            match_leaf_filter_predicate(&e_not_is_null),
+            Some(LeafFilterPredicate::IsNotNull)
+        ));
+
+        let e_between = bound(
+            &between(
+                root(),
+                lit(1i32),
+                lit(5i32),
+                vortex_functions::between::BetweenOptions {
+                    lower_strict: StrictComparison::NonStrict,
+                    upper_strict: StrictComparison::Strict,
+                },
+            ),
+            &dt,
+        )
+        .unwrap();
+        assert!(matches!(
+            match_leaf_filter_predicate(&e_between),
+            Some(LeafFilterPredicate::Between {
+                low_strict: false,
+                high_strict: true,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn rejects_nested_and_compound_expressions() {
+        let dt = test_struct_dtype();
+        let nested = bound(&gt(vortex_expr::get_item("c", col("b")), lit(1i32)), &dt).unwrap();
+        assert!(match_leaf_filter_predicate(&nested).is_none());
+
+        let compound = bound(&and(gt(col("a"), lit(1i32)), lt(col("a"), lit(5i32))), &dt).unwrap();
+        assert!(match_leaf_filter_predicate(&compound).is_none());
+    }
 }

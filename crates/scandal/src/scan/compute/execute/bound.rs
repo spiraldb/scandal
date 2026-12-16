@@ -213,13 +213,16 @@ impl BoundFilterInputs {
         };
 
         if !is_partial
+            && is_struct_root
+            && root_validity_plan.is_none()
             && filter_fields.len() == 1
             && let BoundFilterField {
                 id,
-                plan: Plan::Leaf(leaf),
+                plan: child,
                 masks: child_masks,
                 ..
             } = &filter_fields[0]
+            && let Plan::Leaf(leaf) = child.as_ref()
             && child_masks.iter().any(FieldMask::matches_all)
         {
             let live = LiveInputs::new(
@@ -230,23 +233,42 @@ impl BoundFilterInputs {
                 &execution.morsel.plan,
             );
             let slot = program.slot_for_field_ordinal(*id);
-            if !live.field(*id)
-                && execution
-                    .decode_cache
-                    .col_cache
-                    .get_or_materialize(slot, active_rows)?
-                    .is_none()
-            {
+            if !live.field(*id) && !execution.decode_cache.col_cache.has(slot, active_rows) {
                 let mut decode_cx = DecodeContext::new(
                     snapshot.bindings.canonical_slots,
                     &mut execution.decode_cache.col_cache,
                 );
-                if let Some(res) =
-                    leaf.eval_filter(active_rows, &conjunct.eval, buffers, &mut decode_cx)
+                let pred_expr = conjunct
+                    .single_col_expr
+                    .as_ref()
+                    .filter(|(col_id, _)| *col_id == *id)
+                    .map_or(&conjunct.eval, |(_, e)| e);
+                if let Some(res) = leaf.eval_filter(active_rows, pred_expr, buffers, &mut decode_cx)
                 {
                     let survived = res?;
-                    *active_rows = survived;
-                    return Ok(!active_rows.is_empty());
+                    snapshot.observe_exact(execution, c_idx, active_rows.len(), survived.len());
+                    if survived.is_empty() {
+                        *active_rows = survived;
+                        return Ok(false);
+                    }
+                    if survived.len() < active_rows.len() {
+                        let prev_rows = std::mem::replace(active_rows, survived);
+                        if execution.decode_cache.col_cache.has_narrowable_entries() {
+                            let rel_mask = subset_positional_mask(active_rows, &prev_rows);
+                            execution.decode_cache.col_cache.narrow_rows_live(
+                                &prev_rows,
+                                active_rows,
+                                &rel_mask,
+                                |s| live.slot(s),
+                            );
+                        } else {
+                            execution
+                                .decode_cache
+                                .col_cache
+                                .retain_live(|s| live.slot(s));
+                        }
+                    }
+                    return Ok(true);
                 }
             }
         }
