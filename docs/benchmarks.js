@@ -20,108 +20,90 @@
   }
   const patterns = ["Full scan", "Filtered scan", "LIMIT 1,024"];
   const ms = value => value === null ? "—" : value.toFixed(value < 10 ? 3 : 2);
-  const axes = {
-    host: { df: "DataFusion", duck: "DuckDB" },
-    format: { pq: "Parquet", vx: "Vortex" },
-    suite: { tpch: "TPC-H", cb: "ClickBench" },
-  };
+  const readers = [
+    { id: "df-pq", host: "DataFusion", format: "Parquet" },
+    { id: "df-vx", host: "DataFusion", format: "Vortex" },
+    { id: "duck-pq", host: "DuckDB", format: "Parquet" },
+    { id: "duck-vx", host: "DuckDB", format: "Vortex" },
+  ];
 
-  function comparison(name, render, withSuite = false) {
-    const figure = document.querySelector("[data-" + name + "]");
-    if (!figure) return;
-    const controls = document.createElement("div");
-    controls.className = "filters";
-    const body = document.createElement("div");
-    const state = {};
-    function refresh() {
-      const baseline = state.format === "pq" ? "Native Parquet" : "Vortex v1";
-      body.innerHTML = render(state, baseline);
+  // All sections use the same column order. Narrow screens repeat the labels per row.
+  function matrix(title, column, labels, render) {
+    return `<table class="matrix"><caption>${title}</caption>
+      <thead><tr><th scope="col">${column}</th>${readers.map(({host, format}) =>
+        `<th scope="col"><span>${host}</span>${format}</th>`).join("")}</tr></thead>
+      <tbody>${labels.map((label, i) =>
+        `<tr><th scope="row">${label}</th>${readers.map(({id, host, format}) =>
+          `<td><span class="cell-heading" aria-hidden="true">${host} · ${format}</span>${render(id, i)}</td>`
+        ).join("")}</tr>`
+      ).join("")}</tbody></table>`;
+  }
+
+  const legend = `<div class="legend"><span class="base">Native Parquet or Vortex v1</span>
+    <span class="scan">ScanDAL</span><span>Median time (ms) · Lower is better</span></div>`;
+
+  function bars(rows, index) {
+    const maximum = Math.max(...rows.flat());
+    return rows[index].map((value, j) => `<div class="timing ${j ? "scan" : "base"}">
+      <span class="sr-only">${j ? "ScanDAL" : "Baseline"}</span>
+      <span class="track">${value === null ? "" : `<span style="width:${100 * value / maximum}%"></span>`}</span>
+      <span class="value">${ms(value)}</span></div>`).join("");
+  }
+
+  const taxiFigure = document.querySelector("[data-taxi]");
+  if (taxiFigure) {
+    taxiFigure.innerHTML = legend
+      + matrix("Local files", "Workload", patterns, (id, i) => bars(taxi[id].local, i))
+      + matrix("Amazon S3", "Workload", patterns, (id, i) => bars(taxi[id].s3, i))
+      + `<p class="chart-key">Bars share a scale down each column within a storage backend. A dash marks an unavailable baseline.</p>`;
+    if (document.body.dataset.site === "benchmarks") {
+      const downloads = ["dense", "selective", "limit"].map((query, index) =>
+        `<tr><th scope="row">${patterns[index]}</th>
+        ${["DF", "DuckDB"].map(host => `<td>${["local", "s3"].map(store =>
+          `<a download href="${records.taxi.directory}/${files[[store, query, host].join("/")]}">${store === "local" ? "Local" : "S3"}</a>`
+        ).join(" · ")}</td>`).join("")}</tr>`
+      ).join("");
+      taxiFigure.insertAdjacentHTML("beforeend", `<details><summary>Download taxi samples (CSV)</summary>
+        <table><thead><tr><th>Query</th><th>DataFusion</th><th>DuckDB</th></tr></thead>
+        <tbody>${downloads}</tbody></table></details>`);
     }
-    for (const axis of withSuite ? ["host", "format", "suite"] : ["host", "format"]) {
-      const group = document.createElement("div");
-      group.setAttribute("role", "group");
-      group.setAttribute("aria-label", axis);
-      state[axis] = Object.keys(axes[axis])[0];
-      for (const [key, label] of Object.entries(axes[axis])) {
-        const button = document.createElement("button");
-        button.type = "button";
-        button.textContent = label;
-        button.setAttribute("aria-pressed", key === state[axis]);
-        button.addEventListener("click", () => {
-          state[axis] = key;
-          for (const option of group.children) option.setAttribute("aria-pressed", option === button);
-          refresh();
-        });
-        group.append(button);
-      }
-      controls.append(group);
+  }
+
+  function ratioCell(ratio, detail) {
+    // Equal bar lengths represent a doubling and a halving.
+    const width = Math.min(50, Math.abs(Math.log2(ratio)) / 3 * 50);
+    return `<div class="ratio"><span class="delta ${ratio > 1 ? "loss" : ""}" aria-hidden="true"><span style="width:${width}%"></span></span>${ratio.toFixed(3)}</div>
+      <span class="detail">${detail}</span>`;
+  }
+
+  const sql = document.querySelector("[data-sql]");
+  if (sql) {
+    const suites = ["TPC-H SF1", "ClickBench 10M"];
+    sql.innerHTML = matrix("Geometric mean time ratio", "Suite", suites, (id, i) => {
+      const { ratio, slower, count } = summary[suites[i]][id];
+      return ratioCell(ratio, `${slower} of ${count} slower`);
+    });
+    for (const suite of suites) {
+      const queries = Object.keys(local.df).filter(q => q.startsWith("CB-") === (suite === "ClickBench 10M"));
+      sql.insertAdjacentHTML("beforeend", matrix(suite + " · Time ratio and median times (ms)", "Query", queries, (id, i) => {
+        const [host, format] = id.split("-");
+        const offset = format === "pq" ? 0 : 2;
+        const [base, scan] = local[host][queries[i]].slice(offset);
+        return ratioCell(scan / base, `${base.toFixed(3)} → ${scan.toFixed(3)}`);
+      }));
     }
-    figure.append(controls, body);
-    refresh();
   }
 
-  function legend(baseline) {
-    return `<div class="legend"><span class="base">${baseline}</span><span class="scan">ScanDAL</span>
-      <span>Elapsed time (ms) · Lower is better</span></div>`;
+  const sweep = document.querySelector("[data-scaling]");
+  if (sweep) {
+    sweep.innerHTML = legend + matrix("ClickBench Q2", "Workers", [...workers, "Speedup"], (id, i) => {
+      const rows = scaling[id];
+      if (i < rows.length) return bars(rows, i);
+      const speedup = j => (rows[0][j] / rows.at(-1)[j]).toFixed(2) + "×";
+      return `<span class="detail">Baseline ${speedup(0)}</span><strong>ScanDAL ${speedup(1)}</strong>`;
+    }) + `<p class="chart-key">Bars share a scale down each column. Speedup compares the first and last worker counts for each reader.</p>`;
   }
 
-  // A pair of bars shares a zero origin. Each panel uses one scale across all its rows.
-  function panel(title, labels, rows, baseline) {
-    const max = Math.max(...rows.flat());
-    return `<div class="panel"><div class="panel-title">${title}</div>
-      ${rows.map((values, i) => `<div class="bar-row">
-        <span>${labels[i]}</span>
-        <div class="tracks">${values.map((value, j) => `<div class="${j ? "scan" : "base"}">
-          <span class="sr-only">${j ? "ScanDAL" : baseline}</span>
-          <div class="track">${value === null ? "" : `<div style="width:${100 * value / max}%"></div>`}</div>
-          <span class="value">${ms(value)}</span></div>`).join("")}
-        </div></div>`).join("")}</div>`;
-  }
-
-  comparison("taxi", ({ host, format }, baseline) => {
-    const data = taxi[host + "-" + format];
-    const [base, scan] = data.s3[2];
-    const insight = base === null
-      ? "The remote DuckDB run has no Vortex v1 baseline. Only the local comparison is paired."
-      : `For the first 1,024 matches on S3, ScanDAL took <strong>${ms(scan)} ms</strong> against ${ms(base)} ms for ${baseline}, <strong>${Math.abs(100 * (scan / base - 1)).toFixed(0)}% ${scan < base ? "less" : "more"} time</strong>.`;
-    const downloads = ["dense", "selective", "limit"].map((query, index) =>
-      `<tr><th scope="row">${patterns[index]}</th>
-      ${["local", "s3"].map(store => `<td><a download href="${records.taxi.directory}/${files[[store, query, host === "df" ? "DF" : "DuckDB"].join("/")]}">CSV ↓</a></td>`).join("")}</tr>`
-    ).join("");
-    return `${legend(baseline)}<div class="panels">
-      ${panel("Local files", patterns, data.local, baseline)}
-      ${panel("Amazon S3", patterns, data.s3, baseline)}
-      </div><p aria-live="polite">${insight}</p>
-      ${document.body.dataset.site === "benchmarks" ? `<details><summary>Download ${axes.host[host]} samples for both formats</summary>
-        <table><thead><tr><th>Query</th><th>Local files</th><th>Amazon S3</th></tr></thead><tbody>${downloads}</tbody></table></details>` : ""}`;
-  });
-
-  comparison("sql", ({ host, format, suite }, baseline) => {
-    const offset = format === "pq" ? 0 : 2;
-    const rows = Object.entries(local[host])
-      .filter(([id]) => id.startsWith("CB-") === (suite === "cb"))
-      .map(([id, times]) => [id, times[offset], times[offset + 1]]);
-    const workload = suite === "cb" ? "ClickBench 10M" : "TPC-H SF1";
-    const { ratio, slower, count } = summary[workload][host + "-" + format];
-    return `<p aria-live="polite">Geometric mean time ratio <strong>${ratio.toFixed(3)}</strong>. ScanDAL took longer on <strong>${slower} of ${count}</strong> queries.</p>
-      <div class="scroll"><table>
-        <thead><tr><th>Query</th><th>${baseline} (ms)</th><th>ScanDAL (ms)</th><th>Time ratio</th></tr></thead>
-        <tbody>${rows.map(([id, base, scan]) => {
-          const ratio = scan / base;
-          // Logarithmic distance gives a doubling and a halving equal visual weight.
-          const width = Math.min(50, Math.abs(Math.log2(ratio)) / 3 * 50);
-          return `<tr><th scope="row">${id}</th><td>${base.toFixed(3)}</td><td>${scan.toFixed(3)}</td>
-            <td><span class="delta ${ratio > 1 ? "loss" : ""}" aria-hidden="true"><span style="width:${width}%"></span></span>${ratio.toFixed(3)}</td></tr>`;
-        }).join("")}</tbody>
-      </table></div>`;
-  }, true);
-
-  comparison("scaling", ({ host, format }, baseline) => {
-    const rows = scaling[host + "-" + format];
-    const speedup = i => (rows[0][i] / rows.at(-1)[i]).toFixed(2);
-    return legend(baseline) + panel("Configured workers", workers, rows, baseline)
-      + `<p aria-live="polite">From ${workers[0]} to ${workers.at(-1)} workers, the speedup was <strong>${speedup(1)}×</strong> for ScanDAL and <strong>${speedup(0)}×</strong> for ${baseline}.</p>`;
-  });
 
   document.querySelectorAll("[data-storage]").forEach(figure => {
     const { format, baseline: base, scandal: scan } = storage[figure.dataset.storage];
