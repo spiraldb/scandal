@@ -8,18 +8,14 @@
 //! also identifies columns whose statistics it needs for dynamic filters (top-N thresholds,
 //! join keys). A `file_row_number` filter restricts physical rows in the file.
 
-#[cfg(feature = "_extension")]
 use std::ops::Range;
 
 use scandal::format::{ScanHints, ScanRequirements};
-#[cfg(feature = "_extension")]
 use scandal::kernel::RowSet;
 use scandal::operator::scan::ScanRequest;
 use vortex::error::VortexExpect;
-#[cfg(feature = "_extension")]
 use vortex::scan::selection::Selection;
 
-#[cfg(feature = "_extension")]
 use crate::projection::Filter;
 use crate::table_function::GlobalState;
 
@@ -40,7 +36,7 @@ impl GlobalState {
         };
         let hints = ScanHints {
             expected_workers: expected_workers.max(1),
-            ..ScanHints::default()
+            ..base.hints.clone()
         };
         base.clone()
             .with_requirements(requirements)
@@ -49,7 +45,6 @@ impl GlobalState {
 }
 
 /// The rows of one file a scan keeps.
-#[cfg(feature = "_extension")]
 pub enum FileRows {
     /// Every row.
     All,
@@ -59,7 +54,6 @@ pub enum FileRows {
     Some(RowSet),
 }
 
-#[cfg(feature = "_extension")]
 impl Filter {
     /// The rows of a file of `file_rows` rows that this filter's `file_row_number` range and
     /// selection keep.
@@ -72,6 +66,16 @@ impl Filter {
         }
         let keep = match &self.row_selection {
             Selection::All => RowSet::from_range(active),
+            // A deferred fetch already gives us sparse physical IDs. A mask
+            // here would allocate in proportion to the full file extent.
+            Selection::IncludeByIndex(ids) => RowSet::from_indices(
+                ids.as_slice()
+                    .iter()
+                    .copied()
+                    .filter(|id| active.contains(id))
+                    .collect(),
+            )
+            .vortex_expect("rows are bounded by the input extent"),
             selection => {
                 RowSet::from_mask(active.start, selection.row_mask(&active).mask().clone())
                     .unwrap_or_else(|_| unreachable!("rows are bounded by the input extent"))

@@ -22,6 +22,11 @@ LogicalGet *GetChildGet(const LogicalAggregate &agg) {
     if (op->type == LOGICAL_PROJECTION && op->children.size() == 1) {
         // The entire projection disappears, including any unused expressions.
         for (const auto &expr : op->expressions) {
+            // An unused constant is safe to discard, including DuckDB's
+            // placeholder for a count with no input columns.
+            if (expr->GetExpressionType() == ExpressionType::VALUE_CONSTANT) {
+                continue;
+            }
             if (expr->GetExpressionType() != ExpressionType::BOUND_COLUMN_REF ||
                 expr->Cast<BoundColumnRefExpression>().Depth() != 0) {
                 return nullptr;
@@ -33,7 +38,8 @@ LogicalGet *GetChildGet(const LogicalAggregate &agg) {
         return nullptr;
     }
     LogicalGet &get = op->Cast<LogicalGet>();
-    if (!is_scandal_scan(get.function) || !get.bind_data || get.ordinality_idx.IsValid() ||
+    if (!is_scandal_scan(get.function) || !get.bind_data || get.dynamic_filters ||
+        get.ordinality_idx.IsValid() ||
         get.source_ordinality != OrdinalityType::WITHOUT_ORDINALITY) {
         return nullptr;
     }
@@ -52,7 +58,8 @@ optional<idx_t> ScanColumn(const BoundColumnRefExpression &column,
     if (child.type == LOGICAL_PROJECTION) {
         const auto &projection = child.Cast<LogicalProjection>();
         const idx_t index = binding.column_index;
-        if (binding.table_index != projection.table_index || index >= projection.expressions.size()) {
+        if (binding.table_index != projection.table_index || index >= projection.expressions.size() ||
+            projection.expressions[index]->GetExpressionType() != ExpressionType::BOUND_COLUMN_REF) {
             return nullopt;
         }
         binding = projection.expressions[index]->Cast<BoundColumnRefExpression>().Binding();
@@ -134,6 +141,8 @@ LogicalOperatorPtr TryReplaceAggregate(ClientContext &context, LogicalOperatorPt
     // The scan now evaluates the table filters.
     get->table_filters.ClearFilters();
 
+    // The result summarizes the relation and has no physical row identity.
+    get->function.late_materialization = false;
     // GET now returns one column per aggregate.
     const vector<ColumnIndex> scan_column_ids = get->GetColumnIds();
     auto &column_ids = get->GetMutableColumnIds();
