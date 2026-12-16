@@ -71,10 +71,9 @@ impl ColumnCache {
         if cached_rows == target_rows {
             return Some(arr.clone());
         }
-        if target_rows.len() <= cached_rows.len()
-            && target_rows.iter().all(|r| cached_rows.contains(r))
+        if target_rows.len() <= cached_rows.len() && target_rows.difference(cached_rows).is_empty()
         {
-            let mask = Mask::from_iter(cached_rows.iter().map(|r| target_rows.contains(r)));
+            let mask = crate::scan::compute::subset_positional_mask(cached_rows, target_rows);
             return arr.filter(mask).ok();
         }
         None
@@ -494,7 +493,7 @@ mod tests {
         let exact = cache.get_expr(0, &rows);
         assert!(exact.is_some());
 
-        let subset = RowSet::from_iter([1_u64, 3]);
+        let subset = RowSet::from_indices(vec![1, 3])?;
         let narrowed = cache.get_expr(0, &subset);
         assert!(narrowed.is_some());
         if let Some(arr) = narrowed {

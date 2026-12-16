@@ -261,9 +261,9 @@ pub(super) fn decode_morsel(
                         let new_root = vortex_array::expr::BoundExpression::new_root(
                             extended_arr.dtype().clone(),
                         );
-                        if let Ok(rewritten) = proj_expr.clone().transform_up(|node| {
+                        if let Ok(rewritten) = proj_expr.clone().transform_down(|node| {
                             for (cse_idx, cse_name) in &replacements {
-                                if &node == &snapshot.bindings.program.cse_exprs[*cse_idx] {
+                                if node == snapshot.bindings.program.cse_exprs[*cse_idx] {
                                     let rep = crate::plan::get_item(
                                         cse_name.clone(),
                                         crate::plan::root(),
