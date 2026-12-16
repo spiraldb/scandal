@@ -11,6 +11,7 @@ pub(crate) mod cardinality;
 pub mod coalesce;
 pub mod cursor;
 pub mod dict_filter;
+pub(crate) mod float_extremum;
 pub mod gallop;
 pub(crate) mod integer;
 pub mod key_runs;
@@ -28,6 +29,7 @@ pub mod probe;
 pub mod row_key;
 pub mod row_set;
 mod sorted_array;
+pub(crate) mod split_advice;
 pub(crate) mod zone_set;
 pub(crate) mod zones;
 

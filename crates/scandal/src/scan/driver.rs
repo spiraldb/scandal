@@ -46,8 +46,8 @@ pub use priority::SubtreeRanking;
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ScanOrder {
     Unordered,
-    /// Preserve local traversal constraints without a global reorder buffer.
-    /// Hosts cannot infer a physical order across workers.
+    /// Disable subtree ranking and zone reordering. Batches can still finish
+    /// out of physical order, even on one worker.
     PerWorker,
     RowOrdered,
     /// Reverse row-ordered scan (`N-1` down to `0`): traverses row partitions back-to-front and reverses rows within each emitted batch while

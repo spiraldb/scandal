@@ -1,6 +1,12 @@
 //! Core Plan IR (`Plan`) and sub-plan helpers.
 
+mod aggregate;
 mod aggregate_order;
+mod bounds;
+mod emit;
+mod evidence;
+mod fields;
+mod float_extremum;
 pub(crate) use aggregate_order::SumBounds;
 pub mod combinators;
 pub(crate) mod demand;
