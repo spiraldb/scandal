@@ -254,6 +254,20 @@ impl ExpansionScope {
 /// A part of a plan not planned yet: a file, a directory of files, a table, or a sub-layout of
 /// one, which plans itself when the scan reaches it.
 ///
+/// A single column's physical sort direction.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct PhysicalSortColumn {
+    /// Column name.
+    pub field: FieldName,
+    /// `true` if sorted descending.
+    pub descending: bool,
+    /// `true` if nulls sort before non-null values.
+    pub nulls_first: bool,
+}
+
+/// Lexicographic physical ordering certified by storage metadata.
+pub type PhysicalOrdering = Vec<PhysicalSortColumn>;
+
 /// A node answers plan-time questions from metadata already in memory (row count, type,
 /// whole-node aggregates through [`Self::exact_summary`]). [`Self::expand`] plans the node for
 /// one request's [`ExpansionRequest`], reading what metadata it needs.
@@ -284,6 +298,11 @@ pub trait LazyNode: Send + Sync + fmt::Debug + 'static {
 
     /// Optional serializable split descriptor for distributed split handoff.
     fn split_descriptor(&self) -> Option<crate::split::SplitDescriptor> {
+        None
+    }
+
+    /// Optional physical sort order certified by this node's metadata.
+    fn physical_ordering(&self) -> Option<PhysicalOrdering> {
         None
     }
 
