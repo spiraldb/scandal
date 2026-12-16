@@ -8,28 +8,66 @@ use vortex_array::ExecutionCtx;
 use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 
-use super::{BoundExpression, EvidenceCost, FieldId, MetadataRequest, Plan, ZoneSource};
+use super::{BoundExpression, EvidenceCost, MetadataRequest, Plan, SecondaryIndex, ZoneSource};
 use crate::compile::evidence::{CompiledProof, ResidentProof, ZoneFacts};
 
-/// Construct through [Plan::zoned]. Replacing the child, even with an
-/// equal-length plan, invalidates both resident facts and execution proofs.
+/// Evidence belongs to an exact child snapshot, even when another child has
+/// the same type and row count. Only plan constructors can issue a binding.
 #[derive(Clone, Debug)]
-pub struct ZoneBinding {
+pub struct EvidenceBinding<T> {
     owner: Weak<Plan>,
-    provider: Provider,
+    provider: T,
 }
 
-#[derive(Clone, Debug)]
-enum Provider {
-    Partition(Arc<dyn ZoneSource>),
+pub type ZoneBinding = EvidenceBinding<Arc<dyn ZoneSource>>;
+pub type IndexBinding = EvidenceBinding<Arc<dyn SecondaryIndex>>;
+
+impl<T> EvidenceBinding<T> {
+    fn new(data: &Arc<Plan>, provider: T) -> Self {
+        Self {
+            owner: Arc::downgrade(data),
+            provider,
+        }
+    }
+
+    pub(super) fn describes(&self, data: &Arc<Plan>) -> bool {
+        std::ptr::eq(self.owner.as_ptr(), Arc::as_ptr(data))
+    }
+
+    /// Return the provider only for its original child.
+    pub fn source(&self, data: &Arc<Plan>) -> Option<&T> {
+        self.describes(data).then_some(&self.provider)
+    }
+}
+
+impl IndexBinding {
+    /// Only used by visibility rewrites that preserve all physical coordinates.
+    pub(super) fn with_visibility(&self, original: &Arc<Plan>, child: Arc<Plan>) -> Arc<Plan> {
+        match self.source(original) {
+            Some(source) => Arc::new(Plan::indexed(child, source.clone())),
+            None => child,
+        }
+    }
 }
 
 impl Plan {
+    /// Bind a lookup to this child's physical coordinates and snapshot.
+    #[must_use]
+    pub fn indexed(data: Arc<Self>, index: Arc<dyn SecondaryIndex>) -> Self {
+        Self::Indexed {
+            index: IndexBinding::new(&data, index),
+            data,
+        }
+    }
+
     /// Bind an executable zone partition to this exact physical row mapping.
     /// Consumers must still validate its boundaries before using any proofs.
     #[must_use]
     pub fn zoned(data: Arc<Self>, zones: Arc<dyn ZoneSource>) -> Self {
-        Provider::Partition(zones).bind(data)
+        Self::Zoned {
+            zones: ZoneBinding::new(&data, zones),
+            data,
+        }
     }
 
     /// Find the first executable partition on a field. The caller still
@@ -59,52 +97,17 @@ impl Plan {
 }
 
 impl ZoneBinding {
-    pub(super) fn describes(&self, data: &Arc<Plan>) -> bool {
-        std::ptr::eq(self.owner.as_ptr(), Arc::as_ptr(data))
-    }
-
-    /// An executable partition, if still bound to this child. Resident
-    /// answers do not imply a partition suitable for runtime pruning.
+    /// An executable partition, if still bound to this child.
     #[must_use]
     pub fn partition(&self, data: &Arc<Plan>) -> Option<&Arc<dyn ZoneSource>> {
-        match &self.provider {
-            Provider::Partition(source) if self.describes(data) => Some(source),
-            _ => None,
-        }
+        self.source(data)
     }
 
-    /// A validated schema projection preserves answers on unchanged fields,
-    /// but does not translate execution predicates or cached proofs.
-    pub(super) fn has_membership_index(&self, column: FieldId) -> bool {
-        self.provider.has_membership_index(column)
-    }
-
-    pub(crate) fn ranking_hint(&self, request: &MetadataRequest, budget: usize) -> Option<Scalar> {
-        self.provider.ranking_hint(request, budget)
-    }
-}
-
-impl Provider {
-    fn bind(self, data: Arc<Plan>) -> Plan {
-        Plan::Zoned {
-            zones: ZoneBinding {
-                owner: Arc::downgrade(&data),
-                provider: self,
-            },
-            data,
-        }
-    }
-
-    fn has_membership_index(&self, _column: FieldId) -> bool {
-        match self {
-            Self::Partition(_) => false,
-        }
-    }
-
-    fn ranking_hint(&self, request: &MetadataRequest, _budget: usize) -> Option<Scalar> {
-        match self {
-            Self::Partition(source) => source.zone_ranking_hints(request, &[0])?.pop().flatten(),
-        }
+    pub(crate) fn ranking_hint(&self, request: &MetadataRequest, _budget: usize) -> Option<Scalar> {
+        self.provider
+            .zone_ranking_hints(request, &[0])?
+            .pop()
+            .flatten()
     }
 }
 

@@ -97,7 +97,7 @@ impl PartitionSequence {
                 let scope = io.child_scope();
                 let mut session = scope.session();
                 let mut child_io = IoCx::new(&scope, &mut session);
-                node.expand(request, &mut child_io).await
+                request.expand_checked(node.as_ref(), &mut child_io).await
             })
             .buffered(concurrency.max(1))
             .try_filter(|plan| futures::future::ready(!plan.is_proven_empty()))
@@ -312,7 +312,7 @@ impl Plan {
             );
         }
         match self.execution_data().as_ref() {
-            Self::Lazy(node) => node.expand(request, io).await,
+            Self::Lazy(node) => request.expand_checked(node.as_ref(), io).await,
             Self::Concat(sequence) if sequence.expand_by_ordinal() => {
                 let plans = sequence.open_files(request, io, concurrency).await?;
                 PlanPart::concatenate(plans, sequence.dtype())
@@ -403,7 +403,7 @@ async fn expand_node(
     let Some(rows) = extent else {
         vortex_bail!("an estimated node must establish its physical extent in expand_parts");
     };
-    let plan = node.expand(request, io).await?;
+    let plan = request.expand_checked(node, io).await?;
     Ok(vec![PlanPart::whole(plan, rows)])
 }
 

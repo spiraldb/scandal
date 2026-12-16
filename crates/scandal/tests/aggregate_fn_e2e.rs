@@ -1199,7 +1199,7 @@ fn zero_io_zone_and_lazy_folding_across_builtin_aggregates_and_overflow_err() ->
         let mut st = AccumulatorSet::try_new(std::slice::from_ref(&req_ovf))?;
         let mut ctx = ExecutionCtx::new(VortexSession::empty());
         let batch_ovf: ArrayRef = PrimitiveArray::from_iter([i64::MAX, 1_i64]).into_array();
-        st.accumulate_batch(&batch_ovf, &[req_ovf], &mut ctx)?;
+        st.accumulate_batch(&batch_ovf, &mut ctx)?;
         let err = st
             .finish()
             .expect_err("i64::MAX + 1 in SUM must return Err, never silent NULL!");
@@ -1632,5 +1632,60 @@ fn decoded_measure_failures_surface_on_compute_before_completion() -> VortexResu
         assert!(worker.step().is_err());
         assert!(scan.worker().step().is_err());
     }
+    Ok(())
+}
+
+#[test]
+fn accumulator_owns_the_expression_for_each_slot() -> VortexResult<()> {
+    let batch = StructArray::try_new(
+        FieldNames::from(["a", "b"]),
+        vec![
+            PrimitiveArray::from_iter([1_i64, 3]).into_array(),
+            PrimitiveArray::from_iter([10_i64, 30]).into_array(),
+        ],
+        2,
+        Validity::NonNullable,
+    )?
+    .into_array();
+    let mut state = AccumulatorSet::try_new(&[
+        AggRequest::top_field(
+            batch.dtype(),
+            FieldId(1),
+            Max.bind(NumericalAggregateOpts::default()),
+        )?,
+        AggRequest::row_count(),
+        AggRequest::top_field(
+            batch.dtype(),
+            FieldId(0),
+            Min.bind(NumericalAggregateOpts::default()),
+        )?,
+    ])?;
+    let mut ctx = ExecutionCtx::new(VortexSession::empty());
+    for _ in 0..2 {
+        state.accumulate_batch(&batch, &mut ctx)?;
+    }
+    let mut incompatible = AccumulatorSet::try_new(&[
+        AggRequest::top_field(
+            batch.dtype(),
+            FieldId(1),
+            Max.bind(NumericalAggregateOpts::default()),
+        )?,
+        AggRequest::row_count(),
+        AggRequest::top_field(
+            batch.dtype(),
+            FieldId(1),
+            Min.bind(NumericalAggregateOpts::default()),
+        )?,
+    ])?;
+    incompatible.accumulate_batch(&batch, &mut ctx)?;
+    assert!(state.merge_from(&mut incompatible).is_err());
+    // Even the matching first slots must not be drained by the failed merge.
+    let retained = incompatible.finish()?;
+    assert_eq!(retained[0].as_primitive().as_::<i64>(), Some(30));
+    assert_eq!(retained[1].as_primitive().as_::<u64>(), Some(2));
+    let values = state.finish()?;
+    assert_eq!(values[0].as_primitive().as_::<i64>(), Some(30));
+    assert_eq!(values[1].as_primitive().as_::<u64>(), Some(4));
+    assert_eq!(values[2].as_primitive().as_::<i64>(), Some(1));
     Ok(())
 }

@@ -129,10 +129,8 @@ impl Plan {
             return Ok(self);
         };
         if let Self::Indexed { data, index } = self.as_ref() {
-            return Ok(Arc::new(Self::Indexed {
-                data: Arc::clone(data).with_file_deletes(Some(deletes), first_row)?,
-                index: Arc::clone(index),
-            }));
+            let child = Arc::clone(data).with_file_deletes(Some(deletes), first_row)?;
+            return Ok(index.with_visibility(data, child));
         }
         if let Self::Zoned {
             data,

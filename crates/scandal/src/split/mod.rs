@@ -5,7 +5,8 @@ pub mod splitter;
 pub mod window;
 
 pub use splitter::{
-    ExpansionDepth, Split, Splitter, SplitterProgress, SplitterState, SplitterStats,
+    ExpansionDepth, Split, Splitter, SplitterBuilder, SplitterProgress, SplitterState,
+    SplitterStats,
 };
 pub use window::{ResolvedDeleteSource, WindowedFieldSource, WindowedLeaf, WindowedPlan};
 

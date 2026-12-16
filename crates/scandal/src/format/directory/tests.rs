@@ -292,7 +292,7 @@ fn splitting_distinguishes_empty_from_unopened_files() -> VortexResult<()> {
     let dtype = int(Nullability::NonNullable);
     let empty = Directory::new(dtype.clone()).into_plan()?;
     assert!(
-        matches!(Splitter::new(empty, 2).step()?, SplitterProgress::Done(splits) if splits.is_empty())
+        matches!(Splitter::builder(empty, 2).start().step()?, SplitterProgress::Done(splits) if splits.is_empty())
     );
 
     for estimate in [0, 17] {
@@ -331,7 +331,7 @@ fn splitting_distinguishes_empty_from_unopened_files() -> VortexResult<()> {
             snapshot.prepare(request, ScanOrder::Unordered)?;
             let plan = Arc::clone(snapshot.root());
             assert!(
-                matches!(Splitter::new(plan, 2).step(), Err(error) if error.to_string().contains("exact physical row counts"))
+                matches!(Splitter::builder(plan, 2).start().step(), Err(error) if error.to_string().contains("exact physical row counts"))
             );
         }
     }

@@ -87,19 +87,7 @@ impl ScanWorker {
             lazy,
             request,
             Arc::clone(&self.registration.io_scope),
-            |node, q, node_io| {
-                Box::pin(async move {
-                    let plan = node.expand(q, node_io).await?;
-                    if !plan.is_proven_empty() && !q.accepts_expansion(node.dtype(), plan.dtype()) {
-                        vortex_bail!(
-                            "expanded root changed its declared type from {} to {}",
-                            node.dtype(),
-                            plan.dtype()
-                        );
-                    }
-                    Ok(plan)
-                })
-            },
+            |node, q, node_io| Box::pin(q.expand_checked(node, node_io)),
         )
     }
 

@@ -107,10 +107,7 @@ fn two_hits_have_the_same_physical_work_at_any_distance() -> VortexResult<()> {
                 Arc::new(Plan::Leaf(Arc::<SparseFile>::clone(&file))),
                 Arc::<SparseFile>::clone(&file),
             ));
-            let plan = Arc::new(Plan::Indexed {
-                data: plan,
-                index: Arc::<SparseFile>::clone(&file),
-            });
+            let plan = Arc::new(Plan::indexed(plan, Arc::<SparseFile>::clone(&file)));
             let filter = lt(root(), lit(10_u64)).bind(&ID)?;
             let request = match order {
                 ScanOrder::Unordered => ScanRequest::new(

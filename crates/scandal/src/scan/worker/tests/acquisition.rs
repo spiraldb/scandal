@@ -71,16 +71,16 @@ fn positive_proofs_price_and_prefetch_only_unresolved_pages() -> VortexResult<()
                 col_dtype: dt.clone(),
                 zones: vec![stats(1, 4), stats(0, 6)],
             });
-            Arc::new(Plan::Indexed {
-                data: Arc::new(Plan::zoned(leaf, zones)),
-                index: Arc::new(CountingColIoIndex {
+            Arc::new(Plan::indexed(
+                Arc::new(Plan::zoned(leaf, zones)),
+                Arc::new(CountingColIoIndex {
                     // The adaptive gate admits this for 2 KiB but declines for 1 KiB.
                     cost: EvidenceCost::RequiresIo {
                         estimated_bytes: 300,
                     },
                     eval_calls: Arc::clone(&probes),
                 }),
-            })
+            ))
         };
         // At the root, resident zone facts have not yet been applied to
         // the subtree when the competing index is priced.

@@ -203,7 +203,7 @@ impl Evidence {
             postings,
             log: Arc::clone(&self.probes),
         });
-        Ok(Arc::new(Plan::Indexed { data, index }))
+        Ok(Arc::new(Plan::indexed(data, index)))
     }
 
     pub fn drain(&self) -> Vec<Probe> {

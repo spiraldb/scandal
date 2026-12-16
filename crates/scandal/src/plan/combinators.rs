@@ -666,6 +666,15 @@ impl FieldSource for RemapFieldSource {
         self.physical_fields.object_ids()
     }
 
+    fn split_advice(&self, masks: &[FieldMask]) -> Option<crate::plan::SplitAdvice> {
+        let requested = FieldMaskOps::resolve_struct_indices(&self.table_dtype, masks);
+        let physical = self.physical_masks(masks, &requested);
+        if physical.is_empty() {
+            return None;
+        }
+        self.physical_fields.split_advice(&physical)
+    }
+
     fn seek_granularity(&self) -> Option<SeekGranularity> {
         self.physical_fields.seek_granularity()
     }

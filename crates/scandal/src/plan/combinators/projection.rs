@@ -11,7 +11,7 @@ use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use crate::compile::mask::rebind_bound_expr_to_dtype;
-use crate::format::{ExpansionRequest, SubtreeDemand};
+use crate::format::SubtreeDemand;
 use crate::plan::{
     BoundExpression, EvidenceCost, Field, FieldId, FieldMask, FieldMaskOps, IndexEvidence, IoCx,
     MetadataRequest, PartitionRowIndex, PartitionSequence, PartitionSource, Plan, SecondaryIndex,
@@ -141,14 +141,6 @@ impl SchemaProjection {
         })
     }
 
-    pub(crate) fn apply_file(
-        self: &Arc<Self>,
-        plan: &Arc<Plan>,
-        _request: &ExpansionRequest,
-    ) -> VortexResult<Arc<Plan>> {
-        self.apply(plan)
-    }
-
     pub(crate) fn apply(self: &Arc<Self>, plan: &Arc<Plan>) -> VortexResult<Arc<Plan>> {
         if plan.dtype() != &self.physical {
             vortex_bail!(
@@ -176,17 +168,20 @@ impl SchemaProjection {
                 data,
                 index: evidence,
             } => {
+                let Some(evidence) = evidence.source(data) else {
+                    return self.apply(data);
+                };
                 let data = self.apply(data)?;
                 if self.mappings.is_none() || !evidence.supports_projected_index() {
                     return Ok(data);
                 }
-                Ok(Arc::new(Plan::Indexed {
+                Ok(Arc::new(Plan::indexed(
                     data,
-                    index: Arc::new(ProjectedIndex {
+                    Arc::new(ProjectedIndex {
                         source: Arc::clone(evidence),
                         projection: Arc::clone(self),
                     }),
-                }))
+                )))
             }
             Plan::Selected { data, restriction } => Ok(Arc::new(Plan::Selected {
                 data: self.apply(data)?,

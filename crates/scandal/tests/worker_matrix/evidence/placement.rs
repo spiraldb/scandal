@@ -57,12 +57,7 @@ async fn trial(at_root: bool, value: u8) -> VortexResult<()> {
         extra: None,
         decodes: Arc::clone(&decodes),
     })));
-    let indexed = |data| {
-        Arc::new(Plan::Indexed {
-            data,
-            index: Arc::new(PositiveIndex(index)),
-        })
-    };
+    let indexed = |data| Arc::new(Plan::indexed(data, Arc::new(PositiveIndex(index))));
     let dtype = DType::Struct(
         StructFields::new(FieldNames::from(["key"]), vec![ID.clone()]),
         Nullability::NonNullable,
@@ -168,14 +163,14 @@ fn independent_field_probes_cannot_both_claim_the_same_speculative_slot() -> Vor
     let indexes = [target("s3://fixture/ia", 1), target("s3://fixture/ib", 1)];
     let children = (0..2)
         .map(|i| {
-            Arc::new(Plan::Indexed {
-                index: Arc::new(PositiveIndex(indexes[i])),
-                data: Arc::new(Plan::Leaf(Arc::new(Page {
+            Arc::new(Plan::indexed(
+                Arc::new(Plan::Leaf(Arc::new(Page {
                     data: DataPage(pages[i]),
                     extra: None,
                     decodes: Arc::new(AtomicUsize::new(0)),
                 }))),
-            })
+                Arc::new(PositiveIndex(indexes[i])),
+            ))
         })
         .collect();
     let dtype = DType::Struct(

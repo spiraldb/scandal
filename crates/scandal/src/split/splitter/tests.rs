@@ -5,8 +5,11 @@ use vortex_error::{VortexResult, vortex_bail};
 
 use super::{FrontierSlot, PlanSegment, Splitter, SplitterStats};
 use crate::kernel::RowSet;
+use crate::operator::scan::ScanRequest;
+use crate::plan::{ColMask, FieldId, FieldMask, FieldMaskOps, FieldSource, SplitAdvice, SplitCost};
 use crate::plan::{DeleteSource, IoCx, Plan, RowIdLeaf};
 use crate::split::SplitterProgress;
+use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
 
 #[derive(Debug)]
 struct Positions(RowSet);
@@ -58,7 +61,7 @@ fn zoned_runs_rebase_pending_deletes_before_combining_nested_masks() -> VortexRe
                 .pending_deletes
                 .ok_or_else(|| vortex_error::vortex_err!("lost outer delete"))?,
         });
-        let SplitterProgress::Done(splits) = Splitter::new(root, 1).step()? else {
+        let SplitterProgress::Done(splits) = Splitter::builder(root, 1).start().step()? else {
             vortex_bail!("unexpected I/O")
         };
         assert_eq!(
@@ -87,7 +90,9 @@ fn request_candidates_and_stored_deletes_rebase_independently_at_live_cuts() -> 
             }),
             restriction: restriction.clone(),
         });
-        let mut splitter = Splitter::new(root, 2).with_respect_seek_granularity(false);
+        let mut splitter = Splitter::builder(root, 2)
+            .with_respect_seek_granularity(false)
+            .start();
         let SplitterProgress::Done(parts) = splitter.step()? else {
             vortex_bail!("unexpected pending delete")
         };
@@ -171,7 +176,8 @@ fn splitter_snaps_cuts_to_split_advice_when_both_sides_have_live_rows() -> Vorte
         preferred_cuts: Arc::from([40_u64, 80]),
     })));
     // Unfiltered: raw_cut is 50, max_drift is 25, snaps to preferred_cut 40.
-    let SplitterProgress::Done(splits) = Splitter::new(Arc::clone(&leaf), 2).step()? else {
+    let SplitterProgress::Done(splits) = Splitter::builder(Arc::clone(&leaf), 2).start().step()?
+    else {
         vortex_bail!("unexpected I/O")
     };
     assert_eq!(splits.len(), 2);
@@ -184,12 +190,87 @@ fn splitter_snaps_cuts_to_split_advice_when_both_sides_have_live_rows() -> Vorte
         data: leaf,
         deletes: Arc::new(Positions(RowSet::from_range(0..45))),
     });
-    let SplitterProgress::Done(splits) = Splitter::new(deleted, 2).step()? else {
+    let SplitterProgress::Done(splits) = Splitter::builder(deleted, 2).start().step()? else {
         vortex_bail!("unexpected I/O")
     };
     assert_eq!(splits.len(), 2);
     assert!(splits[0].estimated_live_rows > 0);
     assert!(splits[1].estimated_live_rows > 0);
     assert_ne!(splits[0].root_row_range.end, 40);
+    Ok(())
+}
+
+#[derive(Debug)]
+struct ColumnCuts(DType);
+
+impl FieldSource for ColumnCuts {
+    fn dtype(&self) -> &DType {
+        &self.0
+    }
+    fn field_plans(&self, _: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
+        vortex_bail!("planning a cut should not open a column")
+    }
+    fn split_advice(&self, masks: &[FieldMask]) -> Option<SplitAdvice> {
+        let columns = FieldMaskOps::resolve_struct_indices(&self.0, masks);
+        let cut = if columns.contains(&1) { 60 } else { 40 };
+        Some(SplitAdvice {
+            interior_cost: SplitCost::Expensive,
+            alignment_rows: 0,
+            preferred_cuts: Arc::from([cut]),
+            estimated_bytes: 800,
+        })
+    }
+}
+
+#[test]
+fn physical_cuts_use_only_requested_columns() -> VortexResult<()> {
+    let dtype = DType::Struct(
+        StructFields::new(
+            FieldNames::from(["a", "b"]),
+            vec![DType::Primitive(PType::U64, Nullability::NonNullable); 2],
+        ),
+        Nullability::NonNullable,
+    );
+    let plan = Arc::new(Plan::Struct {
+        row_count: 100,
+        fields: Arc::new(ColumnCuts(dtype.clone())),
+    });
+    let invalid = ColMask::from_indices(vec![FieldId(0), FieldId(99)]);
+    assert_eq!(
+        FieldMaskOps::resolve_struct_indices(&dtype, &invalid.to_field_masks(&dtype)),
+        [0]
+    );
+    assert!(ScanRequest::project_columns(&dtype, None, invalid).is_err());
+    for (fields, cut) in [(vec![FieldId(0)], 40), (vec![FieldId(1)], 60)] {
+        let request = ScanRequest::project_columns(&dtype, None, ColMask::from_indices(fields))?;
+        let SplitterProgress::Done(parts) = Splitter::builder(plan.clone(), 2)
+            .with_request(request)
+            .start()
+            .step()?
+        else {
+            vortex_bail!("unexpected I/O")
+        };
+        assert_eq!(parts[0].root_row_range, 0..cut);
+        assert_eq!(parts[1].root_row_range, cut..100);
+    }
+    let table = DType::Struct(
+        StructFields::new(
+            FieldNames::from(["b", "a"]),
+            vec![DType::Primitive(PType::U64, Nullability::NonNullable); 2],
+        ),
+        Nullability::NonNullable,
+    );
+    let projection = crate::plan::SchemaProjection::try_new(&table, &dtype)?.unwrap();
+    let swapped = projection.apply(&plan)?;
+    let request =
+        ScanRequest::project_columns(&table, None, ColMask::from_indices(vec![FieldId(0)]))?;
+    let SplitterProgress::Done(parts) = Splitter::builder(swapped, 2)
+        .with_request(request)
+        .start()
+        .step()?
+    else {
+        vortex_bail!("unexpected I/O")
+    };
+    assert_eq!(parts[0].root_row_range, 0..60);
     Ok(())
 }

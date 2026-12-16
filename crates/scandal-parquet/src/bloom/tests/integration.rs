@@ -196,7 +196,14 @@ fn indexed_zones(plan: &Arc<Plan>) -> VortexResult<Vec<Zone>> {
             } => {
                 let start = *next_row;
                 *next_row += data.row_domain().estimated_rows();
-                out.push((start..*next_row, Arc::clone(evidence)));
+                out.push((
+                    start..*next_row,
+                    Arc::clone(
+                        evidence
+                            .source(data)
+                            .ok_or_else(|| vortex_err!("stale Bloom index"))?,
+                    ),
+                ));
             }
             _ => *next_row += plan.row_domain().estimated_rows(),
         }

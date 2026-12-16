@@ -131,9 +131,10 @@ impl Engine {
     /// Planning is not part of the explored schedule: serve the splitter's
     /// footer reads immediately, in issue order.
     fn split(&self, root: Arc<Plan>, target: usize) -> VortexResult<Vec<scandal::split::Split>> {
-        let mut splitter = Splitter::new(root, target)
+        let mut splitter = Splitter::builder(root, target)
             .with_scheduler(Arc::clone(&self.io))
-            .with_request(self.launch.request.clone());
+            .with_request(self.launch.request.clone())
+            .start();
         let mut idle = false;
         for _ in 0..1024 {
             if let SplitterProgress::Done(splits) = splitter.step()? {

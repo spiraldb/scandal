@@ -384,15 +384,15 @@ fn column_indexed_dict_on_s3_respects_roi_gate_floor() -> VortexResult<()> {
         ShareId(9),
     ));
     let eval_calls = Arc::new(AtomicUsize::new(0));
-    let indexed_dict = Arc::new(Plan::Indexed {
-        data: dict_col,
-        index: Arc::new(CountingColIoIndex {
+    let indexed_dict = Arc::new(Plan::indexed(
+        dict_col,
+        Arc::new(CountingColIoIndex {
             cost: EvidenceCost::RequiresIo {
                 estimated_bytes: 400,
             },
             eval_calls: Arc::clone(&eval_calls),
         }),
-    });
+    ));
     let pay_col = Arc::new(Plan::Leaf(Arc::new(CountingLeaf {
         arr: PrimitiveArray::from_iter(pay_vec).into_array(),
         object: Some(s3_obj),
@@ -890,34 +890,34 @@ fn prefilter_evidence_wave_coalesces_multi_column_zone_stats_into_one_rtt() -> V
         Some(256 * 1024),
     ));
     let leaf_decodes = Arc::new(AtomicUsize::new(0));
-    let col_a = Arc::new(Plan::Indexed {
-        data: Arc::new(Plan::Leaf(Arc::new(CountingLeaf {
+    let col_a = Arc::new(Plan::indexed(
+        Arc::new(Plan::Leaf(Arc::new(CountingLeaf {
             arr: PrimitiveArray::from_iter([1_i64, 2, 3, 4]).into_array(),
             object: Some(obj),
             byte_len: 32 * 1024,
             decodes: Arc::clone(&leaf_decodes),
         }))),
-        index: Arc::new(IoBackedColIndex {
+        Arc::new(IoBackedColIndex {
             object: obj,
             offset: 0,
             byte_len: 1024,
             result: RowSet::from_range(0..4),
         }),
-    });
-    let col_b = Arc::new(Plan::Indexed {
-        data: Arc::new(Plan::Leaf(Arc::new(CountingLeaf {
+    ));
+    let col_b = Arc::new(Plan::indexed(
+        Arc::new(Plan::Leaf(Arc::new(CountingLeaf {
             arr: PrimitiveArray::from_iter([10_i64, 20, 30, 40]).into_array(),
             object: Some(obj),
             byte_len: 32 * 1024,
             decodes: Arc::clone(&leaf_decodes),
         }))),
-        index: Arc::new(IoBackedColIndex {
+        Arc::new(IoBackedColIndex {
             object: obj,
             offset: 1024,
             byte_len: 1024,
             result: RowSet::empty(),
         }),
-    });
+    ));
     let col_p = Arc::new(Plan::Leaf(Arc::new(CountingLeaf {
         arr: PrimitiveArray::from_iter([100_i64, 200, 300, 400]).into_array(),
         object: Some(obj),
@@ -4911,13 +4911,13 @@ fn nested_struct_zone_pruning_and_nullable_ancestor_soundness() -> VortexResult<
             TrackingLeaf::new(PrimitiveArray::from_iter([100_i64, 101, 102, 103]).into_array());
         let (b_leaf, _, _, b_rows_d) =
             TrackingLeaf::new(PrimitiveArray::from_iter([0_i64, 42, 0, 42]).into_array());
-        let b_idx = Arc::new(Plan::Indexed {
-            data: b_leaf,
-            index: Arc::new(MockExactIndexSource {
+        let b_idx = Arc::new(Plan::indexed(
+            b_leaf,
+            Arc::new(MockExactIndexSource {
                 cost,
                 exact_rows: RowSet::from_indices(vec![1, 3]),
             }),
-        });
+        ));
         let a_val =
             TrackingLeaf::new(BoolArray::from_iter([true, false, true, true]).into_array()).0;
         let a_plan = Arc::new(Plan::Struct {

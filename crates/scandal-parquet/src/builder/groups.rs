@@ -216,10 +216,10 @@ impl RowGroups {
                     Err(_) => data,
                 };
                 return Ok(if membership {
-                    Arc::new(Plan::Indexed {
+                    Arc::new(Plan::indexed(
                         data,
-                        index: Arc::new(self.zones(id, &self.metadata)),
-                    })
+                        Arc::new(self.zones(id, &self.metadata)),
+                    ))
                 } else {
                     data
                 });
@@ -344,10 +344,7 @@ impl RowGroups {
 
             let data_plan = match zones {
                 Some(source) if runtime_stats => source.attach(data_plan, membership),
-                Some(index) if membership => Arc::new(Plan::Indexed {
-                    data: data_plan,
-                    index,
-                }),
+                Some(index) if membership => Arc::new(Plan::indexed(data_plan, index)),
                 _ => data_plan,
             };
             win_plans.push(data_plan);

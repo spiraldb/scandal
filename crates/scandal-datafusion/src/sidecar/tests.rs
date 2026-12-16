@@ -107,10 +107,10 @@ fn clipped_bloom_probe_is_published_only_on_resume() -> Result<(), Box<dyn Error
             Arc::clone(&counts),
         ));
         let index = bound.bind_physical_rows(3..8).ok_or("missing index")?;
-        let plan = Arc::new(Plan::Indexed {
-            data: ConstantLeaf::null(dtype.clone(), 5).into_plan(),
+        let plan = Arc::new(Plan::indexed(
+            ConstantLeaf::null(dtype.clone(), 5).into_plan(),
             index,
-        });
+        ));
         let scan = Scan::open(
             plan,
             ScanRequest::new(Some(filter.clone()), Emit::project_all(&dtype)),

@@ -2306,7 +2306,8 @@ async fn bench_pruned_iceberg_zero_delete_io_s3(
         // Drive `Splitter` with `l_shipdate >= 10400`: prunes 9 of 10 data files BEFORE touching DVs!
         let mut splitter = Scan::splitter(root_plan, 4)
             .with_scheduler(Arc::clone(&scheduler))
-            .with_request(request.clone());
+            .with_request(request.clone())
+            .start();
         let dummy_nvme = Arc::new(AtomicU64::new(0));
         #[cfg(unix)]
         let empty_fds: Vec<(ObjectId, Arc<File>, u64)> = Vec::new();

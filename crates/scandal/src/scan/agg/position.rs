@@ -248,7 +248,7 @@ mod tests {
                 _ => {
                     let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
                     let batch = ConstantArray::new(value(8), 1).into_array();
-                    host.accumulate_batch(&batch, &requests, &mut ctx)?;
+                    host.accumulate_batch(&batch, &mut ctx)?;
                 }
             }
             assert_eq!(host.export_partials()?, [Some(value(7)), Some(value(8))]);

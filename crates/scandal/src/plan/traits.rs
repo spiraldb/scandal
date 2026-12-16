@@ -2175,6 +2175,19 @@ impl Emit {
         if cols.is_all() {
             return Ok(Self::project_all(root_dtype));
         }
+        // Physical demand may be conservative. Explicit ordinals must all
+        // resolve before converting them to names. The indices are sorted.
+        if let Some(&last) = cols.indices().and_then(|ids| ids.last()) {
+            let count = root_dtype
+                .as_struct_fields_opt()
+                .map_or(1, |fields| fields.nfields());
+            if last.0 >= count {
+                vortex_bail!(
+                    "projection ordinal {} out of bounds for {count} fields",
+                    last.0
+                );
+            }
+        }
         let masks = cols.to_field_masks(root_dtype);
         Self::project_masks(root_dtype, &masks)
     }

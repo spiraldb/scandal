@@ -70,12 +70,9 @@ impl AggregatePartialTask {
         delivery_row_start: u64,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ComputeOutput> {
-        let more = self.cursor.advance(
-            &mut self.state,
-            self.bindings.program.aggregates(),
-            self.window.max_input_rows,
-            ctx,
-        )?;
+        let more = self
+            .cursor
+            .advance(&mut self.state, self.window.max_input_rows, ctx)?;
         let batch = self.window.flush(&mut self.state)?;
         let (expansion_permit, next) = if more {
             (None, Some(ReadyCompute::resume(delivery_row_start, self)))

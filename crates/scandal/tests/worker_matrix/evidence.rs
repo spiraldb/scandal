@@ -275,14 +275,14 @@ fn trial(
     let index = read_target("s3://fixture/index", 1);
     let page = read_target("s3://fixture/page", PAGE_BYTES);
     let decodes = Arc::new(AtomicUsize::new(0));
-    let first = Arc::new(Plan::Indexed {
-        index: Arc::new(PositiveIndex(index)),
-        data: Arc::new(Plan::Leaf(Arc::new(Page {
+    let first = Arc::new(Plan::indexed(
+        Arc::new(Plan::Leaf(Arc::new(Page {
             data: DataPage(page),
             extra: None,
             decodes: Arc::clone(&decodes),
         }))),
-    });
+        Arc::new(PositiveIndex(index)),
+    ));
     let first = match target {
         EvidenceTarget::PendingSubtree => first,
         EvidenceTarget::SelectedMorsel => Arc::new(Plan::Deleted {
@@ -451,10 +451,7 @@ fn negative_probe_races_only_one_resident_filter_read() -> VortexResult<()> {
                 };
                 let filter = predicate.bind(&table)?;
                 let request = ScanRequest::new(Some(filter), Emit::project_all(&table));
-                let plan = Arc::new(Plan::Indexed {
-                    data,
-                    index: Arc::new(PositiveIndex(index)),
-                });
+                let plan = Arc::new(Plan::indexed(data, Arc::new(PositiveIndex(index))));
                 let scan = Scan::builder_with_scheduler(
                     plan,
                     request,
@@ -482,10 +479,10 @@ fn a_resident_key_never_waits_for_an_optional_remote_index() -> VortexResult<()>
     let index = ReadTarget::new(object, ByteRead::range(0, 1));
     let filter = gt(root(), lit(0_u64)).bind(&ID)?;
     for host in [Host::Fixed, Host::Tokio] {
-        let plan = Arc::new(Plan::Indexed {
-            data: RowIdLeaf::new(8, 1).into_plan(),
-            index: Arc::new(PositiveIndex(index)),
-        });
+        let plan = Arc::new(Plan::indexed(
+            RowIdLeaf::new(8, 1).into_plan(),
+            Arc::new(PositiveIndex(index)),
+        ));
         let scan = Scan::open_with_scheduler(
             plan,
             ScanRequest::new(Some(filter.clone()), Emit::project_all(&ID)),

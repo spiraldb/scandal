@@ -199,9 +199,10 @@ fn unequal_cuts_filter_before_windows_at_runtime_and_when_split() -> VortexResul
                 "read proven filter field {col}"
             );
         }
-        let mut splitter = Splitter::new(Arc::clone(&plan), 3)
+        let mut splitter = Splitter::builder(Arc::clone(&plan), 3)
             .with_scheduler(Arc::clone(&file.scheduler))
-            .with_request(request.clone());
+            .with_request(request.clone())
+            .start();
         let SplitterProgress::Done(splits) = splitter.step()? else {
             vortex_bail!("resident split blocked")
         };

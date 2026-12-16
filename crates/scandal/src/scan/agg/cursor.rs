@@ -3,7 +3,7 @@
 use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_error::{VortexResult, vortex_bail};
 
-use super::{AccumulatorSet, AggRequest, AggregateBatch};
+use super::{AccumulatorSet, AggregateBatch};
 
 pub(in crate::scan) struct PartialCursor {
     source: Source,
@@ -31,31 +31,26 @@ impl PartialCursor {
     pub(in crate::scan) fn advance(
         &mut self,
         state: &mut AccumulatorSet,
-        requests: &[AggRequest],
         max_input_rows: usize,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<bool> {
         if max_input_rows == 0 {
             vortex_bail!("aggregate partial row limit must be positive");
         }
-        if state.slots.len() != requests.len() {
-            vortex_bail!("aggregate slot count does not match the request count");
-        }
-
         let start = self.offset;
         let limit = start.saturating_add(max_input_rows);
         let more = match &mut self.source {
             Source::Batch(AggregateBatch::Dense(array)) => {
                 if start < array.len() {
                     let slice = array.slice(start..limit.min(array.len()))?;
-                    state.accumulate_batch(&slice, requests, ctx)?;
+                    state.accumulate_batch(&slice, ctx)?;
                 }
                 limit < array.len()
             }
             Source::Batch(AggregateBatch::Projected {
                 inputs, batches, ..
             }) => {
-                if inputs.remaining.len() != requests.len() {
+                if inputs.remaining.len() != state.slots.len() {
                     vortex_bail!("aggregate input count does not match the request count");
                 }
                 state.merge_partials(inputs)?;
@@ -64,10 +59,10 @@ impl PartialCursor {
                 let mut selected = Vec::new();
                 AccumulatorSet::visit_projected(inputs, batches, |slot, array| {
                     if array.len() <= limit {
-                        state.accumulate_array(slot, &requests[slot], array, ctx)
+                        state.slots[slot].accumulate_array(array, ctx)
                     } else {
                         let slice = array.slice(0..limit)?;
-                        state.accumulate_array(slot, &requests[slot], &slice, ctx)?;
+                        state.slots[slot].accumulate_array(&slice, ctx)?;
                         selected.push((slot, array.clone()));
                         Ok(())
                     }
@@ -79,7 +74,7 @@ impl PartialCursor {
             Source::Selected(slots) => {
                 for (slot, array) in slots.iter() {
                     let slice = array.slice(start..limit.min(array.len()))?;
-                    state.accumulate_array(*slot, &requests[*slot], &slice, ctx)?;
+                    state.slots[*slot].accumulate_array(&slice, ctx)?;
                 }
                 slots.retain(|(_, array)| array.len() > limit);
                 !slots.is_empty()

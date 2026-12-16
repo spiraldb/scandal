@@ -48,7 +48,7 @@ impl ExpandedFile {
         };
         let pruned = Arc::new(ZonePruningCounters::default());
         let counted = request.clone().with_pruned(Arc::clone(&pruned));
-        let plan = node.expand(&counted, io).await?;
+        let plan = counted.expand_checked(node, io).await?;
         if let Some(rows) = expected {
             plan.row_domain().check_extent(rows)?;
         }

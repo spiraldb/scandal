@@ -42,7 +42,7 @@ pub use host::ScanRequest;
 pub struct ExpansionRequest {
     request: ScanRequest,
     // A projected file must expose fields for the table-schema remap.
-    require_field_sources: bool,
+    require_exact_schema: bool,
     session: VortexSession,
     demand: Option<Arc<SubtreeDemand>>,
     /// Execution-local refinement of the compiled partial merge orders, indexed by
@@ -181,10 +181,17 @@ impl ExpansionRequest {
             .map(|hint| hint.column)
     }
 
+    /// Whether every physical field must retain its declared type, even
+    /// when it will not be read. Schema remapping needs the complete schema.
+    #[must_use]
+    pub fn requires_exact_schema(&self) -> bool {
+        self.require_exact_schema
+    }
+
     /// Whether the consumer needs to inspect fields before worker execution.
     #[must_use]
     pub fn requires_field_sources(&self) -> bool {
-        self.require_field_sources
+        self.require_exact_schema
             || self.request.hints.random_access
             || self.request.requirements.ordered.is_some()
     }

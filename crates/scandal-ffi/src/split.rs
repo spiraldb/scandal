@@ -48,8 +48,9 @@ pub extern "C" fn scandal_table_split(
         // SAFETY: `table` is non-null and valid.
         let tbl = unsafe { &*table };
         let scheduler = Arc::clone(tbl.runtime.scheduler());
-        let mut splitter =
-            Splitter::new(Arc::clone(&tbl.plan), num_splits).with_scheduler(Arc::clone(&scheduler));
+        let mut splitter = Splitter::builder(Arc::clone(&tbl.plan), num_splits)
+            .with_scheduler(Arc::clone(&scheduler))
+            .start();
 
         let splits = loop {
             match splitter.step().map_err(|e| {
