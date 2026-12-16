@@ -165,14 +165,14 @@ fn interactive_priority_dispatches_ahead_of_background_and_upgrades() {
     let mut pos_interactive = None;
 
     ready_stripes.update_with_priority(
-        stripe_key(1),
+        (ObjectId(1), 1),
         &mut pos_bg,
         Some(Eligibility::Ordinary),
         None,
         QueryPriority::Background,
     );
     ready_stripes.update_with_priority(
-        stripe_key(2),
+        (ObjectId(1), 2),
         &mut pos_interactive,
         Some(Eligibility::Ordinary),
         None,
@@ -184,7 +184,7 @@ fn interactive_priority_dispatches_ahead_of_background_and_upgrades() {
 
     // Upgrading stripe 1 from Background to Interactive updates its priority.
     ready_stripes.update_with_priority(
-        stripe_key(1),
+        (ObjectId(1), 1),
         &mut pos_bg,
         Some(Eligibility::Ordinary),
         None,
