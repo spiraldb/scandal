@@ -33,6 +33,11 @@ impl VortexFileNode {
         tail: FooterTail,
         io: &mut IoCx<'_>,
     ) -> VortexResult<FxHashMap<u32, BufferHandle>> {
+        // Resolving a field slot materializes its layout. A metadata-only tail
+        // cannot supply zone maps, so leave unrelated fields unopened.
+        if !tail.covers_segments(footer.segment_map()) {
+            return Ok(FxHashMap::default());
+        }
         let footer = footer.clone();
         io.compute(move |_| {
             let mut segments = FxHashMap::default();

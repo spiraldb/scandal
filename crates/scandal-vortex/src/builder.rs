@@ -452,6 +452,12 @@ async fn fetch_single_target(io: &mut IoCx<'_>, target: ReadTarget) -> VortexRes
 }
 
 impl FooterTail {
+    /// Deserialization validates ascending segment offsets. If the last segment
+    /// begins before our read, no complete segment is available in the tail.
+    pub(crate) fn covers_segments(&self, segments: &[SegmentSpec]) -> bool {
+        segments.last().is_some_and(|s| s.offset >= self.start)
+    }
+
     pub(crate) fn segment(&self, spec: &SegmentSpec) -> VortexResult<Option<BufferHandle>> {
         let Some(offset) = spec.offset.checked_sub(self.start) else {
             return Ok(None);
