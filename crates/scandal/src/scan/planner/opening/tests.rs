@@ -17,7 +17,7 @@ use super::{OpeningEvidence, PrunedWindows, ZoneDemand, ZoneInputs, ZonePart};
 use crate::compile::evidence::ZoneFacts;
 use crate::compile::{EvidenceEvaluator, ScanProgram, ZoneStats};
 use crate::io::{IoLimits, IoScheduler};
-use crate::plan::{ColumnSelection, FieldMaskOps, FieldOrdinal, IoContext};
+use crate::plan::{BoundFieldExt, ColumnSelection, FieldOrdinal, IoContext};
 use crate::scan::EvidencePolicy;
 
 #[derive(Default)]
@@ -37,7 +37,8 @@ impl ZoneInputs for Maps {
 
     fn describe(&self, input: &BoundExpression) -> VortexResult<Option<FieldOrdinal>> {
         self.descriptions.fetch_add(1, Ordering::Relaxed);
-        Ok(FieldMaskOps::physical_field(input, &schema())
+        Ok(input
+            .physical_field(&schema())
             .filter(|id| !(self.absent_b && id.0 == 1)))
     }
 

@@ -7,7 +7,7 @@ use crate::cache::CacheKey;
 use crate::compile::ScanProgram;
 use crate::io::{IoRequest, scheduler::ReadAheadLease};
 use crate::plan::{
-    ColumnSelection, Field, FieldMask, FieldMaskOps, FieldOrdinal, LeafNode, Plan, ReadBuffers,
+    ColumnSelection, Field, FieldMask, FieldMaskExt, FieldOrdinal, LeafNode, Plan, ReadBuffers,
     RowSet,
 };
 use crate::scan::frontier::{Morsel, SatisfactionBySlot};
@@ -225,7 +225,7 @@ impl MorselExecution {
                 let sf_opt = fields.dtype().as_struct_fields_opt();
                 for (idx, child) in fields.field_plans(masks)? {
                     let child_masks = match sf_opt.and_then(|sf| sf.field_name(idx)) {
-                        Some(name) => FieldMaskOps::step(masks, &Field::Name(name.clone())),
+                        Some(name) => masks.step(&Field::Name(name.clone())),
                         None => vec![FieldMask::All],
                     };
                     if is_root && child_masks.iter().any(FieldMask::matches_all) {

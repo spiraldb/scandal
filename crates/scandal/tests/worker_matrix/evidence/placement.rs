@@ -10,7 +10,7 @@ use scandal::operator::scan::{
     EvidenceAction, EvidenceEvent, EvidenceSkip, Scan, ScanOrder, ScanWorkerProgress,
 };
 use scandal::plan::Emit;
-use scandal::plan::{FieldMask, FieldMaskOps, FieldOrdinal, FieldSource, Plan, and, col, gt, lit};
+use scandal::plan::{FieldMask, FieldMaskExt, FieldOrdinal, FieldSource, Plan, and, col, gt, lit};
 use vortex_array::ExecutionCtx;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::buffer::BufferHandle;
@@ -32,7 +32,8 @@ impl FieldSource for Keys {
     }
 
     fn field_plans(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
-        Ok(FieldMaskOps::resolve_struct_indices(&self.dtype, masks)
+        Ok(masks
+            .resolve_struct_indices(&self.dtype)
             .into_iter()
             .map(|idx| (idx, Arc::clone(&self.children[idx])))
             .collect())

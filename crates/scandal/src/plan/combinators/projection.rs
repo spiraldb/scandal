@@ -13,9 +13,8 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use crate::compile::mask::rebind_bound_expr_to_dtype;
 use crate::format::SubtreeDemand;
 use crate::plan::{
-    BoundExpression, EvidenceCost, Field, FieldMask, FieldMaskOps, FieldOrdinal, IndexEvidence,
-    IoContext, MetadataRequest, PartitionRowIndex, PartitionSequence, PartitionSource, Plan,
-    SecondaryIndex,
+    BoundExpression, EvidenceCost, Field, FieldMask, FieldOrdinal, IndexEvidence, IoContext,
+    MetadataRequest, PartitionRowIndex, PartitionSequence, PartitionSource, Plan, SecondaryIndex,
 };
 
 use super::{CastLeaf, FieldMapping, RemapFieldSource};
@@ -111,7 +110,10 @@ impl SchemaProjection {
             .iter()
             .filter(|p| {
                 prune
-                    && FieldMaskOps::unchanged_inputs(&p.expression, &[&self.table, &self.physical])
+                    && crate::plan::fields::unchanged_inputs(
+                        &p.expression,
+                        &[&self.table, &self.physical],
+                    )
             })
             .filter_map(|p| {
                 rebind_bound_expr_to_dtype(&p.expression, &self.physical)
@@ -257,7 +259,10 @@ struct ProjectedIndex {
 
 impl ProjectedIndex {
     fn compatible(&self, expr: &BoundExpression) -> bool {
-        FieldMaskOps::unchanged_inputs(expr, &[&self.projection.table, &self.projection.physical])
+        crate::plan::fields::unchanged_inputs(
+            expr,
+            &[&self.projection.table, &self.projection.physical],
+        )
     }
 }
 

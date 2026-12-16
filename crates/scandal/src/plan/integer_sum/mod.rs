@@ -25,7 +25,7 @@ use vortex_session::registry::CachedId;
 use vortex_array::scalar_fn::builtin::cast::Cast;
 use vortex_functions::list_length::ListLength;
 
-use super::{AggRequest, FieldMaskOps, FieldOrdinal};
+use super::{AggRequest, BoundFieldExt, FieldOrdinal};
 
 impl AggRequest {
     /// Physical list field for a scalar integer sum of list lengths.
@@ -45,7 +45,7 @@ impl AggRequest {
         if list.dtype().is_nullable() && !input.dtype().is_nullable() {
             return None;
         }
-        FieldMaskOps::physical_field(list, physical)
+        list.physical_field(physical)
     }
 
     /// Answer an integer sum of list lengths given exact counts of non-null

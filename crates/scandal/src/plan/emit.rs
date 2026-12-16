@@ -1,4 +1,4 @@
-use crate::plan::{AggRequest, ColumnSelection, FieldMaskOps};
+use crate::plan::{AggRequest, ColumnSelection, FieldMaskExt};
 use vortex_array::dtype::{DType, Field, FieldMask, FieldName, FieldNames, Nullability};
 use vortex_array::expr::BoundExpression;
 use vortex_error::{VortexResult, vortex_bail};
@@ -141,11 +141,11 @@ fn build_projection_expr(
     }
     match dtype {
         DType::Struct(sf, nullability) => {
-            let indices = FieldMaskOps::resolve_struct_indices(dtype, masks);
+            let indices = masks.resolve_struct_indices(dtype);
             let mut all_flat = true;
             for &idx in &indices {
                 if let Some(name) = sf.field_name(idx) {
-                    let sub = FieldMaskOps::step(masks, &Field::Name(name.clone()));
+                    let sub = masks.step(&Field::Name(name.clone()));
                     if !sub.iter().any(FieldMask::matches_all) {
                         all_flat = false;
                         break;
@@ -162,7 +162,7 @@ fn build_projection_expr(
             let mut entries = Vec::with_capacity(indices.len());
             for idx in indices {
                 if let (Some(name), Some(ft)) = (sf.field_name(idx), sf.field_by_index(idx)) {
-                    let sub = FieldMaskOps::step(masks, &Field::Name(name.clone()));
+                    let sub = masks.step(&Field::Name(name.clone()));
                     let field_child = get_item(name.clone(), child.clone());
                     let sub_expr = build_projection_expr(&ft, &sub, field_child, depth + 1)?;
                     entries.push((name.clone(), sub_expr));
@@ -176,7 +176,7 @@ fn build_projection_expr(
             }
         }
         DType::List(elem, _) => {
-            let sub = FieldMaskOps::step(masks, &Field::ElementType);
+            let sub = masks.step(&Field::ElementType);
             if sub.is_empty() || sub.iter().any(FieldMask::matches_all) {
                 return Ok(child);
             }
@@ -186,7 +186,7 @@ fn build_projection_expr(
             Ok(list_transform(child, lambda))
         }
         DType::FixedSizeList(..) => {
-            let sub = FieldMaskOps::step(masks, &Field::ElementType);
+            let sub = masks.step(&Field::ElementType);
             if !sub.is_empty() && !sub.iter().any(FieldMask::matches_all) {
                 vortex_bail!("scan expressions cannot project inside fixed-size list elements");
             }

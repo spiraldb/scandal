@@ -16,7 +16,7 @@ use scandal::operator::scan::{
 };
 use scandal::plan::Emit;
 use scandal::plan::{
-    BoundExpression, EvidenceCost, FieldMask, FieldMaskOps, FieldOrdinal, FieldSource,
+    BoundExpression, EvidenceCost, FieldMask, FieldMaskExt, FieldOrdinal, FieldSource,
     IndexEvidence, IoContext, Plan, RowSet, SecondaryIndex, and, col, gt, lit, not_eq, root,
 };
 use vortex_array::ExecutionCtx;
@@ -205,7 +205,8 @@ impl FieldSource for TwoKeys {
 
     fn field_plans(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
         self.lowerings.fetch_add(1, Ordering::Relaxed);
-        Ok(FieldMaskOps::resolve_struct_indices(&self.dtype, masks)
+        Ok(masks
+            .resolve_struct_indices(&self.dtype)
             .into_iter()
             .map(|idx| (idx, Arc::clone(&self.keys[idx])))
             .collect())

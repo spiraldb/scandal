@@ -20,7 +20,7 @@ use scandal::compile::evidence::ZoneFacts;
 use scandal::compile::{CompiledConjunct, ZoneStats};
 use scandal::format::{ExpansionRequest, ResidentSelection};
 use scandal::plan::{
-    ColumnSelection, EvidenceCost, FieldMaskOps, FieldOrdinal, IndexEvidence, IoContext,
+    BoundFieldExt, ColumnSelection, EvidenceCost, FieldOrdinal, IndexEvidence, IoContext,
     MetadataRequest, RowSet, SecondaryIndex, ZoneBounds, ZoneSource,
 };
 
@@ -129,7 +129,7 @@ impl ParquetZoneSource {
         &self,
         input: &BoundExpression,
     ) -> VortexResult<Option<(usize, Arc<Field>)>> {
-        let Some(path) = FieldMaskOps::pure_field_path(input) else {
+        let Some(path) = input.pure_field_path() else {
             return Ok(None);
         };
         // Resolve by physical name. A projected table schema can renumber

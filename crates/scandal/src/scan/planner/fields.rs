@@ -9,7 +9,7 @@ use vortex_error::VortexResult;
 use super::metadata_aggregates::ResidualAggregateRows;
 use crate::compile::program::ResidualConjuncts;
 use crate::compile::{ScanMasks, ScanProgram};
-use crate::plan::{ColumnSelection, Emit, FieldMaskOps, PartitionSequence, Plan};
+use crate::plan::{BoundFieldExt, ColumnSelection, Emit, PartitionSequence, Plan};
 use crate::scan::Morsel;
 use crate::scan::compute::{dtype_contains_list, peel_dict_plan, resolve_path_in_plan};
 use crate::scan::unnest::{UnnestListTarget, try_resolve_unnest_list_target};
@@ -171,7 +171,7 @@ impl FieldDemand {
             return Ok(None);
         }
         let key_expr = &keys[0];
-        let Some(fp) = FieldMaskOps::pure_field_path(key_expr) else {
+        let Some(fp) = key_expr.pure_field_path() else {
             return Ok(None);
         };
         let Some(resolved) = resolve_path_in_plan(plan, &fp)? else {

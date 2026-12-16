@@ -13,12 +13,12 @@ use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_error::VortexResult;
 
-use super::FieldMaskOps;
 use crate::compile::ScanProgram;
 use crate::io::IoRequest;
 use crate::morsel::ConjunctEwmaTable;
 use crate::operator::scan::ScanRequest;
 use crate::plan::{DecodeContext, LeafNode, ListMapping, Plan, ReadBuffers, RowSet};
+use crate::plan::{FieldMaskExt, masks_for_indices};
 use crate::scan::Morsel;
 use crate::scan::compute::{
     ComputeBindings, ComputeSnapshot, MorselExecution, decode_plan_with_masks, resolve_ready_lists,
@@ -64,12 +64,12 @@ fn mixed_list_partitions_project_x_without_remapping_elements() -> VortexResult<
     .into_array();
     let fixed =
         FixedSizeListArray::try_new(elements.clone(), 3, Validity::NonNullable, 1)?.into_array();
-    let fixed_masks = FieldMaskOps::from_field_indices(fixed.dtype(), &[0]);
+    let fixed_masks = masks_for_indices(fixed.dtype(), &[0]);
     // The positional decoder can project fixed-size elements. Vortex's
     // expression ListTransform only accepts variable-size lists.
     assert!(ScanRequest::project_masks(fixed.dtype(), None, &fixed_masks).is_err());
-    let expected = FieldMaskOps::project_dtype(fixed.dtype(), &fixed_masks);
-    let projected = FieldMaskOps::project_array(fixed, &expected, true, &mut ctx)?;
+    let expected = fixed_masks.project_dtype(fixed.dtype());
+    let projected = crate::plan::projection::project_array(fixed, &expected, true, &mut ctx)?;
     assert_eq!(projected.dtype(), &expected);
     let offsets = PrimitiveArray::from_iter([0_u32, 1, 3]).into_array();
     let packed = ListArray::try_new(
@@ -101,7 +101,7 @@ fn mixed_list_partitions_project_x_without_remapping_elements() -> VortexResult<
         packed.dtype().clone(),
         vec![leaf(packed), shredded, leaf(views)],
     )?;
-    let masks = FieldMaskOps::from_field_indices(plan.dtype(), &[0]);
+    let masks = masks_for_indices(plan.dtype(), &[0]);
     let snapshot = ComputeSnapshot {
         bindings: Arc::new(ComputeBindings {
             evidence_observer: None,

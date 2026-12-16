@@ -17,7 +17,7 @@ use crate::compile::ZoneStats;
 use crate::io::IoRequest;
 use crate::operator::scan::ScanRequest;
 use crate::plan::{
-    DecodeContext, Emit, FieldMask, FieldMaskOps, FieldSource, IoContext, LeafNode, Plan,
+    DecodeContext, Emit, FieldMask, FieldMaskExt, FieldSource, IoContext, LeafNode, Plan,
     ReadBuffers, RowSet, ShareId, ZoneBounds, ZoneSelection, ZoneSource,
 };
 use crate::scan::{Scan, ScanOrder, ScanWorkerProgress};
@@ -155,7 +155,7 @@ impl FieldSource for TwoColStruct {
 
     fn field_plans(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
         let mut out = Vec::new();
-        for idx in FieldMaskOps::resolve_struct_indices(&self.dtype, masks) {
+        for idx in masks.resolve_struct_indices(&self.dtype) {
             match idx {
                 0 => out.push((0, Arc::clone(&self.c0))),
                 1 => out.push((1, Arc::clone(&self.c1))),
@@ -504,7 +504,7 @@ impl FieldSource for NullableTwoColStruct {
 
     fn field_plans(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
         let mut out = Vec::new();
-        for idx in FieldMaskOps::resolve_struct_indices(&self.dtype, masks) {
+        for idx in masks.resolve_struct_indices(&self.dtype) {
             match idx {
                 0 => out.push((0, Arc::clone(&self.c0))),
                 1 => out.push((1, Arc::clone(&self.c1))),

@@ -73,7 +73,7 @@ impl MergeProjection {
         let output = mask.bind(first)?.whole_fields()?;
         let fields = first.as_struct_fields_opt();
         for &id in &self.keys {
-            let dtype = Self::field(first, id)?;
+            let dtype = id.dtype_in(first)?;
             if !K::accepts_dtype(&dtype) {
                 vortex_bail!(
                     "Merge key field {} has type {dtype}, incompatible with {}",
@@ -85,7 +85,7 @@ impl MergeProjection {
         }
         let mut names = Vec::new();
         for (pos, &id) in output.iter().enumerate() {
-            self.dtypes.push(Self::field(first, id)?);
+            self.dtypes.push(id.dtype_in(first)?);
             if let Some(fields) = fields {
                 names.push(
                     fields
@@ -125,7 +125,7 @@ impl MergeProjection {
             for &id in self.keys.iter().chain(&self.payload) {
                 if fields.and_then(|sf| sf.field_name(id.0))
                     != other.and_then(|sf| sf.field_name(id.0))
-                    || Self::field(first, id)? != Self::field(schema, id)?
+                    || id.dtype_in(first)? != id.dtype_in(schema)?
                 {
                     vortex_bail!("Inconsistent merge field {} in run schema {schema}", id.0);
                 }
@@ -176,14 +176,5 @@ impl MergeProjection {
             vortex_bail!("Merge field {} must cover all {expected} rows", field.0);
         }
         Ok(())
-    }
-
-    fn field(dtype: &DType, id: FieldOrdinal) -> VortexResult<DType> {
-        match dtype {
-            DType::Struct(fields, _) => fields.field_by_index(id.0),
-            _ if id.0 == 0 => Some(dtype.clone()),
-            _ => None,
-        }
-        .ok_or_else(|| vortex_err!("Missing merge field {}", id.0))
     }
 }

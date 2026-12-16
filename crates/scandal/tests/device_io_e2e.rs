@@ -57,6 +57,7 @@ use scandal::io::{
 };
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
+use scandal::plan::FieldMaskExt;
 use scandal::plan::{
     ColumnSelection, DecodeContext, FieldOrdinal, FieldSource, IoContext, LeafNode, Plan,
     ReadBuffers, RowSet,
@@ -435,7 +436,7 @@ impl FieldSource for SingleColTable {
         &self,
         masks: &[scandal::plan::FieldMask],
     ) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
-        let indices = scandal::plan::FieldMaskOps::resolve_struct_indices(&self.dtype, masks);
+        let indices = masks.resolve_struct_indices(&self.dtype);
         if indices.contains(&0) {
             Ok(vec![(0, Arc::clone(&self.col))])
         } else {

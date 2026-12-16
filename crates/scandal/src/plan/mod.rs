@@ -28,7 +28,7 @@ mod node_task;
 pub(crate) mod ordered;
 mod partitions;
 mod preload_deletes;
-mod projection;
+pub(crate) mod projection;
 mod restriction;
 mod runs;
 pub use restriction::RowRestriction;
@@ -66,23 +66,23 @@ pub use traits::{
     Accumulator, AccumulatorRef, AggRequest, AggregateArgs, AggregateDTypes, AggregateEmptyOptions,
     AggregateFn, AggregateFnId, AggregateFnRef, AggregateFnSatisfaction, AggregateFnVTable,
     AggregateFnVTableExt, Arity, ArrayExprExt, AsyncLeafNode, Between, BetweenOptions,
-    BooleanOperator, BoundExpression, BoundProjection, ChildName, ColumnSelection, CompareOperator,
-    ConjunctSatisfaction, DecodeContext, DeleteSource, DynAccumulator, DynamicExprUpdates,
-    DynamicExpression, DynamicExpressionOptions, DynamicExpressionSource, Emit, EvidenceCost,
-    ExecutionArgs, ExpansionScope, Expression, Field, FieldGroup, FieldMask, FieldMaskOps,
-    FieldName, FieldOrdinal, FieldPath, FieldPathSet, FieldSource, FloatOrder, IndexEvidence,
-    IoContext, IoRequest, KeySlice, Lambda, LazyNode, LeafNode, LowerBound, MetadataSource,
-    NumericOperator, NumericalAggregateOpts, PartitionRowIndex, PartitionSource, PreloadedDeletes,
-    PreparedIndex, PruneDecision, ReadBuffers, ReadPreview, ResidentAggregates, RootIndex, RowSet,
-    ScalarCompareMode, ScalarEmptyOptions, ScalarFnExecutionResult, ScalarFnExprExt, ScalarFnId,
-    ScalarFnVTable, ScalarFnVTableExt, SecondaryIndex, SeekGranularity, ShareId, SlotId, SortOrder,
-    SplitAdvice, SplitCost, StrictComparison, TotalOrderFloatExtremum, TotalOrderFloatOpts,
-    TotalOrderFloatPartial, UpperBound, ZoneBounds, ZoneSelection, ZoneSource, ZoneStatRequest,
-    and, and_collect, between, bound, case_when, cast, checked_add, col, compare,
-    compare_with_mode, dynamic, dynamic_expression, eq, get_item, gt, gt_eq, ilike, in_list,
-    in_list_of, is_nan, is_not_null, is_null, like, list_contains, list_transform, lit, lt, lt_eq,
-    mask, not, not_eq, not_ilike, not_like, numeric, or, or_collect, pack, root, select,
-    select_exclude, var,
+    BooleanOperator, BoundExpression, BoundFieldExt, BoundProjection, ChildName, ColumnSelection,
+    CompareOperator, ConjunctSatisfaction, DecodeContext, DeleteSource, DynAccumulator,
+    DynamicExprUpdates, DynamicExpression, DynamicExpressionOptions, DynamicExpressionSource, Emit,
+    EvidenceCost, ExecutionArgs, ExpansionScope, Expression, Field, FieldGroup, FieldMask,
+    FieldMaskExt, FieldName, FieldOrdinal, FieldPath, FieldPathSet, FieldSource, FloatOrder,
+    IndexEvidence, IoContext, IoRequest, KeySlice, Lambda, LazyNode, LeafNode, LowerBound,
+    MetadataSource, NumericOperator, NumericalAggregateOpts, PartitionRowIndex, PartitionSource,
+    PreloadedDeletes, PreparedIndex, PruneDecision, ReadBuffers, ReadPreview, ResidentAggregates,
+    RootIndex, RowSet, ScalarCompareMode, ScalarEmptyOptions, ScalarFnExecutionResult,
+    ScalarFnExprExt, ScalarFnId, ScalarFnVTable, ScalarFnVTableExt, SecondaryIndex,
+    SeekGranularity, ShareId, SlotId, SortOrder, SplitAdvice, SplitCost, StrictComparison,
+    TotalOrderFloatExtremum, TotalOrderFloatOpts, TotalOrderFloatPartial, UpperBound, ZoneBounds,
+    ZoneSelection, ZoneSource, ZoneStatRequest, and, and_collect, between, bound, case_when, cast,
+    checked_add, col, compare, compare_with_mode, dynamic, dynamic_expression, eq, get_item, gt,
+    gt_eq, ilike, in_list, in_list_of, is_nan, is_not_null, is_null, like, list_contains,
+    list_transform, lit, lt, lt_eq, mask, masks_for_indices, not, not_eq, not_ilike, not_like,
+    numeric, or, or_collect, pack, root, select, select_exclude, var,
 };
 pub use unnest::{UnnestNullHandling, UnnestSpec};
 pub use value_bound::{MetadataRequest, ValueBound};

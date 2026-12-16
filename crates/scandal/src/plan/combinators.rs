@@ -32,9 +32,9 @@ pub(crate) use projection::SchemaProjection;
 
 use super::Plan;
 use super::traits::{
-    BoundExpression, DecodeContext, Field, FieldMask, FieldMaskOps, FieldOrdinal, FieldPath,
-    FieldSource, IoRequest, LeafNode, ReadBuffers, ReadPreview, RowSet, SeekGranularity,
-    ZoneBounds, ZoneSource,
+    BoundExpression, BoundFieldExt, DecodeContext, Field, FieldMask, FieldMaskExt, FieldOrdinal,
+    FieldPath, FieldSource, IoRequest, LeafNode, ReadBuffers, ReadPreview, RowSet, SeekGranularity,
+    ZoneBounds, ZoneSource, masks_for_indices,
 };
 
 // ============================================================================
@@ -179,8 +179,9 @@ impl ZoneSource for ConstantEvidenceSource {
         let Some(input) = input else {
             return Ok(Some(Arc::new(ZoneFacts::rows(self.zone_bounds()))));
         };
-        let Some((value, stats)) =
-            FieldMaskOps::physical_field(input, &self.dtype).and_then(|col| self.cols.get(&col))
+        let Some((value, stats)) = input
+            .physical_field(&self.dtype)
+            .and_then(|col| self.cols.get(&col))
         else {
             return Ok(None);
         };
@@ -494,7 +495,7 @@ impl RemapFieldSource {
                     _ => None,
                 })
                 .collect::<Vec<_>>();
-            return FieldMaskOps::from_field_indices(self.physical_fields.dtype(), &indices);
+            return masks_for_indices(self.physical_fields.dtype(), &indices);
         }
         masks
             .iter()
@@ -547,7 +548,7 @@ impl FieldSource for RemapFieldSource {
     }
 
     fn field_zones(&self, input: &BoundExpression, rows: u64) -> Option<Arc<dyn ZoneSource>> {
-        let field = FieldMaskOps::physical_field(input, &self.table_dtype)?;
+        let field = input.physical_field(&self.table_dtype)?;
         let FieldMapping::Physical(id) = self.mappings.get(field.0)? else {
             return None;
         };
@@ -581,7 +582,7 @@ impl FieldSource for RemapFieldSource {
         let DType::Struct(struct_fields, _) = &self.table_dtype else {
             vortex_bail!("RemapFieldSource table_dtype is not Struct");
         };
-        let requested = FieldMaskOps::resolve_struct_indices(&self.table_dtype, masks);
+        let requested = masks.resolve_struct_indices(&self.table_dtype);
 
         let physical_masks = self.physical_masks(masks, &requested);
         let phys_plans: FxHashMap<usize, Arc<Plan>> = if physical_masks.is_empty() {
@@ -645,7 +646,7 @@ impl FieldSource for RemapFieldSource {
     }
 
     fn split_advice(&self, masks: &[FieldMask]) -> Option<crate::plan::SplitAdvice> {
-        let requested = FieldMaskOps::resolve_struct_indices(&self.table_dtype, masks);
+        let requested = masks.resolve_struct_indices(&self.table_dtype);
         let physical = self.physical_masks(masks, &requested);
         if physical.is_empty() {
             return None;

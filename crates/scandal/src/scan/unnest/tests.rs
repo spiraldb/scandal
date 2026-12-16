@@ -15,7 +15,7 @@ use vortex_mask::Mask;
 use crate::compile::{EvidenceEvaluator, ScanProgram};
 use crate::operator::scan::ScanRequest;
 use crate::plan::{
-    ConstantLeaf, Emit, FieldMaskOps, FieldSource, Lambda, ListMapping, Plan, RowIdLeaf, RowSet,
+    ConstantLeaf, Emit, FieldMaskExt, FieldSource, Lambda, ListMapping, Plan, RowIdLeaf, RowSet,
     UnnestNullHandling, UnnestSpec, ZoneBounds, col, get_item, is_null, list_contains,
     list_transform, lit, not_eq, pack, root, var,
 };
@@ -70,7 +70,8 @@ impl<const N: usize> FieldSource for ViewFields<N> {
     }
 
     fn field_plans(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
-        Ok(FieldMaskOps::resolve_struct_indices(&self.dtype, masks)
+        Ok(masks
+            .resolve_struct_indices(&self.dtype)
             .into_iter()
             .map(|i| (i, Arc::clone(&self.columns[i])))
             .collect())

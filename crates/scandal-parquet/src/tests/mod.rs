@@ -41,10 +41,10 @@ use crate::stats::ParquetColumnZoneSource;
 use scandal::io::{ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
 use scandal::plan::{
-    AggRequest, ColumnSelection, CompareOperator, FieldMask, FieldMaskOps, FieldOrdinal,
-    FloatOrder, IndexEvidence, IoContext, MetadataRequest, PartitionSequence, Plan, ReadPreview,
-    RowSet, ScalarCompareMode, SecondaryIndex, SeekGranularity, ValueBound, ZoneSelection,
-    ZoneSource, bound,
+    AggRequest, ColumnSelection, CompareOperator, FieldMask, FieldOrdinal, FloatOrder,
+    IndexEvidence, IoContext, MetadataRequest, PartitionSequence, Plan, ReadPreview, RowSet,
+    ScalarCompareMode, SecondaryIndex, SeekGranularity, ValueBound, ZoneSelection, ZoneSource,
+    bound, masks_for_indices,
 };
 
 use crate::metadata::pq_err;
@@ -1129,7 +1129,7 @@ fn native_column_zones_footer_and_page_range_coalescing() -> VortexResult<()> {
         vortex_bail!("Expected exact plain page preview");
     };
     assert!(fields.resident_field_plan(FieldOrdinal(0)).is_none());
-    let masks = FieldMaskOps::from_field_indices(fields.dtype(), &[0]);
+    let masks = masks_for_indices(fields.dtype(), &[0]);
     let selected = fields.field_plans(&masks)?;
     let Plan::Zoned { data, zones } = selected[0].1.as_ref() else {
         vortex_bail!("Expected key pages even without a footer wrapper");

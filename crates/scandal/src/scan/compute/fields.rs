@@ -8,7 +8,7 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use crate::compile::ScanProgram;
 use crate::plan::{
-    Field, FieldMask, FieldMaskOps, FieldName, FieldOrdinal, FieldPath, FieldSource, Plan, SlotId,
+    Field, FieldMask, FieldMaskExt, FieldName, FieldOrdinal, FieldPath, FieldSource, Plan, SlotId,
 };
 
 use super::PlanStep;
@@ -107,7 +107,7 @@ impl<'a> ProjectedFields<'a> {
             });
         }
 
-        let requested = FieldMaskOps::resolve_struct_indices(table.dtype(), masks);
+        let requested = masks.resolve_struct_indices(table.dtype());
         if requested.iter().any(|idx| !covered.contains(idx)) {
             projection.singles = table.field_plans(masks)?;
             projection.singles.retain(|(idx, _)| !covered.contains(idx));
@@ -130,7 +130,7 @@ impl<'a> ProjectedFields<'a> {
             .field_name(index)
             .ok_or_else(|| vortex_err!("FieldSource index {index} out of bounds"))?;
         let field = Field::Name(name.clone());
-        let masks = FieldMaskOps::step(self.masks, &field);
+        let masks = self.masks.step(&field);
         if masks.is_empty() {
             vortex_bail!("FieldSource returned unrequested field {index}");
         }

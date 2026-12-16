@@ -13,7 +13,7 @@ use scandal::operator::scan::{
     EvidenceEvent, Scan, ScanOptions, ScanOrder, ScanRequest, ScanWorkerProgress,
 };
 use scandal::plan::{
-    BoundExpression, ColumnSelection, DecodeContext, FieldMask, FieldMaskOps, FieldOrdinal,
+    BoundExpression, ColumnSelection, DecodeContext, FieldMask, FieldMaskExt, FieldOrdinal,
     FieldSource, IoRequest, LeafNode, Plan, ReadBuffers, RowIdLeaf, RowSet, ZoneBounds, ZoneSource,
     and, col, lit, not_eq, root,
 };
@@ -115,7 +115,8 @@ impl FieldSource for Fields {
     }
 
     fn field_plans(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
-        Ok(FieldMaskOps::resolve_struct_indices(&self.dtype, masks)
+        Ok(masks
+            .resolve_struct_indices(&self.dtype)
             .into_iter()
             .map(|i| (i, Arc::clone(&self.columns[i])))
             .collect())

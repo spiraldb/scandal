@@ -21,7 +21,7 @@ use vortex_array::buffer::BufferHandle;
 use vortex_buffer::ByteBuffer;
 
 use crate::plan::{
-    ColumnSelection, DecodeContext, Field, FieldMask, FieldMaskOps, FieldOrdinal, FieldPath,
+    ColumnSelection, DecodeContext, Field, FieldMask, FieldMaskExt, FieldOrdinal, FieldPath,
     FieldSource, LeafNode, Plan, ReadBuffers, RowSet,
 };
 use crate::probe::random::{
@@ -77,7 +77,8 @@ impl FieldSource for Split {
         &self.dtype
     }
     fn field_plans(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
-        Ok(FieldMaskOps::resolve_struct_indices(&self.dtype, masks)
+        Ok(masks
+            .resolve_struct_indices(&self.dtype)
             .into_iter()
             .map(|i| (i, self.children[i].clone()))
             .collect())

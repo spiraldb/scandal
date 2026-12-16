@@ -4,7 +4,7 @@ use futures::future::BoxFuture;
 use scandal::RowDomain;
 use scandal::format::{ExpansionRequest, FileFormat};
 use scandal::io::{ByteRead, ObjectSpec, ReadTarget};
-use scandal::plan::{FieldMask, FieldMaskOps, FieldSource, IoContext, LazyNode, Plan, RowIdLeaf};
+use scandal::plan::{FieldMask, FieldMaskExt, FieldSource, IoContext, LazyNode, Plan, RowIdLeaf};
 use std::sync::Arc;
 use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
 use vortex_error::{VortexResult, vortex_err};
@@ -91,7 +91,8 @@ impl FieldSource for Sequence {
     }
 
     fn field_plans(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
-        FieldMaskOps::resolve_struct_indices(&self.dtype, masks)
+        masks
+            .resolve_struct_indices(&self.dtype)
             .into_iter()
             .map(|index| {
                 let base = match index {

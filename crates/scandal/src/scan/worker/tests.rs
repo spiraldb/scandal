@@ -44,7 +44,7 @@ use crate::plan::ListMapping;
 use crate::plan::{
     AggRequest, AggregateFnRef, ColumnSelection, CompareOperator, DecodeContext, DeleteSource,
     DynamicExpression, DynamicExpressionOptions, DynamicExpressionSource, Emit, EvidenceCost,
-    Field, FieldMask, FieldMaskOps, FieldOrdinal, FieldPath, FieldSource, IndexEvidence, IoContext,
+    Field, FieldMask, FieldMaskExt, FieldOrdinal, FieldPath, FieldSource, IndexEvidence, IoContext,
     LazyNode, LeafNode, PartitionRowIndex, PartitionSource, Plan, ReadBuffers, RowSet,
     ScalarFnExprExt, ScalarFnVTable, SecondaryIndex, SeekGranularity, ShareId, UnnestNullHandling,
     UnnestSpec, ZoneBounds, ZoneSelection, ZoneSource, and, cast, col, dynamic, eq, get_item, gt,
@@ -114,7 +114,7 @@ impl FieldSource for VecFieldSource {
     }
 
     fn field_plans(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
-        let indices = FieldMaskOps::resolve_struct_indices(&self.dtype, masks);
+        let indices = masks.resolve_struct_indices(&self.dtype);
         Ok(indices
             .into_iter()
             .filter_map(|i| self.cols.get(i).cloned().map(|p| (i, p)))
@@ -3065,7 +3065,7 @@ impl FieldSource for NullableVecFieldSource {
     }
 
     fn field_plans(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
-        let indices = FieldMaskOps::resolve_struct_indices(&self.dtype, masks);
+        let indices = masks.resolve_struct_indices(&self.dtype);
         Ok(indices
             .into_iter()
             .filter_map(|i| self.cols.get(i).cloned().map(|p| (i, p)))
@@ -5745,7 +5745,7 @@ impl FieldSource for SynthesizingListAndAsyncLeafTable {
     fn field_plans(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
         // Synthesizes brand-new `Arc<Plan::List>` and `Arc<Plan::AsyncLeaf>` allocations on EVERY call!
         let mut out = Vec::new();
-        for idx in FieldMaskOps::resolve_struct_indices(&self.dtype, masks) {
+        for idx in masks.resolve_struct_indices(&self.dtype) {
             match idx {
                 0 => {
                     let list_dt = DType::List(

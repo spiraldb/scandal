@@ -68,7 +68,7 @@ mod kv_cache_e2e_suite {
     use scandal::operator::scan::{Scan, ScanOptions, ScanOrder, ScanWorker, ScanWorkerProgress};
     use scandal::plan::{
         AggRequest, BoundExpression, ColumnSelection, DecodeContext, DeleteSource,
-        DynamicExpressionSource, Emit, FieldMask, FieldMaskOps, FieldPath, FieldSource, IoContext,
+        DynamicExpressionSource, Emit, FieldMask, FieldMaskExt, FieldPath, FieldSource, IoContext,
         LazyNode, LeafNode, NumericalAggregateOpts, Plan, PreloadedDeletes, ReadBuffers, RowSet,
         and, col, dynamic_expression, get_item, lit, lt, root,
     };
@@ -274,7 +274,7 @@ mod kv_cache_e2e_suite {
 
         fn field_plans(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
             let mut out = Vec::new();
-            for idx in FieldMaskOps::resolve_struct_indices(&self.dtype, masks) {
+            for idx in masks.resolve_struct_indices(&self.dtype) {
                 if let Some(col_plan) = self.cols.get(idx) {
                     out.push((idx, Arc::clone(col_plan)));
                 }

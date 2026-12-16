@@ -15,8 +15,8 @@ use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_err};
 
 use crate::plan::{
-    AggRequest, DeleteSource, FieldMaskOps, FieldOrdinal, IoContext, NodeTask, PreloadedDeletes,
-    RowSet, ZoneBounds, ZoneSelection, ZoneSource,
+    AggRequest, DeleteSource, FieldOrdinal, IoContext, NodeTask, PreloadedDeletes, RowSet,
+    ZoneBounds, ZoneSelection, ZoneSource, masks_for_indices,
 };
 
 use super::compute::RandomOutput;
@@ -343,7 +343,7 @@ impl ChunkDesc {
             return;
         };
         let indices: Vec<_> = columns.iter().map(|c| c.0).collect();
-        let masks = FieldMaskOps::from_field_indices(fields.dtype(), &indices);
+        let masks = masks_for_indices(fields.dtype(), &indices);
         let Ok(fetched) = fields.field_plans(&masks) else {
             return;
         };

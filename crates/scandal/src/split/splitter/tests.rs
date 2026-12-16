@@ -9,7 +9,7 @@ use super::{Splitter, SplitterStats};
 use crate::kernel::RowSet;
 use crate::operator::scan::ScanRequest;
 use crate::plan::{
-    ColumnSelection, FieldMask, FieldMaskOps, FieldOrdinal, FieldSource, SplitAdvice, SplitCost,
+    ColumnSelection, FieldMask, FieldMaskExt, FieldOrdinal, FieldSource, SplitAdvice, SplitCost,
 };
 use crate::plan::{DeleteSource, IoContext, Plan, RowIdLeaf};
 use crate::split::SplitterProgress;
@@ -213,7 +213,7 @@ impl FieldSource for ColumnCuts {
         vortex_bail!("planning a cut should not open a column")
     }
     fn split_advice(&self, masks: &[FieldMask]) -> Option<SplitAdvice> {
-        let columns = FieldMaskOps::resolve_struct_indices(&self.0, masks);
+        let columns = masks.resolve_struct_indices(&self.0);
         let cut = if columns.contains(&1) { 60 } else { 40 };
         Some(SplitAdvice {
             interior_cost: SplitCost::Expensive,
@@ -239,7 +239,9 @@ fn physical_cuts_use_only_requested_columns() -> VortexResult<()> {
     });
     let invalid = ColumnSelection::from_indices(vec![FieldOrdinal(0), FieldOrdinal(99)]);
     assert_eq!(
-        FieldMaskOps::resolve_struct_indices(&dtype, &invalid.to_field_masks(&dtype)),
+        invalid
+            .to_field_masks(&dtype)
+            .resolve_struct_indices(&dtype),
         [0]
     );
     assert!(ScanRequest::project_columns(&dtype, None, invalid).is_err());

@@ -30,7 +30,7 @@ use vortex_functions::list_transform::{ListTransform, ListTransformOptions};
 use vortex_functions::select::Select;
 
 use crate::compile::ScanProgram;
-use crate::plan::{AggRequest, Emit, FieldMaskOps, FieldOrdinal, UnnestSpec};
+use crate::plan::{AggRequest, Emit, FieldMaskExt, FieldOrdinal, UnnestSpec};
 
 /// Identity in compiled order. Never use a position in a residual slice as
 /// a ScanProgram ordinal. An unnest predicate has a separate coordinate space.
@@ -399,7 +399,7 @@ impl SubtreeDemand {
     }
 
     /// Steps one level into `Struct` child `(field_name, field_dtype)`:
-    /// - Narrows `field_masks` via [`FieldMaskOps::step`].
+    /// - Narrows `field_masks` via [`FieldMaskExt::step`].
     /// - Strips outer `GetItem(field_name, Root)` (and `Select` / `Pack` wrappers), producing
     ///   child-rooted `filters` and `SubtreeOutput` bound to `field_dtype`.
     /// - Sets `has_opaque_filters = true` (and downgrades `Aggregate` to `Project`)
@@ -411,7 +411,7 @@ impl SubtreeDemand {
         field_dtype: &DType,
     ) -> Self {
         let name: FieldName = field_name.into();
-        let field_masks = FieldMaskOps::step(&self.field_masks, &Field::Name(name.clone()));
+        let field_masks = self.field_masks.step(&Field::Name(name.clone()));
 
         let mut filters = Vec::new();
         let mut intact = true;
@@ -489,7 +489,7 @@ impl SubtreeDemand {
         elem_dtype: &DType,
         allow_agg_pushdown: bool,
     ) -> Self {
-        let field_masks = FieldMaskOps::step(&self.field_masks, &Field::ElementType);
+        let field_masks = self.field_masks.step(&Field::ElementType);
 
         let mut filters = Vec::new();
         let mut intact = true;
@@ -733,10 +733,9 @@ fn narrow_emit_to_struct_field(
                 // element subfields + any sibling subfields inside `field_name`), while the root
                 // scan executes the actual `UNNEST` + `post_filter` + `projection`.
                 let split = crate::compile::ScanMasks::split_unnest_masks(spec);
-                let sub_masks = FieldMaskOps::step(
-                    &split.physical_root_masks,
-                    &Field::Name(field_name.clone()),
-                );
+                let sub_masks = split
+                    .physical_root_masks
+                    .step(&Field::Name(field_name.clone()));
                 if sub_masks.is_empty() {
                     Some(Emit::Project(BoundExpression::new_root(
                         field_dtype.clone(),

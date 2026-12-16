@@ -7,7 +7,7 @@ use vortex_array::arrays::{PrimitiveArray, VarBinViewArray};
 use vortex_array::dtype::{DType, FieldPath, Nullability, PType};
 use vortex_error::VortexResult;
 
-use super::{layouts, leaf};
+use super::{Split, layouts, leaf};
 use crate::io::IoScheduler;
 use crate::kernel::SortOrder;
 use crate::plan::{ColumnSelection, FieldMask, FieldOrdinal, FieldSource, Plan};
@@ -62,7 +62,11 @@ fn bind_checks_projected_names_and_types_but_allows_unrelated_schema_changes() -
     });
     let files = [Arc::clone(&ints[0]), Arc::clone(&strings[1])];
     let payload = ColumnSelection::from_indices(vec![FieldOrdinal(1)]);
-    for second in [Arc::clone(&files[1]), renamed] {
+    let nullable = layouts(
+        PrimitiveArray::from_option_iter([Some(1_i32), None]).into_array(),
+        None,
+    )?;
+    for second in [Arc::clone(&files[1]), renamed, Arc::clone(&nullable[0])] {
         let incompatible = [Arc::clone(&files[0]), second];
         assert!(random(&incompatible, payload.clone()).is_err());
         assert!(sorted(&incompatible, 0, payload.clone()).is_err());
@@ -165,9 +169,51 @@ fn a_format_cannot_omit_a_bound_payload_before_publication() -> VortexResult<()>
             .expect_err("sorted lookup omitted payload"),
     ] {
         assert!(
-            error.to_string().contains("decoded probe payload"),
+            error.to_string().contains("decoded probe projection"),
             "{error}"
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_hidden_signed_key_cannot_match_unsigned_bytes() -> VortexResult<()> {
+    let nn = Nullability::NonNullable;
+    let ty = DType::Primitive(PType::I64, nn);
+    let dtype = DType::struct_([("id", ty.clone()), ("payload", ty)], nn);
+    for validity in [
+        None,
+        Some(leaf(
+            vortex_array::arrays::BoolArray::from_iter([true, true]).into_array(),
+        )),
+    ] {
+        let fields = Split {
+            dtype: if validity.is_some() {
+                dtype.as_nullable()
+            } else {
+                dtype.clone()
+            },
+            children: [
+                leaf(PrimitiveArray::from_iter([0_u64, u64::MAX]).into_array()),
+                leaf(PrimitiveArray::from_iter([1_i64, 2]).into_array()),
+            ],
+            validity,
+        };
+        let plan = Arc::new(Plan::Struct {
+            row_count: 2,
+            fields: Arc::new(fields),
+        });
+        let mut seek = sorted(
+            &[plan],
+            0,
+            ColumnSelection::from_indices(vec![FieldOrdinal(1)]),
+        )?;
+        seek.push_input(&[-1])?;
+        seek.finish_input();
+        let err = seek
+            .step_inline()
+            .expect_err("key bytes were interpreted with a different signedness");
+        assert!(err.to_string().contains("declared type"), "{err}");
     }
     Ok(())
 }

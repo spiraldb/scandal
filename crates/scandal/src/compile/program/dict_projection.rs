@@ -13,7 +13,7 @@ use vortex_functions::select::{FieldSelection, Select};
 use crate::compile::dict_pushdown::DictPushdownCompiler;
 use crate::compile::mask::ScanMasks;
 use crate::compile::stats_expr::CompiledConjunct;
-use crate::plan::{Emit, Field, FieldMask, FieldMaskOps, FieldPath};
+use crate::plan::{BoundFieldExt, Emit, Field, FieldMask, FieldPath};
 
 use super::ScanProgram;
 
@@ -180,7 +180,7 @@ impl ScanProgram {
     ) {
         if let Some(FieldSelection::Include(fields)) = node.as_opt::<Select>()
             && node.children().len() == 1
-            && let Some(base_fp) = FieldMaskOps::pure_field_path(node.child(0))
+            && let Some(base_fp) = node.child(0).pure_field_path()
         {
             let base_parts = base_fp.parts();
             for k in 1..=base_parts.len() {

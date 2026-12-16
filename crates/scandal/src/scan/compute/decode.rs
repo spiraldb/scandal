@@ -11,7 +11,7 @@ use super::DecodeCache;
 use crate::compile::ScanProgram;
 use crate::morsel::CanonicalSlots;
 use crate::plan::{
-    ColumnSelection, DecodeContext, FieldMask, FieldMaskOps, Plan, ReadBuffers, RowSet,
+    ColumnSelection, DecodeContext, FieldMask, FieldMaskExt, Plan, ReadBuffers, RowSet,
 };
 use crate::scan::planner::expansion::DeleteAction;
 
@@ -164,13 +164,13 @@ impl<'a> DecodeBindings<'a> {
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
         if self.program.is_some() {
-            return FieldMaskOps::project_leaf(array, masks, is_root, ctx);
+            return crate::plan::projection::project_leaf(array, masks, is_root, ctx);
         }
         if masks.iter().any(FieldMask::matches_all) {
             return Ok(array);
         }
-        let output = FieldMaskOps::project_dtype(array.dtype(), masks);
-        FieldMaskOps::project_array(array, &output, true, ctx)
+        let output = masks.project_dtype(array.dtype());
+        crate::plan::projection::project_array(array, &output, true, ctx)
     }
 
     pub(super) fn positional(canonical_slots: &'a CanonicalSlots) -> Self {

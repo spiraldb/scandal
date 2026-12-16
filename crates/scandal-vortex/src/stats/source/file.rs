@@ -18,7 +18,7 @@ use vortex_layout::layouts::file_stats::AggregateStats;
 use scandal::compile::ZoneStats;
 use scandal::compile::evidence::ZoneFacts;
 use scandal::plan::{
-    AggRequest, Field, FieldMaskOps, IntegerSum, IoContext, MetadataRequest, ResidentAggregates,
+    AggRequest, BoundFieldExt, Field, IntegerSum, IoContext, MetadataRequest, ResidentAggregates,
     ZoneBounds, ZoneSelection, ZoneSource, ZoneStatRequest,
 };
 
@@ -183,7 +183,7 @@ impl VortexFileZoneSource {
         if self.row_count == 0 {
             return Ok(None);
         }
-        let Some(path) = FieldMaskOps::pure_field_path(input) else {
+        let Some(path) = input.pure_field_path() else {
             return Ok(None);
         };
         let Some((agg_stats, col_dtype)) = self.lookup_path_stats(&path) else {
@@ -239,7 +239,7 @@ impl ZoneSource for VortexFileZoneSource {
         let Some(input) = input else {
             return Ok(Some(Arc::new(ZoneFacts::rows(self.zone_bounds()))));
         };
-        let Some(path) = FieldMaskOps::pure_field_path(input) else {
+        let Some(path) = input.pure_field_path() else {
             return Ok(None);
         };
         if self.row_count == 0

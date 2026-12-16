@@ -6,7 +6,7 @@ use rustc_hash::FxHashMap;
 use scandal::compile::ZoneStats;
 use scandal::compile::evidence::ZoneFacts;
 use scandal::format::ZoneInputs;
-use scandal::plan::{AggRequest, FieldMaskOps, FieldOrdinal, IoContext, ValueBound, ZoneBounds};
+use scandal::plan::{AggRequest, BoundFieldExt, FieldOrdinal, IoContext, ValueBound, ZoneBounds};
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::min::Min;
 use vortex_array::aggregate_fn::fns::null_count::NullCount;
@@ -61,7 +61,7 @@ impl ManifestBounds {
 
     /// The top-level column `input` reads, when it is a plain column reference.
     fn column_index(&self, input: &BoundExpression) -> Option<FieldOrdinal> {
-        FieldMaskOps::physical_field(input, &self.dtype)
+        input.physical_field(&self.dtype)
     }
 }
 

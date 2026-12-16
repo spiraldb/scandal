@@ -12,7 +12,7 @@ use scandal::RowDomain;
 use scandal::format::{ExpansionRequest, FileFormat};
 use scandal::io::{ByteRead, ObjectSpec, ReadTarget};
 use scandal::plan::{
-    ConstantLeaf, FieldMask, FieldMaskOps, FieldSource, IoContext, LazyNode, Plan,
+    ConstantLeaf, FieldMask, FieldMaskExt, FieldSource, IoContext, LazyNode, Plan,
 };
 use scandal_datafusion_adapter::{ScandalTableConfig, ScandalTableFunction, ScandalTableProvider};
 use vortex_array::dtype::DType;
@@ -156,7 +156,8 @@ impl FieldSource for Sample {
         &self.dtype
     }
     fn field_plans(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
-        Ok(FieldMaskOps::resolve_struct_indices(&self.dtype, masks)
+        Ok(masks
+            .resolve_struct_indices(&self.dtype)
             .into_iter()
             .map(|idx| {
                 (

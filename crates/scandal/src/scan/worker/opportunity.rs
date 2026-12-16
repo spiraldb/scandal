@@ -5,7 +5,7 @@
 mod tests;
 
 use super::*;
-use crate::plan::ReadPreview;
+use crate::plan::{BoundFieldExt, FieldMaskExt, ReadPreview};
 use crate::scan::EvidencePolicy;
 use crate::scan::scheduling::EvidenceCostInputs;
 use vortex_array::scalar_fn::builtin::get_item::GetItem;
@@ -31,7 +31,7 @@ impl ScanWorker {
                 return None;
             }
             if expr.as_opt::<GetItem>().is_some() {
-                let id = FieldMaskOps::physical_field(expr, dtype)?;
+                let id = expr.physical_field(dtype)?;
                 return (*field.get_or_insert(id) == id).then_some(());
             }
             for child in expr.children() {
@@ -280,7 +280,7 @@ impl ScanWorker {
             _ => match data.dtype() {
                 DType::Struct(sf, _) => {
                     let masks = filter_cols.to_field_masks(data.dtype());
-                    let indices = FieldMaskOps::resolve_struct_indices(data.dtype(), &masks);
+                    let indices = masks.resolve_struct_indices(data.dtype());
                     indices
                         .into_iter()
                         .filter_map(|idx| sf.field_by_index(idx))

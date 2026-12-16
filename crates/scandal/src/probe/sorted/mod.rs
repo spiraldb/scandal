@@ -44,6 +44,7 @@ mod tests {
     };
 
     use super::{MatchMode, SortedProbe, SortedProbeOrderMode, SortedProbeProgress};
+    use crate::plan::FieldMaskExt;
 
     #[derive(Debug)]
     struct SortedLeaf {
@@ -145,7 +146,7 @@ mod tests {
             masks: &[crate::plan::FieldMask],
         ) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
             let mut out = Vec::new();
-            for idx in crate::plan::FieldMaskOps::resolve_struct_indices(&self.dtype, masks) {
+            for idx in masks.resolve_struct_indices(&self.dtype) {
                 match idx {
                     0 => out.push((0, Arc::clone(&self.key))),
                     1 => out.push((1, Arc::clone(&self.payload))),

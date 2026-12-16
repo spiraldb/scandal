@@ -50,12 +50,8 @@ impl<K: ProbeKey> SortedRuns<K> {
                 let chunk = &file_state.chunks()[chunk_idx];
                 let chunk_plan = &chunk.plan;
                 let field;
-                let dtype = if keys.composite_spec.is_none() && chunk_plan.dtype().is_struct() {
-                    field = chunk_plan
-                        .dtype()
-                        .as_struct_fields_opt()
-                        .and_then(|fields| fields.field_by_index(key_col.0))
-                        .ok_or_else(|| vortex_err!("missing sorted key column {}", key_col.0))?;
+                let dtype = if keys.composite_spec.is_none() {
+                    field = key_col.dtype_in(chunk_plan.dtype())?;
                     &field
                 } else {
                     chunk_plan.dtype()
@@ -217,7 +213,7 @@ impl SortedKeys {
         let mut keys = Vec::with_capacity(matches.len());
         let mut batches = Vec::with_capacity(matches.len());
         for m in matches {
-            let payload = output.decode(&mut wave, m.projection_id, &self.canonical_slots, ctx)?;
+            let payload = wave.decode(m.projection_id, &self.canonical_slots, ctx)?;
             let key_batch = match m.order_key {
                 Some(key) if key != m.projection_id => {
                     wave.decode(key, &self.canonical_slots, ctx)?

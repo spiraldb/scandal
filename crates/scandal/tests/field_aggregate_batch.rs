@@ -20,7 +20,7 @@ use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
 use scandal::plan::{
     AggRequest, AggregateFnVTableExt, ColumnSelection, DecodeContext, Emit, FieldMask,
-    FieldMaskOps, FieldOrdinal, FieldSource, IoContext, LeafNode, NumericalAggregateOpts, Plan,
+    FieldMaskExt, FieldOrdinal, FieldSource, IoContext, LeafNode, NumericalAggregateOpts, Plan,
     ReadBuffers, ResidentAggregates, RowSet, ZoneBounds, ZoneSelection, ZoneSource, col, gt, lit,
 };
 
@@ -167,7 +167,8 @@ impl FieldSource for Fields {
     }
 
     fn field_plans(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
-        Ok(FieldMaskOps::resolve_struct_indices(&self.dtype, masks)
+        Ok(masks
+            .resolve_struct_indices(&self.dtype)
             .into_iter()
             .map(|i| (i, Arc::clone(&self.columns[i])))
             .collect())

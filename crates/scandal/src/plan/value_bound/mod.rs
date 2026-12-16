@@ -12,10 +12,9 @@ use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 
-use super::traits::extract_pure_field_path;
 use super::{
     AggRequest, AggregateFnRef, AggregateFnVTable, AggregateFnVTableExt, BoundExpression,
-    FieldMaskOps, FieldOrdinal, NumericalAggregateOpts, ZoneBounds,
+    BoundFieldExt, FieldOrdinal, NumericalAggregateOpts, ZoneBounds,
 };
 use crate::compile::ZoneStats;
 
@@ -49,7 +48,7 @@ impl ValueBound {
 
     #[must_use]
     pub fn from_zone_stats(&self, stats: &ZoneStats, rows: u64) -> Option<Scalar> {
-        extract_pure_field_path(&self.input)?;
+        self.input.pure_field_path()?;
         let dtype = self.input.dtype();
         if stats.null_count == Some(rows) {
             return Some(Scalar::null(dtype.as_nullable()));
@@ -123,7 +122,7 @@ impl MetadataRequest {
 
     #[must_use]
     pub fn physical_field(&self, physical: &DType) -> Option<FieldOrdinal> {
-        FieldMaskOps::physical_field(self.input()?, physical)
+        self.input()?.physical_field(physical)
     }
 
     /// After validating a physical field mapping, ask the same question
@@ -214,7 +213,7 @@ impl MetadataRequest {
         if !matches!(self, Self::Bound(_)) && !self.is::<NullCount>() {
             return None;
         }
-        extract_pure_field_path(self.input()?)?;
+        self.input()?.pure_field_path()?;
         Some(
             zones
                 .iter()

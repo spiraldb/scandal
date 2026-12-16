@@ -24,7 +24,7 @@ use vortex_session::VortexSession;
 use super::super::metadata::{arrow_field_to_vortex_dtype, pq_err};
 use super::super::pages::hybrid_codes::PageValidity;
 use super::super::pages::plain::PlainDecoder;
-use scandal::plan::{Field as MaskStep, FieldMask, FieldMaskOps, FieldOrdinal};
+use scandal::plan::{Field as MaskStep, FieldMask, FieldMaskExt, FieldOrdinal, masks_for_indices};
 
 const PARQUET_VARIANT_EXT_NAME: &str = "arrow.parquet.variant";
 
@@ -77,7 +77,7 @@ impl CompiledNestedField {
         session: &VortexSession,
     ) -> VortexResult<Self> {
         let raw_indices: Vec<usize> = ids.iter().map(|f| f.0).collect();
-        let masks = FieldMaskOps::from_field_indices(&self.dtype, &raw_indices);
+        let masks = masks_for_indices(&self.dtype, &raw_indices);
         self.project_masks(
             parquet_schema,
             full_arrow_fields,
@@ -229,7 +229,7 @@ fn project_subtree(
                 cur += count_arrow_leaves(f.data_type());
             }
 
-            let indices = FieldMaskOps::resolve_struct_indices(dt, masks);
+            let indices = masks.resolve_struct_indices(dt);
             let mut proj_arrow_fields = Vec::with_capacity(indices.len());
             let mut proj_names: Vec<FieldName> = Vec::with_capacity(indices.len());
             let mut proj_dtypes = Vec::with_capacity(indices.len());
@@ -242,7 +242,7 @@ fn project_subtree(
                 let child_dt = sf
                     .field_by_index(idx)
                     .ok_or_else(|| vortex_err!("Struct sub-dtype {idx} out of bounds"))?;
-                let sub_masks = FieldMaskOps::step(masks, &MaskStep::Name(name.clone()));
+                let sub_masks = masks.step(&MaskStep::Name(name.clone()));
                 let (c_af, c_dt, c_leaves) = project_subtree(
                     arrow_fields[idx].as_ref(),
                     &child_dt,
@@ -269,7 +269,7 @@ fn project_subtree(
             | DataType::LargeListView(elem_af),
             DType::List(elem_dt, nullability),
         ) => {
-            let elem_masks = FieldMaskOps::step(masks, &MaskStep::ElementType);
+            let elem_masks = masks.step(&MaskStep::ElementType);
             let effective = if elem_masks.is_empty() && !masks.is_empty() {
                 masks
             } else {
@@ -295,7 +295,7 @@ fn project_subtree(
             DataType::FixedSizeList(elem_af, sz),
             DType::FixedSizeList(elem_dt, list_size, nullability),
         ) => {
-            let elem_masks = FieldMaskOps::step(masks, &MaskStep::ElementType);
+            let elem_masks = masks.step(&MaskStep::ElementType);
             let effective = if elem_masks.is_empty() && !masks.is_empty() {
                 masks
             } else {

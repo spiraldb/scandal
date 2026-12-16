@@ -19,7 +19,7 @@ use scandal::io::{ByteRead, IoIntent, IoRequest, ObjectId, ObjectIdentity, ReadH
 use scandal::kernel::RowSet;
 use scandal::operator::scan::ScanRequest;
 use scandal::plan::{
-    AggRequest, Field, FieldMask, FieldMaskOps, FieldOrdinal, IoContext, LazyNode, MetadataRequest,
+    AggRequest, Field, FieldMask, FieldMaskExt, FieldOrdinal, IoContext, LazyNode, MetadataRequest,
     Plan, RowRestriction, ValueBound, ZoneSelection, ZoneSource,
 };
 use vortex_array::buffer::BufferHandle;
@@ -143,7 +143,7 @@ impl VortexLowerCx {
         } else {
             demand
         };
-        let cols = FieldMaskOps::resolve_struct_indices(layout.dtype(), demand.field_masks());
+        let cols = demand.field_masks().resolve_struct_indices(layout.dtype());
         let split_cols = (!cols.is_empty()).then(|| cols.into_iter().map(FieldOrdinal).collect());
         let cx = self
             .with_split_cols(split_cols)
@@ -266,13 +266,13 @@ fn collect_layout_segment_announces(
         }
         let num_fields = layout.nslots().saturating_sub(1);
         let sf_opt = layout.dtype().as_struct_fields_opt();
-        let indices = FieldMaskOps::resolve_struct_indices(layout.dtype(), masks);
+        let indices = masks.resolve_struct_indices(layout.dtype());
         for idx in indices {
             if idx >= num_fields {
                 continue;
             }
             let child_masks = match sf_opt.and_then(|sf| sf.field_name(idx)) {
-                Some(name) => FieldMaskOps::step(masks, &Field::Name(name.clone())),
+                Some(name) => masks.step(&Field::Name(name.clone())),
                 None => vec![FieldMask::All],
             };
             if !child_masks.is_empty()
@@ -388,7 +388,7 @@ fn collect_layout_segment_announces(
             )?;
         }
         if let Some(elements) = layout.slot(0)? {
-            let sub = FieldMaskOps::step(masks, &Field::ElementType);
+            let sub = masks.step(&Field::ElementType);
             let elem_masks = if sub.is_empty() {
                 vec![FieldMask::All]
             } else {

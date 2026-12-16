@@ -1,7 +1,7 @@
 //! Explicit host output requests must resolve completely. Physical demand
 //! is allowed to mention columns outside the current subtree.
 
-use super::{ColumnSelection, FieldMaskOps, FieldOrdinal};
+use super::{ColumnSelection, FieldMaskExt, FieldOrdinal};
 use vortex_array::dtype::{DType, Field, FieldMask};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
@@ -15,7 +15,7 @@ pub struct BoundProjection<'a> {
 impl ColumnSelection {
     /// Check all explicit paths, including paths hidden by a wider selection.
     pub fn bind<'a>(&self, schema: &'a DType) -> VortexResult<BoundProjection<'a>> {
-        FieldMaskOps::check_names(schema)?;
+        crate::plan::projection::check_names(schema)?;
         if let Some(&FieldOrdinal(last)) = self.indices().and_then(|ids| ids.last()) {
             let count = schema
                 .as_struct_fields_opt()
@@ -36,7 +36,7 @@ impl ColumnSelection {
             let mut dtype = schema.clone();
             for (depth, field) in path.parts().iter().enumerate() {
                 if depth != 0 {
-                    FieldMaskOps::check_names(&dtype)?;
+                    crate::plan::projection::check_names(&dtype)?;
                 }
                 dtype = match (&dtype, field) {
                     (DType::Struct(fields, _), Field::Name(name)) => fields
@@ -88,19 +88,40 @@ impl BoundProjection<'_> {
         }) {
             vortex_bail!("expected whole top-level fields");
         }
-        Ok(
-            FieldMaskOps::resolve_struct_indices(self.schema, &self.masks)
-                .into_iter()
-                .map(FieldOrdinal)
-                .collect(),
-        )
+        Ok(self
+            .masks
+            .resolve_struct_indices(self.schema)
+            .into_iter()
+            .map(FieldOrdinal)
+            .collect())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plan::{BoundExpression, BoundFieldExt};
     use vortex_array::dtype::{FieldPath, Nullability};
+
+    #[test]
+    fn a_whole_struct_cannot_use_its_first_columns_evidence() -> VortexResult<()> {
+        let nn = Nullability::NonNullable;
+        let scalar = DType::Bool(nn);
+        let schema = DType::struct_([("flag", scalar.clone())], nn);
+        assert_eq!(
+            BoundExpression::new_root(schema.clone()).top_field_ordinal(),
+            None
+        );
+        assert_eq!(
+            FieldOrdinal(0).bind_input(&schema)?.top_field_ordinal(),
+            Some(FieldOrdinal(0))
+        );
+        assert_eq!(
+            BoundExpression::new_root(scalar).top_field_ordinal(),
+            Some(FieldOrdinal(0))
+        );
+        Ok(())
+    }
 
     #[test]
     fn a_wider_demand_cannot_hide_an_invalid_path() {

@@ -4,7 +4,7 @@ use rustc_hash::FxHashMap;
 use vortex_array::dtype::DType;
 
 use crate::compile::ScanMasks;
-use crate::plan::{AggRequest, ColumnSelection, FieldMaskOps, Plan, RowSet};
+use crate::plan::{AggRequest, ColumnSelection, FieldMaskExt, Plan, RowSet};
 
 pub(super) enum ProjectionLayout {
     /// Staging or a residual filter has already fixed the batch coordinates.
@@ -109,7 +109,7 @@ impl AggregateProjection {
                 }
             };
             if let ProjectionLayout::Fields(packed) = &layout {
-                for field in FieldMaskOps::resolve_struct_indices(dtype, &masks) {
+                for field in masks.resolve_struct_indices(dtype) {
                     connect(packed.get(&field).copied().unwrap_or(field));
                 }
             } else {

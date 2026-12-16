@@ -21,17 +21,24 @@ pub struct SlotId(pub usize);
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct FieldOrdinal(pub usize);
 
-/// Safe, $O(K)$ [`FieldMask`] stepping, index resolution, and `DType` projection helpers.
-#[derive(Copy, Clone, Debug, Default)]
-pub struct FieldMaskOps;
-
-impl FieldMaskOps {
-    /// Steps `masks` one level into `field` without ever calling `FieldPath::starts_with_field`
+/// Conservative physical demand. Use [ColumnSelection::bind] for explicit host output.
+pub trait FieldMaskExt {
+    /// Steps `self` one level into `field` without ever calling `FieldPath::starts_with_field`
     /// (which panics on `FieldPath::root()` and `Field::ElementType`).
     #[must_use]
-    pub fn step(masks: &[FieldMask], field: &Field) -> Vec<FieldMask> {
+    fn step(&self, field: &Field) -> Vec<FieldMask>;
+    /// Resolves top-level `StructFields` indices selected by `self` in strictly $O(K)$ when
+    /// `!self.iter().any(FieldMask::matches_all)` (preserving 10,000-column `S2` projections).
+    #[must_use]
+    fn resolve_struct_indices(&self, dtype: &DType) -> Vec<usize>;
+    /// Recursively projects `dtype` under `self`.
+    #[must_use]
+    fn project_dtype(&self, dtype: &DType) -> DType;
+}
+impl FieldMaskExt for [FieldMask] {
+    fn step(&self, field: &Field) -> Vec<FieldMask> {
         let mut out = Vec::new();
-        for mask in masks {
+        for mask in self {
             match mask {
                 FieldMask::All => return vec![FieldMask::All],
                 FieldMask::Prefix(fp) => match fp.parts().split_first() {
@@ -59,22 +66,19 @@ impl FieldMaskOps {
         out
     }
 
-    /// Resolves top-level `StructFields` indices selected by `masks` in strictly $O(K)$ when
-    /// `!masks.iter().any(FieldMask::matches_all)` (preserving 10,000-column `S2` projections).
-    #[must_use]
-    pub fn resolve_struct_indices(dtype: &DType, masks: &[FieldMask]) -> Vec<usize> {
+    fn resolve_struct_indices(&self, dtype: &DType) -> Vec<usize> {
         let DType::Struct(sf, _) = dtype else {
             return Vec::new();
         };
         let nfields = sf.nfields();
-        if masks.is_empty() {
+        if self.is_empty() {
             return Vec::new();
         }
-        if masks.iter().any(FieldMask::matches_all) {
+        if self.iter().any(FieldMask::matches_all) {
             return (0..nfields).collect();
         }
-        let mut out = Vec::with_capacity(masks.len());
-        for mask in masks {
+        let mut out = Vec::with_capacity(self.len());
+        for mask in self {
             let (FieldMask::Exact(fp) | FieldMask::Prefix(fp)) = mask else {
                 continue;
             };
@@ -89,130 +93,101 @@ impl FieldMaskOps {
         out
     }
 
-    /// Converts top-level field indices into exact single-step [`FieldMask`]s against `dtype` in $O(K)$.
-    #[must_use]
-    pub fn from_field_indices(dtype: &DType, indices: &[usize]) -> Vec<FieldMask> {
-        match dtype {
-            DType::Struct(sf, _) => indices
-                .iter()
-                .filter_map(|&idx| sf.field_name(idx))
-                .map(|name| FieldMask::Exact(FieldPath::from_name(name.clone())))
-                .collect(),
-            DType::List(elem, _) | DType::FixedSizeList(elem, _, _) => {
-                if let DType::Struct(sf, _) = elem.as_ref() {
-                    return indices
-                        .iter()
-                        .filter_map(|&idx| sf.field_name(idx))
-                        .map(|name| {
-                            FieldMask::Exact(
-                                FieldPath::root()
-                                    .push(Field::ElementType)
-                                    .push(name.clone()),
-                            )
-                        })
-                        .collect();
-                }
-                if indices.contains(&0) {
-                    vec![FieldMask::All]
-                } else {
-                    Vec::new()
-                }
-            }
-            _ => {
-                if indices.contains(&0) {
-                    vec![FieldMask::All]
-                } else {
-                    Vec::new()
-                }
-            }
-        }
-    }
-
-    /// Recursively projects `dtype` under `masks`.
-    #[must_use]
-    pub fn project_dtype(dtype: &DType, masks: &[FieldMask]) -> DType {
-        if masks.iter().any(FieldMask::matches_all) {
+    fn project_dtype(&self, dtype: &DType) -> DType {
+        if self.iter().any(FieldMask::matches_all) {
             return dtype.clone();
         }
         match dtype {
             DType::Struct(sf, nullability) => {
-                let indices = Self::resolve_struct_indices(dtype, masks);
+                let indices = self.resolve_struct_indices(dtype);
                 let mut names = Vec::with_capacity(indices.len());
                 let mut types = Vec::with_capacity(indices.len());
                 for idx in indices {
                     if let (Some(name), Some(ft)) = (sf.field_name(idx), sf.field_by_index(idx)) {
-                        let sub = Self::step(masks, &Field::Name(name.clone()));
+                        let sub = self.step(&Field::Name(name.clone()));
                         names.push(name.clone());
-                        types.push(Self::project_dtype(&ft, &sub));
+                        types.push(sub.project_dtype(&ft));
                     }
                 }
                 let field_names: FieldNames = names.into_iter().collect();
                 DType::Struct(StructFields::new(field_names, types), *nullability)
             }
             DType::List(elem, nullability) => {
-                let sub = Self::step(masks, &Field::ElementType);
+                let sub = self.step(&Field::ElementType);
                 if sub.is_empty() {
                     dtype.clone()
                 } else {
-                    DType::List(Arc::new(Self::project_dtype(elem, &sub)), *nullability)
+                    DType::List(Arc::new(sub.project_dtype(elem)), *nullability)
                 }
             }
             DType::FixedSizeList(elem, size, nullability) => {
-                let sub = Self::step(masks, &Field::ElementType);
+                let sub = self.step(&Field::ElementType);
                 if sub.is_empty() {
                     dtype.clone()
                 } else {
-                    DType::FixedSizeList(
-                        Arc::new(Self::project_dtype(elem, &sub)),
-                        *size,
-                        *nullability,
-                    )
+                    DType::FixedSizeList(Arc::new(sub.project_dtype(elem)), *size, *nullability)
                 }
             }
             _ => dtype.clone(),
         }
     }
-
-    /// Extracts `Some(FieldPath)` iff `expr` is a pure `GetItem` chain from `BoundExpression::Root`
-    /// (`FieldPath::root()` when `expr` is `BoundExpression::Root`), or `None` for compound expressions.
+}
+/// Field references that can be resolved without evaluating an expression.
+pub trait BoundFieldExt {
+    /// A pure chain of field accesses starting at the root.
     #[must_use]
-    pub fn pure_field_path(expr: &BoundExpression) -> Option<FieldPath> {
-        extract_pure_field_path(expr)
-    }
-
-    /// Extracts the top-level `FieldOrdinal` when `expr` is a pure column reference (`FieldOrdinal(idx)` on
-    /// `DType::Struct`, or `FieldOrdinal(0)` on a non-struct single-column root).
+    fn pure_field_path(&self) -> Option<FieldPath>;
+    /// The first field on that path, or slot zero for a scalar root.
     #[must_use]
-    pub fn top_field_ordinal(expr: &BoundExpression) -> Option<FieldOrdinal> {
-        extract_top_field_ordinal(expr)
-    }
-
-    /// Check all direct root accesses before using a predicate across schemas.
-    /// A whole-row dependency, missing field or implicit cast requires a residual.
-    pub(crate) fn unchanged_inputs(expr: &BoundExpression, schemas: &[&DType]) -> bool {
-        if expr.is_root() {
-            return false;
-        }
-        if expr.children().iter().any(BoundExpression::is_root) {
-            return schemas
-                .iter()
-                .all(|schema| Self::physical_field(expr, schema).is_some());
-        }
-        expr.children()
-            .iter()
-            .all(|child| Self::unchanged_inputs(child, schemas))
-    }
-
+    fn top_field_ordinal(&self) -> Option<FieldOrdinal>;
     /// Resolve a direct column against the schema that owns its statistics. Request ordinals
     /// may differ after projection or reordering. A nullable parent can introduce nulls
     /// absent from child statistics, and a nested path needs its own evidence.
     #[must_use]
-    pub fn physical_field(input: &BoundExpression, physical: &DType) -> Option<FieldOrdinal> {
-        if input.is_root() {
-            return (!physical.is_struct() && physical == input.dtype()).then_some(FieldOrdinal(0));
+    fn physical_field(&self, physical: &DType) -> Option<FieldOrdinal>;
+}
+impl BoundFieldExt for BoundExpression {
+    fn pure_field_path(&self) -> Option<FieldPath> {
+        let mut cur = self;
+        let mut parts_rev = Vec::new();
+        loop {
+            if cur.is_root() {
+                parts_rev.reverse();
+                return Some(FieldPath::from(parts_rev));
+            }
+            if let Some(name) = cur.as_opt::<GetItem>()
+                && cur.children().len() == 1
+            {
+                parts_rev.push(Field::Name(name.clone()));
+                cur = cur.child(0);
+            } else {
+                return None;
+            }
         }
-        let name = input.as_opt::<GetItem>()?;
-        let [root] = input.children() else {
+    }
+
+    fn top_field_ordinal(&self) -> Option<FieldOrdinal> {
+        let fp = self.pure_field_path()?;
+        let mut root = self;
+        while !root.is_root() {
+            root = root.children().first()?;
+        }
+        match fp.parts() {
+            [] => (!root.dtype().is_struct()).then_some(FieldOrdinal(0)),
+            [Field::Name(name), ..] => root
+                .dtype()
+                .as_struct_fields_opt()?
+                .find(name)
+                .map(FieldOrdinal),
+            _ => None,
+        }
+    }
+    fn physical_field(&self, physical: &DType) -> Option<FieldOrdinal> {
+        if self.is_root() {
+            return (!physical.is_struct() && physical == self.dtype()).then_some(FieldOrdinal(0));
+        }
+        let name = self.as_opt::<GetItem>()?;
+        let [root] = self.children() else {
             return None;
         };
         if !root.is_root() || root.dtype().is_nullable() || physical.is_nullable() {
@@ -220,7 +195,61 @@ impl FieldMaskOps {
         }
         let fields = physical.as_struct_fields_opt()?;
         let idx = fields.find(name)?;
-        (fields.field_by_index(idx)? == *input.dtype()).then_some(FieldOrdinal(idx))
+        (fields.field_by_index(idx)? == *self.dtype()).then_some(FieldOrdinal(idx))
+    }
+}
+/// Check all direct root accesses before using a predicate across schemas.
+/// A whole-row dependency, missing field or implicit cast requires a residual.
+pub(crate) fn unchanged_inputs(expr: &BoundExpression, schemas: &[&DType]) -> bool {
+    if expr.is_root() {
+        return false;
+    }
+    if expr.children().iter().any(BoundExpression::is_root) {
+        return schemas
+            .iter()
+            .all(|schema| expr.physical_field(schema).is_some());
+    }
+    expr.children()
+        .iter()
+        .all(|child| unchanged_inputs(child, schemas))
+}
+
+/// Maps physical child indices to masks. For a list of structs the indices select element fields.
+#[must_use]
+pub fn masks_for_indices(dtype: &DType, indices: &[usize]) -> Vec<FieldMask> {
+    match dtype {
+        DType::Struct(sf, _) => indices
+            .iter()
+            .filter_map(|&idx| sf.field_name(idx))
+            .map(|name| FieldMask::Exact(FieldPath::from_name(name.clone())))
+            .collect(),
+        DType::List(elem, _) | DType::FixedSizeList(elem, _, _) => {
+            if let DType::Struct(sf, _) = elem.as_ref() {
+                return indices
+                    .iter()
+                    .filter_map(|&idx| sf.field_name(idx))
+                    .map(|name| {
+                        FieldMask::Exact(
+                            FieldPath::root()
+                                .push(Field::ElementType)
+                                .push(name.clone()),
+                        )
+                    })
+                    .collect();
+            }
+            if indices.contains(&0) {
+                vec![FieldMask::All]
+            } else {
+                Vec::new()
+            }
+        }
+        _ => {
+            if indices.contains(&0) {
+                vec![FieldMask::All]
+            } else {
+                Vec::new()
+            }
+        }
     }
 }
 
@@ -380,8 +409,19 @@ impl From<FieldPathSet> for ColumnSelection {
 }
 
 impl FieldOrdinal {
+    /// Resolve an ordinal against the declared schema, before decoding physical data.
+    #[cfg(any(feature = "probe", feature = "merge"))]
+    pub(crate) fn dtype_in(self, schema: &DType) -> VortexResult<DType> {
+        match schema {
+            DType::Struct(fields, _) => fields.field_by_index(self.0),
+            _ if self.0 == 0 => Some(schema.clone()),
+            _ => None,
+        }
+        .ok_or_else(|| vortex_error::vortex_err!("missing field {} in {schema}", self.0))
+    }
+
     pub(crate) fn bind_input(self, root_dtype: &DType) -> VortexResult<BoundExpression> {
-        FieldMaskOps::check_names(root_dtype)?;
+        super::projection::check_names(root_dtype)?;
         match root_dtype {
             DType::Struct(sf, _) => {
                 let Some(name) = sf.field_name(self.0) else {
@@ -402,40 +442,5 @@ impl FieldOrdinal {
                 self.0
             ),
         }
-    }
-}
-
-pub(crate) fn extract_pure_field_path(mut cur: &BoundExpression) -> Option<FieldPath> {
-    let mut parts_rev = Vec::new();
-    loop {
-        if cur.is_root() {
-            parts_rev.reverse();
-            return Some(FieldPath::from(parts_rev));
-        }
-        if let Some(name) = cur.as_opt::<GetItem>()
-            && cur.children().len() == 1
-        {
-            parts_rev.push(Field::Name(name.clone()));
-            cur = cur.child(0);
-        } else {
-            return None;
-        }
-    }
-}
-
-pub(crate) fn extract_top_field_ordinal(expr: &BoundExpression) -> Option<FieldOrdinal> {
-    let fp = extract_pure_field_path(expr)?;
-    let mut root = expr;
-    while !root.is_root() {
-        root = root.children().first()?;
-    }
-    match fp.parts() {
-        [] => Some(FieldOrdinal(0)),
-        [Field::Name(name), ..] => root
-            .dtype()
-            .as_struct_fields_opt()?
-            .find(name)
-            .map(FieldOrdinal),
-        _ => None,
     }
 }
