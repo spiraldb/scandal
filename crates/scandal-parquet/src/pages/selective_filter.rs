@@ -479,14 +479,12 @@ fn eval_plain_page(
 mod tests {
     use super::*;
     use vortex_array::dtype::Nullability;
-    use vortex_expr::{bound, gt, is_not_null, is_null, lit, root};
+    use vortex_expr::{gt, is_not_null, is_null, lit, root};
 
     #[test]
     fn compile_primitive_op_checks_logical_type_parity() -> VortexResult<()> {
-        let pred_i32 = bound(
-            &gt(root(), lit(5i32)),
-            &DType::Primitive(PType::I32, Nullability::Nullable),
-        )?;
+        let pred_i32 =
+            gt(root(), lit(5i32)).bind(&DType::Primitive(PType::I32, Nullability::Nullable))?;
         if let Some(parsed) = match_leaf_filter_predicate(&pred_i32) {
             assert!(
                 compile_primitive_op(
@@ -506,10 +504,8 @@ mod tests {
             );
         }
 
-        let pred_null = bound(
-            &is_null(root()),
-            &DType::Primitive(PType::F64, Nullability::Nullable),
-        )?;
+        let pred_null =
+            is_null(root()).bind(&DType::Primitive(PType::F64, Nullability::Nullable))?;
         if let Some(parsed) = match_leaf_filter_predicate(&pred_null) {
             assert!(matches!(
                 compile_primitive_op(
@@ -521,10 +517,8 @@ mod tests {
             ));
         }
 
-        let pred_not_null = bound(
-            &is_not_null(root()),
-            &DType::Primitive(PType::I64, Nullability::Nullable),
-        )?;
+        let pred_not_null =
+            is_not_null(root()).bind(&DType::Primitive(PType::I64, Nullability::Nullable))?;
         if let Some(parsed) = match_leaf_filter_predicate(&pred_not_null) {
             assert!(matches!(
                 compile_primitive_op(
