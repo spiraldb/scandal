@@ -2,7 +2,7 @@
 
 mod bind;
 mod offers;
-use super::evidence::{FieldWave, Resident};
+use super::evidence::FieldWave;
 use super::reads::ReadDependencies;
 use super::*;
 use crate::scan::compute::LiveInputs;
@@ -12,8 +12,6 @@ use crate::scan::planner::evaluation::{
     DictionaryInput, DictionaryValues, ExactFilterPlan, PredicateStep,
 };
 use crate::scan::planner::fields::FieldDemand;
-pub(super) use bind::PreparedFilter;
-pub(super) use offers::{Admission, Offers};
 
 impl ScanWorker {
     pub(super) fn lookup_dict_filter_cache(
@@ -46,13 +44,13 @@ impl ScanWorker {
         self.advance_filter_step(execution, FilterCursor::new(order), &ReadBuffers::empty())
     }
 
-    pub(super) fn accept_filter(&mut self, prepared: PreparedFilter) -> VortexResult<()> {
-        let PreparedFilter {
-            mut execution,
-            cursor,
-            buffers,
-            exact,
-        } = prepared;
+    pub(super) fn accept_filter(
+        &mut self,
+        mut execution: MorselExecution,
+        cursor: FilterCursor,
+        buffers: ReadBuffers,
+        exact: ExactFilterPlan,
+    ) -> VortexResult<()> {
         // A new predicate snapshot invalidates proof-derived scope and
         // cached answers. A physical column binding remains usable. The
         // code evaluator already refreshes its mask against the live version.
@@ -136,39 +134,27 @@ impl ScanWorker {
                     return Ok(());
                 }
 
-                let snapshot = self.compute_snapshot();
                 let direct = match execution.morsel.plan.as_ref() {
                     Plan::Leaf(leaf) => leaf.has_fixed_inputs(),
                     Plan::AsyncLeaf(_) => true,
                     _ => false,
                 };
                 if !direct {
-                    let buffers = buffers.clone();
-                    return self.poll_resident(buffers.total_bytes(), move |io| {
-                        Box::pin(async move {
-                            let prepared = io
-                                .compute(move |_| {
-                                    let exact = ExactFilterPlan::bind(
-                                        &snapshot,
-                                        &execution,
-                                        c_idx,
-                                        &execution.morsel.live_rows,
-                                        eval_rows,
-                                    )?;
-                                    Ok(Box::new(PreparedFilter {
-                                        execution,
-                                        cursor,
-                                        buffers,
-                                        exact,
-                                    }))
-                                })
-                                .await?;
-                            Ok(Resident::Filter(prepared))
-                        })
-                    });
+                    let can_chain = self.registration.options.kv_cache.is_none()
+                        && !self.planner.has_any_dynamic_conjunct();
+                    self.queue_decode(
+                        execution,
+                        buffers.clone(),
+                        MorselOperation::BindFilter {
+                            cursor,
+                            eval_rows,
+                            can_chain,
+                        },
+                    );
+                    return Ok(());
                 }
                 ExactFilterPlan::bind(
-                    &snapshot,
+                    &self.compute_snapshot(),
                     &execution,
                     c_idx,
                     &execution.morsel.live_rows,
@@ -392,35 +378,17 @@ impl ScanWorker {
         // Only a surviving mask can demand codes. Its selection may need
         // page planning, including an independently encoded ancestor validity.
         let scope = scope.into_owned();
-        let buffers = buffers.clone();
-        self.poll_resident(buffers.total_bytes(), move |io| {
-            Box::pin(async move {
-                let prepared = io
-                    .compute(move |_| {
-                        let mut reads = Vec::new();
-                        execution.collect_dictionary_codes(
-                            &program,
-                            &dictionary.codes_plan,
-                            &dictionary.ancestor_validities,
-                            &scope,
-                            &mut reads,
-                        )?;
-                        Ok(Box::new(PreparedFilter {
-                            execution,
-                            cursor,
-                            buffers,
-                            exact: ExactFilterPlan::Codes {
-                                dictionary,
-                                cached,
-                                scope,
-                                reads,
-                            },
-                        }))
-                    })
-                    .await?;
-                Ok(Resident::Filter(prepared))
-            })
-        })
+        self.queue_decode(
+            execution,
+            buffers.clone(),
+            MorselOperation::BindCodes {
+                cursor,
+                dictionary,
+                cached,
+                scope,
+            },
+        );
+        Ok(())
     }
 
     /// Estimates the live pipelined morsel concurrency (`>= 1`) sharing the object's transfer

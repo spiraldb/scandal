@@ -145,7 +145,8 @@ impl Decoder<'_> {
         field: &ProjectedField<'_>,
         array: ArrayRef,
     ) -> DecodedField {
-        if scope.is_root()
+        if self.bindings.cache_root_fields
+            && scope.is_root()
             && let Some(slot) = field.slot
         {
             self.cache

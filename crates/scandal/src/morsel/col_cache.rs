@@ -182,10 +182,21 @@ impl ColumnCache {
         for entry in bucket.iter_mut() {
             match entry {
                 CacheEntry::FullMorsel { morsel_rows, array } => {
-                    if target_rows.len() == *morsel_rows
-                        && target_rows.bounds() == Some(0..*morsel_rows)
+                    if let Some(bounds) = target_rows.bounds()
+                        && bounds.end <= *morsel_rows
+                        && bounds.end - bounds.start == target_rows.len()
                     {
-                        return Ok(Some(array.clone()));
+                        if target_rows.len() == *morsel_rows {
+                            return Ok(Some(array.clone()));
+                        }
+                        let range = usize::try_from(bounds.start)?..usize::try_from(bounds.end)?;
+                        let sliced = if let Some(dict) = array.as_opt::<Dict>() {
+                            DictArray::try_new(dict.codes().slice(range)?, dict.values().clone())?
+                                .into_array()
+                        } else {
+                            array.slice(range)?
+                        };
+                        return Ok(Some(sliced));
                     }
                     if target_rows.bounds().is_none_or(|b| b.end <= *morsel_rows) {
                         let mask =

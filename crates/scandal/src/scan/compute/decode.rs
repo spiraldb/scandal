@@ -69,7 +69,15 @@ pub(super) fn decode_plan_with_cols(
     let plan_path = PlanPath::root();
     decode_selection(
         &mut execution.decode_cache,
-        DecodeBindings::scan(snapshot),
+        DecodeBindings {
+            // Projection consumes the final decoded struct. Aggregates can
+            // reuse inputs across multiple independently scoped projections.
+            cache_root_fields: !matches!(
+                snapshot.bindings.program.emit(),
+                crate::plan::Emit::Project(_)
+            ),
+            ..DecodeBindings::scan(snapshot)
+        },
         plan,
         rows,
         buffers,
@@ -144,6 +152,7 @@ pub(crate) fn decode_plan_at_plan_path(
 /// Positional consumers only need the physical dictionary cache.
 #[derive(Clone, Copy)]
 pub(super) struct DecodeBindings<'a> {
+    cache_root_fields: bool,
     pub(super) canonical_slots: &'a CanonicalSlots,
     pub(super) program: Option<&'a ScanProgram>,
 }
@@ -151,6 +160,7 @@ pub(super) struct DecodeBindings<'a> {
 impl<'a> DecodeBindings<'a> {
     pub(super) fn scan(snapshot: &'a ComputeSnapshot) -> Self {
         Self {
+            cache_root_fields: true,
             canonical_slots: &snapshot.bindings.dictionaries.values,
             program: Some(&snapshot.bindings.program),
         }
@@ -176,6 +186,7 @@ impl<'a> DecodeBindings<'a> {
     pub(super) fn positional(canonical_slots: &'a CanonicalSlots) -> Self {
         Self {
             canonical_slots,
+            cache_root_fields: false,
             program: None,
         }
     }

@@ -253,6 +253,30 @@ fn execute(c: &Case, policy: Policy<'_>, budget: usize) -> Record {
     }
 }
 
+/// Run one worker and its compute dependencies up to the first storage
+/// wait. Leave registration and all storage callbacks to the caller.
+pub fn until_blocked(c: &Case) -> Vec<Action> {
+    let mut host = Host::new(c).expect("single worker fixture");
+    let mut prefix = Vec::new();
+    let mut step = |action| {
+        assert!(host.enabled().contains(&action), "{action:?}");
+        prefix.push(action);
+        host.apply(action, &mut Vec::new()).expect("setup action")
+    };
+    for _ in 0..MAX_EVENTS {
+        match step(Action::Poll(0)) {
+            Observed::Yield => {}
+            Observed::Compute { ticket, .. } => {
+                assert_eq!(step(Action::Execute(ticket)), Observed::Ok);
+                assert_eq!(step(Action::Return(ticket)), Observed::Ok);
+            }
+            Observed::Blocked(0) => return prefix,
+            other => panic!("expected a storage wait, got {other:?}"),
+        }
+    }
+    panic!("worker never blocked")
+}
+
 /// Force a critical ordering, then drain under the same fairness rules.
 /// An impossible prefix is a divergence even if the remaining output matches.
 pub fn after(c: &Case, prefix: &[Action]) -> Record {

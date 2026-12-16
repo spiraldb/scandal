@@ -2,134 +2,7 @@
 //! coalescing hints. Only the issuing worker admits them against live capacity.
 
 use super::*;
-use crate::scan::compute::SpeculativeListCandidate;
-
-struct Fusion {
-    row_sel_ppm: u64,
-    step_sel_ppm: u64,
-}
-
-pub(in crate::scan::worker) struct Admission {
-    execution: MorselExecution,
-    resume: MorselContinuation,
-    reads: ReadDependencies,
-    buffers: ReadBuffers,
-    fusion: Option<Fusion>,
-    hint_codes: bool,
-    hint_payload: bool,
-}
-
-pub(in crate::scan::worker) struct Offers {
-    staged: bool,
-    filters: Vec<IoRequest>,
-    codes: Vec<IoRequest>,
-    payload: Vec<IoRequest>,
-    lists: Vec<SpeculativeListCandidate>,
-}
-
-impl MorselContinuation {
-    fn filter_cursor(&self) -> &FilterCursor {
-        match self {
-            Self::Filter { cursor, .. }
-            | Self::DictValues { cursor, .. }
-            | Self::DictCodes { cursor, .. } => cursor,
-            _ => unreachable!("expected filter continuation"),
-        }
-    }
-}
-
-impl Admission {
-    fn collect(&self, snapshot: &ComputeSnapshot, speculate_lists: bool) -> Offers {
-        let execution = &self.execution;
-        let cursor = self.resume.filter_cursor();
-        let active_rows = &execution.morsel.live_rows;
-        let dict_codes = match &self.resume {
-            MorselContinuation::DictValues { dictionary, .. } => {
-                Some((&dictionary.codes_plan, &dictionary.ancestor_validities))
-            }
-            _ => None,
-        };
-        let fuse = self.fusion.is_some();
-        let hint_codes = self.hint_codes;
-        let hint_payload = self.hint_payload;
-        // A staged input keeps payload (including list previews) and dictionary
-        // codes on their normal path. Independent filter reads can still overlap
-        // this step, but only for rows on which each predicate remains unresolved.
-        let plan = &execution.morsel.plan;
-        let program = &snapshot.bindings.program;
-        let decode_cols = &FieldDemand::payload(program, &execution.morsel);
-        let decode_masks = masks_for_plan(plan, decode_cols);
-        let mut staged = !fuse || ReadGoal::Collect.needs_stage(plan, &decode_masks);
-        let mut extra_filter_raw = Vec::new();
-        for &next_c in cursor.remaining()[1..].iter().take_while(|_| fuse) {
-            let scope = snapshot
-                .residuals(&execution.satisfaction_by_slot)
-                .outstanding(next_c, active_rows);
-            if scope.is_empty() {
-                continue;
-            }
-            let masks = masks_for_plan(plan, &program.conjuncts[next_c].filter_cols);
-            if ReadGoal::Decode.needs_stage(plan, &masks) {
-                staged = true;
-                continue;
-            }
-            ReadDependencies::collect_optional(&mut extra_filter_raw, |out| {
-                execution.collect_reads_with_masks(program, plan, &scope, &masks, true, out)
-            });
-        }
-        let mut codes = Vec::new();
-        if (!staged || hint_codes)
-            && let Some((codes_plan, ancestor_validities)) = dict_codes
-        {
-            let scope = snapshot
-                .residuals(&execution.satisfaction_by_slot)
-                .outstanding(cursor.current(), active_rows);
-            ReadDependencies::collect_optional(&mut codes, |out| {
-                execution.collect_dictionary_codes(
-                    program,
-                    codes_plan,
-                    ancestor_validities,
-                    &scope,
-                    out,
-                )
-            });
-        }
-
-        let mut extra_payload_raw = Vec::new();
-        let mut list_cands = Vec::new();
-        if (!staged || hint_payload) && !decode_cols.is_empty() {
-            ReadDependencies::collect_optional(&mut extra_payload_raw, |out| {
-                execution.collect_reads_with_masks(
-                    program,
-                    plan,
-                    active_rows,
-                    &decode_masks,
-                    true,
-                    out,
-                )
-            });
-            if !staged && speculate_lists {
-                ReadDependencies::collect_optional(&mut list_cands, |out| {
-                    execution.collect_speculative_list_candidates(
-                        program,
-                        &execution.morsel.plan,
-                        active_rows,
-                        decode_cols,
-                        out,
-                    )
-                });
-            }
-        }
-
-        Offers {
-            staged,
-            filters: extra_filter_raw,
-            payload: extra_payload_raw,
-            lists: list_cands,
-            codes,
-        }
-    }
-}
+use crate::scan::compute::offers::{Admission, Fusion, Offers};
 
 impl ScanWorker {
     pub(super) fn submit_filter_io(
@@ -176,45 +49,39 @@ impl ScanWorker {
         if fusion.is_none() && !hint_payload && !hint_codes {
             return self.submit_io(execution, resume, reads, buffers);
         }
-        let snapshot = self.compute_snapshot();
         let speculate_lists = self.registration.scheduler.prefetch_headroom_bytes() != 0;
         let admission = Admission {
-            execution,
             resume,
-            buffers,
             reads,
             fusion,
             hint_payload,
             hint_codes,
         };
-        if matches!(admission.execution.morsel.plan.as_ref(), Plan::Leaf(leaf) if leaf.has_fixed_inputs())
-        {
-            let offers = admission.collect(&snapshot, speculate_lists);
-            return self.admit_filter(admission, offers);
+        if matches!(execution.morsel.plan.as_ref(), Plan::Leaf(leaf) if leaf.has_fixed_inputs()) {
+            let offers = admission.collect(&execution, &self.compute_snapshot(), speculate_lists);
+            return self.admit_filter(execution, buffers, admission, offers);
         }
-        self.poll_resident(admission.buffers.total_bytes(), move |io| {
-            Box::pin(async move {
-                let result = io
-                    .compute(move |_| {
-                        let offers = admission.collect(&snapshot, speculate_lists);
-                        Ok(Box::new((admission, offers)))
-                    })
-                    .await?;
-                Ok(Resident::FilterOffers(result))
-            })
-        })
+        self.queue_decode(
+            execution,
+            buffers,
+            MorselOperation::FilterOffers {
+                admission: Box::new(admission),
+                speculate_lists,
+            },
+        );
+        Ok(())
     }
 
     pub(in crate::scan::worker) fn admit_filter(
         &mut self,
+        mut execution: MorselExecution,
+        buffers: ReadBuffers,
         admission: Admission,
         offers: Offers,
     ) -> VortexResult<()> {
         let Admission {
-            mut execution,
             resume,
             mut reads,
-            buffers,
             fusion,
             hint_payload,
             hint_codes,
