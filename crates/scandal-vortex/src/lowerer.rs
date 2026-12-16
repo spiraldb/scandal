@@ -7,15 +7,12 @@ use std::sync::Arc;
 use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxHashMap;
 use vortex_array::dtype::DType;
-use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_bail};
 use vortex_layout::layouts::chunked::Chunked;
 use vortex_layout::{LayoutId, LayoutRef};
 
 use scandal::format::SubtreeDemand;
-use scandal::plan::{
-    FieldOrdinal, MetadataRequest, PartitionRowIndex, PartitionSource, Plan, ZoneSource,
-};
+use scandal::plan::{PartitionRowIndex, PartitionSource, Plan, ZoneBounds};
 
 use crate::field_source::{SharedFieldDemands, VortexFieldSource};
 use crate::registry::{VortexLayoutLowerer, VortexLowerCx};
@@ -23,14 +20,14 @@ use crate::splits::SplitDemand;
 
 enum StructWindows {
     Chunks(Arc<[Range<u64>]>),
-    Ranked(FieldOrdinal, Arc<dyn ZoneSource>),
+    Ranked(ZoneBounds),
 }
 
 impl StructWindows {
     fn rows(&self, index: usize) -> Option<Range<u64>> {
         match self {
             Self::Chunks(windows) => windows.get(index).cloned(),
-            Self::Ranked(_, source) => source.zone_bounds().zone_row_range(index),
+            Self::Ranked(bounds) => bounds.zone_row_range(index),
         }
     }
 }
@@ -81,24 +78,6 @@ impl PartitionSource for VortexStructSequence {
 
     fn partition_count(&self) -> usize {
         self.indices.len()
-    }
-
-    fn partition_ranking_hints(
-        &self,
-        request: &MetadataRequest,
-        ordinals: &[usize],
-    ) -> Option<Vec<Option<Scalar>>> {
-        let StructWindows::Ranked(key, source) = &self.windows else {
-            return None;
-        };
-        if request.physical_field(self.dtype())? != *key {
-            return None;
-        }
-        let indices = ordinals
-            .iter()
-            .map(|&i| (i < self.indices.len()).then(|| self.indices.start + i))
-            .collect::<Option<Vec<_>>>()?;
-        source.zone_ranking_hints(&request.on_field()?, &indices)
     }
 
     fn row_index(&self) -> Option<&dyn PartitionRowIndex> {
@@ -201,14 +180,13 @@ impl StructLowerer {
         layout: &LayoutRef,
         cx: &VortexLowerCx,
         rows: Range<u64>,
-        key: FieldOrdinal,
-        source: Arc<dyn ZoneSource>,
+        bounds: ZoneBounds,
     ) -> Arc<Plan> {
-        let indices = source.zone_bounds().overlapping(rows.clone());
+        let indices = bounds.overlapping(rows.clone());
         Self::sequence(
             layout,
             cx,
-            StructWindows::Ranked(key, source),
+            StructWindows::Ranked(bounds),
             indices,
             rows,
             false,

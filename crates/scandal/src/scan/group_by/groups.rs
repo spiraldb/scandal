@@ -143,9 +143,12 @@ pub(super) fn singleton_groups(
                         .into_array()
                 }
             }
-            Some(FastAggKind::Integer(_) | FastAggKind::TotalMinF64 | FastAggKind::TotalMaxF64) => {
-                input.cast(output_dtype(req)?)?
-            }
+            Some(
+                FastAggKind::ByteExtremum(_)
+                | FastAggKind::Integer(_)
+                | FastAggKind::TotalMinF64
+                | FastAggKind::TotalMaxF64,
+            ) => input.cast(output_dtype(req)?)?,
             _ => {
                 let groups = FixedSizeListArray::try_new(input, 1, Validity::NonNullable, n)?;
                 aggregate_lists(req, groups.into_array(), ctx)?
@@ -163,8 +166,75 @@ mod tests {
     use vortex_array::aggregate_fn::fns::mean::Mean;
     use vortex_array::aggregate_fn::fns::sum_v2::SumV2;
     use vortex_array::aggregate_fn::{AggregateFnVTableExt, NumericalAggregateOpts};
+    use vortex_array::arrays::VarBinViewArray;
     use vortex_expr::root;
     use vortex_session::VortexSession;
+
+    #[test]
+    fn byte_extrema_match_grouped_and_singleton_partials() -> VortexResult<()> {
+        let mut ctx = ExecutionCtx::new(VortexSession::empty());
+        let slots = Slots {
+            rows: &[1, 3, 4, 3, 1, 4, 3, 1],
+            counts: &[0, 3, 0, 3, 2],
+            active: &[4, 1, 3],
+        };
+        let opts = NumericalAggregateOpts::include_nans();
+        for input in [
+            VarBinViewArray::from_iter_nullable_str([
+                None,
+                Some("long common prefix z"),
+                None,
+                Some("long common prefix a"),
+                Some(""),
+                None,
+                Some("long common prefix z"),
+                Some("é"),
+            ])
+            .into_array(),
+            VarBinViewArray::from_iter_bin([b"\xff", b"b", b"a", b"a", b"\0", b"a", b"c", b"z"])
+                .into_array(),
+        ] {
+            let expr = root().bind(input.dtype())?;
+            let reqs = [
+                AggRequest::expr(expr.clone(), Min.bind(opts)),
+                AggRequest::expr(expr, Max.bind(opts)),
+            ];
+            let keys = PrimitiveArray::from_iter([4u32, 1, 3]).into_array();
+            let actual = slots
+                .aggregate(&input, keys, &reqs, &mut ctx)?
+                .execute::<StructArray>(&mut ctx)?;
+            let groups = GroupLists::new(&slots).gather(input.clone(), &mut ctx)?;
+            let singles = singleton_groups(&input, vec![], &reqs, &mut ctx)?
+                .execute::<StructArray>(&mut ctx)?;
+            for (i, req) in reqs.iter().enumerate() {
+                let expected = aggregate_lists(req, groups.clone(), &mut ctx)?;
+                let partial = actual.unmasked_field(i + 1);
+                assert_eq!(partial.dtype(), expected.dtype());
+                for group in 0..expected.len() {
+                    assert_eq!(
+                        partial.execute_scalar(group, &mut ctx)?,
+                        expected.execute_scalar(group, &mut ctx)?
+                    );
+                }
+                let single = singles.unmasked_field(i);
+                assert_eq!(single.dtype(), expected.dtype());
+                let lists = FixedSizeListArray::try_new(
+                    input.clone(),
+                    1,
+                    Validity::NonNullable,
+                    input.len(),
+                )?;
+                let expected = aggregate_lists(req, lists.into_array(), &mut ctx)?;
+                for row in 0..input.len() {
+                    assert_eq!(
+                        single.execute_scalar(row, &mut ctx)?,
+                        expected.execute_scalar(row, &mut ctx)?
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn float_partials_match_vortex_group_order_across_lane_boundaries() -> VortexResult<()> {

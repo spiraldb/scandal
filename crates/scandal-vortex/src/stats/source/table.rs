@@ -6,10 +6,12 @@ use std::sync::Arc;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::StructArray;
 use vortex_array::buffer::BufferHandle;
+use vortex_array::expr::BoundExpression;
 use vortex_error::{VortexResult, vortex_err};
 use vortex_layout::layouts::flat::Flat;
 
 use scandal::compile::ZoneStats;
+use scandal::compile::evidence::ZoneFacts;
 use scandal::io::{ByteRead, FormatBatch, ReadTarget};
 use scandal::plan::{EvidenceCost, IoContext};
 
@@ -161,18 +163,29 @@ impl VortexZoneSource {
         Ok(stats)
     }
 
-    /// Explicitly warm a ranking key. Later scoring is a non-blocking probe.
-    pub(crate) async fn prepare_stats(&self, io: &mut IoContext<'_>) -> VortexResult<()> {
+    /// Bind the same physical partition for ranking and for dynamic
+    /// proofs over the parent struct. Scoring alone never rejects a row.
+    pub(crate) async fn prepare_stats(
+        &self,
+        field: BoundExpression,
+        io: &mut IoContext<'_>,
+    ) -> VortexResult<Option<ZoneFacts>> {
         let input = self
             .prepare_table(self.resident_table(), io)
             .resolve()
             .await?;
         let source = self.clone();
         io.compute(move |_| {
-            if source.decode_table(input)?.is_some() {
-                source.zone_stats()?;
+            if source.decode_table(input)?.is_none() {
+                return Ok(None);
             }
-            Ok(())
+            let stats = source.zone_stats()?;
+            ZoneFacts::column(
+                source.window.local.clone(),
+                field,
+                source.window.projected_stats(&stats),
+            )
+            .map(Some)
         })
         .await
     }

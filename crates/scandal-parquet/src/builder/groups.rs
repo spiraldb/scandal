@@ -197,6 +197,21 @@ impl RowGroups {
         id: usize,
         resident: Option<ResidentGroup>,
     ) -> VortexResult<Arc<Plan>> {
+        let data = self.group_data(id, resident)?;
+        let proofs = &self.builder.proofs;
+        if let Ok(i) = proofs.binary_search_by_key(&id, |(group, _)| *group)
+            && proofs[i].1.zone_bounds().covers_plan(&data)
+        {
+            return Ok(Arc::new(Plan::zoned(data, Arc::clone(&proofs[i].1))));
+        }
+        Ok(data)
+    }
+
+    fn group_data(
+        self: &Arc<Self>,
+        id: usize,
+        resident: Option<ResidentGroup>,
+    ) -> VortexResult<Arc<Plan>> {
         if let Some(pages) = &self.builder.pages
             && pages.has_entries(&self.metadata, id)
         {
@@ -210,11 +225,6 @@ impl RowGroups {
             let data = Arc::new(Plan::Lazy(Arc::new(group)));
             let membership = self.builder.has_membership(&self.metadata, id);
             if self.builder.skip_runtime_zone_index {
-                let proofs = &self.builder.proofs;
-                let data = match proofs.binary_search_by_key(&id, |(group, _)| *group) {
-                    Ok(i) => Arc::new(Plan::zoned(data, Arc::clone(&proofs[i].1))),
-                    Err(_) => data,
-                };
                 return Ok(if membership {
                     Arc::new(Plan::indexed(
                         data,
@@ -272,9 +282,10 @@ impl RowGroups {
                 dtype: schema.vortex_dtype().clone(),
             }));
         }
+        // Preserve the coordinates of any proof covering the whole group.
         let compact = candidate_rows
             .as_ref()
-            .filter(|_| self.positions.len() == 1);
+            .filter(|_| self.positions.len() == 1 && self.builder.proofs.is_empty());
         let windows = self.builder.compute_row_group_windows(
             metadata,
             schema,
@@ -362,7 +373,9 @@ impl RowGroups {
         } else {
             Plan::try_from_partitions(schema.vortex_dtype().clone(), win_plans)?
         };
-        if let Some(candidates) = candidate_rows.filter(|_| self.positions.len() > 1) {
+        if compact.is_none()
+            && let Some(candidates) = candidate_rows
+        {
             return Ok(Arc::new(Plan::Selected {
                 data: rg_plan,
                 restriction: RowRestriction::Include(candidates),

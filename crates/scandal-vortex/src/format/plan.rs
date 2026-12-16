@@ -6,10 +6,12 @@ use std::sync::Arc;
 use rustc_hash::FxHashMap;
 use scandal::format::{ExpandedFile, ExpansionRequest, SubtreeDemand};
 use scandal::io::ObjectId;
-use scandal::plan::{IoContext, Plan};
+use scandal::kernel::RowSet;
+use scandal::plan::{BoundFieldExt, IoContext, Plan, RowRestriction, ValueBound};
 use vortex_array::buffer::BufferHandle;
 use vortex_error::VortexResult;
 use vortex_file::Footer;
+use vortex_layout::layouts::struct_::Struct;
 
 use super::VortexFileNode;
 use crate::query_plan::global_next_share_id;
@@ -103,13 +105,16 @@ impl VortexLowerCx {
         let ranking_key = request.ranking_column();
         let key_rows = ordered_key.and_then(|key| maps.zone_len(key));
         let ranking = if let Some(key) = ranking_key
-            && root.encoding_id() == crate::layout_ids::struct_()
+            && !root.dtype().is_nullable()
+            && root.as_opt::<Struct>().is_some()
+            && let Ok(bound) = ValueBound::top_field(root.dtype(), key, false)
+            && bound.input.physical_field(root.dtype()) == Some(key)
             && let Some(field) = maps.field_layout(key)
             && field.row_count() == root.row_count()
+            && bound.input.dtype() == field.dtype()
             && let Some(source) = VortexZoneSource::for_layout(&field, &base_cx)?
         {
-            source.prepare_stats(io).await?;
-            Some((key, Arc::new(source) as Arc<dyn scandal::plan::ZoneSource>))
+            source.prepare_stats(bound.input, io).await?
         } else {
             None
         };
@@ -135,17 +140,45 @@ impl VortexLowerCx {
                 }
                 Plan::try_from_partitions(root.dtype().clone(), children)
             };
-            if let Some((key, source)) = ranking {
+            if let Some(facts) = ranking {
+                // Bind one set of key facts above the ranked children.
+                // A tighter cutoff can reject siblings before lowering them.
+                let facts = Arc::new(facts);
                 let children = pruned
                     .windows
                     .into_iter()
                     .map(|rows| {
                         let first = rows.start;
-                        StructLowerer::ranked(root, &base_cx, rows, key, Arc::clone(&source))
-                            .with_file_deletes(deletes.as_ref(), first)
+                        let data = StructLowerer::ranked(
+                            root,
+                            &base_cx,
+                            rows.clone(),
+                            facts.bounds().clone(),
+                        )
+                        .with_file_deletes(deletes.as_ref(), first)?;
+                        let zones = if rows == (0..full_rows) {
+                            Arc::clone(&facts)
+                        } else {
+                            Arc::new(facts.window(&rows))
+                        };
+                        Ok(Arc::new(Plan::zoned(data, zones)))
                     })
                     .collect::<VortexResult<Vec<_>>>()?;
                 return Ok(finish(concat(children)?));
+            }
+            // Keep disjoint candidates in file coordinates. A rejected gap
+            // does not split a physical chunk into independent readers.
+            if natural && pruned.windows.len() > 1 && root.as_opt::<Struct>().is_some() {
+                let data = base_cx
+                    .with_demand(Some(Arc::new(
+                        Arc::unwrap_or_clone(demand).with_row_restriction(),
+                    )))
+                    .lower(root)?
+                    .with_file_deletes(deletes.as_ref(), 0)?;
+                return Ok(finish(Arc::new(Plan::Selected {
+                    data,
+                    restriction: RowRestriction::Include(RowSet::from_ranges(pruned.windows)),
+                })));
             }
             if key_rows.is_none()
                 && pruned.windows.len() == 1

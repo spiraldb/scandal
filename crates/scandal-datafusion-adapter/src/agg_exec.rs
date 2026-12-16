@@ -590,9 +590,8 @@ impl ScandalAggExec {
 
         let mut zone_cols = Vec::new();
         if request_zone_stats {
-            for pred in pushed_preds {
-                zone_cols.extend_from_slice(pred.referenced_cols());
-            }
+            // Static predicate columns already belong to the compiled
+            // filter. Marking them dynamic forces per-group rechecks.
             for agg in aggs.iter().filter(|agg| !agg.requires_streaming_partial()) {
                 agg.collect_referenced_cols(&mut zone_cols);
             }

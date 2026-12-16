@@ -300,3 +300,46 @@ fn check_group_minimum(delete_first: bool) -> VortexResult<()> {
     }
     vortex_bail!("aggregate scan stalled")
 }
+
+#[test]
+fn filtered_count_consumes_footer_proofs_before_any_page_read() -> VortexResult<()> {
+    // The first group fails, the second satisfies. The worker needs
+    // neither the deferred page index nor a payload from either group.
+    for (stats, resident) in [
+        (EnabledStatistics::Chunk, false),
+        (EnabledStatistics::Page, false),
+        (EnabledStatistics::Page, true),
+    ] {
+        let bytes = super::write_keys_with_stats(UInt64Array::from_iter_values(0..128), 64, stats)?;
+        let (scheduler, _, file) =
+            open_file(&bytes, ObjectLatencyProfile::object_store(), resident)?;
+        let filter = bound::gt_eq(bound::col("id", file.dtype().clone()), bound::lit(64_u64));
+        let request = ScanRequest::new(
+            Some(filter),
+            Emit::scalar_aggregate(vec![AggRequest::row_count()]),
+        );
+        let scan = Scan::open_with_scheduler(
+            Arc::new(Plan::Lazy(Arc::new(file))),
+            request,
+            Arc::clone(&scheduler),
+            ScanOrder::Unordered,
+        )?;
+        let mut worker = scan.worker();
+        for _ in 0..512 {
+            match worker.step()? {
+                ScanWorkerProgress::Compute(work) => worker.complete(work.execute())?,
+                ScanWorkerProgress::Yield => {}
+                ScanWorkerProgress::Blocked(_) => {
+                    assert!(
+                        scheduler.issue_reads(None, usize::MAX).next().is_none(),
+                        "unexpected storage dependency, resident={resident}"
+                    );
+                }
+                ScanWorkerProgress::Batch(_) => vortex_bail!("unexpected count batch"),
+                ScanWorkerProgress::Done => break,
+            }
+        }
+        assert_eq!(u64::try_from(&worker.finish_aggregates()?[0])?, 64);
+    }
+    Ok(())
+}

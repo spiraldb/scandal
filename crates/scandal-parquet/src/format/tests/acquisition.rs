@@ -56,6 +56,14 @@ fn write_file() -> VortexResult<Bytes> {
 }
 
 fn write_keys(keys: UInt64Array, group_rows: usize) -> VortexResult<Bytes> {
+    write_keys_with_stats(keys, group_rows, EnabledStatistics::Page)
+}
+
+fn write_keys_with_stats(
+    keys: UInt64Array,
+    group_rows: usize,
+    stats: EnabledStatistics,
+) -> VortexResult<Bytes> {
     let rows = u64::try_from(keys.len())?;
     let batch = RecordBatch::try_from_iter([
         ("id", Arc::new(keys) as ArrayRef),
@@ -72,7 +80,7 @@ fn write_keys(keys: UInt64Array, group_rows: usize) -> VortexResult<Bytes> {
         .set_dictionary_enabled(false)
         .set_column_bloom_filter_fpp(ColumnPath::from("id"), 1e-6)
         .set_column_bloom_filter_max_ndv(ColumnPath::from("id"), 64)
-        .set_statistics_enabled(EnabledStatistics::Page)
+        .set_statistics_enabled(stats)
         .build();
     let mut out = Vec::new();
     let mut writer = ArrowWriter::try_new(&mut out, batch.schema(), Some(props)).map_err(pq_err)?;

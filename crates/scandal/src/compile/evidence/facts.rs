@@ -19,10 +19,45 @@ use crate::plan::{
 /// Immutable statistics projected onto one source's physical zones. A missing
 /// column denotes row counts only. Bounds are useful for proofs even where
 /// they are too imprecise to produce a Vortex aggregate partial.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ZoneFacts {
     pub(super) bounds: ZoneBounds,
     column: Option<(BoundExpression, Arc<[Option<ZoneStats>]>)>,
+}
+
+/// A validated resident partition can be attached to an entire subtree.
+/// Workers share one generation of dynamic proofs across its children.
+impl ZoneSource for ZoneFacts {
+    fn zone_bounds(&self) -> ZoneBounds {
+        self.bounds.clone()
+    }
+
+    fn known_zone_bounds(&self) -> Option<ZoneBounds> {
+        Some(self.zone_bounds())
+    }
+
+    fn resident_snapshot(&self) -> Option<Arc<dyn ZoneSource>> {
+        Some(Arc::new(self.clone()))
+    }
+
+    fn resident_zone_facts(
+        &self,
+        input: Option<&BoundExpression>,
+    ) -> VortexResult<Option<Arc<Self>>> {
+        Ok(match input {
+            Some(expr) if self.describes(expr) => Some(Arc::new(self.clone())),
+            Some(_) => None,
+            None => Some(Arc::new(Self::rows(self.bounds.clone()))),
+        })
+    }
+
+    fn zone_ranking_hints(
+        &self,
+        request: &MetadataRequest,
+        zones: &[usize],
+    ) -> Option<Vec<Option<Scalar>>> {
+        self.zone_ranking_hints(request, &self.bounds, zones)
+    }
 }
 
 impl ZoneFacts {

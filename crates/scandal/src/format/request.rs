@@ -113,7 +113,10 @@ impl ExpansionRequest {
             || self.has_open_dynamic_conjuncts()
             || self.requirements().ordered.is_some()
             || !self.allows_open_pruning()
-            || self.is_scalar_aggregate()
+            // A count of selected rows consumes the selection itself. A
+            // column aggregate can additionally use per-zone partials.
+            || (self.is_scalar_aggregate()
+                && self.program().aggregates().iter().any(|r| !r.is_row_count()))
     }
 
     /// Optional evidence can be declined independently of mandatory ordered cuts.

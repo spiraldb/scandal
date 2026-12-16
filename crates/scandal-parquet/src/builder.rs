@@ -99,8 +99,8 @@ pub(crate) struct ParquetPlanBuilder {
     pub(crate) skip_runtime_zone_index: bool,
     file_deletes: Option<Arc<dyn DeleteSource>>,
     counters: Option<Arc<IndexProbeCounters>>,
-    pages: Option<Arc<PageRefinement>>,
-    proofs: Vec<(usize, Arc<dyn ZoneSource>)>,
+    pub(crate) pages: Option<Arc<PageRefinement>>,
+    pub(crate) proofs: Vec<(usize, Arc<dyn ZoneSource>)>,
     pub(crate) membership_leaves: Vec<usize>,
 }
 
@@ -186,16 +186,6 @@ impl ParquetPlanBuilder {
                 .and_then(ParquetBloomStore::filter_bytes)
                 .is_some()
         })
-    }
-
-    pub(crate) fn with_page_refinement(
-        mut self,
-        pages: PageRefinement,
-        proofs: Vec<(usize, Arc<dyn ZoneSource>)>,
-    ) -> Self {
-        self.proofs = proofs;
-        self.pages = Some(Arc::new(pages));
-        self
     }
 
     /// File deletes address physical rows, including groups removed by pruning. Sequence

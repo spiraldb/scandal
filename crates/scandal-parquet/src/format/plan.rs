@@ -149,28 +149,28 @@ impl ParquetFile {
         request: &ExpansionRequest,
         profile: Option<ObjectLatencyProfile>,
     ) -> VortexResult<GroupPlanning> {
-        let builder = self
+        let mut builder = self
             .builder(object, request, profile)
             .with_object_identity_opt(identity);
         let prune = request.allows_open_pruning();
         let metadata = &self.metadata;
         let predicates = request.open_conjuncts();
-        let (open_rgs, static_zones_pruned, dynamic_zones_pruned, footer) = if prune {
-            let mut footer = ParquetStatsExtractor::select_groups(
+        let (open_rgs, static_zones_pruned, dynamic_zones_pruned) = if prune {
+            let footer = ParquetStatsExtractor::select_groups(
                 metadata,
                 &self.schema_map,
                 predicates,
                 Some(request),
                 &self.session,
             )?;
+            builder.proofs = footer.proofs;
             (
-                std::mem::take(&mut footer.kept),
+                footer.kept,
                 footer.selection.static_zones_pruned,
                 footer.selection.dynamic_zones_pruned,
-                Some(footer),
             )
         } else {
-            ((0..metadata.num_row_groups()).collect(), 0, 0, None)
+            ((0..metadata.num_row_groups()).collect(), 0, 0)
         };
         let mut plan = GroupPlan {
             builder: builder.with_page_filters(predicates, prune),
@@ -189,13 +189,7 @@ impl ParquetFile {
                 return Ok(GroupPlanning::ReadPages(Box::new((plan, pages))));
             }
             if request.may_read_page_indexes() {
-                let proofs = match footer {
-                    Some(footer) if plan.builder.skip_runtime_zone_index => {
-                        footer.proofs(request, &self.session)?
-                    }
-                    _ => Vec::new(),
-                };
-                plan.builder = plan.builder.with_page_refinement(pages, proofs);
+                plan.builder.pages = Some(Arc::new(pages));
             }
         }
         let indexed = PageIndexed {
