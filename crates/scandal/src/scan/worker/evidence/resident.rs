@@ -34,7 +34,7 @@ impl FieldJob {
 
     pub(super) fn evaluate(
         plan: &Plan,
-        jobs: Vec<Self>,
+        mut jobs: Vec<Self>,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Vec<ColumnEvidence>> {
         if jobs.is_empty() {
@@ -42,6 +42,9 @@ impl FieldJob {
         }
         // A field source can decode a whole statistics table. Resolve it
         // here and share hits and misses only within this plan snapshot.
+        // Resolve competing resident exclusions in the same order as opening
+        // evidence. Only a subsequent snapshot can claim the remaining rows.
+        jobs.sort_by_key(|job| job.strength == ProofStrength::Dynamic);
         let mut fields = plan.field_proofs();
         let mut answers = Vec::new();
         for job in jobs {
@@ -210,6 +213,9 @@ impl ScanWorker {
                     (filter, Vec::new())
                 };
                 let mut ctx = ExecutionCtx::new(session);
+                filter
+                    .paths
+                    .sort_by_key(|path| path.binding.strength == ProofStrength::Dynamic);
                 for path in &mut filter.paths {
                     if answers.last().is_some_and(|a| a.progress.exhausted()) {
                         break;

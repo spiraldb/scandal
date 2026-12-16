@@ -24,7 +24,7 @@ use scandal::plan::{
     ValueBound, ZoneSource, bound, col, dynamic,
 };
 use scandal::split::WindowedPlan;
-use scandal::{Splitter, SplitterProgress};
+use scandal::{LazyNode, Splitter, SplitterProgress};
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::{AggregateFnVTableExt, NumericalAggregateOpts};
@@ -295,6 +295,112 @@ fn unequal_pages_keep_scalar_and_grouped_partials_in_their_own_domains() -> Vort
             assert_eq!(u64::try_from(&results[0])?, 1);
             assert_eq!(u64::try_from(&results[1])?, 2);
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn undecoded_tail_excludes_rows_before_a_cold_filter() -> VortexResult<()> {
+    let f = Fixture::new()?;
+    let (scheduler, object, mut file) = cold_file(&f.bytes, ObjectLatencyProfile::in_memory())?;
+    let group = file.metadata().row_group(0);
+    let start = group
+        .column(1)
+        .column_index_range()
+        .ok_or_else(|| vortex_err!("missing page stats"))?
+        .start;
+    assert!(
+        group
+            .column(0)
+            .column_index_range()
+            .is_some_and(|r| r.end <= start)
+    );
+    file.page_indexes = super::PageIndexes::Leaves {
+        resident: Vec::new(),
+        tail: Some((
+            start..file.file_len(),
+            f.bytes.slice(usize::try_from(start)?..),
+        )),
+    };
+    let dtype = file.dtype();
+    let b = || bound::col("b", dtype.clone());
+    let filter = bound::and(
+        bound::gt(bound::col("a", dtype.clone()), bound::lit(0_u64)),
+        bound::and(
+            bound::gt(b(), bound::lit(1_u64)),
+            bound::lt(b(), bound::lit(2_u64)),
+        ),
+    );
+    let request =
+        ScanRequest::project_columns(dtype, Some(filter), ColMask::from_indices(vec![FieldId(2)]))?;
+    let scan = Scan::open_with_scheduler(
+        Arc::new(Plan::Lazy(Arc::new(file))),
+        request,
+        scheduler,
+        ScanOrder::RowOrdered,
+    )?;
+    let trace = Trace::drive(&scan, object, f.bytes, |_| {})?;
+    assert!(trace.payload.is_empty());
+    assert!(trace.reads.is_empty(), "{:?}", trace.reads);
+    assert_eq!(scan.telemetry().static_zones_pruned, 4);
+    Ok(())
+}
+
+#[test]
+fn resident_exclusions_precede_cold_fields_and_dynamic_credit() -> VortexResult<()> {
+    let file = Fixture::new()?;
+    for how in [super::Open::Key, super::Open::FooterOnly, super::Open::All] {
+        let spec = ObjectSpec::new(
+            ObjectIdentity::unique("native-fields"),
+            8,
+            None,
+            Some(file.bytes.len() as u64),
+        );
+        let (scheduler, object, cold) = super::open_columns(&file.bytes, spec, how)?;
+        let dtype = cold.dtype();
+        let threshold = Scalar::from(2_u64);
+        let filter = dynamic(
+            CompareOperator::Gte,
+            move || Scalar::from(2_u64).into_value(),
+            threshold.dtype().clone(),
+            true,
+            col("a"),
+        )
+        .bind(dtype)?;
+        let a = || bound::col("a", dtype.clone());
+        let filter = bound::and(
+            filter,
+            bound::and(
+                bound::gt(a(), bound::lit(0_u64)),
+                bound::lt(a(), bound::lit(1_u64)),
+            ),
+        );
+        let filter = bound::and(
+            filter,
+            bound::gt(bound::col("b", dtype.clone()), bound::lit(1_u64)),
+        );
+        let request = ScanRequest::project_columns(
+            dtype,
+            Some(filter),
+            ColMask::from_indices(vec![FieldId(2)]),
+        )?
+        .with_requirements(ScanRequirements {
+            dynamic_zone_cols: vec![FieldId(0)],
+            ..Default::default()
+        });
+        let scan = Scan::open_with_scheduler(
+            Arc::new(Plan::Lazy(Arc::new(cold))),
+            request,
+            scheduler,
+            ScanOrder::RowOrdered,
+        )?;
+        let trace = Trace::drive(&scan, object, file.bytes.clone(), |_| {})?;
+        assert!(trace.payload.is_empty());
+        if !matches!(how, super::Open::FooterOnly) {
+            assert!(trace.reads.is_empty(), "{how:?}: {:?}", trace.reads);
+        }
+        assert_eq!(scan.telemetry().static_zones_pruned, 3, "{how:?}");
+        assert_eq!(scan.telemetry().dynamic_zones_pruned, 0, "{how:?}");
     }
     Ok(())
 }

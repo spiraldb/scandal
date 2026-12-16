@@ -657,10 +657,6 @@ async fn measure_scandal_vortex_median(
         };
         scheduler.register(spec.clone());
         let format = VortexFormat::new(session.clone());
-        let hints = ScanHints {
-            coarse_morsels: is_cloud,
-            ..ScanHints::default()
-        };
 
         #[cfg(unix)]
         let opened_local_fd: Option<Arc<File>> = match local_fs_path {
@@ -675,7 +671,7 @@ async fn measure_scandal_vortex_median(
             let mut io_sess = scope.session();
             let mut open_fut = Box::pin(async {
                 let mut node_io = IoCx::new(&scope, &mut io_sess);
-                open_full(session, &format, &spec, hints, &mut node_io).await
+                open_full(session, &format, &spec, ScanHints::default(), &mut node_io).await
             });
             let (node, plan) = loop {
                 let drv_waiter = scheduler.driver_waiter();
@@ -1527,7 +1523,6 @@ async fn bench_scandal_vortex_filtered_or_agg(
         scheduler.register(spec.clone());
         let format = VortexFormat::new(session.clone());
         let hints = ScanHints {
-            coarse_morsels: is_cloud,
             target_morsel_rows: (!is_cloud && matches!(qkind, FilteredQueryKind::ClickbenchLike))
                 .then_some(65_536),
             ..ScanHints::default()

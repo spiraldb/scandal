@@ -205,6 +205,7 @@ impl RowGroups {
                 id,
                 row_count: u64::try_from(self.metadata.row_group(id).num_rows())?,
                 pages: Arc::clone(pages),
+                refined: None,
             };
             let data = Arc::new(Plan::Lazy(Arc::new(group)));
             let membership = self.builder.has_membership(&self.metadata, id);
@@ -382,6 +383,7 @@ struct PendingPages {
     id: usize,
     row_count: u64,
     pages: Arc<crate::format::PageRefinement>,
+    refined: Option<Arc<ParquetMetaData>>,
 }
 
 impl LazyNode for PendingPages {
@@ -434,30 +436,57 @@ impl LazyNode for PendingPages {
         Box::pin(async move {
             let layout = Arc::clone(&self.layout);
             let id = self.id;
+            let base = self.refined.as_ref().unwrap_or(&layout.metadata);
             let (metadata, projected) = if request.may_read_page_indexes() {
-                let (pages, projected) = self.pages.residual(
-                    &layout.metadata,
+                let (mut pages, leaves) = self.pages.residual(
+                    base,
                     &layout.schema_map,
                     request,
                     id,
                     layout.positions.len(),
                     layout.builder.morsels,
                 );
-                if pages.has_entries(&layout.metadata, id) {
-                    pages.describe_siblings(
-                        layout.builder.object_id,
-                        &layout.metadata,
-                        &layout.positions,
-                        id,
-                        io,
-                    );
-                }
+                let object = layout.builder.object_id;
+                let deferred = if !request.open_conjuncts().is_empty() {
+                    pages.defer(base, id, &leaves.filter, self.refined.is_none())
+                } else {
+                    None
+                };
+                pages.describe_neighbors(
+                    object,
+                    base,
+                    &layout.positions,
+                    id,
+                    deferred.as_ref(),
+                    io,
+                );
                 let metadata = pages
-                    .read(layout.builder.object_id, &layout.metadata, &[id], io)
+                    .read(object, base, &[id], deferred.as_ref(), io)
                     .await?;
-                (metadata, projected)
+                if let Some(pages) = deferred.filter(|d| !d.satisfied(&metadata, id)) {
+                    let snapshot = request.clone();
+                    let row_count = self.row_count;
+                    return io
+                        .compute(move |ctx| {
+                            let zones = layout.zones(id, &metadata);
+                            let next = PendingPages {
+                                layout,
+                                id,
+                                row_count,
+                                pages: Arc::new(pages),
+                                refined: Some(metadata),
+                            };
+                            zones.before_refinement(
+                                Arc::new(Plan::Lazy(Arc::new(next))),
+                                &snapshot,
+                                ctx,
+                            )
+                        })
+                        .await;
+                }
+                (metadata, leaves.offset)
             } else {
-                (Arc::clone(&layout.metadata), Vec::new())
+                (Arc::clone(base), Vec::new())
             };
             io.compute(move |_| {
                 // Page indexes change locations, never the Arrow schema.

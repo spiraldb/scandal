@@ -134,8 +134,15 @@ fn unused_wide_column_cannot_split_a_demanded_page() -> VortexResult<()> {
 fn discharged_group_skips_cold_indexes_but_preserves_requested_cuts() -> VortexResult<()> {
     let bytes = super::write_keys(UInt64Array::from_iter_values(0..128), 64)?;
     for coarse in [true, false] {
-        let (scheduler, object, file) =
-            open_file(&bytes, ObjectLatencyProfile::in_memory(), false)?;
+        let (scheduler, object, file) = open_file(
+            &bytes,
+            if coarse {
+                ObjectLatencyProfile::object_store()
+            } else {
+                ObjectLatencyProfile::in_memory()
+            },
+            false,
+        )?;
         let dtype = file.dtype();
         let request = ScanRequest::project_columns(
             dtype,
@@ -146,7 +153,6 @@ fn discharged_group_skips_cold_indexes_but_preserves_requested_cuts() -> VortexR
             ColMask::from_indices(vec![FieldId(1)]),
         )?
         .with_hints(ScanHints {
-            coarse_morsels: coarse,
             target_morsel_rows: (!coarse).then_some(16),
             ..ScanHints::default()
         });
@@ -184,62 +190,6 @@ fn discharged_group_skips_cold_indexes_but_preserves_requested_cuts() -> VortexR
                 assert!(!trace.touches(offsets));
             }
         }
-    }
-    Ok(())
-}
-
-#[test]
-fn resident_group_pruning_counts_native_pages_once() -> VortexResult<()> {
-    let keys = UInt64Array::from_iter_values((0..128).map(|row| row % 64));
-    let bytes = super::write_keys(keys, 64)?;
-    for order in [ScanOrder::RowOrdered, ScanOrder::Unordered] {
-        let (scheduler, object, file) = open_file(&bytes, ObjectLatencyProfile::in_memory(), true)?;
-        let dtype = file.dtype();
-        let request = ScanRequest::project_columns(
-            dtype,
-            Some(bound::gt_eq(
-                bound::col("id", dtype.clone()),
-                bound::lit(32_u64),
-            )),
-            ColMask::from_indices(vec![FieldId(1)]),
-        )?;
-        let scan = Scan::open_with_scheduler(
-            Arc::new(Plan::Lazy(Arc::new(file))),
-            request,
-            scheduler,
-            order,
-        )?;
-        let mut trace = Trace::drive(&scan, object, bytes.clone(), |_| {})?;
-        trace.payload.sort_unstable();
-        assert_eq!(trace.payload, (32..64).chain(96..128).collect::<Vec<_>>());
-        assert_eq!(scan.telemetry().static_zones_pruned, 4);
-    }
-    Ok(())
-}
-#[test]
-fn resident_empty_groups_count_native_pages_once() -> VortexResult<()> {
-    let keys = UInt64Array::from_iter_values((0..128).map(|row| if row % 64 < 32 { 0 } else { 2 }));
-    let bytes = super::write_keys(keys, 64)?;
-    for order in [ScanOrder::RowOrdered, ScanOrder::Unordered] {
-        let (scheduler, object, file) = open_file(&bytes, ObjectLatencyProfile::in_memory(), true)?;
-        let dtype = file.dtype();
-        let request = ScanRequest::project_columns(
-            dtype,
-            Some(bound::eq(
-                bound::col("id", dtype.clone()),
-                bound::lit(1_u64),
-            )),
-            ColMask::from_indices(vec![FieldId(1)]),
-        )?;
-        let scan = Scan::open_with_scheduler(
-            Arc::new(Plan::Lazy(Arc::new(file))),
-            request,
-            scheduler,
-            order,
-        )?;
-        let trace = Trace::drive(&scan, object, bytes.clone(), |_| {})?;
-        assert!(trace.payload.is_empty());
-        assert_eq!(scan.telemetry().static_zones_pruned, 8);
     }
     Ok(())
 }

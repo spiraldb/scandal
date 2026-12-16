@@ -93,6 +93,9 @@ impl ScanWorker {
                     });
                 if let Some(mut batch) = acquisition.sources.batch(share) {
                     let mut ctx = ExecutionCtx::new(session);
+                    acquisition
+                        .bindings
+                        .sort_by_key(|(_, generation, _)| generation.is_some());
                     for (idx, _, binding) in &mut acquisition.bindings {
                         if acquisition.sources.cost(&binding.columns)
                             != Some(EvidenceCost::InMemory)

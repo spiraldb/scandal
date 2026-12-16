@@ -5,7 +5,9 @@ use scandal::compile::MembershipClause;
 use scandal::format::ExpandedFile;
 use scandal::format::ExpansionRequest;
 use scandal::io::{ObjectId, ObjectIdentity};
+use scandal::kernel::ObjectLatencyProfile;
 use scandal::plan::{ColMask, FieldMask, FieldPath, IoCx};
+use std::sync::Arc;
 use vortex_array::dtype::DType;
 use vortex_error::VortexResult;
 
@@ -47,16 +49,19 @@ impl ParquetFile {
         identity: Option<ObjectIdentity>,
     ) -> VortexResult<ExpandedFile> {
         let identity = identity.or_else(|| io.scheduler().object_identity(object));
+        let profile = io.scheduler().latency_profile(object);
         let file = self.clone();
         let snapshot = request.clone();
         let planning = io
-            .compute(move |_| file.plan_groups(object, identity, &snapshot))
+            .compute(move |_| file.plan_groups(object, identity, &snapshot, profile))
             .await?;
         match planning {
             GroupPlanning::Ready(file) => Ok(file),
             GroupPlanning::ReadPages(pending) => {
                 let (plan, pages) = *pending;
-                let metadata = pages.read(object, &self.metadata, &plan.groups, io).await?;
+                let metadata = pages
+                    .read(object, &self.metadata, &plan.groups, None, io)
+                    .await?;
                 let file = self.clone();
                 let snapshot = request.clone();
                 io.compute(move |_| {
@@ -72,7 +77,7 @@ impl ParquetFile {
         &self,
         object: ObjectId,
         request: &ExpansionRequest,
-        zone_aggregation: bool,
+        profile: Option<ObjectLatencyProfile>,
     ) -> ParquetPlanBuilder {
         let requirements = request.requirements();
         let mut builder = ParquetPlanBuilder::new(self.session.clone(), object)
@@ -81,10 +86,10 @@ impl ParquetFile {
             .with_projected_cols(self.open_cols(request))
             .with_dictionary_columns(request)
             .with_dynamic_zone_cols(requirements.dynamic_zone_cols.clone())
-            .with_skip_runtime_zone_index(!request.needs_runtime_zones(zone_aggregation))
+            .with_skip_runtime_zone_index(!request.needs_runtime_zones())
             .with_file_len(self.file_len)
             .with_file_deletes(request.deletes().cloned());
-        builder.morsels = request.page_morsels(self.metadata.num_row_groups(), zone_aggregation);
+        builder.morsels = request.page_morsels(self, self.metadata.num_row_groups(), profile);
         if let Some(ordered) = requirements.ordered.filter(|order| order.fine_zones) {
             builder = builder.with_sorted_key_col(ordered.column);
         }
@@ -142,10 +147,10 @@ impl ParquetFile {
         object: ObjectId,
         identity: Option<ObjectIdentity>,
         request: &ExpansionRequest,
+        profile: Option<ObjectLatencyProfile>,
     ) -> VortexResult<GroupPlanning> {
-        let zone_aggregation = request.prefers_zone_aggregation(self.schema_map.vortex_dtype());
         let builder = self
-            .builder(object, request, zone_aggregation)
+            .builder(object, request, profile)
             .with_object_identity_opt(identity);
         let prune = request.allows_open_pruning();
         let metadata = &self.metadata;
@@ -167,24 +172,13 @@ impl ParquetFile {
         } else {
             ((0..metadata.num_row_groups()).collect(), 0, 0, None)
         };
-        let prefer_zone_aggregation =
-            prune && zone_aggregation && !request.requires_field_sources();
-        // Page cuts remain useful to the worker even when the file's
-        // physical coordinates must survive lowering unchanged.
-        let builder = if prefer_zone_aggregation || (!prune && predicates.is_empty()) {
-            builder
-        } else {
-            builder.with_page_filters(predicates, prune)
-        };
-        let footer_only =
-            open_rgs.is_empty() || (prefer_zone_aggregation && metadata.num_row_groups() > 1);
         let mut plan = GroupPlan {
-            builder,
+            builder: builder.with_page_filters(predicates, prune),
             groups: open_rgs,
             static_zones_pruned,
             dynamic_zones_pruned,
         };
-        if !footer_only
+        if !plan.groups.is_empty()
             && let Some(pages) =
                 self.page_refinement(request, plan.groups.len(), plan.builder.morsels)
         {
@@ -204,7 +198,10 @@ impl ParquetFile {
                 plan.builder = plan.builder.with_page_refinement(pages, proofs);
             }
         }
-        let indexed = self.resident_pages(footer_only)?;
+        let indexed = PageIndexed {
+            metadata: Arc::clone(&self.metadata),
+            schema_map: self.schema_map.clone(),
+        };
         self.lower_groups(plan, request, indexed)
             .map(GroupPlanning::Ready)
     }

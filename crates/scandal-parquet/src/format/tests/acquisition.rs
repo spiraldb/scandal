@@ -23,6 +23,7 @@ use vortex_array::arrays::{PrimitiveArray, StructArray};
 use vortex_array::scalar::{Scalar, ScalarValue};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
+use super::Open;
 use crate::format::{PageIndexes, ParquetFile};
 use crate::metadata::pq_err;
 use crate::tests::run_sans_io;
@@ -33,6 +34,7 @@ mod dispatch;
 mod frontier;
 mod native;
 mod ordered;
+mod refinement;
 mod windows;
 
 const PROBE: u64 = (1 << 63) + 10_005;
@@ -298,6 +300,22 @@ fn open_spec(
     spec: ObjectSpec,
     resident: bool,
 ) -> VortexResult<(Arc<IoScheduler>, ObjectId, ParquetFile)> {
+    open_columns(
+        bytes,
+        spec,
+        if resident {
+            Open::All
+        } else {
+            Open::FooterOnly
+        },
+    )
+}
+
+fn open_columns(
+    bytes: &Bytes,
+    spec: ObjectSpec,
+    how: Open,
+) -> VortexResult<(Arc<IoScheduler>, ObjectId, ParquetFile)> {
     let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
     let len = u64::try_from(bytes.len())?;
     let object = scheduler.register(spec.clone());
@@ -307,20 +325,33 @@ fn open_spec(
     let loader = ParquetMetadataLoader::new(object, len).with_tail_prefetch(0);
     let (metadata, _, _) = run_sans_io(&scheduler, bytes, loader.load_footer(&mut io))?;
     assert!(metadata.page_index().is_none());
-    let (metadata, indexes) = if resident {
+    let (metadata, indexes) = if matches!(how, Open::FooterOnly) {
+        (
+            metadata,
+            PageIndexes::Leaves {
+                resident: Vec::new(),
+                tail: None,
+            },
+        )
+    } else {
         let groups = (0..metadata.num_row_groups()).collect::<Vec<_>>();
-        let columns =
-            (0..metadata.file_metadata().schema_descr().num_columns()).collect::<Vec<_>>();
+        let columns = if matches!(how, Open::Key) {
+            vec![0]
+        } else {
+            (0..metadata.file_metadata().schema_descr().num_columns()).collect()
+        };
         let load = loader.load_page_indexes(metadata, &groups, &columns, &columns, &mut io);
         let (loaded, _, _) = run_sans_io(&scheduler, bytes, load)?;
         assert!(loaded.page_index().is_some());
-        (loaded, PageIndexes::All)
-    } else {
-        let indexes = PageIndexes::Leaves {
-            resident: Vec::new(),
-            tail: None,
+        let indexes = if matches!(how, Open::Key) {
+            PageIndexes::Leaves {
+                resident: columns,
+                tail: None,
+            }
+        } else {
+            PageIndexes::All
         };
-        (metadata, indexes)
+        (loaded, indexes)
     };
     let file = ParquetFile::new(spec, metadata, len, ParquetSession::new(), indexes)?;
     Ok((scheduler, object, file))

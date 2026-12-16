@@ -223,7 +223,7 @@ pub(crate) fn table_scan_init_global(
         .max(1);
 
     ensure_whole_files(&global)?;
-    let request = global.scan_request(expected_workers, table.bind.is_remote);
+    let request = global.scan_request(expected_workers);
     let scheduler = Arc::clone(io.scheduler());
     let registered = plan
         .objects
