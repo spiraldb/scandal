@@ -333,11 +333,10 @@ impl BoundFilterInputs {
         let surv_eval_count = eval_mask.true_count();
         snapshot.observe_exact(execution, c_idx, eval_rows.len(), surv_eval_count as u64);
 
-        if surv_eval_count > 0 && !program.cse_exprs.is_empty() {
-            let DType::Struct(fields_dtype, _) = execution.morsel.plan.dtype() else {
-                // Non-struct root: skip CSE struct-field caching.
-                return Ok(true);
-            };
+        if surv_eval_count > 0
+            && !program.cse_exprs.is_empty()
+            && let DType::Struct(fields_dtype, _) = execution.morsel.plan.dtype()
+        {
             let mut names = Vec::with_capacity(eval_cols.len());
             let mut arrays = Vec::with_capacity(eval_cols.len());
             for (id, arr) in &eval_cols {
@@ -482,10 +481,7 @@ impl BoundFilterInputs {
         let program = snapshot.bindings.program.as_ref();
         let decode_cols = &FieldDemand::payload(program, &execution.morsel);
         let is_struct_root = matches!(self.root, FilterRoot::Struct(_));
-        let root_validity_plan = match &self.root {
-            FilterRoot::Struct(vp) => vp.as_ref(),
-            FilterRoot::NonStruct => None,
-        };
+        let root_validity_plan = self.root.validity();
         let conjunct = &program.conjuncts[c_idx];
         let Some(disjunctive) = &conjunct.disjunctive else {
             return self.evaluate_selected(
@@ -533,7 +529,11 @@ impl BoundFilterInputs {
                 ..
             } in &self.fields
             {
-                if !branch.filter_cols.contains_field(*id) {
+                let in_branch = match &branch.filter_cols {
+                    crate::plan::ColumnSelection::All => true,
+                    crate::plan::ColumnSelection::Selected(cols) => cols.contains(id),
+                };
+                if !in_branch {
                     continue;
                 }
                 let slot = program.slot_for_field_ordinal(*id);
@@ -541,7 +541,7 @@ impl BoundFilterInputs {
                 let arr = if let Some(cached) = execution
                     .decode_cache
                     .col_cache
-                    .get_or_narrow(slot, &remaining, exec_ctx)?
+                    .get_or_materialize(slot, &remaining, exec_ctx)?
                 {
                     cached
                 } else {
@@ -565,7 +565,7 @@ impl BoundFilterInputs {
                 if base_rows == &remaining {
                     Some(val.clone())
                 } else {
-                    let mask = base_rows.relative_mask(&remaining);
+                    let mask = subset_positional_mask(base_rows, &remaining);
                     val.filter(&mask).ok()
                 }
             });
@@ -600,8 +600,8 @@ impl BoundFilterInputs {
                 Some(c_idx),
                 &execution.morsel.plan,
             );
-            let keep_mask = active_rows.relative_mask(&survived);
-            execution.decode_cache.col_cache.narrow_to(
+            let keep_mask = subset_positional_mask(active_rows, &survived);
+            execution.decode_cache.col_cache.narrow_rows_live(
                 active_rows,
                 &survived,
                 &keep_mask,

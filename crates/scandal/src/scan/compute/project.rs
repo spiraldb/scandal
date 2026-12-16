@@ -225,7 +225,7 @@ pub(super) fn decode_morsel(
                 && let Some(sa) = decoded.as_opt::<vortex_array::arrays::Struct>()
             {
                 use vortex_array::arrays::struct_::StructArrayExt;
-                use vortex_expr::transform::NodeExt;
+                use vortex_expr::traversal::{NodeExt, Transformed};
                 let mut extra_names: Vec<vortex_array::dtype::FieldName> = Vec::new();
                 let mut extra_fields: Vec<ArrayRef> = Vec::new();
                 for (cse_idx, cse_expr) in snapshot.bindings.program.cse_exprs.iter().enumerate() {
@@ -242,11 +242,9 @@ pub(super) fn decode_morsel(
                         );
                         if let Ok(rewritten) = proj_expr.clone().transform_up(|node| {
                             if &node == cse_expr {
-                                Ok(vortex_expr::traversal::Transformed::yes(
-                                    replacement.clone(),
-                                ))
+                                Ok(Transformed::yes(replacement.clone()))
                             } else {
-                                Ok(vortex_expr::traversal::Transformed::no(node))
+                                Ok(Transformed::no(node))
                             }
                         }) {
                             proj_expr = rewritten.into_inner();
@@ -264,7 +262,7 @@ pub(super) fn decode_morsel(
                         names.into(),
                         fields,
                         decoded.len(),
-                        sa.validity().clone(),
+                        sa.validity()?,
                     ) {
                         decoded = extended.into_array();
                     }

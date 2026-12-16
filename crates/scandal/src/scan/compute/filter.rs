@@ -152,7 +152,6 @@ pub(crate) fn cache_remaining_filter_cols(
 }
 
 #[expect(clippy::too_many_arguments)]
-#[expect(clippy::too_many_arguments)]
 pub(crate) fn eval_branch_mask(
     eval: &vortex_array::expr::BoundExpression,
     sub_struct_expr: Option<&crate::compile::stats_expr::CompiledSubStructExpr>,

@@ -71,8 +71,10 @@ impl ColumnCache {
         if cached_rows == target_rows {
             return Some(arr.clone());
         }
-        if target_rows.is_subset_of(cached_rows) {
-            let mask = cached_rows.relative_mask(target_rows);
+        if target_rows.len() <= cached_rows.len()
+            && target_rows.iter().all(|r| cached_rows.contains(r))
+        {
+            let mask = Mask::from_iter(cached_rows.iter().map(|r| target_rows.contains(r)));
             return arr.filter(mask).ok();
         }
         None
@@ -384,6 +386,7 @@ impl ColumnCache {
         self.entries.clear();
         self.sparse.clear();
         self.shared.clear();
+        self.expr_cache.clear();
     }
 }
 
