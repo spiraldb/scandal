@@ -230,10 +230,24 @@ impl LazyNode for VortexFileNode {
         let planned = self.plan_for(request, io);
         async move {
             let plan = planned.await?.into_plan(request);
-            if let Some(evol) = &self.target_schema
-                && let scandal::plan::Plan::Struct { row_count, fields } = plan.as_ref()
-            {
-                return evol.wrap_plan(Arc::clone(fields), *row_count, None);
+            if let Some(evol) = &self.target_schema {
+                return match plan.as_ref() {
+                    scandal::plan::Plan::Struct { row_count, fields } => {
+                        evol.wrap_plan(Arc::clone(fields), *row_count, None)
+                    }
+                    scandal::plan::Plan::Zoned { data, zones } => {
+                        if let scandal::plan::Plan::Struct { row_count, fields } = data.as_ref() {
+                            let evolved = evol.wrap_plan(Arc::clone(fields), *row_count, None)?;
+                            Ok(Arc::new(scandal::plan::Plan::zoned(
+                                evolved,
+                                Arc::clone(zones),
+                            )))
+                        } else {
+                            Ok(plan)
+                        }
+                    }
+                    _ => Ok(plan),
+                };
             }
             Ok(plan)
         }

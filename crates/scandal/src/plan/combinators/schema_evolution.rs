@@ -251,16 +251,88 @@ impl SchemaEvolution {
     ) -> VortexResult<ArrayRef> {
         let len = parent_validity.len();
         let base = ConstantArray::new(initial_default.clone(), len).into_array();
-        if parent_validity.iter().all(|&v| v) {
-            return Ok(base);
-        }
         let target_dtype = initial_default.dtype().as_nullable();
         let nullable_base = if base.dtype() == &target_dtype {
             base
         } else {
             vortex_array::builtins::ArrayBuiltins::cast(&base, target_dtype)?
         };
+        if parent_validity.iter().all(|&v| v) {
+            return Ok(nullable_base);
+        }
         let validity = Validity::from_iter(parent_validity.iter().copied());
         Ok(vortex_array::arrays::MaskedArray::try_new(nullable_base, validity)?.into_array())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use vortex_array::dtype::{DType, DecimalDType, Nullability, PType};
+
+    use super::*;
+
+    #[test]
+    fn safe_promotion_rules() {
+        let i32_nn = DType::Primitive(PType::I32, Nullability::NonNullable);
+        let i64_n = DType::Primitive(PType::I64, Nullability::Nullable);
+        let u32_nn = DType::Primitive(PType::U32, Nullability::NonNullable);
+        let u64_nn = DType::Primitive(PType::U64, Nullability::NonNullable);
+        let f32_nn = DType::Primitive(PType::F32, Nullability::NonNullable);
+        let f64_n = DType::Primitive(PType::F64, Nullability::Nullable);
+
+        assert!(SchemaEvolution::is_safe_promotion(&i32_nn, &i64_n));
+        assert!(SchemaEvolution::is_safe_promotion(&u32_nn, &u64_nn));
+        assert!(SchemaEvolution::is_safe_promotion(&f32_nn, &f64_n));
+        assert!(!SchemaEvolution::is_safe_promotion(&i64_n, &i32_nn));
+
+        let dec_narrow = DType::Decimal(DecimalDType::new(10, 2), Nullability::NonNullable);
+        let dec_wide = DType::Decimal(DecimalDType::new(18, 2), Nullability::Nullable);
+        assert!(SchemaEvolution::is_safe_promotion(&dec_narrow, &dec_wide));
+        assert!(!SchemaEvolution::is_safe_promotion(&dec_wide, &dec_narrow));
+    }
+
+    #[test]
+    fn resolve_mappings_field_id_first_and_defaults() -> VortexResult<()> {
+        let phys_dtype = DType::Struct(
+            StructFields::new(
+                ["old_name", "keep"].into(),
+                vec![
+                    DType::Primitive(PType::I32, Nullability::NonNullable),
+                    DType::Primitive(PType::F32, Nullability::NonNullable),
+                ],
+            ),
+            Nullability::NonNullable,
+        );
+        let evol = SchemaEvolution::from_fields(
+            vec![
+                TargetField::new(
+                    "renamed",
+                    DType::Primitive(PType::I64, Nullability::Nullable),
+                )
+                .with_field_id(10),
+                TargetField::new(
+                    "added_default",
+                    DType::Primitive(PType::I64, Nullability::NonNullable),
+                )
+                .with_initial_default(Scalar::from(99_i64)),
+                TargetField::new(
+                    "added_null",
+                    DType::Primitive(PType::I32, Nullability::Nullable),
+                ),
+            ],
+            Nullability::NonNullable,
+        );
+        let mappings = evol.resolve_mappings(&phys_dtype, Some(&[Some(10), Some(20)]))?;
+        assert_eq!(mappings.len(), 3);
+        assert_eq!(mappings[0], FieldMapping::Physical(FieldOrdinal(0)));
+        assert_eq!(mappings[1], FieldMapping::Constant(Scalar::from(99_i64)));
+        assert_eq!(
+            mappings[2],
+            FieldMapping::Constant(Scalar::null(DType::Primitive(
+                PType::I32,
+                Nullability::Nullable
+            )))
+        );
+        Ok(())
     }
 }

@@ -242,10 +242,22 @@ impl LazyNode for ParquetFile {
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         async move {
             let plan = self.plan_file(request, io).await?.into_plan(request);
-            if let Some(evol) = &self.target_schema
-                && let Plan::Struct { row_count, fields } = plan.as_ref()
-            {
-                return evol.wrap_plan(Arc::clone(fields), *row_count, Some(&self.field_ids()));
+            if let Some(evol) = &self.target_schema {
+                let ids = self.field_ids();
+                return match plan.as_ref() {
+                    Plan::Struct { row_count, fields } => {
+                        evol.wrap_plan(Arc::clone(fields), *row_count, Some(&ids))
+                    }
+                    Plan::Zoned { data, zones } => {
+                        if let Plan::Struct { row_count, fields } = data.as_ref() {
+                            let evolved = evol.wrap_plan(Arc::clone(fields), *row_count, Some(&ids))?;
+                            Ok(Arc::new(Plan::zoned(evolved, Arc::clone(zones))))
+                        } else {
+                            Ok(plan)
+                        }
+                    }
+                    _ => Ok(plan),
+                };
             }
             Ok(plan)
         }
