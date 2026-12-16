@@ -78,10 +78,9 @@ impl ColumnExporter for SelectionExporter {
 mod tests {
     use std::sync::Arc;
 
-    use vortex::array::ExecutionCtx;
     use vortex::array::IntoArray;
     use vortex::array::arrays::PrimitiveArray;
-    use vortex::session::VortexSession;
+    use vortex::error::VortexResult;
 
     use super::new_selection_exporter;
     use crate::duckdb::DataChunk;
@@ -89,21 +88,22 @@ mod tests {
     use crate::exporter::ConversionCache;
 
     #[test]
-    fn selection_exporter_exports_selected_rows_and_rejects_oob() {
-        let session = VortexSession::empty();
-        let mut ctx = ExecutionCtx::new(session);
+    fn selection_exporter_exports_selected_rows_and_rejects_oob() -> VortexResult<()> {
+        let mut ctx = crate::SESSION.create_execution_ctx();
         let cache = ConversionCache::default();
         let values = PrimitiveArray::from_iter([10i32, 20, 30, 40]).into_array();
 
         let oob = new_selection_exporter(values.clone(), Arc::from([0u32, 4u32]), &cache, &mut ctx);
         assert!(oob.is_err());
 
-        let exporter = new_selection_exporter(values, Arc::from([3u32, 1u32]), &cache, &mut ctx)
-            .expect("valid selection exporter");
+        let exporter = new_selection_exporter(values, Arc::from([3u32, 1u32]), &cache, &mut ctx)?;
         let mut chunk = DataChunk::new([LogicalType::int32()]);
-        let mut vec = chunk.get_vector(0);
-        exporter
-            .export(0, 2, &mut vec, &mut ctx)
-            .expect("export selected rows");
+        let vec = chunk.get_vector_mut(0);
+        exporter.export(0, 2, vec, &mut ctx)?;
+        chunk.set_len(2);
+        let formatted = String::try_from(&*chunk)?;
+        assert!(formatted.contains("40"));
+        assert!(formatted.contains("20"));
+        Ok(())
     }
 }
