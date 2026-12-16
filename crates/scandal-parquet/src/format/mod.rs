@@ -17,9 +17,10 @@ use scandal::compile::{CompiledConjunct, DictPushdownEligibility};
 use scandal::format::{ExpansionRequest, FileFormat, FooterLayout};
 use scandal::io::ObjectSpec;
 use scandal::plan::{
-    AggRequest, ColumnSelection, FieldOrdinal, IoContext, LazyNode, MetadataRequest, Plan,
-    ValueBound,
+    AggRequest, ColumnOrdering, ColumnSelection, FieldOrdinal, IoContext, LazyNode,
+    MetadataRequest, Plan, SortOrder, ValueBound,
 };
+use scandal::{NullsOrder, SortDirection};
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
