@@ -1118,6 +1118,8 @@ impl VortexPassthroughWriter {
             .session
             .write_options()
             .disable_editions()
+            // We splice only the data blocks. The final writer builds its own zone summaries.
+            .with_file_statistics(Vec::new())
             .with_strategy(strategy)
             .write(&mut mini_bytes, batch.clone().to_array_stream())
             .await?;
