@@ -404,10 +404,10 @@ fn effective_pending_bytes_throttles_overlap_but_never_demand_or_pioneer() {
         max_decoded_lookahead_bytes: Some(1 << 20),
         ..CAPACITY
     };
-    assert_eq!(
+    assert!(matches!(
         scheduler.choose(&turn_occ, occupied, QUERY, || cap_1m, || false),
         Err(SchedulingStopReason::Memory)
-    );
+    ));
 
     // 3. Ordered prefix (Pioneer) still progresses when ready_count == 0.
     let prefix_query = TraversalConstraints {

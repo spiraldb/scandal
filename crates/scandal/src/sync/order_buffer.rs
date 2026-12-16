@@ -724,7 +724,7 @@ impl<T: ByteWeighted> OrderBuffer<T> {
                 } else {
                     let touches_frontier = delivery_row_range.start <= guard.next_delivery_row;
                     guard.buffered_bytes = guard.buffered_bytes.saturating_add(byte_weight);
-                    self.inner
+                    inner
                         .buffered_bytes_atomic
                         .store(guard.buffered_bytes, Ordering::Relaxed);
                     guard.queue(span);

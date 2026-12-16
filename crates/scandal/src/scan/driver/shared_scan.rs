@@ -97,15 +97,13 @@ impl SharedScan {
             .checked_div(storage_bytes_read)
             .unwrap_or(MAX_EXPANSION_RATIO_FIXED)
             .clamp(MIN_EXPANSION_RATIO_FIXED, MAX_EXPANSION_RATIO_FIXED);
-        let _ = self.expansion_ratio_fixed.fetch_update(
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-            |prev| {
-                let next = (prev.saturating_mul(3).saturating_add(sample) / 4)
-                    .clamp(MIN_EXPANSION_RATIO_FIXED, MAX_EXPANSION_RATIO_FIXED);
-                Some(next)
-            },
-        );
+        let _ =
+            self.expansion_ratio_fixed
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |prev| {
+                    let next = (prev.saturating_mul(3).saturating_add(sample) / 4)
+                        .clamp(MIN_EXPANSION_RATIO_FIXED, MAX_EXPANSION_RATIO_FIXED);
+                    Some(next)
+                });
     }
 
     #[inline]

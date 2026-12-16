@@ -73,7 +73,7 @@ impl ScanWorker {
         let queued_decoded_bytes = ready_batches_bytes.saturating_add(ordered_buffered_bytes);
         pipeline.effective_pending_bytes = self
             .registration
-            .shared
+            .shared_scan
             .scale_pending_bytes(raw_pending_bytes)
             .saturating_add(queued_decoded_bytes);
         pipeline

@@ -190,6 +190,7 @@ impl CacheTask {
         };
         Ok(ComputeOutput {
             expansion_permit: None,
+            storage_bytes_read: 0,
             outcome: Box::new(ComputeOutcome::Cache {
                 continuation,
                 output,

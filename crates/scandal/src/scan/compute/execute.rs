@@ -48,6 +48,7 @@ impl ReadyCompute {
             ComputeTask::Format(job, _) => {
                 return Ok(ComputeOutput {
                     expansion_permit: None,
+                    storage_bytes_read: execution.storage_bytes_read,
                     outcome: Box::new(ComputeOutcome::Format(job.run(exec_ctx))),
                 });
             }
