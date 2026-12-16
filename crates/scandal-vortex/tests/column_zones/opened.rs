@@ -62,8 +62,11 @@ pub(super) async fn check_opened(
     let Plan::Zoned { data, zones } = plan.as_ref() else {
         return Err(vortex_err!("missing ranked key evidence"));
     };
-    let source = zones.source(data).expect("bound to the ranked child");
-    assert!(source.zone_bounds().covers_plan(data));
+    assert!(
+        zones
+            .source(data)
+            .is_some_and(|source| source.zone_bounds().covers_plan(data))
+    );
     assert_eq!(window_rows(&plan)?, vec![8_192; 5]);
     run.check(plan, request, Split::Warm, Case::Tighten, 0..40_000, &[])?;
 
