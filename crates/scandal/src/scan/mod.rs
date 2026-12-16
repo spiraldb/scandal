@@ -5,7 +5,7 @@ pub mod compute;
 pub mod driver;
 pub mod frontier;
 pub mod group_by;
-mod planner;
+pub(crate) mod planner;
 mod scheduling;
 pub use scheduling::observe::{EvidenceCostSnapshot, EvidenceEvent};
 pub use scheduling::turn::{SchedulingStopReason, WorkSource};

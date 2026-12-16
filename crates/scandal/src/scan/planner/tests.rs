@@ -165,7 +165,7 @@ fn tightening_rebinds_a_previously_satisfied_conjunct() -> VortexResult<()> {
         .into_expansion_request();
     assert_eq!(child.open_conjuncts()[0].eval, after.snap_eval);
     assert!(child.open_conjuncts()[0].satisfy_proof.is_none());
-    assert!(child.static_conjuncts().is_empty());
+    assert!(child.static_conjuncts().next().is_none());
     assert!(child.has_open_dynamic_conjuncts());
     let plan = EvidenceScope::Root
         .bind(0, conjunct, Some(&after), &sat)
@@ -270,9 +270,9 @@ fn equal_length_residuals_retain_their_compiled_slots_across_updates() -> Vortex
     assert_ne!(refreshed.row_predicates()[slot].expression, previous);
     let a = a.into_expansion_request();
     let b = b.into_expansion_request();
-    assert_eq!(a.static_conjuncts()[0].eval, fixed);
+    assert_eq!(a.static_conjuncts().next().unwrap().eval, fixed);
     assert!(!a.has_open_dynamic_conjuncts());
-    assert!(b.static_conjuncts().is_empty());
+    assert!(b.static_conjuncts().next().is_none());
     assert!(!b.allows_open_pruning());
     assert_eq!(b.open_conjuncts()[0].eval, previous);
     assert_eq!(

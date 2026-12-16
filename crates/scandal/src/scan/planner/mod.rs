@@ -6,7 +6,9 @@
 //! legal proofs before considering costs. Field demand maps remaining predicates
 //! and outputs to a projection or a guarded shortcut with a decode fallback.
 
+pub(crate) mod opening;
 pub(super) mod progress;
+pub(crate) mod resident;
 mod selection;
 pub(super) use selection::Selection;
 mod state;

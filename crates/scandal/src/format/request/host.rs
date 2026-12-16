@@ -270,6 +270,7 @@ impl ScanRequest {
             bound_merge_strategies: None,
             file_metadata_sink: None,
             index_probes: None,
+            evidence_policy: Default::default(),
             pruned: None,
         }
     }

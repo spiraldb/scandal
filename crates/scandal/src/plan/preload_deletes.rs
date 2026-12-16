@@ -1,16 +1,45 @@
-//! Reading a plan's lazy deletes up front, for consumers that apply only the deletes a source
-//! preloads: a sorted probe masks each chunk with them before it reads a row.
+//! Resolving delete sources in a shared physical row domain and preloading
+//! masks for consumers such as sorted probes.
 
 use std::sync::Arc;
 
-use futures::FutureExt as _;
 use futures::future::BoxFuture;
+use futures::{FutureExt as _, StreamExt as _, TryStreamExt as _, stream};
 use vortex_error::VortexResult;
 
 use super::{DeleteSource, IoCx, PartitionSequence, Plan, PreloadedDeletes, RowSet};
 use crate::split::ResolvedDeleteSource;
 
 impl dyn DeleteSource {
+    /// Fetch the union of independent delete masks for the same physical rows.
+    /// A completed source frees an admission slot even if an earlier source stalls.
+    pub async fn fetch_union(
+        sources: &[Arc<Self>],
+        surviving: &RowSet,
+        io: &IoCx<'_>,
+    ) -> VortexResult<RowSet> {
+        if sources.is_empty() || surviving.is_empty() {
+            return Ok(RowSet::empty());
+        }
+        let width = io.admission_width(None).min(sources.len());
+        let mut pending = stream::iter(0..sources.len())
+            .map(|index| {
+                let scope = io.child_scope();
+                async move {
+                    let mut session = scope.session();
+                    sources[index]
+                        .fetch_deleted(surviving, &mut IoCx::new(&scope, &mut session))
+                        .await
+                }
+            })
+            .buffer_unordered(width);
+        let mut combined = RowSet::empty();
+        while let Some(deleted) = pending.try_next().await? {
+            combined = io.compute(move |_| Ok(combined.union(&deleted))).await?;
+        }
+        Ok(combined)
+    }
+
     /// Resolve a lazy mask once in the source's own physical row domain.
     pub(crate) async fn preload(
         self: &Arc<Self>,

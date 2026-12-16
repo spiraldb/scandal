@@ -214,9 +214,9 @@ mod tests {
             );
             assert_eq!(demand.row_predicates()[live_slot].expression, expected);
             assert_eq!(child.open_conjuncts()[live_slot].eval, expected);
-            assert_eq!(child.static_conjuncts().len(), 1);
+            assert_eq!(child.static_conjuncts().count(), 1);
             assert_eq!(
-                child.static_conjuncts()[0].eval,
+                child.static_conjuncts().next().unwrap().eval,
                 lt(col("a"), lit(42_i64)).bind(&file)?
             );
         }
@@ -263,7 +263,7 @@ mod tests {
         let demand = child.demand_for(&file);
         assert_eq!(demand.row_predicates().len(), 1);
         assert_eq!(demand.row_predicates()[0].id, PredicateId::Filter(1));
-        assert!(child.static_conjuncts().is_empty());
+        assert!(child.static_conjuncts().next().is_none());
         assert_eq!(
             child.open_conjuncts()[0].eval,
             lt(col("b"), lit(20_i64)).bind(&file)?

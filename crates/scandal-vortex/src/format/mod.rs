@@ -13,11 +13,10 @@ use std::sync::Arc;
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use rustc_hash::FxHashMap;
-use scandal::compile::CompiledConjunct;
-use scandal::format::{ExpandedFile, ExpansionRequest, FileFormat, SubtreeDemand};
+use scandal::format::{ExpandedFile, ExpansionRequest, FileFormat};
 use scandal::io::ObjectSpec;
 use scandal::plan::LazyNode;
-use scandal::plan::{AggRequest, DeleteSource, FieldId, IoCx, ValueBound};
+use scandal::plan::{AggRequest, IoCx, ValueBound};
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
@@ -102,7 +101,7 @@ impl VortexFileNode {
         let id = io.bind_object(object)?;
         let size = io.scheduler().object_len(id);
         let (footer, tail) = read_footer(id, size, None, &session, io).await?;
-        let zone_segments = Self::prefetch_zone_segments(&footer, tail, io).await?;
+        let zone_segments = Self::resident_zone_segments(&footer, tail, io).await?;
         Ok(Self::new(object.clone(), footer, zone_segments, session))
     }
 
@@ -208,62 +207,6 @@ impl LazyNode for VortexFileNode {
     }
 }
 
-/// How to lay out one scan of a Vortex file.
-#[derive(Clone, Debug)]
-pub struct VortexScanParams<'a> {
-    /// Conjuncts known before the scan started.
-    static_conjuncts: &'a [CompiledConjunct],
-    /// Conjuncts to prune with at open time.
-    open_conjuncts: &'a [CompiledConjunct],
-    /// Whether `open_conjuncts` adds dynamic conjuncts to `static_conjuncts`.
-    has_open_dynamic_conjuncts: bool,
-    /// What to read and evaluate.
-    demand: Option<Arc<SubtreeDemand>>,
-    /// Preferred rows per morsel.
-    target_morsel_rows: Option<u64>,
-    /// Split morsels along the file's natural chunk boundaries.
-    prefer_natural_chunks: bool,
-    /// A key whose native zones drive the visit order. Other predicates
-    /// may narrow rows but cannot choose unrelated work boundaries.
-    ordered_key: Option<FieldId>,
-    ranking_key: Option<FieldId>,
-    /// Workers that will scan the plan concurrently.
-    expected_workers: usize,
-    /// Rows deleted from the file, in file row ordinals, applied to each planned window.
-    deletes: Option<&'a Arc<dyn DeleteSource>>,
-}
-
-impl<'a> VortexScanParams<'a> {
-    /// The layout `request` asks for, resolving projections against `dtype` when the request
-    /// carries no [`SubtreeDemand`].
-    #[must_use]
-    pub fn for_request(request: &'a ExpansionRequest, dtype: &DType) -> Self {
-        let (requirements, hints) = (request.requirements(), request.hints());
-        let ordered_key = requirements.ordered.map(|order| order.column);
-        let ranking_key = hints
-            .zone_order
-            .filter(|_| ordered_key.is_none() && request.ranks_dynamic_zones())
-            .map(|hint| hint.column);
-        let prune = request.allows_open_pruning();
-        Self {
-            static_conjuncts: if prune {
-                request.static_conjuncts()
-            } else {
-                &[]
-            },
-            open_conjuncts: if prune { request.open_conjuncts() } else { &[] },
-            has_open_dynamic_conjuncts: prune && request.has_open_dynamic_conjuncts(),
-            demand: Some(request.demand_for(dtype)),
-            target_morsel_rows: hints.target_morsel_rows,
-            prefer_natural_chunks: hints.target_morsel_rows.is_none() && ordered_key.is_none(),
-            ordered_key,
-            ranking_key,
-            expected_workers: hints.expected_workers,
-            deletes: request.deletes(),
-        }
-    }
-}
-
 impl VortexFileNode {
     /// Plans the file for `request`, with what planning learned.
     fn plan_for<'a>(
@@ -273,12 +216,7 @@ impl VortexFileNode {
     ) -> BoxFuture<'a, VortexResult<ExpandedFile>> {
         async move {
             let object = io.bind_object(&self.object)?;
-            let params = VortexScanParams::for_request(request, self.dtype());
-            let (plan, dynamic_zones_pruned) = self.plan_scan(object, &params, io).await?;
-            Ok(ExpandedFile {
-                dynamic_zones_pruned,
-                ..ExpandedFile::new(plan)
-            })
+            self.plan_scan(object, request, io).await
         }
         .boxed()
     }

@@ -191,7 +191,7 @@ fn failed_snapshot_keeps_the_residual_without_publishing_a_live_filter() -> Vort
     source.0.store(2, Ordering::Release);
     assert_eq!(frozen.open_conjuncts()[0].eval, lit(true));
     assert!(frozen.open_conjuncts()[0].satisfy_proof.is_none());
-    assert!(frozen.static_conjuncts().is_empty());
+    assert!(frozen.static_conjuncts().next().is_none());
     assert_eq!(
         frozen.demand_for(&dtype).row_predicates()[0].expression,
         lit(true)

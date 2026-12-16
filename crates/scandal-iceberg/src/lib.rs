@@ -330,8 +330,11 @@ mod tests {
         )?;
 
         let expanded = rt.block_on(snap.expand(&request, &mut io))?;
+        assert_eq!(probes.snapshot().probes, 0);
+        let expanded = rt.block_on(expanded.expand_files(&request, &mut io, 2))?;
         assert_eq!(expanded.row_domain().estimated_rows(), 200);
         assert_eq!(probes.snapshot().probes, 2);
+        assert_eq!(pruned.static_zones(), 1);
         assert_eq!(pruned.dynamic_zones(), 2);
         assert_eq!(pruned_del_calls.load(Ordering::Relaxed), 0);
         assert_eq!(f0_filters.load(Ordering::Relaxed), 99); // never expanded!

@@ -108,7 +108,7 @@ pub use builder::run::VortexRun;
 pub use data_source::{ScandalDataSource, VortexFileEntry};
 pub use dict::DictLowerer;
 pub use field_source::VortexFieldSource;
-pub use format::{VortexFileNode, VortexFormat, VortexScanParams};
+pub use format::{VortexFileNode, VortexFormat};
 pub use leaf::{FlatLowerer, VortexFlatLeaf};
 pub use list_pack::{ListLowerer, ListViewLowerer};
 pub use lowerer::{ChunkedLowerer, IndexedLowerer, StructLowerer};
@@ -140,15 +140,15 @@ pub(crate) use tests::ObjectStoreIoPump;
 pub use variant::VortexVariantProjector;
 
 /// Default target rows per morsel when partitioning multi-block Vortex `StructLayout`s (`16,384` rows = 2 zones).
-pub const DEFAULT_VORTEX_MORSEL_ROWS: u64 = 16_384;
+pub use scandal::kernel::morsel::DEFAULT_CHUNK_ROWS as DEFAULT_VORTEX_MORSEL_ROWS;
 
 /// Default maximum rows per natural split window (`100,000` rows, matching `vortex-layout`'s
 /// `IDEAL_SPLIT_SIZE` so `131,072`-row chunks sub-split cleanly into `2 x 65,536` rows).
-pub const DEFAULT_MAX_MORSEL_ROWS: u64 = 100_000;
+pub use scandal::kernel::morsel::DEFAULT_MAX_MORSEL_ROWS;
 
 /// Minimum span ending at a partial-column ("soft") chunk boundary (`8,192` rows = 1 Vortex zone,
 /// matching `vortex-layout`'s `DEFAULT_MIN_SPLIT_ROWS`); narrower soft slivers merge into neighbors.
-pub const DEFAULT_MIN_MORSEL_ROWS: u64 = 8_192;
+pub use scandal::kernel::morsel::DEFAULT_MIN_MORSEL_ROWS;
 
 /// Default initial tail read size on high-TTFB cloud object storage (`1 MiB`), matching upstream
 /// `vortex-file` so sub-1-MiB files resolve in 1 RTT (`0` data GETs) and wide 1,000-column

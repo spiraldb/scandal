@@ -295,6 +295,7 @@ fn nested_list_splits_ignore_unreferenced_element_fields_and_chunked_list_uses_r
         obj_id,
         global_next_share_id(),
     )
+    .with_target_morsel_rows(qplan.hints().target_morsel_rows)
     .lower_selected(
         &root,
         qplan.demand_for(&root_dt),
@@ -419,8 +420,13 @@ fn flat_list_windows_distinguish_length_sum_from_raw_values() -> VortexResult<()
         global_next_share_id(),
     );
     let lower = |demand, state| {
-        cx.clone()
-            .lower_selected(&root, demand, None, WindowSelection::All, state)
+        cx.clone().with_target_morsel_rows(None).lower_selected(
+            &root,
+            demand,
+            None,
+            WindowSelection::All,
+            state,
+        )
     };
     let shared = Arc::new(VortexSharedState::new());
     for _ in 0..2 {

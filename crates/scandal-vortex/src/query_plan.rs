@@ -143,7 +143,6 @@ impl VortexLowerCx {
         let cols = FieldMaskOps::resolve_struct_indices(layout.dtype(), demand.field_masks());
         let split_cols = (!cols.is_empty()).then(|| cols.into_iter().map(FieldId).collect());
         let cx = self
-            .with_target_morsel_rows(None)
             .with_split_cols(split_cols)
             .with_demand(Some(demand))
             .with_window_and_state(window, shared_state);
@@ -427,6 +426,7 @@ pub struct VortexLazyTableFile {
     dtype: DType,
     session: VortexSession,
     cached_footer: Option<Footer>,
+    cached_segments: Arc<FxHashMap<u32, BufferHandle>>,
     on_footer: Option<FooterCacheHook>,
     row_range: Option<Range<u64>>,
     selection: Selection,
@@ -470,6 +470,7 @@ impl VortexLazyTableFile {
             dtype,
             session,
             cached_footer: None,
+            cached_segments: Arc::default(),
             on_footer: None,
             row_range: None,
             selection: Selection::All,
@@ -535,7 +536,16 @@ impl VortexLazyTableFile {
 
     /// Attaches a pre-parsed [`Footer`] so expanding this file performs zero footer I/O.
     #[must_use]
-    pub fn with_cached_footer(mut self, footer: Footer) -> Self {
+    pub fn with_cached_footer(self, footer: Footer) -> Self {
+        self.with_opened_footer(footer, FxHashMap::default())
+    }
+
+    pub(crate) fn with_opened_footer(
+        mut self,
+        footer: Footer,
+        segments: FxHashMap<u32, BufferHandle>,
+    ) -> Self {
+        self.cached_segments = Arc::new(segments);
         self.known_row_count = Some(footer.row_count());
         self.cached_footer = Some(footer);
         self
@@ -580,12 +590,13 @@ impl VortexLazyTableFile {
         ))
     }
 
-    fn lower_opened_footer(
+    async fn lower_opened_footer(
         &self,
-        footer: &Footer,
-        preloaded: FxHashMap<u32, BufferHandle>,
+        footer: Footer,
+        preloaded: Arc<FxHashMap<u32, BufferHandle>>,
         demand: Arc<SubtreeDemand>,
-        expected_workers: usize,
+        request: &scandal::format::ExpansionRequest,
+        io: &mut IoCx<'_>,
     ) -> VortexResult<Arc<Plan>> {
         if footer.dtype() != &self.dtype {
             vortex_bail!(
@@ -598,23 +609,29 @@ impl VortexLazyTableFile {
         let active_range = self.row_range.as_ref().map_or(0..file_rows, |r| {
             r.start.min(file_rows)..r.end.min(file_rows)
         });
-        let selection = window_selection(&self.selection, &active_range);
+        let selection = if matches!(self.selection, Selection::All) {
+            window_selection(&self.selection, &active_range)
+        } else {
+            let selection = self.selection.clone();
+            let range = active_range.clone();
+            io.compute(move |_| Ok(window_selection(&selection, &range)))
+                .await?
+        };
         let whole = active_range == (0..file_rows) && selection.is_all();
-        let needs_evidence = demand.needs_evidence();
 
         let shared_state = if let Some(shared) = &self.shared_state {
-            shared.insert_preloaded_for_object(self.object_id, preloaded);
+            shared.insert_preloaded_for_object(self.object_id, (*preloaded).clone());
             Arc::clone(shared)
         } else {
-            let mut st = VortexSharedState::with_preloaded_segments(preloaded)
+            let mut st = VortexSharedState::with_shared_segments(Arc::clone(&preloaded))
                 .with_defer_canonical(true)
-                .with_expected_workers(expected_workers);
+                .with_expected_workers(request.hints().expected_workers);
             if let Some(cache) = &self.decoded_cache {
                 st = st.with_decoded_segment_cache(Arc::clone(cache));
             }
             Arc::new(st)
         };
-        let plan = VortexLowerCx::new(
+        let cx = VortexLowerCx::new(
             self.registry
                 .as_ref()
                 .map_or_else(|| builtin_lowerer_registry(), |registry| registry),
@@ -624,31 +641,28 @@ impl VortexLazyTableFile {
             self.object_id,
             global_next_share_id(),
         )
-        .with_object_identity(self.physical_identity())
-        .lower_selected(
-            footer.layout(),
-            demand,
-            Some(active_range),
-            selection,
-            shared_state,
-        )?;
-        // Footer statistics describe the full physical file. The scan or
-        // splitter evaluates them against its own residuals and live inputs.
-        if whole
-            && self.registry.is_none()
-            && needs_evidence
-            && file_rows > 0
-            && plan.row_domain().exact_rows() == Some(file_rows)
-            && let Some(stats) = footer.statistics()
-        {
-            let evidence = VortexFileZoneSource::new(
-                file_rows,
-                Some(Arc::new(stats.clone())),
-                self.dtype.clone(),
-            );
-            return Ok(Arc::new(Plan::zoned(plan, Arc::new(evidence))));
+        .with_object_identity(self.physical_identity());
+
+        // Selections use the original physical positions. A custom decoder
+        // can change logical values, invalidating built-in footer proofs.
+        if whole && self.registry.is_none() {
+            let expanded = cx
+                .with_window_and_state(None, shared_state)
+                .plan_file(footer, &preloaded, demand, request, io)
+                .await?;
+            return Ok(expanded.into_plan(request));
         }
-        Ok(plan)
+        let target = request.hints().target_morsel_rows;
+        io.compute(move |_| {
+            cx.with_target_morsel_rows(target).lower_selected(
+                footer.layout(),
+                demand,
+                Some(active_range),
+                selection,
+                shared_state,
+            )
+        })
+        .await
     }
 }
 
@@ -744,29 +758,25 @@ impl LazyNode for VortexLazyTableFile {
             let dtype = self.dtype.clone();
             return Box::pin(async move { Ok(Arc::new(Plan::Empty { dtype })) });
         }
-        let expected_workers = request.hints().expected_workers;
         Box::pin(async move {
-            let mut file = self.clone();
-            let (footer, preloaded) = if let Some(footer) = file.cached_footer.take() {
-                (footer, FxHashMap::default())
+            let (footer, preloaded) = if let Some(footer) = &self.cached_footer {
+                (footer.clone(), Arc::clone(&self.cached_segments))
             } else {
                 let opened = open_footer_sans_io(
-                    file.object_id,
-                    file.known_file_size,
+                    self.object_id,
+                    self.known_file_size,
                     None,
-                    &file.session,
+                    &self.session,
                     io,
                 )
                 .await?;
-                if let Some(hook) = &file.on_footer {
+                if let Some(hook) = &self.on_footer {
                     hook(&opened.0);
                 }
-                opened
+                (opened.0, Arc::new(opened.1))
             };
-            io.compute(move |_| {
-                file.lower_opened_footer(&footer, preloaded, demand, expected_workers)
-            })
-            .await
+            self.lower_opened_footer(footer, preloaded, demand, request, io)
+                .await
         })
     }
 }

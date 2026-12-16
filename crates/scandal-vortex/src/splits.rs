@@ -13,8 +13,8 @@ use vortex_layout::layouts::list::List;
 use scandal::format::SubtreeDemand;
 use scandal::plan::{Field, FieldId, FieldMask, FieldMaskOps};
 
-use crate::DEFAULT_MIN_MORSEL_ROWS;
 use crate::registry::VortexSharedState;
+use scandal::kernel::morsel::{ChunkSplits, Expansion};
 
 /// Returns sorted natural row boundaries `[0, w0.end, ..., full_rows]` for `layout` using the
 /// same column inspection logic as [`crate::StructLowerer`], enabling host splitters (e.g. DataFusion
@@ -61,11 +61,6 @@ fn step_top_field_masks(
     vec![FieldMask::All]
 }
 
-const fn expected_workers_min_windows(expected_workers: usize) -> usize {
-    let doubled = expected_workers.saturating_mul(2);
-    if doubled > 16 { doubled } else { 16 }
-}
-
 fn resolve_top_split_fields(
     root_dtype: &DType,
     num_fields: usize,
@@ -75,7 +70,7 @@ fn resolve_top_split_fields(
     if let Some(cols) = split_cols.filter(|c| !c.is_empty()) {
         return cols
             .iter()
-            .take(32)
+            .take(ChunkSplits::PROJECTED_FIELDS)
             .map(|c| c.0)
             .filter(|&idx| idx < num_fields)
             .collect();
@@ -87,12 +82,12 @@ fn resolve_top_split_fields(
         if !indices.is_empty() {
             return indices
                 .into_iter()
-                .take(32)
+                .take(ChunkSplits::PROJECTED_FIELDS)
                 .filter(|&idx| idx < num_fields)
                 .collect();
         }
     }
-    (0..num_fields.min(16)).collect()
+    (0..num_fields.min(ChunkSplits::ALL_FIELDS)).collect()
 }
 
 /// The same field masks can refer to the list itself or just its length.
@@ -160,15 +155,12 @@ pub(crate) fn compute_split_windows(
     demand: &SplitDemand<'_>,
     shared_state: &VortexSharedState,
 ) -> VortexResult<Vec<Range<u64>>> {
-    const MAX_NATURAL_CHUNK_ROWS: u64 = 131_072;
-
     let full_rows = layout.row_count();
     if full_rows == 0 || target_morsel_rows == Some(0) {
         return Ok(iter::once(0..full_rows).collect());
     }
     let num_fields = layout.nslots().saturating_sub(1);
-    let mut max_fanout = 1u64;
-    let mut has_list_col = false;
+    let mut expansion = Expansion::default();
     let mut child_splits = Vec::new();
     if layout.dtype().is_nullable()
         && let Some(validity_layout) = shared_state.get_or_try_slot(layout, 0)?
@@ -178,8 +170,7 @@ pub(crate) fn compute_split_windows(
             0,
             full_rows,
             &[FieldMask::All],
-            &mut max_fanout,
-            &mut has_list_col,
+            &mut expansion,
         )?);
     }
     let field_masks = demand.masks;
@@ -195,7 +186,7 @@ pub(crate) fn compute_split_windows(
             {
                 // The end still participates in deciding which sibling cuts
                 // are shared by all columns and which can be merged.
-                child_splits.push(FieldSplits {
+                child_splits.push(ChunkSplits {
                     boundaries: vec![full_rows],
                     soft: Vec::new(),
                 });
@@ -207,254 +198,19 @@ pub(crate) fn compute_split_windows(
                 0,
                 full_rows,
                 &sub_masks,
-                &mut max_fanout,
-                &mut has_list_col,
+                &mut expansion,
             )?);
         }
     }
 
-    let combined = combine_child_splits(child_splits, 0, full_rows);
-    let has_interior_chunks = combined
-        .boundaries
-        .iter()
-        .any(|&end| end > 0 && end < full_rows);
-
-    let effective_max_rows = match target_morsel_rows {
-        Some(base_target_rows) => {
-            let target_rows = if max_fanout > 1 {
-                (base_target_rows / max_fanout).clamp(256.min(base_target_rows), base_target_rows)
-            } else {
-                base_target_rows
-            };
-            if full_rows <= target_rows {
-                return Ok(iter::once(0..full_rows).collect());
-            }
-            Some(target_rows)
-        }
-        None => {
-            let high_fanout_target = (max_fanout >= 64).then(|| (131_072 / max_fanout).max(16));
-            let single_chunk_list_step =
-                (!has_interior_chunks && has_list_col && full_rows > 16_384)
-                    .then(|| (131_072 / max_fanout.max(1)).clamp(16, 16_384));
-            match (
-                shared_state.max_morsel_rows(),
-                high_fanout_target.or(single_chunk_list_step),
-            ) {
-                (Some(m), Some(list_cap)) => Some(m.min(list_cap)),
-                (Some(m), None) => Some(m),
-                (None, Some(list_cap)) => Some(list_cap),
-                (None, None) => None,
-            }
-        }
-    };
-
-    let mut boundaries = Vec::with_capacity(combined.boundaries.len() + 1);
-    boundaries.push(0);
-    for end in combined.boundaries {
-        if end > *boundaries.last().unwrap_or(&0) && end <= full_rows {
-            boundaries.push(end);
-        }
-    }
-    if boundaries.last().copied() != Some(full_rows) {
-        boundaries.push(full_rows);
-    }
-
-    let merged = merge_small_spans(
-        boundaries,
-        &combined.soft,
-        DEFAULT_MIN_MORSEL_ROWS,
-        effective_max_rows,
-    );
-    let natural_windows = merged.len().saturating_sub(1);
-    let final_bounds = if max_fanout == 1
-        && shared_state.max_morsel_rows().is_none()
-        && (natural_windows >= expected_workers_min_windows(shared_state.expected_workers())
-            || (natural_windows >= 2 && full_rows <= MAX_NATURAL_CHUNK_ROWS))
-    {
-        merged
-    } else {
-        match effective_max_rows {
-            Some(max_rows) if max_rows > 0 => subdivide_large_spans(merged, max_rows),
-            _ => {
-                let workers = shared_state.expected_workers();
-                let min_windows = workers.saturating_mul(2);
-                if workers > 1
-                    && natural_windows < min_windows
-                    && full_rows > DEFAULT_MIN_MORSEL_ROWS * 2
-                {
-                    let max_rows = (full_rows / (min_windows as u64).max(1)).max(65_536);
-                    subdivide_large_spans(merged, max_rows)
-                } else {
-                    merged
-                }
-            }
-        }
-    };
-
-    let windows: Vec<Range<u64>> = final_bounds
-        .windows(2)
-        .filter_map(|w| (w[0] < w[1]).then_some(w[0]..w[1]))
-        .collect();
-    if windows.is_empty() {
-        return Ok(iter::once(0..full_rows).collect());
-    }
-    Ok(windows)
-}
-
-#[derive(Debug, Default)]
-struct FieldSplits {
-    /// Sorted, deduplicated end-row positions in `(base_offset, span_end]`.
-    boundaries: Vec<u64>,
-    /// Sorted, deduplicated interior positions in `boundaries` shared by only a subset of fields
-    /// (or projected approximately from `List::elements`).
-    soft: Vec<u64>,
-}
-
-fn combine_child_splits(
-    children_splits: Vec<FieldSplits>,
-    base_offset: u64,
-    span_end: u64,
-) -> FieldSplits {
-    if span_end <= base_offset {
-        return FieldSplits::default();
-    }
-    let mut distinct_children = 0usize;
-    let mut previous_len = 0usize;
-    let mut all = Vec::new();
-    let mut soft = Vec::new();
-
-    for child in children_splits {
-        if child.boundaries.is_empty() {
-            continue;
-        }
-        soft.extend(child.soft);
-        if distinct_children > 0 && all[all.len() - previous_len..] == child.boundaries[..] {
-            continue;
-        }
-        distinct_children += 1;
-        previous_len = child.boundaries.len();
-        all.extend(child.boundaries);
-    }
-
-    if distinct_children > 1 {
-        all.sort_unstable();
-        for run in all.chunk_by(|a, b| a == b) {
-            if run.len() < distinct_children && run[0] != span_end {
-                soft.push(run[0]);
-            }
-        }
-        all.dedup();
-    }
-    if all.last().copied() != Some(span_end) {
-        all.push(span_end);
-        all.sort_unstable();
-        all.dedup();
-    }
-    soft.retain(|&p| p > base_offset && p < span_end);
-    soft.sort_unstable();
-    soft.dedup();
-    FieldSplits {
-        boundaries: all,
-        soft,
-    }
-}
-
-/// Drops partial-column ("soft") boundaries that leave a span narrower than `min_span` without
-/// merging any span past `max_span`, matching `vortex-layout`'s `SplitBy::LayoutSubSplitting`.
-fn merge_small_spans(
-    boundaries: Vec<u64>,
-    soft: &[u64],
-    min_span: u64,
-    max_span: Option<u64>,
-) -> Vec<u64> {
-    let cap = max_span.unwrap_or(u64::MAX);
-    let min_span = min_span.min(cap);
-    if min_span == 0
-        || soft.is_empty()
-        || boundaries.len() < 3
-        || boundaries.windows(2).all(|w| w[1] - w[0] >= min_span)
-    {
-        return boundaries;
-    }
-    let is_hard = |b: u64| soft.binary_search(&b).is_err();
-    let last = boundaries.len() - 1;
-    let mut out = Vec::with_capacity(boundaries.len());
-    out.push(boundaries[0]);
-    for (i, &boundary) in boundaries.iter().enumerate().skip(1) {
-        let prev = out[out.len() - 1];
-        if i == last || is_hard(boundary) {
-            if boundary - prev < min_span
-                && out.len() > 1
-                && !is_hard(prev)
-                && boundary - out[out.len() - 2] <= cap
-            {
-                out.pop();
-            }
-            out.push(boundary);
-        } else if boundary - prev >= min_span || boundaries[i + 1] - prev > cap {
-            out.push(boundary);
-        }
-    }
-    out
-}
-
-/// Subdivides any span wider than `max_span` into `span.div_ceil(max_span)` slices (snapping
-/// interior cuts to `8,192`-row Vortex zone boundaries whenever doing so preserves slice count and
-/// keeps every slice within `[8_192, max_span]`).
-fn subdivide_large_spans(boundaries: Vec<u64>, max_span: u64) -> Vec<u64> {
-    if max_span == 0
-        || boundaries.len() < 2
-        || boundaries.windows(2).all(|w| w[1] - w[0] <= max_span)
-    {
-        return boundaries;
-    }
-
-    const ZONE_ROWS: u64 = DEFAULT_MIN_MORSEL_ROWS;
-    let mut out = Vec::with_capacity(boundaries.len() * 2);
-    for window in boundaries.windows(2) {
-        let lo = window[0];
-        let hi = window[1];
-        out.push(lo);
-
-        let span = hi - lo;
-        if span > max_span {
-            let sub_count = span.div_ceil(max_span);
-            let even_step = span.div_ceil(sub_count);
-            if max_span >= ZONE_ROWS {
-                let up = even_step.div_ceil(ZONE_ROWS) * ZONE_ROWS;
-                if lo % ZONE_ROWS == 0
-                    && up <= max_span
-                    && up.saturating_mul(sub_count - 1) < span
-                    && span - up * (sub_count - 1) >= ZONE_ROWS
-                {
-                    for k in 1..sub_count {
-                        out.push(lo + k * up);
-                    }
-                } else {
-                    let step = (even_step / ZONE_ROWS).max(1) * ZONE_ROWS;
-                    let mut point = if lo % ZONE_ROWS == 0 {
-                        lo + step
-                    } else {
-                        lo.div_ceil(ZONE_ROWS) * ZONE_ROWS
-                    };
-                    while point < hi {
-                        out.push(point);
-                        point = point.saturating_add(step);
-                    }
-                }
-            } else {
-                let mut point = lo + even_step;
-                while point < hi {
-                    out.push(point);
-                    point = point.saturating_add(even_step);
-                }
-            }
-        }
-    }
-    if let Some(&last) = boundaries.last() {
-        out.push(last);
-    }
-    out
+    let combined = ChunkSplits::combine(child_splits, 0, full_rows);
+    Ok(combined.windows(
+        full_rows,
+        expansion,
+        target_morsel_rows,
+        shared_state.max_morsel_rows(),
+        shared_state.expected_workers(),
+    ))
 }
 
 pub(crate) fn unwrap_aux_wrappers(layout: &LayoutRef) -> VortexResult<LayoutRef> {
@@ -514,14 +270,13 @@ fn collect_layout_splits_at(
     base_offset: u64,
     outer_rows: u64,
     field_masks: &[FieldMask],
-    max_fanout: &mut u64,
-    has_list_col: &mut bool,
-) -> VortexResult<FieldSplits> {
+    expansion: &mut Expansion,
+) -> VortexResult<ChunkSplits> {
     let span_end = base_offset
         .saturating_add(layout.row_count())
         .min(outer_rows);
     if span_end <= base_offset {
-        return Ok(FieldSplits::default());
+        return Ok(ChunkSplits::default());
     }
     let id = layout.encoding_id();
     if id == crate::layout_ids::zoned()
@@ -529,15 +284,10 @@ fn collect_layout_splits_at(
         || id == crate::layout_ids::indexed()
     {
         return match layout.slot(0)? {
-            Some(data) => collect_layout_splits_at(
-                &data,
-                base_offset,
-                outer_rows,
-                field_masks,
-                max_fanout,
-                has_list_col,
-            ),
-            None => Ok(FieldSplits {
+            Some(data) => {
+                collect_layout_splits_at(&data, base_offset, outer_rows, field_masks, expansion)
+            }
+            None => Ok(ChunkSplits {
                 boundaries: vec![span_end],
                 soft: Vec::new(),
             }),
@@ -550,10 +300,9 @@ fn collect_layout_splits_at(
                 base_offset,
                 outer_rows,
                 &[FieldMask::All],
-                max_fanout,
-                has_list_col,
+                expansion,
             ),
-            None => Ok(FieldSplits {
+            None => Ok(ChunkSplits {
                 boundaries: vec![span_end],
                 soft: Vec::new(),
             }),
@@ -569,12 +318,14 @@ fn collect_layout_splits_at(
                 base_offset,
                 outer_rows,
                 &[FieldMask::All],
-                max_fanout,
-                has_list_col,
+                expansion,
             )?);
         }
         if field_masks.is_empty() || field_masks.iter().any(FieldMask::matches_all) {
-            let nfields = layout.nslots().saturating_sub(1).min(32);
+            let nfields = layout
+                .nslots()
+                .saturating_sub(1)
+                .min(ChunkSplits::PROJECTED_FIELDS);
             for idx in 0..nfields {
                 if let Some(field_layout) = layout.slot(idx + 1)? {
                     children.push(collect_layout_splits_at(
@@ -582,8 +333,7 @@ fn collect_layout_splits_at(
                         base_offset,
                         outer_rows,
                         &[FieldMask::All],
-                        max_fanout,
-                        has_list_col,
+                        expansion,
                     )?);
                 }
             }
@@ -593,7 +343,7 @@ fn collect_layout_splits_at(
                 DType::Struct(sf, _) => Some(sf),
                 _ => None,
             };
-            for idx in indices.into_iter().take(32) {
+            for idx in indices.into_iter().take(ChunkSplits::PROJECTED_FIELDS) {
                 let sub_masks = sf_opt
                     .and_then(|sf| sf.field_name(idx))
                     .map(|name| FieldMaskOps::step(field_masks, &Field::Name(name.clone())))
@@ -607,13 +357,12 @@ fn collect_layout_splits_at(
                         base_offset,
                         outer_rows,
                         &sub_masks,
-                        max_fanout,
-                        has_list_col,
+                        expansion,
                     )?);
                 }
             }
         }
-        return Ok(combine_child_splits(children, base_offset, span_end));
+        return Ok(ChunkSplits::combine(children, base_offset, span_end));
     }
     if let Some(chunked) = layout.as_opt::<Chunked>() {
         let nchildren = chunked.nchildren();
@@ -625,10 +374,7 @@ fn collect_layout_splits_at(
             false
         };
         if !needs_child_walk && matches!(layout.dtype(), DType::List(..)) {
-            *has_list_col = true;
-            if nchildren <= 1 {
-                *max_fanout = (*max_fanout).max(64);
-            }
+            expansion.opaque_list(nchildren);
         }
         let mut boundaries = Vec::with_capacity(nchildren.max(1));
         let mut soft = Vec::new();
@@ -636,14 +382,8 @@ fn collect_layout_splits_at(
         for c_idx in 0..nchildren {
             let c_rows = chunked.child_row_count(c_idx);
             if needs_child_walk && let Some(child) = layout.slot(c_idx)? {
-                let sub = collect_layout_splits_at(
-                    &child,
-                    acc,
-                    outer_rows,
-                    field_masks,
-                    max_fanout,
-                    has_list_col,
-                )?;
+                let sub =
+                    collect_layout_splits_at(&child, acc, outer_rows, field_masks, expansion)?;
                 boundaries.extend(sub.boundaries);
                 soft.extend(sub.soft);
             }
@@ -661,30 +401,25 @@ fn collect_layout_splits_at(
         soft.retain(|&p| p > base_offset && p < span_end);
         soft.sort_unstable();
         soft.dedup();
-        return Ok(FieldSplits { boundaries, soft });
+        return Ok(ChunkSplits { boundaries, soft });
     }
     if layout.is::<List>() {
-        *has_list_col = true;
         let elems_opt = layout.slot(0)?;
         let list_rows = layout.row_count().max(1);
-        let mut fanout = 1u64;
-        if let Some(elems) = &elems_opt {
-            fanout = (elems.row_count() / list_rows).max(1);
-            *max_fanout = (*max_fanout).max(fanout);
-        }
+        let fanout = expansion.list(
+            list_rows,
+            elems_opt.as_ref().map_or(0, |elems| elems.row_count()),
+        );
         let mut boundaries = Vec::new();
         let mut soft = Vec::new();
         let mut hard_offsets = Vec::new();
         if let Some(offsets) = layout.slot(1)? {
-            let mut off_fanout = 1u64;
-            let mut off_list = false;
             let off_splits = collect_layout_splits_at(
                 &offsets,
                 0,
                 offsets.row_count(),
                 &[FieldMask::All],
-                &mut off_fanout,
-                &mut off_list,
+                &mut Expansion::default(),
             )?;
             for end in off_splits.boundaries {
                 let mapped = base_offset
@@ -707,8 +442,7 @@ fn collect_layout_splits_at(
         // natural chunk boundaries (ignoring unreferenced element fields like `l_comment`) so
         // workers never straddle element chunks or fragment into tiny sub-chunks.
         if let Some(elems) = elems_opt
-            && elems.row_count() > 0
-            && elems.row_count() <= list_rows.saturating_mul(8)
+            && Expansion::map_elements(list_rows, elems.row_count())
         {
             let elem_masks =
                 if field_masks.is_empty() || field_masks.iter().any(FieldMask::matches_all) {
@@ -721,15 +455,12 @@ fn collect_layout_splits_at(
                         stepped
                     }
                 };
-            let mut inner_fanout = 1u64;
-            let mut inner_list = false;
             let elem_splits = collect_layout_splits_at(
                 &elems,
                 0,
                 elems.row_count(),
                 &elem_masks,
-                &mut inner_fanout,
-                &mut inner_list,
+                &mut Expansion::default(),
             )?;
             for e in elem_splits.boundaries {
                 let mapped = base_offset
@@ -751,13 +482,12 @@ fn collect_layout_splits_at(
         });
         soft.sort_unstable();
         soft.dedup();
-        return Ok(FieldSplits { boundaries, soft });
+        return Ok(ChunkSplits { boundaries, soft });
     }
     if matches!(layout.dtype(), DType::List(..)) {
-        *has_list_col = true;
-        *max_fanout = (*max_fanout).max(64);
+        expansion.opaque_list(1);
     }
-    Ok(FieldSplits {
+    Ok(ChunkSplits {
         boundaries: vec![span_end],
         soft: Vec::new(),
     })

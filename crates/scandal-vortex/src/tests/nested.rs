@@ -920,6 +920,7 @@ fn in_list_elements_partial_span_retains_raw_segment_for_single_physical_read() 
                 .with_decoded_segment_budget_bytes(0),
         );
         let plan = VortexLowerCx::for_footer(vxf.footer(), &session, vxf.segment_source(), obj_id)
+            .with_target_morsel_rows(qplan.hints.target_morsel_rows)
             .lower_selected(
                 vxf.footer().layout(),
                 qplan

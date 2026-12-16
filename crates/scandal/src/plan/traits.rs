@@ -64,6 +64,7 @@ pub use crate::io::IoRequest;
 use crate::io::{
     FormatBatch, IoScheduler, IoScope, IoSession, ObjectId, ObjectSpec, ReadBatch, ReadTarget,
 };
+use crate::kernel::morsel::DEFAULT_WORKERS;
 pub use crate::kernel::{RowSet, SortOrder};
 use crate::morsel::{CanonicalSlots, ColumnCache};
 use crate::plan::Plan;
@@ -715,6 +716,22 @@ impl<'a> IoCx<'a> {
     #[must_use]
     pub fn scheduler(&self) -> &Arc<IoScheduler> {
         self.scope.scheduler()
+    }
+
+    /// Bound independent child operations even when physical reads are unlimited.
+    /// A smaller execution or storage limit takes precedence. Delete sources and
+    /// standalone opens can run without a worker hint.
+    #[must_use]
+    pub fn admission_width(&self, request: Option<&ExpansionRequest>) -> usize {
+        let workers = request
+            .map(|request| request.hints().expected_workers)
+            .filter(|&workers| workers > 0)
+            .unwrap_or(DEFAULT_WORKERS);
+        self.scheduler()
+            .limits()
+            .concurrency
+            .min(workers)
+            .clamp(1, DEFAULT_WORKERS)
     }
 
     /// Register a physical object for this execution before requesting its bytes.

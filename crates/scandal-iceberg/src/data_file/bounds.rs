@@ -1,22 +1,24 @@
 //! Manifest column bounds: zero-I/O file pruning and whole-file aggregates.
 
+use std::sync::Arc;
+
 use rustc_hash::FxHashMap;
-use scandal::compile::{CompiledConjunct, EvidenceEvaluator, ZoneStats};
-use scandal::plan::{AggRequest, FieldId, FieldMaskOps, ValueBound, ZoneBounds};
-use vortex_array::aggregate_fn::AggregateFnRef;
+use scandal::compile::ZoneStats;
+use scandal::compile::evidence::ZoneFacts;
+use scandal::format::ZoneInputs;
+use scandal::plan::{AggRequest, FieldId, FieldMaskOps, IoCx, ValueBound, ZoneBounds};
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::min::Min;
 use vortex_array::aggregate_fn::fns::null_count::NullCount;
 use vortex_array::dtype::DType;
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
-use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_error::VortexResult;
 
 /// A data file's manifest column statistics (`lower_bounds`, `upper_bounds`,
 /// `null_value_counts`), read as one zone spanning the whole file.
-#[derive(Clone, Debug)]
-pub(crate) struct ManifestBounds {
+#[derive(Debug)]
+pub(super) struct ManifestBounds {
     /// Manifest `record_count`, before deletes.
     pub(super) row_count: u64,
     /// The table schema, a struct whose top-level fields the bounds are keyed by.
@@ -25,45 +27,6 @@ pub(crate) struct ManifestBounds {
 }
 
 impl ManifestBounds {
-    /// Whether any of `conjuncts` proves that no row of the file matches.
-    pub(super) fn prunes(&self, conjuncts: &[CompiledConjunct], ctx: &mut ExecutionCtx) -> bool {
-        if self.columns.is_empty() || self.row_count == 0 {
-            return false;
-        }
-        let bounds = self.zone_bounds();
-        Self::rejected(
-            conjuncts,
-            &bounds,
-            |input, agg, dtype| self.bind(input, agg, dtype),
-            ctx,
-        )[0]
-    }
-
-    /// Evaluate each compiled proof once over all physical file ranges.
-    pub(crate) fn rejected(
-        conjuncts: &[CompiledConjunct],
-        bounds: &ZoneBounds,
-        mut bind: impl FnMut(
-            &BoundExpression,
-            &AggregateFnRef,
-            &DType,
-        ) -> VortexResult<Option<ArrayRef>>,
-        ctx: &mut ExecutionCtx,
-    ) -> Vec<bool> {
-        let mut rejected = vec![false; bounds.len()];
-        for proof in conjuncts.iter().filter_map(|c| c.falsify_proof.as_ref()) {
-            if let Ok(mask) =
-                EvidenceEvaluator::eval_compiled_proof_in_memory(proof, bounds, &mut bind, ctx)
-                && mask.len() == rejected.len()
-            {
-                for (i, reject) in rejected.iter_mut().enumerate() {
-                    *reject |= mask.value(i);
-                }
-            }
-        }
-        rejected
-    }
-
     /// The manifest describes rows before deletion. Counts and extrema require intact rows.
     pub(super) fn exact_summary(&self, request: &AggRequest, has_deletes: bool) -> Option<Scalar> {
         if has_deletes {
@@ -76,7 +39,7 @@ impl ManifestBounds {
         if !(func.is::<Min>() || func.is::<Max>() || func.is::<NullCount>()) {
             return None;
         }
-        let (stats, dtype) = self.column(request)?;
+        let (stats, dtype) = self.aggregate_column(request)?;
         request.try_satisfy_from_zone_stats(Some(stats), self.row_count, Some(dtype))
     }
 
@@ -87,7 +50,10 @@ impl ManifestBounds {
 
     /// The statistics and table type of `request`'s column, when it aggregates a plain
     /// top-level column.
-    fn column<'a>(&'a self, request: &'a AggRequest) -> Option<(&'a ZoneStats, &'a DType)> {
+    fn aggregate_column<'a>(
+        &'a self,
+        request: &'a AggRequest,
+    ) -> Option<(&'a ZoneStats, &'a DType)> {
         let input = request.input.as_ref()?;
         let field = self.column_index(input)?;
         Some((self.columns.get(&field)?, input.dtype()))
@@ -97,32 +63,32 @@ impl ManifestBounds {
     fn column_index(&self, input: &BoundExpression) -> Option<FieldId> {
         FieldMaskOps::physical_field(input, &self.dtype)
     }
+}
 
-    fn zone_bounds(&self) -> ZoneBounds {
-        ZoneBounds::Fixed {
-            rows_per_zone: self.row_count.max(1),
-            row_count: self.row_count,
-        }
+impl ZoneInputs for ManifestBounds {
+    type Descriptor = ZoneStats;
+    fn describe(&self, input: &BoundExpression) -> VortexResult<Option<ZoneStats>> {
+        Ok(self
+            .column_index(input)
+            .and_then(|col| self.columns.get(&col))
+            .cloned())
     }
 
-    fn bind(
+    async fn column(
         &self,
         input: &BoundExpression,
-        agg: &AggregateFnRef,
-        stat_dtype: &DType,
-    ) -> VortexResult<Option<ArrayRef>> {
-        let stats = self
-            .column_index(input)
-            .and_then(|col| self.columns.get(&col));
-        match stats {
-            Some(stats) => ZoneStats::bind_stat_array(
-                &[Some(stats.clone())],
-                &self.zone_bounds(),
-                input.dtype(),
-                agg,
-                stat_dtype,
-            ),
-            None => Ok(None),
-        }
+        stats: &ZoneStats,
+        _demand: &scandal::format::ZoneDemand<'_>,
+        _io: &mut IoCx<'_>,
+    ) -> VortexResult<Option<Arc<ZoneFacts>>> {
+        let bounds = ZoneBounds::Fixed {
+            rows_per_zone: self.row_count.max(1),
+            row_count: self.row_count,
+        };
+        Ok(Some(Arc::new(ZoneFacts::column(
+            bounds,
+            input.clone(),
+            vec![Some(stats.clone())],
+        )?)))
     }
 }

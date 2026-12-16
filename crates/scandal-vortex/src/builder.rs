@@ -17,6 +17,7 @@ use vortex_session::VortexSession;
 use scandal::budget::{DetachPolicy, SegmentBudget};
 use scandal::compile::CompiledConjunct;
 use scandal::io::{ByteRead, FetchPriority, ObjectId, ObjectIdentity, ReadTarget};
+use scandal::kernel::morsel::{ChunkSplits, DEFAULT_WORKERS};
 #[cfg(test)]
 use scandal::plan::ColMask;
 use scandal::plan::{IoCx, Plan};
@@ -32,9 +33,6 @@ use crate::stats::{PrunedWindows, VortexFileZoneSource, VortexZonePruner};
 pub(crate) mod run;
 #[cfg(test)]
 mod tests;
-
-/// Workers a plan's natural chunk windows are split for.
-const EXPECTED_WORKERS: usize = 16;
 
 /// Opens a Vortex footer sans-IO and, in tests, lowers a `LayoutRef` straight into a
 /// `scandal::Plan`. Hosts open files through [`crate::VortexFormat`] instead.
@@ -67,7 +65,7 @@ impl VortexPlanBuilder {
         root: &LayoutRef,
         cols: Option<&ColMask>,
     ) -> VortexResult<Option<Vec<Range<u64>>>> {
-        Self::natural_chunk_windows_for_cols_with_workers(root, cols, 16)
+        Self::natural_chunk_windows_for_cols_with_workers(root, cols, DEFAULT_WORKERS)
     }
 
     /// Like [`Self::natural_chunk_windows_for_cols`], scaling the minimum window count
@@ -164,7 +162,7 @@ impl VortexPlanBuilder {
         .with_object_identity(self.object_identity.clone())
         .with_window_and_state(
             None,
-            Arc::new(VortexSharedState::new().with_expected_workers(EXPECTED_WORKERS)),
+            Arc::new(VortexSharedState::new().with_expected_workers(DEFAULT_WORKERS)),
         );
         self.registry.lower(layout, &cx)
     }
@@ -244,7 +242,7 @@ impl VortexPlanBuilder {
 
         let shared_state = Arc::new(
             VortexSharedState::with_preloaded_segments(preloaded)
-                .with_expected_workers(EXPECTED_WORKERS)
+                .with_expected_workers(DEFAULT_WORKERS)
                 .with_zone_stats_cache(zone_stats_cache),
         );
         let segments: Arc<dyn SegmentSource> = Arc::new(UnreachableSegmentSource);
@@ -286,24 +284,8 @@ impl VortexPlanBuilder {
                 return Ok((footer, plan));
             }
 
-            // Keep selective tails intact and split larger windows at the configured target.
-            let mut morsel_windows = Vec::new();
-            for win in pruned.windows {
-                if let Some(target) = target_morsel_rows
-                    && target > 0
-                    && pruned.rows > 65_536
-                {
-                    let mut pos = win.start;
-                    while pos < win.end {
-                        let next = (pos + target).min(win.end);
-                        morsel_windows.push(pos..next);
-                        pos = next;
-                    }
-                } else {
-                    morsel_windows.push(win);
-                }
-            }
-
+            let morsel_windows =
+                ChunkSplits::fixed(pruned.windows, pruned.rows, target_morsel_rows);
             let mut children = Vec::with_capacity(morsel_windows.len());
             for win in morsel_windows {
                 children.push(base_cx.with_row_window(Some(win)).lower(footer.layout())?);

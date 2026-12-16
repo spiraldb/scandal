@@ -17,29 +17,27 @@ use crate::compile::{CompiledConjunct, ScanProgram};
 pub(super) struct OpenPredicates {
     pub(super) elements: Option<Arc<[SubtreePredicate]>>,
     pub(super) all: Vec<CompiledConjunct>,
-    pub(super) static_only: Option<Vec<CompiledConjunct>>,
+    pub(super) dynamic: Vec<usize>,
 }
 
 impl OpenPredicates {
-    /// Build the static subset alongside the active generation. Only the
+    /// Keep the ordinals of live predicates alongside the active generation. Only the
     /// original ScanProgram ordinal identifies a live predicate after narrowing.
     fn collect(
         program: &ScanProgram,
         bindings: impl IntoIterator<Item = (usize, CompiledConjunct)>,
     ) -> Self {
         let mut all = Vec::new();
-        let mut static_only = None;
+        let mut dynamic = Vec::new();
         for (slot, bound) in bindings {
             if program.dyn_updates()[slot].is_some() {
-                static_only.get_or_insert_with(|| all.clone());
-            } else if let Some(kept) = &mut static_only {
-                kept.push(bound.clone());
+                dynamic.push(all.len());
             }
             all.push(bound);
         }
         Self {
             all,
-            static_only,
+            dynamic,
             elements: None,
         }
     }

@@ -1,5 +1,4 @@
-//! Reading zone maps: prefetching every zoned column's stats segment at open, and decoding one
-//! column's per-zone statistics on first use.
+//! Retain zone maps covered by the footer read. Planning requests other maps on demand.
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use scandal::plan::{FieldId, IoCx};
@@ -10,9 +9,10 @@ use vortex_layout::layouts::zoned::Zoned;
 
 use super::VortexFileNode;
 use crate::builder::FooterTail;
+use crate::stats::FileZoneMaps;
 
 /// Where one column's zone map lives in the file.
-impl VortexFileNode {
+impl FileZoneMaps<'_> {
     pub(super) fn field_layout(&self, col: FieldId) -> Option<vortex_layout::LayoutRef> {
         self.footer.layout().slot(col.0 + 1).ok().flatten()
     }
@@ -24,9 +24,11 @@ impl VortexFileNode {
             .first()
             .and_then(|zm| u64::try_from(zm.zone_len()).ok())
     }
+}
 
+impl VortexFileNode {
     /// Keep only zone maps already present in the footer tail without issuing I/O.
-    pub(super) async fn prefetch_zone_segments(
+    pub(super) async fn resident_zone_segments(
         footer: &Footer,
         tail: FooterTail,
         io: &mut IoCx<'_>,

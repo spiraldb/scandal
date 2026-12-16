@@ -263,3 +263,112 @@ async fn short_footer_fits_an_exact_host_reservation() -> TestResult {
     assert_eq!(pool.reserved(), 0);
     Ok(())
 }
+
+#[cfg(feature = "iceberg")]
+mod iceberg {
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+
+    use object_store::{ObjectStoreExt, path::Path};
+
+    use scandal::compile::ZoneStats;
+    use scandal::plan::FieldId;
+    use vortex_array::scalar::Scalar;
+
+    use super::super::{make_vortex_writer_session, write_vortex_bytes};
+    use super::{
+        CountingObjectStore, IcebergDataFormat, IcebergPartitionEntry, Io, ScandalObjectEntry,
+        ScandalTableConfig, ScandalTableProvider, TestResult, batch, make_scandal_ctx,
+        write_parquet_bytes,
+    };
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn iceberg_pinned_lengths_follow_manifest_pruning() -> TestResult {
+        let data = batch()?.slice(0, 128);
+        for format in [IcebergDataFormat::Parquet, IcebergDataFormat::Vortex] {
+            let store = Arc::new(CountingObjectStore::new());
+            let bytes = match format {
+                IcebergDataFormat::Parquet => write_parquet_bytes(&data, 128)?,
+                IcebergDataFormat::Vortex => {
+                    write_vortex_bytes(&make_vortex_writer_session(), &data, 128)?
+                }
+            };
+            // Only the survivor exists. Its entire payload fits in the footer suffix.
+            let len = bytes.len() as u64;
+            store.put(&Path::from("kept"), bytes.into()).await?;
+            let entry = |name: &str| {
+                IcebergPartitionEntry::new(
+                    format,
+                    ScandalObjectEntry::new(name).with_immutable_token("fixed"),
+                    128,
+                )
+            };
+            let excluded = entry("missing").with_column_bounds(
+                FieldId(0),
+                ZoneStats {
+                    min: Some(Scalar::from(128_i64)),
+                    max: Some(Scalar::from(255_i64)),
+                    is_exact: true,
+                    null_count: Some(0),
+                    nan_count: Some(0),
+                },
+            );
+            let provider = ScandalTableProvider::try_from_iceberg_partitions(
+                Arc::<CountingObjectStore>::clone(&store),
+                [excluded, entry("kept")],
+                ScandalTableConfig::new().with_arrow_schema(data.schema()),
+            )
+            .await?;
+            assert_eq!(store.snapshot(), Io::default());
+            let ctx = make_scandal_ctx(1);
+            ctx.register_table("events", Arc::new(provider))?;
+            let rows = ctx
+                .sql("SELECT a FROM events WHERE k = 42")
+                .await?
+                .collect()
+                .await?;
+            assert_eq!(rows, [data.slice(42, 1).project(&[1])?]);
+            assert_eq!(store.snapshot(), super::super::io(0, 1, len), "{format:?}");
+            assert_eq!(store.suffixes.load(Ordering::Acquire), 1, "{format:?}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn iceberg_unpinned_revision_is_captured_before_discovery() -> TestResult {
+        let store = Arc::new(CountingObjectStore::new());
+        let data = batch()?.slice(0, 128);
+        let path = Path::from("unpinned");
+        let bytes = write_parquet_bytes(&data, 128)?;
+        store.put(&path, bytes.clone().into()).await?;
+        let entry = IcebergPartitionEntry::new(
+            IcebergDataFormat::Parquet,
+            ScandalObjectEntry::new(path.clone()),
+            128,
+        );
+        let provider = ScandalTableProvider::try_from_iceberg_partitions(
+            Arc::<CountingObjectStore>::clone(&store),
+            [entry],
+            ScandalTableConfig::new().with_arrow_schema(data.schema()),
+        )
+        .await?;
+        assert_eq!(store.snapshot(), super::super::io(1, 0, 0));
+
+        // Only the ETag changes. Even the first footer read must reject the replacement.
+        store.put(&path, bytes.into()).await?;
+        let ctx = make_scandal_ctx(1);
+        ctx.register_table("events", Arc::new(provider))?;
+        let error = ctx
+            .sql("SELECT a FROM events WHERE k = 42")
+            .await?
+            .collect()
+            .await
+            .err()
+            .ok_or("read a replacement object")?;
+        assert!(
+            error.to_string().contains("precondition failure"),
+            "{error}"
+        );
+        Ok(())
+    }
+}

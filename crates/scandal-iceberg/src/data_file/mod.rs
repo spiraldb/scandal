@@ -5,7 +5,7 @@
 //! record count, column bounds and deletes. Answering from the manifest first means a file the
 //! manifest prunes costs no reads at all: not its footer, and not its deletes.
 
-pub(crate) mod bounds;
+mod bounds;
 mod deletes;
 #[cfg(test)]
 mod tests;
@@ -16,7 +16,7 @@ use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use rustc_hash::FxHashMap;
 use scandal::compile::ZoneStats;
-use scandal::format::{ExpansionRequest, FileFormat};
+use scandal::format::{ExpansionRequest, FileFormat, OpeningEvidence};
 use scandal::io::ObjectSpec;
 use scandal::plan::LazyNode;
 use scandal::plan::{AggRequest, FieldId, IoCx, Plan, RowSet, ValueBound};
@@ -66,7 +66,7 @@ impl IcebergManifestEntry {
 pub struct IcebergDataFile {
     /// The data file.
     object: ObjectSpec,
-    bounds: Arc<ManifestBounds>,
+    bounds: ManifestBounds,
     deletes: Option<IcebergDeletes>,
     format: Arc<dyn FileFormat>,
     /// The inner file's node, opened by the first expansion that survives manifest pruning.
@@ -89,11 +89,11 @@ impl IcebergDataFile {
     ) -> Self {
         Self {
             object,
-            bounds: Arc::new(ManifestBounds {
+            bounds: ManifestBounds {
                 row_count: entry.row_count,
                 dtype: table_dtype,
                 columns: entry.columns,
-            }),
+            },
             deletes: entry.deletes,
             format,
             inner: OnceLock::new(),
@@ -167,32 +167,20 @@ impl IcebergDataFile {
         request: &ExpansionRequest,
         io: &mut IoCx<'_>,
     ) -> VortexResult<bool> {
-        if !request.allows_open_pruning()
-            || self.bounds.columns.is_empty()
-            || !request
-                .open_conjuncts()
-                .iter()
-                .any(|c| c.falsify_proof.is_some())
-        {
+        if self.bounds.columns.is_empty() || self.bounds.row_count == 0 {
             return Ok(false);
         }
-        let bounds = Arc::clone(&self.bounds);
-        let snapshot = request.clone();
-        let pruned = io
-            .compute(move |ctx| {
-                if !bounds.prunes(snapshot.open_conjuncts(), ctx) {
-                    return Ok(None);
-                }
-                Ok(Some(
-                    snapshot.has_open_dynamic_conjuncts()
-                        && !bounds.prunes(snapshot.static_conjuncts(), ctx),
-                ))
-            })
-            .await?;
-        if let Some(dynamic) = pruned {
-            request.record_pruned(u64::from(!dynamic), u64::from(dynamic));
-        }
-        Ok(pruned.is_some())
+        let kept = OpeningEvidence::new(
+            self.bounds.row_count,
+            self.dtype(),
+            None,
+            &self.bounds,
+            request.session(),
+        )
+        .prune(request, io)
+        .await?;
+        request.record_pruned(kept.static_zones, kept.dynamic_zones);
+        Ok(kept.rows == 0)
     }
 }
 
