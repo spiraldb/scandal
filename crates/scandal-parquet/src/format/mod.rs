@@ -179,7 +179,7 @@ impl LazyNode for ParquetFile {
                 break;
             }
             let col_descr = schema_descr.column(col_idx);
-            if col_descr.path().parts().len() != 1 {
+            if col_descr.path().parts().len() != 1 || col_descr.max_rep_level() != 0 {
                 break;
             }
             out.push(ColumnOrdering {
