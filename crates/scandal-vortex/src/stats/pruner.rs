@@ -307,7 +307,14 @@ impl FileZoneMaps<'_> {
                         return Ok(None);
                     }
                     if let Some(cache) = cache {
-                        let prebuilt = build_prebuilt_stat_columns(&stats, &dtype, zone_len, rows);
+                        let prebuilt = build_prebuilt_from_struct(
+                            &st,
+                            &dtype,
+                            &aggregates,
+                            zone_len,
+                            rows,
+                            &mut ctx,
+                        )?;
                         cache.insert_with_prebuilt_for_object(
                             object,
                             id,
