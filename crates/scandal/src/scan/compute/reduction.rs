@@ -178,10 +178,9 @@ impl Reduction {
         }
 
         let program = &snapshot.bindings.program;
-        let requests = program.aggregates();
         let accumulate = |state: &mut AccumulatorSet| match input {
             AggregateInput::Rows(rows) => state.add_row_count(rows),
-            AggregateInput::Batch(batch) => state.accumulate_inputs(&batch, requests, ctx),
+            AggregateInput::Batch(batch) => state.accumulate_inputs(&batch, ctx),
             AggregateInput::Empty => unreachable!(),
         };
         let candidate = result_cache.map(|meta| (meta, rows));

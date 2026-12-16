@@ -230,7 +230,7 @@ impl UnopenedFile {
         let plan = if request.can_answer_from_metadata(file.as_ref()) {
             Arc::new(Plan::Lazy(file))
         } else {
-            file.expand(request, io).await?
+            request.expand_checked(file.as_ref(), io).await?
         };
         Ok((plan, rows))
     }

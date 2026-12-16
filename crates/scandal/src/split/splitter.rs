@@ -17,8 +17,8 @@ use crate::io::{IoLimits, IoScheduler};
 use crate::kernel::RowSet;
 use crate::operator::scan::ScanRequest;
 use crate::plan::{
-    AggRequest, DeleteSource, FieldMask, NodeTask, PartitionSequence, Plan, PreloadedDeletes,
-    RowRestriction, RowSpan, SeekGranularity, SelectedPartition,
+    AggRequest, DeleteSource, NodeTask, PartitionSequence, Plan, PreloadedDeletes, RowRestriction,
+    RowSpan, SeekGranularity, SelectedPartition,
 };
 use crate::scan::ScanOrder;
 use crate::sync::{WaitQueue, Waiter};
@@ -179,6 +179,8 @@ enum FrontierSlot {
 enum SplitterPhase {
     Pending {
         root_plan: Arc<Plan>,
+        request: Box<ScanRequest>,
+        session: VortexSession,
     },
     Expanding {
         request: Arc<ExpansionRequest>,
@@ -206,8 +208,6 @@ impl std::fmt::Debug for SplitterPhase {
 pub struct Splitter {
     target_splits: usize,
     scheduler: Arc<IoScheduler>,
-    request: Option<ScanRequest>,
-    session: VortexSession,
     child_sources: Vec<Arc<str>>,
     expansion_depth: ExpansionDepth,
     respect_seek_granularity: bool,
@@ -216,11 +216,23 @@ pub struct Splitter {
     phase: SplitterPhase,
 }
 
-impl Splitter {
+/// Configures a split before the first metadata request can be issued.
+#[derive(Debug)]
+pub struct SplitterBuilder {
+    plan: Arc<Plan>,
+    target_splits: usize,
+    scheduler: Arc<IoScheduler>,
+    request: Option<ScanRequest>,
+    session: VortexSession,
+    child_sources: Vec<Arc<str>>,
+    expansion_depth: ExpansionDepth,
+    respect_seek_granularity: bool,
+}
+
+impl SplitterBuilder {
     /// Creates a new `Splitter` targeting `target_splits` balanced partitions.
     #[must_use]
     pub fn new(plan: Arc<Plan>, target_splits: usize) -> Self {
-        let wake_queue = Arc::new(WaitQueue::new());
         Self {
             target_splits: target_splits.max(1),
             scheduler: Arc::new(IoScheduler::new(IoLimits::default(), None)),
@@ -229,9 +241,7 @@ impl Splitter {
             child_sources: Vec::new(),
             expansion_depth: ExpansionDepth::ToConcretePlans,
             respect_seek_granularity: true,
-            wake_queue,
-            stats: SplitterStats::default(),
-            phase: SplitterPhase::Pending { root_plan: plan },
+            plan,
         }
     }
 
@@ -283,6 +293,34 @@ impl Splitter {
         self
     }
 
+    /// Freeze configuration. Snapshot dynamic predicates on the first step.
+    pub fn start(self) -> Splitter {
+        let request = self.request.unwrap_or_else(|| {
+            ScanRequest::new(None, crate::plan::Emit::project_all(self.plan.dtype()))
+        });
+        Splitter {
+            target_splits: self.target_splits,
+            scheduler: self.scheduler,
+            child_sources: self.child_sources,
+            expansion_depth: self.expansion_depth,
+            respect_seek_granularity: self.respect_seek_granularity,
+            wake_queue: Arc::new(WaitQueue::new()),
+            stats: SplitterStats::default(),
+            phase: SplitterPhase::Pending {
+                root_plan: self.plan,
+                request: Box::new(request),
+                session: self.session,
+            },
+        }
+    }
+}
+
+impl Splitter {
+    /// Configure partitioning of a physical plan.
+    pub fn builder(plan: Arc<Plan>, target_splits: usize) -> SplitterBuilder {
+        SplitterBuilder::new(plan, target_splits)
+    }
+
     /// Returns the current [`SplitterState`].
     #[must_use]
     pub const fn state(&self) -> SplitterState {
@@ -325,12 +363,13 @@ impl Splitter {
 
     fn try_step(&mut self) -> VortexResult<SplitterProgress> {
         if matches!(self.phase, SplitterPhase::Pending { .. })
-            && let SplitterPhase::Pending { root_plan } =
-                std::mem::replace(&mut self.phase, SplitterPhase::Done)
+            && let SplitterPhase::Pending {
+                root_plan,
+                request,
+                session,
+            } = std::mem::replace(&mut self.phase, SplitterPhase::Done)
         {
-            let mut request = self.request.take().unwrap_or_else(|| {
-                ScanRequest::new(None, crate::plan::Emit::project_all(root_plan.dtype()))
-            });
+            let mut request = *request;
             request.requirements.row_address = true;
             let binding = request.validate_root(&root_plan, ScanOrder::Unordered)?;
             let Some(total) = binding.domain.exact_rows() else {
@@ -349,7 +388,7 @@ impl Splitter {
             } else {
                 root_plan
             };
-            let mut request = request.for_expansion(&self.session);
+            let mut request = request.for_expansion(&session);
             request.bound_merge_strategies = binding.merge_strategies;
             let request = Arc::new(request);
             let (candidates, source_count) = self.seed_candidates(&plan, total, &request)?;
@@ -501,8 +540,8 @@ impl Splitter {
                     .count();
                 self.stats.segments_pruned = count - surviving;
             }
+            let splits = self.partition_segments(ready_segments, request)?;
             self.phase = SplitterPhase::Done;
-            let splits = self.partition_segments(ready_segments)?;
             return Ok(SplitterProgress::Done(splits));
         }
     }
@@ -673,7 +712,7 @@ impl Splitter {
                                 Arc::clone(lazy),
                                 bound,
                                 scheduler,
-                                |node, q, node_io| node.expand(q, node_io),
+                                |node, q, node_io| Box::pin(q.expand_checked(node, node_io)),
                             );
                             next.push(FrontierSlot::ExpandingLazy { seg, task });
                         }
@@ -1136,7 +1175,11 @@ impl Splitter {
         }
     }
 
-    fn partition_segments(&self, segments: Vec<PlanSegment>) -> VortexResult<Vec<Split>> {
+    fn partition_segments(
+        &self,
+        segments: Vec<PlanSegment>,
+        request: &ExpansionRequest,
+    ) -> VortexResult<Vec<Split>> {
         let mut remaining_rows: u64 = segments.iter().map(|s| s.estimated_live_rows).sum();
         if remaining_rows == 0 || segments.is_empty() {
             return Ok(Vec::new());
@@ -1174,7 +1217,7 @@ impl Splitter {
 
                 let needed = want - bucket_rows;
                 if needed > 0 && self.can_sub_slice(&seg, needed)? {
-                    let (left, right) = self.split_segment_at_live_rows(seg, needed)?;
+                    let (left, right) = self.split_segment_at_live_rows(seg, needed, request)?;
                     bucket_rows += left.estimated_live_rows;
                     bucket.push(left);
                     if right.estimated_live_rows > 0 {
@@ -1265,14 +1308,16 @@ impl Splitter {
         &self,
         seg: PlanSegment,
         live_take: u64,
+        request: &ExpansionRequest,
     ) -> VortexResult<(PlanSegment, PlanSegment)> {
         let total_phys = seg.physical_rows();
         let live_set = seg.live_rows();
         let raw_cut = find_physical_cut_for_live_rows(total_phys, &live_set, live_take);
-        let masks = self.request.as_ref().map_or_else(
-            || vec![FieldMask::All],
-            |req| req.decode_columns().to_field_masks(seg.plan.dtype()),
-        );
+        let masks = request
+            .program()
+            .masks()
+            .output_cols
+            .to_field_masks(seg.plan.dtype());
         let max_drift = raw_cut.min(total_phys.saturating_sub(raw_cut)) / 2;
         let cut = if let Some(advice) = WindowedPlan::split_advice(&seg.plan, &masks)
             && let Some(snapped) = advice.snap_cut(raw_cut, 0..total_phys, max_drift)

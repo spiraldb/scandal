@@ -60,7 +60,7 @@ impl ParquetZoneSource {
     ) -> Arc<scandal::Plan> {
         let data = Arc::new(scandal::Plan::zoned(data, Arc::<Self>::clone(&self)));
         if membership {
-            Arc::new(scandal::Plan::Indexed { data, index: self })
+            Arc::new(scandal::Plan::indexed(data, self))
         } else {
             data
         }

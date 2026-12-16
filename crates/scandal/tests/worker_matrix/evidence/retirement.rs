@@ -42,14 +42,14 @@ impl Race {
         let index = target("s3://fixture/index", 1);
         let page = target("s3://fixture/page", PAGE_BYTES);
         let decodes = Arc::new(AtomicUsize::new(0));
-        let plan = Arc::new(Plan::Indexed {
-            index: Arc::new(PositiveIndex(index)),
-            data: Arc::new(Plan::Leaf(Arc::new(Page {
+        let plan = Arc::new(Plan::indexed(
+            Arc::new(Plan::Leaf(Arc::new(Page {
                 data: DataPage(page),
                 extra: None,
                 decodes: Arc::clone(&decodes),
             }))),
-        });
+            Arc::new(PositiveIndex(index)),
+        ));
         let filter = gt(root(), lit(0_u64)).bind(&ID)?;
         let request = ScanRequest::new(Some(filter), scandal::plan::Emit::project_all(&ID));
         let scan =

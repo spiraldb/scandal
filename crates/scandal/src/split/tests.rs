@@ -68,6 +68,7 @@ enum File {
     Predicate,
     QueryAware,
     Compacted,
+    Retyped,
     Pruned,
 }
 
@@ -117,6 +118,12 @@ impl LazyNode for File {
                 Self::Estimated | Self::QueryAware | Self::Compacted => {
                     Groups.partition_plan(1, None)
                 }
+                Self::Retyped => Ok(RowIdLeaf::with_dtype(
+                    0,
+                    5,
+                    DType::Primitive(PType::I64, Nullability::NonNullable),
+                )?
+                .into_plan()),
                 Self::Pruned => Groups.partition_plan(0, None),
             }
         })
@@ -130,8 +137,9 @@ fn split_pruning_and_expansion_use_one_binding() -> VortexResult<()> {
     let request = ScanRequest::from_program(reject);
     let keep = Arc::new(ScanProgram::project_all(&DTYPE, None));
 
-    let mut splitter =
-        Splitter::new(Arc::clone(&file), 1).with_request(ScanRequest::from_program(keep));
+    let mut splitter = Splitter::builder(Arc::clone(&file), 1)
+        .with_request(ScanRequest::from_program(keep))
+        .start();
     let SplitterProgress::Done(splits) = splitter.step()? else {
         vortex_bail!("unexpected I/O");
     };
@@ -139,7 +147,7 @@ fn split_pruning_and_expansion_use_one_binding() -> VortexResult<()> {
     assert_eq!(splits[0].root_row_range, 0..5);
     assert_eq!(splitter.stats().lazy_expansions, 1);
 
-    let mut splitter = Splitter::new(file, 1).with_request(request);
+    let mut splitter = Splitter::builder(file, 1).with_request(request).start();
     assert!(matches!(splitter.step()?, SplitterProgress::Done(splits) if splits.is_empty()));
     assert_eq!(splitter.stats().lazy_expansions, 0);
     Ok(())
@@ -164,7 +172,7 @@ fn preloaded() -> Arc<dyn DeleteSource> {
 
 fn split(data: Arc<Plan>, deletes: Arc<dyn DeleteSource>) -> VortexResult<SplitterProgress> {
     let plan = Plan::Deleted { data, deletes };
-    Splitter::new(Arc::new(plan), 2).step()
+    Splitter::builder(Arc::new(plan), 2).start().step()
 }
 
 #[derive(Debug, Default)]
@@ -216,7 +224,10 @@ fn balancing_virtual_runs_does_not_open_children() -> VortexResult<()> {
     let groups = Arc::new(SparseGroups::default());
     let plan = Plan::from_partition_source(groups.clone());
     for target in [1, 4] {
-        let SplitterProgress::Done(parts) = Splitter::new(Arc::clone(&plan), target).step()? else {
+        let SplitterProgress::Done(parts) = Splitter::builder(Arc::clone(&plan), target)
+            .start()
+            .step()?
+        else {
             vortex_bail!("unexpected I/O");
         };
         assert_eq!(parts.len(), target);
@@ -287,14 +298,14 @@ fn pruned_group_preserves_physical_offsets_for_positional_deletes() -> VortexRes
 fn distributed_ranges_require_stable_file_positions_even_without_deletes() -> VortexResult<()> {
     for bound in [false, true] {
         let split = |file| {
-            let mut splitter = Splitter::new(Arc::new(Plan::Lazy(Arc::new(file))), 2);
+            let mut splitter = Splitter::builder(Arc::new(Plan::Lazy(Arc::new(file))), 2);
             if bound {
                 splitter = splitter.with_request(ScanRequest::new(
                     None,
                     crate::plan::Emit::project_all(&DTYPE),
                 ));
             }
-            splitter.step()
+            splitter.start().step()
         };
         let SplitterProgress::Done(parts) = split(File::QueryAware)? else {
             vortex_bail!("unexpected I/O");
@@ -302,6 +313,7 @@ fn distributed_ranges_require_stable_file_positions_even_without_deletes() -> Vo
         assert_eq!(parts.first().map(|p| p.root_row_range.start), Some(3));
         assert_eq!(parts.last().map(|p| p.root_row_range.end), Some(5));
         assert!(split(File::Compacted).is_err());
+        assert!(matches!(split(File::Retyped),Err(e) if e.to_string().contains("declared type")));
         assert!(matches!(split(File::Pruned)?, SplitterProgress::Done(parts) if parts.is_empty()));
     }
     Ok(())
@@ -317,7 +329,7 @@ fn estimated_prefix_cannot_address_an_exact_child() -> VortexResult<()> {
         ],
     )?;
     assert!(WindowedPlan::slice(&plan, 5..7).is_err());
-    assert!(Splitter::new(plan, 2).step().is_err());
+    assert!(Splitter::builder(plan, 2).start().step().is_err());
     Ok(())
 }
 
@@ -410,8 +422,9 @@ fn incomplete_evidence_cannot_drop_rows_at_split_time() -> VortexResult<()> {
             RowIdLeaf::new(0, 4).into_plan(),
             Arc::new(Incomplete(ZoneBounds::Ragged(ranges.into()))),
         );
-        let mut splitter = Splitter::new(Arc::new(plan), 1)
-            .with_request(ScanRequest::from_program(Arc::clone(&program)));
+        let mut splitter = Splitter::builder(Arc::new(plan), 1)
+            .with_request(ScanRequest::from_program(Arc::clone(&program)))
+            .start();
         let SplitterProgress::Done(parts) = splitter.step()? else {
             vortex_bail!("unexpected I/O")
         };

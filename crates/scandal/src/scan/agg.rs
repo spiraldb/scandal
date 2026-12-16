@@ -16,6 +16,7 @@ use std::fmt;
 use vortex_array::aggregate_fn::fns::sum::Sum;
 use vortex_array::aggregate_fn::fns::sum_v2::SumV2;
 use vortex_array::dtype::DType;
+use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
 use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
@@ -58,8 +59,8 @@ enum AccumulatorSlot {
     CountStar(u64),
     /// Open Vortex `AccumulatorRef` (built-in or custom `AggregateFnVTable`).
     Accumulator {
+        input: BoundExpression,
         func: AggregateFnRef,
-        input_dtype: DType,
         partial_dtype: Option<DType>,
         overflow_check: SumOverflowCheck,
         acc: AccumulatorRef,
@@ -71,10 +72,9 @@ enum AccumulatorSlot {
 
 impl AccumulatorSlot {
     fn new(req: &AggRequest) -> Self {
-        if req.is_row_count() {
+        let Some(input) = &req.input else {
             return AccumulatorSlot::CountStar(0);
-        }
-        let input_dtype = req.input_dtype();
+        };
         let partial_dtype = req.partial_dtype();
         let overflow_check = if req.func.is::<SumV2>() {
             SumOverflowCheck::SqlSumV2
@@ -83,10 +83,10 @@ impl AccumulatorSlot {
         } else {
             SumOverflowCheck::None
         };
-        match Self::accumulator(&req.func, &input_dtype) {
+        match Self::accumulator(&req.func, input.dtype()) {
             Ok(acc) => AccumulatorSlot::Accumulator {
+                input: input.clone(),
                 func: req.func.clone(),
-                input_dtype,
                 partial_dtype,
                 overflow_check,
                 acc,
@@ -95,18 +95,67 @@ impl AccumulatorSlot {
             Err(e) => AccumulatorSlot::Invalid(e.to_string()),
         }
     }
+    fn same_measure(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::CountStar(_), Self::CountStar(_)) => true,
+            (
+                Self::Accumulator { input, func, .. },
+                Self::Accumulator {
+                    input: other_input,
+                    func: other_func,
+                    ..
+                },
+            ) => input == other_input && func == other_func,
+            _ => false,
+        }
+    }
+
+    fn accumulate_array(&mut self, batch: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<()> {
+        let n = batch.len() as u64;
+        match self {
+            AccumulatorSlot::CountStar(total) => {
+                *total = total.saturating_add(n);
+            }
+            AccumulatorSlot::Accumulator {
+                input: expr,
+                acc,
+                winner,
+                func,
+                ..
+            } => {
+                let evaluated = if expr.is_root() {
+                    batch.clone()
+                } else {
+                    crate::compile::apply_bound_rebound(batch.clone(), expr)?
+                };
+                let input_dtype = expr.dtype();
+                let typed_batch = if evaluated.dtype() != input_dtype
+                    && evaluated.dtype().eq_ignore_nullability(input_dtype)
+                {
+                    vortex_array::builtins::ArrayBuiltins::cast(&evaluated, input_dtype.clone())?
+                } else {
+                    evaluated
+                };
+                let replaces = winner.can_be_replaced(func) && !typed_batch.all_invalid(ctx)?;
+                AccumulatorSlot::accumulate(func, acc, typed_batch, ctx)?;
+                if replaces {
+                    *winner = WinningSourcePosition::default();
+                }
+            }
+            AccumulatorSlot::Invalid(msg) => vortex_bail!("{msg}"),
+        }
+        Ok(())
+    }
 }
 
 impl fmt::Debug for AccumulatorSlot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::CountStar(n) => f.debug_tuple("CountStar").field(n).finish(),
-            Self::Accumulator {
-                func, input_dtype, ..
-            } => f
+            Self::Accumulator { func, input, .. } => f
                 .debug_struct("Accumulator")
                 .field("func", func)
-                .field("input_dtype", input_dtype)
+                .field("input", input)
                 .finish(),
             Self::Invalid(msg) => f.debug_tuple("Invalid").field(msg).finish(),
         }
@@ -209,18 +258,14 @@ impl AccumulatorSet {
         }
     }
 
-    /// Evaluates each `req.input` (`BoundExpression`) over `batch` and accumulates into the corresponding slot.
+    /// Evaluate the inputs bound at construction against this batch.
     pub fn accumulate_batch(
         &mut self,
         batch: &ArrayRef,
-        requests: &[AggRequest],
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<()> {
-        if self.slots.len() != requests.len() {
-            vortex_bail!("aggregate slot count does not match the request count");
-        }
-        for (idx, request) in requests.iter().enumerate() {
-            self.accumulate_array(idx, request, batch, ctx)?;
+        for slot in &mut self.slots {
+            slot.accumulate_array(batch, ctx)?;
         }
         Ok(())
     }
@@ -237,17 +282,16 @@ impl AccumulatorSet {
     pub(super) fn accumulate_inputs(
         &mut self,
         output: &AggregateBatch,
-        requests: &[AggRequest],
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<()> {
         match output {
-            AggregateBatch::Dense(array) => self.accumulate_batch(array, requests, ctx),
+            AggregateBatch::Dense(array) => self.accumulate_batch(array, ctx),
             AggregateBatch::Projected {
                 inputs, batches, ..
             } => {
                 self.merge_partials(inputs)?;
                 Self::visit_projected(inputs, batches, |slot, batch| {
-                    self.accumulate_array(slot, &requests[slot], batch, ctx)
+                    self.slots[slot].accumulate_array(batch, ctx)
                 })
             }
         }
@@ -281,52 +325,6 @@ impl AccumulatorSet {
         Ok(())
     }
 
-    fn accumulate_array(
-        &mut self,
-        idx: usize,
-        req: &AggRequest,
-        batch: &ArrayRef,
-        ctx: &mut ExecutionCtx,
-    ) -> VortexResult<()> {
-        let n = batch.len() as u64;
-        let slot = &mut self.slots[idx];
-        match slot {
-            AccumulatorSlot::CountStar(total) => {
-                *total = total.saturating_add(n);
-            }
-            AccumulatorSlot::Accumulator {
-                input_dtype,
-                acc,
-                winner,
-                func,
-                ..
-            } => {
-                let Some(expr) = &req.input else {
-                    return Ok(());
-                };
-                let evaluated = if expr.is_root() {
-                    batch.clone()
-                } else {
-                    crate::compile::apply_bound_rebound(batch.clone(), expr)?
-                };
-                let typed_batch = if evaluated.dtype() != input_dtype
-                    && evaluated.dtype().eq_ignore_nullability(input_dtype)
-                {
-                    vortex_array::builtins::ArrayBuiltins::cast(&evaluated, input_dtype.clone())?
-                } else {
-                    evaluated
-                };
-                let replaces = winner.can_be_replaced(func) && !typed_batch.all_invalid(ctx)?;
-                AccumulatorSlot::accumulate(func, acc, typed_batch, ctx)?;
-                if replaces {
-                    *winner = WinningSourcePosition::default();
-                }
-            }
-            AccumulatorSlot::Invalid(msg) => vortex_bail!("{msg}"),
-        }
-        Ok(())
-    }
-
     /// Drains and merges `other` into `self` across workers via `AccumulatorRef::merge_from`.
     /// FIRST/LAST order worker contributions within one scan by physical position.
     /// Append completed scans and unpositioned contributions in caller order.
@@ -335,6 +333,14 @@ impl AccumulatorSet {
         // drain the first one. Explicit slot mappings use merge_slot_from.
         if self.slots.len() != other.slots.len() {
             vortex_bail!("cannot merge aggregate sets with different slot counts");
+        }
+        if let Some(i) = self
+            .slots
+            .iter()
+            .zip(&other.slots)
+            .position(|(dst, src)| !dst.same_measure(src))
+        {
+            vortex_bail!("incompatible aggregate requests at slot {i}");
         }
         for (dst, src) in self.slots.iter_mut().zip(&mut other.slots) {
             dst.merge_slot(src, None)?;

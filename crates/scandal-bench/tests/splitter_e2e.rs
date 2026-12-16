@@ -453,7 +453,8 @@ fn splitter_balanced_mixed_lazy_vortex_and_parquet_bit_identical_to_unsplit_scan
             "s3://lake/part-1.parquet",
             "s3://lake/part-2.vortex",
             "s3://lake/part-3.parquet",
-        ]);
+        ])
+        .start();
     assert_eq!(splitter.state(), SplitterState::Pending);
 
     let (splits, waves) = drive_splitter(&mut splitter, &mut store)?;
@@ -604,7 +605,8 @@ fn splitter_prunes_dead_vortex_and_parquet_files_before_balancing() -> VortexRes
             "f3.parquet",
             "f4.vortex",
             "f5.parquet",
-        ]);
+        ])
+        .start();
 
     let (splits, _) = drive_splitter(&mut splitter, &mut store)?;
     let st = splitter.stats();
@@ -786,7 +788,8 @@ fn splitter_deleted_files_prune_before_delete_io_and_balance_live_rows() -> Vort
 
     let mut splitter = Scan::splitter(plan, 3)
         .with_scheduler(Arc::clone(&scheduler))
-        .with_request(request.clone());
+        .with_request(request.clone())
+        .start();
     let (splits, _) = drive_splitter(&mut splitter, &mut store)?;
 
     assert_eq!(
@@ -884,8 +887,9 @@ fn splitter_minimal_hierarchy_stops_at_manifest_level_without_file_footer_io() -
         expansions: Arc::clone(&manifest_expansions),
     })));
 
-    let mut splitter =
-        Scan::splitter(root, 4).with_expansion_depth(ExpansionDepth::MinimalHierarchy);
+    let mut splitter = Scan::splitter(root, 4)
+        .with_expansion_depth(ExpansionDepth::MinimalHierarchy)
+        .start();
     let splits = match splitter.step()? {
         SplitterProgress::Done(s) => s,
         SplitterProgress::Blocked(_) => {
@@ -996,7 +1000,8 @@ fn splitter_partial_zone_pruning_rowgroup_granularity_and_io_error_propagation()
 
     let mut splitter = Scan::splitter(zoned_plan, 4)
         .with_scheduler(Arc::clone(&sched))
-        .with_request(request.clone());
+        .with_request(request.clone())
+        .start();
     let (splits, _) = drive_splitter(&mut splitter, &mut store)?;
     assert_eq!(splitter.stats().pruned_rows, 500);
     assert_eq!(splits.len(), 4);
@@ -1055,7 +1060,9 @@ fn splitter_partial_zone_pruning_rowgroup_granularity_and_io_error_propagation()
         table_dtype(),
         session.clone(),
     ))));
-    let mut rg_splitter = Scan::splitter(rg_lazy, 4).with_scheduler(Arc::clone(&rg_sched));
+    let mut rg_splitter = Scan::splitter(rg_lazy, 4)
+        .with_scheduler(Arc::clone(&rg_sched))
+        .start();
     let (rg_splits, _) = drive_splitter(&mut rg_splitter, &mut rg_store)?;
     assert_eq!(
         rg_splits.len(),
@@ -1074,7 +1081,9 @@ fn splitter_partial_zone_pruning_rowgroup_granularity_and_io_error_propagation()
             .with_known_row_count(1_000)
             .with_known_file_size(Some(4_096)),
     )));
-    let mut bad_splitter = Scan::splitter(bad_lazy, 2).with_scheduler(Arc::clone(&err_sched));
+    let mut bad_splitter = Scan::splitter(bad_lazy, 2)
+        .with_scheduler(Arc::clone(&err_sched))
+        .start();
     match bad_splitter.step()? {
         SplitterProgress::Blocked(_) => {
             let mut pending = Vec::new();
@@ -1240,7 +1249,8 @@ fn splitter_multi_rtt_concurrent_lazy_nodes_and_r6_float_zero_nan_soundness() ->
             &table_dtype(),
             None,
             ColMask::from_indices(vec![FieldId(0), FieldId(2)]),
-        )?);
+        )?)
+        .start();
 
     // Step 1 -> RTT 1 Blocked across both concurrent slots!
     assert!(matches!(splitter.step()?, SplitterProgress::Blocked(_)));
@@ -1282,7 +1292,8 @@ fn splitter_multi_rtt_concurrent_lazy_nodes_and_r6_float_zero_nan_soundness() ->
         ScanRequest::new(Some(pred_neg_zero), scandal::plan::Emit::project_all(&dt));
     let mut sp_nz = Scan::splitter(Arc::clone(&float_zoned), 2)
         .with_scheduler(Arc::clone(&sched))
-        .with_request(request_neg_zero);
+        .with_request(request_neg_zero)
+        .start();
     let (nz_splits, _) = drive_splitter(&mut sp_nz, &mut store)?;
     assert_eq!(
         nz_splits.len(),
@@ -1301,7 +1312,8 @@ fn splitter_multi_rtt_concurrent_lazy_nodes_and_r6_float_zero_nan_soundness() ->
     let request_neq = ScanRequest::new(Some(pred_neq), scandal::plan::Emit::project_all(&dt));
     let mut sp_neq = Scan::splitter(Arc::clone(&float_zoned), 2)
         .with_scheduler(Arc::clone(&sched))
-        .with_request(request_neq);
+        .with_request(request_neq)
+        .start();
     let (neq_splits, _) = drive_splitter(&mut sp_neq, &mut store)?;
     assert_eq!(
         neq_splits.len(),
@@ -1315,7 +1327,8 @@ fn splitter_multi_rtt_concurrent_lazy_nodes_and_r6_float_zero_nan_soundness() ->
     let request_gt = ScanRequest::new(Some(pred_gt), scandal::plan::Emit::project_all(&dt));
     let mut sp_gt = Scan::splitter(float_zoned, 2)
         .with_scheduler(Arc::clone(&sched))
-        .with_request(request_gt);
+        .with_request(request_gt)
+        .start();
     let (gt_splits, _) = drive_splitter(&mut sp_gt, &mut store)?;
     assert!(
         gt_splits.is_empty(),

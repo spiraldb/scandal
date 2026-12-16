@@ -119,14 +119,14 @@ fn trial(
     let expansion = request.for_expansion(&vortex_session::VortexSession::empty());
     assert_eq!(expansion.open_conjuncts().len(), 2);
     let decodes = Arc::new(AtomicUsize::new(0));
-    let first = Arc::new(Plan::Indexed {
-        index: Arc::<TwoIndexes>::clone(&evidence),
-        data: Arc::new(Plan::Leaf(Arc::new(Page {
+    let first = Arc::new(Plan::indexed(
+        Arc::new(Plan::Leaf(Arc::new(Page {
             data: DataPage(page),
             extra: None,
             decodes: Arc::clone(&decodes),
         }))),
-    });
+        Arc::<TwoIndexes>::clone(&evidence),
+    ));
     let scan = Scan::builder_with_scheduler(
         with_fallback(first, manifest),
         request,
@@ -290,14 +290,14 @@ fn pair_with_field_index(cheap_first: bool, field_index: bool) -> VortexResult<P
         })))
     });
     if field_index {
-        keys[0] = Arc::new(Plan::Indexed {
-            data: Arc::clone(&keys[0]),
-            index: Arc::new(PositiveIndex(target("s3://fixture/field-index", 1))),
-        });
+        keys[0] = Arc::new(Plan::indexed(
+            Arc::clone(&keys[0]),
+            Arc::new(PositiveIndex(target("s3://fixture/field-index", 1))),
+        ));
     }
     let lowerings = Arc::new(AtomicUsize::new(0));
-    let plan = Arc::new(Plan::Indexed {
-        data: Arc::new(Plan::Struct {
+    let plan = Arc::new(Plan::indexed(
+        Arc::new(Plan::Struct {
             row_count: 1,
             fields: Arc::new(TwoKeys {
                 dtype,
@@ -305,8 +305,8 @@ fn pair_with_field_index(cheap_first: bool, field_index: bool) -> VortexResult<P
                 lowerings: Arc::clone(&lowerings),
             }),
         }),
-        index: Arc::<TwoIndexes>::clone(&evidence),
-    });
+        Arc::<TwoIndexes>::clone(&evidence),
+    ));
     let (tx, rx) = mpsc::channel();
     let scan = Scan::builder_with_scheduler(plan, request, Arc::clone(&io), ScanOrder::RowOrdered)?
         .with_options(ScanOptions::new().with_evidence_policy(EvidencePolicy::Adaptive))
@@ -573,10 +573,10 @@ fn sibling_rejection_withdraws_the_other_fields_demand() -> VortexResult<()> {
         let indexes = ["left-index", "right-index"].map(target);
         let keys = std::array::from_fn(|i| {
             let payload = target(["left-page", "right-page"][i]);
-            Arc::new(Plan::Indexed {
-                data: Arc::new(Plan::Leaf(Arc::new(DataPage(payload)))),
-                index: Arc::new(PositiveIndex(indexes[i])),
-            })
+            Arc::new(Plan::indexed(
+                Arc::new(Plan::Leaf(Arc::new(DataPage(payload)))),
+                Arc::new(PositiveIndex(indexes[i])),
+            ))
         });
         let plan = Arc::new(Plan::Struct {
             row_count: 1,

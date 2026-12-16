@@ -20,12 +20,35 @@ impl ExpansionRequest {
         Ok(())
     }
 
+    /// Validate every nonempty lazy replacement before its caller can interpret
+    /// positions or masks in the declared schema.
+    pub(crate) async fn expand_checked(
+        &self,
+        node: &dyn LazyNode,
+        io: &mut IoCx<'_>,
+    ) -> VortexResult<Arc<Plan>> {
+        let plan = node.expand(self, io).await?;
+        if !plan.is_proven_empty() && !self.accepts_expansion(node.dtype(), plan.dtype()) {
+            return Err(vortex_err!(
+                "expanded root changed its declared type from {} to {}",
+                node.dtype(),
+                plan.dtype()
+            ));
+        }
+        Ok(plan)
+    }
+
     /// An expansion preserves its declared schema, including the ordinals of
-    /// omitted fields. A format may replace an undemanded column with Null.
+    /// omitted fields. Outside schema remapping, a format may replace
+    /// an undemanded column with Null. Schema remapping validates all physical
+    /// fields before applying casts or translating evidence.
     #[must_use]
     pub fn accepts_expansion(&self, declared: &DType, expanded: &DType) -> bool {
         if expanded == declared {
             return true;
+        }
+        if self.requires_exact_schema() {
+            return false;
         }
         let (DType::Struct(input, nulls), DType::Struct(output, actual)) = (declared, expanded)
         else {
@@ -60,7 +83,7 @@ impl ExpansionRequest {
             if self.can_answer_from_metadata(file.as_ref()) {
                 return Ok(Arc::new(Plan::Lazy(Arc::clone(file))));
             }
-            return file.expand(self, io).await;
+            return self.expand_checked(file.as_ref(), io).await;
         };
         self.expand_projected_file(file, &projection, io).await
     }
@@ -75,7 +98,7 @@ impl ExpansionRequest {
     ) -> VortexResult<Arc<Plan>> {
         let request = self.physical_request(projection.table_dtype(), file.dtype(), projection)?;
         let plan = file.expand(&request, io).await?;
-        projection.apply_file(&plan, &request)
+        projection.apply(&plan)
     }
 
     /// The columns this subtree needs, resolved against the file. Table
@@ -99,7 +122,7 @@ impl ExpansionRequest {
     ) -> VortexResult<Self> {
         let demand = self.demand_for(table);
         let mut child = self.clone();
-        child.require_field_sources = true;
+        child.require_exact_schema = true;
         let ids = |columns: &mut Vec<FieldId>| {
             *columns = columns
                 .iter()
@@ -170,6 +193,22 @@ mod tests {
         let table = schema(["a", "b"]);
         let file = schema(["b", "a"]);
         let projection = SchemaProjection::try_new(&table, &file)?.unwrap();
+        let narrow =
+            ScanRequest::project_columns(&table, None, ColMask::from_indices(vec![FieldId(0)]))?
+                .for_expansion(EvidenceEvaluator::default_session());
+        let omitted =
+            |names, types| DType::Struct(StructFields::new(names, types), Nullability::NonNullable);
+        assert!(narrow.accepts_expansion(
+            &table,
+            &omitted(FieldNames::from(["a", "b"]), vec![int.clone(), DType::Null])
+        ));
+        let remapped = narrow.physical_request(&table, &file, &projection)?;
+        assert!(remapped.requires_exact_schema());
+        assert!(remapped.accepts_expansion(&file, &file));
+        assert!(!remapped.accepts_expansion(
+            &file,
+            &omitted(FieldNames::from(["b", "a"]), vec![DType::Null, int.clone()])
+        ));
         let cutoff = Arc::new(AtomicI64::new(20));
         let current = Arc::clone(&cutoff);
         let live = dynamic(

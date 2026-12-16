@@ -397,7 +397,9 @@ fn split_preserves_row_addresses_across_omitted_children() -> VortexResult<()> {
         data,
         restriction: crate::RowRestriction::Include(RowSet::from_indices(vec![0, 8])),
     });
-    let crate::split::SplitterProgress::Done(mut splits) = Scan::splitter(root, 1).step()? else {
+    let crate::split::SplitterProgress::Done(mut splits) =
+        Scan::splitter(root, 1).start().step()?
+    else {
         panic!("unexpected I/O")
     };
     assert_eq!(splits.len(), 1);

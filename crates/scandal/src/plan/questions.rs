@@ -45,9 +45,12 @@ impl Plan {
     pub fn evidence(&self) -> EvidenceView<'_> {
         match self {
             Self::Lazy(node) => EvidenceView::Lazy(node.as_ref()),
-            Self::Indexed { data, index } => EvidenceView::Indexed {
-                data,
-                index: index.as_ref(),
+            Self::Indexed { data, index } => match index.source(data) {
+                Some(source) => EvidenceView::Indexed {
+                    data,
+                    index: source.as_ref(),
+                },
+                None => data.evidence(),
             },
             Self::Zoned { data, zones } if zones.describes(data) => {
                 EvidenceView::Zoned { data, zones }
@@ -84,9 +87,7 @@ impl Plan {
             EvidenceView::Indexed { data, index } => {
                 index.has_membership_index(column) || data.has_membership_index(column)
             }
-            EvidenceView::Zoned { data, zones } => {
-                zones.has_membership_index(column) || data.has_membership_index(column)
-            }
+            EvidenceView::Zoned { data, .. } => data.has_membership_index(column),
             EvidenceView::Lazy(node) => node.has_membership_index(column),
             EvidenceView::Partitions(children) => children
                 .iter()

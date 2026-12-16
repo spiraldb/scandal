@@ -142,12 +142,7 @@ fn postings_preserve_residuals_and_physical_order() -> VortexResult<()> {
                 for layout in 0..4 {
                     for reverse in [false, true] {
                         let source = Postings::new(lookup.clone(), term, covered);
-                        let indexed = |data| {
-                            Arc::new(Plan::Indexed {
-                                data,
-                                index: source.clone(),
-                            })
-                        };
+                        let indexed = |data| Arc::new(Plan::indexed(data, source.clone()));
                         let wrap = |data| match layout {
                             0 => indexed(data),
                             1 => zoned(data),
@@ -203,10 +198,7 @@ fn split_and_window_keep_the_child_origin_and_residual() -> VortexResult<()> {
     let request = request(predicate.clone())?;
     let source = Postings::new(predicate, 7, 8);
     let (child, _) = data(|key| key);
-    let plan = Arc::new(Plan::Indexed {
-        data: child,
-        index: source.clone(),
-    });
+    let plan = Arc::new(Plan::indexed(child, source.clone()));
     let window = WindowedPlan::slice(&plan, 4..12)?;
     assert_eq!(
         scan_rows(window, request.clone(), ScanOrder::Reverse)?,
@@ -217,7 +209,9 @@ fn split_and_window_keep_the_child_origin_and_residual() -> VortexResult<()> {
         data: plan,
         deletes: Arc::new(ResolvedDeleteSource::new(RowSet::from_indices(vec![6, 9]))),
     });
-    let mut splitter = Splitter::new(plan, 2).with_request(request.clone());
+    let mut splitter = Splitter::builder(plan, 2)
+        .with_request(request.clone())
+        .start();
     let SplitterProgress::Done(parts) = splitter.step()? else {
         panic!("resident lookup requested I/O")
     };
@@ -267,10 +261,7 @@ fn dynamic_lookup_cannot_discharge_a_tighter_residual() -> VortexResult<()> {
     )
     .bind(&schema())?;
     let (child, decodes) = data(|key| key);
-    let plan = Arc::new(Plan::Indexed {
-        data: child,
-        index: Arc::new(Tighten(cutoff.clone())),
-    });
+    let plan = Arc::new(Plan::indexed(child, Arc::new(Tighten(cutoff.clone()))));
     assert_eq!(
         scan_rows(plan, request(predicate)?, ScanOrder::RowOrdered)?,
         [0, 4, 8, 11]
@@ -323,10 +314,7 @@ fn prepared_postings_are_local_to_one_execution_and_must_fit_the_child() -> Vort
             }),
         });
         let (child, decodes) = data(|key| key);
-        let indexed = Arc::new(Plan::Indexed {
-            data: child,
-            index: source.clone(),
-        });
+        let indexed = Arc::new(Plan::indexed(child, source.clone()));
         let plan = Plan::try_from_partitions(schema(), vec![indexed.clone(), indexed.clone()])?;
         for run in 1..=2 {
             assert_eq!(
@@ -337,7 +325,9 @@ fn prepared_postings_are_local_to_one_execution_and_must_fit_the_child() -> Vort
             assert_eq!(decodes.load(Ordering::Relaxed) > 0, malformed);
         }
         if malformed {
-            let mut splitter = Splitter::new(indexed, 2).with_request(request.clone());
+            let mut splitter = Splitter::builder(indexed, 2)
+                .with_request(request.clone())
+                .start();
             let SplitterProgress::Done(parts) = splitter.step()? else {
                 panic!("resident lookup requested I/O")
             };
@@ -352,5 +342,27 @@ fn prepared_postings_are_local_to_one_execution_and_must_fit_the_child() -> Vort
             assert_eq!(rows, [2, 6, 10]);
         }
     }
+    Ok(())
+}
+
+#[test]
+fn equal_extent_does_not_authorize_lookup_on_a_replacement_child() -> VortexResult<()> {
+    let predicate = eq(col("tag"), lit(7_i64)).bind(&schema())?;
+    let source = Postings::new(predicate.clone(), 7, 12);
+    let (original, _) = data(|key| key);
+    let Plan::Indexed { index, .. } = Plan::indexed(original, source.clone()) else {
+        unreachable!()
+    };
+    let (replacement, _) = data(|key| key);
+    let stale = Arc::new(Plan::Indexed {
+        data: replacement,
+        index,
+    });
+    assert!(stale.detach_indexes().0.is_empty());
+    assert_eq!(
+        scan_rows(stale, request(predicate)?, ScanOrder::RowOrdered)?,
+        [2, 6, 10]
+    );
+    assert_eq!(source.probes.load(Ordering::Relaxed), 0);
     Ok(())
 }

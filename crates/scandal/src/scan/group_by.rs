@@ -268,7 +268,7 @@ fn eval_constant_key_group_by(
     cols.push(ConstantArray::new(const_key.scalar().clone(), 1).into_array());
 
     let mut state = super::agg::AccumulatorSet::try_new(aggs)?;
-    state.accumulate_batch(batch, aggs, ctx)?;
+    state.accumulate_batch(batch, ctx)?;
     for partial in state.export_partials()? {
         let result = partial.ok_or_else(|| vortex_err!("missing grouped aggregate state"))?;
         cols.push(ConstantArray::new(result, 1).into_array());

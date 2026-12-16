@@ -620,10 +620,7 @@ fn run_indexed_scan_case(
         response,
         probe_calls: Arc::clone(&probe_calls),
     });
-    let root = Arc::new(Plan::Indexed {
-        data: struct_plan,
-        index: idx,
-    });
+    let root = Arc::new(Plan::indexed(struct_plan, idx));
 
     let scan = Scan::open_with_scheduler(root, request, Arc::clone(&sched), ScanOrder::RowOrdered)?;
     let (batches, phys_ranges) = drive_scan(&scan, &sched)?;

@@ -120,8 +120,8 @@ mod tests {
         let requests = [AggRequest::root(prefix.dtype().clone(), func)];
         let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
         let mut state = AccumulatorSet::try_new(&requests)?;
-        state.accumulate_batch(&prefix, &requests, &mut ctx)?;
-        state.accumulate_batch(rest, &requests, &mut ctx)?;
+        state.accumulate_batch(&prefix, &mut ctx)?;
+        state.accumulate_batch(rest, &mut ctx)?;
         Ok(state.finish()?.remove(0))
     }
 

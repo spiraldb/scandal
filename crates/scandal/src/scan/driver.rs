@@ -16,7 +16,7 @@ use crate::morsel::ConjunctEwmaTable;
 use crate::operator::scan::ScanRequest;
 use crate::plan::Emit;
 use crate::plan::Plan;
-use crate::split::Splitter;
+use crate::split::SplitterBuilder;
 use crate::sync::{OrderBuffer, RowLimit};
 use vortex_error::VortexResult;
 
@@ -348,8 +348,8 @@ impl Scan {
 
     /// Creates a `Splitter` to partition `plan` into `n` distributed splits.
     #[must_use]
-    pub fn splitter(plan: Arc<Plan>, n: usize) -> Splitter {
-        Splitter::new(plan, n)
+    pub fn splitter(plan: Arc<Plan>, n: usize) -> SplitterBuilder {
+        SplitterBuilder::new(plan, n)
     }
 
     /// Creates a worker sharing the scan frontier, I/O scheduler and dynamic predicates.

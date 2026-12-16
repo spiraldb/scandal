@@ -247,7 +247,9 @@ fn self_waking_split_returns_the_observed_epoch_to_the_driver() -> VortexResult<
         TrackingLeaf::new(PrimitiveArray::from_iter([10_i64]).into_array()).0,
         target,
     ))));
-    let mut splitter = Splitter::new(plan, 1).with_scheduler(io.clone());
+    let mut splitter = Splitter::builder(plan, 1)
+        .with_scheduler(io.clone())
+        .start();
     let SplitterProgress::Blocked(waiter) = splitter.step()? else {
         panic!("split should need the lazy input")
     };

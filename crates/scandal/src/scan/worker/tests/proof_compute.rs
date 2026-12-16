@@ -223,10 +223,10 @@ fn disjoint_postings_retire_a_blocked_sibling_across_selection_handoff() -> Vort
         .map(|(object, first)| {
             let target = ReadTarget::new(object, ByteRead::range(0, 1));
             let rows = RowSet::from_indices((first..4096).step_by(2).collect());
-            Arc::new(Plan::Indexed {
-                data: data.clone(),
-                index: Arc::new(Postings(target, rows)),
-            })
+            Arc::new(Plan::indexed(
+                data.clone(),
+                Arc::new(Postings(target, rows)),
+            ))
         })
         .collect();
     let filter = and(
@@ -379,10 +379,10 @@ fn preview_observes_peer_commitments_added_while_result_is_held() -> VortexResul
         target: ReadTarget::new(object, ByteRead::range(0, 4096)),
         previewed: OnceLock::new(),
     });
-    let plan = Arc::new(Plan::Indexed {
-        data: Arc::new(Plan::Leaf(page.clone())),
-        index: page.clone(),
-    });
+    let plan = Arc::new(Plan::indexed(
+        Arc::new(Plan::Leaf(page.clone())),
+        page.clone(),
+    ));
     let filter = gt(root(), lit(0_i64)).bind(&page.dtype)?;
     let request = ScanRequest::new(Some(filter), Emit::project_all(&page.dtype));
     let price = Arc::new(OnceLock::new());

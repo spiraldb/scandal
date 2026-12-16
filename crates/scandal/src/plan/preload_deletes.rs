@@ -76,10 +76,9 @@ impl Plan {
                     }
                     Self::try_from_partitions(children.dtype().clone(), preloaded)?
                 }
-                Self::Indexed { data, index } => Arc::new(Self::Indexed {
-                    data: data.preload_deletes(io).await?,
-                    index: Arc::clone(index),
-                }),
+                Self::Indexed { data, index } => {
+                    index.with_visibility(data, data.preload_deletes(io).await?)
+                }
                 Self::Zoned {
                     data,
                     zones: evidence,

@@ -36,7 +36,7 @@ The `probe` and `merge` features gate the two corresponding modules. DataFusion 
 
 A dynamic scan predicate can tighten during execution. The worker never waits for the next generation. A sorted probe has a different dependency. Until the next input arrives or the caller closes the stream, a trailing equal-key run may grow. Both probes express input dependencies with `NeedInput`.
 
-For distributed work, `Scan::splitter(plan, n)` creates a `scandal::split::Splitter`. Supply the host request with `with_request`. The splitter manages its own snapshot, returns `SplitterProgress::Blocked(waiter)` while waiting and produces independently executable plans in `Done(splits)`. `ExpansionDepth` determines how far to open lazy inputs. A split can contain many pending subtrees. A terminal morsel can produce zero or many output batches.
+For distributed work, `Scan::splitter(plan, n)` returns a `SplitterBuilder`. Supply the host request with `with_request` and call `start()` to freeze the configuration. The splitter manages its own snapshot, returns `SplitterProgress::Blocked(waiter)` while waiting and produces independently executable plans in `Done(splits)`. `ExpansionDepth` determines how far to open lazy inputs. A split can contain many pending subtrees. A terminal morsel can produce zero or many output batches.
 
 ---
 

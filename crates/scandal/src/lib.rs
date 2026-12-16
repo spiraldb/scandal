@@ -118,7 +118,7 @@ pub use plan::{
     UnnestNullHandling, UnnestSpec,
 };
 pub use session::{ScanSession, ScanSessionExt};
-pub use split::{Split, Splitter, SplitterProgress, SplitterState};
+pub use split::{Split, Splitter, SplitterBuilder, SplitterProgress, SplitterState};
 pub use sync::{FlightTable, OrderBuffer, OrderedSpanCompletion, RowLimit, Waiter};
 
 /// Unified Vortex scan engine selection across DataFusion, DuckDB, and benchmark CLIs.

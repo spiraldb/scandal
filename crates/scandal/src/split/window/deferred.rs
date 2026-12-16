@@ -74,7 +74,7 @@ impl LazyNode for Window<dyn LazyNode> {
                 vortex_bail!("cannot address a lazy window with an estimated extent");
             };
             let parent = request.for_window(self.dtype());
-            let expanded = self.inner.expand(&parent, io).await?;
+            let expanded = parent.expand_checked(self.inner.as_ref(), io).await?;
             let actual = expanded.row_domain().exact_rows();
             if actual == Some(0) {
                 return Ok(expanded);

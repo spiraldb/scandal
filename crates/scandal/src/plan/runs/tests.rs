@@ -270,11 +270,12 @@ fn sequence_errors_survive_splitting_and_windowing() -> VortexResult<()> {
     let plan = Plan::from_partition_source(Arc::new(BrokenSequence));
     for target in [1, 2] {
         assert!(
-            matches!(Splitter::new(Arc::clone(&plan), target).step(), Err(error) if error.to_string().contains("failed second child"))
+            matches!(Splitter::builder(Arc::clone(&plan), target).start().step(), Err(error) if error.to_string().contains("failed second child"))
         );
     }
-    let deferred = Splitter::new(Arc::clone(&plan), 1)
+    let deferred = Splitter::builder(Arc::clone(&plan), 1)
         .with_expansion_depth(ExpansionDepth::MinimalHierarchy)
+        .start()
         .step()?;
     assert!(matches!(deferred, SplitterProgress::Done(parts) if parts.len() == 1));
 

@@ -32,7 +32,7 @@ mod visibility;
 mod work_units;
 mod zone_selection;
 mod zones;
-pub use zones::ZoneBinding;
+pub use zones::{IndexBinding, ZoneBinding};
 
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -164,7 +164,7 @@ pub enum Plan {
     /// A lookup bound to this exact child snapshot and physical row mapping.
     Indexed {
         data: Arc<Plan>,
-        index: Arc<dyn SecondaryIndex>,
+        index: IndexBinding,
     },
     Dict {
         dtype: DType,
@@ -215,7 +215,9 @@ impl Plan {
         loop {
             child = match child.as_ref() {
                 Self::Indexed { data, index } => {
-                    indexes.push(index.clone());
+                    if let Some(source) = index.source(data) {
+                        indexes.push(source.clone());
+                    }
                     // Everything below the deepest lookup can be shared unchanged.
                     suffix = data;
                     rebuild = partitions.len();

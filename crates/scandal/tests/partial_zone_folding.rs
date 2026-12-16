@@ -116,13 +116,13 @@ fn exact_hits_survive_partial_zone_folding_and_missing_metadata() -> VortexResul
             let request = ScanRequest::new(Some(filter), Emit::scalar_aggregate(vec![sum]));
             let leaf = Arc::clone(&values);
             let source = Arc::new(LessThanTen { has_partial });
-            let plan = Plan::Indexed {
-                data: Arc::new(Plan::zoned(
+            let plan = Plan::indexed(
+                Arc::new(Plan::zoned(
                     Arc::new(Plan::Leaf(leaf)),
                     Arc::<LessThanTen>::clone(&source),
                 )),
-                index: source,
-            };
+                source,
+            );
             let plan = if delete {
                 Plan::Deleted {
                     data: Arc::new(plan),

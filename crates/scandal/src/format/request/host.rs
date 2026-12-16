@@ -262,7 +262,7 @@ impl ScanRequest {
     /// of a generation. Do not read a live predicate just to discard it.
     pub(crate) fn for_execution(self, session: &VortexSession) -> ExpansionRequest {
         ExpansionRequest {
-            require_field_sources: false,
+            require_exact_schema: false,
             open: None,
             session: session.clone(),
             request: self,
