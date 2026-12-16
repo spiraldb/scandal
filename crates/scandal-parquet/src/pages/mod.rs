@@ -121,13 +121,24 @@ impl ParquetPageDecoder {
         dict_bytes: Bytes,
         value_dtype: &DType,
     ) -> VortexResult<ArrayRef> {
+        let decode = |page: &Page| {
+            // A placeholder dictionary value is valid only for all-null codes.
+            if page.num_values() == 0
+                && col_meta.num_values() > 0
+                && (descr.max_def_level() == 0
+                    || col_meta.statistics().and_then(|s| s.null_count_opt()) == Some(0))
+            {
+                vortex_bail!("Empty Parquet dictionary for non-null data");
+            }
+            ParquetDictDecoder::decode_eager_values(page, descr, value_dtype)
+        };
         if let Some(page) = decompress::FastPageDecompressor::try_decode_page(
             &dict_bytes,
             dict_range.start,
             col_meta,
         )? && page.is_dictionary_page()
         {
-            return ParquetDictDecoder::decode_eager_values(&page, descr, value_dtype);
+            return decode(&page);
         }
         let reader = Arc::new(SparseChunkReader::from_contiguous(
             dict_range.end,
@@ -143,7 +154,7 @@ impl ParquetPageDecoder {
         else {
             vortex_bail!("Missing Parquet dictionary page at {dict_range:?}");
         };
-        ParquetDictDecoder::decode_eager_values(&page, descr, value_dtype)
+        decode(&page)
     }
 
     /// Decodes `rows` (`0..window_len`) of a flat Parquet column chunk directly into Vortex arrays

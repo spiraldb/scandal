@@ -9,7 +9,10 @@ use std::future::Future;
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
-use arrow_array::{Decimal128Array, Float64Array, Int8Array, Int32Array, RecordBatch, StringArray};
+use arrow_array::{
+    Date32Array, Decimal128Array, Float64Array, Int8Array, Int32Array, Int64Array, RecordBatch,
+    StringArray,
+};
 use arrow_schema::{DataType, Field, Schema};
 use bytes::Bytes;
 use parquet::arrow::ArrowWriter;
@@ -27,8 +30,9 @@ use rustc_hash::FxHashSet;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::{AggregateFnVTableExt, NumericalAggregateOpts};
+use vortex_array::arrays::extension::ExtensionArrayExt;
 use vortex_array::arrays::struct_::StructArrayExt;
-use vortex_array::arrays::{DecimalArray, PrimitiveArray, StructArray};
+use vortex_array::arrays::{DecimalArray, ExtensionArray, PrimitiveArray, StructArray};
 use vortex_array::dtype::{DType, DecimalDType, Nullability, PType};
 use vortex_array::scalar::PValue;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
@@ -507,6 +511,8 @@ fn r18_dict_gate_zero_codes_io_and_eager_special_encodings() -> VortexResult<()>
         Field::new("hinted_dict", DataType::Int32, true),
         Field::new("narrow", DataType::Int8, false),
         Field::new("amount", DataType::Decimal128(18, 2), false),
+        Field::new("day", DataType::Date32, false),
+        Field::new("key", DataType::Int64, false),
     ]));
 
     let props = WriterProperties::builder()
@@ -516,6 +522,7 @@ fn r18_dict_gate_zero_codes_io_and_eager_special_encodings() -> VortexResult<()>
         .set_column_dictionary_enabled("pure_dict".into(), true)
         .set_column_dictionary_enabled("mixed_dict_fallback".into(), true)
         .set_dictionary_page_size_limit(64)
+        .set_column_dictionary_page_size_limit("key".into(), 1024)
         .set_column_dictionary_enabled("delta_i32".into(), false)
         .set_column_encoding("delta_i32".into(), Encoding::DELTA_BINARY_PACKED)
         .set_column_dictionary_enabled("bss_f64".into(), false)
@@ -565,6 +572,10 @@ fn r18_dict_gate_zero_codes_io_and_eager_special_encodings() -> VortexResult<()>
                     .with_precision_and_scale(18, 2)
                     .map_err(|e| vortex_err!("{e}"))?,
             ),
+            Arc::new(Date32Array::from_iter_values((0..128).map(|i| i % 3 - 1))),
+            Arc::new(Int64Array::from_iter_values(
+                (0..128).map(|i| (1_i64 << 40) + i % 64),
+            )),
         ],
     )
     .map_err(|e| vortex_err!("{e}"))?;
@@ -678,6 +689,20 @@ fn check_r18_scan(file_bytes: Bytes, indexed: bool) -> VortexResult<()> {
         matches!(physical(&all_fields[6].1), Plan::Dict { .. }),
         indexed
     );
+    // Neither field has a dictionary hint. Date32 uses i32 storage, while the
+    // key dictionary costs more than u32 codes but less than decoded i64 values.
+    let group = meta.row_group(0);
+    let rows = group.num_rows();
+    assert!(group.column(11).uncompressed_size() < 4 * rows);
+    assert!((4 * rows + 1..=8 * rows).contains(&group.column(12).uncompressed_size()));
+    for idx in [11, 12] {
+        assert!(is_all_dictionary_encoded(group.column(idx)));
+        assert_eq!(
+            matches!(physical(&all_fields[idx].1), Plan::Dict { .. }),
+            indexed,
+            "column {idx}, indexed={indexed}"
+        );
+    }
     assert!(is_all_dictionary_encoded(meta.row_group(0).column(10)));
     assert_eq!(
         matches!(physical(&all_fields[10].1), Plan::Dict { .. }),
@@ -695,6 +720,7 @@ fn check_r18_scan(file_bytes: Bytes, indexed: bool) -> VortexResult<()> {
     let mut workers: Vec<_> = (0..4).map(|_| scan.worker()).collect();
     let mut ctx = session.create_execution_ctx();
     let mut emitted = Vec::new();
+    let mut keys = Vec::new();
     loop {
         let mut all_done = true;
         for w in &mut workers {
@@ -722,6 +748,25 @@ fn check_r18_scan(file_bytes: Bytes, indexed: bool) -> VortexResult<()> {
                             .copied()
                             .eq(compact.as_slice::<i32>().iter().map(|&n| i64::from(n) - 1))
                     );
+                    let day = fields
+                        .unmasked_field(11)
+                        .clone()
+                        .execute::<ExtensionArray>(&mut ctx)?;
+                    let days = day
+                        .storage_array()
+                        .clone()
+                        .execute::<PrimitiveArray>(&mut ctx)?;
+                    assert!(
+                        days.as_slice::<i32>()
+                            .iter()
+                            .copied()
+                            .eq(compact.as_slice::<i32>().iter().map(|&n| n - 1))
+                    );
+                    let key = fields
+                        .unmasked_field(12)
+                        .clone()
+                        .execute::<PrimitiveArray>(&mut ctx)?;
+                    keys.extend_from_slice(key.as_slice::<i64>());
                     emitted.extend_from_slice(compact.as_slice::<i32>());
                     all_done = false;
                 }
@@ -736,6 +781,10 @@ fn check_r18_scan(file_bytes: Bytes, indexed: bool) -> VortexResult<()> {
             break;
         }
     }
+    assert!(
+        keys.into_iter()
+            .eq((0..128).map(|i| (1_i64 << 40) + i % 64))
+    );
     assert_eq!(emitted, (0..128).map(|i| i % 3).collect::<Vec<_>>());
     Ok(())
 }
