@@ -79,6 +79,7 @@ mod tests {
     use std::sync::Arc;
 
     use vortex::array::IntoArray;
+    use vortex::array::VortexSessionExecute;
     use vortex::array::arrays::PrimitiveArray;
     use vortex::error::VortexResult;
 
