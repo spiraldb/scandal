@@ -12,8 +12,8 @@ use std::sync::Arc;
 use vortex_array::dtype::DType;
 
 #[derive(Debug)]
-pub(in crate::scan) enum MorselContinuation {
-    Filter {
+pub(in crate::scan) enum FilterContinuation {
+    Fields {
         binding: Box<BoundFilterInputs>,
         cursor: FilterCursor,
     },
@@ -27,6 +27,11 @@ pub(in crate::scan) enum MorselContinuation {
         cached: CachedDictFilter,
         kv_store_meta: Option<ResultCacheCandidate>,
     },
+}
+
+#[derive(Debug)]
+pub(in crate::scan) enum MorselContinuation {
+    Filter(FilterContinuation),
     DistinctDictValues {
         values_plan: Arc<Plan>,
         key_dtype: DType,
@@ -53,7 +58,7 @@ pub(in crate::scan) struct Fusion {
 }
 
 pub(in crate::scan) struct Admission {
-    pub(in crate::scan) resume: MorselContinuation,
+    pub(in crate::scan) resume: FilterContinuation,
     pub(in crate::scan) reads: ReadDependencies,
     pub(in crate::scan) fusion: Option<Fusion>,
     pub(in crate::scan) hint_codes: bool,
@@ -68,13 +73,12 @@ pub(in crate::scan) struct Offers {
     pub(in crate::scan) lists: Vec<SpeculativeListCandidate>,
 }
 
-impl MorselContinuation {
+impl FilterContinuation {
     pub(in crate::scan) fn filter_cursor(&self) -> &FilterCursor {
         match self {
-            Self::Filter { cursor, .. }
+            Self::Fields { cursor, .. }
             | Self::DictValues { cursor, .. }
             | Self::DictCodes { cursor, .. } => cursor,
-            _ => unreachable!("expected filter continuation"),
         }
     }
 }
@@ -89,7 +93,7 @@ impl Admission {
         let cursor = self.resume.filter_cursor();
         let active_rows = &execution.morsel.live_rows;
         let dict_codes = match &self.resume {
-            MorselContinuation::DictValues { dictionary, .. } => {
+            FilterContinuation::DictValues { dictionary, .. } => {
                 Some((&dictionary.codes_plan, &dictionary.ancestor_validities))
             }
             _ => None,

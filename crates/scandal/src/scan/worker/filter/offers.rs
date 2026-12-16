@@ -8,13 +8,13 @@ impl ScanWorker {
     pub(super) fn submit_filter_io(
         &mut self,
         mut execution: MorselExecution,
-        resume: MorselContinuation,
+        resume: FilterContinuation,
         reads: ReadDependencies,
         buffers: ReadBuffers,
     ) -> VortexResult<()> {
         let cursor = resume.filter_cursor();
         let idx = cursor.current();
-        let dictionary = matches!(resume, MorselContinuation::DictValues { .. });
+        let dictionary = matches!(resume, FilterContinuation::DictValues { .. });
         let fusion = self.price_fusion(&mut execution, cursor, dictionary, &reads);
         let observed = self
             .registration
@@ -24,30 +24,18 @@ impl ScanWorker {
             .unwrap_or(0);
         let hint_codes = dictionary && observed > 0;
         let hint_payload =
-            !matches!(resume, MorselContinuation::DictCodes { .. }) && observed > 500_000;
-        // Only a terminal, non-dictionary filter has no other offers.
-        // Consult fixed inputs only. Selection-dependent planning, list
-        // staging and all dictionary work still belong on compute.
-        if cursor.remaining().len() == 1
-            && matches!(resume, MorselContinuation::Filter { .. })
-            && (fusion.is_some() || hint_payload)
-        {
-            let payload = FieldDemand::payload(self.planner.request.program(), &execution.morsel);
-            let mut inputs = Vec::new();
-            if payload.is_empty()
-                || execution.resident_leaves(&payload, |leaf| {
-                    if !leaf.has_fixed_inputs() {
-                        return false;
-                    }
-                    leaf.collect_fetches(&execution.morsel.live_rows, &mut inputs);
-                    inputs.is_empty()
-                })
-            {
-                return self.submit_io(execution, resume, reads, buffers);
-            }
-        }
-        if fusion.is_none() && !hint_payload && !hint_codes {
-            return self.submit_io(execution, resume, reads, buffers);
+            !matches!(resume, FilterContinuation::DictCodes { .. }) && observed > 500_000;
+        // A terminal filter without a payload has no optional reads.
+        let no_payload = cursor.remaining().len() == 1
+            && matches!(resume, FilterContinuation::Fields { .. })
+            && FieldDemand::payload(self.planner.request.program(), &execution.morsel).is_empty();
+        if no_payload || (fusion.is_none() && !hint_payload && !hint_codes) {
+            return self.submit_io(
+                execution,
+                MorselContinuation::Filter(resume),
+                reads,
+                buffers,
+            );
         }
         let speculate_lists = self.registration.scheduler.prefetch_headroom_bytes() != 0;
         let admission = Admission {
@@ -109,7 +97,13 @@ impl ScanWorker {
         {
             self.flush_telemetry();
         }
-        self.submit_with_hints(execution, resume, reads, buffers, hints)
+        self.submit_with_hints(
+            execution,
+            MorselContinuation::Filter(resume),
+            reads,
+            buffers,
+            hints,
+        )
     }
 
     /// Use [`crate::kernel::LateMatCostGate`] to overlap later filters and payload reads with

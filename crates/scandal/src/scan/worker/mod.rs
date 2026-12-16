@@ -22,7 +22,7 @@ mod completion;
 mod evidence;
 mod expand;
 mod filter;
-use crate::scan::compute::offers::MorselContinuation;
+use crate::scan::compute::offers::{FilterContinuation, MorselContinuation};
 mod kv_cache;
 mod metadata_aggregates;
 mod morsel;
@@ -2064,18 +2064,18 @@ impl ScanWorker {
             return self.rerun_invalidated_dynamic_filter(execution, &buffers);
         }
         match resume_point {
-            MorselContinuation::Filter { cursor, binding } => {
+            MorselContinuation::Filter(FilterContinuation::Fields { cursor, binding }) => {
                 self.queue_bound_filter(execution, cursor, buffers, *binding)
             }
-            MorselContinuation::DictValues { cursor, dictionary } => {
+            MorselContinuation::Filter(FilterContinuation::DictValues { cursor, dictionary }) => {
                 self.queue_dict_values_compute(execution, cursor, dictionary, buffers)
             }
-            MorselContinuation::DictCodes {
+            MorselContinuation::Filter(FilterContinuation::DictCodes {
                 cursor,
                 dictionary,
                 cached,
                 kv_store_meta,
-            } => {
+            }) => {
                 let estimated_bytes = buffers.total_bytes();
                 let work = ReadyCompute::new(
                     self.compute_snapshot(),

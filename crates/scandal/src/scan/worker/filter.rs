@@ -230,7 +230,7 @@ impl ScanWorker {
                     if !missing_vals.is_empty() {
                         return self.submit_filter_io(
                             execution,
-                            MorselContinuation::DictValues { cursor, dictionary },
+                            FilterContinuation::DictValues { cursor, dictionary },
                             missing_vals,
                             carried,
                         );
@@ -252,14 +252,18 @@ impl ScanWorker {
                         ReadDependencies::bytes(&reads),
                     );
                     let (carried, missing) = buffers.prepare_reads(reads);
-                    let resume = MorselContinuation::DictCodes {
+                    let resume = FilterContinuation::DictCodes {
                         cursor,
                         dictionary,
                         cached,
                         kv_store_meta,
                     };
                     if missing.is_empty() {
-                        return self.resume_morsel(execution, resume, carried);
+                        return self.resume_morsel(
+                            execution,
+                            MorselContinuation::Filter(resume),
+                            carried,
+                        );
                     }
                     return self.submit_filter_io(execution, resume, missing, carried);
                 }
@@ -270,7 +274,7 @@ impl ScanWorker {
                     }
                     return self.submit_filter_io(
                         execution,
-                        MorselContinuation::Filter {
+                        FilterContinuation::Fields {
                             cursor,
                             binding: Box::new(binding),
                         },

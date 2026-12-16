@@ -83,14 +83,12 @@ impl ScanWorker {
         let prefetch = reads.optional().len();
         reads.extend_missing(hints, &carried_bufs);
         if let Some(observer) = &self.registration.bindings.evidence_observer
-            && let MorselContinuation::Filter { cursor, .. }
-            | MorselContinuation::DictValues { cursor, .. }
-            | MorselContinuation::DictCodes { cursor, .. } = &resume_point
+            && let MorselContinuation::Filter(filter) = &resume_point
             && let Some((first, rest)) = reads.required().split_first()
         {
             let event = |id, target| crate::scan::EvidenceEvent::FilterRead {
                 id,
-                conjunct: cursor.current(),
+                conjunct: filter.filter_cursor().current(),
                 physical_start: execution.morsel.physical_row_range().start,
                 target,
             };
