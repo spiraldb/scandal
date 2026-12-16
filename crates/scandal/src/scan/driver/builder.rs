@@ -23,6 +23,7 @@ use crate::sync::{OrderBuffer, RowLimit};
 use super::shared_scan::{ExecutionConfig, ResultDelivery};
 use super::{
     OutputControl, Scan, ScanOptions, ScanOrder, ScanTraversal, SharedScan, SubtreeRanking,
+    TraversalPolicy,
 };
 
 /// Choose host resources and execution options before starting a scan.
@@ -40,6 +41,7 @@ use super::{
 #[derive(Debug)]
 #[must_use = "call start to create a scan"]
 pub struct ScanBuilder {
+    traversal_policy: TraversalPolicy,
     traversal: ScanTraversal,
     request: Arc<ScanRequest>,
     index_probes: Option<Arc<IndexProbeCounters>>,
@@ -97,6 +99,7 @@ impl ScanBuilder {
     ) -> Self {
         let workers = request.hints.expected_workers;
         Self {
+            traversal_policy: TraversalPolicy::default(),
             traversal,
             request,
             scheduler,
@@ -119,6 +122,13 @@ impl ScanBuilder {
     /// Share membership telemetry with this execution's host.
     pub fn with_index_probes(mut self, probes: Arc<IndexProbeCounters>) -> Self {
         self.index_probes = Some(probes);
+        self
+    }
+
+    /// Control zone and subtree ranking without changing delivery guarantees.
+    /// [TraversalPolicy::Unranked] disables even explicitly supplied rankings.
+    pub const fn with_traversal_policy(mut self, policy: TraversalPolicy) -> Self {
+        self.traversal_policy = policy;
         self
     }
 
@@ -283,6 +293,7 @@ impl ScanBuilder {
     /// Resolve traversal and reduction contracts on the original root.
     fn bind(self) -> ExecutionInputs {
         let Self {
+            traversal_policy,
             mut traversal,
             request,
             scheduler,
@@ -320,7 +331,8 @@ impl ScanBuilder {
         // which value a First accumulator sees.
         bindings.bound_merge_strategies = traversal.binding.merge_strategies.clone();
         let reduction = bindings.program().is_aggregate();
-        if traversal.order_mode != ScanOrder::Unordered
+        if traversal_policy == TraversalPolicy::Unranked
+            || traversal.order_mode != ScanOrder::Unordered
             || (reduction && !bindings.can_reorder_all())
         {
             traversal.subtree_ranking = None;

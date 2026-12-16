@@ -17,7 +17,7 @@ use crate::scan::planner::evaluation::FilterCursor;
 use application::{AppliedFields, AppliedSubtree, ColumnEvidence};
 mod dependencies;
 mod dispatch;
-pub use dependencies::WorkerDependencies;
+pub use dependencies::{WorkerDependencies, WorkerWaitReason};
 mod alternative;
 mod completion;
 mod evidence;
@@ -362,6 +362,8 @@ enum WorkerSuspension {
     },
     Queued,
     Park {
+        reason: WorkerWaitReason,
+        host: Waiter,
         _registrations: SmallVec<[WaitRegistration; 4]>,
         wait: Option<Arc<InputWait>>,
     },
@@ -647,7 +649,7 @@ impl ScanWorker {
             vortex_error::vortex_bail!("this execution delivers results through output batches");
         }
         self.reduction_phase.collect()?;
-        Ok(std::mem::take(&mut self.accumulators))
+        Ok(std::mem::take(&mut self.accumulators).collected(&self.registration.shared_scan))
     }
 
     /// Finalize one worker's complete input. For multiple contributions,
@@ -843,7 +845,11 @@ impl ScanWorker {
         {
             ReadyStep::Report(match step {
                 ScanWorkerProgress::Blocked(turnover) => self
-                    .park_on(self.wake_queue.waiter(), [turnover])
+                    .park_on(
+                        WorkerWaitReason::Reduction,
+                        self.wake_queue.waiter(),
+                        [turnover],
+                    )
                     .map_or(ScanWorkerProgress::Yield, ScanWorkerProgress::Blocked),
                 done => done,
             })
@@ -922,7 +928,7 @@ impl ScanWorker {
             return ReadyStep::Report(ScanWorkerProgress::Done);
         }
         ReadyStep::Report(
-            self.park_on(waiter, [shared])
+            self.park_on(WorkerWaitReason::HostCompute, waiter, [shared])
                 .map_or(ScanWorkerProgress::Yield, ScanWorkerProgress::Blocked),
         )
     }
@@ -931,6 +937,7 @@ impl ScanWorker {
     // during setup drops every subscription from this attempt.
     fn park_on(
         &mut self,
+        reason: WorkerWaitReason,
         local: Waiter,
         dependencies: impl IntoIterator<Item = Waiter>,
     ) -> Option<Waiter> {
@@ -964,6 +971,8 @@ impl ScanWorker {
         }
         debug_assert!(self.suspension.is_none());
         self.suspension = Some(WorkerSuspension::Park {
+            host: host.clone(),
+            reason,
             _registrations: pending,
             wait,
         });
@@ -977,6 +986,7 @@ impl ScanWorker {
             Some(WorkerSuspension::Park {
                 _registrations,
                 wait,
+                ..
             }) => {
                 drop(_registrations);
                 if let Some(wait) = wait {
@@ -1349,9 +1359,11 @@ impl ScanWorker {
                         // A retiring peer may transfer an outstanding footer
                         // without advancing the ordered output boundary.
                         let frontier = self.registration.frontier.waiter_at(frontier_epoch);
-                        if let Some(wait) =
-                            self.park_on(wake_waiter, [waiter, steal_waiter, frontier])
-                        {
+                        if let Some(wait) = self.park_on(
+                            WorkerWaitReason::OrderedOutput,
+                            wake_waiter,
+                            [waiter, steal_waiter, frontier],
+                        ) {
                             return Ok(ReadyStep::Report(ScanWorkerProgress::Blocked(wait)));
                         }
                         continue;
@@ -1372,7 +1384,11 @@ impl ScanWorker {
             }
             let wake_waiter = self.wake_queue.waiter_at(wake_epoch);
             let frontier = self.registration.frontier.waiter_at(frontier_epoch);
-            if let Some(wait) = self.park_on(wake_waiter, [steal_waiter, frontier]) {
+            if let Some(wait) = self.park_on(
+                WorkerWaitReason::Input,
+                wake_waiter,
+                [steal_waiter, frontier],
+            ) {
                 return Ok(ReadyStep::Report(ScanWorkerProgress::Blocked(wait)));
             }
         }
@@ -1808,6 +1824,7 @@ impl ScanWorker {
         }
         let frontier = self.registration.frontier.waiter_at(frontier_epoch);
         self.park_on(
+            WorkerWaitReason::Input,
             worker_waiter,
             std::iter::once(frontier)
                 .chain(prefix_waiter.cloned())

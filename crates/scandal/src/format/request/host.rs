@@ -6,7 +6,7 @@ use vortex_array::dtype::DType;
 use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 
-use super::{ExpansionRequest, OpenPredicates, ScanHints, ScanRequirements};
+use super::{ExpansionRequest, ScanHints, ScanRequirements};
 use crate::compile::{ScanMasks, ScanProgram};
 use crate::plan::{
     AggRequest, BoundExpression, ColumnSelection, DeleteSource, Emit, FieldMask, FieldMaskOps,
@@ -255,7 +255,7 @@ impl ScanRequest {
         let mut request = self.clone();
         request.require_output_positions();
         let mut expansion = request.for_execution(session);
-        expansion.open = OpenPredicates::snapshot(&self.program, session);
+        expansion.snapshot_predicates();
         expansion
     }
 

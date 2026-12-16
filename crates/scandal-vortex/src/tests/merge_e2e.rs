@@ -643,7 +643,7 @@ fn three_way_vortex_lsm_compaction_passthrough_and_policies() -> VortexResult<()
             Arc::clone(&scheduler),
         )?
         .with_payload_combine_mode(payload_combine_mode)
-        .start();
+        .start()?;
 
         let (segments, io_m, stats) =
             drive_merge_to_completion(&mut merge, &scheduler, &obj_map, &mut ctx)?;
@@ -831,7 +831,7 @@ fn merge_nullable_keys_guard_passthrough_and_descending_strings() -> VortexResul
         DuplicateKeyPolicy::KeepAll,
         Arc::clone(&sched_n),
     )?
-    .start();
+    .start()?;
     let mut out_keys: Vec<Option<i64>> = Vec::new();
     loop {
         match merge_n.step()? {
@@ -926,7 +926,7 @@ fn merge_nullable_keys_guard_passthrough_and_descending_strings() -> VortexResul
         DuplicateKeyPolicy::LastWriteWins,
         Arc::clone(&sched_d),
     )?
-    .start();
+    .start()?;
 
     let mut passthrough_cnt = 0usize;
     let mut merged_rows = 0usize;
@@ -1014,7 +1014,7 @@ fn partial_superseded_window_skips_dead_chunk_payload_io_and_filters_live_chunk(
         DuplicateKeyPolicy::KeepAll,
         Arc::clone(&sched_ka),
     )?
-    .start();
+    .start()?;
     let (_, io_ka, _) = drive_merge_to_completion(&mut merge_ka, &sched_ka, &map_ka, &mut ctx)?;
 
     let (sched_lww, map_lww, runs_lww, _) = open_vortex_runs_on_shared_scheduler(&session, &files)?;
@@ -1026,7 +1026,7 @@ fn partial_superseded_window_skips_dead_chunk_payload_io_and_filters_live_chunk(
         DuplicateKeyPolicy::LastWriteWins,
         Arc::clone(&sched_lww),
     )?
-    .start();
+    .start()?;
     let (segs_lww, io_lww, stats_lww) =
         drive_merge_to_completion(&mut merge_lww, &sched_lww, &map_lww, &mut ctx)?;
 
@@ -1466,7 +1466,7 @@ fn composite_vortex_row_merge_policies_mixed_nulls_and_passthrough_soundness() -
             Arc::clone(&sched),
         )?
         .with_payload_combine_mode(payload_combine_mode)
-        .start();
+        .start()?;
 
         let mem_driver = MemoryObjectDriver::new();
         for (i, (_, buf)) in files.iter().enumerate() {
@@ -1616,7 +1616,7 @@ fn composite_low_cardinality_dict_layout_passthrough_writer_roundtrip() -> Vorte
             duplicate_key_policy,
             Arc::clone(&sched),
         )?
-        .start();
+        .start()?;
         let mem_driver = MemoryObjectDriver::new();
         for (i, (_, buf)) in files.iter().enumerate() {
             mem_driver.insert(

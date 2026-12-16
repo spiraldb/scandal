@@ -35,7 +35,7 @@ impl ManifestBounds {
         if request.is_row_count() {
             return request.try_satisfy_from_zone_stats(None, self.row_count, None);
         }
-        let func = &request.func;
+        let func = request.func();
         if !(func.is::<Min>() || func.is::<Max>() || func.is::<NullCount>()) {
             return None;
         }
@@ -54,7 +54,7 @@ impl ManifestBounds {
         &'a self,
         request: &'a AggRequest,
     ) -> Option<(&'a ZoneStats, &'a DType)> {
-        let input = request.input.as_ref()?;
+        let input = request.input()?;
         let field = self.column_index(input)?;
         Some((self.columns.get(&field)?, input.dtype()))
     }

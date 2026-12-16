@@ -294,6 +294,15 @@ fn prefix_keeps_the_next_claim_until_demand_checks_its_seams() -> VortexResult<(
 
 #[test]
 fn sparse_seeks_must_prove_containment_before_retiring_gaps() {
+    let source: Arc<dyn PartitionSource> = Arc::new(InvalidTail {
+        data: leaf(&[7]),
+        wrong_lookup: true,
+    });
+    let error = Plan::sequence_window(&source, 0..1).unwrap_err();
+    assert!(
+        error.to_string().contains("invalid partition lookup"),
+        "{error}"
+    );
     for order in [ScanOrder::RowOrdered, ScanOrder::ReverseRowOrdered] {
         let input = Arc::new(Plan::Deleted {
             data: Plan::from_partition_source(Arc::new(InvalidTail {

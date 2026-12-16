@@ -48,7 +48,7 @@ fn committed_windows_allow_dynamic_selection_but_require_stable_measures() -> Vo
             AllNull.bind(AggregateEmptyOptions),
         )]),
     )
-    .with_reorderable_aggregates(|req| req.func.is::<AllNull>());
+    .with_reorderable_aggregates(|req| req.func().is::<AllNull>());
     assert!(start(request).is_err());
     let scan = start(ScanRequest::new(
         Some(predicate),
@@ -238,7 +238,7 @@ impl LazyNode for WindowedFile {
     fn exact_summary(&self, request: &AggRequest) -> Option<Scalar> {
         if self.sum.is_some() && request.is_row_count() {
             Some(Scalar::from(self.row_domain().estimated_rows()))
-        } else if request.func.is::<SumV2>() {
+        } else if request.func().is::<SumV2>() {
             self.sum.clone()
         } else {
             None

@@ -25,7 +25,7 @@ fn like_conjuncts_share_values_but_keep_each_morsels_code_order() -> VortexResul
             let (codes, _, decodes, _) =
                 TrackingLeaf::new(PrimitiveArray::from_iter(codes).into_array());
             codes_counts.push(decodes);
-            let name = Arc::new(Plan::dict(codes, Arc::clone(&values), true, ShareId(7)));
+            let name = Arc::new(Plan::dict(codes, Arc::clone(&values), ShareId(7)));
             let id =
                 TrackingLeaf::new(PrimitiveArray::from_iter([10_i64, 11, 12, 13]).into_array()).0;
             parts.push(Arc::new(Plan::Struct {

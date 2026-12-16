@@ -2,13 +2,15 @@
 //!
 //! Configure [RandomProbe::builder] or [SortedProbe::builder] and call
 //! [RandomProbeBuilder::start] or [SortedProbeBuilder::start] once.
-//! The direct open methods start immediately with default settings.
+//! Both builders and direct open methods report binding errors immediately.
+//! Direct opens use default execution settings.
 //!
 //! Both concrete probes accept input before the first step or after
 //! returning NeedInput. A [RandomProbe] takes an owned [RandomProbeWave].
 //! Its output keeps the mapping to the original requests even on misses.
 //! A [SortedProbe] takes a borrowed slice of keys. On each input request,
-//! inspect [FileCursor::seek_row_hint] for the current physical position.
+//! [SortedProbe::earliest_run_cursor] returns the smallest run-local
+//! [FileCursor::seek_row_hint]. It is not a table-wide position.
 //! [SortedProbe::seek_key_hint] is a separate borrowed key bound.
 //!
 //! Signal end of input with the probe's finish_input method, then keep

@@ -33,19 +33,19 @@ impl FastAggKind {
         if req.is_row_count() {
             return Some(Self::RowCount);
         }
-        if let Some(options) = req.func.as_opt::<Count>() {
+        if let Some(options) = req.func().as_opt::<Count>() {
             return (!(options.skip_nans && input_dtype.is_float())).then_some(Self::CountExpr);
         }
-        if req.func.is::<NullCount>() {
+        if req.func().is::<NullCount>() {
             return Some(Self::NullCount);
         }
-        if req.func.as_opt::<IntegerSum>() == Some(&SumWidth::Wrapping) {
+        if req.func().as_opt::<IntegerSum>() == Some(&SumWidth::Wrapping) {
             return Some(Self::Integer(IntegerOp::WrappingSum));
         }
         if let Some(sum) = SlotSum::classify(req, input_dtype) {
             return Some(Self::Sum(sum));
         }
-        if let Some(opts) = req.func.as_opt::<Min>() {
+        if let Some(opts) = req.func().as_opt::<Min>() {
             return match input_dtype {
                 DType::Primitive(p, _) if p.is_int() => Some(Self::Integer(IntegerOp::Min)),
                 DType::Primitive(PType::F32 | PType::F64, _) => Some(Self::MinF64 {
@@ -54,7 +54,7 @@ impl FastAggKind {
                 _ => None,
             };
         }
-        if let Some(opts) = req.func.as_opt::<Max>() {
+        if let Some(opts) = req.func().as_opt::<Max>() {
             return match input_dtype {
                 DType::Primitive(p, _) if p.is_int() => Some(Self::Integer(IntegerOp::Max)),
                 DType::Primitive(PType::F32 | PType::F64, _) => Some(Self::MaxF64 {
@@ -63,7 +63,7 @@ impl FastAggKind {
                 _ => None,
             };
         }
-        if let Some(opts) = req.func.as_opt::<TotalOrderFloatExtremum>() {
+        if let Some(opts) = req.func().as_opt::<TotalOrderFloatExtremum>() {
             return match input_dtype {
                 // Widening a signaling f32 NaN can change its total order.
                 DType::Primitive(PType::F64, _) if !opts.is_f32 => Some(if opts.is_max {

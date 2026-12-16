@@ -12,7 +12,7 @@ use crate::plan::{
     DeleteSource, PartitionSequence, Plan, RowSet, RowSpan, SelectedPartition, ZoneSource,
 };
 
-use super::{ChunkDesc, ChunkRequest, RandomProbeWave, ResolvedWave, RowCoordinates};
+use super::{ChunkDesc, ChunkRequest, RandomProbeWave, ResolvedWave, RowAddress};
 
 #[derive(Debug)]
 struct ResolvedSpan {
@@ -242,16 +242,16 @@ impl FileEntry {
 }
 
 impl FileEntry {
-    fn file_address(files: &[Self], total_rows: u64, addr: RowCoordinates) -> Option<(usize, u64)> {
+    fn file_address(files: &[Self], total_rows: u64, addr: RowAddress) -> Option<(usize, u64)> {
         match addr {
-            RowCoordinates::File {
+            RowAddress::File {
                 file_index,
                 row_in_file,
             } => {
                 let index = usize::try_from(file_index).ok()?;
                 (row_in_file < files.get(index)?.row_count).then_some((index, row_in_file))
             }
-            RowCoordinates::Global { row_in_table } => {
+            RowAddress::Global { row_in_table } => {
                 if row_in_table >= total_rows {
                     return None;
                 }
@@ -280,7 +280,7 @@ impl FileEntry {
         let wave_len = addresses.len();
         let mut by_file: FxHashMap<usize, Vec<(u64, u32)>> = FxHashMap::default();
         for (index, address) in (0..=u32::MAX).zip(addresses) {
-            if let Some((file, row)) = Self::file_address(files, total_rows, address.into()) {
+            if let Some((file, row)) = Self::file_address(files, total_rows, address) {
                 by_file.entry(file).or_default().push((row, index));
             }
         }

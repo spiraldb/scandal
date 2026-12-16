@@ -124,7 +124,9 @@ impl LazyNode for SummaryFile {
     }
 
     fn exact_summary(&self, req: &AggRequest) -> Option<Scalar> {
-        req.func.is::<SummaryTotal>().then(|| Scalar::from(self.1))
+        req.func()
+            .is::<SummaryTotal>()
+            .then(|| Scalar::from(self.1))
     }
 
     fn expand<'a>(

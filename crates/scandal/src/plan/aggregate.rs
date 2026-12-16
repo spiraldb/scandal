@@ -23,12 +23,24 @@ use vortex_error::{VortexResult, vortex_bail};
 pub struct AggRequest {
     /// `None` for row-count (`COUNT(*)` — 0-I/O fast path);
     /// `Some(BoundExpression)` for column or arbitrary scalar-expression aggregates (e.g. `a * (1 - b)`).
-    pub input: Option<BoundExpression>,
+    input: Option<BoundExpression>,
     /// Any Vortex built-in or host custom `AggregateFnVTable`.
-    pub func: AggregateFnRef,
+    func: AggregateFnRef,
 }
 
 impl AggRequest {
+    /// The bound expression, absent only for COUNT(*).
+    #[must_use]
+    pub const fn input(&self) -> Option<&BoundExpression> {
+        self.input.as_ref()
+    }
+
+    /// The bound aggregate, including Count for COUNT(*).
+    #[must_use]
+    pub const fn func(&self) -> &AggregateFnRef {
+        &self.func
+    }
+
     /// Constructs a 0-I/O `COUNT(*)` row-count aggregate request.
     #[must_use]
     pub fn row_count() -> Self {
@@ -44,6 +56,7 @@ impl AggRequest {
         path: &FieldPath,
         func: AggregateFnRef,
     ) -> VortexResult<Self> {
+        crate::plan::ColumnSelection::from_paths([path.clone()]).bind(root_dtype)?;
         let mut expr = BoundExpression::new_root(root_dtype.clone());
         for part in path.parts() {
             let Field::Name(name) = part else {
@@ -199,10 +212,7 @@ impl AggRequest {
         col_dtype: Option<&DType>,
     ) -> Option<Scalar> {
         if self.input.is_none() {
-            return self
-                .func
-                .is::<Count>()
-                .then(|| Scalar::primitive(zone_rows, Nullability::NonNullable));
+            return Some(Scalar::primitive(zone_rows, Nullability::NonNullable));
         }
         let _ = self.pure_field_path()?;
         let st = stats?;

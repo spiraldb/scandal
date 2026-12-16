@@ -270,7 +270,7 @@ fn run_sorted_probe_batches<K: ProbeKey>(
             }
             SortedProbeProgress::NeedInput => {
                 assert!(!finished, "requested more keys after finish_input");
-                seek_row_hints.push(sorted_probe.cursor().seek_row_hint);
+                seek_row_hints.push(sorted_probe.earliest_run_cursor().seek_row_hint);
                 if batch_idx < key_batches.len() {
                     sorted_probe.push_input(&key_batches[batch_idx])?;
                     batch_idx += 1;
@@ -389,7 +389,7 @@ fn sorted_probe_vortex_integers_selectivities_and_dups() -> VortexResult<()> {
             SortedProbeOrderMode::KeyOrdered,
             Arc::clone(&scheduler),
         )?
-        .start();
+        .start()?;
 
         let (batches, probe_io, seek_row_hints) =
             run_sorted_probe_batches(&mut sorted_probe, &key_batches, &file_bytes)?;
@@ -500,9 +500,9 @@ fn vortex_sorted_nan_tail_matches_probe_without_evidence() -> VortexResult<()> {
             // A missing final zone must disable the optimization for the entire run.
             spec.row_count += spec.zone_len;
             assert!(VortexKeySpans::decode_spec::<f64>(&spec, handle, order)?.is_none());
-            SortedProbe::builder_vortex(file, key, proj, order, mode, scheduler)?.start()
+            SortedProbe::builder_vortex(file, key, proj, order, mode, scheduler)?.start()?
         } else {
-            SortedProbe::open(file.plan_on(&scheduler)?, key, proj, order, mode, scheduler)
+            SortedProbe::open(file.plan_on(&scheduler)?, key, proj, order, mode, scheduler)?
         };
         let (batches, _, _) = run_sorted_probe_batches(&mut probe, &[vec![f64::NAN]], &bytes)?;
         let mut ids = Vec::new();
@@ -571,7 +571,7 @@ fn sorted_probe_vortex_alp_floats_minus_zero_and_outlier_patches() -> VortexResu
         SortedProbeOrderMode::KeyOrdered,
         Arc::clone(&scheduler),
     )?
-    .start();
+    .start()?;
 
     let (batches, probe_io, _) = run_sorted_probe_batches(
         &mut sorted_probe,
@@ -706,7 +706,7 @@ fn sorted_probe_vortex_fsst_strings_sparse_and_dense() -> VortexResult<()> {
             SortedProbeOrderMode::KeyOrdered,
             Arc::clone(&scheduler),
         )?
-        .start();
+        .start()?;
 
         let (out_batches, probe_io, _) =
             run_sorted_probe_batches(&mut sorted_probe, &batches_in, &file_bytes)?;
@@ -864,7 +864,7 @@ fn sorted_probe_key_ordered_overlapping_multi_file_runs() -> VortexResult<()> {
         Arc::clone(&scheduler),
     )
     .with_max_wave_keys(3)
-    .start();
+    .start()?;
 
     let probe_keys = vec![20_i64, 50, 80, 110, 8_000, 8_030];
     sorted_probe.push_input(&probe_keys[..3])?;
@@ -971,7 +971,7 @@ fn sorted_probe_vortex_dict_runend_and_descending_sort_order() -> VortexResult<(
         SortedProbeOrderMode::KeyOrdered,
         Arc::clone(&sched_d),
     )?
-    .start();
+    .start()?;
     let target_buckets = vec![
         "tier_005_bucket".to_owned(),
         "tier_005_bucket".to_owned(),
@@ -1042,7 +1042,7 @@ fn sorted_probe_vortex_dict_runend_and_descending_sort_order() -> VortexResult<(
         Arc::clone(&sched_r),
     )
     .with_zone_spans(desc_spans)
-    .start();
+    .start()?;
 
     // Descending probe stream (`4500 > 4200 > 300`)!
     let desc_probe = vec![4_500_i64, 4_500, 300];
@@ -1089,7 +1089,7 @@ fn sorted_probe_vortex_dict_runend_and_descending_sort_order() -> VortexResult<(
         SortedProbeOrderMode::KeyOrdered,
         Arc::clone(&sched_dz),
     )?
-    .start();
+    .start()?;
     let (batches_dz, _, _) =
         run_sorted_probe_batches(&mut descending_probe, &[desc_probe], &desc_zoned_bytes)?;
     let mut got_dz_ords = Vec::new();
@@ -1182,7 +1182,7 @@ fn sorted_probe_composite_vortex_row_zone_gallop_and_anti_join() -> VortexResult
         SortedProbeOrderMode::KeyOrdered,
         Arc::clone(&sched),
     )?
-    .start();
+    .start()?;
     let (batches, _, _) =
         run_sorted_probe_batches(&mut sorted_probe, &[probe_keys.clone()], &bytes)?;
     let mut got_payloads = Vec::new();
@@ -1209,7 +1209,7 @@ fn sorted_probe_composite_vortex_row_zone_gallop_and_anti_join() -> VortexResult
         Arc::clone(&sched_ex),
     )?
     .with_match_mode(MatchMode::Exclude)
-    .start();
+    .start()?;
     let (ex_batches, _, _) = run_sorted_probe_batches(&mut exclude_probe, &[probe_keys], &bytes)?;
     let total_ex_rows: usize = ex_batches.iter().map(ArrayRef::len).sum();
     assert_eq!(total_ex_rows, 510);
@@ -1264,7 +1264,7 @@ fn sorted_u32_falls_back_for_encoded_leaves() -> VortexResult<()> {
             SortOrder::ascending_sql(),
             SortedProbeOrderMode::KeyOrdered,
             scheduler,
-        );
+        )?;
         let (batches, _, _) =
             run_sorted_probe_batches(&mut join, &[vec![4u32, 5, u32::MAX]], &bytes)?;
         let mut tags = Vec::new();

@@ -666,12 +666,12 @@ fn narrow_emit_to_struct_field(
                 let mut child_measures = Vec::new();
                 let mut needs_projection = false;
                 for (slot, req) in measures.iter().enumerate() {
-                    let Some(input) = &req.input else { continue };
+                    let Some(input) = req.input() else { continue };
                     if let Some(narrowed) =
                         narrow_expr_to_struct_field(input, field_name, field_dtype)
                     {
                         slots.push(slot);
-                        child_measures.push(AggRequest::expr(narrowed, req.func.clone()));
+                        child_measures.push(AggRequest::expr(narrowed, req.func().clone()));
                     } else {
                         let mut inputs = Vec::new();
                         collect_struct_field_projections(
@@ -698,7 +698,7 @@ fn narrow_emit_to_struct_field(
             let mut exprs = Vec::new();
             for input in keys
                 .iter()
-                .chain(measures.iter().filter_map(|req| req.input.as_ref()))
+                .chain(measures.iter().filter_map(|req| req.input()))
             {
                 collect_struct_field_projections(input, field_name, field_dtype, &mut exprs);
             }
@@ -911,10 +911,7 @@ fn narrow_emit_to_list_elements(
             // Element values cannot supply the identity or multiplicity of a parent group.
             if !keys.is_empty() || !can_push_agg {
                 let mut exprs = Vec::new();
-                for input in keys
-                    .iter()
-                    .chain(reqs.iter().filter_map(|req| req.input.as_ref()))
-                {
+                for input in keys.iter().chain(reqs.iter().filter_map(|req| req.input())) {
                     collect_list_element_projections(input, elem_dtype, &mut exprs);
                 }
                 return pack_expressions(exprs).map(Emit::Project);
@@ -923,9 +920,9 @@ fn narrow_emit_to_list_elements(
             let mut fallback_exprs = Vec::new();
             let mut has_non_pushable_ref = false;
             for (slot, req) in reqs.iter().enumerate() {
-                if let Some(input) = &req.input {
+                if let Some(input) = req.input() {
                     if let Some(nr) = narrow_agg_to_list_elements(req, elem_dtype) {
-                        if let Some(nr_in) = &nr.input {
+                        if let Some(nr_in) = nr.input() {
                             push_unique(&mut fallback_exprs, nr_in.clone());
                         }
                         slots.push(slot);
@@ -998,12 +995,12 @@ fn collect_list_element_projections(
 }
 
 fn narrow_agg_to_list_elements(req: &AggRequest, elem_dtype: &DType) -> Option<AggRequest> {
-    let input = req.input.as_ref()?;
+    let input = req.input()?;
     // Accept only an explicit list reduction. Type compatibility alone
     // cannot turn a function of lists into a function of elements.
     if input.as_opt::<ListSum>().is_some()
         && input.children().len() == 1
-        && (req.func.is::<Sum>() || req.func.is::<SumV2>())
+        && (req.func().is::<Sum>() || req.func().is::<SumV2>())
     {
         let list_child = input.child(0);
         let elem_input = if list_child.is_root() {
@@ -1011,8 +1008,8 @@ fn narrow_agg_to_list_elements(req: &AggRequest, elem_dtype: &DType) -> Option<A
         } else {
             unwrap_list_transform_on_root(list_child, elem_dtype)
         }?;
-        if req.func.return_dtype(elem_input.dtype()).is_some() {
-            return Some(AggRequest::expr(elem_input, req.func.clone()));
+        if req.func().return_dtype(elem_input.dtype()).is_some() {
+            return Some(AggRequest::expr(elem_input, req.func().clone()));
         }
     }
     None
@@ -1220,7 +1217,7 @@ mod tests {
         let values = Arc::new(Plan::Leaf(Arc::new(StubLeaf(DType::Utf8(
             Nullability::NonNullable,
         )))));
-        let dict = Plan::dict(codes, values, false, ShareId(7));
+        let dict = Plan::dict(codes, values, ShareId(7));
         assert_eq!(dict.dtype(), &DType::Utf8(Nullability::Nullable));
     }
 }

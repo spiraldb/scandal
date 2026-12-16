@@ -36,7 +36,7 @@ The `probe` and `merge` features gate the two corresponding modules. DataFusion 
 
 A dynamic scan predicate can tighten during execution. The worker never waits for the next generation. A sorted probe has a different dependency. Until the next input arrives or the caller closes the stream, a trailing equal-key run may grow. Both probes express input dependencies with `NeedInput`.
 
-For distributed work, `Scan::splitter(plan, n)` returns a `SplitterBuilder`. Supply the host request with `with_request` and call `start()` to freeze the configuration. The splitter manages its own snapshot, returns `SplitterProgress::Blocked(waiter)` while waiting and produces independently executable plans in `Done(splits)`. `ExpansionDepth` determines how far to open lazy inputs. A split can contain many pending subtrees. A terminal morsel can produce zero or many output batches.
+For distributed work, `Scan::splitter(plan, n)` returns a `SplitterBuilder`. Supply the host request with `with_request` and call `start()?` to validate the physical extent and bind file-relative deletes. The first `step()?` captures dynamic predicates for the entire split operation. The splitter returns `SplitterProgress::Blocked(waiter)` while waiting and produces independently executable plans in `Done(splits)`. `ExpansionDepth` determines how far to open lazy inputs. Discovery starts from one root segment. Virtual sequences can yield windows without opening each child. `SplitterStats::segments_pruned` counts physical segments eliminated in full. A split can contain many pending subtrees. A terminal morsel can produce zero or many output batches.
 
 ---
 
@@ -181,7 +181,7 @@ when a child is pruned.
 **Addresses.** Keep original physical positions across pruning and deletes.
 A `FieldOrdinal` is a zero-based position in the current schema. Iceberg field IDs and other persistent identifiers stay in their format adapters. Use `ColumnSelection::may_contain` for a conservative answer without the schema and `contains_field` for a schema-aware check. Host projections reject invalid ordinals before deriving masks. During lazy expansion, `requires_exact_schema()` tells a format when even undemanded columns must keep their declared types.
 
-Queries that require row addresses must preserve positions. Requests for row addresses, projections that need `row_idx` and scans in `ScanOrder::RowOrdered` or `ScanOrder::ReverseRowOrdered` require exact root boundaries at binding. `Unordered` and `PerWorker` alone allow estimated extents. Request-level deletes require a lazy file root and, for a reusable layout, a single file. The core validates
+Queries that require row addresses must preserve positions. Requests for row addresses, projections that need `row_idx` and scans in `ScanOrder::RowOrdered` or `ScanOrder::ReverseRowOrdered` require exact root boundaries at binding. `Unordered` allows estimated extents. The default `TraversalPolicy::Adaptive` uses legal zone and subtree rankings. Set `ScanBuilder::with_traversal_policy(TraversalPolicy::Unranked)` to ignore rankings while retaining unordered delivery and eligibility for streamed partials. Request-level deletes require a lazy file root and, for a reusable layout, a single file. The core validates
 the extent of each part and checks that sparse locators cover all requested
 ordinals. A format that cannot map file-relative deletes must return an error.
 See the [mapping tests](../crates/scandal/src/format/parts/tests.rs).
@@ -309,8 +309,9 @@ loop {
 
 Input can arrive before the first step. `finish_input()` rejects later submissions. Keep stepping through pending output until `Done`.
 
-- `RandomProbe` accepts owned waves. `RowAddress::new(file_index, row_in_file)` and `RowAddress::global(row_in_table)` name different physical coordinates. Preserve `RandomProbeBatch.request_indices`, including duplicates, the `found` mask and `wave_len` even on all misses. The C adapter returns on `NeedInput` to keep the handle reusable. Top-K hydration closes input after one wave and requires its expected result before exhaustion.
-- `SortedProbe<K>` accepts `&[K]`. At `NeedInput`, read `probe.cursor().seek_row_hint` for the minimum physical row hint across runs. `probe.seek_key_hint()` borrows a separate key bound. Closing input releases a held equal-key run. An anti-join can still emit an unmatched tail.
+- Probe and merge builders bind declared schemas in `start()?` before returning an operator. Invalid layouts and selections fail at binding. Deferred metadata and I/O errors still surface during execution.
+- `RandomProbe` accepts owned waves. `RowAddress::file(file_index, row_in_file)` and `RowAddress::global(row_in_table)` name different physical coordinates. Preserve `RandomProbeBatch.request_indices`, including duplicates, the `found` mask and `wave_len` even on all misses. The C adapter returns on `NeedInput` to keep the handle reusable. Top-K hydration closes input after one wave and requires its expected result before exhaustion.
+- `SortedProbe<K>` accepts `&[K]`. At `NeedInput`, read `probe.earliest_run_cursor().seek_row_hint` for the minimum physical row hint across runs. `probe.seek_key_hint()` borrows a separate key bound. Closing input releases a held equal-key run. An anti-join can still emit an unmatched tail.
 
 **Merge.** Open sorted inputs with `scandal::operator::merge::Merge::open_runs`. Match `MergeProgress` from `step`. A zone range precedes deletion or payload compaction. The Vortex writer samples scheduler and budget epochs before draining reads and services those wake sources alongside the operator waiter. Sink backpressure and late failures still matter after earlier zones were copied.
 
@@ -396,7 +397,7 @@ With scalar `start()`, collect each worker’s state once after completion. Merg
 For scalar output, `AccumulatorSet` maintains an `AccumulatorSlot` per measure. A worker adds row counts, accumulates decoded values or merges compatible partials. The aggregate’s empty, overflow, NaN and ordering semantics must all match. `AggregatePartialPolicy` tracks stability and `PartialMergeStrategy`. Ordered reduction uses one owner. `Emit::grouped_aggregate` can emit a key more than once across batches. Merge corresponding partials before finalizing.
 
 - **`SortedProbe` Protocol & Compressed Probing**:
-  - `SortedProbe::push_input` accepts a borrowed slice of sorted keys. The key stream holds the last equal-key run across input boundaries until a larger key or `finish_input` closes it. At `NeedInput`, read `cursor().seek_row_hint` for a physical position and `seek_key_hint()` for a key bound. Each file cursor survives input boundaries.
+  - `SortedProbe::push_input` accepts a borrowed slice of sorted keys. The key stream holds the last equal-key run across input boundaries until a larger key or `finish_input` closes it. At `NeedInput`, read `earliest_run_cursor().seek_row_hint` for a physical position and `seek_key_hint()` for a key bound. Each file cursor survives input boundaries.
   - Explicit `SortOrder { direction, nulls, null_eq, nan_eq }` + null-only zone handling; **`ALP`** excludes patch indices + probes patches on `±0.0` (`ALP` stores `-0.0` in patches!); **`FoR`** clamps keys before subtraction to prevent underflow; **`FSST`** is *not* order-preserving (sparse scalar decode or dense L1 decode to `VarBinView`); **`Dict`/`RunEnd`/`BitPacked`** probe encoded representations directly.
 
 ---

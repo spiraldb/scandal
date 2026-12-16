@@ -190,9 +190,10 @@ impl FieldBatches {
             {
                 continue;
             }
-            batch
-                .requests
-                .push(AggRequest::root(batch.dtype.clone(), request.func.clone()));
+            batch.requests.push(AggRequest::root(
+                batch.dtype.clone(),
+                request.func().clone(),
+            ));
             batch.slots.push(slot);
         }
         batches.retain(|batch| !batch.requests.is_empty());

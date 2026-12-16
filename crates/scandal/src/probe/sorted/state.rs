@@ -4,7 +4,6 @@
 use vortex_array::ArrayRef;
 
 use crate::operator::ComputeWork;
-use crate::scan::ScanOrder;
 use crate::sync::Waiter;
 
 /// Row selection semantics for [`super::SortedProbe`].
@@ -30,17 +29,6 @@ pub enum SortedProbeOrderMode {
     KeyOrdered,
 }
 
-impl From<ScanOrder> for SortedProbeOrderMode {
-    fn from(mode: ScanOrder) -> Self {
-        match mode {
-            ScanOrder::Unordered => Self::Unordered,
-            ScanOrder::PerWorker | ScanOrder::RowOrdered | ScanOrder::ReverseRowOrdered => {
-                Self::KeyOrdered
-            }
-        }
-    }
-}
-
 /// Explicit state machine for [`super::SortedProbe`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum SortedProbeState {
@@ -63,7 +51,7 @@ pub enum SortedProbeProgress {
     Batch(ArrayRef),
     /// Service queued I/O and resume on another turn. No external wake is promised.
     Yield,
-    /// Read `probe.cursor().seek_row_hint` before supplying more keys or finishing input.
+    /// Read `probe.earliest_run_cursor().seek_row_hint` before supplying more keys or finishing input.
     NeedInput,
     /// Service I/O and wake on progress. Retry if the waiter already advanced.
     Blocked(Waiter),

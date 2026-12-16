@@ -1,4 +1,6 @@
+mod binding;
 use crate::plan::ScalarFnVTableExt;
+pub use binding::BoundProjection;
 use std::sync::Arc;
 use vortex_array::dtype::{
     DType, Field, FieldMask, FieldNames, FieldPath, FieldPathSet, StructFields,
@@ -251,7 +253,8 @@ impl ColumnSelection {
     /// Creates a `ColumnSelection` from explicit [`FieldMask`]s (supporting arbitrary-depth nested paths).
     #[must_use]
     pub fn from_masks(masks: Vec<FieldMask>) -> Self {
-        if masks.iter().any(FieldMask::matches_all) {
+        // Keep every explicit path until binding has checked it, even beside a wildcard.
+        if matches!(&masks[..], [mask] if mask.matches_all()) {
             Self(ColumnSelectionKind::All)
         } else {
             Self(ColumnSelectionKind::Masks(masks))
@@ -289,7 +292,8 @@ impl ColumnSelection {
         }
     }
 
-    /// Resolves this selector into a `Vec<FieldMask>` against `dtype` in $O(K)$.
+    /// Conservative physical demand. A subtree may lack an ordinal from a
+    /// wider schema. Bind explicit host projections with [Self::bind] first.
     #[must_use]
     pub fn to_field_masks(&self, dtype: &DType) -> Vec<FieldMask> {
         match &self.0 {
@@ -377,6 +381,7 @@ impl From<FieldPathSet> for ColumnSelection {
 
 impl FieldOrdinal {
     pub(crate) fn bind_input(self, root_dtype: &DType) -> VortexResult<BoundExpression> {
+        FieldMaskOps::check_names(root_dtype)?;
         match root_dtype {
             DType::Struct(sf, _) => {
                 let Some(name) = sf.field_name(self.0) else {

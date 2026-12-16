@@ -9,7 +9,9 @@ use crate::kernel::{
 };
 use crate::morsel::CanonicalSlots;
 use crate::plan::{ColumnSelection, FieldOrdinal, KeySlice, Plan, RowSet};
-use crate::probe::projection::{ProjectionBatch, ProjectionId, ReadyProjection, logical_keys};
+use crate::probe::projection::{
+    ProbeOutput, ProjectionBatch, ProjectionId, ReadyProjection, logical_keys,
+};
 use crate::probe::sorted::wave_keys::WaveKeys;
 
 use super::{ChunkProbeTask, MatchMode, MatchedChunk, SortedFileState, SortedPayloadProjection};
@@ -63,7 +65,7 @@ impl<K: ProbeKey> SortedRuns<K> {
                     continue;
                 }
                 let rows = RowSet::from_range(0..chunk.row_count());
-                let projection_id = wave.bind(chunk_plan, rows, &mask)?;
+                let projection_id = wave.bind_keys(chunk_plan, rows, &mask)?;
                 tasks.push(ChunkProbeTask {
                     projection_id,
                     file_idx,
@@ -82,7 +84,7 @@ impl<K: ProbeKey> SortedRuns<K> {
         tasks: Vec<ChunkProbeTask>,
         mut wave: ReadyProjection,
         keys: SortedKeys,
-        columns: &ColumnSelection,
+        output: &ProbeOutput,
         mode: MatchMode,
         ordered: bool,
         stream_done: bool,
@@ -165,17 +167,18 @@ impl<K: ProbeKey> SortedRuns<K> {
             && matches
                 .first()
                 .is_some_and(|first| matches.iter().any(|m| m.file_idx != first.file_idx));
-        let separate_keys = order_keys
-            .then(|| keys.mask())
-            .filter(|mask| !columns.is_all() && mask != columns);
+        let key_mask = order_keys.then(|| keys.mask());
         let mut payload = ProjectionBatch::default();
         let mut projections = Vec::with_capacity(matches.len());
         for m in matches {
             let plan = &self.files[m.file_idx].chunks()[m.chunk_idx].plan;
-            let separate = separate_keys.as_ref().map(|mask| (mask, m.matched.clone()));
-            let projection_id = payload.bind(plan, m.matched, columns)?;
+            let separate = key_mask
+                .as_ref()
+                .filter(|mask| !output.covers_keys(plan, mask))
+                .map(|mask| (mask, m.matched.clone()));
+            let projection_id = payload.bind_output(plan, m.matched, output)?;
             let order_key = if let Some((mask, rows)) = separate {
-                Some(payload.bind(plan, rows, mask)?)
+                Some(payload.bind_keys(plan, rows, mask)?)
             } else {
                 order_keys.then_some(projection_id)
             };
@@ -208,12 +211,13 @@ impl SortedKeys {
         &self,
         matches: Vec<SortedPayloadProjection>,
         mut wave: ReadyProjection,
+        output: &ProbeOutput,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
         let mut keys = Vec::with_capacity(matches.len());
         let mut batches = Vec::with_capacity(matches.len());
         for m in matches {
-            let payload = wave.decode(m.projection_id, &self.canonical_slots, ctx)?;
+            let payload = output.decode(&mut wave, m.projection_id, &self.canonical_slots, ctx)?;
             let key_batch = match m.order_key {
                 Some(key) if key != m.projection_id => {
                     wave.decode(key, &self.canonical_slots, ctx)?
@@ -230,8 +234,7 @@ impl SortedKeys {
             self.order,
             ctx,
         )?;
-        let dtype = batches[0].dtype().clone();
-        let sorted = ChunkedArray::try_new(batches, dtype)?
+        let sorted = ChunkedArray::try_new(batches, output.dtype.clone())?
             .into_array()
             .take(PrimitiveArray::from_iter(indices).into_array())?
             .execute::<Canonical>(ctx)?

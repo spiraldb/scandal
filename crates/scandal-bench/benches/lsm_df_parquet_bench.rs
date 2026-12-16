@@ -1209,7 +1209,7 @@ async fn bench_scandal_vortex_passthrough(
                     Arc::clone(&scheduler),
                 )?
                 .with_payload_combine_mode(PayloadCombineMode::SumNumeric)
-                .start();
+                .start()?;
                 writer
                     .compact(&mut merge, &driver, out_file)
                     .await?
@@ -1224,7 +1224,7 @@ async fn bench_scandal_vortex_passthrough(
                     Arc::clone(&scheduler),
                 )?
                 .with_payload_combine_mode(PayloadCombineMode::SumNumeric)
-                .start();
+                .start()?;
                 writer
                     .compact(&mut merge, &driver, out_file)
                     .await?

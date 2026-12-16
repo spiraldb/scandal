@@ -431,7 +431,6 @@ impl WindowedPlan {
             } => Arc::new(Plan::dict(
                 Self::slice(codes, clamped)?,
                 Arc::clone(values),
-                false,
                 *share_id,
             )),
             Plan::Zoned { data, zones } => {
@@ -864,7 +863,7 @@ mod tests {
             Scalar::utf8("AIR", Nullability::NonNullable),
             4,
         ))));
-        let dict_plan = Arc::new(Plan::dict(codes_leaf, cached_vals, true, ShareId(1)));
+        let dict_plan = Arc::new(Plan::dict(codes_leaf, cached_vals, ShareId(1)));
         let zoned_plan = ConstantEvidenceSource::wrap(dict_plan, []);
         let deleted_plan = Arc::new(Plan::Deleted {
             data: zoned_plan,

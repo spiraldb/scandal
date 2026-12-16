@@ -10,12 +10,15 @@ use rustc_hash::FxHashSet;
 use vortex_array::arrays::StructArray;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::builtins::ArrayBuiltins;
+use vortex_array::dtype::{DType, FieldNames, Nullability, StructFields};
 use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use crate::io::{IoRequest, IoScope, IoSession};
 use crate::morsel::CanonicalSlots;
-use crate::plan::{ColumnSelection, FieldMask, FieldOrdinal, LeafNode, Plan, ReadBuffers, RowSet};
+use crate::plan::{
+    ColumnSelection, FieldMask, FieldMaskOps, FieldOrdinal, LeafNode, Plan, ReadBuffers, RowSet,
+};
 use crate::scan::compute::{DecodeCache, DecodeInputCollector, PendingAsyncLeaf, PlanPath};
 use crate::sync::Waiter;
 
@@ -24,11 +27,79 @@ use super::ProbeCache;
 use super::reads::Reads;
 use super::search::Search;
 
+/// All runs must produce the same named fields, in order, with identical
+/// types. A run can differ in any field the caller did not request.
+#[derive(Debug)]
+pub(super) struct ProbeOutput {
+    pub(super) dtype: DType,
+    masks: Arc<[FieldMask]>,
+}
+
+impl ProbeOutput {
+    pub(super) fn bind<'a>(
+        selection: &ColumnSelection,
+        mut roots: impl Iterator<Item = &'a DType>,
+    ) -> VortexResult<Arc<Self>> {
+        let Some(first) = roots.next() else {
+            // No file supplies a schema. Preserve the empty-table miss shape.
+            return Ok(Arc::new(Self {
+                dtype: DType::Struct(
+                    StructFields::new(FieldNames::default(), Vec::new()),
+                    Nullability::NonNullable,
+                ),
+                masks: Arc::default(),
+            }));
+        };
+        let bound = selection.bind(first)?;
+        let dtype = FieldMaskOps::project_dtype(first, bound.masks());
+        for (index, root) in roots.enumerate() {
+            let next = selection.bind(root)?;
+            let actual = FieldMaskOps::project_dtype(root, next.masks());
+            if actual != dtype {
+                vortex_bail!(
+                    "incompatible probe output for run {}: expected {dtype}, got {actual}",
+                    index + 1
+                );
+            }
+        }
+        Ok(Arc::new(Self {
+            dtype,
+            masks: Arc::from(bound.masks()),
+        }))
+    }
+
+    /// Check each payload before scattering, ordering or publishing it. A key
+    /// lookup may legitimately decode a different projection of the same plan.
+    pub(super) fn decode(
+        &self,
+        wave: &mut ReadyProjection,
+        id: ProjectionId,
+        slots: &CanonicalSlots,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef> {
+        let array = wave.decode(id, slots, ctx)?;
+        if array.dtype() != &self.dtype {
+            vortex_bail!(
+                "decoded probe payload differs from bound output: expected {}, got {}",
+                self.dtype,
+                array.dtype()
+            );
+        }
+        Ok(array)
+    }
+
+    /// Ordering may reuse a complete projected key, never a partial child.
+    pub(super) fn covers_keys(&self, plan: &Plan, keys: &ColumnSelection) -> bool {
+        matches!(self.masks.as_ref(), [FieldMask::All])
+            || self.masks.as_ref() == keys.to_field_masks(plan.dtype()).as_slice()
+    }
+}
+
 #[derive(Debug)]
 struct ProbeSelection {
     plan: Arc<Plan>,
     rows: RowSet,
-    masks: Vec<FieldMask>,
+    masks: Arc<[FieldMask]>,
     decode: Option<Box<ProjectionDecode>>,
 }
 
@@ -109,23 +180,34 @@ impl ProjectionBatch {
         }
     }
 
-    pub(super) fn bind(
+    pub(super) fn bind_keys(
         &mut self,
         plan: &Arc<Plan>,
         rows: RowSet,
-        cols: &ColumnSelection,
+        keys: &ColumnSelection,
+    ) -> VortexResult<ProjectionId> {
+        self.bind(plan, rows, keys.to_field_masks(plan.dtype()).into())
+    }
+
+    pub(super) fn bind_output(
+        &mut self,
+        plan: &Arc<Plan>,
+        rows: RowSet,
+        output: &ProbeOutput,
+    ) -> VortexResult<ProjectionId> {
+        self.bind(plan, rows, Arc::clone(&output.masks))
+    }
+
+    fn bind(
+        &mut self,
+        plan: &Arc<Plan>,
+        rows: RowSet,
+        masks: Arc<[FieldMask]>,
     ) -> VortexResult<ProjectionId> {
         let mut selection = ProbeSelection {
             plan: Arc::clone(plan),
             rows,
-            masks: {
-                let masks = cols.to_field_masks(plan.dtype());
-                if masks.is_empty() && !plan.dtype().is_struct() {
-                    vec![FieldMask::All]
-                } else {
-                    masks
-                }
-            },
+            masks,
             decode: None,
         };
         let index = self.selections.len();

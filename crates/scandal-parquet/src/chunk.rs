@@ -1287,7 +1287,6 @@ impl ParquetRowGroupFieldSource {
                     return Ok(Arc::new(Plan::dict(
                         Arc::new(Plan::Leaf(Arc::new(codes_leaf))),
                         cached.values_plan,
-                        false,
                         cached.share_id,
                     )));
                 }

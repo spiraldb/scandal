@@ -328,8 +328,8 @@ impl VortexLayoutLowerer for CustomZoneSummaryLowerer {
                     keys,
                     measures: reqs,
                 }) if keys.is_empty() && reqs.len() == 1 => {
-                    reqs[0].input.as_ref().is_some_and(BoundExpression::is_root)
-                        && (reqs[0].func.is::<Sum>() || reqs[0].func.is::<SumV2>())
+                    reqs[0].input().is_some_and(BoundExpression::is_root)
+                        && (reqs[0].func().is::<Sum>() || reqs[0].func().is::<SumV2>())
                 }
                 _ => false,
             };

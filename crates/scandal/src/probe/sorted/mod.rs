@@ -215,7 +215,7 @@ mod tests {
             Arc::clone(&scheduler),
         )
         .with_max_wave_keys(1)
-        .start();
+        .start()?;
         probe.push_input(&[1_i64, 2, 3])?;
         let SortedProbeProgress::Blocked(waiter) = probe.step_inline()? else {
             panic!("first key wave needs its page");
@@ -249,13 +249,14 @@ mod tests {
             dtype,
             vec![5, 10, 15, 20, 25, 30, 35],
         ))));
-        let mut sorted_probe: SortedProbe<i64> = SortedProbe::new(plan);
+        let mut sorted_probe: SortedProbe<i64> =
+            SortedProbe::new(plan).expect("valid sorted probe");
 
         assert!(matches!(
             sorted_probe.step_inline().expect("step"),
             SortedProbeProgress::NeedInput
         ));
-        assert_eq!(sorted_probe.cursor().seek_row_hint, 0);
+        assert_eq!(sorted_probe.earliest_run_cursor().seek_row_hint, 0);
         sorted_probe.push_input(&[10, 10, 20]).expect("push");
         sorted_probe.push_input(&[20, 30]).expect("push");
         sorted_probe.finish_input();
@@ -359,7 +360,7 @@ mod tests {
         .with_match_mode(MatchMode::Exclude)
         .with_zone_spans(spans.clone())
         .with_max_wave_keys(2)
-        .start();
+        .start()?;
         assert_eq!(probe.match_mode(), MatchMode::Exclude);
 
         let mut emitted = Vec::new();
@@ -412,7 +413,7 @@ mod tests {
         )
         .with_match_mode(MatchMode::Exclude)
         .with_zone_spans(spans)
-        .start();
+        .start()?;
         empty_probe.finish_input();
         let all_batches = drive_probe(&mut empty_probe, &scheduler, &driver)?;
         let total_rows: usize = all_batches.iter().map(ArrayRef::len).sum();
@@ -476,7 +477,7 @@ mod tests {
             SortOrder::ascending_sql(),
             SortedProbeOrderMode::KeyOrdered,
             Arc::clone(&scheduler),
-        );
+        )?;
         probe.push_input(&[5, 10, 20, 30, 40, 50])?;
         probe.finish_input();
 

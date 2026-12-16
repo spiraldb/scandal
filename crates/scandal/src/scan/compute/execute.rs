@@ -6,11 +6,12 @@ use crate::plan::ReadBuffers;
 use vortex_array::ExecutionCtx;
 use vortex_error::VortexResult;
 mod bound;
+mod dictionary;
 mod filters;
 mod unnest;
 
 /// Inputs shared by one morsel operation. A turn produces exactly one outcome.
-struct MorselTurn {
+struct MorselComputeContext {
     snapshot: ComputeSnapshot,
     execution: MorselExecution,
     buffers: ReadBuffers,
@@ -67,7 +68,7 @@ impl ReadyCompute {
             .expansion_permit
             .clone();
 
-        let turn = MorselTurn {
+        let turn = MorselComputeContext {
             snapshot,
             execution,
             buffers,

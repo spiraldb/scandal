@@ -100,39 +100,33 @@ impl Emit {
 
     /// Projects named top-level struct fields from `root_dtype` via `vortex.select`.
     pub fn project_fields(root_dtype: &DType, names: impl Into<FieldNames>) -> VortexResult<Self> {
+        let names = names.into();
+        ColumnSelection::from_paths(
+            names
+                .iter()
+                .cloned()
+                .map(vortex_array::dtype::FieldPath::from_name),
+        )
+        .bind(root_dtype)?;
         select(names, root()).bind(root_dtype).map(Self::Project)
     }
 
     /// Projects `root_dtype` under explicit [`FieldMask`]s (handling flat `Select`, nested `Struct`
     /// paths, and `List<Struct>` element pruning via `ListTransform`).
     pub fn project_masks(root_dtype: &DType, masks: &[FieldMask]) -> VortexResult<Self> {
-        if masks.iter().any(FieldMask::matches_all) {
-            return Ok(Self::project_all(root_dtype));
-        }
-        let expr = build_projection_expr(root_dtype, masks, root(), 0)?;
-        expr.bind(root_dtype).map(Self::Project)
+        Self::project_columns(root_dtype, &ColumnSelection::from_masks(masks.to_vec()))
     }
 
-    /// Projects `root_dtype` using a [`ColumnSelection`] (`All`, `Indices`, or nested `Masks`).
+    /// Bind ordinals and named paths before constructing an output expression.
     pub fn project_columns(root_dtype: &DType, cols: &ColumnSelection) -> VortexResult<Self> {
-        if cols.is_all() {
-            return Ok(Self::project_all(root_dtype));
-        }
-        // Physical demand may be conservative. Explicit ordinals must all
-        // resolve before converting them to names. The indices are sorted.
-        if let Some(&last) = cols.indices().and_then(|ids| ids.last()) {
-            let count = root_dtype
-                .as_struct_fields_opt()
-                .map_or(1, |fields| fields.nfields());
-            if last.0 >= count {
-                vortex_bail!(
-                    "projection ordinal {} out of bounds for {count} fields",
-                    last.0
-                );
-            }
-        }
-        let masks = cols.to_field_masks(root_dtype);
-        Self::project_masks(root_dtype, &masks)
+        cols.bind(root_dtype)?.emit()
+    }
+}
+
+impl crate::plan::BoundProjection<'_> {
+    pub(crate) fn emit(&self) -> VortexResult<Emit> {
+        let expr = build_projection_expr(self.schema(), self.masks(), root(), 0)?;
+        expr.bind(self.schema()).map(Emit::Project)
     }
 }
 
@@ -190,6 +184,13 @@ fn build_projection_expr(
             let body = build_projection_expr(elem, &sub, var(param_name.clone()), depth + 1)?;
             let lambda = Lambda::new([param_name], body)?;
             Ok(list_transform(child, lambda))
+        }
+        DType::FixedSizeList(..) => {
+            let sub = FieldMaskOps::step(masks, &Field::ElementType);
+            if !sub.is_empty() && !sub.iter().any(FieldMask::matches_all) {
+                vortex_bail!("scan expressions cannot project inside fixed-size list elements");
+            }
+            Ok(child)
         }
         _ => Ok(child),
     }

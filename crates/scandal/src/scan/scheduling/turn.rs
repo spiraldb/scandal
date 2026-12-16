@@ -328,8 +328,8 @@ impl WorkerScheduler {
                 && (1..REMOTE_CHUNK_WINDOW).contains(&tasks.pending_count)
                 && tasks.ready_count == 0
                 && match demand.feedback {
-                    Feedback::Predicate => true,
-                    Feedback::InitialFilter | Feedback::Unbound => {
+                    Feedback::BoundPredicate => true,
+                    Feedback::InitialFilter | Feedback::AwaitingInitialBound => {
                         tasks.pending_bytes == tasks.pending_count.saturating_mul(MIN_PENDING_BYTES)
                     }
                     Feedback::None | Feedback::Revisit => false,

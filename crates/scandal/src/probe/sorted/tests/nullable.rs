@@ -133,7 +133,7 @@ fn ordered_anti_merge_sorts_null_parents_after_visible_keys() -> VortexResult<()
         Arc::clone(&scheduler),
     )
     .with_match_mode(MatchMode::Exclude)
-    .start();
+    .start()?;
     probe.finish_input();
     let mut ctx = ExecutionCtx::new(WORKER_SESSION.clone());
     let mut result = Vec::new();
@@ -175,7 +175,7 @@ fn probe_validity(lookup: Lookup, mode: MatchMode) -> VortexResult<Vec<bool>> {
                 Arc::clone(&scheduler),
             )
             .with_match_mode(mode)
-            .start();
+            .start()?;
             probe.push_input(&[7])?;
             probe.finish_input();
             drive_probe(&mut probe, &scheduler, &driver)?
@@ -202,7 +202,7 @@ fn probe_validity(lookup: Lookup, mode: MatchMode) -> VortexResult<Vec<bool>> {
                 Arc::clone(&scheduler),
             )
             .with_match_mode(mode)
-            .start();
+            .start()?;
             probe.push_input(&[key])?;
             probe.finish_input();
             drive_probe(&mut probe, &scheduler, &driver)?

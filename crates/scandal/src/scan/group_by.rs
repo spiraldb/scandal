@@ -50,7 +50,7 @@ fn output_dtype(req: &AggRequest) -> VortexResult<DType> {
     req.partial_dtype().ok_or_else(|| {
         vortex_err!(
             "unsupported aggregate {:?} over {}",
-            req.func,
+            req.func(),
             req.input_dtype()
         )
     })

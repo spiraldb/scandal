@@ -50,7 +50,13 @@ pub extern "C" fn scandal_table_split(
         let scheduler = Arc::clone(tbl.runtime.scheduler());
         let mut splitter = Splitter::builder(Arc::clone(&tbl.plan), num_splits)
             .with_scheduler(Arc::clone(&scheduler))
-            .start();
+            .start()
+            .map_err(|e| {
+                (
+                    ScandalStatus::Internal,
+                    format!("failed to bind splitter: {e}"),
+                )
+            })?;
 
         let splits = loop {
             match splitter.step().map_err(|e| {

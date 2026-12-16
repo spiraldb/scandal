@@ -285,14 +285,14 @@ impl ZoneSource for MockZoneSource {
                     out.push(None);
                     continue;
                 };
-                if req.func.is::<XorHash>() {
+                if req.func().is::<XorHash>() {
                     out.push(
                         e.xor_hash
                             .map(|h| Scalar::primitive(h, Nullability::NonNullable)),
                     );
                     continue;
                 }
-                if req.func.is::<SumOfSquares>() {
+                if req.func().is::<SumOfSquares>() {
                     out.push(
                         e.sum_sq
                             .map(|s| Scalar::primitive(s, Nullability::NonNullable)),
@@ -300,11 +300,11 @@ impl ZoneSource for MockZoneSource {
                     continue;
                 }
                 if let Some(s) = e.sum {
-                    if req.func.is::<Sum>() {
+                    if req.func().is::<Sum>() {
                         out.push(Some(Scalar::primitive(s, Nullability::Nullable)));
                         continue;
                     }
-                    if req.func.is::<SumV2>() {
+                    if req.func().is::<SumV2>() {
                         let is_empty = e.stats.null_count == Some(z_rows);
                         out.push(
                             SumV2::partial_from_sum(
@@ -352,36 +352,36 @@ impl LazyNode for SummarizableLazyNode {
         }
         let fid = req.top_field_ordinal()?;
         if fid == FieldOrdinal(1) {
-            if req.func.is::<Count>() {
+            if req.func().is::<Count>() {
                 return Some(Scalar::primitive(
                     self.row_count.saturating_sub(self.nulls),
                     Nullability::NonNullable,
                 ));
             }
-            if req.func.is::<NullCount>() {
+            if req.func().is::<NullCount>() {
                 return Some(Scalar::primitive(self.nulls, Nullability::NonNullable));
             }
-            if req.func.is::<Min>() {
+            if req.func().is::<Min>() {
                 return Some(Scalar::primitive(self.min_val, Nullability::Nullable));
             }
-            if req.func.is::<Max>() {
+            if req.func().is::<Max>() {
                 return Some(Scalar::primitive(self.max_val, Nullability::Nullable));
             }
-            if req.func.is::<Sum>() {
+            if req.func().is::<Sum>() {
                 return Some(Scalar::primitive(self.sum_val, Nullability::Nullable));
             }
-            if req.func.is::<SumV2>() {
+            if req.func().is::<SumV2>() {
                 return SumV2::partial_from_sum(
                     Scalar::primitive(self.sum_val, Nullability::Nullable),
                     false,
                 )
                 .ok();
             }
-            if req.func.is::<SumOfSquares>() {
+            if req.func().is::<SumOfSquares>() {
                 return Some(Scalar::primitive(self.sum_sq, Nullability::NonNullable));
             }
         }
-        if fid == FieldOrdinal(0) && req.func.is::<XorHash>() {
+        if fid == FieldOrdinal(0) && req.func().is::<XorHash>() {
             return Some(Scalar::primitive(self.xor_hash, Nullability::NonNullable));
         }
         None
@@ -1509,7 +1509,7 @@ fn custom_external_aggregate_fn_vtable_xor_hash_and_sum_of_squares_e2e() -> Vort
     ];
     let request =
         ScanRequest::new(None, Emit::scalar_aggregate(reqs)).with_reorderable_aggregates(|req| {
-            req.func.is::<XorHash>() || req.func.is::<SumOfSquares>()
+            req.func().is::<XorHash>() || req.func().is::<SumOfSquares>()
         });
     let scan = Scan::open_with_scheduler(root, request, scheduler, ScanOrder::Unordered)?;
     let (out, _) = drive_aggregate_scan(&scan, 3)?;

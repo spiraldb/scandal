@@ -92,8 +92,9 @@ fn discovery_opens_a_file_before_enumerating_sibling_directories() -> VortexResu
         Plan::from_partition_source(manifest.clone()),
         ScanRequest::new(None, crate::plan::Emit::project_all(&dtype)),
         Arc::clone(&scheduler),
-        ScanOrder::PerWorker,
+        ScanOrder::Unordered,
     )?
+    .with_traversal_policy(TraversalPolicy::Unranked)
     .with_row_limit(1)
     .with_options(ScanOptions::new().with_max_expansion_permits_per_scan(1))
     .start();

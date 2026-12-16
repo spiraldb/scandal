@@ -189,13 +189,14 @@ impl FieldDemand {
         let Plan::Dict {
             codes,
             values,
-            all_values_referenced: true,
+            coverage,
             ..
         } = cur.as_ref()
         else {
             return Ok(None);
         };
-        if codes.dtype().is_nullable()
+        if !coverage.covers(codes, values)
+            || codes.dtype().is_nullable()
             || values
                 .row_domain()
                 .exact_rows()

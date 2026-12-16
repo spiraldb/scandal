@@ -200,7 +200,7 @@ mod tests {
             Arc::new(IoScheduler::default()),
         )
         .with_window_rows(8)
-        .start();
+        .start()?;
         let MergeProgress::Compute(work) = merge.step()? else {
             vortex_bail!("expected tournament work");
         };

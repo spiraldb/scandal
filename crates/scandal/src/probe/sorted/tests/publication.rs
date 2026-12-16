@@ -52,7 +52,7 @@ fn issuing_a_wave_never_compares_keys_and_only_acceptance_advances_hints() -> Vo
             SortOrder::ascending_sql(),
             SortedProbeOrderMode::Unordered,
             Arc::new(IoScheduler::new(IoLimits::default(), None)),
-        );
+        )?;
         probe.push_input(&[key(3)])?;
         probe.finish_input();
         comparisons.store(0, Relaxed);

@@ -4,7 +4,7 @@ use super::super::{
     ReadGoal, ResultCacheCandidate, apply_dict_codes_filter, decode_column_plan,
     eval_dict_values_mask, masks_for_plan, resolve_ready_lists_at_plan_path,
 };
-use super::MorselTurn;
+use super::MorselComputeContext;
 use crate::compile::ScanProgram;
 use crate::plan::{FieldMask, FieldOrdinal, Plan, ReadBuffers, RowSet};
 use crate::scan::planner::Selection;
@@ -18,7 +18,7 @@ use vortex_array::ExecutionCtx;
 use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_error::{VortexResult, vortex_bail};
 use vortex_mask::Mask;
-impl MorselTurn {
+impl MorselComputeContext {
     pub(super) fn filter_step(
         self,
         cursor: FilterCursor,

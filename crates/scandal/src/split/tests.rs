@@ -12,7 +12,9 @@ use vortex_array::{ArrayRef, IntoArray};
 use vortex_error::{VortexResult, vortex_bail};
 
 use super::{ResolvedDeleteSource, Splitter, SplitterProgress};
+use crate::plan::{CompareOperator, dynamic};
 use vortex_expr::bound::lit;
+use vortex_expr::root;
 
 use crate::compile::ScanProgram;
 use crate::format::ExpansionRequest;
@@ -73,6 +75,10 @@ enum File {
 }
 
 impl LazyNode for File {
+    fn accepts_root_deletes(&self) -> bool {
+        matches!(self, Self::Predicate)
+    }
+
     fn row_domain(&self) -> crate::RowDomain {
         if !matches!(self, Self::Estimated) {
             crate::RowDomain::Exact(5)
@@ -103,6 +109,7 @@ impl LazyNode for File {
         Box::pin(async move {
             match self {
                 Self::Predicate => {
+                    assert!(request.deletes().is_none());
                     let demand = request.demand_for(&DTYPE);
                     assert!(demand.row_predicates().is_empty());
                     assert!(request.open_conjuncts().is_empty());
@@ -139,7 +146,7 @@ fn split_pruning_and_expansion_use_one_binding() -> VortexResult<()> {
 
     let mut splitter = Splitter::builder(Arc::clone(&file), 1)
         .with_request(ScanRequest::from_program(keep))
-        .start();
+        .start()?;
     let SplitterProgress::Done(splits) = splitter.step()? else {
         vortex_bail!("unexpected I/O");
     };
@@ -147,9 +154,51 @@ fn split_pruning_and_expansion_use_one_binding() -> VortexResult<()> {
     assert_eq!(splits[0].root_row_range, 0..5);
     assert_eq!(splitter.stats().lazy_expansions, 1);
 
-    let mut splitter = Splitter::builder(file, 1).with_request(request).start();
+    let mut splitter = Splitter::builder(file, 1).with_request(request).start()?;
     assert!(matches!(splitter.step()?, SplitterProgress::Done(splits) if splits.is_empty()));
     assert_eq!(splitter.stats().lazy_expansions, 0);
+    Ok(())
+}
+
+#[test]
+fn binding_validates_delete_coordinates_before_snapshotting_live_inputs() -> VortexResult<()> {
+    let reads = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&reads);
+    let predicate = dynamic(
+        CompareOperator::Lt,
+        move || {
+            observed.fetch_add(1, Ordering::Relaxed);
+            Some(4_u64.into())
+        },
+        DTYPE.clone(),
+        true,
+        root(),
+    )
+    .bind(&DTYPE)?;
+    let request = ScanRequest::new(Some(predicate), crate::plan::Emit::project_all(&DTYPE));
+    let plan = RowIdLeaf::new(0, 5).into_plan();
+    let before = reads.load(Ordering::Relaxed);
+    assert!(
+        Splitter::builder(Arc::clone(&plan), 1)
+            .with_request(request.clone().with_deletes(preloaded()))
+            .start()
+            .is_err()
+    );
+    let mut splitter = Splitter::builder(plan, 1).with_request(request).start()?;
+    assert_eq!(reads.load(Ordering::Relaxed), before);
+    assert!(matches!(splitter.step()?, SplitterProgress::Done(_)));
+    assert!(reads.load(Ordering::Relaxed) > before);
+
+    let file = Arc::new(Plan::Lazy(Arc::new(File::Predicate)));
+    let request =
+        ScanRequest::new(None, crate::plan::Emit::project_all(&DTYPE)).with_deletes(preloaded());
+    let mut splitter = Splitter::builder(file, 1).with_request(request).start()?;
+    let SplitterProgress::Done(parts) = splitter.step()? else {
+        vortex_bail!("unexpected I/O")
+    };
+    assert_eq!(parts.len(), 1);
+    assert_eq!(parts[0].estimated_live_rows, 4);
+    assert_eq!(splitter.stats().deleted_rows, 1);
     Ok(())
 }
 
@@ -172,7 +221,7 @@ fn preloaded() -> Arc<dyn DeleteSource> {
 
 fn split(data: Arc<Plan>, deletes: Arc<dyn DeleteSource>) -> VortexResult<SplitterProgress> {
     let plan = Plan::Deleted { data, deletes };
-    Splitter::builder(Arc::new(plan), 2).start().step()
+    Splitter::builder(Arc::new(plan), 2).start()?.step()
 }
 
 #[derive(Debug, Default)]
@@ -225,7 +274,7 @@ fn balancing_virtual_runs_does_not_open_children() -> VortexResult<()> {
     let plan = Plan::from_partition_source(groups.clone());
     for target in [1, 4] {
         let SplitterProgress::Done(parts) = Splitter::builder(Arc::clone(&plan), target)
-            .start()
+            .start()?
             .step()?
         else {
             vortex_bail!("unexpected I/O");
@@ -305,7 +354,7 @@ fn distributed_ranges_require_stable_file_positions_even_without_deletes() -> Vo
                     crate::plan::Emit::project_all(&DTYPE),
                 ));
             }
-            splitter.start().step()
+            splitter.start()?.step()
         };
         let SplitterProgress::Done(parts) = split(File::QueryAware)? else {
             vortex_bail!("unexpected I/O");
@@ -329,7 +378,7 @@ fn estimated_prefix_cannot_address_an_exact_child() -> VortexResult<()> {
         ],
     )?;
     assert!(WindowedPlan::slice(&plan, 5..7).is_err());
-    assert!(Splitter::builder(plan, 2).start().step().is_err());
+    assert!(Splitter::builder(plan, 2).start().is_err());
     Ok(())
 }
 
@@ -424,7 +473,7 @@ fn incomplete_evidence_cannot_drop_rows_at_split_time() -> VortexResult<()> {
         );
         let mut splitter = Splitter::builder(Arc::new(plan), 1)
             .with_request(ScanRequest::from_program(Arc::clone(&program)))
-            .start();
+            .start()?;
         let SplitterProgress::Done(parts) = splitter.step()? else {
             vortex_bail!("unexpected I/O")
         };

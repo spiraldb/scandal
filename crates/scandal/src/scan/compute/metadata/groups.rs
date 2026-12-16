@@ -93,7 +93,7 @@ impl GroupFacts {
                 let Some(partial) = &column[z] else {
                     return Ok(None);
                 };
-                state.merge_partial(slot, partial)?;
+                state.merge_planned_partial(slot, partial)?;
             }
             let Some(partials) = state
                 .export_partials()?

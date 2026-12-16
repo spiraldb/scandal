@@ -402,7 +402,7 @@ pub trait ZoneSource: Send + Sync + fmt::Debug + 'static {
             return Box::pin(async move { Ok(batch.await?.pop().unwrap_or_default()) });
         }
         Box::pin(async move {
-            let facts = self.resident_zone_facts(req.input.as_ref())?;
+            let facts = self.resident_zone_facts(req.input())?;
             let bounds = facts.as_ref().map(|_| self.zone_bounds());
             let req = req.clone();
             let live = live_zones.clone();

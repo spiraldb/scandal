@@ -13,17 +13,17 @@ use std::sync::Arc;
 use bytes::Bytes;
 use vortex_array::dtype::DType;
 use vortex_array::{ArrayRef, ExecutionCtx};
-use vortex_error::{VortexError, VortexResult, vortex_bail, vortex_err};
+use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use crate::io::{IoLimits, IoScheduler, IoScope, IoSession};
 use crate::kernel::{CompositeKeySpec, ProbeKey, RowKey, SortOrder};
 use crate::morsel::CanonicalSlots;
 use crate::operator::ordered::{KeySpanReadPlan, OrderedRun, PendingKeySpanReads, ZoneKeySpans};
 use crate::operator::{ComputeResult, SerialCompute};
-use crate::plan::{ColumnSelection, FieldMaskOps, FieldOrdinal, Plan, RowSet};
+use crate::plan::{ColumnSelection, FieldOrdinal, Plan, RowSet};
 use crate::probe::ProbeCache;
 use crate::probe::projection::{
-    ListResolution, ProjectionBatch, ProjectionId, ProjectionPoll, ReadyProjection,
+    ListResolution, ProbeOutput, ProjectionBatch, ProjectionId, ProjectionPoll, ReadyProjection,
 };
 
 use self::compute::{SortedKeys, SortedRuns};
@@ -175,14 +175,13 @@ enum SortedProbePhase<K> {
 /// ```
 #[derive(Debug)]
 pub struct SortedProbe<K = i64> {
-    plan: Arc<Plan>,
+    first_run: Option<Arc<Plan>>,
     runs: SortedRuns<K>,
     published: Published<K>,
     compute: SerialCompute<SortedOutput<K>>,
-    open_error: Option<VortexError>,
     key_col: FieldOrdinal,
     composite_spec: Option<CompositeKeySpec>,
-    proj_cols: Arc<ColumnSelection>,
+    output: Arc<ProbeOutput>,
     order: SortOrder,
     order_mode: SortedProbeOrderMode,
     match_mode: MatchMode,
@@ -275,8 +274,7 @@ impl<K: ProbeKey> SortedProbeBuilder<K> {
     }
 
     /// Open the sorted cursor and submit configured metadata reads.
-    #[must_use]
-    pub fn start(self) -> SortedProbe<K> {
+    pub fn start(self) -> VortexResult<SortedProbe<K>> {
         let Self {
             null_prefix,
             runs,
@@ -290,38 +288,33 @@ impl<K: ProbeKey> SortedProbeBuilder<K> {
             max_wave_keys,
             read_plan,
         } = self;
-        let root_plan = runs
-            .first()
-            .map(|(p, _)| Arc::clone(p))
-            .unwrap_or_else(|| Arc::new(Plan::Empty { dtype: DType::Null }));
+        let first_run = runs.first().map(|(p, _)| Arc::clone(p));
         let io_scope = scheduler.scope();
         let io_session = io_scope.session();
-        let files = null_prefix.and_then(|prefix| {
-            runs.into_iter()
-                .map(|(p, spans)| {
-                    FieldMaskOps::check_names(p.dtype())?;
-                    let nfields = p
-                        .dtype()
-                        .as_struct_fields_opt()
-                        .map_or(1, |fields| fields.nfields());
-                    if key_col.0 >= nfields {
-                        vortex_bail!("missing sorted key column {}", key_col.0);
+        let prefix = null_prefix?;
+        let output = ProbeOutput::bind(&proj_cols, runs.iter().map(|(plan, _)| plan.dtype()))?;
+        let files = runs
+            .into_iter()
+            .map(|(p, spans)| {
+                if composite_spec.is_none() {
+                    let dtype = match p.dtype() {
+                        DType::Struct(fields, _) => fields.field_by_index(key_col.0),
+                        dtype if key_col.0 == 0 => Some(dtype.clone()),
+                        _ => None,
                     }
-                    SortedFileState::from_plan(&p, spans, order, prefix.clone())
-                })
-                .collect::<VortexResult<Vec<_>>>()
-        });
-        let (files, open_error) = match files {
-            Ok(files) => (files, None),
-            Err(error) => (Vec::new(), Some(error)),
-        };
+                    .ok_or_else(|| vortex_err!("missing sorted key column {}", key_col.0))?;
+                    K::encode_batch(std::iter::empty(), &dtype, &mut Vec::new())?;
+                }
+                SortedFileState::from_plan(&p, spans, order, prefix.clone())
+            })
+            .collect::<VortexResult<Vec<_>>>()?;
         let exclude_emitted_upto = vec![0; files.len()];
         let exclude_matched = files
             .iter()
             .map(|f| vec![RowSet::empty(); f.num_zones()])
             .collect();
         let mut probe = SortedProbe {
-            plan: root_plan,
+            first_run,
             published: Published::capture(&files, order),
             runs: SortedRuns {
                 files,
@@ -329,10 +322,9 @@ impl<K: ProbeKey> SortedProbeBuilder<K> {
                 exclude_matched,
             },
             compute: SerialCompute::default(),
-            open_error,
             key_col,
             composite_spec,
-            proj_cols: Arc::new(proj_cols),
+            output,
             order,
             order_mode,
             match_mode,
@@ -349,27 +341,20 @@ impl<K: ProbeKey> SortedProbeBuilder<K> {
             rows_emitted: 0,
         };
         let Some(read_plan) = read_plan else {
-            return probe;
+            return Ok(probe);
         };
-        if probe.open_error.is_some() {
-            return probe;
-        }
-        match PendingKeySpanReads::submit(
+        if let Some(wave) = PendingKeySpanReads::submit(
             vec![(0, read_plan)],
-            |_| probe.runs.files.first().map(|_| &probe.plan),
+            |_| probe.first_run.as_ref(),
             probe.key_col,
             probe.composite_spec.as_ref(),
             &probe.io_scope,
             &mut probe.io_session,
             &mut probe.key_io_requests,
-        ) {
-            Ok(Some(wave)) => {
-                probe.phase = SortedProbePhase::LoadingKeySpans(wave);
-            }
-            Ok(None) => {}
-            Err(error) => probe.open_error = Some(error),
+        )? {
+            probe.phase = SortedProbePhase::LoadingKeySpans(wave);
         }
-        probe
+        Ok(probe)
     }
 }
 
@@ -378,14 +363,13 @@ impl SortedProbe<RowKey> {
     ///
     /// Composite keys require byte identity, including signed zeros and NaN payloads.
     /// Each column can further exclude nulls and NaNs via its `null_eq` and `nan_eq` flags.
-    #[must_use]
     pub fn open_composite(
         plan: Arc<Plan>,
         key_spec: CompositeKeySpec,
         proj_cols: ColumnSelection,
         order_mode: SortedProbeOrderMode,
         scheduler: Arc<IoScheduler>,
-    ) -> Self {
+    ) -> VortexResult<Self> {
         Self::builder_composite(plan, key_spec, proj_cols, order_mode, scheduler).start()
     }
 
@@ -409,14 +393,13 @@ impl SortedProbe<RowKey> {
 
     /// Opens a probe over multiple sorted runs with the same encoded equality contract as
     /// [`Self::open_composite`].
-    #[must_use]
     pub fn open_composite_runs(
         runs: Vec<OrderedRun<RowKey>>,
         key_spec: CompositeKeySpec,
         proj_cols: ColumnSelection,
         order_mode: SortedProbeOrderMode,
         scheduler: Arc<IoScheduler>,
-    ) -> Self {
+    ) -> VortexResult<Self> {
         Self::builder_composite_runs(runs, key_spec, proj_cols, order_mode, scheduler).start()
     }
 
@@ -457,8 +440,7 @@ impl SortedProbe<RowKey> {
 
 impl<K: ProbeKey> SortedProbe<K> {
     /// Creates an in-memory / default-scheduler `SortedProbe` over `plan` on `FieldOrdinal(0)`.
-    #[must_use]
-    pub fn new(plan: Arc<Plan>) -> Self {
+    pub fn new(plan: Arc<Plan>) -> VortexResult<Self> {
         Self::builder_default(plan).start()
     }
 
@@ -476,7 +458,6 @@ impl<K: ProbeKey> SortedProbe<K> {
     }
 
     /// Opens a `SortedProbe` driver over a single sorted `Plan` using `scheduler`.
-    #[must_use]
     pub fn open(
         plan: Arc<Plan>,
         key_col: FieldOrdinal,
@@ -484,7 +465,7 @@ impl<K: ProbeKey> SortedProbe<K> {
         order: SortOrder,
         order_mode: SortedProbeOrderMode,
         scheduler: Arc<IoScheduler>,
-    ) -> Self {
+    ) -> VortexResult<Self> {
         Self::builder(plan, key_col, proj_cols, order, order_mode, scheduler).start()
     }
 
@@ -509,7 +490,6 @@ impl<K: ProbeKey> SortedProbe<K> {
     }
 
     /// Opens a `SortedProbe` driver over multiple sorted `Plan` runs (e.g. LSM / Iceberg runs).
-    #[must_use]
     pub fn open_runs(
         runs: Vec<OrderedRun<K>>,
         key_col: FieldOrdinal,
@@ -517,7 +497,7 @@ impl<K: ProbeKey> SortedProbe<K> {
         order: SortOrder,
         order_mode: SortedProbeOrderMode,
         scheduler: Arc<IoScheduler>,
-    ) -> Self {
+    ) -> VortexResult<Self> {
         Self::builder_runs(runs, key_col, proj_cols, order, order_mode, scheduler).start()
     }
 
@@ -587,9 +567,9 @@ impl<K: ProbeKey> SortedProbe<K> {
         }
     }
 
-    /// Returns the global `FileCursor` (`min` `seek_row_hint` across all sorted runs).
+    /// Returns the run-local `FileCursor` (`min` `seek_row_hint` across all sorted runs).
     #[must_use]
-    pub const fn cursor(&self) -> FileCursor {
+    pub const fn earliest_run_cursor(&self) -> FileCursor {
         self.published.cursor
     }
 
@@ -599,10 +579,10 @@ impl<K: ProbeKey> SortedProbe<K> {
         self.published.key.as_ref()
     }
 
-    /// Returns the root `Plan`.
+    /// Returns the first run’s root plan, if supplied.
     #[must_use]
-    pub const fn plan(&self) -> &Arc<Plan> {
-        &self.plan
+    pub const fn first_run_plan(&self) -> Option<&Arc<Plan>> {
+        self.first_run.as_ref()
     }
 
     /// Returns the backing `IoScheduler`.
@@ -642,7 +622,6 @@ impl<K: ProbeKey> SortedProbe<K> {
     }
 
     /// Advances the `SortedProbe` state machine by one sans-IO step.
-    /// The first step reports any failure to materialize the sorted runs.
     /// An error ends the stream. A failed key wave cannot establish which
     /// rows are safe to emit as an anti-join complement.
     pub fn step(&mut self) -> VortexResult<SortedProbeProgress> {
@@ -742,9 +721,6 @@ impl<K: ProbeKey> SortedProbe<K> {
     }
 
     fn advance(&mut self) -> VortexResult<SortedProbeProgress> {
-        if let Some(error) = self.open_error.take() {
-            return Err(error);
-        }
         if !matches!(self.phase, SortedProbePhase::Aborted)
             && let Some(waiter) = self.compute.blocked()?
         {
@@ -842,11 +818,13 @@ impl<K: ProbeKey> SortedProbe<K> {
                     }
                     let wave = wave.into_ready();
                     if matches.first().is_some_and(|m| m.order_key.is_some()) {
+                        let output = Arc::clone(&self.output);
                         let keys = self.sorted_keys();
                         self.phase = SortedProbePhase::Computing;
                         return Ok(SortedProbeProgress::Compute(self.compute.issue(
                             move |ctx| {
-                                let batch = keys.materialize_matches::<K>(matches, wave, ctx)?;
+                                let batch =
+                                    keys.materialize_matches::<K>(matches, wave, &output, ctx)?;
                                 Ok(SortedOutput::Batch(batch, None))
                             },
                         )));
@@ -857,6 +835,7 @@ impl<K: ProbeKey> SortedProbe<K> {
                     });
                 }
                 SortedProbePhase::DecodingMatches(mut remaining) => {
+                    let output = Arc::clone(&self.output);
                     let slots = Arc::clone(&self.canonical_slots);
                     self.phase = SortedProbePhase::Computing;
                     return Ok(SortedProbeProgress::Compute(self.compute.issue(
@@ -865,7 +844,12 @@ impl<K: ProbeKey> SortedProbe<K> {
                                 .chunks
                                 .pop_front()
                                 .ok_or_else(|| vortex_err!("missing sorted projection"))?;
-                            let batch = remaining.wave.decode(next.projection_id, &slots, ctx)?;
+                            let batch = output.decode(
+                                &mut remaining.wave,
+                                next.projection_id,
+                                &slots,
+                                ctx,
+                            )?;
                             let rest = (!remaining.chunks.is_empty()).then_some(remaining);
                             Ok(SortedOutput::Batch(batch, rest))
                         },
@@ -895,7 +879,7 @@ impl<K: ProbeKey> SortedProbe<K> {
         let mode = self.match_mode;
         let ordered = self.order_mode == SortedProbeOrderMode::KeyOrdered;
         let done = self.keys.is_done();
-        let columns = Arc::clone(&self.proj_cols);
+        let columns = Arc::clone(&self.output);
         self.phase = SortedProbePhase::Computing;
         SortedProbeProgress::Compute(self.compute.issue(move |ctx| {
             let (matches, payload) =

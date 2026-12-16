@@ -22,11 +22,9 @@ use crate::io::{IoLimits, IoScheduler, IoScope, IoSession};
 use crate::kernel::SortOrder;
 use crate::morsel::CanonicalSlots;
 use crate::operator::{ComputeResult, SerialCompute};
-use crate::plan::{
-    ColumnSelection, DeleteSource, FieldMaskOps, FieldOrdinal, Plan, RowSet, ZoneSource,
-};
+use crate::plan::{ColumnSelection, DeleteSource, FieldOrdinal, Plan, RowSet, ZoneSource};
 use crate::probe::ProbeCache;
-use crate::probe::projection::{ProjectionBatch, ProjectionId};
+use crate::probe::projection::{ProbeOutput, ProjectionBatch, ProjectionId};
 use crate::sync::WaitQueue;
 
 use self::chunks::FileEntry;
@@ -34,7 +32,7 @@ use self::compute::RandomOutput;
 use self::prereqs::{Pending, Prerequisites};
 use super::batch::{
     CompositeKey, RandomProbeBatch, RandomProbeProgress, RandomProbeState, RandomProbeStats,
-    RandomProbeWave, RowCoordinates,
+    RandomProbeWave, RowAddress,
 };
 
 type CachedColBoundsMap = FxHashMap<FieldOrdinal, Vec<(Option<Scalar>, Option<Scalar>)>>;
@@ -66,8 +64,30 @@ pub struct KeySchema {
     pub primary_sort: Option<SortOrder>,
 }
 
+#[derive(Debug)]
+struct BoundKeys {
+    schema: KeySchema,
+    types: Vec<key_match::KeyType>,
+}
+
+impl BoundKeys {
+    fn validate(&self, keys: &[CompositeKey]) -> VortexResult<()> {
+        for key in keys {
+            if key.fields().len() != self.types.len() {
+                vortex_bail!("point key arity differs from key schema");
+            }
+            for (expected, field) in self.types.iter().zip(key.fields()) {
+                if !field.is_null() {
+                    expected.check(field.dtype())?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 impl KeySchema {
-    fn check(&self, files: &[FileEntry]) -> VortexResult<Vec<key_match::KeyType>> {
+    fn bind(self, files: &[FileEntry]) -> VortexResult<Arc<BoundKeys>> {
         if self.key_cols.is_empty() {
             vortex_bail!("point probe requires at least one key column");
         }
@@ -75,7 +95,6 @@ impl KeySchema {
         for file in files {
             let dtype = file.root.dtype();
             if let Some(fields) = dtype.as_struct_fields_opt() {
-                FieldMaskOps::check_names(dtype)?;
                 for (kind, id) in types.iter_mut().zip(&self.key_cols) {
                     let Some(field) = fields.field_by_index(id.0) else {
                         vortex_bail!("point key column out of bounds");
@@ -88,30 +107,10 @@ impl KeySchema {
                 vortex_bail!("scalar point keys require exactly FieldOrdinal(0)");
             }
         }
-        Ok(types)
-    }
-
-    fn validate(
-        &self,
-        files: &[FileEntry],
-        cached: &mut Option<Vec<key_match::KeyType>>,
-        keys: &[CompositeKey],
-    ) -> VortexResult<()> {
-        let types = match cached {
-            Some(types) => types,
-            None => cached.insert(self.check(files)?),
-        };
-        for key in keys {
-            if key.fields().len() != types.len() {
-                vortex_bail!("point key arity differs from key schema");
-            }
-            for (expected, field) in types.iter().zip(key.fields()) {
-                if !field.is_null() {
-                    expected.check(field.dtype())?;
-                }
-            }
-        }
-        Ok(())
+        Ok(Arc::new(BoundKeys {
+            schema: self,
+            types,
+        }))
     }
 
     /// Single-column unsorted key schema (`FieldOrdinal`).
@@ -167,9 +166,9 @@ impl Payload {
         plan: &Arc<Plan>,
         rows: RowSet,
         mappings: Vec<(u64, u32)>,
-        columns: &ColumnSelection,
+        columns: &ProbeOutput,
     ) -> VortexResult<()> {
-        let projection_id = self.wave.bind(plan, rows, columns)?;
+        let projection_id = self.wave.bind_output(plan, rows, columns)?;
         self.chunks.push(RandomPayloadProjection {
             projection_id,
             mappings,
@@ -210,9 +209,8 @@ enum RandomProbePhase {
     Computing,
     Preparing(Prerequisites),
     InvalidWave(VortexError),
-    InvalidLayout(VortexError),
     Batch(RandomProbeBatch),
-    OpenFailed(VortexError),
+    Failed(VortexError),
     Resolving {
         cursor: Prerequisites,
         task: Pending,
@@ -242,9 +240,8 @@ enum RandomProbePhase {
 pub struct RandomProbe {
     files: Vec<FileEntry>,
     pub(super) total_rows: u64,
-    proj_cols: Arc<ColumnSelection>,
-    pub(super) key_schema: Option<KeySchema>,
-    key_types: Option<Vec<key_match::KeyType>>,
+    output: Arc<ProbeOutput>,
+    key_schema: Option<Arc<BoundKeys>>,
     queued_waves: VecDeque<RandomProbeWave>,
     finished_input: bool,
     phase: RandomProbePhase,
@@ -280,8 +277,7 @@ impl RandomProbeBuilder {
         self
     }
     /// Bind the physical row addresses and create the input queue.
-    #[must_use]
-    pub fn start(self) -> RandomProbe {
+    pub fn start(self) -> VortexResult<RandomProbe> {
         let Self {
             file_plans,
             proj_cols,
@@ -296,36 +292,30 @@ impl RandomProbeBuilder {
         }
         let mut files = Vec::with_capacity(file_plans.len());
         let mut global_cursor = 0_u64;
-        let mut phase = match cache.check_scheduler(io_scope.scheduler()) {
-            Ok(()) => RandomProbePhase::Idle,
-            Err(e) => RandomProbePhase::InvalidLayout(e),
-        };
+        cache.check_scheduler(io_scope.scheduler())?;
+        let output = ProbeOutput::bind(&proj_cols, file_plans.iter().map(|plan| plan.dtype()))?;
         for plan in file_plans {
-            let Some(row_count) = plan.row_domain().exact_rows() else {
-                phase = RandomProbePhase::InvalidLayout(vortex_err!(
-                    "point probes require exact physical row counts"
-                ));
-                break;
-            };
-            let Some(end) = global_cursor.checked_add(row_count) else {
-                phase =
-                    RandomProbePhase::InvalidLayout(vortex_err!("probe file offsets overflow u64"));
-                break;
-            };
+            let row_count = plan
+                .row_domain()
+                .exact_rows()
+                .ok_or_else(|| vortex_err!("point probes require exact physical row counts"))?;
+            let end = global_cursor
+                .checked_add(row_count)
+                .ok_or_else(|| vortex_err!("probe file offsets overflow u64"))?;
             files.push(FileEntry::new(plan, global_cursor, row_count));
             global_cursor = end;
         }
 
         let io_session = io_scope.session();
-        RandomProbe {
+        let key_schema = key_schema.map(|schema| schema.bind(&files)).transpose()?;
+        Ok(RandomProbe {
             files,
             total_rows: global_cursor,
-            proj_cols: Arc::new(proj_cols),
+            output,
             key_schema,
-            key_types: None,
             queued_waves: VecDeque::new(),
             finished_input: false,
-            phase,
+            phase: RandomProbePhase::Idle,
             prereq_wake: Arc::default(),
             io_scope,
             io_session,
@@ -333,15 +323,18 @@ impl RandomProbeBuilder {
             canonical_slots: Arc::default(),
             compute,
             stats: RandomProbeStats::default(),
-        }
+        })
     }
 }
 
 impl RandomProbe {
     /// Opens a single-file / unified-plan `RandomProbe` driver with a dedicated `ProbeCache`
     /// (`32 MiB` Small+Main data cache + `8 MiB` pinned metadata/dictionary tier).
-    #[must_use]
-    pub fn open(plan: Arc<Plan>, proj_cols: ColumnSelection, scheduler: Arc<IoScheduler>) -> Self {
+    pub fn open(
+        plan: Arc<Plan>,
+        proj_cols: ColumnSelection,
+        scheduler: Arc<IoScheduler>,
+    ) -> VortexResult<Self> {
         Self::builder(plan, proj_cols, scheduler).start()
     }
 
@@ -357,14 +350,13 @@ impl RandomProbe {
     }
 
     /// Opens a multi-file `RandomProbe` driver sharing an explicit [`ProbeCache`] across files & waves.
-    #[must_use]
     pub fn open_files_with_cache(
         file_plans: Vec<Arc<Plan>>,
         proj_cols: ColumnSelection,
         key_schema: Option<KeySchema>,
         scheduler: Arc<IoScheduler>,
         cache: ProbeCache,
-    ) -> Self {
+    ) -> VortexResult<Self> {
         Self::builder_files_with_cache(file_plans, proj_cols, key_schema, scheduler, cache).start()
     }
 
@@ -383,14 +375,13 @@ impl RandomProbe {
     /// Opens a probe in a dedicated host scope. Prerequisite operations inherit its
     /// object binding and have independent cancellation lifetimes. Only share the
     /// cache with probes using the same object IDs.
-    #[must_use]
     pub fn open_files_in_scope(
         file_plans: Vec<Arc<Plan>>,
         proj_cols: ColumnSelection,
         key_schema: Option<KeySchema>,
         io_scope: IoScope,
         cache: ProbeCache,
-    ) -> Self {
+    ) -> VortexResult<Self> {
         Self::builder_files_in_scope(file_plans, proj_cols, key_schema, io_scope, cache).start()
     }
 
@@ -414,8 +405,7 @@ impl RandomProbe {
     }
 
     /// Convenience constructor for in-memory / unit-test plans with default `IoScheduler`.
-    #[must_use]
-    pub fn new(plan: Arc<Plan>) -> Self {
+    pub fn new(plan: Arc<Plan>) -> VortexResult<Self> {
         Self::builder_default(plan).start()
     }
 
@@ -431,7 +421,7 @@ impl RandomProbe {
 
     /// Enqueues an unsorted [`RandomProbeWave`] for micro-batched execution.
     pub fn push_input(&mut self, wave: RandomProbeWave) -> VortexResult<()> {
-        if let RandomProbePhase::OpenFailed(error) = &self.phase {
+        if let RandomProbePhase::Failed(error) = &self.phase {
             return Err(error.clone());
         }
         self.compute
@@ -455,7 +445,9 @@ impl RandomProbe {
     /// Current explicit state-machine state.
     #[must_use]
     pub fn state(&self) -> RandomProbeState {
-        if !matches!(self.phase, RandomProbePhase::Idle) || !self.queued_waves.is_empty() {
+        if matches!(self.phase, RandomProbePhase::Failed(_)) {
+            RandomProbeState::Failed
+        } else if !matches!(self.phase, RandomProbePhase::Idle) || !self.queued_waves.is_empty() {
             RandomProbeState::ExecutingWave
         } else if self.finished_input {
             RandomProbeState::Done
@@ -488,7 +480,13 @@ impl RandomProbe {
 
     /// Advances the sans-IO `RandomProbe` state machine by one non-blocking step (`0` syscalls).
     pub fn step(&mut self) -> VortexResult<RandomProbeProgress> {
-        self.advance().inspect_err(|_| self.io_scope.clear())
+        // An invalid input wave is recoverable because it was rejected before
+        // discovery. Execution errors may leave the index partially populated.
+        match &self.phase {
+            RandomProbePhase::Failed(error) => Err(error.clone()),
+            RandomProbePhase::InvalidWave(_) => self.advance(),
+            _ => self.advance().inspect_err(|error| self.fail(error.clone())),
+        }
     }
 
     /// Accept the result once. The next step publishes any completed batch.
@@ -501,27 +499,20 @@ impl RandomProbe {
     }
 
     fn fail(&mut self, error: VortexError) {
-        self.phase = RandomProbePhase::OpenFailed(error);
+        self.phase = RandomProbePhase::Failed(error);
         self.queued_waves.clear();
         self.io_scope.clear();
         self.compute.wake_on_abort();
     }
 
     fn advance(&mut self) -> VortexResult<RandomProbeProgress> {
-        if let RandomProbePhase::OpenFailed(error) = &self.phase {
-            return Err(error.clone());
-        }
-        if let Some(waiter) = self
-            .compute
-            .blocked()
-            .inspect_err(|e| self.fail(e.clone()))?
-        {
+        if let Some(waiter) = self.compute.blocked()? {
             return Ok(RandomProbeProgress::Blocked(waiter));
         }
         loop {
             match mem::replace(&mut self.phase, RandomProbePhase::Idle) {
-                RandomProbePhase::OpenFailed(err) => {
-                    self.phase = RandomProbePhase::OpenFailed(err.clone());
+                RandomProbePhase::Failed(err) => {
+                    self.phase = RandomProbePhase::Failed(err.clone());
                     return Err(err);
                 }
                 RandomProbePhase::Idle => {
@@ -540,37 +531,32 @@ impl RandomProbe {
                     }
                     let mut files = mem::take(&mut self.files);
                     let total_rows = self.total_rows;
-                    let schema = self.key_schema.clone();
-                    let mut types = self.key_types.take();
+                    let binding = self.key_schema.clone();
                     self.phase = RandomProbePhase::Computing;
                     return Ok(RandomProbeProgress::Compute(self.compute.issue(
                         move |_| {
                             let columns = if let RandomProbeWave::Keys(keys) = &wave {
-                                let Some(schema) = schema else {
+                                let Some(bound) = binding else {
                                     return Ok(RandomOutput::InvalidWave(
                                         files,
                                         vortex_err!("missing KeySchema for point keys"),
                                     ));
                                 };
-                                if let Err(error) = schema.validate(&files, &mut types, keys) {
+                                if let Err(error) = bound.validate(keys) {
                                     return Ok(RandomOutput::InvalidWave(files, error));
                                 }
-                                schema.key_cols
+                                bound.schema.key_cols.clone()
                             } else {
                                 Vec::new()
                             };
                             let cursor =
                                 FileEntry::resolve_wave_chunks(&mut files, total_rows, wave)
                                     .map(|wave| Prerequisites::new(wave, columns));
-                            Ok(RandomOutput::Resolved(files, types, cursor))
+                            Ok(RandomOutput::Resolved(files, cursor))
                         },
                     )));
                 }
                 RandomProbePhase::InvalidWave(error) => return Err(error),
-                RandomProbePhase::InvalidLayout(error) => {
-                    self.fail(error.clone());
-                    return Err(error);
-                }
                 RandomProbePhase::Preparing(cursor) => return Ok(self.prepare(cursor, None)),
                 RandomProbePhase::Computing => vortex_bail!("missing point probe computation"),
                 RandomProbePhase::Batch(batch) => return Ok(RandomProbeProgress::Batch(batch)),
@@ -612,12 +598,13 @@ impl RandomProbe {
                         .ok_or_else(|| vortex_err!("missing KeySchema"))?;
                     let slots = Arc::clone(&self.canonical_slots);
                     let wave = wave.into_ready();
-                    let columns = Arc::clone(&self.proj_cols);
+                    let columns = Arc::clone(&self.output);
                     self.phase = RandomProbePhase::Computing;
                     return Ok(RandomProbeProgress::Compute(self.compute.issue(
                         move |ctx| {
-                            let payload =
-                                ks.evaluate_key_tasks(&tasks, wave, &slots, &columns, ctx)?;
+                            let payload = ks
+                                .schema
+                                .evaluate_key_tasks(&tasks, wave, &slots, &columns, ctx)?;
                             Ok(RandomOutput::Matches(wave_len, payload))
                         },
                     )));
@@ -630,8 +617,7 @@ impl RandomProbe {
                         self.phase = RandomProbePhase::FetchingPayload { wave_len, payload };
                         return Ok(progress);
                     }
-                    let root = self.files.first().map(|file| Arc::clone(&file.root));
-                    let cols = self.proj_cols.clone();
+                    let output = Arc::clone(&self.output);
                     let slots = Arc::clone(&self.canonical_slots);
                     let Payload { chunks, wave } = payload;
                     let mut wave = wave.into_ready();
@@ -639,7 +625,7 @@ impl RandomProbe {
                     return Ok(RandomProbeProgress::Compute(self.compute.issue(
                         move |ctx| {
                             RandomProbeBatch::decode_and_scatter(
-                                root, &cols, &slots, ctx, wave_len, &chunks, &mut wave,
+                                &output, &slots, ctx, wave_len, &chunks, &mut wave,
                             )
                             .map(RandomOutput::Batch)
                         },

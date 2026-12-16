@@ -31,10 +31,10 @@ impl AggRequest {
     /// Physical list field for a scalar integer sum of list lengths.
     #[must_use]
     pub(super) fn list_length_sum_field(&self, physical: &DType) -> Option<FieldOrdinal> {
-        if !self.func.is::<IntegerSum>() {
+        if !self.func().is::<IntegerSum>() {
             return None;
         }
-        let input = self.input.as_ref()?;
+        let input = self.input()?;
         let length = match input.dtype() {
             DType::Primitive(PType::I64, _) if input.is::<Cast>() => input.child(0),
             DType::Primitive(PType::U64, _) => input,
@@ -57,7 +57,7 @@ impl AggRequest {
         counts: impl FnOnce(FieldOrdinal) -> Option<(u64, u64)>,
     ) -> Option<Scalar> {
         let field = self.list_length_sum_field(physical)?;
-        let input = self.input.as_ref()?;
+        let input = self.input()?;
         let (lists, elements) = counts(field)?;
         if lists == 0 {
             return Some(Scalar::null(self.partial_dtype()?));

@@ -172,7 +172,8 @@ fn limit_stops_virtual_directory_after_nested_lazy_discovery() -> VortexResult<(
         ..Deferred::new(vec![file], true)
     });
     let input = Plan::from_partition_source(source.clone());
-    let scan = Scan::builder(input.clone(), request(&input), ScanOrder::PerWorker)?
+    let scan = Scan::builder(input.clone(), request(&input), ScanOrder::Unordered)?
+        .with_traversal_policy(TraversalPolicy::Unranked)
         .with_row_limit(2)
         .with_options(ScanOptions::new().with_max_expansion_permits_per_scan(1))
         .start();
@@ -188,7 +189,6 @@ fn count_cannot_skip_an_unplaced_dictionary_codes_domain() {
     let input = Arc::new(Plan::dict(
         Plan::from_partition_source(source.clone()),
         leaf(&[7]),
-        true,
         ShareId(1),
     ));
     let count = ScanProgram::compile_aggregates(None, vec![AggRequest::row_count()]);
@@ -212,7 +212,6 @@ fn dictionary_projection_requires_a_placed_values_domain() {
     let input = Arc::new(Plan::dict(
         codes,
         Plan::from_partition_source(source.clone()),
-        true,
         ShareId(2),
     ));
     let scan =
@@ -401,7 +400,7 @@ fn split_preserves_row_addresses_across_omitted_children() -> VortexResult<()> {
         restriction: crate::RowRestriction::Include(RowSet::from_indices(vec![0, 8]).unwrap()),
     });
     let crate::split::SplitterProgress::Done(mut splits) =
-        Scan::splitter(root, 1).start().step()?
+        Scan::splitter(root, 1).start()?.step()?
     else {
         panic!("unexpected I/O")
     };

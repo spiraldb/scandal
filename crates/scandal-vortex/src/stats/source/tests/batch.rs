@@ -99,7 +99,7 @@ fn multi_stat_proof_batches_footer_and_clipped_table() -> VortexResult<()> {
     );
     let file = VortexFileZoneSource::new(10, Some(Arc::new(footer)), dtype);
 
-    let input = req.input.as_ref().unwrap();
+    let input = req.input().unwrap();
     let rules = EvidenceEvaluator::default_session();
     let proof = or(
         lt(max(input, rules).unwrap(), lit(10_i64)),

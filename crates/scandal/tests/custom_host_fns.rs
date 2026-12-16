@@ -730,7 +730,7 @@ impl ZoneSource for TestFloatZoneSource {
             for z in live_zones.ordinals() {
                 let (range, st) = &zones[z];
                 let z_rows = range.end.saturating_sub(range.start);
-                let partial = if req.func.is::<DuckDbTotalOrderMax>() {
+                let partial = if req.func().is::<DuckDbTotalOrderMax>() {
                     DuckDbTotalOrderMax::try_satisfy_zone(st, z_rows)
                 } else {
                     req.try_satisfy_from_zone_stats(Some(st), z_rows, None)
@@ -862,12 +862,7 @@ fn duckdb_checked_div_rejected_from_dict_pushdown_and_safe_on_unreferenced_zero(
     let (codes_plan, _, _) = IoBackedArrayLeaf::new(obj_codes, 0, safe_codes_arr);
     let (payload_plan, _, _) = IoBackedArrayLeaf::new(obj_payload, 0, payload_arr);
 
-    let dict_plan = Arc::new(Plan::dict(
-        codes_plan,
-        Arc::clone(&vals_plan),
-        false,
-        ShareId(1),
-    ));
+    let dict_plan = Arc::new(Plan::dict(codes_plan, Arc::clone(&vals_plan), ShareId(1)));
     let root_plan = Arc::new(Plan::Struct {
         row_count: 4,
         fields: Arc::new(TwoColTable {
@@ -912,7 +907,7 @@ fn duckdb_checked_div_rejected_from_dict_pushdown_and_safe_on_unreferenced_zero(
         row_count: 4,
         fields: Arc::new(TwoColTable {
             dtype: struct_dtype,
-            c0: Arc::new(Plan::dict(zero_codes_plan, vals_plan2, false, ShareId(2))),
+            c0: Arc::new(Plan::dict(zero_codes_plan, vals_plan2, ShareId(2))),
             c1: payload_plan2,
         }),
     });
@@ -996,7 +991,7 @@ fn clickhouse_ascii_lower_eq_pushes_to_dict_values_and_executes_in_emit_project(
         row_count: u64::try_from(num_rows).unwrap_or(0),
         fields: Arc::new(TwoColTable {
             dtype: struct_dtype.clone(),
-            c0: Arc::new(Plan::dict(codes_plan, vals_plan, false, ShareId(10))),
+            c0: Arc::new(Plan::dict(codes_plan, vals_plan, ShareId(10))),
             c1: payload_plan,
         }),
     });
@@ -1060,7 +1055,7 @@ fn clickhouse_ascii_lower_eq_pushes_to_dict_values_and_executes_in_emit_project(
         row_count: u64::try_from(num_rows).unwrap_or(0),
         fields: Arc::new(TwoColTable {
             dtype: struct_dtype,
-            c0: Arc::new(Plan::dict(codes_plan2, vals_plan2, false, ShareId(20))),
+            c0: Arc::new(Plan::dict(codes_plan2, vals_plan2, ShareId(20))),
             c1: payload_plan2,
         }),
     });
@@ -1200,7 +1195,7 @@ fn duckdb_total_order_max_zero_io_when_nan_free_and_automatic_fallback_when_nan_
     ));
 
     let request_agg = ScanRequest::new(None, Emit::scalar_aggregate(vec![req_max.clone()]))
-        .with_reorderable_aggregates(|req| req.func.is::<DuckDbTotalOrderMax>());
+        .with_reorderable_aggregates(|req| req.func().is::<DuckDbTotalOrderMax>());
     let scan_clean = Scan::open_with_scheduler(
         zoned_clean_plan,
         request_agg.clone(),

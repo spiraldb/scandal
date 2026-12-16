@@ -34,7 +34,7 @@ impl SelectorScratch {
             requests
                 .iter()
                 .enumerate()
-                .filter(|(_, req)| req.func.is::<First>() || req.func.is::<Last>())
+                .filter(|(_, req)| req.func().is::<First>() || req.func().is::<Last>())
                 .map(|(idx, req)| (idx, AccumulatorSlot::new(req)))
                 .collect(),
         )
@@ -71,7 +71,8 @@ impl AccumulatorSlot {
     ) -> VortexResult<()> {
         match (self, src) {
             (Self::CountStar(a), Self::CountStar(b)) => {
-                *a = a.saturating_add(mem::take(b));
+                *a = AccumulatorSet::checked_count(*a, *b)?;
+                *b = 0;
             }
             (
                 Self::Accumulator {
@@ -140,6 +141,20 @@ mod tests {
 
     use super::*;
     use crate::compile::EvidenceEvaluator;
+
+    #[test]
+    fn count_overflow_does_not_drain_the_source() -> VortexResult<()> {
+        let mut count = AccumulatorSet::try_new(&[AggRequest::row_count()])?;
+        let mut next = AccumulatorSet::try_new(&[AggRequest::row_count()])?;
+        count.add_row_count(u64::MAX)?;
+        next.add_row_count(1)?;
+        assert!(count.merge_from(&mut next).is_err());
+        assert!(count.merge_partial(0, &Scalar::from(1_u64)).is_err());
+        assert!(count.add_row_count(1).is_err());
+        assert_eq!(count.finish()?, [Scalar::from(u64::MAX)]);
+        assert_eq!(next.finish()?, [Scalar::from(1_u64)]);
+        Ok(())
+    }
 
     #[test]
     fn incompatible_merge_widths_leave_both_sets_available_for_explicit_mapping() -> VortexResult<()>

@@ -1049,7 +1049,7 @@ fn native_column_zones_footer_and_page_range_coalescing() -> VortexResult<()> {
             .is_none()
     );
     let clipped_facts = clipped_pages
-        .resident_zone_facts(key_max.input.as_ref())?
+        .resident_zone_facts(key_max.input())?
         .ok_or_else(|| vortex_err!("missing window facts"))?;
     assert_eq!(
         clipped_facts.partials(&key_max, &ZoneSelection::all(1)),
@@ -1081,7 +1081,7 @@ fn native_column_zones_footer_and_page_range_coalescing() -> VortexResult<()> {
     let (bound, _, _) = run_sans_io(
         &scheduler,
         &file_bytes,
-        clipped.bind_zone_stat(&key, &max.func, key.dtype(), &mut io),
+        clipped.bind_zone_stat(&key, max.func(), key.dtype(), &mut io),
     )?;
     assert!(bound.is_some());
 
@@ -1191,7 +1191,7 @@ fn native_column_zones_footer_and_page_range_coalescing() -> VortexResult<()> {
             .is_none()
     );
     let reused = scoped
-        .resident_zone_facts(max.input.as_ref())?
+        .resident_zone_facts(max.input())?
         .ok_or_else(|| vortex_err!("lost key facts"))?;
     assert_eq!(facts.partials(&max, &one), [answer]);
     assert_eq!(reused.partials(&max, &one), facts.partials(&max, &one));

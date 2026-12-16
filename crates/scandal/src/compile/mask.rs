@@ -184,7 +184,7 @@ impl ScanMasks {
             return None;
         };
         keys.iter()
-            .chain(measures.iter().filter_map(|req| req.input.as_ref()))
+            .chain(measures.iter().filter_map(|req| req.input()))
             .find_map(Self::find_root_in_expr)
     }
 

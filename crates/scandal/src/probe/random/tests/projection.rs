@@ -1,3 +1,5 @@
+mod runs;
+
 use std::sync::Arc;
 
 use vortex_array::arrays::VarBinViewArray;
@@ -132,7 +134,7 @@ fn composite_keys_respect_parent_validity_and_schema_order() -> VortexResult<()>
                 vec![FieldOrdinal(1), FieldOrdinal(0)],
                 None,
             ))
-            .start();
+            .start()?;
         let key = |a: i64, b: i64| CompositeKey::new(vec![a.into(), b.into()]);
         probe.push_input(RandomProbeWave::from_composite_keys(vec![
             key(1, 10),
@@ -172,7 +174,7 @@ fn packed_and_split_projections_agree_on_duplicate_rows_and_misses() -> VortexRe
                 plan.clone(),
                 mask,
                 Arc::new(IoScheduler::new(IoLimits::unlimited(), None)),
-            );
+            )?;
             probe.push_input(RandomProbeWave::from_global_row_ids([1, 99, 0, 1]))?;
             probe.push_input(RandomProbeWave::from_global_row_ids([99]))?;
             let RandomProbeProgress::Batch(hit) = probe.step_inline()? else {
@@ -251,7 +253,7 @@ fn packed_fixed_list_projects_elements_on_hits_and_misses() -> VortexResult<()> 
         leaf(fixed),
         ColumnSelection::from_paths([path]),
         Arc::new(IoScheduler::new(IoLimits::unlimited(), None)),
-    );
+    )?;
     probe.push_input(RandomProbeWave::from_global_row_ids([1, 99, 0, 1]))?;
     probe.push_input(RandomProbeWave::from_global_row_ids([99]))?;
     let RandomProbeProgress::Batch(hit) = probe.step_inline()? else {
@@ -299,7 +301,7 @@ fn empty_projection_still_fetches_packed_parent_validity() -> VortexResult<()> {
         Arc::new(Plan::Leaf(Arc::new(Packed(packed, Some(target))))),
         ColumnSelection::from_indices(Vec::new()),
         io.clone(),
-    );
+    )?;
     probe.push_input(RandomProbeWave::from_global_row_ids([1, 0]))?;
     probe.push_input(RandomProbeWave::from_global_row_ids([3]))?;
     assert!(matches!(
@@ -340,7 +342,7 @@ fn physical_narrowing_cannot_change_nan_or_zero_equality() -> VortexResult<()> {
         let plan = leaf(PrimitiveArray::from_iter([-0.0_f64, f64::NAN]).into_array());
         let mut probe = RandomProbe::builder_default(plan)
             .with_key_schema(KeySchema::sorted_primary(FieldOrdinal(0), order))
-            .start();
+            .start()?;
         probe.push_input(RandomProbeWave::from_scalar_keys([
             0.0_f64,
             f64::from_bits(f64::NAN.to_bits() + 1),
@@ -355,19 +357,23 @@ fn physical_narrowing_cannot_change_nan_or_zero_equality() -> VortexResult<()> {
 
 #[test]
 fn scalar_key_does_not_match_a_composite_prefix() -> VortexResult<()> {
-    for schema in [
-        KeySchema::single(FieldOrdinal(0)),
-        KeySchema::composite(vec![FieldOrdinal(0), FieldOrdinal(1)], None),
-    ] {
-        let mut probe =
-            RandomProbe::builder_default(leaf(PrimitiveArray::from_iter([7_i64]).into_array()))
-                .with_key_schema(schema)
-                .start();
-        probe.push_input(RandomProbeWave::from_composite_keys(vec![
-            CompositeKey::new(vec![7_i64.into(), 99_i64.into()]),
-        ]))?;
-        assert!(probe.step_inline().is_err());
-    }
+    let plan = leaf(PrimitiveArray::from_iter([7_i64]).into_array());
+    assert!(
+        RandomProbe::builder_default(Arc::clone(&plan))
+            .with_key_schema(KeySchema::composite(
+                vec![FieldOrdinal(0), FieldOrdinal(1)],
+                None
+            ))
+            .start()
+            .is_err()
+    );
+    let mut probe = RandomProbe::builder_default(plan)
+        .with_key_schema(KeySchema::single(FieldOrdinal(0)))
+        .start()?;
+    probe.push_input(RandomProbeWave::from_composite_keys(vec![
+        CompositeKey::new(vec![7_i64.into(), 99_i64.into()]),
+    ]))?;
+    assert!(probe.step_inline().is_err());
     Ok(())
 }
 
@@ -376,7 +382,7 @@ fn each_wave_checks_key_types_even_after_a_mixed_width_hit() -> VortexResult<()>
     let plan = leaf(PrimitiveArray::from_iter([7_i64]).into_array());
     let mut probe = RandomProbe::builder_default(plan)
         .with_key_schema(KeySchema::single(FieldOrdinal(0)))
-        .start();
+        .start()?;
     probe.push_input(RandomProbeWave::from_scalar_keys([
         Scalar::from(7_i32),
         Scalar::null(DType::Null),
@@ -428,7 +434,7 @@ fn repeated_composite_keys_scatter_nullable_strings_and_mixed_widths() -> Vortex
             vec![FieldOrdinal(0), FieldOrdinal(1), FieldOrdinal(2)],
             None,
         ))
-        .start();
+        .start()?;
     let key = |name: &'static str, flag: bool| {
         CompositeKey::new(vec![
             1_i64.into(),

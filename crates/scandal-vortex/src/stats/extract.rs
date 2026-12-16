@@ -41,7 +41,7 @@ pub(super) fn resolve_zone_partial<'a>(
     aggregate_fns: &[AggregateFnRef],
     req: &AggRequest,
 ) -> Option<&'a ArrayRef> {
-    let legacy = Stat::from_aggregate_fn(&req.func);
+    let legacy = Stat::from_aggregate_fn(req.func());
     // Legacy truncated extrema require the per-zone precision checks in
     // extract_zone_stats_from_struct even when the scalar type matches.
     let truncated = match legacy {
@@ -52,11 +52,11 @@ pub(super) fn resolve_zone_partial<'a>(
     if truncated.is_some() {
         return None;
     }
-    st.unmasked_field_by_name_opt(req.func.to_string())
+    st.unmasked_field_by_name_opt(req.func().to_string())
         .or_else(|| {
             aggregate_fns
                 .iter()
-                .filter(|stored| stored.can_satisfy(&req.func).is_exact())
+                .filter(|stored| stored.can_satisfy(req.func()).is_exact())
                 .find_map(|stored| st.unmasked_field_by_name_opt(stored.to_string()))
         })
         .or_else(|| st.unmasked_field_by_name_opt(legacy?.name()))

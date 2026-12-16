@@ -45,10 +45,13 @@ impl AggRequest {
     ) -> bool {
         // Mean combines Sum and Count, dividing only after both have merged.
         // SumV2 additionally tracks emptiness and overflow.
-        if !(self.func.is::<Sum>() || self.func.is::<SumV2>() || self.func.is::<Combined<Mean>>()) {
+        if !(self.func().is::<Sum>()
+            || self.func().is::<SumV2>()
+            || self.func().is::<Combined<Mean>>())
+        {
             return false;
         }
-        let Some(input) = &self.input else {
+        let Some(input) = self.input() else {
             return false;
         };
         let (source, lower, upper) = match input.dtype() {

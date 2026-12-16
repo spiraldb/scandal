@@ -76,7 +76,7 @@ fn first_ready_can_progress_under_memory_pressure_without_another_open() {
 fn feedback_only_holds_work_it_can_eliminate() {
     for (feedback, partition, discovery) in [
         (Feedback::None, Ok(Overlap), Overlap),
-        (Feedback::Predicate, Ok(Overlap), Metadata),
+        (Feedback::BoundPredicate, Ok(Overlap), Metadata),
         (
             Feedback::Revisit,
             Err(SchedulingStopReason::AwaitFeedback),
@@ -197,9 +197,15 @@ fn pending_morsels_spend_the_task_window_while_opens_keep_their_own_allowance() 
 fn remote_chunk_overlap_waits_for_a_bound_except_for_tiny_reads() {
     let remote = ObjectLatencyProfile::HIGH_LATENCY_RTT_NS;
     for (feedback, prefix, rtt_ns, bytes, overlap) in [
-        (Feedback::Unbound, false, remote, MIN_PENDING_BYTES, true),
         (
-            Feedback::Unbound,
+            Feedback::AwaitingInitialBound,
+            false,
+            remote,
+            MIN_PENDING_BYTES,
+            true,
+        ),
+        (
+            Feedback::AwaitingInitialBound,
             false,
             remote,
             MIN_PENDING_BYTES + 1,
@@ -212,7 +218,7 @@ fn remote_chunk_overlap_waits_for_a_bound_except_for_tiny_reads() {
             MIN_PENDING_BYTES + 1,
             false,
         ),
-        (Feedback::Predicate, false, remote, 64 * 1024, true),
+        (Feedback::BoundPredicate, false, remote, 64 * 1024, true),
         (
             Feedback::InitialFilter,
             false,
@@ -220,10 +226,16 @@ fn remote_chunk_overlap_waits_for_a_bound_except_for_tiny_reads() {
             MIN_PENDING_BYTES,
             true,
         ),
-        (Feedback::Predicate, true, remote, MIN_PENDING_BYTES, false),
+        (
+            Feedback::BoundPredicate,
+            true,
+            remote,
+            MIN_PENDING_BYTES,
+            false,
+        ),
         (Feedback::Revisit, false, remote, MIN_PENDING_BYTES, false),
         (
-            Feedback::Predicate,
+            Feedback::BoundPredicate,
             false,
             remote - 1,
             MIN_PENDING_BYTES,
@@ -283,7 +295,7 @@ fn a_bound_does_not_override_limits_or_byte_admission() {
         let turn = scheduler.begin(pipeline);
         let demand = TraversalConstraints {
             limited,
-            feedback: Feedback::Predicate,
+            feedback: Feedback::BoundPredicate,
             ..QUERY
         };
         let choice = scheduler.choose(&turn, pipeline, demand, || CAPACITY, || false);
@@ -302,7 +314,7 @@ fn initial_filter_limits_local_payloads_but_leaves_metadata_and_demand_open() {
         (Feedback::InitialFilter, remote - 1, 4, true),
         (Feedback::InitialFilter, 0, 4, false),
         (Feedback::InitialFilter, remote, 4, false),
-        (Feedback::Predicate, remote - 1, 4, false),
+        (Feedback::BoundPredicate, remote - 1, 4, false),
     ] {
         let mut scheduler = WorkerScheduler {
             saw_payload: true,
@@ -340,7 +352,7 @@ fn tiny_remote_estimates_cannot_exhaust_the_normal_task_window() {
         ..Default::default()
     };
     let demand = TraversalConstraints {
-        feedback: Feedback::Predicate,
+        feedback: Feedback::BoundPredicate,
         ..QUERY
     };
     for count in [

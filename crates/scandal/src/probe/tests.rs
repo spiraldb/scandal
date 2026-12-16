@@ -3,11 +3,12 @@
 use std::sync::Arc;
 
 use vortex_array::ExecutionCtx;
+use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_error::{VortexResult, vortex_bail};
 
 use super::{
-    KeySchema, MatchMode, RandomProbe, RandomProbeProgress, RandomProbeWave, SortedProbe,
-    SortedProbeOrderMode, SortedProbeProgress,
+    KeySchema, MatchMode, ProbeCache, RandomProbe, RandomProbeProgress, RandomProbeWave,
+    SortedProbe, SortedProbeOrderMode, SortedProbeProgress,
 };
 use crate::io::{IoLimits, IoScheduler};
 use crate::kernel::SortOrder;
@@ -34,7 +35,7 @@ fn check_point(
 ) -> VortexResult<()> {
     let mut probe = RandomProbe::builder_default(plan)
         .with_key_schema(schema)
-        .start();
+        .start()?;
     probe.push_input(RandomProbeWave::from_global_row_ids(IDS))?;
     probe.push_input(RandomProbeWave::from_scalar_keys(KEYS))?;
     probe.finish_input();
@@ -111,7 +112,7 @@ fn check_sorted(
     )
     .with_match_mode(mode)
     .with_max_wave_keys(1)
-    .start();
+    .start()?;
     let mut keys = KEYS;
     keys.sort_unstable();
     let mut input = keys.iter();
@@ -210,16 +211,16 @@ fn wrong_result_cannot_advance_or_cancel_the_receiving_probe() -> VortexResult<(
     let plan = tagged_run(&ROWS, vec![]);
     let mut sorted = SortedProbe::builder_default(Arc::clone(&plan))
         .with_match_mode(MatchMode::Exclude)
-        .start();
+        .start()?;
     sorted.push_input(&[1_i64, 3])?;
-    let before = sorted.cursor();
+    let before = sorted.earliest_run_cursor();
     let SortedProbeProgress::Compute(gallop) = sorted.step()? else {
         vortex_bail!("expected sorted gallop");
     };
     let result = std::thread::spawn(move || gallop.execute())
         .join()
         .expect("gallop job");
-    let mut point = RandomProbe::new(plan);
+    let mut point = RandomProbe::new(plan)?;
     point.push_input(RandomProbeWave::from_global_row_ids([0]))?;
     let RandomProbeProgress::Compute(addresses) = point.step()? else {
         vortex_bail!("expected point lookup");
@@ -232,7 +233,7 @@ fn wrong_result_cannot_advance_or_cancel_the_receiving_probe() -> VortexResult<(
             .is_err()
     );
     sorted.finish_input();
-    assert_eq!(sorted.cursor(), before);
+    assert_eq!(sorted.earliest_run_cursor(), before);
     assert_eq!(sorted.stats().zones_probed, 0);
     assert!(matches!(sorted.step()?, SortedProbeProgress::Blocked(_)));
     sorted.complete(result)?;
@@ -254,7 +255,7 @@ fn abandoned_matching_cannot_publish_a_partial_anti_join() -> VortexResult<()> {
     for drop_result in [false, true] {
         let mut sorted = SortedProbe::builder_default(tagged_run(&ROWS, vec![]))
             .with_match_mode(MatchMode::Exclude)
-            .start();
+            .start()?;
         sorted.push_input(&[1_i64])?;
         sorted.finish_input();
         let SortedProbeProgress::Compute(gallop) = sorted.step()? else {
@@ -278,4 +279,31 @@ fn abandoned_matching_cannot_publish_a_partial_anti_join() -> VortexResult<()> {
         assert_eq!(sorted.stats().rows_emitted, 0);
     }
     Ok(())
+}
+
+#[test]
+fn projections_bind_even_on_an_empty_later_file() {
+    let first = tagged_run(&ROWS, vec![]);
+    let empty = Arc::new(Plan::Empty {
+        dtype: DType::Primitive(PType::I64, Nullability::NonNullable),
+    });
+    let selection = ColumnSelection::from_indices(vec![FieldOrdinal(1)]);
+    let scheduler = Arc::new(IoScheduler::default());
+    let random = RandomProbe::open_files_with_cache(
+        vec![Arc::clone(&first), Arc::clone(&empty)],
+        selection.clone(),
+        None,
+        Arc::clone(&scheduler),
+        ProbeCache::for_scheduler(&scheduler),
+    );
+    let sorted = SortedProbe::<i64>::open_runs(
+        vec![(first, None), (empty, None)],
+        FieldOrdinal(0),
+        selection,
+        SortOrder::ascending_sql(),
+        SortedProbeOrderMode::KeyOrdered,
+        scheduler,
+    );
+    assert!(random.is_err());
+    assert!(sorted.is_err());
 }

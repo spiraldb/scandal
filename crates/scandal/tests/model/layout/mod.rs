@@ -135,7 +135,7 @@ impl Engine {
         let mut splitter = Splitter::builder(root, target)
             .with_scheduler(Arc::clone(&self.io))
             .with_request(self.launch.request.clone())
-            .start();
+            .start()?;
         let mut idle = false;
         for _ in 0..1024 {
             if let SplitterProgress::Done(splits) = splitter.step()? {

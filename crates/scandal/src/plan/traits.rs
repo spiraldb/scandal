@@ -18,7 +18,9 @@ pub use crate::plan::evidence::{
     ConjunctSatisfaction, EvidenceCost, IndexEvidence, PreparedIndex, ResidentAggregates,
     RootIndex, SecondaryIndex, ZoneSource, ZoneStatRequest,
 };
-pub use crate::plan::fields::{ColumnSelection, FieldMaskOps, FieldOrdinal, ShareId, SlotId};
+pub use crate::plan::fields::{
+    BoundProjection, ColumnSelection, FieldMaskOps, FieldOrdinal, ShareId, SlotId,
+};
 pub use crate::plan::float_extremum::{TotalOrderFloatExtremum, TotalOrderFloatOpts};
 use crate::plan::{MetadataRequest, Plan, ValueBound};
 use futures::future::BoxFuture;

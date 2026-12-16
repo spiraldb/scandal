@@ -11,6 +11,13 @@ use super::{ExpansionRequest, OpenPredicates};
 use crate::compile::program::ResidualConjuncts;
 use crate::format::SubtreeDemand;
 
+impl ExpansionRequest {
+    /// Capture the current generation once, before deriving any subtree demand.
+    pub(crate) fn snapshot_predicates(&mut self) {
+        self.open = OpenPredicates::snapshot(&self.request.program, self.session());
+    }
+}
+
 /// The planner caches full demand per schema and generation. Narrowing
 /// selects compiled slots from this snapshot without observing live inputs.
 #[derive(Debug)]
@@ -28,7 +35,7 @@ impl OpenSnapshot {
             .request
             .table_dtype
             .get_or_insert_with(|| dtype.clone());
-        source.open = OpenPredicates::snapshot(&source.request.program, request.session());
+        source.snapshot_predicates();
         let demand = source.root_demand(dtype);
         Self {
             source: Arc::new(source),

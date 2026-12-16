@@ -18,7 +18,7 @@ impl VortexFileNode {
     pub(super) fn exact_from_footer(&self, request: &AggRequest) -> Option<Scalar> {
         let rows = self.footer.layout().row_count();
         let root = self.footer.layout().dtype();
-        let func = &request.func;
+        let func = request.func();
         if request.is_row_count() {
             return request.try_satisfy_from_zone_stats(None, rows, None);
         }

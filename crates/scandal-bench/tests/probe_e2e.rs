@@ -425,21 +425,21 @@ fn unsorted_multi_file_row_id_probe_vortex_and_parquet_with_deletes_and_coalesci
         None,
         Arc::clone(&scheduler),
         cache,
-    );
+    )?;
 
     // Unsorted `_row_id` wave mixing File 1 (Parquet), File 0 (Vortex), deleted rows (Vortex 500
     // and Parquet RG 1 row 2_500), live Parquet RG 0 row 452 (same local offset as 2_500 - 2_048!),
     // out-of-bounds row 99_999, duplicate request for Parquet row 17, and global `_row_id`!
     let wave = RandomProbeWave::from_row_ids(vec![
-        RowAddress::new(1, 7_777),                   // req 0 -> Parquet row 7777
-        RowAddress::new(0, 500),                     // req 1 -> Deleted in Vortex! (missing)
-        RowAddress::new(0, 42),                      // req 2 -> Vortex row 42
-        RowAddress::new(1, 17),                      // req 3 -> Parquet row 17
-        RowAddress::new(0, 99_999),                  // req 4 -> Out of bounds! (missing)
-        RowAddress::new(1, 17),                      // req 5 -> Duplicate Parquet row 17
+        RowAddress::file(1, 7_777),                  // req 0 -> Parquet row 7777
+        RowAddress::file(0, 500),                    // req 1 -> Deleted in Vortex! (missing)
+        RowAddress::file(0, 42),                     // req 2 -> Vortex row 42
+        RowAddress::file(1, 17),                     // req 3 -> Parquet row 17
+        RowAddress::file(0, 99_999),                 // req 4 -> Out of bounds! (missing)
+        RowAddress::file(1, 17),                     // req 5 -> Duplicate Parquet row 17
         RowAddress::global((TOTAL_ROWS + 9) as u64), // req 6 -> Global _row_id = File 1 row 9!
-        RowAddress::new(1, 2_500),                   // req 7 -> Deleted in Parquet RG 1! (missing)
-        RowAddress::new(1, 452), // req 8 -> Live in Parquet RG 0 (same local offset 452!)
+        RowAddress::file(1, 2_500),                  // req 7 -> Deleted in Parquet RG 1! (missing)
+        RowAddress::file(1, 452), // req 8 -> Live in Parquet RG 0 (same local offset 452!)
     ]);
     probe.push_input(wave)?;
     probe.finish_input();
@@ -534,7 +534,7 @@ fn composite_key_waves_prune_zones_and_warm_s3_fifo_under_zipf_and_cold_bursts()
             Some(key_schema.clone()),
             Arc::clone(&scheduler),
             cache.clone(),
-        );
+        )?;
 
         // Hot working set: 12 keys concentrated in Zones 2 & 11, mixed with deliberate misses
         // (`sub_id = 999` where primary `tenant_id` matches -> tests composite secondary column!)
@@ -705,7 +705,7 @@ fn non_ascending_composite_key_schema_and_deleted_key_filtering() -> VortexResul
         Arc::clone(&scheduler),
     )
     .with_key_schema(rev_schema)
-    .start();
+    .start()?;
 
     let wave = RandomProbeWave::from_composite_keys(vec![
         // req 0: row 5_123 -> `(sub_id = (5123 % 7)*100 = 600, tenant_id = 51_230)` -> LIVE!

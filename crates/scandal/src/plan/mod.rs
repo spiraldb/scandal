@@ -15,7 +15,9 @@ pub mod traits;
 pub mod unnest;
 
 mod chunk_deletes;
+mod dictionary;
 mod domain;
+pub use dictionary::DictionaryCoverage;
 mod integer_sum;
 pub use integer_sum::{IntegerSum, SumWidth};
 mod format_compute;
@@ -64,7 +66,7 @@ pub use traits::{
     Accumulator, AccumulatorRef, AggRequest, AggregateArgs, AggregateDTypes, AggregateEmptyOptions,
     AggregateFn, AggregateFnId, AggregateFnRef, AggregateFnSatisfaction, AggregateFnVTable,
     AggregateFnVTableExt, Arity, ArrayExprExt, AsyncLeafNode, Between, BetweenOptions,
-    BooleanOperator, BoundExpression, ChildName, ColumnSelection, CompareOperator,
+    BooleanOperator, BoundExpression, BoundProjection, ChildName, ColumnSelection, CompareOperator,
     ConjunctSatisfaction, DecodeContext, DeleteSource, DynAccumulator, DynamicExprUpdates,
     DynamicExpression, DynamicExpressionOptions, DynamicExpressionSource, Emit, EvidenceCost,
     ExecutionArgs, ExpansionScope, Expression, Field, FieldGroup, FieldMask, FieldMaskOps,
@@ -176,7 +178,7 @@ pub enum Plan {
         dtype: DType,
         codes: Arc<Plan>,
         values: Arc<Plan>,
-        all_values_referenced: bool,
+        coverage: DictionaryCoverage,
         share_id: ShareId,
     },
     /// Request candidates in the child's physical coordinate system. The
@@ -253,27 +255,6 @@ impl Plan {
             plan = data;
         }
         plan
-    }
-
-    /// Constructs a [`Plan::Dict`] computing `dtype = values.dtype().union_nullability(codes.dtype().nullability())`
-    /// so `Plan::dtype` strictly matches `DictArray` nullability when `codes` is nullable and `values` is non-nullable.
-    #[must_use]
-    pub fn dict(
-        codes: Arc<Plan>,
-        values: Arc<Plan>,
-        all_values_referenced: bool,
-        share_id: ShareId,
-    ) -> Self {
-        let dtype = values
-            .dtype()
-            .union_nullability(codes.dtype().nullability());
-        Self::Dict {
-            dtype,
-            codes,
-            values,
-            all_values_referenced,
-            share_id,
-        }
     }
 
     /// A materialized child may be empty even though its declared span was nonempty.

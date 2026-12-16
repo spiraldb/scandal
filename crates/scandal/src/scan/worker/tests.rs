@@ -50,7 +50,9 @@ use crate::plan::{
     UnnestSpec, ZoneBounds, ZoneSelection, ZoneSource, and, cast, col, dynamic, eq, get_item, gt,
     gt_eq, is_null, lit, lt, lt_eq, not_eq, or, pack, root,
 };
-use crate::scan::{EvidencePolicy, Scan, ScanOptions, ScanOrder, ScanWorkerProgress};
+use crate::scan::{
+    EvidencePolicy, Scan, ScanOptions, ScanOrder, ScanWorkerProgress, TraversalPolicy,
+};
 
 #[derive(Debug)]
 struct CountingLeaf {
@@ -210,12 +212,7 @@ fn shared_dict_values_cached_across_morsels_and_invalidated_on_dynamic_update() 
             byte_len: 0,
             decodes: Arc::clone(&codes_decodes),
         })));
-        let dict = Arc::new(Plan::dict(
-            codes,
-            Arc::clone(&shared_values),
-            true,
-            ShareId(42),
-        ));
+        let dict = Arc::new(Plan::dict(codes, Arc::clone(&shared_values), ShareId(42)));
         let pay = Arc::new(Plan::Leaf(Arc::new(CountingLeaf {
             arr: PrimitiveArray::from_iter([m * 10, m * 10 + 1, m * 10 + 2, m * 10 + 3])
                 .into_array(),
@@ -383,7 +380,6 @@ fn column_indexed_dict_on_s3_respects_roi_gate_floor() -> VortexResult<()> {
             byte_len: 0,
             decodes: Arc::new(AtomicUsize::new(0)),
         }))),
-        true,
         ShareId(9),
     ));
     let eval_calls = Arc::new(AtomicUsize::new(0));
@@ -468,7 +464,6 @@ impl LazyNode for EphemeralDictLazyNode {
                 byte_len: 0,
                 decodes: Arc::new(AtomicUsize::new(0)),
             }))),
-            true,
             ShareId(1),
         ));
         let pay = Arc::new(Plan::Leaf(Arc::new(CountingLeaf {
@@ -2027,7 +2022,6 @@ fn dict_projection_pushdown_skips_values_canonicalization_and_caches_eval_across
                 decodes: Arc::new(AtomicUsize::new(0)),
             }))),
             Arc::clone(&shared_values),
-            false,
             ShareId(77),
         ));
         let cid_plan = Arc::new(Plan::Leaf(Arc::new(CountingLeaf {
@@ -2142,7 +2136,6 @@ fn dict_projection_pushdown_skips_values_canonicalization_and_caches_eval_across
                     decodes: Arc::new(AtomicUsize::new(0)),
                 }))),
                 Arc::clone(&shared_values),
-                false,
                 ShareId(78),
             ))],
         }),
@@ -2923,7 +2916,6 @@ fn advisory_dynamic_bailout_periodic_reprobe_and_dyn_gen_recovery() -> VortexRes
                 decodes: Arc::new(AtomicUsize::new(0)),
             }))),
             Arc::clone(&shared_vals),
-            true,
             ShareId(99),
         ));
         let pay_col = Arc::new(Plan::Leaf(Arc::new(CountingLeaf {
@@ -4466,7 +4458,6 @@ fn nested_struct_dict_filter_and_negative_cost_projection_pushdown_with_nullable
                 decodes: Arc::clone(&total_codes_decodes),
             }))),
             Arc::clone(&shared_values),
-            false,
             ShareId(301),
         ));
         let unused_plan = Arc::new(Plan::Leaf(Arc::new(CountingLeaf {
@@ -4602,7 +4593,7 @@ fn nested_struct_dict_filter_and_negative_cost_projection_pushdown_with_nullable
             arr: VarBinArray::from_strs(vec!["AIR", "RAIL"]).into_array(),
         })));
         let codes = TrackingLeaf::new(PrimitiveArray::from_iter([1_u16, 1, 0, 1]).into_array()).0;
-        let dict_plan = Arc::new(Plan::dict(codes, vals, true, ShareId(302)));
+        let dict_plan = Arc::new(Plan::dict(codes, vals, ShareId(302)));
         let b_plan = Arc::new(Plan::Struct {
             row_count: 4,
             fields: Arc::new(VecFieldSource {
@@ -5124,7 +5115,7 @@ fn nested_struct_group_by_constant_zone_aggregation_and_distinct_dict_values() -
         gb_plan,
         // The fixture has four small signed values. Every subtotal fits in i64.
         ScanRequest::from_program(program_gb)
-            .with_reorderable_aggregates(|req| req.func.is::<Sum>()),
+            .with_reorderable_aggregates(|req| req.func().is::<Sum>()),
         ScanOrder::RowOrdered,
     )?)?;
     assert_eq!(
@@ -5200,7 +5191,7 @@ fn nested_struct_group_by_constant_zone_aggregation_and_distinct_dict_values() -
     groups.sort_by_key(|(k, _)| *k);
     assert_eq!(groups, vec![(None, 1), (Some(10), 1), (Some(20), 2)]);
 
-    // 2. `SELECT DISTINCT a.b` over `Plan::Dict { all_values_referenced: true }`:
+    // 2. `SELECT DISTINCT a.b` over `a dictionary with verified coverage`:
     // - Non-nullable `a`: 0 codes reads & 0 codes decodes!
     // - Nullable `a`: suppresses zero-codes shortcut so `NULL` group is included!
     let build_distinct_dict = |a_validity: Option<Vec<bool>>| {
@@ -5222,7 +5213,10 @@ fn nested_struct_group_by_constant_zone_aggregation_and_distinct_dict_values() -
             TrackingLeaf::new(PrimitiveArray::from_iter([0_u16, 1, 0, 1]).into_array());
         let (vals, _, vals_decodes, _) =
             TrackingLeaf::new(VarBinViewArray::from_iter_str(["alpha", "beta"]).into_array());
-        let dict_plan = Arc::new(Plan::dict(codes, vals, true, ShareId(303)));
+        let dict_plan = Arc::new(
+            // SAFETY: this fixture models a complete code stream referencing every value.
+            unsafe { Plan::dict_with_full_coverage(codes, vals, ShareId(303)) },
+        );
         let val_plan =
             a_validity.map(|bits| TrackingLeaf::new(BoolArray::from_iter(bits).into_array()).0);
         let a_plan = Arc::new(Plan::Struct {
@@ -5356,6 +5350,31 @@ impl ScalarFnVTable for TestRowIdxFn {
 
 fn test_row_idx_expr() -> vortex_expr::Expression {
     TestRowIdxFn.new_expr(crate::plan::ScalarEmptyOptions, [])
+}
+
+#[test]
+fn row_idx_accepts_the_last_identity_but_never_repeats_it() -> VortexResult<()> {
+    let read = |data: Vec<i64>| {
+        let (root, ..) = TrackingLeaf::new(PrimitiveArray::from_iter(data).into_array());
+        let request =
+            ScanRequest::new(None, Emit::Project(test_row_idx_expr().bind(root.dtype())?));
+        let scan = Scan::builder(root, request, ScanOrder::Unordered)?
+            .with_row_idx_offset(u64::MAX)
+            .start();
+        collect_all_batches(&scan)
+    };
+    let mut ctx = ExecutionCtx::new(EvidenceEvaluator::default_session().clone());
+    let one = read(vec![1])?
+        .0
+        .pop()
+        .unwrap()
+        .execute::<PrimitiveArray>(&mut ctx)?;
+    assert_eq!(one.as_slice::<u64>(), &[u64::MAX]);
+    let Err(err) = read(vec![1, 2]) else {
+        panic!("accepted a duplicate row identity")
+    };
+    assert!(err.to_string().contains("row index overflow"), "{err}");
+    Ok(())
 }
 
 #[test]
@@ -5841,6 +5860,26 @@ fn wave1_unnest_paginates_high_fanout_and_preserves_parent_row_idx() -> VortexRe
         })
     };
 
+    // An overflowing parent rejected by the post-filter has no projected identity.
+    let selected = UnnestSpec::new(list_path.clone(), test_row_idx_expr().bind(&virtual_dt)?)
+        .with_post_filter(eq(col("vals"), lit(1i64)).bind(&virtual_dt)?);
+    let scan = Scan::builder(
+        make_chunk(vec![0, 1], vec![0, 1, 2], vec![1, 2]),
+        ScanRequest::new(None, Emit::unnest(selected)),
+        ScanOrder::Unordered,
+    )?
+    .with_row_idx_offset(u64::MAX)
+    .start();
+    let (batches, _) = collect_all_batches(&scan)?;
+    assert_eq!(batches.len(), 1);
+    assert_eq!(
+        batches[0]
+            .clone()
+            .execute::<PrimitiveArray>(&mut ctx)?
+            .as_slice::<u64>(),
+        &[u64::MAX]
+    );
+
     // 2 morsels (`0..2` and `2..4`), parent 1 has 15 elements (`> 4 * max_rows = 12` so a single
     // parent spans multiple Wave-U2/U3 pages even with `post_filter`!), and `row_idx_offset = 1000` (`P0-7` + `P1-1`).
     let chunk0 = make_chunk(
@@ -6194,7 +6233,7 @@ fn wave1_scan_cancel_purges_slots_dict_cache_order_buffer_and_io_scope() -> Vort
     let (codes, _, _, _) = TrackingLeaf::new(PrimitiveArray::from_iter([0_u16, 1]).into_array());
     let (vals, _, _, _) =
         TrackingLeaf::new(VarBinViewArray::from_iter_str(["keep", "drop"]).into_array());
-    let dict = Arc::new(Plan::dict(codes, vals, true, ShareId(999)));
+    let dict = Arc::new(Plan::dict(codes, vals, ShareId(999)));
     let chunk0 = Arc::new(Plan::Struct {
         row_count: 2,
         fields: Arc::new(VecFieldSource {

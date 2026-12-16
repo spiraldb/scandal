@@ -334,12 +334,12 @@ impl ZoneSource for CustomTenantZoneSource {
         let min_key = self.min_key;
         let max_key = self.max_key;
         let partial = if req.is_row_count()
-            || (req.func.is::<Count>() && req.top_field_ordinal() == Some(FieldOrdinal(0)))
+            || (req.func().is::<Count>() && req.top_field_ordinal() == Some(FieldOrdinal(0)))
         {
             Some(Scalar::primitive(rows, Nullability::NonNullable))
-        } else if req.func.is::<Min>() && req.top_field_ordinal() == Some(FieldOrdinal(0)) {
+        } else if req.func().is::<Min>() && req.top_field_ordinal() == Some(FieldOrdinal(0)) {
             Some(Scalar::from(Some(min_key)))
-        } else if req.func.is::<Max>() && req.top_field_ordinal() == Some(FieldOrdinal(0)) {
+        } else if req.func().is::<Max>() && req.top_field_ordinal() == Some(FieldOrdinal(0)) {
             Some(Scalar::from(Some(max_key)))
         } else {
             None
@@ -621,7 +621,7 @@ fn custom_vortex_layout_lowerer_runs_through_scan_splitter_and_host_stream_dynam
     let mut splitter = Scan::splitter(Arc::clone(&custom_plan), 4)
         .with_request(request_split.clone())
         .with_scheduler(Arc::clone(&scheduler))
-        .start();
+        .start()?;
     let splits = loop {
         match splitter.step()? {
             SplitterProgress::Done(s) => break s,

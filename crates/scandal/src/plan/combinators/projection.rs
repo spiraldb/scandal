@@ -211,10 +211,11 @@ impl SchemaProjection {
             Plan::Dict {
                 codes,
                 values,
-                all_values_referenced,
+                coverage,
                 share_id,
                 ..
             } => {
+                let covered = coverage.covers(codes, values);
                 // Nullable codes can make the dictionary nullable even when its values are required.
                 let values = if values.dtype() == &self.physical {
                     self.apply(values)?
@@ -226,12 +227,13 @@ impl SchemaProjection {
                     })
                     .apply(values)?
                 };
-                Ok(Arc::new(Plan::dict(
-                    Arc::clone(codes),
-                    values,
-                    *all_values_referenced,
-                    *share_id,
-                )))
+                Ok(Arc::new(if covered {
+                    // SAFETY: the original binding was checked above. A schema
+                    // remap changes value types, never value count or positions.
+                    unsafe { Plan::dict_with_full_coverage(Arc::clone(codes), values, *share_id) }
+                } else {
+                    Plan::dict(Arc::clone(codes), values, *share_id)
+                }))
             }
             Plan::Leaf(leaf) if self.mappings.is_none() => Ok(Arc::new(Plan::Leaf(Arc::new(
                 CastLeaf::new(Arc::clone(leaf), self.table.clone()),

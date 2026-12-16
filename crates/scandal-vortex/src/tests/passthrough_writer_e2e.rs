@@ -565,7 +565,7 @@ async fn run_four_sst_compaction_suite(session: &VortexSession) -> VortexResult<
         if duplicate_key_policy == DuplicateKeyPolicy::Combine {
             merge = merge.with_window_rows(193);
         }
-        let mut merge = merge.start();
+        let mut merge = merge.start()?;
 
         if duplicate_key_policy == DuplicateKeyPolicy::KeepAll {
             // A single disjoint run would otherwise splice all four columns
@@ -587,7 +587,7 @@ async fn run_four_sst_compaction_suite(session: &VortexSession) -> VortexResult<
                 sort_order,
                 duplicate_key_policy,
                 Arc::clone(&scheduler),
-            );
+            )?;
             let partial_writer = VortexPassthroughWriter::try_with_zone_block_rows(
                 session.clone(),
                 vec![run],
@@ -633,7 +633,7 @@ async fn run_four_sst_compaction_suite(session: &VortexSession) -> VortexResult<
                 duplicate_key_policy,
                 Arc::clone(&scheduler),
             )?
-            .start();
+            .start()?;
             let make_writer = || {
                 VortexPassthroughWriter::try_with_zone_block_rows(
                     session.clone(),
@@ -671,7 +671,7 @@ async fn run_four_sst_compaction_suite(session: &VortexSession) -> VortexResult<
                 duplicate_key_policy,
                 Arc::clone(&scheduler),
             )?
-            .start();
+            .start()?;
             let result = make_writer()?
                 .compact(&mut fresh, &mem_driver, &mut commit_failure)
                 .await;
@@ -861,7 +861,7 @@ async fn run_four_sst_compaction_suite(session: &VortexSession) -> VortexResult<
         DuplicateKeyPolicy::LastWriteWins,
         Arc::clone(&l2_sched),
     )?
-    .start();
+    .start()?;
     let l2_writer = VortexPassthroughWriter::try_with_zone_block_rows(
         session.clone(),
         l2_merge_runs,
@@ -980,7 +980,7 @@ async fn run_four_sst_compaction_suite(session: &VortexSession) -> VortexResult<
         DuplicateKeyPolicy::LastWriteWins,
         Arc::clone(&scheduler),
     )?
-    .start();
+    .start()?;
     let dict_writer = VortexPassthroughWriter::try_with_zone_block_rows(
         session.clone(),
         merge_runs,

@@ -244,13 +244,9 @@ fn sparse_addresses_match_flattened_rows_across_empty_boundaries() -> VortexResu
         .flat_map(|(index, n)| std::iter::repeat_n(index, n as usize))
         .collect();
     for (row, &index) in oracle.iter().enumerate() {
-        assert_eq!(children.partition_index_at_row(row as u64), Some(index));
+        assert_eq!(children.locate(row as u64)?.0, index);
     }
-    assert!(
-        children
-            .partition_index_at_row(oracle.len() as u64)
-            .is_none()
-    );
+    assert!(children.locate(oracle.len() as u64).is_err());
     let parts = children.locate_rows(&[11, 0, 7, 4, 4])?;
     assert_eq!(
         parts

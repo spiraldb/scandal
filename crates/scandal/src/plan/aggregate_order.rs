@@ -39,8 +39,8 @@ impl SumBounds {
     }
 
     pub(crate) fn for_request(req: &AggRequest) -> Option<Self> {
-        let input = req.input.as_ref()?;
-        if !(req.func.is::<Sum>() || req.func.is::<SumV2>())
+        let input = req.input()?;
+        if !(req.func().is::<Sum>() || req.func().is::<SumV2>())
             || !matches!(input.dtype(), DType::Primitive(PType::I64, _))
         {
             return None;

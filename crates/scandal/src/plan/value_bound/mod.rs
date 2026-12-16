@@ -95,7 +95,7 @@ impl MetadataRequest {
     #[must_use]
     pub fn input(&self) -> Option<&BoundExpression> {
         match self {
-            Self::Exact(request) => request.input.as_ref(),
+            Self::Exact(request) => request.input(),
             Self::Bound(bound) => Some(&bound.input),
         }
     }
@@ -110,13 +110,13 @@ impl MetadataRequest {
 
     #[must_use]
     pub fn is<F: AggregateFnVTable>(&self) -> bool {
-        matches!(self, Self::Exact(req) if req.func.is::<F>())
+        matches!(self, Self::Exact(req) if req.func().is::<F>())
     }
 
     #[must_use]
     pub fn as_opt<F: AggregateFnVTable>(&self) -> Option<&F::Options> {
         match self {
-            Self::Exact(req) => req.func.as_opt::<F>(),
+            Self::Exact(req) => req.func().as_opt::<F>(),
             Self::Bound(_) => None,
         }
     }
@@ -132,7 +132,7 @@ impl MetadataRequest {
     pub fn on_field(&self) -> Option<Self> {
         let root = BoundExpression::new_root(self.input()?.dtype().clone());
         Some(match self {
-            Self::Exact(req) => Self::Exact(AggRequest::expr(root, req.func.clone())),
+            Self::Exact(req) => Self::Exact(AggRequest::expr(root, req.func().clone())),
             Self::Bound(req) => Self::Bound(ValueBound {
                 input: root,
                 upper: req.upper,

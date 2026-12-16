@@ -122,13 +122,13 @@ impl ZoneSource for Column {
             Ok(requests
                 .iter()
                 .map(|request| {
-                    if request.func.is::<Count>() {
+                    if request.func().is::<Count>() {
                         return vec![Some(Scalar::from(3_u64))];
                     }
-                    let value = if request.func.is::<Min>() {
+                    let value = if request.func().is::<Min>() {
                         Some(min)
                     } else {
-                        assert!(request.func.is::<Max>());
+                        assert!(request.func().is::<Max>());
                         self.max
                     };
                     vec![value.map(Scalar::from)]
@@ -149,7 +149,7 @@ impl ZoneSource for Column {
             assert!(zones.ordinals().eq([0]));
             assert!(self.min.is_none(), "owned field polled as a future");
             assert_eq!(requests.len(), 1);
-            assert!(requests[0].func.is::<Max>());
+            assert!(requests[0].func().is::<Max>());
             Ok(vec![vec![self.max.map(Scalar::from)]])
         })
     }
@@ -242,10 +242,10 @@ fn missing_or_unzoned_sibling_does_not_force_a_covered_column_read() -> VortexRe
         ];
         // An empty physical mask is not necessarily a row count. If both
         // fields fold, the literal is the sole residual expression.
-        requests.push(AggRequest {
-            input: Some(lit(37_i64).bind(&dtype)?),
-            func: Max.bind(NumericalAggregateOpts::default()),
-        });
+        requests.push(AggRequest::expr(
+            lit(37_i64).bind(&dtype)?,
+            Max.bind(NumericalAggregateOpts::default()),
+        ));
         let plan = Plan::Struct {
             row_count: 3,
             fields: Arc::new(Fields {

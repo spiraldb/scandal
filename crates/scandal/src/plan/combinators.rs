@@ -12,17 +12,17 @@
 
 mod projection;
 
-use crate::kernel::row_set::RowSetRepr;
 use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
+use vortex_array::arrays::primitive::PrimitiveArrayExt;
 use vortex_array::arrays::{ConstantArray, PrimitiveArray};
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_array::scalar::{PValue, Scalar};
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, IntoArray};
-use vortex_buffer::{Buffer, BufferMut};
+use vortex_buffer::BufferMut;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use crate::compile::ZoneStats;
@@ -297,6 +297,19 @@ impl RowIdLeaf {
     }
 }
 
+impl RowSet {
+    /// The last selected ordinal bounds every ID, including sparse selections.
+    pub(crate) fn row_ids(&self, base: u64, validity: Validity) -> VortexResult<PrimitiveArray> {
+        if let Some(bounds) = self.bounds() {
+            base.checked_add(bounds.end - 1)
+                .ok_or_else(|| vortex_err!("row index overflow"))?;
+        }
+        let mut ids = BufferMut::<u64>::with_capacity(usize::try_from(self.len())?);
+        self.visit_runs(|run| ids.extend(run.map(|row| base + row)));
+        Ok(PrimitiveArray::new(ids.freeze(), validity))
+    }
+}
+
 impl LeafNode for RowIdLeaf {
     fn has_fixed_inputs(&self) -> bool {
         true
@@ -318,68 +331,26 @@ impl LeafNode for RowIdLeaf {
         _bufs: &ReadBuffers,
         _cx: &mut DecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
-        let len = usize::try_from(rows.len())
-            .map_err(|_| vortex_err!("RowIdLeaf RowSet length overflow: {}", rows.len()))?;
         let validity = match self.dtype.nullability() {
             Nullability::NonNullable => Validity::NonNullable,
             Nullability::Nullable => Validity::AllValid,
         };
-        let base = self.base_row_id;
-
         match &self.dtype {
             DType::Primitive(PType::U64, _) => {
-                let buf: Buffer<u64> = match rows.repr() {
-                    RowSetRepr::Empty => Buffer::empty(),
-                    RowSetRepr::Range(r) => Buffer::from_iter(r.clone().map(|o| base + o)),
-                    RowSetRepr::Indices(idx) => Buffer::from_iter(idx.iter().map(|&o| base + o)),
-                    _ => {
-                        let mut out = BufferMut::<u64>::with_capacity(len);
-                        for run in rows.to_runs_vec() {
-                            out.extend(run.map(|o| base + o));
-                        }
-                        out.freeze()
-                    }
-                };
-                Ok(PrimitiveArray::new(buf, validity).into_array())
+                Ok(rows.row_ids(self.base_row_id, validity)?.into_array())
             }
             DType::Primitive(PType::I64, _) => {
-                let buf: Buffer<i64> = match rows.repr() {
-                    RowSetRepr::Empty => Buffer::empty(),
-                    RowSetRepr::Range(r) => {
-                        let max_id =
-                            base.checked_add(r.end.saturating_sub(1)).ok_or_else(|| {
-                                vortex_err!("RowIdLeaf i64 overflow at base={base}, end={}", r.end)
-                            })?;
-                        let _ = i64::try_from(max_id).map_err(|_| {
-                            vortex_err!("RowIdLeaf value {max_id} exceeds i64::MAX")
-                        })?;
-                        #[allow(clippy::cast_possible_wrap)]
-                        let b = Buffer::from_iter(r.clone().map(|o| (base + o) as i64));
-                        b
-                    }
-                    RowSetRepr::Indices(idx) => {
-                        let mut out = BufferMut::<i64>::with_capacity(len);
-                        for &o in idx.iter() {
-                            let v = i64::try_from(base.saturating_add(o))
-                                .map_err(|_| vortex_err!("RowIdLeaf ordinal overflow for i64"))?;
-                            out.push(v);
-                        }
-                        out.freeze()
-                    }
-                    _ => {
-                        let mut out = BufferMut::<i64>::with_capacity(len);
-                        for run in rows.to_runs_vec() {
-                            for o in run {
-                                let v = i64::try_from(base.saturating_add(o)).map_err(|_| {
-                                    vortex_err!("RowIdLeaf ordinal overflow for i64")
-                                })?;
-                                out.push(v);
-                            }
-                        }
-                        out.freeze()
-                    }
-                };
-                Ok(PrimitiveArray::new(buf, validity).into_array())
+                let ids = rows.row_ids(self.base_row_id, validity)?;
+                if ids
+                    .as_slice::<u64>()
+                    .last()
+                    .is_some_and(|&id| id > i64::MAX as u64)
+                {
+                    vortex_bail!("RowIdLeaf value exceeds i64::MAX");
+                }
+                Ok(ids
+                    .reinterpret_cast(vortex_array::dtype::PType::I64)
+                    .into_array())
             }
             other => vortex_bail!("unsupported RowIdLeaf dtype: {other:?}"),
         }

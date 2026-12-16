@@ -3,7 +3,9 @@ use std::sync::Arc;
 use futures::future::BoxFuture;
 use vortex_error::{VortexResult, vortex_bail};
 
-use super::{FrontierSlot, PlanSegment, Splitter, SplitterStats};
+use super::frontier::FrontierSlot;
+use super::segment::PlanSegment;
+use super::{Splitter, SplitterStats};
 use crate::kernel::RowSet;
 use crate::operator::scan::ScanRequest;
 use crate::plan::{
@@ -31,8 +33,6 @@ fn zoned_runs_rebase_pending_deletes_before_combining_nested_masks() -> VortexRe
     let plan = Arc::new(Plan::Leaf(Arc::new(RowIdLeaf::new(0, 10))));
     let seg = PlanSegment {
         root_row_range: 20..30,
-        source_row_range: 0..10,
-        source_id: None,
         plan: Arc::clone(&plan),
         pending_deletes: Some(Arc::new(Positions(RowSet::from_ranges([4..5, 9..10])))),
         deleted: None,
@@ -40,7 +40,7 @@ fn zoned_runs_rebase_pending_deletes_before_combining_nested_masks() -> VortexRe
         estimated_live_rows: 10,
     };
     let mut candidates = Vec::new();
-    Splitter::finish_zoned_segment(
+    PlanSegment::finish_zoned_segment(
         seg,
         plan,
         Some(vec![3..6, 7..10]),
@@ -63,7 +63,7 @@ fn zoned_runs_rebase_pending_deletes_before_combining_nested_masks() -> VortexRe
                 .pending_deletes
                 .ok_or_else(|| vortex_error::vortex_err!("lost outer delete"))?,
         });
-        let SplitterProgress::Done(splits) = Splitter::builder(root, 1).start().step()? else {
+        let SplitterProgress::Done(splits) = Splitter::builder(root, 1).start()?.step()? else {
             vortex_bail!("unexpected I/O")
         };
         assert_eq!(
@@ -94,7 +94,7 @@ fn request_candidates_and_stored_deletes_rebase_independently_at_live_cuts() -> 
         });
         let mut splitter = Splitter::builder(root, 2)
             .with_respect_seek_granularity(false)
-            .start();
+            .start()?;
         let SplitterProgress::Done(parts) = splitter.step()? else {
             vortex_bail!("unexpected pending delete")
         };
@@ -178,7 +178,7 @@ fn splitter_snaps_cuts_to_split_advice_when_both_sides_have_live_rows() -> Vorte
         preferred_cuts: Arc::from([40_u64, 80]),
     })));
     // Unfiltered: raw_cut is 50, max_drift is 25, snaps to preferred_cut 40.
-    let SplitterProgress::Done(splits) = Splitter::builder(Arc::clone(&leaf), 2).start().step()?
+    let SplitterProgress::Done(splits) = Splitter::builder(Arc::clone(&leaf), 2).start()?.step()?
     else {
         vortex_bail!("unexpected I/O")
     };
@@ -192,7 +192,7 @@ fn splitter_snaps_cuts_to_split_advice_when_both_sides_have_live_rows() -> Vorte
         data: leaf,
         deletes: Arc::new(Positions(RowSet::from_range(0..45))),
     });
-    let SplitterProgress::Done(splits) = Splitter::builder(deleted, 2).start().step()? else {
+    let SplitterProgress::Done(splits) = Splitter::builder(deleted, 2).start()?.step()? else {
         vortex_bail!("unexpected I/O")
     };
     assert_eq!(splits.len(), 2);
@@ -248,7 +248,7 @@ fn physical_cuts_use_only_requested_columns() -> VortexResult<()> {
             ScanRequest::project_columns(&dtype, None, ColumnSelection::from_indices(fields))?;
         let SplitterProgress::Done(parts) = Splitter::builder(plan.clone(), 2)
             .with_request(request)
-            .start()
+            .start()?
             .step()?
         else {
             vortex_bail!("unexpected I/O")
@@ -272,7 +272,7 @@ fn physical_cuts_use_only_requested_columns() -> VortexResult<()> {
     )?;
     let SplitterProgress::Done(parts) = Splitter::builder(swapped, 2)
         .with_request(request)
-        .start()
+        .start()?
         .step()?
     else {
         vortex_bail!("unexpected I/O")

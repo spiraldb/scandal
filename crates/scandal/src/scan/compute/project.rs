@@ -7,7 +7,7 @@ use vortex_array::arrays::scalar_fn::{AnyScalarFn, ScalarFnArrayExt};
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{
     Dict, DictArray, FixedSizeList, FixedSizeListArray, List, ListArray, ListView, ListViewArray,
-    PrimitiveArray, RunEnd, ScalarFn, ScalarFnArray, Struct, StructArray,
+    RunEnd, ScalarFn, ScalarFnArray, Struct, StructArray,
 };
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
@@ -17,7 +17,7 @@ use vortex_array::scalar_fn::ScalarFnVTableExt;
 use vortex_array::scalar_fn::builtin::get_item::GetItem;
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
-use vortex_error::VortexResult;
+use vortex_error::{VortexResult, vortex_err};
 use vortex_expr::ArrayExprExt;
 use vortex_expr::traversal::{NodeExt, Transformed};
 use vortex_functions::list_transform::ListTransform;
@@ -35,6 +35,19 @@ use super::{
     ComputeSnapshot, DecodedOutput, MorselExecution, apply_residual_filters_to_decoded,
     peel_dict_plan,
 };
+
+impl ComputeSnapshot {
+    /// Row identities are absolute, even for filtered or repeated parents.
+    /// Check only emitted positions so the last representable row remains legal.
+    pub(in crate::scan) fn row_indices(&self, start: u64, rows: &RowSet) -> VortexResult<ArrayRef> {
+        let base = self
+            .bindings
+            .row_idx_offset
+            .checked_add(start)
+            .ok_or_else(|| vortex_err!("row index overflow"))?;
+        Ok(rows.row_ids(base, Validity::NonNullable)?.into_array())
+    }
+}
 
 fn decode_output_columns(
     execution: &mut MorselExecution,
@@ -210,14 +223,8 @@ pub(super) fn decode_morsel(
             let arr = if is_direct_projection(&proj_expr, decoded.dtype()) {
                 decoded
             } else if expr_contains_row_idx(&proj_expr) {
-                let base = snapshot.row_idx_base(&execution.morsel);
-                let mut row_ids = Vec::with_capacity(decoded.len());
-                for run in live_rows.to_runs_vec() {
-                    for r in run {
-                        row_ids.push(base.saturating_add(r));
-                    }
-                }
-                let row_ids_arr = PrimitiveArray::from_iter(row_ids).into_array();
+                let row_ids_arr = snapshot
+                    .row_indices(execution.morsel.physical_row_range().start, &live_rows)?;
                 let rebound = rebind_bound_expr(&proj_expr, decoded.dtype())?;
                 let applied = if snapshot.bindings.program.has_dict_projection_pushdown() {
                     eval_expr_with_dict_pushdown(
@@ -265,7 +272,7 @@ pub(super) fn decode_morsel(
         Emit::Unnest(_) => execute_unnest_on_decoded_batch(
             decoded,
             &live_rows,
-            snapshot.row_idx_base(&execution.morsel),
+            execution.morsel.physical_row_range().start,
             snapshot,
             exec_ctx,
         )?
