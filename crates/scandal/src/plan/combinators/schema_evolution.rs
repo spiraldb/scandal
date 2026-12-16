@@ -174,9 +174,9 @@ impl SchemaEvolution {
                 .or_else(|| name_to_ordinal.get(target.name.as_ref()).copied());
 
             if let Some(phys_ord) = matched {
-                let phys_dt = phys_fields
-                    .field_by_index(phys_ord.0)
-                    .ok_or_else(|| vortex_error::vortex_err!("missing physical field {phys_ord:?}"))?;
+                let phys_dt = phys_fields.field_by_index(phys_ord.0).ok_or_else(|| {
+                    vortex_error::vortex_err!("missing physical field {phys_ord:?}")
+                })?;
                 if !Self::is_safe_promotion(&phys_dt, &target.dtype) {
                     vortex_bail!(
                         "unsafe schema evolution for column '{}': cannot promote {:?} to {:?}",
@@ -214,7 +214,12 @@ impl SchemaEvolution {
         physical_field_ids: Option<&[Option<i32>]>,
     ) -> VortexResult<RemapFieldSource> {
         let mappings = self.resolve_mappings(physical_fields.dtype(), physical_field_ids)?;
-        RemapFieldSource::new(physical_fields, row_count, self.table_dtype.clone(), mappings)
+        RemapFieldSource::new(
+            physical_fields,
+            row_count,
+            self.table_dtype.clone(),
+            mappings,
+        )
     }
 
     /// Builds a [`Plan::Struct`] backed by [`RemapFieldSource`], wrapping any synthesized
@@ -303,8 +308,8 @@ impl SchemaEvolution {
         if parent_validity.iter().all(|&v| v) {
             return Ok(nullable_base);
         }
-        let validity = Validity::from_iter(parent_validity.iter().copied());
-        Ok(vortex_array::arrays::MaskedArray::try_new(nullable_base, validity)?.into_array())
+        let mask = vortex_array::mask::Mask::from_iter(parent_validity.iter().copied());
+        vortex_array::builtins::ArrayBuiltins::mask(&nullable_base, &mask)
     }
 }
 
