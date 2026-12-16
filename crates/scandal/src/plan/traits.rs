@@ -67,6 +67,7 @@ pub use vortex_functions::expr::{
 pub struct DecodeContext<'a> {
     canonical_slots: &'a CanonicalSlots,
     col_cache: &'a mut ColumnCache,
+    scratch: Option<&'a mut crate::morsel::WorkerScratch>,
 }
 
 impl<'a> DecodeContext<'a> {
@@ -76,6 +77,21 @@ impl<'a> DecodeContext<'a> {
         Self {
             canonical_slots,
             col_cache,
+            scratch: None,
+        }
+    }
+
+    /// Creates a new `DecodeContext` with a worker-owned [`crate::morsel::WorkerScratch`] pool.
+    #[must_use]
+    pub fn with_scratch(
+        canonical_slots: &'a CanonicalSlots,
+        col_cache: &'a mut ColumnCache,
+        scratch: &'a mut crate::morsel::WorkerScratch,
+    ) -> Self {
+        Self {
+            canonical_slots,
+            col_cache,
+            scratch: Some(scratch),
         }
     }
 
@@ -94,6 +110,11 @@ impl<'a> DecodeContext<'a> {
     /// Returns a mutable reference to the morsel-local `ColumnCache`.
     pub fn col_cache_mut(&mut self) -> &mut ColumnCache {
         self.col_cache
+    }
+
+    /// Returns a mutable reference to the optional worker-owned scratch buffer pool.
+    pub fn scratch_mut(&mut self) -> Option<&mut crate::morsel::WorkerScratch> {
+        self.scratch.as_deref_mut()
     }
 }
 
@@ -156,6 +177,20 @@ pub trait LeafNode: Send + Sync + fmt::Debug + 'static {
         _keys: &KeySlice<'_>,
         _order: &SortOrder,
         _bufs: &ReadBuffers,
+    ) -> Option<VortexResult<RowSet>> {
+        None
+    }
+    /// Optional fused filter-during-decode hook for simple single-column predicates.
+    ///
+    /// Evaluates `_predicate` over `_rows` directly on encoded storage without materializing
+    /// rejected values into an `ArrayRef`, returning the surviving `RowSet`.
+    /// Returns `None` if the leaf or predicate is unsupported, falling back to `decode` + eval.
+    fn eval_filter(
+        &self,
+        _rows: &RowSet,
+        _predicate: &BoundExpression,
+        _bufs: &ReadBuffers,
+        _cx: &mut DecodeContext<'_>,
     ) -> Option<VortexResult<RowSet>> {
         None
     }
@@ -245,6 +280,11 @@ pub trait LazyNode: Send + Sync + fmt::Debug + 'static {
     /// Capacity ownership alone gives no such guarantee.
     fn accepts_root_deletes(&self) -> bool {
         false
+    }
+
+    /// Optional serializable split descriptor for distributed split handoff.
+    fn split_descriptor(&self) -> Option<crate::split::SplitDescriptor> {
+        None
     }
 
     /// Like [`FieldSource::preview_reads`], without expansion. Only return

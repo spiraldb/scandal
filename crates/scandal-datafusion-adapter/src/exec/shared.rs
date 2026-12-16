@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 
 use arrow_array::RecordBatch;
-use arrow_schema::SchemaRef;
+use arrow_schema::{Field as ArrowField, SchemaRef};
 use datafusion::common::{DataFusionError, Result as DFResult};
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::physical_plan::metrics::{
@@ -189,12 +189,14 @@ impl ScanStreams {
             .map_or_else(|| self.metrics.last.lock().clone(), |run| run.snapshot())
     }
 
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn execute<F: Future<Output = DFResult<SharedScanState>> + Send + 'static>(
         &self,
         partition: usize,
         partition_count: usize,
         metrics: &ExecutionPlanMetricsSet,
         schema: SchemaRef,
+        col_perm: Option<Vec<usize>>,
         init: impl FnOnce() -> F,
         convert: impl FnMut(RecordBatch) -> DFResult<RecordBatch> + Send + Unpin + 'static,
     ) -> DFResult<SendableRecordBatchStream> {
@@ -217,11 +219,19 @@ impl ScanStreams {
         };
         let baseline = BaselineMetrics::new(metrics, partition);
         let output = Arc::clone(&schema);
+        let target_struct_field = (col_perm.is_none() && !schema.fields().is_empty())
+            .then(|| Arc::new(ArrowField::new_struct("", schema.fields().clone(), false)));
         let open = async move {
             let run = ticket.start().await?;
             let ctx = ExecutionCtx::new(run.scan().session().clone());
             let arrays = run.state.arrays()?;
-            let inner = ScandalArrowStream::new(arrays, schema, ctx);
+            let mut inner = ScandalArrowStream::new(arrays, schema, ctx);
+            if let Some(field) = target_struct_field {
+                inner = inner.with_target_struct_field(field);
+            }
+            if let Some(perm) = col_perm {
+                inner = inner.with_col_perm(perm);
+            }
             Ok::<_, DataFusionError>(Converted {
                 active: Some((inner, ticket)),
                 baseline,

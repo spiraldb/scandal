@@ -224,6 +224,8 @@ pub struct IoScheduler {
     drivers: drivers::Drivers,
     orphan_epoch: PaddedU64,
     metadata_cache: Arc<crate::io::MetadataCache>,
+    adaptive_concurrency: Option<Mutex<crate::kernel::adaptive_concurrency::AdaptiveConcurrency>>,
+    effective_concurrency: AtomicUsize,
 }
 
 impl fmt::Debug for IoScheduler {
@@ -272,6 +274,8 @@ impl IoScheduler {
             drivers: drivers::Drivers::default(),
             orphan_epoch: PaddedU64(AtomicU64::new(0)),
             metadata_cache: Arc::new(crate::io::MetadataCache::new()),
+            adaptive_concurrency: None,
+            effective_concurrency: AtomicUsize::new(limits.concurrency),
         }
     }
 
@@ -498,6 +502,42 @@ impl IoScheduler {
                         / 4
                 };
             shard.latency_bw_bps.store(next_bw, Ordering::Relaxed);
+        }
+        if let Some(aimd) = &self.adaptive_concurrency {
+            let rtt_ns = first_byte_ns.saturating_sub(dispatch_ns);
+            let next_limit = aimd.lock().observe_transfer_sample_ns(rtt_ns, complete_ns);
+            self.effective_concurrency
+                .store(next_limit, Ordering::Relaxed);
+        }
+    }
+
+    /// Enables sans-IO AIMD adaptive concurrency bounded by `config`.
+    #[must_use]
+    pub fn with_adaptive_concurrency(
+        mut self,
+        mut config: crate::kernel::adaptive_concurrency::AdaptiveConcurrencyConfig,
+    ) -> Self {
+        config.max_concurrency = config.max_concurrency.min(self.limits.concurrency);
+        let aimd = crate::kernel::adaptive_concurrency::AdaptiveConcurrency::new(config);
+        self.effective_concurrency
+            .store(aimd.current_limit(), Ordering::Relaxed);
+        self.adaptive_concurrency = Some(Mutex::new(aimd));
+        self
+    }
+
+    /// Returns the current effective concurrency limit (adaptive if enabled, otherwise `limits.concurrency`).
+    #[must_use]
+    pub fn effective_concurrency(&self) -> usize {
+        self.effective_concurrency.load(Ordering::Relaxed)
+    }
+
+    /// Signals a remote throttle (e.g. HTTP 429 / 503 SlowDown) at `now_ns: u64`
+    /// to trigger multiplicative decrease when adaptive concurrency is enabled.
+    pub fn observe_throttle_ns(&self, _id: ObjectId, now_ns: u64) {
+        if let Some(aimd) = &self.adaptive_concurrency {
+            let next_limit = aimd.lock().observe_throttle_ns(now_ns);
+            self.effective_concurrency
+                .store(next_limit, Ordering::Relaxed);
         }
     }
 

@@ -7,10 +7,11 @@ rust-version.workspace = true
 license.workspace = true
 
 [features]
-default = ["vortex-io", "probe", "merge"]
+default = ["vortex-io", "probe", "merge", "serde"]
 loom = ["dep:loom"]
 merge = [ "dep:vortex-row"]
 probe = ["dep:vortex-row"]
+serde = ["dep:serde", "dep:serde_json"]
 tokio = ["dep:tokio"]
 vortex-io = ["dep:vortex-io"]
 
@@ -27,6 +28,8 @@ memchr = { workspace = true }
 parking_lot = { workspace = true }
 roaring = { workspace = true }
 rustc-hash = { workspace = true }
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
 smallvec = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "sync"], optional = true }
 vortex-array = { workspace = true }

@@ -224,7 +224,7 @@ impl IoScheduler {
     /// slot, because it can coexist with an unrelated orphan transfer.
     pub(crate) fn has_io_overlap(&self) -> bool {
         let issued = self.in_flight_reads();
-        if issued == 0 || issued >= self.limits.concurrency {
+        if issued == 0 || issued >= self.effective_concurrency() {
             return false;
         }
         let Some(schedule) = self.ready_stripes.schedule.try_lock() else {

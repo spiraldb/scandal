@@ -155,6 +155,14 @@ impl LazyNode for VortexFileNode {
         true
     }
 
+    fn split_descriptor(&self) -> Option<scandal::split::SplitDescriptor> {
+        Some(scandal::split::SplitDescriptor::new(
+            "vortex",
+            scandal::split::SplitObjectDescriptor::from(&self.object),
+            0..self.footer.layout().row_count(),
+        ))
+    }
+
     fn is_reusable_metadata(&self) -> bool {
         true
     }

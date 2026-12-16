@@ -437,6 +437,7 @@ impl ScanWorker {
                 Ok(true)
             }
             Poll::Ready(None) => {
+                self.stats.kv_cache_misses += 1;
                 self.resume_cache_miss(pending.continuation)?;
                 Ok(true)
             }
@@ -451,13 +452,18 @@ impl ScanWorker {
         let range = continuation.context().row_placement.delivery_row_range();
         match output {
             CacheOutput::Miss(prefix) => {
+                self.stats.kv_cache_misses += 1;
                 if let Some(prefix) = prefix {
                     self.accumulators = prefix;
                 }
                 self.resume_cache_miss(continuation)
             }
-            CacheOutput::Batch(batch) => self.stage_metadata_batch(range, batch),
+            CacheOutput::Batch(batch) => {
+                self.stats.kv_cache_hits += 1;
+                self.stage_metadata_batch(range, batch)
+            }
             CacheOutput::Scalar(contribution) => {
+                self.stats.kv_cache_hits += 1;
                 if let Some(batch) = self.complete_contribution(contribution) {
                     self.push_ready_batch(batch);
                 }

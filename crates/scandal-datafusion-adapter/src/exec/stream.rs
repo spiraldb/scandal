@@ -30,8 +30,14 @@ pub(crate) fn reconcile_batch(
     }
 
     let source = batch.schema();
-    if is_identity_perm && source == *projected_schema {
-        return Ok(batch);
+    if is_identity_perm {
+        if Arc::ptr_eq(&source, projected_schema) {
+            return Ok(batch);
+        }
+        if source.fields() == projected_schema.fields() {
+            return RecordBatch::try_new(Arc::clone(projected_schema), batch.columns().to_vec())
+                .map_err(DataFusionError::from);
+        }
     }
 
     // Bind by name only if the physical order differs. The usual

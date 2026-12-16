@@ -1127,6 +1127,7 @@ impl ExecutionPlan for ScandalExec {
             self.output_partitions,
             &self.metrics,
             Arc::clone(&projected_schema),
+            (!is_identity_perm).then(|| col_perm.to_vec()),
             || {
                 let exec = Arc::clone(self.init_exec.get_or_init(|| Arc::new(self.fresh_clone())));
                 async move { exec.init_shared_state() }

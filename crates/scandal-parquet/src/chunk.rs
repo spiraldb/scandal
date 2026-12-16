@@ -371,6 +371,52 @@ impl LeafNode for ParquetColumnChunk {
         )
     }
 
+    fn eval_filter(
+        &self,
+        rows: &RowSet,
+        predicate: &scandal::plan::BoundExpression,
+        bufs: &ReadBuffers,
+        _cx: &mut DecodeContext<'_>,
+    ) -> Option<VortexResult<RowSet>> {
+        let pred = scandal::plan::SimpleColumnPredicate::parse(predicate)?;
+        if self.col_descr.max_rep_level() != 0 || self.col_descr.max_def_level() > 1 {
+            return None;
+        }
+        if !matches!(
+            self.col_descr.physical_type(),
+            PhysicalType::INT32 | PhysicalType::INT64 | PhysicalType::FLOAT | PhysicalType::DOUBLE
+        ) {
+            return None;
+        }
+        if !matches!(self.dtype, DType::Primitive(..)) {
+            return None;
+        }
+        let needed = match self.planned_ranges(rows) {
+            Ok(n) => n,
+            Err(e) => return Some(Err(e)),
+        };
+        let slices = match slice_range_pairs_from_read_buffers(self.object_id, &needed, bufs) {
+            Ok(s) => s,
+            Err(e) => return Some(Err(e)),
+        };
+        match crate::pages::selective_filter::try_eval_plain_primitive_filter(
+            &self.col_meta,
+            &self.col_descr,
+            &self.dtype,
+            self.file_len,
+            self.rg_rows,
+            self.page_locations.as_deref(),
+            &self.window_range,
+            rows,
+            &slices,
+            &pred,
+        ) {
+            Ok(Some(surviving)) => Some(Ok(surviving)),
+            Ok(None) => None,
+            Err(e) => Some(Err(e)),
+        }
+    }
+
     fn probe_sorted(
         &self,
         keys: &KeySlice<'_>,
