@@ -41,6 +41,12 @@ pub trait ZoneInputs: Sync {
         true
     }
 
+    /// Opt in to resolving a mixed descriptor under SkipOptionalEvidence.
+    /// The provider must use ZoneDemand::resolve to omit cold tables.
+    fn has_resident_parts(&self, _descriptor: &Self::Descriptor) -> bool {
+        false
+    }
+
     /// Reject requests known to be absent before loading the table.
     fn supports(_descriptor: &Self::Descriptor, _agg: &AggregateFnRef) -> bool {
         true
@@ -291,7 +297,11 @@ impl<'a, S: ZoneInputs> OpeningEvidence<'a, S> {
             };
             let input = &self.inputs[id];
             let usable = input.descriptor.as_ref().is_some_and(|desc| {
-                (!resident_only || input.facts.is_some() || S::resident(desc))
+                (!resident_only
+                    || input.facts.is_some()
+                    || S::resident(desc)
+                    || (self.policy == EvidencePolicy::SkipOptionalEvidence
+                        && self.source.has_resident_parts(desc)))
                     && S::supports(desc, stat.aggregate_fn())
             });
             if usable && !inputs.contains(&id) {

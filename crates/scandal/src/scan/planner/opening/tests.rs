@@ -18,9 +18,12 @@ use crate::compile::evidence::ZoneFacts;
 use crate::compile::{EvidenceEvaluator, ScanProgram, ZoneStats};
 use crate::io::{IoLimits, IoScheduler};
 use crate::plan::{ColMask, FieldId, FieldMaskOps, IoCx};
+use crate::scan::EvidencePolicy;
 
 #[derive(Default)]
 struct Maps {
+    mixed: bool,
+    policy: EvidencePolicy,
     absent_b: bool,
     gap: bool,
     fail: bool,
@@ -42,6 +45,10 @@ impl ZoneInputs for Maps {
         id.0 == 1
     }
 
+    fn has_resident_parts(&self, id: &FieldId) -> bool {
+        self.mixed && id.0 == 0
+    }
+
     fn supports(id: &FieldId, agg: &AggregateFnRef) -> bool {
         id.0 == 0 || !agg.is::<Max>()
     }
@@ -57,16 +64,19 @@ impl ZoneInputs for Maps {
         let parts: Vec<_> = [0..3, 3..7, 7..10]
             .into_iter()
             .filter(|span| !self.gap || span.start != 3)
-            .map(|rows| ZonePart {
-                rows,
-                zone_rows: 4,
-                resident,
-                table: (),
+            .map(|rows| {
+                let hot = resident || (self.has_resident_parts(id) && rows.start == 3);
+                ZonePart {
+                    rows,
+                    zone_rows: 4,
+                    resident: hot,
+                    table: hot,
+                }
             })
             .collect();
         demand
-            .resolve(10, input, &parts, io, |_, _| async move {
-                if !resident {
+            .resolve(10, input, &parts, io, |&hot, _| async move {
+                if !hot {
                     self.reads.fetch_add(1, Ordering::Relaxed);
                 }
                 if self.fail {
@@ -116,19 +126,39 @@ impl Maps {
         let scope = scheduler.scope();
         let mut session = scope.session();
         let mut io = IoCx::new(&scope, &mut session);
-        OpeningEvidence::new(
+        let dtype = schema();
+        let mut evidence = OpeningEvidence::new(
             10,
-            &schema(),
+            &dtype,
             self.whole
                 .then(|| Arc::new(BrokenFooter) as Arc<dyn ZoneSource>),
             self,
             EvidenceEvaluator::default_session(),
-        )
-        .evaluate::<false>(&conjuncts, &mut io)
-        .now_or_never()
-        .expect("inline")
-        .map(|(windows, _)| windows)
+        );
+        evidence.policy = self.policy;
+        evidence
+            .evaluate::<false>(&conjuncts, &mut io)
+            .now_or_never()
+            .expect("inline")
+            .map(|(windows, _)| windows)
     }
+}
+
+#[test]
+fn skip_optional_prunes_only_the_resident_middle_table() -> VortexResult<()> {
+    let mut maps = Maps {
+        mixed: true,
+        policy: EvidencePolicy::SkipOptionalEvidence,
+        ..Default::default()
+    };
+    let filter = lt(field("a"), lit(5_i32));
+    assert_eq!(maps.prune(vec![filter.clone()])?.windows, vec![0..3, 7..10]);
+    assert_eq!(maps.reads.load(Ordering::Relaxed), 0);
+
+    maps.policy = EvidencePolicy::default();
+    assert_eq!(maps.prune(vec![filter])?.rows, 0);
+    assert_eq!(maps.reads.load(Ordering::Relaxed), 2);
+    Ok(())
 }
 
 #[test]

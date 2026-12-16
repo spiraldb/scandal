@@ -75,18 +75,13 @@ impl ParquetFile {
         zone_aggregation: bool,
     ) -> ParquetPlanBuilder {
         let requirements = request.requirements();
-        let one_zone = zone_aggregation || requirements.ordered.is_some();
-        let skip_runtime_zones = requirements.dynamic_zone_cols.is_empty()
-            && !one_zone
-            && request.allows_open_pruning()
-            && !request.is_scalar_aggregate();
         let mut builder = ParquetPlanBuilder::new(self.session.clone(), object)
             .with_membership_leaves(self.membership_leaves(request))
             .with_probe_counters(request.index_probes().cloned())
             .with_projected_cols(self.open_cols(request))
             .with_dictionary_columns(request)
             .with_dynamic_zone_cols(requirements.dynamic_zone_cols.clone())
-            .with_skip_runtime_zone_index(skip_runtime_zones)
+            .with_skip_runtime_zone_index(!request.needs_runtime_zones(zone_aggregation))
             .with_file_len(self.file_len)
             .with_file_deletes(request.deletes().cloned());
         builder.morsels = request.page_morsels(self.metadata.num_row_groups(), zone_aggregation);
@@ -155,8 +150,8 @@ impl ParquetFile {
         let prune = request.allows_open_pruning();
         let metadata = &self.metadata;
         let predicates = request.open_conjuncts();
-        let (open_rgs, static_zones_pruned, dynamic_zones_pruned) = if prune {
-            let (groups, selection) = ParquetStatsExtractor::select_groups(
+        let (open_rgs, static_zones_pruned, dynamic_zones_pruned, footer) = if prune {
+            let mut footer = ParquetStatsExtractor::select_groups(
                 metadata,
                 &self.schema_map,
                 predicates,
@@ -164,12 +159,13 @@ impl ParquetFile {
                 &self.session,
             )?;
             (
-                groups,
-                selection.static_zones_pruned,
-                selection.dynamic_zones_pruned,
+                std::mem::take(&mut footer.kept),
+                footer.selection.static_zones_pruned,
+                footer.selection.dynamic_zones_pruned,
+                Some(footer),
             )
         } else {
-            ((0..metadata.num_row_groups()).collect(), 0, 0)
+            ((0..metadata.num_row_groups()).collect(), 0, 0, None)
         };
         let prefer_zone_aggregation =
             prune && zone_aggregation && !request.requires_field_sources();
@@ -199,7 +195,13 @@ impl ParquetFile {
                 return Ok(GroupPlanning::ReadPages(Box::new((plan, pages))));
             }
             if request.may_read_page_indexes() {
-                plan.builder = plan.builder.with_page_refinement(pages);
+                let proofs = match footer {
+                    Some(footer) if plan.builder.skip_runtime_zone_index => {
+                        footer.proofs(request, &self.session)?
+                    }
+                    _ => Vec::new(),
+                };
+                plan.builder = plan.builder.with_page_refinement(pages, proofs);
             }
         }
         let indexed = self.resident_pages(footer_only)?;

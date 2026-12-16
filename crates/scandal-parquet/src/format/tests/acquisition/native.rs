@@ -566,3 +566,52 @@ fn rank_clipped_pages_from_open_without_materializing_key() -> VortexResult<()> 
     assert!(fields.resident_field_plan(FieldId(0)).is_none());
     Ok(())
 }
+
+#[test]
+fn independent_pages_and_whole_group_facts_share_one_proof() -> VortexResult<()> {
+    let column =
+        |f: fn(u64) -> u64| Arc::new(UInt64Array::from_iter_values((0..128).map(f))) as ArrayRef;
+    let batch = RecordBatch::try_from_iter([
+        ("a", column(|i| (i / 32 % 2) * 100)),
+        ("b", column(|_| 50)),
+        ("row", column(|i| i)),
+    ])
+    .map_err(|e| vortex_err!("{e}"))?;
+    let props = WriterProperties::builder()
+        .set_statistics_enabled(EnabledStatistics::Page)
+        .set_column_statistics_enabled(ColumnPath::from("b"), EnabledStatistics::Chunk)
+        .set_dictionary_enabled(false)
+        .set_data_page_row_count_limit(32)
+        .set_write_batch_size(32)
+        .build();
+    let mut out = Vec::new();
+    let mut writer = ArrowWriter::try_new(&mut out, batch.schema(), Some(props)).map_err(pq_err)?;
+    writer.write(&batch).map_err(pq_err)?;
+    writer.close().map_err(pq_err)?;
+    let bytes = Bytes::from(out);
+    for resident in [false, true] {
+        let (scheduler, object, file) =
+            open_file(&bytes, ObjectLatencyProfile::in_memory(), resident)?;
+        let plan = Arc::new(Plan::Lazy(Arc::new(file.clone())));
+        let dtype = plan.dtype();
+        let request = ScanRequest::project_columns(
+            dtype,
+            Some(bound::lt(
+                bound::col("a", dtype.clone()),
+                bound::col("b", dtype.clone()),
+            )),
+            ColMask::from_indices(vec![FieldId(2)]),
+        )?;
+        let scan = Scan::open_with_scheduler(plan, request, scheduler, ScanOrder::RowOrdered)?;
+        let trace = Trace::drive(&scan, object, bytes.clone(), |_| {})?;
+        assert_eq!(trace.payload, (0..32).chain(64..96).collect::<Vec<_>>());
+        for col in 0..2 {
+            let (start, len) = file.metadata().row_group(0).column(col).byte_range();
+            assert!(
+                !trace.touches(start..start + len),
+                "read key {col} resident={resident}"
+            );
+        }
+    }
+    Ok(())
+}

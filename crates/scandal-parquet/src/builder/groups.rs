@@ -208,6 +208,21 @@ impl RowGroups {
             };
             let data = Arc::new(Plan::Lazy(Arc::new(group)));
             let membership = self.builder.has_membership(&self.metadata, id);
+            if self.builder.skip_runtime_zone_index {
+                let proofs = &self.builder.proofs;
+                let data = match proofs.binary_search_by_key(&id, |(group, _)| *group) {
+                    Ok(i) => Arc::new(Plan::zoned(data, Arc::clone(&proofs[i].1))),
+                    Err(_) => data,
+                };
+                return Ok(if membership {
+                    Arc::new(Plan::Indexed {
+                        data,
+                        index: Arc::new(self.zones(id, &self.metadata)),
+                    })
+                } else {
+                    data
+                });
+            }
             let evidence = self.zones(id, &self.metadata);
             return Ok(Arc::new(evidence).attach(data, membership));
         }
@@ -291,7 +306,7 @@ impl RowGroups {
         });
 
         let membership = self.builder.has_membership(metadata, rg_idx);
-        let runtime_stats = !self.builder.skip_runtime_zone_index || refined;
+        let runtime_stats = !self.builder.skip_runtime_zone_index;
         let field_pages = metadata.page_index().is_some();
         let need_evidence = runtime_stats || membership || field_pages;
         let mut win_plans = Vec::with_capacity(windows.len());
@@ -428,6 +443,15 @@ impl LazyNode for PendingPages {
                     layout.positions.len(),
                     layout.builder.morsels,
                 );
+                if pages.has_entries(&layout.metadata, id) {
+                    pages.describe_siblings(
+                        layout.builder.object_id,
+                        &layout.metadata,
+                        &layout.positions,
+                        id,
+                        io,
+                    );
+                }
                 let metadata = pages
                     .read(layout.builder.object_id, &layout.metadata, &[id], io)
                     .await?;

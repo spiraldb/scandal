@@ -171,7 +171,15 @@ impl ParquetColumnZoneSource {
             .vortex_dtype()
             .as_struct_fields_opt()?
             .field_by_index(col.0)?;
-        Self::bind(Arc::clone(&parent), leaf, Arc::clone(field), dtype)
+        let index = parent.metadata.page_index()?;
+        index.column_index(parent.row_group_idx, leaf)?;
+        index.offset_index(parent.row_group_idx, leaf)?;
+        Some(Self::bind(
+            Arc::clone(&parent),
+            leaf,
+            Arc::clone(field),
+            dtype,
+        ))
     }
 
     pub(crate) fn for_input(
@@ -183,25 +191,22 @@ impl ParquetColumnZoneSource {
             return None;
         }
         let (leaf, field) = parent.resolve_stat_leaf(input).ok()??;
-        Self::bind(Arc::clone(parent), leaf, field, input.dtype().clone())
+        Some(Self::bind(
+            Arc::clone(parent),
+            leaf,
+            field,
+            input.dtype().clone(),
+        ))
     }
 
-    fn bind(
-        parent: Arc<ParquetZoneSource>,
-        leaf: usize,
-        field: Arc<Field>,
-        dtype: DType,
-    ) -> Option<Self> {
-        let index = parent.metadata.page_index()?;
-        index.column_index(parent.row_group_idx, leaf)?;
-        index.offset_index(parent.row_group_idx, leaf)?;
-        Some(Self {
+    fn bind(parent: Arc<ParquetZoneSource>, leaf: usize, field: Arc<Field>, dtype: DType) -> Self {
+        Self {
             parent,
             leaf,
             field,
             dtype,
             facts: Arc::default(),
-        })
+        }
     }
 
     fn facts(&self, cached_only: bool) -> VortexResult<Option<&Arc<ZoneFacts>>> {
@@ -213,13 +218,24 @@ impl ParquetColumnZoneSource {
         } else {
             self.parent.pages(self.leaf, &self.field)?
         };
-        let Some(pages) = pages else {
-            return Ok(None);
+        let input = BoundExpression::new_root(self.dtype.clone());
+        let facts = if let Some(pages) = pages {
+            pages.project(&self.parent.window, &input)?
+        } else {
+            // A peer may have finer cuts. Its proof can still use this
+            // column's row-group bounds over the same physical window.
+            if cached_only {
+                return Ok(None);
+            }
+            let Some(stat) = self.parent.footer(self.leaf, &self.field)? else {
+                return Ok(None);
+            };
+            Arc::new(ZoneFacts::column(
+                self.parent.zone_bounds(),
+                input,
+                vec![Some(stat)],
+            )?)
         };
-        let facts = pages.project(
-            &self.parent.window,
-            &BoundExpression::new_root(self.dtype.clone()),
-        )?;
         Ok(Some(self.facts.get_or_init(|| facts)))
     }
 }

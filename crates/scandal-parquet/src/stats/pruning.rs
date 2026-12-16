@@ -1,7 +1,6 @@
 //! Footer pruning and sorted probe spans in group order.
 use parquet::file::metadata::ParquetMetaData;
 use rustc_hash::FxHashMap;
-#[cfg(feature = "probe")]
 use std::ops::Range;
 use std::sync::Arc;
 use vortex_array::VortexSessionExecute;
@@ -10,7 +9,6 @@ use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 
 use scandal::compile::CompiledConjunct;
-#[cfg(feature = "probe")]
 use scandal::compile::ZoneStats;
 use scandal::compile::evidence::ZoneFacts;
 use scandal::format::{ExpansionRequest, ResidentSelection};
@@ -20,9 +18,53 @@ use scandal::kernel::{ProbeKey, SortOrder, ZoneKeySpan};
 use scandal::operator::probe::KeySpanRequest;
 #[cfg(feature = "probe")]
 use scandal::plan::FieldId;
-use scandal::plan::{FieldMaskOps, ZoneBounds};
+use scandal::plan::{FieldMaskOps, FieldPath, ZoneBounds, ZoneSource};
 
 use super::{ParquetSchemaMap, ParquetStatsExtractor};
+
+pub(crate) struct FooterSelection {
+    pub kept: Vec<usize>,
+    pub selection: ResidentSelection,
+    groups: Vec<usize>,
+    ranges: Arc<[Range<u64>]>,
+    columns: FxHashMap<FieldPath, Arc<[Option<ZoneStats>]>>,
+}
+
+impl FooterSelection {
+    /// Only deferred consumers need a positive proof before their first
+    /// page read. Reuse the footer columns read for rejection.
+    pub fn proofs(
+        &self,
+        request: &ExpansionRequest,
+        session: &VortexSession,
+    ) -> VortexResult<Vec<(usize, Arc<dyn ZoneSource>)>> {
+        let rows = self.ranges.last().map_or(0, |r| r.end);
+        let partitions = self
+            .groups
+            .iter()
+            .copied()
+            .zip(self.ranges.iter().cloned())
+            .filter(|(_, range)| self.selection.candidates.contains(range.start));
+        ResidentSelection::partition_proofs(
+            rows,
+            partitions,
+            request,
+            |input| {
+                let Some(column) =
+                    FieldMaskOps::pure_field_path(input).and_then(|path| self.columns.get(&path))
+                else {
+                    return Ok(None);
+                };
+                Ok(Some(Arc::new(ZoneFacts::shared_column(
+                    ZoneBounds::Ragged(Arc::clone(&self.ranges)),
+                    input.clone(),
+                    Arc::clone(column),
+                )?)))
+            },
+            &mut session.create_execution_ctx(),
+        )
+    }
+}
 
 impl ParquetStatsExtractor {
     /// Prunes RowGroups in Phase 1 before any PageIndex or Bloom filter I/O is issued!
@@ -32,7 +74,7 @@ impl ParquetStatsExtractor {
         conjuncts: &[CompiledConjunct],
         session: &VortexSession,
     ) -> VortexResult<Vec<usize>> {
-        Ok(Self::select_groups(metadata, schema_map, conjuncts, None, session)?.0)
+        Ok(Self::select_groups(metadata, schema_map, conjuncts, None, session)?.kept)
     }
 
     /// Each footer fact spans whole nonempty groups. Keep original ordinals
@@ -43,7 +85,7 @@ impl ParquetStatsExtractor {
         conjuncts: &[CompiledConjunct],
         request: Option<&ExpansionRequest>,
         session: &VortexSession,
-    ) -> VortexResult<(Vec<usize>, ResidentSelection)> {
+    ) -> VortexResult<FooterSelection> {
         let mut groups = Vec::with_capacity(metadata.num_row_groups());
         let mut ranges = Vec::with_capacity(metadata.num_row_groups());
         let mut rows = 0_u64;
@@ -59,7 +101,7 @@ impl ParquetStatsExtractor {
         let bounds = ZoneBounds::Ragged(Arc::clone(&ranges));
         let schema = metadata.file_metadata().schema_descr();
         let mut columns = FxHashMap::default();
-        let resolve = |input: &BoundExpression| {
+        let mut resolve = |input: &BoundExpression| {
             let Some(path) = FieldMaskOps::pure_field_path(input) else {
                 return Ok(None);
             };
@@ -92,15 +134,22 @@ impl ParquetStatsExtractor {
         };
         let mut ctx = session.create_execution_ctx();
         let selection = match request {
-            Some(request) => ResidentSelection::for_request(rows, request, resolve, &mut ctx),
-            None => ResidentSelection::evaluate(rows, conjuncts, resolve, &mut ctx),
+            Some(request) => ResidentSelection::for_request(rows, request, &mut resolve, &mut ctx),
+            None => ResidentSelection::evaluate(rows, conjuncts, &mut resolve, &mut ctx),
         }?;
         let kept = groups
-            .into_iter()
+            .iter()
+            .copied()
             .zip(ranges.iter())
             .filter_map(|(id, range)| selection.candidates.contains(range.start).then_some(id))
             .collect();
-        Ok((kept, selection))
+        Ok(FooterSelection {
+            kept,
+            selection,
+            groups,
+            ranges,
+            columns,
+        })
     }
 
     /// Extracts sorted `(plan_row_range, ZoneKeySpan<K>)` intervals for `SortedProbe` across all

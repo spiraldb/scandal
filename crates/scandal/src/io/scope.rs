@@ -41,7 +41,12 @@ type Interests = Arc<Mutex<Option<Generation>>>;
 struct Generation {
     id: ScopeId,
     keys: Touched,
+    metadata: Option<Box<MetadataHints>>,
 }
+
+mod metadata;
+use metadata::MetadataHints;
+
 type Members = HashMap<ScopeId, Interests, FxBuildHasher>;
 
 /// Remember the exact published key for single-read scopes. A wide scan
@@ -176,6 +181,7 @@ impl IoScope {
             touched: Arc::new(Mutex::new(Some(Generation {
                 id,
                 keys: Touched::Empty,
+                metadata: None,
             }))),
             group: None,
         }
@@ -362,13 +368,14 @@ impl IoScope {
                 Generation {
                     id: ScopeId(self.scheduler.allocate_owner()),
                     keys: Touched::Empty,
+                    metadata: None,
                 },
             )
         })
     }
 
     fn retire(&self, previous: Option<Generation>) {
-        if let Some(Generation { id, keys }) = previous {
+        if let Some(Generation { id, keys, .. }) = previous {
             let mut notifications = PendingNotifications::default();
             keys.withdraw(&self.scheduler, id, &mut notifications);
             notifications.finish(Some(&self.scheduler));
