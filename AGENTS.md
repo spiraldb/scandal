@@ -19,3 +19,7 @@
    - Before reporting a change to scan/split/io/probe/merge as clean, run `SCANDAL_CASE_COUNT=2000` of `generated_cases` (about 20–30 s; see `docs/SCAN_TESTING.md`) and add any failure as a regression JSON.
 6. **File Hygiene**:
    - Keep files focused (~150–400 LOC), module-level `use` imports only, and promote `foo.rs` to `foo/mod.rs` + `foo/tests.rs` as tests grow.
+7. **Declarative format lowering**
+   - Formats describe physical structure, dependencies, available evidence, legal boundaries and decoding capabilities. Scandal decides which optional work to perform, when to perform it and how much to run concurrently. Hosts supply resources and drive progress. Keeping metadata across scans must never imply fetching optional metadata.
+   - For every read or scheduling decision, ask whether another operation could eliminate it or Scandal could schedule it independently. Expose those dependencies to the planner. Keep snapshot, coordinate and decoding prerequisites explicit.
+   - Recover eager performance through scheduling, coalescing and caching. Remove superseded paths. Require independent architectural review, correctness tests and paired measurements of physical work and performance. Document measured justification for exceptions.

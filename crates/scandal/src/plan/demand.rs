@@ -218,7 +218,14 @@ impl SubtreeDemand {
         }
     }
 
-    pub(crate) fn retain_slots(&mut self, slots: impl Iterator<Item = usize>) {
+    pub(crate) fn retain_slots(
+        &mut self,
+        slots: impl Iterator<Item = usize>,
+        masks: Option<Vec<FieldMask>>,
+    ) {
+        if let Some(masks) = masks {
+            self.field_masks = masks.into();
+        }
         self.predicates = slots.map(|slot| self.predicates[slot].clone()).collect();
     }
 
@@ -233,12 +240,11 @@ impl SubtreeDemand {
         )
     }
 
-    pub(crate) fn retain_aggregates(&mut self, slots: Vec<usize>, masks: Vec<FieldMask>) {
+    pub(crate) fn retain_aggregates(&mut self, slots: Vec<usize>) {
         let requests = self.aggregates();
         let remaining = slots.iter().map(|&i| requests[i].clone()).collect();
         self.output = SubtreeOutput::Evaluate(Arc::new(Emit::scalar_aggregate(remaining)));
         self.aggregate_slots = Some(slots.into());
-        self.field_masks = masks.into();
     }
 
     fn child_slots(&self, emit: Option<&Emit>, slots: Vec<usize>) -> Option<Arc<[usize]>> {

@@ -101,11 +101,13 @@ impl Admission {
                 .residuals(&execution.satisfaction_by_slot)
                 .outstanding(order[step], active_rows);
             ReadDependencies::collect_optional(&mut codes, |out| {
-                execution.collect_reads(program, codes_plan, &scope, out)?;
-                for validity in ancestor_validities {
-                    execution.collect_reads(program, validity, &scope, out)?;
-                }
-                Ok(())
+                execution.collect_dictionary_codes(
+                    program,
+                    codes_plan,
+                    ancestor_validities,
+                    &scope,
+                    out,
+                )
             });
         }
 
@@ -302,13 +304,11 @@ impl ScanWorker {
             _ => {}
         }
         let mut observed_ppms: SmallVec<[Option<u64>; 8]> = SmallVec::new();
+        // Pricing reads the same residual as admission. It must not
+        // publish new proof state while estimating speculative work.
+        let residuals = self.planner.residuals(&execution.satisfaction_by_slot);
         for &c_idx in order.get(step..).unwrap_or(&[]) {
-            Selection::new(active_rows, &mut execution.satisfaction_by_slot).promote(c_idx);
-            if self
-                .planner
-                .residuals(&execution.satisfaction_by_slot)
-                .covers(c_idx)
-            {
+            if residuals.outstanding(c_idx, active_rows).is_empty() {
                 continue;
             }
             observed_ppms.push(self.registration.bindings.ewma.selectivity_ppm(c_idx));
