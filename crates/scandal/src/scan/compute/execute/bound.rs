@@ -253,8 +253,12 @@ impl BoundFilterInputs {
                     }
                     if survived.len() < active_rows.len() {
                         let prev_rows = std::mem::replace(active_rows, survived);
-                        if execution.decode_cache.col_cache.has_narrowable_entries() {
-                            let rel_mask = subset_positional_mask(active_rows, &prev_rows);
+                        if execution
+                            .decode_cache
+                            .col_cache
+                            .has_live_narrowed(|s| live.slot(s))
+                        {
+                            let rel_mask = subset_positional_mask(&prev_rows, active_rows);
                             execution.decode_cache.col_cache.narrow_rows_live(
                                 &prev_rows,
                                 active_rows,
