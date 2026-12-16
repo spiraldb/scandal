@@ -14,7 +14,7 @@ use scandal::plan::{
 use std::ops::Range;
 use std::sync::Arc;
 use vortex_array::dtype::{DType, PType};
-use vortex_array::scalar::Scalar;
+use vortex_array::scalar::{PValue, Scalar};
 use vortex_error::VortexResult;
 
 #[derive(Debug, Clone, Copy)]
@@ -96,45 +96,45 @@ impl_primitive_eval!(f32, 4);
 impl_primitive_eval!(f64, 8);
 
 fn scalar_to_i32(s: &Scalar) -> Option<i32> {
-    if s.is_null() {
-        return None;
+    match s.as_primitive_opt()?.pvalue()? {
+        PValue::I32(v) => Some(v),
+        _ => None,
     }
-    s.as_primitive_opt()?.as_::<i32>()
 }
 
 fn scalar_to_u32(s: &Scalar) -> Option<u32> {
-    if s.is_null() {
-        return None;
+    match s.as_primitive_opt()?.pvalue()? {
+        PValue::U32(v) => Some(v),
+        _ => None,
     }
-    s.as_primitive_opt()?.as_::<u32>()
 }
 
 fn scalar_to_i64(s: &Scalar) -> Option<i64> {
-    if s.is_null() {
-        return None;
+    match s.as_primitive_opt()?.pvalue()? {
+        PValue::I64(v) => Some(v),
+        _ => None,
     }
-    s.as_primitive_opt()?.as_::<i64>()
 }
 
 fn scalar_to_u64(s: &Scalar) -> Option<u64> {
-    if s.is_null() {
-        return None;
+    match s.as_primitive_opt()?.pvalue()? {
+        PValue::U64(v) => Some(v),
+        _ => None,
     }
-    s.as_primitive_opt()?.as_::<u64>()
 }
 
 fn scalar_to_f32(s: &Scalar) -> Option<f32> {
-    if s.is_null() {
-        return None;
+    match s.as_primitive_opt()?.pvalue()? {
+        PValue::F32(v) => Some(v),
+        _ => None,
     }
-    s.as_primitive_opt()?.as_::<f32>()
 }
 
 fn scalar_to_f64(s: &Scalar) -> Option<f64> {
-    if s.is_null() {
-        return None;
+    match s.as_primitive_opt()?.pvalue()? {
+        PValue::F64(v) => Some(v),
+        _ => None,
     }
-    s.as_primitive_opt()?.as_::<f64>()
 }
 
 fn build_cmp_op<T: Copy>(
@@ -216,7 +216,7 @@ pub(crate) fn try_eval_filter_on_chunk(
     dtype: &DType,
     rows: &RowSet,
     predicate: &BoundExpression,
-    slices: Vec<(Range<u64>, Bytes)>,
+    slices: &[(Range<u64>, Bytes)],
 ) -> Option<VortexResult<RowSet>> {
     if col_descr.max_rep_level() != 0 || col_descr.max_def_level() > 1 {
         return None;
@@ -235,67 +235,158 @@ pub(crate) fn try_eval_filter_on_chunk(
         Ok(r) => Arc::new(r),
         Err(e) => return Some(Err(e)),
     };
-    let mut stream = match PageStream::try_new(reader, col_meta, rg_rows, sound_locations) {
-        Ok(s) => s,
-        Err(e) => return Some(Err(e)),
-    };
 
     let rg_runs = PageRangePlanner::to_rg_row_runs(rows, &window_range, rg_rows);
     let mut surviving: Vec<u64> = Vec::new();
-    let mut rg_row_cursor = 0u64;
 
-    loop {
-        let page = match stream.next_page() {
-            Ok(Some(p)) => p,
-            Ok(None) => break,
+    if let Some(locs) = sound_locations {
+        let mut overlapping_locs = Vec::new();
+        let mut overlapping_starts = Vec::new();
+        for (idx, loc) in locs.iter().enumerate() {
+            let page_start = u64::try_from(loc.first_row_index).ok()?;
+            let page_end = locs
+                .get(idx + 1)
+                .and_then(|n| u64::try_from(n.first_row_index).ok())
+                .unwrap_or(rg_rows);
+            if rg_runs
+                .iter()
+                .any(|r| r.start < page_end && r.end > page_start)
+            {
+                overlapping_locs.push(loc.clone());
+                overlapping_starts.push(page_start);
+            }
+        }
+        let mut stream = match PageStream::try_new(reader, col_meta, rg_rows, Some(overlapping_locs))
+        {
+            Ok(s) => s,
             Err(e) => return Some(Err(e)),
         };
-        let (num_values, encoding) = match &page {
-            Page::DataPage {
-                num_values,
-                encoding,
-                ..
-            }
-            | Page::DataPageV2 {
-                num_values,
-                encoding,
-                ..
-            } => (*num_values as u64, *encoding),
-            Page::DictionaryPage { .. } => return None,
-        };
-        if encoding != Encoding::PLAIN {
-            return None;
-        }
-        let page_start = rg_row_cursor;
-        let page_end = page_start + num_values;
-        rg_row_cursor = page_end;
-
-        if !rg_runs
-            .iter()
-            .any(|r| r.start < page_end && r.end > page_start)
-        {
-            continue;
-        }
-
-        let (validity, values_bytes) =
-            match DefLevelSplitter::split_flat_page(page, col_descr.max_def_level()) {
-                Ok(split) => split,
+        for page_start in overlapping_starts {
+            let page = match stream.next_page() {
+                Ok(Some(p)) => p,
+                Ok(None) => break,
                 Err(e) => return Some(Err(e)),
             };
+            let (num_values, encoding) = match &page {
+                Page::DataPage {
+                    num_values,
+                    encoding,
+                    ..
+                }
+                | Page::DataPageV2 {
+                    num_values,
+                    encoding,
+                    ..
+                } => (*num_values as u64, *encoding),
+                Page::DictionaryPage { .. } => return None,
+            };
+            if encoding != Encoding::PLAIN {
+                return None;
+            }
+            let page_end = page_start + num_values;
+            let (values_bytes, validity) =
+                match DefLevelSplitter::split_flat_page(&page, col_descr.max_def_level()) {
+                    Ok(split) => split,
+                    Err(e) => return Some(Err(e)),
+                };
+            eval_plain_page(
+                page_start,
+                page_end,
+                &window_range,
+                &rg_runs,
+                &validity,
+                values_bytes.as_ref(),
+                op,
+                &mut surviving,
+            )?;
+        }
+    } else {
+        let mut stream = match PageStream::try_new(reader, col_meta, rg_rows, None) {
+            Ok(s) => s,
+            Err(e) => return Some(Err(e)),
+        };
+        let mut rg_row_cursor = 0u64;
+        while let Some(peek) = match stream.peek_next() {
+            Ok(p) => p,
+            Err(e) => return Some(Err(e)),
+        } {
+            let page_start = rg_row_cursor;
+            let page_end = page_start + peek.num_values as u64;
+            rg_row_cursor = page_end;
 
-        eval_plain_page(
-            page_start,
-            page_end,
-            &window_range,
-            &rg_runs,
-            &validity,
-            values_bytes.as_ref(),
-            op,
-            &mut surviving,
-        )?;
+            if !rg_runs
+                .iter()
+                .any(|r| r.start < page_end && r.end > page_start)
+            {
+                if let Err(e) = stream.skip_next() {
+                    return Some(Err(e));
+                }
+                continue;
+            }
+
+            let page = match stream.next_page() {
+                Ok(Some(p)) => p,
+                Ok(None) => break,
+                Err(e) => return Some(Err(e)),
+            };
+            let encoding = match &page {
+                Page::DataPage { encoding, .. } | Page::DataPageV2 { encoding, .. } => *encoding,
+                Page::DictionaryPage { .. } => return None,
+            };
+            if encoding != Encoding::PLAIN {
+                return None;
+            }
+            let (values_bytes, validity) =
+                match DefLevelSplitter::split_flat_page(&page, col_descr.max_def_level()) {
+                    Ok(split) => split,
+                    Err(e) => return Some(Err(e)),
+                };
+            eval_plain_page(
+                page_start,
+                page_end,
+                &window_range,
+                &rg_runs,
+                &validity,
+                values_bytes.as_ref(),
+                op,
+                &mut surviving,
+            )?;
+        }
     }
 
     Some(RowSet::from_indices(surviving))
+}
+
+#[inline]
+fn eval_value(values_bytes: &[u8], elem_idx: usize, op: PrimitiveOp) -> Option<bool> {
+    Some(match op {
+        PrimitiveOp::IsNull => false,
+        PrimitiveOp::IsNotNull => true,
+        PrimitiveOp::I32(c) => {
+            let off = elem_idx * 4;
+            i32::from_le_slice(values_bytes.get(off..off + 4)?)?.eval_cmp(c)
+        }
+        PrimitiveOp::U32(c) => {
+            let off = elem_idx * 4;
+            u32::from_le_slice(values_bytes.get(off..off + 4)?)?.eval_cmp(c)
+        }
+        PrimitiveOp::I64(c) => {
+            let off = elem_idx * 8;
+            i64::from_le_slice(values_bytes.get(off..off + 8)?)?.eval_cmp(c)
+        }
+        PrimitiveOp::U64(c) => {
+            let off = elem_idx * 8;
+            u64::from_le_slice(values_bytes.get(off..off + 8)?)?.eval_cmp(c)
+        }
+        PrimitiveOp::F32(c) => {
+            let off = elem_idx * 4;
+            f32::from_le_slice(values_bytes.get(off..off + 4)?)?.eval_cmp(c)
+        }
+        PrimitiveOp::F64(c) => {
+            let off = elem_idx * 8;
+            f64::from_le_slice(values_bytes.get(off..off + 8)?)?.eval_cmp(c)
+        }
+    })
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -310,68 +401,65 @@ fn eval_plain_page(
     surviving: &mut Vec<u64>,
 ) -> Option<()> {
     let win_start = window_range.start;
-    let mut elem_idx = 0usize;
-    let mut prev_rg_row = page_start;
 
-    for run in rg_runs {
-        if run.end <= page_start || run.start >= page_end {
-            continue;
+    match validity {
+        PageValidity::NonNullable(_) | PageValidity::AllValid(_) => {
+            if matches!(op, PrimitiveOp::IsNull) {
+                return Some(());
+            }
+            for run in rg_runs {
+                if run.end <= page_start || run.start >= page_end {
+                    continue;
+                }
+                let lo = run.start.max(page_start);
+                let hi = run.end.min(page_end);
+                for rg_row in lo..hi {
+                    let local_row = rg_row.saturating_sub(win_start);
+                    if matches!(op, PrimitiveOp::IsNotNull) {
+                        surviving.push(local_row);
+                        continue;
+                    }
+                    let elem_idx = usize::try_from(rg_row - page_start).ok()?;
+                    if eval_value(values_bytes, elem_idx, op)? {
+                        surviving.push(local_row);
+                    }
+                }
+            }
         }
-        let lo = run.start.max(page_start);
-        let hi = run.end.min(page_end);
-        for rg_row in lo..hi {
-            while prev_rg_row < rg_row {
-                let page_idx = usize::try_from(prev_rg_row - page_start).ok()?;
-                if validity.is_valid(page_idx) {
+        PageValidity::Nullable { valid, .. } => {
+            let mut elem_idx = 0usize;
+            let mut prev_rg_row = page_start;
+            for run in rg_runs {
+                if run.end <= page_start || run.start >= page_end {
+                    continue;
+                }
+                let lo = run.start.max(page_start);
+                let hi = run.end.min(page_end);
+                for rg_row in lo..hi {
+                    while prev_rg_row < rg_row {
+                        let page_idx = usize::try_from(prev_rg_row - page_start).ok()?;
+                        if *valid.get(page_idx)? {
+                            elem_idx += 1;
+                        }
+                        prev_rg_row += 1;
+                    }
+                    let page_idx = usize::try_from(rg_row - page_start).ok()?;
+                    let is_valid = *valid.get(page_idx)?;
+                    let local_row = rg_row.saturating_sub(win_start);
+                    if !is_valid {
+                        if matches!(op, PrimitiveOp::IsNull) {
+                            surviving.push(local_row);
+                        }
+                        prev_rg_row = rg_row + 1;
+                        continue;
+                    }
+                    let cur_elem = elem_idx;
                     elem_idx += 1;
+                    prev_rg_row = rg_row + 1;
+                    if eval_value(values_bytes, cur_elem, op)? {
+                        surviving.push(local_row);
+                    }
                 }
-                prev_rg_row += 1;
-            }
-            let page_idx = usize::try_from(rg_row - page_start).ok()?;
-            let is_valid = validity.is_valid(page_idx);
-            let local_row = rg_row.saturating_sub(win_start);
-            if !is_valid {
-                if matches!(op, PrimitiveOp::IsNull) {
-                    surviving.push(local_row);
-                }
-                prev_rg_row = rg_row + 1;
-                continue;
-            }
-
-            let cur_elem = elem_idx;
-            elem_idx += 1;
-            prev_rg_row = rg_row + 1;
-
-            let matched = match op {
-                PrimitiveOp::IsNull => false,
-                PrimitiveOp::IsNotNull => true,
-                PrimitiveOp::I32(c) => {
-                    let off = cur_elem * 4;
-                    i32::from_le_slice(values_bytes.get(off..off + 4)?)?.eval_cmp(c)
-                }
-                PrimitiveOp::U32(c) => {
-                    let off = cur_elem * 4;
-                    u32::from_le_slice(values_bytes.get(off..off + 4)?)?.eval_cmp(c)
-                }
-                PrimitiveOp::I64(c) => {
-                    let off = cur_elem * 8;
-                    i64::from_le_slice(values_bytes.get(off..off + 8)?)?.eval_cmp(c)
-                }
-                PrimitiveOp::U64(c) => {
-                    let off = cur_elem * 8;
-                    u64::from_le_slice(values_bytes.get(off..off + 8)?)?.eval_cmp(c)
-                }
-                PrimitiveOp::F32(c) => {
-                    let off = cur_elem * 4;
-                    f32::from_le_slice(values_bytes.get(off..off + 4)?)?.eval_cmp(c)
-                }
-                PrimitiveOp::F64(c) => {
-                    let off = cur_elem * 8;
-                    f64::from_le_slice(values_bytes.get(off..off + 8)?)?.eval_cmp(c)
-                }
-            };
-            if matched {
-                surviving.push(local_row);
             }
         }
     }
@@ -385,16 +473,12 @@ mod tests {
     use vortex_expr::{bound, gt, is_not_null, is_null, lit, root};
 
     #[test]
-    fn compile_primitive_op_checks_logical_type_parity() {
+    fn compile_primitive_op_checks_logical_type_parity() -> VortexResult<()> {
         let pred_i32 = bound(
             &gt(root(), lit(5i32)),
             &DType::Primitive(PType::I32, Nullability::Nullable),
-        )
-        .ok();
-        assert!(pred_i32.is_some());
-        if let Some(p) = pred_i32
-            && let Some(parsed) = match_leaf_filter_predicate(&p)
-        {
+        )?;
+        if let Some(parsed) = match_leaf_filter_predicate(&pred_i32) {
             assert!(
                 compile_primitive_op(
                     PhysicalType::INT32,
@@ -416,11 +500,8 @@ mod tests {
         let pred_null = bound(
             &is_null(root()),
             &DType::Primitive(PType::F64, Nullability::Nullable),
-        )
-        .ok();
-        if let Some(p) = pred_null
-            && let Some(parsed) = match_leaf_filter_predicate(&p)
-        {
+        )?;
+        if let Some(parsed) = match_leaf_filter_predicate(&pred_null) {
             assert!(matches!(
                 compile_primitive_op(
                     PhysicalType::DOUBLE,
@@ -434,11 +515,8 @@ mod tests {
         let pred_not_null = bound(
             &is_not_null(root()),
             &DType::Primitive(PType::I64, Nullability::Nullable),
-        )
-        .ok();
-        if let Some(p) = pred_not_null
-            && let Some(parsed) = match_leaf_filter_predicate(&p)
-        {
+        )?;
+        if let Some(parsed) = match_leaf_filter_predicate(&pred_not_null) {
             assert!(matches!(
                 compile_primitive_op(
                     PhysicalType::INT64,
@@ -448,6 +526,7 @@ mod tests {
                 Some(PrimitiveOp::IsNotNull)
             ));
         }
+        Ok(())
     }
 
     #[test]

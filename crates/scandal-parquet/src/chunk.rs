@@ -357,7 +357,7 @@ impl LeafNode for ParquetColumnChunk {
             &self.dtype,
             rows,
             predicate,
-            slices,
+            &slices,
         )
     }
 
