@@ -174,7 +174,7 @@ impl LazyNode for VortexFileNode {
             row_count,
             vec![scandal::SplitObjectDescriptor {
                 format: "vortex".to_owned(),
-                uri: self.object.identity.to_string(),
+                uri: self.object.identity.location.as_ref().to_owned(),
                 size_bytes: self.object.object_len_bytes,
                 row_count: Some(row_count),
                 metadata: std::collections::BTreeMap::new(),

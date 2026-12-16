@@ -170,7 +170,7 @@ impl LazyNode for ParquetFile {
             self.row_count,
             vec![scandal::SplitObjectDescriptor {
                 format: "parquet".to_owned(),
-                uri: self.object.identity.to_string(),
+                uri: self.object.identity.location.as_ref().to_owned(),
                 size_bytes: self.object.object_len_bytes.or(Some(self.file_len)),
                 row_count: Some(self.row_count),
                 metadata: std::collections::BTreeMap::new(),

@@ -255,25 +255,19 @@ pub fn collect_object_descriptors(plan: &Plan, out: &mut Vec<SplitObjectDescript
                 out.extend(desc.objects);
             }
         }
-        Plan::Union { children, .. } => {
-            for child in children {
-                collect_object_descriptors(child, out);
-            }
+        Plan::Zoned { data, .. }
+        | Plan::Indexed { data, .. }
+        | Plan::Selected { data, .. }
+        | Plan::Deleted { data, .. } => {
+            collect_object_descriptors(data, out);
         }
-        Plan::Filter { child, .. }
-        | Plan::Project { child, .. }
-        | Plan::Delete { child, .. }
-        | Plan::Limit { child, .. }
-        | Plan::Sort { child, .. }
-        | Plan::Offset { child, .. }
-        | Plan::Unnest { child, .. } => {
-            collect_object_descriptors(child, out);
-        }
-        Plan::Leaf(_)
+        Plan::Concat { .. }
+        | Plan::Struct { .. }
+        | Plan::Dict { .. }
+        | Plan::List { .. }
+        | Plan::Leaf(_)
         | Plan::AsyncLeaf(_)
-        | Plan::Partition(_)
-        | Plan::Empty { .. }
-        | Plan::Aggregate { .. } => {}
+        | Plan::Empty { .. } => {}
     }
 }
 
