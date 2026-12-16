@@ -15,8 +15,8 @@ use futures::future::BoxFuture;
 use rustc_hash::FxHashMap;
 use scandal::format::{ExpandedFile, ExpansionRequest, FileFormat, FooterLayout};
 use scandal::io::ObjectSpec;
-use scandal::plan::LazyNode;
-use scandal::plan::{AggRequest, IoContext, ValueBound};
+use scandal::kernel::{NullsOrder, SortDirection};
+use scandal::plan::{AggRequest, ColumnOrdering, IoContext, LazyNode, SortOrder, ValueBound};
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
@@ -161,6 +161,43 @@ impl LazyNode for VortexFileNode {
 
     fn dtype(&self) -> &DType {
         self.footer.layout().dtype()
+    }
+
+    fn physical_ordering(&self) -> Option<Vec<ColumnOrdering>> {
+        let file_stats = self.footer.statistics()?;
+        let DType::Struct(fields, _) = self.dtype() else {
+            return None;
+        };
+        for name in fields.names().iter() {
+            let path = vortex_array::dtype::FieldPath::from_name(name.clone());
+            let Some((stats, _)) = file_stats.get_by_path(&path) else {
+                continue;
+            };
+            let is_sorted = [
+                vortex_array::stats::Stat::IsStrictSorted,
+                vortex_array::stats::Stat::IsSorted,
+            ]
+            .into_iter()
+            .any(|stat| {
+                stats
+                    .get(stat.name())
+                    .and_then(|s| s.as_bool_opt())
+                    .flatten()
+                    == Some(true)
+            });
+            if is_sorted {
+                return Some(vec![ColumnOrdering {
+                    column: name.to_string(),
+                    order: SortOrder {
+                        direction: SortDirection::Ascending,
+                        nulls: NullsOrder::First,
+                        null_eq: true,
+                        nan_eq: true,
+                    },
+                }]);
+            }
+        }
+        None
     }
 
     fn row_domain(&self) -> scandal::RowDomain {

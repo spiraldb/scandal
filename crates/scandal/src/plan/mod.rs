@@ -66,7 +66,8 @@ pub use traits::{
     Accumulator, AccumulatorRef, AggRequest, AggregateArgs, AggregateDTypes, AggregateEmptyOptions,
     AggregateFn, AggregateFnId, AggregateFnRef, AggregateFnSatisfaction, AggregateFnVTable,
     AggregateFnVTableExt, Arity, ArrayExprExt, AsyncLeafNode, Between, BetweenOptions,
-    BooleanOperator, BoundExpression, BoundFieldExt, BoundProjection, ChildName, ColumnSelection,
+    BooleanOperator, BoundExpression, BoundFieldExt, BoundProjection, ChildName, ColumnOrdering,
+    ColumnSelection,
     CompareOperator, ConjunctSatisfaction, DecodeContext, DeleteSource, DynAccumulator,
     DynamicExprUpdates, DynamicExpression, DynamicExpressionOptions, DynamicExpressionSource, Emit,
     EvidenceCost, ExecutionArgs, ExpansionScope, Expression, Field, FieldGroup, FieldMask,
@@ -312,6 +313,20 @@ impl Plan {
             Self::Lazy(node) => node.dtype(),
             Self::Leaf(node) => node.dtype(),
             Self::Empty { dtype } => dtype,
+        }
+    }
+
+    /// Returns the optional physical sort order certified by resident metadata.
+    #[must_use]
+    pub fn physical_ordering(&self) -> Option<Vec<ColumnOrdering>> {
+        match self {
+            Self::Lazy(node) => node.physical_ordering(),
+            Self::Zoned { data, .. }
+            | Self::Indexed { data, .. }
+            | Self::Selected { data, .. }
+            | Self::Deleted { data, .. } => data.physical_ordering(),
+            Self::Concat(seq) if seq.parts().len() == 1 => seq.parts()[0].physical_ordering(),
+            _ => None,
         }
     }
 

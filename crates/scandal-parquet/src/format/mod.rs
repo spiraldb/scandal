@@ -160,6 +160,53 @@ impl LazyNode for ParquetFile {
         self.schema_map.vortex_dtype()
     }
 
+    fn physical_ordering(&self) -> Option<Vec<ColumnOrdering>> {
+        let row_groups = self.metadata.row_groups();
+        let first = row_groups.first()?.sorting_columns()?;
+        if first.is_empty() {
+            return None;
+        }
+        if !row_groups
+            .iter()
+            .skip(1)
+            .all(|rg| rg.sorting_columns() == Some(first))
+        {
+            return None;
+        }
+        let schema_descr = self.metadata.file_metadata().schema_descr();
+        let mut out = Vec::with_capacity(first.len());
+        for sc in first {
+            let Ok(col_idx) = usize::try_from(sc.column_idx) else {
+                break;
+            };
+            if col_idx >= schema_descr.num_columns() {
+                break;
+            }
+            let col_descr = schema_descr.column(col_idx);
+            if col_descr.path().parts().len() != 1 {
+                break;
+            }
+            out.push(ColumnOrdering {
+                column: col_descr.name().to_string(),
+                order: SortOrder {
+                    direction: if sc.descending {
+                        SortDirection::Descending
+                    } else {
+                        SortDirection::Ascending
+                    },
+                    nulls: if sc.nulls_first {
+                        NullsOrder::First
+                    } else {
+                        NullsOrder::Last
+                    },
+                    null_eq: true,
+                    nan_eq: true,
+                },
+            });
+        }
+        (!out.is_empty()).then_some(out)
+    }
+
     fn row_domain(&self) -> scandal::RowDomain {
         scandal::RowDomain::Exact(self.row_count)
     }

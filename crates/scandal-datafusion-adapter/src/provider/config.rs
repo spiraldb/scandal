@@ -64,6 +64,8 @@ pub struct ScandalTableConfig {
     pub membership_index: Option<Arc<dyn crate::rules::MembershipIndex>>,
     /// Optional pluggable scan result KV cache forwarded directly to core `scandal`.
     pub kv_cache: Option<Arc<ScanKvCache>>,
+    /// Hive-style partition columns `(column_name, ArrowDataType)` parsed from `key=value` path segments.
+    pub partition_cols: Vec<(String, arrow_schema::DataType)>,
 }
 
 impl Default for ScandalTableConfig {
@@ -85,6 +87,7 @@ impl Default for ScandalTableConfig {
             has_deletes: false,
             membership_index: None,
             kv_cache: None,
+            partition_cols: Vec::new(),
         }
     }
 }
@@ -247,5 +250,12 @@ impl ScandalTableConfig {
             return Some((**rt.budget()).clone());
         }
         self.segment_budget_bytes.map(SegmentBudget::new)
+    }
+
+    /// Configures Hive-style partition columns `(name, ArrowDataType)` parsed from `key=value` path segments.
+    #[must_use]
+    pub fn with_partition_cols(mut self, cols: Vec<(String, arrow_schema::DataType)>) -> Self {
+        self.partition_cols = cols;
+        self
     }
 }

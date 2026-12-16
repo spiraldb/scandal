@@ -7,7 +7,7 @@ use scandal::format::{ScanRequirements, ZoneRankingHint};
 use scandal::operator::scan::ScanOrder;
 use scandal::plan::FieldOrdinal;
 
-use super::{ScandalExec, build_plan_properties};
+use super::{ScandalExec, build_plan_properties_with_orderings, certified_orderings_for};
 
 #[derive(Clone, Debug)]
 pub(super) enum Traversal {
@@ -94,7 +94,17 @@ impl ScandalExec {
         let p = output_partitions.max(1);
         if p != next.output_partitions {
             next.output_partitions = p;
-            next.cache = Arc::new(build_plan_properties(&next.projected_schema, p));
+            let orderings = certified_orderings_for(
+                &next.table,
+                &next.projected_schema,
+                p,
+                next.scan_order(),
+            );
+            next.cache = Arc::new(build_plan_properties_with_orderings(
+                &next.projected_schema,
+                p,
+                orderings,
+            ));
         }
         next
     }

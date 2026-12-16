@@ -97,10 +97,12 @@ impl ScandalTableProvider {
         let table = ScandalTable::from_snapshot(snapshot)
             .with_formats(format.name())
             .with_deletes(config.has_deletes);
-        let final_schema = config
+        let base_schema = config
             .arrow_schema
             .as_ref()
             .map_or_else(|| normalize_exposed_schema(&schema), Arc::clone);
+        let final_schema =
+            super::hive::extend_schema_with_partitions(&base_schema, &config.partition_cols);
         Ok(Self {
             table,
             storage: storage.bind(config.runtime.as_ref()),

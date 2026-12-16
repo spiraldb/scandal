@@ -216,6 +216,15 @@ impl ExpansionScope {
     }
 }
 
+/// A column's physical sort order as certified by file or table metadata.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ColumnOrdering {
+    /// Top-level column name.
+    pub column: String,
+    /// Physical sort direction and null ordering.
+    pub order: SortOrder,
+}
+
 /// A part of a plan not planned yet: a file, a directory of files, a table, or a sub-layout of
 /// one, which plans itself when the scan reaches it.
 ///
@@ -281,6 +290,14 @@ pub trait LazyNode: Send + Sync + fmt::Debug + 'static {
 
     /// The node's rows, a struct.
     fn dtype(&self) -> &DType;
+
+    /// Optional physical sort order certified by resident metadata.
+    ///
+    /// Returns `None` unless the node's rows are provably ordered according to
+    /// the returned lexicographic key sequence in their natural scan order.
+    fn physical_ordering(&self) -> Option<Vec<ColumnOrdering>> {
+        None
+    }
     /// Answers an aggregate over the node's live rows (`min`, `max`, `null_count`, `count`, ...)
     /// as a partial state from metadata, or `None` when metadata cannot answer it exactly.
     fn exact_summary(&self, _req: &AggRequest) -> Option<Scalar> {
