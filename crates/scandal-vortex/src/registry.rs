@@ -660,7 +660,7 @@ impl DecodedZoneStatsCache {
     ) {
         self.entries
             .write()
-            .entry((object_id, segment_id))
+            .entry(self.key(object_id, segment_id))
             .or_insert_with(|| CachedZoneStatsEntry {
                 table,
                 stats: Arc::new(if stats.is_empty() {
@@ -694,8 +694,8 @@ fn hash_split_cols_key(split_cols: Option<&[FieldOrdinal]>) -> u64 {
     };
     let mut hasher = rustc_hash::FxHasher::default();
     1u8.hash(&mut hasher);
-    cols.len().min(16).hash(&mut hasher);
-    for col in cols.iter().take(16) {
+    cols.len().hash(&mut hasher);
+    for col in cols {
         col.0.hash(&mut hasher);
     }
     hasher.finish()
@@ -1116,11 +1116,14 @@ impl VortexSharedState {
         object_id: ObjectId,
         segment_id: u32,
     ) -> Option<BufferHandle> {
-        self.preloaded_by_object
-            .read()
-            .get(&(object_id, segment_id))
-            .cloned()
-            .or_else(|| self.preloaded_segments.get(&segment_id).cloned())
+        if self
+            .has_preloaded_by_object
+            .load(std::sync::atomic::Ordering::Acquire)
+            && let Some(buf) = self.preloaded_by_object.read().get(&(object_id, segment_id))
+        {
+            return Some(buf.clone());
+        }
+        self.preloaded_segments.get(&segment_id).cloned()
     }
 
     /// Returns the shared [`DecodedSegmentCache`].
