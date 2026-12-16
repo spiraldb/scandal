@@ -495,13 +495,13 @@ mod tests {
         let mut ctx = ExecutionCtx::new(EvidenceEvaluator::default_session().clone());
         let empty = cache
             .get_or_materialize(slot, &RowSet::empty())?
-            .expect("empty slice");
+            .ok_or_else(|| vortex_error::vortex_err!("expected empty slice"))?;
         assert_eq!(empty.len(), 0);
 
         let contiguous = RowSet::from_range(1..4);
         let sliced = cache
             .get_or_materialize(slot, &contiguous)?
-            .expect("contiguous slice");
+            .ok_or_else(|| vortex_error::vortex_err!("expected contiguous slice"))?;
         assert_eq!(
             sliced.execute::<PrimitiveArray>(&mut ctx)?.as_slice::<i32>(),
             &[20, 30, 40]
@@ -516,14 +516,13 @@ mod tests {
         let arr = PrimitiveArray::from_iter([10i32, 20, 30, 40, 50]).into_array();
         cache.insert_full(slot, 5, arr);
 
-        let non_contiguous = RowSet::from_sorted_indices(&[0, 2, 4]);
+        let non_contiguous = RowSet::from_indices(vec![0, 2, 4])?;
         let first = cache
             .get_or_materialize(slot, &non_contiguous)?
-            .expect("first materialization");
+            .ok_or_else(|| vortex_error::vortex_err!("expected first materialization"))?;
         let second = cache
-            .get(&slot, &non_contiguous)
-            .or_else(|| cache.get(slot, &non_contiguous))
-            .expect("cached as Narrowed after first materialization");
+            .get(slot, &non_contiguous)
+            .ok_or_else(|| vortex_error::vortex_err!("expected Narrowed cache hit"))?;
 
         let mut ctx = ExecutionCtx::new(EvidenceEvaluator::default_session().clone());
         assert_eq!(
