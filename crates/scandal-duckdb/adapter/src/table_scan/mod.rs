@@ -15,9 +15,10 @@ use ::vortex::error::VortexResult;
 use ::vortex::error::vortex_bail;
 use ::vortex::error::vortex_err;
 
+use crate::scan_request::FileRows;
 use ::vortex::scan::selection::Selection;
 use scandal::operator::scan::ScanOrder;
-use scandal::plan::Emit;
+use scandal::plan::{Emit, Plan, RowRestriction};
 
 use self::files::BoundFiles;
 pub(crate) use self::files::LastFooter;
@@ -212,17 +213,27 @@ pub(crate) fn table_scan_init_global(
         .as_struct_fields_opt()
         .map_or(1, |s| s.nfields().max(1)) as u64;
     let rows_per_thread = (BASE_ROWS_PER_THREAD / projected_cols).max(MIN_ROWS_PER_THREAD);
-    let max_threads = rows
-        .div_ceil(rows_per_thread)
-        .max(table.file_count())
-        .min(global.max_threads.max(1) as u64)
-        .max(1);
+    // A complete resident answer has one partial to publish. Leave the
+    // actual reduction to Scan, including any fallback to physical work.
+    let metadata_only = base.emit().is_scalar_aggregate()
+        && global.filter.filter.is_none()
+        && table.snapshot().is_some_and(|node| {
+            base.for_expansion(&table.bind.session)
+                .can_answer_from_metadata(node)
+        });
+    let max_threads = if metadata_only {
+        1
+    } else {
+        rows.div_ceil(rows_per_thread)
+            .max(table.file_count())
+            .min(global.max_threads.max(1) as u64)
+            .max(1)
+    };
     let expected_workers = usize::try_from(max_threads)
         .unwrap_or(usize::MAX)
         .min(global.max_threads)
         .max(1);
 
-    ensure_whole_files(&global)?;
     let request = global.scan_request(expected_workers);
     let scheduler = Arc::clone(io.scheduler());
     let registered = plan
@@ -232,6 +243,14 @@ pub(crate) fn table_scan_init_global(
         .map(|spec| io.register_object(spec))
         .collect();
     let mut builder = match &plan.root {
+        Root::Snapshot(root)
+            if global.filter.row_range.is_some()
+                || !matches!(global.filter.row_selection, Selection::All) =>
+        {
+            // Row IDs belong to this execution, not the reusable snapshot.
+            let selected = restrict_rows(root, &global)?;
+            Scan::builder_with_scheduler(selected, request, scheduler, ScanOrder::Unordered)?
+        }
         Root::Snapshot(root) => root
             .prepare(request, ScanOrder::Unordered)?
             .builder(scheduler),
@@ -267,13 +286,22 @@ pub(crate) fn table_scan_init_global(
     })
 }
 
-/// Fails unless the request scans whole files: the table-scan functions advertise no
-/// `file_row_number` column, so no per-file row filter should arrive.
-fn ensure_whole_files(global: &GlobalState) -> VortexResult<()> {
-    if global.filter.row_range.is_some() || !matches!(global.filter.row_selection, Selection::All) {
-        vortex_bail!("table scans do not support file row filters");
-    }
-    Ok(())
+/// DuckDB's deferred fetch identifies rows in the original file domain.
+fn restrict_rows(root: &Arc<Plan>, global: &GlobalState) -> VortexResult<Arc<Plan>> {
+    let rows = root
+        .row_domain()
+        .exact_rows()
+        .ok_or_else(|| vortex_err!("row selection requires exact positions"))?;
+    Ok(match global.filter.file_rows(rows) {
+        FileRows::All => Arc::clone(root),
+        FileRows::None => Arc::new(Plan::Empty {
+            dtype: root.dtype().clone(),
+        }),
+        FileRows::Some(set) => Arc::new(Plan::Selected {
+            data: Arc::clone(root),
+            restriction: RowRestriction::Include(set),
+        }),
+    })
 }
 
 /// Per-thread state for a table scan: one Scan v3 [`ScandalWorker`] kept across files.

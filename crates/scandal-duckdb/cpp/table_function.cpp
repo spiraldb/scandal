@@ -118,15 +118,22 @@ void unnest_set_projected_subfields(const LogicalGet &get, const vector<string> 
 }
 
 bool aggregate_pushdown(ClientContext &, const TableFunctionUngroupedAggregateInput &input) {
+    bool count_only = true;
     for (const auto &projection : input.projections) {
         const idx_t scan_index = projection.first;
         if (scan_index == COUNT_STAR_PROJ_IDX) {
             continue;
         }
+        count_only = false;
         const idx_t primary_index = input.get.GetColumnIds()[scan_index].GetPrimaryIndex();
         if (is_multi_file_metadata_col(input.get, primary_index)) {
             return false;
         }
+    }
+    // The multi-file reader's first-file count describes only one member.
+    // Keep its partition statistics path for count-only queries.
+    if (count_only && !is_table_scan(input.get.function)) {
+        return false;
     }
     // ClearFilters would drop filters Vortex doesn't see
     if (input.get.table_filters.HasMultiColumnFilters()) {

@@ -221,7 +221,7 @@ fn nonnegative_number_from_value(value: &ValueRef) -> VortexResult<u64> {
 
 fn row_range_from_comparison(operator: DUCKDB_VX_EXPR_TYPE, n: u64) -> Option<Range<u64>> {
     match operator {
-        DUCKDB_VX_EXPR_TYPE::DUCKDB_VX_EXPR_TYPE_COMPARE_EQUAL => Some(n..n + 1),
+        DUCKDB_VX_EXPR_TYPE::DUCKDB_VX_EXPR_TYPE_COMPARE_EQUAL => Some(n..n.saturating_add(1)),
         DUCKDB_VX_EXPR_TYPE::DUCKDB_VX_EXPR_TYPE_COMPARE_GREATERTHANOREQUALTO => Some(n..u64::MAX),
         DUCKDB_VX_EXPR_TYPE::DUCKDB_VX_EXPR_TYPE_COMPARE_GREATERTHAN => {
             Some(n.saturating_add(1)..u64::MAX)
@@ -251,10 +251,46 @@ fn intersect_sorted(left: &[u64], right: &[u64]) -> Vec<u64> {
     result
 }
 
+fn intersect_virtual_filters(
+    terms: impl Iterator<Item = VortexResult<(Selection, Option<Range<u64>>)>>,
+) -> VortexResult<(Selection, Option<Range<u64>>)> {
+    let mut has_range = false;
+    let mut start = 0u64;
+    let mut end = u64::MAX;
+    let mut indices: Option<Vec<u64>> = None;
+    for term in terms {
+        let (sel, range) = term?;
+        if let Selection::IncludeByIndex(buf) = sel {
+            indices = Some(match indices {
+                None => buf.as_slice().to_vec(),
+                Some(existing) => intersect_sorted(&existing, buf.as_slice()),
+            });
+        }
+        if let Some(r) = range {
+            has_range = true;
+            start = start.max(r.start);
+            end = end.min(r.end);
+        }
+    }
+    let range = has_range.then_some(if start < end { start..end } else { 0..0 });
+    let sel = indices
+        .map(|v| StrictSortedBuffer::try_new(Buffer::from_iter(v)).map(Selection::IncludeByIndex))
+        .transpose()?
+        .unwrap_or(Selection::All);
+    Ok((sel, range))
+}
+
 /// Since 2.0 some filters are ExpressionRef instead of TableFilterRef
 fn try_from_v2_virtual_column_filter(
     expr: &ExpressionRef,
 ) -> VortexResult<(Selection, Option<Range<u64>>)> {
+    // DuckDB may combine an optional row-id IN list with an opaque
+    // join prefilter. Each conjunct alone restricts candidate positions.
+    if let Some(ExpressionClass::BoundConjunction(and)) = expr.as_class()
+        && and.op == DUCKDB_VX_EXPR_TYPE::DUCKDB_VX_EXPR_TYPE_CONJUNCTION_AND
+    {
+        return intersect_virtual_filters(and.children().map(try_from_v2_virtual_column_filter));
+    }
     let Some(ExpressionClass::BoundFunction(bfn)) = expr.as_class() else {
         return Ok((Selection::All, None));
     };
@@ -265,9 +301,14 @@ fn try_from_v2_virtual_column_filter(
         Some(ExpressionClass::BoundOperator(op))
             if op.op == DUCKDB_VX_EXPR_TYPE::DUCKDB_VX_EXPR_TYPE_COMPARE_IN =>
         {
-            let indices = op
-                .children()
-                .skip(1) // first child is the column which we know already
+            let mut children = op.children();
+            if !matches!(
+                children.next().and_then(ExpressionRef::as_class),
+                Some(ExpressionClass::BoundRef | ExpressionClass::BoundColumnRef(_))
+            ) {
+                return Ok((Selection::All, None));
+            }
+            let indices = children
                 .map(|child| match child.as_class() {
                     Some(ExpressionClass::BoundConstant(constant)) => {
                         nonnegative_number_from_value(constant.value).ok()
@@ -286,7 +327,10 @@ fn try_from_v2_virtual_column_filter(
             ))
         }
         Some(ExpressionClass::BoundComparison(cmp)) => {
-            if let Some(ExpressionClass::BoundConstant(constant)) = cmp.right.as_class()
+            if matches!(
+                cmp.left.as_class(),
+                Some(ExpressionClass::BoundRef | ExpressionClass::BoundColumnRef(_))
+            ) && let Some(ExpressionClass::BoundConstant(constant)) = cmp.right.as_class()
                 && let Ok(n) = nonnegative_number_from_value(constant.value)
             {
                 return Ok((Selection::All, row_range_from_comparison(cmp.op, n)));
@@ -325,32 +369,7 @@ pub fn try_from_virtual_column_filter(
             ))
         }
         TableFilterClass::ConjunctionAnd(conj) => {
-            let mut has_range = false;
-            let mut start = 0u64;
-            let mut end = u64::MAX;
-            let mut indices: Option<Vec<u64>> = None;
-            for child in conj.children() {
-                let (sel, range) = try_from_virtual_column_filter(child)?;
-                if let Selection::IncludeByIndex(buf) = sel {
-                    indices = Some(match indices {
-                        None => buf.as_slice().to_vec(),
-                        Some(existing) => intersect_sorted(&existing, buf.as_slice()),
-                    });
-                }
-                if let Some(r) = range {
-                    has_range = true;
-                    start = start.max(r.start);
-                    end = end.min(r.end);
-                }
-            }
-            let range = has_range.then_some(if start < end { start..end } else { 0..0 });
-            let sel = indices
-                .map(|v| {
-                    StrictSortedBuffer::try_new(Buffer::from_iter(v)).map(Selection::IncludeByIndex)
-                })
-                .transpose()?
-                .unwrap_or(Selection::All);
-            Ok((sel, range))
+            intersect_virtual_filters(conj.children().map(try_from_virtual_column_filter))
         }
         TableFilterClass::Optional(child) => try_from_virtual_column_filter(child).or_else(|_| {
             debug!("rejecting unknown optional filter {child:?}");

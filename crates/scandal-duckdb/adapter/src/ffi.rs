@@ -235,6 +235,7 @@ pub unsafe extern "C-unwind" fn duckdb_table_scan_bind(
     arg_lens: *const usize,
     arg_count: usize,
     uses_snapshot: *mut bool,
+    has_row_ids: *mut bool,
     result: cpp::duckdb_bind_result,
     error: *mut cpp::duckdb_vx_error,
 ) -> cpp::duckdb_vx_data {
@@ -256,6 +257,12 @@ pub unsafe extern "C-unwind" fn duckdb_table_scan_bind(
         // Deserialization supplies null and receives no optimizer proofs.
         if let Some(uses_snapshot) = unsafe { uses_snapshot.as_mut() } {
             *uses_snapshot = bind.snapshot().is_some();
+            // SAFETY: the binder provides a second writable output flag.
+            unsafe {
+                *has_row_ids = bind
+                    .snapshot()
+                    .is_some_and(|node| node.row_domain().exact_rows().is_some())
+            };
         }
         Ok(Data::from(Box::new(bind)).as_ptr())
     })

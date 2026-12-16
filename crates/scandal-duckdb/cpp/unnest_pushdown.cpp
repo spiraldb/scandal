@@ -388,6 +388,8 @@ LogicalOperatorPtr RewriteUnnest(ClientContext &context,
         if (!unnest_pushdown(get, col_ids_idx, storage_idx, list_col_name.c_str(), elem_type)) {
             return op;
         }
+        // A parent position no longer uniquely identifies an output row.
+        get.function.late_materialization = false;
         if (get.table_filters.HasFilter(ProjectionIndex(col_ids_idx))) {
             get.table_filters.RemoveFilterByColumnIndex(ProjectionIndex(col_ids_idx));
         }

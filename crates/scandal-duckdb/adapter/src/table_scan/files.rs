@@ -166,6 +166,12 @@ impl BoundFiles {
         } else {
             reuse.map(|(_, q)| (q, FirstFile::Cached(Arc::downgrade(&footer))))
         };
+        // Only this query's pinned single-file snapshot can justify an
+        // optimizer answer. Physical extent alone ignores stored deletes.
+        let rows = match &first {
+            Some((_, FirstFile::Snapshot(file))) => Cardinality::of_node(file.as_ref()),
+            _ => Cardinality::Estimate(estimate),
+        };
         Ok((
             Self {
                 format,
@@ -173,7 +179,7 @@ impl BoundFiles {
                 first,
             },
             dtype,
-            Cardinality::Estimate(estimate),
+            rows,
         ))
     }
 

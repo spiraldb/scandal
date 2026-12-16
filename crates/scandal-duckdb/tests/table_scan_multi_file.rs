@@ -1116,6 +1116,69 @@ fn prepared_statistics_follow_replaced_files() -> VortexResult<()> {
 }
 
 #[test]
+fn deferred_fetch_preserves_ties_filters_and_file_positions() -> VortexResult<()> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    let conn = db.connect()?;
+    scandal_duckdb::initialize(&db)?;
+    conn.query("SET threads = 4")?;
+    for format in ["vortex", "parquet"] {
+        let mut files = Vec::new();
+        for part in 0..2 {
+            let input = file_rows(part);
+            let path = dir.path().join(format!("part-{part}.{format}"));
+            let path = path.display();
+            let options = if format == "parquet" {
+                "parquet, ROW_GROUP_SIZE 20000"
+            } else {
+                format
+            };
+            conn.query(&format!("COPY ({input}) TO '{path}' (FORMAT {options})"))?;
+            files.push(input);
+            conn.query(&format!(
+                "CREATE OR REPLACE TABLE native AS {}",
+                files.join(" UNION ALL ")
+            ))?;
+            let source = format!("scandal_{format}('{}/*.{format}')", dir.path().display());
+            check_reduction(&conn, &source, "COUNT(*)", part == 0)?;
+            check_aggregate_plan(
+                &conn,
+                &source,
+                "SELECT COUNT(*) FROM {t} WHERE cat = 3",
+                part == 0,
+            )?;
+            check_aggregate_plan(
+                &conn,
+                &source,
+                "SELECT COUNT(*) FROM {t} WHERE id % 3 = 1",
+                false,
+            )?;
+            let top = "SELECT s, val, id FROM {t} WHERE id >= 45000 AND id % 3 = 1 ORDER BY cat, id DESC LIMIT 10 OFFSET 3";
+            let sql = top.replace("{t}", &source);
+            let plan = rows(&conn, &format!("EXPLAIN (FORMAT JSON) {sql}"))?;
+            assert_eq!(
+                format!("{plan:?}").contains("HASH_JOIN"),
+                part == 0,
+                "{sql}: {plan:?}"
+            );
+            if part == 0 {
+                conn.query("SET debug_verify_serializer = true")?;
+                assert_same(&conn, &source, top)?;
+                conn.query("SET debug_verify_serializer = false")?;
+            }
+            for query in [
+                top,
+                "SELECT id, s FROM {t} WHERE s IS NOT NULL ORDER BY cat DESC, id LIMIT 1",
+                "SELECT id, val, s FROM {t} ORDER BY s NULLS FIRST, id DESC LIMIT 9",
+            ] {
+                assert_same(&conn, &source, query)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn prepared_count_reopens_empty_and_nonempty_files() -> VortexResult<()> {
     let dir = tempdir()?;
     let db = Database::open_in_memory()?;

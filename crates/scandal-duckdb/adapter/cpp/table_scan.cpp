@@ -48,6 +48,7 @@ struct TableScanSource {
     vector<string> args;
     vector<LogicalType> types;
     vector<string> names;
+    bool positioned = false;
 };
 
 struct TableScanBindData final : TableFunctionData {
@@ -115,6 +116,7 @@ unique_ptr<TableScanBindData> BindSource(ClientContext &context,
 
     VortexBindResult result = {return_types, names};
     bool uses_snapshot = false;
+    bool has_row_ids = false;
     duckdb_vx_error error = nullptr;
     const duckdb_vx_data ffi_table = duckdb_table_scan_bind(info.registration->DataPtr(),
                                                             reinterpret_cast<duckdb_client_context>(&context),
@@ -125,6 +127,7 @@ unique_ptr<TableScanBindData> BindSource(ClientContext &context,
                                                             arg_lens.data(),
                                                             args.size(),
                                                             binder ? &uses_snapshot : nullptr,
+                                                            &has_row_ids,
                                                             reinterpret_cast<duckdb_bind_result>(&result),
                                                             &error);
     if (error) {
@@ -137,6 +140,9 @@ unique_ptr<TableScanBindData> BindSource(ClientContext &context,
         binder->SetAlwaysRequireRebind();
     }
     auto source = make_shared_ptr<TableScanSource>();
+    source->positioned = has_row_ids && std::none_of(names.begin(), names.end(), [](const Identifier &name) {
+        return name.GetIdentifierName() == "file_row_number";
+    });
     source->files = std::move(files);
     source->args = std::move(arg_values);
     source->types = return_types;
@@ -165,7 +171,17 @@ unique_ptr<FunctionData> TableScanBind(ClientContext &context,
         }
         arg_values.push_back(StringValue::Get(input.inputs[idx]));
     }
-    return BindSource(context, info, std::move(files), std::move(arg_values), return_types, names, input.binder);
+    auto bind = BindSource(context, info, std::move(files), std::move(arg_values), return_types, names, input.binder);
+    // Only a single snapshot with exact physical positions has a stable
+    // identity shared by the key scan and DuckDB's deferred payload fetch.
+    if (bind->source->positioned) {
+        auto &fn = input.table_function;
+        fn.late_materialization = true;
+        fn.get_row_id_columns = [](auto &, auto) -> vector<column_t> {
+            return {MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER};
+        };
+    }
+    return bind;
 }
 
 // DuckDB identifies common subplans by serialization. The arguments alone lose complex
@@ -432,9 +448,13 @@ InsertionOrderPreservingMap<string> TableScanToString(TableFunctionToStringInput
     return result;
 }
 
-virtual_column_map_t TableScanVirtualColumns(ClientContext &, optional_ptr<FunctionData>) {
+virtual_column_map_t TableScanVirtualColumns(ClientContext &, optional_ptr<FunctionData> data) {
     virtual_column_map_t result;
     result.insert({COLUMN_IDENTIFIER_EMPTY, TableColumn(Identifier(""), LogicalType::BOOLEAN)});
+    if (data && data->Cast<TableScanBindData>().source->positioned) {
+        result.insert({MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER,
+                       TableColumn(Identifier(""), LogicalType::UBIGINT)});
+    }
     return result;
 }
 

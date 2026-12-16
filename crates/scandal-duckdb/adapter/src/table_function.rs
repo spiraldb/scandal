@@ -12,11 +12,13 @@ use num_traits::AsPrimitive;
 use parking_lot::Mutex;
 use prost::Message;
 use scandal::ScanSessionExt;
+use scandal::format::ZoneRankingHint;
 use scandal::io::IoScheduler;
 pub use scandal::operator::scan::Cardinality;
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{AccumulatorSet, ColumnFacts};
 use scandal::plan::AggRequest;
+use scandal::plan::BoundFieldExt;
 use scandal::plan::Emit;
 use scandal::plan::IntegerSum;
 use scandal::plan::UnnestNullHandling;
@@ -54,9 +56,11 @@ use vortex::expr::proto::ExprSerializeProtoExt;
 use vortex::expr::root;
 #[cfg(feature = "_extension")]
 use vortex::expr::transform::replace;
+use vortex::functions::dynamic::DynamicComparison;
 use vortex::proto::dtype as dtype_pb;
 use vortex::proto::expr as expr_pb;
 use vortex::scalar::Scalar;
+use vortex::scalar_fn::builtin::operators::CompareOperator;
 #[cfg(feature = "_extension")]
 use vortex::scan::analysis::referenced_field_paths;
 use vortex_utils::aliases::hash_map::HashMap;
@@ -513,12 +517,29 @@ pub(crate) fn init_scan_with_projection(
                 &bind_data.session,
             ))
         } else if bind_data.aggregates.is_empty() {
-            Some(ScanRequest::new_with_advisory_filter(
+            // A tightening upper bound benefits from visiting low values
+            // first, and conversely for a lower bound. This is advisory:
+            // DuckDB owns the comparison (including ties) and final order.
+            let zone_order = advisory.as_ref().and_then(|expr| {
+                let descending = match expr.as_opt::<DynamicComparison>()?.operator() {
+                    CompareOperator::Lt | CompareOperator::Lte => false,
+                    CompareOperator::Gt | CompareOperator::Gte => true,
+                    _ => return None,
+                };
+                Some(ZoneRankingHint {
+                    column: expr.child(0).physical_field(&bind_data.dtype)?,
+                    descending,
+                    nulls_first: false,
+                })
+            });
+            let mut request = ScanRequest::new_with_advisory_filter(
                 filter.filter.clone(),
                 advisory,
                 Emit::Project(projection.clone()),
                 &bind_data.session,
-            ))
+            );
+            request.hints.zone_order = zone_order;
+            Some(request)
         } else {
             let mut agg_reqs = Vec::with_capacity(bind_data.aggregates.len());
             for spec in &bind_data.aggregates {
@@ -781,8 +802,9 @@ pub fn pushdown_projection_aggregates(
         has_non_count_star |= matches!(aggregate, ColumnAggregate::Real { .. });
         aggregates.push(aggregate);
     }
-    // DuckDB computes just count(*) faster than us
-    if !has_non_count_star {
+    // A snapshot can supply the live count directly. With filters the
+    // engine counts the same selected rows as a mixed reduction.
+    if !has_non_count_star && bind_data.first_cardinality.exact_rows().is_none() {
         return Ok(false);
     }
     // TryReplaceAggregate clears table filters, so Vortex evaluates them

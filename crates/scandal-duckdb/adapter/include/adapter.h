@@ -79,6 +79,7 @@ duckdb_vx_data duckdb_table_scan_bind(const void *format,
                                       const size_t *arg_lens,
                                       size_t arg_count,
                                       bool *uses_snapshot,
+                                      bool *has_row_ids,
                                       duckdb_bind_result result,
                                       duckdb_vx_error *error);
 
