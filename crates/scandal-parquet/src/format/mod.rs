@@ -228,10 +228,16 @@ impl LazyNode for ParquetFile {
     }
 
     fn exact_summary(&self, request: &AggRequest) -> Option<Scalar> {
+        if self.target_schema.is_some() {
+            return None;
+        }
         self.metadata_partial(&MetadataRequest::Exact(request.clone()))
     }
 
     fn value_bound(&self, request: &ValueBound) -> Option<Scalar> {
+        if self.target_schema.is_some() {
+            return None;
+        }
         self.metadata_partial(&MetadataRequest::Bound(request.clone()))
     }
 
@@ -241,30 +247,21 @@ impl LazyNode for ParquetFile {
         io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         async move {
-            let plan = self.plan_file(request, io).await?.into_plan(request);
             if let Some(evol) = &self.target_schema {
+                let phys_req = ExpansionRequest::default();
+                let plan = self.plan_file(&phys_req, io).await?.into_plan(&phys_req);
                 let ids = self.field_ids();
-                return match plan.as_ref() {
-                    Plan::Struct { row_count, fields } => {
-                        evol.wrap_plan(Arc::clone(fields), *row_count, Some(&ids))
-                    }
-                    Plan::Zoned { data, zones } => {
-                        if let Plan::Struct { row_count, fields } = data.as_ref() {
-                            let evolved = evol.wrap_plan(Arc::clone(fields), *row_count, Some(&ids))?;
-                            Ok(Arc::new(Plan::zoned(evolved, Arc::clone(zones))))
-                        } else {
-                            Ok(plan)
-                        }
-                    }
-                    _ => Ok(plan),
-                };
+                return evol.evolve_plan(plan, Some(&ids));
             }
-            Ok(plan)
+            Ok(self.plan_file(request, io).await?.into_plan(request))
         }
         .boxed()
     }
 
     fn has_membership_index(&self, column: FieldOrdinal) -> bool {
+        if self.target_schema.is_some() {
+            return false;
+        }
         ParquetBloomStore::leaf(&self.schema_map, column).is_some_and(|leaf| {
             self.metadata.row_groups().iter().any(|rg| {
                 rg.columns()

@@ -243,6 +243,42 @@ impl SchemaEvolution {
         }
     }
 
+    /// Recursively applies [`Self::wrap_plan`] across `Plan::Struct`, `Plan::Zoned`,
+    /// `Plan::Deleted`, `Plan::Concat`, and `Plan::Empty`.
+    pub fn evolve_plan(
+        &self,
+        plan: Arc<Plan>,
+        physical_field_ids: Option<&[Option<i32>]>,
+    ) -> VortexResult<Arc<Plan>> {
+        match plan.as_ref() {
+            Plan::Struct { row_count, fields } => {
+                self.wrap_plan(Arc::clone(fields), *row_count, physical_field_ids)
+            }
+            Plan::Zoned { data, zones } => {
+                let evolved = self.evolve_plan(Arc::clone(data), physical_field_ids)?;
+                Ok(Arc::new(Plan::zoned(evolved, Arc::clone(zones))))
+            }
+            Plan::Deleted { data, deletes } => {
+                let evolved = self.evolve_plan(Arc::clone(data), physical_field_ids)?;
+                Ok(Arc::new(Plan::Deleted {
+                    data: evolved,
+                    deletes: Arc::clone(deletes),
+                }))
+            }
+            Plan::Concat { parts, .. } => {
+                let evolved_parts = parts
+                    .iter()
+                    .map(|p| self.evolve_plan(Arc::clone(p), physical_field_ids))
+                    .collect::<VortexResult<Vec<_>>>()?;
+                Plan::try_from_partitions(self.table_dtype.clone(), evolved_parts)
+            }
+            Plan::Empty { .. } => Ok(Arc::new(Plan::Empty {
+                dtype: self.table_dtype.clone(),
+            })),
+            _ => Ok(plan),
+        }
+    }
+
     /// Materializes `initial_default` masked by `parent_validity` (`S3` nullable parent masking),
     /// ensuring `NULL` parent rows never emit non-null `initial-default` values.
     pub fn mask_default_for_parent(
