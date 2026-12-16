@@ -174,7 +174,11 @@ pub trait SplitFormatOpener: Send + Sync + fmt::Debug {
     fn format(&self) -> &str;
 
     /// Opens `object` scoped to `row_range` and returns an executable [`Plan`].
-    fn open(&self, object: &SplitObjectDescriptor, row_range: Range<u64>) -> VortexResult<Arc<Plan>>;
+    fn open(
+        &self,
+        object: &SplitObjectDescriptor,
+        row_range: Range<u64>,
+    ) -> VortexResult<Arc<Plan>>;
 }
 
 /// Registry mapping format identifiers to [`SplitFormatOpener`] implementations.
@@ -220,7 +224,10 @@ impl FormatRegistry {
             );
         }
         let Some(opener) = self.get(&first.format) else {
-            vortex_bail!("no SplitFormatOpener registered for format {:?}", first.format);
+            vortex_bail!(
+                "no SplitFormatOpener registered for format {:?}",
+                first.format
+            );
         };
         let plan = opener.open(first, descriptor.root_row_range())?;
         Ok(Split {
