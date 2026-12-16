@@ -67,6 +67,7 @@ pub use vortex_functions::expr::{
 pub struct DecodeContext<'a> {
     canonical_slots: &'a CanonicalSlots,
     col_cache: &'a mut ColumnCache,
+    scratch: Option<&'a mut crate::morsel::WorkerScratch>,
 }
 
 impl<'a> DecodeContext<'a> {
@@ -76,6 +77,21 @@ impl<'a> DecodeContext<'a> {
         Self {
             canonical_slots,
             col_cache,
+            scratch: None,
+        }
+    }
+
+    /// Creates a new `DecodeContext` with a worker-owned [`crate::morsel::WorkerScratch`] pool.
+    #[must_use]
+    pub fn with_scratch(
+        canonical_slots: &'a CanonicalSlots,
+        col_cache: &'a mut ColumnCache,
+        scratch: &'a mut crate::morsel::WorkerScratch,
+    ) -> Self {
+        Self {
+            canonical_slots,
+            col_cache,
+            scratch: Some(scratch),
         }
     }
 
@@ -94,6 +110,11 @@ impl<'a> DecodeContext<'a> {
     /// Returns a mutable reference to the morsel-local `ColumnCache`.
     pub fn col_cache_mut(&mut self) -> &mut ColumnCache {
         self.col_cache
+    }
+
+    /// Returns a mutable reference to the optional worker-owned scratch buffer pool.
+    pub fn scratch_mut(&mut self) -> Option<&mut crate::morsel::WorkerScratch> {
+        self.scratch.as_deref_mut()
     }
 }
 
@@ -159,6 +180,20 @@ pub trait LeafNode: Send + Sync + fmt::Debug + 'static {
     ) -> Option<VortexResult<RowSet>> {
         None
     }
+    /// Optional fused filter-during-decode hook for simple single-column predicates.
+    ///
+    /// Evaluates `_predicate` over `_rows` directly on encoded storage without materializing
+    /// rejected values into an `ArrayRef`, returning the surviving `RowSet`.
+    /// Returns `None` if the leaf or predicate is unsupported, falling back to `decode` + eval.
+    fn eval_filter(
+        &self,
+        _rows: &RowSet,
+        _predicate: &BoundExpression,
+        _bufs: &ReadBuffers,
+        _cx: &mut DecodeContext<'_>,
+    ) -> Option<VortexResult<RowSet>> {
+        None
+    }
     /// Optional physical storage identity for KV caching (`None` disables KV cache on this leaf).
     fn cache_identity(&self) -> Option<crate::cache::PlanCacheIdentity> {
         None
@@ -219,6 +254,20 @@ impl ExpansionScope {
 /// A part of a plan not planned yet: a file, a directory of files, a table, or a sub-layout of
 /// one, which plans itself when the scan reaches it.
 ///
+/// A single column's physical sort direction.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct PhysicalSortColumn {
+    /// Column name.
+    pub field: FieldName,
+    /// `true` if sorted descending.
+    pub descending: bool,
+    /// `true` if nulls sort before non-null values.
+    pub nulls_first: bool,
+}
+
+/// Lexicographic physical ordering certified by storage metadata.
+pub type PhysicalOrdering = Vec<PhysicalSortColumn>;
+
 /// A node answers plan-time questions from metadata already in memory (row count, type,
 /// whole-node aggregates through [`Self::exact_summary`]). [`Self::expand`] plans the node for
 /// one request's [`ExpansionRequest`], reading what metadata it needs.
@@ -245,6 +294,16 @@ pub trait LazyNode: Send + Sync + fmt::Debug + 'static {
     /// Capacity ownership alone gives no such guarantee.
     fn accepts_root_deletes(&self) -> bool {
         false
+    }
+
+    /// Optional serializable split descriptor for distributed split handoff.
+    fn split_descriptor(&self) -> Option<crate::split::SplitDescriptor> {
+        None
+    }
+
+    /// Optional physical sort order certified by this node's metadata.
+    fn physical_ordering(&self) -> Option<PhysicalOrdering> {
+        None
     }
 
     /// Like [`FieldSource::preview_reads`], without expansion. Only return

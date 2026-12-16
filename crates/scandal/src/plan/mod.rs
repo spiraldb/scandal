@@ -20,6 +20,8 @@ mod domain;
 pub use dictionary::DictionaryCoverage;
 mod integer_sum;
 pub use integer_sum::{IntegerSum, SumWidth};
+mod leaf_filter;
+pub use leaf_filter::SimpleColumnPredicate;
 mod format_compute;
 mod list;
 pub(crate) use format_compute::{FormatDispatch, FormatJob, FormatQueue, FormatReply};
@@ -52,6 +54,7 @@ pub use chunk_deletes::ChunkDeletes;
 pub(crate) use combinators::SchemaProjection;
 pub use combinators::{
     CastLeaf, ConstantEvidenceSource, ConstantLeaf, FieldMapping, RemapFieldSource, RowIdLeaf,
+    SchemaEvolution, SchemaEvolutionPlan, is_safe_promotion,
 };
 pub use demand::{PredicateId, SubtreeOutput, SubtreePredicate, SubtreeRestrictions};
 pub use domain::{RowDomain, RowSpan};

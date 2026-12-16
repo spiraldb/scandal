@@ -14,6 +14,9 @@ mod projection;
 
 use std::sync::Arc;
 
+pub mod schema_evolution;
+pub use schema_evolution::{SchemaEvolution, SchemaEvolutionPlan, is_safe_promotion};
+
 use rustc_hash::FxHashMap;
 use vortex_array::arrays::primitive::PrimitiveArrayExt;
 use vortex_array::arrays::{ConstantArray, PrimitiveArray};

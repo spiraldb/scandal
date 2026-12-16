@@ -250,6 +250,7 @@ impl ExecutionPlan for ScandalProjectExec {
             self.source.output_partitions(),
             &self.source.metrics,
             Arc::clone(&schema),
+            None,
             || {
                 // As in ScandalExec, defer opening until the first poll and
                 // keep the initializer independent of the active streams.

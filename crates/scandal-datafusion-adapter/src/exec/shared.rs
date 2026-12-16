@@ -6,11 +6,13 @@ use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 
 use arrow_array::RecordBatch;
-use arrow_schema::SchemaRef;
+use arrow_schema::{Field as ArrowField, SchemaRef};
 use datafusion::common::{DataFusionError, Result as DFResult};
 use datafusion::execution::SendableRecordBatchStream;
+use std::time::Duration;
+
 use datafusion::physical_plan::metrics::{
-    BaselineMetrics, Count, ExecutionPlanMetricsSet, Gauge, MetricBuilder,
+    BaselineMetrics, Count, ExecutionPlanMetricsSet, Gauge, MetricBuilder, Time,
 };
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use futures::{Stream, TryStreamExt, stream};
@@ -38,6 +40,22 @@ struct Metrics {
     dynamic_zones_pruned: Count,
     rows_emitted: Count,
     cancelled_early: Gauge,
+    logical_bytes_requested: Count,
+    physical_bytes_read: Count,
+    coalesced_waste_bytes: Count,
+    physical_read_count: Count,
+    kv_cache_hits: Count,
+    kv_cache_misses: Count,
+    rows_scanned: Count,
+    rows_pruned_zones: Count,
+    rows_pruned_bloom: Count,
+    rows_pruned_deletes: Count,
+    rows_pruned_filters: Count,
+    bloom_probes: Count,
+    bloom_prunes: Count,
+    filter_time: Time,
+    decode_time: Time,
+    project_time: Time,
     physical_gets: Count,
     bytes_read: Count,
     pump_wakes: Count,
@@ -55,6 +73,24 @@ impl Metrics {
                 .global_counter("dynamic_zones_pruned"),
             rows_emitted: MetricBuilder::new(metrics).global_counter("rows_emitted"),
             cancelled_early: MetricBuilder::new(metrics).gauge("cancelled_early", 0),
+            logical_bytes_requested: MetricBuilder::new(metrics)
+                .global_counter("logical_bytes_requested"),
+            physical_bytes_read: MetricBuilder::new(metrics).global_counter("physical_bytes_read"),
+            coalesced_waste_bytes: MetricBuilder::new(metrics)
+                .global_counter("coalesced_waste_bytes"),
+            physical_read_count: MetricBuilder::new(metrics).global_counter("physical_read_count"),
+            kv_cache_hits: MetricBuilder::new(metrics).global_counter("kv_cache_hits"),
+            kv_cache_misses: MetricBuilder::new(metrics).global_counter("kv_cache_misses"),
+            rows_scanned: MetricBuilder::new(metrics).global_counter("rows_scanned"),
+            rows_pruned_zones: MetricBuilder::new(metrics).global_counter("rows_pruned_zones"),
+            rows_pruned_bloom: MetricBuilder::new(metrics).global_counter("rows_pruned_bloom"),
+            rows_pruned_deletes: MetricBuilder::new(metrics).global_counter("rows_pruned_deletes"),
+            rows_pruned_filters: MetricBuilder::new(metrics).global_counter("rows_pruned_filters"),
+            bloom_probes: MetricBuilder::new(metrics).global_counter("bloom_probes"),
+            bloom_prunes: MetricBuilder::new(metrics).global_counter("bloom_prunes"),
+            filter_time: MetricBuilder::new(metrics).subset_time("filter_time", 0),
+            decode_time: MetricBuilder::new(metrics).subset_time("decode_time", 0),
+            project_time: MetricBuilder::new(metrics).subset_time("project_time", 0),
             physical_gets: MetricBuilder::new(metrics).global_counter("physical_gets"),
             bytes_read: MetricBuilder::new(metrics).global_counter("bytes_read"),
             pump_wakes: MetricBuilder::new(metrics).global_counter("pump_wakes"),
@@ -71,6 +107,12 @@ impl Metrics {
         let add = |counter: &Count, old: u64, new: u64| {
             counter.add(usize::try_from(new.saturating_sub(old)).unwrap_or(usize::MAX));
         };
+        let add_time = |timer: &Time, old: u64, new: u64| {
+            let delta = new.saturating_sub(old);
+            if delta != 0 {
+                timer.add_duration(Duration::from_nanos(delta));
+            }
+        };
         add(
             &self.static_zones_pruned,
             prev.scan.static_zones_pruned,
@@ -85,6 +127,78 @@ impl Metrics {
             &self.rows_emitted,
             prev.scan.rows_emitted,
             next.scan.rows_emitted,
+        );
+        add(
+            &self.logical_bytes_requested,
+            prev.scan.logical_bytes_requested,
+            next.scan.logical_bytes_requested,
+        );
+        add(
+            &self.physical_bytes_read,
+            prev.scan.physical_bytes_read,
+            next.scan.physical_bytes_read,
+        );
+        add(
+            &self.coalesced_waste_bytes,
+            prev.scan.coalesced_waste_bytes,
+            next.scan.coalesced_waste_bytes,
+        );
+        add(
+            &self.physical_read_count,
+            prev.scan.physical_read_count,
+            next.scan.physical_read_count,
+        );
+        add(
+            &self.kv_cache_hits,
+            prev.scan.kv_cache_hits,
+            next.scan.kv_cache_hits,
+        );
+        add(
+            &self.kv_cache_misses,
+            prev.scan.kv_cache_misses,
+            next.scan.kv_cache_misses,
+        );
+        add(
+            &self.rows_scanned,
+            prev.scan.rows_scanned,
+            next.scan.rows_scanned,
+        );
+        add(
+            &self.rows_pruned_zones,
+            prev.scan.rows_pruned_zones,
+            next.scan.rows_pruned_zones,
+        );
+        add(
+            &self.rows_pruned_bloom,
+            prev.scan.rows_pruned_bloom,
+            next.scan.rows_pruned_bloom,
+        );
+        add(
+            &self.rows_pruned_deletes,
+            prev.scan.rows_pruned_deletes,
+            next.scan.rows_pruned_deletes,
+        );
+        add(
+            &self.rows_pruned_filters,
+            prev.scan.rows_pruned_filters,
+            next.scan.rows_pruned_filters,
+        );
+        add(
+            &self.bloom_probes,
+            prev.scan.bloom_probes,
+            next.scan.bloom_probes,
+        );
+        add(
+            &self.bloom_prunes,
+            prev.scan.bloom_prunes,
+            next.scan.bloom_prunes,
+        );
+        add_time(&self.filter_time, prev.scan.filter_ns, next.scan.filter_ns);
+        add_time(&self.decode_time, prev.scan.decode_ns, next.scan.decode_ns);
+        add_time(
+            &self.project_time,
+            prev.scan.project_ns,
+            next.scan.project_ns,
         );
         add(
             &self.physical_gets,
@@ -189,12 +303,14 @@ impl ScanStreams {
             .map_or_else(|| self.metrics.last.lock().clone(), |run| run.snapshot())
     }
 
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn execute<F: Future<Output = DFResult<SharedScanState>> + Send + 'static>(
         &self,
         partition: usize,
         partition_count: usize,
         metrics: &ExecutionPlanMetricsSet,
         schema: SchemaRef,
+        col_perm: Option<Vec<usize>>,
         init: impl FnOnce() -> F,
         convert: impl FnMut(RecordBatch) -> DFResult<RecordBatch> + Send + Unpin + 'static,
     ) -> DFResult<SendableRecordBatchStream> {
@@ -217,11 +333,19 @@ impl ScanStreams {
         };
         let baseline = BaselineMetrics::new(metrics, partition);
         let output = Arc::clone(&schema);
+        let target_struct_field = (col_perm.is_none() && !schema.fields().is_empty())
+            .then(|| Arc::new(ArrowField::new_struct("", schema.fields().clone(), false)));
         let open = async move {
             let run = ticket.start().await?;
             let ctx = ExecutionCtx::new(run.scan().session().clone());
             let arrays = run.state.arrays()?;
-            let inner = ScandalArrowStream::new(arrays, schema, ctx);
+            let mut inner = ScandalArrowStream::new(arrays, schema, ctx);
+            if let Some(field) = target_struct_field {
+                inner = inner.with_target_struct_field(field);
+            }
+            if let Some(perm) = col_perm {
+                inner = inner.with_col_perm(perm);
+            }
             Ok::<_, DataFusionError>(Converted {
                 active: Some((inner, ticket)),
                 baseline,

@@ -212,6 +212,48 @@ impl BoundFilterInputs {
             None
         };
 
+        if !is_partial
+            && is_struct_root
+            && root_validity_plan.is_none()
+            && filter_fields.len() == 1
+        {
+            let BoundFilterField {
+                id,
+                plan: child,
+                masks: child_masks,
+                ..
+            } = &filter_fields[0];
+            let slot = program.slot_for_field_ordinal(*id);
+            let live_after = crate::scan::compute::LiveInputs::new(
+                program,
+                decode_cols,
+                snapshot.residuals(&execution.satisfaction_by_slot),
+                Some(c_idx),
+            );
+            if let Plan::Leaf(leaf) = child.as_ref()
+                && child_masks.iter().any(FieldMask::matches_all)
+                && !execution.decode_cache.col_cache.has(slot, eval_rows)
+                && !live_after.slot(slot)
+            {
+                let mut cx = crate::plan::DecodeContext::new(
+                    &snapshot.bindings.canonical_slots,
+                    &mut execution.decode_cache.col_cache,
+                );
+                let pred = crate::compile::ScanProgram::snapshot_dynamic_expr(&conjunct.eval);
+                if let Some(res) = leaf.eval_filter(eval_rows, &pred, buffers, &mut cx) {
+                    let surviving = res?;
+                    snapshot.observe_exact(
+                        execution,
+                        c_idx,
+                        eval_rows.len(),
+                        surviving.len(),
+                    );
+                    *active_rows = surviving;
+                    return Ok(!active_rows.is_empty());
+                }
+            }
+        }
+
         let mut eval_cols: Vec<(FieldOrdinal, ArrayRef)> = Vec::with_capacity(filter_fields.len());
         let mut full_decoded_cols: Vec<(FieldOrdinal, ArrayRef)> = Vec::new();
 

@@ -262,6 +262,7 @@ impl ExecutionPlan for ScandalGroupByExec {
             self.output_partitions,
             &self.metrics,
             Arc::clone(&schema),
+            None,
             || {
                 let exec = self.clone_for_stream();
                 async move { exec.init_shared_state().await }

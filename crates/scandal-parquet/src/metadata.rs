@@ -174,6 +174,7 @@ pub struct ParquetSchemaMap {
     vortex_dtype: DType,
     root_leaf_ranges: Arc<[Range<usize>]>,
     leaf_to_root: Arc<[usize]>,
+    root_field_ids: Arc<[Option<i32>]>,
 }
 
 impl ParquetSchemaMap {
@@ -224,9 +225,12 @@ impl ParquetSchemaMap {
         let root_fields = parquet_schema.root_schema().get_fields();
         let mut root_leaf_ranges = Vec::with_capacity(root_fields.len());
         let mut leaf_to_root = Vec::with_capacity(parquet_schema.num_columns());
+        let mut root_field_ids = Vec::with_capacity(root_fields.len());
 
         let mut cursor = 0usize;
         for (root_idx, root_type) in root_fields.iter().enumerate() {
+            let basic = root_type.get_basic_info();
+            root_field_ids.push(basic.has_id().then(|| basic.id()));
             let count = Self::count_leaves(root_type);
             let end = cursor.saturating_add(count);
             root_leaf_ranges.push(cursor..end);
@@ -247,7 +251,14 @@ impl ParquetSchemaMap {
             vortex_dtype,
             root_leaf_ranges: Arc::from(root_leaf_ranges),
             leaf_to_root: Arc::from(leaf_to_root),
+            root_field_ids: Arc::from(root_field_ids),
         })
+    }
+
+    /// Returns the optional Parquet field IDs for each root column.
+    #[must_use]
+    pub fn root_field_ids(&self) -> &[Option<i32>] {
+        &self.root_field_ids
     }
 
     /// Resolve projection and predicate dependencies without converting unused root types.

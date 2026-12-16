@@ -139,24 +139,7 @@ impl SkippedPageDecoder {
             descr.max_def_level()
         );
 
-        if let Some(arr) = super::array_reader::try_decode_flat_column_via_array_reader(
-            col_meta,
-            descr,
-            dtype,
-            file_len,
-            rg_rows,
-            locations,
-            window_range,
-            rows,
-            slices,
-            eager_dict,
-            None,
-            None,
-            None,
-            boundary_page_cache.map(Arc::clone),
-        )? {
-            return Ok(arr);
-        }
+        let _ = boundary_page_cache;
 
         let chunk_range = PageRangePlanner::validate_chunk_bounds(col_meta, file_len)?;
         let rg_runs = PageRangePlanner::to_rg_row_runs(rows, window_range, rg_rows);
