@@ -40,15 +40,17 @@ impl VectorRef {
             Mask::Values(values) => values,
         };
 
-        let true_count = values.bit_buffer().count_range(offset, offset + len);
-        if true_count == 0 {
-            self.set_all_false_validity();
-            return true;
-        }
-
-        if true_count == len {
-            self.set_all_true_validity();
-        } else if let Some(validity_data) = zero_copy.filter(|_| offset.is_multiple_of(64)) {
+        let bits = values.bit_buffer();
+        if let Some(validity_data) = zero_copy.filter(|_| offset.is_multiple_of(64)) {
+            let true_count = bits.count_range(offset, offset + len);
+            if true_count == 0 {
+                self.set_all_false_validity();
+                return true;
+            }
+            if true_count == len {
+                self.set_all_true_validity();
+                return false;
+            }
             let u64_offset = offset / 64;
 
             // SAFETY:
@@ -59,14 +61,21 @@ impl VectorRef {
             // - `shared_buffer` keeps the bitmap alive while DuckDB reads it.
             unsafe { self.set_validity_data(u64_offset, len, validity_data) };
         } else {
-            debug_assert!(zero_copy.is_none() || !offset.is_multiple_of(64));
-            let bits = values.bit_buffer();
-            copy_from_slice(
+            // Count while shifting the bitmap. Avoid a second pass over the
+            // source and keep the all-null constant-vector shortcut.
+            let ones = copy_from_slice(
                 unsafe { self.ensure_validity_slice(len) },
                 bits.inner().as_slice(),
                 bits.offset() + offset,
                 len,
             );
+            if ones == 0 {
+                self.set_all_false_validity();
+                return true;
+            }
+            if ones == len {
+                self.set_all_true_validity();
+            }
         }
         false
     }

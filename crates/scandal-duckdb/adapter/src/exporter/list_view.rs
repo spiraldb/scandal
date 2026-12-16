@@ -24,10 +24,8 @@ use vortex::error::vortex_ensure;
 
 use super::ConversionCache;
 use super::all_invalid;
-use super::new_array_exporter_with_flatten;
 use super::validity;
 use crate::cpp;
-use crate::duckdb::LogicalType;
 use crate::duckdb::Vector;
 use crate::duckdb::VectorRef;
 use crate::exporter::ColumnExporter;
@@ -82,7 +80,7 @@ pub(crate) fn new_exporter(
     let len = array.len();
 
     let ListViewDataParts {
-        elements_dtype,
+        elements_dtype: _,
         elements,
         offsets,
         sizes,
@@ -94,35 +92,7 @@ pub(crate) fn new_exporter(
     if validity.definitely_all_null() {
         return Ok(all_invalid::new_exporter());
     }
-    let values_key = elements.addr();
-    // Check if we have a cached vector and extract it if we do.
-    let cached_elements = cache
-        .values_cache
-        .get(&values_key)
-        .map(|entry| Arc::clone(&entry.value().1));
-
-    let shared_elements = match cached_elements {
-        Some(elements) => elements,
-        None => {
-            // We have no cached the vector yet, so create a new DuckDB vector for the elements.
-            let elements_type: LogicalType = elements_dtype.as_ref().try_into()?;
-            let mut duckdb_elements = Vector::with_capacity(&elements_type, elements.len());
-            let elements_exporter =
-                new_array_exporter_with_flatten(elements.clone(), cache, ctx, true)?;
-
-            if !elements.is_empty() {
-                elements_exporter.export(0, elements.len(), &mut duckdb_elements, ctx)?;
-            }
-
-            let shared_elements = Arc::new(Mutex::new(duckdb_elements));
-            cache
-                .values_cache
-                .insert(values_key, (elements, Arc::clone(&shared_elements)));
-
-            shared_elements
-        }
-    };
-
+    let shared_elements = cache.list_elements(elements, ctx)?;
     let offsets = offsets.execute::<PrimitiveArray>(ctx)?;
     let sizes = sizes.execute::<PrimitiveArray>(ctx)?;
 

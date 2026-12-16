@@ -12,9 +12,9 @@ use crate::duckdb::SelectionVector;
 use crate::duckdb::VectorRef;
 use crate::exporter::ColumnExporter;
 use crate::exporter::ConversionCache;
-use crate::exporter::DictionaryParts;
 use crate::exporter::canonical;
 use crate::exporter::new_array_exporter_with_flatten;
+use std::ptr;
 
 /// Exports a chunked array with one exporter per chunk.
 ///
@@ -30,16 +30,6 @@ struct ChunkedExporter {
     array: ArrayRef,
     chunk_offsets: Vec<usize>,
     chunks: Vec<Box<dyn ColumnExporter>>,
-}
-
-/// The part of an export range that one chunk holds.
-struct Piece {
-    chunk_idx: usize,
-    /// The first row of the piece in its chunk.
-    chunk_offset: usize,
-    /// The first row of the piece in the target vector.
-    target_offset: usize,
-    len: usize,
 }
 
 pub(crate) fn new_exporter_with_flatten(
@@ -69,64 +59,42 @@ impl ChunkedExporter {
             .saturating_sub(1)
     }
 
-    /// The non-empty pieces of the range `offset..offset + len`, in row order.
-    fn pieces(&self, offset: usize, len: usize) -> Vec<Piece> {
-        let end = offset + len;
-        let mut pieces = Vec::new();
-        let mut position = offset;
-        let mut chunk_idx = self.chunk_index(offset);
-
-        while position < end {
-            let chunk_start = self.chunk_offsets[chunk_idx];
-            let piece_end = self.chunk_offsets[chunk_idx + 1].min(end);
-
-            if piece_end > position {
-                pieces.push(Piece {
-                    chunk_idx,
-                    chunk_offset: position - chunk_start,
-                    target_offset: position - offset,
-                    len: piece_end - position,
-                });
-            }
-
-            position = piece_end;
-            chunk_idx += 1;
-        }
-
-        pieces
-    }
-
-    /// Export `pieces` as one dictionary vector, or return `false` if the chunks are not all
-    /// dictionaries over the same values.
     fn export_dictionary(
         &self,
-        pieces: &[Piece],
+        first: usize,
+        offset: usize,
         len: usize,
         vector: &mut VectorRef,
     ) -> VortexResult<bool> {
-        let Some(dicts) = pieces
-            .iter()
-            .map(|piece| self.chunks[piece.chunk_idx].as_dictionary())
-            .collect::<Option<Vec<&dyn DictionaryParts>>>()
-        else {
+        let Some(dict) = self.chunks[first].as_dictionary() else {
             return Ok(false);
         };
-
-        let first_key = dicts[0].values_key();
-        if !dicts.iter().all(|dict| dict.values_key() == first_key) {
+        // Only nonempty chunks contribute. Compare the live dictionaries
+        // themselves, including any extra slot for nullable selection codes.
+        let last = self.chunk_index(offset + len - 1);
+        let pieces = (first..=last).filter(|&i| self.chunk_offsets[i] < self.chunk_offsets[i + 1]);
+        if !pieces.clone().all(|i| {
+            self.chunks[i]
+                .as_dictionary()
+                .is_some_and(|part| ptr::eq(part.values(), dict.values()))
+        }) {
             return Ok(false);
         }
-
         let mut sel_vec = SelectionVector::with_capacity(len);
-        // SAFETY: the selection vector has capacity for `len` entries, and the pieces write all
-        // of them.
+        // SAFETY: the selection vector has capacity for the complete range.
         let codes = unsafe { sel_vec.as_slice_mut(len) };
-        for (piece, dict) in pieces.iter().zip(&dicts) {
-            let target = piece.target_offset..piece.target_offset + piece.len;
-            dict.write_codes(piece.chunk_offset, &mut codes[target])?;
+        for i in pieces {
+            let start = self.chunk_offsets[i].max(offset);
+            let end = self.chunk_offsets[i + 1].min(offset + len);
+            let Some(part) = self.chunks[i].as_dictionary() else {
+                return Ok(false);
+            };
+            part.write_codes(
+                start - self.chunk_offsets[i],
+                &mut codes[start - offset..end - offset],
+            )?;
         }
-
-        vector.reuse_dictionary(dicts[0].values(), &sel_vec, len)?;
+        vector.reuse_dictionary(dict.values(), &sel_vec, len)?;
         Ok(true)
     }
 }
@@ -143,12 +111,12 @@ impl ColumnExporter for ChunkedExporter {
             return Ok(());
         }
 
-        let pieces = self.pieces(offset, len);
-        if let [piece] = pieces.as_slice() {
-            return self.chunks[piece.chunk_idx].export(piece.chunk_offset, len, vector, ctx);
+        let first = self.chunk_index(offset);
+        if offset + len <= self.chunk_offsets[first + 1] {
+            return self.chunks[first].export(offset - self.chunk_offsets[first], len, vector, ctx);
         }
 
-        if self.export_dictionary(&pieces, len, vector)? {
+        if self.export_dictionary(first, offset, len, vector)? {
             return Ok(());
         }
 
@@ -167,6 +135,7 @@ mod tests {
     use vortex::array::VortexSessionExecute;
     use vortex::array::arrays::ChunkedArray;
     use vortex::array::arrays::DictArray;
+    use vortex::array::arrays::PrimitiveArray;
     use vortex::array::arrays::StructArray;
     use vortex::array::arrays::VarBinViewArray;
     use vortex::buffer::buffer;
@@ -261,6 +230,33 @@ mod tests {
             String::try_from(&*chunk)?,
             r#"Chunk - [1 Columns]
 - DICTIONARY VARCHAR: 4 = [ x, y, y, z]
+"#
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn nullable_selection_keeps_shared_long_strings_after_exporter_drop() -> VortexResult<()> {
+        let mut chunk = DataChunk::new([LogicalType::varchar()]);
+        {
+            let values =
+                VarBinViewArray::from_iter_str(["first long string", "second long string"])
+                    .into_array();
+            let left = PrimitiveArray::from_option_iter([Some(0u8), None, Some(1)]);
+            let right = PrimitiveArray::from_option_iter([Some(0u8), None, Some(0)]);
+            let left = DictArray::try_new(left.into_array(), values.clone())?.into_array();
+            let right = DictArray::try_new(right.into_array(), values)?.into_array();
+            let dtype = left.dtype().clone();
+            let array = ChunkedArray::try_new([left, right], dtype)?.into_array();
+            let mut ctx = SESSION.create_execution_ctx();
+            let exporter = new_array_exporter(array, &ConversionCache::default(), &mut ctx)?;
+            exporter.export(1, 4, chunk.get_vector_mut(0), &mut ctx)?;
+            chunk.set_len(4);
+        }
+        assert_eq!(
+            String::try_from(&*chunk)?,
+            r#"Chunk - [1 Columns]
+- DICTIONARY VARCHAR: 4 = [ NULL, second long string, first long string, NULL]
 "#
         );
         Ok(())

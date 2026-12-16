@@ -62,8 +62,9 @@ use vortex::error::vortex_err;
 use vortex::session::VortexSession;
 use vortex_utils::aliases::hash_map::HashMap;
 
-pub(crate) use self::file_system::DuckDbFileSystem;
+pub(crate) use self::file_system::{DuckDbFileSystem, SnapshotReader};
 use crate::cpp;
+use crate::scan_v3::is_remote_path;
 
 /// Outcome of [`DuckDbIo::try_drain_or_defer`].
 enum DrainOutcome<T> {
@@ -77,10 +78,6 @@ const MAX_READ_TASKS: usize = 64;
 
 /// Maximum number of additional formable reads a remote `DuckDbReadTask` drains after its own.
 const MAX_CHAINED_READS: usize = 4;
-
-fn is_local_location(location: &str) -> bool {
-    !location.contains("://") || location.starts_with("file://")
-}
 
 /// Resolves reads against the full object identity, including revision and scope.
 pub trait ObjectReader: Send + Sync {
@@ -419,7 +416,7 @@ impl DuckDbIo {
     /// Registers `spec` with the query's [`IoScheduler`], returning an RAII [`RegisteredObject`]
     /// that unregisters the object once all scans referencing it have dropped.
     pub fn register_object(&self, spec: ObjectSpec) -> RegisteredObject {
-        if !is_local_location(&spec.identity.location) {
+        if is_remote_path(&spec.identity.location) {
             self.0.has_remote_objects.store(true, Ordering::Relaxed);
         }
         let mut refs = self.0.registered_refs.lock();
@@ -553,7 +550,7 @@ impl DuckDbIo {
         if reads
             .as_slice()
             .iter()
-            .all(|(r, _)| is_local_location(&r.identity.location))
+            .all(|(r, _)| !is_remote_path(&r.identity.location))
         {
             for read in reads {
                 self.perform_inline(read);
@@ -630,8 +627,7 @@ impl DuckDbIo {
     }
 
     fn perform_inline(&self, read: (PhysicalRead, ReadCompletion)) {
-        if cfg!(any(test, feature = "_test-harness"))
-            && is_local_location(&read.0.identity.location)
+        if cfg!(any(test, feature = "_test-harness")) && !is_remote_path(&read.0.identity.location)
         {
             NATIVE_IO_STATS.inline_reads.fetch_add(1, Ordering::Relaxed);
         }
