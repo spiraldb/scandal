@@ -1,0 +1,47 @@
+
+=== Wave 4 Suite 2: `Merge` (8 Sorted Vortex SST Runs, 1,048,576 Rows / 128 Zones) ===
+8 SST Runs total size = 41.99 MiB (16 zones/SST = 128 zones: 87 disjoint [68.0%] + 41 hot [32.0%])
+
+engine / policy        | store    |   wall_ms |   out_rows |  gets |  bytes_read |  passthrough_zones
+--------------------------------------------------------------------------------------------------
+naive_kmerge_keepall   | nvme     |    120.74 |    1048576 |     0 |    44028952 |       0/128 (0.0%)
+naive_kmerge_lww       | nvme     |    110.43 |     761856 |     0 |    44028952 |       0/128 (0.0%)
+naive_kmerge_keepall   | s3_30ms  |    537.71 |    1048576 |    16 |    44448224 |       0/128 (0.0%)
+naive_kmerge_lww       | s3_30ms  |    532.57 |     761856 |    16 |    44448224 |       0/128 (0.0%)
+--------------------------------------------------------------------------------------------------
+merge sample 1 KeepAll simulated=false first_batch_ms=Some(13.391236000000001) key_pages=41 peak_buffered_rows=65536 windows=34
+merge sample 2 KeepAll simulated=false first_batch_ms=Some(13.068589000000001) key_pages=41 peak_buffered_rows=65536 windows=34
+merge sample 3 KeepAll simulated=false first_batch_ms=Some(13.475461) key_pages=41 peak_buffered_rows=65536 windows=34
+merge sample 4 KeepAll simulated=false first_batch_ms=Some(13.496777999999999) key_pages=41 peak_buffered_rows=65536 windows=34
+merge sample 5 KeepAll simulated=false first_batch_ms=Some(13.656542) key_pages=41 peak_buffered_rows=65536 windows=34
+scandal_keepall        | nvme     |     83.63 |    1048576 |     0 |    23136680 |   87/128 ( 68.0%)
+merge sample 1 LastWriteWins simulated=false first_batch_ms=Some(3.9732229999999995) key_pages=41 peak_buffered_rows=65536 windows=10
+merge sample 2 LastWriteWins simulated=false first_batch_ms=Some(3.936289) key_pages=41 peak_buffered_rows=65536 windows=10
+merge sample 3 LastWriteWins simulated=false first_batch_ms=Some(4.07262) key_pages=41 peak_buffered_rows=65536 windows=10
+merge sample 4 LastWriteWins simulated=false first_batch_ms=Some(3.980535) key_pages=41 peak_buffered_rows=65536 windows=10
+merge sample 5 LastWriteWins simulated=false first_batch_ms=Some(3.89441) key_pages=41 peak_buffered_rows=65536 windows=10
+scandal_lww            | nvme     |     17.70 |     761856 |     0 |     3089020 |   87/128 ( 68.0%)
+merge sample 1 Combine simulated=false first_batch_ms=Some(11.253271) key_pages=41 peak_buffered_rows=65536 windows=10
+merge sample 2 Combine simulated=false first_batch_ms=Some(11.068861) key_pages=41 peak_buffered_rows=65536 windows=10
+merge sample 3 Combine simulated=false first_batch_ms=Some(10.950595) key_pages=41 peak_buffered_rows=65536 windows=10
+merge sample 4 Combine simulated=false first_batch_ms=Some(11.058203) key_pages=41 peak_buffered_rows=65536 windows=10
+merge sample 5 Combine simulated=false first_batch_ms=Some(11.296441000000002) key_pages=41 peak_buffered_rows=65536 windows=10
+scandal_combine_sum    | nvme     |     62.28 |     761856 |     0 |    14999872 |   87/128 ( 68.0%)
+merge sample 1 KeepAll simulated=true first_batch_ms=Some(140.332892) key_pages=41 peak_buffered_rows=65536 windows=34
+merge sample 2 KeepAll simulated=true first_batch_ms=Some(140.053287) key_pages=41 peak_buffered_rows=65536 windows=34
+merge sample 3 KeepAll simulated=true first_batch_ms=Some(139.816354) key_pages=41 peak_buffered_rows=65536 windows=34
+merge sample 4 KeepAll simulated=true first_batch_ms=Some(140.00503799999998) key_pages=41 peak_buffered_rows=65536 windows=34
+merge sample 5 KeepAll simulated=true first_batch_ms=Some(140.493391) key_pages=41 peak_buffered_rows=65536 windows=34
+scandal_keepall        | s3_30ms  |   2174.79 |    1048576 |   252 |    23637652 |   87/128 ( 68.0%)
+merge sample 1 LastWriteWins simulated=true first_batch_ms=Some(129.8698) key_pages=41 peak_buffered_rows=65536 windows=10
+merge sample 2 LastWriteWins simulated=true first_batch_ms=Some(130.973616) key_pages=41 peak_buffered_rows=65536 windows=10
+merge sample 3 LastWriteWins simulated=true first_batch_ms=Some(130.69854) key_pages=41 peak_buffered_rows=65536 windows=10
+merge sample 4 LastWriteWins simulated=true first_batch_ms=Some(130.09936) key_pages=41 peak_buffered_rows=65536 windows=10
+merge sample 5 LastWriteWins simulated=true first_batch_ms=Some(130.923587) key_pages=41 peak_buffered_rows=65536 windows=10
+scandal_lww            | s3_30ms  |    589.87 |     761856 |    75 |     3090564 |   87/128 ( 68.0%)
+merge sample 1 Combine simulated=true first_batch_ms=Some(137.55051300000002) key_pages=41 peak_buffered_rows=65536 windows=10
+merge sample 2 Combine simulated=true first_batch_ms=Some(137.399335) key_pages=41 peak_buffered_rows=65536 windows=10
+merge sample 3 Combine simulated=true first_batch_ms=Some(138.140139) key_pages=41 peak_buffered_rows=65536 windows=10
+merge sample 4 Combine simulated=true first_batch_ms=Some(137.59563799999998) key_pages=41 peak_buffered_rows=65536 windows=10
+merge sample 5 Combine simulated=true first_batch_ms=Some(138.288923) key_pages=41 peak_buffered_rows=65536 windows=10
+scandal_combine_sum    | s3_30ms  |    761.94 |     761856 |   180 |    15013260 |   87/128 ( 68.0%)

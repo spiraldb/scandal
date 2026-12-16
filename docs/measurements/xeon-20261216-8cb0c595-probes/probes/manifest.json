@@ -1,0 +1,41 @@
+{
+  "version": 1,
+  "suite": "probes",
+  "rounds": 5,
+  "label": "GCP Intel Xeon 2.80 GHz, CPUs 0-7, local NVMe, simulated 30 ms",
+  "revision": "8cb0c59588ad1b1900425e0cc82f6151369f5aaf",
+  "dirty": false,
+  "compiler": "rustc 1.100.0-dev (994a86377 2026-12-11) (ohm-1.100.0-16)",
+  "platform": "Linux-7.0.0-1021-gcp-x86_64-with-glibc2.39",
+  "started": "2026-12-16T17:49:48.417290+00:00",
+  "profile": "samply",
+  "codegen_units": 16,
+  "cpus": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7
+  ],
+  "binaries": {
+    "probe_bench": "cac98fec3e573499d4411c035489da708b16ebb6d2b80caa013564e92a21f4fc"
+  },
+  "files": {
+    "probes.txt": "5908720936bf0c0abcf9a3abd2c7be5fa44bf32ccece50433ff4037d294b503f"
+  },
+  "commands": [
+    [
+      "probe_bench",
+      "--only",
+      "random",
+      "--store",
+      "s3_30ms",
+      "--iters",
+      "5"
+    ]
+  ],
+  "inputs": {}
+}

@@ -1,12 +1,12 @@
 # ScanDAL Benchmarks
 
 <!-- benchmarks:start -->
-GCP Intel Xeon, CPUs 0–7, local NVMe. 8 workers, 5 warm runs per reader. We divide Scandal’s median elapsed time by the native Parquet or upstream Vortex v1 median for each query, then take the geometric mean. **Below 1 favors Scandal.**
+GCP Intel Xeon 2.80 GHz, CPUs 0-7, local NVMe. 8 workers, 5 warm runs per reader. We divide Scandal’s median elapsed time by the native Parquet or upstream Vortex v1 median for each query, then take the geometric mean. **Below 1 favors Scandal.**
 
 | Workload | DataFusion Parquet | DataFusion Vortex | DuckDB Parquet | DuckDB Vortex |
 | --- | ---: | ---: | ---: | ---: |
-| TPC-H SF1 · 22 queries | 0.910 | 0.997 | 1.084 | 1.004 |
-| ClickBench 10M · 9 queries | 0.771 | 0.820 | 1.103 | 1.022 |
+| TPC-H SF1 · 22 queries | 0.912 | 1.003 | 1.073 | 1.026 |
+| ClickBench 10M · 9 queries | 0.754 | 0.841 | 0.948 | 1.409 |
 <!-- benchmarks:end -->
 
 [Detailed results and sample sources](results.md) · [Run the suites](../benchmarks/README.md)
