@@ -56,6 +56,7 @@ mod tests {
     };
 
     use super::{Scan, ScanOrder, ScanWorkerProgress};
+    use crate::plan::FieldMaskExt;
 
     #[derive(Debug)]
     struct IoLeaf {
@@ -139,7 +140,7 @@ mod tests {
             masks: &[crate::plan::FieldMask],
         ) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
             let mut out = Vec::new();
-            for idx in crate::plan::FieldMaskOps::resolve_struct_indices(&self.dtype, masks) {
+            for idx in masks.resolve_struct_indices(&self.dtype) {
                 match idx {
                     0 => out.push((0, Arc::clone(&self.c0))),
                     1 => out.push((1, Arc::clone(&self.c1))),
@@ -609,7 +610,7 @@ mod tests {
                 masks: &[crate::plan::FieldMask],
             ) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
                 let mut out = Vec::new();
-                for idx in crate::plan::FieldMaskOps::resolve_struct_indices(&self.dtype, masks) {
+                for idx in masks.resolve_struct_indices(&self.dtype) {
                     match idx {
                         0 => out.push((0, Arc::clone(&self.c0))),
                         1 => out.push((1, Arc::clone(&self.c1))),

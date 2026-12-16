@@ -12,7 +12,7 @@ use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOptions, ScanOrder, ScanWorkerProgress};
 use scandal::plan::Emit;
 use scandal::plan::{
-    DecodeContext, FieldMask, FieldMaskOps, FieldSource, LeafNode, Plan, ReadBuffers, RowSet, col,
+    DecodeContext, FieldMask, FieldMaskExt, FieldSource, LeafNode, Plan, ReadBuffers, RowSet, col,
     gt, lit,
 };
 use vortex_array::arrays::PrimitiveArray;
@@ -67,7 +67,8 @@ impl FieldSource for Columns {
     }
 
     fn field_plans(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
-        Ok(FieldMaskOps::resolve_struct_indices(&self.dtype, masks)
+        Ok(masks
+            .resolve_struct_indices(&self.dtype)
             .into_iter()
             .map(|idx| (idx, Arc::clone(&self.fields[idx])))
             .collect())

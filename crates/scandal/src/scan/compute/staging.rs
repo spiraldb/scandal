@@ -1,7 +1,7 @@
 //! Physical readiness depends on the operation. Reading list offsets
 //! can overlap a filter, but reconstructing the list needs their result.
 
-use crate::plan::{Field, FieldMask, FieldMaskOps, Plan};
+use crate::plan::{Field, FieldMask, FieldMaskExt, Plan};
 
 use super::step_list_element_masks;
 
@@ -49,7 +49,7 @@ impl ReadGoal {
                 let child_needs_stage = fields.field_plans(masks).is_ok_and(|cols| {
                     cols.into_iter().any(|(idx, p)| {
                         let sub = match sf_opt.and_then(|sf| sf.field_name(idx)) {
-                            Some(name) => FieldMaskOps::step(masks, &Field::Name(name.clone())),
+                            Some(name) => masks.step(&Field::Name(name.clone())),
                             None => vec![FieldMask::All],
                         };
                         visit(&p, &sub)

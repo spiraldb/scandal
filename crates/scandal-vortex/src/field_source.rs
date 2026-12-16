@@ -13,10 +13,12 @@ use crate::stats::VortexZoneSource;
 use scandal::cache::PlanCacheIdentity;
 use scandal::format::SubtreeDemand;
 use scandal::plan::{
-    BoundExpression, FieldMask, FieldMaskOps, FieldSource, Plan, SplitAdvice, SplitCost, ZoneSource,
+    BoundExpression, BoundFieldExt, FieldMask, FieldSource, Plan, SplitAdvice, SplitCost,
+    ZoneSource,
 };
 
 use super::registry::VortexLowerCx;
+use scandal::plan::FieldMaskExt;
 
 /// Shared memo table of narrowed per-field [`SubtreeDemand`]s across all morsels of one `StructLayout`.
 pub type SharedFieldDemands = Arc<RwLock<FxHashMap<usize, Option<Arc<SubtreeDemand>>>>>;
@@ -126,7 +128,7 @@ impl FieldSource for VortexFieldSource {
         if self.cx.should_skip_zone_evidence() || !self.cx.registry().is_builtin() {
             return None;
         }
-        let field = FieldMaskOps::physical_field(input, self.layout.dtype())?;
+        let field = input.physical_field(self.layout.dtype())?;
         let child = self.layout.slot(field.0 + 1).ok()??;
         if child.row_count() != self.layout.row_count() || child.dtype() != input.dtype() {
             return None;
@@ -157,8 +159,7 @@ impl FieldSource for VortexFieldSource {
         masks: &[scandal::plan::FieldMask],
     ) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
         let num_fields = self.layout.nslots().saturating_sub(1);
-        let indices =
-            scandal::plan::FieldMaskOps::resolve_struct_indices(self.layout.dtype(), masks);
+        let indices = masks.resolve_struct_indices(self.layout.dtype());
         let mut out = Vec::with_capacity(indices.len());
         for idx in indices {
             if idx < num_fields {

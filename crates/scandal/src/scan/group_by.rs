@@ -44,6 +44,7 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use vortex_temporal::datetime::AnyTemporal;
 
 use crate::compile::apply_bound_rebound;
+use crate::plan::BoundFieldExt;
 use crate::plan::{AggRequest, TotalOrderFloatExtremum};
 
 fn output_dtype(req: &AggRequest) -> VortexResult<DType> {
@@ -232,7 +233,7 @@ fn eval_expr_preserving_encoding(
     if expr.is_root() {
         return align(batch.clone());
     }
-    if let Some(fp) = crate::plan::FieldMaskOps::pure_field_path(expr) {
+    if let Some(fp) = expr.pure_field_path() {
         let mut cur = batch.clone();
         let mut ok = true;
         for part in fp.parts() {

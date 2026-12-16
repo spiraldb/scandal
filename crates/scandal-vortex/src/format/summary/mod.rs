@@ -4,7 +4,7 @@
 #[cfg(test)]
 mod tests;
 
-use scandal::plan::{AggRequest, FieldMaskOps, IntegerSum, ValueBound};
+use scandal::plan::{AggRequest, BoundFieldExt, IntegerSum, ValueBound};
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::min::Min;
 use vortex_array::aggregate_fn::fns::null_count::NullCount;
@@ -40,7 +40,7 @@ impl VortexFileNode {
 
     pub(super) fn bound_from_footer(&self, request: &ValueBound) -> Option<Scalar> {
         let layout = self.footer.layout();
-        let col = FieldMaskOps::physical_field(&request.input, layout.dtype())?;
+        let col = request.input.physical_field(layout.dtype())?;
         request.from_zone_stats(&self.file_zone_stats(col)?, layout.row_count())
     }
 }

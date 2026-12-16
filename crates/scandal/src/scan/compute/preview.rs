@@ -6,7 +6,7 @@
 mod tests;
 
 use crate::io::IoRequest;
-use crate::plan::{Field, FieldMask, FieldMaskOps, Plan, RowSet};
+use crate::plan::{Field, FieldMask, FieldMaskExt, Plan, RowSet};
 
 use super::step_list_element_masks;
 
@@ -75,7 +75,7 @@ impl Preview {
                 }
                 for (index, child) in fields.field_plans(masks).ok()? {
                     let name = schema.field_name(index)?;
-                    let projected = FieldMaskOps::step(masks, &Field::Name(name.clone()));
+                    let projected = masks.step(&Field::Name(name.clone()));
                     self.visit(&child, rows, &projected)?;
                 }
                 if fields.dtype().is_nullable()

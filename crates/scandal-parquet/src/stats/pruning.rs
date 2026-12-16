@@ -18,7 +18,7 @@ use scandal::kernel::{ProbeKey, SortOrder, ZoneKeySpan};
 use scandal::operator::ordered::KeySpanRequest;
 #[cfg(feature = "probe")]
 use scandal::plan::FieldOrdinal;
-use scandal::plan::{FieldMaskOps, FieldPath, ZoneBounds, ZoneSource};
+use scandal::plan::{BoundFieldExt, FieldPath, ZoneBounds, ZoneSource};
 
 use super::{ParquetSchemaMap, ParquetStatsExtractor};
 
@@ -50,8 +50,9 @@ impl FooterSelection {
             partitions,
             request,
             |input| {
-                let Some(column) =
-                    FieldMaskOps::pure_field_path(input).and_then(|path| self.columns.get(&path))
+                let Some(column) = input
+                    .pure_field_path()
+                    .and_then(|path| self.columns.get(&path))
                 else {
                     return Ok(None);
                 };
@@ -102,7 +103,7 @@ impl ParquetStatsExtractor {
         let schema = metadata.file_metadata().schema_descr();
         let mut columns = FxHashMap::default();
         let mut resolve = |input: &BoundExpression| {
-            let Some(path) = FieldMaskOps::pure_field_path(input) else {
+            let Some(path) = input.pure_field_path() else {
                 return Ok(None);
             };
             let column = match columns.entry(path) {

@@ -17,7 +17,7 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use crate::io::{IoRequest, IoScope, IoSession};
 use crate::morsel::CanonicalSlots;
 use crate::plan::{
-    ColumnSelection, FieldMask, FieldMaskOps, FieldOrdinal, LeafNode, Plan, ReadBuffers, RowSet,
+    ColumnSelection, FieldMask, FieldMaskExt, FieldOrdinal, LeafNode, Plan, ReadBuffers, RowSet,
 };
 use crate::scan::compute::{DecodeCache, DecodeInputCollector, PendingAsyncLeaf, PlanPath};
 use crate::sync::Waiter;
@@ -51,10 +51,10 @@ impl ProbeOutput {
             }));
         };
         let bound = selection.bind(first)?;
-        let dtype = FieldMaskOps::project_dtype(first, bound.masks());
+        let dtype = bound.masks().project_dtype(first);
         for (index, root) in roots.enumerate() {
             let next = selection.bind(root)?;
-            let actual = FieldMaskOps::project_dtype(root, next.masks());
+            let actual = next.masks().project_dtype(root);
             if actual != dtype {
                 vortex_bail!(
                     "incompatible probe output for run {}: expected {dtype}, got {actual}",
@@ -68,26 +68,6 @@ impl ProbeOutput {
         }))
     }
 
-    /// Check each payload before scattering, ordering or publishing it. A key
-    /// lookup may legitimately decode a different projection of the same plan.
-    pub(super) fn decode(
-        &self,
-        wave: &mut ReadyProjection,
-        id: ProjectionId,
-        slots: &CanonicalSlots,
-        ctx: &mut ExecutionCtx,
-    ) -> VortexResult<ArrayRef> {
-        let array = wave.decode(id, slots, ctx)?;
-        if array.dtype() != &self.dtype {
-            vortex_bail!(
-                "decoded probe payload differs from bound output: expected {}, got {}",
-                self.dtype,
-                array.dtype()
-            );
-        }
-        Ok(array)
-    }
-
     /// Ordering may reuse a complete projected key, never a partial child.
     pub(super) fn covers_keys(&self, plan: &Plan, keys: &ColumnSelection) -> bool {
         matches!(self.masks.as_ref(), [FieldMask::All])
@@ -97,6 +77,7 @@ impl ProbeOutput {
 
 #[derive(Debug)]
 struct ProbeSelection {
+    expected: DType,
     plan: Arc<Plan>,
     rows: RowSet,
     masks: Arc<[FieldMask]>,
@@ -186,7 +167,9 @@ impl ProjectionBatch {
         rows: RowSet,
         keys: &ColumnSelection,
     ) -> VortexResult<ProjectionId> {
-        self.bind(plan, rows, keys.to_field_masks(plan.dtype()).into())
+        let masks = keys.to_field_masks(plan.dtype());
+        let expected = masks.project_dtype(plan.dtype());
+        self.bind(plan, rows, masks.into(), expected)
     }
 
     pub(super) fn bind_output(
@@ -195,7 +178,7 @@ impl ProjectionBatch {
         rows: RowSet,
         output: &ProbeOutput,
     ) -> VortexResult<ProjectionId> {
-        self.bind(plan, rows, Arc::clone(&output.masks))
+        self.bind(plan, rows, Arc::clone(&output.masks), output.dtype.clone())
     }
 
     fn bind(
@@ -203,8 +186,10 @@ impl ProjectionBatch {
         plan: &Arc<Plan>,
         rows: RowSet,
         masks: Arc<[FieldMask]>,
+        expected: DType,
     ) -> VortexResult<ProjectionId> {
         let mut selection = ProbeSelection {
+            expected,
             plan: Arc::clone(plan),
             rows,
             masks,
@@ -391,6 +376,9 @@ impl ReadyProjection {
         if plan.row_domain().exact_rows() != Some(n) {
             return Ok(None);
         }
+        if plan.dtype() != &col.dtype_in(selection.plan.dtype())? {
+            vortex_bail!("direct probe key differs from its declared type");
+        }
         Ok(Some(Search {
             plan,
             buffers: &self.buffers,
@@ -422,6 +410,13 @@ impl ReadyProjection {
             decode_cache.decode(&sel.plan, &sel.rows, &sel.masks, &self.buffers, slots, ctx)?;
         if arr.len() as u64 != sel.rows.len() {
             vortex_bail!("projected row count changed during probe decode");
+        }
+        if arr.dtype() != &sel.expected {
+            vortex_bail!(
+                "decoded probe projection differs from its declared type: expected {}, got {}",
+                sel.expected,
+                arr.dtype()
+            );
         }
         Ok(arr)
     }

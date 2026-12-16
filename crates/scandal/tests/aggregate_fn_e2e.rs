@@ -57,9 +57,10 @@ use scandal::operator::scan::{AccumulatorSet, Scan, ScanOrder, ScanWorkerProgres
 use scandal::plan::Emit;
 use scandal::plan::{
     AggRequest, AggregateArgs, AggregateEmptyOptions, AggregateFnId, AggregateFnRef,
-    AggregateFnVTable, AggregateFnVTableExt, BoundExpression, DecodeContext, FieldMask,
-    FieldMaskOps, FieldOrdinal, FieldSource, IoContext, LazyNode, LeafNode, NumericalAggregateOpts,
-    Plan, ReadBuffers, RowSet, ZoneBounds, ZoneSelection, ZoneSource, bound,
+    AggregateFnVTable, AggregateFnVTableExt, BoundExpression, BoundFieldExt, DecodeContext,
+    FieldMask, FieldMaskExt, FieldOrdinal, FieldSource, IoContext, LazyNode, LeafNode,
+    NumericalAggregateOpts, Plan, ReadBuffers, RowSet, ZoneBounds, ZoneSelection, ZoneSource,
+    bound,
 };
 
 // ============================================================================
@@ -165,14 +166,13 @@ impl FieldSource for StaticStructTable {
 
     fn field_plans(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
         let mut out = Vec::new();
-        for idx in FieldMaskOps::resolve_struct_indices(&self.dtype, masks) {
+        for idx in masks.resolve_struct_indices(&self.dtype) {
             if let Some(col_plan) = self.cols.get(idx) {
                 if let Plan::Struct { row_count, fields } = col_plan.as_ref()
                     && let DType::Struct(sf, _) = &self.dtype
                     && let Some(fname) = sf.field_name(idx)
                 {
-                    let sub_masks =
-                        FieldMaskOps::step(masks, &scandal::plan::Field::Name(fname.clone()));
+                    let sub_masks = masks.step(&scandal::plan::Field::Name(fname.clone()));
                     if !sub_masks.iter().any(FieldMask::matches_all) {
                         let sub_fields = fields.field_plans(&sub_masks)?;
                         let mut sub_names = Vec::with_capacity(sub_fields.len());
@@ -237,10 +237,13 @@ impl ZoneSource for MockZoneSource {
         stat_dtype: &DType,
         _io: &mut IoContext<'_>,
     ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
-        if !FieldMaskOps::pure_field_path(input).is_some_and(|fp| fp.parts().len() <= 1) {
+        if !input
+            .pure_field_path()
+            .is_some_and(|fp| fp.parts().len() <= 1)
+        {
             return Box::pin(async { Ok(None) });
         }
-        let Some(col) = FieldMaskOps::top_field_ordinal(input) else {
+        let Some(col) = input.top_field_ordinal() else {
             return Box::pin(async { Ok(None) });
         };
         let nzones = self.bounds.len();

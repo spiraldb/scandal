@@ -11,7 +11,6 @@ use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use vortex_array::dtype::DType;
 use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
@@ -297,12 +296,7 @@ impl<K: ProbeKey> SortedProbeBuilder<K> {
             .into_iter()
             .map(|(p, spans)| {
                 if composite_spec.is_none() {
-                    let dtype = match p.dtype() {
-                        DType::Struct(fields, _) => fields.field_by_index(key_col.0),
-                        dtype if key_col.0 == 0 => Some(dtype.clone()),
-                        _ => None,
-                    }
-                    .ok_or_else(|| vortex_err!("missing sorted key column {}", key_col.0))?;
+                    let dtype = key_col.dtype_in(p.dtype())?;
                     K::encode_batch(std::iter::empty(), &dtype, &mut Vec::new())?;
                 }
                 SortedFileState::from_plan(&p, spans, order, prefix.clone())
@@ -835,7 +829,6 @@ impl<K: ProbeKey> SortedProbe<K> {
                     });
                 }
                 SortedProbePhase::DecodingMatches(mut remaining) => {
-                    let output = Arc::clone(&self.output);
                     let slots = Arc::clone(&self.canonical_slots);
                     self.phase = SortedProbePhase::Computing;
                     return Ok(SortedProbeProgress::Compute(self.compute.issue(
@@ -844,12 +837,7 @@ impl<K: ProbeKey> SortedProbe<K> {
                                 .chunks
                                 .pop_front()
                                 .ok_or_else(|| vortex_err!("missing sorted projection"))?;
-                            let batch = output.decode(
-                                &mut remaining.wave,
-                                next.projection_id,
-                                &slots,
-                                ctx,
-                            )?;
+                            let batch = remaining.wave.decode(next.projection_id, &slots, ctx)?;
                             let rest = (!remaining.chunks.is_empty()).then_some(remaining);
                             Ok(SortedOutput::Batch(batch, rest))
                         },

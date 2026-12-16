@@ -30,7 +30,7 @@ impl RandomProbeBatch {
             if wave.rows(spec.projection_id).is_empty() {
                 continue;
             }
-            let decoded = output.decode(wave, spec.projection_id, slots, ctx)?;
+            let decoded = wave.decode(spec.projection_id, slots, ctx)?;
             let decoded_len = u64::try_from(decoded.len()).unwrap_or(0);
 
             let mappings_sorted = spec.mappings.windows(2).all(|w| w[0].0 <= w[1].0);

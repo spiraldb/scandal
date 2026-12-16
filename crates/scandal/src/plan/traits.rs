@@ -1,5 +1,5 @@
 //! Physical plan sources and their public vocabulary.
-pub(crate) use super::fields::extract_pure_field_path;
+
 pub use super::unnest::{UnnestNullHandling, UnnestSpec};
 pub use super::zone_selection::ZoneSelection;
 use crate::format::{ExpansionRequest, PlanPart};
@@ -19,7 +19,8 @@ pub use crate::plan::evidence::{
     RootIndex, SecondaryIndex, ZoneSource, ZoneStatRequest,
 };
 pub use crate::plan::fields::{
-    BoundProjection, ColumnSelection, FieldMaskOps, FieldOrdinal, ShareId, SlotId,
+    BoundFieldExt, BoundProjection, ColumnSelection, FieldMaskExt, FieldOrdinal, ShareId, SlotId,
+    masks_for_indices,
 };
 pub use crate::plan::float_extremum::{TotalOrderFloatExtremum, TotalOrderFloatOpts};
 use crate::plan::{MetadataRequest, Plan, ValueBound};
@@ -525,7 +526,7 @@ pub trait FieldSource: Send + Sync + fmt::Debug + 'static {
     fn field_zones(&self, input: &BoundExpression, rows: u64) -> Option<Arc<dyn ZoneSource>> {
         // physical_field excludes nullable parents. A separate validity
         // lookup could discover a child just to ask an advisory question.
-        let field = FieldMaskOps::physical_field(input, self.dtype())?;
+        let field = input.physical_field(self.dtype())?;
         let plan = self.resident_field_plan(field)?;
         if plan.dtype() != input.dtype()
             || plan.row_domain().exact_rows() != Some(rows)

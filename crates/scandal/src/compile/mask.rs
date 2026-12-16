@@ -16,7 +16,7 @@ use vortex_expr::{ArrayExprExt, BoundLambda, Expression, Lambda};
 use vortex_functions::list_transform::{ListTransform, ListTransformOptions};
 use vortex_functions::select::Select;
 
-use crate::plan::{AggRequest, ColumnSelection, Emit, FieldMaskOps, FieldOrdinal, UnnestSpec};
+use crate::plan::{AggRequest, ColumnSelection, Emit, FieldMaskExt, FieldOrdinal, UnnestSpec};
 
 /// Partitioned parent and element [`FieldMask`]s extracted for [`Emit::Unnest`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -420,7 +420,7 @@ impl ScanMasks {
         }
 
         UnnestMaskSplit {
-            virtual_input: virt_root_dt.map(|dt| FieldMaskOps::project_dtype(dt, &virt_masks)),
+            virtual_input: virt_root_dt.map(|dt| virt_masks.project_dtype(dt)),
             elem_filter_masks,
             elem_project_masks,
             elem_remaining_project_masks,

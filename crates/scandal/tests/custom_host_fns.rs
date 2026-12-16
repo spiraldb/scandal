@@ -65,11 +65,11 @@ use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
 use scandal::plan::Emit;
 use scandal::plan::{
     AggRequest, AggregateArgs, AggregateEmptyOptions, AggregateFnId, AggregateFnRef,
-    AggregateFnVTable, AggregateFnVTableExt, Arity, BoundExpression, ChildName, ColumnSelection,
-    DecodeContext, ExecutionArgs, FieldMaskOps, FieldOrdinal, FieldSource, IoContext, LeafNode,
-    Plan, ReadBuffers, RowSet, ScalarEmptyOptions, ScalarFnExecutionResult, ScalarFnExprExt,
-    ScalarFnId, ScalarFnVTable, ShareId, ZoneBounds, ZoneSelection, ZoneSource, and, col, eq, lit,
-    not, pack,
+    AggregateFnVTable, AggregateFnVTableExt, Arity, BoundExpression, BoundFieldExt, ChildName,
+    ColumnSelection, DecodeContext, ExecutionArgs, FieldMaskExt, FieldOrdinal, FieldSource,
+    IoContext, LeafNode, Plan, ReadBuffers, RowSet, ScalarEmptyOptions, ScalarFnExecutionResult,
+    ScalarFnExprExt, ScalarFnId, ScalarFnVTable, ShareId, ZoneBounds, ZoneSelection, ZoneSource,
+    and, col, eq, lit, not, pack,
 };
 
 fn make_exec_ctx() -> ExecutionCtx {
@@ -681,7 +681,7 @@ impl FieldSource for TwoColTable {
         masks: &[scandal::plan::FieldMask],
     ) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
         let mut out = Vec::new();
-        for idx in FieldMaskOps::resolve_struct_indices(&self.dtype, masks) {
+        for idx in masks.resolve_struct_indices(&self.dtype) {
             match idx {
                 0 => out.push((0, Arc::clone(&self.c0))),
                 1 => out.push((1, Arc::clone(&self.c1))),
@@ -710,7 +710,10 @@ impl ZoneSource for TestFloatZoneSource {
         stat_dtype: &DType,
         _io: &mut IoContext<'_>,
     ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
-        if !FieldMaskOps::pure_field_path(input).is_some_and(|fp| fp.parts().is_empty()) {
+        if !input
+            .pure_field_path()
+            .is_some_and(|fp| fp.parts().is_empty())
+        {
             return Box::pin(async { Ok(None) });
         }
         let zs: Vec<Option<ZoneStats>> = self.zones.iter().map(|(_, s)| Some(s.clone())).collect();

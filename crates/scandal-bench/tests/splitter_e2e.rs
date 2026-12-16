@@ -35,6 +35,7 @@ use scandal::io::{
 use scandal::kernel::RowSet;
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
+use scandal::plan::FieldMaskExt;
 use scandal::plan::{
     AggregateFnRef, BoundExpression, ColumnSelection, CompareOperator, DeleteSource,
     ExpansionScope, FieldOrdinal, FloatOrder, IoContext, LazyNode, Plan, ScalarCompareMode,
@@ -1122,10 +1123,7 @@ impl LazyNode for TwoRttLazyNode {
 
             // Both the original request and the same session must survive suspension.
             let demand = request.demand_for(self.dtype());
-            let resolved = scandal::plan::FieldMaskOps::resolve_struct_indices(
-                self.dtype(),
-                demand.field_masks(),
-            );
+            let resolved = demand.field_masks().resolve_struct_indices(self.dtype());
             if !resolved.contains(&self.expected_col_check.0) {
                 vortex_error::vortex_bail!("missing expected projected column after first await");
             }

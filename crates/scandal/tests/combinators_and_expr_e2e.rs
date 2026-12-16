@@ -59,11 +59,11 @@ use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
 use scandal::plan::Emit;
 use scandal::plan::{
     AggRequest, AggregateEmptyOptions, AggregateFnRef, AggregateFnVTableExt, ArrayExprExt,
-    BoundExpression, CastLeaf, ColumnSelection, ConstantEvidenceSource, ConstantLeaf,
-    DecodeContext, DeleteSource, FieldMapping, FieldMaskOps, FieldOrdinal, FieldPath, FieldSource,
-    IoContext, LeafNode, NumericOperator, Plan, ReadBuffers, RemapFieldSource, RowSet, ShareId,
-    ZoneBounds, ZoneSelection, ZoneSource, and, col, eq, gt, gt_eq, is_null, like, lit, not,
-    numeric, root,
+    BoundExpression, BoundFieldExt, CastLeaf, ColumnSelection, ConstantEvidenceSource,
+    ConstantLeaf, DecodeContext, DeleteSource, FieldMapping, FieldMaskExt, FieldOrdinal, FieldPath,
+    FieldSource, IoContext, LeafNode, NumericOperator, Plan, ReadBuffers, RemapFieldSource, RowSet,
+    ShareId, ZoneBounds, ZoneSelection, ZoneSource, and, col, eq, gt, gt_eq, is_null, like, lit,
+    not, numeric, root,
 };
 
 fn make_exec_ctx() -> ExecutionCtx {
@@ -273,7 +273,7 @@ impl FieldSource for VecFieldSource {
         masks: &[scandal::plan::FieldMask],
     ) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
         let mut out = Vec::new();
-        for idx in FieldMaskOps::resolve_struct_indices(&self.dtype, masks) {
+        for idx in masks.resolve_struct_indices(&self.dtype) {
             if idx < self.cols.len() {
                 out.push((idx, Arc::clone(&self.cols[idx])));
             }
@@ -300,10 +300,13 @@ impl ZoneSource for MultiZoneStatsSource {
         stat_dtype: &DType,
         _io: &mut IoContext<'_>,
     ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
-        if !FieldMaskOps::pure_field_path(input).is_some_and(|fp| fp.parts().len() <= 1) {
+        if !input
+            .pure_field_path()
+            .is_some_and(|fp| fp.parts().len() <= 1)
+        {
             return Box::pin(async { Ok(None) });
         }
-        let Some(col_id) = FieldMaskOps::top_field_ordinal(input) else {
+        let Some(col_id) = input.top_field_ordinal() else {
             return Box::pin(async { Ok(None) });
         };
         let nzones = self.bounds.len();

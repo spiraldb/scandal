@@ -1,6 +1,5 @@
-use crate::plan::fields::{extract_pure_field_path, extract_top_field_ordinal};
 use crate::plan::{AggregateFnVTable, AggregateFnVTableExt, ScalarFnVTableExt};
-use crate::plan::{FieldMaskOps, FieldOrdinal, TotalOrderFloatExtremum};
+use crate::plan::{BoundFieldExt, FieldOrdinal, TotalOrderFloatExtremum};
 use vortex_array::aggregate_fn::combined::Combined;
 use vortex_array::aggregate_fn::fns::count::Count;
 use vortex_array::aggregate_fn::fns::max::Max;
@@ -175,20 +174,20 @@ impl AggRequest {
     /// compound scalar expressions.
     #[must_use]
     pub fn pure_field_path(&self) -> Option<FieldPath> {
-        extract_pure_field_path(self.input.as_ref()?)
+        self.input.as_ref()?.pure_field_path()
     }
 
     /// Extracts the top-level `FieldOrdinal` when `self.input` is a pure column reference (`FieldOrdinal(idx)` on
     /// `DType::Struct`, or `FieldOrdinal(0)` on a non-struct single-column root).
     #[must_use]
     pub fn top_field_ordinal(&self) -> Option<FieldOrdinal> {
-        extract_top_field_ordinal(self.input.as_ref()?)
+        self.input.as_ref()?.top_field_ordinal()
     }
 
     /// The physical column whose statistics describe this input, if any.
     #[must_use]
     pub fn physical_field(&self, physical: &DType) -> Option<FieldOrdinal> {
-        FieldMaskOps::physical_field(self.input.as_ref()?, physical)
+        self.input.as_ref()?.physical_field(physical)
     }
 
     /// Extracts minimal [`FieldMask`]s required to evaluate `self.input` on fallback morsels

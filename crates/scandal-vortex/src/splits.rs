@@ -11,7 +11,7 @@ use vortex_layout::layouts::chunked::Chunked;
 use vortex_layout::layouts::list::List;
 
 use scandal::format::SubtreeDemand;
-use scandal::plan::{Field, FieldMask, FieldMaskOps, FieldOrdinal};
+use scandal::plan::{Field, FieldMask, FieldMaskExt, FieldOrdinal};
 
 use crate::registry::VortexSharedState;
 use scandal::kernel::morsel::{ChunkSplits, Expansion};
@@ -53,7 +53,7 @@ fn step_top_field_masks(
     if let DType::Struct(sf, _) = root_dtype
         && let Some(name) = sf.field_name(field_idx)
     {
-        let stepped = FieldMaskOps::step(masks, &Field::Name(name.clone()));
+        let stepped = masks.step(&Field::Name(name.clone()));
         if !stepped.is_empty() {
             return stepped;
         }
@@ -78,7 +78,7 @@ fn resolve_top_split_fields(
     if let Some(masks) =
         field_masks.filter(|m| !m.is_empty() && !m.iter().any(FieldMask::matches_all))
     {
-        let indices = FieldMaskOps::resolve_struct_indices(root_dtype, masks);
+        let indices = masks.resolve_struct_indices(root_dtype);
         if !indices.is_empty() {
             return indices
                 .into_iter()
@@ -338,7 +338,7 @@ fn collect_layout_splits_at(
                 }
             }
         } else {
-            let indices = FieldMaskOps::resolve_struct_indices(layout.dtype(), field_masks);
+            let indices = field_masks.resolve_struct_indices(layout.dtype());
             let sf_opt = match layout.dtype() {
                 DType::Struct(sf, _) => Some(sf),
                 _ => None,
@@ -346,7 +346,7 @@ fn collect_layout_splits_at(
             for idx in indices.into_iter().take(ChunkSplits::PROJECTED_FIELDS) {
                 let sub_masks = sf_opt
                     .and_then(|sf| sf.field_name(idx))
-                    .map(|name| FieldMaskOps::step(field_masks, &Field::Name(name.clone())))
+                    .map(|name| field_masks.step(&Field::Name(name.clone())))
                     .filter(|m| !m.is_empty())
                     .unwrap_or_else(|| vec![FieldMask::All]);
                 if idx + 1 < layout.nslots()
@@ -448,7 +448,7 @@ fn collect_layout_splits_at(
                 if field_masks.is_empty() || field_masks.iter().any(FieldMask::matches_all) {
                     vec![FieldMask::All]
                 } else {
-                    let stepped = FieldMaskOps::step(field_masks, &Field::ElementType);
+                    let stepped = field_masks.step(&Field::ElementType);
                     if stepped.is_empty() {
                         vec![FieldMask::All]
                     } else {

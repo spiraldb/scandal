@@ -71,8 +71,8 @@ use crate::kernel::ObjectLatencyProfile;
 use crate::morsel::ConjunctEwmaTable;
 use crate::plan::{
     AggRequest, AsyncLeafNode, ColumnSelection, ConjunctSatisfaction, DeleteSource, EvidenceCost,
-    FieldMask, FieldMaskOps, FieldOrdinal, IndexEvidence, IoContext, LazyNode, NodeTask, Plan,
-    ReadBuffers, RowSet, ShareId, ZoneBounds, ZoneSelection, ZoneSource,
+    FieldMask, FieldOrdinal, IndexEvidence, IoContext, LazyNode, NodeTask, Plan, ReadBuffers,
+    RowSet, ShareId, ZoneBounds, ZoneSelection, ZoneSource,
 };
 use crate::scan::AccumulatorSet;
 use crate::scan::agg::PartialWindow;

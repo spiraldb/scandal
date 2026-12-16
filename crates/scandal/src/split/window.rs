@@ -19,9 +19,9 @@ use crate::format::SubtreeDemand;
 use crate::io::{IoRequest, ObjectId};
 use crate::kernel::RowSet;
 use crate::plan::{
-    BoundExpression, DecodeContext, DeleteSource, FieldMask, FieldMaskOps, FieldOrdinal,
-    FieldSource, IoContext, KeySlice, LeafNode, PartitionSequence, Plan, PreloadedDeletes,
-    ReadBuffers, RowSpan, SeekGranularity, SortOrder, SplitAdvice, ZoneSource,
+    BoundExpression, DecodeContext, DeleteSource, FieldMask, FieldOrdinal, FieldSource, IoContext,
+    KeySlice, LeafNode, PartitionSequence, Plan, PreloadedDeletes, ReadBuffers, RowSpan,
+    SeekGranularity, SortOrder, SplitAdvice, ZoneSource, masks_for_indices,
 };
 use crate::plan::{ListMapping, PartitionRowIndex, PartitionSource};
 
@@ -570,7 +570,7 @@ impl WindowedPlan {
                 if let Some(hint) = fields.seek_granularity() {
                     return hint;
                 }
-                let masks = FieldMaskOps::from_field_indices(fields.dtype(), &[0]);
+                let masks = masks_for_indices(fields.dtype(), &[0]);
                 if let Ok(cols) = fields.field_plans(&masks)
                     && let Some((_, first)) = cols.first()
                 {
@@ -677,7 +677,7 @@ impl WindowedPlan {
                 }
                 // Check `[0, 1]` first, then `[2..8]` if leading fields are preloaded/cached in RAM!
                 for probe_slice in [&[0_usize, 1][..], &[2, 3, 4, 5, 6, 7][..]] {
-                    let masks = FieldMaskOps::from_field_indices(fields.dtype(), probe_slice);
+                    let masks = masks_for_indices(fields.dtype(), probe_slice);
                     if masks.is_empty() {
                         break;
                     }
@@ -767,7 +767,7 @@ mod tests {
     };
     use crate::kernel::RowSet;
     use crate::plan::{
-        ConstantEvidenceSource, ConstantLeaf, DecodeContext, DeleteSource, FieldMask, FieldMaskOps,
+        ConstantEvidenceSource, ConstantLeaf, DecodeContext, DeleteSource, FieldMask, FieldMaskExt,
         FieldSource, IoContext, LeafNode, Plan, PreloadedDeletes, ReadBuffers, RowIdLeaf,
         SeekGranularity, ShareId,
     };
@@ -830,7 +830,7 @@ mod tests {
         }
 
         fn field_plans(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
-            let indices = FieldMaskOps::resolve_struct_indices(&self.dtype, masks);
+            let indices = masks.resolve_struct_indices(&self.dtype);
             Ok(indices
                 .into_iter()
                 .filter_map(|i| self.cols.get(i).cloned().map(|p| (i, p)))

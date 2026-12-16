@@ -35,7 +35,7 @@ use scandal::cache::PlanCacheIdentity;
 use scandal::io::{FetchPriority, IoIntent, IoRequest, ObjectId, ObjectIdentity, ReadBatchBuilder};
 use scandal::kernel::{CompressedProbe, NullsOrder, SortOrder, SortedNullSpan, ZoneGallop};
 use scandal::plan::{
-    ColumnSelection, DecodeContext, FieldMask, FieldMaskOps, FieldOrdinal, FieldSource, KeySlice,
+    ColumnSelection, DecodeContext, FieldMask, FieldMaskExt, FieldOrdinal, FieldSource, KeySlice,
     LeafNode, Plan, ReadBuffers, ReadPreview, RowSet, SeekGranularity, ShareId, SplitAdvice,
     SplitCost,
 };
@@ -1564,7 +1564,7 @@ impl FieldSource for ParquetRowGroupFieldSource {
 
         let dt = self.shared.schema_map.vortex_dtype();
         let sf_opt = dt.as_struct_fields_opt();
-        let indices = scandal::plan::FieldMaskOps::resolve_struct_indices(dt, masks);
+        let indices = masks.resolve_struct_indices(dt);
         let mut out = Vec::with_capacity(indices.len());
         for idx in indices {
             if idx >= self.shared.schema_map.num_roots() {
@@ -1574,10 +1574,7 @@ impl FieldSource for ParquetRowGroupFieldSource {
             let plan = if let Some(sf) = sf_opt
                 && let Some(fname) = sf.field_name(idx)
             {
-                let sub_masks = scandal::plan::FieldMaskOps::step(
-                    masks,
-                    &scandal::plan::Field::Name(fname.clone()),
-                );
+                let sub_masks = masks.step(&scandal::plan::Field::Name(fname.clone()));
                 if sub_masks.iter().any(scandal::plan::FieldMask::matches_all) {
                     self.get_or_lower_field(fid)?
                 } else {
@@ -1614,7 +1611,7 @@ impl FieldSource for ParquetRowGroupFieldSource {
 
     fn split_advice(&self, masks: &[FieldMask]) -> Option<SplitAdvice> {
         let dt = self.shared.schema_map.vortex_dtype();
-        let indices = FieldMaskOps::resolve_struct_indices(dt, masks);
+        let indices = masks.resolve_struct_indices(dt);
         let page_index = self.shared.metadata.page_index();
         let schema_descr = self.shared.metadata.file_metadata().schema_descr();
         let mut candidates = Vec::new();

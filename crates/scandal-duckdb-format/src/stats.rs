@@ -17,8 +17,8 @@ use vortex_error::{VortexResult, vortex_err};
 use scandal::compile::ZoneStats;
 use scandal::io::ObjectId;
 use scandal::plan::{
-    AggRequest, ColumnSelection, EvidenceCost, FieldMaskOps, FieldOrdinal, IoContext,
-    ResidentAggregates, ZoneBounds, ZoneSelection, ZoneSource,
+    AggRequest, BoundFieldExt, ColumnSelection, EvidenceCost, FieldMaskExt, FieldOrdinal,
+    IoContext, ResidentAggregates, ZoneBounds, ZoneSelection, ZoneSource,
 };
 
 use crate::catalog::{DuckDbColumnSegments, DuckDbStatsVecExt, DuckDbTableMeta};
@@ -136,7 +136,7 @@ impl DuckDbRowGroupEvidence {
         agg: &AggregateFnRef,
         stat_dtype: &DType,
     ) -> VortexResult<Option<ArrayRef>> {
-        let Some(col) = FieldMaskOps::physical_field(input, &self.table.struct_dtype) else {
+        let Some(col) = input.physical_field(&self.table.struct_dtype) else {
             return Ok(None);
         };
         let Some(st) = self.column_zone_stats(col)? else {
@@ -268,7 +268,8 @@ impl ZoneSource for DuckDbRowGroupEvidence {
         if let Some(ids) = columns.indices() {
             ids.iter().for_each(|id| account(id.0));
         } else if let Some(masks) = columns.field_masks() {
-            FieldMaskOps::resolve_struct_indices(&self.table.struct_dtype, masks)
+            masks
+                .resolve_struct_indices(&self.table.struct_dtype)
                 .into_iter()
                 .for_each(account);
         } else {
@@ -295,7 +296,7 @@ impl ZoneSource for DuckDbRowGroupEvidence {
         stat_dtype: &'a DType,
         io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Option<ArrayRef>>> {
-        let Some(col) = FieldMaskOps::physical_field(input, &self.table.struct_dtype) else {
+        let Some(col) = input.physical_field(&self.table.struct_dtype) else {
             return Box::pin(async { Ok(None) });
         };
         Box::pin(async move {

@@ -9,7 +9,7 @@ use vortex_session::VortexSession;
 use super::{ExpansionRequest, ScanHints, ScanRequirements};
 use crate::compile::{ScanMasks, ScanProgram};
 use crate::plan::{
-    AggRequest, BoundExpression, ColumnSelection, DeleteSource, Emit, FieldMask, FieldMaskOps,
+    AggRequest, BoundExpression, ColumnSelection, DeleteSource, Emit, FieldMask, FieldMaskExt,
     FieldOrdinal,
 };
 
@@ -202,7 +202,8 @@ impl ScanRequest {
             } else if let Some(dtype) = dtype {
                 let masks = conjunct.filter_cols.to_field_masks(dtype);
                 columns.extend(
-                    FieldMaskOps::resolve_struct_indices(dtype, &masks)
+                    masks
+                        .resolve_struct_indices(dtype)
                         .into_iter()
                         .map(FieldOrdinal),
                 );

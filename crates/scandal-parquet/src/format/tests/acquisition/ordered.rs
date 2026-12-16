@@ -12,7 +12,7 @@ use scandal::kernel::ObjectLatencyProfile;
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder};
 use scandal::plan::{
-    ColumnSelection, FieldMaskOps, FieldOrdinal, IoContext, LazyNode, Plan, bound,
+    ColumnSelection, FieldOrdinal, IoContext, LazyNode, Plan, bound, masks_for_indices,
 };
 use vortex_error::{VortexResult, vortex_err};
 
@@ -99,7 +99,7 @@ fn ordered_verification_keeps_filter_page_evidence() -> VortexResult<()> {
         let Plan::Struct { fields, .. } = data.as_ref() else {
             return Err(vortex_err!("missing group fields"));
         };
-        let filter = fields.field_plans(&FieldMaskOps::from_field_indices(fields.dtype(), &[1]))?;
+        let filter = fields.field_plans(&masks_for_indices(fields.dtype(), &[1]))?;
         let Plan::Zoned { data, zones } = filter[0].1.as_ref() else {
             return Err(vortex_err!("missing native filter pages"));
         };

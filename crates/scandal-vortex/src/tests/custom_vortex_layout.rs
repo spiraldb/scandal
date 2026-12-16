@@ -79,9 +79,9 @@ use scandal::io::{IoLimits, IoRequest, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder};
 use scandal::plan::{
-    AggRequest, AggregateFnRef, BoundExpression, ColumnSelection, DecodeContext, FieldMaskOps,
-    FieldOrdinal, FieldSource, IoContext, LeafNode, PartitionSequence, Plan, ReadBuffers, RowSet,
-    SeekGranularity, ZoneBounds, ZoneSelection, ZoneSource, bound,
+    AggRequest, AggregateFnRef, BoundExpression, BoundFieldExt, ColumnSelection, DecodeContext,
+    FieldMaskExt, FieldOrdinal, FieldSource, IoContext, LeafNode, PartitionSequence, Plan,
+    ReadBuffers, RowSet, SeekGranularity, ZoneBounds, ZoneSelection, ZoneSource, bound,
 };
 use scandal::split::SplitterProgress;
 use scandal_tokio::{ScanArrayStream, SharedIoPump};
@@ -256,7 +256,7 @@ impl FieldSource for CustomLazyFieldSource {
         masks: &[scandal::plan::FieldMask],
     ) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
         let mut out = Vec::new();
-        for idx in FieldMaskOps::resolve_struct_indices(self.layout.dtype(), masks) {
+        for idx in masks.resolve_struct_indices(self.layout.dtype()) {
             if let Some(child_layout) = self.layout.slot(idx + 1)? {
                 self.metrics
                     .field_projections
@@ -301,8 +301,10 @@ impl ZoneSource for CustomTenantZoneSource {
         _io: &mut IoContext<'_>,
     ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
         if self.rows == 0
-            || !FieldMaskOps::pure_field_path(input).is_some_and(|fp| fp.parts().len() <= 1)
-            || FieldMaskOps::top_field_ordinal(input) != Some(FieldOrdinal(0))
+            || !input
+                .pure_field_path()
+                .is_some_and(|fp| fp.parts().len() <= 1)
+            || input.top_field_ordinal() != Some(FieldOrdinal(0))
         {
             return Box::pin(async { Ok(None) });
         }

@@ -164,6 +164,10 @@ background runtime.
 
 **Request lifetimes.** `ScanRequest::new(filter, emit)` compiles once. Use `new_with_session` for session-specific rules. For an explicit projection, `project_columns_with_session` and `project_masks_with_session` retain the requested columns or nested field masks. Clones share the internal `ScanProgram`, including predicate identities, `ScanMasks`, output and aggregate policies. A clone can have its own schema, `ScanRequirements`, `ScanHints` and file-relative deletes. `PreparedScan` pairs that request with a root and traversal settings. Each start creates fresh execution state and accounting. Changing aggregate or advisory policy on a clone uses copy-on-write. The clones still observe the same live dynamic inputs.
 
+**Binding and physical demand.** `ColumnSelection::bind` checks every requested ordinal and declared path before a wildcard can subsume it. Duplicate struct names are ambiguous. A Variant path can guide a shredded decoder because the child schema is open. The bound masks determine both the output expression and the inputs it requests. Probes check projected types across runs, then check decoded keys and payloads against those declarations. Unselected fields may differ across runs.
+
+Format implementations use `FieldMaskExt` on mask slices to narrow conservative demand to a physical child. `BoundFieldExt` identifies pure field accesses and checks whether physical evidence describes the expression. A whole struct has no single field ordinal. A scalar root has ordinal zero.
+
 For a schema and generation, an `OpenSnapshot` pairs the expansion source with full demand. A `SubtreeRequest` keeps the original identities and narrows demand by ancestor proofs. Synchronous `LazyNode::prune` takes `&SubtreeDemand`. `PartitionSource::partition_plan` can receive that demand optionally. Neither needs executable root predicates. Asynchronous `expand` and `expand_parts` take `&ExpansionRequest` and a separate `IoContext`. A scoped expansion cannot start a new scan. Use `is_scalar_aggregate()` when local output no longer describes the original request.
 
 Ordinary scans capture inputs on demand. For standalone expansion, call `request.for_expansion(&session)` once and reuse the immediate snapshot across the table and its files. A child proof applies only within its row domain. An element hint may prove that a parent list cannot match. It never authorizes dropping elements of a surviving list.
@@ -307,6 +311,8 @@ loop {
 }
 ```
 
+For a blocked scan, inspect `ScanWorker::dependencies()`. The current `wait_reason` clears when the waiter advances. `outstanding_compute_count` includes completed results still held by the host. The last scheduling decision may predate the current wait.
+
 Input can arrive before the first step. `finish_input()` rejects later submissions. Keep stepping through pending output until `Done`.
 
 - Probe and merge builders bind declared schemas in `start()?` before returning an operator. Invalid layouts and selections fail at binding. Deferred metadata and I/O errors still surface during execution.
@@ -337,7 +343,7 @@ Input can arrive before the first step. `finish_input()` rejects later submissio
   3. **Runtime sparse-take escape hatch**: When prior conjuncts narrow `live_rows` so `live_rows.len() * 16 < D`, skip decoding all `D` values — gather `values.take(codes[live_rows])` first and evaluate `f` on the tiny slice.
   4. **Zero-`codes`-I/O short-circuits**: Evaluate pushed `C_i` on `values (0..D)` → `D`-bit mask. If `all_false()`, mark the whole range **`DefinitelyFalse`** (0 `codes` I/O!); if `all_true()` and `codes` are non-null, mark **`DefinitelyTrue`** (0 `codes` I/O!).
   5. **Struct-valued dicts (`Dict<Struct<a, b, c>>`)**: Project `total_cols` *through `Dict` into `values`* before caching (`vortex-layout/src/layouts/dict/mod.rs:123-128`).
-  6. **`Dict` Aggregates & Parquet Lowering**: Answer `MIN`/`MAX`/`COUNT(DISTINCT)` directly from `values` in 0 `codes` I/O iff `all_values_referenced && unfiltered`; fold `SUM`/`GROUP BY` via a `D`-sized code histogram (with an explicit `null_code` slot). Parquet chunks lower to `Plan::Dict` *only* when `encoding_stats` proves 100% dictionary pages.
+  6. **Dictionary coverage.** `Plan::dict` assumes unknown coverage. A format with a trustworthy full-domain proof can use `Plan::dict_with_full_coverage`. The proof belongs to both the codes and values plans. Replacing either child invalidates it. A complete, unfiltered DISTINCT can skip codes only while that proof holds. Dictionary encoding alone says nothing about whether every entry occurs.
 - **Terminal readers**. `Plan::Leaf` declares reads up front and decodes the supplied buffers. `Plan::AsyncLeaf` can issue dependent reads through `IoContext`, submit compute work and optionally evaluate an early filter. Both return arrays of primitive or nested values. `Plan::Lazy` expands to another plan.
 - **Nested Domains (`Plan::List` and `Plan::Leaf` with `ShreddedPack`)**:
   - `Plan::List` exposes Vortex list coordinates (`0..N_parent → 0..N_elem`), stepping `ListReadState` (`NeedOffsets` → translate parent `RowSet` to element `RowSet` → **drop offsets permit** → `NeedElements`), plus **Unnest-and-Broadcast (`#9062`)** pushing element filters/aggs down into `0..N_elem` and repeating parent scalars via `RunEnd`.
@@ -393,6 +399,8 @@ A format can supply three different guarantees from resident metadata.
 `Emit::Aggregate { keys, measures }` defines the reduction. Use `Emit::scalar_aggregate` for one global group, including on empty input. Use `Emit::grouped_aggregate` for observed keys, with no measures for DISTINCT. Keyed requests always stream partial batches. An empty input has no observed keys.
 
 With scalar `start()`, collect each worker’s state once after completion. Merge the states before finalizing, or call `finish_aggregates()` for one complete worker. With `start_partials(max_input_rows)`, the consumer merges a possibly empty stream of states starting from the identity. The window limits decoded rows per pull and requires reorderable measures.
+
+Use `AggRequest::row_count()` for COUNT(*). For checked arithmetic, a proof over one execution authorizes only disjoint contributions within it. Collect worker states and use `AccumulatorSet::merge_from` to preserve that provenance. A bare scalar carries no such guarantee. A host consuming streamed partials must enforce the measure's merge law in its final reducer. Count overflow is an error.
 
 For scalar output, `AccumulatorSet` maintains an `AccumulatorSlot` per measure. A worker adds row counts, accumulates decoded values or merges compatible partials. The aggregate’s empty, overflow, NaN and ordering semantics must all match. `AggregatePartialPolicy` tracks stability and `PartialMergeStrategy`. Ordered reduction uses one owner. `Emit::grouped_aggregate` can emit a key more than once across batches. Merge corresponding partials before finalizing.
 

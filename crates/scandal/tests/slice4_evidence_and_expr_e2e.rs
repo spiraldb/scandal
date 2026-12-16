@@ -43,7 +43,7 @@ use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
 use scandal::plan::Emit;
 use scandal::plan::{
     Arity, BoundExpression, ChildName, ColumnSelection, DecodeContext, EvidenceCost, ExecutionArgs,
-    FieldMask, FieldMaskOps, FieldOrdinal, FieldSource, IndexEvidence, IoContext, LeafNode,
+    FieldMask, FieldMaskExt, FieldOrdinal, FieldSource, IndexEvidence, IoContext, LeafNode,
     NumericOperator, Plan, ReadBuffers, RowSet, ScalarFnExecutionResult, ScalarFnExprExt,
     ScalarFnId, ScalarFnVTable, SecondaryIndex, ZoneBounds, and, col, gt, lit, not_eq, numeric,
     pack,
@@ -295,7 +295,7 @@ impl FieldSource for VecTable {
 
     fn field_plans(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
         let mut out = Vec::new();
-        for idx in FieldMaskOps::resolve_struct_indices(&self.dtype, masks) {
+        for idx in masks.resolve_struct_indices(&self.dtype) {
             if let Some(p) = self.cols.get(idx) {
                 out.push((idx, Arc::clone(p)));
             }

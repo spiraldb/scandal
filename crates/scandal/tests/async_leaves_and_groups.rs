@@ -39,7 +39,7 @@ use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOptions, ScanOrder, ScanWorkerProgress};
 use scandal::plan::{
     ArrayExprExt, AsyncLeafNode, BoundExpression, ColumnSelection, DecodeContext, FieldGroup,
-    FieldMask, FieldMaskOps, FieldOrdinal, FieldSource, IoContext, LazyNode, LeafNode, Plan,
+    FieldMask, FieldMaskExt, FieldOrdinal, FieldSource, IoContext, LazyNode, LeafNode, Plan,
     ReadBuffers, RowSet, SeekGranularity, ShareId, and_collect, col, gt, lit, not_eq, root,
 };
 use scandal::split::WindowedPlan;
@@ -237,7 +237,7 @@ impl FieldSource for SimpleFieldSource {
     }
 
     fn field_plans(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
-        let indices = FieldMaskOps::resolve_struct_indices(&self.dtype, masks);
+        let indices = masks.resolve_struct_indices(&self.dtype);
         Ok(indices
             .into_iter()
             .map(|i| (i, Arc::clone(&self.cols[i])))
@@ -544,7 +544,7 @@ impl FieldSource for GroupedFieldSource {
     }
 
     fn field_plans(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
-        let indices = FieldMaskOps::resolve_struct_indices(&self.dtype, masks);
+        let indices = masks.resolve_struct_indices(&self.dtype);
         let mut out = Vec::new();
         for idx in indices {
             if idx == 2 {
@@ -555,7 +555,7 @@ impl FieldSource for GroupedFieldSource {
     }
 
     fn field_groups(&self, masks: &[FieldMask]) -> VortexResult<Vec<FieldGroup>> {
-        let indices = FieldMaskOps::resolve_struct_indices(&self.dtype, masks);
+        let indices = masks.resolve_struct_indices(&self.dtype);
         if indices.contains(&0) && indices.contains(&1) {
             Ok(vec![FieldGroup {
                 field_indices: vec![0, 1],

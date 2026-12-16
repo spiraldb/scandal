@@ -44,7 +44,7 @@ use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOptions, ScanOrder, ScanWorkerProgress};
 use scandal::plan::ListMapping;
 use scandal::plan::{
-    AsyncLeafNode, ColumnSelection, DecodeContext, FieldMask, FieldMaskOps, FieldOrdinal,
+    AsyncLeafNode, ColumnSelection, DecodeContext, FieldMask, FieldMaskExt, FieldOrdinal,
     FieldSource, IoContext, LeafNode, Plan, ReadBuffers, RowSet, and, col, gt_eq, lit, lt,
 };
 
@@ -206,7 +206,7 @@ impl FieldSource for TestFieldSource {
 
     fn field_plans(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
         let mut out = Vec::new();
-        for idx in FieldMaskOps::resolve_struct_indices(&self.dtype, masks) {
+        for idx in masks.resolve_struct_indices(&self.dtype) {
             if let Some(col_plan) = self.cols.get(idx) {
                 out.push((idx, Arc::clone(col_plan)));
             }

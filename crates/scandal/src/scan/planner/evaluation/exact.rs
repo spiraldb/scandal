@@ -3,7 +3,7 @@
 use super::DictionaryInput;
 use crate::compile::ScanProgram;
 use crate::plan::{
-    AsyncLeafNode, Field, FieldMask, FieldMaskOps, FieldOrdinal, IoRequest, LeafNode, Plan, RowSet,
+    AsyncLeafNode, Field, FieldMask, FieldMaskExt, FieldOrdinal, IoRequest, LeafNode, Plan, RowSet,
 };
 use crate::scan::compute::{
     CachedDictFilter, ComputeSnapshot, DecodeInputCollector, DictValuesKey, MorselExecution,
@@ -125,7 +125,7 @@ impl ExactFilterPlan {
                     .into_iter()
                     .map(|(index, plan)| {
                         let children = match schema.and_then(|s| s.field_name(index)) {
-                            Some(name) => FieldMaskOps::step(&masks, &Field::Name(name.clone())),
+                            Some(name) => masks.step(&Field::Name(name.clone())),
                             None => vec![FieldMask::All],
                         };
                         (FieldOrdinal(index), plan, children)

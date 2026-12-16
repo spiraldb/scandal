@@ -7,7 +7,8 @@ use vortex_error::VortexResult;
 use vortex_mask::Mask;
 
 use crate::plan::{
-    ColumnSelection, Field, FieldMask, FieldMaskOps, FieldOrdinal, Plan, RowSet, ShareId,
+    ColumnSelection, Field, FieldMask, FieldMaskExt, FieldOrdinal, Plan, RowSet, ShareId,
+    masks_for_indices,
 };
 
 #[inline]
@@ -19,7 +20,7 @@ pub(crate) fn masks_for_plan(plan: &Plan, cols: &ColumnSelection) -> Vec<FieldMa
 /// `[FieldMask::All]` when `masks` selects the whole list rather than specific element subfields.
 #[inline]
 pub(crate) fn step_list_element_masks(masks: &[FieldMask]) -> Vec<FieldMask> {
-    let sub = FieldMaskOps::step(masks, &Field::ElementType);
+    let sub = masks.step(&Field::ElementType);
     if sub.is_empty() {
         vec![FieldMask::All]
     } else {
@@ -143,7 +144,7 @@ fn resolve_struct_path(
         let Some(index) = schema.find(name) else {
             return Ok(None);
         };
-        let masks = FieldMaskOps::from_field_indices(fields.dtype(), &[index]);
+        let masks = masks_for_indices(fields.dtype(), &[index]);
         // A format may return siblings too. Never bind a proof to an unrelated or
         // ambiguous field, even when the siblings have identical types and lengths.
         let mut matches = fields
@@ -210,7 +211,7 @@ pub(crate) fn selection_contains_path(
         }
         let mut cur: Vec<FieldMask> = fms.to_vec();
         for part in path.parts() {
-            cur = FieldMaskOps::step(&cur, part);
+            cur = cur.step(part);
             if cur.is_empty() {
                 return false;
             }

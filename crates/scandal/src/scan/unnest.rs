@@ -32,7 +32,7 @@ use crate::compile::{
 };
 use crate::io::IoRequest;
 use crate::plan::{
-    FieldMaskOps, FieldOrdinal, IoContext, ListSelection, Plan, ReadBuffers, RowSet, UnnestSpec,
+    FieldMaskExt, FieldOrdinal, IoContext, ListSelection, Plan, ReadBuffers, RowSet, UnnestSpec,
     ZoneBounds, ZoneSource,
 };
 
@@ -768,7 +768,7 @@ fn collect_parent_reads_with_orig_cache(
         let sf_opt = fields.dtype().as_struct_fields_opt();
         for (idx, child) in fields.field_plans(masks)? {
             let child_masks = match sf_opt.and_then(|sf| sf.field_name(idx)) {
-                Some(name) => FieldMaskOps::step(masks, &Field::Name(name.clone())),
+                Some(name) => masks.step(&Field::Name(name.clone())),
                 None => vec![FieldMask::All],
             };
             let is_full_child = child_masks.iter().any(FieldMask::matches_all);
@@ -855,8 +855,7 @@ pub(crate) fn execute_unnest_decode(
             .as_list_element_opt()
             .map(|d| d.as_ref().clone())
             .ok_or_else(|| vortex_err!("expected List DType on UnnestListTarget"))?;
-        let projected_elem_dtype =
-            FieldMaskOps::project_dtype(&raw_elem_dtype, &cu.masks.elem_project_masks);
+        let projected_elem_dtype = cu.masks.elem_project_masks.project_dtype(&raw_elem_dtype);
 
         let k_elem_opt: Option<ArrayRef> = if final_plan.final_elem_rows.is_empty() {
             None
@@ -1002,7 +1001,7 @@ fn project_cached_elem_to_masks(
     if elem_project_masks.iter().any(FieldMask::matches_all) {
         return Ok(cached);
     }
-    FieldMaskOps::project_struct(cached, projected_elem_dtype, exec_ctx)
+    crate::plan::projection::project_struct(cached, projected_elem_dtype, exec_ctx)
 }
 
 fn merge_elem_structs(
@@ -1039,7 +1038,11 @@ fn merge_elem_structs(
                 if let Some(ft) = want_ft
                     && matches!(ft, DType::Struct(..))
                 {
-                    fields.push(FieldMaskOps::project_struct(cf.clone(), &ft, exec_ctx)?);
+                    fields.push(crate::plan::projection::project_struct(
+                        cf.clone(),
+                        &ft,
+                        exec_ctx,
+                    )?);
                 } else {
                     fields.push(cf.clone());
                 }
@@ -1092,7 +1095,7 @@ fn decode_parent_plan_with_orig_cache(
             let name = sf_opt
                 .and_then(|sf| sf.field_name(idx).cloned())
                 .unwrap_or_else(|| format!("c_{idx}").into());
-            let child_masks = FieldMaskOps::step(masks, &Field::Name(name.clone()));
+            let child_masks = masks.step(&Field::Name(name.clone()));
             let is_full_child = child_masks.iter().any(FieldMask::matches_all);
             let slot = snapshot
                 .bindings

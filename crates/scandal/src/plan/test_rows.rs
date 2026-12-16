@@ -9,7 +9,7 @@ use vortex_array::scalar::Scalar;
 use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_error::VortexResult;
 
-use super::{ConstantLeaf, FieldMask, FieldMaskOps, FieldSource, Plan, RowSet};
+use super::{ConstantLeaf, FieldMask, FieldMaskExt, FieldSource, Plan, RowSet};
 use crate::split::ResolvedDeleteSource;
 
 #[derive(Debug)]
@@ -31,7 +31,8 @@ impl FieldSource for TestRow {
     }
 
     fn field_plans(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
-        Ok(FieldMaskOps::resolve_struct_indices(&self.dtype, masks)
+        Ok(masks
+            .resolve_struct_indices(&self.dtype)
             .into_iter()
             .map(|idx| {
                 (

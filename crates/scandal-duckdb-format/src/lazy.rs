@@ -9,7 +9,7 @@ use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_ensure};
 
 use scandal::io::ObjectId;
-use scandal::plan::{AggRequest, ExpansionScope, FieldMaskOps, IoContext, LazyNode, Plan};
+use scandal::plan::{AggRequest, ExpansionScope, FieldMaskExt, IoContext, LazyNode, Plan};
 
 use crate::catalog::DuckDbTableMeta;
 use crate::deser::MetadataBlockStore;
@@ -172,10 +172,9 @@ impl LazyNode for DuckDbLazyRowGroup {
             let columns = io
                 .compute(move |_| {
                     let demand = snapshot.demand_for(&table.struct_dtype);
-                    Ok(FieldMaskOps::resolve_struct_indices(
-                        &table.struct_dtype,
-                        demand.field_masks(),
-                    ))
+                    Ok(demand
+                        .field_masks()
+                        .resolve_struct_indices(&table.struct_dtype))
                 })
                 .await?;
             self.table

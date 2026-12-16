@@ -8,7 +8,7 @@ use scandal::compile::evidence::ZoneFacts;
 use scandal::format::ExpansionRequest;
 use scandal::io::{FetchPriority, IoIntent, IoRequest, ReadTarget};
 use scandal::plan::{
-    AggRequest, BoundExpression, DecodeContext, ExpansionScope, FieldMask, FieldMaskOps,
+    AggRequest, BoundExpression, DecodeContext, ExpansionScope, FieldMask, FieldMaskExt,
     FieldSource, IoContext, LazyNode, LeafNode, MetadataRequest, Plan, ReadBuffers, RowSet,
     ZoneBounds, ZoneSource,
 };
@@ -87,7 +87,8 @@ impl FieldSource for Fields {
     }
 
     fn field_plans(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
-        Ok(FieldMaskOps::resolve_struct_indices(&self.dtype, masks)
+        Ok(masks
+            .resolve_struct_indices(&self.dtype)
             .into_iter()
             .map(|i| (i, Arc::clone(&self.columns[i])))
             .collect())

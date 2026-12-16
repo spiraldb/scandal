@@ -54,7 +54,7 @@ mod runtime_suite {
     };
     use scandal::operator::scan::{Scan, ScanBuilder, ScanOrder};
     use scandal::plan::{
-        ColumnSelection, DecodeContext, FieldMask, FieldMaskOps, FieldOrdinal, FieldSource,
+        ColumnSelection, DecodeContext, FieldMask, FieldMaskExt, FieldOrdinal, FieldSource,
         IoContext, LeafNode, Plan, ReadBuffers, RowIdLeaf, RowSet, col, lit, lt, root,
     };
     use scandal::{HostMemoryAccountant, SegmentBudget, Waiter};
@@ -365,7 +365,7 @@ mod runtime_suite {
 
         fn field_plans(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
             let mut out = Vec::new();
-            for idx in FieldMaskOps::resolve_struct_indices(&self.dtype, masks) {
+            for idx in masks.resolve_struct_indices(&self.dtype) {
                 if idx == 0 {
                     out.push((0, Arc::clone(&self.col)));
                 }
@@ -2211,7 +2211,7 @@ mod runtime_suite {
 
             fn field_plans(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
                 let mut out = Vec::new();
-                for idx in FieldMaskOps::resolve_struct_indices(&self.dtype, masks) {
+                for idx in masks.resolve_struct_indices(&self.dtype) {
                     if idx < 4 {
                         out.push((idx, Arc::clone(&self.cols[idx])));
                     }

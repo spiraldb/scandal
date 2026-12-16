@@ -30,7 +30,7 @@ use scandal::cache::PlanCacheIdentity;
 use scandal::compile::CompiledConjunct;
 use scandal::format::{ExpansionRequest, FooterLayout};
 use scandal::io::{ByteRead, FetchPriority, ObjectId, ObjectIdentity, ReadTarget};
-use scandal::plan::{ColumnSelection, FieldMaskOps, FieldOrdinal, IoContext, LazyNode, Plan};
+use scandal::plan::{ColumnSelection, FieldMaskExt, FieldOrdinal, IoContext, LazyNode, Plan};
 
 use super::ParquetFile;
 use super::page_index::{PageIndexLeaves, PageIndexScan};
@@ -266,7 +266,7 @@ impl ParquetSchemaMap {
             } else if let Some(paths) = mask.field_masks() {
                 for (idx, field) in schema.root_schema().get_fields().iter().enumerate() {
                     let name = scandal::plan::Field::Name(FieldName::from(field.name()));
-                    if !FieldMaskOps::step(paths, &name).is_empty() {
+                    if !paths.step(&name).is_empty() {
                         roots.push(FieldOrdinal(idx));
                     }
                 }
@@ -400,8 +400,7 @@ impl ParquetSchemaMap {
         if masks.iter().any(scandal::plan::FieldMask::matches_all) {
             return (0..parquet_schema.num_columns()).collect();
         }
-        let indices =
-            scandal::plan::FieldMaskOps::resolve_struct_indices(&self.vortex_dtype, masks);
+        let indices = masks.resolve_struct_indices(&self.vortex_dtype);
         let sf_opt = self.vortex_dtype.as_struct_fields_opt();
         let root_pq_fields = parquet_schema.root_schema().get_fields();
         let mut leaves = Vec::new();
@@ -417,10 +416,7 @@ impl ParquetSchemaMap {
                 leaves.extend(range);
                 continue;
             };
-            let sub_masks = scandal::plan::FieldMaskOps::step(
-                masks,
-                &scandal::plan::Field::Name(fname.clone()),
-            );
+            let sub_masks = masks.step(&scandal::plan::Field::Name(fname.clone()));
             if sub_masks.iter().any(scandal::plan::FieldMask::matches_all)
                 || idx >= root_pq_fields.len()
             {
@@ -454,8 +450,7 @@ impl ParquetSchemaMap {
         for child in pq_type.get_fields() {
             let cnt = Self::count_leaves(child);
             let cname = scandal::plan::FieldName::from(child.name());
-            let sub_masks =
-                scandal::plan::FieldMaskOps::step(masks, &scandal::plan::Field::Name(cname));
+            let sub_masks = masks.step(&scandal::plan::Field::Name(cname));
             if !sub_masks.is_empty() {
                 Self::collect_pq_type_masked_leaves(child, cur, &sub_masks, out);
             } else if matches!(child.name(), "metadata" | "value") {

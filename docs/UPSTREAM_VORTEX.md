@@ -33,7 +33,7 @@ Running log of upstream Vortex API gaps, performance traps, and resolved frictio
 
 ### 4. `FieldPath::starts_with_field` Panics on `root()` or `ElementType` (`vortex-dtype`)
 - **Problem**: Calling `FieldPath::starts_with_field` on `FieldPath::root()` (empty steps) or a path starting with `FieldPathStep::ElementType` panics instead of returning `false`.
-- **Impact**: Callers building `FieldMask` tries (`FieldMaskOps` in `scandal`) must manually match `path.parts().first()` to avoid panics on root projections and list-element paths.
+- **Impact**: Callers building `FieldMask` tries (`FieldMaskExt` in `scandal`) must manually match `path.parts().first()` to avoid panics on root projections and list-element paths.
 - **Proposed Upstream Fix**: Make `FieldPath::starts_with_field(&self, field: &FieldName) -> bool` total (`matches!(self.parts().first(), Some(FieldPathStep::Field(f)) if f == field)`).
 
 ### 5. Aggregate Overflow / Empty / NaN Semantic Policies (`vortex-array`)

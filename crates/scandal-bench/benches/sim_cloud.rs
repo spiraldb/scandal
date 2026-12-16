@@ -44,6 +44,7 @@ use parquet::file::metadata::PageIndexPolicy;
 use scandal::format::{FileFormat, ScanHints};
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
+use scandal::plan::FieldMaskExt;
 use scandal::plan::{
     CompareOperator, FloatOrder, ScalarCompareMode, and, col, compare_with_mode, gt_eq, like, lit,
 };
@@ -151,7 +152,7 @@ impl FieldSource for WideStructTable {
         masks: &[scandal::plan::FieldMask],
     ) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
         let mut out = Vec::new();
-        for idx in scandal::plan::FieldMaskOps::resolve_struct_indices(&self.dtype, masks) {
+        for idx in masks.resolve_struct_indices(&self.dtype) {
             if let Some(plan) = self.cols.get(idx) {
                 out.push((idx, Arc::clone(plan)));
             }

@@ -12,7 +12,7 @@ use vortex_error::VortexResult;
 use super::SchemaProjection;
 use crate::format::ExpansionRequest;
 use crate::plan::{
-    AggRequest, ExpansionScope, FieldMaskOps, FieldOrdinal, IoContext, LazyNode, MetadataRequest,
+    AggRequest, BoundFieldExt, ExpansionScope, FieldOrdinal, IoContext, LazyNode, MetadataRequest,
     Plan, ValueBound,
 };
 
@@ -54,7 +54,7 @@ impl SchemaProjection {
     }
 
     fn rebind_bound(&self, request: &ValueBound) -> Option<ValueBound> {
-        let column = FieldMaskOps::physical_field(&request.input, &self.table)?;
+        let column = request.input.physical_field(&self.table)?;
         ValueBound::top_field(
             &self.physical,
             self.unchanged_column(column)?,

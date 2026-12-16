@@ -22,7 +22,7 @@ use vortex_session::VortexSession;
 use scandal::compile::evidence::ZoneFacts;
 use scandal::compile::{CompiledConjunct, ZoneStats};
 use scandal::io::ObjectId;
-use scandal::plan::{FieldMaskOps, FieldOrdinal, IoContext, ZoneSource};
+use scandal::plan::{BoundFieldExt, FieldOrdinal, IoContext, ZoneSource};
 
 use crate::registry::DecodedZoneStatsCache;
 
@@ -60,7 +60,7 @@ impl ZoneInputs for FileZoneMaps<'_> {
 
     fn describe(&self, input: &BoundExpression) -> VortexResult<Option<Self::Descriptor>> {
         let root = self.footer.layout();
-        let Some(id) = FieldMaskOps::physical_field(input, root.dtype()) else {
+        let Some(id) = input.physical_field(root.dtype()) else {
             return Ok(None);
         };
         let field = if input.is_root() {

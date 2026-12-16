@@ -25,6 +25,7 @@ use scandal::io::IoRequest;
 use scandal::morsel::{CanonicalSlots, DictShortCircuit, ListReadState, ListRegime};
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
+use scandal::plan::FieldMaskExt;
 use scandal::plan::{
     ColumnSelection, DecodeContext, FieldOrdinal, FieldSource, LeafNode, Plan, ReadBuffers, RowSet,
     checked_add, col, eq, gt, lit,
@@ -101,7 +102,7 @@ fn s2_ultra_wide_10k_columns_projects_ok() {
             if masks.iter().any(scandal::plan::FieldMask::matches_all) {
                 vortex_error::vortex_bail!("expected explicit K=5 projection, got FieldMask::All");
             }
-            let ids = scandal::plan::FieldMaskOps::resolve_struct_indices(&self.dtype, masks);
+            let ids = masks.resolve_struct_indices(&self.dtype);
             Ok(ids
                 .into_iter()
                 .map(|id| {
@@ -292,7 +293,7 @@ fn s5_filtered_fixed_size_list_1536_skips_unmatched_vectors() {
             masks: &[scandal::plan::FieldMask],
         ) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
             let mut out = Vec::new();
-            for idx in scandal::plan::FieldMaskOps::resolve_struct_indices(&self.dtype, masks) {
+            for idx in masks.resolve_struct_indices(&self.dtype) {
                 match idx {
                     0 => out.push((0, Arc::clone(&self.c0))),
                     1 => out.push((1, Arc::clone(&self.c1))),

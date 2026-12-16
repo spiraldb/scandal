@@ -23,7 +23,7 @@ use scandal::io::{ByteRead, IoLimits, IoRequest, IoScheduler, ObjectIdentity, Ob
 use scandal::kernel::RowSet;
 use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
 use scandal::plan::{
-    Emit, Field, FieldMask, FieldMaskOps, Lambda, PartitionSequence, Plan, UnnestNullHandling,
+    Emit, Field, FieldMask, FieldMaskExt, Lambda, PartitionSequence, Plan, UnnestNullHandling,
     UnnestSpec, list_transform,
 };
 
@@ -1069,7 +1069,7 @@ fn collect_plan_targets(
                     && let Some(fname) = sf.field_name(idx)
                 {
                     let step_field = Field::Name(fname.clone());
-                    FieldMaskOps::step(masks, &step_field)
+                    masks.step(&step_field)
                 } else {
                     vec![FieldMask::All]
                 };

@@ -15,7 +15,7 @@ use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
 use scandal::io::{ByteRead, FetchPriority, IoIntent, IoRequest, ObjectId, ReadTarget};
 use scandal::plan::{
-    DecodeContext, DeleteSource, FieldMask, FieldMaskOps, FieldSource, IoContext, KeySlice,
+    DecodeContext, DeleteSource, FieldMask, FieldMaskExt, FieldSource, IoContext, KeySlice,
     LeafNode, Plan, ReadBuffers, RowSet, SeekGranularity, SortOrder,
 };
 
@@ -349,7 +349,7 @@ impl FieldSource for DuckDbFieldSource {
     }
 
     fn field_plans(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
-        let indices = FieldMaskOps::resolve_struct_indices(&self.table.struct_dtype, masks);
+        let indices = masks.resolve_struct_indices(&self.table.struct_dtype);
         let mut out = Vec::with_capacity(indices.len());
         for idx in indices {
             out.push((idx, self.get_or_build_leaf(idx)?));
@@ -526,8 +526,7 @@ impl DuckDbPlanBuilder {
             let columns: Arc<[usize]> = io
                 .compute(move |_| {
                     let demand = snapshot.demand_for(&dtype);
-                    let mut fields =
-                        FieldMaskOps::resolve_struct_indices(&dtype, demand.field_masks());
+                    let mut fields = demand.field_masks().resolve_struct_indices(&dtype);
                     if let Some(order) = snapshot.requirements().ordered
                         && !fields.contains(&order.column.0)
                     {

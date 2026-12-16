@@ -19,7 +19,7 @@ use scandal::compile::evidence::ZoneFacts;
 use scandal::format::{ExpansionRequest, OpeningEvidence, PlanPart, ZoneInputs};
 use scandal::io::ObjectIdentity;
 use scandal::plan::{
-    DeleteSource, ExpansionScope, FieldMaskOps, FieldOrdinal, IoContext, LazyNode, Plan, RowSet,
+    BoundFieldExt, DeleteSource, ExpansionScope, FieldOrdinal, IoContext, LazyNode, Plan, RowSet,
     ZoneBounds,
 };
 
@@ -382,10 +382,7 @@ impl ZoneInputs for IcebergSnapshotNode {
     type Descriptor = ();
 
     fn describe(&self, input: &BoundExpression) -> VortexResult<Option<()>> {
-        Ok(
-            (FieldMaskOps::physical_field(input, &self.dtype) == Some(FieldOrdinal(0)))
-                .then_some(()),
-        )
+        Ok((input.physical_field(&self.dtype) == Some(FieldOrdinal(0))).then_some(()))
     }
 
     async fn column(

@@ -9,7 +9,7 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use super::{DecodeScope, Decoder, PlanStep};
 use crate::morsel::CanonicalSlots;
-use crate::plan::{FieldMask, FieldMaskOps, PartitionSequence, Plan, ShareId};
+use crate::plan::{FieldMask, FieldMaskExt, PartitionSequence, Plan, ShareId};
 use crate::scan::compute::step_list_element_masks;
 
 impl Decoder<'_> {
@@ -60,7 +60,7 @@ impl Decoder<'_> {
         }
         match chunks.as_slice() {
             [] => {
-                let dtype = FieldMaskOps::project_dtype(seq.dtype(), scope.masks);
+                let dtype = scope.masks.project_dtype(seq.dtype());
                 Canonical::try_empty(&dtype).map(IntoArray::into_array)
             }
             [_] => Ok(chunks.remove(0)),
@@ -137,7 +137,7 @@ impl Decoder<'_> {
             .bounds()
             .is_none_or(|bounds| bounds.start >= row_count)
         {
-            let pruned = FieldMaskOps::project_dtype(dtype, scope.masks);
+            let pruned = scope.masks.project_dtype(dtype);
             return Canonical::try_empty(&pruned).map(IntoArray::into_array);
         }
         let resolved = self
@@ -151,7 +151,7 @@ impl Decoder<'_> {
         let array = if resolved.elem_rows.is_empty() {
             let dtype = dtype
                 .as_list_element_opt()
-                .map(|d| FieldMaskOps::project_dtype(d.as_ref(), &masks))
+                .map(|d| masks.project_dtype(d.as_ref()))
                 .ok_or_else(|| vortex_err!("expected List DType"))?;
             Canonical::try_empty(&dtype)?.into_array()
         } else {
