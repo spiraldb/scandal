@@ -358,8 +358,8 @@ impl ReadOffer {
     pub(super) fn efficiency_bytes(&self) -> (u64, u64) {
         let byte_len = |read: crate::io::ByteRead| -> u64 {
             match read {
-                crate::io::ByteRead::Range(r) => r.end.saturating_sub(r.start),
-                crate::io::ByteRead::Suffix(n) => n,
+                crate::io::ByteRead::Range { len_bytes, .. }
+                | crate::io::ByteRead::Suffix { len_bytes } => u64::from(len_bytes),
             }
         };
         let physical_bytes = byte_len(self.read);
