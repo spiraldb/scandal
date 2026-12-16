@@ -28,7 +28,7 @@ use vortex_session::VortexSession;
 
 use scandal::cache::PlanCacheIdentity;
 use scandal::compile::CompiledConjunct;
-use scandal::format::ExpansionRequest;
+use scandal::format::{ExpansionRequest, FooterLayout};
 use scandal::io::{ByteRead, FetchPriority, ObjectId, ObjectIdentity, ReadTarget};
 use scandal::plan::{ColMask, FieldId, FieldMaskOps, IoCx, LazyNode, Plan};
 
@@ -684,14 +684,16 @@ impl MetadataStep {
 pub struct ParquetMetadataLoader {
     object_id: ObjectId,
     file_len: u64,
-    tail_prefetch_bytes: u64,
+    tail_prefetch_bytes: Option<u64>,
     /// Footer tail bytes already read while resolving the object's length.
     prefetched_tail: Option<(Range<u64>, Bytes)>,
 }
 
 impl ParquetMetadataLoader {
+    pub(crate) const FOOTER_LAYOUT: FooterLayout = FooterLayout::SizeScaled;
+
     /// Default tail prefetch size (64 KiB captures both 8-byte tail and typical Thrift footers in 1 RTT).
-    pub const DEFAULT_TAIL_PREFETCH: u64 = 64 * 1024;
+    pub const DEFAULT_TAIL_PREFETCH: u64 = FooterLayout::SMALL_FILE_TAIL as u64;
 
     /// Creates a new sans-IO metadata loader for `(object_id, file_len)`.
     #[must_use]
@@ -699,20 +701,8 @@ impl ParquetMetadataLoader {
         Self {
             object_id,
             file_len,
-            tail_prefetch_bytes: Self::tail_bytes(file_len),
+            tail_prefetch_bytes: None,
             prefetched_tail: None,
-        }
-    }
-
-    pub(crate) const fn tail_bytes(file_len: u64) -> u64 {
-        // Scale tail prefetch to 4 MiB on >= 256 MiB files (capturing 10,000-column ~2.5 MiB
-        // Thrift footers in a single S3 RTT!) and 512 KiB on >= 16 MiB files, keeping 64 KiB on compact files!
-        if file_len >= (256 << 20) {
-            4 * 1024 * 1024
-        } else if file_len >= (16 << 20) {
-            512 * 1024
-        } else {
-            Self::DEFAULT_TAIL_PREFETCH
         }
     }
 
@@ -721,24 +711,12 @@ impl ParquetMetadataLoader {
     /// A supplied opening suffix already carries the first footer bytes.
     /// Otherwise a suffix resolves an unknown length in the same read.
     pub async fn resolve(object_id: ObjectId, io: &mut IoCx<'_>) -> VortexResult<Self> {
-        let tail = if let Some(tail) = io.take_opening_tail(object_id) {
-            tail
-        } else if let Some(len) = io.scheduler().object_len(object_id) {
+        if let Some(len) = io.scheduler().object_len(object_id) {
             return Ok(Self::new(object_id, len));
-        } else {
-            let tail_len = io
-                .scheduler()
-                .recommended_footer_tail_bytes(object_id, None);
-            let target = ReadTarget::new(object_id, ByteRead::suffix(tail_len));
-            let handles = io
-                .submit_fetch([target], FetchPriority::Pioneer)
-                .wait()
-                .await?;
-            handles
-                .first()
-                .and_then(|handle| handle.as_host_opt().cloned())
-                .ok_or_else(|| vortex_err!("expected a host buffer for the Parquet footer tail"))?
-        };
+        }
+        let tail = io
+            .read_footer_tail(object_id, Self::FOOTER_LAYOUT, None, None)
+            .await?;
         let file_len = io
             .scheduler()
             .object_len(object_id)
@@ -765,7 +743,7 @@ impl ParquetMetadataLoader {
     /// Configures the speculative footer tail prefetch window (`0` disables speculative tail read).
     #[must_use]
     pub const fn with_tail_prefetch(mut self, tail_prefetch_bytes: u64) -> Self {
-        self.tail_prefetch_bytes = tail_prefetch_bytes;
+        self.tail_prefetch_bytes = Some(tail_prefetch_bytes);
         self
     }
 
@@ -779,19 +757,12 @@ impl ParquetMetadataLoader {
         &self,
         io: &mut IoCx<'_>,
     ) -> VortexResult<(Arc<ParquetMetaData>, Option<(Range<u64>, Bytes)>)> {
-        let mut cached_tail = self.prefetched_tail.clone();
-        if cached_tail.is_none() && self.tail_prefetch_bytes > 0 && self.file_len >= 8 {
-            let tail_len = self.tail_prefetch_bytes.min(self.file_len);
-            let tail_range = (self.file_len - tail_len)..self.file_len;
-            let mut bufs = ParquetRangeSlicer::fetch_ranges(
-                self.object_id,
-                std::slice::from_ref(&tail_range),
-                FetchPriority::Pioneer,
-                io,
-            )
-            .await?;
-            cached_tail = bufs.pop().map(|bytes| (tail_range, bytes));
-        }
+        io.check_footer_extent(self.object_id, self.file_len)?;
+        let cached_tail = match &self.prefetched_tail {
+            Some(tail) => Some(tail.clone()),
+            None if self.file_len < 8 || self.tail_prefetch_bytes == Some(0) => None,
+            None => Some(self.read_tail(io).await?),
+        };
 
         let metadata = self
             .decode(io, cached_tail.clone(), |len| {
@@ -800,6 +771,39 @@ impl ParquetMetadataLoader {
             })
             .await?;
         Ok((metadata, cached_tail))
+    }
+
+    async fn read_tail(&self, io: &mut IoCx<'_>) -> VortexResult<(Range<u64>, Bytes)> {
+        // Explicit multi-chunk windows use the same stitching as column reads.
+        let window = self.tail_prefetch_bytes.map(|n| n.min(self.file_len));
+        if let Some(len) = window.filter(|&n| n > MAX_SINGLE_READ_BYTES) {
+            let range = self.file_len - len..self.file_len;
+            let mut buffers = ParquetRangeSlicer::fetch_ranges(
+                self.object_id,
+                std::slice::from_ref(&range),
+                FetchPriority::Pioneer,
+                io,
+            )
+            .await?;
+            let bytes = buffers
+                .pop()
+                .ok_or_else(|| vortex_err!("missing Parquet tail"))?;
+            return Ok((range, bytes));
+        }
+        let bytes = io
+            .read_footer_tail(
+                self.object_id,
+                Self::FOOTER_LAYOUT,
+                Some(self.file_len),
+                window.map(u32::try_from).transpose()?,
+            )
+            .await?
+            .into_bytes();
+        let start = self
+            .file_len
+            .checked_sub(bytes.len() as u64)
+            .ok_or_else(|| vortex_err!("Parquet tail exceeds file length"))?;
+        Ok((start..self.file_len, bytes))
     }
 
     /// Phase 2: Lazily loads `ColumnIndex` (for `filter_leaves`) and `OffsetIndex` (for `offset_leaves`)
@@ -890,6 +894,7 @@ impl ParquetMetadataLoader {
         start: impl FnOnce(u64) -> Result<ParquetMetaDataPushDecoder, ParquetError> + Send + 'static,
     ) -> VortexResult<Arc<ParquetMetaData>> {
         let len = self.file_len;
+        io.check_footer_extent(self.object_id, len)?;
         let mut step = io
             .compute(move |_| {
                 let mut decoder = start(len).map_err(pq_err)?;
@@ -910,6 +915,7 @@ impl ParquetMetadataLoader {
                         io,
                     )
                     .await?;
+                    io.check_footer_extent(self.object_id, len)?;
                     step = io
                         .compute(move |_| {
                             decoder.push_ranges(ranges, bufs).map_err(pq_err)?;

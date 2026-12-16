@@ -20,6 +20,7 @@
 
 mod directory;
 mod file_plan;
+mod footer;
 mod index;
 mod parts;
 pub(crate) mod request;
@@ -30,11 +31,11 @@ use std::fmt;
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
-use vortex_buffer::ByteBuffer;
-use vortex_error::{VortexResult, vortex_err};
+use vortex_error::VortexResult;
 
 pub use self::directory::{Directory, FileCatalog, FileMetadataSink, FileSchemaPolicy};
 pub use self::file_plan::ExpandedFile;
+pub use self::footer::FooterLayout;
 pub use self::index::{IndexProbeCounters, IndexProbeSnapshot};
 pub use self::parts::PlanPart;
 pub use self::request::{
@@ -44,7 +45,7 @@ pub use self::request::{
 pub(crate) use self::request::{OpenSnapshot, SubtreeRequest};
 pub use self::snapshot::DirectorySnapshot;
 pub use self::zones::ZoneAnswers;
-use crate::io::{ByteRead, FetchPriority, ObjectId, ObjectSpec, ReadTarget};
+use crate::io::ObjectSpec;
 pub use crate::plan::demand::SubtreeDemand;
 use crate::plan::{IoCx, LazyNode};
 pub use crate::scan::planner::opening::{
@@ -68,11 +69,10 @@ pub trait FileFormat: Send + Sync + fmt::Debug + 'static {
         ""
     }
 
-    /// If this reader can start from a supplied object suffix, choose its length.
-    /// The host may discover the revision and size in that GET and pass the
-    /// bytes to [`IoCx::take_opening_tail`] under the final binding. The reader
-    /// must still support an ordinary open when no suffix is supplied.
-    fn opening_tail_bytes(&self, _size: Option<u64>, _recommended: u32) -> Option<u32> {
+    /// Describe a footer that can be opened from a supplied object suffix.
+    /// Readers use [`IoCx::read_footer_tail`] under the final binding, whether
+    /// or not a host discovered the revision and size with a suffix probe.
+    fn footer_layout(&self) -> Option<FooterLayout> {
         None
     }
 
@@ -84,37 +84,4 @@ pub trait FileFormat: Send + Sync + fmt::Debug + 'static {
         object: &'a ObjectSpec,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>>;
-}
-
-impl IoCx<'_> {
-    /// Issue the format’s first suffix against a discovery route. A host can
-    /// use the response metadata to bind the verified revision before
-    /// calling [`Self::set_opening_tail`] and [`FileFormat::open`].
-    /// `None` asks the host to resolve the descriptor another way.
-    pub async fn read_opening_tail(
-        &mut self,
-        id: ObjectId,
-        format: &dyn FileFormat,
-        size: Option<u64>,
-    ) -> VortexResult<Option<ByteBuffer>> {
-        let recommended = self.scheduler().recommended_footer_tail_bytes(id, size);
-        let Some(mut len) = format.opening_tail_bytes(size, recommended) else {
-            return Ok(None);
-        };
-        // A caller's length bounds the reservation even though the probe
-        // must still establish the actual extent from the suffix response.
-        if let Some(limit) = size.and_then(|size| u32::try_from(size).ok()) {
-            len = len.min(limit);
-        }
-        let target = ReadTarget::new(id, ByteRead::suffix(len.max(1)));
-        let handles = self
-            .submit_fetch([target], FetchPriority::Pioneer)
-            .wait()
-            .await?;
-        let bytes = handles
-            .first()
-            .and_then(|tail| tail.as_host_opt().cloned())
-            .ok_or_else(|| vortex_err!("missing host buffer for opening suffix"))?;
-        Ok(Some(bytes))
-    }
 }

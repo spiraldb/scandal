@@ -15,6 +15,18 @@ use super::scheduler::{IoScheduler, PendingNotifications, ReadAheadLease};
 use super::session::{IoSession, StagedReads};
 use super::types::{FetchPriority, IoIntent, IoRequest, MemoryPlacement, ReadTarget};
 
+// Preserve terminal revision mismatches through batch claims, even when
+// multiple consumers share the original error.
+fn batch_error(error: Arc<VortexError>) -> VortexError {
+    Arc::try_unwrap(error).unwrap_or_else(|shared| {
+        if super::PhysicalReadResult::conflicts(&shared) {
+            super::PhysicalReadResult::object_conflict(shared.to_string())
+        } else {
+            vortex_err!("{shared}")
+        }
+    })
+}
+
 /// Slot index within a [`ReadBatch`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct BatchSlotId(pub usize);
@@ -383,13 +395,7 @@ impl ReadBatch {
         if !self.is_ready() {
             return Err(vortex_err!("claimed an incomplete I/O batch"));
         }
-        Ok(self
-            .0
-            .wave
-            .lock()
-            .take()
-            .map_err(|e| vortex_err!("{e}"))?
-            .collect())
+        Ok(self.0.wave.lock().take().map_err(batch_error)?.collect())
     }
 
     /// Total number of `Fetch` slots remaining before completion.
@@ -419,7 +425,7 @@ impl ReadBatch {
     pub async fn wait(self) -> VortexResult<Vec<BufferHandle>> {
         loop {
             match self.poll() {
-                ReadBatchStep::Ready(result) => return result.map_err(|e| vortex_err!("{e}")),
+                ReadBatchStep::Ready(result) => return result.map_err(batch_error),
                 ReadBatchStep::Blocked(waiter) => waiter.wait().await,
             }
         }

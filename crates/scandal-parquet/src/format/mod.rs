@@ -14,7 +14,7 @@ use futures::future::BoxFuture;
 use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::file::metadata::ParquetMetaData;
 use scandal::compile::{CompiledConjunct, DictPushdownEligibility};
-use scandal::format::{ExpansionRequest, FileFormat};
+use scandal::format::{ExpansionRequest, FileFormat, FooterLayout};
 use scandal::io::ObjectSpec;
 use scandal::plan::{
     AggRequest, ColMask, FieldId, IoCx, LazyNode, MetadataRequest, Plan, ValueBound,
@@ -51,13 +51,8 @@ impl FileFormat for ParquetFormat {
         "parquet"
     }
 
-    fn opening_tail_bytes(&self, size: Option<u64>, recommended: u32) -> Option<u32> {
-        match size {
-            Some(len) => {
-                u32::try_from(crate::metadata::ParquetMetadataLoader::tail_bytes(len)).ok()
-            }
-            None => Some(recommended),
-        }
+    fn footer_layout(&self) -> Option<FooterLayout> {
+        Some(crate::metadata::ParquetMetadataLoader::FOOTER_LAYOUT)
     }
 
     fn open<'a>(

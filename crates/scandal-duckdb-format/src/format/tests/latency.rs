@@ -6,12 +6,15 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use scandal::SegmentBudget;
 use scandal::host::{HostIoDriver, MemoryObjectDriver};
-use scandal::io::{IoLimits, IoScheduler, ObjectSpec};
+use scandal::io::{
+    ByteRead, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, PhysicalReadResult,
+};
 use scandal::plan::{IoCx, LazyNode, Plan, bound};
 use vortex_error::{VortexResult, vortex_err};
 
 use super::demand::wide_image;
 use super::fixture::{Fixture, build_request, col};
+use crate::header::{DuckDbChecksum, FILE_HEADER_SIZE};
 use crate::{DuckDbDatabase, DuckDbFile, DuckDbFileHeader, DuckDbOpenOptions, MetaBlockPointer};
 
 fn remote(bytes: Bytes, high_latency: bool, paid: bool, delay: Duration) -> Fixture {
@@ -125,29 +128,85 @@ fn compare(delay: Duration) -> VortexResult<()> {
                 .ok_or_else(|| vortex_err!("no baseline"))?
                 .2
         );
-        // Fail one physical submission in the optional directory batch.
-        let f = remote(bytes.clone(), true, false, delay);
-        let scope = f.scheduler.scope();
-        let mut session = scope.session();
-        let mut io = IoCx::new(&scope, &mut session);
-        let spec = f
-            .scheduler
-            .object_spec(f.object)
-            .ok_or_else(|| vortex_err!("missing object"))?;
-        let mut pending = std::pin::pin!(DuckDbFile::open(&spec, "t", &mut io));
-        let mut cx = Context::from_waker(Waker::noop());
-        for _ in 0..2 {
+        // Separate the optional free list from the required catalog. The
+        // catalog must complete even if the free list never does.
+        // DuckDB can pack the catalog and free list together. Move the
+        // free-list pointer to an unused block and withhold its response.
+        let mut separate = bytes.to_vec();
+        let start = (usize::from(header.active_slot) + 1) * FILE_HEADER_SIZE;
+        let page = &mut separate[start..start + FILE_HEADER_SIZE];
+        page[24..32].copy_from_slice(&optional.to_le_bytes());
+        let checksum = DuckDbChecksum::compute(&page[8..]);
+        page[..8].copy_from_slice(&checksum.to_le_bytes());
+        let separate = Bytes::from(separate);
+        for failure in ["extent", "revision", "stalled", "one-slot"] {
+            let f = remote(bytes.clone(), true, false, delay);
+            let spec = ObjectSpec::new(
+                ObjectIdentity::named("separate"),
+                if failure == "one-slot" { 1 } else { 64 },
+                None,
+                Some(separate.len() as u64),
+            )
+            .with_rtt_ns(30_000_000);
+            let object = f.scheduler.register(spec.clone());
+            f.driver.insert(object, separate.clone());
+            let scope = f.scheduler.scope();
+            let mut session = scope.session();
+            let mut io = IoCx::new(&scope, &mut session);
+            let mut pending = std::pin::pin!(DuckDbFile::open(&spec, "t", &mut io));
+            let mut cx = Context::from_waker(Waker::noop());
             assert!(pending.as_mut().poll(&mut cx).is_pending());
             assert!(f.driver.drive_sync(&f.scheduler, 64) > 0);
+            assert!(pending.as_mut().poll(&mut cx).is_pending());
+            let mut seed = None;
+            let mut required = None;
+            for (read, ack) in f.scheduler.issue_reads(None, 4) {
+                if matches!(read.read, ByteRead::Range{byte_offset,..} if byte_offset == db.block_file_offset(root)?)
+                {
+                    required = Some((read, ack));
+                } else {
+                    seed = Some(ack);
+                }
+            }
+            let (read, ack) = required.ok_or_else(|| vortex_err!("missing root"))?;
+            if failure == "one-slot" {
+                assert!(seed.is_none());
+                assert_eq!(f.scheduler.resource_snapshot().queued_logical_reads, 0);
+                ack.complete(
+                    f.driver
+                        .execute_read_sync(read)
+                        .ok_or_else(|| vortex_err!("no root"))?,
+                );
+                assert_eq!(f.block_on(pending)?.table().row_groups.len(), 3);
+                continue;
+            }
+            let seed = seed.ok_or_else(|| vortex_err!("missing independent seed"))?;
+            if failure == "extent" {
+                let mut reply = f
+                    .driver
+                    .execute_read_sync(read)
+                    .ok_or_else(|| vortex_err!("no catalog response"))?
+                    .map_err(|e| vortex_err!("{e}"))?;
+                reply.object_len_bytes = Some(bytes.len() as u64 + 1);
+                ack.complete(Ok(reply));
+                let result = f.block_on(pending);
+                assert!(result.as_ref().is_err_and(PhysicalReadResult::conflicts));
+            } else if failure == "revision" {
+                let err = Arc::new(PhysicalReadResult::object_conflict("revision changed"));
+                ack.complete(Err(Arc::clone(&err)));
+                let result = f.block_on(pending);
+                assert!(result.as_ref().is_err_and(PhysicalReadResult::conflicts));
+            } else {
+                ack.complete(
+                    f.driver
+                        .execute_read_sync(read)
+                        .ok_or_else(|| vortex_err!("missing root response"))?,
+                );
+                assert_eq!(f.block_on(pending)?.table().row_groups.len(), 3);
+            }
+            seed.complete(Err(Arc::new(vortex_err!("late seed"))));
+            assert!(!f.scheduler.has_pending_io());
         }
-        assert!(pending.as_mut().poll(&mut cx).is_pending());
-        let (_, ack) = f
-            .scheduler
-            .issue_reads(None, 1)
-            .next()
-            .ok_or_else(|| vortex_err!("missing speculative batch"))?;
-        ack.complete(Err(Arc::new(vortex_err!("optional read failed"))));
-        assert_eq!(f.block_on(pending)?.table().row_groups.len(), 3);
         for block in [optional, root] {
             let mut damaged = bytes.to_vec();
             let offset =
@@ -155,6 +214,18 @@ fn compare(delay: Duration) -> VortexResult<()> {
             damaged[offset] ^= 1;
             let f = remote(damaged.into(), true, false, delay);
             assert_eq!(f.open("t").is_ok(), block == optional);
+            let scope = f.scheduler.scope();
+            let mut session = scope.session();
+            let mut io = IoCx::new(&scope, &mut session);
+            let whole =
+                DuckDbOpenOptions::lazy_row_groups().with_small_file_single_get_limit(u64::MAX);
+            let opened = f.block_on(DuckDbDatabase::open_catalog(
+                f.object,
+                whole,
+                Some("t".into()),
+                &mut io,
+            ));
+            assert_eq!(opened.is_ok(), block == optional);
         }
     }
     Ok(())
@@ -180,5 +251,49 @@ fn large_registry_leaves_unrelated_tables_unread() -> VortexResult<()> {
     let _ = serial.open("tiny")?;
     // One optional free-list seed can accompany the first required block.
     assert!(open <= serial.driver.object_bytes(serial.object) + block);
+    Ok(())
+}
+
+#[test]
+fn tail_failure_and_late_completion_do_not_own_catalog_progress() -> VortexResult<()> {
+    let bytes = super::discovery::image()?;
+    let options = DuckDbOpenOptions::s3().with_small_file_single_get_limit(0);
+    for cancel in [true, false] {
+        let f = super::discovery::source(bytes.clone(), true, None);
+        let scope = f.scheduler.scope();
+        let mut session = scope.session();
+        let mut io = IoCx::new(&scope, &mut session);
+        let opening = DuckDbDatabase::open_with_options(f.object, options, &mut io);
+        let mut tail = None;
+        for (read, ack) in f.scheduler.issue_reads(None, 4) {
+            if matches!(read.read, ByteRead::Range { byte_offset: 0, .. }) {
+                ack.complete(
+                    f.driver
+                        .execute_read_sync(read)
+                        .ok_or_else(|| vortex_err!("missing header response"))?,
+                );
+            } else {
+                assert!(tail.replace(ack).is_none());
+            }
+        }
+        let ack = tail.ok_or_else(|| vortex_err!("missing tail"))?;
+        if cancel {
+            drop(opening);
+            let resources = f.scheduler.resource_snapshot();
+            assert_eq!(resources.queued_logical_reads, 0);
+            assert_eq!(resources.in_flight_reads, 1);
+            assert_eq!(resources.in_flight_bytes, 262144);
+            ack.complete(Err(Arc::new(vortex_err!("late completion"))));
+        } else {
+            ack.complete(Err(Arc::new(vortex_err!("speculative transfer failed"))));
+            let database = f.block_on(opening)?;
+            assert_eq!(
+                database.table_plan("t")?.row_domain().estimated_rows(),
+                300000
+            );
+        }
+        assert!(!f.scheduler.has_pending_io());
+        assert_eq!(f.scheduler.resource_snapshot().in_flight_bytes, 0);
+    }
     Ok(())
 }

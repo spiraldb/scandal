@@ -16,6 +16,7 @@ use vortex_session::VortexSession;
 
 use scandal::budget::{DetachPolicy, SegmentBudget};
 use scandal::compile::CompiledConjunct;
+use scandal::format::FooterLayout;
 use scandal::io::{ByteRead, FetchPriority, ObjectId, ObjectIdentity, ReadTarget};
 use scandal::kernel::morsel::{ChunkSplits, DEFAULT_WORKERS};
 #[cfg(test)]
@@ -341,6 +342,12 @@ pub(crate) struct FooterTail {
     bytes: ByteBuffer,
 }
 
+pub(crate) fn footer_layout() -> FooterLayout {
+    FooterLayout::Transfer {
+        minimum: u32::try_from(EOF_SIZE).unwrap_or(8),
+    }
+}
+
 pub(crate) async fn read_footer(
     object_id: ObjectId,
     known_file_size: Option<u64>,
@@ -353,25 +360,14 @@ pub(crate) async fn read_footer(
         .budget()
         .filter(|b| b.reserves_host_io())
         .cloned();
-    let default_tail = if let Some(explicit) = initial_read_size {
-        explicit.max(u32::try_from(EOF_SIZE).unwrap_or(8))
-    } else {
-        io.scheduler()
-            .recommended_footer_tail_bytes(object_id, known_file_size)
-    };
-    let initial_target = match known_file_size {
-        Some(sz) => {
-            let tail_len = u64::from(default_tail).min(sz);
-            let tail_u32 = u32::try_from(tail_len).unwrap_or(default_tail);
-            ReadTarget::new(object_id, ByteRead::range(sz - tail_len, tail_u32))
-        }
-        None => ReadTarget::new(object_id, ByteRead::suffix(default_tail)),
-    };
-
-    let tail_host = match io.take_opening_tail(object_id) {
-        Some(bytes) => bytes,
-        None => fetch_single_target(io, initial_target).await?,
-    };
+    let tail_host = io
+        .read_footer_tail(
+            object_id,
+            footer_layout(),
+            known_file_size,
+            initial_read_size,
+        )
+        .await?;
     let file_size = known_file_size
         .or_else(|| io.scheduler().object_len(object_id))
         .ok_or_else(|| {
@@ -429,6 +425,7 @@ pub(crate) async fn read_footer(
                     let target = ReadTarget::new(object_id, ByteRead::range(offset, len));
                     prefix = Some(fetch_single_target(io, target).await?);
                 }
+                io.check_footer_extent(object_id, file_size)?;
             }
             DeserializeStep::NeedFileSize => {
                 vortex_bail!("FooterDeserializer requested file_size after with_size")

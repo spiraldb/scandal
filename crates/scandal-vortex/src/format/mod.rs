@@ -13,7 +13,7 @@ use std::sync::Arc;
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use rustc_hash::FxHashMap;
-use scandal::format::{ExpandedFile, ExpansionRequest, FileFormat};
+use scandal::format::{ExpandedFile, ExpansionRequest, FileFormat, FooterLayout};
 use scandal::io::ObjectSpec;
 use scandal::plan::LazyNode;
 use scandal::plan::{AggRequest, IoCx, ValueBound};
@@ -53,8 +53,8 @@ impl FileFormat for VortexFormat {
         "vortex"
     }
 
-    fn opening_tail_bytes(&self, _size: Option<u64>, recommended: u32) -> Option<u32> {
-        Some(recommended)
+    fn footer_layout(&self) -> Option<FooterLayout> {
+        Some(crate::builder::footer_layout())
     }
 
     fn open<'a>(

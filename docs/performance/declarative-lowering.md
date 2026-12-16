@@ -46,6 +46,28 @@ Scandal now publishes passive sibling ranges alongside actual demand. They canno
 - On a 99-column DuckDB image with 260,000 rows, opening and filtering fell from 2,273,280 to 1,454,080 bytes, with 8 → 30 GETs. On the in-memory local driver, median time across 41 fresh schedulers was 3.44 → 3.45 ms with known length and 3.59 → 3.81 ms with unknown length.
 - At 30 ms injected per nonempty dispatch wave, parallel directory discovery reduced 25 waves to 4 and elapsed time from 762 to 127 ms. This spent 4,206,592 bytes vs 3,387,392. With host-accounted reads, the serial fallback retained the 25 waves and took 765 ms. This case models delayed storage. It is not a live cloud measurement.
 
+## Opening policy follow-up
+
+The same 99-column fixture now keeps the catalog independent of the free
+list. Required pointers and optional directory offers issue together.
+Capping the number of active requests and discarding all excess ranges
+increased the delayed workload from 4 to 15 submission waves in a local
+replay without the injected sleep. Keeping the excess as passive ranges
+restored 4 waves without spending the slot reserved for demand.
+
+With 30 ms injected per wave, the pointer walk took 760 ms and read
+3,387,392 bytes across 30 GETs. Parallel discovery took 127 ms and read
+4,239,360 bytes across 10 GETs. Host accounting retained the 25-wave
+walk at 762 ms. This tradeoff is specific to the high-latency profile.
+The local in-memory comparison of eager and deferred discovery took
+3.14 and 3.16 ms with a known length, or 3.20 and 3.23 ms without one.
+These are medians over 41 fresh schedulers per case.
+
+The delayed test uses independent storage submissions. Separate fault tests
+withhold the free list and the initial tail, check progress at one and two
+slots, and inject stale lengths and revision conflicts. An optional read
+that outlives its consumer remains charged until its acknowledgement.
+
 ## Reproduction
 
 Use the same optimized `samply` profile with 16 codegen units and debug info off on both revisions. The comparison harness uses `SF=10 READERS=duckdb-pq,scandal-pq,scandal-vx VORTEX_SCAN=v1` and `--threads 8 --iters 4 --query Q1,Q6,Q12,Q22,CB-Q0,CB-Q1,CB-Q2,CB-Q6,CB-Q23`. The SF variable selects the data directory. Read results by engine name from the row records. The fixed human-readable banner and positional summary cannot label a subset of engines reliably.
