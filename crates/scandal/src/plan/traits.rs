@@ -258,6 +258,11 @@ pub trait LazyNode: Send + Sync + fmt::Debug + 'static {
         None
     }
 
+    /// Optional serializable split descriptor for distributed `Splitter` wire serialization.
+    fn split_descriptor(&self) -> Option<crate::split::SplitDescriptor> {
+        None
+    }
+
     /// Can this node be shared by unrelated scans on independent hosts?
     /// Opt in only for physical metadata whose expansions bind object ids in
     /// the supplied I/O context. Nodes capturing a request, callback or scheduler
