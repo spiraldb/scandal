@@ -83,7 +83,7 @@
     "q6.nvme.speedup_vx": c("4.43", "x", { scale: SF1, storage: NVME, baseline: "df-parquet", src: BENCH + " :: `1.67 ms` | **4.43×**" }),
     "q6.nvme.vx_vs_pq_ratio": c("2.92", "x", { scale: SF1, storage: NVME, baseline: "scandal-df-pq", tag: "D", src: BENCH + " :: | **Q6** | `7.39 ms` | `4.88 ms` |", note: "4.88 / 1.67 = 2.92: the Vortex file is the faster one on NVMe." }),
 
-    "q21.nvme.before_ms": c("50.6", "ms", { scale: SF1, storage: NVME, src: CAP + " :: from `50.6 ms` to `18.5 ms`", note: "Historical: before scan statistics reached DataFusion's JoinSelection. The wave log prints 50.6 -> 18.46 ms. Current NVMe Q21: DataFusion Parquet 25.83, ScanDAL Parquet 26.93, ScanDAL Vortex 16.61 ms (BENCHMARKS.md)." }),
+    "q21.nvme.before_ms": c("50.6", "ms", { scale: SF1, storage: NVME, src: "docs/BLOG_SCAN_ENGINE_MXN.md :: `Q21` `50.6 -> 18.46 ms`", note: "Historical: before scan statistics reached DataFusion's JoinSelection. The wave log prints 50.6 -> 18.46 ms. Current NVMe Q21: DataFusion Parquet 25.83, ScanDAL Parquet 26.93, ScanDAL Vortex 16.61 ms (BENCHMARKS.md)." }),
     "q21.nvme.after_ms": c("18.46", "ms", { scale: SF1, storage: NVME, src: NOTES + " :: `50.6 -> 18.46 ms`", note: "Historical wave-log value." }),
     "q7.nvme.before_ms": c("29.4", "ms", { scale: SF1, storage: NVME, src: NOTES + " :: `Q7` `29.4 -> 10.90 ms`", note: "Historical statistics-fix run." }),
     "q7.nvme.after_ms": c("10.90", "ms", { scale: SF1, storage: NVME, src: NOTES + " :: `29.4 -> 10.90 ms`", note: "Historical statistics-fix run. BENCHMARKS.md now has Q7 NVMe at 11.09 ms (Vortex)." }),
@@ -177,7 +177,7 @@
     "lazy.files": c("1,000", "files", { scale: "lazy small-file table", machine: "", src: BENCH + " :: **1,000-file lazy table open**" }),
     "lazy.eager_gets": c("0", "GETs", { scale: "lazy small-file table", machine: "", src: BENCH + " :: **0 eager metadata GETs**" }),
     "vortex.initial_read_mib": c("1", "MiB", { scale: "constant", storage: "object storage, file size unknown", machine: "", src: "crates/scandal-vortex/src/lib.rs :: pub const OBJECT_STORE_INITIAL_READ_SIZE: u32 = 1 << 20;", note: "Used when the file size is unknown and the registered coalescing distance is at least 512 KiB (crates/scandal-vortex/src/builder.rs)." }),
-    "vortex.morsel_rows": c("16,384", "rows", { scale: "constant", machine: "", src: "crates/scandal-vortex/src/lib.rs :: pub const DEFAULT_VORTEX_MORSEL_ROWS: u64 = 16_384;" }),
+    "vortex.morsel_rows": c("16,384", "rows", { scale: "constant", machine: "", src: "crates/scandal-vortex/src/lib.rs :: DEFAULT_CHUNK_ROWS as DEFAULT_VORTEX_MORSEL_ROWS; crates/scandal/src/kernel/morsel/mod.rs :: pub const DEFAULT_CHUNK_ROWS: u64 = 16_384;" }),
 
     // ---- Interface and hosts ----
     "host.sync_pull_pct": c("0.4", "%", { scale: "raw Scan vs adapter", storage: NVME, text: "+0.4%", src: MXN + " :: `SyncPullScanner` **`+0.4%`", note: "Wave-log figure; CAPABILITIES.md prints the stream overhead only." }),

@@ -20,6 +20,7 @@ class Measurements(unittest.TestCase):
     def test_historical_results(self):
         archive = json.loads(publish.ARCHIVE.read_text())
         results = publish.selected({meta["suite"]: name for name, meta in archive.items()})
+        self.assertEqual(results["sql"]["data"]["rules_off"], {})
         headline = publish.headline(results["sql"])
         self.assertIn("| 0.910 | 0.997 | 1.084 | 1.004 |", headline)
         self.assertIn("| 0.771 | 0.820 | 1.103 | 1.022 |", headline)
@@ -27,6 +28,29 @@ class Measurements(unittest.TestCase):
         self.assertEqual(results["storage"]["data"]["CB-Q2"]["scandal"], [117.517, 0, 100, 3286191, 90])
         self.assertIsNone(results["taxi"]["data"]["pairs"]["duck-vx"]["s3"][2][0])
         self.assertEqual(results["scaling"]["data"]["duck-vx"][-1], [1.508459, 2.007958])
+
+    def test_reader_and_optimizer_baselines_are_distinct(self):
+        # Use a fixed capture. A new published run may have very different timings.
+        folder = m.DOCS / "measurements/xeon-20261216-8cb0c595-sql/sql"
+        _, data = publish.load_run(folder, "sql", publishing=True)
+        self.assertEqual(set(data["rules_off"]), set(m.QUERIES))
+        self.assertEqual(data["rules_off"]["CB-Q1"][0], 8.832)
+        self.assertEqual(data["rules_off"]["CB-Q24"][1], 38.638)
+        self.assertEqual(data["local"]["df"]["CB-Q24"][3], 12.429)
+        self.assertNotEqual(data["local"]["df"]["CB-Q24"][2], 38.638)
+
+    def test_taxi_range_excludes_first_round(self):
+        folder = m.DOCS / "measurements/xeon-20261216-8cb0c595-taxi/taxi"
+        _, data = publish.load_run(folder, "taxi", publishing=True)
+        warm = data["warm_ranges"]["s3/limit/DF"]
+        self.assertEqual(warm["df-parquet"], [112.707, 257.994])
+        self.assertEqual(warm["scandal-df-parquet+opt"], [52.796, 201.249])
+
+    def test_probe_warm_median_and_full_sequence(self):
+        rows = m.probes(m.DOCS / "measurements/xeon-20261216-8cb0c595-probes/probes/probes.txt")
+        vortex = rows["Vortex"]
+        self.assertAlmostEqual(vortex["speedup"], 33.97 / 1.01)
+        self.assertAlmostEqual(vortex["uncached_total_ms"] / vortex["total_ms"], 381.03 / 157.54)
 
     def test_incomplete_duplicate_and_stale_sql(self):
         lines = (m.DOCS / "qualification/tokio-turns/warm.csv").read_text().splitlines()

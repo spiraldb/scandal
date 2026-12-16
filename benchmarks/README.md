@@ -2,6 +2,8 @@
 
 Run commands from the repository root. Python 3.11 or newer with the standard library is enough to render, export, validate and publish recorded results. Only capture needs Rust.
 
+See the [benchmark plan and critical review](PLAN.md) for the questions behind these experiments and the proposed next captures.
+
 ## Use the published numbers
 
 ```sh
@@ -15,6 +17,8 @@ python3 benchmarks/bench.py render
 `render` recomputes [the report](../docs/results.md) and [website data](../docs/results.js) and replaces the marked sections in the [README](../README.md), [benchmark notes](../docs/BENCHMARKS.md) and [taxi example](../docs/docs.html). Open [the interactive page](../docs/benchmarks.html) directly in a browser. The generated script works over file URLs. CI runs the offline tests and checks for stale output without timing queries.
 
 `export` writes the same records as JSON on stdout. For example, a template can read `sql.data.summary["TPC-H SF1"]["df-pq"].ratio`. Each record includes the selected run name, source, label and measurements. SQL timings are milliseconds. Each query has four medians in order of native Parquet, Scandal Parquet, upstream Vortex v1 and Scandal Vortex. The headline is the geometric mean of the per-query Scandal / baseline time ratios. Below 1 favors Scandal.
+
+[Overview](../docs/benchmarks.html) highlights work the scan can remove, [By feature](../docs/features.html) links mechanisms to evidence, and [SQL results](../docs/queries.html) includes every published query. The five featured studies cite their own historical captures or deterministic tests. The six selected suites remain separate. The website displays speedup as baseline time divided by candidate time. For the DataFusion optimizer comparison, `sql.data.rules_off[query]` holds the two ScanDAL medians without opt-in rules, in Parquet and Vortex order. Compare them with elements 1 and 3 of `sql.data.local.df[query]`. The historical CSV lacks this control and publishes an empty mapping.
 
 The original SQL data covers 124 paired comparisons on a Xeon. Taxi, scaling and storage came from separate M5 runs. The historical probes and merge figures are rounded summaries with links to their original reports. The old storage simulation used 50 ms. Current binaries use 30 ms. Compare like-for-like runs.
 

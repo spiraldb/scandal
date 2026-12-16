@@ -416,7 +416,6 @@
     "execution.html#late": "materialization.html#late",
     "execution.html#frontier": "work.html#frontier",
     "execution.html#conjunct-order": "predicates.html#conjunct-order",
-    "index.html#fig-mxn": "why.html#fig-mxn",
     "interface.html#fig-pull-loop": "hosts.html#fig-pull-loop",
     "interface.html#fig-request-anatomy": "contract.html#fig-request-anatomy",
     "execution.html#fig-morsel-sim": "parallel.html#fig-morsel-sim",

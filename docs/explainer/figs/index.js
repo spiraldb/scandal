@@ -1,4 +1,4 @@
-// index.html figures: the DotField hero (decoration).
+// index.html figures: the DotField hero and F0.1 fig-mxn.
 (function () {
   "use strict";
 
@@ -118,4 +118,6 @@
 
   function initHero() { document.querySelectorAll(".hero-field").forEach(dotField); }
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", initHero); else initHero();
+
+  Fig.mount("fig-mxn", Fig.mxn);
 })();

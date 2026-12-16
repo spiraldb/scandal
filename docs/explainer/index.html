@@ -23,6 +23,13 @@
   </div>
   <section class="prose">
     <p>Many decisions that determine the cost of a scan depend on both the query and the physical organization of the data. Implementing those decisions separately for each pairing of M query engines and N storage formats creates an M × N integration problem.</p>
+  </section>
+  <figure class="fig" id="fig-mxn" data-fig="0.1" data-h="400" data-h-sm="560" data-illustrative>
+    <div class="fig-stage" role="group" aria-label="Reader integrations for four formats and six query engines, with and without ScanDAL"></div>
+    <div class="fig-readout" aria-live="polite"></div>
+    <figcaption><span class="fig-num">Figure 0.1</span>Select an engine or a format to see how many readers a single adapter or layout replaces.</figcaption>
+  </figure>
+  <section class="prose">
     <p>Each query engine translates the computation it needs into a common vocabulary of expressions, aggregates and ordering requirements. Each format describes its data as a <a href="interface.html">layout</a>, a tree whose children the scan can discover on demand. With one adapter per engine and one layout implementation per format, the same planning rules apply across all M × N combinations. A table format can incorporate a new file format by composing their layouts.</p>
     <p>ScanDAL treats scanning as an incremental query optimization problem over a partially discovered physical representation of data. The <a href="execution.html">planner</a> revisits its decisions as it discovers more of the layout, observes the results of earlier computations and receives new constraints from the query engine.</p>
     <p>Execution is <a href="hosts.html">sans-IO</a>. ScanDAL specifies the reads and computations that can advance the scan. The host provides memory, performs I/O and runs the computations, then reports their results. This separation lets an async runtime and a set of dedicated worker threads use the same planner and scheduler.</p>
@@ -95,6 +102,7 @@
 <script src="glossary/evidence.js"></script>
 <script src="shell.js"></script>
 <script src="fig.js"></script>
+<script src="figs/mxn.js"></script>
 <script src="figs/index.js"></script>
 </body>
 </html>

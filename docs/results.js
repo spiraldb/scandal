@@ -433,6 +433,132 @@ window.scanResults = {
             "count": 9
           }
         }
+      },
+      "rules_off": {
+        "Q1": [
+          142.839,
+          110.65
+        ],
+        "Q2": [
+          41.85,
+          30.854
+        ],
+        "Q3": [
+          74.677,
+          39.309
+        ],
+        "Q4": [
+          51.782,
+          34.668
+        ],
+        "Q5": [
+          98.372,
+          55.003
+        ],
+        "Q6": [
+          37.239,
+          15.808
+        ],
+        "Q7": [
+          124.904,
+          87.363
+        ],
+        "Q8": [
+          106.863,
+          55.955
+        ],
+        "Q9": [
+          135.917,
+          86.532
+        ],
+        "Q10": [
+          101.939,
+          56.4
+        ],
+        "Q11": [
+          29.129,
+          22.406
+        ],
+        "Q12": [
+          50.976,
+          38.23
+        ],
+        "Q13": [
+          75.103,
+          58.233
+        ],
+        "Q14": [
+          54.335,
+          20.88
+        ],
+        "Q15": [
+          83.776,
+          36.668
+        ],
+        "Q16": [
+          28.591,
+          25.12
+        ],
+        "Q17": [
+          108.766,
+          58.451
+        ],
+        "Q18": [
+          139.56,
+          104.534
+        ],
+        "Q19": [
+          69.076,
+          29.518
+        ],
+        "Q20": [
+          64.862,
+          36.143
+        ],
+        "Q21": [
+          184.064,
+          144.371
+        ],
+        "Q22": [
+          35.729,
+          21.621
+        ],
+        "CB-Q0": [
+          0.62,
+          0.574
+        ],
+        "CB-Q1": [
+          8.832,
+          9.563
+        ],
+        "CB-Q2": [
+          10.422,
+          9.208
+        ],
+        "CB-Q6": [
+          0.673,
+          0.652
+        ],
+        "CB-Q20": [
+          88.234,
+          36.538
+        ],
+        "CB-Q23": [
+          91.249,
+          80.382
+        ],
+        "CB-Q24": [
+          12.221,
+          38.638
+        ],
+        "CB-Q29": [
+          113.157,
+          101.258
+        ],
+        "CB-Q33": [
+          591.224,
+          529.251
+        ]
       }
     }
   },
@@ -594,6 +720,212 @@ window.scanResults = {
           414513,
           447249131
         ]
+      },
+      "warm_ranges": {
+        "local/dense/DF": {
+          "df-parquet": [
+            16.992,
+            17.728
+          ],
+          "scandal-df-parquet+opt": [
+            10.464,
+            11.163
+          ],
+          "vortex-datafusion-v1": [
+            9.5,
+            10.653
+          ],
+          "scandal-df-vortex+opt": [
+            9.086,
+            9.905
+          ]
+        },
+        "local/limit/DF": {
+          "df-parquet": [
+            3.355,
+            3.781
+          ],
+          "scandal-df-parquet+opt": [
+            4.182,
+            4.424
+          ],
+          "vortex-datafusion-v1": [
+            4.906,
+            5.813
+          ],
+          "scandal-df-vortex+opt": [
+            3.813,
+            4.117
+          ]
+        },
+        "local/selective/DF": {
+          "df-parquet": [
+            45.636,
+            48.485
+          ],
+          "scandal-df-parquet+opt": [
+            13.382,
+            15.422
+          ],
+          "vortex-datafusion-v1": [
+            12.592,
+            15.865
+          ],
+          "scandal-df-vortex+opt": [
+            12.938,
+            13.759
+          ]
+        },
+        "local/dense/DuckDB": {
+          "duckdb-parquet": [
+            13.431,
+            14.365
+          ],
+          "scandal-duckdb-parquet": [
+            7.817,
+            8.222
+          ],
+          "vortex-duckdb-v1": [
+            6.418,
+            8.472
+          ],
+          "scandal-duckdb-vortex": [
+            6.755,
+            7.933
+          ]
+        },
+        "local/limit/DuckDB": {
+          "duckdb-parquet": [
+            3.599,
+            4.309
+          ],
+          "scandal-duckdb-parquet": [
+            5.33,
+            6.515
+          ],
+          "vortex-duckdb-v1": [
+            9.53,
+            12.594
+          ],
+          "scandal-duckdb-vortex": [
+            5.494,
+            6.325
+          ]
+        },
+        "local/selective/DuckDB": {
+          "duckdb-parquet": [
+            21.23,
+            24.785
+          ],
+          "scandal-duckdb-parquet": [
+            12.809,
+            13.409
+          ],
+          "vortex-duckdb-v1": [
+            16.062,
+            19.09
+          ],
+          "scandal-duckdb-vortex": [
+            21.759,
+            22.282
+          ]
+        },
+        "s3/dense/DF": {
+          "df-parquet": [
+            122.215,
+            176.88
+          ],
+          "scandal-df-parquet+opt": [
+            90.905,
+            105.124
+          ],
+          "vortex-datafusion-v1": [
+            115.568,
+            138.681
+          ],
+          "scandal-df-vortex+opt": [
+            81.423,
+            256.412
+          ]
+        },
+        "s3/limit/DF": {
+          "df-parquet": [
+            112.707,
+            257.994
+          ],
+          "scandal-df-parquet+opt": [
+            52.796,
+            201.249
+          ],
+          "vortex-datafusion-v1": [
+            169.327,
+            409.665
+          ],
+          "scandal-df-vortex+opt": [
+            53.749,
+            158.033
+          ]
+        },
+        "s3/selective/DF": {
+          "df-parquet": [
+            297.919,
+            356.731
+          ],
+          "scandal-df-parquet+opt": [
+            130.126,
+            257.598
+          ],
+          "vortex-datafusion-v1": [
+            364.577,
+            440.699
+          ],
+          "scandal-df-vortex+opt": [
+            157.461,
+            195.777
+          ]
+        },
+        "s3/dense/DuckDB": {
+          "duckdb-parquet": [
+            54.376,
+            66.287
+          ],
+          "scandal-duckdb-parquet": [
+            58.642,
+            62.398
+          ],
+          "scandal-duckdb-vortex": [
+            47.44,
+            98.372
+          ]
+        },
+        "s3/limit/DuckDB": {
+          "duckdb-parquet": [
+            44.347,
+            45.802
+          ],
+          "scandal-duckdb-parquet": [
+            51.37,
+            54.35
+          ],
+          "scandal-duckdb-vortex": [
+            45.468,
+            47.359
+          ]
+        },
+        "s3/selective/DuckDB": {
+          "duckdb-parquet": [
+            60.747,
+            70.329
+          ],
+          "scandal-duckdb-parquet": [
+            62.41,
+            97.177
+          ],
+          "scandal-duckdb-vortex": [
+            62.758,
+            64.748
+          ]
+        }
       }
     }
   },
@@ -761,12 +1093,18 @@ window.scanResults = {
       "Parquet": {
         "p50_ms": 150.8,
         "hit_pct": 66.7,
-        "speedup": 1.0102785145888593
+        "speedup": 1.0102785145888593,
+        "uncached_ms": 152.35,
+        "total_ms": 1715.69,
+        "uncached_total_ms": 1727.93
       },
       "Vortex": {
         "p50_ms": 1.01,
         "hit_pct": 99.7,
-        "speedup": 33.633663366336634
+        "speedup": 33.633663366336634,
+        "uncached_ms": 33.97,
+        "total_ms": 157.54,
+        "uncached_total_ms": 381.03
       }
     }
   },
