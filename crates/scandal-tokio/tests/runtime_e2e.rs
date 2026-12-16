@@ -26,6 +26,7 @@
 
 mod runtime_suite {
     mod kv_lifetime;
+    mod scheduler_ownership;
     mod transfer_lifetime;
     use scandal::operator::scan::ScanRequest;
     use scandal::operator::scan::{ScanWorker, ScanWorkerProgress, WorkerExecutor};
@@ -240,8 +241,12 @@ mod runtime_suite {
             })
         }
 
-        fn drive_sync(&self, _scheduler: &IoScheduler, _max_batch: usize) -> usize {
-            0
+        fn drive_sync(
+            &self,
+            _scheduler: &IoScheduler,
+            _max_batch: usize,
+        ) -> vortex_error::VortexResult<usize> {
+            Ok(0)
         }
     }
 
@@ -481,15 +486,17 @@ mod runtime_suite {
                 let base = (t_idx as i64) * 1_000_000;
                 let payload = encode_i64_payload(base, total_rows);
                 let name = format!("mem://concurrent_tbl_{t_idx}.bin");
-                let obj_id = runtime.register_custom_object(
-                    ObjectSpec::new(
-                        ObjectIdentity::named(name),
-                        8,
-                        Some(CoalesceConfig::new(32 * 1024, 64 * 1024)),
-                        Some(payload.len() as u64),
-                    ),
-                    Arc::clone(&async_driver) as Arc<dyn HostIoDriver>,
-                );
+                let obj_id = runtime
+                    .register_custom_object(
+                        ObjectSpec::new(
+                            ObjectIdentity::named(name),
+                            8,
+                            Some(CoalesceConfig::new(32 * 1024, 64 * 1024)),
+                            Some(payload.len() as u64),
+                        ),
+                        Arc::clone(&async_driver) as Arc<dyn HostIoDriver>,
+                    )
+                    .expect("compatible scheduler");
                 async_driver.insert(obj_id, payload);
                 let (plan, request) =
                     SingleI64Table::build_morsel_plan(obj_id, MORSELS, ROWS_PER_MORSEL);
@@ -562,15 +569,17 @@ mod runtime_suite {
             let async_driver = YieldingAsyncDriver::new(2);
             let total_rows = MORSELS * (ROWS_PER_MORSEL as usize);
             let payload = encode_i64_payload(42, total_rows);
-            let obj_id = runtime.register_custom_object(
-                ObjectSpec::new(
-                    ObjectIdentity::named("mem://early_drop.bin"),
-                    8,
-                    Some(CoalesceConfig::new(64 * 1024, 128 * 1024)),
-                    Some(payload.len() as u64),
-                ),
-                Arc::clone(&async_driver) as Arc<dyn HostIoDriver>,
-            );
+            let obj_id = runtime
+                .register_custom_object(
+                    ObjectSpec::new(
+                        ObjectIdentity::named("mem://early_drop.bin"),
+                        8,
+                        Some(CoalesceConfig::new(64 * 1024, 128 * 1024)),
+                        Some(payload.len() as u64),
+                    ),
+                    Arc::clone(&async_driver) as Arc<dyn HostIoDriver>,
+                )
+                .expect("compatible scheduler");
             async_driver.insert(obj_id, payload);
 
             // 1. Test `ScanBuilder::with_row_limit(10)` early stop with an active `Announce` scope retaining `Held` slices!
@@ -1168,8 +1177,8 @@ mod runtime_suite {
                 self.driver.execute_read(read).await
             })
         }
-        fn drive_sync(&self, _: &IoScheduler, _: usize) -> usize {
-            0
+        fn drive_sync(&self, _: &IoScheduler, _: usize) -> vortex_error::VortexResult<usize> {
+            Ok(0)
         }
     }
 
@@ -1181,7 +1190,9 @@ mod runtime_suite {
                 driver: YieldingAsyncDriver::new(0),
                 resume: Notify::new(),
             });
-            let obj = rt.register_custom_object(ObjectSpec::nvme("sum", Some(16384)), gate.clone());
+            let obj = rt
+                .register_custom_object(ObjectSpec::nvme("sum", Some(16384)), gate.clone())
+                .expect("compatible scheduler");
             gate.driver.insert(obj, encode_i64_payload(0, 2048));
             let leaf = AliasLeaf(RawI64MorselLeaf::new(obj, 0, 2048));
             let sum = AggRequest::root(
@@ -1198,11 +1209,13 @@ mod runtime_suite {
             // siblings below must still see the complete sum.
             let driver = Arc::new(MemoryObjectDriver::new());
             assert!(SyncArrayScanner::try_new(scan.clone(), 1, driver.clone()).is_err());
-            let wrong = SharedIoPump::new(
+            let wrong = SharedIoPump::try_new(
                 Arc::new(IoScheduler::new(IoLimits::default(), None)),
                 driver.clone(),
-            );
-            let closed = SharedIoPump::new(scan.scheduler().clone(), driver);
+            )
+            .expect("compatible scheduler");
+            let closed = SharedIoPump::try_new(scan.scheduler().clone(), driver)
+                .expect("compatible scheduler");
             closed.shutdown();
             for pump in [wrong, closed] {
                 let mut invalid = Box::pin(pump.drive_aggregate(scan.clone()));
@@ -1241,10 +1254,12 @@ mod runtime_suite {
                 driver: YieldingAsyncDriver::new(0),
                 resume: Notify::new(),
             });
-            let id = rt.register_custom_object(
-                ObjectSpec::new(ObjectIdentity::immutable("race", "A"), 2, None, None),
-                gate.clone(),
-            );
+            let id = rt
+                .register_custom_object(
+                    ObjectSpec::new(ObjectIdentity::immutable("race", "A"), 2, None, None),
+                    gate.clone(),
+                )
+                .expect("compatible scheduler");
             gate.driver.insert(id, Bytes::from_static(b"rejected"));
             let scope = io.scope();
             let fetch = |offset| {
@@ -1350,8 +1365,8 @@ mod runtime_suite {
         ) -> BoxFuture<'a, SharedVortexResult<PhysicalReadResult>> {
             Box::pin(async move { self.read(request) })
         }
-        fn drive_sync(&self, _: &IoScheduler, _: usize) -> usize {
-            0
+        fn drive_sync(&self, _: &IoScheduler, _: usize) -> vortex_error::VortexResult<usize> {
+            Ok(0)
         }
     }
 
@@ -1370,12 +1385,12 @@ mod runtime_suite {
                         calls: AtomicUsize::default(),
                         accountant: StrictHostAccountant::new(64),
                     });
-                    let id = rt.register_custom_object(
-                        ObjectSpec::nvme("hint", Some(16)),
-                        backend.clone(),
-                    );
+                    let id = rt
+                        .register_custom_object(ObjectSpec::nvme("hint", Some(16)), backend.clone())
+                        .expect("compatible scheduler");
                     rt.io_router()
-                        .register_driver_with_size(id, backend.clone(), Some(8));
+                        .register_driver_with_size(id, backend.clone(), Some(8))
+                        .expect("compatible scheduler");
                     let scope = io.scope();
                     let mut b = ReadBatchBuilder::default();
                     b.add_fetch(ReadTarget::new(id, ByteRead::range(0, 4)));
@@ -1424,15 +1439,17 @@ mod runtime_suite {
                             calls: AtomicUsize::default(),
                             accountant: accountant.clone(),
                         });
-                        let id = rt.register_custom_object(
-                            ObjectSpec::new(
-                                ObjectIdentity::immutable("discovery", "v"),
-                                1,
-                                None,
-                                (!discovery).then_some(8),
-                            ),
-                            driver.clone(),
-                        );
+                        let id = rt
+                            .register_custom_object(
+                                ObjectSpec::new(
+                                    ObjectIdentity::immutable("discovery", "v"),
+                                    1,
+                                    None,
+                                    (!discovery).then_some(8),
+                                ),
+                                driver.clone(),
+                            )
+                            .expect("compatible scheduler");
                         let scope = io.scope();
                         let conflict = !discovery && first.is_some_and(|(_, n)| n != 8);
                         for attempt in 0..=usize::from(discovery) {
@@ -1506,8 +1523,9 @@ mod runtime_suite {
                     driver: YieldingAsyncDriver::new(0),
                     resume: Notify::new(),
                 });
-                let block =
-                    rt.register_custom_object(ObjectSpec::nvme("block", Some(8)), gate.clone());
+                let block = rt
+                    .register_custom_object(ObjectSpec::nvme("block", Some(8)), gate.clone())
+                    .expect("compatible scheduler");
                 gate.driver.insert(block, Bytes::from_static(b"abcdefgh"));
                 let file = io.register(ObjectSpec::nvme("join", Some(8)));
                 let scope = io.scope();
@@ -1586,10 +1604,12 @@ mod runtime_suite {
                     resume: Notify::new(),
                 });
                 let identity = ObjectIdentity::immutable("extent", "A");
-                let id = rt.register_custom_object(
-                    ObjectSpec::new(identity.clone(), 1, None, Some(8)),
-                    gate.clone(),
-                );
+                let id = rt
+                    .register_custom_object(
+                        ObjectSpec::new(identity.clone(), 1, None, Some(8)),
+                        gate.clone(),
+                    )
+                    .expect("compatible scheduler");
                 gate.driver.insert(id, Bytes::from_static(b"abcdefgh"));
                 let scope = io.scope();
                 let mut request = ReadBatchBuilder::default();
@@ -1660,7 +1680,8 @@ mod runtime_suite {
                 resume: Notify::new(),
             });
             let obj = rt
-                .register_custom_object(ObjectSpec::nvme("gated", Some(CAP as u64)), gate.clone());
+                .register_custom_object(ObjectSpec::nvme("gated", Some(CAP as u64)), gate.clone())
+                .expect("compatible scheduler");
             gate.driver.insert(obj, encode_i64_payload(0, 2048));
             let (plan, request) = SingleI64Table::build_morsel_plan(obj, 1, 2048);
             let scan = Arc::new(rt.open_scan(plan, request, ScanOrder::Unordered)?);
@@ -2095,15 +2116,17 @@ mod runtime_suite {
             // Now dynamically register an async driver on the SAME runtime and run sync + async together!
             let async_drv = YieldingAsyncDriver::new(2);
             let async_payload = encode_i64_payload(9_000, total_rows);
-            let async_obj = runtime.register_custom_object(
-                ObjectSpec::new(
-                    ObjectIdentity::named("mem://dynamic_async_transition.bin"),
-                    4,
-                    Some(CoalesceConfig::new(32 * 1024, 32 * 1024)),
-                    Some(async_payload.len() as u64),
-                ),
-                Arc::clone(&async_drv) as Arc<dyn HostIoDriver>,
-            );
+            let async_obj = runtime
+                .register_custom_object(
+                    ObjectSpec::new(
+                        ObjectIdentity::named("mem://dynamic_async_transition.bin"),
+                        4,
+                        Some(CoalesceConfig::new(32 * 1024, 32 * 1024)),
+                        Some(async_payload.len() as u64),
+                    ),
+                    Arc::clone(&async_drv) as Arc<dyn HostIoDriver>,
+                )
+                .expect("compatible scheduler");
             async_drv.insert(async_obj, async_payload);
 
             let (p_sync2, request_sync2) =
@@ -2333,15 +2356,17 @@ mod runtime_suite {
 
             let driver = YieldingAsyncDriver::new(1);
             let payload_a = encode_i64_payload(10_000, TOTAL_ROWS_A);
-            let obj_a = runtime.register_custom_object(
-                ObjectSpec::new(
-                    ObjectIdentity::named("s3://bucket/obj_a.bin"),
-                    8,
-                    None,
-                    Some(u64::try_from(payload_a.len()).unwrap_or(0)),
-                ),
-                Arc::clone(&driver) as Arc<dyn HostIoDriver>,
-            );
+            let obj_a = runtime
+                .register_custom_object(
+                    ObjectSpec::new(
+                        ObjectIdentity::named("s3://bucket/obj_a.bin"),
+                        8,
+                        None,
+                        Some(u64::try_from(payload_a.len()).unwrap_or(0)),
+                    ),
+                    Arc::clone(&driver) as Arc<dyn HostIoDriver>,
+                )
+                .expect("compatible scheduler");
             driver.insert(obj_a, payload_a);
 
             // Probe `execute_read_sync` directly on a cold async-driver read BEFORE scanning:
@@ -2382,10 +2407,12 @@ mod runtime_suite {
             // covering past-EOF block `b = 2`) caches 0 empty blocks and bills 0 phantom bytes!
             let eof_payload = Bytes::from(vec![7_u8; 100 * 1024]);
             let eof_identity = ObjectIdentity::immutable("s3://bucket/unknown_len_eof.bin", "v1");
-            let obj_eof = runtime.register_custom_object(
-                ObjectSpec::new(eof_identity.clone(), 4, None, None),
-                Arc::clone(&driver) as Arc<dyn HostIoDriver>,
-            );
+            let obj_eof = runtime
+                .register_custom_object(
+                    ObjectSpec::new(eof_identity.clone(), 4, None, None),
+                    Arc::clone(&driver) as Arc<dyn HostIoDriver>,
+                )
+                .expect("compatible scheduler");
             driver.insert(obj_eof, eof_payload);
             let misses_pre_eof = runtime.block_cache_misses();
             let eof_pr = PhysicalRead {
@@ -2454,15 +2481,17 @@ mod runtime_suite {
             const MORSELS_B: usize = 20;
             const TOTAL_ROWS_B: usize = MORSELS_B * (ROWS_PER_MORSEL as usize);
             let payload_b = encode_i64_payload(500_000, TOTAL_ROWS_B);
-            let obj_b = runtime.register_custom_object(
-                ObjectSpec::new(
-                    ObjectIdentity::named("s3://bucket/obj_b.bin"),
-                    8,
-                    None,
-                    Some(u64::try_from(payload_b.len()).unwrap_or(0)),
-                ),
-                Arc::clone(&driver) as Arc<dyn HostIoDriver>,
-            );
+            let obj_b = runtime
+                .register_custom_object(
+                    ObjectSpec::new(
+                        ObjectIdentity::named("s3://bucket/obj_b.bin"),
+                        8,
+                        None,
+                        Some(u64::try_from(payload_b.len()).unwrap_or(0)),
+                    ),
+                    Arc::clone(&driver) as Arc<dyn HostIoDriver>,
+                )
+                .expect("compatible scheduler");
             driver.insert(obj_b, payload_b);
             let (plan_b, request_b) =
                 SingleI64Table::build_morsel_plan(obj_b, MORSELS_B, ROWS_PER_MORSEL);
@@ -2535,15 +2564,17 @@ mod runtime_suite {
 
             let driver = YieldingAsyncDriver::new(1);
             let payload = encode_i64_payload(42, TOTAL_ROWS);
-            let obj_id = rt_oom.register_custom_object(
-                ObjectSpec::new(
-                    ObjectIdentity::named("s3://bucket/oom_skip.bin"),
-                    1,
-                    None,
-                    Some(u64::try_from(payload.len()).unwrap_or(0)),
-                ),
-                Arc::clone(&driver) as Arc<dyn HostIoDriver>,
-            );
+            let obj_id = rt_oom
+                .register_custom_object(
+                    ObjectSpec::new(
+                        ObjectIdentity::named("s3://bucket/oom_skip.bin"),
+                        1,
+                        None,
+                        Some(u64::try_from(payload.len()).unwrap_or(0)),
+                    ),
+                    Arc::clone(&driver) as Arc<dyn HostIoDriver>,
+                )
+                .expect("compatible scheduler");
             driver.insert(obj_id, payload.clone());
 
             let (plan, request) =
@@ -2575,15 +2606,17 @@ mod runtime_suite {
                 .with_block_cache(192 * 1024, BLOCK_BYTES)
                 .build();
 
-            let obj_1 = rt_evict.register_custom_object(
-                ObjectSpec::new(
-                    ObjectIdentity::named("s3://bucket/warm_1.bin"),
-                    2,
-                    None,
-                    Some(u64::try_from(payload.len()).unwrap_or(0)),
-                ),
-                Arc::clone(&driver) as Arc<dyn HostIoDriver>,
-            );
+            let obj_1 = rt_evict
+                .register_custom_object(
+                    ObjectSpec::new(
+                        ObjectIdentity::named("s3://bucket/warm_1.bin"),
+                        2,
+                        None,
+                        Some(u64::try_from(payload.len()).unwrap_or(0)),
+                    ),
+                    Arc::clone(&driver) as Arc<dyn HostIoDriver>,
+                )
+                .expect("compatible scheduler");
             driver.insert(obj_1, payload);
             let (p1, b1) = SingleI64Table::build_morsel_plan(obj_1, MORSELS, ROWS_PER_MORSEL);
             assert_eq!(drain_scan_values(&rt_evict, p1, b1, 2).await?, expected);
@@ -2615,15 +2648,17 @@ mod runtime_suite {
 
             // Second object with 64 KiB morsels (`8,192` rows × 8 B = 64 KiB > 32 KiB remaining in `shared_acc`)!
             let payload_2 = encode_i64_payload(999, 2 * 8_192);
-            let obj_2 = rt_evict.register_custom_object(
-                ObjectSpec::new(
-                    ObjectIdentity::named("s3://bucket/large_morsel_2.bin"),
-                    2,
-                    None,
-                    Some(u64::try_from(payload_2.len()).unwrap_or(0)),
-                ),
-                Arc::clone(&driver) as Arc<dyn HostIoDriver>,
-            );
+            let obj_2 = rt_evict
+                .register_custom_object(
+                    ObjectSpec::new(
+                        ObjectIdentity::named("s3://bucket/large_morsel_2.bin"),
+                        2,
+                        None,
+                        Some(u64::try_from(payload_2.len()).unwrap_or(0)),
+                    ),
+                    Arc::clone(&driver) as Arc<dyn HostIoDriver>,
+                )
+                .expect("compatible scheduler");
             driver.insert(obj_2, payload_2);
             let (p2, b2) = SingleI64Table::build_morsel_plan(obj_2, 2, 8_192);
             let out_2 = drain_scan_values(&rt_evict, p2, b2, 1).await?;

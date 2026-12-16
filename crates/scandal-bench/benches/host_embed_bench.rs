@@ -208,22 +208,11 @@ impl HostIoDriver for NvmePreadDriver {
         Box::pin(async move { res })
     }
 
-    fn drive_sync(&self, scheduler: &IoScheduler, max_batch: usize) -> usize {
-        let mut reads = Vec::with_capacity(max_batch.min(64));
-        scheduler.take_reads(max_batch, &mut reads);
-        let count = reads.len();
-        for pr in reads {
-            let res = self.exec_single(&pr);
-            scheduler.complete(pr.id, res);
-        }
-        count
-    }
-
     fn drive_async<'a>(
         &'a self,
         scheduler: &'a Arc<IoScheduler>,
         max_batch: usize,
-    ) -> BoxFuture<'a, usize> {
+    ) -> BoxFuture<'a, vortex::error::VortexResult<usize>> {
         Box::pin(async move { self.drive_sync(scheduler, max_batch) })
     }
 }
@@ -488,13 +477,14 @@ async fn bench_host_shape_nvme(
             let stop_p = Arc::clone(&stop_pump);
             pump_handles.push(tokio::task::spawn_blocking(move || {
                 while !stop_p.load(Ordering::Relaxed) {
-                    if drv_p.drive_sync(&sched_p, 8) == 0 {
+                    if drv_p.drive_sync(&sched_p, 8)? == 0 {
                         std::thread::yield_now();
-                        if drv_p.drive_sync(&sched_p, 8) == 0 {
+                        if drv_p.drive_sync(&sched_p, 8)? == 0 {
                             break;
                         }
                     }
                 }
+                Ok::<(), vortex::error::VortexError>(())
             }));
         }
 
@@ -542,7 +532,7 @@ async fn bench_host_shape_nvme(
                                     }
                                     ScanWorkerProgress::Yield => {}
                                     ScanWorkerProgress::Blocked(waiter) => {
-                                        if drv_w.drive_sync(scan_w.scheduler(), 64) > 0 {
+                                        if drv_w.drive_sync(scan_w.scheduler(), 64)? > 0 {
                                             continue;
                                         }
                                         if let Some(_registration) =
@@ -614,7 +604,7 @@ async fn bench_host_shape_nvme(
 
         stop_pump.store(true, Ordering::Relaxed);
         for ph in pump_handles {
-            let _ = ph.await;
+            ph.await??;
         }
         drop(stage_scope);
 
@@ -971,7 +961,7 @@ async fn bench_dynamic_filter_case(
         let min_k = spec.min_key;
         let max_k = spec.max_key;
 
-        let pump = SharedIoPump::new(Arc::clone(&scheduler), host_drv);
+        let pump = SharedIoPump::try_new(Arc::clone(&scheduler), host_drv)?;
         let mut tasks = tokio::task::JoinSet::new();
         for _ in 0..WORKERS {
             let mut stream = PartitionStream::try_new(Arc::clone(&scan), Arc::clone(&pump))?;
@@ -1315,7 +1305,7 @@ where
         if let Some(res) = poll_once(fut.as_mut()).await {
             return res;
         }
-        if driver.drive_sync(scheduler, 64) == 0 {
+        if driver.drive_sync(scheduler, 64)? == 0 {
             tokio::task::yield_now().await;
         }
     }
@@ -1333,7 +1323,7 @@ where
         if let Some(res) = poll_once(fut.as_mut()).await {
             return res;
         }
-        if driver.drive_async(scheduler, 64).await == 0 {
+        if driver.drive_async(scheduler, 64).await? == 0 {
             tokio::task::yield_now().await;
         }
     }

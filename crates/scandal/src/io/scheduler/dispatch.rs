@@ -191,10 +191,26 @@ impl IoScheduler {
                         )
                     };
                     stripe_demand = stripe.stripe_demand.lock();
-                    if !offer.valid(&stripe_demand, session_filter) {
-                        // A callback changed the dependencies of this offer.
-                        // Reprice on the next drain before dispatching a
-                        // speculative neighbor in the ordinary pass.
+                    // A grant prices the physical offer. A refusal also
+                    // depends on the individual pull whose credit was denied.
+                    // Revalidate both before consuming either decision.
+                    let refusal =
+                        metered && matches!(decision, ReadFunding::Denied(_) | ReadFunding::Wait);
+                    let valid = offer.valid(&stripe_demand, session_filter);
+                    let current = if valid && refusal {
+                        offer.required_subscriber(&stripe_demand, session_filter)
+                    } else {
+                        None
+                    };
+                    let changed = refusal
+                        && match (&required, &current) {
+                            (Some((_, a)), Some((_, b))) => !a.same_pull(b),
+                            (None, None) => false,
+                            _ => true,
+                        };
+                    if !valid || changed {
+                        // Restore the seed before unlocking. Refund outside
+                        // the stripe, since releasing a grant can reenter.
                         invalidated.insert((object, sub_idx));
                         restored |= offer.seed.restore(&mut stripe_demand);
                         if let ReadFunding::Funded(charge) = decision {
@@ -202,20 +218,7 @@ impl IoScheduler {
                         }
                         break;
                     }
-                    if metered && matches!(decision, ReadFunding::Denied(_) | ReadFunding::Wait) {
-                        let current = offer.required_subscriber(&stripe_demand, session_filter);
-                        let changed = match (&required, &current) {
-                            (Some((_, a)), Some((_, b))) => !a.same_pull(b),
-                            (None, None) => false,
-                            _ => true,
-                        };
-                        if changed {
-                            // A new pull may have kicked the driver while
-                            // its seed key was temporarily off the queue.
-                            restored |= offer.seed.restore(&mut stripe_demand);
-                            invalidated.insert((object, sub_idx));
-                            break;
-                        }
+                    if refusal {
                         // A scoped drain cannot settle another session's
                         // refusal. A global driver may have parked while
                         // this offer held the only visible seed key.

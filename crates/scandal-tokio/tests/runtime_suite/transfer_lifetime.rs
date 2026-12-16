@@ -147,7 +147,7 @@ async fn exercise(host: Host, retain: bool) -> VortexResult<()> {
         io.clone(),
         ScanOrder::RowOrdered,
     )?);
-    let pump = SharedIoPump::new(io.clone(), driver.clone());
+    let pump = SharedIoPump::try_new(io.clone(), driver.clone())?;
     let mut fixed = None;
     let batch = match host {
         Host::Fixed => {
@@ -157,7 +157,11 @@ async fn exercise(host: Host, retain: bool) -> VortexResult<()> {
                 ScanWorkerProgress::Blocked(_)
             ));
             let scheduler = io.clone();
-            fixed = Some(thread::spawn(move || driver.drive_sync(&scheduler, 1)));
+            fixed = Some(thread::spawn(move || {
+                driver
+                    .drive_sync(&scheduler, 1)
+                    .expect("compatible scheduler")
+            }));
             delivered.wait().await;
             let ScanWorkerProgress::Batch(batch) = worker.step_inline()? else {
                 panic!("fixed worker missed settled slot")

@@ -106,7 +106,9 @@ fn open_plan_sync(
         match fut.as_mut().poll(&mut cx) {
             std::task::Poll::Ready(res) => return res.map(|(_, plan, _)| plan),
             std::task::Poll::Pending => {
-                let _ = driver.drive_sync(scheduler, 64);
+                let _ = driver
+                    .drive_sync(scheduler, 64)
+                    .expect("compatible scheduler");
             }
         }
     }
@@ -137,7 +139,10 @@ async fn open_plan_async(
         match polled {
             std::task::Poll::Ready(res) => return res.map(|(_, plan)| plan),
             std::task::Poll::Pending => {
-                let _ = driver.drive_async(scheduler, 64).await;
+                let _ = driver
+                    .drive_async(scheduler, 64)
+                    .await
+                    .expect("compatible scheduler");
             }
         }
     }
@@ -1114,7 +1119,8 @@ fn multi_partition_shared_io_pump_and_sibling_early_drop_isolation() -> VortexRe
             Arc::clone(&sched),
             ScanOrder::Unordered,
         )?);
-        let pump = SharedIoPump::new(Arc::clone(&sched), obj_driver as _);
+        let pump = SharedIoPump::try_new(Arc::clone(&sched), obj_driver as _)
+            .expect("compatible scheduler");
 
         // Spawn 8 concurrent `PartitionStream`s sharing ONE `Scan` + ONE `SharedIoPump`!
         // Partition 0 drops after 1 batch to prove sibling early-drop isolation!
@@ -1200,7 +1206,8 @@ fn multi_partition_shared_io_pump_and_sibling_early_drop_isolation() -> VortexRe
             Arc::clone(&sched),
             ScanOrder::Unordered,
         )?);
-        let pump = SharedIoPump::new(Arc::clone(&sched), Arc::clone(&local_drv) as _);
+        let pump = SharedIoPump::try_new(Arc::clone(&sched), Arc::clone(&local_drv) as _)
+            .expect("compatible scheduler");
 
         let mut tasks = Vec::new();
         for _ in 0..4 {
@@ -1257,7 +1264,8 @@ fn multi_partition_shared_io_pump_and_sibling_early_drop_isolation() -> VortexRe
 
         // Share ONE `SharedIoPump` across two completely staggered scans (`active_transport_users`
         // drops `1 -> 0` after `p0` finishes, then `p1` starts fresh `0 -> 1 -> 0`!):
-        let pump = SharedIoPump::new(Arc::clone(&sched), obj_driver as _);
+        let pump = SharedIoPump::try_new(Arc::clone(&sched), obj_driver as _)
+            .expect("compatible scheduler");
 
         let scan0 = Arc::new(Scan::open_with_scheduler(
             vx_plan1,

@@ -174,13 +174,13 @@ mod tests {
         loop {
             match probe.step()? {
                 SortedProbeProgress::Compute(work) => {
-                    driver.drive_sync(scheduler, 64);
+                    driver.drive_sync(scheduler, 64)?;
                     probe.complete(work.execute())?;
                 }
                 SortedProbeProgress::Batch(b) => batches.push(b),
                 SortedProbeProgress::Yield => {}
                 SortedProbeProgress::Blocked(_) => {
-                    driver.drive_sync(scheduler, 64);
+                    driver.drive_sync(scheduler, 64)?;
                 }
                 SortedProbeProgress::NeedInput | SortedProbeProgress::Done => break,
             }
@@ -220,7 +220,7 @@ mod tests {
         let SortedProbeProgress::Blocked(waiter) = probe.step_inline()? else {
             panic!("first key wave needs its page");
         };
-        assert_eq!(driver.drive_sync(&scheduler, 1), 1);
+        assert_eq!(driver.drive_sync(&scheduler, 1)?, 1);
         assert!(waiter.has_advanced());
         // One miss is complete. The next key is runnable without another wake.
         assert!(matches!(probe.step_inline()?, SortedProbeProgress::Yield));

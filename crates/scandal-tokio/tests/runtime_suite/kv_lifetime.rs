@@ -60,10 +60,12 @@ fn a_cross_block_probe_owns_only_one_transient_block() -> VortexResult<()> {
                 .build();
             let io = rt.scheduler();
             let driver = YieldingAsyncDriver::new(0);
-            let id = rt.register_custom_object(
-                ObjectSpec::new(ObjectIdentity::immutable("span", "1"), 1, None, Some(11)),
-                driver.clone(),
-            );
+            let id = rt
+                .register_custom_object(
+                    ObjectSpec::new(ObjectIdentity::immutable("span", "1"), 1, None, Some(11)),
+                    driver.clone(),
+                )
+                .expect("compatible scheduler");
             driver.insert(id, Bytes::from_static(b"abcdefghijk"));
             let scope = io.scope();
             let mut b = ReadBatchBuilder::default();
@@ -114,19 +116,23 @@ fn a_sync_route_stays_local_when_the_pump_changes_driver_mode() -> VortexResult<
             .with_kv_cache(Arc::new(kv))
             .build();
         let driver = Arc::new(MemoryObjectDriver::new());
-        let id = rt.register_custom_object(
-            ObjectSpec::new(ObjectIdentity::immutable("local", "1"), 1, None, Some(8)),
-            driver.clone(),
-        );
+        let id = rt
+            .register_custom_object(
+                ObjectSpec::new(ObjectIdentity::immutable("local", "1"), 1, None, Some(8)),
+                driver.clone(),
+            )
+            .expect("compatible scheduler");
         driver.insert(id, Bytes::from_static(b"12345678"));
         let io = rt.scheduler();
         let scope = io.scope();
         for mixed in [false, true] {
             if mixed {
-                let _ = rt.register_custom_object(
-                    ObjectSpec::nvme("remote", Some(1)),
-                    YieldingAsyncDriver::new(1),
-                );
+                let _ = rt
+                    .register_custom_object(
+                        ObjectSpec::nvme("remote", Some(1)),
+                        YieldingAsyncDriver::new(1),
+                    )
+                    .expect("compatible scheduler");
             }
             let mut b = ReadBatchBuilder::default();
             b.add_fetch(ReadTarget::new(id, ByteRead::range(0, 8)));
@@ -162,15 +168,17 @@ fn a_driver_view_cannot_pin_its_owner_after_route_retirement() -> VortexResult<(
                 let driver = Arc::new(MemoryObjectDriver::new());
                 let data = Arc::new(AtomicUsize::new(1));
                 let source = Bytes::from_owner(Owner(data.clone()));
-                let lease = rt.register_custom_object_leased(
-                    ObjectSpec::new(
-                        ObjectIdentity::immutable("owned", "v"),
-                        1,
-                        None,
-                        Some(source.len() as u64),
-                    ),
-                    driver.clone(),
-                );
+                let lease = rt
+                    .register_custom_object_leased(
+                        ObjectSpec::new(
+                            ObjectIdentity::immutable("owned", "v"),
+                            1,
+                            None,
+                            Some(source.len() as u64),
+                        ),
+                        driver.clone(),
+                    )
+                    .expect("compatible scheduler");
                 driver.insert(lease.id(), source);
                 let io = rt.scheduler();
                 let scope = io.scope();
@@ -208,10 +216,12 @@ fn warm_async_block_completes_during_kick() -> VortexResult<()> {
             .with_block_cache_tiered(32, 32, 8)
             .build();
         let remote = YieldingAsyncDriver::new(1);
-        let id = rt.register_custom_object(
-            ObjectSpec::new(ObjectIdentity::immutable("remote", "1"), 1, None, Some(8)),
-            remote.clone(),
-        );
+        let id = rt
+            .register_custom_object(
+                ObjectSpec::new(ObjectIdentity::immutable("remote", "1"), 1, None, Some(8)),
+                remote.clone(),
+            )
+            .expect("compatible scheduler");
         remote.insert(id, Bytes::from_static(b"abcdefgh"));
         let io = rt.scheduler();
         for warm in [false, true] {

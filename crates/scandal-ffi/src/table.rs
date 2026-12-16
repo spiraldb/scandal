@@ -57,7 +57,9 @@ where
                 return Err((ScandalStatus::Format, format!("failed to open file: {e}")));
             }
             Poll::Pending => {
-                let completed = driver.drive_sync(scheduler, 64);
+                let completed = driver
+                    .drive_sync(scheduler, 64)
+                    .map_err(|e| (ScandalStatus::Io, e.to_string()))?;
                 if completed == 0 {
                     return Err((
                         ScandalStatus::Internal,

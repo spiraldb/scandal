@@ -350,7 +350,7 @@ fn run_direct_scandal_vs_duckdb(
             match pinned.as_mut().poll(&mut cx) {
                 Poll::Ready(res) => break res?,
                 Poll::Pending => {
-                    let _ = open_drv.drive_sync(&open_sched, 64);
+                    let _ = open_drv.drive_sync(&open_sched, 64)?;
                 }
             }
         }
@@ -426,7 +426,7 @@ fn run_direct_scandal_vs_duckdb(
                         i64::try_from(arr.len()).map_err(|_| vortex_err!("batch len overflow"))?;
                 }
                 ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => {
-                    let _ = drv.drive_sync(&sched, 32);
+                    let _ = drv.drive_sync(&sched, 32)?;
                 }
                 ScanWorkerProgress::Done => break,
             }
@@ -498,7 +498,7 @@ fn run_direct_scandal_vs_duckdb(
                     }
                 }
                 ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => {
-                    let _ = drv.drive_sync(&sched, 32);
+                    let _ = drv.drive_sync(&sched, 32)?;
                 }
                 ScanWorkerProgress::Done => break,
             }

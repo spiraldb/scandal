@@ -478,7 +478,7 @@ async fn fetch_targets(
                 ReadBatchStep::Ready(Ok(bufs)) => return Ok(bufs),
                 ReadBatchStep::Ready(Err(e)) => return Err(format!("{e}").into()),
                 ReadBatchStep::Blocked(_) => {
-                    let _ = driver.drive_sync(scheduler, 64);
+                    driver.drive_sync(scheduler, 64)?;
                 }
             }
         }

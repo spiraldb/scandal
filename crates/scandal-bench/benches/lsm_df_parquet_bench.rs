@@ -1184,7 +1184,7 @@ async fn bench_scandal_vortex_passthrough(
                 if all_done {
                     break;
                 }
-                driver.drive_async(&scheduler, 64).await;
+                driver.drive_async(&scheduler, 64).await?;
             }
             resolved.into_iter().flatten().collect::<Vec<_>>()
         };

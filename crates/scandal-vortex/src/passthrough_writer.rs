@@ -841,7 +841,7 @@ impl VortexPassthroughWriter {
                     continue;
                 }
                 MergeProgress::Blocked(waiter) => {
-                    drive_or_wait(merge.scheduler(), driver, waiter).await;
+                    drive_or_wait(merge.scheduler(), driver, waiter).await?;
                     continue;
                 }
                 MergeProgress::Done => break,
@@ -1434,13 +1434,18 @@ fn collect_data_segments_for_range(
 
 /// Another driver may already own the read, or a grant may be unavailable.
 /// Snapshot before draining. The scheduler forwards a refund if funding fails.
-async fn drive_or_wait(scheduler: &Arc<IoScheduler>, driver: &dyn HostIoDriver, blocked: Waiter) {
+async fn drive_or_wait(
+    scheduler: &Arc<IoScheduler>,
+    driver: &dyn HostIoDriver,
+    blocked: Waiter,
+) -> VortexResult<()> {
     let demand = scheduler.driver_waiter();
-    if driver.drive_async(scheduler, 128).await != 0 {
-        return;
+    if driver.drive_async(scheduler, 128).await? != 0 {
+        return Ok(());
     }
 
     let _ = select(blocked.wait(), demand.wait()).await;
+    Ok(())
 }
 
 async fn fetch_raw_segments(
@@ -1478,7 +1483,7 @@ async fn fetch_raw_segments(
                 }
                 return Ok(map);
             }
-            ReadBatchStep::Blocked(waiter) => drive_or_wait(scheduler, driver, waiter).await,
+            ReadBatchStep::Blocked(waiter) => drive_or_wait(scheduler, driver, waiter).await?,
         }
     }
 }
@@ -1722,7 +1727,7 @@ mod tests {
             }
             let payload = BufferHandle::new_host(ByteBuffer::full(42, 64));
             scheduler.complete(reads[0].id, Ok(PhysicalReadResult::new(payload, None)));
-            assert_eq!(progress.now_or_never(), Some(()));
+            assert!(matches!(progress.now_or_never(), Some(Ok(()))));
             assert!(matches!(batch.poll(), ReadBatchStep::Ready(Ok(_))));
         }
         Ok(())

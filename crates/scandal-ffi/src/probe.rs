@@ -167,7 +167,9 @@ pub extern "C" fn scandal_probe_row_ids(
                     .map_err(|e| (ScandalStatus::Internal, format!("probe step failed: {e}")))?
                 {
                     RandomProbeProgress::Compute(work) => {
-                        p.io_driver.drive_sync(point.scheduler(), 64);
+                        p.io_driver
+                            .drive_sync(point.scheduler(), 64)
+                            .map_err(|e| (ScandalStatus::Io, e.to_string()))?;
                         point.complete(work.execute_with(&mut ctx)).map_err(|e| {
                             (
                                 ScandalStatus::Internal,
@@ -194,7 +196,10 @@ pub extern "C" fn scandal_probe_row_ids(
                         batches.push(RecordBatch::from(struct_arr));
                     }
                     RandomProbeProgress::Blocked(waiter) => {
-                        let completed = p.io_driver.drive_sync(point.scheduler(), 64);
+                        let completed = p
+                            .io_driver
+                            .drive_sync(point.scheduler(), 64)
+                            .map_err(|e| (ScandalStatus::Io, e.to_string()))?;
                         // A deferred decoder may have woken itself during the poll.
                         if completed == 0 && !waiter.has_advanced() {
                             return Err((

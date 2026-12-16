@@ -304,7 +304,7 @@ fn cancellation_withdraws_the_block_but_only_acknowledgement_can_refund_it() -> 
         let mut open = Box::pin(DuckDbDatabase::open(f.object, &mut io));
         let mut cx = Context::from_waker(Waker::noop());
         assert!(open.as_mut().poll(&mut cx).is_pending());
-        let _ = f.driver.drive_sync(&f.scheduler, 1);
+        let _ = f.driver.drive_sync(&f.scheduler, 1)?;
         assert_eq!(f.driver.object_bytes(f.object), HEADER as u64);
         assert!(open.as_mut().poll(&mut cx).is_pending());
         let transfer = f.scheduler.issue_reads(None, usize::from(issued)).next();

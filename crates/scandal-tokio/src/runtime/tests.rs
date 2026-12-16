@@ -56,7 +56,11 @@ impl HostIoDriver for ReplacingDriver {
         self.memory.execute_read(pr)
     }
 
-    fn drive_sync(&self, scheduler: &IoScheduler, max_batch: usize) -> usize {
+    fn drive_sync(
+        &self,
+        scheduler: &IoScheduler,
+        max_batch: usize,
+    ) -> vortex_error::VortexResult<usize> {
         self.memory.drive_sync(scheduler, max_batch)
     }
 }
@@ -73,7 +77,9 @@ fn dropping_old_lease_during_route_install_preserves_new_reads() {
         previous: Mutex::new(Some(first)),
         memory,
     });
-    let next = runtime.register_custom_object_leased(spec.clone(), driver);
+    let next = runtime
+        .register_custom_object_leased(spec.clone(), driver)
+        .expect("compatible scheduler");
     assert_eq!(id, next.id());
 
     assert_live_read(&runtime, id);
@@ -131,7 +137,13 @@ fn assert_live_read(runtime: &ScanRuntime, id: ObjectId) {
         IoIntent::Fetch(FetchPriority::Normal),
     );
     scope.flush(&mut session);
-    assert_eq!(runtime.io_router().drive_sync(scheduler, 1), 1);
+    assert_eq!(
+        runtime
+            .io_router()
+            .drive_sync(scheduler, 1)
+            .expect("compatible scheduler"),
+        1
+    );
     let mut out = Vec::new();
     assert_eq!(session.poll_completions(&mut out), 1);
     assert_eq!(
@@ -320,7 +332,9 @@ fn shared_cache_isolates_reused_object_ids_scopes_and_block_sizes() {
         let router = RuntimeIoRouter::with_block_cache(Some((Arc::clone(&cache), block_size)));
         let driver = Arc::new(MemoryObjectDriver::new());
         driver.insert(id, vec![byte; 8].into());
-        router.register_driver_with_size(id, driver, Some(8));
+        router
+            .register_driver_with_size(id, driver, Some(8))
+            .expect("compatible scheduler");
         let request = block_read(id, identity, ByteRead::range(0, 8));
         let result = router
             .execute_read_sync(request)

@@ -223,7 +223,7 @@ fn check_segment_budget(
                 ScanWorkerProgress::Done => break,
                 ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => {}
             }
-            driver.drive_sync(&scheduler, 1);
+            driver.drive_sync(&scheduler, 1)?;
             assert!(budget.total_bytes() <= capacity);
             if step == 127 {
                 return Err(vortex_err!("stalled reading primitive segment {i}"));
@@ -266,7 +266,7 @@ impl ScanRun<'_> {
                 std::task::Poll::Ready(res) => return res,
                 std::task::Poll::Pending => {
                     assert!(
-                        self.driver.drive_sync(&self.scheduler, 16) > 0,
+                        self.driver.drive_sync(&self.scheduler, 16)? > 0,
                         "open_plan stalled with no pending I/O"
                     );
                 }

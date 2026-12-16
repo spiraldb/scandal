@@ -252,8 +252,11 @@ impl SharedIoPump {
     ///
     /// Background tasks start on the first asynchronous kick. They belong to
     /// a process-wide I/O pool so a caller can drop its runtime mid-read.
-    #[must_use]
-    pub fn new(scheduler: Arc<IoScheduler>, io_driver: Arc<dyn HostIoDriver>) -> Arc<Self> {
+    /// Rejects drivers from a different scheduler before attaching any work.
+    pub fn try_new(
+        scheduler: Arc<IoScheduler>,
+        io_driver: Arc<dyn HostIoDriver>,
+    ) -> VortexResult<Arc<Self>> {
         Self::with_executor(scheduler, io_driver, None)
     }
 
@@ -261,8 +264,9 @@ impl SharedIoPump {
         scheduler: Arc<IoScheduler>,
         io_driver: Arc<dyn HostIoDriver>,
         executor: Option<TokioHandle>,
-    ) -> Arc<Self> {
-        Arc::new(Self {
+    ) -> VortexResult<Arc<Self>> {
+        io_driver.validate_scheduler(&scheduler)?;
+        Ok(Arc::new(Self {
             telemetry: Arc::new(SharedPumpTelemetry::new(&scheduler)),
             scheduler,
             io_driver,
@@ -272,7 +276,7 @@ impl SharedIoPump {
             has_active_bg: AtomicBool::new(false),
             permanently_closed: AtomicBool::new(false),
             bg: Mutex::new(None),
-        })
+        }))
     }
 
     /// Returns the shared [`IoScheduler`].
@@ -912,7 +916,11 @@ mod tests {
             })
         }
 
-        fn drive_sync(&self, _scheduler: &IoScheduler, _max_batch: usize) -> usize {
+        fn drive_sync(
+            &self,
+            _scheduler: &IoScheduler,
+            _max_batch: usize,
+        ) -> vortex_error::VortexResult<usize> {
             unreachable!()
         }
     }
@@ -962,10 +970,11 @@ mod tests {
             IoLimits::unlimited(),
             Some(budget.clone()),
         ));
-        let pump = SharedIoPump::new(
+        let pump = SharedIoPump::try_new(
             Arc::clone(&scheduler),
             Arc::new(FaultingSync { fallback_first }),
-        );
+        )
+        .unwrap_or_else(|_| unreachable!("standalone driver"));
         let obj = scheduler.register(ObjectSpec::new(
             ObjectIdentity::named("panic"),
             4,
@@ -1020,7 +1029,7 @@ mod tests {
         let object = scheduler.register(ObjectSpec::nvme("blocked", Some(64)));
         let driver = Arc::new(MemoryObjectDriver::new());
         driver.insert(object, Bytes::from_static(&[7; 64]));
-        let pump = SharedIoPump::new(Arc::clone(&scheduler), driver);
+        let pump = SharedIoPump::try_new(Arc::clone(&scheduler), driver)?;
         let scope = scheduler.scope();
         let mut session = scope.session();
         let _ = session.submit(
@@ -1066,7 +1075,7 @@ mod tests {
                 ..Default::default()
             });
             let pump =
-                SharedIoPump::new(Arc::clone(&scheduler), Arc::<GatedDriver>::clone(&driver));
+                SharedIoPump::try_new(Arc::clone(&scheduler), Arc::<GatedDriver>::clone(&driver))?;
             for (multi_thread, drop_runtime) in [(false, false), (false, true), (true, true)] {
                 let first = if multi_thread {
                     TokioBuilder::new_multi_thread()
@@ -1125,7 +1134,7 @@ mod tests {
     #[test]
     fn cancelled_generation_before_first_poll_does_not_absorb_the_next_kick() -> VortexResult<()> {
         let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
-        let pump = SharedIoPump::new(Arc::clone(&scheduler), Arc::new(GatedDriver::default()));
+        let pump = SharedIoPump::try_new(Arc::clone(&scheduler), Arc::new(GatedDriver::default()))?;
         let _activity = pump.acquire_activity();
         let rt = TokioBuilder::new_current_thread()
             .build()
@@ -1149,7 +1158,7 @@ mod tests {
                 ..Default::default()
             });
             let pump =
-                SharedIoPump::new(Arc::clone(&scheduler), Arc::<GatedDriver>::clone(&driver));
+                SharedIoPump::try_new(Arc::clone(&scheduler), Arc::<GatedDriver>::clone(&driver))?;
             let issue = |scope: &scandal::io::IoScope| {
                 let mut session = scope.session();
                 let _ = session.submit(
@@ -1239,7 +1248,8 @@ mod tests {
             fallback: true,
             ..Default::default()
         });
-        let pump = SharedIoPump::new(Arc::clone(&scheduler), Arc::<GatedDriver>::clone(&driver));
+        let pump =
+            SharedIoPump::try_new(Arc::clone(&scheduler), Arc::<GatedDriver>::clone(&driver))?;
         let scope = scheduler.scope();
         let mut session = scope.session();
         for shutdown in [false, true] {
@@ -1283,7 +1293,7 @@ mod tests {
             .map_err(|e| vortex_err!("{e}"))?;
         let sched = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
         let obj = sched.register(ObjectSpec::nvme("handoff", Some(64)));
-        let pump = SharedIoPump::new(Arc::clone(&sched), Arc::new(MemoryObjectDriver::new()));
+        let pump = SharedIoPump::try_new(Arc::clone(&sched), Arc::new(MemoryObjectDriver::new()))?;
         let scope = sched.scope();
         let mut session = scope.session();
         let _ = session.submit(
@@ -1327,7 +1337,7 @@ mod tests {
             .map_err(|e| vortex_err!("tokio runtime: {e}"))?;
         let sched = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
         let obj = sched.register(ObjectSpec::nvme("fallback", Some(64)));
-        let pump = SharedIoPump::new(Arc::clone(&sched), Arc::new(MemoryObjectDriver::new()));
+        let pump = SharedIoPump::try_new(Arc::clone(&sched), Arc::new(MemoryObjectDriver::new()))?;
         let scope = sched.scope();
         let mut session = scope.session();
         let _ = session.submit(
@@ -1358,7 +1368,7 @@ mod tests {
             let object = io.register(ObjectSpec::nvme("mixed", Some(64)));
             let driver = Arc::new(MemoryObjectDriver::new());
             driver.insert(object, Bytes::from_static(&[7; 64]));
-            let pump = SharedIoPump::new(Arc::clone(&io), driver);
+            let pump = SharedIoPump::try_new(Arc::clone(&io), driver)?;
             let first = io.scope();
             let second = io.scope();
             let key = ReadTarget::new(object, ByteRead::range(32, 32));
@@ -1411,7 +1421,7 @@ mod tests {
         ));
         let driver = Arc::new(MemoryObjectDriver::new());
         driver.insert(object, Bytes::from_static(&[7; 128]));
-        let pump = SharedIoPump::new(Arc::clone(&scheduler), driver);
+        let pump = SharedIoPump::try_new(Arc::clone(&scheduler), driver)?;
         let scope = scheduler.scope();
         let submit = |at| {
             let mut requests = ReadBatchBuilder::default();
@@ -1454,7 +1464,7 @@ mod tests {
         ));
         let driver = Arc::new(MemoryObjectDriver::new());
         driver.insert(obj, Bytes::from(vec![0x5A_u8; file_bytes]));
-        let pump = SharedIoPump::new(Arc::clone(&sched), driver);
+        let pump = SharedIoPump::try_new(Arc::clone(&sched), driver)?;
 
         rt.block_on(async {
             let scope = sched.scope();

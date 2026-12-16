@@ -212,7 +212,7 @@ impl Fixture {
                 .with_session(session.clone())
                 .with_expected_workers(*workers);
                 let scan = Arc::new(builder.start());
-                let pump = SharedIoPump::new(scheduler, driver);
+                let pump = SharedIoPump::try_new(scheduler, driver)?;
                 // Register every participant before polling any worker.
                 let streams = (0..*workers)
                     .map(|_| {

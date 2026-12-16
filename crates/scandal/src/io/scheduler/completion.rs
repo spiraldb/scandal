@@ -8,7 +8,7 @@ use std::sync::atomic::Ordering;
 use smallvec::{SmallVec, smallvec};
 use vortex_array::buffer::BufferHandle;
 use vortex_buffer::{Alignment, ByteBuffer};
-use vortex_error::{SharedVortexResult, vortex_err};
+use vortex_error::{SharedVortexResult, VortexResult, vortex_err};
 
 use crate::budget::DetachPolicy;
 use crate::io::object::ObjectId;
@@ -23,7 +23,7 @@ mod tests;
 use self::delivery::ReadFanout;
 use self::retention::Interest;
 use super::PendingNotifications;
-use super::demand::{DemandEntryState, DemandKey, StripeDemand};
+use super::demand::{DemandEntryState, DemandKey, InFlightGroup, StripeDemand};
 use super::{IoScheduler, ObjectShard};
 
 /// A cached member charged by its own size must own its backing allocation.
@@ -34,6 +34,59 @@ enum SliceUse {
     Retained,
     Independent,
     Shared,
+}
+
+impl InFlightGroup {
+    /// Only a valid response may establish the extent. Return the same
+    /// snapshot for suffix resolution, cache identity and retention.
+    /// Device measurement must already have happened outside the stripe.
+    fn validate_response(
+        &self,
+        scheduler: &IoScheduler,
+        shard: &ObjectShard,
+        read: &PhysicalReadResult,
+        measured: Option<usize>,
+    ) -> VortexResult<Option<u64>> {
+        let supplied = read.object_len_bytes;
+        let known = shard.object_len();
+        let conflict = || {
+            PhysicalReadResult::object_conflict(format!(
+                "conflicting length for registered object {:?}",
+                shard.id
+            ))
+        };
+        if supplied
+            .zip(known)
+            .is_some_and(|(size, known)| size != known)
+        {
+            return Err(conflict());
+        }
+        let len = measured.ok_or_else(|| vortex_err!("device measurement failed"))?;
+        if read.bytes.is_on_device() == self.placement.is_host() {
+            return Err(vortex_err!(
+                "host returned a buffer on the wrong memory placement"
+            ));
+        }
+        if scheduler.requires_in_place(self.placement)
+            && self.placement.is_host()
+            && !read.aligned_host(self.physical_read)
+        {
+            return Err(vortex_err!("host violated the issued read alignment"));
+        }
+        let check = |extent| {
+            if self.physical_read.accepts(len, extent) {
+                Ok(extent)
+            } else {
+                Err(vortex_err!("invalid response extent for {:?}", shard.id))
+            }
+        };
+        check(supplied)?;
+        if supplied.is_some_and(|size| !shard.accept_length(size)) {
+            return Err(conflict());
+        }
+        // A sibling stripe can establish a length during this response.
+        check(shard.object_len())
+    }
 }
 
 impl IoScheduler {
@@ -154,7 +207,6 @@ impl IoScheduler {
             CallbackPanicGuard::invoke(|| read.bytes.len())
         });
         let len = measured.unwrap_or_default();
-        let device_result = result.as_ref().ok().map(|read| read.bytes.is_on_device());
         let (group, interest, invalid) = {
             let mut stripe_demand = stripe.stripe_demand.lock();
             let Some(group) = stripe_demand.in_flight.remove(&read_seq) else {
@@ -162,44 +214,16 @@ impl IoScheduler {
                 self.complete_retired(id, result);
                 return 0;
             };
-            let mismatch = device_result == Some(group.placement.is_host());
-            // An invalid response cannot establish a file extent.
-            let supplied = result.as_ref().ok().and_then(|r| r.object_len_bytes);
-            let valid = |extent| group.physical_read.accepts(len, extent);
-            let conflict = || {
-                PhysicalReadResult::object_conflict(format!(
-                    "conflicting length for registered object {object_id:?}"
-                ))
+            // Removing the group transfers its reservation exactly once.
+            // Cache admission can call the host, so capture interest under
+            // this lock and recheck subscribers at publication below.
+            let (extent, invalid) = match &result {
+                Ok(read) => match group.validate_response(self, &shard, read, measured) {
+                    Ok(extent) => (extent, None),
+                    Err(error) => (None, Some(error)),
+                },
+                Err(_) => (None, None),
             };
-            let invalid = if supplied
-                .zip(shard.object_len())
-                .is_some_and(|(size, known)| size != known)
-            {
-                Some(conflict())
-            } else if measured.is_none() {
-                Some(vortex_err!("device measurement failed"))
-            } else if mismatch {
-                Some(vortex_err!(
-                    "host returned a buffer on the wrong memory placement"
-                ))
-            } else if self.requires_in_place(group.placement)
-                && group.placement.is_host()
-                && result
-                    .as_ref()
-                    .is_ok_and(|read| !read.aligned_host(group.physical_read))
-            {
-                Some(vortex_err!("host violated the issued read alignment"))
-            } else if !valid(supplied) {
-                Some(vortex_err!("invalid response extent for {:?}", object_id))
-            } else if supplied.is_some_and(|size| !shard.accept_length(size)) {
-                Some(conflict())
-            } else {
-                None
-            };
-            let extent = shard.object_len();
-            let invalid = invalid.or_else(|| {
-                (!valid(extent)).then(|| vortex_err!("invalid response extent for {:?}", object_id))
-            });
             let interest = result.as_ref().ok().and_then(|read| {
                 // A short range can fail a required member. No cache transaction
                 // may refund the grant before notifications of such failures.

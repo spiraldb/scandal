@@ -81,7 +81,7 @@ fn drive_async_with_driver<T, D: HostIoDriver>(
         match pinned.as_mut().poll(&mut cx) {
             Poll::Ready(res) => return res,
             Poll::Pending => {
-                let _ = driver.drive_sync(scheduler, 64);
+                driver.drive_sync(scheduler, 64)?;
             }
         }
     }
@@ -120,10 +120,10 @@ fn execute_scan_parallel<D: HostIoDriver>(
                             ScanWorkerProgress::Batch(arr) => local_batches.push(arr),
                             ScanWorkerProgress::Done => break,
                             ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => {
-                                let _ = drv_ref.drive_sync(sched_ref, 32);
+                                let _ = drv_ref.drive_sync(sched_ref, 32)?;
                             }
                         }
-                        let _ = drv_ref.drive_sync(sched_ref, 32);
+                        let _ = drv_ref.drive_sync(sched_ref, 32)?;
                     }
                     Ok(local_batches)
                 }),
@@ -808,7 +808,7 @@ fn duckdb_v152_zero_io_zone_pruning_projection_and_aggregate_folding() -> Vortex
             ScanWorkerProgress::Batch(_)
             | ScanWorkerProgress::Yield
             | ScanWorkerProgress::Blocked(_) => {
-                let _ = mem_drv.drive_sync(&sched, 32);
+                let _ = mem_drv.drive_sync(&sched, 32)?;
             }
         }
     }
@@ -1554,7 +1554,7 @@ fn duckdb_v152_s3_coalesced_open_and_lazy_row_groups_deferred_metadata() -> Vort
             ScanWorkerProgress::Batch(_)
             | ScanWorkerProgress::Yield
             | ScanWorkerProgress::Blocked(_) => {
-                let _ = lazy_drv.drive_sync(&lazy_sched, 32);
+                let _ = lazy_drv.drive_sync(&lazy_sched, 32)?;
             }
         }
     }
@@ -1714,7 +1714,7 @@ fn duckdb_v152_s3_coalesced_open_and_lazy_row_groups_deferred_metadata() -> Vort
             ScanWorkerProgress::Batch(_)
             | ScanWorkerProgress::Yield
             | ScanWorkerProgress::Blocked(_) => {
-                let _ = tbl_drv.drive_sync(&tbl_sched, 32);
+                let _ = tbl_drv.drive_sync(&tbl_sched, 32)?;
             }
         }
     }
@@ -1765,7 +1765,7 @@ fn duckdb_v152_s3_coalesced_open_and_lazy_row_groups_deferred_metadata() -> Vort
             ScanWorkerProgress::Batch(_)
             | ScanWorkerProgress::Yield
             | ScanWorkerProgress::Blocked(_) => {
-                let _ = tbl_drv.drive_sync(&tbl_sched, 32);
+                let _ = tbl_drv.drive_sync(&tbl_sched, 32)?;
             }
         }
     }
@@ -1858,7 +1858,7 @@ fn duckdb_v152_s3_coalesced_open_and_lazy_row_groups_deferred_metadata() -> Vort
             ScanWorkerProgress::Batch(_)
             | ScanWorkerProgress::Yield
             | ScanWorkerProgress::Blocked(_) => {
-                let _ = sf_drv.drive_sync(&sf_sched, 32);
+                let _ = sf_drv.drive_sync(&sf_sched, 32)?;
             }
         }
     }
@@ -1954,7 +1954,7 @@ fn duckdb_v152_sorted_probe_include_and_exclude_skips_90pct_row_groups_exact_par
                 SortedProbeProgress::Batch(b) => out.push(b),
                 SortedProbeProgress::Yield => {}
                 SortedProbeProgress::Blocked(_) => {
-                    let _ = drv.drive_sync(&sched, 64);
+                    let _ = drv.drive_sync(&sched, 64)?;
                 }
                 SortedProbeProgress::NeedInput => {
                     vortex_bail!("requested more keys after finish_input")
@@ -2161,7 +2161,7 @@ fn duckdb_v152_sorted_probe_include_and_exclude_skips_90pct_row_groups_exact_par
             }
             SortedProbeProgress::Yield => {}
             SortedProbeProgress::Blocked(_) => {
-                let _ = drv.drive_sync(&sched, 64);
+                let _ = drv.drive_sync(&sched, 64)?;
             }
             SortedProbeProgress::NeedInput => {
                 vortex_bail!("requested more keys after finish_input")
@@ -2266,7 +2266,7 @@ fn duckdb_v152_random_probe_row_ids_and_keys_with_pinned_s3fifo_cache_parity() -
             RandomProbeProgress::Batch(b) => break b,
             RandomProbeProgress::Yield => {}
             RandomProbeProgress::Blocked(_) => {
-                let _ = drv.drive_sync(&sched, 64);
+                let _ = drv.drive_sync(&sched, 64)?;
             }
             RandomProbeProgress::NeedInput | RandomProbeProgress::Done => {
                 vortex_bail!("Unexpected RandomProbe termination before Wave 1 batch")
@@ -2345,7 +2345,7 @@ fn duckdb_v152_random_probe_row_ids_and_keys_with_pinned_s3fifo_cache_parity() -
             RandomProbeProgress::Batch(b) => break b,
             RandomProbeProgress::Yield => {}
             RandomProbeProgress::Blocked(_) => {
-                let _ = drv.drive_sync(&sched, 64);
+                let _ = drv.drive_sync(&sched, 64)?;
             }
             RandomProbeProgress::NeedInput | RandomProbeProgress::Done => {
                 vortex_bail!("Expected Wave 2 batch")
@@ -2413,7 +2413,7 @@ fn duckdb_v152_random_probe_row_ids_and_keys_with_pinned_s3fifo_cache_parity() -
             RandomProbeProgress::Batch(b) => break b,
             RandomProbeProgress::Yield => {}
             RandomProbeProgress::Blocked(_) => {
-                let _ = drv.drive_sync(&sched, 64);
+                let _ = drv.drive_sync(&sched, 64)?;
             }
             RandomProbeProgress::NeedInput | RandomProbeProgress::Done => {
                 vortex_bail!("Expected KeySchema batch")
@@ -2506,7 +2506,7 @@ fn materialize_passthrough_range(
             ScanWorkerProgress::Batch(arr) => all_rows.extend(decode_merge_test_rows(&arr, ctx)?),
             ScanWorkerProgress::Yield => {}
             ScanWorkerProgress::Blocked(_) => {
-                let _ = drv.drive_sync(sched, 64);
+                let _ = drv.drive_sync(sched, 64)?;
             }
             ScanWorkerProgress::Done => break,
         }
@@ -2766,7 +2766,7 @@ fn duckdb_v152_three_way_merge_passthrough_keepall_lww_combine_and_vortex_mixed_
                 }
                 MergeProgress::Yield => {}
                 MergeProgress::Blocked(_) => {
-                    let _ = drv.drive_sync(&sched, 64);
+                    let _ = drv.drive_sync(&sched, 64)?;
                 }
                 MergeProgress::Done => break,
             }
@@ -2910,7 +2910,7 @@ fn duckdb_v152_three_way_merge_passthrough_keepall_lww_combine_and_vortex_mixed_
                 }
                 MergeProgress::Yield => {}
                 MergeProgress::Blocked(_) => {
-                    let _ = drv.drive_sync(&sched, 64);
+                    let _ = drv.drive_sync(&sched, 64)?;
                 }
                 MergeProgress::Done => break,
             }

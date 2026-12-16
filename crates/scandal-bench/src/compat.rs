@@ -95,7 +95,7 @@ impl RecordBatchStream {
         _workers: usize,
         io_driver: Arc<dyn HostIoDriver>,
     ) -> VortexResult<Self> {
-        let pump = SharedIoPump::new(Arc::clone(scan.scheduler()), io_driver);
+        let pump = SharedIoPump::try_new(Arc::clone(scan.scheduler()), io_driver)?;
         Ok(Self {
             inner: PartitionStream::try_new(scan, pump)?,
         })

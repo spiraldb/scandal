@@ -86,8 +86,8 @@ impl Fixture {
         })
     }
 
-    fn drive(&self, limit: usize) {
-        if self.driver.drive_sync(&self.scheduler, limit) > 0 {
+    fn drive(&self, limit: usize) -> VortexResult<()> {
+        if self.driver.drive_sync(&self.scheduler, limit)? > 0 {
             self.waves.set(self.waves.get() + 1);
             // One round trip per nonempty submission, before the driver
             // can poll its completions or issue dependent requests.
@@ -95,6 +95,7 @@ impl Fixture {
                 thread::sleep(self.delay);
             }
         }
+        Ok(())
     }
 
     /// Polls `fut`, pumping the in-memory driver until it completes.
@@ -108,7 +109,7 @@ impl Fixture {
             if let Poll::Ready(res) = fut.as_mut().poll(&mut cx) {
                 return res;
             }
-            self.drive(64);
+            self.drive(64)?;
         }
         vortex_bail!("I/O did not complete")
     }
@@ -196,7 +197,7 @@ impl Fixture {
                 ScanWorkerProgress::Done => break,
                 ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => {}
             }
-            self.drive(32);
+            self.drive(32)?;
         }
         let mut ctx = session.create_execution_ctx();
         let mut rows = Vec::new();

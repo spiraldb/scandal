@@ -274,8 +274,12 @@ impl HostIoDriver for MockDeviceIoDriver {
         })
     }
 
-    fn drive_sync(&self, _scheduler: &IoScheduler, _max_batch: usize) -> usize {
-        0
+    fn drive_sync(
+        &self,
+        _scheduler: &IoScheduler,
+        _max_batch: usize,
+    ) -> vortex_error::VortexResult<usize> {
+        Ok(0)
     }
 }
 

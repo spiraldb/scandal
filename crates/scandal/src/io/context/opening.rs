@@ -244,7 +244,7 @@ mod tests {
                 FetchPriority::Pioneer,
             );
             assert_eq!(scheduler.resource_snapshot().queued_logical_reads, 1);
-            assert_eq!(driver.drive_sync(&scheduler, 1), 1);
+            assert_eq!(driver.drive_sync(&scheduler, 1)?, 1);
             assert_eq!(
                 required
                     .wait()

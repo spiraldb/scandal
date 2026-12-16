@@ -36,10 +36,11 @@ async fn host_batch_target_cannot_join_distinct_ordered_segments() -> vortex_err
         Scan::builder(plan, request, ScanOrder::RowOrdered)?
             .start_segmented_output([3, 2, 4].into_iter())?,
     );
-    let pump = SharedIoPump::new(
+    let pump = SharedIoPump::try_new(
         Arc::clone(scan.scheduler()),
         Arc::new(StalledFirstRead::default()),
-    );
+    )
+    .expect("compatible scheduler");
     let mut stream = ScanArrayStream::try_new(scan, pump)?.with_target_batch_rows(1024);
     let mut sizes = Vec::new();
     while let Some(array) = stream.next().await {
@@ -69,7 +70,11 @@ impl HostIoDriver for StalledFirstRead {
         })
     }
 
-    fn drive_sync(&self, _scheduler: &IoScheduler, _max_batch: usize) -> usize {
+    fn drive_sync(
+        &self,
+        _scheduler: &IoScheduler,
+        _max_batch: usize,
+    ) -> vortex_error::VortexResult<usize> {
         unreachable!()
     }
 }
@@ -79,10 +84,11 @@ async fn clean_stream_completion_releases_announcements_while_scan_and_lease_sur
     let scheduler = Arc::new(IoScheduler::new(IoLimits::new(64, 1), None));
     let object = scheduler.register(ObjectSpec::nvme("announced", Some(128)));
     let driver = Arc::new(StalledFirstRead::default());
-    let pump = SharedIoPump::new(
+    let pump = SharedIoPump::try_new(
         Arc::clone(&scheduler),
         Arc::<StalledFirstRead>::clone(&driver),
-    );
+    )
+    .expect("compatible scheduler");
     let scan = Arc::new(
         Scan::open_with_scheduler(
             scandal::plan::ConstantLeaf::null(DType::Null, 10).into_plan(),
@@ -153,7 +159,7 @@ fn last_unstarted_consumer_releases_scan_announcements_without_a_pump() {
     let obj = sched.register(ObjectSpec::nvme("lease_test.vortex", Some(64 * 1024)));
     // Outside a Tokio runtime the pump runs on the shared fallback executor.
     let driver = Arc::new(ObjectStoreDriver::new(Arc::new(InMemory::new()), None));
-    let pump = SharedIoPump::new(Arc::clone(&sched), driver);
+    let pump = SharedIoPump::try_new(Arc::clone(&sched), driver).expect("compatible scheduler");
 
     let plan = scandal::plan::ConstantLeaf::null(DType::Null, 100).into_plan();
     let request = scandal::operator::scan::ScanRequest::new(
@@ -229,18 +235,21 @@ async fn rejected_hosts_leave_the_scan_available_to_the_right_pump()
         )
         .is_err()
     );
-    let wrong = SharedIoPump::new(
+    let wrong = SharedIoPump::try_new(
         Arc::new(IoScheduler::new(IoLimits::default(), None)),
         Arc::<ObjectStoreDriver>::clone(&driver),
-    );
+    )
+    .expect("compatible scheduler");
     assert!(ScanArrayStream::try_new(Arc::clone(&scan), Arc::clone(&wrong)).is_err());
-    let closed = SharedIoPump::new(
+    let closed = SharedIoPump::try_new(
         Arc::clone(scan.scheduler()),
         Arc::<ObjectStoreDriver>::clone(&driver),
-    );
+    )
+    .expect("compatible scheduler");
     closed.shutdown();
     assert!(ScanArrayStream::try_new(Arc::clone(&scan), Arc::clone(&closed)).is_err());
-    let pump = SharedIoPump::new(Arc::clone(scan.scheduler()), driver);
+    let pump =
+        SharedIoPump::try_new(Arc::clone(scan.scheduler()), driver).expect("compatible scheduler");
     // Even an unpolled invalid aggregate future must not reserve a consumer.
     drop(pump.drive_aggregate(Arc::clone(&scan)));
     assert!(pump.drive_aggregate(Arc::clone(&scan)).await.is_err());

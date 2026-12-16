@@ -61,7 +61,10 @@ pub extern "C" fn scandal_table_split(
             })? {
                 SplitterProgress::Done(splits) => break splits,
                 SplitterProgress::Blocked(waiter) => {
-                    let completed = tbl.io_driver.drive_sync(&scheduler, 64);
+                    let completed = tbl
+                        .io_driver
+                        .drive_sync(&scheduler, 64)
+                        .map_err(|e| (ScandalStatus::Io, e.to_string()))?;
                     if completed == 0 && !waiter.has_advanced() {
                         return Err((
                             ScandalStatus::Internal,

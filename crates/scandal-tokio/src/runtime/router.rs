@@ -15,7 +15,7 @@ use object_store::path::Path as ObjectPath;
 use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
 use tokio::runtime::Handle as TokioHandle;
-use vortex_error::{SharedVortexResult, vortex_err};
+use vortex_error::{SharedVortexResult, VortexResult, vortex_err};
 
 use crate::ObjectStoreDriver;
 use crate::object_store_driver::DiscoveryReceipt;
@@ -75,7 +75,7 @@ pub struct RuntimeIoRouter {
     routes: RwLock<RouteTable>,
     pub(super) block_cache: Option<BlockCacheSlot>,
     pub(super) kv_cache: Option<KvCacheSlot>,
-    pub(super) scheduler: Weak<IoScheduler>,
+    pub(super) scheduler: Option<Weak<IoScheduler>>,
     async_route_count: AtomicUsize,
 }
 
@@ -106,13 +106,13 @@ impl RuntimeIoRouter {
     /// Creates a `RuntimeIoRouter` with an optional `(block_cache, block_size_bytes)`.
     #[must_use]
     pub fn with_block_cache(block_cache: Option<(Arc<RuntimeBlockCache>, usize)>) -> Self {
-        Self::with_caches(block_cache, None, Weak::new())
+        Self::with_caches(block_cache, None, None)
     }
 
     pub(super) fn with_caches(
         block_cache: Option<(Arc<RuntimeBlockCache>, usize)>,
         kv_cache: Option<(Arc<ScanKvCache>, usize)>,
-        scheduler: Weak<IoScheduler>,
+        owner: Option<&Arc<IoScheduler>>,
     ) -> Self {
         let normalized_bc = block_cache.and_then(|(cache, blk)| {
             if cache.is_disabled() {
@@ -129,19 +129,23 @@ impl RuntimeIoRouter {
             (kv, eff_blk)
         });
         Self {
-            local_driver: Arc::new(LocalFileDriver::new()),
-            memory_driver: Arc::new(MemoryObjectDriver::new()),
+            local_driver: Arc::new(
+                owner.map_or_else(LocalFileDriver::new, LocalFileDriver::for_scheduler),
+            ),
+            memory_driver: Arc::new(
+                owner.map_or_else(MemoryObjectDriver::new, MemoryObjectDriver::for_scheduler),
+            ),
             store_drivers: RwLock::new(FxHashMap::default()),
             routes: RwLock::new(RouteTable::default()),
             block_cache: normalized_bc,
             kv_cache: normalized_kv,
-            scheduler,
+            scheduler: owner.map(Arc::downgrade),
             async_route_count: AtomicUsize::new(0),
         }
     }
 
     pub(super) fn resolve_object_rtt_ns(&self, pr: &PhysicalRead) -> u64 {
-        if let Some(sched) = self.scheduler.upgrade()
+        if let Some(sched) = self.scheduler.as_ref().and_then(Weak::upgrade)
             && let Some(p) = sched.latency_profile(pr.object)
             && p.rtt_ns > 0
         {
@@ -178,7 +182,8 @@ impl RuntimeIoRouter {
         &self.memory_driver
     }
 
-    fn insert_route(
+    // Callers must validate a custom driver before installing it.
+    pub(super) fn insert_route(
         &self,
         id: ObjectId,
         driver: Arc<dyn HostIoDriver>,
@@ -252,9 +257,28 @@ impl RuntimeIoRouter {
         true
     }
 
+    /// Validate the child before changing either the scheduler or the route.
+    /// Routers dispatch by the same object ID and cannot be leaf transports.
+    pub(super) fn validate_route(&self, driver: &dyn HostIoDriver) -> VortexResult<()> {
+        if driver.type_id() == std::any::TypeId::of::<Self>() {
+            return Err(vortex_err!("an I/O router cannot be a child transport"));
+        }
+        if let Some(owner) = self.scheduler_owner() {
+            let scheduler = owner
+                .upgrade()
+                .ok_or_else(|| vortex_err!("I/O router scheduler expired"))?;
+            driver.validate_scheduler(&scheduler)?;
+        } else if driver.scheduler_owner().is_some() {
+            return Err(vortex_err!(
+                "standalone router cannot own a scheduler-bound driver"
+            ));
+        }
+        Ok(())
+    }
+
     /// Registers a custom [`HostIoDriver`] for `id`.
-    pub fn register_driver(&self, id: ObjectId, driver: Arc<dyn HostIoDriver>) {
-        self.register_driver_with_size(id, driver, None);
+    pub fn register_driver(&self, id: ObjectId, driver: Arc<dyn HostIoDriver>) -> VortexResult<()> {
+        self.register_driver_with_size(id, driver, None)
     }
 
     /// Registers a custom [`HostIoDriver`] for `id` with optional `known_size` for block caching.
@@ -263,8 +287,10 @@ impl RuntimeIoRouter {
         id: ObjectId,
         driver: Arc<dyn HostIoDriver>,
         known_size: Option<u64>,
-    ) {
+    ) -> VortexResult<()> {
+        self.validate_route(driver.as_ref())?;
         self.insert_route(id, driver, known_size, true);
+        Ok(())
     }
 
     /// Opens a local file on the shared `pread` [`LocalFileDriver`] and binds it to `id`.
@@ -360,6 +386,10 @@ impl RuntimeIoRouter {
 }
 
 impl HostIoDriver for RuntimeIoRouter {
+    fn scheduler_owner(&self) -> Option<&Weak<IoScheduler>> {
+        self.scheduler.as_ref()
+    }
+
     fn is_synchronous(&self) -> bool {
         self.async_route_count.load(Ordering::Acquire) == 0
     }
@@ -414,6 +444,11 @@ impl HostIoDriver for RuntimeIoRouter {
         pr: PhysicalRead,
         scheduler: Option<&'a IoScheduler>,
     ) -> BoxFuture<'a, SharedVortexResult<PhysicalReadResult>> {
+        if let Some(scheduler) = scheduler
+            && let Err(error) = self.validate_scheduler(scheduler)
+        {
+            return Box::pin(async move { Err(Arc::new(error)) });
+        }
         let obj = pr.object;
         let Some(RegisteredRoute {
             driver: drv, meta, ..

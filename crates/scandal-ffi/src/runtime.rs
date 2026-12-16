@@ -92,7 +92,8 @@ impl ScandalRuntime {
             );
             let lease = self
                 .inner
-                .register_custom_object_leased(spec, Arc::clone(cb) as Arc<dyn HostIoDriver>);
+                .register_custom_object_leased(spec, Arc::clone(cb) as Arc<dyn HostIoDriver>)
+                .map_err(|e| (ScandalStatus::Io, e.to_string()))?;
             let id = lease.id();
             cb.register_path(id, path)?;
             let size = cb.file_size(id)?;

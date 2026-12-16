@@ -231,13 +231,14 @@ impl ScanRuntimeBuilder {
         let io_router = Arc::new(RuntimeIoRouter::with_caches(
             block_cache_pair.clone(),
             kv_router_pair,
-            Arc::downgrade(&scheduler),
+            Some(&scheduler),
         ));
         let pump = SharedIoPump::with_executor(
             Arc::clone(&scheduler),
             Arc::clone(&io_router) as Arc<dyn HostIoDriver>,
             self.tokio_handle,
-        );
+        )
+        .unwrap_or_else(|_| unreachable!("router created for this scheduler"));
 
         let (block_cache, block_size_bytes) = match block_cache_pair {
             Some((c, b)) => (Some(c), Some(b)),
