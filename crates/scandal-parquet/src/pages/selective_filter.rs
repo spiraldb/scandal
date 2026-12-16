@@ -218,7 +218,10 @@ pub(crate) fn try_eval_filter_on_chunk(
     predicate: &BoundExpression,
     slices: &[(Range<u64>, Bytes)],
 ) -> Option<VortexResult<RowSet>> {
-    if col_descr.max_rep_level() != 0 || col_descr.max_def_level() > 1 {
+    if col_descr.max_rep_level() != 0
+        || col_descr.max_def_level() > 1
+        || col_meta.dictionary_page_offset().is_some()
+    {
         return None;
     }
     let phys_type = col_descr.physical_type();
@@ -255,6 +258,9 @@ pub(crate) fn try_eval_filter_on_chunk(
                 overlapping_locs.push(loc.clone());
                 overlapping_starts.push(page_start);
             }
+        }
+        if overlapping_locs.is_empty() {
+            return Some(Ok(RowSet::empty()));
         }
         let mut stream = match PageStream::try_new(reader, col_meta, rg_rows, Some(overlapping_locs))
         {
@@ -310,8 +316,11 @@ pub(crate) fn try_eval_filter_on_chunk(
             Ok(p) => p,
             Err(e) => return Some(Err(e)),
         } {
+            if peek.is_dictionary {
+                return None;
+            }
             let page_start = rg_row_cursor;
-            let page_end = page_start + peek.num_values as u64;
+            let page_end = page_start + peek.num_rows;
             rg_row_cursor = page_end;
 
             if !rg_runs
