@@ -6,7 +6,7 @@
 use vortex_array::arrays::{Primitive, PrimitiveArray};
 use vortex_array::dtype::PType;
 use vortex_array::{ArrayRef, ExecutionCtx};
-use vortex_buffer::{BitBuffer, Buffer, BufferMut};
+use vortex_buffer::{BitBuffer, BufferMut};
 use vortex_error::VortexResult;
 use vortex_mask::Mask;
 
@@ -25,12 +25,9 @@ pub fn eval_codes_mask(
     if val_mask.is_empty() {
         return Ok(Mask::new_false(len));
     }
-    let val_buf = match val_mask {
-        Mask::AllFalse(_) => return Ok(Mask::new_false(len)),
-        Mask::AllTrue(_) => return codes.validity()?.execute_mask(len, exec_ctx),
-        Mask::Values(v) => v.bit_buffer(),
-    };
-    let val_len = val_mask.len();
+    if matches!(val_mask, Mask::AllFalse(_)) {
+        return Ok(Mask::new_false(len));
+    }
 
     let prim_owned;
     let prim = match codes.as_opt::<Primitive>() {
@@ -47,34 +44,14 @@ pub fn eval_codes_mask(
     }
 
     let out_buf = match prim.ptype() {
-        PType::U8 => eval_u8_codes(prim.as_slice::<u8>(), val_buf, val_len),
-        PType::U16 => eval_u16_codes(prim.as_slice::<u16>(), val_buf, val_len),
-        PType::U32 => eval_u32_codes(prim.as_slice::<u32>(), val_buf, val_len),
-        PType::U64 => eval_u64_codes(prim.as_slice::<u64>(), val_buf, val_len),
-        PType::I8 => eval_signed_codes(
-            prim.as_slice::<i8>(),
-            |c| usize::try_from(c).ok(),
-            val_buf,
-            val_len,
-        ),
-        PType::I16 => eval_signed_codes(
-            prim.as_slice::<i16>(),
-            |c| usize::try_from(c).ok(),
-            val_buf,
-            val_len,
-        ),
-        PType::I32 => eval_signed_codes(
-            prim.as_slice::<i32>(),
-            |c| usize::try_from(c).ok(),
-            val_buf,
-            val_len,
-        ),
-        PType::I64 => eval_signed_codes(
-            prim.as_slice::<i64>(),
-            |c| usize::try_from(c).ok(),
-            val_buf,
-            val_len,
-        ),
+        PType::U8 => eval_indices(prim.as_slice::<u8>(), val_mask),
+        PType::U16 => eval_indices(prim.as_slice::<u16>(), val_mask),
+        PType::U32 => eval_indices(prim.as_slice::<u32>(), val_mask),
+        PType::U64 => eval_indices(prim.as_slice::<u64>(), val_mask),
+        PType::I8 => eval_indices(prim.as_slice::<i8>(), val_mask),
+        PType::I16 => eval_indices(prim.as_slice::<i16>(), val_mask),
+        PType::I32 => eval_indices(prim.as_slice::<i32>(), val_mask),
+        PType::I64 => eval_indices(prim.as_slice::<i64>(), val_mask),
         _ => {
             return Err(vortex_error::vortex_err!(
                 "unsupported dict code ptype: {}",
@@ -82,7 +59,6 @@ pub fn eval_codes_mask(
             ));
         }
     };
-
     match validity_mask {
         Mask::AllTrue(_) => Ok(Mask::from_buffer(out_buf)),
         Mask::Values(v) => Ok(Mask::from_buffer(&out_buf & v.bit_buffer())),
@@ -148,123 +124,47 @@ fn eval_unsigned_codes<T: Copy>(
     let num_words = len.div_ceil(64);
     let mut words = BufferMut::<u64>::with_capacity(num_words);
 
-    if val_len <= 256 {
-        let mut lut = [0u8; 256];
-        for (i, slot) in lut.iter_mut().take(val_len).enumerate() {
-            *slot = u8::from(val_bits.value(i));
-        }
-        let (chunks, rem) = codes.as_chunks::<64>();
-        for chunk in chunks {
-            let mut w = 0u64;
-            for g in 0..8 {
-                let base = g * 8;
-                let mut byte = 0u64;
-                for b in 0..8 {
-                    let idx = to_idx(&chunk[base + b]);
-                    let bit = if idx < 256 { u64::from(lut[idx]) } else { 0 };
-                    byte |= bit << b;
-                }
-                w |= byte << base;
+    #[inline(always)]
+    fn gather<T>(
+        codes: &[T],
+        words: &mut BufferMut<u64>,
+        to_idx: impl Fn(&T) -> usize,
+        lookup: impl Fn(usize) -> bool,
+    ) {
+        for chunk in codes.chunks(64) {
+            let mut word = 0u64;
+            for (i, code) in chunk.iter().enumerate() {
+                word |= u64::from(lookup(to_idx(code))) << i;
             }
-            words.push(w);
-        }
-        if !rem.is_empty() {
-            let mut w = 0u64;
-            for (bit_idx, code) in rem.iter().enumerate() {
-                let idx = to_idx(code);
-                if idx < 256 {
-                    w |= u64::from(lut[idx]) << bit_idx;
-                }
-            }
-            words.push(w);
-        }
-    } else {
-        let lut_words_len = val_len.div_ceil(64);
-        let mut lut_words = vec![0u64; lut_words_len];
-        for (word_idx, word) in lut_words.iter_mut().enumerate() {
-            let base = word_idx * 64;
-            let end = (base + 64).min(val_len);
-            let mut w = 0u64;
-            for i in base..end {
-                if val_bits.value(i) {
-                    w |= 1u64 << (i - base);
-                }
-            }
-            *word = w;
-        }
-        let (chunks, rem) = codes.as_chunks::<64>();
-        for chunk in chunks {
-            let mut w = 0u64;
-            for g in 0..8 {
-                let base = g * 8;
-                let mut byte = 0u64;
-                for b in 0..8 {
-                    let idx = to_idx(&chunk[base + b]);
-                    let bit = if idx < val_len {
-                        (lut_words[idx >> 6] >> (idx & 63)) & 1
-                    } else {
-                        0
-                    };
-                    byte |= bit << b;
-                }
-                w |= byte << base;
-            }
-            words.push(w);
-        }
-        if !rem.is_empty() {
-            let mut w = 0u64;
-            for (bit_idx, code) in rem.iter().enumerate() {
-                let idx = to_idx(code);
-                if idx < val_len {
-                    w |= ((lut_words[idx >> 6] >> (idx & 63)) & 1) << bit_idx;
-                }
-            }
-            words.push(w);
+            words.push(word);
         }
     }
-
+    if val_len <= 64 {
+        let lut = pack_lut_u64(val_bits, val_len);
+        gather(codes, &mut words, to_idx, |i| i < 64 && (lut >> i) & 1 != 0);
+    } else if val_len <= 256 {
+        let mut lut = [false; 256];
+        for (idx, slot) in lut.iter_mut().take(val_len).enumerate() {
+            *slot = val_bits.value(idx);
+        }
+        gather(codes, &mut words, to_idx, |i| {
+            lut.get(i).copied().unwrap_or(false)
+        });
+    } else {
+        gather(codes, &mut words, to_idx, |i| {
+            i < val_len && val_bits.value(i)
+        });
+    }
     BitBuffer::new(words.freeze().into_byte_buffer(), len)
 }
 
-fn eval_signed_codes<T: Copy>(
-    codes: &[T],
-    to_idx: impl Fn(T) -> Option<usize>,
-    val_bits: &BitBuffer,
-    val_len: usize,
-) -> BitBuffer {
-    let len = codes.len();
-    let num_words = len.div_ceil(64);
-    let mut words = vec![0u64; num_words];
-
-    if val_len <= 64 {
-        let lut = pack_lut_u64(val_bits, val_len);
-        for (word_idx, chunk) in codes.chunks(64).enumerate() {
-            let mut w = 0u64;
-            for (bit_idx, &code) in chunk.iter().enumerate() {
-                if let Some(idx) = to_idx(code)
-                    && idx < val_len
-                {
-                    w |= ((lut >> idx) & 1) << bit_idx;
-                }
-            }
-            words[word_idx] = w;
-        }
-    } else {
-        for (word_idx, chunk) in codes.chunks(64).enumerate() {
-            let mut w = 0u64;
-            for (bit_idx, &code) in chunk.iter().enumerate() {
-                if let Some(idx) = to_idx(code)
-                    && idx < val_len
-                    && val_bits.value(idx)
-                {
-                    w |= 1u64 << bit_idx;
-                }
-            }
-            words[word_idx] = w;
-        }
+fn eval_indices<T: Copy + TryInto<usize>>(codes: &[T], mask: &Mask) -> BitBuffer {
+    let index = |code: &T| (*code).try_into().unwrap_or(usize::MAX);
+    match mask {
+        Mask::AllTrue(n) => BitBuffer::from_iter(codes.iter().map(|c| index(c) < *n)),
+        Mask::AllFalse(_) => BitBuffer::new_unset(codes.len()),
+        Mask::Values(v) => eval_unsigned_codes(codes, index, v.bit_buffer(), mask.len()),
     }
-
-    BitBuffer::new(Buffer::from(words).into_byte_buffer(), len)
 }
 
 #[cfg(test)]
@@ -300,6 +200,22 @@ mod tests {
                 None => false,
             })
             .collect()
+    }
+
+    #[test]
+    fn invalid_codes_never_match_including_all_true_dictionary() -> VortexResult<()> {
+        let mut ctx = ExecutionCtx::new(VortexSession::empty());
+        for n in [1i32, 64, 65, 256, 257] {
+            let codes =
+                PrimitiveArray::new(Buffer::from(vec![-1, 0, n - 1, n]), Validity::NonNullable)
+                    .into_array();
+            let result = eval_codes_mask(&codes, &Mask::new_true(n as usize), &mut ctx)?;
+            assert_eq!(
+                result.to_bit_buffer().set_indices().collect::<Vec<_>>(),
+                vec![1, 2]
+            );
+        }
+        Ok(())
     }
 
     #[test]

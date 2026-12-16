@@ -39,6 +39,14 @@ impl RowSet {
             {
                 return RowSet::bounded_mask(range.start, mask.clone());
             }
+            RowSet(RowSetRepr::Indices(ids)) if ids.len() == mask.len() => {
+                return RowSet::from_sorted_unique_indices(
+                    mask.to_bit_buffer()
+                        .set_indices()
+                        .map(|pos| ids[pos])
+                        .collect(),
+                );
+            }
             RowSet(RowSetRepr::Bitmap { base, mask: prev }) if prev.true_count() == mask.len() => {
                 return RowSet::bounded_mask(*base, prev.intersect_by_rank(mask));
             }

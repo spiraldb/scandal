@@ -18,46 +18,57 @@ impl CompressedProbe {
     ) -> VortexResult<Vec<Range<u64>>> {
         let mut runs = Vec::new();
         let mut start = range.start;
-        for key in keys {
+        for (i, key) in keys.iter().enumerate() {
+            if i > 0 && keys[i - 1] == *key {
+                continue;
+            }
             let mut compare = |row| -> VortexResult<Ordering> {
                 let value = T::from_scalar(&point(row)?)
                     .ok_or_else(|| vortex_err!("unexpected null or invalid sparse probe value"))?;
                 Ok(order.cmp_ord(&value, key))
             };
-            let mut end = range.end;
-            let mut hit = false;
-            while start < end {
-                let mid = start + (end - start) / 2;
-                match compare(mid)? {
-                    Ordering::Less => start = mid + 1,
-                    ord => {
-                        hit = ord == Ordering::Equal;
-                        end = mid;
-                    }
-                }
+            start = gallop(start, range.end, |row| Ok(compare(row)? == Ordering::Less))?;
+            if start >= range.end {
+                break;
             }
-            if !hit {
+            if compare(start)? != Ordering::Equal {
                 continue;
             }
-            // A single successor read suffices for a unique key.
             let first = start;
-            start += 1;
-            if start < range.end && compare(start)? == Ordering::Equal {
-                start += 1;
-                end = range.end;
-                while start < end {
-                    let mid = start + (end - start) / 2;
-                    if compare(mid)? == Ordering::Equal {
-                        start = mid + 1;
-                    } else {
-                        end = mid;
-                    }
-                }
-            }
+            start = gallop(first + 1, range.end, |row| {
+                Ok(compare(row)? == Ordering::Equal)
+            })?;
             runs.push(first..start);
         }
         Ok(runs)
     }
+}
+
+/// Bound point reads by the distance to the next key, including duplicate runs.
+fn gallop(
+    mut lo: u64,
+    mut hi: u64,
+    mut before: impl FnMut(u64) -> VortexResult<bool>,
+) -> VortexResult<u64> {
+    let mut step = 1u64;
+    while lo < hi {
+        let probe = lo.saturating_add(step - 1).min(hi - 1);
+        if !before(probe)? {
+            hi = probe;
+            break;
+        }
+        lo = probe + 1;
+        step = step.saturating_mul(2);
+    }
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if before(mid)? {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    Ok(lo)
 }
 
 #[cfg(test)]
@@ -73,6 +84,14 @@ mod tests {
                 order.direction = SortDirection::Descending;
             }
             let sign = if descending { -1i64 } else { 1 };
+            let empty = std::ops::Range { start: 10, end: 5 };
+            assert!(
+                CompressedProbe::probe_sparse_ord(empty, &[1_i64], order, |_| unreachable!(
+                    "empty range"
+                ))
+                .unwrap()
+                .is_empty()
+            );
             let mut reads = 0;
             let keys = [-1, 0, 17, 17, 40959, 40960].map(|k| k * sign);
             let runs = CompressedProbe::probe_sparse_ord(100..122980, &keys, order, |row| {
