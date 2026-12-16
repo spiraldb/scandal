@@ -127,7 +127,10 @@ impl ReadyStripes {
         query_priority: QueryPriority,
     ) {
         let old = *position;
-        if attempted.is_none() && old.map(Position::eligibility) == next {
+        if attempted.is_none()
+            && old.map(Position::eligibility) == next
+            && old.is_some_and(|p| p.priority[Pass::Ordinary as usize] <= query_priority)
+        {
             return;
         }
         let mut schedule = self.schedule.lock();

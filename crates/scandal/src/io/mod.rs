@@ -20,6 +20,7 @@ pub use scope::{IoScope, ObjectBinding, ScopeId};
 pub use session::{IoSession, SessionId};
 pub use types::{
     ByteRead, CoalesceConfig, DeviceId, DispatchPriority, FetchPriority, IoIntent, IoLimits,
+    QueryPriority,
     IoRequest, IoRequestId, IoResponse, MemoryPlacement, PhysicalRead, PhysicalReadId,
     PhysicalReadResult, ReadHint, ReadTarget,
 };

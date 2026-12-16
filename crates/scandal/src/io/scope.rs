@@ -249,6 +249,7 @@ impl IoScope {
         let mut child = self.scheduler.scope();
         child.binding.clone_from(&self.binding);
         child.fetch_policy = self.fetch_policy;
+        child.query_priority = self.query_priority;
         child.format_dispatch.clone_from(&self.format_dispatch);
         child.task_inputs.clone_from(&self.task_inputs);
         if let Some(group) = &self.group {

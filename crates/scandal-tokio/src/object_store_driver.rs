@@ -382,7 +382,13 @@ impl ObjectStoreDriver {
         if pr.priority != scandal::io::DispatchPriority::Pioneer {
             return self.fetch_result(pr, scheduler).await;
         }
-        let delay_ms = policy.min_delay_ms;
+        let delay_ms = scheduler
+            .and_then(|s| s.observed_rtt_ns(pr.object))
+            .map_or(policy.min_delay_ms, |rtt_ns| {
+                policy
+                    .min_delay_ms
+                    .max((rtt_ns / 1_000_000).saturating_mul(policy.rtt_multiplier))
+            });
         let primary = self.fetch_result(pr.clone(), scheduler);
         tokio::pin!(primary);
         let timer = tokio::time::sleep(std::time::Duration::from_millis(delay_ms));
@@ -395,8 +401,8 @@ impl ObjectStoreDriver {
 
         if self
             .hedges_in_flight
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                (n < policy.max_hedges_in_flight).then(|| n + 1)
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < policy.max_hedges_in_flight).then_some(n + 1)
             })
             .is_err()
         {
@@ -414,8 +420,14 @@ impl ObjectStoreDriver {
         tokio::pin!(hedge);
 
         tokio::select! {
-            res = &mut primary => res,
-            res = &mut hedge => res,
+            res = &mut primary => match res {
+                Ok(ok) => Ok(ok),
+                Err(_) => hedge.await,
+            },
+            res = &mut hedge => match res {
+                Ok(ok) => Ok(ok),
+                Err(_) => primary.await,
+            },
         }
     }
 }

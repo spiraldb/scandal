@@ -254,22 +254,6 @@ impl IoScheduler {
         if let Some(pool) = &budget {
             pool.register_cache(&retained_stripes);
         }
-        let (adaptive_concurrency, effective_concurrency_limit) =
-            if let Some(min_c) = limits.adaptive_min_concurrency {
-                let cfg = crate::kernel::adaptive_concurrency::AdaptiveConcurrencyConfig::new(
-                    min_c,
-                    limits.concurrency,
-                );
-                let initial = cfg.initial_concurrency;
-                (
-                    Some(Mutex::new(
-                        crate::kernel::adaptive_concurrency::AdaptiveConcurrencyController::new(cfg),
-                    )),
-                    AtomicUsize::new(initial),
-                )
-            } else {
-                (None, AtomicUsize::new(limits.concurrency))
-            };
         Self {
             limits,
             budget,
@@ -291,9 +275,24 @@ impl IoScheduler {
             drivers: drivers::Drivers::default(),
             orphan_epoch: PaddedU64(AtomicU64::new(0)),
             metadata_cache: Arc::new(crate::io::MetadataCache::new()),
-            adaptive_concurrency,
-            effective_concurrency_limit,
+            adaptive_concurrency: None,
+            effective_concurrency_limit: AtomicUsize::new(limits.concurrency),
         }
+    }
+
+    /// Enables sans-IO AIMD adaptive concurrency bounded within `[min_concurrency, self.limits.concurrency]`.
+    #[must_use]
+    pub fn with_adaptive_concurrency(mut self, min_concurrency: usize) -> Self {
+        let cfg = crate::kernel::adaptive_concurrency::AdaptiveConcurrencyConfig::new(
+            min_concurrency,
+            self.limits.concurrency,
+        );
+        let initial = cfg.initial_concurrency;
+        self.adaptive_concurrency = Some(Mutex::new(
+            crate::kernel::adaptive_concurrency::AdaptiveConcurrencyController::new(cfg),
+        ));
+        self.effective_concurrency_limit = AtomicUsize::new(initial);
+        self
     }
 
     /// Replaces the scheduler's scan-global [`crate::io::MetadataCache`].
@@ -547,6 +546,14 @@ impl IoScheduler {
     #[must_use]
     pub fn effective_concurrency(&self) -> usize {
         self.effective_concurrency_limit.load(Ordering::Relaxed)
+    }
+
+    /// Returns the smoothed EWMA RTT in nanoseconds for `id`, or `None` if unknown or unmeasured.
+    #[inline]
+    #[must_use]
+    pub fn observed_rtt_ns(&self, id: ObjectId) -> Option<u64> {
+        let rtt = self.shard(id)?.latency_rtt_ns.load(Ordering::Relaxed);
+        (rtt > 0).then_some(rtt)
     }
 
     /// Unregisters an `ObjectId` from the scheduler, releasing any retained `Held` buffers,
