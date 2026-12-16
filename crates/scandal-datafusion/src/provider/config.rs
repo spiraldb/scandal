@@ -94,6 +94,14 @@ impl ScandalTableConfig {
         self
     }
 
+    /// Disable for debugging to evaluate computed projections in DataFusion
+    /// while retaining scan column pruning. Enabled by default.
+    #[must_use]
+    pub fn with_projection_pushdown(mut self, enabled: bool) -> Self {
+        self.execution = self.execution.with_projection_pushdown(enabled);
+        self
+    }
+
     #[must_use]
     pub fn with_target_morsel_rows(mut self, rows: u64) -> Self {
         self.execution = self.execution.with_target_morsel_rows(rows);

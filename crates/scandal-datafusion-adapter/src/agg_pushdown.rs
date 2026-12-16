@@ -29,7 +29,7 @@ use datafusion_physical_expr_common::physical_expr::is_volatile;
 use scandal::plan::FieldOrdinal;
 
 use crate::agg_exec::{ScandalAggExec, ScandalAggExpr};
-use crate::exec::ScandalExec;
+use crate::exec::{ScandalExec, ScandalProjectExec};
 use crate::expr::convert_table_expr;
 use crate::group_by_exec::ScandalGroupByExec;
 use crate::optimizer::{downcast_plan, peel_coop, supports_minmax_or_count_col};
@@ -334,7 +334,9 @@ fn extract_scandal_with_proj_exprs(
             }
             return Some((scandal, composed_proj));
         }
-        if let Some(proj) = downcast_plan::<ProjectionExec>(&cur) {
+        if let Some(proj) = downcast_plan::<ProjectionExec>(&cur).or_else(|| {
+            downcast_plan::<ScandalProjectExec>(&cur).map(|exec| exec.projection().as_ref())
+        }) {
             let mut step_exprs = Vec::with_capacity(proj.expr().len());
             for pe in proj.expr() {
                 if is_volatile(&pe.expr) {

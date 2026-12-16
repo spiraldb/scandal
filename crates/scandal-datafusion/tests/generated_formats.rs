@@ -324,7 +324,10 @@ async fn sql(cases: &[Case; 2], path: &Path, format: ScandalFormat, rules: bool)
     let explain = displayable(plan.as_ref()).indent(true).to_string();
     let pushed = explain
         .lines()
-        .filter(|line| line.contains("ScandalExec:") && line.contains(", filters="))
+        .filter(|line| {
+            (line.contains("ScandalExec:") || line.contains("ScandalProjectExec:"))
+                && line.contains(", filters=1")
+        })
         .count();
     assert_eq!(pushed, 2, "{explain}");
     let batches = collect(plan, ctx.task_ctx()).await?;

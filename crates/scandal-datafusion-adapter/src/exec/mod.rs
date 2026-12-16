@@ -52,6 +52,7 @@ use crate::provider::{
 pub mod arrow_stream;
 pub(crate) mod execution;
 mod opened_plan;
+mod project;
 mod shared;
 mod stream;
 #[cfg(test)]
@@ -59,6 +60,7 @@ mod tests;
 mod traversal;
 
 use opened_plan::OpenedPlan;
+pub(crate) use project::ScandalProjectExec;
 pub use shared::ScandalExecTelemetry;
 pub(crate) use shared::{ScanStreams, SharedScanState};
 pub(crate) use stream::reconcile_batch;
@@ -960,8 +962,18 @@ impl ExecutionPlan for ScandalExec {
         }
         // DataFusion remaps aliases and computed expressions above the
         // narrowed scan, removing the projection when it becomes identity.
-        Ok(try_embed_projection(projection, self)?
-            .filter(|plan| plan.schema() == projection.schema()))
+        let narrowed = try_embed_projection(projection, self)?
+            .filter(|plan| plan.schema() == projection.schema());
+        let remaining = match &narrowed {
+            Some(plan) => plan.downcast_ref::<ProjectionExec>(),
+            None => Some(projection),
+        };
+        if let Some(proj) = remaining
+            && let Some(exec) = ScandalProjectExec::try_new(proj)?
+        {
+            return Ok(Some(Arc::new(exec)));
+        }
+        Ok(narrowed)
     }
 
     fn with_fetch(&self, limit: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {

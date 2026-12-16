@@ -23,7 +23,7 @@ use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMerge
 use rustc_hash::FxHashMap;
 use scandal::plan::{FieldMask, FieldPath};
 
-use crate::exec::ScandalExec;
+use crate::exec::{ScandalExec, ScandalProjectExec};
 use crate::optimizer::downcast_plan;
 
 /// Narrows nested `Struct` [`FieldMask`]s on [`ScandalExec`] beneath `ProjectionExec` when SQL
@@ -48,7 +48,14 @@ impl PhysicalOptimizerRule for NestedFieldProjectionRule {
         _config: &ConfigOptions,
     ) -> DFResult<Arc<dyn ExecutionPlan>> {
         let transformed = plan.transform_up(|node| {
-            if let Some(proj) = downcast_plan::<ProjectionExec>(&node) {
+            // A nested mask can avoid reading entire sibling fields. Prefer
+            // it when it can further narrow a computed projection.
+            let candidate: Arc<dyn ExecutionPlan> = match downcast_plan::<ScandalProjectExec>(&node)
+            {
+                Some(exec) => Arc::<ProjectionExec>::clone(exec.projection()),
+                None => Arc::clone(&node),
+            };
+            if let Some(proj) = downcast_plan::<ProjectionExec>(&candidate) {
                 let mut expr_roots: Vec<Arc<dyn PhysicalExpr>> =
                     proj.expr().iter().map(|pe| Arc::clone(&pe.expr)).collect();
                 let Some(new_input) =
@@ -56,7 +63,7 @@ impl PhysicalOptimizerRule for NestedFieldProjectionRule {
                 else {
                     return Ok(Transformed::no(node));
                 };
-                let updated = node.replace_children(
+                let updated = candidate.replace_children(
                     vec![new_input],
                     ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
                 )?;

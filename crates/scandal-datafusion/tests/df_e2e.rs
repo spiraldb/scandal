@@ -426,7 +426,7 @@ async fn sql_parity_vortex_and_parquet() -> VortexResult<()> {
         (ScandalFormat::Vortex, &vx_path),
     ] {
         let cfg = ScandalTableConfig::new().with_segment_budget_bytes(16 * 1024 * 1024);
-        let provider = ScandalTableProvider::try_from_local_path(format, path, cfg)
+        let provider = ScandalTableProvider::try_from_local_path(format, path, cfg.clone())
             .await
             .map_err(|e| vortex_err!("{e}"))?;
 
@@ -450,17 +450,36 @@ async fn sql_parity_vortex_and_parquet() -> VortexResult<()> {
                     .map_err(|e| vortex_err!("{e}"))?,
             )
             .map_err(|e| vortex_err!("{e}"))?;
+        let debug = SessionContext::new_with_config(df_cfg.clone().with_target_partitions(1));
+        let raw = ScandalTableProvider::try_from_local_path(
+            format,
+            path,
+            cfg.with_projection_pushdown(false),
+        )
+        .await
+        .map_err(|e| vortex_err!("{e}"))?;
+        debug
+            .register_table("fact", Arc::new(raw))
+            .map_err(|e| vortex_err!("{e}"))?;
+        let computed = "SELECT region_id + 1 AS bucket, active, region_id AS original \
+                        FROM fact WHERE pname LIKE '%green%'";
         for (session, sql, columns) in [
             (
                 &ctx,
                 "SELECT COUNT(*) FROM fact WHERE pname LIKE '%green%'",
-                &[][..],
+                Some(&[][..]),
+            ),
+            (&debug, computed, Some(&[1, 5][..])),
+            (&single, computed, None),
+            (
+                &single,
+                "SELECT id, note IS NULL AS missing FROM fact WHERE active",
+                None,
             ),
             (
                 &single,
-                "SELECT region_id + 1 AS bucket, active, region_id AS original \
-                 FROM fact WHERE pname LIKE '%green%'",
-                &[1, 5][..],
+                "SELECT id + 1, reverse(pname) FROM fact WHERE active",
+                Some(&[0, 3][..]),
             ),
         ] {
             let plan = session
@@ -472,12 +491,36 @@ async fn sql_parity_vortex_and_parquet() -> VortexResult<()> {
                 .map_err(|e| vortex_err!("{e}"))?;
             let scans = collect_scandal_execs(&plan);
             vortex_ensure!(
-                matches!(scans.as_slice(), [scan] if scan.projection() == columns),
+                match columns {
+                    Some(expected) =>
+                        matches!(scans.as_slice(), [scan] if scan.projection() == expected),
+                    None => datafusion::physical_plan::displayable(plan.as_ref())
+                        .indent(false)
+                        .to_string()
+                        .contains("ScandalProjectExec:"),
+                },
                 "Unexpected scan projection on {format:?} for {sql}: {}",
                 datafusion::physical_plan::displayable(plan.as_ref()).indent(false)
             );
             assert_sql_parity(&oracle_ctx, session, sql, false).await?;
         }
+
+        // A Top-K filter is published after projection folding. It must
+        // still reach the original id column through the alias.
+        let topk = "SELECT id AS k, region_id + 1 AS bucket FROM fact ORDER BY k DESC LIMIT 10";
+        let plan = single
+            .sql(topk)
+            .await
+            .map_err(|e| vortex_err!("{e}"))?
+            .create_physical_plan()
+            .await
+            .map_err(|e| vortex_err!("{e}"))?;
+        vortex_ensure!(
+            matches!(collect_scandal_execs(&plan).as_slice(), [scan] if !scan.dynamic_filters().is_empty()),
+            "Missing Top-K filter on {format:?}: {}",
+            datafusion::physical_plan::displayable(plan.as_ref()).indent(false)
+        );
+        assert_sql_parity(&oracle_ctx, &single, topk, true).await?;
 
         // Unordered `LIMIT 25` early-termination row count check
         let lim_batches = ctx
