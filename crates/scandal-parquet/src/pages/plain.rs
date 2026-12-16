@@ -36,6 +36,80 @@ use vortex_mask::Mask;
 
 use super::hybrid_codes::{DefLevelSplitter, PageValidity};
 
+/// Physical values only. Null slots consume no bytes.
+struct PlainByteArrays<'a> {
+    buffer: &'a [u8],
+    offset: usize,
+    run_start: usize,
+    check_utf8: bool,
+}
+
+impl<'a> PlainByteArrays<'a> {
+    fn new(buffer: &'a [u8], check_utf8: bool) -> Self {
+        Self {
+            buffer,
+            offset: 0,
+            run_start: 0,
+            check_utf8,
+        }
+    }
+
+    fn for_views(buffer: &'a [u8], check_utf8: bool) -> VortexResult<Self> {
+        vortex_ensure!(
+            u32::try_from(buffer.len()).is_ok(),
+            "PLAIN BYTE_ARRAY page buffer ({} bytes) exceeds 4GiB BinaryView limit",
+            buffer.len()
+        );
+        Ok(Self::new(buffer, check_utf8))
+    }
+
+    #[inline(always)]
+    fn advance(&mut self) -> VortexResult<(usize, u32)> {
+        let offset = self.offset;
+        let Some(header) = self.buffer[offset..].first_chunk::<4>() else {
+            vortex_bail!("Truncated PLAIN BYTE_ARRAY length at {offset}");
+        };
+        let len = u32::from_le_bytes(*header);
+        let start = offset + 4;
+        if len as usize > self.buffer.len() - start {
+            vortex_bail!(
+                "Truncated PLAIN BYTE_ARRAY payload at {start}..{}",
+                start.saturating_add(len as usize)
+            );
+        }
+        // ASCII headers separate adjacent strings in a single UTF-8 sweep.
+        // Exclude any other header by ending the run before it.
+        if self.check_utf8 && len & 0x8080_8080 != 0 {
+            self.validate_run()?;
+            self.run_start = start;
+        }
+        self.offset = start + len as usize;
+        Ok((start, len))
+    }
+
+    #[inline(always)]
+    fn next_view(&mut self, buf_index: u32) -> VortexResult<BinaryView> {
+        let (start, len) = self.advance()?;
+        Ok(PlainDecoder::make_binary_view_inline(
+            self.buffer,
+            start,
+            len as usize,
+            len,
+            buf_index,
+        ))
+    }
+
+    fn validate_run(&self) -> VortexResult<()> {
+        if self.check_utf8 && self.run_start < self.offset {
+            vortex_ensure!(
+                PlainDecoder::is_valid_utf8_slice(&self.buffer[self.run_start..self.offset]),
+                "Invalid UTF-8 in PLAIN BYTE_ARRAY page"
+            );
+        }
+        Ok(())
+    }
+}
+
 /// Stateless direct Parquet-to-Vortex value page decoder.
 #[derive(Debug, Default)]
 pub struct PlainDecoder;
@@ -567,148 +641,72 @@ impl PlainDecoder {
         if logical_len == 0 {
             return Ok(());
         }
-        vortex_ensure!(
-            u32::try_from(buffer.len()).is_ok(),
-            "PLAIN BYTE_ARRAY page buffer ({} bytes) exceeds 4GiB BinaryView limit",
-            buffer.len()
-        );
+        let mut values = PlainByteArrays::for_views(buffer, check_utf8)?;
         views.reserve(logical_len);
         let base_len = views.len();
-        let buf_len = buffer.len();
-        let mut cursor = 0usize;
-        let mut utf8_run_start = 0usize;
-
-        {
-            let spare = &mut views.spare_capacity_mut()[..logical_len];
-            match page_valid {
-                PageValidity::NonNullable(n) | PageValidity::AllValid(n) => {
-                    for slot in spare.iter_mut().take(*n) {
-                        if cursor.wrapping_add(4) > buf_len || cursor > buf_len - 4 {
-                            vortex_bail!("Truncated PLAIN BYTE_ARRAY length at {cursor}");
-                        }
-                        let raw_len = u32::from_le_bytes([
-                            buffer[cursor],
-                            buffer[cursor + 1],
-                            buffer[cursor + 2],
-                            buffer[cursor + 3],
-                        ]);
-                        let size = raw_len as usize;
-                        let start = cursor + 4;
-                        if size > buf_len - start {
-                            vortex_bail!(
-                                "Truncated PLAIN BYTE_ARRAY payload at {start}..{}",
-                                start.saturating_add(size)
-                            );
-                        }
-                        if check_utf8 && (raw_len & 0x8080_8080) != 0 {
-                            vortex_ensure!(
-                                parquet::utf8::check_valid_utf8(&buffer[utf8_run_start..cursor])
-                                    .is_ok(),
-                                "Invalid UTF-8 in PLAIN BYTE_ARRAY page"
-                            );
-                            utf8_run_start = start;
-                        }
-                        slot.write(Self::make_binary_view_inline(
-                            buffer, start, size, raw_len, buf_index,
-                        ));
-                        cursor = start + size;
-                    }
+        let spare = &mut views.spare_capacity_mut()[..logical_len];
+        match page_valid {
+            PageValidity::NonNullable(_) | PageValidity::AllValid(_) => {
+                for slot in spare {
+                    slot.write(values.next_view(buf_index)?);
                 }
-                PageValidity::Nullable { valid, .. } => {
-                    for (slot, &is_v) in spare.iter_mut().zip(valid.iter()) {
-                        if is_v {
-                            if cursor > buf_len.saturating_sub(4) || buf_len < 4 {
-                                vortex_bail!("Truncated PLAIN BYTE_ARRAY length at {cursor}");
-                            }
-                            let raw_len = u32::from_le_bytes([
-                                buffer[cursor],
-                                buffer[cursor + 1],
-                                buffer[cursor + 2],
-                                buffer[cursor + 3],
-                            ]);
-                            let size = raw_len as usize;
-                            let start = cursor + 4;
-                            if size > buf_len - start {
-                                vortex_bail!(
-                                    "Truncated PLAIN BYTE_ARRAY payload at {start}..{}",
-                                    start.saturating_add(size)
-                                );
-                            }
-                            if check_utf8 && (raw_len & 0x8080_8080) != 0 {
-                                vortex_ensure!(
-                                    parquet::utf8::check_valid_utf8(
-                                        &buffer[utf8_run_start..cursor]
-                                    )
-                                    .is_ok(),
-                                    "Invalid UTF-8 in PLAIN BYTE_ARRAY page"
-                                );
-                                utf8_run_start = start;
-                            }
-                            slot.write(Self::make_binary_view_inline(
-                                buffer, start, size, raw_len, buf_index,
-                            ));
-                            cursor = start + size;
-                        } else {
-                            slot.write(BinaryView::empty_view());
-                        }
-                    }
+            }
+            PageValidity::Nullable { valid, .. } => {
+                for (slot, &present) in spare.iter_mut().zip(valid.iter()) {
+                    slot.write(if present {
+                        values.next_view(buf_index)?
+                    } else {
+                        BinaryView::empty_view()
+                    });
                 }
             }
         }
-
-        if check_utf8 && utf8_run_start < cursor {
-            vortex_ensure!(
-                parquet::utf8::check_valid_utf8(&buffer[utf8_run_start..cursor]).is_ok(),
-                "Invalid UTF-8 in PLAIN BYTE_ARRAY page"
-            );
-        }
-        // SAFETY: every slot in `spare[..logical_len]` was initialized before reaching this line.
+        values.validate_run()?;
+        // SAFETY: both branches initialize every logical slot before committing the append.
         unsafe {
             views.set_len(base_len + logical_len);
         }
         Ok(())
     }
 
+    /// Appends strictly increasing page-local positions from a required PLAIN page.
+    /// Validate the entire selected span, including gaps. Only lengths matter before it.
+    pub(super) fn append_selected_views(
+        buffer: &[u8],
+        mut indices: impl Iterator<Item = usize>,
+        buf_index: u32,
+        check_utf8: bool,
+        views: &mut BufferMut<BinaryView>,
+    ) -> VortexResult<()> {
+        let Some(first) = indices.next() else {
+            return Ok(());
+        };
+        let mut values = PlainByteArrays::for_views(buffer, false)?;
+        for _ in 0..first {
+            values.advance()?;
+        }
+        values.run_start = values.offset;
+        values.check_utf8 = check_utf8;
+        views.push(values.next_view(buf_index)?);
+        let mut next = first + 1;
+        for index in indices {
+            vortex_ensure!(index >= next, "PLAIN BYTE_ARRAY indices must increase");
+            for _ in next..index {
+                values.advance()?;
+            }
+            views.push(values.next_view(buf_index)?);
+            next = index + 1;
+        }
+        values.validate_run()
+    }
+
     /// Bulk-validates UTF-8 over a `PLAIN` `BYTE_ARRAY` buffer `[4B len | bytes]...`.
-    /// ASCII length headers allow contiguous `simdutf8` sweeps without per-string calls!
     pub fn validate_plain_utf8(buffer: &[u8], present_count: usize) -> VortexResult<()> {
-        let buf_len = buffer.len();
-        let mut cursor = 0usize;
-        let mut run_start = 0usize;
+        let mut values = PlainByteArrays::new(buffer, true);
         for _ in 0..present_count {
-            if buf_len < 4 || cursor > buf_len - 4 {
-                vortex_bail!("Truncated PLAIN BYTE_ARRAY length at {cursor}");
-            }
-            let raw_len = u32::from_le_bytes([
-                buffer[cursor],
-                buffer[cursor + 1],
-                buffer[cursor + 2],
-                buffer[cursor + 3],
-            ]);
-            let size = raw_len as usize;
-            let start = cursor + 4;
-            if size > buf_len - start {
-                vortex_bail!(
-                    "Truncated PLAIN BYTE_ARRAY payload: need {}, have {buf_len}",
-                    start.saturating_add(size)
-                );
-            }
-            if (raw_len & 0x8080_8080) != 0 {
-                vortex_ensure!(
-                    parquet::utf8::check_valid_utf8(&buffer[run_start..cursor]).is_ok(),
-                    "Invalid UTF-8 in PLAIN BYTE_ARRAY page"
-                );
-                run_start = start;
-            }
-            cursor = start + size;
+            values.advance()?;
         }
-        if run_start < cursor {
-            vortex_ensure!(
-                parquet::utf8::check_valid_utf8(&buffer[run_start..cursor]).is_ok(),
-                "Invalid UTF-8 in PLAIN BYTE_ARRAY page"
-            );
-        }
-        Ok(())
+        values.validate_run()
     }
 
     /// Builds `Buffer<BinaryView>` over a `PLAIN` `BYTE_ARRAY` buffer (`buffer_index = 0`).

@@ -893,7 +893,7 @@ impl SkippedPageDecoder {
     }
 
     #[allow(deprecated)]
-    fn append_present_codes(
+    pub(super) fn append_present_codes(
         page: &Page,
         encoded: &[u8],
         count: usize,

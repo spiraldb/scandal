@@ -272,7 +272,7 @@ impl ParquetDictDecoder {
         Self::decode_values(buf, len, descr, &dtype.as_nonnullable())
     }
 
-    fn dictionary_payload(dict_page: &Page) -> VortexResult<(&Bytes, usize)> {
+    pub(super) fn dictionary_payload(dict_page: &Page) -> VortexResult<(&Bytes, usize)> {
         let Page::DictionaryPage {
             buf,
             num_values,
@@ -286,7 +286,11 @@ impl ParquetDictDecoder {
             );
         };
         #[allow(deprecated)]
-        let valid_enc = matches!(encoding, Encoding::PLAIN | Encoding::PLAIN_DICTIONARY);
+        // parquet-rs also accepts writers that label the dictionary with its data-page encoding.
+        let valid_enc = matches!(
+            encoding,
+            Encoding::PLAIN | Encoding::PLAIN_DICTIONARY | Encoding::RLE_DICTIONARY
+        );
         vortex_ensure!(
             valid_enc,
             "Unsupported Parquet dictionary page encoding {encoding:?}"
