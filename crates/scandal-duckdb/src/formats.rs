@@ -53,9 +53,7 @@ impl ScandalFormat {
     pub fn file_format(self, args: &[String], remote: bool) -> VortexResult<Arc<dyn FileFormat>> {
         Ok(match self {
             Self::Vortex => Arc::new(VortexFormat::new(SESSION.clone())),
-            Self::Parquet => {
-                Arc::new(ParquetFormat::new(SESSION.clone()).with_eager_page_indexes(true))
-            }
+            Self::Parquet => Arc::new(ParquetFormat::new(SESSION.clone())),
             Self::DuckDb => {
                 let table = args
                     .first()
