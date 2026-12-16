@@ -630,7 +630,7 @@ async fn bench_zero_recompress_passthrough(
             Arc::clone(&scheduler),
         )?
         .with_payload_combine_mode(PayloadCombineMode::SumNumeric)
-        .start();
+        .start()?;
 
         let writer = VortexPassthroughWriter::try_with_zone_block_rows(
             session.clone(),

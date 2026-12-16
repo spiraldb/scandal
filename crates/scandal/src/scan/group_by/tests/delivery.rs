@@ -8,6 +8,7 @@ use vortex_array::aggregate_fn::fns::mean::Mean;
 
 use super::*;
 use crate::plan::FieldOrdinal;
+use crate::scan::TraversalPolicy;
 
 #[test]
 fn repeated_keys_merge_states_before_finalization() -> VortexResult<()> {
@@ -75,7 +76,7 @@ fn repeated_keys_merge_states_before_finalization() -> VortexResult<()> {
                         let partial = fields
                             .unmasked_field(slot + 1)
                             .execute_scalar(row, &mut ctx)?;
-                        groups[usize::from(key)].merge_partial(slot, &partial)?;
+                        groups[usize::from(key)].merge_planned_partial(slot, &partial)?;
                     }
                 }
             }
@@ -124,11 +125,14 @@ fn empty_input_only_has_a_global_group() -> VortexResult<()> {
         assert!(matches!(worker.step()?, ScanWorkerProgress::Done));
         assert!(worker.finish_aggregates().is_err());
     }
-    let scan =
-        Scan::builder(plan, scalar, ScanOrder::Unordered)?.start_partials(NonZeroUsize::MIN)?;
-    let mut worker = scan.worker();
-    assert!(matches!(worker.step()?, ScanWorkerProgress::Done));
-    assert!(worker.take_accumulators().is_err());
+    for policy in [TraversalPolicy::Adaptive, TraversalPolicy::Unranked] {
+        let scan = Scan::builder(Arc::clone(&plan), scalar.clone(), ScanOrder::Unordered)?
+            .with_traversal_policy(policy)
+            .start_partials(NonZeroUsize::MIN)?;
+        let mut worker = scan.worker();
+        assert!(matches!(worker.step()?, ScanWorkerProgress::Done));
+        assert!(worker.take_accumulators().is_err());
+    }
     Ok(())
 }
 

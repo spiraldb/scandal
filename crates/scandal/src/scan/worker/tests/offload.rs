@@ -448,8 +448,16 @@ fn unreturned_page_plans_fill_the_window_without_parsing_on_the_issuer() -> Vort
     let ScanWorkerProgress::Blocked(waiter) = worker.step()? else {
         panic!("host-held results still occupy the window")
     };
+    let blocked = worker.dependencies();
+    assert_eq!(blocked.outstanding_compute_count, window);
+    assert_eq!(
+        blocked.wait_reason,
+        Some(crate::operator::scan::WorkerWaitReason::HostCompute)
+    );
     worker.complete(result)?;
     assert!(waiter.has_advanced());
+    assert_eq!(worker.dependencies().wait_reason, None);
+    assert_eq!(worker.dependencies().outstanding_compute_count, window - 1);
     worker.expect_batch()?;
     held.push(issue(&mut worker)?);
     for work in held.into_iter().rev() {

@@ -74,7 +74,7 @@ impl ZoneFacts {
             requests
                 .iter()
                 .map(|request| {
-                    let facts = source.resident_zone_facts(request.input.as_ref())?;
+                    let facts = source.resident_zone_facts(request.input())?;
                     Ok(match facts {
                         Some(facts) if facts.matches_bounds(&bounds) => {
                             facts.partials(request, &live)
@@ -253,7 +253,7 @@ impl ZoneFacts {
     /// Never reinterpret a pruning array (e.g. widened signed zero) as state.
     #[must_use]
     pub fn partials(&self, req: &AggRequest, whole: &ZoneSelection) -> Vec<Option<Scalar>> {
-        self.selected(req.input.as_ref(), whole, |stats, rows| {
+        self.selected(req.input(), whole, |stats, rows| {
             req.try_satisfy_from_zone_stats(stats, rows, None)
         })
     }

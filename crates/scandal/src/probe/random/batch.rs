@@ -7,63 +7,31 @@ use vortex_mask::Mask;
 use crate::operator::ComputeWork;
 use crate::sync::Waiter;
 
-/// Encoded physical row address for a random probe.
-///
-/// The pair `(file_idx, local_row)` determines ordering and hashing. A file
-/// index of `u32::MAX` encodes a table-wide ordinal, including in struct literals.
+/// A physical row in a specific file or in the concatenated table.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct RowAddress {
-    /// Target file / run index inside a multi-file table (`0` for single-file plans).
-    pub file_idx: u32,
-    /// Zero-based row ordinal within `file_idx` (or global ordinal when constructed via [`Self::global`]).
-    pub local_row: u64,
-}
-
-impl RowAddress {
-    /// Creates a file-relative address, or a global address if `file_idx == u32::MAX`.
-    #[must_use]
-    pub const fn new(file_idx: u32, local_row: u64) -> Self {
-        Self {
-            file_idx,
-            local_row,
-        }
-    }
-
-    /// Creates a global row address (`file_idx = u32::MAX` sentinel resolved against file row spans).
-    #[must_use]
-    pub const fn global(global_row_id: u64) -> Self {
-        Self {
-            file_idx: u32::MAX,
-            local_row: global_row_id,
-        }
-    }
-
-    /// Returns `true` when this address uses global table-wide `_row_id` coordinates.
-    #[must_use]
-    pub const fn is_global(&self) -> bool {
-        self.file_idx == u32::MAX
-    }
-}
-
-/// Coordinates used for routing after decoding the public request pair.
-#[derive(Debug)]
-pub(super) enum RowCoordinates {
+pub enum RowAddress {
+    /// File index and zero-based position within that file.
     File { file_index: u32, row_in_file: u64 },
+    /// Zero-based position across all files in input order.
     Global { row_in_table: u64 },
 }
 
-impl From<RowAddress> for RowCoordinates {
-    fn from(address: RowAddress) -> Self {
-        if address.is_global() {
-            Self::Global {
-                row_in_table: address.local_row,
-            }
-        } else {
-            Self::File {
-                file_index: address.file_idx,
-                row_in_file: address.local_row,
-            }
+const _: () = assert!(size_of::<RowAddress>() <= 16);
+
+impl RowAddress {
+    /// Addresses a row within one file. All file indices are literal.
+    #[must_use]
+    pub const fn file(file_index: u32, row_in_file: u64) -> Self {
+        Self::File {
+            file_index,
+            row_in_file,
         }
+    }
+
+    /// Addresses a row across the concatenated table.
+    #[must_use]
+    pub const fn global(row_in_table: u64) -> Self {
+        Self::Global { row_in_table }
     }
 }
 
@@ -236,6 +204,8 @@ pub enum RandomProbeState {
     NeedInput,
     /// Resolving zone pruning, issuing coalesced `point_probe()` reads, or decoding matched rows.
     ExecutingWave,
+    /// Execution stopped after an unrecoverable error.
+    Failed,
     /// Input waves finished and all result batches have been drained.
     Done,
 }

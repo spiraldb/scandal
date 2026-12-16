@@ -524,7 +524,7 @@ async fn hydrate_deferred_columns_via_random_probe(
             PlanPart::locate(&parts, row)
                 .and_then(|(index, row_in_file)| {
                     let index = u32::try_from(index).ok()?;
-                    (index != u32::MAX).then(|| RowAddress::new(index, row_in_file))
+                    Some(RowAddress::file(index, row_in_file))
                 })
                 .ok_or_else(|| {
                     DataFusionError::Internal(format!("row address {row} is outside the table"))
@@ -537,7 +537,8 @@ async fn hydrate_deferred_columns_via_random_probe(
     let mut probe: RandomProbe =
         RandomProbe::builder_files_in_scope(file_plans, proj_mask, None, io.scope(), cache)
             .with_session(sess.clone())
-            .start();
+            .start()
+            .map_err(vortex_to_df_err)?;
 
     probe
         .push_input(RandomProbeWave::from_row_ids(addrs))

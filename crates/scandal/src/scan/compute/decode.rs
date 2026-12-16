@@ -290,10 +290,16 @@ impl Decoder<'_> {
             Plan::Dict {
                 codes,
                 values,
-                all_values_referenced,
+                coverage,
                 share_id,
                 ..
-            } => self.dictionary(scope, codes, values, *share_id, *all_values_referenced),
+            } => self.dictionary(
+                scope,
+                codes,
+                values,
+                *share_id,
+                coverage.covers(codes, values),
+            ),
             Plan::List {
                 row_count,
                 dtype,

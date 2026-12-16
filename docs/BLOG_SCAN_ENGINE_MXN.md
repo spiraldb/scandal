@@ -23,7 +23,7 @@ A host passes a `ScanRequest` to `Scan::open` or reuses the `PreparedScan` from 
 Hosts step probes and merges directly. Both probes accept `push_input`, report `NeedInput`, and drain through `Done` after `finish_input`. A merge writer validates the source and schema before copying a `PassthroughZone`.
 
 - The host reports transfer timing through `IoScheduler::observe_transfer_sample_ns`. Workers need no clock.
-- The host takes physical reads with `IoScheduler::take_reads` and reports results through `IoScheduler::complete`.
+- The host issues physical reads with `IoScheduler::issue_reads` and reports each result through its `ReadCompletion` token.
 - On `Yield`, the host services I/O and reschedules. On `Blocked`, it calls `Waiter::register_scoped` and retries if the epoch has advanced.
 
 This lets every host engine embed `scandal` natively:

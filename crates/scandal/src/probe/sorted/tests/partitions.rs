@@ -124,7 +124,7 @@ fn pruned_partitions_preserve_physical_deletes_and_zone_bounds() -> VortexResult
             let mut probe = SortedProbe::<i64>::builder_default(Arc::clone(&plan))
                 .with_match_mode(mode)
                 .with_zone_spans(spans)
-                .start();
+                .start()?;
             let scheduler = Arc::clone(probe.scheduler());
             probe.push_input(&[2, 3, 8])?;
             probe.finish_input();
@@ -162,13 +162,12 @@ fn invalid_partition_fails_before_emitting_any_run() -> VortexResult<()> {
     for invalid in [None, Some(leaf(&[2])), Some(unresolved)] {
         let plan = Pairs(vec![Some(leaf(&[0, 1])), invalid]).into_plan();
         for mode in [MatchMode::Include, MatchMode::Exclude] {
-            let mut probe = SortedProbe::<i64>::builder_default(Arc::clone(&plan))
-                .with_match_mode(mode)
-                .start();
-            probe.push_input(&[0, 2])?;
-            probe.finish_input();
-            assert!(probe.step_inline().is_err());
-            assert!(matches!(probe.step_inline()?, SortedProbeProgress::Done));
+            assert!(
+                SortedProbe::<i64>::builder_default(Arc::clone(&plan))
+                    .with_match_mode(mode)
+                    .start()
+                    .is_err()
+            );
         }
     }
     Ok(())
@@ -209,7 +208,7 @@ fn pruned_column_cannot_supply_positional_rows() -> VortexResult<()> {
                 Arc::clone(&scheduler),
             )
             .with_match_mode(mode)
-            .start();
+            .start()?;
             // Both the matches and their complement need a row from each pair.
             probe.push_input(&[0, 2])?;
             probe.finish_input();
@@ -226,19 +225,15 @@ fn wide_keys_probe_narrow_dictionary_without_truncating() -> VortexResult<()> {
     let plan = Arc::new(Plan::dict(
         ConstantLeaf::new(Scalar::from(0_u32), 4).into_plan(),
         ConstantLeaf::new(Scalar::from(7_i32), 1).into_plan(),
-        true,
         ShareId(0),
     ));
     // An empty UTF-8 key encodes to four zero bytes. Those bytes
     // must never be interpreted as an integer probe.
-    let mut wrong = SortedProbe::<String>::new(Arc::clone(&plan));
-    wrong.push_input(&[String::new()])?;
-    wrong.finish_input();
-    assert!(wrong.step_inline().is_err());
+    assert!(SortedProbe::<String>::new(Arc::clone(&plan)).is_err());
 
     let outside = (1_i64 << 32) + 7;
     for (keys, expected) in [(vec![outside], 0), (vec![i64::MIN, 7, outside], 4)] {
-        let mut probe = SortedProbe::<i64>::new(Arc::clone(&plan));
+        let mut probe = SortedProbe::<i64>::new(Arc::clone(&plan))?;
         let scheduler = Arc::clone(probe.scheduler());
         probe.push_input(&keys)?;
         probe.finish_input();
@@ -285,7 +280,7 @@ fn ordered_anti_merge_waits_for_survivors_in_open_runs() -> VortexResult<()> {
         )
         .with_match_mode(MatchMode::Exclude)
         .with_max_wave_keys(1)
-        .start();
+        .start()?;
         probe.push_input(&[6, 11])?;
         probe.finish_input();
         let mut result = Vec::new();
@@ -335,7 +330,7 @@ fn ordered_projection_merges_mixed_width_keys_before_stripping_them() -> VortexR
         )
         .with_match_mode(mode)
         .with_max_wave_keys(2)
-        .start();
+        .start()?;
         probe.push_input(keys)?;
         probe.finish_input();
         let mut payloads = Vec::new();
@@ -367,7 +362,7 @@ fn ordered_runs_compare_dates_by_days() -> VortexResult<()> {
         SortOrder::ascending_sql(),
         SortedProbeOrderMode::KeyOrdered,
         Arc::clone(&scheduler),
-    );
+    )?;
     probe.push_input(&[-2, 5])?;
     probe.finish_input();
     let mut ctx = ExecutionCtx::new(WORKER_SESSION.clone());
@@ -383,7 +378,7 @@ fn ordered_runs_compare_dates_by_days() -> VortexResult<()> {
 
 #[test]
 fn seek_row_hints_track_physical_cuts_through_gaps() -> VortexResult<()> {
-    let mut probe = SortedProbe::<i64>::new(leaf(&[1, 3, 9]));
+    let mut probe = SortedProbe::<i64>::new(leaf(&[1, 3, 9]))?;
     probe.push_input(&[3, 4])?;
     assert!(matches!(
         probe.step_inline()?,
@@ -393,13 +388,13 @@ fn seek_row_hints_track_physical_cuts_through_gaps() -> VortexResult<()> {
         probe.step_inline()?,
         SortedProbeProgress::NeedInput
     ));
-    assert_eq!(probe.cursor().seek_row_hint, 2);
+    assert_eq!(probe.earliest_run_cursor().seek_row_hint, 2);
     probe.push_input(&[6])?;
     assert!(matches!(
         probe.step_inline()?,
         SortedProbeProgress::NeedInput
     ));
-    assert_eq!(probe.cursor().seek_row_hint, 2);
+    assert_eq!(probe.earliest_run_cursor().seek_row_hint, 2);
 
     let data = Pairs(vec![Some(leaf(&[1, 2])), Some(leaf(&[8, 9]))]).into_plan();
     let mut probe = SortedProbe::<i64>::builder_default(data)
@@ -422,7 +417,7 @@ fn seek_row_hints_track_physical_cuts_through_gaps() -> VortexResult<()> {
                 },
             ),
         ])
-        .start();
+        .start()?;
     probe.push_input(&[4, 5])?;
     let SortedProbeProgress::Batch(rows) = probe.step_inline()? else {
         return Err(vortex_err!("a gap should seal the earlier zone"));
@@ -432,7 +427,7 @@ fn seek_row_hints_track_physical_cuts_through_gaps() -> VortexResult<()> {
         probe.step_inline()?,
         SortedProbeProgress::NeedInput
     ));
-    assert_eq!(probe.cursor().seek_row_hint, 2);
+    assert_eq!(probe.earliest_run_cursor().seek_row_hint, 2);
     assert_eq!(probe.seek_key_hint(), Some(&8));
     Ok(())
 }
@@ -440,7 +435,7 @@ fn seek_row_hints_track_physical_cuts_through_gaps() -> VortexResult<()> {
 #[test]
 fn exact_match_retires_unindexed_chunks_after_split_duplicate_run() -> VortexResult<()> {
     let data = Pairs(vec![Some(leaf(&[1, 2])), Some(leaf(&[2, 9]))]).into_plan();
-    let mut probe = SortedProbe::<i64>::new(data);
+    let mut probe = SortedProbe::<i64>::new(data)?;
     probe.push_input(&[2])?;
     assert!(matches!(
         probe.step_inline()?,
@@ -453,13 +448,13 @@ fn exact_match_retires_unindexed_chunks_after_split_duplicate_run() -> VortexRes
             SortedProbeProgress::Batch(_)
         ));
     }
-    assert_eq!(probe.cursor().zone_idx, 1);
+    assert_eq!(probe.earliest_run_cursor().zone_idx, 1);
     probe.finish_input();
     assert!(matches!(
         probe.step_inline()?,
         SortedProbeProgress::Batch(_)
     ));
-    assert_eq!(probe.cursor().zone_idx, 2);
+    assert_eq!(probe.earliest_run_cursor().zone_idx, 2);
     assert!(matches!(probe.step_inline()?, SortedProbeProgress::Done));
     Ok(())
 }
@@ -493,7 +488,7 @@ fn partitioned_key_lifts_both_halves_of_a_duplicate_run() -> VortexResult<()> {
         SortOrder::ascending_sql(),
         SortedProbeOrderMode::Unordered,
         Arc::clone(&scheduler),
-    );
+    )?;
     probe.push_input(&[2])?;
     probe.finish_input();
     let mut ctx = ExecutionCtx::new(WORKER_SESSION.clone());
@@ -516,7 +511,7 @@ fn partitioned_key_lifts_both_halves_of_a_duplicate_run() -> VortexResult<()> {
 #[test]
 fn sortedness_is_local_to_the_window() -> VortexResult<()> {
     let plan = WindowedPlan::slice(&leaf(&[99, 1, 2, 0]), 1..3)?;
-    let mut probe = SortedProbe::<i64>::new(plan);
+    let mut probe = SortedProbe::<i64>::new(plan)?;
     probe.push_input(&[1])?;
     probe.finish_input();
     let io = probe.scheduler().clone();
@@ -537,7 +532,7 @@ fn sortedness_is_local_to_the_window() -> VortexResult<()> {
 fn failed_key_input_cannot_seal_a_complement() -> VortexResult<()> {
     let mut probe = SortedProbe::<i64>::builder_default(leaf(&[1, 2, 3]))
         .with_match_mode(MatchMode::Exclude)
-        .start();
+        .start()?;
     probe.push_input(&[1])?;
     let before = probe.stats();
     assert!(before.total_zones > 0);
@@ -552,7 +547,7 @@ fn failed_key_input_cannot_seal_a_complement() -> VortexResult<()> {
         "a terminal poll must preserve the failure"
     );
 
-    let mut missing = SortedProbe::<i64>::builder(
+    let missing = SortedProbe::<i64>::builder(
         leaf(&[1, 2, 3]),
         FieldOrdinal(9),
         ColumnSelection::all(),
@@ -562,7 +557,6 @@ fn failed_key_input_cannot_seal_a_complement() -> VortexResult<()> {
     )
     .with_match_mode(MatchMode::Exclude)
     .start();
-    missing.finish_input();
-    assert!(missing.step_inline().is_err());
+    assert!(missing.is_err());
     Ok(())
 }

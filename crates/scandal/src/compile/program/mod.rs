@@ -129,12 +129,12 @@ impl ScanProgram {
         project_cols: ColumnSelection,
         session: Option<&VortexSession>,
     ) -> VortexResult<Self> {
-        let emit = Emit::project_columns(root_dtype, &project_cols)?;
+        let projection = project_cols.bind(root_dtype)?;
         Ok(Self::compile_emit_inner(
             filter,
             None,
-            emit,
-            project_cols.field_masks(),
+            projection.emit()?,
+            Some(projection.masks()),
             session,
         ))
     }
@@ -161,14 +161,12 @@ impl ScanProgram {
         project_masks: &[FieldMask],
         session: Option<&VortexSession>,
     ) -> VortexResult<Self> {
-        let emit = Emit::project_masks(root_dtype, project_masks)?;
-        Ok(Self::compile_emit_inner(
+        Self::compile_columns(
+            root_dtype,
             filter,
-            None,
-            emit,
-            Some(project_masks),
+            ColumnSelection::from(project_masks),
             session,
-        ))
+        )
     }
 
     /// Compiles an optional bound filter predicate and open [`AggRequest`]s into a `ScanProgram` (`Emit::Aggregate`).
@@ -750,7 +748,7 @@ impl ScanProgram {
         }
         let mut target: Option<FieldOrdinal> = None;
         for req in aggregates {
-            if !(req.func.is::<Min>() || req.func.is::<Max>()) {
+            if !(req.func().is::<Min>() || req.func().is::<Max>()) {
                 return None;
             }
             let col = req.top_field_ordinal()?;

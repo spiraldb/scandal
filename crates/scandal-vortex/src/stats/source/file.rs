@@ -111,19 +111,19 @@ impl VortexFileZoneSource {
         let path = req.pure_field_path()?;
         let (agg_stats, col_dtype) = Self::path_stats(file_stats?, root, &path)?;
 
-        if req.input.as_ref()?.dtype() != col_dtype {
+        if req.input()?.dtype() != col_dtype {
             return None;
         }
         let state_dtype = req.partial_dtype()?;
 
         // 1. Direct `can_satisfy` over recorded `AggregateStat` entries (built-ins + custom `AggregateFnVTable`s!).
         for stat in agg_stats.iter() {
-            if stat.aggregate_fn().can_satisfy(&req.func) != AggregateFnSatisfaction::Exact {
+            if stat.aggregate_fn().can_satisfy(req.func()) != AggregateFnSatisfaction::Exact {
                 continue;
             }
             let state = match stat.partial() {
                 Some(partial) => partial,
-                None if req.func.return_dtype(col_dtype).as_ref() == Some(&state_dtype) => {
+                None if req.func().return_dtype(col_dtype).as_ref() == Some(&state_dtype) => {
                     let Precision::Exact(value) = stat.value() else {
                         continue;
                     };
@@ -132,7 +132,7 @@ impl VortexFileZoneSource {
                 None => continue,
             };
             if state.dtype().eq_ignore_nullability(&state_dtype)
-                && !(req.func.is::<Sum>() && state.is_null())
+                && !(req.func().is::<Sum>() && state.is_null())
             {
                 return state.cast(&state_dtype).ok();
             }
@@ -144,7 +144,7 @@ impl VortexFileZoneSource {
             let count = z_stats.as_ref().and_then(|zs| zs.null_count);
             let has_values = count.is_some_and(|n| n < rows)
                 || (count.is_none()
-                    && req.func.is::<IntegerSum>()
+                    && req.func().is::<IntegerSum>()
                     && rows > 0
                     && Stat::Min.aggregate_fn().is_some_and(|min| {
                         matches!(agg_stats.get(&min), Precision::Exact(s)
@@ -155,7 +155,7 @@ impl VortexFileZoneSource {
                 if stat
                     .aggregate_fn()
                     .as_opt::<Sum>()
-                    .is_some_and(|stored| *stored == opts || req.func.is::<IntegerSum>())
+                    .is_some_and(|stored| *stored == opts || req.func().is::<IntegerSum>())
                     && let Precision::Exact(val) = stat.value()
                     && count.is_none_or(|n| n < rows)
                     && let Some(partial) = req.partial_from_stored_sum(val, has_values)

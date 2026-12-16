@@ -95,7 +95,7 @@ fn sibling_waves_reuse_the_group_and_preserve_nested_delete_origins() -> VortexR
             deletes: Arc::new(ResolvedDeleteSource::new(RowSet::from_range(far..far + 1))),
         }),
         restriction: crate::RowRestriction::Include(RowSet::from_range(far..far + 4)),
-    }));
+    }))?;
     let mut ctx = ExecutionCtx::new(WORKER_SESSION.clone());
     for (start, survivor) in [(far, 1u32), (far + 2, 0)] {
         probe.push_input(RandomProbeWave::from_row_ids(vec![
@@ -126,15 +126,15 @@ fn sparse_points_cache_physical_hits_and_pruned_spans_across_waves() -> VortexRe
         deletes: Arc::new(ResolvedDeleteSource::new(RowSet::from_range(
             far + 2..far + 3,
         ))),
-    }));
+    }))?;
     assert_eq!(source.opens.load(Ordering::Relaxed), 0);
     let mut ctx = ExecutionCtx::new(WORKER_SESSION.clone());
     for _ in 0..2 {
         probe.push_input(RandomProbeWave::from_row_ids(vec![
             RowAddress::global(far + 3),
-            RowAddress::new(0, 4),
+            RowAddress::file(0, 4),
             RowAddress::global(1),
-            RowAddress::new(0, far + 3),
+            RowAddress::file(0, far + 3),
             RowAddress::global(far + 2),
             RowAddress::global(far + 4),
             RowAddress::global(far),
@@ -180,7 +180,7 @@ fn projection_read_planning_and_decode_skip_unrequested_field_partitions() -> Vo
     let mut probe = RandomProbe::new(Arc::new(Plan::Struct {
         fields: Arc::new(fields),
         row_count,
-    }));
+    }))?;
     probe.push_input(RandomProbeWave::from_row_ids(vec![
         RowAddress::global(row_count - 1),
         RowAddress::global(0),

@@ -352,7 +352,7 @@ impl ScandalExec {
         // round differently across batch boundaries and parallel partitions.
         let request = ScanRequest::new_with_session(filter, emit, self.vortex_session())
             .with_reorderable_aggregates(|req| {
-                req.func.is::<DistinctCount>() || req.is_floating_sum()
+                req.func().is::<DistinctCount>() || req.is_floating_sum()
             });
         Ok(request)
     }

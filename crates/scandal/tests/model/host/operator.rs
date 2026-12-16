@@ -265,8 +265,8 @@ fn typed<K: Key>(
     runs: Vec<Arc<Plan>>,
     mask: ColumnSelection,
     io: Arc<IoScheduler>,
-) -> Box<dyn Operated> {
-    match *op {
+) -> VortexResult<Box<dyn Operated>> {
+    Ok(match *op {
         Operator::Probe {
             kind,
             column,
@@ -286,7 +286,7 @@ fn typed<K: Key>(
                     let probe = SortedProbe::builder(plan, col, mask, sort_order(order), mode, io)
                         .with_match_mode(matching)
                         .with_max_wave_keys(wave)
-                        .start();
+                        .start()?;
                     let keys: Vec<_> = keys.iter().map(K::of).collect();
                     Box::new(Sorted(
                         probe,
@@ -311,7 +311,7 @@ fn typed<K: Key>(
                         }
                         _ => RandomProbeWave::from_scalar_keys(chunk.iter().map(scalar)),
                     });
-                    Box::new(Random(probe.start(), waves.collect(), 0))
+                    Box::new(Random(probe.start()?, waves.collect(), 0))
                 }
             }
         }
@@ -336,9 +336,9 @@ fn typed<K: Key>(
                 sort_order(order),
                 policy,
                 io,
-            ))
+            )?)
         }
-    }
+    })
 }
 
 /// Open the case's operator over its runs (one plan for a probe).
@@ -347,7 +347,7 @@ pub(super) fn open(
     op: &Operator,
     runs: Vec<Arc<Plan>>,
     io: Arc<IoScheduler>,
-) -> Box<dyn Operated> {
+) -> Check<Box<dyn Operated>> {
     let mask = [FieldOrdinal(0)].into_iter();
     let mask = ColumnSelection::from_indices(
         mask.chain(c.projection.iter().map(|&i| FieldOrdinal(i + 1)))
@@ -361,4 +361,5 @@ pub(super) fn open(
         Type::F64 => typed::<f64>(c, op, runs, mask, io),
         Type::Utf8 => typed::<String>(c, op, runs, mask, io),
     }
+    .map_err(|error| Finding::new(Kind::Engine, error.to_string()))
 }

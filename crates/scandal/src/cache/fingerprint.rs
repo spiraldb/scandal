@@ -550,12 +550,12 @@ fn hash_emit(h: &mut Hasher, emit: &Emit) -> bool {
 }
 
 fn hash_agg_request(h: &mut Hasher, req: &AggRequest) -> bool {
-    hash_str(h, req.func.id().as_ref());
-    let Ok(Some(opts_bytes)) = req.func.options().serialize() else {
+    hash_str(h, req.func().id().as_ref());
+    let Ok(Some(opts_bytes)) = req.func().options().serialize() else {
         return false;
     };
     hash_bytes(h, &opts_bytes);
-    match &req.input {
+    match req.input() {
         None => {
             h.update(&[0u8]);
             true

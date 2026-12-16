@@ -59,11 +59,12 @@ impl VortexLayoutLowerer for DictLowerer {
             && layout
                 .as_opt::<Dict>()
                 .is_some_and(|d| d.has_all_values_referenced());
-        Ok(Arc::new(Plan::dict(
-            codes,
-            values,
-            all_values_referenced,
-            share_id,
-        )))
+        Ok(Arc::new(if all_values_referenced {
+            // SAFETY: the Vortex layout attests coverage, and these are the
+            // complete codes and the original values in layout order.
+            unsafe { Plan::dict_with_full_coverage(codes, values, share_id) }
+        } else {
+            Plan::dict(codes, values, share_id)
+        }))
     }
 }

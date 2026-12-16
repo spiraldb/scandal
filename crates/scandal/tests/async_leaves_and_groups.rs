@@ -351,7 +351,7 @@ fn root_dictionary_filter_waits_for_suspended_codes_or_values() -> VortexResult<
         };
         let codes = leaf(vec![2, 0, 1, 2, 0], async_codes);
         let values = leaf(vec![10, 20, 30], !async_codes);
-        let plan = Arc::new(Plan::dict(codes, values, false, ShareId(1)));
+        let plan = Arc::new(Plan::dict(codes, values, ShareId(1)));
         let filter = gt(root(), lit(15i32)).bind(&dtype)?;
         let request = ScanRequest::project_columns(&dtype, Some(filter), ColumnSelection::all())?;
         let sched = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));

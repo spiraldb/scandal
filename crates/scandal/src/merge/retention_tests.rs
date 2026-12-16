@@ -109,7 +109,7 @@ fn refills_reuse_one_segment_then_yield_the_entire_budget_to_the_tail() -> Vorte
             Arc::clone(&scheduler),
         )
         .with_window_rows(2)
-        .start();
+        .start()?;
 
         let dispatch = |expected| {
             let mut reads = Vec::new();
@@ -174,7 +174,7 @@ fn previous_pages_release_slabs_across_objects_without_budget_pressure() -> Vort
         Arc::clone(&scheduler),
     )
     .with_window_rows(1)
-    .start();
+    .start()?;
     for index in 0_u8..12 {
         assert!(matches!(merge.step_inline()?, MergeProgress::Blocked(_)));
         assert_eq!(scheduler.resource_snapshot().reclaimable_host_bytes, 0);
@@ -213,7 +213,7 @@ fn abandoned_key_work_wakes_merge_and_releases_retained_reads() -> VortexResult<
             Arc::clone(&scheduler),
         )
         .with_window_rows(2)
-        .start();
+        .start()?;
         assert!(matches!(merge.step_inline()?, MergeProgress::Blocked(_)));
         let mut reads = Vec::new();
         assert_eq!(scheduler.take_reads(1, &mut reads), 1);
@@ -281,7 +281,7 @@ fn metadata_decodes_off_driver_before_passthrough() -> VortexResult<()> {
     )
     .with_key_span_read_plans(vec![(0, bounds)]);
     assert_eq!(scheduler.take_reads(1, &mut Vec::new()), 0);
-    let mut merge = builder.start();
+    let mut merge = builder.start()?;
     assert!(matches!(merge.step_inline()?, MergeProgress::Blocked(_)));
     let mut reads = Vec::new();
     assert_eq!(scheduler.take_reads(1, &mut reads), 1);

@@ -107,7 +107,7 @@ fn cached_layout_binds_both_key_bounds_and_deletes_per_host() -> VortexResult<()
             Some(KeySchema::single(FieldOrdinal(0))),
             scheduler.scope().with_object_binding(routes.clone()),
             ProbeCache::new(&scheduler, 1024, 1024),
-        );
+        )?;
         for _ in 0..2 {
             probe.push_input(RandomProbeWave::from_scalar_keys([10_i64, 20_i64]))?;
             let RandomProbeProgress::Batch(batch) = probe.step_inline()? else {
@@ -186,7 +186,7 @@ fn incomplete_bounds_cannot_prune_the_first_match() -> VortexResult<()> {
             Some(KeySchema::single(FieldOrdinal(0))),
             scheduler.scope(),
             ProbeCache::new(&scheduler, 1024, 1024),
-        );
+        )?;
         probe.push_input(RandomProbeWave::from_scalar_keys([10_i64]))?;
         let batch = loop {
             match probe.step()? {
@@ -222,7 +222,7 @@ fn synchronous_prerequisites_advance_once_per_turn_without_rescanning_files() ->
         Some(KeySchema::single(FieldOrdinal(0))),
         scheduler.scope().with_object_binding(routes.clone()),
         ProbeCache::for_scheduler(&scheduler),
-    );
+    )?;
     probe.push_input(RandomProbeWave::from_scalar_keys([10_i64, 20]))?;
     probe.finish_input();
     for _ in 0..(4 * FILES) {
@@ -249,24 +249,18 @@ fn synchronous_prerequisites_advance_once_per_turn_without_rescanning_files() ->
 }
 
 #[test]
-fn mismatched_cache_reports_layout_error_on_first_step() -> VortexResult<()> {
+fn mismatched_cache_fails_before_accepting_input() -> VortexResult<()> {
     let scheduler = Arc::new(IoScheduler::default());
     let other = Arc::new(IoScheduler::default());
-    let mut probe = RandomProbe::open_files_with_cache(
+    let error = RandomProbe::open_files_with_cache(
         vec![],
         ColumnSelection::all(),
         None,
         scheduler,
         ProbeCache::for_scheduler(&other),
-    );
-    probe.push_input(RandomProbeWave::from_global_row_ids([0]))?;
-    let error = probe.step().expect_err("cache scheduler must match");
+    )
+    .expect_err("cache scheduler must match");
     assert!(error.to_string().contains("another I/O scheduler"));
-    assert!(
-        probe
-            .push_input(RandomProbeWave::from_global_row_ids([0]))
-            .is_err()
-    );
     Ok(())
 }
 
@@ -311,7 +305,7 @@ fn a_single_inherited_zone_does_not_hide_local_key_partitions() -> VortexResult<
         Some(KeySchema::single(FieldOrdinal(0))),
         scheduler.scope().with_object_binding(routes.clone()),
         ProbeCache::for_scheduler(&scheduler),
-    );
+    )?;
     for key in [10_i64, 20] {
         probe.push_input(RandomProbeWave::from_scalar_keys([key]))?;
         let RandomProbeProgress::Batch(batch) = probe.step_inline()? else {

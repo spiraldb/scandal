@@ -180,7 +180,7 @@ pub(super) fn combine(
         MetadataRequest::Exact(req) if !req.permits_concatenated_partials() => {
             return parts.next().is_none().then_some(first);
         }
-        MetadataRequest::Exact(req) => req.func.accumulator(&req.input_dtype()).ok()?,
+        MetadataRequest::Exact(req) => req.func().accumulator(&req.input_dtype()).ok()?,
         MetadataRequest::Bound(req) => req.merge_function().accumulator(req.input.dtype()).ok()?,
     };
     accumulator.combine_partials(&first).ok()?;

@@ -61,7 +61,7 @@ fn check_groups(key: ArrayRef, values: ArrayRef, rows: &[&[u32]]) -> VortexResul
                 groups.unmasked_field(0).execute_scalar(group, &mut ctx)?,
                 key.execute_scalar(indices[0] as usize, &mut ctx)?
             );
-            let mut acc = req.func.accumulator(values.dtype())?;
+            let mut acc = req.func().accumulator(values.dtype())?;
             for &i in indices {
                 let row = i as usize;
                 acc.accumulate(&values.slice(row..row + 1)?, &mut ctx)?;
@@ -142,7 +142,7 @@ fn first_preserves_order_when_dictionary_codes_alias() -> VortexResult<()> {
         let req = AggRequest::expr(v, First.bind(EmptyOptions));
         let groups = eval_group_by_chunk(&batch, &[k], std::slice::from_ref(&req), &mut ctx)?
             .execute::<StructArray>(&mut ctx)?;
-        let mut acc = req.func.accumulator(&req.input_dtype())?;
+        let mut acc = req.func().accumulator(&req.input_dtype())?;
         for row in 0..groups.len() {
             acc.combine_partials(&groups.unmasked_field(1).execute_scalar(row, &mut ctx)?)?;
         }

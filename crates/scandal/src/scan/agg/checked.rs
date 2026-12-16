@@ -115,6 +115,42 @@ mod tests {
     use crate::plan::AggRequest;
     use crate::scan::agg::AccumulatorSet;
 
+    #[test]
+    fn independent_states_cannot_hide_an_overflow_or_drain_a_sibling() -> VortexResult<()> {
+        let prefix = PrimitiveArray::from_iter([i64::MAX]).into_array();
+        let suffix = PrimitiveArray::from_iter([1_i64, -1]).into_array();
+        let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
+        let opts = NumericalAggregateOpts::default();
+        for func in [
+            Sum.bind(opts),
+            SumV2.bind(opts),
+            Mean::combined().bind(PairOptions(opts, opts)),
+        ] {
+            let requests = [
+                AggRequest::row_count(),
+                AggRequest::root(prefix.dtype().clone(), func),
+            ];
+            let mut a = AccumulatorSet::try_new(&requests)?;
+            let mut b = AccumulatorSet::try_new(&requests)?;
+            a.accumulate_batch(&prefix, &mut ctx)?;
+            b.accumulate_batch(&suffix, &mut ctx)?;
+            let before = (a.export_partials()?, b.export_partials()?);
+            assert!(a.merge_from(&mut b).is_err());
+            assert!(a.merge_slot_from(1, &mut b, 1).is_err());
+            assert!(a.merge_partial(1, before.1[1].as_ref().unwrap()).is_err());
+            assert_eq!((a.export_partials()?, b.export_partials()?), before);
+            let mut host = AccumulatorSet::try_new(&requests)?;
+            host.merge_from(&mut a)?;
+            host.merge_from(&mut a)?;
+            assert_eq!(host.export_partials()?, before.0);
+            host.accumulate_batch(&suffix, &mut ctx)?;
+            if requests[1].func().is::<Sum>() || requests[1].func().is::<SumV2>() {
+                assert!(host.finish().is_err());
+            }
+        }
+        Ok(())
+    }
+
     fn reduce(func: AggregateFnRef, first: i64, rest: &ArrayRef) -> VortexResult<Scalar> {
         let prefix = PrimitiveArray::from_iter([first]).into_array();
         let requests = [AggRequest::root(prefix.dtype().clone(), func)];

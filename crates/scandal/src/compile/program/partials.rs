@@ -20,7 +20,7 @@ impl PartialMergeStrategy {
     fn for_request(req: &AggRequest, accepts: impl FnOnce(&AggRequest) -> bool) -> Self {
         if req.permits_reordered_partials() || accepts(req) {
             Self::Reorderable
-        } else if req.func.is::<First>() || req.func.is::<Last>() {
+        } else if req.func().is::<First>() || req.func().is::<Last>() {
             Self::Positioned
         } else if req.permits_concatenated_partials() {
             Self::Ordered
@@ -44,11 +44,7 @@ impl AggregatePartialPolicy {
             .iter()
             .map(|req| Self {
                 merge_strategy: PartialMergeStrategy::for_request(req, |_| false),
-                stable_input: req
-                    .input
-                    .as_ref()
-                    .and_then(DynamicExprUpdates::new)
-                    .is_none(),
+                stable_input: req.input().and_then(DynamicExprUpdates::new).is_none(),
             })
             .collect()
     }
@@ -153,7 +149,7 @@ mod tests {
             let base = ScanRequest::new(Some(gt(root(), lit(0_i64)).bind(&dtype)?), emit);
             let request = base
                 .clone()
-                .with_reorderable_aggregates(|req| req.func.is::<AllNull>())
+                .with_reorderable_aggregates(|req| req.func().is::<AllNull>())
                 .for_expansion(crate::compile::EvidenceEvaluator::default_session());
             assert!(!request.can_reorder_all());
             assert!(!request.can_reorder_slot(0));
@@ -187,7 +183,7 @@ mod tests {
                 AggRequest::row_count(),
             ]),
         )
-        .with_reorderable_aggregates(|req| req.func.is::<AllNull>());
+        .with_reorderable_aggregates(|req| req.func().is::<AllNull>());
         assert!(
             request
                 .for_expansion(crate::compile::EvidenceEvaluator::default_session())

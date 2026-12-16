@@ -275,12 +275,12 @@ fn sequence_errors_survive_splitting_and_windowing() -> VortexResult<()> {
     let plan = Plan::from_partition_source(Arc::new(BrokenSequence));
     for target in [1, 2] {
         assert!(
-            matches!(Splitter::builder(Arc::clone(&plan), target).start().step(), Err(error) if error.to_string().contains("failed second child"))
+            matches!(Splitter::builder(Arc::clone(&plan), target).start()?.step(), Err(error) if error.to_string().contains("failed second child"))
         );
     }
     let deferred = Splitter::builder(Arc::clone(&plan), 1)
         .with_expansion_depth(ExpansionDepth::MinimalHierarchy)
-        .start()
+        .start()?
         .step()?;
     assert!(matches!(deferred, SplitterProgress::Done(parts) if parts.len() == 1));
 
@@ -447,7 +447,7 @@ fn discovery_does_not_assign_addresses_to_unindexed_children() -> VortexResult<(
     );
     assert!(seq.discover_with_span(1, None).is_err());
     assert!(seq.discover_with_span(2, None).is_err());
-    assert!(seq.partition_index_at_row(0).is_none());
+    assert!(seq.locate(0).is_err());
     assert!(seq.partition_span(0).is_err());
     assert!(seq.partition_plan(0, None).is_err());
     assert!(plan.split_runs(1, None).is_err());

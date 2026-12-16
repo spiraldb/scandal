@@ -43,27 +43,24 @@ fn global_rows_cross_empty_files_without_shifting_file_indices() -> VortexResult
         None,
         Arc::clone(&io),
         ProbeCache::for_scheduler(&io),
-    );
+    )?;
     probe.push_input(RandomProbeWave::from_row_ids(vec![
-        RowAddress {
-            file_idx: u32::MAX,
-            local_row: 2,
-        },
+        RowAddress::Global { row_in_table: 2 },
         RowAddress::global(1),
-        RowAddress::new(2, 0), // Empty file.
-        RowAddress::new(3, 0), // Same row as request 0.
-        RowAddress::global(4), // Exclusive table end.
-        RowAddress::new(u32::MAX, 0),
-        RowAddress::new(1, 2), // File-relative rows cannot spill into the next file.
+        RowAddress::file(2, 0),        // Empty file.
+        RowAddress::file(3, 0),        // Same row as request 0.
+        RowAddress::global(4),         // Exclusive table end.
+        RowAddress::file(u32::MAX, 0), // No sentinel file index.
+        RowAddress::file(1, 2),        // File-relative rows cannot spill into the next file.
         RowAddress::global(2),
     ]))?;
     let RandomProbeProgress::Batch(batch) = probe.step_inline()? else {
         panic!("expected a point batch");
     };
-    assert_eq!(batch.request_indices, [0, 1, 3, 5, 7]);
+    assert_eq!(batch.request_indices, [0, 1, 3, 7]);
     let mut ctx = ExecutionCtx::new(WORKER_SESSION.clone());
     let values = batch.batch.execute::<PrimitiveArray>(&mut ctx)?;
-    assert_eq!(values.as_slice::<i64>(), &[20, 11, 20, 10, 20]);
+    assert_eq!(values.as_slice::<i64>(), &[20, 11, 20, 20]);
     Ok(())
 }
 
@@ -191,7 +188,7 @@ fn deleted_keys_leave_too_few_pages_for_whole_leaf_search() -> VortexResult<()> 
             FieldOrdinal(0),
             SortOrder::ascending_sql(),
         ))
-        .start();
+        .start()?;
     probe.push_input(RandomProbeWave::from_scalar_keys([10_i64, 20, 30]))?;
     assert_middle_read(probe, &io, 1)
 }
@@ -199,7 +196,7 @@ fn deleted_keys_leave_too_few_pages_for_whole_leaf_search() -> VortexResult<()> 
 #[test]
 fn matching_edge_reads_do_not_predict_middle_row_reads() -> VortexResult<()> {
     let io = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
-    let mut probe = RandomProbe::open(paged_struct(&io), ColumnSelection::all(), Arc::clone(&io));
+    let mut probe = RandomProbe::open(paged_struct(&io), ColumnSelection::all(), Arc::clone(&io))?;
     probe.push_input(RandomProbeWave::from_row_ids(vec![RowAddress::global(1)]))?;
     assert_middle_read(probe, &io, 0)
 }
@@ -213,7 +210,7 @@ fn a_complete_window_can_still_lack_pages_for_the_inner_search() -> VortexResult
             FieldOrdinal(0),
             SortOrder::ascending_sql(),
         ))
-        .start();
+        .start()?;
     probe.push_input(RandomProbeWave::from_scalar_keys([10_i64, 20, 30]))?;
     assert_middle_read(probe, &io, 1)
 }
@@ -228,7 +225,7 @@ fn only_the_probe_cache_can_keep_bytes_across_waves() -> VortexResult<()> {
             None,
             Arc::clone(&io),
             ProbeCache::new(&io, capacity, 0),
-        );
+        )?;
         for wave in 0..2 {
             probe.push_input(RandomProbeWave::from_row_ids(vec![RowAddress::global(1)]))?;
             if wave == 0 || capacity == 0 {

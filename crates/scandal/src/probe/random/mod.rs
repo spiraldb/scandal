@@ -84,16 +84,16 @@ mod tests {
             dtype,
             values: vec![100, 200, 300, 400, 500],
         })));
-        let mut probe: RandomProbe = RandomProbe::new(plan);
+        let mut probe: RandomProbe = RandomProbe::new(plan).expect("valid random probe");
 
         // Request [row 4, missing row 99, row 1, duplicate row 4, row 0]
         probe
             .push_input(RandomProbeWave::from_row_ids(vec![
-                RowAddress::new(0, 4),
-                RowAddress::new(0, 99),
-                RowAddress::new(0, 1),
-                RowAddress::new(0, 4),
-                RowAddress::new(0, 0),
+                RowAddress::file(0, 4),
+                RowAddress::file(0, 99),
+                RowAddress::file(0, 1),
+                RowAddress::file(0, 4),
+                RowAddress::file(0, 0),
             ]))
             .expect("push_input");
         probe.finish_input();
@@ -220,14 +220,15 @@ mod tests {
             None,
             Arc::clone(&scheduler),
             ProbeCache::for_scheduler(&scheduler),
-        );
+        )
+        .expect("valid random probe");
         probe
             .push_input(RandomProbeWave::from_row_ids(vec![
                 RowAddress::global(2),
-                RowAddress::new(1, 0), // Deleted, as is its global alias below.
+                RowAddress::file(1, 0), // Deleted, as is its global alias below.
                 RowAddress::global(0),
                 RowAddress::global(1),
-                RowAddress::new(1, 1),
+                RowAddress::file(1, 1),
                 RowAddress::global(3), // Only checked after the remote delete resumes.
             ]))
             .expect("push wave");
@@ -324,7 +325,8 @@ mod tests {
         ));
         let mut probe = RandomProbe::builder_default(plan)
             .with_key_schema(KeySchema::single(FieldOrdinal(0)))
-            .start();
+            .start()
+            .expect("valid random probe");
         // Discover the second chunk first. A key wave must fill the gap
         // without displacing that chunk's local evidence.
         probe
@@ -368,15 +370,15 @@ mod tests {
             }),
         });
 
-        let mut probe: RandomProbe = RandomProbe::new(deleted_plan);
+        let mut probe: RandomProbe = RandomProbe::new(deleted_plan).expect("valid random probe");
         probe
             .push_input(RandomProbeWave::from_row_ids(vec![
-                RowAddress::new(0, 0), // live -> 10
-                RowAddress::new(0, 1), // deleted via initial_mask -> excluded!
-                RowAddress::new(0, 2), // live -> 30
-                RowAddress::new(0, 5), // live (chunk 1) -> 60
-                RowAddress::new(0, 6), // deleted via initial_mask (chunk 1) -> excluded!
-                RowAddress::new(0, 7), // live (chunk 1) -> 80
+                RowAddress::file(0, 0), // live -> 10
+                RowAddress::file(0, 1), // deleted via initial_mask -> excluded!
+                RowAddress::file(0, 2), // live -> 30
+                RowAddress::file(0, 5), // live (chunk 1) -> 60
+                RowAddress::file(0, 6), // deleted via initial_mask (chunk 1) -> excluded!
+                RowAddress::file(0, 7), // live (chunk 1) -> 80
             ]))
             .expect("push_input");
         probe.finish_input();
@@ -432,7 +434,8 @@ mod tests {
 
         let mut key_probe = RandomProbe::builder_default(outer_del)
             .with_key_schema(KeySchema::single(FieldOrdinal(0)))
-            .start();
+            .start()
+            .expect("valid random probe");
         key_probe
             .push_input(RandomProbeWave::from_scalar_keys([
                 100_i64, 200_i64, 300_i64, 400_i64,

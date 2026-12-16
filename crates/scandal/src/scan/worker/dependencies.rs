@@ -1,7 +1,21 @@
 //! On-demand diagnostics for a blocked driver. No clock or event sink in the poll path.
 
-use super::{PendingNodeTask, ScanWorker, WorkerTask};
+use super::{PendingNodeTask, ScanWorker, WorkerSuspension, WorkerTask};
 use crate::scan::{SchedulingStopReason, WorkSource};
+
+/// The dependency that caused a worker to park. Any competing wake
+/// invalidates the wait, even if the original dependency is still pending.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerWaitReason {
+    /// The host must return issued compute before this worker can advance.
+    HostCompute,
+    /// Waiting for peers to finish their reduction phase.
+    Reduction,
+    /// Waiting for a gap at the head of the ordered output.
+    OrderedOutput,
+    /// Waiting for local work, a peer handoff or shared input progress.
+    Input,
+}
 
 /// Local dependencies behind the latest poll. Several can be active at once.
 /// Counts describe logical work. Physical reads may be shared across workers.
@@ -17,10 +31,13 @@ pub struct WorkerDependencies {
     pub unnest_count: usize,
     pub cache_count: usize,
     pub ready_compute_count: usize,
+    /// Includes executed results still owned by the host.
+    pub outstanding_compute_count: usize,
+    pub wait_reason: Option<WorkerWaitReason>,
     pub next_delivery_row: Option<u64>,
     /// Most recent successful claim.
     pub last_source: Option<WorkSource>,
-    /// Why the worker stopped scheduling work on the latest turn.
+    /// Most recent scheduling decision. Some waits bypass scheduling.
     pub stop_reason: Option<SchedulingStopReason>,
 }
 
@@ -48,6 +65,13 @@ impl ScanWorker {
     pub fn dependencies(&self) -> WorkerDependencies {
         let deque = self.registration.deque.summary();
         let mut result = WorkerDependencies {
+            outstanding_compute_count: self.compute_issuer.outstanding(),
+            wait_reason: match &self.suspension {
+                Some(WorkerSuspension::Park { reason, host, .. }) if !host.has_advanced() => {
+                    Some(*reason)
+                }
+                _ => None,
+            },
             read_batch_count: deque.pending_count,
             ready_compute_count: deque.ready_count,
             next_delivery_row: self

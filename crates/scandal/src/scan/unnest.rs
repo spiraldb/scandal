@@ -2,7 +2,6 @@
 //! pruning, late element subfield materialization, `RunEndArray` parent column encoding, and
 //! `ListArray` / `ListViewArray` / `FixedSizeListArray` fallback).
 
-use std::cell::LazyCell;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -918,7 +917,7 @@ pub(crate) fn execute_unnest_decode(
     final_plan.finish(
         parent_struct_opt,
         elem_col_opt,
-        snapshot.row_idx_base(&execution.morsel),
+        execution.morsel.physical_row_range().start,
         snapshot,
         exec_ctx,
     )
@@ -955,7 +954,7 @@ impl UnnestFinalPlan {
         &self,
         parent_struct_opt: Option<ArrayRef>,
         elem_col_opt: Option<ArrayRef>,
-        parent_base: u64,
+        parent_start: u64,
         snapshot: &ComputeSnapshot,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>> {
@@ -986,7 +985,7 @@ impl UnnestFinalPlan {
             virtual_row,
             &self.ends_arr,
             &self.surviving_parent_rows,
-            parent_base,
+            parent_start,
             spec,
             snapshot,
             exec_ctx,
@@ -1315,30 +1314,23 @@ fn finish_unnest_virtual_row(
     mut virtual_row: ArrayRef,
     ends_arr: &ArrayRef,
     surviving_parent_rows: &RowSet,
-    parent_base: u64,
+    parent_start: u64,
     spec: &UnnestSpec,
     snapshot: &ComputeSnapshot,
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<ArrayRef>> {
     // Evaluate both expressions against the same physical parents. The
     // post-filter sees the original runs and projection sees the survivors.
-    let parent_ids = LazyCell::new(|| {
-        let mut parent_global_ids =
-            Vec::with_capacity(usize::try_from(surviving_parent_rows.len()).unwrap_or(0));
-        for run in surviving_parent_rows.to_runs_vec() {
-            for parent_ord in run {
-                parent_global_ids.push(parent_base.saturating_add(parent_ord));
-            }
-        }
-        PrimitiveArray::from_iter(parent_global_ids).into_array()
-    });
     let mut active_ends = ends_arr.clone();
     let mut post_run_keep: Option<Mask> = None;
     if let Some(post_expr) = &spec.post_filter {
         let live_post = ScanProgram::snapshot_dynamic_expr(post_expr);
         let post = if expr_contains_row_idx(&live_post) {
-            let row_ids =
-                wrap_in_run_end(ends_arr.clone(), (*parent_ids).clone(), virtual_row.len());
+            let row_ids = wrap_in_run_end(
+                ends_arr.clone(),
+                snapshot.row_indices(parent_start, surviving_parent_rows)?,
+                virtual_row.len(),
+            );
             let rebound = rebind_bound_expr(&live_post, virtual_row.dtype())?;
             apply_bound_with_row_idx(&rebound, &virtual_row, &row_ids)?
         } else {
@@ -1369,15 +1361,14 @@ fn finish_unnest_virtual_row(
     let out_arr = if proj_expr.is_root() {
         virtual_row
     } else if expr_contains_row_idx(proj_expr) {
-        let mut parent_ids_arr = (*parent_ids).clone();
-        if let Some(keep_mask) = post_run_keep
-            && !keep_mask.all_true()
-        {
-            parent_ids_arr = materialize_filter_preserving_encodings(
-                parent_ids_arr.filter(keep_mask)?,
-                exec_ctx,
-            )?;
-        }
+        let selected;
+        let parents = if let Some(mask) = post_run_keep {
+            selected = surviving_parent_rows.intersect_by_rank(&mask);
+            &selected
+        } else {
+            surviving_parent_rows
+        };
+        let parent_ids_arr = snapshot.row_indices(parent_start, parents)?;
         let row_ids_arr = if parent_ids_arr.len() == 1 {
             let sc = parent_ids_arr.execute_scalar(0, exec_ctx)?;
             ConstantArray::new(sc, virtual_row.len()).into_array()
@@ -1634,7 +1625,7 @@ impl Matcher for NonLazyListLike {
 pub(crate) fn execute_unnest_on_decoded_batch(
     decoded: ArrayRef,
     parent_rows: &RowSet,
-    parent_base: u64,
+    parent_start: u64,
     snapshot: &ComputeSnapshot,
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<ArrayRef>> {
@@ -1753,7 +1744,7 @@ pub(crate) fn execute_unnest_on_decoded_batch(
             exec_ctx,
         )?)
     };
-    plan.finish(parent, element, parent_base, snapshot, exec_ctx)
+    plan.finish(parent, element, parent_start, snapshot, exec_ctx)
 }
 
 /// Compact the physical union before filtering or replaying list views.

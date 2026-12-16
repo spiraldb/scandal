@@ -81,7 +81,13 @@ pub extern "C" fn scandal_probe_open(
             tbl.probe_plan(proj.clone(), &session)?,
             proj,
             Arc::clone(rt.inner.scheduler()),
-        );
+        )
+        .map_err(|e| {
+            (
+                ScandalStatus::InvalidArg,
+                format!("invalid point probe: {e}"),
+            )
+        })?;
         let handle = ScandalProbe {
             probe: Some(probe),
             io_driver: rt.io_driver(),

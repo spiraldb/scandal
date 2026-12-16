@@ -14,9 +14,7 @@ use crate::stats::extract::resolve_zone_partial;
 
 impl VortexZoneSource {
     fn needs_table(&self, req: &AggRequest) -> bool {
-        req.input
-            .as_ref()
-            .is_some_and(|input| self.describes(input))
+        req.input().is_some_and(|input| self.describes(input))
     }
 
     pub(super) fn aggregate_input(
@@ -111,7 +109,7 @@ impl VortexZoneSource {
             return Ok(out);
         }
 
-        if req.func.is::<IntegerSum>() {
+        if req.func().is::<IntegerSum>() {
             return self.integer_sums(st, req, live, ctx);
         }
 

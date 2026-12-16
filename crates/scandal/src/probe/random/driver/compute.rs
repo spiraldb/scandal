@@ -1,13 +1,13 @@
 //! Pure point lookup stages exchange owned selections with the driver.
 //! The physical file index has no pending reads or execution resources.
-use super::key_match::{KeyType, WaveIndex};
+use super::key_match::WaveIndex;
 use super::prereqs::{Answer, Prerequisites, Request};
 use super::{
     ChunkRequest, CompositeKey, FileEntry, KeyChunkTask, Payload, RandomProbe, RandomProbeBatch,
     RandomProbePhase, RandomProbeProgress,
 };
 use crate::plan::{ColumnSelection, FieldOrdinal, RowSet};
-use crate::probe::projection::{ListResolution, ProjectionBatch, ProjectionPoll};
+use crate::probe::projection::{ListResolution, ProbeOutput, ProjectionBatch, ProjectionPoll};
 use std::mem;
 use std::sync::Arc;
 use vortex_error::{VortexError, VortexResult, vortex_bail};
@@ -22,11 +22,7 @@ pub(super) struct KeyCandidates {
 
 pub(super) enum RandomOutput {
     InvalidWave(Vec<FileEntry>, VortexError),
-    Resolved(
-        Vec<FileEntry>,
-        Option<Vec<KeyType>>,
-        VortexResult<Prerequisites>,
-    ),
+    Resolved(Vec<FileEntry>, VortexResult<Prerequisites>),
     Request(Vec<FileEntry>, Prerequisites, Request),
     Continue(Vec<FileEntry>, Prerequisites),
     Rows(Vec<FileEntry>, usize, Payload),
@@ -67,7 +63,7 @@ impl RandomProbe {
     }
 
     pub(super) fn resume(&mut self, output: RandomOutput) -> VortexResult<()> {
-        if let RandomProbePhase::OpenFailed(error) = &self.phase {
+        if let RandomProbePhase::Failed(error) = &self.phase {
             return Err(error.clone());
         }
         self.phase = match output {
@@ -91,8 +87,7 @@ impl RandomProbe {
                 self.files = files;
                 RandomProbePhase::InvalidWave(error)
             }
-            RandomOutput::Resolved(files, types, cursor) => {
-                self.key_types = types;
+            RandomOutput::Resolved(files, cursor) => {
                 self.files = files;
                 // Discovery may have populated only a prefix of a file index.
                 // Never retry through that partial state after a layout error.
@@ -147,7 +142,7 @@ impl RandomProbe {
     ) -> RandomProbeProgress {
         let files = mem::take(&mut self.files);
         self.phase = RandomProbePhase::Computing;
-        let columns = Arc::clone(&self.proj_cols);
+        let columns = Arc::clone(&self.output);
         RandomProbeProgress::Compute(
             self.compute
                 .issue(move |_| cursor.advance(files, answer, &columns)),
@@ -157,7 +152,7 @@ impl RandomProbe {
     pub(super) fn match_rows(
         files: &[FileEntry],
         requests: &[ChunkRequest],
-        columns: &ColumnSelection,
+        columns: &ProbeOutput,
     ) -> VortexResult<Payload> {
         let mut payload = Payload::default();
         for group in requests.chunk_by(ChunkRequest::same_chunk) {
@@ -230,7 +225,7 @@ impl RandomProbe {
                     continue;
                 }
 
-                let projection_id = result.wave.bind(&chunk.plan, live_cand_rows, &mask)?;
+                let projection_id = result.wave.bind_keys(&chunk.plan, live_cand_rows, &mask)?;
                 result.tasks.push(KeyChunkTask {
                     projection_id,
                     keys: Arc::clone(keys),

@@ -20,10 +20,10 @@ pub use agg::AccumulatorSet;
 pub use compute::{ComputeResult, ComputeWork, InlineExecutor, ScanWorkerProgress, WorkerExecutor};
 pub use driver::{
     EvidencePolicy, PreparedScan, Scan, ScanBuilder, ScanLease, ScanOptions, ScanOrder,
-    ScanResourceSnapshot, SubtreeRanking,
+    ScanResourceSnapshot, SubtreeRanking, TraversalPolicy,
 };
 pub(crate) use frontier::Morsel;
-pub use worker::{ScanWorker, WorkerDependencies, WorkerStats};
+pub use worker::{ScanWorker, WorkerDependencies, WorkerStats, WorkerWaitReason};
 
 #[cfg(test)]
 mod request_tests;
@@ -810,22 +810,22 @@ mod tests {
                 selected: &ZoneSelection,
                 _io: &mut IoContext<'_>,
             ) -> futures::future::BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
-                let s0 = if req.is_row_count() || req.func.is::<Count>() {
+                let s0 = if req.is_row_count() || req.func().is::<Count>() {
                     Some(Scalar::primitive(500_u64, Nullability::NonNullable))
-                } else if req.func.is::<Min>() {
+                } else if req.func().is::<Min>() {
                     Some(Scalar::from(Some(10_i32)))
-                } else if req.func.is::<Max>() {
+                } else if req.func().is::<Max>() {
                     Some(Scalar::from(Some(90_i32)))
                 } else {
                     None
                 };
                 let s1 = if self.fallback_zone1 {
                     None
-                } else if req.is_row_count() || req.func.is::<Count>() {
+                } else if req.is_row_count() || req.func().is::<Count>() {
                     Some(Scalar::primitive(500_u64, Nullability::NonNullable))
-                } else if req.func.is::<Min>() {
+                } else if req.func().is::<Min>() {
                     Some(Scalar::from(Some(5_i32)))
-                } else if req.func.is::<Max>() {
+                } else if req.func().is::<Max>() {
                     Some(Scalar::from(Some(120_i32)))
                 } else {
                     None

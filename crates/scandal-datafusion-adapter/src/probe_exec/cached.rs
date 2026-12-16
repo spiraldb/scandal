@@ -148,8 +148,7 @@ impl ProbeBuild {
                     .map(|(rows, _)| rows.clone())
                     .collect()
             });
-        Ok(plan
-            .split_runs(splits, candidates.as_deref())
+        plan.split_runs(splits, candidates.as_deref())
             .map_err(vortex_to_df_err)?
             .into_iter()
             .map(|(run, rows)| {
@@ -164,7 +163,8 @@ impl ProbeBuild {
                 )
                 .with_match_mode(self.match_mode)
                 .start()
+                .map_err(vortex_to_df_err)
             })
-            .collect())
+            .collect()
     }
 }

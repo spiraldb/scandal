@@ -26,13 +26,8 @@ impl Plan {
             }));
         }
         let sequence = PartitionSequence::OnDemand(Arc::clone(sequence));
-        let locate = |row| {
-            sequence
-                .partition_index_at_row(row)
-                .ok_or_else(|| vortex_err!("no partition covers physical row {row}"))
-        };
-        let start = locate(rows.start)?;
-        let end = locate(rows.end - 1)?;
+        let (start, _) = sequence.locate(rows.start)?;
+        let (end, _) = sequence.locate(rows.end - 1)?;
         Ok(Self::from_partition_source(Arc::new(SequenceSlice {
             sequence,
             children: start..end + 1,

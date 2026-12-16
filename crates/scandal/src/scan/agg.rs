@@ -4,9 +4,11 @@
 
 mod checked;
 mod cursor;
+mod merge;
 mod partials;
 mod position;
 pub(in crate::scan) use cursor::PartialCursor;
+use merge::MergeDomain;
 pub(in crate::scan) use partials::PartialWindow;
 pub(in crate::scan) use position::SelectorScratch;
 use position::WinningSourcePosition;
@@ -55,7 +57,7 @@ enum SumOverflowCheck {
 
 /// Per-aggregate accumulator slot for a scan worker.
 enum AccumulatorSlot {
-    /// 0-I/O row counter for `COUNT(*)` (`req.input.is_none()`).
+    /// 0-I/O row counter for `COUNT(*)`.
     CountStar(u64),
     /// Open Vortex `AccumulatorRef` (built-in or custom `AggregateFnVTable`).
     Accumulator {
@@ -65,6 +67,7 @@ enum AccumulatorSlot {
         overflow_check: SumOverflowCheck,
         acc: AccumulatorRef,
         winner: WinningSourcePosition,
+        domain: MergeDomain,
     },
     /// Deferred initialization error surfaced cleanly on first step/finish (keeps `Scan::worker` infallible).
     Invalid(String),
@@ -72,25 +75,30 @@ enum AccumulatorSlot {
 
 impl AccumulatorSlot {
     fn new(req: &AggRequest) -> Self {
-        let Some(input) = &req.input else {
+        let Some(input) = req.input() else {
             return AccumulatorSlot::CountStar(0);
         };
         let partial_dtype = req.partial_dtype();
-        let overflow_check = if req.func.is::<SumV2>() {
+        let overflow_check = if req.func().is::<SumV2>() {
             SumOverflowCheck::SqlSumV2
-        } else if req.func.is::<Sum>() {
+        } else if req.func().is::<Sum>() {
             SumOverflowCheck::LegacySum
         } else {
             SumOverflowCheck::None
         };
-        match Self::accumulator(&req.func, input.dtype()) {
+        match Self::accumulator(req.func(), input.dtype()) {
             Ok(acc) => AccumulatorSlot::Accumulator {
                 input: input.clone(),
-                func: req.func.clone(),
+                func: req.func().clone(),
                 partial_dtype,
                 overflow_check,
                 acc,
                 winner: WinningSourcePosition::default(),
+                domain: if req.permits_concatenated_partials() {
+                    MergeDomain::Unrestricted
+                } else {
+                    MergeDomain::Fresh
+                },
             },
             Err(e) => AccumulatorSlot::Invalid(e.to_string()),
         }
@@ -114,15 +122,19 @@ impl AccumulatorSlot {
         let n = batch.len() as u64;
         match self {
             AccumulatorSlot::CountStar(total) => {
-                *total = total.saturating_add(n);
+                *total = AccumulatorSet::checked_count(*total, n)?;
             }
             AccumulatorSlot::Accumulator {
                 input: expr,
+                domain,
                 acc,
                 winner,
                 func,
                 ..
             } => {
+                if n > 0 {
+                    domain.record_input();
+                }
                 let evaluated = if expr.is_root() {
                     batch.clone()
                 } else {
@@ -169,6 +181,10 @@ pub struct AccumulatorSet {
 }
 
 impl AccumulatorSet {
+    fn checked_count(a: u64, b: u64) -> VortexResult<u64> {
+        a.checked_add(b)
+            .ok_or_else(|| vortex_err!("COUNT(*) overflow"))
+    }
     /// Initializes empty accumulators for `requests` (deferring any unsupported-dtype errors into `AccumulatorSlot::Invalid`).
     #[must_use]
     pub fn new(requests: &[AggRequest]) -> Self {
@@ -204,7 +220,7 @@ impl AccumulatorSet {
     pub fn add_row_count(&mut self, rows: u64) -> VortexResult<()> {
         for slot in &mut self.slots {
             match slot {
-                AccumulatorSlot::CountStar(total) => *total = total.saturating_add(rows),
+                AccumulatorSlot::CountStar(total) => *total = Self::checked_count(*total, rows)?,
                 AccumulatorSlot::Accumulator { .. } => {}
                 AccumulatorSlot::Invalid(msg) => vortex_bail!("{msg}"),
             }
@@ -212,9 +228,26 @@ impl AccumulatorSet {
         Ok(())
     }
 
-    /// Merges a 0-I/O partial `Scalar` (from `ZoneSource::eval_aggregate` or `LazyNode::exact_summary`)
-    /// into slot `idx` via `AccumulatorRef::combine_partials`.
+    /// Append an exact scalar state in caller order. A bare scalar carries
+    /// no proof of the input domain for checked sums or ordered arithmetic.
+    /// For those measures, use the scan's collected worker states with
+    /// [Self::merge_from]. Hosts consuming a stream of raw partials must
+    /// enforce its merge law in their own final aggregation.
     pub fn merge_partial(&mut self, idx: usize, partial: &Scalar) -> VortexResult<()> {
+        if let Some(AccumulatorSlot::Accumulator { domain, .. }) = self.slots.get(idx)
+            && !matches!(domain, MergeDomain::Unrestricted)
+        {
+            vortex_bail!("cannot append an unproven aggregate partial at slot {idx}");
+        }
+        self.merge_planned_partial(idx, partial)
+    }
+
+    /// Fold a summary, cache record or projected state admitted by the planner.
+    pub(super) fn merge_planned_partial(
+        &mut self,
+        idx: usize,
+        partial: &Scalar,
+    ) -> VortexResult<()> {
         let Some(slot) = self.slots.get_mut(idx) else {
             vortex_bail!("Aggregate slot index {idx} out of bounds");
         };
@@ -229,16 +262,18 @@ impl AccumulatorSet {
                             partial.dtype()
                         )
                     })?;
-                *total = total.saturating_add(n);
+                *total = Self::checked_count(*total, n)?;
                 Ok(())
             }
             AccumulatorSlot::Accumulator {
                 partial_dtype,
+                domain,
                 acc,
                 winner,
                 func,
                 ..
             } => {
+                domain.record_input();
                 if let Some(expected_dt) = partial_dtype
                     && partial.dtype() != expected_dt
                     && partial.dtype().eq_ignore_nullability(expected_dt)
@@ -273,7 +308,7 @@ impl AccumulatorSet {
     pub(super) fn merge_partials(&mut self, inputs: &AggregateInputs) -> VortexResult<()> {
         for (slot, states) in inputs.partials.iter().enumerate() {
             for partial in states {
-                self.merge_partial(slot, partial)?;
+                self.merge_planned_partial(slot, partial)?;
             }
         }
         Ok(())
@@ -325,45 +360,6 @@ impl AccumulatorSet {
         Ok(())
     }
 
-    /// Drains and merges `other` into `self` across workers via `AccumulatorRef::merge_from`.
-    /// FIRST/LAST order worker contributions within one scan by physical position.
-    /// Append completed scans and unpositioned contributions in caller order.
-    pub fn merge_from(&mut self, other: &mut Self) -> VortexResult<()> {
-        // A whole-set transfer must account for every measure before we
-        // drain the first one. Explicit slot mappings use merge_slot_from.
-        if self.slots.len() != other.slots.len() {
-            vortex_bail!("cannot merge aggregate sets with different slot counts");
-        }
-        if let Some(i) = self
-            .slots
-            .iter()
-            .zip(&other.slots)
-            .position(|(dst, src)| !dst.same_measure(src))
-        {
-            vortex_bail!("incompatible aggregate requests at slot {i}");
-        }
-        for (dst, src) in self.slots.iter_mut().zip(&mut other.slots) {
-            dst.merge_slot(src, None)?;
-        }
-        Ok(())
-    }
-
-    /// Drains and merges slot `src_idx` of `other` into slot `dst_idx` of `self`.
-    pub fn merge_slot_from(
-        &mut self,
-        dst_idx: usize,
-        other: &mut Self,
-        src_idx: usize,
-    ) -> VortexResult<()> {
-        let Some(dst) = self.slots.get_mut(dst_idx) else {
-            vortex_bail!("Destination aggregate slot {dst_idx} out of bounds");
-        };
-        let Some(src) = other.slots.get_mut(src_idx) else {
-            vortex_bail!("Source aggregate slot {src_idx} out of bounds");
-        };
-        dst.merge_slot(src, None)
-    }
-
     /// Expected partial scalar [`DType`]s aligned 1-to-1 with `requests` (for decoding cached
     /// [`crate::cache::CacheNamespace::AggregatePartial`] entries), returning `None` if any
     /// aggregate function lacks a partial state `DType`.
@@ -399,6 +395,7 @@ impl AccumulatorSet {
                 }
                 AccumulatorSlot::Accumulator {
                     overflow_check,
+                    domain,
                     winner,
                     acc,
                     ..
@@ -423,6 +420,7 @@ impl AccumulatorSet {
                         SumOverflowCheck::None => {}
                     }
                     out.push(acc.finish()?);
+                    domain.reset();
                     *winner = WinningSourcePosition::default();
                 }
                 AccumulatorSlot::Invalid(msg) => vortex_bail!("{msg}"),

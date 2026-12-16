@@ -379,7 +379,7 @@ fn build_suite1_waves() -> Vec<Vec<RowAddress>> {
             let block_start = (b as u64) * BLOCK_ROWS;
             let block_len = (TOTAL_ROWS - block_start).min(BLOCK_ROWS);
             let local_row = block_start + (rng.next_u64() % block_len);
-            addrs.push(RowAddress::new(0, local_row));
+            addrs.push(RowAddress::file(0, local_row));
         }
         for _ in 0..cold_count {
             let b = cold_pool[cold_cursor % cold_pool.len()];
@@ -387,7 +387,7 @@ fn build_suite1_waves() -> Vec<Vec<RowAddress>> {
             let block_start = (b as u64) * BLOCK_ROWS;
             let block_len = (TOTAL_ROWS - block_start).min(BLOCK_ROWS);
             let local_row = block_start + (rng.next_u64() % block_len);
-            addrs.push(RowAddress::new(0, local_row));
+            addrs.push(RowAddress::file(0, local_row));
         }
         rng.shuffle(&mut addrs);
         waves.push(addrs);
@@ -512,7 +512,12 @@ fn verify_probe_batch_parity(
         if req_idx as usize != pos || !pb.found.value(pos) {
             return Err(format!("missing or shuffled request {pos}").into());
         }
-        let row = wave_addrs[req_idx as usize].local_row;
+        let RowAddress::File {
+            row_in_file: row, ..
+        } = wave_addrs[req_idx as usize]
+        else {
+            return Err("expected file-relative benchmark address".into());
+        };
         let got_k = ok_col.value(pos);
         let got_sd = sd_col.value(pos);
         if discount.value(pos).to_bits() != expected_discount(row).to_bits() {
@@ -614,7 +619,7 @@ async fn bench_random_probe_mode(
             cache.clone(),
         )
         .with_session(session.clone())
-        .start();
+        .start()?;
 
         let t_total = Instant::now();
         let mut warm_wave_ms = Vec::with_capacity(waves.len().saturating_sub(1));
@@ -1280,7 +1285,7 @@ async fn bench_sorted_probe_mode(
             )
             .with_match_mode(match_mode)
             .with_zone_spans(sub_spans)
-            .start();
+            .start()?;
             if !sub_keys.is_empty() {
                 sp.push_input(sub_keys)?;
             }

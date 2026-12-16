@@ -68,7 +68,7 @@ impl SchemaProjection {
             return Some(request.clone());
         }
         let source = self.unchanged_column(request.physical_field(&self.table)?)?;
-        AggRequest::top_field(&self.physical, source, request.func.clone()).ok()
+        AggRequest::top_field(&self.physical, source, request.func().clone()).ok()
     }
 }
 

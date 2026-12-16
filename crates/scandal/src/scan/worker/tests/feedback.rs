@@ -111,15 +111,15 @@ fn check_tightening(bytes: u32, initial: Option<i64>) -> VortexResult<()> {
             .feedback)
     };
     let feedback = if initial.is_some() {
-        Feedback::Predicate
+        Feedback::BoundPredicate
     } else {
-        Feedback::Unbound
+        Feedback::AwaitingInitialBound
     };
     assert_eq!(classify(aggregate)?, feedback);
     assert_eq!(
         classify(request.clone())?,
         if initial.is_some() {
-            Feedback::Predicate
+            Feedback::BoundPredicate
         } else {
             Feedback::InitialFilter
         }
@@ -176,6 +176,6 @@ fn check_tightening(bytes: u32, initial: Option<i64>) -> VortexResult<()> {
     keys.sort_unstable();
     assert_eq!(keys, [0, 1]);
     assert_eq!(sched.in_flight_reads(), 0);
-    assert_eq!(classify(request)?, Feedback::Predicate);
+    assert_eq!(classify(request)?, Feedback::BoundPredicate);
     Ok(())
 }

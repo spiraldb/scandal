@@ -94,19 +94,27 @@ fn strongest_zone_runs_first_without_rescoring_sibling_partitions() -> VortexRes
             Arc::new(RankedZones),
         ));
         let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
-        let scan = Scan::builder_with_scheduler(
-            input,
-            ScanRequest::new(None, crate::plan::Emit::project_all(&dtype)),
-            Arc::clone(&scheduler),
-            ScanOrder::Unordered,
-        )?
-        .with_subtree_ranking(
-            SubtreeRanking::descending(col("x").bind(&dtype)?).with_min_zone_rows(1),
-        )
-        .start();
-        let rows = drain_scan_i64(&scan, &scheduler)?;
-        assert_eq!(rows, [3, 2, 1], "lazy={lazy}");
-        assert_eq!(summaries.load(Ordering::Relaxed), 0);
+        for policy in [TraversalPolicy::Adaptive, TraversalPolicy::Unranked] {
+            let scan = Scan::builder_with_scheduler(
+                Arc::clone(&input),
+                ScanRequest::new(None, crate::plan::Emit::project_all(&dtype)),
+                Arc::clone(&scheduler),
+                ScanOrder::Unordered,
+            )?
+            .with_subtree_ranking(
+                SubtreeRanking::descending(col("x").bind(&dtype)?).with_min_zone_rows(1),
+            )
+            .with_traversal_policy(policy)
+            .start();
+            assert_eq!(scan.order_mode(), ScanOrder::Unordered);
+            let rows = drain_scan_i64(&scan, &scheduler)?;
+            let expected = match policy {
+                TraversalPolicy::Adaptive => [3, 2, 1],
+                TraversalPolicy::Unranked => [2, 1, 3],
+            };
+            assert_eq!(rows, expected, "lazy={lazy}, policy={policy:?}");
+            assert_eq!(summaries.load(Ordering::Relaxed), 0);
+        }
     }
     Ok(())
 }

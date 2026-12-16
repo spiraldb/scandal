@@ -12,9 +12,9 @@ pub(in crate::scan) enum Feedback {
     None,
     /// An updated predicate can recheck queued subtrees, but the next
     /// partition has no retained evidence with which to eliminate it.
-    Predicate,
+    BoundPredicate,
     /// At least one dynamic predicate still accepts everything.
-    Unbound,
+    AwaitingInitialBound,
     /// Before this worker's first non-aggregate batch, a static filter can
     /// fragment the input ahead of dynamic feedback.
     InitialFilter,
@@ -53,7 +53,7 @@ impl Feedback {
     pub fn wait_for_update(self, step: SubtreeStep, overlap_chunks: bool) -> bool {
         match self {
             Self::None => false,
-            Self::Predicate | Self::Unbound | Self::InitialFilter => match step {
+            Self::BoundPredicate | Self::AwaitingInitialBound | Self::InitialFilter => match step {
                 SubtreeStep::Rows => false,
                 SubtreeStep::Chunk => !overlap_chunks,
                 SubtreeStep::Expand | SubtreeStep::RetryOpen | SubtreeStep::Recheck => true,
@@ -85,14 +85,14 @@ impl Planner {
         } else if !self.has_any_dynamic_conjunct() {
             Feedback::None
         } else if !self.awaiting_initial_bound() {
-            Feedback::Predicate
+            Feedback::BoundPredicate
         } else if before_first_batch
             && matches!(self.request.program().emit(), Emit::Project(_))
             && self.updates.iter().any(Option::is_none)
         {
             Feedback::InitialFilter
         } else {
-            Feedback::Unbound
+            Feedback::AwaitingInitialBound
         };
         TraversalConstraints {
             prefix,

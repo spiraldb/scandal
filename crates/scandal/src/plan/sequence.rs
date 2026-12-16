@@ -130,7 +130,7 @@ impl PartitionSequence {
 
     /// Find a partition by its physical position without opening any children.
     #[must_use]
-    pub fn partition_index_at_row(&self, row: u64) -> Option<usize> {
+    fn candidate_at_row(&self, row: u64) -> Option<usize> {
         match self {
             Self::Stored(children) => children.locate(row).map(|(index, _)| index),
             Self::OnDemand(source) => source
@@ -218,9 +218,9 @@ impl PartitionSequence {
 
     /// A format can accelerate lookup, but a single false hit would
     /// silently remove selected rows before a worker can claim them.
-    pub(crate) fn locate(&self, row: u64) -> VortexResult<(usize, RowSpan)> {
+    pub fn locate(&self, row: u64) -> VortexResult<(usize, RowSpan)> {
         let index = self
-            .partition_index_at_row(row)
+            .candidate_at_row(row)
             .ok_or_else(|| vortex_err!("no partition covers physical row {row}"))?;
         let span = self.partition_span(index)?;
         if !span.parent_row_range().contains(&row) {

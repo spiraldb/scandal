@@ -107,7 +107,7 @@ fn scan_preserves_physical_order_across_partitions() -> VortexResult<()> {
 #[test]
 fn random_probe_maps_hits_back_to_each_input_wave() -> VortexResult<()> {
     for threaded in [false, true] {
-        let mut probe = RandomProbe::open(run(&[8, 2, 1]), ColumnSelection::all(), scheduler());
+        let mut probe = RandomProbe::open(run(&[8, 2, 1]), ColumnSelection::all(), scheduler())?;
         let mut upstream = [
             RandomProbeWave::from_global_row_ids([2, 9, 2]),
             RandomProbeWave::from_global_row_ids([0]),
@@ -156,7 +156,7 @@ fn sorted_probe_drains_the_anti_join_tail() -> VortexResult<()> {
             scheduler(),
         )
         .with_match_mode(MatchMode::Exclude)
-        .start();
+        .start()?;
         let keys = [2_i64, 3, 3, 4];
         let mut upstream = keys.chunks(2);
         let mut sink = Sink::new(threaded);
@@ -166,7 +166,7 @@ fn sorted_probe_drains_the_anti_join_tail() -> VortexResult<()> {
                 SortedProbeProgress::Compute(work) => probe.complete(sink.execute(work)?)?,
                 SortedProbeProgress::Batch(batch) => sink.consume(batch)?,
                 SortedProbeProgress::NeedInput => {
-                    hints.push(probe.cursor().seek_row_hint);
+                    hints.push(probe.earliest_run_cursor().seek_row_hint);
                     match upstream.next() {
                         Some(input) => probe.push_input(input)?,
                         None => probe.finish_input(),
@@ -215,7 +215,7 @@ fn merge_interleaves_copied_prefixes_and_decoded_rows() -> VortexResult<()> {
             SortOrder::ascending_sql(),
             DuplicateKeyPolicy::KeepAll,
             scheduler(),
-        );
+        )?;
         let mut sink = Sink::new(threaded);
         let mut copied = 0;
         loop {

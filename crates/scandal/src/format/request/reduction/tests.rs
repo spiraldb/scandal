@@ -37,9 +37,9 @@ impl LazyNode for File {
 
     fn exact_summary_with_budget(&self, request: &AggRequest, _: usize) -> Option<Scalar> {
         assert_eq!(request.input_dtype(), INT);
-        let n = if request.func.is::<Min>() {
+        let n = if request.func().is::<Min>() {
             -5
-        } else if request.func.is::<Max>() {
+        } else if request.func().is::<Max>() {
             self.maximum?
         } else {
             return None;

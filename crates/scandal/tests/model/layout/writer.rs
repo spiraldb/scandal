@@ -104,12 +104,12 @@ impl Writer<'_> {
                 .collect();
             let codes = self.page(None, codes.iter().map(Some))?;
             let id = ShareId(self.bytes.len() as u64);
-            pages.push(Arc::new(Plan::dict(
-                codes,
-                self.page(field, unique.into_iter())?,
-                true,
-                id,
-            )));
+            pages.push(Arc::new(
+                // SAFETY: this fixture models a complete code stream referencing every value.
+                unsafe {
+                    Plan::dict_with_full_coverage(codes, self.page(field, unique.into_iter())?, id)
+                },
+            ));
         }
         match pages.as_slice() {
             [only] => Ok(Arc::clone(only)),

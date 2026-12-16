@@ -33,13 +33,13 @@ impl ZoneSource for LaterFact {
         _: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
         let partial = match self {
-            Self::Selectors if request.func.is::<First>() => {
+            Self::Selectors if request.func().is::<First>() => {
                 Some(Scalar::primitive(7_i64, Nullability::Nullable))
             }
-            Self::Selectors if request.func.is::<Last>() => {
+            Self::Selectors if request.func().is::<Last>() => {
                 Some(Scalar::primitive(8_i64, Nullability::Nullable))
             }
-            Self::Max if request.func.is::<Max>() => Some(Scalar::from(9_i64)),
+            Self::Max if request.func().is::<Max>() => Some(Scalar::from(9_i64)),
             _ => None,
         };
         ready(Ok(vec![partial; zones.selected_count()])).boxed()
@@ -883,5 +883,28 @@ fn mixed_selectors_keep_the_live_checked_sum_prefix_across_compute_and_handoff()
     for (value, expected) in values.iter().zip([-1, 1, i64::MAX, i64::MAX]) {
         assert_eq!(value.as_primitive().as_::<i64>(), Some(expected));
     }
+    Ok(())
+}
+
+#[test]
+fn separate_scans_cannot_share_a_checked_sum_proof() -> VortexResult<()> {
+    let collect = |values: &[i64]| {
+        let scan = checked_sum_scan(values.iter().copied().map(singleton).collect());
+        let mut worker = scan.worker();
+        for _ in 0..256 {
+            if matches!(worker.step_inline()?, ScanWorkerProgress::Done) {
+                return worker.take_accumulators();
+            }
+        }
+        panic!("in-memory sum failed to finish")
+    };
+    let mut left = collect(&[i64::MAX])?;
+    let mut right = collect(&[1, -1])?;
+    assert!(left.merge_from(&mut right).is_err());
+    assert_eq!(
+        left.finish()?[0].as_primitive().as_::<i64>(),
+        Some(i64::MAX)
+    );
+    assert_eq!(right.finish()?[0].as_primitive().as_::<i64>(), Some(0));
     Ok(())
 }

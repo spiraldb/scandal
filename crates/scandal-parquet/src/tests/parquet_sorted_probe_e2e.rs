@@ -266,7 +266,7 @@ fn open_with_spans<K: ProbeKey>(
     };
     let mut io = open_io;
     io.add(plan_io.gets, plan_io.bytes);
-    Ok((scheduler, sorted_probe.start(), io))
+    Ok((scheduler, sorted_probe.start()?, io))
 }
 
 fn run_sorted_probe_batches<K: ProbeKey>(
@@ -289,7 +289,7 @@ fn run_sorted_probe_batches<K: ProbeKey>(
             }
             SortedProbeProgress::NeedInput => {
                 assert!(!finished_pushed, "requested more keys after finish_input");
-                seek_row_hints.push(sorted_probe.cursor().seek_row_hint);
+                seek_row_hints.push(sorted_probe.earliest_run_cursor().seek_row_hint);
                 if batch_idx < key_batches.len() {
                     sorted_probe.push_input(&key_batches[batch_idx])?;
                     batch_idx += 1;
@@ -372,7 +372,7 @@ mod tests {
             Arc::clone(&scheduler),
         )
         .with_match_mode(MatchMode::Exclude)
-        .start();
+        .start()?;
         probe.finish_input();
 
         let mut ctx = session.create_execution_ctx();
@@ -1222,7 +1222,7 @@ mod tests {
             order,
             SortedProbeOrderMode::KeyOrdered,
             Arc::clone(&scheduler),
-        );
+        )?;
 
         let probe = vec![12_i64, 15, 6000, 6002];
         multi_probe.push_input(&probe)?;

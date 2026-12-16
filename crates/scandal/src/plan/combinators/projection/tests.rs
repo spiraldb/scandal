@@ -127,7 +127,7 @@ impl FieldSource for Columns {
         );
         let codes = ConstantLeaf::null(DType::Primitive(PType::U8, Nullable), 4).into_plan();
         let values = ConstantLeaf::new(Scalar::from(5_i32), 1).into_plan();
-        let key = Arc::new(Plan::dict(codes, values, false, ShareId(7)));
+        let key = Arc::new(Plan::dict(codes, values, ShareId(7)));
         let nested = ConstantLeaf::null(schema([("x", DType::Bool(Nullable))]), 4).into_plan();
         Ok(vec![(1, key), (2, nested)])
     }

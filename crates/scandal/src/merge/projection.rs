@@ -6,7 +6,7 @@ use vortex_array::dtype::{DType, FieldNames};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use crate::kernel::CompositeKeySpec;
-use crate::plan::{ColumnSelection, Field, FieldMask, FieldMaskOps, FieldOrdinal};
+use crate::plan::{ColumnSelection, FieldOrdinal};
 
 use super::key::MergeKey;
 
@@ -70,7 +70,7 @@ impl MergeProjection {
         let Some(first) = schemas.next() else {
             return Ok(());
         };
-        let output = Self::resolve(mask, first)?;
+        let output = mask.bind(first)?.whole_fields()?;
         let fields = first.as_struct_fields_opt();
         for &id in &self.keys {
             let dtype = Self::field(first, id)?;
@@ -106,7 +106,9 @@ impl MergeProjection {
         self.payload_mask = ColumnSelection::from_indices(self.payload.clone());
 
         for schema in std::iter::once(first).chain(schemas) {
-            FieldMaskOps::check_names(schema)?;
+            if !std::ptr::eq(first, schema) && mask.bind(schema)?.whole_fields()? != output {
+                vortex_bail!("inconsistent merge projection across schemas");
+            }
             let other = schema.as_struct_fields_opt();
             if fields.is_some() != other.is_some() {
                 vortex_bail!("Cannot merge scalar and struct runs");
@@ -183,37 +185,5 @@ impl MergeProjection {
             _ => None,
         }
         .ok_or_else(|| vortex_err!("Missing merge field {}", id.0))
-    }
-
-    fn resolve(mask: &ColumnSelection, dtype: &DType) -> VortexResult<Vec<FieldOrdinal>> {
-        let fields = dtype.as_struct_fields_opt();
-        let ids = if let Some(ids) = mask.indices() {
-            ids.to_vec()
-        } else if let Some(paths) = mask.field_masks() {
-            let mut ids = Vec::with_capacity(paths.len());
-            for path in paths {
-                let (FieldMask::Exact(path) | FieldMask::Prefix(path)) = path else {
-                    vortex_bail!("Unexpected wildcard in merge field selection");
-                };
-                let [Field::Name(name)] = path.parts() else {
-                    vortex_bail!("Merge requires whole top-level fields");
-                };
-                let index = fields
-                    .and_then(|sf| sf.find(name))
-                    .ok_or_else(|| vortex_err!("Missing merge field {name}"))?;
-                ids.push(FieldOrdinal(index));
-            }
-            ids.sort_unstable();
-            ids.dedup();
-            ids
-        } else {
-            (0..fields.map_or(1, |sf| sf.nfields()))
-                .map(FieldOrdinal)
-                .collect()
-        };
-        if fields.is_none() && ids != [FieldOrdinal(0)] {
-            vortex_bail!("Scalar merge must project its only field");
-        }
-        Ok(ids)
     }
 }

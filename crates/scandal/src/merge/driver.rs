@@ -9,7 +9,7 @@
 use std::ops::ControlFlow::{Break, Continue};
 use std::sync::Arc;
 
-use vortex_error::{VortexError, VortexResult, vortex_err};
+use vortex_error::{VortexResult, vortex_err};
 
 use crate::io::IoScheduler;
 use crate::kernel::{CompositeKeySpec, DuplicateKeyPolicy, RowKey, SortOrder};
@@ -64,7 +64,6 @@ pub struct Merge<K = i64> {
     overlap: Option<Overlap<K>>,
     page_rows: usize,
     started: bool,
-    open_error: Option<VortexError>,
     key_col: FieldOrdinal,
     composite_spec: Option<CompositeKeySpec>,
     projection: Arc<MergeProjection>,
@@ -148,9 +147,8 @@ impl<K: MergeKey> MergeBuilder<K> {
         self
     }
 
-    /// Bind source projections and submit optional metadata. Report binding errors on first step.
-    #[must_use]
-    pub fn start(self) -> Merge<K> {
+    /// Bind source projections and submit optional metadata.
+    pub fn start(self) -> VortexResult<Merge<K>> {
         let Self {
             runs,
             key_col,
@@ -166,40 +164,32 @@ impl<K: MergeKey> MergeBuilder<K> {
         let mut projection = MergeProjection::new(key_col, composite_spec.as_ref());
         let schemas = runs.iter().map(|(plan, _)| plan.dtype());
         let mut initial = Vec::new();
-        let run_states = projection.bind::<K>(&proj_cols, schemas).and_then(|()| {
-            runs.into_iter()
-                .enumerate()
-                .map(|(index, (plan, opt_spans))| {
-                    if let Some(spans) = opt_spans {
-                        initial.push((index, spans));
-                    }
-                    let zones = MergePlanIo::build_run_zones(&plan, None, order)?;
-                    MergePlanIo::check_root(&plan)?;
-                    Ok(MergeRunCursor {
-                        plan,
-                        zones,
-                        zone_cursor: 0,
-                    })
+        projection.bind::<K>(&proj_cols, schemas)?;
+        let run_states = runs
+            .into_iter()
+            .enumerate()
+            .map(|(index, (plan, opt_spans))| {
+                if let Some(spans) = opt_spans {
+                    initial.push((index, spans));
+                }
+                let zones = MergePlanIo::build_run_zones(&plan, None, order)?;
+                MergePlanIo::check_root(&plan)?;
+                Ok(MergeRunCursor {
+                    plan,
+                    zones,
+                    zone_cursor: 0,
                 })
-                .collect::<VortexResult<Vec<_>>>()
-        });
-        let (run_states, open_error) = match run_states {
-            Ok(runs) => (runs, None),
-            Err(error) => {
-                initial.clear();
-                (Vec::new(), Some(error))
-            }
-        };
+            })
+            .collect::<VortexResult<Vec<_>>>()?;
         let sources = run_states.iter().map(|run| Arc::clone(&run.plan)).collect();
         let planner = Box::new(WindowPlanner::new(run_states, initial, order));
-        let has_live = open_error.is_some() || !planner.exhausted();
+        let has_live = !planner.exhausted();
         let mut merge = Merge {
             sources,
             planner: Some(planner),
             overlap: None,
             page_rows,
             started: false,
-            open_error,
             key_col,
             composite_spec,
             projection: Arc::new(projection),
@@ -218,13 +208,10 @@ impl<K: MergeKey> MergeBuilder<K> {
             compute: SerialCompute::default(),
             stats: MergeStats::default(),
         };
-        if merge.open_error.is_some()
-            || merge.state() != MergeState::Active
-            || read_plans.is_empty()
-        {
-            return merge;
+        if merge.state() != MergeState::Active || read_plans.is_empty() {
+            return Ok(merge);
         }
-        match PendingKeySpanReads::submit(
+        if let Some(wave) = PendingKeySpanReads::submit(
             read_plans,
             |index| merge.sources.get(index),
             merge.key_col,
@@ -232,14 +219,10 @@ impl<K: MergeKey> MergeBuilder<K> {
             &merge.next.scope,
             &mut merge.next.session,
             &mut merge.stats.zone_meta_io_requests,
-        ) {
-            Ok(Some(wave)) => {
-                merge.wave = MergeWave::LoadingKeySpans(wave);
-            }
-            Ok(None) => {}
-            Err(error) => merge.open_error = Some(error),
+        )? {
+            merge.wave = MergeWave::LoadingKeySpans(wave);
         }
-        merge
+        Ok(merge)
     }
 }
 
@@ -254,14 +237,13 @@ impl Merge<RowKey> {
     /// - Each column in `key_spec` carries an independent [`SortOrder`] (`ASC`/`DESC` and `NULLS FIRST`/`LAST`).
     /// - Zone spans (`ZoneKeySpan<RowKey>`) use the encoded leading-column order (`key_spec.leading().order.nulls`)
     ///   for sound zero-decode `PassthroughZone` and connected-overlap cluster detection!
-    #[must_use]
     pub fn open_composite_runs(
         runs: Vec<OrderedRun<RowKey>>,
         key_spec: CompositeKeySpec,
         proj_cols: ColumnSelection,
         duplicate_key_policy: DuplicateKeyPolicy,
         scheduler: Arc<IoScheduler>,
-    ) -> Self {
+    ) -> VortexResult<Self> {
         Self::builder_composite_runs(runs, key_spec, proj_cols, duplicate_key_policy, scheduler)
             .start()
     }
@@ -302,9 +284,8 @@ impl<K: MergeKey> Merge<K> {
     /// Bounds must enclose every non-null key in sort order and flag any nulls.
     ///
     /// Preload deletes before opening. Root schema and visibility errors
-    /// surface on the first step. Child descriptors are checked on demand.
+    /// surface at open. Child descriptors are checked on demand.
     /// An error ends the merge, even if it already emitted a valid prefix.
-    #[must_use]
     pub fn open_runs(
         runs: Vec<OrderedRun<K>>,
         key_col: FieldOrdinal,
@@ -312,7 +293,7 @@ impl<K: MergeKey> Merge<K> {
         order: SortOrder,
         duplicate_key_policy: DuplicateKeyPolicy,
         scheduler: Arc<IoScheduler>,
-    ) -> Self {
+    ) -> VortexResult<Self> {
         Self::builder(
             runs,
             key_col,
@@ -355,7 +336,7 @@ impl<K: MergeKey> Merge<K> {
     /// splice whole source regions must check this before consuming progress.
     #[must_use]
     pub fn projects_all_fields(&self) -> bool {
-        self.open_error.is_none() && self.projection.full
+        self.projection.full
     }
 
     /// Returns the active [`DuplicateKeyPolicy`].
@@ -443,9 +424,6 @@ impl<K: MergeKey> Merge<K> {
     }
 
     fn drive(&mut self) -> VortexResult<MergeProgress> {
-        if let Some(error) = self.open_error.take() {
-            return Err(error);
-        }
         loop {
             // Moving the pending work out makes a failed transition terminal.
             // A blocked transition returns the unmodified continuation.

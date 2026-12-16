@@ -1859,7 +1859,7 @@ mod runtime_suite {
             .then(|| lt(root(), lit(2048_i64)).bind(leaf.dtype()))
             .transpose()?;
         let request = ScanRequest::new(filter, Emit::scalar_aggregate(vec![sum]))
-            .with_reorderable_aggregates(|req| req.func.is::<SumV2>());
+            .with_reorderable_aggregates(|req| req.func().is::<SumV2>());
         let builder = rt.scan_builder(
             Arc::new(Plan::Leaf(Arc::new(leaf))),
             request,

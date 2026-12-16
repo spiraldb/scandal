@@ -78,7 +78,7 @@ impl ZoneSource for LessThanTen {
         _: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
         Box::pin(async move {
-            assert!(req.func.is::<SumV2>());
+            assert!(req.func().is::<SumV2>());
             assert_eq!(zones.zone_count(), 4);
             assert!(zones.ordinals().eq([0, 3]));
             let first = if self.has_partial {
@@ -180,7 +180,7 @@ impl ZoneSource for LaterFirst {
         selected: &'a ZoneSelection,
         _: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
-        assert!(request.func.is::<First>());
+        assert!(request.func().is::<First>());
         Box::pin(async move {
             Ok(selected
                 .ordinals()
@@ -231,7 +231,7 @@ impl ZoneSource for LaterSums {
         _: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
         Box::pin(async move {
-            if req.func.is::<Min>() || req.func.is::<Max>() {
+            if req.func().is::<Min>() || req.func().is::<Max>() {
                 return Ok(selected
                     .ordinals()
                     .map(|z| Some(Scalar::from([-1_i64, i64::MAX, 1][z])))

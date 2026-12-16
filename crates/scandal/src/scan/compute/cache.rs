@@ -169,7 +169,7 @@ impl CacheTask {
                     None,
                     |state| {
                         for (index, partial) in partials.iter().flatten().enumerate() {
-                            state.merge_partial(index, partial)?;
+                            state.merge_planned_partial(index, partial)?;
                         }
                         Ok(())
                     },

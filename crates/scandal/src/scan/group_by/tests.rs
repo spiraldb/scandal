@@ -31,7 +31,7 @@ fn finish_sum(input: DType, partial: Scalar) -> VortexResult<Scalar> {
     let req = AggRequest::root(input, SumV2.bind(NumericalAggregateOpts::default()));
     assert_eq!(Some(partial.dtype()), req.partial_dtype().as_ref());
     let mut state = AccumulatorSet::try_new(&[req])?;
-    state.merge_partial(0, &partial)?;
+    state.merge_planned_partial(0, &partial)?;
     Ok(state.finish()?.remove(0))
 }
 
@@ -349,21 +349,87 @@ fn constant_zone_group_by_folds_with_zero_leaf_io() -> VortexResult<()> {
 }
 
 #[test]
+fn distinct_rechecks_coverage_when_either_child_changes() -> VortexResult<()> {
+    let leaf = |arr| Arc::new(Plan::Leaf(Arc::new(InMemLeaf { arr })));
+    let unused = || leaf(PrimitiveArray::from_iter([0u16, 0]).into_array());
+    let full = || leaf(PrimitiveArray::from_iter([10i32, 20]).into_array());
+    for replace_codes in [true, false] {
+        let (original_codes, original_values) = if replace_codes {
+            (
+                leaf(PrimitiveArray::from_iter([0u16, 1]).into_array()),
+                full(),
+            )
+        } else {
+            (
+                unused(),
+                leaf(PrimitiveArray::from_iter([10i32]).into_array()),
+            )
+        };
+        // SAFETY: both original code streams reference every original value.
+        let mut dict =
+            unsafe { Plan::dict_with_full_coverage(original_codes, original_values, ShareId(1)) };
+        let Plan::Dict { codes, values, .. } = &mut dict else {
+            unreachable!()
+        };
+        if replace_codes {
+            *codes = unused()
+        } else {
+            *values = full()
+        }
+        let dtype = DType::struct_([("region", dict.dtype().clone())], Nullability::NonNullable);
+        let key = get_item("region", root()).bind(&dtype)?;
+        let plan = Arc::new(Plan::Struct {
+            row_count: 2,
+            fields: Arc::new(TwoColStruct {
+                dtype,
+                c0: Arc::new(dict),
+                c1: unused(),
+            }),
+        });
+        let request = ScanRequest::new(
+            None,
+            Emit::Aggregate {
+                keys: vec![key],
+                measures: vec![],
+            },
+        );
+        let scan = Scan::open(plan, request, ScanOrder::Unordered)?;
+        let mut worker = scan.worker();
+        let mut count = 0;
+        loop {
+            match worker.step()? {
+                ScanWorkerProgress::Compute(work) => worker.complete(work.execute())?,
+                ScanWorkerProgress::Batch(batch) => count += batch.len(),
+                ScanWorkerProgress::Yield => {}
+                ScanWorkerProgress::Blocked(_) => panic!("resident dictionary blocked"),
+                ScanWorkerProgress::Done => break,
+            }
+        }
+        assert_eq!(count, 1);
+    }
+    Ok(())
+}
+
+#[test]
 fn dict_all_values_referenced_distinct_skips_codes_io() -> VortexResult<()> {
     let codes_dt = DType::Primitive(PType::U16, Nullability::NonNullable);
     let vals_arr = VarBinViewArray::from_iter_str(["north", "south", "west"]).into_array();
     let vals_dt = vals_arr.dtype().clone();
     let struct_dt = DType::struct_([("region", vals_dt)], Nullability::NonNullable);
 
-    let dict_plan = Arc::new(Plan::dict(
-        Arc::new(Plan::Leaf(Arc::new(PanicLeaf {
-            rows: 1_000,
-            dtype: codes_dt,
-        }))),
-        Arc::new(Plan::Leaf(Arc::new(InMemLeaf { arr: vals_arr }))),
-        true,
-        ShareId(1),
-    ));
+    let dict_plan = Arc::new(
+        // SAFETY: this fixture models a complete code stream referencing every value.
+        unsafe {
+            Plan::dict_with_full_coverage(
+                Arc::new(Plan::Leaf(Arc::new(PanicLeaf {
+                    rows: 1_000,
+                    dtype: codes_dt,
+                }))),
+                Arc::new(Plan::Leaf(Arc::new(InMemLeaf { arr: vals_arr }))),
+                ShareId(1),
+            )
+        },
+    );
     let dummy_v = Arc::new(Plan::Leaf(Arc::new(PanicLeaf {
         rows: 1_000,
         dtype: DType::Primitive(PType::I32, Nullability::NonNullable),
@@ -674,7 +740,7 @@ fn float_min_max_sum_nan_and_skip_nans_are_order_independent() -> VortexResult<(
                 .unmasked_field(col_idx)
                 .execute_scalar(0, &mut ctx)?;
             let mut state = AccumulatorSet::try_new(&aggs_nan[col_idx - 1..col_idx])?;
-            state.merge_partial(0, &sc)?;
+            state.merge_planned_partial(0, &sc)?;
             let sc = state.finish()?.remove(0);
             assert!(
                 sc.as_primitive().typed_value::<f64>().unwrap().is_nan(),
@@ -705,7 +771,7 @@ fn float_min_max_sum_nan_and_skip_nans_are_order_independent() -> VortexResult<(
                 .unmasked_field(col_idx)
                 .execute_scalar(0, &mut ctx)?;
             let mut state = AccumulatorSet::try_new(&aggs_skip[col_idx - 1..col_idx])?;
-            state.merge_partial(0, &sc)?;
+            state.merge_planned_partial(0, &sc)?;
             let sc = state.finish()?.remove(0);
             assert_eq!(sc.as_primitive().typed_value::<f64>(), Some(1.0));
         }

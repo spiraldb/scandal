@@ -542,7 +542,7 @@ pub(crate) fn init_scan_with_projection(
                 &bind_data.session,
             )
             .with_reorderable_aggregates(|request| {
-                request.is_floating_sum() || request.func.is::<Combined<IntegerMean>>()
+                request.is_floating_sum() || request.func().is::<Combined<IntegerMean>>()
             });
             Some(request)
         }

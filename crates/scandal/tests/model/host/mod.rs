@@ -7,9 +7,7 @@ use std::task::Wake;
 
 use scandal::Waiter;
 use scandal::host::ReadCompletion;
-use scandal::operator::scan::{
-    AccumulatorSet, ComputeResult, ComputeWork, Scan, ScanLease, ScanWorker,
-};
+use scandal::operator::scan::{ComputeResult, ComputeWork, Scan, ScanLease, ScanWorker};
 use scandal::sync::WaitRegistration;
 use serde::{Deserialize, Serialize};
 use vortex_array::ExecutionCtx;
@@ -17,7 +15,10 @@ use vortex_array::ExecutionCtx;
 mod checks;
 #[cfg(all(feature = "merge", feature = "probe"))]
 mod operator;
+mod reduction;
 mod step;
+
+use reduction::Reduction;
 
 use super::layout::{self, Engine};
 use super::operation::SplitOutput;
@@ -122,7 +123,7 @@ struct Current {
 pub(super) struct Host<'a> {
     current: Option<Current>,
     splits: Vec<SplitOutput>,
-    accumulators: AccumulatorSet,
+    accumulators: Reduction,
     /// Lazy nodes and zones the engine answered from metadata, for coverage.
     pub metadata: (u64, u64),
     tasks: BTreeMap<usize, (usize, Task)>,
@@ -164,7 +165,7 @@ impl<'a> Host<'a> {
         let mut host = Self {
             current: None,
             splits: vec![],
-            accumulators: AccumulatorSet::try_new(&engine.aggregates)?,
+            accumulators: Reduction::new(case, &engine.aggregates)?,
             metadata: (0, 0),
             case,
             actors: BTreeMap::new(),
@@ -209,7 +210,7 @@ impl<'a> Host<'a> {
         #[cfg(all(feature = "merge", feature = "probe"))]
         if let Some(op) = &self.case.operator {
             let runs = self.engine.runs.clone();
-            let worker = operator::open(self.case, op, runs, Arc::clone(&self.engine.io));
+            let worker = operator::open(self.case, op, runs, Arc::clone(&self.engine.io))?;
             let (worker, state) = (Worker::Op(worker), State::Ready);
             self.actors = [(0, Actor { worker, state })].into();
             self.found.clear();
@@ -274,7 +275,7 @@ impl<'a> Host<'a> {
                 self.check()?;
                 self.pass = 1;
                 self.splits.clear();
-                self.accumulators = AccumulatorSet::try_new(&self.engine.aggregates)?;
+                self.accumulators = Reduction::new(self.case, &self.engine.aggregates)?;
                 self.engine.pending = self.engine.scans.clone();
             }
             self.begin()?;

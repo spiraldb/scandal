@@ -201,9 +201,8 @@ impl DuckDbDatabase {
         scheduler: Arc<IoScheduler>,
     ) -> VortexResult<RandomProbe> {
         let cache = ProbeCache::for_scheduler(&scheduler);
-        Ok(self
-            .random_probe_builder_with_cache(table_name, proj_cols, scheduler, cache)?
-            .start())
+        self.random_probe_builder_with_cache(table_name, proj_cols, scheduler, cache)?
+            .start()
     }
 
     /// Opens a [`RandomProbe`] over `table_name` sharing the structural cache used by `open_cached`.
@@ -261,9 +260,8 @@ impl DuckDbRandomProbeExt for RandomProbe {
         scheduler: Arc<IoScheduler>,
         cache: ProbeCache,
     ) -> VortexResult<Self> {
-        Ok(db
-            .random_probe_builder_with_cache(table_name, proj_cols, scheduler, cache)?
-            .start())
+        db.random_probe_builder_with_cache(table_name, proj_cols, scheduler, cache)?
+            .start()
     }
 }
 

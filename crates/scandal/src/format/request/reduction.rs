@@ -35,8 +35,7 @@ impl crate::compile::ScanProgram {
             if self.partial_merge_strategy(slot) != PartialMergeStrategy::NeedsProof
                 || !self.has_stable_aggregate_input(slot)
                 || !request
-                    .input
-                    .as_ref()
+                    .input()
                     .is_some_and(|input| input.is_root_bound_to(root.dtype()))
             {
                 continue;

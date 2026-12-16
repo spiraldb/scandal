@@ -13,9 +13,9 @@ use super::key::{ExtractedKeys, MergeKey, NullableKey};
 use super::page::PagePrefix;
 use super::plan_io::MergePlanIo;
 use super::projection::MergeProjection;
-use super::slice_merger::{SliceMergeOutcome, SliceMerger};
+use super::slice_merger::SliceMergeOutcome;
 use super::state::PayloadCombineMode;
-use crate::kernel::{DuplicateKeyPolicy, KeyMergeResult, LoserTree, SortOrder};
+use crate::kernel::{DuplicateKeyPolicy, SortOrder};
 use crate::morsel::{CanonicalSlots, ColumnCache};
 use crate::plan::{IoRequest, Plan, ReadBuffers, RowSet};
 
@@ -73,6 +73,22 @@ impl MergeSelection {
         duplicate_key_policy: DuplicateKeyPolicy,
         order: SortOrder,
     ) -> SliceMergeOutcome {
+        let lengths: Vec<_> = prefixes
+            .iter()
+            .map(|p| {
+                p.as_ref()
+                    .map_or(0, |p| usize::try_from(p.rows.len()).unwrap_or(0))
+            })
+            .collect();
+        // Only Combine inspects parent validity while resolving ties.
+        let validity: Vec<_> = if duplicate_key_policy == DuplicateKeyPolicy::Combine {
+            prefixes
+                .iter()
+                .map(|p| p.as_ref().and_then(|p| p.validity.clone()))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let keys = || prefixes.iter().map(|p| p.as_ref().map(|p| &p.keys));
         if keys().all(|k| matches!(k, None | Some(ExtractedKeys::NonNullPrim(_)))) {
             let slices: Vec<_> = keys()
@@ -83,17 +99,14 @@ impl MergeSelection {
                     _ => &[][..],
                 })
                 .collect();
-            return SliceMerger::merge_slices(&slices, duplicate_key_policy, order);
+            return SliceMergeOutcome::merge(
+                &lengths,
+                duplicate_key_policy,
+                &validity,
+                |stream, row| slices[stream].get(row),
+                |a, b| a.cmp_order(b, order),
+            );
         }
-        // Only Combine inspects parent validity while resolving ties.
-        let validity: Vec<_> = if duplicate_key_policy == DuplicateKeyPolicy::Combine {
-            prefixes
-                .iter()
-                .map(|p| p.as_ref().and_then(|p| p.validity.clone()))
-                .collect()
-        } else {
-            Vec::new()
-        };
         if keys().all(|k| matches!(k, None | Some(ExtractedKeys::RowEncoded(_)))) {
             let tables: Vec<_> = keys()
                 .map(|key| match key {
@@ -101,38 +114,17 @@ impl MergeSelection {
                     _ => None,
                 })
                 .collect();
-            return SliceMerger::merge_row_tables(&tables, duplicate_key_policy, &validity);
+            return SliceMergeOutcome::merge(
+                &lengths,
+                duplicate_key_policy,
+                &validity,
+                |stream, row| {
+                    let table = tables[stream]?;
+                    (row < table.len()).then(|| table.bytes_at(row))
+                },
+                Ord::cmp,
+            );
         }
-        Self::merge_nullable(prefixes, duplicate_key_policy, order, &validity)
-    }
-
-    fn merge_nullable<K: MergeKey>(
-        prefixes: &[Option<PagePrefix<K>>],
-        duplicate_key_policy: DuplicateKeyPolicy,
-        order: SortOrder,
-        validity: &[Option<BoolArray>],
-    ) -> SliceMergeOutcome {
-        let k = prefixes.len();
-        let mut total = 0;
-        let mut winning_local_indices = Vec::with_capacity(k);
-        for prefix in prefixes {
-            let len = prefix.as_ref().map_or(0, |p| p.rows.len());
-            let len = usize::try_from(len).unwrap_or(0);
-            total += len;
-            winning_local_indices.push(if duplicate_key_policy == DuplicateKeyPolicy::KeepAll {
-                Vec::new()
-            } else {
-                Vec::with_capacity(len)
-            });
-        }
-        let mut outcome = SliceMergeOutcome {
-            recipe: MergeRecipe::with_capacity(total / 4 + 16),
-            winning_counts: vec![0; k],
-            winning_local_indices,
-            superseded_rows: 0,
-            combined_groups: 0,
-        };
-
         // Wrap only the current head of a primitive page when one of its peers
         // has nulls. Outer None is exhaustion, inner None is a live null key.
         let head = |stream: usize, row: usize| match &prefixes[stream].as_ref()?.keys {
@@ -143,48 +135,9 @@ impl MergeSelection {
                 .map(|value| NullableKey(Some(value))),
             ExtractedKeys::RowEncoded(_) => unreachable!("mixed merge key representations"),
         };
-        let initial = (0..k).map(|s| head(s, 0)).collect();
-        let compare = |a: &NullableKey<K>, b: &NullableKey<K>| a.cmp_with_order(b, order);
-        let mut tree = LoserTree::new(initial, duplicate_key_policy, compare);
-        let mut consumed = vec![0; k];
-        let mut entries = Vec::with_capacity(k);
-        loop {
-            let step = tree.next_step(
-                |s| {
-                    consumed[s] += 1;
-                    head(s, consumed[s])
-                },
-                compare,
-            );
-            match step {
-                KeyMergeResult::Single { stream_idx, .. } => {
-                    outcome.winning_counts[stream_idx] += 1;
-                    outcome.recipe.push_span(stream_idx, 1);
-                }
-                KeyMergeResult::LastWrite {
-                    stream_idx,
-                    superseded_count,
-                    ..
-                } => {
-                    outcome.superseded_rows += superseded_count as u64;
-                    outcome.winning_counts[stream_idx] += 1;
-                    outcome.winning_local_indices[stream_idx]
-                        .push((consumed[stream_idx] - 1) as u64);
-                    outcome.recipe.push_span(stream_idx, 1);
-                }
-                KeyMergeResult::Combined { streams, .. } => {
-                    outcome.combined_groups += u64::from(streams.len() > 1);
-                    outcome.recipe.push_group(
-                        streams.into_iter().map(|s| (s, consumed[s] - 1)),
-                        validity,
-                        &mut outcome.winning_counts,
-                        &mut outcome.winning_local_indices,
-                        &mut entries,
-                    );
-                }
-                KeyMergeResult::Done => return outcome,
-            }
-        }
+        SliceMergeOutcome::merge(&lengths, duplicate_key_policy, &validity, head, |a, b| {
+            a.cmp_with_order(b, order)
+        })
     }
 
     pub fn reads(&self, projection: &MergeProjection) -> VortexResult<Vec<IoRequest>> {

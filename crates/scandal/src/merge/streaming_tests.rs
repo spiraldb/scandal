@@ -74,6 +74,7 @@ fn open(plans: &[Arc<Plan>], duplicate_key_policy: DuplicateKeyPolicy, rows: usi
     )
     .with_window_rows(rows)
     .start()
+    .expect("valid sorted runs")
 }
 
 #[test]
@@ -167,35 +168,51 @@ fn check_pages(
 
     let mut ctx = ExecutionCtx::new(WORKER_SESSION.clone());
     for cut in [1, 2, 3, 5, 8, 32] {
-        let mut merge = open(plans, duplicate_key_policy, cut);
-        let mut actual = Vec::new();
-        let mut steps = 0;
-        loop {
-            steps += 1;
-            assert!(
-                steps < 1024,
-                "merge stalled: {duplicate_key_policy:?} cut={cut}"
-            );
-            match merge.step_inline()? {
-                MergeProgress::Done => break,
-                MergeProgress::Batch(batch) => {
-                    assert!((1..=cut * plans.len()).contains(&batch.len()));
-                    actual.extend(read_tags(batch, &mut ctx)?);
-                    assert!(actual.len() <= expected.len());
-                }
-                MergeProgress::Yield => continue,
-                other => vortex_bail!("unexpected resident merge progress {other:?}"),
-            }
-        }
-        assert_eq!(
-            actual, expected,
-            "{duplicate_key_policy:?}, page size {cut}"
-        );
-        let stats = merge.stats();
-        assert!((1..=cut * plans.len()).contains(&stats.peak_buffered_rows));
-        let min_pages: usize = live_counts.iter().map(|n| n.div_ceil(cut)).sum();
-        assert!(stats.key_pages >= min_pages);
+        let scalar = open(plans, duplicate_key_policy, cut);
+        let encoded = Merge::builder_composite_runs(
+            plans.iter().map(|plan| (Arc::clone(plan), None)).collect(),
+            CompositeKeySpec::single(FieldOrdinal(0), SortOrder::ascending_sql()),
+            ColumnSelection::all(),
+            duplicate_key_policy,
+            Arc::new(IoScheduler::default()),
+        )
+        .with_window_rows(cut)
+        .start()?;
+        check_output(scalar, &expected, plans.len(), live_counts, cut, &mut ctx)?;
+        check_output(encoded, &expected, plans.len(), live_counts, cut, &mut ctx)?;
     }
+    Ok(())
+}
+
+fn check_output<K: super::MergeKey>(
+    mut merge: Merge<K>,
+    expected: &[(i64, Option<i64>)],
+    runs: usize,
+    live_counts: &[usize],
+    cut: usize,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<()> {
+    let mut actual = Vec::new();
+    let mut steps = 0;
+    loop {
+        steps += 1;
+        assert!(steps < 1024, "merge stalled: cut={cut}");
+        match merge.step_inline()? {
+            MergeProgress::Done => break,
+            MergeProgress::Batch(batch) => {
+                assert!((1..=cut * runs).contains(&batch.len()));
+                actual.extend(read_tags(batch, ctx)?);
+                assert!(actual.len() <= expected.len());
+            }
+            MergeProgress::Yield => continue,
+            other => vortex_bail!("unexpected resident merge progress {other:?}"),
+        }
+    }
+    assert_eq!(actual, expected, "page size {cut}");
+    let stats = merge.stats();
+    assert!((1..=cut * runs).contains(&stats.peak_buffered_rows));
+    let min_pages: usize = live_counts.iter().map(|n| n.div_ceil(cut)).sum();
+    assert!(stats.key_pages >= min_pages);
     Ok(())
 }
 
@@ -290,7 +307,7 @@ fn composite_pages_compare_complete_descending_suffixes_and_null_parents() -> Vo
             Arc::new(IoScheduler::new(IoLimits::default(), None)),
         )
         .with_window_rows(cut)
-        .start();
+        .start()?;
         let mut values = Vec::new();
         loop {
             match merge.step_inline()? {

@@ -70,8 +70,7 @@ impl Slots<'_> {
         cols.push(key);
         for req in aggs {
             let input = req
-                .input
-                .as_ref()
+                .input()
                 .map(|expr| eval_expr_preserving_encoding(batch, expr))
                 .transpose()?;
             let kind = FastAggKind::classify(req, &req.input_dtype());
@@ -111,7 +110,7 @@ fn aggregate_lists(
     groups: ArrayRef,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
-    let mut acc = req.func.accumulator_grouped(&req.input_dtype())?;
+    let mut acc = req.func().accumulator_grouped(&req.input_dtype())?;
     acc.accumulate_list(&groups, ctx)?;
     acc.flush()
 }
@@ -127,7 +126,7 @@ pub(super) fn singleton_groups(
     let n = batch.len();
     let names = group_by_field_names(cols.len(), aggs.len());
     for req in aggs {
-        let Some(inp) = &req.input else {
+        let Some(inp) = req.input() else {
             cols.push(ConstantArray::new(Scalar::from(1u64), n).into_array());
             continue;
         };

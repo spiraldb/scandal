@@ -23,7 +23,7 @@ use crate::scan::worker::WORKER_SESSION;
 use crate::split::ResolvedDeleteSource;
 
 use super::plan_io::MergePlanIo;
-use super::{Merge, MergeProgress, MergeStats};
+use super::{Merge, MergeProgress};
 
 #[test]
 fn incomplete_or_overlapping_metadata_preserves_every_physical_row_once() -> VortexResult<()> {
@@ -86,7 +86,7 @@ fn unresolved_delete_cannot_supersede_an_older_key() -> VortexResult<()> {
         data: Arc::clone(&older),
         deletes: Arc::new(DeleteAll),
     });
-    let mut merge = Merge::<i64>::open_runs(
+    let merge = Merge::<i64>::open_runs(
         vec![(older, None), (newer, None)],
         FieldOrdinal(0),
         ColumnSelection::all(),
@@ -95,10 +95,9 @@ fn unresolved_delete_cannot_supersede_an_older_key() -> VortexResult<()> {
         Arc::new(IoScheduler::new(IoLimits::default(), None)),
     );
     assert!(matches!(
-        merge.step(),
+        merge,
         Err(error) if error.to_string().contains("preloaded deletes")
     ));
-    assert!(matches!(merge.step()?, MergeProgress::Done));
     Ok(())
 }
 
@@ -136,7 +135,7 @@ fn disjoint_prefixes_pass_through_before_overlapping_keys_merge() -> VortexResul
             SortOrder::ascending_sql(),
             duplicate_key_policy,
             Arc::new(IoScheduler::new(IoLimits::default(), None)),
-        );
+        )?;
         for source in [1, 0] {
             assert!(matches!(
                 merge.step_inline()?,
@@ -217,7 +216,7 @@ fn sparse_merge_preserves_physical_deletes_across_pruned_partitions() -> VortexR
         SortOrder::ascending_sql(),
         DuplicateKeyPolicy::KeepAll,
         Arc::new(IoScheduler::new(IoLimits::default(), None)),
-    );
+    )?;
     let MergeProgress::Batch(batch) = merge.step_inline()? else {
         vortex_error::vortex_bail!("Expected merged keys across pruned partitions");
     };
@@ -275,7 +274,7 @@ fn leading_bound_must_include_full_keys_with_the_same_prefix() -> VortexResult<(
             ColumnSelection::all(),
             duplicate_key_policy,
             Arc::new(IoScheduler::new(IoLimits::default(), None)),
-        );
+        )?;
         let MergeProgress::Batch(batch) = merge.step_inline()? else {
             vortex_error::vortex_bail!("A leading-key tie must compare the full keys");
         };
@@ -326,7 +325,7 @@ fn hidden_key_does_not_supersede_visible_key_or_determine_order() -> VortexResul
             order,
             duplicate_key_policy,
             Arc::new(IoScheduler::new(IoLimits::default(), None)),
-        );
+        )?;
         let MergeProgress::Batch(batch) = merge.step_inline()? else {
             vortex_error::vortex_bail!("Expected merged nullable pairs");
         };
@@ -370,7 +369,7 @@ fn composite_winners_filter_parent_validity_in_local_coordinates() -> VortexResu
         ColumnSelection::all(),
         DuplicateKeyPolicy::LastWriteWins,
         Arc::new(IoScheduler::new(IoLimits::default(), None)),
-    );
+    )?;
     let MergeProgress::Batch(batch) = merge.step_inline()? else {
         vortex_error::vortex_bail!("Expected merged composite keys");
     };
@@ -435,7 +434,7 @@ fn combine_excludes_hidden_payloads_but_keeps_one_all_null_row() -> VortexResult
                     ColumnSelection::all(),
                     DuplicateKeyPolicy::Combine,
                     scheduler,
-                );
+                )?;
                 (merge.step_inline()?, merge.stats())
             } else {
                 let mut merge = Merge::<i64>::open_runs(
@@ -445,7 +444,7 @@ fn combine_excludes_hidden_payloads_but_keeps_one_all_null_row() -> VortexResult
                     SortOrder::ascending_sql(),
                     DuplicateKeyPolicy::Combine,
                     scheduler,
-                );
+                )?;
                 (merge.step_inline()?, merge.stats())
             };
             let MergeProgress::Batch(batch) = progress else {
@@ -490,7 +489,7 @@ fn incompatible_key_fields_fail_before_passthrough_or_reads() -> VortexResult<()
                 nullable_pair([2, 3], true),
             ),
         ] {
-            let mut merge = Merge::<i64>::open_runs(
+            let merge = Merge::<i64>::open_runs(
                 vec![(first, spans(1)), (second, spans(2))],
                 field,
                 ColumnSelection::all(),
@@ -498,9 +497,7 @@ fn incompatible_key_fields_fail_before_passthrough_or_reads() -> VortexResult<()
                 DuplicateKeyPolicy::KeepAll,
                 Arc::clone(&scheduler),
             );
-            assert!(merge.step().is_err());
-            assert_eq!(merge.stats().key_io_requests, 0);
-            assert!(matches!(merge.step()?, MergeProgress::Done));
+            assert!(merge.is_err());
         }
 
         let mut ctx = ExecutionCtx::new(WORKER_SESSION.clone());
@@ -536,7 +533,7 @@ fn incompatible_key_fields_fail_before_passthrough_or_reads() -> VortexResult<()
             });
             // With a single key the incompatible field is a payload. Even a
             // disjoint leading zone must not escape before the error.
-            let mut single = Merge::<i64>::open_runs(
+            let single = Merge::<i64>::open_runs(
                 vec![
                     (nullable_pair([1, 2], true), spans(1)),
                     (Arc::clone(&second), spans(2)),
@@ -547,10 +544,9 @@ fn incompatible_key_fields_fail_before_passthrough_or_reads() -> VortexResult<()
                 DuplicateKeyPolicy::KeepAll,
                 Arc::clone(&scheduler),
             );
-            assert!(single.step().is_err());
-            assert_eq!(single.stats(), MergeStats::default());
+            assert!(single.is_err());
 
-            let mut merge = Merge::open_composite_runs(
+            let merge = Merge::open_composite_runs(
                 vec![
                     (
                         nullable_pair([1, 2], true),
@@ -563,9 +559,7 @@ fn incompatible_key_fields_fail_before_passthrough_or_reads() -> VortexResult<()
                 DuplicateKeyPolicy::KeepAll,
                 Arc::clone(&scheduler),
             );
-            assert!(merge.step().is_err());
-            assert_eq!(merge.stats().key_io_requests, 0);
-            assert!(matches!(merge.step()?, MergeProgress::Done));
+            assert!(merge.is_err());
         }
     }
     Ok(())
@@ -579,7 +573,7 @@ fn unsupported_merge_projections_fail_before_passthrough() {
         ColumnSelection::from_paths([FieldPath::from_name("missing")]),
         ColumnSelection::from_indices(vec![FieldOrdinal(2)]),
     ] {
-        let mut merge = Merge::<i64>::open_runs(
+        let merge = Merge::<i64>::open_runs(
             vec![(Arc::clone(&plan), Some(vec![(0..1, point(1_i64))]))],
             FieldOrdinal(0),
             mask,
@@ -587,8 +581,7 @@ fn unsupported_merge_projections_fail_before_passthrough() {
             DuplicateKeyPolicy::KeepAll,
             Arc::new(IoScheduler::new(IoLimits::default(), None)),
         );
-        assert!(merge.step().is_err());
-        assert_eq!(merge.stats(), MergeStats::default());
+        assert!(merge.is_err());
     }
 }
 
@@ -604,7 +597,7 @@ fn disjoint_projected_zones_emit_the_projected_schema() -> VortexResult<()> {
         SortOrder::ascending_sql(),
         DuplicateKeyPolicy::KeepAll,
         Arc::new(IoScheduler::new(IoLimits::default(), None)),
-    );
+    )?;
     let MergeProgress::Batch(batch) = merge.step_inline()? else {
         panic!("projected run bypassed schema binding")
     };

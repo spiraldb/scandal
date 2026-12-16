@@ -15,14 +15,15 @@ use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_err};
 
 use crate::plan::{
-    AggRequest, ColumnSelection, DeleteSource, FieldMaskOps, FieldOrdinal, IoContext, NodeTask,
-    PreloadedDeletes, RowSet, ZoneBounds, ZoneSelection, ZoneSource,
+    AggRequest, DeleteSource, FieldMaskOps, FieldOrdinal, IoContext, NodeTask, PreloadedDeletes,
+    RowSet, ZoneBounds, ZoneSelection, ZoneSource,
 };
 
 use super::compute::RandomOutput;
 use super::decode::unwrap_top_struct;
 use super::key_match::{shift_row_set_left, shift_row_set_right};
 use super::{ChunkDesc, FileEntry, RandomProbe, ResolvedWave};
+use crate::probe::projection::ProbeOutput;
 
 #[derive(Debug)]
 struct PerColumnStructZoneSource {
@@ -47,7 +48,7 @@ impl ZoneSource for PerColumnStructZoneSource {
         let Some((col_dtype, ev)) = self.cols.get(&col_id) else {
             return Box::pin(async move { Ok(vec![None; mask.selected_count()]) });
         };
-        let root_req = AggRequest::root(col_dtype.clone(), req.func.clone());
+        let root_req = AggRequest::root(col_dtype.clone(), req.func().clone());
         Box::pin(async move { bound_values(ev, &root_req, mask, io).await })
     }
 }
@@ -163,7 +164,7 @@ impl Prerequisites {
         mut self,
         mut files: Vec<FileEntry>,
         answer: Option<Answer>,
-        projection: &ColumnSelection,
+        projection: &ProbeOutput,
     ) -> VortexResult<RandomOutput> {
         if let Some(answer) = answer {
             self.apply(&mut files[self.file].chunks[self.chunk], answer)?;

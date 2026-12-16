@@ -140,12 +140,12 @@ impl ZoneSource for Facts {
                 let values = zones.ordinals().map(|z| {
                     if request.is_row_count() {
                         Some(Scalar::from(2_u64))
-                    } else if request.func.is::<Min>() {
+                    } else if request.func().is::<Min>() {
                         self.min_a[z].map(Scalar::from)
-                    } else if request.func.is::<Max>() {
+                    } else if request.func().is::<Max>() {
                         self.max_b[z].map(Scalar::from)
                     } else {
-                        assert!(request.func.is::<SumV2>());
+                        assert!(request.func().is::<SumV2>());
                         None
                     }
                 });
@@ -437,23 +437,23 @@ impl ZoneSource for PairSums {
                 .ordinals()
                 .map(|z| {
                     let (a, b) = (self.values[2 * z], self.values[2 * z + 1]);
-                    if request.func.is::<SumV2>() {
+                    if request.func().is::<SumV2>() {
                         SumV2::partial_from_sum(
                             Scalar::primitive(a + b, Nullability::Nullable),
                             false,
                         )
                         .map(Some)
                     } else if self.with_max
-                        && request.func.is::<Max>()
+                        && request.func().is::<Max>()
                         && request.top_field_ordinal() == Some(FieldOrdinal(1))
                     {
                         Ok(Some(Scalar::from([40_i64, 70, 90][z])))
                     } else if request.top_field_ordinal() != Some(FieldOrdinal(1))
-                        && request.func.is::<Min>()
+                        && request.func().is::<Min>()
                     {
                         Ok(Some(Scalar::from(a.min(b))))
                     } else if request.top_field_ordinal() != Some(FieldOrdinal(1))
-                        && request.func.is::<Max>()
+                        && request.func().is::<Max>()
                     {
                         Ok(Some(Scalar::from(a.max(b))))
                     } else {

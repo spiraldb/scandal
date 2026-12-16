@@ -45,15 +45,25 @@ pub use priority::SubtreeRanking;
 /// Output ordering contract for `Scan`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ScanOrder {
+    /// Batches may complete out of physical order, even with one worker.
     Unordered,
-    /// Disable subtree ranking and zone reordering. Batches can still finish
-    /// out of physical order, even on one worker.
-    PerWorker,
+    /// Deliver rows in increasing physical position.
     RowOrdered,
     /// Reverse row-ordered scan (`N-1` down to `0`): traverses row partitions back-to-front and reverses rows within each emitted batch while
     /// preserving `OrderBuffer` + `RowLimit` early-stop semantics (`ORDER BY col DESC LIMIT k` on
     /// ascending-sorted zones).
     ReverseRowOrdered,
+}
+
+/// Scheduling preference independent of the output order and row coordinates.
+/// Set on [ScanBuilder::with_traversal_policy] for one execution.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum TraversalPolicy {
+    /// Use available subtree and zone rankings when the query permits reordering.
+    #[default]
+    Adaptive,
+    /// Ignore rankings. Concurrent work may still finish out of input order.
+    Unranked,
 }
 
 impl ScanOrder {

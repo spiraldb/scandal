@@ -41,7 +41,7 @@ fn evaluate(
     root: &AggRequest,
     request: &AggRequest,
 ) -> VortexResult<Vec<Option<Scalar>>> {
-    let table = StructArray::from_fields(&[(root.func.to_string().as_str(), stored)])?;
+    let table = StructArray::from_fields(&[(root.func().to_string().as_str(), stored)])?;
     evaluate_table(table, root, request)
 }
 
@@ -100,7 +100,7 @@ fn bounded_max_retains_unknown_when_merging_sparse_zones() -> VortexResult<()> {
     )?
     .into_array();
     let partials = evaluate(states, &req, &req)?;
-    let mut accumulator = req.func.accumulator(&dtype)?;
+    let mut accumulator = req.func().accumulator(&dtype)?;
     accumulator.combine_partials(partials[0].as_ref().unwrap())?;
     assert_eq!(
         accumulator.final_scalar()?,
@@ -172,7 +172,7 @@ fn with_table(table: StructArray, root: &AggRequest, rows: Range<u64>) -> Vortex
     VortexZoneSource {
         window: ZoneWindow::new(4, 16, rows).unwrap(),
         col_dtype: root.input_dtype(),
-        aggregate_fns: Arc::from([root.func.clone()]),
+        aggregate_fns: Arc::from([root.func().clone()]),
         stats_layout,
         segment_id: 0,
         segment_map: Arc::from([]),
@@ -188,7 +188,7 @@ fn clipped_counts_use_identical_coordinates_for_proofs_ranking_and_partials() ->
     let counts = AggRequest::root(dtype, NullCount.bind(EmptyOptions));
     let ranking = MetadataRequest::Exact(counts.clone());
     let stored = PrimitiveArray::from_iter([3_u64, 1, 0, 2]).into_array();
-    let table = StructArray::from_fields(&[(counts.func.to_string().as_str(), stored)])?;
+    let table = StructArray::from_fields(&[(counts.func().to_string().as_str(), stored)])?;
     let root = with_table(table, &counts, 0..16);
     let parent = root.window(4..16).unwrap();
     assert!(parent.window(1..13).is_none());
@@ -210,7 +210,7 @@ fn clipped_counts_use_identical_coordinates_for_proofs_ranking_and_partials() ->
         .now_or_never()
         .unwrap()?;
     assert_eq!(partials, exact);
-    let facts = source.resident_zone_facts(counts.input.as_ref())?.unwrap();
+    let facts = source.resident_zone_facts(counts.input())?.unwrap();
     assert_eq!(facts.partials(&counts, &live), exact);
     assert_eq!(
         source.zone_ranking_hints(&ranking, &[1, 0, 2, 3]).unwrap(),
@@ -218,8 +218,8 @@ fn clipped_counts_use_identical_coordinates_for_proofs_ranking_and_partials() ->
     );
     let bound = source
         .bind_zone_stat(
-            counts.input.as_ref().unwrap(),
-            &counts.func,
+            counts.input().unwrap(),
+            counts.func(),
             &counts.partial_dtype().unwrap(),
             &mut io,
         )
@@ -244,7 +244,7 @@ fn static_proof_slices_and_dynamic_cutoffs_use_physical_maxima() -> VortexResult
     let dtype = DType::Primitive(PType::I64, Nullability::NonNullable);
     let request = AggRequest::root(dtype.clone(), Stat::Max.aggregate_fn().unwrap());
     let maxima = PrimitiveArray::from_iter([3_i64, 7, 11, 15]).into_array();
-    let table = StructArray::from_fields(&[(request.func.to_string().as_str(), maxima)])?;
+    let table = StructArray::from_fields(&[(request.func().to_string().as_str(), maxima)])?;
     let root = with_table(table, &request, 0..16);
     let view = root.window(5..15).unwrap();
     let bounds = view.zone_bounds();
@@ -254,7 +254,7 @@ fn static_proof_slices_and_dynamic_cutoffs_use_physical_maxima() -> VortexResult
     let mut io = IoContext::new(&scope, &mut session);
     let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
     let maximum = max(
-        request.input.as_ref().unwrap(),
+        request.input().unwrap(),
         EvidenceEvaluator::default_session(),
     )
     .unwrap();

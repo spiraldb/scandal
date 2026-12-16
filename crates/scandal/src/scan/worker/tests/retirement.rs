@@ -249,7 +249,7 @@ fn self_waking_split_returns_the_observed_epoch_to_the_driver() -> VortexResult<
     ))));
     let mut splitter = Splitter::builder(plan, 1)
         .with_scheduler(io.clone())
-        .start();
+        .start()?;
     let SplitterProgress::Blocked(waiter) = splitter.step()? else {
         panic!("split should need the lazy input")
     };

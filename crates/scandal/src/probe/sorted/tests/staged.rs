@@ -25,8 +25,8 @@ use crate::plan::{
     LeafNode, ListMapping, Plan, ReadBuffers, RowSet,
 };
 use crate::probe::{
-    KeySchema, MatchMode, RandomProbe, RandomProbeProgress, RandomProbeWave, SortedProbe,
-    SortedProbeOrderMode, SortedProbeProgress,
+    KeySchema, MatchMode, RandomProbe, RandomProbeProgress, RandomProbeState, RandomProbeWave,
+    SortedProbe, SortedProbeOrderMode, SortedProbeProgress,
 };
 use crate::scan::worker::WORKER_SESSION;
 use crate::sync::Waiter;
@@ -204,7 +204,7 @@ fn point_wave_resumes_mapping_before_fetching_only_selected_elements() -> Vortex
             io.clone(),
         )
         .with_key_schema(KeySchema::single(FieldOrdinal(0)))
-        .start();
+        .start()?;
         probe.push_input(wave)?;
         probe.finish_input();
         let offsets = loop {
@@ -266,7 +266,7 @@ fn semi_and_anti_probe_stage_only_surviving_list_positions() -> VortexResult<()>
             io.clone(),
         )
         .with_match_mode(mode)
-        .start();
+        .start()?;
         probe.push_input(&keys)?;
         probe.finish_input();
         let mut next = || loop {
@@ -341,7 +341,7 @@ fn async_leaf_wake_and_error_do_not_wait_for_ordinary_reads() -> VortexResult<()
             )))),
             Arc::new(Plan::AsyncLeaf(Arc::new(AsyncLeafFailure { yield_once }))),
         );
-        let mut probe = RandomProbe::open(plan, ColumnSelection::all(), io.clone());
+        let mut probe = RandomProbe::open(plan, ColumnSelection::all(), io.clone())?;
         probe.push_input(RandomProbeWave::from_global_row_ids([0]))?;
         probe.finish_input();
         if yield_once {
@@ -477,7 +477,7 @@ fn elements_before_sibling(async_leaf: bool) -> VortexResult<()> {
             payload,
         }),
     });
-    let mut probe = RandomProbe::open(plan, ColumnSelection::all(), io.clone());
+    let mut probe = RandomProbe::open(plan, ColumnSelection::all(), io.clone())?;
     probe.push_input(RandomProbeWave::from_global_row_ids([1]))?;
     let RandomProbeProgress::Blocked(wait) = probe.step_inline()? else {
         panic!("expected offsets and sibling")
@@ -564,7 +564,7 @@ fn anti_probe_does_not_emit_unverified_rows_after_key_failure() -> VortexResult<
         Arc::new(IoScheduler::new(IoLimits::unlimited(), None)),
     )
     .with_match_mode(MatchMode::Exclude)
-    .start();
+    .start()?;
     probe.push_input(&[10_i64])?;
     probe.finish_input();
     let Err(err) = probe.step_inline() else {
@@ -593,10 +593,17 @@ fn point_read_error_releases_pending_sibling_before_drop() -> VortexResult<()> {
         ))))
     };
     let plan = one_row(flat(valid), flat(ObjectId(999)));
-    let mut probe = RandomProbe::open(plan, ColumnSelection::all(), io.clone());
+    let mut probe = RandomProbe::open(plan, ColumnSelection::all(), io.clone())?;
     probe.push_input(RandomProbeWave::from_global_row_ids([0]))?;
     probe.finish_input();
     assert!(probe.step_inline().is_err());
+    assert_eq!(probe.state(), RandomProbeState::Failed);
+    assert!(probe.step().is_err());
+    assert!(
+        probe
+            .push_input(RandomProbeWave::from_global_row_ids([0]))
+            .is_err()
+    );
     assert_eq!(io.take_reads(1, &mut Vec::new()), 0);
     drop(probe);
     Ok(())

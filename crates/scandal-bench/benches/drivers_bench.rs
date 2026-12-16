@@ -622,7 +622,7 @@ async fn bench_sorted_probe_vortex(
             if let Some(ref sp) = zone_spans {
                 sorted_probe = sorted_probe.with_zone_spans(sp.clone());
             }
-            let mut sorted_probe = sorted_probe.start();
+            let mut sorted_probe = sorted_probe.start()?;
             sorted_probe.push_input(shard_keys)?;
             sorted_probe.finish_input();
             sorted_probes.push(sorted_probe);
@@ -771,7 +771,7 @@ async fn bench_sorted_probe_parquet(
                 Arc::clone(&scheduler),
             )
             .with_zone_spans(spans.clone())
-            .start();
+            .start()?;
             sorted_probe.push_input(shard_keys)?;
             sorted_probe.finish_input();
             sorted_probes.push(sorted_probe);
@@ -1737,7 +1737,7 @@ async fn bench_scandal_merge(
         if let Some(rows) = parse_arg_val("--merge-window-rows") {
             merge = merge.with_window_rows(rows.parse()?);
         }
-        let mut merge = merge.start();
+        let mut merge = merge.start()?;
         let mut first_batch_ms = None;
         let mut passthrough_rows = 0usize;
         let mut batch_rows = 0usize;
@@ -2312,7 +2312,7 @@ async fn bench_pruned_iceberg_zero_delete_io_s3(
         let mut splitter = Scan::splitter(root_plan, 4)
             .with_scheduler(Arc::clone(&scheduler))
             .with_request(request.clone())
-            .start();
+            .start()?;
         let dummy_nvme = Arc::new(AtomicU64::new(0));
         #[cfg(unix)]
         let empty_fds: Vec<(ObjectId, Arc<File>, u64)> = Vec::new();

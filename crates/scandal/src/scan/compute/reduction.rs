@@ -43,7 +43,7 @@ pub(in crate::scan) struct MergeTask(AccumulatorSet, AccumulatorSet);
 
 impl MergeTask {
     pub(super) fn execute(mut self) -> VortexResult<ComputeOutput> {
-        self.0.merge_from(&mut self.1)?;
+        self.0.merge_planned(&mut self.1)?;
         Ok(ComputeOutput {
             expansion_permit: None,
             outcome: Box::new(ComputeOutcome::Merged(self.0)),
@@ -104,7 +104,7 @@ impl SummaryTask {
             .ok_or_else(|| vortex_err!("missing summary owner"))?;
         let (contribution, _) = reduction.contribute(program, position, None, |state| {
             for (slot, partial) in self.summaries {
-                state.merge_partial(slot, &partial)?;
+                state.merge_planned_partial(slot, &partial)?;
                 context
                     .residual_aggregate_rows
                     .consume_whole(slot, program.aggregates().len());
@@ -271,7 +271,7 @@ impl AccumulatorSet {
             let mut local = Self::try_new(requests)?;
             accumulate(&mut local)?;
             let entry = local.cache_entry(candidate);
-            self.merge_from(&mut local)?;
+            self.merge_planned(&mut local)?;
             entry
         } else {
             accumulate(self)?;

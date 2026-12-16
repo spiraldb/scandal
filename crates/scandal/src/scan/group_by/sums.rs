@@ -23,21 +23,23 @@ pub(super) enum SlotSum {
 
 impl SlotSum {
     pub(super) fn classify(req: &AggRequest, dtype: &DType) -> Option<Self> {
-        if req.func.as_opt::<IntegerSum>() == Some(&SumWidth::Wide) && dtype.is_signed_int() {
+        if req.func().as_opt::<IntegerSum>() == Some(&SumWidth::Wide) && dtype.is_signed_int() {
             return Some(Self::Wide);
         }
         if !dtype.is_int() && !matches!(dtype, DType::Primitive(PType::F32 | PType::F64, _)) {
             return None;
         }
-        if let Some(opts) = req.func.as_opt::<SumV2>() {
+        if let Some(opts) = req.func().as_opt::<SumV2>() {
             return Some(Self::SumV2 {
                 skip_nans: opts.skip_nans,
             });
         }
-        req.func.as_opt::<Combined<Mean>>().map(|opts| Self::Mean {
-            skip_nans: opts.0.skip_nans,
-            skip_count_nans: opts.1.skip_nans,
-        })
+        req.func()
+            .as_opt::<Combined<Mean>>()
+            .map(|opts| Self::Mean {
+                skip_nans: opts.0.skip_nans,
+                skip_count_nans: opts.1.skip_nans,
+            })
     }
 }
 

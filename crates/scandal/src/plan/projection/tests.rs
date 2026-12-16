@@ -65,11 +65,11 @@ fn mixed_list_partitions_project_x_without_remapping_elements() -> VortexResult<
     let fixed =
         FixedSizeListArray::try_new(elements.clone(), 3, Validity::NonNullable, 1)?.into_array();
     let fixed_masks = FieldMaskOps::from_field_indices(fixed.dtype(), &[0]);
-    let fixed_request = ScanRequest::project_masks(fixed.dtype(), None, &fixed_masks)?;
-    let expected = fixed_request
-        .expected_output_dtype()
-        .expect("bound projection");
-    let projected = FieldMaskOps::project_leaf(fixed, &fixed_masks, true, &mut ctx)?;
+    // The positional decoder can project fixed-size elements. Vortex's
+    // expression ListTransform only accepts variable-size lists.
+    assert!(ScanRequest::project_masks(fixed.dtype(), None, &fixed_masks).is_err());
+    let expected = FieldMaskOps::project_dtype(fixed.dtype(), &fixed_masks);
+    let projected = FieldMaskOps::project_array(fixed, &expected, true, &mut ctx)?;
     assert_eq!(projected.dtype(), &expected);
     let offsets = PrimitiveArray::from_iter([0_u32, 1, 3]).into_array();
     let packed = ListArray::try_new(

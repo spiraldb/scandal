@@ -61,7 +61,7 @@ impl PartialWindow {
                 .enumerate()
                 .all(|(slot, request)| {
                     program.has_stable_aggregate_input(slot)
-                        && !request.input.as_ref().is_some_and(expr_contains_row_idx)
+                        && !request.input().is_some_and(expr_contains_row_idx)
                 }),
             "Partial delivery requires stable, position-independent aggregate inputs"
         );

@@ -59,7 +59,7 @@ use crate::plan::{ConjunctSatisfaction, Plan, ReadBuffers, RowSet};
 use crate::sync::Waiter;
 
 use super::agg::AccumulatorSet;
-use super::frontier::{DiscoveryGuard, Morsel, PendingSubtree};
+use super::frontier::{DiscoveryGuard, PendingSubtree};
 use super::planner::Selection;
 use super::planner::fields::ProjectInput;
 use super::planner::metadata_aggregates::AggregateInputs;
@@ -296,12 +296,6 @@ impl ComputeSnapshot {
     fn resolve(&self, execution: &mut MorselExecution, idx: usize, live: &RowSet) {
         let generation = self.generation(idx);
         Selection::new(live, &mut execution.satisfaction_by_slot).resolve(idx, generation);
-    }
-
-    pub(crate) fn row_idx_base(&self, morsel: &Morsel) -> u64 {
-        self.bindings
-            .row_idx_offset
-            .saturating_add(morsel.physical_row_range().start)
     }
 
     pub(in crate::scan) fn residuals<'a>(

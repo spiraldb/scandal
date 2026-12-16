@@ -214,7 +214,7 @@ fn split_and_window_keep_the_child_origin_and_residual() -> VortexResult<()> {
     });
     let mut splitter = Splitter::builder(plan, 2)
         .with_request(request.clone())
-        .start();
+        .start()?;
     let SplitterProgress::Done(parts) = splitter.step()? else {
         panic!("resident lookup requested I/O")
     };
@@ -332,7 +332,7 @@ fn prepared_postings_are_local_to_one_execution_and_must_fit_the_child() -> Vort
         if malformed {
             let mut splitter = Splitter::builder(indexed, 2)
                 .with_request(request.clone())
-                .start();
+                .start()?;
             let SplitterProgress::Done(parts) = splitter.step()? else {
                 panic!("resident lookup requested I/O")
             };

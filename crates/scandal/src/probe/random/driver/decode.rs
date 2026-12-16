@@ -2,38 +2,19 @@
 use super::key_match::expand_row_set_ordinals;
 use super::{RandomPayloadProjection, RandomProbeBatch};
 use crate::morsel::CanonicalSlots;
-use crate::probe::projection::ReadyProjection;
+use crate::probe::projection::{ProbeOutput, ReadyProjection};
 use std::sync::Arc;
 use vortex_array::arrays::{ChunkedArray, PrimitiveArray};
-use vortex_array::dtype::{DType, FieldNames, Nullability, StructFields};
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
 use vortex_buffer::BitBufferMut;
 use vortex_error::VortexResult;
 use vortex_mask::Mask;
 
-use crate::plan::{ColumnSelection, FieldMaskOps, FieldSource, Plan};
+use crate::plan::{FieldSource, Plan};
 
 impl RandomProbeBatch {
-    fn build_empty_output(
-        root: Option<Arc<Plan>>,
-        proj_cols: &ColumnSelection,
-    ) -> VortexResult<ArrayRef> {
-        let dtype = match root {
-            Some(file) => {
-                let dtype = file.dtype();
-                FieldMaskOps::project_dtype(dtype, &proj_cols.to_field_masks(dtype))
-            }
-            None => DType::Struct(
-                StructFields::new(FieldNames::default(), Vec::new()),
-                Nullability::NonNullable,
-            ),
-        };
-        Ok(Canonical::try_empty(&dtype)?.into_array())
-    }
-
     pub(super) fn decode_and_scatter(
-        root: Option<Arc<Plan>>,
-        proj_cols: &ColumnSelection,
+        output: &ProbeOutput,
         slots: &CanonicalSlots,
         ctx: &mut ExecutionCtx,
         wave_len: usize,
@@ -49,7 +30,7 @@ impl RandomProbeBatch {
             if wave.rows(spec.projection_id).is_empty() {
                 continue;
             }
-            let decoded = wave.decode(spec.projection_id, slots, ctx)?;
+            let decoded = output.decode(wave, spec.projection_id, slots, ctx)?;
             let decoded_len = u64::try_from(decoded.len()).unwrap_or(0);
 
             let mappings_sorted = spec.mappings.windows(2).all(|w| w[0].0 <= w[1].0);
@@ -98,7 +79,7 @@ impl RandomProbeBatch {
         let found_mask = Mask::from_buffer(found_bits.freeze());
 
         if scatter_pairs.is_empty() || chunk_arrays.is_empty() {
-            let empty_arr = Self::build_empty_output(root, proj_cols)?;
+            let empty_arr = Canonical::try_empty(&output.dtype)?.into_array();
             return Ok(RandomProbeBatch {
                 batch: empty_arr,
                 request_indices: Vec::new(),
@@ -112,8 +93,7 @@ impl RandomProbeBatch {
         let concatenated = if chunk_arrays.len() == 1 {
             chunk_arrays.remove(0)
         } else {
-            let dt = chunk_arrays[0].dtype().clone();
-            ChunkedArray::try_new(chunk_arrays, dt)?.into_array()
+            ChunkedArray::try_new(chunk_arrays, output.dtype.clone())?.into_array()
         };
 
         let request_indices: Vec<u32> = scatter_pairs.iter().map(|&(r, _)| r).collect();
