@@ -134,12 +134,6 @@ LogicalOperatorPtr TryReplaceAggregate(ClientContext &context, LogicalOperatorPt
     // The scan now evaluates the table filters.
     get->table_filters.ClearFilters();
 
-    // This bound table scan publishes a single combined row. Asking DuckDB
-    // to preserve insertion order here serializes the entire source pipeline.
-    if (is_table_scan(get->function)) {
-        get->function.order_preservation_type = OrderPreservationType::NO_ORDER;
-    }
-
     // GET now returns one column per aggregate.
     const vector<ColumnIndex> scan_column_ids = get->GetColumnIds();
     auto &column_ids = get->GetMutableColumnIds();

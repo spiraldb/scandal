@@ -171,7 +171,7 @@ unique_ptr<FunctionData> TableScanBind(ClientContext &context,
 // DuckDB identifies common subplans by serialization. The arguments alone lose complex
 // predicates removed from DuckDB's plan and can merge scans with different filters.
 void TableScanSerialize(Serializer &serializer, const optional_ptr<FunctionData> data,
-                        const BoundTableFunction &function) {
+                        const BoundTableFunction &) {
     if (!dynamic_cast<BinarySerializer *>(&serializer)) {
         throw SerializationException("Scandal table scan needs a binary serializer");
     }
@@ -181,9 +181,6 @@ void TableScanSerialize(Serializer &serializer, const optional_ptr<FunctionData>
     serializer.WriteProperty(102, "types", bind.source->types);
     serializer.WriteProperty(103, "names", bind.source->names);
     serialize_scan_state(serializer, bind.ffi_bind);
-    // Deserializing starts from the catalog definition, before scan rewrites.
-    serializer.WritePropertyWithDefault<bool>(105, "no_order",
-                                              function.order_preservation_type == OrderPreservationType::NO_ORDER);
 }
 
 unique_ptr<FunctionData> TableScanDeserialize(Deserializer &deserializer, BoundTableFunction &function) {
@@ -197,9 +194,8 @@ unique_ptr<FunctionData> TableScanDeserialize(Deserializer &deserializer, BoundT
     auto expected_types = deserializer.ReadProperty<vector<LogicalType>>(102, "types");
     auto expected_names = deserializer.ReadProperty<vector<string>>(103, "names");
     auto state = deserializer.ReadProperty<string>(104, "vortex_state");
-    if (deserializer.ReadPropertyWithDefault<bool>(105, "no_order")) {
-        function.order_preservation_type = OrderPreservationType::NO_ORDER;
-    }
+    // Older plans recorded a per-aggregate ordering override.
+    (void)deserializer.ReadPropertyWithDefault<bool>(105, "no_order");
     vector<LogicalType> types;
     vector<Identifier> names;
     auto bind = BindSource(context, info, std::move(files), std::move(args), types, names);
@@ -451,6 +447,9 @@ TableFunction MakeTableScan(const shared_ptr<TableScanInfo> &info, idx_t extra_a
     fn.function_info = info;
     fn.init_global = TableScanInitGlobal;
     fn.init_local = TableScanInitLocal;
+    // Both snapshot and execution roots use ScanOrder::Unordered. Claiming
+    // insertion order can force DuckDB to run the source on one worker.
+    fn.order_preservation_type = OrderPreservationType::NO_ORDER;
     fn.projection_pushdown = true;
     fn.projection_expression_pushdown = TableScanPushdownListLength;
     fn.filter_pushdown = true;

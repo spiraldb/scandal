@@ -93,6 +93,42 @@ fn assert_same(conn: &ConnectionRef, source: &str, query: &str) -> VortexResult<
 }
 
 #[test]
+fn grouped_distinct_uses_parallel_scans_with_insertion_order_enabled() -> VortexResult<()> {
+    static FINISHED: AtomicUsize = AtomicUsize::new(0);
+    let dir = tempdir().map_err(|e| vortex_err!("tempdir: {e}"))?;
+    let db = Database::open_in_memory()?;
+    let conn = db.connect()?;
+    scandal_duckdb::initialize(&db)?;
+    write_files(&conn, dir.path())?;
+    let reader = scandal_duckdb::ScandalFormat::Vortex.file_format(&[])?;
+    db.register_table_scan(
+        "counted_scan",
+        scandal_duckdb::TableScan::reader("vortex", reader).with_worker_cleanup(|| {
+            FINISHED.fetch_add(1, Ordering::Relaxed);
+        }),
+    )?;
+    let source = format!("counted_scan('{}/*.vortex')", dir.path().display());
+    conn.query("SET preserve_insertion_order=true")?;
+    for threads in [1, 4] {
+        conn.query(&format!("SET threads={threads}"))?;
+        FINISHED.store(0, Ordering::Relaxed);
+        assert_same(
+            &conn,
+            &source,
+            "SELECT cat, count(DISTINCT id % 10000) AS n, sum(id) FROM {t} \
+             GROUP BY cat ORDER BY n DESC, cat LIMIT 5",
+        )?;
+        let finished = FINISHED.load(Ordering::Relaxed);
+        if threads == 1 {
+            assert_eq!(finished, 1);
+        } else {
+            assert!(finished > 1, "grouped scan ran serially");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn first_and_any_value_differ_on_leading_null() -> VortexResult<()> {
     let dir = tempdir().map_err(|e| vortex_err!("tempdir: {e}"))?;
     let db = Database::open_in_memory()?;
