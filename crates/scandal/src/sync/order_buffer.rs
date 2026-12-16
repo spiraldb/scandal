@@ -1090,17 +1090,20 @@ mod tests {
         drop(g_pioneer);
         assert!(matches!(buf.pop_next(), OrderedStep::Batch { .. }));
         assert_eq!(buf.buffered_bytes(), 0);
+        assert_eq!(buf.buffered_bytes_relaxed(), 0);
         assert!(parked_waiter.has_advanced());
         assert!(buf.try_admit(200).is_ok());
 
         // Buffer [300..400) to hit ceiling again, park [250..300), then cancel() -> purges & wakes!
         buf.guard(300..400).emit(100, vec![0xCD; 2048]);
         assert_eq!(buf.buffered_bytes(), 2048);
+        assert_eq!(buf.buffered_bytes_relaxed(), 2048);
         let cancel_waiter = buf
             .try_admit(250)
             .expect_err("non-pioneer at 250 must block");
         buf.cancel();
         assert_eq!(buf.buffered_bytes(), 0);
+        assert_eq!(buf.buffered_bytes_relaxed(), 0);
         assert!(buf.is_done());
         assert!(cancel_waiter.has_advanced());
         assert!(matches!(buf.pop_next(), OrderedStep::Done));
