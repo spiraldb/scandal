@@ -7,3 +7,5 @@ crates/scandal-duckdb/duckdb
 
 # Local tool history
 .history
+
+__pycache__/

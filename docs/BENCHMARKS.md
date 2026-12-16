@@ -1,6 +1,17 @@
 # ScanDAL Benchmarks
 
-For the latest [eight-worker NVMe results](qualification/tokio-turns/README.md), see the DataFusion and DuckDB comparison on Intel Xeon.
+<!-- benchmarks:start -->
+GCP Intel Xeon 2.80 GHz, CPUs 0-7, local NVMe. 8 workers, 5 warm runs per reader. We divide Scandal’s median elapsed time by the native Parquet or upstream Vortex v1 median for each query, then take the geometric mean. **Below 1 favors Scandal.**
+
+| Workload | DataFusion Parquet | DataFusion Vortex | DuckDB Parquet | DuckDB Vortex |
+| --- | ---: | ---: | ---: | ---: |
+| TPC-H SF1 · 22 queries | 0.912 | 1.003 | 1.073 | 1.026 |
+| ClickBench 10M · 9 queries | 0.754 | 0.841 | 0.948 | 1.409 |
+<!-- benchmarks:end -->
+
+[Detailed results and sample sources](results.md) · [Run the suites](../benchmarks/README.md)
+
+## Historical studies
 
 These earlier tables compare ScanDAL (*Scanning Data Access Layer*) with native engine and format readers on local NVMe. For simulated object storage with a 30 ms delay, see the [paired DataFusion runs](performance/overlap.md#datafusion-controls).
 

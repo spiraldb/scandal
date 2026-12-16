@@ -1,0 +1,55 @@
+{
+  "xeon-sql": {
+    "suite": "sql",
+    "label": "GCP Intel Xeon, CPUs 0–7, local NVMe",
+    "recorded_in": "d3f4d35d",
+    "directory": "qualification/tokio-turns",
+    "workers": 8,
+    "rounds": 5
+  },
+  "m5-taxi": {
+    "suite": "taxi",
+    "label": "Apple M5 Max, local NVMe and public S3 from outside AWS",
+    "recorded_in": "7e26baaa",
+    "directory": "qualification/v1",
+    "rounds": 5
+  },
+  "m5-scaling": {
+    "suite": "scaling",
+    "label": "Apple M5 Max, local NVMe",
+    "recorded_in": "f7e542bd",
+    "directory": "qualification/reduction",
+    "workers": [1, 4, 8, 18],
+    "rounds": 5
+  },
+  "m5-storage": {
+    "suite": "storage",
+    "label": "Apple M5 Max, simulated 50 ms, 100 MiB/s, 5 MiB burst. Q2 uses the reduction rerun.",
+    "recorded_in": "0e4eab55",
+    "directory": "measurements/m5-storage",
+    "workers": 8,
+    "rounds": 3
+  },
+  "legacy-probes": {
+    "suite": "probes",
+    "label": "Historical 50 ms simulation. Only rounded summaries survive.",
+    "recorded_in": "0e4eab55",
+    "source": "docs/BENCHMARKS.md",
+    "results": {
+      "Vortex": {"p50_ms": 0.50, "hit_pct": 99.7, "speedup": 107.1},
+      "Parquet": {"p50_ms": 2.83, "hit_pct": 98.6, "speedup": 19.6}
+    }
+  },
+  "legacy-merge": {
+    "suite": "merge",
+    "label": "Historical unoptimized CI profile, local and simulated 50 ms, three warm runs",
+    "recorded_in": "0e4eab55",
+    "source": "docs/QUALIFICATION.md",
+    "results": [
+      {"store": "local", "page_rows": 65536, "first_ms": 237, "total_ms": 237, "gets": null},
+      {"store": "local", "page_rows": 8192, "first_ms": 58, "total_ms": 394, "gets": null},
+      {"store": "s3_50ms", "page_rows": 65536, "first_ms": 480, "total_ms": 480, "gets": 48},
+      {"store": "s3_50ms", "page_rows": 8192, "first_ms": 277, "total_ms": 4070, "gets": 253}
+    ]
+  }
+}

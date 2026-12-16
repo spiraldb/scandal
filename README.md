@@ -31,16 +31,16 @@ With N query engines and M formats, separate readers can mean N × M implementat
 
 ## Benchmark results
 
-We compared Scandal with each host’s native Parquet reader and upstream Vortex v1 on local NVMe. **Below 1 is faster for Scandal.** For each query we divided Scandal’s median SQL time by the corresponding reader’s median, then took the geometric mean across queries.
+<!-- benchmarks:start -->
+GCP Intel Xeon 2.80 GHz, CPUs 0-7, local NVMe. 8 workers, 5 warm runs per reader. We divide Scandal’s median elapsed time by the native Parquet or upstream Vortex v1 median for each query, then take the geometric mean. **Below 1 favors Scandal.**
 
-| Local workload | DataFusion Parquet | DataFusion Vortex | DuckDB Parquet | DuckDB Vortex |
+| Workload | DataFusion Parquet | DataFusion Vortex | DuckDB Parquet | DuckDB Vortex |
 | --- | ---: | ---: | ---: | ---: |
-| TPC-H SF1 · 22 queries | 0.910 | 0.997 | 1.084 | 1.004 |
-| ClickBench · 9 queries on 10M synthetic rows | 0.771 | 0.820 | 1.103 | 1.022 |
+| TPC-H SF1 · 22 queries | 0.912 | 1.003 | 1.073 | 1.026 |
+| ClickBench 10M · 9 queries | 0.754 | 0.841 | 0.948 | 1.409 |
+<!-- benchmarks:end -->
 
-These runs used eight workers on a GCP Intel Xeon VM, optimizer-enabled Scandal and five warm executions per query after registration. Scandal was 9% faster on DataFusion Parquet for TPC-H and 23% faster for ClickBench. DuckDB Parquet remains a gap, with Scandal taking 8–10% longer. The averages hide variation. On DataFusion Vortex, Scandal was close to even overall on TPC-H but slower on 16 of 22 queries.
-
-[Per-query samples and reproduction](docs/qualification/tokio-turns/README.md) include a separate comparison of Tokio scheduling policies at SF10. The [earlier Apple M5 Max study](docs/V1.md) covers worker scaling, simulated storage and public S3 from outside the provider region. The machines and revisions differ, so the two studies cannot isolate a code change.
+[Interactive results](docs/benchmarks.html) · [Per-query measurements](docs/results.md) · [Reproduce or update](benchmarks/README.md)
 
 ## Feature coverage in this harness
 

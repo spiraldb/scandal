@@ -1,0 +1,40 @@
+<svg id="dark" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 260 224" fill="none">
+  <style>
+    svg { --paper: #fcfcf9; --line: #646462; --dot: #d4d4d2; --accent: #1d0fed; --pair: #8b83f6; }
+    svg:target { --paper: #171716; --line: #bebebb; --dot: #3c3c3a; --accent: #6e5cff; --pair: #a5a0f8; }
+    #layer { color: var(--line); }
+    #selected { color: var(--accent); }
+  </style>
+  <defs>
+    <pattern id="dots" width="13" height="13" patternUnits="userSpaceOnUse">
+      <circle cx="6.5" cy="6.5" r="1" fill="var(--dot)"/>
+    </pattern>
+    <g id="column" stroke="currentColor" stroke-linejoin="round" stroke-width=".85">
+      <path d="M0 0l90-45 16 8v10L16 18 0 10Z" fill="var(--paper)"/>
+      <path d="M0 0l16 8 90-45v10L16 18 0 10Z" fill="currentColor" fill-opacity=".16"/>
+      <path d="M16 8v10l90-45v-10Z" fill="currentColor" fill-opacity=".2"/>
+      <path d="M18-9l16 8V9m2-27 16 8V0m2-27 16 8v10m2-27 16 8v10" opacity=".65"/>
+    </g>
+    <g id="selected">
+      <use href="#column"/>
+      <path d="M0 0l90-45 16 8L16 8Z" fill="currentColor" opacity=".87"/>
+      <path d="M0 0l16 8v10L0 10Z" fill="currentColor"/>
+      <path d="M18-9l16 8m2-17 16 8m2-17 16 8m2-17 16 8" stroke="var(--pair)" stroke-width=".8"/>
+    </g>
+    <g id="layer">
+      <use href="#column"/>
+      <use href="#selected" x="20" y="10"/>
+      <use href="#column" x="40" y="20"/>
+      <use href="#column" x="60" y="30"/>
+      <use href="#selected" x="80" y="40"/>
+      <use href="#column" x="100" y="50"/>
+    </g>
+  </defs>
+  <path fill="url(#dots)" d="M0 0h260v224H0z"/>
+  <use href="#layer" x="27" y="148"/>
+  <use href="#layer" x="27" y="117"/>
+  <use href="#layer" x="27" y="86"/>
+  <path stroke="var(--accent)" stroke-dasharray="2 3" d="M47 96V57m16 47V65m44 61V87m16 47V95m90-6V50"/>
+  <use href="#selected" x="47" y="57"/>
+  <use href="#selected" x="107" y="87"/>
+</svg>

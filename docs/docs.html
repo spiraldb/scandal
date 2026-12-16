@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="description" content="Run a scan in DataFusion or DuckDB, reproduce the benchmarks, and implement a format or host.">
+<title>Documentation · ScanDAL</title>
+<link rel="icon" href="explainer/assets/favicon.svg">
+<script src="explainer/appearance.js"></script>
+<link rel="stylesheet" href="explainer/styles.css">
+<link rel="stylesheet" href="site.css">
+</head>
+<body data-site="docs">
+<a class="skip-link" href="#main">Skip to content</a>
+<div id="sp-topbar"></div>
+<noscript><nav><a href="index.html">Overview</a> · <a href="benchmarks.html">Benchmarks</a> · <a href="docs.html">Documentation</a> · <a href="explainer/index.html">The Book</a></nav></noscript>
+<div class="layout">
+<main id="main">
+<h1>Documentation</h1>
+<p>ScanDAL is an experimental Rust scan engine. The quickest way to try it is to run the taxi example from the <a href="https://github.com/spiraldb/scandal">repository</a>. It runs the same SQL through several readers and checks that the answers agree.</p>
+
+<h2 id="start">Run a first scan</h2>
+<p>From the repository root, run the DataFusion example with the public November 2023 New York taxi files. The command uses the Ohm toolchain and reads two public S3 objects. You can also substitute a local directory containing <a href="https://vortex-public-benchmark-fixtures.s3.us-east-1.amazonaws.com/random-access/v1/random_access/taxi/taxi.parquet">taxi.parquet</a> and <a href="https://vortex-public-benchmark-fixtures.s3.us-east-1.amazonaws.com/random-access/v1/taxi/taxi.vortex">taxi.vortex</a> for <code>s3</code>.</p>
+<pre><code>cargo +ohm run --locked --profile samply -p scandal-bench \
+  --features taxi-s3 --example taxi_df -- 5 s3 selective</code></pre>
+<p>The three arguments set the number of rounds, storage location and workload. Each CSV row reports one reader’s setup time, time to first output, total time in microseconds and the two results.</p>
+<!-- benchmarks:start -->
+<table>
+  <thead><tr><th>Workload</th><th>Qualifying trips</th><th>Tip sum (cents)</th></tr></thead>
+  <tbody>
+    <tr><th scope="row"><code>dense</code></th><td>3,339,715</td><td>1,208,332,780</td></tr>
+    <tr><th scope="row"><code>selective</code></th><td>414,513</td><td>447,249,131</td></tr>
+    <tr><th scope="row"><code>limit</code></th><td>1,024</td><td>204,800</td></tr>
+  </tbody>
+</table>
+<div class="links"><a href="benchmarks.html#taxi">Compare the timings →</a><a href="measurements/xeon-20261216-8cb0c595-taxi/taxi/taxi-s3-df-selective.csv" download>Download example CSV ↓</a></div>
+<!-- benchmarks:end -->
+
+<h2 id="datafusion">DataFusion</h2>
+<p>To read a local file in a DataFusion 56 application, add the workspace’s <code>scandal-datafusion</code> crate and register its SQL table functions. They open footers during planning and require a multithreaded Tokio runtime. This example assumes <code>taxi.parquet</code> is in your working directory.</p>
+<pre><code>use datafusion::prelude::SessionContext;
+use scandal_datafusion::register_scandal_table_functions;
+
+#[tokio::main]
+async fn main() -&gt; datafusion::common::Result&lt;()&gt; {
+    let ctx = SessionContext::new();
+    register_scandal_table_functions(&amp;ctx);
+    ctx.sql("SELECT COUNT(*) FROM scandal_parquet('taxi.parquet')")
+        .await?
+        .show()
+        .await
+}</code></pre>
+<p>Use <code>scandal_vortex('taxi.vortex')</code> for Vortex. A directory or glob selects matching files. For a remote URL, register the object store with the session first.</p>
+<p>The table functions use default settings. For repeated queries, register a <code>ScandalTableProvider</code> once. To opt into ScanDAL’s optimizer rules, import <code>SessionStateBuilderExt</code> and call <code>with_scandal_optimizer_rules()</code> before building the session state. The <a href="https://github.com/spiraldb/scandal/blob/develop/crates/scandal-bench/examples/taxi_df.rs">taxi example</a> shows both steps.</p>
+
+<h2 id="duckdb">DuckDB</h2>
+<p>The DuckDB integration has its own Cargo workspace. Run its example against the same local files, replacing <code>./taxi</code> with the directory containing both formats.</p>
+<pre><code>cargo +ohm run --manifest-path crates/scandal-duckdb/Cargo.toml \
+  --profile samply --example taxi_duck -- 5 ./taxi selective</code></pre>
+<p>The example initializes the extension in an embedded DuckDB database, creates a view per reader and reuses connections across rounds. For public S3 reads, replace the directory with <code>s3</code>. DuckDB needs the <code>httpfs</code> extension installed in advance. The remote run omits the Vortex v1 baseline.</p>
+<div class="links"><a href="https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/examples/taxi_duck.rs">DuckDB example ↗</a><a href="explainer/engine.html#drivers">How the adapters deliver batches →</a></div>
+
+<h2 id="reproduce">Reproduce the benchmarks</h2>
+<p>From the repository root, use Python 3.11 or newer to check or export the published numbers offline. These commands read the archived measurements.</p>
+<pre><code>python3 benchmarks/bench.py render --check
+python3 benchmarks/bench.py export &gt; results.json</code></pre>
+<p>To measure your checkout, start with a single DataFusion query. The SQL suite builds both hosts and runs TPC-H and ClickBench. Results stay under <code>target/benchmarks/</code> until you explicitly publish a run.</p>
+<pre><code>python3 benchmarks/bench.py run smoke
+python3 benchmarks/bench.py run sql --name local-sql
+python3 benchmarks/bench.py run publication --dry-run</code></pre>
+<p>For taxi, put both files in <code>./taxi</code> and run <code>python3 benchmarks/bench.py run taxi --mirror ./taxi</code>. This suite also reads public S3. The storage, probe and merge suites simulate remote reads locally.</p>
+<div class="links"><a href="https://github.com/spiraldb/scandal/blob/develop/benchmarks/README.md">Runner and publishing guide ↗</a><a href="results.md">Selected measurements</a></div>
+
+<h2 id="extend">Extend ScanDAL</h2>
+<dl class="topics">
+  <dt><a href="explainer/format.html#leaf">Implement a format</a></dt><dd>Start with a decoder. Add field access, statistics and lazy metadata as the format allows. Compare each optimization with the reference decoder.</dd>
+  <dt><a href="explainer/engine.html">Connect an engine</a></dt><dd>Translate expressions and ordering requirements. Use the scan agreement to decide which operators the host must keep.</dd>
+  <dt><a href="explainer/hosts.html#pull">Drive a scan</a></dt><dd>Poll for work, service reads through the host and return completions. Handle cancellation and late completions before releasing resources.</dd>
+  <dt><a href="explainer/trace.html">Trace a query</a></dt><dd>Follow a physical read back to the planner decision that requested it.</dd>
+</dl>
+<div class="links"><a href="explainer/index.html#chapters">Browse the book →</a><a href="CAPABILITIES.md">Implementation coverage →</a></div>
+</main>
+<nav class="contents" aria-label="On this page"></nav>
+</div>
+<script src="explainer/shell.js"></script>
+<script src="site.js"></script>
+
+</body>
+</html>
