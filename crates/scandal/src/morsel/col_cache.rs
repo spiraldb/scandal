@@ -180,49 +180,71 @@ impl ColumnCache {
             return Ok(None);
         };
         for entry in bucket.iter_mut() {
-            match entry {
-                CacheEntry::FullMorsel { morsel_rows, array } => {
-                    if target_rows.len() == *morsel_rows
-                        && target_rows.bounds() == Some(0..*morsel_rows)
-                    {
-                        return Ok(Some(array.clone()));
-                    }
-                    if target_rows.bounds().is_none_or(|b| b.end <= *morsel_rows) {
-                        let mask =
-                            target_rows
-                                .slice_to_mask(0..*morsel_rows)
-                                .unwrap_or_else(|| {
-                                    Mask::new_false(
-                                        usize::try_from(*morsel_rows).unwrap_or(usize::MAX),
-                                    )
-                                });
-                        let filtered = filter_preserving_dict(array, mask)?;
-                        return Ok(Some(filtered));
-                    }
-                }
-                CacheEntry::Narrowed {
-                    base_rows,
-                    base_array,
-                    pending,
-                    cur_rows,
-                } if cur_rows == target_rows => {
-                    if pending.is_empty() {
-                        return Ok(Some(base_array.clone()));
-                    }
-                    let mut iter = pending.drain(..);
-                    if let Some(first) = iter.next() {
-                        let composed = iter.fold(first, |acc, m| acc.intersect_by_rank(&m));
-                        let filtered = filter_preserving_dict(base_array, composed)?;
-                        *base_array = filtered.clone();
-                        *base_rows = cur_rows.clone();
-                        return Ok(Some(filtered));
-                    }
+            if let CacheEntry::Narrowed {
+                base_rows,
+                base_array,
+                pending,
+                cur_rows,
+            } = entry
+                && cur_rows == target_rows
+            {
+                if pending.is_empty() {
                     return Ok(Some(base_array.clone()));
                 }
-                _ => {}
+                let mut iter = pending.drain(..);
+                if let Some(first) = iter.next() {
+                    let composed = iter.fold(first, |acc, m| acc.intersect_by_rank(&m));
+                    let filtered = filter_preserving_dict(base_array, composed)?;
+                    *base_array = filtered.clone();
+                    *base_rows = cur_rows.clone();
+                    return Ok(Some(filtered));
+                }
+                return Ok(Some(base_array.clone()));
             }
         }
-        Ok(None)
+        let mut newly_narrowed = None;
+        let mut result = None;
+        for entry in bucket.iter() {
+            if let CacheEntry::FullMorsel { morsel_rows, array } = entry {
+                if target_rows.len() == *morsel_rows
+                    && target_rows.bounds() == Some(0..*morsel_rows)
+                {
+                    result = Some(array.clone());
+                    break;
+                }
+                if target_rows.bounds().is_none_or(|b| b.end <= *morsel_rows) {
+                    if let Some(bounds) = target_rows.bounds()
+                        && bounds.end - bounds.start == target_rows.len()
+                    {
+                        let start = usize::try_from(bounds.start).unwrap_or(usize::MAX);
+                        let end = usize::try_from(bounds.end).unwrap_or(usize::MAX);
+                        result = Some(array.slice(start..end)?);
+                        break;
+                    }
+                    let mask =
+                        target_rows
+                            .slice_to_mask(0..*morsel_rows)
+                            .unwrap_or_else(|| {
+                                Mask::new_false(
+                                    usize::try_from(*morsel_rows).unwrap_or(usize::MAX),
+                                )
+                            });
+                    let filtered = filter_preserving_dict(array, mask)?;
+                    newly_narrowed = Some(CacheEntry::Narrowed {
+                        base_rows: target_rows.clone(),
+                        base_array: filtered.clone(),
+                        pending: SmallVec::new(),
+                        cur_rows: target_rows.clone(),
+                    });
+                    result = Some(filtered);
+                    break;
+                }
+            }
+        }
+        if let Some(narrowed) = newly_narrowed {
+            bucket.push(narrowed);
+        }
+        Ok(result)
     }
 
     /// Inserts a decoded `FullMorsel` array for `(slot, 0..morsel_rows)`.

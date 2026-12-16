@@ -16,6 +16,7 @@ mod list_view;
 mod primitive;
 mod rle;
 mod run_end;
+mod selection;
 mod sequence;
 mod spatial;
 mod struct_;

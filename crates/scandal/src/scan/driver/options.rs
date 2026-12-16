@@ -46,6 +46,9 @@ pub struct ScanOptions {
     /// An independent expansion retains capacity through its last descendant. A container
     /// releases provisional capacity at publication. Defaults to unlimited.
     pub max_expansion_permits_per_scan: usize,
+    /// Opt-in flag allowing filtered morsels to defer physical array compaction when the host
+    /// supports lazy selection masks (`false` default).
+    pub lazy_selection_output: bool,
 }
 
 impl PartialEq for ScanOptions {
@@ -63,6 +66,7 @@ impl PartialEq for ScanOptions {
             && self.target_pending_expansions_per_worker
                 == other.target_pending_expansions_per_worker
             && self.max_expansion_permits_per_scan == other.max_expansion_permits_per_scan
+            && self.lazy_selection_output == other.lazy_selection_output
     }
 }
 
@@ -94,6 +98,7 @@ impl ScanOptions {
             kv_cache: None,
             target_pending_expansions_per_worker: 1,
             max_expansion_permits_per_scan: usize::MAX,
+            lazy_selection_output: false,
         }
     }
 
@@ -155,6 +160,13 @@ impl ScanOptions {
     #[must_use]
     pub const fn with_max_expansion_permits_per_scan(mut self, limit: usize) -> Self {
         self.max_expansion_permits_per_scan = if limit == 0 { 1 } else { limit };
+        self
+    }
+
+    /// Enables or disables lazy selection-mask output on filtered morsels (`false` default).
+    #[must_use]
+    pub const fn with_lazy_selection_output(mut self, enabled: bool) -> Self {
+        self.lazy_selection_output = enabled;
         self
     }
 }
