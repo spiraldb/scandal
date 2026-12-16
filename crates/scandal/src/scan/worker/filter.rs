@@ -5,11 +5,11 @@ mod offers;
 use super::evidence::{FieldWave, Resident};
 use super::reads::ReadDependencies;
 use super::*;
-use crate::scan::compute::{LiveInputs, should_use_full_span};
-use crate::scan::planner::evaluation::{DictionaryInput, Evaluation};
+use crate::scan::compute::LiveInputs;
+pub(super) use crate::scan::planner::evaluation::BoundFields;
+use crate::scan::planner::evaluation::{DictionaryInput, DictionaryValues, Exact, PredicateStep};
 use crate::scan::planner::fields::FieldDemand;
-pub(super) use bind::{BoundFields, Prepared};
-use bind::{DictionaryValues, Exact};
+pub(super) use bind::Prepared;
 pub(super) use offers::{Admission, Offers};
 
 impl ScanWorker {
@@ -41,52 +41,7 @@ impl ScanWorker {
         order: Vec<usize>,
     ) -> VortexResult<()> {
         let active_rows = execution.morsel.live_rows.clone();
-        if order.len() > 1 && matches!(execution.morsel.plan.as_ref(), Plan::Struct { .. }) {
-            return self.start_prefilter_evidence_wave(execution, order, active_rows);
-        }
         self.advance_filter_step(execution, order, 0, active_rows, &ReadBuffers::empty())
-    }
-
-    pub(super) fn start_prefilter_evidence_wave(
-        &mut self,
-        mut execution: MorselExecution,
-        order: Vec<usize>,
-        active_rows: RowSet,
-    ) -> VortexResult<()> {
-        let program = Arc::clone(self.planner.request.program());
-        let mut wave = FieldWave::default();
-
-        // Apply resident proofs before pricing any optional cold work.
-        for &c_idx in &order {
-            Selection::new(&active_rows, &mut execution.satisfaction_by_slot).promote(c_idx);
-            if self
-                .planner
-                .residuals(&execution.satisfaction_by_slot)
-                .covers(c_idx)
-            {
-                continue;
-            }
-            let conjunct = &program.conjuncts[c_idx];
-            if self
-                .planner
-                .updates
-                .get(c_idx)
-                .and_then(Option::as_ref)
-                .is_some()
-            {
-                let live_eval = ScanProgram::snapshot_dynamic_expr(&conjunct.eval);
-                if live_eval
-                    .as_opt::<Literal>()
-                    .and_then(|s| s.as_bool_opt())
-                    .is_some_and(|b| b.value() != Some(true))
-                {
-                    self.prune_morsel(execution);
-                    return Ok(());
-                }
-            }
-            self.path_evidence(c_idx, &mut execution, &mut wave)?;
-        }
-        self.start_field_wave(wave, execution, order, 0, active_rows, ReadBuffers::empty())
     }
 
     pub(super) fn accept_filter(&mut self, prepared: Prepared) -> VortexResult<()> {
@@ -136,65 +91,48 @@ impl ScanWorker {
         if !self.resolve_dynamic_snapshots_on_morsel(&mut execution) {
             return Ok(());
         }
-        let program = Arc::clone(self.planner.request.program());
 
         while step < order.len() {
             let c_idx = order[step];
-            Selection::new(&active_rows, &mut execution.satisfaction_by_slot).promote(c_idx);
-            if self
-                .planner
-                .residuals(&execution.satisfaction_by_slot)
-                .covers(c_idx)
-            {
-                prepared = None;
-                step += 1;
-                continue;
-            }
-            let conjunct = &program.conjuncts[c_idx];
-            if self
-                .planner
-                .updates
-                .get(c_idx)
-                .and_then(Option::as_ref)
-                .is_some()
-            {
-                let live_eval = ScanProgram::snapshot_dynamic_expr(&conjunct.eval);
-                if live_eval
-                    .as_opt::<Literal>()
-                    .and_then(|s| s.as_bool_opt())
-                    .is_some_and(|b| b.value() != Some(true))
-                {
-                    self.prune_morsel(execution);
-                    return Ok(());
-                }
-            }
-
             let exact = if let Some(exact) = prepared.take() {
-                exact
-            } else {
-                let mut wave = FieldWave::default();
-                self.path_evidence(c_idx, &mut execution, &mut wave)?;
-                if !wave.is_empty() {
-                    return self.start_field_wave(
-                        wave,
-                        execution,
-                        order,
-                        step,
-                        active_rows,
-                        buffers.clone(),
-                    );
-                }
-                let eval_rows = self
+                if self
                     .planner
                     .residuals(&execution.satisfaction_by_slot)
-                    .outstanding(c_idx, &active_rows)
-                    .into_owned();
-                if eval_rows.is_empty() {
-                    Selection::new(&active_rows, &mut execution.satisfaction_by_slot)
-                        .promote(c_idx);
+                    .covers(c_idx)
+                {
                     step += 1;
                     continue;
                 }
+                exact
+            } else {
+                let eval_rows =
+                    match self
+                        .planner
+                        .predicate_step(&mut execution, &order[step..], &active_rows)
+                    {
+                        PredicateStep::Satisfied => {
+                            step += 1;
+                            continue;
+                        }
+                        PredicateStep::Acquire(slots) => {
+                            let mut wave = FieldWave::default();
+                            for slot in slots {
+                                self.path_evidence(slot, &mut execution, &mut wave)?;
+                            }
+                            if wave.is_empty() {
+                                continue;
+                            }
+                            return self.start_field_wave(
+                                wave,
+                                execution,
+                                order,
+                                step,
+                                active_rows,
+                                buffers.clone(),
+                            );
+                        }
+                        PredicateStep::Evaluate(rows) => rows,
+                    };
 
                 // A cached bitmap can discharge this predicate before any filter reads.
                 if let Some((kv, key)) = self.bitmap_lookup(&mut execution, c_idx) {
@@ -254,12 +192,7 @@ impl ScanWorker {
                     step += 1;
                     continue;
                 }
-                Exact::AsyncLeaf(node, predicate) => {
-                    let eval_rows = self
-                        .planner
-                        .residuals(&execution.satisfaction_by_slot)
-                        .outstanding(c_idx, &active_rows)
-                        .into_owned();
+                Exact::AsyncLeaf(node, predicate, eval_rows) => {
                     let generation = self
                         .planner
                         .updates
@@ -568,10 +501,13 @@ impl ScanWorker {
                 let prepared = io
                     .compute(move |_| {
                         let mut reads = Vec::new();
-                        execution.collect_reads(&program, &codes_plan, &scope, &mut reads)?;
-                        for validity in &ancestor_validities {
-                            execution.collect_reads(&program, validity, &scope, &mut reads)?;
-                        }
+                        execution.collect_dictionary_codes(
+                            &program,
+                            &codes_plan,
+                            &ancestor_validities,
+                            &scope,
+                            &mut reads,
+                        )?;
                         Ok(Box::new(Prepared {
                             execution,
                             order,

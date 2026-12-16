@@ -1,4 +1,4 @@
-use rustc_hash::FxHashSet;
+use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use vortex_array::dtype::FieldPath;
 use vortex_error::VortexResult;
@@ -47,7 +47,7 @@ pub(crate) struct MorselExecution {
     pub(crate) aggregate_inputs: Option<Box<super::AggregateInputs>>,
     pub(crate) satisfaction_by_slot: SatisfactionBySlot,
     pub(crate) decode_cache: DecodeCache,
-    pub(crate) evaluated_col_evidence: FxHashSet<(usize, FieldPath, u64)>,
+    pub(crate) offered_evidence: FxHashMap<usize, Option<u64>>,
     pub(crate) unnest_resume: Option<UnnestResume>,
     /// Tracks whether this morsel has already been credited in `morsels_offered_fused_reads` or
     /// `morsels_with_deferred_reads` once it reached row-level filter I/O scheduling.
@@ -72,7 +72,7 @@ impl MorselExecution {
             morsel,
             satisfaction_by_slot,
             decode_cache: DecodeCache::default(),
-            evaluated_col_evidence: FxHashSet::default(),
+            offered_evidence: FxHashMap::default(),
             unnest_resume: None,
             late_mat_recorded: false,
             read_ahead: None,

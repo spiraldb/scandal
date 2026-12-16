@@ -190,20 +190,11 @@ impl Planner {
             .filter(|&i| demand.outstanding(i))
             .collect();
         let partial = slots.iter().any(|&i| !demand.needs_whole(i));
-        let mut subtree_request = base.residual(&residuals, has_row_restriction || partial);
-        if slots.len() != program.aggregates().len() {
-            let root = base.root_dtype(lazy_dtype);
-            let payload = FieldDemand::payload_for(program, root, demand);
-            // A generation-specific proof can expire while the file opens.
-            let filters = (0..program.conjuncts().len())
-                .filter(|&i| program.dyn_updates()[i].is_some() || !residuals.covers(i));
-            let masks = program
-                .masks()
-                .with_filters(&payload, root, filters)
-                .to_field_masks(root);
-            subtree_request.retain_aggregates(slots, masks);
-        }
-        subtree_request
+        let inputs = (slots.len() != program.aggregates().len()).then(|| {
+            let payload = FieldDemand::payload_for(program, base.root_dtype(lazy_dtype), demand);
+            (slots, payload.into_owned())
+        });
+        base.residual_for(&residuals, has_row_restriction || partial, inputs)
     }
 }
 

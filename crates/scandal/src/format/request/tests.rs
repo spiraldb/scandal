@@ -283,3 +283,42 @@ fn duplicate_bounds_stay_required_and_advisory_bounds_cannot_cross_aggregation()
     }
     Ok(())
 }
+
+#[test]
+fn residual_demand_releases_only_the_proven_filter_input() -> VortexResult<()> {
+    let table = DType::Struct(
+        StructFields::new(
+            FieldNames::from(["a", "b", "out"]),
+            vec![DType::Primitive(PType::I64, Nullability::NonNullable); 3],
+        ),
+        Nullability::NonNullable,
+    );
+    let filter = and(
+        gt_eq(crate::plan::col("a"), crate::plan::lit(2_i64)),
+        lt_eq(crate::plan::col("b"), crate::plan::lit(9_i64)),
+    )
+    .bind(&table)?;
+    let request = ScanRequest::new(Some(filter), Emit::Project(col("out", table.clone())))
+        .for_expansion(crate::compile::EvidenceEvaluator::default_session());
+    let view = OpenSnapshot::snapshot(&request, &table);
+    let residual = view
+        .residual(
+            &request
+                .request
+                .program
+                .residuals(&[ConjunctSatisfaction::All]),
+            false,
+        )
+        .into_expansion_request();
+    assert_eq!(residual.open_conjuncts().len(), 1);
+    let columns = residual.physical_columns();
+    assert!(!columns.contains_in_dtype(FieldId(0), &table));
+    assert!(columns.contains_in_dtype(FieldId(1), &table));
+    assert!(columns.contains_in_dtype(FieldId(2), &table));
+    assert!(
+        request
+            .physical_columns()
+            .contains_in_dtype(FieldId(0), &table)
+    );
+    Ok(())
+}

@@ -4,7 +4,8 @@
 use std::ops::Deref;
 use std::sync::Arc;
 
-use vortex_array::dtype::{DType, FieldMask};
+use crate::plan::ColMask;
+use vortex_array::dtype::DType;
 
 use super::{ExpansionRequest, OpenPredicates};
 use crate::compile::program::ResidualConjuncts;
@@ -44,9 +45,35 @@ impl OpenSnapshot {
         proofs: &ResidualConjuncts<'_>,
         restricted: bool,
     ) -> SubtreeRequest {
+        self.residual_for(proofs, restricted, None)
+    }
+
+    pub(crate) fn residual_for(
+        &self,
+        proofs: &ResidualConjuncts<'_>,
+        restricted: bool,
+        aggregate_inputs: Option<(Vec<usize>, ColMask)>,
+    ) -> SubtreeRequest {
         let mut demand = Arc::clone(&self.demand);
-        if proofs.has_discharged() {
-            Arc::make_mut(&mut demand).retain_slots(proofs.remaining());
+        if proofs.has_discharged() || aggregate_inputs.is_some() {
+            let program = &self.source.request.program;
+            let payload = aggregate_inputs
+                .as_ref()
+                .map_or(&program.masks.output_cols, |(_, cols)| cols);
+            // A generation-specific proof can expire while the file opens.
+            let filters = (0..program.conjuncts().len())
+                .filter(|&i| program.dyn_updates()[i].is_some() || !proofs.covers(i));
+            let masks = self.source.request.table_dtype.as_ref().map(|dtype| {
+                program
+                    .masks
+                    .with_filters(payload, dtype, filters)
+                    .to_field_masks(dtype)
+            });
+            let residual = Arc::make_mut(&mut demand);
+            residual.retain_slots(proofs.remaining(), masks);
+            if let Some((slots, _)) = aggregate_inputs {
+                residual.retain_aggregates(slots);
+            }
         }
         if restricted && (!demand.has_opaque_filters() || demand.compaction_allowed()) {
             demand = Arc::new(Arc::unwrap_or_clone(demand).with_row_restriction());
@@ -75,10 +102,6 @@ impl Deref for SubtreeRequest {
 }
 
 impl SubtreeRequest {
-    pub(crate) fn retain_aggregates(&mut self, slots: Vec<usize>, masks: Vec<FieldMask>) {
-        Arc::make_mut(&mut self.demand).retain_aggregates(slots, masks);
-    }
-
     pub(crate) fn into_demand(self) -> Arc<SubtreeDemand> {
         self.demand
     }

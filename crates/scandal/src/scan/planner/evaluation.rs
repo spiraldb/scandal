@@ -1,31 +1,77 @@
-//! Select an exact evaluation strategy for an outstanding predicate.
+//! Select the next useful input for an outstanding predicate.
 //! The worker owns I/O, cache lookups and continuations. A declined async leaf
 //! hook leaves the predicate outstanding for the decoded batch.
 
+use smallvec::SmallVec;
 use std::sync::Arc;
 
-use vortex_array::expr::BoundExpression;
 use vortex_error::VortexResult;
 
 use crate::compile::{
-    CompiledConjunct, DictPushdownCompiler, DictPushdownEligibility, IneligibleReason, ScanProgram,
+    DictPushdownCompiler, DictPushdownEligibility, IneligibleReason, ScanProgram,
 };
-use crate::plan::{
-    AsyncLeafNode, ColMask, Field, FieldId, FieldMask, FieldMaskOps, FieldPath, LeafNode, Plan,
-    RowSet, ShareId,
-};
+use crate::plan::{ColMask, Field, FieldId, FieldMask, FieldPath, LeafNode, Plan, RowSet, ShareId};
 use crate::scan::compute::{
     ComputeSnapshot, MorselExecution, ReadGoal, peel_dict_plan, resolve_path_in_plan,
 };
 use crate::split::WindowedPlan;
 
-pub(in crate::scan) enum Evaluation {
-    AsyncLeaf(Arc<dyn AsyncLeafNode>, BoundExpression),
-    Fields {
-        fields: Vec<(FieldId, Arc<Plan>, Vec<FieldMask>)>,
-        validity: Option<Arc<Plan>>,
-    },
-    WithProjection,
+use super::{Planner, Selection};
+mod exact;
+pub(in crate::scan) use exact::{BoundFields, DictionaryValues, Exact};
+
+/// A probe is an opportunity to narrow the next exact input. Completing or
+/// declining it never discharges a predicate without a proof.
+pub(in crate::scan) enum PredicateStep {
+    Satisfied,
+    Acquire(SmallVec<[usize; 4]>),
+    Evaluate(RowSet),
+}
+
+impl Planner {
+    pub(in crate::scan) fn predicate_step(
+        &self,
+        execution: &mut MorselExecution,
+        remaining: &[usize],
+        live: &RowSet,
+    ) -> PredicateStep {
+        let idx = remaining[0];
+        Selection::new(live, &mut execution.satisfaction_by_slot).promote(idx);
+        let residuals = self.residuals(&execution.satisfaction_by_slot);
+        if residuals.covers(idx) {
+            return PredicateStep::Satisfied;
+        }
+
+        // A slot fixes the path. Only a new generation can introduce a new
+        // opportunity. A proven prefix cannot serialize independent siblings.
+        let generation = |i: usize| {
+            self.proofs
+                .get(i)
+                .and_then(Option::as_ref)
+                .map(|p| p.dyn_gen)
+        };
+        if !matches!(execution.morsel.plan.as_ref(), Plan::Leaf(_))
+            && execution.offered_evidence.get(&idx) != Some(&generation(idx))
+        {
+            let slots = if matches!(execution.morsel.plan.as_ref(), Plan::Struct { .. }) {
+                remaining
+            } else {
+                &remaining[..1]
+            };
+            let mut batch = SmallVec::new();
+            for &slot in slots {
+                Selection::new(live, &mut execution.satisfaction_by_slot).promote(slot);
+                let snapshot = generation(slot);
+                if !self.residuals(&execution.satisfaction_by_slot).covers(slot)
+                    && execution.offered_evidence.insert(slot, snapshot) != Some(snapshot)
+                {
+                    batch.push(slot);
+                }
+            }
+            return PredicateStep::Acquire(batch);
+        }
+        PredicateStep::Evaluate(residuals.outstanding(idx, live).into_owned())
+    }
 }
 
 pub(in crate::scan) struct DictionaryInput {
@@ -35,68 +81,6 @@ pub(in crate::scan) struct DictionaryInput {
     pub(in crate::scan) codes_plan: Arc<Plan>,
     pub(in crate::scan) values_plan: Arc<Plan>,
     pub(in crate::scan) share_id: ShareId,
-}
-
-impl Evaluation {
-    pub(in crate::scan) fn bind(
-        plan: &Arc<Plan>,
-        conjunct: &CompiledConjunct,
-    ) -> VortexResult<Self> {
-        match plan.as_ref() {
-            Plan::Struct { fields, .. } => {
-                let validity = fields.validity()?;
-                let masks = conjunct.filter_cols.to_field_masks(fields.dtype());
-                let schema = fields.dtype().as_struct_fields_opt();
-                let inputs: Vec<_> = fields
-                    .field_plans(&masks)?
-                    .into_iter()
-                    .map(|(index, plan)| {
-                        let children = match schema.and_then(|s| s.field_name(index)) {
-                            Some(name) => FieldMaskOps::step(&masks, &Field::Name(name.clone())),
-                            None => vec![FieldMask::All],
-                        };
-                        (FieldId(index), plan, children)
-                    })
-                    .collect();
-                if validity
-                    .as_deref()
-                    .is_some_and(|v| ReadGoal::Collect.needs_stage(v, &[FieldMask::All]))
-                    || inputs
-                        .iter()
-                        .any(|(_, plan, masks)| ReadGoal::Collect.needs_stage(plan, masks))
-                {
-                    if validity.is_none()
-                        && let [(_, plan, _)] = inputs.as_slice()
-                        && let Plan::AsyncLeaf(node) = plan.as_ref()
-                        && let Some((_, expr)) = &conjunct.single_col_expr
-                    {
-                        return Ok(Self::AsyncLeaf(Arc::clone(node), expr.clone()));
-                    }
-                    return Ok(Self::WithProjection);
-                }
-                Ok(Self::Fields {
-                    fields: inputs,
-                    validity,
-                })
-            }
-            Plan::AsyncLeaf(node) => Ok(Self::AsyncLeaf(Arc::clone(node), conjunct.eval.clone())),
-            _ if matches!(plan.as_ref(), Plan::Leaf(_))
-                || (peel_dict_plan(plan).is_some()
-                    && !ReadGoal::Collect.needs_stage(plan, &[FieldMask::All])) =>
-            {
-                let fields = if conjunct.filter_cols.is_empty() {
-                    Vec::new()
-                } else {
-                    vec![(FieldId(0), Arc::clone(plan), vec![FieldMask::All])]
-                };
-                Ok(Self::Fields {
-                    fields,
-                    validity: None,
-                })
-            }
-            _ => Ok(Self::WithProjection),
-        }
-    }
 }
 
 impl ComputeSnapshot {

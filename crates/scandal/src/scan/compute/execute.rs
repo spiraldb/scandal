@@ -3,7 +3,6 @@ use std::sync::Arc;
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::{BoolArray, StructArray};
 use vortex_array::builtins::ArrayBuiltins;
-use vortex_array::dtype::Field;
 use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
@@ -11,9 +10,10 @@ use vortex_error::{VortexResult, vortex_bail};
 use vortex_mask::Mask;
 
 use crate::compile::ScanProgram;
-use crate::plan::{FieldId, FieldMask, FieldMaskOps, Plan, ReadBuffers, RowSet};
+use crate::plan::{FieldId, FieldMask, Plan, ReadBuffers, RowSet};
 use crate::scan::group_by::group_by_field_names;
 use crate::scan::planner::Selection;
+use crate::scan::planner::evaluation::{BoundFields, DictionaryValues, Exact};
 use crate::scan::planner::fields::FieldDemand;
 use crate::scan::unnest::{eval_unnest_elem_filter, execute_unnest_decode, resolve_unnest_offsets};
 
@@ -25,8 +25,7 @@ use super::{
     DictValuesKey, LiveInputs, MorselExecution, MorselOperation, MorselTask, PlanPath, ReadGoal,
     ReadyCompute, apply_dict_codes_filter, cache_remaining_filter_cols, decode_column_plan,
     decode_plan_at_plan_path, eval_conjunct_mask, eval_dict_values_mask, masks_for_plan,
-    resolve_ready_lists, resolve_ready_lists_at_plan_path, should_use_full_span,
-    subset_positional_mask,
+    resolve_ready_lists, resolve_ready_lists_at_plan_path, subset_positional_mask,
 };
 
 impl ReadyCompute {
@@ -1154,14 +1153,6 @@ fn execute_single_filter_step(
     }
 }
 
-fn strip_evidence(plan: &Arc<Plan>) -> Arc<Plan> {
-    let mut cur = plan;
-    while let Plan::Zoned { data, .. } | Plan::Indexed { data, .. } = cur.as_ref() {
-        cur = data;
-    }
-    Arc::clone(cur)
-}
-
 #[expect(clippy::too_many_arguments)]
 fn run_sync_filter_loop(
     execution: &mut MorselExecution,
@@ -1190,7 +1181,6 @@ fn run_sync_filter_loop(
         return Ok(true);
     }
     let decode_cols = &FieldDemand::payload(program, &execution.morsel);
-    let morsel_rows = plan_arc.require_exact_physical_rows("morsel filters")?;
 
     while *cur_step + 1 < order.len() {
         let next_step = *cur_step + 1;
@@ -1203,7 +1193,6 @@ fn run_sync_filter_loop(
             *cur_step = next_step;
             continue;
         }
-        let next_is_partial = next_eval_rows.len() < active_rows.len();
         if snapshot
             .conjunct_dyn_gens
             .as_ref()
@@ -1213,63 +1202,38 @@ fn run_sync_filter_loop(
         {
             break;
         }
-        let next_conjunct = &program.conjuncts[next_c];
-        let f_masks = next_conjunct.filter_cols.to_field_masks(fields.dtype());
-        let sf_opt = fields.dtype().as_struct_fields_opt();
-        let Ok(resolved_raw) = fields.field_plans(&f_masks) else {
+        // This turn may only consume inputs already in hand. Missing
+        // dependencies and staged work resume through the normal worker.
+        let Ok(binding) = Exact::bind(
+            snapshot,
+            execution,
+            next_c,
+            active_rows,
+            next_eval_rows.into_owned(),
+        ) else {
             break;
         };
-        let next_filter_fields: Vec<(FieldId, Arc<Plan>, Vec<FieldMask>)> = resolved_raw
-            .into_iter()
-            .map(|(idx, p)| {
-                let child_masks = match sf_opt.and_then(|sf| sf.field_name(idx)) {
-                    Some(name) => FieldMaskOps::step(&f_masks, &Field::Name(name.clone())),
-                    None => vec![FieldMask::All],
-                };
-                (FieldId(idx), strip_evidence(&p), child_masks)
-            })
-            .collect();
-        if !next_filter_fields.iter().all(|(_, p, _)| match p.as_ref() {
-            Plan::Leaf(_) => true,
-            Plan::Dict { codes, values, .. } => {
-                matches!(codes.as_ref(), Plan::Leaf(_)) && matches!(values.as_ref(), Plan::Leaf(_))
-            }
-            _ => false,
-        }) {
-            break;
-        }
-        if !next_is_partial
-            && next_filter_fields.len() == 1
-            && let Plan::Dict {
-                values,
-                codes,
-                share_id,
-                ..
-            } = next_filter_fields[0].1.as_ref()
-            && matches!(
-                next_conjunct.dict_pushdown,
-                crate::compile::DictPushdownEligibility::Eligible(_)
-            )
-            && let Some((target_path, _)) = &next_conjunct.single_path_expr
-            // A previous filter may already have retained these codes.
-            // Evaluate against that column rather than decoding them twice.
-            && !execution.decode_cache.col_cache.has(
-                program.slot_for_field_id(next_filter_fields[0].0),
-                active_rows,
-            )
-            && let Some(cached) = snapshot.bindings.dictionaries.get(
-                &(*share_id, DictValuesKey::from_values_plan(values), next_c),
-                0,
-            )
-            && matches!(cached.val_mask, Mask::Values(_))
-        {
-            let mut codes_reqs = Vec::new();
-            if execution
-                .collect_reads(program, codes, active_rows, &mut codes_reqs)
-                .is_ok()
-                && codes_reqs.iter().all(|r| buffers.satisfies_request(r))
+        let (fields, reqs) = match binding {
+            Exact::Fields(fields, reads) if !fields.lists => (fields, reads),
+            Exact::Dictionary(dict, DictionaryValues::Cached(cached))
+                if matches!(cached.val_mask, Mask::Values(_))
+                    && dict.ancestor_validities.is_empty() =>
             {
-                for r in &codes_reqs {
+                let mut reads = Vec::new();
+                if execution
+                    .collect_dictionary_codes(
+                        program,
+                        &dict.codes_plan,
+                        &dict.ancestor_validities,
+                        active_rows,
+                        &mut reads,
+                    )
+                    .is_err()
+                    || reads.iter().any(|r| !buffers.satisfies_request(r))
+                {
+                    break;
+                }
+                for r in &reads {
                     let _ = buffers.ensure_subrange_entry(r);
                 }
                 let survived = apply_dict_codes_filter(
@@ -1278,11 +1242,11 @@ fn run_sync_filter_loop(
                     program,
                     next_c,
                     active_rows,
-                    target_path,
-                    next_filter_fields[0].0,
+                    &dict.target_path,
+                    dict.top_col,
                     &[],
-                    codes,
-                    *share_id,
+                    &dict.codes_plan,
+                    dict.share_id,
                     cached,
                     buffers,
                     exec_ctx,
@@ -1294,82 +1258,22 @@ fn run_sync_filter_loop(
                 snapshot.resolve(execution, next_c, active_rows);
                 continue;
             }
-        }
-        let next_use_full_span = !next_is_partial
-            && should_use_full_span(
-                execution,
-                program,
-                next_conjunct,
-                true,
-                None,
-                &next_filter_fields,
-                active_rows,
-                morsel_rows,
-            );
-        let full_rows = next_use_full_span.then(|| RowSet::from_range(0..morsel_rows));
-        let mut next_col_needs_full = Vec::with_capacity(next_filter_fields.len());
-        let mut reqs = Vec::new();
-        let mut collect_ok = true;
-        for (id, child, child_masks) in &next_filter_fields {
-            let slot = program.slot_for_field_id(*id);
-            if let Some(full_rs) = &full_rows {
-                next_col_needs_full.push(true);
-                if execution
-                    .decode_cache
-                    .col_cache
-                    .get_full(slot, morsel_rows)
-                    .is_none()
-                    && execution
-                        .collect_reads_at_plan_path(
-                            program,
-                            child,
-                            full_rs,
-                            child_masks,
-                            &PlanPath::root_field(id.0),
-                            None,
-                            &mut reqs,
-                        )
-                        .is_err()
-                {
-                    collect_ok = false;
-                    break;
-                }
-                continue;
-            }
-            let is_full_child = child_masks.iter().any(FieldMask::matches_all);
-            let in_decode = decode_cols.contains_in_dtype(*id, fields.dtype());
-            let read_full = !next_is_partial || (is_full_child && in_decode);
-            next_col_needs_full.push(read_full);
-            let target_rows: &RowSet = if read_full {
-                &*active_rows
-            } else {
-                &next_eval_rows
-            };
-            if !execution.decode_cache.col_cache.has(slot, target_rows)
-                && (!next_is_partial || !execution.decode_cache.col_cache.has(slot, active_rows))
-                && execution
-                    .collect_reads_at_plan_path(
-                        program,
-                        child,
-                        target_rows,
-                        child_masks,
-                        &PlanPath::root_field(id.0),
-                        None,
-                        &mut reqs,
-                    )
-                    .is_err()
-            {
-                collect_ok = false;
-                break;
-            }
-        }
-        if !collect_ok || reqs.iter().any(|r| !buffers.satisfies_request(r)) {
+            _ => break,
+        };
+        if reqs.iter().any(|r| !buffers.satisfies_request(r)) {
             break;
         }
+        let BoundFields {
+            eval_rows: next_eval_rows,
+            is_partial: next_is_partial,
+            filter_fields: next_filter_fields,
+            col_needs_full: next_col_needs_full,
+            use_full_span: next_use_full_span,
+            ..
+        } = fields;
         for r in &reqs {
             let _ = buffers.ensure_subrange_entry(r);
         }
-        let next_eval_rows = next_eval_rows.into_owned();
         let survived = snapshot.run_filter(
             next_c,
             active_rows,
