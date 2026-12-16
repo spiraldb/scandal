@@ -228,6 +228,7 @@ pub(super) fn decode_morsel(
                 use vortex_expr::traversal::{NodeExt, Transformed};
                 let mut extra_names: Vec<vortex_array::dtype::FieldName> = Vec::new();
                 let mut extra_fields: Vec<ArrayRef> = Vec::new();
+                let mut unbound_proj = proj_expr.expr().clone();
                 for (cse_idx, cse_expr) in snapshot.bindings.program.cse_exprs.iter().enumerate() {
                     if let Some(cached_arr) = execution
                         .decode_cache
@@ -236,18 +237,18 @@ pub(super) fn decode_morsel(
                     {
                         let cse_name: vortex_array::dtype::FieldName =
                             format!("__cse_{cse_idx}").into();
-                        let replacement = vortex_array::expr::get_item(
+                        let replacement = crate::plan::get_item(
                             cse_name.clone(),
-                            vortex_array::expr::root(),
+                            crate::plan::root(),
                         );
-                        if let Ok(rewritten) = proj_expr.clone().transform_up(|node| {
-                            if &node == cse_expr {
+                        if let Ok(rewritten) = unbound_proj.clone().transform_up(|node| {
+                            if &node == cse_expr.expr() {
                                 Ok(Transformed::yes(replacement.clone()))
                             } else {
                                 Ok(Transformed::no(node))
                             }
                         }) {
-                            proj_expr = rewritten.into_inner();
+                            unbound_proj = rewritten.into_inner();
                             extra_names.push(cse_name);
                             extra_fields.push(cached_arr);
                         }
@@ -264,7 +265,11 @@ pub(super) fn decode_morsel(
                         decoded.len(),
                         sa.validity()?,
                     ) {
-                        decoded = extended.into_array();
+                        let extended_arr = extended.into_array();
+                        if let Ok(rebound) = unbound_proj.bind(extended_arr.dtype()) {
+                            decoded = extended_arr;
+                            proj_expr = rebound;
+                        }
                     }
                 }
             }

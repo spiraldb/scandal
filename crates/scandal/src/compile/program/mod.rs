@@ -541,17 +541,19 @@ impl ScanProgram {
         if raw_branches.len() < 2 {
             return None;
         }
-        let full_count = match full_cols {
-            ColumnSelection::All => usize::MAX,
-            ColumnSelection::Selected(cols) => cols.len(),
+        let full_count = if full_cols.is_all() {
+            usize::MAX
+        } else {
+            full_cols.indices().map_or(usize::MAX, <[FieldOrdinal]>::len)
         };
         let mut branches = Vec::with_capacity(raw_branches.len());
         let mut has_strictly_fewer = false;
         for b_expr in raw_branches {
             let b_cols = ScanMasks::expr_column_selection(&b_expr, root_dt);
-            let b_count = match &b_cols {
-                ColumnSelection::All => usize::MAX,
-                ColumnSelection::Selected(cols) => cols.len(),
+            let b_count = if b_cols.is_all() {
+                usize::MAX
+            } else {
+                b_cols.indices().map_or(usize::MAX, <[FieldOrdinal]>::len)
             };
             if b_count < full_count {
                 has_strictly_fewer = true;

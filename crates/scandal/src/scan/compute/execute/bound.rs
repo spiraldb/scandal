@@ -529,10 +529,11 @@ impl BoundFilterInputs {
                 ..
             } in &self.fields
             {
-                let in_branch = match &branch.filter_cols {
-                    crate::plan::ColumnSelection::All => true,
-                    crate::plan::ColumnSelection::Selected(cols) => cols.contains(id),
-                };
+                let in_branch = branch.filter_cols.is_all()
+                    || branch
+                        .filter_cols
+                        .indices()
+                        .is_none_or(|ids| ids.contains(id));
                 if !in_branch {
                     continue;
                 }
@@ -541,7 +542,7 @@ impl BoundFilterInputs {
                 let arr = if let Some(cached) = execution
                     .decode_cache
                     .col_cache
-                    .get_or_materialize(slot, &remaining, exec_ctx)?
+                    .get_or_materialize(slot, &remaining)?
                 {
                     cached
                 } else {
