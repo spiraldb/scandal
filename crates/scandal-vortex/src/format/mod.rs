@@ -235,8 +235,13 @@ impl LazyNode for VortexFileNode {
     ) -> BoxFuture<'a, VortexResult<Arc<scandal::plan::Plan>>> {
         async move {
             if let Some(evol) = &self.target_schema {
-                let scan_req = scandal::plan::ScanRequest::new(None, scandal::plan::Emit::All)
-                    .with_deletes_opt(request.deletes().cloned());
+                let mut scan_req = scandal::operator::scan::ScanRequest::new(
+                    None,
+                    scandal::plan::Emit::project_all(self.footer.layout().dtype()),
+                );
+                if let Some(deletes) = request.deletes() {
+                    scan_req = scan_req.with_deletes(Arc::clone(deletes));
+                }
                 let phys_req = scan_req.for_expansion(&self.session);
                 let plan = self.plan_for(&phys_req, io).await?.into_plan(&phys_req);
                 return evol.evolve_plan(plan, None);
