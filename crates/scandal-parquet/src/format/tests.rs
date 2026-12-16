@@ -243,6 +243,7 @@ fn expression_aggregates_keep_page_windows_even_with_a_direct_measure() -> Vorte
     Ok(())
 }
 
+#[test]
 fn footer_only_plans_resident_rows_from_the_footer_tail() -> VortexResult<()> {
     let file = File::write()?;
     let (resident, _) = file.open(Open::All)?;
@@ -273,6 +274,7 @@ fn footer_only_plans_resident_rows_from_the_footer_tail() -> VortexResult<()> {
     Ok(())
 }
 
+#[test]
 fn footer_only_row_address_plans_split_at_pages_like_resident() -> VortexResult<()> {
     let file = File::write()?;
     let (resident, _) = file.open(Open::All)?;
@@ -291,6 +293,7 @@ fn footer_only_row_address_plans_split_at_pages_like_resident() -> VortexResult<
     Ok(())
 }
 
+#[test]
 fn a_file_without_page_indexes_plans_from_its_footer() -> VortexResult<()> {
     let file = File::write_with(false)?;
     let (resident, _) = file.open(Open::All)?;
