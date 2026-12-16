@@ -355,6 +355,21 @@ impl ReadOffer {
             && self.seed.price(stripe_demand, self.read, &self.member_keys) == self.transfer_policy
     }
 
+    pub(super) fn efficiency_bytes(&self) -> (u64, u64) {
+        let byte_len = |read: crate::io::ByteRead| -> u64 {
+            match read {
+                crate::io::ByteRead::Range(r) => r.end.saturating_sub(r.start),
+                crate::io::ByteRead::Suffix(n) => n,
+            }
+        };
+        let physical_bytes = byte_len(self.read);
+        let logical_bytes = self
+            .member_keys
+            .iter()
+            .fold(0u64, |acc, k| acc.saturating_add(byte_len(k.0)));
+        (logical_bytes, physical_bytes)
+    }
+
     pub fn commit(
         self,
         stripe_demand: &mut StripeDemand,

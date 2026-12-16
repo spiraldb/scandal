@@ -282,11 +282,7 @@ impl IoScheduler {
                 };
                 match self.try_admit_read(&shard, charge, offer.can_borrow_bytes()) {
                     Ok(reservation) => {
-                        let physical_bytes = offer.read.len();
-                        let logical_bytes = offer
-                            .member_keys
-                            .iter()
-                            .fold(0u64, |acc, k| acc.saturating_add(k.0.len()));
+                        let (logical_bytes, physical_bytes) = offer.efficiency_bytes();
                         let waste_bytes = physical_bytes.saturating_sub(logical_bytes);
                         self.record_committed_read(logical_bytes, physical_bytes, waste_bytes);
                         out.push(bind(offer.commit(
