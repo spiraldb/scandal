@@ -332,7 +332,7 @@ fn vortex_zoned_layout_folds_custom_aggregate_fn_vtable_in_zero_data_io() -> Vor
             scheduler.take_reads(32, &mut prs);
             for pr in prs {
                 let id = pr.id;
-                if let Some(r) = drv.execute_read_sync(pr) {
+                if let Some(r) = drv.execute_read_sync(&pr) {
                     scheduler.complete(id, r);
                 }
             }
@@ -360,7 +360,7 @@ fn vortex_zoned_layout_folds_custom_aggregate_fn_vtable_in_zero_data_io() -> Vor
         scheduler.take_reads(32, &mut prs);
         for pr in prs {
             let id = pr.id;
-            if let Some(r) = drv.execute_read_sync(pr) {
+            if let Some(r) = drv.execute_read_sync(&pr) {
                 scheduler.complete(id, r);
             }
         }

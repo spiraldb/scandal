@@ -214,9 +214,9 @@ impl HostIoDriver for CallbackIoDriver {
 
     fn execute_read_sync(
         &self,
-        pr: PhysicalRead,
+        pr: &PhysicalRead,
     ) -> Option<SharedVortexResult<PhysicalReadResult>> {
-        Some(self.exec_sync_one(&pr))
+        Some(self.exec_sync_one(pr))
     }
 
     fn execute_read<'a>(

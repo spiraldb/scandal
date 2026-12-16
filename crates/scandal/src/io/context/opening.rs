@@ -224,7 +224,7 @@ mod tests {
                 if matches!(read.read, ByteRead::Range { byte_offset: 0, .. }) {
                     ack.complete(
                         driver
-                            .execute_read_sync(read)
+                            .execute_read_sync(&read)
                             .ok_or_else(|| vortex_err!("missing header"))?,
                     );
                 } else {

@@ -268,7 +268,7 @@ mod tests {
                     scan1_read_ranges.push(offset..(offset + u64::from(len)));
                 }
                 let id = pr.id;
-                if let Some(r) = drv1.execute_read_sync(pr) {
+                if let Some(r) = drv1.execute_read_sync(&pr) {
                     sched1.complete(id, r);
                 }
             }
@@ -371,7 +371,7 @@ mod tests {
                     scan2_read_ranges.push(offset..(offset + u64::from(len)));
                 }
                 let id = pr.id;
-                if let Some(r) = drv2.execute_read_sync(pr) {
+                if let Some(r) = drv2.execute_read_sync(&pr) {
                     sched2.complete(id, r);
                 }
             }

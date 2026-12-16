@@ -548,7 +548,7 @@ fn ordered_handoff(host: Host, mode: ScanOrder, local: bool) -> VortexResult<()>
         };
         wait_for_transition(wait, || {
             assert_eq!(ack.scheduler().in_flight_reads(), 1);
-            let result = driver.execute_read_sync(read).expect("synchronous driver");
+            let result = driver.execute_read_sync(&read).expect("synchronous driver");
             assert_eq!(ack.complete(result), 1);
         })
         .await;

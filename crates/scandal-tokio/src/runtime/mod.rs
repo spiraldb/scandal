@@ -47,12 +47,6 @@ pub use self::router::{RuntimeBlockKey, RuntimeIoRouter};
 /// Default process-wide `SegmentBudget` capacity when none is specified (`256 MiB`).
 pub const DEFAULT_RUNTIME_BUDGET_BYTES: usize = 256 * 1024 * 1024;
 
-/// Default `S3FifoCache` data queue capacity (`16 MiB`).
-pub const DEFAULT_RUNTIME_PAGE_CACHE_DATA_BYTES: usize = 16 * 1024 * 1024;
-
-/// Default `S3FifoCache` pinned metadata/dictionary tier capacity (`4 MiB`).
-pub const DEFAULT_RUNTIME_PAGE_CACHE_PINNED_BYTES: usize = 4 * 1024 * 1024;
-
 /// Default fixed block size (`256 KiB`) for [`ScanRuntimeBuilder::with_block_cache`].
 pub const DEFAULT_RUNTIME_BLOCK_CACHE_BLOCK_BYTES: usize = 256 * 1024;
 

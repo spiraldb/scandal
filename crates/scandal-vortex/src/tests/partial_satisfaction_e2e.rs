@@ -222,7 +222,7 @@ fn ten_zone_vortex_partial_satisfaction_skips_9_interior_zones_and_coalesces_pro
             sched1.take_reads(32, &mut prs);
             for pr in prs {
                 let id = pr.id;
-                if let Some(r) = drv1.execute_read_sync(pr) {
+                if let Some(r) = drv1.execute_read_sync(&pr) {
                     sched1.complete(id, r);
                 }
             }
@@ -271,7 +271,7 @@ fn ten_zone_vortex_partial_satisfaction_skips_9_interior_zones_and_coalesces_pro
                 scan1_read_ranges.push(offset..(offset + u64::from(len)));
             }
             let id = pr.id;
-            if let Some(r) = drv1.execute_read_sync(pr) {
+            if let Some(r) = drv1.execute_read_sync(&pr) {
                 sched1.complete(id, r);
             }
         }
@@ -351,7 +351,7 @@ fn ten_zone_vortex_partial_satisfaction_skips_9_interior_zones_and_coalesces_pro
             sched2.take_reads(32, &mut prs);
             for pr in prs {
                 let id = pr.id;
-                if let Some(r) = drv2.execute_read_sync(pr) {
+                if let Some(r) = drv2.execute_read_sync(&pr) {
                     sched2.complete(id, r);
                 }
             }
@@ -391,7 +391,7 @@ fn ten_zone_vortex_partial_satisfaction_skips_9_interior_zones_and_coalesces_pro
                 scan2_read_ranges.push(offset..(offset + u64::from(len)));
             }
             let id = pr.id;
-            if let Some(r) = drv2.execute_read_sync(pr) {
+            if let Some(r) = drv2.execute_read_sync(&pr) {
                 sched2.complete(id, r);
             }
         }
@@ -551,7 +551,7 @@ fn staggered_zone_partial_null_never_false_prunes_is_not_null() -> VortexResult<
             sched.take_reads(32, &mut prs);
             for pr in prs {
                 let id = pr.id;
-                if let Some(r) = drv.execute_read_sync(pr) {
+                if let Some(r) = drv.execute_read_sync(&pr) {
                     sched.complete(id, r);
                 }
             }
@@ -578,7 +578,7 @@ fn staggered_zone_partial_null_never_false_prunes_is_not_null() -> VortexResult<
         sched.take_reads(32, &mut prs);
         for pr in prs {
             let id = pr.id;
-            if let Some(r) = drv.execute_read_sync(pr) {
+            if let Some(r) = drv.execute_read_sync(&pr) {
                 sched.complete(id, r);
             }
         }

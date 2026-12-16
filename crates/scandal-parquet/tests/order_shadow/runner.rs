@@ -183,7 +183,7 @@ impl Fixture {
             for (read, ack) in wave {
                 ack.complete(
                     driver
-                        .execute_read_sync(read)
+                        .execute_read_sync(&read)
                         .ok_or_else(|| vortex_err!("missing object"))?,
                 );
             }

@@ -269,7 +269,7 @@ fn check_group_minimum(delete_first: bool) -> VortexResult<()> {
                         .push(byte_offset..byte_offset + u64::from(len_bytes));
                     ack.complete(
                         driver
-                            .execute_read_sync(read)
+                            .execute_read_sync(&read)
                             .ok_or_else(|| vortex_err!("missing read"))?,
                     );
                 }

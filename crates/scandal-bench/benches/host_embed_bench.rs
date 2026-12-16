@@ -195,9 +195,9 @@ impl HostIoDriver for NvmePreadDriver {
 
     fn execute_read_sync(
         &self,
-        pr: PhysicalRead,
+        pr: &PhysicalRead,
     ) -> Option<vortex::error::SharedVortexResult<PhysicalReadResult>> {
-        Some(self.exec_single(&pr))
+        Some(self.exec_single(pr))
     }
 
     fn execute_read<'a>(

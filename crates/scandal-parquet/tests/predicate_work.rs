@@ -356,7 +356,7 @@ fn trial(case: Case, bytes: &Bytes, profile: ObjectLatencyProfile) -> VortexResu
             #[cfg(feature = "page-trace")]
             trace.dispatch(id.0, byte_offset..byte_offset + u64::from(len_bytes));
             let result = driver
-                .execute_read_sync(read)
+                .execute_read_sync(&read)
                 .ok_or_else(|| vortex_err!("missing object"))?;
             scan.scheduler().complete(id, result);
             #[cfg(feature = "page-trace")]

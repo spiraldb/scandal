@@ -75,7 +75,7 @@ struct Driver {
 }
 
 impl Driver {
-    fn read(&self, read: PhysicalRead) -> PhysicalReadResult {
+    fn read(&self, read: &PhysicalRead) -> PhysicalReadResult {
         assert_eq!(read.read.len(), BYTES);
         let owner = self.allocation.lock().take().expect("duplicate read");
         let bytes = ByteBuffer::from_bytes_aligned(Bytes::from_owner(owner), Alignment::new(8));
@@ -86,7 +86,7 @@ impl Driver {
 impl HostIoDriver for Driver {
     fn execute_read_sync(
         &self,
-        read: PhysicalRead,
+        read: &PhysicalRead,
     ) -> Option<SharedVortexResult<PhysicalReadResult>> {
         Some(Ok(self.read(read)))
     }
@@ -97,7 +97,7 @@ impl HostIoDriver for Driver {
     ) -> BoxFuture<'_, SharedVortexResult<PhysicalReadResult>> {
         Box::pin(async move {
             self.start.notified().await;
-            Ok(self.read(read))
+            Ok(self.read(&read))
         })
     }
 }
