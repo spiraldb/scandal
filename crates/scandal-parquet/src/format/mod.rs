@@ -248,7 +248,9 @@ impl LazyNode for ParquetFile {
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         async move {
             if let Some(evol) = &self.target_schema {
-                let phys_req = ExpansionRequest::default();
+                let scan_req = scandal::plan::ScanRequest::new(None, scandal::plan::Emit::All)
+                    .with_deletes_opt(request.deletes().cloned());
+                let phys_req = scan_req.for_expansion(&self.session);
                 let plan = self.plan_file(&phys_req, io).await?.into_plan(&phys_req);
                 let ids = self.field_ids();
                 return evol.evolve_plan(plan, Some(&ids));

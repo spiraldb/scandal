@@ -254,10 +254,7 @@ impl SchemaEvolution {
             Plan::Struct { row_count, fields } => {
                 self.wrap_plan(Arc::clone(fields), *row_count, physical_field_ids)
             }
-            Plan::Zoned { data, zones } => {
-                let evolved = self.evolve_plan(Arc::clone(data), physical_field_ids)?;
-                Ok(Arc::new(Plan::zoned(evolved, Arc::clone(zones))))
-            }
+            Plan::Zoned { data, .. } => self.evolve_plan(Arc::clone(data), physical_field_ids),
             Plan::Deleted { data, deletes } => {
                 let evolved = self.evolve_plan(Arc::clone(data), physical_field_ids)?;
                 Ok(Arc::new(Plan::Deleted {
@@ -265,12 +262,22 @@ impl SchemaEvolution {
                     deletes: Arc::clone(deletes),
                 }))
             }
-            Plan::Concat { parts, .. } => {
+            Plan::Concat(crate::plan::PartitionSequence::Stored(parts)) => {
                 let evolved_parts = parts
                     .iter()
                     .map(|p| self.evolve_plan(Arc::clone(p), physical_field_ids))
                     .collect::<VortexResult<Vec<_>>>()?;
                 Plan::try_from_partitions(self.table_dtype.clone(), evolved_parts)
+            }
+            Plan::Concat(crate::plan::PartitionSequence::OnDemand(source)) => {
+                let evolved = Arc::new(EvolvedPartitionSource {
+                    inner: Arc::clone(source),
+                    evolution: self.clone(),
+                    physical_field_ids: physical_field_ids.map(|ids| ids.to_vec()),
+                });
+                Ok(Arc::new(Plan::Concat(
+                    crate::plan::PartitionSequence::OnDemand(evolved),
+                )))
             }
             Plan::Empty { .. } => Ok(Arc::new(Plan::Empty {
                 dtype: self.table_dtype.clone(),
@@ -298,6 +305,33 @@ impl SchemaEvolution {
         }
         let validity = Validity::from_iter(parent_validity.iter().copied());
         Ok(vortex_array::arrays::MaskedArray::try_new(nullable_base, validity)?.into_array())
+    }
+}
+
+#[derive(Clone, Debug)]
+struct EvolvedPartitionSource {
+    inner: Arc<dyn crate::plan::PartitionSource>,
+    evolution: SchemaEvolution,
+    physical_field_ids: Option<Vec<Option<i32>>>,
+}
+
+impl crate::plan::PartitionSource for EvolvedPartitionSource {
+    fn dtype(&self) -> &DType {
+        self.evolution.table_dtype()
+    }
+
+    fn partition_count(&self) -> usize {
+        self.inner.partition_count()
+    }
+
+    fn partition_row_domain(&self, index: usize) -> crate::plan::RowDomain {
+        self.inner.partition_row_domain(index)
+    }
+
+    fn partition_plan(&self, index: usize) -> VortexResult<Arc<Plan>> {
+        let plan = self.inner.partition_plan(index)?;
+        self.evolution
+            .evolve_plan(plan, self.physical_field_ids.as_deref())
     }
 }
 
