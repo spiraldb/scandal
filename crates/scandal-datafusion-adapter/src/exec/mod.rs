@@ -39,7 +39,7 @@ use vortex_session::VortexSession;
 
 use crate::expr::{
     OpenTimeDynamicPruning, PushedPredicate, contains_dynamic_filter,
-    convert_dynamic_filter_to_vortex, extract_dynamic_field_ordinals,
+    convert_dynamic_filter_to_vortex, dynamic_conjuncts, extract_dynamic_field_ordinals,
     extract_open_time_dynamic_pruning, rebind_columns, remap_physical_expr_to_table,
     translate_physical_expr,
 };
@@ -62,7 +62,7 @@ mod traversal;
 use opened_plan::OpenedPlan;
 pub(crate) use project::ScandalProjectExec;
 pub use shared::ScandalExecTelemetry;
-pub(crate) use shared::{ScanStreams, SharedScanState};
+pub(crate) use shared::{ScanOutput, ScanStreams, SharedScanState};
 pub(crate) use stream::reconcile_batch;
 pub(crate) use stream::{
     build_plan_properties, build_plan_properties_with_orderings, can_construct_placeholder_field,
@@ -639,6 +639,7 @@ impl ScandalExec {
         extra_zone_cols: &[FieldOrdinal],
     ) -> DFResult<OpenedPlan> {
         self.bind_scan(
+            &TaskContext::default(),
             extra_zone_cols,
             &[],
             self.output_partitions,
@@ -651,6 +652,7 @@ impl ScandalExec {
     /// or `Emit::Unnest`), forwarding `extra_dict_cols` into Parquet dict pushdown.
     pub(crate) fn open_plan_for_custom_request<F>(
         &self,
+        task: &TaskContext,
         extra_zone_cols: &[FieldOrdinal],
         extra_dict_cols: &[FieldOrdinal],
         workers: usize,
@@ -661,6 +663,7 @@ impl ScandalExec {
         F: Fn(&DType, &[PushedPredicate]) -> DFResult<ScanRequest> + Send + Sync,
     {
         self.bind_scan(
+            task,
             extra_zone_cols,
             extra_dict_cols,
             workers,
@@ -671,6 +674,7 @@ impl ScandalExec {
 
     fn bind_scan(
         &self,
+        task: &TaskContext,
         extra_zone_cols: &[FieldOrdinal],
         extra_dict_cols: &[FieldOrdinal],
         workers: usize,
@@ -780,7 +784,7 @@ impl ScandalExec {
             } else {
                 self.config.effective_coalesce(&self.storage)
             };
-        let io = self.storage.io(&self.config, coalesce);
+        let io = self.storage.io_for_task(&self.config, coalesce, Some(task));
         let root = if open_dyn.always_false {
             Arc::new(Plan::Empty {
                 dtype: scan_dtype.clone(),
@@ -848,9 +852,9 @@ impl ScandalExec {
         })
     }
 
-    fn init_shared_state(&self) -> DFResult<SharedScanState> {
+    fn init_shared_state(&self, task: &TaskContext) -> DFResult<SharedScanState> {
         let open_dyn = extract_open_time_dynamic_pruning(&self.dynamic_filters);
-        let opened = self.bind_scan(&[], &[], self.output_partitions, &open_dyn, None)?;
+        let opened = self.bind_scan(task, &[], &[], self.output_partitions, &open_dyn, None)?;
         let mut builder = opened.builder;
         if let Some(lim) = self.limit {
             builder = builder.with_row_limit(u64::try_from(lim).unwrap_or(u64::MAX));
@@ -1086,15 +1090,17 @@ impl ExecutionPlan for ScandalExec {
         for item in child_pushdown_result.parent_filters {
             let expr = item.filter;
             if contains_dynamic_filter(&expr) {
-                if remap_physical_expr_to_table(
-                    &expr,
-                    &updated.projection,
-                    updated.table_schema.as_ref(),
-                )
-                .is_some()
-                {
-                    updated.dynamic_filters.push(expr);
-                    changed = true;
+                for leaf in dynamic_conjuncts(&expr) {
+                    if remap_physical_expr_to_table(
+                        leaf,
+                        &updated.projection,
+                        updated.table_schema.as_ref(),
+                    )
+                    .is_some()
+                    {
+                        updated.dynamic_filters.push(Arc::clone(leaf));
+                        changed = true;
+                    }
                 }
                 results.push(PushedDown::No);
                 continue;
@@ -1181,7 +1187,7 @@ impl ExecutionPlan for ScandalExec {
     fn execute(
         &self,
         partition: usize,
-        _context: Arc<TaskContext>,
+        context: Arc<TaskContext>,
     ) -> DFResult<SendableRecordBatchStream> {
         let projected_schema = Arc::clone(&self.projected_schema);
         let col_perm = Arc::clone(&self.col_perm);
@@ -1190,12 +1196,20 @@ impl ExecutionPlan for ScandalExec {
             partition,
             self.output_partitions,
             &self.metrics,
-            Arc::clone(&projected_schema),
+            ScanOutput::rows(
+                arrow_stream::RowExport::new(
+                    projected_schema,
+                    col_perm,
+                    is_identity_perm,
+                    &self.vortex_session,
+                ),
+                &context,
+            ),
             || {
                 let exec = Arc::clone(self.init_exec.get_or_init(|| Arc::new(self.fresh_clone())));
-                async move { exec.init_shared_state() }
+                async move { exec.init_shared_state(&context) }
             },
-            move |batch| reconcile_batch(batch, &projected_schema, &col_perm, is_identity_perm),
+            Ok,
         )
     }
 }

@@ -73,10 +73,8 @@ impl TableIo {
                 )
             }
             Source::Store { store, .. } => {
-                let driver = Arc::new(ObjectStoreDriver::new(
-                    Arc::clone(store),
-                    tokio::runtime::Handle::try_current().ok(),
-                ));
+                // The pump owns execution, including across caller runtimes.
+                let driver = Arc::new(ObjectStoreDriver::new(Arc::clone(store), None));
                 (
                     Arc::<ObjectStoreDriver>::clone(&driver),
                     Destination::Store(driver),

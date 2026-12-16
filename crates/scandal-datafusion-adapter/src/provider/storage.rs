@@ -5,6 +5,7 @@ mod routes;
 
 use std::sync::{Arc, OnceLock};
 
+use datafusion::execution::TaskContext;
 use object_store::ObjectStore;
 use scandal::format::{FileCatalog, FileFormat};
 use scandal::io::{CoalesceConfig, IoLimits, IoScheduler, ObjectSpec};
@@ -228,6 +229,15 @@ impl ScandalStorage {
         config: &ScandalTableConfig,
         coalesce: Option<CoalesceConfig>,
     ) -> TableIo {
+        self.io_for_task(config, coalesce, None)
+    }
+
+    pub(crate) fn io_for_task(
+        &self,
+        config: &ScandalTableConfig,
+        coalesce: Option<CoalesceConfig>,
+        task: Option<&TaskContext>,
+    ) -> TableIo {
         if let Some(binding) = &self.binding {
             // A runtime shares one coalescer per object. A point probe that
             // happens to start first must not set the policy for later scans.
@@ -253,7 +263,7 @@ impl ScandalStorage {
                 IoLimits::default()
             }
         });
-        let scheduler = Arc::new(IoScheduler::new(limits, config.build_budget()));
+        let scheduler = Arc::new(IoScheduler::new(limits, config.budget_for_task(task)));
         TableIo::standalone(self.source.clone(), scheduler, coalesce)
     }
 }

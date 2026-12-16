@@ -38,7 +38,7 @@ impl ScandalAggExpr {
 
 struct Partials {
     // Return the worker before retiring its ticket.
-    active: Option<(ScanArrayStream, ExecutionCtx)>,
+    active: Option<ScanArrayStream>,
     ticket: Partition<SharedAggScanState>,
     aggs: Arc<[ScandalAggExpr]>,
     schema: SchemaRef,
@@ -48,16 +48,14 @@ struct Partials {
 impl Partials {
     async fn next_batch(&mut self) -> DFResult<Option<RecordBatch>> {
         self.ticket.check()?;
-        let (arrays, ctx) = if let Some(active) = &mut self.active {
+        let arrays = if let Some(active) = &mut self.active {
             active
         } else {
             let shared = self.ticket.start().await?;
-            let scan = shared.state.scan();
             let arrays = shared.state.arrays()?;
             // Opening is shared. Only a worker can own unreturned partials.
             self.ticket.require_completion();
-            self.active
-                .insert((arrays, ExecutionCtx::new(scan.session().clone())))
+            self.active.insert(arrays)
         };
         let next = arrays.next().await;
         self.ticket.check()?;
@@ -67,7 +65,7 @@ impl Partials {
             return Ok(None);
         };
         let array = item.map_err(vortex_to_df_err)?;
-        let batch = convert(array, ctx, &self.aggs, &self.schema)?;
+        let batch = convert(array, arrays.execution_ctx(), &self.aggs, &self.schema)?;
         self.ticket.check()?;
         self.baseline.record_output(batch.num_rows());
         Ok(Some(batch))

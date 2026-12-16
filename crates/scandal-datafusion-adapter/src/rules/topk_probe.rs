@@ -12,9 +12,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use arrow_array::{
-    ArrayRef as ArrowArrayRef, RecordBatch, StructArray as ArrowStructArray, UInt64Array,
-};
+use arrow_array::{ArrayRef as ArrowArrayRef, RecordBatch, UInt64Array};
 use arrow_schema::{Schema, SchemaRef};
 use arrow_select::concat::concat_batches;
 use datafusion::common::config::ConfigOptions;
@@ -50,10 +48,11 @@ use scandal::operator::probe::{
 use scandal::operator::scan::ScanRequest;
 use scandal::plan::{ColumnSelection, FieldPath, IoContext};
 use vortex_array::VortexSessionExecute;
-use vortex_arrow::{ArrowExportOptions, CompactBuffers, ExecuteArrowExt};
+use vortex_arrow::{ArrowExportOptions, CompactBuffers};
 
 use super::sorted_input::SortedInput;
-use crate::exec::{ScandalExec, reconcile_batch};
+use crate::exec::ScandalExec;
+use crate::exec::arrow_stream::RowExport;
 use crate::expr::{extract_dynamic_field_ordinals, rebind_columns};
 use crate::optimizer::TopKZoneOrderRule;
 use crate::provider::{TableIo, vortex_to_df_err};
@@ -370,7 +369,7 @@ impl ExecutionPlan for ScandalProbeHydrateExec {
                 "ScandalProbeHydrateExec only supports partition 0, got {partition}"
             )));
         }
-        let input_stream = self.input.execute(0, context)?;
+        let input_stream = self.input.execute(0, Arc::clone(&context))?;
         let probe_source = Arc::clone(&self.probe_source);
         let orig_table_projection = self.orig_table_projection.clone();
         let kept_table_cols = self.kept_table_cols.clone();
@@ -417,6 +416,7 @@ impl ExecutionPlan for ScandalProbeHydrateExec {
             let rows: Vec<u64> = row_idxs.values().to_vec();
 
             let hydrated = hydrate_deferred_columns_via_random_probe(
+                &context,
                 &probe_source,
                 &deferred_table_cols,
                 rows,
@@ -477,6 +477,7 @@ impl ExecutionPlan for ScandalProbeHydrateExec {
 }
 
 async fn hydrate_deferred_columns_via_random_probe(
+    context: &TaskContext,
     probe_source: &ScandalExec,
     deferred_table_cols: &[usize],
     rows: Vec<u64>,
@@ -500,9 +501,10 @@ async fn hydrate_deferred_columns_via_random_probe(
     ));
 
     let config = probe_source.config();
-    let io = probe_source.storage().io(
+    let io = probe_source.storage().io_for_task(
         config,
         Some(config.coalesce.unwrap_or_else(CoalesceConfig::point_probe)),
+        Some(context),
     );
     probe_source.table().bind_for_execution(&io)?;
     let pump = &io.pump;
@@ -584,21 +586,11 @@ async fn hydrate_deferred_columns_via_random_probe(
     );
 
     let export_opts = ArrowExportOptions::default().with(CompactBuffers(false));
-    let arrow_arr = probe_batch
-        .batch
-        .execute_arrow_with_options(None, &export_opts, &mut exec_ctx)
-        .map_err(vortex_to_df_err)?;
-    let struct_arr = arrow_arr
-        .as_any()
-        .downcast_ref::<ArrowStructArray>()
-        .ok_or_else(|| {
-            DataFusionError::Internal(
-                "RandomProbeBatch did not export to Arrow StructArray".to_string(),
-            )
-        })?;
-    let raw_rb = RecordBatch::from(struct_arr.clone());
-    let identity_perm: Vec<usize> = (0..deferred_table_cols.len()).collect();
-    reconcile_batch(raw_rb, &deferred_schema, &identity_perm, true)
+    RowExport::identity(deferred_schema, &sess).export(
+        probe_batch.batch,
+        &export_opts,
+        &mut exec_ctx,
+    )
 }
 
 fn try_rewrite_topk_probe(

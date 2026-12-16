@@ -3,6 +3,8 @@
 use std::sync::Arc;
 
 use arrow_schema::SchemaRef;
+use datafusion::execution::TaskContext;
+use datafusion::execution::memory_pool::MemoryLimit;
 use scandal::ScanKvCache;
 use scandal::budget::SegmentBudget;
 use scandal::compile::EvidenceEvaluator;
@@ -13,6 +15,7 @@ use vortex::VortexSessionDefault;
 use vortex_session::VortexSession;
 
 use super::ScandalStorage;
+use crate::runtime::DataFusionMemoryAccountant;
 
 /// Default array, expression, extension and statistics registries.
 /// Applications may supply additional encodings through a custom session.
@@ -246,10 +249,27 @@ impl ScandalTableConfig {
     /// shared [`ScanRuntime`]'s `SegmentBudget`).
     #[must_use]
     pub fn build_budget(&self) -> Option<SegmentBudget> {
+        self.budget_for_task(None)
+    }
+
+    /// Registration has no task. A runtime owns its accounting domain,
+    /// even when several tasks with different memory pools share it.
+    pub(super) fn budget_for_task(&self, task: Option<&TaskContext>) -> Option<SegmentBudget> {
         if let Some(ref rt) = self.runtime {
             return Some((**rt.budget()).clone());
         }
-        self.segment_budget_bytes.map(SegmentBudget::new)
+        // Installing an accountant also enables reservation before dispatch.
+        // An unlimited pool must not change standalone I/O admission.
+        let Some(task) =
+            task.filter(|task| !matches!(task.memory_pool().memory_limit(), MemoryLimit::Infinite))
+        else {
+            return self.segment_budget_bytes.map(SegmentBudget::new);
+        };
+        let budget = SegmentBudget::new(self.segment_budget_bytes.unwrap_or(usize::MAX));
+        Some(budget.with_accountant(DataFusionMemoryAccountant::new(
+            task.memory_pool(),
+            "ScandalScan",
+        )))
     }
 
     /// Configures Hive-style partition columns `(name, ArrowDataType)` parsed from `key=value` path segments.

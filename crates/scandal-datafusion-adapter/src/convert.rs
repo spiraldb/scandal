@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use arrow_schema::Schema;
 use datafusion::common::Result;
+use datafusion::common::tree_node::TreeNode;
 use datafusion::logical_expr::Operator;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
@@ -20,7 +21,7 @@ use vortex_arrow::ArrowSessionExt;
 use vortex_expr::{Expression, and, col, compare_with_mode, lit, or, pack};
 use vortex_session::{SessionExt, SessionVar, VortexSession};
 
-use crate::expr::df_scalar_to_vortex_for_field;
+use crate::expr::{df_scalar_to_vortex_for_field, opaque_expr};
 
 /// Split native projection work from the projection evaluated by DataFusion.
 pub struct ProcessedProjection {
@@ -79,10 +80,49 @@ impl ExpressionConverter {
         expr: &Arc<dyn PhysicalExpr>,
         schema: &Schema,
     ) -> Result<Option<Expression>> {
-        if let Some(native) = self.0.get_opt::<Installed>() {
-            return native.0.try_convert(&self.0, expr, schema);
+        let Some(native) = self.0.get_opt::<Installed>() else {
+            return Ok(self.basic(expr, schema));
+        };
+        let converted = native.0.try_convert(&self.0, expr, schema)?;
+        if converted.is_none() || !Self::integer_math(expr, schema)? {
+            return Ok(converted);
         }
-        Ok(self.basic(expr, schema))
+        // Comparisons evaluate both arguments. Keep their native semantics
+        // while DataFusion owns overflow on the affected operand. Preserve
+        // casts, CASE and short-circuit evaluation as an indivisible subtree.
+        if let Some(binary) = (expr.as_ref() as &dyn Any).downcast_ref::<BinaryExpr>()
+            && matches!(
+                binary.op(),
+                Operator::Eq
+                    | Operator::NotEq
+                    | Operator::Lt
+                    | Operator::LtEq
+                    | Operator::Gt
+                    | Operator::GtEq
+            )
+            && let Some(left) = self.try_convert(binary.left(), schema)?
+            && let Some(right) = self.try_convert(binary.right(), schema)?
+            && let Some(expr) = Self::binary(binary, schema, left, right)
+        {
+            return Ok(Some(expr));
+        }
+        opaque_expr(expr, schema, &self.0)
+    }
+
+    // BinaryExpr has no public overflow-mode getter. Preserve the actual
+    // node for both checked and wrapping operations.
+    fn integer_math(expr: &Arc<dyn PhysicalExpr>, schema: &Schema) -> Result<bool> {
+        expr.exists(|node| {
+            Ok((node.as_ref() as &dyn Any)
+                .downcast_ref::<BinaryExpr>()
+                .is_some_and(|bin| {
+                    matches!(
+                        bin.op(),
+                        Operator::Plus | Operator::Minus | Operator::Multiply
+                    )
+                })
+                && node.data_type(schema)?.is_integer())
+        })
     }
 
     // Only translate operations whose semantics we can establish from
@@ -108,6 +148,15 @@ impl ExpressionConverter {
         let binary = any.downcast_ref::<BinaryExpr>()?;
         let left = self.basic(binary.left(), schema)?;
         let right = self.basic(binary.right(), schema)?;
+        Self::binary(binary, schema, left, right)
+    }
+
+    fn binary(
+        binary: &BinaryExpr,
+        schema: &Schema,
+        left: Expression,
+        right: Expression,
+    ) -> Option<Expression> {
         let comparison = match binary.op() {
             Operator::And => return Some(and(left, right)),
             Operator::Or => return Some(or(left, right)),
@@ -144,6 +193,17 @@ impl ExpressionConverter {
         output: Option<&Schema>,
     ) -> Result<ProcessedProjection> {
         if let Some(native) = self.0.get_opt::<Installed>() {
+            // The upstream projection splitter recursively lowers entire
+            // expressions. Ask it for raw inputs if that would lose overflow policy.
+            let mut output = output;
+            if output.is_some() {
+                for item in exprs.iter() {
+                    if Self::integer_math(&item.expr, input)? {
+                        output = None;
+                        break;
+                    }
+                }
+            }
             return native.0.projection(&self.0, exprs, input, output);
         }
         let mut indices = exprs

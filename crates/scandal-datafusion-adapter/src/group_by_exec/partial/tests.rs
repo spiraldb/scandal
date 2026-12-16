@@ -89,6 +89,14 @@ fn grouped_sum_and_avg_distinguish_empty_from_zero() -> TestResult {
     )?;
     let batch = convert_raw_group_by_record_batch(&raw, &aggs, &schema)?;
     assert_eq!(
+        batch
+            .column(3)
+            .as_primitive::<UInt64Type>()
+            .values()
+            .as_ptr(),
+        raw.column(3).as_primitive::<UInt64Type>().values().as_ptr()
+    );
+    assert_eq!(
         batch.column(1).as_primitive::<Int64Type>(),
         &Int64Array::from(vec![None, Some(0), Some(-7)])
     );

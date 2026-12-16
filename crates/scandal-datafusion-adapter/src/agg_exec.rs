@@ -568,6 +568,7 @@ impl ScandalAggExec {
     }
 
     async fn init_shared_agg_state(
+        context: Arc<TaskContext>,
         source: Arc<ScandalExec>,
         aggs: Arc<[ScandalAggExpr]>,
         output_partitions: usize,
@@ -600,6 +601,7 @@ impl ScandalAggExec {
         }
 
         let opened = source.open_plan_for_custom_request(
+            &context,
             &zone_cols,
             &[],
             output_partitions,
@@ -757,7 +759,7 @@ impl ExecutionPlan for ScandalAggExec {
     fn execute(
         &self,
         partition: usize,
-        _context: Arc<TaskContext>,
+        context: Arc<TaskContext>,
     ) -> DFResult<SendableRecordBatchStream> {
         let streaming = self.streams_partials();
         if streaming
@@ -776,6 +778,7 @@ impl ExecutionPlan for ScandalAggExec {
             .execution
             .claim(partition, self.output_partitions, || {
                 Self::init_shared_agg_state(
+                    context,
                     Arc::clone(&self.source),
                     Arc::clone(&self.aggs),
                     self.output_partitions,
