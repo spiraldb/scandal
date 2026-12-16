@@ -132,20 +132,24 @@ td { font-family: var(--sp-font-mono); white-space: nowrap; }
 .matrix thead th { position: sticky; top: var(--topbar-h); background: var(--sp-surface); z-index: 1; }
 .matrix thead span { display: block; color: var(--sp-ink); }
 .matrix td { padding: .4rem .7rem; border-left: 1px solid var(--sp-line); }
-[data-taxi] .matrix tbody tr:last-child { background: var(--sp-surface-shade); }
-[data-taxi] .matrix tbody tr:last-child th { padding-left: .45rem; }
+[data-taxi] .matrix tbody tr:first-child { background: var(--sp-surface-shade); }
+[data-taxi] .matrix tbody tr:first-child th { padding-left: .45rem; }
 .cell-heading { display: none; }
-.timing, .ratio {
+.timing, .speedup {
   display: grid; grid-template-columns: minmax(0, 1fr) 3.75rem; align-items: center;
   color: var(--sp-ink); font-size: .8rem; font-weight: 500; line-height: 1.5;
 }
+.speedup { grid-template-columns: minmax(0, 1fr) minmax(6.5rem, max-content); }
+.speedup > span:last-child { grid-column: 2; }
+.timing-speed { display: block; font-size: .75rem; color: var(--sp-ink); }
+[data-storage] caption { text-align: left; font-weight: 500; color: var(--sp-ink); }
 .track span { display: block; height: .5rem; background: var(--series); border-radius: 0 2px 2px 0; min-width: 1px; }
 .base .value, .detail { color: var(--sp-ink-muted); font-weight: 400; }
 .detail { display: block; font-size: .7rem; }
 .delta { position: relative; height: .55rem; }
 .delta::before { content: ""; position: absolute; inset: -4px auto -4px 50%; border-left: 1px solid var(--sp-control-border); }
-.delta span { background: var(--sp-chart-1); position: absolute; inset: 0 50% 0 auto; }
-.loss span { background: var(--sp-chart-2); left: 50%; right: auto; }
+.delta span { background: var(--sp-chart-1); position: absolute; inset: 0 auto 0 50%; }
+.loss span { background: var(--sp-chart-2); left: auto; right: 50%; }
 
 @media (max-width: 1060px) {
   .layout { display: block; max-width: 850px; }

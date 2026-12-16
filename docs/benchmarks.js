@@ -60,11 +60,15 @@
   }
 
   function taxiTable(title, store) {
-    return matrix(title, "Workload", [...patterns, "Geometric mean"], (id, i) => {
+    return matrix(title, "Workload", ["Overall", ...patterns], (id, i) => {
       const rows = taxi[id][store];
-      if (i < patterns.length) return bars(rows, i);
+      if (i > 0) {
+        const [base, scan] = rows[i - 1];
+        const speed = base === null ? null : base / scan;
+        return bars(rows, i - 1) + `<span class="timing-speed">${speedLabel(speed)}</span>`;
+      }
       const [base, scan] = geometricMeans(rows);
-      return ratioCell(base === null ? null : scan / base, `${ms(base)} → ${ms(scan)}`);
+      return speedCell(base === null ? null : base / scan, `${ms(base)} → ${ms(scan)}`);
     });
   }
 
@@ -73,8 +77,7 @@
     taxiFigure.innerHTML = legend
       + taxiTable("Local files", "local")
       + taxiTable("Amazon S3", "s3")
-      + `<p class="chart-key">Geometric means weight all three queries equally. The ratio is ScanDAL time divided by baseline time. <strong>Below 1 favors ScanDAL.</strong> Times underneath show baseline → ScanDAL in ms. A dash marks a missing baseline.</p>
-        <p class="chart-key">Timing bars share a scale within each column and storage backend.</p>`;
+      + `<p class="chart-key">Overall speedup is the geometric mean across the three queries. Times show baseline → ScanDAL in ms. A dash marks a missing baseline. Timing bars share a scale within each column and storage backend.</p>`;
     if (document.body.dataset.site === "benchmarks") {
       const downloads = ["dense", "selective", "limit"].map((query, index) =>
         `<tr><th scope="row">${patterns[index]}</th>
@@ -88,11 +91,20 @@
     }
   }
 
-  function ratioCell(ratio, detail) {
-    if (ratio === null) return `<div class="ratio"><span></span>—</div><span class="detail">${detail}</span>`;
-    // Equal bar lengths represent a doubling and a halving.
-    const width = Math.min(50, Math.abs(Math.log2(ratio)) / 3 * 50);
-    return `<div class="ratio"><span class="delta ${ratio > 1 ? "loss" : ""}" aria-hidden="true"><span style="width:${width}%"></span></span>${ratio.toFixed(3)}</div>
+  function speedLabel(speedup) {
+    if (speedup === null) return "—";
+    if (speedup >= 1.005) return `${speedup.toFixed(2)}× faster`;
+    const change = (1 / speedup - 1) * 100;
+    if (Math.abs(change) < 0.05) return "Same time";
+    return `${Math.abs(change).toFixed(1)}% ${change > 0 ? "longer" : "less time"}`;
+  }
+
+  function speedCell(speedup, detail) {
+    // Equal distances from the center represent a doubling and a halving.
+    const width = speedup === null ? 0 : Math.min(50, Math.abs(Math.log2(speedup)) * 20);
+    const delta = speedup === null ? "" :
+      `<span class="delta ${speedup < 1 ? "loss" : ""}" aria-hidden="true"><span style="width:${width}%"></span></span>`;
+    return `<div class="speedup">${delta}<span>${speedLabel(speedup)}</span></div>
       <span class="detail">${detail}</span>`;
   }
 
@@ -109,16 +121,16 @@
       return local[host][query].slice(offset, offset + 2);
     }
 
-    sql.innerHTML = matrix("Geometric mean · Time ratio and times (ms)", "Suite", suites, (id, i) => {
+    sql.innerHTML = matrix("Overall speedup by suite", "Suite", suites, (id, i) => {
       const { ratio, slower, count } = summary[suites[i]][id];
       const [base, scan] = geometricMeans(queries[i].map(q => times(id, q)));
-      return ratioCell(ratio, `${base.toFixed(3)} → ${scan.toFixed(3)}`)
+      return speedCell(1 / ratio, `${base.toFixed(3)} → ${scan.toFixed(3)}`)
         + `<span class="detail">${slower} of ${count} slower</span>`;
     });
     suites.forEach((suite, i) => {
-      sql.insertAdjacentHTML("beforeend", matrix(suite + " · Time ratio and median times (ms)", "Query", queries[i], (id, j) => {
+      sql.insertAdjacentHTML("beforeend", matrix(suite + " · Speedup and median times (ms)", "Query", queries[i], (id, j) => {
         const [base, scan] = times(id, queries[i][j]);
-        return ratioCell(scan / base, `${base.toFixed(3)} → ${scan.toFixed(3)}`);
+        return speedCell(base / scan, `${base.toFixed(3)} → ${scan.toFixed(3)}`);
       }));
     });
   }
@@ -137,7 +149,7 @@
     const { format, baseline: base, scandal: scan } = storage[figure.dataset.storage];
     const baseline = format === "Parquet" ? "Native Parquet" : "Vortex v1";
     const metrics = ["Time (ms)", "HEADs", "GETs", "Bytes requested", "Peak in flight"];
-    figure.innerHTML = `<table>
+    figure.innerHTML = `<table><caption>ScanDAL · ${speedLabel(base[0] / scan[0])}</caption>
       <thead><tr><th>${figure.dataset.storage}</th><th>${baseline}</th><th>ScanDAL</th></tr></thead>
       <tbody>${metrics.map((label, i) =>
         `<tr><th scope="row">${label}</th><td>${base[i].toLocaleString("en-US")}</td><td>${scan[i].toLocaleString("en-US")}</td></tr>`
