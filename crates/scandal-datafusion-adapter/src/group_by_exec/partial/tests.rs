@@ -5,7 +5,7 @@ use arrow_array::types::{Float64Type, Int64Type, UInt64Type};
 use arrow_array::{Float64Array, Int64Array, UInt64Array};
 use arrow_schema::{DataType, Field, Schema};
 use scandal::operator::scan::build_zone_group_batch;
-use scandal::plan::FieldId;
+use scandal::plan::FieldOrdinal;
 use vortex::VortexSessionDefault as _;
 use vortex_array::ExecutionCtx;
 use vortex_array::aggregate_fn::fns::sum_v2::SumV2;
@@ -39,17 +39,17 @@ fn grouped_sum_and_avg_distinguish_empty_from_zero() -> TestResult {
     );
     let aggs = [
         ScandalAggExpr::Sum {
-            col: FieldId(0),
+            col: FieldOrdinal(0),
             data_type: DataType::Int64,
         },
         ScandalAggExpr::SumExpr {
             expr: get_item("y", root()),
-            cols: Arc::from([FieldId(1)]),
+            cols: Arc::from([FieldOrdinal(1)]),
             data_type: DataType::UInt64,
         },
         ScandalAggExpr::AvgPartial {
             expr: get_item("x", root()),
-            cols: Arc::from([FieldId(0)]),
+            cols: Arc::from([FieldOrdinal(0)]),
             non_null: false,
         },
     ];

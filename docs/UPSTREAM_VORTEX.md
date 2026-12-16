@@ -8,7 +8,7 @@ Running log of upstream Vortex API gaps, performance traps, and resolved frictio
 
 - **Open Function & Expression Vocabulary (`vortex-array` / `vortex-expr`)**: `scandal` eliminated its closed `PredicateExpr`, `AggOp`, `StatOp`, `FalsifyExpr`, and `SatisfyExpr` enums and now compiles arbitrary `BoundExpression` trees, `ScalarFnVTable` (`is_null_sensitive`, `is_fallible`), `AggregateFnRef` / `AccumulatorRef`, and `vortex_expr::stats::{falsify, satisfy, bind_stats}` directly. *(Supersedes the closed-enum blocker in former Item #1; only minor per-function property refinements remain below.)*
 - **DataFusion Expression Pushdown (`vortex-datafusion`)**: `vortex_datafusion::convert::DefaultExpressionConverter` is `pub` in `abf3b3aaf` and runs in the bundled integration through `crates/scandal-datafusion/src/expressions.rs` across `LIKE`, `ILIKE`, `CAST`, `CASE`, `IN`, checked arithmetic, and column-to-column comparisons.
-- **Nested Path Projection (`vortex-dtype`)**: `vortex_array::dtype::{FieldMask, FieldPath}` replaced `scandal`'s flat `ColMask`, enabling `O(K)` nested struct and shredded `Variant` pruning.
+- **Nested Path Projection (`vortex-dtype`)**: `vortex_array::dtype::{FieldMask, FieldPath}` replaced `scandal`'s flat `ColumnSelection`, enabling `O(K)` nested struct and shredded `Variant` pruning.
 
 ---
 

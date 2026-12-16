@@ -28,7 +28,7 @@ use scandal::host::{HostIoDriver, MemoryObjectDriver};
 use scandal::io::{ByteRead, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::kernel::ObjectLatencyProfile;
 use scandal::operator::scan::{Scan, ScanOrder, ScanRequest, ScanWorkerProgress};
-use scandal::plan::{ColMask, FieldId, IoCx, LazyNode, Plan, bound};
+use scandal::plan::{ColumnSelection, FieldOrdinal, IoContext, LazyNode, Plan, bound};
 use scandal::{HostMemoryAccountant, SegmentBudget};
 use scandal_parquet::pages::trim_thread_local_page_caches;
 use scandal_parquet::{ParquetFile, ParquetIoPump, ParquetSession};
@@ -189,14 +189,14 @@ impl Case {
             positive("b")
         };
         let filter = bound::and(positive("a"), b);
-        let mut projection = vec![FieldId(0)];
+        let mut projection = vec![FieldOrdinal(0)];
         if self == Self::Shared {
-            projection.push(FieldId(1));
+            projection.push(FieldOrdinal(1));
         }
         Ok(ScanRequest::project_columns(
             file.dtype(),
             Some(filter),
-            ColMask::from_indices(projection),
+            ColumnSelection::from_indices(projection),
         )?
         .with_hints(ScanHints {
             target_morsel_rows: Some(256),
@@ -227,7 +227,7 @@ fn open(spec: &ObjectSpec, bytes: &Bytes, resident: bool) -> VortexResult<Parque
     let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
     let scope = scheduler.scope();
     let mut session = scope.session();
-    let mut io = IoCx::new(&scope, &mut session);
+    let mut io = IoContext::new(&scope, &mut session);
     let mut future = std::pin::pin!(async {
         if resident {
             ParquetFile::open_with_page_indexes(spec, ParquetSession::new(), &mut io).await

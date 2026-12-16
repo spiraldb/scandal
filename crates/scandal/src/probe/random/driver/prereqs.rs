@@ -15,8 +15,8 @@ use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_err};
 
 use crate::plan::{
-    AggRequest, ColMask, DeleteSource, FieldId, FieldMaskOps, IoCx, NodeTask, PreloadedDeletes,
-    RowSet, ZoneBounds, ZoneSelection, ZoneSource,
+    AggRequest, ColumnSelection, DeleteSource, FieldMaskOps, FieldOrdinal, IoContext, NodeTask,
+    PreloadedDeletes, RowSet, ZoneBounds, ZoneSelection, ZoneSource,
 };
 
 use super::compute::RandomOutput;
@@ -27,7 +27,7 @@ use super::{ChunkDesc, FileEntry, RandomProbe, ResolvedWave};
 #[derive(Debug)]
 struct PerColumnStructZoneSource {
     bounds: ZoneBounds,
-    cols: FxHashMap<FieldId, (DType, Arc<dyn ZoneSource>)>,
+    cols: FxHashMap<FieldOrdinal, (DType, Arc<dyn ZoneSource>)>,
 }
 
 impl ZoneSource for PerColumnStructZoneSource {
@@ -39,9 +39,9 @@ impl ZoneSource for PerColumnStructZoneSource {
         &'a self,
         req: &'a AggRequest,
         mask: &'a ZoneSelection,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
-        let Some(col_id) = req.top_field_id() else {
+        let Some(col_id) = req.top_field_ordinal() else {
             return Box::pin(async move { Ok(vec![None; mask.selected_count()]) });
         };
         let Some((col_dtype, ev)) = self.cols.get(&col_id) else {
@@ -60,7 +60,7 @@ async fn bound_values(
     source: &Arc<dyn ZoneSource>,
     request: &AggRequest,
     mask: &ZoneSelection,
-    io: &mut IoCx<'_>,
+    io: &mut IoContext<'_>,
 ) -> VortexResult<Values> {
     if let Some(job) = Arc::clone(source).resident_aggregates(std::slice::from_ref(request), mask) {
         let mut columns = io.compute(job).await?;
@@ -78,7 +78,7 @@ async fn bound_values(
 #[derive(Debug)]
 pub(super) struct Prerequisites {
     pub(super) wave: ResolvedWave,
-    columns: Vec<FieldId>,
+    columns: Vec<FieldOrdinal>,
     file: usize,
     chunk: usize,
     column: usize,
@@ -144,7 +144,7 @@ impl Pending {
 }
 
 impl Prerequisites {
-    pub(super) fn new(wave: ResolvedWave, columns: Vec<FieldId>) -> Self {
+    pub(super) fn new(wave: ResolvedWave, columns: Vec<FieldOrdinal>) -> Self {
         Self {
             wave,
             columns,
@@ -163,7 +163,7 @@ impl Prerequisites {
         mut self,
         mut files: Vec<FileEntry>,
         answer: Option<Answer>,
-        projection: &ColMask,
+        projection: &ColumnSelection,
     ) -> VortexResult<RandomOutput> {
         if let Some(answer) = answer {
             self.apply(&mut files[self.file].chunks[self.chunk], answer)?;
@@ -337,7 +337,7 @@ impl Prerequisites {
 }
 
 impl ChunkDesc {
-    fn discover_column_zones(&mut self, columns: &[FieldId]) {
+    fn discover_column_zones(&mut self, columns: &[FieldOrdinal]) {
         let Some(fields) = unwrap_top_struct(&self.plan) else {
             return;
         };
@@ -356,7 +356,10 @@ impl ChunkDesc {
                     && common.as_ref().is_none_or(|b| b == &bounds)
                 {
                     common.get_or_insert(bounds);
-                    cols.insert(FieldId(index), (data.dtype().clone(), Arc::clone(evidence)));
+                    cols.insert(
+                        FieldOrdinal(index),
+                        (data.dtype().clone(), Arc::clone(evidence)),
+                    );
                 }
             }
         }

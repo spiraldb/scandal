@@ -76,7 +76,7 @@ use scandal::kernel::{DuplicateKeyPolicy, SortOrder, ZoneKeySpan};
 use scandal::operator::merge::{Merge, MergeStats, PayloadCombineMode};
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
-use scandal::plan::{ColMask, FieldId, IoCx, bound};
+use scandal::plan::{ColumnSelection, FieldOrdinal, IoContext, bound};
 
 const ZONE_ROWS: usize = 512;
 
@@ -401,7 +401,7 @@ async fn read_with_scandal_vortex(
             bound::lt_eq(bound::col("key", root_dt.clone()), bound::lit(hi)),
         )
     });
-    let request = ScanRequest::project_columns(&root_dt, pred, ColMask::all())?;
+    let request = ScanRequest::project_columns(&root_dt, pred, ColumnSelection::all())?;
 
     let scope = scheduler.scope();
     let mut io_sess = scope.session();
@@ -409,7 +409,7 @@ async fn read_with_scandal_vortex(
         .with_initial_read_size(1_024)
         .with_target_morsel_rows(Some(ZONE_ROWS as u64));
     let mut open_fut = Box::pin(async {
-        let mut node_io = IoCx::new(&scope, &mut io_sess);
+        let mut node_io = IoContext::new(&scope, &mut io_sess);
         builder
             .open_pruned_sans_io(
                 Some(file_len),
@@ -528,7 +528,7 @@ async fn run_four_sst_compaction_suite(session: &VortexSession) -> VortexResult<
                 .with_initial_read_size(512)
                 .with_target_morsel_rows(None);
             let mut open_fut = Box::pin(async {
-                let mut node_io = IoCx::new(&scope, &mut io_sess);
+                let mut node_io = IoContext::new(&scope, &mut io_sess);
                 builder.open_run(&mut node_io).await
             });
             let vmr = loop {
@@ -548,8 +548,8 @@ async fn run_four_sst_compaction_suite(session: &VortexSession) -> VortexResult<
         let file_dtype = merge_runs[0].footer().dtype().clone();
         let mut merge = Merge::<i64>::builder_vortex_runs(
             merge_runs.clone(),
-            FieldId(0),
-            ColMask::all(),
+            FieldOrdinal(0),
+            ColumnSelection::all(),
             sort_order,
             duplicate_key_policy,
             Arc::clone(&scheduler),
@@ -576,8 +576,8 @@ async fn run_four_sst_compaction_suite(session: &VortexSession) -> VortexResult<
             )];
             let mut partial = Merge::<i64>::open_runs(
                 vec![(plan, Some(spans))],
-                FieldId(0),
-                ColMask::from_indices(vec![FieldId(0)]),
+                FieldOrdinal(0),
+                ColumnSelection::from_indices(vec![FieldOrdinal(0)]),
                 sort_order,
                 duplicate_key_policy,
                 Arc::clone(&scheduler),
@@ -621,8 +621,8 @@ async fn run_four_sst_compaction_suite(session: &VortexSession) -> VortexResult<
             // zone. Resuming that merge would silently drop the first zone.
             let mut interrupted = Merge::<i64>::builder_vortex_runs(
                 merge_runs.clone(),
-                FieldId(0),
-                ColMask::all(),
+                FieldOrdinal(0),
+                ColumnSelection::all(),
                 sort_order,
                 duplicate_key_policy,
                 Arc::clone(&scheduler),
@@ -659,8 +659,8 @@ async fn run_four_sst_compaction_suite(session: &VortexSession) -> VortexResult<
             };
             let mut fresh = Merge::<i64>::builder_vortex_runs(
                 merge_runs.clone(),
-                FieldId(0),
-                ColMask::all(),
+                FieldOrdinal(0),
+                ColumnSelection::all(),
                 sort_order,
                 duplicate_key_policy,
                 Arc::clone(&scheduler),
@@ -828,7 +828,7 @@ async fn run_four_sst_compaction_suite(session: &VortexSession) -> VortexResult<
             .with_initial_read_size(512)
             .with_target_morsel_rows(None);
         let mut open_fut = Box::pin(async {
-            let mut node_io = IoCx::new(&scope, &mut io_sess);
+            let mut node_io = IoContext::new(&scope, &mut io_sess);
             builder.open_run(&mut node_io).await
         });
         let vmr = loop {
@@ -847,8 +847,8 @@ async fn run_four_sst_compaction_suite(session: &VortexSession) -> VortexResult<
     let l2_dtype = l2_merge_runs[0].footer().dtype().clone();
     let mut l2_merge = Merge::<i64>::builder_vortex_runs(
         l2_merge_runs.clone(),
-        FieldId(0),
-        ColMask::all(),
+        FieldOrdinal(0),
+        ColumnSelection::all(),
         sort_order,
         DuplicateKeyPolicy::LastWriteWins,
         Arc::clone(&l2_sched),
@@ -931,7 +931,7 @@ async fn run_four_sst_compaction_suite(session: &VortexSession) -> VortexResult<
             .with_initial_read_size(512)
             .with_target_morsel_rows(None);
         let mut open_fut = Box::pin(async {
-            let mut node_io = IoCx::new(&scope, &mut io_sess);
+            let mut node_io = IoContext::new(&scope, &mut io_sess);
             builder.open_run(&mut node_io).await
         });
         let vmr = loop {
@@ -964,8 +964,8 @@ async fn run_four_sst_compaction_suite(session: &VortexSession) -> VortexResult<
     let dict_dtype = merge_runs[0].footer().dtype().clone();
     let mut dict_merge = Merge::<i64>::builder_vortex_runs(
         merge_runs.clone(),
-        FieldId(0),
-        ColMask::all(),
+        FieldOrdinal(0),
+        ColumnSelection::all(),
         sort_order,
         DuplicateKeyPolicy::LastWriteWins,
         Arc::clone(&scheduler),

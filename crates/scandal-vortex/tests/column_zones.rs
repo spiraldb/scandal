@@ -17,7 +17,7 @@ use scandal::host::{HostIoDriver, MemoryObjectDriver};
 use scandal::io::{ByteRead, IoLimits, IoScheduler, ObjectId, ObjectSpec};
 use scandal::operator::scan::{Scan, ScanOrder, ScanRequest, ScanWorkerProgress};
 use scandal::plan::{
-    AggRequest, AggregateFnVTableExt, CompareOperator, Emit, FieldId, IoCx, LazyNode,
+    AggRequest, AggregateFnVTableExt, CompareOperator, Emit, FieldOrdinal, IoContext, LazyNode,
     NumericalAggregateOpts, Plan, RowRestriction, RowSet, and, col, dynamic, gt_eq, lit, lt,
 };
 use scandal_vortex::{
@@ -175,12 +175,12 @@ impl Case {
                 AggRequest::row_count(),
                 AggRequest::top_field(
                     dtype,
-                    FieldId(0),
+                    FieldOrdinal(0),
                     Min.bind(NumericalAggregateOpts::default()),
                 )?,
                 AggRequest::top_field(
                     dtype,
-                    FieldId(1),
+                    FieldOrdinal(1),
                     Max.bind(NumericalAggregateOpts::default()),
                 )?,
             ])
@@ -312,7 +312,7 @@ async fn run(
         table
             .expand(
                 &request.for_expansion(session),
-                &mut IoCx::new(&scope, &mut io),
+                &mut IoContext::new(&scope, &mut io),
             )
             .await?
     };

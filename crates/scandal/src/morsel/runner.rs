@@ -5,7 +5,7 @@
 use parking_lot::Mutex;
 use smallvec::SmallVec;
 
-use crate::plan::ColMask;
+use crate::plan::ColumnSelection;
 
 const SAMPLE_INTERVAL: usize = 16;
 const PPM: u64 = 1_000_000;
@@ -141,7 +141,7 @@ impl ConjunctEwmaTable {
         self.order_by_inputs(count, |_| 1)
     }
 
-    pub(crate) fn order_for(&self, columns: &[ColMask]) -> SmallVec<[usize; 8]> {
+    pub(crate) fn order_for(&self, columns: &[ColumnSelection]) -> SmallVec<[usize; 8]> {
         self.order_by_inputs(columns.len(), |idx| {
             let mask = &columns[idx];
             mask.indices()

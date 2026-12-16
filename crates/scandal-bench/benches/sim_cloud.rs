@@ -48,9 +48,10 @@ use scandal::plan::{
     CompareOperator, FloatOrder, ScalarCompareMode, and, col, compare_with_mode, gt_eq, like, lit,
 };
 use scandal::{
-    ByteRead, CoalesceConfig, ColMask, DecodeCx, FetchPriority, FieldId, FieldSource, IoCx,
-    IoIntent, IoLimits, IoRequest, IoScheduler, LeafNode, ObjectId, ObjectIdentity, ObjectSpec,
-    PhysicalReadResult, Plan, ReadBuffers, ReadHint, ReadTarget, RowSet,
+    ByteRead, CoalesceConfig, ColumnSelection, DecodeContext, FetchPriority, FieldOrdinal,
+    FieldSource, IoContext, IoIntent, IoLimits, IoRequest, IoScheduler, LeafNode, ObjectId,
+    ObjectIdentity, ObjectSpec, PhysicalReadResult, Plan, ReadBuffers, ReadHint, ReadTarget,
+    RowSet,
 };
 use scandal_bench::open::expand_request;
 use scandal_bench::{
@@ -106,7 +107,7 @@ impl LeafNode for CloudColumnLeaf {
         &self,
         rows: &RowSet,
         bufs: &ReadBuffers,
-        _cx: &mut DecodeCx<'_>,
+        _cx: &mut DecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         let byte_len = u32::try_from(self.rows * 4).unwrap_or(u32::MAX);
         let target = ReadTarget::new(self.object, ByteRead::range(self.offset, byte_len));
@@ -859,7 +860,7 @@ fn print_rung2_row(
 
 fn build_pre_open_scandal_request(
     spec: &Rung2QuerySpec,
-    proj_mask: &ColMask,
+    proj_mask: &ColumnSelection,
 ) -> BenchResult<Option<ScanRequest>> {
     match spec.filter {
         Rung2Filter::None => Ok(None),
@@ -1054,13 +1055,14 @@ async fn run_scandal_parquet_once(
         Some(CoalesceConfig::object_store()),
         Some(file_len),
     );
-    let proj_mask = ColMask::from_indices(spec.project_cols.iter().map(|&c| FieldId(c)).collect());
+    let proj_mask =
+        ColumnSelection::from_indices(spec.project_cols.iter().map(|&c| FieldOrdinal(c)).collect());
     let pre_request = build_pre_open_scandal_request(spec, &proj_mask)?;
 
     let open_scope = scheduler.scope();
     let mut open_sess = open_scope.session();
     let (request, plan) = {
-        let mut node_io = IoCx::new(&open_scope, &mut open_sess);
+        let mut node_io = IoContext::new(&open_scope, &mut open_sess);
         let format = ParquetFormat::new(session.clone());
         let open_fut = async {
             let node = format.open(&obj_spec, &mut node_io).await?;
@@ -1111,13 +1113,14 @@ async fn run_scandal_vortex_once(
 ) -> BenchResult<usize> {
     let scheduler = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
     let obj_spec = ObjectSpec::object_storage(location.as_ref(), None);
-    let proj_mask = ColMask::from_indices(spec.project_cols.iter().map(|&c| FieldId(c)).collect());
+    let proj_mask =
+        ColumnSelection::from_indices(spec.project_cols.iter().map(|&c| FieldOrdinal(c)).collect());
     let pre_request = build_pre_open_scandal_request(spec, &proj_mask)?;
 
     let open_scope = scheduler.scope();
     let mut open_sess = open_scope.session();
     let (footer, request, plan) = {
-        let mut node_io = IoCx::new(&open_scope, &mut open_sess);
+        let mut node_io = IoContext::new(&open_scope, &mut open_sess);
         let open_fut = async {
             let node = VortexFileNode::open(&obj_spec, session.clone(), &mut node_io).await?;
             let (request, plan) = expand_request(
@@ -1383,7 +1386,7 @@ fn count_plan_morsels(plan: &Plan) -> usize {
 
 fn collect_announce_reads(
     plan: &Plan,
-    cols: &ColMask,
+    cols: &ColumnSelection,
     out: &mut Vec<IoRequest>,
 ) -> VortexResult<()> {
     match plan {

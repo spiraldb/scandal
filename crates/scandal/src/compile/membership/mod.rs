@@ -9,7 +9,7 @@ use vortex_array::scalar_fn::builtin::get_item::GetItem;
 use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_functions::list_contains::{InList, ListContains, PreparedSet};
 
-use crate::plan::{BooleanOperator, BoundExpression, CompareOperator, FieldId, FloatOrder};
+use crate::plan::{BooleanOperator, BoundExpression, CompareOperator, FieldOrdinal, FloatOrder};
 
 type NamedField = (FieldName, DType);
 
@@ -18,7 +18,7 @@ type NamedField = (FieldName, DType);
 #[derive(Clone, Debug)]
 pub struct MembershipClause {
     /// The ordinal in the predicate binding, which may differ from file order.
-    pub column: FieldId,
+    pub column: FieldOrdinal,
     named_field: Option<NamedField>,
     /// How float literals compare to stored values.
     pub float_order: FloatOrder,
@@ -30,14 +30,14 @@ impl MembershipClause {
     /// Resolve a named field in a physical schema. A scalar root has no file identity,
     /// and a cast may change the representation hashed by a membership index.
     #[must_use]
-    pub fn resolve_column(&self, file: &DType) -> Option<FieldId> {
+    pub fn resolve_column(&self, file: &DType) -> Option<FieldOrdinal> {
         let (name, expected) = self.named_field.as_ref()?;
         let fields = file.as_struct_fields_opt()?;
         let index = fields.find(name)?;
         let dtype = fields.field_by_index(index)?;
         dtype
             .eq_ignore_nullability(expected)
-            .then_some(FieldId(index))
+            .then_some(FieldOrdinal(index))
     }
 
     /// Every membership clause `predicate` implies, taken from its top-level `AND`s.
@@ -152,9 +152,9 @@ impl MembershipClause {
 }
 
 /// The top-level column `expr` reads, when it is a plain reference to one.
-fn top_column(expr: &BoundExpression) -> Option<(FieldId, Option<NamedField>)> {
+fn top_column(expr: &BoundExpression) -> Option<(FieldOrdinal, Option<NamedField>)> {
     if expr.is_root() {
-        return Some((FieldId(0), None));
+        return Some((FieldOrdinal(0), None));
     }
     let name = expr.as_opt::<GetItem>()?;
     let root = expr.children().first()?;
@@ -162,7 +162,10 @@ fn top_column(expr: &BoundExpression) -> Option<(FieldId, Option<NamedField>)> {
         return None;
     }
     let index = root.dtype().as_struct_fields_opt()?.find(name)?;
-    Some((FieldId(index), Some((name.clone(), expr.dtype().clone()))))
+    Some((
+        FieldOrdinal(index),
+        Some((name.clone(), expr.dtype().clone())),
+    ))
 }
 
 #[cfg(test)]

@@ -13,8 +13,9 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use crate::compile::mask::rebind_bound_expr_to_dtype;
 use crate::format::SubtreeDemand;
 use crate::plan::{
-    BoundExpression, EvidenceCost, Field, FieldId, FieldMask, FieldMaskOps, IndexEvidence, IoCx,
-    MetadataRequest, PartitionRowIndex, PartitionSequence, PartitionSource, Plan, SecondaryIndex,
+    BoundExpression, EvidenceCost, Field, FieldMask, FieldMaskOps, FieldOrdinal, IndexEvidence,
+    IoContext, MetadataRequest, PartitionRowIndex, PartitionSequence, PartitionSource, Plan,
+    SecondaryIndex,
 };
 
 use super::{CastLeaf, FieldMapping, RemapFieldSource};
@@ -64,7 +65,7 @@ impl SchemaProjection {
             if !Self::compatible(&from, &to) {
                 vortex_bail!("cannot project file field {name} from {from} to {to}");
             }
-            mappings.push(FieldMapping::Physical(FieldId(index)));
+            mappings.push(FieldMapping::Physical(FieldOrdinal(index)));
         }
         Ok(Some(Arc::new(Self {
             physical: physical.clone(),
@@ -125,7 +126,7 @@ impl SchemaProjection {
         &self.table
     }
 
-    pub(crate) fn physical_column(&self, table: FieldId) -> Option<FieldId> {
+    pub(crate) fn physical_column(&self, table: FieldOrdinal) -> Option<FieldOrdinal> {
         match self.mappings.as_ref()?.get(table.0)? {
             FieldMapping::Physical(id) => Some(*id),
             _ => None,
@@ -259,7 +260,7 @@ impl ProjectedIndex {
 }
 
 impl SecondaryIndex for ProjectedIndex {
-    fn has_membership_index(&self, column: FieldId) -> bool {
+    fn has_membership_index(&self, column: FieldOrdinal) -> bool {
         self.projection
             .unchanged_column(column)
             .is_some_and(|physical| self.source.has_membership_index(physical))
@@ -276,7 +277,7 @@ impl SecondaryIndex for ProjectedIndex {
         &'a self,
         predicate: &'a BoundExpression,
         rows: Range<u64>,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {
         if !self.compatible(predicate) {
             return Box::pin(async { Ok(IndexEvidence::Unknown) });

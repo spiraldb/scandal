@@ -139,7 +139,7 @@ fn deferred_positions_are_rejected_before_discovery() {
         let input = Plan::from_partition_source(source.clone());
         for mode in [
             ScanOrder::RowOrdered,
-            ScanOrder::Reverse,
+            ScanOrder::ReverseRowOrdered,
             ScanOrder::Unordered,
         ] {
             let req = request(&input).with_requirements(ScanRequirements {
@@ -172,7 +172,7 @@ fn limit_stops_virtual_directory_after_nested_lazy_discovery() -> VortexResult<(
         ..Deferred::new(vec![file], true)
     });
     let input = Plan::from_partition_source(source.clone());
-    let scan = Scan::builder(input.clone(), request(&input), ScanOrder::WorkerOrdered)?
+    let scan = Scan::builder(input.clone(), request(&input), ScanOrder::PerWorker)?
         .with_row_limit(2)
         .with_options(ScanOptions::new().with_max_expansion_permits_per_scan(1))
         .start();
@@ -231,7 +231,7 @@ impl DeleteSource for UnreachableDeletes {
     fn fetch_deleted<'a>(
         &'a self,
         _: &'a RowSet,
-        _: &'a mut IoCx<'_>,
+        _: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<RowSet>> {
         panic!("submitted a delete mask without physical positions")
     }
@@ -247,7 +247,7 @@ fn delete_preload_rejects_unplaced_positions_before_fetch() {
     let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
     let scope = scheduler.scope();
     let mut session = scope.session();
-    let mut io = IoCx::new(&scope, &mut session);
+    let mut io = IoContext::new(&scope, &mut session);
     let Some(Err(error)) = input.preload_deletes(&mut io).now_or_never() else {
         panic!("preload should reject unplaced positions immediately")
     };
@@ -338,7 +338,10 @@ impl PartitionRowIndex for EmptySeams {
 
 #[test]
 fn empty_seams_share_no_opening_rights_with_the_pioneer() -> VortexResult<()> {
-    for (mode, live) in [(ScanOrder::RowOrdered, 512), (ScanOrder::Reverse, 0)] {
+    for (mode, live) in [
+        (ScanOrder::RowOrdered, 512),
+        (ScanOrder::ReverseRowOrdered, 0),
+    ] {
         let source = Arc::new(EmptySeams {
             data: leaf(&[7]),
             live,
@@ -409,7 +412,7 @@ fn split_preserves_row_addresses_across_omitted_children() -> VortexResult<()> {
     let request = ScanRequest::from_program(Arc::new(program));
     for (order, expected) in [
         (ScanOrder::RowOrdered, [0, 8]),
-        (ScanOrder::Reverse, [8, 0]),
+        (ScanOrder::ReverseRowOrdered, [8, 0]),
     ] {
         let scan = Scan::open(Arc::clone(&split.plan), request.clone(), order)?;
         let (batches, _) = collect_all_batches(&scan)?;

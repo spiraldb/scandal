@@ -30,7 +30,7 @@ use vortex_array::expr::BoundExpression;
 
 use crate::compile::evidence::CompiledProof;
 use crate::compile::{CompiledConjunct, ScanProgram};
-use crate::plan::{ColMask, ConjunctSatisfaction, IndexEvidence};
+use crate::plan::{ColumnSelection, ConjunctSatisfaction, IndexEvidence};
 
 #[derive(Clone, Debug)]
 pub(super) struct CachedDynamicProofs {
@@ -102,7 +102,7 @@ pub(super) struct EvidenceBinding {
     // Path and dynamic bindings must use their narrowed, live predicate.
     pub(super) can_prepare: bool,
     pub(super) predicate: BoundExpression,
-    pub(super) columns: ColMask,
+    pub(super) columns: ColumnSelection,
     pub(super) falsify: Option<Arc<CompiledProof>>,
     pub(super) satisfy: Option<Arc<CompiledProof>>,
     pub(super) strength: ProofStrength,
@@ -148,7 +148,7 @@ impl EvidenceScope {
                 };
                 (
                     predicate,
-                    ColMask::all(),
+                    ColumnSelection::all(),
                     dynamic.map_or(&conjunct.single_path_falsify, |d| &d.single_path_falsify),
                     &conjunct.single_path_satisfy,
                     nullable_parent,

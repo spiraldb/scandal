@@ -67,7 +67,7 @@ pub mod unnest;
 pub use agg_exec::{ScandalAggExec, ScandalAggExpr, ScandalAggTelemetry};
 pub use exec::{ScandalExec, ScandalExecTelemetry};
 pub use expr::{
-    PushedPredicate, TranslatedFilter, contains_dynamic_filter, extract_dynamic_field_ids,
+    PushedPredicate, TranslatedFilter, contains_dynamic_filter, extract_dynamic_field_ordinals,
     remap_physical_expr_to_table, translate_logical_expr, translate_physical_expr,
 };
 pub use group_by_exec::ScandalGroupByExec;

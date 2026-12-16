@@ -14,8 +14,8 @@ use scandal::io::ByteRead;
 use scandal::kernel::ObjectLatencyProfile;
 use scandal::operator::scan::{Scan, ScanOrder, ScanRequest, ScanWorkerProgress};
 use scandal::plan::{
-    AggRequest, AggregateFnVTableExt, ColMask, DeleteSource, Emit, FieldId, IntegerSum, IoCx,
-    LazyNode, NumericalAggregateOpts, Plan, RowSet, SumWidth, bound,
+    AggRequest, AggregateFnVTableExt, ColumnSelection, DeleteSource, Emit, FieldOrdinal,
+    IntegerSum, IoContext, LazyNode, NumericalAggregateOpts, Plan, RowSet, SumWidth, bound,
 };
 use vortex_array::aggregate_fn::fns::min::Min;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
@@ -88,7 +88,7 @@ fn unused_wide_column_cannot_split_a_demanded_page() -> VortexResult<()> {
     let request = ScanRequest::project_columns(
         file.dtype(),
         Some(filter),
-        ColMask::from_indices(vec![FieldId(1)]),
+        ColumnSelection::from_indices(vec![FieldOrdinal(1)]),
     )?
     .with_hints(ScanHints {
         target_morsel_rows: Some(256),
@@ -150,7 +150,7 @@ fn discharged_group_skips_cold_indexes_but_preserves_requested_cuts() -> VortexR
                 bound::col("id", dtype.clone()),
                 bound::lit(32_u64),
             )),
-            ColMask::from_indices(vec![FieldId(1)]),
+            ColumnSelection::from_indices(vec![FieldOrdinal(1)]),
         )?
         .with_hints(ScanHints {
             target_morsel_rows: (!coarse).then_some(16),
@@ -201,7 +201,7 @@ impl DeleteSource for DeleteFirstRow {
     fn fetch_deleted<'a>(
         &'a self,
         live: &'a RowSet,
-        _io: &'a mut IoCx<'_>,
+        _io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<RowSet>> {
         Box::pin(async move { Ok(live.intersect(&RowSet::from_range(0..1))) })
     }
@@ -233,7 +233,7 @@ fn check_group_minimum(delete_first: bool) -> VortexResult<()> {
     // visibility proof needed before deferred page acquisition.
     let scope = scheduler.scope();
     let mut session = scope.session();
-    let mut io = IoCx::new(&scope, &mut session);
+    let mut io = IoContext::new(&scope, &mut session);
     let mut file_request = request.clone();
     if delete_first {
         file_request = file_request.with_deletes(Arc::new(DeleteFirstRow));

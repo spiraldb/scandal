@@ -63,8 +63,8 @@ use scandal::io::{
 };
 use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
 use scandal::plan::{
-    AggRequest, ColMask, CompareOperator, FieldId, FloatOrder, IoCx, NumericalAggregateOpts, Plan,
-    ScalarCompareMode, bound,
+    AggRequest, ColumnSelection, CompareOperator, FieldOrdinal, FloatOrder, IoContext,
+    NumericalAggregateOpts, Plan, ScalarCompareMode, bound,
 };
 
 use crate::{
@@ -157,7 +157,7 @@ pub(crate) fn make_vortex_session() -> VortexSession {
 
 fn drive_scan_in_memory(
     plan: Arc<Plan>,
-    proj: ColMask,
+    proj: ColumnSelection,
     scheduler: Arc<IoScheduler>,
     file_bytes: &ByteBuffer,
 ) -> VortexResult<Vec<ArrayRef>> {
@@ -275,7 +275,7 @@ fn e2e_scan_real_vortex_file_with_lazy_projection() -> VortexResult<()> {
         assert_eq!(tbl_plan.row_domain().estimated_rows(), 4);
 
         // Project ONLY columns 0 ("a") and 2 ("c"), skipping column 1 ("b")!
-        let proj = ColMask::from_indices(vec![FieldId(0), FieldId(2)]);
+        let proj = ColumnSelection::from_indices(vec![FieldOrdinal(0), FieldOrdinal(2)]);
         let batches = drive_scan_in_memory(tbl_plan, proj, Arc::clone(&scheduler), &tbl_bytes)?;
         assert_eq!(batches.len(), 1);
         let mut exec_ctx = session.create_execution_ctx();
@@ -375,7 +375,7 @@ fn e2e_scan_vortex_dict_and_list_layouts() -> VortexResult<()> {
         )?;
         let dict_batches = drive_scan_in_memory(
             dict_plan,
-            ColMask::from_indices(vec![FieldId(0)]),
+            ColumnSelection::from_indices(vec![FieldOrdinal(0)]),
             Arc::clone(&scheduler),
             &dict_bytes,
         )?;
@@ -431,7 +431,7 @@ fn e2e_scan_vortex_dict_and_list_layouts() -> VortexResult<()> {
         )?;
         let list_batches = drive_scan_in_memory(
             list_plan,
-            ColMask::from_indices(vec![FieldId(0)]),
+            ColumnSelection::from_indices(vec![FieldOrdinal(0)]),
             Arc::clone(&scheduler),
             &list_bytes,
         )?;
@@ -483,7 +483,7 @@ fn open_sans_io_preloads_tail_and_announces_coalesced_reads() -> VortexResult<()
         let mut open_gets = 0usize;
         let plan = {
             let mut open_fut = Box::pin(async {
-                let mut node_io = IoCx::new(&open_scope, &mut open_sess);
+                let mut node_io = IoContext::new(&open_scope, &mut open_sess);
                 builder.open_sans_io(None, &mut node_io).await
             });
             loop {
@@ -503,7 +503,7 @@ fn open_sans_io_preloads_tail_and_announces_coalesced_reads() -> VortexResult<()
             "sub-1-MiB cloud file must open in 1 Suffix GET"
         );
 
-        let proj = ColMask::from_indices(vec![FieldId(0), FieldId(1)]);
+        let proj = ColumnSelection::from_indices(vec![FieldOrdinal(0), FieldOrdinal(1)]);
         let request = ScanRequest::project_columns(plan.dtype(), None, proj)?;
         let scan =
             Scan::open_with_scheduler(plan, request, Arc::clone(&scheduler), ScanOrder::Unordered)?;
@@ -554,7 +554,7 @@ fn reserved_footer_reads_release_each_extent_before_the_next_one() -> VortexResu
             let scope = scheduler.scope();
             let mut sess = scope.session();
             let session_id = sess.id();
-            let mut io = IoCx::new(&scope, &mut sess);
+            let mut io = IoContext::new(&scope, &mut sess);
             let mut open = Box::pin(crate::open_footer_sans_io(
                 id,
                 Some(len),
@@ -617,7 +617,7 @@ fn vortex_zero_io_aggregates_and_zoned_pruning() -> VortexResult<()> {
         let mut open_sess = open_scope.session();
         let plan = {
             let mut fut = Box::pin(async {
-                let mut node_io = IoCx::new(&open_scope, &mut open_sess);
+                let mut node_io = IoContext::new(&open_scope, &mut open_sess);
                 builder
                     .open_sans_io(Some(file_bytes.len() as u64), &mut node_io)
                     .await
@@ -640,12 +640,12 @@ fn vortex_zero_io_aggregates_and_zoned_pruning() -> VortexResult<()> {
             AggRequest::row_count(),
             AggRequest::top_field(
                 &root_dt,
-                FieldId(0),
+                FieldOrdinal(0),
                 Min.bind(NumericalAggregateOpts::default()),
             )?,
             AggRequest::top_field(
                 &root_dt,
-                FieldId(0),
+                FieldOrdinal(0),
                 Max.bind(NumericalAggregateOpts::default()),
             )?,
         ];
@@ -693,11 +693,11 @@ fn vortex_zero_io_aggregates_and_zoned_pruning() -> VortexResult<()> {
         let request_flt = ScanRequest::project_columns(
             &root_dt,
             Some(pred),
-            ColMask::from_indices(vec![FieldId(0), FieldId(1)]),
+            ColumnSelection::from_indices(vec![FieldOrdinal(0), FieldOrdinal(1)]),
         )?;
         let pruned_plan = {
             let mut fut = Box::pin(async {
-                let mut node_io = IoCx::new(&open_scope, &mut open_sess);
+                let mut node_io = IoContext::new(&open_scope, &mut open_sess);
                 builder
                     .open_pruned_sans_io(
                         Some(file_bytes.len() as u64),
@@ -796,13 +796,13 @@ fn file_pruner_attributes_satisfaction_only_on_live_rows() -> VortexResult<()> {
         ));
         let scope = scheduler.scope();
         let mut io_sess = scope.session();
-        let mut node_io = IoCx::new(&scope, &mut io_sess);
+        let mut node_io = IoContext::new(&scope, &mut io_sess);
 
         // The first zone is rejected by k, so v cannot claim satisfaction.
         let root_dt = vxf.footer().layout().dtype().clone();
         let pred =
             and(gt_eq(col("k"), lit(8_192_i32)), lt(col("v"), lit(50_i32))).bind(&root_dt)?;
-        let request = ScanRequest::project_columns(&root_dt, Some(pred), ColMask::all())?;
+        let request = ScanRequest::project_columns(&root_dt, Some(pred), ColumnSelection::all())?;
 
         let mut preloaded = FxHashMap::default();
         for (idx, spec) in vxf.footer().segment_map().iter().enumerate() {
@@ -830,8 +830,8 @@ fn file_pruner_attributes_satisfaction_only_on_live_rows() -> VortexResult<()> {
             .now_or_never()
             .expect("preloaded or decoded statistics require no I/O")?;
             assert_eq!(surviving, vec![8_192..24_576]);
-            assert!(sat_cols.contains(&FieldId(0)));
-            assert!(!sat_cols.contains(&FieldId(1)));
+            assert!(sat_cols.contains(&FieldOrdinal(0)));
+            assert!(!sat_cols.contains(&FieldOrdinal(1)));
 
             // Reopen with the runtime source's cache shape, a decoded table
             // and prebuilt columns but no scalar facts or raw buffers.
@@ -855,7 +855,8 @@ fn file_pruner_attributes_satisfaction_only_on_live_rows() -> VortexResult<()> {
             gt_eq(col("k"), lit(16_384_i32)),
         )
         .bind(&root_dt)?;
-        let request = ScanRequest::project_columns(&root_dt, Some(disjoint), ColMask::all())?;
+        let request =
+            ScanRequest::project_columns(&root_dt, Some(disjoint), ColumnSelection::all())?;
         let pruned = VortexZonePruner::prune_for_scan(
             vxf.footer(),
             request.for_expansion(&session).open_conjuncts(),

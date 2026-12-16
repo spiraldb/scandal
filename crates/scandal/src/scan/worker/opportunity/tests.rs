@@ -69,8 +69,13 @@ impl FieldSource for ColdFields {
         panic!("pricing must not lower a field")
     }
 
-    fn preview_reads(&self, field: FieldId, row_count: u64, rows: &RowSet) -> Option<ReadPreview> {
-        assert_eq!(field, FieldId(1));
+    fn preview_reads(
+        &self,
+        field: FieldOrdinal,
+        row_count: u64,
+        rows: &RowSet,
+    ) -> Option<ReadPreview> {
+        assert_eq!(field, FieldOrdinal(1));
         assert_eq!(row_count, 20);
         assert_eq!(rows.bounds(), Some(5..7));
         let reads = self.reads.to_vec();
@@ -118,7 +123,7 @@ fn cold_field_pricing_respects_physical_schema_placement_and_in_flight_reads() -
             &plan([read; 2], exact),
             &SubtreeContext::default(),
             &live,
-            FilterInput::Root(expr, &ColMask::all()),
+            FilterInput::Root(expr, &ColumnSelection::all()),
         )
     };
 
@@ -138,7 +143,7 @@ fn cold_field_pricing_respects_physical_schema_placement_and_in_flight_reads() -
         &nested.plan,
         &nested.subtree_context,
         &live,
-        FilterInput::Root(&filter, &ColMask::all()),
+        FilterInput::Root(&filter, &ColumnSelection::all()),
     );
     assert_eq!(occupied.cold_bytes, 1024);
     assert!(occupied.overlap.is_none());
@@ -152,7 +157,7 @@ fn cold_field_pricing_respects_physical_schema_placement_and_in_flight_reads() -
             &plan(pair, true),
             &SubtreeContext::default(),
             &live,
-            FilterInput::Root(&filter, &ColMask::all()),
+            FilterInput::Root(&filter, &ColumnSelection::all()),
         );
         cost_inputs.price_race(&scheduler, Some(2));
         assert_eq!(cost_inputs.race(1), None);

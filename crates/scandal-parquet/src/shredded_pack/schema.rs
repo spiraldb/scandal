@@ -24,7 +24,7 @@ use vortex_session::VortexSession;
 use super::super::metadata::{arrow_field_to_vortex_dtype, pq_err};
 use super::super::pages::hybrid_codes::PageValidity;
 use super::super::pages::plain::PlainDecoder;
-use scandal::plan::{Field as MaskStep, FieldId, FieldMask, FieldMaskOps};
+use scandal::plan::{Field as MaskStep, FieldMask, FieldMaskOps, FieldOrdinal};
 
 const PARQUET_VARIANT_EXT_NAME: &str = "arrow.parquet.variant";
 
@@ -73,7 +73,7 @@ impl CompiledNestedField {
         parquet_schema: &SchemaDescriptor,
         full_arrow_fields: &Fields,
         leaf_start: usize,
-        ids: &[FieldId],
+        ids: &[FieldOrdinal],
         session: &VortexSession,
     ) -> VortexResult<Self> {
         let raw_indices: Vec<usize> = ids.iter().map(|f| f.0).collect();

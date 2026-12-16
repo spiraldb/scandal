@@ -6,7 +6,7 @@ use std::sync::Arc;
 use vortex_error::{VortexResult, vortex_bail};
 
 use super::{ExpansionRequest, ZonePruningCounters};
-use crate::plan::{IoCx, LazyNode, Plan};
+use crate::plan::{IoContext, LazyNode, Plan};
 
 /// A file's expanded plan and what expanding it learned.
 #[derive(Clone, Debug)]
@@ -35,7 +35,7 @@ impl ExpandedFile {
     pub async fn expand(
         node: &dyn LazyNode,
         request: &ExpansionRequest,
-        io: &mut IoCx<'_>,
+        io: &mut IoContext<'_>,
     ) -> VortexResult<Self> {
         request.validate_delete_support(node)?;
         let expected = if request.requires_positions() {

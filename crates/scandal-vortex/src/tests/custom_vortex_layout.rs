@@ -79,9 +79,9 @@ use scandal::io::{IoLimits, IoRequest, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder};
 use scandal::plan::{
-    AggRequest, AggregateFnRef, BoundExpression, ColMask, DecodeCx, FieldId, FieldMaskOps,
-    FieldSource, IoCx, LeafNode, PartitionSequence, Plan, ReadBuffers, RowSet, SeekGranularity,
-    ZoneBounds, ZoneSelection, ZoneSource, bound,
+    AggRequest, AggregateFnRef, BoundExpression, ColumnSelection, DecodeContext, FieldMaskOps,
+    FieldOrdinal, FieldSource, IoContext, LeafNode, PartitionSequence, Plan, ReadBuffers, RowSet,
+    SeekGranularity, ZoneBounds, ZoneSelection, ZoneSource, bound,
 };
 use scandal::split::SplitterProgress;
 use scandal_tokio::{ScanArrayStream, SharedIoPump};
@@ -144,7 +144,7 @@ impl LeafNode for TenantEpochLeaf {
         &self,
         rows: &RowSet,
         bufs: &ReadBuffers,
-        cx: &mut DecodeCx<'_>,
+        cx: &mut DecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         self.metrics.leaf_decodes.fetch_add(1, Ordering::Relaxed);
         let Plan::Leaf(l) = self.inner.as_ref() else {
@@ -298,11 +298,11 @@ impl ZoneSource for CustomTenantZoneSource {
         input: &BoundExpression,
         agg: &AggregateFnRef,
         stat_dtype: &DType,
-        _io: &mut IoCx<'_>,
+        _io: &mut IoContext<'_>,
     ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
         if self.rows == 0
             || !FieldMaskOps::pure_field_path(input).is_some_and(|fp| fp.parts().len() <= 1)
-            || FieldMaskOps::top_field_id(input) != Some(FieldId(0))
+            || FieldMaskOps::top_field_ordinal(input) != Some(FieldOrdinal(0))
         {
             return Box::pin(async { Ok(None) });
         }
@@ -322,7 +322,7 @@ impl ZoneSource for CustomTenantZoneSource {
         &self,
         req: &AggRequest,
         live_zones: &ZoneSelection,
-        _io: &mut IoCx<'_>,
+        _io: &mut IoContext<'_>,
     ) -> BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
         self.metrics
             .zone_agg_queries
@@ -334,12 +334,12 @@ impl ZoneSource for CustomTenantZoneSource {
         let min_key = self.min_key;
         let max_key = self.max_key;
         let partial = if req.is_row_count()
-            || (req.func.is::<Count>() && req.top_field_id() == Some(FieldId(0)))
+            || (req.func.is::<Count>() && req.top_field_ordinal() == Some(FieldOrdinal(0)))
         {
             Some(Scalar::primitive(rows, Nullability::NonNullable))
-        } else if req.func.is::<Min>() && req.top_field_id() == Some(FieldId(0)) {
+        } else if req.func.is::<Min>() && req.top_field_ordinal() == Some(FieldOrdinal(0)) {
             Some(Scalar::from(Some(min_key)))
-        } else if req.func.is::<Max>() && req.top_field_id() == Some(FieldId(0)) {
+        } else if req.func.is::<Max>() && req.top_field_ordinal() == Some(FieldOrdinal(0)) {
             Some(Scalar::from(Some(max_key)))
         } else {
             None
@@ -611,11 +611,11 @@ fn custom_vortex_layout_lowerer_runs_through_scan_splitter_and_host_stream_dynam
     // ========================================================================
     let root_dt = custom_plan.dtype().clone();
     let split_filter = bound::gt_eq(bound::col("id", root_dt.clone()), bound::lit(11_536_i64));
-    // Project ONLY `[FieldId(0), FieldId(2)]` — `FieldId(1)` (`unprojected_col`) must NEVER be lowered!
+    // Project ONLY `[FieldOrdinal(0), FieldOrdinal(2)]` — `FieldOrdinal(1)` (`unprojected_col`) must NEVER be lowered!
     let request_split = ScanRequest::project_columns(
         &root_dt,
         Some(split_filter),
-        ColMask::from_indices(vec![FieldId(0), FieldId(2)]),
+        ColumnSelection::from_indices(vec![FieldOrdinal(0), FieldOrdinal(2)]),
     )?;
 
     let mut splitter = Scan::splitter(Arc::clone(&custom_plan), 4)
@@ -715,7 +715,7 @@ fn custom_vortex_layout_lowerer_runs_through_scan_splitter_and_host_stream_dynam
     let request_dyn = ScanRequest::project_columns(
         &root_dt,
         Some(dyn_pred),
-        ColMask::from_indices(vec![FieldId(0), FieldId(2)]),
+        ColumnSelection::from_indices(vec![FieldOrdinal(0), FieldOrdinal(2)]),
     )?;
     let dyn_scan = Arc::new(Scan::open_with_scheduler(
         custom_plan,

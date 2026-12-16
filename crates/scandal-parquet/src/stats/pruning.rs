@@ -17,7 +17,7 @@ use scandal::kernel::{ProbeKey, SortOrder, ZoneKeySpan};
 #[cfg(feature = "probe")]
 use scandal::operator::ordered::KeySpanRequest;
 #[cfg(feature = "probe")]
-use scandal::plan::FieldId;
+use scandal::plan::FieldOrdinal;
 use scandal::plan::{FieldMaskOps, FieldPath, ZoneBounds, ZoneSource};
 
 use super::{ParquetSchemaMap, ParquetStatsExtractor};
@@ -164,7 +164,7 @@ impl ParquetStatsExtractor {
     pub fn extract_sorted_probe_spans<K: ProbeKey>(
         metadata: &ParquetMetaData,
         schema_map: &ParquetSchemaMap,
-        key_col: FieldId,
+        key_col: FieldOrdinal,
         order: SortOrder,
         session: &VortexSession,
     ) -> VortexResult<Vec<(Range<u64>, ZoneKeySpan<K>)>> {
@@ -179,7 +179,7 @@ impl ParquetStatsExtractor {
     pub fn extract_sorted_probe_spans_for_row_groups<K: ProbeKey>(
         metadata: &ParquetMetaData,
         schema_map: &ParquetSchemaMap,
-        key_col: FieldId,
+        key_col: FieldOrdinal,
         surviving_row_groups: Option<&[usize]>,
         order: SortOrder,
         session: &VortexSession,

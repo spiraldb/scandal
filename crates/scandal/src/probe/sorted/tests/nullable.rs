@@ -17,7 +17,8 @@ use crate::io::{
 };
 use crate::kernel::{CompositeKeySpec, SortKeyColumn, SortOrder};
 use crate::plan::{
-    ColMask, DecodeCx, FieldId, FieldMask, FieldSource, LeafNode, Plan, ReadBuffers, RowSet,
+    ColumnSelection, DecodeContext, FieldMask, FieldOrdinal, FieldSource, LeafNode, Plan,
+    ReadBuffers, RowSet,
 };
 use crate::probe::sorted::{MatchMode, SortedProbe, SortedProbeOrderMode};
 use crate::scan::worker::WORKER_SESSION;
@@ -47,7 +48,7 @@ impl LeafNode for ParentValidity {
         &self,
         rows: &RowSet,
         bufs: &ReadBuffers,
-        _cx: &mut DecodeCx<'_>,
+        _cx: &mut DecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         let bytes = bufs
             .get(&self.0)
@@ -125,8 +126,8 @@ fn ordered_anti_merge_sorts_null_parents_after_visible_keys() -> VortexResult<()
     let runs = [2, 1].map(|key| (nullable_run(Arc::clone(&validity), [key, 0]), None));
     let mut probe = SortedProbe::<i64>::builder_runs(
         runs.into(),
-        FieldId(0),
-        ColMask::all(),
+        FieldOrdinal(0),
+        ColumnSelection::all(),
         SortOrder::ascending_sql(),
         SortedProbeOrderMode::KeyOrdered,
         Arc::clone(&scheduler),
@@ -167,8 +168,8 @@ fn probe_validity(lookup: Lookup, mode: MatchMode) -> VortexResult<Vec<bool>> {
         Lookup::ScalarSql => {
             let mut probe = SortedProbe::<i64>::builder(
                 plan,
-                FieldId(0),
-                ColMask::from_indices(vec![FieldId(1)]),
+                FieldOrdinal(0),
+                ColumnSelection::from_indices(vec![FieldOrdinal(1)]),
                 SortOrder::ascending_sql(),
                 SortedProbeOrderMode::Unordered,
                 Arc::clone(&scheduler),
@@ -181,7 +182,7 @@ fn probe_validity(lookup: Lookup, mode: MatchMode) -> VortexResult<Vec<bool>> {
         }
         Lookup::PairSql | Lookup::PairNullSafe => {
             let null_safe = matches!(lookup, Lookup::PairNullSafe);
-            let spec = CompositeKeySpec::try_new([FieldId(0), FieldId(1)].map(|id| {
+            let spec = CompositeKeySpec::try_new([FieldOrdinal(0), FieldOrdinal(1)].map(|id| {
                 let mut column = SortKeyColumn::ascending(id);
                 column.order.null_eq = null_safe;
                 column
@@ -196,7 +197,7 @@ fn probe_validity(lookup: Lookup, mode: MatchMode) -> VortexResult<Vec<bool>> {
             let mut probe = SortedProbe::builder_composite(
                 plan,
                 spec.clone(),
-                spec.col_mask(),
+                spec.column_selection(),
                 SortedProbeOrderMode::Unordered,
                 Arc::clone(&scheduler),
             )

@@ -27,8 +27,8 @@ use crate::compile::ZoneStats;
 use crate::format::ZoneAnswers;
 use crate::kernel::{CompositeKeySpec, ProbeKey, RowKey, SortDirection, SortOrder, ZoneKeySpan};
 use crate::plan::{
-    BoundExpression, FieldId, IoCx, MetadataRequest, NumericalAggregateOpts, PartitionSequence,
-    Plan, ValueBound, ZoneSource, ZoneStatRequest,
+    BoundExpression, FieldOrdinal, IoContext, MetadataRequest, NumericalAggregateOpts,
+    PartitionSequence, Plan, ValueBound, ZoneSource, ZoneStatRequest,
 };
 
 /// Index of each question in the request list.
@@ -56,12 +56,12 @@ impl CompositeKeySpec {
 pub type ZoneKeySpans<K> = Vec<(Range<u64>, ZoneKeySpan<K>)>;
 
 impl<K: ProbeKey> ZoneKeySpan<K> {
-    /// Reads key spans for `plan` on column `key` via `ZoneSource::bind_zone_stats` + `IoCx`.
+    /// Reads key spans for `plan` on column `key` via `ZoneSource::bind_zone_stats` + `IoContext`.
     pub fn read_for_plan<'a>(
         plan: &'a Plan,
-        key: FieldId,
+        key: FieldOrdinal,
         order: SortOrder,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
         ctx: &'a mut ExecutionCtx,
     ) -> futures::future::BoxFuture<'a, VortexResult<Option<ZoneKeySpans<K>>>> {
         Box::pin(async move {
@@ -172,7 +172,7 @@ impl<K: ProbeKey> ZoneKeySpan<K> {
         input: &BoundExpression,
         rows: u64,
         order: SortOrder,
-        io: &mut IoCx<'_>,
+        io: &mut IoContext<'_>,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ZoneKeySpans<K>>> {
         let bounds = source.zone_bounds();
@@ -307,7 +307,7 @@ pub struct KeySpanRequest(Vec<MetadataRequest>);
 impl KeySpanRequest {
     /// Request both bounds and the counts of values the bounds exclude.
     #[must_use]
-    pub fn new(dtype: &DType, key: FieldId) -> Option<Self> {
+    pub fn new(dtype: &DType, key: FieldOrdinal) -> Option<Self> {
         let ask = |func| MetadataRequest::top_field(dtype, key, func).ok();
         let mut requests = vec![
             MetadataRequest::Bound(ValueBound::top_field(dtype, key, false).ok()?),

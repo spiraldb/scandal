@@ -11,7 +11,7 @@ use super::{TwoColTable, drive_probe};
 use crate::host::MemoryObjectDriver;
 use crate::io::{IoLimits, IoScheduler};
 use crate::kernel::{CompositeKeySpec, RowKey, SortKeyColumn, SortOrder, ZoneKeySpan};
-use crate::plan::{ColMask, ConstantLeaf, FieldId, Plan};
+use crate::plan::{ColumnSelection, ConstantLeaf, FieldOrdinal, Plan};
 use crate::probe::sorted::{MatchMode, SortedProbe, SortedProbeOrderMode};
 use crate::scan::worker::WORKER_SESSION;
 
@@ -46,7 +46,7 @@ fn check_matches(
         let mut probe = SortedProbe::builder_composite(
             Arc::clone(&plan),
             spec.clone(),
-            spec.col_mask(),
+            spec.column_selection(),
             SortedProbeOrderMode::Unordered,
             Arc::clone(&scheduler),
         )
@@ -70,8 +70,8 @@ fn check_matches(
 #[test]
 fn mixed_full_and_prefix_bounds_in_one_chunk() -> VortexResult<()> {
     let spec = CompositeKeySpec::try_new([
-        SortKeyColumn::ascending(FieldId(0)),
-        SortKeyColumn::ascending(FieldId(1)),
+        SortKeyColumn::ascending(FieldOrdinal(0)),
+        SortKeyColumn::ascending(FieldOrdinal(1)),
     ])?;
     let mut ctx = ExecutionCtx::new(WORKER_SESSION.clone());
     let k = Scalar::from(7_i64);
@@ -95,9 +95,9 @@ fn mixed_full_and_prefix_bounds_in_one_chunk() -> VortexResult<()> {
 
 #[test]
 fn sql_null_in_suffix_never_matches() -> VortexResult<()> {
-    let mut leading = SortKeyColumn::ascending(FieldId(0));
+    let mut leading = SortKeyColumn::ascending(FieldOrdinal(0));
     leading.order.null_eq = true;
-    let spec = CompositeKeySpec::try_new([leading, SortKeyColumn::ascending(FieldId(1))])?;
+    let spec = CompositeKeySpec::try_new([leading, SortKeyColumn::ascending(FieldOrdinal(1))])?;
     let null = Scalar::null(DTYPE.as_nullable());
     let mut ctx = ExecutionCtx::new(WORKER_SESSION.clone());
     let target = spec.encode_scalars(&[Scalar::from(7_i64), null.clone()], &mut ctx)?;
@@ -113,9 +113,9 @@ fn sql_null_in_suffix_never_matches() -> VortexResult<()> {
 
 #[test]
 fn null_safe_leading_column_matches_null_only_zone() -> VortexResult<()> {
-    let mut leading = SortKeyColumn::ascending(FieldId(0));
+    let mut leading = SortKeyColumn::ascending(FieldOrdinal(0));
     leading.order.null_eq = true;
-    let spec = CompositeKeySpec::try_new([leading, SortKeyColumn::ascending(FieldId(1))])?;
+    let spec = CompositeKeySpec::try_new([leading, SortKeyColumn::ascending(FieldOrdinal(1))])?;
     let null = Scalar::null(DTYPE.as_nullable());
     let mut ctx = ExecutionCtx::new(WORKER_SESSION.clone());
     let target = spec.encode_scalars(&[null.clone(), Scalar::from(7_i64)], &mut ctx)?;
@@ -140,9 +140,9 @@ fn composite_float_matches_require_identity_and_nan_permission() -> VortexResult
         (-0.0, 0.0, false, 0),
         (-0.0, -0.0, false, 1),
     ] {
-        let mut suffix = SortKeyColumn::ascending(FieldId(1));
+        let mut suffix = SortKeyColumn::ascending(FieldOrdinal(1));
         suffix.order.nan_eq = nan_eq;
-        let spec = CompositeKeySpec::try_new([SortKeyColumn::ascending(FieldId(0)), suffix])?;
+        let spec = CompositeKeySpec::try_new([SortKeyColumn::ascending(FieldOrdinal(0)), suffix])?;
         let target = spec.encode_scalars(&[Scalar::from(7_i64), Scalar::from(lookup)], &mut ctx)?;
         check_matches(
             leaf(&[7]),
@@ -166,7 +166,7 @@ fn inconsistent_or_absent_fields_fail_before_pruning() {
     let right = ConstantLeaf::new(Scalar::null(DTYPE.as_nullable()), 1).into_plan();
     for (field, runs) in [
         (
-            FieldId(0),
+            FieldOrdinal(0),
             vec![
                 (left, None),
                 (
@@ -175,13 +175,13 @@ fn inconsistent_or_absent_fields_fail_before_pruning() {
                 ),
             ],
         ),
-        (FieldId(1), vec![(right, None)]),
+        (FieldOrdinal(1), vec![(right, None)]),
     ] {
         let spec = CompositeKeySpec::single(field, order);
         let mut probe = SortedProbe::open_composite_runs(
             runs,
             spec.clone(),
-            spec.col_mask(),
+            spec.column_selection(),
             SortedProbeOrderMode::Unordered,
             Arc::new(IoScheduler::new(IoLimits::default(), None)),
         );
@@ -193,8 +193,8 @@ fn inconsistent_or_absent_fields_fail_before_pruning() {
 #[test]
 fn duplicate_physical_names_cannot_alias_distinct_key_fields() -> VortexResult<()> {
     let spec = CompositeKeySpec::try_new([
-        SortKeyColumn::ascending(FieldId(0)),
-        SortKeyColumn::ascending(FieldId(1)),
+        SortKeyColumn::ascending(FieldOrdinal(0)),
+        SortKeyColumn::ascending(FieldOrdinal(1)),
     ])?;
     let plan = Arc::new(Plan::Struct {
         row_count: 1,
@@ -209,8 +209,8 @@ fn duplicate_physical_names_cannot_alias_distinct_key_fields() -> VortexResult<(
     });
     let mut scalar = SortedProbe::<i64>::open(
         Arc::clone(&plan),
-        FieldId(1),
-        ColMask::all(),
+        FieldOrdinal(1),
+        ColumnSelection::all(),
         SortOrder::ascending_sql(),
         SortedProbeOrderMode::Unordered,
         Arc::new(IoScheduler::new(IoLimits::default(), None)),
@@ -221,7 +221,7 @@ fn duplicate_physical_names_cannot_alias_distinct_key_fields() -> VortexResult<(
     let mut probe = SortedProbe::open_composite(
         plan,
         spec.clone(),
-        spec.col_mask(),
+        spec.column_selection(),
         SortedProbeOrderMode::KeyOrdered,
         Arc::new(IoScheduler::new(IoLimits::default(), None)),
     );
@@ -252,8 +252,8 @@ fn projected_packed_struct_drops_hidden_constant_children() -> VortexResult<()> 
     let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
     let mut probe = SortedProbe::builder_composite(
         ConstantLeaf::new(value, 2).into_plan(),
-        CompositeKeySpec::single(FieldId(0), SortOrder::ascending_sql()),
-        ColMask::from_paths([FieldPath::from_name("k").push("a")]),
+        CompositeKeySpec::single(FieldOrdinal(0), SortOrder::ascending_sql()),
+        ColumnSelection::from_paths([FieldPath::from_name("k").push("a")]),
         SortedProbeOrderMode::KeyOrdered,
         Arc::clone(&scheduler),
     )

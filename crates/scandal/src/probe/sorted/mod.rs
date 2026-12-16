@@ -39,7 +39,8 @@ mod tests {
     };
     use crate::kernel::{SortOrder, ZoneKeySpan};
     use crate::plan::{
-        ColMask, DecodeCx, FieldId, FieldSource, KeySlice, LeafNode, Plan, ReadBuffers, RowSet,
+        ColumnSelection, DecodeContext, FieldOrdinal, FieldSource, KeySlice, LeafNode, Plan,
+        ReadBuffers, RowSet,
     };
 
     use super::{MatchMode, SortedProbe, SortedProbeOrderMode, SortedProbeProgress};
@@ -96,7 +97,7 @@ mod tests {
             &self,
             rows: &RowSet,
             _bufs: &ReadBuffers,
-            _cx: &mut DecodeCx<'_>,
+            _cx: &mut DecodeContext<'_>,
         ) -> VortexResult<ArrayRef> {
             let mut out = Vec::with_capacity(usize::try_from(rows.len()).unwrap_or(0));
             for r in rows.to_runs_vec() {
@@ -207,8 +208,8 @@ mod tests {
         ))));
         let mut probe = SortedProbe::builder(
             data,
-            FieldId(0),
-            ColMask::all(),
+            FieldOrdinal(0),
+            ColumnSelection::all(),
             SortOrder::ascending_sql(),
             SortedProbeOrderMode::KeyOrdered,
             Arc::clone(&scheduler),
@@ -224,7 +225,7 @@ mod tests {
         // One miss is complete. The next key is runnable without another wake.
         assert!(matches!(probe.step_inline()?, SortedProbeProgress::Yield));
         assert_eq!(probe.stats().key_runs_probed, 1);
-        assert_eq!(probe.stats().rows_matched, 0);
+        assert_eq!(probe.stats().rows_emitted, 0);
         // No yield before an input boundary. The terminal key is still held.
         assert!(matches!(
             probe.step_inline()?,
@@ -346,11 +347,11 @@ mod tests {
 
         let plan = Plan::from_partitions(struct_dt, children);
 
-        // Project ONLY payload column `FieldId(1)` so key I/O is strictly isolated to probed zones!
+        // Project ONLY payload column `FieldOrdinal(1)` so key I/O is strictly isolated to probed zones!
         let mut probe = SortedProbe::<i64>::builder(
             Arc::clone(&plan),
-            FieldId(0),
-            ColMask::from_indices(vec![FieldId(1)]),
+            FieldOrdinal(0),
+            ColumnSelection::from_indices(vec![FieldOrdinal(1)]),
             SortOrder::ascending_sql(),
             SortedProbeOrderMode::KeyOrdered,
             Arc::clone(&scheduler),
@@ -398,13 +399,13 @@ mod tests {
         assert_eq!(stats.key_io_requests, 2);
         // Zone 2 was 100% excluded, so payload I/O ran ONLY for Zones 0, 1, and 3 (`3` requests)!
         assert_eq!(stats.payload_io_requests, 3);
-        assert_eq!(stats.rows_matched, 9);
+        assert_eq!(stats.rows_emitted, 9);
 
         // Empty probe key stream in `Exclude` mode emits all 14 rows with 0 key I/O!
         let mut empty_probe = SortedProbe::<i64>::builder(
             plan,
-            FieldId(0),
-            ColMask::from_indices(vec![FieldId(1)]),
+            FieldOrdinal(0),
+            ColumnSelection::from_indices(vec![FieldOrdinal(1)]),
             SortOrder::ascending_sql(),
             SortedProbeOrderMode::Unordered,
             Arc::clone(&scheduler),
@@ -466,12 +467,12 @@ mod tests {
         let run0 = make_run(vec![10, 30, 50], vec![100, 300, 500], 0);
         let run1 = make_run(vec![5, 20, 40], vec![50, 200, 400], 512);
 
-        // Project ONLY `FieldId(1)` (`payload`), omitting `key_col` (`FieldId(0)`), while
+        // Project ONLY `FieldOrdinal(1)` (`payload`), omitting `key_col` (`FieldOrdinal(0)`), while
         // requesting `SortedProbeOrderMode::KeyOrdered` across 2 overlapping sorted runs (`P0-8`).
         let mut probe = SortedProbe::<i64>::open_runs(
             vec![(run0, None), (run1, None)],
-            FieldId(0),
-            ColMask::from_indices(vec![FieldId(1)]),
+            FieldOrdinal(0),
+            ColumnSelection::from_indices(vec![FieldOrdinal(1)]),
             SortOrder::ascending_sql(),
             SortedProbeOrderMode::KeyOrdered,
             Arc::clone(&scheduler),

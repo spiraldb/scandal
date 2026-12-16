@@ -21,7 +21,7 @@ use vortex_array::{ArrayRef, IntoArray};
 use vortex_buffer::{BufferAllocatorRef, ByteBuffer};
 use vortex_error::VortexResult;
 
-use crate::plan::{ColMask, FieldId, FieldPath, LowerBound, UpperBound, ZoneBounds};
+use crate::plan::{ColumnSelection, FieldOrdinal, FieldPath, LowerBound, UpperBound, ZoneBounds};
 
 use super::dict_pushdown::DictPushdownEligibility;
 
@@ -529,8 +529,8 @@ impl ZoneStats {
 /// Precompiled minimal `k`-column `DType::Struct` expression for multi-column top-level conjuncts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompiledSubStructExpr {
-    /// Sorted top-level `FieldId`s included in the compact struct.
-    pub col_ids: Arc<[FieldId]>,
+    /// Sorted top-level `FieldOrdinal`s included in the compact struct.
+    pub col_ids: Arc<[FieldOrdinal]>,
     /// Field names matching `col_ids` in sorted order.
     pub field_names: vortex_array::dtype::FieldNames,
     /// Expected `DType` of the compact `k`-column `DType::Struct`.
@@ -540,7 +540,7 @@ pub struct CompiledSubStructExpr {
 }
 
 /// Precompiled filter conjunct bundling open `BoundExpression` residual evaluation,
-/// `falsify`/`satisfy` proofs, referenced `ColMask`, and single-column `Plan::Dict` / per-column
+/// `falsify`/`satisfy` proofs, referenced `ColumnSelection`, and single-column `Plan::Dict` / per-column
 /// `Plan::Zoned` pushdown forms.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompiledConjunct {
@@ -551,14 +551,14 @@ pub struct CompiledConjunct {
     /// Optional stats-backed satisfier (`true` => ALL rows in zone match).
     pub satisfy_proof: Option<Arc<super::evidence::CompiledProof>>,
     /// Minimal referenced column/path mask for late materialization.
-    pub filter_cols: ColMask,
+    pub filter_cols: ColumnSelection,
     /// `Plan::Dict` values-pushdown eligibility (`nullable_codes = true` conservative check).
-    pub dict_pushdown: DictPushdownEligibility<FieldId>,
+    pub dict_pushdown: DictPushdownEligibility<FieldOrdinal>,
     /// Arbitrary-depth [`FieldPath`] `Plan::Dict` values-pushdown eligibility (`nullable_codes = true`).
     pub dict_pushdown_path: DictPushdownEligibility<FieldPath>,
     /// When `eval` references a single top-level column `col_id`, holds `(col_id, col_rooted_expr)`
     /// where `get_item(col_name, root())` has been rewritten to `root()` at `col_dtype`.
-    pub single_col_expr: Option<(FieldId, BoundExpression)>,
+    pub single_col_expr: Option<(FieldOrdinal, BoundExpression)>,
     /// Precompiled `falsify` proof for `single_col_expr` (used on per-column `Plan::Zoned`, e.g. `VortexZoneSource`).
     pub single_col_falsify: Option<Arc<super::evidence::CompiledProof>>,
     /// Precompiled `satisfy` proof for `single_col_expr` (used on per-column `Plan::Zoned`, e.g. `VortexZoneSource`).
@@ -589,7 +589,7 @@ impl CompiledConjunct {
     /// Returns top-level `Plan::Dict` pushdown eligibility (`nullable_codes = true`).
     #[inline]
     #[must_use]
-    pub const fn dict_pushdown(&self) -> DictPushdownEligibility<FieldId> {
+    pub const fn dict_pushdown(&self) -> DictPushdownEligibility<FieldOrdinal> {
         self.dict_pushdown
     }
 

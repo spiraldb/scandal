@@ -19,7 +19,7 @@ use scandal::compile::ZoneStats;
 use scandal::format::{ExpansionRequest, FileFormat, OpeningEvidence};
 use scandal::io::ObjectSpec;
 use scandal::plan::LazyNode;
-use scandal::plan::{AggRequest, FieldId, IoCx, Plan, RowSet, ValueBound};
+use scandal::plan::{AggRequest, FieldOrdinal, IoContext, Plan, RowSet, ValueBound};
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_bail};
@@ -31,7 +31,7 @@ pub use self::deletes::{IcebergDeletes, PuffinDvLocation};
 #[derive(Clone, Debug)]
 pub struct IcebergManifestEntry {
     row_count: u64,
-    columns: FxHashMap<FieldId, ZoneStats>,
+    columns: FxHashMap<FieldOrdinal, ZoneStats>,
     deletes: Option<IcebergDeletes>,
 }
 
@@ -48,7 +48,7 @@ impl IcebergManifestEntry {
 
     /// Adds the manifest's bounds on top-level table column `column`.
     #[must_use]
-    pub fn with_column_bounds(mut self, column: FieldId, stats: ZoneStats) -> Self {
+    pub fn with_column_bounds(mut self, column: FieldOrdinal, stats: ZoneStats) -> Self {
         self.columns.insert(column, stats);
         self
     }
@@ -106,7 +106,7 @@ impl IcebergDataFile {
     }
 
     /// The inner file's node, opening it through `io` on first use.
-    async fn inner(&self, io: &mut IoCx<'_>) -> VortexResult<Arc<dyn LazyNode>> {
+    async fn inner(&self, io: &mut IoContext<'_>) -> VortexResult<Arc<dyn LazyNode>> {
         // Cached metadata can outlive the host which opened it.
         io.bind_object(&self.object)?;
         if let Some(inner) = self.inner.get() {
@@ -147,7 +147,7 @@ impl IcebergDataFile {
         &self,
         deletes: &IcebergDeletes,
         request: &ExpansionRequest,
-        io: &mut IoCx<'_>,
+        io: &mut IoContext<'_>,
     ) -> VortexResult<Arc<Plan>> {
         let inner = self.inner(io).await?;
         let request = request
@@ -165,7 +165,7 @@ impl IcebergDataFile {
     async fn pruned_by_manifest(
         &self,
         request: &ExpansionRequest,
-        io: &mut IoCx<'_>,
+        io: &mut IoContext<'_>,
     ) -> VortexResult<bool> {
         if self.bounds.columns.is_empty() || self.bounds.row_count == 0 {
             return Ok(false);
@@ -232,7 +232,7 @@ impl LazyNode for IcebergDataFile {
         self.bounds.value_bound(request)
     }
 
-    fn has_membership_index(&self, column: FieldId) -> bool {
+    fn has_membership_index(&self, column: FieldOrdinal) -> bool {
         self.inner.get().is_some_and(|inner| {
             inner.dtype() == self.dtype() && inner.has_membership_index(column)
         })
@@ -241,7 +241,7 @@ impl LazyNode for IcebergDataFile {
     fn expand<'a>(
         &'a self,
         request: &'a ExpansionRequest,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         async move {
             if self.pruned_by_manifest(request, io).await? {

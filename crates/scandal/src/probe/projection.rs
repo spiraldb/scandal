@@ -15,7 +15,7 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use crate::io::{IoRequest, IoScope, IoSession};
 use crate::morsel::CanonicalSlots;
-use crate::plan::{ColMask, FieldId, FieldMask, LeafNode, Plan, ReadBuffers, RowSet};
+use crate::plan::{ColumnSelection, FieldMask, FieldOrdinal, LeafNode, Plan, ReadBuffers, RowSet};
 use crate::scan::compute::{DecodeCache, DecodeInputCollector, PendingAsyncLeaf, PlanPath};
 use crate::sync::Waiter;
 
@@ -113,7 +113,7 @@ impl ProjectionBatch {
         &mut self,
         plan: &Arc<Plan>,
         rows: RowSet,
-        cols: &ColMask,
+        cols: &ColumnSelection,
     ) -> VortexResult<ProjectionId> {
         let mut selection = ProbeSelection {
             plan: Arc::clone(plan),
@@ -294,7 +294,7 @@ impl ReadyProjection {
     pub(super) fn search(
         &self,
         id: ProjectionId,
-        col: FieldId,
+        col: FieldOrdinal,
     ) -> VortexResult<Option<Search<'_>>> {
         let selection = &self.selections[id.0];
         let Some(n) = selection.plan.row_domain().exact_rows() else {
@@ -377,7 +377,7 @@ impl ReadyProjection {
 pub(super) fn logical_keys(
     batch: ArrayRef,
     plan: &Plan,
-    fields: impl IntoIterator<Item = FieldId>,
+    fields: impl IntoIterator<Item = FieldOrdinal>,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Vec<ArrayRef>> {
     let Some(schema) = plan.dtype().as_struct_fields_opt() else {

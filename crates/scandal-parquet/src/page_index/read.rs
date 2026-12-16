@@ -17,7 +17,7 @@ use parquet::file::page_index::column_index::ColumnIndexMetaData;
 use parquet::file::page_index::index_reader::{decode_column_index, decode_offset_index};
 use parquet::file::page_index::offset_index::OffsetIndexMetaData;
 use scandal::io::{ByteRead, FetchPriority, IoScheduler, ObjectId, ReadTarget};
-use scandal::plan::IoCx;
+use scandal::plan::IoContext;
 use vortex_error::{VortexResult, vortex_err};
 
 use crate::ParquetRangeSlicer;
@@ -62,7 +62,7 @@ impl ChunkIndexes {
         object: ObjectId,
         metadata: &Arc<ParquetMetaData>,
         tail: Option<&(Range<u64>, Bytes)>,
-        io: &mut IoCx<'_>,
+        io: &mut IoContext<'_>,
     ) -> VortexResult<Arc<ParquetMetaData>> {
         let metadata = Arc::clone(metadata);
         let tail = tail.cloned();

@@ -38,9 +38,9 @@ use scandal::io::{
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOptions, ScanOrder, ScanWorkerProgress};
 use scandal::plan::{
-    ArrayExprExt, AsyncLeafNode, BoundExpression, ColMask, DecodeCx, FieldGroup, FieldId,
-    FieldMask, FieldMaskOps, FieldSource, IoCx, LazyNode, LeafNode, Plan, ReadBuffers, RowSet,
-    SeekGranularity, ShareId, and_collect, col, gt, lit, not_eq, root,
+    ArrayExprExt, AsyncLeafNode, BoundExpression, ColumnSelection, DecodeContext, FieldGroup,
+    FieldMask, FieldMaskOps, FieldOrdinal, FieldSource, IoContext, LazyNode, LeafNode, Plan,
+    ReadBuffers, RowSet, SeekGranularity, ShareId, and_collect, col, gt, lit, not_eq, root,
 };
 use scandal::split::WindowedPlan;
 
@@ -127,7 +127,7 @@ impl LeafNode for CountingLeaf {
         &self,
         rows: &RowSet,
         _bufs: &ReadBuffers,
-        _cx: &mut DecodeCx<'_>,
+        _cx: &mut DecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         self.decode_calls.fetch_add(1, Ordering::Relaxed);
         self.decoded_rows
@@ -168,7 +168,7 @@ impl AsyncLeafNode for FilterableAsyncLeaf {
         &'a self,
         rows: &'a RowSet,
         _masks: &'a [FieldMask],
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<ArrayRef>> {
         self.execute_calls.fetch_add(1, Ordering::Relaxed);
         let out: Vec<i32> = row_indices(rows)
@@ -188,7 +188,7 @@ impl AsyncLeafNode for FilterableAsyncLeaf {
         &'a self,
         rows: &'a RowSet,
         predicate: &'a BoundExpression,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
     ) -> Option<BoxFuture<'a, VortexResult<RowSet>>> {
         self.eval_filter_calls.fetch_add(1, Ordering::Relaxed);
         if matches!(self.mode, FilterMode::Unsupported) {
@@ -309,7 +309,7 @@ fn check_async_leaf_filter(mode: FilterMode) -> VortexResult<()> {
     let request = ScanRequest::project_columns(
         &struct_dt,
         Some(pred),
-        ColMask::from_indices(vec![FieldId(1)]),
+        ColumnSelection::from_indices(vec![FieldOrdinal(1)]),
     )?;
     let sched = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
     let scan = Scan::open_with_scheduler(plan, request, Arc::clone(&sched), ScanOrder::RowOrdered)?;
@@ -353,7 +353,7 @@ fn root_dictionary_filter_waits_for_suspended_codes_or_values() -> VortexResult<
         let values = leaf(vec![10, 20, 30], !async_codes);
         let plan = Arc::new(Plan::dict(codes, values, false, ShareId(1)));
         let filter = gt(root(), lit(15i32)).bind(&dtype)?;
-        let request = ScanRequest::project_columns(&dtype, Some(filter), ColMask::all())?;
+        let request = ScanRequest::project_columns(&dtype, Some(filter), ColumnSelection::all())?;
         let sched = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
         let scan =
             Scan::open_with_scheduler(plan, request, Arc::clone(&sched), ScanOrder::RowOrdered)?;
@@ -390,7 +390,7 @@ impl AsyncLeafNode for FetchingAsyncLeaf {
         &'a self,
         rows: &'a RowSet,
         _masks: &'a [FieldMask],
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<ArrayRef>> {
         let len = usize::try_from(rows.len()).unwrap();
         let target = ReadTarget::new(
@@ -469,7 +469,7 @@ fn morsel_overlaps_io_across_async_leaves() -> VortexResult<()> {
         }),
     });
 
-    let request = ScanRequest::project_columns(&struct_dt, None, ColMask::all())?;
+    let request = ScanRequest::project_columns(&struct_dt, None, ColumnSelection::all())?;
     let scan = Scan::open_with_scheduler(plan, request, Arc::clone(&sched), ScanOrder::RowOrdered)?;
     let backing = vec![0u8; 4096];
     let (batches, rtt_waves, reads_per_wave) = drive_scan_sync(&scan, &sched, &backing)?;
@@ -508,7 +508,7 @@ impl LeafNode for PackedGroupLeaf {
         &self,
         rows: &RowSet,
         _bufs: &ReadBuffers,
-        _cx: &mut DecodeCx<'_>,
+        _cx: &mut DecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         self.decode_calls.fetch_add(1, Ordering::Relaxed);
         let a: Vec<i32> = row_indices(rows)
@@ -609,7 +609,7 @@ fn scan_packed_group(
         }),
     });
 
-    let request = ScanRequest::project_columns(&table_dt, None, ColMask::all())?;
+    let request = ScanRequest::project_columns(&table_dt, None, ColumnSelection::all())?;
     let sched = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
     let scan = Scan::open_with_scheduler(plan, request, Arc::clone(&sched), ScanOrder::RowOrdered)?;
     let (batches, _, _) = drive_scan_sync(&scan, &sched, &[])?;
@@ -732,7 +732,7 @@ impl LazyNode for AsyncLazyFile {
     fn expand<'a>(
         &'a self,
         _request: &'a scandal::format::ExpansionRequest,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         let target = ReadTarget::new(
             self.object,
@@ -785,7 +785,7 @@ fn configurable_target_pending_expansions_per_worker_overlaps_lazy_opens() -> Vo
 
     // Default: target_pending_expansions_per_worker == 1 -> first wave opens 1 lazy child.
     let sched_default = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
-    let request1 = ScanRequest::project_columns(&i32_dt, None, ColMask::all())?;
+    let request1 = ScanRequest::project_columns(&i32_dt, None, ColumnSelection::all())?;
     let scan_default = Scan::open_with_scheduler(
         make_plan(&sched_default),
         request1,
@@ -797,7 +797,7 @@ fn configurable_target_pending_expansions_per_worker_overlaps_lazy_opens() -> Vo
 
     // Configured: target_pending_expansions_per_worker == 4 -> first wave overlaps multiple lazy opens.
     let sched_parallel = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
-    let request2 = ScanRequest::project_columns(&i32_dt, None, ColMask::all())?;
+    let request2 = ScanRequest::project_columns(&i32_dt, None, ColumnSelection::all())?;
     let scan_parallel = Scan::builder_with_scheduler(
         make_plan(&sched_parallel),
         request2,

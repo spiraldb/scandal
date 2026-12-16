@@ -75,7 +75,7 @@ impl ScanRequest {
         root.validate_file_deletes(self.deletes.as_ref())?;
         self.require_output_positions();
         self.requirements.row_address |=
-            matches!(order, ScanOrder::RowOrdered | ScanOrder::Reverse);
+            matches!(order, ScanOrder::RowOrdered | ScanOrder::ReverseRowOrdered);
         let domain = root.row_domain();
         if self.requirements.requires_positions() && domain.exact_rows().is_none() {
             vortex_bail!(
@@ -192,7 +192,7 @@ impl ScanTraversal {
     ) -> Arc<Frontier> {
         let program = request.program();
         let reduction = program.is_aggregate();
-        let reverse_rows = self.order_mode == ScanOrder::Reverse && !reduction;
+        let reverse_rows = self.order_mode == ScanOrder::ReverseRowOrdered && !reduction;
         let mut subtree_context = SubtreeContext::root(self.binding.domain, reverse_rows, index);
         if program.needs_source_positions() {
             subtree_context.position = SourcePosition::root();

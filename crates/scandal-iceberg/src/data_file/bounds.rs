@@ -6,7 +6,7 @@ use rustc_hash::FxHashMap;
 use scandal::compile::ZoneStats;
 use scandal::compile::evidence::ZoneFacts;
 use scandal::format::ZoneInputs;
-use scandal::plan::{AggRequest, FieldId, FieldMaskOps, IoCx, ValueBound, ZoneBounds};
+use scandal::plan::{AggRequest, FieldMaskOps, FieldOrdinal, IoContext, ValueBound, ZoneBounds};
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::min::Min;
 use vortex_array::aggregate_fn::fns::null_count::NullCount;
@@ -23,7 +23,7 @@ pub(super) struct ManifestBounds {
     pub(super) row_count: u64,
     /// The table schema, a struct whose top-level fields the bounds are keyed by.
     pub(super) dtype: DType,
-    pub(super) columns: FxHashMap<FieldId, ZoneStats>,
+    pub(super) columns: FxHashMap<FieldOrdinal, ZoneStats>,
 }
 
 impl ManifestBounds {
@@ -60,7 +60,7 @@ impl ManifestBounds {
     }
 
     /// The top-level column `input` reads, when it is a plain column reference.
-    fn column_index(&self, input: &BoundExpression) -> Option<FieldId> {
+    fn column_index(&self, input: &BoundExpression) -> Option<FieldOrdinal> {
         FieldMaskOps::physical_field(input, &self.dtype)
     }
 }
@@ -79,7 +79,7 @@ impl ZoneInputs for ManifestBounds {
         input: &BoundExpression,
         stats: &ZoneStats,
         _demand: &scandal::format::ZoneDemand<'_>,
-        _io: &mut IoCx<'_>,
+        _io: &mut IoContext<'_>,
     ) -> VortexResult<Option<Arc<ZoneFacts>>> {
         let bounds = ZoneBounds::Fixed {
             rows_per_zone: self.row_count.max(1),

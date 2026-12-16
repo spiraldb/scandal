@@ -246,7 +246,7 @@ impl Fixture {
             }
             drop(scan);
             pump.wait_for_idle().await;
-            assert_eq!(pump.active_partitions(), 0);
+            assert_eq!(pump.active_transport_users(), 0);
             lag = pump.metrics().wake_to_dispatch_ns_max;
             drop(pump);
             assert_eq!(budget.total_bytes(), 0);

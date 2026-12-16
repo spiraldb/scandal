@@ -38,7 +38,7 @@ use scandal::host::{HostIoDriver, MemoryObjectDriver};
 use scandal::io::{ByteRead, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, PhysicalRead};
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
-use scandal::plan::{ColMask, FieldId, IoCx, bound};
+use scandal::plan::{ColumnSelection, FieldOrdinal, IoContext, bound};
 use vortex_array::aggregate_fn::session::AggregateFnSession;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{ChunkedArray, PrimitiveArray, StructArray};
@@ -186,7 +186,7 @@ fn ten_zone_vortex_partial_satisfaction_skips_9_interior_zones_and_coalesces_pro
     let request_unproj = ScanRequest::project_columns(
         &schema_dt,
         Some(pred_unproj),
-        ColMask::from_indices(vec![FieldId(1)]),
+        ColumnSelection::from_indices(vec![FieldOrdinal(1)]),
     )?;
 
     let sched1 = Arc::new(IoScheduler::new(IoLimits::default(), None));
@@ -202,7 +202,7 @@ fn ten_zone_vortex_partial_satisfaction_skips_9_interior_zones_and_coalesces_pro
     let (footer1, plan1) = {
         let scope = sched1.scope();
         let mut io_sess = scope.session();
-        let mut node_io = IoCx::new(&scope, &mut io_sess);
+        let mut node_io = IoContext::new(&scope, &mut io_sess);
         let builder = VortexPlanBuilder::new(session.clone(), obj1)
             .with_initial_read_size(256)
             .with_target_morsel_rows(Some(TOTAL_ROWS as u64));
@@ -319,7 +319,7 @@ fn ten_zone_vortex_partial_satisfaction_skips_9_interior_zones_and_coalesces_pro
     let request_proj = ScanRequest::project_columns(
         &schema_dt,
         Some(pred_proj),
-        ColMask::from_indices(vec![FieldId(0), FieldId(1)]),
+        ColumnSelection::from_indices(vec![FieldOrdinal(0), FieldOrdinal(1)]),
     )?;
 
     let sched2 = Arc::new(IoScheduler::new(IoLimits::default(), None));
@@ -335,7 +335,7 @@ fn ten_zone_vortex_partial_satisfaction_skips_9_interior_zones_and_coalesces_pro
     let (_, plan2) = {
         let scope = sched2.scope();
         let mut io_sess = scope.session();
-        let mut node_io = IoCx::new(&scope, &mut io_sess);
+        let mut node_io = IoContext::new(&scope, &mut io_sess);
         let builder = VortexPlanBuilder::new(session.clone(), obj2)
             .with_initial_read_size(256)
             .with_target_morsel_rows(Some(TOTAL_ROWS as u64));
@@ -521,7 +521,7 @@ fn staggered_zone_partial_null_never_false_prunes_is_not_null() -> VortexResult<
     let request = ScanRequest::project_columns(
         &schema_dt,
         Some(pred),
-        ColMask::from_indices(vec![FieldId(0)]),
+        ColumnSelection::from_indices(vec![FieldOrdinal(0)]),
     )?;
 
     let sched = Arc::new(IoScheduler::new(IoLimits::default(), None));
@@ -537,7 +537,7 @@ fn staggered_zone_partial_null_never_false_prunes_is_not_null() -> VortexResult<
     let (_, plan) = {
         let scope = sched.scope();
         let mut io_sess = scope.session();
-        let mut node_io = IoCx::new(&scope, &mut io_sess);
+        let mut node_io = IoContext::new(&scope, &mut io_sess);
         let builder = VortexPlanBuilder::new(session.clone(), obj);
         let expansion = request.for_expansion(&session);
         let mut fut = std::pin::pin!(builder.open_pruned_sans_io(

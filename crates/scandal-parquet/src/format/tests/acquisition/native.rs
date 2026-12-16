@@ -19,9 +19,9 @@ use scandal::operator::scan::{
     EvidencePolicy, Scan, ScanOptions, ScanOrder, ScanRequest, ScanWorkerProgress, SubtreeRanking,
 };
 use scandal::plan::{
-    AggRequest, BoundExpression, ColMask, CompareOperator, DeleteSource, Emit, FieldId,
-    FieldMapping, FieldMask, FieldSource, IoCx, MetadataRequest, Plan, RemapFieldSource, RowSet,
-    ValueBound, ZoneSource, bound, col, dynamic,
+    AggRequest, BoundExpression, ColumnSelection, CompareOperator, DeleteSource, Emit,
+    FieldMapping, FieldMask, FieldOrdinal, FieldSource, IoContext, MetadataRequest, Plan,
+    RemapFieldSource, RowSet, ValueBound, ZoneSource, bound, col, dynamic,
 };
 use scandal::split::WindowedPlan;
 use scandal::{LazyNode, Splitter, SplitterProgress};
@@ -135,7 +135,7 @@ fn unequal_cuts_filter_before_windows_at_runtime_and_when_split() -> VortexResul
     let dtype = plan.dtype();
     let left = bound::col("a", dtype.clone());
     let right = bound::col("b", dtype.clone());
-    let payload = ColMask::from_indices(vec![FieldId(2)]);
+    let payload = ColumnSelection::from_indices(vec![FieldOrdinal(2)]);
     let only_rows = ScanRequest::project_columns(dtype, None, payload.clone())?;
     let projection = file.trace(Arc::clone(&plan), only_rows)?;
     assert_eq!(projection.payload, (0..120).collect::<Vec<_>>());
@@ -332,8 +332,11 @@ fn undecoded_tail_excludes_rows_before_a_cold_filter() -> VortexResult<()> {
             bound::lt(b(), bound::lit(2_u64)),
         ),
     );
-    let request =
-        ScanRequest::project_columns(dtype, Some(filter), ColMask::from_indices(vec![FieldId(2)]))?;
+    let request = ScanRequest::project_columns(
+        dtype,
+        Some(filter),
+        ColumnSelection::from_indices(vec![FieldOrdinal(2)]),
+    )?;
     let scan = Scan::open_with_scheduler(
         Arc::new(Plan::Lazy(Arc::new(file))),
         request,
@@ -383,10 +386,10 @@ fn resident_exclusions_precede_cold_fields_and_dynamic_credit() -> VortexResult<
         let request = ScanRequest::project_columns(
             dtype,
             Some(filter),
-            ColMask::from_indices(vec![FieldId(2)]),
+            ColumnSelection::from_indices(vec![FieldOrdinal(2)]),
         )?
         .with_requirements(ScanRequirements {
-            dynamic_zone_cols: vec![FieldId(0)],
+            dynamic_zone_cols: vec![FieldOrdinal(0)],
             ..Default::default()
         });
         let scan = Scan::open_with_scheduler(
@@ -421,7 +424,7 @@ fn dynamic_rebind_and_ranking_use_only_the_decoded_key_partition() -> VortexResu
         col("a"),
     )
     .bind(dtype)?;
-    let payload = ColMask::from_indices(vec![FieldId(2)]);
+    let payload = ColumnSelection::from_indices(vec![FieldOrdinal(2)]);
     let request = ScanRequest::project_columns(dtype, Some(filter), payload.clone())?;
     // The open snapshot sees no threshold. Publish it while the column
     // index is pending and require the worker to bind the new generation.
@@ -435,7 +438,7 @@ fn dynamic_rebind_and_ranking_use_only_the_decoded_key_partition() -> VortexResu
     let scan = Scan::open_with_scheduler(
         Arc::new(Plan::Lazy(Arc::new(cold))),
         request.clone().with_requirements(ScanRequirements {
-            dynamic_zone_cols: vec![FieldId(0)],
+            dynamic_zone_cols: vec![FieldOrdinal(0)],
             ..Default::default()
         }),
         scheduler,
@@ -489,7 +492,7 @@ impl DeleteSource for UnexpectedDeletes {
     fn fetch_deleted<'a>(
         &'a self,
         _live: &'a RowSet,
-        _io: &'a mut IoCx<'_>,
+        _io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<RowSet>> {
         Box::pin(async { vortex_bail!("resident pages should reject before delete fetch") })
     }
@@ -510,7 +513,7 @@ fn resident_pages_precede_cold_bloom_and_lazy_deletes() -> VortexResult<()> {
         let request = ScanRequest::project_columns(
             plan.dtype(),
             Some(predicate),
-            ColMask::from_indices(vec![FieldId(1)]),
+            ColumnSelection::from_indices(vec![FieldOrdinal(1)]),
         )?;
         let scan = Scan::builder_with_scheduler(plan, request, scheduler, ScanOrder::RowOrdered)?
             .with_options(ScanOptions::new().with_evidence_policy(EvidencePolicy::WaitForEvidence))
@@ -551,7 +554,7 @@ fn proven_surviving_pages_skip_bloom_and_key_payload() -> VortexResult<()> {
         let request = ScanRequest::project_columns(
             plan.dtype(),
             Some(predicate),
-            ColMask::from_indices(vec![FieldId(1)]),
+            ColumnSelection::from_indices(vec![FieldOrdinal(1)]),
         )?;
         let scan = Scan::builder_with_scheduler(plan, request, scheduler, ScanOrder::RowOrdered)?
             .with_options(ScanOptions::new().with_evidence_policy(EvidencePolicy::WaitForEvidence))
@@ -599,7 +602,7 @@ fn rank_clipped_pages_from_open_without_materializing_key() -> VortexResult<()> 
     let schema = file.builder().build(Arc::clone(&file.meta))?;
     let dtype = schema.dtype();
     let key = bound::col("a", dtype.clone());
-    let payload = ColMask::from_indices(vec![FieldId(2)]);
+    let payload = ColumnSelection::from_indices(vec![FieldOrdinal(2)]);
     let request = ScanRequest::project_columns(
         dtype,
         Some(bound::lt(key.clone(), bound::lit(3_u64))),
@@ -623,7 +626,7 @@ fn rank_clipped_pages_from_open_without_materializing_key() -> VortexResult<()> 
     let Plan::Struct { fields, row_count } = clipped.as_ref() else {
         vortex_bail!("expected a clipped struct")
     };
-    assert!(fields.resident_field_plan(FieldId(0)).is_none());
+    assert!(fields.resident_field_plan(FieldOrdinal(0)).is_none());
     let zones = fields
         .field_zones(&key, *row_count)
         .ok_or_else(|| vortex_err!("missing key zones"))?;
@@ -645,7 +648,7 @@ fn rank_clipped_pages_from_open_without_materializing_key() -> VortexResult<()> 
             *row_count,
             dtype.clone(),
             [1, 0, 2]
-                .map(|i| FieldMapping::Physical(FieldId(i)))
+                .map(|i| FieldMapping::Physical(FieldOrdinal(i)))
                 .to_vec(),
         )?),
     };
@@ -670,7 +673,7 @@ fn rank_clipped_pages_from_open_without_materializing_key() -> VortexResult<()> 
         (80..100).chain(40..80).chain(20..40).collect::<Vec<_>>()
     );
     assert_eq!(observed.requests.load(Ordering::Relaxed), 1);
-    assert!(fields.resident_field_plan(FieldId(0)).is_none());
+    assert!(fields.resident_field_plan(FieldOrdinal(0)).is_none());
     Ok(())
 }
 
@@ -707,7 +710,7 @@ fn independent_pages_and_whole_group_facts_share_one_proof() -> VortexResult<()>
                 bound::col("a", dtype.clone()),
                 bound::col("b", dtype.clone()),
             )),
-            ColMask::from_indices(vec![FieldId(2)]),
+            ColumnSelection::from_indices(vec![FieldOrdinal(2)]),
         )?;
         let scan = Scan::open_with_scheduler(plan, request, scheduler, ScanOrder::RowOrdered)?;
         let trace = Trace::drive(&scan, object, bytes.clone(), |_| {})?;

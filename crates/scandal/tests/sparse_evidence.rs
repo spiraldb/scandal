@@ -18,8 +18,9 @@ use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
 use scandal::plan::Emit;
 use scandal::plan::{
-    AggRequest, BoundExpression, DecodeCx, EvidenceCost, IndexEvidence, IoCx, LeafNode, Plan,
-    ReadBuffers, RowSet, SecondaryIndex, ZoneBounds, ZoneSelection, ZoneSource, lit, lt, root,
+    AggRequest, BoundExpression, DecodeContext, EvidenceCost, IndexEvidence, IoContext, LeafNode,
+    Plan, ReadBuffers, RowSet, SecondaryIndex, ZoneBounds, ZoneSelection, ZoneSource, lit, lt,
+    root,
 };
 
 const ID: DType = DType::Primitive(PType::U64, Nullability::NonNullable);
@@ -46,7 +47,7 @@ impl LeafNode for SparseFile {
         &self,
         rows: &RowSet,
         _: &ReadBuffers,
-        _: &mut DecodeCx<'_>,
+        _: &mut DecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         assert!(rows.len() <= 2);
         self.decoded.fetch_add(1, Ordering::Relaxed);
@@ -77,7 +78,7 @@ impl ZoneSource for SparseFile {
         &'a self,
         req: &'a AggRequest,
         zones: &'a ZoneSelection,
-        _: &'a mut IoCx<'_>,
+        _: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
         Box::pin(async move {
             assert!(req.is_row_count());
@@ -96,7 +97,7 @@ fn two_hits_have_the_same_physical_work_at_any_distance() -> VortexResult<()> {
         for order in [
             ScanOrder::Unordered,
             ScanOrder::RowOrdered,
-            ScanOrder::Reverse,
+            ScanOrder::ReverseRowOrdered,
         ] {
             let file = Arc::new(SparseFile {
                 zones,
@@ -142,7 +143,7 @@ fn two_hits_have_the_same_physical_work_at_any_distance() -> VortexResult<()> {
             } else {
                 assert_eq!(
                     values,
-                    if order == ScanOrder::Reverse {
+                    if order == ScanOrder::ReverseRowOrdered {
                         [7, 3]
                     } else {
                         [3, 7]
@@ -164,7 +165,7 @@ impl SecondaryIndex for SparseFile {
         &'a self,
         _: &'a BoundExpression,
         span: Range<u64>,
-        _: &'a mut IoCx<'_>,
+        _: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {
         Box::pin(async move {
             let hits = RowSet::from_indices(vec![0, self.row_count() - 1])?;

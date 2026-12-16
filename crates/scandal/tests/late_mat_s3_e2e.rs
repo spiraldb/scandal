@@ -44,8 +44,8 @@ use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOptions, ScanOrder, ScanWorkerProgress};
 use scandal::plan::ListMapping;
 use scandal::plan::{
-    AsyncLeafNode, ColMask, DecodeCx, FieldId, FieldMask, FieldMaskOps, FieldSource, IoCx,
-    LeafNode, Plan, ReadBuffers, RowSet, and, col, gt_eq, lit, lt,
+    AsyncLeafNode, ColumnSelection, DecodeContext, FieldMask, FieldMaskOps, FieldOrdinal,
+    FieldSource, IoContext, LeafNode, Plan, ReadBuffers, RowSet, and, col, gt_eq, lit, lt,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -152,7 +152,7 @@ impl LeafNode for SyntheticSegmentLeaf {
         &self,
         rows: &RowSet,
         bufs: &ReadBuffers,
-        _cx: &mut DecodeCx<'_>,
+        _cx: &mut DecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         if rows.is_empty() {
             return self.arr.slice(0..0);
@@ -417,7 +417,7 @@ fn compile_q6_request(plan: &Plan) -> VortexResult<ScanRequest> {
         lt(col("quantity"), lit(24i32)),
     )
     .bind(plan.dtype())?;
-    let proj = ColMask::from_indices(vec![FieldId(3)]);
+    let proj = ColumnSelection::from_indices(vec![FieldOrdinal(3)]);
     ScanRequest::project_columns(plan.dtype(), Some(pred), proj)
 }
 
@@ -441,7 +441,7 @@ mod tests {
             &'a self,
             rows: &'a RowSet,
             _masks: &'a [FieldMask],
-            io: &'a mut IoCx<'_>,
+            io: &'a mut IoContext<'_>,
         ) -> BoxFuture<'a, VortexResult<ArrayRef>> {
             Box::pin(async move {
                 io.fetch([self.0]).await?;
@@ -493,7 +493,7 @@ mod tests {
         let request = ScanRequest::project_columns(
             plan.dtype(),
             Some(predicate),
-            ColMask::from_indices(vec![FieldId(2)]),
+            ColumnSelection::from_indices(vec![FieldOrdinal(2)]),
         )?;
         Ok((plan, request, payload))
     }
@@ -1123,7 +1123,7 @@ mod tests {
         let request_late = ScanRequest::project_columns(
             plan_late.dtype(),
             None,
-            ColMask::from_indices(vec![FieldId(1)]),
+            ColumnSelection::from_indices(vec![FieldOrdinal(1)]),
         )?;
         let (rows_late, waves_late) = drive_nested(
             plan_late,
@@ -1143,7 +1143,7 @@ mod tests {
         let request_adap = ScanRequest::project_columns(
             plan_adap.dtype(),
             None,
-            ColMask::from_indices(vec![FieldId(1)]),
+            ColumnSelection::from_indices(vec![FieldOrdinal(1)]),
         )?;
         let (rows_adap, waves_adap) =
             drive_nested(plan_adap, request_adap, sched_adap, ScanOptions::new())?;
@@ -1182,7 +1182,7 @@ mod tests {
             let request_flt = ScanRequest::project_columns(
                 plan_flt.dtype(),
                 Some(pred_flt),
-                ColMask::from_indices(vec![FieldId(1)]),
+                ColumnSelection::from_indices(vec![FieldOrdinal(1)]),
             )?;
             let (rows_flt, waves_flt) =
                 drive_nested(plan_flt, request_flt, sched_flt, ScanOptions::new())?;
@@ -1202,7 +1202,7 @@ mod tests {
         let request_big = ScanRequest::project_columns(
             plan_big.dtype(),
             Some(pred_big),
-            ColMask::from_indices(vec![FieldId(1)]),
+            ColumnSelection::from_indices(vec![FieldOrdinal(1)]),
         )?;
         let (rows_big, waves_big) =
             drive_nested(plan_big, request_big, sched_big, ScanOptions::new())?;

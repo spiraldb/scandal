@@ -13,7 +13,7 @@ use scandal::format::ScanHints;
 use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::kernel::ObjectLatencyProfile;
 use scandal::operator::scan::ScanRequest;
-use scandal::plan::{Emit, IoCx, LazyNode, NumericOperator, bound, col, numeric, pack};
+use scandal::plan::{Emit, IoContext, LazyNode, NumericOperator, bound, col, numeric, pack};
 use scandal_parquet::{ParquetFile, ParquetIoPump, ParquetSession};
 use vortex_array::dtype::Nullability;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
@@ -215,7 +215,7 @@ impl Fixture {
         let io = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
         let scope = io.scope();
         let mut session = scope.session();
-        let mut cx = IoCx::new(&scope, &mut session);
+        let mut cx = IoContext::new(&scope, &mut session);
         let mut open = std::pin::pin!(ParquetFile::open_with_page_indexes(
             spec,
             ParquetSession::new(),

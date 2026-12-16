@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 use scandal::operator::scan::ColumnFacts;
-use scandal::plan::{FieldId, LazyNode};
+use scandal::plan::{FieldOrdinal, LazyNode};
 use vortex::dtype::DType;
 
 use super::{BoundSource, TableBindState};
@@ -19,7 +19,7 @@ impl TableBindState {
         }
     }
 
-    pub(crate) fn column_facts(&self, field: FieldId) -> ColumnFacts {
+    pub(crate) fn column_facts(&self, field: FieldOrdinal) -> ColumnFacts {
         self.snapshot()
             .map(|node| ColumnFacts::with_budget(node, field, ESTIMATE_SUMMARIES))
             .unwrap_or_default()
@@ -31,7 +31,7 @@ impl TableBindState {
         }
         let file = self.snapshot()?;
         let root = file.dtype();
-        let field = FieldId(column);
+        let field = FieldOrdinal(column);
         let dtype = root.as_struct_fields_opt()?.field_by_index(column)?;
         if !matches!(
             dtype,

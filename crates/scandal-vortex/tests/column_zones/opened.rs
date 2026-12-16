@@ -9,7 +9,7 @@ use scandal::format::ZoneRankingHint;
 use scandal::host::{HostIoDriver, MemoryObjectDriver};
 use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::operator::scan::{Scan, ScanOrder, ScanRequest, ScanWorkerProgress};
-use scandal::plan::{Emit, FieldId, IoCx, LazyNode, Plan, root};
+use scandal::plan::{Emit, FieldOrdinal, IoContext, LazyNode, Plan, root};
 use scandal::split::WindowedPlan;
 use scandal_vortex::{
     VortexFileNode, VortexLazyTableFile, VortexLowerCx, builtin_lowerer_registry,
@@ -53,7 +53,7 @@ pub(super) async fn check_opened(
     let mut request = Case::Tighten.request(footer.dtype(), &run.limit)?;
     request.requirements.dynamic_zone_cols = request.dynamic_filter_columns();
     request.hints.zone_order = Some(ZoneRankingHint {
-        column: FieldId(0),
+        column: FieldOrdinal(0),
         descending: true,
         nulls_first: false,
     });
@@ -92,7 +92,7 @@ pub(super) async fn check_opened(
 
         // A second column's unrelated statistics have different cuts. Adding
         // them must not change work units or grant additional pruning rights.
-        request.requirements.dynamic_zone_cols.push(FieldId(1));
+        request.requirements.dynamic_zone_cols.push(FieldOrdinal(1));
         let additional = run.open_plan(&node, &request).await?;
         assert_eq!(window_rows(&additional)?, windows);
         let reads = run.check(
@@ -257,7 +257,7 @@ impl ScanRun<'_> {
         let expansion = request.for_expansion(self.session);
         let scope = self.scheduler.scope();
         let mut session = scope.session();
-        let mut io = IoCx::new(&scope, &mut session);
+        let mut io = IoContext::new(&scope, &mut session);
         let mut fut = std::pin::pin!(node.expand(&expansion, &mut io));
         let waker = futures::task::noop_waker();
         let mut cx = std::task::Context::from_waker(&waker);

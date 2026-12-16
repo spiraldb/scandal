@@ -6,7 +6,7 @@ use super::{
     ChunkRequest, CompositeKey, FileEntry, KeyChunkTask, Payload, RandomProbe, RandomProbeBatch,
     RandomProbePhase, RandomProbeProgress,
 };
-use crate::plan::{ColMask, FieldId, RowSet};
+use crate::plan::{ColumnSelection, FieldOrdinal, RowSet};
 use crate::probe::projection::{ListResolution, ProjectionBatch, ProjectionPoll};
 use std::mem;
 use std::sync::Arc;
@@ -157,7 +157,7 @@ impl RandomProbe {
     pub(super) fn match_rows(
         files: &[FileEntry],
         requests: &[ChunkRequest],
-        columns: &ColMask,
+        columns: &ColumnSelection,
     ) -> VortexResult<Payload> {
         let mut payload = Payload::default();
         for group in requests.chunk_by(ChunkRequest::same_chunk) {
@@ -192,12 +192,12 @@ impl RandomProbe {
 
     pub(super) fn prune_keys(
         files: &[FileEntry],
-        columns: &[FieldId],
+        columns: &[FieldOrdinal],
         keys: &Arc<[CompositeKey]>,
     ) -> VortexResult<KeyCandidates> {
         let mut result = KeyCandidates::default();
         let index = WaveIndex::new(keys);
-        let mask = ColMask::from_indices(columns.to_vec());
+        let mask = ColumnSelection::from_indices(columns.to_vec());
         for file in files {
             for ci in file.physical_order() {
                 let chunk = &file.chunks[ci];

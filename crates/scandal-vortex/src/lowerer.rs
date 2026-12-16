@@ -14,7 +14,7 @@ use vortex_layout::{LayoutId, LayoutRef};
 
 use scandal::format::SubtreeDemand;
 use scandal::plan::{
-    FieldId, MetadataRequest, PartitionRowIndex, PartitionSource, Plan, ZoneSource,
+    FieldOrdinal, MetadataRequest, PartitionRowIndex, PartitionSource, Plan, ZoneSource,
 };
 
 use crate::field_source::{SharedFieldDemands, VortexFieldSource};
@@ -23,7 +23,7 @@ use crate::splits::SplitDemand;
 
 enum StructWindows {
     Chunks(Arc<[Range<u64>]>),
-    Ranked(FieldId, Arc<dyn ZoneSource>),
+    Ranked(FieldOrdinal, Arc<dyn ZoneSource>),
 }
 
 impl StructWindows {
@@ -201,7 +201,7 @@ impl StructLowerer {
         layout: &LayoutRef,
         cx: &VortexLowerCx,
         rows: Range<u64>,
-        key: FieldId,
+        key: FieldOrdinal,
         source: Arc<dyn ZoneSource>,
     ) -> Arc<Plan> {
         let indices = source.zone_bounds().overlapping(rows.clone());

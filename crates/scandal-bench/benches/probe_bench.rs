@@ -47,7 +47,7 @@ use scandal::operator::probe::{
 };
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
-use scandal::plan::{ColMask, FieldId, IoCx, LazyNode, PartitionSequence, Plan};
+use scandal::plan::{ColumnSelection, FieldOrdinal, IoContext, LazyNode, PartitionSequence, Plan};
 use scandal_bench::ThrottledObjectStore;
 use scandal_bench::open::{full_request, open_full, open_planned};
 use scandal_parquet::{ParquetFile, ParquetFormat, ParquetSession, ParquetStatsExtractor};
@@ -417,7 +417,7 @@ async fn open_vortex_probe_plan(
     let spec = registered_spec(scheduler, obj_id)?;
     let format = VortexFormat::new(session.clone());
     let fut = async {
-        let mut node_io = IoCx::new(&scope, &mut io_sess);
+        let mut node_io = IoContext::new(&scope, &mut io_sess);
         let hints = ScanHints {
             target_morsel_rows: Some(BLOCK_ROWS),
             ..ScanHints::default()
@@ -440,14 +440,14 @@ async fn open_parquet_probe_plan(
     scheduler: &Arc<IoScheduler>,
     driver: &dyn HostIoDriver,
     obj_id: ObjectId,
-    proj_mask: &ColMask,
+    proj_mask: &ColumnSelection,
 ) -> VortexResult<Arc<Plan>> {
     let scope = scheduler.scope();
     let mut io_sess = scope.session();
     let spec = registered_spec(scheduler, obj_id)?;
     let format = ParquetFormat::new(session.clone());
     let fut = async {
-        let mut node_io = IoCx::new(&scope, &mut io_sess);
+        let mut node_io = IoContext::new(&scope, &mut io_sess);
         let (_, plan, _) = open_planned(
             session,
             &format,
@@ -458,7 +458,7 @@ async fn open_parquet_probe_plan(
                         ScanHints {
                             // Exercise the pinned tier with actual dictionary plans. A
                             // filter-free request otherwise lowers every field eagerly.
-                            dict_cols: vec![FieldId(1), FieldId(2)],
+                            dict_cols: vec![FieldOrdinal(1), FieldOrdinal(2)],
                             ..ScanHints::default()
                         },
                     ),
@@ -543,7 +543,8 @@ async fn bench_random_probe_mode(
     iters: usize,
 ) -> BenchResult<RandomProbeMetrics> {
     let is_cloud = s3_store.is_some();
-    let proj_mask = ColMask::from_indices(vec![FieldId(0), FieldId(1), FieldId(2)]);
+    let proj_mask =
+        ColumnSelection::from_indices(vec![FieldOrdinal(0), FieldOrdinal(1), FieldOrdinal(2)]);
     let mut samples: Vec<RandomProbeMetrics> = Vec::with_capacity(iters);
 
     for iter in 0..=iters {
@@ -690,7 +691,8 @@ async fn bench_full_scan_single_pass(
     if let Some(t) = s3_store {
         t.reset_metrics();
     }
-    let proj_mask = ColMask::from_indices(vec![FieldId(0), FieldId(1), FieldId(2)]);
+    let proj_mask =
+        ColumnSelection::from_indices(vec![FieldOrdinal(0), FieldOrdinal(1), FieldOrdinal(2)]);
     let scheduler = Arc::new(IoScheduler::new(
         if is_cloud {
             IoLimits::object_storage()
@@ -724,7 +726,7 @@ async fn bench_full_scan_single_pass(
         let spec = registered_spec(&scheduler, obj_id)?;
         let format = VortexFormat::new(session.clone());
         let fut = async {
-            let mut node_io = IoCx::new(&keep_scope, &mut io_sess);
+            let mut node_io = IoContext::new(&keep_scope, &mut io_sess);
             let hints = ScanHints {
                 target_morsel_rows: if is_cloud { None } else { Some(16_384) },
                 ..ScanHints::default()
@@ -739,7 +741,7 @@ async fn bench_full_scan_single_pass(
         let spec = registered_spec(&scheduler, obj_id)?;
         let format = ParquetFormat::new(session.clone());
         let fut = async {
-            let mut node_io = IoCx::new(&keep_scope, &mut io_sess);
+            let mut node_io = IoContext::new(&keep_scope, &mut io_sess);
             let (_, plan, request) = open_planned(
                 session,
                 &format,
@@ -1117,9 +1119,9 @@ async fn bench_sorted_probe_mode(
     iters: usize,
 ) -> BenchResult<SortedModeResult> {
     let is_cloud = s3_store.is_some();
-    // Project payload columns `[FieldId(1), FieldId(2)]` (`l_shipdate`, `l_discount`) while probing
-    // sort key `FieldId(0)` (`l_orderkey`) so `key_io_requests` measures strictly key-probe reads!
-    let proj_mask = ColMask::from_indices(vec![FieldId(1), FieldId(2)]);
+    // Project payload columns `[FieldOrdinal(1), FieldOrdinal(2)]` (`l_shipdate`, `l_discount`) while probing
+    // sort key `FieldOrdinal(0)` (`l_orderkey`) so `key_io_requests` measures strictly key-probe reads!
+    let proj_mask = ColumnSelection::from_indices(vec![FieldOrdinal(1), FieldOrdinal(2)]);
     let order = SortOrder::ascending_sql();
 
     let mut samples: Vec<SortedModeResult> = Vec::with_capacity(iters);
@@ -1179,7 +1181,7 @@ async fn bench_sorted_probe_mode(
             let spec = registered_spec(&scheduler, obj_id)?;
             let (footer, plan) = drive_io_future(
                 async {
-                    let mut node_io = IoCx::new(&scope, &mut io_sess);
+                    let mut node_io = IoContext::new(&scope, &mut io_sess);
                     let node = VortexFileNode::open(&spec, session.clone(), &mut node_io).await?;
                     let request = full_request(node.dtype())?
                         .with_hints(ScanHints {
@@ -1198,10 +1200,10 @@ async fn bench_sorted_probe_mode(
             let mut z_sess = scope.session();
             let spans = if let Some(pending_zone_read) = VortexKeySpans::start_load(
                 &footer,
-                FieldId(0),
+                FieldOrdinal(0),
                 obj_id,
                 session,
-                &mut IoCx::new(&scope, &mut z_sess),
+                &mut IoContext::new(&scope, &mut z_sess),
             )? {
                 let handle = loop {
                     match pending_zone_read.batch.poll() {
@@ -1226,13 +1228,13 @@ async fn bench_sorted_probe_mode(
             let spec = registered_spec(&scheduler, obj_id)?;
             drive_io_future(
                 async {
-                    let mut node_io = IoCx::new(&scope, &mut io_sess);
+                    let mut node_io = IoContext::new(&scope, &mut io_sess);
                     let file = ParquetFile::open(&spec, session.clone(), &mut node_io).await?;
                     let spans =
                         ParquetStatsExtractor::extract_sorted_probe_spans_for_row_groups::<i64>(
                             file.metadata(),
                             file.schema_map(),
-                            FieldId(0),
+                            FieldOrdinal(0),
                             None,
                             order,
                             session,
@@ -1241,7 +1243,7 @@ async fn bench_sorted_probe_mode(
                         ScanRequest::project_columns(file.dtype(), None, proj_mask.clone())?
                             .with_requirements(ScanRequirements {
                                 ordered: Some(OrderedScanRequirement {
-                                    column: FieldId(0),
+                                    column: FieldOrdinal(0),
                                     descending: order.direction == SortDirection::Descending,
                                     verify_within_zones: false,
                                     fine_zones: true,
@@ -1270,7 +1272,7 @@ async fn bench_sorted_probe_mode(
         for (sub_plan, sub_spans, sub_keys) in shards {
             let mut sp = SortedProbe::builder(
                 sub_plan,
-                FieldId(0),
+                FieldOrdinal(0),
                 proj_mask.clone(),
                 order,
                 SortedProbeOrderMode::Unordered,
@@ -1428,7 +1430,7 @@ async fn run_suite3_sorted_include_vs_exclude(
         "SUITE 3: SortedProbe MatchMode::Include (Semi-Join) vs MatchMode::Exclude (Anti-Join) — 6M Rows"
     );
     println!(
-        "Key: FieldId(0) l_orderkey | Projected Payload: [l_shipdate, l_discount] | up to 8 shards"
+        "Key: FieldOrdinal(0) l_orderkey | Projected Payload: [l_shipdate, l_discount] | up to 8 shards"
     );
     println!(
         "================================================================================================"

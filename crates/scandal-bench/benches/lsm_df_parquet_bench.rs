@@ -73,7 +73,7 @@ use scandal::kernel::{
     SortOrder,
 };
 use scandal::operator::merge::{Merge, PayloadCombineMode};
-use scandal::plan::{ColMask, FieldId, IoCx};
+use scandal::plan::{ColumnSelection, FieldOrdinal, IoContext};
 use scandal_vortex::{VortexCompositeMergeExt, VortexMergeExt, VortexPassthroughWriter, VortexRun};
 use vortex::VortexSessionDefault;
 use vortex_array::arrays::struct_::StructArrayExt;
@@ -1119,9 +1119,9 @@ async fn bench_scandal_vortex_passthrough(
     iters: usize,
 ) -> BenchResult<CompactionSample> {
     let composite_spec = CompositeKeySpec::try_new(vec![
-        SortKeyColumn::new(FieldId(0), SortOrder::ascending_sql()),
+        SortKeyColumn::new(FieldOrdinal(0), SortOrder::ascending_sql()),
         SortKeyColumn::new(
-            FieldId(1),
+            FieldOrdinal(1),
             SortOrder {
                 direction: SortDirection::Descending,
                 nulls: NullsOrder::First,
@@ -1159,7 +1159,7 @@ async fn bench_scandal_vortex_passthrough(
                 let vx_s = session.clone();
                 let scope_r = &open_scope;
                 futs.push(Box::pin(async move {
-                    let mut node_io = IoCx::new(scope_r, io_sess);
+                    let mut node_io = IoContext::new(scope_r, io_sess);
                     VortexRun::open(spec, vx_s, Some(ZONE_ROWS as u64), &mut node_io).await
                 }));
             }
@@ -1202,8 +1202,8 @@ async fn bench_scandal_vortex_passthrough(
             WorkloadKind::SingleI64 => {
                 let mut merge = Merge::<i64>::builder_vortex_runs(
                     merge_runs,
-                    FieldId(0),
-                    ColMask::all(),
+                    FieldOrdinal(0),
+                    ColumnSelection::all(),
                     SortOrder::ascending_sql(),
                     duplicate_key_policy,
                     Arc::clone(&scheduler),
@@ -1219,7 +1219,7 @@ async fn bench_scandal_vortex_passthrough(
                 let mut merge = Merge::<RowKey>::builder_vortex_composite_runs(
                     merge_runs,
                     composite_spec.clone(),
-                    ColMask::all(),
+                    ColumnSelection::all(),
                     duplicate_key_policy,
                     Arc::clone(&scheduler),
                 )?

@@ -41,10 +41,10 @@ use crate::stats::ParquetColumnZoneSource;
 use scandal::io::{ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
 use scandal::plan::{
-    AggRequest, ColMask, CompareOperator, FieldId, FieldMask, FieldMaskOps, FloatOrder,
-    IndexEvidence, IoCx, MetadataRequest, PartitionSequence, Plan, ReadPreview, RowSet,
-    ScalarCompareMode, SecondaryIndex, SeekGranularity, ValueBound, ZoneSelection, ZoneSource,
-    bound,
+    AggRequest, ColumnSelection, CompareOperator, FieldMask, FieldMaskOps, FieldOrdinal,
+    FloatOrder, IndexEvidence, IoContext, MetadataRequest, PartitionSequence, Plan, ReadPreview,
+    RowSet, ScalarCompareMode, SecondaryIndex, SeekGranularity, ValueBound, ZoneSelection,
+    ZoneSource, bound,
 };
 
 use crate::metadata::pq_err;
@@ -136,11 +136,11 @@ fn two_phase_metadata_prunes_row_groups_and_skips_unneeded_page_indexes() -> Vor
         bound::gt_eq(bound::col("k", root_dt.clone()), bound::lit(950_i32)),
         bound::lt_eq(bound::col("k", root_dt.clone()), bound::lit(1200_i32)),
     );
-    let proj_cols = ColMask::from_indices(vec![FieldId(1)]);
+    let proj_cols = ColumnSelection::from_indices(vec![FieldOrdinal(1)]);
     let request = ScanRequest::project_columns(&root_dt, Some(pred), proj_cols.clone())?;
 
     let loader = ParquetMetadataLoader::new(obj_id, file_len).with_tail_prefetch(0);
-    let mut node_io = IoCx::new(&scope, &mut io_sess);
+    let mut node_io = IoContext::new(&scope, &mut io_sess);
     let ((meta, _map, surviving), _gets, _bytes) = run_sans_io(
         &scheduler,
         &file_bytes,
@@ -281,7 +281,7 @@ fn statistics_converter_gotchas_and_ieee754_float_pruning_without_nan_count() ->
     let st0 = ParquetStatsExtractor::extract_row_group_stats(
         &patched_meta,
         &schema_map,
-        FieldId(0),
+        FieldOrdinal(0),
         &session,
     )?
     .ok_or_else(|| vortex_err!("missing st0"))?;
@@ -302,7 +302,7 @@ fn statistics_converter_gotchas_and_ieee754_float_pruning_without_nan_count() ->
     let st1 = ParquetStatsExtractor::extract_row_group_stats(
         &patched_meta,
         &schema_map,
-        FieldId(1),
+        FieldOrdinal(1),
         &session,
     )?
     .ok_or_else(|| vortex_err!("missing st1"))?;
@@ -312,7 +312,7 @@ fn statistics_converter_gotchas_and_ieee754_float_pruning_without_nan_count() ->
     let st2 = ParquetStatsExtractor::extract_row_group_stats(
         &patched_meta,
         &schema_map,
-        FieldId(2),
+        FieldOrdinal(2),
         &session,
     )?
     .ok_or_else(|| vortex_err!("missing st2"))?;
@@ -324,7 +324,8 @@ fn statistics_converter_gotchas_and_ieee754_float_pruning_without_nan_count() ->
         bound::col("f_clean", root_dt.clone()),
         bound::lit(5.0_f64),
     );
-    let request_flt = ScanRequest::project_columns(&root_dt, Some(float_lt_pred), ColMask::all())?;
+    let request_flt =
+        ScanRequest::project_columns(&root_dt, Some(float_lt_pred), ColumnSelection::all())?;
     let surv = ParquetStatsExtractor::prune_row_groups(
         &patched_meta,
         &schema_map,
@@ -361,7 +362,7 @@ fn statistics_converter_gotchas_and_ieee754_float_pruning_without_nan_count() ->
     let st_dep = ParquetStatsExtractor::extract_row_group_stats(
         &dep_meta,
         &schema_map,
-        FieldId(2),
+        FieldOrdinal(2),
         &session,
     )?
     .ok_or_else(|| vortex_err!("missing st_dep"))?;
@@ -452,7 +453,7 @@ fn bloom_filter_1rtt_and_2rtt_arrow_sbbf_and_signed_zero_pruning() -> VortexResu
 
     // `tiny == 25` sits INSIDE min..max `[10, 30]`, so min/max CANNOT prune it — ONLY 2-RTT `ArrowSbbf` prunes it!
     let eq_absent = bound::eq(bound::col("tiny", root_dt.clone()), bound::lit(25_i8));
-    let mut node_io = IoCx::new(&scope, &mut io_sess);
+    let mut node_io = IoContext::new(&scope, &mut io_sess);
     let (answer, gets, _) = run_sans_io(
         &scheduler,
         &file_bytes,
@@ -475,7 +476,7 @@ fn bloom_filter_1rtt_and_2rtt_arrow_sbbf_and_signed_zero_pruning() -> VortexResu
         bound::col("flt", root_dt),
         bound::lit(0.0_f64),
     );
-    let mut node_io2 = IoCx::new(&scope, &mut io_sess);
+    let mut node_io2 = IoContext::new(&scope, &mut io_sess);
     let (answer, gets, _) = run_sans_io(
         &scheduler,
         &file_bytes,
@@ -616,10 +617,10 @@ fn check_r18_scan(file_bytes: Bytes, indexed: bool) -> VortexResult<()> {
     let session = ParquetSession::new();
     let schema_map = ParquetSchemaMap::try_new(&meta, ArrowReaderOptions::new(), &session)?;
     let mut request =
-        ScanRequest::project_columns(schema_map.vortex_dtype(), None, ColMask::all())?;
-    request.hints.dict_cols = vec![FieldId(1), FieldId(8)];
+        ScanRequest::project_columns(schema_map.vortex_dtype(), None, ColumnSelection::all())?;
+    request.hints.dict_cols = vec![FieldOrdinal(1), FieldOrdinal(8)];
     if !indexed {
-        request.hints.dict_cols.push(FieldId(0));
+        request.hints.dict_cols.push(FieldOrdinal(0));
     }
     let plan = ParquetPlanBuilder::new(session.clone(), obj_id)
         .with_dictionary_columns(&request.for_expansion(&session))
@@ -634,10 +635,10 @@ fn check_r18_scan(file_bytes: Bytes, indexed: bool) -> VortexResult<()> {
     };
     let rows = RowSet::from_range(0..data.row_domain().estimated_rows());
     assert!(matches!(
-        fields.preview_reads(FieldId(0), data.row_domain().estimated_rows(), &rows),
+        fields.preview_reads(FieldOrdinal(0), data.row_domain().estimated_rows(), &rows),
         Some(ReadPreview::Estimate(reads)) if !reads.is_empty()
     ));
-    assert!(fields.resident_field_plan(FieldId(0)).is_none());
+    assert!(fields.resident_field_plan(FieldOrdinal(0)).is_none());
     let all_fields = fields.field_plans(&[FieldMask::All])?;
 
     fn physical(plan: &Plan) -> &Plan {
@@ -917,7 +918,7 @@ fn native_column_zones_footer_and_page_range_coalescing() -> VortexResult<()> {
         Arc::clone(&bloom_store),
     );
     assert_eq!(unscoped.zone_bounds().len(), 1);
-    let key_pages = ParquetColumnZoneSource::new(Arc::new(unscoped), FieldId(0))
+    let key_pages = ParquetColumnZoneSource::new(Arc::new(unscoped), FieldOrdinal(0))
         .ok_or_else(|| vortex_err!("missing page partition"))?;
     let dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
     let key_max = AggRequest::root(dtype.clone(), Max.bind(NumericalAggregateOpts::default()));
@@ -945,8 +946,11 @@ fn native_column_zones_footer_and_page_range_coalescing() -> VortexResult<()> {
         bound::get_item("key", bound::root(schema_map.vortex_dtype().clone())),
         bound::lit(100i32),
     );
-    let request =
-        ScanRequest::project_columns(schema_map.vortex_dtype(), Some(pred), ColMask::all())?;
+    let request = ScanRequest::project_columns(
+        schema_map.vortex_dtype(),
+        Some(pred),
+        ColumnSelection::all(),
+    )?;
     let expansion = request.for_expansion(&session);
     let relevant = ParquetZoneSource::collect_relevant_leaves(
         &schema_map,
@@ -968,7 +972,7 @@ fn native_column_zones_footer_and_page_range_coalescing() -> VortexResult<()> {
 
     let upper = MetadataRequest::Bound(ValueBound::top_field(
         schema_map.vortex_dtype(),
-        FieldId(0),
+        FieldOrdinal(0),
         true,
     )?);
     // Ranking alone must not trigger a full page-column conversion.
@@ -978,7 +982,7 @@ fn native_column_zones_footer_and_page_range_coalescing() -> VortexResult<()> {
     let single_zone = &scoped;
     assert_eq!(single_zone.zone_bounds().len(), 1);
     let merged_metric = single_zone
-        .zone_stats(0, FieldId(1))
+        .zone_stats(0, FieldOrdinal(1))
         .ok_or_else(|| vortex_err!("Expected merged multi-page stats for metric"))?;
     assert_eq!(
         merged_metric
@@ -1016,7 +1020,7 @@ fn native_column_zones_footer_and_page_range_coalescing() -> VortexResult<()> {
     let key = bound::get_item("key", bound::root(schema_map.vortex_dtype().clone()));
     let max = AggRequest::top_field(
         schema_map.vortex_dtype(),
-        FieldId(0),
+        FieldOrdinal(0),
         Max.bind(NumericalAggregateOpts::default()),
     )?;
     let facts = scoped
@@ -1024,7 +1028,7 @@ fn native_column_zones_footer_and_page_range_coalescing() -> VortexResult<()> {
         .ok_or_else(|| vortex_err!("missing key facts"))?;
     let clipped = scoped.window(100..150);
     let clipped = Arc::new(clipped);
-    let clipped_pages = ParquetColumnZoneSource::new(Arc::clone(&clipped), FieldId(0))
+    let clipped_pages = ParquetColumnZoneSource::new(Arc::clone(&clipped), FieldOrdinal(0))
         .ok_or_else(|| vortex_err!("missing page partition"))?;
     // The shared cache has decoded both pages. A clipped window still
     // inherits the second page's upper bound, but not its exact maximum.
@@ -1053,9 +1057,9 @@ fn native_column_zones_footer_and_page_range_coalescing() -> VortexResult<()> {
     );
     let scope = scheduler.scope();
     let mut session_io = scope.session();
-    let mut io = IoCx::new(&scope, &mut session_io);
+    let mut io = IoContext::new(&scope, &mut session_io);
     let one = ZoneSelection::all(1);
-    let windowed = ParquetColumnZoneSource::new(Arc::new(windowed), FieldId(0))
+    let windowed = ParquetColumnZoneSource::new(Arc::new(windowed), FieldOrdinal(0))
         .ok_or_else(|| vortex_err!("missing page partition"))?;
     let (full, _, _) = run_sans_io(
         &scheduler,
@@ -1117,14 +1121,14 @@ fn native_column_zones_footer_and_page_range_coalescing() -> VortexResult<()> {
     let rows = RowSet::from_range(117..122);
     assert!(
         fields
-            .preview_reads(FieldId(0), row_count - 1, &rows)
+            .preview_reads(FieldOrdinal(0), row_count - 1, &rows)
             .is_none()
     );
-    let Some(ReadPreview::Exact(reads)) = fields.preview_reads(FieldId(0), *row_count, &rows)
+    let Some(ReadPreview::Exact(reads)) = fields.preview_reads(FieldOrdinal(0), *row_count, &rows)
     else {
         vortex_bail!("Expected exact plain page preview");
     };
-    assert!(fields.resident_field_plan(FieldId(0)).is_none());
+    assert!(fields.resident_field_plan(FieldOrdinal(0)).is_none());
     let masks = FieldMaskOps::from_field_indices(fields.dtype(), &[0]);
     let selected = fields.field_plans(&masks)?;
     let Plan::Zoned { data, zones } = selected[0].1.as_ref() else {
@@ -1171,7 +1175,7 @@ fn native_column_zones_footer_and_page_range_coalescing() -> VortexResult<()> {
     );
     let metric = AggRequest::top_field(
         &projected,
-        FieldId(0),
+        FieldOrdinal(0),
         Max.bind(NumericalAggregateOpts::default()),
     )?;
     let metric_max = zoned.exact_summary(&metric);

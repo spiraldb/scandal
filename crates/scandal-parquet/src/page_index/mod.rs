@@ -4,7 +4,7 @@
 use parquet::file::metadata::{ParquetMetaData, RowGroupMetaData};
 use scandal::compile::CompiledConjunct;
 use scandal::kernel::morsel::{PageCost, PageMorsels};
-use scandal::plan::{ColMask, FieldId};
+use scandal::plan::{ColumnSelection, FieldOrdinal};
 
 use crate::ParquetSchemaMap;
 
@@ -27,12 +27,12 @@ pub struct PageIndexLeaves {
 #[derive(Clone, Copy, Debug)]
 pub struct PageIndexScan<'a> {
     /// Top-level columns the scan reads.
-    pub cols: &'a ColMask,
+    pub cols: &'a ColumnSelection,
     /// Conjuncts the scan prunes pages with.
     pub conjuncts: &'a [CompiledConjunct],
     /// Top-level columns that need a `ColumnIndex` though no conjunct filters them, such as the
     /// key of a sorted probe or a column a dynamic filter tightens on.
-    pub extra_indexed_cols: &'a [FieldId],
+    pub extra_indexed_cols: &'a [FieldOrdinal],
     /// Whether to read `OffsetIndex` for the read columns, so morsels can split row groups.
     pub load_offset_index: bool,
     /// Row groups that survived pruning.
@@ -72,7 +72,7 @@ impl PageIndexLeaves {
             filter.extend(schema_map.expand_leaf_columns(&conjunct.filter_cols, parquet_schema));
         }
         if !scan.extra_indexed_cols.is_empty() {
-            let extra = ColMask::from_indices(scan.extra_indexed_cols.to_vec());
+            let extra = ColumnSelection::from_indices(scan.extra_indexed_cols.to_vec());
             filter.extend(schema_map.expand_leaf_columns(&extra, parquet_schema));
         }
         filter.sort_unstable();

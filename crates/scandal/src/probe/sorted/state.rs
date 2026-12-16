@@ -34,7 +34,7 @@ impl From<ScanOrder> for SortedProbeOrderMode {
     fn from(mode: ScanOrder) -> Self {
         match mode {
             ScanOrder::Unordered => Self::Unordered,
-            ScanOrder::WorkerOrdered | ScanOrder::RowOrdered | ScanOrder::Reverse => {
+            ScanOrder::PerWorker | ScanOrder::RowOrdered | ScanOrder::ReverseRowOrdered => {
                 Self::KeyOrdered
             }
         }
@@ -89,5 +89,5 @@ pub struct SortedProbeStats {
     /// Duplicate input probe keys collapsed across intra-batch and cross-batch boundaries.
     pub duplicate_keys_collapsed: u64,
     /// Total build-side rows emitted across all batches.
-    pub rows_matched: u64,
+    pub rows_emitted: u64,
 }

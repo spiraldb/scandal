@@ -7,7 +7,8 @@ use crate::cache::CacheKey;
 use crate::compile::ScanProgram;
 use crate::io::{IoRequest, scheduler::ReadAheadLease};
 use crate::plan::{
-    ColMask, Field, FieldId, FieldMask, FieldMaskOps, LeafNode, Plan, ReadBuffers, RowSet,
+    ColumnSelection, Field, FieldMask, FieldMaskOps, FieldOrdinal, LeafNode, Plan, ReadBuffers,
+    RowSet,
 };
 use crate::scan::frontier::{Morsel, SatisfactionBySlot};
 use crate::scan::unnest::UnnestResume;
@@ -126,7 +127,7 @@ impl MorselExecution {
         program: &ScanProgram,
         plan: &Plan,
         rows: &RowSet,
-        cols: &ColMask,
+        cols: &ColumnSelection,
         out: &mut Vec<IoRequest>,
     ) -> VortexResult<()> {
         let masks = masks_for_plan(plan, cols);
@@ -181,7 +182,7 @@ impl MorselExecution {
         program: &ScanProgram,
         plan: &Plan,
         rows: &RowSet,
-        cols: &ColMask,
+        cols: &ColumnSelection,
         out: &mut Vec<SpeculativeListCandidate>,
     ) -> VortexResult<()> {
         let masks = masks_for_plan(plan, cols);
@@ -228,7 +229,7 @@ impl MorselExecution {
                         None => vec![FieldMask::All],
                     };
                     if is_root && child_masks.iter().any(FieldMask::matches_all) {
-                        let slot = program.slot_for_field_id(FieldId(idx));
+                        let slot = program.slot_for_field_ordinal(FieldOrdinal(idx));
                         if self.decode_cache.col_cache.has(slot, rows) {
                             continue;
                         }

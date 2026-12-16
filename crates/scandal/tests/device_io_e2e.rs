@@ -58,7 +58,8 @@ use scandal::io::{
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
 use scandal::plan::{
-    ColMask, DecodeCx, FieldId, FieldSource, IoCx, LeafNode, Plan, ReadBuffers, RowSet,
+    ColumnSelection, DecodeContext, FieldOrdinal, FieldSource, IoContext, LeafNode, Plan,
+    ReadBuffers, RowSet,
 };
 
 // ============================================================================
@@ -343,7 +344,7 @@ impl LeafNode for PlacedI64Leaf {
         &self,
         rows: &RowSet,
         bufs: &ReadBuffers,
-        _cx: &mut DecodeCx<'_>,
+        _cx: &mut DecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         let target = self.target();
         let Some(handle) = bufs.get_placed(&target, self.placement) else {
@@ -810,7 +811,7 @@ mod tests {
         b.add_fetch(a);
         b.add_fetch_placed(a, MemoryPlacement::Device(device));
         b.add_fetch(a);
-        let mut cx = IoCx::new(&scope, &mut session);
+        let mut cx = IoContext::new(&scope, &mut session);
         let mut batch = cx.submit_batch(b, FetchPriority::Normal);
         let drive = |count| {
             let reads = io.issue_reads(None, count);
@@ -883,7 +884,7 @@ mod tests {
         let request = ScanRequest::project_columns(
             root.dtype(),
             None,
-            ColMask::from_indices(vec![FieldId(0)]),
+            ColumnSelection::from_indices(vec![FieldOrdinal(0)]),
         )?;
         let scan = Scan::open_with_scheduler(
             root,
@@ -1485,7 +1486,7 @@ mod tests {
         let request = ScanRequest::project_columns(
             root.dtype(),
             None,
-            ColMask::from_indices(vec![FieldId(0)]),
+            ColumnSelection::from_indices(vec![FieldOrdinal(0)]),
         )?;
         let scan = Scan::open_with_scheduler(
             root,
@@ -1568,7 +1569,7 @@ mod tests {
         let request_a = ScanRequest::project_columns(
             root_a.dtype(),
             None,
-            ColMask::from_indices(vec![FieldId(0)]),
+            ColumnSelection::from_indices(vec![FieldOrdinal(0)]),
         )?;
         let scan_a =
             Scan::open_with_scheduler(root_a, request_a, scheduler_a, ScanOrder::RowOrdered)?;
@@ -1647,7 +1648,7 @@ mod tests {
         let request_b = ScanRequest::project_columns(
             root_b.dtype(),
             None,
-            ColMask::from_indices(vec![FieldId(0)]),
+            ColumnSelection::from_indices(vec![FieldOrdinal(0)]),
         )?;
         let scan_b =
             Scan::open_with_scheduler(root_b, request_b, scheduler_b, ScanOrder::RowOrdered)?;

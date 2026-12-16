@@ -41,7 +41,10 @@ impl Source {
 }
 
 impl MetadataSource for Source {
-    fn load<'a>(&'a self, _: &'a mut IoCx<'_>) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>> {
+    fn load<'a>(
+        &'a self,
+        _: &'a mut IoContext<'_>,
+    ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>> {
         self.loads.fetch_add(1, Ordering::Relaxed);
         ready(Ok(self.at(self.after_load))).boxed()
     }
@@ -69,7 +72,7 @@ impl LazyNode for Source {
     fn expand<'a>(
         &'a self,
         _: &'a ExpansionRequest,
-        _: &'a mut IoCx<'_>,
+        _: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         let plan = match self.stage {
             Stage::Descriptor => panic!("must discover first"),

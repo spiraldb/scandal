@@ -29,7 +29,7 @@ use scandal::host::{HostIoDriver, LocalFileDriver};
 use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::kernel::{DuplicateKeyPolicy, KeyMergeResult, LoserTree, SortOrder};
 use scandal::operator::merge::{Merge, PayloadCombineMode};
-use scandal::plan::{ColMask, FieldId, IoCx};
+use scandal::plan::{ColumnSelection, FieldOrdinal, IoContext};
 use scandal_vortex::{VortexMergeExt, VortexPassthroughWriter, VortexRun};
 use vortex::VortexSessionDefault;
 use vortex_array::arrays::struct_::StructArrayExt;
@@ -589,7 +589,7 @@ async fn bench_zero_recompress_passthrough(
                 let vx_s = session.clone();
                 let scope_r = &open_scope;
                 futs.push(Box::pin(async move {
-                    let mut node_io = IoCx::new(scope_r, io_sess);
+                    let mut node_io = IoContext::new(scope_r, io_sess);
                     VortexRun::open(spec, vx_s, Some(ZONE_ROWS as u64), &mut node_io).await
                 }));
             }
@@ -623,8 +623,8 @@ async fn bench_zero_recompress_passthrough(
 
         let mut merge = Merge::<i64>::builder_vortex_runs(
             merge_runs.clone(),
-            FieldId(0),
-            ColMask::all(),
+            FieldOrdinal(0),
+            ColumnSelection::all(),
             sort_order,
             duplicate_key_policy,
             Arc::clone(&scheduler),

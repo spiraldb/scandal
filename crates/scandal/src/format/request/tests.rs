@@ -15,7 +15,8 @@ use vortex_expr::bound::{col, lit};
 use super::{OpenSnapshot, ScanHints, ScanRequest, ScanRequirements};
 use crate::compile::ScanProgram;
 use crate::plan::{
-    AggRequest, ColMask, ConjunctSatisfaction, Emit, FieldId, FieldMask, FieldPath, RowSet,
+    AggRequest, ColumnSelection, ConjunctSatisfaction, Emit, FieldMask, FieldOrdinal, FieldPath,
+    RowSet,
 };
 use crate::split::ResolvedDeleteSource;
 
@@ -138,7 +139,11 @@ fn table_projection_and_direct_expansion_share_compiled_dependencies() -> Vortex
         .for_expansion(crate::compile::EvidenceEvaluator::default_session());
     assert!(rows_only.demand_for(&table).field_masks().is_empty());
     assert!(rows_only.physical_columns().is_empty());
-    let program = ScanProgram::compile(&table, None, ColMask::from_indices(vec![FieldId(1)]))?;
+    let program = ScanProgram::compile(
+        &table,
+        None,
+        ColumnSelection::from_indices(vec![FieldOrdinal(1)]),
+    )?;
     let request = ScanRequest::from_program(Arc::new(program))
         .with_table_dtype(table.clone())
         .for_expansion(crate::compile::EvidenceEvaluator::default_session());
@@ -232,7 +237,7 @@ fn nested_dynamic_inputs_are_required_unless_explicitly_advisory() -> VortexResu
     );
     assert!(!explicit.program.conjuncts()[0].is_advisory());
     assert!(explicit.program.conjuncts()[1].is_advisory());
-    assert_eq!(explicit.dynamic_filter_columns(), [FieldId(1)]);
+    assert_eq!(explicit.dynamic_filter_columns(), [FieldOrdinal(1)]);
 
     let advisory = ScanRequest::new_with_advisory_filter(
         None,
@@ -241,7 +246,7 @@ fn nested_dynamic_inputs_are_required_unless_explicitly_advisory() -> VortexResu
         crate::compile::EvidenceEvaluator::default_session(),
     );
     assert!(advisory.program.conjuncts()[0].is_advisory());
-    assert_eq!(advisory.dynamic_filter_columns(), [FieldId(1)]);
+    assert_eq!(advisory.dynamic_filter_columns(), [FieldOrdinal(1)]);
     Ok(())
 }
 
@@ -311,13 +316,13 @@ fn residual_demand_releases_only_the_proven_filter_input() -> VortexResult<()> {
         .into_expansion_request();
     assert_eq!(residual.open_conjuncts().len(), 1);
     let columns = residual.physical_columns();
-    assert!(!columns.contains_in_dtype(FieldId(0), &table));
-    assert!(columns.contains_in_dtype(FieldId(1), &table));
-    assert!(columns.contains_in_dtype(FieldId(2), &table));
+    assert!(!columns.contains_field(FieldOrdinal(0), &table));
+    assert!(columns.contains_field(FieldOrdinal(1), &table));
+    assert!(columns.contains_field(FieldOrdinal(2), &table));
     assert!(
         request
             .physical_columns()
-            .contains_in_dtype(FieldId(0), &table)
+            .contains_field(FieldOrdinal(0), &table)
     );
     Ok(())
 }

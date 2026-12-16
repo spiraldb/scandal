@@ -12,7 +12,7 @@ use vortex_error::VortexResult;
 use crate::format::{ExpansionRequest, ScanHints, ScanRequirements};
 use crate::io::{IoLimits, IoScheduler};
 use crate::operator::scan::ScanRequest;
-use crate::plan::{Emit, IoCx, LazyNode, Plan};
+use crate::plan::{Emit, IoContext, LazyNode, Plan};
 
 use super::{Scan, ScanOrder, ScanWorkerProgress};
 
@@ -39,7 +39,7 @@ impl LazyNode for PrunedFile {
     fn expand<'a>(
         &'a self,
         request: &'a ExpansionRequest,
-        _io: &'a mut IoCx<'_>,
+        _io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         self.seen
             .lock()

@@ -67,10 +67,10 @@ mod kv_cache_e2e_suite {
     use scandal::kernel::LateMaterializationMode;
     use scandal::operator::scan::{Scan, ScanOptions, ScanOrder, ScanWorker, ScanWorkerProgress};
     use scandal::plan::{
-        AggRequest, BoundExpression, ColMask, DecodeCx, DeleteSource, DynamicExpressionSource,
-        Emit, FieldMask, FieldMaskOps, FieldPath, FieldSource, IoCx, LazyNode, LeafNode,
-        NumericalAggregateOpts, Plan, PreloadedDeletes, ReadBuffers, RowSet, and, col,
-        dynamic_expression, get_item, lit, lt, root,
+        AggRequest, BoundExpression, ColumnSelection, DecodeContext, DeleteSource,
+        DynamicExpressionSource, Emit, FieldMask, FieldMaskOps, FieldPath, FieldSource, IoContext,
+        LazyNode, LeafNode, NumericalAggregateOpts, Plan, PreloadedDeletes, ReadBuffers, RowSet,
+        and, col, dynamic_expression, get_item, lit, lt, root,
     };
     use scandal_tokio::ScanRuntime;
     use scandal_tokio::runtime::RuntimeBlockKey;
@@ -84,8 +84,8 @@ mod kv_cache_e2e_suite {
         let _ = rx.await;
     }
 
-    fn cols_by_name<'a>(names: impl IntoIterator<Item = &'a str>) -> ColMask {
-        ColMask::from_paths(names.into_iter().map(FieldPath::from_name))
+    fn cols_by_name<'a>(names: impl IntoIterator<Item = &'a str>) -> ColumnSelection {
+        ColumnSelection::from_paths(names.into_iter().map(FieldPath::from_name))
     }
 
     /// `KvCache` wrapper adding a configurable delay on `put` (and optional yields on `get`) to
@@ -220,7 +220,7 @@ mod kv_cache_e2e_suite {
             &self,
             rows: &RowSet,
             bufs: &ReadBuffers,
-            _cx: &mut DecodeCx<'_>,
+            _cx: &mut DecodeContext<'_>,
         ) -> VortexResult<ArrayRef> {
             if rows.is_empty() {
                 return Ok(PrimitiveArray::empty::<i64>(Nullability::NonNullable).into_array());
@@ -819,7 +819,7 @@ mod kv_cache_e2e_suite {
         fn expand<'a>(
             &'a self,
             _request: &'a scandal::format::ExpansionRequest,
-            _io: &'a mut IoCx<'_>,
+            _io: &'a mut IoContext<'_>,
         ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
             self.expand_calls.fetch_add(1, Ordering::AcqRel);
             let plan = Arc::clone(&self.inner);
@@ -1089,7 +1089,7 @@ mod kv_cache_e2e_suite {
         fn fetch_deleted(
             &self,
             _live_rows: &RowSet,
-            _io: &mut IoCx<'_>,
+            _io: &mut IoContext<'_>,
         ) -> BoxFuture<'_, VortexResult<RowSet>> {
             let ex = self.excluded.clone();
             Box::pin(async move { Ok(ex) })

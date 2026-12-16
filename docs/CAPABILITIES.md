@@ -76,7 +76,7 @@ The compiler (`crates/scandal/src/compile/`) normalizes complex boolean predicat
 
 ### Dictionary-Values Filter Pushdown & Cross-Chunk Sharing
 `Plan::Dict` models dictionary-encoded columns explicitly (`values` + `codes` + `ShareId`):
-- `DictPushdownEligibility<FieldId>` and `DictPushdownEligibility<FieldPath>` describe the same decision at different depths. A predicate must be safe even on unreferenced values and preserve null semantics for nullable codes and ancestors.
+- `DictPushdownEligibility<FieldOrdinal>` and `DictPushdownEligibility<FieldPath>` describe the same decision at different depths. A predicate must be safe even on unreferenced values and preserve null semantics for nullable codes and ancestors.
 - Evaluates eligible single-column predicates **once on the compact dictionary values** before touching codes.
 - If zero dictionary entries match, skips fetching and decoding the codes column entirely (**0-codes skip**).
 - Preserves stable `ShareId` / `Arc` identity across chunks so host engines (like DuckDB `ArrayExporter` / Arrow dictionary caches) avoid re-hashing identical dictionaries.
@@ -104,7 +104,7 @@ A provider can implement `index_cost` and `eval_index`, or return a cost and a `
 </picture>
 
 ### Narrowed SubtreeDemand Pushdown & Two-Phase List Assembly
-The planner passes a scoped `format::SubtreeDemand` to synchronous pruning and optionally to partition materialization. Asynchronous expansion takes an `ExpansionRequest` and a separate `IoCx`. Narrowing retains original predicate identities. A hint that can exclude a parent list cannot remove individual elements from a surviving list. Offsets map selected parent rows into the element domain before assembly.
+The planner passes a scoped `format::SubtreeDemand` to synchronous pruning and optionally to partition materialization. Asynchronous expansion takes an `ExpansionRequest` and a separate `IoContext`. Narrowing retains original predicate identities. A hint that can exclude a parent list cannot remove individual elements from a surviving list. Offsets map selected parent rows into the element domain before assembly.
 
 ### Zero-Copy Encoding-Preserving Export & Virtual row_idx
 - **DataFusion**: exports Vortex batches to Arrow `RecordBatch` zero-copy with `+0.7%–+4.6%` stream overhead.
@@ -150,7 +150,7 @@ Constant zones can yield a single group from metadata. When every dictionary ent
 `Emit::Unnest` pushes list/array unnesting directly into scan workers — wired in DataFusion via the opt-in `ScandalUnnestRule` → `ScandalUnnestExec` (`crates/scandal-datafusion-adapter/src/unnest/`, any format) and in DuckDB via `unnest_pushdown.cpp` (`crates/scandal-duckdb/cpp/unnest_pushdown.cpp`) on `read_vortex` with `VORTEX_SCAN=v3+opt` only. See Panel B of the diagram under [Arbitrary-Depth FieldMask, Dremel Levels & Shredded Variant Pruning](#arbitrary-depth-fieldmask-dremel-levels--shredded-variant-pruning).
 
 ### Reverse Scan & Zonemap Sort Elimination
-The core's `ScanOrder::Reverse` (`crates/scandal/src/scan/driver.rs`) emits rows last-to-first: children are visited in reverse and each batch is reversed with a `take`, while decoding stays forward. There is no reverse-order encoding canonicalization.
+The core's `ScanOrder::ReverseRowOrdered` (`crates/scandal/src/scan/driver.rs`) emits rows last-to-first: children are visited in reverse and each batch is reversed with a `take`, while decoding stays forward. There is no reverse-order encoding canonicalization.
 
 ### Exact Scan Statistics & Cardinality Reporting
 Scandal supplies both DataFusion and DuckDB with [estimates of live rows](performance/scan-cardinality.md) for static predicates the scan owns. It uses resident null counts and integer, date and decimal bounds without reading data. Host optimizers still cost residual predicates and visible table filters. Only exact live counts can justify a row-count proof. DuckDB’s [file scan](../crates/scandal-duckdb/adapter/src/table_scan/files.rs) reports an estimate even for one file because its contents can change after binding.

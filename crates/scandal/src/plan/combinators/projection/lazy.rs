@@ -12,8 +12,8 @@ use vortex_error::VortexResult;
 use super::SchemaProjection;
 use crate::format::ExpansionRequest;
 use crate::plan::{
-    AggRequest, ExpansionScope, FieldId, FieldMaskOps, IoCx, LazyNode, MetadataRequest, Plan,
-    ValueBound,
+    AggRequest, ExpansionScope, FieldMaskOps, FieldOrdinal, IoContext, LazyNode, MetadataRequest,
+    Plan, ValueBound,
 };
 
 /// A changed schema preserves positions. Only unchanged columns can also
@@ -32,7 +32,7 @@ impl SchemaProjection {
         })
     }
 
-    pub(crate) fn unchanged_column(&self, column: FieldId) -> Option<FieldId> {
+    pub(crate) fn unchanged_column(&self, column: FieldOrdinal) -> Option<FieldOrdinal> {
         let physical = &self.physical;
         if self.table.is_nullable() || physical.is_nullable() {
             return None;
@@ -113,7 +113,7 @@ impl LazyNode for ProjectedNode {
             .ranking_hint(&self.projection.rebind(request)?, max_summaries)
     }
 
-    fn has_membership_index(&self, column: FieldId) -> bool {
+    fn has_membership_index(&self, column: FieldOrdinal) -> bool {
         self.projection
             .unchanged_column(column)
             .is_some_and(|source| self.input.has_membership_index(source))
@@ -134,7 +134,7 @@ impl LazyNode for ProjectedNode {
     fn expand<'a>(
         &'a self,
         request: &'a ExpansionRequest,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         request
             .expand_projected_file(&self.input, &self.projection, io)

@@ -7,7 +7,8 @@ use futures::FutureExt;
 use scandal::compile::EvidenceEvaluator;
 use scandal::io::{IoLimits, IoScheduler, ObjectId};
 use scandal::plan::{
-    AggRequest, FieldId, IntegerSum, IoCx, MetadataRequest, SumWidth, ZoneSelection, ZoneSource,
+    AggRequest, FieldOrdinal, IntegerSum, IoContext, MetadataRequest, SumWidth, ZoneSelection,
+    ZoneSource,
 };
 use vortex_array::aggregate_fn::fns::bounded_max::{
     BOUNDED_MAX_BOUND, BOUNDED_MAX_UNKNOWN, BoundedMax, BoundedMaxOptions,
@@ -53,7 +54,7 @@ fn evaluate_table(
     let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
     let scope = scheduler.scope();
     let mut session = scope.session();
-    let mut io = IoCx::new(&scope, &mut session);
+    let mut io = IoContext::new(&scope, &mut session);
     let selected: ZoneSelection = [true, false, true].into_iter().collect();
     let resident = source
         .clone()
@@ -118,7 +119,7 @@ fn root_null_count_does_not_describe_child_or_different_schema() -> VortexResult
     let dtype = DType::struct_([("child", child.clone())], Nullability::Nullable);
     let func = NullCount.bind(EmptyOptions);
     let root = AggRequest::root(dtype.clone(), func.clone());
-    let field = AggRequest::top_field(&dtype, FieldId(0), func.clone())?;
+    let field = AggRequest::top_field(&dtype, FieldOrdinal(0), func.clone())?;
     let other = AggRequest::root(child, func);
     let stored = PrimitiveArray::from_iter([0_u64, 1, 2, 3]).into_array();
     assert_eq!(
@@ -201,7 +202,7 @@ fn clipped_counts_use_identical_coordinates_for_proofs_ranking_and_partials() ->
     let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
     let scope = scheduler.scope();
     let mut session = scope.session();
-    let mut io = IoCx::new(&scope, &mut session);
+    let mut io = IoContext::new(&scope, &mut session);
     let live = ZoneSelection::all(3);
     let exact = [None, Some(Scalar::from(0_u64)), None];
     let partials = source
@@ -250,7 +251,7 @@ fn static_proof_slices_and_dynamic_cutoffs_use_physical_maxima() -> VortexResult
     let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
     let scope = scheduler.scope();
     let mut session = scope.session();
-    let mut io = IoCx::new(&scope, &mut session);
+    let mut io = IoContext::new(&scope, &mut session);
     let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
     let maximum = max(
         request.input.as_ref().unwrap(),

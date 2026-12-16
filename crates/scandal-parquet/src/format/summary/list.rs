@@ -1,6 +1,6 @@
 use parquet::basic::{ConvertedType, Repetition};
 use parquet::file::metadata::RowGroupMetaData;
-use scandal::plan::FieldId;
+use scandal::plan::FieldOrdinal;
 use vortex_array::dtype::DType;
 
 use super::ParquetFile;
@@ -9,7 +9,7 @@ impl ParquetFile {
     /// Each element of a singly repeated field contributes one entry to
     /// its leaf, even a null element. Null and empty parents contribute
     /// one placeholder each, distinguished by the definition level.
-    pub(super) fn list_counts(&self, field: FieldId) -> Option<(u64, u64)> {
+    pub(super) fn list_counts(&self, field: FieldOrdinal) -> Option<(u64, u64)> {
         let dtype = self
             .schema_map
             .vortex_dtype()

@@ -8,7 +8,7 @@ use rustc_hash::FxHashMap;
 use scandal::compile::MembershipClause;
 use scandal::format::{IndexProbeCounters, IndexProbeSnapshot};
 use scandal::plan::{
-    BoundExpression, EvidenceCost, FieldId, IndexEvidence, IoCx, Plan, RootIndex, RowSet,
+    BoundExpression, EvidenceCost, FieldOrdinal, IndexEvidence, IoContext, Plan, RootIndex, RowSet,
     SecondaryIndex,
 };
 use std::ops::Range;
@@ -30,7 +30,7 @@ pub struct VortexZoneBloomIndex {
     snapshot: Weak<Plan>,
     zone_rows: u64,
     ranges: Vec<RangeBloomFilters>,
-    fields: FxHashMap<FieldId, FieldRef>,
+    fields: FxHashMap<FieldOrdinal, FieldRef>,
     simulated_io_cost: bool,
 }
 
@@ -38,8 +38,8 @@ pub struct VortexZoneBloomIndex {
 #[derive(Debug)]
 struct RangeBloomFilters {
     rows: Range<u64>,
-    columns: FxHashMap<FieldId, Vec<Option<Arc<Sbbf>>>>,
-    bytes_per_zone: FxHashMap<FieldId, u64>,
+    columns: FxHashMap<FieldOrdinal, Vec<Option<Arc<Sbbf>>>>,
+    bytes_per_zone: FxHashMap<FieldOrdinal, u64>,
 }
 
 fn compatible_key_type(left: &DataType, right: &DataType) -> bool {
@@ -59,7 +59,7 @@ impl crate::MembershipIndex for VortexZoneBloomIndex {
             })
     }
 
-    fn has_column(&self, col: FieldId) -> bool {
+    fn has_column(&self, col: FieldOrdinal) -> bool {
         self.ranges.iter().any(|r| r.columns.contains_key(&col))
     }
 
@@ -96,7 +96,7 @@ impl VortexZoneBloomIndex {
             let field = schema.fields().get(column).ok_or_else(|| {
                 DataFusionError::Plan(format!("Missing Bloom index field {column}"))
             })?;
-            fields.insert(FieldId(column), Arc::clone(field));
+            fields.insert(FieldOrdinal(column), Arc::clone(field));
         }
         let z_rows = zone_rows.max(1);
         let z_rows_usize = usize::try_from(z_rows).unwrap_or(usize::MAX);
@@ -119,8 +119,8 @@ impl VortexZoneBloomIndex {
             // Concatenation and slicing use usize offsets inside a single range.
             let total_rows = usize::try_from(end - start).map_err(|_| overflow())?;
             let num_zones = total_rows.div_ceil(z_rows_usize);
-            let mut columns: FxHashMap<FieldId, Vec<Option<Arc<Sbbf>>>> = FxHashMap::default();
-            let mut bytes_per_zone: FxHashMap<FieldId, u64> = FxHashMap::default();
+            let mut columns: FxHashMap<FieldOrdinal, Vec<Option<Arc<Sbbf>>>> = FxHashMap::default();
+            let mut bytes_per_zone: FxHashMap<FieldOrdinal, u64> = FxHashMap::default();
 
             if num_zones > 0 {
                 let merged_opt = if batches.len() == 1 {
@@ -162,8 +162,8 @@ impl VortexZoneBloomIndex {
                             }
                         }
                         if zone_filters.iter().any(Option::is_some) {
-                            columns.insert(FieldId(col_idx), zone_filters);
-                            bytes_per_zone.insert(FieldId(col_idx), max_filter_bytes);
+                            columns.insert(FieldOrdinal(col_idx), zone_filters);
+                            bytes_per_zone.insert(FieldOrdinal(col_idx), max_filter_bytes);
                         }
                     }
                 }
@@ -265,7 +265,7 @@ struct ZoneSegment<'a> {
 
 impl ZoneSegment<'_> {
     /// Whether some clause's filter for this zone says every literal is absent.
-    fn falsified_by(&self, clauses: &[(FieldId, MembershipClause)]) -> bool {
+    fn falsified_by(&self, clauses: &[(FieldOrdinal, MembershipClause)]) -> bool {
         clauses.iter().any(|(column, clause)| {
             self.range
                 .columns
@@ -300,7 +300,7 @@ impl BoundSidecar {
         }
     }
 
-    fn clauses(&self, predicate: &BoundExpression) -> Vec<(FieldId, MembershipClause)> {
+    fn clauses(&self, predicate: &BoundExpression) -> Vec<(FieldOrdinal, MembershipClause)> {
         MembershipClause::extract_all(predicate)
             .into_iter()
             .filter_map(|clause| {
@@ -355,7 +355,7 @@ impl SecondaryIndex for VortexBloomEvidenceSource {
         &self,
         conjunct: &BoundExpression,
         row_range: Range<u64>,
-        io: &mut IoCx<'_>,
+        io: &mut IoContext<'_>,
     ) -> BoxFuture<'_, VortexResult<IndexEvidence>> {
         let start = self.rows.start;
         let request = start.saturating_add(row_range.start)

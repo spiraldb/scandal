@@ -4,7 +4,7 @@ use rustc_hash::FxHashMap;
 use vortex_array::dtype::DType;
 
 use crate::compile::ScanMasks;
-use crate::plan::{AggRequest, ColMask, FieldMaskOps, Plan, RowSet};
+use crate::plan::{AggRequest, ColumnSelection, FieldMaskOps, Plan, RowSet};
 
 pub(super) enum ProjectionLayout {
     /// Staging or a residual filter has already fixed the batch coordinates.
@@ -16,7 +16,7 @@ pub(super) enum ProjectionLayout {
 }
 
 impl ProjectionLayout {
-    pub(super) fn resolve(plan: &Plan, columns: &ColMask) -> Self {
+    pub(super) fn resolve(plan: &Plan, columns: &ColumnSelection) -> Self {
         if let Plan::Zoned { data, .. }
         | Plan::Indexed { data, .. }
         | Plan::Selected { data, .. }
@@ -48,7 +48,7 @@ impl ProjectionLayout {
 
 #[derive(Debug)]
 pub(in crate::scan) struct AggregateProjection {
-    pub(in crate::scan) columns: ColMask,
+    pub(in crate::scan) columns: ColumnSelection,
     /// Physical rows to decode. Each slot still evaluates only its own residual.
     pub(in crate::scan) rows: RowSet,
     pub(in crate::scan) slots: Vec<usize>,
@@ -170,7 +170,7 @@ mod tests {
     use vortex_expr::{col, eq, get_item, lit};
 
     use super::*;
-    use crate::plan::FieldId;
+    use crate::plan::FieldOrdinal;
 
     #[test]
     fn compare_to_row_by_row_demand_with_optional_bridge() -> VortexResult<()> {
@@ -234,7 +234,7 @@ mod tests {
                     }
                     for (field, users) in [(0, &[0, 3][..]), (1, &[2, 3]), (2, &[1])] {
                         assert_eq!(
-                            batch.columns.contains(FieldId(field)),
+                            batch.columns.may_contain(FieldOrdinal(field)),
                             users.iter().any(|slot| batch.slots.contains(slot))
                         );
                     }

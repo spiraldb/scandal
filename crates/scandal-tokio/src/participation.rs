@@ -142,7 +142,7 @@ async fn clean_stream_completion_releases_announcements_while_scan_and_lease_sur
     assert_eq!(completions.len(), 1);
     assert!(completions[0].result.is_ok());
     assert_eq!(pump.metrics().physical_gets, 2);
-    assert_eq!(pump.active_partitions(), 0);
+    assert_eq!(pump.active_transport_users(), 0);
     assert!(!scan.is_cancelled());
 }
 
@@ -191,17 +191,17 @@ fn last_unstarted_consumer_releases_scan_announcements_without_a_pump() {
     let future = scan.acquire_lease();
     let first =
         ScanArrayStream::try_new(Arc::clone(&scan), Arc::clone(&pump)).expect("matching pump");
-    assert_eq!(pump.active_partitions(), 1);
+    assert_eq!(pump.active_transport_users(), 1);
     pump.kick();
     assert!(pump.is_background_active());
     drop(first);
-    assert_eq!(pump.active_partitions(), 0);
+    assert_eq!(pump.active_transport_users(), 0);
     assert!(!scan.is_cancelled());
     assert_eq!(budget.resident_bytes(), 4096);
     drop(future);
     assert!(scan.is_cancelled());
     assert_eq!(budget.resident_bytes(), 0);
-    assert_eq!(pump.active_partitions(), 0);
+    assert_eq!(pump.active_transport_users(), 0);
     let deadline = Instant::now() + Duration::from_secs(2);
     while pump.is_background_active() {
         assert!(
@@ -248,8 +248,8 @@ async fn rejected_hosts_leave_the_scan_available_to_the_right_pump()
     let lease = scan.acquire_lease();
     assert!(ScanArrayStream::from_lease(scan.acquire_lease(), Arc::clone(&wrong)).is_err());
     assert!(ScanArrayStream::from_lease(scan.acquire_lease(), Arc::clone(&closed)).is_err());
-    assert_eq!(closed.active_partitions(), 0);
-    assert_eq!(wrong.active_partitions(), 0);
+    assert_eq!(closed.active_transport_users(), 0);
+    assert_eq!(wrong.active_transport_users(), 0);
     let mut stream = ScanArrayStream::from_lease(lease, pump)?;
     assert_eq!(stream.dtype(), &dtype);
     assert_eq!(stream.next().await.expect("batch")?.len(), 3);

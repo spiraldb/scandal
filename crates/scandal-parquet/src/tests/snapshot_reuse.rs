@@ -12,7 +12,9 @@ use scandal::host::{HostIoDriver, MemoryObjectDriver};
 use scandal::io::{IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
-use scandal::plan::{ColMask, CompareOperator, FieldId, IoCx, LazyNode, Plan, bound, col, dynamic};
+use scandal::plan::{
+    ColumnSelection, CompareOperator, FieldOrdinal, IoContext, LazyNode, Plan, bound, col, dynamic,
+};
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{PrimitiveArray, StructArray};
@@ -112,7 +114,11 @@ fn short_tail_waits_for_decode_before_requesting_the_footer() -> VortexResult<()
     );
     let scan = Scan::open_with_scheduler(
         Arc::new(Plan::Lazy(Arc::new(node))),
-        ScanRequest::project_columns(&dtype, None, ColMask::from_indices(vec![FieldId(0)]))?,
+        ScanRequest::project_columns(
+            &dtype,
+            None,
+            ColumnSelection::from_indices(vec![FieldOrdinal(0)]),
+        )?,
         Arc::clone(&scheduler),
         ScanOrder::Unordered,
     )?;
@@ -175,7 +181,7 @@ fn opened_snapshot_rebinds_objects_and_isolates_requests() -> VortexResult<()> {
         opener.register(spec.clone());
         let scope = opener.scope();
         let mut session = scope.session();
-        let mut io = IoCx::new(&scope, &mut session);
+        let mut io = IoContext::new(&scope, &mut session);
         let open = ParquetFile::open(&spec, ParquetSession::new(), &mut io);
         run_sans_io(&opener, &bytes, open)?.0
     };
@@ -189,12 +195,12 @@ fn opened_snapshot_rebinds_objects_and_isolates_requests() -> VortexResult<()> {
             bound::gt_eq(key(), bound::lit(lo)),
             bound::lt_eq(key(), bound::lit(hi)),
         );
-        let projection = ColMask::from_indices(vec![field]);
+        let projection = ColumnSelection::from_indices(vec![field]);
         let request = ScanRequest::project_columns(&dtype, Some(filter), projection)?;
         snapshot.prepare(request, order)
     };
-    let early = query(3, 35, FieldId(1), ScanOrder::RowOrdered)?;
-    let late = query(93, 121, FieldId(0), ScanOrder::RowOrdered)?;
+    let early = query(3, 35, FieldOrdinal(1), ScanOrder::RowOrdered)?;
+    let late = query(93, 121, FieldOrdinal(0), ScanOrder::RowOrdered)?;
 
     // A stale id from the opener or the first scan points at an unrelated object on host B.
     let a = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
@@ -227,7 +233,7 @@ fn opened_snapshot_rebinds_objects_and_isolates_requests() -> VortexResult<()> {
     let request = ScanRequest::project_columns(
         &dtype,
         Some(filter),
-        ColMask::from_indices(vec![FieldId(0)]),
+        ColumnSelection::from_indices(vec![FieldOrdinal(0)]),
     )?;
     let scan = Scan::open_with_scheduler(
         Arc::new(Plan::Lazy(Arc::new(direct))),
@@ -268,7 +274,7 @@ fn opened_snapshot_rebinds_objects_and_isolates_requests() -> VortexResult<()> {
     let request = ScanRequest::project_columns(
         &dtype,
         Some(filter),
-        ColMask::from_indices(vec![FieldId(0)]),
+        ColumnSelection::from_indices(vec![FieldOrdinal(0)]),
     )?;
     let live = snapshot.prepare(request, ScanOrder::Unordered)?;
     for (scheduler, id, cutoff) in [(&a, id_a, 120), (&b, id_b, 10), (&a, id_a, 85)] {
@@ -280,8 +286,8 @@ fn opened_snapshot_rebinds_objects_and_isolates_requests() -> VortexResult<()> {
     }
 
     // Unordered scans can discard entire row groups during file expansion.
-    let early = query(3, 35, FieldId(1), ScanOrder::Unordered)?;
-    let late = query(93, 121, FieldId(0), ScanOrder::Unordered)?;
+    let early = query(3, 35, FieldOrdinal(1), ScanOrder::Unordered)?;
+    let late = query(93, 121, FieldOrdinal(0), ScanOrder::Unordered)?;
     let early_scan = early.start(Arc::clone(&a));
     // The new filter needs groups the original query can discard.
     let replacement = ScanRequest::new(

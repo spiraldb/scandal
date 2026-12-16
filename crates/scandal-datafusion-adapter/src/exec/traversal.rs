@@ -5,14 +5,14 @@ use std::sync::Arc;
 use arrow_schema::SortOptions;
 use scandal::format::{ScanRequirements, ZoneRankingHint};
 use scandal::operator::scan::ScanOrder;
-use scandal::plan::FieldId;
+use scandal::plan::FieldOrdinal;
 
 use super::{ScandalExec, build_plan_properties};
 
 #[derive(Clone, Debug)]
 pub(super) enum Traversal {
     Unordered,
-    BestFirst(FieldId, SortOptions),
+    BestFirst(FieldOrdinal, SortOptions),
 }
 
 impl Traversal {
@@ -29,7 +29,7 @@ impl Traversal {
 
     pub(super) fn requirements(
         &self,
-        mut zone_cols: Vec<FieldId>,
+        mut zone_cols: Vec<FieldOrdinal>,
         row_address: bool,
     ) -> ScanRequirements {
         let mut requirements = ScanRequirements {
@@ -46,7 +46,7 @@ impl Traversal {
 impl ScandalExec {
     /// Optional best-first Top-K zone ordering. This does not order the output.
     #[must_use]
-    pub const fn zone_sort_order(&self) -> Option<(FieldId, SortOptions)> {
+    pub const fn zone_sort_order(&self) -> Option<(FieldOrdinal, SortOptions)> {
         match self.traversal {
             Traversal::BestFirst(column, options) => Some((column, options)),
             _ => None,
@@ -67,13 +67,13 @@ impl ScandalExec {
 
     /// Configures best-first traversal when the scan can still be reordered.
     #[must_use]
-    pub fn with_zone_sort_order(self, col: FieldId, options: SortOptions) -> Self {
+    pub fn with_zone_sort_order(self, col: FieldOrdinal, options: SortOptions) -> Self {
         self.clone_with_zone_sort_order(col, options)
     }
 
     /// Clones the scan with a best-first hint when it can still be reordered.
     #[must_use]
-    pub fn clone_with_zone_sort_order(&self, col: FieldId, options: SortOptions) -> Self {
+    pub fn clone_with_zone_sort_order(&self, col: FieldOrdinal, options: SortOptions) -> Self {
         self.clone_with_zone_sort_and_partitions(col, options, self.output_partitions)
     }
 
@@ -82,7 +82,7 @@ impl ScandalExec {
     #[must_use]
     pub fn clone_with_zone_sort_and_partitions(
         &self,
-        col: FieldId,
+        col: FieldOrdinal,
         options: SortOptions,
         output_partitions: usize,
     ) -> Self {

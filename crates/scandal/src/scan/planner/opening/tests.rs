@@ -17,7 +17,7 @@ use super::{OpeningEvidence, PrunedWindows, ZoneDemand, ZoneInputs, ZonePart};
 use crate::compile::evidence::ZoneFacts;
 use crate::compile::{EvidenceEvaluator, ScanProgram, ZoneStats};
 use crate::io::{IoLimits, IoScheduler};
-use crate::plan::{ColMask, FieldId, FieldMaskOps, IoCx};
+use crate::plan::{ColumnSelection, FieldMaskOps, FieldOrdinal, IoContext};
 use crate::scan::EvidencePolicy;
 
 #[derive(Default)]
@@ -33,32 +33,32 @@ struct Maps {
 }
 
 impl ZoneInputs for Maps {
-    type Descriptor = FieldId;
+    type Descriptor = FieldOrdinal;
 
-    fn describe(&self, input: &BoundExpression) -> VortexResult<Option<FieldId>> {
+    fn describe(&self, input: &BoundExpression) -> VortexResult<Option<FieldOrdinal>> {
         self.descriptions.fetch_add(1, Ordering::Relaxed);
         Ok(FieldMaskOps::physical_field(input, &schema())
             .filter(|id| !(self.absent_b && id.0 == 1)))
     }
 
-    fn resident(id: &FieldId) -> bool {
+    fn resident(id: &FieldOrdinal) -> bool {
         id.0 == 1
     }
 
-    fn has_resident_parts(&self, id: &FieldId) -> bool {
+    fn has_resident_parts(&self, id: &FieldOrdinal) -> bool {
         self.mixed && id.0 == 0
     }
 
-    fn supports(id: &FieldId, agg: &AggregateFnRef) -> bool {
+    fn supports(id: &FieldOrdinal, agg: &AggregateFnRef) -> bool {
         id.0 == 0 || !agg.is::<Max>()
     }
 
     async fn column(
         &self,
         input: &BoundExpression,
-        id: &FieldId,
+        id: &FieldOrdinal,
         demand: &ZoneDemand<'_>,
-        io: &mut IoCx<'_>,
+        io: &mut IoContext<'_>,
     ) -> VortexResult<Option<Arc<ZoneFacts>>> {
         let resident = Self::resident(id);
         let parts: Vec<_> = [0..3, 3..7, 7..10]
@@ -115,7 +115,7 @@ impl Maps {
             .map(|expr| {
                 ScanProgram::compile_single_conjunct(
                     expr,
-                    ColMask::all(),
+                    ColumnSelection::all(),
                     None,
                     &mut EvidenceEvaluator::pruning_execution_ctx(),
                 )
@@ -125,7 +125,7 @@ impl Maps {
         let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
         let scope = scheduler.scope();
         let mut session = scope.session();
-        let mut io = IoCx::new(&scope, &mut session);
+        let mut io = IoContext::new(&scope, &mut session);
         let dtype = schema();
         let mut evidence = OpeningEvidence::new(
             10,
@@ -217,7 +217,7 @@ impl ZoneSource for BrokenFooter {
         _: &'a BoundExpression,
         _: &'a AggregateFnRef,
         _: &'a DType,
-        _: &'a mut IoCx<'_>,
+        _: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Option<ArrayRef>>> {
         ready(Err(vortex_err!("broken footer"))).boxed()
     }

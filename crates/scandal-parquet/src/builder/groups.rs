@@ -12,8 +12,8 @@ use scandal::format::SubtreeDemand;
 use scandal::format::{ExpandedFile, ExpansionRequest};
 use scandal::io::{FetchPriority, IoIntent, IoRequest};
 use scandal::plan::{
-    ExpansionScope, FieldId, IoCx, LazyNode, MetadataRequest, PartitionRowIndex, PartitionSource,
-    Plan, ReadPreview, RowRestriction, RowSet,
+    ExpansionScope, FieldOrdinal, IoContext, LazyNode, MetadataRequest, PartitionRowIndex,
+    PartitionSource, Plan, ReadPreview, RowRestriction, RowSet,
 };
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
@@ -400,7 +400,12 @@ impl LazyNode for PendingPages {
     fn dtype(&self) -> &DType {
         self.layout.schema_map.vortex_dtype()
     }
-    fn preview_reads(&self, field: FieldId, row_count: u64, _rows: &RowSet) -> Option<ReadPreview> {
+    fn preview_reads(
+        &self,
+        field: FieldOrdinal,
+        row_count: u64,
+        _rows: &RowSet,
+    ) -> Option<ReadPreview> {
         let leaves = self.layout.schema_map.leaf_range(field)?;
         if leaves.len() != 1 || row_count != self.row_count {
             return None;
@@ -428,7 +433,7 @@ impl LazyNode for PendingPages {
     fn expand<'a>(
         &'a self,
         request: &'a ExpansionRequest,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         Box::pin(async move {
             let layout = Arc::clone(&self.layout);

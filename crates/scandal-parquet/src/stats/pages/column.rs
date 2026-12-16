@@ -13,7 +13,7 @@ use vortex_error::VortexResult;
 
 use scandal::compile::ZoneStats;
 use scandal::compile::evidence::ZoneFacts;
-use scandal::plan::{FieldId, MetadataRequest, ZoneBounds, ZoneSource};
+use scandal::plan::{FieldOrdinal, MetadataRequest, ZoneBounds, ZoneSource};
 
 use super::{ParquetStatsExtractor, ParquetZoneSource};
 
@@ -164,7 +164,7 @@ pub struct ParquetColumnZoneSource {
 }
 
 impl ParquetColumnZoneSource {
-    pub fn new(parent: Arc<ParquetZoneSource>, col: FieldId) -> Option<Self> {
+    pub fn new(parent: Arc<ParquetZoneSource>, col: FieldOrdinal) -> Option<Self> {
         let schema = &parent.schema_map;
         let (leaf, field) = ParquetStatsExtractor::single_leaf(schema, col)?;
         let dtype = schema

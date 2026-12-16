@@ -7,7 +7,7 @@ use vortex_error::VortexResult;
 use scandal::io::IoScheduler;
 use scandal::kernel::{CompositeKeySpec, DuplicateKeyPolicy, RowKey, SortOrder};
 use scandal::operator::merge::{Merge, MergeBuilder, MergeKey};
-use scandal::plan::{ColMask, FieldId};
+use scandal::plan::{ColumnSelection, FieldOrdinal};
 
 use scandal::operator::ordered::{KeySpanReadPlan, OrderedRun};
 
@@ -19,8 +19,8 @@ pub trait VortexMergeExt<K: MergeKey>: Sized {
     /// coalescing all $K$ `ZonedLayout` statistics-table reads into a single `FetchPriority::Pioneer` wave!
     fn builder_vortex_runs(
         vortex_runs: Vec<VortexRun>,
-        key_col: FieldId,
-        proj_cols: ColMask,
+        key_col: FieldOrdinal,
+        proj_cols: ColumnSelection,
         order: SortOrder,
         duplicate_key_policy: DuplicateKeyPolicy,
         scheduler: Arc<IoScheduler>,
@@ -30,8 +30,8 @@ pub trait VortexMergeExt<K: MergeKey>: Sized {
 impl<K: MergeKey> VortexMergeExt<K> for Merge<K> {
     fn builder_vortex_runs(
         vortex_runs: Vec<VortexRun>,
-        key_col: FieldId,
-        proj_cols: ColMask,
+        key_col: FieldOrdinal,
+        proj_cols: ColumnSelection,
         order: SortOrder,
         duplicate_key_policy: DuplicateKeyPolicy,
         scheduler: Arc<IoScheduler>,
@@ -60,7 +60,7 @@ pub trait VortexCompositeMergeExt: Sized {
     fn builder_vortex_composite_runs(
         vortex_runs: Vec<VortexRun>,
         key_spec: CompositeKeySpec,
-        proj_cols: ColMask,
+        proj_cols: ColumnSelection,
         duplicate_key_policy: DuplicateKeyPolicy,
         scheduler: Arc<IoScheduler>,
     ) -> VortexResult<MergeBuilder<RowKey>>;
@@ -70,7 +70,7 @@ impl VortexCompositeMergeExt for Merge<RowKey> {
     fn builder_vortex_composite_runs(
         vortex_runs: Vec<VortexRun>,
         key_spec: CompositeKeySpec,
-        proj_cols: ColMask,
+        proj_cols: ColumnSelection,
         duplicate_key_policy: DuplicateKeyPolicy,
         scheduler: Arc<IoScheduler>,
     ) -> VortexResult<MergeBuilder<RowKey>> {

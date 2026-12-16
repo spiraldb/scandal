@@ -40,7 +40,7 @@ mod tests {
 
     use crate::io::{IoLimits, IoScheduler};
     use crate::plan::{
-        AggRequest, BoundExpression, FieldId, FieldPath, IoCx, ZoneBounds, ZoneSelection,
+        AggRequest, BoundExpression, FieldOrdinal, FieldPath, IoContext, ZoneBounds, ZoneSelection,
         ZoneSource,
     };
 
@@ -68,7 +68,7 @@ mod tests {
             _input: &BoundExpression,
             agg: &AggregateFnRef,
             stat_dtype: &DType,
-            _io: &mut IoCx<'_>,
+            _io: &mut IoContext<'_>,
         ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
             let bounds = self.zone_bounds();
             let res =
@@ -80,7 +80,7 @@ mod tests {
             &self,
             _req: &AggRequest,
             selected: &ZoneSelection,
-            _io: &mut IoCx<'_>,
+            _io: &mut IoContext<'_>,
         ) -> BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
             ready(Ok(vec![None; selected.selected_count()])).boxed()
         }
@@ -97,7 +97,7 @@ mod tests {
         let sched = Arc::new(IoScheduler::new(IoLimits::default(), None));
         let scope = sched.scope();
         let mut sess = scope.session();
-        let mut node_io = IoCx::new(&scope, &mut sess);
+        let mut node_io = IoContext::new(&scope, &mut sess);
         let mut exec_ctx = ExecutionCtx::new(EvidenceEvaluator::default_session().clone());
         let bounds = ev.zone_bounds();
         EvidenceEvaluator::eval_proof_now(proof, &ev, &bounds, &mut node_io, &mut exec_ctx)
@@ -326,7 +326,7 @@ mod tests {
         );
         assert_eq!(
             DictPushdownCompiler::check_with_nullability(&or_lit, false),
-            DictPushdownEligibility::Eligible(FieldId(0))
+            DictPushdownEligibility::Eligible(FieldOrdinal(0))
         );
         assert_eq!(
             DictPushdownCompiler::check_path_with_nullability(&or_lit, false),
@@ -357,30 +357,38 @@ mod tests {
         );
         let min_req = AggRequest::top_field(
             &root_dt,
-            FieldId(3),
+            FieldOrdinal(3),
             Min.bind(NumericalAggregateOpts::default()),
         )
         .expect("min req");
         let max_req = AggRequest::top_field(
             &root_dt,
-            FieldId(3),
+            FieldOrdinal(3),
             Max.bind(NumericalAggregateOpts::default()),
         )
         .expect("max req");
         let program_extremal =
             ScanProgram::compile_aggregates(None, vec![min_req.clone(), max_req]);
-        assert!(program_extremal.masks.total_cols.contains(FieldId(3)));
-        assert_eq!(program_extremal.extremal_self_prune_col, Some(FieldId(3)));
+        assert!(
+            program_extremal
+                .masks
+                .total_cols
+                .may_contain(FieldOrdinal(3))
+        );
+        assert_eq!(
+            program_extremal.extremal_self_prune_col,
+            Some(FieldOrdinal(3))
+        );
 
         let sum_req = AggRequest::top_field(
             &root_dt,
-            FieldId(4),
+            FieldOrdinal(4),
             SumV2.bind(NumericalAggregateOpts::default()),
         )
         .expect("sum req");
         let program_mixed = ScanProgram::compile_aggregates(None, vec![min_req, sum_req]);
-        assert!(program_mixed.masks.total_cols.contains(FieldId(3)));
-        assert!(program_mixed.masks.total_cols.contains(FieldId(4)));
+        assert!(program_mixed.masks.total_cols.may_contain(FieldOrdinal(3)));
+        assert!(program_mixed.masks.total_cols.may_contain(FieldOrdinal(4)));
         assert_eq!(program_mixed.extremal_self_prune_col, None);
     }
 
@@ -440,7 +448,7 @@ mod tests {
         let program = ScanProgram::compile(
             &root_dt,
             Some(q19_filter.clone()),
-            crate::plan::ColMask::from_indices(vec![FieldId(3)]),
+            crate::plan::ColumnSelection::from_indices(vec![FieldOrdinal(3)]),
         )?;
 
         assert_eq!(
@@ -450,18 +458,18 @@ mod tests {
         );
         assert_eq!(
             program.conjuncts[0].dict_pushdown(),
-            DictPushdownEligibility::Eligible(FieldId(0)),
-            "l_shipinstruct = 'DELIVER IN PERSON' must be DictPushdownEligibility::Eligible(FieldId(0))"
+            DictPushdownEligibility::Eligible(FieldOrdinal(0)),
+            "l_shipinstruct = 'DELIVER IN PERSON' must be DictPushdownEligibility::Eligible(FieldOrdinal(0))"
         );
         assert_eq!(
             program.conjuncts[1].dict_pushdown(),
-            DictPushdownEligibility::Eligible(FieldId(1)),
-            "l_shipmode IN ('AIR', 'REG AIR') must be DictPushdownEligibility::Eligible(FieldId(1))"
+            DictPushdownEligibility::Eligible(FieldOrdinal(1)),
+            "l_shipmode IN ('AIR', 'REG AIR') must be DictPushdownEligibility::Eligible(FieldOrdinal(1))"
         );
         assert_eq!(
             program.conjuncts[2].filter_cols,
-            crate::plan::ColMask::from_indices(vec![FieldId(2)]),
-            "Residual OR must reference ONLY l_quantity (FieldId(2))"
+            crate::plan::ColumnSelection::from_indices(vec![FieldOrdinal(2)]),
+            "Residual OR must reference ONLY l_quantity (FieldOrdinal(2))"
         );
         assert!(program.conjuncts[2].single_col_expr.is_some());
 

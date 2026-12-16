@@ -42,10 +42,11 @@ use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
 use scandal::plan::Emit;
 use scandal::plan::{
-    Arity, BoundExpression, ChildName, ColMask, DecodeCx, EvidenceCost, ExecutionArgs, FieldId,
-    FieldMask, FieldMaskOps, FieldSource, IndexEvidence, IoCx, LeafNode, NumericOperator, Plan,
-    ReadBuffers, RowSet, ScalarFnExecutionResult, ScalarFnExprExt, ScalarFnId, ScalarFnVTable,
-    SecondaryIndex, ZoneBounds, and, col, gt, lit, not_eq, numeric, pack,
+    Arity, BoundExpression, ChildName, ColumnSelection, DecodeContext, EvidenceCost, ExecutionArgs,
+    FieldMask, FieldMaskOps, FieldOrdinal, FieldSource, IndexEvidence, IoContext, LeafNode,
+    NumericOperator, Plan, ReadBuffers, RowSet, ScalarFnExecutionResult, ScalarFnExprExt,
+    ScalarFnId, ScalarFnVTable, SecondaryIndex, ZoneBounds, and, col, gt, lit, not_eq, numeric,
+    pack,
 };
 use vortex_array::AnyColumnar;
 use vortex_array::arrays::bool::BoolArrayExt;
@@ -263,7 +264,7 @@ impl LeafNode for IoBackedLeaf {
         &self,
         rows: &RowSet,
         _buffers: &ReadBuffers,
-        _eval: &mut DecodeCx<'_>,
+        _eval: &mut DecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         self.decodes.fetch_add(1, Ordering::Relaxed);
         let n = u64::try_from(self.array.len()).unwrap_or(0);
@@ -284,7 +285,7 @@ struct VecTable {
 }
 
 impl FieldSource for VecTable {
-    fn resident_field_plan(&self, field: FieldId) -> Option<Arc<Plan>> {
+    fn resident_field_plan(&self, field: FieldOrdinal) -> Option<Arc<Plan>> {
         self.cols.get(field.0).cloned()
     }
 
@@ -546,7 +547,7 @@ impl SecondaryIndex for MockSecondaryIndex {
         &self,
         _predicate: &BoundExpression,
         _row_span: Range<u64>,
-        _io: &mut IoCx<'_>,
+        _io: &mut IoContext<'_>,
     ) -> BoxFuture<'_, VortexResult<IndexEvidence>> {
         self.probe_calls.fetch_add(1, Ordering::Relaxed);
         let resp = self.response.clone();
@@ -581,7 +582,7 @@ fn run_indexed_scan_case(
     let request = ScanRequest::project_columns(
         &schema_dt,
         Some(pred),
-        ColMask::from_indices(vec![FieldId(1)]),
+        ColumnSelection::from_indices(vec![FieldOrdinal(1)]),
     )?;
 
     let sched = Arc::new(IoScheduler::new(limits, None));
@@ -830,7 +831,7 @@ impl scandal::plan::DeleteSource for AsyncIoDeleteSource {
     fn fetch_deleted<'a>(
         &'a self,
         surviving: &'a RowSet,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<RowSet>> {
         let out = surviving.intersect(&self.deleted);
         let target = ReadTarget::new(self.object, ByteRead::range(0, 64));
@@ -852,7 +853,7 @@ impl scandal::plan::DeleteSource for FailingDeleteSource {
     fn fetch_deleted<'a>(
         &'a self,
         _surviving: &'a RowSet,
-        _io: &'a mut IoCx<'_>,
+        _io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<RowSet>> {
         Box::pin(async { vortex_bail!("Simulated Puffin DV corrupt footer error") })
     }
@@ -865,7 +866,7 @@ impl scandal::plan::DeleteSource for ZeroIoPendingDeleteSource {
     fn fetch_deleted<'a>(
         &'a self,
         _surviving: &'a RowSet,
-        _io: &'a mut IoCx<'_>,
+        _io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<RowSet>> {
         Box::pin(futures::future::pending())
     }
@@ -890,7 +891,7 @@ impl scandal::plan::AsyncLeafNode for AsyncStructLeaf {
         &'a self,
         rows: &'a RowSet,
         _masks: &'a [FieldMask],
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<ArrayRef>> {
         let rows = rows.clone();
         let arr = self.array.clone();
@@ -982,7 +983,7 @@ fn multi_child_concat_bare_leaf_and_async_leaf_never_skip_filter_conjuncts() -> 
     let request_concat = ScanRequest::project_columns(
         &struct_dt,
         Some(pred_concat),
-        ColMask::from_indices(vec![FieldId(1)]),
+        ColumnSelection::from_indices(vec![FieldOrdinal(1)]),
     )?;
     let scan_concat = Scan::open_with_scheduler(
         wrapped_concat,
@@ -1044,7 +1045,7 @@ fn multi_child_concat_bare_leaf_and_async_leaf_never_skip_filter_conjuncts() -> 
     let request_bare_st = ScanRequest::project_columns(
         &struct_dt,
         Some(pred_bare_st),
-        ColMask::from_indices(vec![FieldId(0)]),
+        ColumnSelection::from_indices(vec![FieldOrdinal(0)]),
     )?;
     let scan_bare_st = Scan::open_with_scheduler(
         bare_struct_leaf,
@@ -1095,7 +1096,7 @@ fn multi_child_concat_bare_leaf_and_async_leaf_never_skip_filter_conjuncts() -> 
     let request_async_leaf = ScanRequest::project_columns(
         &struct_dt,
         Some(pred_async_leaf),
-        ColMask::from_indices(vec![FieldId(1)]),
+        ColumnSelection::from_indices(vec![FieldOrdinal(1)]),
     )?;
     let scan_async_leaf = Scan::open_with_scheduler(
         async_leaf_plan,
@@ -1344,7 +1345,7 @@ fn packed_root_survives_the_last_filter_for_a_different_projected_field() -> Vor
     let request = ScanRequest::project_columns(
         array.dtype(),
         Some(filter),
-        ColMask::from_indices(vec![FieldId(1)]),
+        ColumnSelection::from_indices(vec![FieldOrdinal(1)]),
     )?;
     let (plan, _, decodes) = IoBackedLeaf::new(object, 0..64, array);
     let scan =

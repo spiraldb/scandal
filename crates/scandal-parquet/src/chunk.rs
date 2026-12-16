@@ -35,8 +35,9 @@ use scandal::cache::PlanCacheIdentity;
 use scandal::io::{FetchPriority, IoIntent, IoRequest, ObjectId, ObjectIdentity, ReadBatchBuilder};
 use scandal::kernel::{CompressedProbe, NullsOrder, SortOrder, SortedNullSpan, ZoneGallop};
 use scandal::plan::{
-    ColMask, DecodeCx, FieldId, FieldMask, FieldMaskOps, FieldSource, KeySlice, LeafNode, Plan,
-    ReadBuffers, ReadPreview, RowSet, SeekGranularity, ShareId, SplitAdvice, SplitCost,
+    ColumnSelection, DecodeContext, FieldMask, FieldMaskOps, FieldOrdinal, FieldSource, KeySlice,
+    LeafNode, Plan, ReadBuffers, ReadPreview, RowSet, SeekGranularity, ShareId, SplitAdvice,
+    SplitCost,
 };
 
 use super::metadata::{ParquetRangeSlicer, ParquetSchemaMap, arrow_field_to_vortex_dtype, pq_err};
@@ -332,7 +333,7 @@ impl LeafNode for ParquetColumnChunk {
         &self,
         rows: &RowSet,
         bufs: &ReadBuffers,
-        _cx: &mut DecodeCx<'_>,
+        _cx: &mut DecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         let needed = self.planned_ranges(rows)?;
         let slices = slice_range_pairs_from_read_buffers(self.object_id, &needed, bufs)?;
@@ -765,7 +766,7 @@ impl LeafNode for ParquetDictValuesLeaf {
         &self,
         _rows: &RowSet,
         bufs: &ReadBuffers,
-        cx: &mut DecodeCx<'_>,
+        cx: &mut DecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         if let Some(cached) = self.cached_values.get() {
             let _ = cx
@@ -947,7 +948,7 @@ impl LeafNode for ParquetDictCodesLeaf {
         &self,
         rows: &RowSet,
         bufs: &ReadBuffers,
-        _cx: &mut DecodeCx<'_>,
+        _cx: &mut DecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         let needed = self.planned_ranges(rows)?;
         let slices = slice_range_pairs_from_read_buffers(self.object_id, &needed, bufs)?;
@@ -1094,8 +1095,8 @@ pub struct ParquetRowGroupShared {
 }
 
 enum DictionaryPolicy {
-    Only(ColMask),
-    PreferCompact(ColMask),
+    Only(ColumnSelection),
+    PreferCompact(ColumnSelection),
 }
 
 /// Lazy $O(K)$ `FieldSource` over a Parquet RowGroup (or page-aligned window `[start..end)`).
@@ -1104,7 +1105,7 @@ enum DictionaryPolicy {
 pub struct ParquetRowGroupFieldSource {
     shared: Arc<ParquetRowGroupShared>,
     window_range: Range<u64>,
-    sorted_key_col: Option<FieldId>,
+    sorted_key_col: Option<FieldOrdinal>,
     dictionary_policy: DictionaryPolicy,
     zone_source: Option<Arc<crate::stats::ParquetZoneSource>>,
     cached_fields: RwLock<FxHashMap<usize, Arc<Plan>>>,
@@ -1128,7 +1129,7 @@ impl ParquetRowGroupFieldSource {
             shared,
             window_range,
             sorted_key_col: None,
-            dictionary_policy: DictionaryPolicy::Only(ColMask::all()),
+            dictionary_policy: DictionaryPolicy::Only(ColumnSelection::all()),
             zone_source: None,
             cached_fields: RwLock::new(FxHashMap::default()),
         }
@@ -1137,7 +1138,7 @@ impl ParquetRowGroupFieldSource {
     /// Marks `key_col` as a sorted `SortedProbe` probe key so it lowers directly to
     /// [`ParquetColumnChunk`] (`LeafNode::probe_sorted`) even when 100% dictionary-encoded.
     #[must_use]
-    pub const fn with_sorted_key_col(mut self, key_col: Option<FieldId>) -> Self {
+    pub const fn with_sorted_key_col(mut self, key_col: Option<FieldOrdinal>) -> Self {
         self.sorted_key_col = key_col;
         self
     }
@@ -1145,12 +1146,12 @@ impl ParquetRowGroupFieldSource {
     /// Restrict dictionary lowering to the given columns. Without a mask,
     /// standalone plans retain all eligible dictionaries.
     #[must_use]
-    pub fn with_dict_pushdown_cols(mut self, cols: Option<ColMask>) -> Self {
-        self.dictionary_policy = DictionaryPolicy::Only(cols.unwrap_or_else(ColMask::all));
+    pub fn with_dict_pushdown_cols(mut self, cols: Option<ColumnSelection>) -> Self {
+        self.dictionary_policy = DictionaryPolicy::Only(cols.unwrap_or_else(ColumnSelection::all));
         self
     }
 
-    pub(crate) fn with_dictionary_hints(mut self, hints: Option<ColMask>) -> Self {
+    pub(crate) fn with_dictionary_hints(mut self, hints: Option<ColumnSelection>) -> Self {
         if let Some(hints) = hints {
             self.dictionary_policy = DictionaryPolicy::PreferCompact(hints);
         }
@@ -1165,20 +1166,20 @@ impl ParquetRowGroupFieldSource {
         self
     }
 
-    fn get_or_lower_field(&self, field_id: FieldId) -> VortexResult<Arc<Plan>> {
-        if let Some(existing) = self.cached_fields.read().get(&field_id.0) {
+    fn get_or_lower_field(&self, field_ordinal: FieldOrdinal) -> VortexResult<Arc<Plan>> {
+        if let Some(existing) = self.cached_fields.read().get(&field_ordinal.0) {
             return Ok(Arc::clone(existing));
         }
-        let mut lowered = self.lower_single_field(field_id)?;
+        let mut lowered = self.lower_single_field(field_ordinal)?;
         if let Some(ref zones) = self.zone_source
             && let Some(column) =
-                crate::stats::ParquetColumnZoneSource::new(Arc::clone(zones), field_id)
+                crate::stats::ParquetColumnZoneSource::new(Arc::clone(zones), field_ordinal)
         {
             lowered = Arc::new(Plan::zoned(lowered, Arc::new(column)));
         }
         let mut guard = self.cached_fields.write();
         let entry = guard
-            .entry(field_id.0)
+            .entry(field_ordinal.0)
             .or_insert_with(|| Arc::clone(&lowered));
         Ok(Arc::clone(entry))
     }
@@ -1200,14 +1201,18 @@ impl ParquetRowGroupFieldSource {
                 || chunk.statistics().and_then(|s| s.null_count_opt()) == Some(0))
     }
 
-    fn lower_single_field(&self, field_id: FieldId) -> VortexResult<Arc<Plan>> {
-        let root_idx = field_id.0;
-        let leaf_range = self.shared.schema_map.leaf_range(field_id).ok_or_else(|| {
-            vortex_err!(
-                "Parquet FieldId({root_idx}) out of bounds (num_roots = {})",
-                self.shared.schema_map.num_roots()
-            )
-        })?;
+    fn lower_single_field(&self, field_ordinal: FieldOrdinal) -> VortexResult<Arc<Plan>> {
+        let root_idx = field_ordinal.0;
+        let leaf_range = self
+            .shared
+            .schema_map
+            .leaf_range(field_ordinal)
+            .ok_or_else(|| {
+                vortex_err!(
+                    "Parquet FieldOrdinal({root_idx}) out of bounds (num_roots = {})",
+                    self.shared.schema_map.num_roots()
+                )
+            })?;
         let arrow_field = self
             .shared
             .schema_map
@@ -1246,11 +1251,11 @@ impl ParquetRowGroupFieldSource {
                     == PhysicalType::FIXED_LEN_BYTE_ARRAY
                     && matches!(field_dtype, DType::Binary(_));
                 let allow_plan_dict = match &self.dictionary_policy {
-                    DictionaryPolicy::Only(mask) => mask.contains(field_id),
+                    DictionaryPolicy::Only(mask) => mask.may_contain(field_ordinal),
                     DictionaryPolicy::PreferCompact(hints) => {
                         // With no usable offset index, codes require the entire chunk,
                         // duplicating the values read. Only explicit hints justify that.
-                        hints.contains(field_id)
+                        hints.may_contain(field_ordinal)
                             || (page_locations
                                 .as_ref()
                                 .and_then(|pages| pages.first())
@@ -1258,7 +1263,7 @@ impl ParquetRowGroupFieldSource {
                                 && self.compact_projection(col_meta, &field_dtype))
                     }
                 };
-                if self.sorted_key_col != Some(field_id)
+                if self.sorted_key_col != Some(field_ordinal)
                     && !is_plain_fixed_binary
                     && is_all_dictionary_encoded(col_meta)
                     && self.shared.rg_rows > 0
@@ -1308,21 +1313,21 @@ impl ParquetRowGroupFieldSource {
         }
 
         // Genuinely nested / repeated / `Variant` columns (`List`, `Struct`, `FixedSizeList`, `Variant`) -> `ShreddedPack`.
-        let pack = self.build_shredded_pack(field_id, leaf_range, arrow_field, field_dtype);
+        let pack = self.build_shredded_pack(field_ordinal, leaf_range, arrow_field, field_dtype);
         Ok(Arc::new(Plan::Leaf(Arc::new(pack))))
     }
 
     fn lower_projected_subfield(
         &self,
-        field_id: FieldId,
+        field_ordinal: FieldOrdinal,
         sub_masks: &[scandal::plan::FieldMask],
     ) -> VortexResult<Arc<Plan>> {
         if sub_masks.iter().any(scandal::plan::FieldMask::matches_all) {
-            return self.get_or_lower_field(field_id);
+            return self.get_or_lower_field(field_ordinal);
         }
-        let root_idx = field_id.0;
-        let Some(leaf_range) = self.shared.schema_map.leaf_range(field_id) else {
-            return self.get_or_lower_field(field_id);
+        let root_idx = field_ordinal.0;
+        let Some(leaf_range) = self.shared.schema_map.leaf_range(field_ordinal) else {
+            return self.get_or_lower_field(field_ordinal);
         };
         let Some(arrow_field) = self
             .shared
@@ -1332,7 +1337,7 @@ impl ParquetRowGroupFieldSource {
             .get(root_idx)
             .cloned()
         else {
-            return self.get_or_lower_field(field_id);
+            return self.get_or_lower_field(field_ordinal);
         };
         let field_dtype = match self.shared.schema_map.vortex_dtype() {
             DType::Struct(sf, _) => sf
@@ -1344,16 +1349,16 @@ impl ParquetRowGroupFieldSource {
             let parquet_schema = self.shared.metadata.file_metadata().schema_descr();
             let col_descr = parquet_schema.column(leaf_range.start);
             if ParquetPageDecoder::supports_flat_column(&col_descr, &field_dtype) {
-                return self.get_or_lower_field(field_id);
+                return self.get_or_lower_field(field_ordinal);
             }
         }
-        let pack = self.build_shredded_pack(field_id, leaf_range, arrow_field, field_dtype);
+        let pack = self.build_shredded_pack(field_ordinal, leaf_range, arrow_field, field_dtype);
         pack.into_projected_leaf(sub_masks)
     }
 
     fn build_shredded_pack(
         &self,
-        field_id: FieldId,
+        field_ordinal: FieldOrdinal,
         leaf_range: Range<usize>,
         arrow_field: Arc<arrow_schema::Field>,
         field_dtype: DType,
@@ -1364,7 +1369,7 @@ impl ParquetRowGroupFieldSource {
             self.shared.row_group_idx,
             self.shared.rg_rows,
             self.window_range.clone(),
-            field_id,
+            field_ordinal,
             leaf_range,
             self.shared.arrow_meta.clone(),
             arrow_field,
@@ -1436,7 +1441,7 @@ impl ParquetRowGroupFieldSource {
     }
 
     /// Helper constructs projected `StructFields` when needed.
-    pub fn projected_dtype(&self, cols: &ColMask) -> VortexResult<DType> {
+    pub fn projected_dtype(&self, cols: &ColumnSelection) -> VortexResult<DType> {
         let DType::Struct(sf, nullability) = self.shared.schema_map.vortex_dtype() else {
             return Ok(self.shared.schema_map.vortex_dtype().clone());
         };
@@ -1449,10 +1454,10 @@ impl ParquetRowGroupFieldSource {
             let name = sf
                 .field_name(id.0)
                 .cloned()
-                .ok_or_else(|| vortex_err!("FieldId({}) out of bounds", id.0))?;
+                .ok_or_else(|| vortex_err!("FieldOrdinal({}) out of bounds", id.0))?;
             let dt = sf
                 .field_by_index(id.0)
-                .ok_or_else(|| vortex_err!("FieldId({}) out of bounds", id.0))?;
+                .ok_or_else(|| vortex_err!("FieldOrdinal({}) out of bounds", id.0))?;
             names.push(name);
             types.push(dt);
         }
@@ -1478,7 +1483,12 @@ impl FieldSource for ParquetRowGroupFieldSource {
         Some(Arc::new(column))
     }
 
-    fn preview_reads(&self, field: FieldId, row_count: u64, rows: &RowSet) -> Option<ReadPreview> {
+    fn preview_reads(
+        &self,
+        field: FieldOrdinal,
+        row_count: u64,
+        rows: &RowSet,
+    ) -> Option<ReadPreview> {
         let shared = &self.shared;
         let leaves = shared.schema_map.leaf_range(field)?;
         if leaves.len() != 1
@@ -1531,7 +1541,7 @@ impl FieldSource for ParquetRowGroupFieldSource {
         })
     }
 
-    fn resident_field_plan(&self, field: scandal::plan::FieldId) -> Option<Arc<Plan>> {
+    fn resident_field_plan(&self, field: scandal::plan::FieldOrdinal) -> Option<Arc<Plan>> {
         self.cached_fields.try_read()?.get(&field.0).cloned()
     }
 
@@ -1548,7 +1558,7 @@ impl FieldSource for ParquetRowGroupFieldSource {
             let n = self.shared.schema_map.num_roots();
             let mut out = Vec::with_capacity(n);
             for idx in 0..n {
-                out.push((idx, self.get_or_lower_field(FieldId(idx))?));
+                out.push((idx, self.get_or_lower_field(FieldOrdinal(idx))?));
             }
             return Ok(out);
         }
@@ -1561,7 +1571,7 @@ impl FieldSource for ParquetRowGroupFieldSource {
             if idx >= self.shared.schema_map.num_roots() {
                 continue;
             }
-            let fid = FieldId(idx);
+            let fid = FieldOrdinal(idx);
             let plan = if let Some(sf) = sf_opt
                 && let Some(fname) = sf.field_name(idx)
             {
@@ -1610,7 +1620,7 @@ impl FieldSource for ParquetRowGroupFieldSource {
         let schema_descr = self.shared.metadata.file_metadata().schema_descr();
         let mut candidates = Vec::new();
         for idx in indices {
-            let Some(leaves) = self.shared.schema_map.leaf_range(FieldId(idx)) else {
+            let Some(leaves) = self.shared.schema_map.leaf_range(FieldOrdinal(idx)) else {
                 continue;
             };
             for leaf_idx in leaves {

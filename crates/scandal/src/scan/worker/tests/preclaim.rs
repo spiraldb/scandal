@@ -110,7 +110,7 @@ impl ZoneSource for CountedZones {
         input: &'a BoundExpression,
         agg: &'a AggregateFnRef,
         dtype: &'a DType,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Option<ArrayRef>>> {
         self.stats.bind_zone_stat(input, agg, dtype, io)
     }
@@ -159,7 +159,7 @@ fn changed_retained_proof_skips_materialization_but_validates_seams() -> VortexR
         let request = ScanRequest::project_columns(
             &dtype,
             Some(predicate),
-            ColMask::from_indices(vec![FieldId(0)]),
+            ColumnSelection::from_indices(vec![FieldOrdinal(0)]),
         )?;
         let scan = Scan::builder(plan, request, ScanOrder::RowOrdered)?
             .with_options(ScanOptions::new().with_max_expansion_permits_per_scan(1))
@@ -230,7 +230,7 @@ fn reverse_update_rechecks_physical_spans_before_opening_uneven_children() -> Vo
         Some(predicate),
         Emit::Project(test_row_idx_expr().bind(&dtype)?),
     );
-    let scan = Scan::builder(plan, request, ScanOrder::Reverse)?
+    let scan = Scan::builder(plan, request, ScanOrder::ReverseRowOrdered)?
         .with_options(ScanOptions::new().with_max_expansion_permits_per_scan(1))
         .with_row_idx_offset(1000)
         .start();

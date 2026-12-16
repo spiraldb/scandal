@@ -6,7 +6,7 @@ use std::sync::Arc;
 use rustc_hash::FxHashMap;
 use scandal::format::{ExpandedFile, ExpansionRequest, SubtreeDemand};
 use scandal::io::ObjectId;
-use scandal::plan::{IoCx, Plan};
+use scandal::plan::{IoContext, Plan};
 use vortex_array::buffer::BufferHandle;
 use vortex_error::VortexResult;
 use vortex_file::Footer;
@@ -25,7 +25,7 @@ impl VortexFileNode {
         &self,
         object: ObjectId,
         request: &ExpansionRequest,
-        io: &mut IoCx<'_>,
+        io: &mut IoContext<'_>,
     ) -> VortexResult<ExpandedFile> {
         // Decoded statistics can alias a fetched segment. Share those
         // aliases across pruning and lowering, but never keep a host's
@@ -72,7 +72,7 @@ impl VortexLowerCx {
         preloaded: &FxHashMap<u32, BufferHandle>,
         demand: Arc<SubtreeDemand>,
         request: &ExpansionRequest,
-        io: &mut IoCx<'_>,
+        io: &mut IoContext<'_>,
     ) -> VortexResult<ExpandedFile> {
         let base_cx = self
             .with_target_morsel_rows(request.hints().target_morsel_rows)

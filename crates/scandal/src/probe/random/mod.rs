@@ -34,8 +34,8 @@ mod tests {
         ReadTarget,
     };
     use crate::plan::{
-        ColMask, DecodeCx, DeleteSource, FieldId, FieldMask, FieldSource, IoCx, LeafNode, Plan,
-        ReadBuffers, RowSet, ZoneBounds, ZoneSource,
+        ColumnSelection, DecodeContext, DeleteSource, FieldMask, FieldOrdinal, FieldSource,
+        IoContext, LeafNode, Plan, ReadBuffers, RowSet, ZoneBounds, ZoneSource,
     };
 
     use crate::probe::ProbeCache;
@@ -63,7 +63,7 @@ mod tests {
             &self,
             rows: &RowSet,
             _bufs: &ReadBuffers,
-            _cx: &mut DecodeCx<'_>,
+            _cx: &mut DecodeContext<'_>,
         ) -> VortexResult<ArrayRef> {
             let mut out = Vec::new();
             for r in rows.to_runs_vec() {
@@ -132,7 +132,7 @@ mod tests {
         fn fetch_deleted(
             &self,
             _surviving: &RowSet,
-            _io: &mut IoCx<'_>,
+            _io: &mut IoContext<'_>,
         ) -> BoxFuture<'_, VortexResult<RowSet>> {
             self.fetch_calls.fetch_add(1, Ordering::SeqCst);
             Box::pin(async {
@@ -151,7 +151,7 @@ mod tests {
         fn fetch_deleted(
             &self,
             surviving: &RowSet,
-            _io: &mut IoCx<'_>,
+            _io: &mut IoContext<'_>,
         ) -> BoxFuture<'_, VortexResult<RowSet>> {
             self.fetch_calls.fetch_add(1, Ordering::SeqCst);
             let out = surviving.intersect(&self.deleted);
@@ -166,7 +166,7 @@ mod tests {
         fn fetch_deleted<'a>(
             &'a self,
             _surviving: &'a RowSet,
-            io: &'a mut IoCx<'_>,
+            io: &'a mut IoContext<'_>,
         ) -> BoxFuture<'a, VortexResult<RowSet>> {
             Box::pin(async move {
                 io.fetch([self.0]).await?;
@@ -216,7 +216,7 @@ mod tests {
                     ))),
                 }),
             ],
-            ColMask::all(),
+            ColumnSelection::all(),
             None,
             Arc::clone(&scheduler),
             ProbeCache::for_scheduler(&scheduler),
@@ -323,7 +323,7 @@ mod tests {
             Arc::new(ProbeZones(ZoneBounds::Ragged(Arc::from([0..2, 3..4])))),
         ));
         let mut probe = RandomProbe::builder_default(plan)
-            .with_key_schema(KeySchema::single(FieldId(0)))
+            .with_key_schema(KeySchema::single(FieldOrdinal(0)))
             .start();
         // Discover the second chunk first. A key wave must fill the gap
         // without displacing that chunk's local evidence.
@@ -431,7 +431,7 @@ mod tests {
         });
 
         let mut key_probe = RandomProbe::builder_default(outer_del)
-            .with_key_schema(KeySchema::single(FieldId(0)))
+            .with_key_schema(KeySchema::single(FieldOrdinal(0)))
             .start();
         key_probe
             .push_input(RandomProbeWave::from_scalar_keys([

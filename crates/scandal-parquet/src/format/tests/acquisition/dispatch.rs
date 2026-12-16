@@ -11,7 +11,7 @@ use scandal::kernel::ObjectLatencyProfile;
 use scandal::operator::scan::{
     EvidencePolicy, Scan, ScanOptions, ScanOrder, ScanRequest, ScanWorkerProgress,
 };
-use scandal::plan::{ColMask, FieldId, LazyNode, Plan, bound};
+use scandal::plan::{ColumnSelection, FieldOrdinal, LazyNode, Plan, bound};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use super::{PROBE, cold_file, write_keys};
@@ -34,7 +34,7 @@ fn cancelled_bloom_decode_cannot_publish_a_probe_or_unlock_pages() -> VortexResu
     let request = ScanRequest::project_columns(
         file.dtype(),
         Some(filter),
-        ColMask::from_indices(vec![FieldId(1)]),
+        ColumnSelection::from_indices(vec![FieldOrdinal(1)]),
     )?;
     let counters = Arc::new(IndexProbeCounters::default());
     let scan = Scan::builder_with_scheduler(

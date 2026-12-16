@@ -17,7 +17,7 @@ use scandal::kernel::{CompressedProbe, ProbeKey, SortOrder, ZoneGallop, ZoneKeyS
 use scandal::operator::probe::ProbeCache;
 use scandal::operator::probe::{RandomProbe, RandomProbeBuilder};
 use scandal::operator::probe::{SortedProbe, SortedProbeBuilder, SortedProbeOrderMode};
-use scandal::plan::{ColMask, FieldId, KeySlice, LeafNode, Plan, ReadBuffers, RowSet};
+use scandal::plan::{ColumnSelection, FieldOrdinal, KeySlice, LeafNode, Plan, ReadBuffers, RowSet};
 
 use crate::DuckDbSession;
 use crate::catalog::{DuckDbSegmentDesc, DuckDbStatsVecExt, DuckDbTableMeta};
@@ -54,7 +54,7 @@ impl DuckDbTableMeta {
     pub fn sorted_probe_zones<K: ProbeKey>(
         &self,
         store: &MetadataBlockStore,
-        key_col: FieldId,
+        key_col: FieldOrdinal,
         order: SortOrder,
     ) -> VortexResult<Vec<(Range<u64>, ZoneKeySpan<K>)>> {
         vortex_ensure!(
@@ -64,7 +64,7 @@ impl DuckDbTableMeta {
         );
         let col_def = self.columns.get(key_col.0).ok_or_else(|| {
             vortex_err!(
-                "SortedProbe key FieldId({}) out of bounds for table {:?}",
+                "SortedProbe key FieldOrdinal({}) out of bounds for table {:?}",
                 key_col.0,
                 self.table_name
             )
@@ -152,7 +152,7 @@ impl DuckDbDatabase {
     pub fn sorted_probe_zones<K: ProbeKey>(
         &self,
         table_name: &str,
-        key_col: FieldId,
+        key_col: FieldOrdinal,
         order: SortOrder,
     ) -> VortexResult<Vec<(Range<u64>, ZoneKeySpan<K>)>> {
         let tbl = self
@@ -169,8 +169,8 @@ impl DuckDbDatabase {
     pub fn sorted_probe_builder<K: ProbeKey>(
         &self,
         table_name: &str,
-        key_col: FieldId,
-        proj_cols: ColMask,
+        key_col: FieldOrdinal,
+        proj_cols: ColumnSelection,
         order: SortOrder,
         order_mode: SortedProbeOrderMode,
         scheduler: Arc<IoScheduler>,
@@ -197,7 +197,7 @@ impl DuckDbDatabase {
     pub fn open_random_probe(
         &self,
         table_name: &str,
-        proj_cols: ColMask,
+        proj_cols: ColumnSelection,
         scheduler: Arc<IoScheduler>,
     ) -> VortexResult<RandomProbe> {
         let cache = ProbeCache::for_scheduler(&scheduler);
@@ -210,7 +210,7 @@ impl DuckDbDatabase {
     pub fn random_probe_builder_with_cache(
         &self,
         table_name: &str,
-        proj_cols: ColMask,
+        proj_cols: ColumnSelection,
         scheduler: Arc<IoScheduler>,
         cache: ProbeCache,
     ) -> VortexResult<RandomProbeBuilder> {
@@ -230,7 +230,7 @@ pub trait DuckDbRandomProbeExt: Sized {
     fn open_duckdb(
         db: &DuckDbDatabase,
         table_name: &str,
-        proj_cols: ColMask,
+        proj_cols: ColumnSelection,
         scheduler: Arc<IoScheduler>,
     ) -> VortexResult<Self>;
 
@@ -238,7 +238,7 @@ pub trait DuckDbRandomProbeExt: Sized {
     fn open_duckdb_with_cache(
         db: &DuckDbDatabase,
         table_name: &str,
-        proj_cols: ColMask,
+        proj_cols: ColumnSelection,
         scheduler: Arc<IoScheduler>,
         cache: ProbeCache,
     ) -> VortexResult<Self>;
@@ -248,7 +248,7 @@ impl DuckDbRandomProbeExt for RandomProbe {
     fn open_duckdb(
         db: &DuckDbDatabase,
         table_name: &str,
-        proj_cols: ColMask,
+        proj_cols: ColumnSelection,
         scheduler: Arc<IoScheduler>,
     ) -> VortexResult<Self> {
         db.open_random_probe(table_name, proj_cols, scheduler)
@@ -257,7 +257,7 @@ impl DuckDbRandomProbeExt for RandomProbe {
     fn open_duckdb_with_cache(
         db: &DuckDbDatabase,
         table_name: &str,
-        proj_cols: ColMask,
+        proj_cols: ColumnSelection,
         scheduler: Arc<IoScheduler>,
         cache: ProbeCache,
     ) -> VortexResult<Self> {

@@ -26,7 +26,7 @@ use scandal::compile::ZoneStats;
 use scandal::format::SubtreeDemand;
 use scandal::io::ObjectId;
 use scandal::morsel::CanonicalSlots;
-use scandal::plan::{FieldId, FieldMask, PinnedArcKey, Plan, ShareId};
+use scandal::plan::{FieldMask, FieldOrdinal, PinnedArcKey, Plan, ShareId};
 
 use super::leaf::FlatLowerer;
 use super::list_pack::{ListLowerer, ListViewLowerer};
@@ -489,7 +489,7 @@ type CachedSlotEntry = (LayoutRef, Option<LayoutRef>);
 type CachedChunkOffsetsEntry = (LayoutRef, Arc<[u64]>);
 type CachedMorselWindowsEntry = (
     LayoutRef,
-    Option<Box<[FieldId]>>,
+    Option<Box<[FieldOrdinal]>>,
     Option<Box<[FieldMask]>>,
     Arc<[Range<u64>]>,
 );
@@ -656,9 +656,9 @@ impl DecodedZoneStatsCache {
     }
 }
 
-type MorselWindowsKey = (usize, Option<u64>, Option<u64>, u64, u64, Vec<FieldId>);
+type MorselWindowsKey = (usize, Option<u64>, Option<u64>, u64, u64, Vec<FieldOrdinal>);
 
-fn hash_split_cols_key(split_cols: Option<&[FieldId]>) -> u64 {
+fn hash_split_cols_key(split_cols: Option<&[FieldOrdinal]>) -> u64 {
     use std::hash::{Hash, Hasher};
     let Some(cols) = split_cols else {
         return 0;
@@ -830,7 +830,7 @@ impl VortexSharedState {
     pub fn get_or_try_natural_windows<F>(
         &self,
         layout: &LayoutRef,
-        split_cols: Option<&[FieldId]>,
+        split_cols: Option<&[FieldOrdinal]>,
         compute: F,
     ) -> VortexResult<Arc<[Range<u64>]>>
     where
@@ -843,7 +843,7 @@ impl VortexSharedState {
     pub fn get_or_try_natural_windows_with_masks<F>(
         &self,
         layout: &LayoutRef,
-        split_cols: Option<&[FieldId]>,
+        split_cols: Option<&[FieldOrdinal]>,
         field_masks: Option<&[FieldMask]>,
         compute: F,
     ) -> VortexResult<Arc<[Range<u64>]>>
@@ -858,7 +858,7 @@ impl VortexSharedState {
     pub(crate) fn get_or_try_morsel_windows<F>(
         &self,
         layout: &LayoutRef,
-        split_cols: Option<&[FieldId]>,
+        split_cols: Option<&[FieldOrdinal]>,
         demand: &SplitDemand<'_>,
         target: Option<u64>,
         compute: F,
@@ -1142,7 +1142,7 @@ pub struct VortexLowerCx {
     is_partitioned_struct: bool,
     is_exhaustive_morsel_split: bool,
     skip_zone_evidence: bool,
-    split_cols: Option<Arc<[FieldId]>>,
+    split_cols: Option<Arc<[FieldOrdinal]>>,
     demand: Option<Arc<SubtreeDemand>>,
     object_identity: Option<scandal::io::ObjectIdentity>,
     shared_state: Arc<VortexSharedState>,
@@ -1230,14 +1230,14 @@ impl VortexLowerCx {
     /// Configures the top-level columns whose chunk boundaries drive `StructLowerer` partitioning
     /// (typically derived from the layout demand).
     #[must_use]
-    pub fn with_split_cols(mut self, cols: Option<Arc<[FieldId]>>) -> Self {
+    pub fn with_split_cols(mut self, cols: Option<Arc<[FieldOrdinal]>>) -> Self {
         self.split_cols = cols;
         self
     }
 
     /// Returns the optional explicit column list used for chunk-boundary discovery.
     #[must_use]
-    pub fn split_cols(&self) -> Option<&[FieldId]> {
+    pub fn split_cols(&self) -> Option<&[FieldOrdinal]> {
         self.split_cols.as_deref()
     }
 

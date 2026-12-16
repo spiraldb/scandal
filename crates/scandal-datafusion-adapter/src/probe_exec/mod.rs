@@ -34,7 +34,7 @@ use parking_lot::Mutex;
 
 use scandal::kernel::{ProbeKey, SortDirection, SortOrder, ZoneKeySpan};
 use scandal::operator::probe::{MatchMode, SortedProbe, SortedProbeProgress, SortedProbeStats};
-use scandal::plan::{ColMask, FieldId};
+use scandal::plan::{ColumnSelection, FieldOrdinal};
 
 use scandal_tokio::IoPumpMetrics;
 use vortex_array::VortexSessionExecute;
@@ -171,7 +171,7 @@ struct ProbeBuild {
     key_expr: Arc<dyn PhysicalExpr>,
     probe_source: Arc<ScandalExec>,
     native_probe: OnceLock<Arc<ScandalExec>>,
-    probe_key_col: FieldId,
+    probe_key_col: FieldOrdinal,
     sort_order: SortOrder,
     match_mode: MatchMode,
     null_aware: bool,
@@ -190,7 +190,7 @@ impl ScandalSortedProbeExec {
         key_input: Arc<dyn ExecutionPlan>,
         key_expr: Arc<dyn PhysicalExpr>,
         probe_source: Arc<ScandalExec>,
-        probe_key_col: FieldId,
+        probe_key_col: FieldOrdinal,
         sort_order: SortOrder,
         match_mode: MatchMode,
         null_aware: bool,
@@ -374,16 +374,16 @@ impl ProbeBuild {
         // When final projection is empty (e.g. `SELECT COUNT(*) FROM sorted_fact WHERE k IN (...)`),
         // project `probe_key_col` inside `SortedProbe` so batch row counts are preserved, and
         // `reconcile_batch` projects down to 0 columns with `RecordBatchOptions::with_row_count`.
-        let proj_ids: Vec<FieldId> = if self.final_table_projection.is_empty() {
+        let proj_ids: Vec<FieldOrdinal> = if self.final_table_projection.is_empty() {
             vec![self.probe_key_col]
         } else {
             self.final_table_projection
                 .iter()
                 .copied()
-                .map(FieldId)
+                .map(FieldOrdinal)
                 .collect()
         };
-        let proj_mask = ColMask::from_indices(proj_ids);
+        let proj_mask = ColumnSelection::from_indices(proj_ids);
         let target_parts = self.output_partitions.max(1);
         // An unopened file opens as the probe plans it, reading the footer alone: planning reads
         // the key's finest zones, which the probe asks for in its request.
@@ -650,7 +650,7 @@ impl<K: ProbeKey> PartitionStreamState<K> {
             self.agg_stats.zones_probed += stats.zones_probed;
             self.agg_stats.key_io_requests += stats.key_io_requests;
             self.agg_stats.payload_io_requests += stats.payload_io_requests;
-            self.agg_stats.rows_matched += stats.rows_matched;
+            self.agg_stats.rows_emitted += stats.rows_emitted;
         }
     }
 }

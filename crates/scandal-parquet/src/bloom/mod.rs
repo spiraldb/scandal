@@ -17,7 +17,7 @@ use vortex_error::VortexResult;
 use scandal::compile::MembershipClause;
 use scandal::format::IndexProbeCounters;
 use scandal::io::{FetchPriority, ObjectId};
-use scandal::plan::{EvidenceCost, FieldId, IoCx};
+use scandal::plan::{EvidenceCost, FieldOrdinal, IoContext};
 
 use crate::metadata::{ParquetRangeSlicer, ParquetSchemaMap, pq_err};
 
@@ -68,7 +68,7 @@ impl ParquetBloomStore {
     /// Return an addressable top-level field with a compatible physical
     /// representation. In particular, an Arrow Date64 can be restored from
     /// a DATE column whose filter contains days, not milliseconds.
-    pub(crate) fn leaf(schema: &ParquetSchemaMap, field: FieldId) -> Option<usize> {
+    pub(crate) fn leaf(schema: &ParquetSchemaMap, field: FieldOrdinal) -> Option<usize> {
         let leaves = schema.leaf_range(field)?;
         if leaves.len() != 1 {
             return None;
@@ -186,7 +186,7 @@ impl ParquetBloomStore {
         group: usize,
         schema: &ParquetSchemaMap,
         predicate: &BoundExpression,
-        io: &mut IoCx<'_>,
+        io: &mut IoContext<'_>,
         rejected_zones: impl Fn(usize) -> usize + Clone + Send + 'static,
     ) -> VortexResult<bool> {
         let metadata = Arc::clone(&self.metadata);
@@ -237,7 +237,7 @@ impl ParquetBloomStore {
         &self,
         row_group_idx: usize,
         leaf_idx: usize,
-        io: &mut IoCx<'_>,
+        io: &mut IoContext<'_>,
     ) -> VortexResult<Option<Arc<Sbbf>>> {
         let key = (row_group_idx, leaf_idx);
         if let Some(cached) = self.cache.read().get(&key).cloned() {

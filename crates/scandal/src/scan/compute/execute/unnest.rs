@@ -17,7 +17,7 @@ use vortex_error::{VortexResult, vortex_bail};
 impl MorselTurn {
     pub(super) fn filter_parents(
         self,
-        columns: crate::plan::ColMask,
+        columns: crate::plan::ColumnSelection,
         target: Box<UnnestListTarget>,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<ComputeOutcome> {

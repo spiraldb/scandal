@@ -3,7 +3,7 @@
 use super::DictionaryInput;
 use crate::compile::ScanProgram;
 use crate::plan::{
-    AsyncLeafNode, Field, FieldId, FieldMask, FieldMaskOps, IoRequest, LeafNode, Plan, RowSet,
+    AsyncLeafNode, Field, FieldMask, FieldMaskOps, FieldOrdinal, IoRequest, LeafNode, Plan, RowSet,
 };
 use crate::scan::compute::{
     CachedDictFilter, ComputeSnapshot, DecodeInputCollector, DictValuesKey, MorselExecution,
@@ -38,7 +38,7 @@ pub(in crate::scan) enum ReadExtent {
 
 #[derive(Debug)]
 pub(in crate::scan) struct BoundFilterField {
-    pub(in crate::scan) id: FieldId,
+    pub(in crate::scan) id: FieldOrdinal,
     pub(in crate::scan) plan: Arc<Plan>,
     pub(in crate::scan) masks: Vec<FieldMask>,
     pub(in crate::scan) read_extent: ReadExtent,
@@ -128,7 +128,7 @@ impl ExactFilterPlan {
                             Some(name) => FieldMaskOps::step(&masks, &Field::Name(name.clone())),
                             None => vec![FieldMask::All],
                         };
-                        (FieldId(index), plan, children)
+                        (FieldOrdinal(index), plan, children)
                     })
                     .collect();
                 if validity
@@ -163,7 +163,7 @@ impl ExactFilterPlan {
                 let fields = if conjunct.filter_cols.is_empty() {
                     Vec::new()
                 } else {
-                    vec![(FieldId(0), Arc::clone(plan), vec![FieldMask::All])]
+                    vec![(FieldOrdinal(0), Arc::clone(plan), vec![FieldMask::All])]
                 };
                 (fields, None)
             }
@@ -209,7 +209,7 @@ impl ExactFilterPlan {
         let mut reqs = FilterReads::default();
         for (id, plan, masks) in filter_fields {
             let payload = masks.iter().any(FieldMask::matches_all)
-                && decode_cols.contains_in_dtype(id, execution.morsel.plan.dtype());
+                && decode_cols.contains_field(id, execution.morsel.plan.dtype());
             // Only payload demand can justify reading already-proven rows.
             let read_extent = if is_partial && !payload {
                 ReadExtent::Evaluated
@@ -231,7 +231,7 @@ impl ExactFilterPlan {
         } in &fields
         {
             if let Some(full_rs) = &full_rows {
-                let slot = program.slot_for_field_id(*id);
+                let slot = program.slot_for_field_ordinal(*id);
                 if execution
                     .decode_cache
                     .col_cache
@@ -255,7 +255,7 @@ impl ExactFilterPlan {
                 ReadExtent::Evaluated => &eval_rows,
                 ReadExtent::Live => active_rows,
             };
-            let slot = program.slot_for_field_id(*id);
+            let slot = program.slot_for_field_ordinal(*id);
             if !execution.decode_cache.col_cache.has(slot, target_rows)
                 && (!is_partial || !execution.decode_cache.col_cache.has(slot, active_rows))
             {

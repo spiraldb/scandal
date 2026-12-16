@@ -11,7 +11,9 @@ use futures::future::BoxFuture;
 use scandal::RowDomain;
 use scandal::format::{ExpansionRequest, FileFormat};
 use scandal::io::{ByteRead, ObjectSpec, ReadTarget};
-use scandal::plan::{ConstantLeaf, FieldMask, FieldMaskOps, FieldSource, IoCx, LazyNode, Plan};
+use scandal::plan::{
+    ConstantLeaf, FieldMask, FieldMaskOps, FieldSource, IoContext, LazyNode, Plan,
+};
 use scandal_datafusion_adapter::{ScandalTableConfig, ScandalTableFunction, ScandalTableProvider};
 use vortex_array::dtype::DType;
 use vortex_arrow::ArrowSessionExt;
@@ -72,7 +74,7 @@ impl FileFormat for SampleReader {
     fn open<'a>(
         &'a self,
         object: &'a ObjectSpec,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>> {
         Box::pin(async move {
             let bound = io.bind_object(object)?;
@@ -143,7 +145,7 @@ impl LazyNode for Sample {
     fn expand<'a>(
         &'a self,
         _: &'a ExpansionRequest,
-        _: &'a mut IoCx<'_>,
+        _: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         Box::pin(async move { Ok(self.clone().plan()) })
     }

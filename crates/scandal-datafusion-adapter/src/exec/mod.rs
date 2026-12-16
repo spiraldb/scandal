@@ -27,7 +27,7 @@ use scandal::format::ScanHints;
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::ScanResourceSnapshot;
 use scandal::operator::scan::{Cardinality, ColumnFacts, Scan, ScanOrder};
-use scandal::plan::{ColMask, FieldId, FieldMask, Plan};
+use scandal::plan::{ColumnSelection, FieldMask, FieldOrdinal, Plan};
 use vortex_expr::{col, pack};
 use vortex_layout::layouts::row_idx::row_idx;
 
@@ -36,8 +36,9 @@ use vortex_session::VortexSession;
 
 use crate::expr::{
     OpenTimeDynamicPruning, PushedPredicate, contains_dynamic_filter,
-    convert_dynamic_filter_to_vortex, extract_dynamic_field_ids, extract_open_time_dynamic_pruning,
-    rebind_columns, remap_physical_expr_to_table, translate_physical_expr,
+    convert_dynamic_filter_to_vortex, extract_dynamic_field_ordinals,
+    extract_open_time_dynamic_pruning, rebind_columns, remap_physical_expr_to_table,
+    translate_physical_expr,
 };
 use crate::provider::{
     ScandalStorage, ScandalTable, ScandalTableConfig, build_schema_statistics, vortex_to_df_err,
@@ -89,7 +90,7 @@ pub struct ScandalExec {
     with_row_address: bool,
     runtime_bloom: Option<Arc<crate::rules::RuntimeBloomAttachment>>,
     nested_field_masks: Option<Arc<[FieldMask]>>,
-    column_facts: Arc<FxHashMap<FieldId, ColumnFacts>>,
+    column_facts: Arc<FxHashMap<FieldOrdinal, ColumnFacts>>,
     kv_cache: Option<Arc<ScanKvCache>>,
     config: ScandalTableConfig,
     vortex_session: VortexSession,
@@ -204,7 +205,7 @@ impl ScandalExec {
 
     /// Attaches resident statistics indexed by the full input schema.
     #[must_use]
-    pub fn with_column_facts(mut self, facts: Arc<FxHashMap<FieldId, ColumnFacts>>) -> Self {
+    pub fn with_column_facts(mut self, facts: Arc<FxHashMap<FieldOrdinal, ColumnFacts>>) -> Self {
         self.column_facts = facts;
         self
     }
@@ -576,7 +577,7 @@ impl ScandalExec {
     #[cfg(test)]
     pub(crate) fn open_plan_with_zone_cols(
         &self,
-        extra_zone_cols: &[FieldId],
+        extra_zone_cols: &[FieldOrdinal],
     ) -> DFResult<OpenedPlan> {
         self.bind_scan(
             extra_zone_cols,
@@ -591,8 +592,8 @@ impl ScandalExec {
     /// or `Emit::Unnest`), forwarding `extra_dict_cols` into Parquet dict pushdown.
     pub(crate) fn open_plan_for_custom_request<F>(
         &self,
-        extra_zone_cols: &[FieldId],
-        extra_dict_cols: &[FieldId],
+        extra_zone_cols: &[FieldOrdinal],
+        extra_dict_cols: &[FieldOrdinal],
         workers: usize,
         open_dyn: &OpenTimeDynamicPruning,
         compile_request: F,
@@ -611,13 +612,13 @@ impl ScandalExec {
 
     fn bind_scan(
         &self,
-        extra_zone_cols: &[FieldId],
-        extra_dict_cols: &[FieldId],
+        extra_zone_cols: &[FieldOrdinal],
+        extra_dict_cols: &[FieldOrdinal],
         workers: usize,
         open_dyn: &OpenTimeDynamicPruning,
         custom_compile_request: Option<&CompileRequest<'_>>,
     ) -> DFResult<OpenedPlan> {
-        let mut zone_cols = extract_dynamic_field_ids(
+        let mut zone_cols = extract_dynamic_field_ordinals(
             &self.dynamic_filters,
             &self.projection,
             self.table_schema.as_ref(),
@@ -687,9 +688,10 @@ impl ScandalExec {
                 )
                 .map_err(vortex_to_df_err);
             } else {
-                let columns =
-                    ColMask::from_indices(self.projection.iter().copied().map(FieldId).collect());
-                scandal::plan::Emit::project_col_mask(dtype, &columns)
+                let columns = ColumnSelection::from_indices(
+                    self.projection.iter().copied().map(FieldOrdinal).collect(),
+                );
+                scandal::plan::Emit::project_columns(dtype, &columns)
             }
             .map_err(vortex_to_df_err)?;
             let advisory =

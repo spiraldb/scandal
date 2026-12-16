@@ -18,7 +18,7 @@ use crate::compile::ScanProgram;
 use crate::io::IoRequest;
 use crate::morsel::ConjunctEwmaTable;
 use crate::operator::scan::ScanRequest;
-use crate::plan::{DecodeCx, LeafNode, ListMapping, Plan, ReadBuffers, RowSet};
+use crate::plan::{DecodeContext, LeafNode, ListMapping, Plan, ReadBuffers, RowSet};
 use crate::scan::Morsel;
 use crate::scan::compute::{
     ComputeBindings, ComputeSnapshot, MorselExecution, decode_plan_with_masks, resolve_ready_lists,
@@ -43,7 +43,7 @@ impl LeafNode for Packed {
         &self,
         rows: &RowSet,
         _: &ReadBuffers,
-        _: &mut DecodeCx<'_>,
+        _: &mut DecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         assert_eq!(rows.len(), self.row_count());
         Ok(self.0.clone())

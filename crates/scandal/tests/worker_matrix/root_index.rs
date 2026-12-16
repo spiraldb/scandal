@@ -10,8 +10,8 @@ use scandal::format::SubtreeDemand;
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder};
 use scandal::plan::{
-    BoundExpression, EvidenceCost, IndexEvidence, IoCx, LazyNode, PartitionSource, Plan, RootIndex,
-    RowIdLeaf, RowSet, SecondaryIndex, eq, lit, root,
+    BoundExpression, EvidenceCost, IndexEvidence, IoContext, LazyNode, PartitionSource, Plan,
+    RootIndex, RowIdLeaf, RowSet, SecondaryIndex, eq, lit, root,
 };
 use scandal::split::ResolvedDeleteSource;
 use vortex_array::ExecutionCtx;
@@ -70,7 +70,7 @@ fn only_demanded_regions_receive_physical_coordinates() -> VortexResult<()> {
                 RowIdLeaf::new(7, 1).into_plan(),
             ],
         );
-        let scan = Scan::builder(plan, request.clone(), ScanOrder::Reverse)?
+        let scan = Scan::builder(plan, request.clone(), ScanOrder::ReverseRowOrdered)?
             .with_root_index(Arc::<MissingIndex>::clone(&index))
             .start();
         let mut ctx = ExecutionCtx::new(scan.session().clone());
@@ -111,7 +111,7 @@ impl LazyNode for Directory {
     fn expand<'a>(
         &'a self,
         _: &'a ExpansionRequest,
-        _: &'a mut IoCx<'_>,
+        _: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         panic!("resident directory must be traversed directly")
     }
@@ -149,7 +149,7 @@ impl SecondaryIndex for Absent {
         &'a self,
         _: &'a BoundExpression,
         _: Range<u64>,
-        _: &'a mut IoCx<'_>,
+        _: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {
         Box::pin(async { Ok(IndexEvidence::Candidates(RowSet::empty())) })
     }
@@ -214,7 +214,7 @@ fn sparse_directory_selection_precedes_external_evidence() -> VortexResult<()> {
             deletes: Arc::new(ResolvedDeleteSource::new(deletes)),
         });
         let index = Arc::new(ExcludePrefix::default());
-        let scan = Scan::builder(plan, request.clone(), ScanOrder::Reverse)?
+        let scan = Scan::builder(plan, request.clone(), ScanOrder::ReverseRowOrdered)?
             .with_root_index(Arc::<ExcludePrefix>::clone(&index))
             .start();
         let mut ctx = ExecutionCtx::new(scan.session().clone());

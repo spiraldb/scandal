@@ -20,7 +20,7 @@ use crate::format::{
 use crate::io::{IoLimits, IoScheduler};
 use crate::operator::scan::{Scan, ScanOrder, ScanRequest, ScanWorkerProgress};
 use crate::plan::{
-    ConstantLeaf, Emit, ExpansionScope, FieldId, IoCx, LazyNode, PartitionSource, Plan,
+    ConstantLeaf, Emit, ExpansionScope, FieldOrdinal, IoContext, LazyNode, PartitionSource, Plan,
     RowRestriction, RowSet,
 };
 use crate::split::ResolvedDeleteSource;
@@ -41,7 +41,7 @@ impl LazyNode for OpenedChunk {
     fn expand<'a>(
         &'a self,
         _: &'a ExpansionRequest,
-        _: &'a mut IoCx<'_>,
+        _: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         panic!("a file refinement cannot accept fresh file deletes")
     }
@@ -72,7 +72,7 @@ fn expanded_roots_cannot_drop_request_deletes() {
     let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
     let scope = scheduler.scope();
     let mut session = scope.session();
-    let mut io = IoCx::new(&scope, &mut session);
+    let mut io = IoContext::new(&scope, &mut session);
     for plan in [
         leaf,
         selected,
@@ -122,7 +122,7 @@ fn zone_verification_requires_exact_positions_before_and_after_open() -> VortexR
     let request = |verify_within_zones| {
         ScanRequest::new(None, Emit::project_all(&int())).with_requirements(ScanRequirements {
             ordered: Some(OrderedScanRequirement {
-                column: FieldId(0),
+                column: FieldOrdinal(0),
                 descending: false,
                 verify_within_zones,
                 fine_zones: true,
@@ -160,7 +160,7 @@ fn zone_verification_requires_exact_positions_before_and_after_open() -> VortexR
     let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
     let scope = scheduler.scope();
     let mut session = scope.session();
-    let mut io = IoCx::new(&scope, &mut session);
+    let mut io = IoContext::new(&scope, &mut session);
     let expansion = request(true).for_expansion(EvidenceEvaluator::default_session());
     let Plan::Lazy(node) = file.as_ref() else {
         unreachable!()
@@ -194,7 +194,7 @@ impl LazyNode for ChangingExtent {
     fn expand<'a>(
         &'a self,
         _: &'a ExpansionRequest,
-        _: &'a mut IoCx<'_>,
+        _: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         Box::pin(async { Ok(ConstantLeaf::new(Scalar::from(0_i64), 3).into_plan()) })
     }
@@ -205,16 +205,16 @@ fn ordered_binding_and_partition_resolution_keep_one_observation() -> VortexResu
     let calls = Arc::new(AtomicUsize::new(0));
     let root = lazy(ChangingExtent(calls.clone()));
     let request = ScanRequest::new(None, Emit::project_all(&int()));
-    let scan = Scan::open(root.clone(), request.clone(), ScanOrder::Reverse)?;
+    let scan = Scan::open(root.clone(), request.clone(), ScanOrder::ReverseRowOrdered)?;
     assert_eq!(scan.initial_work_units_hint(), 1);
     assert_eq!(calls.load(Ordering::Relaxed), 1);
-    assert!(Scan::open(root, request, ScanOrder::Reverse).is_err());
+    assert!(Scan::open(root, request, ScanOrder::ReverseRowOrdered).is_err());
 
     calls.store(0, Ordering::Relaxed);
     let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
     let scope = scheduler.scope();
     let mut session = scope.session();
-    let mut io = IoCx::new(&scope, &mut session);
+    let mut io = IoContext::new(&scope, &mut session);
     let expansion = ScanRequest::new(None, Emit::project_all(&int()))
         .with_requirements(ScanRequirements {
             row_address: true,
@@ -289,7 +289,7 @@ fn discovery_capacity_does_not_change_physical_pieces() -> VortexResult<()> {
     let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
     let scope = scheduler.scope();
     let mut session = scope.session();
-    let mut io = IoCx::new(&scope, &mut session);
+    let mut io = IoContext::new(&scope, &mut session);
     let expansion = ScanRequest::new(None, Emit::project_all(&int()))
         .for_expansion(EvidenceEvaluator::default_session());
     for reserve in [false, true] {

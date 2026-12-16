@@ -176,7 +176,7 @@ async fn exercise(host: Host, retain: bool) -> VortexResult<()> {
             batch
         }
     };
-    assert_eq!(pump.active_partitions(), 0);
+    assert_eq!(pump.active_transport_users(), 0);
     let array = batch.execute::<PrimitiveArray>(&mut scan.session().create_execution_ctx())?;
     assert_eq!(array.as_slice::<i64>().len(), ROWS as usize);
     let alias = retain.then(|| array.clone());

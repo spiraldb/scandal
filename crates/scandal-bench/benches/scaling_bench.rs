@@ -37,7 +37,7 @@ use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::prelude::SessionConfig;
 use futures::future::BoxFuture;
 use object_store::local::LocalFileSystem;
-use scandal::ColMask;
+use scandal::ColumnSelection;
 use scandal::budget::{BudgetIntent, CacheTier, PinnedKind, S3FifoCache, SegmentBudget};
 use scandal::format::FileFormat;
 use scandal::host::HostIoDriver;
@@ -49,7 +49,7 @@ use scandal::operator::scan::BenchStealPool;
 use scandal::operator::scan::Scan;
 use scandal::operator::scan::ScanOrder;
 use scandal::operator::scan::ScanRequest;
-use scandal::plan::{IoCx, LazyNode, Plan};
+use scandal::plan::{IoContext, LazyNode, Plan};
 use scandal::sync::{FlightAcquire, FlightTable, WaitQueue};
 use scandal_bench::compat::SyncPullScanner;
 use scandal_bench::tpch_gen::SqlDatasetGen;
@@ -462,7 +462,7 @@ fn open_sync(
 ) -> Arc<dyn LazyNode> {
     let scope = sched.scope();
     let mut io_session = scope.session();
-    let mut node_io = IoCx::new(&scope, &mut io_session);
+    let mut node_io = IoContext::new(&scope, &mut io_session);
     let mut fut = format.open(spec, &mut node_io);
     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
     loop {
@@ -510,8 +510,8 @@ fn run_sync_pull_scan(
             Arc::new(ScandalParquetFormat::new(VortexSession::default()))
         };
         let node = open_sync(format.as_ref(), &spec, &sched, local_driver.as_ref());
-        let request =
-            ScanRequest::project_columns(node.dtype(), None, ColMask::all()).expect("request");
+        let request = ScanRequest::project_columns(node.dtype(), None, ColumnSelection::all())
+            .expect("request");
         let scan = Arc::new(
             Scan::open_with_scheduler(
                 Arc::new(Plan::Lazy(node)),

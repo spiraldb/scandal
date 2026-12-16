@@ -1298,7 +1298,7 @@ async fn multi_column_int_utf8_hash_join_preserves_exact_rows() -> VortexResult<
 async fn iceberg_puffin_dv_sql_and_zero_delete_gets_on_pruned_files() -> VortexResult<()> {
     use roaring::RoaringTreemap;
     use scandal::compile::ZoneStats;
-    use scandal::plan::FieldId;
+    use scandal::plan::FieldOrdinal;
     use scandal_datafusion::{IcebergDataFormat, IcebergPartitionEntry, IcebergPuffinLocation};
     use scandal_iceberg::PuffinDv;
     use vortex_array::scalar::Scalar;
@@ -1426,7 +1426,7 @@ async fn iceberg_puffin_dv_sql_and_zero_delete_gets_on_pruned_files() -> VortexR
                 1_000,
             )
             .with_puffin_dv(dv_loc)
-            .with_column_bounds(FieldId(1), reg_bounds),
+            .with_column_bounds(FieldOrdinal(1), reg_bounds),
         );
     }
 
@@ -3192,7 +3192,7 @@ async fn shared_scandal_runtime_fair_spill_pool_tracks_live_bytes_and_returns_to
                 scheduler.resource_snapshot()
             )
         })?;
-        assert_eq!(pump.active_partitions(), 0, "{phase}");
+        assert_eq!(pump.active_transport_users(), 0, "{phase}");
         assert!(!scheduler.has_pending_io(), "{phase}");
         Ok::<_, vortex_error::VortexError>(())
     };

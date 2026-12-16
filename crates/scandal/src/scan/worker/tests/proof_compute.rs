@@ -72,7 +72,7 @@ impl DeleteSource for Columns {
     fn fetch_deleted<'a>(
         &'a self,
         _: &'a RowSet,
-        _: &'a mut IoCx<'_>,
+        _: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<RowSet>> {
         panic!("read deletes before applying resident evidence")
     }
@@ -196,7 +196,7 @@ impl SecondaryIndex for Postings {
         &'a self,
         _: &'a BoundExpression,
         _: Range<u64>,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {
         Box::pin(async move {
             io.fetch([self.0]).await?;
@@ -364,7 +364,12 @@ impl LeafNode for PricedPage {
             IoIntent::Fetch(FetchPriority::Normal),
         ));
     }
-    fn decode(&self, _: &RowSet, _: &ReadBuffers, _: &mut DecodeCx<'_>) -> VortexResult<ArrayRef> {
+    fn decode(
+        &self,
+        _: &RowSet,
+        _: &ReadBuffers,
+        _: &mut DecodeContext<'_>,
+    ) -> VortexResult<ArrayRef> {
         panic!("decoded before storage completed")
     }
 }

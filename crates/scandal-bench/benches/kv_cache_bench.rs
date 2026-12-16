@@ -35,7 +35,7 @@ use scandal::host::HostIoDriver;
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder};
 use scandal::plan::{
-    AggRequest, BoundExpression, Emit, IoCx, NumericalAggregateOpts, col, lit, lt,
+    AggRequest, BoundExpression, Emit, IoContext, NumericalAggregateOpts, col, lit, lt,
 };
 use scandal::{CoalesceConfig, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
 use scandal_bench::ThrottledObjectStore;
@@ -205,7 +205,7 @@ fn open_file_plan(
     driver.register_file(obj_id, path)?;
     let scope = sched.scope();
     let mut io_session = scope.session();
-    let mut node_io = IoCx::new(&scope, &mut io_session);
+    let mut node_io = IoContext::new(&scope, &mut io_session);
     let mut fut = format.open(&spec, &mut node_io);
     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
     let node = loop {
@@ -694,12 +694,12 @@ async fn main() -> BenchResult {
     let request_scan_a = ScanRequest::project_columns(
         &vx_dtype,
         Some(filter.clone()),
-        scandal::ColMask::from_indices(vec![scandal::FieldId(1)]),
+        scandal::ColumnSelection::from_indices(vec![scandal::FieldOrdinal(1)]),
     )?;
     let request_scan_b = ScanRequest::project_columns(
         &vx_dtype,
         Some(filter.clone()),
-        scandal::ColMask::from_indices(vec![scandal::FieldId(2)]),
+        scandal::ColumnSelection::from_indices(vec![scandal::FieldOrdinal(2)]),
     )?;
     let request_agg = ScanRequest::new(Some(filter), Emit::scalar_aggregate(aggs));
 

@@ -11,10 +11,13 @@ use vortex_buffer::BitBufferMut;
 use vortex_error::VortexResult;
 use vortex_mask::Mask;
 
-use crate::plan::{ColMask, FieldMaskOps, FieldSource, Plan};
+use crate::plan::{ColumnSelection, FieldMaskOps, FieldSource, Plan};
 
 impl RandomProbeBatch {
-    fn build_empty_output(root: Option<Arc<Plan>>, proj_cols: &ColMask) -> VortexResult<ArrayRef> {
+    fn build_empty_output(
+        root: Option<Arc<Plan>>,
+        proj_cols: &ColumnSelection,
+    ) -> VortexResult<ArrayRef> {
         let dtype = match root {
             Some(file) => {
                 let dtype = file.dtype();
@@ -30,7 +33,7 @@ impl RandomProbeBatch {
 
     pub(super) fn decode_and_scatter(
         root: Option<Arc<Plan>>,
-        proj_cols: &ColMask,
+        proj_cols: &ColumnSelection,
         slots: &CanonicalSlots,
         ctx: &mut ExecutionCtx,
         wave_len: usize,

@@ -92,7 +92,7 @@ fn discovery_opens_a_file_before_enumerating_sibling_directories() -> VortexResu
         Plan::from_partition_source(manifest.clone()),
         ScanRequest::new(None, crate::plan::Emit::project_all(&dtype)),
         Arc::clone(&scheduler),
-        ScanOrder::WorkerOrdered,
+        ScanOrder::PerWorker,
     )?
     .with_row_limit(1)
     .with_options(ScanOptions::new().with_max_expansion_permits_per_scan(1))
@@ -185,8 +185,8 @@ fn singleton_survivor_seeks_directly_to_virtual_tail() -> VortexResult<()> {
         (ScanOrder::Unordered, false, last),
         (ScanOrder::Unordered, true, last),
         (ScanOrder::RowOrdered, true, last),
-        (ScanOrder::Reverse, true, 0),
-        (ScanOrder::Reverse, false, last),
+        (ScanOrder::ReverseRowOrdered, true, 0),
+        (ScanOrder::ReverseRowOrdered, false, last),
     ] {
         let dtype = DType::Struct(
             StructFields::new(
@@ -432,7 +432,7 @@ impl LazyNode for Manifest {
     fn expand<'a>(
         &'a self,
         _: &'a ExpansionRequest,
-        _: &'a mut IoCx<'_>,
+        _: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         ready(Ok(self.0.clone())).boxed()
     }

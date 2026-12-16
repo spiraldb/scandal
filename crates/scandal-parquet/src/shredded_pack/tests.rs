@@ -31,8 +31,8 @@ use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
 use scandal::plan::{
-    AggRequest, AggregateFnVTableExt, Expression, FieldId, NumericalAggregateOpts, Plan, RowSet,
-    col, eq, lit, lt,
+    AggRequest, AggregateFnVTableExt, Expression, FieldOrdinal, NumericalAggregateOpts, Plan,
+    RowSet, col, eq, lit, lt,
 };
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::min::Min;
@@ -381,12 +381,12 @@ fn zero_io_parquet_footer_pushdown_count_min_max() -> VortexResult<()> {
             AggRequest::row_count(),
             AggRequest::top_field(
                 &root_dt,
-                FieldId(0),
+                FieldOrdinal(0),
                 Min.bind(NumericalAggregateOpts::default()),
             )?,
             AggRequest::top_field(
                 &root_dt,
-                FieldId(0),
+                FieldOrdinal(0),
                 Max.bind(NumericalAggregateOpts::default()),
             )?,
         ]),

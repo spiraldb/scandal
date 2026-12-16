@@ -6,7 +6,7 @@ use bytes::Bytes;
 use scandal::compile::EvidenceEvaluator;
 use scandal::format::ScanHints;
 use scandal::operator::scan::{ColumnFacts, EvidencePolicy, ScanOptions};
-use scandal::plan::{FieldId, IoCx, LazyNode, Plan, bound};
+use scandal::plan::{FieldOrdinal, IoContext, LazyNode, Plan, bound};
 use vortex_error::{VortexResult, vortex_err};
 
 use super::discovery::source;
@@ -56,7 +56,7 @@ fn compare(samples: usize) -> VortexResult<()> {
             let baseline = source(bytes.clone(), known, None);
             let scope = baseline.scheduler.scope();
             let mut session = scope.session();
-            let mut io = IoCx::new(&scope, &mut session);
+            let mut io = IoContext::new(&scope, &mut session);
             let start = Instant::now();
             let db = baseline.block_on(DuckDbDatabase::open(baseline.object, &mut io))?;
             let eager_open = baseline.driver.object_bytes(baseline.object);
@@ -76,7 +76,7 @@ fn compare(samples: usize) -> VortexResult<()> {
                 .ok_or_else(|| vortex_err!("missing object"))?;
             let scope = f.scheduler.scope();
             let mut session = scope.session();
-            let mut io = IoCx::new(&scope, &mut session);
+            let mut io = IoContext::new(&scope, &mut session);
             let start = Instant::now();
             let file = f.block_on(DuckDbFile::open(&spec, "t", &mut io))?;
             let catalog = f.driver.object_bytes(f.object);
@@ -157,12 +157,12 @@ fn registration_uses_catalog_facts_without_parsing_resident_descriptors() -> Vor
         .ok_or_else(|| vortex_err!("missing object"))?;
     let scope = f.scheduler.scope();
     let mut session = scope.session();
-    let mut io = IoCx::new(&scope, &mut session);
+    let mut io = IoContext::new(&scope, &mut session);
     let file = f.block_on(DuckDbFile::open(&spec, "t", &mut io))?;
     let table = file.table();
     let mut resident = false;
     for index in 0..3 {
-        let field = FieldId(index);
+        let field = FieldOrdinal(index);
         let facts = ColumnFacts::of_node(&file, field);
         assert_eq!(facts.non_null_extrema(), None);
         let bounded = ColumnFacts::with_budget(&file, field, 1);

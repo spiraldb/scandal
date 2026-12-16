@@ -40,7 +40,7 @@ use scandal::operator::probe::{
 };
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
-use scandal::plan::{ColMask, FieldId, IoCx};
+use scandal::plan::{ColumnSelection, FieldOrdinal, IoContext};
 
 const PAGE_ROWS: usize = 1_024;
 const PAGES_PER_RG: usize = 4;
@@ -135,14 +135,14 @@ fn make_uncoalesced_scheduler(file_bytes: &Bytes) -> (Arc<IoScheduler>, ObjectId
 /// row of `proj`.
 fn measure_full_parquet_scan_io(
     file_bytes: &Bytes,
-    proj: ColMask,
+    proj: ColumnSelection,
 ) -> VortexResult<(usize, PumpStats)> {
     let format = ParquetFormat::new(ParquetSession::new());
     let (scheduler, obj_id) = make_uncoalesced_scheduler(file_bytes);
 
     let scope = scheduler.scope();
     let mut open_sess = scope.session();
-    let mut node_io = IoCx::new(&scope, &mut open_sess);
+    let mut node_io = IoContext::new(&scope, &mut open_sess);
     let spec = scheduler
         .object_spec(obj_id)
         .ok_or_else(|| vortex_err!("the object is not registered"))?;
@@ -193,8 +193,8 @@ fn measure_full_parquet_scan_io(
 /// key spans the plan's zone answers give, as a host's sorted probe does.
 fn open_parquet_sorted_probe_uncoalesced<K: ProbeKey>(
     file_bytes: &Bytes,
-    key_col: FieldId,
-    proj_cols: ColMask,
+    key_col: FieldOrdinal,
+    proj_cols: ColumnSelection,
     order: SortOrder,
     order_mode: SortedProbeOrderMode,
 ) -> VortexResult<(Arc<IoScheduler>, SortedProbe<K>, PumpStats)> {
@@ -205,8 +205,8 @@ fn open_parquet_sorted_probe_uncoalesced<K: ProbeKey>(
 
 fn open_with_spans<K: ProbeKey>(
     file_bytes: &Bytes,
-    key_col: FieldId,
-    proj_cols: ColMask,
+    key_col: FieldOrdinal,
+    proj_cols: ColumnSelection,
     order: SortOrder,
     order_mode: SortedProbeOrderMode,
     select: impl FnOnce(Option<ZoneKeySpans<K>>) -> Option<ZoneKeySpans<K>>,
@@ -216,14 +216,16 @@ fn open_with_spans<K: ProbeKey>(
 
     let scope = scheduler.scope();
     let mut open_sess = scope.session();
-    let mut node_io = IoCx::new(&scope, &mut open_sess);
+    let mut node_io = IoContext::new(&scope, &mut open_sess);
     let spec = scheduler
         .object_spec(obj_id)
         .ok_or_else(|| vortex_err!("the object is not registered"))?;
     let (file, open_io) = drive_sans_io(&scheduler, file_bytes, format.open(&spec, &mut node_io))?;
     let read_cols = match proj_cols.indices() {
-        Some(cols) => ColMask::from_indices(cols.iter().copied().chain([key_col]).collect()),
-        None => ColMask::all(),
+        Some(cols) => {
+            ColumnSelection::from_indices(cols.iter().copied().chain([key_col]).collect())
+        }
+        None => ColumnSelection::all(),
     };
     let request = ScanRequest::project_columns(file.dtype(), None, read_cols)?.with_requirements(
         ScanRequirements {
@@ -361,8 +363,8 @@ mod tests {
 
         let mut probe = SortedProbe::builder_composite_runs(
             runs,
-            CompositeKeySpec::single(FieldId(0), SortOrder::ascending_sql()),
-            ColMask::from_paths([
+            CompositeKeySpec::single(FieldOrdinal(0), SortOrder::ascending_sql()),
+            ColumnSelection::from_paths([
                 FieldPath::from_name("k").push("a"),
                 FieldPath::from_name("v"),
             ]),
@@ -467,7 +469,7 @@ mod tests {
                 "expected 4 RowGroups in {enc_label} Parquet file"
             );
 
-            let proj = ColMask::from_indices(vec![FieldId(0), FieldId(1)]);
+            let proj = ColumnSelection::from_indices(vec![FieldOrdinal(0), FieldOrdinal(1)]);
             let (full_rows, full_io) = measure_full_parquet_scan_io(&file_bytes, proj.clone())?;
             assert_eq!(full_rows, n_rows);
 
@@ -515,7 +517,7 @@ mod tests {
                 let (scheduler, mut sorted_probe, open_io) =
                     open_parquet_sorted_probe_uncoalesced::<i64>(
                         &file_bytes,
-                        FieldId(0),
+                        FieldOrdinal(0),
                         proj.clone(),
                         SortOrder::ascending_sql(),
                         SortedProbeOrderMode::KeyOrdered,
@@ -657,7 +659,7 @@ mod tests {
             nan_eq: true,
             ..SortOrder::ascending_sql()
         };
-        let key = FieldId(0);
+        let key = FieldOrdinal(0);
         let spans = ParquetStatsExtractor::extract_sorted_probe_spans::<f64>(
             &metadata, &schema, key, order, &session,
         )?;
@@ -677,7 +679,7 @@ mod tests {
             let (scheduler, mut probe, _) = open_with_spans::<f64>(
                 &bytes,
                 key,
-                ColMask::from_indices(vec![key, FieldId(1)]),
+                ColumnSelection::from_indices(vec![key, FieldOrdinal(1)]),
                 order,
                 SortedProbeOrderMode::KeyOrdered,
                 |planned| match source {
@@ -758,7 +760,7 @@ mod tests {
                 version,
                 dict_enabled,
             )?;
-            let proj = ColMask::from_indices(vec![FieldId(0), FieldId(1)]);
+            let proj = ColumnSelection::from_indices(vec![FieldOrdinal(0), FieldOrdinal(1)]);
             let (_, full_io) = measure_full_parquet_scan_io(&file_bytes, proj.clone())?;
 
             let outlier_val = floats[4 * PAGE_ROWS + 500].unwrap_or(0.0);
@@ -769,7 +771,7 @@ mod tests {
             let (scheduler, mut sorted_probe, open_io) =
                 open_parquet_sorted_probe_uncoalesced::<f64>(
                     &file_bytes,
-                    FieldId(0),
+                    FieldOrdinal(0),
                     proj,
                     SortOrder::ascending_sql(),
                     SortedProbeOrderMode::KeyOrdered,
@@ -892,7 +894,7 @@ mod tests {
                 version,
                 dict_enabled,
             )?;
-            let proj = ColMask::from_indices(vec![FieldId(0), FieldId(1)]);
+            let proj = ColumnSelection::from_indices(vec![FieldOrdinal(0), FieldOrdinal(1)]);
             let (_, full_io) = measure_full_parquet_scan_io(&file_bytes, proj.clone())?;
 
             eprintln!(
@@ -932,7 +934,7 @@ mod tests {
                 let (scheduler, mut sorted_probe, open_io) =
                     open_parquet_sorted_probe_uncoalesced::<String>(
                         &file_bytes,
-                        FieldId(0),
+                        FieldOrdinal(0),
                         proj.clone(),
                         SortOrder::ascending_sql(),
                         SortedProbeOrderMode::KeyOrdered,
@@ -1042,8 +1044,8 @@ mod tests {
         ];
         let (desc_sched, mut desc_probe, _) = open_parquet_sorted_probe_uncoalesced::<String>(
             &desc_bytes,
-            FieldId(0),
-            ColMask::from_indices(vec![FieldId(0), FieldId(1)]),
+            FieldOrdinal(0),
+            ColumnSelection::from_indices(vec![FieldOrdinal(0), FieldOrdinal(1)]),
             desc_order,
             SortedProbeOrderMode::KeyOrdered,
         )?;
@@ -1097,8 +1099,8 @@ mod tests {
         let probe_long = vec![long_keys[PAGE_ROWS * 2 + 77].clone()];
         let (long_sched, mut long_probe, _) = open_parquet_sorted_probe_uncoalesced::<String>(
             &long_bytes,
-            FieldId(0),
-            ColMask::from_indices(vec![FieldId(0), FieldId(1)]),
+            FieldOrdinal(0),
+            ColumnSelection::from_indices(vec![FieldOrdinal(0), FieldOrdinal(1)]),
             SortOrder::ascending_sql(),
             SortedProbeOrderMode::KeyOrdered,
         )?;
@@ -1193,30 +1195,30 @@ mod tests {
         let spans0 = ParquetStatsExtractor::extract_sorted_probe_spans::<i64>(
             &m0,
             &sm0,
-            FieldId(0),
+            FieldOrdinal(0),
             order,
             &session,
         )?;
         let spans1 = ParquetStatsExtractor::extract_sorted_probe_spans::<i64>(
             &m1,
             &sm1,
-            FieldId(0),
+            FieldOrdinal(0),
             order,
             &session,
         )?;
         let plan0 = ParquetPlanBuilder::new(session.clone(), id0)
             .with_file_len(b0.len() as u64)
-            .with_sorted_key_col(FieldId(0))
+            .with_sorted_key_col(FieldOrdinal(0))
             .build_with_schema_map(m0, sm0)?;
         let plan1 = ParquetPlanBuilder::new(session, id1)
             .with_file_len(b1.len() as u64)
-            .with_sorted_key_col(FieldId(0))
+            .with_sorted_key_col(FieldOrdinal(0))
             .build_with_schema_map(m1, sm1)?;
 
         let mut multi_probe = SortedProbe::open_runs(
             vec![(plan0, Some(spans0)), (plan1, Some(spans1))],
-            FieldId(0),
-            ColMask::from_indices(vec![FieldId(0), FieldId(1)]),
+            FieldOrdinal(0),
+            ColumnSelection::from_indices(vec![FieldOrdinal(0), FieldOrdinal(1)]),
             order,
             SortedProbeOrderMode::KeyOrdered,
             Arc::clone(&scheduler),

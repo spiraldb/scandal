@@ -579,7 +579,7 @@ fn nested_struct_zoned_field_retains_zone_source_and_prunes_dead_zones_at_zero_i
         let n = 4_096_i32;
 
         // Root field 0 is `a: Struct { f0, f1, f2, b }` where `b` is nested child index 3
-        // (`FieldId(3)` != root `FieldId(0)`!) and `f0` is nested child index 0 (`FieldId(0)`).
+        // (`FieldOrdinal(3)` != root `FieldOrdinal(0)`!) and `f0` is nested child index 0 (`FieldOrdinal(0)`).
         // Zones `0..7` (`rows 0..3_584`) have `a.b < 3_584`; only zone `7` (`3_584..4_096`)
         // satisfies `a.b >= 10_000`.
         let f0 = PrimitiveArray::from_iter((0..n).map(|i| i * 3 + 1)).into_array();

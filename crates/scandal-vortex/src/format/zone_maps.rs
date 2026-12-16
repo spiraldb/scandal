@@ -1,7 +1,7 @@
 //! Retain zone maps covered by the footer read. Planning requests other maps on demand.
 
 use rustc_hash::{FxHashMap, FxHashSet};
-use scandal::plan::{FieldId, IoCx};
+use scandal::plan::{FieldOrdinal, IoContext};
 use vortex_array::buffer::BufferHandle;
 use vortex_error::{VortexResult, vortex_err};
 use vortex_file::Footer;
@@ -13,11 +13,11 @@ use crate::stats::FileZoneMaps;
 
 /// Where one column's zone map lives in the file.
 impl FileZoneMaps<'_> {
-    pub(super) fn field_layout(&self, col: FieldId) -> Option<vortex_layout::LayoutRef> {
+    pub(super) fn field_layout(&self, col: FieldOrdinal) -> Option<vortex_layout::LayoutRef> {
         self.footer.layout().slot(col.0 + 1).ok().flatten()
     }
 
-    pub(super) fn zone_len(&self, col: FieldId) -> Option<u64> {
+    pub(super) fn zone_len(&self, col: FieldOrdinal) -> Option<u64> {
         self.field_layout(col)?
             .as_opt::<Zoned>()?
             .zone_maps()
@@ -31,7 +31,7 @@ impl VortexFileNode {
     pub(super) async fn resident_zone_segments(
         footer: &Footer,
         tail: FooterTail,
-        io: &mut IoCx<'_>,
+        io: &mut IoContext<'_>,
     ) -> VortexResult<FxHashMap<u32, BufferHandle>> {
         // Resolving a field slot materializes its layout. A metadata-only tail
         // cannot supply zone maps, so leave unrelated fields unopened.

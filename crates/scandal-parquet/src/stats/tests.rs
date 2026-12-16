@@ -14,7 +14,7 @@ use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_err};
 
 use scandal::io::{IoLimits, IoScheduler, ObjectId};
-use scandal::plan::{AggRequest, FieldId, IoCx, ZoneSelection, ZoneSource};
+use scandal::plan::{AggRequest, FieldOrdinal, IoContext, ZoneSelection, ZoneSource};
 
 use super::{ParquetColumnZoneSource, ParquetZoneSource};
 use crate::metadata::pq_err;
@@ -52,7 +52,7 @@ fn sparse_max_preserves_page_coverage_across_sibling_windows() -> VortexResult<(
     let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
     let scope = scheduler.scope();
     let mut io_session = scope.session();
-    let mut io = IoCx::new(&scope, &mut io_session);
+    let mut io = IoContext::new(&scope, &mut io_session);
     let mut ctx = ExecutionCtx::new(session.clone());
     let group = ParquetZoneSource::new(
         0,
@@ -65,7 +65,7 @@ fn sparse_max_preserves_page_coverage_across_sibling_windows() -> VortexResult<(
     // A complete second page retains its exact maximum in every window.
     for start in [1, 3, 4096, 8191] {
         let source =
-            ParquetColumnZoneSource::new(Arc::new(group.window(start..16_384)), FieldId(0))
+            ParquetColumnZoneSource::new(Arc::new(group.window(start..16_384)), FieldOrdinal(0))
                 .ok_or_else(|| vortex_err!("missing page partition"))?;
         let source = Arc::new(source);
         let zones: ZoneSelection = [true, true].into_iter().collect();

@@ -7,7 +7,7 @@ use vortex_error::VortexResult;
 
 use crate::io::{IoLimits, IoScheduler};
 use crate::kernel::{KeyEncode, ProbeKey, SortOrder, ZoneKeySpan};
-use crate::plan::{ColMask, FieldId};
+use crate::plan::{ColumnSelection, FieldOrdinal};
 use crate::probe::sorted::{SortedProbe, SortedProbeOrderMode, SortedProbeProgress};
 
 use super::partitions::leaf;
@@ -47,8 +47,8 @@ fn issuing_a_wave_never_compares_keys_and_only_acceptance_advances_hints() -> Vo
     for cancel in [false, true] {
         let mut probe = SortedProbe::open_runs(
             runs.clone().into(),
-            FieldId(0),
-            ColMask::all(),
+            FieldOrdinal(0),
+            ColumnSelection::all(),
             SortOrder::ascending_sql(),
             SortedProbeOrderMode::Unordered,
             Arc::new(IoScheduler::new(IoLimits::default(), None)),

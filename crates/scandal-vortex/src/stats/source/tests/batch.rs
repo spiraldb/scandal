@@ -7,7 +7,7 @@ use scandal::compile::EvidenceEvaluator;
 use scandal::io::{IoLimits, IoScheduler};
 use scandal::operator::scan::{Scan, ScanOrder, ScanRequest, ScanWorkerProgress};
 use scandal::plan::{
-    AggRequest, Emit, IoCx, Plan, RowIdLeaf, ZoneBounds, ZoneSource, ZoneStatRequest,
+    AggRequest, Emit, IoContext, Plan, RowIdLeaf, ZoneBounds, ZoneSource, ZoneStatRequest,
 };
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::arrays::{PrimitiveArray, StructArray};
@@ -42,7 +42,7 @@ impl ZoneSource for Sequential {
         input: &'a BoundExpression,
         agg: &'a AggregateFnRef,
         stat_dtype: &'a DType,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Option<ArrayRef>>> {
         self.0.bind_zone_stat(input, agg, stat_dtype, io)
     }
@@ -108,7 +108,7 @@ fn multi_stat_proof_batches_footer_and_clipped_table() -> VortexResult<()> {
     let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
     let scope = scheduler.scope();
     let mut session = scope.session();
-    let mut io = IoCx::new(&scope, &mut session);
+    let mut io = IoContext::new(&scope, &mut session);
     let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
     let cases: [(Arc<dyn ZoneSource>, &[bool]); 2] = [
         (Arc::new(file), &[false]),

@@ -371,7 +371,7 @@ impl ScanWorker {
             self.prune_morsel(execution);
             return Ok(());
         }
-        let still_needed = crate::scan::compute::col_mask_contains_path(
+        let still_needed = crate::scan::compute::selection_contains_path(
             &decode_cols,
             &dictionary.target_path,
             execution.morsel.plan.dtype(),

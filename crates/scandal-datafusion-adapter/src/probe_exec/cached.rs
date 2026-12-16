@@ -12,7 +12,7 @@ use scandal::kernel::{ProbeKey, SortDirection, ZoneKeySpan};
 use scandal::operator::ordered::ZoneKeySpans;
 use scandal::operator::probe::{MatchMode, SortedProbe, SortedProbeOrderMode};
 use scandal::operator::scan::ScanRequest;
-use scandal::plan::{ColMask, IoCx, Plan};
+use scandal::plan::{ColumnSelection, IoContext, Plan};
 use vortex_array::ExecutionCtx;
 
 use super::{ProbeBuild, slice_and_rebase_spans};
@@ -28,7 +28,7 @@ impl ProbeBuild {
     pub(super) async fn plan_table_probes<K: ProbeKey + 'static>(
         &self,
         table: &Arc<Plan>,
-        proj_cols: &ColMask,
+        proj_cols: &ColumnSelection,
         keys: &[K],
         target_morsel_rows: Option<u64>,
         splits: usize,
@@ -38,8 +38,10 @@ impl ProbeBuild {
         // The probe reads the key and projected columns itself, so the plan carries just those
         // and prunes nothing: a file opened lazily then reads only their page locations.
         let read_cols = match proj_cols.indices() {
-            Some(cols) => ColMask::from_indices(cols.iter().copied().chain([key]).collect()),
-            None => ColMask::all(),
+            Some(cols) => {
+                ColumnSelection::from_indices(cols.iter().copied().chain([key]).collect())
+            }
+            None => ColumnSelection::all(),
         };
         let row_address = table.row_domain().exact_rows().is_some();
         let expansion = ScanRequest::project_columns(table.dtype(), None, read_cols)
@@ -65,7 +67,7 @@ impl ProbeBuild {
         let scope = host.scope();
         let pump = &host.pump;
         let mut session = scope.session();
-        let mut io = IoCx::new(&scope, &mut session);
+        let mut io = IoContext::new(&scope, &mut session);
         let concurrency = self.probe_source.config().lazy_footer_concurrency.max(1);
         let files = if row_address {
             pump.drive_open(table.expand_parts(&expansion, &mut io, concurrency))
@@ -89,7 +91,7 @@ impl ProbeBuild {
                 let expansion = &expansion;
                 async move {
                     let mut session = scope.session();
-                    let mut io = IoCx::new(scope, &mut session);
+                    let mut io = IoContext::new(scope, &mut session);
                     let plan = file.expand_files(expansion, &mut io, per_file).await?;
                     let plan = plan.preload_deletes(&mut io).await?;
                     let mut ctx = ExecutionCtx::new(self.probe_source.vortex_session().clone());
@@ -130,7 +132,7 @@ impl ProbeBuild {
         &self,
         plan: &Arc<Plan>,
         spans: Option<ZoneKeySpans<K>>,
-        proj_cols: &ColMask,
+        proj_cols: &ColumnSelection,
         keys: &[K],
         splits: usize,
         scheduler: &Arc<IoScheduler>,

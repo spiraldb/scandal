@@ -95,7 +95,7 @@ use scandal::io::{
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
 use scandal::plan::{
-    AggRequest, ConstantLeaf, Emit, IoCx, PartitionSequence, Plan, SubtreeOutput, ZoneBounds,
+    AggRequest, ConstantLeaf, Emit, IoContext, PartitionSequence, Plan, SubtreeOutput, ZoneBounds,
     ZoneSource,
 };
 
@@ -207,7 +207,7 @@ impl ZoneSource for SingleZoneEvidence {
         _input: &BoundExpression,
         agg: &AggregateFnRef,
         stat_dtype: &DType,
-        _io: &mut IoCx<'_>,
+        _io: &mut IoContext<'_>,
     ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
         let bounds = self.zone_bounds();
         let res =
@@ -239,7 +239,7 @@ fn eval_zone_proof(proof: &BoundExpression, col_dtype: &DType, zs: ZoneSummary, 
     let sched = Arc::new(IoScheduler::new(IoLimits::default(), None));
     let scope = sched.scope();
     let mut sess = scope.session();
-    let mut node_io = IoCx::new(&scope, &mut sess);
+    let mut node_io = IoContext::new(&scope, &mut sess);
     let mut exec_ctx = ExecutionCtx::new(EvidenceEvaluator::default_session().clone());
     let bounds = ev.zone_bounds();
     EvidenceEvaluator::eval_proof_now(proof, &ev, &bounds, &mut node_io, &mut exec_ctx)

@@ -16,7 +16,8 @@ use crate::kernel::{CompositeKeySpec, DuplicateKeyPolicy, SortKeyColumn, SortOrd
 use crate::plan::combinators::ConstantLeaf;
 use crate::plan::test_rows::TestRow;
 use crate::plan::{
-    ColMask, DeleteSource, FieldId, IoCx, PartitionRowIndex, PartitionSource, Plan, RowSet,
+    ColumnSelection, DeleteSource, FieldOrdinal, IoContext, PartitionRowIndex, PartitionSource,
+    Plan, RowSet,
 };
 use crate::scan::worker::WORKER_SESSION;
 use crate::split::ResolvedDeleteSource;
@@ -72,7 +73,7 @@ impl DeleteSource for DeleteAll {
     fn fetch_deleted<'a>(
         &'a self,
         surviving: &'a RowSet,
-        _io: &'a mut IoCx<'_>,
+        _io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<RowSet>> {
         async move { Ok(surviving.clone()) }.boxed()
     }
@@ -87,8 +88,8 @@ fn unresolved_delete_cannot_supersede_an_older_key() -> VortexResult<()> {
     });
     let mut merge = Merge::<i64>::open_runs(
         vec![(older, None), (newer, None)],
-        FieldId(0),
-        ColMask::all(),
+        FieldOrdinal(0),
+        ColumnSelection::all(),
         SortOrder::ascending_sql(),
         DuplicateKeyPolicy::LastWriteWins,
         Arc::new(IoScheduler::new(IoLimits::default(), None)),
@@ -130,8 +131,8 @@ fn disjoint_prefixes_pass_through_before_overlapping_keys_merge() -> VortexResul
     ] {
         let mut merge = Merge::open_runs(
             vec![run([0, 1, 3, 5]), run([-1, 2, 3, 4])],
-            FieldId(0),
-            ColMask::all(),
+            FieldOrdinal(0),
+            ColumnSelection::all(),
             SortOrder::ascending_sql(),
             duplicate_key_policy,
             Arc::new(IoScheduler::new(IoLimits::default(), None)),
@@ -211,8 +212,8 @@ fn sparse_merge_preserves_physical_deletes_across_pruned_partitions() -> VortexR
     let other = ConstantLeaf::new(Scalar::from(3_i64), 1).into_plan();
     let mut merge = Merge::<i64>::open_runs(
         vec![(run, None), (other, None)],
-        FieldId(0),
-        ColMask::all(),
+        FieldOrdinal(0),
+        ColumnSelection::all(),
         SortOrder::ascending_sql(),
         DuplicateKeyPolicy::KeepAll,
         Arc::new(IoScheduler::new(IoLimits::default(), None)),
@@ -240,8 +241,8 @@ fn point<K: Clone>(key: K) -> ZoneKeySpan<K> {
 #[test]
 fn leading_bound_must_include_full_keys_with_the_same_prefix() -> VortexResult<()> {
     let spec = CompositeKeySpec::try_new([
-        SortKeyColumn::ascending(FieldId(0)),
-        SortKeyColumn::ascending(FieldId(1)),
+        SortKeyColumn::ascending(FieldOrdinal(0)),
+        SortKeyColumn::ascending(FieldOrdinal(1)),
     ])?;
     let mut ctx = ExecutionCtx::new(WORKER_SESSION.clone());
     let prefix = spec.encode_prefix_scalars(&[Scalar::from(7_i64)], &mut ctx)?;
@@ -271,7 +272,7 @@ fn leading_bound_must_include_full_keys_with_the_same_prefix() -> VortexResult<(
         let mut merge = Merge::open_composite_runs(
             vec![run(9, prefix.clone()), run(suffix, full), run(5, middle)],
             spec.clone(),
-            ColMask::all(),
+            ColumnSelection::all(),
             duplicate_key_policy,
             Arc::new(IoScheduler::new(IoLimits::default(), None)),
         );
@@ -320,8 +321,8 @@ fn hidden_key_does_not_supersede_visible_key_or_determine_order() -> VortexResul
                 (nullable_pair([7, 41], true), None),
                 (nullable_pair([7, 99], false), None),
             ],
-            FieldId(0),
-            ColMask::from_paths([FieldPath::from_name("b")]),
+            FieldOrdinal(0),
+            ColumnSelection::from_paths([FieldPath::from_name("b")]),
             order,
             duplicate_key_policy,
             Arc::new(IoScheduler::new(IoLimits::default(), None)),
@@ -360,13 +361,13 @@ fn composite_winners_filter_parent_validity_in_local_coordinates() -> VortexResu
         vec![nullable_pair([1, 11], true), nullable_pair([0, 9], false)],
     );
     let spec = CompositeKeySpec::try_new([
-        SortKeyColumn::ascending(FieldId(0)),
-        SortKeyColumn::ascending(FieldId(1)),
+        SortKeyColumn::ascending(FieldOrdinal(0)),
+        SortKeyColumn::ascending(FieldOrdinal(1)),
     ])?;
     let mut merge = Merge::open_composite_runs(
         vec![(older, None), (newer, None)],
         spec,
-        ColMask::all(),
+        ColumnSelection::all(),
         DuplicateKeyPolicy::LastWriteWins,
         Arc::new(IoScheduler::new(IoLimits::default(), None)),
     );
@@ -425,13 +426,13 @@ fn combine_excludes_hidden_payloads_but_keeps_one_all_null_row() -> VortexResult
             let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
             let (progress, stats) = if composite {
                 let spec = CompositeKeySpec::try_new([
-                    SortKeyColumn::ascending(FieldId(0)),
-                    SortKeyColumn::ascending(FieldId(1)),
+                    SortKeyColumn::ascending(FieldOrdinal(0)),
+                    SortKeyColumn::ascending(FieldOrdinal(1)),
                 ])?;
                 let mut merge = Merge::open_composite_runs(
                     runs.into_iter().map(|run| (run, None)).collect(),
                     spec,
-                    ColMask::all(),
+                    ColumnSelection::all(),
                     DuplicateKeyPolicy::Combine,
                     scheduler,
                 );
@@ -439,8 +440,8 @@ fn combine_excludes_hidden_payloads_but_keeps_one_all_null_row() -> VortexResult
             } else {
                 let mut merge = Merge::<i64>::open_runs(
                     runs.into_iter().map(|run| (run, None)).collect(),
-                    FieldId(0),
-                    ColMask::all(),
+                    FieldOrdinal(0),
+                    ColumnSelection::all(),
                     SortOrder::ascending_sql(),
                     DuplicateKeyPolicy::Combine,
                     scheduler,
@@ -480,11 +481,11 @@ fn incompatible_key_fields_fail_before_passthrough_or_reads() -> VortexResult<()
     for bounded in [true, false] {
         let spans = |key: i64| bounded.then(|| vec![(0..1, point(key))]);
         for (field, first, second) in [
-            (FieldId(0), Arc::clone(&scalar), Arc::clone(&narrow)),
-            (FieldId(0), Arc::clone(&scalar), Arc::clone(&null)),
-            (FieldId(1), Arc::clone(&scalar), Arc::clone(&scalar)),
+            (FieldOrdinal(0), Arc::clone(&scalar), Arc::clone(&narrow)),
+            (FieldOrdinal(0), Arc::clone(&scalar), Arc::clone(&null)),
+            (FieldOrdinal(1), Arc::clone(&scalar), Arc::clone(&scalar)),
             (
-                FieldId(2),
+                FieldOrdinal(2),
                 nullable_pair([1, 2], true),
                 nullable_pair([2, 3], true),
             ),
@@ -492,7 +493,7 @@ fn incompatible_key_fields_fail_before_passthrough_or_reads() -> VortexResult<()
             let mut merge = Merge::<i64>::open_runs(
                 vec![(first, spans(1)), (second, spans(2))],
                 field,
-                ColMask::all(),
+                ColumnSelection::all(),
                 SortOrder::ascending_sql(),
                 DuplicateKeyPolicy::KeepAll,
                 Arc::clone(&scheduler),
@@ -504,8 +505,8 @@ fn incompatible_key_fields_fail_before_passthrough_or_reads() -> VortexResult<()
 
         let mut ctx = ExecutionCtx::new(WORKER_SESSION.clone());
         let spec = CompositeKeySpec::try_new([
-            SortKeyColumn::ascending(FieldId(0)),
-            SortKeyColumn::ascending(FieldId(1)),
+            SortKeyColumn::ascending(FieldOrdinal(0)),
+            SortKeyColumn::ascending(FieldOrdinal(1)),
         ])?;
         let prefix = spec.encode_prefix_scalars(&[Scalar::from(1_i64)], &mut ctx)?;
         let suffix = spec.encode_prefix_scalars(&[Scalar::from(2_i64)], &mut ctx)?;
@@ -540,8 +541,8 @@ fn incompatible_key_fields_fail_before_passthrough_or_reads() -> VortexResult<()
                     (nullable_pair([1, 2], true), spans(1)),
                     (Arc::clone(&second), spans(2)),
                 ],
-                FieldId(0),
-                ColMask::from_indices(vec![FieldId(1)]),
+                FieldOrdinal(0),
+                ColumnSelection::from_indices(vec![FieldOrdinal(1)]),
                 SortOrder::ascending_sql(),
                 DuplicateKeyPolicy::KeepAll,
                 Arc::clone(&scheduler),
@@ -558,7 +559,7 @@ fn incompatible_key_fields_fail_before_passthrough_or_reads() -> VortexResult<()
                     (second, bounded.then(|| vec![(0..1, point(suffix.clone()))])),
                 ],
                 spec.clone(),
-                ColMask::all(),
+                ColumnSelection::all(),
                 DuplicateKeyPolicy::KeepAll,
                 Arc::clone(&scheduler),
             );
@@ -574,13 +575,13 @@ fn incompatible_key_fields_fail_before_passthrough_or_reads() -> VortexResult<()
 fn unsupported_merge_projections_fail_before_passthrough() {
     let plan = nullable_pair([1, 2], true);
     for mask in [
-        ColMask::from_paths([FieldPath::from_name("b").push("nested")]),
-        ColMask::from_paths([FieldPath::from_name("missing")]),
-        ColMask::from_indices(vec![FieldId(2)]),
+        ColumnSelection::from_paths([FieldPath::from_name("b").push("nested")]),
+        ColumnSelection::from_paths([FieldPath::from_name("missing")]),
+        ColumnSelection::from_indices(vec![FieldOrdinal(2)]),
     ] {
         let mut merge = Merge::<i64>::open_runs(
             vec![(Arc::clone(&plan), Some(vec![(0..1, point(1_i64))]))],
-            FieldId(0),
+            FieldOrdinal(0),
             mask,
             SortOrder::ascending_sql(),
             DuplicateKeyPolicy::KeepAll,
@@ -598,8 +599,8 @@ fn disjoint_projected_zones_emit_the_projected_schema() -> VortexResult<()> {
             nullable_pair([1, 42], true),
             Some(vec![(0..1, point(1_i64))]),
         )],
-        FieldId(0),
-        ColMask::from_paths([FieldPath::from_name("b")]),
+        FieldOrdinal(0),
+        ColumnSelection::from_paths([FieldPath::from_name("b")]),
         SortOrder::ascending_sql(),
         DuplicateKeyPolicy::KeepAll,
         Arc::new(IoScheduler::new(IoLimits::default(), None)),

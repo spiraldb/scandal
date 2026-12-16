@@ -36,8 +36,8 @@ use scandal::plan::{
     ScalarCompareMode, and, col, compare_with_mode, gt_eq, like, lit,
 };
 use scandal::{
-    ByteRead, CoalesceConfig, ColMask, FieldId, IoCx, IoIntent, IoLimits, IoRequest, IoScheduler,
-    ObjectIdentity, ObjectSpec, PhysicalReadResult, Plan, ReadHint, RowSet,
+    ByteRead, CoalesceConfig, ColumnSelection, FieldOrdinal, IoContext, IoIntent, IoLimits,
+    IoRequest, IoScheduler, ObjectIdentity, ObjectSpec, PhysicalReadResult, Plan, ReadHint, RowSet,
 };
 use scandal_bench::open::expand_request;
 use scandal_bench::{DatasetGen, DatasetKind, RunMetrics, ThrottledObjectStore};
@@ -697,7 +697,7 @@ async fn bench_parquet_rs(
 
 fn build_pre_open_request(
     spec: &QuerySpec,
-    proj_mask: &ColMask,
+    proj_mask: &ColumnSelection,
 ) -> BenchResult<Option<ScanRequest>> {
     match spec.filter_kind {
         FilterKind::None => Ok(None),
@@ -707,14 +707,14 @@ fn build_pre_open_request(
             let mut aggs = vec![AggRequest::row_count()];
             if let Ok(r) = AggRequest::top_field(
                 &lineitem_dt,
-                FieldId(0),
+                FieldOrdinal(0),
                 Min.bind(NumericalAggregateOpts::default()),
             ) {
                 aggs.push(r);
             }
             if let Ok(r) = AggRequest::top_field(
                 &lineitem_dt,
-                FieldId(0),
+                FieldOrdinal(0),
                 Max.bind(NumericalAggregateOpts::default()),
             ) {
                 aggs.push(r);
@@ -878,7 +878,13 @@ async fn run_single_scandal_parquet(
         Some(file_len),
     );
 
-    let proj_mask = ColMask::from_indices(spec.project_cols.iter().copied().map(FieldId).collect());
+    let proj_mask = ColumnSelection::from_indices(
+        spec.project_cols
+            .iter()
+            .copied()
+            .map(FieldOrdinal)
+            .collect(),
+    );
     let pre_request = build_pre_open_request(spec, &proj_mask)?;
 
     #[cfg(unix)]
@@ -894,7 +900,7 @@ async fn run_single_scandal_parquet(
     let open_scope = scheduler.scope();
     let mut open_sess = open_scope.session();
     let (request, plan) = {
-        let mut node_io = IoCx::new(&open_scope, &mut open_sess);
+        let mut node_io = IoContext::new(&open_scope, &mut open_sess);
         let morsel_target = if is_agg {
             None
         } else if is_local && file_len < (2 << 20) {
@@ -1006,7 +1012,7 @@ async fn run_single_scandal_parquet(
             retain_scope.flush(&mut retain_sess);
         }
     } else {
-        let unioned_flt: ColMask;
+        let unioned_flt: ColumnSelection;
         let pf_cols = if !request.input_masks().filter_cols.is_empty() && file_len >= (4 << 20) {
             unioned_flt = union_col_masks(&request.input_masks().filter_cols);
             &unioned_flt
@@ -1279,15 +1285,15 @@ fn count_plan_morsels(plan: &Plan) -> usize {
     }
 }
 
-fn union_col_masks(masks: &[ColMask]) -> ColMask {
+fn union_col_masks(masks: &[ColumnSelection]) -> ColumnSelection {
     let mut ids = Vec::new();
     for m in masks {
         match m.indices() {
             Some(s) => ids.extend_from_slice(s),
-            None => return ColMask::all(),
+            None => return ColumnSelection::all(),
         }
     }
-    ColMask::from_indices(ids)
+    ColumnSelection::from_indices(ids)
 }
 
 async fn drive_open_future<F, T>(
@@ -1353,7 +1359,7 @@ where
 
 fn collect_announce_reads(
     plan: &Plan,
-    cols: &ColMask,
+    cols: &ColumnSelection,
     out: &mut Vec<IoRequest>,
 ) -> vortex::error::VortexResult<()> {
     match plan {

@@ -6,18 +6,18 @@ use vortex_array::dtype::{DType, FieldNames};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use crate::kernel::CompositeKeySpec;
-use crate::plan::{ColMask, Field, FieldId, FieldMask, FieldMaskOps};
+use crate::plan::{ColumnSelection, Field, FieldMask, FieldMaskOps, FieldOrdinal};
 
 use super::key::MergeKey;
 
 #[derive(Debug)]
 pub(super) struct MergeProjection {
-    pub keys: Vec<FieldId>,
-    pub key_mask: ColMask,
+    pub keys: Vec<FieldOrdinal>,
+    pub key_mask: ColumnSelection,
     key_types: Vec<DType>,
     pub encoding_slots: Vec<usize>,
-    pub payload: Vec<FieldId>,
-    pub payload_mask: ColMask,
+    pub payload: Vec<FieldOrdinal>,
+    pub payload_mask: ColumnSelection,
     pub payload_positions: Vec<usize>,
     pub key_positions: Vec<usize>,
     pub projected_keys: Vec<(usize, usize)>,
@@ -29,7 +29,7 @@ pub(super) struct MergeProjection {
 }
 
 impl MergeProjection {
-    pub fn new(leading: FieldId, spec: Option<&CompositeKeySpec>) -> Self {
+    pub fn new(leading: FieldOrdinal, spec: Option<&CompositeKeySpec>) -> Self {
         let mut keys = vec![leading];
         let mut encoding_slots = Vec::new();
         if let Some(spec) = spec {
@@ -45,12 +45,12 @@ impl MergeProjection {
             }
         }
         Self {
-            key_mask: ColMask::from_indices(keys.clone()),
+            key_mask: ColumnSelection::from_indices(keys.clone()),
             key_types: Vec::new(),
             keys,
             encoding_slots,
             payload: Vec::new(),
-            payload_mask: ColMask::from_indices(Vec::new()),
+            payload_mask: ColumnSelection::from_indices(Vec::new()),
             payload_positions: Vec::new(),
             key_positions: Vec::new(),
             projected_keys: Vec::new(),
@@ -64,7 +64,7 @@ impl MergeProjection {
 
     pub fn bind<'a, K: MergeKey>(
         &mut self,
-        mask: &ColMask,
+        mask: &ColumnSelection,
         mut schemas: impl Iterator<Item = &'a DType>,
     ) -> VortexResult<()> {
         let Some(first) = schemas.next() else {
@@ -103,7 +103,7 @@ impl MergeProjection {
             }
         }
         self.names = fields.map(|_| names.into_iter().collect());
-        self.payload_mask = ColMask::from_indices(self.payload.clone());
+        self.payload_mask = ColumnSelection::from_indices(self.payload.clone());
 
         for schema in std::iter::once(first).chain(schemas) {
             FieldMaskOps::check_names(schema)?;
@@ -150,7 +150,7 @@ impl MergeProjection {
     }
 
     fn validate_chunks(
-        field: FieldId,
+        field: FieldOrdinal,
         dtype: &DType,
         chunks: &[ArrayRef],
         rows: u64,
@@ -176,7 +176,7 @@ impl MergeProjection {
         Ok(())
     }
 
-    fn field(dtype: &DType, id: FieldId) -> VortexResult<DType> {
+    fn field(dtype: &DType, id: FieldOrdinal) -> VortexResult<DType> {
         match dtype {
             DType::Struct(fields, _) => fields.field_by_index(id.0),
             _ if id.0 == 0 => Some(dtype.clone()),
@@ -185,7 +185,7 @@ impl MergeProjection {
         .ok_or_else(|| vortex_err!("Missing merge field {}", id.0))
     }
 
-    fn resolve(mask: &ColMask, dtype: &DType) -> VortexResult<Vec<FieldId>> {
+    fn resolve(mask: &ColumnSelection, dtype: &DType) -> VortexResult<Vec<FieldOrdinal>> {
         let fields = dtype.as_struct_fields_opt();
         let ids = if let Some(ids) = mask.indices() {
             ids.to_vec()
@@ -201,17 +201,17 @@ impl MergeProjection {
                 let index = fields
                     .and_then(|sf| sf.find(name))
                     .ok_or_else(|| vortex_err!("Missing merge field {name}"))?;
-                ids.push(FieldId(index));
+                ids.push(FieldOrdinal(index));
             }
             ids.sort_unstable();
             ids.dedup();
             ids
         } else {
             (0..fields.map_or(1, |sf| sf.nfields()))
-                .map(FieldId)
+                .map(FieldOrdinal)
                 .collect()
         };
-        if fields.is_none() && ids != [FieldId(0)] {
+        if fields.is_none() && ids != [FieldOrdinal(0)] {
             vortex_bail!("Scalar merge must project its only field");
         }
         Ok(ids)

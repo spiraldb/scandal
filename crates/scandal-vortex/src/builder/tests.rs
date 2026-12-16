@@ -10,7 +10,7 @@ use scandal::budget::SegmentBudget;
 use scandal::format::ExpansionRequest;
 use scandal::io::{IoLimits, IoScheduler, ObjectSpec};
 use scandal::operator::scan::{Scan, ScanOrder, ScanRequest, ScanWorkerProgress};
-use scandal::plan::{ColMask, FieldId, IoCx, LazyNode, Plan};
+use scandal::plan::{ColumnSelection, FieldOrdinal, IoContext, LazyNode, Plan};
 use vortex_array::IntoArray;
 use vortex_array::arrays::{PrimitiveArray, StructArray};
 use vortex_array::dtype::DType;
@@ -63,7 +63,7 @@ impl LazyNode for File {
     fn expand<'a>(
         &'a self,
         _: &'a ExpansionRequest,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         Box::pin(async move {
             assert_eq!(thread::current().id(), self.driver);
@@ -98,8 +98,11 @@ fn lazy_open_dispatches_lowering_and_reuses_tail() -> VortexResult<()> {
         });
         let mut builder = VortexPlanBuilder::new(session, object).with_target_morsel_rows(None);
         builder.registry.register(lowerer.clone());
-        let request =
-            ScanRequest::project_columns(&dtype, None, ColMask::from_indices(vec![FieldId(0)]))?;
+        let request = ScanRequest::project_columns(
+            &dtype,
+            None,
+            ColumnSelection::from_indices(vec![FieldOrdinal(0)]),
+        )?;
         let plan = Arc::new(Plan::Lazy(Arc::new(File {
             builder,
             dtype,

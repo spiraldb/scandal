@@ -69,7 +69,7 @@ use scandal::operator::probe::{
 };
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
-use scandal::plan::{ColMask, FieldId, IoCx};
+use scandal::plan::{ColumnSelection, FieldOrdinal, IoContext};
 
 const ZONE_ROWS: usize = 1_024;
 
@@ -190,7 +190,7 @@ fn open_vortex_uncoalesced(
         let scope = scheduler.scope();
         let mut io_sess = scope.session();
         let mut fut = Box::pin(async {
-            let mut node_io = IoCx::new(&scope, &mut io_sess);
+            let mut node_io = IoContext::new(&scope, &mut io_sess);
             builder.open_run(&mut node_io).await
         });
         loop {
@@ -214,7 +214,7 @@ fn open_vortex_uncoalesced(
 fn measure_full_scan_io(
     session: &VortexSession,
     file_bytes: &ByteBuffer,
-    proj_cols: ColMask,
+    proj_cols: ColumnSelection,
 ) -> VortexResult<(usize, PumpStats)> {
     let (scheduler, file, mut io_stats) =
         open_vortex_uncoalesced(session, file_bytes, Some(ZONE_ROWS as u64))?;
@@ -304,8 +304,8 @@ fn sorted_run_rejects_same_shape_file_on_another_scheduler() -> VortexResult<()>
     let (other, _, _) = open(10_000)?;
     let result = SortedProbe::<i64>::builder_vortex(
         run,
-        FieldId(0),
-        ColMask::all(),
+        FieldOrdinal(0),
+        ColumnSelection::all(),
         SortOrder::ascending_sql(),
         SortedProbeOrderMode::KeyOrdered,
         other,
@@ -333,7 +333,7 @@ fn sorted_probe_vortex_integers_selectivities_and_dups() -> VortexResult<()> {
         Validity::NonNullable,
     )?;
     let file_bytes = write_vortex_chunked(&session, st, ZONE_ROWS)?;
-    let proj = ColMask::from_indices(vec![FieldId(0), FieldId(1)]);
+    let proj = ColumnSelection::from_indices(vec![FieldOrdinal(0), FieldOrdinal(1)]);
 
     let (full_rows, full_io) = measure_full_scan_io(&session, &file_bytes, proj.clone())?;
     assert_eq!(full_rows, n_rows);
@@ -383,7 +383,7 @@ fn sorted_probe_vortex_integers_selectivities_and_dups() -> VortexResult<()> {
             open_vortex_uncoalesced(&session, &file_bytes, Some(ZONE_ROWS as u64))?;
         let mut sorted_probe: SortedProbe<i64> = SortedProbe::builder_vortex(
             file,
-            FieldId(0),
+            FieldOrdinal(0),
             proj.clone(),
             SortOrder::ascending_sql(),
             SortedProbeOrderMode::KeyOrdered,
@@ -480,8 +480,8 @@ fn vortex_sorted_nan_tail_matches_probe_without_evidence() -> VortexResult<()> {
         let (scheduler, file, _) =
             open_vortex_uncoalesced(&session, &bytes, Some(ZONE_ROWS as u64))?;
         let mode = SortedProbeOrderMode::KeyOrdered;
-        let key = FieldId(0);
-        let proj = ColMask::from_indices(vec![key, FieldId(1)]);
+        let key = FieldOrdinal(0);
+        let proj = ColumnSelection::from_indices(vec![key, FieldOrdinal(1)]);
         let mut probe = if use_stats {
             let mut spec = file
                 .zone_spec(key)?
@@ -554,7 +554,7 @@ fn sorted_probe_vortex_alp_floats_minus_zero_and_outlier_patches() -> VortexResu
         Validity::NonNullable,
     )?;
     let file_bytes = write_vortex_chunked(&session, st, ZONE_ROWS)?;
-    let proj = ColMask::from_indices(vec![FieldId(0), FieldId(1)]);
+    let proj = ColumnSelection::from_indices(vec![FieldOrdinal(0), FieldOrdinal(1)]);
     let (_, full_io) = measure_full_scan_io(&session, &file_bytes, proj.clone())?;
 
     let outlier_val = floats[4 * ZONE_ROWS + 500];
@@ -565,7 +565,7 @@ fn sorted_probe_vortex_alp_floats_minus_zero_and_outlier_patches() -> VortexResu
         open_vortex_uncoalesced(&session, &file_bytes, Some(ZONE_ROWS as u64))?;
     let mut sorted_probe: SortedProbe<f64> = SortedProbe::builder_vortex(
         file,
-        FieldId(0),
+        FieldOrdinal(0),
         proj,
         SortOrder::ascending_sql(),
         SortedProbeOrderMode::KeyOrdered,
@@ -662,7 +662,7 @@ fn sorted_probe_vortex_fsst_strings_sparse_and_dense() -> VortexResult<()> {
         Validity::NonNullable,
     )?;
     let file_bytes = write_vortex_chunked(&session, st, ZONE_ROWS)?;
-    let proj = ColMask::from_indices(vec![FieldId(0), FieldId(1)]);
+    let proj = ColumnSelection::from_indices(vec![FieldOrdinal(0), FieldOrdinal(1)]);
     let (_, full_io) = measure_full_scan_io(&session, &file_bytes, proj.clone())?;
 
     eprintln!(
@@ -700,7 +700,7 @@ fn sorted_probe_vortex_fsst_strings_sparse_and_dense() -> VortexResult<()> {
             open_vortex_uncoalesced(&session, &file_bytes, Some(ZONE_ROWS as u64))?;
         let mut sorted_probe: SortedProbe<String> = SortedProbe::builder_vortex(
             file,
-            FieldId(0),
+            FieldOrdinal(0),
             proj.clone(),
             SortOrder::ascending_sql(),
             SortedProbeOrderMode::KeyOrdered,
@@ -812,7 +812,7 @@ fn sorted_probe_key_ordered_overlapping_multi_file_runs() -> VortexResult<()> {
             .with_target_morsel_rows(Some(ZONE_ROWS as u64))
             .with_initial_read_size(512);
         let mut fut = Box::pin(async {
-            let mut node_io = IoCx::new(&scope, &mut sess);
+            let mut node_io = IoContext::new(&scope, &mut sess);
             builder
                 .open_sans_io(Some(bytes_a.len() as u64), &mut node_io)
                 .await
@@ -837,7 +837,7 @@ fn sorted_probe_key_ordered_overlapping_multi_file_runs() -> VortexResult<()> {
             .with_target_morsel_rows(Some(ZONE_ROWS as u64))
             .with_initial_read_size(512);
         let mut fut = Box::pin(async {
-            let mut node_io = IoCx::new(&scope, &mut sess);
+            let mut node_io = IoContext::new(&scope, &mut sess);
             builder
                 .open_sans_io(Some(bytes_b.len() as u64), &mut node_io)
                 .await
@@ -857,8 +857,8 @@ fn sorted_probe_key_ordered_overlapping_multi_file_runs() -> VortexResult<()> {
 
     let mut sorted_probe: SortedProbe<i64> = SortedProbe::builder_runs(
         vec![(plan_a, None), (plan_b, None)],
-        FieldId(0),
-        ColMask::from_indices(vec![FieldId(0), FieldId(1)]),
+        FieldOrdinal(0),
+        ColumnSelection::from_indices(vec![FieldOrdinal(0), FieldOrdinal(1)]),
         SortOrder::ascending_sql(),
         SortedProbeOrderMode::KeyOrdered,
         Arc::clone(&scheduler),
@@ -959,13 +959,13 @@ fn sorted_probe_vortex_dict_runend_and_descending_sort_order() -> VortexResult<(
         Validity::NonNullable,
     )?;
     let dict_bytes = write_vortex_chunked(&session, st_dict, ZONE_ROWS)?;
-    let proj = ColMask::from_indices(vec![FieldId(0), FieldId(1)]);
+    let proj = ColumnSelection::from_indices(vec![FieldOrdinal(0), FieldOrdinal(1)]);
 
     let (sched_d, file, _) =
         open_vortex_uncoalesced(&session, &dict_bytes, Some(ZONE_ROWS as u64))?;
     let mut dict_probe: SortedProbe<String> = SortedProbe::builder_vortex(
         file,
-        FieldId(0),
+        FieldOrdinal(0),
         proj.clone(),
         SortOrder::ascending_sql(),
         SortedProbeOrderMode::KeyOrdered,
@@ -1035,7 +1035,7 @@ fn sorted_probe_vortex_dict_runend_and_descending_sort_order() -> VortexResult<(
         open_vortex_uncoalesced(&session, &desc_bytes, Some(ZONE_ROWS as u64))?;
     let mut run_end_probe: SortedProbe<i64> = SortedProbe::builder(
         file.plan_on(&sched_r)?,
-        FieldId(0),
+        FieldOrdinal(0),
         proj.clone(),
         desc_order,
         SortedProbeOrderMode::KeyOrdered,
@@ -1083,7 +1083,7 @@ fn sorted_probe_vortex_dict_runend_and_descending_sort_order() -> VortexResult<(
         open_vortex_uncoalesced(&session, &desc_zoned_bytes, Some(ZONE_ROWS as u64))?;
     let mut descending_probe: SortedProbe<i64> = SortedProbe::builder_vortex(
         file,
-        FieldId(0),
+        FieldOrdinal(0),
         proj,
         desc_order,
         SortedProbeOrderMode::KeyOrdered,
@@ -1158,8 +1158,8 @@ fn sorted_probe_composite_vortex_row_zone_gallop_and_anti_join() -> VortexResult
     let (sched, file, _) = open_vortex_uncoalesced(&session, &bytes, Some(zone_rows as u64))?;
 
     let key_spec = CompositeKeySpec::try_new([
-        SortKeyColumn::ascending(FieldId(0)),
-        SortKeyColumn::descending(FieldId(1)),
+        SortKeyColumn::ascending(FieldOrdinal(0)),
+        SortKeyColumn::descending(FieldOrdinal(1)),
     ])?;
 
     // Probe sorted composite keys in `(tenant_id ASC, ts DESC)` order:
@@ -1178,7 +1178,7 @@ fn sorted_probe_composite_vortex_row_zone_gallop_and_anti_join() -> VortexResult
     let mut sorted_probe: SortedProbe<RowKey> = SortedProbe::builder_vortex_composite(
         file,
         key_spec.clone(),
-        ColMask::from_indices(vec![FieldId(2)]),
+        ColumnSelection::from_indices(vec![FieldOrdinal(2)]),
         SortedProbeOrderMode::KeyOrdered,
         Arc::clone(&sched),
     )?
@@ -1204,7 +1204,7 @@ fn sorted_probe_composite_vortex_row_zone_gallop_and_anti_join() -> VortexResult
     let mut exclude_probe: SortedProbe<RowKey> = SortedProbe::builder_vortex_composite(
         file,
         key_spec,
-        ColMask::from_indices(vec![FieldId(2)]),
+        ColumnSelection::from_indices(vec![FieldOrdinal(2)]),
         SortedProbeOrderMode::KeyOrdered,
         Arc::clone(&sched_ex),
     )?
@@ -1259,8 +1259,8 @@ fn sorted_u32_falls_back_for_encoded_leaves() -> VortexResult<()> {
         let (scheduler, file, _) = open_vortex_uncoalesced(&session, &bytes, Some(5))?;
         let mut join = SortedProbe::open(
             file.plan_on(&scheduler)?,
-            FieldId(0),
-            ColMask::from_indices(vec![FieldId(0), FieldId(1)]),
+            FieldOrdinal(0),
+            ColumnSelection::from_indices(vec![FieldOrdinal(0), FieldOrdinal(1)]),
             SortOrder::ascending_sql(),
             SortedProbeOrderMode::KeyOrdered,
             scheduler,

@@ -28,7 +28,8 @@ use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
 use scandal::plan::{
     AggRequest, AggregateArgs, AggregateEmptyOptions, AggregateFnId, AggregateFnRef,
-    AggregateFnVTable, AggregateFnVTableExt, FieldId, IoCx, NumericalAggregateOpts, bound,
+    AggregateFnVTable, AggregateFnVTableExt, FieldOrdinal, IoContext, NumericalAggregateOpts,
+    bound,
 };
 use vortex_array::aggregate_fn::fns::{
     count::Count, max::Max, min::Min, null_count::NullCount, sum_v2::SumV2,
@@ -281,17 +282,17 @@ fn vortex_zoned_layout_folds_custom_aggregate_fn_vtable_in_zero_data_io() -> Vor
         AggRequest::row_count(),
         AggRequest::top_field(
             &schema_dt,
-            FieldId(1),
+            FieldOrdinal(1),
             Count.bind(NumericalAggregateOpts { skip_nans: false }),
         )?,
         AggRequest::top_field(
             &schema_dt,
-            FieldId(1),
+            FieldOrdinal(1),
             SumV2.bind(NumericalAggregateOpts { skip_nans: false }),
         )?,
         AggRequest::top_field(
             &schema_dt,
-            FieldId(1),
+            FieldOrdinal(1),
             VortexSumOfSquares.bind(AggregateEmptyOptions),
         )?,
     ];
@@ -310,7 +311,7 @@ fn vortex_zoned_layout_folds_custom_aggregate_fn_vtable_in_zero_data_io() -> Vor
     let (_, plan) = {
         let scope = scheduler.scope();
         let mut io_sess = scope.session();
-        let mut node_io = IoCx::new(&scope, &mut io_sess);
+        let mut node_io = IoContext::new(&scope, &mut io_sess);
         let builder = VortexPlanBuilder::new(session.clone(), obj)
             .with_target_morsel_rows(Some(ZONE_ROWS as u64));
         let expansion = request.for_expansion(&session);

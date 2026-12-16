@@ -272,7 +272,7 @@ mod iceberg {
     use object_store::{ObjectStoreExt, path::Path};
 
     use scandal::compile::ZoneStats;
-    use scandal::plan::FieldId;
+    use scandal::plan::FieldOrdinal;
     use vortex_array::scalar::Scalar;
 
     use super::super::{make_vortex_writer_session, write_vortex_bytes};
@@ -304,7 +304,7 @@ mod iceberg {
                 )
             };
             let excluded = entry("missing").with_column_bounds(
-                FieldId(0),
+                FieldOrdinal(0),
                 ZoneStats {
                     min: Some(Scalar::from(128_i64)),
                     max: Some(Scalar::from(255_i64)),

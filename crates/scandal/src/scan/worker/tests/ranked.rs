@@ -49,7 +49,7 @@ impl LazyNode for RankedFile {
     fn expand<'a>(
         &'a self,
         _: &'a ExpansionRequest,
-        _: &'a mut IoCx<'_>,
+        _: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         ready(Ok(self.data.clone())).boxed()
     }
@@ -605,8 +605,11 @@ fn billion_indexed_positions_start_with_and_without_a_pending_threshold() -> Vor
                 )
             })
             .transpose()?;
-        let request =
-            ScanProgram::compile(&dtype, predicate, ColMask::from_indices(vec![FieldId(0)]))?;
+        let request = ScanProgram::compile(
+            &dtype,
+            predicate,
+            ColumnSelection::from_indices(vec![FieldOrdinal(0)]),
+        )?;
         let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
         let scan = Scan::builder_with_scheduler(
             input,

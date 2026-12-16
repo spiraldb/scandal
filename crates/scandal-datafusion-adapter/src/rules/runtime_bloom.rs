@@ -10,13 +10,13 @@ use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::ExecutionPlan;
 use scandal::compile::MembershipClause;
 use scandal::format::IndexProbeCounters;
-use scandal::plan::FieldId;
+use scandal::plan::FieldOrdinal;
 use std::any::Any;
 use std::sync::Arc;
 use vortex_arrow::ArrowSessionExt;
 
 use crate::exec::ScandalExec;
-use crate::expr::extract_dynamic_field_ids;
+use crate::expr::extract_dynamic_field_ordinals;
 
 /// Host-built membership evidence bound to a single physical snapshot.
 /// Implementations must reject incompatible roots and field mappings.
@@ -26,7 +26,7 @@ pub trait MembershipIndex: std::fmt::Debug + Send + Sync {
         root: &Arc<scandal::plan::Plan>,
         schema: &arrow_schema::Schema,
     ) -> bool;
-    fn has_column(&self, column: FieldId) -> bool;
+    fn has_column(&self, column: FieldOrdinal) -> bool;
     fn bind(
         self: Arc<Self>,
         table: vortex_array::dtype::DType,
@@ -46,7 +46,7 @@ pub struct RuntimeBloomTelemetry {
 /// Runtime Bloom secondary-index attachment carried by [`ScandalExec`].
 #[derive(Debug)]
 pub struct RuntimeBloomAttachment {
-    monitored_cols: Vec<FieldId>,
+    monitored_cols: Vec<FieldOrdinal>,
     counters: Arc<IndexProbeCounters>,
 }
 
@@ -54,7 +54,7 @@ impl RuntimeBloomAttachment {
     /// Creates a [`RuntimeBloomAttachment`] monitoring `monitored_cols` for `DynamicFilterPhysicalExpr`
     /// or static `IN`-list predicates.
     #[must_use]
-    pub fn new(mut monitored_cols: Vec<FieldId>) -> Self {
+    pub fn new(mut monitored_cols: Vec<FieldOrdinal>) -> Self {
         monitored_cols.sort_unstable();
         monitored_cols.dedup();
         Self {
@@ -78,7 +78,7 @@ impl RuntimeBloomAttachment {
         Arc::clone(&self.counters)
     }
 
-    pub(crate) fn monitored_cols(&self) -> &[FieldId] {
+    pub(crate) fn monitored_cols(&self) -> &[FieldOrdinal] {
         &self.monitored_cols
     }
 
@@ -137,7 +137,7 @@ impl PhysicalOptimizerRule for RuntimeBloomFilterPushdown {
 
 /// Whether some file keeps a membership index on `col`: one its format owns, as the table plan
 /// says, or the host-built Vortex sidecar.
-fn has_bloom_index_for_col(scandal: &ScandalExec, col: FieldId) -> bool {
+fn has_bloom_index_for_col(scandal: &ScandalExec, col: FieldOrdinal) -> bool {
     let format_owned = scandal.table().plan().has_membership_index(col);
     let sidecar = scandal
         .config()
@@ -175,7 +175,7 @@ fn attach_indexes(scandal: &ScandalExec) -> Option<Arc<dyn ExecutionPlan>> {
     if scandal.dynamic_filters().is_empty() && scandal.pushed_predicates().is_empty() {
         return None;
     }
-    let mut cols = extract_dynamic_field_ids(
+    let mut cols = extract_dynamic_field_ordinals(
         scandal.dynamic_filters(),
         scandal.projection(),
         scandal.table_schema().as_ref(),

@@ -4,7 +4,7 @@ use crate::VortexRun;
 use scandal::io::IoScheduler;
 use scandal::kernel::{CompositeKeySpec, ProbeKey, RowKey, SortOrder};
 use scandal::operator::probe::{SortedProbe, SortedProbeBuilder, SortedProbeOrderMode};
-use scandal::plan::{ColMask, FieldId};
+use scandal::plan::{ColumnSelection, FieldOrdinal};
 use std::sync::Arc;
 use vortex_error::VortexResult;
 
@@ -14,8 +14,8 @@ pub trait VortexSortedProbeExt<K: ProbeKey>: Sized {
     /// segment onto `scheduler` (`FetchPriority::Pioneer`) before probing begins.
     fn builder_vortex(
         run: VortexRun,
-        key_col: FieldId,
-        proj_cols: ColMask,
+        key_col: FieldOrdinal,
+        proj_cols: ColumnSelection,
         order: SortOrder,
         order_mode: SortedProbeOrderMode,
         scheduler: Arc<IoScheduler>,
@@ -25,8 +25,8 @@ pub trait VortexSortedProbeExt<K: ProbeKey>: Sized {
 impl<K: ProbeKey + 'static> VortexSortedProbeExt<K> for SortedProbe<K> {
     fn builder_vortex(
         run: VortexRun,
-        key_col: FieldId,
-        proj_cols: ColMask,
+        key_col: FieldOrdinal,
+        proj_cols: ColumnSelection,
         order: SortOrder,
         order_mode: SortedProbeOrderMode,
         scheduler: Arc<IoScheduler>,
@@ -50,7 +50,7 @@ pub trait VortexCompositeSortedProbeExt: Sized {
     fn builder_vortex_composite(
         run: VortexRun,
         key_spec: CompositeKeySpec,
-        proj_cols: ColMask,
+        proj_cols: ColumnSelection,
         order_mode: SortedProbeOrderMode,
         scheduler: Arc<IoScheduler>,
     ) -> VortexResult<SortedProbeBuilder<RowKey>>;
@@ -60,7 +60,7 @@ impl VortexCompositeSortedProbeExt for SortedProbe<RowKey> {
     fn builder_vortex_composite(
         run: VortexRun,
         key_spec: CompositeKeySpec,
-        proj_cols: ColMask,
+        proj_cols: ColumnSelection,
         order_mode: SortedProbeOrderMode,
         scheduler: Arc<IoScheduler>,
     ) -> VortexResult<SortedProbeBuilder<RowKey>> {

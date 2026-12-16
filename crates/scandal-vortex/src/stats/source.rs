@@ -24,7 +24,7 @@ use scandal::compile::evidence::ZoneFacts;
 use scandal::compile::{EvidenceEvaluator, ZoneStats};
 use scandal::io::ObjectId;
 use scandal::plan::{
-    AggRequest, DynamicExprUpdates, EvidenceCost, IoCx, MetadataRequest, ResidentAggregates,
+    AggRequest, DynamicExprUpdates, EvidenceCost, IoContext, MetadataRequest, ResidentAggregates,
     ZoneBounds, ZoneSelection, ZoneSource, ZoneStatRequest,
 };
 
@@ -319,7 +319,7 @@ impl ZoneSource for VortexZoneSource {
         input: &'a BoundExpression,
         agg: &'a AggregateFnRef,
         stat_dtype: &'a DType,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Option<ArrayRef>>> {
         Box::pin(async move {
             let request = ZoneStatRequest {
@@ -334,7 +334,7 @@ impl ZoneSource for VortexZoneSource {
     fn bind_zone_stats<'a>(
         &'a self,
         requests: &'a [ZoneStatRequest<'a>],
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Option<ArrayRef>>>> {
         let slots: Vec<_> = requests
             .iter()
@@ -386,7 +386,7 @@ impl ZoneSource for VortexZoneSource {
         &'a self,
         proof: &'a BoundExpression,
         bounds: &'a ZoneBounds,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
         ctx: &'a mut ExecutionCtx,
     ) -> Option<BoxFuture<'a, VortexResult<Option<Mask>>>> {
         // Never promote a regional proof to the whole segment or evaluate
@@ -460,7 +460,7 @@ impl ZoneSource for VortexZoneSource {
         &'a self,
         requests: &'a [AggRequest],
         live: &'a ZoneSelection,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Vec<Option<Scalar>>>>> {
         let staged = self.prepare_table(self.aggregate_input(requests, live), io);
         let source = self.clone();
@@ -477,7 +477,7 @@ impl ZoneSource for VortexZoneSource {
         &'a self,
         req: &'a AggRequest,
         live: &'a ZoneSelection,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
         let batch = self.eval_aggregates(std::slice::from_ref(req), live, io);
         Box::pin(async move {

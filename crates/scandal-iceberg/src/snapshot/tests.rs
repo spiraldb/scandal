@@ -15,10 +15,10 @@ use scandal::kernel::morsel::DEFAULT_WORKERS;
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOptions, ScanOrder, ScanWorkerProgress};
 use scandal::plan::{
-    ConstantLeaf, DeleteSource, IoCx, LazyNode, PartitionSequence, Plan, PreloadedDeletes, RowSet,
-    bound,
+    ConstantLeaf, DeleteSource, IoContext, LazyNode, PartitionSequence, Plan, PreloadedDeletes,
+    RowSet, bound,
 };
-use scandal::plan::{DecodeCx, LeafNode, ReadBuffers};
+use scandal::plan::{DecodeContext, LeafNode, ReadBuffers};
 use scandal::split::WindowedPlan;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::buffer::BufferHandle;
@@ -36,7 +36,7 @@ async fn deferred_window_keeps_snapshot_offsets_across_prunable_files() -> Vorte
     let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
     let scope = scheduler.scope();
     let mut session = scope.session();
-    let mut io = IoCx::new(&scope, &mut session);
+    let mut io = IoContext::new(&scope, &mut session);
     let dtype = DType::Primitive(PType::I64, Nullability::NonNullable);
     let files = [1_i64, 2].map(|key| DataFileEntry {
         row_count: 4,
@@ -122,7 +122,7 @@ impl LeafNode for PayloadByte {
         &self,
         _: &RowSet,
         bufs: &ReadBuffers,
-        _: &mut DecodeCx<'_>,
+        _: &mut DecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         let Some(buf) = bufs.get(&self.0) else {
             vortex_bail!("missing snapshot payload")
@@ -262,7 +262,7 @@ impl LazyNode for DelayedFile {
     fn expand<'a>(
         &'a self,
         _: &'a ExpansionRequest,
-        _: &'a mut IoCx<'_>,
+        _: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         Box::pin(async move {
             self.opened.fetch_add(1, Ordering::Relaxed);
@@ -283,7 +283,7 @@ async fn batched_bounds_defer_survivors_until_explicit_expansion() -> VortexResu
     let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
     let scope = scheduler.scope();
     let mut session = scope.session();
-    let mut io = IoCx::new(&scope, &mut session);
+    let mut io = IoContext::new(&scope, &mut session);
     let dtype = DType::Primitive(PType::I64, Nullability::NonNullable);
     let opened = Arc::new(AtomicUsize::new(0));
     let files = (0..19)
@@ -370,7 +370,7 @@ impl DeleteSource for GatedDeletes {
     fn fetch_deleted<'a>(
         &'a self,
         surviving: &'a RowSet,
-        _io: &'a mut IoCx<'_>,
+        _io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<RowSet>> {
         Box::pin(async move {
             self.ready.notified().await;
@@ -388,7 +388,7 @@ async fn delete_union_admits_next_source_while_first_is_blocked() -> VortexResul
         let scheduler = Arc::new(IoScheduler::new(limits, None));
         let scope = scheduler.scope();
         let mut session = scope.session();
-        let mut io = IoCx::new(&scope, &mut session);
+        let mut io = IoContext::new(&scope, &mut session);
         let gated = |rows| {
             Arc::new(GatedDeletes {
                 ready: Notify::new(),

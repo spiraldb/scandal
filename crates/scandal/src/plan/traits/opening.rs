@@ -1,5 +1,5 @@
 //! Initial access to a header followed by fixed-size physical blocks.
-use super::IoCx;
+use super::IoContext;
 use crate::io::IoScope;
 use crate::io::scheduler::ReadAheadLease;
 use crate::io::{ByteRead, FetchPriority, IoIntent, IoRequest, ObjectId, ReadHint, ReadTarget};
@@ -40,7 +40,7 @@ impl BlockLookahead<'_> {
     /// share a single allowance, even if a previous offer is still in flight.
     pub fn offer_directory(
         &mut self,
-        io: &mut IoCx<'_>,
+        io: &mut IoContext<'_>,
         loaded: usize,
         width: u64,
         offsets: impl ExactSizeIterator<Item = u64>,
@@ -79,7 +79,7 @@ impl BlockLookahead<'_> {
     }
 }
 
-impl<'a> IoCx<'a> {
+impl<'a> IoContext<'a> {
     // Keep one physical slot and one block of credit free for a pointer
     // that turns out to be outside the directory. Coalescing can shrink
     // this footprint but cannot be assumed before dispatch.
@@ -194,7 +194,7 @@ impl<'a> IoCx<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ByteRead, FetchPriority, IoCx, OpeningBlocks, ReadTarget};
+    use super::{ByteRead, FetchPriority, IoContext, OpeningBlocks, ReadTarget};
     use crate::host::{HostIoDriver, MemoryObjectDriver};
     use crate::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
     use futures::FutureExt;
@@ -217,7 +217,7 @@ mod tests {
             driver.insert(object, vec![0; 136].into());
             let scope = scheduler.scope();
             let mut session = scope.session();
-            let mut io = IoCx::new(&scope, &mut session);
+            let mut io = IoContext::new(&scope, &mut session);
             let opening = io.read_opening_blocks(object, 8, 32, 0, 1);
             let mut stalled = None;
             for (read, ack) in scheduler.issue_reads(None, 2) {

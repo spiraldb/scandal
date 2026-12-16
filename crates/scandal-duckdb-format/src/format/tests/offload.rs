@@ -6,8 +6,8 @@ use scandal::host::HostIoDriver;
 use scandal::operator::scan::{Scan, ScanOrder, ScanRequest, ScanWorkerProgress};
 use scandal::operator::{ComputeResult, ComputeWork};
 use scandal::plan::{
-    AggRequest, AggregateFnVTableExt, ColMask, EvidenceCost, FieldId, FieldPath, IoCx,
-    NumericalAggregateOpts, ZoneSelection, ZoneSource, bound,
+    AggRequest, AggregateFnVTableExt, ColumnSelection, EvidenceCost, FieldOrdinal, FieldPath,
+    IoContext, NumericalAggregateOpts, ZoneSelection, ZoneSource, bound,
 };
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::fns::min::Min;
@@ -33,7 +33,7 @@ fn a_missing_metadata_block_leaves_resident_aggregate_siblings_intact() -> Vorte
     let f = Fixture::new()?;
     let scope = f.scheduler.scope();
     let mut session = scope.session();
-    let mut io = IoCx::new(&scope, &mut session);
+    let mut io = IoContext::new(&scope, &mut session);
     let db = f.block_on(DuckDbDatabase::open(f.object, &mut io))?;
     let table = Arc::new(
         db.catalog()
@@ -73,7 +73,7 @@ fn a_missing_metadata_block_leaves_resident_aggregate_siblings_intact() -> Vorte
     // The cold projected column cannot turn the cached predicate into
     // optional I/O under a policy that permits only resident evidence.
     assert_eq!(
-        source.zone_stat_cost_for(&ColMask::from_paths([FieldPath::from_name("id")])),
+        source.zone_stat_cost_for(&ColumnSelection::from_paths([FieldPath::from_name("id")])),
         Some(EvidenceCost::InMemory)
     );
     assert!(matches!(
@@ -203,12 +203,12 @@ fn check_column_dispatch(case: ScanCase) -> VortexResult<()> {
         ScanCase::Eager => ScanRequest::project_columns(
             plan.dtype(),
             None,
-            ColMask::from_indices(vec![FieldId(1)]),
+            ColumnSelection::from_indices(vec![FieldOrdinal(1)]),
         )?,
         ScanCase::Filtered => ScanRequest::project_columns(
             plan.dtype(),
             Some(bound::gt_eq(col(plan.dtype(), "k"), bound::lit(4_i64))),
-            ColMask::from_indices(vec![FieldId(2)]),
+            ColumnSelection::from_indices(vec![FieldOrdinal(2)]),
         )?,
     };
     let scan = Scan::builder_with_scheduler(

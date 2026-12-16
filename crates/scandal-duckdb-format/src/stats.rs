@@ -17,8 +17,8 @@ use vortex_error::{VortexResult, vortex_err};
 use scandal::compile::ZoneStats;
 use scandal::io::ObjectId;
 use scandal::plan::{
-    AggRequest, ColMask, EvidenceCost, FieldId, FieldMaskOps, IoCx, ResidentAggregates, ZoneBounds,
-    ZoneSelection, ZoneSource,
+    AggRequest, ColumnSelection, EvidenceCost, FieldMaskOps, FieldOrdinal, IoContext,
+    ResidentAggregates, ZoneBounds, ZoneSelection, ZoneSource,
 };
 
 use crate::catalog::{DuckDbColumnSegments, DuckDbStatsVecExt, DuckDbTableMeta};
@@ -36,7 +36,7 @@ pub struct DuckDbRowGroupEvidence {
     rg_rows: u64,
     has_deletes: bool,
     bounds: ZoneBounds,
-    col_cache: Arc<RwLock<FxHashMap<FieldId, Option<ZoneStats>>>>,
+    col_cache: Arc<RwLock<FxHashMap<FieldOrdinal, Option<ZoneStats>>>>,
 }
 
 impl fmt::Debug for DuckDbRowGroupEvidence {
@@ -77,14 +77,18 @@ impl DuckDbRowGroupEvidence {
         }
     }
 
-    /// Attaches `object_id` so deferred `PersistentColumnData` metadata blocks can be fetched on demand via `IoCx`.
+    /// Attaches `object_id` so deferred `PersistentColumnData` metadata blocks can be fetched on demand via `IoContext`.
     #[must_use]
     pub const fn with_object_id(mut self, object_id: ObjectId) -> Self {
         self.object_id = Some(object_id);
         self
     }
 
-    fn merge_and_cache(&self, col: FieldId, segments: &DuckDbColumnSegments) -> Option<ZoneStats> {
+    fn merge_and_cache(
+        &self,
+        col: FieldOrdinal,
+        segments: &DuckDbColumnSegments,
+    ) -> Option<ZoneStats> {
         let col_def = self.table.columns.get(col.0)?;
         let data_stats = segments.data.extract_stats_vec();
         let validity_stats = segments.validity.extract_stats_vec();
@@ -100,7 +104,10 @@ impl DuckDbRowGroupEvidence {
         entry.clone()
     }
 
-    fn try_column_zone_stats_sync(&self, col: FieldId) -> Result<Option<ZoneStats>, MetaReadError> {
+    fn try_column_zone_stats_sync(
+        &self,
+        col: FieldOrdinal,
+    ) -> Result<Option<ZoneStats>, MetaReadError> {
         if let Some(cached) = self.col_cache.read().get(&col) {
             return Ok(cached.clone());
         }
@@ -114,7 +121,7 @@ impl DuckDbRowGroupEvidence {
     }
 
     /// Lazily parses `PersistentColumnData` for `col` ($O(1)$ per referenced column) from already-loaded metadata.
-    pub fn column_zone_stats(&self, col: FieldId) -> VortexResult<Option<ZoneStats>> {
+    pub fn column_zone_stats(&self, col: FieldOrdinal) -> VortexResult<Option<ZoneStats>> {
         self.try_column_zone_stats_sync(col).map_err(|e| match e {
             MetaReadError::NeedBlock(b) => {
                 vortex_err!("Missing prefetched DuckDB metadata block {b}")
@@ -138,7 +145,7 @@ impl DuckDbRowGroupEvidence {
         ZoneStats::bind_stat_array(&[Some(st)], &self.bounds, input.dtype(), agg, stat_dtype)
     }
 
-    async fn ensure_segments(&self, col: FieldId, io: &mut IoCx<'_>) -> VortexResult<()> {
+    async fn ensure_segments(&self, col: FieldOrdinal, io: &mut IoContext<'_>) -> VortexResult<()> {
         if let Some(object) = self.object_id
             && !self.col_cache.read().contains_key(&col)
             && self.table.columns.get(col.0).is_some()
@@ -165,7 +172,7 @@ impl DuckDbRowGroupEvidence {
         &self,
         request: &AggRequest,
         live: &ZoneSelection,
-    ) -> ControlFlow<Vec<Option<Scalar>>, FieldId> {
+    ) -> ControlFlow<Vec<Option<Scalar>>, FieldOrdinal> {
         let n = live.selected_count();
         if n == 0 || live.zone_count() != self.bounds.len() || self.has_deletes {
             return Break(vec![None; n]);
@@ -230,10 +237,10 @@ impl ZoneSource for DuckDbRowGroupEvidence {
     }
 
     fn zone_stat_cost(&self) -> Option<EvidenceCost> {
-        self.zone_stat_cost_for(&ColMask::all())
+        self.zone_stat_cost_for(&ColumnSelection::all())
     }
 
-    fn zone_stat_cost_for(&self, columns: &ColMask) -> Option<EvidenceCost> {
+    fn zone_stat_cost_for(&self, columns: &ColumnSelection) -> Option<EvidenceCost> {
         if self.object_id.is_none() {
             return Some(EvidenceCost::InMemory);
         }
@@ -247,7 +254,7 @@ impl ZoneSource for DuckDbRowGroupEvidence {
                 return;
             };
             if !ptr.is_valid()
-                || col_cache.contains_key(&FieldId(col_idx))
+                || col_cache.contains_key(&FieldOrdinal(col_idx))
                 || self
                     .table
                     .has_cached_column_segments(self.row_group_idx, col_idx)
@@ -286,7 +293,7 @@ impl ZoneSource for DuckDbRowGroupEvidence {
         input: &'a BoundExpression,
         agg: &'a AggregateFnRef,
         stat_dtype: &'a DType,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Option<ArrayRef>>> {
         let Some(col) = FieldMaskOps::physical_field(input, &self.table.struct_dtype) else {
             return Box::pin(async { Ok(None) });
@@ -306,7 +313,7 @@ impl ZoneSource for DuckDbRowGroupEvidence {
         &'a self,
         req: &'a AggRequest,
         live_zones: &'a ZoneSelection,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
         let col = match self.aggregate_input(req, live_zones) {
             Break(answer) => return Box::pin(async move { Ok(answer) }),
@@ -334,7 +341,7 @@ mod tests {
     use vortex_error::{VortexResult, vortex_err};
 
     use scandal::io::ObjectId;
-    use scandal::plan::{ColMask, EvidenceCost, FieldId, ZoneSource};
+    use scandal::plan::{ColumnSelection, EvidenceCost, FieldOrdinal, ZoneSource};
 
     use crate::catalog::{DuckDbColumnDef, DuckDbRowGroupMeta, DuckDbTableMeta};
     use crate::deser::{MetaBlockPointer, MetadataBlockStore};
@@ -453,7 +460,7 @@ mod tests {
         block[4088..4096].copy_from_slice(&8u64.to_le_bytes());
         store.insert(7, Bytes::from(block));
         assert_eq!(
-            ev.zone_stat_cost_for(&ColMask::from_indices(vec![FieldId(0)])),
+            ev.zone_stat_cost_for(&ColumnSelection::from_indices(vec![FieldOrdinal(0)])),
             Some(EvidenceCost::InMemory)
         );
         assert!(matches!(

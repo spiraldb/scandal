@@ -55,9 +55,10 @@ use scandal::plan::LazyNode;
 use scandal::plan::{col, gt_eq, lit};
 use scandal::split::SplitterProgress;
 use scandal::{
-    ByteRead, CoalesceConfig, ColMask, DeleteSource, DuplicateKeyPolicy, FetchPriority, FieldId,
-    IoCx, IoIntent, IoLimits, IoRequest, IoScheduler, KeyMergeResult, LoserTree, ObjectId,
-    ObjectIdentity, ObjectSpec, PhysicalReadResult, Plan, ReadHint, RowSet, SortOrder, ZoneKeySpan,
+    ByteRead, CoalesceConfig, ColumnSelection, DeleteSource, DuplicateKeyPolicy, FetchPriority,
+    FieldOrdinal, IoContext, IoIntent, IoLimits, IoRequest, IoScheduler, KeyMergeResult, LoserTree,
+    ObjectId, ObjectIdentity, ObjectSpec, PhysicalReadResult, Plan, ReadHint, RowSet, SortOrder,
+    ZoneKeySpan,
 };
 use scandal_bench::open::full_request;
 use scandal_bench::{DatasetGen, DatasetKind, ThrottledMetrics, ThrottledObjectStore};
@@ -511,7 +512,7 @@ async fn bench_sorted_probe_vortex(
     iters: usize,
 ) -> BenchResult<(f64, usize, usize, Option<ThrottledMetrics>)> {
     let is_cloud = local_fs_path.is_none();
-    let proj_mask = ColMask::from_indices(cols.iter().copied().map(FieldId).collect());
+    let proj_mask = ColumnSelection::from_indices(cols.iter().copied().map(FieldOrdinal).collect());
     let order = SortOrder::ascending_sql();
     let mut samples = Vec::with_capacity(iters);
 
@@ -557,7 +558,7 @@ async fn bench_sorted_probe_vortex(
             let scope = scheduler.scope();
             let mut sess = scope.session();
             let mut open_fut = Box::pin(async {
-                let mut node_io = IoCx::new(&scope, &mut sess);
+                let mut node_io = IoContext::new(&scope, &mut sess);
                 open_vortex_plan(&spec, session, Some(8_192), &mut node_io).await
             });
             let (footer, plan) = drive_vortex_open_loop(
@@ -573,10 +574,10 @@ async fn bench_sorted_probe_vortex(
             let mut z_sess = scope.session();
             let spans_opt = if let Some(pending_zone_read) = VortexKeySpans::start_load(
                 &footer,
-                FieldId(0),
+                FieldOrdinal(0),
                 obj_id,
                 session,
-                &mut IoCx::new(&scope, &mut z_sess),
+                &mut IoContext::new(&scope, &mut z_sess),
             )? {
                 let handle = loop {
                     match pending_zone_read.batch.poll() {
@@ -612,7 +613,7 @@ async fn bench_sorted_probe_vortex(
         for shard_keys in shards {
             let mut sorted_probe = SortedProbe::builder(
                 Arc::clone(&plan),
-                FieldId(0),
+                FieldOrdinal(0),
                 proj_mask.clone(),
                 order,
                 SortedProbeOrderMode::Unordered,
@@ -674,7 +675,7 @@ async fn bench_sorted_probe_parquet(
     iters: usize,
 ) -> BenchResult<(f64, usize, usize, Option<ThrottledMetrics>)> {
     let is_cloud = local_fs_path.is_none();
-    let proj_mask = ColMask::from_indices(cols.iter().copied().map(FieldId).collect());
+    let proj_mask = ColumnSelection::from_indices(cols.iter().copied().map(FieldOrdinal).collect());
     let order = SortOrder::ascending_sql();
     let mut samples = Vec::with_capacity(iters);
 
@@ -721,12 +722,12 @@ async fn bench_sorted_probe_parquet(
             let scope = scheduler.scope();
             let mut sess = scope.session();
             let meta_fut = async {
-                let mut node_io = IoCx::new(&scope, &mut sess);
+                let mut node_io = IoContext::new(&scope, &mut sess);
                 let file = ParquetFile::open(&spec, session.clone(), &mut node_io).await?;
                 let spans = ParquetStatsExtractor::extract_sorted_probe_spans_for_row_groups::<i64>(
                     file.metadata(),
                     file.schema_map(),
-                    FieldId(0),
+                    FieldOrdinal(0),
                     None,
                     order,
                     session,
@@ -735,7 +736,7 @@ async fn bench_sorted_probe_parquet(
                     ScanRequest::project_columns(file.dtype(), None, proj_mask.clone())?
                         .with_requirements(ScanRequirements {
                             ordered: Some(OrderedScanRequirement {
-                                column: FieldId(0),
+                                column: FieldOrdinal(0),
                                 descending: false,
                                 verify_within_zones: false,
                                 fine_zones: true,
@@ -763,7 +764,7 @@ async fn bench_sorted_probe_parquet(
         for shard_keys in shards {
             let mut sorted_probe = SortedProbe::builder(
                 Arc::clone(&plan),
-                FieldId(0),
+                FieldOrdinal(0),
                 proj_mask.clone(),
                 order,
                 SortedProbeOrderMode::Unordered,
@@ -991,7 +992,7 @@ async fn bench_full_scan_vortex(
     iters: usize,
 ) -> BenchResult<(f64, Option<ThrottledMetrics>)> {
     let is_cloud = local_fs_path.is_none();
-    let proj_mask = ColMask::from_indices(cols.iter().copied().map(FieldId).collect());
+    let proj_mask = ColumnSelection::from_indices(cols.iter().copied().map(FieldOrdinal).collect());
     let mut samples = Vec::with_capacity(iters);
 
     for iter in 0..=iters {
@@ -1027,7 +1028,7 @@ async fn bench_full_scan_vortex(
             let scope = scheduler.scope();
             let mut sess = scope.session();
             let mut fut = Box::pin(async {
-                let mut node_io = IoCx::new(&scope, &mut sess);
+                let mut node_io = IoContext::new(&scope, &mut sess);
                 open_vortex_plan(&spec, session, None, &mut node_io).await
             });
             let (footer, plan) = drive_vortex_open_loop(
@@ -1093,7 +1094,7 @@ async fn bench_full_scan_parquet(
     iters: usize,
 ) -> BenchResult<(f64, Option<ThrottledMetrics>)> {
     let is_cloud = local_fs_path.is_none();
-    let proj_mask = ColMask::from_indices(cols.iter().copied().map(FieldId).collect());
+    let proj_mask = ColumnSelection::from_indices(cols.iter().copied().map(FieldOrdinal).collect());
     let mut samples = Vec::with_capacity(iters);
 
     for iter in 0..=iters {
@@ -1129,7 +1130,7 @@ async fn bench_full_scan_parquet(
             let scope = scheduler.scope();
             let mut sess = scope.session();
             let fut = async {
-                let mut node_io = IoCx::new(&scope, &mut sess);
+                let mut node_io = IoContext::new(&scope, &mut sess);
                 let file = ParquetFile::open(&spec, session.clone(), &mut node_io).await?;
                 let request = ScanRequest::project_columns(file.dtype(), None, proj_mask.clone())?
                     .with_hints(ScanHints {
@@ -1616,7 +1617,7 @@ async fn bench_scandal_merge(
     is_cloud: bool,
     iters: usize,
 ) -> BenchResult<(f64, usize, usize, u64, Option<ThrottledMetrics>)> {
-    let proj_cols = ColMask::all();
+    let proj_cols = ColumnSelection::all();
     let order = SortOrder::ascending_sql();
     let mut samples = Vec::with_capacity(iters);
 
@@ -1676,7 +1677,7 @@ async fn bench_scandal_merge(
                 let vx_s = session.clone();
                 let scope_r = &open_scope;
                 open_futs.push(Box::pin(async move {
-                    let mut node_io = IoCx::new(scope_r, sess_i);
+                    let mut node_io = IoContext::new(scope_r, sess_i);
                     VortexRun::open(spec, vx_s, Some(ZONE_LEN as u64), &mut node_io).await
                 }));
             }
@@ -1724,7 +1725,7 @@ async fn bench_scandal_merge(
 
         let mut merge = Merge::<i64>::builder_vortex_runs(
             vortex_runs,
-            FieldId(0),
+            FieldOrdinal(0),
             proj_cols.clone(),
             order,
             duplicate_key_policy,
@@ -1855,7 +1856,7 @@ impl DeleteSource for LazyObjectPuffinDvSource {
     fn fetch_deleted<'a>(
         &'a self,
         surviving: &'a RowSet,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
     ) -> futures::future::BoxFuture<'a, vortex::error::VortexResult<RowSet>> {
         self.fetch_calls.fetch_add(1, Ordering::SeqCst);
         self.bytes_read
@@ -2037,7 +2038,7 @@ async fn bench_puffin_dv_vortex_nvme(
     expected_live: usize,
     iters: usize,
 ) -> BenchResult<f64> {
-    let proj_mask = ColMask::from_indices(cols.iter().copied().map(FieldId).collect());
+    let proj_mask = ColumnSelection::from_indices(cols.iter().copied().map(FieldOrdinal).collect());
     let mut samples = Vec::with_capacity(iters);
 
     for iter in 0..=iters {
@@ -2075,7 +2076,7 @@ async fn bench_puffin_dv_vortex_nvme(
 
             let mut vx_sess = scope.session();
             let mut open_fut = Box::pin(async {
-                let mut node_io = IoCx::new(&scope, &mut vx_sess);
+                let mut node_io = IoContext::new(&scope, &mut vx_sess);
                 open_vortex_plan(&vx_spec, session, None, &mut node_io).await
             });
 
@@ -2621,7 +2622,7 @@ async fn open_vortex_plan(
     spec: &ObjectSpec,
     session: &VortexSession,
     target_morsel_rows: Option<u64>,
-    io: &mut IoCx<'_>,
+    io: &mut IoContext<'_>,
 ) -> vortex::error::VortexResult<(vortex_file::Footer, Arc<Plan>)> {
     let node = VortexFileNode::open(spec, session.clone(), io).await?;
     let request = full_request(node.dtype())?
@@ -2776,7 +2777,7 @@ fn build_arrow_target_field_fast(
 
 fn collect_announce_reads(
     plan: &Plan,
-    cols: &ColMask,
+    cols: &ColumnSelection,
     out: &mut Vec<IoRequest>,
 ) -> vortex::error::VortexResult<()> {
     match plan {

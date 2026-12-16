@@ -7,7 +7,7 @@
 //! File-backed nodes use two operations.
 //!
 //! 1. **Open** ([`FileFormat::open`]), once per file and cacheable across queries: read the footer
-//!    through the sans-IO [`IoCx`]. Keep immutable facts and describe any optional inputs.
+//!    through the sans-IO [`IoContext`]. Keep immutable facts and describe any optional inputs.
 //!    Retaining the node does not request those inputs. The node keeps the file's [`ObjectSpec`] but no
 //!    [`crate::io::ObjectId`], because object ids belong to one request's scheduler.
 //! 2. **Expand** ([`LazyNode::expand`]), once per file per request: register the file on the
@@ -15,7 +15,7 @@
 //!    request's conjuncts and honouring its [`ScanRequirements`]. Expanding may read metadata open left
 //!    behind (Parquet page indexes, say).
 //!
-//! Every method answers from metadata already in memory except those that take a [`IoCx`]; the
+//! Every method answers from metadata already in memory except those that take a [`IoContext`]; the
 //! sync ones run inside engine optimizer rules, which cannot wait for I/O.
 
 mod directory;
@@ -47,7 +47,7 @@ pub use self::snapshot::DirectorySnapshot;
 pub use self::zones::ZoneAnswers;
 use crate::io::ObjectSpec;
 pub use crate::plan::demand::SubtreeDemand;
-use crate::plan::{IoCx, LazyNode};
+use crate::plan::{IoContext, LazyNode};
 pub use crate::scan::planner::opening::{
     OpeningEvidence, PrunedWindows, ZoneDemand, ZoneInputs, ZonePart,
 };
@@ -70,18 +70,18 @@ pub trait FileFormat: Send + Sync + fmt::Debug + 'static {
     }
 
     /// Describe a footer that can be opened from a supplied object suffix.
-    /// Readers use [`IoCx::read_footer_tail`] under the final binding, whether
+    /// Readers use [`IoContext::read_footer_tail`] under the final binding, whether
     /// or not a host discovered the revision and size with a suffix probe.
     fn footer_layout(&self) -> Option<FooterLayout> {
         None
     }
 
     /// Read only the metadata needed to start [`LazyNode::expand`]. Use
-    /// [`IoCx::bind_object`] before reading bytes. A reusable node retains the
+    /// [`IoContext::bind_object`] before reading bytes. A reusable node retains the
     /// descriptor and binds it again at expansion on the current host.
     fn open<'a>(
         &'a self,
         object: &'a ObjectSpec,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>>;
 }

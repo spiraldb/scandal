@@ -7,8 +7,8 @@ use vortex_functions::list_contains::{InList, ListContains};
 
 use super::MembershipClause;
 use crate::plan::{
-    BoundExpression, Expression, FieldId, FloatOrder, ScalarCompareMode, ScalarFnExprExt, and, col,
-    compare_with_mode, eq, get_item, gt, lit, or,
+    BoundExpression, Expression, FieldOrdinal, FloatOrder, ScalarCompareMode, ScalarFnExprExt, and,
+    col, compare_with_mode, eq, get_item, gt, lit, or,
 };
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 
@@ -48,7 +48,7 @@ fn i64_list(values: &[i64]) -> Scalar {
 }
 
 /// `(column, literals)` of every clause, literals rendered for comparison.
-fn shape(expr: &Expression) -> VortexResult<Vec<(FieldId, Vec<String>)>> {
+fn shape(expr: &Expression) -> VortexResult<Vec<(FieldOrdinal, Vec<String>)>> {
     Ok(MembershipClause::extract_all(&bind(expr)?)
         .into_iter()
         .map(|c| {
@@ -71,11 +71,11 @@ fn lits(values: &[i64]) -> Vec<String> {
 fn equality_on_either_side_names_the_column() -> VortexResult<()> {
     assert_eq!(
         shape(&eq(col("b"), lit(7_i64)))?,
-        vec![(FieldId(1), lits(&[7]))]
+        vec![(FieldOrdinal(1), lits(&[7]))]
     );
     assert_eq!(
         shape(&eq(lit(7_i64), col("b")))?,
-        vec![(FieldId(1), lits(&[7]))]
+        vec![(FieldOrdinal(1), lits(&[7]))]
     );
     Ok(())
 }
@@ -87,7 +87,7 @@ fn list_membership_in_both_spellings() -> VortexResult<()> {
     let contains = ListContains.new_expr(mode, [lit(list.clone()), col("a")]);
     let in_list = InList.new_expr(mode, [col("a"), lit(list)]);
     for expr in [contains, in_list] {
-        assert_eq!(shape(&expr)?, vec![(FieldId(0), lits(&[1, 2, 3]))]);
+        assert_eq!(shape(&expr)?, vec![(FieldOrdinal(0), lits(&[1, 2, 3]))]);
     }
     Ok(())
 }
@@ -100,7 +100,7 @@ fn conjunction_yields_one_clause_per_membership_conjunct() -> VortexResult<()> {
     );
     assert_eq!(
         shape(&expr)?,
-        vec![(FieldId(0), lits(&[1])), (FieldId(1), lits(&[5]))]
+        vec![(FieldOrdinal(0), lits(&[1])), (FieldOrdinal(1), lits(&[5]))]
     );
     Ok(())
 }
@@ -111,7 +111,7 @@ fn disjunction_on_one_column_merges_literals() -> VortexResult<()> {
         or(eq(col("a"), lit(1_i64)), eq(col("a"), lit(2_i64))),
         eq(lit(3_i64), col("a")),
     );
-    assert_eq!(shape(&expr)?, vec![(FieldId(0), lits(&[1, 2, 3]))]);
+    assert_eq!(shape(&expr)?, vec![(FieldOrdinal(0), lits(&[1, 2, 3]))]);
     Ok(())
 }
 

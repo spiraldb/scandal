@@ -34,7 +34,7 @@ use scandal::kernel::LateMaterializationMode;
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder};
 use scandal::plan::{LazyNode, Plan, col, lit, lt};
-use scandal::{ColMask, FieldId, IoCx, IoLimits, IoScheduler, ObjectSpec};
+use scandal::{ColumnSelection, FieldOrdinal, IoContext, IoLimits, IoScheduler, ObjectSpec};
 use scandal_bench::ThrottledObjectStore;
 use scandal_bench::compat::PartitionStream;
 use scandal_parquet::{ParquetFormat, ParquetSession};
@@ -243,7 +243,7 @@ async fn open_warm(
     let node = {
         let scope = sched.scope();
         let mut io_sess = scope.session();
-        let mut node_io = IoCx::new(&scope, &mut io_sess);
+        let mut node_io = IoContext::new(&scope, &mut io_sess);
         let mut fut = format.open(&spec, &mut node_io);
         futures::future::poll_fn(|cx| {
             let poll = fut.as_mut().poll(cx);
@@ -302,7 +302,7 @@ async fn bench_scandal_vortex(
         let request = ScanRequest::project_columns(
             plan.dtype(),
             pred,
-            ColMask::from_indices(vec![FieldId(1)]),
+            ColumnSelection::from_indices(vec![FieldOrdinal(1)]),
         )?;
         let scan = Arc::new(
             Scan::builder_with_scheduler(plan, request, Arc::clone(&sched), ScanOrder::Unordered)?
@@ -383,7 +383,7 @@ async fn bench_scandal_parquet(
         let request = ScanRequest::project_columns(
             plan.dtype(),
             pred,
-            ColMask::from_indices(vec![FieldId(1)]),
+            ColumnSelection::from_indices(vec![FieldOrdinal(1)]),
         )?;
         let scan = Arc::new(
             Scan::builder_with_scheduler(plan, request, Arc::clone(&sched), ScanOrder::Unordered)?

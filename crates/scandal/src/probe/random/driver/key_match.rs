@@ -16,7 +16,7 @@ use vortex_error::{VortexResult, vortex_bail};
 use vortex_mask::Mask;
 
 use crate::kernel::{SortDirection, SortOrder};
-use crate::plan::{ColMask, FieldId, KeySlice, RowSet};
+use crate::plan::{ColumnSelection, FieldOrdinal, KeySlice, RowSet};
 use crate::probe::projection::{ReadyProjection, logical_keys};
 use crate::probe::random::batch::CompositeKey;
 use crate::probe::search::Search;
@@ -32,7 +32,7 @@ impl KeySchema {
         tasks: &[KeyChunkTask],
         mut wave: ReadyProjection,
         slots: &CanonicalSlots,
-        columns: &ColMask,
+        columns: &ColumnSelection,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Payload> {
         let mut payload = Payload::default();

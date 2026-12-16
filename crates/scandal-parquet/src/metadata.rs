@@ -30,7 +30,7 @@ use scandal::cache::PlanCacheIdentity;
 use scandal::compile::CompiledConjunct;
 use scandal::format::{ExpansionRequest, FooterLayout};
 use scandal::io::{ByteRead, FetchPriority, ObjectId, ObjectIdentity, ReadTarget};
-use scandal::plan::{ColMask, FieldId, FieldMaskOps, IoCx, LazyNode, Plan};
+use scandal::plan::{ColumnSelection, FieldMaskOps, FieldOrdinal, IoContext, LazyNode, Plan};
 
 use super::ParquetFile;
 use super::page_index::{PageIndexLeaves, PageIndexScan};
@@ -165,7 +165,7 @@ pub(crate) fn arrow_schema_to_vortex_dtype(
     ))
 }
 
-/// Precomputed $O(1)$ mapping between top-level Arrow/Parquet root fields (`FieldId`) and
+/// Precomputed $O(1)$ mapping between top-level Arrow/Parquet root fields (`FieldOrdinal`) and
 /// contiguous physical leaf column ranges `[leaf_start..leaf_end)` in `SchemaDescriptor`.
 #[derive(Clone, Debug)]
 pub struct ParquetSchemaMap {
@@ -191,7 +191,7 @@ impl ParquetSchemaMap {
     pub fn try_new_selective(
         metadata: &Arc<ParquetMetaData>,
         options: ArrowReaderOptions,
-        needed_roots: Option<&[FieldId]>,
+        needed_roots: Option<&[FieldOrdinal]>,
         session: &VortexSession,
     ) -> VortexResult<Self> {
         let arrow_meta =
@@ -253,9 +253,9 @@ impl ParquetSchemaMap {
     /// Resolve projection and predicate dependencies without converting unused root types.
     pub(crate) fn for_scan(
         metadata: &Arc<ParquetMetaData>,
-        cols: &ColMask,
+        cols: &ColumnSelection,
         conjuncts: &[CompiledConjunct],
-        extra: &[FieldId],
+        extra: &[FieldOrdinal],
         session: &VortexSession,
     ) -> VortexResult<Self> {
         let schema = metadata.file_metadata().schema_descr();
@@ -267,7 +267,7 @@ impl ParquetSchemaMap {
                 for (idx, field) in schema.root_schema().get_fields().iter().enumerate() {
                     let name = scandal::plan::Field::Name(FieldName::from(field.name()));
                     if !FieldMaskOps::step(paths, &name).is_empty() {
-                        roots.push(FieldId(idx));
+                        roots.push(FieldOrdinal(idx));
                     }
                 }
             } else {
@@ -320,14 +320,14 @@ impl ParquetSchemaMap {
 
     /// Returns the contiguous Parquet leaf column indices `[start..end)` for top-level `field`.
     #[must_use]
-    pub fn leaf_range(&self, field: FieldId) -> Option<Range<usize>> {
+    pub fn leaf_range(&self, field: FieldOrdinal) -> Option<Range<usize>> {
         self.root_leaf_ranges.get(field.0).cloned()
     }
 
-    /// Returns the top-level `FieldId` owning physical `leaf_idx`.
+    /// Returns the top-level `FieldOrdinal` owning physical `leaf_idx`.
     #[must_use]
-    pub fn root_for_leaf(&self, leaf_idx: usize) -> Option<FieldId> {
-        self.leaf_to_root.get(leaf_idx).copied().map(FieldId)
+    pub fn root_for_leaf(&self, leaf_idx: usize) -> Option<FieldOrdinal> {
+        self.leaf_to_root.get(leaf_idx).copied().map(FieldOrdinal)
     }
 
     /// Resolves a nested `FieldPath` (e.g. `user.address.zip`) to `(physical_leaf_idx, Arrow Field)`
@@ -347,7 +347,7 @@ impl ParquetSchemaMap {
             .fields()
             .iter()
             .position(|f| f.name() == root_name.as_ref())?;
-        let leaf_range = self.leaf_range(FieldId(root_idx))?;
+        let leaf_range = self.leaf_range(FieldOrdinal(root_idx))?;
         let mut cur_arrow = Arc::clone(&self.arrow_schema.fields()[root_idx]);
         let mut cur_pq = Arc::clone(&parquet_schema.root_schema().get_fields()[root_idx]);
         let mut leaf_cursor = leaf_range.start;
@@ -406,7 +406,7 @@ impl ParquetSchemaMap {
         let root_pq_fields = parquet_schema.root_schema().get_fields();
         let mut leaves = Vec::new();
         for idx in indices {
-            let Some(range) = self.leaf_range(FieldId(idx)) else {
+            let Some(range) = self.leaf_range(FieldOrdinal(idx)) else {
                 continue;
             };
             let Some(sf) = sf_opt else {
@@ -465,11 +465,11 @@ impl ParquetSchemaMap {
             cur += cnt;
         }
     }
-    /// Expands a top-level `ColMask` into sorted physical leaf column indices in $O(K)$.
+    /// Expands a top-level `ColumnSelection` into sorted physical leaf column indices in $O(K)$.
     #[must_use]
     pub fn expand_leaf_columns(
         &self,
-        cols: &ColMask,
+        cols: &ColumnSelection,
         parquet_schema: &SchemaDescriptor,
     ) -> Vec<usize> {
         if let Some(masks) = cols.field_masks() {
@@ -616,12 +616,12 @@ impl ParquetRangeSlicer {
         Ok(Bytes::from(assembled))
     }
 
-    /// Drives an async batch fetch of `ranges` through `IoScheduler` (`IoCx` sans-IO coroutine).
+    /// Drives an async batch fetch of `ranges` through `IoScheduler` (`IoContext` sans-IO coroutine).
     pub async fn fetch_ranges(
         object_id: ObjectId,
         ranges: &[Range<u64>],
         priority: FetchPriority,
-        io: &mut IoCx<'_>,
+        io: &mut IoContext<'_>,
     ) -> VortexResult<Vec<Bytes>> {
         let targets = Self::build_targets(object_id, ranges)?;
         if targets.is_empty() {
@@ -710,7 +710,7 @@ impl ParquetMetadataLoader {
     ///
     /// A supplied opening suffix already carries the first footer bytes.
     /// Otherwise a suffix resolves an unknown length in the same read.
-    pub async fn resolve(object_id: ObjectId, io: &mut IoCx<'_>) -> VortexResult<Self> {
+    pub async fn resolve(object_id: ObjectId, io: &mut IoContext<'_>) -> VortexResult<Self> {
         if let Some(len) = io.scheduler().object_len(object_id) {
             return Ok(Self::new(object_id, len));
         }
@@ -748,14 +748,14 @@ impl ParquetMetadataLoader {
     }
 
     /// Phase 1: Loads `ParquetMetaData` with `PageIndexPolicy::Skip` (zero page-index I/O).
-    pub async fn load_footer(&self, io: &mut IoCx<'_>) -> VortexResult<Arc<ParquetMetaData>> {
+    pub async fn load_footer(&self, io: &mut IoContext<'_>) -> VortexResult<Arc<ParquetMetaData>> {
         let (meta, _tail) = self.load_footer_with_tail(io).await?;
         Ok(meta)
     }
 
     pub(crate) async fn load_footer_with_tail(
         &self,
-        io: &mut IoCx<'_>,
+        io: &mut IoContext<'_>,
     ) -> VortexResult<(Arc<ParquetMetaData>, Option<(Range<u64>, Bytes)>)> {
         io.check_footer_extent(self.object_id, self.file_len)?;
         let cached_tail = match &self.prefetched_tail {
@@ -773,7 +773,7 @@ impl ParquetMetadataLoader {
         Ok((metadata, cached_tail))
     }
 
-    async fn read_tail(&self, io: &mut IoCx<'_>) -> VortexResult<(Range<u64>, Bytes)> {
+    async fn read_tail(&self, io: &mut IoContext<'_>) -> VortexResult<(Range<u64>, Bytes)> {
         // Explicit multi-chunk windows use the same stitching as column reads.
         let window = self.tail_prefetch_bytes.map(|n| n.min(self.file_len));
         if let Some(len) = window.filter(|&n| n > MAX_SINGLE_READ_BYTES) {
@@ -814,7 +814,7 @@ impl ParquetMetadataLoader {
         surviving_row_groups: &[usize],
         filter_leaves: &[usize],
         offset_leaves: &[usize],
-        io: &mut IoCx<'_>,
+        io: &mut IoContext<'_>,
     ) -> VortexResult<Arc<ParquetMetaData>> {
         self.load_page_indexes_with_tail(
             metadata,
@@ -831,7 +831,7 @@ impl ParquetMetadataLoader {
         &self,
         metadata: Arc<ParquetMetaData>,
         tail: Option<(Range<u64>, Bytes)>,
-        io: &mut IoCx<'_>,
+        io: &mut IoContext<'_>,
     ) -> VortexResult<Arc<ParquetMetaData>> {
         self.decode(io, tail, move |len| {
             Ok(ParquetMetaDataPushDecoder::try_new_with_metadata(
@@ -850,7 +850,7 @@ impl ParquetMetadataLoader {
         filter_leaves: &[usize],
         offset_leaves: &[usize],
         cached_tail: Option<&(Range<u64>, Bytes)>,
-        io: &mut IoCx<'_>,
+        io: &mut IoContext<'_>,
     ) -> VortexResult<Arc<ParquetMetaData>> {
         if surviving_row_groups.is_empty() || (filter_leaves.is_empty() && offset_leaves.is_empty())
         {
@@ -872,7 +872,8 @@ impl ParquetMetadataLoader {
         let filter = filter_leaves.to_vec();
         let offsets = offset_leaves.to_vec();
         self.decode(io, cached_tail.cloned(), move |len| {
-            let col_mask = ColumnChunkMask::row_groups_and_columns(groups.iter().copied(), filter);
+            let column_selection =
+                ColumnChunkMask::row_groups_and_columns(groups.iter().copied(), filter);
             let off_mask = ColumnChunkMask::row_groups_and_columns(groups, offsets);
             Ok(ParquetMetaDataPushDecoder::try_new_with_metadata(
                 len,
@@ -880,7 +881,7 @@ impl ParquetMetadataLoader {
             )?
             .with_column_index_policy(col_idx_policy)
             .with_offset_index_policy(off_idx_policy)
-            .with_column_index_mask(col_mask)
+            .with_column_index_mask(column_selection)
             .with_offset_index_mask(off_mask))
         })
         .await
@@ -889,7 +890,7 @@ impl ParquetMetadataLoader {
     /// Build and advance the decoder in the same job, suspending only for missing ranges.
     async fn decode(
         &self,
-        io: &mut IoCx<'_>,
+        io: &mut IoContext<'_>,
         tail: Option<(Range<u64>, Bytes)>,
         start: impl FnOnce(u64) -> Result<ParquetMetaDataPushDecoder, ParquetError> + Send + 'static,
     ) -> VortexResult<Arc<ParquetMetaData>> {
@@ -933,10 +934,10 @@ impl ParquetMetadataLoader {
     /// 3. Fetches `ColumnIndex` + `OffsetIndex` ONLY for surviving RowGroups and required columns.
     pub async fn load_pruned(
         &self,
-        cols: &ColMask,
+        cols: &ColumnSelection,
         conjuncts: &[CompiledConjunct],
         session: &VortexSession,
-        io: &mut IoCx<'_>,
+        io: &mut IoContext<'_>,
     ) -> VortexResult<(Arc<ParquetMetaData>, ParquetSchemaMap, Vec<usize>)> {
         self.load_pruned_with_options(cols, conjuncts, true, session, io)
             .await
@@ -946,11 +947,11 @@ impl ParquetMetadataLoader {
     /// aggregate scans so S3 issues strictly **1 GET** for the footer tail!).
     pub async fn load_pruned_with_options(
         &self,
-        cols: &ColMask,
+        cols: &ColumnSelection,
         conjuncts: &[CompiledConjunct],
         load_offset_index: bool,
         session: &VortexSession,
-        io: &mut IoCx<'_>,
+        io: &mut IoContext<'_>,
     ) -> VortexResult<(Arc<ParquetMetaData>, ParquetSchemaMap, Vec<usize>)> {
         self.load_pruned_with_extra_cols(cols, conjuncts, &[], load_offset_index, session, io)
             .await
@@ -960,12 +961,12 @@ impl ParquetMetadataLoader {
     /// so `key_col` receives `ColumnIndex` + `OffsetIndex` in 1 S3 GET without fabricating predicates).
     pub async fn load_pruned_with_extra_cols(
         &self,
-        cols: &ColMask,
+        cols: &ColumnSelection,
         conjuncts: &[CompiledConjunct],
-        extra_indexed_cols: &[FieldId],
+        extra_indexed_cols: &[FieldOrdinal],
         load_offset_index: bool,
         session: &VortexSession,
-        io: &mut IoCx<'_>,
+        io: &mut IoContext<'_>,
     ) -> VortexResult<(Arc<ParquetMetaData>, ParquetSchemaMap, Vec<usize>)> {
         let (base_meta, cached_tail) = self.load_footer_with_tail(io).await?;
         self.load_pruned_from_footer(
@@ -988,12 +989,12 @@ impl ParquetMetadataLoader {
         &self,
         base_meta: Arc<ParquetMetaData>,
         cached_tail: Option<(Range<u64>, Bytes)>,
-        cols: &ColMask,
+        cols: &ColumnSelection,
         conjuncts: &[CompiledConjunct],
-        extra_indexed_cols: &[FieldId],
+        extra_indexed_cols: &[FieldOrdinal],
         load_offset_index: bool,
         session: &VortexSession,
-        io: &mut IoCx<'_>,
+        io: &mut IoContext<'_>,
     ) -> VortexResult<(Arc<ParquetMetaData>, ParquetSchemaMap, Vec<usize>)> {
         let cols = cols.clone();
         let conjuncts = conjuncts.to_vec();
@@ -1179,12 +1180,12 @@ impl LazyNode for ParquetLazyFileNode {
     fn expand<'a>(
         &'a self,
         request: &'a ExpansionRequest,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         Box::pin(async move {
             let scope = io.child_scope();
             let mut session = scope.session();
-            let mut io = IoCx::new(&scope, &mut session);
+            let mut io = IoContext::new(&scope, &mut session);
             let resolved;
             let loader = match &self.loader {
                 Some(loader) => loader,

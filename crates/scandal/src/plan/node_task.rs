@@ -11,7 +11,7 @@ use vortex_error::{VortexResult, vortex_err};
 
 #[cfg(feature = "probe")]
 use super::FormatJob;
-use super::{FormatQueue, IoCx};
+use super::{FormatQueue, IoContext};
 use crate::budget::segment_budget::InputWait;
 use crate::io::read_batch::TaskInputs;
 use crate::io::{IoScheduler, IoScope};
@@ -80,7 +80,11 @@ impl<Out: Send + 'static> NodeTask<Out> {
     where
         T: ?Sized + Send + Sync + 'static,
         Arg: Send + Sync + 'static,
-        F: for<'a, 's> FnOnce(&'a T, &'a Arg, &'a mut IoCx<'s>) -> BoxFuture<'a, VortexResult<Out>>
+        F: for<'a, 's> FnOnce(
+                &'a T,
+                &'a Arg,
+                &'a mut IoContext<'s>,
+            ) -> BoxFuture<'a, VortexResult<Out>>
             + Send
             + 'static,
     {
@@ -96,7 +100,11 @@ impl<Out: Send + 'static> NodeTask<Out> {
     where
         T: ?Sized + Send + Sync + 'static,
         Arg: Send + Sync + 'static,
-        F: for<'a, 's> FnOnce(&'a T, &'a Arg, &'a mut IoCx<'s>) -> BoxFuture<'a, VortexResult<Out>>
+        F: for<'a, 's> FnOnce(
+                &'a T,
+                &'a Arg,
+                &'a mut IoContext<'s>,
+            ) -> BoxFuture<'a, VortexResult<Out>>
             + Send
             + 'static,
     {
@@ -115,7 +123,11 @@ impl<Out: Send + 'static> NodeTask<Out> {
     where
         T: ?Sized + Send + Sync + 'static,
         Arg: Send + Sync + 'static,
-        F: for<'a, 's> FnOnce(&'a T, &'a Arg, &'a mut IoCx<'s>) -> BoxFuture<'a, VortexResult<Out>>
+        F: for<'a, 's> FnOnce(
+                &'a T,
+                &'a Arg,
+                &'a mut IoContext<'s>,
+            ) -> BoxFuture<'a, VortexResult<Out>>
             + Send
             + 'static,
     {
@@ -131,7 +143,11 @@ impl<Out: Send + 'static> NodeTask<Out> {
     where
         T: ?Sized + Send + Sync + 'static,
         Arg: Send + Sync + 'static,
-        F: for<'a, 's> FnOnce(&'a T, &'a Arg, &'a mut IoCx<'s>) -> BoxFuture<'a, VortexResult<Out>>
+        F: for<'a, 's> FnOnce(
+                &'a T,
+                &'a Arg,
+                &'a mut IoContext<'s>,
+            ) -> BoxFuture<'a, VortexResult<Out>>
             + Send
             + 'static,
     {
@@ -159,7 +175,11 @@ impl<Out: Send + 'static> NodeTask<Out> {
     where
         T: ?Sized + Send + Sync + 'static,
         Arg: Send + Sync + 'static,
-        F: for<'a, 's> FnOnce(&'a T, &'a Arg, &'a mut IoCx<'s>) -> BoxFuture<'a, VortexResult<Out>>
+        F: for<'a, 's> FnOnce(
+                &'a T,
+                &'a Arg,
+                &'a mut IoContext<'s>,
+            ) -> BoxFuture<'a, VortexResult<Out>>
             + Send
             + 'static,
     {
@@ -168,7 +188,7 @@ impl<Out: Send + 'static> NodeTask<Out> {
         let task = inputs.clone();
         let port = compute.as_ref().map(Arc::downgrade);
         let future = Box::pin(async move {
-            let mut io = IoCx::new(&scope, &mut session);
+            let mut io = IoContext::new(&scope, &mut session);
             if let Some(port) = port {
                 io.dispatch = super::FormatDispatch::Operator(port);
             }
@@ -323,7 +343,7 @@ mod tests {
                 Box::pin(async move {
                     let child = io.child_scope();
                     let mut session = child.session();
-                    let mut nested = crate::plan::IoCx::new(&child, &mut session);
+                    let mut nested = crate::plan::IoContext::new(&child, &mut session);
                     nested
                         .fetch([ReadTarget::new(*object, ByteRead::range(0, 8))])
                         .await?;

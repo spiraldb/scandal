@@ -61,7 +61,7 @@ use scandal::operator::probe::{
     CompositeKey, KeySchema, RandomProbe, RandomProbeBatch, RandomProbeProgress, RandomProbeWave,
     RowAddress,
 };
-use scandal::plan::{ColMask, DeleteSource, FieldId, IoCx, Plan, RowSet};
+use scandal::plan::{ColumnSelection, DeleteSource, FieldOrdinal, IoContext, Plan, RowSet};
 use scandal_bench::open::{full_request, open_planned};
 use scandal_parquet::{ParquetFormat, ParquetSession};
 use scandal_vortex::VortexFormat;
@@ -279,7 +279,7 @@ fn open_plan(
         let scope = scheduler.scope();
         let mut io_sess = scope.session();
         let mut fut = Box::pin(async {
-            let mut node_io = IoCx::new(&scope, &mut io_sess);
+            let mut node_io = IoContext::new(&scope, &mut io_sess);
             open_planned(
                 session,
                 format,
@@ -315,7 +315,7 @@ fn open_vortex_zoned_plan(
     scheduler: &Arc<IoScheduler>,
     obj_id: ObjectId,
     file_bytes: &Bytes,
-    indexed_cols: &[FieldId],
+    indexed_cols: &[FieldOrdinal],
 ) -> VortexResult<Arc<Plan>> {
     open_plan(
         session,
@@ -345,7 +345,7 @@ fn open_parquet_plan(
         obj_id,
         file_bytes,
         ScanRequirements {
-            dynamic_zone_cols: vec![FieldId(0), FieldId(1)],
+            dynamic_zone_cols: vec![FieldOrdinal(0), FieldOrdinal(1)],
             ..ScanRequirements::default()
         },
         ScanHints {
@@ -364,7 +364,7 @@ impl DeleteSource for StaticDeleteRow {
     fn fetch_deleted(
         &self,
         surviving: &RowSet,
-        _io: &mut IoCx<'_>,
+        _io: &mut IoContext<'_>,
     ) -> futures::future::BoxFuture<'_, VortexResult<RowSet>> {
         let d = surviving.intersect(&self.deleted);
         Box::pin(async move { Ok(d) })
@@ -397,8 +397,9 @@ fn unsorted_multi_file_row_id_probe_vortex_and_parquet_with_deletes_and_coalesci
     objects.insert(vx_obj, vx_bytes.clone());
     objects.insert(pq_obj, pq_bytes.clone());
 
-    let proj = ColMask::from_indices(vec![FieldId(0), FieldId(3)]); // (tenant_id, payload)
-    let vx_plan = open_vortex_zoned_plan(&vx_sess, &scheduler, vx_obj, &vx_bytes, &[FieldId(0)])?;
+    let proj = ColumnSelection::from_indices(vec![FieldOrdinal(0), FieldOrdinal(3)]); // (tenant_id, payload)
+    let vx_plan =
+        open_vortex_zoned_plan(&vx_sess, &scheduler, vx_obj, &vx_bytes, &[FieldOrdinal(0)])?;
     // Mark row 500 in Vortex file 0 as deleted via `Plan::Deleted`!
     let vx_deleted = Arc::new(Plan::Deleted {
         data: vx_plan,
@@ -490,9 +491,10 @@ fn composite_key_waves_prune_zones_and_warm_s3_fifo_under_zipf_and_cold_bursts()
     let vx_bytes = build_vortex_table_bytes(&vx_sess)?;
     let pq_bytes = build_parquet_table_bytes()?;
 
-    let proj = ColMask::from_indices(vec![FieldId(0), FieldId(2), FieldId(3)]); // (tenant_id, tier, payload)
+    let proj =
+        ColumnSelection::from_indices(vec![FieldOrdinal(0), FieldOrdinal(2), FieldOrdinal(3)]); // (tenant_id, tier, payload)
     let key_schema = KeySchema::composite(
-        vec![FieldId(0), FieldId(1)],
+        vec![FieldOrdinal(0), FieldOrdinal(1)],
         Some(SortOrder::ascending_sql()),
     );
 
@@ -516,7 +518,13 @@ fn composite_key_waves_prune_zones_and_warm_s3_fifo_under_zipf_and_cold_bursts()
         let plan = if is_parquet {
             open_parquet_plan(&pq_sess, &scheduler, obj, raw)?
         } else {
-            open_vortex_zoned_plan(&vx_sess, &scheduler, obj, raw, &[FieldId(0), FieldId(1)])?
+            open_vortex_zoned_plan(
+                &vx_sess,
+                &scheduler,
+                obj,
+                raw,
+                &[FieldOrdinal(0), FieldOrdinal(1)],
+            )?
         };
 
         let cache = ProbeCache::new(&scheduler, 512 * 1024, 256 * 1024);
@@ -689,11 +697,11 @@ fn non_ascending_composite_key_schema_and_deleted_key_filtering() -> VortexResul
         }),
     });
 
-    // Non-ascending composite key schema: `[FieldId(1) (sub_id), FieldId(0) (tenant_id)]`!
-    let rev_schema = KeySchema::composite(vec![FieldId(1), FieldId(0)], None);
+    // Non-ascending composite key schema: `[FieldOrdinal(1) (sub_id), FieldOrdinal(0) (tenant_id)]`!
+    let rev_schema = KeySchema::composite(vec![FieldOrdinal(1), FieldOrdinal(0)], None);
     let mut probe = RandomProbe::builder(
         deleted_plan,
-        ColMask::from_indices(vec![FieldId(0), FieldId(3)]),
+        ColumnSelection::from_indices(vec![FieldOrdinal(0), FieldOrdinal(3)]),
         Arc::clone(&scheduler),
     )
     .with_key_schema(rev_schema)

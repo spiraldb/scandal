@@ -96,7 +96,7 @@ fn check_tightening(bytes: u32, initial: Option<i64>) -> VortexResult<()> {
     let request = ScanRequest::project_columns(
         &dtype,
         Some(predicate.clone()),
-        ColMask::from_indices(vec![FieldId(0)]),
+        ColumnSelection::from_indices(vec![FieldOrdinal(0)]),
     )?;
     let aggregate = ScanRequest::from_program(Arc::new(ScanProgram::compile_aggregates(
         Some(predicate),

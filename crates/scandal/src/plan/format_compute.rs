@@ -10,7 +10,7 @@ use parking_lot::Mutex;
 use vortex_array::ExecutionCtx;
 use vortex_error::{VortexResult, vortex_err};
 
-use super::IoCx;
+use super::IoContext;
 
 /// Only the resident fast path uses Inspect. Its caller polls once and
 /// falls back to a scheduled operation when the result needs any work.
@@ -102,7 +102,7 @@ impl FormatQueue {
     }
 }
 
-impl IoCx<'_> {
+impl IoContext<'_> {
     /// Run an owned CPU kernel without borrowing the format future. The
     /// closure must not block, issue reads or spawn tasks. Retain I/O and
     /// publication in the caller and await the result before using it.

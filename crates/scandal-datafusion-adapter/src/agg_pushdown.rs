@@ -26,7 +26,7 @@ use datafusion::physical_plan::execution_plan::{ChildrenPropertiesMode, ReplaceC
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion_physical_expr_common::physical_expr::is_volatile;
-use scandal::plan::FieldId;
+use scandal::plan::FieldOrdinal;
 
 use crate::agg_exec::{ScandalAggExec, ScandalAggExpr};
 use crate::exec::ScandalExec;
@@ -429,12 +429,12 @@ fn inline_expr_to_table_schema(
     (ok && !is_volatile(&inlined)).then_some(inlined)
 }
 
-fn collect_table_cols(expr: &PhysicalExprRef, table_schema: &Schema) -> Arc<[FieldId]> {
-    let mut cols: Vec<FieldId> = collect_columns(expr)
+fn collect_table_cols(expr: &PhysicalExprRef, table_schema: &Schema) -> Arc<[FieldOrdinal]> {
+    let mut cols: Vec<FieldOrdinal> = collect_columns(expr)
         .into_iter()
         .filter_map(|c| {
             let idx = c.index();
-            (idx < table_schema.fields().len()).then_some(FieldId(idx))
+            (idx < table_schema.fields().len()).then_some(FieldOrdinal(idx))
         })
         .collect();
     cols.sort_unstable();
@@ -442,9 +442,9 @@ fn collect_table_cols(expr: &PhysicalExprRef, table_schema: &Schema) -> Arc<[Fie
     Arc::from(cols)
 }
 
-fn direct_table_col(expr: &PhysicalExprRef, table_schema: &Schema) -> Option<FieldId> {
+fn direct_table_col(expr: &PhysicalExprRef, table_schema: &Schema) -> Option<FieldOrdinal> {
     let col = (expr.as_ref() as &dyn Any).downcast_ref::<Column>()?;
-    (col.index() < table_schema.fields().len()).then_some(FieldId(col.index()))
+    (col.index() < table_schema.fields().len()).then_some(FieldOrdinal(col.index()))
 }
 
 // AggregateFunctionExpr equality omits distinctness and ordering. A UDAF

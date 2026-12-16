@@ -46,8 +46,8 @@ use scandal::plan::{
     ScalarCompareMode, and, col, compare_with_mode, eq, gt_eq, lit, lt,
 };
 use scandal::{
-    ByteRead, CoalesceConfig, ColMask, FieldId, IoCx, IoIntent, IoLimits, IoRequest, IoScheduler,
-    ObjectIdentity, ObjectSpec, PhysicalReadResult, Plan, ReadHint, RowSet,
+    ByteRead, CoalesceConfig, ColumnSelection, FieldOrdinal, IoContext, IoIntent, IoLimits,
+    IoRequest, IoScheduler, ObjectIdentity, ObjectSpec, PhysicalReadResult, Plan, ReadHint, RowSet,
 };
 use scandal_bench::open::expand_request;
 use scandal_bench::{DatasetGen, DatasetKind, RunMetrics, ThrottledMetrics, ThrottledObjectStore};
@@ -1247,7 +1247,7 @@ fn variant_shredded_arrow_schema() -> Arc<Schema> {
 
 fn build_pre_open_request(
     session: &VortexSession,
-    proj_mask: &ColMask,
+    proj_mask: &ColumnSelection,
     mode: QueryMode,
 ) -> BenchResult<Option<ScanRequest>> {
     match mode {
@@ -1258,14 +1258,14 @@ fn build_pre_open_request(
             let mut aggs = vec![AggRequest::row_count()];
             if let Ok(r) = AggRequest::top_field(
                 &lineitem_dt,
-                FieldId(0),
+                FieldOrdinal(0),
                 Min.bind(NumericalAggregateOpts::default()),
             ) {
                 aggs.push(r);
             }
             if let Ok(r) = AggRequest::top_field(
                 &lineitem_dt,
-                FieldId(0),
+                FieldOrdinal(0),
                 Max.bind(NumericalAggregateOpts::default()),
             ) {
                 aggs.push(r);
@@ -1365,7 +1365,7 @@ async fn run_single_scandal_parquet(
     );
     scheduler.register(spec.clone());
 
-    let proj_mask = ColMask::from_indices(cols.iter().copied().map(FieldId).collect());
+    let proj_mask = ColumnSelection::from_indices(cols.iter().copied().map(FieldOrdinal).collect());
     let pre_request = build_pre_open_request(session, &proj_mask, mode)?;
 
     #[cfg(unix)]
@@ -1379,7 +1379,7 @@ async fn run_single_scandal_parquet(
     let open_scope = scheduler.scope();
     let mut open_sess = open_scope.session();
     let (request, plan) = {
-        let mut node_io = IoCx::new(&open_scope, &mut open_sess);
+        let mut node_io = IoContext::new(&open_scope, &mut open_sess);
         let morsel_target = if is_agg {
             None
         } else if matches!(mode, QueryMode::VectorTagLt { .. }) {
@@ -1475,7 +1475,7 @@ async fn run_single_scandal_parquet(
     if !is_local {
         // For massive 600 MB filtered vector / 38-leaf Variant scans on S3, announce ONLY filter
         // columns upfront so Stage 2 late materialization fetches strictly matching payload pages!
-        let unioned_flt: ColMask;
+        let unioned_flt: ColumnSelection;
         let ann_cols = if is_heavy_filtered {
             unioned_flt = union_col_masks(&request.input_masks().filter_cols);
             &unioned_flt
@@ -1491,7 +1491,7 @@ async fn run_single_scandal_parquet(
             retain_scope.flush(&mut retain_sess);
         }
     } else {
-        let unioned_flt: ColMask;
+        let unioned_flt: ColumnSelection;
         let pf_cols = if is_heavy_filtered
             || (!request.input_masks().filter_cols.is_empty() && file_len >= (4 << 20))
         {
@@ -1976,7 +1976,7 @@ async fn run_single_scandal_vortex(
     };
     scheduler.register(spec.clone());
 
-    let proj_mask = ColMask::from_indices(cols.iter().copied().map(FieldId).collect());
+    let proj_mask = ColumnSelection::from_indices(cols.iter().copied().map(FieldOrdinal).collect());
     let pre_request = build_pre_open_request(session, &proj_mask, mode)?;
 
     #[cfg(unix)]
@@ -1991,7 +1991,7 @@ async fn run_single_scandal_vortex(
         let scope = scheduler.scope();
         let mut io_sess = scope.session();
         let mut open_fut = Box::pin(async {
-            let mut node_io = IoCx::new(&scope, &mut io_sess);
+            let mut node_io = IoContext::new(&scope, &mut io_sess);
             let node = VortexFileNode::open(&spec, session.clone(), &mut node_io).await?;
             let (request, plan) = expand_request(
                 &node,
@@ -2500,20 +2500,20 @@ fn count_plan_morsels(plan: &Plan) -> usize {
     }
 }
 
-fn union_col_masks(masks: &[ColMask]) -> ColMask {
+fn union_col_masks(masks: &[ColumnSelection]) -> ColumnSelection {
     let mut ids = Vec::new();
     for m in masks {
         match m.indices() {
             Some(s) => ids.extend_from_slice(s),
-            None => return ColMask::all(),
+            None => return ColumnSelection::all(),
         }
     }
-    ColMask::from_indices(ids)
+    ColumnSelection::from_indices(ids)
 }
 
 fn collect_announce_reads(
     plan: &Plan,
-    cols: &ColMask,
+    cols: &ColumnSelection,
     out: &mut Vec<IoRequest>,
 ) -> vortex::error::VortexResult<()> {
     match plan {

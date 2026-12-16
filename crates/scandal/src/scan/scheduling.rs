@@ -12,7 +12,7 @@ use crate::compile::evidence::CompiledProof;
 use crate::io::IoRequest;
 use crate::kernel::ObjectLatencyProfile;
 use crate::plan::EvidenceCost;
-use crate::plan::{IoCx, PreparedIndex, SecondaryIndex, ZoneSource};
+use crate::plan::{IoContext, PreparedIndex, SecondaryIndex, ZoneSource};
 use std::sync::Arc;
 use vortex_array::expr::BoundExpression;
 use vortex_error::VortexResult;
@@ -145,7 +145,7 @@ impl EvidencePlan {
     /// retains its session and completes normally.
     pub(super) async fn reprice(
         &mut self,
-        io: &mut IoCx<'_>,
+        io: &mut IoContext<'_>,
         source: Option<&Arc<dyn ZoneSource>>,
         peers: impl FnOnce() -> Option<usize>,
         evidence_observer: Option<&observe::EvidenceObserver>,

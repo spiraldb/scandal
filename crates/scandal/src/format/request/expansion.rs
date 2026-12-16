@@ -4,7 +4,7 @@
 use std::ops::Deref;
 use std::sync::Arc;
 
-use crate::plan::ColMask;
+use crate::plan::ColumnSelection;
 use vortex_array::dtype::DType;
 
 use super::{ExpansionRequest, OpenPredicates};
@@ -52,7 +52,7 @@ impl OpenSnapshot {
         &self,
         proofs: &ResidualConjuncts<'_>,
         restricted: bool,
-        aggregate_inputs: Option<(Vec<usize>, ColMask)>,
+        aggregate_inputs: Option<(Vec<usize>, ColumnSelection)>,
     ) -> SubtreeRequest {
         let mut demand = Arc::clone(&self.demand);
         if proofs.has_discharged() || aggregate_inputs.is_some() {

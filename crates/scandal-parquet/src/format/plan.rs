@@ -6,7 +6,7 @@ use scandal::format::ExpandedFile;
 use scandal::format::ExpansionRequest;
 use scandal::io::{ObjectId, ObjectIdentity};
 use scandal::kernel::ObjectLatencyProfile;
-use scandal::plan::{ColMask, FieldMask, FieldPath, IoCx};
+use scandal::plan::{ColumnSelection, FieldMask, FieldPath, IoContext};
 use std::sync::Arc;
 use vortex_array::dtype::DType;
 use vortex_error::VortexResult;
@@ -34,7 +34,7 @@ impl ParquetFile {
     pub(crate) async fn plan_file(
         &self,
         request: &ExpansionRequest,
-        io: &mut IoCx<'_>,
+        io: &mut IoContext<'_>,
     ) -> VortexResult<ExpandedFile> {
         let object = io.bind_object(&self.object)?;
         self.plan_bound(object, request, io, None).await
@@ -45,7 +45,7 @@ impl ParquetFile {
         &self,
         object: ObjectId,
         request: &ExpansionRequest,
-        io: &mut IoCx<'_>,
+        io: &mut IoContext<'_>,
         identity: Option<ObjectIdentity>,
     ) -> VortexResult<ExpandedFile> {
         let identity = identity.or_else(|| io.scheduler().object_identity(object));
@@ -97,7 +97,7 @@ impl ParquetFile {
     }
 
     /// The projected columns plus every column the needs ask zone evidence on.
-    pub(super) fn open_cols(&self, request: &ExpansionRequest) -> ColMask {
+    pub(super) fn open_cols(&self, request: &ExpansionRequest) -> ColumnSelection {
         let total = request.physical_columns();
         let zone_cols = &request.requirements().dynamic_zone_cols;
         if zone_cols.is_empty() {
@@ -106,7 +106,7 @@ impl ParquetFile {
         if let Some(existing) = total.indices() {
             let mut merged = existing.to_vec();
             merged.extend_from_slice(zone_cols);
-            return ColMask::from_indices(merged);
+            return ColumnSelection::from_indices(merged);
         }
         if let Some(masks) = total.field_masks() {
             let mut merged = masks.to_vec();
@@ -117,7 +117,7 @@ impl ParquetFile {
                     }
                 }
             }
-            return ColMask::from_masks(merged);
+            return ColumnSelection::from_masks(merged);
         }
         total
     }

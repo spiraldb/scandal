@@ -12,7 +12,7 @@ use super::{
 use crate::io::{IoLimits, IoScheduler};
 use crate::kernel::SortOrder;
 use crate::plan::test_rows::{read_tags, tagged_run};
-use crate::plan::{ColMask, FieldId, Plan};
+use crate::plan::{ColumnSelection, FieldOrdinal, Plan};
 use crate::scan::worker::WORKER_SESSION;
 
 type Row = (i64, Option<i64>);
@@ -103,8 +103,8 @@ fn check_sorted(
 ) -> VortexResult<()> {
     let mut probe = SortedProbe::builder(
         plan,
-        FieldId(0),
-        ColMask::all(),
+        FieldOrdinal(0),
+        ColumnSelection::all(),
         SortOrder::ascending_sql(),
         SortedProbeOrderMode::KeyOrdered,
         Arc::new(IoScheduler::new(IoLimits::default(), None)),
@@ -171,8 +171,8 @@ fn point_and_sorted_probes_match_scalar_lookup_for_every_delete_mask() -> Vortex
         }
         let plan = tagged_run(&ROWS, deleted);
         for schema in [
-            KeySchema::single(FieldId(0)),
-            KeySchema::sorted_primary(FieldId(0), SortOrder::ascending_sql()),
+            KeySchema::single(FieldOrdinal(0)),
+            KeySchema::sorted_primary(FieldOrdinal(0), SortOrder::ascending_sql()),
         ] {
             check_point(Arc::clone(&plan), &live, schema, &mut ctx)?;
         }
@@ -275,7 +275,7 @@ fn abandoned_matching_cannot_publish_a_partial_anti_join() -> VortexResult<()> {
         assert!(waiter.has_advanced());
         assert!(sorted.step().is_err());
         assert!(matches!(sorted.step()?, SortedProbeProgress::Done));
-        assert_eq!(sorted.stats().rows_matched, 0);
+        assert_eq!(sorted.stats().rows_emitted, 0);
     }
     Ok(())
 }

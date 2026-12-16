@@ -37,8 +37,9 @@ use scandal::io::{
 use scandal::morsel::{CanonicalSlots, ColumnCache};
 use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
 use scandal::plan::{
-    ColMask, CompareOperator, DecodeCx, Field as MaskStep, FieldId, FieldMask, FieldPath,
-    FloatOrder, IoCx, LeafNode, Plan, ReadBuffers, RowSet, ScalarCompareMode, bound,
+    ColumnSelection, CompareOperator, DecodeContext, Field as MaskStep, FieldMask, FieldOrdinal,
+    FieldPath, FloatOrder, IoContext, LeafNode, Plan, ReadBuffers, RowSet, ScalarCompareMode,
+    bound,
 };
 use scandal::split::WindowedPlan;
 
@@ -76,7 +77,7 @@ fn dremel_shell_is_local_to_one_pack_window_in_a_reused_decode_context() -> Vort
     let dtype = session.arrow().from_arrow_field(&field)?;
     let slots = CanonicalSlots::new();
     let mut cache = ColumnCache::new();
-    let mut decode = DecodeCx::new(&slots, &mut cache);
+    let mut decode = DecodeContext::new(&slots, &mut cache);
     let mut ctx = session.create_execution_ctx();
     let rows = RowSet::from_range(0..2);
 
@@ -88,7 +89,7 @@ fn dremel_shell_is_local_to_one_pack_window_in_a_reused_decode_context() -> Vort
             0,
             4,
             start..start + 2,
-            FieldId(0),
+            FieldOrdinal(0),
             0..1,
             meta.clone(),
             Arc::clone(&field),
@@ -221,7 +222,7 @@ fn s4_shredded_pack_50_struct_leaves_shares_dremel_cache_and_s5_fsl_skip() -> Vo
         0,
         200,
         0..200,
-        FieldId(0),
+        FieldOrdinal(0),
         0..50,
         arrow_meta.clone(),
         Arc::new(schema_map.arrow_schema().field(0).clone()),
@@ -232,7 +233,7 @@ fn s4_shredded_pack_50_struct_leaves_shares_dremel_cache_and_s5_fsl_skip() -> Vo
 
     let canonical_slots = CanonicalSlots::new();
     let mut col_cache = ColumnCache::new();
-    let mut decode_ctx = DecodeCx::new(&canonical_slots, &mut col_cache);
+    let mut decode_ctx = DecodeContext::new(&canonical_slots, &mut col_cache);
     let sel_rows = RowSet::from_ranges([10..25, 140..155]);
 
     let indices = Int32Array::from_iter_values((10..25).chain(140..155));
@@ -316,7 +317,7 @@ fn s4_shredded_pack_50_struct_leaves_shares_dremel_cache_and_s5_fsl_skip() -> Vo
     leaf.reads(&sel_rows, &mut reads);
     let scope = scheduler.scope();
     let mut io_sess = scope.session();
-    let mut node_io = IoCx::new(&scope, &mut io_sess);
+    let mut node_io = IoContext::new(&scope, &mut io_sess);
     let (buffers, gets, bytes_2_of_50) = run_sans_io(
         &scheduler,
         &file_bytes,
@@ -346,7 +347,7 @@ fn s4_shredded_pack_50_struct_leaves_shares_dremel_cache_and_s5_fsl_skip() -> Vo
         0,
         200,
         0..200,
-        FieldId(1),
+        FieldOrdinal(1),
         50..51,
         arrow_meta,
         Arc::new(schema_map.arrow_schema().field(1).clone()),
@@ -582,10 +583,10 @@ fn selective_dict_multi_conjunct_float_and_int_filter_scan() -> VortexResult<()>
     let request = ScanRequest::project_columns(
         &root_dt,
         Some(filter),
-        ColMask::from_indices(vec![FieldId(0), FieldId(1), FieldId(2)]),
+        ColumnSelection::from_indices(vec![FieldOrdinal(0), FieldOrdinal(1), FieldOrdinal(2)]),
     )?;
     let expansion = request.for_expansion(&session);
-    let mut node_io = IoCx::new(&scope, &mut io_sess);
+    let mut node_io = IoContext::new(&scope, &mut io_sess);
     let (plan, _, _) = run_sans_io(
         &scheduler,
         &file_bytes,
@@ -813,7 +814,7 @@ fn nested_field_mask_prunes_parquet_struct_and_shredded_variant_leaves_with_zero
     let request = ScanRequest::project_columns(
         plan.dtype(),
         Some(bound::gt_eq(zip, bound::lit(10_384_i32))),
-        ColMask::from_indices(vec![FieldId(1)]),
+        ColumnSelection::from_indices(vec![FieldOrdinal(1)]),
     )?;
     assert_eq!(
         zone_src.prune_pages_sync(request.for_expansion(&session).open_conjuncts())?,

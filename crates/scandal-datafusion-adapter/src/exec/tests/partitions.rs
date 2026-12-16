@@ -25,7 +25,7 @@ use object_store::{
     ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult,
 };
 use parquet::arrow::ArrowWriter;
-use scandal::plan::FieldId;
+use scandal::plan::FieldOrdinal;
 use scandal_tokio::ScanRuntimeBuilder;
 use tokio::sync::{Notify, Semaphore};
 use tokio::time::timeout;
@@ -383,7 +383,7 @@ async fn reset_after_cancellation_accepts_the_other_partition_first() -> TestRes
     let mut first = source.execute(0, ctx.task_ctx())?;
     store.wait_for_read(&mut first).await?;
     drop(first);
-    assert_eq!(runtime.pump().active_partitions(), 0);
+    assert_eq!(runtime.pump().active_transport_users(), 0);
     let reset = reset_plan_states(Arc::<ScandalExec>::clone(&source))?;
     assert!(source.resource_snapshot().is_none());
     store.blocked.close();
@@ -397,7 +397,7 @@ async fn reset_after_cancellation_accepts_the_other_partition_first() -> TestRes
 #[tokio::test]
 async fn late_partial_preserves_empty_state_validity_per_aggregate() -> TestResult {
     let (ctx, source) = lazy_source().await?;
-    let id = FieldId(0);
+    let id = FieldOrdinal(0);
     let partial = ScandalAggExec::new(
         source,
         AggregateMode::Partial,

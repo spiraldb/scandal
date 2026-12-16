@@ -57,9 +57,9 @@ use scandal::operator::scan::{AccumulatorSet, Scan, ScanOrder, ScanWorkerProgres
 use scandal::plan::Emit;
 use scandal::plan::{
     AggRequest, AggregateArgs, AggregateEmptyOptions, AggregateFnId, AggregateFnRef,
-    AggregateFnVTable, AggregateFnVTableExt, BoundExpression, DecodeCx, FieldId, FieldMask,
-    FieldMaskOps, FieldSource, IoCx, LazyNode, LeafNode, NumericalAggregateOpts, Plan, ReadBuffers,
-    RowSet, ZoneBounds, ZoneSelection, ZoneSource, bound,
+    AggregateFnVTable, AggregateFnVTableExt, BoundExpression, DecodeContext, FieldMask,
+    FieldMaskOps, FieldOrdinal, FieldSource, IoContext, LazyNode, LeafNode, NumericalAggregateOpts,
+    Plan, ReadBuffers, RowSet, ZoneBounds, ZoneSelection, ZoneSource, bound,
 };
 
 // ============================================================================
@@ -122,7 +122,7 @@ impl LeafNode for TrackedLeaf {
         &self,
         rows: &RowSet,
         bufs: &ReadBuffers,
-        _cx: &mut DecodeCx<'_>,
+        _cx: &mut DecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         let target = ReadTarget::new(self.object, ByteRead::range(self.offset, 64));
         vortex_ensure!(
@@ -222,7 +222,7 @@ struct ZoneColEntry {
 #[derive(Debug)]
 struct MockZoneSource {
     bounds: ZoneBounds,
-    per_zone: Vec<Vec<(FieldId, ZoneColEntry)>>,
+    per_zone: Vec<Vec<(FieldOrdinal, ZoneColEntry)>>,
 }
 
 impl ZoneSource for MockZoneSource {
@@ -235,12 +235,12 @@ impl ZoneSource for MockZoneSource {
         input: &BoundExpression,
         agg: &AggregateFnRef,
         stat_dtype: &DType,
-        _io: &mut IoCx<'_>,
+        _io: &mut IoContext<'_>,
     ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
         if !FieldMaskOps::pure_field_path(input).is_some_and(|fp| fp.parts().len() <= 1) {
             return Box::pin(async { Ok(None) });
         }
-        let Some(col) = FieldMaskOps::top_field_id(input) else {
+        let Some(col) = FieldMaskOps::top_field_ordinal(input) else {
             return Box::pin(async { Ok(None) });
         };
         let nzones = self.bounds.len();
@@ -260,7 +260,7 @@ impl ZoneSource for MockZoneSource {
         &'a self,
         req: &'a AggRequest,
         live_zones: &'a ZoneSelection,
-        _io: &'a mut IoCx<'_>,
+        _io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
         let bounds = &self.bounds;
         let per_zone = &self.per_zone;
@@ -274,7 +274,7 @@ impl ZoneSource for MockZoneSource {
                     out.push(req.try_satisfy_from_zone_stats(None, z_rows, None));
                     continue;
                 }
-                let Some(fid) = req.top_field_id() else {
+                let Some(fid) = req.top_field_ordinal() else {
                     out.push(None);
                     continue;
                 };
@@ -350,8 +350,8 @@ impl LazyNode for SummarizableLazyNode {
         if req.is_row_count() {
             return Some(Scalar::primitive(self.row_count, Nullability::NonNullable));
         }
-        let fid = req.top_field_id()?;
-        if fid == FieldId(1) {
+        let fid = req.top_field_ordinal()?;
+        if fid == FieldOrdinal(1) {
             if req.func.is::<Count>() {
                 return Some(Scalar::primitive(
                     self.row_count.saturating_sub(self.nulls),
@@ -381,7 +381,7 @@ impl LazyNode for SummarizableLazyNode {
                 return Some(Scalar::primitive(self.sum_sq, Nullability::NonNullable));
             }
         }
-        if fid == FieldId(0) && req.func.is::<XorHash>() {
+        if fid == FieldOrdinal(0) && req.func.is::<XorHash>() {
             return Some(Scalar::primitive(self.xor_hash, Nullability::NonNullable));
         }
         None
@@ -390,7 +390,7 @@ impl LazyNode for SummarizableLazyNode {
     fn expand<'a>(
         &'a self,
         _request: &'a scandal::format::ExpansionRequest,
-        _io: &'a mut IoCx<'_>,
+        _io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         self.expand_calls.fetch_add(1, Ordering::Relaxed);
         let plan = Arc::clone(&self.fallback_plan);
@@ -811,12 +811,12 @@ fn lazy_counts_do_not_repeat_when_other_measures_descend() -> VortexResult<()> {
     })));
     let count = AggRequest::top_field(
         &dtype,
-        FieldId(1),
+        FieldOrdinal(1),
         Count.bind(NumericalAggregateOpts::default()),
     )?;
     let max = AggRequest::top_field(
         &dtype,
-        FieldId(0),
+        FieldOrdinal(0),
         Max.bind(NumericalAggregateOpts::default()),
     )?;
     let request = ScanRequest::new(
@@ -860,7 +860,7 @@ fn lazy_counts_do_not_repeat_when_other_measures_descend() -> VortexResult<()> {
     // its unrelated companion still has to visit both physical children.
     let sum = AggRequest::top_field(
         &dtype,
-        FieldId(1),
+        FieldOrdinal(1),
         SumV2.bind(NumericalAggregateOpts::default()),
     )?;
     let request = ScanRequest::new(None, Emit::scalar_aggregate(vec![sum, max]));
@@ -977,16 +977,16 @@ fn zero_io_zone_and_lazy_folding_across_builtin_aggregates_and_overflow_err() ->
         bounds: ZoneBounds::Ragged(Arc::from([0..4_u64, 4..8, 8..12])),
         per_zone: vec![
             vec![
-                (FieldId(0), mk_k_entry(0, 3)),
-                (FieldId(1), mk_val_entry(999, 999, 0, 3996)),
+                (FieldOrdinal(0), mk_k_entry(0, 3)),
+                (FieldOrdinal(1), mk_val_entry(999, 999, 0, 3996)),
             ],
             vec![
-                (FieldId(0), mk_k_entry(4, 7)),
-                (FieldId(1), mk_val_entry(10, 30, 1, 60)),
+                (FieldOrdinal(0), mk_k_entry(4, 7)),
+                (FieldOrdinal(1), mk_val_entry(10, 30, 1, 60)),
             ],
             vec![
-                (FieldId(0), mk_k_entry(8, 11)),
-                (FieldId(1), mk_val_entry(40, 50, 2, 90)),
+                (FieldOrdinal(0), mk_k_entry(8, 11)),
+                (FieldOrdinal(1), mk_val_entry(40, 50, 2, 90)),
             ],
         ],
     });
@@ -1024,27 +1024,27 @@ fn zero_io_zone_and_lazy_folding_across_builtin_aggregates_and_overflow_err() ->
         AggRequest::row_count(),
         AggRequest::top_field(
             &schema_dt,
-            FieldId(1),
+            FieldOrdinal(1),
             Count.bind(NumericalAggregateOpts { skip_nans: false }),
         )?,
         AggRequest::top_field(
             &schema_dt,
-            FieldId(1),
+            FieldOrdinal(1),
             SumV2.bind(NumericalAggregateOpts { skip_nans: false }),
         )?,
         AggRequest::top_field(
             &schema_dt,
-            FieldId(1),
+            FieldOrdinal(1),
             Min.bind(NumericalAggregateOpts::default()),
         )?,
         AggRequest::top_field(
             &schema_dt,
-            FieldId(1),
+            FieldOrdinal(1),
             Max.bind(NumericalAggregateOpts::default()),
         )?,
         AggRequest::top_field(
             &schema_dt,
-            FieldId(1),
+            FieldOrdinal(1),
             NullCount.bind(AggregateEmptyOptions),
         )?,
     ];
@@ -1410,7 +1410,7 @@ fn custom_external_aggregate_fn_vtable_xor_hash_and_sum_of_squares_e2e() -> Vort
         per_zone: vec![
             vec![
                 (
-                    FieldId(0),
+                    FieldOrdinal(0),
                     ZoneColEntry {
                         stats: empty_stats.clone(),
                         sum: None,
@@ -1419,7 +1419,7 @@ fn custom_external_aggregate_fn_vtable_xor_hash_and_sum_of_squares_e2e() -> Vort
                     },
                 ),
                 (
-                    FieldId(1),
+                    FieldOrdinal(1),
                     ZoneColEntry {
                         stats: empty_stats.clone(),
                         sum: None,
@@ -1430,7 +1430,7 @@ fn custom_external_aggregate_fn_vtable_xor_hash_and_sum_of_squares_e2e() -> Vort
             ],
             vec![
                 (
-                    FieldId(0),
+                    FieldOrdinal(0),
                     ZoneColEntry {
                         stats: empty_stats.clone(),
                         sum: None,
@@ -1439,7 +1439,7 @@ fn custom_external_aggregate_fn_vtable_xor_hash_and_sum_of_squares_e2e() -> Vort
                     },
                 ),
                 (
-                    FieldId(1),
+                    FieldOrdinal(1),
                     ZoneColEntry {
                         stats: empty_stats,
                         sum: None,
@@ -1495,10 +1495,14 @@ fn custom_external_aggregate_fn_vtable_xor_hash_and_sum_of_squares_e2e() -> Vort
     let root = Plan::from_partitions(schema_dt.clone(), vec![zoned_part, lazy_part]);
 
     let reqs = vec![
-        AggRequest::top_field(&schema_dt, FieldId(0), XorHash.bind(AggregateEmptyOptions))?,
         AggRequest::top_field(
             &schema_dt,
-            FieldId(1),
+            FieldOrdinal(0),
+            XorHash.bind(AggregateEmptyOptions),
+        )?,
+        AggRequest::top_field(
+            &schema_dt,
+            FieldOrdinal(1),
             SumOfSquares.bind(AggregateEmptyOptions),
         )?,
         AggRequest::row_count(),
@@ -1564,7 +1568,7 @@ impl ZoneSource for OverlappingZones {
         &'a self,
         _: &'a AggRequest,
         selected: &'a ZoneSelection,
-        _: &'a mut IoCx<'_>,
+        _: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
         Box::pin(async move {
             Ok(selected
@@ -1587,7 +1591,7 @@ fn overlapping_field_zones_require_decoding_the_missing_maximum() -> VortexResul
     let fields = StaticStructTable::new(&["v"], vec![column]);
     let max = AggRequest::top_field(
         fields.dtype(),
-        FieldId(0),
+        FieldOrdinal(0),
         Max.bind(NumericalAggregateOpts::default()),
     )?;
     let scan = Scan::open_with_scheduler(
@@ -1650,13 +1654,13 @@ fn accumulator_owns_the_expression_for_each_slot() -> VortexResult<()> {
     let mut state = AccumulatorSet::try_new(&[
         AggRequest::top_field(
             batch.dtype(),
-            FieldId(1),
+            FieldOrdinal(1),
             Max.bind(NumericalAggregateOpts::default()),
         )?,
         AggRequest::row_count(),
         AggRequest::top_field(
             batch.dtype(),
-            FieldId(0),
+            FieldOrdinal(0),
             Min.bind(NumericalAggregateOpts::default()),
         )?,
     ])?;
@@ -1667,13 +1671,13 @@ fn accumulator_owns_the_expression_for_each_slot() -> VortexResult<()> {
     let mut incompatible = AccumulatorSet::try_new(&[
         AggRequest::top_field(
             batch.dtype(),
-            FieldId(1),
+            FieldOrdinal(1),
             Max.bind(NumericalAggregateOpts::default()),
         )?,
         AggRequest::row_count(),
         AggRequest::top_field(
             batch.dtype(),
-            FieldId(1),
+            FieldOrdinal(1),
             Min.bind(NumericalAggregateOpts::default()),
         )?,
     ])?;

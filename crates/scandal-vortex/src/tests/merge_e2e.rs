@@ -78,7 +78,7 @@ use scandal::operator::merge::{
 };
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
-use scandal::plan::{ColMask, FieldId, IoCx, Plan};
+use scandal::plan::{ColumnSelection, FieldOrdinal, IoContext, Plan};
 
 const ZONE_ROWS: usize = 512;
 
@@ -223,7 +223,7 @@ fn open_vortex_runs_on_shared_scheduler(
             .with_initial_read_size(512)
             .with_target_morsel_rows(None);
         let mut fut = Box::pin(async {
-            let mut node_io = IoCx::new(&scope, &mut io_sess);
+            let mut node_io = IoContext::new(&scope, &mut io_sess);
             builder.open_run(&mut node_io).await
         });
         let run = vx_block_on(|_h| async {
@@ -636,8 +636,8 @@ fn three_way_vortex_lsm_compaction_passthrough_and_policies() -> VortexResult<()
             open_vortex_runs_on_shared_scheduler(&session, &files)?;
         let mut merge = Merge::<i64>::builder_vortex_runs(
             runs,
-            FieldId(0),
-            ColMask::all(),
+            FieldOrdinal(0),
+            ColumnSelection::all(),
             SortOrder::ascending_sql(),
             duplicate_key_policy,
             Arc::clone(&scheduler),
@@ -825,8 +825,8 @@ fn merge_nullable_keys_guard_passthrough_and_descending_strings() -> VortexResul
     let (sched_n, map_n, runs_n, _) = open_vortex_runs_on_shared_scheduler(&session, &null_files)?;
     let mut merge_n = Merge::<i64>::builder_vortex_runs(
         runs_n,
-        FieldId(0),
-        ColMask::all(),
+        FieldOrdinal(0),
+        ColumnSelection::all(),
         SortOrder::ascending_sql(), // NullsOrder::Last!
         DuplicateKeyPolicy::KeepAll,
         Arc::clone(&sched_n),
@@ -920,8 +920,8 @@ fn merge_nullable_keys_guard_passthrough_and_descending_strings() -> VortexResul
     let (sched_d, map_d, runs_d, _) = open_vortex_runs_on_shared_scheduler(&session, &desc_files)?;
     let mut merge_d = Merge::<String>::builder_vortex_runs(
         runs_d,
-        FieldId(0),
-        ColMask::all(),
+        FieldOrdinal(0),
+        ColumnSelection::all(),
         desc_order,
         DuplicateKeyPolicy::LastWriteWins,
         Arc::clone(&sched_d),
@@ -1008,8 +1008,8 @@ fn partial_superseded_window_skips_dead_chunk_payload_io_and_filters_live_chunk(
     let (sched_ka, map_ka, runs_ka, _) = open_vortex_runs_on_shared_scheduler(&session, &files)?;
     let mut merge_ka = Merge::<i64>::builder_vortex_runs(
         runs_ka,
-        FieldId(0),
-        ColMask::all(),
+        FieldOrdinal(0),
+        ColumnSelection::all(),
         SortOrder::ascending_sql(),
         DuplicateKeyPolicy::KeepAll,
         Arc::clone(&sched_ka),
@@ -1020,8 +1020,8 @@ fn partial_superseded_window_skips_dead_chunk_payload_io_and_filters_live_chunk(
     let (sched_lww, map_lww, runs_lww, _) = open_vortex_runs_on_shared_scheduler(&session, &files)?;
     let mut merge_lww = Merge::<i64>::builder_vortex_runs(
         runs_lww,
-        FieldId(0),
-        ColMask::all(),
+        FieldOrdinal(0),
+        ColumnSelection::all(),
         SortOrder::ascending_sql(),
         DuplicateKeyPolicy::LastWriteWins,
         Arc::clone(&sched_lww),
@@ -1208,9 +1208,9 @@ fn composite_vortex_row_merge_policies_mixed_nulls_and_passthrough_soundness() -
     let zone_rows = 64usize;
 
     let key_spec = CompositeKeySpec::try_new([
-        SortKeyColumn::ascending(FieldId(0)).with_nulls(NullsOrder::Last),
-        SortKeyColumn::descending(FieldId(1)).with_nulls(NullsOrder::First),
-        SortKeyColumn::ascending(FieldId(2)).with_nulls(NullsOrder::Last),
+        SortKeyColumn::ascending(FieldOrdinal(0)).with_nulls(NullsOrder::Last),
+        SortKeyColumn::descending(FieldOrdinal(1)).with_nulls(NullsOrder::First),
+        SortKeyColumn::ascending(FieldOrdinal(2)).with_nulls(NullsOrder::Last),
     ])?;
 
     // Design 3 sorted runs (`zone_rows = 64`) specifically testing EVERY composite edge case:
@@ -1461,7 +1461,7 @@ fn composite_vortex_row_merge_policies_mixed_nulls_and_passthrough_soundness() -
         let mut merge = Merge::<RowKey>::builder_vortex_composite_runs(
             runs.clone(),
             key_spec.clone(),
-            ColMask::all(),
+            ColumnSelection::all(),
             duplicate_key_policy,
             Arc::clone(&sched),
         )?
@@ -1546,9 +1546,9 @@ fn composite_low_cardinality_dict_layout_passthrough_writer_roundtrip() -> Vorte
     let session = make_vortex_session();
     let zone_rows = 8_192usize;
     let key_spec = CompositeKeySpec::try_new(vec![
-        SortKeyColumn::new(FieldId(0), SortOrder::ascending_sql()),
+        SortKeyColumn::new(FieldOrdinal(0), SortOrder::ascending_sql()),
         SortKeyColumn::new(
-            FieldId(1),
+            FieldOrdinal(1),
             SortOrder {
                 direction: SortDirection::Descending,
                 nulls: NullsOrder::First,
@@ -1612,7 +1612,7 @@ fn composite_low_cardinality_dict_layout_passthrough_writer_roundtrip() -> Vorte
         let mut merge = Merge::<RowKey>::builder_vortex_composite_runs(
             runs.clone(),
             key_spec.clone(),
-            ColMask::all(),
+            ColumnSelection::all(),
             duplicate_key_policy,
             Arc::clone(&sched),
         )?

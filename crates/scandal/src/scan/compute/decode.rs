@@ -9,7 +9,9 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use super::DecodeCache;
 use crate::compile::ScanProgram;
 use crate::morsel::CanonicalSlots;
-use crate::plan::{ColMask, DecodeCx, FieldMask, FieldMaskOps, Plan, ReadBuffers, RowSet};
+use crate::plan::{
+    ColumnSelection, DecodeContext, FieldMask, FieldMaskOps, Plan, ReadBuffers, RowSet,
+};
 use crate::scan::planner::expansion::DeleteAction;
 
 use super::fields::ProjectedFields;
@@ -55,7 +57,7 @@ pub(super) fn decode_plan_with_cols(
     snapshot: &ComputeSnapshot,
     rows: &RowSet,
     buffers: &ReadBuffers,
-    project_cols: &ColMask,
+    project_cols: &ColumnSelection,
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
     let plan = execution.morsel.plan.as_ref();
@@ -201,7 +203,7 @@ pub(super) fn decode_selection(
             bindings.project_leaf(array, masks, is_root, exec_ctx)
         }
         Plan::Leaf(leaf) => {
-            let mut cx = DecodeCx::new(bindings.canonical_slots, &mut decode_cache.col_cache);
+            let mut cx = DecodeContext::new(bindings.canonical_slots, &mut decode_cache.col_cache);
             let array = leaf.decode(rows, buffers, &mut cx)?;
             bindings.project_leaf(array, masks, is_root, exec_ctx)
         }

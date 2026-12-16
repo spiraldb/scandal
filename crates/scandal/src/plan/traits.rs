@@ -82,7 +82,7 @@ pub struct SlotId(pub usize);
 
 /// Column / field ordinal within a `FieldSource`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct FieldId(pub usize);
+pub struct FieldOrdinal(pub usize);
 
 /// Seek granularity supported by a `LeafNode`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -427,11 +427,11 @@ impl FieldMaskOps {
         extract_pure_field_path(expr)
     }
 
-    /// Extracts the top-level `FieldId` when `expr` is a pure column reference (`FieldId(idx)` on
-    /// `DType::Struct`, or `FieldId(0)` on a non-struct single-column root).
+    /// Extracts the top-level `FieldOrdinal` when `expr` is a pure column reference (`FieldOrdinal(idx)` on
+    /// `DType::Struct`, or `FieldOrdinal(0)` on a non-struct single-column root).
     #[must_use]
-    pub fn top_field_id(expr: &BoundExpression) -> Option<FieldId> {
-        extract_top_field_id(expr)
+    pub fn top_field_ordinal(expr: &BoundExpression) -> Option<FieldOrdinal> {
+        extract_top_field_ordinal(expr)
     }
 
     /// Check all direct root accesses before using a predicate across schemas.
@@ -454,9 +454,9 @@ impl FieldMaskOps {
     /// may differ after projection or reordering. A nullable parent can introduce nulls
     /// absent from child statistics, and a nested path needs its own evidence.
     #[must_use]
-    pub fn physical_field(input: &BoundExpression, physical: &DType) -> Option<FieldId> {
+    pub fn physical_field(input: &BoundExpression, physical: &DType) -> Option<FieldOrdinal> {
         if input.is_root() {
-            return (!physical.is_struct() && physical == input.dtype()).then_some(FieldId(0));
+            return (!physical.is_struct() && physical == input.dtype()).then_some(FieldOrdinal(0));
         }
         let name = input.as_opt::<GetItem>()?;
         let [root] = input.children() else {
@@ -467,47 +467,47 @@ impl FieldMaskOps {
         }
         let fields = physical.as_struct_fields_opt()?;
         let idx = fields.find(name)?;
-        (fields.field_by_index(idx)? == *input.dtype()).then_some(FieldId(idx))
+        (fields.field_by_index(idx)? == *input.dtype()).then_some(FieldOrdinal(idx))
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum ColMaskInner {
+enum ColumnSelectionKind {
     All,
-    Indices(Vec<FieldId>),
+    Indices(Vec<FieldOrdinal>),
     Masks(Vec<FieldMask>),
 }
 
 /// Plan-facing column / nested-path projection selector.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ColMask(ColMaskInner);
+pub struct ColumnSelection(ColumnSelectionKind);
 
-impl ColMask {
+impl ColumnSelection {
     /// Selects all columns.
     #[must_use]
     pub fn all() -> Self {
-        Self(ColMaskInner::All)
+        Self(ColumnSelectionKind::All)
     }
 
-    /// Creates a sorted, deduplicated `ColMask` from top-level `ids`.
+    /// Creates a sorted, deduplicated `ColumnSelection` from top-level `ids`.
     #[must_use]
-    pub fn from_indices(mut ids: Vec<FieldId>) -> Self {
+    pub fn from_indices(mut ids: Vec<FieldOrdinal>) -> Self {
         ids.sort_unstable();
         ids.dedup();
-        Self(ColMaskInner::Indices(ids))
+        Self(ColumnSelectionKind::Indices(ids))
     }
 
-    /// Creates a `ColMask` from explicit [`FieldMask`]s (supporting arbitrary-depth nested paths).
+    /// Creates a `ColumnSelection` from explicit [`FieldMask`]s (supporting arbitrary-depth nested paths).
     #[must_use]
     pub fn from_masks(masks: Vec<FieldMask>) -> Self {
         if masks.iter().any(FieldMask::matches_all) {
-            Self(ColMaskInner::All)
+            Self(ColumnSelectionKind::All)
         } else {
-            Self(ColMaskInner::Masks(masks))
+            Self(ColumnSelectionKind::Masks(masks))
         }
     }
 
-    /// Creates a `ColMask` from exact [`FieldPath`]s (e.g. `field_path!(user.address.zip)`).
+    /// Creates a `ColumnSelection` from exact [`FieldPath`]s (e.g. `field_path!(user.address.zip)`).
     #[must_use]
     pub fn from_paths(paths: impl IntoIterator<Item = FieldPath>) -> Self {
         let masks: Vec<FieldMask> = paths.into_iter().map(FieldMask::Exact).collect();
@@ -517,15 +517,15 @@ impl ColMask {
     /// Returns `true` if all columns are selected.
     #[must_use]
     pub fn is_all(&self) -> bool {
-        matches!(self.0, ColMaskInner::All)
+        matches!(self.0, ColumnSelectionKind::All)
     }
 
     /// Returns the sorted, deduplicated field indices if represented as top-level `Indices`.
     #[must_use]
-    pub fn indices(&self) -> Option<&[FieldId]> {
+    pub fn indices(&self) -> Option<&[FieldOrdinal]> {
         match &self.0 {
-            ColMaskInner::Indices(ids) => Some(ids),
-            ColMaskInner::All | ColMaskInner::Masks(_) => None,
+            ColumnSelectionKind::Indices(ids) => Some(ids),
+            ColumnSelectionKind::All | ColumnSelectionKind::Masks(_) => None,
         }
     }
 
@@ -533,8 +533,8 @@ impl ColMask {
     #[must_use]
     pub fn field_masks(&self) -> Option<&[FieldMask]> {
         match &self.0 {
-            ColMaskInner::Masks(masks) => Some(masks),
-            ColMaskInner::All | ColMaskInner::Indices(_) => None,
+            ColumnSelectionKind::Masks(masks) => Some(masks),
+            ColumnSelectionKind::All | ColumnSelectionKind::Indices(_) => None,
         }
     }
 
@@ -542,16 +542,16 @@ impl ColMask {
     #[must_use]
     pub fn to_field_masks(&self, dtype: &DType) -> Vec<FieldMask> {
         match &self.0 {
-            ColMaskInner::All => vec![FieldMask::All],
-            ColMaskInner::Masks(masks) => masks.clone(),
-            ColMaskInner::Indices(ids) => match dtype {
+            ColumnSelectionKind::All => vec![FieldMask::All],
+            ColumnSelectionKind::Masks(masks) => masks.clone(),
+            ColumnSelectionKind::Indices(ids) => match dtype {
                 DType::Struct(sf, _) => ids
                     .iter()
                     .filter_map(|id| sf.field_name(id.0))
                     .map(|name| FieldMask::Exact(FieldPath::from_name(name.clone())))
                     .collect(),
                 _ => {
-                    if ids.contains(&FieldId(0)) {
+                    if ids.contains(&FieldOrdinal(0)) {
                         vec![FieldMask::All]
                     } else {
                         Vec::new()
@@ -563,21 +563,21 @@ impl ColMask {
 
     /// Returns `true` if the given top-level field may be referenced by this mask.
     #[must_use]
-    pub fn contains(&self, id: FieldId) -> bool {
+    pub fn may_contain(&self, id: FieldOrdinal) -> bool {
         match &self.0 {
-            ColMaskInner::All => true,
-            ColMaskInner::Indices(ids) => ids.binary_search(&id).is_ok(),
-            ColMaskInner::Masks(masks) => !masks.is_empty(),
+            ColumnSelectionKind::All => true,
+            ColumnSelectionKind::Indices(ids) => ids.binary_search(&id).is_ok(),
+            ColumnSelectionKind::Masks(masks) => !masks.is_empty(),
         }
     }
 
-    /// Checks whether top-level `id` is referenced under `dtype` (exact even for `ColMaskInner::Masks`!).
+    /// Checks whether top-level `id` is referenced under `dtype` (exact even for `ColumnSelectionKind::Masks`!).
     #[must_use]
-    pub fn contains_in_dtype(&self, id: FieldId, dtype: &DType) -> bool {
+    pub fn contains_field(&self, id: FieldOrdinal, dtype: &DType) -> bool {
         match &self.0 {
-            ColMaskInner::All => true,
-            ColMaskInner::Indices(ids) => ids.binary_search(&id).is_ok(),
-            ColMaskInner::Masks(masks) => match dtype {
+            ColumnSelectionKind::All => true,
+            ColumnSelectionKind::Indices(ids) => ids.binary_search(&id).is_ok(),
+            ColumnSelectionKind::Masks(masks) => match dtype {
                 DType::Struct(sf, _) => {
                     let Some(name) = sf.field_name(id.0) else {
                         return false;
@@ -590,7 +590,7 @@ impl ColMask {
                         }
                     })
                 }
-                _ => id == FieldId(0) && !masks.is_empty(),
+                _ => id == FieldOrdinal(0) && !masks.is_empty(),
             },
         }
     }
@@ -599,26 +599,26 @@ impl ColMask {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         match &self.0 {
-            ColMaskInner::All => false,
-            ColMaskInner::Indices(ids) => ids.is_empty(),
-            ColMaskInner::Masks(masks) => masks.is_empty(),
+            ColumnSelectionKind::All => false,
+            ColumnSelectionKind::Indices(ids) => ids.is_empty(),
+            ColumnSelectionKind::Masks(masks) => masks.is_empty(),
         }
     }
 }
 
-impl From<Vec<FieldMask>> for ColMask {
+impl From<Vec<FieldMask>> for ColumnSelection {
     fn from(masks: Vec<FieldMask>) -> Self {
         Self::from_masks(masks)
     }
 }
 
-impl From<&[FieldMask]> for ColMask {
+impl From<&[FieldMask]> for ColumnSelection {
     fn from(masks: &[FieldMask]) -> Self {
         Self::from_masks(masks.to_vec())
     }
 }
 
-impl From<FieldPathSet> for ColMask {
+impl From<FieldPathSet> for ColumnSelection {
     fn from(set: FieldPathSet) -> Self {
         Self::from_paths(set)
     }
@@ -628,11 +628,11 @@ impl From<FieldPathSet> for ColMask {
 ///
 /// An operator polls these futures on its driver. Keep I/O, state transitions
 /// and publication there. Submit owned CPU work (parsing, decoding, probing
-/// indexes and evaluating expressions) through [IoCx::compute], including
+/// indexes and evaluating expressions) through [IoContext::compute], including
 /// when the inputs are resident. Child operations inherit this policy via
-/// [IoCx::child_scope].
+/// [IoContext::child_scope].
 #[derive(Debug)]
-pub struct IoCx<'a> {
+pub struct IoContext<'a> {
     pub(super) dispatch: super::FormatDispatch,
     scope: &'a IoScope,
     session: &'a mut IoSession,
@@ -642,7 +642,7 @@ pub struct IoCx<'a> {
     late_mat_gate: crate::kernel::LateMatCostGate,
 }
 
-impl<'a> IoCx<'a> {
+impl<'a> IoContext<'a> {
     /// Borrow the issuing scope and its session for a format operation.
     #[must_use]
     pub fn new(scope: &'a IoScope, session: &'a mut IoSession) -> Self {
@@ -659,15 +659,15 @@ impl<'a> IoCx<'a> {
 
     /// Only for probes polled once with a no-op waker. Never execute a
     /// scheduled format kernel while checking for an immediate answer.
-    pub(crate) fn immediate(&mut self) -> IoCx<'_> {
+    pub(crate) fn immediate(&mut self) -> IoContext<'_> {
         let sink = self.file_metadata_sink;
-        IoCx {
+        IoContext {
             dispatch: super::FormatDispatch::Inspect,
             ..self.for_metadata(sink)
         }
     }
 
-    pub(crate) fn immediate_proof(&mut self) -> IoCx<'_> {
+    pub(crate) fn immediate_proof(&mut self) -> IoContext<'_> {
         if self.inline_compute() {
             self.for_metadata(self.file_metadata_sink)
         } else {
@@ -692,8 +692,8 @@ impl<'a> IoCx<'a> {
     pub(crate) fn for_metadata<'b>(
         &'b mut self,
         sink: Option<&'b Arc<dyn crate::format::FileMetadataSink>>,
-    ) -> IoCx<'b> {
-        IoCx {
+    ) -> IoContext<'b> {
+        IoContext {
             scope: self.scope,
             session: self.session,
             opening_tail: None,
@@ -1282,13 +1282,13 @@ impl ReadBuffers {
 
 /// Plan-facing evaluation context passed to `LeafNode::decode`.
 #[derive(Debug)]
-pub struct DecodeCx<'a> {
+pub struct DecodeContext<'a> {
     canonical_slots: &'a CanonicalSlots,
     col_cache: &'a mut ColumnCache,
 }
 
-impl<'a> DecodeCx<'a> {
-    /// Creates a new `DecodeCx` with shared `CanonicalSlots` and morsel-local `ColumnCache`.
+impl<'a> DecodeContext<'a> {
+    /// Creates a new `DecodeContext` with shared `CanonicalSlots` and morsel-local `ColumnCache`.
     #[must_use]
     pub fn new(canonical_slots: &'a CanonicalSlots, col_cache: &'a mut ColumnCache) -> Self {
         Self {
@@ -1535,13 +1535,13 @@ pub struct AggRequest {
     pub func: AggregateFnRef,
 }
 
-impl FieldId {
+impl FieldOrdinal {
     pub(crate) fn bind_input(self, root_dtype: &DType) -> VortexResult<BoundExpression> {
         match root_dtype {
             DType::Struct(sf, _) => {
                 let Some(name) = sf.field_name(self.0) else {
                     vortex_bail!(
-                        "FieldId({}) out of bounds for struct with {} fields",
+                        "FieldOrdinal({}) out of bounds for struct with {} fields",
                         self.0,
                         sf.nfields()
                     );
@@ -1553,7 +1553,7 @@ impl FieldId {
             }
             other if self.0 == 0 => Ok(BoundExpression::new_root(other.clone())),
             other => vortex_bail!(
-                "FieldId({}) invalid for non-struct root dtype {other}",
+                "FieldOrdinal({}) invalid for non-struct root dtype {other}",
                 self.0
             ),
         }
@@ -1589,14 +1589,14 @@ impl AggRequest {
         })
     }
 
-    /// Constructs an aggregate over top-level `field_id` of `root_dtype` (supporting both `DType::Struct`
-    /// and single-column non-struct roots when `field_id == FieldId(0)`).
+    /// Constructs an aggregate over top-level `field_ordinal` of `root_dtype` (supporting both `DType::Struct`
+    /// and single-column non-struct roots when `field_ordinal == FieldOrdinal(0)`).
     pub fn top_field(
         root_dtype: &DType,
-        field_id: FieldId,
+        field_ordinal: FieldOrdinal,
         func: AggregateFnRef,
     ) -> VortexResult<Self> {
-        Ok(Self::expr(field_id.bind_input(root_dtype)?, func))
+        Ok(Self::expr(field_ordinal.bind_input(root_dtype)?, func))
     }
 
     /// Constructs an aggregate directly over a single-column root `col_dtype`.
@@ -1697,16 +1697,16 @@ impl AggRequest {
         extract_pure_field_path(self.input.as_ref()?)
     }
 
-    /// Extracts the top-level `FieldId` when `self.input` is a pure column reference (`FieldId(idx)` on
-    /// `DType::Struct`, or `FieldId(0)` on a non-struct single-column root).
+    /// Extracts the top-level `FieldOrdinal` when `self.input` is a pure column reference (`FieldOrdinal(idx)` on
+    /// `DType::Struct`, or `FieldOrdinal(0)` on a non-struct single-column root).
     #[must_use]
-    pub fn top_field_id(&self) -> Option<FieldId> {
-        extract_top_field_id(self.input.as_ref()?)
+    pub fn top_field_ordinal(&self) -> Option<FieldOrdinal> {
+        extract_top_field_ordinal(self.input.as_ref()?)
     }
 
     /// The physical column whose statistics describe this input, if any.
     #[must_use]
-    pub fn physical_field(&self, physical: &DType) -> Option<FieldId> {
+    pub fn physical_field(&self, physical: &DType) -> Option<FieldOrdinal> {
         FieldMaskOps::physical_field(self.input.as_ref()?, physical)
     }
 
@@ -1899,15 +1899,19 @@ pub(crate) fn extract_pure_field_path(mut cur: &BoundExpression) -> Option<Field
     }
 }
 
-pub(crate) fn extract_top_field_id(expr: &BoundExpression) -> Option<FieldId> {
+pub(crate) fn extract_top_field_ordinal(expr: &BoundExpression) -> Option<FieldOrdinal> {
     let fp = extract_pure_field_path(expr)?;
     let mut root = expr;
     while !root.is_root() {
         root = root.children().first()?;
     }
     match fp.parts() {
-        [] => Some(FieldId(0)),
-        [Field::Name(name), ..] => root.dtype().as_struct_fields_opt()?.find(name).map(FieldId),
+        [] => Some(FieldOrdinal(0)),
+        [Field::Name(name), ..] => root
+            .dtype()
+            .as_struct_fields_opt()?
+            .find(name)
+            .map(FieldOrdinal),
         _ => None,
     }
 }
@@ -2170,8 +2174,8 @@ impl Emit {
         expr.bind(root_dtype).map(Self::Project)
     }
 
-    /// Projects `root_dtype` using a [`ColMask`] (`All`, `Indices`, or nested `Masks`).
-    pub fn project_col_mask(root_dtype: &DType, cols: &ColMask) -> VortexResult<Self> {
+    /// Projects `root_dtype` using a [`ColumnSelection`] (`All`, `Indices`, or nested `Masks`).
+    pub fn project_columns(root_dtype: &DType, cols: &ColumnSelection) -> VortexResult<Self> {
         if cols.is_all() {
             return Ok(Self::project_all(root_dtype));
         }
@@ -2298,7 +2302,7 @@ pub trait LeafNode: Send + Sync + fmt::Debug + 'static {
         &self,
         rows: &RowSet,
         bufs: &ReadBuffers,
-        cx: &mut DecodeCx<'_>,
+        cx: &mut DecodeContext<'_>,
     ) -> VortexResult<ArrayRef>;
     /// Optional compressed/sorted key probe returning surviving row ordinals within this leaf.
     fn probe_sorted(
@@ -2341,7 +2345,10 @@ pub enum PruneDecision {
 /// schema, physical row identity and expansion scope. The returned node may
 /// refine an estimate but must not offer another metadata load.
 pub trait MetadataSource: Send + Sync + fmt::Debug {
-    fn load<'a>(&'a self, io: &'a mut IoCx<'_>) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>>;
+    fn load<'a>(
+        &'a self,
+        io: &'a mut IoContext<'_>,
+    ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>>;
 }
 
 /// Which descendants share capacity with a lazy operation.
@@ -2398,7 +2405,7 @@ pub trait LazyNode: Send + Sync + fmt::Debug + 'static {
     /// targets already bound to this scan's host and physical row domain.
     fn preview_reads(
         &self,
-        _field: FieldId,
+        _field: FieldOrdinal,
         _row_count: u64,
         _rows: &RowSet,
     ) -> Option<ReadPreview> {
@@ -2479,7 +2486,7 @@ pub trait LazyNode: Send + Sync + fmt::Debug + 'static {
 
     /// Whether the node keeps a membership index (such as a bloom filter) on top-level column
     /// `column`.
-    fn has_membership_index(&self, _column: FieldId) -> bool {
+    fn has_membership_index(&self, _column: FieldOrdinal) -> bool {
         false
     }
 
@@ -2489,7 +2496,7 @@ pub trait LazyNode: Send + Sync + fmt::Debug + 'static {
     fn expand<'a>(
         &'a self,
         request: &'a ExpansionRequest,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>>;
 
     /// Locates the independently expandable pieces containing physical `rows` without I/O.
@@ -2513,7 +2520,7 @@ pub trait LazyNode: Send + Sync + fmt::Debug + 'static {
     fn expand_parts<'a>(
         &'a self,
         _request: &'a ExpansionRequest,
-        _io: &'a mut IoCx<'_>,
+        _io: &'a mut IoContext<'_>,
     ) -> Option<BoxFuture<'a, VortexResult<Vec<PlanPart>>>> {
         None
     }
@@ -2648,7 +2655,7 @@ pub trait PreparedIndex: Send + Sync + fmt::Debug + 'static {
     fn eval<'a>(
         &'a self,
         row_range: Range<u64>,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<IndexEvidence>>;
 }
 
@@ -2765,7 +2772,7 @@ pub trait ZoneSource: Send + Sync + fmt::Debug + 'static {
         input: &'a BoundExpression,
         agg: &'a AggregateFnRef,
         stat_dtype: &'a DType,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Option<ArrayRef>>> {
         if let Some(source) = self.resident_snapshot() {
             let request = ZoneStatRequest {
@@ -2819,7 +2826,7 @@ pub trait ZoneSource: Send + Sync + fmt::Debug + 'static {
     fn bind_zone_stats<'a>(
         &'a self,
         requests: &'a [ZoneStatRequest<'a>],
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Option<ArrayRef>>>> {
         if let Some(source) = self.resident_snapshot() {
             return ZoneFacts::bind_batch(source, requests, io);
@@ -2853,7 +2860,7 @@ pub trait ZoneSource: Send + Sync + fmt::Debug + 'static {
         &'a self,
         _proof: &'a BoundExpression,
         _bounds: &'a ZoneBounds,
-        _io: &'a mut IoCx<'_>,
+        _io: &'a mut IoContext<'_>,
         _ctx: &'a mut vortex_array::ExecutionCtx,
     ) -> Option<BoxFuture<'a, VortexResult<Option<vortex_mask::Mask>>>> {
         None
@@ -2867,7 +2874,7 @@ pub trait ZoneSource: Send + Sync + fmt::Debug + 'static {
         &'a self,
         req: &'a AggRequest,
         live_zones: &'a ZoneSelection,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
         if let Some(source) = self.resident_snapshot() {
             let job = ZoneFacts::aggregate_job(source, std::slice::from_ref(req), live_zones);
@@ -2900,7 +2907,7 @@ pub trait ZoneSource: Send + Sync + fmt::Debug + 'static {
         &'a self,
         reqs: &'a [AggRequest],
         live_zones: &'a ZoneSelection,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Vec<Option<Scalar>>>>> {
         if let Some(source) = self.resident_snapshot() {
             return Box::pin(io.compute(ZoneFacts::aggregate_job(source, reqs, live_zones)));
@@ -2917,7 +2924,7 @@ pub trait ZoneSource: Send + Sync + fmt::Debug + 'static {
     /// Charge a predicate only for its own physical dependencies. Sources
     /// with one indivisible table share the same cost for every binding.
     /// A resident result must include all possible continuations.
-    fn zone_stat_cost_for(&self, _columns: &ColMask) -> Option<EvidenceCost> {
+    fn zone_stat_cost_for(&self, _columns: &ColumnSelection) -> Option<EvidenceCost> {
         self.zone_stat_cost()
     }
 
@@ -2934,7 +2941,7 @@ pub trait ZoneSource: Send + Sync + fmt::Debug + 'static {
 pub trait SecondaryIndex: Send + Sync + fmt::Debug + 'static {
     /// Resident capability only. This does not authorize a probe or
     /// describe candidate rows.
-    fn has_membership_index(&self, _column: FieldId) -> bool {
+    fn has_membership_index(&self, _column: FieldOrdinal) -> bool {
         false
     }
 
@@ -2958,7 +2965,7 @@ pub trait SecondaryIndex: Send + Sync + fmt::Debug + 'static {
         &'a self,
         _conjunct: &'a BoundExpression,
         _row_range: Range<u64>,
-        _io: &'a mut IoCx<'_>,
+        _io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {
         Box::pin(async { Ok(IndexEvidence::Unknown) })
     }
@@ -3026,7 +3033,7 @@ pub trait FieldSource: Send + Sync + fmt::Debug + 'static {
     /// A previously materialized, independently readable whole field for cost estimation.
     /// Never lower fields or wait on a contended cache here. Group-only fields must
     /// return `None`. The caller uses the same row coordinates as [`Self::field_plans`].
-    fn resident_field_plan(&self, _field: FieldId) -> Option<Arc<Plan>> {
+    fn resident_field_plan(&self, _field: FieldOrdinal) -> Option<Arc<Plan>> {
         None
     }
     /// Price a physical field from resident metadata without lowering it,
@@ -3034,7 +3041,7 @@ pub trait FieldSource: Send + Sync + fmt::Debug + 'static {
     /// against the field's window and retain the demand placement.
     fn preview_reads(
         &self,
-        _field: FieldId,
+        _field: FieldOrdinal,
         _row_count: u64,
         _rows: &RowSet,
     ) -> Option<ReadPreview> {
@@ -3059,7 +3066,7 @@ pub trait FieldSource: Send + Sync + fmt::Debug + 'static {
         None
     }
     /// Optional cheap hint reporting the [`SeekGranularity`] of this table without calling
-    /// [`FieldSource::field_plans`] on `FieldId(0)`.
+    /// [`FieldSource::field_plans`] on `FieldOrdinal(0)`.
     fn seek_granularity(&self) -> Option<SeekGranularity> {
         None
     }
@@ -3076,7 +3083,7 @@ pub trait FieldSource: Send + Sync + fmt::Debug + 'static {
 /// A terminal reader that can suspend between dependent reads and returns an array.
 /// The array may hold primitive or nested values. Use [`LeafNode`] when the reads
 /// are known before decoding, or [`LazyNode`] to expose a further plan.
-/// Request I/O through [`IoCx`] and submit CPU work through [`IoCx::compute`].
+/// Request I/O through [`IoContext`] and submit CPU work through [`IoContext::compute`].
 pub trait AsyncLeafNode: Send + Sync + fmt::Debug + 'static {
     fn row_count(&self) -> u64;
     fn dtype(&self) -> &DType;
@@ -3086,7 +3093,7 @@ pub trait AsyncLeafNode: Send + Sync + fmt::Debug + 'static {
         &'a self,
         rows: &'a RowSet,
         masks: &'a [FieldMask],
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<ArrayRef>>;
 
     /// Optional early payload filtering hook.
@@ -3101,7 +3108,7 @@ pub trait AsyncLeafNode: Send + Sync + fmt::Debug + 'static {
         &'a self,
         _rows: &'a RowSet,
         _predicate: &'a BoundExpression,
-        _io: &'a mut IoCx<'_>,
+        _io: &'a mut IoContext<'_>,
     ) -> Option<BoxFuture<'a, VortexResult<RowSet>>> {
         None
     }
@@ -3133,7 +3140,7 @@ pub trait DeleteSource: Send + Sync + fmt::Debug + 'static {
     fn fetch_deleted<'a>(
         &'a self,
         surviving: &'a RowSet,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<RowSet>>;
     /// Optional 32-byte digest identifying this stored visibility mask for KV cache keys.
     ///

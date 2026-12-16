@@ -9,7 +9,7 @@ use vortex_error::VortexResult;
 use super::metadata_aggregates::ResidualAggregateRows;
 use crate::compile::program::ResidualConjuncts;
 use crate::compile::{ScanMasks, ScanProgram};
-use crate::plan::{ColMask, Emit, FieldMaskOps, PartitionSequence, Plan};
+use crate::plan::{ColumnSelection, Emit, FieldMaskOps, PartitionSequence, Plan};
 use crate::scan::Morsel;
 use crate::scan::compute::{dtype_contains_list, peel_dict_plan, resolve_path_in_plan};
 use crate::scan::unnest::{UnnestListTarget, try_resolve_unnest_list_target};
@@ -27,15 +27,15 @@ pub(in crate::scan) enum Projection {
 /// requires decoding the parent first. The purpose travels with the I/O.
 #[derive(Debug)]
 pub(crate) enum ProjectInput {
-    Output(ColMask),
+    Output(ColumnSelection),
     Parents {
-        columns: ColMask,
+        columns: ColumnSelection,
         target: Box<UnnestListTarget>,
     },
 }
 
 impl ProjectInput {
-    pub(in crate::scan) fn columns(&self) -> &ColMask {
+    pub(in crate::scan) fn columns(&self) -> &ColumnSelection {
         match self {
             Self::Output(columns) | Self::Parents { columns, .. } => columns,
         }
@@ -43,7 +43,7 @@ impl ProjectInput {
 }
 
 pub(in crate::scan) struct FieldDemand {
-    pub(in crate::scan) columns: ColMask,
+    pub(in crate::scan) columns: ColumnSelection,
     pub(in crate::scan) projection: Projection,
 }
 
@@ -53,7 +53,7 @@ impl FieldDemand {
     pub(in crate::scan) fn payload<'a>(
         program: &'a ScanProgram,
         morsel: &Morsel,
-    ) -> Cow<'a, ColMask> {
+    ) -> Cow<'a, ColumnSelection> {
         Self::payload_for(
             program,
             morsel.plan.dtype(),
@@ -65,7 +65,7 @@ impl FieldDemand {
         program: &'a ScanProgram,
         dtype: &DType,
         demand: &ResidualAggregateRows,
-    ) -> Cow<'a, ColMask> {
+    ) -> Cow<'a, ColumnSelection> {
         if demand.uses_common_selection() {
             return Cow::Borrowed(&program.masks.output_cols);
         }
@@ -91,7 +91,7 @@ impl FieldDemand {
         program: &ScanProgram,
         plan: &Arc<Plan>,
         residuals: ResidualConjuncts<'_>,
-    ) -> VortexResult<Option<(UnnestListTarget, Option<ColMask>)>> {
+    ) -> VortexResult<Option<(UnnestListTarget, Option<ColumnSelection>)>> {
         let Some(spec) = program.unnest_spec() else {
             return Ok(None);
         };
@@ -100,7 +100,7 @@ impl FieldDemand {
         };
         let parents = residuals.any_remaining().then(|| {
             program.masks.with_filters(
-                &ColMask::from_indices(Vec::new()),
+                &ColumnSelection::from_indices(Vec::new()),
                 plan.dtype(),
                 residuals.remaining(),
             )
@@ -114,7 +114,7 @@ impl FieldDemand {
         program: &'a ScanProgram,
         dtype: &DType,
         residuals: ResidualConjuncts<'_>,
-    ) -> Cow<'a, ColMask> {
+    ) -> Cow<'a, ColumnSelection> {
         if residuals.has_discharged() {
             Cow::Owned(program.masks.with_filters(
                 &program.masks.output_cols,

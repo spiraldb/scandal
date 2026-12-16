@@ -280,7 +280,7 @@ impl AsyncLeafNode for AsyncLeafExport {
         &'a self,
         _: &'a RowSet,
         _: &'a [FieldMask],
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<ArrayRef>> {
         Box::pin(async move {
             let bufs = io.fetch([self.0.0]).await?;

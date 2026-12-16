@@ -13,9 +13,9 @@ use scandal::operator::scan::{
     EvidenceEvent, Scan, ScanOptions, ScanOrder, ScanRequest, ScanWorkerProgress,
 };
 use scandal::plan::{
-    BoundExpression, ColMask, DecodeCx, FieldId, FieldMask, FieldMaskOps, FieldSource, IoRequest,
-    LeafNode, Plan, ReadBuffers, RowIdLeaf, RowSet, ZoneBounds, ZoneSource, and, col, lit, not_eq,
-    root,
+    BoundExpression, ColumnSelection, DecodeContext, FieldMask, FieldMaskOps, FieldOrdinal,
+    FieldSource, IoRequest, LeafNode, Plan, ReadBuffers, RowIdLeaf, RowSet, ZoneBounds, ZoneSource,
+    and, col, lit, not_eq, root,
 };
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{PrimitiveArray, StructArray};
@@ -74,7 +74,7 @@ impl LeafNode for Column {
         &self,
         rows: &RowSet,
         buffers: &ReadBuffers,
-        cx: &mut DecodeCx<'_>,
+        cx: &mut DecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         self.decodes.fetch_add(1, Ordering::Relaxed);
         self.leaf.decode(rows, buffers, cx)
@@ -209,7 +209,7 @@ impl Fixture {
         let request = ScanRequest::project_columns(
             &dtype,
             Some(filter),
-            ColMask::from_indices(vec![FieldId(inputs.projection())]),
+            ColumnSelection::from_indices(vec![FieldOrdinal(inputs.projection())]),
         )?;
         let plan = Arc::new(Plan::Struct {
             row_count: ROWS,

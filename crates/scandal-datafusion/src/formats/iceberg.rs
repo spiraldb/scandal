@@ -9,7 +9,7 @@ use rustc_hash::FxHashMap;
 use scandal::compile::ZoneStats;
 use scandal::format::FileFormat;
 use scandal::io::ObjectSpec;
-use scandal::plan::FieldId;
+use scandal::plan::FieldOrdinal;
 use scandal_iceberg::{IcebergDataFile, IcebergDeletes, IcebergManifestEntry, PuffinDvLocation};
 use vortex_array::dtype::DType;
 use vortex_session::VortexSession;
@@ -95,7 +95,7 @@ pub struct IcebergPartitionEntry {
     /// The file's Puffin deletion vector.
     pub puffin_dv: Option<IcebergPuffinLocation>,
     /// The manifest's column bounds, keyed by table column.
-    pub bounds: FxHashMap<FieldId, ZoneStats>,
+    pub bounds: FxHashMap<FieldOrdinal, ZoneStats>,
 }
 
 impl IcebergPartitionEntry {
@@ -124,7 +124,7 @@ impl IcebergPartitionEntry {
 
     /// Adds the manifest's bounds on table column `col`.
     #[must_use]
-    pub fn with_column_bounds(mut self, col: FieldId, stats: ZoneStats) -> Self {
+    pub fn with_column_bounds(mut self, col: FieldOrdinal, stats: ZoneStats) -> Self {
         self.bounds.insert(col, stats);
         self
     }

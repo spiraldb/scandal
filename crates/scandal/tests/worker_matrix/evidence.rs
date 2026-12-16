@@ -30,9 +30,9 @@ use scandal::operator::scan::{
 };
 use scandal::plan::Emit;
 use scandal::plan::{
-    BoundExpression, DecodeCx, EvidenceCost, FieldId, FieldMask, FieldSource, IndexEvidence, IoCx,
-    LeafNode, PartitionRowIndex, PartitionSource, Plan, ReadBuffers, RowIdLeaf, RowSet,
-    SecondaryIndex, col, gt, lit, root,
+    BoundExpression, DecodeContext, EvidenceCost, FieldMask, FieldOrdinal, FieldSource,
+    IndexEvidence, IoContext, LeafNode, PartitionRowIndex, PartitionSource, Plan, ReadBuffers,
+    RowIdLeaf, RowSet, SecondaryIndex, col, gt, lit, root,
 };
 use scandal::split::ResolvedDeleteSource;
 use tokio::runtime::Builder;
@@ -85,7 +85,7 @@ impl LeafNode for Page {
         &self,
         rows: &RowSet,
         bufs: &ReadBuffers,
-        cx: &mut DecodeCx<'_>,
+        cx: &mut DecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         self.decodes.fetch_add(1, Ordering::Relaxed);
         self.data.decode(rows, bufs, cx)
@@ -105,7 +105,7 @@ impl SecondaryIndex for PositiveIndex {
         &'a self,
         _: &'a BoundExpression,
         rows: Range<u64>,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {
         Box::pin(async move {
             let buffers = io.fetch([self.0]).await?;
@@ -391,8 +391,8 @@ impl FieldSource for Keys {
         &self.dtype
     }
 
-    fn resident_field_plan(&self, field: FieldId) -> Option<Arc<Plan>> {
-        assert_eq!(field, FieldId(1), "never price the projected payload");
+    fn resident_field_plan(&self, field: FieldOrdinal) -> Option<Arc<Plan>> {
+        assert_eq!(field, FieldOrdinal(1), "never price the projected payload");
         Some(Arc::clone(&self.key))
     }
 

@@ -19,8 +19,8 @@ use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::operator::scan::ScanRequest;
 use scandal::plan::LazyNode;
 use scandal::plan::{
-    AggRequest, AggregateFnVTableExt, ColMask, EvidenceCost, FieldId, IndexEvidence, IoCx,
-    NumericalAggregateOpts, PartitionSequence, Plan, SecondaryIndex, bound,
+    AggRequest, AggregateFnVTableExt, ColumnSelection, EvidenceCost, FieldOrdinal, IndexEvidence,
+    IoContext, NumericalAggregateOpts, PartitionSequence, Plan, SecondaryIndex, bound,
 };
 
 use crate::format::ParquetFile;
@@ -79,7 +79,7 @@ impl BloomFile {
         );
         let scope = scheduler.scope();
         let mut session = scope.session();
-        let mut io = IoCx::new(&scope, &mut session);
+        let mut io = IoContext::new(&scope, &mut session);
         let (file, _, _) = run_sans_io(
             &scheduler,
             &bytes,
@@ -110,16 +110,16 @@ impl BloomFile {
     ) -> VortexResult<Arc<Plan>> {
         // The probe arrives after planning. Name the physical column whose
         // evidence must remain available, independently of instrumentation.
-        let request = ScanRequest::project_columns(&self.dtype(), filter, ColMask::all())?
+        let request = ScanRequest::project_columns(&self.dtype(), filter, ColumnSelection::all())?
             .with_requirements(ScanRequirements {
-                dynamic_zone_cols: vec![FieldId(0)],
+                dynamic_zone_cols: vec![FieldOrdinal(0)],
                 ..Default::default()
             })
             .for_expansion(scandal::compile::EvidenceEvaluator::default_session())
             .with_index_probes(Arc::clone(counters));
         let scope = self.scheduler.scope();
         let mut session = scope.session();
-        let mut io = IoCx::new(&scope, &mut session);
+        let mut io = IoContext::new(&scope, &mut session);
         let (file_plan, _, _) = run_sans_io(
             &self.scheduler,
             &self.bytes,
@@ -136,7 +136,7 @@ impl BloomFile {
         let request = ScanRequest::new(None, scandal::plan::Emit::project_all(table))
             .with_table_dtype(table.clone())
             .with_requirements(ScanRequirements {
-                dynamic_zone_cols: vec![FieldId(1)],
+                dynamic_zone_cols: vec![FieldOrdinal(1)],
                 ..Default::default()
             })
             .for_expansion(scandal::compile::EvidenceEvaluator::default_session())
@@ -144,7 +144,7 @@ impl BloomFile {
         let file: Arc<dyn LazyNode> = Arc::new(self.file.clone());
         let scope = self.scheduler.scope();
         let mut session = scope.session();
-        let mut io = IoCx::new(&scope, &mut session);
+        let mut io = IoContext::new(&scope, &mut session);
         let (plan, _, _) = run_sans_io(
             &self.scheduler,
             &self.bytes,
@@ -162,7 +162,7 @@ impl BloomFile {
     ) -> VortexResult<IndexEvidence> {
         let scope = self.scheduler.scope();
         let mut session = scope.session();
-        let mut io = IoCx::new(&scope, &mut session);
+        let mut io = IoContext::new(&scope, &mut session);
         let (evidence, _, _) = run_sans_io(
             &self.scheduler,
             &self.bytes,
@@ -270,8 +270,8 @@ fn reordered_aggregates_use_file_names_for_footer_and_zones() -> VortexResult<()
         Nullability::NonNullable,
     );
     let max = Max.bind(NumericalAggregateOpts::default());
-    let k = AggRequest::top_field(&table, FieldId(1), max.clone())?;
-    let _v = AggRequest::top_field(file.dtype(), FieldId(1), max)?;
+    let k = AggRequest::top_field(&table, FieldOrdinal(1), max.clone())?;
+    let _v = AggRequest::top_field(file.dtype(), FieldOrdinal(1), max)?;
     let _expected = [3_i64, 103, 203];
     assert_eq!(
         file.exact_summary(&k),
@@ -337,13 +337,16 @@ fn selective_lazy_open_preserves_reordered_physical_schema() -> VortexResult<()>
         file.dtype(),
         ParquetSession::new(),
     ));
-    let request =
-        ScanRequest::project_columns(&table, None, ColMask::from_indices(vec![FieldId(1)]))?
-            .with_table_dtype(table.clone())
-            .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
+    let request = ScanRequest::project_columns(
+        &table,
+        None,
+        ColumnSelection::from_indices(vec![FieldOrdinal(1)]),
+    )?
+    .with_table_dtype(table.clone())
+    .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
     let scope = file.scheduler.scope();
     let mut session = scope.session();
-    let mut io = IoCx::new(&scope, &mut session);
+    let mut io = IoContext::new(&scope, &mut session);
     let (plan, _, _) = run_sans_io(
         &file.scheduler,
         &file.bytes,
@@ -398,15 +401,15 @@ fn file_projection_retains_only_unchanged_named_indexes() -> VortexResult<()> {
 fn membership_index_only_on_bloom_filtered_columns() -> VortexResult<()> {
     let file = BloomFile::write()?;
     assert!(
-        file.file.has_membership_index(FieldId(0)),
+        file.file.has_membership_index(FieldOrdinal(0)),
         "k has bloom filters"
     );
     assert!(
-        !file.file.has_membership_index(FieldId(1)),
+        !file.file.has_membership_index(FieldOrdinal(1)),
         "v was written without them"
     );
     assert!(
-        !file.file.has_membership_index(FieldId(7)),
+        !file.file.has_membership_index(FieldOrdinal(7)),
         "no such column"
     );
     Ok(())
@@ -465,7 +468,7 @@ fn sibling_windows_share_a_filter_but_do_not_hide_read_errors() -> VortexResult<
     let probe = |bytes: &Bytes, key| {
         let scope = scheduler.scope();
         let mut session = scope.session();
-        let mut io = IoCx::new(&scope, &mut session);
+        let mut io = IoContext::new(&scope, &mut session);
         run_sans_io(
             &scheduler,
             bytes,
@@ -499,7 +502,7 @@ fn sibling_windows_share_a_filter_but_do_not_hide_read_errors() -> VortexResult<
     assert!(pages.index_cost(&predicate).is_none());
     let scope = scheduler.scope();
     let mut session = scope.session();
-    let mut io = IoCx::new(&scope, &mut session);
+    let mut io = IoContext::new(&scope, &mut session);
     let (answer, reads, _) = run_sans_io(
         &scheduler,
         &file.bytes,
@@ -532,7 +535,7 @@ fn malformed_filter_is_unknown_and_not_fetched_again() -> VortexResult<()> {
     let predicate = file.k_eq(1);
     let scope = scheduler.scope();
     let mut session = scope.session();
-    let mut io = IoCx::new(&scope, &mut session);
+    let mut io = IoContext::new(&scope, &mut session);
     for expected_reads in [1, 0] {
         let (answer, reads, _) = run_sans_io(
             &scheduler,

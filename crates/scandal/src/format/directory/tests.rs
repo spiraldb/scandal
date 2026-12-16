@@ -12,7 +12,7 @@ use super::{Directory, FileMetadataSink};
 use crate::format::{ExpansionRequest, FileFormat, ScanHints};
 use crate::io::{IoLimits, IoScheduler, ObjectSpec};
 use crate::operator::scan::ScanRequest;
-use crate::plan::{DeleteSource, IoCx, LazyNode, Plan, RowSet};
+use crate::plan::{DeleteSource, IoContext, LazyNode, Plan, RowSet};
 use crate::scan::{ScanOrder, ScanWorkerProgress};
 use crate::split::{ResolvedDeleteSource, Splitter, SplitterProgress};
 
@@ -52,7 +52,7 @@ impl LazyNode for StubFile {
     fn expand<'a>(
         &'a self,
         request: &'a ExpansionRequest,
-        _io: &'a mut IoCx<'_>,
+        _io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         self.workers
             .store(request.hints().expected_workers, Ordering::Relaxed);
@@ -75,7 +75,7 @@ impl FileFormat for StubFormat {
     fn open<'a>(
         &'a self,
         _object: &'a ObjectSpec,
-        _io: &'a mut IoCx<'_>,
+        _io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>> {
         self.opened.fetch_add(1, Ordering::Relaxed);
         let file: Arc<dyn LazyNode> = Arc::new(StubFile {
@@ -105,7 +105,7 @@ fn expand(plan: &Arc<Plan>, kept: &Arc<CountKept>) -> VortexResult<Arc<Plan>> {
     let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
     let scope = scheduler.scope();
     let mut session = scope.session();
-    let mut io = IoCx::new(&scope, &mut session);
+    let mut io = IoContext::new(&scope, &mut session);
     let request = ScanRequest::new(None, crate::plan::Emit::project_all(plan.dtype()));
     let mut expansion = request.for_expansion(crate::compile::EvidenceEvaluator::default_session());
     expansion.file_metadata_sink = Some(Arc::clone(kept) as Arc<dyn FileMetadataSink>);
@@ -317,7 +317,7 @@ fn splitting_distinguishes_empty_from_unopened_files() -> VortexResult<()> {
                 )
                 .into_snapshot()?;
             let request = ScanRequest::new(None, crate::plan::Emit::project_all(&dtype));
-            for order in [ScanOrder::RowOrdered, ScanOrder::Reverse] {
+            for order in [ScanOrder::RowOrdered, ScanOrder::ReverseRowOrdered] {
                 assert!(snapshot.prepare(request.clone(), order).is_err());
             }
             if prefix.is_some() {
@@ -392,7 +392,7 @@ impl DeleteSource for ExecutionDeletes {
     fn fetch_deleted<'a>(
         &'a self,
         _: &'a RowSet,
-        _: &'a mut IoCx<'_>,
+        _: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<RowSet>> {
         panic!(
             "must not resolve host-local object {:?} while binding",

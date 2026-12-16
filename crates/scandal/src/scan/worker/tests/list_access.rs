@@ -31,7 +31,7 @@ impl AsyncLeafNode for RecordedColumn {
         &'a self,
         rows: &'a RowSet,
         masks: &'a [FieldMask],
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<ArrayRef>> {
         self.requests.lock().extend(rows.to_runs_vec());
         Box::pin(async move {

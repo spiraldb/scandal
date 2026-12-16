@@ -7,7 +7,7 @@ use crate::split::{Splitter, SplitterProgress};
 
 #[test]
 fn pruning_the_pioneer_releases_the_next_file_without_repolling() -> VortexResult<()> {
-    for mode in [ScanOrder::RowOrdered, ScanOrder::Reverse] {
+    for mode in [ScanOrder::RowOrdered, ScanOrder::ReverseRowOrdered] {
         let first = TrackingLeaf::new(PrimitiveArray::from_iter([0_i64]).into_array()).0;
         let dtype = first.dtype().clone();
         let last = Arc::new(Plan::Lazy(Arc::new(QueryRecordingLazyFile {
@@ -15,7 +15,7 @@ fn pruning_the_pioneer_releases_the_next_file_without_repolling() -> VortexResul
             dtype: dtype.clone(),
             recorded_filters: Arc::default(),
         })));
-        let parts = if mode == ScanOrder::Reverse {
+        let parts = if mode == ScanOrder::ReverseRowOrdered {
             vec![last, first]
         } else {
             vec![first, last]
@@ -172,7 +172,7 @@ impl LazyNode for BusyFile {
     fn expand<'a>(
         &'a self,
         _: &'a ExpansionRequest,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         let mut batch = io.submit_fetch([self.1], FetchPriority::Normal);
         let mut polls = 0;

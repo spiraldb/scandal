@@ -33,7 +33,7 @@ use scandal::host::HostScanTelemetry;
 use scandal::operator::scan::Scan;
 use scandal::operator::scan::ScanRequest;
 use scandal::plan::{
-    AggRequest, AggregateEmptyOptions, AggregateFnRef, AggregateFnVTableExt, Emit, FieldId,
+    AggRequest, AggregateEmptyOptions, AggregateFnRef, AggregateFnVTableExt, Emit, FieldOrdinal,
     IntegerSum, NumericalAggregateOpts, SumWidth, TotalOrderFloatExtremum, TotalOrderFloatOpts,
 };
 use vortex_array::aggregate_fn::fns::{count::Count as VxCount, max::Max, min::Min, sum_v2::SumV2};
@@ -60,24 +60,24 @@ pub enum ScandalAggExpr {
     /// `COUNT(col)` (non-distinct).
     CountCol {
         /// Unprojected table column index.
-        col: FieldId,
+        col: FieldOrdinal,
     },
     /// Exact `COUNT(DISTINCT col)` on an Int64 column in partial mode.
     CountDistinct {
         /// Unprojected table column index.
-        col: FieldId,
+        col: FieldOrdinal,
     },
     /// `COUNT(expr)` over an arbitrary non-distinct scalar expression.
     CountExpr {
         /// Open Vortex scalar expression in `table_schema` coordinates.
         expr: Expression,
         /// Referenced top-level table columns.
-        cols: Arc<[FieldId]>,
+        cols: Arc<[FieldOrdinal]>,
     },
     /// `MIN(col)` with target Arrow output type.
     Min {
         /// Unprojected table column index.
-        col: FieldId,
+        col: FieldOrdinal,
         /// Output Arrow data type.
         data_type: DataType,
     },
@@ -86,14 +86,14 @@ pub enum ScandalAggExpr {
         /// Open Vortex scalar expression in `table_schema` coordinates.
         expr: Expression,
         /// Referenced top-level table columns.
-        cols: Arc<[FieldId]>,
+        cols: Arc<[FieldOrdinal]>,
         /// Output Arrow data type.
         data_type: DataType,
     },
     /// `MAX(col)` with target Arrow output type.
     Max {
         /// Unprojected table column index.
-        col: FieldId,
+        col: FieldOrdinal,
         /// Output Arrow data type.
         data_type: DataType,
     },
@@ -102,14 +102,14 @@ pub enum ScandalAggExpr {
         /// Open Vortex scalar expression in `table_schema` coordinates.
         expr: Expression,
         /// Referenced top-level table columns.
-        cols: Arc<[FieldId]>,
+        cols: Arc<[FieldOrdinal]>,
         /// Output Arrow data type.
         data_type: DataType,
     },
     /// `SUM(col)` with target Arrow output type (`Int64`, `UInt64`, or `Float64`).
     Sum {
         /// Unprojected table column index.
-        col: FieldId,
+        col: FieldOrdinal,
         /// Output Arrow data type.
         data_type: DataType,
     },
@@ -118,7 +118,7 @@ pub enum ScandalAggExpr {
         /// Open Vortex scalar expression in `table_schema` coordinates.
         expr: Expression,
         /// Referenced top-level table columns.
-        cols: Arc<[FieldId]>,
+        cols: Arc<[FieldOrdinal]>,
         /// Output Arrow data type.
         data_type: DataType,
     },
@@ -127,7 +127,7 @@ pub enum ScandalAggExpr {
         /// Open Vortex scalar expression in `table_schema` coordinates.
         expr: Expression,
         /// Referenced top-level table columns.
-        cols: Arc<[FieldId]>,
+        cols: Arc<[FieldOrdinal]>,
         /// Whether the input expression is provably non-nullable (`COUNT(*)` fast path).
         non_null: bool,
     },
@@ -136,7 +136,7 @@ pub enum ScandalAggExpr {
         /// Open Vortex scalar expression in `table_schema` coordinates.
         expr: Expression,
         /// Referenced top-level table columns.
-        cols: Arc<[FieldId]>,
+        cols: Arc<[FieldOrdinal]>,
         /// Whether the input expression is provably non-nullable (`COUNT(*)` fast path).
         non_null: bool,
     },
@@ -158,7 +158,7 @@ impl ScandalAggExpr {
     }
 
     /// Appends all referenced top-level table columns into `out`.
-    pub fn collect_referenced_cols(&self, out: &mut Vec<FieldId>) {
+    pub fn collect_referenced_cols(&self, out: &mut Vec<FieldOrdinal>) {
         match self {
             Self::CountStar => {}
             Self::CountCol { col }

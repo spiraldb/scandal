@@ -59,9 +59,9 @@ use scandal::io::{CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectS
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder};
 use scandal::plan::{
-    BoundExpression, ColMask, DynamicExpression, DynamicExpressionOptions, DynamicExpressionSource,
-    Expression, FieldId, Plan, ScalarFnExprExt, and, col, eq, get_item, gt_eq, lit, lt, lt_eq, or,
-    root,
+    BoundExpression, ColumnSelection, DynamicExpression, DynamicExpressionOptions,
+    DynamicExpressionSource, Expression, FieldOrdinal, Plan, ScalarFnExprExt, and, col, eq,
+    get_item, gt_eq, lit, lt, lt_eq, or, root,
 };
 use scandal_bench::compat::{PartitionStream, RecordBatchStream, SyncPullScanner};
 use scandal_bench::open::{full_request, open_full, open_planned};
@@ -88,7 +88,7 @@ fn open_plan_sync(
         .ok_or_else(|| vortex_error::vortex_err!("object {obj_id:?} is not registered"))?;
     let scope = scheduler.scope();
     let mut io_session = scope.session();
-    let mut node_io = scandal::plan::IoCx::new(&scope, &mut io_session);
+    let mut node_io = scandal::plan::IoContext::new(&scope, &mut io_session);
     let mut fut = Box::pin(open_planned(
         session,
         format,
@@ -126,7 +126,7 @@ async fn open_plan_async(
         .ok_or_else(|| vortex_error::vortex_err!("object {obj_id:?} is not registered"))?;
     let scope = scheduler.scope();
     let mut io_session = scope.session();
-    let mut node_io = scandal::plan::IoCx::new(&scope, &mut io_session);
+    let mut node_io = scandal::plan::IoContext::new(&scope, &mut io_session);
     let mut fut = Box::pin(open_full(session, format, &spec, hints, &mut node_io));
     loop {
         let polled = {
@@ -366,7 +366,7 @@ fn open_parquet_plan_sync(
         driver,
         obj_id,
         ScanRequirements {
-            dynamic_zone_cols: vec![FieldId(0)],
+            dynamic_zone_cols: vec![FieldOrdinal(0)],
             ..ScanRequirements::default()
         },
         ScanHints::default(),
@@ -423,7 +423,7 @@ fn mid_scan_dynamic_filter_prunes_vortex_and_parquet_zones_with_zero_extra_leaf_
         let request = ScanRequest::project_columns(
             vx_footer.layout().dtype(),
             None,
-            ColMask::from_indices(vec![FieldId(0), FieldId(2)]),
+            ColumnSelection::from_indices(vec![FieldOrdinal(0), FieldOrdinal(2)]),
         )?;
 
         // --- Baseline full scan GET counts (without DynamicFilter) ---
@@ -488,7 +488,7 @@ fn mid_scan_dynamic_filter_prunes_vortex_and_parquet_zones_with_zero_extra_leaf_
         let vx_request = ScanRequest::project_columns(
             vx_footer.layout().dtype(),
             Some(vx_dyn.bound_expr([col("id").bind(vx_footer.layout().dtype())?])?),
-            ColMask::from_indices(vec![FieldId(0), FieldId(2)]),
+            ColumnSelection::from_indices(vec![FieldOrdinal(0), FieldOrdinal(2)]),
         )?;
         let vx_scan = Arc::new(Scan::open_with_scheduler(
             vx_plan,
@@ -561,7 +561,7 @@ fn mid_scan_dynamic_filter_prunes_vortex_and_parquet_zones_with_zero_extra_leaf_
         let pq_request = ScanRequest::project_columns(
             vx_footer.layout().dtype(),
             Some(pq_dyn.bound_expr([col("id").bind(vx_footer.layout().dtype())?])?),
-            ColMask::from_indices(vec![FieldId(0), FieldId(2)]),
+            ColumnSelection::from_indices(vec![FieldOrdinal(0), FieldOrdinal(2)]),
         )?;
         let pq_scan = Arc::new(Scan::open_with_scheduler(
             pq_plan,
@@ -667,7 +667,7 @@ fn limit_100_early_cancel_stops_cleanly_with_bounded_io_and_zero_leaked_budget_p
         let request = ScanRequest::project_columns(
             plan.dtype(),
             None,
-            ColMask::from_indices(vec![FieldId(0), FieldId(2)]),
+            ColumnSelection::from_indices(vec![FieldOrdinal(0), FieldOrdinal(2)]),
         )?;
 
         // 1. Engine-enforced `LIMIT 100` (`with_row_limit(100)`) via `SyncPullScanner`:
@@ -782,7 +782,7 @@ fn heterogeneous_vortex_plus_parquet_concat_streams_identical_arrow_batches() ->
         let request = ScanRequest::project_columns(
             tbl_dt,
             Some(filter),
-            ColMask::from_indices(vec![FieldId(0), FieldId(1), FieldId(2)]),
+            ColumnSelection::from_indices(vec![FieldOrdinal(0), FieldOrdinal(1), FieldOrdinal(2)]),
         )?;
 
         // --- Path A: Async `RecordBatchStream` backed by `ObjectStoreDriver` (`InMemory` ObjectStore) ---
@@ -962,7 +962,7 @@ fn dynamic_filter_constant_zone_and_single_leaf() -> VortexResult<()> {
                 col("id").bind(plan.dtype())?,
                 col("tag").bind(plan.dtype())?,
             ])?),
-            ColMask::from_indices(vec![FieldId(0), FieldId(2)]),
+            ColumnSelection::from_indices(vec![FieldOrdinal(0), FieldOrdinal(2)]),
         )?;
 
         let scan = Arc::new(Scan::open_with_scheduler(
@@ -998,7 +998,7 @@ fn dynamic_filter_constant_zone_and_single_leaf() -> VortexResult<()> {
             &self,
             rows: &scandal::plan::RowSet,
             _bufs: &scandal::plan::ReadBuffers,
-            _cx: &mut scandal::plan::DecodeCx<'_>,
+            _cx: &mut scandal::plan::DecodeContext<'_>,
         ) -> VortexResult<vortex_array::ArrayRef> {
             let len = self.0.len() as u64;
             if rows.len() == len {
@@ -1038,7 +1038,7 @@ fn dynamic_filter_constant_zone_and_single_leaf() -> VortexResult<()> {
 // These fixtures own the entire scheduler. A stream releases its activity
 // independently of late transport acknowledgements and output aliases.
 async fn assert_transport_settled(pump: &SharedIoPump, budget: &SegmentBudget) {
-    assert_eq!(pump.active_partitions(), 0);
+    assert_eq!(pump.active_transport_users(), 0);
     tokio::time::timeout(Duration::from_secs(5), pump.wait_for_idle())
         .await
         .expect("host reads failed to settle");
@@ -1106,7 +1106,7 @@ fn multi_partition_shared_io_pump_and_sibling_early_drop_isolation() -> VortexRe
         let request = ScanRequest::project_columns(
             vx_footer.layout().dtype(),
             Some(dyn_src.bound_expr([col("id").bind(vx_footer.layout().dtype())?])?),
-            ColMask::from_indices(vec![FieldId(0), FieldId(2)]),
+            ColumnSelection::from_indices(vec![FieldOrdinal(0), FieldOrdinal(2)]),
         )?;
         let scan = Arc::new(Scan::open_with_scheduler(
             zoned_vx,
@@ -1192,7 +1192,7 @@ fn multi_partition_shared_io_pump_and_sibling_early_drop_isolation() -> VortexRe
         let request = ScanRequest::project_columns(
             vx_footer.layout().dtype(),
             None,
-            ColMask::from_indices(vec![FieldId(0), FieldId(2)]),
+            ColumnSelection::from_indices(vec![FieldOrdinal(0), FieldOrdinal(2)]),
         )?;
         let scan = Arc::new(Scan::open_with_scheduler(
             pq_plan,
@@ -1225,7 +1225,7 @@ fn multi_partition_shared_io_pump_and_sibling_early_drop_isolation() -> VortexRe
     })?;
 
     // Verify staggered sequential `PartitionStream` execution (`execute(0)` finishes & drops
-    // (`active_partitions: 1 -> 0`) BEFORE `execute(1)` is even created!):
+    // (`active_transport_users: 1 -> 0`) BEFORE `execute(1)` is even created!):
     rt.block_on(async {
         let store = Arc::new(InMemory::new());
         let vx_path = ObjectPath::from("staggered_vx.vortex");
@@ -1252,10 +1252,10 @@ fn multi_partition_shared_io_pump_and_sibling_early_drop_isolation() -> VortexRe
         let request = ScanRequest::project_columns(
             vx_footer.layout().dtype(),
             None,
-            ColMask::from_indices(vec![FieldId(0), FieldId(2)]),
+            ColumnSelection::from_indices(vec![FieldOrdinal(0), FieldOrdinal(2)]),
         )?;
 
-        // Share ONE `SharedIoPump` across two completely staggered scans (`active_partitions`
+        // Share ONE `SharedIoPump` across two completely staggered scans (`active_transport_users`
         // drops `1 -> 0` after `p0` finishes, then `p1` starts fresh `0 -> 1 -> 0`!):
         let pump = SharedIoPump::new(Arc::clone(&sched), obj_driver as _);
 
@@ -1272,9 +1272,9 @@ fn multi_partition_shared_io_pump_and_sibling_early_drop_isolation() -> VortexRe
         }
         drop(p0);
         assert_eq!(rows0, TOTAL_ROWS);
-        assert_eq!(pump.active_partitions(), 0);
+        assert_eq!(pump.active_transport_users(), 0);
 
-        // Now create & drain `p1` AFTER `p0` finished and dropped (`active_partitions` was 0!):
+        // Now create & drain `p1` AFTER `p0` finished and dropped (`active_transport_users` was 0!):
         let scan1 = Arc::new(Scan::open_with_scheduler(
             vx_plan2,
             request,

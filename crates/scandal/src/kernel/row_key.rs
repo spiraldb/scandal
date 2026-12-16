@@ -29,25 +29,25 @@ use vortex_row::{RowEncoder, RowEncodingOptions, RowSortField};
 use crate::kernel::{KeyEncode, NullsOrder, ProbeKey, SortDirection, SortOrder, ZoneKeySpan};
 #[cfg(feature = "probe")]
 use crate::kernel::{RowSet, ZoneGallop};
-use crate::plan::{ColMask, FieldId};
+use crate::plan::{ColumnSelection, FieldOrdinal};
 
 /// Per-column sort-key descriptor (`field` + independent `order`: `ASC/DESC` and `NULLS FIRST/LAST`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SortKeyColumn {
-    pub field: FieldId,
+    pub field: FieldOrdinal,
     pub order: SortOrder,
 }
 
 impl SortKeyColumn {
-    /// Creates a `SortKeyColumn` with an explicit [`FieldId`] and [`SortOrder`].
+    /// Creates a `SortKeyColumn` with an explicit [`FieldOrdinal`] and [`SortOrder`].
     #[must_use]
-    pub const fn new(field: FieldId, order: SortOrder) -> Self {
+    pub const fn new(field: FieldOrdinal, order: SortOrder) -> Self {
         Self { field, order }
     }
 
     /// Creates an ascending `NULLS LAST` sort-key column (`SQL` default).
     #[must_use]
-    pub const fn ascending(field: FieldId) -> Self {
+    pub const fn ascending(field: FieldOrdinal) -> Self {
         Self {
             field,
             order: SortOrder::ascending_sql(),
@@ -56,7 +56,7 @@ impl SortKeyColumn {
 
     /// Creates a descending `NULLS LAST` sort-key column.
     #[must_use]
-    pub const fn descending(field: FieldId) -> Self {
+    pub const fn descending(field: FieldOrdinal) -> Self {
         Self {
             field,
             order: SortOrder {
@@ -111,9 +111,9 @@ impl CompositeKeySpec {
         })
     }
 
-    /// Constructs a `CompositeKeySpec` for a single column (`FieldId`, `SortOrder`).
+    /// Constructs a `CompositeKeySpec` for a single column (`FieldOrdinal`, `SortOrder`).
     #[must_use]
-    pub fn single(field: FieldId, order: SortOrder) -> Self {
+    pub fn single(field: FieldOrdinal, order: SortOrder) -> Self {
         let col = SortKeyColumn::new(field, order);
         let opts = RowEncodingOptions::new([col.to_row_sort_field()]);
         Self {
@@ -150,21 +150,21 @@ impl CompositeKeySpec {
         self.columns[0]
     }
 
-    /// Returns a [`ColMask`] selecting all unique key columns in this specification.
+    /// Returns a [`ColumnSelection`] selecting all unique key columns in this specification.
     #[must_use]
-    pub fn col_mask(&self) -> ColMask {
+    pub fn column_selection(&self) -> ColumnSelection {
         let mut ids = Vec::with_capacity(self.columns.len());
         for c in &self.columns {
             if !ids.contains(&c.field) {
                 ids.push(c.field);
             }
         }
-        ColMask::from_indices(ids)
+        ColumnSelection::from_indices(ids)
     }
 
-    /// Returns the ordered [`FieldId`]s corresponding 1-to-1 with `self.columns()`.
+    /// Returns the ordered [`FieldOrdinal`]s corresponding 1-to-1 with `self.columns()`.
     #[must_use]
-    pub fn field_ids(&self) -> SmallVec<[FieldId; 4]> {
+    pub fn field_ordinals(&self) -> SmallVec<[FieldOrdinal; 4]> {
         self.columns.iter().map(|c| c.field).collect()
     }
 
@@ -205,7 +205,7 @@ impl CompositeKeySpec {
         let Some(first) = roots.next() else {
             return Ok(None);
         };
-        let resolve = |root: &DType, field: FieldId| {
+        let resolve = |root: &DType, field: FieldOrdinal| {
             match root {
                 DType::Struct(fields, _) => fields.field_by_index(field.0),
                 _ if field.0 == 0 => Some(root.clone()),
@@ -714,7 +714,7 @@ mod tests {
     use crate::kernel::{
         DuplicateKeyPolicy, LoserTree, NullsOrder, ProbeKey, SortOrder, ZoneKeySpan,
     };
-    use crate::plan::FieldId;
+    use crate::plan::FieldOrdinal;
 
     use super::{CompositeKeySpec, SortKeyColumn};
 
@@ -795,9 +795,9 @@ mod tests {
         let seq_arr = PrimitiveArray::from_option_iter(seqs.clone()).into_array();
 
         let spec = CompositeKeySpec::try_new([
-            SortKeyColumn::ascending(FieldId(0)).with_nulls(NullsOrder::Last),
-            SortKeyColumn::descending(FieldId(1)).with_nulls(NullsOrder::First),
-            SortKeyColumn::ascending(FieldId(2)).with_nulls(NullsOrder::First),
+            SortKeyColumn::ascending(FieldOrdinal(0)).with_nulls(NullsOrder::Last),
+            SortKeyColumn::descending(FieldOrdinal(1)).with_nulls(NullsOrder::First),
+            SortKeyColumn::ascending(FieldOrdinal(2)).with_nulls(NullsOrder::First),
         ])?;
 
         let table = spec.encode_columns(&[tenant_arr, ts_arr, seq_arr], &mut ctx)?;
@@ -843,9 +843,9 @@ mod tests {
         .into_array();
 
         let complex_spec = CompositeKeySpec::try_new([
-            SortKeyColumn::descending(FieldId(0)).with_nulls(NullsOrder::Last),
-            SortKeyColumn::ascending(FieldId(1)),
-            SortKeyColumn::descending(FieldId(2)),
+            SortKeyColumn::descending(FieldOrdinal(0)).with_nulls(NullsOrder::Last),
+            SortKeyColumn::ascending(FieldOrdinal(1)),
+            SortKeyColumn::descending(FieldOrdinal(2)),
         ])?;
         let c_tbl = complex_spec.encode_columns(&[dec_arr, meta_struct, fsl_arr], &mut ctx)?;
         // Row 2 has price=250.00 (largest -> first in DESC!), Row 1 has price=0.00, Row 0 has price=-15.00, Row 3 has NULL (NULLS LAST!)

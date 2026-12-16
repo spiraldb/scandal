@@ -22,7 +22,7 @@ use object_store::{ObjectStore, ObjectStoreExt};
 use parquet::arrow::ArrowWriter;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use scandal::compile::ZoneStats;
-use scandal::plan::{FieldId, Plan, SortOrder};
+use scandal::plan::{FieldOrdinal, Plan, SortOrder};
 #[cfg(feature = "probe")]
 use scandal_datafusion::ScandalSortedProbeExec;
 use scandal_datafusion::{
@@ -226,7 +226,7 @@ impl Fixture {
                     IcebergPartitionEntry::new(self.format, object.clone(), ROWS as u64);
                 for i in 0..2 {
                     if let Some(stats) = column(i) {
-                        entry = entry.with_column_bounds(FieldId(i), stats);
+                        entry = entry.with_column_bounds(FieldOrdinal(i), stats);
                     }
                 }
                 if let Some(deletes) = deletes {

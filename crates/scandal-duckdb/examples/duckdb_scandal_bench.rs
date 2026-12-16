@@ -21,7 +21,7 @@ use scandal::kernel::CoalesceConfig;
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
 use scandal::plan::{
-    ColMask, CompareOperator, FieldId, FloatOrder, IoCx, ScalarCompareMode, bound,
+    ColumnSelection, CompareOperator, FieldOrdinal, FloatOrder, IoContext, ScalarCompareMode, bound,
 };
 use scandal_duckdb::{ConnectionRef, Database, ExtractedValue};
 use scandal_duckdb_format::DuckDbDatabase;
@@ -341,7 +341,7 @@ fn run_direct_scandal_vs_duckdb(
     open_drv.insert(obj_id, Arc::clone(&file), file_len);
     let scope = open_sched.scope();
     let mut io_sess = scope.session();
-    let mut node_io = IoCx::new(&scope, &mut io_sess);
+    let mut node_io = IoContext::new(&scope, &mut io_sess);
 
     let db = {
         let mut pinned = Box::pin(DuckDbDatabase::open(obj_id, &mut node_io));
@@ -382,8 +382,11 @@ fn run_direct_scandal_vs_duckdb(
             bound::lit(Scalar::from(120_000_i64)),
         ),
     ]);
-    let request_range =
-        ScanRequest::project_columns(&dtype, range_expr.clone(), ColMask::from_indices(vec![]))?;
+    let request_range = ScanRequest::project_columns(
+        &dtype,
+        range_expr.clone(),
+        ColumnSelection::from_indices(vec![]),
+    )?;
 
     let (m_dk_rng, b_dk_rng, v_dk_rng) = bench_query(iters, || {
         query_i64(
@@ -445,7 +448,7 @@ fn run_direct_scandal_vs_duckdb(
     let request_wide = ScanRequest::project_columns(
         &dtype,
         range_expr,
-        ColMask::from_indices(vec![FieldId(0), FieldId(1)]),
+        ColumnSelection::from_indices(vec![FieldOrdinal(0), FieldOrdinal(1)]),
     )?;
     let (m_dk_wide, b_dk_wide, v_dk_wide) = bench_query(iters, || {
         query_i64(

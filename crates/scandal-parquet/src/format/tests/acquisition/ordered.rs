@@ -11,7 +11,9 @@ use scandal::format::{OrderedScanRequirement, ScanRequirements};
 use scandal::kernel::ObjectLatencyProfile;
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder};
-use scandal::plan::{ColMask, FieldId, FieldMaskOps, IoCx, LazyNode, Plan, bound};
+use scandal::plan::{
+    ColumnSelection, FieldMaskOps, FieldOrdinal, IoContext, LazyNode, Plan, bound,
+};
 use vortex_error::{VortexResult, vortex_err};
 
 use super::{Trace, cold_file};
@@ -50,7 +52,7 @@ fn ordered_verification_keeps_filter_page_evidence() -> VortexResult<()> {
         let (scheduler, object, mut file) = cold_file(&bytes, ObjectLatencyProfile::in_memory())?;
         let scope = scheduler.scope();
         let mut session = scope.session();
-        let mut io = IoCx::new(&scope, &mut session);
+        let mut io = IoContext::new(&scope, &mut session);
         if resident {
             let spec = scheduler
                 .object_spec(object)
@@ -59,11 +61,11 @@ fn ordered_verification_keeps_filter_page_evidence() -> VortexResult<()> {
             file = run_sans_io(&scheduler, &bytes, open)?.0;
         }
         let filter = bound::gt_eq(bound::col("f", file.dtype().clone()), bound::lit(2_u64));
-        let projection = ColMask::from_indices(vec![FieldId(0)]);
+        let projection = ColumnSelection::from_indices(vec![FieldOrdinal(0)]);
         let request = ScanRequest::project_columns(file.dtype(), Some(filter), projection)?
             .with_requirements(ScanRequirements {
                 ordered: Some(OrderedScanRequirement {
-                    column: FieldId(0),
+                    column: FieldOrdinal(0),
                     descending: false,
                     verify_within_zones: true,
                     fine_zones: false,

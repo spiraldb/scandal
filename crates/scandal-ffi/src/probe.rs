@@ -10,7 +10,7 @@ use arrow_array::ffi::{FFI_ArrowArray, FFI_ArrowSchema, to_ffi};
 use arrow_array::{Array, RecordBatch, StructArray};
 use arrow_schema::SchemaRef;
 use arrow_select::concat::concat_batches;
-use scandal::ColMask;
+use scandal::ColumnSelection;
 use scandal::host::HostIoDriver;
 use scandal::operator::probe::{RandomProbe, RandomProbeProgress, RandomProbeWave};
 use scandal_tokio::runtime::ObjectLease;
@@ -74,7 +74,7 @@ pub extern "C" fn scandal_probe_open(
         let route = tbl.bind(rt)?;
         // SAFETY: `projected_cols` and `num_cols` are validated inside `parse_projection`.
         let parsed = unsafe { parse_projection(tbl.schema.as_ref(), projected_cols, num_cols)? };
-        let proj = parsed.col_mask.unwrap_or_else(ColMask::all);
+        let proj = parsed.column_selection.unwrap_or_else(ColumnSelection::all);
 
         let session = VortexSession::default();
         let probe = RandomProbe::open(

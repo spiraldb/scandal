@@ -15,7 +15,7 @@ use scandal::io::{IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOptions, ScanOrder, ScanWorkerProgress};
 use scandal::plan::LazyNode;
-use scandal::plan::{ColMask, FieldId, IoCx, Plan, bound};
+use scandal::plan::{ColumnSelection, FieldOrdinal, IoContext, Plan, bound};
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{PrimitiveArray, StructArray};
 use vortex_array::dtype::DType;
@@ -34,12 +34,12 @@ pub(super) const ROWS: i64 = 300_000;
 /// A row: one optional value per column of [`COLUMNS`].
 pub(super) type Row = [Option<i64>; 3];
 
-/// Evaluates `body` with `io` bound to a fresh `IoCx` on the fixture's scheduler.
+/// Evaluates `body` with `io` bound to a fresh `IoContext` on the fixture's scheduler.
 macro_rules! with_io {
     ($fixture:expr, $io:ident, $body:expr) => {{
         let scope = $fixture.scheduler.scope();
         let mut session = scope.session();
-        let mut $io = IoCx::new(&scope, &mut session);
+        let mut $io = IoContext::new(&scope, &mut session);
         $body
     }};
 }
@@ -257,6 +257,6 @@ pub(super) fn build_request(
     ScanRequest::project_columns(
         dtype,
         filter,
-        ColMask::from_indices((0..COLUMNS.len()).map(FieldId).collect()),
+        ColumnSelection::from_indices((0..COLUMNS.len()).map(FieldOrdinal).collect()),
     )
 }

@@ -12,8 +12,8 @@ use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOptions, ScanOrder, ScanWorkerProgress};
 use scandal::plan::Emit;
 use scandal::plan::{
-    DecodeCx, FieldMask, FieldMaskOps, FieldSource, LeafNode, Plan, ReadBuffers, RowSet, col, gt,
-    lit,
+    DecodeContext, FieldMask, FieldMaskOps, FieldSource, LeafNode, Plan, ReadBuffers, RowSet, col,
+    gt, lit,
 };
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::buffer::BufferHandle;
@@ -48,7 +48,7 @@ impl LeafNode for CountedPage {
         &self,
         rows: &RowSet,
         bufs: &ReadBuffers,
-        cx: &mut DecodeCx<'_>,
+        cx: &mut DecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         self.1.fetch_add(1, Ordering::Relaxed);
         self.0.decode(rows, bufs, cx)

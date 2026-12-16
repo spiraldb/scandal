@@ -140,7 +140,7 @@ mod tests {
     use crate::io::IoScheduler;
     use crate::kernel::{DuplicateKeyPolicy, KeyEncode, ProbeKey, SortOrder, ZoneKeySpan};
     use crate::merge::{Merge, MergeKey, MergeProgress};
-    use crate::plan::{ColMask, ConstantLeaf, FieldId};
+    use crate::plan::{ColumnSelection, ConstantLeaf, FieldOrdinal};
 
     #[derive(Clone, Debug)]
     struct EqualKey(ThreadId);
@@ -193,8 +193,8 @@ mod tests {
         };
         let mut merge = Merge::builder(
             vec![run(), run()],
-            FieldId(0),
-            ColMask::all(),
+            FieldOrdinal(0),
+            ColumnSelection::all(),
             SortOrder::ascending_sql(),
             DuplicateKeyPolicy::KeepAll,
             Arc::new(IoScheduler::default()),
