@@ -26,7 +26,7 @@ fn vortex_to_df_err(err: VortexError) -> DataFusionError {
 }
 
 // Resolve in place so a slow HEAD neither blocks later requests nor reorders the manifest.
-async fn resolve_data_files<F>(
+async fn pin_data_files<F>(
     entries: &mut [IcebergPartitionEntry],
     concurrency: usize,
     resolve: impl Fn(ScandalObjectEntry) -> F,
@@ -37,7 +37,7 @@ where
     let pending = entries
         .iter_mut()
         .map(|entry| &mut entry.data_file)
-        .filter(|file| file.size().is_none() || !file.revision().is_pinned());
+        .filter(|file| !file.revision().is_pinned());
     stream::iter(pending)
         .map(Ok)
         .try_for_each_concurrent(concurrency.max(1), |file| {
@@ -55,9 +55,10 @@ impl ScandalTableProvider {
     /// The caller must resolve Iceberg field IDs to table columns before registration. This
     /// adapter does not handle column renames or reuse of a name for a different field ID.
     ///
-    /// Registration issues HEAD for every data file missing a size or revision, even if a
-    /// later scan prunes that file. [`ScandalTableConfig::with_lazy_footer_concurrency`] limits
-    /// these requests. Supplying the table schema avoids opening the first file's footer
+    /// Registration issues HEAD only for unpinned files to capture store validators and
+    /// check any declared size. [`ScandalTableConfig::with_lazy_footer_concurrency`] limits
+    /// these requests. Pinned files of unknown length discover it on the first footer read.
+    /// Supplying the table schema avoids opening the first file's footer
     /// and is required for an empty table. Scans read deletion vectors only for kept files.
     pub async fn try_from_iceberg_partitions(
         store: Arc<dyn ObjectStore>,
@@ -65,7 +66,7 @@ impl ScandalTableProvider {
         config: ScandalTableConfig,
     ) -> DFResult<Self> {
         let mut entries = entries.into_iter().collect::<Vec<_>>();
-        resolve_data_files(&mut entries, config.lazy_footer_concurrency, |file| {
+        pin_data_files(&mut entries, config.lazy_footer_concurrency, |file| {
             resolve_entry_size(&store, file)
         })
         .await?;
@@ -140,7 +141,7 @@ mod tests {
     use object_store::memory::InMemory;
     use object_store::{ObjectStore, ObjectStoreExt};
 
-    use super::{resolve_data_files, resolve_entry_size};
+    use super::{pin_data_files, resolve_entry_size};
     use crate::{IcebergDataFormat, IcebergPartitionEntry, ScandalObjectEntry};
 
     #[tokio::test]
@@ -170,7 +171,7 @@ mod tests {
 
         let active = Cell::new(0);
         let peak = Cell::new(0);
-        resolve_data_files(&mut entries, 2, |file| async {
+        pin_data_files(&mut entries, 2, |file| async {
             assert!(!file.revision().is_pinned());
             active.set(active.get() + 1);
             peak.set(peak.get().max(active.get()));
@@ -190,7 +191,7 @@ mod tests {
 
         entries[0].data_file = ScandalObjectEntry::with_size("first", 3);
         let Err(error) =
-            resolve_data_files(&mut entries, 2, |file| resolve_entry_size(&store, file)).await
+            pin_data_files(&mut entries, 2, |file| resolve_entry_size(&store, file)).await
         else {
             return Err("accepted stale manifest size".into());
         };

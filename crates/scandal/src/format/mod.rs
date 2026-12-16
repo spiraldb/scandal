@@ -7,9 +7,8 @@
 //! File-backed nodes use two operations.
 //!
 //! 1. **Open** ([`FileFormat::open`]), once per file and cacheable across queries: read the footer
-//!    through the sans-IO [`IoCx`] and keep whatever metadata later questions need. How much a format reads up front
-//!    is the format's own option (`ParquetFormat::with_eager_page_indexes`, say), for hosts that
-//!    keep opened files across queries. The node keeps the file's [`ObjectSpec`] but no
+//!    through the sans-IO [`IoCx`]. Keep immutable facts and describe any optional inputs.
+//!    Retaining the node does not request those inputs. The node keeps the file's [`ObjectSpec`] but no
 //!    [`crate::io::ObjectId`], because object ids belong to one request's scheduler.
 //! 2. **Expand** ([`LazyNode::expand`]), once per file per request: register the file on the
 //!    request's scheduler and build its row-group/page plan for an [`ExpansionRequest`], pruning with the
@@ -48,6 +47,10 @@ pub use self::zones::ZoneAnswers;
 use crate::io::{ByteRead, FetchPriority, ObjectId, ObjectSpec, ReadTarget};
 pub use crate::plan::demand::SubtreeDemand;
 use crate::plan::{IoCx, LazyNode};
+pub use crate::scan::planner::opening::{
+    OpeningEvidence, PrunedWindows, ZoneDemand, ZoneInputs, ZonePart,
+};
+pub use crate::scan::planner::resident::ResidentSelection;
 
 /// Opens a file as reusable physical metadata.
 ///

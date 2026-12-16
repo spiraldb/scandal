@@ -40,7 +40,7 @@ use vortex_utils::parallelism::get_available_parallelism;
 
 use crate::open_footer_sans_io;
 use crate::query_plan::VortexLazyTableFile;
-use crate::registry::{DecodedSegmentCache, VortexSharedState};
+use crate::registry::DecodedSegmentCache;
 
 use scandal_tokio::{ScanArrayStream, SharedIoPump};
 
@@ -541,14 +541,14 @@ impl OrderedFilePartition {
         let scheduler = Arc::clone(pump.scheduler());
         // Layout windows rebase positions to zero. Row indices refer to the original file.
         let row_idx_offset = self.row_range.as_ref().map_or(0, |range| range.start);
-        let mut lazy = VortexLazyTableFile::new(object_id, self.table_dtype, self.session.clone())
+        let lazy = VortexLazyTableFile::new(object_id, self.table_dtype, self.session.clone())
             .with_known_file_size(self.entry.byte_size)
             .with_row_filter(self.row_range, self.selection);
 
         // Ordered delivery needs an exact physical extent before binding. Even
         // one worker can finish a later chunk while an earlier read is pending.
-        let footer = if let Some(footer) = self.entry.cached_footer {
-            footer
+        let lazy = if let Some(footer) = self.entry.cached_footer {
+            lazy.with_cached_footer(footer)
         } else {
             let scope = scheduler.scope();
             let mut session = scope.session();
@@ -562,12 +562,9 @@ impl OrderedFilePartition {
                     &mut io,
                 ))
                 .await?;
-            let state =
-                VortexSharedState::with_preloaded_segments(preloaded).with_defer_canonical(true);
-            lazy = lazy.with_shared_state(Arc::new(state));
-            footer
+            lazy.with_opened_footer(footer, preloaded)
         };
-        let plan = Arc::new(Plan::Lazy(Arc::new(lazy.with_cached_footer(footer))));
+        let plan = Arc::new(Plan::Lazy(Arc::new(lazy)));
         let mut builder =
             Scan::builder_with_scheduler(plan, self.request, scheduler, ScanOrder::RowOrdered)?
                 .with_session(self.session)

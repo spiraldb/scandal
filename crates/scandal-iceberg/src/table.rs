@@ -12,10 +12,6 @@ use vortex_error::VortexResult;
 
 use crate::IcebergDataFile;
 
-/// Concurrency for callers explicitly collecting all parts. Streaming scans
-/// use the scan frontier and its shared per-file admission window.
-pub(crate) const EXPAND_CONCURRENCY: usize = 16;
-
 /// An Iceberg table of the data files its manifests list, all of type `dtype`.
 ///
 /// It answers from the manifests alone: whole-table aggregates combine the files', and its
@@ -61,9 +57,8 @@ impl IcebergTable {
         request: &ExpansionRequest,
         io: &mut IoCx<'_>,
     ) -> VortexResult<Vec<PlanPart>> {
-        self.files
-            .expand_parts(request, io, EXPAND_CONCURRENCY)
-            .await
+        let width = io.admission_width(Some(request));
+        self.files.expand_parts(request, io, width).await
     }
 
     async fn plan(&self, request: &ExpansionRequest, io: &mut IoCx<'_>) -> VortexResult<Arc<Plan>> {

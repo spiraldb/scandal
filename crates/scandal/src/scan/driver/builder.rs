@@ -312,6 +312,7 @@ impl ScanBuilder {
         let mut bindings = request.for_execution(&session);
         bindings.file_metadata_sink = file_metadata_sink;
         bindings.index_probes = index_probes;
+        bindings.evidence_policy = execution_config.options.evidence_policy;
         bindings.pruned = Some(Arc::new(ZonePruningCounters::default()));
 
         // Only legal preferences may reach either the format or the

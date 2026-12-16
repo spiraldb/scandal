@@ -17,6 +17,7 @@ pub mod key_runs;
 pub(crate) mod key_span;
 pub mod late_mat;
 pub mod loser_tree;
+pub mod morsel;
 #[cfg(feature = "probe")]
 pub(crate) mod ordered_rows;
 pub(crate) mod partitions;

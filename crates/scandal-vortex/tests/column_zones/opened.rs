@@ -9,9 +9,11 @@ use scandal::format::ZoneRankingHint;
 use scandal::host::{HostIoDriver, MemoryObjectDriver};
 use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::operator::scan::{Scan, ScanOrder, ScanRequest, ScanWorkerProgress};
-use scandal::plan::{Emit, FieldId, IoCx, Plan, root};
+use scandal::plan::{Emit, FieldId, IoCx, LazyNode, Plan, root};
 use scandal::split::WindowedPlan;
-use scandal_vortex::{VortexFileNode, VortexLowerCx, VortexScanParams, builtin_lowerer_registry};
+use scandal_vortex::{
+    VortexFileNode, VortexLazyTableFile, VortexLowerCx, builtin_lowerer_registry,
+};
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_error::{VortexResult, vortex_err};
@@ -72,6 +74,12 @@ pub(super) async fn check_opened(
         request.requirements.dynamic_zone_cols = request.dynamic_filter_columns();
         let plan = run.open_plan(&node, &request).await?;
         let windows = window_rows(&plan)?;
+        // A cached footer from the DataSource bridge must yield the same
+        // physical windows, even when the predicate changes during execution.
+        let bridge = VortexLazyTableFile::new(run.object, footer.dtype().clone(), session.clone())
+            .with_cached_footer(footer.clone());
+        let bridged = run.open_plan(&bridge, &request).await?;
+        assert_eq!(window_rows(&bridged)?, windows);
         let retained = windows.iter().sum::<u64>();
         match case {
             // a starts retaining at its third zone. The last surviving b
@@ -243,20 +251,19 @@ fn check_segment_budget(
 impl ScanRun<'_> {
     async fn open_plan(
         &self,
-        node: &VortexFileNode,
+        node: &dyn LazyNode,
         request: &ScanRequest,
     ) -> VortexResult<Arc<Plan>> {
         let expansion = request.for_expansion(self.session);
-        let params = VortexScanParams::for_request(&expansion, node.footer().dtype());
         let scope = self.scheduler.scope();
         let mut session = scope.session();
         let mut io = IoCx::new(&scope, &mut session);
-        let mut fut = std::pin::pin!(node.plan_scan(self.object, &params, &mut io));
+        let mut fut = std::pin::pin!(node.expand(&expansion, &mut io));
         let waker = futures::task::noop_waker();
         let mut cx = std::task::Context::from_waker(&waker);
-        let (plan, _) = loop {
+        loop {
             match fut.as_mut().poll(&mut cx) {
-                std::task::Poll::Ready(res) => break res?,
+                std::task::Poll::Ready(res) => return res,
                 std::task::Poll::Pending => {
                     assert!(
                         self.driver.drive_sync(&self.scheduler, 16) > 0,
@@ -264,7 +271,6 @@ impl ScanRun<'_> {
                     );
                 }
             }
-        };
-        Ok(plan)
+        }
     }
 }

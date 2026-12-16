@@ -361,7 +361,7 @@ pub struct CompiledStatSlot {
     pub stat_dtype: DType,
     pub nullable_stat_dtype: DType,
     pub field_name: FieldName,
-    shareable: bool,
+    pub(crate) shareable: bool,
 }
 
 /// A pre-compiled `falsify` or `satisfy` proof expression with its stat slots,

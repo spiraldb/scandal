@@ -1,59 +1,110 @@
 //! Planning one scan of an opened Vortex file: prune zones with the request's conjuncts, then
 //! lower the surviving row windows independently of the fields’ statistics partitions.
 
-use std::ops::Range;
-use std::sync::atomic::AtomicU64;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
+use rustc_hash::FxHashMap;
+use scandal::format::{ExpandedFile, ExpansionRequest, SubtreeDemand};
 use scandal::io::ObjectId;
 use scandal::plan::{IoCx, Plan};
+use vortex_array::buffer::BufferHandle;
 use vortex_error::VortexResult;
-use vortex_layout::segments::SegmentSource;
+use vortex_file::Footer;
 
-use super::{VortexFileNode, VortexScanParams};
-use crate::stats::{PrunedWindows, VortexFileZoneSource, VortexZonePruner, VortexZoneSource};
+use super::VortexFileNode;
+use crate::query_plan::global_next_share_id;
+use crate::stats::{FileZoneMaps, VortexFileZoneSource, VortexZoneSource};
 use crate::{
     DecodedZoneStatsCache, StructLowerer, UnreachableSegmentSource, VortexLowerCx,
-    VortexLowererRegistry, VortexSharedState,
+    VortexSharedState, builtin_lowerer_registry,
 };
 
-/// Rows a pruned zone stands for when counting dynamically pruned zones.
-const ROWS_PER_PRUNED_ZONE: u64 = 8_192;
-
-static BUILTIN_LOWERERS: LazyLock<VortexLowererRegistry> =
-    LazyLock::new(VortexLowererRegistry::with_builtins);
-
 impl VortexFileNode {
-    /// Plans a scan laid out by `params`, returning the plan and the zones dynamic conjuncts
-    /// pruned.
+    /// Bind this expansion to a previously registered object.
     pub async fn plan_scan(
         &self,
         object: ObjectId,
-        params: &VortexScanParams<'_>,
+        request: &ExpansionRequest,
         io: &mut IoCx<'_>,
-    ) -> VortexResult<(Arc<Plan>, u64)> {
-        let mut file = self.clone();
+    ) -> VortexResult<ExpandedFile> {
         // Decoded statistics can alias a fetched segment. Share those
         // aliases across pruning and lowering, but never keep a host's
         // reservation in the reusable file after its execution ends.
-        if io
+        let stats = if io
             .scheduler()
             .budget()
             .is_some_and(|b| b.accountant().is_some())
         {
-            file.zone_stats = Arc::new(DecodedZoneStatsCache::new());
-        }
-        let (pruned, dyn_pruned) = file.prune(object, params, io).await?;
+            Arc::new(DecodedZoneStatsCache::new())
+        } else {
+            Arc::clone(&self.zone_stats)
+        };
+        let state = VortexSharedState::with_shared_segments(Arc::clone(&self.zone_segments))
+            .with_zone_stats_cache(stats)
+            .with_defer_canonical(true)
+            .with_expected_workers(request.hints().expected_workers);
+        VortexLowerCx::new(
+            builtin_lowerer_registry(),
+            Arc::new(UnreachableSegmentSource),
+            Arc::clone(self.footer.segment_map()),
+            &self.session,
+            object,
+            global_next_share_id(),
+        )
+        .with_object_identity(io.scheduler().object_identity(object))
+        .with_window_and_state(None, Arc::new(state))
+        .plan_file(
+            self.footer.clone(),
+            &self.zone_segments,
+            request.demand_for(self.footer.dtype()),
+            request,
+            io,
+        )
+        .await
+    }
+}
+
+impl VortexLowerCx {
+    /// Both file adapters enter here with a complete built-in layout and its resident segments.
+    pub(crate) async fn plan_file(
+        self,
+        footer: Footer,
+        preloaded: &FxHashMap<u32, BufferHandle>,
+        demand: Arc<SubtreeDemand>,
+        request: &ExpansionRequest,
+        io: &mut IoCx<'_>,
+    ) -> VortexResult<ExpandedFile> {
+        let base_cx = self
+            .with_target_morsel_rows(request.hints().target_morsel_rows)
+            .with_demand(Some(Arc::clone(&demand)));
+        let maps = FileZoneMaps {
+            footer: &footer,
+            preloaded,
+            zone_cache: Some(base_cx.shared_state().decoded_zone_stats()),
+            object_id: base_cx.object_id(),
+            session: base_cx.session(),
+        };
+        let pruned = maps.evidence().prune(request, io).await?;
+        let static_zones_pruned = pruned.static_zones;
+        let dynamic_zones_pruned = pruned.dynamic_zones;
+        let finish = move |plan| ExpandedFile {
+            plan,
+            static_zones_pruned,
+            dynamic_zones_pruned,
+        };
         if pruned.windows.is_empty() {
-            return Ok((self.empty_plan(), dyn_pruned));
+            return Ok(finish(Arc::new(Plan::Empty {
+                dtype: footer.dtype().clone(),
+            })));
         }
 
-        let base_cx = file.lower_cx(object, params, io);
-        let root = self.footer.layout();
-        let key_rows = params.ordered_key.and_then(|key| self.zone_len(key));
-        let ranking = if let Some(key) = params.ranking_key
+        let root = footer.layout();
+        let ordered_key = request.requirements().ordered.map(|o| o.column);
+        let ranking_key = request.ranking_column();
+        let key_rows = ordered_key.and_then(|key| maps.zone_len(key));
+        let ranking = if let Some(key) = ranking_key
             && root.encoding_id() == crate::layout_ids::struct_()
-            && let Some(field) = self.field_layout(key)
+            && let Some(field) = maps.field_layout(key)
             && field.row_count() == root.row_count()
             && let Some(source) = VortexZoneSource::for_layout(&field, &base_cx)?
         {
@@ -63,15 +114,27 @@ impl VortexFileNode {
             None
         };
 
-        let deletes = params.deletes.cloned();
-        let ordered = params.ordered_key.is_some() || params.ranking_key.is_some();
-        let use_footer = ordered && params.static_conjuncts.is_empty();
-        let target_rows = params.target_morsel_rows;
-        let demand = params.demand.clone();
-        let natural = params.prefer_natural_chunks;
+        let deletes = request.deletes().cloned();
+        let ordered = ordered_key.is_some() || ranking_key.is_some();
+        // Coordinate-preserving expansions leave rejection to the enclosing
+        // consumer. Expose resident bounds so it can skip even the delete read.
+        let use_footer = (!demand.aggregates().is_empty() && footer.statistics().is_some())
+            || (ordered && request.static_conjuncts().next().is_none())
+            || (!request.allows_open_pruning()
+                && (ordered || (demand.needs_evidence() && footer.statistics().is_some())));
+        let target_rows = request.hints().target_morsel_rows;
+        let natural = target_rows.is_none() && ordered_key.is_none();
         io.compute(move |_| {
-            let root = file.footer.layout();
+            let root = footer.layout();
             let full_rows = root.row_count();
+            let concat = |mut children: Vec<Arc<Plan>>| {
+                if children.len() == 1
+                    && let Some(only) = children.pop()
+                {
+                    return Ok(only);
+                }
+                Plan::try_from_partitions(root.dtype().clone(), children)
+            };
             if let Some((key, source)) = ranking {
                 let children = pruned
                     .windows
@@ -82,54 +145,42 @@ impl VortexFileNode {
                             .with_file_deletes(deletes.as_ref(), first)
                     })
                     .collect::<VortexResult<Vec<_>>>()?;
-                return Ok((file.concat(children)?, dyn_pruned));
+                return Ok(finish(concat(children)?));
             }
             if key_rows.is_none()
                 && pruned.windows.len() == 1
                 && pruned.windows[0] == (0..full_rows)
             {
-                let data = BUILTIN_LOWERERS
-                    .lower(root, &base_cx)?
+                let data = base_cx
+                    .lower(root)?
                     .with_file_deletes(deletes.as_ref(), 0)?;
                 if use_footer {
                     let evidence = VortexFileZoneSource::new(
                         full_rows,
-                        file.footer.statistics().cloned().map(Arc::new),
+                        footer.statistics().cloned().map(Arc::new),
                         root.dtype().clone(),
                     );
-                    return Ok((Arc::new(Plan::zoned(data, Arc::new(evidence))), dyn_pruned));
+                    return Ok(finish(Arc::new(Plan::zoned(data, Arc::new(evidence)))));
                 }
-                return Ok((data, dyn_pruned));
+                return Ok(finish(data));
             }
 
-            let morsels = if let Some(target) = key_rows {
-                let mut morsels = Vec::new();
-                for win in pruned.windows {
-                    if target > 0 {
-                        let mut pos = win.start;
-                        while pos < win.end {
-                            let next = pos.saturating_add(target - pos % target).min(win.end);
-                            morsels.push(pos..next);
-                            pos = next;
-                        }
-                    } else {
-                        morsels.push(win);
-                    }
-                }
-                morsels
-            } else if !natural && pruned.rows <= 65_536 {
-                pruned.windows
-            } else {
-                let split_target = if natural { None } else { target_rows };
-                let chunks = crate::splits::compute_split_windows(
-                    root,
-                    split_target,
-                    None,
-                    &crate::splits::SplitDemand::new(demand.as_deref(), root.dtype()),
-                    base_cx.shared_state(),
-                )?;
-                split_along_natural_chunks(&pruned.windows, &chunks)
-            };
+            let morsels = scandal::kernel::morsel::ChunkSplits::pruned(
+                pruned.windows,
+                pruned.rows,
+                key_rows,
+                natural,
+                target_rows,
+                |split_target| {
+                    crate::splits::compute_split_windows(
+                        root,
+                        split_target,
+                        None,
+                        &crate::splits::SplitDemand::new(Some(&demand), root.dtype()),
+                        base_cx.shared_state(),
+                    )
+                },
+            )?;
             let children = morsels
                 .into_iter()
                 .map(|win| {
@@ -141,120 +192,8 @@ impl VortexFileNode {
                         .with_file_deletes(deletes.as_ref(), first_row)
                 })
                 .collect::<VortexResult<Vec<_>>>()?;
-            Ok((file.concat(children)?, dyn_pruned))
+            Ok(finish(concat(children)?))
         })
         .await
     }
-
-    /// Prunes zones with the open-time conjuncts, counting those the dynamic ones pruned.
-    async fn prune(
-        &self,
-        object: ObjectId,
-        params: &VortexScanParams<'_>,
-        io: &mut IoCx<'_>,
-    ) -> VortexResult<(PrunedWindows, u64)> {
-        let full_rows = self.footer.layout().row_count();
-        let has_dyn = params.has_open_dynamic_conjuncts;
-        let static_rows = if !has_dyn || params.static_conjuncts.is_empty() {
-            full_rows
-        } else {
-            VortexZonePruner::prune_for_scan(
-                &self.footer,
-                params.static_conjuncts,
-                &self.zone_segments,
-                Some(&self.zone_stats),
-                object,
-                &self.session,
-                io,
-            )
-            .await?
-            .rows
-        };
-        let pruned = if params.open_conjuncts.is_empty() {
-            PrunedWindows::all(full_rows)
-        } else {
-            VortexZonePruner::prune_for_scan(
-                &self.footer,
-                params.open_conjuncts,
-                &self.zone_segments,
-                Some(&self.zone_stats),
-                object,
-                &self.session,
-                io,
-            )
-            .await?
-        };
-        let dynamic_zones_pruned = if has_dyn && static_rows > pruned.rows {
-            ((static_rows - pruned.rows) / ROWS_PER_PRUNED_ZONE).max(1)
-        } else {
-            0
-        };
-        Ok((pruned, dynamic_zones_pruned))
-    }
-
-    fn lower_cx(
-        &self,
-        object: ObjectId,
-        params: &VortexScanParams<'_>,
-        io: &IoCx<'_>,
-    ) -> VortexLowerCx {
-        let state = VortexSharedState::with_shared_segments(Arc::clone(&self.zone_segments))
-            .with_zone_stats_cache(Arc::clone(&self.zone_stats))
-            .with_defer_canonical(true)
-            .with_expected_workers(params.expected_workers);
-        let segments: Arc<dyn SegmentSource> = Arc::new(UnreachableSegmentSource);
-        VortexLowerCx::new(
-            &BUILTIN_LOWERERS,
-            segments,
-            Arc::clone(self.footer.segment_map()),
-            &self.session,
-            object,
-            Arc::new(AtomicU64::new(1)),
-        )
-        .with_object_identity(io.scheduler().object_identity(object))
-        .with_target_morsel_rows(params.target_morsel_rows)
-        .with_demand(params.demand.clone())
-        .with_window_and_state(None, Arc::new(state))
-    }
-
-    fn empty_plan(&self) -> Arc<Plan> {
-        Arc::new(Plan::Empty {
-            dtype: self.footer.layout().dtype().clone(),
-        })
-    }
-
-    fn concat(&self, mut children: Vec<Arc<Plan>>) -> VortexResult<Arc<Plan>> {
-        if children.len() == 1
-            && let Some(only) = children.pop()
-        {
-            return Ok(only);
-        }
-        Plan::try_from_partitions(self.footer.layout().dtype().clone(), children)
-    }
-}
-
-/// Intersects each surviving window with the file's natural chunks.
-pub(crate) fn split_along_natural_chunks(
-    windows: &[Range<u64>],
-    chunks: &[Range<u64>],
-) -> Vec<Range<u64>> {
-    let mut out = Vec::with_capacity(chunks.len());
-    for win in windows {
-        if win.start >= win.end {
-            continue;
-        }
-        let mut idx = chunks.partition_point(|c| c.end <= win.start);
-        while let Some(chunk) = chunks.get(idx) {
-            if chunk.start >= win.end {
-                break;
-            }
-            let lo = win.start.max(chunk.start);
-            let hi = win.end.min(chunk.end);
-            if lo < hi {
-                out.push(lo..hi);
-            }
-            idx += 1;
-        }
-    }
-    out
 }

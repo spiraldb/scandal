@@ -69,11 +69,22 @@ The [test](../crates/scandal-datafusion/tests/io_budget_e2e/skew.rs) runs `SELEC
 
 The size-only default path previously waited for every footer. Now it returns a row with three slow requests still in flight. Every new run issued five GETs. The matching file's footer and data contributed the 838 returned bytes. Strict schema checking and resolving a nullability difference had the same physical work on this query.
 
-Demand binding reports the median of 15 trials per mode across three development runs. Earlier rows each use five trials. All use the unoptimized `ci` profile. The resolved-directory trials rotated registration modes. The timer includes SQL planning and stops before cancellation and drain. Registration was outside the timer and issued no requests. Pinned entries carry immutable revisions as well as sizes. Iceberg registration still issues a bounded set of concurrent HEAD requests for entries missing a size or revision, even for files that a later query prunes.
+Demand binding reports the median of 15 trials per mode across three development runs. Earlier rows each use five trials. All use the unoptimized `ci` profile. The resolved-directory trials rotated registration modes. The timer includes SQL planning and stops before cancellation and drain. Registration was outside the timer and issued no requests. Pinned entries in these trials carried immutable revisions as well as sizes. Iceberg registration issues bounded concurrent HEAD requests for unpinned entries, even for files that a later query prunes. Pinned entries can discover missing lengths when their footers are first needed.
 
 These simulated delays use an in-memory store. At `6020ee1`, opening a scan registered every host route even when it only submitted five reads. Demand binding kept the same five reads in all 75 trials. The [shared runtime tests](../crates/scandal-datafusion/tests/io_budget_e2e/bindings.rs) separately check zero initial routes and at most eight live routes after two selective queries on 256 files, with route reuse and cleanup. These measurements include changes to both descriptor discovery and route registration. They do not isolate either cost.
 
 The DataFusion provider still accepts a resident list of entries. Registration visits those entries, local snapshots hold open handles, and Iceberg constructs file metadata from the manifest. Scans can reuse those structures. Operations that request all file plans still pay for all of them. A shared runtime retains visited routes for the lifetime of its table binding.
+
+### Iceberg registration with unknown lengths
+
+The [Iceberg I/O test](../crates/scandal-datafusion/tests/io_budget_e2e/bindings.rs) supplies a schema and two immutable paths of unknown length. A manifest bound excludes the first file. The query `SELECT a FROM events WHERE k = 42` reads one row from the second. Both objects were present for the paired measurement. The regression test omits the excluded object entirely.
+
+| Format | Before, HEAD + GET | Before, bytes | Deferred length, HEAD + GET | Deferred length, bytes |
+| --- | ---: | ---: | ---: | ---: |
+| Parquet | 2 + 2 | 5,179 | 0 + 1 | 3,822 |
+| Vortex | 2 + 2 | 11,088 | 0 + 1 | 8,804 |
+
+Each 128-row file fit in one suffix read. Larger files may require additional reads. The median elapsed time for the combined test process was 0.16 seconds in both cases across seven runs per version using the unoptimized `ci` profile and an in-memory store. This includes fixture generation, registration and SQL execution. Unpinned files still need validator capture before the first scan. A separate replacement test checks that a changed ETag fails even when the length is unchanged.
 
 ### Discovery and physical ownership
 

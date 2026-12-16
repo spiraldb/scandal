@@ -22,6 +22,7 @@ use super::IndexProbeCounters;
 use crate::compile::program::{PartialMergeStrategy, ResidualConjuncts};
 use crate::compile::{CompiledConjunct, ScanProgram};
 use crate::format::SubtreeDemand;
+use crate::kernel::morsel::{PageMorsels, PageTarget};
 use crate::plan::{AggRequest, DeleteSource, FieldId, IoCx, LazyNode};
 
 pub use host::ScanRequest;
@@ -50,6 +51,7 @@ pub struct ExpansionRequest {
     pub(crate) file_metadata_sink: Option<Arc<dyn super::FileMetadataSink>>,
     /// Where membership indexes credit probes for this execution.
     pub(crate) index_probes: Option<Arc<IndexProbeCounters>>,
+    pub(crate) evidence_policy: crate::scan::EvidencePolicy,
     /// Where nodes count zones pruned while expanding.
     pub(crate) pruned: Option<Arc<ZonePruningCounters>>,
 }
@@ -102,6 +104,55 @@ impl ExpansionRequest {
         self.request.hints.zone_order = None;
     }
 
+    /// Whole-zone partials can replace payload only when every remaining
+    /// measure is a row count or a direct physical field.
+    #[must_use]
+    pub fn prefers_zone_aggregation(&self, dtype: &DType) -> bool {
+        if !self.hints().zone_aggregation {
+            return false;
+        }
+        let demand = self.demand_for(dtype);
+        let measures = demand.aggregates();
+        !measures.is_empty()
+            && measures
+                .iter()
+                .all(|agg| agg.is_row_count() || agg.pure_field_path().is_some())
+    }
+
+    /// Optional evidence can be declined independently of mandatory ordered cuts.
+    #[must_use]
+    pub fn may_read_page_indexes(&self) -> bool {
+        self.evidence_policy != crate::scan::EvidencePolicy::SkipOptionalEvidence
+    }
+
+    /// Resolve the page sizing policy once for both index discovery and cutting.
+    /// Fine ordered scans use their key's exact pages when available.
+    #[must_use]
+    pub fn page_morsels(&self, groups: usize, zone_aggregation: bool) -> PageMorsels {
+        let hints = self.hints();
+        let target = if let Some(order) = self.requirements().ordered {
+            if order.fine_zones {
+                PageTarget::Adaptive
+            } else {
+                PageTarget::Whole
+            }
+        } else if hints.random_access || (self.ranks_dynamic_zones() && groups <= 1) {
+            PageTarget::Values(1)
+        } else if zone_aggregation {
+            PageTarget::Whole
+        } else if let Some(rows) = hints.target_morsel_rows {
+            PageTarget::Values(rows)
+        } else if hints.coarse_morsels {
+            PageTarget::Whole
+        } else {
+            PageTarget::Adaptive
+        };
+        PageMorsels {
+            workers: hints.expected_workers.max(1),
+            target,
+        }
+    }
+
     /// A rank key warrants keeping zones independently addressable when
     /// the consumer can tighten a predicate on that same column.
     #[must_use]
@@ -112,6 +163,20 @@ impl ExpansionRequest {
                 .dynamic_zone_cols
                 .contains(&key.column)
         })
+    }
+
+    /// Ranking hints must be available before the first partition is
+    /// scheduled. Only a live Top-K bound can benefit from paying for them.
+    #[must_use]
+    pub fn ranking_column(&self) -> Option<FieldId> {
+        self.hints()
+            .zone_order
+            .filter(|_| {
+                self.requirements().ordered.is_none()
+                    && self.ranks_dynamic_zones()
+                    && self.evidence_policy != crate::scan::EvidencePolicy::SkipOptionalEvidence
+            })
+            .map(|hint| hint.column)
     }
 
     /// Whether the consumer needs to inspect fields before worker execution.
@@ -131,20 +196,26 @@ impl ExpansionRequest {
     }
 
     /// Static predicates in this subtree for attributing zone pruning.
-    #[must_use]
-    pub fn static_conjuncts(&self) -> &[CompiledConjunct] {
-        self.open
-            .as_ref()
-            .and_then(|open| open.static_only.as_deref())
-            .unwrap_or_else(|| self.open_conjuncts())
+    pub fn static_conjuncts(&self) -> impl Iterator<Item = &CompiledConjunct> {
+        self.open_conjuncts()
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, predicate)| {
+                self.dynamic_slots()
+                    .binary_search(&idx)
+                    .is_err()
+                    .then_some(predicate)
+            })
+    }
+
+    pub(crate) fn dynamic_slots(&self) -> &[usize] {
+        self.open.as_ref().map_or(&[], |open| &open.dynamic)
     }
 
     /// Whether this subtree includes predicates derived from live inputs.
     #[must_use]
     pub fn has_open_dynamic_conjuncts(&self) -> bool {
-        self.open
-            .as_ref()
-            .is_some_and(|open| open.static_only.is_some())
+        !self.dynamic_slots().is_empty()
     }
 
     /// Physical cuts used downstream must survive file expansion, even when
