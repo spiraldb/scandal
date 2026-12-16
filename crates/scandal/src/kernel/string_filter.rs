@@ -17,7 +17,7 @@ use vortex_mask::Mask;
 
 #[inline]
 fn view_bytes<'a>(
-    view: &BinaryView,
+    view: &'a BinaryView,
     buffers: &'a [&'a [u8]],
 ) -> VortexResult<&'a [u8]> {
     if view.is_inlined() {
@@ -51,7 +51,7 @@ fn apply_validity(
                 .clone()
                 .execute::<vortex_array::arrays::BoolArray>(exec_ctx)?
                 .to_mask_fill_null_false(exec_ctx)?;
-            mask = mask.bitand(&valid_mask);
+            mask = &mask & &valid_mask;
             Ok(mask)
         }
     }
@@ -73,7 +73,7 @@ pub fn varbinview_eq_mask(
 
     if needle_len <= BinaryView::MAX_INLINED_SIZE {
         for (i, view) in views.iter().enumerate() {
-            if view.len() == needle_len && view.is_inlined() {
+            if (view.len() as usize) == needle_len && view.is_inlined() {
                 matches[i] = view.as_inlined().value() == needle;
             }
         }
@@ -82,7 +82,7 @@ pub fn varbinview_eq_mask(
         prefix_bytes.copy_from_slice(&needle[..4]);
         let buffers: Vec<&[u8]> = arr.buffers().iter().map(|b| b.as_slice()).collect();
         for (i, view) in views.iter().enumerate() {
-            if view.len() == needle_len && !view.is_inlined() {
+            if (view.len() as usize) == needle_len && !view.is_inlined() {
                 let v = view.as_view();
                 if v.prefix == prefix_bytes {
                     let bytes = view_bytes(view, &buffers)?;
@@ -116,7 +116,7 @@ pub fn varbinview_prefix_mask(
 
     if prefix_len <= 4 {
         for (i, view) in views.iter().enumerate() {
-            if view.len() < prefix_len {
+            if (view.len() as usize) < prefix_len {
                 continue;
             }
             if view.is_inlined() {
@@ -130,7 +130,7 @@ pub fn varbinview_prefix_mask(
         prefix4.copy_from_slice(&prefix[..4]);
         let buffers: Vec<&[u8]> = arr.buffers().iter().map(|b| b.as_slice()).collect();
         for (i, view) in views.iter().enumerate() {
-            if view.len() < prefix_len {
+            if (view.len() as usize) < prefix_len {
                 continue;
             }
             if view.is_inlined() {
@@ -170,7 +170,7 @@ pub fn varbinview_contains_mask(
     let mut matches = vec![false; len];
 
     for (i, view) in views.iter().enumerate() {
-        if view.len() < substr_len {
+        if (view.len() as usize) < substr_len {
             continue;
         }
         let bytes = view_bytes(view, &buffers)?;
