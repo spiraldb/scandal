@@ -25,7 +25,6 @@ fn only_file_relative_deletes_allow_pruning_whole_zones() {
     let request = ScanRequest::new(Some(lit(false)), crate::plan::Emit::project_all(&dtype))
         .with_hints(ScanHints {
             random_access: true,
-            coarse_morsels: true,
             ..ScanHints::default()
         });
     let base = request

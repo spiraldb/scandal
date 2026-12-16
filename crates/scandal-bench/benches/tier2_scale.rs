@@ -1993,16 +1993,12 @@ async fn run_single_scandal_vortex(
         let mut open_fut = Box::pin(async {
             let mut node_io = IoCx::new(&scope, &mut io_sess);
             let node = VortexFileNode::open(&spec, session.clone(), &mut node_io).await?;
-            // Object storage favours whole zones per morsel over the default target.
             let (request, plan) = expand_request(
                 &node,
                 session,
                 pre_request,
                 proj_mask,
-                ScanHints {
-                    coarse_morsels: is_cloud,
-                    ..ScanHints::default()
-                },
+                ScanHints::default(),
                 &mut node_io,
             )
             .await?;

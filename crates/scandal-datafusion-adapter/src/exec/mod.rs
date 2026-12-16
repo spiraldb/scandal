@@ -719,9 +719,6 @@ impl ScandalExec {
             } else {
                 self.config.effective_coalesce(&self.storage)
             };
-        // Coalescing controls which address gaps the host can bridge. Use
-        // the same backend classification as scheduler limits for defaults.
-        let local = self.storage.is_local();
         let io = self.storage.io(&self.config, coalesce);
         let root = if open_dyn.always_false {
             Arc::new(Plan::Empty {
@@ -738,9 +735,7 @@ impl ScandalExec {
                 zone_order: self.traversal.zone_hint(),
                 expected_workers: workers,
                 target_morsel_rows: self.config.target_morsel_rows,
-                coarse_morsels: !local,
                 random_access: false,
-                zone_aggregation: false,
                 dict_cols: extra_dict_cols.to_vec(),
             });
         let order = if custom_compile_request.is_some() {

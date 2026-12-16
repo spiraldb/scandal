@@ -65,6 +65,32 @@ impl ResidentSelection {
         )
     }
 
+    /// Publish native proofs ahead of another independent dependency. Only
+    /// the worker knows which rows are live and can account for exclusions.
+    pub fn before_expansion(
+        mut data: Arc<crate::Plan>,
+        rows: u64,
+        request: &ExpansionRequest,
+        mut resolve: impl FnMut(&BoundExpression) -> VortexResult<Option<Arc<ZoneFacts>>>,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Arc<crate::Plan>> {
+        // The outermost source is visited first. Keep static credit ahead of snapshots.
+        for (_, proof) in Self::proofs(request.open_conjuncts(), request.dynamic_slots()).rev() {
+            if let Some(result) = proof.evaluate_resident(rows, &mut resolve, ctx)?
+                && result.mask.true_count() != 0
+            {
+                data = Arc::new(crate::Plan::zoned(
+                    data,
+                    Arc::new(RegionProof {
+                        expression: ExactBoundExpr(proof.raw_proof.clone()),
+                        result,
+                    }),
+                ));
+            }
+        }
+        Ok(data)
+    }
+
     /// Bind static satisfaction once across a physical directory. Only a
     /// proof covering the entire child can discharge a predicate before
     /// that child is expanded. Partial coverage stays with the ordinary
@@ -148,7 +174,7 @@ impl ResidentSelection {
     pub(super) fn proofs<'a>(
         conjuncts: &'a [CompiledConjunct],
         dynamic: &'a [usize],
-    ) -> impl Iterator<Item = (bool, &'a Arc<CompiledProof>)> + 'a {
+    ) -> impl DoubleEndedIterator<Item = (bool, &'a Arc<CompiledProof>)> + 'a {
         let fixed = (0..conjuncts.len())
             .filter(|i| dynamic.binary_search(i).is_err())
             .map(|i| (false, i));
@@ -209,5 +235,32 @@ impl ZoneSource for PartitionProofs {
                 Mask::new_false(1)
             },
         )
+    }
+}
+
+#[derive(Debug)]
+struct RegionProof {
+    expression: ExactBoundExpr,
+    result: ResidentProof,
+}
+
+impl ZoneSource for RegionProof {
+    fn zone_bounds(&self) -> ZoneBounds {
+        self.result.bounds.clone()
+    }
+
+    fn known_zone_bounds(&self) -> Option<ZoneBounds> {
+        Some(self.zone_bounds())
+    }
+
+    fn try_cached_proof(&self, proof: &BoundExpression, bounds: &ZoneBounds) -> Option<Mask> {
+        if *bounds != self.result.bounds {
+            return None;
+        }
+        Some(if self.expression == ExactBoundExpr(proof.clone()) {
+            self.result.mask.clone()
+        } else {
+            Mask::new_false(bounds.len())
+        })
     }
 }

@@ -25,8 +25,8 @@ use crate::table_function::GlobalState;
 
 impl GlobalState {
     /// The request each file of this V3 scan is planned from, for a scan that `expected_workers`
-    /// DuckDB threads run, over files in object storage when `remote`.
-    pub fn scan_request(&self, expected_workers: usize, remote: bool) -> ScanRequest {
+    /// DuckDB threads run.
+    pub fn scan_request(&self, expected_workers: usize) -> ScanRequest {
         let base = self
             .base_request
             .as_ref()
@@ -40,8 +40,6 @@ impl GlobalState {
         };
         let hints = ScanHints {
             expected_workers: expected_workers.max(1),
-            coarse_morsels: remote,
-            zone_aggregation: base.emit().is_scalar_aggregate(),
             ..ScanHints::default()
         };
         base.clone()

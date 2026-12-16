@@ -181,16 +181,35 @@ impl ParquetZoneSource {
         Ok(self.select_pages(conjuncts, None)?.candidates)
     }
 
+    fn proof_input(&self, input: &BoundExpression) -> VortexResult<Option<Arc<ZoneFacts>>> {
+        match self.page_facts(input)? {
+            Some(facts) => Ok(Some(facts)),
+            None => self.resident_zone_facts(Some(input)),
+        }
+    }
+
+    pub(crate) fn before_refinement(
+        &self,
+        data: Arc<scandal::Plan>,
+        request: &ExpansionRequest,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Arc<scandal::Plan>> {
+        ResidentSelection::before_expansion(
+            data,
+            self.rows(),
+            request,
+            |input| self.proof_input(input),
+            ctx,
+        )
+    }
+
     pub(crate) fn select_pages(
         &self,
         conjuncts: &[CompiledConjunct],
         request: Option<&ExpansionRequest>,
     ) -> VortexResult<ResidentSelection> {
         let mut ctx = ExecutionCtx::new(self.session.clone());
-        let resolve = |input: &BoundExpression| match self.page_facts(input)? {
-            Some(facts) => Ok(Some(facts)),
-            None => self.resident_zone_facts(Some(input)),
-        };
+        let resolve = |input: &BoundExpression| self.proof_input(input);
         match request {
             Some(request) => {
                 ResidentSelection::for_request(self.rows(), request, resolve, &mut ctx)

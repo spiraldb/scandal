@@ -180,7 +180,7 @@ impl Fixture {
         let projection = pack(fields, Nullability::NonNullable).bind(file.dtype())?;
         Ok(
             ScanRequest::new(Some(filter), Emit::Project(projection)).with_hints(ScanHints {
-                coarse_morsels: true,
+                target_morsel_rows: Some(0),
                 ..ScanHints::default()
             }),
         )

@@ -21,7 +21,8 @@ use scandal::io::{IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
 use scandal::operator::scan::ScanRequest;
 use scandal::plan::LazyNode;
 use scandal::plan::{
-    AggRequest, ColMask, Emit, FieldId, IoCx, MetadataRequest, PartitionSequence, Plan, bound,
+    AggRequest, ColMask, Emit, FieldId, IntegerSum, IoCx, MetadataRequest, PartitionSequence, Plan,
+    SumWidth, bound,
 };
 
 use super::ParquetFile;
@@ -224,21 +225,27 @@ fn expression_aggregates_keep_page_windows_even_with_a_direct_measure() -> Vorte
         let (file, _) = input.open(open)?;
         let max = || Max.bind(NumericalAggregateOpts::default());
         let expr = bound::gt_eq(bound::col("k", file.dtype().clone()), bound::lit(7_i64));
-        let windows = |measures| {
+        let windows = |filter, measures| {
             let request =
-                ScanRequest::new(None, Emit::scalar_aggregate(measures)).with_hints(ScanHints {
-                    zone_aggregation: true,
+                ScanRequest::new(filter, Emit::scalar_aggregate(measures)).with_hints(ScanHints {
                     target_morsel_rows: Some(PAGE_ROWS as u64),
                     ..ScanHints::default()
                 });
             input.plan_morsels(&file, request).map(|(count, _)| count)
         };
-        let computed = AggRequest::expr(expr, max());
+        let computed = AggRequest::expr(expr.clone(), max());
         let groups = file.metadata().num_row_groups();
         let field = AggRequest::top_field(file.dtype(), FieldId(0), max())?;
-        assert!(windows(vec![computed.clone()])? > groups);
-        assert!(windows(vec![computed, field.clone()])? > groups);
-        assert_eq!(windows(vec![field])?, groups);
+        assert!(windows(None, vec![computed.clone()])? > groups);
+        assert!(windows(None, vec![computed, field.clone()])? > groups);
+        let sum = AggRequest::top_field(
+            file.dtype(),
+            FieldId(0),
+            IntegerSum.bind(SumWidth::Wrapping),
+        )?;
+        assert!(windows(None, vec![sum])? > groups);
+        assert!(windows(Some(expr), vec![field.clone()])? > groups);
+        assert_eq!(windows(None, vec![field])?, groups);
     }
     Ok(())
 }

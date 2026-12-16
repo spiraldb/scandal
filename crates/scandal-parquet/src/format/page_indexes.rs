@@ -160,6 +160,7 @@ impl ParquetFile {
                     row_groups,
                     column_index_leaves: Arc::clone(&leaves),
                     offset_index_leaves: Arc::clone(&leaves),
+                    optional_offsets: None,
                 };
                 Ok((footer, Some((indexes, leaves))))
             })
@@ -220,30 +221,6 @@ impl ParquetFile {
             .map(u32::from_le_bytes)?;
         let keep = len.checked_sub(FOOTER_TRAILER + usize::try_from(footer_len).ok()?)?;
         (keep > 0).then(|| (range.start..range.start + keep as u64, bytes.slice(..keep)))
-    }
-
-    /// Keep the original page indexes available for file-wide zone answers
-    /// even when the scan lowers whole row groups from the footer alone.
-    pub(super) fn resident_pages(&self, footer_only: bool) -> VortexResult<PageIndexed> {
-        let mut schema_map = self.schema_map.clone();
-        let metadata = if footer_only && self.metadata.page_index().is_some() {
-            let footer = Arc::new(
-                self.metadata
-                    .as_ref()
-                    .clone()
-                    .into_builder()
-                    .set_page_index(None)
-                    .build(),
-            );
-            schema_map.refresh_metadata(&footer)?;
-            footer
-        } else {
-            Arc::clone(&self.metadata)
-        };
-        Ok(PageIndexed {
-            metadata,
-            schema_map,
-        })
     }
 
     /// Bound the unread leaves for this scan. The group may later discharge
@@ -345,7 +322,7 @@ impl PageRefinement {
         group: usize,
         group_count: usize,
         morsels: PageMorsels,
-    ) -> (Self, Vec<usize>) {
+    ) -> (Self, PageIndexLeaves) {
         let scan = PageIndexScan {
             cols: &request.physical_columns(),
             conjuncts: request.open_conjuncts(),
@@ -376,28 +353,103 @@ impl PageRefinement {
             offered: Arc::clone(&self.offered),
             tail: self.tail.clone(),
         };
-        (pages, leaves.offset)
+        (pages, leaves)
     }
 
-    pub(crate) fn describe_siblings(
+    /// Resident evidence precedes any cold dependency. A predicate needs
+    /// statistics and locations together, a projection only locations.
+    pub(crate) fn defer(
+        &mut self,
+        metadata: &ParquetMetaData,
+        id: usize,
+        filter: &[usize],
+        initial: bool,
+    ) -> Option<Self> {
+        if filter.is_empty() || self.offset_index_leaves.is_empty() {
+            return None;
+        }
+        let group = metadata.row_group(id);
+        let local = |&leaf: &usize| {
+            let col = group.column(leaf);
+            col.column_index_range().is_some_and(|r| self.in_tail(&r))
+                && col.offset_index_range().is_some_and(|r| self.in_tail(&r))
+        };
+        if initial
+            && !self.resident(metadata, &[id])
+            && (metadata.page_index().is_some_and(|index| {
+                filter.iter().any(|&i| {
+                    index.column_index(id, i).is_some() && index.offset_index(id, i).is_some()
+                })
+            }) || self.column_index_leaves.iter().any(local))
+        {
+            let (now, later): (Vec<_>, Vec<_>) =
+                self.column_index_leaves.iter().copied().partition(local);
+            let (locations, pending): (Vec<_>, Vec<_>) = self
+                .offset_index_leaves
+                .iter()
+                .copied()
+                .partition(|leaf| now.binary_search(leaf).is_ok());
+            self.column_index_leaves = now.into();
+            self.offset_index_leaves = locations.into();
+            return Some(Self {
+                column_index_leaves: later.into(),
+                offset_index_leaves: pending.into(),
+                offered: Arc::clone(&self.offered),
+                tail: self.tail.clone(),
+            });
+        }
+        if self.column_index_leaves.is_empty() {
+            return None;
+        }
+        let (keys, payload): (Vec<_>, Vec<_>) = self
+            .offset_index_leaves
+            .iter()
+            .copied()
+            .partition(|c| filter.binary_search(c).is_ok());
+        if payload.is_empty() {
+            return None;
+        }
+        let offsets = Self {
+            column_index_leaves: Arc::from([]),
+            offset_index_leaves: payload.into(),
+            offered: Arc::clone(&self.offered),
+            tail: self.tail.clone(),
+        };
+        if !offsets.ranges(metadata, id).any(|r| !offsets.in_tail(&r)) {
+            return None;
+        }
+        self.offset_index_leaves = keys.into();
+        Some(offsets)
+    }
+
+    fn in_tail(&self, r: &Range<u64>) -> bool {
+        self.tail
+            .as_ref()
+            .is_some_and(|(tail, _)| tail.start <= r.start && r.end <= tail.end)
+    }
+
+    pub(crate) fn describe_neighbors(
         &self,
         object: ObjectId,
         metadata: &ParquetMetaData,
         groups: &[(usize, u64)],
         id: usize,
+        deferred: Option<&Self>,
         io: &mut IoCx<'_>,
     ) {
-        if groups.len() > 1 && !self.resident(metadata, &[id]) {
-            let ranges = groups
+        if (groups.len() > 1 || deferred.is_some()) && !self.resident(metadata, &[id]) {
+            // Include deferred offsets in the same bounded offer as the other
+            // groups. Only the scheduler can tell which will ride a key read.
+            let later = |group| {
+                deferred
+                    .into_iter()
+                    .flat_map(move |o| o.ranges(metadata, group))
+            };
+            let siblings = groups
                 .iter()
                 .filter(|(group, _)| *group != id)
-                .flat_map(|&(group, _)| self.ranges(metadata, group))
-                .filter(|r| {
-                    !self
-                        .tail
-                        .as_ref()
-                        .is_some_and(|(tail, _)| tail.start <= r.start && r.end <= tail.end)
-                });
+                .flat_map(|&(group, _)| self.ranges(metadata, group).chain(later(group)));
+            let ranges = later(id).chain(siblings).filter(|r| !self.in_tail(r));
             io.announce_metadata(object, ranges);
         }
     }
@@ -440,6 +492,7 @@ impl PageRefinement {
         object: ObjectId,
         metadata: &Arc<ParquetMetaData>,
         row_groups: &[usize],
+        deferred: Option<&Self>,
         io: &mut IoCx<'_>,
     ) -> VortexResult<Arc<ParquetMetaData>> {
         if self.column_index_leaves.is_empty() && self.offset_index_leaves.is_empty() {
@@ -449,9 +502,27 @@ impl PageRefinement {
             row_groups: row_groups.to_vec(),
             column_index_leaves: Arc::clone(&self.column_index_leaves),
             offset_index_leaves: Arc::clone(&self.offset_index_leaves),
+            optional_offsets: deferred
+                .filter(|p| p.column_index_leaves.is_empty())
+                .map(|p| Arc::clone(&p.offset_index_leaves)),
         }
         .read(object, metadata, self.tail.as_ref(), io)
         .await
+    }
+
+    /// A transfer seeded by a key may have supplied the whole directory.
+    pub(crate) fn satisfied(&self, metadata: &ParquetMetaData, id: usize) -> bool {
+        self.column_index_leaves.is_empty()
+            && metadata.page_index().is_some_and(|index| {
+                self.offset_index_leaves.iter().all(|&i| {
+                    metadata
+                        .row_group(id)
+                        .column(i)
+                        .offset_index_range()
+                        .is_none()
+                        || index.offset_index(id, i).is_some()
+                })
+            })
     }
 
     /// Refresh Arrow's schema on the same compute turn that consumes the indexes.

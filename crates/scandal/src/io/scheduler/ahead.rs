@@ -9,7 +9,7 @@ use vortex_array::buffer::BufferHandle;
 use super::demand::{CoalescedSlab, DemandEntryState, RetentionInterest};
 use super::{IoScheduler, PendingNotifications};
 
-use crate::io::{IoRequest, IoSession, MemoryPlacement, ReadHint, ReadTarget};
+use crate::io::{IoIntent, IoRequest, IoSession, MemoryPlacement, ReadHint, ReadTarget};
 
 #[derive(Debug)]
 pub(crate) struct ReadAheadLease {
@@ -105,6 +105,13 @@ impl InterestSink {
 }
 
 impl IoScheduler {
+    /// Borrow an already delivered host range for metadata decoding. A miss
+    /// has no side effects and never creates a new demand or reservation.
+    #[must_use]
+    pub fn resident_metadata(&self, target: ReadTarget) -> Option<BufferHandle> {
+        self.resident(IoRequest::new(target, IoIntent::Hint(ReadHint::Announce)))
+    }
+
     fn resident(&self, req: IoRequest) -> Option<BufferHandle> {
         let shard = self.shard(req.target.object)?;
         let read = req.target.read.resolve_suffix(shard.object_len());

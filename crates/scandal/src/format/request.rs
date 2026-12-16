@@ -22,6 +22,7 @@ use super::IndexProbeCounters;
 use crate::compile::program::{PartialMergeStrategy, ResidualConjuncts};
 use crate::compile::{CompiledConjunct, ScanProgram};
 use crate::format::SubtreeDemand;
+use crate::kernel::ObjectLatencyProfile;
 use crate::kernel::morsel::{PageMorsels, PageTarget};
 use crate::plan::{AggRequest, DeleteSource, FieldId, IoCx, LazyNode};
 
@@ -104,29 +105,13 @@ impl ExpansionRequest {
         self.request.hints.zone_order = None;
     }
 
-    /// Whole-zone partials can replace payload only when every remaining
-    /// measure is a row count or a direct physical field.
-    #[must_use]
-    pub fn prefers_zone_aggregation(&self, dtype: &DType) -> bool {
-        if !self.hints().zone_aggregation {
-            return false;
-        }
-        let demand = self.demand_for(dtype);
-        let measures = demand.aggregates();
-        !measures.is_empty()
-            && measures
-                .iter()
-                .all(|agg| agg.is_row_count() || agg.pure_field_path().is_some())
-    }
-
     /// Retain a partition source when a later generation, order, aggregate
     /// or positional constraint can still make use of its statistics.
     #[must_use]
-    pub fn needs_runtime_zones(&self, zone_aggregation: bool) -> bool {
+    pub fn needs_runtime_zones(&self) -> bool {
         !self.requirements().dynamic_zone_cols.is_empty()
             || self.has_open_dynamic_conjuncts()
             || self.requirements().ordered.is_some()
-            || zone_aggregation
             || !self.allows_open_pruning()
             || self.is_scalar_aggregate()
     }
@@ -140,7 +125,12 @@ impl ExpansionRequest {
     /// Resolve the page sizing policy once for both index discovery and cutting.
     /// Fine ordered scans use their key's exact pages when available.
     #[must_use]
-    pub fn page_morsels(&self, groups: usize, zone_aggregation: bool) -> PageMorsels {
+    pub fn page_morsels(
+        &self,
+        node: &dyn LazyNode,
+        groups: usize,
+        profile: Option<ObjectLatencyProfile>,
+    ) -> PageMorsels {
         let hints = self.hints();
         let target = if let Some(order) = self.requirements().ordered {
             if order.fine_zones {
@@ -150,11 +140,11 @@ impl ExpansionRequest {
             }
         } else if hints.random_access || (self.ranks_dynamic_zones() && groups <= 1) {
             PageTarget::Values(1)
-        } else if zone_aggregation {
+        } else if self.can_answer_from_metadata(node) {
             PageTarget::Whole
         } else if let Some(rows) = hints.target_morsel_rows {
             PageTarget::Values(rows)
-        } else if hints.coarse_morsels {
+        } else if profile.is_some_and(|p| p.is_high_latency()) {
             PageTarget::Whole
         } else {
             PageTarget::Adaptive
@@ -439,19 +429,13 @@ pub struct ScanHints {
     /// Advisory preference for visiting promising subtrees first. This alone
     /// never requires finer partitioning or reading a zone map.
     pub zone_order: Option<ZoneRankingHint>,
-    /// Workers that will scan the plan concurrently; formats size morsels to keep them busy.
+    /// Workers available when Scandal sizes the scan.
     pub expected_workers: usize,
-    /// Rows per morsel the engine prefers, overriding the format's default.
+    /// Preferred rows per morsel when the physical runs can be divided.
     pub target_morsel_rows: Option<u64>,
-    /// Reads are expensive per request (object storage), so prefer few large morsels over many
-    /// small ones.
-    pub coarse_morsels: bool,
     /// The engine reads the plan by row address, a few rows at a time, rather than scanning it:
     /// the format should keep the finest units it can address (Parquet pages) separate.
     pub random_access: bool,
-    /// The engine answers aggregates zone by zone from per-zone statistics where it can, so a
-    /// format may keep zones whole in their own morsels; it folds whatever morsels it gets.
-    pub zone_aggregation: bool,
     /// Extra columns to keep dictionary-encoded where the file is (a group-by key, say), so the
     /// engine can work on codes; it decodes whatever it gets.
     pub dict_cols: Vec<FieldId>,

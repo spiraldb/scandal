@@ -13,6 +13,7 @@ use crate::kernel::zone_set::ZoneSet;
 use crate::plan::{RowSet, ZoneBounds, ZoneStatRequest};
 
 /// Proven intervals for one proof in its owner's physical coordinates.
+#[derive(Debug)]
 pub struct ResidentProof {
     pub(crate) bounds: ZoneBounds,
     pub(crate) mask: Mask,
