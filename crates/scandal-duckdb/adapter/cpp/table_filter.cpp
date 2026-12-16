@@ -295,6 +295,7 @@ extern "C" bool duckdb_vx_join_lookup(uint64_t id, const uint8_t *keys, const ui
             if (!prepare(input)) {
                 return false;
             }
+            auto mark = [&](idx_t i) { out[i / 8] |= static_cast<uint8_t>(1U << (i % 8)); };
             if (upper) {
                 Vector high(filter.source, const_cast<data_ptr_t>(upper), count);
                 if (!prepare(high)) {
@@ -303,14 +304,15 @@ extern "C" bool duckdb_vx_join_lookup(uint64_t id, const uint8_t *keys, const ui
                 for (idx_t i = 0; i < count; i++) {
                     auto lo = input.GetValue(i);
                     auto hi = high.GetValue(i);
-                    out[i] = lo <= hi && filter.bitmap->LookupRange(lo, hi) ==
-                                            FilterPropagateResult::FILTER_ALWAYS_FALSE;
+                    if (lo <= hi && filter.bitmap->LookupRange(lo, hi) == FilterPropagateResult::FILTER_ALWAYS_FALSE) {
+                        mark(i);
+                    }
                 }
             } else {
                 SelectionVector selection(count);
                 auto matches = filter.bitmap->LookupKeys(input, selection, count);
                 for (idx_t i = 0; i < matches; i++) {
-                    out[selection.get_index(i)] = 1;
+                    mark(selection.get_index(i));
                 }
             }
             return true;

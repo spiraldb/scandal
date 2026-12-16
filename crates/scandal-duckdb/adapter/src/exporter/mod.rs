@@ -84,14 +84,20 @@ impl ArrayExporter {
         })
     }
 
+    /// True after the last successful write. DuckDB vectors own their
+    /// referenced buffers independently of this exporter.
+    pub fn is_exhausted(&self) -> bool {
+        self.remaining == 0
+    }
+
     /// Consumes this exporter and returns its reusable [`ExecutionCtx`].
     pub(crate) fn into_ctx(self) -> ExecutionCtx {
         self.ctx
     }
 
-    /// Export data into current chunk.
-    /// Returns true if there is data to be written into next chunk or false if
-    /// this exporter is exhausted.
+    /// Returns true when this call wrote a chunk, including the last chunk.
+    /// After that write [`Self::is_exhausted`] is true. Calling again resets
+    /// the chunk and returns false.
     pub fn export(
         &mut self,
         chunk: &mut DataChunkRef,
@@ -193,9 +199,6 @@ pub trait DictionaryParts {
     /// The DuckDB vector of the dictionary values.
     fn values(&self) -> &ReusableDict;
 
-    /// The identity of the Vortex values array. Exporters with the same key share `values`.
-    fn values_key(&self) -> usize;
-
     /// Write the codes of rows `offset..offset + codes.len()` into `codes`.
     ///
     /// The offset is relative to the exported array, including any slice. The range must lie within
@@ -211,32 +214,6 @@ fn new_array_exporter(
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Box<dyn ColumnExporter>> {
     new_array_exporter_with_flatten(array, cache, ctx, false)
-}
-
-/// Export "values" into a ReusableDict, saving the dictionary in "cache".
-fn cached_values_dict(
-    values: ArrayRef,
-    cache: &ConversionCache,
-    ctx: &mut ExecutionCtx,
-) -> VortexResult<ReusableDict> {
-    let key = values.addr();
-    if let Some(entry) = cache.dict_cache.get(&key) {
-        return Ok(entry.value().1.clone());
-    }
-    let mut dict = ReusableDict::new(values.dtype().try_into()?, values.len())?;
-    // ReusableDict's values must be flattened. When we call
-    // vector.reuse_dictionary() with dict returned from this function, if
-    // data is not flat, duckdb's functions like TupleDataScatter read inner
-    // storage directly as T. If data inside was SEQUENCE or CONSTANT vectors
-    // which don't have a T buffer, we read garbage data.
-    new_array_exporter_with_flatten(values.clone(), cache, ctx, true)?.export(
-        0,
-        values.len(),
-        dict.vector(),
-        ctx,
-    )?;
-    cache.dict_cache.insert(key, (values, dict.clone()));
-    Ok(dict)
 }
 
 /// Create a DuckDB exporter for the given Vortex array.

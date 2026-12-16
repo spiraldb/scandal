@@ -15,8 +15,12 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
+use futures::future::BoxFuture;
 use parquet::arrow::ArrowWriter;
+use scandal::format::FileFormat;
+use scandal::io::ObjectSpec;
 use scandal::plan::{ConstantLeaf, Plan};
+use scandal::plan::{IoContext, LazyNode};
 use scandal_duckdb::{ConnectionRef, Database, ExtractedValue};
 use scandal_duckdb_adapter::PlanBinding;
 use tempfile::tempdir;
@@ -89,6 +93,86 @@ fn assert_same(conn: &ConnectionRef, source: &str, query: &str) -> VortexResult<
         format!("{expected:?}"),
         "{source} differs on `{query}`"
     );
+    Ok(())
+}
+
+#[derive(Debug)]
+struct ReplaceAfterBindRead {
+    reader: Arc<dyn FileFormat>,
+    replace: AtomicBool,
+    first: PathBuf,
+    replacement: PathBuf,
+}
+
+impl FileFormat for ReplaceAfterBindRead {
+    fn open<'a>(
+        &'a self,
+        object: &'a ObjectSpec,
+        io: &'a mut IoContext<'_>,
+    ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>> {
+        let open = self.reader.open(object, io);
+        Box::pin(async move {
+            let metadata = open.await?;
+            if self.replace.swap(false, Ordering::Relaxed) {
+                // The binder has read the old footer. Replace the path before
+                // DuckDB can initialize the execution reader.
+                std::fs::rename(&self.replacement, &self.first)?;
+            }
+            Ok(metadata)
+        })
+    }
+}
+
+#[test]
+fn replacement_after_bind() -> VortexResult<()> {
+    check_replacement(true)?;
+    check_replacement(false)
+}
+
+fn check_replacement(directory: bool) -> VortexResult<()> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    let conn = db.connect()?;
+    scandal_duckdb::initialize(&db)?;
+    let path = dir.path().display();
+    for (name, n) in [("a", 1), ("b", 2), ("replacement", 9)] {
+        conn.query(&format!(
+            "COPY (SELECT {n}::BIGINT AS n) TO '{path}/{name}.parquet' (FORMAT parquet)"
+        ))?;
+    }
+    let first = dir.path().join("a.parquet");
+    let replacement = dir.path().join("replacement.parquet");
+    assert_eq!(first.metadata()?.len(), replacement.metadata()?.len());
+    let reader = Arc::new(ReplaceAfterBindRead {
+        reader: scandal_duckdb::ScandalFormat::Parquet.file_format(&[])?,
+        replace: AtomicBool::new(true),
+        first,
+        replacement,
+    });
+    db.register_table_scan(
+        "changing_directory",
+        scandal_duckdb::TableScan::reader("parquet", reader),
+    )?;
+    let (sql, expected) = if directory {
+        // The directory discovers members at execution. An old footer
+        // would prune the replacement's only row.
+        (
+            format!(
+                "SELECT n FROM changing_directory(['{path}/a.parquet','{path}/b.parquet']) WHERE n > 5"
+            ),
+            9,
+        )
+    } else {
+        // A single file supplies optimizer proofs at bind. Its values
+        // must come from the handle that supplied those proofs.
+        (
+            format!("SELECT n FROM changing_directory('{path}/a.parquet')"),
+            1,
+        )
+    };
+    let output = rows(&conn, &sql)?;
+    assert_eq!(output.len(), 1);
+    assert!(matches!(output[0].as_slice(), [ExtractedValue::BigInt(n)] if *n == expected));
     Ok(())
 }
 

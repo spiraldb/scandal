@@ -11,7 +11,7 @@ mod table_filter;
 #[cfg(feature = "_extension")]
 mod vector;
 
-#[cfg(feature = "_extension")]
+#[cfg(any(test, feature = "_extension"))]
 pub use dtype::FromLogicalType;
 pub use expr::PushedAggregate;
 pub use expr::can_push_expression;

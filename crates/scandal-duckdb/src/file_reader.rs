@@ -398,8 +398,8 @@ pub fn reader_scan(
     }
     let exporter = local.exporter.as_mut().vortex_expect("no exporter");
 
-    let has_more_data = exporter.export(chunk, global.file_row_number_column_pos)?;
-    if !has_more_data {
+    exporter.export(chunk, global.file_row_number_column_pos)?;
+    if exporter.is_exhausted() {
         local.exporter = None;
     }
     Ok(true)

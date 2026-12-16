@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 use std::marker::PhantomData;
+use std::sync::Arc;
 
 use num_traits::AsPrimitive;
 use vortex::array::ExecutionCtx;
@@ -22,11 +23,10 @@ use crate::duckdb::VectorRef;
 use crate::exporter::ColumnExporter;
 use crate::exporter::all_invalid;
 use crate::exporter::cache::ConversionCache;
-use crate::exporter::cached_values_dict;
 use crate::exporter::canonical;
 
 struct RLEExporter<I: IntegerPType, O: IntegerPType> {
-    values: ReusableDict,
+    values: Arc<ReusableDict>,
     indices: PrimitiveArray,
     values_idx_offsets: PrimitiveArray,
     /// Offset relative to the first chunk
@@ -60,7 +60,7 @@ pub(crate) fn new_exporter_with_flatten(
         .clone()
         .execute::<PrimitiveArray>(ctx)?;
 
-    let values = cached_values_dict(values, cache, ctx)?;
+    let values = cache.dictionary(values, ctx, false)?;
     match_each_unsigned_integer_ptype!(indices.ptype(), |I| {
         match_each_unsigned_integer_ptype!(values_idx_offsets.ptype(), |O| {
             Ok(Box::new(RLEExporter {
