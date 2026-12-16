@@ -45,6 +45,8 @@ use vortex_file::{OpenOptionsSessionExt, WriteOptionsSessionExt, WriteStrategyBu
 use vortex_io::session::RuntimeSessionExt;
 use vortex_session::VortexSession;
 
+mod lsm;
+
 const NUM_RUNS: usize = 4;
 const ZONE_ROWS: usize = 8_192;
 const ZONES_PER_RUN: usize = 16;
@@ -108,7 +110,7 @@ fn main() -> BenchResult {
 
         let session = VortexSession::default().with_tokio();
         let temp_dir = tempfile::tempdir()?;
-        let data_dir = PathBuf::from("target/bench-data/lsm_compaction_4way_v1");
+        let data_dir = PathBuf::from("target/bench-data/lsm_compaction_4way_v2");
         std::fs::create_dir_all(&data_dir)?;
 
         // Prepare 4-way sorted SST workloads for 20%, 50%, and 80% disjoint zone ratios:
@@ -230,20 +232,6 @@ fn bytes_to_mib(bytes: u64) -> f64 {
     (bytes as f64) / (1024.0 * 1024.0)
 }
 
-/// Builds zone-isolated Vortex SST strategy (`WriteStrategyBuilder` with `ZONE_ROWS = 8,192` and
-/// `dict_max_bytes = 0`) so each 8,192-row zone compresses (`ALP`, `FSST`, `FoR`, `BitPacking`)
-/// into its own self-contained compressed segment + exact `ZonedLayout` statistics.
-fn build_sst_write_strategy(
-    session: &VortexSession,
-    zone_rows: usize,
-) -> Arc<dyn vortex_layout::LayoutStrategy> {
-    WriteStrategyBuilder::from_session(session)
-        .with_row_block_size(zone_rows)
-        .with_data_block_target_bytes(None)
-        .with_dict_max_bytes(0)
-        .build()
-}
-
 fn synthesize_zone_struct(
     base_key: i64,
     key_step: i64,
@@ -336,17 +324,7 @@ async fn ensure_workload(
                 )?);
             }
 
-            let dt = zone_chunks[0].dtype().clone();
-            let stream =
-                ArrayStreamAdapter::new(dt, futures::stream::iter(zone_chunks.into_iter().map(Ok)));
-            let strategy = build_sst_write_strategy(session, ZONE_ROWS);
-            let mut file = tokio::fs::File::create(path).await?;
-            session
-                .write_options()
-                .disable_editions()
-                .with_strategy(strategy)
-                .write(&mut file, stream)
-                .await?;
+            lsm::write_run(session, path, zone_chunks).await?;
         }
     }
 
