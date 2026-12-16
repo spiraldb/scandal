@@ -544,7 +544,9 @@ impl ScanProgram {
         let full_count = if full_cols.is_all() {
             usize::MAX
         } else {
-            full_cols.indices().map_or(usize::MAX, <[FieldOrdinal]>::len)
+            full_cols
+                .indices()
+                .map_or(usize::MAX, <[FieldOrdinal]>::len)
         };
         let mut branches = Vec::with_capacity(raw_branches.len());
         let mut has_strictly_fewer = false;

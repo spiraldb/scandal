@@ -509,7 +509,10 @@ impl BoundFilterInputs {
                     exec_ctx,
                 )?;
                 let bool_arr = val_arr.execute::<BoolArray>(exec_ctx)?;
-                Some((active_rows.clone(), Validity::from(bool_arr.to_bit_buffer())))
+                Some((
+                    active_rows.clone(),
+                    Validity::from(bool_arr.to_bit_buffer()),
+                ))
             }
             None => None,
         };

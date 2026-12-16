@@ -224,12 +224,10 @@ pub(super) fn decode_morsel(
             if !snapshot.bindings.program.cse_exprs.is_empty()
                 && let Some(sa) = decoded.as_opt::<vortex_array::arrays::Struct>()
             {
-                use vortex_array::arrays::struct_::StructArrayExt;
-                use vortex_expr::traversal::{NodeExt, Transformed};
                 let mut extra_names: Vec<vortex_array::dtype::FieldName> = Vec::new();
                 let mut extra_fields: Vec<ArrayRef> = Vec::new();
-                let mut unbound_proj = proj_expr.expr().clone();
-                for (cse_idx, cse_expr) in snapshot.bindings.program.cse_exprs.iter().enumerate() {
+                let mut replacements: Vec<(usize, vortex_array::dtype::FieldName)> = Vec::new();
+                for (cse_idx, _) in snapshot.bindings.program.cse_exprs.iter().enumerate() {
                     if let Some(cached_arr) = execution
                         .decode_cache
                         .col_cache
@@ -237,38 +235,50 @@ pub(super) fn decode_morsel(
                     {
                         let cse_name: vortex_array::dtype::FieldName =
                             format!("__cse_{cse_idx}").into();
-                        let replacement = crate::plan::get_item(
-                            cse_name.clone(),
-                            crate::plan::root(),
-                        );
-                        if let Ok(rewritten) = unbound_proj.clone().transform_up(|node| {
-                            if &node == cse_expr.expr() {
-                                Ok(Transformed::yes(replacement.clone()))
-                            } else {
-                                Ok(Transformed::no(node))
-                            }
-                        }) {
-                            unbound_proj = rewritten.into_inner();
-                            extra_names.push(cse_name);
-                            extra_fields.push(cached_arr);
-                        }
+                        extra_names.push(cse_name.clone());
+                        extra_fields.push(cached_arr);
+                        replacements.push((cse_idx, cse_name));
                     }
                 }
-                if !extra_fields.is_empty() {
-                    let mut names: Vec<_> = sa.names().iter().cloned().collect();
+                if !extra_fields.is_empty()
+                    && let Ok(names_vec) = Ok::<_, vortex_error::VortexError>(
+                        sa.names().iter().cloned().collect::<Vec<_>>(),
+                    )
+                {
+                    let mut names = names_vec;
                     let mut fields: Vec<_> = sa.unmasked_fields().to_vec();
                     names.extend(extra_names);
                     fields.extend(extra_fields);
-                    if let Ok(extended) = vortex_array::arrays::StructArray::try_new(
-                        names.into(),
-                        fields,
-                        decoded.len(),
-                        sa.validity()?,
-                    ) {
+                    if let Ok(validity) = sa.validity()
+                        && let Ok(extended) = vortex_array::arrays::StructArray::try_new(
+                            names.into(),
+                            fields,
+                            decoded.len(),
+                            validity,
+                        )
+                    {
                         let extended_arr = extended.into_array();
-                        if let Ok(rebound) = unbound_proj.bind(extended_arr.dtype()) {
+                        let new_root = vortex_array::expr::BoundExpression::new_root(
+                            extended_arr.dtype().clone(),
+                        );
+                        if let Ok(rewritten) = proj_expr.clone().transform_up(|node| {
+                            for (cse_idx, cse_name) in &replacements {
+                                if &node == &snapshot.bindings.program.cse_exprs[*cse_idx] {
+                                    let rep = crate::plan::get_item(
+                                        cse_name.clone(),
+                                        crate::plan::root(),
+                                    )
+                                    .bind(extended_arr.dtype())?;
+                                    return Ok(Transformed::yes(rep));
+                                }
+                            }
+                            if node.is_root() {
+                                return Ok(Transformed::yes(new_root.clone()));
+                            }
+                            Ok(Transformed::no(node))
+                        }) {
                             decoded = extended_arr;
-                            proj_expr = rebound;
+                            proj_expr = rewritten.into_inner();
                         }
                     }
                 }

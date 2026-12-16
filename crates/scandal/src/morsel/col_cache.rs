@@ -482,4 +482,32 @@ mod tests {
         assert!(cache.is_empty());
         Ok(())
     }
+
+    #[test]
+    fn expr_cache_insert_narrow_and_clear() -> VortexResult<()> {
+        let mut cache = ColumnCache::new();
+        let rows = RowSet::from_range(0..4);
+        let arr = PrimitiveArray::from_iter([10_i32, 20, 30, 40]).into_array();
+        cache.insert_expr(0, rows.clone(), arr);
+        assert!(!cache.is_empty());
+
+        let exact = cache.get_expr(0, &rows);
+        assert!(exact.is_some());
+
+        let subset = RowSet::from_iter([1_u64, 3]);
+        let narrowed = cache.get_expr(0, &subset);
+        assert!(narrowed.is_some());
+        if let Some(arr) = narrowed {
+            let mut ctx = ExecutionCtx::new(EvidenceEvaluator::default_session().clone());
+            assert_eq!(
+                arr.execute::<PrimitiveArray>(&mut ctx)?.as_slice::<i32>(),
+                &[20, 40]
+            );
+        }
+
+        cache.clear();
+        assert!(cache.get_expr(0, &rows).is_none());
+        assert!(cache.is_empty());
+        Ok(())
+    }
 }
