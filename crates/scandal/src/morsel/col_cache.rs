@@ -42,6 +42,7 @@ pub struct ColumnCache {
     entries: Vec<SmallVec<[CacheEntry; 1]>>,
     sparse: FxHashMap<SlotId, SmallVec<[CacheEntry; 1]>>,
     shared: FxHashMap<u64, Vec<(RowSet, ArrayRef)>>,
+    expr_cache: FxHashMap<usize, (RowSet, ArrayRef)>,
 }
 
 impl ColumnCache {
@@ -54,7 +55,27 @@ impl ColumnCache {
     /// Returns `true` if the cache contains no column or shared entries.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.buckets().all(|(_, bucket)| bucket.is_empty()) && self.shared.is_empty()
+        self.buckets().all(|(_, bucket)| bucket.is_empty())
+            && self.shared.is_empty()
+            && self.expr_cache.is_empty()
+    }
+
+    /// Caches an evaluated CSE subexpression array aligned to `rows`.
+    pub fn insert_expr(&mut self, cse_idx: usize, rows: RowSet, array: ArrayRef) {
+        self.expr_cache.insert(cse_idx, (rows, array));
+    }
+
+    /// Returns a cached CSE subexpression array narrowed to `target_rows`, if available.
+    pub fn get_expr(&self, cse_idx: usize, target_rows: &RowSet) -> Option<ArrayRef> {
+        let (cached_rows, arr) = self.expr_cache.get(&cse_idx)?;
+        if cached_rows == target_rows {
+            return Some(arr.clone());
+        }
+        if target_rows.is_subset_of(cached_rows) {
+            let mask = cached_rows.relative_mask(target_rows);
+            return arr.filter(mask).ok();
+        }
+        None
     }
 
     #[inline]

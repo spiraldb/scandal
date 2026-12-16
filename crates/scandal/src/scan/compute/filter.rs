@@ -152,6 +152,84 @@ pub(crate) fn cache_remaining_filter_cols(
 }
 
 #[expect(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
+pub(crate) fn eval_branch_mask(
+    eval: &vortex_array::expr::BoundExpression,
+    sub_struct_expr: Option<&crate::compile::stats_expr::CompiledSubStructExpr>,
+    cols: &[(FieldOrdinal, ArrayRef)],
+    len: usize,
+    root_dtype: &DType,
+    root_validity: Option<Validity>,
+    is_struct_root: bool,
+    exec_ctx: &mut ExecutionCtx,
+) -> VortexResult<Mask> {
+    if len == 0 {
+        return Ok(Mask::new_false(0));
+    }
+    let has_non_trivial_root_validity = matches!(
+        &root_validity,
+        Some(Validity::Array(_) | Validity::AllInvalid)
+    );
+    if cols.is_empty() && !(is_struct_root && has_non_trivial_root_validity) {
+        let dummy = ConstantArray::new(Scalar::null(DType::Null), len).into_array();
+        return dummy
+            .apply_bound(eval)?
+            .execute::<BoolArray>(exec_ctx)?
+            .to_mask_fill_null_false(exec_ctx);
+    }
+    if !is_struct_root {
+        return apply_bound_rebound(cols[0].1.clone(), eval)?
+            .execute::<BoolArray>(exec_ctx)?
+            .to_mask_fill_null_false(exec_ctx);
+    }
+    if !has_non_trivial_root_validity
+        && let Some(sub) = sub_struct_expr
+        && sub.field_ids.len() == cols.len()
+        && let Some(DType::Struct(full_fields, _)) = Some(root_dtype)
+    {
+        let mut ordered = Vec::with_capacity(sub.field_ids.len());
+        let mut ok = true;
+        for &fid in &sub.field_ids {
+            if let Some((_, arr)) = cols.iter().find(|(id, _)| *id == fid) {
+                let name = full_fields.field_name(fid.0).cloned().unwrap_or_default();
+                ordered.push((name, arr.clone()));
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            let names: FieldNames = ordered.iter().map(|(n, _)| n.clone()).collect();
+            let fields: Vec<ArrayRef> = ordered.into_iter().map(|(_, a)| a).collect();
+            let sub_struct = StructArray::try_new(names, fields, len, Validity::NonNullable)?;
+            return sub_struct
+                .into_array()
+                .apply_bound(&sub.eval)?
+                .execute::<BoolArray>(exec_ctx)?
+                .to_mask_fill_null_false(exec_ctx);
+        }
+    }
+    let DType::Struct(fields_dtype, _) = root_dtype else {
+        return apply_bound_rebound(cols[0].1.clone(), eval)?
+            .execute::<BoolArray>(exec_ctx)?
+            .to_mask_fill_null_false(exec_ctx);
+    };
+    let mut names = Vec::with_capacity(cols.len());
+    let mut arrays = Vec::with_capacity(cols.len());
+    for (id, arr) in cols {
+        if let Some(name) = fields_dtype.field_name(id.0) {
+            names.push(name.clone());
+            arrays.push(arr.clone());
+        }
+    }
+    let validity = root_validity.unwrap_or(Validity::NonNullable);
+    let sub_struct = StructArray::try_new(names.into(), arrays, len, validity)?.into_array();
+    apply_bound_rebound(sub_struct, eval)?
+        .execute::<BoolArray>(exec_ctx)?
+        .to_mask_fill_null_false(exec_ctx)
+}
+
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn eval_conjunct_mask(
     conjunct: &CompiledConjunct,
     static_values: Option<&CanonicalSlots>,

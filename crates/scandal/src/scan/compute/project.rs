@@ -219,7 +219,57 @@ pub(super) fn decode_morsel(
     }
 
     match snapshot.bindings.program.emit().clone() {
-        Emit::Project(proj_expr) => {
+        Emit::Project(mut proj_expr) => {
+            let mut decoded = decoded;
+            if !snapshot.bindings.program.cse_exprs.is_empty()
+                && let Some(sa) = decoded.as_opt::<vortex_array::arrays::Struct>()
+            {
+                use vortex_array::arrays::struct_::StructArrayExt;
+                use vortex_expr::transform::NodeExt;
+                let mut extra_names: Vec<vortex_array::dtype::FieldName> = Vec::new();
+                let mut extra_fields: Vec<ArrayRef> = Vec::new();
+                for (cse_idx, cse_expr) in snapshot.bindings.program.cse_exprs.iter().enumerate() {
+                    if let Some(cached_arr) = execution
+                        .decode_cache
+                        .col_cache
+                        .get_expr(cse_idx, &live_rows)
+                    {
+                        let cse_name: vortex_array::dtype::FieldName =
+                            format!("__cse_{cse_idx}").into();
+                        let replacement = vortex_array::expr::get_item(
+                            cse_name.clone(),
+                            vortex_array::expr::root(),
+                        );
+                        if let Ok(rewritten) = proj_expr.clone().transform_up(|node| {
+                            if &node == cse_expr {
+                                Ok(vortex_expr::traversal::Transformed::yes(
+                                    replacement.clone(),
+                                ))
+                            } else {
+                                Ok(vortex_expr::traversal::Transformed::no(node))
+                            }
+                        }) {
+                            proj_expr = rewritten.into_inner();
+                            extra_names.push(cse_name);
+                            extra_fields.push(cached_arr);
+                        }
+                    }
+                }
+                if !extra_fields.is_empty() {
+                    let mut names: Vec<_> = sa.names().iter().cloned().collect();
+                    let mut fields: Vec<_> = sa.unmasked_fields().to_vec();
+                    names.extend(extra_names);
+                    fields.extend(extra_fields);
+                    if let Ok(extended) = vortex_array::arrays::StructArray::try_new(
+                        names.into(),
+                        fields,
+                        decoded.len(),
+                        sa.validity().clone(),
+                    ) {
+                        decoded = extended.into_array();
+                    }
+                }
+            }
             let arr = if is_direct_projection(&proj_expr, decoded.dtype()) {
                 decoded
             } else if expr_contains_row_idx(&proj_expr) {
