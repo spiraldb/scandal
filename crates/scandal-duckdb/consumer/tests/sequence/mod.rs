@@ -4,7 +4,7 @@ use futures::future::BoxFuture;
 use scandal::RowDomain;
 use scandal::format::{ExpansionRequest, FileFormat};
 use scandal::io::{ByteRead, ObjectSpec, ReadTarget};
-use scandal::plan::{FieldMask, FieldMaskOps, FieldSource, IoCx, LazyNode, Plan, RowIdLeaf};
+use scandal::plan::{FieldMask, FieldMaskOps, FieldSource, IoContext, LazyNode, Plan, RowIdLeaf};
 use std::sync::Arc;
 use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
 use vortex_error::{VortexResult, vortex_err};
@@ -23,7 +23,7 @@ impl FileFormat for SequenceFormat {
     fn open<'a>(
         &'a self,
         object: &'a ObjectSpec,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>> {
         Box::pin(async move {
             let target = ReadTarget::new(io.bind_object(object)?, ByteRead::range(0, 1));
@@ -76,7 +76,7 @@ impl LazyNode for Sequence {
     fn expand<'a>(
         &'a self,
         _: &'a ExpansionRequest,
-        _: &'a mut IoCx<'_>,
+        _: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         Box::pin(async move {
             assert_ne!(self.seed, u64::MAX, "scan failed");

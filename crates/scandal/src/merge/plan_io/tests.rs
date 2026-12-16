@@ -8,7 +8,7 @@ use vortex_error::{VortexResult, vortex_ensure};
 use crate::morsel::{CanonicalSlots, ColumnCache};
 use crate::plan::ListMapping;
 use crate::plan::combinators::ConstantLeaf;
-use crate::plan::{ColMask, DecodeCx, IoRequest, LeafNode, Plan, ReadBuffers, RowSet};
+use crate::plan::{ColumnSelection, DecodeContext, IoRequest, LeafNode, Plan, ReadBuffers, RowSet};
 
 use super::MergePlanIo;
 
@@ -45,7 +45,7 @@ impl LeafNode for RequestedRows {
         &self,
         rows: &RowSet,
         bufs: &ReadBuffers,
-        cx: &mut DecodeCx<'_>,
+        cx: &mut DecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         vortex_ensure!(
             self.requested
@@ -68,7 +68,13 @@ fn sparse_winners_fetch_every_offset_and_validity_row_used_by_list_decode() -> V
         validity: Some(RequestedRows::plan(Scalar::from(true), 5)),
     };
     let winners = RowSet::from_indices(vec![1, 3]).unwrap();
-    MergePlanIo::collect_plan_reads(&list, &winners, &ColMask::all(), true, &mut Vec::new())?;
+    MergePlanIo::collect_plan_reads(
+        &list,
+        &winners,
+        &ColumnSelection::all(),
+        true,
+        &mut Vec::new(),
+    )?;
     let mut chunks = Vec::new();
     MergePlanIo::decode_scalar_col_chunks(
         &list,

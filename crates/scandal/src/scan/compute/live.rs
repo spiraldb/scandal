@@ -3,16 +3,16 @@
 
 use vortex_array::dtype::{DType, FieldPath};
 
-use super::{col_mask_contains_path, subset_positional_mask};
+use super::{selection_contains_path, subset_positional_mask};
 use crate::compile::ScanProgram;
 use crate::compile::program::ResidualConjuncts;
 use crate::morsel::ColumnCache;
-use crate::plan::{ColMask, FieldId, Plan, RowSet, SlotId};
+use crate::plan::{ColumnSelection, FieldOrdinal, Plan, RowSet, SlotId};
 use crate::scan::planner::Selection;
 
 pub(in crate::scan) struct LiveInputs<'a> {
     program: &'a ScanProgram,
-    payload: &'a ColMask,
+    payload: &'a ColumnSelection,
     residuals: ResidualConjuncts<'a>,
     committing: Option<usize>,
     dtype: &'a DType,
@@ -22,7 +22,7 @@ pub(in crate::scan) struct LiveInputs<'a> {
 impl<'a> LiveInputs<'a> {
     pub(in crate::scan) fn new(
         program: &'a ScanProgram,
-        payload: &'a ColMask,
+        payload: &'a ColumnSelection,
         residuals: ResidualConjuncts<'a>,
         committing: Option<usize>,
         plan: &'a Plan,
@@ -41,7 +41,7 @@ impl<'a> LiveInputs<'a> {
         Some(idx) != self.committing && !self.residuals.covers(idx)
     }
 
-    pub(in crate::scan) fn field(&self, id: FieldId) -> bool {
+    pub(in crate::scan) fn field(&self, id: FieldOrdinal) -> bool {
         // A terminal caches the complete root in one synthetic slot,
         // even if its logical schema is a struct with many fields.
         if self.packed {
@@ -53,10 +53,10 @@ impl<'a> LiveInputs<'a> {
                     .enumerate()
                     .any(|(idx, c)| self.outstanding(idx) && !c.filter_cols.is_empty());
         }
-        self.payload.contains_in_dtype(id, self.dtype) || self.filter_field(id)
+        self.payload.contains_field(id, self.dtype) || self.filter_field(id)
     }
 
-    fn filter_field(&self, id: FieldId) -> bool {
+    fn filter_field(&self, id: FieldOrdinal) -> bool {
         if let Some(users) = self.program.field_consumers(id) {
             // Start after the committing consumer in the common compiled
             // order. Earlier users can still owe work after a declined hook
@@ -69,12 +69,14 @@ impl<'a> LiveInputs<'a> {
                 .chain(&users[..start])
                 .any(|&idx| self.outstanding(idx));
         }
-        self.program.conjuncts.iter().enumerate().any(|(idx, c)| {
-            self.outstanding(idx) && c.filter_cols.contains_in_dtype(id, self.dtype)
-        })
+        self.program
+            .conjuncts
+            .iter()
+            .enumerate()
+            .any(|(idx, c)| self.outstanding(idx) && c.filter_cols.contains_field(id, self.dtype))
     }
 
-    pub(in crate::scan) fn filter_path(&self, top: FieldId, path: &FieldPath) -> bool {
+    pub(in crate::scan) fn filter_path(&self, top: FieldOrdinal, path: &FieldPath) -> bool {
         if !self.packed && path.parts().len() == 1 && matches!(self.dtype, DType::Struct(..)) {
             return self.filter_field(top);
         }
@@ -83,7 +85,7 @@ impl<'a> LiveInputs<'a> {
 
     fn nested_filter(&self, path: &FieldPath) -> bool {
         self.program.conjuncts.iter().enumerate().any(|(idx, c)| {
-            self.outstanding(idx) && col_mask_contains_path(&c.filter_cols, path, self.dtype)
+            self.outstanding(idx) && selection_contains_path(&c.filter_cols, path, self.dtype)
         })
     }
 
@@ -109,7 +111,7 @@ impl<'a> LiveInputs<'a> {
             Some(id) => self.field(id),
             None => {
                 let path = &self.program.slots[slot.0];
-                col_mask_contains_path(self.payload, path, self.dtype) || self.nested_filter(path)
+                selection_contains_path(self.payload, path, self.dtype) || self.nested_filter(path)
             }
         }
     }
@@ -139,7 +141,7 @@ mod tests {
             not_eq(col("y"), lit(7_i64)),
         )
         .bind(&dtype)?;
-        let payload = ColMask::from_indices(vec![FieldId(2)]);
+        let payload = ColumnSelection::from_indices(vec![FieldOrdinal(2)]);
         let program = ScanProgram::compile(&dtype, Some(filter), payload.clone())?;
         assert_eq!(program.conjuncts.len(), 3);
         // Independent remaining-use counts, updated on transitions in
@@ -170,7 +172,10 @@ mod tests {
                     dtype: &dtype,
                     packed: false,
                 };
-                assert!(before.field(FieldId(3)), "declined first use is still owed");
+                assert!(
+                    before.field(FieldOrdinal(3)),
+                    "declined first use is still owed"
+                );
             }
             proofs[idx] = proof;
             versions[idx] = generation;
@@ -191,22 +196,22 @@ mod tests {
                     residuals: program.residuals(&proofs).snapshot(&versions),
                     ..live
                 }
-                .slot(program.slot_for_field_id(FieldId(0)))
+                .slot(program.slot_for_field_ordinal(FieldOrdinal(0)))
             );
             for (i, count) in remaining.iter().enumerate() {
-                let id = FieldId(i);
+                let id = FieldOrdinal(i);
                 let direct = program
                     .conjuncts
                     .iter()
                     .enumerate()
                     .filter(|(j, c)| {
                         !proofs[*j].covers_at(|| versions[*j])
-                            && c.filter_cols.contains_in_dtype(id, &dtype)
+                            && c.filter_cols.contains_field(id, &dtype)
                     })
                     .count();
                 assert_eq!(direct, *count as usize);
                 assert_eq!(
-                    live.slot(program.slot_for_field_id(id)),
+                    live.slot(program.slot_for_field_ordinal(id)),
                     i == 2 || direct > 0
                 );
             }
@@ -228,9 +233,12 @@ mod tests {
         let a = FieldPath::from_name("a");
         let x = a.clone().push("x");
         let y = a.push("y");
-        let payload = ColMask::from_paths([x.clone()]);
-        let program =
-            ScanProgram::compile(&dtype, None, ColMask::from_paths([x.clone(), y.clone()]))?;
+        let payload = ColumnSelection::from_paths([x.clone()]);
+        let program = ScanProgram::compile(
+            &dtype,
+            None,
+            ColumnSelection::from_paths([x.clone(), y.clone()]),
+        )?;
         let live = LiveInputs {
             program: &program,
             payload: &payload,
@@ -239,7 +247,7 @@ mod tests {
             dtype: &dtype,
             packed: false,
         };
-        assert!(live.slot(program.slot_for_field_id(FieldId(0))));
+        assert!(live.slot(program.slot_for_field_ordinal(FieldOrdinal(0))));
         assert!(live.slot(program.slot_for_path(&x).expect("x")));
         assert!(!live.slot(program.slot_for_path(&y).expect("y")));
         Ok(())

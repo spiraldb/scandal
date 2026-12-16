@@ -14,7 +14,8 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use crate::kernel::{ProbeKey, SortOrder, ZoneKeySpan};
 use crate::morsel::{CanonicalSlots, ColumnCache};
 use crate::plan::{
-    ColMask, DecodeCx, FieldId, FieldMask, IoRequest, Plan, PreloadedDeletes, ReadBuffers, RowSet,
+    ColumnSelection, DecodeContext, FieldMask, FieldOrdinal, IoRequest, Plan, PreloadedDeletes,
+    ReadBuffers, RowSet,
 };
 
 /// `Plan` inspection, `IoRequest` collection, and direct leaf-chunk decoding for `Merge`.
@@ -76,7 +77,7 @@ impl MergePlanIo {
     pub(crate) fn collect_plan_reads(
         plan: &Plan,
         rows: &RowSet,
-        cols: &ColMask,
+        cols: &ColumnSelection,
         include_struct_validity: bool,
         out: &mut Vec<IoRequest>,
     ) -> VortexResult<()> {
@@ -92,7 +93,7 @@ impl MergePlanIo {
                 Self::collect_plan_reads(data, rows, cols, include_struct_validity, out)?;
             }
             Plan::Struct { fields, .. } => {
-                let all = ColMask::all();
+                let all = ColumnSelection::all();
                 if include_struct_validity && let Some(val_plan) = fields.validity()? {
                     Self::collect_plan_reads(&val_plan, rows, &all, true, out)?;
                 }
@@ -115,7 +116,7 @@ impl MergePlanIo {
             } => {
                 // decode_scalar_col_chunks constructs the full list before
                 // filtering winners. Its buffers must cover that same domain.
-                let all = ColMask::all();
+                let all = ColumnSelection::all();
                 for column in mapping.columns() {
                     let rows = RowSet::from_range(0..Self::physical_count(column)?);
                     Self::collect_plan_reads(column, &rows, &all, true, out)?;
@@ -152,8 +153,8 @@ impl MergePlanIo {
     pub(crate) fn decode_projected_col_chunks(
         plan: &Plan,
         rows: &RowSet,
-        proj_fids: &[FieldId],
-        col_mask: &ColMask,
+        proj_fids: &[FieldOrdinal],
+        column_selection: &ColumnSelection,
         bufs: &ReadBuffers,
         canonical_slots: &CanonicalSlots,
         col_cache: &mut ColumnCache,
@@ -183,14 +184,14 @@ impl MergePlanIo {
                 data,
                 rows,
                 proj_fids,
-                col_mask,
+                column_selection,
                 bufs,
                 canonical_slots,
                 col_cache,
                 out_cols,
             ),
             Plan::Struct { fields, .. } => {
-                let masks = col_mask.to_field_masks(fields.dtype());
+                let masks = column_selection.to_field_masks(fields.dtype());
                 let projected = fields.field_plans(&masks)?;
                 for (idx, child) in projected {
                     if let Some(pos) = proj_fids.iter().position(|f| f.0 == idx) {
@@ -216,7 +217,7 @@ impl MergePlanIo {
                         &child,
                         &part.local_rows,
                         proj_fids,
-                        col_mask,
+                        column_selection,
                         bufs,
                         canonical_slots,
                         col_cache,
@@ -273,7 +274,7 @@ impl MergePlanIo {
         }
         match plan {
             Plan::Leaf(leaf) => {
-                let mut cx = DecodeCx::new(canonical_slots, col_cache);
+                let mut cx = DecodeContext::new(canonical_slots, col_cache);
                 out_chunks.push(leaf.decode(rows, bufs, &mut cx)?);
                 Ok(())
             }

@@ -32,7 +32,7 @@ impl LeafNode for Pages {
         &self,
         rows: &RowSet,
         _: &ReadBuffers,
-        _: &mut DecodeCx<'_>,
+        _: &mut DecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         self.values
             .take(PrimitiveArray::from_iter(rows.to_runs_vec().into_iter().flatten()).into_array())
@@ -218,7 +218,7 @@ fn declined_async_leaf_hook_keeps_only_the_outstanding_filter_and_payload() -> V
     let request = ScanRequest::project_columns(
         &dtype,
         Some(pred.clone()),
-        ColMask::from_indices(vec![FieldId(2)]),
+        ColumnSelection::from_indices(vec![FieldOrdinal(2)]),
     )?;
     let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
     let scan = Scan::open_with_scheduler(
@@ -300,7 +300,7 @@ fn siblings_on_the_same_field_do_not_force_a_fully_proven_page() -> VortexResult
     let request = ScanRequest::project_columns(
         &dtype,
         Some(filter),
-        ColMask::from_indices(vec![FieldId(1)]),
+        ColumnSelection::from_indices(vec![FieldOrdinal(1)]),
     )?;
     let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
     let scan =

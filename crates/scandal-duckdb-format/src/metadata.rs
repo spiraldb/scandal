@@ -2,7 +2,7 @@
 //! parsed segment descriptors, never execution-funded raw fills.
 use bytes::Bytes;
 use scandal::io::{ByteRead, FetchPriority, ObjectId, ReadTarget};
-use scandal::plan::IoCx;
+use scandal::plan::IoContext;
 use std::sync::Arc;
 use vortex_array::buffer::BufferHandle;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
@@ -11,7 +11,7 @@ use crate::catalog::DuckDbTableMeta;
 use crate::deser::{MetaReadError, MetadataBlockStore};
 use crate::header::{DEFAULT_BLOCK_HEADER_SIZE, DuckDbChecksum, DuckDbFileHeader};
 
-pub(crate) fn metered(io: &IoCx<'_>) -> bool {
+pub(crate) fn metered(io: &IoContext<'_>) -> bool {
     io.scheduler()
         .budget()
         .is_some_and(|b| b.reserves_host_io())
@@ -82,7 +82,7 @@ impl Block {
         blocks: Vec<Self>,
         object: ObjectId,
         store: &MetadataBlockStore,
-        io: &mut IoCx<'_>,
+        io: &mut IoContext<'_>,
     ) -> VortexResult<()> {
         debug_assert!(!blocks.is_empty());
         let batch = io.submit_fetch(
@@ -116,7 +116,7 @@ impl DuckDbTableMeta {
         object: ObjectId,
         row_group: usize,
         columns: Arc<[usize]>,
-        io: &mut IoCx<'_>,
+        io: &mut IoContext<'_>,
     ) -> VortexResult<()> {
         if columns.is_empty() {
             return Ok(());

@@ -8,7 +8,7 @@ use vortex_error::{VortexResult, vortex_err};
 
 use super::{ExpansionRequest, OpenPredicates};
 use crate::compile::ScanMasks;
-use crate::plan::{ColMask, FieldId, IoCx, LazyNode, Plan, SchemaProjection};
+use crate::plan::{ColumnSelection, FieldOrdinal, IoContext, LazyNode, Plan, SchemaProjection};
 
 impl ExpansionRequest {
     pub(crate) fn validate_delete_support(&self, file: &dyn LazyNode) -> VortexResult<()> {
@@ -25,7 +25,7 @@ impl ExpansionRequest {
     pub(crate) async fn expand_checked(
         &self,
         node: &dyn LazyNode,
-        io: &mut IoCx<'_>,
+        io: &mut IoContext<'_>,
     ) -> VortexResult<Arc<Plan>> {
         let plan = node.expand(self, io).await?;
         if !plan.is_proven_empty() && !self.accepts_expansion(node.dtype(), plan.dtype()) {
@@ -65,7 +65,7 @@ impl ExpansionRequest {
             .all(|(i, (before, after))| {
                 before == after
                     || (matches!(after, DType::Null)
-                        && !columns.contains_in_dtype(FieldId(i), declared))
+                        && !columns.contains_field(FieldOrdinal(i), declared))
             })
     }
 
@@ -76,7 +76,7 @@ impl ExpansionRequest {
         &self,
         table: &DType,
         file: &Arc<dyn LazyNode>,
-        io: &mut IoCx<'_>,
+        io: &mut IoContext<'_>,
     ) -> VortexResult<Arc<Plan>> {
         self.validate_delete_support(file.as_ref())?;
         let Some(projection) = SchemaProjection::try_new(table, file.dtype())? else {
@@ -94,7 +94,7 @@ impl ExpansionRequest {
         &self,
         file: &Arc<dyn LazyNode>,
         projection: &Arc<SchemaProjection>,
-        io: &mut IoCx<'_>,
+        io: &mut IoContext<'_>,
     ) -> VortexResult<Arc<Plan>> {
         let request = self.physical_request(projection.table_dtype(), file.dtype(), projection)?;
         let plan = file.expand(&request, io).await?;
@@ -104,9 +104,9 @@ impl ExpansionRequest {
     /// The columns this subtree needs, resolved against the file. Table
     /// ordinals may be unrelated to the column order in a particular footer.
     #[must_use]
-    pub fn physical_columns(&self) -> ColMask {
+    pub fn physical_columns(&self) -> ColumnSelection {
         match &self.demand {
-            Some(demand) => ScanMasks::masks_to_col_mask(
+            Some(demand) => ScanMasks::masks_to_column_selection(
                 demand.field_masks(),
                 self.request.table_dtype.as_ref(),
             ),
@@ -123,7 +123,7 @@ impl ExpansionRequest {
         let demand = self.demand_for(table);
         let mut child = self.clone();
         child.require_exact_schema = true;
-        let ids = |columns: &mut Vec<FieldId>| {
+        let ids = |columns: &mut Vec<FieldOrdinal>| {
             *columns = columns
                 .iter()
                 .filter_map(|&id| projection.physical_column(id))
@@ -172,7 +172,8 @@ mod tests {
     use crate::format::{ScanHints, ScanRequirements};
     use crate::operator::scan::ScanRequest;
     use crate::plan::{
-        ColMask, CompareOperator, FieldId, PredicateId, SchemaProjection, col, dynamic, lit, lt,
+        ColumnSelection, CompareOperator, FieldOrdinal, PredicateId, SchemaProjection, col,
+        dynamic, lit, lt,
     };
     use std::sync::Arc;
     use std::sync::atomic::{AtomicI64, Ordering};
@@ -193,9 +194,12 @@ mod tests {
         let table = schema(["a", "b"]);
         let file = schema(["b", "a"]);
         let projection = SchemaProjection::try_new(&table, &file)?.unwrap();
-        let narrow =
-            ScanRequest::project_columns(&table, None, ColMask::from_indices(vec![FieldId(0)]))?
-                .for_expansion(EvidenceEvaluator::default_session());
+        let narrow = ScanRequest::project_columns(
+            &table,
+            None,
+            ColumnSelection::from_indices(vec![FieldOrdinal(0)]),
+        )?
+        .for_expansion(EvidenceEvaluator::default_session());
         let omitted =
             |names, types| DType::Struct(StructFields::new(names, types), Nullability::NonNullable);
         assert!(narrow.accepts_expansion(
@@ -228,11 +232,11 @@ mod tests {
             .unwrap();
         let request = ScanRequest::from_program(program)
             .with_requirements(ScanRequirements {
-                dynamic_zone_cols: vec![FieldId(1)],
+                dynamic_zone_cols: vec![FieldOrdinal(1)],
                 ..ScanRequirements::default()
             })
             .with_hints(ScanHints {
-                dict_cols: vec![FieldId(1)],
+                dict_cols: vec![FieldOrdinal(1)],
                 ..ScanHints::default()
             });
         let session = EvidenceEvaluator::default_session();
@@ -243,8 +247,8 @@ mod tests {
             (&request.for_expansion(session), 5_i64),
         ] {
             let child = source.physical_request(&table, &file, &projection)?;
-            assert_eq!(child.requirements().dynamic_zone_cols, [FieldId(0)]);
-            assert_eq!(child.hints().dict_cols, [FieldId(0)]);
+            assert_eq!(child.requirements().dynamic_zone_cols, [FieldOrdinal(0)]);
+            assert_eq!(child.hints().dict_cols, [FieldOrdinal(0)]);
             let demand = child.demand_for(&file);
             let expected = lt(col("b"), lit(threshold)).bind(&file)?;
             assert_eq!(
@@ -293,7 +297,7 @@ mod tests {
         let program = ScanProgram::compile(
             &table,
             Some(and(fixed, live)),
-            ColMask::from_indices(vec![FieldId(1)]),
+            ColumnSelection::from_indices(vec![FieldOrdinal(1)]),
         )?;
         assert!(program.dyn_updates()[1].is_some());
         let expansion = ScanRequest::from_program(Arc::new(program))
@@ -308,9 +312,9 @@ mod tests {
             lt(col("b"), lit(20_i64)).bind(&file)?
         );
         let columns = child.physical_columns();
-        assert!(!columns.contains_in_dtype(FieldId(0), &file));
-        assert!(columns.contains_in_dtype(FieldId(1), &file));
-        assert!(columns.contains_in_dtype(FieldId(2), &file));
+        assert!(!columns.contains_field(FieldOrdinal(0), &file));
+        assert!(columns.contains_field(FieldOrdinal(1), &file));
+        assert!(columns.contains_field(FieldOrdinal(2), &file));
         Ok(())
     }
 }

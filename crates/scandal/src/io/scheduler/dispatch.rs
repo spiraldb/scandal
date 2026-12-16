@@ -1,15 +1,17 @@
 //! Physical read formation (`IoScheduler::take_reads`), budget reservation, and coalescing fallback.
 
-use crate::sync::CallbackPanicGuard;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use vortex_error::vortex_err;
+use vortex_error::{VortexError, vortex_err};
 
+use crate::budget::SegmentBudget;
+use crate::io::read_batch::BatchSink;
 use crate::io::session::SessionId;
 use crate::io::types::{DispatchPriority, PhysicalRead};
+use crate::sync::{CallbackPanicGuard, Waiter};
 
-use self::offer::{ReadFunding, ReadOffer};
+use self::offer::{ReadFunding, ReadOffer, RequiredSubscriber};
 use super::demand::{DemandEntryState, DemandKey, StripeDemand};
 use super::{IoScheduler, PendingNotifications};
 
@@ -176,36 +178,18 @@ impl IoScheduler {
                         attempted.take(),
                     );
                     drop(stripe_demand);
-                    let mut decision = if retry && required.is_none() {
-                        ReadFunding::Wait
+                    let (mut decision, protected) = if retry && required.is_none() {
+                        (ReadFunding::Wait, None)
                     } else {
-                        offer.try_fund(budget)
+                        offer.fund_outside_stripe(
+                            self,
+                            budget,
+                            session_filter,
+                            required.as_ref().map(|(_, subscriber)| subscriber),
+                            memory.as_ref(),
+                            &mut restored,
+                        )
                     };
-                    let mut protected = None;
-                    if matches!(decision, ReadFunding::Denied(_))
-                        && let Some((_, subscriber)) = &required
-                        && offer.seed.key.1.is_host()
-                    {
-                        let driver = subscriber
-                            .pull()
-                            .map(|(batch, wait)| (self, session_filter, batch, wait));
-                        let (released, owner) = budget.reclaim_unclaimed(driver, || {
-                            decision = offer.try_fund(budget);
-                            !matches!(decision, ReadFunding::Denied(_))
-                        });
-                        protected = owner;
-                        // A consumer may have claimed the very last slot,
-                        // or a refund callback may have delivered a new one.
-                        // A stale denial must never outlive either transition.
-                        if matches!(decision, ReadFunding::Denied(_))
-                            && (released
-                                || budget.host_can_release()
-                                || memory.as_ref().is_some_and(|w| w.has_advanced()))
-                        {
-                            decision = ReadFunding::Wait;
-                            restored |= released;
-                        }
-                    }
                     stripe_demand = stripe.stripe_demand.lock();
                     if !offer.valid(&stripe_demand, session_filter) {
                         // A callback changed the dependencies of this offer.
@@ -266,30 +250,19 @@ impl IoScheduler {
                         continue;
                     }
                     ReadFunding::DeclineSpeculation | ReadFunding::Denied(_) => {
-                        let key = offer.seed.key;
                         if let ReadFunding::Denied(error) = funding {
-                            if let Some(index) = refusing {
-                                // Reuse withdrawal to reprice every surviving
-                                // sponsor and retire unsupported passive joins.
-                                offer.seed.restore(&mut stripe_demand);
-                                let mut sponsor = None;
-                                Self::withdraw(
-                                    &mut stripe_demand,
-                                    key,
-                                    &mut rejected.deferred,
-                                    |entry| {
-                                        sponsor = Some(entry.subscribers.remove(index));
-                                        entry.reject_unfunded(&mut rejected.cancelled);
-                                    },
-                                );
-                                rejected.reject(sponsor, Arc::new(error));
-                                restored |= !stripe_demand.seeds.is_empty();
-                            } else if let Some(entry) = stripe_demand.entries.remove(&key) {
-                                stripe_demand.remove_wanted(key);
-                                rejected.reject(entry.subscribers, Arc::new(error));
-                            }
+                            restored |= offer.reject_denied(
+                                &mut stripe_demand,
+                                refusing,
+                                error,
+                                &mut rejected,
+                            );
                         } else {
-                            Self::decline_speculation(&mut stripe_demand, key, &mut rejected);
+                            Self::decline_speculation(
+                                &mut stripe_demand,
+                                offer.seed.key,
+                                &mut rejected,
+                            );
                         }
                         // An error can withdraw the very next candidate.
                         self.reconcile_after_offer(
@@ -368,5 +341,73 @@ impl IoScheduler {
             stripe_demand.entries.remove(&key);
             stripe_demand.remove_wanted(key);
         }
+    }
+}
+
+impl ReadOffer {
+    /// Host accounting and reclamation can reenter the scheduler. Only the
+    /// caller can validate the priced offer after retaking the stripe lock.
+    fn fund_outside_stripe(
+        &mut self,
+        scheduler: &IoScheduler,
+        budget: &SegmentBudget,
+        session: Option<SessionId>,
+        required: Option<&RequiredSubscriber>,
+        memory: Option<&Waiter>,
+        restored: &mut bool,
+    ) -> (ReadFunding, Option<BatchSink>) {
+        let mut decision = self.try_fund(budget);
+        let Some(subscriber) = required else {
+            return (decision, None);
+        };
+        if !matches!(decision, ReadFunding::Denied(_)) || !self.seed.key.1.is_host() {
+            return (decision, None);
+        }
+
+        let driver = subscriber
+            .pull()
+            .map(|(batch, wait)| (scheduler, session, batch, wait));
+        let (released, protected) = budget.reclaim_unclaimed(driver, || {
+            decision = self.try_fund(budget);
+            !matches!(decision, ReadFunding::Denied(_))
+        });
+        // The last slot may have been claimed, or a refund callback may
+        // have delivered a new one. Neither permits a stale denial.
+        if matches!(decision, ReadFunding::Denied(_))
+            && (released || budget.host_can_release() || memory.is_some_and(|w| w.has_advanced()))
+        {
+            decision = ReadFunding::Wait;
+            *restored |= released;
+        }
+        (decision, protected)
+    }
+
+    /// Under the stripe lock, detach the denied sponsor or the whole
+    /// unfunded entry. A surviving seed needs another dispatch opportunity.
+    fn reject_denied(
+        &self,
+        demand: &mut StripeDemand,
+        refusing: Option<usize>,
+        error: VortexError,
+        rejected: &mut PendingNotifications,
+    ) -> bool {
+        let key = self.seed.key;
+        let Some(index) = refusing else {
+            if let Some(entry) = demand.entries.remove(&key) {
+                demand.remove_wanted(key);
+                rejected.reject(entry.subscribers, Arc::new(error));
+            }
+            return false;
+        };
+        // Reuse withdrawal to reprice surviving sponsors and retire
+        // unsupported passive joins.
+        self.seed.restore(demand);
+        let mut sponsor = None;
+        IoScheduler::withdraw(demand, key, &mut rejected.deferred, |entry| {
+            sponsor = Some(entry.subscribers.remove(index));
+            entry.reject_unfunded(&mut rejected.cancelled);
+        });
+        rejected.reject(sponsor, Arc::new(error));
+        !demand.seeds.is_empty()
     }
 }

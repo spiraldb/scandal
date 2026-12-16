@@ -10,7 +10,7 @@ use std::sync::Arc;
 use scandal::format::{FileFormat, ScanHints};
 use scandal::io::ObjectSpec;
 use scandal::operator::scan::ScanRequest;
-use scandal::plan::{ColMask, IoCx, LazyNode, Plan};
+use scandal::plan::{ColumnSelection, IoContext, LazyNode, Plan};
 use vortex::dtype::DType;
 use vortex::error::VortexResult;
 use vortex_session::VortexSession;
@@ -21,9 +21,9 @@ pub async fn expand_request(
     node: &dyn LazyNode,
     session: &VortexSession,
     request: Option<ScanRequest>,
-    projection: ColMask,
+    projection: ColumnSelection,
     hints: ScanHints,
-    io: &mut IoCx<'_>,
+    io: &mut IoContext<'_>,
 ) -> VortexResult<(ScanRequest, Arc<Plan>)> {
     let request = match request {
         Some(request) => request,
@@ -41,7 +41,7 @@ pub async fn open_planned(
     format: &dyn FileFormat,
     object: &ObjectSpec,
     request: impl FnOnce(&DType) -> VortexResult<ScanRequest>,
-    io: &mut IoCx<'_>,
+    io: &mut IoContext<'_>,
 ) -> VortexResult<(Arc<dyn LazyNode>, Arc<Plan>, ScanRequest)> {
     let node = format.open(object, io).await?;
     let request = request(node.dtype())?;
@@ -56,7 +56,7 @@ pub async fn open_full(
     format: &dyn FileFormat,
     object: &ObjectSpec,
     hints: ScanHints,
-    io: &mut IoCx<'_>,
+    io: &mut IoContext<'_>,
 ) -> VortexResult<(Arc<dyn LazyNode>, Arc<Plan>)> {
     let (node, plan, _) = open_planned(
         session,
@@ -71,5 +71,5 @@ pub async fn open_full(
 
 /// A request for every row of every column of `dtype`.
 pub fn full_request(dtype: &DType) -> VortexResult<ScanRequest> {
-    ScanRequest::project_columns(dtype, None, ColMask::all())
+    ScanRequest::project_columns(dtype, None, ColumnSelection::all())
 }

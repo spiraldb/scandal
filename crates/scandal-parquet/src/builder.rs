@@ -37,7 +37,7 @@ use scandal::format::{ExpandedFile, ExpansionRequest};
 use scandal::io::{
     ByteRead, IoScheduler, ObjectId, ObjectIdentity, PhysicalRead, PhysicalReadResult,
 };
-use scandal::plan::{ColMask, DeleteSource, FieldId, Plan, RowSet, ZoneSource};
+use scandal::plan::{ColumnSelection, DeleteSource, FieldOrdinal, Plan, RowSet, ZoneSource};
 
 use crate::bloom::ParquetBloomStore;
 use crate::format::{PageRefinement, dict_pushdown_cols};
@@ -47,7 +47,7 @@ use crate::metadata::ParquetSchemaMap;
 use crate::stats::{ParquetStatsExtractor, ParquetZoneSource};
 use scandal::format::IndexProbeCounters;
 #[cfg(test)]
-use scandal::plan::IoCx;
+use scandal::plan::IoContext;
 
 #[cfg(test)]
 mod tests;
@@ -92,10 +92,10 @@ pub(crate) struct ParquetPlanBuilder {
     pub(crate) morsels: PageMorsels,
     #[cfg(test)]
     tail_prefetch_bytes: Option<u64>,
-    sorted_key_col: Option<FieldId>,
-    dictionary_columns: Option<ColMask>,
-    projected_cols: Option<ColMask>,
-    dynamic_zone_cols: Vec<FieldId>,
+    sorted_key_col: Option<FieldOrdinal>,
+    dictionary_columns: Option<ColumnSelection>,
+    projected_cols: Option<ColumnSelection>,
+    dynamic_zone_cols: Vec<FieldOrdinal>,
     pub(crate) skip_runtime_zone_index: bool,
     file_deletes: Option<Arc<dyn DeleteSource>>,
     counters: Option<Arc<IndexProbeCounters>>,
@@ -249,7 +249,7 @@ impl ParquetPlanBuilder {
 
     /// Include future dynamic inputs in the row-group byte estimate.
     #[must_use]
-    pub fn with_dynamic_zone_cols(mut self, cols: Vec<FieldId>) -> Self {
+    pub fn with_dynamic_zone_cols(mut self, cols: Vec<FieldOrdinal>) -> Self {
         self.dynamic_zone_cols = cols;
         self
     }
@@ -287,7 +287,7 @@ impl ParquetPlanBuilder {
     /// Hints which root columns are projected by the scan so byte-volume RowGroup windowing
     /// accounts for the true projected column footprint rather than only filter/zone columns.
     #[must_use]
-    pub fn with_projected_cols(mut self, cols: ColMask) -> Self {
+    pub fn with_projected_cols(mut self, cols: ColumnSelection) -> Self {
         self.projected_cols = Some(cols);
         self
     }
@@ -328,20 +328,20 @@ impl ParquetPlanBuilder {
     /// - Lowers `key_col` directly to [`crate::ParquetColumnChunk`] so [`scandal::plan::LeafNode::probe_sorted`] probes
     ///   both `PLAIN` and `RLE_DICTIONARY` pages via `CompressedProbe`.
     #[must_use]
-    pub const fn with_sorted_key_col(mut self, key_col: FieldId) -> Self {
+    pub const fn with_sorted_key_col(mut self, key_col: FieldOrdinal) -> Self {
         self.sorted_key_col = Some(key_col);
         self
     }
 
     #[cfg(test)]
-    /// Runs two-phase sans-IO metadata + selective page-index pruning via `IoCx`
+    /// Runs two-phase sans-IO metadata + selective page-index pruning via `IoContext`
     /// and lowers the pruned `Plan`.
     pub async fn open_pruned(
         self,
         file_len: u64,
-        cols: &ColMask,
+        cols: &ColumnSelection,
         conjuncts: &[CompiledConjunct],
-        io: &mut IoCx<'_>,
+        io: &mut IoContext<'_>,
     ) -> VortexResult<Arc<Plan>> {
         let mut loader = ParquetMetadataLoader::new(self.object_id, file_len);
         if let Some(tail) = self.tail_prefetch_bytes {

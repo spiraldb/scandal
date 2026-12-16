@@ -14,8 +14,8 @@ use scandal::format::{FileFormat, ScanHints, ScanRequirements};
 use scandal::host::HostIoDriver;
 use scandal::io::IoScheduler;
 use scandal::operator::scan::ScanRequest;
-use scandal::plan::ColMask;
-use scandal::{IoCx, Plan};
+use scandal::plan::ColumnSelection;
+use scandal::{IoContext, Plan};
 use scandal_parquet::{ParquetFormat, ParquetSession};
 use scandal_tokio::ScanRuntime;
 use scandal_tokio::runtime::ObjectLease;
@@ -86,13 +86,13 @@ impl ScandalTable {
     /// perform their own projection-aware discovery on the original metadata.
     pub(crate) fn probe_plan(
         &self,
-        projection: ColMask,
+        projection: ColumnSelection,
         session: &VortexSession,
     ) -> FfiResult<Arc<Plan>> {
         let scheduler = self.runtime.scheduler();
         let scope = scheduler.scope();
         let mut io_session = scope.session();
-        let mut io = IoCx::new(&scope, &mut io_session);
+        let mut io = IoContext::new(&scope, &mut io_session);
         drive_future_sync(scheduler, self.io_driver.as_ref(), async {
             let request = ScanRequest::project_columns(self.plan.dtype(), None, projection)?
                 .with_requirements(ScanRequirements {
@@ -123,7 +123,7 @@ fn open_impl(rt: &ScandalRuntime, path: &str, format: &dyn FileFormat) -> FfiRes
     let scope = scheduler.scope();
     let mut io_session = scope.session();
     let plan = {
-        let mut node_io = IoCx::new(&scope, &mut io_session);
+        let mut node_io = IoContext::new(&scope, &mut io_session);
         let node = drive_future_sync(
             scheduler,
             io_driver.as_ref(),

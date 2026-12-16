@@ -9,7 +9,7 @@ use datafusion::common::{DataFusionError, Result as DFResult};
 use scandal::format::FileFormat;
 use scandal::io::{IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
 use scandal::kernel::ObjectLatencyProfile;
-use scandal::plan::{IoCx, LazyNode};
+use scandal::plan::{IoContext, LazyNode};
 use scandal_tokio::ObjectStoreDriver;
 use vortex_buffer::ByteBuffer;
 
@@ -118,7 +118,7 @@ impl TableIo {
         };
         let scope = scheduler.scope();
         let mut session = scope.session();
-        let mut io = IoCx::new(&scope, &mut session);
+        let mut io = IoContext::new(&scope, &mut session);
         let Some(bytes) = self
             .pump
             .drive_open(io.read_opening_tail(id, format, entry.size()))

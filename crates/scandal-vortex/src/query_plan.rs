@@ -19,8 +19,8 @@ use scandal::io::{ByteRead, IoIntent, IoRequest, ObjectId, ObjectIdentity, ReadH
 use scandal::kernel::RowSet;
 use scandal::operator::scan::ScanRequest;
 use scandal::plan::{
-    AggRequest, Field, FieldId, FieldMask, FieldMaskOps, IoCx, LazyNode, MetadataRequest, Plan,
-    RowRestriction, ValueBound, ZoneSelection, ZoneSource,
+    AggRequest, Field, FieldMask, FieldMaskOps, FieldOrdinal, IoContext, LazyNode, MetadataRequest,
+    Plan, RowRestriction, ValueBound, ZoneSelection, ZoneSource,
 };
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
@@ -144,7 +144,7 @@ impl VortexLowerCx {
             demand
         };
         let cols = FieldMaskOps::resolve_struct_indices(layout.dtype(), demand.field_masks());
-        let split_cols = (!cols.is_empty()).then(|| cols.into_iter().map(FieldId).collect());
+        let split_cols = (!cols.is_empty()).then(|| cols.into_iter().map(FieldOrdinal).collect());
         let cx = self
             .with_split_cols(split_cols)
             .with_demand(Some(demand))
@@ -599,7 +599,7 @@ impl VortexLazyTableFile {
         preloaded: Arc<FxHashMap<u32, BufferHandle>>,
         demand: Arc<SubtreeDemand>,
         request: &scandal::format::ExpansionRequest,
-        io: &mut IoCx<'_>,
+        io: &mut IoContext<'_>,
     ) -> VortexResult<Arc<Plan>> {
         if footer.dtype() != &self.dtype {
             vortex_bail!(
@@ -747,7 +747,7 @@ impl LazyNode for VortexLazyTableFile {
     fn expand<'a>(
         &'a self,
         request: &'a scandal::format::ExpansionRequest,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         if request.deletes().is_some() {
             return Box::pin(async {
@@ -799,7 +799,7 @@ mod tests {
     use scandal::kernel::RowSet;
     use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress, SubtreeRanking};
     use scandal::plan::{
-        AggRequest, AggregateFnVTableExt, ColMask, FieldId, LazyNode, MetadataRequest,
+        AggRequest, AggregateFnVTableExt, ColumnSelection, FieldOrdinal, LazyNode, MetadataRequest,
         NumericalAggregateOpts, Plan, RowRestriction, ValueBound,
     };
     use vortex_array::aggregate_fn::fns::min::Min;
@@ -1100,13 +1100,13 @@ mod tests {
             let request_a = scandal::operator::scan::ScanRequest::project_columns(
                 &root_dt,
                 None,
-                ColMask::from_indices(vec![FieldId(0)]),
+                ColumnSelection::from_indices(vec![FieldOrdinal(0)]),
             )?;
 
             let request_b = scandal::operator::scan::ScanRequest::project_columns(
                 &root_dt,
                 None,
-                ColMask::from_indices(vec![FieldId(1)]),
+                ColumnSelection::from_indices(vec![FieldOrdinal(1)]),
             )?;
 
             let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
@@ -1287,7 +1287,7 @@ mod tests {
                 let request = scandal::operator::scan::ScanRequest::project_columns(
                     &root_dt,
                     Some(predicate),
-                    ColMask::from_indices(vec![FieldId(0)]),
+                    ColumnSelection::from_indices(vec![FieldOrdinal(0)]),
                 )?;
                 let scan = Scan::builder_with_scheduler(
                     Arc::clone(&plan),

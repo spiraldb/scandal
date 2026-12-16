@@ -15,8 +15,8 @@ use scandal::io::{IoLimits, IoScheduler, ObjectId};
 use scandal::operator::scan::{Scan, ScanRequest};
 use scandal::operator::scan::{ScanOrder, ScanWorkerProgress};
 use scandal::plan::{
-    AggRequest, AggregateEmptyOptions, AggregateFnRef, AggregateFnVTableExt, FieldId, LazyNode,
-    MetadataRequest, NumericalAggregateOpts, PartitionSequence, Plan, ValueBound,
+    AggRequest, AggregateEmptyOptions, AggregateFnRef, AggregateFnVTableExt, FieldOrdinal,
+    LazyNode, MetadataRequest, NumericalAggregateOpts, PartitionSequence, Plan, ValueBound,
 };
 use scandal::plan::{IntegerSum, SumWidth};
 use vortex_array::aggregate_fn::fns::max::Max;
@@ -98,7 +98,7 @@ fn write_file(batch: RecordBatch, props: WriterProperties) -> VortexResult<Parqu
 }
 
 fn ask(file: &ParquetFile, col: usize, func: AggregateFnRef) -> Option<Scalar> {
-    let request = AggRequest::top_field(file.dtype(), FieldId(col), func).ok()?;
+    let request = AggRequest::top_field(file.dtype(), FieldOrdinal(col), func).ok()?;
     file.exact_summary(&request)
 }
 
@@ -150,7 +150,7 @@ fn a_single_descendants_nulls_do_not_count_null_structs() -> VortexResult<()> {
     assert_eq!(ask(&file, 0, null_count()), None);
     let _requests = [MetadataRequest::top_field(
         file.dtype(),
-        FieldId(0),
+        FieldOrdinal(0),
         null_count(),
     )?];
     Ok(())
@@ -176,10 +176,10 @@ fn reordered_footer_folds_without_reads_but_widening_requires_data() -> VortexRe
     );
     let directory = Directory::resolving(table.clone());
     let file = directory.resolve_file(Arc::clone(&physical))?;
-    let a = AggRequest::top_field(&table, FieldId(1), max())?;
-    let b = AggRequest::top_field(&table, FieldId(0), max())?;
-    assert!(file.has_membership_index(FieldId(1)));
-    assert!(!file.has_membership_index(FieldId(0)));
+    let a = AggRequest::top_field(&table, FieldOrdinal(1), max())?;
+    let b = AggRequest::top_field(&table, FieldOrdinal(0), max())?;
+    assert!(file.has_membership_index(FieldOrdinal(1)));
+    assert!(!file.has_membership_index(FieldOrdinal(0)));
     assert_eq!(
         file.ranking_hint(&MetadataRequest::Exact(a.clone()), 2),
         None
@@ -189,7 +189,7 @@ fn reordered_footer_folds_without_reads_but_widening_requires_data() -> VortexRe
         Some(nullable(9_i64))
     );
     assert_eq!(file.exact_summary(&a), Some(nullable(9_i64)));
-    let upper = ValueBound::top_field(&table, FieldId(1), true)?;
+    let upper = ValueBound::top_field(&table, FieldOrdinal(1), true)?;
     assert_eq!(file.value_bound_with_budget(&upper, 2), None);
     assert_eq!(
         file.value_bound_with_budget(&upper, 3),
@@ -200,18 +200,18 @@ fn reordered_footer_folds_without_reads_but_widening_requires_data() -> VortexRe
         Some(nullable(9_i64))
     );
     assert_eq!(
-        file.value_bound(&ValueBound::top_field(&table, FieldId(0), true)?),
+        file.value_bound(&ValueBound::top_field(&table, FieldOrdinal(0), true)?),
         None
     );
     let nullable_parent =
         Directory::resolving(table.as_nullable()).resolve_file(Arc::clone(&physical))?;
     assert_eq!(nullable_parent.exact_summary(&a), None);
     assert_eq!(nullable_parent.value_bound(&upper), None);
-    assert!(!nullable_parent.has_membership_index(FieldId(1)));
+    assert!(!nullable_parent.has_membership_index(FieldOrdinal(1)));
     // Even a stale physical request cannot bypass the table's widening.
     for changed in [
         b,
-        AggRequest::top_field(physical.dtype(), FieldId(1), max())?,
+        AggRequest::top_field(physical.dtype(), FieldOrdinal(1), max())?,
     ] {
         assert_eq!(file.exact_summary(&changed), None);
         assert_eq!(file.ranking_hint(&MetadataRequest::Exact(changed), 3), None);
@@ -300,7 +300,7 @@ fn sparse_group_summaries_follow_requested_ordinals() -> VortexResult<()> {
     let Plan::Concat(PartitionSequence::OnDemand(groups)) = plan.as_ref() else {
         vortex_bail!("expected lazy row groups");
     };
-    let request = MetadataRequest::top_field(file.dtype(), FieldId(1), max())?;
+    let request = MetadataRequest::top_field(file.dtype(), FieldOrdinal(1), max())?;
     assert_eq!(
         groups.partition_ranking_hints(&request, &[1, usize::MAX, 1]),
         Some(vec![Some(nullable(8_i32)), None, Some(nullable(8_i32))])
@@ -314,7 +314,7 @@ fn sparse_group_summaries_follow_requested_ordinals() -> VortexResult<()> {
     let ask = |col, func| {
         rank(MetadataRequest::top_field(
             file.dtype(),
-            FieldId(col),
+            FieldOrdinal(col),
             func,
         )?)
     };
@@ -328,7 +328,7 @@ fn sparse_group_summaries_follow_requested_ordinals() -> VortexResult<()> {
         assert_eq!(
             rank(MetadataRequest::Bound(ValueBound::top_field(
                 file.dtype(),
-                FieldId(1),
+                FieldOrdinal(1),
                 upper
             )?))?,
             expected

@@ -20,8 +20,8 @@ use scandal::format::FooterLayout;
 use scandal::io::{ByteRead, FetchPriority, ObjectId, ObjectIdentity, ReadTarget};
 use scandal::kernel::morsel::{ChunkSplits, DEFAULT_WORKERS};
 #[cfg(test)]
-use scandal::plan::ColMask;
-use scandal::plan::{IoCx, Plan};
+use scandal::plan::ColumnSelection;
+use scandal::plan::{IoContext, Plan};
 
 use crate::DEFAULT_VORTEX_MORSEL_ROWS;
 use crate::query_plan::global_next_share_id;
@@ -64,7 +64,7 @@ impl VortexPlanBuilder {
     #[cfg(test)]
     pub fn natural_chunk_windows_for_cols(
         root: &LayoutRef,
-        cols: Option<&ColMask>,
+        cols: Option<&ColumnSelection>,
     ) -> VortexResult<Option<Vec<Range<u64>>>> {
         Self::natural_chunk_windows_for_cols_with_workers(root, cols, DEFAULT_WORKERS)
     }
@@ -74,7 +74,7 @@ impl VortexPlanBuilder {
     #[cfg(test)]
     pub fn natural_chunk_windows_for_cols_with_workers(
         root: &LayoutRef,
-        cols: Option<&ColMask>,
+        cols: Option<&ColumnSelection>,
         expected_workers: usize,
     ) -> VortexResult<Option<Vec<Range<u64>>>> {
         let full_rows = root.row_count();
@@ -179,7 +179,7 @@ impl VortexPlanBuilder {
         )
     }
 
-    /// Sans-IO Vortex footer opener through `IoCx` / `IoScheduler`:
+    /// Sans-IO Vortex footer opener through `IoContext` / `IoScheduler`:
     ///
     /// 1. Issues a single `Suffix` read (`64 KiB` on NVMe or `1 MiB` on cloud object storage,
     ///    or `Range` when `known_file_size` is provided) through `IoScheduler` (`FetchPriority::Pioneer`).
@@ -190,7 +190,7 @@ impl VortexPlanBuilder {
     pub async fn open_sans_io(
         &self,
         known_file_size: Option<u64>,
-        io: &mut IoCx<'_>,
+        io: &mut IoContext<'_>,
     ) -> VortexResult<(Footer, Arc<Plan>)> {
         self.open_pruned_sans_io(known_file_size, &[], io).await
     }
@@ -206,7 +206,7 @@ impl VortexPlanBuilder {
         &self,
         known_file_size: Option<u64>,
         conjuncts: &[CompiledConjunct],
-        io: &mut IoCx<'_>,
+        io: &mut IoContext<'_>,
     ) -> VortexResult<(Footer, Arc<Plan>)> {
         let (footer, preloaded) = open_footer_sans_io(
             self.object_id,
@@ -312,7 +312,7 @@ pub async fn open_footer_sans_io(
     known_file_size: Option<u64>,
     initial_read_size: Option<u32>,
     session: &VortexSession,
-    io: &mut IoCx<'_>,
+    io: &mut IoContext<'_>,
 ) -> VortexResult<(Footer, FxHashMap<u32, BufferHandle>)> {
     let (footer, tail) =
         read_footer(object_id, known_file_size, initial_read_size, session, io).await?;
@@ -353,7 +353,7 @@ pub(crate) async fn read_footer(
     known_file_size: Option<u64>,
     initial_read_size: Option<u32>,
     session: &VortexSession,
-    io: &mut IoCx<'_>,
+    io: &mut IoContext<'_>,
 ) -> VortexResult<(Footer, FooterTail)> {
     let budget = io
         .scheduler()
@@ -441,7 +441,10 @@ pub(crate) async fn read_footer(
     Ok((footer, tail))
 }
 
-async fn fetch_single_target(io: &mut IoCx<'_>, target: ReadTarget) -> VortexResult<ByteBuffer> {
+async fn fetch_single_target(
+    io: &mut IoContext<'_>,
+    target: ReadTarget,
+) -> VortexResult<ByteBuffer> {
     io.submit_fetch([target], FetchPriority::Pioneer)
         .wait()
         .await?

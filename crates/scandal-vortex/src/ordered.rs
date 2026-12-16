@@ -20,7 +20,7 @@ use scandal::format::ZoneAnswers;
 use scandal::io::{ByteRead, FetchPriority, ObjectId, ReadBatch, ReadTarget};
 use scandal::kernel::{CompositeKeySpec, ProbeKey, RowKey, SortOrder};
 use scandal::operator::ordered::{KeySpanRequest, ZoneKeySpans};
-use scandal::plan::{FieldId, IoCx, MetadataRequest};
+use scandal::plan::{FieldOrdinal, IoContext, MetadataRequest};
 
 /// Resolved Vortex `ZonedLayout` statistics segment descriptor (`slot(1)`) without an active `ReadBatch`,
 /// scoped to `[base_row .. base_row + row_count)`.
@@ -52,7 +52,7 @@ impl VortexKeySpans {
     /// `ZonedLayout` children (`Ok(None)` if `key_col` is not fully covered by `ZonedLayout`s).
     pub fn resolve_specs(
         footer: &Footer,
-        key_col: FieldId,
+        key_col: FieldOrdinal,
         object_id: ObjectId,
         session: &VortexSession,
     ) -> VortexResult<Option<Vec<VortexZoneMetaSpec>>> {
@@ -128,7 +128,7 @@ impl VortexKeySpans {
     /// stats segment without submitting I/O (`Ok(None)` if `key_col` is unzoned or multi-group).
     pub fn resolve_spec(
         footer: &Footer,
-        key_col: FieldId,
+        key_col: FieldOrdinal,
         object_id: ObjectId,
         session: &VortexSession,
     ) -> VortexResult<Option<VortexZoneMetaSpec>> {
@@ -146,10 +146,10 @@ impl VortexKeySpans {
     /// (or returns `Ok(None)` if the column is not wrapped in `ZonedLayout`).
     pub fn start_load(
         footer: &Footer,
-        key_col: FieldId,
+        key_col: FieldOrdinal,
         object_id: ObjectId,
         session: &VortexSession,
-        io: &mut IoCx<'_>,
+        io: &mut IoContext<'_>,
     ) -> VortexResult<Option<PendingVortexZoneRead>> {
         let Some(spec) = Self::resolve_spec(footer, key_col, object_id, session)? else {
             return Ok(None);
@@ -173,7 +173,7 @@ impl VortexKeySpans {
         handle: BufferHandle,
         order: SortOrder,
     ) -> VortexResult<Option<ZoneKeySpans<K>>> {
-        let Some(request) = KeySpanRequest::new(&spec.column_dtype, FieldId(0)) else {
+        let Some(request) = KeySpanRequest::new(&spec.column_dtype, FieldOrdinal(0)) else {
             return Ok(None);
         };
         let Some(answers) = spec.answers(handle, request.questions())? else {
@@ -191,7 +191,7 @@ impl VortexKeySpans {
         handle: BufferHandle,
         key_spec: &CompositeKeySpec,
     ) -> VortexResult<Option<ZoneKeySpans<RowKey>>> {
-        let Some(request) = KeySpanRequest::new(&spec.column_dtype, FieldId(0)) else {
+        let Some(request) = KeySpanRequest::new(&spec.column_dtype, FieldOrdinal(0)) else {
             return Ok(None);
         };
         let Some(answers) = spec.answers(handle, request.questions())? else {

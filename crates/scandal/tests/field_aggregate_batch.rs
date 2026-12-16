@@ -19,9 +19,9 @@ use scandal::io::IoRequest;
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
 use scandal::plan::{
-    AggRequest, AggregateFnVTableExt, ColMask, DecodeCx, Emit, FieldId, FieldMask, FieldMaskOps,
-    FieldSource, IoCx, LeafNode, NumericalAggregateOpts, Plan, ReadBuffers, ResidentAggregates,
-    RowSet, ZoneBounds, ZoneSelection, ZoneSource, col, gt, lit,
+    AggRequest, AggregateFnVTableExt, ColumnSelection, DecodeContext, Emit, FieldMask,
+    FieldMaskOps, FieldOrdinal, FieldSource, IoContext, LeafNode, NumericalAggregateOpts, Plan,
+    ReadBuffers, ResidentAggregates, RowSet, ZoneBounds, ZoneSelection, ZoneSource, col, gt, lit,
 };
 
 #[derive(Debug)]
@@ -74,7 +74,7 @@ impl LeafNode for Column {
         &self,
         rows: &RowSet,
         _: &ReadBuffers,
-        _: &mut DecodeCx<'_>,
+        _: &mut DecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         assert!(self.min.is_none(), "covered column decoded");
         self.decoded
@@ -141,7 +141,7 @@ impl ZoneSource for Column {
         &'a self,
         requests: &'a [AggRequest],
         zones: &'a ZoneSelection,
-        _: &'a mut IoCx<'_>,
+        _: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Vec<Option<Scalar>>>>> {
         Box::pin(async move {
             assert_eq!(self.driver, thread::current().id(), "I/O probe in compute");
@@ -182,7 +182,7 @@ fn cold_single_column_predicate_resolves_the_partition_on_compute() -> VortexRes
     let types = vec![a.dtype().clone(), b.dtype().clone()];
     let dtype = DType::Struct(StructFields::new(names, types), Nullability::NonNullable);
     let filter = gt(col("a"), lit(4_i64)).bind(&dtype)?;
-    let request = ScanRequest::project_columns(&dtype, Some(filter), ColMask::all())?;
+    let request = ScanRequest::project_columns(&dtype, Some(filter), ColumnSelection::all())?;
     let plan = Arc::new(Plan::Struct {
         row_count: 3,
         fields: Arc::new(Fields {
@@ -225,18 +225,18 @@ fn missing_or_unzoned_sibling_does_not_force_a_covered_column_read() -> VortexRe
         let mut requests = vec![
             AggRequest::top_field(
                 &dtype,
-                FieldId(0),
+                FieldOrdinal(0),
                 Min.bind(NumericalAggregateOpts::default()),
             )?,
             AggRequest::row_count(),
             AggRequest::top_field(
                 &dtype,
-                FieldId(1),
+                FieldOrdinal(1),
                 Max.bind(NumericalAggregateOpts::default()),
             )?,
             AggRequest::top_field(
                 &dtype,
-                FieldId(0),
+                FieldOrdinal(0),
                 Max.bind(NumericalAggregateOpts::default()),
             )?,
         ];
@@ -330,7 +330,7 @@ fn grouped_binding_and_kernel_leave_only_the_immediate_probe_on_driver() -> Vort
     );
     let max = AggRequest::top_field(
         &dtype,
-        FieldId(1),
+        FieldOrdinal(1),
         Max.bind(NumericalAggregateOpts::default()),
     )?;
     let emit = Emit::grouped_aggregate(

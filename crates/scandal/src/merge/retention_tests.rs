@@ -18,7 +18,9 @@ use crate::io::{
 use crate::kernel::{DuplicateKeyPolicy, SortOrder, ZoneKeySpan};
 use crate::operator::ordered::KeySpanReadPlan;
 use crate::plan::combinators::ConstantLeaf;
-use crate::plan::{ColMask, DecodeCx, FieldId, LeafNode, Plan, ReadBuffers, RowSet};
+use crate::plan::{
+    ColumnSelection, DecodeContext, FieldOrdinal, LeafNode, Plan, ReadBuffers, RowSet,
+};
 use crate::scan::worker::WORKER_SESSION;
 
 use super::{Merge, MergeProgress};
@@ -49,7 +51,7 @@ impl LeafNode for Segment {
         &self,
         rows: &RowSet,
         buffers: &ReadBuffers,
-        _: &mut DecodeCx<'_>,
+        _: &mut DecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         let bytes = buffers
             .get(&self.0)
@@ -100,8 +102,8 @@ fn refills_reuse_one_segment_then_yield_the_entire_budget_to_the_tail() -> Vorte
         let last = ConstantLeaf::new(Scalar::from(18_i64), 1).into_plan();
         let mut merge = Merge::<i64>::builder(
             vec![(run, None), (last, None)],
-            FieldId(0),
-            ColMask::all(),
+            FieldOrdinal(0),
+            ColumnSelection::all(),
             SortOrder::ascending_sql(),
             DuplicateKeyPolicy::KeepAll,
             Arc::clone(&scheduler),
@@ -165,8 +167,8 @@ fn previous_pages_release_slabs_across_objects_without_budget_pressure() -> Vort
     let run = Plan::from_partitions(KEY.clone(), children);
     let mut merge = Merge::<i64>::builder(
         vec![(run, None)],
-        FieldId(0),
-        ColMask::all(),
+        FieldOrdinal(0),
+        ColumnSelection::all(),
         SortOrder::ascending_sql(),
         DuplicateKeyPolicy::KeepAll,
         Arc::clone(&scheduler),
@@ -204,8 +206,8 @@ fn abandoned_key_work_wakes_merge_and_releases_retained_reads() -> VortexResult<
         let plan = Arc::new(Plan::Leaf(Arc::new(Segment(target, 16))));
         let mut merge = Merge::<i64>::builder(
             vec![(plan, None)],
-            FieldId(0),
-            ColMask::all(),
+            FieldOrdinal(0),
+            ColumnSelection::all(),
             SortOrder::ascending_sql(),
             DuplicateKeyPolicy::KeepAll,
             Arc::clone(&scheduler),
@@ -247,8 +249,12 @@ fn metadata_decodes_off_driver_before_passthrough() -> VortexResult<()> {
     let scheduler = Arc::new(IoScheduler::default());
     let object = scheduler.register(ObjectSpec::nvme("bounds", Some(1)));
     let plan = ConstantLeaf::new(Scalar::from(7_i64), 1).into_plan();
-    let mut bounds =
-        KeySpanReadPlan::new(Arc::clone(&plan), Arc::clone(&scheduler), FieldId(0), None);
+    let mut bounds = KeySpanReadPlan::new(
+        Arc::clone(&plan),
+        Arc::clone(&scheduler),
+        FieldOrdinal(0),
+        None,
+    );
     let driver = thread::current().id();
     bounds.push(
         ReadTarget::new(object, ByteRead::range(0, 1)),
@@ -267,8 +273,8 @@ fn metadata_decodes_off_driver_before_passthrough() -> VortexResult<()> {
     );
     let builder = Merge::builder(
         vec![(plan, None)],
-        FieldId(0),
-        ColMask::all(),
+        FieldOrdinal(0),
+        ColumnSelection::all(),
         SortOrder::ascending_sql(),
         DuplicateKeyPolicy::KeepAll,
         Arc::clone(&scheduler),

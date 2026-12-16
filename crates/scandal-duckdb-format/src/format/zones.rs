@@ -1,7 +1,7 @@
 //! A column's `RowGroup` zones, described from each `RowGroup`'s `BaseStatistics`.
 
 use scandal::compile::ZoneStats;
-use scandal::plan::{FieldId, MetadataRequest};
+use scandal::plan::{FieldOrdinal, MetadataRequest};
 use vortex_array::aggregate_fn::fns::count::Count;
 use vortex_array::aggregate_fn::fns::nan_count::NanCount;
 use vortex_array::aggregate_fn::fns::null_count::NullCount;
@@ -51,13 +51,13 @@ impl RowGroupZone {
 
 impl DuckDbFile {
     /// Column `col`'s type in the table.
-    pub(super) fn column_dtype(&self, col: FieldId) -> Option<&DType> {
+    pub(super) fn column_dtype(&self, col: FieldOrdinal) -> Option<&DType> {
         self.table.columns.get(col.0).map(|c| &c.vortex_dtype)
     }
 
     /// Column `col`'s zones, one per non-empty `RowGroup` in plan order. `None` when a
     /// descriptor is absent. Registration cannot trigger descriptor parsing.
-    pub(super) fn row_group_zones(&self, col: FieldId) -> Option<Vec<RowGroupZone>> {
+    pub(super) fn row_group_zones(&self, col: FieldOrdinal) -> Option<Vec<RowGroupZone>> {
         let column = self.table.columns.get(col.0)?;
         self.table
             .row_groups

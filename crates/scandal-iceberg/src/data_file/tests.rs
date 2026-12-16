@@ -22,8 +22,8 @@ use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOptions, ScanOrder, ScanWorkerProgress};
 use scandal::plan::LazyNode;
 use scandal::plan::{
-    AggRequest, AggregateEmptyOptions, AggregateFnVTableExt, FieldId, IoCx, NumericalAggregateOpts,
-    Plan, ValueBound, bound,
+    AggRequest, AggregateEmptyOptions, AggregateFnVTableExt, FieldOrdinal, IoContext,
+    NumericalAggregateOpts, Plan, ValueBound, bound,
 };
 use scandal_parquet::{ParquetFormat, ParquetSession};
 use vortex_array::ExecutionCtx;
@@ -81,7 +81,7 @@ impl Store {
         let scheduler = Arc::clone(&self.scheduler);
         let scope = scheduler.scope();
         let mut session = scope.session();
-        let mut io = IoCx::new(&scope, &mut session);
+        let mut io = IoContext::new(&scope, &mut session);
         drive(&scheduler, &mut self.objects, format.open(object, &mut io))?
     }
 
@@ -90,7 +90,7 @@ impl Store {
         let scheduler = Arc::clone(&self.scheduler);
         let scope = scheduler.scope();
         let mut session = scope.session();
-        let mut io = IoCx::new(&scope, &mut session);
+        let mut io = IoContext::new(&scope, &mut session);
         drive(
             &scheduler,
             &mut self.objects,
@@ -112,7 +112,7 @@ impl Store {
         let scheduler = Arc::clone(&self.scheduler);
         let scope = scheduler.scope();
         let mut session = scope.session();
-        let mut io = IoCx::new(&scope, &mut session);
+        let mut io = IoContext::new(&scope, &mut session);
         let parts = drive(
             &scheduler,
             &mut self.objects,
@@ -268,7 +268,7 @@ fn manifest() -> IcebergManifestEntry {
         true,
         &DType::Primitive(vortex_array::dtype::PType::I64, Nullability::NonNullable),
     );
-    IcebergManifestEntry::new(ROWS as u64).with_column_bounds(FieldId(0), stats)
+    IcebergManifestEntry::new(ROWS as u64).with_column_bounds(FieldOrdinal(0), stats)
 }
 
 fn request(dtype: &DType, min_id: i64) -> ScanRequest {
@@ -640,12 +640,12 @@ fn summarize_answers_from_the_manifest_and_only_bounds_under_deletes() -> Vortex
     let bytes = data_file()?;
     let dtype = table_dtype(&format, &bytes)?;
     let ask = |file: &IcebergDataFile, func| -> VortexResult<Option<Scalar>> {
-        Ok(file.exact_summary(&AggRequest::top_field(&dtype, FieldId(0), func)?))
+        Ok(file.exact_summary(&AggRequest::top_field(&dtype, FieldOrdinal(0), func)?))
     };
     let min = || Min.bind(NumericalAggregateOpts::default());
     let nulls = || NullCount.bind(AggregateEmptyOptions);
-    let lower = ValueBound::top_field(&dtype, FieldId(0), false)?;
-    let upper = ValueBound::top_field(&dtype, FieldId(0), true)?;
+    let lower = ValueBound::top_field(&dtype, FieldOrdinal(0), false)?;
+    let upper = ValueBound::top_field(&dtype, FieldOrdinal(0), true)?;
 
     let plain = IcebergDataFile::new(
         data_spec(&bytes),
@@ -730,7 +730,7 @@ fn table_expands_only_addressed_files() -> VortexResult<()> {
     let scheduler = Arc::clone(&store.scheduler);
     let scope = scheduler.scope();
     let mut session = scope.session();
-    let mut io = IoCx::new(&scope, &mut session);
+    let mut io = IoContext::new(&scope, &mut session);
     let last = 9995 * n;
     let winners = [
         last,
@@ -815,7 +815,7 @@ fn table_prunes_files_by_manifest_without_reading_them() -> VortexResult<()> {
     let pruned = IcebergDataFile::new(
         pruned_spec.clone(),
         IcebergManifestEntry::new(ROWS as u64)
-            .with_column_bounds(FieldId(0), negative)
+            .with_column_bounds(FieldOrdinal(0), negative)
             .with_deletes(IcebergDeletes::PuffinDv(location)),
         dtype.clone(),
         format,
@@ -918,7 +918,7 @@ fn cancelling_a_puffin_read_releases_its_only_slot_on_acknowledgement() {
     let mut session = scope.session();
     let mut reads = Vec::new();
     {
-        let mut io = IoCx::new(&scope, &mut session);
+        let mut io = IoContext::new(&scope, &mut session);
         let rows = scandal::plan::RowSet::from_range(0..100);
         let mut future = source.fetch_deleted(&rows, &mut io);
         assert!(
@@ -952,7 +952,7 @@ impl FileFormat for TransientFormat {
     fn open<'a>(
         &'a self,
         _: &'a ObjectSpec,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>> {
         let node = TransientNode(self.0.clone(), Arc::clone(io.scheduler()));
         Box::pin(async move { Ok(Arc::new(node) as Arc<dyn LazyNode>) })
@@ -972,7 +972,7 @@ impl LazyNode for TransientNode {
     fn expand<'a>(
         &'a self,
         _: &'a scandal::format::ExpansionRequest,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         Box::pin(async move {
             if !Arc::ptr_eq(&self.1, io.scheduler()) {

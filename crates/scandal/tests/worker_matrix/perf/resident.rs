@@ -16,8 +16,8 @@ use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder, WorkerExecutor};
 use scandal::plan::Emit;
 use scandal::plan::{
-    ArrayExprExt, BoundExpression, DecodeCx, LeafNode, PartitionRowIndex, PartitionSource, Plan,
-    ReadBuffers, RowSet, col, gt_eq, lit,
+    ArrayExprExt, BoundExpression, DecodeContext, LeafNode, PartitionRowIndex, PartitionSource,
+    Plan, ReadBuffers, RowSet, col, gt_eq, lit,
 };
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::{BoolArray, PrimitiveArray, StructArray};
@@ -46,7 +46,7 @@ impl LeafNode for Batch {
         &self,
         rows: &RowSet,
         _: &ReadBuffers,
-        _: &mut DecodeCx<'_>,
+        _: &mut DecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         if rows.len() == ROWS {
             return Ok(self.0.clone());

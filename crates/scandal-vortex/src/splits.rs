@@ -11,7 +11,7 @@ use vortex_layout::layouts::chunked::Chunked;
 use vortex_layout::layouts::list::List;
 
 use scandal::format::SubtreeDemand;
-use scandal::plan::{Field, FieldId, FieldMask, FieldMaskOps};
+use scandal::plan::{Field, FieldMask, FieldMaskOps, FieldOrdinal};
 
 use crate::registry::VortexSharedState;
 use scandal::kernel::morsel::{ChunkSplits, Expansion};
@@ -22,7 +22,7 @@ use scandal::kernel::morsel::{ChunkSplits, Expansion};
 /// V1 `LayoutReader`.
 pub fn natural_chunk_boundaries(
     layout: &LayoutRef,
-    split_cols: Option<&[FieldId]>,
+    split_cols: Option<&[FieldOrdinal]>,
     shared_state: &VortexSharedState,
 ) -> VortexResult<Arc<[u64]>> {
     natural_chunk_boundaries_with_masks(layout, split_cols, None, shared_state)
@@ -32,7 +32,7 @@ pub fn natural_chunk_boundaries(
 /// nested `Struct` and `List::elements` inspection to `field_masks` when provided.
 pub fn natural_chunk_boundaries_with_masks(
     layout: &LayoutRef,
-    split_cols: Option<&[FieldId]>,
+    split_cols: Option<&[FieldOrdinal]>,
     field_masks: Option<&[FieldMask]>,
     shared_state: &VortexSharedState,
 ) -> VortexResult<Arc<[u64]>> {
@@ -64,7 +64,7 @@ fn step_top_field_masks(
 fn resolve_top_split_fields(
     root_dtype: &DType,
     num_fields: usize,
-    split_cols: Option<&[FieldId]>,
+    split_cols: Option<&[FieldOrdinal]>,
     field_masks: Option<&[FieldMask]>,
 ) -> Vec<usize> {
     if let Some(cols) = split_cols.filter(|c| !c.is_empty()) {
@@ -95,7 +95,7 @@ fn resolve_top_split_fields(
 #[derive(Default)]
 pub(crate) struct SplitDemand<'a> {
     pub masks: Option<&'a [FieldMask]>,
-    pub lengths: Vec<FieldId>,
+    pub lengths: Vec<FieldOrdinal>,
 }
 
 impl<'a> From<Option<&'a [FieldMask]>> for SplitDemand<'a> {
@@ -121,7 +121,7 @@ impl<'a> SplitDemand<'a> {
     pub fn windows(
         &self,
         layout: &LayoutRef,
-        split_cols: Option<&[FieldId]>,
+        split_cols: Option<&[FieldOrdinal]>,
         target: Option<u64>,
         shared_state: &VortexSharedState,
     ) -> VortexResult<Arc<[Range<u64>]>> {
@@ -133,7 +133,7 @@ impl<'a> SplitDemand<'a> {
     pub fn boundaries(
         &self,
         layout: &LayoutRef,
-        split_cols: Option<&[FieldId]>,
+        split_cols: Option<&[FieldOrdinal]>,
         shared_state: &VortexSharedState,
     ) -> VortexResult<Arc<[u64]>> {
         let windows = self.windows(layout, split_cols, None, shared_state)?;
@@ -151,7 +151,7 @@ impl<'a> SplitDemand<'a> {
 pub(crate) fn compute_split_windows(
     layout: &LayoutRef,
     target_morsel_rows: Option<u64>,
-    split_cols: Option<&[FieldId]>,
+    split_cols: Option<&[FieldOrdinal]>,
     demand: &SplitDemand<'_>,
     shared_state: &VortexSharedState,
 ) -> VortexResult<Vec<Range<u64>>> {
@@ -179,7 +179,7 @@ pub(crate) fn compute_split_windows(
         if let Some(field_layout) = shared_state.get_or_try_slot(layout, idx + 1)? {
             // Flat lists answer length from their offsets. Synthetic cuts for
             // element expansion only force an otherwise unnecessary cache copy.
-            if demand.lengths.contains(&FieldId(idx))
+            if demand.lengths.contains(&FieldOrdinal(idx))
                 && target_morsel_rows.is_none()
                 && matches!(field_layout.dtype(), DType::List(..))
                 && is_single_flat(&field_layout)?

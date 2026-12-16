@@ -17,8 +17,8 @@ use vortex_session::registry::ReadContext;
 
 use scandal::io::{IoLimits, IoScheduler, ObjectSpec};
 use scandal::plan::{
-    AggRequest, AggregateFnVTableExt, ColMask, Emit, Field, FieldId, FieldMask, IntegerSum, Lambda,
-    PartitionSequence, Plan, RowSet, SumWidth, list_transform,
+    AggRequest, AggregateFnVTableExt, ColumnSelection, Emit, Field, FieldMask, FieldOrdinal,
+    IntegerSum, Lambda, PartitionSequence, Plan, RowSet, SumWidth, list_transform,
 };
 
 use crate::WindowSelection;
@@ -252,7 +252,7 @@ fn nested_list_splits_ignore_unreferenced_element_fields_and_chunked_list_uses_r
     ];
     let narrowed_bounds = natural_chunk_boundaries_with_masks(
         &root,
-        Some(&[FieldId(0), FieldId(1), FieldId(2)]),
+        Some(&[FieldOrdinal(0), FieldOrdinal(1), FieldOrdinal(2)]),
         Some(&masks),
         &VortexSharedState::new(),
     )?;
@@ -553,7 +553,7 @@ fn sub_2m_tables_preserve_natural_chunks_and_narrow_active_columns() -> VortexRe
         "sampling all columns unions jagged c2 boundaries"
     );
 
-    let projected_only = ColMask::from_indices(vec![FieldId(0), FieldId(1)]);
+    let projected_only = ColumnSelection::from_indices(vec![FieldOrdinal(0), FieldOrdinal(1)]);
     let narrowed =
         VortexPlanBuilder::natural_chunk_windows_for_cols(&mixed, Some(&projected_only))?;
     assert_eq!(narrowed.as_ref().map(Vec::len), Some(32));

@@ -159,7 +159,7 @@ mod tests {
     use crate::io::{MetadataCache, ObjectIdentity};
     use crate::operator::scan::ScanRequest;
     use crate::plan::{
-        EvidenceCost, IndexEvidence, IoCx, LazyNode, Plan, PreparedIndex, PruneDecision,
+        EvidenceCost, IndexEvidence, IoContext, LazyNode, Plan, PreparedIndex, PruneDecision,
         SecondaryIndex, col, eq, in_list, lit, or,
     };
 
@@ -304,7 +304,7 @@ mod tests {
         fn eval(
             &self,
             _row_range: Range<u64>,
-            _io: &mut IoCx<'_>,
+            _io: &mut IoContext<'_>,
         ) -> BoxFuture<'_, VortexResult<IndexEvidence>> {
             self.eval_calls.fetch_add(1, Ordering::Relaxed);
             Box::pin(async { Ok(IndexEvidence::Unknown) })
@@ -339,7 +339,8 @@ mod tests {
         let pred = or(eq(col("id"), lit(7i32)), eq(col("id"), lit(9i32)))
             .bind(&dt)
             .unwrap();
-        let program = ScanProgram::compile(&dt, Some(pred), crate::plan::ColMask::all()).unwrap();
+        let program =
+            ScanProgram::compile(&dt, Some(pred), crate::plan::ColumnSelection::all()).unwrap();
         let prep_calls = Arc::new(AtomicUsize::new(0));
         let eval_calls = Arc::new(AtomicUsize::new(0));
         let src = PrepEvidence {
@@ -371,7 +372,7 @@ mod tests {
         fn expand(
             &self,
             _request: &crate::format::ExpansionRequest,
-            _io: &mut IoCx<'_>,
+            _io: &mut IoContext<'_>,
         ) -> BoxFuture<'_, VortexResult<Arc<Plan>>> {
             panic!("expand must not be called when prune() returns Prune");
         }

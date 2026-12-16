@@ -24,7 +24,7 @@ use vortex_functions::list_transform::ListTransform;
 use vortex_functions::select::{FieldSelection, Select};
 
 use crate::compile::{DictPushdownCompiler, ScanProgram, apply_bound_rebound, rebind_bound_expr};
-use crate::plan::{ColMask, Emit, Field, FieldId, Plan, ReadBuffers, RowSet};
+use crate::plan::{ColumnSelection, Emit, Field, FieldOrdinal, Plan, ReadBuffers, RowSet};
 use crate::scan::agg::AggregateBatch;
 use crate::scan::group_by::eval_group_by_chunk;
 use crate::scan::planner::fields::FieldDemand;
@@ -42,7 +42,7 @@ fn decode_output_columns(
     buffers: &ReadBuffers,
     exec_ctx: &mut ExecutionCtx,
     rows: &RowSet,
-    columns: &ColMask,
+    columns: &ColumnSelection,
 ) -> VortexResult<ArrayRef> {
     // An aggregate owing only cardinality skips even struct validity.
     if columns.is_empty() && snapshot.bindings.program.is_scalar_aggregate() {
@@ -52,7 +52,10 @@ fn decode_output_columns(
     if !columns.is_empty()
         && (peel_dict_plan(plan).is_some() || matches!(plan.as_ref(), Plan::Leaf(_)))
         && let Some(cached) = execution.decode_cache.col_cache.get_or_materialize(
-            snapshot.bindings.program.slot_for_field_id(FieldId(0)),
+            snapshot
+                .bindings
+                .program
+                .slot_for_field_ordinal(FieldOrdinal(0)),
             rows,
         )?
     {

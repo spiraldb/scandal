@@ -16,7 +16,7 @@ use futures::future::BoxFuture;
 use scandal::format::{ExpansionRequest, FileFormat};
 use scandal::io::ObjectSpec;
 use scandal::plan::LazyNode;
-use scandal::plan::{AggRequest, IoCx, MetadataRequest, ValueBound};
+use scandal::plan::{AggRequest, IoContext, MetadataRequest, ValueBound};
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_bail};
@@ -58,7 +58,7 @@ impl FileFormat for DuckDbFormat {
     fn open<'a>(
         &'a self,
         object: &'a ObjectSpec,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>> {
         async move {
             let metadata = DuckDbFile::open(object, &self.table, io).await?;
@@ -83,7 +83,11 @@ pub struct DuckDbFile {
 impl DuckDbFile {
     /// Reads the catalog of the file `object`, registering it on `io`'s scheduler, and table
     /// `table`'s metadata.
-    pub async fn open(object: &ObjectSpec, table: &str, io: &mut IoCx<'_>) -> VortexResult<Self> {
+    pub async fn open(
+        object: &ObjectSpec,
+        table: &str,
+        io: &mut IoContext<'_>,
+    ) -> VortexResult<Self> {
         let spec = object.clone();
         let object = io.bind_object(&spec)?;
         let db = DuckDbDatabase::open_catalog(
@@ -173,7 +177,7 @@ impl LazyNode for DuckDbFile {
     fn expand<'a>(
         &'a self,
         request: &'a ExpansionRequest,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<scandal::plan::Plan>>> {
         Box::pin(async move {
             if request.deletes().is_some() {

@@ -10,7 +10,7 @@ use rustc_hash::FxHashMap;
 use scandal::format::{Directory, FileFormat};
 use scandal::io::ObjectSpec;
 use scandal::operator::scan::Cardinality;
-use scandal::plan::{IoCx, LazyNode};
+use scandal::plan::{IoContext, LazyNode};
 
 use vortex_array::dtype::{DType, Nullability, StructFields};
 use vortex_arrow::ArrowSessionExt;
@@ -79,7 +79,7 @@ impl TableIo {
     ) -> DFResult<Arc<dyn LazyNode>> {
         let scope = self.scope();
         let mut session = scope.session();
-        let mut io = IoCx::new(&scope, &mut session);
+        let mut io = IoContext::new(&scope, &mut session);
         let id = io.bind_object(&spec).map_err(vortex_to_df_err)?;
         if let Some(bytes) = tail {
             io.set_opening_tail(id, bytes).map_err(vortex_to_df_err)?;

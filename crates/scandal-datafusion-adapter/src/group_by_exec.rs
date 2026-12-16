@@ -17,7 +17,7 @@ use datafusion::physical_plan::execution_plan::ReplaceChildrenOptions;
 use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::statistics::StatisticsArgs;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
-use scandal::plan::FieldId;
+use scandal::plan::FieldOrdinal;
 use vortex_array::dtype::DType;
 use vortex_expr::Expression;
 
@@ -40,8 +40,8 @@ use crate::expr::OpenTimeDynamicPruning;
 pub struct ScandalGroupByExec {
     source: Arc<ScandalExec>,
     key_expr: Expression,
-    key_col: Option<FieldId>,
-    key_referenced_cols: Arc<[FieldId]>,
+    key_col: Option<FieldOrdinal>,
+    key_referenced_cols: Arc<[FieldOrdinal]>,
     aggs: Arc<[ScandalAggExpr]>,
     output_schema: SchemaRef,
     output_partitions: usize,
@@ -56,8 +56,8 @@ impl ScandalGroupByExec {
     pub fn new(
         source: Arc<ScandalExec>,
         key_expr: Expression,
-        key_col: Option<FieldId>,
-        key_referenced_cols: Arc<[FieldId]>,
+        key_col: Option<FieldOrdinal>,
+        key_referenced_cols: Arc<[FieldOrdinal]>,
         aggs: Vec<ScandalAggExpr>,
         output_schema: SchemaRef,
         output_partitions: usize,
@@ -138,7 +138,7 @@ impl ScandalGroupByExec {
             zone_cols.dedup();
         }
 
-        let extra_dict_cols: Vec<FieldId> = self.key_col.into_iter().collect();
+        let extra_dict_cols: Vec<FieldOrdinal> = self.key_col.into_iter().collect();
 
         let opened = self.source.open_plan_for_custom_request(
             &zone_cols,

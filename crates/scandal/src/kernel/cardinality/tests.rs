@@ -7,7 +7,7 @@ use vortex_temporal::datetime::{Date, TimeUnit};
 
 use super::Cardinality::{Estimate, Exact};
 use super::ColumnFacts;
-use crate::plan::FieldId;
+use crate::plan::FieldOrdinal;
 
 fn bounds(lo: i128, hi: i128) -> ColumnFacts {
     ColumnFacts {
@@ -52,7 +52,7 @@ fn intersections_match_dense_rows_independent_of_predicate_grouping() {
                 let mut calls = 0;
                 let rows = Exact(21).filtered(&schema, group, |field| {
                     calls += 1;
-                    assert_eq!(field, FieldId(1));
+                    assert_eq!(field, FieldOrdinal(1));
                     bounds(-10, 10)
                 });
                 assert_eq!(calls, 1);

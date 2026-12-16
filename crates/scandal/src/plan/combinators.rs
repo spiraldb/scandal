@@ -32,8 +32,9 @@ pub(crate) use projection::SchemaProjection;
 
 use super::Plan;
 use super::traits::{
-    BoundExpression, DecodeCx, Field, FieldId, FieldMask, FieldMaskOps, FieldPath, FieldSource,
-    IoRequest, LeafNode, ReadBuffers, ReadPreview, RowSet, SeekGranularity, ZoneBounds, ZoneSource,
+    BoundExpression, DecodeContext, Field, FieldMask, FieldMaskOps, FieldOrdinal, FieldPath,
+    FieldSource, IoRequest, LeafNode, ReadBuffers, ReadPreview, RowSet, SeekGranularity,
+    ZoneBounds, ZoneSource,
 };
 
 // ============================================================================
@@ -98,7 +99,7 @@ impl LeafNode for ConstantLeaf {
         &self,
         rows: &RowSet,
         _bufs: &ReadBuffers,
-        _cx: &mut DecodeCx<'_>,
+        _cx: &mut DecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         let len = usize::try_from(rows.len())
             .map_err(|_| vortex_err!("ConstantLeaf RowSet length overflow: {}", rows.len()))?;
@@ -118,13 +119,13 @@ impl LeafNode for ConstantLeaf {
 pub struct ConstantEvidenceSource {
     dtype: DType,
     row_count: u64,
-    cols: FxHashMap<FieldId, (Scalar, ZoneStats)>,
+    cols: FxHashMap<FieldOrdinal, (Scalar, ZoneStats)>,
 }
 
 impl ConstantEvidenceSource {
     /// Bind constant columns to the field ordinals and row domain of `data`.
     #[must_use]
-    pub fn new(data: &Plan, columns: impl IntoIterator<Item = (FieldId, Scalar)>) -> Self {
+    pub fn new(data: &Plan, columns: impl IntoIterator<Item = (FieldOrdinal, Scalar)>) -> Self {
         let row_count = data.row_domain().estimated_rows();
         let mut cols = FxHashMap::default();
         for (id, val) in columns {
@@ -142,7 +143,7 @@ impl ConstantEvidenceSource {
     #[must_use]
     pub fn wrap(
         data: Arc<Plan>,
-        columns: impl IntoIterator<Item = (FieldId, Scalar)>,
+        columns: impl IntoIterator<Item = (FieldOrdinal, Scalar)>,
     ) -> Arc<Plan> {
         let evidence = Arc::new(Self::new(&data, columns));
         Arc::new(Plan::zoned(data, evidence))
@@ -150,7 +151,7 @@ impl ConstantEvidenceSource {
 
     /// Looks up the precomputed [`ZoneStats`] for `col`, if registered.
     #[must_use]
-    pub fn stats_for(&self, col: FieldId) -> Option<&ZoneStats> {
+    pub fn stats_for(&self, col: FieldOrdinal) -> Option<&ZoneStats> {
         self.cols.get(&col).map(|(_, st)| st)
     }
 }
@@ -315,7 +316,7 @@ impl LeafNode for RowIdLeaf {
         &self,
         rows: &RowSet,
         _bufs: &ReadBuffers,
-        _cx: &mut DecodeCx<'_>,
+        _cx: &mut DecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         let len = usize::try_from(rows.len())
             .map_err(|_| vortex_err!("RowIdLeaf RowSet length overflow: {}", rows.len()))?;
@@ -447,7 +448,7 @@ impl LeafNode for CastLeaf {
         &self,
         rows: &RowSet,
         bufs: &ReadBuffers,
-        cx: &mut DecodeCx<'_>,
+        cx: &mut DecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         let arr = self.input.decode(rows, bufs, cx)?;
         if arr.dtype() == &self.target_dtype {
@@ -463,7 +464,7 @@ impl LeafNode for CastLeaf {
 pub enum FieldMapping {
     /// Resolves to `file_col` in the underlying file [`FieldSource`], automatically inserting
     /// [`CastLeaf`] when the file column's [`DType`] differs from the table column's [`DType`].
-    Physical(FieldId),
+    Physical(FieldOrdinal),
     /// Missing or partition column filled in 0 I/O via [`ConstantLeaf`] (`NULL`, Hive key, or
     /// Iceberg v3 `initial-default`).
     Constant(Scalar),
@@ -471,7 +472,7 @@ pub enum FieldMapping {
     RowId { base_row_id: u64 },
 }
 
-/// `O(K)` schema-evolution [`FieldSource`] wrapper mapping table-level [`FieldId`]s onto a physical
+/// `O(K)` schema-evolution [`FieldSource`] wrapper mapping table-level [`FieldOrdinal`]s onto a physical
 /// file [`FieldSource`], injecting [`ConstantLeaf`], [`RowIdLeaf`], and [`CastLeaf`] widening on
 /// demand for ONLY projected/filtered columns.
 #[derive(Clone, Debug)]
@@ -587,7 +588,12 @@ impl FieldSource for RemapFieldSource {
         self.physical_fields.field_zones(&physical, rows)
     }
 
-    fn preview_reads(&self, field: FieldId, row_count: u64, rows: &RowSet) -> Option<ReadPreview> {
+    fn preview_reads(
+        &self,
+        field: FieldOrdinal,
+        row_count: u64,
+        rows: &RowSet,
+    ) -> Option<ReadPreview> {
         if row_count != self.row_count {
             return None;
         }

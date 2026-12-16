@@ -17,7 +17,8 @@ use scandal::compile::{CompiledConjunct, DictPushdownEligibility};
 use scandal::format::{ExpansionRequest, FileFormat, FooterLayout};
 use scandal::io::ObjectSpec;
 use scandal::plan::{
-    AggRequest, ColMask, FieldId, IoCx, LazyNode, MetadataRequest, Plan, ValueBound,
+    AggRequest, ColumnSelection, FieldOrdinal, IoContext, LazyNode, MetadataRequest, Plan,
+    ValueBound,
 };
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
@@ -58,7 +59,7 @@ impl FileFormat for ParquetFormat {
     fn open<'a>(
         &'a self,
         object: &'a ObjectSpec,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>> {
         async move {
             let file = ParquetFile::open(object, self.session.clone(), io).await?;
@@ -196,12 +197,12 @@ impl LazyNode for ParquetFile {
     fn expand<'a>(
         &'a self,
         request: &'a ExpansionRequest,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         async move { Ok(self.plan_file(request, io).await?.into_plan(request)) }.boxed()
     }
 
-    fn has_membership_index(&self, column: FieldId) -> bool {
+    fn has_membership_index(&self, column: FieldOrdinal) -> bool {
         ParquetBloomStore::leaf(&self.schema_map, column).is_some_and(|leaf| {
             self.metadata.row_groups().iter().any(|rg| {
                 rg.columns()
@@ -215,10 +216,13 @@ impl LazyNode for ParquetFile {
 
 /// Columns whose conjuncts can be evaluated on dictionary values, plus `extra`.
 #[must_use]
-pub fn dict_pushdown_cols(conjuncts: &[CompiledConjunct], extra: &[FieldId]) -> ColMask {
+pub fn dict_pushdown_cols(
+    conjuncts: &[CompiledConjunct],
+    extra: &[FieldOrdinal],
+) -> ColumnSelection {
     let filters = conjuncts.iter().filter_map(|c| match c.dict_pushdown() {
         DictPushdownEligibility::Eligible(col) => Some(col),
         DictPushdownEligibility::Ineligible(_) => None,
     });
-    ColMask::from_indices(filters.chain(extra.iter().copied()).collect())
+    ColumnSelection::from_indices(filters.chain(extra.iter().copied()).collect())
 }

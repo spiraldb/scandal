@@ -5,7 +5,7 @@ use std::sync::Arc;
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use scandal::format::{ExpansionRequest, PlanPart};
-use scandal::plan::{AggRequest, FieldId, IoCx, LazyNode, Plan, ValueBound};
+use scandal::plan::{AggRequest, FieldOrdinal, IoContext, LazyNode, Plan, ValueBound};
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
@@ -55,13 +55,17 @@ impl IcebergTable {
     async fn parts(
         &self,
         request: &ExpansionRequest,
-        io: &mut IoCx<'_>,
+        io: &mut IoContext<'_>,
     ) -> VortexResult<Vec<PlanPart>> {
         let width = io.admission_width(Some(request));
         self.files.expand_parts(request, io, width).await
     }
 
-    async fn plan(&self, request: &ExpansionRequest, io: &mut IoCx<'_>) -> VortexResult<Arc<Plan>> {
+    async fn plan(
+        &self,
+        request: &ExpansionRequest,
+        io: &mut IoContext<'_>,
+    ) -> VortexResult<Arc<Plan>> {
         PlanPart::into_plan(self.parts(request, io).await?, &self.dtype)
     }
 }
@@ -96,14 +100,14 @@ impl LazyNode for IcebergTable {
         self.files.value_bound(request)
     }
 
-    fn has_membership_index(&self, column: FieldId) -> bool {
+    fn has_membership_index(&self, column: FieldOrdinal) -> bool {
         self.files.has_membership_index(column)
     }
 
     fn expand<'a>(
         &'a self,
         request: &'a ExpansionRequest,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         self.plan(request, io).boxed()
     }
@@ -118,7 +122,7 @@ impl LazyNode for IcebergTable {
     fn expand_parts<'a>(
         &'a self,
         request: &'a ExpansionRequest,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
     ) -> Option<BoxFuture<'a, VortexResult<Vec<PlanPart>>>> {
         Some(self.parts(request, io).boxed())
     }

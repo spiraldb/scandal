@@ -5,7 +5,7 @@ use std::sync::Arc;
 use scandal::io::{IoScheduler, ObjectId, ObjectSpec};
 use scandal::kernel::{CompositeKeySpec, ProbeKey, RowKey, SortOrder};
 use scandal::operator::ordered::{KeySpanReadPlan, ZoneKeySpans};
-use scandal::plan::{FieldId, IoCx, Plan};
+use scandal::plan::{FieldOrdinal, IoContext, Plan};
 use vortex_array::buffer::BufferHandle;
 use vortex_error::{VortexResult, vortex_bail};
 use vortex_file::Footer;
@@ -31,7 +31,7 @@ impl VortexRun {
         object: &ObjectSpec,
         session: VortexSession,
         target_morsel_rows: Option<u64>,
-        io: &mut IoCx<'_>,
+        io: &mut IoContext<'_>,
     ) -> VortexResult<Self> {
         let id = io.bind_object(object)?;
         VortexPlanBuilder::new(session, id)
@@ -61,7 +61,7 @@ impl VortexRun {
     /// Describes a primitive key's metadata for a mixed-format merge or sorted probe.
     pub fn key_span_read_plan<K: ProbeKey + 'static>(
         &self,
-        key: FieldId,
+        key: FieldOrdinal,
     ) -> VortexResult<Option<KeySpanReadPlan<K>>> {
         self.group_read_plan(key, None, VortexKeySpans::decode_spec::<K>)
     }
@@ -82,7 +82,7 @@ impl VortexRun {
 
     fn group_read_plan<K>(
         &self,
-        key: FieldId,
+        key: FieldOrdinal,
         composite: Option<CompositeKeySpec>,
         decode: impl Fn(
             &VortexZoneMetaSpec,
@@ -114,13 +114,13 @@ impl VortexRun {
     }
 
     #[cfg(test)]
-    pub(crate) fn zone_spec(&self, key: FieldId) -> VortexResult<Option<VortexZoneMetaSpec>> {
+    pub(crate) fn zone_spec(&self, key: FieldOrdinal) -> VortexResult<Option<VortexZoneMetaSpec>> {
         VortexKeySpans::resolve_spec(&self.footer, key, self.object_id, &self.session)
     }
 }
 
 impl VortexPlanBuilder {
-    pub(crate) async fn open_run(self, io: &mut IoCx<'_>) -> VortexResult<VortexRun> {
+    pub(crate) async fn open_run(self, io: &mut IoContext<'_>) -> VortexResult<VortexRun> {
         let scheduler = Arc::clone(io.scheduler());
         let (footer, plan) = self
             .open_sans_io(scheduler.object_len(self.object_id), io)

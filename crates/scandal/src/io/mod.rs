@@ -1,6 +1,8 @@
 //! Owned hardened sans-IO I/O scheduler, swap-buffer session, RAII scope, and $O(1)$ `ReadBatch`.
 
+pub(crate) mod context;
 mod dependencies;
+pub(crate) mod read_buffers;
 pub(crate) use dependencies::ReadDependencies;
 pub mod metadata_cache;
 pub mod object;

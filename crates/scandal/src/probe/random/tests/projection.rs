@@ -19,8 +19,8 @@ use vortex_array::buffer::BufferHandle;
 use vortex_buffer::ByteBuffer;
 
 use crate::plan::{
-    ColMask, DecodeCx, Field, FieldId, FieldMask, FieldMaskOps, FieldPath, FieldSource, LeafNode,
-    Plan, ReadBuffers, RowSet,
+    ColumnSelection, DecodeContext, Field, FieldMask, FieldMaskOps, FieldOrdinal, FieldPath,
+    FieldSource, LeafNode, Plan, ReadBuffers, RowSet,
 };
 use crate::probe::random::{
     CompositeKey, KeySchema, RandomProbe, RandomProbeProgress, RandomProbeWave,
@@ -49,7 +49,7 @@ impl LeafNode for Packed {
         &self,
         rows: &RowSet,
         bufs: &ReadBuffers,
-        _: &mut DecodeCx<'_>,
+        _: &mut DecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         if let Some(target) = self.1 {
             assert!(bufs.get(&target).is_some());
@@ -128,7 +128,10 @@ fn composite_keys_respect_parent_validity_and_schema_order() -> VortexResult<()>
     let second = PrimitiveArray::from_iter([1_i64, 2]).into_array();
     for plan in layouts(second, Some([false, true]))? {
         let mut probe = RandomProbe::builder_default(plan)
-            .with_key_schema(KeySchema::composite(vec![FieldId(1), FieldId(0)], None))
+            .with_key_schema(KeySchema::composite(
+                vec![FieldOrdinal(1), FieldOrdinal(0)],
+                None,
+            ))
             .start();
         let key = |a: i64, b: i64| CompositeKey::new(vec![a.into(), b.into()]);
         probe.push_input(RandomProbeWave::from_composite_keys(vec![
@@ -162,8 +165,8 @@ fn packed_and_split_projections_agree_on_duplicate_rows_and_misses() -> VortexRe
     for plan in layouts(meta, None)? {
         let path = FieldPath::from_name("meta").push(Field::Name("x".into()));
         for (mask, width) in [
-            (ColMask::from_indices(vec![FieldId(1)]), 2),
-            (ColMask::from_paths([path]), 1),
+            (ColumnSelection::from_indices(vec![FieldOrdinal(1)]), 2),
+            (ColumnSelection::from_paths([path]), 1),
         ] {
             let mut probe = RandomProbe::open(
                 plan.clone(),
@@ -246,7 +249,7 @@ fn packed_fixed_list_projects_elements_on_hits_and_misses() -> VortexResult<()> 
         .push(Field::Name("x".into()));
     let mut probe = RandomProbe::open(
         leaf(fixed),
-        ColMask::from_paths([path]),
+        ColumnSelection::from_paths([path]),
         Arc::new(IoScheduler::new(IoLimits::unlimited(), None)),
     );
     probe.push_input(RandomProbeWave::from_global_row_ids([1, 99, 0, 1]))?;
@@ -294,7 +297,7 @@ fn empty_projection_still_fetches_packed_parent_validity() -> VortexResult<()> {
     .into_array();
     let mut probe = RandomProbe::open(
         Arc::new(Plan::Leaf(Arc::new(Packed(packed, Some(target))))),
-        ColMask::from_indices(Vec::new()),
+        ColumnSelection::from_indices(Vec::new()),
         io.clone(),
     );
     probe.push_input(RandomProbeWave::from_global_row_ids([1, 0]))?;
@@ -336,7 +339,7 @@ fn physical_narrowing_cannot_change_nan_or_zero_equality() -> VortexResult<()> {
     ] {
         let plan = leaf(PrimitiveArray::from_iter([-0.0_f64, f64::NAN]).into_array());
         let mut probe = RandomProbe::builder_default(plan)
-            .with_key_schema(KeySchema::sorted_primary(FieldId(0), order))
+            .with_key_schema(KeySchema::sorted_primary(FieldOrdinal(0), order))
             .start();
         probe.push_input(RandomProbeWave::from_scalar_keys([
             0.0_f64,
@@ -353,8 +356,8 @@ fn physical_narrowing_cannot_change_nan_or_zero_equality() -> VortexResult<()> {
 #[test]
 fn scalar_key_does_not_match_a_composite_prefix() -> VortexResult<()> {
     for schema in [
-        KeySchema::single(FieldId(0)),
-        KeySchema::composite(vec![FieldId(0), FieldId(1)], None),
+        KeySchema::single(FieldOrdinal(0)),
+        KeySchema::composite(vec![FieldOrdinal(0), FieldOrdinal(1)], None),
     ] {
         let mut probe =
             RandomProbe::builder_default(leaf(PrimitiveArray::from_iter([7_i64]).into_array()))
@@ -372,7 +375,7 @@ fn scalar_key_does_not_match_a_composite_prefix() -> VortexResult<()> {
 fn each_wave_checks_key_types_even_after_a_mixed_width_hit() -> VortexResult<()> {
     let plan = leaf(PrimitiveArray::from_iter([7_i64]).into_array());
     let mut probe = RandomProbe::builder_default(plan)
-        .with_key_schema(KeySchema::single(FieldId(0)))
+        .with_key_schema(KeySchema::single(FieldOrdinal(0)))
         .start();
     probe.push_input(RandomProbeWave::from_scalar_keys([
         Scalar::from(7_i32),
@@ -422,7 +425,7 @@ fn repeated_composite_keys_scatter_nullable_strings_and_mixed_widths() -> Vortex
     .into_array();
     let mut probe = RandomProbe::builder_default(leaf(input))
         .with_key_schema(KeySchema::composite(
-            vec![FieldId(0), FieldId(1), FieldId(2)],
+            vec![FieldOrdinal(0), FieldOrdinal(1), FieldOrdinal(2)],
             None,
         ))
         .start();

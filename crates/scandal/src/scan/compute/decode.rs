@@ -1,21 +1,21 @@
-use vortex_array::arrays::bool::BoolArrayExt;
-use vortex_array::arrays::struct_::StructArrayExt;
-use vortex_array::arrays::{BoolArray, ChunkedArray, DictArray, StructArray};
-use vortex_array::dtype::{FieldName, FieldNames, FieldPath};
+use vortex_array::arrays::StructArray;
+use vortex_array::dtype::{FieldNames, FieldPath};
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
-use vortex_error::{VortexResult, vortex_bail, vortex_err};
+use vortex_error::{VortexResult, vortex_bail};
+
+mod layout;
+mod structure;
 
 use super::DecodeCache;
 use crate::compile::ScanProgram;
 use crate::morsel::CanonicalSlots;
-use crate::plan::{ColMask, DecodeCx, FieldMask, FieldMaskOps, Plan, ReadBuffers, RowSet};
+use crate::plan::{
+    ColumnSelection, DecodeContext, FieldMask, FieldMaskOps, Plan, ReadBuffers, RowSet,
+};
 use crate::scan::planner::expansion::DeleteAction;
 
-use super::fields::ProjectedFields;
-use super::{
-    ComputeSnapshot, MorselExecution, PlanPath, PlanStep, masks_for_plan, step_list_element_masks,
-};
+use super::{ComputeSnapshot, MorselExecution, PlanPath, PlanStep, masks_for_plan};
 
 pub(crate) fn decode_column_plan(
     execution: &mut MorselExecution,
@@ -55,7 +55,7 @@ pub(super) fn decode_plan_with_cols(
     snapshot: &ComputeSnapshot,
     rows: &RowSet,
     buffers: &ReadBuffers,
-    project_cols: &ColMask,
+    project_cols: &ColumnSelection,
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
     let plan = execution.morsel.plan.as_ref();
@@ -194,365 +194,121 @@ pub(super) fn decode_selection(
     allow_canonicalize: bool,
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
-    let is_root = cur_path.is_some_and(FieldPath::is_root);
-    match plan {
-        Plan::Empty { dtype } => {
-            let array = Canonical::try_empty(dtype)?.into_array();
-            bindings.project_leaf(array, masks, is_root, exec_ctx)
-        }
-        Plan::Leaf(leaf) => {
-            let mut cx = DecodeCx::new(bindings.canonical_slots, &mut decode_cache.col_cache);
-            let array = leaf.decode(rows, buffers, &mut cx)?;
-            bindings.project_leaf(array, masks, is_root, exec_ctx)
-        }
-        Plan::Struct { fields, row_count } => {
-            let projected = ProjectedFields::resolve(
-                fields.as_ref(),
-                *row_count,
-                masks,
-                cur_path,
-                bindings.program,
-            )?;
-            let mut assembled: Vec<(usize, FieldName, ArrayRef)> = Vec::new();
-            for group in &projected.groups {
-                let start = assembled.len();
-                for field in &group.fields {
-                    let Some(slot) = field.slot else { break };
-                    let Some(cached) = decode_cache.col_cache.get_or_materialize(slot, rows)?
-                    else {
-                        break;
-                    };
-                    assembled.push((field.index, field.name.clone(), cached));
-                }
-                if assembled.len() - start == group.fields.len() {
-                    continue;
-                }
-                assembled.truncate(start);
-                let array = decode_selection(
-                    decode_cache,
-                    bindings,
-                    &group.plan,
-                    rows,
-                    buffers,
-                    &[FieldMask::All],
-                    &plan_path.push(group.step),
-                    None,
-                    allow_canonicalize,
-                    exec_ctx,
-                )?;
-                let packed = array.execute::<StructArray>(exec_ctx)?;
-                // Check the actual order as well as the declared mapping before any cache writes.
-                if packed.dtype() != group.plan.dtype()
-                    || u64::try_from(packed.len())? != rows.len()
-                {
-                    vortex_bail!(
-                        "Decoded FieldGroup does not match its declared schema or row count"
-                    );
-                }
-                for (field, col) in group.fields.iter().zip(packed.iter_unmasked_fields()) {
-                    let col = bindings.project_leaf(col.clone(), &field.masks, false, exec_ctx)?;
-                    if is_root && let Some(slot) = field.slot {
-                        decode_cache
-                            .col_cache
-                            .insert(slot, rows.clone(), col.clone());
-                    }
-                    assembled.push((field.index, field.name.clone(), col));
-                }
-            }
-            let count = assembled.len() + projected.singles.len();
-            let mut names = Vec::with_capacity(count);
-            let mut cols = Vec::with_capacity(count);
-            for (index, child) in &projected.singles {
-                let field = projected.field(*index)?;
-                let col = if let Some(slot) = field.slot
-                    && let Some(cached) = decode_cache.col_cache.get_or_materialize(slot, rows)?
-                {
-                    cached
-                } else {
-                    let arr = decode_selection(
-                        decode_cache,
-                        bindings,
-                        child,
-                        rows,
-                        buffers,
-                        &field.masks,
-                        &plan_path.push(field.step()),
-                        field.path.as_ref(),
-                        allow_canonicalize,
-                        exec_ctx,
-                    )?;
-                    if is_root && let Some(slot) = field.slot {
-                        decode_cache
-                            .col_cache
-                            .insert(slot, rows.clone(), arr.clone());
-                    }
-                    arr
-                };
-                if projected.groups.is_empty() {
-                    names.push(field.name.clone());
-                    cols.push(col);
-                } else {
-                    assembled.push((*index, field.name.clone(), col));
-                }
-            }
-            assembled.sort_unstable_by_key(|(index, _, _)| *index);
-            for (_, name, col) in assembled {
-                names.push(name);
-                cols.push(col);
-            }
-            let len = cols
-                .first()
-                .map_or_else(|| usize::try_from(rows.len()).unwrap_or(0), ArrayRef::len);
-            let validity = if let Some(val_plan) = fields.validity()? {
-                let val_plan_path = plan_path.push(PlanStep::StructValidity);
-                let val_arr = decode_selection(
-                    decode_cache,
-                    bindings,
-                    &val_plan,
-                    rows,
-                    buffers,
-                    &[FieldMask::All],
-                    &val_plan_path,
-                    None,
-                    false,
-                    exec_ctx,
-                )?;
-                let bool_arr = val_arr.execute::<BoolArray>(exec_ctx)?;
-                Validity::from(bool_arr.to_bit_buffer())
-            } else if fields.dtype().is_nullable() {
-                Validity::AllValid
-            } else {
-                Validity::NonNullable
-            };
-            let field_names: FieldNames = names.into_iter().collect();
-            Ok(StructArray::try_new(field_names, cols, len, validity)?.into_array())
-        }
-        Plan::Selected { data, restriction }
-            if {
-                restriction.validate(data)?;
-                restriction.apply(rows).len() != rows.len()
-            } =>
-        {
-            vortex_bail!("Nested request selection cannot shift positions within a column")
-        }
-        Plan::Deleted { deletes, .. }
-            if !matches!(
-                DeleteAction::choose(deletes.preloaded(), rows),
-                DeleteAction::Keep(kept) if kept.len() == rows.len()
-            ) =>
-        {
-            vortex_bail!("Nested deletes cannot remove or shift selected positions within a column")
-        }
-        Plan::Zoned { data, .. }
-        | Plan::Indexed { data, .. }
-        | Plan::Selected { data, .. }
-        | Plan::Deleted { data, .. } => decode_selection(
-            decode_cache,
-            bindings,
-            data,
+    let mut decoder = Decoder {
+        cache: decode_cache,
+        bindings,
+        buffers,
+        ctx: exec_ctx,
+    };
+    decoder.decode(
+        plan,
+        DecodeScope {
             rows,
-            buffers,
             masks,
-            plan_path,
-            cur_path,
+            path: plan_path,
+            field: cur_path,
             allow_canonicalize,
-            exec_ctx,
-        ),
-        Plan::Concat(seq) => {
-            let single = seq.partition_count() == 1;
-            // Root slots are keyed by local rows, which can coincide in adjacent partitions.
-            let isolate_slots = (is_root || bindings.program.is_none()) && !single;
-            let mut chunks = Vec::new();
-            for part in seq.selected(rows) {
-                let part = part?;
-                let child = part.partition_plan(None)?;
-                if child.is_proven_empty() {
-                    vortex_bail!(
-                        "cannot decode selected rows of pruned partition {}",
-                        part.index
-                    );
-                }
-                if isolate_slots {
-                    decode_cache.col_cache.clear();
-                }
-                let chunk = decode_selection(
-                    decode_cache,
-                    bindings,
-                    &child,
-                    &part.local_rows,
-                    buffers,
-                    masks,
-                    &plan_path.push(PlanStep::Child(part.index)),
-                    cur_path,
-                    allow_canonicalize,
-                    exec_ctx,
-                )?;
-                if chunk.len() as u64 != part.local_rows.len() {
-                    vortex_bail!(
-                        "partition {} decoded {} rows for {} selected positions",
-                        part.index,
-                        chunk.len(),
-                        part.local_rows.len()
-                    );
-                }
-                if single {
-                    return Ok(chunk);
-                }
-                if isolate_slots {
-                    decode_cache.col_cache.clear();
-                }
-                chunks.push(chunk);
-            }
-            match chunks.as_slice() {
-                [] => {
-                    let dtype = FieldMaskOps::project_dtype(seq.dtype(), masks);
-                    Canonical::try_empty(&dtype).map(IntoArray::into_array)
-                }
-                [_] => Ok(chunks.remove(0)),
-                [first, ..] => {
-                    let dtype = first.dtype().clone();
-                    Ok(ChunkedArray::try_new(chunks, dtype)?.into_array())
-                }
-            }
+        },
+    )
+}
+
+/// Resources shared across one traversal, including across changes of row domain.
+struct Decoder<'a> {
+    cache: &'a mut DecodeCache,
+    bindings: DecodeBindings<'a>,
+    buffers: &'a ReadBuffers,
+    ctx: &'a mut ExecutionCtx,
+}
+
+/// Physical cache identity follows the plan path. Logical field paths exist
+/// only where the scan can associate an expression with this projection.
+#[derive(Clone, Copy)]
+struct DecodeScope<'a> {
+    rows: &'a RowSet,
+    masks: &'a [FieldMask],
+    path: &'a PlanPath,
+    field: Option<&'a FieldPath>,
+    allow_canonicalize: bool,
+}
+
+impl<'a> DecodeScope<'a> {
+    fn is_root(self) -> bool {
+        self.field.is_some_and(FieldPath::is_root)
+    }
+
+    /// Validity, dictionary codes and dictionary values are physical inputs.
+    /// They have no independent expression or nested canonicalization policy.
+    fn physical(rows: &'a RowSet, masks: &'a [FieldMask], path: &'a PlanPath) -> Self {
+        Self {
+            rows,
+            masks,
+            path,
+            field: None,
+            allow_canonicalize: false,
         }
-        Plan::Dict {
-            codes,
-            values,
-            all_values_referenced,
-            share_id,
-            ..
-        } => {
-            let codes_path = plan_path.push(PlanStep::DictCodes);
-            let codes_arr = decode_selection(
-                decode_cache,
-                bindings,
+    }
+}
+
+impl Decoder<'_> {
+    fn decode(&mut self, plan: &Plan, scope: DecodeScope<'_>) -> VortexResult<ArrayRef> {
+        match plan {
+            Plan::Empty { dtype } => {
+                let array = Canonical::try_empty(dtype)?.into_array();
+                self.bindings
+                    .project_leaf(array, scope.masks, scope.is_root(), self.ctx)
+            }
+            Plan::Leaf(leaf) => {
+                let mut cx =
+                    DecodeContext::new(self.bindings.canonical_slots, &mut self.cache.col_cache);
+                let array = leaf.decode(scope.rows, self.buffers, &mut cx)?;
+                self.bindings
+                    .project_leaf(array, scope.masks, scope.is_root(), self.ctx)
+            }
+            Plan::Struct { fields, row_count } => {
+                self.structure(scope, fields.as_ref(), *row_count)
+            }
+            Plan::Selected { data, restriction } => {
+                restriction.validate(data)?;
+                if restriction.apply(scope.rows).len() != scope.rows.len() {
+                    vortex_bail!("Nested request selection cannot shift positions within a column")
+                }
+                self.decode(data, scope)
+            }
+            Plan::Deleted { data, deletes } => {
+                if !matches!(
+                    DeleteAction::choose(deletes.preloaded(), scope.rows),
+                    DeleteAction::Keep(kept) if kept.len() == scope.rows.len()
+                ) {
+                    vortex_bail!(
+                        "Nested deletes cannot remove or shift selected positions within a column"
+                    )
+                }
+                self.decode(data, scope)
+            }
+            Plan::Zoned { data, .. } | Plan::Indexed { data, .. } => self.decode(data, scope),
+            Plan::Concat(seq) => self.concat(scope, seq),
+            Plan::Dict {
                 codes,
-                rows,
-                buffers,
-                &[FieldMask::All],
-                &codes_path,
-                None,
-                false,
-                exec_ctx,
-            )?;
-            let values_path = plan_path.push(PlanStep::DictValues);
-            let mut values_arr =
-                if bindings.program.is_some() && masks.iter().any(FieldMask::matches_all) {
-                    bindings
-                        .canonical_slots
-                        .get_or_decode_values(*share_id, values, || {
-                            let val_rows = values.dictionary_value_rows()?;
-                            decode_selection(
-                                decode_cache,
-                                bindings,
-                                values,
-                                &val_rows,
-                                buffers,
-                                masks,
-                                &values_path,
-                                None,
-                                false,
-                                exec_ctx,
-                            )
-                        })?
-                } else {
-                    let val_rows = values.dictionary_value_rows()?;
-                    decode_selection(
-                        decode_cache,
-                        bindings,
-                        values,
-                        &val_rows,
-                        buffers,
-                        masks,
-                        &values_path,
-                        None,
-                        false,
-                        exec_ctx,
-                    )?
-                };
-            let canon_this_dict = allow_canonicalize
-                && cur_path.is_none_or(|p| {
-                    bindings
-                        .program
-                        .is_some_and(|program| program.should_canonicalize_dict_path(p))
-                });
-            if canon_this_dict
-                && masks.iter().any(FieldMask::matches_all)
-                && !values_arr.is_canonical()
-                && !CanonicalSlots::should_sparse_take(codes_arr.len(), values_arr.len())
-            {
-                values_arr =
-                    bindings
-                        .canonical_slots
-                        .get_or_insert_with(*share_id, &values_arr, |v| {
-                            v.clone()
-                                .execute::<Canonical>(exec_ctx)
-                                .map(IntoArray::into_array)
-                        })?;
+                values,
+                all_values_referenced,
+                share_id,
+                ..
+            } => self.dictionary(scope, codes, values, *share_id, *all_values_referenced),
+            Plan::List {
+                row_count,
+                dtype,
+                elements,
+                ..
+            } => self.list(scope, *row_count, dtype, elements),
+            Plan::AsyncLeaf(_) => {
+                if let Some(arr) = self.cache.async_leaf(scope.path, scope.rows, scope.masks) {
+                    return Ok(arr.clone());
+                }
+                vortex_bail!("Internal error: AsyncLeafNode cache miss in ComputeWork::execute")
             }
-            let mut dict_arr = DictArray::try_new(codes_arr, values_arr)?;
-            if *all_values_referenced
-                && codes.row_domain().exact_rows() == Some(dict_arr.len() as u64)
-            {
-                // SAFETY: `Plan::Dict` guarantees all values are referenced on an unfiltered full read.
-                dict_arr = unsafe { dict_arr.set_all_values_referenced(true) };
+            Plan::Lazy(_) => {
+                vortex_bail!("A lazy child must be expanded before positional column decoding")
             }
-            Ok(dict_arr.into_array())
-        }
-        Plan::List {
-            row_count,
-            dtype,
-            elements,
-            ..
-        } => {
-            let Some(bounds) = rows.bounds() else {
-                let pruned = FieldMaskOps::project_dtype(dtype, masks);
-                return Canonical::try_empty(&pruned).map(IntoArray::into_array);
-            };
-            let lo = bounds.start.min(*row_count);
-            let hi = bounds.end.min(*row_count);
-            if lo >= hi {
-                let pruned = FieldMaskOps::project_dtype(dtype, masks);
-                return Canonical::try_empty(&pruned).map(IntoArray::into_array);
-            }
-            let resolved = decode_cache
-                .get_resolved_list(plan_path, rows)
-                .cloned()
-                .ok_or_else(|| {
-                    vortex_err!("Internal error: unresolved Plan::List in ComputeWork::execute")
-                })?;
-            let elem_masks = step_list_element_masks(masks);
-            let elements_arr = if resolved.elem_rows.is_empty() {
-                let elem_dtype = dtype
-                    .as_list_element_opt()
-                    .map(|d| FieldMaskOps::project_dtype(d.as_ref(), &elem_masks))
-                    .ok_or_else(|| vortex_err!("expected List DType"))?;
-                Canonical::try_empty(&elem_dtype)?.into_array()
-            } else {
-                let elem_path = plan_path.push(PlanStep::ListElements);
-                decode_selection(
-                    decode_cache,
-                    bindings,
-                    elements,
-                    &resolved.elem_rows,
-                    buffers,
-                    &elem_masks,
-                    &elem_path,
-                    None,
-                    allow_canonicalize,
-                    exec_ctx,
-                )?
-            };
-            resolved.assemble(elements_arr, exec_ctx)
-        }
-        Plan::AsyncLeaf(_) => {
-            if let Some(arr) = decode_cache.async_leaf(plan_path, rows, masks) {
-                return Ok(arr.clone());
-            }
-            vortex_bail!("Internal error: AsyncLeafNode cache miss in ComputeWork::execute")
-        }
-        Plan::Lazy(_) => {
-            vortex_bail!("A lazy child must be expanded before positional column decoding")
         }
     }
 }

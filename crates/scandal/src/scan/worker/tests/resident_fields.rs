@@ -10,7 +10,7 @@ impl FieldSource for Described {
         self.0.dtype()
     }
 
-    fn resident_field_plan(&self, field: FieldId) -> Option<Arc<Plan>> {
+    fn resident_field_plan(&self, field: FieldOrdinal) -> Option<Arc<Plan>> {
         self.0.cols.get(field.0).cloned()
     }
 

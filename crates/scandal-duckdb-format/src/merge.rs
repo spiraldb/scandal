@@ -10,7 +10,7 @@ use scandal::io::{IoScheduler, ObjectId};
 use scandal::kernel::{DuplicateKeyPolicy, SortOrder};
 use scandal::operator::merge::{Merge, MergeBuilder, MergeKey};
 use scandal::operator::ordered::{OrderedRun, ZoneKeySpans};
-use scandal::plan::{ColMask, FieldId, Plan};
+use scandal::plan::{ColumnSelection, FieldOrdinal, Plan};
 
 use crate::catalog::DuckDbTableMeta;
 use crate::deser::MetadataBlockStore;
@@ -58,7 +58,7 @@ impl DuckDbTableMeta {
         &self,
         object_id: ObjectId,
         store: &Arc<MetadataBlockStore>,
-        key_col: FieldId,
+        key_col: FieldOrdinal,
         order: SortOrder,
     ) -> VortexResult<DuckDbMergeRun<K>> {
         let spans = self.sorted_probe_zones::<K>(store, key_col, order)?;
@@ -78,7 +78,7 @@ impl DuckDbDatabase {
     pub fn merge_run<K: MergeKey>(
         &self,
         table_name: &str,
-        key_col: FieldId,
+        key_col: FieldOrdinal,
         order: SortOrder,
     ) -> VortexResult<DuckDbMergeRun<K>> {
         let tbl = self
@@ -93,8 +93,8 @@ impl DuckDbDatabase {
     /// `RowGroup`s emit `0`-decode `MergeProgress::PassthroughZone`s.
     pub fn merge_builder<K: MergeKey>(
         runs: &[(&Self, &str)],
-        key_col: FieldId,
-        proj_cols: ColMask,
+        key_col: FieldOrdinal,
+        proj_cols: ColumnSelection,
         order: SortOrder,
         duplicate_key_policy: DuplicateKeyPolicy,
         scheduler: Arc<IoScheduler>,
@@ -115,8 +115,8 @@ pub trait DuckDbMergeExt<K: MergeKey>: Sized {
     /// Opens a sans-IO $K$-way [`Merge<K>`] over pre-built [`DuckDbMergeRun<K>`]s (`0..K`, oldest -> newest).
     fn builder_duckdb_runs(
         runs: Vec<DuckDbMergeRun<K>>,
-        key_col: FieldId,
-        proj_cols: ColMask,
+        key_col: FieldOrdinal,
+        proj_cols: ColumnSelection,
         order: SortOrder,
         duplicate_key_policy: DuplicateKeyPolicy,
         scheduler: Arc<IoScheduler>,
@@ -125,8 +125,8 @@ pub trait DuckDbMergeExt<K: MergeKey>: Sized {
     /// Opens a sans-IO $K$-way [`Merge<K>`] directly over `(db, table_name)` pairs (`0..K`, oldest -> newest).
     fn builder_duckdb_tables(
         runs: &[(&DuckDbDatabase, &str)],
-        key_col: FieldId,
-        proj_cols: ColMask,
+        key_col: FieldOrdinal,
+        proj_cols: ColumnSelection,
         order: SortOrder,
         duplicate_key_policy: DuplicateKeyPolicy,
         scheduler: Arc<IoScheduler>,
@@ -136,8 +136,8 @@ pub trait DuckDbMergeExt<K: MergeKey>: Sized {
 impl<K: MergeKey> DuckDbMergeExt<K> for Merge<K> {
     fn builder_duckdb_runs(
         runs: Vec<DuckDbMergeRun<K>>,
-        key_col: FieldId,
-        proj_cols: ColMask,
+        key_col: FieldOrdinal,
+        proj_cols: ColumnSelection,
         order: SortOrder,
         duplicate_key_policy: DuplicateKeyPolicy,
         scheduler: Arc<IoScheduler>,
@@ -155,8 +155,8 @@ impl<K: MergeKey> DuckDbMergeExt<K> for Merge<K> {
 
     fn builder_duckdb_tables(
         runs: &[(&DuckDbDatabase, &str)],
-        key_col: FieldId,
-        proj_cols: ColMask,
+        key_col: FieldOrdinal,
+        proj_cols: ColumnSelection,
         order: SortOrder,
         duplicate_key_policy: DuplicateKeyPolicy,
         scheduler: Arc<IoScheduler>,

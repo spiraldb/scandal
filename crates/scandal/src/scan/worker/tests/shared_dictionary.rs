@@ -38,8 +38,11 @@ fn like_conjuncts_share_values_but_keep_each_morsels_code_order() -> VortexResul
         }
     }
     let pred = and(like(col("name"), lit("a%")), like(col("name"), lit("%x"))).bind(&dtype)?;
-    let request =
-        ScanRequest::project_columns(&dtype, Some(pred), ColMask::from_indices(vec![FieldId(1)]))?;
+    let request = ScanRequest::project_columns(
+        &dtype,
+        Some(pred),
+        ColumnSelection::from_indices(vec![FieldOrdinal(1)]),
+    )?;
     let scan = Scan::builder(
         Plan::from_partitions(dtype, parts),
         request,

@@ -65,10 +65,11 @@ use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
 use scandal::plan::Emit;
 use scandal::plan::{
     AggRequest, AggregateArgs, AggregateEmptyOptions, AggregateFnId, AggregateFnRef,
-    AggregateFnVTable, AggregateFnVTableExt, Arity, BoundExpression, ChildName, ColMask, DecodeCx,
-    ExecutionArgs, FieldId, FieldMaskOps, FieldSource, IoCx, LeafNode, Plan, ReadBuffers, RowSet,
-    ScalarEmptyOptions, ScalarFnExecutionResult, ScalarFnExprExt, ScalarFnId, ScalarFnVTable,
-    ShareId, ZoneBounds, ZoneSelection, ZoneSource, and, col, eq, lit, not, pack,
+    AggregateFnVTable, AggregateFnVTableExt, Arity, BoundExpression, ChildName, ColumnSelection,
+    DecodeContext, ExecutionArgs, FieldMaskOps, FieldOrdinal, FieldSource, IoContext, LeafNode,
+    Plan, ReadBuffers, RowSet, ScalarEmptyOptions, ScalarFnExecutionResult, ScalarFnExprExt,
+    ScalarFnId, ScalarFnVTable, ShareId, ZoneBounds, ZoneSelection, ZoneSource, and, col, eq, lit,
+    not, pack,
 };
 
 fn make_exec_ctx() -> ExecutionCtx {
@@ -644,7 +645,7 @@ impl LeafNode for IoBackedArrayLeaf {
         &self,
         rows: &RowSet,
         bufs: &ReadBuffers,
-        _cx: &mut DecodeCx<'_>,
+        _cx: &mut DecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         let target = ReadTarget::new(self.object, ByteRead::range(self.offset, self.len_bytes));
         vortex_ensure!(
@@ -707,7 +708,7 @@ impl ZoneSource for TestFloatZoneSource {
         input: &BoundExpression,
         agg: &AggregateFnRef,
         stat_dtype: &DType,
-        _io: &mut IoCx<'_>,
+        _io: &mut IoContext<'_>,
     ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
         if !FieldMaskOps::pure_field_path(input).is_some_and(|fp| fp.parts().is_empty()) {
             return Box::pin(async { Ok(None) });
@@ -721,7 +722,7 @@ impl ZoneSource for TestFloatZoneSource {
         &'a self,
         req: &'a AggRequest,
         live_zones: &'a ZoneSelection,
-        _io: &'a mut IoCx<'_>,
+        _io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
         let zones = &self.zones;
         Box::pin(async move {
@@ -879,7 +880,7 @@ fn duckdb_checked_div_rejected_from_dict_pushdown_and_safe_on_unreferenced_zero(
     let request = ScanRequest::project_columns(
         &struct_dtype,
         Some(pred_div),
-        ColMask::from_indices(vec![FieldId(1)]),
+        ColumnSelection::from_indices(vec![FieldOrdinal(1)]),
     )?;
     let scan =
         Scan::open_with_scheduler(root_plan, request.clone(), scheduler, ScanOrder::RowOrdered)?;
@@ -944,18 +945,18 @@ fn clickhouse_ascii_lower_eq_pushes_to_dict_values_and_executes_in_emit_project(
     let pred_miss = pred_miss_expr.clone().bind(&struct_dtype)?;
     assert_eq!(
         DictPushdownCompiler::check(&pred_miss),
-        DictPushdownEligibility::Eligible(FieldId(0))
+        DictPushdownEligibility::Eligible(FieldOrdinal(0))
     );
     let composed = and(pred_miss_expr, not(eq(col("tag"), lit("NONE")))).bind(&struct_dtype)?;
     assert_eq!(
         DictPushdownCompiler::check(&composed),
-        DictPushdownEligibility::Eligible(FieldId(0))
+        DictPushdownEligibility::Eligible(FieldOrdinal(0))
     );
 
     let request_miss = ScanRequest::project_columns(
         &struct_dtype,
         Some(pred_miss),
-        ColMask::from_indices(vec![FieldId(1)]),
+        ColumnSelection::from_indices(vec![FieldOrdinal(1)]),
     )?;
 
     // 2. `Plan::Dict` `all_false` -> `ClickHouseAsciiLowerEq` runs ONCE over `D = 4` dictionary

@@ -33,7 +33,7 @@ use scandal::io::{
 };
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
-use scandal::plan::{ColMask, FieldId, IoCx, bound};
+use scandal::plan::{ColumnSelection, FieldOrdinal, IoContext, bound};
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{PrimitiveArray, StructArray};
@@ -184,11 +184,11 @@ mod tests {
         drv1.insert(obj1, pq_bytes.clone());
 
         // Probe schema via a lightweight metadata open or compile directly after open_pruned:
-        let needed_all = ColMask::from_indices(vec![FieldId(0), FieldId(1)]);
+        let needed_all = ColumnSelection::from_indices(vec![FieldOrdinal(0), FieldOrdinal(1)]);
         let plan1 = {
             let scope = sched1.scope();
             let mut open_sess = scope.session();
-            let mut node_io = IoCx::new(&scope, &mut open_sess);
+            let mut node_io = IoContext::new(&scope, &mut open_sess);
             // Build conjunct over `{ filter_col: i64, payload_col: i64 }`:
             let probe_dt = vortex_array::dtype::DType::Struct(
                 vortex_array::dtype::StructFields::new(
@@ -213,7 +213,7 @@ mod tests {
             let request_probe = ScanRequest::project_columns(
                 &probe_dt,
                 Some(pred_probe),
-                ColMask::from_indices(vec![FieldId(1)]),
+                ColumnSelection::from_indices(vec![FieldOrdinal(1)]),
             )?;
             let builder = ParquetPlanBuilder::new(pq_session1.clone(), obj1)
                 .with_tail_prefetch(512)
@@ -238,7 +238,7 @@ mod tests {
         let request1 = ScanRequest::project_columns(
             &schema_dt,
             Some(pred1),
-            ColMask::from_indices(vec![FieldId(1)]),
+            ColumnSelection::from_indices(vec![FieldOrdinal(1)]),
         )?;
 
         let scan1 =
@@ -321,13 +321,13 @@ mod tests {
         let request2 = ScanRequest::project_columns(
             &schema_dt,
             Some(pred2),
-            ColMask::from_indices(vec![FieldId(0), FieldId(1)]),
+            ColumnSelection::from_indices(vec![FieldOrdinal(0), FieldOrdinal(1)]),
         )?;
 
         let plan2 = {
             let scope = sched2.scope();
             let mut open_sess = scope.session();
-            let mut node_io = IoCx::new(&scope, &mut open_sess);
+            let mut node_io = IoContext::new(&scope, &mut open_sess);
             let expansion = request2.for_expansion(&pq_session2);
             let builder = ParquetPlanBuilder::new(pq_session2, obj2)
                 .with_tail_prefetch(512)

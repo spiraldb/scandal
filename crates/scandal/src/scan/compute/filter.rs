@@ -14,14 +14,14 @@ use vortex_mask::Mask;
 
 use crate::compile::{CompiledConjunct, DictPushdownEligibility, ScanProgram, apply_bound_rebound};
 use crate::morsel::CanonicalSlots;
-use crate::plan::{ColMask, FieldId, FieldMask, Plan, ReadBuffers, RowSet};
+use crate::plan::{ColumnSelection, FieldMask, FieldOrdinal, Plan, ReadBuffers, RowSet};
 use crate::scan::planner::Selection;
 use crate::scan::planner::evaluation::DictionaryInput;
 use crate::scan::planner::fields::FieldDemand;
 
 use super::{
-    CachedDictFilter, ComputeSnapshot, LiveInputs, MorselExecution, col_mask_contains_path,
-    decode_column_plan, subset_positional_mask,
+    CachedDictFilter, ComputeSnapshot, LiveInputs, MorselExecution, decode_column_plan,
+    selection_contains_path, subset_positional_mask,
 };
 
 #[cfg(test)]
@@ -58,7 +58,7 @@ pub(crate) fn should_use_full_span(
     conjunct: &CompiledConjunct,
     is_struct_root: bool,
     root_validity_plan: Option<&Arc<Plan>>,
-    filter_fields: &[(FieldId, Arc<Plan>, Vec<FieldMask>)],
+    filter_fields: &[(FieldOrdinal, Arc<Plan>, Vec<FieldMask>)],
     active_rows: &RowSet,
     morsel_rows: u64,
 ) -> bool {
@@ -72,7 +72,7 @@ pub(crate) fn should_use_full_span(
     }
     let mut has_full_cached = false;
     let all_cols_ok = filter_fields.iter().all(|(id, child, _)| {
-        let slot = program.slot_for_field_id(*id);
+        let slot = program.slot_for_field_ordinal(*id);
         if execution
             .decode_cache
             .col_cache
@@ -101,15 +101,15 @@ pub(crate) fn cache_remaining_filter_cols(
     execution: &mut MorselExecution,
     snapshot: &ComputeSnapshot,
     program: &ScanProgram,
-    decode_cols: &ColMask,
+    decode_cols: &ColumnSelection,
     c_idx: usize,
     prev_rows: &RowSet,
     target_rows: &RowSet,
-    full_decoded_cols: Vec<(FieldId, ArrayRef)>,
+    full_decoded_cols: Vec<(FieldOrdinal, ArrayRef)>,
     filter_mask: Option<&Mask>,
 ) {
     for (id, full_arr) in full_decoded_cols {
-        let slot = program.slot_for_field_id(id);
+        let slot = program.slot_for_field_ordinal(id);
         if execution.decode_cache.col_cache.has(slot, target_rows) {
             continue;
         }
@@ -155,7 +155,7 @@ pub(crate) fn cache_remaining_filter_cols(
 pub(crate) fn eval_conjunct_mask(
     conjunct: &CompiledConjunct,
     static_values: Option<&CanonicalSlots>,
-    cols: &[(FieldId, ArrayRef)],
+    cols: &[(FieldOrdinal, ArrayRef)],
     len: usize,
     root_dtype: &DType,
     root_validity: Option<Validity>,
@@ -400,7 +400,7 @@ pub(in crate::scan) fn apply_dict_codes_filter(
     }
     let decode_cols = FieldDemand::payload(program, &execution.morsel);
     let root_dtype = execution.morsel.plan.dtype();
-    let in_decode = col_mask_contains_path(&decode_cols, target_path, root_dtype);
+    let in_decode = selection_contains_path(&decode_cols, target_path, root_dtype);
     let live = LiveInputs::new(
         program,
         &decode_cols,
@@ -411,7 +411,7 @@ pub(in crate::scan) fn apply_dict_codes_filter(
     let still_needed = in_decode || live.filter_path(top_col, target_path);
     let canon_col = program.should_canonicalize_dict_path(target_path);
     let target_slot_opt = if target_path.parts().len() <= 1 {
-        Some(program.slot_for_field_id(top_col))
+        Some(program.slot_for_field_ordinal(top_col))
     } else {
         program.slot_for_path(target_path)
     };

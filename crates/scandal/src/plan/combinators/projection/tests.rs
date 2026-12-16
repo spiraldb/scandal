@@ -10,7 +10,7 @@ use vortex_error::VortexResult;
 use crate::format::SubtreeDemand;
 use crate::operator::scan::ScanRequest;
 use crate::plan::{
-    ConstantEvidenceSource, ConstantLeaf, FieldId, FieldMask, FieldPath, FieldSource,
+    ConstantEvidenceSource, ConstantLeaf, FieldMask, FieldOrdinal, FieldPath, FieldSource,
     PartitionRowIndex, PartitionSource, Plan, ReadPreview, RowSet, ShareId, col, eq, lit,
 };
 
@@ -108,8 +108,13 @@ impl FieldSource for Columns {
         &self.0
     }
 
-    fn preview_reads(&self, field: FieldId, row_count: u64, rows: &RowSet) -> Option<ReadPreview> {
-        assert_eq!(field, FieldId(1));
+    fn preview_reads(
+        &self,
+        field: FieldOrdinal,
+        row_count: u64,
+        rows: &RowSet,
+    ) -> Option<ReadPreview> {
+        assert_eq!(field, FieldOrdinal(1));
         assert_eq!(row_count, 4);
         assert_eq!(rows, &RowSet::from_range(1..3));
         Some(ReadPreview::Estimate(Vec::new()))
@@ -147,8 +152,11 @@ fn adapts_only_requested_partitions_and_preserves_projected_subfields() -> Vorte
         ("flag", DType::Bool(NonNullable)),
     ]);
     let projection = SchemaProjection::try_new(&table, &physical)?.unwrap();
-    assert_eq!(projection.physical_column(FieldId(2)), Some(FieldId(1)));
-    assert_eq!(projection.physical_column(FieldId(1)), None);
+    assert_eq!(
+        projection.physical_column(FieldOrdinal(2)),
+        Some(FieldOrdinal(1))
+    );
+    assert_eq!(projection.physical_column(FieldOrdinal(1)), None);
     let file = Arc::new(File {
         dtype: physical,
         opened: AtomicUsize::new(0),
@@ -179,14 +187,14 @@ fn adapts_only_requested_partitions_and_preserves_projected_subfields() -> Vorte
     };
     let rows = RowSet::from_range(1..3);
     assert!(matches!(
-        fields.preview_reads(FieldId(2), 4, &rows),
+        fields.preview_reads(FieldOrdinal(2), 4, &rows),
         Some(ReadPreview::Estimate(_))
     ));
     assert!(matches!(
-        fields.preview_reads(FieldId(1), 4, &rows),
+        fields.preview_reads(FieldOrdinal(1), 4, &rows),
         Some(ReadPreview::Exact(reads)) if reads.is_empty()
     ));
-    assert!(fields.preview_reads(FieldId(2), 3, &rows).is_none());
+    assert!(fields.preview_reads(FieldOrdinal(2), 3, &rows).is_none());
     let plans = fields.field_plans(&[
         subfield(),
         FieldMask::Exact(FieldPath::from_name("added")),

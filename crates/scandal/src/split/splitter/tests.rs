@@ -6,8 +6,10 @@ use vortex_error::{VortexResult, vortex_bail};
 use super::{FrontierSlot, PlanSegment, Splitter, SplitterStats};
 use crate::kernel::RowSet;
 use crate::operator::scan::ScanRequest;
-use crate::plan::{ColMask, FieldId, FieldMask, FieldMaskOps, FieldSource, SplitAdvice, SplitCost};
-use crate::plan::{DeleteSource, IoCx, Plan, RowIdLeaf};
+use crate::plan::{
+    ColumnSelection, FieldMask, FieldMaskOps, FieldOrdinal, FieldSource, SplitAdvice, SplitCost,
+};
+use crate::plan::{DeleteSource, IoContext, Plan, RowIdLeaf};
 use crate::split::SplitterProgress;
 use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
 
@@ -18,7 +20,7 @@ impl DeleteSource for Positions {
     fn fetch_deleted<'a>(
         &'a self,
         surviving: &'a RowSet,
-        _: &'a mut IoCx<'_>,
+        _: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<RowSet>> {
         Box::pin(async move { Ok(surviving.intersect(&self.0)) })
     }
@@ -163,7 +165,7 @@ impl crate::plan::LeafNode for AdvisedTestLeaf {
         &self,
         _rows: &RowSet,
         _bufs: &crate::plan::ReadBuffers,
-        _cx: &mut crate::plan::DecodeCx<'_>,
+        _cx: &mut crate::plan::DecodeContext<'_>,
     ) -> VortexResult<vortex_array::ArrayRef> {
         vortex_bail!("decode not used in splitter test")
     }
@@ -235,14 +237,15 @@ fn physical_cuts_use_only_requested_columns() -> VortexResult<()> {
         row_count: 100,
         fields: Arc::new(ColumnCuts(dtype.clone())),
     });
-    let invalid = ColMask::from_indices(vec![FieldId(0), FieldId(99)]);
+    let invalid = ColumnSelection::from_indices(vec![FieldOrdinal(0), FieldOrdinal(99)]);
     assert_eq!(
         FieldMaskOps::resolve_struct_indices(&dtype, &invalid.to_field_masks(&dtype)),
         [0]
     );
     assert!(ScanRequest::project_columns(&dtype, None, invalid).is_err());
-    for (fields, cut) in [(vec![FieldId(0)], 40), (vec![FieldId(1)], 60)] {
-        let request = ScanRequest::project_columns(&dtype, None, ColMask::from_indices(fields))?;
+    for (fields, cut) in [(vec![FieldOrdinal(0)], 40), (vec![FieldOrdinal(1)], 60)] {
+        let request =
+            ScanRequest::project_columns(&dtype, None, ColumnSelection::from_indices(fields))?;
         let SplitterProgress::Done(parts) = Splitter::builder(plan.clone(), 2)
             .with_request(request)
             .start()
@@ -262,8 +265,11 @@ fn physical_cuts_use_only_requested_columns() -> VortexResult<()> {
     );
     let projection = crate::plan::SchemaProjection::try_new(&table, &dtype)?.unwrap();
     let swapped = projection.apply(&plan)?;
-    let request =
-        ScanRequest::project_columns(&table, None, ColMask::from_indices(vec![FieldId(0)]))?;
+    let request = ScanRequest::project_columns(
+        &table,
+        None,
+        ColumnSelection::from_indices(vec![FieldOrdinal(0)]),
+    )?;
     let SplitterProgress::Done(parts) = Splitter::builder(swapped, 2)
         .with_request(request)
         .start()

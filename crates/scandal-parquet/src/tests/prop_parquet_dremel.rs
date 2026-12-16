@@ -25,7 +25,7 @@ use scandal::io::{
 };
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
-use scandal::plan::{ColMask, Expression, IoCx, col, eq, gt_eq, lit};
+use scandal::plan::{ColumnSelection, Expression, IoContext, col, eq, gt_eq, lit};
 use vortex_array::buffer::BufferHandle;
 use vortex_arrow::ExecuteArrowExt;
 use vortex_buffer::ByteBuffer;
@@ -99,9 +99,9 @@ fn read_with_scandal(
     let io_scope = scheduler.scope();
     let mut io_session = io_scope.session();
     let plan = {
-        let mut node_io = IoCx::new(&io_scope, &mut io_session);
+        let mut node_io = IoContext::new(&io_scope, &mut io_session);
         let builder = ParquetPlanBuilder::new(session, obj_id);
-        let all = ColMask::all();
+        let all = ColumnSelection::all();
         let mut fut = Box::pin(builder.open_pruned(len, &all, &[], &mut node_io));
         let waker = std::task::Waker::noop();
         let mut cx = std::task::Context::from_waker(waker);

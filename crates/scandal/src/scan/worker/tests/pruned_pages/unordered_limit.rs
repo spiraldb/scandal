@@ -18,7 +18,7 @@ impl ZoneSource for FirstPageOnly {
         &'a self,
         _: &'a BoundExpression,
         bounds: &'a ZoneBounds,
-        _: &'a mut IoCx<'_>,
+        _: &'a mut IoContext<'_>,
         _: &'a mut ExecutionCtx,
     ) -> Option<BoxFuture<'a, VortexResult<Option<Mask>>>> {
         let result = if self.0.fetch_add(1, Ordering::Relaxed) == 0 {

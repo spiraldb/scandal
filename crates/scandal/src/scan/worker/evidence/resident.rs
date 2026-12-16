@@ -78,7 +78,7 @@ impl EvidenceBinding {
         idx: usize,
         batch: &mut ProofBatch<'_>,
         progress: &mut PruningEvidence,
-        io: &mut IoCx<'_>,
+        io: &mut IoContext<'_>,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<()> {
         if let Some(proof) = &self.falsify
@@ -144,7 +144,7 @@ impl ScanWorker {
     pub(in crate::scan::worker) fn poll_resident(
         &mut self,
         bytes: usize,
-        run: impl for<'a, 's> FnOnce(&'a mut IoCx<'s>) -> BoxFuture<'a, VortexResult<Resident>>
+        run: impl for<'a, 's> FnOnce(&'a mut IoContext<'s>) -> BoxFuture<'a, VortexResult<Resident>>
         + Send
         + 'static,
     ) -> VortexResult<()> {

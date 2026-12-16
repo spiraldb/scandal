@@ -23,7 +23,7 @@ use scandal::host::VortexReadAtDriver;
 use scandal::io::{IoScheduler, ObjectId};
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanLease, ScanOrder};
-use scandal::plan::{Emit, IoCx, Plan};
+use scandal::plan::{Emit, IoContext, Plan};
 use vortex_array::dtype::{DType, FieldPath};
 use vortex_array::stats::{Precision, StatsSet};
 use vortex_array::stream::{ArrayStreamAdapter, SendableArrayStream};
@@ -549,7 +549,7 @@ impl OrderedFilePartition {
         } else {
             let scope = scheduler.scope();
             let mut session = scope.session();
-            let mut io = IoCx::new(&scope, &mut session);
+            let mut io = IoContext::new(&scope, &mut session);
             let (footer, preloaded) = pump
                 .drive_open(open_footer_sans_io(
                     object_id,

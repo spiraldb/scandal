@@ -10,7 +10,9 @@ use vortex_error::VortexResult;
 use crate::compile::{
     DictPushdownCompiler, DictPushdownEligibility, IneligibleReason, ScanProgram,
 };
-use crate::plan::{ColMask, Field, FieldId, FieldMask, FieldPath, LeafNode, Plan, RowSet, ShareId};
+use crate::plan::{
+    ColumnSelection, Field, FieldMask, FieldOrdinal, FieldPath, LeafNode, Plan, RowSet, ShareId,
+};
 use crate::scan::compute::{
     ComputeSnapshot, MorselExecution, ReadGoal, peel_dict_plan, resolve_path_in_plan,
 };
@@ -110,7 +112,7 @@ impl Planner {
 #[derive(Debug)]
 pub(in crate::scan) struct DictionaryInput {
     pub(in crate::scan) target_path: FieldPath,
-    pub(in crate::scan) top_col: FieldId,
+    pub(in crate::scan) top_col: FieldOrdinal,
     pub(in crate::scan) ancestor_validities: Vec<Arc<Plan>>,
     pub(in crate::scan) codes_plan: Arc<Plan>,
     pub(in crate::scan) values_plan: Arc<Plan>,
@@ -126,7 +128,7 @@ impl ComputeSnapshot {
         &self,
         execution: &MorselExecution,
         idx: usize,
-        field: FieldId,
+        field: FieldOrdinal,
         live: &RowSet,
     ) -> VortexResult<Option<DictionaryInput>> {
         let program = &self.bindings.program;
@@ -135,7 +137,7 @@ impl ComputeSnapshot {
             return Ok(None);
         };
         let cache = &execution.decode_cache.col_cache;
-        if cache.has(program.slot_for_field_id(field), live)
+        if cache.has(program.slot_for_field_ordinal(field), live)
             || program
                 .slot_for_path(path)
                 .is_some_and(|s| cache.has(s, live))
@@ -175,7 +177,7 @@ impl ComputeSnapshot {
         };
         if let DictPushdownEligibility::Eligible(target_path) = eligibility
             && &target_path == path
-            && resolved.top_field_id == field
+            && resolved.top_field_ordinal == field
         {
             Ok(Some(DictionaryInput {
                 target_path,
@@ -196,7 +198,7 @@ impl MorselExecution {
     /// Avoid opening a child or inspecting parent validity on the issuer.
     pub(in crate::scan) fn resident_leaves(
         &self,
-        columns: &ColMask,
+        columns: &ColumnSelection,
         mut accept: impl FnMut(&dyn LeafNode) -> bool,
     ) -> bool {
         let Plan::Struct { fields, row_count } = self.morsel.plan.as_ref() else {
@@ -223,9 +225,11 @@ impl MorselExecution {
                 let [Field::Name(name)] = path.parts() else {
                     return false;
                 };
-                schema.find(name).is_some_and(|idx| check(FieldId(idx)))
+                schema
+                    .find(name)
+                    .is_some_and(|idx| check(FieldOrdinal(idx)))
             });
         }
-        (0..schema.nfields()).all(|idx| check(FieldId(idx)))
+        (0..schema.nfields()).all(|idx| check(FieldOrdinal(idx)))
     }
 }

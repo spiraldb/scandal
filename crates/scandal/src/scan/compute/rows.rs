@@ -6,10 +6,12 @@ use vortex_buffer::BitBufferMut;
 use vortex_error::VortexResult;
 use vortex_mask::Mask;
 
-use crate::plan::{ColMask, Field, FieldId, FieldMask, FieldMaskOps, Plan, RowSet, ShareId};
+use crate::plan::{
+    ColumnSelection, Field, FieldMask, FieldMaskOps, FieldOrdinal, Plan, RowSet, ShareId,
+};
 
 #[inline]
-pub(crate) fn masks_for_plan(plan: &Plan, cols: &ColMask) -> Vec<FieldMask> {
+pub(crate) fn masks_for_plan(plan: &Plan, cols: &ColumnSelection) -> Vec<FieldMask> {
     cols.to_field_masks(plan.dtype())
 }
 
@@ -79,7 +81,7 @@ pub(crate) fn subset_positional_mask(superset: &RowSet, subset: &RowSet) -> Mask
 #[derive(Clone, Debug)]
 pub(crate) struct ResolvedFieldPathPlan {
     pub(crate) leaf_plan: Arc<Plan>,
-    pub(crate) top_field_id: FieldId,
+    pub(crate) top_field_ordinal: FieldOrdinal,
     pub(crate) any_ancestor_nullable: bool,
     pub(crate) ancestor_validities: Vec<Arc<Plan>>,
 }
@@ -96,7 +98,7 @@ pub(crate) fn resolve_path_in_plan(
         }
         return Ok(Some(ResolvedFieldPathPlan {
             leaf_plan: Arc::clone(root_plan),
-            top_field_id: FieldId(0),
+            top_field_ordinal: FieldOrdinal(0),
             any_ancestor_nullable: false,
             ancestor_validities: Vec::new(),
         }));
@@ -120,7 +122,7 @@ fn resolve_struct_path(
     let mut current: Option<Arc<Plan>> = None;
     let mut any_ancestor_nullable = false;
     let mut ancestor_validities = Vec::new();
-    let mut top_field_id = None;
+    let mut top_field_ordinal = None;
     for part in path.parts() {
         let Field::Name(name) = part else {
             return Ok(None);
@@ -176,33 +178,33 @@ fn resolve_struct_path(
             any_ancestor_nullable = true;
             ancestor_validities.push(validity);
         }
-        top_field_id.get_or_insert(FieldId(index));
+        top_field_ordinal.get_or_insert(FieldOrdinal(index));
         current = Some(child);
     }
-    let (Some(leaf_plan), Some(top_field_id)) = (current, top_field_id) else {
+    let (Some(leaf_plan), Some(top_field_ordinal)) = (current, top_field_ordinal) else {
         return Ok(None);
     };
     Ok(Some(ResolvedFieldPathPlan {
         leaf_plan,
-        top_field_id,
+        top_field_ordinal,
         any_ancestor_nullable,
         ancestor_validities,
     }))
 }
 
 #[must_use]
-pub(crate) fn col_mask_contains_path(
-    col_mask: &ColMask,
+pub(crate) fn selection_contains_path(
+    column_selection: &ColumnSelection,
     path: &FieldPath,
     root_dtype: &DType,
 ) -> bool {
-    if col_mask.is_empty() {
+    if column_selection.is_empty() {
         return false;
     }
-    if col_mask.is_all() {
+    if column_selection.is_all() {
         return true;
     }
-    if let Some(fms) = col_mask.field_masks() {
+    if let Some(fms) = column_selection.field_masks() {
         if path.parts().is_empty() {
             return !fms.is_empty();
         }
@@ -216,16 +218,16 @@ pub(crate) fn col_mask_contains_path(
         return true;
     }
     let top_id = match (path.parts().first(), root_dtype) {
-        (None, _) => FieldId(0),
+        (None, _) => FieldOrdinal(0),
         (Some(Field::Name(name)), DType::Struct(sf, _)) => {
             let Some(idx) = sf.find(name) else {
                 return false;
             };
-            FieldId(idx)
+            FieldOrdinal(idx)
         }
         _ => return true,
     };
-    col_mask.contains(top_id)
+    column_selection.may_contain(top_id)
 }
 
 #[cfg(test)]

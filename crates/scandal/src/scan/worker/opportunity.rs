@@ -13,7 +13,7 @@ use vortex_array::scalar_fn::builtin::get_item::GetItem;
 /// Root predicates select physical columns. A bound field path already
 /// selects its data, but the preview excludes enclosing validity streams.
 pub(super) enum FilterInput<'a> {
-    Root(&'a BoundExpression, &'a ColMask),
+    Root(&'a BoundExpression, &'a ColumnSelection),
     Field { data: &'a Plan, can_race: bool },
 }
 
@@ -21,8 +21,12 @@ impl ScanWorker {
     // Match the bound input by name and type, not by request ordinal. A bare
     // root, nested access or references to multiple physical fields make
     // the price of one column misleading.
-    pub(super) fn preview_field(expr: &BoundExpression, dtype: &DType) -> Option<FieldId> {
-        fn visit(expr: &BoundExpression, dtype: &DType, field: &mut Option<FieldId>) -> Option<()> {
+    pub(super) fn preview_field(expr: &BoundExpression, dtype: &DType) -> Option<FieldOrdinal> {
+        fn visit(
+            expr: &BoundExpression,
+            dtype: &DType,
+            field: &mut Option<FieldOrdinal>,
+        ) -> Option<()> {
             if expr.is_root() {
                 return None;
             }
@@ -72,7 +76,7 @@ impl InputPreview {
             FilterInput::Root(_, columns) => (plan, columns),
             FilterInput::Field { data, can_race } => {
                 can_overlap &= can_race;
-                (data, &ColMask::all())
+                (data, &ColumnSelection::all())
             }
         };
         // Deletes can only narrow the physical selection. Price the
@@ -266,7 +270,7 @@ impl ScanWorker {
         cost_inputs
     }
 
-    pub(super) fn leaf_row_elem_bytes(data: &Plan, filter_cols: &ColMask) -> u64 {
+    pub(super) fn leaf_row_elem_bytes(data: &Plan, filter_cols: &ColumnSelection) -> u64 {
         match data {
             Plan::Zoned { data, .. }
             | Plan::Indexed { data, .. }

@@ -19,7 +19,7 @@ use scandal::operator::probe::{
     SortedProbeOrderMode, SortedProbeProgress,
 };
 use scandal::operator::{ComputeResult, ComputeWork};
-use scandal::plan::{ColMask, FieldId, Plan};
+use scandal::plan::{ColumnSelection, FieldOrdinal, Plan};
 use vortex_array::ArrayRef;
 use vortex_error::VortexResult;
 
@@ -263,7 +263,7 @@ fn typed<K: Key>(
     c: &Case,
     op: &Operator,
     runs: Vec<Arc<Plan>>,
-    mask: ColMask,
+    mask: ColumnSelection,
     io: Arc<IoScheduler>,
 ) -> Box<dyn Operated> {
     match *op {
@@ -282,7 +282,7 @@ fn typed<K: Key>(
                         SortedProbeOrderMode::KeyOrdered,
                     ][usize::from(ordered)];
                     let matching = [MatchMode::Include, MatchMode::Exclude][usize::from(exclude)];
-                    let col = FieldId(column + 1);
+                    let col = FieldOrdinal(column + 1);
                     let probe = SortedProbe::builder(plan, col, mask, sort_order(order), mode, io)
                         .with_match_mode(matching)
                         .with_max_wave_keys(wave)
@@ -298,7 +298,7 @@ fn typed<K: Key>(
                     if let Probe::Keys { primary } = kind {
                         let order = primary.then(|| sort_order(order));
                         probe = probe.with_key_schema(KeySchema {
-                            key_cols: vec![FieldId(column + 1)],
+                            key_cols: vec![FieldOrdinal(column + 1)],
                             primary_sort: order,
                         });
                     }
@@ -328,7 +328,7 @@ fn typed<K: Key>(
             let runs = (runs.into_iter().enumerate())
                 .map(|(i, p)| (p, spans::<K>(c, i, column, order, zones)))
                 .collect();
-            let col = FieldId(column + 1);
+            let col = FieldOrdinal(column + 1);
             Box::new(Merge::<K>::open_runs(
                 runs,
                 col,
@@ -348,9 +348,9 @@ pub(super) fn open(
     runs: Vec<Arc<Plan>>,
     io: Arc<IoScheduler>,
 ) -> Box<dyn Operated> {
-    let mask = [FieldId(0)].into_iter();
-    let mask = ColMask::from_indices(
-        mask.chain(c.projection.iter().map(|&i| FieldId(i + 1)))
+    let mask = [FieldOrdinal(0)].into_iter();
+    let mask = ColumnSelection::from_indices(
+        mask.chain(c.projection.iter().map(|&i| FieldOrdinal(i + 1)))
             .collect(),
     );
     let column = match op {

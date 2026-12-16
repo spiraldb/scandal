@@ -24,7 +24,7 @@ impl IndexProbe {
     fn probe<'a>(
         &'a self,
         rows: Range<u64>,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {
         match self {
             Self::Direct(source, predicate) => source.eval_index(predicate, rows, io),

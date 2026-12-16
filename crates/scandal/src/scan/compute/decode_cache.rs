@@ -11,7 +11,7 @@ use vortex_error::VortexResult;
 use crate::compile::ScanProgram;
 use crate::io::IoRequest;
 use crate::morsel::{CanonicalSlots, ColumnCache};
-use crate::plan::{FieldId, FieldMask, LeafNode, Plan, ReadBuffers, RowSet};
+use crate::plan::{FieldMask, FieldOrdinal, LeafNode, Plan, ReadBuffers, RowSet};
 
 use super::decode::{DecodeBindings, decode_selection};
 use super::fields::ProjectedFields;
@@ -50,7 +50,7 @@ impl DecodeCache {
     pub(crate) fn direct_column(
         plan: &Arc<Plan>,
         masks: &[FieldMask],
-        col: FieldId,
+        col: FieldOrdinal,
     ) -> VortexResult<Option<Arc<Plan>>> {
         match plan.as_ref() {
             Plan::Leaf(_) | Plan::Concat(_) if col.0 == 0 && !plan.dtype().is_struct() => {
@@ -68,7 +68,7 @@ impl DecodeCache {
                 if child.dtype().is_struct() {
                     return Ok(None);
                 }
-                Self::direct_column(child, &[FieldMask::All], FieldId(0))
+                Self::direct_column(child, &[FieldMask::All], FieldOrdinal(0))
             }
             _ => Ok(None),
         }
@@ -186,7 +186,7 @@ impl DecodeCache {
                 let cached = is_root
                     && program.is_some_and(|program| {
                         self.col_cache
-                            .get(program.slot_for_field_id(FieldId(0)), rows)
+                            .get(program.slot_for_field_ordinal(FieldOrdinal(0)), rows)
                             .is_some()
                     });
                 if !cached && (program.is_none() || !masks.is_empty()) && !rows.is_empty() {

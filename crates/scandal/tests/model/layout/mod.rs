@@ -23,8 +23,9 @@ use scandal::io::{
 use scandal::kernel::LateMaterializationMode;
 use scandal::operator::scan::{Scan, ScanOptions, ScanOrder, ScanRequest};
 use scandal::plan::{
-    AggRequest, AggregateFnVTableExt, ColMask, Emit, FieldId, IntegerSum, NumericalAggregateOpts,
-    Plan, SumWidth, TotalOrderFloatExtremum, TotalOrderFloatOpts, col, pack,
+    AggRequest, AggregateFnVTableExt, ColumnSelection, Emit, FieldOrdinal, IntegerSum,
+    NumericalAggregateOpts, Plan, SumWidth, TotalOrderFloatExtremum, TotalOrderFloatOpts, col,
+    pack,
 };
 use scandal::split::{Splitter, SplitterProgress};
 use vortex_array::aggregate_fn::fns::{count::Count, max::Max, min::Min, sum_v2::SumV2};
@@ -237,9 +238,9 @@ pub(super) fn build(c: &Case) -> VortexResult<Engine> {
         _ => Plan::try_from_partitions(dtype.clone(), runs.clone())?,
     };
     let predicate = evidence.filter(c).bind(&dtype)?;
-    let mask = c.ordinal.then_some(FieldId(0)).into_iter();
+    let mask = c.ordinal.then_some(FieldOrdinal(0)).into_iter();
     let mask = mask
-        .chain(c.projection.iter().map(|&i| FieldId(i + 1)))
+        .chain(c.projection.iter().map(|&i| FieldOrdinal(i + 1)))
         .collect::<Vec<_>>();
     let (request, aggregates) = match &c.aggregate {
         None => {
@@ -250,7 +251,11 @@ pub(super) fn build(c: &Case) -> VortexResult<Engine> {
                 let project = pack(fields, Nullability::NonNullable).bind(&dtype)?;
                 ScanRequest::new(Some(predicate), Emit::Project(project))
             } else {
-                ScanRequest::project_columns(&dtype, Some(predicate), ColMask::from_indices(mask))?
+                ScanRequest::project_columns(
+                    &dtype,
+                    Some(predicate),
+                    ColumnSelection::from_indices(mask),
+                )?
             };
             let expected = output_dtype(c);
             let actual = request.expected_output_dtype();
@@ -269,7 +274,7 @@ pub(super) fn build(c: &Case) -> VortexResult<Engine> {
                 .measures
                 .iter()
                 .map(|&m| {
-                    let field = |c: usize| FieldId(c + 1);
+                    let field = |c: usize| FieldOrdinal(c + 1);
                     match m {
                         Measure::CountStar => Ok(AggRequest::row_count()),
                         Measure::Count(i) => {
@@ -311,7 +316,7 @@ pub(super) fn build(c: &Case) -> VortexResult<Engine> {
     };
     let order = match c.direction {
         Direction::Forward => ScanOrder::RowOrdered,
-        Direction::Reverse => ScanOrder::Reverse,
+        Direction::Reverse => ScanOrder::ReverseRowOrdered,
         Direction::Unordered => ScanOrder::Unordered,
     };
     let mode = match c.materialization {

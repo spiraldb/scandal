@@ -84,8 +84,8 @@ pub(crate) use self::project::{
     expr_contains_row_idx,
 };
 pub(crate) use self::rows::{
-    col_mask_contains_path, dtype_contains_list, masks_for_plan, peel_dict_plan,
-    resolve_path_in_plan, resolve_path_in_struct_ref, step_list_element_masks,
+    dtype_contains_list, masks_for_plan, peel_dict_plan, resolve_path_in_plan,
+    resolve_path_in_struct_ref, selection_contains_path, step_list_element_masks,
     subset_positional_mask,
 };
 
@@ -396,7 +396,7 @@ pub(super) enum MorselOperation {
         binding: BoundFilterInputs,
     },
     FilterParents {
-        columns: crate::plan::ColMask,
+        columns: crate::plan::ColumnSelection,
         target: Box<UnnestListTarget>,
     },
     Project {

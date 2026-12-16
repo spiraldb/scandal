@@ -13,7 +13,7 @@ use super::{
     PlanPath, masks_for_plan,
 };
 use crate::io::{IoRequest, ReadDependencies};
-use crate::plan::{ColMask, FieldPath, LeafNode, ReadBuffers, RowSet};
+use crate::plan::{ColumnSelection, FieldPath, LeafNode, ReadBuffers, RowSet};
 use crate::scan::planner::fields::ProjectInput;
 
 pub(in crate::scan) struct ProjectDependencies {
@@ -86,12 +86,12 @@ impl MorselExecution {
     fn projection_inputs(
         &self,
         snapshot: &ComputeSnapshot,
-        columns: &ColMask,
+        columns: &ColumnSelection,
         buffers: &mut ReadBuffers,
     ) -> VortexResult<Inputs> {
         let mut inputs = Inputs::default();
         let plan = &self.morsel.plan;
-        let mut collect = |rows: &RowSet, columns: &ColMask| {
+        let mut collect = |rows: &RowSet, columns: &ColumnSelection| {
             self.decode_cache.collect_inputs(
                 Some(&snapshot.bindings.program),
                 plan,

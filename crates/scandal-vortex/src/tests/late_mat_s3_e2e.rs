@@ -34,7 +34,7 @@ use scandal::io::{ByteRead, IoLimits, IoScheduler, ObjectSpec, PhysicalReadResul
 use scandal::kernel::{LateMaterializationMode, ObjectLatencyProfile};
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOptions, ScanOrder, ScanWorkerProgress};
-use scandal::plan::{ColMask, FieldId, Plan, and, col, gt_eq, lit, lt};
+use scandal::plan::{ColumnSelection, FieldOrdinal, Plan, and, col, gt_eq, lit, lt};
 
 fn make_vortex_session() -> VortexSession {
     let session = VortexSession::empty()
@@ -261,7 +261,7 @@ mod tests {
                 lt(col("quantity"), lit(24_i32)),
             )
             .bind(vxf.footer().layout().dtype())?;
-            let proj = ColMask::from_indices(vec![FieldId(5)]);
+            let proj = ColumnSelection::from_indices(vec![FieldOrdinal(5)]);
 
             // 1. Simulated object storage under `AlwaysLate` (2+ RTT waves).
             let sched_late = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));

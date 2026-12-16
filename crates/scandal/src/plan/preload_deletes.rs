@@ -7,7 +7,7 @@ use futures::future::BoxFuture;
 use futures::{FutureExt as _, StreamExt as _, TryStreamExt as _, stream};
 use vortex_error::VortexResult;
 
-use super::{DeleteSource, IoCx, PartitionSequence, Plan, PreloadedDeletes, RowSet};
+use super::{DeleteSource, IoContext, PartitionSequence, Plan, PreloadedDeletes, RowSet};
 use crate::split::ResolvedDeleteSource;
 
 impl dyn DeleteSource {
@@ -16,7 +16,7 @@ impl dyn DeleteSource {
     pub async fn fetch_union(
         sources: &[Arc<Self>],
         surviving: &RowSet,
-        io: &IoCx<'_>,
+        io: &IoContext<'_>,
     ) -> VortexResult<RowSet> {
         if sources.is_empty() || surviving.is_empty() {
             return Ok(RowSet::empty());
@@ -28,7 +28,7 @@ impl dyn DeleteSource {
                 async move {
                     let mut session = scope.session();
                     sources[index]
-                        .fetch_deleted(surviving, &mut IoCx::new(&scope, &mut session))
+                        .fetch_deleted(surviving, &mut IoContext::new(&scope, &mut session))
                         .await
                 }
             })
@@ -44,7 +44,7 @@ impl dyn DeleteSource {
     pub(crate) async fn preload(
         self: &Arc<Self>,
         row_count: u64,
-        io: &mut IoCx<'_>,
+        io: &mut IoContext<'_>,
     ) -> VortexResult<Arc<Self>> {
         match self.preloaded() {
             PreloadedDeletes::Lazy => {
@@ -65,7 +65,7 @@ impl Plan {
     /// when materialized.
     pub fn preload_deletes<'a>(
         self: &'a Arc<Self>,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Self>>> {
         async move {
             Ok(match self.as_ref() {
@@ -121,7 +121,7 @@ mod tests {
     use crate::io::{IoLimits, IoScheduler};
     use crate::operator::scan::ScanRequest;
     use crate::plan::combinators::ConstantLeaf;
-    use crate::plan::{DeleteSource, FieldId, IoCx, Plan, PreloadedDeletes, RowSet};
+    use crate::plan::{DeleteSource, FieldOrdinal, IoContext, Plan, PreloadedDeletes, RowSet};
 
     /// Deletes `deleted`, read only when asked.
     #[derive(Debug)]
@@ -134,7 +134,7 @@ mod tests {
         fn fetch_deleted<'a>(
             &'a self,
             surviving: &'a RowSet,
-            _io: &'a mut IoCx<'_>,
+            _io: &'a mut IoContext<'_>,
         ) -> BoxFuture<'a, VortexResult<RowSet>> {
             self.fetches.fetch_add(1, Ordering::Relaxed);
             let deleted = surviving.intersect(&self.deleted);
@@ -162,12 +162,12 @@ mod tests {
         let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
         let scope = scheduler.scope();
         let mut session = scope.session();
-        let mut io = IoCx::new(&scope, &mut session);
+        let mut io = IoContext::new(&scope, &mut session);
         for preload_deletes in [false, true] {
             let request = ScanRequest::from_program(Arc::clone(&program))
                 .with_requirements(ScanRequirements {
                     ordered: Some(OrderedScanRequirement {
-                        column: FieldId(0),
+                        column: FieldOrdinal(0),
                         descending: false,
                         verify_within_zones: false,
                         fine_zones: true,
@@ -230,7 +230,7 @@ mod tests {
         let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
         let scope = scheduler.scope();
         let mut session = scope.session();
-        let mut io = IoCx::new(&scope, &mut session);
+        let mut io = IoContext::new(&scope, &mut session);
         let plan = plan
             .preload_deletes(&mut io)
             .now_or_never()

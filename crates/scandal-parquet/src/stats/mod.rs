@@ -27,7 +27,7 @@ use vortex_error::{VortexResult, vortex_err};
 use vortex_session::VortexSession;
 
 use scandal::compile::ZoneStats;
-use scandal::plan::FieldId;
+use scandal::plan::FieldOrdinal;
 
 mod pages;
 mod pruning;
@@ -154,7 +154,7 @@ impl ParquetStatsExtractor {
     pub fn extract_row_group_stats(
         metadata: &ParquetMetaData,
         schema_map: &ParquetSchemaMap,
-        field: FieldId,
+        field: FieldOrdinal,
         session: &VortexSession,
     ) -> VortexResult<Option<Vec<ZoneStats>>> {
         if metadata.num_row_groups() == 0 {
@@ -173,7 +173,7 @@ impl ParquetStatsExtractor {
 
     pub(crate) fn single_leaf(
         schema: &ParquetSchemaMap,
-        field: FieldId,
+        field: FieldOrdinal,
     ) -> Option<(usize, &Arc<Field>)> {
         let leaves = schema.leaf_range(field)?;
         if leaves.len() != 1 {
@@ -192,7 +192,7 @@ impl ParquetStatsExtractor {
     pub(crate) fn selected_group_stats<'a>(
         metadata: &'a ParquetMetaData,
         schema_map: &'a ParquetSchemaMap,
-        field: FieldId,
+        field: FieldOrdinal,
         session: &VortexSession,
         groups: impl ExactSizeIterator<Item = &'a RowGroupMetaData> + Clone,
     ) -> VortexResult<Option<impl Iterator<Item = VortexResult<ZoneStats>>>> {
@@ -301,7 +301,7 @@ impl ParquetStatsExtractor {
         metadata: &ParquetMetaData,
         schema_map: &ParquetSchemaMap,
         row_group_idx: usize,
-        field: FieldId,
+        field: FieldOrdinal,
         session: &VortexSession,
     ) -> VortexResult<Option<PageZoneStats>> {
         let Some((leaf, arrow_field)) = Self::single_leaf(schema_map, field) else {

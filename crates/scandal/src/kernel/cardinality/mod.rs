@@ -21,7 +21,7 @@ use vortex_functions::between::Between;
 use vortex_functions::is_null::IsNull;
 use vortex_functions::like::Like;
 
-use crate::plan::{BooleanOperator, CompareOperator, FieldId};
+use crate::plan::{BooleanOperator, CompareOperator, FieldOrdinal};
 
 /// Live rows in the relation exposed to a query optimizer. Only an exact
 /// count can also be used as an upper bound.
@@ -89,7 +89,7 @@ impl Cardinality {
         self,
         dtype: &DType,
         predicates: impl IntoIterator<Item = &'a Expression>,
-        facts: impl FnMut(FieldId) -> ColumnFacts,
+        facts: impl FnMut(FieldOrdinal) -> ColumnFacts,
     ) -> Self {
         let mut predicates = predicates.into_iter().peekable();
         if predicates.peek().is_none() || self == Self::Exact(0) {
@@ -114,21 +114,21 @@ struct Estimator<'a, F> {
     rows: u64,
     dtype: &'a DType,
     lookup: F,
-    cache: FxHashMap<FieldId, ColumnFacts>,
+    cache: FxHashMap<FieldOrdinal, ColumnFacts>,
 }
 
 // Keep comparisons in field coordinates until we have combined overlapping
 // constraints. Across fields we lack joint statistics, so use the smallest
 // marginal for AND and the largest for OR (complete correlation).
 enum Term {
-    Field(FieldId, Selection),
+    Field(FieldOrdinal, Selection),
     Rows(u64),
 }
 
 #[derive(Default)]
 struct Group {
     union: bool,
-    fields: FxHashMap<FieldId, Selection>,
+    fields: FxHashMap<FieldOrdinal, Selection>,
     other: Option<u64>,
 }
 
@@ -142,16 +142,19 @@ impl Group {
     }
 }
 
-impl<F: FnMut(FieldId) -> ColumnFacts> Estimator<'_, F> {
-    fn field(&self, expr: &Expression) -> Option<FieldId> {
+impl<F: FnMut(FieldOrdinal) -> ColumnFacts> Estimator<'_, F> {
+    fn field(&self, expr: &Expression) -> Option<FieldOrdinal> {
         let name = expr.as_opt::<GetItem>()?;
         if !expr.children().first()?.is_root() {
             return None;
         }
-        self.dtype.as_struct_fields_opt()?.find(name).map(FieldId)
+        self.dtype
+            .as_struct_fields_opt()?
+            .find(name)
+            .map(FieldOrdinal)
     }
 
-    fn facts(&mut self, field: FieldId) -> ColumnFacts {
+    fn facts(&mut self, field: FieldOrdinal) -> ColumnFacts {
         *self.cache.entry(field).or_insert_with(|| {
             let mut facts = (self.lookup)(field);
             if !self.dtype.is_nullable()
@@ -258,7 +261,7 @@ impl<F: FnMut(FieldId) -> ColumnFacts> Estimator<'_, F> {
             }
             return Some(Term::Field(field, Selection::typical(negative)));
         }
-        let literal = |field: FieldId, expr: &Expression| {
+        let literal = |field: FieldOrdinal, expr: &Expression| {
             let dtype = self.dtype.as_struct_fields_opt()?.field_by_index(field.0)?;
             ColumnFacts::coordinate(&dtype, expr.as_opt::<Literal>()?)
         };

@@ -13,7 +13,7 @@ use crate::io::{
     ReadTarget,
 };
 use crate::kernel::{CompositeKeySpec, SortOrder};
-use crate::plan::{FieldId, Plan};
+use crate::plan::{FieldOrdinal, Plan};
 use crate::sync::Waiter;
 
 type Decoder<K> =
@@ -27,7 +27,7 @@ type Decoder<K> =
 pub struct KeySpanReadPlan<K> {
     plan: Arc<Plan>,
     scheduler: Arc<IoScheduler>,
-    key: FieldId,
+    key: FieldOrdinal,
     composite: Option<CompositeKeySpec>,
     groups: Vec<(ReadTarget, Decoder<K>)>,
 }
@@ -38,7 +38,7 @@ impl<K> KeySpanReadPlan<K> {
     pub fn new(
         plan: Arc<Plan>,
         scheduler: Arc<IoScheduler>,
-        key: FieldId,
+        key: FieldOrdinal,
         composite: Option<CompositeKeySpec>,
     ) -> Self {
         Self {
@@ -81,7 +81,7 @@ impl<K> PendingKeySpanReads<K> {
     pub(crate) fn submit<'a>(
         read_plans: Vec<(usize, KeySpanReadPlan<K>)>,
         plan: impl Fn(usize) -> Option<&'a Arc<Plan>>,
-        key: FieldId,
+        key: FieldOrdinal,
         composite: Option<&CompositeKeySpec>,
         scope: &IoScope,
         session: &mut IoSession,
@@ -180,7 +180,7 @@ mod tests {
         PhysicalReadResult, ReadBatchBuilder, ReadTarget,
     };
     use crate::kernel::{SortOrder, ZoneKeySpan};
-    use crate::plan::{FieldId, Plan};
+    use crate::plan::{FieldOrdinal, Plan};
 
     #[test]
     fn rejects_misbound_groups_before_submitting_any_run() {
@@ -188,7 +188,7 @@ mod tests {
         let scope = scheduler.scope();
         let mut session = scope.session();
         let plan = Arc::new(Plan::Empty { dtype: DType::Null });
-        let key = FieldId(0);
+        let key = FieldOrdinal(0);
         let read_plan = || {
             let mut read_plan =
                 KeySpanReadPlan::<i64>::new(Arc::clone(&plan), Arc::clone(&scheduler), key, None);
@@ -203,7 +203,7 @@ mod tests {
         let mut wrong_namespace = read_plan();
         wrong_namespace.scheduler = Arc::new(IoScheduler::default());
         let mut wrong_key = read_plan();
-        wrong_key.key = FieldId(1);
+        wrong_key.key = FieldOrdinal(1);
         let mut mixed_objects = read_plan();
         mixed_objects.push(
             ReadTarget::new(ObjectId(1), ByteRead::range(8, 8)),

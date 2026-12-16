@@ -30,7 +30,7 @@ use datafusion::physical_plan::statistics::StatisticsArgs;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use datafusion_physical_expr_common::physical_expr::is_volatile;
 use scandal::operator::scan::ScanRequest;
-use scandal::plan::{Emit, FieldId, FieldPath, UnnestNullHandling, UnnestSpec};
+use scandal::plan::{Emit, FieldOrdinal, FieldPath, UnnestNullHandling, UnnestSpec};
 use vortex_array::dtype::DType;
 use vortex_expr::{Expression, and_collect};
 
@@ -384,11 +384,11 @@ impl ExecutionPlan for ScandalUnnestExec {
             } else if let Some(vx_expr) = converter.try_convert(&remapped, table_schema)?
                 && is_infallible(&vx_expr)
             {
-                let mut cols: Vec<FieldId> = collect_columns(&remapped)
+                let mut cols: Vec<FieldOrdinal> = collect_columns(&remapped)
                     .into_iter()
                     .filter_map(|c| {
                         let idx = c.index();
-                        (idx < table_schema.fields().len()).then_some(FieldId(idx))
+                        (idx < table_schema.fields().len()).then_some(FieldOrdinal(idx))
                     })
                     .collect();
                 cols.sort_unstable();

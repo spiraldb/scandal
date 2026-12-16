@@ -4,7 +4,7 @@ use vortex_array::dtype::{DType, FieldNames, FieldPath, Nullability, StructField
 
 use vortex_error::VortexResult;
 
-use crate::plan::{FieldId, FieldMask, FieldSource, Plan};
+use crate::plan::{FieldMask, FieldOrdinal, FieldSource, Plan};
 
 use super::{resolve_path_in_plan, resolve_path_in_struct_ref};
 
@@ -52,7 +52,7 @@ fn path_proofs_require_a_unique_matching_ordinal() -> VortexResult<()> {
     let path = FieldPath::from_name("target");
     let siblings = root(0, vec![(0, Arc::clone(&other)), (1, Arc::clone(&target))]);
     let resolved = resolve_path_in_plan(&siblings, &path)?.expect("target is present");
-    assert_eq!(resolved.top_field_id, FieldId(1));
+    assert_eq!(resolved.top_field_ordinal, FieldOrdinal(1));
     assert!(Arc::ptr_eq(&resolved.leaf_plan, &target));
     let (element, _) = resolve_path_in_struct_ref(&siblings, &path)?.expect("target is present");
     assert!(Arc::ptr_eq(&element, &target));

@@ -7,7 +7,8 @@ use scandal::kernel::ObjectLatencyProfile;
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{EvidencePolicy, Scan, ScanOptions, ScanOrder};
 use scandal::plan::{
-    ColMask, DeleteSource, FieldId, IoCx, LazyNode, Plan, PreloadedDeletes, RowSet, bound,
+    ColumnSelection, DeleteSource, FieldOrdinal, IoContext, LazyNode, Plan, PreloadedDeletes,
+    RowSet, bound,
 };
 use vortex_error::VortexResult;
 
@@ -24,7 +25,7 @@ impl DeleteSource for Deleted {
     fn fetch_deleted<'a>(
         &'a self,
         live: &'a RowSet,
-        _io: &'a mut IoCx<'_>,
+        _io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<RowSet>> {
         Box::pin(async move { Ok(live.intersect(&self.0)) })
     }
@@ -48,7 +49,7 @@ fn membership_keeps_original_delete_offsets_and_empty_vectors_do_no_extra_io() -
         let mut request = ScanRequest::project_columns(
             file.dtype(),
             Some(filter),
-            ColMask::from_indices(vec![FieldId(1)]),
+            ColumnSelection::from_indices(vec![FieldOrdinal(1)]),
         )?;
         let deleted = deletes
             .as_ref()

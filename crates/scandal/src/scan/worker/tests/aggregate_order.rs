@@ -30,7 +30,7 @@ impl ZoneSource for LaterFact {
         &'a self,
         request: &'a AggRequest,
         zones: &'a ZoneSelection,
-        _: &'a mut IoCx<'_>,
+        _: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
         let partial = match self {
             Self::Selectors if request.func.is::<First>() => {
@@ -268,11 +268,11 @@ fn later_sibling_residual_cannot_overtake_blocked_first() -> VortexResult<()> {
         Arc::new(LaterFact::Max),
     ));
     let measures = vec![
-        AggRequest::top_field(&dtype, FieldId(0), First.bind(EmptyOptions))?,
-        AggRequest::top_field(&dtype, FieldId(0), Last.bind(EmptyOptions))?,
+        AggRequest::top_field(&dtype, FieldOrdinal(0), First.bind(EmptyOptions))?,
+        AggRequest::top_field(&dtype, FieldOrdinal(0), Last.bind(EmptyOptions))?,
         AggRequest::top_field(
             &dtype,
-            FieldId(1),
+            FieldOrdinal(1),
             Max.bind(NumericalAggregateOpts::default()),
         )?,
     ];
@@ -551,7 +551,7 @@ impl LazyNode for Manifest {
     fn expand<'a>(
         &'a self,
         _: &'a ExpansionRequest,
-        _: &'a mut IoCx<'_>,
+        _: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         ready(Ok(self.0.clone())).boxed()
     }

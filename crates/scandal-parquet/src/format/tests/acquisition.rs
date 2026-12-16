@@ -16,7 +16,9 @@ use scandal::io::{ByteRead, IoLimits, IoScheduler, ObjectId, ObjectIdentity, Obj
 use scandal::kernel::ObjectLatencyProfile;
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{EvidencePolicy, Scan, ScanOptions, ScanOrder, ScanWorkerProgress};
-use scandal::plan::{ColMask, CompareOperator, FieldId, IoCx, LazyNode, Plan, bound, col, dynamic};
+use scandal::plan::{
+    ColumnSelection, CompareOperator, FieldOrdinal, IoContext, LazyNode, Plan, bound, col, dynamic,
+};
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{PrimitiveArray, StructArray};
@@ -321,7 +323,7 @@ fn open_columns(
     let object = scheduler.register(spec.clone());
     let scope = scheduler.scope();
     let mut session = scope.session();
-    let mut io = IoCx::new(&scope, &mut session);
+    let mut io = IoContext::new(&scope, &mut session);
     let loader = ParquetMetadataLoader::new(object, len).with_tail_prefetch(0);
     let (metadata, _, _) = run_sans_io(&scheduler, bytes, loader.load_footer(&mut io))?;
     assert!(metadata.page_index().is_none());
@@ -363,12 +365,12 @@ fn trial(bytes: &Bytes, policy: EvidencePolicy, count: bool) -> VortexResult<Tra
     assert_eq!(metadata.num_row_groups(), 2);
     let scope = scheduler.scope();
     let mut session = scope.session();
-    let mut io = IoCx::new(&scope, &mut session);
+    let mut io = IoContext::new(&scope, &mut session);
     let filter = bound::eq(bound::col("id", file.dtype().clone()), bound::lit(PROBE));
     let base_request = ScanRequest::project_columns(
         file.dtype(),
         Some(filter),
-        ColMask::from_indices(vec![FieldId(1)]),
+        ColumnSelection::from_indices(vec![FieldOrdinal(1)]),
     )?;
     let mut request = base_request.for_expansion(&ParquetSession::new());
     let counters = Arc::new(IndexProbeCounters::default());
@@ -456,7 +458,7 @@ fn adaptive_probe_prices_the_extra_round_trip_for_an_isolated_group() -> VortexR
         let request = ScanRequest::project_columns(
             file.dtype(),
             Some(filter),
-            ColMask::from_indices(vec![FieldId(1)]),
+            ColumnSelection::from_indices(vec![FieldOrdinal(1)]),
         )?;
         let scan = Scan::builder_with_scheduler(
             Arc::new(Plan::Lazy(Arc::new(file))),
@@ -501,10 +503,10 @@ fn membership_arriving_during_page_index_io_revisits_the_selected_group() -> Vor
     let request = ScanRequest::project_columns(
         file.dtype(),
         Some(filter),
-        ColMask::from_indices(vec![FieldId(1)]),
+        ColumnSelection::from_indices(vec![FieldOrdinal(1)]),
     )?
     .with_requirements(ScanRequirements {
-        dynamic_zone_cols: vec![FieldId(0)],
+        dynamic_zone_cols: vec![FieldOrdinal(0)],
         ..Default::default()
     });
     let counters = Arc::new(IndexProbeCounters::default());
@@ -555,11 +557,11 @@ fn range_predicate_defers_indexes_until_execution_without_membership() -> Vortex
             bound::col("id", file.dtype().clone()),
             bound::lit(PROBE),
         )),
-        ColMask::from_indices(vec![FieldId(1)]),
+        ColumnSelection::from_indices(vec![FieldOrdinal(1)]),
     )?;
     let scope = scheduler.scope();
     let mut session = scope.session();
-    let mut io = IoCx::new(&scope, &mut session);
+    let mut io = IoContext::new(&scope, &mut session);
     let expansion = request.for_expansion(&ParquetSession::new());
     let (plan, gets, transferred) =
         run_sans_io(&scheduler, &bytes, file.plan_file(&expansion, &mut io))?;

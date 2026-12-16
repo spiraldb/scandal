@@ -12,7 +12,7 @@ use arrow_schema::{ArrowError, Field, Schema, SchemaRef};
 use scandal::host::SyncArrayScanner;
 use scandal::operator::scan::ScanOrder;
 use scandal::operator::scan::ScanRequest;
-use scandal::{ColMask, FieldId, Plan};
+use scandal::{ColumnSelection, FieldOrdinal, Plan};
 use scandal_tokio::runtime::ObjectLease;
 use vortex_array::ExecutionCtx;
 use vortex_arrow::{ArrowExportOptions, CompactBuffers, ExecuteArrowExt};
@@ -87,7 +87,7 @@ pub(crate) fn permute_record_batch(
 }
 
 pub(crate) struct ParsedProjection {
-    pub(crate) col_mask: Option<ColMask>,
+    pub(crate) column_selection: Option<ColumnSelection>,
     #[allow(dead_code)]
     pub(crate) canonical_schema: SchemaRef,
     pub(crate) projected_schema: SchemaRef,
@@ -104,7 +104,7 @@ pub(crate) unsafe fn parse_projection(
     if num_cols == 0 {
         let full = Arc::new(table_schema.clone());
         return Ok(ParsedProjection {
-            col_mask: None,
+            column_selection: None,
             canonical_schema: Arc::clone(&full),
             projected_schema: full,
             col_perm: Vec::new(),
@@ -120,7 +120,7 @@ pub(crate) unsafe fn parse_projection(
     // SAFETY: Caller guarantees `projected_cols` points to `num_cols` C-string pointers.
     let col_ptrs = unsafe { std::slice::from_raw_parts(projected_cols, num_cols) };
     let mut fields: Vec<Field> = Vec::with_capacity(num_cols);
-    let mut field_ids: Vec<FieldId> = Vec::with_capacity(num_cols);
+    let mut field_ordinals: Vec<FieldOrdinal> = Vec::with_capacity(num_cols);
     for (idx, &ptr) in col_ptrs.iter().enumerate() {
         // SAFETY: Each pointer is validated in `cstr_to_str`.
         let name = unsafe { cstr_to_str(ptr, &format!("projected_cols[{idx}]"))? };
@@ -130,28 +130,28 @@ pub(crate) unsafe fn parse_projection(
                 format!("column '{name}' not found in table schema"),
             )
         })?;
-        let fid = FieldId(col_idx);
-        if field_ids.contains(&fid) {
+        let fid = FieldOrdinal(col_idx);
+        if field_ordinals.contains(&fid) {
             return Err((
                 ScandalStatus::InvalidArg,
                 format!("duplicate projected column '{name}'"),
             ));
         }
-        field_ids.push(fid);
+        field_ordinals.push(fid);
         fields.push(field.clone());
     }
-    let mut sorted_ids = field_ids.clone();
+    let mut sorted_ids = field_ordinals.clone();
     sorted_ids.sort_unstable();
     let canonical_fields: Vec<Field> = sorted_ids
         .iter()
         .map(|fid| table_schema.field(fid.0).clone())
         .collect();
-    let col_perm: Vec<usize> = field_ids
+    let col_perm: Vec<usize> = field_ordinals
         .iter()
         .map(|fid| sorted_ids.binary_search(fid).unwrap_or(0))
         .collect();
     let is_identity_perm = col_perm.iter().enumerate().all(|(i, &p)| i == p);
-    let mask = ColMask::from_indices(sorted_ids);
+    let mask = ColumnSelection::from_indices(sorted_ids);
     let canonical_schema = Arc::new(Schema::new_with_metadata(
         canonical_fields,
         table_schema.metadata().clone(),
@@ -161,7 +161,7 @@ pub(crate) unsafe fn parse_projection(
         table_schema.metadata().clone(),
     ));
     Ok(ParsedProjection {
-        col_mask: Some(mask),
+        column_selection: Some(mask),
         canonical_schema,
         projected_schema,
         col_perm,
@@ -193,7 +193,7 @@ fn open_scan_stream(
     let request = ScanRequest::project_columns(
         plan.dtype(),
         None,
-        parsed.col_mask.unwrap_or_else(ColMask::all),
+        parsed.column_selection.unwrap_or_else(ColumnSelection::all),
     )
     .map_err(|e| {
         (

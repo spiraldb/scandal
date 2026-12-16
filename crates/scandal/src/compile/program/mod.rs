@@ -33,8 +33,8 @@ use vortex_functions::select::{FieldSelection, Select};
 use vortex_session::VortexSession;
 
 use crate::plan::{
-    AggRequest, ColMask, DynamicExprUpdates, Emit, Field, FieldId, FieldMask, FieldPath, SlotId,
-    UnnestSpec,
+    AggRequest, ColumnSelection, DynamicExprUpdates, Emit, Field, FieldMask, FieldOrdinal,
+    FieldPath, SlotId, UnnestSpec,
 };
 
 use super::dict_pushdown::DictPushdownCompiler;
@@ -96,13 +96,13 @@ pub(crate) struct ScanProgram {
     /// Deterministic ordered table of interned [`FieldPath`]s (`SlotId(0..slots.len())`).
     pub(crate) slots: Arc<[FieldPath]>,
     slot_by_path: FxHashMap<FieldPath, SlotId>,
-    slot_by_field_id: FxHashMap<FieldId, SlotId>,
+    slot_by_field_id: FxHashMap<FieldOrdinal, SlotId>,
     /// Inverse of flat filter masks. A nested path or whole-root predicate
     /// needs layout-specific matching, so leave that case unindexed.
-    field_consumers: Option<FxHashMap<FieldId, SmallVec<[usize; 1]>>>,
+    field_consumers: Option<FxHashMap<FieldOrdinal, SmallVec<[usize; 1]>>>,
     /// `Some(col)` for a scalar aggregate where all measures are `Min`/`Max` on the
     /// exact same top-level `col` (enabling single-column extremal self-pruning).
-    pub(crate) extremal_self_prune_col: Option<FieldId>,
+    pub(crate) extremal_self_prune_col: Option<FieldOrdinal>,
     /// Arbitrary-depth [`FieldPath`]s whose `Plan::Dict` `values` are ONLY consumed by
     /// negative-cost, safe-on-values projection subexpressions (e.g. `cast(byte_length($.a.b.url) as i64?)`).
     pub(super) dict_pushdown_only_paths: FxHashSet<FieldPath>,
@@ -112,13 +112,13 @@ pub(crate) struct ScanProgram {
 }
 
 impl ScanProgram {
-    /// Compiles an optional bound filter predicate and a `ColMask` projection against `root_dtype`
+    /// Compiles an optional bound filter predicate and a `ColumnSelection` projection against `root_dtype`
     /// into an immutable `ScanProgram` (`Emit::Project(BoundExpression)`).
     #[cfg(test)]
     pub fn compile(
         root_dtype: &DType,
         filter: Option<BoundExpression>,
-        project_cols: ColMask,
+        project_cols: ColumnSelection,
     ) -> VortexResult<Self> {
         Self::compile_columns(root_dtype, filter, project_cols, None)
     }
@@ -126,10 +126,10 @@ impl ScanProgram {
     pub(crate) fn compile_columns(
         root_dtype: &DType,
         filter: Option<BoundExpression>,
-        project_cols: ColMask,
+        project_cols: ColumnSelection,
         session: Option<&VortexSession>,
     ) -> VortexResult<Self> {
-        let emit = Emit::project_col_mask(root_dtype, &project_cols)?;
+        let emit = Emit::project_columns(root_dtype, &project_cols)?;
         Ok(Self::compile_emit_inner(
             filter,
             None,
@@ -231,8 +231,9 @@ impl ScanProgram {
 
         let mut slots_vec: Vec<FieldPath> = Vec::new();
         let mut slot_by_path: FxHashMap<FieldPath, SlotId> = FxHashMap::default();
-        for col_mask in std::iter::once(&masks.output_cols).chain(masks.filter_cols.iter()) {
-            if let Some(fms) = col_mask.field_masks() {
+        for column_selection in std::iter::once(&masks.output_cols).chain(masks.filter_cols.iter())
+        {
+            if let Some(fms) = column_selection.field_masks() {
                 for fm in fms {
                     if let FieldMask::Exact(fp) | FieldMask::Prefix(fp) = fm
                         && !slot_by_path.contains_key(fp)
@@ -244,7 +245,7 @@ impl ScanProgram {
                 }
             }
         }
-        let mut slot_by_field_id: FxHashMap<FieldId, SlotId> = FxHashMap::default();
+        let mut slot_by_field_id: FxHashMap<FieldOrdinal, SlotId> = FxHashMap::default();
         if let Some(ids) = masks.total_cols.indices() {
             for &fid in ids {
                 let next_idx = slots_vec.len() + slot_by_field_id.len();
@@ -270,7 +271,7 @@ impl ScanProgram {
             })
             .collect();
         let field_consumers = if conjuncts.len() > 1 {
-            let mut consumers = FxHashMap::<FieldId, SmallVec<[usize; 1]>>::default();
+            let mut consumers = FxHashMap::<FieldOrdinal, SmallVec<[usize; 1]>>::default();
             masks
                 .filter_cols
                 .iter()
@@ -349,7 +350,7 @@ impl ScanProgram {
 
     pub(crate) fn compile_single_conjunct(
         eval: BoundExpression,
-        filter_cols: ColMask,
+        filter_cols: ColumnSelection,
         session: Option<&VortexSession>,
         exec_ctx: &mut ExecutionCtx,
     ) -> CompiledConjunct {
@@ -460,7 +461,7 @@ impl ScanProgram {
 
     fn compile_sub_struct_expr(
         eval: &BoundExpression,
-        filter_cols: &ColMask,
+        filter_cols: &ColumnSelection,
         root_dt: Option<&DType>,
     ) -> Option<CompiledSubStructExpr> {
         let dt = root_dt?;
@@ -675,36 +676,36 @@ impl ScanProgram {
         self.slot_by_path.get(path).copied()
     }
 
-    /// Returns a collision-free [`SlotId`] for top-level `field_id` (used by `ColumnCache`).
+    /// Returns a collision-free [`SlotId`] for top-level `field_ordinal` (used by `ColumnCache`).
     #[must_use]
-    pub fn slot_for_field_id(&self, field_id: FieldId) -> SlotId {
+    pub fn slot_for_field_ordinal(&self, field_ordinal: FieldOrdinal) -> SlotId {
         self.slot_by_field_id
-            .get(&field_id)
+            .get(&field_ordinal)
             .copied()
             .unwrap_or_else(|| {
                 SlotId(
                     self.slots
                         .len()
                         .saturating_add(self.slot_by_field_id.len())
-                        .saturating_add(field_id.0),
+                        .saturating_add(field_ordinal.0),
                 )
             })
     }
 
-    /// Inverse of slot_for_field_id. Nested slots have their own paths.
-    pub(crate) fn field_for_slot(&self, slot: SlotId) -> Option<FieldId> {
+    /// Inverse of slot_for_field_ordinal. Nested slots have their own paths.
+    pub(crate) fn field_for_slot(&self, slot: SlotId) -> Option<FieldOrdinal> {
         let index = slot.0.checked_sub(self.slots.len())?;
         let field = self
             .masks
             .total_cols
             .indices()
             .and_then(|fields| fields.get(index).copied())
-            .unwrap_or_else(|| FieldId(index - self.slot_by_field_id.len()));
-        debug_assert_eq!(self.slot_for_field_id(field), slot);
+            .unwrap_or_else(|| FieldOrdinal(index - self.slot_by_field_id.len()));
+        debug_assert_eq!(self.slot_for_field_ordinal(field), slot);
         Some(field)
     }
 
-    pub(crate) fn field_consumers(&self, id: FieldId) -> Option<&[usize]> {
+    pub(crate) fn field_consumers(&self, id: FieldOrdinal) -> Option<&[usize]> {
         let consumers = self.field_consumers.as_ref()?;
         Some(consumers.get(&id).map_or(&[], SmallVec::as_slice))
     }
@@ -743,16 +744,16 @@ impl ScanProgram {
             .map_or(expr, Transformed::into_inner)
     }
 
-    fn compute_extremal_self_prune_col(aggregates: &[AggRequest]) -> Option<FieldId> {
+    fn compute_extremal_self_prune_col(aggregates: &[AggRequest]) -> Option<FieldOrdinal> {
         if aggregates.is_empty() {
             return None;
         }
-        let mut target: Option<FieldId> = None;
+        let mut target: Option<FieldOrdinal> = None;
         for req in aggregates {
             if !(req.func.is::<Min>() || req.func.is::<Max>()) {
                 return None;
             }
-            let col = req.top_field_id()?;
+            let col = req.top_field_ordinal()?;
             match target {
                 Some(existing) if existing != col => return None,
                 None => target = Some(col),

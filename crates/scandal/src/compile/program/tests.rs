@@ -21,8 +21,8 @@ use vortex_session::VortexSession;
 use crate::compile::EvidenceEvaluator;
 use crate::operator::scan::ScanRequest;
 use crate::plan::{
-    ColMask, CompareOperator, FieldId, FieldMask, FieldPath, FloatOrder, ScalarCompareMode, SlotId,
-    and, bound, col, compare_with_mode, gt_eq, lit, lt_eq, or,
+    ColumnSelection, CompareOperator, FieldMask, FieldOrdinal, FieldPath, FloatOrder,
+    ScalarCompareMode, SlotId, and, bound, col, compare_with_mode, gt_eq, lit, lt_eq, or,
 };
 
 use super::ScanProgram;
@@ -77,7 +77,7 @@ fn touching_and_overlapping_intervals_collapse_with_exact_3vl_nan_and_zero_parit
     let program = ScanProgram::compile(
         &st_dt,
         Some(q19_or.clone()),
-        ColMask::from_indices(vec![FieldId(0)]),
+        ColumnSelection::from_indices(vec![FieldOrdinal(0)]),
     )?;
     assert_eq!(program.conjuncts.len(), 1);
     assert!(
@@ -124,7 +124,8 @@ fn touching_and_overlapping_intervals_collapse_with_exact_3vl_nan_and_zero_parit
         mk_iv(10.0, CompareOperator::Gt, 20.0, CompareOperator::Lte, ieee),
     )
     .bind(&st_dt)?;
-    let program_hole = ScanProgram::compile(&st_dt, Some(open_hole.clone()), ColMask::all())?;
+    let program_hole =
+        ScanProgram::compile(&st_dt, Some(open_hole.clone()), ColumnSelection::all())?;
     assert_eq!(
         eval_tri_bool(&batch, &program_hole.conjuncts[0].eval)?,
         eval_tri_bool(&batch, &open_hole)?,
@@ -137,7 +138,8 @@ fn touching_and_overlapping_intervals_collapse_with_exact_3vl_nan_and_zero_parit
         mk_iv(0.0, CompareOperator::Gte, 1.0, CompareOperator::Lte, total),
     )
     .bind(&st_dt)?;
-    let program_total = ScanProgram::compile(&st_dt, Some(signed_total.clone()), ColMask::all())?;
+    let program_total =
+        ScanProgram::compile(&st_dt, Some(signed_total.clone()), ColumnSelection::all())?;
     assert_eq!(
         eval_tri_bool(&batch, &program_total.conjuncts[0].eval)?,
         eval_tri_bool(&batch, &signed_total)?,
@@ -160,7 +162,8 @@ fn touching_and_overlapping_intervals_collapse_with_exact_3vl_nan_and_zero_parit
         ),
     )
     .bind(&st_dt)?;
-    let program_zeq = ScanProgram::compile(&st_dt, Some(signed_zeq.clone()), ColMask::all())?;
+    let program_zeq =
+        ScanProgram::compile(&st_dt, Some(signed_zeq.clone()), ColumnSelection::all())?;
     assert_eq!(
         eval_tri_bool(&batch, &program_zeq.conjuncts[0].eval)?,
         eval_tri_bool(&batch, &signed_zeq)?,
@@ -174,7 +177,8 @@ fn touching_and_overlapping_intervals_collapse_with_exact_3vl_nan_and_zero_parit
         ),
     )
     .bind(&st_dt)?;
-    let program_diff_col = ScanProgram::compile(&st_dt, Some(diff_col.clone()), ColMask::all())?;
+    let program_diff_col =
+        ScanProgram::compile(&st_dt, Some(diff_col.clone()), ColumnSelection::all())?;
     assert_eq!(program_diff_col.conjuncts[0].eval, diff_col);
 
     let diff_mode = or(
@@ -188,7 +192,8 @@ fn touching_and_overlapping_intervals_collapse_with_exact_3vl_nan_and_zero_parit
         ),
     )
     .bind(&st_dt)?;
-    let program_diff_mode = ScanProgram::compile(&st_dt, Some(diff_mode.clone()), ColMask::all())?;
+    let program_diff_mode =
+        ScanProgram::compile(&st_dt, Some(diff_mode.clone()), ColumnSelection::all())?;
     assert_eq!(program_diff_mode.conjuncts[0].eval, diff_mode);
 
     Ok(())
@@ -238,7 +243,7 @@ fn fuses_same_column_conjunctive_ranges_q6_and_3vl_float_date_parity() -> Vortex
     .expect("non-empty conjuncts")
     .bind(&st_dt)?;
 
-    let program = ScanProgram::compile(&st_dt, Some(q6_filter.clone()), ColMask::all())?;
+    let program = ScanProgram::compile(&st_dt, Some(q6_filter.clone()), ColumnSelection::all())?;
     assert_eq!(program.conjuncts.len(), 3);
     for c in &program.conjuncts {
         assert!(c.single_col_expr.is_some());
@@ -296,7 +301,8 @@ fn fuses_same_column_conjunctive_ranges_q6_and_3vl_float_date_parity() -> Vortex
     ])
     .expect("2 bounds")
     .bind(&st_dt)?;
-    let program_between = ScanProgram::compile(&st_dt, Some(nonnull_ship.clone()), ColMask::all())?;
+    let program_between =
+        ScanProgram::compile(&st_dt, Some(nonnull_ship.clone()), ColumnSelection::all())?;
     assert_eq!(program_between.conjuncts.len(), 1);
     assert!(program_between.conjuncts[0].eval.is::<Between>());
     assert!(!program.conjuncts[1].eval.is::<Between>());
@@ -323,8 +329,8 @@ fn compiled_order_keeps_multicolumn_predicates_aligned_with_masks() -> VortexRes
     let program = ScanProgram::project_all(&dtype, Some(filter));
     assert_eq!(program.conjuncts[0].eval, pair.bind(&dtype)?);
     assert_eq!(program.conjuncts[1].eval, single.bind(&dtype)?);
-    assert_eq!(program.field_consumers(FieldId(0)), Some(&[0][..]));
-    assert_eq!(program.field_consumers(FieldId(1)), Some(&[0, 1][..]));
+    assert_eq!(program.field_consumers(FieldOrdinal(0)), Some(&[0][..]));
+    assert_eq!(program.field_consumers(FieldOrdinal(1)), Some(&[0, 1][..]));
     Ok(())
 }
 
@@ -377,7 +383,7 @@ fn session_projections_keep_nested_slots_and_extension_rules() -> VortexResult<(
     let columns = ScanRequest::project_columns_with_session(
         &dtype,
         Some(filter(2_i64)?),
-        ColMask::from_masks(masks.to_vec()),
+        ColumnSelection::from_masks(masks.to_vec()),
         &session,
     )?;
     assert!(invoked.load(Ordering::Relaxed));

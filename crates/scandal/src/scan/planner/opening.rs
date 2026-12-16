@@ -21,7 +21,7 @@ use crate::compile::CompiledConjunct;
 use crate::compile::evidence::ProofBatch;
 use crate::compile::evidence::{CompiledProof, ResidentProof, ZoneFacts};
 use crate::format::ExpansionRequest;
-use crate::plan::{BooleanOperator, FieldId, IoCx, RowSet, ZoneSource};
+use crate::plan::{BooleanOperator, FieldOrdinal, IoContext, RowSet, ZoneSource};
 use crate::scan::EvidencePolicy;
 
 mod parts;
@@ -57,7 +57,7 @@ pub trait ZoneInputs: Sync {
         input: &BoundExpression,
         descriptor: &Self::Descriptor,
         demand: &ZoneDemand<'_>,
-        io: &mut IoCx<'_>,
+        io: &mut IoContext<'_>,
     ) -> impl Future<Output = VortexResult<Option<Arc<ZoneFacts>>>> + Send;
 }
 
@@ -132,7 +132,7 @@ impl<'a, S: ZoneInputs> OpeningEvidence<'a, S> {
     pub async fn prune(
         mut self,
         request: &ExpansionRequest,
-        io: &mut IoCx<'_>,
+        io: &mut IoContext<'_>,
     ) -> VortexResult<PrunedWindows> {
         if !request.allows_open_pruning() {
             return Ok(PrunedWindows::all(self.rows));
@@ -148,8 +148,8 @@ impl<'a, S: ZoneInputs> OpeningEvidence<'a, S> {
     pub async fn evaluate<const SATISFACTION: bool>(
         self,
         conjuncts: &[CompiledConjunct],
-        io: &mut IoCx<'_>,
-    ) -> VortexResult<(PrunedWindows, FxHashSet<FieldId>)> {
+        io: &mut IoContext<'_>,
+    ) -> VortexResult<(PrunedWindows, FxHashSet<FieldOrdinal>)> {
         self.run::<SATISFACTION>(conjuncts, &[], io).await
     }
 
@@ -157,8 +157,8 @@ impl<'a, S: ZoneInputs> OpeningEvidence<'a, S> {
         mut self,
         conjuncts: &[CompiledConjunct],
         dynamic: &[usize],
-        io: &mut IoCx<'_>,
-    ) -> VortexResult<(PrunedWindows, FxHashSet<FieldId>)> {
+        io: &mut IoContext<'_>,
+    ) -> VortexResult<(PrunedWindows, FxHashSet<FieldOrdinal>)> {
         if self.rows == 0 {
             return Ok(Default::default());
         }
@@ -235,7 +235,7 @@ impl<'a, S: ZoneInputs> OpeningEvidence<'a, S> {
                             Some(ids) => satisfiable.extend(ids.iter().copied()),
                             None => satisfiable.extend(
                                 (0..self.dtype.as_struct_fields_opt().map_or(1, |f| f.nfields()))
-                                    .map(FieldId),
+                                    .map(FieldOrdinal),
                             ),
                         }
                     }
@@ -329,7 +329,7 @@ impl<'a, S: ZoneInputs> OpeningEvidence<'a, S> {
         inputs: Vec<usize>,
         mut selection: ResidentSelection,
         snapshot: bool,
-        io: &mut IoCx<'_>,
+        io: &mut IoContext<'_>,
     ) -> VortexResult<ResidentSelection> {
         let active = selection.candidates.clone();
         self.apply(proof, inputs, &active, io, move |proof| {
@@ -346,7 +346,7 @@ impl<'a, S: ZoneInputs> OpeningEvidence<'a, S> {
         proof: &Arc<CompiledProof>,
         ids: Vec<usize>,
         live: &RowSet,
-        io: &mut IoCx<'_>,
+        io: &mut IoContext<'_>,
         apply: impl FnOnce(Option<ResidentProof>) -> T + Send + 'static,
     ) -> VortexResult<T> {
         let bindings = &self.inputs;
@@ -384,7 +384,7 @@ impl<'a, S: ZoneInputs> OpeningEvidence<'a, S> {
                                         &input.key,
                                         desc,
                                         demand,
-                                        &mut IoCx::new(&scope, &mut session),
+                                        &mut IoContext::new(&scope, &mut session),
                                     )
                                     .await?
                             }

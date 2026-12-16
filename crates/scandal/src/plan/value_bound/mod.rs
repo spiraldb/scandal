@@ -14,8 +14,8 @@ use vortex_error::VortexResult;
 
 use super::traits::extract_pure_field_path;
 use super::{
-    AggRequest, AggregateFnRef, AggregateFnVTable, AggregateFnVTableExt, BoundExpression, FieldId,
-    FieldMaskOps, NumericalAggregateOpts, ZoneBounds,
+    AggRequest, AggregateFnRef, AggregateFnVTable, AggregateFnVTableExt, BoundExpression,
+    FieldMaskOps, FieldOrdinal, NumericalAggregateOpts, ZoneBounds,
 };
 use crate::compile::ZoneStats;
 
@@ -29,7 +29,7 @@ pub struct ValueBound {
 
 impl ValueBound {
     /// Bind to the same physical input as an aggregate on this column.
-    pub fn top_field(dtype: &DType, field: FieldId, upper: bool) -> VortexResult<Self> {
+    pub fn top_field(dtype: &DType, field: FieldOrdinal, upper: bool) -> VortexResult<Self> {
         Ok(Self {
             input: field.bind_input(dtype)?,
             upper,
@@ -84,7 +84,11 @@ pub enum MetadataRequest {
 
 impl MetadataRequest {
     /// Ask for an exact aggregate on a top-level column.
-    pub fn top_field(dtype: &DType, field: FieldId, func: AggregateFnRef) -> VortexResult<Self> {
+    pub fn top_field(
+        dtype: &DType,
+        field: FieldOrdinal,
+        func: AggregateFnRef,
+    ) -> VortexResult<Self> {
         AggRequest::top_field(dtype, field, func).map(Self::Exact)
     }
 
@@ -118,7 +122,7 @@ impl MetadataRequest {
     }
 
     #[must_use]
-    pub fn physical_field(&self, physical: &DType) -> Option<FieldId> {
+    pub fn physical_field(&self, physical: &DType) -> Option<FieldOrdinal> {
         FieldMaskOps::physical_field(self.input()?, physical)
     }
 
@@ -138,7 +142,7 @@ impl MetadataRequest {
 
     /// Resolve a nonempty batch against one physical column.
     #[must_use]
-    pub fn shared_physical_field(requests: &[Self], physical: &DType) -> Option<FieldId> {
+    pub fn shared_physical_field(requests: &[Self], physical: &DType) -> Option<FieldOrdinal> {
         let (first, rest) = requests.split_first()?;
         let col = first.physical_field(physical)?;
         rest.iter()

@@ -2,7 +2,7 @@ use super::super::{
     ComputeSnapshot, LiveInputs, MorselExecution, PlanPath, cache_remaining_filter_cols,
     decode_plan_at_plan_path, eval_conjunct_mask, subset_positional_mask,
 };
-use crate::plan::{FieldId, FieldMask, ReadBuffers, RowSet};
+use crate::plan::{FieldMask, FieldOrdinal, ReadBuffers, RowSet};
 use crate::scan::planner::Selection;
 use crate::scan::planner::evaluation::{
     BoundFilterField, BoundFilterInputs, EvaluationScope, FilterRoot, ReadExtent,
@@ -75,7 +75,7 @@ impl BoundFilterInputs {
 
         let morsel_len = usize::try_from(morsel_rows).unwrap_or(0);
         let full_rows = RowSet::from_range(0..morsel_rows);
-        let mut eval_cols: Vec<(FieldId, ArrayRef)> = Vec::with_capacity(filter_fields.len());
+        let mut eval_cols: Vec<(FieldOrdinal, ArrayRef)> = Vec::with_capacity(filter_fields.len());
 
         for BoundFilterField {
             id,
@@ -84,7 +84,7 @@ impl BoundFilterInputs {
             ..
         } in filter_fields
         {
-            let slot = program.slot_for_field_id(id);
+            let slot = program.slot_for_field_ordinal(id);
             if let Some(full_arr) = execution.decode_cache.col_cache.get_full(slot, morsel_rows) {
                 eval_cols.push((id, full_arr));
                 continue;
@@ -212,8 +212,8 @@ impl BoundFilterInputs {
             None
         };
 
-        let mut eval_cols: Vec<(FieldId, ArrayRef)> = Vec::with_capacity(filter_fields.len());
-        let mut full_decoded_cols: Vec<(FieldId, ArrayRef)> = Vec::new();
+        let mut eval_cols: Vec<(FieldOrdinal, ArrayRef)> = Vec::with_capacity(filter_fields.len());
+        let mut full_decoded_cols: Vec<(FieldOrdinal, ArrayRef)> = Vec::new();
 
         for BoundFilterField {
             id,
@@ -223,7 +223,7 @@ impl BoundFilterInputs {
         } in filter_fields
         {
             let is_full_child = child_masks.iter().any(FieldMask::matches_all);
-            let slot = program.slot_for_field_id(id);
+            let slot = program.slot_for_field_ordinal(id);
             let field_plan_path = PlanPath::root_field(id.0);
             if let Some(full_arr) = execution
                 .decode_cache

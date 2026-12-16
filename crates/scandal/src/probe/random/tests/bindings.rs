@@ -9,8 +9,8 @@ use vortex_error::VortexResult;
 
 use crate::io::{IoLimits, IoScheduler, ObjectBinding, ObjectId, ObjectSpec};
 use crate::plan::{
-    AggRequest, ColMask, DeleteSource, FieldId, IoCx, Plan, ResidentAggregates, RowSet, ZoneBounds,
-    ZoneSelection, ZoneSource,
+    AggRequest, ColumnSelection, DeleteSource, FieldOrdinal, IoContext, Plan, ResidentAggregates,
+    RowSet, ZoneBounds, ZoneSelection, ZoneSource,
 };
 use crate::probe::ProbeCache;
 use crate::probe::{KeySchema, RandomProbe, RandomProbeProgress, RandomProbeWave};
@@ -43,7 +43,7 @@ impl ZoneSource for Metadata {
         &'a self,
         _: &'a AggRequest,
         zones: &'a ZoneSelection,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
         Box::pin(async move {
             io.bind_object(&self.0)?;
@@ -59,7 +59,7 @@ impl DeleteSource for Metadata {
     fn fetch_deleted<'a>(
         &'a self,
         _: &'a RowSet,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<RowSet>> {
         Box::pin(async move {
             io.bind_object(&self.0)?;
@@ -103,8 +103,8 @@ fn cached_layout_binds_both_key_bounds_and_deletes_per_host() -> VortexResult<()
         let routes = Arc::new(Routes::default());
         let mut probe = RandomProbe::open_files_in_scope(
             vec![Arc::clone(&plan)],
-            ColMask::all(),
-            Some(KeySchema::single(FieldId(0))),
+            ColumnSelection::all(),
+            Some(KeySchema::single(FieldOrdinal(0))),
             scheduler.scope().with_object_binding(routes.clone()),
             ProbeCache::new(&scheduler, 1024, 1024),
         );
@@ -182,8 +182,8 @@ fn incomplete_bounds_cannot_prune_the_first_match() -> VortexResult<()> {
         let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
         let mut probe = RandomProbe::open_files_in_scope(
             vec![plan],
-            ColMask::all(),
-            Some(KeySchema::single(FieldId(0))),
+            ColumnSelection::all(),
+            Some(KeySchema::single(FieldOrdinal(0))),
             scheduler.scope(),
             ProbeCache::new(&scheduler, 1024, 1024),
         );
@@ -218,8 +218,8 @@ fn synchronous_prerequisites_advance_once_per_turn_without_rescanning_files() ->
     let routes = Arc::new(Routes::default());
     let mut probe = RandomProbe::open_files_in_scope(
         vec![plan; FILES],
-        ColMask::all(),
-        Some(KeySchema::single(FieldId(0))),
+        ColumnSelection::all(),
+        Some(KeySchema::single(FieldOrdinal(0))),
         scheduler.scope().with_object_binding(routes.clone()),
         ProbeCache::for_scheduler(&scheduler),
     );
@@ -254,7 +254,7 @@ fn mismatched_cache_reports_layout_error_on_first_step() -> VortexResult<()> {
     let other = Arc::new(IoScheduler::default());
     let mut probe = RandomProbe::open_files_with_cache(
         vec![],
-        ColMask::all(),
+        ColumnSelection::all(),
         None,
         scheduler,
         ProbeCache::for_scheduler(&other),
@@ -307,8 +307,8 @@ fn a_single_inherited_zone_does_not_hide_local_key_partitions() -> VortexResult<
     let routes = Arc::new(Routes::default());
     let mut probe = RandomProbe::open_files_in_scope(
         vec![plan],
-        ColMask::all(),
-        Some(KeySchema::single(FieldId(0))),
+        ColumnSelection::all(),
+        Some(KeySchema::single(FieldOrdinal(0))),
         scheduler.scope().with_object_binding(routes.clone()),
         ProbeCache::for_scheduler(&scheduler),
     );

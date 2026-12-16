@@ -19,7 +19,8 @@ use scandal::compile::evidence::ZoneFacts;
 use scandal::format::{ExpansionRequest, OpeningEvidence, PlanPart, ZoneInputs};
 use scandal::io::ObjectIdentity;
 use scandal::plan::{
-    DeleteSource, ExpansionScope, FieldId, FieldMaskOps, IoCx, LazyNode, Plan, RowSet, ZoneBounds,
+    DeleteSource, ExpansionScope, FieldMaskOps, FieldOrdinal, IoContext, LazyNode, Plan, RowSet,
+    ZoneBounds,
 };
 
 /// Iceberg manifest content kind.
@@ -88,7 +89,7 @@ impl DeleteSource for ValidatedDeleteSource {
     fn fetch_deleted<'a>(
         &'a self,
         surviving: &'a RowSet,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<RowSet>> {
         let data_row_count = self.data_row_count;
         Box::pin(async move {
@@ -149,7 +150,7 @@ impl DeleteSource for ChainedDeleteSource {
     fn fetch_deleted<'a>(
         &'a self,
         surviving: &'a RowSet,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<RowSet>> {
         if let Some(pre) = &self.preloaded_union {
             let (surviving, pre) = (surviving.clone(), pre.clone());
@@ -228,7 +229,7 @@ impl IcebergSnapshotNode {
         &self,
         collect_parts: bool,
         request: &ExpansionRequest,
-        io: &mut IoCx<'_>,
+        io: &mut IoContext<'_>,
     ) -> VortexResult<Arc<Plan>> {
         // Phase 1: Inspect DELETES / EqualityDeletes manifests first (`R7`).
         if self.manifests.contains(&ManifestContent::EqualityDeletes) {
@@ -280,7 +281,7 @@ impl LazyNode for IcebergSnapshotNode {
     fn expand_parts<'a>(
         &'a self,
         request: &'a ExpansionRequest,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
     ) -> Option<BoxFuture<'a, VortexResult<Vec<PlanPart>>>> {
         Some(Box::pin(async move {
             let data = self.expand_inner(true, request, io).await?;
@@ -303,7 +304,7 @@ impl LazyNode for IcebergSnapshotNode {
     fn expand<'a>(
         &'a self,
         request: &'a ExpansionRequest,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         Box::pin(self.expand_inner(false, request, io))
     }
@@ -364,7 +365,7 @@ impl LazyNode for SnapshotFile {
     fn expand<'a>(
         &'a self,
         request: &'a ExpansionRequest,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         Box::pin(async move {
             let child = request.for_file(self.dtype(), self.entry.delete_source.is_some());
@@ -381,7 +382,10 @@ impl ZoneInputs for IcebergSnapshotNode {
     type Descriptor = ();
 
     fn describe(&self, input: &BoundExpression) -> VortexResult<Option<()>> {
-        Ok((FieldMaskOps::physical_field(input, &self.dtype) == Some(FieldId(0))).then_some(()))
+        Ok(
+            (FieldMaskOps::physical_field(input, &self.dtype) == Some(FieldOrdinal(0)))
+                .then_some(()),
+        )
     }
 
     async fn column(
@@ -389,7 +393,7 @@ impl ZoneInputs for IcebergSnapshotNode {
         input: &BoundExpression,
         _: &(),
         _demand: &scandal::format::ZoneDemand<'_>,
-        io: &mut IoCx<'_>,
+        io: &mut IoContext<'_>,
     ) -> VortexResult<Option<Arc<ZoneFacts>>> {
         let entries = Arc::clone(&self.files);
         let input = input.clone();

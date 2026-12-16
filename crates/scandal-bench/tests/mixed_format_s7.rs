@@ -164,7 +164,7 @@ fn s7_mixed_format_vortex_parquet_iceberg_single_scan() {
 
     // Lower Vortex child through VortexFormat
     let (_, vx_plan) = {
-        let mut node_io = scandal::plan::IoCx::new(&io_scope, &mut io_session);
+        let mut node_io = scandal::plan::IoContext::new(&io_scope, &mut io_session);
         let format = VortexFormat::new(session.clone());
         let spec = scheduler.object_spec(vx_id).expect("registered");
         let mut fut = Box::pin(open_full(
@@ -186,7 +186,7 @@ fn s7_mixed_format_vortex_parquet_iceberg_single_scan() {
 
     // Lower Parquet child
     let pq_plan = {
-        let mut node_io = scandal::plan::IoCx::new(&io_scope, &mut io_session);
+        let mut node_io = scandal::plan::IoContext::new(&io_scope, &mut io_session);
         let format = ParquetFormat::new(session.clone());
         let spec = scheduler.object_spec(pq_id).expect("registered");
         let mut fut = Box::pin(open_full(
@@ -208,7 +208,7 @@ fn s7_mixed_format_vortex_parquet_iceberg_single_scan() {
 
     // Lower Iceberg Plan::Deleted child
     let (_, ice_inner) = {
-        let mut node_io = scandal::plan::IoCx::new(&io_scope, &mut io_session);
+        let mut node_io = scandal::plan::IoContext::new(&io_scope, &mut io_session);
         let format = VortexFormat::new(session.clone());
         let spec = scheduler.object_spec(ice_id).expect("registered");
         let mut fut = Box::pin(open_full(
@@ -315,7 +315,7 @@ fn s3_nullable_vortex_struct_validity_propagation() {
     let mut io_session = io_scope.session();
 
     let (_, vx_plan) = {
-        let mut node_io = scandal::plan::IoCx::new(&io_scope, &mut io_session);
+        let mut node_io = scandal::plan::IoContext::new(&io_scope, &mut io_session);
         let format = VortexFormat::new(session.clone());
         let spec = scheduler.object_spec(vx_id).expect("registered");
         let mut fut = Box::pin(open_full(

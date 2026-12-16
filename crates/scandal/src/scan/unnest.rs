@@ -33,8 +33,8 @@ use crate::compile::{
 };
 use crate::io::IoRequest;
 use crate::plan::{
-    FieldId, FieldMaskOps, IoCx, ListSelection, Plan, ReadBuffers, RowSet, UnnestSpec, ZoneBounds,
-    ZoneSource,
+    FieldMaskOps, FieldOrdinal, IoContext, ListSelection, Plan, ReadBuffers, RowSet, UnnestSpec,
+    ZoneBounds, ZoneSource,
 };
 
 use super::compute::{
@@ -280,7 +280,7 @@ impl ElementZones {
         enclosing: Option<u64>,
         source: &Arc<dyn ZoneSource>,
         rows: &RowSet,
-        io: &IoCx<'_>,
+        io: &IoContext<'_>,
     ) -> VortexResult<Option<Self>> {
         let Some(count) = data.row_domain().exact_rows() else {
             return Ok(None);
@@ -341,7 +341,7 @@ pub(crate) fn prune_elem_zones<'a>(
     elem_plan: &'a Plan,
     elem_rows: RowSet,
     elem_conjuncts: &'a [CompiledConjunct],
-    io: &'a mut IoCx<'_>,
+    io: &'a mut IoContext<'_>,
     exec_ctx: &'a mut ExecutionCtx,
 ) -> BoxFuture<'a, VortexResult<(RowSet, u64)>> {
     Box::pin(async move {
@@ -773,7 +773,7 @@ fn collect_parent_reads_with_orig_cache(
                 None => vec![FieldMask::All],
             };
             let is_full_child = child_masks.iter().any(FieldMask::matches_all);
-            let slot = program.slot_for_field_id(FieldId(idx));
+            let slot = program.slot_for_field_ordinal(FieldOrdinal(idx));
             let in_cache = is_full_child
                 && (execution
                     .decode_cache
@@ -1095,7 +1095,10 @@ fn decode_parent_plan_with_orig_cache(
                 .unwrap_or_else(|| format!("c_{idx}").into());
             let child_masks = FieldMaskOps::step(masks, &Field::Name(name.clone()));
             let is_full_child = child_masks.iter().any(FieldMask::matches_all);
-            let slot = snapshot.bindings.program.slot_for_field_id(FieldId(idx));
+            let slot = snapshot
+                .bindings
+                .program
+                .slot_for_field_ordinal(FieldOrdinal(idx));
             let child_path = FieldPath::from_name(name.clone());
             names.push(name);
             if is_full_child

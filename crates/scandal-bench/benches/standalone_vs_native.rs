@@ -33,7 +33,8 @@ use scandal::plan::{
     ScalarCompareMode, and, col, compare_with_mode, gt_eq, like, lit,
 };
 use scandal::{
-    ByteRead, ColMask, FieldId, IoCx, IoLimits, IoScheduler, ObjectSpec, PhysicalReadResult,
+    ByteRead, ColumnSelection, FieldOrdinal, IoContext, IoLimits, IoScheduler, ObjectSpec,
+    PhysicalReadResult,
 };
 use scandal_bench::open::{open_full, open_planned};
 use scandal_bench::{DatasetGen, DatasetKind, RunMetrics, ThrottledObjectStore};
@@ -670,7 +671,7 @@ async fn measure_scandal_vortex_median(
             let scope = scheduler.scope();
             let mut io_sess = scope.session();
             let mut open_fut = Box::pin(async {
-                let mut node_io = IoCx::new(&scope, &mut io_sess);
+                let mut node_io = IoContext::new(&scope, &mut io_sess);
                 open_full(session, &format, &spec, ScanHints::default(), &mut node_io).await
             });
             let (node, plan) = loop {
@@ -703,7 +704,8 @@ async fn measure_scandal_vortex_median(
             (node.dtype().clone(), plan)
         };
 
-        let proj_mask = ColMask::from_indices(cols.iter().map(|&c| FieldId(c)).collect());
+        let proj_mask =
+            ColumnSelection::from_indices(cols.iter().map(|&c| FieldOrdinal(c)).collect());
         let effective_workers = if clamp_to_morsels {
             num_workers.min(plan_parallelism(&plan)).max(1)
         } else {
@@ -876,7 +878,7 @@ fn run_nvme_worker_blocking(
 #[allow(clippy::too_many_arguments)]
 async fn run_scandal_nvme_to_arrow(
     plan: Arc<scandal::Plan>,
-    proj_mask: ColMask,
+    proj_mask: ColumnSelection,
     dtype: &vortex_array::dtype::DType,
     cols: &[usize],
     scheduler: Arc<IoScheduler>,
@@ -1528,7 +1530,8 @@ async fn bench_scandal_vortex_filtered_or_agg(
             ..ScanHints::default()
         };
 
-        let proj_mask = ColMask::from_indices(proj_cols.iter().map(|&c| FieldId(c)).collect());
+        let proj_mask =
+            ColumnSelection::from_indices(proj_cols.iter().map(|&c| FieldOrdinal(c)).collect());
         let request = match qkind {
             FilteredQueryKind::LineitemFlt => {
                 let dt = DatasetGen::lineitem_dtype();
@@ -1559,14 +1562,14 @@ async fn bench_scandal_vortex_filtered_or_agg(
                 let mut aggs = vec![AggRequest::row_count()];
                 if let Ok(r) = AggRequest::top_field(
                     &lineitem_dt,
-                    FieldId(0),
+                    FieldOrdinal(0),
                     Min.bind(NumericalAggregateOpts::default()),
                 ) {
                     aggs.push(r);
                 }
                 if let Ok(r) = AggRequest::top_field(
                     &lineitem_dt,
-                    FieldId(0),
+                    FieldOrdinal(0),
                     Max.bind(NumericalAggregateOpts::default()),
                 ) {
                     aggs.push(r);
@@ -1587,7 +1590,7 @@ async fn bench_scandal_vortex_filtered_or_agg(
             let scope = scheduler.scope();
             let mut io_sess = scope.session();
             let mut open_fut = Box::pin(async {
-                let mut node_io = IoCx::new(&scope, &mut io_sess);
+                let mut node_io = IoContext::new(&scope, &mut io_sess);
                 open_planned(
                     session,
                     &format,

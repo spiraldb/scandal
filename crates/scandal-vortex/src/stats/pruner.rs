@@ -22,7 +22,7 @@ use vortex_session::VortexSession;
 use scandal::compile::evidence::ZoneFacts;
 use scandal::compile::{CompiledConjunct, ZoneStats};
 use scandal::io::ObjectId;
-use scandal::plan::{FieldId, FieldMaskOps, IoCx, ZoneSource};
+use scandal::plan::{FieldMaskOps, FieldOrdinal, IoContext, ZoneSource};
 
 use crate::registry::DecodedZoneStatsCache;
 
@@ -124,7 +124,7 @@ impl ZoneInputs for FileZoneMaps<'_> {
         input: &BoundExpression,
         parts: &Self::Descriptor,
         demand: &ZoneDemand<'_>,
-        io: &mut IoCx<'_>,
+        io: &mut IoContext<'_>,
     ) -> VortexResult<Option<Arc<ZoneFacts>>> {
         let root = self.footer.layout();
         let dtype = input.dtype();
@@ -136,7 +136,7 @@ impl ZoneInputs for FileZoneMaps<'_> {
                 io,
                 |part, scope| async move {
                     let mut session = scope.session();
-                    let mut io = IoCx::new(&scope, &mut session);
+                    let mut io = IoContext::new(&scope, &mut session);
                     self.decode_stats(
                         &part.layout,
                         dtype,
@@ -258,7 +258,7 @@ impl FileZoneMaps<'_> {
         aggregates: &[AggregateFnRef],
         zone_len: u64,
         rows: u64,
-        io: &mut IoCx<'_>,
+        io: &mut IoContext<'_>,
     ) -> VortexResult<Option<Vec<ZoneStats>>> {
         if table.as_opt::<Flat>().is_some() {
             let Some(&segment) = table.segment_ids().first() else {
@@ -338,7 +338,7 @@ impl VortexZonePruner {
         preloaded: &FxHashMap<u32, BufferHandle>,
         object_id: ObjectId,
         session: &VortexSession,
-        io: &mut IoCx<'_>,
+        io: &mut IoContext<'_>,
     ) -> VortexResult<Vec<Range<u64>>> {
         Self::prune_windows_cached(footer, conjuncts, preloaded, None, object_id, session, io).await
     }
@@ -352,7 +352,7 @@ impl VortexZonePruner {
         zone_cache: Option<&DecodedZoneStatsCache>,
         object_id: ObjectId,
         session: &VortexSession,
-        io: &mut IoCx<'_>,
+        io: &mut IoContext<'_>,
     ) -> VortexResult<Vec<Range<u64>>> {
         Self::prune_for_scan(
             footer, conjuncts, preloaded, zone_cache, object_id, session, io,
@@ -370,7 +370,7 @@ impl VortexZonePruner {
         zone_cache: Option<&DecodedZoneStatsCache>,
         object_id: ObjectId,
         session: &VortexSession,
-        io: &mut IoCx<'_>,
+        io: &mut IoContext<'_>,
     ) -> VortexResult<PrunedWindows> {
         FileZoneMaps {
             footer,
@@ -394,8 +394,8 @@ impl VortexZonePruner {
         zone_cache: Option<&DecodedZoneStatsCache>,
         object_id: ObjectId,
         session: &VortexSession,
-        io: &mut IoCx<'_>,
-    ) -> VortexResult<(Vec<Range<u64>>, FxHashSet<FieldId>)> {
+        io: &mut IoContext<'_>,
+    ) -> VortexResult<(Vec<Range<u64>>, FxHashSet<FieldOrdinal>)> {
         FileZoneMaps {
             footer,
             preloaded,

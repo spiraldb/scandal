@@ -53,8 +53,8 @@ mod runtime_suite {
     };
     use scandal::operator::scan::{Scan, ScanBuilder, ScanOrder};
     use scandal::plan::{
-        ColMask, DecodeCx, FieldId, FieldMask, FieldMaskOps, FieldSource, IoCx, LeafNode, Plan,
-        ReadBuffers, RowIdLeaf, RowSet, col, lit, lt, root,
+        ColumnSelection, DecodeContext, FieldMask, FieldMaskOps, FieldOrdinal, FieldSource,
+        IoContext, LeafNode, Plan, ReadBuffers, RowIdLeaf, RowSet, col, lit, lt, root,
     };
     use scandal::{HostMemoryAccountant, SegmentBudget, Waiter};
     use scandal_tokio::runtime::RuntimeBlockKey;
@@ -291,7 +291,7 @@ mod runtime_suite {
             &self,
             rows: &RowSet,
             bufs: &ReadBuffers,
-            _cx: &mut DecodeCx<'_>,
+            _cx: &mut DecodeContext<'_>,
         ) -> VortexResult<ArrayRef> {
             let len = u32::try_from(self.rows * 8).unwrap_or(u32::MAX);
             let target = ReadTarget::new(
@@ -346,7 +346,7 @@ mod runtime_suite {
             let request = ScanRequest::project_columns(
                 &struct_dtype,
                 None,
-                ColMask::from_indices(vec![FieldId(0)]),
+                ColumnSelection::from_indices(vec![FieldOrdinal(0)]),
             )
             .unwrap_or_else(|_| ScanRequest::new(None, Emit::project_all(&struct_dtype)));
             (root, request)
@@ -760,7 +760,7 @@ mod runtime_suite {
         let scope = sched.scope();
         let mut sess = scope.session();
         let mut format_session = scope.session();
-        let mut cx = IoCx::new(&scope, &mut format_session);
+        let mut cx = IoContext::new(&scope, &mut format_session);
         let mut wave = cx.submit_fetch(
             [0, 1, 2].map(|i| ReadTarget::new(obj, ByteRead::range(i * 16 * 1024, 16 * 1024))),
             FetchPriority::Normal,
@@ -1141,7 +1141,7 @@ mod runtime_suite {
             &self,
             rows: &RowSet,
             bufs: &ReadBuffers,
-            _: &mut DecodeCx<'_>,
+            _: &mut DecodeContext<'_>,
         ) -> VortexResult<ArrayRef> {
             let mut requests = Vec::new();
             self.reads(rows, &mut requests);
@@ -1207,16 +1207,16 @@ mod runtime_suite {
             for pump in [wrong, closed] {
                 let mut invalid = Box::pin(pump.drive_aggregate(scan.clone()));
                 assert!(matches!(futures::poll!(&mut invalid), Poll::Ready(Err(_))));
-                assert_eq!(pump.active_partitions(), 0);
+                assert_eq!(pump.active_transport_users(), 0);
                 assert!(!scan.is_cancelled());
             }
             let mut first = Box::pin(rt.pump().drive_aggregate(scan.clone()));
             let sibling = rt.pump().drive_aggregate(scan.clone());
-            assert_eq!(rt.pump().active_partitions(), 0);
+            assert_eq!(rt.pump().active_transport_users(), 0);
             assert!(futures::poll!(&mut first).is_pending());
             drop(first);
             assert!(!scan.is_cancelled());
-            assert_eq!(rt.pump().active_partitions(), 0);
+            assert_eq!(rt.pump().active_transport_users(), 0);
             gate.resume.notify_one();
             let mut state = tokio::time::timeout(Duration::from_secs(3), sibling)
                 .await
@@ -1225,7 +1225,7 @@ mod runtime_suite {
                 state.finish()?[0].as_primitive().as_::<i64>(),
                 Some((0_i64..2048).sum())
             );
-            assert_eq!(rt.pump().active_partitions(), 0);
+            assert_eq!(rt.pump().active_transport_users(), 0);
             Ok(())
         })
     }
@@ -1952,7 +1952,7 @@ mod runtime_suite {
         const ROWS: usize = 2048;
         const CAP: usize = ROWS * 8;
         const PARTS: usize = 8;
-        for order in [ScanOrder::RowOrdered, ScanOrder::Reverse] {
+        for order in [ScanOrder::RowOrdered, ScanOrder::ReverseRowOrdered] {
             let accountant = StrictHostAccountant::new(CAP);
             let rt = ScanRuntime::builder()
                 .with_memory_budget_bytes(2 * CAP)
@@ -1998,7 +1998,7 @@ mod runtime_suite {
                 .issue_reads(Some(later.session_id()), 1)
                 .next()
                 .expect("admit later input first");
-            let start = if order == ScanOrder::Reverse {
+            let start = if order == ScanOrder::ReverseRowOrdered {
                 (PARTS - 1) * CAP
             } else {
                 0
@@ -2046,7 +2046,7 @@ mod runtime_suite {
                 out.len()
             );
             let mut expected = (0..(PARTS * ROWS) as i64).collect::<Vec<_>>();
-            if order == ScanOrder::Reverse {
+            if order == ScanOrder::ReverseRowOrdered {
                 expected.reverse();
             }
             assert_eq!(out, expected);
@@ -2162,7 +2162,7 @@ mod runtime_suite {
                 &self,
                 rows: &RowSet,
                 _bufs: &ReadBuffers,
-                _cx: &mut DecodeCx<'_>,
+                _cx: &mut DecodeContext<'_>,
             ) -> VortexResult<ArrayRef> {
                 let mut out = Vec::with_capacity(usize::try_from(rows.len()).unwrap_or(0));
                 for range in rows.to_runs_vec() {
@@ -2277,7 +2277,7 @@ mod runtime_suite {
         let request = ScanRequest::project_columns(
             &st_dt,
             Some(filter),
-            ColMask::from_indices(vec![FieldId(1)]),
+            ColumnSelection::from_indices(vec![FieldOrdinal(1)]),
         )?;
 
         let sched = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
@@ -2683,7 +2683,7 @@ mod runtime_suite {
                 let request = ScanRequest::project_columns(
                     &dtype,
                     Some(lt(lit(cutoff), col("val")).bind(&dtype)?),
-                    ColMask::from_indices(vec![FieldId(0)]),
+                    ColumnSelection::from_indices(vec![FieldOrdinal(0)]),
                 )?;
                 let scan = Arc::new(runtime.open_scan(plan, request, ScanOrder::Unordered)?);
                 let mut ctx = scan.session().create_execution_ctx();

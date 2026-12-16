@@ -14,7 +14,7 @@ use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::kernel::morsel::PageMorsels;
 use scandal::operator::scan::ScanRequest;
 use scandal::plan::{
-    AggregateFnVTableExt, ColMask, FieldId, IoCx, LazyNode, MetadataRequest,
+    AggregateFnVTableExt, ColumnSelection, FieldOrdinal, IoContext, LazyNode, MetadataRequest,
     NumericalAggregateOpts, PartitionSequence, Plan, PreloadedDeletes, RowSet, ValueBound, bound,
 };
 use vortex_array::aggregate_fn::fns::max::Max;
@@ -68,7 +68,7 @@ fn sparse_groups_keep_file_deletes_across_page_windows() -> VortexResult<()> {
     let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
     let scope = scheduler.scope();
     let mut session = scope.session();
-    let mut io = IoCx::new(&scope, &mut session);
+    let mut io = IoContext::new(&scope, &mut session);
     let (file, _, _) = run_sans_io(
         &scheduler,
         &bytes,
@@ -81,13 +81,14 @@ fn sparse_groups_keep_file_deletes_across_page_windows() -> VortexResult<()> {
         1805..1806,
     ])));
     let predicate = bound::eq(bound::col("k", file.dtype().clone()), bound::lit(1_i32));
-    let request = ScanRequest::project_columns(file.dtype(), Some(predicate), ColMask::all())?
-        .with_hints(ScanHints {
-            target_morsel_rows: Some(256),
-            ..ScanHints::default()
-        })
-        .with_deletes(Arc::<ResolvedKeepDeleteSource>::clone(&deletes))
-        .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
+    let request =
+        ScanRequest::project_columns(file.dtype(), Some(predicate), ColumnSelection::all())?
+            .with_hints(ScanHints {
+                target_morsel_rows: Some(256),
+                ..ScanHints::default()
+            })
+            .with_deletes(Arc::<ResolvedKeepDeleteSource>::clone(&deletes))
+            .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
     let (planned, _, _) = run_sans_io(&scheduler, &bytes, file.plan_file(&request, &mut io))?;
     let Plan::Concat(PartitionSequence::OnDemand(groups)) = planned.plan.as_ref() else {
         vortex_bail!("expected lazy row groups after footer pruning");
@@ -109,9 +110,9 @@ fn sparse_groups_keep_file_deletes_across_page_windows() -> VortexResult<()> {
     );
     // Both groups have maximum 2 before deletes. The value still bounds
     // surviving rows, but cannot supply their exact maximum.
-    let ask = |func| MetadataRequest::top_field(file.dtype(), FieldId(0), func);
+    let ask = |func| MetadataRequest::top_field(file.dtype(), FieldOrdinal(0), func);
     let exact = ask(Max.bind(NumericalAggregateOpts::default()))?;
-    let bound = MetadataRequest::Bound(ValueBound::top_field(file.dtype(), FieldId(0), true)?);
+    let bound = MetadataRequest::Bound(ValueBound::top_field(file.dtype(), FieldOrdinal(0), true)?);
     assert!(groups.partition_ranking_hints(&exact, &[0, 1]).is_none());
     assert_eq!(
         groups.partition_ranking_hints(&bound, &[0, 1]),
@@ -128,7 +129,7 @@ fn sparse_groups_keep_file_deletes_across_page_windows() -> VortexResult<()> {
         bound::lit(269_i32),
     );
     let page_request =
-        ScanRequest::project_columns(file.dtype(), Some(page_filter), ColMask::all())?
+        ScanRequest::project_columns(file.dtype(), Some(page_filter), ColumnSelection::all())?
             .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
     let object_id = scheduler.register(object);
     let selected = ParquetPlanBuilder::with_default_session(object_id)

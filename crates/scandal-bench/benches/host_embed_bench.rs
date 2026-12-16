@@ -47,8 +47,9 @@ use scandal::plan::{
     ScalarFnExprExt, and, col, get_item, gt_eq, lit, lt_eq, root,
 };
 use scandal::{
-    ByteRead, CoalesceConfig, ColMask, FieldId, IoCx, IoIntent, IoLimits, IoRequest, IoScheduler,
-    ObjectId, ObjectIdentity, ObjectSpec, PhysicalReadResult, Plan, ReadHint, RowSet,
+    ByteRead, CoalesceConfig, ColumnSelection, FieldOrdinal, IoContext, IoIntent, IoLimits,
+    IoRequest, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, PhysicalReadResult, Plan,
+    ReadHint, RowSet,
 };
 use scandal_bench::ThrottledObjectStore;
 use scandal_bench::compat::{PartitionStream, RecordBatchStream, SyncPullScanner};
@@ -76,10 +77,10 @@ async fn open_projected(
     session: &VortexSession,
     format: &dyn FileFormat,
     obj_id: ObjectId,
-    cols: &ColMask,
+    cols: &ColumnSelection,
     requirements: ScanRequirements,
     hints: ScanHints,
-    io: &mut IoCx<'_>,
+    io: &mut IoContext<'_>,
 ) -> vortex::error::VortexResult<(Arc<Plan>, ScanRequest)> {
     let spec = io
         .scheduler()
@@ -413,7 +414,7 @@ async fn bench_host_shape_nvme(
     shape: HostShape,
     iters: usize,
 ) -> BenchResult<f64> {
-    let proj_mask = ColMask::from_indices(cols.iter().copied().map(FieldId).collect());
+    let proj_mask = ColumnSelection::from_indices(cols.iter().copied().map(FieldOrdinal).collect());
     let mut samples = Vec::with_capacity(iters + 2);
     let total_runs = iters + 2;
 
@@ -435,7 +436,7 @@ async fn bench_host_shape_nvme(
             let mut sess = scope.session();
             let format = VortexFormat::new(session.clone());
             let mut fut = Box::pin(async {
-                let mut node_io = IoCx::new(&scope, &mut sess);
+                let mut node_io = IoContext::new(&scope, &mut sess);
                 open_projected(
                     session,
                     &format,
@@ -453,7 +454,7 @@ async fn bench_host_shape_nvme(
             let mut sess = scope.session();
             let format = ParquetFormat::new(session.clone());
             let mut fut = Box::pin(async {
-                let mut node_io = IoCx::new(&scope, &mut sess);
+                let mut node_io = IoContext::new(&scope, &mut sess);
                 open_projected(
                     session,
                     &format,
@@ -880,7 +881,8 @@ async fn bench_dynamic_filter_case(
     iters: usize,
 ) -> BenchResult<(f64, u64, u64, u64)> {
     const WORKERS: usize = 8;
-    let proj_mask = ColMask::from_indices(vec![FieldId(0), FieldId(1), FieldId(3)]);
+    let proj_mask =
+        ColumnSelection::from_indices(vec![FieldOrdinal(0), FieldOrdinal(1), FieldOrdinal(3)]);
     let mut samples = Vec::with_capacity(iters);
 
     for iter in 0..=iters {
@@ -939,7 +941,7 @@ async fn bench_dynamic_filter_case(
         let node = {
             let scope = scheduler.scope();
             let mut sess = scope.session();
-            let mut io = IoCx::new(&scope, &mut sess);
+            let mut io = IoContext::new(&scope, &mut sess);
             let mut open = format.open(&object, &mut io);
             drive_host_driver_future(open.as_mut(), &scheduler, host_drv.as_ref()).await?
         };
@@ -1109,7 +1111,8 @@ async fn bench_row_limit_case(
     expected_rows: usize,
     iters: usize,
 ) -> BenchResult<(f64, u64, u64, usize)> {
-    let proj_mask = ColMask::from_indices(vec![FieldId(0), FieldId(1), FieldId(3)]);
+    let proj_mask =
+        ColumnSelection::from_indices(vec![FieldOrdinal(0), FieldOrdinal(1), FieldOrdinal(3)]);
     let mut samples = Vec::with_capacity(iters);
 
     for iter in 0..=iters {
@@ -1170,7 +1173,7 @@ async fn bench_row_limit_case(
             let mut sess = scope.session();
             let format = VortexFormat::new(session.clone());
             let mut fut = Box::pin(async {
-                let mut node_io = IoCx::new(&scope, &mut sess);
+                let mut node_io = IoContext::new(&scope, &mut sess);
                 open_projected(
                     session,
                     &format,
@@ -1188,7 +1191,7 @@ async fn bench_row_limit_case(
             let mut sess = scope.session();
             let format = ParquetFormat::new(session.clone());
             let mut fut = Box::pin(async {
-                let mut node_io = IoCx::new(&scope, &mut sess);
+                let mut node_io = IoContext::new(&scope, &mut sess);
                 open_projected(
                     session,
                     &format,
@@ -1338,7 +1341,7 @@ where
 
 fn collect_leaf_requests(
     plan: &Plan,
-    cols: &ColMask,
+    cols: &ColumnSelection,
     out: &mut Vec<IoRequest>,
 ) -> vortex::error::VortexResult<()> {
     match plan {

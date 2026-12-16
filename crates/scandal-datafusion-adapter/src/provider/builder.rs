@@ -12,7 +12,7 @@ use object_store::ObjectStoreExt;
 use rustc_hash::FxHashMap;
 
 use scandal::operator::scan::{Cardinality, ColumnFacts};
-use scandal::plan::FieldId;
+use scandal::plan::FieldOrdinal;
 use scandal::plan::LazyNode;
 use vortex_error::VortexError;
 
@@ -83,7 +83,7 @@ pub(crate) fn build_schema_statistics(
     schema: &Schema,
     projection: Option<&[usize]>,
     rows: Cardinality,
-    column_facts: &FxHashMap<FieldId, ColumnFacts>,
+    column_facts: &FxHashMap<FieldOrdinal, ColumnFacts>,
     has_deletes: bool,
 ) -> Statistics {
     let rows_usize = usize::try_from(rows.rows()).unwrap_or(usize::MAX);
@@ -102,7 +102,7 @@ pub(crate) fn build_schema_statistics(
             .unwrap_or(slot);
         if !has_deletes
             && let Some((lo, hi)) = column_facts
-                .get(&FieldId(tbl_idx))
+                .get(&FieldOrdinal(tbl_idx))
                 .and_then(|f| f.non_null_extrema())
             && let (Some(lo_sv), Some(hi_sv)) = (
                 i64_to_df_scalar(lo, field.data_type()),
@@ -159,10 +159,10 @@ pub(super) fn i64_to_df_scalar(val: i64, dt: &DataType) -> Option<ScalarValue> {
 pub(super) fn extract_column_facts(
     schema: &Schema,
     files: &[Arc<dyn LazyNode>],
-) -> Arc<FxHashMap<FieldId, ColumnFacts>> {
+) -> Arc<FxHashMap<FieldOrdinal, ColumnFacts>> {
     let mut out = FxHashMap::default();
     for col in 0..schema.fields().len() {
-        let field = FieldId(col);
+        let field = FieldOrdinal(col);
         if let Some(facts) = files
             .iter()
             .map(|node| ColumnFacts::of_node(node.as_ref(), field))

@@ -18,7 +18,7 @@ use datafusion::logical_expr::{Expr, TableProviderFilterPushDown, TableType};
 use datafusion::physical_plan::ExecutionPlan;
 use rustc_hash::FxHashMap;
 use scandal::operator::scan::{Cardinality, ColumnFacts};
-use scandal::plan::{FieldId, Plan};
+use scandal::plan::{FieldOrdinal, Plan};
 use scandal_tokio::ScanRuntime;
 use vortex_session::VortexSession;
 
@@ -45,7 +45,7 @@ pub struct ScandalTableProvider {
     cardinality: Cardinality,
     total_bytes: u64,
     lazy_files: bool,
-    column_facts: Arc<FxHashMap<FieldId, ColumnFacts>>,
+    column_facts: Arc<FxHashMap<FieldOrdinal, ColumnFacts>>,
     config: ScandalTableConfig,
     vortex_session: VortexSession,
 }

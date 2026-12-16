@@ -42,13 +42,13 @@ use crate::kernel::CoalesceConfig;
 use crate::operator::scan::ScanRequest;
 use crate::plan::ListMapping;
 use crate::plan::{
-    AggRequest, AggregateFnRef, ColMask, CompareOperator, DecodeCx, DeleteSource,
+    AggRequest, AggregateFnRef, ColumnSelection, CompareOperator, DecodeContext, DeleteSource,
     DynamicExpression, DynamicExpressionOptions, DynamicExpressionSource, Emit, EvidenceCost,
-    Field, FieldId, FieldMask, FieldMaskOps, FieldPath, FieldSource, IndexEvidence, IoCx, LazyNode,
-    LeafNode, PartitionRowIndex, PartitionSource, Plan, ReadBuffers, RowSet, ScalarFnExprExt,
-    ScalarFnVTable, SecondaryIndex, SeekGranularity, ShareId, UnnestNullHandling, UnnestSpec,
-    ZoneBounds, ZoneSelection, ZoneSource, and, cast, col, dynamic, eq, get_item, gt, gt_eq,
-    is_null, lit, lt, lt_eq, not_eq, or, pack, root,
+    Field, FieldMask, FieldMaskOps, FieldOrdinal, FieldPath, FieldSource, IndexEvidence, IoContext,
+    LazyNode, LeafNode, PartitionRowIndex, PartitionSource, Plan, ReadBuffers, RowSet,
+    ScalarFnExprExt, ScalarFnVTable, SecondaryIndex, SeekGranularity, ShareId, UnnestNullHandling,
+    UnnestSpec, ZoneBounds, ZoneSelection, ZoneSource, and, cast, col, dynamic, eq, get_item, gt,
+    gt_eq, is_null, lit, lt, lt_eq, not_eq, or, pack, root,
 };
 use crate::scan::{EvidencePolicy, Scan, ScanOptions, ScanOrder, ScanWorkerProgress};
 
@@ -92,7 +92,7 @@ impl LeafNode for CountingLeaf {
         &self,
         rows: &RowSet,
         _bufs: &ReadBuffers,
-        _cx: &mut DecodeCx<'_>,
+        _cx: &mut DecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         self.decodes.fetch_add(1, Ordering::Relaxed);
         let idx: Vec<u64> = rows.to_runs_vec().into_iter().flatten().collect();
@@ -135,7 +135,7 @@ impl SecondaryIndex for CountingColIoIndex {
         &self,
         _predicate: &BoundExpression,
         _row_span: Range<u64>,
-        _io: &mut IoCx<'_>,
+        _io: &mut IoContext<'_>,
     ) -> BoxFuture<'_, VortexResult<IndexEvidence>> {
         self.eval_calls.fetch_add(1, Ordering::Relaxed);
         Box::pin(async { Ok(IndexEvidence::Unknown) })
@@ -235,8 +235,11 @@ fn shared_dict_values_cached_across_morsels_and_invalidated_on_dynamic_update() 
 
     let sched = Arc::new(IoScheduler::new(IoLimits::default(), None));
     let pred = eq(col("shipmode"), lit("AIR")).bind(&st_dt)?;
-    let request =
-        ScanRequest::project_columns(&st_dt, Some(pred), ColMask::from_indices(vec![FieldId(1)]))?;
+    let request = ScanRequest::project_columns(
+        &st_dt,
+        Some(pred),
+        ColumnSelection::from_indices(vec![FieldOrdinal(1)]),
+    )?;
     let scan = Scan::open_with_scheduler(
         Arc::clone(&concat),
         request,
@@ -259,7 +262,7 @@ fn shared_dict_values_cached_across_morsels_and_invalidated_on_dynamic_update() 
     let program_none = Arc::new(ScanProgram::compile(
         &st_dt,
         Some(pred_none),
-        ColMask::from_indices(vec![FieldId(1)]),
+        ColumnSelection::from_indices(vec![FieldOrdinal(1)]),
     )?);
     let scan_none = Scan::open_with_scheduler(
         Arc::clone(&concat),
@@ -289,7 +292,7 @@ fn shared_dict_values_cached_across_morsels_and_invalidated_on_dynamic_update() 
     let program_dyn = Arc::new(ScanProgram::compile(
         &st_dt,
         Some(dyn_expr),
-        ColMask::from_indices(vec![FieldId(1)]),
+        ColumnSelection::from_indices(vec![FieldOrdinal(1)]),
     )?);
     val_decodes.store(0, Ordering::Relaxed);
     codes_decodes.store(0, Ordering::Relaxed);
@@ -408,8 +411,11 @@ fn column_indexed_dict_on_s3_respects_roi_gate_floor() -> VortexResult<()> {
     });
 
     let pred = eq(col("shipmode"), lit("AIR")).bind(&st_dt)?;
-    let request =
-        ScanRequest::project_columns(&st_dt, Some(pred), ColMask::from_indices(vec![FieldId(1)]))?;
+    let request = ScanRequest::project_columns(
+        &st_dt,
+        Some(pred),
+        ColumnSelection::from_indices(vec![FieldOrdinal(1)]),
+    )?;
     let scan = Scan::open_with_scheduler(root, request, Arc::clone(&sched), ScanOrder::RowOrdered)?;
     let got = drain_scan_i64(&scan, &sched)?;
     assert_eq!(got, vec![70, 420]);
@@ -439,7 +445,7 @@ impl LazyNode for EphemeralDictLazyNode {
     fn expand<'a>(
         &'a self,
         _request: &'a crate::format::ExpansionRequest,
-        _io: &'a mut IoCx<'_>,
+        _io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         // Even morsels: code 0 == "AIR", code 1 == "RAIL".
         // Odd morsels:  code 0 == "RAIL", code 1 == "AIR".
@@ -507,8 +513,11 @@ fn ephemeral_lazy_dicts_with_colliding_share_id_never_aba_and_bound_cache_size()
     let root = Plan::from_partitions(st_dt.clone(), children);
     let sched = Arc::new(IoScheduler::new(IoLimits::default(), None));
     let pred = eq(col("shipmode"), lit("AIR")).bind(&st_dt)?;
-    let request =
-        ScanRequest::project_columns(&st_dt, Some(pred), ColMask::from_indices(vec![FieldId(1)]))?;
+    let request = ScanRequest::project_columns(
+        &st_dt,
+        Some(pred),
+        ColumnSelection::from_indices(vec![FieldOrdinal(1)]),
+    )?;
     let scan = Scan::open_with_scheduler(root, request, sched, ScanOrder::RowOrdered)?;
     let mut worker = scan.worker();
     let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
@@ -565,7 +574,7 @@ impl LazyNode for IoBlockingLazy {
     fn expand<'a>(
         &'a self,
         _request: &'a crate::format::ExpansionRequest,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         self.expand_values(io, [10, 20])
     }
@@ -574,7 +583,7 @@ impl LazyNode for IoBlockingLazy {
 impl IoBlockingLazy {
     fn expand_values<'a>(
         &'a self,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
         [first, second]: [i64; 2],
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         let target = ReadTarget::new(self.object, ByteRead::range(0, 16));
@@ -636,7 +645,7 @@ fn idle_worker_waits_for_metadata_open_or_cancellation() -> VortexResult<()> {
     let program = Arc::new(ScanProgram::compile(
         &st_dt,
         None,
-        ColMask::from_indices(vec![FieldId(0)]),
+        ColumnSelection::from_indices(vec![FieldOrdinal(0)]),
     )?);
     let scan = Scan::open_with_scheduler(
         Arc::clone(&root),
@@ -750,7 +759,7 @@ fn budget_driven_lookahead_coalesces_column_major_chunks_and_leaks_zero_bytes() 
             &self,
             _rows: &RowSet,
             bufs: &ReadBuffers,
-            _cx: &mut DecodeCx<'_>,
+            _cx: &mut DecodeContext<'_>,
         ) -> VortexResult<ArrayRef> {
             let target = ReadTarget::new(self.object, ByteRead::range(self.offset, self.byte_len));
             assert!(
@@ -795,8 +804,11 @@ fn budget_driven_lookahead_coalesces_column_major_chunks_and_leaks_zero_bytes() 
         })
         .collect();
     let root = Plan::from_partitions(st_dt.clone(), children);
-    let request =
-        ScanRequest::project_columns(&st_dt, None, ColMask::from_indices(vec![FieldId(0)]))?;
+    let request = ScanRequest::project_columns(
+        &st_dt,
+        None,
+        ColumnSelection::from_indices(vec![FieldOrdinal(0)]),
+    )?;
     let scan = Scan::open_with_scheduler(root, request, Arc::clone(&sched), ScanOrder::Unordered)?;
     let mut worker = scan.worker();
     let mut physical_reads = 0usize;
@@ -858,7 +870,7 @@ fn prefilter_evidence_wave_coalesces_multi_column_zone_stats_into_one_rtt() -> V
             &'a self,
             _predicate: &'a BoundExpression,
             _row_span: Range<u64>,
-            io: &'a mut IoCx<'_>,
+            io: &'a mut IoContext<'_>,
         ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {
             let target = ReadTarget::new(self.object, ByteRead::range(self.offset, self.byte_len));
             let mut b = ReadBatchBuilder::with_capacity(1);
@@ -933,8 +945,11 @@ fn prefilter_evidence_wave_coalesces_multi_column_zone_stats_into_one_rtt() -> V
     });
 
     let pred = and(eq(col("a"), lit(1_i64)), eq(col("b"), lit(999_i64))).bind(&st_dt)?;
-    let request =
-        ScanRequest::project_columns(&st_dt, Some(pred), ColMask::from_indices(vec![FieldId(2)]))?;
+    let request = ScanRequest::project_columns(
+        &st_dt,
+        Some(pred),
+        ColumnSelection::from_indices(vec![FieldOrdinal(2)]),
+    )?;
     let scan = Scan::open_with_scheduler(root, request, Arc::clone(&sched), ScanOrder::Unordered)?;
     let mut worker = scan.worker();
     let mut physical_reads = 0usize;
@@ -1018,7 +1033,7 @@ fn decoupled_poll_overlaps_next_lazy_file_footer_before_current_file_cpu_decode(
             &self,
             _rows: &RowSet,
             bufs: &ReadBuffers,
-            _cx: &mut DecodeCx<'_>,
+            _cx: &mut DecodeContext<'_>,
         ) -> VortexResult<ArrayRef> {
             let target = ReadTarget::new(self.object, ByteRead::range(self.offset, self.byte_len));
             assert!(bufs.get(&target).is_some(), "missing chunk buffer");
@@ -1046,7 +1061,7 @@ fn decoupled_poll_overlaps_next_lazy_file_footer_before_current_file_cpu_decode(
         fn expand<'a>(
             &'a self,
             _request: &'a crate::format::ExpansionRequest,
-            io: &'a mut IoCx<'_>,
+            io: &'a mut IoContext<'_>,
         ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
             let target = ReadTarget::new(self.object, ByteRead::range(self.footer_offset, 16));
             let mut b = ReadBatchBuilder::with_capacity(1);
@@ -1111,8 +1126,11 @@ fn decoupled_poll_overlaps_next_lazy_file_footer_before_current_file_cpu_decode(
         chunks: vec![(4096, vec![5, 6])],
     })));
     let root = Plan::from_partitions(st_dt.clone(), vec![file0, file1]);
-    let request =
-        ScanRequest::project_columns(&st_dt, None, ColMask::from_indices(vec![FieldId(0)]))?;
+    let request = ScanRequest::project_columns(
+        &st_dt,
+        None,
+        ColumnSelection::from_indices(vec![FieldOrdinal(0)]),
+    )?;
     let scan = Scan::open_with_scheduler(root, request, Arc::clone(&sched), ScanOrder::Unordered)?;
     let mut worker = scan.worker();
 
@@ -1236,7 +1254,7 @@ fn unlock_io_compute_work_prioritized_before_terminal_emit_batch() -> VortexResu
             &self,
             rows: &RowSet,
             bufs: &ReadBuffers,
-            _cx: &mut DecodeCx<'_>,
+            _cx: &mut DecodeContext<'_>,
         ) -> VortexResult<ArrayRef> {
             let target = ReadTarget::new(self.object, ByteRead::range(self.offset, self.byte_len));
             assert!(bufs.get(&target).is_some(), "missing buffer");
@@ -1293,8 +1311,11 @@ fn unlock_io_compute_work_prioritized_before_terminal_emit_batch() -> VortexResu
         ],
     );
     let pred = eq(col("k"), lit(1_i64)).bind(&st_dt)?;
-    let request =
-        ScanRequest::project_columns(&st_dt, Some(pred), ColMask::from_indices(vec![FieldId(1)]))?;
+    let request = ScanRequest::project_columns(
+        &st_dt,
+        Some(pred),
+        ColumnSelection::from_indices(vec![FieldOrdinal(1)]),
+    )?;
     let scan = Scan::open_with_scheduler(root, request, Arc::clone(&sched), ScanOrder::Unordered)?;
     let mut worker = scan.worker();
 
@@ -1499,7 +1520,7 @@ fn steal_lookahead(immediate: bool) -> VortexResult<()> {
             &self,
             _rows: &RowSet,
             bufs: &ReadBuffers,
-            _cx: &mut DecodeCx<'_>,
+            _cx: &mut DecodeContext<'_>,
         ) -> VortexResult<ArrayRef> {
             let target = ReadTarget::new(self.object, ByteRead::range(self.offset, self.byte_len));
             assert!(bufs.get(&target).is_some(), "missing coalesced buffer");
@@ -1538,8 +1559,11 @@ fn steal_lookahead(immediate: bool) -> VortexResult<()> {
         })
         .collect();
     let root = Plan::from_partitions(st_dt.clone(), children);
-    let request =
-        ScanRequest::project_columns(&st_dt, None, ColMask::from_indices(vec![FieldId(0)]))?;
+    let request = ScanRequest::project_columns(
+        &st_dt,
+        None,
+        ColumnSelection::from_indices(vec![FieldOrdinal(0)]),
+    )?;
     let scan = Scan::open_with_scheduler(root, request, Arc::clone(&sched), ScanOrder::Unordered)?;
 
     // Drain after every completion or wait for a complete lookahead
@@ -2235,7 +2259,7 @@ impl ZoneSource for FixedI64ZoneSource {
         _input: &BoundExpression,
         agg: &AggregateFnRef,
         stat_dtype: &DType,
-        _io: &mut IoCx<'_>,
+        _io: &mut IoContext<'_>,
     ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
         let bounds = self.zone_bounds();
         let col_dt = DType::Primitive(PType::I64, Nullability::NonNullable);
@@ -2253,7 +2277,7 @@ impl ZoneSource for FixedI64ZoneSource {
         &self,
         _req: &AggRequest,
         selected: &ZoneSelection,
-        _io: &mut IoCx<'_>,
+        _io: &mut IoContext<'_>,
     ) -> BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
         ready(Ok(vec![None; selected.selected_count()])).boxed()
     }
@@ -2278,7 +2302,7 @@ impl LazyNode for QueryRecordingLazyFile {
     fn expand<'a>(
         &'a self,
         request: &'a crate::format::ExpansionRequest,
-        _io: &'a mut IoCx<'_>,
+        _io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         let demand = &*request.demand_for(self.dtype());
         self.recorded_filters.lock().push(
@@ -2315,7 +2339,7 @@ fn dynamic_expression_arbitrary_shape_refreshes_zone_proofs_and_subtree_request(
     let request = ScanRequest::project_columns(
         &st_dt,
         Some(dyn_pred),
-        ColMask::from_indices(vec![FieldId(0)]),
+        ColumnSelection::from_indices(vec![FieldOrdinal(0)]),
     )?;
 
     let recorded_filters: Arc<Mutex<Vec<Vec<BoundExpression>>>> = Arc::new(Mutex::new(Vec::new()));
@@ -2513,7 +2537,7 @@ fn dynamic_filter_keeps_pre_batch_lookahead_active() -> VortexResult<()> {
             &self,
             rows: &RowSet,
             bufs: &ReadBuffers,
-            _cx: &mut DecodeCx<'_>,
+            _cx: &mut DecodeContext<'_>,
         ) -> VortexResult<ArrayRef> {
             let target = ReadTarget::new(self.object, ByteRead::range(self.offset, self.byte_len));
             assert!(bufs.get(&target).is_some(), "missing buffer");
@@ -2584,7 +2608,7 @@ fn dynamic_filter_keeps_pre_batch_lookahead_active() -> VortexResult<()> {
     let request = ScanRequest::project_columns(
         &st_dt,
         Some(dyn_pred),
-        ColMask::from_indices(vec![FieldId(1)]),
+        ColumnSelection::from_indices(vec![FieldOrdinal(1)]),
     )?;
 
     let scan =
@@ -2715,7 +2739,7 @@ fn advisory_dynamic_bailout_periodic_reprobe_and_dyn_gen_recovery() -> VortexRes
     let program_exact = Arc::new(ScanProgram::compile(
         &st_dt,
         Some(pred_a.clone()),
-        ColMask::from_indices(vec![FieldId(1)]),
+        ColumnSelection::from_indices(vec![FieldOrdinal(1)]),
     )?);
     assert!(!program_exact.conjuncts()[0].is_advisory());
     let scan_exact = Scan::open_with_scheduler(
@@ -2736,7 +2760,10 @@ fn advisory_dynamic_bailout_periodic_reprobe_and_dyn_gen_recovery() -> VortexRes
         let request = ScanRequest::new_with_advisory_filter(
             None,
             Some(lt(col("dyn_k"), lit(10_i64)).bind(&st_dt)?),
-            Emit::project_col_mask(&st_dt, &ColMask::from_indices(vec![FieldId(1)]))?,
+            Emit::project_columns(
+                &st_dt,
+                &ColumnSelection::from_indices(vec![FieldOrdinal(1)]),
+            )?,
             EvidenceEvaluator::default_session(),
         );
         let builder =
@@ -2764,7 +2791,10 @@ fn advisory_dynamic_bailout_periodic_reprobe_and_dyn_gen_recovery() -> VortexRes
     let request_a = ScanRequest::new_with_advisory_filter(
         None,
         Some(pred_a),
-        Emit::project_col_mask(&st_dt, &ColMask::from_indices(vec![FieldId(1)]))?,
+        Emit::project_columns(
+            &st_dt,
+            &ColumnSelection::from_indices(vec![FieldOrdinal(1)]),
+        )?,
         EvidenceEvaluator::default_session(),
     );
     let scan_a =
@@ -2795,7 +2825,10 @@ fn advisory_dynamic_bailout_periodic_reprobe_and_dyn_gen_recovery() -> VortexRes
     let request_b = ScanRequest::new_with_advisory_filter(
         None,
         Some(pred_b),
-        Emit::project_col_mask(&st_dt, &ColMask::from_indices(vec![FieldId(1)]))?,
+        Emit::project_columns(
+            &st_dt,
+            &ColumnSelection::from_indices(vec![FieldOrdinal(1)]),
+        )?,
         EvidenceEvaluator::default_session(),
     );
     let scan_b =
@@ -2825,7 +2858,10 @@ fn advisory_dynamic_bailout_periodic_reprobe_and_dyn_gen_recovery() -> VortexRes
     let request_c = ScanRequest::new_with_advisory_filter(
         None,
         Some(pred_c),
-        Emit::project_col_mask(&st_dt, &ColMask::from_indices(vec![FieldId(1)]))?,
+        Emit::project_columns(
+            &st_dt,
+            &ColumnSelection::from_indices(vec![FieldOrdinal(1)]),
+        )?,
         EvidenceEvaluator::default_session(),
     );
     let scan_c =
@@ -2918,7 +2954,7 @@ fn advisory_dynamic_bailout_periodic_reprobe_and_dyn_gen_recovery() -> VortexRes
     let lazy_program = Arc::new(ScanProgram::compile(
         &dict_st_dt,
         Some(lazy_pred),
-        ColMask::from_indices(vec![FieldId(1)]),
+        ColumnSelection::from_indices(vec![FieldOrdinal(1)]),
     )?);
     let lazy_scan = Scan::open_with_scheduler(
         dict_concat,
@@ -3010,7 +3046,7 @@ impl LeafNode for TrackingLeaf {
         &self,
         rows: &RowSet,
         _bufs: &ReadBuffers,
-        _cx: &mut DecodeCx<'_>,
+        _cx: &mut DecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         self.decodes.fetch_add(1, Ordering::Relaxed);
         let idx: Vec<u64> = rows.to_runs_vec().into_iter().flatten().collect();
@@ -3070,7 +3106,7 @@ impl ZoneSource for FixedElemZoneSource {
         _input: &BoundExpression,
         agg: &AggregateFnRef,
         stat_dtype: &DType,
-        _io: &mut IoCx<'_>,
+        _io: &mut IoContext<'_>,
     ) -> BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
         let bounds = self.zone_bounds();
         ready(ZoneStats::bind_stat_array(
@@ -3087,7 +3123,7 @@ impl ZoneSource for FixedElemZoneSource {
         &self,
         req: &AggRequest,
         live_zones: &ZoneSelection,
-        _io: &mut IoCx<'_>,
+        _io: &mut IoContext<'_>,
     ) -> BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
         let bounds = self.zone_bounds();
         let mut out = Vec::with_capacity(live_zones.selected_count());
@@ -3997,7 +4033,7 @@ fn unnest_post_filter_preserves_run_end_and_respects_row_limit_and_chunking() ->
     // new compute turn, just as for an ordinary projection.
     for mode in [
         ScanOrder::RowOrdered,
-        ScanOrder::Reverse,
+        ScanOrder::ReverseRowOrdered,
         ScanOrder::Unordered,
     ] {
         let scan = Scan::builder(
@@ -4042,7 +4078,7 @@ fn unnest_post_filter_preserves_run_end_and_respects_row_limit_and_chunking() ->
                     .as_slice::<i64>(),
             );
         }
-        if mode == ScanOrder::Reverse {
+        if mode == ScanOrder::ReverseRowOrdered {
             assert_eq!(values, [10, 9, 8, 7, 6, 50]);
         } else {
             assert_eq!(values, [20, 30, 40, 50, 6, 7]);
@@ -4075,7 +4111,7 @@ impl LeafNode for RawArrayLeaf {
         &self,
         rows: &RowSet,
         _bufs: &ReadBuffers,
-        _cx: &mut DecodeCx<'_>,
+        _cx: &mut DecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         if rows.len() == self.arr.len() as u64 {
             return Ok(self.arr.clone());
@@ -4096,7 +4132,7 @@ impl DeleteSource for StaticDeleteSource {
     fn fetch_deleted(
         &self,
         _surviving: &RowSet,
-        _io: &mut IoCx<'_>,
+        _io: &mut IoContext<'_>,
     ) -> BoxFuture<'_, VortexResult<RowSet>> {
         ready(Ok(self.0.clone())).boxed()
     }
@@ -4886,7 +4922,7 @@ fn nested_struct_zone_pruning_and_nullable_ancestor_soundness() -> VortexResult<
             &self,
             _predicate: &BoundExpression,
             _row_span: Range<u64>,
-            _io: &mut IoCx<'_>,
+            _io: &mut IoContext<'_>,
         ) -> BoxFuture<'_, VortexResult<IndexEvidence>> {
             ready(Ok(IndexEvidence::Exact(self.exact_rows.clone()))).boxed()
         }
@@ -5363,7 +5399,7 @@ fn reverse_row_idx_preserves_physical_positions_across_uneven_files() -> VortexR
             .for_expansion(EvidenceEvaluator::default_session())
             .requires_positions()
     );
-    let scan = Scan::builder(files, request, ScanOrder::Reverse)?
+    let scan = Scan::builder(files, request, ScanOrder::ReverseRowOrdered)?
         .with_row_idx_offset(1000)
         .start();
     let mut ctx = ExecutionCtx::new(EvidenceEvaluator::default_session().clone());
@@ -5418,7 +5454,7 @@ fn row_limit_applies_to_ordered_projections_but_not_reductions() -> VortexResult
     let mut ctx = ExecutionCtx::new(EvidenceEvaluator::default_session().clone());
     for (order, expected) in [
         (ScanOrder::RowOrdered, [1, 2]),
-        (ScanOrder::Reverse, [4, 3]),
+        (ScanOrder::ReverseRowOrdered, [4, 3]),
     ] {
         let scan = Scan::builder(Arc::clone(&plan), request.clone(), order)?
             .with_row_limit(2)
@@ -5669,7 +5705,7 @@ impl crate::plan::AsyncLeafNode for FreshAsyncLeaf {
         &self,
         rows: &RowSet,
         _masks: &[FieldMask],
-        _io: &mut IoCx<'_>,
+        _io: &mut IoContext<'_>,
     ) -> BoxFuture<'_, VortexResult<ArrayRef>> {
         let mut idxs = Vec::with_capacity(rows.len() as usize);
         for r in rows.to_runs_vec() {
@@ -5835,8 +5871,8 @@ fn wave1_unnest_paginates_high_fanout_and_preserves_parent_row_idx() -> VortexRe
         (ScanOrder::Unordered, false),
         (ScanOrder::RowOrdered, false),
         (ScanOrder::RowOrdered, true),
-        (ScanOrder::Reverse, false),
-        (ScanOrder::Reverse, true),
+        (ScanOrder::ReverseRowOrdered, false),
+        (ScanOrder::ReverseRowOrdered, true),
     ] {
         let builder = Scan::builder(
             Arc::clone(&plan),
@@ -5878,7 +5914,7 @@ fn wave1_unnest_paginates_high_fanout_and_preserves_parent_row_idx() -> VortexRe
         let mut expected = vec![(1000, 1), (1000, 2)];
         expected.extend((10..=24).filter(|&v| v != 13).map(|v| (1001, v)));
         expected.extend([(1003, 30), (1003, 31), (1003, 32)]);
-        if mode == ScanOrder::Reverse {
+        if mode == ScanOrder::ReverseRowOrdered {
             expected.reverse();
         }
         if limited {
@@ -5917,7 +5953,13 @@ fn dynamic_parent_tightening_does_not_replay_streamed_unnest_pages() -> VortexRe
             vec![0_i64, 1],
         ),
         (ScanOrder::RowOrdered, 2, [250, 400], false, vec![0, 1]),
-        (ScanOrder::Reverse, 2, [400, 250], false, vec![3, 2]),
+        (
+            ScanOrder::ReverseRowOrdered,
+            2,
+            [400, 250],
+            false,
+            vec![3, 2],
+        ),
         (
             ScanOrder::RowOrdered,
             5,
@@ -5927,14 +5969,14 @@ fn dynamic_parent_tightening_does_not_replay_streamed_unnest_pages() -> VortexRe
         ),
         (ScanOrder::Unordered, 5, [400, 250], false, vec![0, 1, 5, 6]),
         (
-            ScanOrder::Reverse,
+            ScanOrder::ReverseRowOrdered,
             5,
             [400, 250],
             false,
             vec![9, 8, 7, 6, 5],
         ),
         (
-            ScanOrder::Reverse,
+            ScanOrder::ReverseRowOrdered,
             5,
             [250, 400],
             false,
@@ -5943,7 +5985,7 @@ fn dynamic_parent_tightening_does_not_replay_streamed_unnest_pages() -> VortexRe
         // A residual on an unrelated async leaf must preserve the list cursor.
         (ScanOrder::RowOrdered, 5, [250, 400], true, (0..5).collect()),
         (
-            ScanOrder::Reverse,
+            ScanOrder::ReverseRowOrdered,
             5,
             [400, 250],
             true,
@@ -5953,7 +5995,7 @@ fn dynamic_parent_tightening_does_not_replay_streamed_unnest_pages() -> VortexRe
     ] {
         let end = if split == 2 {
             4
-        } else if mode == ScanOrder::Reverse {
+        } else if mode == ScanOrder::ReverseRowOrdered {
             10
         } else {
             7
@@ -6079,8 +6121,11 @@ fn wave1_outer_zoned_plan_prunes_remaining_chunks_on_mid_scan_dynamic_advance() 
         DynamicExpressionOptions::new(Arc::clone(&source) as Arc<dyn DynamicExpressionSource>),
         [col("k").bind(&dt)?],
     )?;
-    let request =
-        ScanRequest::project_columns(&dt, Some(dyn_pred), ColMask::from_indices(vec![FieldId(0)]))?;
+    let request = ScanRequest::project_columns(
+        &dt,
+        Some(dyn_pred),
+        ColumnSelection::from_indices(vec![FieldOrdinal(0)]),
+    )?;
     let scan = Scan::open(outer_zoned, request, ScanOrder::RowOrdered)?;
     let mut worker = scan.worker();
 
@@ -6230,7 +6275,7 @@ fn wave1_resolved_followup_reads_flush_promptly_despite_ready_unlock_io() -> Vor
             &self,
             _rows: &RowSet,
             _bufs: &ReadBuffers,
-            _cx: &mut DecodeCx<'_>,
+            _cx: &mut DecodeContext<'_>,
         ) -> VortexResult<ArrayRef> {
             Ok(self.arr.clone())
         }

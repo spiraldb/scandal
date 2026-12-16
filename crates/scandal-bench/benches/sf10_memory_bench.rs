@@ -53,7 +53,9 @@ use scandal::host::LocalFileDriver;
 use scandal::io::{CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder};
-use scandal::plan::{ColMask, FieldId, IoCx, Plan, and_collect, col, gt_eq, lit, lt, lt_eq};
+use scandal::plan::{
+    ColumnSelection, FieldOrdinal, IoContext, Plan, and_collect, col, gt_eq, lit, lt, lt_eq,
+};
 use scandal_bench::compat::PartitionStream;
 use scandal_bench::open::open_planned;
 use scandal_datafusion::{
@@ -882,7 +884,7 @@ async fn run_direct_segment_budget_suite(
     };
 
     let li_arrow_schema = LineItemArrow::new(LineItemGenerator::new(1.0, 1, 1)).schema();
-    let find_col = |col_name: &str, expected_idx: usize| -> BenchResult<(FieldId, Field)> {
+    let find_col = |col_name: &str, expected_idx: usize| -> BenchResult<(FieldOrdinal, Field)> {
         let idx = li_arrow_schema.index_of(col_name)?;
         if idx != expected_idx {
             return Err(format!(
@@ -890,7 +892,7 @@ async fn run_direct_segment_budget_suite(
             )
             .into());
         }
-        Ok((FieldId(idx), li_arrow_schema.field(idx).clone()))
+        Ok((FieldOrdinal(idx), li_arrow_schema.field(idx).clone()))
     };
     let (fid_qty, _) = find_col("l_quantity", 4)?;
     let (fid_extprice, _) = find_col("l_extendedprice", 5)?;
@@ -980,13 +982,16 @@ async fn run_direct_segment_budget_suite(
                     ])
                     .map(|e| e.bind(&li_dtype))
                     .transpose()?;
-                    (pred, ColMask::from_indices(vec![fid_extprice, fid_disc]))
+                    (
+                        pred,
+                        ColumnSelection::from_indices(vec![fid_extprice, fid_disc]),
+                    )
                 } else {
                     let pred =
                         lt_eq(col("l_shipdate"), lit(date_1998_09_02.clone())).bind(&li_dtype)?;
                     (
                         Some(pred),
-                        ColMask::from_indices(vec![
+                        ColumnSelection::from_indices(vec![
                             fid_qty,
                             fid_extprice,
                             fid_disc,
@@ -1015,7 +1020,7 @@ async fn run_direct_segment_budget_suite(
                         .ok_or("lineitem file is not registered")?;
                     let scope = scheduler.scope();
                     let mut sess_io = scope.session();
-                    let mut node_io = IoCx::new(&scope, &mut sess_io);
+                    let mut node_io = IoContext::new(&scope, &mut sess_io);
                     let (_node, p, _) = drive_with_io_pump(
                         open_planned(
                             vx_session,

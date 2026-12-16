@@ -550,7 +550,10 @@ fn test_vortex_scan_float_top_n_keeps_all_nans() -> Result<()> {
 
 /// Runs `query` on the file at `path` and collects its single BIGINT output column.
 fn query_i64_column(path: &str, query: &str) -> Result<Vec<i64>> {
-    query_i64_on(&database_connection(), &query.replace('?', &format!("'{path}'")))
+    query_i64_on(
+        &database_connection(),
+        &query.replace('?', &format!("'{path}'")),
+    )
 }
 
 fn query_i64_on(conn: &Connection, sql: &str) -> Result<Vec<i64>> {
@@ -1023,7 +1026,8 @@ fn test_scandal_vortex_unnest_matches_v1() -> Result<()> {
 
     // COUNT(*) over UNNEST must count unnested elements (5), never parent file rows (4).
     let run_count = |source: &str| -> Result<i64> {
-        let count_sql = format!("SELECT count(*)::BIGINT FROM (SELECT UNNEST(items) FROM {source})");
+        let count_sql =
+            format!("SELECT count(*)::BIGINT FROM (SELECT UNNEST(items) FROM {source})");
         let conn = database_connection();
         let result = conn.query(&count_sql)?;
         let mut out = Vec::new();
@@ -1199,8 +1203,7 @@ fn test_scandal_vortex_unnest_struct_subfields_and_filters() -> Result<()> {
         run_col(crate::ScanEngineMode::V1, &elem_filter_sql(&scandal_src))?,
         expected_elem
     );
-    let explain_elem =
-        explain_in_mode(crate::ScanEngineMode::V1, &elem_filter_sql(&scandal_src))?;
+    let explain_elem = explain_in_mode(crate::ScanEngineMode::V1, &elem_filter_sql(&scandal_src))?;
     assert!(
         !explain_elem.contains("╭─ Unnest")
             && !explain_elem.contains("╭─ Filter")
@@ -1226,8 +1229,7 @@ fn test_scandal_vortex_unnest_struct_subfields_and_filters() -> Result<()> {
         run_pairs(crate::ScanEngineMode::V1, &post_filter_sql(&scandal_src))?,
         expected_post
     );
-    let explain_post =
-        explain_in_mode(crate::ScanEngineMode::V1, &post_filter_sql(&scandal_src))?;
+    let explain_post = explain_in_mode(crate::ScanEngineMode::V1, &post_filter_sql(&scandal_src))?;
     assert!(
         !explain_post.contains("╭─ Unnest") && explain_post.contains("Unnest Post Filters"),
         "expected mixed parent+element filter in Unnest Post Filters: {explain_post}"
@@ -1235,19 +1237,14 @@ fn test_scandal_vortex_unnest_struct_subfields_and_filters() -> Result<()> {
 
     // 4. COUNT(*) over struct-list UNNEST (0 projected element subfields).
     let struct_count_sql = |src: &str| {
-        format!(
-            "SELECT count(*)::BIGINT FROM {src}, UNNEST(items) AS t(u) WHERE ship_year <= 1996"
-        )
+        format!("SELECT count(*)::BIGINT FROM {src}, UNNEST(items) AS t(u) WHERE ship_year <= 1996")
     };
     assert_eq!(
         run_col(crate::ScanEngineMode::V1, &struct_count_sql(&v1_src))?,
         vec![5]
     );
     assert_eq!(
-        run_col(
-            crate::ScanEngineMode::V1,
-            &struct_count_sql(&scandal_src)
-        )?,
+        run_col(crate::ScanEngineMode::V1, &struct_count_sql(&scandal_src))?,
         vec![5]
     );
 

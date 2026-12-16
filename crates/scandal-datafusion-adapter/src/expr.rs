@@ -26,7 +26,7 @@ use datafusion::physical_expr::{
 use datafusion::physical_expr_common::physical_expr::{
     is_volatile, snapshot_generation, snapshot_physical_expr,
 };
-use scandal::plan::FieldId;
+use scandal::plan::FieldOrdinal;
 
 use crate::convert::ExpressionConverter;
 use scandal::plan::{
@@ -55,11 +55,11 @@ fn expr_any(expr: &Arc<dyn PhysicalExpr>) -> &dyn Any {
 }
 
 /// An open Vortex [`Expression`] pushed down from DataFusion along with its referenced top-level
-/// table [`FieldId`]s.
+/// table [`FieldOrdinal`]s.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PushedPredicate {
     expr: Expression,
-    cols: Arc<[FieldId]>,
+    cols: Arc<[FieldOrdinal]>,
     // DataFusion retains a FilterExec for this predicate and costs it there.
     residual: bool,
 }
@@ -67,7 +67,7 @@ pub struct PushedPredicate {
 impl PushedPredicate {
     /// Creates a new [`PushedPredicate`] from an open Vortex `expr` and referenced table `cols`.
     #[must_use]
-    pub fn new(expr: Expression, mut cols: Vec<FieldId>) -> Self {
+    pub fn new(expr: Expression, mut cols: Vec<FieldOrdinal>) -> Self {
         cols.sort_unstable();
         cols.dedup();
         Self {
@@ -93,10 +93,10 @@ impl PushedPredicate {
         &self.expr
     }
 
-    /// Sorted, deduplicated top-level table [`FieldId`]s referenced by this predicate.
+    /// Sorted, deduplicated top-level table [`FieldOrdinal`]s referenced by this predicate.
     #[inline]
     #[must_use]
-    pub fn referenced_cols(&self) -> &[FieldId] {
+    pub fn referenced_cols(&self) -> &[FieldOrdinal] {
         &self.cols
     }
 
@@ -181,7 +181,7 @@ pub fn translate_logical_expr(
 }
 
 /// Translates a DataFusion physical [`PhysicalExpr`] (whose column indices refer to `projection`
-/// into `table_schema`) into a [`TranslatedFilter`] with table-level [`FieldId`]s.
+/// into `table_schema`) into a [`TranslatedFilter`] with table-level [`FieldOrdinal`]s.
 #[must_use]
 pub fn translate_physical_expr(
     expr: &Arc<dyn PhysicalExpr>,
@@ -237,11 +237,11 @@ fn translate_remapped_physical_expr(
         return TranslatedFilter::Unsupported;
     }
 
-    let mut cols: Vec<FieldId> = collect_columns(remapped)
+    let mut cols: Vec<FieldOrdinal> = collect_columns(remapped)
         .into_iter()
         .filter_map(|c| {
             let idx = c.index();
-            (idx < table_schema.fields().len()).then_some(FieldId(idx))
+            (idx < table_schema.fields().len()).then_some(FieldOrdinal(idx))
         })
         .collect();
     cols.sort_unstable();
@@ -253,7 +253,7 @@ fn translate_remapped_physical_expr(
 /// Translates `col IN (lit_1, ..., lit_k)` (including `FixedSizeBinary(16)` UUID columns and
 /// lossless `Utf8`/`Utf8View` or `Binary`/`BinaryView` cast wrappers) directly into a pure-column
 /// Vortex `InList` predicate so `ParquetBloomStore` SBBF and Vortex secondary indexes recognize
-/// the top-level column `FieldId` without cast indirection.
+/// the top-level column `FieldOrdinal` without cast indirection.
 fn try_translate_pure_col_in_list(
     remapped: &Arc<dyn PhysicalExpr>,
     table_schema: &Schema,
@@ -308,12 +308,12 @@ fn try_translate_pure_col_in_list(
 fn try_unwrap_lossless_col<'a>(
     expr: &Arc<dyn PhysicalExpr>,
     table_schema: &'a Schema,
-) -> Option<(FieldId, &'a Field)> {
+) -> Option<(FieldOrdinal, &'a Field)> {
     let any = expr_any(expr);
     if let Some(col) = any.downcast_ref::<PhysicalColumn>() {
         let idx = col.index();
         let field = table_schema.fields().get(idx)?;
-        return Some((FieldId(idx), field.as_ref()));
+        return Some((FieldOrdinal(idx), field.as_ref()));
     }
     let (inner, target_dt) = if let Some(c) = any.downcast_ref::<CastExpr>() {
         (c.expr(), c.cast_type())
@@ -679,7 +679,7 @@ fn try_translate_decimal_cast_comparison(
     if !matches!(bound.dtype(), DType::Bool(_)) {
         return None;
     }
-    let pred = PushedPredicate::new(vx_expr, vec![FieldId(col_idx)]);
+    let pred = PushedPredicate::new(vx_expr, vec![FieldOrdinal(col_idx)]);
     Some(if is_exact {
         TranslatedFilter::Exact(pred)
     } else {
@@ -753,7 +753,7 @@ const fn div_ceil_i128(a: i128, b: i128) -> i128 {
 
 /// Rewrites `PhysicalColumn` indices in `expr` from `projection` (projected output positions)
 /// to `table_schema` positions so `DynamicFilterPhysicalExpr` snapshots and pushed physical
-/// expressions reference table [`FieldId`]s.
+/// expressions reference table [`FieldOrdinal`]s.
 #[must_use]
 pub fn remap_physical_expr_to_table(
     expr: &Arc<dyn PhysicalExpr>,
@@ -814,21 +814,21 @@ pub fn is_pure_dynamic_filter(expr: &Arc<dyn PhysicalExpr>) -> bool {
             .all(|c| expr_any(c).is::<DynamicFilterPhysicalExpr>())
 }
 
-/// Extracts sorted, deduplicated table [`FieldId`]s referenced by `dynamic_exprs` (whose column
+/// Extracts sorted, deduplicated table [`FieldOrdinal`]s referenced by `dynamic_exprs` (whose column
 /// indices refer to `projection` into `table_schema`).
 #[must_use]
-pub fn extract_dynamic_field_ids(
+pub fn extract_dynamic_field_ordinals(
     dynamic_exprs: &[Arc<dyn PhysicalExpr>],
     projection: &[usize],
     table_schema: &Schema,
-) -> Vec<FieldId> {
+) -> Vec<FieldOrdinal> {
     let mut ids = Vec::new();
     for expr in dynamic_exprs {
         for col in collect_columns(expr) {
             if let Some(&table_idx) = projection.get(col.index())
                 && table_idx < table_schema.fields().len()
             {
-                ids.push(FieldId(table_idx));
+                ids.push(FieldOrdinal(table_idx));
             }
         }
     }
@@ -876,12 +876,12 @@ fn extract_physical_col<'a>(
     expr: &Arc<dyn PhysicalExpr>,
     projection: &[usize],
     table_schema: &'a Schema,
-) -> Option<(FieldId, &'a Field)> {
+) -> Option<(FieldOrdinal, &'a Field)> {
     let any = expr_any(expr);
     if let Some(col) = any.downcast_ref::<PhysicalColumn>() {
         let &table_idx = projection.get(col.index())?;
         let field = table_schema.fields().get(table_idx)?;
-        return Some((FieldId(table_idx), field.as_ref()));
+        return Some((FieldOrdinal(table_idx), field.as_ref()));
     }
     if let Some(cast) = any.downcast_ref::<CastExpr>()
         && is_lossless_string_view_cast(cast.cast_type())
@@ -961,7 +961,7 @@ fn extract_simple_col_cmp(
     expr: &Arc<dyn PhysicalExpr>,
     projection: &[usize],
     table_schema: &Schema,
-) -> Option<(FieldId, usize, Operator, ScalarValue)> {
+) -> Option<(FieldOrdinal, usize, Operator, ScalarValue)> {
     let mut cur = Arc::clone(expr);
     while let Some(b) = expr_any(&cur).downcast_ref::<PhysicalBinaryExpr>() {
         if *b.op() != Operator::Or {
@@ -995,7 +995,7 @@ fn extract_topk_lex_prefix_bound(
     or_bin: &PhysicalBinaryExpr,
     projection: &[usize],
     table_schema: &Schema,
-) -> Option<(FieldId, usize, Operator, ScalarValue)> {
+) -> Option<(FieldOrdinal, usize, Operator, ScalarValue)> {
     let (col, proj_idx, strict_op, sv) =
         extract_simple_col_cmp(or_bin.left(), projection, table_schema)?;
     let relaxed_op = match strict_op {
@@ -1219,8 +1219,8 @@ struct ScandalDynamicFilterSource {
     table_schema: SchemaRef,
     /// Precomputed compact schema of ONLY the `cols.len()` referenced columns (nullable).
     opaque_eval_schema: SchemaRef,
-    /// Table [`FieldId`]s passed as inputs (`input_0`, `input_1`, ...).
-    cols: Arc<[FieldId]>,
+    /// Table [`FieldOrdinal`]s passed as inputs (`input_0`, `input_1`, ...).
+    cols: Arc<[FieldOrdinal]>,
     /// Projected schema index corresponding to each entry in `cols`.
     input_proj_indices: Arc<[usize]>,
     session: VortexSession,
@@ -1383,7 +1383,7 @@ pub(crate) fn convert_dynamic_filter_to_vortex(
     projected_schema: &SchemaRef,
     session: &VortexSession,
 ) -> Option<PushedPredicate> {
-    let cols = extract_dynamic_field_ids(
+    let cols = extract_dynamic_field_ordinals(
         std::slice::from_ref(dyn_expr),
         projection,
         table_schema.as_ref(),
@@ -1476,8 +1476,8 @@ mod tests {
             .flat_map(|conjunct| MembershipClause::extract_all(&conjunct.eval))
             .collect::<Vec<_>>();
         assert_eq!(clauses.len(), 2);
-        assert_eq!(clauses[0].column, FieldId(0));
-        assert_eq!(clauses[1].column, FieldId(1));
+        assert_eq!(clauses[0].column, FieldOrdinal(0));
+        assert_eq!(clauses[1].column, FieldOrdinal(1));
         Ok(())
     }
 

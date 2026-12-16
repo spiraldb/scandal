@@ -11,7 +11,7 @@ use vortex_error::{VortexResult, vortex_bail};
 use super::WindowedPlan;
 use crate::format::ExpansionRequest;
 use crate::plan::{
-    AsyncLeafNode, ExpansionScope, FieldMask, IoCx, LazyNode, Plan, RowSet, RowSpan,
+    AsyncLeafNode, ExpansionScope, FieldMask, IoContext, LazyNode, Plan, RowSet, RowSpan,
 };
 
 #[derive(Debug)]
@@ -34,7 +34,7 @@ impl AsyncLeafNode for Window<dyn AsyncLeafNode> {
         &'a self,
         rows: &'a RowSet,
         masks: &'a [FieldMask],
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<ArrayRef>> {
         Box::pin(async move {
             let physical = RowSpan::new(self.rows.clone()).selection_to_parent(rows);
@@ -67,7 +67,7 @@ impl LazyNode for Window<dyn LazyNode> {
     fn expand<'a>(
         &'a self,
         request: &'a ExpansionRequest,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         Box::pin(async move {
             let Some(rows) = self.inner.row_domain().exact_rows() else {

@@ -134,10 +134,10 @@ fn parent_contains_preserves_siblings_across_layouts_and_limits() -> VortexResul
             Selection::MatchingElements(2),
         ] {
             let (spec, output) = selection.compile(plan.dtype())?;
-            for order in [ScanOrder::RowOrdered, ScanOrder::Reverse] {
+            for order in [ScanOrder::RowOrdered, ScanOrder::ReverseRowOrdered] {
                 let mut expected = selection.expected(&parents);
                 expected.retain(|(id, _)| Some(*id) != excluded);
-                if order == ScanOrder::Reverse {
+                if order == ScanOrder::ReverseRowOrdered {
                     expected.reverse();
                 }
                 for (max_rows, limit) in [(1, None), (3, Some(2)), (4, None)] {

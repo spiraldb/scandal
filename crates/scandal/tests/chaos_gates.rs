@@ -26,8 +26,8 @@ use scandal::morsel::{CanonicalSlots, DictShortCircuit, ListReadState, ListRegim
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
 use scandal::plan::{
-    ColMask, DecodeCx, FieldId, FieldSource, LeafNode, Plan, ReadBuffers, RowSet, checked_add, col,
-    eq, gt, lit,
+    ColumnSelection, DecodeContext, FieldOrdinal, FieldSource, LeafNode, Plan, ReadBuffers, RowSet,
+    checked_add, col, eq, gt, lit,
 };
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::buffer::BufferHandle;
@@ -76,7 +76,7 @@ fn s2_ultra_wide_10k_columns_projects_ok() {
             &self,
             rows: &RowSet,
             _bufs: &ReadBuffers,
-            _cx: &mut DecodeCx<'_>,
+            _cx: &mut DecodeContext<'_>,
         ) -> VortexResult<ArrayRef> {
             self.decoded.fetch_add(1, Ordering::Relaxed);
             let n = usize::try_from(rows.len()).unwrap_or(0);
@@ -131,12 +131,12 @@ fn s2_ultra_wide_10k_columns_projects_ok() {
             decoded_count: Arc::clone(&decoded_count),
         }),
     });
-    let proj = ColMask::from_indices(vec![
-        FieldId(1),
-        FieldId(42),
-        FieldId(1000),
-        FieldId(5000),
-        FieldId(9999),
+    let proj = ColumnSelection::from_indices(vec![
+        FieldOrdinal(1),
+        FieldOrdinal(42),
+        FieldOrdinal(1000),
+        FieldOrdinal(5000),
+        FieldOrdinal(9999),
     ]);
     let request = ScanRequest::project_columns(plan.dtype(), None, proj).expect("compile");
     let scan = Scan::open(plan, request, ScanOrder::RowOrdered).expect("valid scan");
@@ -240,7 +240,7 @@ fn s5_filtered_fixed_size_list_1536_skips_unmatched_vectors() {
             &self,
             rows: &RowSet,
             _bufs: &ReadBuffers,
-            _cx: &mut DecodeCx<'_>,
+            _cx: &mut DecodeContext<'_>,
         ) -> VortexResult<ArrayRef> {
             let mut vals = Vec::with_capacity(usize::try_from(rows.len()).unwrap_or(0));
             for r in rows.to_runs_vec() {
@@ -269,7 +269,7 @@ fn s5_filtered_fixed_size_list_1536_skips_unmatched_vectors() {
             &self,
             rows: &RowSet,
             _bufs: &ReadBuffers,
-            _cx: &mut DecodeCx<'_>,
+            _cx: &mut DecodeContext<'_>,
         ) -> VortexResult<ArrayRef> {
             let n = usize::try_from(rows.len()).unwrap_or(0);
             self.decoded_rows.fetch_add(n, Ordering::Relaxed);
@@ -326,7 +326,7 @@ fn s5_filtered_fixed_size_list_1536_skips_unmatched_vectors() {
     let request = ScanRequest::project_columns(
         plan.dtype(),
         Some(filter),
-        ColMask::from_indices(vec![FieldId(1)]),
+        ColumnSelection::from_indices(vec![FieldOrdinal(1)]),
     )
     .expect("compile");
     let scan = Scan::open(plan, request, ScanOrder::RowOrdered).expect("valid scan");

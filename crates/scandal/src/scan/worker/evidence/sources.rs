@@ -64,7 +64,7 @@ impl Sources {
         self.zones.as_ref().map(|(_, bounds)| bounds)
     }
 
-    pub(super) fn cost(&self, columns: &crate::plan::ColMask) -> Option<EvidenceCost> {
+    pub(super) fn cost(&self, columns: &crate::plan::ColumnSelection) -> Option<EvidenceCost> {
         self.zones.as_ref()?.0.zone_stat_cost_for(columns)
     }
 

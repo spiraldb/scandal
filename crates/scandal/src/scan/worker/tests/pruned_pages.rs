@@ -120,14 +120,14 @@ fn ordered_paged_parents_cannot_decode_past_a_stalled_prefix() -> VortexResult<(
     };
     // Two independently completed suffix parents can satisfy the rest
     // of LIMIT after the head arrives. No single batch has to cover it.
-    for mode in [ScanOrder::RowOrdered, ScanOrder::Reverse] {
+    for mode in [ScanOrder::RowOrdered, ScanOrder::ReverseRowOrdered] {
         let mut children = vec![
             parent(0, 2).0,
             parent(2, 1).0,
             parent(3, 1).0,
             parent(4, 1).0,
         ];
-        if mode == ScanOrder::Reverse {
+        if mode == ScanOrder::ReverseRowOrdered {
             children.reverse();
         }
         let scan = Scan::builder(
@@ -177,11 +177,11 @@ fn ordered_paged_parents_cannot_decode_past_a_stalled_prefix() -> VortexResult<(
         None,
         Emit::unnest(spec.with_element_filter(pass)),
     ));
-    for mode in [ScanOrder::RowOrdered, ScanOrder::Reverse] {
+    for mode in [ScanOrder::RowOrdered, ScanOrder::ReverseRowOrdered] {
         for (n, limit) in [(6, None), (6, Some(7)), (17, None), (17, Some(5))] {
             let (early, _) = parent(0, n);
             let (late, _) = parent(n, 2);
-            let children = if mode == ScanOrder::Reverse {
+            let children = if mode == ScanOrder::ReverseRowOrdered {
                 vec![late, early]
             } else {
                 vec![early, late]
@@ -248,7 +248,7 @@ fn ordered_paged_parents_cannot_decode_past_a_stalled_prefix() -> VortexResult<(
                 }
             }
             let mut expected = (0..n + 2).collect::<Vec<_>>();
-            if mode == ScanOrder::Reverse {
+            if mode == ScanOrder::ReverseRowOrdered {
                 expected[..n as usize].reverse();
                 expected[n as usize..].reverse();
             }
@@ -260,11 +260,11 @@ fn ordered_paged_parents_cannot_decode_past_a_stalled_prefix() -> VortexResult<(
             assert!(scan.shared_work_exhausted());
         }
     }
-    for mode in [ScanOrder::RowOrdered, ScanOrder::Reverse] {
+    for mode in [ScanOrder::RowOrdered, ScanOrder::ReverseRowOrdered] {
         for limit in [None, Some(17)] {
             let (early, _) = parent(0, 1);
             let (late, decoded) = parent(1, ELEMENTS);
-            let children = if mode == ScanOrder::Reverse {
+            let children = if mode == ScanOrder::ReverseRowOrdered {
                 vec![late, early]
             } else {
                 vec![early, late]
@@ -324,7 +324,7 @@ fn ordered_paged_parents_cannot_decode_past_a_stalled_prefix() -> VortexResult<(
                 }
             }
             let mut expected: Vec<_> = (1..=ELEMENTS).collect();
-            if mode == ScanOrder::Reverse {
+            if mode == ScanOrder::ReverseRowOrdered {
                 expected.reverse();
             }
             expected.insert(0, 0);
@@ -342,7 +342,7 @@ fn ordered_paged_parents_cannot_decode_past_a_stalled_prefix() -> VortexResult<(
 
 #[test]
 fn root_list_residual_retains_its_physical_page_cursor() -> VortexResult<()> {
-    for mode in [ScanOrder::RowOrdered, ScanOrder::Reverse] {
+    for mode in [ScanOrder::RowOrdered, ScanOrder::ReverseRowOrdered] {
         let item = DType::Primitive(PType::I64, Nullability::NonNullable);
         let dtype = DType::List(Arc::new(item.clone()), Nullability::NonNullable);
         let plan = Arc::new(Plan::List {
@@ -393,7 +393,7 @@ fn root_list_residual_retains_its_physical_page_cursor() -> VortexResult<()> {
         }
         assert_eq!(
             values,
-            if mode == ScanOrder::Reverse {
+            if mode == ScanOrder::ReverseRowOrdered {
                 vec![4, 3, 2, 1]
             } else {
                 vec![0, 1, 2, 3]
@@ -423,7 +423,7 @@ impl LeafNode for PagedElements {
         &self,
         rows: &RowSet,
         _: &ReadBuffers,
-        cx: &mut DecodeCx<'_>,
+        cx: &mut DecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         if let Some(old) = self.previous.lock().replace(rows.clone()) {
             assert!(

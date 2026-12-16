@@ -8,7 +8,7 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use crate::compile::ScanProgram;
 use crate::plan::{
-    Field, FieldId, FieldMask, FieldMaskOps, FieldName, FieldPath, FieldSource, Plan, SlotId,
+    Field, FieldMask, FieldMaskOps, FieldName, FieldOrdinal, FieldPath, FieldSource, Plan, SlotId,
 };
 
 use super::PlanStep;
@@ -139,7 +139,7 @@ impl<'a> ProjectedFields<'a> {
             if !masks.iter().any(FieldMask::matches_all) {
                 None
             } else if self.path.is_some_and(FieldPath::is_root) {
-                Some(program.slot_for_field_id(FieldId(index)))
+                Some(program.slot_for_field_ordinal(FieldOrdinal(index)))
             } else {
                 path.as_ref().and_then(|p| program.slot_for_path(p))
             }

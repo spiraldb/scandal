@@ -5,7 +5,7 @@ use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
 use super::FileFormat;
 use crate::io::{ByteRead, FetchPriority, ObjectId, PhysicalReadResult, ReadTarget};
-use crate::plan::IoCx;
+use crate::plan::IoContext;
 
 /// How the metadata at the end of a file relates to its extent.
 #[derive(Clone, Copy, Debug)]
@@ -69,7 +69,7 @@ impl Extent {
     }
 }
 
-impl IoCx<'_> {
+impl IoContext<'_> {
     /// Probe an isolated discovery route. The host verifies the response
     /// metadata before forwarding bytes with [`Self::set_opening_tail`].
     /// `None` asks the host to resolve the descriptor another way.
@@ -162,7 +162,7 @@ impl IoCx<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ByteRead, Extent, FooterLayout, IoCx};
+    use super::{ByteRead, Extent, FooterLayout, IoContext};
     use crate::host::{HostIoDriver, MemoryObjectDriver};
     use crate::io::PhysicalReadResult;
     use crate::io::{IoLimits, IoScheduler, ObjectSpec};
@@ -177,7 +177,7 @@ mod tests {
         let id = scheduler.register(ObjectSpec::nvme("bound", Some(1000)));
         let scope = scheduler.scope();
         let mut session = scope.session();
-        let mut io = IoCx::new(&scope, &mut session);
+        let mut io = IoContext::new(&scope, &mut session);
         io.set_opening_tail(id, ByteBuffer::zeroed(64))?;
         for end in [900, 1000] {
             let tail = io
@@ -202,7 +202,7 @@ mod tests {
         driver.insert(id, vec![0; 1000].into());
         let scope = scheduler.scope();
         let mut session = scope.session();
-        let mut io = IoCx::new(&scope, &mut session);
+        let mut io = IoContext::new(&scope, &mut session);
         let mut read =
             std::pin::pin!(io.read_footer_tail(id, FooterLayout::SizeScaled, Some(900), None));
         assert!(read.as_mut().now_or_never().is_none());

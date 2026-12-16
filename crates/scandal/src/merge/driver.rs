@@ -17,7 +17,7 @@ use crate::morsel::CanonicalSlots;
 use crate::operator::ordered::{KeySpanInputs, KeySpanReadPlan, OrderedRun, PendingKeySpanReads};
 use crate::operator::{ComputeResult, SerialCompute};
 use crate::plan::ordered::OrderedWindow;
-use crate::plan::{ColMask, FieldId, Plan};
+use crate::plan::{ColumnSelection, FieldOrdinal, Plan};
 
 use super::cluster::MergeRunCursor;
 use super::compute::{KeyInputs, MergeOutput};
@@ -65,7 +65,7 @@ pub struct Merge<K = i64> {
     page_rows: usize,
     started: bool,
     open_error: Option<VortexError>,
-    key_col: FieldId,
+    key_col: FieldOrdinal,
     composite_spec: Option<CompositeKeySpec>,
     projection: Arc<MergeProjection>,
     order: SortOrder,
@@ -83,9 +83,9 @@ pub struct Merge<K = i64> {
 /// Immutable inputs and policies for one merge. No reads start until [Self::start].
 pub struct MergeBuilder<K = i64> {
     runs: Vec<OrderedRun<K>>,
-    key_col: FieldId,
+    key_col: FieldOrdinal,
     composite_spec: Option<CompositeKeySpec>,
-    proj_cols: ColMask,
+    proj_cols: ColumnSelection,
     order: SortOrder,
     duplicate_key_policy: DuplicateKeyPolicy,
     scheduler: Arc<IoScheduler>,
@@ -97,9 +97,9 @@ pub struct MergeBuilder<K = i64> {
 impl<K: MergeKey> MergeBuilder<K> {
     fn new(
         runs: Vec<OrderedRun<K>>,
-        key_col: FieldId,
+        key_col: FieldOrdinal,
         composite_spec: Option<CompositeKeySpec>,
-        proj_cols: ColMask,
+        proj_cols: ColumnSelection,
         order: SortOrder,
         duplicate_key_policy: DuplicateKeyPolicy,
         scheduler: Arc<IoScheduler>,
@@ -258,7 +258,7 @@ impl Merge<RowKey> {
     pub fn open_composite_runs(
         runs: Vec<OrderedRun<RowKey>>,
         key_spec: CompositeKeySpec,
-        proj_cols: ColMask,
+        proj_cols: ColumnSelection,
         duplicate_key_policy: DuplicateKeyPolicy,
         scheduler: Arc<IoScheduler>,
     ) -> Self {
@@ -271,7 +271,7 @@ impl Merge<RowKey> {
     pub fn builder_composite_runs(
         runs: Vec<OrderedRun<RowKey>>,
         key_spec: CompositeKeySpec,
-        proj_cols: ColMask,
+        proj_cols: ColumnSelection,
         duplicate_key_policy: DuplicateKeyPolicy,
         scheduler: Arc<IoScheduler>,
     ) -> MergeBuilder<RowKey> {
@@ -307,8 +307,8 @@ impl<K: MergeKey> Merge<K> {
     #[must_use]
     pub fn open_runs(
         runs: Vec<OrderedRun<K>>,
-        key_col: FieldId,
-        proj_cols: ColMask,
+        key_col: FieldOrdinal,
+        proj_cols: ColumnSelection,
         order: SortOrder,
         duplicate_key_policy: DuplicateKeyPolicy,
         scheduler: Arc<IoScheduler>,
@@ -328,8 +328,8 @@ impl<K: MergeKey> Merge<K> {
     #[must_use]
     pub fn builder(
         runs: Vec<OrderedRun<K>>,
-        key_col: FieldId,
-        proj_cols: ColMask,
+        key_col: FieldOrdinal,
+        proj_cols: ColumnSelection,
         order: SortOrder,
         duplicate_key_policy: DuplicateKeyPolicy,
         scheduler: Arc<IoScheduler>,

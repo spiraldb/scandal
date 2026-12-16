@@ -17,8 +17,8 @@ use crate::host::MemoryObjectDriver;
 use crate::io::{IoLimits, IoScheduler};
 use crate::kernel::{SortOrder, ZoneKeySpan};
 use crate::plan::{
-    ColMask, ConstantLeaf, DeleteSource, FieldId, IoCx, PartitionRowIndex, PartitionSource, Plan,
-    RowSet, ShareId,
+    ColumnSelection, ConstantLeaf, DeleteSource, FieldOrdinal, IoContext, PartitionRowIndex,
+    PartitionSource, Plan, RowSet, ShareId,
 };
 use crate::probe::sorted::{MatchMode, SortedProbe, SortedProbeOrderMode, SortedProbeProgress};
 use crate::scan::worker::WORKER_SESSION;
@@ -147,7 +147,7 @@ impl DeleteSource for Unresolved {
     fn fetch_deleted<'a>(
         &'a self,
         _: &'a RowSet,
-        _: &'a mut IoCx<'_>,
+        _: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<RowSet>> {
         unreachable!("opening a sorted probe cannot issue delete I/O")
     }
@@ -202,8 +202,8 @@ fn pruned_column_cannot_supply_positional_rows() -> VortexResult<()> {
             let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
             let mut probe = SortedProbe::<i64>::builder(
                 Arc::clone(&plan),
-                FieldId(0),
-                ColMask::from_indices(vec![FieldId(1)]),
+                FieldOrdinal(0),
+                ColumnSelection::from_indices(vec![FieldOrdinal(1)]),
                 SortOrder::ascending_sql(),
                 SortedProbeOrderMode::Unordered,
                 Arc::clone(&scheduler),
@@ -277,8 +277,8 @@ fn ordered_anti_merge_waits_for_survivors_in_open_runs() -> VortexResult<()> {
         };
         let mut probe = SortedProbe::<i32>::builder_runs(
             runs,
-            FieldId(0),
-            ColMask::all(),
+            FieldOrdinal(0),
+            ColumnSelection::all(),
             SortOrder::ascending_sql(),
             SortedProbeOrderMode::KeyOrdered,
             Arc::clone(&scheduler),
@@ -327,8 +327,8 @@ fn ordered_projection_merges_mixed_width_keys_before_stripping_them() -> VortexR
                 (run(Scalar::from(2_i32), 20), None),
                 (run(Scalar::from(1_i64), 10), None),
             ],
-            FieldId(0),
-            ColMask::from_indices(vec![FieldId(1)]),
+            FieldOrdinal(0),
+            ColumnSelection::from_indices(vec![FieldOrdinal(1)]),
             SortOrder::ascending_sql(),
             SortedProbeOrderMode::KeyOrdered,
             Arc::clone(&scheduler),
@@ -362,8 +362,8 @@ fn ordered_runs_compare_dates_by_days() -> VortexResult<()> {
     let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
     let mut probe = SortedProbe::<i32>::open_runs(
         runs.into(),
-        FieldId(0),
-        ColMask::all(),
+        FieldOrdinal(0),
+        ColumnSelection::all(),
         SortOrder::ascending_sql(),
         SortedProbeOrderMode::KeyOrdered,
         Arc::clone(&scheduler),
@@ -488,8 +488,8 @@ fn partitioned_key_lifts_both_halves_of_a_duplicate_run() -> VortexResult<()> {
     let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
     let mut probe = SortedProbe::<i64>::open(
         plan,
-        FieldId(0),
-        ColMask::from_indices(vec![FieldId(1)]),
+        FieldOrdinal(0),
+        ColumnSelection::from_indices(vec![FieldOrdinal(1)]),
         SortOrder::ascending_sql(),
         SortedProbeOrderMode::Unordered,
         Arc::clone(&scheduler),
@@ -554,8 +554,8 @@ fn failed_key_input_cannot_seal_a_complement() -> VortexResult<()> {
 
     let mut missing = SortedProbe::<i64>::builder(
         leaf(&[1, 2, 3]),
-        FieldId(9),
-        ColMask::all(),
+        FieldOrdinal(9),
+        ColumnSelection::all(),
         SortOrder::ascending_sql(),
         SortedProbeOrderMode::Unordered,
         probe.scheduler().clone(),

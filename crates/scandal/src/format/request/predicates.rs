@@ -118,7 +118,7 @@ impl OpenPredicates {
                 return None;
             };
             let masks = ScanMasks::referenced_field_masks(&predicate.expression);
-            let cols = ScanMasks::masks_to_col_mask(&masks, Some(file));
+            let cols = ScanMasks::masks_to_column_selection(&masks, Some(file));
             let bound = ScanProgram::compile_single_conjunct(
                 predicate.expression.clone(),
                 cols,

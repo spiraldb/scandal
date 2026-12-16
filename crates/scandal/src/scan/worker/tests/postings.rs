@@ -45,7 +45,7 @@ impl SecondaryIndex for Postings {
         &'a self,
         expr: &'a BoundExpression,
         rows: Range<u64>,
-        _: &'a mut IoCx<'_>,
+        _: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {
         assert_eq!(expr, &self.predicate);
         self.probes.fetch_add(1, Ordering::Relaxed);
@@ -99,7 +99,7 @@ fn request(predicate: BoundExpression) -> VortexResult<ScanRequest> {
     ScanRequest::project_columns(
         &schema(),
         Some(predicate),
-        ColMask::from_indices(vec![FieldId(1)]),
+        ColumnSelection::from_indices(vec![FieldOrdinal(1)]),
     )
 }
 
@@ -169,7 +169,7 @@ fn postings_preserve_residuals_and_physical_order() -> VortexResult<()> {
                             expected.reverse();
                         }
                         let order = if reverse {
-                            ScanOrder::Reverse
+                            ScanOrder::ReverseRowOrdered
                         } else {
                             ScanOrder::RowOrdered
                         };
@@ -202,7 +202,7 @@ fn split_and_window_keep_the_child_origin_and_residual() -> VortexResult<()> {
     let plan = Arc::new(Plan::indexed(child, source.clone()));
     let window = WindowedPlan::slice(&plan, 4..12)?;
     assert_eq!(
-        scan_rows(window, request.clone(), ScanOrder::Reverse)?,
+        scan_rows(window, request.clone(), ScanOrder::ReverseRowOrdered)?,
         [10, 6]
     );
     assert_eq!(source.probes.load(Ordering::Relaxed), 0);
@@ -243,7 +243,7 @@ impl SecondaryIndex for Tighten {
         &'a self,
         _: &'a BoundExpression,
         rows: Range<u64>,
-        _: &'a mut IoCx<'_>,
+        _: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {
         let previous = self.0.swap(7, Ordering::SeqCst);
         let hits =
@@ -288,7 +288,7 @@ impl crate::plan::PreparedIndex for Matches {
     fn eval<'a>(
         &'a self,
         rows: Range<u64>,
-        _: &'a mut IoCx<'_>,
+        _: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {
         assert_eq!(rows, 0..12);
         ready(Ok(IndexEvidence::Exact(self.0.clone()))).boxed()

@@ -36,9 +36,9 @@ use scandal::kernel::RowSet;
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
 use scandal::plan::{
-    AggregateFnRef, BoundExpression, ColMask, CompareOperator, DeleteSource, ExpansionScope,
-    FieldId, FloatOrder, IoCx, LazyNode, Plan, ScalarCompareMode, ZoneBounds, ZoneSource, and, col,
-    compare_with_mode, gt_eq, lit, lt, or,
+    AggregateFnRef, BoundExpression, ColumnSelection, CompareOperator, DeleteSource,
+    ExpansionScope, FieldOrdinal, FloatOrder, IoContext, LazyNode, Plan, ScalarCompareMode,
+    ZoneBounds, ZoneSource, and, col, compare_with_mode, gt_eq, lit, lt, or,
 };
 use scandal::split::{ExpansionDepth, Split, SplitterProgress, SplitterState};
 use scandal_bench::open::{full_request, open_planned};
@@ -364,13 +364,13 @@ fn open_eager_multi_file_plan(
             (
                 Arc::new(ParquetFormat::new(session.clone())),
                 ScanRequirements {
-                    dynamic_zone_cols: vec![FieldId(0)],
+                    dynamic_zone_cols: vec![FieldOrdinal(0)],
                     ..ScanRequirements::default()
                 },
             )
         };
         let mut fut = Box::pin(async {
-            let mut node_io = IoCx::new(&scope, &mut io_sess);
+            let mut node_io = IoContext::new(&scope, &mut io_sess);
             open_planned(
                 session,
                 format.as_ref(),
@@ -694,7 +694,7 @@ impl DeleteSource for CountingDeleteSource {
     fn fetch_deleted(
         &self,
         surviving: &RowSet,
-        _io: &mut IoCx<'_>,
+        _io: &mut IoContext<'_>,
     ) -> BoxFuture<'_, VortexResult<RowSet>> {
         self.fetch_calls.fetch_add(1, Ordering::SeqCst);
         let out = surviving.intersect(&self.deleted);
@@ -853,7 +853,7 @@ impl LazyNode for CountingManifestNode {
     fn expand<'a>(
         &'a self,
         _request: &'a scandal::format::ExpansionRequest,
-        _io: &'a mut IoCx<'_>,
+        _io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         self.expansions.fetch_add(1, Ordering::SeqCst);
         Box::pin(
@@ -934,7 +934,7 @@ impl ZoneSource for MultiZoneSource {
         input: &BoundExpression,
         agg: &AggregateFnRef,
         stat_dtype: &DType,
-        _io: &mut IoCx<'_>,
+        _io: &mut IoContext<'_>,
     ) -> BoxFuture<'_, VortexResult<Option<vortex_array::ArrayRef>>> {
         let bounds = self.zone_bounds();
         let col_dt = input.dtype().clone();
@@ -1112,7 +1112,7 @@ fn splitter_partial_zone_pruning_rowgroup_granularity_and_io_error_propagation()
 struct TwoRttLazyNode {
     object_id: ObjectId,
     resolved_plan: Arc<Plan>,
-    expected_col_check: FieldId,
+    expected_col_check: FieldOrdinal,
 }
 
 impl LazyNode for TwoRttLazyNode {
@@ -1127,7 +1127,7 @@ impl LazyNode for TwoRttLazyNode {
     fn expand<'a>(
         &'a self,
         request: &'a scandal::format::ExpansionRequest,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         Box::pin(async move {
             let fetch = |offset| [ReadTarget::new(self.object_id, ByteRead::range(offset, 8))];
@@ -1181,7 +1181,7 @@ impl ZoneSource for FloatZeroZoneSource {
         input: &BoundExpression,
         agg: &AggregateFnRef,
         stat_dtype: &DType,
-        _io: &mut IoCx<'_>,
+        _io: &mut IoContext<'_>,
     ) -> BoxFuture<'_, VortexResult<Option<vortex_array::ArrayRef>>> {
         let bounds = self.zone_bounds();
         let col_dt = input.dtype().clone();
@@ -1233,12 +1233,12 @@ fn splitter_multi_rtt_concurrent_lazy_nodes_and_r6_float_zero_nan_soundness() ->
             Arc::new(Plan::Lazy(Arc::new(TwoRttLazyNode {
                 object_id: id_a,
                 resolved_plan: Arc::clone(&plan_a),
-                expected_col_check: FieldId(0),
+                expected_col_check: FieldOrdinal(0),
             }))),
             Arc::new(Plan::Lazy(Arc::new(TwoRttLazyNode {
                 object_id: id_b,
                 resolved_plan: Arc::clone(&plan_b),
-                expected_col_check: FieldId(0),
+                expected_col_check: FieldOrdinal(0),
             }))),
         ],
     )?;
@@ -1248,7 +1248,7 @@ fn splitter_multi_rtt_concurrent_lazy_nodes_and_r6_float_zero_nan_soundness() ->
         .with_request(ScanRequest::project_columns(
             &table_dtype(),
             None,
-            ColMask::from_indices(vec![FieldId(0), FieldId(2)]),
+            ColumnSelection::from_indices(vec![FieldOrdinal(0), FieldOrdinal(2)]),
         )?)
         .start();
 

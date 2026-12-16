@@ -24,7 +24,7 @@ use crate::compile::{CompiledConjunct, ScanProgram};
 use crate::format::SubtreeDemand;
 use crate::kernel::ObjectLatencyProfile;
 use crate::kernel::morsel::{PageMorsels, PageTarget};
-use crate::plan::{AggRequest, DeleteSource, FieldId, IoCx, LazyNode};
+use crate::plan::{AggRequest, DeleteSource, FieldOrdinal, IoContext, LazyNode};
 
 pub use host::ScanRequest;
 
@@ -170,7 +170,7 @@ impl ExpansionRequest {
     /// Ranking hints must be available before the first partition is
     /// scheduled. Only a live Top-K bound can benefit from paying for them.
     #[must_use]
-    pub fn ranking_column(&self) -> Option<FieldId> {
+    pub fn ranking_column(&self) -> Option<FieldOrdinal> {
         self.hints()
             .zone_order
             .filter(|_| {
@@ -349,7 +349,7 @@ impl ExpansionRequest {
         &self,
         deletes: Arc<dyn DeleteSource>,
         row_count: u64,
-        io: &mut IoCx<'_>,
+        io: &mut IoContext<'_>,
     ) -> VortexResult<Self> {
         if self.request.deletes.is_some() {
             vortex_bail!(
@@ -414,7 +414,7 @@ pub struct ScanRequirements {
     pub preload_deletes: bool,
     /// Columns whose dynamic filters (join keys, top-k thresholds) tighten during the scan; the
     /// plan must keep per-zone evidence for them even when the open-time conjuncts need none.
-    pub dynamic_zone_cols: Vec<FieldId>,
+    pub dynamic_zone_cols: Vec<FieldOrdinal>,
 }
 
 impl ScanRequirements {
@@ -445,14 +445,14 @@ pub struct ScanHints {
     pub random_access: bool,
     /// Extra columns to keep dictionary-encoded where the file is (a group-by key, say), so the
     /// engine can work on codes; it decodes whatever it gets.
-    pub dict_cols: Vec<FieldId>,
+    pub dict_cols: Vec<FieldOrdinal>,
 }
 
 /// An ordered scan: zones come out sorted on `column`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct OrderedScanRequirement {
     /// The leading sort column.
-    pub column: FieldId,
+    pub column: FieldOrdinal,
     /// Descending rather than ascending.
     pub descending: bool,
     /// Rows within a zone are not known to be sorted, so the engine checks each zone.
@@ -466,7 +466,7 @@ pub struct OrderedScanRequirement {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct ZoneRankingHint {
     /// The ordering column.
-    pub column: FieldId,
+    pub column: FieldOrdinal,
     /// Descending rather than ascending.
     pub descending: bool,
     /// Nulls sort first.

@@ -11,7 +11,7 @@ use vortex_layout::layouts::flat::Flat;
 
 use scandal::compile::ZoneStats;
 use scandal::io::{ByteRead, FormatBatch, ReadTarget};
-use scandal::plan::{EvidenceCost, IoCx};
+use scandal::plan::{EvidenceCost, IoContext};
 
 use super::VortexZoneSource;
 use crate::stats::extract::{build_prebuilt_from_struct, extract_zone_stats_from_struct};
@@ -118,7 +118,7 @@ impl VortexZoneSource {
     pub(super) fn prepare_table<'s>(
         &self,
         input: Option<TableInput>,
-        io: &mut IoCx<'s>,
+        io: &mut IoContext<'s>,
     ) -> StagedTable<'s> {
         if let Some(input) = input {
             return StagedTable::Resident(input);
@@ -162,7 +162,7 @@ impl VortexZoneSource {
     }
 
     /// Explicitly warm a ranking key. Later scoring is a non-blocking probe.
-    pub(crate) async fn prepare_stats(&self, io: &mut IoCx<'_>) -> VortexResult<()> {
+    pub(crate) async fn prepare_stats(&self, io: &mut IoContext<'_>) -> VortexResult<()> {
         let input = self
             .prepare_table(self.resident_table(), io)
             .resolve()

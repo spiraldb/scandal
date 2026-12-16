@@ -36,7 +36,7 @@ use vortex_session::VortexSession;
 use scandal::io::{FetchPriority, IoIntent, IoRequest, ObjectId};
 use scandal::morsel::ColumnCache;
 use scandal::plan::{
-    DecodeCx, FieldId, FieldMask, LeafNode, Plan, ReadBuffers, RowSet, SeekGranularity,
+    DecodeContext, FieldMask, FieldOrdinal, LeafNode, Plan, ReadBuffers, RowSet, SeekGranularity,
 };
 
 use super::chunk::slice_range_pairs_from_read_buffers;
@@ -110,7 +110,7 @@ impl ShreddedPack {
         row_group_idx: usize,
         rg_rows: u64,
         window_range: Range<u64>,
-        root_field_id: FieldId,
+        root_field_id: FieldOrdinal,
         leaf_range: Range<usize>,
         arrow_meta: ArrowReaderMetadata,
         arrow_field: Arc<Field>,
@@ -180,7 +180,7 @@ impl ShreddedPack {
             parquet_schema,
             self.full_arrow_schema.fields(),
             self.leaf_range.start,
-            &[FieldId(sub_field_idx)],
+            &[FieldOrdinal(sub_field_idx)],
             &self.session,
         )?;
         Ok(ShreddedSubFieldLeaf {
@@ -253,7 +253,7 @@ impl ShreddedPack {
         compiled: &CompiledNestedField,
         rows: &RowSet,
         bufs: &ReadBuffers,
-        cx: &mut DecodeCx<'_>,
+        cx: &mut DecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         let rg_runs = PageRangePlanner::to_rg_row_runs(rows, &self.window_range, self.rg_rows);
         let expected_parents: usize = rg_runs
@@ -469,7 +469,7 @@ impl LeafNode for ShreddedPack {
         &self,
         rows: &RowSet,
         bufs: &ReadBuffers,
-        cx: &mut DecodeCx<'_>,
+        cx: &mut DecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         self.decode_field(self.root_compiled()?, rows, bufs, cx)
     }
@@ -477,7 +477,7 @@ impl LeafNode for ShreddedPack {
 
 /// Single sub-field `LeafNode` inside a nested `ShreddedPack` (`List<Struct<f_0 .. f_{M-1}>>`),
 /// used for late-materialization across nested struct leaves while sharing Dremel `offsets`/`validity`
-/// in `DecodeCx::col_cache_mut()` (`S4`).
+/// in `DecodeContext::col_cache_mut()` (`S4`).
 #[derive(Debug)]
 pub struct ShreddedSubFieldLeaf {
     pack: ShreddedPack,
@@ -505,7 +505,7 @@ impl LeafNode for ShreddedSubFieldLeaf {
         &self,
         rows: &RowSet,
         bufs: &ReadBuffers,
-        cx: &mut DecodeCx<'_>,
+        cx: &mut DecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         self.pack.decode_field(&self.projected, rows, bufs, cx)
     }

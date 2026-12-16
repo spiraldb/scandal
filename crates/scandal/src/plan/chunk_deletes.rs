@@ -12,7 +12,7 @@ use std::sync::Arc;
 use futures::future::BoxFuture;
 use vortex_error::{VortexResult, vortex_err};
 
-use super::{DeleteSource, IoCx, Plan, PreloadedDeletes, RowSet, RowSpan};
+use super::{DeleteSource, IoContext, Plan, PreloadedDeletes, RowSet, RowSpan};
 
 /// The deletes of file rows `rows`, numbered from the chunk's first row.
 #[derive(Debug)]
@@ -68,7 +68,7 @@ impl RowSpan {
         self,
         source: &'a dyn DeleteSource,
         surviving: &RowSet,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<RowSet>> {
         let surviving = surviving.clone();
         Box::pin(async move {
@@ -97,7 +97,7 @@ impl DeleteSource for ChunkDeletes {
     fn fetch_deleted<'a>(
         &'a self,
         surviving: &'a RowSet,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<RowSet>> {
         self.span.fetch_deleted(self.file.as_ref(), surviving, io)
     }
@@ -171,7 +171,7 @@ mod tests {
     use vortex_error::VortexResult;
 
     use crate::format::ExpansionRequest;
-    use crate::plan::{ConstantLeaf, DeleteSource, IoCx, LazyNode, Plan, RowSet};
+    use crate::plan::{ConstantLeaf, DeleteSource, IoContext, LazyNode, Plan, RowSet};
     use crate::split::ResolvedDeleteSource;
 
     #[derive(Debug)]
@@ -189,7 +189,7 @@ mod tests {
         fn expand<'a>(
             &'a self,
             _: &'a ExpansionRequest,
-            _: &'a mut IoCx<'_>,
+            _: &'a mut IoContext<'_>,
         ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
             unreachable!("binding file deletes cannot expand a chunk")
         }

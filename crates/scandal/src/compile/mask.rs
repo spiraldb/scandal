@@ -1,4 +1,4 @@
-//! Minimal $O(K)$ `FieldMask` & `ColMask` extraction for open `BoundExpression` filters,
+//! Minimal $O(K)$ `FieldMask` & `ColumnSelection` extraction for open `BoundExpression` filters,
 //! projections, and aggregates (`GetItem`, `Select`, `ListTransform`, and `DynamicExpression`),
 //! plus depth-arbitrary [`rebind_bound_expr`] for pruned nested `List<Struct>` / `Struct` schemas.
 
@@ -16,7 +16,7 @@ use vortex_expr::{ArrayExprExt, BoundLambda, Expression, Lambda};
 use vortex_functions::list_transform::{ListTransform, ListTransformOptions};
 use vortex_functions::select::Select;
 
-use crate::plan::{AggRequest, ColMask, Emit, FieldId, FieldMaskOps, UnnestSpec};
+use crate::plan::{AggRequest, ColumnSelection, Emit, FieldMaskOps, FieldOrdinal, UnnestSpec};
 
 /// Partitioned parent and element [`FieldMask`]s extracted for [`Emit::Unnest`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,10 +42,10 @@ pub struct UnnestMaskSplit {
 /// Minimal column/nested-path masks extracted during Stage 1 compilation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScanMasks {
-    pub filter_cols: Vec<ColMask>,
+    pub filter_cols: Vec<ColumnSelection>,
     /// Inputs needed after filtering, including both grouping keys and measures.
-    pub output_cols: ColMask,
-    pub total_cols: ColMask,
+    pub output_cols: ColumnSelection,
+    pub total_cols: ColumnSelection,
 }
 
 impl ScanMasks {
@@ -69,7 +69,7 @@ impl ScanMasks {
         for c in conjuncts {
             let c_masks = Self::referenced_field_masks(c);
             Self::merge_masks(&mut union_masks, &mut union_all, &c_masks);
-            filter_cols.push(Self::masks_to_col_mask(&c_masks, root_dt));
+            filter_cols.push(Self::masks_to_column_selection(&c_masks, root_dt));
         }
 
         let output_masks = match emit {
@@ -105,12 +105,12 @@ impl ScanMasks {
             Emit::Unnest(spec) => Cow::Owned(Self::split_unnest_masks(spec).physical_root_masks),
         };
         Self::merge_masks(&mut union_masks, &mut union_all, &output_masks);
-        let output_cols = Self::masks_to_col_mask(&output_masks, root_dt);
+        let output_cols = Self::masks_to_column_selection(&output_masks, root_dt);
 
         let total_cols = if union_all {
-            ColMask::all()
+            ColumnSelection::all()
         } else {
-            Self::masks_to_col_mask(&union_masks, root_dt)
+            Self::masks_to_column_selection(&union_masks, root_dt)
         };
 
         Self {
@@ -210,17 +210,17 @@ impl ScanMasks {
     pub(crate) fn aggregate_columns<'a>(
         requests: impl IntoIterator<Item = &'a AggRequest>,
         root: &DType,
-    ) -> ColMask {
-        Self::masks_to_col_mask(&Self::aggregate_masks(requests), Some(root))
+    ) -> ColumnSelection {
+        Self::masks_to_column_selection(&Self::aggregate_masks(requests), Some(root))
     }
 
     /// Add residual predicates to a narrowed payload, retaining nested paths.
     pub(crate) fn with_filters(
         &self,
-        columns: &ColMask,
+        columns: &ColumnSelection,
         root: &DType,
         residuals: impl Iterator<Item = usize>,
-    ) -> ColMask {
+    ) -> ColumnSelection {
         let mut masks = columns.to_field_masks(root);
         let mut all = columns.is_all();
         for idx in residuals {
@@ -230,7 +230,7 @@ impl ScanMasks {
                 &self.filter_cols[idx].to_field_masks(root),
             );
         }
-        Self::masks_to_col_mask(&masks, Some(root))
+        Self::masks_to_column_selection(&masks, Some(root))
     }
 
     fn merge_masks(acc: &mut Vec<FieldMask>, acc_all: &mut bool, incoming: &[FieldMask]) {
@@ -498,15 +498,18 @@ impl ScanMasks {
         }
     }
 
-    pub(crate) fn masks_to_col_mask(masks: &[FieldMask], root_dt: Option<&DType>) -> ColMask {
+    pub(crate) fn masks_to_column_selection(
+        masks: &[FieldMask],
+        root_dt: Option<&DType>,
+    ) -> ColumnSelection {
         if masks.is_empty() {
-            return ColMask::from_indices(Vec::new());
+            return ColumnSelection::from_indices(Vec::new());
         }
         if masks.iter().any(FieldMask::matches_all) {
-            return ColMask::all();
+            return ColumnSelection::all();
         }
         // When every mask is a single-step top-level struct field `Field::Name(col)` and `root_dt`
-        // is `DType::Struct`, represent as fast sorted `FieldId` indices while preserving `ColMask::Masks`
+        // is `DType::Struct`, represent as fast sorted `FieldOrdinal` indices while preserving `ColumnSelection::Masks`
         // whenever nested multi-step paths (`a.b`, `items.<elem>.f_7`) are present!
         if let Some(DType::Struct(sf, _)) = root_dt {
             let mut ids = Vec::with_capacity(masks.len());
@@ -516,7 +519,7 @@ impl ScanMasks {
                     FieldMask::Exact(fp) | FieldMask::Prefix(fp) => match fp.parts() {
                         [Field::Name(name)] => {
                             if let Some(idx) = sf.find(name) {
-                                ids.push(FieldId(idx));
+                                ids.push(FieldOrdinal(idx));
                             } else {
                                 all_top_level = false;
                                 break;
@@ -528,15 +531,15 @@ impl ScanMasks {
                         }
                     },
                     FieldMask::All => {
-                        return ColMask::all();
+                        return ColumnSelection::all();
                     }
                 }
             }
             if all_top_level {
-                return ColMask::from_indices(ids);
+                return ColumnSelection::from_indices(ids);
             }
         }
-        ColMask::from_masks(masks.to_vec())
+        ColumnSelection::from_masks(masks.to_vec())
     }
 }
 

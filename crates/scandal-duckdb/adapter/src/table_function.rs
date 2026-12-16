@@ -849,7 +849,7 @@ fn try_push_projection_aggregate(
 pub(crate) fn cardinality(
     bind: &BindState,
     files: u64,
-    facts: impl FnMut(scandal::plan::FieldId) -> ColumnFacts,
+    facts: impl FnMut(scandal::plan::FieldOrdinal) -> ColumnFacts,
 ) -> Cardinality {
     let input = bind.first_cardinality.extrapolate(files);
     if !bind.aggregates.is_empty() {

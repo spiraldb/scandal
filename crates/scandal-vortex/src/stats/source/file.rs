@@ -18,7 +18,7 @@ use vortex_layout::layouts::file_stats::AggregateStats;
 use scandal::compile::ZoneStats;
 use scandal::compile::evidence::ZoneFacts;
 use scandal::plan::{
-    AggRequest, Field, FieldMaskOps, IntegerSum, IoCx, MetadataRequest, ResidentAggregates,
+    AggRequest, Field, FieldMaskOps, IntegerSum, IoContext, MetadataRequest, ResidentAggregates,
     ZoneBounds, ZoneSelection, ZoneSource, ZoneStatRequest,
 };
 
@@ -267,7 +267,7 @@ impl ZoneSource for VortexFileZoneSource {
         input: &'a BoundExpression,
         agg: &'a AggregateFnRef,
         stat_dtype: &'a DType,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Option<ArrayRef>>> {
         let source = self.clone();
         let input = input.clone();
@@ -279,7 +279,7 @@ impl ZoneSource for VortexFileZoneSource {
     fn bind_zone_stats<'a>(
         &'a self,
         requests: &'a [ZoneStatRequest<'a>],
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Option<ArrayRef>>>> {
         if requests.is_empty() {
             return Box::pin(async { Ok(Vec::new()) });
@@ -316,7 +316,7 @@ impl ZoneSource for VortexFileZoneSource {
         &'a self,
         req: &'a AggRequest,
         live: &'a ZoneSelection,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
         let source = self.clone();
         let req = req.clone();

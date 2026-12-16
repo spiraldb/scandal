@@ -87,7 +87,7 @@ Price      [0 1 2 3][4 5 6 7]</code></pre>
 let decision = node.prune(&amp;demand);</code></pre>
     <p>These synchronous operations receive only the local <code>SubtreeDemand</code>. A child can itself be lazy. Only <code>PruneDecision::CannotMatch</code> rules it out at this boundary. Asynchronous discovery can request bytes and use executable predicates.</p>
     <pre><code>let plan = node.expand(&amp;expansion, &amp;mut io).await?;</code></pre>
-    <p>The engine supplies a scoped <code>ExpansionRequest</code> and a separate <code>IoCx</code>. Standalone callers that need one snapshot for several files can call <code>request.for_expansion(&amp;session)</code> once and reuse it.</p>
+    <p>The engine supplies a scoped <code>ExpansionRequest</code> and a separate <code>IoContext</code>. Standalone callers that need one snapshot for several files can call <code>request.for_expansion(&amp;session)</code> once and reuse it.</p>
     <p>An unordered request for one row can open a bounded set of children and use the first match. For a complete aggregate the cursor keeps advancing until every child contributes or is ruled out. If the manifest has no country facts, even H’s footer may be necessary.</p>
 
     <h2 id="request">One layout, multiple queries</h2>

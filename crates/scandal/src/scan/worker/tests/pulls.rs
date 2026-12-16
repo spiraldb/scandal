@@ -43,12 +43,12 @@ impl LazyNode for OpenChild {
     fn expand<'a>(
         &'a self,
         _: &'a ExpansionRequest,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         Box::pin(async move {
             let child = io.child_scope();
             let mut session = child.session();
-            IoCx::new(&child, &mut session).fetch([self.1]).await?;
+            IoContext::new(&child, &mut session).fetch([self.1]).await?;
             Ok(self.0.clone())
         })
     }
@@ -150,7 +150,7 @@ impl LeafNode for Export {
         &self,
         _: &RowSet,
         bufs: &ReadBuffers,
-        _: &mut DecodeCx<'_>,
+        _: &mut DecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         let bytes = bufs.get(&self.0).unwrap().as_host().clone();
         Ok(PrimitiveArray::new(bytes, Validity::NonNullable).into_array())
@@ -241,7 +241,7 @@ impl ZoneSource for ColdZone {
         &'a self,
         _: &'a BoundExpression,
         _: &'a ZoneBounds,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
         _: &'a mut ExecutionCtx,
     ) -> Option<BoxFuture<'a, VortexResult<Option<Mask>>>> {
         Some(Box::pin(async move {

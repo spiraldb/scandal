@@ -31,7 +31,7 @@ impl ScanWorker {
         if source.zone_stat_cost() != Some(EvidenceCost::InMemory) {
             return Ok(None);
         }
-        let mut io = IoCx::new(&self.registration.io_scope, &mut self.io_session);
+        let mut io = IoContext::new(&self.registration.io_scope, &mut self.io_session);
         let mut io = io.immediate();
         let mut task = source.eval_aggregates(requests, mask, &mut io);
         let Poll::Ready(result) = task.as_mut().poll(&mut Context::from_waker(Waker::noop()))

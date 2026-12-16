@@ -9,7 +9,7 @@ use vortex_error::VortexResult;
 use crate::compile::ZoneStats;
 use crate::compile::evidence::ZoneFacts;
 use crate::io::IoScope;
-use crate::plan::{IoCx, RowSet, ZoneBounds};
+use crate::plan::{IoContext, RowSet, ZoneBounds};
 use crate::scan::EvidencePolicy;
 
 /// A physical statistics table covering a contiguous range of the input.
@@ -35,7 +35,7 @@ impl ZoneDemand<'_> {
         rows: u64,
         input: &BoundExpression,
         parts: &'a [ZonePart<T>],
-        io: &mut IoCx<'_>,
+        io: &mut IoContext<'_>,
         load: F,
     ) -> VortexResult<Option<Arc<ZoneFacts>>>
     where

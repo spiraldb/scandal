@@ -70,7 +70,7 @@ impl IoPumpMetrics {
 
 #[derive(Debug)]
 struct SharedPumpTelemetry {
-    active_partitions: AtomicUsize,
+    active_transport_users: AtomicUsize,
     epoch_start: Instant,
     pending_wake_ns: AtomicU64,
     pump_wakes: AtomicU64,
@@ -89,7 +89,7 @@ impl SharedPumpTelemetry {
     fn new(scheduler: &Arc<IoScheduler>) -> Self {
         Self {
             scheduler: Arc::downgrade(scheduler),
-            active_partitions: AtomicUsize::new(0),
+            active_transport_users: AtomicUsize::new(0),
             epoch_start: Instant::now(),
             pending_wake_ns: AtomicU64::new(0),
             pump_wakes: AtomicU64::new(0),
@@ -216,8 +216,11 @@ impl fmt::Debug for SharedIoPump {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SharedIoPump")
             .field(
-                "active_partitions",
-                &self.telemetry.active_partitions.load(Ordering::Relaxed),
+                "active_transport_users",
+                &self
+                    .telemetry
+                    .active_transport_users
+                    .load(Ordering::Relaxed),
             )
             .field("metrics", &self.metrics())
             .finish_non_exhaustive()
@@ -292,8 +295,10 @@ impl SharedIoPump {
 
     /// Number of currently active transport users attached to this pump.
     #[must_use]
-    pub fn active_partitions(&self) -> usize {
-        self.telemetry.active_partitions.load(Ordering::Acquire)
+    pub fn active_transport_users(&self) -> usize {
+        self.telemetry
+            .active_transport_users
+            .load(Ordering::Acquire)
     }
 
     /// Wait for transport settlement after stopping all producers on this scheduler.
@@ -326,7 +331,7 @@ impl SharedIoPump {
     pub(crate) fn acquire_activity(self: &Arc<Self>) -> PumpActivityGuard {
         let _guard = self.bg.lock();
         self.telemetry
-            .active_partitions
+            .active_transport_users
             .fetch_add(1, Ordering::AcqRel);
         PumpActivityGuard(Arc::clone(self))
     }
@@ -427,7 +432,7 @@ impl SharedIoPump {
         self.telemetry.mark_kick();
         // Fast path: a generation is running, so wake it through a lock-free `ArcSwap` load with
         // no `Arc` refcount traffic. One-shot kicks synchronize with idle retirement.
-        if self.active_partitions() != 0 && self.is_background_active() {
+        if self.active_transport_users() != 0 && self.is_background_active() {
             self.active_notify.load().notify_one();
             return;
         }
@@ -563,7 +568,7 @@ impl SharedIoPump {
         if stop.load(Ordering::Acquire) {
             return true;
         }
-        if self.active_partitions() != 0
+        if self.active_transport_users() != 0
             || self.telemetry.tasks.load(Ordering::Acquire) != 0
             || self.scheduler.needs_driver()
         {
@@ -809,7 +814,7 @@ async fn run_pump_loop(
             orphan_epoch = epoch;
             ReadTask::cancel_unused(&mut spawned.0, &sched);
         }
-        if telem.active_partitions.load(Ordering::Acquire) == 0
+        if telem.active_transport_users.load(Ordering::Acquire) == 0
             && telem.tasks.load(Ordering::Acquire) == 0
             && pump
                 .upgrade()
@@ -842,7 +847,7 @@ impl Drop for PumpActivityGuard {
         let prev = self
             .0
             .telemetry
-            .active_partitions
+            .active_transport_users
             .fetch_sub(1, Ordering::AcqRel);
         debug_assert_ne!(prev, 0);
         if prev == 1 {
@@ -1209,7 +1214,7 @@ mod tests {
             drop(sibling);
             assert!(scan.is_cancelled());
             drop(unrelated);
-            assert_eq!(pump.active_partitions(), 1);
+            assert_eq!(pump.active_transport_users(), 1);
             drop(metadata);
             tokio::task::yield_now().await;
             assert_eq!(scheduler.in_flight_reads(), 1);

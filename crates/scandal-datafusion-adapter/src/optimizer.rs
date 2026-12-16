@@ -47,7 +47,7 @@ use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 #[cfg(feature = "probe")]
 use scandal::operator::probe::MatchMode;
-use scandal::plan::FieldId;
+use scandal::plan::FieldOrdinal;
 
 pub use crate::agg_pushdown::AggregatePushdownRule;
 use crate::exec::ScandalExec;
@@ -272,7 +272,7 @@ impl TopKZoneOrderRule {
         if !scan.can_attach_zone_sort() {
             return None;
         }
-        let col = FieldId(*scan.projection().get(slot)?);
+        let col = FieldOrdinal(*scan.projection().get(slot)?);
         let field = scan.table_schema().fields().get(col.0)?;
         supports_minmax_or_count_col(field.data_type())
             .then(|| scan.clone_with_zone_sort_order(col, options))
@@ -438,7 +438,7 @@ impl PhysicalOptimizerRule for SortedProbeJoinRule {
                 Arc::clone(key_side_plan),
                 Arc::clone(key_on_expr),
                 scandal_exec,
-                FieldId(table_key_idx),
+                FieldOrdinal(table_key_idx),
                 sort_order,
                 match_mode,
                 hj.null_aware,

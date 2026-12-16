@@ -285,10 +285,8 @@ impl ScanWorker {
             return Ok(());
         }
         if whole {
-            if lazy
-                .exact_summary(&AggRequest::row_count())
-                .and_then(|s| s.as_primitive_opt()?.as_::<u64>())
-                == Some(0)
+            if crate::operator::scan::Cardinality::of_node(lazy.as_ref())
+                == crate::operator::scan::Cardinality::Exact(0)
             {
                 self.registration.output.retire_if_placed(range);
 

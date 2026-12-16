@@ -7,7 +7,7 @@ use bytes::Bytes;
 use scandal::io::{ObjectIdentity, ObjectSpec};
 use scandal::kernel::{CoalesceConfig, ObjectLatencyProfile};
 use scandal::operator::scan::{Scan, ScanOrder, ScanRequest};
-use scandal::plan::{ColMask, FieldId, LazyNode, Plan, RowRestriction, RowSet, bound};
+use scandal::plan::{ColumnSelection, FieldOrdinal, LazyNode, Plan, RowRestriction, RowSet, bound};
 use vortex_error::{VortexResult, vortex_err};
 
 use super::{Open, Trace, open_file};
@@ -27,7 +27,7 @@ fn group_pruning_counts_native_pages_once() -> VortexResult<()> {
                     bound::col("id", dtype.clone()),
                     bound::lit(32_u64),
                 )),
-                ColMask::from_indices(vec![FieldId(1)]),
+                ColumnSelection::from_indices(vec![FieldOrdinal(1)]),
             )?;
             let scan = Scan::open_with_scheduler(
                 Arc::new(Plan::Lazy(Arc::new(file))),
@@ -65,7 +65,7 @@ fn empty_groups_skip_independent_payload_offsets_and_count_pages_once() -> Vorte
                     bound::gt(bound::col("id", dtype.clone()), bound::lit(0_u64)),
                     bound::lt(bound::col("id", dtype.clone()), bound::lit(2_u64)),
                 )),
-                ColMask::from_indices(vec![FieldId(1)]),
+                ColumnSelection::from_indices(vec![FieldOrdinal(1)]),
             )?;
             let scan = Scan::open_with_scheduler(
                 Arc::new(Plan::Lazy(Arc::new(file))),
@@ -117,7 +117,7 @@ fn projection_offsets_wait_only_when_they_cost_a_transfer() -> VortexResult<()> 
                 bound::gt(bound::col("id", dtype.clone()), bound::lit(0_u64)),
                 bound::lt(bound::col("id", dtype.clone()), bound::lit(2_u64)),
             )),
-            ColMask::from_indices(vec![FieldId(1)]),
+            ColumnSelection::from_indices(vec![FieldOrdinal(1)]),
         )?;
         let offsets = file
             .metadata()
@@ -174,7 +174,7 @@ fn malformed_passive_offset_fails_only_when_required() -> VortexResult<()> {
                 bound::gt(key(), bound::lit(0_u64)),
                 bound::lt(key(), bound::lit(upper)),
             )),
-            ColMask::from_indices(vec![FieldId(1)]),
+            ColumnSelection::from_indices(vec![FieldOrdinal(1)]),
         )?;
         let scan = Scan::open_with_scheduler(
             Arc::new(Plan::Lazy(Arc::new(file))),

@@ -16,8 +16,8 @@ use scandal::operator::scan::{
 };
 use scandal::plan::Emit;
 use scandal::plan::{
-    BoundExpression, EvidenceCost, FieldId, FieldMask, FieldMaskOps, FieldSource, IndexEvidence,
-    IoCx, Plan, RowSet, SecondaryIndex, and, col, gt, lit, not_eq, root,
+    BoundExpression, EvidenceCost, FieldMask, FieldMaskOps, FieldOrdinal, FieldSource,
+    IndexEvidence, IoContext, Plan, RowSet, SecondaryIndex, and, col, gt, lit, not_eq, root,
 };
 use vortex_array::ExecutionCtx;
 use vortex_array::arrays::PrimitiveArray;
@@ -57,7 +57,7 @@ impl SecondaryIndex for TwoIndexes {
         &'a self,
         predicate: &'a BoundExpression,
         rows: Range<u64>,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {
         let positive = predicate == &self.positive;
         let target = if positive {
@@ -199,7 +199,7 @@ impl FieldSource for TwoKeys {
         &self.dtype
     }
 
-    fn resident_field_plan(&self, field: FieldId) -> Option<Arc<Plan>> {
+    fn resident_field_plan(&self, field: FieldOrdinal) -> Option<Arc<Plan>> {
         Some(Arc::clone(&self.keys[field.0]))
     }
 

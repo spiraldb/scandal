@@ -8,7 +8,7 @@ use crate::kernel::{
     CompositeKeySpec, CompressedProbe, KeyRun, ProbeKey, SortOrder, SortedNullSpan,
 };
 use crate::morsel::CanonicalSlots;
-use crate::plan::{ColMask, FieldId, KeySlice, Plan, RowSet};
+use crate::plan::{ColumnSelection, FieldOrdinal, KeySlice, Plan, RowSet};
 use crate::probe::projection::{ProjectionBatch, ProjectionId, ReadyProjection, logical_keys};
 use crate::probe::sorted::wave_keys::WaveKeys;
 
@@ -82,7 +82,7 @@ impl<K: ProbeKey> SortedRuns<K> {
         tasks: Vec<ChunkProbeTask>,
         mut wave: ReadyProjection,
         keys: SortedKeys,
-        columns: &ColMask,
+        columns: &ColumnSelection,
         mode: MatchMode,
         ordered: bool,
         stream_done: bool,
@@ -190,17 +190,17 @@ impl<K: ProbeKey> SortedRuns<K> {
 }
 
 pub(super) struct SortedKeys {
-    pub(super) key_col: FieldId,
+    pub(super) key_col: FieldOrdinal,
     pub(super) composite_spec: Option<CompositeKeySpec>,
     pub(super) order: SortOrder,
     pub(super) canonical_slots: Arc<CanonicalSlots>,
 }
 
 impl SortedKeys {
-    fn mask(&self) -> ColMask {
+    fn mask(&self) -> ColumnSelection {
         self.composite_spec.as_ref().map_or_else(
-            || ColMask::from_indices(vec![self.key_col]),
-            CompositeKeySpec::col_mask,
+            || ColumnSelection::from_indices(vec![self.key_col]),
+            CompositeKeySpec::column_selection,
         )
     }
 

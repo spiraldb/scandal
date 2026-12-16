@@ -16,7 +16,7 @@ use rustc_hash::FxHashMap;
 use scandal::format::{ExpandedFile, ExpansionRequest, FileFormat, FooterLayout};
 use scandal::io::ObjectSpec;
 use scandal::plan::LazyNode;
-use scandal::plan::{AggRequest, IoCx, ValueBound};
+use scandal::plan::{AggRequest, IoContext, ValueBound};
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
@@ -60,7 +60,7 @@ impl FileFormat for VortexFormat {
     fn open<'a>(
         &'a self,
         object: &'a ObjectSpec,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>> {
         async move {
             let file = VortexFileNode::open(object, self.session.clone(), io).await?;
@@ -96,7 +96,7 @@ impl VortexFileNode {
     pub async fn open(
         object: &ObjectSpec,
         session: VortexSession,
-        io: &mut IoCx<'_>,
+        io: &mut IoContext<'_>,
     ) -> VortexResult<Self> {
         let id = io.bind_object(object)?;
         let size = io.scheduler().object_len(id);
@@ -200,7 +200,7 @@ impl LazyNode for VortexFileNode {
     fn expand<'a>(
         &'a self,
         request: &'a ExpansionRequest,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<scandal::plan::Plan>>> {
         let planned = self.plan_for(request, io);
         async move { Ok(planned.await?.into_plan(request)) }.boxed()
@@ -212,7 +212,7 @@ impl VortexFileNode {
     fn plan_for<'a>(
         &'a self,
         request: &'a ExpansionRequest,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<ExpandedFile>> {
         async move {
             let object = io.bind_object(&self.object)?;

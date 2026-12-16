@@ -15,8 +15,8 @@ use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
 use scandal::io::{ByteRead, FetchPriority, IoIntent, IoRequest, ObjectId, ReadTarget};
 use scandal::plan::{
-    DecodeCx, DeleteSource, FieldMask, FieldMaskOps, FieldSource, IoCx, KeySlice, LeafNode, Plan,
-    ReadBuffers, RowSet, SeekGranularity, SortOrder,
+    DecodeContext, DeleteSource, FieldMask, FieldMaskOps, FieldSource, IoContext, KeySlice,
+    LeafNode, Plan, ReadBuffers, RowSet, SeekGranularity, SortOrder,
 };
 
 use crate::catalog::{
@@ -51,7 +51,7 @@ impl DeleteSource for DuckDbDeleteSource {
     fn fetch_deleted(
         &self,
         surviving: &RowSet,
-        io: &mut IoCx<'_>,
+        io: &mut IoContext<'_>,
     ) -> BoxFuture<'_, VortexResult<RowSet>> {
         let deleted = self.deleted_rows.clone();
         let surviving = surviving.clone();
@@ -246,7 +246,7 @@ impl LeafNode for DuckDbColumnLeaf {
         &self,
         rows: &RowSet,
         bufs: &ReadBuffers,
-        _cx: &mut DecodeCx<'_>,
+        _cx: &mut DecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         let block_map = self.build_block_payload_map(rows, bufs)?;
         DuckDbColumnDecoder::decode_column(&self.col, &self.segments, &block_map, rows)
@@ -370,7 +370,7 @@ pub struct DuckDbDatabase {
 
 impl DuckDbDatabase {
     /// Open with eager column discovery and the default read policy.
-    pub async fn open(object_id: ObjectId, io: &mut IoCx<'_>) -> VortexResult<Self> {
+    pub async fn open(object_id: ObjectId, io: &mut IoContext<'_>) -> VortexResult<Self> {
         Self::open_with_options(object_id, DuckDbOpenOptions::new(), io).await
     }
 
@@ -518,7 +518,7 @@ impl DuckDbPlanBuilder {
     pub(crate) async fn expand(
         mut self,
         request: &ExpansionRequest,
-        io: &mut IoCx<'_>,
+        io: &mut IoContext<'_>,
     ) -> VortexResult<Arc<Plan>> {
         if self.lazy_row_groups && request.requires_field_sources() {
             let snapshot = request.clone();
@@ -555,7 +555,7 @@ impl DuckDbPlanBuilder {
                                 object,
                                 rg,
                                 columns,
-                                &mut IoCx::new(&scope, &mut session),
+                                &mut IoContext::new(&scope, &mut session),
                             )
                             .await
                     }

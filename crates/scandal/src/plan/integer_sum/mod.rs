@@ -25,12 +25,12 @@ use vortex_session::registry::CachedId;
 use vortex_array::scalar_fn::builtin::cast::Cast;
 use vortex_functions::list_length::ListLength;
 
-use super::{AggRequest, FieldId, FieldMaskOps};
+use super::{AggRequest, FieldMaskOps, FieldOrdinal};
 
 impl AggRequest {
     /// Physical list field for a scalar integer sum of list lengths.
     #[must_use]
-    pub(super) fn list_length_sum_field(&self, physical: &DType) -> Option<FieldId> {
+    pub(super) fn list_length_sum_field(&self, physical: &DType) -> Option<FieldOrdinal> {
         if !self.func.is::<IntegerSum>() {
             return None;
         }
@@ -54,7 +54,7 @@ impl AggRequest {
     pub fn try_list_length_sum(
         &self,
         physical: &DType,
-        counts: impl FnOnce(FieldId) -> Option<(u64, u64)>,
+        counts: impl FnOnce(FieldOrdinal) -> Option<(u64, u64)>,
     ) -> Option<Scalar> {
         let field = self.list_length_sum_field(physical)?;
         let input = self.input.as_ref()?;

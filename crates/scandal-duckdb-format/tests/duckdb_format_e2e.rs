@@ -18,8 +18,8 @@ use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
 use scandal::plan::Emit;
 use scandal::plan::{
-    AggRequest, AggregateFnVTableExt, ColMask, FieldId, FieldPath, IoCx, NumericalAggregateOpts,
-    Plan, bound,
+    AggRequest, AggregateFnVTableExt, ColumnSelection, FieldOrdinal, FieldPath, IoContext,
+    NumericalAggregateOpts, Plan, bound,
 };
 use scandal_duckdb_format::{
     DuckDbCatalog, DuckDbDatabase, DuckDbLazyTable, DuckDbOpenOptions, DuckDbSession,
@@ -254,7 +254,7 @@ fn verify_all_codecs_file(db_path: &Path) -> VortexResult<Vec<String>> {
     let db = {
         let scope = scheduler.scope();
         let mut sess = scope.session();
-        let mut node_io = IoCx::new(&scope, &mut sess);
+        let mut node_io = IoContext::new(&scope, &mut sess);
         drive_async_with_driver(
             &scheduler,
             driver.as_ref(),
@@ -289,7 +289,7 @@ fn verify_all_codecs_file(db_path: &Path) -> VortexResult<Vec<String>> {
     let request_par = ScanRequest::project_columns(
         plan_par.dtype(),
         None,
-        ColMask::from_indices(vec![FieldId(0), FieldId(20), FieldId(21)]),
+        ColumnSelection::from_indices(vec![FieldOrdinal(0), FieldOrdinal(20), FieldOrdinal(21)]),
     )?;
     let par_batches = execute_scan_parallel(
         plan_par,
@@ -752,7 +752,7 @@ fn duckdb_v152_zero_io_zone_pruning_projection_and_aggregate_folding() -> Vortex
     let db = {
         let scope = sched.scope();
         let mut sess = scope.session();
-        let mut node_io = IoCx::new(&scope, &mut sess);
+        let mut node_io = IoContext::new(&scope, &mut sess);
         drive_async_with_driver(
             &sched,
             mem_drv.as_ref(),
@@ -847,7 +847,7 @@ fn duckdb_v152_zero_io_zone_pruning_projection_and_aggregate_folding() -> Vortex
     let request_prune = ScanRequest::project_columns(
         &root_dt,
         Some(pred),
-        ColMask::from_indices(vec![FieldId(3)]), // `payload` ONLY
+        ColumnSelection::from_indices(vec![FieldOrdinal(3)]), // `payload` ONLY
     )?;
 
     let bytes_before_prune = mem_drv.object_bytes(obj_id);
@@ -983,7 +983,7 @@ fn duckdb_v152_tpch_lineitem_200k_queries_exact_parity() -> VortexResult<()> {
     let request = ScanRequest::project_columns(
         &dt,
         Some(pred),
-        ColMask::from_indices(vec![FieldId(4), FieldId(5), FieldId(6)]),
+        ColumnSelection::from_indices(vec![FieldOrdinal(4), FieldOrdinal(5), FieldOrdinal(6)]),
     )?;
 
     let batches = execute_scan_parallel(
@@ -1291,7 +1291,7 @@ fn duckdb_zone_stats_soundness_regressions_619() -> VortexResult<()> {
     let request = ScanRequest::project_columns(
         &dt,
         Some(pred),
-        ColMask::from_indices(vec![FieldId(0), FieldId(1)]),
+        ColumnSelection::from_indices(vec![FieldOrdinal(0), FieldOrdinal(1)]),
     )?;
     let batches = execute_scan_parallel(plan, request, sched, mem_drv, 1, ScanOrder::RowOrdered)?;
     let session = DuckDbSession::new();
@@ -1469,7 +1469,7 @@ fn duckdb_v152_s3_coalesced_open_and_lazy_row_groups_deferred_metadata() -> Vort
     let eager_db = {
         let scope = eager_sched.scope();
         let mut sess = scope.session();
-        let mut node_io = IoCx::new(&scope, &mut sess);
+        let mut node_io = IoContext::new(&scope, &mut sess);
         drive_async_with_driver(
             &eager_sched,
             eager_drv.as_ref(),
@@ -1512,7 +1512,7 @@ fn duckdb_v152_s3_coalesced_open_and_lazy_row_groups_deferred_metadata() -> Vort
     let lazy_db = {
         let scope = lazy_sched.scope();
         let mut sess = scope.session();
-        let mut node_io = IoCx::new(&scope, &mut sess);
+        let mut node_io = IoContext::new(&scope, &mut sess);
         drive_async_with_driver(
             &lazy_sched,
             lazy_drv.as_ref(),
@@ -1570,12 +1570,15 @@ fn duckdb_v152_s3_coalesced_open_and_lazy_row_groups_deferred_metadata() -> Vort
     );
 
     // 2b. Narrow 1-column scan (`SELECT id WHERE id < 500`) expands `DuckDbLazyRowGroup`s ONLY for
-    //     `FieldId(0)` (`id`), pruning RowGroups 1 & 2 and leaving unprojected columns' metadata blocks unloaded!
+    //     `FieldOrdinal(0)` (`id`), pruning RowGroups 1 & 2 and leaving unprojected columns' metadata blocks unloaded!
     let lazy_proj_plan = lazy_db.table_plan("wide_lazy")?;
     let dt = lazy_proj_plan.dtype().clone();
     let pred = bound::lt(bound::col("id", dt.clone()), bound::lit(500_i64));
-    let request_proj =
-        ScanRequest::project_columns(&dt, Some(pred), ColMask::from_indices(vec![FieldId(0)]))?;
+    let request_proj = ScanRequest::project_columns(
+        &dt,
+        Some(pred),
+        ColumnSelection::from_indices(vec![FieldOrdinal(0)]),
+    )?;
     let proj_batches = execute_scan_parallel(
         lazy_proj_plan,
         request_proj,
@@ -1594,7 +1597,7 @@ fn duckdb_v152_s3_coalesced_open_and_lazy_row_groups_deferred_metadata() -> Vort
 
     // Every key descriptor is resident after scanning column zero.
     // Other columns still have missing blocks and cannot veto either probe.
-    let narrow = ColMask::from_indices(vec![FieldId(0)]);
+    let narrow = ColumnSelection::from_indices(vec![FieldOrdinal(0)]);
     let _ = execute_scan_parallel(
         lazy_db.table_plan("wide_lazy")?,
         ScanRequest::project_columns(&dt, None, narrow.clone())?,
@@ -1608,7 +1611,7 @@ fn duckdb_v152_s3_coalesced_open_and_lazy_row_groups_deferred_metadata() -> Vort
     let _ = lazy_db
         .sorted_probe_builder::<i64>(
             "wide_lazy",
-            FieldId(0),
+            FieldOrdinal(0),
             narrow.clone(),
             scandal::kernel::SortOrder::ascending_sql(),
             scandal::operator::probe::SortedProbeOrderMode::KeyOrdered,
@@ -1627,7 +1630,7 @@ fn duckdb_v152_s3_coalesced_open_and_lazy_row_groups_deferred_metadata() -> Vort
         driver.insert(id, raw_bytes.clone());
         let scope = io.scope();
         let mut session = scope.session();
-        let mut cx = IoCx::new(&scope, &mut session);
+        let mut cx = IoContext::new(&scope, &mut session);
         let options = DuckDbOpenOptions::new().with_small_file_single_get_limit(u64::MAX);
         let db = drive_async_with_driver(
             &io,
@@ -1639,7 +1642,7 @@ fn duckdb_v152_s3_coalesced_open_and_lazy_row_groups_deferred_metadata() -> Vort
         let request = ScanRequest::project_columns(
             &dt,
             Some(pred),
-            ColMask::from_indices(vec![FieldId(23)]),
+            ColumnSelection::from_indices(vec![FieldOrdinal(23)]),
         )?;
         let batches = execute_scan_parallel(
             plan,
@@ -1671,7 +1674,7 @@ fn duckdb_v152_s3_coalesced_open_and_lazy_row_groups_deferred_metadata() -> Vort
     {
         let scope = tbl_sched.scope();
         let mut sess = scope.session();
-        let mut node_io = IoCx::new(&scope, &mut sess);
+        let mut node_io = IoContext::new(&scope, &mut sess);
         let _ = drive_async_with_driver(
             &tbl_sched,
             tbl_drv.as_ref(),
@@ -1788,7 +1791,7 @@ fn duckdb_v152_s3_coalesced_open_and_lazy_row_groups_deferred_metadata() -> Vort
             bound::col("id", dt.clone()),
             bound::lit(1_000_i64),
         )),
-        ColMask::from_indices(vec![FieldId(0), FieldId(23)]),
+        ColumnSelection::from_indices(vec![FieldOrdinal(0), FieldOrdinal(23)]),
     )?;
     let tbl_batches = execute_scan_parallel(
         unopened_plan,
@@ -1815,7 +1818,7 @@ fn duckdb_v152_s3_coalesced_open_and_lazy_row_groups_deferred_metadata() -> Vort
     let sf_db = {
         let scope = sf_sched.scope();
         let mut sess = scope.session();
-        let mut node_io = IoCx::new(&scope, &mut sess);
+        let mut node_io = IoContext::new(&scope, &mut sess);
         drive_async_with_driver(
             &sf_sched,
             sf_drv.as_ref(),
@@ -1925,7 +1928,7 @@ fn duckdb_v152_sorted_probe_include_and_exclude_skips_90pct_row_groups_exact_par
     let db = {
         let scope = sched.scope();
         let mut sess = scope.session();
-        let mut node_io = IoCx::new(&scope, &mut sess);
+        let mut node_io = IoContext::new(&scope, &mut sess);
         drive_async_with_driver(
             &sched,
             drv.as_ref(),
@@ -1935,7 +1938,7 @@ fn duckdb_v152_sorted_probe_include_and_exclude_skips_90pct_row_groups_exact_par
 
     // Guard check: `sorted_probe_zones` MUST reject tables with committed delete vectors!
     assert!(
-        db.sorted_probe_zones::<i64>("del_tbl", FieldId(0), SortOrder::ascending_sql())
+        db.sorted_probe_zones::<i64>("del_tbl", FieldOrdinal(0), SortOrder::ascending_sql())
             .is_err(),
         "sorted_probe_zones must reject tables with active delete vectors"
     );
@@ -1970,8 +1973,8 @@ fn duckdb_v152_sorted_probe_include_and_exclude_skips_90pct_row_groups_exact_par
     let mut inc_probe: SortedProbe<i64> = db
         .sorted_probe_builder(
             "sorted_tbl",
-            FieldId(0),
-            ColMask::from_indices(vec![FieldId(0), FieldId(1), FieldId(2)]),
+            FieldOrdinal(0),
+            ColumnSelection::from_indices(vec![FieldOrdinal(0), FieldOrdinal(1), FieldOrdinal(2)]),
             SortOrder::ascending_sql(),
             SortedProbeOrderMode::KeyOrdered,
             Arc::clone(&sched),
@@ -2061,8 +2064,8 @@ fn duckdb_v152_sorted_probe_include_and_exclude_skips_90pct_row_groups_exact_par
     let mut exc_probe: SortedProbe<i64> = db
         .sorted_probe_builder(
             "sorted_tbl",
-            FieldId(0),
-            ColMask::from_indices(vec![FieldId(0), FieldId(1)]),
+            FieldOrdinal(0),
+            ColumnSelection::from_indices(vec![FieldOrdinal(0), FieldOrdinal(1)]),
             SortOrder::ascending_sql(),
             SortedProbeOrderMode::Unordered,
             Arc::clone(&sched),
@@ -2127,8 +2130,8 @@ fn duckdb_v152_sorted_probe_include_and_exclude_skips_90pct_row_groups_exact_par
     let mut str_probe: SortedProbe<String> = db
         .sorted_probe_builder(
             "desc_str_tbl",
-            FieldId(0),
-            ColMask::from_indices(vec![FieldId(0), FieldId(1)]),
+            FieldOrdinal(0),
+            ColumnSelection::from_indices(vec![FieldOrdinal(0), FieldOrdinal(1)]),
             desc_order,
             SortedProbeOrderMode::KeyOrdered,
             Arc::clone(&sched),
@@ -2221,7 +2224,7 @@ fn duckdb_v152_random_probe_row_ids_and_keys_with_pinned_s3fifo_cache_parity() -
     let db = {
         let scope = sched.scope();
         let mut sess = scope.session();
-        let mut node_io = IoCx::new(&scope, &mut sess);
+        let mut node_io = IoContext::new(&scope, &mut sess);
         drive_async_with_driver(
             &sched,
             drv.as_ref(),
@@ -2237,7 +2240,7 @@ fn duckdb_v152_random_probe_row_ids_and_keys_with_pinned_s3fifo_cache_parity() -
     let mut rprobe = RandomProbe::open_duckdb_with_cache(
         &db,
         "rand_tbl",
-        ColMask::from_indices(vec![FieldId(0), FieldId(1), FieldId(2)]),
+        ColumnSelection::from_indices(vec![FieldOrdinal(0), FieldOrdinal(1), FieldOrdinal(2)]),
         Arc::clone(&sched),
         cache.clone(),
     )?;
@@ -2365,7 +2368,7 @@ fn duckdb_v152_random_probe_row_ids_and_keys_with_pinned_s3fifo_cache_parity() -
     let _reopened_db = {
         let scope = sched.scope();
         let mut sess = scope.session();
-        let mut node_io = IoCx::new(&scope, &mut sess);
+        let mut node_io = IoContext::new(&scope, &mut sess);
         drive_async_with_driver(
             &sched,
             drv.as_ref(),
@@ -2384,12 +2387,12 @@ fn duckdb_v152_random_probe_row_ids_and_keys_with_pinned_s3fifo_cache_parity() -
     let mut key_probe = db
         .random_probe_builder_with_cache(
             "rand_tbl",
-            ColMask::from_indices(vec![FieldId(0), FieldId(2)]),
+            ColumnSelection::from_indices(vec![FieldOrdinal(0), FieldOrdinal(2)]),
             Arc::clone(&sched),
             cache,
         )?
         .with_key_schema(KeySchema::sorted_primary(
-            FieldId(0),
+            FieldOrdinal(0),
             SortOrder::ascending_sql(),
         ))
         .start();
@@ -2670,7 +2673,7 @@ fn duckdb_v152_three_way_merge_passthrough_keepall_lww_combine_and_vortex_mixed_
     let open_db = |oid: ObjectId| -> VortexResult<DuckDbDatabase> {
         let scope = sched.scope();
         let mut sess = scope.session();
-        let mut node_io = IoCx::new(&scope, &mut sess);
+        let mut node_io = IoContext::new(&scope, &mut sess);
         drive_async_with_driver(
             &sched,
             drv.as_ref(),
@@ -2793,8 +2796,8 @@ fn duckdb_v152_three_way_merge_passthrough_keepall_lww_combine_and_vortex_mixed_
         drv.object_gets(oid0) + drv.object_gets(oid1) + drv.object_gets(oid2);
     let keep_all_merge = DuckDbDatabase::merge_builder::<i64>(
         &[(&db0, "lsm_run"), (&db1, "lsm_run"), (&db2, "lsm_run")],
-        FieldId(0),
-        ColMask::all(),
+        FieldOrdinal(0),
+        ColumnSelection::all(),
         SortOrder::ascending_sql(),
         DuplicateKeyPolicy::KeepAll,
         Arc::clone(&sched),
@@ -2824,8 +2827,8 @@ fn duckdb_v152_three_way_merge_passthrough_keepall_lww_combine_and_vortex_mixed_
     // 2. `LastWriteWins`: verify deduplication in favor of newest run + exact DuckDB SQL parity!
     let lww_merge = Merge::<i64>::builder_duckdb_tables(
         &[(&db0, "lsm_run"), (&db1, "lsm_run"), (&db2, "lsm_run")],
-        FieldId(0),
-        ColMask::all(),
+        FieldOrdinal(0),
+        ColumnSelection::all(),
         SortOrder::ascending_sql(),
         DuplicateKeyPolicy::LastWriteWins,
         Arc::clone(&sched),
@@ -2860,8 +2863,8 @@ fn duckdb_v152_three_way_merge_passthrough_keepall_lww_combine_and_vortex_mixed_
     // 3. `Combine` (`SumNumeric` + `LatestNonNull`):
     let sum_merge = DuckDbDatabase::merge_builder::<i64>(
         &[(&db0, "lsm_run"), (&db1, "lsm_run"), (&db2, "lsm_run")],
-        FieldId(0),
-        ColMask::from_indices(vec![FieldId(0), FieldId(2)]),
+        FieldOrdinal(0),
+        ColumnSelection::from_indices(vec![FieldOrdinal(0), FieldOrdinal(2)]),
         SortOrder::ascending_sql(),
         DuplicateKeyPolicy::Combine,
         Arc::clone(&sched),
@@ -2939,8 +2942,8 @@ fn duckdb_v152_three_way_merge_passthrough_keepall_lww_combine_and_vortex_mixed_
 
     let latest_non_null_merge = DuckDbDatabase::merge_builder::<i64>(
         &[(&db0, "lsm_run"), (&db1, "lsm_run"), (&db2, "lsm_run")],
-        FieldId(0),
-        ColMask::all(),
+        FieldOrdinal(0),
+        ColumnSelection::all(),
         SortOrder::ascending_sql(),
         DuplicateKeyPolicy::Combine,
         Arc::clone(&sched),
@@ -3016,7 +3019,7 @@ fn duckdb_v152_three_way_merge_passthrough_keepall_lww_combine_and_vortex_mixed_
     let vx_run = {
         let scope = sched.scope();
         let mut io_sess = scope.session();
-        let mut node_io = IoCx::new(&scope, &mut io_sess);
+        let mut node_io = IoContext::new(&scope, &mut io_sess);
         let vx_object = sched
             .object_spec(vx_oid)
             .ok_or_else(|| vortex_err!("merge_vx.vortex is not registered"))?;
@@ -3024,20 +3027,23 @@ fn duckdb_v152_three_way_merge_passthrough_keepall_lww_combine_and_vortex_mixed_
         drive_async_with_driver(&sched, drv.as_ref(), open)?
     };
     let vx_read_plan = vx_run
-        .key_span_read_plan(FieldId(0))?
+        .key_span_read_plan(FieldOrdinal(0))?
         .ok_or_else(|| vortex_err!("Expected ZonedLayout stats spec on merge_vx.vortex"))?;
 
     // Stream order: `0 = db0 (.duckdb)`, `1 = vx (.vortex)`, `2 = db1 (.duckdb)`, `3 = db2 (.duckdb)`
     let ord = SortOrder::ascending_sql();
     let mixed_merge = Merge::<i64>::builder(
         vec![
-            db0.merge_run::<i64>("lsm_run", FieldId(0), ord)?.into(),
+            db0.merge_run::<i64>("lsm_run", FieldOrdinal(0), ord)?
+                .into(),
             (vx_run.plan_on(&sched)?, None),
-            db1.merge_run::<i64>("lsm_run", FieldId(0), ord)?.into(),
-            db2.merge_run::<i64>("lsm_run", FieldId(0), ord)?.into(),
+            db1.merge_run::<i64>("lsm_run", FieldOrdinal(0), ord)?
+                .into(),
+            db2.merge_run::<i64>("lsm_run", FieldOrdinal(0), ord)?
+                .into(),
         ],
-        FieldId(0),
-        ColMask::all(),
+        FieldOrdinal(0),
+        ColumnSelection::all(),
         ord,
         DuplicateKeyPolicy::LastWriteWins,
         Arc::clone(&sched),
@@ -3088,7 +3094,9 @@ fn duckdb_v152_three_way_merge_passthrough_keepall_lww_combine_and_vortex_mixed_
     let del_oid = register_mem("merge_with_del.duckdb", &del_bytes);
     let del_db = DuckDbDatabase::from_bytes(del_oid, &del_bytes)?;
     assert!(
-        del_db.merge_run::<i64>("del_run", FieldId(0), ord).is_err(),
+        del_db
+            .merge_run::<i64>("del_run", FieldOrdinal(0), ord)
+            .is_err(),
         "merge_run must reject DuckDB tables with active RowVersionManager delete vectors"
     );
 

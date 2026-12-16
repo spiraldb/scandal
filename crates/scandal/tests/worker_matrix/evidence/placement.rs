@@ -10,7 +10,7 @@ use scandal::operator::scan::{
     EvidenceAction, EvidenceEvent, EvidenceSkip, Scan, ScanOrder, ScanWorkerProgress,
 };
 use scandal::plan::Emit;
-use scandal::plan::{FieldId, FieldMask, FieldMaskOps, FieldSource, Plan, and, col, gt, lit};
+use scandal::plan::{FieldMask, FieldMaskOps, FieldOrdinal, FieldSource, Plan, and, col, gt, lit};
 use vortex_array::ExecutionCtx;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::buffer::BufferHandle;
@@ -38,7 +38,7 @@ impl FieldSource for Keys {
             .collect())
     }
 
-    fn resident_field_plan(&self, id: FieldId) -> Option<Arc<Plan>> {
+    fn resident_field_plan(&self, id: FieldOrdinal) -> Option<Arc<Plan>> {
         self.children.get(id.0).cloned()
     }
 }

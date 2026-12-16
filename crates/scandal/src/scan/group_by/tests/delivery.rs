@@ -7,7 +7,7 @@ use vortex_array::aggregate_fn::fns::first::First;
 use vortex_array::aggregate_fn::fns::mean::Mean;
 
 use super::*;
-use crate::plan::FieldId;
+use crate::plan::FieldOrdinal;
 
 #[test]
 fn repeated_keys_merge_states_before_finalization() -> VortexResult<()> {
@@ -43,7 +43,7 @@ fn repeated_keys_merge_states_before_finalization() -> VortexResult<()> {
     let request = ScanRequest::new(None, emit);
     assert_eq!(
         request.decode_columns().indices(),
-        Some(&[FieldId(0), FieldId(2)][..])
+        Some(&[FieldOrdinal(0), FieldOrdinal(2)][..])
     );
     let expected = request.expected_output_dtype().unwrap();
     let scan = Scan::open(plan, request, ScanOrder::Unordered)?;

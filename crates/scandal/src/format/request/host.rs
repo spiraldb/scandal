@@ -9,7 +9,8 @@ use vortex_session::VortexSession;
 use super::{ExpansionRequest, OpenPredicates, ScanHints, ScanRequirements};
 use crate::compile::{ScanMasks, ScanProgram};
 use crate::plan::{
-    AggRequest, BoundExpression, ColMask, DeleteSource, Emit, FieldId, FieldMask, FieldMaskOps,
+    AggRequest, BoundExpression, ColumnSelection, DeleteSource, Emit, FieldMask, FieldMaskOps,
+    FieldOrdinal,
 };
 
 /// Request semantics that survive a restart. The compiled expression tree owns
@@ -98,7 +99,7 @@ impl ScanRequest {
     pub fn project_columns(
         dtype: &DType,
         filter: Option<BoundExpression>,
-        columns: ColMask,
+        columns: ColumnSelection,
     ) -> VortexResult<Self> {
         Ok(Self::from_program(Arc::new(ScanProgram::compile_columns(
             dtype, filter, columns, None,
@@ -109,7 +110,7 @@ impl ScanRequest {
     pub fn project_columns_with_session(
         dtype: &DType,
         filter: Option<BoundExpression>,
-        columns: ColMask,
+        columns: ColumnSelection,
         session: &VortexSession,
     ) -> VortexResult<Self> {
         Ok(Self::from_program(Arc::new(ScanProgram::compile_columns(
@@ -177,14 +178,14 @@ impl ScanRequest {
 
     /// Input columns needed to decode this output after filtering.
     #[must_use]
-    pub fn decode_columns(&self) -> &ColMask {
+    pub fn decode_columns(&self) -> &ColumnSelection {
         &self.program.masks().output_cols
     }
 
     /// Top-level columns referenced by dynamic filter conjuncts. Hosts can
     /// request per-zone statistics on these columns before expansion.
     #[must_use]
-    pub fn dynamic_filter_columns(&self) -> Vec<FieldId> {
+    pub fn dynamic_filter_columns(&self) -> Vec<FieldOrdinal> {
         let dtype = self.program.root_dtype().or(self.table_dtype.as_ref());
         let mut columns = Vec::new();
         for (conjunct, update) in self
@@ -203,7 +204,7 @@ impl ScanRequest {
                 columns.extend(
                     FieldMaskOps::resolve_struct_indices(dtype, &masks)
                         .into_iter()
-                        .map(FieldId),
+                        .map(FieldOrdinal),
                 );
             }
         }

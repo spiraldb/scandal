@@ -8,8 +8,9 @@ use scandal::compile::evidence::ZoneFacts;
 use scandal::format::ExpansionRequest;
 use scandal::io::{FetchPriority, IoIntent, IoRequest, ReadTarget};
 use scandal::plan::{
-    AggRequest, BoundExpression, DecodeCx, ExpansionScope, FieldMask, FieldMaskOps, FieldSource,
-    IoCx, LazyNode, LeafNode, MetadataRequest, Plan, ReadBuffers, RowSet, ZoneBounds, ZoneSource,
+    AggRequest, BoundExpression, DecodeContext, ExpansionScope, FieldMask, FieldMaskOps,
+    FieldSource, IoContext, LazyNode, LeafNode, MetadataRequest, Plan, ReadBuffers, RowSet,
+    ZoneBounds, ZoneSource,
 };
 use vortex_array::ArrayRef;
 use vortex_array::dtype::DType;
@@ -50,7 +51,7 @@ impl LeafNode for Page {
         &self,
         rows: &RowSet,
         bufs: &ReadBuffers,
-        _: &mut DecodeCx<'_>,
+        _: &mut DecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         let mut selected = Vec::new();
         if !rows.is_empty() {
@@ -181,7 +182,7 @@ impl LazyNode for Open {
     fn expand<'a>(
         &'a self,
         _: &'a ExpansionRequest,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         Box::pin(async move {
             let buffers = io.fetch([self.target]).await?;

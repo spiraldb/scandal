@@ -120,7 +120,7 @@ fn overlapping_views_replay_selected_elements_in_parent_order_across_pages() -> 
     let spec = UnnestSpec::new(path, root().bind(&virtual_dtype)?).with_null_handling(mode);
     let filter = not_eq(col("id"), lit(1_u64)).bind(&dtype)?;
     let program = Arc::new(ScanProgram::compile_emit(Some(filter), Emit::unnest(spec)));
-    for order in [ScanOrder::RowOrdered, ScanOrder::Reverse] {
+    for order in [ScanOrder::RowOrdered, ScanOrder::ReverseRowOrdered] {
         let mut expected = vec![
             (0, Some(4)),
             (0, Some(5)),
@@ -131,7 +131,7 @@ fn overlapping_views_replay_selected_elements_in_parent_order_across_pages() -> 
             (4, None),
             (5, None),
         ];
-        if order == ScanOrder::Reverse {
+        if order == ScanOrder::ReverseRowOrdered {
             expected.reverse();
         }
         for max_rows in [1, 3, 5, 8] {

@@ -130,7 +130,7 @@ impl LazyNode for SummaryFile {
     fn expand<'a>(
         &'a self,
         _: &'a ExpansionRequest,
-        _: &'a mut IoCx<'_>,
+        _: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         panic!("expanded a fully answered input")
     }

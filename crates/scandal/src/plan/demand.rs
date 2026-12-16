@@ -30,7 +30,7 @@ use vortex_functions::list_transform::{ListTransform, ListTransformOptions};
 use vortex_functions::select::Select;
 
 use crate::compile::ScanProgram;
-use crate::plan::{AggRequest, Emit, FieldId, FieldMaskOps, UnnestSpec};
+use crate::plan::{AggRequest, Emit, FieldMaskOps, FieldOrdinal, UnnestSpec};
 
 /// Identity in compiled order. Never use a position in a residual slice as
 /// a ScanProgram ordinal. An unnest predicate has a separate coordinate space.
@@ -359,7 +359,7 @@ impl SubtreeDemand {
     /// Physical fields used exclusively for lengths by a scalar reduction.
     /// This informs sizing only. A format may still need to read the elements.
     #[must_use]
-    pub fn length_only_fields(&self, physical: &DType) -> Vec<FieldId> {
+    pub fn length_only_fields(&self, physical: &DType) -> Vec<FieldOrdinal> {
         if self.has_opaque_filters
             || !self.predicates.is_empty()
             || self.unnest.is_some()
@@ -1102,7 +1102,7 @@ mod tests {
             &self,
             _rows: &crate::plan::RowSet,
             _bufs: &crate::plan::ReadBuffers,
-            _cx: &mut crate::plan::DecodeCx<'_>,
+            _cx: &mut crate::plan::DecodeContext<'_>,
         ) -> VortexResult<vortex_array::ArrayRef> {
             vortex_error::vortex_bail!("stub")
         }

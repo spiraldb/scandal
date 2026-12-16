@@ -12,7 +12,7 @@ use vortex_error::{VortexResult, vortex_bail};
 
 use crate::compile::ZoneStats;
 use crate::plan::{
-    AggRequest, DynamicExprUpdates, IoCx, MetadataRequest, ResidentAggregates, ValueBound,
+    AggRequest, DynamicExprUpdates, IoContext, MetadataRequest, ResidentAggregates, ValueBound,
     ZoneBounds, ZoneSelection, ZoneSource, ZoneStatRequest,
 };
 
@@ -32,7 +32,7 @@ impl ZoneFacts {
     pub(crate) fn bind_batch(
         source: Arc<dyn ZoneSource>,
         requests: &[ZoneStatRequest<'_>],
-        io: &IoCx<'_>,
+        io: &IoContext<'_>,
     ) -> BoxFuture<'static, VortexResult<Vec<Option<ArrayRef>>>> {
         let requests: Vec<_> = requests
             .iter()

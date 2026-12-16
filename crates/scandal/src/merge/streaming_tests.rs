@@ -14,7 +14,7 @@ use crate::io::{IoLimits, IoScheduler};
 use crate::kernel::{CompositeKeySpec, DuplicateKeyPolicy, SortKeyColumn, SortOrder};
 use crate::plan::combinators::ConstantLeaf;
 use crate::plan::test_rows::{read_tags, tagged_run};
-use crate::plan::{ColMask, FieldId, PartitionRowIndex, PartitionSource, Plan};
+use crate::plan::{ColumnSelection, FieldOrdinal, PartitionRowIndex, PartitionSource, Plan};
 use crate::scan::worker::WORKER_SESSION;
 
 use super::run_tests::nullable_pair;
@@ -66,8 +66,8 @@ impl PartitionRowIndex for InterleavedRun {
 fn open(plans: &[Arc<Plan>], duplicate_key_policy: DuplicateKeyPolicy, rows: usize) -> Merge<i64> {
     Merge::builder(
         plans.iter().map(|plan| (Arc::clone(plan), None)).collect(),
-        FieldId(0),
-        ColMask::all(),
+        FieldOrdinal(0),
+        ColumnSelection::all(),
         SortOrder::ascending_sql(),
         duplicate_key_policy,
         Arc::new(IoScheduler::new(IoLimits::default(), None)),
@@ -269,8 +269,8 @@ fn page_boundaries_preserve_newest_winners_and_complete_combine_groups() -> Vort
 #[test]
 fn composite_pages_compare_complete_descending_suffixes_and_null_parents() -> VortexResult<()> {
     let spec = CompositeKeySpec::try_new([
-        SortKeyColumn::ascending(FieldId(0)),
-        SortKeyColumn::descending(FieldId(1)),
+        SortKeyColumn::ascending(FieldOrdinal(0)),
+        SortKeyColumn::descending(FieldOrdinal(1)),
     ])?;
     let mut ctx = ExecutionCtx::new(WORKER_SESSION.clone());
     let plans = [[9, 6, 5, 3], [8, 7, 6, 2]].map(|suffixes| {
@@ -285,7 +285,7 @@ fn composite_pages_compare_complete_descending_suffixes_and_null_parents() -> Vo
         let mut merge = Merge::builder_composite_runs(
             plans.iter().map(|p| (Arc::clone(p), None)).collect(),
             spec.clone(),
-            ColMask::all(),
+            ColumnSelection::all(),
             DuplicateKeyPolicy::LastWriteWins,
             Arc::new(IoScheduler::new(IoLimits::default(), None)),
         )

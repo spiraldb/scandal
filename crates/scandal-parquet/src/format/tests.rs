@@ -21,8 +21,8 @@ use scandal::io::{IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
 use scandal::operator::scan::ScanRequest;
 use scandal::plan::LazyNode;
 use scandal::plan::{
-    AggRequest, ColMask, Emit, FieldId, IntegerSum, IoCx, MetadataRequest, PartitionSequence, Plan,
-    SumWidth, bound,
+    AggRequest, ColumnSelection, Emit, FieldOrdinal, IntegerSum, IoContext, MetadataRequest,
+    PartitionSequence, Plan, SumWidth, bound,
 };
 
 use super::ParquetFile;
@@ -106,7 +106,7 @@ impl File {
     fn open(&self, how: Open) -> VortexResult<(ParquetFile, usize)> {
         let scope = self.scheduler.scope();
         let mut session = scope.session();
-        let mut io = IoCx::new(&scope, &mut session);
+        let mut io = IoContext::new(&scope, &mut session);
         let object = &self
             .scheduler
             .object_spec(self.object)
@@ -118,7 +118,7 @@ impl File {
                 Open::Key => {
                     ParquetFile::open_with_column_page_indexes(
                         object,
-                        &[FieldId(0)],
+                        &[FieldOrdinal(0)],
                         session,
                         &mut io,
                     )
@@ -142,7 +142,7 @@ impl File {
         let request = ScanRequest::project_columns(
             &dtype,
             Some(filter),
-            ColMask::from_indices(vec![FieldId(1)]),
+            ColumnSelection::from_indices(vec![FieldOrdinal(1)]),
         )?
         .with_hints(ScanHints {
             expected_workers: 4,
@@ -151,7 +151,7 @@ impl File {
         .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
         let scope = self.scheduler.scope();
         let mut session = scope.session();
-        let mut io = IoCx::new(&scope, &mut session);
+        let mut io = IoContext::new(&scope, &mut session);
         let (file_plan, gets, bytes) = run_sans_io(
             &self.scheduler,
             &self.bytes,
@@ -163,7 +163,7 @@ impl File {
     /// Plans every row by row address, as top-k hydration does, returning the plan's morsel
     /// count and the reads planning took.
     fn plan_row_addresses(&self, file: &ParquetFile) -> VortexResult<(usize, usize)> {
-        let request = ScanRequest::project_columns(file.dtype(), None, ColMask::all())?
+        let request = ScanRequest::project_columns(file.dtype(), None, ColumnSelection::all())?
             .with_requirements(ScanRequirements {
                 row_address: true,
                 ..ScanRequirements::default()
@@ -183,7 +183,7 @@ impl File {
         let request = request.for_expansion(scandal::compile::EvidenceEvaluator::default_session());
         let scope = self.scheduler.scope();
         let mut session = scope.session();
-        let mut io = IoCx::new(&scope, &mut session);
+        let mut io = IoContext::new(&scope, &mut session);
         let (file_plan, gets, _) = run_sans_io(
             &self.scheduler,
             &self.bytes,
@@ -208,7 +208,7 @@ fn morsels(plan: &Arc<Plan>) -> VortexResult<usize> {
     }
 }
 
-fn min_max(file: &ParquetFile, col: FieldId) -> VortexResult<Vec<MetadataRequest>> {
+fn min_max(file: &ParquetFile, col: FieldOrdinal) -> VortexResult<Vec<MetadataRequest>> {
     [
         Min.bind(NumericalAggregateOpts::default()),
         Max.bind(NumericalAggregateOpts::default()),
@@ -235,12 +235,12 @@ fn expression_aggregates_keep_page_windows_even_with_a_direct_measure() -> Vorte
         };
         let computed = AggRequest::expr(expr.clone(), max());
         let groups = file.metadata().num_row_groups();
-        let field = AggRequest::top_field(file.dtype(), FieldId(0), max())?;
+        let field = AggRequest::top_field(file.dtype(), FieldOrdinal(0), max())?;
         assert!(windows(None, vec![computed.clone()])? > groups);
         assert!(windows(None, vec![computed, field.clone()])? > groups);
         let sum = AggRequest::top_field(
             file.dtype(),
-            FieldId(0),
+            FieldOrdinal(0),
             IntegerSum.bind(SumWidth::Wrapping),
         )?;
         assert!(windows(None, vec![sum])? > groups);

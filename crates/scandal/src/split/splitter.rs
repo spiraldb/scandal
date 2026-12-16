@@ -17,8 +17,8 @@ use crate::io::{IoLimits, IoScheduler};
 use crate::kernel::RowSet;
 use crate::operator::scan::ScanRequest;
 use crate::plan::{
-    AggRequest, DeleteSource, NodeTask, PartitionSequence, Plan, PreloadedDeletes, RowRestriction,
-    RowSpan, SeekGranularity, SelectedPartition,
+    DeleteSource, NodeTask, PartitionSequence, Plan, PreloadedDeletes, RowRestriction, RowSpan,
+    SeekGranularity, SelectedPartition,
 };
 use crate::scan::ScanOrder;
 use crate::sync::{WaitQueue, Waiter};
@@ -91,6 +91,85 @@ struct PlanSegment {
 }
 
 impl PlanSegment {
+    fn lazy_demand(
+        &self,
+        lazy: &dyn crate::plan::LazyNode,
+        request: &Arc<ExpansionRequest>,
+    ) -> Option<Arc<ExpansionRequest>> {
+        if crate::operator::scan::Cardinality::of_node(lazy)
+            == crate::operator::scan::Cardinality::Exact(0)
+        {
+            return None;
+        }
+        let bound = if self.has_restrictions() {
+            Arc::new(request.for_window(lazy.dtype()))
+        } else {
+            Arc::clone(request)
+        };
+        (lazy.prune(&bound.demand_for(lazy.dtype())) != crate::plan::PruneDecision::CannotMatch)
+            .then_some(bound)
+    }
+    fn split_virtual_runs(
+        self,
+        ideal_split_rows: u64,
+        target_splits: usize,
+        next: &mut Vec<FrontierSlot>,
+    ) -> VortexResult<()> {
+        // Cut a large virtual sequence at physical child boundaries. The
+        // resulting windows still resolve their descriptors on demand.
+        let runs = usize::try_from(self.estimated_live_rows.div_ceil(ideal_split_rows))
+            .unwrap_or(target_splits);
+        let global = RowSpan::new(self.root_row_range);
+        let source = RowSpan::new(self.source_row_range);
+        for (plan, rows) in self.plan.split_runs(runs, None)? {
+            if rows.is_empty() {
+                continue;
+            }
+            next.push(FrontierSlot::Ready(PlanSegment {
+                root_row_range: global.range_to_parent(rows.clone()),
+                source_row_range: source.range_to_parent(rows.clone()),
+                estimated_live_rows: rows.end - rows.start,
+                source_id: self.source_id.clone(),
+                plan,
+                pending_deletes: None,
+                deleted: None,
+                restriction: None,
+            }));
+        }
+        Ok(())
+    }
+    fn apply_field_proofs(
+        &mut self,
+        request: &ExpansionRequest,
+        stats: &mut SplitterStats,
+    ) -> VortexResult<()> {
+        let mut ctx = ExecutionCtx::new(request.session().clone());
+        let plan = Arc::clone(&self.plan);
+        let mut fields = plan.field_proofs();
+        for conjunct in request.open_conjuncts() {
+            let Some(proof) = &conjunct.falsify_proof else {
+                continue;
+            };
+            let Some(result) = fields.evaluate(proof, &mut ctx)? else {
+                continue;
+            };
+            stats.zones_evaluated += result.bounds.len();
+            if result.mask.all_false() {
+                continue;
+            }
+            let before = self.estimated_live_rows;
+            // Keep stored visibility independent of the request.
+            self.restrict(RowRestriction::Exclude(result.rows()));
+            stats.pruned_rows = stats
+                .pruned_rows
+                .saturating_add(before - self.estimated_live_rows);
+            if self.estimated_live_rows == 0 {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     fn has_restrictions(&self) -> bool {
         self.restriction.is_some() || self.deleted.is_some() || self.pending_deletes.is_some()
     }
@@ -601,6 +680,30 @@ impl Splitter {
         Some(spec.identity.location)
     }
 
+    fn expand_partitions(
+        seg: &PlanSegment,
+        seq: &PartitionSequence,
+        request: &ExpansionRequest,
+        next: &mut Vec<FrontierSlot>,
+    ) -> VortexResult<()> {
+        let live = seg.live_rows();
+        let demand = if seg.has_restrictions() {
+            request
+                .for_window(seg.plan.dtype())
+                .demand_for(seg.plan.dtype())
+        } else {
+            request.demand_for(seg.plan.dtype())
+        };
+        for part in seq.selected(&live) {
+            let part = part?;
+            let child = part.partition_plan(Some(&demand))?;
+            if !child.is_proven_empty() {
+                Self::push_child(seg, child, &part, next);
+            }
+        }
+        Ok(())
+    }
+
     fn classify_candidates(
         candidates: &mut Vec<FrontierSlot>,
         target_splits: usize,
@@ -678,31 +781,13 @@ impl Splitter {
                         next.push(FrontierSlot::Unresolved(seg));
                     }
                     Plan::Lazy(lazy) => {
-                        if lazy
-                            .exact_summary(&AggRequest::row_count())
-                            .and_then(|s| s.as_primitive_opt()?.as_::<u64>())
-                            == Some(0)
-                        {
+                        let Some(bound) = seg.lazy_demand(lazy.as_ref(), request) else {
                             changed = true;
                             stats.segments_pruned += 1;
                             stats.pruned_rows =
                                 stats.pruned_rows.saturating_add(seg.estimated_live_rows);
                             continue;
-                        }
-                        let bound = if seg.has_restrictions() {
-                            Arc::new(request.for_window(lazy.dtype()))
-                        } else {
-                            Arc::clone(request)
                         };
-                        if lazy.prune(&bound.demand_for(lazy.dtype()))
-                            == crate::plan::PruneDecision::CannotMatch
-                        {
-                            changed = true;
-                            stats.segments_pruned += 1;
-                            stats.pruned_rows =
-                                stats.pruned_rows.saturating_add(seg.estimated_live_rows);
-                            continue;
-                        }
                         if can_stop_lazy && seg.pending_deletes.is_none() {
                             next.push(FrontierSlot::Ready(seg));
                         } else {
@@ -834,28 +919,7 @@ impl Splitter {
                             && !seg.has_restrictions()
                             && seq.partition_count() > target_splits
                         {
-                            // Cut a large virtual sequence at physical child boundaries. The
-                            // resulting windows still resolve their descriptors on demand.
-                            let runs =
-                                usize::try_from(seg.estimated_live_rows.div_ceil(ideal_split_rows))
-                                    .unwrap_or(target_splits);
-                            let global = RowSpan::new(seg.root_row_range);
-                            let source = RowSpan::new(seg.source_row_range);
-                            for (plan, rows) in seg.plan.split_runs(runs, None)? {
-                                if rows.is_empty() {
-                                    continue;
-                                }
-                                next.push(FrontierSlot::Ready(PlanSegment {
-                                    root_row_range: global.range_to_parent(rows.clone()),
-                                    source_row_range: source.range_to_parent(rows.clone()),
-                                    estimated_live_rows: rows.end - rows.start,
-                                    source_id: seg.source_id.clone(),
-                                    plan,
-                                    pending_deletes: None,
-                                    deleted: None,
-                                    restriction: None,
-                                }));
-                            }
+                            seg.split_virtual_runs(ideal_split_rows, target_splits, &mut next)?;
                         } else if seg.pending_deletes.is_none()
                             && (seg.has_restrictions()
                                 && matches!(seq, PartitionSequence::OnDemand(_))
@@ -870,21 +934,7 @@ impl Splitter {
                                 ))
                         {
                             changed = true;
-                            let live = seg.live_rows();
-                            let demand = if seg.has_restrictions() {
-                                request
-                                    .for_window(seg.plan.dtype())
-                                    .demand_for(seg.plan.dtype())
-                            } else {
-                                request.demand_for(seg.plan.dtype())
-                            };
-                            for part in seq.selected(&live) {
-                                let part = part?;
-                                let child = part.partition_plan(Some(&demand))?;
-                                if !child.is_proven_empty() {
-                                    Self::push_child(&seg, child, &part, &mut next);
-                                }
-                            }
+                            Self::expand_partitions(&seg, seq, request, &mut next)?;
                         } else {
                             Self::finalize_or_fetch_deletes(
                                 seg,
@@ -895,29 +945,7 @@ impl Splitter {
                         }
                     }
                     Plan::Struct { .. } if has_filters => {
-                        let mut ctx = ExecutionCtx::new(request.session().clone());
-                        let mut fields = plan_ref.field_proofs();
-                        for conjunct in request.open_conjuncts() {
-                            let Some(proof) = &conjunct.falsify_proof else {
-                                continue;
-                            };
-                            let Some(result) = fields.evaluate(proof, &mut ctx)? else {
-                                continue;
-                            };
-                            stats.zones_evaluated += result.bounds.len();
-                            if result.mask.all_false() {
-                                continue;
-                            }
-                            let before = seg.estimated_live_rows;
-                            // Keep stored visibility independent of the request.
-                            seg.restrict(RowRestriction::Exclude(result.rows()));
-                            stats.pruned_rows = stats
-                                .pruned_rows
-                                .saturating_add(before - seg.estimated_live_rows);
-                            if seg.estimated_live_rows == 0 {
-                                break;
-                            }
-                        }
+                        seg.apply_field_proofs(request, stats)?;
                         if seg.estimated_live_rows == 0 {
                             stats.segments_pruned += 1;
                         } else {

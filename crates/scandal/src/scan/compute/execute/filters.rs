@@ -6,7 +6,7 @@ use super::super::{
 };
 use super::MorselTurn;
 use crate::compile::ScanProgram;
-use crate::plan::{FieldId, FieldMask, Plan, ReadBuffers, RowSet};
+use crate::plan::{FieldMask, FieldOrdinal, Plan, ReadBuffers, RowSet};
 use crate::scan::planner::Selection;
 use crate::scan::planner::evaluation::DictionaryInput;
 use crate::scan::planner::evaluation::{
@@ -230,7 +230,7 @@ impl MorselTurn {
                 ReadExtent::Live => &active_rows,
                 ReadExtent::Evaluated => eval_rows,
             });
-            let slot = program.slot_for_field_id(*id);
+            let slot = program.slot_for_field_ordinal(*id);
             if !execution.decode_cache.col_cache.has(slot, target_rows)
                 && (!is_partial || !execution.decode_cache.col_cache.has(slot, &active_rows))
             {
@@ -465,14 +465,14 @@ fn try_chain_morsel_decode(
         && execution
             .decode_cache
             .col_cache
-            .has(program.slot_for_field_id(FieldId(0)), active_rows);
+            .has(program.slot_for_field_ordinal(FieldOrdinal(0)), active_rows);
     if !execution.wave1_fused_payload && !packed_ready {
         let all_cached = decode_cols.indices().is_some_and(|ids| {
             ids.iter().all(|&id| {
                 execution
                     .decode_cache
                     .col_cache
-                    .has(program.slot_for_field_id(id), active_rows)
+                    .has(program.slot_for_field_ordinal(id), active_rows)
             })
         });
         // Try a resident sibling on this compute turn. Still check

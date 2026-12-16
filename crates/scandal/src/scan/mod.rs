@@ -50,9 +50,9 @@ mod tests {
     };
     use crate::operator::scan::ScanRequest;
     use crate::plan::{
-        AggRequest, AggregateFnRef, AggregateFnVTableExt, BoundExpression, ColMask, DecodeCx,
-        FieldId, FieldSource, IoCx, LeafNode, NumericalAggregateOpts, Plan, ReadBuffers, RowSet,
-        ZoneBounds, ZoneSelection, ZoneSource,
+        AggRequest, AggregateFnRef, AggregateFnVTableExt, BoundExpression, ColumnSelection,
+        DecodeContext, FieldOrdinal, FieldSource, IoContext, LeafNode, NumericalAggregateOpts,
+        Plan, ReadBuffers, RowSet, ZoneBounds, ZoneSelection, ZoneSource,
     };
 
     use super::{Scan, ScanOrder, ScanWorkerProgress};
@@ -92,7 +92,7 @@ mod tests {
             &self,
             rows: &RowSet,
             bufs: &ReadBuffers,
-            _cx: &mut DecodeCx<'_>,
+            _cx: &mut DecodeContext<'_>,
         ) -> VortexResult<ArrayRef> {
             let target = ReadTarget {
                 object: self.object,
@@ -283,7 +283,7 @@ mod tests {
                 _input: &BoundExpression,
                 agg: &AggregateFnRef,
                 stat_dtype: &DType,
-                _io: &mut IoCx<'_>,
+                _io: &mut IoContext<'_>,
             ) -> futures::future::BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
                 let st = ZoneStats {
                     min: Some(Scalar::from(10_i32)),
@@ -303,7 +303,7 @@ mod tests {
                 &self,
                 _req: &AggRequest,
                 selected: &ZoneSelection,
-                _io: &mut IoCx<'_>,
+                _io: &mut IoContext<'_>,
             ) -> futures::future::BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
                 std::future::ready(Ok(vec![None; selected.selected_count()])).boxed()
             }
@@ -348,7 +348,7 @@ mod tests {
         for mode in [
             ScanOrder::Unordered,
             ScanOrder::RowOrdered,
-            ScanOrder::Reverse,
+            ScanOrder::ReverseRowOrdered,
         ] {
             share_concat(mode);
         }
@@ -450,7 +450,7 @@ mod tests {
                 "all four workers can claim before completion"
             );
             let len = ids.len();
-            let first = if mode == ScanOrder::Reverse {
+            let first = if mode == ScanOrder::ReverseRowOrdered {
                 32 - len
             } else {
                 0
@@ -491,7 +491,7 @@ mod tests {
                 &self,
                 rows: &RowSet,
                 _bufs: &ReadBuffers,
-                _cx: &mut DecodeCx<'_>,
+                _cx: &mut DecodeContext<'_>,
             ) -> VortexResult<ArrayRef> {
                 let n = usize::try_from(rows.len()).unwrap_or(0);
                 Ok(PrimitiveArray::from_iter(std::iter::repeat_n(self.val, n)).into_array())
@@ -531,7 +531,7 @@ mod tests {
             ScanProgram::compile(
                 &struct_dtype,
                 Some(filter),
-                ColMask::from_indices(vec![FieldId(1)]),
+                ColumnSelection::from_indices(vec![FieldOrdinal(1)]),
             )
             .expect("compile"),
         );
@@ -637,7 +637,7 @@ mod tests {
             ScanProgram::compile(
                 &struct_dtype,
                 Some(filter),
-                ColMask::from_indices(vec![FieldId(2)]),
+                ColumnSelection::from_indices(vec![FieldOrdinal(2)]),
             )
             .expect("compile"),
         );
@@ -800,7 +800,7 @@ mod tests {
                 _input: &BoundExpression,
                 _agg: &AggregateFnRef,
                 _stat_dtype: &DType,
-                _io: &mut IoCx<'_>,
+                _io: &mut IoContext<'_>,
             ) -> futures::future::BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
                 ready(Ok(None)).boxed()
             }
@@ -808,7 +808,7 @@ mod tests {
                 &self,
                 req: &AggRequest,
                 selected: &ZoneSelection,
-                _io: &mut IoCx<'_>,
+                _io: &mut IoContext<'_>,
             ) -> futures::future::BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
                 let s0 = if req.is_row_count() || req.func.is::<Count>() {
                     Some(Scalar::primitive(500_u64, Nullability::NonNullable))
@@ -967,7 +967,7 @@ mod tests {
                 _input: &BoundExpression,
                 _agg: &AggregateFnRef,
                 _stat_dtype: &DType,
-                _io: &mut IoCx<'_>,
+                _io: &mut IoContext<'_>,
             ) -> futures::future::BoxFuture<'_, VortexResult<Option<ArrayRef>>> {
                 futures::future::ready(Ok(None)).boxed()
             }
@@ -975,7 +975,7 @@ mod tests {
                 &self,
                 _req: &AggRequest,
                 selected: &ZoneSelection,
-                _io: &mut IoCx<'_>,
+                _io: &mut IoContext<'_>,
             ) -> futures::future::BoxFuture<'_, VortexResult<Vec<Option<Scalar>>>> {
                 futures::future::ready(Ok(vec![None; selected.selected_count()])).boxed()
             }
@@ -1026,8 +1026,12 @@ mod tests {
         let plan = Arc::new(Plan::zoned(concat, Arc::new(KeepAllZones { len: 20 })));
 
         let program = Arc::new(
-            ScanProgram::compile(&full_dtype, None, ColMask::from_indices(vec![FieldId(1)]))
-                .expect("compile"),
+            ScanProgram::compile(
+                &full_dtype,
+                None,
+                ColumnSelection::from_indices(vec![FieldOrdinal(1)]),
+            )
+            .expect("compile"),
         );
         let scan = Scan::open_with_scheduler(
             plan,

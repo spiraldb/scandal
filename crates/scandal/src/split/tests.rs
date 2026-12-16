@@ -20,7 +20,7 @@ use crate::format::SubtreeDemand;
 use crate::kernel::RowSet;
 use crate::operator::scan::ScanRequest;
 use crate::plan::{
-    DeleteSource, IoCx, LazyNode, PartitionRowIndex, PartitionSource, Plan, PreloadedDeletes,
+    DeleteSource, IoContext, LazyNode, PartitionRowIndex, PartitionSource, Plan, PreloadedDeletes,
     PruneDecision, RowIdLeaf,
 };
 
@@ -98,7 +98,7 @@ impl LazyNode for File {
     fn expand<'a>(
         &'a self,
         request: &'a ExpansionRequest,
-        _: &'a mut IoCx<'_>,
+        _: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         Box::pin(async move {
             match self {
@@ -160,7 +160,7 @@ impl DeleteSource for Deferred {
     fn fetch_deleted<'a>(
         &'a self,
         surviving: &'a RowSet,
-        _: &'a mut IoCx<'_>,
+        _: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<RowSet>> {
         Box::pin(async move { Ok(surviving.intersect(&RowSet::from_range(4..5))) })
     }
@@ -360,7 +360,7 @@ impl AsyncLeafNode for Groups {
         &'a self,
         rows: &'a RowSet,
         _: &'a [FieldMask],
-        _: &'a mut IoCx<'_>,
+        _: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<ArrayRef>> {
         Box::pin(async move {
             assert_eq!(rows, &RowSet::from_ranges([1..2, 3..4]));
@@ -374,7 +374,7 @@ async fn deferred_windows_keep_parent_positions_and_local_deletes() -> VortexRes
     let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
     let scope = scheduler.scope();
     let mut session = scope.session();
-    let mut io = IoCx::new(&scope, &mut session);
+    let mut io = IoContext::new(&scope, &mut session);
     let async_leaf = Arc::new(Plan::AsyncLeaf(Arc::new(Groups)));
     let window = WindowedPlan::slice(&async_leaf, 1..4)?;
     let Plan::AsyncLeaf(node) = window.as_ref() else {

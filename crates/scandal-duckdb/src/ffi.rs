@@ -476,10 +476,7 @@ pub unsafe extern "C-unwind" fn duckdb_vx_unnest_pushdown(
     list_col_name: *const c_char,
     elem_type: cpp::duckdb_logical_type,
 ) -> bool {
-    if bind_data.is_null()
-        || list_col_name.is_null()
-        || elem_type.is_null()
-    {
+    if bind_data.is_null() || list_col_name.is_null() || elem_type.is_null() {
         return false;
     }
     let Ok(name) = unsafe { CStr::from_ptr(list_col_name) }.to_str() else {

@@ -21,8 +21,8 @@ use scandal::io::{
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{AccumulatorSet, Scan, ScanOrder, ScanWorkerProgress};
 use scandal::plan::{
-    AggRequest, AggregateFnVTableExt, ColMask, CompareOperator, FieldId, FieldPath, FloatOrder,
-    IoCx, NumericOperator, NumericalAggregateOpts, Plan, ScalarCompareMode, bound,
+    AggRequest, AggregateFnVTableExt, ColumnSelection, CompareOperator, FieldOrdinal, FieldPath,
+    FloatOrder, IoContext, NumericOperator, NumericalAggregateOpts, Plan, ScalarCompareMode, bound,
 };
 use scandal_duckdb_format::{
     DuckDbCatalog, DuckDbDatabase, DuckDbLazyTable, DuckDbOpenOptions, DuckDbSession,
@@ -261,7 +261,7 @@ async fn drive_open_on_pump(
 ) -> VortexResult<DuckDbDatabase> {
     let scope = scheduler.scope();
     let mut sess = scope.session();
-    let mut node_io = IoCx::new(&scope, &mut sess);
+    let mut node_io = IoContext::new(&scope, &mut sess);
     let mut fut = Box::pin(DuckDbDatabase::open_with_options(
         object_id,
         options,
@@ -828,7 +828,10 @@ async fn main() -> VortexResult<()> {
         let request = ScanRequest::project_columns(
             &root_dt,
             pred,
-            ColMask::from_indices(vec![FieldId(idx_orderkey), FieldId(idx_extprice)]),
+            ColumnSelection::from_indices(vec![
+                FieldOrdinal(idx_orderkey),
+                FieldOrdinal(idx_extprice),
+            ]),
         )?;
 
         let t_scan = Instant::now();
@@ -898,7 +901,10 @@ async fn main() -> VortexResult<()> {
         let request = ScanRequest::project_columns(
             &root_dt,
             None,
-            ColMask::from_indices(vec![FieldId(idx_orderkey), FieldId(idx_shipmode)]),
+            ColumnSelection::from_indices(vec![
+                FieldOrdinal(idx_orderkey),
+                FieldOrdinal(idx_shipmode),
+            ]),
         )?;
 
         let t_scan = Instant::now();
@@ -1077,18 +1083,18 @@ async fn main() -> VortexResult<()> {
             bound::lit(shipdate_scalar(&dt_shipdate, 10471)),
         );
         let mut proj_cols = vec![
-            FieldId(idx_qty),
-            FieldId(idx_extprice),
-            FieldId(idx_disc),
-            FieldId(idx_tax),
-            FieldId(idx_retflag),
-            FieldId(idx_linestatus),
+            FieldOrdinal(idx_qty),
+            FieldOrdinal(idx_extprice),
+            FieldOrdinal(idx_disc),
+            FieldOrdinal(idx_tax),
+            FieldOrdinal(idx_retflag),
+            FieldOrdinal(idx_linestatus),
         ];
         proj_cols.sort_unstable();
         let request_q1 = ScanRequest::project_columns(
             &root_dt,
             Some(q1_pred),
-            ColMask::from_indices(proj_cols),
+            ColumnSelection::from_indices(proj_cols),
         )?;
 
         let t_scan = Instant::now();

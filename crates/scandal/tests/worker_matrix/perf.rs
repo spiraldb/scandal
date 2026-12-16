@@ -20,8 +20,8 @@ use scandal::morsel::{CanonicalSlots, ColumnCache};
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder, ScanWorker, ScanWorkerProgress};
 use scandal::plan::{
-    ArrayExprExt, BoundExpression, DecodeCx, LeafNode, PartitionRowIndex, PartitionSource, Plan,
-    ReadBuffers, RowIdLeaf, RowSet, gt_eq, lit, root,
+    ArrayExprExt, BoundExpression, DecodeContext, LeafNode, PartitionRowIndex, PartitionSource,
+    Plan, ReadBuffers, RowIdLeaf, RowSet, gt_eq, lit, root,
 };
 use tokio::runtime::{Builder, Runtime};
 use vortex_array::arrays::bool::BoolArrayExt;
@@ -213,7 +213,7 @@ impl Output {
         let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
         let slots = CanonicalSlots::new();
         let mut cache = ColumnCache::new();
-        let mut cx = DecodeCx::new(&slots, &mut cache);
+        let mut cx = DecodeContext::new(&slots, &mut cache);
         let rows = RowSet::from_range(0..ROWS);
         let bufs = ReadBuffers::empty();
         let mut out = Self {

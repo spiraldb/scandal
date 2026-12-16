@@ -5,7 +5,7 @@ use bytes::Bytes;
 use scandal::budget::PinnedKind;
 use scandal::io::{ByteRead, ObjectId, ReadTarget};
 use scandal::operator::probe::ProbeCache;
-use scandal::plan::IoCx;
+use scandal::plan::IoContext;
 use scandal::plan::traits::{BlockLookahead, OpeningBlocks};
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_err};
@@ -173,7 +173,7 @@ impl Discovery {
         mut self,
         object: ObjectId,
         options: DuckDbOpenOptions,
-        io: &mut IoCx<'_>,
+        io: &mut IoContext<'_>,
         mut source: Source<'_>,
     ) -> VortexResult<DuckDbDatabase> {
         let mut probe = (options.lazy_row_groups
@@ -283,7 +283,7 @@ impl DuckDbDatabase {
         object: ObjectId,
         cache: &ProbeCache,
         options: DuckDbOpenOptions,
-        io: &mut IoCx<'_>,
+        io: &mut IoContext<'_>,
     ) -> VortexResult<Self> {
         let target = header_target(object);
         let mut headers = cache
@@ -309,7 +309,7 @@ fn header_target(object: ObjectId) -> ReadTarget {
 }
 
 impl DuckDbDatabase {
-    fn bind_registry(mut self, io: &IoCx<'_>) -> Self {
+    fn bind_registry(mut self, io: &IoContext<'_>) -> Self {
         self.registry = Some(Arc::downgrade(io.scheduler()));
         self
     }
@@ -320,7 +320,7 @@ impl DuckDbDatabase {
     pub fn open_with_options<'a>(
         object: ObjectId,
         options: DuckDbOpenOptions,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
     ) -> impl Future<Output = VortexResult<Self>> + Send + 'a {
         Self::open_catalog(object, options, None, io)
     }
@@ -329,7 +329,7 @@ impl DuckDbDatabase {
         object: ObjectId,
         options: DuckDbOpenOptions,
         table: Option<String>,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
     ) -> impl Future<Output = VortexResult<Self>> + Send + 'a {
         let opening = io.read_opening_blocks(
             object,

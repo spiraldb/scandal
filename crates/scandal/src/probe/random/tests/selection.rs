@@ -13,7 +13,9 @@ use crate::io::{
     ObjectSpec, PhysicalReadResult, ReadTarget,
 };
 use crate::kernel::SortOrder;
-use crate::plan::{ColMask, DecodeCx, FieldId, KeySlice, LeafNode, Plan, ReadBuffers, RowSet};
+use crate::plan::{
+    ColumnSelection, DecodeContext, FieldOrdinal, KeySlice, LeafNode, Plan, ReadBuffers, RowSet,
+};
 use crate::probe::ProbeCache;
 use crate::probe::random::{
     KeySchema, RandomProbe, RandomProbeProgress, RandomProbeWave, RowAddress,
@@ -37,7 +39,7 @@ fn global_rows_cross_empty_files_without_shifting_file_indices() -> VortexResult
     let io = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
     let mut probe = RandomProbe::open_files_with_cache(
         files,
-        ColMask::all(),
+        ColumnSelection::all(),
         None,
         Arc::clone(&io),
         ProbeCache::for_scheduler(&io),
@@ -102,7 +104,7 @@ impl LeafNode for PagedKey {
         &self,
         rows: &RowSet,
         bufs: &ReadBuffers,
-        cx: &mut DecodeCx<'_>,
+        cx: &mut DecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         assert!(bufs.get(&self.target(rows)).is_some());
         self.values.decode(rows, bufs, cx)
@@ -184,9 +186,9 @@ fn deleted_keys_leave_too_few_pages_for_whole_leaf_search() -> VortexResult<()> 
             RowSet::from_indices(vec![0, 2]).unwrap(),
         )),
     });
-    let mut probe = RandomProbe::builder(plan, ColMask::all(), Arc::clone(&io))
+    let mut probe = RandomProbe::builder(plan, ColumnSelection::all(), Arc::clone(&io))
         .with_key_schema(KeySchema::sorted_primary(
-            FieldId(0),
+            FieldOrdinal(0),
             SortOrder::ascending_sql(),
         ))
         .start();
@@ -197,7 +199,7 @@ fn deleted_keys_leave_too_few_pages_for_whole_leaf_search() -> VortexResult<()> 
 #[test]
 fn matching_edge_reads_do_not_predict_middle_row_reads() -> VortexResult<()> {
     let io = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
-    let mut probe = RandomProbe::open(paged_struct(&io), ColMask::all(), Arc::clone(&io));
+    let mut probe = RandomProbe::open(paged_struct(&io), ColumnSelection::all(), Arc::clone(&io));
     probe.push_input(RandomProbeWave::from_row_ids(vec![RowAddress::global(1)]))?;
     assert_middle_read(probe, &io, 0)
 }
@@ -206,9 +208,9 @@ fn matching_edge_reads_do_not_predict_middle_row_reads() -> VortexResult<()> {
 fn a_complete_window_can_still_lack_pages_for_the_inner_search() -> VortexResult<()> {
     let io = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
     let plan = WindowedPlan::slice(&paged_struct(&io), 1..2)?;
-    let mut probe = RandomProbe::builder(plan, ColMask::all(), io.clone())
+    let mut probe = RandomProbe::builder(plan, ColumnSelection::all(), io.clone())
         .with_key_schema(KeySchema::sorted_primary(
-            FieldId(0),
+            FieldOrdinal(0),
             SortOrder::ascending_sql(),
         ))
         .start();
@@ -222,7 +224,7 @@ fn only_the_probe_cache_can_keep_bytes_across_waves() -> VortexResult<()> {
         let io = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
         let mut probe = RandomProbe::open_files_with_cache(
             vec![paged_struct(&io)],
-            ColMask::all(),
+            ColumnSelection::all(),
             None,
             Arc::clone(&io),
             ProbeCache::new(&io, capacity, 0),

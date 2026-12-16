@@ -64,7 +64,7 @@ impl<'a> WaveIndex<'a> {
         &self,
         chunk: &ChunkDesc,
         rows: u64,
-        columns: &[FieldId],
+        columns: &[FieldOrdinal],
     ) -> (Vec<u32>, RowSet, u64, u64) {
         let Some((source, delta)) = chunk.zones.last() else {
             return (
@@ -186,7 +186,7 @@ mod tests {
         let keys = values.map(|(a, b)| CompositeKey::new(vec![a.into(), b.into()]));
         let index = WaveIndex::new(&keys);
         for width in [1, 2] {
-            let columns = [FieldId(0), FieldId(1)];
+            let columns = [FieldOrdinal(0), FieldOrdinal(1)];
             let mut chunk = ChunkDesc {
                 local_range: 0..25,
                 plan: Arc::new(Plan::Empty { dtype: DType::Null }),

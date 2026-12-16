@@ -22,7 +22,7 @@ use object_store::{ObjectStore, ObjectStoreExt};
 use parquet::arrow::ArrowWriter;
 use parquet::file::properties::WriterProperties;
 use scandal::format::{Directory, ExpansionRequest};
-use scandal::plan::{AggRequest, IoCx, LazyNode, Plan};
+use scandal::plan::{AggRequest, IoContext, LazyNode, Plan};
 use scandal_datafusion::{
     ScandalFormat, ScandalObjectEntry, ScandalStorage, ScandalTable, ScandalTableConfig,
     ScandalTableProvider, register_scandal_rules,
@@ -125,7 +125,7 @@ impl LazyNode for EstimatedTable {
     fn expand<'a>(
         &'a self,
         request: &'a ExpansionRequest,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         Box::pin(self.0.expand_files(request, io, 2))
     }
@@ -254,7 +254,7 @@ async fn lazy_files_open_through_a_shared_runtime() {
 #[tokio::test]
 async fn one_node_spans_the_tables_objects() {
     use scandal::compile::ZoneStats;
-    use scandal::plan::FieldId;
+    use scandal::plan::FieldOrdinal;
     use scandal_iceberg::{IcebergDataFile, IcebergManifestEntry, IcebergTable};
     use vortex_array::dtype::{Nullability, PType};
     use vortex_array::scalar::Scalar;
@@ -281,7 +281,7 @@ async fn one_node_spans_the_tables_objects() {
             );
             Arc::new(IcebergDataFile::new(
                 entry,
-                IcebergManifestEntry::new(ROWS as u64).with_column_bounds(FieldId(0), bounds),
+                IcebergManifestEntry::new(ROWS as u64).with_column_bounds(FieldOrdinal(0), bounds),
                 dtype.clone(),
                 Arc::clone(&format),
             ))

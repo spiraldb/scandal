@@ -22,7 +22,9 @@ use crate::io::{IoLimits, IoScheduler, IoScope, IoSession};
 use crate::kernel::SortOrder;
 use crate::morsel::CanonicalSlots;
 use crate::operator::{ComputeResult, SerialCompute};
-use crate::plan::{ColMask, DeleteSource, FieldId, FieldMaskOps, Plan, RowSet, ZoneSource};
+use crate::plan::{
+    ColumnSelection, DeleteSource, FieldMaskOps, FieldOrdinal, Plan, RowSet, ZoneSource,
+};
 use crate::probe::ProbeCache;
 use crate::probe::projection::{ProjectionBatch, ProjectionId};
 use crate::sync::WaitQueue;
@@ -35,7 +37,7 @@ use super::batch::{
     RandomProbeWave, RowCoordinates,
 };
 
-type CachedColBoundsMap = FxHashMap<FieldId, Vec<(Option<Scalar>, Option<Scalar>)>>;
+type CachedColBoundsMap = FxHashMap<FieldOrdinal, Vec<(Option<Scalar>, Option<Scalar>)>>;
 
 #[derive(Clone, Debug)]
 pub(super) struct ChunkDesc {
@@ -56,8 +58,8 @@ pub(super) struct ChunkDesc {
 /// Specification of logical key columns for `RandomProbeWave::Keys`.
 #[derive(Clone, Debug)]
 pub struct KeySchema {
-    /// Ordered key `FieldId`s matching `CompositeKey::fields()`.
-    pub key_cols: Vec<FieldId>,
+    /// Ordered key `FieldOrdinal`s matching `CompositeKey::fields()`.
+    pub key_cols: Vec<FieldOrdinal>,
     /// Optional `SortOrder` when `key_cols[0]` is physically sorted within chunks (enables
     /// `LeafNode::probe_sorted` compressed binary search). Its null and NaN equality
     /// rules also apply when the physical search is unavailable. Unsorted keys use SQL equality.
@@ -80,10 +82,10 @@ impl KeySchema {
                     };
                     *kind = kind.check(&field)?;
                 }
-            } else if self.key_cols == [FieldId(0)] {
+            } else if self.key_cols == [FieldOrdinal(0)] {
                 types[0] = types[0].check(dtype)?;
             } else {
-                vortex_bail!("scalar point keys require exactly FieldId(0)");
+                vortex_bail!("scalar point keys require exactly FieldOrdinal(0)");
             }
         }
         Ok(types)
@@ -112,9 +114,9 @@ impl KeySchema {
         Ok(())
     }
 
-    /// Single-column unsorted key schema (`FieldId`).
+    /// Single-column unsorted key schema (`FieldOrdinal`).
     #[must_use]
-    pub fn single(col: FieldId) -> Self {
+    pub fn single(col: FieldOrdinal) -> Self {
         Self {
             key_cols: vec![col],
             primary_sort: None,
@@ -123,7 +125,7 @@ impl KeySchema {
 
     /// Single-column sorted primary-key schema (enables `LeafNode::probe_sorted` fast path!).
     #[must_use]
-    pub fn sorted_primary(col: FieldId, order: SortOrder) -> Self {
+    pub fn sorted_primary(col: FieldOrdinal, order: SortOrder) -> Self {
         Self {
             key_cols: vec![col],
             primary_sort: Some(order),
@@ -132,7 +134,7 @@ impl KeySchema {
 
     /// Composite multi-column key schema (with optional sorted leading column `primary_sort`).
     #[must_use]
-    pub fn composite(key_cols: Vec<FieldId>, primary_sort: Option<SortOrder>) -> Self {
+    pub fn composite(key_cols: Vec<FieldOrdinal>, primary_sort: Option<SortOrder>) -> Self {
         Self {
             key_cols,
             primary_sort,
@@ -165,7 +167,7 @@ impl Payload {
         plan: &Arc<Plan>,
         rows: RowSet,
         mappings: Vec<(u64, u32)>,
-        columns: &ColMask,
+        columns: &ColumnSelection,
     ) -> VortexResult<()> {
         let projection_id = self.wave.bind(plan, rows, columns)?;
         self.chunks.push(RandomPayloadProjection {
@@ -240,7 +242,7 @@ enum RandomProbePhase {
 pub struct RandomProbe {
     files: Vec<FileEntry>,
     pub(super) total_rows: u64,
-    proj_cols: Arc<ColMask>,
+    proj_cols: Arc<ColumnSelection>,
     pub(super) key_schema: Option<KeySchema>,
     key_types: Option<Vec<key_match::KeyType>>,
     queued_waves: VecDeque<RandomProbeWave>,
@@ -258,7 +260,7 @@ pub struct RandomProbe {
 /// Configuration for a sequence of point lookups sharing one key schema.
 pub struct RandomProbeBuilder {
     file_plans: Vec<Arc<Plan>>,
-    proj_cols: ColMask,
+    proj_cols: ColumnSelection,
     key_schema: Option<KeySchema>,
     io_scope: IoScope,
     cache: ProbeCache,
@@ -339,7 +341,7 @@ impl RandomProbe {
     /// Opens a single-file / unified-plan `RandomProbe` driver with a dedicated `ProbeCache`
     /// (`32 MiB` Small+Main data cache + `8 MiB` pinned metadata/dictionary tier).
     #[must_use]
-    pub fn open(plan: Arc<Plan>, proj_cols: ColMask, scheduler: Arc<IoScheduler>) -> Self {
+    pub fn open(plan: Arc<Plan>, proj_cols: ColumnSelection, scheduler: Arc<IoScheduler>) -> Self {
         Self::builder(plan, proj_cols, scheduler).start()
     }
 
@@ -347,7 +349,7 @@ impl RandomProbe {
     #[must_use]
     pub fn builder(
         plan: Arc<Plan>,
-        proj_cols: ColMask,
+        proj_cols: ColumnSelection,
         scheduler: Arc<IoScheduler>,
     ) -> RandomProbeBuilder {
         let cache = ProbeCache::for_scheduler(&scheduler);
@@ -358,7 +360,7 @@ impl RandomProbe {
     #[must_use]
     pub fn open_files_with_cache(
         file_plans: Vec<Arc<Plan>>,
-        proj_cols: ColMask,
+        proj_cols: ColumnSelection,
         key_schema: Option<KeySchema>,
         scheduler: Arc<IoScheduler>,
         cache: ProbeCache,
@@ -370,7 +372,7 @@ impl RandomProbe {
     #[must_use]
     pub fn builder_files_with_cache(
         file_plans: Vec<Arc<Plan>>,
-        proj_cols: ColMask,
+        proj_cols: ColumnSelection,
         key_schema: Option<KeySchema>,
         scheduler: Arc<IoScheduler>,
         cache: ProbeCache,
@@ -384,7 +386,7 @@ impl RandomProbe {
     #[must_use]
     pub fn open_files_in_scope(
         file_plans: Vec<Arc<Plan>>,
-        proj_cols: ColMask,
+        proj_cols: ColumnSelection,
         key_schema: Option<KeySchema>,
         io_scope: IoScope,
         cache: ProbeCache,
@@ -396,7 +398,7 @@ impl RandomProbe {
     #[must_use]
     pub fn builder_files_in_scope(
         file_plans: Vec<Arc<Plan>>,
-        proj_cols: ColMask,
+        proj_cols: ColumnSelection,
         key_schema: Option<KeySchema>,
         io_scope: IoScope,
         cache: ProbeCache,
@@ -422,7 +424,7 @@ impl RandomProbe {
     pub fn builder_default(plan: Arc<Plan>) -> RandomProbeBuilder {
         Self::builder(
             plan,
-            ColMask::all(),
+            ColumnSelection::all(),
             Arc::new(IoScheduler::new(IoLimits::default(), None)),
         )
     }

@@ -9,7 +9,7 @@ use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_expr::traversal::{NodeExt, Transformed, TraversalOrder, pre_order_visit_down};
 use vortex_functions::list_contains::{InList, ListContains};
 
-use crate::plan::FieldId;
+use crate::plan::FieldOrdinal;
 
 /// Reason a predicate cannot be pushed onto `Plan::Dict` values.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -19,7 +19,7 @@ pub enum IneligibleReason {
     Fallible,
 }
 
-/// A predicate can run on dictionary values addressed by a top-level [`FieldId`]
+/// A predicate can run on dictionary values addressed by a top-level [`FieldOrdinal`]
 /// or an arbitrary-depth [`FieldPath`]. The decision is `Copy` when the address is.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum DictPushdownEligibility<T> {
@@ -35,7 +35,7 @@ pub struct DictPushdownCompiler;
 impl DictPushdownCompiler {
     /// Evaluates pushdown eligibility for `expr` assuming `codes` may be nullable (`nullable_codes = true`).
     #[must_use]
-    pub fn check(expr: &BoundExpression) -> DictPushdownEligibility<FieldId> {
+    pub fn check(expr: &BoundExpression) -> DictPushdownEligibility<FieldOrdinal> {
         Self::check_with_nullability(expr, true)
     }
 
@@ -44,7 +44,7 @@ impl DictPushdownCompiler {
     pub fn check_with_nullability(
         expr: &BoundExpression,
         nullable_codes: bool,
-    ) -> DictPushdownEligibility<FieldId> {
+    ) -> DictPushdownEligibility<FieldOrdinal> {
         Self::check_rewrite(Self::rewrite_single_column(expr).as_ref(), nullable_codes)
     }
 
@@ -185,11 +185,13 @@ impl DictPushdownCompiler {
             .map(Transformed::into_inner)
     }
 
-    /// If `expr` references exactly one top-level column `FieldId` (either `$.field` on a `DType::Struct`
-    /// root, or `$` directly on a single-column non-struct root), returns `(FieldId, col_rooted_expr)`
+    /// If `expr` references exactly one top-level column `FieldOrdinal` (either `$.field` on a `DType::Struct`
+    /// root, or `$` directly on a single-column non-struct root), returns `(FieldOrdinal, col_rooted_expr)`
     /// with every access to that top-level column replaced by `BoundExpression::new_root(col_dtype)`.
     #[must_use]
-    pub fn rewrite_single_column(expr: &BoundExpression) -> Option<(FieldId, BoundExpression)> {
+    pub fn rewrite_single_column(
+        expr: &BoundExpression,
+    ) -> Option<(FieldOrdinal, BoundExpression)> {
         let root_dt = Self::find_root_dtype(expr)?;
         match root_dt {
             DType::Struct(sf, _) => {
@@ -215,9 +217,9 @@ impl DictPushdownCompiler {
                     })
                     .ok()?
                     .into_inner();
-                Some((FieldId(idx), rewritten))
+                Some((FieldOrdinal(idx), rewritten))
             }
-            _ => Some((FieldId(0), expr.clone())),
+            _ => Some((FieldOrdinal(0), expr.clone())),
         }
     }
 

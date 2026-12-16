@@ -69,7 +69,7 @@ impl VortexFieldSource {
     fn get_or_lower_field(&self, field_idx: usize, num_fields: usize) -> VortexResult<Arc<Plan>> {
         if field_idx >= num_fields {
             vortex_bail!(
-                "FieldId({field_idx}) out of bounds for StructLayout with {num_fields} fields"
+                "FieldOrdinal({field_idx}) out of bounds for StructLayout with {num_fields} fields"
             );
         }
         if let Some(existing) = self.cached_fields.read().get(&field_idx).cloned() {
@@ -81,7 +81,7 @@ impl VortexFieldSource {
             .get_or_try_slot(&self.layout, field_idx + 1)?
         else {
             vortex_bail!(
-                "missing StructLayout slot {} for FieldId({field_idx})",
+                "missing StructLayout slot {} for FieldOrdinal({field_idx})",
                 field_idx + 1
             );
         };
@@ -140,7 +140,7 @@ impl FieldSource for VortexFieldSource {
         ))
     }
 
-    fn resident_field_plan(&self, field: scandal::plan::FieldId) -> Option<Arc<Plan>> {
+    fn resident_field_plan(&self, field: scandal::plan::FieldOrdinal) -> Option<Arc<Plan>> {
         self.cached_fields.try_read()?.get(&field.0).cloned()
     }
 

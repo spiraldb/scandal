@@ -21,9 +21,9 @@ use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{AccumulatorSet, Scan, ScanOrder, ScanWorkerProgress};
 use scandal::plan::Emit;
 use scandal::plan::{
-    AggRequest, AggregateFnRef, AggregateFnVTableExt, DecodeCx, FieldId, FieldMask, FieldMaskOps,
-    FieldSource, IoCx, LeafNode, NumericalAggregateOpts, Plan, ReadBuffers, RowSet, ZoneBounds,
-    ZoneSelection, ZoneSource,
+    AggRequest, AggregateFnRef, AggregateFnVTableExt, DecodeContext, FieldMask, FieldMaskOps,
+    FieldOrdinal, FieldSource, IoContext, LeafNode, NumericalAggregateOpts, Plan, ReadBuffers,
+    RowSet, ZoneBounds, ZoneSelection, ZoneSource,
 };
 
 #[derive(Debug)]
@@ -74,7 +74,7 @@ impl LeafNode for Column {
         &self,
         rows: &RowSet,
         _: &ReadBuffers,
-        _: &mut DecodeCx<'_>,
+        _: &mut DecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         self.decoded
             .lock()
@@ -132,7 +132,7 @@ impl ZoneSource for Facts {
         &'a self,
         requests: &'a [AggRequest],
         zones: &'a ZoneSelection,
-        _: &'a mut IoCx<'_>,
+        _: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Vec<Option<Scalar>>>>> {
         Box::pin(async move {
             let mut columns = Vec::new();
@@ -205,10 +205,10 @@ fn check_aggregates(plan: Arc<Plan>, measure: AggregateFnRef, expected: i64) -> 
         None,
         Emit::scalar_aggregate(vec![
             AggRequest::row_count(),
-            AggRequest::top_field(dtype, FieldId(0), measure)?,
+            AggRequest::top_field(dtype, FieldOrdinal(0), measure)?,
             AggRequest::top_field(
                 dtype,
-                FieldId(1),
+                FieldOrdinal(1),
                 Max.bind(NumericalAggregateOpts::default()),
             )?,
         ]),
@@ -252,12 +252,12 @@ fn partial_windows_follow_each_measures_own_residual_selection() -> VortexResult
         AggRequest::row_count(),
         AggRequest::top_field(
             plan.dtype(),
-            FieldId(0),
+            FieldOrdinal(0),
             Min.bind(NumericalAggregateOpts::default()),
         )?,
         AggRequest::top_field(
             plan.dtype(),
-            FieldId(1),
+            FieldOrdinal(1),
             Max.bind(NumericalAggregateOpts::default()),
         )?,
     ];
@@ -430,7 +430,7 @@ impl ZoneSource for PairSums {
         &'a self,
         request: &'a AggRequest,
         zones: &'a ZoneSelection,
-        _: &'a mut IoCx<'_>,
+        _: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Vec<Option<Scalar>>>> {
         Box::pin(async move {
             zones
@@ -445,13 +445,15 @@ impl ZoneSource for PairSums {
                         .map(Some)
                     } else if self.with_max
                         && request.func.is::<Max>()
-                        && request.top_field_id() == Some(FieldId(1))
+                        && request.top_field_ordinal() == Some(FieldOrdinal(1))
                     {
                         Ok(Some(Scalar::from([40_i64, 70, 90][z])))
-                    } else if request.top_field_id() != Some(FieldId(1)) && request.func.is::<Min>()
+                    } else if request.top_field_ordinal() != Some(FieldOrdinal(1))
+                        && request.func.is::<Min>()
                     {
                         Ok(Some(Scalar::from(a.min(b))))
-                    } else if request.top_field_id() != Some(FieldId(1)) && request.func.is::<Max>()
+                    } else if request.top_field_ordinal() != Some(FieldOrdinal(1))
+                        && request.func.is::<Max>()
                     {
                         Ok(Some(Scalar::from(a.max(b))))
                     } else {
@@ -520,12 +522,12 @@ fn a_complete_sum_column_must_not_hide_intermediate_overflow() -> VortexResult<(
     ]);
     let sum = AggRequest::top_field(
         table.dtype(),
-        FieldId(0),
+        FieldOrdinal(0),
         SumV2.bind(NumericalAggregateOpts::default()),
     )?;
     let max = AggRequest::top_field(
         table.dtype(),
-        FieldId(1),
+        FieldOrdinal(1),
         Max.bind(NumericalAggregateOpts::default()),
     )?;
     for (source, plan) in [

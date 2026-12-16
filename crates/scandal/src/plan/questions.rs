@@ -6,7 +6,7 @@ use std::sync::Arc;
 use vortex_array::scalar::Scalar;
 
 use super::{
-    AggRequest, FieldId, LazyNode, MetadataRequest, PartitionSequence, Plan, ValueBound,
+    AggRequest, FieldOrdinal, LazyNode, MetadataRequest, PartitionSequence, Plan, ValueBound,
     ZoneBinding, ZoneSelection,
 };
 use crate::RowDomain;
@@ -82,7 +82,7 @@ impl Plan {
     /// Whether any node of the plan keeps a membership index on top-level column `column`. See
     /// [`super::LazyNode::has_membership_index`].
     #[must_use]
-    pub fn has_membership_index(&self, column: FieldId) -> bool {
+    pub fn has_membership_index(&self, column: FieldOrdinal) -> bool {
         match self.evidence() {
             EvidenceView::Indexed { data, index } => {
                 index.has_membership_index(column) || data.has_membership_index(column)
@@ -236,18 +236,18 @@ impl Cardinality {
 impl ColumnFacts {
     /// Prefer exact extrema at registration and preserve the strength of a fallback bound.
     #[must_use]
-    pub fn of_node(node: &dyn LazyNode, field: FieldId) -> Self {
+    pub fn of_node(node: &dyn LazyNode, field: FieldOrdinal) -> Self {
         Self::read(node, field, None).unwrap_or_default()
     }
 
     /// Estimate from conservative bounds and exact null counts, inspecting at
     /// most the given number of resident summaries per fact.
     #[must_use]
-    pub fn with_budget(node: &dyn LazyNode, field: FieldId, limit: usize) -> Self {
+    pub fn with_budget(node: &dyn LazyNode, field: FieldOrdinal, limit: usize) -> Self {
         Self::read(node, field, Some(limit)).unwrap_or_default()
     }
 
-    fn read(node: &dyn LazyNode, field: FieldId, limit: Option<usize>) -> Option<Self> {
+    fn read(node: &dyn LazyNode, field: FieldOrdinal, limit: Option<usize>) -> Option<Self> {
         let root = node.dtype();
         if root.is_nullable() {
             return None;

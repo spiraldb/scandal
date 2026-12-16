@@ -1,8 +1,8 @@
 use rustc_hash::FxHashMap;
 use scandal::plan::LazyNode;
 use scandal::plan::{
-    AggRequest, AggregateEmptyOptions, AggregateFnRef, AggregateFnVTableExt, FieldId, IntegerSum,
-    NumericalAggregateOpts, SumWidth,
+    AggRequest, AggregateEmptyOptions, AggregateFnRef, AggregateFnVTableExt, FieldOrdinal,
+    IntegerSum, NumericalAggregateOpts, SumWidth,
 };
 use vortex_array::IntoArray;
 use vortex_array::aggregate_fn::fns::max::Max;
@@ -51,7 +51,7 @@ fn write_with_stats(stats: Option<Vec<AggregateFnRef>>) -> VortexResult<VortexFi
 }
 
 fn ask(file: &VortexFileNode, col: usize, func: AggregateFnRef) -> Option<Scalar> {
-    let request = AggRequest::top_field(file.dtype(), FieldId(col), func).ok()?;
+    let request = AggRequest::top_field(file.dtype(), FieldOrdinal(col), func).ok()?;
     file.exact_summary(&request)
 }
 

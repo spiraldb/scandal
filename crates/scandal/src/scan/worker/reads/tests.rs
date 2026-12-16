@@ -14,8 +14,8 @@ use crate::io::{
 #[cfg(feature = "merge")]
 use crate::merge::plan_io::MergePlanIo;
 #[cfg(feature = "merge")]
-use crate::plan::ColMask;
-use crate::plan::{DecodeCx, FieldMask, LeafNode, Plan, ReadBuffers, RowSet};
+use crate::plan::ColumnSelection;
+use crate::plan::{DecodeContext, FieldMask, LeafNode, Plan, ReadBuffers, RowSet};
 use crate::scan::compute::MorselExecution;
 use crate::split::WindowedPlan;
 
@@ -157,7 +157,12 @@ impl LeafNode for HintedLeaf {
         }
     }
 
-    fn decode(&self, _: &RowSet, _: &ReadBuffers, _: &mut DecodeCx<'_>) -> VortexResult<ArrayRef> {
+    fn decode(
+        &self,
+        _: &RowSet,
+        _: &ReadBuffers,
+        _: &mut DecodeContext<'_>,
+    ) -> VortexResult<ArrayRef> {
         unreachable!("only collecting dependencies")
     }
 }
@@ -196,7 +201,7 @@ fn scan_and_merge_ignore_leaf_hints_before_deduplication() -> VortexResult<()> {
         MergePlanIo::collect_plan_reads(
             &Plan::Leaf(leaf),
             &rows,
-            &ColMask::all(),
+            &ColumnSelection::all(),
             true,
             &mut merge,
         )?;

@@ -945,66 +945,35 @@ fn assemble_bool(
 
 enum StreamViews {
     Empty,
-    Single { vbv: VarBinViewArray, off: u32 },
-    PreRebased(BufferMut<BinaryView>),
+    Single {
+        vbv: VarBinViewArray,
+        off: u32,
+        mask: Mask,
+    },
+    PreRebased {
+        buf: BufferMut<BinaryView>,
+        mask: Mask,
+    },
 }
 
 impl StreamViews {
-    #[inline]
-    fn as_slice(&self) -> &[BinaryView] {
-        match self {
-            Self::Empty => &[],
-            Self::Single { vbv, .. } => vbv.views(),
-            Self::PreRebased(buf) => buf.as_slice(),
-        }
-    }
-
-    #[inline]
-    const fn residual_offset(&self) -> u32 {
-        match self {
-            Self::Single { off, .. } => *off,
-            Self::Empty | Self::PreRebased(_) => 0,
-        }
-    }
-}
-
-/// Single-pass `VarBinViewArray` assembly: shares all $K$ streams' & chunks' `BufferHandle`s in ONE
-/// buffer table, pre-rebases multi-chunk stream views via `u128` add (`residual_offset == 0`), and
-/// gathers with uninitialized `with_capacity_aligned` (eliminating `10.75 MB` of page-zeroing!).
-#[allow(clippy::cast_possible_truncation)]
-fn assemble_varbin(
-    dtype: &DType,
-    per_stream_chunks: &[&[ArrayRef]],
-    recipe: &MergeRecipe,
-    out_len: usize,
-    ctx: &mut ExecutionCtx,
-) -> VortexResult<ArrayRef> {
-    let nullable = dtype.is_nullable();
-    let num_streams = per_stream_chunks.len();
-    let mut stream_views: Vec<StreamViews> = Vec::with_capacity(num_streams);
-    let mut stream_masks: Vec<Option<Mask>> = Vec::with_capacity(num_streams);
-    let mut combined_buffers: Vec<BufferHandle> = Vec::new();
-    let mut all_valid = true;
-
-    for &chunks in per_stream_chunks {
+    fn prepare(
+        chunks: &[ArrayRef],
+        combined_buffers: &mut Vec<BufferHandle>,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Self> {
         if chunks.is_empty() {
-            stream_views.push(StreamViews::Empty);
-            stream_masks.push(None);
-            continue;
+            return Ok(Self::Empty);
         }
         if chunks.len() == 1 && chunks[0].as_opt::<Chunked>().is_none() {
             let arr = &chunks[0];
             let mask = arr.validity()?.execute_mask(arr.len(), ctx)?;
-            if !mask.all_true() {
-                all_valid = false;
-            }
+
             let vbv = arr.clone().execute::<VarBinViewArray>(ctx)?;
             let off = u32::try_from(combined_buffers.len())
                 .map_err(|_| vortex_err!("VarBinView buffer count exceeds u32::MAX"))?;
             combined_buffers.extend(vbv.data_buffers().iter().cloned());
-            stream_views.push(StreamViews::Single { vbv, off });
-            stream_masks.push(Some(mask));
-            continue;
+            return Ok(Self::Single { vbv, off, mask });
         }
 
         let total_s_len: usize = chunks.iter().map(ArrayRef::len).sum();
@@ -1019,7 +988,6 @@ fn assemble_varbin(
             let m = leaf.validity()?.execute_mask(leaf.len(), ctx)?;
             if !m.all_true() {
                 s_all_true = false;
-                all_valid = false;
             }
             c_masks.push(m);
             let vbv = leaf.clone().execute::<VarBinViewArray>(ctx)?;
@@ -1064,17 +1032,67 @@ fn assemble_varbin(
             }
             Mask::from_buffer(bits.freeze())
         };
-        stream_views.push(StreamViews::PreRebased(s_views));
-        stream_masks.push(Some(mask));
+        Ok(Self::PreRebased { buf: s_views, mask })
     }
 
-    let view_slices: Vec<&[BinaryView]> = stream_views.iter().map(StreamViews::as_slice).collect();
-    let res_offsets: Vec<u32> = stream_views
-        .iter()
-        .map(StreamViews::residual_offset)
-        .collect();
+    fn mask(&self) -> Option<&Mask> {
+        match self {
+            Self::Empty => None,
+            Self::Single { mask, .. } | Self::PreRebased { mask, .. } => Some(mask),
+        }
+    }
 
-    if all_valid {
+    fn append_span(&self, start: usize, len: usize, out: &mut BufferMut<BinaryView>) {
+        let src = &self.as_slice()[start..start + len];
+        let offset = self.residual_offset();
+        if offset == 0 {
+            out.extend_from_slice(src);
+        } else {
+            for &view in src {
+                out.push(rebase_binary_view(view, offset));
+            }
+        }
+    }
+    #[inline]
+    fn as_slice(&self) -> &[BinaryView] {
+        match self {
+            Self::Empty => &[],
+            Self::Single { vbv, .. } => vbv.views(),
+            Self::PreRebased { buf, .. } => buf.as_slice(),
+        }
+    }
+
+    #[inline]
+    const fn residual_offset(&self) -> u32 {
+        match self {
+            Self::Single { off, .. } => *off,
+            Self::Empty | Self::PreRebased { .. } => 0,
+        }
+    }
+}
+
+/// Single-pass `VarBinViewArray` assembly: shares all $K$ streams' & chunks' `BufferHandle`s in ONE
+/// buffer table, pre-rebases multi-chunk stream views via `u128` add (`residual_offset == 0`), and
+/// gathers with uninitialized `with_capacity_aligned` (eliminating `10.75 MB` of page-zeroing!).
+#[allow(clippy::cast_possible_truncation)]
+fn assemble_varbin(
+    dtype: &DType,
+    per_stream_chunks: &[&[ArrayRef]],
+    recipe: &MergeRecipe,
+    out_len: usize,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrayRef> {
+    let nullable = dtype.is_nullable();
+    let num_streams = per_stream_chunks.len();
+    let mut combined_buffers = Vec::new();
+    let streams = per_stream_chunks
+        .iter()
+        .map(|chunks| StreamViews::prepare(chunks, &mut combined_buffers, ctx))
+        .collect::<VortexResult<Vec<_>>>()?;
+    if streams
+        .iter()
+        .all(|stream| stream.mask().is_none_or(Mask::all_true))
+    {
         let mut out_views =
             BufferMut::<BinaryView>::with_capacity_aligned(out_len, Alignment::of::<BinaryView>());
         let mut cursors = vec![0usize; num_streams];
@@ -1084,15 +1102,7 @@ fn assemble_varbin(
                 let len = (sop & 0x00FF_FFFF) as usize;
                 let start = cursors[s];
                 cursors[s] = start + len;
-                let off = res_offsets[s];
-                let src = &view_slices[s][start..start + len];
-                if off == 0 {
-                    out_views.extend_from_slice(src);
-                } else {
-                    for &v in src {
-                        out_views.push(rebase_binary_view(v, off));
-                    }
-                }
+                streams[s].append_span(start, len, &mut out_views);
             }
         } else {
             for &op in &recipe.ops {
@@ -1101,15 +1111,7 @@ fn assemble_varbin(
                     let len = (op & 0xFFFF_FFFF) as usize;
                     let start = cursors[s];
                     cursors[s] = start + len;
-                    let off = res_offsets[s];
-                    let src = &view_slices[s][start..start + len];
-                    if off == 0 {
-                        out_views.extend_from_slice(src);
-                    } else {
-                        for &v in src {
-                            out_views.push(rebase_binary_view(v, off));
-                        }
-                    }
+                    streams[s].append_span(start, len, &mut out_views);
                 } else {
                     let entries = recipe.combined_slice(op);
                     for &(s_u32, p_u32) in entries {
@@ -1118,7 +1120,10 @@ fn assemble_varbin(
                     if let Some(&(s_u32, p_u32)) = entries.last() {
                         let s = s_u32 as usize;
                         let p = p_u32 as usize;
-                        out_views.push(rebase_binary_view(view_slices[s][p], res_offsets[s]));
+                        out_views.push(rebase_binary_view(
+                            streams[s].as_slice()[p],
+                            streams[s].residual_offset(),
+                        ));
                     }
                 }
             }
@@ -1150,9 +1155,9 @@ fn assemble_varbin(
             let len = (sop & 0x00FF_FFFF) as usize;
             let start = cursors[s];
             cursors[s] = start + len;
-            if let Some(mask) = stream_masks.get(s).and_then(Option::as_ref) {
-                let off = res_offsets[s];
-                let src = &view_slices[s][start..start + len];
+            if let Some(mask) = streams.get(s).and_then(StreamViews::mask) {
+                let off = streams[s].residual_offset();
+                let src = &streams[s].as_slice()[start..start + len];
                 if mask.all_true() {
                     if off == 0 {
                         dst[write_pos..write_pos + len].copy_from_slice(src);
@@ -1194,9 +1199,9 @@ fn assemble_varbin(
                 let len = (op & 0xFFFF_FFFF) as usize;
                 let start = cursors[s];
                 cursors[s] = start + len;
-                if let Some(mask) = stream_masks.get(s).and_then(Option::as_ref) {
-                    let off = res_offsets[s];
-                    let src = &view_slices[s][start..start + len];
+                if let Some(mask) = streams.get(s).and_then(StreamViews::mask) {
+                    let off = streams[s].residual_offset();
+                    let src = &streams[s].as_slice()[start..start + len];
                     if mask.all_true() {
                         if off == 0 {
                             dst[write_pos..write_pos + len].copy_from_slice(src);
@@ -1239,10 +1244,13 @@ fn assemble_varbin(
                 for &(s_u32, p_u32) in entries.iter().rev() {
                     let s = s_u32 as usize;
                     let p = p_u32 as usize;
-                    if let Some(mask) = stream_masks.get(s).and_then(Option::as_ref)
+                    if let Some(mask) = streams.get(s).and_then(StreamViews::mask)
                         && mask.value(p)
                     {
-                        dst[write_pos] = rebase_binary_view(view_slices[s][p], res_offsets[s]);
+                        dst[write_pos] = rebase_binary_view(
+                            streams[s].as_slice()[p],
+                            streams[s].residual_offset(),
+                        );
                         if nullable {
                             valid_bits.append(true);
                         }

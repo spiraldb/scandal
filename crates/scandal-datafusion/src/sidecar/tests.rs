@@ -8,7 +8,7 @@ use arrow_array::{Int64Array, RecordBatch};
 use arrow_schema::Schema;
 use scandal::format::{IndexProbeCounters, IndexProbeSnapshot};
 use scandal::operator::scan::{Scan, ScanOrder, ScanRequest, ScanWorkerProgress};
-use scandal::plan::{ConstantLeaf, Emit, FieldId, Plan, RootIndex, eq, get_item, lit, root};
+use scandal::plan::{ConstantLeaf, Emit, FieldOrdinal, Plan, RootIndex, eq, get_item, lit, root};
 use vortex::VortexSessionDefault;
 use vortex_arrow::ArrowSessionExt;
 use vortex_session::VortexSession;
@@ -45,7 +45,7 @@ fn probe_keys_follow_names_across_physical_reordering() -> Result<(), Box<dyn Er
     for (field, key, rejected) in [("a", 7_i64, false), ("b", 9, false), ("b", 7, true)] {
         let predicate = eq(get_item(field, root()), lit(key)).bind(&physical)?;
         let clauses = bound.clauses(&predicate);
-        assert!(clauses.iter().all(|(col, _)| *col == FieldId(1)));
+        assert!(clauses.iter().all(|(col, _)| *col == FieldOrdinal(1)));
         assert_eq!(zone.falsified_by(&clauses), rejected);
     }
     Ok(())

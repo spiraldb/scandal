@@ -28,7 +28,7 @@
     fn dtype(&amp;self) -&gt; &amp;DType;
     fn reads(&amp;self, rows: &amp;RowSet, out: &amp;mut Vec&lt;IoRequest&gt;);
     fn decode(&amp;self, rows: &amp;RowSet,
-              bufs: &amp;ReadBuffers, cx: &amp;mut DecodeCx&lt;'_&gt;)
+              bufs: &amp;ReadBuffers, cx: &amp;mut DecodeContext&lt;'_&gt;)
               -&gt; VortexResult&lt;ArrayRef&gt;;
 }</code></pre>
     <p>Our first implementation requests [0, 416) for any nonempty selection. The host supplies those bytes and the scratch space. We decode the struct and return the selected positions in increasing physical order. A caller that needs duplicates or a different order retains a <a href="domains.html#selection">gather permutation</a>.</p>

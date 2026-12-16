@@ -10,7 +10,7 @@ use parking_lot::Mutex;
 use scandal::ScanSessionExt;
 use scandal::format::{Directory, FileFormat};
 use scandal::io::{IoScheduler, ObjectRevision, ObjectSpec};
-use scandal::plan::{IoCx, LazyNode};
+use scandal::plan::{IoContext, LazyNode};
 use vortex::dtype::DType;
 use vortex::error::{VortexResult, vortex_err};
 
@@ -132,7 +132,7 @@ impl BoundFiles {
         } else {
             let scope = io.scheduler().scope();
             let mut session = scope.session();
-            let mut cx = IoCx::new(&scope, &mut session);
+            let mut cx = IoContext::new(&scope, &mut session);
             let metadata = io.block_on(format.open(first, &mut cx))?;
             let key = if let Some((_, query)) = reuse
                 && let [path] = paths

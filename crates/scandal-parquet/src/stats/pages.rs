@@ -20,8 +20,8 @@ use scandal::compile::evidence::ZoneFacts;
 use scandal::compile::{CompiledConjunct, ZoneStats};
 use scandal::format::{ExpansionRequest, ResidentSelection};
 use scandal::plan::{
-    ColMask, EvidenceCost, FieldId, FieldMaskOps, IndexEvidence, IoCx, MetadataRequest, RowSet,
-    SecondaryIndex, ZoneBounds, ZoneSource,
+    ColumnSelection, EvidenceCost, FieldMaskOps, FieldOrdinal, IndexEvidence, IoContext,
+    MetadataRequest, RowSet, SecondaryIndex, ZoneBounds, ZoneSource,
 };
 
 use super::ParquetStatsExtractor;
@@ -105,7 +105,7 @@ impl ParquetZoneSource {
         schema_map: &ParquetSchemaMap,
         metadata: &ParquetMetaData,
         conjuncts: &[CompiledConjunct],
-        extra_cols: &[FieldId],
+        extra_cols: &[FieldOrdinal],
     ) -> Arc<[usize]> {
         let parquet_schema = metadata.file_metadata().schema_descr();
         let num_cols = parquet_schema.num_columns();
@@ -117,7 +117,7 @@ impl ParquetZoneSource {
             leaves.extend(schema_map.expand_leaf_columns(&c.filter_cols, parquet_schema));
         }
         if !extra_cols.is_empty() {
-            let extra_mask = ColMask::from_indices(extra_cols.to_vec());
+            let extra_mask = ColumnSelection::from_indices(extra_cols.to_vec());
             leaves.extend(schema_map.expand_leaf_columns(&extra_mask, parquet_schema));
         }
         leaves.sort_unstable();
@@ -231,7 +231,7 @@ impl ParquetZoneSource {
     pub fn zone_stats(
         &self,
         zone_idx: usize,
-        col: FieldId,
+        col: FieldOrdinal,
     ) -> Option<std::borrow::Cow<'_, ZoneStats>> {
         if zone_idx != 0 {
             return None;
@@ -259,7 +259,7 @@ impl ParquetZoneSource {
 }
 
 impl SecondaryIndex for ParquetZoneSource {
-    fn has_membership_index(&self, column: FieldId) -> bool {
+    fn has_membership_index(&self, column: FieldOrdinal) -> bool {
         ParquetBloomStore::leaf(&self.schema_map, column)
             .and_then(|leaf| {
                 self.metadata
@@ -292,7 +292,7 @@ impl SecondaryIndex for ParquetZoneSource {
         &'a self,
         conjunct: &'a BoundExpression,
         _row_range: Range<u64>,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {
         Box::pin(async move {
             if self

@@ -48,13 +48,13 @@ use scandal::operator::probe::{
     RandomProbe, RandomProbeBatch, RandomProbeProgress, RandomProbeWave, RowAddress,
 };
 use scandal::operator::scan::ScanRequest;
-use scandal::plan::{ColMask, FieldPath, IoCx};
+use scandal::plan::{ColumnSelection, FieldPath, IoContext};
 use vortex_array::VortexSessionExecute;
 use vortex_arrow::{ArrowExportOptions, CompactBuffers, ExecuteArrowExt};
 
 use super::sorted_input::SortedInput;
 use crate::exec::{ScandalExec, reconcile_batch};
-use crate::expr::{extract_dynamic_field_ids, rebind_columns};
+use crate::expr::{extract_dynamic_field_ordinals, rebind_columns};
 use crate::optimizer::TopKZoneOrderRule;
 use crate::provider::{TableIo, vortex_to_df_err};
 
@@ -510,7 +510,7 @@ async fn hydrate_deferred_columns_via_random_probe(
     let sess = probe_source.vortex_session().clone();
     // Winner addresses are physical, but payload ordinals belong to
     // the table. Resolve the names again inside each file.
-    let proj_mask = ColMask::from_paths(
+    let proj_mask = ColumnSelection::from_paths(
         deferred_schema
             .fields()
             .iter()
@@ -657,7 +657,7 @@ fn try_rewrite_topk_probe(
             );
         }
     }
-    let dyn_tbl_ids = extract_dynamic_field_ids(
+    let dyn_tbl_ids = extract_dynamic_field_ordinals(
         scandal.dynamic_filters(),
         &orig_proj,
         scandal.table_schema().as_ref(),
@@ -795,7 +795,7 @@ fn remap_expr_slots(
 async fn plan_for_row_addresses(
     source: &ScandalExec,
     rows: &[u64],
-    projection: ColMask,
+    projection: ColumnSelection,
     host: &TableIo,
 ) -> DFResult<Vec<PlanPart>> {
     let plan = source.table().plan();
@@ -812,7 +812,7 @@ async fn plan_for_row_addresses(
         .for_expansion(source.vortex_session());
     let scope = host.scope();
     let mut session = scope.session();
-    let mut io = IoCx::new(&scope, &mut session);
+    let mut io = IoContext::new(&scope, &mut session);
     let concurrency = source.config().lazy_footer_concurrency;
     host.pump
         .drive_open(plan.expand_addressed_parts(rows, &request, &mut io, concurrency))

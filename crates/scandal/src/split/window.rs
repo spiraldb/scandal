@@ -19,9 +19,9 @@ use crate::format::SubtreeDemand;
 use crate::io::{IoRequest, ObjectId};
 use crate::kernel::RowSet;
 use crate::plan::{
-    BoundExpression, DecodeCx, DeleteSource, FieldId, FieldMask, FieldMaskOps, FieldSource, IoCx,
-    KeySlice, LeafNode, PartitionSequence, Plan, PreloadedDeletes, ReadBuffers, RowSpan,
-    SeekGranularity, SortOrder, SplitAdvice, ZoneSource,
+    BoundExpression, DecodeContext, DeleteSource, FieldMask, FieldMaskOps, FieldOrdinal,
+    FieldSource, IoContext, KeySlice, LeafNode, PartitionSequence, Plan, PreloadedDeletes,
+    ReadBuffers, RowSpan, SeekGranularity, SortOrder, SplitAdvice, ZoneSource,
 };
 use crate::plan::{ListMapping, PartitionRowIndex, PartitionSource};
 
@@ -105,7 +105,7 @@ impl DeleteSource for ResolvedDeleteSource {
     fn fetch_deleted(
         &self,
         surviving: &RowSet,
-        io: &mut IoCx<'_>,
+        io: &mut IoContext<'_>,
     ) -> BoxFuture<'_, VortexResult<RowSet>> {
         let rows = self.deleted.clone();
         let surviving = surviving.clone();
@@ -139,7 +139,7 @@ impl DeleteSource for ResolvedKeepDeleteSource {
     fn fetch_deleted(
         &self,
         surviving: &RowSet,
-        io: &mut IoCx<'_>,
+        io: &mut IoContext<'_>,
     ) -> BoxFuture<'_, VortexResult<RowSet>> {
         let rows = self.keep.clone();
         let surviving = surviving.clone();
@@ -172,7 +172,7 @@ impl DeleteSource for WindowedDeleteSource {
     fn fetch_deleted<'a>(
         &'a self,
         surviving: &'a RowSet,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<RowSet>> {
         RowSpan::new(self.window.clone()).fetch_deleted(self.deletes.as_ref(), surviving, io)
     }
@@ -271,7 +271,7 @@ impl LeafNode for WindowedLeaf {
         &self,
         rows: &RowSet,
         bufs: &ReadBuffers,
-        cx: &mut DecodeCx<'_>,
+        cx: &mut DecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         let shifted = self.shift_rows(rows);
         self.leaf.decode(&shifted, bufs, cx)
@@ -336,7 +336,7 @@ impl FieldSource for WindowedFieldSource {
             .collect()
     }
 
-    fn resident_field_plan(&self, field: FieldId) -> Option<Arc<Plan>> {
+    fn resident_field_plan(&self, field: FieldOrdinal) -> Option<Arc<Plan>> {
         self.slice(&self.fields.resident_field_plan(field)?).ok()
     }
 
@@ -629,7 +629,7 @@ impl WindowedPlan {
 
     /// Return an object hint when sampled leaves agree. Deferred sequences have no hint.
     ///
-    /// Probes at most `FieldId(0)` per struct chunk with a 1-row `RowSet` (pure synchronous 0-I/O check!).
+    /// Probes at most `FieldOrdinal(0)` per struct chunk with a 1-row `RowSet` (pure synchronous 0-I/O check!).
     #[must_use]
     pub fn discover_single_object(plan: &Plan) -> Option<ObjectId> {
         let mut found: Option<ObjectId> = None;
@@ -768,8 +768,8 @@ mod tests {
     };
     use crate::kernel::RowSet;
     use crate::plan::{
-        ConstantEvidenceSource, ConstantLeaf, DecodeCx, DeleteSource, FieldMask, FieldMaskOps,
-        FieldSource, IoCx, LeafNode, Plan, PreloadedDeletes, ReadBuffers, RowIdLeaf,
+        ConstantEvidenceSource, ConstantLeaf, DecodeContext, DeleteSource, FieldMask, FieldMaskOps,
+        FieldSource, IoContext, LeafNode, Plan, PreloadedDeletes, ReadBuffers, RowIdLeaf,
         SeekGranularity, ShareId,
     };
     use crate::scan::{Scan, ScanOrder, ScanWorkerProgress};
@@ -809,7 +809,7 @@ mod tests {
             &self,
             rows: &RowSet,
             _bufs: &ReadBuffers,
-            _cx: &mut DecodeCx<'_>,
+            _cx: &mut DecodeContext<'_>,
         ) -> VortexResult<ArrayRef> {
             Ok(ConstantArray::new(
                 Scalar::primitive(0_i64, Nullability::NonNullable),
@@ -935,7 +935,7 @@ mod tests {
         fn fetch_deleted(
             &self,
             _surviving: &RowSet,
-            _io: &mut IoCx<'_>,
+            _io: &mut IoContext<'_>,
         ) -> BoxFuture<'_, VortexResult<RowSet>> {
             panic!("PreloadedDeletes::Included must not call fetch_deleted");
         }
@@ -948,7 +948,7 @@ mod tests {
         fn fetch_deleted(
             &self,
             surviving: &RowSet,
-            _io: &mut IoCx<'_>,
+            _io: &mut IoContext<'_>,
         ) -> BoxFuture<'_, VortexResult<RowSet>> {
             let odds: Vec<u64> = surviving
                 .to_runs_vec()
@@ -1080,7 +1080,7 @@ mod tests {
             &self,
             rows: &RowSet,
             _bufs: &ReadBuffers,
-            _cx: &mut DecodeCx<'_>,
+            _cx: &mut DecodeContext<'_>,
         ) -> VortexResult<ArrayRef> {
             let vals: Vec<u64> = rows
                 .to_runs_vec()

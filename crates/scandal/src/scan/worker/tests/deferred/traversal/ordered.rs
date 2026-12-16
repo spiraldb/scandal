@@ -106,7 +106,7 @@ fn drain(scan: &Scan, mut worker: ScanWorker, retire_at: Option<usize>) -> Vorte
 
 #[test]
 fn retiring_the_first_reader_with_a_full_reorder_buffer() -> VortexResult<()> {
-    for mode in [ScanOrder::RowOrdered, ScanOrder::Reverse] {
+    for mode in [ScanOrder::RowOrdered, ScanOrder::ReverseRowOrdered] {
         for limit in [None, Some(3)] {
             for replace_peer in [false, true] {
                 ordered_handoff(mode, limit, replace_peer)?;
@@ -196,7 +196,7 @@ fn ordered_handoff(mode: ScanOrder, limit: Option<usize>, replace_peer: bool) ->
                 );
                 drop(registration);
                 let mut expected: Vec<i64> = (0..16).collect();
-                if mode == ScanOrder::Reverse {
+                if mode == ScanOrder::ReverseRowOrdered {
                     expected.reverse();
                 }
                 if let Some(n) = limit {
@@ -245,7 +245,7 @@ impl PartitionRowIndex for OneChild {
 
 #[test]
 fn ancestor_seam_survives_wrapped_estimated_zero_until_file_open() -> VortexResult<()> {
-    for mode in [ScanOrder::RowOrdered, ScanOrder::Reverse] {
+    for mode in [ScanOrder::RowOrdered, ScanOrder::ReverseRowOrdered] {
         let file = Arc::new(Plan::Lazy(Arc::new(Descriptor {
             inner: leaf(&[10, 20, 30, 40]),
             decision: PruneDecision::MayMatch,
@@ -285,7 +285,7 @@ impl LazyNode for Chunk {
     fn expand<'a>(
         &'a self,
         _: &'a ExpansionRequest,
-        _: &'a mut IoCx<'_>,
+        _: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         ready(Ok(self.0.clone())).boxed()
     }
@@ -295,7 +295,7 @@ fn check_four_rows(mode: ScanOrder, mut rows: Vec<i64>) {
     if mode == ScanOrder::Unordered {
         rows.sort_unstable();
     }
-    let expected = if mode == ScanOrder::Reverse {
+    let expected = if mode == ScanOrder::ReverseRowOrdered {
         [3, 2, 1, 0]
     } else {
         [0, 1, 2, 3]
@@ -307,7 +307,7 @@ fn check_four_rows(mode: ScanOrder, mut rows: Vec<i64>) {
 fn nested_chunk_cannot_wait_for_its_own_expansion_permit() -> VortexResult<()> {
     for mode in [
         ScanOrder::RowOrdered,
-        ScanOrder::Reverse,
+        ScanOrder::ReverseRowOrdered,
         ScanOrder::Unordered,
     ] {
         let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
@@ -379,7 +379,7 @@ fn expansion_capacity_is_independent_of_directory_depth() -> VortexResult<()> {
     for mode in [
         ScanOrder::Unordered,
         ScanOrder::RowOrdered,
-        ScanOrder::Reverse,
+        ScanOrder::ReverseRowOrdered,
     ] {
         for wrapped in [false, true] {
             let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
@@ -437,7 +437,7 @@ fn expansion_capacity_is_independent_of_directory_depth() -> VortexResult<()> {
 
 #[test]
 fn first_completion_can_publish_while_later_opens_stall() -> VortexResult<()> {
-    for mode in [ScanOrder::RowOrdered, ScanOrder::Reverse] {
+    for mode in [ScanOrder::RowOrdered, ScanOrder::ReverseRowOrdered] {
         for handoff in [false, true] {
             let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
             let children: Vec<_> = (0..4).map(|i| groups(&scheduler, i)).collect();
@@ -479,7 +479,7 @@ fn first_completion_can_publish_while_later_opens_stall() -> VortexResult<()> {
             } else {
                 assert_eq!(scheduler.take_reads(4, &mut reads), 4);
                 reads.sort_unstable_by_key(|read| read.object.0);
-                if mode == ScanOrder::Reverse {
+                if mode == ScanOrder::ReverseRowOrdered {
                     reads.reverse();
                 }
             }
@@ -498,7 +498,11 @@ fn first_completion_can_publish_while_later_opens_stall() -> VortexResult<()> {
                             .unmasked_field(0)
                             .clone()
                             .execute::<PrimitiveArray>(&mut ctx)?;
-                        let head = if mode == ScanOrder::Reverse { 7 } else { 0 };
+                        let head = if mode == ScanOrder::ReverseRowOrdered {
+                            7
+                        } else {
+                            0
+                        };
                         assert_eq!(x.as_slice::<i64>(), &[head]);
                         published = true;
                         break;

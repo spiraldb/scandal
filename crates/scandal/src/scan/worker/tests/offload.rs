@@ -182,7 +182,12 @@ impl LeafNode for RejectDecode {
         &self.0
     }
     fn reads(&self, _: &RowSet, _: &mut Vec<IoRequest>) {}
-    fn decode(&self, _: &RowSet, _: &ReadBuffers, _: &mut DecodeCx<'_>) -> VortexResult<ArrayRef> {
+    fn decode(
+        &self,
+        _: &RowSet,
+        _: &ReadBuffers,
+        _: &mut DecodeContext<'_>,
+    ) -> VortexResult<ArrayRef> {
         vortex_error::vortex_bail!("injected prefix decode failure")
     }
 }
@@ -410,7 +415,12 @@ impl LeafNode for PlannedPage {
         self.visits.fetch_add(1, Ordering::Relaxed);
     }
 
-    fn decode(&self, _: &RowSet, _: &ReadBuffers, _: &mut DecodeCx<'_>) -> VortexResult<ArrayRef> {
+    fn decode(
+        &self,
+        _: &RowSet,
+        _: &ReadBuffers,
+        _: &mut DecodeContext<'_>,
+    ) -> VortexResult<ArrayRef> {
         Ok(PrimitiveArray::from_iter([1_i64]).into_array())
     }
 }
@@ -466,7 +476,7 @@ fn packed_filter_projects_a_sibling_in_the_same_offload() -> VortexResult<()> {
     let request = ScanRequest::project_columns(
         input.dtype(),
         Some(eq(col("key"), lit(1_i64)).bind(input.dtype())?),
-        ColMask::from_indices(vec![FieldId(1)]),
+        ColumnSelection::from_indices(vec![FieldOrdinal(1)]),
     )?;
     let (plan, reads, decodes, _) = TrackingLeaf::new(input);
     let scan = Scan::builder(plan, request, ScanOrder::RowOrdered)?.start();

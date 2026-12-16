@@ -19,7 +19,7 @@ use scandal::operator::scan::{Scan, ScanRequest, ScanWorkerProgress};
 use scandal::operator::{ComputeResult, ComputeWork};
 use scandal::plan::ConstantLeaf;
 #[cfg(any(feature = "probe", feature = "merge"))]
-use scandal::{ColMask, FieldId, IoLimits, IoScheduler, SortOrder};
+use scandal::{ColumnSelection, FieldOrdinal, IoLimits, IoScheduler, SortOrder};
 use scandal::{Emit, Plan};
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::dtype::{DType, Nullability, PType};
@@ -107,7 +107,7 @@ fn scan_preserves_physical_order_across_partitions() -> VortexResult<()> {
 #[test]
 fn random_probe_maps_hits_back_to_each_input_wave() -> VortexResult<()> {
     for threaded in [false, true] {
-        let mut probe = RandomProbe::open(run(&[8, 2, 1]), ColMask::all(), scheduler());
+        let mut probe = RandomProbe::open(run(&[8, 2, 1]), ColumnSelection::all(), scheduler());
         let mut upstream = [
             RandomProbeWave::from_global_row_ids([2, 9, 2]),
             RandomProbeWave::from_global_row_ids([0]),
@@ -149,8 +149,8 @@ fn sorted_probe_drains_the_anti_join_tail() -> VortexResult<()> {
     for threaded in [false, true] {
         let mut probe = SortedProbe::builder(
             run(&[1, 2, 3, 4, 5]),
-            FieldId(0),
-            ColMask::all(),
+            FieldOrdinal(0),
+            ColumnSelection::all(),
             SortOrder::ascending_sql(),
             SortedProbeOrderMode::KeyOrdered,
             scheduler(),
@@ -181,7 +181,7 @@ fn sorted_probe_drains_the_anti_join_tail() -> VortexResult<()> {
         assert!(hints.is_sorted());
         let stats = probe.stats();
         assert_eq!(stats.duplicate_keys_collapsed, 1);
-        assert_eq!(stats.rows_matched, sink.keys.len() as u64);
+        assert_eq!(stats.rows_emitted, sink.keys.len() as u64);
         assert_eq!(sink.keys, [1, 5]);
         assert!(sink.tasks > 0);
     }
@@ -210,8 +210,8 @@ fn merge_interleaves_copied_prefixes_and_decoded_rows() -> VortexResult<()> {
             .collect();
         let mut merge = Merge::open_runs(
             runs,
-            FieldId(0),
-            ColMask::all(),
+            FieldOrdinal(0),
+            ColumnSelection::all(),
             SortOrder::ascending_sql(),
             DuplicateKeyPolicy::KeepAll,
             scheduler(),

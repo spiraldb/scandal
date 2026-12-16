@@ -15,7 +15,7 @@ use vortex_array::dtype::DType;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use super::ExpansionRequest;
-use crate::plan::{DeleteSource, IoCx, LazyNode, PartitionSequence, Plan, RowSet, RowSpan};
+use crate::plan::{DeleteSource, IoContext, LazyNode, PartitionSequence, Plan, RowSet, RowSpan};
 
 /// The plan of one piece of a node's rows, as [`LazyNode::expand_parts`] planned it.
 #[derive(Clone, Debug)]
@@ -85,7 +85,7 @@ impl PartitionSequence {
     async fn open_files(
         &self,
         request: &ExpansionRequest,
-        io: &IoCx<'_>,
+        io: &IoContext<'_>,
         concurrency: usize,
     ) -> VortexResult<Vec<Arc<Plan>>> {
         stream::iter(self.files())
@@ -96,7 +96,7 @@ impl PartitionSequence {
                 };
                 let scope = io.child_scope();
                 let mut session = scope.session();
-                let mut child_io = IoCx::new(&scope, &mut session);
+                let mut child_io = IoContext::new(&scope, &mut session);
                 request.expand_checked(node.as_ref(), &mut child_io).await
             })
             .buffered(concurrency.max(1))
@@ -179,7 +179,7 @@ impl Plan {
     pub async fn expand_parts(
         self: &Arc<Self>,
         request: &ExpansionRequest,
-        io: &mut IoCx<'_>,
+        io: &mut IoContext<'_>,
         concurrency: usize,
     ) -> VortexResult<Vec<PlanPart>> {
         self.validate_file_deletes(request.deletes())?;
@@ -191,7 +191,7 @@ impl Plan {
         self: &Arc<Self>,
         extent: Option<u64>,
         request: &ExpansionRequest,
-        io: &mut IoCx<'_>,
+        io: &mut IoContext<'_>,
         concurrency: usize,
     ) -> VortexResult<Vec<PlanPart>> {
         if request.requires_positions() && extent.is_none() {
@@ -225,7 +225,7 @@ impl Plan {
         self: &Arc<Self>,
         rows: &[u64],
         request: &ExpansionRequest,
-        io: &mut IoCx<'_>,
+        io: &mut IoContext<'_>,
         concurrency: usize,
     ) -> VortexResult<Vec<PlanPart>> {
         if request.deletes().is_some() {
@@ -276,7 +276,7 @@ impl Plan {
     pub async fn expand_file_plans(
         self: &Arc<Self>,
         request: &ExpansionRequest,
-        io: &mut IoCx<'_>,
+        io: &mut IoContext<'_>,
         concurrency: usize,
     ) -> VortexResult<Vec<Arc<Self>>> {
         self.validate_file_deletes(request.deletes())?;
@@ -301,7 +301,7 @@ impl Plan {
     pub async fn expand_files(
         self: &Arc<Self>,
         request: &ExpansionRequest,
-        io: &mut IoCx<'_>,
+        io: &mut IoContext<'_>,
         concurrency: usize,
     ) -> VortexResult<Arc<Self>> {
         self.validate_file_deletes(request.deletes())?;
@@ -328,7 +328,7 @@ impl Plan {
 async fn expand_children(
     children: impl Iterator<Item = VortexResult<(Arc<Plan>, Option<RowSpan>)>>,
     request: &ExpansionRequest,
-    io: &IoCx<'_>,
+    io: &IoContext<'_>,
     concurrency: usize,
 ) -> VortexResult<Vec<PlanPart>> {
     let expanded = stream::iter(children)
@@ -346,7 +346,7 @@ async fn expand_children(
                         node.as_ref(),
                         extent,
                         request,
-                        &mut IoCx::new(&scope, &mut session),
+                        &mut IoContext::new(&scope, &mut session),
                     )
                     .await?
                 }
@@ -395,7 +395,7 @@ async fn expand_node(
     node: &dyn LazyNode,
     extent: Option<u64>,
     request: &ExpansionRequest,
-    io: &mut IoCx<'_>,
+    io: &mut IoContext<'_>,
 ) -> VortexResult<Vec<PlanPart>> {
     if let Some(parts) = node.expand_parts(request, io) {
         return parts.await;

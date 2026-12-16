@@ -9,7 +9,7 @@ use scandal::io::ObjectSpec;
 use scandal::kernel::{LateMaterializationMode, ObjectLatencyProfile};
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{EvidencePolicy, Scan, ScanOptions, ScanOrder};
-use scandal::plan::{ColMask, FieldId, LazyNode, Plan, bound};
+use scandal::plan::{ColumnSelection, FieldOrdinal, LazyNode, Plan, bound};
 use vortex_error::{VortexResult, vortex_err};
 
 use super::{PROBE, Timing, Trace, open_file, write_keys};
@@ -29,7 +29,7 @@ fn run(
     let request = ScanRequest::project_columns(
         file.dtype(),
         Some(filter),
-        ColMask::from_indices(vec![FieldId(1)]),
+        ColumnSelection::from_indices(vec![FieldOrdinal(1)]),
     )?;
     // Hold payload scheduling fixed. Otherwise remote scans can also speculate
     // on the payload, obscuring the price of a racing filter read.
@@ -176,7 +176,7 @@ fn coalesced_indexes_survive_worker_handoff_and_release_with_scan() -> VortexRes
             bound::col("id", file.dtype().clone()),
             bound::lit(32_u64),
         )),
-        ColMask::from_indices(vec![FieldId(1)]),
+        ColumnSelection::from_indices(vec![FieldOrdinal(1)]),
     )?;
     let scan = Scan::open_with_scheduler(
         Arc::new(Plan::Lazy(Arc::new(file))),

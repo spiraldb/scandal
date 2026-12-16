@@ -24,8 +24,8 @@ use scandal::io::{
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOptions, ScanOrder, ScanWorker, ScanWorkerProgress};
 use scandal::plan::{
-    DecodeCx, IoCx, LazyNode, LeafNode, PartitionRowIndex, PartitionSource, Plan, ReadBuffers,
-    RowIdLeaf, RowSet, ZoneBounds, ZoneSource, eq, lit, root,
+    DecodeContext, IoContext, LazyNode, LeafNode, PartitionRowIndex, PartitionSource, Plan,
+    ReadBuffers, RowIdLeaf, RowSet, ZoneBounds, ZoneSource, eq, lit, root,
 };
 use tokio::runtime::Builder;
 use tokio::sync::oneshot;
@@ -369,7 +369,7 @@ impl LeafNode for DataPage {
         &self,
         rows: &RowSet,
         bufs: &ReadBuffers,
-        _: &mut DecodeCx<'_>,
+        _: &mut DecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         let ids = rows
             .to_runs_vec()
@@ -398,7 +398,7 @@ impl LazyNode for File {
     fn expand<'a>(
         &'a self,
         _: &'a ExpansionRequest,
-        _: &'a mut IoCx<'_>,
+        _: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         // Assign pages in open order, independent of how workers split the run.
         let i = self.opens.fetch_add(1, Ordering::Relaxed);
@@ -503,7 +503,7 @@ fn expansion_permits_follow_pending_data_on_both_hosts() -> VortexResult<()> {
 #[test]
 fn ordered_handoff_wakes_a_parked_peer_without_a_limit() -> VortexResult<()> {
     for host in [Host::Fixed, Host::Tokio] {
-        for mode in [ScanOrder::RowOrdered, ScanOrder::Reverse] {
+        for mode in [ScanOrder::RowOrdered, ScanOrder::ReverseRowOrdered] {
             ordered_handoff(host, mode, false)?;
             ordered_handoff(host, mode, true)?;
         }
@@ -615,7 +615,7 @@ impl LazyNode for Unopened {
     fn expand<'a>(
         &'a self,
         _: &'a ExpansionRequest,
-        _: &'a mut IoCx<'_>,
+        _: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         Box::pin(async { Ok(RowIdLeaf::new(7, 2).into_plan()) })
     }
@@ -634,7 +634,7 @@ fn zoned_zero_estimate_still_discovers_rows_on_both_hosts() -> VortexResult<()> 
         Arc::new(Unopened),
     ));
     let request = ScanRequest::new(None, scandal::plan::Emit::project_all(&ID));
-    for order in [ScanOrder::RowOrdered, ScanOrder::Reverse] {
+    for order in [ScanOrder::RowOrdered, ScanOrder::ReverseRowOrdered] {
         assert!(Scan::open(Arc::clone(&plan), request.clone(), order).is_err());
     }
     let deletes = Arc::new(scandal::split::ResolvedDeleteSource::new(

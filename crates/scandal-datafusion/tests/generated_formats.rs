@@ -37,7 +37,7 @@ use scandal::host::{HostIoDriver, LocalFileDriver, MemoryObjectDriver, SyncArray
 use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder};
-use scandal::plan::{ColMask, Expression, FieldId, col, gt_eq, lit, lt};
+use scandal::plan::{ColumnSelection, Expression, FieldOrdinal, col, gt_eq, lit, lt};
 use scandal_datafusion::{
     ScandalFormat, ScandalTableConfig, ScandalTableProvider, SessionStateBuilderExt,
     default_scandal_session,
@@ -280,7 +280,8 @@ fn direct(
     let root = Directory::new(dtype.clone())
         .unopened(io.object_spec(id).expect("registered object"), adapter)
         .into_plan()?;
-    let mask = ColMask::from_indices(columns(c).into_iter().map(FieldId).collect::<Vec<_>>());
+    let mask =
+        ColumnSelection::from_indices(columns(c).into_iter().map(FieldOrdinal).collect::<Vec<_>>());
     let request = ScanRequest::project_columns(&dtype, Some(expression(c).bind(&dtype)?), mask)?;
     let scan = Scan::builder_with_scheduler(root, request, io, ScanOrder::Unordered)?;
     let scan = scan.with_session(session.clone()).start();

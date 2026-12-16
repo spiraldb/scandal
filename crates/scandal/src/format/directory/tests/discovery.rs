@@ -12,7 +12,7 @@ use super::{CountKept, int};
 use crate::format::{Directory, ExpansionRequest, FileFormat, FileMetadataSink, ScanRequirements};
 use crate::io::{IoLimits, IoScheduler, ObjectSpec};
 use crate::operator::scan::ScanRequest;
-use crate::plan::{FieldId, IoCx, LazyNode, Plan, RowSet, col, eq, lit};
+use crate::plan::{FieldOrdinal, IoContext, LazyNode, Plan, RowSet, col, eq, lit};
 use crate::split::ResolvedDeleteSource;
 
 #[derive(Debug)]
@@ -30,7 +30,7 @@ impl FileFormat for Format {
     fn open<'a>(
         &'a self,
         _: &'a ObjectSpec,
-        _: &'a mut IoCx<'_>,
+        _: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>> {
         Box::pin(async move { Ok(self.0.clone() as Arc<dyn LazyNode>) })
     }
@@ -62,10 +62,10 @@ impl LazyNode for Footer {
     fn expand<'a>(
         &'a self,
         request: &'a ExpansionRequest,
-        _: &'a mut IoCx<'_>,
+        _: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         let view = self.expansions.fetch_add(1, Ordering::Relaxed);
-        assert_eq!(request.requirements().dynamic_zone_cols, [FieldId(1)]);
+        assert_eq!(request.requirements().dynamic_zone_cols, [FieldOrdinal(1)]);
         assert_eq!(request.deletes().is_some(), view == 1);
         assert_eq!(
             request.demand_for(&self.dtype).compaction_allowed(),
@@ -109,7 +109,7 @@ fn opened_metadata_rebinds_table_ordinals_and_preserves_physical_extent() -> Vor
     let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
     let scope = scheduler.scope();
     let mut session = scope.session();
-    let mut io = IoCx::new(&scope, &mut session);
+    let mut io = IoContext::new(&scope, &mut session);
     let kept = Arc::new(CountKept::default());
     let Some(descriptor) = node.metadata_source() else {
         panic!("deferred file")
@@ -125,7 +125,7 @@ fn opened_metadata_rebinds_table_ordinals_and_preserves_physical_extent() -> Vor
     let filter = eq(col("a"), lit(8_i64)).bind(&table)?;
     let request = ScanRequest::new(Some(filter), crate::plan::Emit::project_all(&table))
         .with_requirements(ScanRequirements {
-            dynamic_zone_cols: vec![FieldId(0)],
+            dynamic_zone_cols: vec![FieldOrdinal(0)],
             ..Default::default()
         });
     let deleted = request

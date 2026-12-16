@@ -11,7 +11,7 @@ use parquet::file::metadata::ParquetMetaData;
 use scandal::format::ExpansionRequest;
 use scandal::io::{ObjectId, ObjectSpec};
 use scandal::kernel::morsel::PageMorsels;
-use scandal::plan::{FieldId, IoCx};
+use scandal::plan::{FieldOrdinal, IoContext};
 use vortex_array::expr::BoundExpression;
 use vortex_error::{VortexResult, vortex_err};
 use vortex_session::VortexSession;
@@ -42,7 +42,7 @@ pub(super) enum PageIndexes {
 }
 
 impl ParquetFile {
-    fn single_leaf(&self, col: scandal::plan::FieldId) -> Option<usize> {
+    fn single_leaf(&self, col: scandal::plan::FieldOrdinal) -> Option<usize> {
         let range = self.schema_map.leaf_range(col)?;
         (range.end == range.start + 1).then_some(range.start)
     }
@@ -54,7 +54,7 @@ impl ParquetFile {
         preloaded: Option<&Arc<ParquetMetaData>>,
         request: &ExpansionRequest,
         session: VortexSession,
-        io: &mut IoCx<'_>,
+        io: &mut IoContext<'_>,
     ) -> VortexResult<Self> {
         let object = io
             .scheduler()
@@ -105,7 +105,7 @@ impl ParquetFile {
     pub async fn open(
         object: &ObjectSpec,
         session: VortexSession,
-        io: &mut IoCx<'_>,
+        io: &mut IoContext<'_>,
     ) -> VortexResult<Self> {
         Self::open_with_column_page_indexes(object, &[], session, io).await
     }
@@ -115,9 +115,9 @@ impl ParquetFile {
     /// entry by entry, so the cost follows `cols` rather than the file's width.
     pub async fn open_with_column_page_indexes(
         object: &ObjectSpec,
-        cols: &[FieldId],
+        cols: &[FieldOrdinal],
         session: VortexSession,
-        io: &mut IoCx<'_>,
+        io: &mut IoContext<'_>,
     ) -> VortexResult<Self> {
         let spec = object.clone();
         let object = io.bind_object(&spec)?;
@@ -190,7 +190,7 @@ impl ParquetFile {
     pub async fn open_with_page_indexes(
         object: &ObjectSpec,
         session: VortexSession,
-        io: &mut IoCx<'_>,
+        io: &mut IoContext<'_>,
     ) -> VortexResult<Self> {
         let spec = object.clone();
         let object = io.bind_object(&spec)?;
@@ -292,7 +292,7 @@ impl ParquetFile {
 
     /// Columns the needs keep per-page evidence on though no conjunct filters them: those
     /// dynamic filters tighten on, and the columns zones are ordered or reordered by.
-    fn indexed_hint_cols(request: &ExpansionRequest) -> Vec<FieldId> {
+    fn indexed_hint_cols(request: &ExpansionRequest) -> Vec<FieldOrdinal> {
         let requirements = request.requirements();
         let mut cols = requirements.dynamic_zone_cols.clone();
         cols.extend(requirements.ordered.map(|ordered| ordered.column));
@@ -435,7 +435,7 @@ impl PageRefinement {
         groups: &[(usize, u64)],
         id: usize,
         deferred: Option<&Self>,
-        io: &mut IoCx<'_>,
+        io: &mut IoContext<'_>,
     ) {
         if (groups.len() > 1 || deferred.is_some()) && !self.resident(metadata, &[id]) {
             // Include deferred offsets in the same bounded offer as the other
@@ -493,7 +493,7 @@ impl PageRefinement {
         metadata: &Arc<ParquetMetaData>,
         row_groups: &[usize],
         deferred: Option<&Self>,
-        io: &mut IoCx<'_>,
+        io: &mut IoContext<'_>,
     ) -> VortexResult<Arc<ParquetMetaData>> {
         if self.column_index_leaves.is_empty() && self.offset_index_leaves.is_empty() {
             return Ok(Arc::clone(metadata));

@@ -1,7 +1,5 @@
 //! Swap-buffer `IoSession` flush, `DemandEntryState::Held` & `gap_slabs` zero-I/O hits, and seed promotion.
 
-use crate::io::read_batch::unclaimed::Extent;
-use crate::sync::CallbackPanicGuard;
 use std::mem;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -9,14 +7,18 @@ use std::sync::atomic::Ordering;
 use smallvec::SmallVec;
 use vortex_error::vortex_err;
 
+use crate::io::read_batch::unclaimed::Extent;
 use crate::io::scope::{IoScope, ScopeId};
 use crate::io::session::{Destination, IoSession, SessionRoute, StagedReads};
 use crate::io::types::{ByteRead, DispatchPriority, IoIntent, MemoryPlacement, ReadHint};
 
+use crate::sync::CallbackPanicGuard;
+
 use super::demand::{
-    CoalescedSlab, DemandEntry, DemandEntryState, DemandKey, FetchSubscriber, ImmediateResponse,
-    Retainer, RetentionInterest, StripeDemand,
+    CoalescedSlab, DeferredCacheDrops, DemandEntry, DemandEntryState, DemandKey, FetchSubscriber,
+    ImmediateResponse, Retainer, RetentionInterest, StripeDemand,
 };
+use super::seeds::{SeedKey, SeedQueue};
 use super::{IoScheduler, PendingNotifications};
 
 impl IoScheduler {
@@ -180,17 +182,7 @@ impl IoScheduler {
                                 _ => RetentionInterest::Scope(hint),
                             },
                         };
-                        let extent =
-                            if self.hard_host(placement) && !norm_read.is_empty() && is_fetch {
-                                match &destination {
-                                    Destination::Batch(batch, slot) => batch.extent(*slot),
-                                    Destination::Session(_) => Extent::Covered,
-                                    Destination::Ahead(_) => Extent::Flexible,
-                                }
-                            } else {
-                                Extent::Flexible
-                            };
-                        let exact = extent != Extent::Flexible;
+                        let extent = self.fetch_extent(d_key, req.intent, &destination);
                         let subscriber = |sink| FetchSubscriber {
                             priority: seed_priority,
                             extent,
@@ -211,24 +203,6 @@ impl IoScheduler {
                             ..
                         } = &mut *stripe_demand;
 
-                        // Charge only for starting a new read. A fetch joining an
-                        // existing seed, flight or cache hit needs no extra credit.
-                        let decline = || match (req.intent, seed_priority) {
-                            (IoIntent::Hint(_), _) => false,
-                            (IoIntent::Fetch(_), None) => true,
-                            (IoIntent::Fetch(_), Some(DispatchPriority::Speculative)) => {
-                                let bytes = norm_read.len();
-                                let limit = self.limits.in_flight_bytes;
-                                (limit != 0 && bytes > limit)
-                                    || self.budget.as_ref().is_some_and(|budget| {
-                                        !budget.allows_prefetch_for(bytes, placement)
-                                    })
-                            }
-                            (
-                                IoIntent::Fetch(_),
-                                Some(DispatchPriority::Pioneer | DispatchPriority::Demand),
-                            ) => false,
-                        };
                         let refused = |destination: Destination| {
                             (
                                 destination.into_sink(route),
@@ -236,27 +210,15 @@ impl IoScheduler {
                             )
                         };
                         if let Some(entry) = entries.get_mut(&d_key) {
-                            // Reopen inadequate hits without losing live retainers.
                             if is_fetch
-                                && matches!(&entry.state, DemandEntryState::Held { alignment, backing_bytes, .. } if !self.cache_fits(d_key,*alignment,0,*backing_bytes,exact))
-                            {
-                                if !seed_priority.is_some_and(|priority| priority.is_required()) {
-                                    immediate_responses.push(refused(destination));
-                                    continue;
-                                }
-                                let held = entry.reopen(None);
-                                if let DemandEntryState::Held {
-                                    buffer, _permit, ..
-                                } = held
-                                {
-                                    if placement.is_host() {
-                                        *retained -= buffer.len();
-                                    }
-                                    notifications.deferred.buffer(buffer, _permit);
-                                }
-                            }
-                            if matches!(entry.state, DemandEntryState::Wanted { seed_key: None })
-                                && decline()
+                                && !self.admit_existing_fetch(
+                                    entry,
+                                    d_key,
+                                    extent,
+                                    seed_priority,
+                                    retained,
+                                    &mut notifications.deferred,
+                                )
                             {
                                 immediate_responses.push(refused(destination));
                                 continue;
@@ -272,122 +234,101 @@ impl IoScheduler {
                             if let IoIntent::Hint(hint) = req.intent {
                                 entry.retain(retainer(hint));
                             }
-                            match &mut entry.state {
-                                DemandEntryState::Held { buffer, .. } => {
-                                    if is_fetch {
-                                        let buf_clone = buffer.clone();
-                                        let should_evict_held = entry.shared_scopes.is_empty()
-                                            && (entry.retainers.is_empty()
-                                                || (entry.retainers.len() == 1
-                                                    && entry.retainers[0].consumed_by(scope_id)));
-                                        if should_evict_held {
-                                            if placement == MemoryPlacement::Host {
-                                                *retained -= buf_clone.len();
-                                            }
-                                            notifications.deferred.entry(entries.remove(&d_key));
-                                        } else {
-                                            entry.retainers.retain(|r| !r.consumed_by(scope_id));
-                                        }
-                                        immediate_responses.push((
-                                            destination.into_sink(route),
-                                            Ok((buf_clone, req_align, None)),
-                                        ));
+                            if let DemandEntryState::Held { buffer, .. } = &entry.state {
+                                if !is_fetch {
+                                    continue;
+                                }
+                                let hit = buffer.clone();
+                                if entry.consume_hint_and_check_eviction(scope_id) {
+                                    if placement == MemoryPlacement::Host {
+                                        *retained -= hit.len();
                                     }
+                                    notifications.deferred.entry(entries.remove(&d_key));
                                 }
-                                DemandEntryState::InFlight => {
-                                    if is_fetch {
-                                        entry
-                                            .subscribers
-                                            .push(subscriber(destination.into_sink(route)));
-                                    }
-                                }
-                                DemandEntryState::Wanted { seed_key } => {
-                                    if is_fetch {
-                                        // A driver can be parked on an idle worker
-                                        // even though this exact seed key is queued.
-                                        dispatch_changed |= seed_priority
-                                            .is_some_and(|priority| priority.is_required());
-                                        entry
-                                            .subscribers
-                                            .push(subscriber(destination.into_sink(route)));
-                                    }
-
-                                    if let Some(new_priority) = seed_priority {
-                                        let should_upgrade = match *seed_key {
-                                            None => true,
-                                            Some((old_priority, _)) => new_priority < old_priority,
-                                        };
-                                        if should_upgrade {
-                                            seeds.replace(seed_key, d_key, Some(new_priority));
-                                            dispatch_changed = true;
-                                        }
-                                    }
-                                }
-                            }
-                        } else {
-                            // Recheck under the lock even for hints. A slab may have arrived
-                            // since admission, and a new entry would shadow it on a later fetch.
-                            if let Some((index, range)) =
-                                CoalescedSlab::lookup(self, gap_slabs, d_key, exact)
-                            {
-                                let slab = &mut gap_slabs[index];
-                                // A retaining consumer can outlive the scope that fetched
-                                // the bytes. Register hits just like exact held entries.
-                                if req.scope_retain() {
-                                    slab.owners.insert((scope_id, norm_read));
-                                }
-                                let buffer = &slab.buffer;
-                                if is_fetch {
-                                    immediate_responses.push((
-                                        destination.into_sink(route),
-                                        Ok((buffer.clone(), req_align, Some(range))),
-                                    ));
-                                }
+                                immediate_responses.push((
+                                    destination.into_sink(route),
+                                    Ok((hit, req_align, None)),
+                                ));
                                 continue;
                             }
 
-                            if decline() {
-                                immediate_responses.push(refused(destination));
-                                continue;
-                            }
-
-                            let seed_key = seed_priority.map(|priority| {
-                                dispatch_changed = true;
-                                seeds.insert(d_key, priority)
-                            });
-
-                            let mut subscribers = SmallVec::new();
-                            let mut retainers = SmallVec::new();
-                            let mut shared_scopes = SmallVec::new();
-                            if req.scope_retain() && !is_fetch {
-                                shared_scopes.push(scope_id);
-                            }
                             if is_fetch {
-                                subscribers.push(subscriber(destination.into_sink(route)));
-                            } else if let IoIntent::Hint(hint) = req.intent {
-                                retainers.push(retainer(hint));
+                                entry
+                                    .subscribers
+                                    .push(subscriber(destination.into_sink(route)));
                             }
-
-                            if has_coalesce
-                                && let ByteRead::Range {
-                                    byte_offset: offset,
-                                    len_bytes: len,
-                                    ..
-                                } = norm_read
-                            {
-                                wanted_ranges.insert((placement, offset, len));
+                            if let DemandEntryState::Wanted { seed_key } = &mut entry.state {
+                                dispatch_changed |=
+                                    seeds.promote(seed_key, d_key, seed_priority, req.intent);
                             }
-
-                            entries.insert(
-                                d_key,
-                                DemandEntry {
-                                    state: DemandEntryState::Wanted { seed_key },
-                                    subscribers,
-                                    retainers,
-                                    shared_scopes,
-                                },
-                            );
+                            continue;
                         }
+
+                        // Recheck under the lock even for hints. A slab may have arrived
+                        // since admission, and a new entry would shadow it on a later fetch.
+                        if let Some((index, range)) = CoalescedSlab::lookup(
+                            self,
+                            gap_slabs,
+                            d_key,
+                            extent != Extent::Flexible,
+                        ) {
+                            let slab = &mut gap_slabs[index];
+                            // A retaining consumer can outlive the scope that fetched
+                            // the bytes. Register hits just like exact held entries.
+                            if req.scope_retain() {
+                                slab.owners.insert((scope_id, norm_read));
+                            }
+                            let buffer = &slab.buffer;
+                            if is_fetch {
+                                immediate_responses.push((
+                                    destination.into_sink(route),
+                                    Ok((buffer.clone(), req_align, Some(range))),
+                                ));
+                            }
+                            continue;
+                        }
+
+                        if is_fetch && !self.admit_new_fetch(d_key, seed_priority) {
+                            immediate_responses.push(refused(destination));
+                            continue;
+                        }
+
+                        let seed_key = seed_priority.map(|priority| {
+                            dispatch_changed = true;
+                            seeds.insert(d_key, priority)
+                        });
+
+                        let mut subscribers = SmallVec::new();
+                        let mut retainers = SmallVec::new();
+                        let mut shared_scopes = SmallVec::new();
+                        if req.scope_retain() && !is_fetch {
+                            shared_scopes.push(scope_id);
+                        }
+                        if is_fetch {
+                            subscribers.push(subscriber(destination.into_sink(route)));
+                        } else if let IoIntent::Hint(hint) = req.intent {
+                            retainers.push(retainer(hint));
+                        }
+
+                        if has_coalesce
+                            && let ByteRead::Range {
+                                byte_offset: offset,
+                                len_bytes: len,
+                                ..
+                            } = norm_read
+                        {
+                            wanted_ranges.insert((placement, offset, len));
+                        }
+
+                        entries.insert(
+                            d_key,
+                            DemandEntry {
+                                state: DemandEntryState::Wanted { seed_key },
+                                subscribers,
+                                retainers,
+                                shared_scopes,
+                            },
+                        );
                     }
 
                     if dispatch_changed {
@@ -416,5 +357,125 @@ impl IoScheduler {
         }
 
         notifications.finish(Some(self));
+    }
+
+    /// Only nonempty fetches on a metered host constrain the cached backing.
+    fn fetch_extent(
+        &self,
+        (read, placement): DemandKey,
+        intent: IoIntent,
+        destination: &Destination,
+    ) -> Extent {
+        if !self.hard_host(placement) || read.is_empty() || !intent.delivers_completion() {
+            return Extent::Flexible;
+        }
+        match destination {
+            Destination::Batch(batch, slot) => batch.extent(*slot),
+            Destination::Session(_) => Extent::Covered,
+            Destination::Ahead(_) => Extent::Flexible,
+        }
+    }
+
+    /// A fetch joining a seed, flight or cache hit needs no new transfer.
+    /// Only a required fetch can reopen an inadequate hit, preserving any
+    /// live retainers and deferring the credit refund until after unlock.
+    fn admit_existing_fetch(
+        &self,
+        entry: &mut DemandEntry,
+        key: DemandKey,
+        extent: Extent,
+        priority: Option<DispatchPriority>,
+        retained: &mut usize,
+        deferred: &mut DeferredCacheDrops,
+    ) -> bool {
+        match &entry.state {
+            DemandEntryState::Wanted { seed_key: None } => self.admit_new_fetch(key, priority),
+            DemandEntryState::Wanted { seed_key: Some(_) } | DemandEntryState::InFlight => true,
+            DemandEntryState::Held {
+                alignment,
+                backing_bytes,
+                ..
+            } => {
+                if self.cache_fits(
+                    key,
+                    *alignment,
+                    0,
+                    *backing_bytes,
+                    extent != Extent::Flexible,
+                ) {
+                    return true;
+                }
+                if !priority.is_some_and(|p| p.is_required()) {
+                    return false;
+                }
+                if let DemandEntryState::Held {
+                    buffer, _permit, ..
+                } = entry.reopen(None)
+                {
+                    if key.1.is_host() {
+                        *retained -= buffer.len();
+                    }
+                    deferred.buffer(buffer, _permit);
+                }
+                true
+            }
+        }
+    }
+
+    fn admit_new_fetch(
+        &self,
+        (read, placement): DemandKey,
+        priority: Option<DispatchPriority>,
+    ) -> bool {
+        match priority {
+            None => false,
+            Some(DispatchPriority::Pioneer | DispatchPriority::Demand) => true,
+            Some(DispatchPriority::Speculative) => {
+                let bytes = read.len();
+                let limit = self.limits.in_flight_bytes;
+                (limit == 0 || bytes <= limit)
+                    && self
+                        .budget
+                        .as_ref()
+                        .is_none_or(|budget| budget.allows_prefetch_for(bytes, placement))
+            }
+        }
+    }
+}
+
+impl DemandEntry {
+    /// A fetch consumes its scope's one-shot hint. If that was the last
+    /// interest, the caller can unlink the whole entry without editing it.
+    fn consume_hint_and_check_eviction(&mut self, scope: ScopeId) -> bool {
+        if self.shared_scopes.is_empty() {
+            match self.retainers.as_slice() {
+                [] => return true,
+                [only] if only.consumed_by(scope) => return true,
+                _ => {}
+            }
+        }
+        self.retainers.retain(|r| !r.consumed_by(scope));
+        false
+    }
+}
+
+impl SeedQueue {
+    /// Return whether dispatch needs another look. A required fetch can
+    /// unblock an idle worker even when its seed is already queued.
+    fn promote(
+        &mut self,
+        current: &mut Option<SeedKey>,
+        key: DemandKey,
+        priority: Option<DispatchPriority>,
+        intent: IoIntent,
+    ) -> bool {
+        let Some(priority) = priority else {
+            return false;
+        };
+        if current.is_none_or(|(previous, _)| priority < previous) {
+            self.replace(current, key, Some(priority));
+            return true;
+        }
+        intent.delivers_completion() && priority.is_required()
     }
 }

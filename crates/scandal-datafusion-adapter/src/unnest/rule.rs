@@ -26,7 +26,7 @@ use datafusion::physical_plan::unnest::UnnestExec;
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 use datafusion_functions::core::getfield::GetFieldFunc;
 use datafusion_physical_expr_common::physical_expr::is_volatile;
-use scandal::plan::{Field as VxField, FieldId, FieldName, FieldPath, UnnestNullHandling};
+use scandal::plan::{Field as VxField, FieldName, FieldOrdinal, FieldPath, UnnestNullHandling};
 use vortex_expr::{Expression, get_item, root, transform::replace};
 
 use super::exec::ScandalUnnestExec;
@@ -549,12 +549,15 @@ struct PreUnnestContext {
     dynamic_parent_filters: Vec<PhysicalExprRef>,
 }
 
-fn collect_table_field_ids(expr: &PhysicalExprRef, table_schema: &Schema) -> Vec<FieldId> {
-    let mut cols: Vec<FieldId> = collect_columns(expr)
+fn collect_table_field_ordinals(
+    expr: &PhysicalExprRef,
+    table_schema: &Schema,
+) -> Vec<FieldOrdinal> {
+    let mut cols: Vec<FieldOrdinal> = collect_columns(expr)
         .into_iter()
         .filter_map(|c| {
             let idx = c.index();
-            (idx < table_schema.fields().len()).then_some(FieldId(idx))
+            (idx < table_schema.fields().len()).then_some(FieldOrdinal(idx))
         })
         .collect();
     cols.sort_unstable();
@@ -620,7 +623,7 @@ fn extract_pre_unnest_context(
             };
             parent_predicates.push(PushedPredicate::new(
                 conv,
-                collect_table_field_ids(c, table_schema),
+                collect_table_field_ordinals(c, table_schema),
             ));
         }
         if let Some(proj_indices) = iflt.projection() {
@@ -673,7 +676,7 @@ fn partition_outer_filter_conjuncts(
                 if is_infallible(&vx_parent) {
                     parent_predicates.push(PushedPredicate::new(
                         vx_parent,
-                        collect_table_field_ids(c, table_schema),
+                        collect_table_field_ordinals(c, table_schema),
                     ));
                 } else {
                     post_filter_exprs.push(vx_parent);

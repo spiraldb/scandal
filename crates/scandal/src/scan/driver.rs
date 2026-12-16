@@ -46,17 +46,19 @@ pub use priority::SubtreeRanking;
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ScanOrder {
     Unordered,
-    WorkerOrdered,
+    /// Disable subtree ranking and zone reordering. Batches can still finish
+    /// out of physical order, even on one worker.
+    PerWorker,
     RowOrdered,
     /// Reverse row-ordered scan (`N-1` down to `0`): traverses row partitions back-to-front and reverses rows within each emitted batch while
     /// preserving `OrderBuffer` + `RowLimit` early-stop semantics (`ORDER BY col DESC LIMIT k` on
     /// ascending-sorted zones).
-    Reverse,
+    ReverseRowOrdered,
 }
 
 impl ScanOrder {
     fn requires_order_buffer(self) -> bool {
-        matches!(self, Self::RowOrdered | Self::Reverse)
+        matches!(self, Self::RowOrdered | Self::ReverseRowOrdered)
     }
 }
 

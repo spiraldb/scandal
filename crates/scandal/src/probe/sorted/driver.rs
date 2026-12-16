@@ -20,7 +20,7 @@ use crate::kernel::{CompositeKeySpec, ProbeKey, RowKey, SortOrder};
 use crate::morsel::CanonicalSlots;
 use crate::operator::ordered::{KeySpanReadPlan, OrderedRun, PendingKeySpanReads, ZoneKeySpans};
 use crate::operator::{ComputeResult, SerialCompute};
-use crate::plan::{ColMask, FieldId, FieldMaskOps, Plan, RowSet};
+use crate::plan::{ColumnSelection, FieldMaskOps, FieldOrdinal, Plan, RowSet};
 use crate::probe::ProbeCache;
 use crate::probe::projection::{
     ListResolution, ProjectionBatch, ProjectionId, ProjectionPoll, ReadyProjection,
@@ -180,9 +180,9 @@ pub struct SortedProbe<K = i64> {
     published: Published<K>,
     compute: SerialCompute<SortedOutput<K>>,
     open_error: Option<VortexError>,
-    key_col: FieldId,
+    key_col: FieldOrdinal,
     composite_spec: Option<CompositeKeySpec>,
-    proj_cols: Arc<ColMask>,
+    proj_cols: Arc<ColumnSelection>,
     order: SortOrder,
     order_mode: SortedProbeOrderMode,
     match_mode: MatchMode,
@@ -196,15 +196,15 @@ pub struct SortedProbe<K = i64> {
     key_io_requests: usize,
     payload_io_requests: usize,
     key_runs_probed: usize,
-    rows_matched: u64,
+    rows_emitted: u64,
 }
 
 /// Run bindings and matching policy for one sorted key stream.
 pub struct SortedProbeBuilder<K = i64> {
     null_prefix: VortexResult<Option<K>>,
     runs: Vec<OrderedRun<K>>,
-    key_col: FieldId,
-    proj_cols: ColMask,
+    key_col: FieldOrdinal,
+    proj_cols: ColumnSelection,
     order: SortOrder,
     order_mode: SortedProbeOrderMode,
     scheduler: Arc<IoScheduler>,
@@ -218,8 +218,8 @@ impl<K: ProbeKey> SortedProbeBuilder<K> {
     fn new(
         null_prefix: VortexResult<Option<K>>,
         runs: Vec<OrderedRun<K>>,
-        key_col: FieldId,
-        proj_cols: ColMask,
+        key_col: FieldOrdinal,
+        proj_cols: ColumnSelection,
         order: SortOrder,
         order_mode: SortedProbeOrderMode,
         scheduler: Arc<IoScheduler>,
@@ -346,7 +346,7 @@ impl<K: ProbeKey> SortedProbeBuilder<K> {
             key_io_requests: 0,
             payload_io_requests: 0,
             key_runs_probed: 0,
-            rows_matched: 0,
+            rows_emitted: 0,
         };
         let Some(read_plan) = read_plan else {
             return probe;
@@ -382,7 +382,7 @@ impl SortedProbe<RowKey> {
     pub fn open_composite(
         plan: Arc<Plan>,
         key_spec: CompositeKeySpec,
-        proj_cols: ColMask,
+        proj_cols: ColumnSelection,
         order_mode: SortedProbeOrderMode,
         scheduler: Arc<IoScheduler>,
     ) -> Self {
@@ -394,7 +394,7 @@ impl SortedProbe<RowKey> {
     pub fn builder_composite(
         plan: Arc<Plan>,
         key_spec: CompositeKeySpec,
-        proj_cols: ColMask,
+        proj_cols: ColumnSelection,
         order_mode: SortedProbeOrderMode,
         scheduler: Arc<IoScheduler>,
     ) -> SortedProbeBuilder<RowKey> {
@@ -413,7 +413,7 @@ impl SortedProbe<RowKey> {
     pub fn open_composite_runs(
         runs: Vec<OrderedRun<RowKey>>,
         key_spec: CompositeKeySpec,
-        proj_cols: ColMask,
+        proj_cols: ColumnSelection,
         order_mode: SortedProbeOrderMode,
         scheduler: Arc<IoScheduler>,
     ) -> Self {
@@ -425,7 +425,7 @@ impl SortedProbe<RowKey> {
     pub fn builder_composite_runs(
         runs: Vec<OrderedRun<RowKey>>,
         key_spec: CompositeKeySpec,
-        proj_cols: ColMask,
+        proj_cols: ColumnSelection,
         order_mode: SortedProbeOrderMode,
         scheduler: Arc<IoScheduler>,
     ) -> SortedProbeBuilder<RowKey> {
@@ -456,7 +456,7 @@ impl SortedProbe<RowKey> {
 }
 
 impl<K: ProbeKey> SortedProbe<K> {
-    /// Creates an in-memory / default-scheduler `SortedProbe` over `plan` on `FieldId(0)`.
+    /// Creates an in-memory / default-scheduler `SortedProbe` over `plan` on `FieldOrdinal(0)`.
     #[must_use]
     pub fn new(plan: Arc<Plan>) -> Self {
         Self::builder_default(plan).start()
@@ -467,8 +467,8 @@ impl<K: ProbeKey> SortedProbe<K> {
     pub fn builder_default(plan: Arc<Plan>) -> SortedProbeBuilder<K> {
         Self::builder(
             plan,
-            FieldId(0),
-            ColMask::all(),
+            FieldOrdinal(0),
+            ColumnSelection::all(),
             SortOrder::ascending_sql(),
             SortedProbeOrderMode::Unordered,
             Arc::new(IoScheduler::new(IoLimits::default(), None)),
@@ -479,8 +479,8 @@ impl<K: ProbeKey> SortedProbe<K> {
     #[must_use]
     pub fn open(
         plan: Arc<Plan>,
-        key_col: FieldId,
-        proj_cols: ColMask,
+        key_col: FieldOrdinal,
+        proj_cols: ColumnSelection,
         order: SortOrder,
         order_mode: SortedProbeOrderMode,
         scheduler: Arc<IoScheduler>,
@@ -492,8 +492,8 @@ impl<K: ProbeKey> SortedProbe<K> {
     #[must_use]
     pub fn builder(
         plan: Arc<Plan>,
-        key_col: FieldId,
-        proj_cols: ColMask,
+        key_col: FieldOrdinal,
+        proj_cols: ColumnSelection,
         order: SortOrder,
         order_mode: SortedProbeOrderMode,
         scheduler: Arc<IoScheduler>,
@@ -512,8 +512,8 @@ impl<K: ProbeKey> SortedProbe<K> {
     #[must_use]
     pub fn open_runs(
         runs: Vec<OrderedRun<K>>,
-        key_col: FieldId,
-        proj_cols: ColMask,
+        key_col: FieldOrdinal,
+        proj_cols: ColumnSelection,
         order: SortOrder,
         order_mode: SortedProbeOrderMode,
         scheduler: Arc<IoScheduler>,
@@ -525,8 +525,8 @@ impl<K: ProbeKey> SortedProbe<K> {
     #[must_use]
     pub fn builder_runs(
         runs: Vec<OrderedRun<K>>,
-        key_col: FieldId,
-        proj_cols: ColMask,
+        key_col: FieldOrdinal,
+        proj_cols: ColumnSelection,
         order: SortOrder,
         order_mode: SortedProbeOrderMode,
         scheduler: Arc<IoScheduler>,
@@ -627,7 +627,7 @@ impl<K: ProbeKey> SortedProbe<K> {
             payload_io_requests: self.payload_io_requests,
             key_runs_probed: self.key_runs_probed,
             duplicate_keys_collapsed: self.keys.duplicates_collapsed(),
-            rows_matched: self.rows_matched,
+            rows_emitted: self.rows_emitted,
         }
     }
 
@@ -795,7 +795,7 @@ impl<K: ProbeKey> SortedProbe<K> {
                         self.finish_wave();
                     }
                     if !batch.is_empty() {
-                        self.rows_matched = self.rows_matched.saturating_add(batch.len() as u64);
+                        self.rows_emitted = self.rows_emitted.saturating_add(batch.len() as u64);
                         return Ok(SortedProbeProgress::Batch(batch));
                     }
                 }

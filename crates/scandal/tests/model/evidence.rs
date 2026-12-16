@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use futures::future::BoxFuture;
 use parking_lot::Mutex;
 use scandal::plan::{
-    BoundExpression, DynamicExpressionSource, EvidenceCost, Expression, IndexEvidence, IoCx, Plan,
-    RowSet, SecondaryIndex, and, col, dynamic_expression, get_item, gt_eq, lit, root,
+    BoundExpression, DynamicExpressionSource, EvidenceCost, Expression, IndexEvidence, IoContext,
+    Plan, RowSet, SecondaryIndex, and, col, dynamic_expression, get_item, gt_eq, lit, root,
 };
 use serde::{Deserialize, Serialize};
 use vortex_array::dtype::DType;
@@ -110,7 +110,7 @@ impl SecondaryIndex for IntegerIndex {
         &'a self,
         predicate: &'a BoundExpression,
         scope: Range<u64>,
-        _io: &'a mut IoCx<'_>,
+        _io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {
         assert_eq!(predicate, &self.predicate);
         Box::pin(async move {

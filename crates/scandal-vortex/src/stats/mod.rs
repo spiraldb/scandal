@@ -20,7 +20,7 @@ use vortex_layout::{LayoutId, LayoutRef};
 use vortex_session::VortexSession;
 
 use scandal::io::{ByteRead, FetchPriority, FormatBatch, ObjectId, ReadBatchBuilder, ReadTarget};
-use scandal::plan::{IoCx, Plan};
+use scandal::plan::{IoContext, Plan};
 
 use crate::registry::{VortexLayoutLowerer, VortexLowerCx};
 
@@ -91,7 +91,7 @@ pub(super) fn decode_flat_stats_handle(
 }
 
 pub(super) fn stage_zone_read_batch<'s>(
-    io: &mut IoCx<'s>,
+    io: &mut IoContext<'s>,
     target: ReadTarget,
     retain: bool,
 ) -> FormatBatch<'s> {
@@ -113,7 +113,7 @@ pub(super) async fn resolve_preloaded_or_fetch_segment(
     preloaded: &FxHashMap<u32, BufferHandle>,
     segment_map: &[SegmentSpec],
     object_id: ObjectId,
-    io: &mut IoCx<'_>,
+    io: &mut IoContext<'_>,
 ) -> VortexResult<Option<BufferHandle>> {
     if let Some(pre) = preloaded.get(&raw_id) {
         return Ok(Some(pre.clone()));

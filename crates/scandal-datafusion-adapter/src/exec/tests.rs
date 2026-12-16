@@ -27,7 +27,7 @@ use object_store::{ObjectStore, ObjectStoreExt};
 use parquet::arrow::ArrowWriter;
 use scandal::io::CoalesceConfig;
 use scandal::kernel::ObjectLatencyProfile;
-use scandal::plan::FieldId;
+use scandal::plan::FieldOrdinal;
 use scandal_tokio::ScanRuntimeBuilder;
 use vortex::functions::expr::is_null;
 use vortex_expr::{get_item, root};
@@ -95,7 +95,7 @@ async fn scan_cardinality_uses_input_columns_and_leaves_residuals_to_datafusion(
     let pushed = scan.clone_with_table_filters(
         vec![PushedPredicate::new(
             is_null(get_item("maybe", root())),
-            vec![FieldId(4)],
+            vec![FieldOrdinal(4)],
         )],
         vec![],
     );
@@ -257,7 +257,7 @@ async fn static_and_live_filters_share_the_lazy_directory_budget()
     let exec = (plan.as_ref() as &dyn Any)
         .downcast_ref::<ScandalExec>()
         .ok_or("expected ScandalExec")?;
-    let ranked = exec.clone_with_zone_sort_order(FieldId(0), SortOptions::default());
+    let ranked = exec.clone_with_zone_sort_order(FieldOrdinal(0), SortOptions::default());
     assert!(ranked.zone_sort_order().is_some());
     // An unavailable region could hold the winner. Even a best-first scan
     // must report the failure instead of returning a successful subset.
@@ -343,8 +343,8 @@ async fn lazy_reductions_keep_dynamic_and_static_filters_in_partial_zones()
     let grouped = ScandalGroupByExec::new(
         source,
         get_item("id", root()),
-        Some(FieldId(0)),
-        Arc::from([FieldId(0)]),
+        Some(FieldOrdinal(0)),
+        Arc::from([FieldOrdinal(0)]),
         vec![ScandalAggExpr::CountStar],
         Arc::new(Schema::new(vec![
             Field::new("id", DataType::Int64, false),
@@ -405,7 +405,7 @@ async fn metadata_aggregate_merges_partials_across_physical_types()
         Arc::new(exec.clone_with_table_filters(vec![], vec![])),
         AggregateMode::Single,
         vec![ScandalAggExpr::Min {
-            col: FieldId(0),
+            col: FieldOrdinal(0),
             data_type: DataType::Int64,
         }],
         Arc::new(Schema::new(vec![Field::new("min", DataType::Int64, true)])),

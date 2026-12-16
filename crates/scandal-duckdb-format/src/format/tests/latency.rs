@@ -9,7 +9,7 @@ use scandal::host::{HostIoDriver, MemoryObjectDriver};
 use scandal::io::{
     ByteRead, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, PhysicalReadResult,
 };
-use scandal::plan::{IoCx, LazyNode, Plan, bound};
+use scandal::plan::{IoContext, LazyNode, Plan, bound};
 use vortex_error::{VortexResult, vortex_err};
 
 use super::demand::wide_image;
@@ -59,7 +59,7 @@ fn compare(delay: Duration) -> VortexResult<()> {
             .ok_or_else(|| vortex_err!("missing object"))?;
         let scope = f.scheduler.scope();
         let mut session = scope.session();
-        let mut io = IoCx::new(&scope, &mut session);
+        let mut io = IoContext::new(&scope, &mut session);
         let start = Instant::now();
         let file = if serial {
             // A single-table database makes directory scope identical.
@@ -152,7 +152,7 @@ fn compare(delay: Duration) -> VortexResult<()> {
             f.driver.insert(object, separate.clone());
             let scope = f.scheduler.scope();
             let mut session = scope.session();
-            let mut io = IoCx::new(&scope, &mut session);
+            let mut io = IoContext::new(&scope, &mut session);
             let mut pending = std::pin::pin!(DuckDbFile::open(&spec, "t", &mut io));
             let mut cx = Context::from_waker(Waker::noop());
             assert!(pending.as_mut().poll(&mut cx).is_pending());
@@ -216,7 +216,7 @@ fn compare(delay: Duration) -> VortexResult<()> {
             assert_eq!(f.open("t").is_ok(), block == optional);
             let scope = f.scheduler.scope();
             let mut session = scope.session();
-            let mut io = IoCx::new(&scope, &mut session);
+            let mut io = IoContext::new(&scope, &mut session);
             let whole =
                 DuckDbOpenOptions::lazy_row_groups().with_small_file_single_get_limit(u64::MAX);
             let opened = f.block_on(DuckDbDatabase::open_catalog(
@@ -245,7 +245,7 @@ fn large_registry_leaves_unrelated_tables_unread() -> VortexResult<()> {
     let block = db.catalog().header.active_db.block_alloc_size;
     let scope = f.scheduler.scope();
     let mut session = scope.session();
-    let io = IoCx::new(&scope, &mut session);
+    let io = IoContext::new(&scope, &mut session);
     assert!(!io.admit_directory_batch(db.metadata_store().len(), block));
     let serial = remote(bytes, false, false, Duration::ZERO);
     let _ = serial.open("tiny")?;
@@ -262,7 +262,7 @@ fn tail_failure_and_late_completion_do_not_own_catalog_progress() -> VortexResul
         let f = super::discovery::source(bytes.clone(), true, None);
         let scope = f.scheduler.scope();
         let mut session = scope.session();
-        let mut io = IoCx::new(&scope, &mut session);
+        let mut io = IoContext::new(&scope, &mut session);
         let opening = DuckDbDatabase::open_with_options(f.object, options, &mut io);
         let mut tail = None;
         for (read, ack) in f.scheduler.issue_reads(None, 4) {

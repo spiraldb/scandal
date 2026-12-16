@@ -12,7 +12,7 @@ use super::projections::{AggregateProjection, ProjectionLayout};
 use crate::compile::ScanMasks;
 use crate::compile::program::PartialMergeStrategy;
 use crate::kernel::zone_set::ZoneSet;
-use crate::plan::{AggRequest, ColMask, Plan, RowSet, RowSpan};
+use crate::plan::{AggRequest, ColumnSelection, Plan, RowSet, RowSpan};
 
 /// The ordinary case has no overrides. Inside a split demand, None inherits
 /// the current selection. An empty set means a whole-slot answer, which
@@ -99,7 +99,7 @@ pub(crate) struct AggregateInputs {
     pub(in crate::scan) partials: Vec<Vec<Scalar>>,
     pub(in crate::scan) remaining: Vec<RowSet>,
     pub(in crate::scan) projections: Vec<AggregateProjection>,
-    pub(in crate::scan) columns: ColMask,
+    pub(in crate::scan) columns: ColumnSelection,
 }
 
 impl AggregateInputs {
@@ -112,7 +112,7 @@ impl AggregateInputs {
             partials: vec![Vec::new(); slot_count],
             remaining: (0..slot_count).map(|i| demand.rows(i, active)).collect(),
             projections: Vec::new(),
-            columns: ColMask::from_indices(Vec::new()),
+            columns: ColumnSelection::from_indices(Vec::new()),
         }
     }
 
@@ -221,7 +221,7 @@ impl AggregateInputs {
         requests: &[AggRequest],
         plan: &Plan,
         active: &RowSet,
-        shared_batch: impl FnOnce(&ColMask) -> bool,
+        shared_batch: impl FnOnce(&ColumnSelection) -> bool,
     ) -> Box<Self> {
         let dtype = plan.dtype();
         self.columns = ScanMasks::aggregate_columns(

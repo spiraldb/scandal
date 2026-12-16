@@ -21,8 +21,8 @@ use crate::io::{
 use crate::kernel::SortOrder;
 use crate::operator::{ComputeResult, ComputeWork};
 use crate::plan::{
-    AsyncLeafNode, ColMask, DecodeCx, FieldId, FieldMask, FieldSource, IoCx, LeafNode, ListMapping,
-    Plan, ReadBuffers, RowSet,
+    AsyncLeafNode, ColumnSelection, DecodeContext, FieldMask, FieldOrdinal, FieldSource, IoContext,
+    LeafNode, ListMapping, Plan, ReadBuffers, RowSet,
 };
 use crate::probe::{
     KeySchema, MatchMode, RandomProbe, RandomProbeProgress, RandomProbeWave, SortedProbe,
@@ -48,7 +48,7 @@ impl AsyncLeafNode for Offsets {
         &'a self,
         rows: &'a RowSet,
         _: &'a [FieldMask],
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<ArrayRef>> {
         Box::pin(async move {
             assert_eq!(rows.to_runs_vec(), RowSet::from_range(1..3).to_runs_vec());
@@ -89,7 +89,7 @@ impl LeafNode for Elements {
         &self,
         rows: &RowSet,
         bufs: &ReadBuffers,
-        _: &mut DecodeCx<'_>,
+        _: &mut DecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         assert!(bufs.get(&self.0).is_some());
         Ok(
@@ -200,10 +200,10 @@ fn point_wave_resumes_mapping_before_fetching_only_selected_elements() -> Vortex
         let io = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
         let mut probe = RandomProbe::builder(
             layout(&io),
-            ColMask::from_indices(vec![FieldId(1)]),
+            ColumnSelection::from_indices(vec![FieldOrdinal(1)]),
             io.clone(),
         )
-        .with_key_schema(KeySchema::single(FieldId(0)))
+        .with_key_schema(KeySchema::single(FieldOrdinal(0)))
         .start();
         probe.push_input(wave)?;
         probe.finish_input();
@@ -259,8 +259,8 @@ fn semi_and_anti_probe_stage_only_surviving_list_positions() -> VortexResult<()>
         let io = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
         let mut probe = SortedProbe::builder(
             layout(&io),
-            FieldId(0),
-            ColMask::from_indices(vec![FieldId(1)]),
+            FieldOrdinal(0),
+            ColumnSelection::from_indices(vec![FieldOrdinal(1)]),
             SortOrder::ascending_sql(),
             SortedProbeOrderMode::Unordered,
             io.clone(),
@@ -308,7 +308,7 @@ impl AsyncLeafNode for AsyncLeafFailure {
         &'a self,
         _: &'a RowSet,
         _: &'a [FieldMask],
-        _: &'a mut IoCx<'_>,
+        _: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<ArrayRef>> {
         let mut pending = self.yield_once;
         Box::pin(poll_fn(move |cx| {
@@ -341,7 +341,7 @@ fn async_leaf_wake_and_error_do_not_wait_for_ordinary_reads() -> VortexResult<()
             )))),
             Arc::new(Plan::AsyncLeaf(Arc::new(AsyncLeafFailure { yield_once }))),
         );
-        let mut probe = RandomProbe::open(plan, ColMask::all(), io.clone());
+        let mut probe = RandomProbe::open(plan, ColumnSelection::all(), io.clone());
         probe.push_input(RandomProbeWave::from_global_row_ids([0]))?;
         probe.finish_input();
         if yield_once {
@@ -388,7 +388,7 @@ impl LeafNode for Offsets {
         &self,
         _: &RowSet,
         bufs: &ReadBuffers,
-        _: &mut DecodeCx<'_>,
+        _: &mut DecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         assert!(bufs.get(&self.0).is_some());
         Ok(PrimitiveArray::from_iter([4_u64, 6]).into_array())
@@ -409,7 +409,7 @@ impl AsyncLeafNode for DelayedSibling {
         &'a self,
         _: &'a RowSet,
         _: &'a [FieldMask],
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<ArrayRef>> {
         Box::pin(async move {
             io.fetch([self.0]).await?;
@@ -477,7 +477,7 @@ fn elements_before_sibling(async_leaf: bool) -> VortexResult<()> {
             payload,
         }),
     });
-    let mut probe = RandomProbe::open(plan, ColMask::all(), io.clone());
+    let mut probe = RandomProbe::open(plan, ColumnSelection::all(), io.clone());
     probe.push_input(RandomProbeWave::from_global_row_ids([1]))?;
     let RandomProbeProgress::Blocked(wait) = probe.step_inline()? else {
         panic!("expected offsets and sibling")
@@ -557,8 +557,8 @@ fn anti_probe_does_not_emit_unverified_rows_after_key_failure() -> VortexResult<
     })));
     let mut probe = SortedProbe::builder(
         one_row(key, leaf(&[42])),
-        FieldId(0),
-        ColMask::from_indices(vec![FieldId(1)]),
+        FieldOrdinal(0),
+        ColumnSelection::from_indices(vec![FieldOrdinal(1)]),
         SortOrder::ascending_sql(),
         SortedProbeOrderMode::Unordered,
         Arc::new(IoScheduler::new(IoLimits::unlimited(), None)),
@@ -593,7 +593,7 @@ fn point_read_error_releases_pending_sibling_before_drop() -> VortexResult<()> {
         ))))
     };
     let plan = one_row(flat(valid), flat(ObjectId(999)));
-    let mut probe = RandomProbe::open(plan, ColMask::all(), io.clone());
+    let mut probe = RandomProbe::open(plan, ColumnSelection::all(), io.clone());
     probe.push_input(RandomProbeWave::from_global_row_ids([0]))?;
     probe.finish_input();
     assert!(probe.step_inline().is_err());

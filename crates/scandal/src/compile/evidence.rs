@@ -44,7 +44,7 @@ use vortex_functions::like::Like;
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
-use crate::plan::{DynamicExprUpdates, IoCx, ZoneBounds, ZoneSource};
+use crate::plan::{DynamicExprUpdates, IoContext, ZoneBounds, ZoneSource};
 
 pub(crate) static PRUNE_SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
     let session = VortexSession::empty()
@@ -518,7 +518,7 @@ impl EvidenceEvaluator {
         proof: &'a CompiledProof,
         evidence: &'a dyn ZoneSource,
         bounds: &'a ZoneBounds,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
         ctx: &'a mut ExecutionCtx,
     ) -> BoxFuture<'a, VortexResult<Mask>> {
         Box::pin(async move {
@@ -558,7 +558,7 @@ impl EvidenceEvaluator {
         proof: &CompiledProof,
         evidence: &dyn ZoneSource,
         bounds: &ZoneBounds,
-        io: &mut IoCx<'_>,
+        io: &mut IoContext<'_>,
         ctx: &mut ExecutionCtx,
     ) -> Option<VortexResult<Mask>> {
         ProofBatch::new(evidence, bounds, false).eval_now(proof, io, ctx)
@@ -571,7 +571,7 @@ impl EvidenceEvaluator {
         proof: &'a BoundExpression,
         evidence: &'a dyn ZoneSource,
         bounds: &'a ZoneBounds,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
         ctx: &'a mut ExecutionCtx,
     ) -> BoxFuture<'a, VortexResult<Mask>> {
         Box::pin(async move {
@@ -591,7 +591,7 @@ impl EvidenceEvaluator {
         proof: &'a BoundExpression,
         evidence: &'a dyn ZoneSource,
         bounds: &'a ZoneBounds,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
         ctx: &'a mut ExecutionCtx,
     ) -> BoxFuture<'a, VortexResult<Mask>> {
         Box::pin(async move {
@@ -611,7 +611,7 @@ impl EvidenceEvaluator {
         proof: &BoundExpression,
         evidence: &dyn ZoneSource,
         bounds: &ZoneBounds,
-        io: &mut IoCx<'_>,
+        io: &mut IoContext<'_>,
         ctx: &mut ExecutionCtx,
     ) -> Option<VortexResult<Mask>> {
         let waker = Waker::noop();

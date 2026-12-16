@@ -377,16 +377,17 @@ impl ExecutionInputs {
             );
             Ok(end)
         };
-        let delivery_row_ends: Vec<u64> = if self.traversal.order_mode == ScanOrder::Reverse {
-            physical_row_counts
-                .rev()
-                .map(&mut add)
-                .collect::<VortexResult<_>>()?
-        } else {
-            physical_row_counts
-                .map(&mut add)
-                .collect::<VortexResult<_>>()?
-        };
+        let delivery_row_ends: Vec<u64> =
+            if self.traversal.order_mode == ScanOrder::ReverseRowOrdered {
+                physical_row_counts
+                    .rev()
+                    .map(&mut add)
+                    .collect::<VortexResult<_>>()?
+            } else {
+                physical_row_counts
+                    .map(&mut add)
+                    .collect::<VortexResult<_>>()?
+            };
         vortex_ensure!(
             end == total,
             "output segments cover {end} physical rows, expected {total}"
@@ -474,10 +475,11 @@ impl OutputControl {
                 segments: delivery_row_ends.map(|delivery_row_ends| {
                     Arc::new(OutputSegmentBuffer::new(
                         delivery_row_ends,
-                        order_mode == ScanOrder::Reverse,
+                        order_mode == ScanOrder::ReverseRowOrdered,
                     ))
                 }),
-                reverse_row_count: (order_mode == ScanOrder::Reverse).then_some(total_rows),
+                reverse_row_count: (order_mode == ScanOrder::ReverseRowOrdered)
+                    .then_some(total_rows),
             }
         } else {
             match requested_limit {

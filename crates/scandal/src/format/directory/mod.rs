@@ -15,7 +15,7 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use super::{DirectorySnapshot, ExpansionRequest, FileFormat, PlanPart};
 use crate::io::ObjectSpec;
 use crate::plan::{
-    ExpansionScope, IoCx, LazyNode, MetadataSource, PartitionSequence, Plan, SchemaProjection,
+    ExpansionScope, IoContext, LazyNode, MetadataSource, PartitionSequence, Plan, SchemaProjection,
 };
 
 /// Keeps the files a directory opens while the scan runs, so the host can hand them to later
@@ -187,7 +187,7 @@ impl UnopenedFile {
     async fn load_metadata(
         &self,
         sink: Option<&dyn FileMetadataSink>,
-        io: &mut IoCx<'_>,
+        io: &mut IoContext<'_>,
     ) -> VortexResult<Arc<dyn LazyNode>> {
         let descriptor;
         let (object, format) = match &self.source {
@@ -218,7 +218,7 @@ impl UnopenedFile {
     async fn open_and_expand(
         &self,
         request: &ExpansionRequest,
-        io: &mut IoCx<'_>,
+        io: &mut IoContext<'_>,
     ) -> VortexResult<(Arc<Plan>, Option<u64>)> {
         let file = self
             .load_metadata(request.file_metadata_sink.as_deref(), io)
@@ -237,7 +237,10 @@ impl UnopenedFile {
 }
 
 impl MetadataSource for UnopenedFile {
-    fn load<'a>(&'a self, io: &'a mut IoCx<'_>) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>> {
+    fn load<'a>(
+        &'a self,
+        io: &'a mut IoContext<'_>,
+    ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>> {
         self.load_metadata(io.file_metadata_sink.map(Arc::as_ref), io)
             .boxed()
     }
@@ -266,7 +269,7 @@ impl LazyNode for UnopenedFile {
     fn expand<'a>(
         &'a self,
         request: &'a ExpansionRequest,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         async move { Ok(self.open_and_expand(request, io).await?.0) }.boxed()
     }
@@ -274,7 +277,7 @@ impl LazyNode for UnopenedFile {
     fn expand_parts<'a>(
         &'a self,
         request: &'a ExpansionRequest,
-        io: &'a mut IoCx<'_>,
+        io: &'a mut IoContext<'_>,
     ) -> Option<BoxFuture<'a, VortexResult<Vec<PlanPart>>>> {
         Some(
             async move {
