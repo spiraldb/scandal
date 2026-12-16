@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="description" content="Compare ScanDAL with native Parquet and Vortex v1 across local NVMe, public S3 and simulated storage. Inspect query times, scaling and physical reads.">
+<title>Benchmarks · ScanDAL</title>
+<link rel="icon" href="explainer/assets/favicon.svg">
+<script src="explainer/appearance.js"></script>
+<link rel="stylesheet" href="explainer/styles.css">
+<link rel="stylesheet" href="site.css">
+</head>
+<body data-site="benchmarks">
+<a class="skip-link" href="#main">Skip to content</a>
+<div id="sp-topbar"></div>
+<noscript><nav><a href="index.html">Overview</a> · <a href="benchmarks.html">Benchmarks</a> · <a href="docs.html">Documentation</a> · <a href="explainer/index.html">The Book</a></nav></noscript>
+<div class="layout">
+<main id="main">
+<h1>Benchmarks</h1>
+<p>What changes when you swap the reader under a query engine? Each comparison keeps the engine, SQL and input files fixed. We measure the whole query, including planning, so the results also reflect how the engine uses ScanDAL.</p>
+
+<h2 id="taxi">Local files and S3</h2>
+<p>We counted trips and summed tips for November 2023 in New York. The <a href="docs.html#start">result checks</a> show how many trips the filter keeps. The last query can stop as soon as it finds 1,024 trips with a two-dollar tip.</p>
+<figure class="comparison" data-taxi>
+  <noscript><a href="results.md#taxi">Taxi timings</a></noscript>
+</figure>
+<p class="note" data-source="taxi"></p>
+<p>Each chart has its own time scale. Compare readers within an engine because caches and network paths can differ.</p>
+<details>
+  <summary>SQL and validation</summary>
+  <pre><code>-- Full scan
+SELECT COUNT(*), SUM(CAST(floor(tip_amount * 100) AS BIGINT))
+FROM taxi;
+
+-- Filtered scan
+SELECT COUNT(*), SUM(CAST(floor(tip_amount * 100) AS BIGINT))
+FROM taxi
+WHERE trip_distance &gt;= 5
+  AND fare_amount BETWEEN 20 AND 100
+  AND tip_amount &gt; 0;
+
+-- Early stop
+SELECT COUNT(*), SUM(CAST(floor(tip_amount * 100) AS BIGINT))
+FROM (SELECT tip_amount FROM taxi
+      WHERE tip_amount = 2 LIMIT 1024) AS matched;</code></pre>
+  <p>Each run checks both the count and the sum in cents. Matching tips in the last query are identical, so workers can return any 1,024 matches. The timer stops after the aggregate finishes.</p>
+</details>
+<p>Keeping fewer rows can cost more. The filtered query also reads distance and fare, and the matching tips can be spread across many pages. The <a href="explainer/materialization.html">late materialization chapter</a> lets you change the distribution of matches.</p>
+<div class="links"><a href="results.md#taxi">All taxi results</a><a href="docs.html#reproduce">Run these queries →</a></div>
+
+<h2 id="local">TPC-H and ClickBench</h2>
+<p>The SQL suites cover all 22 TPC-H queries at SF1 and nine ClickBench queries on 10 million synthetic rows. Each query has equal weight in the geometric mean.</p>
+<p class="note" data-source="sql"></p>
+<p>We divide ScanDAL’s warm median time by the baseline median. <strong>Below 1 favors ScanDAL.</strong> Bars show the logarithmic distance from equal time.</p>
+<figure class="comparison" data-sql>
+  <noscript><a href="results.md#local-sql">SQL timings</a></noscript>
+</figure>
+<div class="links"><a href="results.md#local-sql">All SQL timings</a><a href="explainer/plan.html#fig-zone-strip">Explore Q6 →</a></div>
+
+<h2 id="storage">Simulated storage</h2>
+<p>Three DataFusion queries illustrate different ways to spend time waiting for data. We show the counters from the execution with the median elapsed time. Peak counts concurrent requests including HEADs.</p>
+<p class="note" data-source="storage"></p>
+<noscript><a href="results.md#simulated-storage">Storage counters and timings</a></noscript>
+<h3>Ordered limit · ClickBench Q24</h3>
+<p>Find the first ten events by time and watch ID with a nonempty search phrase. A useful ordering can let the scan <a href="explainer/patterns.html#topk">rule out whole regions</a>.</p>
+<figure data-storage="CB-Q24"></figure>
+<h3>Filtered sum · TPC-H Q6</h3>
+<p>Sum discounted sales for qualifying shipments. <a href="explainer/io.html#coalesce">Combining nearby reads</a> trades extra bytes for fewer round trips.</p>
+<figure data-storage="Q6"></figure>
+<h3>Parallel aggregation · ClickBench Q2</h3>
+<p>Compute a sum, count and average over every row. The <a href="explainer/evidence.html#measured-overlap">history of this query</a> explains how a rule about arithmetic once forced those requests to run one at a time.</p>
+<figure data-storage="CB-Q2"></figure>
+<h2 id="probes">Point lookups</h2>
+<p>What if the caller already knows the row IDs? A separate experiment requested batches of 1,000 row IDs from six million rows. Most requests revisited a small set of blocks. Bursts of lookups in cold blocks put pressure on the cache. Compare ScanDAL with and without its S3-FIFO cache.</p>
+<p class="note" data-source="probes"></p>
+<table>
+  <thead><tr><th>Format</th><th>Median batch time</th><th>Cache hit rate</th><th>Speedup vs uncached</th></tr></thead>
+  <tbody data-probes></tbody>
+</table>
+<noscript><a href="results.md#random-probes">Point lookup timings</a></noscript>
+
+<h2 id="merge">Merging sorted runs</h2>
+<p>When merging eight sorted inputs, how many keys should the reader fetch at once? We kept all 1,048,576 rows and varied the maximum page size per input.</p>
+<p class="note" data-source="merge"></p>
+<table>
+  <thead><tr><th>Storage</th><th>Rows per page</th><th>First batch (ms)</th><th>Total (ms)</th><th>GETs</th></tr></thead>
+  <tbody data-merge></tbody>
+</table>
+<noscript><a href="results.md#merge-with-all-rows-retained">Merge timings</a></noscript>
+<p>Each new page can depend on the last key in the previous page, so extra requests can add whole rounds of latency. The <a href="explainer/patterns.html#merge">merge walkthrough</a> shows how overlapping keys affect the work. Timings exclude copying zones passed by reference and writing the output file.</p>
+
+<h2 id="scaling">Worker scaling</h2>
+<p>We repeated the ClickBench Q2 aggregate on local files in a separate worker sweep. A reader that scales well can still finish second if its single-worker cost is high.</p>
+<p class="note" data-source="scaling"></p>
+<figure class="comparison" data-scaling>
+  <noscript><a href="results.md#clickbench-q2-worker-scaling">Scaling results</a></noscript>
+</figure>
+<div class="links"><a href="explainer/parallel.html#scale">Understanding scaling efficiency →</a></div>
+
+<h2 id="method">Method and sources</h2>
+<p>Each section identifies its own run. Machines, storage conditions and revisions vary across sections. Small timing differences can be noise.</p>
+<dl class="topics">
+  <dt>Readers</dt><dd>DataFusion 56 and DuckDB 2.0 each use their native Parquet reader and upstream Vortex v1 as baselines. The SQL comparisons use ScanDAL with optimizer rules enabled. DataFusion’s native Parquet filter pushdown is on.</dd>
+  <dt>Timing</dt><dd>Registration happens before timing. DataFusion runs through stream exhaustion and DuckDB through materialization. Local SQL variants run in a fixed order after warmup. Taxi runs rotate the first reader and discard round one.</dd>
+  <dt>Correctness</dt><dd>SQL results are checked against the native Parquet warmup, with exact decimals and tolerances for floating point. These are development workloads, outside official benchmark certification.</dd>
+  <dt>Sources</dt><dd><a href="results.md">Selected measurements and sample sources</a> · <a href="BENCHMARKS.md">Historical studies</a></dd>
+</dl>
+<div class="links"><a href="docs.html#reproduce">Reproduce the experiments →</a><a href="explainer/evidence.html">Measuring a scan engine →</a></div>
+</main>
+<nav class="contents" aria-label="On this page"></nav>
+</div>
+<script src="explainer/shell.js"></script>
+<script src="site.js"></script>
+<script src="results.js"></script>
+<script src="benchmarks.js"></script>
+</body>
+</html>

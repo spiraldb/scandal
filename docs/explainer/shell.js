@@ -181,11 +181,11 @@
     if (!host) return;
     var cur = current(), page = chapter(cur);
     var bar = h("div", { "class": "topbar" });
-    var brand = h("a", { "class": "topbar-brand", href: "index.html", "aria-label": BRAND + " preface" }, GLYPH + "<span>" + BRAND + "</span>");
-    if (cur === "index") brand.setAttribute("aria-current", "page");
+    var brand = h("a", { "class": "topbar-brand", href: "../index.html", "aria-label": BRAND + " overview" }, GLYPH + "<span>" + BRAND + "</span>");
     bar.appendChild(brand);
-    if (page && cur !== "index") {
-      bar.appendChild(h("span", { "class": "reading-title" }, (page.n ? String(page.n).padStart(2, "0") + " · " : "") + esc(page.title)));
+    if (page) {
+      var title = page.n ? String(page.n).padStart(2, "0") + " · " + page.title : cur === "index" ? "The Book" : page.title;
+      bar.appendChild(h("span", { "class": "reading-title" }, esc(title)));
     }
     chapterPicker(bar, cur);
     bar.appendChild(appearanceControl());
@@ -424,6 +424,7 @@
     "io.html#io-who": "hosts.html#who-saves"
 };
   function init() {
+    if (document.body.dataset.site) return;
     var target = moved[current() + ".html" + location.hash];
     if (target) { location.replace(target); return; }
     renderTopbar();
@@ -471,6 +472,8 @@
   window.SCANDAL_SHELL = {
     CHAPTERS: CHAPTERS,
     BRAND: BRAND,
+    glyph: GLYPH,
+    appearanceControl: appearanceControl,
     chapter: chapter,
     num: num,
     label: label,

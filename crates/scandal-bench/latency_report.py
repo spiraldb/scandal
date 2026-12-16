@@ -44,6 +44,23 @@ def read_samples(stream, rounds):
     return groups
 
 
+def checked_samples(stream, workers, rounds, store="NVMe"):
+    """Require matching dataset and worker settings for each measured suite."""
+    settings = f"SF=1.0, cb_rows=10000000, backend={store}, partitions={workers}, iters={rounds}"
+    headers = []
+    for line in stream:
+        if line.startswith("=== ") and " Suite (" in line:
+            if settings not in line:
+                raise ValueError(f"inconsistent DataFusion settings in {line}")
+            headers.append(line.split()[1])
+    stream.seek(0)
+    groups = read_samples(stream, rounds)
+    expected = {"ClickBench" if q.startswith("CB-") else "TPC-H" for _, q in groups}
+    if sorted(headers) != sorted(expected) or {s for s, _ in groups} != {store}:
+        raise ValueError(f"expected one {store} DataFusion header per measured suite")
+    return groups
+
+
 def render(groups):
     print("Median warm final time in milliseconds. Ratios divide Scandal by the corresponding native median. Smaller is better.\n")
     print("| Store | Query | Native PQ | Scandal PQ | PQ + rules | Vortex | Scandal VX | VX + rules | PQ ratio with rules | VX ratio with rules |")

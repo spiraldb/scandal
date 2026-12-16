@@ -19,7 +19,7 @@
   // and third survive the date filter, q6.rg.kept). Column 0 carries the
   // date filter; columns 0, 3 and 5 are projected. Column chunks have different byte sizes and
   // different page counts, so page boundaries do not line up across columns.
-  Fig.mount("fig-parquet-read", function (ctx) {
+  if (document.getElementById("fig-parquet-read")) Fig.mount("fig-parquet-read", function (ctx) {
     var RG = 7, COLS = 8, MiB = 1048576;
     var colSize = [1.0, 0.55, 1.35, 0.8, 1.2, 0.7, 1.6, 0.9];      // relative chunk widths
     var colPages = [4, 3, 5, 4, 3, 4, 5, 3];                         // pages per chunk
@@ -163,7 +163,7 @@
   // workers claim the head of each run; a join's runtime filter then rules out zones 10-15 and 28-31.
   // Queued zones it rules out are dropped and never requested, so the planned reads over them shrink;
   // the two reads already in flight complete unchanged (bytes already read are not recalled).
-  Fig.mount("fig-runtime-chain", function (ctx) {
+  if (document.getElementById("fig-runtime-chain")) Fig.mount("fig-runtime-chain", function (ctx) {
     var N = 40;
     var KEPT = function (i) { return (i >= 6 && i <= 17) || (i >= 22 && i <= 33); };
     var FILTERED = function (i) { return (i >= 10 && i <= 15) || (i >= 28 && i <= 31); };

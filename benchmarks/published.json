@@ -1,0 +1,8 @@
+{
+  "sql": "xeon-sql",
+  "taxi": "m5-taxi",
+  "scaling": "m5-scaling",
+  "storage": "m5-storage",
+  "probes": "legacy-probes",
+  "merge": "legacy-merge"
+}

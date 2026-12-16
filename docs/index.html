@@ -1,10 +1,77 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>ScanDAL</title>
-<meta http-equiv="refresh" content="0; url=explainer/">
-<link rel="canonical" href="explainer/">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="description" content="A shared scan engine for DataFusion and DuckDB. Explore Parquet and Vortex benchmarks, integration guides and the interactive book.">
+<title>ScanDAL · A scan engine for columnar data</title>
+<link rel="icon" href="explainer/assets/favicon.svg">
+<script src="explainer/appearance.js"></script>
+<link rel="stylesheet" href="explainer/styles.css">
+<link rel="stylesheet" href="site.css">
 </head>
-<body><p><a href="explainer/">ScanDAL explainer</a></p></body>
+<body data-site="index">
+<a class="skip-link" href="#main">Skip to content</a>
+<div id="sp-topbar"></div>
+<noscript><nav><a href="index.html">Overview</a> · <a href="benchmarks.html">Benchmarks</a> · <a href="docs.html">Documentation</a> · <a href="explainer/index.html">The Book</a></nav></noscript>
+<div class="layout">
+<main id="main">
+<header class="intro">
+  <div>
+    <h1>ScanDAL</h1>
+    <p class="lead">A scan engine for columnar data.</p>
+    <p>ScanDAL lets DataFusion and DuckDB share the same planner for reading Parquet and Vortex files. It decides which data to read, what to compute and when to stop.</p>
+    <div class="links"><a class="primary" href="docs.html">Get started</a><a href="explainer/index.html">Read the book</a></div>
+  </div>
+  <div class="layers" aria-hidden="true"></div>
+</header>
+
+<h2 id="benchmarks">Benchmarks</h2>
+<p>We ran three queries on New York taxi trips from November 2023 using local files and the same files in Amazon S3.</p>
+<figure class="comparison" data-taxi>
+  <noscript>See the <a href="results.md#taxi">full taxi results</a> for local and remote timings.</noscript>
+</figure>
+<p class="note"><span data-source="taxi"></span>. Each chart has its own time scale. <a href="benchmarks.html#method">How we measured</a></p>
+<div class="links"><a href="benchmarks.html">Explore all benchmarks →</a><a href="benchmarks.html#local">TPC-H and ClickBench →</a></div>
+
+<h2 id="architecture">How it works</h2>
+<p>A query engine knows which rows it needs. A file format knows where those rows live. A scan engine brings the two together. Each engine supplies one adapter and each format describes its layout once.</p>
+<figure class="fig" id="fig-mxn" data-h="350" data-h-sm="560" data-illustrative>
+  <div class="fig-stage" role="group" aria-label="Reader integrations for four example formats and six query engines"></div>
+  <div class="fig-readout" aria-live="polite"></div>
+  <figcaption><span class="fig-num">Architecture</span>Select an engine or format to trace its connections. The diagram illustrates possible integrations.</figcaption>
+</figure>
+<dl class="topics">
+  <dt><a href="explainer/execution.html">Incremental planning</a></dt>
+  <dd>A file’s statistics can rule out entire row groups. The planner revisits the remaining work as it discovers more of the layout.</dd>
+  <dt><a href="explainer/vortex.html">Compressed execution</a></dt>
+  <dd>If a million rows share a dictionary of a hundred cities, the scan can evaluate a filter on the hundred names and reuse the answers.</dd>
+  <dt><a href="explainer/hosts.html">Sans-IO execution</a></dt>
+  <dd>ScanDAL requests reads and computation. The host supplies memory, schedules work and reports completions.</dd>
+</dl>
+
+<h2 id="integrations">Integrations</h2>
+<p>ScanDAL is an experimental rebuild of the Vortex scan engine. This repository hosts the prototype while we work toward integration into Vortex.</p>
+<dl class="topics">
+  <dt><a href="docs.html#datafusion">DataFusion</a></dt><dd>Register Parquet and Vortex tables and opt into optimizer rules for pushdown.</dd>
+  <dt><a href="docs.html#duckdb">DuckDB</a></dt><dd>Compare native Parquet and Vortex v1 with ScanDAL in the DuckDB harness.</dd>
+  <dt><a href="docs.html#extend">Other engines and formats</a></dt><dd>Implement a host or expose a new layout. Iceberg and DuckDB storage support is experimental.</dd>
+</dl>
+
+<h2 id="book">The Book</h2>
+<p>What makes a scan fast? Follow a query from its first predicate to its final batch in 22 illustrated chapters. Try changing the <a href="explainer/materialization.html">distribution of matching rows</a> or the <a href="explainer/evidence.html#fig-bench-explorer">number of concurrent reads</a> to see when an optimization pays off.</p>
+<div class="links"><a href="explainer/why.html">Start with chapter 1 →</a><a href="explainer/index.html#chapters">Browse chapters →</a></div>
+</main>
+<nav class="contents" aria-label="On this page"></nav>
+</div>
+<script src="explainer/shell.js"></script>
+<script src="site.js"></script>
+<script src="results.js"></script>
+<script src="benchmarks.js"></script>
+<script src="explainer/data.js"></script>
+<script src="explainer/fig.js"></script>
+<script src="explainer/figs/why.js"></script>
+<script src="explainer/figs/index.js"></script>
+</body>
 </html>

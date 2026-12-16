@@ -8,13 +8,14 @@ from math import isfinite
 from pathlib import Path
 from statistics import geometric_mean, median
 
-from latency_report import read_samples
+from latency_report import checked_samples
 
 DF = ("df-parquet", "scandal-df-pq+opt", "vortex-datafusion", "scandal-df-vx+opt")
 DUCK = ("duckdb-pq", "scandal-pq+opt", "vortex-v1", "scandal-vx+opt")
+DUCK_CURRENT = ("duckdb-pq", "scandal-pq", "vortex-v1", "scandal-vx")
 
 
-def duck_medians(stream, rounds, threads):
+def duck_medians(stream, rounds, threads, *, current=False):
     groups = defaultdict(dict)
     expected = 0
     for line in stream:
@@ -35,8 +36,13 @@ def duck_medians(stream, rounds, threads):
         groups[query][engine] = median(values)
     if not groups or len(groups) != expected:
         raise ValueError(f"expected {expected} DuckDB queries, found {len(groups)}")
+    # DuckDB now registers the optimizer extension by default. Older runs
+    # measured both modes and explicitly suffixed the optimized variant.
+    expected_readers = {*DUCK, "scandal-pq", "scandal-vx"}
+    if current:
+        expected_readers = set(DUCK_CURRENT)
     for query, engines in groups.items():
-        if set(engines) != {*DUCK, "scandal-pq", "scandal-vx"}:
+        if set(engines) != expected_readers:
             raise ValueError(f"incomplete DuckDB group {query}")
     return groups
 
@@ -59,29 +65,18 @@ def duck_summary(groups):
             print(f"- {suite} {fmt} geometric mean {geometric_mean(ratios):.3f} ({losses}/{len(results)} slower)")
 
 
-def load(args, threads):
+def load(args, threads, *, current=False):
     results = {}
     for n in threads:
         with (args.directory / f"df-scale-{n}.txt").open() as stream:
-            suites = set()
-            for line in stream:
-                if line.startswith("=== ") and " Suite (" in line:
-                    config = f"SF=1.0, cb_rows=10000000, backend=NVMe, partitions={n}, iters={args.rounds}"
-                    if config not in line or line.split()[1] in suites:
-                        raise ValueError(f"inconsistent DataFusion settings in {line}")
-                    suites.add(line.split()[1])
-            stream.seek(0)
-            groups = read_samples(stream, args.rounds)
-        if ({store for store, _ in groups} != {"NVMe"}
-                or {"ClickBench" if q.startswith("CB-") else "TPC-H" for _, q in groups} != suites):
-            raise ValueError("expected one local DataFusion header per measured suite")
+            groups = checked_samples(stream, n, args.rounds)
         with (args.directory / f"{args.duck_prefix}-{n}.txt").open() as stream:
-            duck = duck_medians(stream, args.rounds, n)
+            duck = duck_medians(stream, args.rounds, n, current=current)
         if duck.keys() != {query for _, query in groups} or (results and groups.keys() != results[1].keys()):
             raise ValueError(f"unpaired queries or stores at {n} threads")
         results[n] = {
             key: {engine: median(t for i, t in engines[engine].items() if i) for engine in DF}
-            | {engine: duck[key[1]][engine] for engine in DUCK}
+            | {engine: duck[key[1]][engine] for engine in (DUCK_CURRENT if current else DUCK)}
             for key, engines in groups.items()
         }
     return results
