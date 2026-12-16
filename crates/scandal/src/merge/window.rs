@@ -13,9 +13,9 @@ use super::plan_io::MergePlanIo;
 use super::projection::MergeProjection;
 use crate::kernel::key_span::Endpoint;
 use crate::kernel::{LoserTree, SortOrder};
+use crate::operator::ordered::ZoneKeySpans;
 use crate::plan::IoRequest;
 use crate::plan::ordered::OrderedWindow;
-use crate::probe::sorted::key_spans::ZoneKeySpans;
 
 #[derive(Debug)]
 pub(super) struct WindowPlanner<K> {
@@ -191,7 +191,7 @@ mod tests {
                 .collect();
             (Arc::clone(&plan), Some(bounds))
         };
-        let mut merge = Merge::open_runs(
+        let mut merge = Merge::builder(
             vec![run(), run()],
             FieldId(0),
             ColMask::all(),
@@ -199,7 +199,8 @@ mod tests {
             DuplicateKeyPolicy::KeepAll,
             Arc::new(IoScheduler::default()),
         )
-        .with_window_rows(8);
+        .with_window_rows(8)
+        .start();
         let MergeProgress::Compute(work) = merge.step()? else {
             vortex_bail!("expected tournament work");
         };
@@ -217,7 +218,7 @@ mod tests {
             .expect("pending");
         let result = thread::spawn(move || work.execute())
             .join()
-            .expect("tournament")?;
+            .expect("tournament");
         assert!(catch_unwind(AssertUnwindSafe(|| merge.complete(result))).is_err());
         assert!(waiter.has_advanced());
         let MergeProgress::Compute(keys) = merge.step()? else {

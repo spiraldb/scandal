@@ -236,8 +236,8 @@ impl ComputeSnapshot {
         policy: EvidencePolicy,
         paths: impl IntoIterator<Item = DeferredPath>,
         execution: &mut MorselExecution,
-        active_rows: &RowSet,
     ) -> Vec<(Offer, Sources, u64)> {
+        let active_rows = &execution.morsel.live_rows;
         for idx in 0..execution.satisfaction_by_slot.len() {
             Selection::new(active_rows, &mut execution.satisfaction_by_slot).promote(idx);
         }

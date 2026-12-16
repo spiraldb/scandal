@@ -530,11 +530,15 @@ fn run_sync_pull_scan(
                 let drv_c = Arc::clone(&driver);
                 let rows_ref = &total_rows;
                 s.spawn(move || {
-                    let mut scanner = SyncPullScanner::new(scan_c, 1, drv_c);
-                    let mut local_rows = 0_u64;
-                    while let Some(batch) = scanner.next_batch().expect("sync pull") {
-                        local_rows += batch.num_rows() as u64;
-                    }
+                    let local_rows = SyncPullScanner::try_new(scan_c, 1, drv_c)
+                        .and_then(|mut scanner| {
+                            let mut rows = 0_u64;
+                            while let Some(batch) = scanner.next_batch()? {
+                                rows += batch.num_rows() as u64;
+                            }
+                            Ok(rows)
+                        })
+                        .expect("sync pull");
                     rows_ref.fetch_add(local_rows, Ordering::Relaxed);
                 });
             }

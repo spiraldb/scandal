@@ -354,6 +354,7 @@ mod tests {
                             .map(|i| 3 * i + 9)
                             .collect(),
                     )
+                    .unwrap()
                 };
                 let active = rows(live);
                 let mut proofs = [

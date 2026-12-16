@@ -99,7 +99,10 @@ pub fn window_selection(selection: &Selection, active_range: &Range<u64>) -> Win
                 .iter()
                 .map(|&idx| idx - active_range.start)
                 .collect();
-            WindowSelection::Restricted(RowRestriction::Include(RowSet::from_indices(local)))
+            WindowSelection::Restricted(RowRestriction::Include(
+                RowSet::from_indices(local)
+                    .unwrap_or_else(|_| unreachable!("indices are inside the active range")),
+            ))
         }
         _ => {
             let keep = selection.row_mask(active_range).mask().clone();
@@ -108,10 +111,10 @@ pub fn window_selection(selection: &Selection, active_range: &Range<u64>) -> Win
             } else if keep.all_true() {
                 WindowSelection::All
             } else {
-                WindowSelection::Restricted(RowRestriction::Exclude(RowSet::from_mask(
-                    0,
-                    keep.not(),
-                )))
+                WindowSelection::Restricted(RowRestriction::Exclude(
+                    RowSet::from_mask(0, keep.not())
+                        .unwrap_or_else(|_| unreachable!("a zero-based mask always fits")),
+                ))
             }
         }
     }
@@ -1174,7 +1177,7 @@ mod tests {
                     }
                     match w.step()? {
                         ScanWorkerProgress::Compute(work) => {
-                            w.complete(work.execute()?)?;
+                            w.complete(work.execute())?;
                             progressed = true;
                         }
                         ScanWorkerProgress::Batch(b) => {
@@ -1311,7 +1314,7 @@ mod tests {
                         }
                         match w.step()? {
                             ScanWorkerProgress::Compute(work) => {
-                                w.complete(work.execute()?)?;
+                                w.complete(work.execute())?;
                                 progressed = true;
                             }
                             ScanWorkerProgress::Batch(_) => {
@@ -1536,7 +1539,7 @@ mod tests {
     #[test]
     fn selection_polarity_and_origin_survive_windowing() -> VortexResult<()> {
         let indices = StrictSortedBuffer::try_new(Buffer::from_iter([1_u64, 100, 103, 111]))?;
-        let local = RowSet::from_indices(vec![0, 3]);
+        let local = RowSet::from_indices(vec![0, 3])?;
         assert_eq!(
             window_selection(&Selection::IncludeByIndex(indices.clone()), &(100..110)),
             WindowSelection::Restricted(RowRestriction::Include(local.clone()))

@@ -216,7 +216,7 @@ fn check_segment_budget(
         for step in 0..128 {
             match worker.step()? {
                 ScanWorkerProgress::Compute(work) => {
-                    worker.complete(work.execute_with(&mut ctx)?)?
+                    worker.complete(work.execute_with(&mut ctx))?
                 }
                 ScanWorkerProgress::Batch(arr) => got
                     .extend_from_slice(arr.execute::<PrimitiveArray>(&mut ctx)?.as_slice::<i64>()),

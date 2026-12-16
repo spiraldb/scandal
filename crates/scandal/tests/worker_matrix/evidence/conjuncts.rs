@@ -394,7 +394,7 @@ fn check_abandoned_probe(pair: Pair, queued: bool) -> VortexResult<()> {
         assert_eq!(pair.evidence.other_calls.load(Ordering::Relaxed), 0);
         match step {
             ScanWorkerProgress::Yield => continue,
-            ScanWorkerProgress::Compute(work) => worker.complete(work.execute()?)?,
+            ScanWorkerProgress::Compute(work) => worker.complete(work.execute())?,
             ScanWorkerProgress::Blocked(waiter) => {
                 let mut reads = Vec::new();
                 pair.io.take_reads(2, &mut reads);

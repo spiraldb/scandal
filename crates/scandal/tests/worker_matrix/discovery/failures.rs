@@ -116,7 +116,7 @@ fn dynamic_limit_only_reports_discovery_errors_on_demand() -> VortexResult<()> {
                 let error = loop {
                     match worker.step() {
                         Ok(ScanWorkerProgress::Compute(work)) => {
-                            match worker.complete(work.execute().expect("filter")) {
+                            match worker.complete(work.execute()) {
                                 Ok(()) => {}
                                 Err(error) => break error,
                             }

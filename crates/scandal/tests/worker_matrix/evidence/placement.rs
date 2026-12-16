@@ -110,7 +110,7 @@ async fn trial(at_root: bool, value: u8) -> VortexResult<()> {
             ScanWorkerProgress::Yield => continue,
             ScanWorkerProgress::Batch(batch) => Some(batch),
             ScanWorkerProgress::Compute(work) => {
-                worker.complete(work.execute()?)?;
+                worker.complete(work.execute())?;
                 continue;
             }
             ScanWorkerProgress::Blocked(waiter) => {

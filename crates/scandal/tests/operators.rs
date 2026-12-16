@@ -66,9 +66,9 @@ impl Sink {
         if self.threaded {
             std::thread::spawn(move || work.execute())
                 .join()
-                .map_err(|_| vortex_error::vortex_err!("CPU worker panicked"))?
+                .map_err(|_| vortex_error::vortex_err!("CPU worker panicked"))
         } else {
-            work.execute_with(&mut self.ctx)
+            Ok(work.execute_with(&mut self.ctx))
         }
     }
 
@@ -147,7 +147,7 @@ fn random_probe_maps_hits_back_to_each_input_wave() -> VortexResult<()> {
 #[test]
 fn sorted_probe_drains_the_anti_join_tail() -> VortexResult<()> {
     for threaded in [false, true] {
-        let mut probe = SortedProbe::open(
+        let mut probe = SortedProbe::builder(
             run(&[1, 2, 3, 4, 5]),
             FieldId(0),
             ColMask::all(),
@@ -155,7 +155,8 @@ fn sorted_probe_drains_the_anti_join_tail() -> VortexResult<()> {
             SortedProbeOrderMode::KeyOrdered,
             scheduler(),
         )
-        .with_match_mode(MatchMode::Exclude);
+        .with_match_mode(MatchMode::Exclude)
+        .start();
         let keys = [2_i64, 3, 3, 4];
         let mut upstream = keys.chunks(2);
         let mut sink = Sink::new(threaded);

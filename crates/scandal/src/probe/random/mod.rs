@@ -7,7 +7,7 @@ pub use batch::{
     CompositeKey, RandomProbeBatch, RandomProbeProgress, RandomProbeState, RandomProbeStats,
     RandomProbeWave, RowAddress,
 };
-pub use driver::{KeySchema, RandomProbe};
+pub use driver::{KeySchema, RandomProbe, RandomProbeBuilder};
 
 #[cfg(test)]
 mod tests {
@@ -322,7 +322,9 @@ mod tests {
             Plan::from_partitions(schema, chunks),
             Arc::new(ProbeZones(ZoneBounds::Ragged(Arc::from([0..2, 3..4])))),
         ));
-        let mut probe = RandomProbe::new(plan).with_key_schema(KeySchema::single(FieldId(0)));
+        let mut probe = RandomProbe::builder_default(plan)
+            .with_key_schema(KeySchema::single(FieldId(0)))
+            .start();
         // Discover the second chunk first. A key wave must fill the gap
         // without displacing that chunk's local evidence.
         probe
@@ -361,7 +363,7 @@ mod tests {
         let deleted_plan = Arc::new(Plan::Deleted {
             data: Arc::clone(&concat),
             deletes: Arc::new(InitialMaskOnlyDelete {
-                deleted: RowSet::from_indices(vec![1, 6]),
+                deleted: RowSet::from_indices(vec![1, 6]).unwrap(),
                 fetch_calls: Arc::clone(&init_calls),
             }),
         });
@@ -416,20 +418,21 @@ mod tests {
         let inner_del = Arc::new(Plan::Deleted {
             data: base_struct,
             deletes: Arc::new(InitialMaskOnlyDelete {
-                deleted: RowSet::from_indices(vec![1]), // deletes key 200 synchronously
+                deleted: RowSet::from_indices(vec![1]).unwrap(), // deletes key 200 synchronously
                 fetch_calls: Arc::clone(&mixed_init_calls),
             }),
         });
         let outer_del = Arc::new(Plan::Deleted {
             data: inner_del,
             deletes: Arc::new(LazyDelete {
-                deleted: RowSet::from_indices(vec![2]), // deletes key 300 lazily
+                deleted: RowSet::from_indices(vec![2]).unwrap(), // deletes key 300 lazily
                 fetch_calls: Arc::clone(&lazy_calls),
             }),
         });
 
-        let mut key_probe =
-            RandomProbe::new(outer_del).with_key_schema(KeySchema::single(FieldId(0)));
+        let mut key_probe = RandomProbe::builder_default(outer_del)
+            .with_key_schema(KeySchema::single(FieldId(0)))
+            .start();
         key_probe
             .push_input(RandomProbeWave::from_scalar_keys([
                 100_i64, 200_i64, 300_i64, 400_i64,

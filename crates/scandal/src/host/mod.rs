@@ -3,6 +3,10 @@
 //!   (DuckDB `TableFunction` / ClickHouse `ISource` shape) with explicit worker pool and bounded memory.
 //! - [`HostScanTelemetry`]: Unified static vs dynamic zone pruning counts, emitted rows, and
 //!   early-cancellation flag.
+//!
+//! [`SyncArrayScanner::try_new`] checks [`HostIoDriver::supports_blocking`]
+//! before registering workers. A driver with only asynchronous transports
+//! needs a host that independently drives reads, such as the Tokio pump.
 
 use std::time::Instant;
 

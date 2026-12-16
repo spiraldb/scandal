@@ -117,7 +117,7 @@ impl FieldSource for OffloadedFields {
     }
 }
 
-fn offload(work: ComputeWork) -> VortexResult<ComputeResult> {
+fn offload(work: ComputeWork) -> ComputeResult {
     thread::spawn(move || work.execute())
         .join()
         .unwrap_or_else(|e| std::panic::resume_unwind(e))
@@ -198,18 +198,19 @@ fn point_wave_resumes_mapping_before_fetching_only_selected_elements() -> Vortex
         RandomProbeWave::from_scalar_keys([20_i64, 20]),
     ] {
         let io = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
-        let mut probe = RandomProbe::open(
+        let mut probe = RandomProbe::builder(
             layout(&io),
             ColMask::from_indices(vec![FieldId(1)]),
             io.clone(),
         )
-        .with_key_schema(KeySchema::single(FieldId(0)));
+        .with_key_schema(KeySchema::single(FieldId(0)))
+        .start();
         probe.push_input(wave)?;
         probe.finish_input();
         let offsets = loop {
             match probe.step()? {
                 RandomProbeProgress::Compute(work) => {
-                    probe.complete(offload(work)?)?;
+                    probe.complete(offload(work))?;
                 }
                 RandomProbeProgress::Blocked(offsets) => break offsets,
                 other => panic!("expected offset page, got {other:?}"),
@@ -220,7 +221,7 @@ fn point_wave_resumes_mapping_before_fetching_only_selected_elements() -> Vortex
         let RandomProbeProgress::Compute(decode) = probe.step()? else {
             panic!("expected async leaf decode")
         };
-        let result = offload(decode)?;
+        let result = offload(decode);
         let RandomProbeProgress::Blocked(waiter) = probe.step()? else {
             panic!("decode has not been accepted")
         };
@@ -230,7 +231,7 @@ fn point_wave_resumes_mapping_before_fetching_only_selected_elements() -> Vortex
         let RandomProbeProgress::Compute(resolve) = probe.step()? else {
             panic!("expected list resolution after async leaf decode")
         };
-        probe.complete(offload(resolve)?)?;
+        probe.complete(offload(resolve))?;
         let RandomProbeProgress::Blocked(elements) = probe.step()? else {
             panic!("expected selected elements")
         };
@@ -238,7 +239,7 @@ fn point_wave_resumes_mapping_before_fetching_only_selected_elements() -> Vortex
         let RandomProbeProgress::Compute(work) = probe.step()? else {
             panic!("expected point decode")
         };
-        probe.complete(offload(work)?)?;
+        probe.complete(offload(work))?;
         let RandomProbeProgress::Batch(batch) = probe.step()? else {
             panic!("expected payload")
         };
@@ -256,7 +257,7 @@ fn semi_and_anti_probe_stage_only_surviving_list_positions() -> VortexResult<()>
         (MatchMode::Exclude, vec![10, 30]),
     ] {
         let io = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
-        let mut probe = SortedProbe::open(
+        let mut probe = SortedProbe::builder(
             layout(&io),
             FieldId(0),
             ColMask::from_indices(vec![FieldId(1)]),
@@ -264,13 +265,14 @@ fn semi_and_anti_probe_stage_only_surviving_list_positions() -> VortexResult<()>
             SortedProbeOrderMode::Unordered,
             io.clone(),
         )
-        .with_match_mode(mode);
+        .with_match_mode(mode)
+        .start();
         probe.push_input(&keys)?;
         probe.finish_input();
         let mut next = || loop {
             match probe.step()? {
                 SortedProbeProgress::Compute(work) => {
-                    probe.complete(offload(work)?)?;
+                    probe.complete(offload(work))?;
                 }
                 other => return VortexResult::Ok(other),
             }
@@ -503,7 +505,7 @@ fn elements_before_sibling(async_leaf: bool) -> VortexResult<()> {
     let RandomProbeProgress::Compute(work) = probe.step()? else {
         panic!("expected offset resolution")
     };
-    let result = offload(work)?;
+    let result = offload(work);
     let RandomProbeProgress::Blocked(pending) = probe.step()? else {
         panic!("waiting for offset job")
     };
@@ -553,7 +555,7 @@ fn anti_probe_does_not_emit_unverified_rows_after_key_failure() -> VortexResult<
     let key = Arc::new(Plan::AsyncLeaf(Arc::new(AsyncLeafFailure {
         yield_once: false,
     })));
-    let mut probe = SortedProbe::open(
+    let mut probe = SortedProbe::builder(
         one_row(key, leaf(&[42])),
         FieldId(0),
         ColMask::from_indices(vec![FieldId(1)]),
@@ -561,7 +563,8 @@ fn anti_probe_does_not_emit_unverified_rows_after_key_failure() -> VortexResult<
         SortedProbeOrderMode::Unordered,
         Arc::new(IoScheduler::new(IoLimits::unlimited(), None)),
     )
-    .with_match_mode(MatchMode::Exclude);
+    .with_match_mode(MatchMode::Exclude)
+    .start();
     probe.push_input(&[10_i64])?;
     probe.finish_input();
     let Err(err) = probe.step_inline() else {

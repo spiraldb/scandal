@@ -72,7 +72,7 @@ fn unordered_limit_claims_the_first_match_before_starting_the_next_page() -> Vor
                 worker.step()?
             };
             match progress {
-                ScanWorkerProgress::Compute(work) => worker.complete(work.execute()?)?,
+                ScanWorkerProgress::Compute(work) => worker.complete(work.execute())?,
                 ScanWorkerProgress::Batch(batch) => values.extend_from_slice(
                     batch.execute::<PrimitiveArray>(&mut ctx)?.as_slice::<i64>(),
                 ),

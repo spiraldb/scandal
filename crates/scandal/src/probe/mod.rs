@@ -16,10 +16,10 @@ mod tests;
 
 pub use cache::ProbeCache;
 pub use random::{
-    CompositeKey, KeySchema, RandomProbe, RandomProbeBatch, RandomProbeProgress, RandomProbeState,
-    RandomProbeStats, RandomProbeWave, RowAddress,
+    CompositeKey, KeySchema, RandomProbe, RandomProbeBatch, RandomProbeBuilder,
+    RandomProbeProgress, RandomProbeState, RandomProbeStats, RandomProbeWave, RowAddress,
 };
 pub use sorted::{
-    FileCursor, KeyEncode, MatchMode, ProbeKey, SortedProbe, SortedProbeOrderMode,
-    SortedProbeProgress, SortedProbeState, SortedProbeStats,
+    FileCursor, KeyEncode, MatchMode, ProbeKey, SortedProbe, SortedProbeBuilder,
+    SortedProbeOrderMode, SortedProbeProgress, SortedProbeState, SortedProbeStats,
 };

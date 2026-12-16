@@ -14,11 +14,15 @@ use std::ops::Range;
 use smallvec::SmallVec;
 use vortex_array::arrays::listview::ListViewArraySlotsExt;
 use vortex_array::arrays::{ConstantArray, ListViewArray, PrimitiveArray};
+#[cfg(feature = "probe")]
 use vortex_array::dtype::DType;
+#[cfg(feature = "probe")]
+use vortex_array::match_each_float_ptype;
 use vortex_array::scalar::Scalar;
-use vortex_array::{ArrayRef, ExecutionCtx, IntoArray, match_each_float_ptype};
+use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_buffer::{Buffer, ByteBuffer};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
+#[cfg(feature = "probe")]
 use vortex_mask::Mask;
 use vortex_row::{RowEncoder, RowEncodingOptions, RowSortField};
 
@@ -269,6 +273,7 @@ impl CompositeKeySpec {
 
     /// Keep the full physical order for seeking, including nonmatching rows.
     /// Build the match mask once per batch. Non-nullable integer keys need no bitmap.
+    #[cfg(feature = "probe")]
     pub(crate) fn encode_probe_columns(
         &self,
         cols: &[ArrayRef],

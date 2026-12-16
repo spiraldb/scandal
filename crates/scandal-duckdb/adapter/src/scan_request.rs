@@ -74,6 +74,7 @@ impl Filter {
             Selection::All => RowSet::from_range(active),
             selection => {
                 RowSet::from_mask(active.start, selection.row_mask(&active).mask().clone())
+                    .unwrap_or_else(|_| unreachable!("rows are bounded by the input extent"))
             }
         };
         if keep.is_empty() {

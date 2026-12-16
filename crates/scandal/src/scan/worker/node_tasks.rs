@@ -151,14 +151,13 @@ impl ScanWorker {
         execution: &mut MorselExecution,
         c_idx: usize,
         generation: Option<u64>,
-        active_rows: &RowSet,
         eval_rows: &RowSet,
         matched: RowSet,
-    ) -> RowSet {
-        let next_active = Selection::survivors(active_rows, eval_rows, &matched);
+    ) {
+        let next_active = Selection::survivors(&execution.morsel.live_rows, eval_rows, &matched);
         Selection::new(&next_active, &mut execution.satisfaction_by_slot)
             .resolve(c_idx, generation);
-        next_active
+        execution.morsel.live_rows = next_active;
     }
 
     pub(super) fn spawn_unnest_elem_zones_task(
@@ -199,7 +198,7 @@ impl ScanWorker {
         execution: MorselExecution,
         buffers: &ReadBuffers,
         uncached: Vec<PendingAsyncLeaf>,
-        resume_point: MorselResumePoint,
+        resume_point: MorselContinuation,
     ) -> VortexResult<()> {
         let pending = PendingNodeTask::AsyncLeafReads {
             execution,

@@ -1,5 +1,6 @@
 //! Seek into a retained source's validated partition from descendant coordinates.
 
+use crate::kernel::row_set::RowSetRepr;
 use std::convert::Infallible;
 use std::ops::Range;
 
@@ -129,7 +130,10 @@ impl<'a> ZoneWindow<'a> {
     pub(crate) fn prune(&self, live: &mut RowSet, owner_row_offset: u64) -> u64 {
         let credit_from = self.child.start.saturating_add(owner_row_offset);
         let len = self.child.end - self.child.start;
-        let exact = !matches!(live, RowSet::Bitmap { .. } | RowSet::Roaring(_));
+        let exact = !matches!(
+            live.repr(),
+            RowSetRepr::Bitmap { .. } | RowSetRepr::Roaring(_)
+        );
         let mut removed: Vec<Range<u64>> = Vec::new();
         let mut remove = |local: Range<u64>| {
             if let Some(last) = removed.last_mut()
@@ -180,7 +184,7 @@ impl<'a> ZoneWindow<'a> {
             Ok(())
         });
         if !removed.is_empty() {
-            *live = live.difference(&RowSet::from_sorted_disjoint_runs(removed));
+            *live = live.difference(&RowSet::from_ranges(removed));
         }
         count
     }

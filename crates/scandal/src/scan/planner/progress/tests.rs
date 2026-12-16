@@ -20,7 +20,7 @@ fn completing_a_probe_never_restores_a_siblings_rows() {
         let mut proofs = [ConjunctSatisfaction::None, ConjunctSatisfaction::None];
         let outcome = progress.finish(
             &bounds,
-            &RowSet::from_indices(vec![0, 2, 3, 8]),
+            &RowSet::from_indices(vec![0, 2, 3, 8]).unwrap(),
             &mut proofs,
         );
         assert_eq!(outcome.candidate_rows.to_runs_vec(), [2..3, 8..9]);
@@ -39,7 +39,7 @@ fn stop_when_only_selected_zone_is_falsified() {
         row_count: 10,
     };
     let mut progress = PruningEvidence::new(2);
-    progress.restrict_acquisition(&RowSet::from_indices(vec![1, 3, 8]), 10);
+    progress.restrict_acquisition(&RowSet::from_indices(vec![1, 3, 8]).unwrap(), 10);
     progress.index(
         0,
         IndexEvidence::Candidates(RowSet::from_range(4..10)),
@@ -74,7 +74,7 @@ const LARGE: ZoneBounds = ZoneBounds::Fixed {
 fn sparse_indexes_across_a_billion_zones() {
     let active = RowSet::from_range(0..ROWS);
     for hits in [vec![], vec![ROWS - 1], vec![1, 2, ROWS - 1]] {
-        let expected = RowSet::from_indices(hits);
+        let expected = RowSet::from_indices(hits).unwrap();
         for exact in [true, false] {
             let mut progress = PruningEvidence::new(BILLION);
             let index = if exact {
@@ -150,16 +150,16 @@ fn proofs_union_only_over_surviving_rows() {
         ConjunctSatisfaction::Partial(RowSet::from_range(9..12)),
         ConjunctSatisfaction::Partial(RowSet::from_range(8..10)),
     ];
-    let active = RowSet::from_indices(vec![0, 2, 3, 5, 9, 11]);
+    let active = RowSet::from_indices(vec![0, 2, 3, 5, 9, 11]).unwrap();
     let decision = progress.finish(&bounds, &active, &mut proofs);
     assert_eq!(
         decision.candidate_rows,
-        RowSet::from_indices(vec![0, 2, 5, 9, 11])
+        RowSet::from_indices(vec![0, 2, 5, 9, 11]).unwrap()
     );
     assert_eq!(proofs[0], ConjunctSatisfaction::All);
     assert_eq!(
         proofs[1],
-        ConjunctSatisfaction::Partial(RowSet::from_indices(vec![0, 2, 5, 9]))
+        ConjunctSatisfaction::Partial(RowSet::from_indices(vec![0, 2, 5, 9]).unwrap())
     );
 }
 
@@ -193,8 +193,9 @@ fn check_pending(
     index_strength: ProofStrength,
     seed: u64,
 ) {
-    let select =
-        |test: &dyn Fn(u64) -> bool| RowSet::from_indices((0..20).filter(|&r| test(r)).collect());
+    let select = |test: &dyn Fn(u64) -> bool| {
+        RowSet::from_indices((0..20).filter(|&r| test(r)).collect()).unwrap()
+    };
     let initial = |r| (r + seed) % 5 != 1;
     let active = |r| initial(r) && (r + seed / 2) % 3 != 0;
     let hit = |r| (r * 7 + seed) % 11 < seed % 12;
@@ -269,7 +270,7 @@ fn dense_rejections_stay_packed_across_the_sparse_conversion_threshold() {
     progress.falsify(&alternating, ProofStrength::Static);
     let active = RowSet::from_range(0..n as u64);
     let decision = progress.finish(&bounds, &active, &mut [ConjunctSatisfaction::None]);
-    assert!(matches!(decision.candidate_rows, RowSet::Bitmap { .. }));
+    assert!(decision.candidate_rows.is_bitmap());
     assert_eq!(decision.candidate_rows.len(), (n / 2) as u64);
     assert_eq!(decision.live_zones.count(), n / 2);
     assert_eq!(decision.candidate_rows.union(&active), active);
@@ -283,7 +284,7 @@ fn sparse_row_ids_never_expand_a_rejected_physical_span() {
         rows_per_zone: half,
         row_count: 2 * half,
     };
-    let rows = RowSet::from_roaring([1, half].into_iter().collect());
+    let rows = RowSet::from_roaring([1, half].into_iter().collect()).unwrap();
     let mut progress = PruningEvidence::new(2);
     progress.falsify(&Mask::from_iter([true, false]), ProofStrength::Static);
     let result = progress.finish(&bounds, &rows, &mut [ConjunctSatisfaction::None]);
@@ -322,7 +323,8 @@ fn every_commit_preserves_truth_under_repeated_and_overlapping_proofs() {
             // NULL for the child or its parent cannot satisfy WHERE.
             score > 2 + seed % 5 && (row + seed) % 11 != 0
         };
-        let initial = RowSet::from_indices((0..37).filter(|r| (r + seed) % 7 != 0).collect());
+        let initial =
+            RowSet::from_indices((0..37).filter(|r| (r + seed) % 7 != 0).collect()).unwrap();
         let mut live = initial.clone();
         let mut slots = [ConjunctSatisfaction::None, ConjunctSatisfaction::None];
         for (step, size) in [4, 6, 4, 7, 3, 5, 4, 6].into_iter().enumerate() {
@@ -349,6 +351,7 @@ fn every_commit_preserves_truth_under_repeated_and_overlapping_proofs() {
                         .filter(|&r| truth(slot, r) || (!exact && r % 2 == 0))
                         .collect(),
                 )
+                .unwrap()
             };
             let index = match step {
                 3 | 4 => IndexEvidence::Candidates(hits(false)),

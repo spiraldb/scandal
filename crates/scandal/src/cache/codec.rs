@@ -7,6 +7,7 @@
 //! Every encoded payload carries an explicit magic header, version byte, and payload-kind tag so
 //! stale, truncated, or corrupted cache blobs fail cleanly with `VortexError` without panicking.
 
+use crate::kernel::row_set::RowSetRepr;
 use roaring::RoaringTreemap;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::dtype::DType;
@@ -113,7 +114,7 @@ pub fn encode_row_set(rows: &RowSet) -> VortexResult<ByteBuffer> {
         return Ok(buf.freeze());
     }
 
-    if let RowSet::Range(r) = rows {
+    if let RowSetRepr::Range(r) = rows.repr() {
         let mut buf = ByteBufferMut::with_capacity(7 + 16);
         write_header(&mut buf, KIND_ROW_SET);
         buf.push(ROW_SET_TAG_SINGLE_RANGE);
@@ -236,7 +237,7 @@ pub fn decode_row_set(bytes: &[u8]) -> VortexResult<RowSet> {
                 prev_end = end;
                 runs.push(start..end);
             }
-            Ok(RowSet::from_sorted_disjoint_runs(runs))
+            Ok(RowSet::from_ranges(runs))
         }
         ROW_SET_TAG_ROARING => {
             let payload_len = usize::try_from(read_u64_le(&mut cursor)?)
@@ -248,7 +249,7 @@ pub fn decode_row_set(bytes: &[u8]) -> VortexResult<RowSet> {
             );
             let treemap = RoaringTreemap::deserialize_from(cursor)
                 .map_err(|e| vortex_err!("SCKV RoaringTreemap deserialize failed: {e}"))?;
-            Ok(RowSet::from_roaring(treemap))
+            RowSet::from_roaring(treemap)
         }
         other => vortex_bail!("SCKV unknown RowSet tag {other}"),
     }

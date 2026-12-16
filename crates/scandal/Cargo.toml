@@ -9,7 +9,7 @@ license.workspace = true
 [features]
 default = ["vortex-io", "probe", "merge"]
 loom = ["dep:loom"]
-merge = ["probe", "dep:vortex-row"]
+merge = [ "dep:vortex-row"]
 probe = ["dep:vortex-row"]
 tokio = ["dep:tokio"]
 vortex-io = ["dep:vortex-io"]

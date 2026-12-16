@@ -503,12 +503,10 @@ impl ScanWorker {
             }
             KvLookupContinuation::MorselFilterBitmap {
                 execution,
-                order,
-                step,
-                active_rows,
+                cursor,
                 carried_bufs,
                 ..
-            } => self.advance_filter_step(execution, order, step, active_rows, &carried_bufs),
+            } => self.advance_filter_step(execution, cursor, &carried_bufs),
         }
     }
 

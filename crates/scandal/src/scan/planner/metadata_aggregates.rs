@@ -104,8 +104,7 @@ impl ZoneAggregateCoverage {
                 }
             }
         }
-        self.rows
-            .difference(&RowSet::from_sorted_disjoint_runs(removed))
+        self.rows.difference(&RowSet::from_ranges(removed))
     }
 
     pub(in crate::scan) fn complete(&self, columns: &[Vec<Option<Scalar>>]) -> Vec<bool> {

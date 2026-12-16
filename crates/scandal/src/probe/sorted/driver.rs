@@ -7,7 +7,7 @@ mod compute;
 use std::collections::VecDeque;
 use std::mem;
 use std::ops::ControlFlow;
-use std::ops::Range;
+
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -16,15 +16,15 @@ use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_error::{VortexError, VortexResult, vortex_bail, vortex_err};
 
 use crate::io::{IoLimits, IoScheduler, IoScope, IoSession};
-use crate::kernel::{CompositeKeySpec, ProbeKey, RowKey, SortDirection, SortOrder, ZoneKeySpan};
+use crate::kernel::{CompositeKeySpec, ProbeKey, RowKey, SortOrder};
 use crate::morsel::CanonicalSlots;
+use crate::operator::ordered::{KeySpanReadPlan, OrderedRun, PendingKeySpanReads, ZoneKeySpans};
 use crate::operator::{ComputeResult, SerialCompute};
 use crate::plan::{ColMask, FieldId, FieldMaskOps, Plan, RowSet};
 use crate::probe::ProbeCache;
 use crate::probe::projection::{
     ListResolution, ProjectionBatch, ProjectionId, ProjectionPoll, ReadyProjection,
 };
-use crate::probe::sorted::key_spans::{KeySpanReadPlan, PendingKeySpanReads};
 
 use self::compute::{SortedKeys, SortedRuns};
 use super::file_cursor::{FileCursor, SortedFileState};
@@ -162,15 +162,17 @@ enum SortedProbePhase<K> {
     WaveComplete,
 }
 
-#[derive(Debug, PartialEq)]
-enum Setup {
-    Configurable,
-    ReadingSpans,
-    Locked,
-}
-
 /// Sorted key-stream probe driver (`MatchMode::Include` semi-join & `MatchMode::Exclude` anti-join)
 /// over one or more sorted `Plan` runs (`F12`, `R9`, `R10`).
+///
+/// Configuration is fixed by [SortedProbeBuilder::start].
+///
+/// ```compile_fail,E0599
+/// use scandal::operator::probe::{SortedProbe, MatchMode};
+/// fn reconfigure(running: SortedProbe) {
+///     running.with_match_mode(MatchMode::Exclude);
+/// }
+/// ```
 #[derive(Debug)]
 pub struct SortedProbe<K = i64> {
     plan: Arc<Plan>,
@@ -178,7 +180,6 @@ pub struct SortedProbe<K = i64> {
     published: Published<K>,
     compute: SerialCompute<SortedOutput<K>>,
     open_error: Option<VortexError>,
-    setup: Setup,
     key_col: FieldId,
     composite_spec: Option<CompositeKeySpec>,
     proj_cols: Arc<ColMask>,
@@ -198,133 +199,97 @@ pub struct SortedProbe<K = i64> {
     rows_matched: u64,
 }
 
-impl SortedProbe<RowKey> {
-    /// Opens a `SortedProbe<RowKey>` over a single sorted `Plan` ordered by `key_spec` (`vortex-row`).
-    ///
-    /// Composite keys require byte identity, including signed zeros and NaN payloads.
-    /// Each column can further exclude nulls and NaNs via its `null_eq` and `nan_eq` flags.
-    #[must_use]
-    pub fn open_composite(
-        plan: Arc<Plan>,
-        key_spec: CompositeKeySpec,
-        proj_cols: ColMask,
-        order_mode: SortedProbeOrderMode,
-        scheduler: Arc<IoScheduler>,
-    ) -> Self {
-        Self::open_composite_runs(
-            vec![(plan, None)],
-            key_spec,
-            proj_cols,
-            order_mode,
-            scheduler,
-        )
-    }
+/// Run bindings and matching policy for one sorted key stream.
+pub struct SortedProbeBuilder<K = i64> {
+    null_prefix: VortexResult<Option<K>>,
+    runs: Vec<OrderedRun<K>>,
+    key_col: FieldId,
+    proj_cols: ColMask,
+    order: SortOrder,
+    order_mode: SortedProbeOrderMode,
+    scheduler: Arc<IoScheduler>,
 
-    /// Opens a probe over multiple sorted runs with the same encoded equality contract as
-    /// [`Self::open_composite`].
-    #[must_use]
-    pub fn open_composite_runs(
-        runs: Vec<(Arc<Plan>, Option<Vec<(Range<u64>, ZoneKeySpan<RowKey>)>>)>,
-        key_spec: CompositeKeySpec,
+    composite_spec: Option<CompositeKeySpec>,
+    match_mode: MatchMode,
+    max_wave_keys: usize,
+    read_plan: Option<KeySpanReadPlan<K>>,
+}
+impl<K: ProbeKey> SortedProbeBuilder<K> {
+    fn new(
+        null_prefix: VortexResult<Option<K>>,
+        runs: Vec<OrderedRun<K>>,
+        key_col: FieldId,
         proj_cols: ColMask,
+        order: SortOrder,
         order_mode: SortedProbeOrderMode,
         scheduler: Arc<IoScheduler>,
     ) -> Self {
-        let leading = key_spec.leading();
-        let zone_order = SortOrder {
-            direction: SortDirection::Ascending,
-            nulls: leading.order.nulls,
-            null_eq: leading.order.null_eq,
-            nan_eq: leading.order.nan_eq,
+        let max_wave_keys = match order_mode {
+            SortedProbeOrderMode::Unordered => usize::MAX,
+            SortedProbeOrderMode::KeyOrdered => DEFAULT_KEY_ORDERED_WAVE_KEYS,
         };
-        let null_prefix = key_spec.bind_probe_runs(
-            runs.iter().map(|(plan, _)| plan.dtype()),
-            &mut ExecutionCtx::new(crate::scan::worker::WORKER_SESSION.clone()),
-        );
-        let mut probe = Self::open_runs_inner(
+
+        Self {
             null_prefix,
             runs,
-            leading.field,
-            proj_cols,
-            zone_order,
-            order_mode,
-            scheduler,
-        );
-        probe.composite_spec = Some(key_spec);
-        probe
-    }
-
-    /// Borrows the active [`CompositeKeySpec`] when opened in composite / `vortex-row` mode.
-    #[must_use]
-    pub const fn composite_key_spec(&self) -> Option<&CompositeKeySpec> {
-        self.composite_spec.as_ref()
-    }
-}
-
-impl<K: ProbeKey> SortedProbe<K> {
-    /// Creates an in-memory / default-scheduler `SortedProbe` over `plan` on `FieldId(0)`.
-    #[must_use]
-    pub fn new(plan: Arc<Plan>) -> Self {
-        Self::open(
-            plan,
-            FieldId(0),
-            ColMask::all(),
-            SortOrder::ascending_sql(),
-            SortedProbeOrderMode::Unordered,
-            Arc::new(IoScheduler::new(IoLimits::default(), None)),
-        )
-    }
-
-    /// Opens a `SortedProbe` driver over a single sorted `Plan` using `scheduler`.
-    #[must_use]
-    pub fn open(
-        plan: Arc<Plan>,
-        key_col: FieldId,
-        proj_cols: ColMask,
-        order: SortOrder,
-        order_mode: SortedProbeOrderMode,
-        scheduler: Arc<IoScheduler>,
-    ) -> Self {
-        Self::open_runs(
-            vec![(plan, None)],
             key_col,
             proj_cols,
             order,
             order_mode,
             scheduler,
-        )
+            composite_spec: None,
+            match_mode: MatchMode::Include,
+            max_wave_keys,
+            read_plan: None,
+        }
+    }
+    /// Configure the metadata wave for the first run.
+    #[must_use]
+    pub fn with_key_span_read_plan(mut self, read_plan: KeySpanReadPlan<K>) -> Self {
+        self.read_plan = Some(read_plan);
+        self
+    }
+    /// Select a semi-join or anti-join for the entire input stream.
+    #[must_use]
+    pub const fn with_match_mode(mut self, mode: MatchMode) -> Self {
+        self.match_mode = mode;
+        self
+    }
+    /// Supply resident bounds for run zero.
+    #[must_use]
+    pub fn with_zone_spans(mut self, spans: ZoneKeySpans<K>) -> Self {
+        if let Some((_, bounds)) = self.runs.first_mut() {
+            *bounds = Some(spans);
+        } else {
+            self.null_prefix = Err(vortex_err!("zone spans require a sorted run"));
+        }
+        self
+    }
+    /// Overrides the maximum number of deduplicated key runs processed per wave.
+    /// If a wave produces no output and another is ready, step returns
+    /// [SortedProbeProgress::Yield] before starting the next wave.
+    #[must_use]
+    pub const fn with_max_wave_keys(mut self, max_wave_keys: usize) -> Self {
+        self.max_wave_keys = if max_wave_keys == 0 { 1 } else { max_wave_keys };
+        self
     }
 
-    /// Opens a `SortedProbe` driver over multiple sorted `Plan` runs (e.g. LSM / Iceberg runs).
+    /// Open the sorted cursor and submit configured metadata reads.
     #[must_use]
-    pub fn open_runs(
-        runs: Vec<(Arc<Plan>, Option<Vec<(Range<u64>, ZoneKeySpan<K>)>>)>,
-        key_col: FieldId,
-        proj_cols: ColMask,
-        order: SortOrder,
-        order_mode: SortedProbeOrderMode,
-        scheduler: Arc<IoScheduler>,
-    ) -> Self {
-        Self::open_runs_inner(
-            Ok(None),
+    pub fn start(self) -> SortedProbe<K> {
+        let Self {
+            null_prefix,
             runs,
             key_col,
             proj_cols,
             order,
             order_mode,
             scheduler,
-        )
-    }
-
-    fn open_runs_inner(
-        null_prefix: VortexResult<Option<K>>,
-        runs: Vec<(Arc<Plan>, Option<Vec<(Range<u64>, ZoneKeySpan<K>)>>)>,
-        key_col: FieldId,
-        proj_cols: ColMask,
-        order: SortOrder,
-        order_mode: SortedProbeOrderMode,
-        scheduler: Arc<IoScheduler>,
-    ) -> Self {
+            composite_spec,
+            match_mode,
+            max_wave_keys,
+            read_plan,
+        } = self;
         let root_plan = runs
             .first()
             .map(|(p, _)| Arc::clone(p))
@@ -355,11 +320,7 @@ impl<K: ProbeKey> SortedProbe<K> {
             .iter()
             .map(|f| vec![RowSet::empty(); f.num_zones()])
             .collect();
-        let max_wave_keys = match order_mode {
-            SortedProbeOrderMode::Unordered => usize::MAX,
-            SortedProbeOrderMode::KeyOrdered => DEFAULT_KEY_ORDERED_WAVE_KEYS,
-        };
-        Self {
+        let mut probe = SortedProbe {
             plan: root_plan,
             published: Published::capture(&files, order),
             runs: SortedRuns {
@@ -369,13 +330,12 @@ impl<K: ProbeKey> SortedProbe<K> {
             },
             compute: SerialCompute::default(),
             open_error,
-            setup: Setup::Configurable,
             key_col,
-            composite_spec: None,
+            composite_spec,
             proj_cols: Arc::new(proj_cols),
             order,
             order_mode,
-            match_mode: MatchMode::Include,
+            match_mode,
             max_wave_keys,
             keys: KeyStream::with_order(order),
             phase: SortedProbePhase::NeedInput,
@@ -387,74 +347,205 @@ impl<K: ProbeKey> SortedProbe<K> {
             payload_io_requests: 0,
             key_runs_probed: 0,
             rows_matched: 0,
-        }
-    }
-
-    /// Loads physical groups for the first run in one metadata wave.
-    /// Metadata cannot replace an outstanding wave or change an active cursor.
-    #[must_use]
-    pub fn with_key_span_read_plan(mut self, read_plan: KeySpanReadPlan<K>) -> Self {
-        if self.setup != Setup::Configurable
-            || self.open_error.is_some()
-            || self.runs.files.is_empty()
-        {
-            return self;
+        };
+        let Some(read_plan) = read_plan else {
+            return probe;
+        };
+        if probe.open_error.is_some() {
+            return probe;
         }
         match PendingKeySpanReads::submit(
             vec![(0, read_plan)],
-            |_| Some(&self.plan),
-            self.key_col,
-            self.composite_spec.as_ref(),
-            &self.io_scope,
-            &mut self.io_session,
-            &mut self.key_io_requests,
+            |_| probe.runs.files.first().map(|_| &probe.plan),
+            probe.key_col,
+            probe.composite_spec.as_ref(),
+            &probe.io_scope,
+            &mut probe.io_session,
+            &mut probe.key_io_requests,
         ) {
             Ok(Some(wave)) => {
-                self.setup = Setup::ReadingSpans;
-                self.phase = SortedProbePhase::LoadingKeySpans(wave);
+                probe.phase = SortedProbePhase::LoadingKeySpans(wave);
             }
             Ok(None) => {}
-            Err(error) => self.open_error = Some(error),
+            Err(error) => probe.open_error = Some(error),
         }
-        self
+        probe
+    }
+}
+
+impl SortedProbe<RowKey> {
+    /// Opens a `SortedProbe<RowKey>` over a single sorted `Plan` ordered by `key_spec` (`vortex-row`).
+    ///
+    /// Composite keys require byte identity, including signed zeros and NaN payloads.
+    /// Each column can further exclude nulls and NaNs via its `null_eq` and `nan_eq` flags.
+    #[must_use]
+    pub fn open_composite(
+        plan: Arc<Plan>,
+        key_spec: CompositeKeySpec,
+        proj_cols: ColMask,
+        order_mode: SortedProbeOrderMode,
+        scheduler: Arc<IoScheduler>,
+    ) -> Self {
+        Self::builder_composite(plan, key_spec, proj_cols, order_mode, scheduler).start()
     }
 
-    /// Sets [`MatchMode`] (`MatchMode::Include` semi-join vs `MatchMode::Exclude` anti-join complement).
-    /// The first step freezes this choice for all outstanding and future waves.
-    /// Later calls leave it unchanged.
+    /// Configures [Self::open_composite] before starting execution.
     #[must_use]
-    pub const fn with_match_mode(mut self, mode: MatchMode) -> Self {
-        if !matches!(self.setup, Setup::Locked) {
-            self.match_mode = mode;
-        }
-        self
+    pub fn builder_composite(
+        plan: Arc<Plan>,
+        key_spec: CompositeKeySpec,
+        proj_cols: ColMask,
+        order_mode: SortedProbeOrderMode,
+        scheduler: Arc<IoScheduler>,
+    ) -> SortedProbeBuilder<RowKey> {
+        Self::builder_composite_runs(
+            vec![(plan, None)],
+            key_spec,
+            proj_cols,
+            order_mode,
+            scheduler,
+        )
+    }
+
+    /// Opens a probe over multiple sorted runs with the same encoded equality contract as
+    /// [`Self::open_composite`].
+    #[must_use]
+    pub fn open_composite_runs(
+        runs: Vec<OrderedRun<RowKey>>,
+        key_spec: CompositeKeySpec,
+        proj_cols: ColMask,
+        order_mode: SortedProbeOrderMode,
+        scheduler: Arc<IoScheduler>,
+    ) -> Self {
+        Self::builder_composite_runs(runs, key_spec, proj_cols, order_mode, scheduler).start()
+    }
+
+    /// Configures [Self::open_composite_runs] before starting execution.
+    #[must_use]
+    pub fn builder_composite_runs(
+        runs: Vec<OrderedRun<RowKey>>,
+        key_spec: CompositeKeySpec,
+        proj_cols: ColMask,
+        order_mode: SortedProbeOrderMode,
+        scheduler: Arc<IoScheduler>,
+    ) -> SortedProbeBuilder<RowKey> {
+        let leading = key_spec.leading();
+        let zone_order = key_spec.encoded_order();
+        let null_prefix = key_spec.bind_probe_runs(
+            runs.iter().map(|(plan, _)| plan.dtype()),
+            &mut ExecutionCtx::new(crate::scan::worker::WORKER_SESSION.clone()),
+        );
+        let mut probe = SortedProbeBuilder::new(
+            null_prefix,
+            runs,
+            leading.field,
+            proj_cols,
+            zone_order,
+            order_mode,
+            scheduler,
+        );
+        probe.composite_spec = Some(key_spec);
+        probe
+    }
+
+    /// Borrows the active [`CompositeKeySpec`] when opened in composite / `vortex-row` mode.
+    #[must_use]
+    pub const fn composite_key_spec(&self) -> Option<&CompositeKeySpec> {
+        self.composite_spec.as_ref()
+    }
+}
+
+impl<K: ProbeKey> SortedProbe<K> {
+    /// Creates an in-memory / default-scheduler `SortedProbe` over `plan` on `FieldId(0)`.
+    #[must_use]
+    pub fn new(plan: Arc<Plan>) -> Self {
+        Self::builder_default(plan).start()
+    }
+
+    /// Configures [Self::new] before starting execution.
+    #[must_use]
+    pub fn builder_default(plan: Arc<Plan>) -> SortedProbeBuilder<K> {
+        Self::builder(
+            plan,
+            FieldId(0),
+            ColMask::all(),
+            SortOrder::ascending_sql(),
+            SortedProbeOrderMode::Unordered,
+            Arc::new(IoScheduler::new(IoLimits::default(), None)),
+        )
+    }
+
+    /// Opens a `SortedProbe` driver over a single sorted `Plan` using `scheduler`.
+    #[must_use]
+    pub fn open(
+        plan: Arc<Plan>,
+        key_col: FieldId,
+        proj_cols: ColMask,
+        order: SortOrder,
+        order_mode: SortedProbeOrderMode,
+        scheduler: Arc<IoScheduler>,
+    ) -> Self {
+        Self::builder(plan, key_col, proj_cols, order, order_mode, scheduler).start()
+    }
+
+    /// Configures [Self::open] before starting execution.
+    #[must_use]
+    pub fn builder(
+        plan: Arc<Plan>,
+        key_col: FieldId,
+        proj_cols: ColMask,
+        order: SortOrder,
+        order_mode: SortedProbeOrderMode,
+        scheduler: Arc<IoScheduler>,
+    ) -> SortedProbeBuilder<K> {
+        Self::builder_runs(
+            vec![(plan, None)],
+            key_col,
+            proj_cols,
+            order,
+            order_mode,
+            scheduler,
+        )
+    }
+
+    /// Opens a `SortedProbe` driver over multiple sorted `Plan` runs (e.g. LSM / Iceberg runs).
+    #[must_use]
+    pub fn open_runs(
+        runs: Vec<OrderedRun<K>>,
+        key_col: FieldId,
+        proj_cols: ColMask,
+        order: SortOrder,
+        order_mode: SortedProbeOrderMode,
+        scheduler: Arc<IoScheduler>,
+    ) -> Self {
+        Self::builder_runs(runs, key_col, proj_cols, order, order_mode, scheduler).start()
+    }
+
+    /// Configures [Self::open_runs] before starting execution.
+    #[must_use]
+    pub fn builder_runs(
+        runs: Vec<OrderedRun<K>>,
+        key_col: FieldId,
+        proj_cols: ColMask,
+        order: SortOrder,
+        order_mode: SortedProbeOrderMode,
+        scheduler: Arc<IoScheduler>,
+    ) -> SortedProbeBuilder<K> {
+        SortedProbeBuilder::new(
+            Ok(None),
+            runs,
+            key_col,
+            proj_cols,
+            order,
+            order_mode,
+            scheduler,
+        )
     }
 
     /// Returns the configured [`MatchMode`].
     #[must_use]
     pub const fn match_mode(&self) -> MatchMode {
         self.match_mode
-    }
-
-    /// Attaches explicit `(row_range, ZoneKeySpan<K>)` zone bounds to run `0`.
-    #[must_use]
-    pub fn with_zone_spans(mut self, spans: Vec<(Range<u64>, ZoneKeySpan<K>)>) -> Self {
-        if self.setup == Setup::Configurable
-            && let Some(first) = self.runs.files.first_mut()
-        {
-            first.install_zone_spans(&spans);
-            self.published = Published::capture(&self.runs.files, self.order);
-        }
-        self
-    }
-
-    /// Overrides the maximum number of deduplicated key runs processed per wave.
-    /// If a wave produces no output and another is ready, step returns
-    /// [SortedProbeProgress::Yield] before starting the next wave.
-    #[must_use]
-    pub const fn with_max_wave_keys(mut self, max_wave_keys: usize) -> Self {
-        self.max_wave_keys = if max_wave_keys == 0 { 1 } else { max_wave_keys };
-        self
     }
 
     /// Pushes a sorted batch of probe keys into the RLE `KeyStream`.
@@ -560,7 +651,6 @@ impl<K: ProbeKey> SortedProbe<K> {
 
     fn abort(&mut self) {
         self.phase = SortedProbePhase::Aborted;
-        self.setup = Setup::Locked;
         self.keys.abort();
         self.compute.wake_on_abort();
         self.io_scope.clear();
@@ -574,7 +664,9 @@ impl<K: ProbeKey> SortedProbe<K> {
         if matches!(self.phase, SortedProbePhase::Aborted) {
             vortex_bail!("sorted probe aborted during computation");
         }
-        self.resume(output).inspect_err(|_| self.abort())
+        output
+            .and_then(|value| self.resume(value))
+            .inspect_err(|_| self.abort())
     }
 
     fn publish(&mut self, updated: UpdatedRuns<K>) {
@@ -650,7 +742,6 @@ impl<K: ProbeKey> SortedProbe<K> {
     }
 
     fn advance(&mut self) -> VortexResult<SortedProbeProgress> {
-        self.setup = Setup::Locked;
         if let Some(error) = self.open_error.take() {
             return Err(error);
         }

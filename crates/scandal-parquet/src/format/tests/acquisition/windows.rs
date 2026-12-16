@@ -253,7 +253,7 @@ fn check_group_minimum(delete_first: bool) -> VortexResult<()> {
     let mut trace = Trace::default();
     for _ in 0..512 {
         match worker.step()? {
-            ScanWorkerProgress::Compute(work) => worker.complete(work.execute()?)?,
+            ScanWorkerProgress::Compute(work) => worker.complete(work.execute())?,
             ScanWorkerProgress::Blocked(_) | ScanWorkerProgress::Yield => {
                 for (read, ack) in scheduler.issue_reads(None, usize::MAX) {
                     let ByteRead::Range {

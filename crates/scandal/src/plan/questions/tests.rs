@@ -89,7 +89,9 @@ fn restricted_partitions_preserve_bounds_but_invalidate_exact_extrema() -> Vorte
     assert_eq!(selected.value_bound(&lower), left.value_bound(&lower));
     let restricted = Arc::new(Plan::Deleted {
         data: left,
-        deletes: Arc::new(ResolvedDeleteSource::new(RowSet::from_indices(vec![0]))),
+        deletes: Arc::new(ResolvedDeleteSource::new(
+            RowSet::from_indices(vec![0]).unwrap(),
+        )),
     });
     assert_eq!(restricted.exact_summary(&min), None);
     let table = Plan::from_partitions(KEY, vec![restricted, right]);

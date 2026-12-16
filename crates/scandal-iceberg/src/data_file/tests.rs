@@ -156,7 +156,7 @@ impl Store {
         loop {
             match worker.step()? {
                 ScanWorkerProgress::Compute(work) => {
-                    worker.complete(work.execute()?)?;
+                    worker.complete(work.execute())?;
                     continue;
                 }
                 ScanWorkerProgress::Batch(batch) => {
@@ -341,7 +341,7 @@ fn manifest_pruned_file_reads_neither_data_nor_deletes() -> VortexResult<()> {
             ScanWorkerProgress::Compute(work) => {
                 let result = std::thread::spawn(move || work.execute())
                     .join()
-                    .map_err(|_| vortex_err!("manifest worker panicked"))??;
+                    .map_err(|_| vortex_err!("manifest worker panicked"))?;
                 assert!(matches!(
                     worker.step()?,
                     ScanWorkerProgress::Blocked(_) | ScanWorkerProgress::Yield
@@ -581,7 +581,7 @@ fn count_star_observes_puffin_deletes_under_row_group_evidence() -> VortexResult
         loop {
             match worker.step()? {
                 ScanWorkerProgress::Compute(work) => {
-                    let result = work.execute()?;
+                    let result = work.execute();
                     if lazy && store.gets(dv_obj) != 0 && !accepted_after_read {
                         // Executing the parse cannot publish into a cache shared by other scans.
                         assert!(cached.get().is_none());
@@ -668,7 +668,7 @@ fn summarize_answers_from_the_manifest_and_only_bounds_under_deletes() -> Vortex
         Some(Scalar::from(ROWS - 1).into_nullable())
     );
 
-    let source = PosDeleteSource::preloaded(scandal::plan::RowSet::from_indices(vec![0]));
+    let source = PosDeleteSource::preloaded(scandal::plan::RowSet::from_indices(vec![0])?);
     let deleted = IcebergDataFile::new(
         data_spec(&bytes),
         manifest().with_deletes(IcebergDeletes::Positional(Arc::new(source))),
@@ -891,7 +891,7 @@ fn streaming_table_limit_opens_only_the_admitted_file() -> VortexResult<()> {
     loop {
         match worker.step()? {
             ScanWorkerProgress::Compute(work) => {
-                worker.complete(work.execute()?)?;
+                worker.complete(work.execute())?;
                 continue;
             }
             ScanWorkerProgress::Batch(batch) => rows += batch.len(),
@@ -919,7 +919,7 @@ fn cancelling_a_puffin_read_releases_its_only_slot_on_acknowledgement() {
     let mut reads = Vec::new();
     {
         let mut io = IoCx::new(&scope, &mut session);
-        let rows = scandal::plan::RowSet::Range(0..100);
+        let rows = scandal::plan::RowSet::from_range(0..100);
         let mut future = source.fetch_deleted(&rows, &mut io);
         assert!(
             future
@@ -1009,7 +1009,7 @@ fn reusable_manifest_reopens_transient_metadata_and_rejects_opaque_deletes() -> 
     Store::new().plan(&data, &request)?;
 
     let deletes = IcebergDeletes::Positional(Arc::new(PosDeleteSource::preloaded(
-        scandal::plan::RowSet::from_indices(vec![0]),
+        scandal::plan::RowSet::from_indices(vec![0])?,
     )));
     let bound = file(manifest.with_deletes(deletes));
     assert!(!bound.is_reusable_metadata());

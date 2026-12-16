@@ -197,8 +197,9 @@ mod tests {
 
     #[test]
     fn file_deletes_reject_estimated_and_overflowing_chunk_extents() -> VortexResult<()> {
-        let deletes: Arc<dyn DeleteSource> =
-            Arc::new(ResolvedDeleteSource::new(RowSet::from_indices(vec![5])));
+        let deletes: Arc<dyn DeleteSource> = Arc::new(ResolvedDeleteSource::new(
+            RowSet::from_indices(vec![5]).unwrap(),
+        ));
         for estimate in [0, 3] {
             let chunk = Arc::new(Plan::Lazy(Arc::new(DeferredChunk(estimate))));
             assert!(

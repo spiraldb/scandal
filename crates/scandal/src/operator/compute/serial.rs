@@ -52,10 +52,12 @@ impl<R> fmt::Debug for SerialCompute<R> {
 }
 
 impl<R: Send + 'static> SerialCompute<R> {
+    #[cfg(feature = "probe")]
     pub(crate) fn set_session(&mut self, session: VortexSession) {
         self.session = Some(session);
     }
 
+    #[cfg(feature = "probe")]
     pub(crate) fn wake_on_abort(&self) {
         if self.pending {
             self.origin.waiters.notify_all();
@@ -90,7 +92,9 @@ impl<R: Send + 'static> SerialCompute<R> {
         }))
     }
 
-    pub(crate) fn accept(&mut self, result: ComputeResult) -> VortexResult<R> {
+    /// Reject foreign completions without disturbing our slot. Only the
+    /// inner result belongs to this operator and can terminate it.
+    pub(crate) fn accept(&mut self, result: ComputeResult) -> VortexResult<VortexResult<R>> {
         let Output::Serial(Completed {
             value,
             mut completion,
@@ -108,14 +112,17 @@ impl<R: Send + 'static> SerialCompute<R> {
         }
         // The issuer is permanently parameterized by R, so only its own
         // job can supply this value. Reject a foreign result before downcast.
-        let value = value
-            .downcast::<R>()
-            .map_err(|_| vortex_err!("invalid compute output"))?;
+        let value = value.and_then(|value| {
+            value
+                .downcast::<R>()
+                .map(|v| *v)
+                .map_err(|_| vortex_err!("invalid compute output"))
+        });
         debug_assert!(self.pending);
         completion.0.take();
         self.pending = false;
         self.origin.waiters.notify_all();
-        Ok(*value)
+        Ok(value)
     }
 }
 
@@ -127,17 +134,17 @@ pub(super) struct Job {
 }
 
 impl Job {
-    pub(super) fn execute_with(self, ctx: &mut ExecutionCtx) -> VortexResult<ComputeResult> {
-        let value = (self.run)(ctx)?;
-        Ok(ComputeResult(Output::Serial(Completed {
+    pub(super) fn execute_with(self, ctx: &mut ExecutionCtx) -> ComputeResult {
+        let value = (self.run)(ctx);
+        ComputeResult(Output::Serial(Completed {
             value,
             completion: self.completion,
-        })))
+        }))
     }
 }
 
 pub(super) struct Completed {
-    value: Value,
+    value: VortexResult<Value>,
     completion: SerialCompletion,
 }
 

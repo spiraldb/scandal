@@ -3,14 +3,12 @@
 
 pub mod driver;
 pub mod file_cursor;
-pub mod key_spans;
 pub mod key_stream;
 pub mod state;
 mod wave_keys;
 
-pub use driver::SortedProbe;
+pub use driver::{SortedProbe, SortedProbeBuilder};
 pub use file_cursor::FileCursor;
-pub use key_spans::{KeySpanReadPlan, KeySpanRequest, ZoneKeySpans};
 pub use key_stream::{KeyEncode, ProbeKey};
 pub use state::{
     MatchMode, SortedProbeOrderMode, SortedProbeProgress, SortedProbeState, SortedProbeStats,
@@ -125,7 +123,7 @@ mod tests {
                     matched.push(u64::try_from(idx).unwrap_or(0));
                 }
             }
-            Some(Ok(RowSet::from_indices(matched)))
+            Some(RowSet::from_indices(matched))
         }
     }
 
@@ -176,7 +174,7 @@ mod tests {
             match probe.step()? {
                 SortedProbeProgress::Compute(work) => {
                     driver.drive_sync(scheduler, 64);
-                    probe.complete(work.execute()?)?;
+                    probe.complete(work.execute())?;
                 }
                 SortedProbeProgress::Batch(b) => batches.push(b),
                 SortedProbeProgress::Yield => {}
@@ -207,7 +205,7 @@ mod tests {
             obj,
             0,
         ))));
-        let mut probe = SortedProbe::open(
+        let mut probe = SortedProbe::builder(
             data,
             FieldId(0),
             ColMask::all(),
@@ -215,7 +213,8 @@ mod tests {
             SortedProbeOrderMode::KeyOrdered,
             Arc::clone(&scheduler),
         )
-        .with_max_wave_keys(1);
+        .with_max_wave_keys(1)
+        .start();
         probe.push_input(&[1_i64, 2, 3])?;
         let SortedProbeProgress::Blocked(waiter) = probe.step_inline()? else {
             panic!("first key wave needs its page");
@@ -348,7 +347,7 @@ mod tests {
         let plan = Plan::from_partitions(struct_dt, children);
 
         // Project ONLY payload column `FieldId(1)` so key I/O is strictly isolated to probed zones!
-        let mut probe = SortedProbe::<i64>::open(
+        let mut probe = SortedProbe::<i64>::builder(
             Arc::clone(&plan),
             FieldId(0),
             ColMask::from_indices(vec![FieldId(1)]),
@@ -358,7 +357,8 @@ mod tests {
         )
         .with_match_mode(MatchMode::Exclude)
         .with_zone_spans(spans.clone())
-        .with_max_wave_keys(2);
+        .with_max_wave_keys(2)
+        .start();
         assert_eq!(probe.match_mode(), MatchMode::Exclude);
 
         let mut emitted = Vec::new();
@@ -401,7 +401,7 @@ mod tests {
         assert_eq!(stats.rows_matched, 9);
 
         // Empty probe key stream in `Exclude` mode emits all 14 rows with 0 key I/O!
-        let mut empty_probe = SortedProbe::<i64>::open(
+        let mut empty_probe = SortedProbe::<i64>::builder(
             plan,
             FieldId(0),
             ColMask::from_indices(vec![FieldId(1)]),
@@ -410,7 +410,8 @@ mod tests {
             Arc::clone(&scheduler),
         )
         .with_match_mode(MatchMode::Exclude)
-        .with_zone_spans(spans);
+        .with_zone_spans(spans)
+        .start();
         empty_probe.finish_input();
         let all_batches = drive_probe(&mut empty_probe, &scheduler, &driver)?;
         let total_rows: usize = all_batches.iter().map(ArrayRef::len).sum();

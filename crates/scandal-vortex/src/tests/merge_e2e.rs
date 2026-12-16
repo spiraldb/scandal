@@ -349,7 +349,7 @@ fn materialize_passthrough_for_oracle(
     loop {
         match w.step()? {
             ScanWorkerProgress::Compute(work) => {
-                w.complete(work.execute()?)?;
+                w.complete(work.execute())?;
                 continue;
             }
             ScanWorkerProgress::Batch(arr) => all_rows.extend(decode_lsm_rows(&arr, ctx)?),
@@ -385,7 +385,7 @@ fn drive_merge_to_completion<K: MergeKey>(
     for _ in 0..4_096 {
         match merge.step()? {
             MergeProgress::Compute(work) => {
-                merge.complete(work.execute()?)?;
+                merge.complete(work.execute())?;
                 continue;
             }
             MergeProgress::PassthroughZone {
@@ -443,7 +443,7 @@ fn measure_full_3file_scan_io(
         loop {
             match w.step()? {
                 ScanWorkerProgress::Compute(work) => {
-                    w.complete(work.execute()?)?;
+                    w.complete(work.execute())?;
                     continue;
                 }
                 ScanWorkerProgress::Batch(_) | ScanWorkerProgress::Yield => {}
@@ -634,7 +634,7 @@ fn three_way_vortex_lsm_compaction_passthrough_and_policies() -> VortexResult<()
     ] {
         let (scheduler, obj_map, runs, _open_m) =
             open_vortex_runs_on_shared_scheduler(&session, &files)?;
-        let mut merge = Merge::<i64>::open_vortex_runs(
+        let mut merge = Merge::<i64>::builder_vortex_runs(
             runs,
             FieldId(0),
             ColMask::all(),
@@ -642,7 +642,8 @@ fn three_way_vortex_lsm_compaction_passthrough_and_policies() -> VortexResult<()
             duplicate_key_policy,
             Arc::clone(&scheduler),
         )?
-        .with_payload_combine_mode(payload_combine_mode);
+        .with_payload_combine_mode(payload_combine_mode)
+        .start();
 
         let (segments, io_m, stats) =
             drive_merge_to_completion(&mut merge, &scheduler, &obj_map, &mut ctx)?;
@@ -822,19 +823,20 @@ fn merge_nullable_keys_guard_passthrough_and_descending_strings() -> VortexResul
         ),
     ];
     let (sched_n, map_n, runs_n, _) = open_vortex_runs_on_shared_scheduler(&session, &null_files)?;
-    let mut merge_n = Merge::<i64>::open_vortex_runs(
+    let mut merge_n = Merge::<i64>::builder_vortex_runs(
         runs_n,
         FieldId(0),
         ColMask::all(),
         SortOrder::ascending_sql(), // NullsOrder::Last!
         DuplicateKeyPolicy::KeepAll,
         Arc::clone(&sched_n),
-    )?;
+    )?
+    .start();
     let mut out_keys: Vec<Option<i64>> = Vec::new();
     loop {
         match merge_n.step()? {
             MergeProgress::Compute(work) => {
-                merge_n.complete(work.execute()?)?;
+                merge_n.complete(work.execute())?;
                 continue;
             }
             MergeProgress::PassthroughZone { .. } => {
@@ -916,21 +918,22 @@ fn merge_nullable_keys_guard_passthrough_and_descending_strings() -> VortexResul
         ..SortOrder::ascending_sql()
     };
     let (sched_d, map_d, runs_d, _) = open_vortex_runs_on_shared_scheduler(&session, &desc_files)?;
-    let mut merge_d = Merge::<String>::open_vortex_runs(
+    let mut merge_d = Merge::<String>::builder_vortex_runs(
         runs_d,
         FieldId(0),
         ColMask::all(),
         desc_order,
         DuplicateKeyPolicy::LastWriteWins,
         Arc::clone(&sched_d),
-    )?;
+    )?
+    .start();
 
     let mut passthrough_cnt = 0usize;
     let mut merged_rows = 0usize;
     loop {
         match merge_d.step()? {
             MergeProgress::Compute(work) => {
-                merge_d.complete(work.execute()?)?;
+                merge_d.complete(work.execute())?;
                 continue;
             }
             MergeProgress::PassthroughZone {
@@ -1003,25 +1006,27 @@ fn partial_superseded_window_skips_dead_chunk_payload_io_and_filters_live_chunk(
     ];
 
     let (sched_ka, map_ka, runs_ka, _) = open_vortex_runs_on_shared_scheduler(&session, &files)?;
-    let mut merge_ka = Merge::<i64>::open_vortex_runs(
+    let mut merge_ka = Merge::<i64>::builder_vortex_runs(
         runs_ka,
         FieldId(0),
         ColMask::all(),
         SortOrder::ascending_sql(),
         DuplicateKeyPolicy::KeepAll,
         Arc::clone(&sched_ka),
-    )?;
+    )?
+    .start();
     let (_, io_ka, _) = drive_merge_to_completion(&mut merge_ka, &sched_ka, &map_ka, &mut ctx)?;
 
     let (sched_lww, map_lww, runs_lww, _) = open_vortex_runs_on_shared_scheduler(&session, &files)?;
-    let mut merge_lww = Merge::<i64>::open_vortex_runs(
+    let mut merge_lww = Merge::<i64>::builder_vortex_runs(
         runs_lww,
         FieldId(0),
         ColMask::all(),
         SortOrder::ascending_sql(),
         DuplicateKeyPolicy::LastWriteWins,
         Arc::clone(&sched_lww),
-    )?;
+    )?
+    .start();
     let (segs_lww, io_lww, stats_lww) =
         drive_merge_to_completion(&mut merge_lww, &sched_lww, &map_lww, &mut ctx)?;
 
@@ -1453,14 +1458,15 @@ fn composite_vortex_row_merge_policies_mixed_nulls_and_passthrough_soundness() -
         let (sched, obj_map, runs, _) = open_vortex_runs_on_shared_scheduler(&session, &files)?;
         let dtype = runs[0].footer().dtype().clone();
 
-        let mut merge = Merge::<RowKey>::open_vortex_composite_runs(
+        let mut merge = Merge::<RowKey>::builder_vortex_composite_runs(
             runs.clone(),
             key_spec.clone(),
             ColMask::all(),
             duplicate_key_policy,
             Arc::clone(&sched),
         )?
-        .with_payload_combine_mode(payload_combine_mode);
+        .with_payload_combine_mode(payload_combine_mode)
+        .start();
 
         let mem_driver = MemoryObjectDriver::new();
         for (i, (_, buf)) in files.iter().enumerate() {
@@ -1603,13 +1609,14 @@ fn composite_low_cardinality_dict_layout_passthrough_writer_roundtrip() -> Vorte
         let (sched, _map, runs, _) = open_vortex_runs_on_shared_scheduler(&session, &files)?;
         let dtype = runs[0].footer().dtype().clone();
 
-        let mut merge = Merge::<RowKey>::open_vortex_composite_runs(
+        let mut merge = Merge::<RowKey>::builder_vortex_composite_runs(
             runs.clone(),
             key_spec.clone(),
             ColMask::all(),
             duplicate_key_policy,
             Arc::clone(&sched),
-        )?;
+        )?
+        .start();
         let mem_driver = MemoryObjectDriver::new();
         for (i, (_, buf)) in files.iter().enumerate() {
             mem_driver.insert(

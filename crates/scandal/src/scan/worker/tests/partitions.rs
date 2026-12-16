@@ -387,7 +387,7 @@ fn zero_prefetch_grant_skips_unrequested_list_elements() -> VortexResult<()> {
     for _ in 0..32 {
         match worker.step()? {
             ScanWorkerProgress::Compute(work) => {
-                worker.complete(work.execute()?)?;
+                worker.complete(work.execute())?;
                 continue;
             }
             ScanWorkerProgress::Batch(batch) => rows += batch.len(),

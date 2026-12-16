@@ -158,7 +158,7 @@ fn trial(
         let waiter = loop {
             match worker.step().expect("request key") {
                 ScanWorkerProgress::Compute(work) if work.unlocks_io() => {
-                    let dependencies = work.execute().expect("plan key and optional payload");
+                    let dependencies = work.execute();
                     assert_eq!(io.resource_snapshot().queued_logical_reads, 0);
                     worker
                         .complete(dependencies)
@@ -206,7 +206,7 @@ fn trial(
                 Ok(ScanWorkerProgress::Yield) => continue,
                 Ok(ScanWorkerProgress::Batch(batch)) => batches.push(batch),
                 Ok(ScanWorkerProgress::Compute(work)) => {
-                    let result = work.execute().expect("decode");
+                    let result = work.execute();
                     worker.complete(result).expect("publish");
                 }
                 Ok(ScanWorkerProgress::Blocked(waiter)) => {

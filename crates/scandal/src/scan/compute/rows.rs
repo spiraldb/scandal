@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use crate::kernel::row_set::RowSetRepr;
 use vortex_array::dtype::{DType, FieldPath};
 use vortex_buffer::BitBufferMut;
 use vortex_error::VortexResult;
@@ -55,7 +56,7 @@ pub(crate) fn subset_positional_mask(superset: &RowSet, subset: &RowSet) -> Mask
     if subset.len() == superset.len() {
         return Mask::new_true(total);
     }
-    if let RowSet::Range(range) = superset
+    if let RowSetRepr::Range(range) = superset.repr()
         && let Some(mask) = subset.slice_to_mask(range.clone())
     {
         return mask;

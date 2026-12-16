@@ -78,7 +78,7 @@ fn zoned_runs_rebase_pending_deletes_before_combining_nested_masks() -> VortexRe
 #[test]
 fn request_candidates_and_stored_deletes_rebase_independently_at_live_cuts() -> VortexResult<()> {
     let data = RowIdLeaf::new(0, 10).into_plan();
-    let request = RowSet::from_indices(vec![0, 1, 3, 5, 7, 9]);
+    let request = RowSet::from_indices(vec![0, 1, 3, 5, 7, 9]).unwrap();
     for restriction in [
         crate::RowRestriction::Include(request.clone()),
         crate::RowRestriction::Exclude(RowSet::from_range(0..10).difference(&request)),
@@ -86,7 +86,7 @@ fn request_candidates_and_stored_deletes_rebase_independently_at_live_cuts() -> 
         let root = Arc::new(Plan::Selected {
             data: Arc::new(Plan::Deleted {
                 data: Arc::clone(&data),
-                deletes: Arc::new(Positions(RowSet::from_indices(vec![3, 7]))),
+                deletes: Arc::new(Positions(RowSet::from_indices(vec![3, 7]).unwrap())),
             }),
             restriction: restriction.clone(),
         });
@@ -122,7 +122,7 @@ fn request_candidates_and_stored_deletes_rebase_independently_at_live_cuts() -> 
                 let crate::PreloadedDeletes::Excluded(mask) = deletes.preloaded() else {
                     vortex_bail!("expected resolved deletes")
                 };
-                assert_eq!(mask, &RowSet::from_indices(vec![1, 5]));
+                assert_eq!(mask, &RowSet::from_indices(vec![1, 5]).unwrap());
             }
         }
     }

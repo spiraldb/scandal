@@ -1477,7 +1477,7 @@ mod table_scan_unit_tests {
             table.next_array(&mut replacement, Waiting::Park(&counter)),
             Polled::Blocked(IoWait::Parked)
         ));
-        owner.worker_mut().complete(held.execute()?)?;
+        owner.worker_mut().complete(held.execute())?;
         let ScanWorkerProgress::Batch(batch) = owner.worker_mut().step()? else {
             panic!("completed work must publish its private batch")
         };
@@ -1514,7 +1514,7 @@ mod table_scan_unit_tests {
         drop(peer);
         assert!(!table.is_drained()?);
         assert!(table.progress() < 100.0);
-        owner.worker_mut().complete(held.execute()?)?;
+        owner.worker_mut().complete(held.execute())?;
         let ScanWorkerProgress::Batch(batch) = owner.worker_mut().step()? else {
             panic!("completed work must publish its private batch")
         };

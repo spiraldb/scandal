@@ -42,7 +42,7 @@ use super::{
 };
 use address::row_address;
 pub(super) use codec::answer;
-#[cfg_attr(not(feature = "merge"), allow(unused_imports))]
+#[cfg_attr(not(all(feature = "merge", feature = "probe")), allow(unused_imports))]
 pub(super) use codec::scalar;
 use codec::{INDEX, dtype, name, value};
 use writer::Writer;
@@ -62,7 +62,7 @@ pub(super) struct Engine {
     pub meter: Option<Arc<Meter>>,
     /// Planning failed for memory, so no scan runs.
     pub unplanned: Option<String>,
-    #[cfg_attr(not(feature = "merge"), allow(dead_code))]
+    #[cfg_attr(not(all(feature = "merge", feature = "probe")), allow(dead_code))]
     /// The plan of each merge run, or the whole plan.
     pub runs: Vec<Arc<Plan>>,
     launch: Launch,

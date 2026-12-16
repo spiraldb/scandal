@@ -4,7 +4,7 @@ use std::ops::Range;
 
 use vortex_mask::{AllOr, Mask};
 
-use super::RowSet;
+use super::{RowSet, RowSetRepr};
 
 // As for Roaring, a 4K-bit window occupies the space of 32 interval descriptors.
 const WINDOW: usize = 4096;
@@ -15,8 +15,8 @@ impl RowSet {
     /// candidate intervals on small masks and skip unoccupied windows on large ones.
     pub(crate) fn needs_candidate_spans(&self) -> bool {
         match self {
-            Self::Empty | Self::Range(_) => false,
-            Self::Bitmap { mask, .. } => mask.false_count() != 0,
+            Self(RowSetRepr::Empty) | Self(RowSetRepr::Range(_)) => false,
+            Self(RowSetRepr::Bitmap { mask, .. }) => mask.false_count() != 0,
             _ => true,
         }
     }
@@ -100,15 +100,16 @@ impl RowSet {
 mod tests {
     use vortex_mask::Mask;
 
-    use super::RowSet;
+    use super::{RowSet, RowSetRepr};
 
     #[test]
     fn tiny_bitmap_subtraction_preserves_long_runs_across_gaps() {
         let base = 1_u64 << 35;
-        let mask = RowSet::from_mask(base, Mask::from_indices(13, [1, 2, 3, 5, 9, 10, 11]));
+        let mask =
+            RowSet::from_mask(base, Mask::from_indices(13, [1, 2, 3, 5, 9, 10, 11])).unwrap();
         let domain = RowSet::from_range(0..u64::MAX);
         let diff = domain.difference(&mask);
-        assert!(matches!(diff, RowSet::Runs(_)));
+        assert!(matches!(diff, RowSet(RowSetRepr::Runs(_))));
         assert_eq!(
             diff.to_runs_vec(),
             [
@@ -131,7 +132,7 @@ mod tests {
         let width = len / 4;
         for n in [1, width] {
             let mask = Mask::from_indices(len, (0..n).chain(len - n..len));
-            let rows = RowSet::from_mask(7, mask);
+            let rows = RowSet::from_mask(7, mask).unwrap();
             let mut spans = Vec::new();
             rows.try_visit_candidate_spans(|span| {
                 spans.push(span);

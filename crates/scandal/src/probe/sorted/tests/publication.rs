@@ -60,7 +60,7 @@ fn issuing_a_wave_never_compares_keys_and_only_acceptance_advances_hints() -> Vo
             panic!("expected candidate job");
         };
         assert_eq!(comparisons.load(Relaxed), 0);
-        let result = job.execute()?;
+        let result = job.execute();
         assert!(comparisons.load(Relaxed) > 0);
         assert_eq!(probe.seek_key_hint().map(|k| k.0), Some(1));
         assert_eq!(probe.stats().zones_skipped, 0);

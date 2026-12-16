@@ -82,7 +82,7 @@ impl KeySchema {
 
             payload.push(
                 wave.plan(id),
-                RowSet::from_sorted_unique_indices(unique_rows),
+                RowSet::from_indices(unique_rows)?,
                 matches_in_chunk,
                 columns,
             )?;
@@ -343,7 +343,7 @@ pub(super) fn shift_row_set_right(rows: &RowSet, offset: u64) -> RowSet {
             (s < e).then_some(s..e)
         })
         .collect();
-    RowSet::from_sorted_disjoint_runs(runs)
+    RowSet::from_ranges(runs)
 }
 
 pub(super) fn shift_row_set_left(rows: &RowSet, offset: u64) -> RowSet {
@@ -359,7 +359,7 @@ pub(super) fn shift_row_set_left(rows: &RowSet, offset: u64) -> RowSet {
             (s < e).then_some(s..e)
         })
         .collect();
-    RowSet::from_sorted_disjoint_runs(runs)
+    RowSet::from_ranges(runs)
 }
 
 /// The comparison domains supported by DynamicValue. A null-only column

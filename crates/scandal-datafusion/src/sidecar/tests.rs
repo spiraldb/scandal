@@ -122,7 +122,7 @@ fn clipped_bloom_probe_is_published_only_on_resume() -> Result<(), Box<dyn Error
         };
         let result = std::thread::spawn(move || work.execute())
             .join()
-            .map_err(|_| "Bloom worker panicked")??;
+            .map_err(|_| "Bloom worker panicked")?;
         assert_eq!(counts.snapshot(), IndexProbeSnapshot::default());
         if cancel {
             drop(worker);
@@ -135,7 +135,7 @@ fn clipped_bloom_probe_is_published_only_on_resume() -> Result<(), Box<dyn Error
             match worker.step()? {
                 ScanWorkerProgress::Done => break,
                 ScanWorkerProgress::Yield => {}
-                ScanWorkerProgress::Compute(work) => worker.complete(work.execute()?)?,
+                ScanWorkerProgress::Compute(work) => worker.complete(work.execute())?,
                 _ => return Err("sidecar should reject all rows before payload".into()),
             }
         }

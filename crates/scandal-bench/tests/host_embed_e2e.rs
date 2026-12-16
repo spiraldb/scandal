@@ -445,7 +445,7 @@ fn mid_scan_dynamic_filter_prunes_vortex_and_parquet_zones_with_zero_extra_leaf_
                 sched,
                 ScanOrder::RowOrdered,
             )?);
-            let mut scanner = SyncPullScanner::new(scan, 1, Arc::clone(&drv) as _);
+            let mut scanner = SyncPullScanner::try_new(scan, 1, Arc::clone(&drv) as _)?;
             while scanner.next_batch()?.is_some() {}
             drv.object_gets(obj) - open_gets
         };
@@ -467,7 +467,7 @@ fn mid_scan_dynamic_filter_prunes_vortex_and_parquet_zones_with_zero_extra_leaf_
                 sched,
                 ScanOrder::RowOrdered,
             )?);
-            let mut scanner = SyncPullScanner::new(scan, 1, Arc::clone(&drv) as _);
+            let mut scanner = SyncPullScanner::try_new(scan, 1, Arc::clone(&drv) as _)?;
             while scanner.next_batch()?.is_some() {}
             drv.object_gets(obj) - open_gets
         };
@@ -497,7 +497,7 @@ fn mid_scan_dynamic_filter_prunes_vortex_and_parquet_zones_with_zero_extra_leaf_
             ScanOrder::RowOrdered,
         )?);
         let mut vx_stream =
-            RecordBatchStream::new(Arc::clone(&vx_scan), 1, Arc::clone(&vx_drv) as _);
+            RecordBatchStream::try_new(Arc::clone(&vx_scan), 1, Arc::clone(&vx_drv) as _)?;
 
         // Pull Batch #0 (`0..256`) BEFORE HashJoin build finishes!
         let first_vx = vx_stream
@@ -570,7 +570,7 @@ fn mid_scan_dynamic_filter_prunes_vortex_and_parquet_zones_with_zero_extra_leaf_
             ScanOrder::RowOrdered,
         )?);
         let mut pq_scanner =
-            SyncPullScanner::new(Arc::clone(&pq_scan), 1, Arc::clone(&pq_drv) as _);
+            SyncPullScanner::try_new(Arc::clone(&pq_scan), 1, Arc::clone(&pq_drv) as _)?;
 
         let first_pq = pq_scanner
             .next_batch()?
@@ -681,7 +681,8 @@ fn limit_100_early_cancel_stops_cleanly_with_bounded_io_and_zero_leaked_budget_p
             .with_row_limit(100)
             .start(),
         );
-        let mut scanner = SyncPullScanner::new(Arc::clone(&scan_lim), 1, Arc::clone(&drv) as _);
+        let mut scanner =
+            SyncPullScanner::try_new(Arc::clone(&scan_lim), 1, Arc::clone(&drv) as _)?;
         let mut lim_batches = Vec::new();
         while let Some(rb) = scanner.next_batch()? {
             lim_batches.push(rb);
@@ -738,7 +739,7 @@ fn limit_100_early_cancel_stops_cleanly_with_bounded_io_and_zero_leaked_budget_p
             ScanOrder::RowOrdered,
         )?);
         {
-            let mut stream = RecordBatchStream::new(Arc::clone(&drop_scan), 4, drop_drv as _);
+            let mut stream = RecordBatchStream::try_new(Arc::clone(&drop_scan), 4, drop_drv as _)?;
             let b0 = stream
                 .next()
                 .await
@@ -835,7 +836,7 @@ fn heterogeneous_vortex_plus_parquet_concat_streams_identical_arrow_batches() ->
             async_sched,
             ScanOrder::RowOrdered,
         )?);
-        let mut async_stream = RecordBatchStream::new(async_scan, 4, obj_driver as _);
+        let mut async_stream = RecordBatchStream::try_new(async_scan, 4, obj_driver as _)?;
         let mut stream_batches = Vec::new();
         while let Some(rb) = async_stream.next().await {
             stream_batches.push(rb?);
@@ -869,7 +870,7 @@ fn heterogeneous_vortex_plus_parquet_concat_streams_identical_arrow_batches() ->
             sync_sched,
             ScanOrder::RowOrdered,
         )?);
-        let mut pull_scanner = SyncPullScanner::new(sync_scan, 4, mem_driver as _);
+        let mut pull_scanner = SyncPullScanner::try_new(sync_scan, 4, mem_driver as _)?;
         let mut pull_batches = Vec::new();
         while let Some(rb) = pull_scanner.next_batch()? {
             pull_batches.push(rb);
@@ -970,7 +971,7 @@ fn dynamic_filter_constant_zone_and_single_leaf() -> VortexResult<()> {
             sched,
             ScanOrder::RowOrdered,
         )?);
-        let mut scanner = SyncPullScanner::new(scan, 1, drv as _);
+        let mut scanner = SyncPullScanner::try_new(scan, 1, drv as _)?;
         let mut total = 0;
         while let Some(rb) = scanner.next_batch()? {
             total += rb.num_rows();
@@ -1020,7 +1021,8 @@ fn dynamic_filter_constant_zone_and_single_leaf() -> VortexResult<()> {
         scandal::plan::Emit::project_all(leaf_plan.dtype()),
     );
     let leaf_scan = Arc::new(Scan::open(leaf_plan, leaf_request, ScanOrder::RowOrdered)?);
-    let mut leaf_scanner = SyncPullScanner::new(leaf_scan, 1, Arc::new(MemoryObjectDriver::new()));
+    let mut leaf_scanner =
+        SyncPullScanner::try_new(leaf_scan, 1, Arc::new(MemoryObjectDriver::new()))?;
     let rb = leaf_scanner
         .next_batch()?
         .ok_or_else(|| vortex_error::vortex_err!("expected filtered leaf batch"))?;
@@ -1118,7 +1120,7 @@ fn multi_partition_shared_io_pump_and_sibling_early_drop_isolation() -> VortexRe
         // Partition 0 drops after 1 batch to prove sibling early-drop isolation!
         let mut handles = Vec::with_capacity(8);
         for p_idx in 0..8usize {
-            let mut stream = PartitionStream::new(Arc::clone(&scan), Arc::clone(&pump));
+            let mut stream = PartitionStream::try_new(Arc::clone(&scan), Arc::clone(&pump))?;
             handles.push(tokio::spawn(async move {
                 let mut batches = Vec::new();
                 while let Some(res) = stream.next().await {
@@ -1202,7 +1204,7 @@ fn multi_partition_shared_io_pump_and_sibling_early_drop_isolation() -> VortexRe
 
         let mut tasks = Vec::new();
         for _ in 0..4 {
-            let mut s = PartitionStream::new(Arc::clone(&scan), Arc::clone(&pump));
+            let mut s = PartitionStream::try_new(Arc::clone(&scan), Arc::clone(&pump))?;
             tasks.push(tokio::spawn(async move {
                 let mut cnt = 0usize;
                 while let Some(rb) = s.next().await {
@@ -1263,7 +1265,7 @@ fn multi_partition_shared_io_pump_and_sibling_early_drop_isolation() -> VortexRe
             Arc::clone(&sched),
             ScanOrder::RowOrdered,
         )?);
-        let mut p0 = PartitionStream::new(scan0, Arc::clone(&pump));
+        let mut p0 = PartitionStream::try_new(scan0, Arc::clone(&pump))?;
         let mut rows0 = 0usize;
         while let Some(rb) = p0.next().await {
             rows0 += rb?.num_rows();
@@ -1279,7 +1281,7 @@ fn multi_partition_shared_io_pump_and_sibling_early_drop_isolation() -> VortexRe
             Arc::clone(&sched),
             ScanOrder::RowOrdered,
         )?);
-        let mut p1 = PartitionStream::new(scan1, Arc::clone(&pump));
+        let mut p1 = PartitionStream::try_new(scan1, Arc::clone(&pump))?;
         let mut rows1 = 0usize;
         while let Some(rb) = p1.next().await {
             rows1 += rb?.num_rows();

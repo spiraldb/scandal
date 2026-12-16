@@ -176,7 +176,7 @@ impl ScanWorker {
         self.maybe_append_speculative_list_reads(candidates, &buffers, &mut reads);
         self.submit_io(
             execution,
-            MorselResumePoint::Project(resume),
+            MorselContinuation::Project(resume),
             reads,
             buffers,
         )
@@ -193,7 +193,7 @@ impl ScanWorker {
                 execution,
                 &buffers,
                 std::mem::take(&mut resume.async_leaves),
-                MorselResumePoint::Project(resume),
+                MorselContinuation::Project(resume),
             );
         }
         if resume.lists {
@@ -229,7 +229,7 @@ impl ScanWorker {
         if !missing.is_empty() {
             return self.submit_io(
                 execution,
-                MorselResumePoint::DistinctDictValues {
+                MorselContinuation::DistinctDictValues {
                     values_plan,
                     key_dtype,
                 },
@@ -262,7 +262,7 @@ impl ScanWorker {
                 execution,
                 buffers,
                 uncached_async_leaves,
-                MorselResumePoint::DistinctDictValues {
+                MorselContinuation::DistinctDictValues {
                     values_plan,
                     key_dtype,
                 },

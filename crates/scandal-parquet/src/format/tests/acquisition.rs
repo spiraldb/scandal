@@ -124,7 +124,7 @@ impl Trace {
             let mut repoll = match worker.step()? {
                 ScanWorkerProgress::Compute(work) => {
                     trace.compute_turns += 1;
-                    worker.complete(work.execute()?)?;
+                    worker.complete(work.execute())?;
                     continue;
                 }
                 ScanWorkerProgress::Batch(batch) => {
@@ -174,7 +174,7 @@ impl Trace {
                         repoll = match worker.step()? {
                             ScanWorkerProgress::Compute(work) => {
                                 trace.compute_turns += 1;
-                                worker.complete(work.execute()?)?;
+                                worker.complete(work.execute())?;
                                 continue;
                             }
                             ScanWorkerProgress::Blocked(waiter) => waiter.has_advanced(),

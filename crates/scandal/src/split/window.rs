@@ -956,7 +956,7 @@ mod tests {
                 .flatten()
                 .filter(|r| r % 2 == 1)
                 .collect();
-            Box::pin(async move { Ok(RowSet::from_indices(odds)) })
+            Box::pin(async move { Ok(RowSet::from_indices(odds).unwrap()) })
         }
     }
 
@@ -974,9 +974,7 @@ mod tests {
         let mut out = Vec::new();
         loop {
             match worker.step().expect("step") {
-                ScanWorkerProgress::Compute(work) => {
-                    worker.complete(work.execute().unwrap()).unwrap()
-                }
+                ScanWorkerProgress::Compute(work) => worker.complete(work.execute()).unwrap(),
                 ScanWorkerProgress::Batch(arr) => {
                     let prim = arr.execute::<PrimitiveArray>(&mut ctx).expect("prim");
                     out.extend_from_slice(prim.as_slice::<u64>());
@@ -999,7 +997,7 @@ mod tests {
         let included_plan = Arc::new(Plan::Deleted {
             data: Arc::clone(&base_leaf),
             deletes: Arc::new(KeepOnlyDeleteSource {
-                keep: RowSet::from_indices(vec![1, 4, 6, 8]),
+                keep: RowSet::from_indices(vec![1, 4, 6, 8]).unwrap(),
             }),
         });
         let sliced_included = WindowedPlan::slice(&included_plan, 3..9)?;

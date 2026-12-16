@@ -25,24 +25,24 @@ fn delayed_merges_keep_disjoint_selector_winners() -> VortexResult<()> {
     let mut worker = scan.worker();
     let first = next_work(&mut worker)?;
     let second = next_work(&mut worker)?;
-    worker.complete(second.execute()?)?;
-    worker.complete(first.execute()?)?;
+    worker.complete(second.execute())?;
+    worker.complete(first.execute())?;
     let prefix = next_work(&mut worker)?;
     assert_eq!(prefix.delivery_row_start(), None);
 
     // The prefix is away. Decoding and merging the suffix must still progress.
     let third = next_work(&mut worker)?;
     let fourth = next_work(&mut worker)?;
-    worker.complete(fourth.execute()?)?;
-    worker.complete(third.execute()?)?;
+    worker.complete(fourth.execute())?;
+    worker.complete(third.execute())?;
     let suffix = next_work(&mut worker)?;
     assert_eq!(suffix.delivery_row_start(), None);
-    worker.complete(suffix.execute()?)?;
+    worker.complete(suffix.execute())?;
     assert!(matches!(worker.step()?, ScanWorkerProgress::Blocked(_)));
-    worker.complete(prefix.execute()?)?;
+    worker.complete(prefix.execute())?;
     let final_pair = next_work(&mut worker)?;
     assert_eq!(final_pair.delivery_row_start(), None);
-    worker.complete(final_pair.execute()?)?;
+    worker.complete(final_pair.execute())?;
     assert!(matches!(worker.step()?, ScanWorkerProgress::Done));
     assert_eq!(worker.finish_aggregates()?, expected(8));
     Ok(())
@@ -138,7 +138,7 @@ impl LazyNode for SummaryFile {
 
 fn offload(worker: &mut ScanWorker) -> VortexResult<()> {
     let work = next_work(worker)?;
-    worker.complete(thread::spawn(move || work.execute()).join().unwrap()?)
+    worker.complete(thread::spawn(move || work.execute()).join().unwrap())
 }
 
 #[test]

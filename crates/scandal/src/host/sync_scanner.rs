@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use smallvec::SmallVec;
 use vortex_array::{ArrayRef, ExecutionCtx};
-use vortex_error::VortexResult;
+use vortex_error::{VortexResult, vortex_bail};
 
 use crate::scan::{InlineExecutor, Scan, ScanWorker, ScanWorkerProgress};
 use crate::sync::Waiter;
@@ -57,8 +57,19 @@ impl fmt::Debug for SyncArrayScanner {
 
 impl SyncArrayScanner {
     /// Creates a `SyncArrayScanner` with `num_workers` workers sharing `scan`'s frontier and memory budget.
-    #[must_use]
-    pub fn new(scan: Arc<Scan>, num_workers: usize, io_driver: Arc<dyn HostIoDriver>) -> Self {
+    /// Rejects worker-local accumulators and drivers requiring a separate async
+    /// pump before registering workers.
+    pub fn try_new(
+        scan: Arc<Scan>,
+        num_workers: usize,
+        io_driver: Arc<dyn HostIoDriver>,
+    ) -> VortexResult<Self> {
+        if scan.retains_accumulators() {
+            vortex_bail!("Worker accumulators do not produce array batches");
+        }
+        if !io_driver.supports_blocking() {
+            vortex_bail!("SyncArrayScanner requires a blocking I/O driver");
+        }
         // Reserve this host's place until its workers have all registered.
         // Other hosts can still have live or unstarted consumers at Drop.
         let _resume_lease = scan.acquire_lease();
@@ -67,7 +78,7 @@ impl SyncArrayScanner {
             .map(|_| WorkerSlot::Active(Box::new(scan.worker())))
             .collect();
         let exec_ctx = ExecutionCtx::new(scan.session().clone());
-        Self {
+        Ok(Self {
             scan,
             workers,
             pending_waiters: Vec::with_capacity(n),
@@ -75,7 +86,7 @@ impl SyncArrayScanner {
             rr_cursor: 0,
             io_driver,
             exec_ctx,
-        }
+        })
     }
 
     /// Returns the shared `Scan`.
@@ -148,6 +159,11 @@ impl SyncArrayScanner {
                 return Ok(None);
             }
 
+            // A scanner may move to a different thread and routers may
+            // acquire asynchronous routes between calls.
+            if !self.io_driver.supports_blocking() {
+                vortex_bail!("I/O driver can no longer make blocking progress");
+            }
             let completed = self.io_driver.drive_sync(self.scan.scheduler(), 64);
             if completed > 0 || saw_yield {
                 continue;

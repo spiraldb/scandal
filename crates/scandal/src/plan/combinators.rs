@@ -12,6 +12,7 @@
 
 mod projection;
 
+use crate::kernel::row_set::RowSetRepr;
 use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
@@ -326,13 +327,13 @@ impl LeafNode for RowIdLeaf {
 
         match &self.dtype {
             DType::Primitive(PType::U64, _) => {
-                let buf: Buffer<u64> = match rows {
-                    RowSet::Empty => Buffer::empty(),
-                    RowSet::Range(r) => Buffer::from_iter(r.clone().map(|o| base + o)),
-                    RowSet::Indices(idx) => Buffer::from_iter(idx.iter().map(|&o| base + o)),
-                    other => {
+                let buf: Buffer<u64> = match rows.repr() {
+                    RowSetRepr::Empty => Buffer::empty(),
+                    RowSetRepr::Range(r) => Buffer::from_iter(r.clone().map(|o| base + o)),
+                    RowSetRepr::Indices(idx) => Buffer::from_iter(idx.iter().map(|&o| base + o)),
+                    _ => {
                         let mut out = BufferMut::<u64>::with_capacity(len);
-                        for run in other.to_runs_vec() {
+                        for run in rows.to_runs_vec() {
                             out.extend(run.map(|o| base + o));
                         }
                         out.freeze()
@@ -341,9 +342,9 @@ impl LeafNode for RowIdLeaf {
                 Ok(PrimitiveArray::new(buf, validity).into_array())
             }
             DType::Primitive(PType::I64, _) => {
-                let buf: Buffer<i64> = match rows {
-                    RowSet::Empty => Buffer::empty(),
-                    RowSet::Range(r) => {
+                let buf: Buffer<i64> = match rows.repr() {
+                    RowSetRepr::Empty => Buffer::empty(),
+                    RowSetRepr::Range(r) => {
                         let max_id =
                             base.checked_add(r.end.saturating_sub(1)).ok_or_else(|| {
                                 vortex_err!("RowIdLeaf i64 overflow at base={base}, end={}", r.end)
@@ -355,7 +356,7 @@ impl LeafNode for RowIdLeaf {
                         let b = Buffer::from_iter(r.clone().map(|o| (base + o) as i64));
                         b
                     }
-                    RowSet::Indices(idx) => {
+                    RowSetRepr::Indices(idx) => {
                         let mut out = BufferMut::<i64>::with_capacity(len);
                         for &o in idx.iter() {
                             let v = i64::try_from(base.saturating_add(o))
@@ -364,9 +365,9 @@ impl LeafNode for RowIdLeaf {
                         }
                         out.freeze()
                     }
-                    other => {
+                    _ => {
                         let mut out = BufferMut::<i64>::with_capacity(len);
-                        for run in other.to_runs_vec() {
+                        for run in rows.to_runs_vec() {
                             for o in run {
                                 let v = i64::try_from(base.saturating_add(o)).map_err(|_| {
                                     vortex_err!("RowIdLeaf ordinal overflow for i64")

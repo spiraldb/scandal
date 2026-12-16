@@ -115,7 +115,7 @@ fn run_vortex_s3_scan(
     for _ in 0..8_192_u32 {
         match worker.step()? {
             ScanWorkerProgress::Compute(work) => {
-                worker.complete(work.execute()?)?;
+                worker.complete(work.execute())?;
                 continue;
             }
             ScanWorkerProgress::Batch(arr) => {

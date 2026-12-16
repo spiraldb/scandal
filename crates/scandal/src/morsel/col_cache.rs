@@ -386,8 +386,8 @@ mod tests {
         cache.insert_full(slot, 6, arr);
 
         let r0 = RowSet::from_range(0..6);
-        let r1 = RowSet::from_indices(vec![0, 2, 4, 5]);
-        let r2 = RowSet::from_indices(vec![2, 5]);
+        let r1 = RowSet::from_indices(vec![0, 2, 4, 5]).unwrap();
+        let r2 = RowSet::from_indices(vec![2, 5]).unwrap();
         let m1 = Mask::from_iter([true, false, true, false, true, true]);
         let m2 = Mask::from_iter([false, true, false, true]);
 
@@ -422,7 +422,7 @@ mod tests {
         let sparse = SlotId(usize::MAX);
         let dense = SlotId(1);
         let rows = RowSet::from_range(0..4);
-        let selected = RowSet::from_indices(vec![1, 3]);
+        let selected = RowSet::from_indices(vec![1, 3]).unwrap();
         let array = PrimitiveArray::from_iter([10_i32, 20, 30, 40]).into_array();
         cache.insert_narrowed(
             sparse,

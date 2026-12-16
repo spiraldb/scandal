@@ -46,10 +46,7 @@ mod tests {
         tm.insert(1_000_000);
         let mut blob = PuffinDv::encode(&tm)?;
         let parsed = PuffinDv::parse(&blob)?;
-        match parsed {
-            RowSet::Roaring(got) => assert_eq!(*got, tm),
-            other => vortex_bail!("expected RowSet::Roaring, got {other:?}"),
-        }
+        assert_eq!(parsed, RowSet::from_roaring(tm)?);
 
         // Corrupt last CRC byte -> must error
         let last = blob.len() - 1;
@@ -177,7 +174,9 @@ mod tests {
             rows: 5,
             dtype: dtype.clone(),
         })));
-        let deletes = Arc::new(PosDeleteSource::preloaded(RowSet::from_indices(vec![1, 3])));
+        let deletes = Arc::new(PosDeleteSource::preloaded(RowSet::from_indices(vec![
+            1, 3,
+        ])?));
         let deleted_plan = Arc::new(Plan::Deleted { data, deletes });
         let request = ScanRequest::new(None, scandal::plan::Emit::project_all(&dtype));
         let scan = Scan::open(deleted_plan, request, ScanOrder::RowOrdered)?;
@@ -187,7 +186,7 @@ mod tests {
         loop {
             match w.step()? {
                 ScanWorkerProgress::Compute(work) => {
-                    w.complete(work.execute()?)?;
+                    w.complete(work.execute())?;
                     continue;
                 }
                 ScanWorkerProgress::Batch(arr) => {
@@ -323,7 +322,7 @@ mod tests {
                         saw_opaque: Arc::clone(&f2_opaque),
                     }))),
                     delete_source: Some(Arc::new(PosDeleteSource::preloaded(
-                        RowSet::from_indices(vec![5, 99]),
+                        RowSet::from_indices(vec![5, 99])?,
                     ))),
                 },
             ],
@@ -358,7 +357,7 @@ mod tests {
                 .into_plan(),
                 delete_source: Some(Arc::new(PosDeleteSource::preloaded(RowSet::from_indices(
                     vec![100],
-                )))),
+                )?))),
             }],
         )?;
         assert!(rt.block_on(bad_oob_snap.expand(&request, &mut io)).is_err());
@@ -378,7 +377,7 @@ mod tests {
                 .into_plan(),
                 delete_source: Some(Arc::new(PosDeleteSource::preloaded(RowSet::from_indices(
                     vec![1],
-                )))),
+                )?))),
             }],
         )?;
         assert!(
@@ -435,23 +434,23 @@ mod tests {
         assert_ne!(src_a.cache_digest(), src_b.cache_digest());
         assert_ne!(src_a.cache_digest(), src_c.cache_digest());
 
-        let pre_1 = PosDeleteSource::preloaded(RowSet::from_indices(vec![2, 10]));
-        let pre_2 = PosDeleteSource::preloaded(RowSet::from_indices(vec![2, 11]));
+        let pre_1 = PosDeleteSource::preloaded(RowSet::from_indices(vec![2, 10])?);
+        let pre_2 = PosDeleteSource::preloaded(RowSet::from_indices(vec![2, 11])?);
         assert!(pre_1.cache_digest().is_some());
         assert_ne!(pre_1.cache_digest(), pre_2.cache_digest());
 
         // 4. `ChainedDeleteSource` & `ValidatedDeleteSource` (via `IcebergSnapshotNode::expand`)
         //    combine inner digests and fail closed if ANY inner source lacks an identity.
         let chained_ok = ChainedDeleteSource::new(vec![
-            Arc::new(PosDeleteSource::preloaded(RowSet::from_indices(vec![1]))),
-            Arc::new(PosDeleteSource::preloaded(RowSet::from_indices(vec![2]))),
+            Arc::new(PosDeleteSource::preloaded(RowSet::from_indices(vec![1])?)),
+            Arc::new(PosDeleteSource::preloaded(RowSet::from_indices(vec![2])?)),
         ]);
         let chained_changed = ChainedDeleteSource::new(vec![
-            Arc::new(PosDeleteSource::preloaded(RowSet::from_indices(vec![1]))),
-            Arc::new(PosDeleteSource::preloaded(RowSet::from_indices(vec![3]))),
+            Arc::new(PosDeleteSource::preloaded(RowSet::from_indices(vec![1])?)),
+            Arc::new(PosDeleteSource::preloaded(RowSet::from_indices(vec![3])?)),
         ]);
         let chained_fail_closed = ChainedDeleteSource::new(vec![
-            Arc::new(PosDeleteSource::preloaded(RowSet::from_indices(vec![1]))),
+            Arc::new(PosDeleteSource::preloaded(RowSet::from_indices(vec![1])?)),
             Arc::new(PosDeleteSource::lazy_sorted(
                 vec![2],
                 Arc::new(AtomicUsize::new(0)),

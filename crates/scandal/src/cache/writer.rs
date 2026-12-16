@@ -5,6 +5,7 @@
 //! returning to the producer. Only backend writes run in the background.
 //! A paused backend therefore cannot pin scan inputs through array aliases.
 
+use crate::kernel::row_set::RowSetRepr;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -65,13 +66,13 @@ impl CacheWritePayload {
     pub fn estimated_bytes(&self) -> usize {
         match self {
             Self::Raw(buf) => buf.len().max(1),
-            Self::RowSet(rs) => match rs {
-                RowSet::Empty => 8,
-                RowSet::Range(_) => 24,
-                RowSet::Runs(runs) => 16usize.saturating_add(runs.len().saturating_mul(16)),
-                RowSet::Bitmap { mask, .. } => 32usize.saturating_add(mask.len().div_ceil(8)),
-                RowSet::Roaring(rb) => 32usize.saturating_add(rb.serialized_size()),
-                RowSet::Indices(idx) => 16usize.saturating_add(idx.len().saturating_mul(8)),
+            Self::RowSet(rs) => match rs.repr() {
+                RowSetRepr::Empty => 8,
+                RowSetRepr::Range(_) => 24,
+                RowSetRepr::Runs(runs) => 16usize.saturating_add(runs.len().saturating_mul(16)),
+                RowSetRepr::Bitmap { mask, .. } => 32usize.saturating_add(mask.len().div_ceil(8)),
+                RowSetRepr::Roaring(rb) => 32usize.saturating_add(rb.serialized_size()),
+                RowSetRepr::Indices(idx) => 16usize.saturating_add(idx.len().saturating_mul(8)),
             },
             Self::Array { array, .. } => usize::try_from(array.nbytes())
                 .unwrap_or(usize::MAX)

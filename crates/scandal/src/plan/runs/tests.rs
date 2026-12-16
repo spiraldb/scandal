@@ -316,14 +316,11 @@ fn every_selection_encoding_preserves_ragged_partition_coordinates() -> VortexRe
     for bits in 0..512_u32 {
         let points: Vec<u64> = (0..9).filter(|&row| bits & (1 << row) != 0).collect();
         let encodings = [
-            RowSet::from_indices(points.clone()),
+            RowSet::from_indices(points.clone()).unwrap(),
             RowSet::from_ranges(points.iter().map(|&r| r..r + 1)),
-            RowSet::Indices(Arc::from(points.clone())),
-            RowSet::Bitmap {
-                base: 0,
-                mask: Mask::from_iter((0..9).map(|i| bits & (1 << i) != 0)),
-            },
-            RowSet::Roaring(Arc::new(points.iter().copied().collect())),
+            RowSet::indexed(Arc::from(points.clone())).unwrap(),
+            RowSet::from_mask(0, Mask::from_iter((0..9).map(|i| bits & (1 << i) != 0))).unwrap(),
+            RowSet::from_roaring(points.iter().copied().collect()).unwrap(),
         ];
         let mut expected = Vec::new();
         let mut start = 0;

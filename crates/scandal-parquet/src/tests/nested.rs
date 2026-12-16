@@ -337,7 +337,7 @@ fn s4_shredded_pack_50_struct_leaves_shares_dremel_cache_and_s5_fsl_skip() -> Vo
         "Projecting 2 of 50 sub-fields must read a tiny fraction of file bytes ({bytes_2_of_50} vs {file_len})"
     );
 
-    // 2. Verify `S5`: `FixedSizeList<f32, 64>` with sparse `RowSet::Indices` skips unselected vector pages!
+    // 2. Verify `S5`: `FixedSizeList<f32, 64>` with sparse `RowSet` (Indices) skips unselected vector pages!
     let fsl_dtype = session
         .arrow()
         .from_arrow_field(schema_map.arrow_schema().field(1))?;
@@ -354,7 +354,7 @@ fn s4_shredded_pack_50_struct_leaves_shares_dremel_cache_and_s5_fsl_skip() -> Vo
         true,
         session,
     );
-    let sparse_rows = RowSet::from_indices(vec![5, 185]); // Only 2 of 10 pages!
+    let sparse_rows = RowSet::from_indices(vec![5, 185])?; // Only 2 of 10 pages!
     let full_fsl_bytes = u64::try_from(meta.row_group(0).column(50).compressed_size()).unwrap_or(1);
     let planned = pack_fsl.planned_ranges(&sparse_rows, &[50])?;
     let fetched_fsl_bytes: u64 = planned.iter().map(|r| r.end - r.start).sum();
@@ -452,7 +452,7 @@ fn s1_variant_and_canonical_extension_types_uuid_json() -> VortexResult<()> {
     for _ in 0..32 {
         match worker.step()? {
             ScanWorkerProgress::Compute(work) => {
-                worker.complete(work.execute()?)?;
+                worker.complete(work.execute())?;
                 continue;
             }
             ScanWorkerProgress::Batch(arr) => batches.push(arr),
@@ -606,7 +606,7 @@ fn selective_dict_multi_conjunct_float_and_int_filter_scan() -> VortexResult<()>
     for _ in 0..256 {
         match worker.step()? {
             ScanWorkerProgress::Compute(work) => {
-                worker.complete(work.execute()?)?;
+                worker.complete(work.execute())?;
                 continue;
             }
             ScanWorkerProgress::Batch(arr) => total += arr.len(),
@@ -837,7 +837,7 @@ fn nested_field_mask_prunes_parquet_struct_and_shredded_variant_leaves_with_zero
         let mut rows = 0;
         for _ in 0..256 {
             match worker.step()? {
-                ScanWorkerProgress::Compute(work) => worker.complete(work.execute()?)?,
+                ScanWorkerProgress::Compute(work) => worker.complete(work.execute())?,
                 ScanWorkerProgress::Done => break,
                 ScanWorkerProgress::Batch(batch) => rows += batch.len(),
                 ScanWorkerProgress::Blocked(_) | ScanWorkerProgress::Yield => {
@@ -860,7 +860,7 @@ fn nested_field_mask_prunes_parquet_struct_and_shredded_variant_leaves_with_zero
     for _ in 0..1024_u64 {
         match worker.step()? {
             ScanWorkerProgress::Compute(work) => {
-                worker.complete(work.execute()?)?;
+                worker.complete(work.execute())?;
                 continue;
             }
             ScanWorkerProgress::Batch(arr) => batches.push(arr),

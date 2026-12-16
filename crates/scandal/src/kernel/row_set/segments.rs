@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use vortex_mask::{AllOr, Mask};
 
-use super::RowSet;
+use super::{RowSet, RowSetRepr};
 
 /// A suspended projection retains only the shared selection, boundaries and
 /// cursors. No list of intersections is built ahead of consumption.
@@ -27,20 +27,20 @@ impl RowSet {
     /// to avoid walking every container during admission.
     pub(crate) fn selection_bytes(&self) -> usize {
         match self {
-            Self::Empty | Self::Range(_) => 0,
-            Self::Runs(runs) => size_of_val(runs.as_ref()),
-            Self::Indices(rows) => size_of_val(rows.as_ref()),
-            Self::Bitmap {
+            Self(RowSetRepr::Empty) | Self(RowSetRepr::Range(_)) => 0,
+            Self(RowSetRepr::Runs(runs)) => size_of_val(runs.as_ref()),
+            Self(RowSetRepr::Indices(rows)) => size_of_val(rows.as_ref()),
+            Self(RowSetRepr::Bitmap {
                 mask: Mask::Values(values),
                 ..
-            } => values
+            }) => values
                 .bit_buffer()
                 .len()
                 .div_ceil(8)
                 .saturating_add(values.cached_indices().map_or(0, size_of_val))
                 .saturating_add(values.cached_slices().map_or(0, size_of_val)),
-            Self::Bitmap { .. } => 0,
-            Self::Roaring(rows) => usize::try_from(rows.len())
+            Self(RowSetRepr::Bitmap { .. }) => 0,
+            Self(RowSetRepr::Roaring(rows)) => usize::try_from(rows.len())
                 .unwrap_or(usize::MAX)
                 .saturating_mul(size_of::<u64>()),
         }
@@ -56,8 +56,8 @@ impl RowSet {
         reverse: bool,
     ) -> SelectedSegments {
         let len = match &self {
-            Self::Runs(runs) => runs.len(),
-            Self::Indices(rows) => rows.len(),
+            Self(RowSetRepr::Runs(runs)) => runs.len(),
+            Self(RowSetRepr::Indices(rows)) => rows.len(),
             _ => 0,
         };
         SelectedSegments {
@@ -120,9 +120,9 @@ impl SelectedSegments {
     fn consume(&mut self, local: Range<u64>) -> u64 {
         let entries = &mut self.entries;
         match &self.selected {
-            RowSet::Empty => 0,
-            RowSet::Range(range) => overlap(range, &local),
-            RowSet::Runs(runs) => {
+            RowSet(RowSetRepr::Empty) => 0,
+            RowSet(RowSetRepr::Range(range)) => overlap(range, &local),
+            RowSet(RowSetRepr::Runs(runs)) => {
                 let mut count = 0;
                 // Retain a straddling run for the next segment.
                 while entries.start < entries.end {
@@ -144,7 +144,7 @@ impl SelectedSegments {
                 }
                 count
             }
-            RowSet::Indices(rows) => {
+            RowSet(RowSetRepr::Indices(rows)) => {
                 let mut count = 0;
                 if self.reverse {
                     while entries.start < entries.end && rows[entries.end - 1] >= local.start {
@@ -159,8 +159,8 @@ impl SelectedSegments {
                 }
                 count
             }
-            RowSet::Roaring(rows) => rows.range_cardinality(local),
-            RowSet::Bitmap { base, mask } => {
+            RowSet(RowSetRepr::Roaring(rows)) => rows.range_cardinality(local),
+            RowSet(RowSetRepr::Bitmap { base, mask }) => {
                 let offset = |row: u64| {
                     usize::try_from(row.saturating_sub(*base))
                         .unwrap_or(usize::MAX)
@@ -180,8 +180,8 @@ impl SelectedSegments {
     fn next_delivery_row(&self) -> Option<u64> {
         if !self.reverse {
             let row = match &self.selected {
-                RowSet::Runs(runs) => runs.get(self.entries.start)?.start,
-                RowSet::Indices(rows) => *rows.get(self.entries.start)?,
+                RowSet(RowSetRepr::Runs(runs)) => runs.get(self.entries.start)?.start,
+                RowSet(RowSetRepr::Indices(rows)) => *rows.get(self.entries.start)?,
                 other => other.first_at_or_after(self.start - self.morsel.start)?,
             };
             return self.morsel.start.checked_add(row);
@@ -189,16 +189,16 @@ impl SelectedSegments {
 
         let last = self.morsel.end - self.start - 1;
         let row = match &self.selected {
-            RowSet::Empty => return None,
-            RowSet::Range(range) => range.end.checked_sub(1)?,
-            RowSet::Runs(runs) => runs[self.entries.clone()].last()?.end - 1,
-            RowSet::Indices(rows) => *rows[self.entries.clone()].last()?,
-            RowSet::Roaring(rows) => {
+            RowSet(RowSetRepr::Empty) => return None,
+            RowSet(RowSetRepr::Range(range)) => range.end.checked_sub(1)?,
+            RowSet(RowSetRepr::Runs(runs)) => runs[self.entries.clone()].last()?.end - 1,
+            RowSet(RowSetRepr::Indices(rows)) => *rows[self.entries.clone()].last()?,
+            RowSet(RowSetRepr::Roaring(rows)) => {
                 let mut iter = rows.iter();
                 iter.advance_back_to(last);
                 iter.next_back()?
             }
-            RowSet::Bitmap { base, mask } => {
+            RowSet(RowSetRepr::Bitmap { base, mask }) => {
                 let len = usize::try_from(last.checked_sub(*base)? + 1)
                     .unwrap_or(usize::MAX)
                     .min(mask.len());
@@ -229,10 +229,7 @@ mod tests {
     #[test]
     fn retained_mask_accounts_for_cached_views_without_requesting_them() {
         let mask = Mask::from_indices(65_536, (0..65_536).step_by(2));
-        let rows = RowSet::Bitmap {
-            base: 0,
-            mask: mask.clone(),
-        };
+        let rows = RowSet::from_mask(0, mask.clone()).unwrap();
         let before = rows.selection_bytes();
         let Mask::Values(values) = &mask else {
             unreachable!()
@@ -251,13 +248,13 @@ mod tests {
         let rows: Vec<u64> = (2..18).chain(33..39).chain(43..44).collect();
         let ends = [3, 8, 13, 14, 20, 26, 29, 38, 40, 42, 51, 60, 70];
         for selected in [
-            RowSet::Empty,
+            RowSet::empty(),
             RowSet::from_range(0..47),
             RowSet::from_range(4..30),
             RowSet::from_ranges([2..18, 33..39, 43..44]),
-            RowSet::Indices(Arc::from(rows.as_slice())),
-            RowSet::from_mask(2, Mask::from_iter((2..44).map(|row| rows.contains(&row)))),
-            RowSet::from_roaring(rows.iter().copied().collect()),
+            RowSet::indexed(Arc::from(rows.as_slice())).unwrap(),
+            RowSet::from_mask(2, Mask::from_iter((2..44).map(|row| rows.contains(&row)))).unwrap(),
+            RowSet::from_roaring(rows.iter().copied().collect()).unwrap(),
         ] {
             for reverse in [false, true] {
                 let mut expected = Vec::new();
@@ -285,10 +282,10 @@ mod tests {
         let ends: Arc<[u64]> = (1..=10_000).map(|i| i * 10).collect();
         let rows = [0, 1, 49_999, 50_000, 99_999];
         for selected in [
-            RowSet::Indices(Arc::from(rows)),
+            RowSet::indexed(Arc::from(rows)).unwrap(),
             RowSet::from_ranges([0..2, 49_999..50_001, 99_999..100_000]),
-            RowSet::from_roaring(rows.into_iter().collect()),
-            RowSet::from_mask(0, Mask::from_iter((0..100_000).map(|i| rows.contains(&i)))),
+            RowSet::from_roaring(rows.into_iter().collect()).unwrap(),
+            RowSet::from_mask(0, Mask::from_iter((0..100_000).map(|i| rows.contains(&i)))).unwrap(),
         ] {
             for reverse in [false, true] {
                 let mut cursor =

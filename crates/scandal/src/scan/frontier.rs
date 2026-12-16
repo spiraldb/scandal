@@ -943,7 +943,7 @@ mod tests {
             panic!("expected sequence")
         };
         let (run, covered) = PartitionRun::from_sequence(100, sequence, true, SeekGranularity::Row)
-            .with_selection(RowSet::from_indices(vec![4, 66]), true)
+            .with_selection(RowSet::from_indices(vec![4, 66]).unwrap(), true)
             .unwrap();
         // The retained physical children are 3..13 and 63..68 in a 75-row parent.
         assert_eq!(covered, 107..172);

@@ -63,7 +63,7 @@ fn terminal_runs_revoke_only_their_own_progress_before_outstanding_buffers_retur
     let io = Arc::new(IoScheduler::new(IoLimits::unlimited(), Some(pool.clone())));
     let (left, _left_worker, task) = load(&io, "left")?;
     let (right, mut owner, next) = load(&io, "right")?;
-    let result = next.execute()?;
+    let result = next.execute();
     let acquire = || pool.try_acquire_checked(4, BudgetIntent::UnrankedDemand);
     assert!(matches!(acquire()?, BudgetAcquire::Blocked(_)));
     left.cancel();
@@ -196,7 +196,7 @@ struct Interrupted<'a> {
 
 impl WorkerExecutor for Interrupted<'_> {
     fn before_compute(&mut self) -> VortexResult<()> {
-        self.first.complete(self.held.take().unwrap().execute()?)?;
+        self.first.complete(self.held.take().unwrap().execute())?;
         self.delivered = Some(self.first.expect_batch()?);
         panic!("speculation interrupted after peer delivery")
     }
@@ -246,14 +246,14 @@ fn a_peer_limit_retires_speculation_before_late_acknowledgment() -> VortexResult
         panic!("expected live input")
     };
     let delivered = {
-        peer.complete(winner.execute()?)?;
+        peer.complete(winner.execute())?;
         peer.expect_batch()?
     };
     assert_eq!(delivered.len(), 1);
     assert!(wait.has_advanced());
     assert!(acquire().is_err());
     assert_eq!(ceiling.0.load(Ordering::SeqCst), 8);
-    let late = held.execute()?;
+    let late = held.execute();
     let _listener = pool
         .waiter()
         .register_scoped(Waker::from(Arc::new(Panic)))
@@ -308,13 +308,13 @@ fn async_leaf_offload_protects_the_array_without_a_raw_buffer() -> VortexResult<
     let (scan, mut owner, format) = load_plan(&io, plan)?;
     let acquire = || pool.try_acquire_checked(4, BudgetIntent::UnrankedDemand);
     assert_eq!(format.delivery_row_start(), None);
-    owner.complete(format.execute()?)?;
+    owner.complete(format.execute())?;
     assert!(matches!(acquire()?, BudgetAcquire::Blocked(_)));
     let ScanWorkerProgress::Compute(task) = owner.step()? else {
         panic!("expected payload decode after terminal reader");
     };
     assert!(matches!(acquire()?, BudgetAcquire::Blocked(_)));
-    let result = task.execute()?;
+    let result = task.execute();
     let BudgetAcquire::Blocked(wait) = acquire()? else {
         panic!("still held")
     };

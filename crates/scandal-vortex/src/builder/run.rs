@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use scandal::io::{IoScheduler, ObjectId, ObjectSpec};
 use scandal::kernel::{CompositeKeySpec, ProbeKey, RowKey, SortOrder};
-use scandal::operator::probe::{KeySpanReadPlan, ZoneKeySpans};
+use scandal::operator::ordered::{KeySpanReadPlan, ZoneKeySpans};
 use scandal::plan::{FieldId, IoCx, Plan};
 use vortex_array::buffer::BufferHandle;
 use vortex_error::{VortexResult, vortex_bail};
@@ -12,7 +12,7 @@ use vortex_file::Footer;
 use vortex_session::VortexSession;
 
 use super::VortexPlanBuilder;
-use crate::sorted_probe::{VortexKeySpans, VortexZoneMetaSpec};
+use crate::ordered::{VortexKeySpans, VortexZoneMetaSpec};
 
 /// A whole-file plan and the physical metadata from the same open. Object IDs
 /// are local to the scheduler that opened the run.

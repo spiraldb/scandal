@@ -390,7 +390,7 @@ impl<'a> ScanRun<'a> {
                 data: plan,
                 restriction: RowRestriction::Include(RowSet::from_indices(
                     sparse.iter().map(|i| i - CLIP.start).collect(),
-                )),
+                )?),
             })
         } else {
             plan
@@ -414,7 +414,7 @@ impl<'a> ScanRun<'a> {
         loop {
             match worker.step()? {
                 ScanWorkerProgress::Compute(work) => {
-                    worker.complete(work.execute()?)?;
+                    worker.complete(work.execute())?;
                 }
                 ScanWorkerProgress::Batch(arr) => {
                     got.extend_from_slice(

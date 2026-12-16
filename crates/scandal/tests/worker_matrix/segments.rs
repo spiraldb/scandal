@@ -94,7 +94,7 @@ fn one_morsel_keeps_its_remaining_segments_available_to_a_replacement_worker() -
         let batch = loop {
             match worker.step()? {
                 ScanWorkerProgress::Compute(work) => {
-                    worker.complete(work.execute()?)?;
+                    worker.complete(work.execute())?;
                     continue;
                 }
                 ScanWorkerProgress::Batch(array) => break array,

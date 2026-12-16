@@ -1,5 +1,6 @@
 //! Compact selections in the ordinal space of a validated zone partition.
 
+use crate::kernel::row_set::RowSetRepr;
 use std::ops::Range;
 
 use vortex_buffer::BitBufferMut;
@@ -16,7 +17,7 @@ impl ZoneSet {
         // A fragmented bitmap may have thousands of runs in a single zone.
         // Probe by zone only when there are fewer probes than bitmap words
         // and potential runs. Sparse points and fine cuts keep the run walk.
-        if let RowSet::Bitmap { base, mask } = rows
+        if let RowSetRepr::Bitmap { base, mask } = rows.repr()
             && !matches!(
                 bounds,
                 ZoneBounds::Fixed {
@@ -40,7 +41,10 @@ impl ZoneSet {
                         .zone_row_range(zone)
                         .is_some_and(|range| rows.overlaps_range(range))
                 });
-                return Self(RowSet::from_mask(first, Mask::from_iter(hits)));
+                return Self(
+                    RowSet::from_mask(first, Mask::from_iter(hits))
+                        .unwrap_or_else(|_| unreachable!("rows are bounded by the input extent")),
+                );
             }
         }
         Self(project(bounds, rows, |run| {
@@ -73,7 +77,10 @@ impl ZoneSet {
     }
 
     pub(crate) fn from_mask(mask: Mask) -> Self {
-        Self(RowSet::from_mask(0, mask))
+        Self(
+            RowSet::from_mask(0, mask)
+                .unwrap_or_else(|_| unreachable!("rows are bounded by the input extent")),
+        )
     }
 
     pub(crate) fn rows(&self, bounds: &ZoneBounds) -> RowSet {
@@ -118,11 +125,11 @@ impl ZoneSet {
     pub(crate) fn ordinals(&self) -> impl Iterator<Item = usize> + '_ {
         // Consume even fragmented bitmaps directly, without a temporary index.
         let mut bitmap = None;
-        let runs: &[Range<u64>] = match &self.0 {
-            RowSet::Empty => &[],
-            RowSet::Range(run) => std::slice::from_ref(run),
-            RowSet::Runs(runs) => runs,
-            RowSet::Bitmap { base, mask } => {
+        let runs: &[Range<u64>] = match self.0.repr() {
+            RowSetRepr::Empty => &[],
+            RowSetRepr::Range(run) => std::slice::from_ref(run),
+            RowSetRepr::Runs(runs) => runs,
+            RowSetRepr::Bitmap { base, mask } => {
                 if let AllOr::Some(bits) = mask.bit_buffer() {
                     bitmap = Some(bits.set_slices().flat_map(move |(start, end)| {
                         let base = *base as usize;
@@ -133,12 +140,12 @@ impl ZoneSet {
             }
             _ => &[],
         };
-        let points = match &self.0 {
-            RowSet::Indices(points) => points.as_ref(),
+        let points = match self.0.repr() {
+            RowSetRepr::Indices(points) => points.as_ref(),
             _ => &[],
         };
-        let roaring = match &self.0 {
-            RowSet::Roaring(rows) => Some(rows.iter()),
+        let roaring = match self.0.repr() {
+            RowSetRepr::Roaring(rows) => Some(rows.iter()),
             _ => None,
         };
         runs.iter()
@@ -161,18 +168,18 @@ fn project(bounds: &ZoneBounds, input: &RowSet, map: impl Fn(Range<u64>) -> Rang
         rows_per_zone: 1,
         row_count,
     } = bounds
-        && matches!(input, RowSet::Bitmap { .. })
+        && input.is_bitmap()
     {
         return input.intersect_range(0..*row_count);
     }
     let Some(span) = input.bounds().map(&map) else {
-        return RowSet::Empty;
+        return RowSet::empty();
     };
     if span.is_empty() {
-        return RowSet::Empty;
+        return RowSet::empty();
     }
-    if matches!(input, RowSet::Range(_)) {
-        return RowSet::Range(span);
+    if matches!(input.repr(), RowSetRepr::Range(_)) {
+        return RowSet::from_range(span);
     }
 
     // Promote fragmented output once descriptors cost as much as a bitmap
@@ -215,24 +222,25 @@ fn project(bounds: &ZoneBounds, input: &RowSet, map: impl Fn(Range<u64>) -> Rang
         }
     });
     match bitmap {
-        Some(bits) => RowSet::from_mask(span.start, Mask::from_buffer(bits.freeze())),
+        Some(bits) => RowSet::from_mask(span.start, Mask::from_buffer(bits.freeze()))
+            .unwrap_or_else(|_| unreachable!("rows are bounded by the input extent")),
         // Isolated hits probe a sibling bitmap directly. A mask spanning
         // the distance between them could be much larger than the result.
         None if runs.len() > 1 && runs.iter().all(|r| r.end - r.start == 1) => {
-            RowSet::Indices(runs.into_iter().map(|r| r.start).collect())
+            RowSet::indexed(runs.into_iter().map(|r| r.start).collect())
+                .unwrap_or_else(|_| unreachable!("normalized singleton runs are ordered"))
         }
-        None => RowSet::from_sorted_disjoint_runs(runs),
+        None => RowSet::from_ranges(runs),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
 
     use roaring::RoaringTreemap;
     use vortex_mask::Mask;
 
-    use super::{RowSet, ZoneBounds, ZoneSet};
+    use super::{RowSet, RowSetRepr, ZoneBounds, ZoneSet};
 
     fn check(bounds: &ZoneBounds, rows: &RowSet) {
         let touched = ZoneSet::touched(bounds, rows);
@@ -285,20 +293,21 @@ mod tests {
                 row_count: n,
             },
         ] {
-            check(&bounds, &RowSet::Empty);
-            check(&bounds, &RowSet::Range(5..n + 10));
+            check(&bounds, &RowSet::empty());
+            check(&bounds, &RowSet::from_range(5..n + 10));
             for threshold in [0, 1, 500, 999, 1000] {
                 let points: Vec<_> = (3..n + 9).filter(|&i| i * 499 % 1000 < threshold).collect();
-                let bitmap = RowSet::Bitmap {
-                    base: 3,
-                    mask: Mask::from_iter((3..n + 9).map(|i| i * 499 % 1000 < threshold)),
-                };
+                let bitmap = RowSet::from_mask(
+                    3,
+                    Mask::from_iter((3..n + 9).map(|i| i * 499 % 1000 < threshold)),
+                )
+                .unwrap();
                 let roaring: RoaringTreemap = points.iter().copied().collect();
                 for rows in [
-                    RowSet::Runs(bitmap.to_runs_vec().into()),
+                    RowSet::from_ranges(bitmap.to_runs_vec()),
                     bitmap,
-                    RowSet::Roaring(Arc::new(roaring)),
-                    RowSet::Indices(points.into()),
+                    RowSet::from_roaring(roaring).unwrap(),
+                    RowSet::indexed(points.into()).unwrap(),
                 ] {
                     check(&bounds, &rows);
                 }
@@ -335,10 +344,7 @@ mod tests {
                     }));
                     check(
                         &bounds,
-                        &RowSet::Bitmap {
-                            base: 901,
-                            mask: mask.slice(offset..offset + len),
-                        },
+                        &RowSet::from_mask(901, mask.slice(offset..offset + len)).unwrap(),
                     );
                 }
             }
@@ -354,22 +360,25 @@ mod tests {
         };
         let points = [middle - 1, middle, middle + 1, middle * 3 + 1];
         for sparse in [
-            RowSet::Indices(points.into()),
-            RowSet::from_roaring(points.into_iter().collect()),
+            RowSet::indexed(points.into()).unwrap(),
+            RowSet::from_roaring(points.into_iter().collect()).unwrap(),
         ] {
             let whole = ZoneSet::whole(&bounds, &sparse);
             let touched = ZoneSet::touched(&bounds, &sparse);
-            assert_eq!(whole.rows(&bounds), RowSet::Range(middle - 1..middle + 2));
+            assert_eq!(
+                whole.rows(&bounds),
+                RowSet::from_range(middle - 1..middle + 2)
+            );
             assert_eq!(
                 touched.difference(&whole).rows(&bounds),
-                RowSet::Range(middle * 3..middle * 3 + 2)
+                RowSet::from_range(middle * 3..middle * 3 + 2)
             );
         }
         let fringe = ZoneSet::from_mask(Mask::from_iter([true, false, true]));
-        let dense = RowSet::Range(1..middle * 3 + 2);
+        let dense = RowSet::from_range(1..middle * 3 + 2);
         let whole = ZoneSet::whole(&bounds, &dense);
-        assert!(matches!(whole.0, RowSet::Range(_)));
-        assert_eq!(whole.union(&fringe).0, RowSet::Range(0..middle + 1));
-        assert_eq!(whole.rows(&bounds), RowSet::Range(3..middle * 3 + 2));
+        assert!(matches!(whole.0.repr(), RowSetRepr::Range(_)));
+        assert_eq!(whole.union(&fringe).0, RowSet::from_range(0..middle + 1));
+        assert_eq!(whole.rows(&bounds), RowSet::from_range(3..middle * 3 + 2));
     }
 }

@@ -63,7 +63,7 @@ impl ScanWorker {
     pub(super) fn submit_io(
         &mut self,
         execution: MorselExecution,
-        resume_point: MorselResumePoint,
+        resume_point: MorselContinuation,
         reads: ReadDependencies,
         buffers: ReadBuffers,
     ) -> VortexResult<()> {
@@ -73,7 +73,7 @@ impl ScanWorker {
     pub(super) fn submit_with_hints(
         &mut self,
         mut execution: MorselExecution,
-        resume_point: MorselResumePoint,
+        resume_point: MorselContinuation,
         mut reads: ReadDependencies,
         carried_bufs: ReadBuffers,
         hints: Vec<IoRequest>,
@@ -83,14 +83,14 @@ impl ScanWorker {
         let prefetch = reads.optional().len();
         reads.extend_missing(hints, &carried_bufs);
         if let Some(observer) = &self.registration.bindings.evidence_observer
-            && let MorselResumePoint::Filter { order, step, .. }
-            | MorselResumePoint::DictValues { order, step, .. }
-            | MorselResumePoint::DictCodes { order, step, .. } = &resume_point
+            && let MorselContinuation::Filter { cursor, .. }
+            | MorselContinuation::DictValues { cursor, .. }
+            | MorselContinuation::DictCodes { cursor, .. } = &resume_point
             && let Some((first, rest)) = reads.required().split_first()
         {
             let event = |id, target| crate::scan::EvidenceEvent::FilterRead {
                 id,
-                conjunct: order[*step],
+                conjunct: cursor.current(),
                 physical_start: execution.morsel.physical_row_range().start,
                 target,
             };

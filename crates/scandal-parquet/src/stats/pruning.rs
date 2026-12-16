@@ -15,7 +15,7 @@ use scandal::format::{ExpansionRequest, ResidentSelection};
 #[cfg(feature = "probe")]
 use scandal::kernel::{ProbeKey, SortOrder, ZoneKeySpan};
 #[cfg(feature = "probe")]
-use scandal::operator::probe::KeySpanRequest;
+use scandal::operator::ordered::KeySpanRequest;
 #[cfg(feature = "probe")]
 use scandal::plan::FieldId;
 use scandal::plan::{FieldMaskOps, FieldPath, ZoneBounds, ZoneSource};

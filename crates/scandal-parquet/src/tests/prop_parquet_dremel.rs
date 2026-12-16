@@ -122,7 +122,7 @@ fn read_with_scandal(
     for _ in 0..10_000 {
         match w.step()? {
             ScanWorkerProgress::Compute(work) => {
-                w.complete(work.execute()?)?;
+                w.complete(work.execute())?;
                 continue;
             }
             ScanWorkerProgress::Batch(arr) => {

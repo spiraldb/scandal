@@ -97,7 +97,7 @@ impl Siblings {
         for _ in 0..256 {
             match worker.step()? {
                 ScanWorkerProgress::Compute(work) => {
-                    worker.complete(work.execute()?)?;
+                    worker.complete(work.execute())?;
                     continue;
                 }
                 ScanWorkerProgress::Yield => {}
@@ -172,7 +172,7 @@ fn floating_sum_permission_releases_the_suffix_while_the_prefix_is_blocked() -> 
         for _ in 0..32 {
             match worker.step()? {
                 ScanWorkerProgress::Compute(work) => {
-                    worker.complete(work.execute()?)?;
+                    worker.complete(work.execute())?;
                     continue;
                 }
                 ScanWorkerProgress::Yield => continue,
@@ -333,7 +333,7 @@ fn selectors_skip_null_extremes_around_nested_lazy_prefix_and_resident_suffix() 
     for _ in 0..256 {
         match worker.step()? {
             ScanWorkerProgress::Compute(work) => {
-                worker.complete(work.execute()?)?;
+                worker.complete(work.execute())?;
                 continue;
             }
             ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => {}
@@ -362,12 +362,12 @@ fn selectors_survive_reverse_worker_completion_and_registration_order_merge() ->
     let mut peer_done = false;
     match peer.step()? {
         ScanWorkerProgress::Yield => {}
-        ScanWorkerProgress::Compute(suffix) => peer.complete(suffix.execute()?)?,
+        ScanWorkerProgress::Compute(suffix) => peer.complete(suffix.execute())?,
         ScanWorkerProgress::Blocked(_) => {} // Serializing an ordered reduction is also legal.
         ScanWorkerProgress::Done => peer_done = true,
         ScanWorkerProgress::Batch(_) => panic!("unexpected batch from scalar reduction"),
     }
-    owner.complete(work.execute()?)?;
+    owner.complete(work.execute())?;
     assert_eq!(finish_pair(owner, peer, peer_done)?, expected(4));
     Ok(())
 }
@@ -383,7 +383,7 @@ fn finish_pair(
             if !*done {
                 match worker.step()? {
                     ScanWorkerProgress::Compute(work) => {
-                        worker.complete(work.execute()?)?;
+                        worker.complete(work.execute())?;
                         continue;
                     }
                     ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => {}
@@ -445,7 +445,7 @@ fn checked_sum_finishes_both_lazy_siblings_before_resident_suffix() -> VortexRes
     for _ in 0..256 {
         match worker.step()? {
             ScanWorkerProgress::Compute(work) => {
-                worker.complete(work.execute()?)?;
+                worker.complete(work.execute())?;
                 continue;
             }
             ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => {}
@@ -496,7 +496,7 @@ fn checked_sum_cannot_dispatch_past_outstanding_compute() -> VortexResult<()> {
     };
     let host = Arc::new(ReductionWake::default());
     let _registration = turnover.register_scoped(host.clone().into()).expect("park");
-    owner.complete(first.execute()?)?;
+    owner.complete(first.execute())?;
     assert!(
         !turnover.has_advanced(),
         "ordinary work must not wake parked peers"
@@ -587,7 +587,7 @@ fn nested_directory_cannot_revoke_an_opaque_parent_expansion_permit() -> VortexR
         for _ in 0..32 {
             match worker.step()? {
                 ScanWorkerProgress::Compute(work) => {
-                    worker.complete(work.execute()?)?;
+                    worker.complete(work.execute())?;
                     continue;
                 }
                 ScanWorkerProgress::Done => break,
@@ -635,7 +635,7 @@ fn checked_sum_inherits_one_expansion_permit_through_nested_files() -> VortexRes
     for _ in 0..256 {
         match worker.step()? {
             ScanWorkerProgress::Compute(work) => {
-                worker.complete(work.execute()?)?;
+                worker.complete(work.execute())?;
                 continue;
             }
             ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => {}
@@ -792,12 +792,12 @@ fn independent_retirement_tracks_every_outstanding_compute() -> VortexResult<()>
         let ScanWorkerProgress::Compute(second) = owner.step()? else {
             panic!("expected suffix compute")
         };
-        owner.complete(second.execute()?)?;
+        owner.complete(second.execute())?;
         let ScanWorkerProgress::Blocked(waiter) = owner.step()? else {
             panic!("prefix still outstanding")
         };
         if !abandon {
-            owner.complete(first.execute()?)?;
+            owner.complete(first.execute())?;
             assert!(waiter.has_advanced());
         }
         drop(owner);
@@ -811,7 +811,7 @@ fn independent_retirement_tracks_every_outstanding_compute() -> VortexResult<()>
                 panic!("replacement must inherit an unissued merge")
             };
             assert!(merge.delivery_row_start().is_none());
-            replacement.complete(merge.execute()?)?;
+            replacement.complete(merge.execute())?;
             assert!(matches!(replacement.step()?, ScanWorkerProgress::Done));
             assert_eq!(replacement.finish_aggregates()?, expected(4));
         }
@@ -868,14 +868,14 @@ fn mixed_selectors_keep_the_live_checked_sum_prefix_across_compute_and_handoff()
     let ScanWorkerProgress::Compute(work) = owner.step()? else {
         panic!("expected a prefix decode");
     };
-    owner.complete(work.execute()?)?;
+    owner.complete(work.execute())?;
     drop(owner);
 
     let mut next = scan.worker();
     let ScanWorkerProgress::Compute(work) = next.step()? else {
         panic!("expected a suffix decode");
     };
-    let result = work.execute()?;
+    let result = work.execute();
     assert!(matches!(next.step()?, ScanWorkerProgress::Blocked(_)));
     next.complete(result)?;
     assert!(matches!(next.step()?, ScanWorkerProgress::Done));

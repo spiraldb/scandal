@@ -14,12 +14,14 @@
 //! are shared services and inputs.
 
 mod compute;
-#[cfg(feature = "probe")]
+#[cfg(any(feature = "probe", feature = "merge"))]
 pub(crate) use compute::SerialCompute;
 pub use compute::{ComputeResult, ComputeWork};
 
 #[cfg(feature = "merge")]
 pub mod merge;
+#[cfg(any(feature = "probe", feature = "merge"))]
+pub mod ordered;
 #[cfg(feature = "probe")]
 pub mod probe;
 pub mod scan;

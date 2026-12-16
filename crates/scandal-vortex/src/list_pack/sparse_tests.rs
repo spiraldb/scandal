@@ -91,7 +91,7 @@ fn read_boundary(
     let result = loop {
         match worker.step()? {
             ScanWorkerProgress::Compute(work) => {
-                worker.complete(work.execute()?)?;
+                worker.complete(work.execute())?;
                 continue;
             }
             ScanWorkerProgress::Batch(batch) => break batch,

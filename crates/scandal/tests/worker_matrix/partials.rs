@@ -110,7 +110,7 @@ fn one_dense_morsel_survives_a_paused_consumer_and_worker_handoff() -> VortexRes
     loop {
         match worker.step()? {
             ScanWorkerProgress::Compute(work) => {
-                worker.complete(work.execute()?)?;
+                worker.complete(work.execute())?;
                 continue;
             }
             ScanWorkerProgress::Yield => {}
@@ -136,7 +136,7 @@ fn one_dense_morsel_survives_a_paused_consumer_and_worker_handoff() -> VortexRes
                 loop {
                     match producer.step()? {
                         ScanWorkerProgress::Compute(work) => {
-                            producer.complete(work.execute()?)?;
+                            producer.complete(work.execute())?;
                             continue;
                         }
                         ScanWorkerProgress::Batch(batch) => {
@@ -181,12 +181,12 @@ fn pending_host_compute_still_owns_partial_windows() -> VortexResult<()> {
             continue;
         }
         let mut batches = Vec::new();
-        worker.complete(work.execute()?)?;
+        worker.complete(work.execute())?;
         assert!(waiter.has_advanced());
         loop {
             match worker.step()? {
                 ScanWorkerProgress::Compute(work) => {
-                    worker.complete(work.execute()?)?;
+                    worker.complete(work.execute())?;
                     continue;
                 }
                 ScanWorkerProgress::Done => break,
@@ -317,7 +317,7 @@ fn suspended_partial_holds_the_expansion_permit_until_the_last_window() -> Vorte
         while batches.len() < 3 {
             match owner.step()? {
                 ScanWorkerProgress::Compute(work) => {
-                    owner.complete(work.execute()?)?;
+                    owner.complete(work.execute())?;
                     continue;
                 }
                 ScanWorkerProgress::Batch(batch) => batches.push(batch),

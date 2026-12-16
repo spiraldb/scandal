@@ -102,19 +102,15 @@ fn nested_masks_skip_deleted_pages_and_pin_original_leaf_ordinals() -> VortexRes
             opens: Arc::clone(&opens),
             allowed: vec![(3, page), (900_000_000, Arc::clone(&right))],
         })),
-        deletes: Arc::new(ResolvedKeepDeleteSource::new(RowSet::from_indices(vec![
-            1,
-            14,
-            15,
-            3_600_000_000,
-            3_600_000_002,
-            3_600_000_003,
-        ]))),
+        deletes: Arc::new(ResolvedKeepDeleteSource::new(
+            RowSet::from_indices(vec![1, 14, 15, 3_600_000_000, 3_600_000_002, 3_600_000_003])
+                .unwrap(),
+        )),
     });
 
     let window = OrderedWindow::bind(&plan, 5..3_600_000_003, 2)?;
     assert_eq!(window.through, 3_600_000_003);
-    assert_eq!(window.rows, RowSet::from_indices(vec![1, 2, 4]));
+    assert_eq!(window.rows, RowSet::from_indices(vec![1, 2, 4]).unwrap());
     for _ in 0..3 {
         let Plan::Concat(seq) = window.plan.as_ref() else {
             vortex_bail!("expected two pinned partitions");
@@ -126,7 +122,10 @@ fn nested_masks_skip_deleted_pages_and_pin_original_leaf_ordinals() -> VortexRes
         assert!(Arc::ptr_eq(&parts[0].partition_plan(None)?, &left));
         assert!(Arc::ptr_eq(&parts[1].partition_plan(None)?, &right));
         assert_eq!(parts[0].local_rows, RowSet::from_range(1..2));
-        assert_eq!(parts[1].local_rows, RowSet::from_indices(vec![0, 2]));
+        assert_eq!(
+            parts[1].local_rows,
+            RowSet::from_indices(vec![0, 2]).unwrap()
+        );
     }
     assert_eq!(opens.load(Ordering::Relaxed), 2);
     Ok(())

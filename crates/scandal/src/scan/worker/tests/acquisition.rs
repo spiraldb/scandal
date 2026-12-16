@@ -98,7 +98,7 @@ fn positive_proofs_price_and_prefetch_only_unresolved_pages() -> VortexResult<()
             let mut count = 0;
             loop {
                 match worker.step()? {
-                    ScanWorkerProgress::Compute(work) => worker.complete(work.execute()?)?,
+                    ScanWorkerProgress::Compute(work) => worker.complete(work.execute())?,
                     ScanWorkerProgress::Done => break,
                     ScanWorkerProgress::Batch(batch) => count += batch.len(),
                     ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => {
@@ -146,7 +146,7 @@ fn positive_proofs_price_and_prefetch_only_unresolved_pages() -> VortexResult<()
         let mut rounds = 0;
         loop {
             match worker.step()? {
-                ScanWorkerProgress::Compute(work) => worker.complete(work.execute()?)?,
+                ScanWorkerProgress::Compute(work) => worker.complete(work.execute())?,
                 ScanWorkerProgress::Done => break,
                 ScanWorkerProgress::Batch(batch) => got.extend_from_slice(
                     batch.execute::<PrimitiveArray>(&mut ctx)?.as_slice::<i64>(),
@@ -243,7 +243,7 @@ fn declined_async_leaf_hook_keeps_only_the_outstanding_filter_and_payload() -> V
     let mut worker = scan.worker();
     loop {
         match worker.step()? {
-            ScanWorkerProgress::Compute(work) => worker.complete(work.execute()?)?,
+            ScanWorkerProgress::Compute(work) => worker.complete(work.execute())?,
             ScanWorkerProgress::Done => break,
             ScanWorkerProgress::Yield => {}
             other => vortex_bail!("unexpected scalar reduction step {other:?}"),

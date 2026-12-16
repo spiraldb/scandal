@@ -100,7 +100,7 @@ impl ScanWorker {
         if !missing.is_empty() {
             return self.submit_io(
                 execution,
-                MorselResumePoint::UnnestOffsets { target },
+                MorselContinuation::UnnestOffsets { target },
                 missing,
                 carried,
             );

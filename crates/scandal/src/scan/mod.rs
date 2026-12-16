@@ -222,9 +222,7 @@ mod tests {
             let mut any_active = false;
             for w in &mut workers {
                 match w.step().expect("worker step") {
-                    ScanWorkerProgress::Compute(work) => {
-                        w.complete(work.execute().unwrap()).unwrap()
-                    }
+                    ScanWorkerProgress::Compute(work) => w.complete(work.execute()).unwrap(),
                     ScanWorkerProgress::Batch(arr) => {
                         assert!(arr.dtype().is_struct());
                         total_rows += arr.len();
@@ -326,7 +324,7 @@ mod tests {
         let mut phys_reads = Vec::new();
         loop {
             match w.step().expect("step") {
-                ScanWorkerProgress::Compute(work) => w.complete(work.execute().unwrap()).unwrap(),
+                ScanWorkerProgress::Compute(work) => w.complete(work.execute()).unwrap(),
                 ScanWorkerProgress::Done => break,
                 ScanWorkerProgress::Batch(_) => panic!("pruned zone must not emit batches"),
                 ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => {}
@@ -393,7 +391,7 @@ mod tests {
             for w in &mut workers {
                 match w.step().expect("step") {
                     ScanWorkerProgress::Compute(work) => {
-                        w.complete(work.execute().unwrap()).unwrap();
+                        w.complete(work.execute()).unwrap();
                         any_active = true;
                     }
                     ScanWorkerProgress::Batch(arr) => {
@@ -546,7 +544,7 @@ mod tests {
         let mut w = scan.worker();
         loop {
             match w.step().expect("step") {
-                ScanWorkerProgress::Compute(work) => w.complete(work.execute().unwrap()).unwrap(),
+                ScanWorkerProgress::Compute(work) => w.complete(work.execute()).unwrap(),
                 ScanWorkerProgress::Done => break,
                 ScanWorkerProgress::Batch(_) => panic!("0%-match morsel must not emit batches"),
                 ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => {}
@@ -656,7 +654,7 @@ mod tests {
 
         for _ in 0..32 {
             match w.step().expect("step") {
-                ScanWorkerProgress::Compute(work) => w.complete(work.execute().unwrap()).unwrap(),
+                ScanWorkerProgress::Compute(work) => w.complete(work.execute()).unwrap(),
                 ScanWorkerProgress::Batch(arr) => emitted.push(arr),
                 ScanWorkerProgress::Done => break,
                 ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => {}
@@ -740,9 +738,7 @@ mod tests {
             let mut active = Vec::with_capacity(workers.len());
             for mut w in workers.drain(..) {
                 match w.step().expect("step") {
-                    ScanWorkerProgress::Compute(work) => {
-                        w.complete(work.execute().unwrap()).unwrap()
-                    }
+                    ScanWorkerProgress::Compute(work) => w.complete(work.execute()).unwrap(),
                     ScanWorkerProgress::Batch(arr) => {
                         total_rows += arr.len();
                         active.push(w);
@@ -1046,7 +1042,7 @@ mod tests {
 
         for _ in 0..32_u64 {
             match w.step().expect("step must succeed with projected dtype") {
-                ScanWorkerProgress::Compute(work) => w.complete(work.execute().unwrap()).unwrap(),
+                ScanWorkerProgress::Compute(work) => w.complete(work.execute()).unwrap(),
                 ScanWorkerProgress::Batch(arr) => batches.push(arr),
                 ScanWorkerProgress::Done => break,
                 ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => {}

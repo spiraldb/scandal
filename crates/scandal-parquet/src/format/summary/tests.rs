@@ -238,7 +238,7 @@ fn assert_footer_scan(
         scheduler.take_reads(32, &mut reads);
         assert!(reads.is_empty(), "footer aggregate issued a read");
         match progress {
-            ScanWorkerProgress::Compute(work) => worker.complete(work.execute()?)?,
+            ScanWorkerProgress::Compute(work) => worker.complete(work.execute())?,
             ScanWorkerProgress::Done => {
                 assert_eq!(worker.finish_aggregates()?, [expected]);
                 return Ok(());

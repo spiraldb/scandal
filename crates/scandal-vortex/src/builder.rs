@@ -30,7 +30,7 @@ use crate::registry::{
 };
 use crate::stats::{PrunedWindows, VortexFileZoneSource, VortexZonePruner};
 
-#[cfg(feature = "probe")]
+#[cfg(any(feature = "probe", feature = "merge"))]
 pub(crate) mod run;
 #[cfg(test)]
 mod tests;
@@ -123,7 +123,7 @@ impl VortexPlanBuilder {
         self
     }
 
-    #[cfg(any(test, feature = "probe"))]
+    #[cfg(any(test, any(feature = "probe", feature = "merge")))]
     /// Configures intra-chunk morsel target rows (`None` aligns morsels strictly to natural
     /// `ChunkedLayout` boundaries — ideal for high-latency cloud object storage so zero chunks
     /// are split across separate round-trips!).

@@ -3,7 +3,7 @@
 mod plan;
 mod summary;
 mod zone_maps;
-#[cfg(feature = "probe")]
+#[cfg(any(feature = "probe", feature = "merge"))]
 mod zone_table;
 mod zones;
 
@@ -25,7 +25,7 @@ use vortex_file::Footer;
 use vortex_layout::segments::SegmentSource;
 use vortex_session::VortexSession;
 
-#[cfg(feature = "probe")]
+#[cfg(any(feature = "probe", feature = "merge"))]
 pub(crate) use self::zone_table::VortexZoneTable;
 use crate::DecodedZoneStatsCache;
 use crate::builder::read_footer;

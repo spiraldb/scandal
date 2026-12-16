@@ -144,7 +144,7 @@ fn resident_proofs_precede_delete_admission_and_survive_handoff() -> VortexResul
             ScanWorkerProgress::Blocked(_) | ScanWorkerProgress::Yield
         ));
         let result =
-            std::thread::scope(|scope| scope.spawn(move || work.execute()).join().unwrap())?;
+            std::thread::scope(|scope| scope.spawn(move || work.execute()).join().unwrap());
         assert!(matches!(
             worker.step()?,
             ScanWorkerProgress::Blocked(_) | ScanWorkerProgress::Yield
@@ -156,7 +156,7 @@ fn resident_proofs_precede_delete_admission_and_survive_handoff() -> VortexResul
             match worker.step()? {
                 ScanWorkerProgress::Compute(work) => {
                     let result =
-                        thread::scope(|scope| scope.spawn(move || work.execute()).join().unwrap())?;
+                        thread::scope(|scope| scope.spawn(move || work.execute()).join().unwrap());
                     worker.complete(result)?;
                 }
                 ScanWorkerProgress::Yield => {}
@@ -222,7 +222,7 @@ fn disjoint_postings_retire_a_blocked_sibling_across_selection_handoff() -> Vort
         .zip([0, 1, 0])
         .map(|(object, first)| {
             let target = ReadTarget::new(object, ByteRead::range(0, 1));
-            let rows = RowSet::from_indices((first..4096).step_by(2).collect());
+            let rows = RowSet::from_indices((first..4096).step_by(2).collect()).unwrap();
             Arc::new(Plan::indexed(
                 data.clone(),
                 Arc::new(Postings(target, rows)),
@@ -297,7 +297,7 @@ fn disjoint_postings_retire_a_blocked_sibling_across_selection_handoff() -> Vort
                 ScanWorkerProgress::Blocked(_) | ScanWorkerProgress::Yield
             ));
             assert_eq!(scopes.lock().len(), prior);
-            let result = thread::scope(|s| s.spawn(move || work.execute()).join().unwrap())?;
+            let result = thread::scope(|s| s.spawn(move || work.execute()).join().unwrap());
             assert!(matches!(
                 worker.step()?,
                 ScanWorkerProgress::Blocked(_) | ScanWorkerProgress::Yield
@@ -405,7 +405,7 @@ fn preview_observes_peer_commitments_added_while_result_is_held() -> VortexResul
     for _ in 0..16 {
         match worker.step()? {
             ScanWorkerProgress::Compute(work) => {
-                let result = thread::spawn(move || work.execute()).join().unwrap()?;
+                let result = thread::spawn(move || work.execute()).join().unwrap();
                 if page.previewed.get().is_some() && transfer.is_none() {
                     assert!(price.get().is_none());
                     assert_eq!(io.resource_snapshot().queued_logical_reads, 0);

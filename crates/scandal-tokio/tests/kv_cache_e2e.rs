@@ -448,7 +448,7 @@ mod kv_cache_e2e_suite {
             let progress = worker.step()?;
             assert!(!scan.scheduler().has_formable_io());
             match progress {
-                ScanWorkerProgress::Compute(work) => break work.execute()?,
+                ScanWorkerProgress::Compute(work) => break work.execute(),
                 ScanWorkerProgress::Yield => continue,
                 ScanWorkerProgress::Blocked(waiter) => waiter.wait().await,
                 other => return Err(vortex_err!("expected cache compute, got {other:?}")),

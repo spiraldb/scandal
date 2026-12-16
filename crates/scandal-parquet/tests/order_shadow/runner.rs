@@ -116,7 +116,7 @@ impl Fixture {
         for step in 0..10_000 {
             match worker.step()? {
                 ScanWorkerProgress::Compute(work) => {
-                    worker.complete(work.execute_with(&mut ctx)?)?
+                    worker.complete(work.execute_with(&mut ctx))?
                 }
                 ScanWorkerProgress::Batch(batch) => {
                     let fields = batch.execute::<StructArray>(&mut ctx)?;

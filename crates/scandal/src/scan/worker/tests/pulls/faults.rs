@@ -90,7 +90,7 @@ fn a_panicking_completion_wake_cannot_publish_a_truncated_success() -> VortexRes
     let pool = SegmentBudget::new(16).with_accountant(ceiling.clone());
     let io = Arc::new(IoScheduler::new(IoLimits::unlimited(), Some(pool)));
     let (scan, mut owner, task) = progress::load(&io, "offload")?;
-    let result = task.execute()?;
+    let result = task.execute();
     let ScanWorkerProgress::Blocked(wait) = owner.step()? else {
         panic!("missing completion wait")
     };
@@ -111,8 +111,8 @@ fn a_rejected_completion_cannot_poison_the_receiver_on_unwind() -> VortexResult<
     let io = Arc::new(IoScheduler::default());
     let (_source, mut owner, foreign) = progress::load(&io, "foreign")?;
     let (target, mut receiver, own) = progress::load(&io, "own")?;
-    let foreign = foreign.execute()?;
-    let own = own.execute()?;
+    let foreign = foreign.execute();
+    let own = own.execute();
     let ScanWorkerProgress::Blocked(wait) = owner.step()? else {
         panic!("expected parked compute_issuer")
     };

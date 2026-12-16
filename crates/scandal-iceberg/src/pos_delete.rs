@@ -175,7 +175,7 @@ impl DeleteSource for PosDeleteSource {
                     deleted.push(pos);
                 }
             }
-            Ok(RowSet::from_indices(deleted))
+            RowSet::from_indices(deleted)
         }))
     }
 

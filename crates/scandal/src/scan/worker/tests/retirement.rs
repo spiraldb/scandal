@@ -34,7 +34,7 @@ fn pruning_the_pioneer_releases_the_next_file_without_repolling() -> VortexResul
             panic!("file must wait for the pioneer")
         };
         assert!(!waiter.has_advanced());
-        owner.complete(head.execute()?)?;
+        owner.complete(head.execute())?;
         drop(owner);
         assert!(
             waiter.has_advanced(),
@@ -68,7 +68,7 @@ fn parked_peers_do_not_outlive_their_wait() -> VortexResult<()> {
     }
     assert_eq!(
         {
-            worker.complete(held.execute()?)?;
+            worker.complete(held.execute())?;
             worker.expect_batch()?
         }
         .len(),
@@ -147,7 +147,7 @@ fn last_deque_removal_cannot_expose_an_empty_frontier_during_handoff() -> Vortex
     for _ in 0..32 {
         match peer.step()? {
             ScanWorkerProgress::Compute(work) => {
-                peer.complete(work.execute()?)?;
+                peer.complete(work.execute())?;
                 continue;
             }
             ScanWorkerProgress::Batch(arr) => rows += arr.len(),

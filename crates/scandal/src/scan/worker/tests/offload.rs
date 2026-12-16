@@ -26,7 +26,7 @@ fn retiring_issuer_fails_before_the_host_releases_its_result() -> VortexResult<(
     for order in ORDERS {
         let scan = projection(order, &[1])?.start();
         let mut compute_issuer = scan.worker();
-        let held = issue(&mut compute_issuer)?.execute()?;
+        let held = issue(&mut compute_issuer)?.execute();
         drop(compute_issuer);
         assert!(scan.worker().step().is_err());
         drop(held);
@@ -46,11 +46,11 @@ fn misdirected_result_fails_only_the_issuing_scan() -> VortexResult<()> {
             } else {
                 other.worker()
             };
-            let foreign = issue(&mut compute_issuer)?.execute()?;
+            let foreign = issue(&mut compute_issuer)?.execute();
             let own = if same_scan {
                 None
             } else {
-                Some(issue(&mut receiver)?.execute()?)
+                Some(issue(&mut receiver)?.execute())
             };
             assert!(receiver.complete(foreign).is_err());
             assert!(compute_issuer.step().is_err());
@@ -87,13 +87,13 @@ fn cancelled_or_satisfied_output_releases_speculation() -> VortexResult<()> {
                 step => panic!("unexpected {step:?} in {order:?} cancel {cancel}"),
             };
             if cancel {
-                let held = first.execute()?;
+                let held = first.execute();
                 scan.cancel();
                 drop(held);
             } else {
                 assert_eq!(
                     {
-                        worker.complete(first.execute()?)?;
+                        worker.complete(first.execute())?;
                         worker.expect_batch()?
                     }
                     .len(),
@@ -122,7 +122,7 @@ fn losing_the_prefix_never_publishes_a_buffered_suffix() -> VortexResult<()> {
         let scan = projection(ScanOrder::RowOrdered, &[11, 22])?.start();
         let mut compute_issuer = scan.worker();
         let first = issue(&mut compute_issuer)?;
-        let last = issue(&mut compute_issuer)?.execute()?;
+        let last = issue(&mut compute_issuer)?.execute();
         compute_issuer.complete(last)?;
         let mut peer = scan.worker();
         let ScanWorkerProgress::Blocked(waiter) = peer.step()? else {
@@ -133,7 +133,7 @@ fn losing_the_prefix_never_publishes_a_buffered_suffix() -> VortexResult<()> {
             .register_scoped(Arc::clone(&wakes).into())
             .expect("park");
         if executed {
-            let held = first.execute()?;
+            let held = first.execute();
             assert_eq!(wakes.0.load(Ordering::Relaxed), 0);
             drop(held);
         } else {
@@ -159,7 +159,7 @@ fn exhaustion_waits_for_every_offload_even_in_reverse_completion_order() -> Vort
             panic!("premature EOF")
         };
         let batch = {
-            worker.complete(task.execute()?)?;
+            worker.complete(task.execute())?;
             worker.expect_batch()?
         };
         assert!(waiter.has_advanced());
@@ -201,16 +201,15 @@ fn offloaded_decode_failure_is_published_before_any_suffix() -> VortexResult<()>
     .start();
     let mut compute_issuer = scan.worker();
     let prefix = issue(&mut compute_issuer)?;
-    let suffix = issue(&mut compute_issuer)?.execute()?;
+    let suffix = issue(&mut compute_issuer)?.execute();
     compute_issuer.complete(suffix)?;
     let mut peer = scan.worker();
     let ScanWorkerProgress::Blocked(waiter) = peer.step()? else {
         panic!("missing prefix")
     };
-    let err = std::thread::spawn(move || prefix.execute())
-        .join()
-        .unwrap()
-        .unwrap_err();
+    let failed = std::thread::spawn(move || prefix.execute()).join().unwrap();
+    assert!(!waiter.has_advanced());
+    let err = compute_issuer.complete(failed).unwrap_err();
     assert!(err.to_string().contains("injected prefix decode failure"));
     assert!(waiter.has_advanced());
     assert_eq!(peer.step().unwrap_err().to_string(), err.to_string());
@@ -247,7 +246,7 @@ fn host_completion_wakes_a_worker_parked_on_unrelated_io() -> VortexResult<()> {
     assert_eq!(scheduler.take_reads(2, &mut reads), 1);
     assert_eq!(
         {
-            worker.complete(first.execute()?)?;
+            worker.complete(first.execute())?;
             worker.expect_batch()?
         }
         .len(),
@@ -264,7 +263,7 @@ fn host_completion_wakes_a_worker_parked_on_unrelated_io() -> VortexResult<()> {
     let second = issue(&mut worker)?;
     assert_eq!(
         {
-            worker.complete(second.execute()?)?;
+            worker.complete(second.execute())?;
             worker.expect_batch()?
         }
         .len(),
@@ -291,27 +290,17 @@ fn a_late_failure_cannot_reopen_terminal_input() -> VortexResult<()> {
         let mut worker = scan.worker();
         let prefix = issue(&mut worker)?;
         let suffix = issue(&mut worker)?;
+        // The failure is already computed but remains unaccepted. A limit
+        // may still win and the host must be able to drain committed rows.
+        let failed = suffix.execute();
         if cancel {
             scan.cancel();
             drop(prefix);
         } else {
-            assert_eq!(
-                {
-                    worker.complete(prefix.execute()?)?;
-                    worker.expect_batch()?
-                }
-                .len(),
-                1
-            );
+            worker.complete(prefix.execute())?;
+            assert_eq!(worker.expect_batch()?.len(), 1);
         }
-        assert!(matches!(worker.step()?, ScanWorkerProgress::Done));
-        assert!(
-            suffix
-                .execute()
-                .unwrap_err()
-                .to_string()
-                .contains("injected prefix decode failure")
-        );
+        worker.complete(failed)?;
         assert!(matches!(worker.step()?, ScanWorkerProgress::Done));
         assert_eq!(scan.is_cancelled(), cancel);
     }
@@ -332,7 +321,7 @@ fn a_queued_projection_gets_its_issuer_only_after_handoff() -> VortexResult<()> 
     for _ in 0..2 {
         let work = issue(&mut receiver)?;
         let batch = {
-            receiver.complete(work.execute()?)?;
+            receiver.complete(work.execute())?;
             receiver.expect_batch()?
         };
         values.extend_from_slice(batch.execute::<PrimitiveArray>(&mut ctx)?.as_slice::<i64>());
@@ -444,7 +433,7 @@ fn unreturned_page_plans_fill_the_window_without_parsing_on_the_issuer() -> Vort
         .collect::<VortexResult<Vec<_>>>()?;
     assert_eq!(visits.load(Ordering::Relaxed), 0);
     let last = held.pop().unwrap();
-    let result = std::thread::spawn(move || last.execute()).join().unwrap()?;
+    let result = std::thread::spawn(move || last.execute()).join().unwrap();
     assert_eq!(visits.load(Ordering::Relaxed), 1);
     let ScanWorkerProgress::Blocked(waiter) = worker.step()? else {
         panic!("host-held results still occupy the window")
@@ -454,7 +443,7 @@ fn unreturned_page_plans_fill_the_window_without_parsing_on_the_issuer() -> Vort
     worker.expect_batch()?;
     held.push(issue(&mut worker)?);
     for work in held.into_iter().rev() {
-        worker.complete(work.execute()?)?;
+        worker.complete(work.execute())?;
         worker.expect_batch()?;
     }
     assert!(matches!(worker.step()?, ScanWorkerProgress::Done));
@@ -483,7 +472,7 @@ fn packed_filter_projects_a_sibling_in_the_same_offload() -> VortexResult<()> {
     let scan = Scan::builder(plan, request, ScanOrder::RowOrdered)?.start();
     let mut worker = scan.worker();
     let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
-    let result = issue(&mut worker)?.execute_with(&mut ctx)?;
+    let result = issue(&mut worker)?.execute_with(&mut ctx);
     worker.complete(result)?;
     let ScanWorkerProgress::Batch(batch) = worker.step()? else {
         panic!("a packed leaf must not issue evidence or projection work")

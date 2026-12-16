@@ -659,7 +659,7 @@ fn custom_vortex_layout_lowerer_runs_through_scan_splitter_and_host_stream_dynam
         )?);
         let batches: Vec<vortex_array::ArrayRef> = rt.block_on(async {
             let pump = SharedIoPump::new(Arc::clone(sp_scan.scheduler()), Arc::clone(&driver) as _);
-            let mut st = ScanArrayStream::new(sp_scan, pump, vortex_array::dtype::DType::Null);
+            let mut st = ScanArrayStream::try_new(sp_scan, pump)?;
             let mut out = Vec::new();
             while let Some(rb) = st.next().await {
                 out.push(rb?);
@@ -726,7 +726,7 @@ fn custom_vortex_layout_lowerer_runs_through_scan_splitter_and_host_stream_dynam
 
     let (dyn_rows, dyn_tel) = rt.block_on(async {
         let pump = SharedIoPump::new(Arc::clone(dyn_scan.scheduler()), Arc::clone(&driver) as _);
-        let mut stream = ScanArrayStream::new(dyn_scan, pump, vortex_array::dtype::DType::Null);
+        let mut stream = ScanArrayStream::try_new(dyn_scan, pump)?;
         // Pull Batch #0 (`10_000..10_256`):
         let b0 = stream
             .next()

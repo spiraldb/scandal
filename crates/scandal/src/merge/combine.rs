@@ -21,7 +21,7 @@ use vortex_array::match_each_decimal_value_type;
 use vortex_array::memory::BufferAllocatorRef;
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
-use vortex_buffer::{Alignment, BitBuffer, BitBufferMut, BufferMut};
+use vortex_buffer::{Alignment, BitBuffer, BitBufferMut, Buffer, BufferMut};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use vortex_mask::Mask;
 
@@ -477,18 +477,15 @@ fn assemble_column(
     }
 }
 
-fn flatten_prim_chunks<T>(
+fn flatten_numeric<T: Copy>(
     chunks: &[ArrayRef],
     ctx: &mut ExecutionCtx,
-) -> VortexResult<(PrimitiveArray, Mask)>
-where
-    T: vortex_array::dtype::NativePType + Copy,
-{
+    decode: &impl Fn(&ArrayRef, &mut ExecutionCtx) -> VortexResult<Buffer<T>>,
+) -> VortexResult<(Buffer<T>, Mask)> {
     if chunks.len() == 1 && chunks[0].as_opt::<Chunked>().is_none() {
         let arr = &chunks[0];
         let mask = arr.validity()?.execute_mask(arr.len(), ctx)?;
-        let prim = arr.clone().execute::<PrimitiveArray>(ctx)?;
-        return Ok((prim, mask));
+        return Ok((decode(arr, ctx)?, mask));
     }
 
     let total_len: usize = chunks.iter().map(ArrayRef::len).sum();
@@ -496,25 +493,23 @@ where
     let mut all_true = true;
     let mut chunk_masks: Vec<Mask> = Vec::with_capacity(chunks.len());
 
+    let mut append_leaf = |leaf: &ArrayRef| -> VortexResult<()> {
+        let m = leaf.validity()?.execute_mask(leaf.len(), ctx)?;
+        if !m.all_true() {
+            all_true = false;
+        }
+        chunk_masks.push(m);
+        buf.extend_from_slice(&decode(leaf, ctx)?);
+        Ok(())
+    };
+
     for raw_ch in chunks {
         if let Some(chunked) = raw_ch.as_opt::<Chunked>() {
             for sub in chunked.iter_chunks() {
-                let m = sub.validity()?.execute_mask(sub.len(), ctx)?;
-                if !m.all_true() {
-                    all_true = false;
-                }
-                chunk_masks.push(m);
-                let p = sub.clone().execute::<PrimitiveArray>(ctx)?;
-                buf.extend_from_slice(p.as_slice::<T>());
+                append_leaf(sub)?;
             }
         } else {
-            let m = raw_ch.validity()?.execute_mask(raw_ch.len(), ctx)?;
-            if !m.all_true() {
-                all_true = false;
-            }
-            chunk_masks.push(m);
-            let p = raw_ch.clone().execute::<PrimitiveArray>(ctx)?;
-            buf.extend_from_slice(p.as_slice::<T>());
+            append_leaf(raw_ch)?;
         }
     }
 
@@ -535,15 +530,9 @@ where
         }
         Mask::from_buffer(bits.freeze())
     };
-    let validity = if all_true {
-        Validity::AllValid
-    } else {
-        Validity::from(mask.to_bit_buffer())
-    };
-    Ok((PrimitiveArray::new(buf.freeze(), validity), mask))
+    Ok((buf.freeze(), mask))
 }
 
-#[allow(clippy::cast_possible_truncation)]
 fn assemble_prim<T>(
     per_stream_chunks: &[&[ArrayRef]],
     recipe: &MergeRecipe,
@@ -556,27 +545,45 @@ fn assemble_prim<T>(
 where
     T: vortex_array::dtype::NativePType + Copy + Default,
 {
+    let (values, validity) = assemble_numeric(
+        per_stream_chunks,
+        recipe,
+        out_len,
+        nullable,
+        mode,
+        ctx,
+        add_fn,
+        |array, ctx| {
+            Ok(array
+                .clone()
+                .execute::<PrimitiveArray>(ctx)?
+                .into_buffer::<T>())
+        },
+    )?;
+    Ok(PrimitiveArray::new(values, validity).into_array())
+}
+
+/// Traverse the same span and duplicate recipe for primitive and decimal
+/// payloads. The caller supplies physical decoding and type-specific addition.
+#[allow(clippy::cast_possible_truncation, clippy::too_many_arguments)]
+fn assemble_numeric<T: Copy + Default>(
+    per_stream_chunks: &[&[ArrayRef]],
+    recipe: &MergeRecipe,
+    out_len: usize,
+    nullable: bool,
+    mode: PayloadCombineMode,
+    ctx: &mut ExecutionCtx,
+    add_fn: fn(T, T) -> T,
+    decode: impl Fn(&ArrayRef, &mut ExecutionCtx) -> VortexResult<Buffer<T>>,
+) -> VortexResult<(Buffer<T>, Validity)> {
     let num_streams = per_stream_chunks.len();
-    let mut executed: Vec<Option<(PrimitiveArray, Mask)>> = Vec::with_capacity(num_streams);
+    let mut streams = Vec::with_capacity(num_streams);
     let mut all_valid = true;
-
     for &chunks in per_stream_chunks {
-        if !chunks.is_empty() {
-            let (prim, mask) = flatten_prim_chunks::<T>(chunks, ctx)?;
-            if !mask.all_true() {
-                all_valid = false;
-            }
-            executed.push(Some((prim, mask)));
-        } else {
-            executed.push(None);
-        }
+        let (values, mask) = flatten_numeric(chunks, ctx, &decode)?;
+        all_valid &= mask.all_true();
+        streams.push((values, mask));
     }
-
-    let slices: Vec<&[T]> = executed
-        .iter()
-        .map(|opt| opt.as_ref().map_or(&[][..], |(p, _)| p.as_slice::<T>()))
-        .collect();
-
     if all_valid {
         let mut out = BufferMut::<T>::with_capacity(out_len);
         let mut cursors = vec![0usize; num_streams];
@@ -586,7 +593,7 @@ where
                 let len = (sop & 0x00FF_FFFF) as usize;
                 let start = cursors[s];
                 cursors[s] = start + len;
-                out.extend_from_slice(&slices[s][start..start + len]);
+                out.extend_from_slice(&streams[s].0[start..start + len]);
             }
         } else {
             for &op in &recipe.ops {
@@ -595,19 +602,19 @@ where
                     let len = (op & 0xFFFF_FFFF) as usize;
                     let start = cursors[s];
                     cursors[s] = start + len;
-                    out.extend_from_slice(&slices[s][start..start + len]);
+                    out.extend_from_slice(&streams[s].0[start..start + len]);
                 } else {
                     let entries = recipe.combined_slice(op);
                     match mode {
                         PayloadCombineMode::SumNumeric => {
                             let (s0, p0) = entries[0];
                             cursors[s0 as usize] = (p0 as usize) + 1;
-                            let mut acc = slices[s0 as usize][p0 as usize];
+                            let mut acc = streams[s0 as usize].0[p0 as usize];
                             for &(s_u32, p_u32) in &entries[1..] {
                                 let s = s_u32 as usize;
                                 let p = p_u32 as usize;
                                 cursors[s] = p + 1;
-                                acc = add_fn(acc, slices[s][p]);
+                                acc = add_fn(acc, streams[s].0[p]);
                             }
                             out.push(acc);
                         }
@@ -616,7 +623,7 @@ where
                                 cursors[s_u32 as usize] = (p_u32 as usize) + 1;
                             }
                             if let Some(&(s_u32, p_u32)) = entries.last() {
-                                out.push(slices[s_u32 as usize][p_u32 as usize]);
+                                out.push(streams[s_u32 as usize].0[p_u32 as usize]);
                             }
                         }
                     }
@@ -628,7 +635,7 @@ where
         } else {
             Validity::NonNullable
         };
-        return Ok(PrimitiveArray::new(out.freeze(), validity).into_array());
+        return Ok((out.freeze(), validity));
     }
 
     let mut out = BufferMut::<T>::zeroed(out_len);
@@ -639,9 +646,9 @@ where
     let mut any_null = false;
 
     let read_slot = |s: usize, p: usize| -> Option<T> {
-        let (_, mask) = executed.get(s)?.as_ref()?;
+        let (_, mask) = streams.get(s)?;
         if mask.value(p) {
-            Some(slices[s][p])
+            Some(streams[s].0[p])
         } else {
             None
         }
@@ -653,8 +660,8 @@ where
             let len = (sop & 0x00FF_FFFF) as usize;
             let start = cursors[s];
             cursors[s] = start + len;
-            if let Some((_, mask)) = executed.get(s).and_then(Option::as_ref) {
-                let s_slice = slices[s];
+            if let Some((_, mask)) = streams.get(s) {
+                let s_slice = &streams[s].0;
                 if mask.all_true() {
                     dst[write_pos..write_pos + len].copy_from_slice(&s_slice[start..start + len]);
                     if nullable {
@@ -691,8 +698,8 @@ where
                 let len = (op & 0xFFFF_FFFF) as usize;
                 let start = cursors[s];
                 cursors[s] = start + len;
-                if let Some((_, mask)) = executed.get(s).and_then(Option::as_ref) {
-                    let s_slice = slices[s];
+                if let Some((_, mask)) = streams.get(s) {
+                    let s_slice = &streams[s].0;
                     if mask.all_true() {
                         dst[write_pos..write_pos + len]
                             .copy_from_slice(&s_slice[start..start + len]);
@@ -777,7 +784,7 @@ where
     } else {
         Validity::from(bits.freeze())
     };
-    Ok(PrimitiveArray::new(out.freeze(), validity).into_array())
+    Ok((out.freeze(), validity))
 }
 
 fn flatten_bool_chunks(
@@ -1339,63 +1346,6 @@ impl DecimalAddOp for i256 {
     }
 }
 
-fn flatten_decimal_chunks<D: NativeDecimalType + Copy>(
-    chunks: &[ArrayRef],
-    ctx: &mut ExecutionCtx,
-) -> VortexResult<(vortex_buffer::Buffer<D>, Mask)> {
-    if chunks.len() == 1 && chunks[0].as_opt::<Chunked>().is_none() {
-        let arr = &chunks[0];
-        let mask = arr.validity()?.execute_mask(arr.len(), ctx)?;
-        let dec = arr.clone().execute::<DecimalArray>(ctx)?;
-        return Ok((dec.buffer::<D>(), mask));
-    }
-
-    let total_len: usize = chunks.iter().map(ArrayRef::len).sum();
-    let mut buf = BufferMut::<D>::with_capacity(total_len);
-    let mut all_true = true;
-    let mut chunk_masks: Vec<Mask> = Vec::with_capacity(chunks.len());
-
-    let mut append_leaf = |leaf: &ArrayRef| -> VortexResult<()> {
-        let m = leaf.validity()?.execute_mask(leaf.len(), ctx)?;
-        if !m.all_true() {
-            all_true = false;
-        }
-        chunk_masks.push(m);
-        let d = leaf.clone().execute::<DecimalArray>(ctx)?;
-        buf.extend_from_slice(d.buffer::<D>().as_slice());
-        Ok(())
-    };
-
-    for raw_ch in chunks {
-        if let Some(chunked) = raw_ch.as_opt::<Chunked>() {
-            for sub in chunked.iter_chunks() {
-                append_leaf(sub)?;
-            }
-        } else {
-            append_leaf(raw_ch)?;
-        }
-    }
-
-    let mask = if all_true {
-        Mask::new_true(total_len)
-    } else {
-        let mut bits = BitBufferMut::with_capacity(total_len);
-        for m in chunk_masks {
-            if m.all_true() {
-                bits.append_n(true, m.len());
-            } else if m.all_false() {
-                bits.append_n(false, m.len());
-            } else {
-                for i in 0..m.len() {
-                    bits.append(m.value(i));
-                }
-            }
-        }
-        Mask::from_buffer(bits.freeze())
-    };
-    Ok((buf.freeze(), mask))
-}
-
 #[allow(clippy::cast_possible_truncation, clippy::too_many_arguments)]
 fn assemble_decimal_typed<D>(
     dec_dtype: DecimalDType,
@@ -1410,233 +1360,16 @@ fn assemble_decimal_typed<D>(
 where
     D: NativeDecimalType + Copy + Default,
 {
-    let num_streams = per_stream_chunks.len();
-    let mut executed: Vec<Option<(vortex_buffer::Buffer<D>, Mask)>> =
-        Vec::with_capacity(num_streams);
-    let mut all_valid = true;
-
-    for &chunks in per_stream_chunks {
-        if !chunks.is_empty() {
-            let (buf, mask) = flatten_decimal_chunks::<D>(chunks, ctx)?;
-            if !mask.all_true() {
-                all_valid = false;
-            }
-            executed.push(Some((buf, mask)));
-        } else {
-            executed.push(None);
-        }
-    }
-
-    let slices: Vec<&[D]> = executed
-        .iter()
-        .map(|opt| opt.as_ref().map_or(&[][..], |(b, _)| b.as_slice()))
-        .collect();
-
-    if all_valid {
-        let mut out = BufferMut::<D>::with_capacity(out_len);
-        let mut cursors = vec![0usize; num_streams];
-        if recipe.is_pure_spans() {
-            for &sop in &recipe.span_ops {
-                let s = (sop >> 24) as usize;
-                let len = (sop & 0x00FF_FFFF) as usize;
-                let start = cursors[s];
-                cursors[s] = start + len;
-                out.extend_from_slice(&slices[s][start..start + len]);
-            }
-        } else {
-            for &op in &recipe.ops {
-                if (op & COMBINED_TAG) == 0 {
-                    let s = ((op >> 32) & 0x7FFF_FFFF) as usize;
-                    let len = (op & 0xFFFF_FFFF) as usize;
-                    let start = cursors[s];
-                    cursors[s] = start + len;
-                    out.extend_from_slice(&slices[s][start..start + len]);
-                } else {
-                    let entries = recipe.combined_slice(op);
-                    match mode {
-                        PayloadCombineMode::SumNumeric => {
-                            let (s0, p0) = entries[0];
-                            cursors[s0 as usize] = (p0 as usize) + 1;
-                            let mut acc = slices[s0 as usize][p0 as usize];
-                            for &(s_u32, p_u32) in &entries[1..] {
-                                let s = s_u32 as usize;
-                                let p = p_u32 as usize;
-                                cursors[s] = p + 1;
-                                acc = add_fn(acc, slices[s][p]);
-                            }
-                            out.push(acc);
-                        }
-                        PayloadCombineMode::LatestNonNull => {
-                            for &(s_u32, p_u32) in entries {
-                                cursors[s_u32 as usize] = (p_u32 as usize) + 1;
-                            }
-                            if let Some(&(s_u32, p_u32)) = entries.last() {
-                                out.push(slices[s_u32 as usize][p_u32 as usize]);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        let validity = if nullable {
-            Validity::AllValid
-        } else {
-            Validity::NonNullable
-        };
-        let frozen = out.freeze();
-        // SAFETY: `frozen` is a typed `Buffer<D>` at `dec_dtype.canonical_values_type()` and `validity` matches `out_len`.
-        return Ok(
-            unsafe { DecimalArray::new_unchecked(frozen, dec_dtype, validity) }.into_array(),
-        );
-    }
-
-    let mut out = BufferMut::<D>::zeroed(out_len);
-    let dst = out.as_mut_slice();
-    let mut cursors = vec![0usize; num_streams];
-    let mut write_pos = 0usize;
-    let mut bits = BitBufferMut::with_capacity(if nullable { out_len } else { 0 });
-    let mut any_null = false;
-
-    let read_slot = |s: usize, p: usize| -> Option<D> {
-        let (_, mask) = executed.get(s)?.as_ref()?;
-        if mask.value(p) {
-            Some(slices[s][p])
-        } else {
-            None
-        }
-    };
-
-    if recipe.is_pure_spans() {
-        for &sop in &recipe.span_ops {
-            let s = (sop >> 24) as usize;
-            let len = (sop & 0x00FF_FFFF) as usize;
-            let start = cursors[s];
-            cursors[s] = start + len;
-            if let Some((_, mask)) = executed.get(s).and_then(Option::as_ref) {
-                let s_slice = slices[s];
-                if mask.all_true() {
-                    dst[write_pos..write_pos + len].copy_from_slice(&s_slice[start..start + len]);
-                    if nullable {
-                        bits.append_n(true, len);
-                    }
-                } else {
-                    for rel in 0..len {
-                        let p = start + rel;
-                        if mask.value(p) {
-                            dst[write_pos + rel] = s_slice[p];
-                            if nullable {
-                                bits.append(true);
-                            }
-                        } else {
-                            any_null = true;
-                            if nullable {
-                                bits.append(false);
-                            }
-                        }
-                    }
-                }
-            } else {
-                any_null = true;
-                if nullable {
-                    bits.append_n(false, len);
-                }
-            }
-            write_pos += len;
-        }
-    } else {
-        for &op in &recipe.ops {
-            if (op & COMBINED_TAG) == 0 {
-                let s = ((op >> 32) & 0x7FFF_FFFF) as usize;
-                let len = (op & 0xFFFF_FFFF) as usize;
-                let start = cursors[s];
-                cursors[s] = start + len;
-                if let Some((_, mask)) = executed.get(s).and_then(Option::as_ref) {
-                    let s_slice = slices[s];
-                    if mask.all_true() {
-                        dst[write_pos..write_pos + len]
-                            .copy_from_slice(&s_slice[start..start + len]);
-                        if nullable {
-                            bits.append_n(true, len);
-                        }
-                    } else {
-                        for rel in 0..len {
-                            let p = start + rel;
-                            if mask.value(p) {
-                                dst[write_pos + rel] = s_slice[p];
-                                if nullable {
-                                    bits.append(true);
-                                }
-                            } else {
-                                any_null = true;
-                                if nullable {
-                                    bits.append(false);
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    any_null = true;
-                    if nullable {
-                        bits.append_n(false, len);
-                    }
-                }
-                write_pos += len;
-            } else {
-                let entries = recipe.combined_slice(op);
-                for &(s_u32, p_u32) in entries {
-                    cursors[s_u32 as usize] = (p_u32 as usize) + 1;
-                }
-                let val_opt = match mode {
-                    PayloadCombineMode::SumNumeric => {
-                        let mut acc: Option<D> = None;
-                        for &(s_u32, p_u32) in entries {
-                            if let Some(v) = read_slot(s_u32 as usize, p_u32 as usize) {
-                                acc = Some(match acc {
-                                    Some(cur) => add_fn(cur, v),
-                                    None => v,
-                                });
-                            }
-                        }
-                        acc
-                    }
-                    PayloadCombineMode::LatestNonNull => {
-                        let mut chosen: Option<D> = None;
-                        for &(s_u32, p_u32) in entries.iter().rev() {
-                            if let Some(v) = read_slot(s_u32 as usize, p_u32 as usize) {
-                                chosen = Some(v);
-                                break;
-                            }
-                        }
-                        chosen
-                    }
-                };
-                match val_opt {
-                    Some(v) => {
-                        dst[write_pos] = v;
-                        if nullable {
-                            bits.append(true);
-                        }
-                    }
-                    None => {
-                        any_null = true;
-                        if nullable {
-                            bits.append(false);
-                        }
-                    }
-                }
-                write_pos += 1;
-            }
-        }
-    }
-
-    let validity = if !nullable {
-        Validity::NonNullable
-    } else if !any_null {
-        Validity::AllValid
-    } else {
-        Validity::from(bits.freeze())
-    };
-    let frozen = out.freeze();
+    let (frozen, validity) = assemble_numeric(
+        per_stream_chunks,
+        recipe,
+        out_len,
+        nullable,
+        mode,
+        ctx,
+        add_fn,
+        |array, ctx| Ok(array.clone().execute::<DecimalArray>(ctx)?.buffer::<D>()),
+    )?;
     // SAFETY: `frozen` has `out_len` elements of canonical width `D`, matching `validity`.
     Ok(unsafe { DecimalArray::new_unchecked(frozen, dec_dtype, validity) }.into_array())
 }

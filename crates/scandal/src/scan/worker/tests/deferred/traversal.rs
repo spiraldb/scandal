@@ -95,7 +95,7 @@ fn pending_selected_groups_survive_worker_retirement() -> VortexResult<()> {
     for _ in 0..32 {
         match peer.step()? {
             ScanWorkerProgress::Compute(work) => {
-                peer.complete(work.execute()?)?;
+                peer.complete(work.execute())?;
                 continue;
             }
             ScanWorkerProgress::Batch(batch) => {
@@ -263,7 +263,7 @@ fn prefix_keeps_the_next_claim_until_demand_checks_its_seams() -> VortexResult<(
         let mut outcome = None;
         for _ in 0..16 {
             match worker.step() {
-                Ok(ScanWorkerProgress::Compute(work)) => worker.complete(work.execute()?)?,
+                Ok(ScanWorkerProgress::Compute(work)) => worker.complete(work.execute())?,
                 Ok(ScanWorkerProgress::Batch(batch)) => rows += batch.len(),
                 Ok(ScanWorkerProgress::Yield) => continue,
                 Ok(ScanWorkerProgress::Done) => {

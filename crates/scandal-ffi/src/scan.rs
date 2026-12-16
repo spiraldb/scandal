@@ -213,7 +213,8 @@ fn open_scan_stream(
     let scan = Arc::new(builder.start());
     let exec_ctx = ExecutionCtx::new(scan.session().clone());
     let export_opts = ArrowExportOptions::default().with(CompactBuffers(false));
-    let scanner = SyncArrayScanner::new(scan, num_workers.max(1), rt.io_driver());
+    let scanner = SyncArrayScanner::try_new(scan, num_workers.max(1), rt.io_driver())
+        .map_err(|e| (ScandalStatus::Internal, e.to_string()))?;
     let reader = ScandalStreamReader {
         scanner,
         schema: parsed.projected_schema,

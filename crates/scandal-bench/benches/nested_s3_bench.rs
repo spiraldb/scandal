@@ -310,7 +310,7 @@ async fn bench_scandal_vortex(
                 .with_late_materialization_mode(late_mat_mode)
                 .start(),
         );
-        let mut stream = PartitionStream::new(scan, Arc::clone(&pump));
+        let mut stream = PartitionStream::try_new(scan, Arc::clone(&pump))?;
         let mut rows = 0usize;
         while let Some(rb) = stream.try_next().await? {
             rows += rb.num_rows();
@@ -390,7 +390,7 @@ async fn bench_scandal_parquet(
                 .with_session(pq_session.clone())
                 .start(),
         );
-        let mut stream = PartitionStream::new(scan, Arc::clone(&pump));
+        let mut stream = PartitionStream::try_new(scan, Arc::clone(&pump))?;
         let mut rows = 0usize;
         while let Some(rb) = stream.try_next().await? {
             rows += rb.num_rows();

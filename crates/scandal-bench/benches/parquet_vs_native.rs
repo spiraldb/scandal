@@ -946,7 +946,7 @@ async fn run_single_scandal_parquet(
         loop {
             match w.step()? {
                 ScanWorkerProgress::Compute(work) => {
-                    w.complete(work.execute()?)?;
+                    w.complete(work.execute())?;
                     continue;
                 }
                 ScanWorkerProgress::Batch(_) | ScanWorkerProgress::Yield => {}

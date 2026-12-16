@@ -178,9 +178,7 @@ impl ScanWorker {
                 let PendingNodeTask::AsyncLeafFilter {
                     generation,
                     mut execution,
-                    order,
-                    step,
-                    active_rows,
+                    cursor,
                     eval_rows,
                     carried_bufs,
                     ..
@@ -188,29 +186,27 @@ impl ScanWorker {
                 else {
                     vortex_bail!("PendingNodeTask variant mismatch");
                 };
-                let c_idx = order[step];
-                let next_active = if let Some(matched) = outcome {
+                let mut cursor = cursor;
+                let c_idx = cursor.current();
+                if let Some(matched) = outcome {
                     self.apply_async_leaf_filter(
                         &mut execution,
                         c_idx,
                         generation,
-                        &active_rows,
                         &eval_rows,
                         matched,
-                    )
-                } else {
-                    active_rows
-                };
-                if next_active.is_empty() {
+                    );
+                }
+                if execution.morsel.live_rows.is_empty() {
                     self.prune_morsel(execution);
                     return Ok(true);
                 }
                 if self.revalidate_satisfaction(&mut execution.satisfaction_by_slot) {
-                    execution.morsel.live_rows = next_active;
                     self.rerun_invalidated_dynamic_filter(execution, &carried_bufs)?;
                     return Ok(true);
                 }
-                self.advance_filter_step(execution, order, step + 1, next_active, &carried_bufs)?;
+                cursor.advance();
+                self.advance_filter_step(execution, cursor, &carried_bufs)?;
                 return Ok(true);
             }
         };

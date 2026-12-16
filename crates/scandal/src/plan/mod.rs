@@ -25,7 +25,7 @@ mod restriction;
 mod runs;
 pub use restriction::RowRestriction;
 mod sequence;
-#[cfg(all(test, feature = "probe"))]
+#[cfg(all(test, any(feature = "probe", feature = "merge")))]
 pub(crate) mod test_rows;
 mod value_bound;
 mod visibility;

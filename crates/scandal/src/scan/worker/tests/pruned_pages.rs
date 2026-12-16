@@ -146,17 +146,17 @@ fn ordered_paged_parents_cannot_decode_past_a_stalled_prefix() -> VortexResult<(
             };
             match work.delivery_row_start().unwrap() {
                 0 | 3 => held.push(work),
-                _ => worker.complete(work.execute()?)?,
+                _ => worker.complete(work.execute())?,
             }
         }
         assert_eq!(held.len(), 2);
         let first = held.remove(0);
         assert_eq!(first.delivery_row_start().unwrap(), 0);
-        worker.complete(first.execute()?)?;
+        worker.complete(first.execute())?;
         let first = loop {
             match worker.step()? {
                 ScanWorkerProgress::Compute(work) => {
-                    worker.complete(work.execute()?)?;
+                    worker.complete(work.execute())?;
                     continue;
                 }
                 ScanWorkerProgress::Yield => continue,
@@ -209,7 +209,7 @@ fn ordered_paged_parents_cannot_decode_past_a_stalled_prefix() -> VortexResult<(
                     panic!("missing suffix")
                 };
                 assert!(first.delivery_row_start().unwrap() < second.delivery_row_start().unwrap());
-                workers[0].complete(first.execute()?)?;
+                workers[0].complete(first.execute())?;
                 Some(second)
             } else {
                 None
@@ -221,7 +221,7 @@ fn ordered_paged_parents_cannot_decode_past_a_stalled_prefix() -> VortexResult<(
                 let slot = turn % 2;
                 match workers[slot].step()? {
                     ScanWorkerProgress::Compute(work) => {
-                        workers[slot].complete(work.execute()?)?;
+                        workers[slot].complete(work.execute())?;
                         continue;
                     }
                     ScanWorkerProgress::Batch(batch) => {
@@ -286,7 +286,7 @@ fn ordered_paged_parents_cannot_decode_past_a_stalled_prefix() -> VortexResult<(
             for _ in 0..64 {
                 match peer.step()? {
                     ScanWorkerProgress::Compute(work) => {
-                        peer.complete(work.execute()?)?;
+                        peer.complete(work.execute())?;
                         continue;
                     }
                     ScanWorkerProgress::Blocked(_) => break,
@@ -311,11 +311,11 @@ fn ordered_paged_parents_cannot_decode_past_a_stalled_prefix() -> VortexResult<(
                 actual.extend_from_slice(items.as_slice::<i64>());
                 Ok(())
             };
-            owner.complete(head.execute()?)?;
+            owner.complete(head.execute())?;
             for _ in 0..4096 {
                 match owner.step()? {
                     ScanWorkerProgress::Compute(work) => {
-                        owner.complete(work.execute()?)?;
+                        owner.complete(work.execute())?;
                         continue;
                     }
                     ScanWorkerProgress::Done => break,
@@ -374,7 +374,7 @@ fn root_list_residual_retains_its_physical_page_cursor() -> VortexResult<()> {
         for _ in 0..64 {
             match worker.step()? {
                 ScanWorkerProgress::Compute(work) => {
-                    worker.complete(work.execute()?)?;
+                    worker.complete(work.execute())?;
                     continue;
                 }
                 ScanWorkerProgress::Batch(batch) => {

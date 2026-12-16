@@ -814,7 +814,7 @@ impl VortexPassthroughWriter {
         loop {
             match merge.step()? {
                 MergeProgress::Compute(work) => {
-                    merge.complete(work.execute_with(&mut ctx)?)?;
+                    merge.complete(work.execute_with(&mut ctx))?;
                     continue;
                 }
                 MergeProgress::PassthroughZone {

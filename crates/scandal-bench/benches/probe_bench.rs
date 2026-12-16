@@ -312,7 +312,7 @@ async fn drive_single_probe_wave(
     loop {
         match probe.step()? {
             RandomProbeProgress::Compute(work) => {
-                probe.complete(work.execute()?)?;
+                probe.complete(work.execute())?;
                 continue;
             }
             RandomProbeProgress::Batch(b) => return Ok(b),
@@ -605,14 +605,15 @@ async fn bench_random_probe_mode(
         } else {
             ProbeCache::new(&scheduler, 0, 0)
         };
-        let mut probe = RandomProbe::open_files_with_cache(
+        let mut probe = RandomProbe::builder_files_with_cache(
             vec![plan],
             proj_mask.clone(),
             None,
             Arc::clone(&scheduler),
             cache.clone(),
         )
-        .with_session(session.clone());
+        .with_session(session.clone())
+        .start();
 
         let t_total = Instant::now();
         let mut warm_wave_ms = Vec::with_capacity(waves.len().saturating_sub(1));
@@ -771,7 +772,7 @@ async fn bench_full_scan_single_pass(
             }
             match w.step()? {
                 ScanWorkerProgress::Compute(work) => {
-                    w.complete(work.execute()?)?;
+                    w.complete(work.execute())?;
                     any_progress = true;
                 }
                 ScanWorkerProgress::Batch(arr) => {
@@ -1267,7 +1268,7 @@ async fn bench_sorted_probe_mode(
         }
         let mut probes: Vec<SortedProbe<i64>> = Vec::with_capacity(shards.len());
         for (sub_plan, sub_spans, sub_keys) in shards {
-            let mut sp = SortedProbe::open(
+            let mut sp = SortedProbe::builder(
                 sub_plan,
                 FieldId(0),
                 proj_mask.clone(),
@@ -1276,7 +1277,8 @@ async fn bench_sorted_probe_mode(
                 Arc::clone(&scheduler),
             )
             .with_match_mode(match_mode)
-            .with_zone_spans(sub_spans);
+            .with_zone_spans(sub_spans)
+            .start();
             if !sub_keys.is_empty() {
                 sp.push_input(sub_keys)?;
             }
@@ -1301,7 +1303,7 @@ async fn bench_sorted_probe_mode(
                 loop {
                     match sp.step()? {
                         SortedProbeProgress::Compute(work) => {
-                            sp.complete(work.execute()?)?;
+                            sp.complete(work.execute())?;
                             continue;
                         }
                         SortedProbeProgress::Batch(arr) => {

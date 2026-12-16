@@ -1,6 +1,4 @@
-//! Iceberg v3 Puffin Deletion Vector (DV) parser -> `RowSet::Roaring(Arc<RoaringTreemap>)`.
-
-use std::sync::Arc;
+//! Iceberg v3 Puffin Deletion Vector (DV) parser -> `RowSet`.
 
 use roaring::RoaringTreemap;
 use vortex_error::{VortexResult, vortex_bail};
@@ -16,7 +14,7 @@ pub struct PuffinDv;
 
 impl PuffinDv {
     /// Parses a Puffin DV blob (`[4B len][4B magic][Roaring64][4B CRC-32]`) directly into
-    /// `RowSet::Roaring(Arc<RoaringTreemap>)` with zero dense-bitmap expansion.
+    /// `RowSet` with zero dense-bitmap expansion.
     pub fn parse(blob: &[u8]) -> VortexResult<RowSet> {
         if blob.len() < 12 {
             vortex_bail!("Puffin DV blob too short: {} bytes", blob.len());
@@ -47,7 +45,7 @@ impl PuffinDv {
         let payload = &body[4..];
         let treemap = RoaringTreemap::deserialize_from(payload)
             .map_err(|e| vortex_error::vortex_err!("RoaringTreemap deserialize: {e}"))?;
-        Ok(RowSet::Roaring(Arc::new(treemap)))
+        RowSet::from_roaring(treemap)
     }
 
     /// Encodes a `RoaringTreemap` into an Iceberg v3 Puffin DV blob with CRC-32.

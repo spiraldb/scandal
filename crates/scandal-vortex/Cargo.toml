@@ -9,7 +9,7 @@ license.workspace = true
 [features]
 default = ["probe", "merge"]
 probe = ["scandal/probe", "dep:vortex-row"]
-merge = ["probe", "scandal/merge", "dep:vortex-btrblocks"]
+merge = ["dep:vortex-row", "scandal/merge", "dep:vortex-btrblocks"]
 
 [dependencies]
 async-trait = { workspace = true }

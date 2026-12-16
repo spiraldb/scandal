@@ -114,7 +114,7 @@ impl Fixture {
                     };
                     #[cfg(not(feature = "page-trace"))]
                     let result = run();
-                    worker.complete(result?)?
+                    worker.complete(result)?
                 }
                 ScanWorkerProgress::Batch(batch) => {
                     let fields = batch.execute::<StructArray>(&mut ctx)?;

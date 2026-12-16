@@ -123,8 +123,8 @@ impl SecondaryIndex for IntegerIndex {
             let answer = match self.answer {
                 Lookup::Absent => unreachable!("no index installed"),
                 Lookup::Decline => IndexEvidence::Unknown,
-                Lookup::Exact => IndexEvidence::Exact(RowSet::from_indices(rows)),
-                Lookup::Candidates => IndexEvidence::Candidates(RowSet::from_indices(rows)),
+                Lookup::Exact => IndexEvidence::Exact(RowSet::from_indices(rows)?),
+                Lookup::Candidates => IndexEvidence::Candidates(RowSet::from_indices(rows)?),
             };
             let rows = match &answer {
                 IndexEvidence::Unknown => Vec::new(),

@@ -210,6 +210,25 @@ impl fmt::Debug for Scan {
 }
 
 impl Scan {
+    /// Whether each worker must return its scalar accumulators after completion.
+    /// Grouped and windowed scalar partials are delivered as batches instead.
+    #[must_use]
+    pub fn retains_accumulators(&self) -> bool {
+        matches!(
+            self.shared_scan.delivery,
+            ResultDelivery::WorkerAccumulators
+        )
+    }
+
+    /// Schema of batches delivered by workers. Scalar aggregates that
+    /// retain their accumulators on workers do not produce an array stream.
+    #[must_use]
+    pub fn output_dtype(&self) -> Option<DType> {
+        self.partial_output_dtype()
+            .cloned()
+            .or_else(|| self.shared_scan.request.program().expected_output_dtype())
+    }
+
     /// Schema of scalar partial batches when started with
     /// [`ScanBuilder::start_partials`]. Columns a0, a1, ... are the
     /// Vortex state types of the corresponding aggregate requests.

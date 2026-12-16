@@ -44,6 +44,8 @@ pub mod list_pack;
 mod lowerer;
 #[cfg(feature = "merge")]
 pub mod merge;
+#[cfg(any(feature = "probe", feature = "merge"))]
+pub mod ordered;
 #[cfg(feature = "merge")]
 pub mod passthrough_writer;
 pub mod query_plan;
@@ -103,7 +105,7 @@ pub(crate) use builder::UnreachableSegmentSource;
 #[cfg(test)]
 pub(crate) use builder::VortexPlanBuilder;
 pub use builder::open_footer_sans_io;
-#[cfg(feature = "probe")]
+#[cfg(any(feature = "probe", feature = "merge"))]
 pub use builder::run::VortexRun;
 pub use data_source::{ScandalDataSource, VortexFileEntry};
 pub use dict::DictLowerer;
@@ -114,6 +116,8 @@ pub use list_pack::{ListLowerer, ListViewLowerer};
 pub use lowerer::{ChunkedLowerer, IndexedLowerer, StructLowerer};
 #[cfg(feature = "merge")]
 pub use merge::{VortexCompositeMergeExt, VortexMergeExt};
+#[cfg(any(feature = "probe", feature = "merge"))]
+pub use ordered::{PendingVortexZoneRead, VortexKeySpans, VortexZoneMetaSpec};
 #[cfg(feature = "merge")]
 pub use passthrough_writer::{
     PassthroughWriteResult, PassthroughWriteStats, VortexPassthroughWriter,
@@ -127,10 +131,7 @@ pub use registry::{
     VortexLowererRegistry, VortexSharedState,
 };
 #[cfg(feature = "probe")]
-pub use sorted_probe::{
-    PendingVortexZoneRead, VortexCompositeSortedProbeExt, VortexKeySpans, VortexSortedProbeExt,
-    VortexZoneMetaSpec,
-};
+pub use sorted_probe::{VortexCompositeSortedProbeExt, VortexSortedProbeExt};
 pub use splits::{natural_chunk_boundaries, natural_chunk_boundaries_with_masks};
 pub use stats::{
     LegacyStatsLowerer, VortexFileZoneSource, VortexZonePruner, VortexZoneSource, ZonedLowerer,

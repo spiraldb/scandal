@@ -188,7 +188,7 @@ impl Host<'_> {
             .iter()
             .map(|s| s.stop)
             .find(|&s| s != Stop::Finished);
-        #[cfg(feature = "merge")]
+        #[cfg(all(feature = "merge", feature = "probe"))]
         if let Some(op) = &c.operator {
             let rows = self.splits.pop().map(|s| s.rows).unwrap_or_default();
             let stop = stop.unwrap_or(Stop::Finished);

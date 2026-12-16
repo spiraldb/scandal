@@ -537,7 +537,7 @@ fn run_scan_collect(
     for _ in 0..4096_u64 {
         match worker.step()? {
             ScanWorkerProgress::Compute(work) => {
-                worker.complete(work.execute()?)?;
+                worker.complete(work.execute())?;
                 continue;
             }
             ScanWorkerProgress::Batch(arr) => batches.push(arr),
@@ -1651,7 +1651,7 @@ fn lazy_window_and_lazy_table_file_expand_with_late_pushdown() -> VortexResult<(
         for _ in 0..4096_u64 {
             match worker.step()? {
                 ScanWorkerProgress::Compute(work) => {
-                    worker.complete(work.execute()?)?;
+                    worker.complete(work.execute())?;
                     continue;
                 }
                 ScanWorkerProgress::Batch(arr) => {

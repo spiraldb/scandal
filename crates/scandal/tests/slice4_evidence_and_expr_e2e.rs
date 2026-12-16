@@ -333,7 +333,7 @@ fn drive_scan(
     for _ in 0..4_096 {
         match worker.step()? {
             ScanWorkerProgress::Compute(work) => {
-                worker.complete(work.execute()?)?;
+                worker.complete(work.execute())?;
                 continue;
             }
             ScanWorkerProgress::Batch(b) => batches.push(b),
@@ -1207,7 +1207,7 @@ fn async_and_failing_delete_source_never_drop_deletes_or_errors() -> VortexResul
     let mut saw_err = false;
     for _ in 1..64_u64 {
         match w_fail.step() {
-            Ok(ScanWorkerProgress::Compute(work)) => w_fail.complete(work.execute()?)?,
+            Ok(ScanWorkerProgress::Compute(work)) => w_fail.complete(work.execute())?,
             Ok(ScanWorkerProgress::Batch(b)) => emitted_before_err += b.len(),
             Ok(ScanWorkerProgress::Done) => break,
             Ok(ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_)) => {}

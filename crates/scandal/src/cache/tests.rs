@@ -233,7 +233,7 @@ fn canonical_fingerprinting_commutativity_types_versions_and_dynamic_rejection()
     let k_v2 = CanonicalFingerprint::scan_result_key(&plan_v2, &request, &root_dt).expect("v2 key");
     assert_ne!(k_abc, k_v2);
 
-    let del_rs_1 = RowSet::from_indices(vec![5, 19, 42]);
+    let del_rs_1 = RowSet::from_indices(vec![5, 19, 42]).unwrap();
     let del_rs_2 = RowSet::from_ranges([5..6, 19..20, 42..43]);
     assert_eq!(
         CanonicalFingerprint::delete_rowset_digest(&del_rs_1, false),
@@ -343,7 +343,7 @@ fn codec_roundtrips_row_set_arrays_aggregate_partials_and_rejects_corruption() -
         RowSet::empty(),
         RowSet::from_range(100..9_500),
         RowSet::from_ranges([0..10, 25..40, 100..101, 5_000..6_000]),
-        RowSet::from_roaring(checkerboard),
+        RowSet::from_roaring(checkerboard).unwrap(),
     ];
     for rs in &row_sets {
         let encoded = encode_row_set(rs)?;

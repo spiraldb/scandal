@@ -8,7 +8,7 @@
 //!    wide payload columns) across `KeepAll`, `LastWriteWins`, and `Combine(SumNumeric)` vs a
 //!    naive decode-all 8-way `LoserTree` merge baseline on `nvme` and `s3_30ms`.
 //! 3. **Iceberg v3 Puffin DV Positional Deletes (`S6` / `R7`)** on `6,000,000`-row `lineitem_sf1`:
-//!    sweeping `0%` (undeleted baseline), `0.01%`, `1%`, `50%`, `99%` `RowSet::Roaring` Puffin DVs
+//!    sweeping `0%` (undeleted baseline), `0.01%`, `1%`, `50%`, `99%` `RowSet` (Roaring) Puffin DVs
 //!    plus a 10-partition pruned-file `0` delete I/O benchmark (`l_shipdate >= 10400`).
 //!
 //! Supports `--only semijoin`, `--only merge`, `--only iceberg`, `--iters N` for bail-early checks.
@@ -610,7 +610,7 @@ async fn bench_sorted_probe_vortex(
         let shards = split_key_shards(&query.keys, num_workers);
         let mut sorted_probes: Vec<SortedProbe<i64>> = Vec::with_capacity(shards.len());
         for shard_keys in shards {
-            let mut sorted_probe = SortedProbe::open(
+            let mut sorted_probe = SortedProbe::builder(
                 Arc::clone(&plan),
                 FieldId(0),
                 proj_mask.clone(),
@@ -621,6 +621,7 @@ async fn bench_sorted_probe_vortex(
             if let Some(ref sp) = zone_spans {
                 sorted_probe = sorted_probe.with_zone_spans(sp.clone());
             }
+            let mut sorted_probe = sorted_probe.start();
             sorted_probe.push_input(shard_keys)?;
             sorted_probe.finish_input();
             sorted_probes.push(sorted_probe);
@@ -760,7 +761,7 @@ async fn bench_sorted_probe_parquet(
         let shards = split_key_shards(&query.keys, num_workers);
         let mut sorted_probes: Vec<SortedProbe<i64>> = Vec::with_capacity(shards.len());
         for shard_keys in shards {
-            let mut sorted_probe = SortedProbe::open(
+            let mut sorted_probe = SortedProbe::builder(
                 Arc::clone(&plan),
                 FieldId(0),
                 proj_mask.clone(),
@@ -768,7 +769,8 @@ async fn bench_sorted_probe_parquet(
                 SortedProbeOrderMode::Unordered,
                 Arc::clone(&scheduler),
             )
-            .with_zone_spans(spans.clone());
+            .with_zone_spans(spans.clone())
+            .start();
             sorted_probe.push_input(shard_keys)?;
             sorted_probe.finish_input();
             sorted_probes.push(sorted_probe);
@@ -930,7 +932,7 @@ fn run_sorted_probe_worker_blocking(
     loop {
         match sorted_probe.step()? {
             SortedProbeProgress::Compute(work) => {
-                sorted_probe.complete(work.execute()?)?;
+                sorted_probe.complete(work.execute())?;
                 continue;
             }
             SortedProbeProgress::Batch(arr) => {
@@ -1720,7 +1722,7 @@ async fn bench_scandal_merge(
             &[0, 1, 2, 3, 4],
         )?;
 
-        let mut merge: Merge<i64> = Merge::open_vortex_runs(
+        let mut merge = Merge::<i64>::builder_vortex_runs(
             vortex_runs,
             FieldId(0),
             proj_cols.clone(),
@@ -1734,13 +1736,14 @@ async fn bench_scandal_merge(
         if let Some(rows) = parse_arg_val("--merge-window-rows") {
             merge = merge.with_window_rows(rows.parse()?);
         }
+        let mut merge = merge.start();
         let mut first_batch_ms = None;
         let mut passthrough_rows = 0usize;
         let mut batch_rows = 0usize;
         loop {
             match merge.step()? {
                 MergeProgress::Compute(work) => {
-                    merge.complete(work.execute()?)?;
+                    merge.complete(work.execute())?;
                     continue;
                 }
                 MergeProgress::PassthroughZone {
@@ -2118,7 +2121,7 @@ async fn bench_puffin_dv_vortex_nvme(
             (f.layout().dtype().clone(), p, dv)
         };
 
-        // Attach sliced `RowSet::Roaring` per morsel so all 16 workers steal morsels in parallel
+        // Attach sliced `RowSet` (Roaring) per morsel so all 16 workers steal morsels in parallel
         // (and 100%-deleted morsels are skipped in 0 data I/O!).
         let deleted_plan = attach_dv_per_morsel(&raw_plan, &dv_rowset);
 
@@ -2173,9 +2176,10 @@ fn attach_dv_per_morsel(plan: &Arc<Plan>, dv: &RowSet) -> Arc<Plan> {
             let win = offset..(offset + len);
             offset += len;
             let local_del = match dv.slice_to_mask(win) {
-                None => RowSet::Empty,
+                None => RowSet::empty(),
                 Some(m) if m.all_true() => continue,
-                Some(m) => RowSet::from_mask(0, m),
+                Some(m) => RowSet::from_mask(0, m)
+                    .unwrap_or_else(|_| unreachable!("rows are bounded by the input extent")),
             };
             if local_del.is_empty() {
                 out_children.push(Arc::clone(child));
@@ -2391,7 +2395,7 @@ async fn run_multi_obj_cloud_scan(
                 loop {
                     match w.step()? {
                         ScanWorkerProgress::Compute(work) => {
-                            w.complete(work.execute()?)?;
+                            w.complete(work.execute())?;
                             continue;
                         }
                         ScanWorkerProgress::Batch(arr) => {
@@ -2522,7 +2526,7 @@ async fn run_scan_workers(
                 loop {
                     match w.step()? {
                         ScanWorkerProgress::Compute(work) => {
-                            w.complete(work.execute()?)?;
+                            w.complete(work.execute())?;
                             continue;
                         }
                         ScanWorkerProgress::Batch(arr) => {

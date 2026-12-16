@@ -269,7 +269,7 @@ async fn run_scan_once(
             .and_then(|s| s.as_primitive().as_::<u64>())
             .map_or(0, |n| usize::try_from(n).unwrap_or(0))
     } else {
-        let mut stream = PartitionStream::new(Arc::new(scan), Arc::clone(&pump));
+        let mut stream = PartitionStream::try_new(Arc::new(scan), Arc::clone(&pump))?;
         let mut count = 0usize;
         while let Some(rb) = stream.try_next().await? {
             count += rb.num_rows();

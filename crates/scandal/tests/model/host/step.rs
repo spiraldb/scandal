@@ -18,7 +18,7 @@ impl Worker {
     fn scan(&mut self) -> &mut ScanWorker {
         match self {
             Self::Scan(w) => w,
-            #[cfg(feature = "merge")]
+            #[cfg(all(feature = "merge", feature = "probe"))]
             Self::Op(_) => unreachable!("operators only poll"),
         }
     }
@@ -48,7 +48,7 @@ impl Host<'_> {
                 .and_then(|c| c.scan.as_ref())
                 .is_some_and(|(s, _)| s.is_cancelled());
         match action {
-            #[cfg(feature = "merge")]
+            #[cfg(all(feature = "merge", feature = "probe"))]
             Action::Poll(id) if matches!(self.actors[&id].worker, Worker::Op(_)) => {
                 self.poll_op(id)
             }
@@ -103,15 +103,7 @@ impl Host<'_> {
                 else {
                     unreachable!()
                 };
-                let result = match work.execute_with(&mut self.ctx) {
-                    Ok(result) => result,
-                    // The next scan step observes the terminal decision. A
-                    // concurrent LIMIT may still owe committed rows.
-                    Err(_) if matches!(self.actors[&issuer].worker, Worker::Scan(_)) => {
-                        return Ok(Observed::Error);
-                    }
-                    Err(error) => return Ok(self.failed(issuer, error)),
-                };
+                let result = work.execute_with(&mut self.ctx);
                 self.tasks.insert(ticket, (issuer, Task::Executed(result)));
                 Ok(Observed::Ok)
             }
@@ -126,7 +118,7 @@ impl Host<'_> {
                 let actor = self.actors.get_mut(&issuer).expect("live issuer");
                 let completion = match &mut actor.worker {
                     Worker::Scan(worker) => worker.complete(result),
-                    #[cfg(feature = "merge")]
+                    #[cfg(all(feature = "merge", feature = "probe"))]
                     Worker::Op(op) => op.complete(result),
                 };
                 match completion {

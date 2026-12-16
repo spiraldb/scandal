@@ -435,7 +435,7 @@ fn drive_reduction(
             }
             match w.step()? {
                 ScanWorkerProgress::Compute(work) => {
-                    w.complete(work.execute()?)?;
+                    w.complete(work.execute())?;
                     continue;
                 }
                 ScanWorkerProgress::Done => done[idx] = true,
@@ -1622,7 +1622,7 @@ fn decoded_measure_failures_surface_on_compute_before_completion() -> VortexResu
         let ScanWorkerProgress::Compute(work) = worker.step()? else {
             panic!("expected a resident decode");
         };
-        let Err(error) = work.execute() else {
+        let Err(error) = worker.complete(work.execute()) else {
             panic!("measure evaluation escaped the compute turn");
         };
         assert!(

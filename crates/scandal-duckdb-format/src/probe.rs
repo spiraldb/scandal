@@ -15,8 +15,8 @@ use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use scandal::io::{IoScheduler, ObjectId};
 use scandal::kernel::{CompressedProbe, ProbeKey, SortOrder, ZoneGallop, ZoneKeySpan};
 use scandal::operator::probe::ProbeCache;
-use scandal::operator::probe::RandomProbe;
-use scandal::operator::probe::{SortedProbe, SortedProbeOrderMode};
+use scandal::operator::probe::{RandomProbe, RandomProbeBuilder};
+use scandal::operator::probe::{SortedProbe, SortedProbeBuilder, SortedProbeOrderMode};
 use scandal::plan::{ColMask, FieldId, KeySlice, LeafNode, Plan, ReadBuffers, RowSet};
 
 use crate::DuckDbSession;
@@ -165,8 +165,8 @@ impl DuckDbDatabase {
     /// Requires resident metadata for the fields actually read. Use
     /// `DuckDbOpenOptions::new()` to discover all column blocks up front.
     /// Opens a [`SortedProbe<K>`] over `table_name` with RowGroup `BaseStatistics` `ZoneKeySpan`s
-    /// installed for `ZoneGallop` (chain `.with_match_mode(MatchMode::Exclude)` for anti-joins).
-    pub fn open_sorted_probe<K: ProbeKey>(
+    /// installed for `ZoneGallop` (chain `.with_match_mode(MatchMode::Exclude).start()` for anti-joins).
+    pub fn sorted_probe_builder<K: ProbeKey>(
         &self,
         table_name: &str,
         key_col: FieldId,
@@ -174,7 +174,7 @@ impl DuckDbDatabase {
         order: SortOrder,
         order_mode: SortedProbeOrderMode,
         scheduler: Arc<IoScheduler>,
-    ) -> VortexResult<SortedProbe<K>> {
+    ) -> VortexResult<SortedProbeBuilder<K>> {
         let tbl = self.table_on(table_name, &scheduler)?;
         let spans = tbl.sorted_probe_zones(self.metadata_store(), key_col, order)?;
         let plan = DuckDbPlanBuilder::new(
@@ -185,7 +185,7 @@ impl DuckDbDatabase {
         .with_lazy_row_groups(false)
         .build()?;
         Ok(
-            SortedProbe::open(plan, key_col, proj_cols, order, order_mode, scheduler)
+            SortedProbe::builder(plan, key_col, proj_cols, order, order_mode, scheduler)
                 .with_zone_spans(spans),
         )
     }
@@ -201,22 +201,24 @@ impl DuckDbDatabase {
         scheduler: Arc<IoScheduler>,
     ) -> VortexResult<RandomProbe> {
         let cache = ProbeCache::for_scheduler(&scheduler);
-        self.open_random_probe_with_cache(table_name, proj_cols, scheduler, cache)
+        Ok(self
+            .random_probe_builder_with_cache(table_name, proj_cols, scheduler, cache)?
+            .start())
     }
 
     /// Opens a [`RandomProbe`] over `table_name` sharing the structural cache used by `open_cached`.
-    pub fn open_random_probe_with_cache(
+    pub fn random_probe_builder_with_cache(
         &self,
         table_name: &str,
         proj_cols: ColMask,
         scheduler: Arc<IoScheduler>,
         cache: ProbeCache,
-    ) -> VortexResult<RandomProbe> {
+    ) -> VortexResult<RandomProbeBuilder> {
         let tbl = self.table_on(table_name, &scheduler)?;
         cache.check_scheduler(&scheduler)?;
         let plan = tbl.random_probe_plan(self.object_id(), self.metadata_store())?;
         Ok(
-            RandomProbe::open_files_with_cache(vec![plan], proj_cols, None, scheduler, cache)
+            RandomProbe::builder_files_with_cache(vec![plan], proj_cols, None, scheduler, cache)
                 .with_session(DuckDbSession::new()),
         )
     }
@@ -259,7 +261,9 @@ impl DuckDbRandomProbeExt for RandomProbe {
         scheduler: Arc<IoScheduler>,
         cache: ProbeCache,
     ) -> VortexResult<Self> {
-        db.open_random_probe_with_cache(table_name, proj_cols, scheduler, cache)
+        Ok(db
+            .random_probe_builder_with_cache(table_name, proj_cols, scheduler, cache)?
+            .start())
     }
 }
 
@@ -719,6 +723,7 @@ fn map_valid_runs_to_segment(runs: Vec<Range<u64>>, mapping: &ValidMapping) -> R
                 }
             }
             RowSet::from_indices(indices)
+                .unwrap_or_else(|_| unreachable!("rows are bounded by the input extent"))
         }
     }
 }

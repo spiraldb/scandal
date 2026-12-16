@@ -18,7 +18,40 @@ use crate::split::WindowedPlan;
 
 use super::{Planner, Selection};
 mod exact;
-pub(in crate::scan) use exact::{BoundFields, DictionaryValues, Exact};
+pub(in crate::scan) use exact::{
+    BoundFilterField, BoundFilterInputs, DictionaryValues, EvaluationScope, ExactFilterPlan,
+    FilterRoot, ReadExtent,
+};
+
+/// Orders attempts only. The morsel owns the current selection and its proofs.
+/// A fresh cursor may revisit any still outstanding predicate.
+#[derive(Debug)]
+pub(in crate::scan) struct FilterCursor {
+    order: Vec<usize>,
+    position: usize,
+}
+
+impl FilterCursor {
+    pub(in crate::scan) fn new(order: Vec<usize>) -> Self {
+        Self { order, position: 0 }
+    }
+
+    pub(in crate::scan) fn current(&self) -> usize {
+        self.remaining()[0]
+    }
+
+    pub(in crate::scan) fn remaining(&self) -> &[usize] {
+        &self.order[self.position..]
+    }
+
+    pub(in crate::scan) fn position(&self) -> usize {
+        self.position
+    }
+
+    pub(in crate::scan) fn advance(&mut self) {
+        self.position += 1;
+    }
+}
 
 /// A probe is an opportunity to narrow the next exact input. Completing or
 /// declining it never discharges a predicate without a proof.
@@ -33,8 +66,8 @@ impl Planner {
         &self,
         execution: &mut MorselExecution,
         remaining: &[usize],
-        live: &RowSet,
     ) -> PredicateStep {
+        let live = &execution.morsel.live_rows;
         let idx = remaining[0];
         Selection::new(live, &mut execution.satisfaction_by_slot).promote(idx);
         let residuals = self.residuals(&execution.satisfaction_by_slot);
@@ -74,6 +107,7 @@ impl Planner {
     }
 }
 
+#[derive(Debug)]
 pub(in crate::scan) struct DictionaryInput {
     pub(in crate::scan) target_path: FieldPath,
     pub(in crate::scan) top_col: FieldId,

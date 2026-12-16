@@ -69,7 +69,7 @@ impl FileEntry {
             if cursor < self.row_count {
                 gaps.push(cursor..self.row_count);
             }
-            self.resolve(&RowSet::from_sorted_disjoint_runs(gaps))?;
+            self.resolve(&RowSet::from_ranges(gaps))?;
             self.subtrees = FxHashMap::default();
             self.complete = true;
         }
@@ -293,7 +293,7 @@ impl FileEntry {
                     .iter()
                     .filter_map(|&(row, _)| file.span_at(row).is_none().then_some(row))
                     .collect();
-                file.resolve(&RowSet::from_indices(misses))?;
+                file.resolve(&RowSet::from_indices(misses)?)?;
             }
             for (row, request_idx) in rows {
                 let Some(chunk_idx) = file.span_at(row).and_then(|span| span.chunk) else {

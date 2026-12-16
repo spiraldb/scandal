@@ -123,7 +123,9 @@ fn selected_lazy_partition_cannot_renumber_its_survivors() -> VortexResult<()> {
     for order in [ScanOrder::Unordered, ScanOrder::RowOrdered] {
         let input = Arc::new(Plan::Deleted {
             data: Plan::try_from_partitions(dtype.clone(), vec![source.clone()])?,
-            deletes: Arc::new(StaticDeleteSource(RowSet::from_indices(vec![0, 2]))),
+            deletes: Arc::new(StaticDeleteSource(
+                RowSet::from_indices(vec![0, 2]).unwrap(),
+            )),
         });
         let scan = Scan::open(
             input,
@@ -323,7 +325,7 @@ fn ranked_window_handoff_releases_the_only_expansion_permit() -> VortexResult<()
     for _ in 0..count * 10 {
         match worker.step()? {
             ScanWorkerProgress::Compute(work) => {
-                worker.complete(work.execute()?)?;
+                worker.complete(work.execute())?;
                 continue;
             }
             ScanWorkerProgress::Batch(arr) => {
@@ -522,7 +524,7 @@ fn ranked_ragged_zones_preserve_sparse_physical_rows_across_windows() -> VortexR
     let deleted = (0..count).filter(|i| !visible(i)).collect();
     let input = Arc::new(Plan::Deleted {
         data: zoned,
-        deletes: Arc::new(StaticDeleteSource(RowSet::from_indices(deleted))),
+        deletes: Arc::new(StaticDeleteSource(RowSet::from_indices(deleted).unwrap())),
     });
     let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
     let scan = Scan::builder_with_scheduler(

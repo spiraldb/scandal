@@ -6,40 +6,40 @@ use vortex_error::VortexResult;
 
 use scandal::io::IoScheduler;
 use scandal::kernel::{CompositeKeySpec, DuplicateKeyPolicy, RowKey, SortOrder};
-use scandal::operator::merge::{Merge, MergeKey};
-use scandal::plan::{ColMask, FieldId, Plan};
+use scandal::operator::merge::{Merge, MergeBuilder, MergeKey};
+use scandal::plan::{ColMask, FieldId};
 
-use scandal::operator::probe::{KeySpanReadPlan, ZoneKeySpans};
+use scandal::operator::ordered::{KeySpanReadPlan, OrderedRun};
 
 use crate::VortexRun;
 
 /// Extension trait opening a sans-IO $K$-way [`Merge<K>`] over sorted Vortex file runs.
 pub trait VortexMergeExt<K: MergeKey>: Sized {
-    /// Opens a sans-IO $K$-way `Merge` over sorted Vortex files (`0..K`, oldest -> newest),
+    /// Prepares a sans-IO $K$-way `Merge` over sorted Vortex files (`0..K`, oldest -> newest),
     /// coalescing all $K$ `ZonedLayout` statistics-table reads into a single `FetchPriority::Pioneer` wave!
-    fn open_vortex_runs(
+    fn builder_vortex_runs(
         vortex_runs: Vec<VortexRun>,
         key_col: FieldId,
         proj_cols: ColMask,
         order: SortOrder,
         duplicate_key_policy: DuplicateKeyPolicy,
         scheduler: Arc<IoScheduler>,
-    ) -> VortexResult<Self>;
+    ) -> VortexResult<MergeBuilder<K>>;
 }
 
 impl<K: MergeKey> VortexMergeExt<K> for Merge<K> {
-    fn open_vortex_runs(
+    fn builder_vortex_runs(
         vortex_runs: Vec<VortexRun>,
         key_col: FieldId,
         proj_cols: ColMask,
         order: SortOrder,
         duplicate_key_policy: DuplicateKeyPolicy,
         scheduler: Arc<IoScheduler>,
-    ) -> VortexResult<Self> {
+    ) -> VortexResult<MergeBuilder<K>> {
         let (plans, read_plans) = prepare_runs(vortex_runs, &scheduler, |run| {
             run.key_span_read_plan(key_col)
         })?;
-        let merge = Merge::open_runs(
+        let merge = Merge::builder(
             plans,
             key_col,
             proj_cols,
@@ -54,37 +54,41 @@ impl<K: MergeKey> VortexMergeExt<K> for Merge<K> {
 /// Extension trait opening a sans-IO $K$-way [`Merge<RowKey>`] over sorted Vortex file runs ordered
 /// by a multi-column (or complex-type) [`CompositeKeySpec`] powered by `vortex-row`!
 pub trait VortexCompositeMergeExt: Sized {
-    /// Opens a sans-IO $K$-way `Merge<RowKey>` over sorted Vortex files (`0..K`, oldest -> newest)
+    /// Prepares a sans-IO $K$-way `Merge<RowKey>` over sorted Vortex files (`0..K`, oldest -> newest)
     /// ordered by `key_spec`, coalescing all $K$ leading-column `ZonedLayout` statistics-table reads
     /// into a single `FetchPriority::Pioneer` wave for sound zero-decode `PassthroughZone` emission!
-    fn open_vortex_composite_runs(
+    fn builder_vortex_composite_runs(
         vortex_runs: Vec<VortexRun>,
         key_spec: CompositeKeySpec,
         proj_cols: ColMask,
         duplicate_key_policy: DuplicateKeyPolicy,
         scheduler: Arc<IoScheduler>,
-    ) -> VortexResult<Self>;
+    ) -> VortexResult<MergeBuilder<RowKey>>;
 }
 
 impl VortexCompositeMergeExt for Merge<RowKey> {
-    fn open_vortex_composite_runs(
+    fn builder_vortex_composite_runs(
         vortex_runs: Vec<VortexRun>,
         key_spec: CompositeKeySpec,
         proj_cols: ColMask,
         duplicate_key_policy: DuplicateKeyPolicy,
         scheduler: Arc<IoScheduler>,
-    ) -> VortexResult<Self> {
+    ) -> VortexResult<MergeBuilder<RowKey>> {
         let (plans, read_plans) = prepare_runs(vortex_runs, &scheduler, |run| {
             run.prefix_read_plan(&key_spec)
         })?;
-        let merge =
-            Merge::open_composite_runs(plans, key_spec, proj_cols, duplicate_key_policy, scheduler);
+        let merge = Merge::builder_composite_runs(
+            plans,
+            key_spec,
+            proj_cols,
+            duplicate_key_policy,
+            scheduler,
+        );
         Ok(merge.with_key_span_read_plans(read_plans))
     }
 }
 
-type PlainRun<K> = (Arc<Plan>, Option<ZoneKeySpans<K>>);
-type PreparedRuns<K> = (Vec<PlainRun<K>>, Vec<(usize, KeySpanReadPlan<K>)>);
+type PreparedRuns<K> = (Vec<OrderedRun<K>>, Vec<(usize, KeySpanReadPlan<K>)>);
 
 fn prepare_runs<K>(
     runs: Vec<VortexRun>,

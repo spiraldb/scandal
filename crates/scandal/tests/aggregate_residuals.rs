@@ -271,7 +271,7 @@ fn partial_windows_follow_each_measures_own_residual_selection() -> VortexResult
     loop {
         match worker.step()? {
             ScanWorkerProgress::Compute(work) => {
-                worker.complete(work.execute()?)?;
+                worker.complete(work.execute())?;
                 continue;
             }
             ScanWorkerProgress::Batch(batch) => {

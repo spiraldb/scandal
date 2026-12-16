@@ -261,7 +261,7 @@ The same physical plan supports `scandal::operator::probe::{SortedProbe, RandomP
 
 ### Wave 5 Wins (`#305`, `#309`, `#314`, `#323`)
 
-- **`O(runs)` `RowSet::Roaring` Iceberg Puffin DV (`crates/scandal/src/kernel/row_set/`)**:
+- **`O(runs)` `RowSet::from_roaring` Iceberg Puffin DV (`crates/scandal/src/kernel/row_set/`)**:
   - `50%` deletes (`3M` rows): **`9.66 ms -> 0.98 ms` (`9.86×` faster — faster than `0%` undeleted scan at `1.18 ms`)**.
   - `99%` deletes (`5.94M` rows): **`6.25 ms -> 0.37 ms` (`16.9×` faster)**.
 - **Vectorized LSM `Merge` (`crates/scandal/src/merge/`)**:
@@ -347,6 +347,6 @@ The same physical plan supports `scandal::operator::probe::{SortedProbe, RandomP
 - **5/5 Opt-In DataFusion Rules NVMe Sweep**: Parallel multi-partition `ScandalSortedProbeExec` + lazy decoding of 1 chunk of matches per `step()` cut `Q4_SortedAnti` **`5.52×`** on Parquet (`45.56 -> 8.25 ms`, `1.41×` vs default) and **`3.19×`** on Vortex (`5.07 -> 1.59 ms`, `2.40×` vs default), alongside `NestedFieldProjectionRule` (`0`-byte sibling leaf I/O).
 - **Native `S3FifoCache` in `ScanRuntime` (`FairSpillPool`)**: `RuntimeIoRouter` served S3/async reads directly through a block-aligned `S3FifoCache` accounted under `HostMemoryAccountant` (`SegmentBudget` pressure evicted cache blocks, `0 B` leaked on teardown).
 - **8-Crate Workspace `.duckdb` v1.5.2 (`Scan`, `SortedProbe`, `RandomProbe`, and `Merge`), 5-source SQL, and Crate Dependency Discipline**:
-  - Pure-Rust `#![forbid(unsafe_code)]` `scandal-duckdb-format` now implements all 3 storage patterns: `Scan`, `SortedProbe`, `RandomProbe`, and `Merge` (`DuckDbMergeExt` / `DuckDbDatabase::open_merge_runs` across `KeepAll`, `LastWriteWins`, and `Combine`, verified on 3-way `.duckdb` compaction emitting `3/6` disjoint RowGroups / `248,760` rows via `0`-decode `PassthroughZone` and 4-way heterogeneous `.duckdb` + `.vortex` compaction through one `Merge<i64>`).
+  - Pure-Rust `#![forbid(unsafe_code)]` `scandal-duckdb-format` now implements all 3 storage patterns: `Scan`, `SortedProbe`, `RandomProbe`, and `Merge` (`DuckDbMergeExt` / `DuckDbDatabase::merge_builder` across `KeepAll`, `LastWriteWins`, and `Combine`, verified on 3-way `.duckdb` compaction emitting `3/6` disjoint RowGroups / `248,760` rows via `0`-decode `PassthroughZone` and 4-way heterogeneous `.duckdb` + `.vortex` compaction through one `Merge<i64>`).
   - Optional `duckdb` feature on `scandal-datafusion` enabled ONE mixed `ScandalExec` to scan **`Vortex + Parquet + Iceberg(Puffin DV) + synthetic stripe + DuckDB(.duckdb)`** simultaneously in one SQL query with 100% parity (alongside 5-way DuckDB host `5/5` sweep).
   - Dependency & safety hygiene: `scandal`, `scandal-vortex`, `scandal-iceberg`, the synthetic stripe fixture, and `scandal-duckdb-format` have **zero Arrow or C/C++ dependencies**, while `scandal-parquet` uses Arrow arrays for shredded columns. 100% of non-test `unsafe` blocks across the workspace carry explicit `// SAFETY:` invariants.

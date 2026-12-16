@@ -620,13 +620,7 @@ fn accumulate_i32_and_i64(ship_buf: &[u8], qty_buf: &[u8], local_rows: &RowSet) 
 
 #[inline]
 fn slice_rowset_local(rs: &RowSet, start: u64, len: u64) -> RowSet {
-    let clipped = rs.intersect(&RowSet::from_range(start..start + len));
-    let shifted: Vec<Range<u64>> = clipped
-        .to_runs_vec()
-        .into_iter()
-        .map(|r| (r.start - start)..(r.end - start))
-        .collect();
-    RowSet::from_sorted_disjoint_runs(shifted)
+    scandal::plan::RowSpan::new(start..start + len).selection_to_local(rs)
 }
 
 #[derive(Copy, Clone, Debug)]

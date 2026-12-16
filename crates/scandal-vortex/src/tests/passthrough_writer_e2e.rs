@@ -443,7 +443,7 @@ async fn read_with_scandal_vortex(
     loop {
         match w.step()? {
             ScanWorkerProgress::Compute(work) => {
-                w.complete(work.execute()?)?;
+                w.complete(work.execute())?;
                 continue;
             }
             ScanWorkerProgress::Batch(arr) => rows.extend(decode_compact_rows(&arr, &mut ctx)?),
@@ -546,7 +546,7 @@ async fn run_four_sst_compaction_suite(session: &VortexSession) -> VortexResult<
         }
 
         let file_dtype = merge_runs[0].footer().dtype().clone();
-        let mut merge = Merge::<i64>::open_vortex_runs(
+        let mut merge = Merge::<i64>::builder_vortex_runs(
             merge_runs.clone(),
             FieldId(0),
             ColMask::all(),
@@ -559,6 +559,7 @@ async fn run_four_sst_compaction_suite(session: &VortexSession) -> VortexResult<
         if duplicate_key_policy == DuplicateKeyPolicy::Combine {
             merge = merge.with_window_rows(193);
         }
+        let mut merge = merge.start();
 
         if duplicate_key_policy == DuplicateKeyPolicy::KeepAll {
             // A single disjoint run would otherwise splice all four columns
@@ -618,14 +619,15 @@ async fn run_four_sst_compaction_suite(session: &VortexSession) -> VortexResult<
 
             // A failed first write stops the merge before the second disjoint
             // zone. Resuming that merge would silently drop the first zone.
-            let mut interrupted = Merge::<i64>::open_vortex_runs(
+            let mut interrupted = Merge::<i64>::builder_vortex_runs(
                 merge_runs.clone(),
                 FieldId(0),
                 ColMask::all(),
                 sort_order,
                 duplicate_key_policy,
                 Arc::clone(&scheduler),
-            )?;
+            )?
+            .start();
             let make_writer = || {
                 VortexPassthroughWriter::try_with_zone_block_rows(
                     session.clone(),
@@ -655,14 +657,15 @@ async fn run_four_sst_compaction_suite(session: &VortexSession) -> VortexResult<
                 fail_shutdown: true,
                 ..RecordingSink::default()
             };
-            let mut fresh = Merge::<i64>::open_vortex_runs(
+            let mut fresh = Merge::<i64>::builder_vortex_runs(
                 merge_runs.clone(),
                 FieldId(0),
                 ColMask::all(),
                 sort_order,
                 duplicate_key_policy,
                 Arc::clone(&scheduler),
-            )?;
+            )?
+            .start();
             let result = make_writer()?
                 .compact(&mut fresh, &mem_driver, &mut commit_failure)
                 .await;
@@ -842,14 +845,15 @@ async fn run_four_sst_compaction_suite(session: &VortexSession) -> VortexResult<
         l2_merge_runs.push(vmr);
     }
     let l2_dtype = l2_merge_runs[0].footer().dtype().clone();
-    let mut l2_merge = Merge::<i64>::open_vortex_runs(
+    let mut l2_merge = Merge::<i64>::builder_vortex_runs(
         l2_merge_runs.clone(),
         FieldId(0),
         ColMask::all(),
         sort_order,
         DuplicateKeyPolicy::LastWriteWins,
         Arc::clone(&l2_sched),
-    )?;
+    )?
+    .start();
     let l2_writer = VortexPassthroughWriter::try_with_zone_block_rows(
         session.clone(),
         l2_merge_runs,
@@ -958,14 +962,15 @@ async fn run_four_sst_compaction_suite(session: &VortexSession) -> VortexResult<
     }
 
     let dict_dtype = merge_runs[0].footer().dtype().clone();
-    let mut dict_merge = Merge::<i64>::open_vortex_runs(
+    let mut dict_merge = Merge::<i64>::builder_vortex_runs(
         merge_runs.clone(),
         FieldId(0),
         ColMask::all(),
         sort_order,
         DuplicateKeyPolicy::LastWriteWins,
         Arc::clone(&scheduler),
-    )?;
+    )?
+    .start();
     let dict_writer = VortexPassthroughWriter::try_with_zone_block_rows(
         session.clone(),
         merge_runs,

@@ -114,7 +114,7 @@ fn consume(
                 };
                 #[cfg(not(feature = "page-trace"))]
                 let result = work.execute_with(&mut ctx);
-                worker.complete(result?)?;
+                worker.complete(result)?;
             }
             ScanWorkerProgress::Batch(batch) => {
                 // Host chunking deliberately leaves the scan target unchanged.

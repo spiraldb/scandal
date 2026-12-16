@@ -346,7 +346,7 @@ fn drive_scan_with_mem_io(scan: &Scan, nworkers: usize) -> VortexResult<(Vec<Arr
         for w in &mut workers {
             match w.step()? {
                 ScanWorkerProgress::Compute(work) => {
-                    w.complete(work.execute()?)?;
+                    w.complete(work.execute())?;
                     all_done = false;
                 }
                 ScanWorkerProgress::Batch(arr) => {
@@ -696,7 +696,7 @@ fn schema_evolution_remap_cast_defaults_and_exact_row_id_across_zoned_deleted_co
     let f1_plan = plan_zoned(
         plan_deleted(
             f1_struct,
-            Arc::new(StaticDeleteMask(RowSet::from_indices(vec![0, 7]))),
+            Arc::new(StaticDeleteMask(RowSet::from_indices(vec![0, 7])?)),
         ),
         f1_zones,
     );
@@ -777,7 +777,7 @@ fn schema_evolution_remap_cast_defaults_and_exact_row_id_across_zoned_deleted_co
     // Nesting order 2: `Deleted(Zoned(Struct))` — deletes local rows `{1, 4}` -> surviving File 2 rows `{3, 5}`.
     let f2_plan = plan_deleted(
         plan_zoned(f2_struct, f2_zones),
-        Arc::new(StaticDeleteMask(RowSet::from_indices(vec![1, 4]))),
+        Arc::new(StaticDeleteMask(RowSet::from_indices(vec![1, 4])?)),
     );
 
     // --- File 3 (`base_row_id = 9000`, 2 rows) ---

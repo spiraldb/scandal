@@ -132,7 +132,7 @@ fn drive_probe_wave(
     for _ in 0..1_024 {
         match probe.step()? {
             RandomProbeProgress::Compute(work) => {
-                probe.complete(work.execute()?)?;
+                probe.complete(work.execute())?;
                 continue;
             }
             RandomProbeProgress::Batch(b) => return Ok((b, io)),
@@ -403,7 +403,7 @@ fn unsorted_multi_file_row_id_probe_vortex_and_parquet_with_deletes_and_coalesci
     let vx_deleted = Arc::new(Plan::Deleted {
         data: vx_plan,
         deletes: Arc::new(StaticDeleteRow {
-            deleted: RowSet::from_indices(vec![500]),
+            deleted: RowSet::from_indices(vec![500])?,
         }),
     });
     let pq_plan = open_parquet_plan(&pq_sess, &scheduler, pq_obj, &pq_bytes)?;
@@ -413,7 +413,7 @@ fn unsorted_multi_file_row_id_probe_vortex_and_parquet_with_deletes_and_coalesci
     let pq_deleted = Arc::new(Plan::Deleted {
         data: pq_plan,
         deletes: Arc::new(StaticDeleteRow {
-            deleted: RowSet::from_indices(vec![2_500]),
+            deleted: RowSet::from_indices(vec![2_500])?,
         }),
     });
 
@@ -685,18 +685,19 @@ fn non_ascending_composite_key_schema_and_deleted_key_filtering() -> VortexResul
     let deleted_plan = Arc::new(Plan::Deleted {
         data: pq_plan,
         deletes: Arc::new(StaticDeleteRow {
-            deleted: RowSet::from_indices(vec![3_000]),
+            deleted: RowSet::from_indices(vec![3_000])?,
         }),
     });
 
     // Non-ascending composite key schema: `[FieldId(1) (sub_id), FieldId(0) (tenant_id)]`!
     let rev_schema = KeySchema::composite(vec![FieldId(1), FieldId(0)], None);
-    let mut probe = RandomProbe::open(
+    let mut probe = RandomProbe::builder(
         deleted_plan,
         ColMask::from_indices(vec![FieldId(0), FieldId(3)]),
         Arc::clone(&scheduler),
     )
-    .with_key_schema(rev_schema);
+    .with_key_schema(rev_schema)
+    .start();
 
     let wave = RandomProbeWave::from_composite_keys(vec![
         // req 0: row 5_123 -> `(sub_id = (5123 % 7)*100 = 600, tenant_id = 51_230)` -> LIVE!

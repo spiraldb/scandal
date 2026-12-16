@@ -68,6 +68,13 @@ pub trait HostIoDriver: Send + Sync + fmt::Debug + 'static {
         false
     }
 
+    /// Can this driver complete every scheduled read via [`Self::drive_sync`]
+    /// on this thread without an independent I/O pump? Blocking transports
+    /// can opt in even when they are too slow to run inline on an executor.
+    fn supports_blocking(&self) -> bool {
+        self.is_synchronous()
+    }
+
     /// May some reads complete inline? Mixed transports can decline individual
     /// requests by returning `None` from [`Self::execute_read_sync`].
     fn supports_inline_reads(&self) -> bool {

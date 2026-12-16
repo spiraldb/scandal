@@ -10,7 +10,9 @@ use vortex_error::{VortexResult, vortex_bail};
 
 use super::WindowedPlan;
 use crate::format::ExpansionRequest;
-use crate::plan::{AsyncLeafNode, ExpansionScope, FieldMask, IoCx, LazyNode, Plan, RowSet};
+use crate::plan::{
+    AsyncLeafNode, ExpansionScope, FieldMask, IoCx, LazyNode, Plan, RowSet, RowSpan,
+};
 
 #[derive(Debug)]
 pub(super) struct Window<T: ?Sized> {
@@ -35,9 +37,7 @@ impl AsyncLeafNode for Window<dyn AsyncLeafNode> {
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<ArrayRef>> {
         Box::pin(async move {
-            let physical = rows
-                .intersect(&RowSet::from_range(0..self.row_count()))
-                .shifted_forward(self.rows.start);
+            let physical = RowSpan::new(self.rows.clone()).selection_to_parent(rows);
             self.inner.execute(&physical, masks, io).await
         })
     }

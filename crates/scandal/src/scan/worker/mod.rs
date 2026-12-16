@@ -12,6 +12,8 @@ mod tests;
 
 mod admission;
 mod application;
+use crate::scan::planner::evaluation::DictionaryInput;
+use crate::scan::planner::evaluation::FilterCursor;
 use application::{AppliedFields, AppliedSubtree, ColumnEvidence};
 mod dependencies;
 mod dispatch;
@@ -69,8 +71,8 @@ use crate::kernel::ObjectLatencyProfile;
 use crate::morsel::ConjunctEwmaTable;
 use crate::plan::{
     AggRequest, AsyncLeafNode, ColMask, ConjunctSatisfaction, DeleteSource, EvidenceCost, FieldId,
-    FieldMask, FieldMaskOps, FieldPath, IndexEvidence, IoCx, LazyNode, NodeTask, Plan, ReadBuffers,
-    RowSet, ShareId, ZoneBounds, ZoneSelection, ZoneSource,
+    FieldMask, FieldMaskOps, IndexEvidence, IoCx, LazyNode, NodeTask, Plan, ReadBuffers, RowSet,
+    ShareId, ZoneBounds, ZoneSelection, ZoneSource,
 };
 use crate::scan::AccumulatorSet;
 use crate::scan::agg::PartialWindow;
@@ -147,8 +149,7 @@ enum PendingEvidence {
     /// wave. Each task identifies its conjunct independently of completion order.
     Fields {
         execution: MorselExecution,
-        order: Vec<usize>,
-        step: usize,
+        cursor: FilterCursor,
         selection: FieldSelection,
         carried_bufs: ReadBuffers,
         tasks: SmallVec<[PreFilterEvidenceTask; 1]>,
@@ -159,7 +160,7 @@ enum PendingEvidence {
 // stale rows while an earlier result is being intersected.
 #[derive(Debug)]
 enum FieldSelection {
-    Ready(RowSet),
+    Ready,
     Applying(NodeTask<AppliedFields>),
 }
 
@@ -199,14 +200,12 @@ enum PendingNodeTask {
         execution: MorselExecution,
         carried_bufs: ReadBuffers,
         tasks: Vec<(AsyncLeafCacheKey, NodeTask<ArrayRef>)>,
-        resume_point: MorselResumePoint,
+        resume_point: MorselContinuation,
     },
     AsyncLeafFilter {
         generation: Option<u64>,
         execution: MorselExecution,
-        order: Vec<usize>,
-        step: usize,
-        active_rows: RowSet,
+        cursor: FilterCursor,
         eval_rows: RowSet,
         carried_bufs: ReadBuffers,
         task: NodeTask<Option<RowSet>>,
@@ -222,33 +221,18 @@ enum PendingNodeTask {
 }
 
 #[derive(Debug)]
-enum MorselResumePoint {
+enum MorselContinuation {
     Filter {
-        binding: Box<filter::BoundFields>,
-        order: Vec<usize>,
-        step: usize,
-        active_rows: RowSet,
+        binding: Box<filter::BoundFilterInputs>,
+        cursor: FilterCursor,
     },
     DictValues {
-        order: Vec<usize>,
-        step: usize,
-        active_rows: RowSet,
-        target_path: FieldPath,
-        top_col: FieldId,
-        ancestor_validities: Vec<Arc<Plan>>,
-        codes_plan: Arc<Plan>,
-        values_plan: Arc<Plan>,
-        share_id: ShareId,
+        cursor: FilterCursor,
+        dictionary: DictionaryInput,
     },
     DictCodes {
-        order: Vec<usize>,
-        step: usize,
-        active_rows: RowSet,
-        target_path: FieldPath,
-        top_col: FieldId,
-        ancestor_validities: Vec<Arc<Plan>>,
-        codes_plan: Arc<Plan>,
-        share_id: ShareId,
+        cursor: FilterCursor,
+        dictionary: DictionaryInput,
         cached: CachedDictFilter,
         kv_store_meta: Option<super::compute::ResultCacheCandidate>,
     },
@@ -275,7 +259,7 @@ enum MorselResumePoint {
 #[derive(Debug)]
 pub(crate) struct PendingMorselReads {
     pub(crate) execution: MorselExecution,
-    resume_point: MorselResumePoint,
+    resume_point: MorselContinuation,
     pub(crate) batch: ReadBatch,
     carried_bufs: ReadBuffers,
 }
@@ -1076,14 +1060,14 @@ impl ScanWorker {
 
     fn complete_turn<const INLINE: bool>(
         &mut self,
-        result: ComputeOutput,
+        result: VortexResult<ComputeOutput>,
     ) -> VortexResult<Option<ArrayRef>> {
         self.pause();
         if !self.registration.needs_input() {
             self.abort_early();
             return self.registration.failure().map_or(Ok(None), Err);
         }
-        let completed = self.complete_inner::<INLINE>(result);
+        let completed = result.and_then(|output| self.complete_inner::<INLINE>(output));
         let out = self.settle_input(completed)?.flatten();
         if self.registration.needs_input() {
             self.flush_io_if_dirty();
@@ -1176,10 +1160,7 @@ impl ScanWorker {
                         {
                             continue;
                         }
-                        let Some(res) = worker.settle_input(execute(work))? else {
-                            continue;
-                        };
-                        if let Some(arr) = worker.complete_turn::<true>(res)? {
+                        if let Some(arr) = worker.complete_turn::<true>(execute(work))? {
                             if worker.registration.scheduler.has_formable_io() {
                                 exec.kick_io();
                             }
@@ -1456,52 +1437,35 @@ impl ScanWorker {
             }
             ComputeOutcome::FilterStep {
                 mut execution,
-                order,
-                next_step,
-                active_rows,
+                cursor,
                 buffers,
                 kv_filter_bitmap,
             } => {
-                if let Some((meta, matched_rows)) = kv_filter_bitmap {
-                    self.maybe_enqueue_filter_bitmap_write(meta, matched_rows);
+                if let Some(meta) = kv_filter_bitmap {
+                    self.maybe_enqueue_filter_bitmap_write(
+                        meta,
+                        execution.morsel.live_rows.clone(),
+                    );
                 }
                 if self.revalidate_satisfaction(&mut execution.satisfaction_by_slot) {
-                    execution.morsel.live_rows = active_rows;
                     self.rerun_invalidated_dynamic_filter(execution, &buffers)?;
                 } else {
-                    self.advance_filter_step(execution, order, next_step, active_rows, &buffers)?;
+                    self.advance_filter_step(execution, cursor, &buffers)?;
                 }
                 Ok(None)
             }
             ComputeOutcome::DictValues {
                 mut execution,
-                order,
-                step,
-                active_rows,
-                target_path,
-                top_col,
-                ancestor_validities,
-                codes_plan,
-                share_id,
+                cursor,
+                dictionary,
                 cached,
                 buffers,
             } => {
                 if self.revalidate_satisfaction(&mut execution.satisfaction_by_slot) {
-                    execution.morsel.live_rows = active_rows;
                     self.rerun_invalidated_dynamic_filter(execution, &buffers)?;
                 } else {
                     self.apply_cached_dict_values_step(
-                        execution,
-                        order,
-                        step,
-                        active_rows,
-                        target_path,
-                        top_col,
-                        ancestor_validities,
-                        codes_plan,
-                        share_id,
-                        cached,
-                        &buffers,
+                        execution, cursor, dictionary, cached, &buffers,
                     )?;
                 }
                 Ok(None)
@@ -2042,18 +2006,8 @@ impl ScanWorker {
         let crate::scan::compute::MorselTask {
             mut execution,
             buffers,
-            operation,
             ..
         } = *morsel_task;
-        match operation {
-            MorselOperation::FilterStep { active_rows, .. }
-            | MorselOperation::ResolveFilterLists { active_rows, .. }
-            | MorselOperation::DictValues { active_rows, .. }
-            | MorselOperation::DictCodes { active_rows, .. } => {
-                execution.morsel.live_rows = active_rows;
-            }
-            _ => {}
-        }
         self.revalidate_satisfaction(&mut execution.satisfaction_by_slot);
         self.rerun_invalidated_dynamic_filter(execution, &buffers)?;
         Ok(None)
@@ -2098,64 +2052,28 @@ impl ScanWorker {
             .bindings
             .ewma
             .order_for(&self.planner.request.program().masks.filter_cols);
-        let active_rows = execution.morsel.live_rows.clone();
-        self.advance_filter_step(execution, order.to_vec(), 0, active_rows, buffers)
+        self.advance_filter_step(execution, FilterCursor::new(order.to_vec()), buffers)
     }
 
     fn resume_morsel(
         &mut self,
         mut execution: MorselExecution,
-        resume_point: MorselResumePoint,
+        resume_point: MorselContinuation,
         buffers: ReadBuffers,
     ) -> VortexResult<()> {
         if self.revalidate_satisfaction(&mut execution.satisfaction_by_slot) {
-            if let MorselResumePoint::Filter { active_rows, .. }
-            | MorselResumePoint::DictValues { active_rows, .. }
-            | MorselResumePoint::DictCodes { active_rows, .. } = resume_point
-            {
-                execution.morsel.live_rows = active_rows;
-            }
             return self.rerun_invalidated_dynamic_filter(execution, &buffers);
         }
         match resume_point {
-            MorselResumePoint::Filter {
-                order,
-                step,
-                active_rows,
-                binding,
-            } => self.queue_bound_filter(execution, order, step, active_rows, buffers, *binding),
-            MorselResumePoint::DictValues {
-                order,
-                step,
-                active_rows,
-                target_path,
-                top_col,
-                ancestor_validities,
-                codes_plan,
-                values_plan,
-                share_id,
-            } => self.queue_dict_values_compute(
-                execution,
-                order,
-                step,
-                active_rows,
-                target_path,
-                top_col,
-                ancestor_validities,
-                codes_plan,
-                values_plan,
-                share_id,
-                buffers,
-            ),
-            MorselResumePoint::DictCodes {
-                order,
-                step,
-                active_rows,
-                target_path,
-                top_col,
-                ancestor_validities,
-                codes_plan,
-                share_id,
+            MorselContinuation::Filter { cursor, binding } => {
+                self.queue_bound_filter(execution, cursor, buffers, *binding)
+            }
+            MorselContinuation::DictValues { cursor, dictionary } => {
+                self.queue_dict_values_compute(execution, cursor, dictionary, buffers)
+            }
+            MorselContinuation::DictCodes {
+                cursor,
+                dictionary,
                 cached,
                 kv_store_meta,
             } => {
@@ -2165,14 +2083,8 @@ impl ScanWorker {
                     execution,
                     buffers,
                     MorselOperation::DictCodes {
-                        order,
-                        step,
-                        active_rows,
-                        target_path,
-                        top_col,
-                        ancestor_validities,
-                        codes_plan,
-                        share_id,
+                        cursor,
+                        dictionary,
                         cached,
                         kv_store_meta,
                     },
@@ -2180,14 +2092,14 @@ impl ScanWorker {
                 self.push_ready_compute(work, estimated_bytes);
                 Ok(())
             }
-            MorselResumePoint::DistinctDictValues {
+            MorselContinuation::DistinctDictValues {
                 values_plan,
                 key_dtype,
             } => self.finish_distinct_dict_values_io(execution, values_plan, key_dtype, &buffers),
-            MorselResumePoint::UnnestOffsets { target } => {
+            MorselContinuation::UnnestOffsets { target } => {
                 self.finish_unnest_offsets_io(execution, target, buffers)
             }
-            MorselResumePoint::UnnestElemFilter {
+            MorselContinuation::UnnestElemFilter {
                 target,
                 offsets_plan,
                 rem_offsets,
@@ -2200,10 +2112,10 @@ impl ScanWorker {
                 elem_rows,
                 &buffers,
             ),
-            MorselResumePoint::UnnestProject { target, final_plan } => {
+            MorselContinuation::UnnestProject { target, final_plan } => {
                 self.finish_unnest_project_io(execution, target, final_plan, &buffers, false)
             }
-            MorselResumePoint::Project(resume) => self.resume_project(execution, resume, buffers),
+            MorselContinuation::Project(resume) => self.resume_project(execution, resume, buffers),
         }
     }
 

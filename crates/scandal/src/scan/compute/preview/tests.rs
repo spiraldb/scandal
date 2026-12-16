@@ -121,7 +121,13 @@ fn sparse_preview_seeks_over_poison_and_discards_the_whole_offer_on_error() {
         ..Virtual::default()
     });
     let plan = Plan::from_partition_source(Arc::<Virtual>::clone(&source));
-    let preview = |rows| preview_elements(&plan, &RowSet::from_indices(rows), &[FieldMask::All]);
+    let preview = |rows| {
+        preview_elements(
+            &plan,
+            &RowSet::from_indices(rows).unwrap(),
+            &[FieldMask::All],
+        )
+    };
     assert_eq!(
         preview(vec![4, 999_999]),
         Some((false, vec![request(4, 0), request(999_999, 0)]))

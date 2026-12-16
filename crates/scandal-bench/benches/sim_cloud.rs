@@ -448,7 +448,7 @@ async fn verify_and_bench_row_ordered_limit_100() -> BenchResult {
     for _ in 0..64 {
         match worker.step()? {
             ScanWorkerProgress::Compute(work) => {
-                worker.complete(work.execute()?)?;
+                worker.complete(work.execute())?;
                 continue;
             }
             ScanWorkerProgress::Batch(arr) => {
@@ -1253,7 +1253,7 @@ async fn drive_scan_to_arrow(
                 loop {
                     match w.step()? {
                         ScanWorkerProgress::Compute(work) => {
-                            w.complete(work.execute()?)?;
+                            w.complete(work.execute())?;
                             continue;
                         }
                         ScanWorkerProgress::Batch(arr) => {

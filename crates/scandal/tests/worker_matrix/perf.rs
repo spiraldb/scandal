@@ -185,7 +185,7 @@ impl Output {
                 ScanWorkerProgress::Batch(batch) => Some(batch),
                 ScanWorkerProgress::Compute(work) => {
                     out.computes += 1;
-                    worker.complete(work.execute_with(&mut ctx)?)?;
+                    worker.complete(work.execute_with(&mut ctx))?;
                     continue;
                 }
                 ScanWorkerProgress::Blocked(waiter) => {

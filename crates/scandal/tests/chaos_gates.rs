@@ -144,9 +144,7 @@ fn s2_ultra_wide_10k_columns_projects_ok() {
     let mut emitted = Vec::new();
     loop {
         match w.step().expect("step") {
-            ScanWorkerProgress::Compute(work) => w
-                .complete(work.execute().expect("execute"))
-                .expect("complete"),
+            ScanWorkerProgress::Compute(work) => w.complete(work.execute()).expect("complete"),
             ScanWorkerProgress::Batch(arr) => emitted.push(arr),
             ScanWorkerProgress::Done => break,
             ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => {}

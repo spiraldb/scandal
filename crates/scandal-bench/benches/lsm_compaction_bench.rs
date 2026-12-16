@@ -621,7 +621,7 @@ async fn bench_zero_recompress_passthrough(
 
         let dtype = merge_runs[0].footer().dtype().clone();
 
-        let mut merge = Merge::<i64>::open_vortex_runs(
+        let mut merge = Merge::<i64>::builder_vortex_runs(
             merge_runs.clone(),
             FieldId(0),
             ColMask::all(),
@@ -629,7 +629,8 @@ async fn bench_zero_recompress_passthrough(
             duplicate_key_policy,
             Arc::clone(&scheduler),
         )?
-        .with_payload_combine_mode(PayloadCombineMode::SumNumeric);
+        .with_payload_combine_mode(PayloadCombineMode::SumNumeric)
+        .start();
 
         let writer = VortexPassthroughWriter::try_with_zone_block_rows(
             session.clone(),

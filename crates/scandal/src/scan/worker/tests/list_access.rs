@@ -94,7 +94,7 @@ fn view_projection_requests_async_sizes_then_the_selected_element_union() -> Vor
     loop {
         match worker.step()? {
             ScanWorkerProgress::Compute(work) => {
-                worker.complete(work.execute()?)?;
+                worker.complete(work.execute())?;
                 continue;
             }
             ScanWorkerProgress::Batch(array) => batches.push(array),

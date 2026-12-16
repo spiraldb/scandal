@@ -331,7 +331,17 @@ impl SharedIoPump {
         PumpActivityGuard(Arc::clone(self))
     }
 
-    /// Drives one `ScanWorker` over `scan` (`Emit::Aggregate`) to completion on this shared pump,
+    pub(crate) fn validate_attachment(&self, scan: &Scan) -> VortexResult<()> {
+        if self.permanently_closed.load(Ordering::Acquire) {
+            return Err(vortex_err!("I/O pump has been shut down"));
+        }
+        if !Arc::ptr_eq(scan.scheduler(), self.scheduler()) {
+            return Err(vortex_err!("Scan and I/O pump use different schedulers"));
+        }
+        Ok(())
+    }
+
+    /// Drives a scalar aggregate worker to completion on this shared pump,
     /// returning its accumulated [`AccumulatorSet`] with zero Arrow `RecordBatch` materialization.
     /// Reserve the run when constructing the future so a sibling may be
     /// polled and retired before this future first acquires transport.
@@ -339,9 +349,17 @@ impl SharedIoPump {
         self: &Arc<Self>,
         scan: Arc<Scan>,
     ) -> impl Future<Output = VortexResult<AccumulatorSet>> + Send + 'static {
-        let resume_lease = scan.acquire_lease();
+        let lease = self.validate_attachment(&scan).and_then(|()| {
+            if !scan.retains_accumulators() {
+                return Err(vortex_err!("Expected worker-local scalar accumulators"));
+            }
+            Ok(scan.acquire_lease())
+        });
         let pump = Arc::clone(self);
         async move {
+            let resume_lease = lease?;
+            // A reserved consumer may remain unpolled across shutdown.
+            pump.validate_attachment(resume_lease.scan())?;
             let _activity = pump.acquire_activity();
             let result = pump.drive_partial(resume_lease.scan()).await;
             if result.is_err() {
