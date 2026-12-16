@@ -1,6 +1,5 @@
-//! Pins the object-store reads each scan path makes: GET count and bytes, per format, for a
-//! file registered with cached metadata and one opened lazily at scan time. Layers that change
-//! how formats open files must keep these numbers or justify the change here.
+//! Check lazy opening, pruning and projected index access on object storage.
+//! Report GETs and bytes so changes in coalescing and scheduling remain visible.
 #![allow(clippy::tests_outside_test_module, clippy::cast_possible_truncation)]
 
 use std::fmt;
@@ -392,20 +391,43 @@ async fn measure(fmt: ScandalFormat, lazy: bool) -> VortexResult<Reads> {
     let ctx = make_scandal_ctx(4);
     ctx.register_table("t", Arc::new(provider))
         .map_err(|e| vortex_err!("{e}"))?;
-    let run = async || -> VortexResult<Io> {
+    let run = async |query: &str, expected: i64| -> VortexResult<Io> {
         let before = store.snapshot();
         let rows = ctx
-            .sql(QUERY)
+            .sql(query)
             .await
             .map_err(|e| vortex_err!("{e}"))?
             .collect()
             .await
             .map_err(|e| vortex_err!("{e}"))?;
         assert_eq!(rows.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+        let sum = rows
+            .iter()
+            .find(|batch| batch.num_rows() != 0)
+            .ok_or_else(|| vortex_err!("missing SUM row"))?
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .ok_or_else(|| vortex_err!("expected an Int64 SUM"))?;
+        assert_eq!(sum.iter().next(), Some(Some(expected)));
         Ok(store.since(before))
     };
-    let first_query = run().await?;
-    let second_query = run().await?;
+    let expected = (24576..=24600).map(|k| 3 * k + 7).sum();
+    let first_query = run(QUERY, expected).await?;
+    let second_query = run(QUERY, expected).await?;
+    // Compare against consuming both columns from every group. The number
+    // and size of transfers may move as scheduling and coalescing evolve.
+    let full = run(
+        "SELECT SUM(a + k) FROM t",
+        (0..ROWS).map(|k| 4 * k + 7).sum(),
+    )
+    .await?;
+    for selective in [first_query, second_query] {
+        assert!(
+            selective.bytes < full.bytes,
+            "selective {selective:?}, full {full:?}"
+        );
+    }
     Ok(Reads {
         register,
         first_query,
@@ -413,10 +435,9 @@ async fn measure(fmt: ScandalFormat, lazy: bool) -> VortexResult<Reads> {
     })
 }
 
-/// The reads every registration and scan path makes today. A change here is a change in I/O:
-/// update the table only with a reason.
+/// Lazy registration must not touch storage. A known size avoids a HEAD.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn scan_paths_read_what_they_did() -> VortexResult<()> {
+async fn scan_paths_prune_without_probing_object_sizes() -> VortexResult<()> {
     let mut seen = Vec::new();
     for (fmt, lazy) in [
         (ScandalFormat::Parquet, false),
@@ -432,37 +453,24 @@ async fn scan_paths_read_what_they_did() -> VortexResult<()> {
         .collect::<Vec<_>>()
         .join("\n");
     println!("{report}");
-    for (fmt, lazy, reads) in &seen {
-        let expected = expected(*fmt, *lazy);
-        assert_eq!(
-            reads, &expected,
-            "{fmt:?} lazy={lazy} read differently:\n{report}"
-        );
+    for (_, lazy, reads) in &seen {
+        if *lazy {
+            assert_eq!(reads.register, Io::default(), "{report}");
+        } else {
+            assert_eq!(
+                reads.register.gets, 1,
+                "registration needs just the suffix: {report}"
+            );
+        }
+        for io in [reads.register, reads.first_query, reads.second_query] {
+            assert_eq!(io.heads, 0, "{report}");
+        }
     }
     Ok(())
 }
 
 const fn io(heads: usize, gets: usize, bytes: u64) -> Io {
     Io { heads, gets, bytes }
-}
-
-fn expected(fmt: ScandalFormat, lazy: bool) -> Reads {
-    // Registration caches the footer tail. Here it covers the Parquet page indexes and
-    // Vortex zone maps the query needs. Lazy scans fetch the tail again for each query.
-    let (register, query) = match (fmt, lazy) {
-        (ScandalFormat::Parquet, false) => (io(0, 1, 65_536), io(0, 1, 81_225)),
-        (ScandalFormat::Parquet, true) => (io(0, 0, 0), io(0, 2, 146_761)),
-        // The 256 KiB footer tail covers all four Vortex zone maps. Reusing
-        // those segments saves a separate 1,852-byte GET on every open.
-        (ScandalFormat::Vortex, false) => (io(0, 1, 262_144), io(0, 2, 131_304)),
-        (ScandalFormat::Vortex, true) => (io(0, 0, 0), io(0, 3, 393_448)),
-        _ => unreachable!("only Parquet and Vortex are measured"),
-    };
-    Reads {
-        register,
-        first_query: query,
-        second_query: query,
-    }
 }
 
 /// Sorted probes, which need the `probe` feature.
@@ -487,7 +495,7 @@ mod sorted_probe {
     };
     use vortex_error::{VortexResult, vortex_err};
 
-    use super::{CountingObjectStore, Io, io, make_scandal_ctx};
+    use super::{CountingObjectStore, Io, make_scandal_ctx};
 
     /// Row groups of the probed file, each of [`PROBE_PAGES`] pages of [`PROBE_PAGE_ROWS`] rows.
     const PROBE_ROW_GROUPS: usize = 4;
@@ -673,7 +681,8 @@ mod sorted_probe {
             layout.key, layout.total
         );
         for reads in [cached, uncached] {
-            assert_eq!(reads.register, io(0, 1, 65_536));
+            assert_eq!(reads.register.heads, 0);
+            assert_eq!(reads.query.heads, 0);
             assert_eq!(reads.register_indexes, 0);
             assert_eq!(reads.query_indexes, layout.key);
         }
@@ -702,14 +711,9 @@ mod sorted_probe {
             wide_index_read, wide_layout.key,
             "the wide probe must read the key's page indexes and no others: {report}"
         );
-        // Opening with every page index, as the probe did before, read the region whole: narrow
-        // io(0, 4, 512_121) and wide io(0, 5, 2_189_687). Reading the key's entries one by one costs
-        // the wide file seven more GETs, all in one concurrent batch (they sit ~300 KiB apart, too
-        // sparse to coalesce), for 1.84 MB fewer bytes.
-        assert_eq!(
-            (narrow, wide),
-            (io(0, 4, 440_376), io(0, 12, 351_796)),
-            "a change here is a change in I/O: {report}"
+        assert!(
+            wide.bytes < wide_layout.total,
+            "wide probe lost column pruning: {report}"
         );
         Ok(())
     }

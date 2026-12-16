@@ -11,7 +11,7 @@ use arrow_array::{
 };
 use arrow_schema::{DataType, Field, SchemaRef};
 use arrow_select::nullif::nullif;
-use datafusion::arrow::buffer::ScalarBuffer;
+use datafusion::arrow::buffer::{NullBuffer, ScalarBuffer};
 use datafusion::common::{DataFusionError, Result as DFResult};
 
 use crate::agg_exec::ScandalAggExpr;
@@ -143,13 +143,11 @@ pub(super) fn convert_raw_group_by_record_batch(
                 let cnt_arr: ArrowArrayRef = if cnt_field.is_nullable()
                     && let Some(u64_arr) = cnt_col.as_any().downcast_ref::<UInt64Array>()
                 {
-                    Arc::new(
-                        u64_arr
-                            .values()
-                            .iter()
-                            .map(|&c| (c > 0).then_some(c))
-                            .collect::<UInt64Array>(),
-                    )
+                    let valid = NullBuffer::from_iter(u64_arr.values().iter().map(|&c| c > 0));
+                    Arc::new(UInt64Array::new(
+                        u64_arr.values().clone(),
+                        NullBuffer::union(u64_arr.nulls(), Some(&valid)),
+                    ))
                 } else {
                     reconcile_column_array(cnt_col, cnt_field)?
                 };

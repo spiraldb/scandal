@@ -11,7 +11,7 @@ use std::sync::{Arc, OnceLock};
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Date32Type, Float64Type, Int32Type, Int64Type, UInt64Type};
 use arrow_array::{Array, RecordBatch};
-use arrow_schema::{DataType, Field, Schema, SchemaRef};
+use arrow_schema::{DataType, SchemaRef};
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{DataFusionError, Result as DFResult, Statistics};
 use datafusion::config::ConfigOptions;
@@ -38,7 +38,7 @@ use scandal::plan::{ColumnSelection, FieldOrdinal};
 
 use scandal_tokio::IoPumpMetrics;
 use vortex_array::VortexSessionExecute;
-use vortex_arrow::{ArrowExportOptions, ExecuteArrowExt};
+use vortex_arrow::ArrowExportOptions;
 use vortex_session::VortexSession;
 
 mod build;
@@ -46,7 +46,8 @@ mod cached;
 mod nan;
 
 use self::build::ProbeExecution;
-use crate::exec::{ScandalExec, reconcile_batch};
+use crate::exec::ScandalExec;
+use crate::exec::arrow_stream::RowExport;
 use crate::provider::{TableIo, vortex_to_df_err};
 
 /// Telemetry snapshot recorded by [`ScandalSortedProbeExec`].
@@ -289,7 +290,7 @@ impl ProbeBuild {
                     self.sort_order.direction,
                 )?;
                 Ok(self
-                    .prepare_typed_probe::<i64>(keys, has_null)
+                    .prepare_typed_probe::<i64>(keys, has_null, &context)
                     .await?
                     .map_or(PreparedProbe::Empty, PreparedProbe::I64))
             }
@@ -300,7 +301,7 @@ impl ProbeBuild {
                     self.sort_order.direction,
                 )?;
                 Ok(self
-                    .prepare_typed_probe::<i32>(keys, has_null)
+                    .prepare_typed_probe::<i32>(keys, has_null, &context)
                     .await?
                     .map_or(PreparedProbe::Empty, PreparedProbe::I32))
             }
@@ -311,7 +312,7 @@ impl ProbeBuild {
                     self.sort_order.direction,
                 )?;
                 Ok(self
-                    .prepare_typed_probe::<u64>(keys, has_null)
+                    .prepare_typed_probe::<u64>(keys, has_null, &context)
                     .await?
                     .map_or(PreparedProbe::Empty, PreparedProbe::U64))
             }
@@ -330,7 +331,7 @@ impl ProbeBuild {
                     return self.nan_probe(keys);
                 }
                 Ok(self
-                    .prepare_typed_probe::<f64>(keys, has_null)
+                    .prepare_typed_probe::<f64>(keys, has_null, &context)
                     .await?
                     .map_or(PreparedProbe::Empty, PreparedProbe::F64))
             }
@@ -341,7 +342,7 @@ impl ProbeBuild {
                     self.sort_order.direction,
                 )?;
                 Ok(self
-                    .prepare_typed_probe::<Vec<u8>>(keys, has_null)
+                    .prepare_typed_probe::<Vec<u8>>(keys, has_null, &context)
                     .await?
                     .map_or(PreparedProbe::Empty, PreparedProbe::Bytes))
             }
@@ -355,6 +356,7 @@ impl ProbeBuild {
         &self,
         sorted_keys: Vec<K>,
         build_has_null: bool,
+        context: &TaskContext,
     ) -> DFResult<Option<TypedPreparedProbe<K>>> {
         // SQL `NOT IN` (`MatchMode::Exclude` + `null_aware`): any NULL in the right-hand subquery
         // makes `x NOT IN (..., NULL)` evaluate to UNKNOWN -> 0 surviving rows globally!
@@ -368,7 +370,7 @@ impl ProbeBuild {
 
         let src_cfg = self.probe_source.config();
         let storage = self.probe_source.storage();
-        let io = storage.io(src_cfg, src_cfg.effective_coalesce(storage));
+        let io = storage.io_for_task(src_cfg, src_cfg.effective_coalesce(storage), Some(context));
         self.probe_source.table().bind_for_execution(&io)?;
 
         // When final projection is empty (e.g. `SELECT COUNT(*) FROM sorted_fact WHERE k IN (...)`),
@@ -634,9 +636,7 @@ struct PartitionStreamState<K: ProbeKey> {
     io: TableIo,
     exec_ctx: vortex_array::ExecutionCtx,
     export_opts: ArrowExportOptions,
-    out_schema: SchemaRef,
-    col_perm: Arc<[usize]>,
-    is_identity_perm: bool,
+    rows: RowExport,
     counters: Arc<SharedProbeCounters>,
     baseline: BaselineMetrics,
     agg_stats: SortedProbeStats,
@@ -693,9 +693,12 @@ fn build_partition_probe_stream<K: ProbeKey + Send + Sync + 'static>(
         active: None,
         exec_ctx: session.create_execution_ctx(),
         export_opts: ArrowExportOptions::default(),
-        out_schema: Arc::clone(&out_schema),
-        col_perm,
-        is_identity_perm,
+        rows: RowExport::new(
+            Arc::clone(&out_schema),
+            col_perm,
+            is_identity_perm,
+            &session,
+        ),
         counters,
         baseline,
         agg_stats: SortedProbeStats::default(),
@@ -746,23 +749,7 @@ fn build_partition_probe_stream<K: ProbeKey + Send + Sync + 'static>(
                     if arr.is_empty() {
                         continue;
                     }
-                    let is_struct = arr.dtype().is_struct();
-                    let arrow_arr = arr
-                        .execute_arrow_with_options(None, &st.export_opts, &mut st.exec_ctx)
-                        .map_err(vortex_to_df_err)?;
-                    let raw_rb = if is_struct {
-                        RecordBatch::from(arrow_arr.as_struct().clone())
-                    } else {
-                        let fld = Field::new(
-                            "value",
-                            arrow_arr.data_type().clone(),
-                            arrow_arr.is_nullable(),
-                        );
-                        RecordBatch::try_new(Arc::new(Schema::new(vec![fld])), vec![arrow_arr])
-                            .map_err(DataFusionError::from)?
-                    };
-                    let reconciled =
-                        reconcile_batch(raw_rb, &st.out_schema, &st.col_perm, st.is_identity_perm)?;
+                    let reconciled = st.rows.export(arr, &st.export_opts, &mut st.exec_ctx)?;
                     st.baseline.record_output(reconciled.num_rows());
                     return Ok(Some((reconciled, st)));
                 }

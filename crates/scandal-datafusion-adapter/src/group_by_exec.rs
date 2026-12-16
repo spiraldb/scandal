@@ -24,7 +24,8 @@ use vortex_expr::Expression;
 use self::partial::convert_raw_group_by_record_batch;
 use crate::agg_exec::ScandalAggExpr;
 use crate::exec::{
-    ScanStreams, ScandalExec, ScandalExecTelemetry, SharedScanState, build_plan_properties,
+    ScanOutput, ScanStreams, ScandalExec, ScandalExecTelemetry, SharedScanState,
+    build_plan_properties,
 };
 use crate::expr::OpenTimeDynamicPruning;
 
@@ -115,7 +116,7 @@ impl ScandalGroupByExec {
         )
     }
 
-    async fn init_shared_state(&self) -> DFResult<SharedScanState> {
+    async fn init_shared_state(&self, task: &TaskContext) -> DFResult<SharedScanState> {
         let prefer_zone_stats = self.aggs.iter().all(ScandalAggExpr::prefers_zone_stats);
         let key_is_fixed_width = self
             .key_col
@@ -141,6 +142,7 @@ impl ScandalGroupByExec {
         let extra_dict_cols: Vec<FieldOrdinal> = self.key_col.into_iter().collect();
 
         let opened = self.source.open_plan_for_custom_request(
+            task,
             &zone_cols,
             &extra_dict_cols,
             self.output_partitions,
@@ -253,7 +255,7 @@ impl ExecutionPlan for ScandalGroupByExec {
     fn execute(
         &self,
         partition: usize,
-        _context: Arc<TaskContext>,
+        context: Arc<TaskContext>,
     ) -> DFResult<SendableRecordBatchStream> {
         let schema = Arc::clone(&self.output_schema);
         let aggs = Arc::clone(&self.aggs);
@@ -261,10 +263,10 @@ impl ExecutionPlan for ScandalGroupByExec {
             partition,
             self.output_partitions,
             &self.metrics,
-            Arc::clone(&schema),
+            ScanOutput::raw(Arc::clone(&schema), &context),
             || {
                 let exec = self.clone_for_stream();
-                async move { exec.init_shared_state().await }
+                async move { exec.init_shared_state(&context).await }
             },
             move |batch: RecordBatch| convert_raw_group_by_record_batch(&batch, &aggs, &schema),
         )

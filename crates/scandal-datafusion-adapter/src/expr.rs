@@ -204,20 +204,24 @@ fn translate_remapped_physical_expr(
         return TranslatedFilter::Unsupported;
     }
 
-    if let Some(bin) = expr_any(remapped).downcast_ref::<PhysicalBinaryExpr>()
-        && *bin.op() == Operator::And
-    {
-        return combine_and(
-            translate_remapped_physical_expr(bin.left(), table_schema, session),
-            translate_remapped_physical_expr(bin.right(), table_schema, session),
-        );
-    }
-
     let Ok(table_dtype) = session.arrow().from_arrow_schema(table_schema) else {
         return TranslatedFilter::Unsupported;
     };
+    split_physical_conjunction(remapped)
+        .into_iter()
+        .map(|leaf| translate_leaf(leaf, table_schema, &table_dtype, session))
+        .reduce(combine_and)
+        .unwrap_or(TranslatedFilter::Unsupported)
+}
+
+fn translate_leaf(
+    remapped: &Arc<dyn PhysicalExpr>,
+    table_schema: &Schema,
+    table_dtype: &DType,
+    session: &VortexSession,
+) -> TranslatedFilter {
     if let Some(in_list_filter) =
-        try_translate_pure_col_in_list(remapped, table_schema, &table_dtype, session)
+        try_translate_pure_col_in_list(remapped, table_schema, table_dtype, session)
     {
         return in_list_filter;
     }
@@ -225,12 +229,12 @@ fn translate_remapped_physical_expr(
         return try_translate_decimal_cast_comparison(
             remapped,
             table_schema,
-            &table_dtype,
+            table_dtype,
             &ExpressionConverter::new(session.clone()),
         )
         .unwrap_or(TranslatedFilter::Unsupported);
     };
-    let Ok(bound) = vx_expr.bind(&table_dtype) else {
+    let Ok(bound) = vx_expr.bind(table_dtype) else {
         return TranslatedFilter::Unsupported;
     };
     if !matches!(bound.dtype(), DType::Bool(_)) {
@@ -269,24 +273,39 @@ fn try_translate_pure_col_in_list(
         .as_struct_fields_opt()?
         .field_by_index(col_id.0)?;
 
-    // Vortex normalizes the set, including duplicate build keys and
-    // contiguous integer ranges. Coerce each literal in the same pass.
-    let elem_dt = col_dtype.as_nonnullable();
-    let mut non_null_scalars = Vec::with_capacity(in_list.list().len());
+    // Build and coerce the set once. A null (including a failed Arrow
+    // cast) requires the original SQL three-valued IN semantics.
+    let values = in_list
+        .list()
+        .iter()
+        .map(extract_physical_lit)
+        .collect::<Option<Vec<_>>>()?;
+    if values.iter().any(|v| v.is_null()) {
+        return None;
+    }
+    let elem_dt = col_dtype.try_as_nonnullable()?;
     let mut exec_ctx = session.create_execution_ctx();
-    for item in in_list.list() {
-        let lit_expr = expr_any(item).downcast_ref::<PhysicalLiteral>()?;
-        let sv = lit_expr.value();
-        if sv.is_null() {
+    let non_null_scalars = if matches!(field.data_type(), DataType::FixedSizeBinary(_))
+        && matches!(col_dtype, DType::Binary(_))
+    {
+        values
+            .into_iter()
+            .map(|v| df_scalar_to_vortex_for_field(v, field, &elem_dt, session, &mut exec_ctx))
+            .collect::<Option<Vec<_>>>()?
+    } else {
+        let array = ScalarValue::iter_to_array(values.into_iter().cloned()).ok()?;
+        let array = arrow_cast::cast(&array, field.data_type()).ok()?;
+        if array.null_count() != 0 {
             return None;
         }
-        let sc = df_scalar_to_vortex_for_field(sv, field, &col_dtype, session, &mut exec_ctx)?;
-        non_null_scalars.push(if sc.dtype() == &elem_dt {
-            sc
-        } else {
-            sc.cast(&elem_dt).ok()?
-        });
-    }
+        let set = session
+            .arrow()
+            .from_arrow_array(array, &field.clone().with_nullable(false))
+            .ok()?;
+        (0..set.len())
+            .map(|i| set.execute_scalar(i, &mut exec_ctx).ok())
+            .collect::<Option<Vec<_>>>()?
+    };
     let needle = get_item(field.name().as_str(), root());
     let vx_expr = in_list_of_with_mode(
         needle,
@@ -814,6 +833,16 @@ pub fn is_pure_dynamic_filter(expr: &Arc<dyn PhysicalExpr>) -> bool {
             .all(|c| expr_any(c).is::<DynamicFilterPhysicalExpr>())
 }
 
+/// Only independent live leaves are advisory. DataFusion retains the
+/// complete parent expression and evaluates static and volatile siblings.
+pub(crate) fn dynamic_conjuncts(
+    expr: &Arc<dyn PhysicalExpr>,
+) -> impl Iterator<Item = &Arc<dyn PhysicalExpr>> {
+    split_physical_conjunction(expr)
+        .into_iter()
+        .filter(|leaf| expr_any(leaf).is::<DynamicFilterPhysicalExpr>() && !is_volatile(leaf))
+}
+
 /// Extracts sorted, deduplicated table [`FieldOrdinal`]s referenced by `dynamic_exprs` (whose column
 /// indices refer to `projection` into `table_schema`).
 #[must_use]
@@ -1012,42 +1041,23 @@ fn extract_topk_lex_prefix_bound(
     has_matching_eq.then_some((col, proj_idx, relaxed_op, sv))
 }
 
-/// Keep the native converter's eligibility checks. Its integer arithmetic is
-/// checked, while DataFusion's BinaryExpr carries an overflow policy per node.
-/// Evaluate the original expression as one batch in that case, including any
-/// enclosing casts or short-circuiting CASE branches.
 pub(crate) fn convert_table_expr(
     expr: &Arc<dyn PhysicalExpr>,
     schema: &Schema,
     session: &VortexSession,
 ) -> DFResult<Option<Expression>> {
-    let converter = ExpressionConverter::new(session.clone());
-    let Some(native) = converter.try_convert(expr, schema)? else {
-        return Ok(None);
-    };
-    let integer_math = expr.exists(|node| {
-        Ok(expr_any(node)
-            .downcast_ref::<PhysicalBinaryExpr>()
-            .is_some_and(|bin| {
-                matches!(
-                    bin.op(),
-                    Operator::Plus | Operator::Minus | Operator::Multiply
-                )
-            })
-            && node.data_type(schema)?.is_integer())
-    })?;
-    if !integer_math {
-        return Ok(Some(native));
-    }
+    ExpressionConverter::new(session.clone()).try_convert(expr, schema)
+}
+
+pub(crate) fn opaque_expr(
+    expr: &Arc<dyn PhysicalExpr>,
+    schema: &Schema,
+    session: &VortexSession,
+) -> DFResult<Option<Expression>> {
     if is_volatile(expr) {
         return Ok(None);
     }
-    let mut indices = collect_columns(expr)
-        .into_iter()
-        .map(|col| col.index())
-        .collect::<Vec<_>>();
-    indices.sort_unstable();
-    indices.dedup();
+    let indices = input_indices(expr);
     let compact = Arc::new(schema.project(&indices)?);
     let field = expr.return_field(schema)?;
     let Ok(dtype) = session.arrow().from_arrow_field(field.as_ref()) else {
@@ -1062,6 +1072,16 @@ pub(crate) fn convert_table_expr(
         .map(|field| get_item(field.name().as_str(), root()))
         .collect::<Vec<_>>();
     Ok(Some(DataFusionExprFn.new_expr(options, inputs)))
+}
+
+fn input_indices(expr: &Arc<dyn PhysicalExpr>) -> Vec<usize> {
+    let mut indices = collect_columns(expr)
+        .into_iter()
+        .map(|col| col.index())
+        .collect::<Vec<_>>();
+    indices.sort_unstable();
+    indices.dedup();
+    indices
 }
 
 #[derive(Clone)]
@@ -1217,13 +1237,41 @@ struct ScandalDynamicFilterSource {
     expression: Arc<dyn PhysicalExpr>,
     projection: Arc<[usize]>,
     table_schema: SchemaRef,
-    /// Precomputed compact schema of ONLY the `cols.len()` referenced columns (nullable).
-    opaque_eval_schema: SchemaRef,
+    projected_schema: SchemaRef,
     /// Table [`FieldOrdinal`]s passed as inputs (`input_0`, `input_1`, ...).
     cols: Arc<[FieldOrdinal]>,
-    /// Projected schema index corresponding to each entry in `cols`.
-    input_proj_indices: Arc<[usize]>,
+
     session: VortexSession,
+}
+
+impl ScandalDynamicFilterSource {
+    // An opaque snapshot conjunct (e.g. a hash probe) should materialize
+    // only its own columns, even if the live source declares more inputs.
+    fn opaque_predicate(&self, conj: &Arc<dyn PhysicalExpr>) -> Option<Expression> {
+        let indices = input_indices(conj);
+        if indices.is_empty() {
+            return None;
+        }
+        let mut fields = Vec::with_capacity(indices.len());
+        let mut inputs = Vec::with_capacity(indices.len());
+        for &index in &indices {
+            let table_index = *self.projection.get(index)?;
+            let field = self.projected_schema.fields().get(index)?;
+            fields.push(field.as_ref().clone().with_nullable(true));
+            inputs.push(get_item(
+                self.table_schema.fields().get(table_index)?.name().as_str(),
+                root(),
+            ));
+        }
+        let options = physical_expr_options(
+            conj,
+            &Arc::new(Schema::new(fields)),
+            &indices.into(),
+            Arc::new(Field::new("predicate", DataType::Boolean, true)),
+            DType::Bool(Nullability::Nullable),
+        )?;
+        Some(DataFusionExprFn.new_expr(options, inputs))
+    }
 }
 
 impl fmt::Debug for ScandalDynamicFilterSource {
@@ -1282,9 +1330,14 @@ impl DynamicExpressionSource for ScandalDynamicFilterSource {
             .as_ref()
             .unwrap_or_else(|| self.table_schema.as_ref());
 
+        let table_dtype = self
+            .session
+            .arrow()
+            .from_arrow_schema(eff_table_schema)
+            .ok();
         let mut parts: Vec<Expression> = Vec::new();
         for conj in split_physical_conjunction(&snapshot) {
-            if contains_dynamic_filter(conj) {
+            if contains_dynamic_filter(conj) || is_volatile(conj) {
                 continue;
             }
             if let Some(l) = expr_any(conj).downcast_ref::<PhysicalLiteral>() {
@@ -1294,7 +1347,17 @@ impl DynamicExpressionSource for ScandalDynamicFilterSource {
                     _ => {}
                 }
             }
-            match translate_physical_expr(conj, &self.projection, eff_table_schema, &self.session) {
+            let translated = table_dtype.as_ref().and_then(|dtype| {
+                let remapped =
+                    remap_physical_expr_to_table(conj, &self.projection, eff_table_schema)?;
+                Some(translate_leaf(
+                    &remapped,
+                    eff_table_schema,
+                    dtype,
+                    &self.session,
+                ))
+            });
+            match translated.unwrap_or(TranslatedFilter::Unsupported) {
                 TranslatedFilter::Exact(pred) | TranslatedFilter::Inexact(pred) => {
                     parts.push(pred.expr().clone());
                     continue;
@@ -1328,23 +1391,8 @@ impl DynamicExpressionSource for ScandalDynamicFilterSource {
                 }
             }
 
-            // Opaque runtime filter conjunct (e.g. DataFusion `HashTableLookupExpr`): evaluate
-            // directly against the remapped `0..k` input columns inside the scan filter loop!
-            if !self.input_proj_indices.is_empty()
-                && let Some(opts) = physical_expr_options(
-                    conj,
-                    &self.opaque_eval_schema,
-                    &self.input_proj_indices,
-                    Arc::new(Field::new("predicate", DataType::Boolean, true)),
-                    DType::Bool(Nullability::Nullable),
-                )
-            {
-                let fn_children: Vec<Expression> = self
-                    .cols
-                    .iter()
-                    .map(|c| get_item(self.table_schema.field(c.0).name().as_str(), root()))
-                    .collect();
-                parts.push(DataFusionExprFn.new_expr(opts, fn_children));
+            if let Some(predicate) = self.opaque_predicate(conj) {
+                parts.push(predicate);
             }
         }
 
@@ -1383,6 +1431,21 @@ pub(crate) fn convert_dynamic_filter_to_vortex(
     projected_schema: &SchemaRef,
     session: &VortexSession,
 ) -> Option<PushedPredicate> {
+    // Split only the stable physical tree. A live source can replace
+    // its snapshot, so its declared inputs must survive every update.
+    let projection = Arc::<[usize]>::from(projection);
+    dynamic_conjuncts(dyn_expr)
+        .filter_map(|leaf| dynamic_leaf(leaf, &projection, table_schema, projected_schema, session))
+        .reduce(and_pushed_predicates)
+}
+
+fn dynamic_leaf(
+    dyn_expr: &Arc<dyn PhysicalExpr>,
+    projection: &Arc<[usize]>,
+    table_schema: &SchemaRef,
+    projected_schema: &SchemaRef,
+    session: &VortexSession,
+) -> Option<PushedPredicate> {
     let cols = extract_dynamic_field_ordinals(
         std::slice::from_ref(dyn_expr),
         projection,
@@ -1391,26 +1454,16 @@ pub(crate) fn convert_dynamic_filter_to_vortex(
     if cols.is_empty() {
         return None;
     }
-    let mut input_proj_indices = Vec::with_capacity(cols.len());
-    let mut compact_fields = Vec::with_capacity(cols.len());
-    for c in &cols {
-        let proj_idx = projection.iter().position(|&p| p == c.0)?;
-        let orig_field = projected_schema.fields().get(proj_idx)?;
-        compact_fields.push(Arc::new(orig_field.as_ref().clone().with_nullable(true)));
-        input_proj_indices.push(proj_idx);
-    }
-    let opaque_eval_schema = Arc::new(Schema::new(compact_fields));
     let inputs: Vec<Expression> = cols
         .iter()
         .map(|c| get_item(table_schema.field(c.0).name().as_str(), root()))
         .collect();
     let source = ScandalDynamicFilterSource {
         expression: Arc::clone(dyn_expr),
-        projection: Arc::from(projection),
+        projection: Arc::clone(projection),
         table_schema: Arc::clone(table_schema),
-        opaque_eval_schema,
+        projected_schema: Arc::clone(projected_schema),
         cols: Arc::from(cols.as_slice()),
-        input_proj_indices: Arc::from(input_proj_indices.as_slice()),
         session: session.clone(),
     };
     let vx_expr = dynamic_expression(Arc::new(source), inputs);
@@ -1426,6 +1479,7 @@ mod tests {
     use scandal::plan::Emit;
 
     use vortex::VortexSessionDefault;
+    use vortex::functions::dynamic_expression::DynamicExpression;
     use vortex_array::arrays::bool::BoolArrayExt;
     use vortex_array::arrays::{BoolArray, StructArray};
     use vortex_array::builders::DecimalBuilder;
@@ -1478,6 +1532,58 @@ mod tests {
         assert_eq!(clauses.len(), 2);
         assert_eq!(clauses[0].column, FieldOrdinal(0));
         assert_eq!(clauses[1].column, FieldOrdinal(1));
+        Ok(())
+    }
+
+    #[test]
+    fn independent_dynamic_leaves_only_subscribe_to_their_own_fields()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let session = VortexSession::default();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int32, false),
+            Field::new("b", DataType::Int32, false),
+        ]));
+        let leaf = |name, idx| -> Arc<dyn PhysicalExpr> {
+            let key: Arc<dyn PhysicalExpr> = Arc::new(PhysicalColumn::new(name, idx));
+            let current = Arc::new(PhysicalBinaryExpr::new(
+                Arc::clone(&key),
+                Operator::Eq,
+                Arc::new(PhysicalLiteral::new(ScalarValue::Int32(Some(7)))),
+            ));
+            Arc::new(DynamicFilterPhysicalExpr::new(vec![key], current))
+        };
+        let a = leaf("a", 0);
+        let expr: Arc<dyn PhysicalExpr> = Arc::new(PhysicalBinaryExpr::new(
+            Arc::clone(&a),
+            Operator::And,
+            leaf("b", 1),
+        ));
+        let pred = convert_dynamic_filter_to_vortex(&expr, &[0, 1], &schema, &schema, &session)
+            .ok_or("missing dynamic filter")?;
+        let only_a = session.arrow().from_arrow_schema(&schema.project(&[0])?)?;
+        let only_b = session.arrow().from_arrow_schema(&schema.project(&[1])?)?;
+        let left = pred.expr().child(0).bind(&only_a)?;
+        let right = pred.expr().child(1).bind(&only_b)?;
+        let left = left.as_opt::<DynamicExpression>().ok_or("left source")?;
+        let right = right.as_opt::<DynamicExpression>().ok_or("right source")?;
+        let before = (left.source().generation(), right.source().generation());
+        expr_any(&a)
+            .downcast_ref::<DynamicFilterPhysicalExpr>()
+            .ok_or("physical source")?
+            .update(Arc::new(PhysicalLiteral::new(ScalarValue::Boolean(Some(
+                false,
+            )))))?;
+        assert_ne!(left.source().generation(), before.0);
+        assert_eq!(right.source().generation(), before.1);
+
+        let mixed: Arc<dyn PhysicalExpr> = Arc::new(PhysicalBinaryExpr::new(
+            a,
+            Operator::And,
+            Arc::new(IsNullExpr::new(Arc::new(PhysicalColumn::new("b", 1)))),
+        ));
+        let pred = convert_dynamic_filter_to_vortex(&mixed, &[0, 1], &schema, &schema, &session)
+            .ok_or("missing dynamic filter")?;
+        assert_eq!(pred.referenced_cols(), &[FieldOrdinal(0)]);
         Ok(())
     }
 
