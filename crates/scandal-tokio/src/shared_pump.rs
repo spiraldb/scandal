@@ -68,37 +68,50 @@ impl IoPumpMetrics {
     }
 }
 
+#[repr(align(64))]
+#[derive(Debug)]
+struct CachePadded<T>(T);
+
+impl<T> std::ops::Deref for CachePadded<T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
 #[derive(Debug)]
 struct SharedPumpTelemetry {
-    active_transport_users: AtomicUsize,
+    active_transport_users: CachePadded<AtomicUsize>,
     epoch_start: Instant,
-    pending_wake_ns: AtomicU64,
-    pump_wakes: AtomicU64,
-    physical_gets: AtomicU64,
-    bytes_read: AtomicU64,
+    pending_wake_ns: CachePadded<AtomicU64>,
+    pump_wakes: CachePadded<AtomicU64>,
+    physical_gets: CachePadded<AtomicU64>,
+    bytes_read: CachePadded<AtomicU64>,
     // Operations belonging to this pump can outlive a generation.
     // Physical reservations (including other hosts) live in IoScheduler.
-    tasks: AtomicUsize,
+    tasks: CachePadded<AtomicUsize>,
     scheduler: Weak<IoScheduler>,
-    max_in_flight_reads: AtomicUsize,
-    wake_to_dispatch_ns_sum: AtomicU64,
-    wake_to_dispatch_ns_max: AtomicU64,
+    max_in_flight_reads: CachePadded<AtomicUsize>,
+    wake_to_dispatch_ns_sum: CachePadded<AtomicU64>,
+    wake_to_dispatch_ns_max: CachePadded<AtomicU64>,
 }
 
 impl SharedPumpTelemetry {
     fn new(scheduler: &Arc<IoScheduler>) -> Self {
         Self {
             scheduler: Arc::downgrade(scheduler),
-            active_transport_users: AtomicUsize::new(0),
+            active_transport_users: CachePadded(AtomicUsize::new(0)),
             epoch_start: Instant::now(),
-            pending_wake_ns: AtomicU64::new(0),
-            pump_wakes: AtomicU64::new(0),
-            physical_gets: AtomicU64::new(0),
-            bytes_read: AtomicU64::new(0),
-            tasks: AtomicUsize::new(0),
-            max_in_flight_reads: AtomicUsize::new(0),
-            wake_to_dispatch_ns_sum: AtomicU64::new(0),
-            wake_to_dispatch_ns_max: AtomicU64::new(0),
+            pending_wake_ns: CachePadded(AtomicU64::new(0)),
+            pump_wakes: CachePadded(AtomicU64::new(0)),
+            physical_gets: CachePadded(AtomicU64::new(0)),
+            bytes_read: CachePadded(AtomicU64::new(0)),
+            tasks: CachePadded(AtomicUsize::new(0)),
+            max_in_flight_reads: CachePadded(AtomicUsize::new(0)),
+            wake_to_dispatch_ns_sum: CachePadded(AtomicU64::new(0)),
+            wake_to_dispatch_ns_max: CachePadded(AtomicU64::new(0)),
         }
     }
 
@@ -454,7 +467,9 @@ impl SharedIoPump {
         if max_reads == 0 {
             return 0;
         }
-        let mut executed = 0;
+        let mut executed = 0usize;
+        let mut inline_gets = 0u64;
+        let mut inline_bytes = 0usize;
         while executed < max_reads && !self.permanently_closed.load(Ordering::Acquire) {
             let batch_limit = (max_reads - executed).min(INLINE_SYNC_TAKE_BATCH);
             let reads = self.scheduler.issue_owned_reads(session_id, batch_limit);
@@ -469,10 +484,11 @@ impl SharedIoPump {
                     break;
                 }
                 executed += 1;
-                let guard = PumpRead::new(ack, &self.telemetry);
                 if let Some(res) = self.io_driver.execute_read_sync(pr.clone()) {
-                    guard.complete(res);
+                    inline_gets += 1;
+                    inline_bytes = inline_bytes.saturating_add(ack.complete(res));
                 } else {
+                    let guard = PumpRead::new(ack, &self.telemetry);
                     fallback.push((pr, guard));
                 }
             }
@@ -481,6 +497,12 @@ impl SharedIoPump {
                 self.handoff(&generation, fallback);
                 break;
             }
+        }
+        if inline_gets > 0 {
+            self.telemetry
+                .physical_gets
+                .fetch_add(inline_gets, Ordering::Relaxed);
+            self.telemetry.record_bytes(inline_bytes);
         }
         if executed > 0 {
             self.telemetry.pump_wakes.fetch_add(1, Ordering::Relaxed);
@@ -635,7 +657,12 @@ pub(crate) fn pump_runtime(executor: Option<&TokioHandle>) -> VortexResult<&Toki
 fn fallback_runtime() -> VortexResult<&'static tokio::runtime::Runtime> {
     static FALLBACK_RT: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
     match FALLBACK_RT.get_or_init(|| {
+        let workers = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(2)
+            .min(2);
         TokioBuilder::new_multi_thread()
+            .worker_threads(workers)
             .thread_name("scandal-io")
             .enable_all()
             .build()
@@ -759,14 +786,19 @@ async fn run_pump_loop(
         // any `IoScope::flush` occurring during or after `take_reads` bumps the epoch past
         // `driver_waiter`, so waiting below will complete immediately.
         let driver_waiter: Waiter = sched.driver_waiter();
-        let pending = pump.upgrade().and_then(|owner| {
-            let mut bg = owner.bg.lock();
-            bg.as_mut()
-                .filter(|active| Arc::ptr_eq(stop, &active.stop))
-                .map(|active| mem::take(&mut active.pending))
-        });
-        let Some(pending) = pending else {
-            break;
+        let inline = driver.supports_inline_reads();
+        let pending = if inline {
+            let Some(pending) = pump.upgrade().and_then(|owner| {
+                let mut bg = owner.bg.lock();
+                bg.as_mut()
+                    .filter(|active| Arc::ptr_eq(stop, &active.stop))
+                    .map(|active| mem::take(&mut active.pending))
+            }) else {
+                break;
+            };
+            pending
+        } else {
+            Vec::new()
         };
         if spawned.0.len() >= next_prune {
             spawned.0.retain(|h| !h.handle.is_finished());
@@ -780,7 +812,6 @@ async fn run_pump_loop(
                 spawned.start(&driver, pr, guard);
             }
         }
-        let inline = driver.supports_inline_reads();
         let batch_cap = if inline {
             INLINE_SYNC_TAKE_BATCH
         } else {

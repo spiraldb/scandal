@@ -150,7 +150,7 @@ impl CoalesceConfig {
         let mut sweep = Sweep {
             config: self,
             committed,
-            pending: Vec::new(),
+            pending: SmallVec::new(),
             eligible,
             emit,
         };
@@ -171,7 +171,7 @@ impl CoalesceConfig {
 struct Sweep<F, E> {
     config: CoalesceConfig,
     committed: Span,
-    pending: Vec<Member>,
+    pending: SmallVec<[Member; 8]>,
     eligible: F,
     emit: E,
 }
@@ -193,8 +193,8 @@ where
             // Distance always uses the last accepted extent. Left ends are not
             // ordered, but the original policy stops at the first eligible miss.
             let gap = match direction {
-                Direction::Right => offset.saturating_sub(self.committed.end),
-                Direction::Left => self.committed.start.saturating_sub(end),
+                Direction::Right => offset.saturating_sub(tentative.end),
+                Direction::Left => tentative.start.saturating_sub(end),
             };
             if matches!(direction, Direction::Right) && gap > self.config.max_gap_bytes {
                 break;

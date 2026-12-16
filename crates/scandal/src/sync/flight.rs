@@ -65,7 +65,7 @@ struct FlightShard<K, V> {
 /// leadership (when followers remain) or evict the dead slot (when zero followers remain) —
 /// never hanging any worker (`R1`, `S0`).
 pub struct FlightTable<K, V> {
-    shards: Arc<Vec<Arc<FlightShard<K, V>>>>,
+    shards: Arc<[FlightShard<K, V>]>,
 }
 
 impl<K: fmt::Debug, V> fmt::Debug for FlightTable<K, V> {
@@ -122,29 +122,27 @@ where
     /// Creates an empty `FlightTable`.
     #[must_use]
     pub fn new() -> Self {
-        let shards: Vec<Arc<FlightShard<K, V>>> = (0..FLIGHT_SHARDS)
-            .map(|_| {
-                Arc::new(FlightShard {
-                    #[cfg(all(loom, feature = "loom"))]
-                    map: Mutex::new(TableMap {
-                        entries: HashMap::with_hasher(FxBuildHasher),
-                    }),
-                    #[cfg(not(all(loom, feature = "loom")))]
-                    map: RwLock::new(TableMap {
-                        entries: HashMap::with_hasher(FxBuildHasher),
-                    }),
-                })
+        let shards: Vec<FlightShard<K, V>> = (0..FLIGHT_SHARDS)
+            .map(|_| FlightShard {
+                #[cfg(all(loom, feature = "loom"))]
+                map: Mutex::new(TableMap {
+                    entries: HashMap::with_hasher(FxBuildHasher),
+                }),
+                #[cfg(not(all(loom, feature = "loom")))]
+                map: RwLock::new(TableMap {
+                    entries: HashMap::with_hasher(FxBuildHasher),
+                }),
             })
             .collect();
         Self {
-            shards: Arc::new(shards),
+            shards: Arc::from(shards),
         }
     }
 
     #[inline]
-    fn shard_for(&self, key: &K) -> &Arc<FlightShard<K, V>> {
-        let idx = (FxBuildHasher.hash_one(key) as usize) & (FLIGHT_SHARDS - 1);
-        &self.shards[idx]
+    fn shard_idx(&self, key: &K) -> usize {
+        let h = FxBuildHasher.hash_one(key);
+        usize::try_from((h >> 32) & ((FLIGHT_SHARDS - 1) as u64)).unwrap_or(0)
     }
 
     /// Returns the number of tracked flight entries (in-flight or cached `Ready`).
@@ -164,15 +162,35 @@ where
 
     /// Acquires `key`: returns cached `Hit`, elects caller as `Leader`, or joins as a refcounted `FlightFollower`.
     pub fn acquire(&self, key: K) -> FlightAcquire<K, V> {
-        let shard = self.shard_for(&key);
+        let shard_idx = self.shard_idx(&key);
+        let shard = &self.shards[shard_idx];
 
-        #[cfg(not(all(loom, feature = "loom")))]
         {
             let map_guard = Self::read_map(&shard.map);
-            if let Some(existing) = map_guard.entries.get(&key)
-                && let Some(val) = existing.ready.get()
-            {
-                return FlightAcquire::Hit(val.clone());
+            if let Some(existing) = map_guard.entries.get(&key) {
+                #[cfg(not(all(loom, feature = "loom")))]
+                if let Some(val) = existing.ready.get() {
+                    return FlightAcquire::Hit(val.clone());
+                }
+                let mut state = Self::lock_slot(&existing.state);
+                match &mut *state {
+                    FlightState::Ready(val) => {
+                        return FlightAcquire::Hit(val.clone());
+                    }
+                    FlightState::InFlight { waiters, .. } => {
+                        *waiters += 1;
+                        let slot = Arc::clone(existing);
+                        drop(state);
+                        drop(map_guard);
+                        return FlightAcquire::Joined(FlightFollower {
+                            shards: Arc::clone(&self.shards),
+                            shard_idx,
+                            slot,
+                            active: true,
+                        });
+                    }
+                    FlightState::Abandoned { .. } | FlightState::Failed(_) => {}
+                }
             }
         }
 
@@ -185,13 +203,13 @@ where
                     drop(map_guard);
                     return FlightAcquire::Hit(val.clone());
                 }
-                FlightState::InFlight { waiters, queue } => {
+                FlightState::InFlight { waiters, .. } => {
                     *waiters += 1;
-                    let _ = queue;
                     drop(state);
                     drop(map_guard);
                     return FlightAcquire::Joined(FlightFollower {
-                        shard: Arc::clone(shard),
+                        shards: Arc::clone(&self.shards),
+                        shard_idx,
                         slot: existing,
                         active: true,
                     });
@@ -207,7 +225,8 @@ where
                     drop(state);
                     drop(map_guard);
                     return FlightAcquire::Leader(FlightLeader {
-                        shard: Arc::clone(shard),
+                        shards: Arc::clone(&self.shards),
+                        shard_idx,
                         slot: existing,
                         resolved: false,
                     });
@@ -231,7 +250,8 @@ where
         drop(map_guard);
 
         FlightAcquire::Leader(FlightLeader {
-            shard: Arc::clone(shard),
+            shards: Arc::clone(&self.shards),
+            shard_idx,
             slot,
             resolved: false,
         })
@@ -239,15 +259,21 @@ where
 
     /// Removes a cached key from the table if it is not currently `InFlight`.
     pub fn remove(&self, key: &K) -> Option<V> {
-        let shard = self.shard_for(key);
+        let shard = &self.shards[self.shard_idx(key)];
         let mut map_guard = Self::lock_map(&shard.map);
-        let slot = map_guard.entries.get(key)?;
-        let state = Self::lock_slot(&slot.state);
-        if matches!(&*state, FlightState::Ready(_)) {
-            drop(state);
+        let is_ready = {
+            let slot = map_guard.entries.get(key)?;
+            let state = Self::lock_slot(&slot.state);
+            matches!(&*state, FlightState::Ready(_))
+        };
+        if is_ready {
             let removed = map_guard.entries.remove(key)?;
-            let final_state = Self::lock_slot(&removed.state);
-            if let FlightState::Ready(val) = &*final_state {
+            #[cfg(not(all(loom, feature = "loom")))]
+            if let Some(val) = removed.ready.get() {
+                return Some(val.clone());
+            }
+            let state = Self::lock_slot(&removed.state);
+            if let FlightState::Ready(val) = &*state {
                 return Some(val.clone());
             }
         }
@@ -291,7 +317,8 @@ where
 /// [`FlightState::Abandoned`] (or removes it if zero followers are waiting) and wakes all
 /// waiting followers so one promotes to leader without deadlock (`S0`).
 pub struct FlightLeader<K: Eq + Hash + Clone, V: Clone> {
-    shard: Arc<FlightShard<K, V>>,
+    shards: Arc<[FlightShard<K, V>]>,
+    shard_idx: usize,
     slot: Arc<FlightSlot<K, V>>,
     resolved: bool,
 }
@@ -306,6 +333,11 @@ impl<K: Eq + Hash + Clone + fmt::Debug, V: Clone> fmt::Debug for FlightLeader<K,
 }
 
 impl<K: Eq + Hash + Clone, V: Clone> FlightLeader<K, V> {
+    #[inline]
+    fn shard(&self) -> &FlightShard<K, V> {
+        &self.shards[self.shard_idx]
+    }
+
     /// Returns the key owned by this leader.
     #[must_use]
     pub fn key(&self) -> &K {
@@ -329,8 +361,52 @@ impl<K: Eq + Hash + Clone, V: Clone> FlightLeader<K, V> {
     /// waking all followers outside locks.
     pub fn complete(mut self, result: SharedVortexResult<V>) {
         self.resolved = true;
+        let queue_to_wake = match result {
+            Ok(val) => {
+                let mut state = FlightTable::<K, V>::lock_slot(&self.slot.state);
+                let prev_queue = match &*state {
+                    FlightState::InFlight { queue, .. } | FlightState::Abandoned { queue, .. } => {
+                        Some(queue.clone())
+                    }
+                    FlightState::Ready(_) | FlightState::Failed(_) => None,
+                };
+                #[cfg(not(all(loom, feature = "loom")))]
+                {
+                    let _ = self.slot.ready.set(val.clone());
+                }
+                *state = FlightState::Ready(val);
+                prev_queue
+            }
+            Err(err) => {
+                let mut map_guard = FlightTable::<K, V>::lock_map(&self.shard().map);
+                let mut state = FlightTable::<K, V>::lock_slot(&self.slot.state);
+                let prev_queue = match &*state {
+                    FlightState::InFlight { queue, .. } | FlightState::Abandoned { queue, .. } => {
+                        Some(queue.clone())
+                    }
+                    FlightState::Ready(_) | FlightState::Failed(_) => None,
+                };
+                if let Some(current) = map_guard.entries.get(&self.slot.key)
+                    && Arc::ptr_eq(current, &self.slot)
+                {
+                    map_guard.entries.remove(&self.slot.key);
+                }
+                *state = FlightState::Failed(Err(err));
+                prev_queue
+            }
+        };
+
+        if let Some(queue) = queue_to_wake {
+            let _ = queue.notify_all();
+        }
+    }
+
+    /// Completes the flight and removes the entry from the table in a single critical section,
+    /// waking all followers outside locks.
+    pub fn complete_transient(mut self, result: SharedVortexResult<V>) {
+        self.resolved = true;
         let queue_to_wake = {
-            let mut map_guard = FlightTable::<K, V>::lock_map(&self.shard.map);
+            let mut map_guard = FlightTable::<K, V>::lock_map(&self.shard().map);
             let mut state = FlightTable::<K, V>::lock_slot(&self.slot.state);
             let prev_queue = match &*state {
                 FlightState::InFlight { queue, .. } | FlightState::Abandoned { queue, .. } => {
@@ -338,7 +414,11 @@ impl<K: Eq + Hash + Clone, V: Clone> FlightLeader<K, V> {
                 }
                 FlightState::Ready(_) | FlightState::Failed(_) => None,
             };
-
+            if let Some(current) = map_guard.entries.get(&self.slot.key)
+                && Arc::ptr_eq(current, &self.slot)
+            {
+                map_guard.entries.remove(&self.slot.key);
+            }
             match result {
                 Ok(val) => {
                     #[cfg(not(all(loom, feature = "loom")))]
@@ -348,11 +428,6 @@ impl<K: Eq + Hash + Clone, V: Clone> FlightLeader<K, V> {
                     *state = FlightState::Ready(val);
                 }
                 Err(err) => {
-                    if let Some(current) = map_guard.entries.get(&self.slot.key)
-                        && Arc::ptr_eq(current, &self.slot)
-                    {
-                        map_guard.entries.remove(&self.slot.key);
-                    }
                     *state = FlightState::Failed(Err(err));
                 }
             }
@@ -371,7 +446,7 @@ impl<K: Eq + Hash + Clone, V: Clone> Drop for FlightLeader<K, V> {
             return;
         }
         let queue_to_wake = {
-            let mut map_guard = FlightTable::<K, V>::lock_map(&self.shard.map);
+            let mut map_guard = FlightTable::<K, V>::lock_map(&self.shard().map);
             let mut state = FlightTable::<K, V>::lock_slot(&self.slot.state);
             match &*state {
                 FlightState::InFlight { waiters, queue } => {
@@ -409,7 +484,8 @@ impl<K: Eq + Hash + Clone, V: Clone> Drop for FlightLeader<K, V> {
 
 /// RAII follower subscription to an in-flight computation in [`FlightTable`].
 pub struct FlightFollower<K: Eq + Hash + Clone, V: Clone> {
-    shard: Arc<FlightShard<K, V>>,
+    shards: Arc<[FlightShard<K, V>]>,
+    shard_idx: usize,
     slot: Arc<FlightSlot<K, V>>,
     active: bool,
 }
@@ -460,7 +536,8 @@ impl<K: Eq + Hash + Clone, V: Clone> FlightFollower<K, V> {
                 self.active = false;
                 drop(state);
                 FlightPoll::Promoted(FlightLeader {
-                    shard: Arc::clone(&self.shard),
+                    shards: Arc::clone(&self.shards),
+                    shard_idx: self.shard_idx,
                     slot: Arc::clone(&self.slot),
                     resolved: false,
                 })
@@ -474,7 +551,7 @@ impl<K: Eq + Hash + Clone, V: Clone> Drop for FlightFollower<K, V> {
         if !self.active {
             return;
         }
-        let mut map_guard = FlightTable::<K, V>::lock_map(&self.shard.map);
+        let mut map_guard = FlightTable::<K, V>::lock_map(&self.shards[self.shard_idx].map);
         let mut state = FlightTable::<K, V>::lock_slot(&self.slot.state);
         match &mut *state {
             FlightState::InFlight { waiters, .. } => {

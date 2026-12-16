@@ -98,8 +98,8 @@ pub(crate) fn new_exporter(
     // Check if we have a cached vector and extract it if we do.
     let cached_elements = cache
         .values_cache
-        .get(&values_key)
-        .map(|entry| Arc::clone(&entry.value().1));
+        .get_cloned(&values_key)
+        .map(|(_, elements)| elements);
 
     let shared_elements = match cached_elements {
         Some(elements) => elements,

@@ -347,13 +347,6 @@ pub(super) fn build_prebuilt_from_struct(
         });
     }
 
-    if has_bounded_stat_fields(st, aggregate_fns) {
-        let extracted = extract_zone_stats_from_struct(st, col_dtype, aggregate_fns, ctx)?;
-        return Ok(build_prebuilt_stat_columns(
-            &extracted, col_dtype, zone_len, row_count,
-        ));
-    }
-
     let is_all_false_bool =
         |col: Option<&ArrayRef>, ctx: &mut ExecutionCtx| -> VortexResult<bool> {
             let Some(arr) = col else {
@@ -378,6 +371,13 @@ pub(super) fn build_prebuilt_from_struct(
     } else {
         None
     };
+
+    if has_bounded_stat_fields(st, aggregate_fns) && (min_arr.is_none() || max_arr.is_none()) {
+        let extracted = extract_zone_stats_from_struct(st, col_dtype, aggregate_fns, ctx)?;
+        return Ok(build_prebuilt_stat_columns(
+            &extracted, col_dtype, zone_len, row_count,
+        ));
+    }
 
     let null_count_arr = resolve_exact_stat_col(st, aggregate_fns, Stat::NullCount);
     let nan_count_arr = if !col_dtype.is_float() {

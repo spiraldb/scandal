@@ -60,7 +60,7 @@ pub struct LoserTree<K> {
     duplicate_key_policy: DuplicateKeyPolicy,
 }
 
-impl<K: Clone> LoserTree<K> {
+impl<K> LoserTree<K> {
     const SENTINEL: u32 = u32::MAX;
 
     /// Builds a `LoserTree` from initial stream head keys (`None` = already empty stream).

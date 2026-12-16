@@ -707,7 +707,7 @@ pub struct VortexSharedState {
     chunk_offsets: RwLock<FxHashMap<usize, CachedChunkOffsetsEntry>>,
     morsel_windows: RwLock<FxHashMap<MorselWindowsKey, CachedMorselWindowsEntry>>,
     #[allow(clippy::mutable_key_type)]
-    zone_proof_cache: RwLock<FxHashMap<(ObjectId, u32, ExactBoundExpr), Mask>>,
+    zone_proof_cache: RwLock<FxHashMap<(ObjectId, u32), FxHashMap<ExactBoundExpr, Mask>>>,
     decoded_segments: Arc<DecodedSegmentCache>,
     decoded_zone_stats: Arc<DecodedZoneStatsCache>,
     canonical_slots: Arc<CanonicalSlots>,
@@ -1043,8 +1043,11 @@ impl VortexSharedState {
         stats_seg_id: u32,
         proof: &ExactBoundExpr,
     ) -> Option<Mask> {
-        let key = (object_id, stats_seg_id, proof.clone());
-        self.zone_proof_cache.read().get(&key).cloned()
+        self.zone_proof_cache
+            .read()
+            .get(&(object_id, stats_seg_id))
+            .and_then(|m| m.get(proof))
+            .cloned()
     }
 
     /// Stores a file-wide static zone proof mask keyed by `(stats_seg_id, proof)` (`ObjectId(0)`).
@@ -1064,7 +1067,9 @@ impl VortexSharedState {
     ) {
         self.zone_proof_cache
             .write()
-            .entry((object_id, stats_seg_id, proof))
+            .entry((object_id, stats_seg_id))
+            .or_default()
+            .entry(proof)
             .or_insert(mask);
     }
 
