@@ -30,7 +30,10 @@ struct JoinFilter;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Test {
-    Keys { drop_nulls: bool },
+    Keys {
+        drop_nulls: bool,
+        supports_range: bool,
+    },
     Disjoint,
 }
 
@@ -62,14 +65,20 @@ pub(super) fn bind(expr: &ExpressionRef, column: &Expression) -> Option<Expressi
         return None;
     }
     let mut drop_nulls = false;
+    let mut supports_range = false;
     // SAFETY: the bound function is borrowed for this call. Only a handle escapes.
-    let id = unsafe { cpp::duckdb_vx_bind_join_filter(expr.as_ptr(), &raw mut drop_nulls) };
+    let id = unsafe {
+        cpp::duckdb_vx_bind_join_filter(expr.as_ptr(), &raw mut drop_nulls, &raw mut supports_range)
+    };
     (id != 0).then(|| {
         JoinFilter.new_expr(
             Options {
                 id,
                 key,
-                test: Test::Keys { drop_nulls },
+                test: Test::Keys {
+                    drop_nulls,
+                    supports_range,
+                },
             },
             [column.clone()],
         )
@@ -107,7 +116,11 @@ impl StatsRewriteRule for JoinFilter {
         session: &VortexSession,
     ) -> VortexResult<Option<BoundExpression>> {
         let options = expr.as_::<Self>();
-        let Test::Keys { drop_nulls } = options.test else {
+        let Test::Keys {
+            drop_nulls,
+            supports_range: true,
+        } = options.test
+        else {
             return Ok(None);
         };
         let key = expr.child(0);
@@ -210,7 +223,13 @@ impl ScalarFnVTable for JoinFilter {
                 if valid.value(i) {
                     hit != 0
                 } else {
-                    matches!(options.test, Test::Keys { drop_nulls: false })
+                    matches!(
+                        options.test,
+                        Test::Keys {
+                            drop_nulls: false,
+                            ..
+                        }
+                    )
                 }
             }))
             .into_array(),

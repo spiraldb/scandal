@@ -863,7 +863,12 @@ fn integer_equality_reaches_duckdb_and_filters_projected_away_keys() -> VortexRe
     Ok(())
 }
 
-fn prefix_range_scan_rows(conn: &ConnectionRef, format: &str, sql: &str) -> VortexResult<u64> {
+fn join_filter_rows(
+    conn: &ConnectionRef,
+    format: &str,
+    sql: &str,
+    marker: &str,
+) -> VortexResult<u64> {
     let plan = rows(conn, &format!("EXPLAIN (ANALYZE, FORMAT JSON) {sql}"))?;
     let Some(ExtractedValue::Varchar(json)) = plan.first().and_then(|row| row.get(1)) else {
         return Err(vortex_err!("missing analyzed plan: {plan:?}"));
@@ -873,11 +878,65 @@ fn prefix_range_scan_rows(conn: &ConnectionRef, format: &str, sql: &str) -> Vort
         .split_once(&format!("\"scandal_{format}\""))
         .and_then(|(_, scan)| scan.split_once("\"intermediate_rows\":"))
         .ok_or_else(|| vortex_err!("missing scan metrics: {plan:?}"))?;
-    assert!(scan.contains(" IN PRF("), "{plan:?}");
+    assert!(scan.contains(&format!(" IN {marker}(")), "{plan:?}");
     output
         .split_once(',')
         .and_then(|(count, _)| count.trim().parse().ok())
         .ok_or_else(|| vortex_err!("missing scan row count: {plan:?}"))
+}
+
+#[test]
+fn bloom_filters_sparse_join_keys_across_wide_batches() -> VortexResult<()> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    let conn = db.connect()?;
+    scandal_duckdb::initialize(&db)?;
+    conn.query("SET threads=2")?;
+    // Sparse keys across the signed integer domain. A min/max filter alone
+    // retains almost every row, and a prefix bitmap would span billions of keys.
+    conn.query(
+        "CREATE TABLE native AS SELECT i AS payload, CASE WHEN i % 127 <> 0
+                THEN (i - 500000) * 4000 END AS k FROM range(1000000) t(i)",
+    )?;
+    let path = dir.path().join("bloom.parquet");
+    let path = path.display();
+    conn.query(&format!(
+        "COPY native TO '{path}' (FORMAT parquet, ROW_GROUP_SIZE 65536)"
+    ))?;
+    conn.query(
+        "CREATE TABLE build AS SELECT ((i*37-500000)*4000)::INTEGER AS k FROM range(27027) t(i)",
+    )?;
+    let source = format!("scandal_parquet('{path}')");
+    let sql =
+        "SELECT count(*), sum(payload) FROM {t} p JOIN build b ON TRY_CAST(p.k AS INTEGER) = b.k";
+    assert_same(&conn, &source, sql)?;
+    let scanned = join_filter_rows(&conn, "parquet", &sql.replace("{t}", &source), "BF")?;
+    assert!(
+        (26000..500000).contains(&scanned),
+        "Bloom emitted {scanned} probe rows"
+    );
+
+    conn.query("INSERT INTO build VALUES (NULL)")?;
+    // Out-of-domain casts are NULL, and must still reach a null-safe join.
+    conn.query("INSERT INTO native VALUES (-1, 3000000000), (-2, -3000000000)")?;
+    let wide = dir.path().join("out_of_range.parquet");
+    let wide = wide.display();
+    conn.query(&format!(
+        "COPY native TO '{wide}' (FORMAT parquet, ROW_GROUP_SIZE 65536)"
+    ))?;
+    let source = format!("scandal_parquet('{wide}')");
+    let null_safe = "SELECT count(*), sum(payload) FROM {t} p JOIN build b
+            ON TRY_CAST(p.k AS INTEGER) IS NOT DISTINCT FROM b.k";
+    assert_same(&conn, &source, null_safe)?;
+    // DuckDB does not offer a Bloom filter for every null-safe plan.
+    // The ordinary join still offers it with the out-of-domain rows present.
+    assert_same(&conn, &source, sql)?;
+    let scanned = join_filter_rows(&conn, "parquet", &sql.replace("{t}", &source), "BF")?;
+    assert!(
+        (26000..500000).contains(&scanned),
+        "Bloom emitted {scanned} probe rows"
+    );
+    Ok(())
 }
 
 #[test]
@@ -912,7 +971,7 @@ fn prefix_range_filter_reaches_nullable_bigint_across_many_row_groups() -> Vorte
     let sql =
         "SELECT payload FROM {t} p JOIN build b ON TRY_CAST(p.k AS INTEGER) = b.k ORDER BY payload";
     assert_same(&conn, &source, sql)?;
-    let scanned = prefix_range_scan_rows(&conn, "parquet", &sql.replace("{t}", &source))?;
+    let scanned = join_filter_rows(&conn, "parquet", &sql.replace("{t}", &source), "PRF")?;
     // Allow false positives while requiring the scan to discard most of the hole.
     assert!((255..589824 / 2).contains(&scanned), "{scanned}");
 
@@ -974,7 +1033,7 @@ fn prefix_range_filter_reduces_rows_before_the_join() -> VortexResult<()> {
 
         // A plan annotation only proves DuckDB offered a filter. Check actual scan output.
         // Each key occurs twice, and the first build key is null in both copies.
-        let scanned = prefix_range_scan_rows(&conn, format, &sql.replace("{t}", &source))?;
+        let scanned = join_filter_rows(&conn, format, &sql.replace("{t}", &source), "PRF")?;
         assert_eq!(scanned, 510);
 
         // Rebuild with different keys. Preserve a required predicate on the same column.
