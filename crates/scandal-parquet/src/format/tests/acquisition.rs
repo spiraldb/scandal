@@ -82,6 +82,7 @@ enum Timing {
     Immediate,
     Delayed,
     PageFirst,
+    Handoff,
 }
 
 #[derive(Default)]
@@ -130,6 +131,10 @@ impl Trace {
                         .unmasked_field(0)
                         .clone()
                         .execute::<PrimitiveArray>(&mut ctx)?;
+                    if timing == Timing::Handoff && trace.payload.is_empty() {
+                        let successor = scan.worker();
+                        worker = successor;
+                    }
                     trace.payload.extend_from_slice(values.as_slice::<u64>());
                     true
                 }
@@ -158,7 +163,7 @@ impl Trace {
             scan.scheduler().take_reads(32, &mut reads);
             trace.rounds += usize::from(!reads.is_empty());
             if trace.reads.is_empty() && !reads.is_empty() {
-                if timing != Timing::Immediate {
+                if matches!(timing, Timing::Delayed | Timing::PageFirst) {
                     // Allow an idle turn to arm speculation and one to issue it.
                     for _ in 0..2 {
                         if !repoll {
@@ -282,10 +287,19 @@ fn open_file(
     profile: ObjectLatencyProfile,
     resident: bool,
 ) -> VortexResult<(Arc<IoScheduler>, ObjectId, ParquetFile)> {
-    let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
     let len = u64::try_from(bytes.len())?;
     let spec = ObjectSpec::new(ObjectIdentity::unique("cold.parquet"), 16, None, Some(len))
         .with_latency_profile(profile);
+    open_spec(bytes, spec, resident)
+}
+
+fn open_spec(
+    bytes: &Bytes,
+    spec: ObjectSpec,
+    resident: bool,
+) -> VortexResult<(Arc<IoScheduler>, ObjectId, ParquetFile)> {
+    let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
+    let len = u64::try_from(bytes.len())?;
     let object = scheduler.register(spec.clone());
     let scope = scheduler.scope();
     let mut session = scope.session();

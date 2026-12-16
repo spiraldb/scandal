@@ -1,18 +1,21 @@
 //! Open-time pruning in one physical domain. Each proof retains its own
 //! partition. Only surviving rows pass between unrelated partitions.
 
+use std::ops::Range;
 use std::sync::Arc;
 
+use rustc_hash::FxHashMap;
 use vortex_array::ExecutionCtx;
-use vortex_array::expr::BoundExpression;
+use vortex_array::expr::{BoundExpression, ExactBoundExpr};
 use vortex_error::VortexResult;
+use vortex_mask::Mask;
 
 use super::ProofStrength;
 use super::progress::PruningEvidence;
 use crate::compile::CompiledConjunct;
 use crate::compile::evidence::{CompiledProof, ResidentProof, ZoneFacts};
 use crate::format::ExpansionRequest;
-use crate::plan::RowSet;
+use crate::plan::{RowSet, ZoneBounds, ZoneSource};
 
 /// Candidate rows still require predicate evaluation. Counts describe only
 /// zones touched by candidates at the time each proof was applied.
@@ -62,6 +65,67 @@ impl ResidentSelection {
         )
     }
 
+    /// Bind static satisfaction once across a physical directory. Only a
+    /// proof covering the entire child can discharge a predicate before
+    /// that child is expanded. Partial coverage stays with the ordinary
+    /// row-level evaluator.
+    pub fn partition_proofs(
+        rows: u64,
+        partitions: impl Iterator<Item = (usize, Range<u64>)>,
+        request: &ExpansionRequest,
+        mut resolve: impl FnMut(&BoundExpression) -> VortexResult<Option<Arc<ZoneFacts>>>,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Vec<(usize, Arc<dyn ZoneSource>)>> {
+        if !request.allows_open_pruning() {
+            return Ok(Vec::new());
+        }
+        #[expect(
+            clippy::mutable_key_type,
+            reason = "ExactBoundExpr keys use immutable expression identity"
+        )]
+        let mut satisfied = FxHashMap::default();
+        let partitions: Vec<_> = partitions
+            .filter(|(_, range)| !range.is_empty() && range.end <= rows)
+            .collect();
+        if partitions.is_empty() {
+            return Ok(Vec::new());
+        }
+        for conjunct in request.static_conjuncts() {
+            if let Some(proof) = &conjunct.satisfy_proof
+                && let Some(result) = proof.evaluate_resident(rows, &mut resolve, ctx)?
+            {
+                let covered = result.rows();
+                if !covered.is_empty() {
+                    let mask = Mask::from_iter(
+                        partitions
+                            .iter()
+                            .map(|(_, r)| covered.covers_range(r.clone())),
+                    );
+                    satisfied.insert(ExactBoundExpr(proof.raw_proof.clone()), mask);
+                }
+            }
+        }
+        if satisfied.is_empty() {
+            return Ok(Vec::new());
+        }
+        let proofs = Arc::new(satisfied);
+        Ok(partitions
+            .into_iter()
+            .enumerate()
+            .filter_map(|(ordinal, (id, range))| {
+                if !proofs.values().any(|mask| mask.value(ordinal)) {
+                    return None;
+                }
+                let source: Arc<dyn ZoneSource> = Arc::new(PartitionProofs {
+                    rows: range.end - range.start,
+                    proofs: Arc::clone(&proofs),
+                    ordinal,
+                });
+                Some((id, source))
+            })
+            .collect())
+    }
+
     fn select(
         rows: u64,
         conjuncts: &[CompiledConjunct],
@@ -106,5 +170,44 @@ impl ResidentSelection {
         self.candidates = progress.candidate_rows;
         self.static_zones_pruned += progress.static_zones_pruned;
         self.dynamic_zones_pruned += progress.dynamic_zones_pruned;
+    }
+}
+
+/// An immutable one-zone evidence source. It knows only these proof
+/// identities, never raw statistics or aggregate answers.
+#[derive(Debug)]
+struct PartitionProofs {
+    rows: u64,
+    proofs: Arc<FxHashMap<ExactBoundExpr, Mask>>,
+    ordinal: usize,
+}
+
+impl ZoneSource for PartitionProofs {
+    fn zone_bounds(&self) -> ZoneBounds {
+        ZoneBounds::Fixed {
+            rows_per_zone: self.rows,
+            row_count: self.rows,
+        }
+    }
+
+    fn known_zone_bounds(&self) -> Option<ZoneBounds> {
+        Some(self.zone_bounds())
+    }
+
+    fn try_cached_proof(&self, proof: &BoundExpression, bounds: &ZoneBounds) -> Option<Mask> {
+        if *bounds != self.zone_bounds() {
+            return None;
+        }
+        Some(
+            if self
+                .proofs
+                .get(&ExactBoundExpr(proof.clone()))
+                .is_some_and(|mask| mask.value(self.ordinal))
+            {
+                Mask::new_true(1)
+            } else {
+                Mask::new_false(1)
+            },
+        )
     }
 }

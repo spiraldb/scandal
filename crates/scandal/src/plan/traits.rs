@@ -718,6 +718,17 @@ impl<'a> IoCx<'a> {
         self.scope.scheduler()
     }
 
+    /// Describe neighboring metadata that may ride the next required read.
+    /// These hints never initiate transfers. The scan scope owns them until
+    /// a sibling consumes them or the scan closes.
+    pub fn announce_metadata(
+        &mut self,
+        object: ObjectId,
+        ranges: impl Iterator<Item = std::ops::Range<u64>>,
+    ) {
+        self.scope.announce_metadata(object, ranges);
+    }
+
     /// Prefer a parallel directory over serial pointer chasing when each
     /// continuation costs a network round trip. A host charging retained
     /// buffers must be able to make progress one mandatory block at a time.

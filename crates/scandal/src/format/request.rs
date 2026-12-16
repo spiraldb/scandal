@@ -119,6 +119,18 @@ impl ExpansionRequest {
                 .all(|agg| agg.is_row_count() || agg.pure_field_path().is_some())
     }
 
+    /// Retain a partition source when a later generation, order, aggregate
+    /// or positional constraint can still make use of its statistics.
+    #[must_use]
+    pub fn needs_runtime_zones(&self, zone_aggregation: bool) -> bool {
+        !self.requirements().dynamic_zone_cols.is_empty()
+            || self.has_open_dynamic_conjuncts()
+            || self.requirements().ordered.is_some()
+            || zone_aggregation
+            || !self.allows_open_pruning()
+            || self.is_scalar_aggregate()
+    }
+
     /// Optional evidence can be declined independently of mandatory ordered cuts.
     #[must_use]
     pub fn may_read_page_indexes(&self) -> bool {

@@ -37,7 +37,7 @@ use scandal::format::{ExpandedFile, ExpansionRequest};
 use scandal::io::{
     ByteRead, IoScheduler, ObjectId, ObjectIdentity, PhysicalRead, PhysicalReadResult,
 };
-use scandal::plan::{ColMask, DeleteSource, FieldId, Plan, RowSet};
+use scandal::plan::{ColMask, DeleteSource, FieldId, Plan, RowSet, ZoneSource};
 
 use crate::bloom::ParquetBloomStore;
 use crate::format::{PageRefinement, dict_pushdown_cols};
@@ -96,10 +96,11 @@ pub(crate) struct ParquetPlanBuilder {
     dictionary_columns: Option<ColMask>,
     projected_cols: Option<ColMask>,
     dynamic_zone_cols: Vec<FieldId>,
-    skip_runtime_zone_index: bool,
+    pub(crate) skip_runtime_zone_index: bool,
     file_deletes: Option<Arc<dyn DeleteSource>>,
     counters: Option<Arc<IndexProbeCounters>>,
     pages: Option<Arc<PageRefinement>>,
+    proofs: Vec<(usize, Arc<dyn ZoneSource>)>,
     pub(crate) membership_leaves: Vec<usize>,
 }
 
@@ -126,6 +127,7 @@ impl ParquetPlanBuilder {
             file_deletes: None,
             counters: None,
             pages: None,
+            proofs: Vec::new(),
             membership_leaves: Vec::new(),
         }
     }
@@ -186,7 +188,12 @@ impl ParquetPlanBuilder {
         })
     }
 
-    pub(crate) fn with_page_refinement(mut self, pages: PageRefinement) -> Self {
+    pub(crate) fn with_page_refinement(
+        mut self,
+        pages: PageRefinement,
+        proofs: Vec<(usize, Arc<dyn ZoneSource>)>,
+    ) -> Self {
+        self.proofs = proofs;
         self.pages = Some(Arc::new(pages));
         self
     }

@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use arrow_array::UInt64Array;
 use bytes::Bytes;
+use scandal::io::ObjectSpec;
 use scandal::kernel::{LateMaterializationMode, ObjectLatencyProfile};
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{EvidencePolicy, Scan, ScanOptions, ScanOrder};
@@ -149,5 +150,53 @@ fn paired_bloom_acquisition_measures_physical_dispatch() -> VortexResult<()> {
             }
         }
     }
+    Ok(())
+}
+
+#[test]
+fn coalesced_indexes_survive_worker_handoff_and_release_with_scan() -> VortexResult<()> {
+    let bytes = write_keys(UInt64Array::from_iter_values((0..256).map(|i| i % 64)), 64)?;
+    let spec = ObjectSpec::nvme("nearby.parquet", Some(u64::try_from(bytes.len())?));
+    let (scheduler, object, file) = super::open_spec(&bytes, spec, false)?;
+    let initial = scheduler.resource_snapshot();
+    let indexes = file
+        .metadata()
+        .row_groups()
+        .iter()
+        .map(|group| {
+            group
+                .column(0)
+                .column_index_range()
+                .ok_or_else(|| vortex_err!("missing column index"))
+        })
+        .collect::<VortexResult<Vec<_>>>()?;
+    let request = ScanRequest::project_columns(
+        file.dtype(),
+        Some(bound::gt_eq(
+            bound::col("id", file.dtype().clone()),
+            bound::lit(32_u64),
+        )),
+        ColMask::from_indices(vec![FieldId(1)]),
+    )?;
+    let scan = Scan::open_with_scheduler(
+        Arc::new(Plan::Lazy(Arc::new(file))),
+        request,
+        Arc::clone(&scheduler),
+        ScanOrder::RowOrdered,
+    )?;
+    let trace = Trace::drive_timed(&scan, object, bytes, Timing::Handoff, |_| {})?;
+    assert_eq!(
+        trace.payload,
+        (0..256).filter(|i| i % 64 >= 32).collect::<Vec<_>>()
+    );
+    let covering = trace
+        .reads
+        .iter()
+        .filter(|r| indexes.iter().any(|i| r.contains(&i.start)))
+        .collect::<Vec<_>>();
+    assert_eq!(covering.len(), 1, "{:?}", trace.reads);
+    assert!(indexes.iter().all(|i| covering[0].contains(&i.start)));
+    drop(scan);
+    assert_eq!(scheduler.resource_snapshot(), initial);
     Ok(())
 }

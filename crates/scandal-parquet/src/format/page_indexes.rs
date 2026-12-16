@@ -379,6 +379,29 @@ impl PageRefinement {
         (pages, leaves.offset)
     }
 
+    pub(crate) fn describe_siblings(
+        &self,
+        object: ObjectId,
+        metadata: &ParquetMetaData,
+        groups: &[(usize, u64)],
+        id: usize,
+        io: &mut IoCx<'_>,
+    ) {
+        if groups.len() > 1 && !self.resident(metadata, &[id]) {
+            let ranges = groups
+                .iter()
+                .filter(|(group, _)| *group != id)
+                .flat_map(|&(group, _)| self.ranges(metadata, group))
+                .filter(|r| {
+                    !self
+                        .tail
+                        .as_ref()
+                        .is_some_and(|(tail, _)| tail.start <= r.start && r.end <= tail.end)
+                });
+            io.announce_metadata(object, ranges);
+        }
+    }
+
     /// The opening suffix can already cover the entire refinement. In that
     /// case a single decode preserves pre-window pruning without issuing I/O.
     pub(super) fn resident(&self, metadata: &ParquetMetaData, groups: &[usize]) -> bool {

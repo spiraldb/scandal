@@ -87,6 +87,10 @@ impl ZoneInputs for FileZoneMaps<'_> {
         parts.iter().all(|part| part.resident)
     }
 
+    fn has_resident_parts(&self, parts: &Self::Descriptor) -> bool {
+        parts.iter().any(|part| part.resident)
+    }
+
     fn supports(parts: &Self::Descriptor, agg: &AggregateFnRef) -> bool {
         // Extrema can come from current, bounded or legacy zone tables.
         // Other requests can be synthesized (e.g. all-null from null counts).
