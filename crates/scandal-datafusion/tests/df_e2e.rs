@@ -438,6 +438,47 @@ async fn sql_parity_vortex_and_parquet() -> VortexResult<()> {
             assert_sql_parity(&oracle_ctx, &ctx, sql, ordered).await?;
         }
 
+        // The tiny fixture would insert a round-robin repartition between
+        // the scan and computed expressions. Use one partition to exercise
+        // DataFusion's projection hook directly, without ScanDAL rules.
+        let single = SessionContext::new_with_config(df_cfg.clone().with_target_partitions(1));
+        single
+            .register_table(
+                "fact",
+                ctx.table_provider("fact")
+                    .await
+                    .map_err(|e| vortex_err!("{e}"))?,
+            )
+            .map_err(|e| vortex_err!("{e}"))?;
+        for (session, sql, columns) in [
+            (
+                &ctx,
+                "SELECT COUNT(*) FROM fact WHERE pname LIKE '%green%'",
+                &[][..],
+            ),
+            (
+                &single,
+                "SELECT region_id + 1 AS bucket, active, region_id AS original \
+                 FROM fact WHERE pname LIKE '%green%'",
+                &[1, 5][..],
+            ),
+        ] {
+            let plan = session
+                .sql(sql)
+                .await
+                .map_err(|e| vortex_err!("{e}"))?
+                .create_physical_plan()
+                .await
+                .map_err(|e| vortex_err!("{e}"))?;
+            let scans = collect_scandal_execs(&plan);
+            vortex_ensure!(
+                matches!(scans.as_slice(), [scan] if scan.projection() == columns),
+                "Unexpected scan projection on {format:?} for {sql}: {}",
+                datafusion::physical_plan::displayable(plan.as_ref()).indent(false)
+            );
+            assert_sql_parity(&oracle_ctx, session, sql, false).await?;
+        }
+
         // Unordered `LIMIT 25` early-termination row count check
         let lim_batches = ctx
             .sql("SELECT id, pname FROM fact LIMIT 25")
