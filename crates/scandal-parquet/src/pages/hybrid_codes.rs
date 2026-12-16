@@ -181,6 +181,7 @@ impl DefLevelSplitter {
             Page::DataPageV2 {
                 buf,
                 num_values,
+                num_rows,
                 num_nulls,
                 def_levels_byte_len,
                 rep_levels_byte_len,
@@ -193,6 +194,10 @@ impl DefLevelSplitter {
                 let count = usize::try_from(*num_values)
                     .map_err(|e| vortex_err!("DataPageV2 num_values overflow: {e}"))?;
                 if max_def_level == 0 {
+                    vortex_ensure!(
+                        num_rows == num_values && *num_nulls == 0 && *def_levels_byte_len == 0,
+                        "Invalid required DataPageV2 counts"
+                    );
                     return Ok((buf.clone(), PageValidity::NonNullable(count)));
                 }
                 let def_end = usize::try_from(*def_levels_byte_len)
@@ -282,7 +287,120 @@ impl DefLevelSplitter {
 #[derive(Debug, Default)]
 pub struct HybridRleDecoder;
 
+enum Run<'a> {
+    Repeated(u32),
+    Packed(&'a [u8]),
+}
+
 impl HybridRleDecoder {
+    #[inline]
+    fn read_run<'a>(
+        input: &mut &'a [u8],
+        width: usize,
+        remaining: usize,
+    ) -> VortexResult<(Run<'a>, usize)> {
+        let header = Self::read_uleb_u32(input)
+            .ok_or_else(|| vortex_err!("Truncated Hybrid RLE run header"))?;
+        let run = usize::try_from(header >> 1)
+            .map_err(|_| vortex_err!("Hybrid RLE run count overflow"))?;
+        vortex_ensure!(run > 0, "Zero-length Hybrid RLE run");
+        if (header & 1) == 0 {
+            let val_bytes = width.div_ceil(8);
+            let raw = input
+                .get(..val_bytes)
+                .ok_or_else(|| vortex_err!("Truncated Hybrid RLE repeated value"))?;
+            let value = match val_bytes {
+                0 => 0,
+                1 => u32::from(raw[0]),
+                2 => u32::from(u16::from_le_bytes([raw[0], raw[1]])),
+                3 => u32::from(raw[0]) | (u32::from(raw[1]) << 8) | (u32::from(raw[2]) << 16),
+                4 => u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
+                _ => vortex_bail!("Invalid Hybrid RLE byte width {val_bytes}"),
+            };
+            *input = &input[val_bytes..];
+            let n = run.min(remaining);
+            vortex_ensure!(
+                u64::from(value) < (1u64 << width),
+                "Hybrid RLE value {value} exceeds bit width {width}"
+            );
+            Ok((Run::Repeated(value), n))
+        } else {
+            let run_values = run
+                .checked_mul(8)
+                .ok_or_else(|| vortex_err!("Hybrid RLE bitpack value count overflow"))?;
+            vortex_ensure!(
+                i32::try_from(run_values).is_ok(),
+                "Hybrid RLE packed run exceeds the Parquet length limit"
+            );
+            let take = run_values.min(remaining);
+            let required_bytes = take
+                .checked_mul(width)
+                .ok_or_else(|| vortex_err!("Hybrid RLE bitpack length overflow"))?
+                .div_ceil(8);
+            vortex_ensure!(
+                input.len() >= required_bytes,
+                "Truncated Hybrid RLE bitpack payload: need {required_bytes} bytes, have {}",
+                input.len()
+            );
+            // A clipped run exhausts the requested output, so its padding is irrelevant.
+            let (packed, remaining) = input.split_at(required_bytes);
+            *input = remaining;
+            Ok((Run::Packed(packed), take))
+        }
+    }
+
+    /// Expand required INT32 values without materializing a page of dictionary indices.
+    pub(super) fn expand_i32(
+        mut input: &[u8],
+        width: u8,
+        dict: &[[u8; 4]],
+        mut output: &mut [[u8; 4]],
+    ) -> VortexResult<()> {
+        vortex_ensure!(width <= 32, "Invalid Parquet dictionary bit_width {width}");
+        let lookup = |i: usize| {
+            dict.get(i).copied().ok_or_else(|| {
+                vortex_err!(
+                    "Parquet dictionary index {i} out of bounds (dict_len = {})",
+                    dict.len()
+                )
+            })
+        };
+        let width = usize::from(width);
+        while !output.is_empty() {
+            let (run, n) = Self::read_run(&mut input, width, output.len())?;
+            let (head, rest) = output.split_at_mut(n);
+            output = rest;
+            match run {
+                Run::Repeated(code) => head.fill(lookup(usize::try_from(code)?)?),
+                Run::Packed(_) if width == 0 => head.fill(lookup(0)?),
+                Run::Packed(bytes) if width == 8 => {
+                    for (slot, &code) in head.iter_mut().zip(bytes) {
+                        *slot = lookup(usize::from(code))?;
+                    }
+                }
+                Run::Packed(bytes) => {
+                    let mut codes = [0u32; 32];
+                    let block_bytes = width * 4;
+                    for (slots, block) in head.chunks_mut(32).zip(bytes.chunks(block_bytes)) {
+                        let mut padded;
+                        let block = if block.len() == block_bytes {
+                            block
+                        } else {
+                            padded = [0u8; 128];
+                            padded[..block.len()].copy_from_slice(block);
+                            &padded[..block_bytes]
+                        };
+                        u32::unpack_batch(block, &mut codes, width);
+                        for (slot, code) in slots.iter_mut().zip(codes) {
+                            *slot = lookup(usize::try_from(code)?)?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Decodes `count` dictionary indices of `bit_width` (`0..=32`) from a Parquet Hybrid RLE stream
     /// directly into an aligned Vortex `Buffer<u32>`.
     pub fn decode_u32(input: &[u8], bit_width: u8, count: usize) -> VortexResult<Buffer<u32>> {
@@ -406,96 +524,54 @@ impl HybridRleDecoder {
         let check_packed = dict_len.is_some_and(|len| (len as u64) < (1u64 << width));
         let mut max_code = 0u32;
         while !output.is_empty() {
-            let header = Self::read_uleb_u32(&mut input)
-                .ok_or_else(|| vortex_err!("Truncated Hybrid RLE run header"))?;
-            let run = usize::try_from(header >> 1)
-                .map_err(|_| vortex_err!("Hybrid RLE run count overflow"))?;
-            vortex_ensure!(run > 0, "Zero-length Hybrid RLE run");
-
-            if (header & 1) == 0 {
-                let val_bytes = width.div_ceil(8);
-                let raw = input
-                    .get(..val_bytes)
-                    .ok_or_else(|| vortex_err!("Truncated Hybrid RLE repeated value"))?;
-                let value = match val_bytes {
-                    0 => 0,
-                    1 => u32::from(raw[0]),
-                    2 => u32::from(u16::from_le_bytes([raw[0], raw[1]])),
-                    3 => u32::from(raw[0]) | (u32::from(raw[1]) << 8) | (u32::from(raw[2]) << 16),
-                    4 => u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
-                    _ => vortex_bail!("Invalid Hybrid RLE byte width {val_bytes}"),
-                };
-                input = &input[val_bytes..];
-                let n = run.min(output.len());
-                vortex_ensure!(
-                    u64::from(value) < (1u64 << width),
-                    "Hybrid RLE value {value} exceeds bit width {width}"
-                );
-                max_code = max_code.max(value);
-                let (head, rest) = output.split_at_mut(n);
-                head.fill(MaybeUninit::new(value));
-                output = rest;
+            let (run, n) = Self::read_run(&mut input, width, output.len())?;
+            let (head, rest) = output.split_at_mut(n);
+            output = rest;
+            let mut packed = match run {
+                Run::Repeated(value) => {
+                    max_code = max_code.max(value);
+                    head.fill(MaybeUninit::new(value));
+                    continue;
+                }
+                Run::Packed(bytes) => bytes,
+            };
+            let (blocks, tail) = head.as_chunks_mut::<32>();
+            let block_bytes = width * 4;
+            #[cfg(target_arch = "x86_64")]
+            let blocks = if width <= 16
+                && packed.len() >= 3 * width + 16
+                && is_x86_feature_detected!("avx2")
+            {
+                // The final 8-code load reads 16 bytes, consuming only width bytes.
+                let n = (packed.len() - (16 - width)) / block_bytes;
+                let (prefix, rest) = blocks.split_at_mut(n);
+                // SAFETY: AVX2 was detected and the prefix leaves 16 - width readable bytes.
+                let max = unsafe { avx2::unpack(packed, prefix, width) };
+                max_code = max_code.max(max);
+                packed = &packed[n * block_bytes..];
+                rest
             } else {
-                let run_values = run
-                    .checked_mul(8)
-                    .ok_or_else(|| vortex_err!("Hybrid RLE bitpack value count overflow"))?;
-                vortex_ensure!(
-                    i32::try_from(run_values).is_ok(),
-                    "Hybrid RLE packed run exceeds the Parquet length limit"
-                );
-                let take = run_values.min(output.len());
-                let required_bytes = take
-                    .checked_mul(width)
-                    .ok_or_else(|| vortex_err!("Hybrid RLE bitpack length overflow"))?
-                    .div_ceil(8);
-                vortex_ensure!(
-                    input.len() >= required_bytes,
-                    "Truncated Hybrid RLE bitpack payload: need {required_bytes} bytes, have {}",
-                    input.len()
-                );
-                // A clipped run exhausts the requested output, so its padding is irrelevant.
-                let (mut packed, remaining) = input.split_at(required_bytes);
-                input = remaining;
-                let (head, rest) = output.split_at_mut(take);
-                let (blocks, tail) = head.as_chunks_mut::<32>();
-                let block_bytes = width * 4;
-                #[cfg(target_arch = "x86_64")]
-                let blocks = if width <= 16
-                    && packed.len() >= 3 * width + 16
-                    && is_x86_feature_detected!("avx2")
-                {
-                    // The final 8-code load reads 16 bytes, consuming only width bytes.
-                    let n = (packed.len() - (16 - width)) / block_bytes;
-                    let (prefix, rest) = blocks.split_at_mut(n);
-                    // SAFETY: AVX2 was detected and the prefix leaves 16 - width readable bytes.
-                    let max = unsafe { avx2::unpack(packed, prefix, width) };
+                blocks
+            };
+            for block in blocks {
+                let (bytes, remaining) = packed.split_at(block_bytes);
+                packed = remaining;
+                #[cfg(all(
+                    target_arch = "aarch64",
+                    target_endian = "little",
+                    target_feature = "neon"
+                ))]
+                if let Some(max) = neon::unpack(bytes, block, width) {
                     max_code = max_code.max(max);
-                    packed = &packed[n * block_bytes..];
-                    rest
-                } else {
-                    blocks
-                };
-                for block in blocks {
-                    let (bytes, remaining) = packed.split_at(block_bytes);
-                    packed = remaining;
-                    #[cfg(all(
-                        target_arch = "aarch64",
-                        target_endian = "little",
-                        target_feature = "neon"
-                    ))]
-                    if let Some(max) = neon::unpack(bytes, block, width) {
-                        max_code = max_code.max(max);
-                        continue;
-                    }
-                    max_code = max_code.max(Self::unpack(bytes, block, width, check_packed));
+                    continue;
                 }
-                if !tail.is_empty() {
-                    let mut padded = [0u8; 128];
-                    padded[..packed.len()].copy_from_slice(packed);
-                    let bytes = &padded[..block_bytes];
-                    max_code = max_code.max(Self::unpack(bytes, tail, width, check_packed));
-                }
-                output = rest;
+                max_code = max_code.max(Self::unpack(bytes, block, width, check_packed));
+            }
+            if !tail.is_empty() {
+                let mut padded = [0u8; 128];
+                padded[..packed.len()].copy_from_slice(packed);
+                let bytes = &padded[..block_bytes];
+                max_code = max_code.max(Self::unpack(bytes, tail, width, check_packed));
             }
         }
         if let Some(len) = dict_len {

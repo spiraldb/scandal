@@ -8,6 +8,9 @@
 //! `StringViewArray` / `BinaryViewArray` / `PrimitiveArray` / `Decimal*Array` / `BooleanArray` into
 //! Vortex `ArrayRef`.
 
+mod integers;
+mod selected;
+
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -584,18 +587,9 @@ impl<'a> SingleColumnRowGroup<'a> {
     }
 }
 
-impl RowGroups for SingleColumnRowGroup<'_> {
-    fn num_rows(&self) -> usize {
-        usize::try_from(self.rg_rows).unwrap_or(0)
-    }
-
-    fn column_chunks(&self, i: usize) -> ParquetResult<Box<dyn PageIterator>> {
-        if i != 0 {
-            return Err(ParquetError::General(format!(
-                "SingleColumnRowGroup only holds column 0, requested {i}"
-            )));
-        }
-        let page_reader = PooledColumnPageReader::try_new_with_window(
+impl SingleColumnRowGroup<'_> {
+    fn page_reader(&self) -> ParquetResult<PooledColumnPageReader> {
+        PooledColumnPageReader::try_new_with_window(
             Arc::clone(&self.reader),
             self.col_meta,
             self.file_len,
@@ -610,7 +604,22 @@ impl RowGroups for SingleColumnRowGroup<'_> {
             true,
             false,
             self.boundary_page_cache.as_ref().map(Arc::clone),
-        )?;
+        )
+    }
+}
+
+impl RowGroups for SingleColumnRowGroup<'_> {
+    fn num_rows(&self) -> usize {
+        usize::try_from(self.rg_rows).unwrap_or(0)
+    }
+
+    fn column_chunks(&self, i: usize) -> ParquetResult<Box<dyn PageIterator>> {
+        if i != 0 {
+            return Err(ParquetError::General(format!(
+                "SingleColumnRowGroup only holds column 0, requested {i}"
+            )));
+        }
+        let page_reader = self.page_reader()?;
         Ok(Box::new(SingleChunkPageIterator {
             reader: Some(Box::new(page_reader)),
         }))
@@ -1034,6 +1043,39 @@ pub(crate) fn try_decode_flat_column_via_array_reader(
         cached_meta,
         boundary_page_cache,
     )?;
+
+    if cfg!(target_endian = "little")
+        && total_selected as u64 == rg_rows
+        && sound_locs.is_none()
+        && descr.max_def_level() == 0
+        && descr.physical_type() == PhysicalType::INT32
+        && matches!(dtype, DType::Primitive(PType::I32, _))
+        && crate::is_all_dictionary_encoded(col_meta)
+        && let Some(array) = single_rg.dictionary_integers(dtype)?
+    {
+        return Ok(Some(array));
+    }
+
+    if runs.is_none()
+        && descr.max_def_level() == 0
+        && descr.physical_type() == PhysicalType::BYTE_ARRAY
+        && matches!(dtype, DType::Utf8(_) | DType::Binary(_))
+        && !col_meta.encodings().any(|e| {
+            matches!(
+                e,
+                parquet::basic::Encoding::DELTA_BYTE_ARRAY
+                    | parquet::basic::Encoding::DELTA_LENGTH_BYTE_ARRAY
+            )
+        })
+        && matches!(
+            arrow_target,
+            ArrowDataType::Utf8View | ArrowDataType::BinaryView
+        )
+        && let Some(array) =
+            single_rg.selected_views(rows, dtype, total_selected, base_row_offset)?
+    {
+        return Ok(Some(array));
+    }
 
     let arrow_arr = if let Some(runs) = runs {
         drive_array_reader_over_runs(

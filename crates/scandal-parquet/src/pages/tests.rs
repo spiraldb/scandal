@@ -1138,6 +1138,12 @@ fn eager_dict_and_plain_fuse_extension_date32_decimal_and_utf8_on_partial_runs()
 
 #[test]
 fn hybrid_dictionary_bounds_include_rle_high_bits_and_exclude_packed_padding() -> VortexResult<()> {
+    let dict = [123_i32.to_le_bytes()];
+    let mut out = [[0; 4]; 8];
+    HybridRleDecoder::expand_i32(&[16], 0, &dict, &mut out)?;
+    assert_eq!(out, [dict[0]; 8]);
+    assert!(HybridRleDecoder::expand_i32(&[2], 0, &dict, &mut out).is_err());
+    assert!(HybridRleDecoder::expand_i32(&[], 0, &dict, &mut out).is_err());
     // Unused high bits are invalid even if the dictionary has room.
     assert!(HybridRleDecoder::decode_u32_checked(&[2, 8], 3, 1, Some(9)).is_err());
     assert!(HybridRleDecoder::decode_u32_checked(&[2, 0], 1, 1, Some(0)).is_err());
@@ -1268,6 +1274,19 @@ fn differential_all_bit_widths_unpack_and_bounds_check() -> VortexResult<()> {
             .collect();
         let stream = pack_lsb_stream(&expected, usize::from(bw));
 
+        let dict: Vec<_> = (0..u32::try_from(max_val)?)
+            .map(|i| (!i).to_le_bytes())
+            .collect();
+        let mut expanded = vec![[0; 4]; count];
+        HybridRleDecoder::expand_i32(&stream, bw, &dict, &mut expanded)?;
+        assert!(
+            expanded
+                .iter()
+                .zip(&expected)
+                .all(|(v, i)| *v == (!i).to_le_bytes())
+        );
+        assert!(HybridRleDecoder::expand_i32(&stream, bw, &[], &mut expanded).is_err());
+
         let decoded = HybridRleDecoder::decode_u32_checked(&stream, bw, count, Some(max_val))?;
         vortex_ensure!(
             decoded.as_slice() == expected.as_slice(),
@@ -1298,9 +1317,16 @@ fn differential_all_bit_widths_unpack_and_bounds_check() -> VortexResult<()> {
 #[test]
 fn scattered_and_clustered_utf8_in_window_across_missing_pages_and_dictionary_fallback()
 -> VortexResult<()> {
+    for nullable in [false, true] {
+        check_scattered_utf8(nullable)?;
+    }
+    Ok(())
+}
+
+fn check_scattered_utf8(nullable: bool) -> VortexResult<()> {
     let values: StringArray = (0..1024)
         .map(|i| match i % 7 {
-            0 => None,
+            0 if nullable => None,
             1 => Some(String::new()),
             2 => Some(format!("λ{i}")),
             _ => Some(format!("https://例.example/long/path/{i}")),
@@ -1369,7 +1395,7 @@ fn scattered_and_clustered_utf8_in_window_across_missing_pages_and_dictionary_fa
                     let got = super::array_reader::try_decode_flat_column_via_array_reader(
                         col,
                         &descr,
-                        &DType::Utf8(Nullability::Nullable),
+                        expected.dtype(),
                         len,
                         1024,
                         locations,
@@ -1392,6 +1418,91 @@ fn scattered_and_clustered_utf8_in_window_across_missing_pages_and_dictionary_fa
                         );
                     }
                 }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn selected_plain_views_check_lengths_and_validate_only_the_live_span() -> VortexResult<()> {
+    let mut data = Vec::new();
+    for n in [1_u32, 12, 13, 127, 128, 1] {
+        data.extend(n.to_le_bytes());
+        data.extend(std::iter::repeat_n(b'x', usize::try_from(n)?));
+    }
+    let decode = |data: &[u8]| {
+        let mut out = vortex_buffer::BufferMut::empty();
+        super::PlainDecoder::append_selected_views(data, [1, 2, 4].into_iter(), 0, true, &mut out)?;
+        Ok::<_, vortex_error::VortexError>(out)
+    };
+    data[4] = 255;
+    data.pop();
+    assert_eq!(decode(&data)?.len(), 3);
+    let mut corrupt = data.clone();
+    corrupt[..4].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(decode(&corrupt).is_err());
+    for bad in [9, 5 + 16 + 17 + 4, 5 + 16 + 17 + 131 + 4] {
+        let mut damaged = data.clone();
+        damaged[bad] = 255;
+        assert!(decode(&damaged).is_err());
+    }
+    assert!(decode(&data[..data.len() - 8]).is_err());
+    Ok(())
+}
+
+#[test]
+fn required_int_dictionary_with_and_without_page_offsets() -> VortexResult<()> {
+    let data: Vec<i32> = (0..2048)
+        .map(|i| {
+            if i % 512 < 128 {
+                i32::MIN
+            } else {
+                (i * 17) % 239 - 120
+            }
+        })
+        .collect();
+    let batch = RecordBatch::try_from_iter([(
+        "k",
+        Arc::new(Int32Array::from(data.clone())) as ArrowArrayRef,
+    )])
+    .map_err(|e| vortex_err!("{e}"))?;
+    for version in [WriterVersion::PARQUET_1_0, WriterVersion::PARQUET_2_0] {
+        let file = write_test_parquet(&batch, Compression::SNAPPY, version, true, None)?;
+        let metadata = ParquetMetaDataReader::new()
+            .with_page_index_policy(PageIndexPolicy::Required)
+            .parse_and_finish(&file)
+            .map_err(|e| vortex_err!("{e}"))?;
+        let col = metadata.row_group(0).column(0);
+        assert!(crate::is_all_dictionary_encoded(col));
+        let index = metadata
+            .page_index()
+            .and_then(|p| p.offset_index(0, 0))
+            .ok_or_else(|| vortex_err!("missing index"))?;
+        assert!(index.page_locations().len() > 1);
+        let len = u64::try_from(file.len())?;
+        let n = u64::try_from(data.len())?;
+        for locations in [None, Some(index.page_locations().as_slice())] {
+            for range in [0..n, 127..n - 5] {
+                let a = ParquetPageDecoder::decode_column_with_options(
+                    col,
+                    &metadata.file_metadata().schema_descr().column(0),
+                    &DType::Primitive(PType::I32, Nullability::NonNullable),
+                    len,
+                    n,
+                    locations,
+                    &(0..n),
+                    &RowSet::from_range(range.clone()),
+                    &[(0..len, file.clone())],
+                    None,
+                    true,
+                )?;
+                let mut ctx = ParquetSession::new().create_execution_ctx();
+                let values = a.execute::<PrimitiveArray>(&mut ctx)?;
+                assert_eq!(
+                    values.as_slice::<i32>(),
+                    &data[usize::try_from(range.start)?..usize::try_from(range.end)?]
+                );
             }
         }
     }
