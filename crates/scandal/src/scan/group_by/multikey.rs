@@ -6,7 +6,7 @@
 use super::groups::Slots;
 use super::{integer_storage, wrap_storage};
 use rustc_hash::FxHashMap;
-use vortex_array::arrays::extension::Extension;
+use vortex_array::arrays::extension::{Extension, ExtensionArrayExt};
 use vortex_array::arrays::{Constant, Dict, PrimitiveArray};
 use vortex_array::dtype::{DType, PType};
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray, match_each_integer_ptype};
@@ -144,10 +144,7 @@ fn bits_needed(max_code: u64) -> u32 {
     }
 }
 
-fn extract_key_codes(
-    key_arr: &ArrayRef,
-    ctx: &mut ExecutionCtx,
-) -> VortexResult<Option<KeyCodes>> {
+fn extract_key_codes(key_arr: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Option<KeyCodes>> {
     let n = key_arr.len();
     if let Some(const_key) = key_arr.as_opt::<Constant>() {
         return Ok(Some(KeyCodes::Constant {
@@ -264,9 +261,9 @@ fn extract_key_codes(
                 if !all_valid && !valid.value(row) {
                     out.push(0);
                 } else {
-                    let code = u64::try_from(i128::from(val) - min_val)
-                        .map_err(|_| vortex_error::vortex_err!("primitive key code out of u64 range"))?
-                        + 1;
+                    let code = u64::try_from(i128::from(val) - min_val).map_err(|_| {
+                        vortex_error::vortex_err!("primitive key code out of u64 range")
+                    })? + 1;
                     if code > max_code {
                         max_code = code;
                     }

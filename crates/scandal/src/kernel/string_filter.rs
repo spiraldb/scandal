@@ -9,6 +9,7 @@
 
 use memchr::memmem::Finder;
 use vortex_array::arrays::VarBinView;
+use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::varbinview::BinaryView;
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayView, ExecutionCtx};
@@ -16,17 +17,14 @@ use vortex_error::{VortexResult, vortex_err};
 use vortex_mask::Mask;
 
 #[inline]
-fn view_bytes<'a>(
-    view: &'a BinaryView,
-    buffers: &'a [&'a [u8]],
-) -> VortexResult<&'a [u8]> {
+fn view_bytes<'a>(view: &'a BinaryView, buffers: &'a [&'a [u8]]) -> VortexResult<&'a [u8]> {
     if view.is_inlined() {
         Ok(view.as_inlined().value())
     } else {
         let v = view.as_view();
-        let buf = buffers
-            .get(v.buffer_index as usize)
-            .ok_or_else(|| vortex_err!("VarBinView buffer_index {} out of bounds", v.buffer_index))?;
+        let buf = buffers.get(v.buffer_index as usize).ok_or_else(|| {
+            vortex_err!("VarBinView buffer_index {} out of bounds", v.buffer_index)
+        })?;
         let start = v.offset as usize;
         let end = start
             .checked_add(v.size as usize)
@@ -80,7 +78,7 @@ pub fn varbinview_eq_mask(
     } else {
         let mut prefix_bytes = [0u8; 4];
         prefix_bytes.copy_from_slice(&needle[..4]);
-        let buffers: Vec<&[u8]> = arr.buffers().iter().map(|b| b.as_slice()).collect();
+        let buffers: Vec<&[u8]> = arr.data_buffers().iter().map(|b| b.as_slice()).collect();
         for (i, view) in views.iter().enumerate() {
             if (view.len() as usize) == needle_len && !view.is_inlined() {
                 let v = view.as_view();
@@ -128,7 +126,7 @@ pub fn varbinview_prefix_mask(
     } else {
         let mut prefix4 = [0u8; 4];
         prefix4.copy_from_slice(&prefix[..4]);
-        let buffers: Vec<&[u8]> = arr.buffers().iter().map(|b| b.as_slice()).collect();
+        let buffers: Vec<&[u8]> = arr.data_buffers().iter().map(|b| b.as_slice()).collect();
         for (i, view) in views.iter().enumerate() {
             if (view.len() as usize) < prefix_len {
                 continue;
@@ -166,7 +164,7 @@ pub fn varbinview_contains_mask(
 
     let finder = Finder::new(substr);
     let views = arr.views();
-    let buffers: Vec<&[u8]> = arr.buffers().iter().map(|b| b.as_slice()).collect();
+    let buffers: Vec<&[u8]> = arr.data_buffers().iter().map(|b| b.as_slice()).collect();
     let mut matches = vec![false; len];
 
     for (i, view) in views.iter().enumerate() {
@@ -203,19 +201,34 @@ mod tests {
         ]);
 
         let eq_short = varbinview_eq_mask(arr.as_view(), b"hello", &mut ctx)?;
-        assert_eq!(eq_short.to_bit_buffer().iter().collect::<Vec<_>>(), vec![true, false, false, false, false, false]);
+        assert_eq!(
+            eq_short.to_bit_buffer().iter().collect::<Vec<_>>(),
+            vec![true, false, false, false, false, false]
+        );
 
         let eq_long = varbinview_eq_mask(arr.as_view(), b"hello_world_long_string", &mut ctx)?;
-        assert_eq!(eq_long.to_bit_buffer().iter().collect::<Vec<_>>(), vec![false, true, false, false, false, false]);
+        assert_eq!(
+            eq_long.to_bit_buffer().iter().collect::<Vec<_>>(),
+            vec![false, true, false, false, false, false]
+        );
 
         let pfx_short = varbinview_prefix_mask(arr.as_view(), b"hell", &mut ctx)?;
-        assert_eq!(pfx_short.to_bit_buffer().iter().collect::<Vec<_>>(), vec![true, true, false, false, true, false]);
+        assert_eq!(
+            pfx_short.to_bit_buffer().iter().collect::<Vec<_>>(),
+            vec![true, true, false, false, true, false]
+        );
 
         let pfx_long = varbinview_prefix_mask(arr.as_view(), b"hello_world", &mut ctx)?;
-        assert_eq!(pfx_long.to_bit_buffer().iter().collect::<Vec<_>>(), vec![false, true, false, false, false, false]);
+        assert_eq!(
+            pfx_long.to_bit_buffer().iter().collect::<Vec<_>>(),
+            vec![false, true, false, false, false, false]
+        );
 
         let contains = varbinview_contains_mask(arr.as_view(), b"hello", &mut ctx)?;
-        assert_eq!(contains.to_bit_buffer().iter().collect::<Vec<_>>(), vec![true, true, true, false, false, false]);
+        assert_eq!(
+            contains.to_bit_buffer().iter().collect::<Vec<_>>(),
+            vec![true, true, true, false, false, false]
+        );
 
         let _ = arr.into_array();
         Ok(())

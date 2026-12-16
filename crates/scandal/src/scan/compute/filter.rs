@@ -3,19 +3,20 @@ use std::sync::Arc;
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::dict::{Dict, DictArraySlotsExt};
 use vortex_array::arrays::extension::{Extension, ExtensionArrayExt};
-use vortex_array::arrays::{BoolArray, ConstantArray, DictArray, ExtensionArray, StructArray, VarBinView};
+use vortex_array::arrays::{
+    BoolArray, ConstantArray, DictArray, ExtensionArray, StructArray, VarBinView,
+};
 use vortex_array::dtype::{DType, FieldNames, FieldPath};
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::builtin::compare::Compare;
 use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
-use vortex_array::scalar_fn::builtin::root::Root;
-use vortex_functions::like::Like;
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
 use vortex_error::VortexResult;
 use vortex_expr::ArrayExprExt;
+use vortex_functions::like::Like;
 use vortex_mask::Mask;
 
 use crate::compile::{CompiledConjunct, DictPushdownEligibility, ScanProgram, apply_bound_rebound};
@@ -171,9 +172,9 @@ fn try_eval_varbinview_fast(
     if let Some(opts) = col_expr.as_opt::<Compare>()
         && opts.operator() == CompareOperator::Eq
     {
-        let lit_scalar = if col_expr.child(0).is::<Root>() {
+        let lit_scalar = if col_expr.child(0).is_root() {
             col_expr.child(1).as_opt::<Literal>()
-        } else if col_expr.child(1).is::<Root>() {
+        } else if col_expr.child(1).is_root() {
             col_expr.child(0).as_opt::<Literal>()
         } else {
             None
@@ -188,7 +189,7 @@ fn try_eval_varbinview_fast(
     if let Some(opts) = col_expr.as_opt::<Like>()
         && !opts.negated
         && !opts.case_insensitive
-        && col_expr.child(0).is::<Root>()
+        && col_expr.child(0).is_root()
         && let Some(scalar) = col_expr.child(1).as_opt::<Literal>()
         && let Some(pat) = scalar.as_utf8_opt().and_then(|u| u.value())
         && !pat.contains('_')
