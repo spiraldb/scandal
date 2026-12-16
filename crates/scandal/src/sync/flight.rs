@@ -143,7 +143,7 @@ where
 
     #[inline]
     fn shard_for(&self, key: &K) -> &Arc<FlightShard<K, V>> {
-        let idx = (FxBuildHasher.hash_one(key) as usize) & (FLIGHT_SHARDS - 1);
+        let idx = crate::sync::shard_index(FxBuildHasher.hash_one(key), FLIGHT_SHARDS - 1);
         &self.shards[idx]
     }
 
@@ -166,58 +166,21 @@ where
     pub fn acquire(&self, key: K) -> FlightAcquire<K, V> {
         let shard = self.shard_for(&key);
 
-        #[cfg(not(all(loom, feature = "loom")))]
         {
-            let map_guard = Self::read_map(&shard.map);
-            if let Some(existing) = map_guard.entries.get(&key)
-                && let Some(val) = existing.ready.get()
-            {
-                return FlightAcquire::Hit(val.clone());
+            let guard = Self::read_map(&shard.map);
+            if let Some(slot) = guard.entries.get(&key) {
+                #[cfg(not(all(loom, feature = "loom")))]
+                if let Some(value) = slot.ready.get() {
+                    return FlightAcquire::Hit(value.clone());
+                }
+                return Self::join(shard, Arc::clone(slot));
             }
         }
 
         let mut map_guard = Self::lock_map(&shard.map);
-
-        if let Some(existing) = map_guard.entries.get(&key).cloned() {
-            let mut state = Self::lock_slot(&existing.state);
-            match &mut *state {
-                FlightState::Ready(val) => {
-                    drop(map_guard);
-                    return FlightAcquire::Hit(val.clone());
-                }
-                FlightState::InFlight { waiters, queue } => {
-                    *waiters += 1;
-                    let _ = queue;
-                    drop(state);
-                    drop(map_guard);
-                    return FlightAcquire::Joined(FlightFollower {
-                        shard: Arc::clone(shard),
-                        slot: existing,
-                        active: true,
-                    });
-                }
-                FlightState::Abandoned { waiters, queue } => {
-                    // Take over leadership immediately while preserving existing followers.
-                    let inherited_waiters = *waiters;
-                    let inherited_queue = queue.clone();
-                    *state = FlightState::InFlight {
-                        waiters: inherited_waiters,
-                        queue: inherited_queue,
-                    };
-                    drop(state);
-                    drop(map_guard);
-                    return FlightAcquire::Leader(FlightLeader {
-                        shard: Arc::clone(shard),
-                        slot: existing,
-                        resolved: false,
-                    });
-                }
-                FlightState::Failed(_) => {
-                    // Replace stale failed entry with a fresh flight.
-                }
-            }
+        if let Some(slot) = map_guard.entries.get(&key) {
+            return Self::join(shard, Arc::clone(slot));
         }
-
         let slot = Arc::new(FlightSlot {
             key: key.clone(),
             #[cfg(not(all(loom, feature = "loom")))]
@@ -235,6 +198,48 @@ where
             slot,
             resolved: false,
         })
+    }
+
+    // Caller holds a map guard so failure and follower retirement cannot
+    // detach the slot while we subscribe or inherit leadership.
+    fn join(
+        shard: &Arc<FlightShard<K, V>>,
+        existing: Arc<FlightSlot<K, V>>,
+    ) -> FlightAcquire<K, V> {
+        let mut state = Self::lock_slot(&existing.state);
+        match &mut *state {
+            FlightState::Ready(val) => FlightAcquire::Hit(val.clone()),
+            FlightState::InFlight { waiters, queue } => {
+                *waiters += 1;
+                let _ = queue;
+                drop(state);
+
+                FlightAcquire::Joined(FlightFollower {
+                    shard: Arc::clone(shard),
+                    slot: existing,
+                    active: true,
+                })
+            }
+            FlightState::Abandoned { waiters, queue } => {
+                // Take over leadership immediately while preserving existing followers.
+                let inherited_waiters = *waiters;
+                let inherited_queue = queue.clone();
+                *state = FlightState::InFlight {
+                    waiters: inherited_waiters,
+                    queue: inherited_queue,
+                };
+                drop(state);
+
+                FlightAcquire::Leader(FlightLeader {
+                    shard: Arc::clone(shard),
+                    slot: existing,
+                    resolved: false,
+                })
+            }
+            FlightState::Failed(_) => {
+                unreachable!("failure removes the slot under the map lock")
+            }
+        }
     }
 
     /// Removes a cached key from the table if it is not currently `InFlight`.
@@ -330,7 +335,9 @@ impl<K: Eq + Hash + Clone, V: Clone> FlightLeader<K, V> {
     pub fn complete(mut self, result: SharedVortexResult<V>) {
         self.resolved = true;
         let queue_to_wake = {
-            let mut map_guard = FlightTable::<K, V>::lock_map(&self.shard.map);
+            let mut map_guard = result
+                .is_err()
+                .then(|| FlightTable::<K, V>::lock_map(&self.shard.map));
             let mut state = FlightTable::<K, V>::lock_slot(&self.slot.state);
             let prev_queue = match &*state {
                 FlightState::InFlight { queue, .. } | FlightState::Abandoned { queue, .. } => {
@@ -348,7 +355,8 @@ impl<K: Eq + Hash + Clone, V: Clone> FlightLeader<K, V> {
                     *state = FlightState::Ready(val);
                 }
                 Err(err) => {
-                    if let Some(current) = map_guard.entries.get(&self.slot.key)
+                    if let Some(map_guard) = &mut map_guard
+                        && let Some(current) = map_guard.entries.get(&self.slot.key)
                         && Arc::ptr_eq(current, &self.slot)
                     {
                         map_guard.entries.remove(&self.slot.key);

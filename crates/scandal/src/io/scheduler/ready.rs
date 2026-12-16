@@ -240,6 +240,11 @@ impl IoScheduler {
     /// those parked on object slots. Orphaned transfers own their own ack.
     #[must_use]
     pub fn needs_driver(&self) -> bool {
+        // An active subscriber alone suffices. When there are none, a
+        // provisional hint can still be moving between formation and a seed.
+        if self.has_live_io() {
+            return true;
+        }
         // A drain publishes its ReadFormationGuard before removing a seed, and
         // republishes any restored seed before retirement. Sample under
         // the schedule lock to include both sides of that handoff.

@@ -107,12 +107,14 @@ impl IoScheduler {
         let mut targets = targets.peekable();
         while let Some((first, _)) = targets.peek() {
             let id = first.object;
-            let mut run = std::iter::from_fn(|| targets.next_if(|(t, _)| t.object == id));
+            let run = std::iter::from_fn(|| targets.next_if(|(t, _)| t.object == id));
             let Some(shard) = self.shard(id) else {
                 run.for_each(drop);
                 continue;
             };
-            for (target, placement) in &mut run {
+            // Resolve aliases before locking. Whole-object suffix lookup can
+            // itself lock stripe zero. Preserve alias-before-canonical order.
+            let mut pending = run.flat_map(|(target, placement)| {
                 let extent = shard.object_len();
                 let resolved = target.read.resolve_suffix(extent);
                 // Prior to discovery a suffix was indexed in stripe zero.
@@ -123,8 +125,19 @@ impl IoScheduler {
                 } else {
                     SmallVec::from_iter((resolved != target.read).then_some(target.read))
                 };
-                for read in aliases.into_iter().chain(std::iter::once(resolved)) {
-                    let stripe = shard.sub_shard_for_read(read);
+                aliases
+                    .into_iter()
+                    .chain(std::iter::once(resolved))
+                    .map(move |read| (read, placement, read == resolved))
+            });
+            loop {
+                let batch = pending.by_ref().take(16).collect::<SmallVec<[_; 16]>>();
+                if batch.is_empty() {
+                    break;
+                }
+                let stripe_of = |read| shard.sub_shard_for_read(read);
+                for group in batch.chunk_by(|a, b| stripe_of(a.0) == stripe_of(b.0)) {
+                    let stripe = stripe_of(group[0].0);
                     let mut stripe_demand = self.retained_stripes.edit(
                         &shard,
                         stripe,
@@ -133,30 +146,31 @@ impl IoScheduler {
                         self.budget(),
                     );
 
-                    let (released, lost) = Self::withdraw(
-                        &mut stripe_demand,
-                        (read, placement),
-                        &mut notifications.deferred,
-                        |entry| remove(entry, &mut notifications.cancelled),
-                    );
-                    if read == resolved
-                        && let Some(scope) = release_scope
-                    {
-                        notifications.driver_changed |= self.withdraw_slabs(
+                    let mut changed = false;
+                    for &(read, placement, canonical) in group {
+                        let (released, lost) = Self::withdraw(
                             &mut stripe_demand,
-                            scope,
-                            // A suffix slab may have been published between
-                            // choosing the stripe and acquiring its lock.
-                            Some((read.resolve_suffix(shard.object_len()), placement)),
+                            (read, placement),
                             &mut notifications.deferred,
+                            |entry| remove(entry, &mut notifications.cancelled),
                         );
+                        if canonical && let Some(scope) = release_scope {
+                            notifications.driver_changed |= self.withdraw_slabs(
+                                &mut stripe_demand,
+                                scope,
+                                // A suffix slab may have been published between
+                                // choosing the stripe and acquiring its lock.
+                                Some((read.resolve_suffix(shard.object_len()), placement)),
+                                &mut notifications.deferred,
+                            );
+                        }
+                        changed |= released;
+                        notifications.orphaned |= lost;
                     }
-                    if released {
+                    if changed {
                         self.reconcile(&shard, stripe, &mut stripe_demand);
+                        notifications.driver_changed = true;
                     }
-
-                    notifications.driver_changed |= released;
-                    notifications.orphaned |= lost;
                 }
             }
         }

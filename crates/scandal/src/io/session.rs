@@ -241,10 +241,10 @@ impl IoSession {
             scope_id,
             next_req_seq: 1,
             direct: FxHashMap::default(),
-            submits: StagedReads(Vec::with_capacity(32)),
-            flushing: StagedReads(Vec::with_capacity(32)),
-            releases: Vec::with_capacity(32),
-            releasing: Vec::with_capacity(32),
+            submits: StagedReads(Vec::new()),
+            flushing: StagedReads(Vec::new()),
+            releases: Vec::new(),
+            releasing: Vec::new(),
             active_sessions,
         }
     }

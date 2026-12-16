@@ -26,6 +26,7 @@ pub(super) enum ReservationPolicy {
 
 #[derive(Default)]
 struct Balance {
+    retired: bool,
     spare_bytes: usize,
     consumers: usize,
     consumer_wait: bool,
@@ -265,6 +266,17 @@ impl Pool {
         surplus
     }
 
+    pub(super) fn retire(&self, host: &dyn HostMemoryAccountant) {
+        let spare = {
+            let mut balance = self.balance.lock();
+            balance.retired = true;
+            std::mem::take(&mut balance.spare_bytes)
+        };
+        if spare != 0 {
+            let _ = CallbackPanicGuard::invoke(|| host.shrink(spare));
+        }
+    }
+
     pub(super) fn begin_turn(&self) {
         self.balance.lock().consumers += 1;
     }
@@ -295,7 +307,11 @@ impl Pool {
             }
             self.total_bytes.fetch_sub(bytes, Ordering::AcqRel);
             balance.spare_bytes += bytes;
-            let surplus = self.trim(&mut balance.spare_bytes);
+            let surplus = if balance.retired {
+                std::mem::take(&mut balance.spare_bytes)
+            } else {
+                self.trim(&mut balance.spare_bytes)
+            };
             if surplus > 0 {
                 balance.callbacks += 1;
                 drop(balance);

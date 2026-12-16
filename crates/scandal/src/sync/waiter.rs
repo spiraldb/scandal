@@ -14,6 +14,7 @@ use std::sync::Arc;
 #[cfg(not(all(loom, feature = "loom")))]
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
 
+use smallvec::SmallVec;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
@@ -23,87 +24,78 @@ use std::task::{Context, Poll, Waker};
 
 use super::CallbackPanicGuard;
 
+#[derive(Default)]
 struct WakerSlot {
     generation: u64,
     waker: Option<Waker>,
+    older: Option<usize>,
+    newer: Option<usize>,
 }
 
+/// Link live registrations in arrival order. Removing an unrelated waiter
+/// cannot reorder the handoff chain or leave holes for a broadcast to scan.
 #[derive(Default)]
 struct WakerSlab {
     slots: Vec<WakerSlot>,
     free: Vec<usize>,
+    newest: Option<usize>,
     live_len: usize,
 }
 
 impl WakerSlab {
     fn insert_unique(&mut self, waker: Waker) -> (usize, u64) {
-        if let Some(idx) = self.free.pop() {
-            let slot = &mut self.slots[idx];
-            slot.generation = slot.generation.wrapping_add(1);
-            slot.waker = Some(waker);
-            self.live_len += 1;
-            (idx, slot.generation)
-        } else {
-            let idx = self.slots.len();
-            let generation = 1;
-            self.slots.push(WakerSlot {
-                generation,
-                waker: Some(waker),
-            });
-            self.live_len += 1;
-            (idx, generation)
+        let idx = self.free.pop().unwrap_or_else(|| {
+            self.slots.push(WakerSlot::default());
+            self.slots.len() - 1
+        });
+        let older = self.newest.replace(idx);
+        if let Some(old) = older {
+            self.slots[old].newer = Some(idx);
         }
+        self.live_len += 1;
+        let slot = &mut self.slots[idx];
+        slot.older = older;
+        slot.newer = None;
+        slot.waker = Some(waker);
+        slot.generation = slot.generation.wrapping_add(1);
+        (idx, slot.generation)
     }
 
-    fn remove(&mut self, slot_idx: usize, generation: u64) -> Option<Waker> {
-        let slot = self.slots.get_mut(slot_idx)?;
+    fn remove(&mut self, idx: usize, generation: u64) -> Option<Waker> {
+        let slot = self.slots.get_mut(idx)?;
         if slot.generation != generation {
             return None;
         }
         let waker = slot.waker.take()?;
-        slot.generation = slot.generation.wrapping_add(1);
-        self.free.push(slot_idx);
+        let (older, newer) = (slot.older, slot.newer);
+        if let Some(prev) = older {
+            self.slots[prev].newer = newer;
+        }
+        if let Some(next) = newer {
+            self.slots[next].older = older;
+        } else {
+            self.newest = older;
+        }
+        self.free.push(idx);
         self.live_len -= 1;
         Some(waker)
     }
 
-    fn drain_all(&mut self) -> Vec<Waker> {
-        if self.live_len == 0 {
-            return Vec::new();
-        }
-        let mut drained = Vec::with_capacity(self.live_len);
-        for (idx, slot) in self.slots.iter_mut().enumerate() {
-            if let Some(waker) = slot.waker.take() {
-                slot.generation = slot.generation.wrapping_add(1);
-                self.free.push(idx);
-                drained.push(waker);
-            }
-        }
-        self.live_len = 0;
-        drained
+    fn drain_all(&mut self) -> SmallVec<[Waker; 4]> {
+        std::iter::from_fn(|| self.pop_one()).collect()
     }
 
     fn pop_one(&mut self) -> Option<Waker> {
-        if self.live_len == 0 {
-            return None;
-        }
-        for (idx, slot) in self.slots.iter_mut().enumerate().rev() {
-            if let Some(waker) = slot.waker.take() {
-                slot.generation = slot.generation.wrapping_add(1);
-                self.free.push(idx);
-                self.live_len -= 1;
-                return Some(waker);
-            }
-        }
-        None
+        let idx = self.newest?;
+        self.remove(idx, self.slots[idx].generation)
     }
 }
 
 /// Shared epoch-stamped waker slab backing one or more [`Waiter`] handles.
 ///
-/// Maintains a `SeqCst` `waiters_len` counter so [`WaitQueue::notify_all`] and [`WaitQueue::notify_one`]
-/// advance `epoch` and return immediately **without locking** whenever zero waiters are parked —
-/// eliminating global mutex contention across 16 workers on hot paths like `ActiveBytesPermit::drop`!
+/// Broadcasts skip the lock when no waiter is registered. A single wake
+/// serializes registration and selection so a new waiter cannot take an
+/// older registration's notification.
 pub struct WaitQueue {
     inner: Arc<WaitQueueInner>,
 }
@@ -179,7 +171,7 @@ impl WaitQueue {
     pub fn waiter(&self) -> Waiter {
         let observed_epoch = self.inner.epoch.load(Ordering::Acquire);
         Waiter {
-            queue: Arc::clone(&self.inner),
+            queue: Some(Arc::clone(&self.inner)),
             observed_epoch,
         }
     }
@@ -192,7 +184,7 @@ impl WaitQueue {
 
     fn waiter_with_epoch(self, observed_epoch: u64) -> Waiter {
         Waiter {
-            queue: self.inner,
+            queue: Some(self.inner),
             observed_epoch,
         }
     }
@@ -226,20 +218,20 @@ impl WaitQueue {
     /// callback panics it may never schedule its task. Wake the remaining
     /// snapshot before propagating the panic, without retrying indefinitely.
     pub fn notify_one(&self) -> u64 {
-        let prev = self.inner.epoch.fetch_add(1, Ordering::AcqRel);
-        let next_epoch = prev.wrapping_add(1);
-        fence(Ordering::SeqCst);
-        if self.inner.waiters_len.load(Ordering::Acquire) == 0 {
-            return next_epoch;
-        }
-
-        let one = {
+        // Select from registrations preceding this epoch. A new registration
+        // must not consume a notification owed to a previously parked task.
+        let (one, next_epoch) = {
             let mut guard = self.inner.lock_wakers();
+            let next = self
+                .inner
+                .epoch
+                .fetch_add(1, Ordering::AcqRel)
+                .wrapping_add(1);
             let popped = guard.pop_one();
             self.inner
                 .waiters_len
                 .store(guard.live_len, Ordering::Release);
-            popped
+            (popped, next)
         };
         if let Some(waker) = one {
             let _callbacks = CallbackPanicGuard::enter();
@@ -311,7 +303,7 @@ impl Drop for WaitRegistration {
 
 /// Epoch-checked wakeup token returned with `ScanWorkerProgress::Blocked(Waiter)`.
 pub struct Waiter {
-    queue: Arc<WaitQueueInner>,
+    queue: Option<Arc<WaitQueueInner>>,
     observed_epoch: u64,
 }
 
@@ -326,7 +318,7 @@ impl fmt::Debug for Waiter {
 impl Clone for Waiter {
     fn clone(&self) -> Self {
         Self {
-            queue: Arc::clone(&self.queue),
+            queue: self.queue.clone(),
             observed_epoch: self.observed_epoch,
         }
     }
@@ -336,10 +328,10 @@ impl Waiter {
     /// Creates an immediately-ready `Waiter` whose state has already advanced.
     #[must_use]
     pub fn ready() -> Self {
-        let queue = WaitQueue::new();
-        let waiter = queue.waiter();
-        let _ = queue.notify_all();
-        waiter
+        Self {
+            queue: None,
+            observed_epoch: 0,
+        }
     }
 
     /// Returns the epoch captured when this `Waiter` was created.
@@ -351,7 +343,9 @@ impl Waiter {
     /// Returns `true` without locking if the underlying epoch has already advanced.
     #[must_use]
     pub fn has_advanced(&self) -> bool {
-        self.queue.epoch.load(Ordering::Acquire) != self.observed_epoch
+        self.queue
+            .as_ref()
+            .is_none_or(|q| q.epoch.load(Ordering::Acquire) != self.observed_epoch)
     }
 
     /// Registers `waker` with an RAII [`WaitRegistration`] that automatically removes the parked
@@ -360,30 +354,27 @@ impl Waiter {
     /// Returns `None` immediately (without parking `waker`) if the underlying epoch has already
     /// advanced since this `Waiter` was created; returns `Some(WaitRegistration)` if parked.
     pub fn register_scoped(&self, waker: Waker) -> Option<WaitRegistration> {
-        if self.queue.epoch.load(Ordering::Acquire) != self.observed_epoch {
+        let queue = self.queue.as_ref()?;
+        if queue.epoch.load(Ordering::Acquire) != self.observed_epoch {
             return None;
         }
 
-        let mut guard = self.queue.lock_wakers();
+        let mut guard = queue.lock_wakers();
         let (slot_idx, generation) = guard.insert_unique(waker);
-        self.queue
-            .waiters_len
-            .store(guard.live_len, Ordering::Release);
+        queue.waiters_len.store(guard.live_len, Ordering::Release);
 
         fence(Ordering::SeqCst);
 
-        if self.queue.epoch.load(Ordering::Acquire) != self.observed_epoch {
+        if queue.epoch.load(Ordering::Acquire) != self.observed_epoch {
             let removed = guard.remove(slot_idx, generation);
-            self.queue
-                .waiters_len
-                .store(guard.live_len, Ordering::Release);
+            queue.waiters_len.store(guard.live_len, Ordering::Release);
             drop(guard);
             drop(removed);
             return None;
         }
 
         Some(WaitRegistration {
-            queue: Some(Arc::clone(&self.queue)),
+            queue: Some(Arc::clone(queue)),
             slot_idx,
             generation,
         })

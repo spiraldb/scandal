@@ -147,11 +147,13 @@ impl ScanKvCache {
     ///   as an in-flight RPC coalescer (never leaking unbounded memory alongside `backend`'s own
     ///   eviction/TTL policy!).
     /// - Degrades backend errors to `None` while incrementing `stats.errors`.
-    pub fn get_single_flight(&self, key: CacheKey) -> BoxFuture<'_, Option<ByteBuffer>> {
-        Box::pin(async move {
-            self.stats.lookups.fetch_add(1, Ordering::Relaxed);
+    pub async fn get_single_flight(&self, key: CacheKey) -> Option<ByteBuffer> {
+        self.stats.lookups.fetch_add(1, Ordering::Relaxed);
 
-            let outcome = match self.flights.acquire(key) {
+        let outcome = if let std::task::Poll::Ready(hit) = self.backend.lookup_resident(key) {
+            hit
+        } else {
+            match self.flights.acquire(key) {
                 FlightAcquire::Hit(cached) => {
                     self.stats
                         .single_flight_coalesced
@@ -176,20 +178,20 @@ impl ScanKvCache {
                         }
                     }
                 }
-            };
-
-            match &outcome {
-                Some(buf) => {
-                    self.stats.hits.fetch_add(1, Ordering::Relaxed);
-                    let len = u64::try_from(buf.len()).unwrap_or(u64::MAX);
-                    self.stats.bytes_read.fetch_add(len, Ordering::Relaxed);
-                }
-                None => {
-                    self.stats.misses.fetch_add(1, Ordering::Relaxed);
-                }
             }
-            outcome
-        })
+        };
+
+        match &outcome {
+            Some(buf) => {
+                self.stats.hits.fetch_add(1, Ordering::Relaxed);
+                let len = u64::try_from(buf.len()).unwrap_or(u64::MAX);
+                self.stats.bytes_read.fetch_add(len, Ordering::Relaxed);
+            }
+            None => {
+                self.stats.misses.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        outcome
     }
 
     async fn drive_leader(

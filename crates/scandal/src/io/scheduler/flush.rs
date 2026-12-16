@@ -120,7 +120,7 @@ impl IoScheduler {
                         let req = first;
                         (req.target.read.resolve_suffix(object_len), req.placement())
                     });
-                    scope.record_touched(obj_id, key, scope_id)
+                    scope.record_touched(obj_id, sub_idx, key, scope_id)
                 }) else {
                     let error = Arc::new(if registered {
                         vortex_err!("I/O scope {:?} cancelled", scope_id)

@@ -123,6 +123,9 @@ pub fn encode_row_set(rows: &RowSet) -> VortexResult<ByteBuffer> {
         return Ok(buf.freeze());
     }
 
+    if let RowSetRepr::Roaring(tree) = rows.repr() {
+        return encode_roaring(tree);
+    }
     let runs = rows.to_runs_vec();
     if runs.is_empty() {
         let mut buf = ByteBufferMut::with_capacity(7);
@@ -157,6 +160,10 @@ pub fn encode_row_set(rows: &RowSet) -> VortexResult<ByteBuffer> {
     for r in runs {
         treemap.insert_range(r);
     }
+    encode_roaring(&treemap)
+}
+
+fn encode_roaring(treemap: &RoaringTreemap) -> VortexResult<ByteBuffer> {
     let ser_size = treemap.serialized_size();
     let mut vec = Vec::with_capacity(7 + 8 + ser_size);
     vec.extend_from_slice(&MAGIC);
