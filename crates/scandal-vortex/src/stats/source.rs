@@ -344,7 +344,37 @@ impl ZoneSource for VortexZoneSource {
             })
             .collect();
         if slots.iter().all(Option::is_none) {
-            return Box::pin(async move { Ok(vec![None; slots.len()]) });
+            return Box::pin(std::future::ready(Ok(vec![None; slots.len()])));
+        }
+        if self.window.aligned()
+            && let Some((_, _, prebuilt)) = self
+                .shared_state
+                .decoded_zone_stats()
+                .get_full_for_object(self.object_id, self.segment_id)
+        {
+            let mut resolved = Vec::with_capacity(slots.len());
+            let mut all_hit = true;
+            for slot in &slots {
+                match slot {
+                    Some((agg, dtype)) => match lookup_prebuilt_stat(
+                        &prebuilt,
+                        agg,
+                        dtype,
+                        Some(self.window.ordinals.clone()),
+                    ) {
+                        Ok(Some(arr)) => resolved.push(Some(arr)),
+                        Ok(None) => {
+                            all_hit = false;
+                            break;
+                        }
+                        Err(e) => return Box::pin(std::future::ready(Err(e))),
+                    },
+                    None => resolved.push(None),
+                }
+            }
+            if all_hit {
+                return Box::pin(std::future::ready(Ok(resolved)));
+            }
         }
         let staged = self.prepare_table(self.resident_table(), io);
         let source = self.clone();
@@ -389,12 +419,7 @@ impl ZoneSource for VortexZoneSource {
         io: &'a mut IoContext<'_>,
         ctx: &'a mut ExecutionCtx,
     ) -> Option<BoxFuture<'a, VortexResult<Option<Mask>>>> {
-        // Never promote a regional proof to the whole segment or evaluate
-        // a whole file on a cache miss for a tiny view.
-        if self.window.rows != (0..self.window.full_rows)
-            || bounds != &self.window.local
-            || DynamicExprUpdates::new(proof).is_some()
-        {
+        if bounds != &self.window.local || DynamicExprUpdates::new(proof).is_some() {
             return None;
         }
         // Floats require Scandal's ±0.0 widening on the general proof path.
@@ -424,21 +449,32 @@ impl ZoneSource for VortexZoneSource {
                     })
                     .await?;
             }
-            let mask = match zm_mask {
-                Some(mask) => mask,
-                None => {
-                    EvidenceEvaluator::eval_proof_uncached(proof, self, bounds, io, ctx).await?
+            if let Some(mask) = zm_mask {
+                if mask.len() != self.window.physical.len() {
+                    return Ok(None);
                 }
-            };
+                self.shared_state.insert_zone_proof_for_object(
+                    self.object_id,
+                    self.segment_id,
+                    ExactBoundExpr(proof.clone()),
+                    mask.clone(),
+                );
+                return Ok(Some(mask.slice(self.window.ordinals.clone())));
+            }
+            let mask = EvidenceEvaluator::eval_proof_uncached(proof, self, bounds, io, ctx).await?;
             if mask.len() != bounds.len() {
                 return Ok(None);
             }
-            self.shared_state.insert_zone_proof_for_object(
-                self.object_id,
-                self.segment_id,
-                ExactBoundExpr(proof.clone()),
-                mask.clone(),
-            );
+            if self.window.rows == (0..self.window.full_rows)
+                && mask.len() == self.window.physical.len()
+            {
+                self.shared_state.insert_zone_proof_for_object(
+                    self.object_id,
+                    self.segment_id,
+                    ExactBoundExpr(proof.clone()),
+                    mask.clone(),
+                );
+            }
             Ok(Some(mask))
         }))
     }
