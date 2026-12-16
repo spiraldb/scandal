@@ -11,6 +11,7 @@ use parquet::arrow::ArrowWriter;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use scandal::format::ScanHints;
 use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
+use scandal::kernel::morsel::PageMorsels;
 use scandal::operator::scan::ScanRequest;
 use scandal::plan::{
     AggregateFnVTableExt, ColMask, FieldId, IoCx, LazyNode, MetadataRequest,
@@ -222,7 +223,9 @@ fn window_cuts_match_full_index_walk_on_disjoint_runs() -> VortexResult<()> {
             let runs = vec![start..end, 18..29, 30..32];
             for target in [1, 3, 5, 11, 32] {
                 assert_eq!(
-                    ParquetPlanBuilder::split_runs(runs.clone(), index.page_locations(), target),
+                    PageMorsels::split_runs(runs.clone(), index.page_locations(), target, |p| p
+                        .first_row_index
+                        .cast_unsigned()),
                     reference_windows(&runs, &pages, target)
                 );
             }
@@ -242,10 +245,11 @@ fn fragmented_window_cost() -> VortexResult<()> {
         let runs: Vec<_> = (0..rows).step_by(1024).map(|i| i + 1..i + 769).collect();
         let reference = || reference_windows(&black_box(runs.clone()), black_box(&pages), 256);
         let current = || {
-            ParquetPlanBuilder::split_runs(
+            PageMorsels::split_runs(
                 black_box(runs.clone()),
                 black_box(index.page_locations()),
                 256,
+                |p| p.first_row_index.cast_unsigned(),
             )
         };
         assert_eq!(reference(), current());

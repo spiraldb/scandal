@@ -84,9 +84,7 @@ impl ScanWorker {
                             .await?
                     }
                 };
-                if acquisition.bindings.is_empty()
-                    || acquisition.sources.cost() != Some(EvidenceCost::InMemory)
-                {
+                if acquisition.bindings.is_empty() {
                     return Ok(Resident::Zones(acquisition));
                 }
                 let share = n > 1
@@ -96,6 +94,11 @@ impl ScanWorker {
                 if let Some(mut batch) = acquisition.sources.batch(share) {
                     let mut ctx = ExecutionCtx::new(session);
                     for (idx, _, binding) in &mut acquisition.bindings {
+                        if acquisition.sources.cost(&binding.columns)
+                            != Some(EvidenceCost::InMemory)
+                        {
+                            continue;
+                        }
                         binding
                             .consume_resident(
                                 *idx,
@@ -164,7 +167,6 @@ impl ScanWorker {
             if progress.exhausted_in(sources.bounds()) {
                 return Ok(Resident::SubtreeOffers(acquisition, offers));
             }
-            let cost = sources.cost();
             let residuals = snapshot.residuals(&subtree.satisfaction_by_slot);
             for (idx, generation, binding) in bindings {
                 if generation != snapshot.generation(idx) || residuals.covers(idx) {
@@ -183,6 +185,7 @@ impl ScanWorker {
                         .get_or_prepare(&snapshot.bindings.program, source, idx)
                         .map(|(cost, index)| (cost, IndexProbe::Prepared(index)))
                 });
+                let cost = sources.cost(&binding.columns);
                 offers.push(Offer::new(
                     idx,
                     generation,

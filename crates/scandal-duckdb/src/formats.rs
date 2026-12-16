@@ -6,7 +6,6 @@ use std::sync::Arc;
 
 use scandal::format::FileFormat;
 use scandal_duckdb_format::DuckDbFormat;
-use scandal_duckdb_format::DuckDbOpenOptions;
 use scandal_parquet::ParquetFormat;
 use scandal_parquet::pages::trim_thread_local_page_caches;
 use scandal_vortex::VortexFormat;
@@ -49,8 +48,8 @@ impl ScandalFormat {
     }
 
     /// The format that opens and plans these files, given one value per [`Self::arguments`]
-    /// entry, with the round trips object storage (`remote`) or a local disk suits.
-    pub fn file_format(self, args: &[String], remote: bool) -> VortexResult<Arc<dyn FileFormat>> {
+    /// entry.
+    pub fn file_format(self, args: &[String]) -> VortexResult<Arc<dyn FileFormat>> {
         Ok(match self {
             Self::Vortex => Arc::new(VortexFormat::new(SESSION.clone())),
             Self::Parquet => Arc::new(ParquetFormat::new(SESSION.clone())),
@@ -58,12 +57,7 @@ impl ScandalFormat {
                 let table = args
                     .first()
                     .ok_or_else(|| vortex_err!("scandal_duckdb needs a table name"))?;
-                let options = if remote {
-                    DuckDbOpenOptions::s3()
-                } else {
-                    DuckDbOpenOptions::new()
-                };
-                Arc::new(DuckDbFormat::table(table.as_str()).with_open_options(options))
+                Arc::new(DuckDbFormat::table(table.as_str()))
             }
         })
     }
@@ -72,7 +66,7 @@ impl ScandalFormat {
 impl ScandalFormat {
     pub(crate) fn registration(self) -> TableScan {
         let scan = TableScan::files(self.extension(), self.arguments().len(), move |input| {
-            self.file_format(input.args, input.remote)
+            self.file_format(input.args)
         })
         .with_session(SESSION.clone())
         .with_file_replay();

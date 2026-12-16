@@ -2,6 +2,7 @@
 //! the rest it needs without keeping them.
 
 use std::ops::Range;
+use std::slice;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -9,6 +10,7 @@ use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::file::metadata::ParquetMetaData;
 use scandal::format::ExpansionRequest;
 use scandal::io::{ObjectId, ObjectSpec};
+use scandal::kernel::morsel::PageMorsels;
 use scandal::plan::{FieldId, IoCx};
 use vortex_array::expr::BoundExpression;
 use vortex_error::{VortexResult, vortex_err};
@@ -124,7 +126,13 @@ impl ParquetFile {
         let file_len = loader.file_len();
         let tail = tail.and_then(|tail| Self::before_footer(tail, file_len));
         let cols = cols.to_vec();
-        let footer_tail = tail.clone();
+        // A reusable file must not pin a transfer charged to the opening
+        // execution. Keep the tail only when the host allows retention.
+        let retain = !io
+            .scheduler()
+            .budget()
+            .is_some_and(|b| b.accountant().is_some());
+        let footer_tail = if retain { tail.clone() } else { None };
         let (mut footer, indexes) = io
             .compute(move |_| {
                 let footer = Self::new(
@@ -169,7 +177,7 @@ impl ParquetFile {
             }
             footer.page_indexes = PageIndexes::Leaves {
                 resident: leaves.to_vec(),
-                tail,
+                tail: if retain { tail } else { None },
             };
             Ok(footer)
         })
@@ -238,12 +246,13 @@ impl ParquetFile {
         })
     }
 
-    /// Select leaves once for a scan. Workers can acquire them independently
-    /// for each group that still has live rows after testing the footer.
+    /// Bound the unread leaves for this scan. The group may later discharge
+    /// predicates before it requests its own indexes.
     pub(super) fn page_refinement(
         &self,
         request: &ExpansionRequest,
         group_count: usize,
+        morsels: PageMorsels,
     ) -> Option<PageRefinement> {
         let PageIndexes::Leaves { resident, tail } = &self.page_indexes else {
             return None;
@@ -262,6 +271,16 @@ impl ParquetFile {
             .into_iter()
             .collect();
         let finest = unread(finest);
+        if !request.may_read_page_indexes() {
+            // Schema remapping and row addresses need concrete fields, not
+            // page statistics. Only fine ordering requires the key's cuts.
+            return (!finest.is_empty()).then(|| PageRefinement {
+                column_index_leaves: Arc::from([]),
+                offset_index_leaves: finest.into(),
+                offered: Arc::from([]),
+                tail: tail.clone(),
+            });
+        }
         let cols = self.open_cols(request);
         let extra = Self::indexed_hint_cols(request);
         let conjuncts = request.open_conjuncts();
@@ -271,6 +290,7 @@ impl ParquetFile {
             extra_indexed_cols: &extra,
             load_offset_index: true,
             surviving_row_groups: group_count,
+            morsels,
         };
         let (mut column_index_leaves, mut offset_index_leaves) =
             match PageIndexLeaves::for_scan(&self.metadata, &self.schema_map, scan) {
@@ -314,16 +334,82 @@ pub(crate) struct PageRefinement {
 }
 
 impl PageRefinement {
+    /// Reuse the scan's physical selection rules after group evidence has
+    /// narrowed demand. Intersect with the original unread sets so neither
+    /// resident indexes nor fields outside this file binding are fetched.
+    pub(crate) fn residual(
+        &self,
+        metadata: &ParquetMetaData,
+        schema: &ParquetSchemaMap,
+        request: &ExpansionRequest,
+        group: usize,
+        group_count: usize,
+        morsels: PageMorsels,
+    ) -> (Self, Vec<usize>) {
+        let scan = PageIndexScan {
+            cols: &request.physical_columns(),
+            conjuncts: request.open_conjuncts(),
+            extra_indexed_cols: &ParquetFile::indexed_hint_cols(request),
+            load_offset_index: true,
+            surviving_row_groups: group_count,
+            morsels,
+        };
+        let leaves = PageIndexLeaves::for_groups(
+            metadata,
+            schema,
+            scan,
+            slice::from_ref(metadata.row_group(group)),
+        )
+        .unwrap_or_default();
+        // Already resident leaves still contribute to the window cost and
+        // may supply the anchor even when no further reads are needed.
+        let unread = |initial: &[usize], remaining: &[usize]| {
+            remaining
+                .iter()
+                .copied()
+                .filter(|leaf| initial.binary_search(leaf).is_ok())
+                .collect()
+        };
+        let pages = Self {
+            column_index_leaves: unread(&self.column_index_leaves, &leaves.filter),
+            offset_index_leaves: unread(&self.offset_index_leaves, &leaves.offset),
+            offered: Arc::clone(&self.offered),
+            tail: self.tail.clone(),
+        };
+        (pages, leaves.offset)
+    }
+
+    /// The opening suffix can already cover the entire refinement. In that
+    /// case a single decode preserves pre-window pruning without issuing I/O.
+    pub(super) fn resident(&self, metadata: &ParquetMetaData, groups: &[usize]) -> bool {
+        let Some((tail, _)) = &self.tail else {
+            return false;
+        };
+        groups.iter().all(|&group| {
+            self.ranges(metadata, group)
+                .all(|r| tail.start <= r.start && r.end <= tail.end)
+        })
+    }
+
+    fn ranges<'a>(
+        &'a self,
+        metadata: &'a ParquetMetaData,
+        group: usize,
+    ) -> impl Iterator<Item = Range<u64>> + 'a {
+        let cols = metadata.row_group(group).columns();
+        self.column_index_leaves
+            .iter()
+            .filter_map(|&i| cols.get(i)?.column_index_range())
+            .chain(
+                self.offset_index_leaves
+                    .iter()
+                    .filter_map(|&i| cols.get(i)?.offset_index_range()),
+            )
+    }
+
     /// A group with no page locations should never need a refinement task.
     pub(crate) fn has_entries(&self, metadata: &ParquetMetaData, group: usize) -> bool {
-        let cols = metadata.row_group(group).columns();
-        self.column_index_leaves.iter().any(|&i| {
-            cols.get(i)
-                .is_some_and(|c| c.column_index_range().is_some())
-        }) || self.offset_index_leaves.iter().any(|&i| {
-            cols.get(i)
-                .is_some_and(|c| c.offset_index_range().is_some())
-        })
+        self.ranges(metadata, group).next().is_some()
     }
 
     pub(crate) async fn read(
@@ -333,6 +419,9 @@ impl PageRefinement {
         row_groups: &[usize],
         io: &mut IoCx<'_>,
     ) -> VortexResult<Arc<ParquetMetaData>> {
+        if self.column_index_leaves.is_empty() && self.offset_index_leaves.is_empty() {
+            return Ok(Arc::clone(metadata));
+        }
         ChunkIndexes {
             row_groups: row_groups.to_vec(),
             column_index_leaves: Arc::clone(&self.column_index_leaves),

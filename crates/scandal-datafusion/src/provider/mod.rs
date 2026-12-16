@@ -83,9 +83,7 @@ impl ScandalTableProvider {
         objects: impl IntoIterator<Item = impl Into<ScandalObjectEntry>>,
         config: ScandalTableConfig,
     ) -> DFResult<Self> {
-        let reader = format
-            .into()
-            .file_format(&config.session(), &config, true)?;
+        let reader = format.into().file_format(&config.session(), &config)?;
         Provider::try_from_lazy_files(reader, schema, store, objects, config.into()).map(Self)
     }
 
@@ -95,9 +93,7 @@ impl ScandalTableProvider {
         paths: impl IntoIterator<Item = (PathBuf, u64)>,
         config: ScandalTableConfig,
     ) -> DFResult<Self> {
-        let reader = format
-            .into()
-            .file_format(&config.session(), &config, false)?;
+        let reader = format.into().file_format(&config.session(), &config)?;
         Provider::try_from_lazy_local_paths(reader, schema, paths, config.into()).map(Self)
     }
 
@@ -106,9 +102,7 @@ impl ScandalTableProvider {
         path: impl AsRef<Path>,
         config: ScandalTableConfig,
     ) -> DFResult<Self> {
-        let reader = format
-            .into()
-            .registered_file_format(&config.session(), &config, false)?;
+        let reader = format.into().file_format(&config.session(), &config)?;
         Provider::try_from_local_path(reader, path, config.into())
             .await
             .map(Self)
@@ -119,9 +113,7 @@ impl ScandalTableProvider {
         paths: impl IntoIterator<Item = PathBuf>,
         config: ScandalTableConfig,
     ) -> DFResult<Self> {
-        let reader = format
-            .into()
-            .registered_file_format(&config.session(), &config, false)?;
+        let reader = format.into().file_format(&config.session(), &config)?;
         Provider::try_from_local_paths(reader, paths, config.into())
             .await
             .map(Self)
@@ -132,9 +124,7 @@ impl ScandalTableProvider {
         dir: impl AsRef<Path>,
         config: ScandalTableConfig,
     ) -> DFResult<Self> {
-        let reader = format
-            .into()
-            .registered_file_format(&config.session(), &config, false)?;
+        let reader = format.into().file_format(&config.session(), &config)?;
         Provider::try_from_local_dir(reader, dir, config.into())
             .await
             .map(Self)
@@ -146,9 +136,7 @@ impl ScandalTableProvider {
         objects: impl IntoIterator<Item = impl Into<ScandalObjectEntry>>,
         config: ScandalTableConfig,
     ) -> DFResult<Self> {
-        let reader = format
-            .into()
-            .registered_file_format(&config.session(), &config, true)?;
+        let reader = format.into().file_format(&config.session(), &config)?;
         Provider::try_from_object_store(reader, store, objects, config.into())
             .await
             .map(Self)
@@ -160,9 +148,7 @@ impl ScandalTableProvider {
         prefix: Option<&ObjectPath>,
         config: ScandalTableConfig,
     ) -> DFResult<Self> {
-        let reader = format
-            .into()
-            .registered_file_format(&config.session(), &config, true)?;
+        let reader = format.into().file_format(&config.session(), &config)?;
         Provider::try_from_object_store_prefix(reader, store, prefix, config.into())
             .await
             .map(Self)

@@ -19,6 +19,7 @@ use arrow_array::ffi_stream::{FFI_ArrowArrayStream, RecordBatchStreamReader};
 use arrow_array::{Array, Int64Array, RecordBatch, RecordBatchReader, StringArray, StructArray};
 use arrow_schema::{DataType, Field, Schema};
 use parquet::arrow::ArrowWriter;
+use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use scandal_ffi::{
     ScandalError, ScandalIoCallbacks, ScandalProbe, ScandalRuntime, ScandalSplits, ScandalStatus,
     ScandalTable, scandal_error_free, scandal_open_parquet_file, scandal_open_vortex_file,
@@ -345,9 +346,34 @@ fn test_table_splitter_and_split_scans() {
 
 #[test]
 fn test_probe_random_row_ids() {
-    let batch = make_test_batch(100);
-    let vx_file = write_vortex_temp(&batch);
-    let c_path = CString::new(vx_file.path().to_str().unwrap()).unwrap();
+    let vx = write_vortex_temp(&make_test_batch(100));
+    probe_rows(&vx, false, 99);
+
+    // The first projected offset index lies outside the opening suffix.
+    // A positional scan can leave this group lazy. A probe must see its fields.
+    let batch = make_test_batch(32_768);
+    let pq = NamedTempFile::new().unwrap();
+    let props = WriterProperties::builder()
+        .set_data_page_row_count_limit(8)
+        .set_write_batch_size(8)
+        .set_statistics_enabled(EnabledStatistics::Page)
+        .build();
+    let mut writer =
+        ArrowWriter::try_new(pq.reopen().unwrap(), batch.schema(), Some(props)).unwrap();
+    writer.write(&batch).unwrap();
+    let meta = writer.close().unwrap();
+    let start = meta
+        .row_group(0)
+        .column(0)
+        .offset_index_range()
+        .unwrap()
+        .start;
+    assert!(pq.as_file().metadata().unwrap().len() - start > 65_536);
+    probe_rows(&pq, true, 32_767);
+}
+
+fn probe_rows(file: &NamedTempFile, parquet: bool, last: u64) {
+    let c_path = CString::new(file.path().to_str().unwrap()).unwrap();
 
     let mut err = ScandalError {
         code: ScandalStatus::Ok,
@@ -360,10 +386,12 @@ fn test_probe_random_row_ids() {
     );
 
     let mut tbl: *mut ScandalTable = ptr::null_mut();
-    assert_eq!(
-        scandal_open_vortex_file(rt, c_path.as_ptr(), &raw mut tbl, &raw mut err),
-        ScandalStatus::Ok
-    );
+    let status = if parquet {
+        scandal_open_parquet_file(rt, c_path.as_ptr(), &raw mut tbl, &raw mut err)
+    } else {
+        scandal_open_vortex_file(rt, c_path.as_ptr(), &raw mut tbl, &raw mut err)
+    };
+    assert_eq!(status, ScandalStatus::Ok);
 
     let c_id = CString::new("id").unwrap();
     let c_val = CString::new("val").unwrap();
@@ -383,7 +411,7 @@ fn test_probe_random_row_ids() {
 
     scandal_table_free(tbl);
     // Both waves use the same handle after the table has been freed.
-    for row_ids in [[5u64, 42, 99], [99, 0, 99]] {
+    for row_ids in [[5u64, 42, last], [last, 0, last]] {
         let mut ffi_arr = FFI_ArrowArray::empty();
         let mut ffi_schema = FFI_ArrowSchema::empty();
         assert_eq!(

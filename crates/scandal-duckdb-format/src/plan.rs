@@ -5,8 +5,10 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use futures::future::BoxFuture;
+use futures::{StreamExt, TryStreamExt, stream};
 use parking_lot::RwLock;
 use rustc_hash::{FxHashMap, FxHashSet};
+use scandal::format::ExpansionRequest;
 use vortex_array::ArrayRef;
 use vortex_array::dtype::DType;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
@@ -374,7 +376,7 @@ impl DuckDbDatabase {
 
     /// Opens a `.duckdb` database synchronously from an in-memory [`Bytes`] image (zero I/O, zero syscalls).
     pub fn from_bytes(object_id: ObjectId, file_bytes: &Bytes) -> VortexResult<Self> {
-        crate::discovery::from_image(object_id, file_bytes, DuckDbOpenOptions::new())
+        crate::discovery::from_image(object_id, file_bytes, DuckDbOpenOptions::new(), None)
     }
 
     pub(crate) fn from_raw_parts(
@@ -431,6 +433,15 @@ impl DuckDbDatabase {
         &self.meta_store
     }
 
+    /// Consume a single-table open without copying its directory.
+    pub(crate) fn into_table(
+        self,
+    ) -> VortexResult<(Arc<DuckDbTableMeta>, Arc<MetadataBlockStore>)> {
+        let mut catalog = Arc::unwrap_or_clone(self.catalog);
+        vortex_ensure!(catalog.tables.len() == 1, "expected a single DuckDB table");
+        Ok((Arc::new(catalog.tables.swap_remove(0)), self.meta_store))
+    }
+
     /// Builds a [`DuckDbPlanBuilder`] for `table_name` (`"table"` or `"schema.table"`).
     pub fn table_builder(&self, table_name: &str) -> VortexResult<DuckDbPlanBuilder> {
         let tbl = self
@@ -451,14 +462,13 @@ impl DuckDbDatabase {
     }
 }
 
-/// Builder lowering a [`DuckDbTableMeta`] into `Plan::Concat` -> (`Plan::Lazy` | `Plan::Deleted` -> `Plan::Zoned` -> `Plan::Struct`).
+/// Builder lowering a [`DuckDbTableMeta`] into `Plan::Concat` -> optional deletes -> zones -> optional lazy fields.
 #[derive(Clone, Debug)]
 pub struct DuckDbPlanBuilder {
     object_id: ObjectId,
     table: Arc<DuckDbTableMeta>,
     meta_store: Arc<MetadataBlockStore>,
     lazy_row_groups: bool,
-    surviving_row_groups: Option<Vec<usize>>,
 }
 
 impl DuckDbPlanBuilder {
@@ -474,21 +484,13 @@ impl DuckDbPlanBuilder {
             table,
             meta_store,
             lazy_row_groups: false,
-            surviving_row_groups: None,
         }
     }
 
-    /// Wraps each non-empty `RowGroup` in `Plan::Lazy(DuckDbLazyRowGroup)` when `lazy == true`.
+    /// Defer field resolution until after row-group evidence and deletes.
     #[must_use]
     pub const fn with_lazy_row_groups(mut self, lazy: bool) -> Self {
         self.lazy_row_groups = lazy;
-        self
-    }
-
-    /// Restricts plan lowering to an explicit ordered subset of surviving `RowGroup` indices.
-    #[must_use]
-    pub fn with_surviving_row_groups(mut self, row_groups: Vec<usize>) -> Self {
-        self.surviving_row_groups = Some(row_groups);
         self
     }
 
@@ -511,37 +513,67 @@ impl DuckDbPlanBuilder {
         &self.table
     }
 
+    /// Ordered, positional and schema-adapted callers traverse fields
+    /// synchronously. Resolve their inputs before publishing the layout.
+    pub(crate) async fn expand(
+        mut self,
+        request: &ExpansionRequest,
+        io: &mut IoCx<'_>,
+    ) -> VortexResult<Arc<Plan>> {
+        if self.lazy_row_groups && request.requires_field_sources() {
+            let snapshot = request.clone();
+            let dtype = self.table.struct_dtype.clone();
+            let columns: Arc<[usize]> = io
+                .compute(move |_| {
+                    let demand = snapshot.demand_for(&dtype);
+                    let mut fields =
+                        FieldMaskOps::resolve_struct_indices(&dtype, demand.field_masks());
+                    if let Some(order) = snapshot.requirements().ordered
+                        && !fields.contains(&order.column.0)
+                    {
+                        fields.push(order.column.0);
+                    }
+                    Ok(fields.into())
+                })
+                .await?;
+            self.lazy_row_groups = false;
+            let width = io.admission_width(Some(request));
+            let groups = (0..self.table.row_groups.len())
+                .filter(|&i| self.table.row_groups[i].tuple_count > 0);
+            stream::iter(groups)
+                .map(|rg| {
+                    let scope = io.child_scope();
+                    let table = &self.table;
+                    let store = &self.meta_store;
+                    let object = self.object_id;
+                    let columns = Arc::clone(&columns);
+                    async move {
+                        let mut session = scope.session();
+                        table
+                            .resolve_columns(
+                                store,
+                                object,
+                                rg,
+                                columns,
+                                &mut IoCx::new(&scope, &mut session),
+                            )
+                            .await
+                    }
+                })
+                .buffer_unordered(width)
+                .try_collect::<()>()
+                .await?;
+        }
+        io.compute(move |_| self.build()).await
+    }
+
     /// Lowers the DuckDB table into a concrete [`scandal::Plan`].
     pub fn build(&self) -> VortexResult<Arc<Plan>> {
-        let non_empty_rgs: Vec<usize> = match &self.surviving_row_groups {
-            Some(subset) => subset
-                .iter()
-                .copied()
-                .filter(|&i| {
-                    self.table
-                        .row_groups
-                        .get(i)
-                        .is_some_and(|rg| rg.tuple_count > 0)
-                })
-                .collect(),
-            None => self
-                .table
-                .row_groups
-                .iter()
-                .enumerate()
-                .filter_map(|(i, rg)| (rg.tuple_count > 0).then_some(i))
-                .collect(),
-        };
-
-        if non_empty_rgs.is_empty() {
-            return Ok(Arc::new(Plan::Empty {
-                dtype: self.table.struct_dtype.clone(),
-            }));
-        }
-
-        let mut children = Vec::with_capacity(non_empty_rgs.len());
-
-        for rg_idx in non_empty_rgs {
+        let mut children = Vec::with_capacity(self.table.row_groups.len());
+        for (rg_idx, group) in self.table.row_groups.iter().enumerate() {
+            if group.tuple_count == 0 {
+                continue;
+            }
             let rg_plan = if self.lazy_row_groups {
                 Arc::new(Plan::Lazy(Arc::new(DuckDbLazyRowGroup::new(
                     self.object_id,
@@ -550,20 +582,45 @@ impl DuckDbPlanBuilder {
                     rg_idx,
                 ))))
             } else {
-                build_single_row_group_plan(self.object_id, &self.table, &self.meta_store, rg_idx)
+                build_row_group_fields(self.object_id, &self.table, &self.meta_store, rg_idx)
             };
-            children.push(rg_plan);
+            children.push(self.wrap_row_group(rg_idx, rg_plan));
         }
 
+        if children.is_empty() {
+            return Ok(Arc::new(Plan::Empty {
+                dtype: self.table.struct_dtype.clone(),
+            }));
+        }
         if children.len() == 1 {
             return Ok(children.remove(0));
         }
 
         Plan::try_from_partitions(self.table.struct_dtype.clone(), children)
     }
+
+    fn wrap_row_group(&self, rg_idx: usize, fields: Arc<Plan>) -> Arc<Plan> {
+        let rg = &self.table.row_groups[rg_idx];
+        let evidence = DuckDbRowGroupEvidence::new(
+            Arc::clone(&self.table),
+            Arc::clone(&self.meta_store),
+            rg_idx,
+        )
+        .with_object_id(self.object_id);
+        let zoned_plan = Arc::new(Plan::zoned(fields, Arc::new(evidence)));
+
+        if let Some(ref deleted) = rg.deleted_rows {
+            Arc::new(Plan::Deleted {
+                data: zoned_plan,
+                deletes: Arc::new(DuckDbDeleteSource::new(deleted.clone())),
+            })
+        } else {
+            zoned_plan
+        }
+    }
 }
 
-pub(crate) fn build_single_row_group_plan(
+pub(crate) fn build_row_group_fields(
     object_id: ObjectId,
     table: &Arc<DuckDbTableMeta>,
     meta_store: &Arc<MetadataBlockStore>,
@@ -574,21 +631,8 @@ pub(crate) fn build_single_row_group_plan(
 
     let field_source =
         DuckDbFieldSource::new(object_id, Arc::clone(table), Arc::clone(meta_store), rg_idx);
-    let struct_plan = Arc::new(Plan::Struct {
+    Arc::new(Plan::Struct {
         row_count: rg_rows,
         fields: Arc::new(field_source),
-    });
-
-    let evidence = DuckDbRowGroupEvidence::new(Arc::clone(table), Arc::clone(meta_store), rg_idx)
-        .with_object_id(object_id);
-    let zoned_plan = Arc::new(Plan::zoned(struct_plan, Arc::new(evidence)));
-
-    if let Some(ref deleted) = rg.deleted_rows {
-        Arc::new(Plan::Deleted {
-            data: zoned_plan,
-            deletes: Arc::new(DuckDbDeleteSource::new(deleted.clone())),
-        })
-    } else {
-        zoned_plan
-    }
+    })
 }

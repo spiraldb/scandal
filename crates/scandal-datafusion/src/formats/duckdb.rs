@@ -2,20 +2,8 @@
 //! [`scandal_duckdb_format::DuckDbFormat`].
 
 use object_store::path::Path as ObjectPath;
-use scandal_duckdb_format::{DuckDbFormat, DuckDbOpenOptions};
 
 use crate::provider::ScandalObjectEntry;
-
-/// Reads table `name` of each file, with the round trips object storage (`remote`) or a local
-/// disk suits.
-pub(super) fn format(name: &str, remote: bool) -> DuckDbFormat {
-    let options = if remote {
-        DuckDbOpenOptions::s3()
-    } else {
-        DuckDbOpenOptions::new()
-    };
-    DuckDbFormat::table(name).with_open_options(options)
-}
 
 /// A single `.duckdb` database file + table entry inside [`ScandalPartition::DuckDb`](super::ScandalPartition::DuckDb).
 #[derive(Clone, Debug)]

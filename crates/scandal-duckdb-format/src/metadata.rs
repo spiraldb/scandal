@@ -81,32 +81,51 @@ impl Block {
 
     /// Keep the batch in the format future. Only complete, verified
     /// payloads can become visible to another operation on this store.
+    /// Failed speculative reads and checksums decline the registry.
+    /// The ordinary walk retries only required blocks, propagating errors.
     pub(crate) async fn fetch(
         blocks: Vec<Self>,
         object: ObjectId,
         store: &MetadataBlockStore,
         io: &mut IoCx<'_>,
-    ) -> VortexResult<()> {
+        optional: bool,
+    ) -> VortexResult<bool> {
         debug_assert!(!blocks.is_empty());
         let batch = io.submit_fetch(
             blocks.iter().map(|block| block.target(object)),
             FetchPriority::Pioneer,
         );
-        let handles = batch.wait().await?;
+        let handles = match batch.wait().await {
+            Ok(handles) => handles,
+            Err(_) if optional => return Ok(false),
+            Err(error) => return Err(error),
+        };
         let verified = io
             .compute(move |_| {
                 debug_assert_eq!(blocks.len(), handles.len());
-                blocks
-                    .into_iter()
-                    .zip(handles)
-                    .map(|(block, handle)| Ok((block.id, block.verify(host_bytes(&handle)?)?)))
-                    .collect::<VortexResult<Vec<_>>>()
+                let mut payloads = Vec::with_capacity(blocks.len());
+                for (block, handle) in blocks.into_iter().zip(handles) {
+                    let raw = host_bytes(&handle)?;
+                    vortex_ensure!(
+                        raw.len() == block.len as usize,
+                        "short DuckDB metadata read"
+                    );
+                    match block.verify(raw) {
+                        Ok(payload) => payloads.push((block.id, payload)),
+                        Err(_) if optional => return Ok(None),
+                        Err(e) => return Err(e),
+                    }
+                }
+                Ok(Some(payloads))
             })
             .await?;
+        let Some(verified) = verified else {
+            return Ok(false);
+        };
         for (id, payload) in verified {
             store.insert(id, payload);
         }
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -118,7 +137,7 @@ impl DuckDbTableMeta {
         base: &Arc<MetadataBlockStore>,
         object: ObjectId,
         row_group: usize,
-        columns: Vec<usize>,
+        columns: Arc<[usize]>,
         io: &mut IoCx<'_>,
     ) -> VortexResult<()> {
         if columns.is_empty() {
@@ -129,7 +148,6 @@ impl DuckDbTableMeta {
         } else {
             base.as_ref().clone()
         };
-        let columns = Arc::new(columns);
         loop {
             let table = Arc::clone(self);
             let inputs = store.clone();
@@ -140,7 +158,7 @@ impl DuckDbTableMeta {
             if blocks.is_empty() {
                 return Ok(());
             }
-            Block::fetch(blocks, object, &store, io).await?;
+            Block::fetch(blocks, object, &store, io, false).await?;
         }
     }
 

@@ -72,6 +72,8 @@ impl IcebergPuffinLocation {
         }
     }
 
+    // Snapshot-referenced Puffin paths identify immutable objects. Reuse
+    // that binding even when the manifest omits the object length.
     fn object(&self) -> ScandalObjectEntry {
         match self.object_size {
             Some(size) => ScandalObjectEntry::with_size(self.path.clone(), size),
@@ -133,7 +135,7 @@ impl IcebergPartitionEntry {
         session: &VortexSession,
         config: &ScandalTableConfig,
     ) -> datafusion::common::Result<Arc<dyn FileFormat>> {
-        ScandalFormat::from(self.data_format).file_format(session, config, true)
+        ScandalFormat::from(self.data_format).file_format(session, config)
     }
 
     /// The object of the file's deletion vector, if it has one.

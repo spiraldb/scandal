@@ -331,8 +331,7 @@ fn open_vortex_zoned_plan(
     )
 }
 
-/// Opens the Parquet file with its page indexes, page-sized morsels, and per-page evidence on the
-/// key columns the probes look up.
+/// Requests page-sized morsels and evidence for the probe keys.
 fn open_parquet_plan(
     pq_session: &VortexSession,
     scheduler: &Arc<IoScheduler>,
@@ -341,7 +340,7 @@ fn open_parquet_plan(
 ) -> VortexResult<Arc<Plan>> {
     open_plan(
         pq_session,
-        &ParquetFormat::new(pq_session.clone()).with_eager_page_indexes(true),
+        &ParquetFormat::new(pq_session.clone()),
         scheduler,
         obj_id,
         file_bytes,

@@ -56,7 +56,7 @@ impl DuckDbFile {
     }
 
     /// Column `col`'s zones, one per non-empty `RowGroup` in plan order. `None` when a
-    /// `RowGroup`'s column metadata was never read (a deferred open) or is corrupt.
+    /// descriptor is absent. Registration cannot trigger descriptor parsing.
     pub(super) fn row_group_zones(&self, col: FieldId) -> Option<Vec<RowGroupZone>> {
         let column = self.table.columns.get(col.0)?;
         self.table
@@ -65,10 +65,7 @@ impl DuckDbFile {
             .enumerate()
             .filter(|(_, rg)| rg.tuple_count > 0)
             .map(|(rg_idx, rg)| {
-                let segments = self
-                    .table
-                    .load_column_segments(&self.meta_store, rg_idx, col.0)
-                    .ok()?;
+                let segments = self.table.cached_column_segments(rg_idx, col.0)?;
                 let has_deletes = rg.deleted_rows.is_some();
                 let data = segments.data.extract_stats_vec();
                 let validity = segments.validity.extract_stats_vec();

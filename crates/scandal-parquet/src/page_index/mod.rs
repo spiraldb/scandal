@@ -1,11 +1,12 @@
 //! Which page indexes a scan reads: the leaves whose `ColumnIndex` prunes pages and whose
 //! `OffsetIndex` lets morsels and reads start at page boundaries.
 
-use parquet::file::metadata::ParquetMetaData;
+use parquet::file::metadata::{ParquetMetaData, RowGroupMetaData};
 use scandal::compile::CompiledConjunct;
+use scandal::kernel::morsel::{PageCost, PageMorsels};
 use scandal::plan::{ColMask, FieldId};
 
-use crate::{ParquetPlanBuilder, ParquetSchemaMap};
+use crate::ParquetSchemaMap;
 
 mod read;
 
@@ -36,6 +37,8 @@ pub struct PageIndexScan<'a> {
     pub load_offset_index: bool,
     /// Row groups that survived pruning.
     pub surviving_row_groups: usize,
+    /// The same sizing policy used to cut the resulting live runs.
+    pub morsels: PageMorsels,
 }
 
 impl PageIndexLeaves {
@@ -47,6 +50,17 @@ impl PageIndexLeaves {
         metadata: &ParquetMetaData,
         schema_map: &ParquetSchemaMap,
         scan: PageIndexScan<'_>,
+    ) -> Option<Self> {
+        Self::for_groups(metadata, schema_map, scan, metadata.row_groups())
+    }
+
+    /// A deferred group prices optional cuts against its own chunks. The
+    /// full surviving group count still controls available parallelism.
+    pub(crate) fn for_groups(
+        metadata: &ParquetMetaData,
+        schema_map: &ParquetSchemaMap,
+        scan: PageIndexScan<'_>,
+        groups: &[RowGroupMetaData],
     ) -> Option<Self> {
         let unfiltered = scan.conjuncts.is_empty() && scan.extra_indexed_cols.is_empty();
         if scan.surviving_row_groups == 0 || (!scan.load_offset_index && unfiltered) {
@@ -75,33 +89,21 @@ impl PageIndexLeaves {
         if filter.is_empty() && offset.is_empty() {
             return None;
         }
-        if unfiltered && Self::row_groups_are_morsels(metadata, schema_map, &scan) {
-            return None;
+        if unfiltered {
+            let costs = groups.iter().map(|group| {
+                let mut cost = PageCost::new(u64::try_from(group.num_rows()).unwrap_or(0));
+                for column in offset.iter().filter_map(|&c| group.columns().get(c)) {
+                    cost.include(
+                        u64::try_from(column.uncompressed_size()).unwrap_or(0),
+                        u64::try_from(column.num_values()).unwrap_or(0),
+                    );
+                }
+                cost
+            });
+            if !scan.morsels.needs_offsets(scan.surviving_row_groups, costs) {
+                return None;
+            }
         }
         Some(Self { filter, offset })
-    }
-
-    /// Whether there are enough row groups, each small enough, that splitting them by page
-    /// buys no parallelism.
-    fn row_groups_are_morsels(
-        metadata: &ParquetMetaData,
-        schema_map: &ParquetSchemaMap,
-        scan: &PageIndexScan<'_>,
-    ) -> bool {
-        let workers = ParquetPlanBuilder::DEFAULT_EXPECTED_WORKERS;
-        if scan.surviving_row_groups < workers.clamp(16, 64) {
-            return false;
-        }
-        let all_cols;
-        let referenced = match scan.cols.indices() {
-            Some(ids) => ids,
-            None => {
-                all_cols = (0..metadata.file_metadata().schema_descr().num_columns())
-                    .map(FieldId)
-                    .collect::<Vec<_>>();
-                &all_cols
-            }
-        };
-        ParquetPlanBuilder::can_skip_offset_index(metadata, schema_map, referenced, workers, false)
     }
 }

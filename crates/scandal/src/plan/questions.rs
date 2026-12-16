@@ -233,7 +233,7 @@ impl Cardinality {
 }
 
 impl ColumnFacts {
-    /// Collect exact statistics during registration from already open metadata.
+    /// Prefer exact extrema at registration and preserve the strength of a fallback bound.
     #[must_use]
     pub fn of_node(node: &dyn LazyNode, field: FieldId) -> Self {
         Self::read(node, field, None).unwrap_or_default()
@@ -270,26 +270,38 @@ impl ColumnFacts {
         } else {
             Some(0)
         };
-        let bound = |upper| {
-            let scalar = if let Some(n) = limit {
-                let req = ValueBound::top_field(root, field, upper).ok()?;
-                node.value_bound_with_budget(&req, n)?
-            } else if upper {
-                ask(Max.bind(NumericalAggregateOpts::default()))?
-            } else {
-                ask(Min.bind(NumericalAggregateOpts::default()))?
+        let extrema = |exact: bool| {
+            let bound = |upper| {
+                let scalar = if exact {
+                    if upper {
+                        ask(Max.bind(NumericalAggregateOpts::default()))?
+                    } else {
+                        ask(Min.bind(NumericalAggregateOpts::default()))?
+                    }
+                } else {
+                    let req = ValueBound::top_field(root, field, upper).ok()?;
+                    match limit {
+                        Some(n) => node.value_bound_with_budget(&req, n)?,
+                        None => node.value_bound(&req)?,
+                    }
+                };
+                Self::coordinate(&dtype, &scalar)
             };
-            Self::coordinate(&dtype, &scalar)
-        };
-        let bounds = if Self::supports(&dtype) {
             bound(false).zip(bound(true)).filter(|(lo, hi)| lo <= hi)
+        };
+        let numeric = Self::supports(&dtype);
+        let exact = (numeric && limit.is_none())
+            .then(|| extrema(true))
+            .flatten();
+        let bounds = if numeric {
+            exact.or_else(|| extrema(false))
         } else {
             None
         };
         Some(Self {
             nulls,
             bounds,
-            exact_extrema: limit.is_none(),
+            exact_extrema: exact.is_some(),
         })
     }
 }

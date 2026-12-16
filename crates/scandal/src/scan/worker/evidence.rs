@@ -216,7 +216,7 @@ impl PathCandidate {
             self.dynamic.as_ref(),
             &execution.satisfaction_by_slot,
         )?;
-        let zones = sources.cost();
+        let zones = sources.cost(&binding.columns);
         Some(DeferredPath {
             c_idx,
             sources,

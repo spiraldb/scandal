@@ -1497,7 +1497,7 @@ fn duckdb_v152_s3_coalesced_open_and_lazy_row_groups_deferred_metadata() -> Vort
         all_meta_ids.len()
     );
 
-    // 2. Verify `DuckDbOpenOptions::lazy_row_groups()` (`defer_column_metadata = true` + `Plan::Lazy`):
+    // 2. Verify `DuckDbOpenOptions::lazy_row_groups()` (deferred fields):
     //    Disable coalescing (`None`) so each 16 KiB block read is counted individually!
     let lazy_sched = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
     let lazy_oid = lazy_sched.register(ObjectSpec::new(
@@ -1566,7 +1566,7 @@ fn duckdb_v152_s3_coalesced_open_and_lazy_row_groups_deferred_metadata() -> Vort
     assert_eq!(
         lazy_drv.object_gets(lazy_oid),
         gets_before_cnt,
-        "DuckDbLazyRowGroup::exact_summary(COUNT(*)) must issue 0 metadata/data GETs!"
+        "COUNT(*) over lazy row groups must issue 0 metadata/data GETs!"
     );
 
     // 2b. Narrow 1-column scan (`SELECT id WHERE id < 500`) expands `DuckDbLazyRowGroup`s ONLY for
@@ -1626,9 +1626,7 @@ fn duckdb_v152_s3_coalesced_open_and_lazy_row_groups_deferred_metadata() -> Vort
         let scope = io.scope();
         let mut session = scope.session();
         let mut cx = IoCx::new(&scope, &mut session);
-        let options = DuckDbOpenOptions::new()
-            .with_defer_column_metadata(true)
-            .with_small_file_single_get_limit(u64::MAX);
+        let options = DuckDbOpenOptions::new().with_small_file_single_get_limit(u64::MAX);
         let db = drive_async_with_driver(
             &io,
             driver.as_ref(),

@@ -6,8 +6,8 @@ use scandal::host::HostIoDriver;
 use scandal::operator::scan::{Scan, ScanOrder, ScanRequest, ScanWorkerProgress};
 use scandal::operator::{ComputeResult, ComputeWork};
 use scandal::plan::{
-    AggRequest, AggregateFnVTableExt, ColMask, FieldId, FieldPath, IoCx, NumericalAggregateOpts,
-    Plan, ZoneSelection, ZoneSource, bound,
+    AggRequest, AggregateFnVTableExt, ColMask, EvidenceCost, FieldId, FieldPath, IoCx,
+    NumericalAggregateOpts, ZoneSelection, ZoneSource, bound,
 };
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::fns::min::Min;
@@ -70,6 +70,16 @@ fn a_missing_metadata_block_leaves_resident_aggregate_siblings_intact() -> Vorte
     let source = Arc::new(
         DuckDbRowGroupEvidence::new(Arc::clone(&table), empty, 0).with_object_id(f.object),
     );
+    // The cold projected column cannot turn the cached predicate into
+    // optional I/O under a policy that permits only resident evidence.
+    assert_eq!(
+        source.zone_stat_cost_for(&ColMask::from_paths([FieldPath::from_name("id")])),
+        Some(EvidenceCost::InMemory)
+    );
+    assert!(matches!(
+        source.zone_stat_cost(),
+        Some(EvidenceCost::RequiresIo { .. })
+    ));
     let requests = [minimum("v")?, AggRequest::row_count(), id];
     let job = source
         .resident_aggregates(&requests, &live)
@@ -173,21 +183,21 @@ fn check_column_dispatch(case: ScanCase) -> VortexResult<()> {
     let bytes = image()?;
     let f = source(bytes.clone(), true, None);
     let db = DuckDbDatabase::from_bytes(f.object, &bytes)?;
-    let table = Arc::new(
-        db.catalog()
-            .table("t")
-            .ok_or_else(|| vortex_err!("missing t"))?
-            .clone(),
-    );
+    let mut single = db
+        .catalog()
+        .table("t")
+        .ok_or_else(|| vortex_err!("missing t"))?
+        .clone();
+    single.row_groups.truncate(1);
+    single.total_rows = single.row_groups[0].tuple_count;
+    let table = Arc::new(single);
     let plan = DuckDbPlanBuilder::new(
         f.object,
         Arc::clone(&table),
         Arc::clone(db.metadata_store()),
     )
-    .with_surviving_row_groups(vec![0])
     .with_lazy_row_groups(lazy)
     .build()?;
-    assert_eq!(matches!(plan.as_ref(), Plan::Lazy(_)), lazy);
     let request = match case {
         ScanCase::Lazy => build_request(plan.dtype(), None)?,
         ScanCase::Eager => ScanRequest::project_columns(

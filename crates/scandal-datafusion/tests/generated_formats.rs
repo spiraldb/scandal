@@ -260,7 +260,7 @@ fn direct(
 ) -> Result<Vec<RecordBatch>> {
     let session = default_scandal_session();
     let dtype = session.arrow().from_arrow_schema(&input(c)?.schema())?;
-    let adapter = format.file_format(&session, &ScandalTableConfig::new(), false)?;
+    let adapter = format.file_format(&session, &ScandalTableConfig::new())?;
     let io = Arc::new(IoScheduler::new(IoLimits::nvme(), None));
     let id = io.register(ObjectSpec::new(
         ObjectIdentity::named("generated"),

@@ -10,6 +10,8 @@ use std::sync::Arc;
 
 use scandal::format::FileFormat;
 use scandal_datafusion_adapter::provider::PartitionFile;
+#[cfg(feature = "duckdb")]
+use scandal_duckdb_format::DuckDbFormat;
 use scandal_parquet::ParquetFormat;
 use scandal_vortex::VortexFormat;
 use vortex_session::VortexSession;
@@ -54,33 +56,16 @@ impl ScandalFormat {
         }
     }
 
-    /// The format that opens and plans these files: decoding with `session`, and for files read
-    /// from object storage (`remote`) with the round trips that suits.
+    /// The format that opens and plans these files using the table session.
     pub fn file_format(
         self,
         session: &VortexSession,
         config: &ScandalTableConfig,
-        remote: bool,
     ) -> datafusion::common::Result<Arc<dyn FileFormat>> {
-        self.file_format_kept(session, config, remote, false)
-    }
-
-    /// [`Self::file_format`] for a table that keeps the files it opens across scans (`kept`),
-    /// which reads up front what its scans would otherwise read each time (Parquet's page
-    /// indexes).
-    fn file_format_kept(
-        self,
-        session: &VortexSession,
-        config: &ScandalTableConfig,
-        remote: bool,
-        kept: bool,
-    ) -> datafusion::common::Result<Arc<dyn FileFormat>> {
-        let _ = (config, remote);
+        let _ = config;
         Ok(match self {
             Self::Vortex => Arc::new(VortexFormat::new(session.clone())),
-            Self::Parquet => {
-                Arc::new(ParquetFormat::new(session.clone()).with_eager_page_indexes(kept))
-            }
+            Self::Parquet => Arc::new(ParquetFormat::new(session.clone())),
             #[cfg(feature = "duckdb")]
             Self::DuckDb => {
                 let table = config.duckdb_table.as_deref().ok_or_else(|| {
@@ -88,7 +73,7 @@ impl ScandalFormat {
                         "DuckDB tables need ScandalTableConfig::duckdb_table".to_string(),
                     )
                 })?;
-                Arc::new(duckdb::format(table, remote))
+                Arc::new(DuckDbFormat::table(table))
             }
         })
     }
@@ -138,27 +123,9 @@ impl TableFormat {
         &self,
         session: &VortexSession,
         config: &ScandalTableConfig,
-        remote: bool,
     ) -> datafusion::common::Result<Arc<dyn FileFormat>> {
         match self {
-            Self::Named(format) => format.file_format(session, config, remote),
-            Self::Custom(format) => Ok(Arc::clone(format)),
-        }
-    }
-
-    /// The format registration opens the table's files with: one that reads up front what
-    /// later scans need when `config` keeps the opened files ([`ScandalTableConfig::cache_metadata`]),
-    /// and [`Self::file_format`] otherwise, whose files each scan opens again.
-    pub(crate) fn registered_file_format(
-        &self,
-        session: &VortexSession,
-        config: &ScandalTableConfig,
-        remote: bool,
-    ) -> datafusion::common::Result<Arc<dyn FileFormat>> {
-        match self {
-            Self::Named(format) => {
-                format.file_format_kept(session, config, remote, config.cache_metadata)
-            }
+            Self::Named(format) => format.file_format(session, config),
             Self::Custom(format) => Ok(Arc::clone(format)),
         }
     }
@@ -218,7 +185,7 @@ impl ScandalPartition {
         let plain = |object, format: ScandalFormat| {
             Ok(PartitionFile::new(
                 object,
-                TableFormat::from(format).registered_file_format(session, config, true)?,
+                format.file_format(session, config)?,
             ))
         };
         match self {
@@ -229,7 +196,7 @@ impl ScandalPartition {
                 has_deletes: entry.has_deletes,
                 ..PartitionFile::new(
                     entry.file,
-                    Arc::new(duckdb::format(&entry.table_name, true)),
+                    Arc::new(DuckDbFormat::table(entry.table_name.as_str())),
                 )
             }),
             Self::Custom { file, format } => Ok(PartitionFile::new(file, format)),

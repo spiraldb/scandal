@@ -70,7 +70,7 @@ fn membership_keeps_original_delete_offsets_and_empty_vectors_do_no_extra_io() -
             assert!(trace.payload.is_empty());
         } else {
             assert_eq!(trace.payload, [67]);
-            trace.check_reads(&metadata, true)?;
+            trace.check_reads(&metadata, true, true)?;
             trace
                 .reads
                 .sort_unstable_by_key(|range| (range.start, range.end));

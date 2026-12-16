@@ -218,7 +218,12 @@ impl Trace {
         self.reads.iter().map(|r| r.end - r.start).sum()
     }
 
-    fn check_reads(&self, metadata: &ParquetMetaData, wait: bool) -> VortexResult<()> {
+    fn check_reads(
+        &self,
+        metadata: &ParquetMetaData,
+        wait: bool,
+        refine: bool,
+    ) -> VortexResult<()> {
         for (group, rg) in metadata.row_groups().iter().enumerate() {
             let key = rg.column(0);
             let bloom = u64::try_from(
@@ -237,7 +242,11 @@ impl Trace {
             let survives = !wait || group == 1;
             for index in [key.column_index_range(), key.offset_index_range()] {
                 let range = index.ok_or_else(|| vortex_err!("missing key page index"))?;
-                assert_eq!(self.touches(range), survives, "page index group {group}");
+                assert_eq!(
+                    self.touches(range),
+                    survives && refine,
+                    "page index group {group}"
+                );
             }
             let (start, size) = key.byte_range();
             assert_eq!(
@@ -348,7 +357,11 @@ fn trial(bytes: &Bytes, policy: EvidencePolicy, count: bool) -> VortexResult<Tra
         trace.bytes()
     );
     let wait = policy == EvidencePolicy::WaitForEvidence;
-    trace.check_reads(metadata, wait)?;
+    trace.check_reads(
+        metadata,
+        wait,
+        policy != EvidencePolicy::SkipOptionalEvidence,
+    )?;
     let expected = if count && wait {
         IndexProbeSnapshot {
             probes: 2,
@@ -411,7 +424,7 @@ fn adaptive_probe_prices_the_extra_round_trip_for_an_isolated_group() -> VortexR
         .start();
         let trace = Trace::drive(&scan, object, bytes.clone(), |_| {})?;
         assert!(trace.payload.is_empty());
-        trace.check_reads(&metadata, probe)?;
+        trace.check_reads(&metadata, probe, true)?;
     }
     Ok(())
 }
@@ -484,5 +497,44 @@ fn membership_arriving_during_page_index_io_revisits_the_selected_group() -> Vor
         assert!(!trace.touches(start..start + size), "read rejected group");
     }
     assert_eq!(trace.payload, [67]);
+    Ok(())
+}
+
+#[test]
+fn range_predicate_defers_indexes_until_execution_without_membership() -> VortexResult<()> {
+    let bytes = write_file()?;
+    let (scheduler, object, file) = cold_file(&bytes, ObjectLatencyProfile::in_memory())?;
+    let request = ScanRequest::project_columns(
+        file.dtype(),
+        Some(bound::gt(
+            bound::col("id", file.dtype().clone()),
+            bound::lit(PROBE),
+        )),
+        ColMask::from_indices(vec![FieldId(1)]),
+    )?;
+    let scope = scheduler.scope();
+    let mut session = scope.session();
+    let mut io = IoCx::new(&scope, &mut session);
+    let expansion = request.for_expansion(&ParquetSession::new());
+    let (plan, gets, transferred) =
+        run_sans_io(&scheduler, &bytes, file.plan_file(&expansion, &mut io))?;
+    eprintln!("range planning: {gets} reads, {transferred} bytes");
+    assert_eq!((gets, transferred), (0, 0));
+    let scan = Scan::open_with_scheduler(plan.plan, request, scheduler, ScanOrder::RowOrdered)?;
+    let trace = Trace::drive(&scan, object, bytes, |_| {})?;
+    let expected = (0..128)
+        .filter(|row| row % 64 >= 3 && *row != 67)
+        .collect::<Vec<_>>();
+    assert_eq!(trace.payload, expected);
+    for group in file.metadata().row_groups() {
+        assert!(
+            trace.touches(
+                group
+                    .column(0)
+                    .column_index_range()
+                    .ok_or_else(|| vortex_err!("missing column index"))?
+            )
+        );
+    }
     Ok(())
 }

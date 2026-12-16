@@ -18,6 +18,7 @@ use vortex_session::VortexSession;
 
 use scandal::compile::evidence::ZoneFacts;
 use scandal::compile::{CompiledConjunct, ZoneStats};
+use scandal::format::{ExpansionRequest, ResidentSelection};
 use scandal::plan::{
     ColMask, EvidenceCost, FieldId, FieldMaskOps, IndexEvidence, IoCx, MetadataRequest, RowSet,
     SecondaryIndex, ZoneBounds, ZoneSource,
@@ -177,28 +178,25 @@ impl ParquetZoneSource {
 
     /// Subtract only proven failures. All remaining rows keep the predicate.
     pub fn prune_pages_sync(&self, conjuncts: &[CompiledConjunct]) -> VortexResult<RowSet> {
-        let rows = self.rows();
-        let mut live = RowSet::from_range(0..rows);
+        Ok(self.select_pages(conjuncts, None)?.candidates)
+    }
+
+    pub(crate) fn select_pages(
+        &self,
+        conjuncts: &[CompiledConjunct],
+        request: Option<&ExpansionRequest>,
+    ) -> VortexResult<ResidentSelection> {
         let mut ctx = ExecutionCtx::new(self.session.clone());
-        for conjunct in conjuncts {
-            let Some(proof) = &conjunct.falsify_proof else {
-                continue;
-            };
-            if let Some(result) = proof.evaluate_resident(
-                rows,
-                |input| match self.page_facts(input)? {
-                    Some(facts) => Ok(Some(facts)),
-                    None => self.resident_zone_facts(Some(input)),
-                },
-                &mut ctx,
-            )? {
-                live = live.difference(&result.rows());
-                if live.is_empty() {
-                    break;
-                }
+        let resolve = |input: &BoundExpression| match self.page_facts(input)? {
+            Some(facts) => Ok(Some(facts)),
+            None => self.resident_zone_facts(Some(input)),
+        };
+        match request {
+            Some(request) => {
+                ResidentSelection::for_request(self.rows(), request, resolve, &mut ctx)
             }
+            None => ResidentSelection::evaluate(self.rows(), conjuncts, resolve, &mut ctx),
         }
-        Ok(live)
     }
 
     /// The page inherits the group decision for an unchanged predicate.

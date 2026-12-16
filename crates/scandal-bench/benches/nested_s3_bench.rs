@@ -343,9 +343,9 @@ async fn bench_scandal_parquet(
     iters: usize,
 ) -> BenchResult<BenchStat> {
     let os: Arc<dyn ObjectStore> = Arc::clone(store) as Arc<dyn ObjectStore>;
-    // Warmup Parquet footer + PageIndex once.
+    // Warm the Parquet footer once. Each scan requests its own page indexes.
     let node = open_warm(
-        &ParquetFormat::new(pq_session.clone()).with_eager_page_indexes(true),
+        &ParquetFormat::new(pq_session.clone()),
         &os,
         obj_path,
         file_len,

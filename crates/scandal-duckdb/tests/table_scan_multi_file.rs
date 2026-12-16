@@ -1384,8 +1384,7 @@ mod table_scan_unit_tests {
         });
         let file = rt
             .block_on(
-                vortex::file::OpenOptionsSessionExt::open_options(&session)
-                    .open_path(tmp.path()),
+                vortex::file::OpenOptionsSessionExt::open_options(&session).open_path(tmp.path()),
             )
             .unwrap();
         (tmp, file)
@@ -1502,15 +1501,13 @@ mod table_scan_unit_tests {
         ];
         let dtype = f0.dtype().clone();
         let projection = optimize_and_bind(root(), &dtype, &session).unwrap();
-        let request =
-            ScanRequest::new_with_session(None, Emit::Project(projection), &session).with_hints(
-                ScanHints {
-                    expected_workers: 4,
-                    ..ScanHints::default()
-                },
-            );
+        let request = ScanRequest::new_with_session(None, Emit::Project(projection), &session)
+            .with_hints(ScanHints {
+                expected_workers: 4,
+                ..ScanHints::default()
+            });
         let io = test_duckdb_io(4);
-        let format = ScandalFormat::Vortex.file_format(&[], false).unwrap();
+        let format = ScandalFormat::Vortex.file_format(&[]).unwrap();
 
         let registered: Vec<RegisteredObject> = paths
             .iter()

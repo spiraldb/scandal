@@ -64,8 +64,8 @@ impl Sources {
         self.zones.as_ref().map(|(_, bounds)| bounds)
     }
 
-    pub(super) fn cost(&self) -> Option<EvidenceCost> {
-        self.zones.as_ref()?.0.zone_stat_cost()
+    pub(super) fn cost(&self, columns: &crate::plan::ColMask) -> Option<EvidenceCost> {
+        self.zones.as_ref()?.0.zone_stat_cost_for(columns)
     }
 
     pub(super) fn batch(&self, share: bool) -> Option<ProofBatch<'_>> {

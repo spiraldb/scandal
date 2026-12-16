@@ -13,7 +13,10 @@ impl Plan {
     /// This says nothing about predicates, ordering or column identity.
     pub(crate) fn proves_all_rows_visible(&self) -> bool {
         match self {
-            Self::Selected { .. } | Self::Deleted { .. } | Self::Lazy(_) => false,
+            Self::Selected { .. } | Self::Deleted { .. } => false,
+            Self::Lazy(node) => {
+                node.proves_all_rows_visible() && node.row_domain().exact_rows().is_some()
+            }
             Self::Concat(PartitionSequence::OnDemand(source)) => source.proves_all_rows_visible(),
             Self::Zoned { data, .. } | Self::Indexed { data, .. } => data.proves_all_rows_visible(),
             Self::Concat(PartitionSequence::Stored(children)) => children.proves_all_rows_visible(),
