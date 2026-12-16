@@ -2,7 +2,7 @@
 
 ## Scandal versus native readers
 
-The [README](../../../README.md#benchmark-results) reports the geometric mean of per-query time ratios. [Warm samples](warm.csv) contains five timings in milliseconds for each side of all 124 comparisons. In the table below, each cell counts queries where Scandal took **longer** than the corresponding reader.
+This study records the earlier Xeon run. See the [current results](../../results.md) for the measurements used in the [README](../../../README.md#benchmark-results). The [archived samples](warm.csv) contain five timings in milliseconds for each side of all 124 comparisons. In the table below, each cell counts queries where Scandal took **longer** than the corresponding reader.
 
 | Suite | DataFusion Parquet | DataFusion Vortex | DuckDB Parquet | DuckDB Vortex |
 | --- | ---: | ---: | ---: | ---: |
