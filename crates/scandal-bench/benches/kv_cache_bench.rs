@@ -212,7 +212,7 @@ fn open_file_plan(
         match fut.as_mut().poll(&mut cx) {
             std::task::Poll::Ready(res) => break res?,
             std::task::Poll::Pending => {
-                let _ = driver.drive_sync(&sched, 64);
+                driver.drive_sync(&sched, 64)?;
             }
         }
     };
@@ -244,10 +244,10 @@ async fn run_scan_once(
     assert_eq!(obj_id, ObjectId(1));
     let drv = Arc::new(ObjectStoreDriver::new(dyn_store, None));
     drv.register_path(obj_id, obj_path.clone());
-    let pump = SharedIoPump::new(
+    let pump = SharedIoPump::try_new(
         Arc::clone(&sched),
         Arc::clone(&drv) as Arc<dyn scandal::host::HostIoDriver>,
-    );
+    )?;
 
     let mut builder = Scan::builder_with_scheduler(
         Arc::clone(plan),

@@ -82,7 +82,7 @@ impl IoScheduler {
         let session_id = route.id;
         // Batch consecutive submissions to the same stripe.
         if !submits.is_empty() {
-            let mut fetch_cnt = 0;
+            let mut subscribed = 0;
             let mut immediate_responses: SmallVec<[ImmediateResponse; 4]> = SmallVec::new();
 
             let mut pending = submits.drain();
@@ -129,7 +129,6 @@ impl IoScheduler {
                     });
                     for (req, destination) in run {
                         if req.intent.delivers_completion() && destination.live() {
-                            fetch_cnt += 1;
                             immediate_responses
                                 .push((destination.into_sink(route), Err(Arc::clone(&error))));
                         }
@@ -157,7 +156,6 @@ impl IoScheduler {
                             continue;
                         }
                         let is_fetch = req.intent.delivers_completion();
-                        fetch_cnt += usize::from(is_fetch);
                         let placement = req.placement();
                         if !is_fetch && !scope.fetch_policy.accepts_hints() {
                             continue;
@@ -183,15 +181,18 @@ impl IoScheduler {
                             },
                         };
                         let extent = self.fetch_extent(d_key, req.intent, &destination);
-                        let subscriber = |sink| FetchSubscriber {
-                            priority: seed_priority,
-                            extent,
-                            live: super::PendingFetchGuard::acquire(&self.pending_fetches),
-                            alignment: req_align,
-                            session_id,
-                            scope_id,
-                            retain: req.scope_retain(),
-                            sink,
+                        let mut subscriber = |sink| {
+                            subscribed += 1;
+                            FetchSubscriber {
+                                priority: seed_priority,
+                                extent,
+                                live: super::PendingFetchGuard::acquire(&self.pending_fetches),
+                                alignment: req_align,
+                                session_id,
+                                scope_id,
+                                retain: req.scope_retain(),
+                                sink,
+                            }
                         };
 
                         let StripeDemand {
@@ -338,6 +339,10 @@ impl IoScheduler {
                 }
             }
 
+            // Every published fetch now belongs either to a stripe subscriber
+            // or to this unlocked delivery list. Account for both before any
+            // immediate response can wake its consumer. Hints own neither.
+            let fetch_cnt = subscribed + immediate_responses.len();
             if fetch_cnt != 0 {
                 route
                     .flushed_fetches

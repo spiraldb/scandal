@@ -351,8 +351,12 @@ impl HostIoDriver for VortexReadAtDriver {
         }
     }
 
-    fn drive_sync(&self, _scheduler: &IoScheduler, _max_batch: usize) -> usize {
-        0
+    fn drive_sync(
+        &self,
+        _scheduler: &IoScheduler,
+        _max_batch: usize,
+    ) -> vortex_error::VortexResult<usize> {
+        Ok(0)
     }
 
     fn unregister_object(&self, id: ObjectId) {
@@ -558,8 +562,12 @@ impl HostIoDriver for SegmentSourceDriver {
         })
     }
 
-    fn drive_sync(&self, _scheduler: &IoScheduler, _max_batch: usize) -> usize {
-        0
+    fn drive_sync(
+        &self,
+        _scheduler: &IoScheduler,
+        _max_batch: usize,
+    ) -> vortex_error::VortexResult<usize> {
+        Ok(0)
     }
 
     fn unregister_object(&self, id: ObjectId) {

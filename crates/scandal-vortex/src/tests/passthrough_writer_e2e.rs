@@ -427,7 +427,9 @@ async fn read_with_scandal_vortex(
         if let Some(res) = step {
             break res?;
         }
-        driver.drive_sync(&scheduler, 64);
+        driver
+            .drive_sync(&scheduler, 64)
+            .expect("compatible scheduler");
     };
     drop(open_fut);
 
@@ -449,7 +451,9 @@ async fn read_with_scandal_vortex(
             ScanWorkerProgress::Batch(arr) => rows.extend(decode_compact_rows(&arr, &mut ctx)?),
             ScanWorkerProgress::Yield => {}
             ScanWorkerProgress::Blocked(_) => {
-                driver.drive_sync(&scheduler, 64);
+                driver
+                    .drive_sync(&scheduler, 64)
+                    .expect("compatible scheduler");
             }
             ScanWorkerProgress::Done => break,
         }
@@ -540,7 +544,9 @@ async fn run_four_sst_compaction_suite(session: &VortexSession) -> VortexResult<
                 if let Some(res) = step {
                     break res?;
                 }
-                mem_driver.drive_sync(&scheduler, 64);
+                mem_driver
+                    .drive_sync(&scheduler, 64)
+                    .expect("compatible scheduler");
             };
             merge_runs.push(vmr);
         }
@@ -840,7 +846,9 @@ async fn run_four_sst_compaction_suite(session: &VortexSession) -> VortexResult<
             if let Some(res) = step {
                 break res?;
             }
-            l2_drv.drive_sync(&l2_sched, 64);
+            l2_drv
+                .drive_sync(&l2_sched, 64)
+                .expect("compatible scheduler");
         };
         l2_merge_runs.push(vmr);
     }
@@ -943,7 +951,9 @@ async fn run_four_sst_compaction_suite(session: &VortexSession) -> VortexResult<
             if let Some(res) = step {
                 break res?;
             }
-            mem_driver.drive_sync(&scheduler, 64);
+            mem_driver
+                .drive_sync(&scheduler, 64)
+                .expect("compatible scheduler");
         };
         let payload = vmr
             .footer()

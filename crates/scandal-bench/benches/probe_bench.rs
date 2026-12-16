@@ -295,7 +295,7 @@ where
         if let Some(res) = step {
             return res;
         }
-        let n = driver.drive_async(scheduler, 128).await;
+        let n = driver.drive_async(scheduler, 128).await?;
         if n == 0 {
             tokio::task::yield_now().await;
         }
@@ -318,7 +318,7 @@ async fn drive_single_probe_wave(
             RandomProbeProgress::Batch(b) => return Ok(b),
             RandomProbeProgress::Yield => {}
             RandomProbeProgress::Blocked(_) => {
-                let n = driver.drive_async(&sched, 128).await;
+                let n = driver.drive_async(&sched, 128).await?;
                 if n == 0 {
                     tokio::task::yield_now().await;
                 }
@@ -794,7 +794,7 @@ async fn bench_full_scan_single_pass(
         if done.iter().all(|&d| d) {
             break;
         }
-        let n = driver.drive_async(&scheduler, 128).await;
+        let n = driver.drive_async(&scheduler, 128).await?;
         if n == 0 && !any_progress {
             tokio::task::yield_now().await;
         }
@@ -1212,7 +1212,7 @@ async fn bench_sorted_probe_mode(
                             break hs.pop().ok_or("missing Vortex zone meta handle")?;
                         }
                         ReadBatchStep::Blocked(_) => {
-                            driver.drive_async(&scheduler, 64).await;
+                            driver.drive_async(&scheduler, 64).await?;
                         }
                     }
                 };
@@ -1325,7 +1325,7 @@ async fn bench_sorted_probe_mode(
                         }
                         SortedProbeProgress::Blocked(waiter) => {
                             if sync_drv {
-                                let n = drv_w.drive_sync(&sched_w, 32);
+                                let n = drv_w.drive_sync(&sched_w, 32)?;
                                 if n > 0 {
                                     continue;
                                 }
@@ -1343,7 +1343,7 @@ async fn bench_sorted_probe_mode(
 
         if is_cloud {
             while !handles.iter().all(tokio::task::JoinHandle::is_finished) {
-                let n = driver.drive_async(&scheduler, 128).await;
+                let n = driver.drive_async(&scheduler, 128).await?;
                 if n == 0 {
                     tokio::task::yield_now().await;
                 }

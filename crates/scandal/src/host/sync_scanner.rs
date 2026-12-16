@@ -67,6 +67,7 @@ impl SyncArrayScanner {
         if scan.retains_accumulators() {
             vortex_bail!("Worker accumulators do not produce array batches");
         }
+        io_driver.validate_scheduler(scan.scheduler())?;
         if !io_driver.supports_blocking() {
             vortex_bail!("SyncArrayScanner requires a blocking I/O driver");
         }
@@ -164,7 +165,7 @@ impl SyncArrayScanner {
             if !self.io_driver.supports_blocking() {
                 vortex_bail!("I/O driver can no longer make blocking progress");
             }
-            let completed = self.io_driver.drive_sync(self.scan.scheduler(), 64);
+            let completed = self.io_driver.drive_sync(self.scan.scheduler(), 64)?;
             if completed > 0 || saw_yield {
                 continue;
             }

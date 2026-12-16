@@ -156,7 +156,7 @@ fn compare(delay: Duration) -> VortexResult<()> {
             let mut pending = std::pin::pin!(DuckDbFile::open(&spec, "t", &mut io));
             let mut cx = Context::from_waker(Waker::noop());
             assert!(pending.as_mut().poll(&mut cx).is_pending());
-            assert!(f.driver.drive_sync(&f.scheduler, 64) > 0);
+            assert!(f.driver.drive_sync(&f.scheduler, 64)? > 0);
             assert!(pending.as_mut().poll(&mut cx).is_pending());
             let mut seed = None;
             let mut required = None;

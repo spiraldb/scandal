@@ -213,7 +213,7 @@ impl ScandalDataSource {
                 (index, entry, object_id)
             })
             .collect::<Vec<_>>();
-        let io_poller = SharedIoPump::new(Arc::clone(&scheduler), io_driver);
+        let io_poller = SharedIoPump::try_new(Arc::clone(&scheduler), io_driver)?;
         if !scan_request.ordered && !request.emit().depends_on_row_idx() {
             let shared_decoded_cache = Arc::new(DecodedSegmentCache::new());
             let mut lazy_files = Vec::with_capacity(files.len());

@@ -593,7 +593,7 @@ async fn bench_sorted_probe_vortex(
                             }
                             let n = ObjectStoreDriver::new(Arc::clone(&store), None)
                                 .drive_async(&scheduler, 64)
-                                .await;
+                                .await?;
                             if n == 0 {
                                 wait_on_waiter(drv).await;
                             }
@@ -2662,7 +2662,7 @@ where
         }
         let n = ObjectStoreDriver::new(Arc::clone(store), None)
             .drive_async(scheduler, 64)
-            .await;
+            .await?;
         if n == 0 {
             wait_on_waiter(drv).await;
         }

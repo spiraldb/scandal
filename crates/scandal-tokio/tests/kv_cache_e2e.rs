@@ -1545,8 +1545,12 @@ mod kv_cache_e2e_suite {
             })
         }
 
-        fn drive_sync(&self, _scheduler: &IoScheduler, _max_batch: usize) -> usize {
-            0
+        fn drive_sync(
+            &self,
+            _scheduler: &IoScheduler,
+            _max_batch: usize,
+        ) -> vortex_error::VortexResult<usize> {
+            Ok(0)
         }
     }
 
@@ -1651,7 +1655,7 @@ mod kv_cache_e2e_suite {
             let obj1 = rt1.register_custom_object(
                 versioned_spec.clone(),
                 Arc::clone(&cloud_driver) as Arc<dyn HostIoDriver>,
-            );
+            )?;
             let (plan1, request1) = build_unidentified_single_col_plan(obj1, &expected_vals);
             let scan1 = rt1.open_scan(plan1, request1, ScanOrder::RowOrdered)?;
             let out1 = drive_runtime_scan_i64(&rt1, &scan1).await?;
@@ -1689,7 +1693,7 @@ mod kv_cache_e2e_suite {
         let obj2 = rt2.register_custom_object(
             versioned_spec.clone(),
             Arc::clone(&cloud_driver) as Arc<dyn HostIoDriver>,
-        );
+        )?;
         let (plan2, request2) = build_unidentified_single_col_plan(obj2, &expected_vals);
         let scan2 = rt2.open_scan(plan2, request2, ScanOrder::RowOrdered)?;
         let out2 = drive_runtime_scan_i64(&rt2, &scan2).await?;
@@ -1734,7 +1738,7 @@ mod kv_cache_e2e_suite {
         let obj3 = rt3.register_custom_object(
             spec_no_l1.clone(),
             Arc::clone(&pure_cloud) as Arc<dyn HostIoDriver>,
-        );
+        )?;
         let (plan3, request3) = build_unidentified_single_col_plan(obj3, &pure_vals);
         let scan3 = rt3.open_scan(plan3, request3, ScanOrder::RowOrdered)?;
         let out3 = drive_runtime_scan_i64(&rt3, &scan3).await?;
@@ -1748,7 +1752,7 @@ mod kv_cache_e2e_suite {
             .with_kv_cache(Arc::clone(&shared_kv))
             .build();
         let obj4 = rt4
-            .register_custom_object(spec_no_l1, Arc::clone(&pure_cloud) as Arc<dyn HostIoDriver>);
+            .register_custom_object(spec_no_l1, Arc::clone(&pure_cloud) as Arc<dyn HostIoDriver>)?;
         let (plan4, request4) = build_unidentified_single_col_plan(obj4, &pure_vals);
         let scan4 = rt4.open_scan(plan4, request4, ScanOrder::RowOrdered)?;
         let out4 = drive_runtime_scan_i64(&rt4, &scan4).await?;

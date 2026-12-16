@@ -2026,7 +2026,7 @@ async fn run_single_scandal_vortex(
             }
             let pumped = ObjectStoreDriver::new(Arc::clone(&store), None)
                 .drive_async(&scheduler, io_concurrency)
-                .await;
+                .await?;
             if pumped == 0 {
                 drv_waiter.wait().await;
             }

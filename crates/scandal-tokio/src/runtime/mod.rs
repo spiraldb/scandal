@@ -406,8 +406,8 @@ impl ScanRuntime {
         &self,
         spec: ObjectSpec,
         driver: Arc<dyn HostIoDriver>,
-    ) -> ObjectId {
-        self.register_custom_object_leased(spec, driver).into_raw()
+    ) -> VortexResult<ObjectId> {
+        Ok(self.register_custom_object_leased(spec, driver)?.into_raw())
     }
 
     /// Releases the persistent registration shared by all raw IDs for this object.
@@ -550,13 +550,16 @@ impl ScanRuntime {
         &self,
         spec: ObjectSpec,
         driver: Arc<dyn HostIoDriver>,
-    ) -> ObjectLease {
+    ) -> VortexResult<ObjectLease> {
+        // Rejected registration must not change an existing object's extent,
+        // latency profile or lease count, even temporarily.
+        self.io_router.validate_route(driver.as_ref())?;
         let known_size = spec.object_len_bytes;
         let default = ObjectLatencyProfile::infer_from_coalesce(spec.coalesce);
         let lease = self.register_leased(spec, known_size, default);
         self.io_router
-            .register_driver_with_size(lease.id, driver, known_size);
-        lease
+            .insert_route(lease.id, driver, known_size, true);
+        Ok(lease)
     }
 
     /// Returns the index weight removed. Live aliases keep their allocation grants.

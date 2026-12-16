@@ -626,7 +626,9 @@ fn custom_vortex_layout_lowerer_runs_through_scan_splitter_and_host_stream_dynam
         match splitter.step()? {
             SplitterProgress::Done(s) => break s,
             SplitterProgress::Blocked(_) => {
-                let _ = driver.drive_sync(&scheduler, 64);
+                let _ = driver
+                    .drive_sync(&scheduler, 64)
+                    .expect("compatible scheduler");
             }
         }
     };
@@ -658,7 +660,9 @@ fn custom_vortex_layout_lowerer_runs_through_scan_splitter_and_host_stream_dynam
             ScanOrder::RowOrdered,
         )?);
         let batches: Vec<vortex_array::ArrayRef> = rt.block_on(async {
-            let pump = SharedIoPump::new(Arc::clone(sp_scan.scheduler()), Arc::clone(&driver) as _);
+            let pump =
+                SharedIoPump::try_new(Arc::clone(sp_scan.scheduler()), Arc::clone(&driver) as _)
+                    .expect("compatible scheduler");
             let mut st = ScanArrayStream::try_new(sp_scan, pump)?;
             let mut out = Vec::new();
             while let Some(rb) = st.next().await {
@@ -725,7 +729,9 @@ fn custom_vortex_layout_lowerer_runs_through_scan_splitter_and_host_stream_dynam
     )?);
 
     let (dyn_rows, dyn_tel) = rt.block_on(async {
-        let pump = SharedIoPump::new(Arc::clone(dyn_scan.scheduler()), Arc::clone(&driver) as _);
+        let pump =
+            SharedIoPump::try_new(Arc::clone(dyn_scan.scheduler()), Arc::clone(&driver) as _)
+                .expect("compatible scheduler");
         let mut stream = ScanArrayStream::try_new(dyn_scan, pump)?;
         // Pull Batch #0 (`10_000..10_256`):
         let b0 = stream

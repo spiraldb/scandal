@@ -469,7 +469,7 @@ fn open_sync(
         match fut.as_mut().poll(&mut cx) {
             std::task::Poll::Ready(res) => return res.expect("open file"),
             std::task::Poll::Pending => {
-                let _ = driver.drive_sync(sched, 64);
+                let _ = driver.drive_sync(sched, 64).expect("compatible scheduler");
             }
         }
     }
@@ -921,8 +921,12 @@ struct MemBurnDriver {
 }
 
 impl HostIoDriver for MemBurnDriver {
-    fn drive_sync(&self, _scheduler: &IoScheduler, _max_reads: usize) -> usize {
-        0
+    fn drive_sync(
+        &self,
+        _scheduler: &IoScheduler,
+        _max_reads: usize,
+    ) -> vortex_error::VortexResult<usize> {
+        Ok(0)
     }
 
     fn execute_read<'a>(
@@ -967,7 +971,8 @@ fn run_cloud_suite(args: &CliArgs, records: &mut Vec<JsonRecord>) {
                 None,
             ));
             let scope = Arc::new(sched.scope());
-            let pump = SharedIoPump::new(Arc::clone(&sched), Arc::clone(&driver));
+            let pump = SharedIoPump::try_new(Arc::clone(&sched), Arc::clone(&driver))
+                .expect("compatible scheduler");
             let t0 = Instant::now();
             let mut handles = Vec::with_capacity(t);
             for tid in 0..t {

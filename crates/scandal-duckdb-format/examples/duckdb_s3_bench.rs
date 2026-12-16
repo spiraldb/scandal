@@ -199,8 +199,12 @@ impl HostIoDriver for SimS3Driver {
         })
     }
 
-    fn drive_sync(&self, _scheduler: &IoScheduler, _max_batch: usize) -> usize {
-        0
+    fn drive_sync(
+        &self,
+        _scheduler: &IoScheduler,
+        _max_batch: usize,
+    ) -> vortex_error::VortexResult<usize> {
+        Ok(0)
     }
 }
 
@@ -277,14 +281,14 @@ async fn drive_open_on_pump(
     .await
 }
 
-fn new_s3_harness(
-    raw_bytes: &Bytes,
-) -> (
+type S3Harness = (
     ObjectId,
     Arc<IoScheduler>,
     Arc<SimS3Driver>,
     Arc<SharedIoPump>,
-) {
+);
+
+fn new_s3_harness(raw_bytes: &Bytes) -> VortexResult<S3Harness> {
     let file_len = u64::try_from(raw_bytes.len()).unwrap_or(0);
     let scheduler = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
     let oid = scheduler.register(ObjectSpec::object_storage(
@@ -294,8 +298,8 @@ fn new_s3_harness(
     let driver = Arc::new(SimS3Driver::new(S3_TTFB, S3_BYTES_PER_SEC));
     driver.insert(oid, raw_bytes.clone());
     let io_drv: Arc<dyn HostIoDriver> = Arc::clone(&driver) as Arc<dyn HostIoDriver>;
-    let pump = SharedIoPump::new(Arc::clone(&scheduler), io_drv);
-    (oid, scheduler, driver, pump)
+    let pump = SharedIoPump::try_new(Arc::clone(&scheduler), io_drv)?;
+    Ok((oid, scheduler, driver, pump))
 }
 
 async fn run_aggregate_scan_s3(
@@ -528,7 +532,7 @@ async fn main() -> VortexResult<()> {
 
     // 1a. Sequential 2-RTT open (`speculative_tail_blocks = 0`)
     {
-        let (oid, sched, drv, pump) = new_s3_harness(&raw_bytes);
+        let (oid, sched, drv, pump) = new_s3_harness(&raw_bytes)?;
         let t0 = Instant::now();
         let _db = drive_open_on_pump(
             oid,
@@ -551,7 +555,7 @@ async fn main() -> VortexResult<()> {
 
     // 1b. Pipelined 1-RTT S3 open (`DuckDbOpenOptions::s3()`)
     let (s3_open_ms, s3_open_gets, s3_open_bytes) = {
-        let (oid, sched, drv, pump) = new_s3_harness(&raw_bytes);
+        let (oid, sched, drv, pump) = new_s3_harness(&raw_bytes)?;
         let t0 = Instant::now();
         let _db = drive_open_on_pump(oid, DuckDbOpenOptions::s3(), &sched, &pump).await?;
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -569,7 +573,7 @@ async fn main() -> VortexResult<()> {
 
     // 1c. Lazy RowGroups open (`DuckDbOpenOptions::s3_lazy_row_groups()`)
     {
-        let (oid, sched, drv, pump) = new_s3_harness(&raw_bytes);
+        let (oid, sched, drv, pump) = new_s3_harness(&raw_bytes)?;
         let t0 = Instant::now();
         let db =
             drive_open_on_pump(oid, DuckDbOpenOptions::s3_lazy_row_groups(), &sched, &pump).await?;
@@ -588,7 +592,7 @@ async fn main() -> VortexResult<()> {
 
     // 1d. Unopened `DuckDbLazyTable` (`COUNT(*)` summary in 0 S3 GETs!)
     {
-        let (oid, sched, drv, pump) = new_s3_harness(&raw_bytes);
+        let (oid, sched, drv, pump) = new_s3_harness(&raw_bytes)?;
         let t0 = Instant::now();
         let plan = DuckDbLazyTable::new(
             oid,
@@ -722,7 +726,7 @@ async fn main() -> VortexResult<()> {
     // Query 1: `Aggregates (COUNT(*), MIN(l_orderkey), MAX(l_orderkey))` -> 0 data-block S3 GETs!
     // =========================================================================
     {
-        let (oid, sched, drv, pump) = new_s3_harness(&raw_bytes);
+        let (oid, sched, drv, pump) = new_s3_harness(&raw_bytes)?;
         let t_cold = Instant::now();
         let db = drive_open_on_pump(oid, DuckDbOpenOptions::s3(), &sched, &pump).await?;
         let m_open = drv.metrics();
@@ -804,7 +808,7 @@ async fn main() -> VortexResult<()> {
     // Query 2: `Range (l_orderkey BETWEEN 100000 AND 120000)` -> RowGroup pruning + coalesced GET!
     // =========================================================================
     {
-        let (oid, sched, drv, pump) = new_s3_harness(&raw_bytes);
+        let (oid, sched, drv, pump) = new_s3_harness(&raw_bytes)?;
         let t_cold = Instant::now();
         let db =
             drive_open_on_pump(oid, DuckDbOpenOptions::s3_lazy_row_groups(), &sched, &pump).await?;
@@ -892,7 +896,7 @@ async fn main() -> VortexResult<()> {
     // Query 3: `Wide 2-col proj (SELECT l_orderkey, l_shipmode FROM lineitem)`
     // =========================================================================
     {
-        let (oid, sched, drv, pump) = new_s3_harness(&raw_bytes);
+        let (oid, sched, drv, pump) = new_s3_harness(&raw_bytes)?;
         let t_cold = Instant::now();
         let db = drive_open_on_pump(oid, DuckDbOpenOptions::s3(), &sched, &pump).await?;
         let m_open = drv.metrics();
@@ -971,7 +975,7 @@ async fn main() -> VortexResult<()> {
     // Query 4: `Q6 (1.9% 3-col filter + Two-Phase Late Materialization)`
     // =========================================================================
     {
-        let (oid, sched, drv, pump) = new_s3_harness(&raw_bytes);
+        let (oid, sched, drv, pump) = new_s3_harness(&raw_bytes)?;
         let t_cold = Instant::now();
         let db = drive_open_on_pump(oid, DuckDbOpenOptions::s3(), &sched, &pump).await?;
         let m_open = drv.metrics();
@@ -1070,7 +1074,7 @@ async fn main() -> VortexResult<()> {
     // Query 5: `Q1 (7-col full scan + GROUP BY l_returnflag, l_linestatus)`
     // =========================================================================
     {
-        let (oid, sched, drv, pump) = new_s3_harness(&raw_bytes);
+        let (oid, sched, drv, pump) = new_s3_harness(&raw_bytes)?;
         let t_cold = Instant::now();
         let db = drive_open_on_pump(oid, DuckDbOpenOptions::s3(), &sched, &pump).await?;
         let m_open = drv.metrics();

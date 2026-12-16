@@ -139,7 +139,7 @@ fn corrupt_catalog_waits_for_the_checksum_result() -> VortexResult<()> {
                 worker.complete(result)?;
             }
             Ok(ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_)) => {
-                let _ = f.driver.drive_sync(&f.scheduler, 1);
+                let _ = f.driver.drive_sync(&f.scheduler, 1)?;
             }
             Err(error) => {
                 assert!(checked, "corruption discovered on the driver: {error}");
@@ -242,7 +242,7 @@ fn check_column_dispatch(case: ScanCase) -> VortexResult<()> {
                 worker.complete(result)?;
             }
             ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => {
-                let _ = f.driver.drive_sync(&f.scheduler, 32);
+                let _ = f.driver.drive_sync(&f.scheduler, 32)?;
             }
             ScanWorkerProgress::Batch(batch) => rows += batch.len() as u64,
             ScanWorkerProgress::Done => {

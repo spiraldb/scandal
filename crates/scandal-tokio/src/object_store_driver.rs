@@ -362,13 +362,17 @@ impl HostIoDriver for ObjectStoreDriver {
         })
     }
 
-    fn drive_sync(&self, scheduler: &IoScheduler, max_batch: usize) -> usize {
+    fn drive_sync(
+        &self,
+        scheduler: &IoScheduler,
+        max_batch: usize,
+    ) -> vortex_error::VortexResult<usize> {
         let Some(handle) = &self.runtime else {
-            return 0;
+            return Ok(0);
         };
-        handle.block_on(
+        Ok(handle.block_on(
             scheduler.drive_reads(max_batch, |read| self.fetch_result(read, Some(scheduler))),
-        )
+        ))
     }
 
     fn unregister_object(&self, id: ObjectId) {

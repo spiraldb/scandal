@@ -85,7 +85,8 @@ impl TableIo {
         };
         Self::new(
             source,
-            SharedIoPump::new(scheduler, driver),
+            SharedIoPump::try_new(scheduler, driver)
+                .unwrap_or_else(|_| unreachable!("standalone driver")),
             destination,
             coalesce,
         )

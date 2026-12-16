@@ -398,7 +398,7 @@ mod tests {
                     values.extend_from_slice(v.as_slice::<i64>());
                 }
                 SortedProbeProgress::Blocked(_) => {
-                    driver.drive_sync(&scheduler, 64);
+                    driver.drive_sync(&scheduler, 64)?;
                 }
                 SortedProbeProgress::Yield => {}
                 SortedProbeProgress::NeedInput => vortex_bail!("keys already finished"),

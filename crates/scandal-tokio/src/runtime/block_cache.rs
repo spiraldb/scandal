@@ -62,7 +62,7 @@ impl<'a> BlockKeys<'a> {
 /// Both drivers make the same lookup, expansion and publication decisions.
 /// The async driver can additionally consult the persistent block cache.
 struct ReadThrough<'a> {
-    scheduler: &'a Weak<IoScheduler>,
+    scheduler: Option<&'a Weak<IoScheduler>>,
     request: &'a PhysicalRead,
     keys: BlockKeys<'a>,
     size: Option<u64>,
@@ -119,14 +119,15 @@ impl<'a> ReadThrough<'a> {
             .filter(|_| meta.is_async && keys.shared.is_some())
             .map(|(kv, _)| (kv.as_ref(), router.resolve_object_rtt_ns(request)));
         Self {
-            scheduler: &router.scheduler,
+            scheduler: router.scheduler.as_ref(),
             request,
             keys,
             // A routed registration can outlive or replace a driver.
             // Only a standalone router owns the route's size hint.
             size: router
                 .scheduler
-                .upgrade()
+                .as_ref()
+                .and_then(Weak::upgrade)
                 .map_or(meta.known_size, |io| io.object_len(request.object)),
             cache,
             kv,
@@ -344,7 +345,7 @@ impl<'a> ReadThrough<'a> {
         if self.size.is_none()
             && !self
                 .scheduler
-                .upgrade()
+                .and_then(Weak::upgrade)
                 .is_some_and(|io| io.confirm_cache_extent(self.request, &read))
         {
             return Ok(read);
@@ -395,7 +396,7 @@ impl RuntimeIoRouter {
         if meta.is_async {
             return None;
         }
-        let scheduler = self.scheduler.upgrade();
+        let scheduler = self.scheduler.as_ref().and_then(Weak::upgrade);
         let mut request = pr.clone();
         if let Some(extra) = plan.expand(scheduler.as_deref(), &mut request)
             && let Some(response) = drv.execute_read_sync(request)
@@ -423,7 +424,7 @@ impl RuntimeIoRouter {
             if plan.cache.is_none() && plan.kv.is_none() {
                 return drv.execute_read_with_scheduler(pr, scheduler).await;
             }
-            let local = self.scheduler.upgrade();
+            let local = self.scheduler.as_ref().and_then(Weak::upgrade);
             let scheduler = scheduler.or(local.as_deref());
             if let Some(hit) = plan.cached(scheduler).await {
                 return Ok(hit);

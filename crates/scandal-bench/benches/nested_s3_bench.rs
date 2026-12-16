@@ -236,10 +236,10 @@ async fn open_warm(
         tokio::runtime::Handle::try_current().ok(),
     ));
     drv.register_path(obj, obj_path.clone());
-    let pump = SharedIoPump::new(
+    let pump = SharedIoPump::try_new(
         Arc::clone(&sched),
         Arc::clone(&drv) as Arc<dyn scandal::host::HostIoDriver>,
-    );
+    )?;
     let node = {
         let scope = sched.scope();
         let mut io_sess = scope.session();
@@ -288,10 +288,10 @@ async fn bench_scandal_vortex(
             tokio::runtime::Handle::try_current().ok(),
         ));
         drv.register_path(obj_id, obj_path.clone());
-        let pump = SharedIoPump::new(
+        let pump = SharedIoPump::try_new(
             Arc::clone(&sched),
             Arc::clone(&drv) as Arc<dyn scandal::host::HostIoDriver>,
-        );
+        )?;
 
         let t0 = Instant::now();
         let plan = Arc::new(Plan::Lazy(Arc::clone(&node)));
@@ -369,10 +369,10 @@ async fn bench_scandal_parquet(
             tokio::runtime::Handle::try_current().ok(),
         ));
         drv.register_path(obj_id, obj_path.clone());
-        let pump = SharedIoPump::new(
+        let pump = SharedIoPump::try_new(
             Arc::clone(&sched),
             Arc::clone(&drv) as Arc<dyn scandal::host::HostIoDriver>,
-        );
+        )?;
 
         let t0 = Instant::now();
         let plan = Arc::new(Plan::Lazy(Arc::clone(&node)));

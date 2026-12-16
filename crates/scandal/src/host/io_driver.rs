@@ -9,8 +9,8 @@ use std::io;
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
 
 use bytes::Bytes;
 use futures::future::BoxFuture;
@@ -19,7 +19,7 @@ use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
 use vortex_array::buffer::BufferHandle;
 use vortex_buffer::{Alignment, ByteBuffer, ByteBufferMut};
-use vortex_error::{SharedVortexResult, vortex_err};
+use vortex_error::{SharedVortexResult, VortexResult, vortex_err};
 
 use crate::io::{
     ByteRead, IoScheduler, ObjectId, PhysicalRead, PhysicalReadId, PhysicalReadResult,
@@ -60,7 +60,27 @@ impl IoScheduler {
 }
 
 /// Host I/O execution adapter bridging `scandal`'s sans-IO [`IoScheduler`] to async or blocking storage.
-pub trait HostIoDriver: Send + Sync + fmt::Debug + 'static {
+pub trait HostIoDriver: Send + Sync + fmt::Debug + std::any::Any {
+    /// Object IDs are local to a scheduler. Standalone transports have no
+    /// owner. Wrappers around bound transports must forward this binding,
+    /// even after the owner expires.
+    fn scheduler_owner(&self) -> Option<&Weak<IoScheduler>> {
+        None
+    }
+
+    /// Check before issuing work. An expired binding never becomes standalone.
+    fn validate_scheduler(&self, scheduler: &IoScheduler) -> VortexResult<()> {
+        if let Some(owner) = self.scheduler_owner() {
+            let owner = owner
+                .upgrade()
+                .ok_or_else(|| vortex_err!("I/O driver scheduler expired"))?;
+            if !std::ptr::eq(owner.as_ref(), scheduler) {
+                return Err(vortex_err!("I/O driver belongs to a different scheduler"));
+            }
+        }
+        Ok(())
+    }
+
     /// Returns `true` when this driver satisfies reads synchronously on the calling thread in minimal
     /// CPU time (e.g. [`MemoryObjectDriver`] or [`LocalFileDriver`] `pread`), allowing `scandal_tokio::SharedIoPump`
     /// and `PartitionStream` to pump inline without async task hops.
@@ -81,6 +101,7 @@ pub trait HostIoDriver: Send + Sync + fmt::Debug + 'static {
         self.is_synchronous()
     }
 
+    /// The caller must validate the scheduler before popping reads.
     /// Executes a single popped [`PhysicalRead`] synchronously without boxing a future when supported
     /// (`None` leaves the request for asynchronous submission).
     fn execute_read_sync(
@@ -103,8 +124,13 @@ pub trait HostIoDriver: Send + Sync + fmt::Debug + 'static {
     fn execute_read_with_scheduler<'a>(
         &'a self,
         pr: PhysicalRead,
-        _scheduler: Option<&'a IoScheduler>,
+        scheduler: Option<&'a IoScheduler>,
     ) -> BoxFuture<'a, SharedVortexResult<PhysicalReadResult>> {
+        if let Some(scheduler) = scheduler
+            && let Err(error) = self.validate_scheduler(scheduler)
+        {
+            return Box::pin(async move { Err(Arc::new(error)) });
+        }
         self.execute_read(pr)
     }
 
@@ -126,8 +152,10 @@ pub trait HostIoDriver: Send + Sync + fmt::Debug + 'static {
     }
 
     /// Drains up to `max_batch` queued [`PhysicalRead`]s from `scheduler` and completes them synchronously.
-    /// Returns the number of physical reads completed.
-    fn drive_sync(&self, scheduler: &IoScheduler, max_batch: usize) -> usize {
+    /// Returns the number of physical reads completed. An incompatible
+    /// scheduler fails before issuance. Overrides must preserve this check.
+    fn drive_sync(&self, scheduler: &IoScheduler, max_batch: usize) -> VortexResult<usize> {
+        self.validate_scheduler(scheduler)?;
         let reads = scheduler.issue_reads(None, max_batch);
         let count = reads.len();
         for (read, ack) in reads {
@@ -138,22 +166,28 @@ pub trait HostIoDriver: Send + Sync + fmt::Debug + 'static {
             });
             ack.complete(result);
         }
-        count
+        Ok(count)
     }
 
     /// Releases any driver-internal file descriptor, path entry, or memory buffer associated with `id`.
     fn unregister_object(&self, _id: ObjectId) {}
 
     /// Drains up to `max_batch` queued [`PhysicalRead`]s from `scheduler` and completes them asynchronously.
-    /// Returns the number of physical reads completed.
+    /// Returns the number of physical reads completed. An incompatible
+    /// scheduler fails before issuance. Overrides must preserve this check.
     fn drive_async<'a>(
         &'a self,
         scheduler: &'a Arc<IoScheduler>,
         max_batch: usize,
-    ) -> BoxFuture<'a, usize> {
-        Box::pin(scheduler.drive_reads(max_batch, |read| {
-            self.execute_read_with_scheduler(read, Some(scheduler))
-        }))
+    ) -> BoxFuture<'a, VortexResult<usize>> {
+        Box::pin(async move {
+            self.validate_scheduler(scheduler)?;
+            Ok(scheduler
+                .drive_reads(max_batch, |read| {
+                    self.execute_read_with_scheduler(read, Some(scheduler))
+                })
+                .await)
+        })
     }
 }
 
@@ -166,12 +200,22 @@ struct ObjectCounter {
 /// Zero-copy in-memory [`HostIoDriver`] with per-object `gets` & `bytes` telemetry counters.
 #[derive(Debug, Default)]
 pub struct MemoryObjectDriver {
+    owner: Option<Weak<IoScheduler>>,
     objects: RwLock<FxHashMap<ObjectId, (Bytes, Arc<ObjectCounter>)>>,
     total_gets: AtomicUsize,
     total_bytes: AtomicU64,
 }
 
 impl MemoryObjectDriver {
+    /// Create an empty driver restricted to this scheduler's object IDs.
+    #[must_use]
+    pub fn for_scheduler(scheduler: &Arc<IoScheduler>) -> Self {
+        Self {
+            owner: Some(Arc::downgrade(scheduler)),
+            ..Self::default()
+        }
+    }
+
     /// Creates an empty `MemoryObjectDriver`.
     #[must_use]
     pub fn new() -> Self {
@@ -272,6 +316,10 @@ impl MemoryObjectDriver {
 }
 
 impl HostIoDriver for MemoryObjectDriver {
+    fn scheduler_owner(&self) -> Option<&Weak<IoScheduler>> {
+        self.owner.as_ref()
+    }
+
     fn is_synchronous(&self) -> bool {
         true
     }
@@ -295,7 +343,7 @@ impl HostIoDriver for MemoryObjectDriver {
         &'a self,
         scheduler: &'a Arc<IoScheduler>,
         max_batch: usize,
-    ) -> BoxFuture<'a, usize> {
+    ) -> BoxFuture<'a, VortexResult<usize>> {
         Box::pin(async move { self.drive_sync(scheduler, max_batch) })
     }
 
@@ -308,12 +356,22 @@ impl HostIoDriver for MemoryObjectDriver {
 /// bypassing `ObjectStore` async path parsing and `spawn_blocking` thread-pool hops.
 #[derive(Debug, Default)]
 pub struct LocalFileDriver {
+    owner: Option<Weak<IoScheduler>>,
     files: RwLock<FxHashMap<ObjectId, (Arc<File>, u64)>>,
     total_gets: AtomicUsize,
     total_bytes: AtomicU64,
 }
 
 impl LocalFileDriver {
+    /// Create an empty driver restricted to this scheduler's object IDs.
+    #[must_use]
+    pub fn for_scheduler(scheduler: &Arc<IoScheduler>) -> Self {
+        Self {
+            owner: Some(Arc::downgrade(scheduler)),
+            ..Self::default()
+        }
+    }
+
     /// Creates an empty `LocalFileDriver`.
     #[must_use]
     pub fn new() -> Self {
@@ -533,6 +591,10 @@ fn read_exact_positional_aligned(
 }
 
 impl HostIoDriver for LocalFileDriver {
+    fn scheduler_owner(&self) -> Option<&Weak<IoScheduler>> {
+        self.owner.as_ref()
+    }
+
     fn is_synchronous(&self) -> bool {
         true
     }
@@ -556,7 +618,7 @@ impl HostIoDriver for LocalFileDriver {
         &'a self,
         scheduler: &'a Arc<IoScheduler>,
         max_batch: usize,
-    ) -> BoxFuture<'a, usize> {
+    ) -> BoxFuture<'a, VortexResult<usize>> {
         Box::pin(async move { self.drive_sync(scheduler, max_batch) })
     }
 
@@ -572,8 +634,8 @@ mod tests {
     use std::io::Write;
     use std::path::PathBuf;
     use std::process;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Weak};
 
     use futures::future::{BoxFuture, pending};
     use std::task::{Context, Waker};
@@ -587,7 +649,6 @@ mod tests {
     };
 
     use super::{Bytes, HostIoDriver, LocalFileDriver, MemoryObjectDriver};
-    use std::sync::Weak;
 
     #[test]
     fn retired_memory_owners_can_observe_the_new_mapping() {
@@ -625,7 +686,11 @@ mod tests {
             Box::pin(pending())
         }
 
-        fn drive_sync(&self, _scheduler: &IoScheduler, _max_batch: usize) -> usize {
+        fn drive_sync(
+            &self,
+            _scheduler: &IoScheduler,
+            _max_batch: usize,
+        ) -> vortex_error::VortexResult<usize> {
             unreachable!()
         }
     }

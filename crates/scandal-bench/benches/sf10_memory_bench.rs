@@ -966,7 +966,7 @@ async fn run_direct_segment_budget_suite(
                     obj_ids.push(oid);
                 }
 
-                let pump = SharedIoPump::new(Arc::clone(&scheduler), driver);
+                let pump = SharedIoPump::try_new(Arc::clone(&scheduler), driver)?;
 
                 // `LineItemArrow` schema:
                 // `l_quantity`(4): Decimal128(15, 2), `l_extendedprice`(5): Decimal128(15, 2),

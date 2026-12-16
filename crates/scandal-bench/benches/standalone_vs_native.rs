@@ -696,7 +696,7 @@ async fn measure_scandal_vortex_median(
                 }
                 let pumped = ObjectStoreDriver::new(Arc::clone(&store), None)
                     .drive_async(&scheduler, io_concurrency)
-                    .await;
+                    .await?;
                 if pumped == 0 {
                     drv_waiter.wait().await;
                 }
@@ -1622,7 +1622,7 @@ async fn bench_scandal_vortex_filtered_or_agg(
                 }
                 let pumped = ObjectStoreDriver::new(Arc::clone(&store), None)
                     .drive_async(&scheduler, 64)
-                    .await;
+                    .await?;
                 if pumped == 0 {
                     drv_waiter.wait().await;
                 }

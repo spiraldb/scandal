@@ -206,7 +206,7 @@ mod tests {
         let mut read =
             std::pin::pin!(io.read_footer_tail(id, FooterLayout::SizeScaled, Some(900), None));
         assert!(read.as_mut().now_or_never().is_none());
-        assert_eq!(driver.drive_sync(&scheduler, 1), 1);
+        assert_eq!(driver.drive_sync(&scheduler, 1)?, 1);
         let result = read
             .now_or_never()
             .ok_or_else(|| vortex_err!("stalled range"))?;
