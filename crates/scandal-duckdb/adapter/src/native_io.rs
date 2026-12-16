@@ -101,6 +101,18 @@ pub fn read_with(
     object_len_bytes: impl FnOnce() -> VortexResult<u64>,
     read_into: impl FnOnce(&mut [u8], u64) -> VortexResult<()>,
 ) -> VortexResult<PhysicalReadResult> {
+    read_resolved(read, object_len_bytes, |offset, len, alignment| {
+        let mut buffer = BufferMut::<u8>::zeroed_aligned_in(len, alignment, session.allocator());
+        read_into(buffer.as_mut_slice(), offset)?;
+        Ok(buffer)
+    })
+}
+
+fn read_resolved(
+    read: ByteRead,
+    object_len_bytes: impl FnOnce() -> VortexResult<u64>,
+    read_at: impl FnOnce(u64, usize, Alignment) -> VortexResult<BufferMut<u8>>,
+) -> VortexResult<PhysicalReadResult> {
     let (offset, len, alignment, object_len_bytes) = match read {
         ByteRead::Range {
             byte_offset: offset,
@@ -119,9 +131,7 @@ pub fn read_with(
             )
         }
     };
-    let len = usize::try_from(len)?;
-    let mut buffer = BufferMut::<u8>::zeroed_aligned_in(len, alignment, session.allocator());
-    read_into(buffer.as_mut_slice(), offset)?;
+    let buffer = read_at(offset, usize::try_from(len)?, alignment)?;
     Ok(PhysicalReadResult::new(
         BufferHandle::new_host(buffer.freeze()),
         object_len_bytes,
