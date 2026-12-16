@@ -210,6 +210,8 @@ cargo test --manifest-path crates/scandal-duckdb/Cargo.toml
 
 ### Run benchmarks
 
+See the [flagship benchmarks and paired samples](docs/performance/flagships.md) for filtered counts, Top-N, metadata aggregates, string grouping and repeated point lookups.
+
 See [the v1 comparison](docs/V1.md#reproduce) for the build profile, worker sweep and storage controls. To run the local suites, generate both datasets with DataFusion first. DuckDB reads those same files.
 
 ```bash

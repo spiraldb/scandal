@@ -1,12 +1,12 @@
 //! Random point probes with and without the S3-FIFO cache and
 //! `SortedProbe` (`MatchMode::Include` vs `MatchMode::Exclude`) Scale Benchmarks (`6,000,000` rows):
 //!
-//! 1. **Suite 1 — `RandomProbe` Streaming Zipf(1.1) + Cold Scan-Pollution Waves (`NVMe` & `s3_30ms`)**:
+//! 1. **Suite 1 — `RandomProbe` Streaming Zipf(1.15) + Cold Scan-Pollution Waves (`NVMe` & `s3_30ms`)**:
 //!    - 10 streaming waves × `1,000` unsorted `_row_id`s over `6,000,000`-row `lineitem_sf1_orderkey`
-//!      (Vortex & Parquet, `733` blocks/pages of `8,192` rows, Waves 4 & 8 inject cold 1-hit scan bursts).
+//!      (Vortex & Parquet, `733` logical blocks of `8,192` rows, Waves 4 & 8 inject cold 1-hit scan bursts).
 //!    - Compares **`RandomProbe + S3FifoCache` (with `CacheTier::Pinned` Dict/Index tier)** vs
 //!      **`Uncached RandomProbe`** (`S3FifoCache(0, 0)`) vs **Full `Scan` (one pass extrapolated)**, asserting exact
-//!      row-by-row value parity and reporting p50/p99 warm wave latency, cache hit rate, GETs, and bytes!
+//!      row-by-row value parity and reporting p50 and maximum warm wave latency, cache hit rate, GETs, and bytes!
 //! 2. **Suite 3 — `SortedProbe` `MatchMode::Include` vs `MatchMode::Exclude` (`NVMe` & `s3_30ms`)**:
 //!    - `6,000,000`-row sorted `lineitem_sf1_orderkey` (Vortex & Parquet) at `0.01%`, `1.00%`, and `10.0%`
 //!      key selectivity (up to 8 range-sharded workers), asserting exact anti-join complement parity
@@ -33,7 +33,7 @@ use object_store::path::Path as ObjPath;
 use parquet::arrow::ArrowWriter;
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
-use scandal::format::{OrderedScanRequirement, ScanHints, ScanRequirements};
+use scandal::format::{FileFormat, OrderedScanRequirement, ScanHints, ScanRequirements};
 use scandal::host::{HostIoDriver, LocalFileDriver};
 use scandal::io::{
     CoalesceConfig, IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, ReadBatchStep,
@@ -342,15 +342,12 @@ fn percentile_ms(sorted: &[f64], pct: f64) -> f64 {
 }
 
 // ============================================================================
-// Suite 1: `RandomProbe` Streaming Zipf(1.1) + Cold Scan-Pollution Waves
+// Suite 1: `RandomProbe` Streaming Zipf(1.15) + Cold Scan-Pollution Waves
 // ============================================================================
 
-/// Synthesizes 10 streaming waves of `1,000` unsorted `_row_id`s:
-/// - Hot Zipf(1.35) concentrated over a 56-block working set (`~3.4 MiB` of projected pages,
-///   fitting inside the `4 MiB` `S3FifoCache` Main queue!).
-/// - Waves 4 & 8 inject a **cold 1-hit scan-pollution burst** (`400` lookups sweeping `160` cold
-///   blocks > `6 MiB` — exceeding cache size!) to prove `S3FifoCache`'s 10% Small queue absorbs
-///   one-hit bursts without evicting hot Main blocks or `CacheTier::Pinned` `DictValues`!
+/// Draw from 56 hot logical blocks with Zipf(1.15). Waves 4 and 8 replace
+/// 140 requests with one lookup per cold block. Physical page boundaries,
+/// compressed working sets and dictionary reuse depend on the format.
 fn build_suite1_waves() -> Vec<Vec<RowAddress>> {
     const NUM_WAVES: usize = 10;
     const WAVE_LEN: usize = 1_000;
@@ -368,8 +365,6 @@ fn build_suite1_waves() -> Vec<Vec<RowAddress>> {
 
     for w in 0..NUM_WAVES {
         let is_pollution_wave = w == 3 || w == 7;
-        // Waves 4 & 8 inject a 140-block (~8.4 MiB > 6 MiB cache!) cold 1-hit scan-pollution burst,
-        // while warm waves draw strictly from the 56-block Zipf(1.15) hot working set!
         let cold_count = if is_pollution_wave { 140 } else { 0 };
         let hot_count = WAVE_LEN - cold_count;
         let mut addrs = Vec::with_capacity(WAVE_LEN);
@@ -397,35 +392,18 @@ fn build_suite1_waves() -> Vec<Vec<RowAddress>> {
 
 #[derive(Clone, Debug)]
 struct RandomProbeMetrics {
+    open_ms: f64,
+    open_gets: u64,
+    open_bytes: u64,
+    warm_reads: u64,
+    warm_bytes: u64,
     total_ms: f64,
     warm_p50_ms: f64,
-    warm_p99_ms: f64,
+    warm_max_ms: f64,
     warm_hit_pct: f64,
     pinned_bytes: usize,
     gets: usize,
     bytes_mb: f64,
-}
-
-async fn open_vortex_probe_plan(
-    session: &VortexSession,
-    scheduler: &Arc<IoScheduler>,
-    driver: &dyn HostIoDriver,
-    obj_id: ObjectId,
-) -> VortexResult<Arc<Plan>> {
-    let scope = scheduler.scope();
-    let mut io_sess = scope.session();
-    let spec = registered_spec(scheduler, obj_id)?;
-    let format = VortexFormat::new(session.clone());
-    let fut = async {
-        let mut node_io = IoContext::new(&scope, &mut io_sess);
-        let hints = ScanHints {
-            target_morsel_rows: Some(BLOCK_ROWS),
-            ..ScanHints::default()
-        };
-        let (_, plan) = open_full(session, &format, &spec, hints, &mut node_io).await?;
-        Ok(plan)
-    };
-    drive_io_future(fut, scheduler, driver).await
 }
 
 /// The spec `obj_id` was registered with on `scheduler`.
@@ -435,7 +413,8 @@ fn registered_spec(scheduler: &IoScheduler, obj_id: ObjectId) -> VortexResult<Ob
         .ok_or_else(|| vortex_err!("object {obj_id:?} is not registered"))
 }
 
-async fn open_parquet_probe_plan(
+async fn open_probe_plan(
+    format: &dyn FileFormat,
     session: &VortexSession,
     scheduler: &Arc<IoScheduler>,
     driver: &dyn HostIoDriver,
@@ -445,24 +424,20 @@ async fn open_parquet_probe_plan(
     let scope = scheduler.scope();
     let mut io_sess = scope.session();
     let spec = registered_spec(scheduler, obj_id)?;
-    let format = ParquetFormat::new(session.clone());
     let fut = async {
         let mut node_io = IoContext::new(&scope, &mut io_sess);
         let (_, plan, _) = open_planned(
             session,
-            &format,
+            format,
             &spec,
             |dtype| {
-                Ok(
-                    ScanRequest::project_columns(dtype, None, proj_mask.clone())?.with_hints(
-                        ScanHints {
-                            // Exercise the pinned tier with actual dictionary plans. A
-                            // filter-free request otherwise lowers every field eagerly.
-                            dict_cols: vec![FieldOrdinal(1), FieldOrdinal(2)],
-                            ..ScanHints::default()
-                        },
-                    ),
-                )
+                let hints = ScanHints {
+                    random_access: true,
+                    // Exercise dictionary reads on low-cardinality fields.
+                    dict_cols: vec![FieldOrdinal(1), FieldOrdinal(2)],
+                    ..ScanHints::default()
+                };
+                Ok(ScanRequest::project_columns(dtype, None, proj_mask.clone())?.with_hints(hints))
             },
             &mut node_io,
         )
@@ -593,17 +568,33 @@ async fn bench_random_probe_mode(
             };
 
         // Pre-open file metadata once (steady-state table handle), then time the 10 streaming waves!
-        let plan = if is_vortex {
-            open_vortex_probe_plan(session, &scheduler, driver.as_ref(), obj_id).await?
+        let start = Instant::now();
+        let format: &dyn FileFormat = if is_vortex {
+            &VortexFormat::new(session.clone())
         } else {
-            open_parquet_probe_plan(session, &scheduler, driver.as_ref(), obj_id, &proj_mask)
-                .await?
+            &ParquetFormat::new(session.clone())
         };
-        if let Some(t) = s3_store {
-            t.reset_metrics();
-        }
-        let pre_gets = local_ref.as_ref().map_or(0, |lf| lf.total_gets());
-        let pre_bytes = local_ref.as_ref().map_or(0, |lf| lf.total_bytes());
+        let plan = open_probe_plan(
+            format,
+            session,
+            &scheduler,
+            driver.as_ref(),
+            obj_id,
+            &proj_mask,
+        )
+        .await?;
+        let open_ms = start.elapsed().as_secs_f64() * 1_000.0;
+        let physical_reads = || {
+            if let Some(store) = s3_store {
+                let m = store.metrics();
+                (m.gets, m.bytes)
+            } else {
+                local_ref
+                    .as_ref()
+                    .map_or((0, 0), |lf| (lf.total_gets() as u64, lf.total_bytes()))
+            }
+        };
+        let (open_gets, open_bytes) = physical_reads();
 
         let cache = if use_cache {
             // 6 MiB Data (Small + Main) + 2 MiB Pinned (DictValues/ZoneMaps) vs 44 MiB file
@@ -623,10 +614,12 @@ async fn bench_random_probe_mode(
 
         let t_total = Instant::now();
         let mut warm_wave_ms = Vec::with_capacity(waves.len().saturating_sub(1));
+        let (mut warm_reads, mut warm_bytes) = (0, 0);
         let mut warm_non_burst_hits = 0_u64;
         let mut warm_non_burst_misses = 0_u64;
 
         for (w_idx, addrs) in waves.iter().enumerate() {
+            let (reads_before, bytes_before) = physical_reads();
             let cs_before = cache.stats();
             let t_wave = Instant::now();
             probe.push_input(RandomProbeWave::from_row_ids(addrs.clone()))?;
@@ -639,6 +632,9 @@ async fn bench_random_probe_mode(
                 verify_probe_batch_parity(&pb, addrs, session)?;
             }
             if w_idx != 0 && !is_pollution_wave {
+                let (reads, bytes) = physical_reads();
+                warm_reads += reads - reads_before;
+                warm_bytes += bytes - bytes_before;
                 warm_wave_ms.push(w_ms);
                 warm_non_burst_hits += cs_after.hits.saturating_sub(cs_before.hits);
                 warm_non_burst_misses += cs_after.misses.saturating_sub(cs_before.misses);
@@ -655,23 +651,19 @@ async fn bench_random_probe_mode(
         } else {
             0.0
         };
-        let (gets, bytes) = if let Some(t) = s3_store {
-            let m = t.metrics();
-            (usize::try_from(m.gets).unwrap_or(usize::MAX), m.bytes)
-        } else if let Some(lf) = local_ref {
-            (
-                lf.total_gets().saturating_sub(pre_gets),
-                lf.total_bytes().saturating_sub(pre_bytes),
-            )
-        } else {
-            (0, 0)
-        };
-
+        let (reads, bytes) = physical_reads();
+        let gets = usize::try_from(reads - open_gets).unwrap_or(usize::MAX);
+        let bytes = bytes - open_bytes;
         if iter > 0 {
             samples.push(RandomProbeMetrics {
+                open_ms,
+                open_gets,
+                open_bytes,
+                warm_reads,
+                warm_bytes,
                 total_ms,
                 warm_p50_ms: percentile_ms(&warm_wave_ms, 0.50),
-                warm_p99_ms: percentile_ms(&warm_wave_ms, 0.99),
+                warm_max_ms: warm_wave_ms.last().copied().unwrap_or_default(),
                 warm_hit_pct,
                 pinned_bytes: cs.pinned_bytes,
                 gets,
@@ -841,7 +833,10 @@ async fn run_suite1_random_probe(
         "SUITE 1: RandomProbe Streaming Zipf(1.15) + Cold Scan-Pollution Waves (10 Waves × 1,000 Rows)"
     );
     println!(
-        "Dataset: 6,000,000-row lineitem_sf1_orderkey (733 × 8,192-row blocks; Cache = 6 MiB S3-FIFO + 2 MiB Pinned)"
+        "Warm latency and logical hit rate exclude waves 1, 4 and 8. Probe reads cover all ten waves after open. Full scan includes open."
+    );
+    println!(
+        "Dataset: 6,000,000-row lineitem_sf1_orderkey (733 logical blocks of up to 8,192 rows; Cache = 6 MiB S3-FIFO + 2 MiB Pinned)"
     );
     println!(
         "================================================================================================"
@@ -853,7 +848,7 @@ async fn run_suite1_random_probe(
         "Access Strategy",
         "10-Wave ms",
         "Warm p50",
-        "Warm p99",
+        "Warm max",
         "Warm Hit%",
         "GETs",
         "Read MiB"
@@ -905,6 +900,16 @@ async fn run_suite1_random_probe(
                 bench_full_scan_single_pass(is_vx, sess, fpath, throttled.as_ref(), opath, fsize)
                     .await?;
 
+            for (mode, metrics) in [("cached", &cached), ("uncached", &uncached)] {
+                eprintln!(
+                    "{fmt_name}/{store_lbl} {mode} plan open {:.2} ms, {} reads, {} bytes. Warm waves {} reads, {} bytes.",
+                    metrics.open_ms,
+                    metrics.open_gets,
+                    metrics.open_bytes,
+                    metrics.warm_reads,
+                    metrics.warm_bytes
+                );
+            }
             // Bail-early sanity assertion: S3FifoCache must achieve strong warm hit rate!
             if cached.warm_hit_pct < 55.0 {
                 return Err(format!(
@@ -926,7 +931,7 @@ async fn run_suite1_random_probe(
                 "Probe + S3Fifo + Pinned",
                 cached.total_ms,
                 cached.warm_p50_ms,
-                cached.warm_p99_ms,
+                cached.warm_max_ms,
                 cached.warm_hit_pct,
                 if is_cloud {
                     cached.gets.to_string()
@@ -942,7 +947,7 @@ async fn run_suite1_random_probe(
                 "Probe Uncached (0 MiB)",
                 uncached.total_ms,
                 uncached.warm_p50_ms,
-                uncached.warm_p99_ms,
+                uncached.warm_max_ms,
                 uncached.warm_hit_pct,
                 if is_cloud {
                     uncached.gets.to_string()
@@ -952,13 +957,13 @@ async fn run_suite1_random_probe(
                 uncached.bytes_mb
             );
             println!(
-                "{:<10} | {:<8} | {:<26} | {:>8.2}ms | {:>8.2}ms | {:>8.2}ms | {:>9} | {:>6} | {:>7.2}",
+                "{:<10} | {:<8} | {:<26} | {:>8.2}ms | {:>10} | {:>10} | {:>9} | {:>6} | {:>7.2}",
                 fmt_name,
                 store_lbl,
                 "Full scan ×10 (estimate)",
                 scan_1_ms * 10.0,
-                scan_1_ms,
-                scan_1_ms,
+                "—",
+                "—",
                 "—",
                 if is_cloud {
                     (scan_1_gets * 10).to_string()

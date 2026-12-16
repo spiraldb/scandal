@@ -23,13 +23,16 @@ impl ProbeCache {
     /// Default data and dictionary capacities shared by both probe drivers.
     #[must_use]
     pub fn for_scheduler(scheduler: &Arc<IoScheduler>) -> Self {
-        Self::for_block_size(scheduler, 32 << 20, 8 << 20, 256 << 10)
+        Self::new(scheduler, 32 << 20, 8 << 20)
     }
 
     /// Create a read cache with byte limits for data and structural inputs.
     #[must_use]
     pub fn new(scheduler: &Arc<IoScheduler>, data: usize, pinned: usize) -> Self {
-        Self::for_block_size(scheduler, data, pinned, 1)
+        // Keep the same physical read estimate when callers override the
+        // budgets. A one-byte estimate can shard a small cache so finely
+        // that even a single compressed page cannot be admitted.
+        Self::for_block_size(scheduler, data, pinned, 256 << 10)
     }
 
     /// Size the shards for a known physical read granularity.
