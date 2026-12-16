@@ -743,3 +743,85 @@ fn non_ascending_composite_key_schema_and_deleted_key_filtering() -> VortexResul
     assert_eq!(tenants.as_slice::<i64>(), &[51_230, 9_520]);
     Ok(())
 }
+
+/// A projected page can exceed the capacity of a single shard even when the
+/// probe's data budget easily holds it. Exercise the same address-only request
+/// as remote Top-K hydration, without filters that would also load indexes.
+#[test]
+fn repeated_remote_addresses_read_one_large_parquet_page_once() -> VortexResult<()> {
+    for dictionary in [false, true] {
+        check_repeated_page(dictionary)?;
+    }
+    Ok(())
+}
+
+fn check_repeated_page(dictionary: bool) -> VortexResult<()> {
+    const PAGE_ROWS: usize = 32_768;
+    let batch = RecordBatch::try_from_iter([(
+        "payload",
+        Arc::new(Int64Array::from_iter_values(0..(2 * PAGE_ROWS) as i64)) as ArrowArrayRef,
+    )])
+    .map_err(|e| vortex_err!("{e}"))?;
+    let props = WriterProperties::builder()
+        .set_dictionary_enabled(dictionary)
+        .set_compression(Compression::UNCOMPRESSED)
+        .set_data_page_row_count_limit(PAGE_ROWS)
+        .set_statistics_enabled(EnabledStatistics::Page)
+        .build();
+    let mut raw = Vec::new();
+    let mut writer = ArrowWriter::try_new(&mut raw, batch.schema(), Some(props))
+        .map_err(|e| vortex_err!("{e}"))?;
+    writer.write(&batch).map_err(|e| vortex_err!("{e}"))?;
+    writer.close().map_err(|e| vortex_err!("{e}"))?;
+    let bytes = Bytes::from(raw);
+    let scheduler = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
+    let object = scheduler.register(ObjectSpec::object_storage(
+        "payload.parquet",
+        Some(bytes.len() as u64),
+    ));
+    let session = ParquetSession::new();
+    let plan = open_plan(
+        &session,
+        &ParquetFormat::new(session.clone()),
+        &scheduler,
+        object,
+        &bytes,
+        ScanRequirements::default(),
+        ScanHints {
+            random_access: true,
+            ..ScanHints::default()
+        },
+    )?;
+    let mut objects = FxHashMap::default();
+    objects.insert(object, bytes);
+    let cache = ProbeCache::new(&scheduler, 6 << 20, 2 << 20);
+    let mut probe = RandomProbe::open_files_with_cache(
+        vec![plan],
+        ColumnSelection::all(),
+        None,
+        scheduler,
+        cache,
+    )?;
+    for (row, expected_reads) in [(17, 1), (18, 0)] {
+        probe.push_input(RandomProbeWave::from_global_row_ids([row]))?;
+        let (result, io) = drive_probe_wave(&mut probe, &objects)?;
+        assert_eq!(io.gets, expected_reads);
+        if expected_reads == 1 {
+            assert!(io.bytes > 192 << 10);
+            if !dictionary {
+                assert!(io.bytes < 2 * PAGE_ROWS as u64 * 8);
+            }
+        }
+        // Dictionary and page zero are separate logical targets, even
+        // when coalesced. Only the data page remains on the second lookup.
+        assert_eq!(probe.cache().stats().misses, if dictionary { 2 } else { 1 });
+        let mut ctx = session.create_execution_ctx();
+        let data = result.batch.execute::<StructArray>(&mut ctx)?;
+        let values = data
+            .unmasked_field(0)
+            .clone()
+            .execute::<PrimitiveArray>(&mut ctx)?;
+        assert_eq!(values.as_slice::<i64>(), &[row as i64]);
+    }
+    Ok(())
+}
