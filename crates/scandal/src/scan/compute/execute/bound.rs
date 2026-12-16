@@ -2,7 +2,7 @@ use super::super::{
     ComputeSnapshot, LiveInputs, MorselExecution, PlanPath, cache_remaining_filter_cols,
     decode_plan_at_plan_path, eval_conjunct_mask, subset_positional_mask,
 };
-use crate::plan::{FieldMask, FieldOrdinal, ReadBuffers, RowSet};
+use crate::plan::{DecodeContext, FieldMask, FieldOrdinal, Plan, ReadBuffers, RowSet};
 use crate::scan::planner::Selection;
 use crate::scan::planner::evaluation::{
     BoundFilterField, BoundFilterInputs, EvaluationScope, FilterRoot, ReadExtent,
@@ -211,6 +211,45 @@ impl BoundFilterInputs {
         } else {
             None
         };
+
+        if !is_partial
+            && filter_fields.len() == 1
+            && let BoundFilterField {
+                id,
+                plan: Plan::Leaf(leaf),
+                masks: child_masks,
+                ..
+            } = &filter_fields[0]
+            && child_masks.iter().any(FieldMask::matches_all)
+        {
+            let live = LiveInputs::new(
+                program,
+                decode_cols,
+                snapshot.residuals(&execution.satisfaction_by_slot),
+                Some(c_idx),
+                &execution.morsel.plan,
+            );
+            let slot = program.slot_for_field_ordinal(*id);
+            if !live.field(*id)
+                && execution
+                    .decode_cache
+                    .col_cache
+                    .get_or_materialize(slot, active_rows)?
+                    .is_none()
+            {
+                let mut decode_cx = DecodeContext::new(
+                    snapshot.bindings.canonical_slots,
+                    &mut execution.decode_cache.col_cache,
+                );
+                if let Some(res) =
+                    leaf.eval_filter(active_rows, &conjunct.eval, buffers, &mut decode_cx)
+                {
+                    let survived = res?;
+                    *active_rows = survived;
+                    return Ok(!active_rows.is_empty());
+                }
+            }
+        }
 
         let mut eval_cols: Vec<(FieldOrdinal, ArrayRef)> = Vec::with_capacity(filter_fields.len());
         let mut full_decoded_cols: Vec<(FieldOrdinal, ArrayRef)> = Vec::new();

@@ -20,6 +20,8 @@ mod domain;
 pub use dictionary::DictionaryCoverage;
 mod integer_sum;
 pub use integer_sum::{IntegerSum, SumWidth};
+mod leaf_filter;
+pub use leaf_filter::{LeafFilterPredicate, match_leaf_filter_predicate};
 mod format_compute;
 mod list;
 pub(crate) use format_compute::{FormatDispatch, FormatJob, FormatQueue, FormatReply};

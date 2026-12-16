@@ -159,6 +159,20 @@ pub trait LeafNode: Send + Sync + fmt::Debug + 'static {
     ) -> Option<VortexResult<RowSet>> {
         None
     }
+    /// Optional fused filter-during-decode returning surviving row ordinals within `rows`.
+    ///
+    /// Returns `None` when the leaf cannot evaluate `_predicate` directly (for example,
+    /// unsupported expression or encoding), in which case the caller falls back to
+    /// [`LeafNode::decode`] + expression evaluation.
+    fn eval_filter(
+        &self,
+        _rows: &RowSet,
+        _predicate: &BoundExpression,
+        _bufs: &ReadBuffers,
+        _cx: &mut DecodeContext<'_>,
+    ) -> Option<VortexResult<RowSet>> {
+        None
+    }
     /// Optional physical storage identity for KV caching (`None` disables KV cache on this leaf).
     fn cache_identity(&self) -> Option<crate::cache::PlanCacheIdentity> {
         None

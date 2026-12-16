@@ -329,6 +329,16 @@ impl LeafNode for ParquetColumnChunk {
         }
     }
 
+    fn eval_filter(
+        &self,
+        rows: &RowSet,
+        predicate: &scandal::plan::BoundExpression,
+        bufs: &ReadBuffers,
+        _cx: &mut DecodeContext<'_>,
+    ) -> Option<VortexResult<RowSet>> {
+        crate::pages::selective_filter::try_eval_filter_on_chunk(self, rows, predicate, bufs)
+    }
+
     fn decode(
         &self,
         rows: &RowSet,
