@@ -14,12 +14,10 @@ Running log of upstream Vortex API gaps, performance traps, and resolved frictio
 
 ## Open `vortex-expr` / `vortex-functions` / `vortex-dtype` Gaps (Slice 4)
 
-### 1. Missing `StatsRewriteRule::satisfy` on `Compare` (`Eq`, `NotEq`) and Prefix `Like`
-- **Problem**:
-  - `Compare` in `vortex-expr` implements `falsify` for all 6 operators and `satisfy` for `<`, `<=`, `>`, `>=` (plus `Between` and `And`/`Or`), **but** returns `None` from `satisfy` for `CompareOperator::Eq` and `CompareOperator::NotEq`.
-  - `Like` / `ILike` implements `falsify` for constant prefix patterns (`'abc%'`), **but** omits `satisfy` when exact `[min, max]` bounds lie strictly inside `[prefix, next_prefix)` with `null_count == 0`.
-- **Impact**: Zones where `min == max == lit && null_count == 0` (`Eq`) or `(max < lit || min > lit) && null_count == 0` (`NotEq`) cannot prove `ConjunctSatisfaction::All` via upstream `satisfy` alone (`scandal` currently supplements constant-zone `Eq`/`NotEq` in `compile/stats_expr.rs`).
-- **Proposed Upstream Fix**: Implement `StatsRewriteRule::satisfy` for `CompareOperator::Eq`, `CompareOperator::NotEq` (guarded against `NaN`), and constant-prefix `Like`.
+### 1. Prefix LIKE satisfaction
+Vortex supplies equality and inequality satisfaction, including null and NaN guards.
+Scandal still supplements prefix LIKE when exact bounds lie inside the prefix range
+and the column has no nulls. This rule could move upstream.
 
 ### 2. Float Stat Pruning Without `nan_count` (`vortex-expr`, `stats/rewrite/helpers.rs:177-200`)
 - **Problem**: `with_non_nan_guards` requires `nan_count` to be present before rewriting float comparisons against zone/page min-max statistics.

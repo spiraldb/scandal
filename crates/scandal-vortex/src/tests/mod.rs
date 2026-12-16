@@ -61,15 +61,18 @@ use scandal::budget::SegmentBudget;
 use scandal::io::{
     ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, PhysicalReadResult,
 };
+use scandal::kernel::RowSet;
 use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
 use scandal::plan::{
     AggRequest, ColumnSelection, CompareOperator, FieldOrdinal, FloatOrder, IoContext,
     NumericalAggregateOpts, Plan, ScalarCompareMode, bound,
 };
+use scandal::split::ResolvedDeleteSource;
 
 use crate::{
     DEFAULT_TRANSIENT_DECODED_BUDGET_BYTES, DecodedSegmentCache, DecodedZoneStatsCache,
-    VortexLayoutLowerer, VortexLowerCx, VortexLowererRegistry, VortexPlanBuilder, VortexZonePruner,
+    VortexFileNode, VortexLayoutLowerer, VortexLowerCx, VortexLowererRegistry, VortexPlanBuilder,
+    VortexZonePruner,
 };
 use scandal::operator::scan::ScanRequest;
 
@@ -856,7 +859,7 @@ fn file_pruner_attributes_satisfaction_only_on_live_rows() -> VortexResult<()> {
         )
         .bind(&root_dt)?;
         let request =
-            ScanRequest::project_columns(&root_dt, Some(disjoint), ColumnSelection::all())?;
+            ScanRequest::project_columns(&root_dt, Some(disjoint.clone()), ColumnSelection::all())?;
         let pruned = VortexZonePruner::prune_for_scan(
             vxf.footer(),
             request.for_expansion(&session).open_conjuncts(),
@@ -870,6 +873,54 @@ fn file_pruner_attributes_satisfaction_only_on_live_rows() -> VortexResult<()> {
         .expect("decoded zone tables require no I/O")?;
         assert_eq!(pruned.windows, vec![0..8_192, 16_384..24_576]);
         assert_eq!(pruned.rows, 16_384);
+
+        // Lower both runs through the same physical reader. Only the first
+        // is fully satisfied, so the final run still needs row evaluation.
+        let filter = bound::and(disjoint, lt(col("v"), lit(50_i32)).bind(&root_dt)?);
+        // One deletion belongs to the gap, one to the proven zone and
+        // one to an even (matching) row in the last zone.
+        let deleted = RowSet::from_indices(vec![4, 9_000, 16_392])?;
+        let request = ScanRequest::new(
+            Some(filter),
+            scandal::plan::Emit::scalar_aggregate(vec![AggRequest::row_count()]),
+        )
+        .with_deletes(Arc::new(ResolvedDeleteSource::new(deleted)));
+        let spec = ObjectSpec::new(
+            ObjectIdentity::unique("disjoint-count"),
+            16,
+            None,
+            Some(bytes.len() as u64),
+        );
+        let mut opening = Box::pin(VortexFileNode::open(&spec, session.clone(), &mut node_io));
+        let file = loop {
+            if let Some(file) = opening.as_mut().now_or_never() {
+                break file?;
+            }
+            assert_ne!(ObjectStoreIoPump::pump_in_memory(&scheduler, &bytes), 0);
+        };
+        drop(opening);
+        let scan = Scan::open_with_scheduler(
+            Arc::new(Plan::Lazy(Arc::new(file))),
+            request,
+            Arc::clone(&scheduler),
+            ScanOrder::RowOrdered,
+        )?;
+        let mut worker = scan.worker();
+        for _ in 0..512 {
+            match worker.step()? {
+                ScanWorkerProgress::Compute(work) => worker.complete(work.execute())?,
+                ScanWorkerProgress::Blocked(_) => {
+                    ObjectStoreIoPump::pump_in_memory(&scheduler, &bytes);
+                }
+                ScanWorkerProgress::Batch(_) => vortex_bail!("unexpected scalar count batch"),
+                ScanWorkerProgress::Yield => {}
+                ScanWorkerProgress::Done => break,
+            }
+        }
+        assert_eq!(
+            u64::try_from(&worker.finish_aggregates()?[0])?,
+            8_192 + 4_096 - 2
+        );
 
         // Two separate proofs on k reject complementary zones. Stop before
         // requesting v, even though the footer cannot reject either bound.

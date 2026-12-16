@@ -26,15 +26,13 @@ use vortex_array::scalar_fn::{ScalarFnId, ScalarFnVTable};
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_error::VortexResult;
 use vortex_expr::bound::{
-    and as bound_and, and_collect as bound_and_collect, compare_with_mode as bound_cmp_mode,
-    eq as bound_eq, gt_eq as bound_gt_eq, lit as bound_lit, lt as bound_lt,
-    or_collect as bound_or_collect,
+    and as bound_and, compare_with_mode as bound_cmp_mode, eq as bound_eq, gt_eq as bound_gt_eq,
+    lit as bound_lit, lt as bound_lt, or_collect as bound_or_collect,
 };
 use vortex_expr::stats::StatsSession;
 use vortex_expr::stats::bind::{StatBinder, bind_stats};
 use vortex_expr::stats::rewrite::helpers::{
-    NanCountProof, max as stat_max, min as stat_min, null_count as stat_null_count,
-    with_non_nan_guards,
+    max as stat_max, min as stat_min, null_count as stat_null_count,
 };
 use vortex_expr::stats::rewrite::{BoundExpressionPruneExt, StatsRewriteRule};
 use vortex_expr::stats::session::StatsSessionExt;
@@ -60,79 +58,6 @@ pub(crate) static PRUNE_SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
     EvidenceEvaluator::register_rules(&session);
     session
 });
-
-/// Satisfy rule for `CompareOperator::Eq` and `CompareOperator::NotEq`
-/// (upstream `compare_satisfy` handles `<`, `<=`, `>`, `>=` only).
-#[derive(Debug)]
-struct CompareEqNotEqSatisfyRule;
-
-impl StatsRewriteRule for CompareEqNotEqSatisfyRule {
-    fn scalar_fn_id(&self) -> ScalarFnId {
-        Compare.id()
-    }
-
-    fn satisfy(
-        &self,
-        expr: &BoundExpression,
-        session: &VortexSession,
-    ) -> VortexResult<Option<BoundExpression>> {
-        let options = expr.as_::<Compare>();
-        let lhs = expr.child(0);
-        let rhs = expr.child(1);
-        let cmp = |op, a, b| bound_cmp_mode(op, options.compare_mode(), a, b);
-
-        let value_predicate = match options.operator() {
-            CompareOperator::Eq => {
-                let Some((min_l, max_l)) = stat_min(lhs, session).zip(stat_max(lhs, session))
-                else {
-                    return Ok(None);
-                };
-                let Some((min_r, max_r)) = stat_min(rhs, session).zip(stat_max(rhs, session))
-                else {
-                    return Ok(None);
-                };
-                let mut checks = Vec::with_capacity(3);
-                if !lhs.is::<Literal>() {
-                    checks.push(cmp(CompareOperator::Eq, min_l.clone(), max_l));
-                }
-                if !rhs.is::<Literal>() {
-                    checks.push(cmp(CompareOperator::Eq, min_r.clone(), max_r));
-                }
-                checks.push(cmp(CompareOperator::Eq, min_l, min_r));
-                bound_and_collect(checks)
-            }
-            CompareOperator::NotEq => {
-                let left = stat_max(lhs, session)
-                    .zip(stat_min(rhs, session))
-                    .map(|(max_l, min_r)| cmp(CompareOperator::Lt, max_l, min_r));
-                let right = stat_min(lhs, session)
-                    .zip(stat_max(rhs, session))
-                    .map(|(min_l, max_r)| cmp(CompareOperator::Gt, min_l, max_r));
-                bound_or_collect(left.into_iter().chain(right))
-            }
-            CompareOperator::Lt
-            | CompareOperator::Lte
-            | CompareOperator::Gt
-            | CompareOperator::Gte => None,
-        };
-        let Some(value_predicate) = value_predicate else {
-            return Ok(None);
-        };
-
-        let mut null_checks = Vec::new();
-        for op in [lhs, rhs] {
-            if !op.is::<Literal>() {
-                let Some(nc) = stat_null_count(op, session) else {
-                    return Ok(None);
-                };
-                null_checks.push(bound_eq(nc, bound_lit(0_u64)));
-            }
-        }
-        let guarded = bound_and_collect(null_checks.into_iter().chain([value_predicate]))
-            .unwrap_or_else(|| bound_lit(false));
-        with_non_nan_guards::<NanCountProof>([lhs, rhs], guarded, session)
-    }
-}
 
 /// Sound IEEE-754 float falsification without requiring `NanCount` (`R6` Parquet):
 /// under `FloatOrder::Ieee754`, any `<`, `<=`, `>`, `>=`, `==` against a `NaN` row evaluates to
@@ -444,24 +369,23 @@ impl EvidenceEvaluator {
         &PRUNE_SESSION
     }
 
-    /// Registers Scandal's additional `StatsRewriteRule`s (`Eq`/`NotEq` satisfy, IEEE-754 float
-    /// falsify without `NanCount`, and `LIKE` prefix satisfy) onto `session`.
+    /// Install IEEE float falsification and prefix LIKE proofs once per session.
+    /// Vortex provides equality and inequality satisfaction, including null and NaN guards.
     pub fn register_rules(session: &VortexSession) {
-        let stats = session.stats();
-        stats.register_rewrite(CompareEqNotEqSatisfyRule);
-        stats.register_rewrite(Ieee754FloatFalsifyRule);
-        stats.register_rewrite(LikePrefixSatisfyRule);
+        use vortex_session::SessionExt;
+        let guard = session.get::<crate::session::ScanSession>();
+        guard.ensure_prune_rules_once(|| {
+            let stats = session.stats();
+            stats.register_rewrite(Ieee754FloatFalsifyRule);
+            stats.register_rewrite(LikePrefixSatisfyRule);
+        });
     }
 
-    /// Ensures Scan v3's additional `StatsRewriteRule`s (`CompareEqNotEqSatisfyRule`,
-    /// `Ieee754FloatFalsifyRule`, `LikePrefixSatisfyRule`) are registered once idempotently on
-    /// `session` so both extension rules (e.g. `vortex-spatial`) and Scan v3 rules participate in
-    /// the same `falsify`/`satisfy` rewrite pass without re-invalidating `rewrite_cache`.
+    /// Install proofs only when the caller configured statistics.
     pub fn ensure_rules_registered(session: &VortexSession) {
         use vortex_session::SessionExt;
         if session.get_opt::<StatsSession>().is_some() {
-            let guard = session.get::<crate::session::ScanSession>();
-            guard.ensure_prune_rules_once(|| Self::register_rules(session));
+            Self::register_rules(session);
         }
     }
 
@@ -481,7 +405,7 @@ impl EvidenceEvaluator {
     ) -> Option<BoundExpression> {
         use vortex_session::SessionExt;
         if session.get_opt::<StatsSession>().is_some() {
-            Self::ensure_rules_registered(session);
+            Self::register_rules(session);
             predicate.falsify(session).ok().flatten()
         } else {
             predicate.falsify(&PRUNE_SESSION).ok().flatten()
@@ -504,7 +428,7 @@ impl EvidenceEvaluator {
     ) -> Option<BoundExpression> {
         use vortex_session::SessionExt;
         if session.get_opt::<StatsSession>().is_some() {
-            Self::ensure_rules_registered(session);
+            Self::register_rules(session);
             predicate.satisfy(session).ok().flatten()
         } else {
             predicate.satisfy(&PRUNE_SESSION).ok().flatten()

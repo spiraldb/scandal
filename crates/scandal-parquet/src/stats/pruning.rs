@@ -1,6 +1,7 @@
 //! Footer pruning and sorted probe spans in group order.
 use parquet::file::metadata::ParquetMetaData;
 use rustc_hash::FxHashMap;
+#[cfg(feature = "probe")]
 use std::ops::Range;
 use std::sync::Arc;
 use vortex_array::VortexSessionExecute;
@@ -9,6 +10,7 @@ use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 
 use scandal::compile::CompiledConjunct;
+#[cfg(feature = "probe")]
 use scandal::compile::ZoneStats;
 use scandal::compile::evidence::ZoneFacts;
 use scandal::format::{ExpansionRequest, ResidentSelection};
@@ -18,53 +20,14 @@ use scandal::kernel::{ProbeKey, SortOrder, ZoneKeySpan};
 use scandal::operator::ordered::KeySpanRequest;
 #[cfg(feature = "probe")]
 use scandal::plan::FieldOrdinal;
-use scandal::plan::{BoundFieldExt, FieldPath, ZoneBounds, ZoneSource};
+use scandal::plan::{BoundFieldExt, ZoneBounds, ZoneSource};
 
 use super::{ParquetSchemaMap, ParquetStatsExtractor};
 
 pub(crate) struct FooterSelection {
     pub kept: Vec<usize>,
     pub selection: ResidentSelection,
-    groups: Vec<usize>,
-    ranges: Arc<[Range<u64>]>,
-    columns: FxHashMap<FieldPath, Arc<[Option<ZoneStats>]>>,
-}
-
-impl FooterSelection {
-    /// Only deferred consumers need a positive proof before their first
-    /// page read. Reuse the footer columns read for rejection.
-    pub fn proofs(
-        &self,
-        request: &ExpansionRequest,
-        session: &VortexSession,
-    ) -> VortexResult<Vec<(usize, Arc<dyn ZoneSource>)>> {
-        let rows = self.ranges.last().map_or(0, |r| r.end);
-        let partitions = self
-            .groups
-            .iter()
-            .copied()
-            .zip(self.ranges.iter().cloned())
-            .filter(|(_, range)| self.selection.candidates.contains(range.start));
-        ResidentSelection::partition_proofs(
-            rows,
-            partitions,
-            request,
-            |input| {
-                let Some(column) = input
-                    .pure_field_path()
-                    .and_then(|path| self.columns.get(&path))
-                else {
-                    return Ok(None);
-                };
-                Ok(Some(Arc::new(ZoneFacts::shared_column(
-                    ZoneBounds::Ragged(Arc::clone(&self.ranges)),
-                    input.clone(),
-                    Arc::clone(column),
-                )?)))
-            },
-            &mut session.create_execution_ctx(),
-        )
-    }
+    pub proofs: Vec<(usize, Arc<dyn ZoneSource>)>,
 }
 
 impl ParquetStatsExtractor {
@@ -138,18 +101,34 @@ impl ParquetStatsExtractor {
             Some(request) => ResidentSelection::for_request(rows, request, &mut resolve, &mut ctx),
             None => ResidentSelection::evaluate(rows, conjuncts, &mut resolve, &mut ctx),
         }?;
-        let kept = groups
+        let partitions = groups
             .iter()
             .copied()
-            .zip(ranges.iter())
-            .filter_map(|(id, range)| selection.candidates.contains(range.start).then_some(id))
-            .collect();
+            .zip(ranges.iter().cloned())
+            .filter(|(_, range)| selection.candidates.contains(range.start));
+        // Reuse the footer column resolver in both directions. A disjunction
+        // may have a sufficient condition but no usable rejection proof.
+        let proofs = if let Some(request) = request
+            && !request.needs_runtime_zones()
+            && request
+                .static_conjuncts()
+                .any(|c| c.satisfy_proof.is_some())
+        {
+            ResidentSelection::partition_proofs(
+                rows,
+                partitions.clone(),
+                request,
+                resolve,
+                &mut ctx,
+            )?
+        } else {
+            Vec::new()
+        };
+        let kept = partitions.map(|(id, _)| id).collect();
         Ok(FooterSelection {
             kept,
             selection,
-            groups,
-            ranges,
-            columns,
+            proofs,
         })
     }
 

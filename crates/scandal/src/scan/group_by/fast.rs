@@ -4,6 +4,8 @@
 use super::sums::SlotSum;
 use super::*;
 use crate::plan::{IntegerSum, SumWidth};
+use std::cmp::Ordering;
+use vortex_array::arrays::VarBinViewArray;
 use vortex_array::dtype::NativePType;
 use vortex_mask::Mask;
 
@@ -21,6 +23,7 @@ pub(super) enum FastAggKind {
     CountExpr,
     NullCount,
     Integer(IntegerOp),
+    ByteExtremum(Ordering),
     Sum(SlotSum),
     MinF64 { skip_nans: bool },
     MaxF64 { skip_nans: bool },
@@ -47,6 +50,7 @@ impl FastAggKind {
         }
         if let Some(opts) = req.func().as_opt::<Min>() {
             return match input_dtype {
+                DType::Utf8(_) | DType::Binary(_) => Some(Self::ByteExtremum(Ordering::Less)),
                 DType::Primitive(p, _) if p.is_int() => Some(Self::Integer(IntegerOp::Min)),
                 DType::Primitive(PType::F32 | PType::F64, _) => Some(Self::MinF64 {
                     skip_nans: opts.skip_nans,
@@ -56,6 +60,7 @@ impl FastAggKind {
         }
         if let Some(opts) = req.func().as_opt::<Max>() {
             return match input_dtype {
+                DType::Utf8(_) | DType::Binary(_) => Some(Self::ByteExtremum(Ordering::Greater)),
                 DType::Primitive(p, _) if p.is_int() => Some(Self::Integer(IntegerOp::Max)),
                 DType::Primitive(PType::F32 | PType::F64, _) => Some(Self::MaxF64 {
                     skip_nans: opts.skip_nans,
@@ -140,6 +145,31 @@ impl Slots<'_> {
                 }
                 let vals: Vec<u64> = active_slots.iter().map(|&s| counts[s]).collect();
                 Ok(PrimitiveArray::from_iter(vals).into_array())
+            }
+            FastAggKind::ByteExtremum(order) => {
+                let input = input_arr
+                    .ok_or_else(|| vortex_err!("missing byte string aggregate input"))?
+                    .execute::<VarBinViewArray>(ctx)?;
+                let valid = input.validity()?.execute_mask(input.len(), ctx)?;
+                let views = input.resolved_views();
+                let mut winners = vec![input.len(); num_slots];
+                for (row, &slot) in row_slots.iter().enumerate() {
+                    if !valid.value(row) {
+                        continue;
+                    }
+                    let winner = &mut winners[slot as usize];
+                    if *winner == input.len()
+                        || views.bytes(row).cmp(views.bytes(*winner)) == *order
+                    {
+                        *winner = row;
+                    }
+                }
+                // Copy only the winners so partials don't retain the input buffers.
+                let values = active_slots.iter().map(|&slot| {
+                    let row = winners[slot];
+                    (row != input.len()).then(|| views.bytes(row))
+                });
+                Ok(VarBinViewArray::from_iter(values, out_dt.clone()).into_array())
             }
             FastAggKind::Sum(sum) => {
                 let prim = input_arr

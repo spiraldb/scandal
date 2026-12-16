@@ -420,10 +420,14 @@ impl<'a> ScanRun<'a> {
                     got.extend_from_slice(
                         arr.execute::<PrimitiveArray>(&mut ctx)?.as_slice::<i64>(),
                     );
-                    // One ordered worker. The already returned window keeps
-                    // its original bound, later windows must see the update.
-                    if !ranked && case == Case::Tighten && got.len() as u64 == windows[0] {
-                        limit.store(33_001, Ordering::Relaxed);
+                    // The highest ranked zone crosses two data chunks. Tighten
+                    // only after its last matching row has been emitted.
+                    if case == Case::Tighten {
+                        if ranked && got.last() == Some(&39_999) {
+                            limit.store(16_385, Ordering::Relaxed);
+                        } else if !ranked && got.len() as u64 == windows[0] {
+                            limit.store(33_001, Ordering::Relaxed);
+                        }
                     }
                 }
                 ScanWorkerProgress::Done => break,
@@ -460,7 +464,8 @@ impl<'a> ScanRun<'a> {
                 match case {
                     Case::Cross => b(i) < i,
                     Case::Sparse => sparse.contains(&row),
-                    Case::Tighten => ranked || row < rows.start + windows[0] || i < 33_001,
+                    Case::Tighten if ranked => !(16_385..32_768).contains(&i),
+                    Case::Tighten => row < rows.start + windows[0] || i < 33_001,
                     _ => i >= 21_017 && b(i) >= 9_001,
                 }
             })
