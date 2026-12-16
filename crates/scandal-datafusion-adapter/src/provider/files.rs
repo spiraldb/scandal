@@ -171,7 +171,7 @@ impl ScandalTableProvider {
     }
 
     /// Open each object through the shared pump. Readers that opt into
-    /// [`FileFormat::opening_tail_bytes`] can discover a missing size or revision
+    /// [`FileFormat::footer_layout`] can discover a missing size or revision
     /// from the footer GET. Other readers resolve missing metadata with HEAD.
     pub async fn try_from_object_store(
         format: Arc<dyn FileFormat>,

@@ -33,7 +33,7 @@ pub struct DuckDbFormat {
 }
 
 impl DuckDbFormat {
-    /// Reads table `name` (`"table"` or `"schema.table"`) by following catalog pointers only.
+    /// Reads table `name` (`"table"` or `"schema.table"`) from its catalog. Scandal can overlap bounded directory reads with the pointer walk.
     #[must_use]
     pub fn table(name: impl Into<Arc<str>>) -> Self {
         Self { table: name.into() }

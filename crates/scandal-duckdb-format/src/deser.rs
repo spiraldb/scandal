@@ -90,6 +90,7 @@ impl DataBlockPointer {
 enum Retention {
     #[default]
     Reusable,
+    Image(Bytes),
     Execution,
     // Deferred reads can populate a shared descriptor cache, but their
     // backing bytes die with this one evidence or expansion operation.
@@ -141,8 +142,20 @@ impl MetadataBlockStore {
         }
     }
 
+    pub(crate) fn retain_image(&mut self, bytes: Bytes) {
+        self.retention = Retention::Image(bytes);
+    }
+
+    pub(crate) fn image(&self) -> Option<&Bytes> {
+        match &self.retention {
+            Retention::Image(bytes) => Some(bytes),
+            Retention::Operation(base) => base.image(),
+            _ => None,
+        }
+    }
+
     pub(crate) fn reusable(&self) -> bool {
-        matches!(self.retention, Retention::Reusable)
+        matches!(self.retention, Retention::Reusable | Retention::Image(_))
     }
 
     pub(crate) fn operation(self: &Arc<Self>) -> Self {
@@ -202,6 +215,13 @@ impl MetadataBlockStore {
             drop(guard);
             return match &self.retention {
                 Retention::Operation(base) => base.sub_block(ptr),
+                Retention::Image(bytes) => {
+                    let header = self
+                        .header()
+                        .ok_or_else(|| vortex_err!("missing image header"))?;
+                    crate::metadata::Block::new(header, bid)?.load(self, bytes)?;
+                    self.sub_block(ptr)
+                }
                 _ => Err(MetaReadError::NeedBlock(bid)),
             };
         };
@@ -219,6 +239,11 @@ impl MetadataBlockStore {
     /// Check at most one container's worth of links without parsing descriptors.
     /// A stream may span several sub-blocks of an already resident block.
     pub(crate) fn is_resident_chain(&self, mut ptr: MetaBlockPointer) -> bool {
+        // A whole image never incurs metadata I/O. Verification belongs to
+        // the consumer of the descriptor, not cost estimation.
+        if self.image().is_some() {
+            return true;
+        }
         for _ in 0..METADATA_BLOCK_COUNT {
             let Ok(sub) = self.sub_block(ptr) else {
                 return false;

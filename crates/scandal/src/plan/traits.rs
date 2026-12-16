@@ -1,5 +1,8 @@
 //! The 6 plain dyn-compatible plug-in traits and plan-facing descriptor types.
 
+mod opening;
+pub use opening::{BlockLookahead, OpeningBlocks};
+
 use crate::io::read_batch::{PlacedBuffer, TaskInputs};
 use std::fmt;
 use std::ops::Range;
@@ -797,7 +800,7 @@ impl<'a> IoCx<'a> {
     }
 
     /// Consume the host-supplied suffix once, only for its matching binding.
-    pub fn take_opening_tail(&mut self, id: ObjectId) -> Option<ByteBuffer> {
+    pub(crate) fn take_opening_tail(&mut self, id: ObjectId) -> Option<ByteBuffer> {
         self.opening_tail
             .take_if(|tail| tail.0 == id)
             .map(|tail| tail.1)

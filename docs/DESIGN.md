@@ -112,14 +112,34 @@ and `meta.size`. Leave the discovery registration and its cache keys
 unchanged. Without validators the snapshot still needs stable bytes.
 
 DataFusion uses this flow for eager Parquet and Vortex registration when
-a size or revision is missing. The format chooses an opening size through
-`FileFormat::opening_tail_bytes`. Scandal's `IoCx::read_opening_tail` issues
+a size or revision is missing. The format declares its footer layout through
+`FileFormat::footer_layout`. Scandal sizes the first read for discovery and
+direct opens using the same policy. `IoCx::read_opening_tail` issues
 a suffix through the scheduler, and the host pump records the returned
 metadata on the isolated route. The probe bypasses the block caches.
 The new binding receives the acknowledged bytes once, with their original
 memory charge. Larger footers and additional indexes can require follow-up
 reads under the final identity. Formats without this capability retain the
 HEAD fallback. Lazy tables still defer discovery.
+
+A supplied extent and the extent learned from a range response must agree
+before the decoder can use the bytes as the end of a file. This includes
+prefix extensions and explicitly sized reads. A revision conflict remains
+terminal across coalescing, shared delivery and format batch claims.
+
+For a header followed by fixed-size blocks, the format describes the
+geometry and any directory pointers. Scandal can read a complete small
+image or start with the header. The opening owns one allowance for the
+tail and all later directory offers. A hint within the allowance can
+initiate a transfer alongside required work. Additional ranges can share
+that transfer. They cannot start another. Scandal reserves room for the
+next required pointer under both the object and scheduler limits.
+
+A named DuckDB table follows the catalog even if a registry block is
+late or unavailable. Only resident registry inputs can add further offers.
+A whole image provides bytes for deferred checksums and descriptors on
+demand. Synchronous consumers requesting every descriptor still need the
+full directory. Metered reads can progress one required block at a time.
 
 By default, pinned entries can share keys across clones of one store. To
 reuse them across processes, supply a stable `StoreNamespace::named` that

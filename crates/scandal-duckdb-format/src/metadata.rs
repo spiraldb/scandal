@@ -31,6 +31,13 @@ pub(crate) struct Block {
 }
 
 impl Block {
+    pub(crate) fn new(header: &DuckDbFileHeader, id: i64) -> VortexResult<Self> {
+        let len = u32::try_from(header.active_db.block_alloc_size)
+            .map_err(|_| vortex_err!("oversized DuckDB block"))?;
+        let offset = header.active_db.block_file_offset(id)?;
+        Ok(Self { id, offset, len })
+    }
+
     pub(crate) fn missing(
         header: &DuckDbFileHeader,
         store: &MetadataBlockStore,
@@ -38,14 +45,9 @@ impl Block {
     ) -> VortexResult<Vec<Self>> {
         ids.sort_unstable();
         ids.dedup();
-        let len = u32::try_from(header.active_db.block_alloc_size)
-            .map_err(|_| vortex_err!("oversized DuckDB block"))?;
         ids.into_iter()
             .filter(|&id| !store.contains(id))
-            .map(|id| {
-                let offset = header.active_db.block_file_offset(id)?;
-                Ok(Self { id, offset, len })
-            })
+            .map(|id| Self::new(header, id))
             .collect()
     }
 
@@ -63,14 +65,9 @@ impl Block {
         Ok(raw.slice(DEFAULT_BLOCK_HEADER_SIZE..))
     }
 
-    pub(crate) fn load(
-        &self,
-        store: &MetadataBlockStore,
-        bytes: &Bytes,
-        offset: u64,
-    ) -> VortexResult<()> {
-        let start =
-            usize::try_from(offset).map_err(|_| vortex_err!("DuckDB block offset overflow"))?;
+    pub(crate) fn load(&self, store: &MetadataBlockStore, bytes: &Bytes) -> VortexResult<()> {
+        let start = usize::try_from(self.offset)
+            .map_err(|_| vortex_err!("DuckDB block offset overflow"))?;
         let end = start
             .checked_add(self.len as usize)
             .filter(|&end| end <= bytes.len())
@@ -81,51 +78,32 @@ impl Block {
 
     /// Keep the batch in the format future. Only complete, verified
     /// payloads can become visible to another operation on this store.
-    /// Failed speculative reads and checksums decline the registry.
-    /// The ordinary walk retries only required blocks, propagating errors.
     pub(crate) async fn fetch(
         blocks: Vec<Self>,
         object: ObjectId,
         store: &MetadataBlockStore,
         io: &mut IoCx<'_>,
-        optional: bool,
-    ) -> VortexResult<bool> {
+    ) -> VortexResult<()> {
         debug_assert!(!blocks.is_empty());
         let batch = io.submit_fetch(
             blocks.iter().map(|block| block.target(object)),
             FetchPriority::Pioneer,
         );
-        let handles = match batch.wait().await {
-            Ok(handles) => handles,
-            Err(_) if optional => return Ok(false),
-            Err(error) => return Err(error),
-        };
+        let handles = batch.wait().await?;
         let verified = io
             .compute(move |_| {
                 debug_assert_eq!(blocks.len(), handles.len());
-                let mut payloads = Vec::with_capacity(blocks.len());
-                for (block, handle) in blocks.into_iter().zip(handles) {
-                    let raw = host_bytes(&handle)?;
-                    vortex_ensure!(
-                        raw.len() == block.len as usize,
-                        "short DuckDB metadata read"
-                    );
-                    match block.verify(raw) {
-                        Ok(payload) => payloads.push((block.id, payload)),
-                        Err(_) if optional => return Ok(None),
-                        Err(e) => return Err(e),
-                    }
-                }
-                Ok(Some(payloads))
+                blocks
+                    .into_iter()
+                    .zip(handles)
+                    .map(|(block, handle)| Ok((block.id, block.verify(host_bytes(&handle)?)?)))
+                    .collect::<VortexResult<Vec<_>>>()
             })
             .await?;
-        let Some(verified) = verified else {
-            return Ok(false);
-        };
         for (id, payload) in verified {
             store.insert(id, payload);
         }
-        Ok(true)
+        Ok(())
     }
 }
 
@@ -158,7 +136,7 @@ impl DuckDbTableMeta {
             if blocks.is_empty() {
                 return Ok(());
             }
-            Block::fetch(blocks, object, &store, io, false).await?;
+            Block::fetch(blocks, object, &store, io).await?;
         }
     }
 

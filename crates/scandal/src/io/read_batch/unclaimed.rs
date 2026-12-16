@@ -331,7 +331,7 @@ impl ReadBatch {
     ) -> VortexResult<BatchClaimResult> {
         debug_assert!(self.is_ready());
         let mut wave = self.0.wave.lock();
-        let mut slots = wave.take_slots().map_err(|e| vortex_err!("{e}"))?;
+        let mut slots = wave.take_slots().map_err(super::batch_error)?;
         let hints = wave.hints.take();
         let consumer = std::mem::replace(&mut wave.consumer, Consumer::Direct(None));
         drop(wave);

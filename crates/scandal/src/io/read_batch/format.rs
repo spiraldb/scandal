@@ -5,7 +5,7 @@ use std::sync::{Arc, Weak};
 use std::task::Waker;
 
 use vortex_array::buffer::BufferHandle;
-use vortex_error::{VortexResult, vortex_err};
+use vortex_error::VortexResult;
 
 use crate::budget::SegmentBudget;
 use crate::io::FetchPriority;
@@ -194,7 +194,7 @@ impl<'scope> FormatBatch<'scope> {
     pub(crate) async fn entries(mut self) -> VortexResult<Vec<PlacedBuffer>> {
         loop {
             match self.poll_entries() {
-                ReadBatchStep::Ready(result) => return result.map_err(|e| vortex_err!("{e}")),
+                ReadBatchStep::Ready(result) => return result.map_err(super::batch_error),
                 ReadBatchStep::Blocked(waiter) => waiter.wait().await,
             }
         }

@@ -155,7 +155,7 @@ impl IoScheduler {
         });
         let len = measured.unwrap_or_default();
         let device_result = result.as_ref().ok().map(|read| read.bytes.is_on_device());
-        let (group, interest, conflict, invalid) = {
+        let (group, interest, invalid) = {
             let mut stripe_demand = stripe.stripe_demand.lock();
             let Some(group) = stripe_demand.in_flight.remove(&read_seq) else {
                 drop(stripe_demand);
@@ -166,11 +166,17 @@ impl IoScheduler {
             // An invalid response cannot establish a file extent.
             let supplied = result.as_ref().ok().and_then(|r| r.object_len_bytes);
             let valid = |extent| group.physical_read.accepts(len, extent);
-            let mut conflict = match &result {
-                Ok(read) => read.check_extent(shard.object_len()).is_err(),
-                Err(error) => PhysicalReadResult::conflicts(error),
+            let conflict = || {
+                PhysicalReadResult::object_conflict(format!(
+                    "conflicting length for registered object {object_id:?}"
+                ))
             };
-            let invalid = if measured.is_none() {
+            let invalid = if supplied
+                .zip(shard.object_len())
+                .is_some_and(|(size, known)| size != known)
+            {
+                Some(conflict())
+            } else if measured.is_none() {
                 Some(vortex_err!("device measurement failed"))
             } else if mismatch {
                 Some(vortex_err!(
@@ -186,11 +192,7 @@ impl IoScheduler {
             } else if !valid(supplied) {
                 Some(vortex_err!("invalid response extent for {:?}", object_id))
             } else if supplied.is_some_and(|size| !shard.accept_length(size)) {
-                conflict = true;
-                Some(vortex_err!(
-                    "conflicting length for registered object {:?}",
-                    object_id
-                ))
+                Some(conflict())
             } else {
                 None
             };
@@ -218,7 +220,7 @@ impl IoScheduler {
                 let paid = group.placement.is_host() && self.requires_in_place(group.placement);
                 Interest::snapshot(&group, &stripe_demand, len, extent, paid.then_some(read))
             });
-            (group, interest, conflict, invalid)
+            (group, interest, invalid)
         };
         let mut ack = group.reservation.acknowledge(self, Some(&shard));
         // A rejected or imported payload can re-enter from its destructor.
@@ -231,6 +233,9 @@ impl IoScheduler {
             }
             (result, _) => result,
         };
+        let conflict = result
+            .as_ref()
+            .is_err_and(|e| PhysicalReadResult::conflicts(e));
         let publication = result
             .as_mut()
             .ok()
