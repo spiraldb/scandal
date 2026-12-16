@@ -262,11 +262,11 @@ pub(crate) fn try_eval_filter_on_chunk(
         if overlapping_locs.is_empty() {
             return Some(Ok(RowSet::empty()));
         }
-        let mut stream = match PageStream::try_new(reader, col_meta, rg_rows, Some(overlapping_locs))
-        {
-            Ok(s) => s,
-            Err(e) => return Some(Err(e)),
-        };
+        let mut stream =
+            match PageStream::try_new(reader, col_meta, rg_rows, Some(overlapping_locs)) {
+                Ok(s) => s,
+                Err(e) => return Some(Err(e)),
+            };
         for page_start in overlapping_starts {
             let page = match stream.next_page() {
                 Ok(Some(p)) => p,

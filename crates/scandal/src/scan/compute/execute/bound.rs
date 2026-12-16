@@ -235,7 +235,7 @@ impl BoundFilterInputs {
             let slot = program.slot_for_field_ordinal(*id);
             if !live.field(*id) && !execution.decode_cache.col_cache.has(slot, active_rows) {
                 let mut decode_cx = DecodeContext::new(
-                    snapshot.bindings.canonical_slots,
+                    &snapshot.bindings.dictionaries.values,
                     &mut execution.decode_cache.col_cache,
                 );
                 let pred_expr = conjunct
