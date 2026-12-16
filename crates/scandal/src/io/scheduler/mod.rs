@@ -224,6 +224,9 @@ pub struct IoScheduler {
     drivers: drivers::Drivers,
     orphan_epoch: PaddedU64,
     metadata_cache: Arc<crate::io::MetadataCache>,
+    adaptive_concurrency:
+        Option<Mutex<crate::kernel::adaptive_concurrency::AdaptiveConcurrencyController>>,
+    effective_concurrency_limit: AtomicUsize,
 }
 
 impl fmt::Debug for IoScheduler {
@@ -251,6 +254,22 @@ impl IoScheduler {
         if let Some(pool) = &budget {
             pool.register_cache(&retained_stripes);
         }
+        let (adaptive_concurrency, effective_concurrency_limit) =
+            if let Some(min_c) = limits.adaptive_min_concurrency {
+                let cfg = crate::kernel::adaptive_concurrency::AdaptiveConcurrencyConfig::new(
+                    min_c,
+                    limits.concurrency,
+                );
+                let initial = cfg.initial_concurrency;
+                (
+                    Some(Mutex::new(
+                        crate::kernel::adaptive_concurrency::AdaptiveConcurrencyController::new(cfg),
+                    )),
+                    AtomicUsize::new(initial),
+                )
+            } else {
+                (None, AtomicUsize::new(limits.concurrency))
+            };
         Self {
             limits,
             budget,
@@ -272,6 +291,8 @@ impl IoScheduler {
             drivers: drivers::Drivers::default(),
             orphan_epoch: PaddedU64(AtomicU64::new(0)),
             metadata_cache: Arc::new(crate::io::MetadataCache::new()),
+            adaptive_concurrency,
+            effective_concurrency_limit,
         }
     }
 
@@ -499,6 +520,33 @@ impl IoScheduler {
                 };
             shard.latency_bw_bps.store(next_bw, Ordering::Relaxed);
         }
+        if let Some(ctrl) = &self.adaptive_concurrency {
+            let rtt_ns = if first_byte_ns > dispatch_ns {
+                first_byte_ns - dispatch_ns
+            } else {
+                complete_ns.saturating_sub(dispatch_ns)
+            };
+            let next_limit = ctrl.lock().on_transfer_sample_ns(rtt_ns, complete_ns);
+            self.effective_concurrency_limit
+                .store(next_limit, Ordering::Relaxed);
+        }
+    }
+
+    /// Records an explicit throttle signal (e.g. HTTP 429 or 503 SlowDown) for `id` at `now_ns: u64`,
+    /// triggering multiplicative decrease in the adaptive concurrency controller if enabled.
+    pub fn observe_throttle_ns(&self, _id: ObjectId, now_ns: u64) {
+        if let Some(ctrl) = &self.adaptive_concurrency {
+            let next_limit = ctrl.lock().on_throttle_ns(now_ns);
+            self.effective_concurrency_limit
+                .store(next_limit, Ordering::Relaxed);
+        }
+    }
+
+    /// Returns the current effective concurrency limit (adaptive if enabled, otherwise `limits.concurrency`).
+    #[inline]
+    #[must_use]
+    pub fn effective_concurrency(&self) -> usize {
+        self.effective_concurrency_limit.load(Ordering::Relaxed)
     }
 
     /// Unregisters an `ObjectId` from the scheduler, releasing any retained `Held` buffers,

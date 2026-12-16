@@ -75,6 +75,18 @@ impl DispatchPriority {
     }
 }
 
+/// Per-query QoS priority for scheduling across shared [`IoScheduler`](super::scheduler::IoScheduler)s.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum QueryPriority {
+    /// Latency-sensitive point lookups, probes, and interactive queries.
+    Interactive = 0,
+    /// Standard analytical scans (default).
+    #[default]
+    Normal = 1,
+    /// Bulk background scans and compaction-like workloads.
+    Background = 2,
+}
+
 pub use crate::kernel::CoalesceConfig;
 
 /// Global scheduler bandwidth-delay-product (`in_flight_bytes`) and `PhysicalRead` concurrency caps (`R19`).
@@ -84,6 +96,9 @@ pub struct IoLimits {
     pub in_flight_bytes: usize,
     /// Maximum concurrent `PhysicalRead`s across the entire scheduler.
     pub concurrency: usize,
+    /// Optional minimum concurrency floor for sans-IO AIMD adaptive concurrency.
+    /// `None` (default) disables adaptive concurrency.
+    pub adaptive_min_concurrency: Option<usize>,
 }
 
 impl IoLimits {
@@ -93,7 +108,15 @@ impl IoLimits {
         Self {
             in_flight_bytes,
             concurrency,
+            adaptive_min_concurrency: None,
         }
+    }
+
+    /// Enables sans-IO AIMD adaptive concurrency bounded within `[min_concurrency, self.concurrency]`.
+    #[must_use]
+    pub const fn with_adaptive_concurrency(mut self, min_concurrency: usize) -> Self {
+        self.adaptive_min_concurrency = Some(min_concurrency);
+        self
     }
 
     /// Unbounded limits for in-memory / deterministic test drivers.
@@ -102,6 +125,7 @@ impl IoLimits {
         Self {
             in_flight_bytes: 0,
             concurrency: usize::MAX,
+            adaptive_min_concurrency: None,
         }
     }
 

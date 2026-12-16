@@ -6,6 +6,7 @@
 //! Includes row selection with [RowSet], work splitting with [Cursor] and
 //! range coalescing under [CoalesceConfig].
 
+pub mod adaptive_concurrency;
 pub(crate) mod admission;
 pub(crate) mod cardinality;
 pub mod coalesce;
