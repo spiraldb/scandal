@@ -165,10 +165,14 @@ impl LazyNode for VortexFileNode {
 
     fn physical_ordering(&self) -> Option<Vec<ColumnOrdering>> {
         let file_stats = self.footer.statistics()?;
-        let DType::Struct(fields, _) = self.dtype() else {
+        let DType::Struct(fields, vortex_array::dtype::Nullability::NonNullable) = self.dtype()
+        else {
             return None;
         };
-        for name in fields.names().iter() {
+        for (name, col_dtype) in fields.names().iter().zip(fields.fields()) {
+            if col_dtype.is_float() {
+                continue;
+            }
             let path = vortex_array::dtype::FieldPath::from_name(name.clone());
             let Some((stats, _)) = file_stats.get_by_path(&path) else {
                 continue;
@@ -178,12 +182,11 @@ impl LazyNode for VortexFileNode {
                 vortex_array::stats::Stat::IsSorted,
             ]
             .into_iter()
-            .any(|stat| {
-                stats
-                    .get(stat.name())
-                    .and_then(|s| s.as_bool_opt())
-                    .flatten()
-                    == Some(true)
+            .filter_map(|stat| stat.aggregate_fn())
+            .any(|agg_fn| {
+                stats.get(&agg_fn).is_some_and(|s| {
+                    s.is_exact && s.value.as_bool_opt().flatten() == Some(true)
+                })
             });
             if is_sorted {
                 return Some(vec![ColumnOrdering {

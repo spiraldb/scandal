@@ -100,12 +100,8 @@ impl ScandalExec {
         next.traversal = Traversal::BestFirst(col, options);
         let p = output_partitions.max(1);
         next.output_partitions = p;
-        let orderings = certified_orderings_for(
-            &next.table,
-            &next.projected_schema,
-            p,
-            next.order_mode(),
-        );
+        let orderings =
+            certified_orderings_for(&next.table, &next.projected_schema, p, next.order_mode());
         next.cache = Arc::new(build_plan_properties_with_orderings(
             &next.projected_schema,
             p,

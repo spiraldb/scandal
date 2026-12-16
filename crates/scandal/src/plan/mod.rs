@@ -325,7 +325,9 @@ impl Plan {
             | Self::Indexed { data, .. }
             | Self::Selected { data, .. }
             | Self::Deleted { data, .. } => data.physical_ordering(),
-            Self::Concat(seq) if seq.parts().len() == 1 => seq.parts()[0].physical_ordering(),
+            Self::Concat(PartitionSequence::Stored(parts)) if parts.len() == 1 => {
+                parts[0].physical_ordering()
+            }
             _ => None,
         }
     }
