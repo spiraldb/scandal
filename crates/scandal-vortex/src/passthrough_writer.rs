@@ -21,7 +21,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use flatbuffers::{FlatBufferBuilder, WIPOffset};
-use futures::future::{BoxFuture, select};
+use futures::future::select;
 use vortex_array::aggregate_fn::fns::bounded_max::{BoundedMax, BoundedMaxOptions};
 use vortex_array::aggregate_fn::fns::bounded_min::{BoundedMin, BoundedMinOptions};
 use vortex_array::aggregate_fn::fns::max::Max;
@@ -31,10 +31,9 @@ use vortex_array::aggregate_fn::fns::null_count::NullCount;
 use vortex_array::aggregate_fn::{
     AggregateFnRef, AggregateFnVTableExt, EmptyOptions, NumericalAggregateOpts,
 };
-use vortex_array::arrays::chunked::ChunkedArrayExt;
 use vortex_array::arrays::dict::DictArraySlotsExt;
 use vortex_array::arrays::struct_::StructArrayExt;
-use vortex_array::arrays::{Chunked as ChunkedEnc, Dict as DictEnc, DictArray, StructArray};
+use vortex_array::arrays::{Dict as DictEnc, DictArray, StructArray};
 use vortex_array::buffer::BufferHandle;
 use vortex_array::builders::{ArrayBuilder, builder_with_capacity_in};
 use vortex_array::dtype::{DType, FieldName, Nullability, StructFields};
@@ -1103,6 +1102,14 @@ impl VortexPassthroughWriter {
         let batch_rows = u64::try_from(batch.len()).unwrap_or(0);
 
         let strategy = WriteStrategyBuilder::from_session(&self.session)
+            // Our splice units must be self-contained. Keep the normal block
+            // compressor, but never build dictionaries across those blocks.
+            .with_probe_compressor(|sample: &ArrayRef, ctx: &mut vortex_array::ExecutionCtx| {
+                sample
+                    .clone()
+                    .execute::<Canonical>(ctx)
+                    .map(IntoArray::into_array)
+            })
             .with_row_block_size(self.zone_block_rows)
             .with_data_block_target_bytes(None)
             .build();
@@ -1111,6 +1118,8 @@ impl VortexPassthroughWriter {
             .session
             .write_options()
             .disable_editions()
+            // We splice only the data blocks. The final writer builds its own zone summaries.
+            .with_file_statistics(Vec::new())
             .with_strategy(strategy)
             .write(&mut mini_bytes, batch.clone().to_array_stream())
             .await?;
@@ -1145,9 +1154,7 @@ impl VortexPassthroughWriter {
                 vortex_bail!("mini compressed file missing slot {slot_idx}");
             };
             let data_layout = unwrap_aux_wrappers(&slot_layout)?;
-            let cloned = self
-                .clone_arbitrary_layout_subtree(&data_layout, &mini_buf, mini_seg_map)
-                .await?;
+            let cloned = self.copy_block_layout(&data_layout, &mini_buf, mini_seg_map)?;
             if slot_idx == 0 {
                 if cloned.is::<Chunked>() {
                     for c in cloned.children()? {
@@ -1248,168 +1255,81 @@ impl VortexPassthroughWriter {
         Ok((footer, self.stats))
     }
 
-    /// Recursively clones any layout subtree (`Flat`, `Chunked`, `Dict`, `Struct`, `Zoned`) from an
-    /// encoded mini-file into `self.segments`, remapping `SegmentId`s and `ArrayContext` IDs
-    /// without nesting any async runtime.
-    fn clone_arbitrary_layout_subtree<'a>(
-        &'a mut self,
-        layout: &'a LayoutRef,
-        file_buf: &'a ByteBuffer,
-        seg_map: &'a [SegmentSpec],
-    ) -> BoxFuture<'a, VortexResult<LayoutRef>> {
-        Box::pin(async move {
-            if let Some(flat) = layout.as_opt::<Flat>() {
-                let old_id = usize::try_from(*flat.segment_id()).unwrap_or(usize::MAX);
-                let spec = seg_map
-                    .get(old_id)
-                    .ok_or_else(|| vortex_err!("missing mini-file segment {old_id}"))?;
-                let start = usize::try_from(spec.offset).unwrap_or(usize::MAX);
-                let end = start.saturating_add(usize::try_from(spec.length).unwrap_or(0));
-                vortex_ensure!(
-                    end <= file_buf.len(),
-                    "mini-file segment {start}..{end} out of bounds ({})",
-                    file_buf.len()
-                );
-                let raw_slice = file_buf.slice(start..end).aligned(spec.alignment);
-                let (spliced_bufs, spliced_align, _) = remap_flat_segment_zero_decode(
-                    &raw_slice,
-                    spec.alignment,
-                    flat.array_ctx(),
-                    flat.array_tree(),
-                    &self.array_ctx,
-                )?;
-                let new_seg_id = self.segments.append_segment(&spliced_bufs, spliced_align)?;
-                return Ok(FlatLayout::new(
-                    layout.row_count(),
-                    layout.dtype().clone(),
-                    new_seg_id,
-                    ReadContext::new(self.array_ctx.to_ids()),
-                )
-                .into_layout());
-            }
-
-            if layout.is::<Chunked>() {
-                let children = layout.children()?;
-                let mut new_children = Vec::with_capacity(children.len());
-                for child in children {
-                    new_children.push(
-                        self.clone_arbitrary_layout_subtree(&child, file_buf, seg_map)
-                            .await?,
-                    );
-                }
-                return Ok(ChunkedLayout::new(
-                    layout.row_count(),
-                    layout.dtype().clone(),
-                    layout_children(new_children),
-                )
-                .into_layout());
-            }
-
-            if layout.is::<Struct>() {
-                let children = layout.children()?;
-                let mut new_children = Vec::with_capacity(children.len());
-                for child in children {
-                    new_children.push(
-                        self.clone_arbitrary_layout_subtree(&child, file_buf, seg_map)
-                            .await?,
-                    );
-                }
-                return Ok(StructLayout::new(
-                    layout.row_count(),
-                    layout.dtype().clone(),
-                    new_children,
-                )
-                .into_layout());
-            }
-
-            if layout.is::<Dict>() {
-                // If `WriteStrategyBuilder` produced a `DictLayout` for a newly merged batch, decode it
-                // back to a `DictArray` and serialize as a self-contained `FlatLayout` segment (`DictArray`
-                // is a native Vortex array encoding, so dictionary compression is 100% preserved!).
-                let seg_source = Arc::new(InMemorySliceSegmentSource {
-                    file_buf: file_buf.clone(),
-                    specs: seg_map.to_vec(),
-                });
-                let reader = layout.new_reader(
-                    "recompressed_dict".into(),
-                    seg_source,
-                    &self.session,
-                    &vortex_layout::LayoutReaderContext::default(),
-                )?;
-                let row_count_usize = usize::try_from(layout.row_count()).unwrap_or(0);
-                let mask = MaskFuture::ready(vortex_mask::Mask::new_true(row_count_usize));
-                let expr = vortex_expr::root().bind(layout.dtype())?;
-                let arr = reader
-                    .projection_evaluation(&(0..layout.row_count()), &expr, mask)?
-                    .await?;
-                if let Some(chunked) = arr.as_opt::<ChunkedEnc>() {
-                    let mut flat_children = Vec::with_capacity(chunked.nchunks());
-                    for sub in chunked.iter_chunks() {
-                        let clean = strip_shared_for_serialize(sub.clone(), &self.session)?;
-                        let bufs = clean.serialize(
-                            &self.array_ctx,
-                            &self.session,
-                            &SerializeOptions {
-                                offset: 0,
-                                include_padding: true,
-                            },
-                        )?;
-                        let align = bufs
-                            .first()
-                            .map_or_else(Alignment::none, ByteBuffer::alignment);
-                        let seg_id = self.segments.append_segment(&bufs, align)?;
-                        flat_children.push(
-                            FlatLayout::new(
-                                u64::try_from(clean.len()).unwrap_or(0),
-                                clean.dtype().clone(),
-                                seg_id,
-                                ReadContext::new(self.array_ctx.to_ids()),
-                            )
-                            .into_layout(),
-                        );
-                    }
-                    return Ok(ChunkedLayout::new(
-                        layout.row_count(),
-                        layout.dtype().clone(),
-                        layout_children(flat_children),
-                    )
-                    .into_layout());
-                }
-                let arr = strip_shared_for_serialize(arr, &self.session)?;
-                let bufs = arr.serialize(
-                    &self.array_ctx,
-                    &self.session,
-                    &SerializeOptions {
-                        offset: 0,
-                        include_padding: true,
-                    },
-                )?;
-                let align = bufs
-                    .first()
-                    .map_or_else(Alignment::none, ByteBuffer::alignment);
-                let new_seg_id = self.segments.append_segment(&bufs, align)?;
-                return Ok(FlatLayout::new(
-                    layout.row_count(),
-                    layout.dtype().clone(),
-                    new_seg_id,
-                    ReadContext::new(self.array_ctx.to_ids()),
-                )
-                .into_layout());
-            }
-
-            if layout.is::<Zoned>()
-                && let Some(data) = layout.slot(0)?
-            {
-                return self
-                    .clone_arbitrary_layout_subtree(&data, file_buf, seg_map)
-                    .await;
-            }
-
-            vortex_bail!(
-                "unsupported layout `{}` in clone_arbitrary_layout_subtree",
-                layout.encoding_id()
+    /// Copy the self-contained blocks from our mini-file, remapping segment
+    /// and array IDs. External runs can also contain shared dictionaries and
+    /// go through the separate passthrough path.
+    fn copy_block_layout(
+        &mut self,
+        layout: &LayoutRef,
+        file_buf: &ByteBuffer,
+        seg_map: &[SegmentSpec],
+    ) -> VortexResult<LayoutRef> {
+        if let Some(flat) = layout.as_opt::<Flat>() {
+            let old_id = usize::try_from(*flat.segment_id()).unwrap_or(usize::MAX);
+            let spec = seg_map
+                .get(old_id)
+                .ok_or_else(|| vortex_err!("missing mini-file segment {old_id}"))?;
+            let start = usize::try_from(spec.offset).unwrap_or(usize::MAX);
+            let end = start.saturating_add(usize::try_from(spec.length).unwrap_or(0));
+            vortex_ensure!(
+                end <= file_buf.len(),
+                "mini-file segment {start}..{end} out of bounds ({})",
+                file_buf.len()
+            );
+            let raw_slice = file_buf.slice(start..end).aligned(spec.alignment);
+            let (spliced_bufs, spliced_align, _) = remap_flat_segment_zero_decode(
+                &raw_slice,
+                spec.alignment,
+                flat.array_ctx(),
+                flat.array_tree(),
+                &self.array_ctx,
+            )?;
+            let new_seg_id = self.segments.append_segment(&spliced_bufs, spliced_align)?;
+            return Ok(FlatLayout::new(
+                layout.row_count(),
+                layout.dtype().clone(),
+                new_seg_id,
+                ReadContext::new(self.array_ctx.to_ids()),
             )
-        })
+            .into_layout());
+        }
+
+        if layout.is::<Chunked>() {
+            let children = layout.children()?;
+            let mut new_children = Vec::with_capacity(children.len());
+            for child in children {
+                new_children.push(self.copy_block_layout(&child, file_buf, seg_map)?);
+            }
+            return Ok(ChunkedLayout::new(
+                layout.row_count(),
+                layout.dtype().clone(),
+                layout_children(new_children),
+            )
+            .into_layout());
+        }
+
+        if layout.is::<Struct>() {
+            let children = layout.children()?;
+            let mut new_children = Vec::with_capacity(children.len());
+            for child in children {
+                new_children.push(self.copy_block_layout(&child, file_buf, seg_map)?);
+            }
+            return Ok(
+                StructLayout::new(layout.row_count(), layout.dtype().clone(), new_children)
+                    .into_layout(),
+            );
+        }
+
+        if layout.is::<Zoned>()
+            && let Some(data) = layout.slot(0)?
+        {
+            return self.copy_block_layout(&data, file_buf, seg_map);
+        }
+
+        vortex_bail!(
+            "unsupported layout `{}` in copy_block_layout",
+            layout.encoding_id()
+        )
     }
 }
 
@@ -1451,32 +1371,6 @@ fn contains_unserializable_node(arr: &ArrayRef) -> bool {
         return true;
     }
     arr.children().iter().any(contains_unserializable_node)
-}
-
-struct InMemorySliceSegmentSource {
-    file_buf: ByteBuffer,
-    specs: Vec<SegmentSpec>,
-}
-
-impl vortex_layout::segments::SegmentSource for InMemorySliceSegmentSource {
-    fn request(&self, id: SegmentId) -> vortex_layout::segments::SegmentFuture {
-        let idx = usize::try_from(*id).unwrap_or(usize::MAX);
-        let res = match self.specs.get(idx) {
-            Some(spec) => {
-                let s = usize::try_from(spec.offset).unwrap_or(usize::MAX);
-                let e = s.saturating_add(usize::try_from(spec.length).unwrap_or(0));
-                if e <= self.file_buf.len() {
-                    Ok(BufferHandle::new_host(
-                        self.file_buf.slice(s..e).aligned(spec.alignment),
-                    ))
-                } else {
-                    Err(vortex_err!("segment {id} out of bounds"))
-                }
-            }
-            None => Err(vortex_err!("unknown segment {id}")),
-        };
-        Box::pin(futures::future::ready(res))
-    }
 }
 
 fn assemble_column_data_layout(

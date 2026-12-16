@@ -42,7 +42,7 @@ use bytes::Bytes;
 use futures::TryStreamExt;
 use vortex_array::aggregate_fn::session::AggregateFnSession;
 use vortex_array::arrays::struct_::StructArrayExt;
-use vortex_array::arrays::{ChunkedArray, PrimitiveArray, StructArray, VarBinViewArray};
+use vortex_array::arrays::{ChunkedArray, DictArray, PrimitiveArray, StructArray, VarBinViewArray};
 use vortex_array::builders::{ArrayBuilder, VarBinViewBuilder};
 use vortex_array::dtype::session::DTypeSession;
 use vortex_array::dtype::{DType, FieldNames, Nullability};
@@ -64,6 +64,7 @@ use vortex_io::session::{RuntimeSession, RuntimeSessionExt};
 use vortex_io::{IoBuf, VortexWrite};
 use vortex_layout::LayoutRef;
 use vortex_layout::layouts::chunked::Chunked;
+use vortex_layout::layouts::dict::Dict;
 use vortex_layout::layouts::zoned::Zoned;
 use vortex_layout::session::LayoutSession;
 use vortex_session::VortexSession;
@@ -176,16 +177,22 @@ fn build_struct_array(rows: &[CompactRow]) -> VortexResult<StructArray> {
 async fn write_sst_bytes(
     session: &VortexSession,
     rows: &[CompactRow],
-    allow_dict_layout: bool,
+    dict_payload: bool,
 ) -> VortexResult<ByteBuffer> {
     let arr = build_struct_array(rows)?;
-    let mut builder = WriteStrategyBuilder::from_session(session)
+    let strategy = WriteStrategyBuilder::from_session(session)
         .with_row_block_size(ZONE_ROWS)
-        .with_data_block_target_bytes(None);
-    if !allow_dict_layout {
-        builder = builder.with_dict_max_bytes(0);
-    }
-    let strategy = builder.build();
+        .with_data_block_target_bytes(None)
+        // Control the layout explicitly. The probe only selects the strategy,
+        // so identity codes suffice even when the compressor prefers FSST.
+        .with_probe_compressor(move |sample: &ArrayRef, _: &mut ExecutionCtx| {
+            if dict_payload && matches!(sample.dtype(), DType::Utf8(_)) {
+                let codes = PrimitiveArray::from_iter(0..sample.len() as u64).into_array();
+                return DictArray::try_new(codes, sample.clone()).map(IntoArray::into_array);
+            }
+            Ok(sample.clone())
+        })
+        .build();
     let mut out = ByteBufferMut::empty();
     session
         .write_options()
@@ -877,7 +884,7 @@ async fn run_four_sst_compaction_suite(session: &VortexSession) -> VortexResult<
         expected_l2
     );
 
-    // 5. Also verify default `WriteStrategyBuilder` SSTs where `payload` is low-cardinality
+    // 5. Also verify SSTs where `payload` is low-cardinality
     //    (triggering cross-zone `DictLayout` on `payload` while `key`/`seq`/`metric` remain
     //    zero-decode `FlatLayout` passthrough!).
     let make_dict_zone = |base_key: i64, run_id: i64| -> Vec<CompactRow> {
@@ -934,6 +941,19 @@ async fn run_four_sst_compaction_suite(session: &VortexSession) -> VortexResult<
             }
             mem_driver.drive_sync(&scheduler, 64);
         };
+        let payload = vmr
+            .footer()
+            .layout()
+            .slot(4)?
+            .ok_or_else(|| vortex_err!("missing payload"))?;
+        assert!(
+            payload
+                .depth_first_traversal()
+                .collect::<VortexResult<Vec<_>>>()?
+                .iter()
+                .any(|node| node.is::<Dict>()),
+            "fixture must exercise external dictionary layouts"
+        );
         merge_runs.push(vmr);
     }
 

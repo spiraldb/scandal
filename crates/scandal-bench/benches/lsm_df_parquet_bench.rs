@@ -81,13 +81,14 @@ use vortex_array::arrays::{PrimitiveArray, StructArray, VarBinViewArray};
 use vortex_array::builders::{ArrayBuilder, VarBinViewBuilder};
 use vortex_array::dtype::{DType, FieldNames, Nullability};
 use vortex_array::memory::BufferAllocatorRef;
-use vortex_array::stream::ArrayStreamAdapter;
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray, VortexSessionExecute};
 use vortex_buffer::BufferMut;
-use vortex_file::{OpenOptionsSessionExt, WriteOptionsSessionExt, WriteStrategyBuilder};
+use vortex_file::OpenOptionsSessionExt;
 use vortex_io::session::RuntimeSessionExt;
 use vortex_session::VortexSession;
+
+mod lsm;
 
 const NUM_RUNS: usize = 4;
 const ZONE_ROWS: usize = 8_192;
@@ -221,7 +222,7 @@ fn main() -> BenchResult {
         let session = VortexSession::default().with_tokio();
         let temp_dir = tempfile::tempdir()?;
         let out_dir = std::fs::canonicalize(temp_dir.path())?;
-        let data_root = PathBuf::from("target/bench-data/lsm_df_parquet_vs_scandal_v1");
+        let data_root = PathBuf::from("target/bench-data/lsm_df_parquet_vs_scandal_v2");
         std::fs::create_dir_all(&data_root)?;
         let abs_data_root = std::fs::canonicalize(&data_root)?;
 
@@ -401,17 +402,6 @@ fn composite_arrow_file_schema() -> SchemaRef {
         Field::new("metric", DataType::Float64, false),
         Field::new("payload", DataType::Utf8View, false),
     ]))
-}
-
-fn build_sst_vortex_strategy(
-    session: &VortexSession,
-    zone_rows: usize,
-) -> Arc<dyn vortex_layout::LayoutStrategy> {
-    WriteStrategyBuilder::from_session(session)
-        .with_row_block_size(zone_rows)
-        .with_data_block_target_bytes(None)
-        .with_dict_max_bytes(0)
-        .build()
 }
 
 fn build_sst_parquet_props(kind: WorkloadKind) -> BenchResult<WriterProperties> {
@@ -691,18 +681,7 @@ async fn prepare_dual_workload(
             }
             pq_writer.close()?;
 
-            // Write Vortex SST with zone-isolated 8,192-row blocks (`ZonedLayout` + ALP/FSST/FoR).
-            let dt = vx_chunks[0].dtype().clone();
-            let stream =
-                ArrayStreamAdapter::new(dt, futures::stream::iter(vx_chunks.into_iter().map(Ok)));
-            let strategy = build_sst_vortex_strategy(session, ZONE_ROWS);
-            let mut vx_file = tokio::fs::File::create(&vortex_paths[run_idx]).await?;
-            session
-                .write_options()
-                .disable_editions()
-                .with_strategy(strategy)
-                .write(&mut vx_file, stream)
-                .await?;
+            lsm::write_run(session, &vortex_paths[run_idx], vx_chunks).await?;
         }
     }
 
