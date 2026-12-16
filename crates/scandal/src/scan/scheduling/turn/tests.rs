@@ -389,10 +389,12 @@ fn effective_pending_bytes_throttles_overlap_but_never_demand_or_pioneer() {
         max_decoded_lookahead_bytes: Some(0),
         ..CAPACITY
     };
-    let demand_decision = scheduler
-        .choose(&turn_idle, idle, QUERY, || cap_zero, || false)
-        .unwrap();
-    assert_eq!(demand_decision.payload, Ok(Demand));
+    assert_eq!(
+        scheduler
+            .choose(&turn_idle, idle, QUERY, || cap_zero, || false)
+            .map(|d| d.payload),
+        Ok(Ok(Demand))
+    );
 
     // 2. Non-idle pipeline with effective_pending_bytes >= cap throttles Overlap.
     let mut occupied = pending(MIN_PENDING_BYTES);
@@ -412,8 +414,8 @@ fn effective_pending_bytes_throttles_overlap_but_never_demand_or_pioneer() {
         prefix: true,
         ..QUERY
     };
-    let pioneer_decision = scheduler
-        .choose(&turn_occ, occupied, prefix_query, || cap_1m, || false)
-        .unwrap();
-    assert!(pioneer_decision.admits(SubtreeStep::Rows).is_ok());
+    assert!(matches!(
+        scheduler.choose(&turn_occ, occupied, prefix_query, || cap_1m, || false),
+        Ok(d) if d.admits(SubtreeStep::Rows).is_ok()
+    ));
 }
