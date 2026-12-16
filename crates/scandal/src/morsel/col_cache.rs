@@ -206,6 +206,10 @@ impl ColumnCache {
         let mut result = None;
         for entry in bucket.iter() {
             if let CacheEntry::FullMorsel { morsel_rows, array } = entry {
+                if target_rows.is_empty() {
+                    result = Some(array.slice(0..0)?);
+                    break;
+                }
                 if target_rows.len() == *morsel_rows
                     && target_rows.bounds() == Some(0..*morsel_rows)
                 {
@@ -478,6 +482,58 @@ mod tests {
         assert!(cache.is_empty());
         cache.clear();
         assert!(cache.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn full_morsel_contiguous_slice_and_empty() -> VortexResult<()> {
+        let mut cache = ColumnCache::new();
+        let slot = SlotId(0);
+        let arr = PrimitiveArray::from_iter([10i32, 20, 30, 40, 50]).into_array();
+        cache.insert_full(slot, 5, arr);
+
+        let mut ctx = ExecutionCtx::new(EvidenceEvaluator::default_session().clone());
+        let empty = cache
+            .get_or_materialize(slot, &RowSet::empty())?
+            .expect("empty slice");
+        assert_eq!(empty.len(), 0);
+
+        let contiguous = RowSet::from_range(1..4);
+        let sliced = cache
+            .get_or_materialize(slot, &contiguous)?
+            .expect("contiguous slice");
+        assert_eq!(
+            sliced.execute::<PrimitiveArray>(&mut ctx)?.as_slice::<i32>(),
+            &[20, 30, 40]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn full_morsel_non_contiguous_caches_narrowed() -> VortexResult<()> {
+        let mut cache = ColumnCache::new();
+        let slot = SlotId(1);
+        let arr = PrimitiveArray::from_iter([10i32, 20, 30, 40, 50]).into_array();
+        cache.insert_full(slot, 5, arr);
+
+        let non_contiguous = RowSet::from_sorted_indices(&[0, 2, 4]);
+        let first = cache
+            .get_or_materialize(slot, &non_contiguous)?
+            .expect("first materialization");
+        let second = cache
+            .get(&slot, &non_contiguous)
+            .or_else(|| cache.get(slot, &non_contiguous))
+            .expect("cached as Narrowed after first materialization");
+
+        let mut ctx = ExecutionCtx::new(EvidenceEvaluator::default_session().clone());
+        assert_eq!(
+            first.execute::<PrimitiveArray>(&mut ctx)?.as_slice::<i32>(),
+            &[10, 30, 50]
+        );
+        assert_eq!(
+            second.execute::<PrimitiveArray>(&mut ctx)?.as_slice::<i32>(),
+            &[10, 30, 50]
+        );
         Ok(())
     }
 }
