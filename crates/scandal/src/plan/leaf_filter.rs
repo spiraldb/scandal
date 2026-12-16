@@ -8,7 +8,6 @@ use vortex_array::scalar_fn::builtin::is_not_null::IsNotNull;
 use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_array::scalar_fn::builtin::not::Not;
 use vortex_array::scalar_fn::builtin::operators::{CompareOperator, FloatOrder};
-use vortex_array::scalar_fn::builtin::root::Root;
 use vortex_functions::between::{Between, StrictComparison};
 use vortex_functions::is_null::IsNull;
 
@@ -34,11 +33,11 @@ pub enum LeafFilterPredicate {
 }
 
 fn is_single_column_target(expr: &BoundExpression) -> bool {
-    if expr.is::<Root>() {
+    if expr.is_root() {
         return true;
     }
     if expr.is::<GetItem>() && expr.children().len() == 1 {
-        return expr.child(0).is::<Root>();
+        return expr.child(0).is_root();
     }
     false
 }
