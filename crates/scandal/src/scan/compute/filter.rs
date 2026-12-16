@@ -3,9 +3,13 @@ use std::sync::Arc;
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::dict::{Dict, DictArraySlotsExt};
 use vortex_array::arrays::extension::{Extension, ExtensionArrayExt};
-use vortex_array::arrays::{BoolArray, ConstantArray, DictArray, ExtensionArray, StructArray};
+use vortex_array::arrays::{BoolArray, ConstantArray, DictArray, ExtensionArray, StructArray, VarBinView};
 use vortex_array::dtype::{DType, FieldNames, FieldPath};
+use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
+use vortex_array::scalar_fn::fns::binary::Compare;
+use vortex_array::scalar_fn::fns::binary::CompareOperator;
+use vortex_array::scalar_fn::fns::literal::Literal;
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
 use vortex_error::VortexResult;
@@ -151,6 +155,56 @@ pub(crate) fn cache_remaining_filter_cols(
     }
 }
 
+fn try_eval_varbinview_fast(
+    col_arr: &ArrayRef,
+    col_expr: &BoundExpression,
+    exec_ctx: &mut ExecutionCtx,
+) -> VortexResult<Option<Mask>> {
+    let Some(vbv) = col_arr.as_opt::<VarBinView>() else {
+        return Ok(None);
+    };
+    if col_expr.children().len() != 2 {
+        return Ok(None);
+    }
+    if let Some(opts) = col_expr.as_opt::<Compare>()
+        && opts.operator() == CompareOperator::Eq
+    {
+        let lit_scalar = col_expr
+            .child(1)
+            .as_opt::<Literal>()
+            .or_else(|| col_expr.child(0).as_opt::<Literal>());
+        if let Some(scalar) = lit_scalar
+            && let Some(utf8) = scalar.as_utf8_opt().and_then(|u| u.value())
+        {
+            return crate::kernel::varbinview_eq_mask(&vbv, utf8.as_bytes(), exec_ctx).map(Some);
+        }
+        return Ok(None);
+    }
+    if col_expr
+        .as_scalar()
+        .is_some_and(|sf| sf.id().as_ref() == "vortex.like")
+        && let Some(scalar) = col_expr.child(1).as_opt::<Literal>()
+        && let Some(pat) = scalar.as_utf8_opt().and_then(|u| u.value())
+        && !pat.contains('_')
+        && !pat.contains('\\')
+    {
+        let pat_str = pat.as_str();
+        if let Some(prefix) = pat_str.strip_suffix('%')
+            && !prefix.contains('%')
+        {
+            return crate::kernel::varbinview_prefix_mask(&vbv, prefix.as_bytes(), exec_ctx)
+                .map(Some);
+        }
+        if let Some(inner) = pat_str.strip_prefix('%').and_then(|s| s.strip_suffix('%'))
+            && !inner.contains('%')
+        {
+            return crate::kernel::varbinview_contains_mask(&vbv, inner.as_bytes(), exec_ctx)
+                .map(Some);
+        }
+    }
+    Ok(None)
+}
+
 #[expect(clippy::too_many_arguments)]
 pub(crate) fn eval_conjunct_mask(
     conjunct: &CompiledConjunct,
@@ -236,6 +290,9 @@ pub(crate) fn eval_conjunct_mask(
                 }
                 return crate::kernel::eval_codes_mask(&codes, &val_mask, exec_ctx);
             }
+        }
+        if let Some(mask) = try_eval_varbinview_fast(col_arr, col_expr, exec_ctx)? {
+            return Ok(mask);
         }
         return apply_bound_rebound(col_arr.clone(), col_expr)?
             .execute::<BoolArray>(exec_ctx)?

@@ -15,11 +15,13 @@
 mod dictionary;
 mod fast;
 mod groups;
+mod multikey;
 mod sums;
 
 use dictionary::try_eval_dict_key_group_by;
 use fast::FastAggKind;
 use groups::{Slots, singleton_groups};
+use multikey::{try_eval_direct_array_group_by, try_eval_multikey_group_by};
 
 use rustc_hash::FxHashMap;
 use vortex_array::aggregate_fn::fns::count::Count;
@@ -193,6 +195,12 @@ pub fn eval_group_by_chunk(
         }
     }
 
+    if (2..=4).contains(&key_arrays.len())
+        && let Some(out) = try_eval_multikey_group_by(batch, &key_arrays, aggs, ctx)?
+    {
+        return Ok(out);
+    }
+
     // Exact residual streaming-partial fallback (1 partial row per input row).
     singleton_groups(batch, key_arrays, aggs, ctx)
 }
@@ -323,6 +331,10 @@ fn try_eval_primitive_key_group_by(
             | PType::U64
     ) {
         return Ok(None);
+    }
+
+    if let Some(out) = try_eval_direct_array_group_by(batch, &prim, key_arr.dtype(), aggs, ctx)? {
+        return Ok(Some(out));
     }
 
     let n = prim.len();
