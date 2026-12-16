@@ -231,7 +231,7 @@ static bool IsIntegerJoinCast(const BoundFunctionExpression &fn, const LogicalTy
     return BoundCastExpression::GetBoundCast(cast).Equals(defaults.GetCastFunction(source, key, input));
 }
 
-extern "C" uint64_t duckdb_vx_bind_join_filter(duckdb_vx_expr expr, bool *drop_nulls) {
+extern "C" uint64_t duckdb_vx_bind_join_filter(duckdb_vx_expr expr, bool *drop_nulls, bool *supports_range) {
     auto scope = JoinScope::active;
     if (!scope || !scope->binding) {
         return 0;
@@ -242,25 +242,38 @@ extern "C" uint64_t duckdb_vx_bind_join_filter(duckdb_vx_expr expr, bool *drop_n
             return 0;
         }
         auto &fn = child->Cast<BoundFunctionExpression>();
-        if (fn.Function().GetName() != PrefixRangeScalarFun::NAME || !fn.BindInfo()) {
-            return 0;
-        }
-        auto &data = fn.BindInfo()->Cast<PrefixRangeFunctionData>();
         auto &outer = reinterpret_cast<Expression *>(expr)->Cast<BoundFunctionExpression>();
-        if (!data.filter || !data.filter->IsInitialized() || outer.GetChildren().size() != 1) {
+        if (!fn.BindInfo() || outer.GetChildren().size() != 1) {
             return 0;
         }
         const auto &source = outer.GetChildren()[0]->GetReturnType();
-        const bool supported = source == data.key_type ? DirectJoinKey(fn, source)
-                                                       : IsIntegerJoinCast(fn, source, data.key_type);
-        if (!supported || !DirectJoinKey(outer, source)) {
+        if (!DirectJoinKey(outer, source)) {
             return 0;
         }
+        auto supports_key = [&](const LogicalType &key) {
+            return source == key ? DirectJoinKey(fn, source) : IsIntegerJoinCast(fn, source, key);
+        };
         static std::atomic<uint64_t> next {1};
-        auto id = next.fetch_add(1, std::memory_order_relaxed);
-        scope->binding->push_back({id, data.filter.get(), source, data.key_type});
-        *drop_nulls = data.filters_null_values;
-        return id;
+        auto bind = [&](const auto &data, const PrefixRangeFilter *bitmap, shared_ptr<const BloomFilter> bloom) {
+            auto id = next.fetch_add(1, std::memory_order_relaxed);
+            scope->binding->push_back({id, bitmap, source, data.key_type, std::move(bloom)});
+            *drop_nulls = data.filters_null_values;
+            *supports_range = bitmap != nullptr;
+            return id;
+        };
+        if (fn.Function().GetName() == PrefixRangeScalarFun::NAME) {
+            auto &data = fn.BindInfo()->Cast<PrefixRangeFunctionData>();
+            if (data.filter && data.filter->IsInitialized() && supports_key(data.key_type)) {
+                return bind(data, data.filter.get(), nullptr);
+            }
+        } else if (fn.Function().GetName() == BloomFilterScalarFun::NAME) {
+            auto &data = fn.BindInfo()->Cast<BloomFilterFunctionData>();
+            if (data.filter && data.filter->IsSealed() && source.IsIntegral() && !source.HasAlias() &&
+                !data.key_type.HasAlias() && supports_key(data.key_type)) {
+                return bind(data, nullptr, data.filter);
+            }
+        }
+        return 0;
     } catch (...) {
         return 0;
     }
@@ -276,6 +289,9 @@ extern "C" bool duckdb_vx_join_lookup(uint64_t id, const uint8_t *keys, const ui
         for (const auto &filter : scope->filters) {
             if (filter.id != id || GetTypeIdSize(filter.source.InternalType()) != width) {
                 continue;
+            }
+            if (upper && filter.bloom) {
+                return false;
             }
             // An out-of-domain value (including a range endpoint) leaves
             // this optional lookup unavailable. The hash join checks every row.
@@ -310,7 +326,14 @@ extern "C" bool duckdb_vx_join_lookup(uint64_t id, const uint8_t *keys, const ui
                 }
             } else {
                 SelectionVector selection(count);
-                auto matches = filter.bitmap->LookupKeys(input, selection, count);
+                idx_t matches;
+                if (filter.bloom) {
+                    Vector hashes(LogicalType::HASH, count);
+                    VectorOperations::Hash(input, hashes, count);
+                    matches = filter.bloom->LookupHashes(hashes, selection, count);
+                } else {
+                    matches = filter.bitmap->LookupKeys(input, selection, count);
+                }
                 for (idx_t i = 0; i < matches; i++) {
                     mark(selection.get_index(i));
                 }

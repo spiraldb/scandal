@@ -15,7 +15,8 @@ inline bool DirectJoinKey(const BoundFunctionExpression &fn, const LogicalType &
            args[0]->Cast<BoundReferenceExpression>().Index() == 0 && args[0]->GetReturnType() == type;
 }
 
-// The hash join owns these immutable bitmaps. An expression can outlive the
+// The join owns the range bitmap. Retain a shared Bloom filter until this scan
+// finishes, since the join may release it sooner. An expression can outlive the
 // pipeline (e.g. in a rewrite cache), so it gets only a unique integer handle.
 // Only the currently executing DuckDB scan may resolve its own handles.
 struct JoinFilter {
@@ -23,6 +24,7 @@ struct JoinFilter {
     const PrefixRangeFilter *bitmap;
     LogicalType source;
     LogicalType key;
+    shared_ptr<const BloomFilter> bloom;
 };
 
 struct JoinScope {
