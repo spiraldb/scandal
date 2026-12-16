@@ -65,7 +65,6 @@ impl Position {
 struct StripeSchedule {
     order: BTreeSet<StripeRank>,
     joined: u64,
-    seeded: usize,
     sequence: u64,
 }
 
@@ -98,11 +97,16 @@ impl StripeSchedule {
 pub(super) struct ReadyStripes {
     schedule: Mutex<StripeSchedule>,
     len: AtomicUsize,
+    seeded: AtomicUsize,
 }
 
 impl ReadyStripes {
     pub(super) fn len(&self) -> usize {
         self.len.load(Ordering::Acquire)
+    }
+
+    pub(super) fn seeded(&self) -> usize {
+        self.seeded.load(Ordering::Acquire)
     }
 
     fn update(
@@ -143,9 +147,9 @@ impl ReadyStripes {
             Position { age, joined }
         });
         if old.is_none() {
-            schedule.seeded += 1;
+            self.seeded.fetch_add(1, Ordering::Release);
         } else if new.is_none() {
-            schedule.seeded -= 1;
+            self.seeded.fetch_sub(1, Ordering::Release);
         }
         for pass in [Pass::Pioneer, Pass::Ordinary] {
             let from = old.and_then(|p| p.stripe_rank(pass, stripe_key));
@@ -227,10 +231,7 @@ impl IoScheduler {
         if issued == 0 || issued >= self.limits.concurrency {
             return false;
         }
-        let Some(schedule) = self.ready_stripes.schedule.try_lock() else {
-            return false;
-        };
-        schedule.seeded == 0
+        self.ready_stripes.seeded() == 0
             && self.forming_reads.0.load(Ordering::Acquire) == 0
             && self.has_live_io()
     }
@@ -240,11 +241,7 @@ impl IoScheduler {
     /// those parked on object slots. Orphaned transfers own their own ack.
     #[must_use]
     pub fn needs_driver(&self) -> bool {
-        // A drain publishes its ReadFormationGuard before removing a seed, and
-        // republishes any restored seed before retirement. Sample under
-        // the schedule lock to include both sides of that handoff.
-        let schedule = self.ready_stripes.schedule.lock();
-        schedule.seeded != 0
+        self.ready_stripes.seeded() != 0
             || self.forming_reads.0.load(Ordering::Acquire) != 0
             || self.has_live_io()
     }

@@ -53,10 +53,7 @@ fn order_tracks_parking_promotion_and_independent_passes() {
         }
         ranked.sort_unstable();
         assert_eq!(ready_stripes.len(), count);
-        assert_eq!(
-            ready_stripes.schedule.lock().seeded,
-            model.iter().flatten().count()
-        );
+        assert_eq!(ready_stripes.seeded(), model.iter().flatten().count());
         assert!(
             ready_stripes.candidates().map(|(p, k, _)| (p, k)).eq(ranked
                 .into_iter()

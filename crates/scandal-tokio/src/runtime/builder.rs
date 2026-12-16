@@ -56,7 +56,7 @@ impl fmt::Debug for ScanRuntimeBuilder {
 
 impl ScanRuntimeBuilder {
     /// Creates a new builder with default `256 MiB` segment budget, `IoLimits::default()`,
-    /// and a `16 MiB + 4 MiB` `S3FifoCache`.
+    /// and no block cache (`None`).
     #[must_use]
     pub fn new() -> Self {
         Self {

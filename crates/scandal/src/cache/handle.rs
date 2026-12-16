@@ -56,17 +56,6 @@ impl fmt::Debug for ScanKvCache {
     }
 }
 
-struct TransientFlightGuard<'a> {
-    flights: &'a FlightTable<CacheKey, Option<ByteBuffer>>,
-    key: CacheKey,
-}
-
-impl Drop for TransientFlightGuard<'_> {
-    fn drop(&mut self) {
-        let _ = self.flights.remove(&self.key);
-    }
-}
-
 impl ScanKvCache {
     /// Returns `true` when the underlying [`KvCache`] backend is purely in-memory.
     #[must_use]
@@ -143,11 +132,27 @@ impl ScanKvCache {
 
     /// Looks up `key` with single-flight deduplication across concurrent callers.
     ///
+    /// - Bypasses [`FlightTable`] when `self.backend.is_in_memory()` is `true`.
     /// - Evicts the [`FlightTable`] slot immediately upon completion so `FlightTable` acts purely
     ///   as an in-flight RPC coalescer (never leaking unbounded memory alongside `backend`'s own
     ///   eviction/TTL policy!).
     /// - Degrades backend errors to `None` while incrementing `stats.errors`.
     pub fn get_single_flight(&self, key: CacheKey) -> BoxFuture<'_, Option<ByteBuffer>> {
+        if self.backend.is_in_memory() {
+            return Box::pin(async move {
+                self.stats.lookups.fetch_add(1, Ordering::Relaxed);
+                let outcome = match self.backend.get(key).await {
+                    Ok(opt_buf) => opt_buf,
+                    Err(_) => {
+                        self.stats.errors.fetch_add(1, Ordering::Relaxed);
+                        None
+                    }
+                };
+                self.record_lookup_outcome(&outcome);
+                outcome
+            });
+        }
+
         Box::pin(async move {
             self.stats.lookups.fetch_add(1, Ordering::Relaxed);
 
@@ -178,18 +183,23 @@ impl ScanKvCache {
                 }
             };
 
-            match &outcome {
-                Some(buf) => {
-                    self.stats.hits.fetch_add(1, Ordering::Relaxed);
-                    let len = u64::try_from(buf.len()).unwrap_or(u64::MAX);
-                    self.stats.bytes_read.fetch_add(len, Ordering::Relaxed);
-                }
-                None => {
-                    self.stats.misses.fetch_add(1, Ordering::Relaxed);
-                }
-            }
+            self.record_lookup_outcome(&outcome);
             outcome
         })
+    }
+
+    #[inline]
+    fn record_lookup_outcome(&self, outcome: &Option<ByteBuffer>) {
+        match outcome {
+            Some(buf) => {
+                self.stats.hits.fetch_add(1, Ordering::Relaxed);
+                let len = u64::try_from(buf.len()).unwrap_or(u64::MAX);
+                self.stats.bytes_read.fetch_add(len, Ordering::Relaxed);
+            }
+            None => {
+                self.stats.misses.fetch_add(1, Ordering::Relaxed);
+            }
+        }
     }
 
     async fn drive_leader(
@@ -197,23 +207,15 @@ impl ScanKvCache {
         key: CacheKey,
         leader: FlightLeader<CacheKey, Option<ByteBuffer>>,
     ) -> Option<ByteBuffer> {
-        // Ensure that once `leader.complete(Ok(..))` transitions the slot to `FlightState::Ready`,
-        // we immediately remove the slot from `self.flights` so `FlightTable` never retains entries
-        // permanently past the in-flight window. Followers holding `Arc<FlightSlot>` still read
-        // `FlightState::Ready` from their existing slot handle without losing the result!
-        let _cleanup = TransientFlightGuard {
-            flights: &self.flights,
-            key,
-        };
         match self.backend.get(key).await {
             Ok(opt_buf) => {
-                leader.complete(Ok(opt_buf.clone()));
+                leader.complete_transient(Ok(opt_buf.clone()));
                 opt_buf
             }
             Err(err) => {
                 self.stats.errors.fetch_add(1, Ordering::Relaxed);
                 let shared_err = Arc::new(vortex_err!("KvCache::get failed: {err}"));
-                leader.complete(Err(shared_err));
+                leader.complete_transient(Err(shared_err));
                 None
             }
         }

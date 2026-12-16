@@ -96,7 +96,7 @@ impl VortexLayoutLowerer for FlatLowerer {
             preloaded,
             array_ctx: flat.array_ctx().clone(),
             array_tree: flat.array_tree().cloned(),
-            cache_segment: cx.retain_segments(),
+            cache_segment: cx.retain_segments() || cx.in_list_elements(),
             defer_canonical: cx.shared_state().defer_canonical(),
             decoded_cache: Arc::clone(cx.shared_state().decoded_segments()),
             object_id: cx.object_id(),
@@ -155,26 +155,18 @@ impl VortexFlatLeaf {
         &self.segment_ids
     }
 
-    // A split can arrive as a lowered window or as a selection in a
-    // shared leaf (ranked spans, list elements, or WindowedPlan). In each
-    // case a later consumer can still need the rest of the same segment.
-    fn should_cache_segment(&self, rows: Option<&RowSet>) -> bool {
-        self.cache_segment
-            || self.row_count < self.full_row_count
-            || rows
-                .and_then(RowSet::bounds)
-                .is_some_and(|bounds| bounds.start > 0 || bounds.end < self.row_count)
+    // A split can arrive as a lowered window or as a list-element/dict-value
+    // shared leaf. In each case a later consumer can still need the rest of the
+    // same segment.
+    const fn should_cache_segment(&self) -> bool {
+        self.cache_segment || self.row_count < self.full_row_count
     }
 
-    fn decode_raw_segment(
-        &self,
-        rows: Option<&RowSet>,
-        bufs: &ReadBuffers,
-    ) -> VortexResult<ArrayRef> {
+    fn decode_raw_segment(&self, bufs: &ReadBuffers) -> VortexResult<ArrayRef> {
         let Some(&seg_id) = self.segment_ids.first() else {
             vortex_bail!("VortexFlatLeaf has no segments");
         };
-        let use_cache = self.should_cache_segment(rows);
+        let use_cache = self.should_cache_segment();
         if use_cache
             && let Some(cached) = self.decoded_cache.get_for_object(self.object_id, *seg_id)
         {
@@ -352,7 +344,7 @@ impl LeafNode for VortexFlatLeaf {
         {
             return;
         }
-        let retain_raw = self.should_cache_segment(Some(rows));
+        let retain_raw = self.should_cache_segment();
         for spec in &self.segment_specs {
             let target = ReadTarget::new(
                 self.object_id,
@@ -393,7 +385,7 @@ impl LeafNode for VortexFlatLeaf {
             a.slice(lo..hi)
         };
 
-        let mut array = self.decode_raw_segment(Some(rows), bufs)?;
+        let mut array = self.decode_raw_segment(bufs)?;
         // Slice codes directly so a lazy slice cannot hide an embedded dictionary.
         let storage_arr_owned: ArrayRef;
         let (ext_dtype, dict_opt) = if let Some(ext) = array.as_opt::<Extension>() {
@@ -504,7 +496,7 @@ impl VortexFlatLeaf {
         order: SortOrder,
         bufs: &ReadBuffers,
     ) -> VortexResult<RowSet> {
-        let mut raw = self.decode_raw_segment(None, bufs)?;
+        let mut raw = self.decode_raw_segment(bufs)?;
         // The sort guarantee applies only inside this logical leaf.
         // Search the advertised rows, including their own null span.
         if self.row_window != (0..self.full_row_count) {

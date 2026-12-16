@@ -269,7 +269,7 @@ impl WorkerExecutor for PumpExecutor<'_> {
 
     fn before_compute(&mut self) -> VortexResult<()> {
         // A batch can return directly without a core Yield.
-        *self.remaining = self.compute_budget() - 1;
+        *self.remaining = self.remaining.saturating_sub(1);
         Ok(())
     }
 

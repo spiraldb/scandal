@@ -29,9 +29,8 @@ pub struct ObjectLatencyProfile {
 impl ObjectLatencyProfile {
     /// Bytes one stream can transfer during a dependent read's latency.
     #[must_use]
-    pub fn round_trip_bytes(self) -> u64 {
-        (u128::from(self.rtt_ns) * u128::from(self.bandwidth_bytes_per_sec) / 1_000_000_000)
-            .min(u128::from(u64::MAX)) as u64
+    pub const fn round_trip_bytes(self) -> u64 {
+        self.breakeven_bytes()
     }
 
     /// Default cloud object-store (`S3` / `GCS` / `ADLS`) TTFB (`30 ms`).
@@ -403,7 +402,7 @@ impl LateMatCostGate {
     #[inline]
     #[must_use]
     pub const fn can_consider_adaptive_fusion(&self, profile: ObjectLatencyProfile) -> bool {
-        profile.rtt_ns >= self.min_rtt_ns_for_fusion || profile.rtt_ns > 0
+        profile.rtt_ns > 0 || self.min_rtt_ns_for_fusion == 0
     }
 
     /// Returns `true` when Wave 1 should eagerly coalesce remaining filter-column reads

@@ -56,7 +56,6 @@ mod splits;
 pub mod stats;
 #[cfg(test)]
 mod tests;
-pub mod variant;
 
 /// Cached static [`vortex_layout::LayoutId`]s so hot layout checks never acquire the global string interner lock.
 pub(crate) mod layout_ids {
@@ -138,7 +137,6 @@ pub use stats::{
 };
 #[cfg(test)]
 pub(crate) use tests::ObjectStoreIoPump;
-pub use variant::VortexVariantProjector;
 
 /// Default target rows per morsel when partitioning multi-block Vortex `StructLayout`s (`16,384` rows = 2 zones).
 pub use scandal::kernel::morsel::DEFAULT_CHUNK_ROWS as DEFAULT_VORTEX_MORSEL_ROWS;

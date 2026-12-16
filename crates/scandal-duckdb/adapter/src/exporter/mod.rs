@@ -220,8 +220,8 @@ fn cached_values_dict(
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ReusableDict> {
     let key = values.addr();
-    if let Some(entry) = cache.dict_cache.get(&key) {
-        return Ok(entry.value().1.clone());
+    if let Some((_, dict)) = cache.dict_cache.get_cloned(&key) {
+        return Ok(dict);
     }
     let mut dict = ReusableDict::new(values.dtype().try_into()?, values.len())?;
     // ReusableDict's values must be flattened. When we call

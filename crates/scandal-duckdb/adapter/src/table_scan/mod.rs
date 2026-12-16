@@ -370,22 +370,23 @@ pub(crate) fn table_scan_scan(
         if local.cache.len() > MAX_CACHED_CONVERSIONS {
             local.cache.clear();
         }
-        let array = match global.scan.next_array(worker, waiting) {
-            Polled::Ready(None) => {
-                local.worker = None;
-                if let Some(cleanup) = global.cleanup {
-                    cleanup();
+        let array = loop {
+            match global.scan.next_array(worker, waiting) {
+                Polled::Ready(None) => {
+                    local.worker = None;
+                    if let Some(cleanup) = global.cleanup {
+                        cleanup();
+                    }
+                    return Ok(ReaderScan::Finished);
                 }
-                return Ok(ReaderScan::Finished);
-            }
-            Polled::Ready(Some(res)) => {
-                let array = res?;
-                if array.is_empty() {
-                    return Ok(ReaderScan::HaveMoreOutput);
+                Polled::Ready(Some(res)) => {
+                    let array = res?;
+                    if !array.is_empty() {
+                        break array;
+                    }
                 }
-                array
+                Polled::Blocked(wait) => return Ok(ReaderScan::Blocked(wait)),
             }
-            Polled::Blocked(wait) => return Ok(ReaderScan::Blocked(wait)),
         };
         let mut ctx = local
             .ctx

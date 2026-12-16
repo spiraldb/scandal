@@ -44,11 +44,29 @@ impl ColumnExporter for BoolExporter {
         // throwaway `Vec<bool>` allocation and the extra copy pass. The sliced
         // iterator already accounts for the buffer's bit offset.
         let dst = unsafe { vector.as_slice_mut(len) };
-        for (slot, bit) in dst
-            .iter_mut()
-            .zip(self.bit_buffer.slice(offset..(offset + len)).iter())
-        {
-            *slot = bit;
+        let slice = self.bit_buffer.slice(offset..(offset + len));
+        let bit_offset = slice.offset();
+        if bit_offset.is_multiple_of(8) {
+            let bytes = &slice.inner().as_slice()[bit_offset / 8..];
+            let (chunks, rem) = dst.as_chunks_mut::<8>();
+            for (chunk, &byte) in chunks.iter_mut().zip(bytes.iter()) {
+                chunk[0] = (byte & 1) != 0;
+                chunk[1] = (byte & 2) != 0;
+                chunk[2] = (byte & 4) != 0;
+                chunk[3] = (byte & 8) != 0;
+                chunk[4] = (byte & 16) != 0;
+                chunk[5] = (byte & 32) != 0;
+                chunk[6] = (byte & 64) != 0;
+                chunk[7] = (byte & 128) != 0;
+            }
+            let aligned_len = chunks.len() * 8;
+            for (slot, bit) in rem.iter_mut().zip(slice.slice(aligned_len..len).iter()) {
+                *slot = bit;
+            }
+        } else {
+            for (slot, bit) in dst.iter_mut().zip(slice.iter()) {
+                *slot = bit;
+            }
         }
 
         Ok(())

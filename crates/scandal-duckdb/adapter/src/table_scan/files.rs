@@ -107,11 +107,7 @@ impl BoundFiles {
             .ok_or_else(|| vortex_err!("a file scan needs at least one file"))?;
         let lease = io.register_object(first.clone());
         let query = Query::current(context);
-        let reuse = registration
-            .footer
-            .as_ref()
-            .filter(|_| is_remote_path(&first.identity.location))
-            .zip(query);
+        let reuse = registration.footer.as_ref().zip(query);
         // A format factory can depend on the entire path list. Revalidate
         // only single-file hits and keep subsequent directory members lazy.
         let hit = if let Some((cache, query)) = reuse

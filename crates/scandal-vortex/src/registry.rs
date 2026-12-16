@@ -486,7 +486,6 @@ struct CachedZoneStatsEntry {
 }
 
 type CachedSlotEntry = (LayoutRef, Option<LayoutRef>);
-type CachedChunkOffsetsEntry = (LayoutRef, Arc<[u64]>);
 type CachedMorselWindowsEntry = (
     LayoutRef,
     Option<Box<[FieldOrdinal]>>,
@@ -505,6 +504,7 @@ type CachedListElementsEntry = (LayoutRef, Option<Arc<SubtreeDemand>>, Weak<Plan
 pub struct DecodedZoneStatsCache {
     // A suspended file open can hand the cache to an owned decoder.
     entries: Arc<RwLock<FxHashMap<(ObjectId, u32), CachedZoneStatsEntry>>>,
+    single_file: bool,
 }
 
 impl DecodedZoneStatsCache {
@@ -512,6 +512,24 @@ impl DecodedZoneStatsCache {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates an empty single-file `DecodedZoneStatsCache` that normalizes all
+    /// `ObjectId` keys to `ObjectId(0)` so entries persist across queries.
+    #[must_use]
+    pub fn new_single_file() -> Self {
+        Self {
+            entries: Arc::new(RwLock::new(FxHashMap::default())),
+            single_file: true,
+        }
+    }
+
+    const fn key(&self, object_id: ObjectId, segment_id: u32) -> (ObjectId, u32) {
+        if self.single_file {
+            (ObjectId(0), segment_id)
+        } else {
+            (object_id, segment_id)
+        }
     }
 
     /// Returns `true` if `segment_id` (`ObjectId(0)`) is already cached.
@@ -523,7 +541,9 @@ impl DecodedZoneStatsCache {
     /// Returns `true` if `(object_id, segment_id)` is already cached.
     #[must_use]
     pub fn contains_for_object(&self, object_id: ObjectId, segment_id: u32) -> bool {
-        self.entries.read().contains_key(&(object_id, segment_id))
+        self.entries
+            .read()
+            .contains_key(&self.key(object_id, segment_id))
     }
 
     /// Looks up a cached `(StructArray, Arc<[ZoneStats]>)` by `segment_id` (`ObjectId(0)`).
@@ -559,7 +579,11 @@ impl DecodedZoneStatsCache {
         object_id: ObjectId,
         segment_id: u32,
     ) -> Option<(StructArray, Arc<[ZoneStats]>, Arc<PrebuiltZoneStatColumns>)> {
-        let entry = self.entries.read().get(&(object_id, segment_id)).cloned()?;
+        let entry = self
+            .entries
+            .read()
+            .get(&self.key(object_id, segment_id))
+            .cloned()?;
         let stats = entry
             .stats
             .get()
@@ -576,7 +600,7 @@ impl DecodedZoneStatsCache {
         segment_id: u32,
     ) -> Option<Arc<[ZoneStats]>> {
         let entries = self.entries.try_read()?;
-        let stats = entries.get(&(object_id, segment_id))?.stats.get()?;
+        let stats = entries.get(&self.key(object_id, segment_id))?.stats.get()?;
         stats.as_ref().ok().cloned()
     }
 
@@ -587,7 +611,12 @@ impl DecodedZoneStatsCache {
         segment_id: u32,
         extract: impl FnOnce(&StructArray) -> VortexResult<Vec<ZoneStats>>,
     ) -> VortexResult<Arc<[ZoneStats]>> {
-        let Some(entry) = self.entries.read().get(&(object_id, segment_id)).cloned() else {
+        let Some(entry) = self
+            .entries
+            .read()
+            .get(&self.key(object_id, segment_id))
+            .cloned()
+        else {
             vortex_bail!("missing decoded zone table for segment {segment_id}");
         };
         // The table is immutable. Extraction and any decode error are
@@ -631,7 +660,7 @@ impl DecodedZoneStatsCache {
     ) {
         self.entries
             .write()
-            .entry((object_id, segment_id))
+            .entry(self.key(object_id, segment_id))
             .or_insert_with(|| CachedZoneStatsEntry {
                 table,
                 stats: Arc::new(if stats.is_empty() {
@@ -665,8 +694,8 @@ fn hash_split_cols_key(split_cols: Option<&[FieldOrdinal]>) -> u64 {
     };
     let mut hasher = rustc_hash::FxHasher::default();
     1u8.hash(&mut hasher);
-    cols.len().min(16).hash(&mut hasher);
-    for col in cols.iter().take(16) {
+    cols.len().hash(&mut hasher);
+    for col in cols {
         col.0.hash(&mut hasher);
     }
     hasher.finish()
@@ -707,7 +736,7 @@ pub struct VortexSharedState {
     chunk_offsets: RwLock<FxHashMap<usize, CachedChunkOffsetsEntry>>,
     morsel_windows: RwLock<FxHashMap<MorselWindowsKey, CachedMorselWindowsEntry>>,
     #[allow(clippy::mutable_key_type)]
-    zone_proof_cache: RwLock<FxHashMap<(ObjectId, u32, ExactBoundExpr), Mask>>,
+    zone_proof_cache: RwLock<FxHashMap<(ObjectId, u32), FxHashMap<ExactBoundExpr, Mask>>>,
     decoded_segments: Arc<DecodedSegmentCache>,
     decoded_zone_stats: Arc<DecodedZoneStatsCache>,
     canonical_slots: Arc<CanonicalSlots>,
@@ -1043,8 +1072,11 @@ impl VortexSharedState {
         stats_seg_id: u32,
         proof: &ExactBoundExpr,
     ) -> Option<Mask> {
-        let key = (object_id, stats_seg_id, proof.clone());
-        self.zone_proof_cache.read().get(&key).cloned()
+        self.zone_proof_cache
+            .read()
+            .get(&(object_id, stats_seg_id))
+            .and_then(|m| m.get(proof))
+            .cloned()
     }
 
     /// Stores a file-wide static zone proof mask keyed by `(stats_seg_id, proof)` (`ObjectId(0)`).
@@ -1064,7 +1096,9 @@ impl VortexSharedState {
     ) {
         self.zone_proof_cache
             .write()
-            .entry((object_id, stats_seg_id, proof))
+            .entry((object_id, stats_seg_id))
+            .or_default()
+            .entry(proof)
             .or_insert(mask);
     }
 
@@ -1082,11 +1116,14 @@ impl VortexSharedState {
         object_id: ObjectId,
         segment_id: u32,
     ) -> Option<BufferHandle> {
-        self.preloaded_by_object
-            .read()
-            .get(&(object_id, segment_id))
-            .cloned()
-            .or_else(|| self.preloaded_segments.get(&segment_id).cloned())
+        if self
+            .has_preloaded_by_object
+            .load(std::sync::atomic::Ordering::Acquire)
+            && let Some(buf) = self.preloaded_by_object.read().get(&(object_id, segment_id))
+        {
+            return Some(buf.clone());
+        }
+        self.preloaded_segments.get(&segment_id).cloned()
     }
 
     /// Returns the shared [`DecodedSegmentCache`].

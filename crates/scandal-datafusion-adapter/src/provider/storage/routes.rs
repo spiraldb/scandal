@@ -64,6 +64,7 @@ impl TableIo {
         scheduler: Arc<IoScheduler>,
         coalesce: Option<CoalesceConfig>,
     ) -> Self {
+        let tokio_handle = tokio::runtime::Handle::try_current().ok();
         let (driver, destination): (Arc<dyn HostIoDriver>, _) = match &source {
             Source::Local(_) => {
                 let driver = Arc::new(LocalFileDriver::new());
@@ -75,7 +76,7 @@ impl TableIo {
             Source::Store { store, .. } => {
                 let driver = Arc::new(ObjectStoreDriver::new(
                     Arc::clone(store),
-                    tokio::runtime::Handle::try_current().ok(),
+                    tokio_handle.clone(),
                 ));
                 (
                     Arc::<ObjectStoreDriver>::clone(&driver),
@@ -85,7 +86,7 @@ impl TableIo {
         };
         Self::new(
             source,
-            SharedIoPump::try_new(scheduler, driver)
+            SharedIoPump::with_executor(scheduler, driver, tokio_handle)
                 .unwrap_or_else(|_| unreachable!("standalone driver")),
             destination,
             coalesce,

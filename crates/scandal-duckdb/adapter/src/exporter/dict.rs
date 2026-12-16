@@ -98,8 +98,8 @@ pub(crate) fn new_exporter_with_flatten(
     if flatten {
         let canonical = cache
             .canonical_cache
-            .get(&values_key)
-            .map(|entry| entry.value().1.clone());
+            .get_cloned(&values_key)
+            .map(|(_, c)| c);
         let canonical = match canonical {
             Some(c) => c,
             None => {

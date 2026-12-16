@@ -104,6 +104,11 @@ fn overlap(source: &Range<u64>, wanted: &Range<u64>) -> Option<Range<usize>> {
     (start < end).then_some(start..end)
 }
 
+enum Lookup {
+    Hit(PhysicalReadResult),
+    Fill(Fill),
+}
+
 impl<'a> ReadThrough<'a> {
     fn new(
         router: &'a RuntimeIoRouter,
@@ -151,7 +156,7 @@ impl<'a> ReadThrough<'a> {
     }
 
     // Async preflight must leave misses uncounted until the real lookup.
-    fn lookup(&self, preflight: bool) -> Option<Fill> {
+    fn lookup(&self, preflight: bool) -> Option<Lookup> {
         let range = self.request.read.response_range(self.size)?;
         let first = range.start / self.keys.block_size;
         let past = if range.is_empty() {
@@ -159,6 +164,13 @@ impl<'a> ReadThrough<'a> {
         } else {
             range.end.div_ceil(self.keys.block_size)
         };
+        let align = self.request.read.alignment();
+        if past == first {
+            return Some(Lookup::Hit(PhysicalReadResult::new(
+                BufferHandle::new_host(ByteBufferMut::empty_aligned(align).freeze()),
+                self.size,
+            )));
+        }
         if preflight
             && past > first + 1
             && !(first..past).all(|b| {
@@ -168,12 +180,46 @@ impl<'a> ReadThrough<'a> {
         {
             return None;
         }
+        let first_key = self.keys.key(first, self.size);
+        let first_hit = self.cache.and_then(|c| {
+            if preflight {
+                c.get_if_present(&first_key)
+            } else {
+                c.get(&first_key)
+            }
+        });
         let len = usize::try_from(range.end - range.start).ok()?;
-        Some(Fill {
+        let Some(hit) = first_hit else {
+            self.kv?;
+            return Some(Lookup::Fill(Fill {
+                range,
+                out: ByteBufferMut::with_capacity_aligned(len, align),
+                blocks: first..past,
+            }));
+        };
+        if past == first + 1 {
+            let span = overlap(&self.block(first, self.size), &range)?;
+            let sliced = hit.slice(span);
+            if sliced.is_aligned(align) {
+                return Some(Lookup::Hit(PhysicalReadResult::new(
+                    BufferHandle::new_host(sliced),
+                    self.size,
+                )));
+            }
+            let mut out = ByteBufferMut::with_capacity_aligned(len, align);
+            out.extend_from_slice(sliced.as_slice());
+            return Some(Lookup::Hit(PhysicalReadResult::new(
+                BufferHandle::new_host(out.freeze()),
+                self.size,
+            )));
+        }
+        let mut fill = Fill {
             range,
-            out: ByteBufferMut::with_capacity_aligned(len, self.request.read.alignment()),
-            blocks: first..past,
-        })
+            out: ByteBufferMut::with_capacity_aligned(len, align),
+            blocks: (first + 1)..past,
+        };
+        fill.copy(&self.block(first, self.size), hit.as_slice())?;
+        Some(Lookup::Fill(fill))
     }
 
     // Stop at the first unresolved block. Neither the number of cache
@@ -195,7 +241,10 @@ impl<'a> ReadThrough<'a> {
     }
 
     async fn cached(&self, scheduler: Option<&IoScheduler>) -> Option<PhysicalReadResult> {
-        let mut fill = self.lookup(false)?;
+        let mut fill = match self.lookup(false)? {
+            Lookup::Hit(hit) => return Some(hit),
+            Lookup::Fill(fill) => fill,
+        };
         let mut missing = self.next_miss(&mut fill, false);
         if missing.is_none() {
             return fill.finish(self.size);
@@ -387,11 +436,16 @@ impl RuntimeIoRouter {
     ) -> Option<SharedVortexResult<PhysicalReadResult>> {
         let plan = ReadThrough::new(self, &pr, meta, block_size, Some(cache));
         // A synchronous lookup has no backend and can only inspect L1.
-        if let Some(mut fill) = plan.lookup(meta.is_async)
-            && plan.next_miss(&mut fill, meta.is_async).is_none()
-            && let Some(hit) = fill.finish(plan.size)
-        {
-            return Some(Ok(hit));
+        match plan.lookup(meta.is_async) {
+            Some(Lookup::Hit(hit)) => return Some(Ok(hit)),
+            Some(Lookup::Fill(mut fill))
+                if plan.next_miss(&mut fill, meta.is_async).is_none() =>
+            {
+                if let Some(hit) = fill.finish(plan.size) {
+                    return Some(Ok(hit));
+                }
+            }
+            _ => {}
         }
         if meta.is_async {
             return None;

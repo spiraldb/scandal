@@ -280,7 +280,6 @@ impl ObjectStoreDriver {
             }
             GetResultPayload::Stream(mut stream) => {
                 let mut first = None;
-                let mut last_ns = 0;
                 let mut full = None;
                 let mut parts = None;
                 let mut remaining = len;
@@ -295,9 +294,10 @@ impl ObjectStoreDriver {
                     remaining = remaining.checked_sub(chunk.len()).ok_or_else(|| {
                         Arc::new(vortex_err!("object payload exceeds response range"))
                     })?;
-                    if scheduler.is_some() {
-                        last_ns = u64::try_from(dispatch.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                        first.get_or_insert((last_ns, chunk.len()));
+                    if scheduler.is_some() && first.is_none() {
+                        let first_ns =
+                            u64::try_from(dispatch.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                        first = Some((first_ns, chunk.len()));
                     }
                     if chunk.len() == len {
                         full = Some(ByteBuffer::from(chunk).aligned(align));
@@ -315,6 +315,8 @@ impl ObjectStoreDriver {
                 if let (Some(scheduler), Some((first_ns, first_len))) = (scheduler, first)
                     && range == expected
                 {
+                    let last_ns =
+                        u64::try_from(dispatch.elapsed().as_nanos()).unwrap_or(u64::MAX);
                     scheduler.observe_transfer_sample_ns(
                         pr.object,
                         0,

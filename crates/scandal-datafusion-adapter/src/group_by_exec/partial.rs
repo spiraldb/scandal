@@ -143,13 +143,17 @@ pub(super) fn convert_raw_group_by_record_batch(
                 let cnt_arr: ArrowArrayRef = if cnt_field.is_nullable()
                     && let Some(u64_arr) = cnt_col.as_any().downcast_ref::<UInt64Array>()
                 {
-                    Arc::new(
-                        u64_arr
-                            .values()
-                            .iter()
-                            .map(|&c| (c > 0).then_some(c))
-                            .collect::<UInt64Array>(),
-                    )
+                    if u64_arr.null_count() == 0 && u64_arr.values().iter().all(|&c| c > 0) {
+                        Arc::clone(cnt_col)
+                    } else {
+                        Arc::new(
+                            u64_arr
+                                .values()
+                                .iter()
+                                .map(|&c| (c > 0).then_some(c))
+                                .collect::<UInt64Array>(),
+                        )
+                    }
                 } else {
                     reconcile_column_array(cnt_col, cnt_field)?
                 };

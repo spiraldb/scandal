@@ -412,28 +412,44 @@ impl CompositeKeySpec {
         leading_spans: &[(Range<u64>, ZoneKeySpan<Scalar>)],
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Vec<(Range<u64>, ZoneKeySpan<RowKey>)>> {
+        let mut out = Vec::with_capacity(leading_spans.len());
+        let first_dt = leading_spans.iter().find_map(|(_, span)| match span {
+            ZoneKeySpan::Bounded { min, .. } => Some(min.dtype()),
+            ZoneKeySpan::NullOnly => None,
+        });
+        let Some(dt) = first_dt else {
+            for (range, _) in leading_spans {
+                out.push((range.clone(), ZoneKeySpan::NullOnly));
+            }
+            return Ok(out);
+        };
+
+        let mut builder = vortex_array::builders::builder_with_capacity_in(
+            dt,
+            leading_spans.len() * 2,
+            vortex_array::memory::BufferAllocatorRef::static_ref(),
+        );
+        for (_, span) in leading_spans {
+            if let ZoneKeySpan::Bounded { min, max, .. } = span {
+                builder.append_scalar(min)?;
+                builder.append_scalar(max)?;
+            }
+        }
+        let arr = builder.finish();
         let lead_field = self.leading().to_row_sort_field();
         let lead_encoder = RowEncoder::new([lead_field]);
-        let mut out = Vec::with_capacity(leading_spans.len());
+        let tbl = RowKeyTable::from_list_view(lead_encoder.encode(&[arr], ctx)?, ctx)?;
 
+        let mut key_idx = 0usize;
         for (range, span) in leading_spans {
             match span {
                 ZoneKeySpan::NullOnly => {
                     out.push((range.clone(), ZoneKeySpan::NullOnly));
                 }
-                ZoneKeySpan::Bounded {
-                    min,
-                    max,
-                    has_nulls,
-                } => {
-                    let min_arr = ConstantArray::new(min.clone(), 1).into_array();
-                    let max_arr = ConstantArray::new(max.clone(), 1).into_array();
-                    let min_tbl =
-                        RowKeyTable::from_list_view(lead_encoder.encode(&[min_arr], ctx)?, ctx)?;
-                    let max_tbl =
-                        RowKeyTable::from_list_view(lead_encoder.encode(&[max_arr], ctx)?, ctx)?;
-                    let mut min_rk = min_tbl.key_at(0);
-                    let mut max_rk = max_tbl.key_at(0);
+                ZoneKeySpan::Bounded { has_nulls, .. } => {
+                    let mut min_rk = tbl.key_at(key_idx);
+                    let mut max_rk = tbl.key_at(key_idx + 1);
+                    key_idx += 2;
                     if min_rk.as_bytes() > max_rk.as_bytes() {
                         std::mem::swap(&mut min_rk, &mut max_rk);
                     }
