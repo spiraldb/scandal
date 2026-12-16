@@ -215,10 +215,16 @@ impl LazyNode for VortexFileNode {
     }
 
     fn exact_summary(&self, request: &AggRequest) -> Option<Scalar> {
+        if self.target_schema.is_some() {
+            return None;
+        }
         self.exact_from_footer(request)
     }
 
     fn value_bound(&self, request: &ValueBound) -> Option<Scalar> {
+        if self.target_schema.is_some() {
+            return None;
+        }
         self.bound_from_footer(request)
     }
 
@@ -227,13 +233,15 @@ impl LazyNode for VortexFileNode {
         request: &'a ExpansionRequest,
         io: &'a mut IoContext<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<scandal::plan::Plan>>> {
-        let planned = self.plan_for(request, io);
         async move {
-            let plan = planned.await?.into_plan(request);
             if let Some(evol) = &self.target_schema {
+                let scan_req = scandal::plan::ScanRequest::new(None, scandal::plan::Emit::All)
+                    .with_deletes_opt(request.deletes().cloned());
+                let phys_req = scan_req.for_expansion(&self.session);
+                let plan = self.plan_for(&phys_req, io).await?.into_plan(&phys_req);
                 return evol.evolve_plan(plan, None);
             }
-            Ok(plan)
+            Ok(self.plan_for(request, io).await?.into_plan(request))
         }
         .boxed()
     }
