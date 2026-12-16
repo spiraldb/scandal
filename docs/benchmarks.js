@@ -94,6 +94,7 @@
   function speedLabel(speedup) {
     if (speedup === null) return "—";
     if (speedup >= 1.005) return `${speedup.toFixed(2)}× faster`;
+    if (speedup <= 0.5) return `${(1 / speedup).toFixed(2)}× as long`;
     const change = (1 / speedup - 1) * 100;
     if (Math.abs(change) < 0.05) return "Same time";
     return `${Math.abs(change).toFixed(1)}% ${change > 0 ? "longer" : "less time"}`;
@@ -171,5 +172,122 @@
         <td>${row.page_rows.toLocaleString("en-US")}</td><td>${ms(row.first_ms)}</td>
         <td>${ms(row.total_ms)}</td><td>${row.gets ?? "—"}</td></tr>`
     ).join("");
+  }
+
+  // Derive every current comparison from the same published measurements.
+  function table(headings, rows, caption = "") {
+    return `<table class="evidence">${caption ? `<caption>${caption}</caption>` : ""}
+      <thead><tr>${headings.map(h => `<th scope="col">${h}</th>`).join("")}</tr></thead>
+      <tbody>${rows.map(([label, ...cells]) => `<tr><th scope="row">${label}</th>
+        ${cells.map(value => `<td>${value}</td>`).join("")}</tr>`).join("")}</tbody></table>`;
+  }
+
+  const { rules_off: off } = records.sql.data;
+  const hasPairs = off && Object.keys(off).length > 0;
+  const pair = (q, j) => [off[q][j], local.df[q][2 * j + 1]];
+  const impact = ([a, b]) => `<strong>${speedLabel(a / b)}</strong><span class="detail">${ms(a)} → ${ms(b)}</span>`;
+  const ruleTable = (labels, caption) => table(["Query", "Parquet", "Vortex"],
+    labels.map(q => [q, impact(pair(q, 0)), impact(pair(q, 1))]), caption);
+
+  for (const el of document.querySelectorAll("[data-rule-query], [data-rules]")) {
+    if (!hasPairs) {
+      el.textContent = "This SQL run has no matching measurements with rules disabled.";
+      continue;
+    }
+    if (el.dataset.ruleQuery) {
+      el.innerHTML = ruleTable(el.dataset.ruleQuery.split(" "), "DataFusion · ScanDAL rules off → on (ms)");
+      continue;
+    }
+
+    const labels = Object.keys(local.df);
+    const rows = Object.keys(summary).map(suite => {
+      const subset = labels.filter(q => q.startsWith("CB-") === suite.startsWith("ClickBench"));
+      return [suite, ...[0, 1].map(j => impact(geometricMeans(subset.map(q => pair(q, j)))))];
+    });
+    const ranked = [0, 1].map(j => labels.map(q => {
+      const times = pair(q, j);
+      return { q, times, speed: times[0] / times[1] };
+    }).sort((a, b) => b.speed - a.speed));
+    for (const [name, index] of [["Highest speedup", 0], ["Lowest speedup", -1]]) {
+      rows.push([name, ...ranked.map(group => {
+        const { q, times } = group.at(index);
+        return `<span class="detail">${q}</span>${impact(times)}`;
+      })]);
+    }
+    el.innerHTML = table(["Local NVMe", "Parquet", "Vortex"], rows);
+    if (el.dataset.rules === "all") {
+      el.insertAdjacentHTML("beforeend",
+        ruleTable(labels.filter(q => !q.startsWith("CB-")), "TPC-H · Rules off → on (ms)") +
+        ruleTable(labels.filter(q => q.startsWith("CB-")), "ClickBench · Rules off → on (ms)"));
+    }
+    el.insertAdjacentHTML("beforeend",
+      `<div class="links"><a href="${records.sql.directory}/df-${records.sql.workers}.txt">DataFusion samples</a></div>`);
+  }
+
+  const variation = document.querySelector("[data-variation]");
+  if (variation) {
+    const ranges = records.taxi.data.warm_ranges["s3/limit/DF"];
+    const range = engine => ranges[engine].map(v => v.toFixed(1)).join("–");
+    variation.innerHTML = `For the DataFusion Parquet limit on S3, the ${records.taxi.rounds - 1} warm runs ranged from
+      ${range("df-parquet")} ms with the native reader and ${range("scandal-df-parquet+opt")} ms with ScanDAL.
+      The headline compares medians. <a href="${records.taxi.directory}/${files["s3/limit/DF"]}" download>Download these samples</a>`;
+  }
+
+  const probeRows = records.probes.data;
+  const totals = document.querySelector("[data-probe-totals]");
+  if (totals && probeRows.Vortex.total_ms) {
+    totals.innerHTML = table(["Format", "Uncached", "Cached", "Change"],
+      Object.entries(probeRows).map(([format, row]) => [format, ms(row.uncached_total_ms),
+        ms(row.total_ms), speedLabel(row.uncached_total_ms / row.total_ms)]),
+      "Ten batches · Simulated storage (ms)");
+  } else if (totals) {
+    totals.textContent = "This capture only includes warm measurements.";
+  }
+
+  const io = document.querySelector("[data-io]");
+  if (io) {
+    io.innerHTML = table(["Query", "GETs", "Peak", "Time (ms)"], ["Q6", "CB-Q2"].map(q => {
+      const { baseline, scandal } = storage[q];
+      return [q, ...[2, 4].map(i => `${baseline[i]} → ${scandal[i]}`), impact([baseline[0], scandal[0]])];
+    }));
+  }
+
+  const mergeRows = records.merge.data;
+  const pageCost = document.querySelector("[data-page-cost]");
+  if (pageCost) {
+    pageCost.innerHTML = table(["Storage", "First batch", "Completion"], ["Local", "Simulated"].map(label => {
+      const pages = mergeRows.filter(r => (r.store === "local") === (label === "Local"));
+      const large = pages.find(r => r.page_rows === 65536);
+      const small = pages.find(r => r.page_rows === 8192);
+      return [label, impact([large.first_ms, small.first_ms]), impact([large.total_ms, small.total_ms])];
+    }), "65,536 → 8,192 rows per page (ms)");
+  }
+  const workerView = document.querySelector("[data-workers]");
+  if (workerView) {
+    workerView.innerHTML = table(["ScanDAL", "Parquet", "Vortex"], ["df", "duck"].map(host => {
+      const columns = readers.filter(r => r.id.startsWith(host));
+      return [columns[0].host, ...columns.map(({ id }) => impact([scaling[id][0][1], scaling[id].at(-1)[1]]))];
+    }), `${workers[0]} → ${workers.at(-1)} workers (ms)`);
+  }
+
+  const findings = document.querySelector("[data-findings]");
+  if (findings) {
+    const { local: disk, s3 } = taxi["df-pq"];
+    const probe = probeRows.Vortex;
+    const remote = mergeRows.filter(r => r.store !== "local");
+    const large = remote.find(r => r.page_rows === 65536);
+    const small = remote.find(r => r.page_rows === 8192);
+    const compare = (label, a, b) => `<span><small>${label}</small><strong>${speedLabel(a / b)}</strong></span>`;
+    const question = (href, title, subtitle, first, second) =>
+      `<a href="${href}"><span>${title}<small>${subtitle}</small></span>${first}${second}</a>`;
+    findings.innerHTML = question("#taxi", "Is ScanDAL faster for a small LIMIT?", "1,024 taxi matches · DataFusion Parquet",
+      compare("Local NVMe", ...disk[2]), compare("Public S3", ...s3[2]))
+      + (probe.total_ms ? question("#probes", "Does a warm cache tell the whole story?", "Vortex probes · Cache off → on",
+        compare("Warm median", probe.uncached_ms, probe.p50_ms),
+        compare("All ten batches", probe.uncached_total_ms, probe.total_ms)) : "")
+      + question("#merge", "Should I fetch smaller pages?", "Sorted merge · 65,536 → 8,192 rows per page",
+        compare("First batch", large.first_ms, small.first_ms), compare("Completion", large.total_ms, small.total_ms))
+      + (hasPairs ? question("features.html#optimizer", "Should I enable the optimizer rules?", "ClickBench on NVMe · DataFusion rules off → on",
+        compare("Q24 · Vortex", ...pair("CB-Q24", 1)), compare("Q1 · Parquet", ...pair("CB-Q1", 0))) : "");
   }
 })();

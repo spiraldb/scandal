@@ -65,6 +65,7 @@ def xeon(path, rounds):
 
 def sql(source, workers, rounds, hosts, queries):
     runs = {}
+    rules_off = {}
     for host in hosts:
         with (source / f"{host}-{workers}.txt").open() as stream:
             if host == "duck":
@@ -75,8 +76,11 @@ def sql(source, workers, rounds, hosts, queries):
                     groups[query] = {e: median(v for i, v in times.items() if i)
                                      for e, times in engines.items()}
         matched(groups, queries, host)
+        if host == "df":
+            # Keep the same ScanDAL reader on both sides of the rule comparison.
+            rules_off = {q: [groups[q][f"scandal-df-{fmt}"] for fmt in FORMATS] for q in queries}
         runs[host] = {q: [groups[q][reader] for reader in READERS[host]] for q in queries}
-    return runs
+    return runs, rules_off
 
 
 def summary(local):
@@ -97,12 +101,16 @@ def summary(local):
 
 
 def taxi(source, rounds):
-    samples, checks, links = {}, {}, {}
+    samples, checks, links, ranges = {}, {}, {}, {}
     for path in sorted(source.glob("taxi-*.csv")):
         key, runs = taxi_report.read(path, checks, rounds)
         require(key not in samples, f"duplicate taxi file {key}")
         samples[key] = {engine: median(values[1:]) / 1000 for engine, values in runs.items()}
         links["/".join(key)] = path.name
+        ranges["/".join(key)] = {
+            engine: [min(values[1:]) / 1000, max(values[1:]) / 1000]
+            for engine, values in runs.items()
+        }
     matched(samples, product(("local", "s3"), WORKLOADS, ("DF", "DuckDB")), "taxi groups")
     pairs = {}
     for host, readers in (("df", taxi_report.DF), ("duck", taxi_report.DUCK)):
@@ -113,7 +121,7 @@ def taxi(source, rounds):
                 rows = [samples[store, q, "DF" if host == "df" else "DuckDB"] for q in WORKLOADS]
                 data[store] = [[row.get(native), row[scan]] for row in rows]
             pairs[f"{host}-{fmt}"] = data
-    return dict(pairs=pairs, files=links, checks=checks)
+    return dict(pairs=pairs, files=links, checks=checks, warm_ranges=ranges)
 
 
 def scaling(source, workers, rounds, historical):
@@ -171,13 +179,16 @@ def probes(path):
         if len(parts) == 9 and parts[2] in {"Probe + S3Fifo + Pinned", "Probe Uncached (0 MiB)"}:
             key = parts[0], parts[2].startswith("Probe +")
             require(parts[1] == "s3_30ms" and key not in groups, f"unexpected probe row {line}")
-            groups[key] = positive(float(parts[4].removesuffix("ms"))), float(parts[6].removesuffix("%"))
+            total, warm = (positive(float(cell.removesuffix("ms"))) for cell in parts[3:5])
+            groups[key] = total, warm, float(parts[6].removesuffix("%"))
     matched(groups, product(FORMATS.values(), (True, False)), "probes")
     result = {}
     for fmt in FORMATS.values():
-        cached, hit = groups[fmt, True]
+        total, cached, hit = groups[fmt, True]
+        uncached_total, uncached, _ = groups[fmt, False]
         require(0 <= hit <= 100, f"invalid cache hit rate {hit}")
-        result[fmt] = dict(p50_ms=cached, hit_pct=hit, speedup=groups[fmt, False][0] / cached)
+        result[fmt] = dict(p50_ms=cached, hit_pct=hit, speedup=uncached / cached,
+                           uncached_ms=uncached, total_ms=total, uncached_total_ms=uncached_total)
     return result
 
 
@@ -212,12 +223,13 @@ def read(suite, source, meta, *, publishing=False):
     if suite == "sql":
         if "recorded_in" in meta:
             local = xeon(source / "warm.csv", rounds)
+            rules_off = {}
         else:
             if publishing:
                 matched(meta["queries"], QUERIES, "publication query list")
                 require(meta["hosts"] == list(HOSTS), "publication requires both SQL hosts")
-            local = sql(source, meta["workers"], rounds, meta["hosts"], meta["queries"])
-        return dict(local=local, summary=summary(local))
+            local, rules_off = sql(source, meta["workers"], rounds, meta["hosts"], meta["queries"])
+        return dict(local=local, summary=summary(local), rules_off=rules_off)
     if suite == "scaling":
         return scaling(source, meta["workers"], rounds, "recorded_in" in meta)
     if suite == "taxi":

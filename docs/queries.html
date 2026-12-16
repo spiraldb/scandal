@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="description" content="Compare native readers with ScanDAL, then isolate the effect of enabling the ScanDAL optimizer rules in DataFusion.">
+<title>SQL results · ScanDAL</title>
+<link rel="icon" href="explainer/assets/favicon.svg">
+<script src="explainer/appearance.js"></script>
+<link rel="stylesheet" href="explainer/styles.css">
+<link rel="stylesheet" href="site.css">
+</head>
+<body data-site="benchmarks">
+<a class="skip-link" href="#main">Skip to content</a>
+<div id="sp-topbar"></div>
+<noscript><nav><a href="index.html">Overview</a> · <a href="benchmarks.html">Benchmarks</a> · <a href="docs.html">Documentation</a> · <a href="explainer/index.html">The Book</a></nav></noscript>
+<div class="layout">
+<main id="main">
+<h1>SQL results</h1>
+<nav class="benchmark-nav" aria-label="Benchmark views"><a href="benchmarks.html">Workloads</a><a href="features.html">By feature</a><a href="queries.html" aria-current="page">SQL results</a></nav>
+<p>There are two comparisons here. <a href="#local">Switch readers</a> in either engine, or <a href="#rules">keep ScanDAL and change the optimizer settings</a> in DataFusion. Each row includes planning through the last output batch.</p>
+<h2 id="local">Native reader vs ScanDAL</h2>
+<p>Compare native Parquet or Vortex v1 against ScanDAL in the same engine and format. DataFusion uses ScanDAL’s opt-in rules here. The suites cover all 22 TPC-H queries at SF1 and nine ClickBench queries on 10 million synthetic rows. Each query has equal weight in the geometric mean.</p>
+<p class="note" data-source="sql"></p>
+<p>Speedup is baseline time divided by ScanDAL time. Percentages show the change in elapsed time. Below each comparison, we show baseline → ScanDAL in milliseconds.</p>
+<figure class="comparison" data-sql>
+  <noscript><a href="results.md#local-sql">SQL timings</a></noscript>
+</figure>
+<div class="links"><a href="results.md#local-sql">All SQL timings</a><a href="explainer/plan.html#fig-zone-strip">Explore Q6 →</a></div>
+
+
+<h2 id="rules">DataFusion rules off vs on</h2>
+<p>Both sides use ScanDAL. The second run enables the full rule set with <code>with_scandal_optimizer_rules()</code>. Each pair shows rules off → on in milliseconds. A timing difference alone cannot tell us which rules fired.</p>
+<p class="note" data-source="sql"></p>
+<figure class="comparison" data-rules="all"><noscript>Enable JavaScript to compare the paired samples.</noscript></figure>
+<div class="links"><a href="features.html#optimizer">Explore the optimizer rules</a><a href="benchmarks.html#method">Method and sources</a></div>
+</main>
+<nav class="contents" aria-label="On this page"></nav>
+</div>
+<script src="explainer/shell.js"></script>
+<script src="site.js"></script>
+<script src="results.js"></script>
+<script src="benchmarks.js"></script>
+</body>
+</html>

@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="description" content="Find measurements for ScanDAL optimizer rules, late materialization, remote reads, cache behavior and merge page size.">
+<title>Benchmarks by feature · ScanDAL</title>
+<link rel="icon" href="explainer/assets/favicon.svg">
+<script src="explainer/appearance.js"></script>
+<link rel="stylesheet" href="explainer/styles.css">
+<link rel="stylesheet" href="site.css">
+</head>
+<body data-site="benchmarks">
+<a class="skip-link" href="#main">Skip to content</a>
+<div id="sp-topbar"></div>
+<noscript><nav><a href="index.html">Overview</a> · <a href="benchmarks.html">Benchmarks</a> · <a href="docs.html">Documentation</a> · <a href="explainer/index.html">The Book</a></nav></noscript>
+<div class="layout">
+<main id="main">
+<h1>Benchmarks by feature</h1>
+<nav class="benchmark-nav" aria-label="Benchmark views"><a href="benchmarks.html">Workloads</a><a href="features.html" aria-current="page">By feature</a><a href="queries.html">SQL results</a></nav>
+<p>Choose the part of the scan you want to understand. Some experiments change one setting. Others compare whole readers and show where to look next.</p>
+<nav class="feature-index" aria-label="Choose a feature">
+  <a href="#optimizer">DataFusion optimizer rules</a>
+  <a href="#top-k">Top-K zone ordering</a>
+  <a href="#aggregate">Aggregate pushdown</a>
+  <a href="#nested">Nested projection</a>
+  <a href="#join">Sorted probe joins</a>
+  <a href="#late">Late materialization</a>
+  <a href="#io">I/O scheduling</a>
+  <a href="#cache">Block caching</a>
+  <a href="#page-size">Merge page size</a>
+  <a href="#workers">Worker parallelism</a>
+</nav>
+
+<h2 id="optimizer">DataFusion optimizer rules</h2>
+<p>Should I enable <code>with_scandal_optimizer_rules()</code>? Both runs use ScanDAL on the same files. Compare the geometric mean across each suite with the best and worst individual results across both suites. Times show rules off → on in ms.</p>
+<figure class="comparison" data-rules="summary"></figure>
+<div class="links"><a href="queries.html#rules">Inspect all 31 queries</a><a href="docs.html#datafusion">Enable the rules</a></div>
+<p class="note" data-source="sql"></p>
+<p>The current run measures the effect of enabling the whole set of rules. The four rule studies below come from an <a href="BENCHMARKS.md">earlier NVMe experiment</a> with targeted queries. The <a href="https://github.com/spiraldb/scandal/blob/609097ad/crates/scandal-bench/benches/optimizer_rules_bench.rs">rule benchmark</a> checks the physical plan for the intended rewrite. Other rules can run too.</p>
+
+<h2 id="top-k">Top-K zone ordering</h2>
+<p>Can a reader stop after finding the best 20 rows? <code>TopKZoneOrderRule</code> visits promising zones early. Once the cutoff is strong enough, bounds can exclude the rest. Without useful bounds the same limit may still require a full scan.</p>
+<table>
+<thead><tr><th>Historical NVMe workload</th><th>Parquet</th><th>Vortex</th></tr></thead>
+<tbody><tr><th scope="row">20 largest order keys · 6M rows</th><td>—</td><td>12.62× faster</td></tr></tbody>
+</table>
+<p class="note"><a href="BENCHMARKS.md">Historical NVMe study</a> · No local Parquet figure was reported.</p>
+<p>For a related workload, <a href="benchmarks.html#ordered">ClickBench Q24</a> orders events by time and ID after filtering. Compare requests on simulated storage with the local rule comparison below. Only the local experiment holds the reader fixed.</p>
+<div data-rule-query="CB-Q24"></div>
+<div class="links"><a href="explainer/patterns.html#topk">How the cutoff works</a><a href="queries.html#rules">All local comparisons</a></div>
+
+<h2 id="aggregate">Aggregate pushdown</h2>
+<p>Can the scan combine partial results before handing rows to the engine? <code>AggregatePushdownRule</code> can use exact statistics for supported aggregates. A filter or expression may require reading the values instead.</p>
+<table>
+<thead><tr><th>Historical NVMe workload</th><th>Parquet</th><th>Vortex</th></tr></thead>
+<tbody><tr><th scope="row">Count, min, max and sum · 6M rows</th><td>4.50× faster</td><td>3.30× faster</td></tr></tbody>
+</table>
+<p class="note"><a href="BENCHMARKS.md">Historical NVMe study</a> · ScanDAL with the opt-in rules vs default ScanDAL execution.</p>
+<p>Two related queries have different requirements. ClickBench Q6 asks for the first and last dates. Q2 mixes sum, count and average. These local timings include every enabled rule.</p>
+<div data-rule-query="CB-Q6 CB-Q2"></div>
+<div class="links"><a href="benchmarks.html#parallel">Q2 under simulated latency</a><a href="explainer/why.html#why">Where aggregates run</a></div>
+
+<h2 id="nested">Nested projection</h2>
+<p>How much does reading a single field save? <code>NestedFieldProjectionRule</code> narrows the requested fields before decoding. The opportunity depends on the size of the siblings the query can skip.</p>
+<table>
+<thead><tr><th>Historical NVMe workload</th><th>Parquet</th><th>Vortex</th></tr></thead>
+<tbody><tr><th scope="row">Address ZIP only · 200K rows</th><td>6.54× faster</td><td>2.76× faster</td></tr></tbody>
+</table>
+<p class="note"><a href="BENCHMARKS.md">Historical NVMe study</a> · No paired nested projection experiment in the current Xeon run.</p>
+<div class="links"><a href="explainer/why.html#deep">Projection expressions</a></div>
+
+<h2 id="join">Sorted probe joins</h2>
+<p>What if only a handful of keys match? <code>SortedProbeJoinRule</code> can skip sorted ranges for a semi-join. An anti-join must still return the nonmatching rows.</p>
+<table>
+<thead><tr><th>Historical NVMe workload</th><th>Parquet</th><th>Vortex</th></tr></thead>
+<tbody>
+<tr><th scope="row">Keep matching rows · 6M rows</th><td>9.87× faster</td><td>8.34× faster</td></tr>
+<tr><th scope="row">Exclude matches · 6M rows</th><td>1.41× faster</td><td>2.40× faster</td></tr>
+</tbody>
+</table>
+<p class="note"><a href="BENCHMARKS.md">Historical NVMe study</a> · Each comparison uses its own default plan. The two queries also differ in what they return.</p>
+<div class="links"><a href="explainer/patterns.html#sorted-probe">How sorted probes skip ranges</a></div>
+
+<h2 id="late">Late materialization</h2>
+<p>Two filters return 1,920 rows each. How many pages have to be read to get the remaining columns? In an earlier Parquet experiment the same build did very different amounts of work depending on where matches landed.</p>
+<table>
+<thead><tr><th>Match layout</th><th>Range reads</th><th>Bytes transferred</th></tr></thead>
+<tbody>
+<tr><th scope="row">Clustered</th><td>4</td><td>16,464</td></tr>
+<tr><th scope="row">Scattered</th><td>120</td><td>433,680</td></tr>
+</tbody>
+</table>
+<p class="note"><a href="performance/predicate-work.md">Historical scheduling study</a> · In-memory profile, same tip build. This compares layouts. It does not isolate the effect of enabling late materialization.</p>
+<div class="links"><a href="benchmarks.html#taxi">Filtered taxi scan</a><a href="explainer/materialization.html">Move the matches yourself</a></div>
+
+<h2 id="io">I/O scheduling</h2>
+<p>Fewer requests and more overlap are different ways to cut latency. For the filtered sum, compare GETs with <a href="benchmarks.html#filtered">bytes requested</a>. For the full aggregate, compare GETs with peak requests in flight.</p>
+<div data-io></div>
+<p class="note">DataFusion on simulated storage · Native Parquet → ScanDAL. Both reader and scheduling policy change. Peak includes HEAD requests.</p>
+<div class="links"><a href="benchmarks.html#filtered">Q6 and Q2 counters</a><a href="explainer/io.html#coalesce">Coalescing nearby reads</a></div>
+
+<h2 id="cache">Block caching</h2>
+<p>What does a high hit rate buy when cold lookups interrupt a hot working set? Compare the same ScanDAL probes with the cache disabled and enabled. Times cover all ten batches, including the cold bursts.</p>
+<div data-probe-totals></div>
+<div class="links"><a href="benchmarks.html#probes">Warm medians and hit rates</a><a href="explainer/io.html">Reading remote data</a></div>
+
+<h2 id="page-size">Merge page size</h2>
+<p>Smaller key pages can deliver a batch earlier and still take longer to drain the stream. Compare both clocks for the same eight sorted inputs.</p>
+<div data-page-cost></div>
+<div class="links"><a href="benchmarks.html#merge">Page sizes and request counts</a><a href="explainer/patterns.html#merge">Merging sorted runs</a></div>
+
+<h2 id="workers">Worker parallelism</h2>
+<p>How much does each reader gain from more workers? The local ClickBench Q2 sweep compares each ScanDAL configuration with its own single-worker time. Check absolute times before choosing a reader.</p>
+<div data-workers></div>
+<div class="links"><a href="benchmarks.html#scaling">Full sweep with baselines</a><a href="explainer/parallel.html#scale">Scaling efficiency</a></div>
+</main>
+<nav class="contents" aria-label="On this page"></nav>
+</div>
+<script src="explainer/shell.js"></script>
+<script src="site.js"></script>
+<script src="results.js"></script>
+<script src="benchmarks.js"></script>
+</body>
+</html>
