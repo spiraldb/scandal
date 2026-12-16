@@ -382,13 +382,14 @@ impl ObjectStoreDriver {
         if pr.priority != scandal::io::DispatchPriority::Pioneer {
             return self.fetch_result(pr, scheduler).await;
         }
-        let delay_ms = scheduler
-            .and_then(|s| s.observed_rtt_ns(pr.object))
-            .map_or(policy.min_delay_ms, |rtt_ns| {
+        let delay_ms = scheduler.and_then(|s| s.observed_rtt_ns(pr.object)).map_or(
+            policy.min_delay_ms,
+            |rtt_ns| {
                 policy
                     .min_delay_ms
                     .max((rtt_ns / 1_000_000).saturating_mul(policy.rtt_multiplier))
-            });
+            },
+        );
         let primary = self.fetch_result(pr.clone(), scheduler);
         tokio::pin!(primary);
         let timer = tokio::time::sleep(std::time::Duration::from_millis(delay_ms));
