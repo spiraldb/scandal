@@ -1,19 +1,9 @@
-//! End-to-end zero-recompression `VortexPassthroughWriter` for LSM compaction (`#[cfg(feature = "merge")]`).
-//!
-//! Consumes [`MergeProgress`] directly from [`Merge`]:
-//! - On **`MergeProgress::PassthroughZone { source_idx, source_row_range, .. }`**: fetches the raw
-//!   compressed Vortex `Segment` bytes for that zone's layout subtree directly from input SST
-//!   `source_idx` via `IoScheduler` and copies the encoded data buffers **verbatim** into the output
-//!   `.vortex` file (**ZERO decompression, ZERO re-compression!**), remapping the zone's
-//!   `SegmentId`s and `ArrayNode` encoding indices cleanly into the output `LayoutTree` + `Footer`!
-//! - On **`MergeProgress::Batch(batch)`** (overlapping merged zones): encodes & compresses ONLY the
-//!   newly merged `ArrayRef` batch via `vortex-file`'s `WriteStrategyBuilder` (`BtrBlocks` / `ALP` /
-//!   `FSST` / `FoR` / `Dict` / `Zstd`) into fresh segments, splicing its per-column subtrees into
-//!   the same output `ChunkedLayout` + `ZonedLayout`!
-//!
-//! Produces a **100% standard, spec-compliant `.vortex` file** (`MAGIC_BYTES` + aligned segments +
-//! `FooterSerializer` flatbuffers + postscript + 8-byte `VTXF` EOF), readable unmodified by BOTH
-//! upstream `vortex-file` AND `scandal-vortex`.
+//! Compact sorted runs into one Vortex file. Copy independent segments from
+//! disjoint zones, remapping encoding IDs. Decode any shared inputs that cannot
+//! be spliced. Compress overlapping batches directly into the output segment
+//! sequence, then finalize zone summaries and the footer once.
+
+mod blocks;
 
 use crate::splits::unwrap_aux_wrappers;
 use std::num::NonZeroUsize;
@@ -46,12 +36,13 @@ use vortex_array::{
 };
 use vortex_buffer::{Alignment, ByteBuffer, ByteBufferMut};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
-use vortex_file::{Footer, MAGIC_BYTES, SegmentSpec, WriteOptionsSessionExt, WriteStrategyBuilder};
+use vortex_file::{Footer, MAGIC_BYTES, SegmentSpec};
 use vortex_io::VortexWrite;
 use vortex_layout::layouts::chunked::{Chunked, ChunkedLayout};
 use vortex_layout::layouts::dict::Dict;
 use vortex_layout::layouts::flat::{Flat, FlatLayout};
 use vortex_layout::layouts::struct_::{Struct, StructLayout};
+use vortex_layout::layouts::table::TableStrategy;
 use vortex_layout::layouts::zoned::{Zoned, ZonedLayout};
 use vortex_layout::segments::SegmentId;
 use vortex_layout::{LayoutChildType, LayoutContext, LayoutRef, layout_children};
@@ -84,9 +75,9 @@ pub struct PassthroughWriteStats {
     pub passthrough_rows: u64,
     /// Total raw compressed segment bytes copied verbatim from input SSTs into the output `.vortex` file.
     pub passthrough_bytes_copied: u64,
-    /// Number of overlapping `MergeProgress::Batch` windows compressed via `WriteStrategyBuilder`.
+    /// Number of overlapping `MergeProgress::Batch` windows compressed.
     pub recompressed_batches: usize,
-    /// Total rows compressed via `WriteStrategyBuilder` across overlapping batches.
+    /// Total rows compressed across overlapping batches.
     pub recompressed_rows: u64,
     /// Total bytes written to the output `.vortex` file (header + segments + footer + postscript + EOF).
     pub output_bytes: u64,
@@ -590,10 +581,7 @@ fn serialize_zoned_wrapper(
             include_padding: true,
         },
     )?;
-    let stats_align = stats_bufs
-        .first()
-        .map_or_else(Alignment::none, ByteBuffer::alignment);
-    let stats_seg_id = segments.append_segment(&stats_bufs, stats_align)?;
+    let stats_seg_id = segments.append_array(&stats_bufs)?;
     let stats_flat = FlatLayout::new(
         stats_rows,
         stats_dt,
@@ -644,6 +632,13 @@ impl SegmentCollector {
             bytes,
             specs: Vec::new(),
         }
+    }
+
+    fn append_array(&mut self, buffers: &[ByteBuffer]) -> VortexResult<SegmentId> {
+        let alignment = buffers
+            .first()
+            .map_or_else(Alignment::none, ByteBuffer::alignment);
+        self.append_segment(buffers, alignment)
     }
 
     fn append_segment(
@@ -702,7 +697,7 @@ pub struct VortexPassthroughWriter {
     runs: Vec<VortexRun>,
     dtype: DType,
     struct_fields: StructFields,
-    zone_block_rows: usize,
+    blocks: TableStrategy,
     array_ctx: ArrayContext,
     segments: SegmentCollector,
     /// Optional struct-level validity chunks (used only when top-level `dtype` is nullable).
@@ -743,11 +738,12 @@ impl VortexPassthroughWriter {
             .collect();
 
         Ok(Self {
+            blocks: blocks::block_strategy(&session, zone_rows),
             session,
             runs,
             dtype,
             struct_fields: sf,
-            zone_block_rows: zone_rows,
+
             array_ctx: ArrayContext::empty(),
             segments: SegmentCollector::new(),
             validity_chunks: Vec::new(),
@@ -1045,10 +1041,7 @@ impl VortexPassthroughWriter {
                             include_padding: true,
                         },
                     )?;
-                    let align = bufs
-                        .first()
-                        .map_or_else(Alignment::none, ByteBuffer::alignment);
-                    let new_seg_id = self.segments.append_segment(&bufs, align)?;
+                    let new_seg_id = self.segments.append_array(&bufs)?;
                     let new_flat = FlatLayout::new(
                         u64::try_from(slot_arr.len()).unwrap_or(0),
                         slot_arr.dtype().clone(),
@@ -1086,9 +1079,8 @@ impl VortexPassthroughWriter {
         Ok(())
     }
 
-    /// Compresses a newly merged `ArrayRef` batch from an overlapping `LoserTree` window using
-    /// `vortex-file`'s `WriteStrategyBuilder` (`BtrBlocks` / `ALP` / `FSST` / `FoR` / `Dict` / `Zstd`)
-    /// and appends its resulting segments into the output `.vortex` file.
+    /// Encode one overlapping batch as independent compressed column blocks.
+    /// Discard the writer on error. Some encoded segments may already be staged.
     pub async fn write_recompressed_batch(&mut self, batch: ArrayRef) -> VortexResult<()> {
         if batch.is_empty() {
             return Ok(());
@@ -1101,78 +1093,37 @@ impl VortexPassthroughWriter {
         );
         let batch_rows = u64::try_from(batch.len()).unwrap_or(0);
 
-        let strategy = WriteStrategyBuilder::from_session(&self.session)
-            // Our splice units must be self-contained. Keep the normal block
-            // compressor, but never build dictionaries across those blocks.
-            .with_probe_compressor(|sample: &ArrayRef, ctx: &mut vortex_array::ExecutionCtx| {
-                sample
-                    .clone()
-                    .execute::<Canonical>(ctx)
-                    .map(IntoArray::into_array)
-            })
-            .with_row_block_size(self.zone_block_rows)
-            .with_data_block_target_bytes(None)
-            .build();
-        let mut mini_bytes = ByteBufferMut::empty();
-        let summary = self
-            .session
-            .write_options()
-            .disable_editions()
-            // We splice only the data blocks. The final writer builds its own zone summaries.
-            .with_file_statistics(Vec::new())
-            .with_strategy(strategy)
-            .write(&mut mini_bytes, batch.clone().to_array_stream())
-            .await?;
-        let mini_buf = mini_bytes.freeze();
-        let mini_root = summary.footer().layout();
-        let mini_seg_map = summary.footer().segment_map();
-
-        let nfields = self.struct_fields.nfields();
-        let nullable_struct = self.dtype.is_nullable();
-
-        let mut computed_field_zones: Vec<Option<Vec<ZoneSummaryPiece>>> =
-            Vec::with_capacity(nfields);
-        if !nullable_struct {
-            let mut ctx = self.session.create_execution_ctx();
-            let batch_struct = batch.execute::<StructArray>(&mut ctx)?;
-            for field_idx in 0..nfields {
-                let field_arr = batch_struct.unmasked_field(field_idx).clone();
-                computed_field_zones.push(
-                    self.field_zone_builders[field_idx]
-                        .compute_array_zones(&field_arr, &self.session)?,
-                );
-            }
+        let root = self.encode_blocks(batch.clone()).await?;
+        let slot = |idx| {
+            root.slot(idx)?
+                .ok_or_else(|| vortex_err!("missing output slot {idx}"))
+        };
+        // Raw child values hidden by a null parent cannot prove zone bounds.
+        let fields = if self.dtype.is_nullable() {
+            None
         } else {
-            computed_field_zones.resize(nfields, None);
-        }
-
-        for slot_idx in 0..=nfields {
-            if slot_idx == 0 && !nullable_struct {
-                continue;
-            }
-            let Some(slot_layout) = mini_root.slot(slot_idx)? else {
-                vortex_bail!("mini compressed file missing slot {slot_idx}");
-            };
-            let data_layout = unwrap_aux_wrappers(&slot_layout)?;
-            let cloned = self.copy_block_layout(&data_layout, &mini_buf, mini_seg_map)?;
-            if slot_idx == 0 {
-                if cloned.is::<Chunked>() {
-                    for c in cloned.children()? {
-                        self.validity_chunks.push(c);
-                    }
-                } else {
-                    self.validity_chunks.push(cloned);
-                }
+            Some(batch.execute::<StructArray>(&mut self.session.create_execution_ctx())?)
+        };
+        // Publish the columns together after all summaries have succeeded.
+        let mut columns = Vec::with_capacity(self.field_pieces.len());
+        for (idx, builder) in self.field_zone_builders.iter().enumerate() {
+            let zones = if let Some(fields) = &fields {
+                builder.compute_array_zones(fields.unmasked_field(idx), &self.session)?
             } else {
-                let field_idx = slot_idx - 1;
-                let zones = computed_field_zones[field_idx].take();
-                self.field_pieces[field_idx].push(ColumnPiece {
-                    layout: cloned,
-                    zones,
-                });
-            }
+                None
+            };
+            columns.push(ColumnPiece {
+                layout: slot(idx + 1)?,
+                zones,
+            });
         }
 
+        if self.dtype.is_nullable() {
+            self.validity_chunks.push(slot(0)?);
+        }
+        for (pieces, column) in self.field_pieces.iter_mut().zip(columns) {
+            pieces.push(column);
+        }
         self.total_rows = self.total_rows.saturating_add(batch_rows);
         self.stats.recompressed_batches += 1;
         self.stats.recompressed_rows = self.stats.recompressed_rows.saturating_add(batch_rows);
@@ -1253,83 +1204,6 @@ impl VortexPassthroughWriter {
         sink.flush().await?;
         self.stats.output_bytes = total_written;
         Ok((footer, self.stats))
-    }
-
-    /// Copy the self-contained blocks from our mini-file, remapping segment
-    /// and array IDs. External runs can also contain shared dictionaries and
-    /// go through the separate passthrough path.
-    fn copy_block_layout(
-        &mut self,
-        layout: &LayoutRef,
-        file_buf: &ByteBuffer,
-        seg_map: &[SegmentSpec],
-    ) -> VortexResult<LayoutRef> {
-        if let Some(flat) = layout.as_opt::<Flat>() {
-            let old_id = usize::try_from(*flat.segment_id()).unwrap_or(usize::MAX);
-            let spec = seg_map
-                .get(old_id)
-                .ok_or_else(|| vortex_err!("missing mini-file segment {old_id}"))?;
-            let start = usize::try_from(spec.offset).unwrap_or(usize::MAX);
-            let end = start.saturating_add(usize::try_from(spec.length).unwrap_or(0));
-            vortex_ensure!(
-                end <= file_buf.len(),
-                "mini-file segment {start}..{end} out of bounds ({})",
-                file_buf.len()
-            );
-            let raw_slice = file_buf.slice(start..end).aligned(spec.alignment);
-            let (spliced_bufs, spliced_align, _) = remap_flat_segment_zero_decode(
-                &raw_slice,
-                spec.alignment,
-                flat.array_ctx(),
-                flat.array_tree(),
-                &self.array_ctx,
-            )?;
-            let new_seg_id = self.segments.append_segment(&spliced_bufs, spliced_align)?;
-            return Ok(FlatLayout::new(
-                layout.row_count(),
-                layout.dtype().clone(),
-                new_seg_id,
-                ReadContext::new(self.array_ctx.to_ids()),
-            )
-            .into_layout());
-        }
-
-        if layout.is::<Chunked>() {
-            let children = layout.children()?;
-            let mut new_children = Vec::with_capacity(children.len());
-            for child in children {
-                new_children.push(self.copy_block_layout(&child, file_buf, seg_map)?);
-            }
-            return Ok(ChunkedLayout::new(
-                layout.row_count(),
-                layout.dtype().clone(),
-                layout_children(new_children),
-            )
-            .into_layout());
-        }
-
-        if layout.is::<Struct>() {
-            let children = layout.children()?;
-            let mut new_children = Vec::with_capacity(children.len());
-            for child in children {
-                new_children.push(self.copy_block_layout(&child, file_buf, seg_map)?);
-            }
-            return Ok(
-                StructLayout::new(layout.row_count(), layout.dtype().clone(), new_children)
-                    .into_layout(),
-            );
-        }
-
-        if layout.is::<Zoned>()
-            && let Some(data) = layout.slot(0)?
-        {
-            return self.copy_block_layout(&data, file_buf, seg_map);
-        }
-
-        vortex_bail!(
-            "unsupported layout `{}` in copy_block_layout",
-            layout.encoding_id()
-        )
     }
 }
 

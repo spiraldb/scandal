@@ -4287,6 +4287,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "vortex-array",
+ "vortex-btrblocks",
  "vortex-buffer",
  "vortex-error",
  "vortex-expr",

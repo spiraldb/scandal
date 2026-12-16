@@ -1020,6 +1020,55 @@ fn layout_fully_zoned_covered(layout: &LayoutRef) -> VortexResult<bool> {
 mod tests {
     use super::*;
 
+    use vortex_array::arrays::ListArray;
+    use vortex_buffer::BitBuffer;
+
+    #[test]
+    fn direct_blocks_preserve_nullable_rows_across_batches() -> VortexResult<()> {
+        vx_block_on(|handle| async move {
+            let session = make_session().with_handle(handle);
+            let mut ctx = session.create_execution_ctx();
+            let lists = ListArray::try_new(
+                PrimitiveArray::from_iter(0..12_i64).into_array(),
+                PrimitiveArray::from_iter([0u32, 2, 3, 3, 4, 6, 7, 10, 11, 12]).into_array(),
+                Validity::NonNullable,
+                &mut ctx,
+            )?;
+            let rows = StructArray::try_new(
+                FieldNames::from(["key", "values"]),
+                vec![
+                    PrimitiveArray::from_iter([1_i64, 999, 3, 4, 5, 6, 7, 8, 9]).into_array(),
+                    lists.into_array(),
+                ],
+                9,
+                Validity::from(BitBuffer::from_iter((0..9).map(|i| i != 1 && i != 8))),
+            )?
+            .into_array();
+            let mut writer = VortexPassthroughWriter::try_with_zone_block_rows(
+                session.clone(),
+                vec![],
+                rows.dtype().clone(),
+                4,
+            )?;
+            writer.write_recompressed_batch(rows.clone()).await?;
+            writer.write_recompressed_batch(rows.slice(2..7)?).await?;
+            let mut bytes = ByteBufferMut::empty();
+            writer.finish(&mut bytes).await?;
+
+            let file = session.open_options().open_buffer(bytes.freeze())?;
+            let chunks: Vec<_> = file.scan()?.into_array_stream()?.try_collect().await?;
+            let actual = ChunkedArray::try_new(chunks, rows.dtype().clone())?.into_array();
+            assert_eq!(actual.len(), 14);
+            for (out, source) in (0..9).chain(2..7).enumerate() {
+                assert_eq!(
+                    actual.execute_scalar(out, &mut ctx)?,
+                    rows.execute_scalar(source, &mut ctx)?
+                );
+            }
+            Ok(())
+        })
+    }
+
     #[test]
     fn four_sst_passthrough_compaction_keep_all_lww_and_combine_parity() -> VortexResult<()> {
         vx_block_on(|handle| async move {

@@ -9,7 +9,7 @@ license.workspace = true
 [features]
 default = ["probe", "merge"]
 probe = ["scandal/probe", "dep:vortex-row"]
-merge = ["probe", "scandal/merge"]
+merge = ["probe", "scandal/merge", "dep:vortex-btrblocks"]
 
 [dependencies]
 async-trait = { workspace = true }
@@ -23,6 +23,7 @@ scandal = { workspace = true, features = ["vortex-io"] }
 scandal-tokio = { workspace = true }
 tokio = { workspace = true, features = ["rt"] }
 vortex-array = { workspace = true }
+vortex-btrblocks = { workspace = true, optional = true }
 vortex-buffer = { workspace = true }
 vortex-error = { workspace = true }
 vortex-expr = { workspace = true }

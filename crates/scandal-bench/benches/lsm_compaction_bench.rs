@@ -1,7 +1,7 @@
 //! LSMBench-style End-to-End 4-Way Vortex Compaction Benchmark (`lsm_compaction_bench`):
 //!
 //! Compares **Zero-Recompression [`VortexPassthroughWriter`]** (`MergeProgress::PassthroughZone`
-//! verbatim compressed segment splicing + `WriteStrategyBuilder` only on overlapping hot windows)
+//! verbatim segment splicing and direct block compression for overlapping windows)
 //! head-to-head against **Full Decode + Re-Compress** (decoding all 4 sorted SST runs via upstream
 //! `vortex-file`, running 4-way `LoserTree` merge, and re-encoding every output zone through
 //! `WriteStrategyBuilder`).
