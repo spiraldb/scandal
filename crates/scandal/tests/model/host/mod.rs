@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use vortex_array::ExecutionCtx;
 
 mod checks;
-#[cfg(feature = "merge")]
+#[cfg(all(feature = "merge", feature = "probe"))]
 mod operator;
 mod step;
 
@@ -92,7 +92,7 @@ enum State {
 #[allow(clippy::large_enum_variant, reason = "one per actor")]
 enum Worker {
     Scan(ScanWorker),
-    #[cfg(feature = "merge")]
+    #[cfg(all(feature = "merge", feature = "probe"))]
     Op(Box<dyn operator::Operated>),
 }
 struct Actor {
@@ -147,7 +147,7 @@ pub(super) struct Host<'a> {
     /// The case runs again on the same engine after its first pass.
     pass: usize,
     /// Found bits of each answered random-probe request.
-    #[cfg_attr(not(feature = "merge"), allow(dead_code))]
+    #[cfg_attr(not(all(feature = "merge", feature = "probe")), allow(dead_code))]
     found: Vec<bool>,
 }
 
@@ -206,7 +206,7 @@ impl<'a> Host<'a> {
             refusals: self.engine.refusals(),
             ..Failure::default()
         };
-        #[cfg(feature = "merge")]
+        #[cfg(all(feature = "merge", feature = "probe"))]
         if let Some(op) = &self.case.operator {
             let runs = self.engine.runs.clone();
             let worker = operator::open(self.case, op, runs, Arc::clone(&self.engine.io));

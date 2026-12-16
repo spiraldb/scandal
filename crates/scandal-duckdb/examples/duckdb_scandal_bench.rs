@@ -415,7 +415,7 @@ fn run_direct_scandal_vs_duckdb(
         loop {
             match w.step()? {
                 ScanWorkerProgress::Compute(work) => {
-                    w.complete(work.execute()?)?;
+                    w.complete(work.execute())?;
                     continue;
                 }
                 ScanWorkerProgress::Batch(arr) => {
@@ -477,7 +477,7 @@ fn run_direct_scandal_vs_duckdb(
         loop {
             match w.step()? {
                 ScanWorkerProgress::Compute(work) => {
-                    w.complete(work.execute()?)?;
+                    w.complete(work.execute())?;
                     continue;
                 }
                 ScanWorkerProgress::Batch(arr) => {

@@ -168,14 +168,12 @@ pub extern "C" fn scandal_probe_row_ids(
                 {
                     RandomProbeProgress::Compute(work) => {
                         p.io_driver.drive_sync(point.scheduler(), 64);
-                        work.execute_with(&mut ctx)
-                            .and_then(|result| point.complete(result))
-                            .map_err(|e| {
-                                (
-                                    ScandalStatus::Internal,
-                                    format!("probe computation failed: {e}"),
-                                )
-                            })?;
+                        point.complete(work.execute_with(&mut ctx)).map_err(|e| {
+                            (
+                                ScandalStatus::Internal,
+                                format!("probe computation failed: {e}"),
+                            )
+                        })?;
                     }
                     RandomProbeProgress::Batch(pb) => {
                         let arrow_arr = pb.batch.execute_arrow(None, &mut ctx).map_err(|e| {

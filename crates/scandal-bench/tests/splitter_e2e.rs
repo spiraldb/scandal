@@ -271,7 +271,7 @@ fn execute_scan_rows(
         for w in &mut workers {
             match w.step()? {
                 ScanWorkerProgress::Compute(work) => {
-                    w.complete(work.execute()?)?;
+                    w.complete(work.execute())?;
                     all_done = false;
                 }
                 ScanWorkerProgress::Batch(arr) => {
@@ -728,7 +728,7 @@ fn splitter_deleted_files_prune_before_delete_io_and_balance_live_rows() -> Vort
     let calls_f3 = Arc::new(AtomicUsize::new(0));
 
     let every_4th: Vec<u64> = (0..1_000_u64).filter(|r| r % 4 == 0).collect();
-    let del_quarter = RowSet::from_indices(every_4th);
+    let del_quarter = RowSet::from_indices(every_4th)?;
 
     let plan = Plan::try_from_partitions(
         dt.clone(),

@@ -6,10 +6,13 @@ use super::evidence::{FieldWave, Resident};
 use super::reads::ReadDependencies;
 use super::*;
 use crate::scan::compute::LiveInputs;
-pub(super) use crate::scan::planner::evaluation::BoundFields;
-use crate::scan::planner::evaluation::{DictionaryInput, DictionaryValues, Exact, PredicateStep};
+pub(super) use crate::scan::planner::evaluation::BoundFilterInputs;
+use crate::scan::planner::evaluation::FilterCursor;
+use crate::scan::planner::evaluation::{
+    DictionaryInput, DictionaryValues, ExactFilterPlan, PredicateStep,
+};
 use crate::scan::planner::fields::FieldDemand;
-pub(super) use bind::Prepared;
+pub(super) use bind::PreparedFilter;
 pub(super) use offers::{Admission, Offers};
 
 impl ScanWorker {
@@ -40,29 +43,25 @@ impl ScanWorker {
         execution: MorselExecution,
         order: Vec<usize>,
     ) -> VortexResult<()> {
-        let active_rows = execution.morsel.live_rows.clone();
-        self.advance_filter_step(execution, order, 0, active_rows, &ReadBuffers::empty())
+        self.advance_filter_step(execution, FilterCursor::new(order), &ReadBuffers::empty())
     }
 
-    pub(super) fn accept_filter(&mut self, prepared: Prepared) -> VortexResult<()> {
-        let Prepared {
+    pub(super) fn accept_filter(&mut self, prepared: PreparedFilter) -> VortexResult<()> {
+        let PreparedFilter {
             mut execution,
-            order,
-            step,
-            active_rows,
+            cursor,
             buffers,
             exact,
         } = prepared;
         // A new predicate snapshot invalidates proof-derived scope and
         // cached answers. A physical column binding remains usable. The
         // code evaluator already refreshes its mask against the live version.
-        let stale_mask = matches!(&exact, Exact::Dictionary(_, DictionaryValues::Cached(cached))
-            if cached.dyn_gen != self.conjunct_dyn_gen(order[step]));
+        let stale_mask = matches!(&exact, ExactFilterPlan::Dictionary(_, DictionaryValues::Cached(cached))
+            if cached.dyn_gen != self.conjunct_dyn_gen(cursor.current()));
         if self.revalidate_satisfaction(&mut execution.satisfaction_by_slot) || stale_mask {
-            execution.morsel.live_rows = active_rows;
             return self.rerun_invalidated_dynamic_filter(execution, &buffers);
         }
-        self.advance_bound(execution, order, step, active_rows, &buffers, Some(exact))
+        self.advance_bound(execution, cursor, &buffers, Some(exact))
     }
 
     /// The cursor only orders attempts. A declined strategy does not
@@ -71,68 +70,56 @@ impl ScanWorker {
     pub(super) fn advance_filter_step(
         &mut self,
         execution: MorselExecution,
-        order: Vec<usize>,
-        step: usize,
-        active_rows: RowSet,
+        cursor: FilterCursor,
         buffers: &ReadBuffers,
     ) -> VortexResult<()> {
-        self.advance_bound(execution, order, step, active_rows, buffers, None)
+        self.advance_bound(execution, cursor, buffers, None)
     }
 
     fn advance_bound(
         &mut self,
         mut execution: MorselExecution,
-        order: Vec<usize>,
-        mut step: usize,
-        mut active_rows: RowSet,
+        mut cursor: FilterCursor,
         buffers: &ReadBuffers,
-        mut prepared: Option<Exact>,
+        mut prepared: Option<ExactFilterPlan>,
     ) -> VortexResult<()> {
         if !self.resolve_dynamic_snapshots_on_morsel(&mut execution) {
             return Ok(());
         }
 
-        while step < order.len() {
-            let c_idx = order[step];
+        while !cursor.remaining().is_empty() {
+            let c_idx = cursor.current();
             let exact = if let Some(exact) = prepared.take() {
                 if self
                     .planner
                     .residuals(&execution.satisfaction_by_slot)
                     .covers(c_idx)
                 {
-                    step += 1;
+                    cursor.advance();
                     continue;
                 }
                 exact
             } else {
-                let eval_rows =
-                    match self
-                        .planner
-                        .predicate_step(&mut execution, &order[step..], &active_rows)
-                    {
-                        PredicateStep::Satisfied => {
-                            step += 1;
+                let eval_rows = match self
+                    .planner
+                    .predicate_step(&mut execution, cursor.remaining())
+                {
+                    PredicateStep::Satisfied => {
+                        cursor.advance();
+                        continue;
+                    }
+                    PredicateStep::Acquire(slots) => {
+                        let mut wave = FieldWave::default();
+                        for slot in slots {
+                            self.path_evidence(slot, &mut execution, &mut wave)?;
+                        }
+                        if wave.is_empty() {
                             continue;
                         }
-                        PredicateStep::Acquire(slots) => {
-                            let mut wave = FieldWave::default();
-                            for slot in slots {
-                                self.path_evidence(slot, &mut execution, &mut wave)?;
-                            }
-                            if wave.is_empty() {
-                                continue;
-                            }
-                            return self.start_field_wave(
-                                wave,
-                                execution,
-                                order,
-                                step,
-                                active_rows,
-                                buffers.clone(),
-                            );
-                        }
-                        PredicateStep::Evaluate(rows) => rows,
-                    };
+                        return self.start_field_wave(wave, execution, cursor, buffers.clone());
+                    }
+                    PredicateStep::Evaluate(rows) => rows,
+                };
 
                 // A cached bitmap can discharge this predicate before any filter reads.
                 if let Some((kv, key)) = self.bitmap_lookup(&mut execution, c_idx) {
@@ -141,10 +128,7 @@ impl ScanWorker {
                         key,
                         KvLookupContinuation::MorselFilterBitmap {
                             execution,
-                            order,
-                            step,
-                            c_idx,
-                            active_rows,
+                            cursor,
                             carried_bufs: buffers.clone(),
                         },
                     );
@@ -164,18 +148,16 @@ impl ScanWorker {
                         Box::pin(async move {
                             let prepared = io
                                 .compute(move |_| {
-                                    let exact = Exact::bind(
+                                    let exact = ExactFilterPlan::bind(
                                         &snapshot,
                                         &execution,
                                         c_idx,
-                                        &active_rows,
+                                        &execution.morsel.live_rows,
                                         eval_rows,
                                     )?;
-                                    Ok(Box::new(Prepared {
+                                    Ok(Box::new(PreparedFilter {
                                         execution,
-                                        order,
-                                        step,
-                                        active_rows,
+                                        cursor,
                                         buffers,
                                         exact,
                                     }))
@@ -185,14 +167,20 @@ impl ScanWorker {
                         })
                     });
                 }
-                Exact::bind(&snapshot, &execution, c_idx, &active_rows, eval_rows)?
+                ExactFilterPlan::bind(
+                    &snapshot,
+                    &execution,
+                    c_idx,
+                    &execution.morsel.live_rows,
+                    eval_rows,
+                )?
             };
             match exact {
-                Exact::WithProjection => {
-                    step += 1;
+                ExactFilterPlan::WithProjection => {
+                    cursor.advance();
                     continue;
                 }
-                Exact::AsyncLeaf(node, predicate, eval_rows) => {
+                ExactFilterPlan::AsyncLeaf(node, predicate, eval_rows) => {
                     let generation = self
                         .planner
                         .updates
@@ -211,9 +199,7 @@ impl ScanWorker {
                                 pending: PendingNodeTask::AsyncLeafFilter {
                                     generation,
                                     execution,
-                                    order,
-                                    step,
-                                    active_rows,
+                                    cursor,
                                     eval_rows,
                                     carried_bufs: buffers.clone(),
                                     task,
@@ -223,20 +209,18 @@ impl ScanWorker {
                         }
                         Poll::Ready(None) => {} // Leave the conjunct in the residual.
                         Poll::Ready(Some(matched)) => {
-                            active_rows = self.apply_async_leaf_filter(
+                            self.apply_async_leaf_filter(
                                 &mut execution,
                                 c_idx,
                                 generation,
-                                &active_rows,
                                 &eval_rows,
                                 matched,
                             );
-                            if active_rows.is_empty() {
+                            if execution.morsel.live_rows.is_empty() {
                                 self.prune_morsel(execution);
                                 return Ok(());
                             }
                             if self.revalidate_satisfaction(&mut execution.satisfaction_by_slot) {
-                                execution.morsel.live_rows = active_rows;
                                 return self.rerun_invalidated_dynamic_filter(execution, buffers);
                             }
                             if !self.resolve_dynamic_snapshots_on_morsel(&mut execution) {
@@ -244,34 +228,14 @@ impl ScanWorker {
                             }
                         }
                     }
-                    step += 1;
+                    cursor.advance();
                     continue;
                 }
-                Exact::Dictionary(
-                    DictionaryInput {
-                        target_path,
-                        top_col,
-                        ancestor_validities,
-                        codes_plan,
-                        values_plan,
-                        share_id,
-                    },
-                    values,
-                ) => {
+                ExactFilterPlan::Dictionary(dictionary, values) => {
                     let val_reqs = match values {
                         DictionaryValues::Cached(cached) => {
                             return self.apply_cached_dict_values_step(
-                                execution,
-                                order,
-                                step,
-                                active_rows,
-                                target_path,
-                                top_col,
-                                ancestor_validities,
-                                codes_plan,
-                                share_id,
-                                cached,
-                                buffers,
+                                execution, cursor, dictionary, cached, buffers,
                             );
                         }
                         DictionaryValues::Reads(requests) => requests,
@@ -280,42 +244,16 @@ impl ScanWorker {
                     if !missing_vals.is_empty() {
                         return self.submit_filter_io(
                             execution,
-                            MorselResumePoint::DictValues {
-                                order,
-                                step,
-                                active_rows,
-                                target_path,
-                                top_col,
-                                ancestor_validities,
-                                codes_plan,
-                                values_plan,
-                                share_id,
-                            },
+                            MorselContinuation::DictValues { cursor, dictionary },
                             missing_vals,
                             carried,
                         );
                     }
-                    return self.queue_dict_values_compute(
-                        execution,
-                        order,
-                        step,
-                        active_rows,
-                        target_path,
-                        top_col,
-                        ancestor_validities,
-                        codes_plan,
-                        values_plan,
-                        share_id,
-                        carried,
-                    );
+                    return self.queue_dict_values_compute(execution, cursor, dictionary, carried);
                 }
 
-                Exact::Codes {
-                    target_path,
-                    top_col,
-                    ancestor_validities,
-                    codes_plan,
-                    share_id,
+                ExactFilterPlan::Codes {
+                    dictionary,
                     cached,
                     scope,
                     reads,
@@ -324,19 +262,13 @@ impl ScanWorker {
                         &execution,
                         c_idx,
                         &scope,
-                        scope.len() < active_rows.len(),
+                        scope.len() < execution.morsel.live_rows.len(),
                         ReadDependencies::bytes(&reads),
                     );
                     let (carried, missing) = buffers.prepare_reads(reads);
-                    let resume = MorselResumePoint::DictCodes {
-                        order,
-                        step,
-                        active_rows,
-                        target_path,
-                        top_col,
-                        ancestor_validities,
-                        codes_plan,
-                        share_id,
+                    let resume = MorselContinuation::DictCodes {
+                        cursor,
+                        dictionary,
                         cached,
                         kv_store_meta,
                     };
@@ -345,24 +277,15 @@ impl ScanWorker {
                     }
                     return self.submit_filter_io(execution, resume, missing, carried);
                 }
-                Exact::Fields(binding, requests) => {
+                ExactFilterPlan::Fields(binding, requests) => {
                     let (carried, missing) = buffers.prepare_reads(requests);
                     if missing.is_empty() {
-                        return self.queue_bound_filter(
-                            execution,
-                            order,
-                            step,
-                            active_rows,
-                            carried,
-                            binding,
-                        );
+                        return self.queue_bound_filter(execution, cursor, carried, binding);
                     }
                     return self.submit_filter_io(
                         execution,
-                        MorselResumePoint::Filter {
-                            order,
-                            step,
-                            active_rows,
+                        MorselContinuation::Filter {
+                            cursor,
                             binding: Box::new(binding),
                         },
                         missing,
@@ -372,40 +295,22 @@ impl ScanWorker {
             }
         }
 
-        execution.morsel.live_rows = active_rows;
         self.start_project_phase(execution, buffers)
     }
 
-    #[expect(clippy::too_many_arguments)]
     pub(super) fn queue_dict_values_compute(
         &mut self,
         execution: MorselExecution,
-        order: Vec<usize>,
-        step: usize,
-        active_rows: RowSet,
-        target_path: FieldPath,
-        top_col: FieldId,
-        ancestor_validities: Vec<Arc<Plan>>,
-        codes_plan: Arc<Plan>,
-        values_plan: Arc<Plan>,
-        share_id: ShareId,
+        cursor: FilterCursor,
+        dictionary: DictionaryInput,
         buffers: ReadBuffers,
     ) -> VortexResult<()> {
-        let c_idx = order[step];
-        if let Some(cached) = self.lookup_dict_filter_cache(share_id, &values_plan, c_idx) {
-            return self.apply_cached_dict_values_step(
-                execution,
-                order,
-                step,
-                active_rows,
-                target_path,
-                top_col,
-                ancestor_validities,
-                codes_plan,
-                share_id,
-                cached,
-                &buffers,
-            );
+        let c_idx = cursor.current();
+        if let Some(cached) =
+            self.lookup_dict_filter_cache(dictionary.share_id, &dictionary.values_plan, c_idx)
+        {
+            return self
+                .apply_cached_dict_values_step(execution, cursor, dictionary, cached, &buffers);
         }
         let gen_before = self.conjunct_dyn_gen(c_idx);
         let estimated_bytes = buffers.total_bytes();
@@ -414,15 +319,8 @@ impl ScanWorker {
             execution,
             buffers,
             MorselOperation::DictValues {
-                order,
-                step,
-                active_rows,
-                target_path,
-                top_col,
-                ancestor_validities,
-                codes_plan,
-                values_plan,
-                share_id,
+                cursor,
+                dictionary,
                 gen_before,
             },
         );
@@ -430,23 +328,16 @@ impl ScanWorker {
         Ok(())
     }
 
-    #[expect(clippy::too_many_arguments)]
     pub(super) fn apply_cached_dict_values_step(
         &mut self,
         mut execution: MorselExecution,
-        order: Vec<usize>,
-        step: usize,
-        active_rows: RowSet,
-        target_path: FieldPath,
-        top_col: FieldId,
-        ancestor_validities: Vec<Arc<Plan>>,
-        codes_plan: Arc<Plan>,
-        share_id: ShareId,
+        mut cursor: FilterCursor,
+        dictionary: DictionaryInput,
         cached: CachedDictFilter,
         buffers: &ReadBuffers,
     ) -> VortexResult<()> {
         let program = Arc::clone(self.planner.request.program());
-        let c_idx = order[step];
+        let c_idx = cursor.current();
         let is_dyn = self
             .planner
             .updates
@@ -454,8 +345,8 @@ impl ScanWorker {
             .and_then(Option::as_ref)
             .is_some();
         let residual = self.planner.residuals(&execution.satisfaction_by_slot);
-        let scope = residual.outstanding(c_idx, &active_rows);
-        let partial = scope.len() < active_rows.len();
+        let scope = residual.outstanding(c_idx, &execution.morsel.live_rows);
+        let partial = scope.len() < execution.morsel.live_rows.len();
         let decode_cols = FieldDemand::payload(&program, &execution.morsel);
         let live = LiveInputs::new(
             &program,
@@ -468,29 +359,35 @@ impl ScanWorker {
             if partial {
                 let kept = live.apply_scoped_matches(
                     &mut execution.decode_cache.col_cache,
-                    &active_rows,
+                    &execution.morsel.live_rows,
                     &scope,
                     &RowSet::empty(),
                 );
                 Selection::new(&kept, &mut execution.satisfaction_by_slot).resolve(c_idx, None);
-                return self.advance_filter_step(execution, order, step + 1, kept, buffers);
+                execution.morsel.live_rows = kept;
+                cursor.advance();
+                return self.advance_filter_step(execution, cursor, buffers);
             }
             self.prune_morsel(execution);
             return Ok(());
         }
         let still_needed = crate::scan::compute::col_mask_contains_path(
             &decode_cols,
-            &target_path,
+            &dictionary.target_path,
             execution.morsel.plan.dtype(),
-        ) || live.filter_path(top_col, &target_path);
+        ) || live.filter_path(dictionary.top_col, &dictionary.target_path);
         if cached.val_mask.all_true()
-            && !WindowedPlan::dtype(&codes_plan).is_nullable()
-            && ancestor_validities.is_empty()
+            && !WindowedPlan::dtype(&dictionary.codes_plan).is_nullable()
+            && dictionary.ancestor_validities.is_empty()
             && !still_needed
         {
-            Selection::new(&active_rows, &mut execution.satisfaction_by_slot)
-                .resolve(c_idx, is_dyn.then_some(cached.dyn_gen));
-            return self.advance_filter_step(execution, order, step + 1, active_rows, buffers);
+            Selection::new(
+                &execution.morsel.live_rows,
+                &mut execution.satisfaction_by_slot,
+            )
+            .resolve(c_idx, is_dyn.then_some(cached.dyn_gen));
+            cursor.advance();
+            return self.advance_filter_step(execution, cursor, buffers);
         }
         // Only a surviving mask can demand codes. Its selection may need
         // page planning, including an independently encoded ancestor validity.
@@ -503,23 +400,17 @@ impl ScanWorker {
                         let mut reads = Vec::new();
                         execution.collect_dictionary_codes(
                             &program,
-                            &codes_plan,
-                            &ancestor_validities,
+                            &dictionary.codes_plan,
+                            &dictionary.ancestor_validities,
                             &scope,
                             &mut reads,
                         )?;
-                        Ok(Box::new(Prepared {
+                        Ok(Box::new(PreparedFilter {
                             execution,
-                            order,
-                            step,
-                            active_rows,
+                            cursor,
                             buffers,
-                            exact: Exact::Codes {
-                                target_path,
-                                top_col,
-                                ancestor_validities,
-                                codes_plan,
-                                share_id,
+                            exact: ExactFilterPlan::Codes {
+                                dictionary,
                                 cached,
                                 scope,
                                 reads,

@@ -193,7 +193,7 @@ fn the_selection_stays_charged_until_the_last_cut_or_cancellation() {
     let indices: Arc<[u64]> = (0..256).step_by(2).collect();
     let retained = size_of_val(indices.as_ref());
     let array = PrimitiveArray::from_iter(0..128).into_array();
-    let payload = OrderedBatch::Selected(array, Box::new(RowSet::Indices(indices)));
+    let payload = OrderedBatch::Selected(array, Box::new(RowSet::indexed(indices).unwrap()));
     buffer.guard(0..256).emit(128, payload);
     assert!(buffer.buffered_bytes() >= retained);
     assert!(matches!(

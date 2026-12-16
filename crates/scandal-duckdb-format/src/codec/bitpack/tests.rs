@@ -56,7 +56,7 @@ fn signed_frames_and_delta_prefixes_cross_metadata_boundaries() -> VortexResult<
     let size = bytes.len() as u64;
     bytes[..8].copy_from_slice(&size.to_le_bytes());
     let mut out = vec![];
-    let rows = RowSet::from_indices(vec![0, 33, 2047, 2048, 2051, 2080]);
+    let rows = RowSet::from_indices(vec![0, 33, 2047, 2048, 2051, 2080])?;
     BitPackingDecoder::decode_u32(&bytes, 2081, &rows, &mut out)?;
     assert_eq!(
         out,

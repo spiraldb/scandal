@@ -10,6 +10,8 @@ mod decode;
 mod execute;
 mod issued;
 pub use crate::operator::{ComputeResult, ComputeWork};
+use crate::scan::planner::evaluation::DictionaryInput;
+use crate::scan::planner::evaluation::{BoundFilterInputs, FilterCursor};
 pub(super) use issued::ComputeIssuer;
 pub(crate) use issued::{ScanResult, ScanWork};
 mod decode_cache;
@@ -21,6 +23,7 @@ mod fields;
 mod filter;
 #[cfg(test)]
 pub(in crate::scan) use filter::RETAINED_DICT_EVALS;
+use filter::apply_dict_codes_filter;
 mod live;
 pub(in crate::scan) use live::LiveInputs;
 mod lists;
@@ -45,14 +48,14 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use vortex_array::ArrayRef;
-use vortex_array::dtype::{DType, FieldPath};
+use vortex_array::dtype::DType;
 use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 
 use crate::compile::ScanProgram;
 use crate::compile::program::ResidualConjuncts;
 use crate::morsel::ConjunctEwmaTable;
-use crate::plan::{ConjunctSatisfaction, FieldId, FieldMask, Plan, ReadBuffers, RowSet, ShareId};
+use crate::plan::{ConjunctSatisfaction, Plan, ReadBuffers, RowSet};
 use crate::sync::Waiter;
 
 use super::agg::AccumulatorSet;
@@ -70,8 +73,8 @@ pub(crate) use self::decode_path::{AsyncLeafCacheKey, PendingAsyncLeaf, PlanPath
 pub(crate) use self::dictionary_cache::MAX_DICT_FILTER_CACHE_TOTAL_ENTRIES;
 pub(crate) use self::dictionary_cache::{CachedDictFilter, DictValuesKey, DictionaryCache};
 pub(crate) use self::filter::{
-    apply_dict_codes_filter, apply_residual_filters_to_decoded, cache_remaining_filter_cols,
-    eval_conjunct_mask, eval_dict_values_mask, should_use_full_span,
+    apply_residual_filters_to_decoded, cache_remaining_filter_cols, eval_conjunct_mask,
+    eval_dict_values_mask, should_use_full_span,
 };
 pub(crate) use self::lists::{resolve_ready_lists, resolve_ready_lists_at_plan_path};
 pub(super) use self::morsel_execution::SpeculativeListCandidate;
@@ -373,51 +376,24 @@ impl ComputeSnapshot {
 
 pub(super) enum MorselOperation {
     FilterStep {
-        order: Vec<usize>,
-        step: usize,
-        active_rows: RowSet,
-        eval_rows: RowSet,
-        is_partial: bool,
-        is_struct_root: bool,
-        root_validity_plan: Option<Arc<Plan>>,
-        filter_fields: Vec<(FieldId, Arc<Plan>, Vec<FieldMask>)>,
-        col_needs_full: Vec<bool>,
-        use_full_span: bool,
+        cursor: FilterCursor,
+        binding: BoundFilterInputs,
         kv_store_meta: Option<ResultCacheCandidate>,
     },
     DictValues {
-        order: Vec<usize>,
-        step: usize,
-        active_rows: RowSet,
-        target_path: FieldPath,
-        top_col: FieldId,
-        ancestor_validities: Vec<Arc<Plan>>,
-        codes_plan: Arc<Plan>,
-        values_plan: Arc<Plan>,
-        share_id: ShareId,
+        cursor: FilterCursor,
+        dictionary: DictionaryInput,
         gen_before: u64,
     },
     DictCodes {
-        order: Vec<usize>,
-        step: usize,
-        active_rows: RowSet,
-        target_path: FieldPath,
-        top_col: FieldId,
-        ancestor_validities: Vec<Arc<Plan>>,
-        codes_plan: Arc<Plan>,
-        share_id: ShareId,
+        cursor: FilterCursor,
+        dictionary: DictionaryInput,
         cached: CachedDictFilter,
         kv_store_meta: Option<ResultCacheCandidate>,
     },
     ResolveFilterLists {
-        order: Vec<usize>,
-        step: usize,
-        active_rows: RowSet,
-        eval_rows: RowSet,
-        is_partial: bool,
-        root_validity_plan: Option<Arc<Plan>>,
-        filter_fields: Vec<(FieldId, Arc<Plan>, Vec<FieldMask>)>,
-        col_needs_full: Vec<bool>,
+        cursor: FilterCursor,
+        binding: BoundFilterInputs,
     },
     FilterParents {
         columns: crate::plan::ColMask,
@@ -489,22 +465,14 @@ pub(super) enum ComputeOutcome {
     },
     FilterStep {
         execution: MorselExecution,
-        order: Vec<usize>,
-        next_step: usize,
-        active_rows: RowSet,
+        cursor: FilterCursor,
         buffers: ReadBuffers,
-        kv_filter_bitmap: Option<(ResultCacheCandidate, RowSet)>,
+        kv_filter_bitmap: Option<ResultCacheCandidate>,
     },
     DictValues {
         execution: MorselExecution,
-        order: Vec<usize>,
-        step: usize,
-        active_rows: RowSet,
-        target_path: FieldPath,
-        top_col: FieldId,
-        ancestor_validities: Vec<Arc<Plan>>,
-        codes_plan: Arc<Plan>,
-        share_id: ShareId,
+        cursor: FilterCursor,
+        dictionary: DictionaryInput,
         cached: CachedDictFilter,
         buffers: ReadBuffers,
     },

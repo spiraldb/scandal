@@ -21,7 +21,7 @@ use vortex_array::arrays::ChunkedArray;
 use vortex_array::dtype::DType;
 use vortex_array::stream::ArrayStream;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
-use vortex_error::VortexResult;
+use vortex_error::{VortexResult, vortex_err};
 
 use crate::shared_pump::{IoPumpMetrics, PumpActivityGuard, SharedIoPump};
 
@@ -74,15 +74,26 @@ impl fmt::Debug for ScanArrayStream {
 }
 
 impl ScanArrayStream {
-    /// Spawns one partition stream (`1` `ScanWorker`) attached to `scan` and `pump`.
-    #[must_use]
-    pub fn new(scan: Arc<Scan>, pump: Arc<SharedIoPump>, dtype: DType) -> Self {
-        Self::from_lease(scan.acquire_lease(), pump, dtype)
+    /// Attach a partition to its scan's scheduler and derive the delivered
+    /// schema before registering any consumer or transport activity.
+    pub fn try_new(scan: Arc<Scan>, pump: Arc<SharedIoPump>) -> VortexResult<Self> {
+        let dtype = Self::validate(&scan, &pump)?;
+        Ok(Self::attach(scan.acquire_lease(), pump, dtype))
     }
 
     /// Transfer a pre-enrolled consumer to a worker without an idle interval.
-    #[must_use]
-    pub fn from_lease(resume_lease: ScanLease, pump: Arc<SharedIoPump>, dtype: DType) -> Self {
+    pub fn from_lease(resume_lease: ScanLease, pump: Arc<SharedIoPump>) -> VortexResult<Self> {
+        let dtype = Self::validate(resume_lease.scan(), &pump)?;
+        Ok(Self::attach(resume_lease, pump, dtype))
+    }
+
+    fn validate(scan: &Scan, pump: &SharedIoPump) -> VortexResult<DType> {
+        pump.validate_attachment(scan)?;
+        scan.output_dtype()
+            .ok_or_else(|| vortex_err!("Worker accumulators do not produce array batches"))
+    }
+
+    fn attach(resume_lease: ScanLease, pump: Arc<SharedIoPump>, dtype: DType) -> Self {
         let scan = Arc::clone(resume_lease.scan());
         let worker = Box::new(scan.worker());
         let state = StreamState::Active {

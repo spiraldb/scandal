@@ -684,11 +684,7 @@ impl ParquetColumnChunk {
             }
         };
 
-        Ok(map_present_runs_to_page_runs(
-            present_matched,
-            &page_valid,
-            order,
-        ))
+        map_present_runs_to_page_runs(present_matched, &page_valid, order)
     }
 }
 
@@ -2432,12 +2428,12 @@ fn map_present_runs_to_page_runs(
     present_matched: RowSet,
     page_valid: &PageValidity,
     order: SortOrder,
-) -> RowSet {
+) -> VortexResult<RowSet> {
     if present_matched.is_empty() {
-        return RowSet::empty();
+        return Ok(RowSet::empty());
     }
     match page_valid {
-        PageValidity::NonNullable(_) | PageValidity::AllValid(_) => present_matched,
+        PageValidity::NonNullable(_) | PageValidity::AllValid(_) => Ok(present_matched),
         PageValidity::Nullable {
             valid,
             present_count,
@@ -2445,23 +2441,17 @@ fn map_present_runs_to_page_runs(
             let page_rows = valid.len();
             let null_count = page_rows.saturating_sub(*present_count);
             if null_count == 0 {
-                return present_matched;
+                return Ok(present_matched);
             }
             if matches!(order.nulls, NullsOrder::First)
                 && valid[..null_count].iter().all(|&is_v| !is_v)
             {
-                let shift = null_count as u64;
-                let shifted: Vec<Range<u64>> = present_matched
-                    .to_runs_vec()
-                    .into_iter()
-                    .map(|r| (r.start + shift)..(r.end + shift))
-                    .collect();
-                return RowSet::from_sorted_disjoint_runs(shifted);
+                return present_matched.shifted_forward(null_count as u64);
             }
             if matches!(order.nulls, NullsOrder::Last)
                 && valid[*present_count..].iter().all(|&is_v| !is_v)
             {
-                return present_matched;
+                return Ok(present_matched);
             }
             let mut phys_to_logical: Vec<u64> = Vec::with_capacity(*present_count);
             for (row_idx, &is_v) in valid.iter().enumerate() {

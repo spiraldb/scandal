@@ -75,7 +75,7 @@ async fn deferred_window_keeps_snapshot_offsets_across_prunable_files() -> Vorte
 
         // A snapshot-wide deletion in the second file must never be interpreted
         // as a file-local ordinal or shifted onto compacted coordinates.
-        let deleted = RowSet::from_indices(vec![5]);
+        let deleted = RowSet::from_indices(vec![5])?;
         let request = base_request
             .with_deletes(Arc::new(PosDeleteSource::preloaded(deleted.clone())))
             .for_expansion(scandal::compile::EvidenceEvaluator::default_session());
@@ -392,11 +392,11 @@ async fn delete_union_admits_next_source_while_first_is_blocked() -> VortexResul
         let gated = |rows| {
             Arc::new(GatedDeletes {
                 ready: Notify::new(),
-                rows: RowSet::from_indices(rows),
+                rows,
             })
         };
-        let first = gated(vec![0, 1, 3]);
-        let second = gated(vec![2, 3]);
+        let first = gated(RowSet::from_indices(vec![0, 1, 3])?);
+        let second = gated(RowSet::from_indices(vec![2, 3])?);
         let calls = Arc::new(AtomicUsize::new(0));
         let mut sources: Vec<Arc<dyn DeleteSource>> =
             vec![Arc::<GatedDeletes>::clone(&first); width - 1];
@@ -414,7 +414,7 @@ async fn delete_union_admits_next_source_while_first_is_blocked() -> VortexResul
         assert!(poll!(&mut pending).is_pending());
         assert_eq!(calls.load(Ordering::Relaxed), 1);
         first.ready.notify_waiters();
-        assert_eq!(pending.await?, RowSet::from_indices(vec![1, 2, 3, 5]));
+        assert_eq!(pending.await?, RowSet::from_indices(vec![1, 2, 3, 5])?);
     }
     Ok(())
 }

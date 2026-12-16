@@ -1,4 +1,4 @@
-//! A sorted probe's per-zone key spans, asked of a plan as zone aggregates.
+//! Physical runs and per-zone bounds for sorted probes and merges.
 //!
 //! Galloping past zones only needs valid bounds, so the questions are [`ValueBound`]s rather
 //! than exact `Min`/`Max`: truncated string statistics and widened float zeros still answer.
@@ -11,6 +11,7 @@ pub use read_plan::KeySpanReadPlan;
 pub(crate) use read_plan::PendingKeySpanReads;
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use vortex_array::aggregate_fn::fns::{
     max::Max, min::Min, nan_count::NanCount, null_count::NullCount,
@@ -36,6 +37,20 @@ const UPPER: usize = 1;
 const NULLS: usize = 2;
 /// Asked only of float keys.
 const NANS: usize = 3;
+
+/// A sorted physical plan with optional file-relative key bounds.
+pub type OrderedRun<K> = (Arc<Plan>, Option<ZoneKeySpans<K>>);
+
+impl CompositeKeySpec {
+    /// Encoded bytes incorporate direction. Null and NaN semantics still
+    /// come from the leading field.
+    pub(crate) fn encoded_order(&self) -> SortOrder {
+        SortOrder {
+            direction: SortDirection::Ascending,
+            ..self.leading().order
+        }
+    }
+}
 
 /// Zone key spans over a plan's rows, in plan order.
 pub type ZoneKeySpans<K> = Vec<(Range<u64>, ZoneKeySpan<K>)>;

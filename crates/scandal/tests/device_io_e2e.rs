@@ -461,7 +461,7 @@ fn drive_scan(scan: &Scan, driver: &dyn HostIoDriver, nworkers: usize) -> Vortex
         for w in &mut workers {
             match w.step()? {
                 ScanWorkerProgress::Compute(work) => {
-                    w.complete(work.execute()?)?;
+                    w.complete(work.execute())?;
                     all_done = false;
                 }
                 ScanWorkerProgress::Batch(arr) => {

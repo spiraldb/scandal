@@ -169,7 +169,7 @@ fn drive_scan_in_memory(
     for _ in 0..4096_u64 {
         match worker.step()? {
             ScanWorkerProgress::Compute(work) => {
-                worker.complete(work.execute()?)?;
+                worker.complete(work.execute())?;
                 continue;
             }
             ScanWorkerProgress::Batch(arr) => batches.push(arr),
@@ -513,7 +513,7 @@ fn open_sans_io_preloads_tail_and_announces_coalesced_reads() -> VortexResult<()
         loop {
             match worker.step()? {
                 ScanWorkerProgress::Compute(work) => {
-                    worker.complete(work.execute()?)?;
+                    worker.complete(work.execute())?;
                     continue;
                 }
                 ScanWorkerProgress::Batch(arr) => rows += arr.len(),
@@ -657,7 +657,7 @@ fn vortex_zero_io_aggregates_and_zoned_pruning() -> VortexResult<()> {
         loop {
             match worker.step()? {
                 ScanWorkerProgress::Compute(work) => {
-                    worker.complete(work.execute()?)?;
+                    worker.complete(work.execute())?;
                     continue;
                 }
                 ScanWorkerProgress::Batch(_) | ScanWorkerProgress::Yield => {}
@@ -734,7 +734,7 @@ fn vortex_zero_io_aggregates_and_zoned_pruning() -> VortexResult<()> {
         loop {
             match w_flt.step()? {
                 ScanWorkerProgress::Compute(work) => {
-                    w_flt.complete(work.execute()?)?;
+                    w_flt.complete(work.execute())?;
                     continue;
                 }
                 ScanWorkerProgress::Batch(arr) => surv_rows += arr.len(),

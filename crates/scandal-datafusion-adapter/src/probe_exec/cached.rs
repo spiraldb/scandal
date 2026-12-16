@@ -9,7 +9,8 @@ use futures::{StreamExt, TryStreamExt, stream};
 use scandal::format::{OrderedScanRequirement, ScanHints, ScanRequirements};
 use scandal::io::IoScheduler;
 use scandal::kernel::{ProbeKey, SortDirection, ZoneKeySpan};
-use scandal::operator::probe::{MatchMode, SortedProbe, SortedProbeOrderMode, ZoneKeySpans};
+use scandal::operator::ordered::ZoneKeySpans;
+use scandal::operator::probe::{MatchMode, SortedProbe, SortedProbeOrderMode};
 use scandal::operator::scan::ScanRequest;
 use scandal::plan::{ColMask, IoCx, Plan};
 use vortex_array::ExecutionCtx;
@@ -151,7 +152,7 @@ impl ProbeBuild {
             .into_iter()
             .map(|(run, rows)| {
                 let run_spans = spans.as_ref().map(|s| slice_and_rebase_spans(s, rows));
-                SortedProbe::<K>::open_runs(
+                SortedProbe::<K>::builder_runs(
                     vec![(run, run_spans)],
                     self.probe_key_col,
                     proj_cols.clone(),
@@ -160,6 +161,7 @@ impl ProbeBuild {
                     Arc::clone(scheduler),
                 )
                 .with_match_mode(self.match_mode)
+                .start()
             })
             .collect())
     }

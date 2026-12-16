@@ -167,7 +167,7 @@ async fn exercise(host: Host, retain: bool) -> VortexResult<()> {
         }
         Host::Tokio => {
             let mut stream =
-                ScanArrayStream::new(scan.clone(), pump.clone(), dtype).with_yield_next(false);
+                ScanArrayStream::try_new(scan.clone(), pump.clone())?.with_yield_next(false);
             assert!(futures::poll!(stream.next()).is_pending());
             driver.start.notify_one();
             delivered.wait().await;

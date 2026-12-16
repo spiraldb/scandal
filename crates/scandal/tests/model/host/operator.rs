@@ -53,10 +53,7 @@ impl Host<'_> {
                 else {
                     unreachable!()
                 };
-                match work
-                    .execute_with(&mut self.ctx)
-                    .and_then(|r| op.complete(r))
-                {
+                match op.complete(work.execute_with(&mut self.ctx)) {
                     Ok(()) => Observed::Ok,
                     Err(error) => self.failed(id, error),
                 }
@@ -286,9 +283,10 @@ fn typed<K: Key>(
                     ][usize::from(ordered)];
                     let matching = [MatchMode::Include, MatchMode::Exclude][usize::from(exclude)];
                     let col = FieldId(column + 1);
-                    let probe = SortedProbe::open(plan, col, mask, sort_order(order), mode, io)
+                    let probe = SortedProbe::builder(plan, col, mask, sort_order(order), mode, io)
                         .with_match_mode(matching)
-                        .with_max_wave_keys(wave);
+                        .with_max_wave_keys(wave)
+                        .start();
                     let keys: Vec<_> = keys.iter().map(K::of).collect();
                     Box::new(Sorted(
                         probe,
@@ -296,7 +294,7 @@ fn typed<K: Key>(
                     ))
                 }
                 Probe::Keys { .. } | Probe::Rows => {
-                    let mut probe = RandomProbe::open(plan, mask, io);
+                    let mut probe = RandomProbe::builder(plan, mask, io);
                     if let Probe::Keys { primary } = kind {
                         let order = primary.then(|| sort_order(order));
                         probe = probe.with_key_schema(KeySchema {
@@ -313,7 +311,7 @@ fn typed<K: Key>(
                         }
                         _ => RandomProbeWave::from_scalar_keys(chunk.iter().map(scalar)),
                     });
-                    Box::new(Random(probe, waves.collect(), 0))
+                    Box::new(Random(probe.start(), waves.collect(), 0))
                 }
             }
         }

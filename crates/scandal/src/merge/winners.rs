@@ -1,5 +1,6 @@
 //! A merge recipe and the physical rows that supply its inputs.
 
+use crate::kernel::row_set::RowSetRepr;
 use std::sync::Arc;
 
 use vortex_array::arrays::BoolArray;
@@ -275,15 +276,17 @@ impl WinningRows {
 
         // Only the payload uses physical coordinates. Keys and validity have
         // already been compacted by the page's delete/visibility selection.
-        let physical: Vec<u64> = match &source.rows {
-            RowSet::Range(range) => indices.iter().map(|&i| range.start + i).collect(),
-            RowSet::Indices(rows) => indices
+        let physical: Vec<u64> = match source.rows.repr() {
+            RowSetRepr::Range(range) => indices.iter().map(|&i| range.start + i).collect(),
+            RowSetRepr::Indices(rows) => indices
                 .iter()
                 .filter_map(|&i| rows.get(usize::try_from(i).ok()?).copied())
                 .collect(),
-            rows => {
+            _ => {
                 let mut wanted = indices.iter().copied().peekable();
-                rows.to_runs_vec()
+                source
+                    .rows
+                    .to_runs_vec()
                     .into_iter()
                     .flatten()
                     .enumerate()
@@ -295,8 +298,8 @@ impl WinningRows {
             physical.len() == count,
             "merge winner outside its source page"
         );
-        source.rows = RowSet::from_sorted_unique_indices(physical);
-        let local = RowSet::from_sorted_unique_indices(indices);
+        source.rows = RowSet::from_indices(physical)?;
+        let local = RowSet::from_indices(indices)?;
         if let Some(validity) = source.validity.take() {
             let mask = local
                 .slice_to_mask(0..len)

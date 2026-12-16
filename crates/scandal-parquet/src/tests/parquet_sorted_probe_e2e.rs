@@ -34,9 +34,9 @@ use scandal::compile::EvidenceEvaluator;
 use scandal::format::{FileFormat, OrderedScanRequirement, ScanHints, ScanRequirements};
 use scandal::io::{IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
 use scandal::kernel::{NullsOrder, SortDirection, SortOrder, ZoneKeySpan};
+use scandal::operator::ordered::ZoneKeySpans;
 use scandal::operator::probe::{
     ProbeKey, SortedProbe, SortedProbeOrderMode, SortedProbeProgress, SortedProbeStats,
-    ZoneKeySpans,
 };
 use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
@@ -173,7 +173,7 @@ fn measure_full_parquet_scan_io(
     loop {
         match worker.step()? {
             ScanWorkerProgress::Compute(work) => {
-                worker.complete(work.execute()?)?;
+                worker.complete(work.execute())?;
                 continue;
             }
             ScanWorkerProgress::Batch(b) => rows += b.len(),
@@ -250,7 +250,7 @@ fn open_with_spans<K: ProbeKey>(
         file_bytes,
         ZoneKeySpan::<K>::read_for_plan(&plan, key_col, order, &mut node_io, &mut ctx),
     )?;
-    let sorted_probe = SortedProbe::open(
+    let sorted_probe = SortedProbe::builder(
         plan,
         key_col,
         proj_cols,
@@ -264,7 +264,7 @@ fn open_with_spans<K: ProbeKey>(
     };
     let mut io = open_io;
     io.add(plan_io.gets, plan_io.bytes);
-    Ok((scheduler, sorted_probe, io))
+    Ok((scheduler, sorted_probe.start(), io))
 }
 
 fn run_sorted_probe_batches<K: ProbeKey>(
@@ -282,7 +282,7 @@ fn run_sorted_probe_batches<K: ProbeKey>(
     loop {
         match sorted_probe.step()? {
             SortedProbeProgress::Compute(work) => {
-                sorted_probe.complete(work.execute()?)?;
+                sorted_probe.complete(work.execute())?;
                 continue;
             }
             SortedProbeProgress::NeedInput => {
@@ -359,7 +359,7 @@ mod tests {
             runs.push((plan, None));
         }
 
-        let mut probe = SortedProbe::open_composite_runs(
+        let mut probe = SortedProbe::builder_composite_runs(
             runs,
             CompositeKeySpec::single(FieldId(0), SortOrder::ascending_sql()),
             ColMask::from_paths([
@@ -369,7 +369,8 @@ mod tests {
             SortedProbeOrderMode::KeyOrdered,
             Arc::clone(&scheduler),
         )
-        .with_match_mode(MatchMode::Exclude);
+        .with_match_mode(MatchMode::Exclude)
+        .start();
         probe.finish_input();
 
         let mut ctx = session.create_execution_ctx();
@@ -377,7 +378,7 @@ mod tests {
         loop {
             match probe.step()? {
                 SortedProbeProgress::Compute(work) => {
-                    probe.complete(work.execute()?)?;
+                    probe.complete(work.execute())?;
                     continue;
                 }
                 SortedProbeProgress::Batch(batch) => {
@@ -1230,7 +1231,7 @@ mod tests {
         loop {
             match multi_probe.step()? {
                 SortedProbeProgress::Compute(work) => {
-                    multi_probe.complete(work.execute()?)?;
+                    multi_probe.complete(work.execute())?;
                     continue;
                 }
                 SortedProbeProgress::Batch(arr) => {

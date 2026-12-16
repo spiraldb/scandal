@@ -190,7 +190,7 @@ mod tests {
                 ))
             })
             .collect::<VortexResult<Vec<_>>>()?;
-        let active = RowSet::from_indices(vec![2, 7, 9]);
+        let active = RowSet::from_indices(vec![2, 7, 9]).unwrap();
         // Every subset of {2, 7} for each slot. Row 9 only belongs to shared batches.
         for bits in 0..256 {
             let remaining = [0, 1, 2, 3].map(|slot| {
@@ -201,6 +201,7 @@ mod tests {
                     2 => vec![7],
                     _ => vec![2, 7],
                 })
+                .unwrap()
             });
             for (shared, packed) in [(true, false), (false, false), (false, true)] {
                 let layout = if shared {
@@ -229,7 +230,7 @@ mod tests {
                                 }
                             })
                             .collect();
-                        assert_eq!(batch.rows, RowSet::from_indices(expected));
+                        assert_eq!(batch.rows, RowSet::from_indices(expected).unwrap());
                     }
                     for (field, users) in [(0, &[0, 3][..]), (1, &[2, 3]), (2, &[1])] {
                         assert_eq!(
@@ -277,7 +278,7 @@ mod tests {
         );
         assert_eq!(plan.len(), 2);
         assert_eq!(plan[0].slots, [0, 2]);
-        assert_eq!(plan[0].rows, RowSet::from_indices(vec![0, 2]));
+        assert_eq!(plan[0].rows, RowSet::from_indices(vec![0, 2]).unwrap());
         assert_eq!(plan[0].columns.to_field_masks(&dtype).len(), 2);
         assert_eq!(plan[1].slots, [1]);
         assert!(plan[1].columns.is_empty());

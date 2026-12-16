@@ -726,7 +726,7 @@ fn check_r18_scan(file_bytes: Bytes, indexed: bool) -> VortexResult<()> {
         for w in &mut workers {
             match w.step()? {
                 ScanWorkerProgress::Compute(work) => {
-                    w.complete(work.execute()?)?;
+                    w.complete(work.execute())?;
                     all_done = false;
                 }
                 ScanWorkerProgress::Batch(arr) => {
@@ -837,7 +837,7 @@ fn eager_int96_timestamp_decode() -> VortexResult<()> {
     for _ in 0..16 {
         match worker.step()? {
             ScanWorkerProgress::Compute(work) => {
-                worker.complete(work.execute()?)?;
+                worker.complete(work.execute())?;
                 continue;
             }
             ScanWorkerProgress::Batch(arr) => total += arr.len(),

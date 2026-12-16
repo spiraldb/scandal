@@ -302,7 +302,7 @@ impl Fixture {
         for _ in 0..4096 {
             match worker.step()? {
                 ScanWorkerProgress::Compute(work) => {
-                    worker.complete(work.execute_with(&mut ctx)?)?
+                    worker.complete(work.execute_with(&mut ctx))?
                 }
                 ScanWorkerProgress::Batch(batch) => {
                     let columns = batch.execute::<StructArray>(&mut ctx)?;

@@ -1,5 +1,6 @@
 //! Decoded keys retained across bounded merge waves.
 
+use crate::kernel::row_set::RowSetRepr;
 use std::cmp::Ordering;
 use std::sync::Arc;
 
@@ -155,26 +156,30 @@ impl<K: MergeKey> KeyPage<K> {
         }
     }
 
-    fn prefix_rows(&mut self, end: usize) -> RowSet {
+    fn prefix_rows(&mut self, end: usize) -> VortexResult<RowSet> {
         if self.head == 0 && end == self.len {
-            return std::mem::take(&mut self.rows);
+            return Ok(std::mem::take(&mut self.rows));
         }
-        if let RowSet::Range(range) = &self.rows {
-            return RowSet::Range(range.start + self.head as u64..range.start + end as u64);
+        if let RowSetRepr::Range(range) = self.rows.repr() {
+            return Ok(RowSet::from_range(
+                range.start + self.head as u64..range.start + end as u64,
+            ));
         }
         // Build the selection order only when a sparse page actually needs splitting.
-        if !matches!(self.rows, RowSet::Indices(_)) {
+        if !matches!(self.rows.repr(), RowSetRepr::Indices(_)) {
             let indices = self.rows.to_runs_vec().into_iter().flatten().collect();
-            self.rows = RowSet::Indices(indices);
+            self.rows = RowSet::indexed(indices)?;
         }
-        let RowSet::Indices(indices) = &self.rows else {
+        let RowSetRepr::Indices(indices) = self.rows.repr() else {
             unreachable!()
         };
         let selected = &indices[self.head..end];
         let first = selected[0];
         match first.checked_add(selected.len() as u64) {
-            Some(stop) if selected[selected.len() - 1] == stop - 1 => RowSet::Range(first..stop),
-            _ => RowSet::Indices(Arc::from(selected)),
+            Some(stop) if selected[selected.len() - 1] == stop - 1 => {
+                Ok(RowSet::from_range(first..stop))
+            }
+            _ => RowSet::indexed(Arc::from(selected)),
         }
     }
 
@@ -211,7 +216,7 @@ impl<K: MergeKey> KeyPage<K> {
                 ExtractedKeys::Nullable(values[range].iter_mut().map(Option::take).collect())
             }
         };
-        let rows = self.prefix_rows(end);
+        let rows = self.prefix_rows(end)?;
         self.head = end;
         Ok(PagePrefix {
             plan: Arc::clone(&self.plan),
@@ -248,7 +253,7 @@ mod tests {
             ExtractedKeys::Nullable(vec![Some(1_i64), Some(2), Some(3), None, None]),
         )?;
         let first = page.take(1, &mut ctx)?;
-        assert_eq!(first.rows, RowSet::Range(2..3));
+        assert_eq!(first.rows, RowSet::from_range(2..3));
         assert!(
             page.compare(1, &page, 2, SortOrder::ascending_sql())
                 .is_lt()
@@ -265,7 +270,7 @@ mod tests {
             .map(|v| v.into_bit_buffer().iter().collect::<Vec<_>>());
         assert_eq!(bits, Some(vec![true, true, false]));
         assert!(matches!(middle.keys, ExtractedKeys::Nullable(v) if v == [Some(2), Some(3), None]));
-        assert_eq!(page.take(1, &mut ctx)?.rows, RowSet::Range(15..16));
+        assert_eq!(page.take(1, &mut ctx)?.rows, RowSet::from_range(15..16));
         assert_eq!(page.remaining(), 0);
         Ok(())
     }

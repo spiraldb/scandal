@@ -1,67 +1,38 @@
 //! Resume an issued predicate using its original physical binding.
-use super::*;
+use super::{BoundFilterInputs, ExactFilterPlan, FilterCursor};
+use crate::plan::ReadBuffers;
+use crate::scan::compute::{MorselExecution, MorselOperation};
+use crate::scan::worker::ScanWorker;
+use vortex_error::VortexResult;
 
-pub(in crate::scan::worker) struct Prepared {
+pub(in crate::scan::worker) struct PreparedFilter {
     pub(super) execution: MorselExecution,
-    pub(super) order: Vec<usize>,
-    pub(super) step: usize,
-    pub(super) active_rows: RowSet,
+    pub(super) cursor: FilterCursor,
     pub(super) buffers: ReadBuffers,
-    pub(super) exact: Exact,
+    pub(super) exact: ExactFilterPlan,
 }
 
 impl ScanWorker {
     pub(in crate::scan::worker) fn queue_bound_filter(
         &mut self,
         execution: MorselExecution,
-        order: Vec<usize>,
-        step: usize,
-        active_rows: RowSet,
+        cursor: FilterCursor,
         buffers: ReadBuffers,
-        binding: BoundFields,
+        binding: BoundFilterInputs,
     ) -> VortexResult<()> {
-        let BoundFields {
-            eval_rows,
-            is_partial,
-            is_struct_root,
-            root_validity_plan,
-            filter_fields,
-            col_needs_full,
-            use_full_span,
-            filter_req_bytes,
-            lists,
-        } = binding;
-        let c_idx = order[step];
-        let operation = if lists {
-            MorselOperation::ResolveFilterLists {
-                order,
-                step,
-                active_rows,
-                eval_rows,
-                is_partial,
-                root_validity_plan,
-                filter_fields,
-                col_needs_full,
-            }
+        let operation = if binding.lists {
+            MorselOperation::ResolveFilterLists { cursor, binding }
         } else {
             let kv_store_meta = self.build_filter_bitmap_store_meta(
                 &execution,
-                c_idx,
-                &eval_rows,
-                is_partial,
-                filter_req_bytes,
+                cursor.current(),
+                &binding.eval_rows,
+                binding.is_partial(),
+                binding.filter_req_bytes,
             );
             MorselOperation::FilterStep {
-                order,
-                step,
-                active_rows,
-                eval_rows,
-                is_partial,
-                is_struct_root,
-                root_validity_plan,
-                filter_fields,
-                col_needs_full,
-                use_full_span,
+                cursor,
+                binding,
                 kv_store_meta,
             }
         };

@@ -82,9 +82,7 @@ impl Trial {
                 ScanWorkerProgress::Yield => continue,
                 ScanWorkerProgress::Batch(batch) => Some(batch),
                 ScanWorkerProgress::Compute(work) => {
-                    worker
-                        .complete(work.execute().expect("decode"))
-                        .expect("publish");
+                    worker.complete(work.execute()).expect("publish");
                     continue;
                 }
                 ScanWorkerProgress::Blocked(waiter) => {
@@ -356,7 +354,7 @@ fn completing_tiny_reads_at_each_yield_cannot_delay_compute_until_eof() -> Vorte
             }
             ScanWorkerProgress::Compute(work) => {
                 assert!(issued > 0);
-                worker.complete(work.execute()?)?;
+                worker.complete(work.execute())?;
                 return Ok(());
             }
             _ => panic!("expected blocked or compute"),

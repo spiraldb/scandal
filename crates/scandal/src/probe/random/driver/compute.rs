@@ -182,7 +182,7 @@ impl RandomProbe {
             }
             payload.push(
                 &chunk.plan,
-                RowSet::from_sorted_unique_indices(unique_rows),
+                RowSet::from_indices(unique_rows)?,
                 mappings,
                 columns,
             )?;

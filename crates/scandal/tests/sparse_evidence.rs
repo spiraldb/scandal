@@ -123,7 +123,7 @@ fn two_hits_have_the_same_physical_work_at_any_distance() -> VortexResult<()> {
             for turn in 0..128 {
                 match worker.step()? {
                     ScanWorkerProgress::Compute(work) => {
-                        worker.complete(work.execute()?)?;
+                        worker.complete(work.execute())?;
                         continue;
                     }
                     ScanWorkerProgress::Batch(batch) => values.extend_from_slice(
@@ -167,7 +167,7 @@ impl SecondaryIndex for SparseFile {
         _: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {
         Box::pin(async move {
-            let hits = RowSet::from_indices(vec![0, self.row_count() - 1]);
+            let hits = RowSet::from_indices(vec![0, self.row_count() - 1])?;
             Ok(IndexEvidence::Exact(
                 hits.intersect(&RowSet::from_range(span)),
             ))

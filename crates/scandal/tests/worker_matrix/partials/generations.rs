@@ -82,7 +82,7 @@ fn committed_tail_keeps_its_generation_across_handoff() -> VortexResult<()> {
                 for _ in 0..128 {
                     match producer.step()? {
                         ScanWorkerProgress::Compute(work) => {
-                            producer.complete(work.execute()?)?;
+                            producer.complete(work.execute())?;
                             continue;
                         }
                         ScanWorkerProgress::Batch(batch) => {

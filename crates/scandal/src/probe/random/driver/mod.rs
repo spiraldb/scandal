@@ -227,6 +227,15 @@ enum RandomProbePhase {
 }
 
 /// Sans-IO random / streaming point-lookup driver (`_row_id` & composite/scalar keys).
+///
+/// Configuration is fixed by [RandomProbeBuilder::start].
+///
+/// ```compile_fail,E0599
+/// use scandal::operator::probe::{RandomProbe, KeySchema};
+/// fn reconfigure(running: RandomProbe) {
+///     running.with_key_schema(KeySchema::composite(vec![], None));
+/// }
+/// ```
 #[derive(Debug)]
 pub struct RandomProbe {
     files: Vec<FileEntry>,
@@ -246,38 +255,43 @@ pub struct RandomProbe {
     pub(super) stats: RandomProbeStats,
 }
 
-impl RandomProbe {
-    /// Opens a single-file / unified-plan `RandomProbe` driver with a dedicated `ProbeCache`
-    /// (`32 MiB` Small+Main data cache + `8 MiB` pinned metadata/dictionary tier).
+/// Configuration for a sequence of point lookups sharing one key schema.
+pub struct RandomProbeBuilder {
+    file_plans: Vec<Arc<Plan>>,
+    proj_cols: ColMask,
+    key_schema: Option<KeySchema>,
+    io_scope: IoScope,
+    cache: ProbeCache,
+    session: Option<VortexSession>,
+}
+impl RandomProbeBuilder {
+    /// Bind the key columns for every wave.
     #[must_use]
-    pub fn open(plan: Arc<Plan>, proj_cols: ColMask, scheduler: Arc<IoScheduler>) -> Self {
-        let cache = ProbeCache::for_scheduler(&scheduler);
-        Self::open_files_with_cache(vec![plan], proj_cols, None, scheduler, cache)
+    pub fn with_key_schema(mut self, key_schema: KeySchema) -> Self {
+        self.key_schema = Some(key_schema);
+        self
     }
-
-    /// Opens a multi-file `RandomProbe` driver sharing an explicit [`ProbeCache`] across files & waves.
+    /// Override the session for [crate::operator::ComputeWork::execute].
     #[must_use]
-    pub fn open_files_with_cache(
-        file_plans: Vec<Arc<Plan>>,
-        proj_cols: ColMask,
-        key_schema: Option<KeySchema>,
-        scheduler: Arc<IoScheduler>,
-        cache: ProbeCache,
-    ) -> Self {
-        Self::open_files_in_scope(file_plans, proj_cols, key_schema, scheduler.scope(), cache)
+    pub fn with_session(mut self, session: VortexSession) -> Self {
+        self.session = Some(session);
+        self
     }
-
-    /// Opens a probe in a dedicated host scope. Prerequisite operations inherit its
-    /// object binding and have independent cancellation lifetimes. Only share the
-    /// cache with probes using the same object IDs.
+    /// Bind the physical row addresses and create the input queue.
     #[must_use]
-    pub fn open_files_in_scope(
-        file_plans: Vec<Arc<Plan>>,
-        proj_cols: ColMask,
-        key_schema: Option<KeySchema>,
-        io_scope: IoScope,
-        cache: ProbeCache,
-    ) -> Self {
+    pub fn start(self) -> RandomProbe {
+        let Self {
+            file_plans,
+            proj_cols,
+            key_schema,
+            io_scope,
+            cache,
+            session,
+        } = self;
+        let mut compute = SerialCompute::default();
+        if let Some(session) = session {
+            compute.set_session(session);
+        }
         let mut files = Vec::with_capacity(file_plans.len());
         let mut global_cursor = 0_u64;
         let mut phase = match cache.check_scheduler(io_scope.scheduler()) {
@@ -301,7 +315,7 @@ impl RandomProbe {
         }
 
         let io_session = io_scope.session();
-        Self {
+        RandomProbe {
             files,
             total_rows: global_cursor,
             proj_cols: Arc::new(proj_cols),
@@ -315,56 +329,102 @@ impl RandomProbe {
             io_session,
             cache,
             canonical_slots: Arc::default(),
-            compute: SerialCompute::default(),
+            compute,
             stats: RandomProbeStats::default(),
+        }
+    }
+}
+
+impl RandomProbe {
+    /// Opens a single-file / unified-plan `RandomProbe` driver with a dedicated `ProbeCache`
+    /// (`32 MiB` Small+Main data cache + `8 MiB` pinned metadata/dictionary tier).
+    #[must_use]
+    pub fn open(plan: Arc<Plan>, proj_cols: ColMask, scheduler: Arc<IoScheduler>) -> Self {
+        Self::builder(plan, proj_cols, scheduler).start()
+    }
+
+    /// Configures [Self::open] before starting execution.
+    #[must_use]
+    pub fn builder(
+        plan: Arc<Plan>,
+        proj_cols: ColMask,
+        scheduler: Arc<IoScheduler>,
+    ) -> RandomProbeBuilder {
+        let cache = ProbeCache::for_scheduler(&scheduler);
+        Self::builder_files_with_cache(vec![plan], proj_cols, None, scheduler, cache)
+    }
+
+    /// Opens a multi-file `RandomProbe` driver sharing an explicit [`ProbeCache`] across files & waves.
+    #[must_use]
+    pub fn open_files_with_cache(
+        file_plans: Vec<Arc<Plan>>,
+        proj_cols: ColMask,
+        key_schema: Option<KeySchema>,
+        scheduler: Arc<IoScheduler>,
+        cache: ProbeCache,
+    ) -> Self {
+        Self::builder_files_with_cache(file_plans, proj_cols, key_schema, scheduler, cache).start()
+    }
+
+    /// Configures [Self::open_files_with_cache] before starting execution.
+    #[must_use]
+    pub fn builder_files_with_cache(
+        file_plans: Vec<Arc<Plan>>,
+        proj_cols: ColMask,
+        key_schema: Option<KeySchema>,
+        scheduler: Arc<IoScheduler>,
+        cache: ProbeCache,
+    ) -> RandomProbeBuilder {
+        Self::builder_files_in_scope(file_plans, proj_cols, key_schema, scheduler.scope(), cache)
+    }
+
+    /// Opens a probe in a dedicated host scope. Prerequisite operations inherit its
+    /// object binding and have independent cancellation lifetimes. Only share the
+    /// cache with probes using the same object IDs.
+    #[must_use]
+    pub fn open_files_in_scope(
+        file_plans: Vec<Arc<Plan>>,
+        proj_cols: ColMask,
+        key_schema: Option<KeySchema>,
+        io_scope: IoScope,
+        cache: ProbeCache,
+    ) -> Self {
+        Self::builder_files_in_scope(file_plans, proj_cols, key_schema, io_scope, cache).start()
+    }
+
+    /// Configures [Self::open_files_in_scope] before starting execution.
+    #[must_use]
+    pub fn builder_files_in_scope(
+        file_plans: Vec<Arc<Plan>>,
+        proj_cols: ColMask,
+        key_schema: Option<KeySchema>,
+        io_scope: IoScope,
+        cache: ProbeCache,
+    ) -> RandomProbeBuilder {
+        RandomProbeBuilder {
+            file_plans,
+            proj_cols,
+            key_schema,
+            io_scope,
+            cache,
+            session: None,
         }
     }
 
     /// Convenience constructor for in-memory / unit-test plans with default `IoScheduler`.
     #[must_use]
     pub fn new(plan: Arc<Plan>) -> Self {
-        Self::open(
+        Self::builder_default(plan).start()
+    }
+
+    /// Configures [Self::new] before starting execution.
+    #[must_use]
+    pub fn builder_default(plan: Arc<Plan>) -> RandomProbeBuilder {
+        Self::builder(
             plan,
             ColMask::all(),
             Arc::new(IoScheduler::new(IoLimits::default(), None)),
         )
-    }
-
-    /// Sets the schema for subsequent key lookups. Changing it while
-    /// key evidence or key columns are outstanding invalidates the probe.
-    #[must_use]
-    pub fn with_key_schema(mut self, key_schema: KeySchema) -> Self {
-        match self.phase {
-            RandomProbePhase::Idle
-            | RandomProbePhase::Batch(_)
-            | RandomProbePhase::FetchingPayload { .. }
-            | RandomProbePhase::Resolving {
-                cursor:
-                    Prerequisites {
-                        wave: ResolvedWave::Rows { .. },
-                        ..
-                    },
-                ..
-            } => {
-                self.key_types = None;
-                self.key_schema = Some(key_schema);
-            }
-            RandomProbePhase::OpenFailed(_) | RandomProbePhase::InvalidLayout(_) => {}
-            _ => {
-                self.fail(vortex_err!(
-                    "cannot change point key schema while a wave is blocked"
-                ));
-            }
-        }
-        self
-    }
-
-    /// Overrides the default session used by [`crate::operator::ComputeWork::execute`].
-    /// A host using `execute_with` provides its own execution context.
-    #[must_use]
-    pub fn with_session(mut self, session: VortexSession) -> Self {
-        self.compute.set_session(session);
-        self
     }
 
     /// Enqueues an unsorted [`RandomProbeWave`] for micro-batched execution.
@@ -433,7 +493,8 @@ impl RandomProbe {
     pub fn complete(&mut self, result: ComputeResult) -> VortexResult<()> {
         let _callbacks = crate::sync::CallbackPanicGuard::enter();
         let output = self.compute.accept(result)?;
-        self.resume(output)
+        output
+            .and_then(|value| self.resume(value))
             .inspect_err(|error| self.fail(error.clone()))
     }
 

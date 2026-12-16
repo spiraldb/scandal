@@ -67,7 +67,7 @@ fn sparse_winners_fetch_every_offset_and_validity_row_used_by_list_decode() -> V
         elements,
         validity: Some(RequestedRows::plan(Scalar::from(true), 5)),
     };
-    let winners = RowSet::from_indices(vec![1, 3]);
+    let winners = RowSet::from_indices(vec![1, 3]).unwrap();
     MergePlanIo::collect_plan_reads(&list, &winners, &ColMask::all(), true, &mut Vec::new())?;
     let mut chunks = Vec::new();
     MergePlanIo::decode_scalar_col_chunks(

@@ -61,7 +61,7 @@ fn prune_jobs(source: Arc<dyn ZoneSource>) -> VortexResult<usize> {
         match worker.step()? {
             ScanWorkerProgress::Compute(work) => {
                 jobs += 1;
-                worker.complete(work.execute()?)?;
+                worker.complete(work.execute())?;
             }
             ScanWorkerProgress::Yield => {}
             ScanWorkerProgress::Done => return Ok(jobs),

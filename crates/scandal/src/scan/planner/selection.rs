@@ -66,6 +66,7 @@ mod tests {
                     .map(|i| 7 + i * 13)
                     .collect(),
             )
+            .unwrap()
         };
         for scope in 0..32 {
             for live in 0..32 {

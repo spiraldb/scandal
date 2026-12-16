@@ -61,7 +61,10 @@ impl ComputeIssuer {
         }
     }
 
-    pub(in crate::scan) fn accept(&self, mut result: ScanResult) -> VortexResult<ComputeOutput> {
+    pub(in crate::scan) fn accept(
+        &self,
+        mut result: ScanResult,
+    ) -> VortexResult<VortexResult<ComputeOutput>> {
         if !result
             .completion
             .origin
@@ -97,16 +100,6 @@ impl ComputeCompletion {
         self.origin.take();
         cause
     }
-
-    fn finish(mut self, result: VortexResult<ComputeOutput>) -> VortexResult<ScanResult> {
-        match result {
-            Ok(output) => Ok(ScanResult {
-                completion: self,
-                output,
-            }),
-            Err(error) => Err(self.fail(error)),
-        }
-    }
 }
 
 impl Drop for ComputeCompletion {
@@ -119,8 +112,6 @@ impl Drop for ComputeCompletion {
 
 /// A pure CPU operation issued by [`crate::operator::scan::ScanWorker::step`]. Return
 /// its result to the same worker. Losing required work fails the scan.
-/// On a local execution error poll the issuing worker for the scan outcome.
-/// A concurrent LIMIT can close input while committed output remains.
 #[must_use]
 pub(crate) struct ScanWork {
     // Releasing the completion can synchronously wake a memory waiter.
@@ -170,20 +161,26 @@ impl ScanWork {
     }
 
     /// Execute using the scan's session.
-    pub fn execute(self) -> VortexResult<ScanResult> {
-        self.completion.finish(self.ready.execute())
+    pub fn execute(self) -> ScanResult {
+        ScanResult {
+            output: self.ready.execute(),
+            completion: self.completion,
+        }
     }
 
     /// Execute with a reusable context.
-    pub fn execute_with(self, ctx: &mut ExecutionCtx) -> VortexResult<ScanResult> {
-        self.completion.finish(self.ready.execute_with(ctx))
+    pub fn execute_with(self, ctx: &mut ExecutionCtx) -> ScanResult {
+        ScanResult {
+            output: self.ready.execute_with(ctx),
+            completion: self.completion,
+        }
     }
 }
 
 /// A completed operation awaiting [`crate::operator::scan::ScanWorker::complete`].
 #[must_use]
 pub(crate) struct ScanResult {
-    output: ComputeOutput,
+    output: VortexResult<ComputeOutput>,
     completion: ComputeCompletion,
 }
 

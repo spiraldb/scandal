@@ -11,7 +11,6 @@ use scandal::host::{HostIoDriver, HostScanTelemetry, SyncArrayScanner};
 use scandal::operator::scan::Scan;
 use scandal_tokio::{IoPumpMetrics, ScanArrayStream, SharedIoPump};
 use vortex_array::ExecutionCtx;
-use vortex_array::dtype::DType;
 use vortex_arrow::{ArrowExportOptions, CompactBuffers, ExecuteArrowExt};
 use vortex_error::{VortexResult, vortex_err};
 
@@ -24,15 +23,14 @@ pub struct PartitionStream {
 }
 
 impl PartitionStream {
-    #[must_use]
-    pub fn new(scan: Arc<Scan>, pump: Arc<SharedIoPump>) -> Self {
+    pub fn try_new(scan: Arc<Scan>, pump: Arc<SharedIoPump>) -> VortexResult<Self> {
         let exec_ctx = ExecutionCtx::new(scan.session().clone());
-        Self {
-            inner: ScanArrayStream::new(scan, pump, DType::Null),
+        Ok(Self {
+            inner: ScanArrayStream::try_new(scan, pump)?,
             exec_ctx,
             export_opts: ArrowExportOptions::default().with(CompactBuffers(false)),
             cached_schema: None,
-        }
+        })
     }
 
     #[must_use]
@@ -92,12 +90,15 @@ impl RecordBatchStream {
     pub fn schema(&self) -> Option<&SchemaRef> {
         self.inner.schema()
     }
-    #[must_use]
-    pub fn new(scan: Arc<Scan>, _workers: usize, io_driver: Arc<dyn HostIoDriver>) -> Self {
+    pub fn try_new(
+        scan: Arc<Scan>,
+        _workers: usize,
+        io_driver: Arc<dyn HostIoDriver>,
+    ) -> VortexResult<Self> {
         let pump = SharedIoPump::new(Arc::clone(scan.scheduler()), io_driver);
-        Self {
-            inner: PartitionStream::new(scan, pump),
-        }
+        Ok(Self {
+            inner: PartitionStream::try_new(scan, pump)?,
+        })
     }
 
     #[must_use]
@@ -123,15 +124,18 @@ pub struct SyncPullScanner {
 }
 
 impl SyncPullScanner {
-    #[must_use]
-    pub fn new(scan: Arc<Scan>, num_workers: usize, io_driver: Arc<dyn HostIoDriver>) -> Self {
+    pub fn try_new(
+        scan: Arc<Scan>,
+        num_workers: usize,
+        io_driver: Arc<dyn HostIoDriver>,
+    ) -> VortexResult<Self> {
         let exec_ctx = ExecutionCtx::new(scan.session().clone());
-        Self {
-            inner: SyncArrayScanner::new(scan, num_workers, io_driver),
+        Ok(Self {
+            inner: SyncArrayScanner::try_new(scan, num_workers, io_driver)?,
             exec_ctx,
             export_opts: ArrowExportOptions::default().with(CompactBuffers(false)),
             cached_schema: None,
-        }
+        })
     }
 
     #[must_use]

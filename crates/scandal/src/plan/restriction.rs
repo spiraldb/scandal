@@ -1,5 +1,6 @@
 //! Request restrictions live in the physical domain of their immediate child.
 
+use crate::kernel::row_set::RowSetRepr;
 use vortex_error::{VortexResult, vortex_bail};
 
 use super::{Plan, RowSet, RowSpan};
@@ -55,7 +56,7 @@ fn include(live: &RowSet, rows: &RowSet) -> RowSet {
         return RowSet::empty();
     };
     let candidates = rows.intersect_range(bounds);
-    if matches!(live, RowSet::Range(_)) {
+    if matches!(live.repr(), RowSetRepr::Range(_)) {
         candidates
     } else {
         live.intersect(&candidates)

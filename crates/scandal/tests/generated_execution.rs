@@ -41,7 +41,7 @@ fn setting(name: &str, default: u64) -> u64 {
 
 #[test]
 fn generated_cases() {
-    #[cfg(feature = "merge")]
+    #[cfg(all(feature = "merge", feature = "probe"))]
     model::generate::OPERATORS.set(true);
     let start = setting("SCANDAL_CASE_START", 0);
     let count = setting("SCANDAL_CASE_COUNT", 256);
@@ -78,7 +78,7 @@ fn generated_cases() {
 /// `cargo +1.100.0 bolero test fuzzed_cases -p scandal --rustc-bootstrap -T 20min -s leak -l 4096 --engine-args=-len_control=0`.
 #[test]
 fn fuzzed_cases() {
-    #[cfg(feature = "merge")]
+    #[cfg(all(feature = "merge", feature = "probe"))]
     model::generate::OPERATORS.set(true);
     bolero::check!()
         .with_iterations(256)

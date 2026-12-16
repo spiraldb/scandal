@@ -284,7 +284,7 @@ fn direct(
     let request = ScanRequest::project_columns(&dtype, Some(expression(c).bind(&dtype)?), mask)?;
     let scan = Scan::builder_with_scheduler(root, request, io, ScanOrder::Unordered)?;
     let scan = scan.with_session(session.clone()).start();
-    let mut scanner = SyncArrayScanner::new(Arc::new(scan), 2, driver);
+    let mut scanner = SyncArrayScanner::try_new(Arc::new(scan), 2, driver)?;
     let mut ctx = ExecutionCtx::new(session);
     let mut batches = Vec::new();
     while let Some(array) = scanner.next_array()? {

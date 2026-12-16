@@ -32,7 +32,9 @@ fn check_point(
     schema: KeySchema,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<()> {
-    let mut probe = RandomProbe::new(plan).with_key_schema(schema);
+    let mut probe = RandomProbe::builder_default(plan)
+        .with_key_schema(schema)
+        .start();
     probe.push_input(RandomProbeWave::from_global_row_ids(IDS))?;
     probe.push_input(RandomProbeWave::from_scalar_keys(KEYS))?;
     probe.finish_input();
@@ -45,7 +47,7 @@ fn check_point(
         for _ in 0..64 {
             match probe.step()? {
                 RandomProbeProgress::Yield => continue,
-                RandomProbeProgress::Compute(work) => probe.complete(work.execute()?)?,
+                RandomProbeProgress::Compute(work) => probe.complete(work.execute())?,
                 step => return Ok(step),
             }
         }
@@ -99,7 +101,7 @@ fn check_sorted(
     mode: MatchMode,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<()> {
-    let mut probe = SortedProbe::open(
+    let mut probe = SortedProbe::builder(
         plan,
         FieldId(0),
         ColMask::all(),
@@ -108,7 +110,8 @@ fn check_sorted(
         Arc::new(IoScheduler::new(IoLimits::default(), None)),
     )
     .with_match_mode(mode)
-    .with_max_wave_keys(1);
+    .with_max_wave_keys(1)
+    .start();
     let mut keys = KEYS;
     keys.sort_unstable();
     let mut input = keys.iter();
@@ -117,7 +120,7 @@ fn check_sorted(
     for _ in 0..64 {
         match probe.step()? {
             SortedProbeProgress::Compute(work) => {
-                let result = work.execute_with(ctx)?;
+                let result = work.execute_with(ctx);
                 let SortedProbeProgress::Blocked(waiter) = probe.step()? else {
                     vortex_bail!("advanced without accepting the sorted job");
                 };
@@ -184,7 +187,7 @@ impl RandomProbe {
     pub(super) fn step_inline(&mut self) -> VortexResult<RandomProbeProgress> {
         loop {
             match self.step()? {
-                RandomProbeProgress::Compute(work) => self.complete(work.execute()?)?,
+                RandomProbeProgress::Compute(work) => self.complete(work.execute())?,
                 other => return Ok(other),
             }
         }
@@ -195,7 +198,7 @@ impl<K: super::ProbeKey> SortedProbe<K> {
     pub(super) fn step_inline(&mut self) -> VortexResult<SortedProbeProgress> {
         loop {
             match self.step()? {
-                SortedProbeProgress::Compute(work) => self.complete(work.execute()?)?,
+                SortedProbeProgress::Compute(work) => self.complete(work.execute())?,
                 other => return Ok(other),
             }
         }
@@ -205,7 +208,9 @@ impl<K: super::ProbeKey> SortedProbe<K> {
 #[test]
 fn wrong_result_cannot_advance_or_cancel_the_receiving_probe() -> VortexResult<()> {
     let plan = tagged_run(&ROWS, vec![]);
-    let mut sorted = SortedProbe::new(Arc::clone(&plan)).with_match_mode(MatchMode::Exclude);
+    let mut sorted = SortedProbe::builder_default(Arc::clone(&plan))
+        .with_match_mode(MatchMode::Exclude)
+        .start();
     sorted.push_input(&[1_i64, 3])?;
     let before = sorted.cursor();
     let SortedProbeProgress::Compute(gallop) = sorted.step()? else {
@@ -213,13 +218,13 @@ fn wrong_result_cannot_advance_or_cancel_the_receiving_probe() -> VortexResult<(
     };
     let result = std::thread::spawn(move || gallop.execute())
         .join()
-        .expect("gallop job")?;
+        .expect("gallop job");
     let mut point = RandomProbe::new(plan);
     point.push_input(RandomProbeWave::from_global_row_ids([0]))?;
     let RandomProbeProgress::Compute(addresses) = point.step()? else {
         vortex_bail!("expected point lookup");
     };
-    assert!(sorted.complete(addresses.execute()?).is_err());
+    assert!(sorted.complete(addresses.execute()).is_err());
     assert!(point.step().is_err());
     assert!(
         point
@@ -247,14 +252,15 @@ fn wrong_result_cannot_advance_or_cancel_the_receiving_probe() -> VortexResult<(
 #[test]
 fn abandoned_matching_cannot_publish_a_partial_anti_join() -> VortexResult<()> {
     for drop_result in [false, true] {
-        let mut sorted =
-            SortedProbe::new(tagged_run(&ROWS, vec![])).with_match_mode(MatchMode::Exclude);
+        let mut sorted = SortedProbe::builder_default(tagged_run(&ROWS, vec![]))
+            .with_match_mode(MatchMode::Exclude)
+            .start();
         sorted.push_input(&[1_i64])?;
         sorted.finish_input();
         let SortedProbeProgress::Compute(gallop) = sorted.step()? else {
             vortex_bail!("expected sorted gallop");
         };
-        sorted.complete(gallop.execute()?)?;
+        sorted.complete(gallop.execute())?;
         let SortedProbeProgress::Compute(matching) = sorted.step()? else {
             vortex_bail!("expected sorted key match");
         };
@@ -262,7 +268,7 @@ fn abandoned_matching_cannot_publish_a_partial_anti_join() -> VortexResult<()> {
             vortex_bail!("expected outstanding match");
         };
         if drop_result {
-            drop(matching.execute()?);
+            drop(matching.execute());
         } else {
             drop(matching);
         }
@@ -271,32 +277,5 @@ fn abandoned_matching_cannot_publish_a_partial_anti_join() -> VortexResult<()> {
         assert!(matches!(sorted.step()?, SortedProbeProgress::Done));
         assert_eq!(sorted.stats().rows_matched, 0);
     }
-    Ok(())
-}
-
-#[test]
-fn pending_match_cannot_switch_to_anti_join_and_repeat_its_hits() -> VortexResult<()> {
-    let mut probe = SortedProbe::new(tagged_run(&ROWS, vec![]));
-    probe.push_input(&[1_i64])?;
-    probe.finish_input();
-    let mut batches = 0;
-    let mut tasks = 0;
-    loop {
-        match probe.step()? {
-            SortedProbeProgress::Compute(work) => {
-                tasks += 1;
-                if tasks == 2 {
-                    probe = probe.with_match_mode(MatchMode::Exclude);
-                }
-                probe.complete(work.execute()?)?;
-            }
-            SortedProbeProgress::Batch(batch) => batches += batch.len(),
-            SortedProbeProgress::Yield => {}
-            SortedProbeProgress::Done => break,
-            other => vortex_bail!("unexpected progress {other:?}"),
-        }
-    }
-    assert!(tasks >= 2);
-    assert_eq!(batches, ROWS.iter().filter(|row| row.0 == 1).count());
     Ok(())
 }

@@ -202,7 +202,6 @@ impl Fixture {
                     VortexLazyTableFile::new(object, footer.dtype().clone(), session.clone())
                         .with_cached_footer(footer.clone())
                         .with_shared_state(Arc::new(state));
-                let dtype = project.dtype().clone();
                 let request = ScanRequest::new(Some(filter), Emit::Project(project));
                 let builder = Scan::builder_with_scheduler(
                     Arc::new(Plan::Lazy(Arc::new(lazy))),
@@ -217,18 +216,15 @@ impl Fixture {
                 // Register every participant before polling any worker.
                 let streams = (0..*workers)
                     .map(|_| {
-                        let stream = ScanArrayStream::new(
-                            Arc::clone(&scan),
-                            Arc::clone(&pump),
-                            dtype.clone(),
-                        );
-                        if case == Case::Unbatched {
+                        let stream =
+                            ScanArrayStream::try_new(Arc::clone(&scan), Arc::clone(&pump))?;
+                        Ok(if case == Case::Unbatched {
                             stream.with_target_batch_rows(1)
                         } else {
                             stream
-                        }
+                        })
                     })
-                    .collect::<Vec<_>>();
+                    .collect::<VortexResult<Vec<_>>>()?;
                 for stream in streams {
                     tasks.spawn(consume(session.clone(), stream, start));
                 }

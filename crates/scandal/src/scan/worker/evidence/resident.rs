@@ -1,6 +1,7 @@
 //! Inspect one source at a time. Only completed proofs leave their binding.
 //! A cold source remains a candidate until the worker prices the residual.
 
+use crate::scan::planner::evaluation::FilterCursor;
 use rustc_hash::FxHashSet;
 
 use super::subtree::{BeforeIo, SubtreeAcquisition};
@@ -9,7 +10,7 @@ use crate::compile::evidence::CompiledProof;
 use crate::scan::planner::ProofStrength;
 use crate::scan::planner::fields::FieldDemand;
 use crate::scan::planner::metadata_aggregates::FieldAggregates;
-use crate::scan::worker::filter::{Admission, Offers, Prepared};
+use crate::scan::worker::filter::{Admission, Offers, PreparedFilter};
 
 pub(super) struct FieldJob {
     idx: usize,
@@ -112,15 +113,13 @@ impl FieldWave {
 
 pub(in crate::scan::worker) struct FilterWave {
     execution: MorselExecution,
-    order: Vec<usize>,
-    step: usize,
-    active_rows: RowSet,
+    cursor: FilterCursor,
     buffers: ReadBuffers,
     paths: Vec<DeferredPath>,
 }
 
 pub(in crate::scan::worker) enum Resident {
-    Filter(Box<Prepared>),
+    Filter(Box<PreparedFilter>),
     FilterOffers(Box<(Admission, Offers)>),
     Zones(SubtreeAcquisition),
     SubtreeOffers(SubtreeAcquisition, Vec<Offer>),
@@ -159,16 +158,12 @@ impl ScanWorker {
         &mut self,
         wave: FieldWave,
         execution: MorselExecution,
-        order: Vec<usize>,
-        step: usize,
-        active_rows: RowSet,
+        cursor: FilterCursor,
         buffers: ReadBuffers,
     ) -> VortexResult<()> {
         let filter = FilterWave {
             execution,
-            order,
-            step,
-            active_rows,
+            cursor,
             buffers,
             paths: wave.paths,
         };
@@ -242,7 +237,7 @@ impl ScanWorker {
                 if answers.iter().all(|answer| answer.progress.unchanged()) {
                     return Ok(Resident::Fields(filter, None));
                 }
-                let rows = std::mem::take(&mut filter.active_rows);
+                let rows = std::mem::take(&mut filter.execution.morsel.live_rows);
                 let slots = std::mem::take(&mut filter.execution.satisfaction_by_slot);
                 let applied = io
                     .compute(move |_| Ok(AppliedFields::reduce(rows, slots, answers, observe)))
@@ -269,7 +264,6 @@ impl ScanWorker {
             Resident::SubtreeOffers(acquisition, offers) => self.admit_subtree(acquisition, offers),
             Resident::PathOffers(mut wave, offers) => {
                 if self.revalidate_satisfaction(&mut wave.execution.satisfaction_by_slot) {
-                    wave.execution.morsel.live_rows = wave.active_rows;
                     return self.rerun_invalidated_dynamic_filter(wave.execution, &wave.buffers);
                 }
                 self.admit_paths(wave, offers)
@@ -280,15 +274,14 @@ impl ScanWorker {
             }
             Resident::Fields(mut filter, answers) => {
                 if let Some(applied) = answers {
-                    filter.active_rows =
+                    filter.execution.morsel.live_rows =
                         applied.publish(self, &mut filter.execution.satisfaction_by_slot);
                 }
-                if filter.active_rows.is_empty() {
+                if filter.execution.morsel.live_rows.is_empty() {
                     self.prune_morsel(filter.execution);
                     return Ok(());
                 }
                 if self.revalidate_satisfaction(&mut filter.execution.satisfaction_by_slot) {
-                    filter.execution.morsel.live_rows = filter.active_rows;
                     return self
                         .rerun_invalidated_dynamic_filter(filter.execution, &filter.buffers);
                 }
@@ -305,12 +298,8 @@ impl ScanWorker {
         let policy = self.registration.options.evidence_policy;
         let bytes = wave.buffers.total_bytes();
         let price = move |_: &mut ExecutionCtx| {
-            let offers = snapshot.path_offers(
-                policy,
-                std::mem::take(&mut wave.paths),
-                &mut wave.execution,
-                &wave.active_rows,
-            );
+            let offers =
+                snapshot.path_offers(policy, std::mem::take(&mut wave.paths), &mut wave.execution);
             Ok(Resident::PathOffers(wave, offers))
         };
         self.poll_resident(bytes, move |io| Box::pin(io.compute(price)))
@@ -323,9 +312,7 @@ impl ScanWorker {
     ) -> VortexResult<()> {
         let FilterWave {
             execution,
-            order,
-            step,
-            active_rows,
+            cursor,
             buffers,
             ..
         } = wave;
@@ -336,9 +323,8 @@ impl ScanWorker {
             self.poll_pending_evidence_slot(
                 PendingEvidence::Fields {
                     execution,
-                    order,
-                    step,
-                    selection: FieldSelection::Ready(active_rows),
+                    cursor,
+                    selection: FieldSelection::Ready,
                     carried_bufs: buffers,
                     tasks,
                 },
@@ -346,7 +332,7 @@ impl ScanWorker {
             )?;
             Ok(())
         } else {
-            self.advance_filter_step(execution, order, step, active_rows, &buffers)
+            self.advance_filter_step(execution, cursor, &buffers)
         }
     }
 }

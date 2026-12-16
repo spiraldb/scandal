@@ -123,7 +123,7 @@ fn ordered_anti_merge_sorts_null_parents_after_visible_keys() -> VortexResult<()
     let validity = parent_validity(&scheduler, &driver);
     // The hidden zero would sort first if the merge ignored parent validity.
     let runs = [2, 1].map(|key| (nullable_run(Arc::clone(&validity), [key, 0]), None));
-    let mut probe = SortedProbe::<i64>::open_runs(
+    let mut probe = SortedProbe::<i64>::builder_runs(
         runs.into(),
         FieldId(0),
         ColMask::all(),
@@ -131,7 +131,8 @@ fn ordered_anti_merge_sorts_null_parents_after_visible_keys() -> VortexResult<()
         SortedProbeOrderMode::KeyOrdered,
         Arc::clone(&scheduler),
     )
-    .with_match_mode(MatchMode::Exclude);
+    .with_match_mode(MatchMode::Exclude)
+    .start();
     probe.finish_input();
     let mut ctx = ExecutionCtx::new(WORKER_SESSION.clone());
     let mut result = Vec::new();
@@ -164,7 +165,7 @@ fn probe_validity(lookup: Lookup, mode: MatchMode) -> VortexResult<Vec<bool>> {
     let mut ctx = ExecutionCtx::new(WORKER_SESSION.clone());
     let batches = match lookup {
         Lookup::ScalarSql => {
-            let mut probe = SortedProbe::<i64>::open(
+            let mut probe = SortedProbe::<i64>::builder(
                 plan,
                 FieldId(0),
                 ColMask::from_indices(vec![FieldId(1)]),
@@ -172,7 +173,8 @@ fn probe_validity(lookup: Lookup, mode: MatchMode) -> VortexResult<Vec<bool>> {
                 SortedProbeOrderMode::Unordered,
                 Arc::clone(&scheduler),
             )
-            .with_match_mode(mode);
+            .with_match_mode(mode)
+            .start();
             probe.push_input(&[7])?;
             probe.finish_input();
             drive_probe(&mut probe, &scheduler, &driver)?
@@ -191,14 +193,15 @@ fn probe_validity(lookup: Lookup, mode: MatchMode) -> VortexResult<Vec<bool>> {
                 [Scalar::from(7_i64), Scalar::from(9_i64)]
             };
             let key = spec.encode_scalars(&target, &mut ctx)?;
-            let mut probe = SortedProbe::open_composite(
+            let mut probe = SortedProbe::builder_composite(
                 plan,
                 spec.clone(),
                 spec.col_mask(),
                 SortedProbeOrderMode::Unordered,
                 Arc::clone(&scheduler),
             )
-            .with_match_mode(mode);
+            .with_match_mode(mode)
+            .start();
             probe.push_input(&[key])?;
             probe.finish_input();
             drive_probe(&mut probe, &scheduler, &driver)?

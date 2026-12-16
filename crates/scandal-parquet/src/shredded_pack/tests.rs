@@ -94,7 +94,7 @@ fn scan_parquet_bytes(
     for _ in 0..256 {
         match worker.step()? {
             ScanWorkerProgress::Compute(work) => {
-                worker.complete(work.execute()?)?;
+                worker.complete(work.execute())?;
                 continue;
             }
             ScanWorkerProgress::Batch(arr) => batches.push(arr),
@@ -703,7 +703,7 @@ fn differential_map_and_fixed_size_binary_flat_and_nested_vs_oracle() -> VortexR
                     for _ in 0..1024 {
                         match worker.step()? {
                             ScanWorkerProgress::Compute(work) => {
-                                worker.complete(work.execute()?)?;
+                                worker.complete(work.execute())?;
                                 continue;
                             }
                             ScanWorkerProgress::Batch(arr) => {

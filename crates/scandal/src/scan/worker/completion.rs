@@ -29,8 +29,7 @@ impl ScanWorker {
             }
             PendingEvidence::Fields {
                 mut execution,
-                order,
-                step,
+                cursor,
                 mut selection,
                 carried_bufs,
                 mut tasks,
@@ -39,7 +38,7 @@ impl ScanWorker {
                 loop {
                     // Never poll past a result that could reject the remaining
                     // rows. Keep sibling resources visible until that is known.
-                    let active = match selection {
+                    match selection {
                         FieldSelection::Applying(mut task) => {
                             let Poll::Ready(result) = task.poll(&mut cx) else {
                                 selection = FieldSelection::Applying(task);
@@ -51,28 +50,26 @@ impl ScanWorker {
                                 self.prune_morsel(execution);
                                 return Ok(true);
                             }
-                            rows
+                            execution.morsel.live_rows = rows;
+                            selection = FieldSelection::Ready;
                         }
-                        FieldSelection::Ready(rows) => rows,
+                        FieldSelection::Ready => {}
                     };
                     if tasks.is_empty() {
-                        self.advance_filter_step(execution, order, step, active, &carried_bufs)?;
+                        self.advance_filter_step(execution, cursor, &carried_bufs)?;
                         return Ok(true);
                     }
                     if idx == tasks.len() {
-                        selection = FieldSelection::Ready(active);
                         break;
                     }
                     let Poll::Ready(result) = tasks[idx].task.poll(&mut cx) else {
                         idx += 1;
-                        selection = FieldSelection::Ready(active);
                         continue;
                     };
                     progressed = true;
                     let done = tasks.swap_remove(idx);
                     let progress = result?;
                     if progress.unchanged() {
-                        selection = FieldSelection::Ready(active);
                         continue;
                     }
                     let column = ColumnEvidence {
@@ -80,6 +77,7 @@ impl ScanWorker {
                         bounds: done.bounds,
                         progress,
                     };
+                    let active = std::mem::take(&mut execution.morsel.live_rows);
                     let slots = std::mem::take(&mut execution.satisfaction_by_slot);
                     let observe = self.registration.bindings.evidence_observer.is_some();
                     selection = FieldSelection::Applying(NodeTask::for_worker(
@@ -95,8 +93,7 @@ impl ScanWorker {
                 }
                 PendingEvidence::Fields {
                     execution,
-                    order,
-                    step,
+                    cursor,
                     selection,
                     carried_bufs,
                     tasks,

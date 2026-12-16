@@ -1,6 +1,5 @@
 //! Preserve original ordinals across intersections and disjoint slices.
 use std::ops::Range;
-use std::sync::Arc;
 use vortex_mask::Mask;
 
 use crate::plan::{RowSet, RowSpan};
@@ -18,15 +17,12 @@ fn forms(base: u64, bits: &[bool]) -> [RowSet; 6] {
         }
     }
     [
-        RowSet::Empty,
-        RowSet::Range(base + 1..base + 65),
-        RowSet::Runs(runs.into()),
-        RowSet::Bitmap {
-            base,
-            mask: Mask::from_iter(bits.iter().copied()),
-        },
-        RowSet::Roaring(Arc::new(points.iter().copied().collect())),
-        RowSet::Indices(points.into()),
+        RowSet::empty(),
+        RowSet::from_range(base + 1..base + 65),
+        RowSet::from_ranges(runs),
+        RowSet::from_mask(base, Mask::from_iter(bits.iter().copied())).unwrap(),
+        RowSet::from_roaring(points.iter().copied().collect()).unwrap(),
+        RowSet::indexed(points.into()).unwrap(),
     ]
 }
 

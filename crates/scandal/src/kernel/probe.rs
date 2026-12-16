@@ -899,10 +899,16 @@ impl CompressedProbe {
                 }
             }
             if !false_dummies.is_empty() {
-                matched = matched.difference(&RowSet::from_indices(false_dummies));
+                matched = matched.difference(
+                    &RowSet::from_indices(false_dummies)
+                        .unwrap_or_else(|_| unreachable!("rows are bounded by the input extent")),
+                );
             }
             if !patch_hits.is_empty() {
-                matched = matched.union(&RowSet::from_indices(patch_hits));
+                matched = matched.union(
+                    &RowSet::from_indices(patch_hits)
+                        .unwrap_or_else(|_| unreachable!("rows are bounded by the input extent")),
+                );
             }
         }
 
@@ -1063,7 +1069,7 @@ impl CompressedProbe {
         debug_assert_eq!(run_ends.len(), run_values.len());
         let num_runs = run_ends.len();
         if num_runs == 0 {
-            return RowSet::Empty;
+            return RowSet::empty();
         }
 
         let run_span = |r_idx: usize| -> Range<u64> {
@@ -1707,7 +1713,7 @@ mod tests {
         };
         assert_eq!(
             CompressedProbe::probe_for_bitpacked_i64(&null_only, &[500], false, order),
-            RowSet::Empty
+            RowSet::empty()
         );
         assert_eq!(
             CompressedProbe::probe_for_bitpacked_i64(&null_only, &[500], true, order),
@@ -1753,7 +1759,7 @@ mod tests {
             CompressedProbe::probe_fsst_utf8(&chunk, &dense_keys, false, order)?;
         assert!(dense_view.is_some());
         let expected: Vec<u64> = (0..20).map(|i| (i * 12) as u64).collect();
-        assert_eq!(dense_rs, RowSet::from_indices(expected));
+        assert_eq!(dense_rs, RowSet::from_indices(expected).unwrap());
         Ok(())
     }
 }

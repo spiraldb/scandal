@@ -1060,7 +1060,7 @@ async fn run_direct_segment_budget_suite(
                     let pmp = Arc::clone(&pump);
                     let out_cnt = Arc::clone(&total_out_rows);
                     join_handles.push(tokio::spawn(async move {
-                        let mut stream = PartitionStream::new(sc, pmp);
+                        let mut stream = PartitionStream::try_new(sc, pmp)?;
                         while let Some(res) = stream.next().await {
                             let rb = res?;
                             out_cnt.fetch_add(rb.num_rows() as u64, Ordering::Relaxed);

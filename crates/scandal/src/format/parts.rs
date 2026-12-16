@@ -108,7 +108,7 @@ impl PartitionSequence {
     /// Resolve requested descriptors once in physical order. A requested
     /// address cannot silently disappear when its partition fails to open.
     pub fn locate_rows(&self, rows: &[u64]) -> VortexResult<Vec<PlanPart>> {
-        let selection = RowSet::from_indices(rows.to_vec());
+        let selection = RowSet::from_indices(rows.to_vec())?;
         self.selected(&selection)
             .map(|part| {
                 let part = part?;

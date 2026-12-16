@@ -70,7 +70,7 @@ fn resident_field_filter_chains_ready_siblings_and_prefetches_missing_ones() -> 
             match worker.step()? {
                 ScanWorkerProgress::Compute(work) => {
                     tasks += 1;
-                    let result = std::thread::spawn(move || work.execute()).join().unwrap()?;
+                    let result = std::thread::spawn(move || work.execute()).join().unwrap();
                     worker.complete(result)?;
                 }
                 ScanWorkerProgress::Batch(batch) => {

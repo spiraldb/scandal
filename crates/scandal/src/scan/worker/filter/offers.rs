@@ -11,7 +11,7 @@ struct Fusion {
 
 pub(in crate::scan::worker) struct Admission {
     execution: MorselExecution,
-    resume: MorselResumePoint,
+    resume: MorselContinuation,
     reads: ReadDependencies,
     buffers: ReadBuffers,
     fusion: Option<Fusion>,
@@ -27,27 +27,12 @@ pub(in crate::scan::worker) struct Offers {
     lists: Vec<SpeculativeListCandidate>,
 }
 
-impl MorselResumePoint {
-    fn filter_cursor(&self) -> (&[usize], usize, &RowSet) {
+impl MorselContinuation {
+    fn filter_cursor(&self) -> &FilterCursor {
         match self {
-            Self::Filter {
-                order,
-                step,
-                active_rows,
-                ..
-            }
-            | Self::DictValues {
-                order,
-                step,
-                active_rows,
-                ..
-            }
-            | Self::DictCodes {
-                order,
-                step,
-                active_rows,
-                ..
-            } => (order, *step, active_rows),
+            Self::Filter { cursor, .. }
+            | Self::DictValues { cursor, .. }
+            | Self::DictCodes { cursor, .. } => cursor,
             _ => unreachable!("expected filter continuation"),
         }
     }
@@ -56,13 +41,12 @@ impl MorselResumePoint {
 impl Admission {
     fn collect(&self, snapshot: &ComputeSnapshot, speculate_lists: bool) -> Offers {
         let execution = &self.execution;
-        let (order, step, active_rows) = self.resume.filter_cursor();
+        let cursor = self.resume.filter_cursor();
+        let active_rows = &execution.morsel.live_rows;
         let dict_codes = match &self.resume {
-            MorselResumePoint::DictValues {
-                codes_plan,
-                ancestor_validities,
-                ..
-            } => Some((codes_plan, ancestor_validities)),
+            MorselContinuation::DictValues { dictionary, .. } => {
+                Some((&dictionary.codes_plan, &dictionary.ancestor_validities))
+            }
             _ => None,
         };
         let fuse = self.fusion.is_some();
@@ -77,7 +61,7 @@ impl Admission {
         let decode_masks = masks_for_plan(plan, decode_cols);
         let mut staged = !fuse || ReadGoal::Collect.needs_stage(plan, &decode_masks);
         let mut extra_filter_raw = Vec::new();
-        for &next_c in order[step + 1..].iter().take_while(|_| fuse) {
+        for &next_c in cursor.remaining()[1..].iter().take_while(|_| fuse) {
             let scope = snapshot
                 .residuals(&execution.satisfaction_by_slot)
                 .outstanding(next_c, active_rows);
@@ -99,7 +83,7 @@ impl Admission {
         {
             let scope = snapshot
                 .residuals(&execution.satisfaction_by_slot)
-                .outstanding(order[step], active_rows);
+                .outstanding(cursor.current(), active_rows);
             ReadDependencies::collect_optional(&mut codes, |out| {
                 execution.collect_dictionary_codes(
                     program,
@@ -151,14 +135,14 @@ impl ScanWorker {
     pub(super) fn submit_filter_io(
         &mut self,
         mut execution: MorselExecution,
-        resume: MorselResumePoint,
+        resume: MorselContinuation,
         reads: ReadDependencies,
         buffers: ReadBuffers,
     ) -> VortexResult<()> {
-        let (order, step, active) = resume.filter_cursor();
-        let idx = order[step];
-        let dictionary = matches!(resume, MorselResumePoint::DictValues { .. });
-        let fusion = self.price_fusion(&mut execution, order, step, active, dictionary, &reads);
+        let cursor = resume.filter_cursor();
+        let idx = cursor.current();
+        let dictionary = matches!(resume, MorselContinuation::DictValues { .. });
+        let fusion = self.price_fusion(&mut execution, cursor, dictionary, &reads);
         let observed = self
             .registration
             .bindings
@@ -167,12 +151,12 @@ impl ScanWorker {
             .unwrap_or(0);
         let hint_codes = dictionary && observed > 0;
         let hint_payload =
-            !matches!(resume, MorselResumePoint::DictCodes { .. }) && observed > 500_000;
+            !matches!(resume, MorselContinuation::DictCodes { .. }) && observed > 500_000;
         // Only a terminal, non-dictionary filter has no other offers.
         // Consult fixed inputs only. Selection-dependent planning, list
         // staging and all dictionary work still belong on compute.
-        if step + 1 == order.len()
-            && matches!(resume, MorselResumePoint::Filter { .. })
+        if cursor.remaining().len() == 1
+            && matches!(resume, MorselContinuation::Filter { .. })
             && (fusion.is_some() || hint_payload)
         {
             let payload = FieldDemand::payload(self.planner.request.program(), &execution.morsel);
@@ -182,7 +166,7 @@ impl ScanWorker {
                     if !leaf.has_fixed_inputs() {
                         return false;
                     }
-                    leaf.collect_fetches(active, &mut inputs);
+                    leaf.collect_fetches(&execution.morsel.live_rows, &mut inputs);
                     inputs.is_empty()
                 })
             {
@@ -235,9 +219,8 @@ impl ScanWorker {
             hint_payload,
             hint_codes,
         } = admission;
-        let (_, step, active_rows) = resume.filter_cursor();
+        let step = resume.filter_cursor().position();
         if self.revalidate_satisfaction(&mut execution.satisfaction_by_slot) {
-            execution.morsel.live_rows = active_rows.clone();
             return self.rerun_invalidated_dynamic_filter(execution, &buffers);
         }
         let mut hints = Vec::new();
@@ -250,7 +233,6 @@ impl ScanWorker {
         if let Some(fusion) = fusion
             && self.maybe_fuse_late_mat_reads(
                 &mut execution,
-                active_rows,
                 step,
                 &buffers,
                 &mut reads,
@@ -269,9 +251,7 @@ impl ScanWorker {
     fn price_fusion(
         &mut self,
         execution: &mut MorselExecution,
-        order: &[usize],
-        step: usize,
-        active_rows: &RowSet,
+        cursor: &FilterCursor,
         dictionary: bool,
         reads: &ReadDependencies,
     ) -> Option<Fusion> {
@@ -307,7 +287,8 @@ impl ScanWorker {
         // Pricing reads the same residual as admission. It must not
         // publish new proof state while estimating speculative work.
         let residuals = self.planner.residuals(&execution.satisfaction_by_slot);
-        for &c_idx in order.get(step..).unwrap_or(&[]) {
+        let active_rows = &execution.morsel.live_rows;
+        for &c_idx in cursor.remaining() {
             if residuals.outstanding(c_idx, active_rows).is_empty() {
                 continue;
             }
@@ -349,11 +330,9 @@ impl ScanWorker {
         })
     }
 
-    #[expect(clippy::too_many_arguments)]
     fn maybe_fuse_late_mat_reads(
         &mut self,
         execution: &mut MorselExecution,
-        active_rows: &RowSet,
         step: usize,
         buffers: &ReadBuffers,
         reads: &mut ReadDependencies,
@@ -456,7 +435,7 @@ impl ScanWorker {
         let decision = gate.evaluate_pipelined(
             profile,
             eval_bytes,
-            active_rows.len(),
+            execution.morsel.live_rows.len(),
             row_sel_ppm,
             headroom_bytes,
             pipelined_morsels,
@@ -481,7 +460,7 @@ impl ScanWorker {
                     gate.evaluate_pipelined(
                         profile,
                         filter_extra_bytes,
-                        active_rows.len(),
+                        execution.morsel.live_rows.len(),
                         row_sel_ppm,
                         headroom_bytes,
                         pipelined_morsels,

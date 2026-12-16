@@ -535,8 +535,9 @@ async fn hydrate_deferred_columns_via_random_probe(
     let pre_open_metrics = pump.metrics();
     let cache = ProbeCache::new(io.scope().scheduler(), 16 << 20, 4 << 20);
     let mut probe: RandomProbe =
-        RandomProbe::open_files_in_scope(file_plans, proj_mask, None, io.scope(), cache)
-            .with_session(sess.clone());
+        RandomProbe::builder_files_in_scope(file_plans, proj_mask, None, io.scope(), cache)
+            .with_session(sess.clone())
+            .start();
 
     probe
         .push_input(RandomProbeWave::from_row_ids(addrs))
@@ -548,7 +549,7 @@ async fn hydrate_deferred_columns_via_random_probe(
         match probe.step().map_err(vortex_to_df_err)? {
             RandomProbeProgress::Compute(work) => {
                 pump.kick();
-                let result = work.execute_with(&mut exec_ctx).map_err(vortex_to_df_err)?;
+                let result = work.execute_with(&mut exec_ctx);
                 probe.complete(result).map_err(vortex_to_df_err)?;
             }
             RandomProbeProgress::Batch(b) => break b,

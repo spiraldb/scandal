@@ -245,8 +245,8 @@ mod tests {
     fn sparse_ordinal_count_is_independent_of_point_representation() {
         let points: Vec<_> = (0..=4096_u64).map(|i| i << 20).collect();
         for rows in [
-            RowSet::Indices(points.clone().into()),
-            RowSet::from_sorted_unique_indices(points.clone()),
+            RowSet::indexed(points.clone().into()).unwrap(),
+            RowSet::from_indices(points.clone()).unwrap(),
         ] {
             let (run, _) = PartitionRun::from_sequence(
                 0,
@@ -272,7 +272,7 @@ mod tests {
         bitmap.insert_range(end - width..end);
         for rows in [
             RowSet::from_ranges([0..width, end - width..end]),
-            RowSet::from_roaring(bitmap),
+            RowSet::from_roaring(bitmap).unwrap(),
         ] {
             let (run, _) = PartitionRun::from_sequence(
                 0,

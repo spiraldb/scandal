@@ -19,7 +19,7 @@ mod streaming_tests;
 mod window;
 mod winners;
 
-pub use driver::Merge;
+pub use driver::{Merge, MergeBuilder};
 pub use key::MergeKey;
 pub use state::{MergeProgress, MergeState, MergeStats, PayloadCombineMode};
 

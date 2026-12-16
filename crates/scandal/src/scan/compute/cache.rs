@@ -4,6 +4,7 @@
 //! Decode a cache candidate before publishing any part of it. The original
 //! lookup owns discovery and the fallback path until the issuer accepts it.
 
+use crate::scan::planner::evaluation::FilterCursor;
 use std::sync::Arc;
 
 use vortex_array::ExecutionCtx;
@@ -17,7 +18,7 @@ use super::{
 };
 use crate::cache::codec::decode_aggregate_partials_with_ctx;
 use crate::cache::{decode_array, decode_row_set};
-use crate::plan::{ReadBuffers, RowSet};
+use crate::plan::ReadBuffers;
 use crate::scan::AccumulatorSet;
 use crate::scan::frontier::{DiscoveryGuard, PendingSubtree, SubtreeContext};
 use crate::scan::planner::Selection;
@@ -36,10 +37,7 @@ pub(in crate::scan) enum KvLookupContinuation {
     },
     MorselFilterBitmap {
         execution: MorselExecution,
-        order: Vec<usize>,
-        step: usize,
-        c_idx: usize,
-        active_rows: RowSet,
+        cursor: FilterCursor,
         carried_bufs: ReadBuffers,
     },
 }
@@ -112,10 +110,7 @@ impl CacheTask {
         } = self;
         if let KvLookupContinuation::MorselFilterBitmap {
             mut execution,
-            order,
-            step,
-            c_idx,
-            active_rows,
+            cursor,
             carried_bufs,
         } = continuation
         {
@@ -127,8 +122,8 @@ impl CacheTask {
                 .clone();
             // An invalid bitmap retries the same step. The recorded probe
             // prevents this retry from looking up the same key again.
-            let mut next_step = step;
-            let mut rows = active_rows;
+            let mut cursor = cursor;
+            let rows = &execution.morsel.live_rows;
             if let Ok(bitmap) = decode_row_set(bytes.as_slice()) {
                 let next = rows.intersect(&bitmap);
                 if next.is_empty() {
@@ -142,23 +137,23 @@ impl CacheTask {
                     });
                 }
                 if next.len() < rows.len() {
-                    let keep = subset_positional_mask(&rows, &next);
+                    let keep = subset_positional_mask(rows, &next);
                     execution
                         .decode_cache
                         .col_cache
-                        .narrow_rows(&rows, &next, &keep);
+                        .narrow_rows(rows, &next, &keep);
                 }
-                rows = next;
-                Selection::new(&rows, &mut execution.satisfaction_by_slot).resolve(c_idx, None);
-                next_step += 1;
+                Selection::new(&next, &mut execution.satisfaction_by_slot)
+                    .resolve(cursor.current(), None);
+                execution.morsel.live_rows = next;
+                cursor.advance();
             }
             return Ok(ComputeOutput {
                 expansion_permit,
                 outcome: Box::new(ComputeOutcome::FilterStep {
                     execution,
-                    order,
-                    next_step,
-                    active_rows: rows,
+                    cursor,
+
                     buffers: carried_bufs,
                     kv_filter_bitmap: None,
                 }),

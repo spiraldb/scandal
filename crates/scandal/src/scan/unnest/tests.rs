@@ -160,7 +160,7 @@ fn collect_rows(
     for _ in 0..1024 {
         let batch = match worker.step()? {
             ScanWorkerProgress::Compute(work) => {
-                worker.complete(work.execute()?)?;
+                worker.complete(work.execute())?;
                 continue;
             }
             ScanWorkerProgress::Batch(batch) => batch,
@@ -234,7 +234,7 @@ fn root_views_project_element_fields_instead_of_parent_fields() -> VortexResult<
     loop {
         let batch = match worker.step()? {
             ScanWorkerProgress::Compute(work) => {
-                worker.complete(work.execute()?)?;
+                worker.complete(work.execute())?;
                 continue;
             }
             ScanWorkerProgress::Batch(batch) => batch,
@@ -333,7 +333,7 @@ fn preserve_nulls_distinguishes_a_null_struct_from_a_null_list() -> VortexResult
             loop {
                 let batch = match worker.step()? {
                     ScanWorkerProgress::Compute(work) => {
-                        worker.complete(work.execute()?)?;
+                        worker.complete(work.execute())?;
                         continue;
                     }
                     ScanWorkerProgress::Batch(batch) => batch,

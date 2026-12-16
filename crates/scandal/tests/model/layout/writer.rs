@@ -175,8 +175,8 @@ impl Writer<'_> {
         groups
     }
 
-    fn rowset(rows: &[usize]) -> RowSet {
-        RowSet::from_sorted_unique_indices(rows.iter().map(|&r| r as u64).collect())
+    fn rowset(rows: &[usize]) -> VortexResult<RowSet> {
+        RowSet::from_indices(rows.iter().map(|&r| r as u64).collect())
     }
 
     pub(super) fn plan(&mut self, node: &Node, start: usize) -> VortexResult<Arc<Plan>> {
@@ -220,7 +220,7 @@ impl Writer<'_> {
                 rows,
                 child,
             } => {
-                let rows = Self::rowset(rows);
+                let rows = Self::rowset(rows)?;
                 let restriction = if *include {
                     RowRestriction::Include(rows)
                 } else {
@@ -230,7 +230,7 @@ impl Writer<'_> {
                 Ok(Arc::new(Plan::Selected { data, restriction }))
             }
             Node::Deleted { rows, child } => {
-                let deletes = Arc::new(ResolvedDeleteSource::new(Self::rowset(rows)));
+                let deletes = Arc::new(ResolvedDeleteSource::new(Self::rowset(rows)?));
                 let data = self.plan(child, start)?;
                 Ok(Arc::new(Plan::Deleted { data, deletes }))
             }

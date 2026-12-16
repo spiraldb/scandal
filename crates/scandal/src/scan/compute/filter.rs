@@ -14,8 +14,9 @@ use vortex_mask::Mask;
 
 use crate::compile::{CompiledConjunct, DictPushdownEligibility, ScanProgram, apply_bound_rebound};
 use crate::morsel::CanonicalSlots;
-use crate::plan::{ColMask, FieldId, FieldMask, Plan, ReadBuffers, RowSet, ShareId};
+use crate::plan::{ColMask, FieldId, FieldMask, Plan, ReadBuffers, RowSet};
 use crate::scan::planner::Selection;
+use crate::scan::planner::evaluation::DictionaryInput;
 use crate::scan::planner::fields::FieldDemand;
 
 use super::{
@@ -318,21 +319,26 @@ pub(crate) fn eval_dict_values_mask(
 }
 
 #[expect(clippy::too_many_arguments)]
-pub(crate) fn apply_dict_codes_filter(
+pub(in crate::scan) fn apply_dict_codes_filter(
     execution: &mut MorselExecution,
     snapshot: &ComputeSnapshot,
-    program: &ScanProgram,
     c_idx: usize,
     active_rows: &mut RowSet,
-    target_path: &FieldPath,
-    top_col: FieldId,
-    ancestor_validities: &[Arc<Plan>],
-    codes_plan: &Plan,
-    share_id: ShareId,
+    dictionary: &DictionaryInput,
     cached: CachedDictFilter,
     buffers: &ReadBuffers,
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<bool> {
+    let program = &snapshot.bindings.program;
+    let DictionaryInput {
+        target_path,
+        top_col,
+        ancestor_validities,
+        codes_plan,
+        share_id,
+        ..
+    } = dictionary;
+    let (top_col, share_id) = (*top_col, *share_id);
     let scope = snapshot
         .residuals(&execution.satisfaction_by_slot)
         .outstanding(c_idx, active_rows);

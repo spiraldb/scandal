@@ -1,4 +1,5 @@
-//! Merge sorted runs with [Merge::open_runs] and [Merge::step].
+//! Configure sorted runs with [Merge::builder] and consume [MergeBuilder::start]
+//! before calling [Merge::step]. [Merge::open_runs] starts with default settings.
 //!
 //! On [MergeProgress::PassthroughZone], the writer checks source identity,
 //! projection and schema before copying the indicated original rows. The
@@ -8,5 +9,5 @@
 pub use crate::kernel::DuplicateKeyPolicy;
 pub use crate::merge::key::ExtractedKeys;
 pub use crate::merge::{
-    Merge, MergeKey, MergeProgress, MergeState, MergeStats, PayloadCombineMode,
+    Merge, MergeBuilder, MergeKey, MergeProgress, MergeState, MergeStats, PayloadCombineMode,
 };

@@ -3,8 +3,7 @@
 use super::DictionaryInput;
 use crate::compile::ScanProgram;
 use crate::plan::{
-    AsyncLeafNode, Field, FieldId, FieldMask, FieldMaskOps, FieldPath, IoRequest, LeafNode, Plan,
-    RowSet, ShareId,
+    AsyncLeafNode, Field, FieldId, FieldMask, FieldMaskOps, IoRequest, LeafNode, Plan, RowSet,
 };
 use crate::scan::compute::{
     CachedDictFilter, ComputeSnapshot, DecodeInputCollector, DictValuesKey, MorselExecution,
@@ -16,12 +15,12 @@ use vortex_array::expr::BoundExpression;
 use vortex_error::VortexResult;
 
 #[derive(Default)]
-struct Requests {
+struct FilterReads {
     reads: Vec<IoRequest>,
     lists: bool,
 }
 
-impl DecodeInputCollector for Requests {
+impl DecodeInputCollector for FilterReads {
     fn leaf(&mut self, leaf: &dyn LeafNode, rows: &RowSet, _: &PlanPath) {
         leaf.collect_fetches(rows, &mut self.reads);
     }
@@ -30,17 +29,59 @@ impl DecodeInputCollector for Requests {
     }
 }
 
+/// Which rows a field must supply within a selected evaluation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::scan) enum ReadExtent {
+    Evaluated,
+    Live,
+}
+
 #[derive(Debug)]
-pub(in crate::scan) struct BoundFields {
+pub(in crate::scan) struct BoundFilterField {
+    pub(in crate::scan) id: FieldId,
+    pub(in crate::scan) plan: Arc<Plan>,
+    pub(in crate::scan) masks: Vec<FieldMask>,
+    pub(in crate::scan) read_extent: ReadExtent,
+}
+
+/// Evaluating the entire physical span is legal only for infallible
+/// predicates without root validity or partial proofs.
+#[derive(Debug)]
+pub(in crate::scan) enum EvaluationScope {
+    Partial,
+    Live,
+    FullSpan(u64),
+}
+
+#[derive(Debug)]
+pub(in crate::scan) enum FilterRoot {
+    Packed,
+    Struct(Option<Arc<Plan>>),
+}
+
+impl FilterRoot {
+    pub(in crate::scan) fn validity(&self) -> Option<&Plan> {
+        match self {
+            Self::Packed => None,
+            Self::Struct(plan) => plan.as_deref(),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(in crate::scan) struct BoundFilterInputs {
     pub(in crate::scan) eval_rows: RowSet,
-    pub(in crate::scan) is_partial: bool,
-    pub(in crate::scan) is_struct_root: bool,
-    pub(in crate::scan) root_validity_plan: Option<Arc<Plan>>,
-    pub(in crate::scan) filter_fields: Vec<(FieldId, Arc<Plan>, Vec<FieldMask>)>,
-    pub(in crate::scan) col_needs_full: Vec<bool>,
-    pub(in crate::scan) use_full_span: bool,
+    pub(in crate::scan) scope: EvaluationScope,
+    pub(in crate::scan) root: FilterRoot,
+    pub(in crate::scan) fields: Vec<BoundFilterField>,
     pub(in crate::scan) filter_req_bytes: u64,
     pub(in crate::scan) lists: bool,
+}
+
+impl BoundFilterInputs {
+    pub(in crate::scan) fn is_partial(&self) -> bool {
+        matches!(self.scope, EvaluationScope::Partial)
+    }
 }
 
 pub(in crate::scan) enum DictionaryValues {
@@ -48,24 +89,20 @@ pub(in crate::scan) enum DictionaryValues {
     Reads(Vec<IoRequest>),
 }
 
-pub(in crate::scan) enum Exact {
+pub(in crate::scan) enum ExactFilterPlan {
     WithProjection,
     AsyncLeaf(Arc<dyn AsyncLeafNode>, BoundExpression, RowSet),
     Dictionary(DictionaryInput, DictionaryValues),
     Codes {
-        target_path: FieldPath,
-        top_col: FieldId,
-        ancestor_validities: Vec<Arc<Plan>>,
-        codes_plan: Arc<Plan>,
-        share_id: ShareId,
+        dictionary: DictionaryInput,
         cached: CachedDictFilter,
         scope: RowSet,
         reads: Vec<IoRequest>,
     },
-    Fields(BoundFields, Vec<IoRequest>),
+    Fields(BoundFilterInputs, Vec<IoRequest>),
 }
 
-impl Exact {
+impl ExactFilterPlan {
     pub(in crate::scan) fn bind(
         snapshot: &ComputeSnapshot,
         execution: &MorselExecution,
@@ -168,11 +205,32 @@ impl Exact {
                 morsel_rows,
             );
         let full_rows = use_full_span.then(|| RowSet::from_range(0..morsel_rows));
-        let mut col_needs_full: Vec<bool> = Vec::with_capacity(filter_fields.len());
-        let mut reqs = Requests::default();
-        for (id, child, child_masks) in &filter_fields {
+        let mut fields = Vec::with_capacity(filter_fields.len());
+        let mut reqs = FilterReads::default();
+        for (id, plan, masks) in filter_fields {
+            let payload = masks.iter().any(FieldMask::matches_all)
+                && decode_cols.contains_in_dtype(id, execution.morsel.plan.dtype());
+            // Only payload demand can justify reading already-proven rows.
+            let read_extent = if is_partial && !payload {
+                ReadExtent::Evaluated
+            } else {
+                ReadExtent::Live
+            };
+            fields.push(BoundFilterField {
+                id,
+                plan,
+                masks,
+                read_extent,
+            });
+        }
+        for BoundFilterField {
+            id,
+            plan: child,
+            masks: child_masks,
+            read_extent,
+        } in &fields
+        {
             if let Some(full_rs) = &full_rows {
-                col_needs_full.push(true);
                 let slot = program.slot_for_field_id(*id);
                 if execution
                     .decode_cache
@@ -193,15 +251,10 @@ impl Exact {
                 }
                 continue;
             }
-            let is_full_child = child_masks.iter().any(FieldMask::matches_all);
-            let root_dtype = execution.morsel.plan.dtype();
-            let in_decode = decode_cols.contains_in_dtype(*id, root_dtype);
-            // A later predicate on this field may have a different
-            // unresolved subset. Its demand cannot justify reading rows
-            // already proven for both. Only the payload needs all survivors.
-            let read_full = !is_partial || (is_full_child && in_decode);
-            col_needs_full.push(read_full);
-            let target_rows = if read_full { active_rows } else { &eval_rows };
+            let target_rows = match read_extent {
+                ReadExtent::Evaluated => &eval_rows,
+                ReadExtent::Live => active_rows,
+            };
             let slot = program.slot_for_field_id(*id);
             if !execution.decode_cache.col_cache.has(slot, target_rows)
                 && (!is_partial || !execution.decode_cache.col_cache.has(slot, active_rows))
@@ -238,14 +291,21 @@ impl Exact {
             .fold(0_u64, u64::saturating_add);
 
         Ok(Self::Fields(
-            BoundFields {
+            BoundFilterInputs {
                 eval_rows,
-                is_partial,
-                is_struct_root,
-                root_validity_plan,
-                filter_fields,
-                col_needs_full,
-                use_full_span,
+                scope: if use_full_span {
+                    EvaluationScope::FullSpan(morsel_rows)
+                } else if is_partial {
+                    EvaluationScope::Partial
+                } else {
+                    EvaluationScope::Live
+                },
+                root: if is_struct_root {
+                    FilterRoot::Struct(root_validity_plan)
+                } else {
+                    FilterRoot::Packed
+                },
+                fields,
                 filter_req_bytes,
                 lists: reqs.lists,
             },

@@ -249,7 +249,7 @@ mod tests {
         loop {
             match worker1.step()? {
                 ScanWorkerProgress::Compute(work) => {
-                    worker1.complete(work.execute()?)?;
+                    worker1.complete(work.execute())?;
                     continue;
                 }
                 ScanWorkerProgress::Batch(arr) => scan1_batches.push(arr),
@@ -352,7 +352,7 @@ mod tests {
         loop {
             match worker2.step()? {
                 ScanWorkerProgress::Compute(work) => {
-                    worker2.complete(work.execute()?)?;
+                    worker2.complete(work.execute())?;
                     continue;
                 }
                 ScanWorkerProgress::Batch(arr) => scan2_batches.push(arr),

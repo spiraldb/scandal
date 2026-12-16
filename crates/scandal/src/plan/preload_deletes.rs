@@ -146,7 +146,7 @@ mod tests {
     fn ordered_scan_defers_file_deletes_but_probe_fetches_once_before_slicing() -> VortexResult<()>
     {
         let source = Arc::new(LazyDeletes {
-            deleted: RowSet::from_indices(vec![1, 5]),
+            deleted: RowSet::from_indices(vec![1, 5]).unwrap(),
             fetches: AtomicUsize::new(0),
         });
         let chunk = ConstantLeaf::new(Scalar::from(0_i64), 3).into_plan();
@@ -189,7 +189,7 @@ mod tests {
                     PreloadedDeletes::Lazy => assert!(!preload_deletes),
                     PreloadedDeletes::Excluded(rows) => {
                         assert!(preload_deletes);
-                        assert_eq!(rows, &RowSet::from_indices(vec![local]));
+                        assert_eq!(rows, &RowSet::from_indices(vec![local]).unwrap());
                     }
                     PreloadedDeletes::Included(_) => unreachable!("source excludes rows"),
                 }
@@ -206,11 +206,11 @@ mod tests {
     fn lazy_deletes_read_once_and_preload_beside_preloaded_ones() -> VortexResult<()> {
         let rows = |n| ConstantLeaf::new(Scalar::from(0_i64), n).into_plan();
         let lazy = Arc::new(LazyDeletes {
-            deleted: RowSet::from_indices(vec![1, 3]),
+            deleted: RowSet::from_indices(vec![1, 3]).unwrap(),
             fetches: AtomicUsize::new(0),
         });
         let preloaded = Arc::new(crate::split::ResolvedDeleteSource::new(
-            RowSet::from_indices(vec![0]),
+            RowSet::from_indices(vec![0]).unwrap(),
         ));
         let dtype = rows(0).dtype().clone();
         let plan = Plan::from_partitions(
@@ -252,8 +252,8 @@ mod tests {
         assert_eq!(
             deleted,
             [
-                RowSet::from_indices(vec![1, 3]),
-                RowSet::from_indices(vec![0])
+                RowSet::from_indices(vec![1, 3]).unwrap(),
+                RowSet::from_indices(vec![0]).unwrap()
             ]
         );
         assert_eq!(lazy.fetches.load(Ordering::Relaxed), 1);

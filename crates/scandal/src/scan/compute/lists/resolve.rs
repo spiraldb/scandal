@@ -1,6 +1,7 @@
 //! A physical selection is a set. The reconstruction recipe retains the
 //! original order and multiplicity independently of which bytes were read.
 
+use crate::kernel::row_set::RowSetRepr;
 use vortex_array::arrays::{ConstantArray, PrimitiveArray};
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::scalar::NumericOperator;
@@ -30,7 +31,7 @@ impl ResolvedList {
         let mask = validity.execute_mask(count, ctx)?;
         // Dense, monotone input only needs two scalars. Preserve encoded offsets.
         if let ListMapping::Offsets(offsets) = &mapping
-            && matches!(selected.parents, RowSet::Range(_))
+            && matches!(selected.parents.repr(), RowSetRepr::Range(_))
             && mask.all_true()
         {
             vortex_ensure!(

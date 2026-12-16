@@ -313,7 +313,7 @@ fn constant_zone_group_by_folds_with_zero_leaf_io() -> VortexResult<()> {
     loop {
         match worker.step()? {
             ScanWorkerProgress::Compute(work) => {
-                worker.complete(work.execute()?)?;
+                worker.complete(work.execute())?;
                 continue;
             }
             ScanWorkerProgress::Batch(b) => batches.push(b),
@@ -392,7 +392,7 @@ fn dict_all_values_referenced_distinct_skips_codes_io() -> VortexResult<()> {
     loop {
         match worker.step()? {
             ScanWorkerProgress::Compute(work) => {
-                worker.complete(work.execute()?)?;
+                worker.complete(work.execute())?;
                 continue;
             }
             ScanWorkerProgress::Batch(b) => batches.push(b),
@@ -595,7 +595,7 @@ fn nullable_struct_declines_unmasked_child_zone_stats() -> VortexResult<()> {
     loop {
         match worker.step()? {
             ScanWorkerProgress::Compute(work) => {
-                worker.complete(work.execute()?)?;
+                worker.complete(work.execute())?;
                 continue;
             }
             ScanWorkerProgress::Batch(b) => batches.push(b),

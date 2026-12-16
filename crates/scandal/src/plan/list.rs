@@ -1,6 +1,7 @@
 //! The rows that describe a list and the positions its values occupy are
 //! different domains. Keep a view's order and multiplicity until assembly.
 
+use crate::kernel::row_set::RowSetRepr;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -97,8 +98,8 @@ impl ListMapping {
                     parents.bounds().is_none_or(|b| b.end < u64::MAX),
                     "List offset endpoint overflow"
                 );
-                match &parents {
-                    RowSet::Range(run) => RowSet::from_range(run.start..run.end + 1),
+                match parents.repr() {
+                    RowSetRepr::Range(run) => RowSet::from_range(run.start..run.end + 1),
                     _ => RowSet::from_ranges(
                         parents
                             .to_runs_vec()

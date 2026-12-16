@@ -45,7 +45,7 @@ mod runtime_suite {
     use rustc_hash::FxHashMap;
     use scandal::budget::{BudgetAcquire, BudgetIntent, PioneerKey};
     use scandal::cache::CanonicalFingerprint;
-    use scandal::host::HostIoDriver;
+    use scandal::host::{HostIoDriver, MemoryObjectDriver, SyncArrayScanner};
     use scandal::io::{
         ByteRead, CoalesceConfig, DispatchPriority, FetchPriority, IoIntent, IoLimits, IoRequest,
         IoScheduler, ObjectId, ObjectIdentity, ObjectSpec, PhysicalRead, PhysicalReadResult,
@@ -57,8 +57,8 @@ mod runtime_suite {
         ReadBuffers, RowIdLeaf, RowSet, col, lit, lt, root,
     };
     use scandal::{HostMemoryAccountant, SegmentBudget, Waiter};
-    use scandal_tokio::ScanRuntime;
     use scandal_tokio::runtime::RuntimeBlockKey;
+    use scandal_tokio::{ScanRuntime, SharedIoPump};
     use std::time::Duration;
     use tokio::sync::Notify;
     use vortex_array::arrays::struct_::StructArrayExt;
@@ -870,7 +870,7 @@ mod runtime_suite {
         loop {
             match worker.step()? {
                 ScanWorkerProgress::Compute(work) if work.unlocks_io() => {
-                    worker.complete(work.execute()?)?;
+                    worker.complete(work.execute())?;
                 }
                 ScanWorkerProgress::Blocked(waiter) => return Ok(waiter),
                 other => panic!("expected dependency work or a storage wait, got {other:?}"),
@@ -1194,6 +1194,22 @@ mod runtime_suite {
                 request,
                 ScanOrder::Unordered,
             )?);
+            // Reject incompatible hosts before leasing this run. The valid
+            // siblings below must still see the complete sum.
+            let driver = Arc::new(MemoryObjectDriver::new());
+            assert!(SyncArrayScanner::try_new(scan.clone(), 1, driver.clone()).is_err());
+            let wrong = SharedIoPump::new(
+                Arc::new(IoScheduler::new(IoLimits::default(), None)),
+                driver.clone(),
+            );
+            let closed = SharedIoPump::new(scan.scheduler().clone(), driver);
+            closed.shutdown();
+            for pump in [wrong, closed] {
+                let mut invalid = Box::pin(pump.drive_aggregate(scan.clone()));
+                assert!(matches!(futures::poll!(&mut invalid), Poll::Ready(Err(_))));
+                assert_eq!(pump.active_partitions(), 0);
+                assert!(!scan.is_cancelled());
+            }
             let mut first = Box::pin(rt.pump().drive_aggregate(scan.clone()));
             let sibling = rt.pump().drive_aggregate(scan.clone());
             assert_eq!(rt.pump().active_partitions(), 0);
@@ -1647,9 +1663,8 @@ mod runtime_suite {
                 .register_custom_object(ObjectSpec::nvme("gated", Some(CAP as u64)), gate.clone());
             gate.driver.insert(obj, encode_i64_payload(0, 2048));
             let (plan, request) = SingleI64Table::build_morsel_plan(obj, 1, 2048);
-            let dtype = plan.dtype().clone();
             let scan = Arc::new(rt.open_scan(plan, request, ScanOrder::Unordered)?);
-            let mut stream = scandal_tokio::ScanArrayStream::new(scan, rt.pump().clone(), dtype)
+            let mut stream = scandal_tokio::ScanArrayStream::try_new(scan, rt.pump().clone())?
                 .with_yield_next(false);
             let signal = Arc::new(Signalled(Notify::new()));
             let waker = Waker::from(signal.clone());
@@ -1765,7 +1780,7 @@ mod runtime_suite {
                     if mode == 3 {
                         drop(work);
                     } else {
-                        drop(work.execute().unwrap());
+                        drop(work.execute());
                     }
                 }));
                 assert!(lost.is_err());
@@ -1782,8 +1797,8 @@ mod runtime_suite {
                 .unwrap();
             match mode {
                 0 => drop(work),
-                1 => drop(work.execute()?),
-                _ => assert!(scan.worker().complete(work.execute()?).is_err()),
+                1 => drop(work.execute()),
+                _ => assert!(scan.worker().complete(work.execute()).is_err()),
             }
             assert_eq!(accountant.reserved_bytes(), CAP);
             assert!(matches!(wave.poll(), ReadBatchStep::Ready(Ok(_))));
@@ -1841,12 +1856,12 @@ mod runtime_suite {
                     if windowed {
                         let scan = builder.start_partials(NonZeroUsize::new(2048).unwrap())?;
                         let dtype = scan.partial_output_dtype().unwrap().clone();
-                        let mut stream = scandal_tokio::ScanArrayStream::new(
+                        let mut stream = scandal_tokio::ScanArrayStream::try_new(
                             Arc::new(scan),
                             rt.pump().clone(),
-                            dtype,
-                        )
+                        )?
                         .with_yield_next(false);
+                        assert_eq!(vortex_array::stream::ArrayStream::dtype(&stream), &dtype);
                         assert_eq!(stream.next().await.unwrap()?.len(), 1);
                         assert!(stream.next().await.is_none());
                     } else {
@@ -1898,7 +1913,7 @@ mod runtime_suite {
                     let ScanWorkerProgress::Compute(work) = worker.step()? else {
                         panic!("expected decode")
                     };
-                    worker.complete(work.execute_with(&mut ctx)?)?;
+                    worker.complete(work.execute_with(&mut ctx))?;
                 }
             }
             assert_eq!(accountant.reserved_bytes(), CAP);
@@ -2006,7 +2021,7 @@ mod runtime_suite {
                     waits[idx] = None;
                     match worker.step()? {
                         ScanWorkerProgress::Compute(work) => {
-                            worker.complete(work.execute()?)?;
+                            worker.complete(work.execute())?;
                             continue;
                         }
                         ScanWorkerProgress::Batch(array) => {
@@ -2273,7 +2288,7 @@ mod runtime_suite {
         for _ in 1..=256_u64 {
             match worker.step()? {
                 ScanWorkerProgress::Compute(work) => {
-                    worker.complete(work.execute()?)?;
+                    worker.complete(work.execute())?;
                     continue;
                 }
                 ScanWorkerProgress::Batch(arr) => {
@@ -2674,7 +2689,7 @@ mod runtime_suite {
                 let mut ctx = scan.session().create_execution_ctx();
                 let mut values = Vec::new();
                 let mut stream =
-                    scandal_tokio::ScanArrayStream::new(scan, Arc::clone(runtime.pump()), dtype)
+                    scandal_tokio::ScanArrayStream::try_new(scan, Arc::clone(runtime.pump()))?
                         .with_yield_next(false);
                 let mut waited = false;
                 for _ in 0..512 {
@@ -2714,9 +2729,8 @@ mod runtime_suite {
             Emit::project_all(&dtype),
         );
         let scan = Arc::new(runtime.open_scan(plan, request, ScanOrder::Unordered)?);
-        let mut stream =
-            scandal_tokio::ScanArrayStream::new(scan, Arc::clone(runtime.pump()), dtype)
-                .with_yield_next(false);
+        let mut stream = scandal_tokio::ScanArrayStream::try_new(scan, Arc::clone(runtime.pump()))?
+            .with_yield_next(false);
         let wakes = Arc::new(CountingWaker(AtomicUsize::new(0)));
         let waker = Waker::from(Arc::clone(&wakes));
         let mut cx = Context::from_waker(&waker);
@@ -2759,7 +2773,7 @@ mod runtime_suite {
             let scan = Arc::new(runtime.open_scan(plan, request, ScanOrder::Unordered)?);
             let mut exec = scan.session().create_execution_ctx();
             let mut stream =
-                scandal_tokio::ScanArrayStream::new(scan, Arc::clone(runtime.pump()), dtype)
+                scandal_tokio::ScanArrayStream::try_new(scan, Arc::clone(runtime.pump()))?
                     .with_yield_next(true);
 
             if accounted {

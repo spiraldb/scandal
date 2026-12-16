@@ -1200,7 +1200,7 @@ async fn bench_scandal_vortex_passthrough(
 
         let write_stats = match wl.kind {
             WorkloadKind::SingleI64 => {
-                let mut merge = Merge::<i64>::open_vortex_runs(
+                let mut merge = Merge::<i64>::builder_vortex_runs(
                     merge_runs,
                     FieldId(0),
                     ColMask::all(),
@@ -1208,21 +1208,23 @@ async fn bench_scandal_vortex_passthrough(
                     duplicate_key_policy,
                     Arc::clone(&scheduler),
                 )?
-                .with_payload_combine_mode(PayloadCombineMode::SumNumeric);
+                .with_payload_combine_mode(PayloadCombineMode::SumNumeric)
+                .start();
                 writer
                     .compact(&mut merge, &driver, out_file)
                     .await?
                     .write_stats
             }
             WorkloadKind::CompositeTenantTs => {
-                let mut merge = Merge::<RowKey>::open_vortex_composite_runs(
+                let mut merge = Merge::<RowKey>::builder_vortex_composite_runs(
                     merge_runs,
                     composite_spec.clone(),
                     ColMask::all(),
                     duplicate_key_policy,
                     Arc::clone(&scheduler),
                 )?
-                .with_payload_combine_mode(PayloadCombineMode::SumNumeric);
+                .with_payload_combine_mode(PayloadCombineMode::SumNumeric)
+                .start();
                 writer
                     .compact(&mut merge, &driver, out_file)
                     .await?

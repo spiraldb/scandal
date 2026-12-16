@@ -198,7 +198,7 @@ fn cold_single_column_predicate_resolves_the_partition_on_compute() -> VortexRes
             ScanWorkerProgress::Compute(work) => {
                 let result = thread::spawn(move || work.execute())
                     .join()
-                    .unwrap_or_else(|e| std::panic::resume_unwind(e))?;
+                    .unwrap_or_else(|e| std::panic::resume_unwind(e));
                 worker.complete(result)?;
             }
             ScanWorkerProgress::Batch(batch) => rows += batch.len(),
@@ -270,7 +270,7 @@ fn missing_or_unzoned_sibling_does_not_force_a_covered_column_read() -> VortexRe
             s.spawn(move || binding.execute())
                 .join()
                 .unwrap_or_else(|e| std::panic::resume_unwind(e))
-        })?;
+        });
         assert_eq!(a.batches.load(Ordering::Relaxed), 0);
         assert_eq!(b.batches.load(Ordering::Relaxed), 0);
         worker.complete(bound)?;
@@ -283,12 +283,12 @@ fn missing_or_unzoned_sibling_does_not_force_a_covered_column_read() -> VortexRe
             s.spawn(move || work.execute())
                 .join()
                 .unwrap_or_else(|e| std::panic::resume_unwind(e))
-        })?;
+        });
         assert_eq!(a.batches.load(Ordering::Relaxed), 1);
         worker.complete(result)?;
         for step in 0..256 {
             match worker.step()? {
-                ScanWorkerProgress::Compute(work) => worker.complete(work.execute()?)?,
+                ScanWorkerProgress::Compute(work) => worker.complete(work.execute())?,
                 ScanWorkerProgress::Done => break,
                 ScanWorkerProgress::Yield => {}
                 _ => vortex_bail!("unexpected I/O or batch during resident reduction"),
@@ -355,7 +355,7 @@ fn grouped_binding_and_kernel_leave_only_the_immediate_probe_on_driver() -> Vort
                     s.spawn(move || work.execute())
                         .join()
                         .unwrap_or_else(|e| std::panic::resume_unwind(e))
-                })?;
+                });
                 worker.complete(result)?;
             }
             ScanWorkerProgress::Batch(batch) => {
@@ -460,19 +460,19 @@ fn checked_prefix_survives_metadata_handoff_and_malformed_proof_fallback() -> Vo
         let ScanWorkerProgress::Compute(prefix) = owner.step()? else {
             vortex_bail!("expected prefix computation");
         };
-        owner.complete(prefix.execute()?)?;
+        owner.complete(prefix.execute())?;
         if !fixed_layout {
             let ScanWorkerProgress::Compute(partition) = owner.step()? else {
                 vortex_bail!("expected deferred partition discovery");
             };
-            owner.complete(partition.execute()?)?;
+            owner.complete(partition.execute())?;
         }
         // The physical selection and the coverage proof travel together.
         // Neither can consume the checked prefix until the issuer has accepted them.
         let ScanWorkerProgress::Compute(selection) = owner.step()? else {
             vortex_bail!("expected suffix coverage computation");
         };
-        let selection = selection.execute()?;
+        let selection = selection.execute();
         assert_eq!(source.calls.load(Ordering::Relaxed), 0);
         assert!(matches!(owner.step()?, ScanWorkerProgress::Blocked(_)));
         owner.complete(selection)?;
@@ -480,7 +480,7 @@ fn checked_prefix_survives_metadata_handoff_and_malformed_proof_fallback() -> Vo
             vortex_bail!("expected suffix metadata computation");
         };
         assert_eq!(source.calls.load(Ordering::Relaxed), 0);
-        let result = metadata.execute()?;
+        let result = metadata.execute();
         assert_eq!(source.calls.load(Ordering::Relaxed), 2);
         assert!(matches!(owner.step()?, ScanWorkerProgress::Blocked(_)));
         owner.complete(result)?;

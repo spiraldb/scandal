@@ -57,7 +57,8 @@ impl SecondaryIndex for Postings {
                 .copied()
                 .filter(|id| rows.contains(id))
                 .collect(),
-        );
+        )
+        .unwrap();
         let answer = if rows.end <= self.covered {
             IndexEvidence::Exact(hits)
         } else {
@@ -151,7 +152,7 @@ fn postings_preserve_residuals_and_physical_order() -> VortexResult<()> {
                         };
                         let (plan, decodes) = data(|key| if path { wrap(key) } else { key });
                         let plan = if path { plan } else { wrap(plan) };
-                        let deleted = RowSet::from_indices(vec![2, 8, 11]);
+                        let deleted = RowSet::from_indices(vec![2, 8, 11]).unwrap();
                         let plan = Arc::new(Plan::Deleted {
                             data: plan,
                             deletes: Arc::new(ResolvedDeleteSource::new(deleted.clone())),
@@ -207,7 +208,9 @@ fn split_and_window_keep_the_child_origin_and_residual() -> VortexResult<()> {
     assert_eq!(source.probes.load(Ordering::Relaxed), 0);
     let plan = Arc::new(Plan::Deleted {
         data: plan,
-        deletes: Arc::new(ResolvedDeleteSource::new(RowSet::from_indices(vec![6, 9]))),
+        deletes: Arc::new(ResolvedDeleteSource::new(
+            RowSet::from_indices(vec![6, 9]).unwrap(),
+        )),
     });
     let mut splitter = Splitter::builder(plan, 2)
         .with_request(request.clone())
@@ -243,7 +246,8 @@ impl SecondaryIndex for Tighten {
         _: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<IndexEvidence>> {
         let previous = self.0.swap(7, Ordering::SeqCst);
-        let hits = RowSet::from_indices(rows.filter(|&r| TAGS[r as usize] < previous).collect());
+        let hits =
+            RowSet::from_indices(rows.filter(|&r| TAGS[r as usize] < previous).collect()).unwrap();
         ready(Ok(IndexEvidence::Exact(hits))).boxed()
     }
 }
@@ -311,7 +315,8 @@ fn prepared_postings_are_local_to_one_execution_and_must_fit_the_child() -> Vort
                 vec![0, 102]
             } else {
                 vec![2, 6, 10]
-            }),
+            })
+            .unwrap(),
         });
         let (child, decodes) = data(|key| key);
         let indexed = Arc::new(Plan::indexed(child, source.clone()));

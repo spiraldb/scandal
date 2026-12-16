@@ -4,7 +4,7 @@
 use vortex_buffer::BitBuffer;
 use vortex_mask::Mask;
 
-use super::RowSet;
+use super::{RowSet, RowSetRepr};
 
 // One cumulative count per cache line of bits. A fragmented filter must not
 // expand into one pair of u64s per surviving run.
@@ -27,20 +27,20 @@ impl RowSet {
         debug_assert_eq!(self.len(), mask.len() as u64);
         let surv = mask.true_count();
         if surv == 0 {
-            return RowSet::Empty;
+            return RowSet(RowSetRepr::Empty);
         }
         if surv == mask.len() {
             return self.clone();
         }
         match self {
-            RowSet::Range(range)
+            RowSet(RowSetRepr::Range(range))
                 if range.end.saturating_sub(range.start)
                     == u64::try_from(mask.len()).unwrap_or(u64::MAX) =>
             {
-                return RowSet::from_mask(range.start, mask.clone());
+                return RowSet::bounded_mask(range.start, mask.clone());
             }
-            RowSet::Bitmap { base, mask: prev } if prev.true_count() == mask.len() => {
-                return RowSet::from_mask(*base, prev.intersect_by_rank(mask));
+            RowSet(RowSetRepr::Bitmap { base, mask: prev }) if prev.true_count() == mask.len() => {
+                return RowSet::bounded_mask(*base, prev.intersect_by_rank(mask));
             }
             _ => {}
         }
@@ -64,7 +64,7 @@ impl RowSet {
 
     pub(crate) fn ranks(&self) -> RowRanks {
         let mut count = 0;
-        if let Self::Bitmap { base, mask } = self {
+        if let Self(RowSetRepr::Bitmap { base, mask }) = self {
             let bits = mask.to_bit_buffer();
             let mut prefix = Vec::with_capacity(bits.len() / BLOCK + 1);
             prefix.push(0);
@@ -117,7 +117,7 @@ mod tests {
     fn fragmented_mask_ranks_match_physical_positions() {
         let mask = Mask::from_iter((0..1050).map(|i| i % 3 == 1));
         for len in [BLOCK - 1, BLOCK, BLOCK * 2 + 1] {
-            let rows = RowSet::from_mask(17, mask.slice(5..5 + len));
+            let rows = RowSet::from_mask(17, mask.slice(5..5 + len)).unwrap();
             let ranks = rows.ranks();
             let mut count = 0;
             for i in 0..len as u64 + 25 {
@@ -131,7 +131,7 @@ mod tests {
     fn every_boundary_matches_compaction_including_gaps() {
         for bits in 0..1_u32 << 10 {
             let selected: Vec<u64> = (0..10).filter(|&i| bits & (1 << i) != 0).collect();
-            let ranks = RowSet::from_indices(selected.clone()).ranks();
+            let ranks = RowSet::from_indices(selected.clone()).unwrap().ranks();
             for boundary in 0..=11 {
                 assert_eq!(
                     ranks.before(boundary),
@@ -148,7 +148,7 @@ mod tests {
     fn lifting_packed_intersections_matches_physical_membership() {
         for selection in 0..128_u32 {
             let selected: Vec<u64> = (0..7).filter(|&i| selection & (1 << i) != 0).collect();
-            let ranks = RowSet::from_indices(selected.clone()).ranks();
+            let ranks = RowSet::from_indices(selected.clone()).unwrap().ranks();
             let physical = Mask::from_iter((0..7).map(|i| selected.contains(&i)));
             for request in 0..128_u32 {
                 let requested = |i: u64| request & (1 << i) != 0;
@@ -201,7 +201,7 @@ mod tests {
                             .filter(|(rank, _)| mask.value(*rank))
                             .map(|(_, i)| base + i as u64)
                             .collect();
-                        let rows = RowSet::from_mask(base, prev.clone());
+                        let rows = RowSet::from_mask(base, prev.clone()).unwrap();
                         let got: Vec<_> = rows
                             .intersect_by_rank(&mask)
                             .to_runs_vec()

@@ -127,8 +127,9 @@ fn layouts(second: ArrayRef, valid: Option<[bool; 2]>) -> VortexResult<Vec<Arc<P
 fn composite_keys_respect_parent_validity_and_schema_order() -> VortexResult<()> {
     let second = PrimitiveArray::from_iter([1_i64, 2]).into_array();
     for plan in layouts(second, Some([false, true]))? {
-        let mut probe = RandomProbe::new(plan)
-            .with_key_schema(KeySchema::composite(vec![FieldId(1), FieldId(0)], None));
+        let mut probe = RandomProbe::builder_default(plan)
+            .with_key_schema(KeySchema::composite(vec![FieldId(1), FieldId(0)], None))
+            .start();
         let key = |a: i64, b: i64| CompositeKey::new(vec![a.into(), b.into()]);
         probe.push_input(RandomProbeWave::from_composite_keys(vec![
             key(1, 10),
@@ -334,8 +335,9 @@ fn physical_narrowing_cannot_change_nan_or_zero_equality() -> VortexResult<()> {
         (SortOrder::ascending_total(), vec![0, 1]),
     ] {
         let plan = leaf(PrimitiveArray::from_iter([-0.0_f64, f64::NAN]).into_array());
-        let mut probe =
-            RandomProbe::new(plan).with_key_schema(KeySchema::sorted_primary(FieldId(0), order));
+        let mut probe = RandomProbe::builder_default(plan)
+            .with_key_schema(KeySchema::sorted_primary(FieldId(0), order))
+            .start();
         probe.push_input(RandomProbeWave::from_scalar_keys([
             0.0_f64,
             f64::from_bits(f64::NAN.to_bits() + 1),
@@ -354,8 +356,10 @@ fn scalar_key_does_not_match_a_composite_prefix() -> VortexResult<()> {
         KeySchema::single(FieldId(0)),
         KeySchema::composite(vec![FieldId(0), FieldId(1)], None),
     ] {
-        let mut probe = RandomProbe::new(leaf(PrimitiveArray::from_iter([7_i64]).into_array()))
-            .with_key_schema(schema);
+        let mut probe =
+            RandomProbe::builder_default(leaf(PrimitiveArray::from_iter([7_i64]).into_array()))
+                .with_key_schema(schema)
+                .start();
         probe.push_input(RandomProbeWave::from_composite_keys(vec![
             CompositeKey::new(vec![7_i64.into(), 99_i64.into()]),
         ]))?;
@@ -365,35 +369,11 @@ fn scalar_key_does_not_match_a_composite_prefix() -> VortexResult<()> {
 }
 
 #[test]
-fn blocked_lookup_cannot_resume_with_a_different_schema() -> VortexResult<()> {
-    let io = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
-    let object = io.register(ObjectSpec::new(
-        ObjectIdentity::named("key"),
-        1,
-        None,
-        Some(1),
-    ));
-    let target = ReadTarget::new(object, ByteRead::range(0, 1));
-    let array = PrimitiveArray::from_iter([7_i64]).into_array();
-    let plan = Arc::new(Plan::Leaf(Arc::new(Packed(array, Some(target)))));
-    let mut probe = RandomProbe::open(plan, ColMask::all(), io.clone())
-        .with_key_schema(KeySchema::single(FieldId(0)));
-    probe.push_input(RandomProbeWave::from_scalar_keys([7_i64]))?;
-    assert!(matches!(
-        probe.step_inline()?,
-        RandomProbeProgress::Blocked(_)
-    ));
-    let mut probe = probe.with_key_schema(KeySchema::composite(Vec::new(), None));
-    assert_eq!(io.take_reads(1, &mut Vec::new()), 0);
-    assert!(probe.step_inline().is_err());
-    assert!(probe.step_inline().is_err());
-    Ok(())
-}
-
-#[test]
 fn each_wave_checks_key_types_even_after_a_mixed_width_hit() -> VortexResult<()> {
     let plan = leaf(PrimitiveArray::from_iter([7_i64]).into_array());
-    let mut probe = RandomProbe::new(plan).with_key_schema(KeySchema::single(FieldId(0)));
+    let mut probe = RandomProbe::builder_default(plan)
+        .with_key_schema(KeySchema::single(FieldId(0)))
+        .start();
     probe.push_input(RandomProbeWave::from_scalar_keys([
         Scalar::from(7_i32),
         Scalar::null(DType::Null),
@@ -440,10 +420,12 @@ fn repeated_composite_keys_scatter_nullable_strings_and_mixed_widths() -> Vortex
         Validity::NonNullable,
     )?
     .into_array();
-    let mut probe = RandomProbe::new(leaf(input)).with_key_schema(KeySchema::composite(
-        vec![FieldId(0), FieldId(1), FieldId(2)],
-        None,
-    ));
+    let mut probe = RandomProbe::builder_default(leaf(input))
+        .with_key_schema(KeySchema::composite(
+            vec![FieldId(0), FieldId(1), FieldId(2)],
+            None,
+        ))
+        .start();
     let key = |name: &'static str, flag: bool| {
         CompositeKey::new(vec![
             1_i64.into(),

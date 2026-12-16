@@ -78,7 +78,9 @@ pub(crate) fn tagged_run(rows: &[(i64, Option<i64>)], deleted: Vec<u64>) -> Arc<
     }
     Arc::new(Plan::Deleted {
         data,
-        deletes: Arc::new(ResolvedDeleteSource::new(RowSet::from_indices(deleted))),
+        deletes: Arc::new(ResolvedDeleteSource::new(
+            RowSet::from_indices(deleted).unwrap(),
+        )),
     })
 }
 

@@ -200,7 +200,7 @@ impl Case {
                 ScanWorkerProgress::Yield => continue,
                 ScanWorkerProgress::Batch(batch) => Some(batch),
                 ScanWorkerProgress::Compute(work) => {
-                    worker.complete(work.execute()?)?;
+                    worker.complete(work.execute())?;
                     continue;
                 }
                 ScanWorkerProgress::Done => break,

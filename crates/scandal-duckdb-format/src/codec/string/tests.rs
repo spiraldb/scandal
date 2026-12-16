@@ -53,7 +53,7 @@ fn independent_dictionaries_slice_validity_in_selection_order() -> VortexResult<
         .flat_map(u32::to_le_bytes)
         .collect();
     blocks.insert(2, ByteBuffer::from(fsst));
-    let rows = RowSet::from_indices(vec![1, 3, 4, 6, 7]);
+    let rows = RowSet::from_indices(vec![1, 3, 4, 6, 7])?;
     let validity = DecodedValidity::Bitmap(BitBuffer::from_iter([true, false, false, true, true]));
     let array = StringDecoder::decode_varbin_column(&col, &segments, &blocks, &rows, &validity)?;
     let mut ctx = DuckDbSession::new().create_execution_ctx();

@@ -50,7 +50,7 @@ use super::{DataPage, Host, ID, run_fixed};
 fn step_inline(worker: &mut ScanWorker) -> VortexResult<ScanWorkerProgress> {
     loop {
         match worker.step()? {
-            ScanWorkerProgress::Compute(work) => worker.complete(work.execute()?)?,
+            ScanWorkerProgress::Compute(work) => worker.complete(work.execute())?,
             event => return Ok(event),
         }
     }
@@ -178,7 +178,7 @@ async fn drive(
         match worker.step()? {
             ScanWorkerProgress::Yield => continue,
             ScanWorkerProgress::Batch(batch) => trace.batches.push(batch),
-            ScanWorkerProgress::Compute(work) => worker.complete(work.execute()?)?,
+            ScanWorkerProgress::Compute(work) => worker.complete(work.execute())?,
             ScanWorkerProgress::Done => return Ok(trace),
             ScanWorkerProgress::Blocked(mut waiter) => {
                 let mut reads = Vec::new();

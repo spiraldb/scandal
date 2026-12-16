@@ -253,7 +253,6 @@ impl ScandalDataSource {
                         index,
                         resume_lease: scan.acquire_lease(),
                         io_poller: Arc::clone(&io_poller),
-                        dtype: output_dtype.clone(),
                     });
                     p
                 })
@@ -363,7 +362,6 @@ struct SharedScanPartition {
     index: usize,
     resume_lease: ScanLease,
     io_poller: Arc<SharedIoPump>,
-    dtype: DType,
 }
 
 impl Partition for SharedScanPartition {
@@ -388,8 +386,7 @@ impl Partition for SharedScanPartition {
         Ok(Box::pin(ScanArrayStream::from_lease(
             self.resume_lease,
             self.io_poller,
-            self.dtype,
-        )))
+        )?))
     }
 }
 
@@ -572,11 +569,7 @@ impl OrderedFilePartition {
         if let FileLimit::Local(Some(limit)) = self.limit {
             builder = builder.with_row_limit(limit);
         }
-        Ok(ScanArrayStream::new(
-            Arc::new(builder.start()),
-            pump,
-            self.output_dtype,
-        ))
+        ScanArrayStream::try_new(Arc::new(builder.start()), pump)
     }
 }
 

@@ -25,7 +25,7 @@ use crate::{
 fn dispatch(work: ComputeWork) -> VortexResult<ComputeResult> {
     thread::spawn(move || work.execute())
         .join()
-        .map_err(|_| vortex_err!("DuckDB computation panicked"))?
+        .map_err(|_| vortex_err!("DuckDB computation panicked"))
 }
 
 #[test]

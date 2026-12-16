@@ -160,7 +160,7 @@ fn nested_field_mask_prunes_unreferenced_vortex_struct_leaves_with_zero_io() -> 
         for _ in 0..1024_u64 {
             match worker.step()? {
                 ScanWorkerProgress::Compute(work) => {
-                    worker.complete(work.execute()?)?;
+                    worker.complete(work.execute())?;
                     continue;
                 }
                 ScanWorkerProgress::Batch(arr) => batches.push(arr),
@@ -369,7 +369,7 @@ fn multi_morsel_nested_list_scan_survives_transient_cache_eviction() -> VortexRe
                 }
                 match w.step()? {
                     ScanWorkerProgress::Compute(work) => {
-                        w.complete(work.execute()?)?;
+                        w.complete(work.execute())?;
                         progressed = true;
                     }
                     ScanWorkerProgress::Batch(b) => {
@@ -525,7 +525,7 @@ fn vortex_file_unnest_prunes_element_zones_and_preserves_run_end_parents() -> Vo
         loop {
             match worker.step()? {
                 ScanWorkerProgress::Compute(work) => {
-                    worker.complete(work.execute()?)?;
+                    worker.complete(work.execute())?;
                     continue;
                 }
                 ScanWorkerProgress::Batch(b) => batches.push(b),
@@ -759,7 +759,7 @@ fn nested_struct_zoned_field_retains_zone_source_and_prunes_dead_zones_at_zero_i
         loop {
             match worker.step()? {
                 ScanWorkerProgress::Compute(work) => {
-                    worker.complete(work.execute()?)?;
+                    worker.complete(work.execute())?;
                     continue;
                 }
                 ScanWorkerProgress::Batch(arr) => batches.push(arr),
@@ -1010,7 +1010,7 @@ fn in_list_elements_partial_span_retains_raw_segment_for_single_physical_read() 
         loop {
             match worker.step()? {
                 ScanWorkerProgress::Compute(work) => {
-                    worker.complete(work.execute()?)?;
+                    worker.complete(work.execute())?;
                     continue;
                 }
                 ScanWorkerProgress::Batch(b) => total_rows += b.len(),

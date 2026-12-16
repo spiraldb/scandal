@@ -16,9 +16,9 @@ use crate::io::{
     PhysicalReadResult, ReadTarget,
 };
 use crate::kernel::{DuplicateKeyPolicy, SortOrder, ZoneKeySpan};
+use crate::operator::ordered::KeySpanReadPlan;
 use crate::plan::combinators::ConstantLeaf;
 use crate::plan::{ColMask, DecodeCx, FieldId, LeafNode, Plan, ReadBuffers, RowSet};
-use crate::probe::sorted::key_spans::KeySpanReadPlan;
 use crate::scan::worker::WORKER_SESSION;
 
 use super::{Merge, MergeProgress};
@@ -98,7 +98,7 @@ fn refills_reuse_one_segment_then_yield_the_entire_budget_to_the_tail() -> Vorte
         };
         let run = Plan::from_partitions(KEY.clone(), vec![segment(head, 16), segment(tail, 2)]);
         let last = ConstantLeaf::new(Scalar::from(18_i64), 1).into_plan();
-        let mut merge = Merge::<i64>::open_runs(
+        let mut merge = Merge::<i64>::builder(
             vec![(run, None), (last, None)],
             FieldId(0),
             ColMask::all(),
@@ -106,7 +106,8 @@ fn refills_reuse_one_segment_then_yield_the_entire_budget_to_the_tail() -> Vorte
             DuplicateKeyPolicy::KeepAll,
             Arc::clone(&scheduler),
         )
-        .with_window_rows(2);
+        .with_window_rows(2)
+        .start();
 
         let dispatch = |expected| {
             let mut reads = Vec::new();
@@ -162,7 +163,7 @@ fn previous_pages_release_slabs_across_objects_without_budget_pressure() -> Vort
         children.push(Arc::new(Plan::Leaf(Arc::new(Segment(target, 1)))));
     }
     let run = Plan::from_partitions(KEY.clone(), children);
-    let mut merge = Merge::<i64>::open_runs(
+    let mut merge = Merge::<i64>::builder(
         vec![(run, None)],
         FieldId(0),
         ColMask::all(),
@@ -170,7 +171,8 @@ fn previous_pages_release_slabs_across_objects_without_budget_pressure() -> Vort
         DuplicateKeyPolicy::KeepAll,
         Arc::clone(&scheduler),
     )
-    .with_window_rows(1);
+    .with_window_rows(1)
+    .start();
     for index in 0_u8..12 {
         assert!(matches!(merge.step_inline()?, MergeProgress::Blocked(_)));
         assert_eq!(scheduler.resource_snapshot().reclaimable_host_bytes, 0);
@@ -200,7 +202,7 @@ fn abandoned_key_work_wakes_merge_and_releases_retained_reads() -> VortexResult<
         let object = scheduler.register(ObjectSpec::nvme("keys", Some(16)));
         let target = ReadTarget::new(object, ByteRead::range(0, 16));
         let plan = Arc::new(Plan::Leaf(Arc::new(Segment(target, 16))));
-        let mut merge = Merge::<i64>::open_runs(
+        let mut merge = Merge::<i64>::builder(
             vec![(plan, None)],
             FieldId(0),
             ColMask::all(),
@@ -208,7 +210,8 @@ fn abandoned_key_work_wakes_merge_and_releases_retained_reads() -> VortexResult<
             DuplicateKeyPolicy::KeepAll,
             Arc::clone(&scheduler),
         )
-        .with_window_rows(2);
+        .with_window_rows(2)
+        .start();
         assert!(matches!(merge.step_inline()?, MergeProgress::Blocked(_)));
         let mut reads = Vec::new();
         assert_eq!(scheduler.take_reads(1, &mut reads), 1);
@@ -227,7 +230,7 @@ fn abandoned_key_work_wakes_merge_and_releases_retained_reads() -> VortexResult<
         };
         assert_eq!(budget.resident_bytes(), 16);
         if execute {
-            drop(work.execute()?);
+            drop(work.execute());
         } else {
             drop(work);
         }
@@ -262,7 +265,7 @@ fn metadata_decodes_off_driver_before_passthrough() -> VortexResult<()> {
             )]))
         },
     );
-    let mut merge = Merge::open_runs(
+    let builder = Merge::builder(
         vec![(plan, None)],
         FieldId(0),
         ColMask::all(),
@@ -271,6 +274,8 @@ fn metadata_decodes_off_driver_before_passthrough() -> VortexResult<()> {
         Arc::clone(&scheduler),
     )
     .with_key_span_read_plans(vec![(0, bounds)]);
+    assert_eq!(scheduler.take_reads(1, &mut Vec::new()), 0);
+    let mut merge = builder.start();
     assert!(matches!(merge.step_inline()?, MergeProgress::Blocked(_)));
     let mut reads = Vec::new();
     assert_eq!(scheduler.take_reads(1, &mut reads), 1);
@@ -286,7 +291,7 @@ fn metadata_decodes_off_driver_before_passthrough() -> VortexResult<()> {
     };
     let result = thread::spawn(move || work.execute())
         .join()
-        .expect("metadata task")?;
+        .expect("metadata task");
     assert!(matches!(merge.step_inline()?, MergeProgress::Blocked(_)));
     merge.complete(result)?;
     assert!(matches!(

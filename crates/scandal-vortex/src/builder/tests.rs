@@ -113,7 +113,7 @@ fn lazy_open_dispatches_lowering_and_reuses_tail() -> VortexResult<()> {
         for _ in 0..256 {
             match worker.step()? {
                 ScanWorkerProgress::Compute(work) => {
-                    let result = thread::spawn(move || work.execute()).join().unwrap()?;
+                    let result = thread::spawn(move || work.execute()).join().unwrap();
                     worker.complete(result)?;
                 }
                 ScanWorkerProgress::Batch(batch) => rows += batch.len(),

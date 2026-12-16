@@ -202,7 +202,9 @@ fn sparse_merge_preserves_physical_deletes_across_pruned_partitions() -> VortexR
     let run = Arc::new(Plan::Deleted {
         data: Arc::new(Plan::Selected {
             data: Plan::from_partition_source(Arc::new(PrunedRun)),
-            restriction: crate::RowRestriction::Include(RowSet::from_indices(vec![0, 1, 3, 5])),
+            restriction: crate::RowRestriction::Include(
+                RowSet::from_indices(vec![0, 1, 3, 5]).unwrap(),
+            ),
         }),
         deletes: Arc::new(ResolvedDeleteSource::new(RowSet::from_range(0..1))),
     });

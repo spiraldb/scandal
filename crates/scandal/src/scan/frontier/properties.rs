@@ -13,13 +13,13 @@ fn stolen_children_inherit_only_their_physical_proofs() {
     let Plan::Concat(sequence) = plan.as_ref() else {
         panic!("expected sequence")
     };
-    let proof = ConjunctSatisfaction::Partial(RowSet::from_indices(vec![1, 6]));
+    let proof = ConjunctSatisfaction::Partial(RowSet::from_indices(vec![1, 6]).unwrap());
     let live = [1, 4, 6, 10];
     for reverse in [false, true] {
         for stolen_first in [false, true] {
             let (run, _) =
                 PartitionRun::from_sequence(100, sequence, reverse, SeekGranularity::Row)
-                    .with_selection(RowSet::from_indices(live.to_vec()), true)
+                    .with_selection(RowSet::from_indices(live.to_vec()).unwrap(), true)
                     .unwrap();
             let run = run.with_satisfaction(smallvec![proof.clone()]);
             let tail = run.with_cursor(run.cursor.try_bisect().unwrap());

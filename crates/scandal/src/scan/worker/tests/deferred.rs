@@ -395,7 +395,7 @@ fn split_preserves_row_addresses_across_omitted_children() -> VortexResult<()> {
         ScanProgram::compile_emit(None, Emit::Project(test_row_idx_expr().bind(data.dtype())?));
     let root = Arc::new(Plan::Selected {
         data,
-        restriction: crate::RowRestriction::Include(RowSet::from_indices(vec![0, 8])),
+        restriction: crate::RowRestriction::Include(RowSet::from_indices(vec![0, 8]).unwrap()),
     });
     let crate::split::SplitterProgress::Done(mut splits) =
         Scan::splitter(root, 1).start().step()?

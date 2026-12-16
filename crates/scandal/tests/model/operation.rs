@@ -183,7 +183,7 @@ pub fn check_splits(c: &Case, splits: &[SplitOutput]) -> Check<()> {
 }
 
 /// Table row `i` with its ordinal and the projection.
-#[cfg_attr(not(feature = "merge"), allow(dead_code))]
+#[cfg_attr(not(all(feature = "merge", feature = "probe")), allow(dead_code))]
 pub fn row(c: &Case, i: usize) -> Output {
     let values = c.projection.iter().map(|&p| c.columns[p].values[i].clone());
     Output {
@@ -203,7 +203,7 @@ pub fn row(c: &Case, i: usize) -> Output {
 /// - `Merge` (`DuplicateKeyPolicy`) emits the live rows stably sorted by
 ///   key, ties by run then position (`KeepAll`), or per equal key only the
 ///   newest run's row (`LastWriteWins`).
-#[cfg_attr(not(feature = "merge"), allow(dead_code))]
+#[cfg_attr(not(all(feature = "merge", feature = "probe")), allow(dead_code))]
 pub fn keyed(c: &Case, op: &Operator) -> (Vec<Output>, bool) {
     let mut rows = vec![];
     oracle::live(&c.plan, 0, &mut rows);
@@ -252,7 +252,7 @@ pub fn keyed(c: &Case, op: &Operator) -> (Vec<Output>, bool) {
 /// A probe or merge answer. A failure may stop early: a prefix in order,
 /// a sub-multiset otherwise. A random probe reports a request found
 /// exactly when it has a live match; a failure leaves later waves unanswered.
-#[cfg_attr(not(feature = "merge"), allow(dead_code))]
+#[cfg_attr(not(all(feature = "merge", feature = "probe")), allow(dead_code))]
 pub fn check_keyed(
     c: &Case,
     op: &Operator,

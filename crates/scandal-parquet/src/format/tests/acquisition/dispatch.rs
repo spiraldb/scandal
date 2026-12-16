@@ -55,7 +55,7 @@ fn cancelled_bloom_decode_cannot_publish_a_probe_or_unlock_pages() -> VortexResu
     for _ in 0..128 {
         match worker.step()? {
             ScanWorkerProgress::Compute(work) if fetched => {
-                let held = work.execute()?;
+                let held = work.execute();
                 assert_eq!(counters.snapshot(), IndexProbeSnapshot::default());
                 assert_eq!(scheduler.take_reads(32, &mut reads), 0);
                 scan.cancel();
@@ -66,7 +66,7 @@ fn cancelled_bloom_decode_cannot_publish_a_probe_or_unlock_pages() -> VortexResu
                 assert_eq!(scheduler.in_flight_bytes(), 0);
                 return Ok(());
             }
-            ScanWorkerProgress::Compute(work) => worker.complete(work.execute()?)?,
+            ScanWorkerProgress::Compute(work) => worker.complete(work.execute())?,
             ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => {}
             _ => vortex_bail!("completed without issuing the Bloom decode"),
         }

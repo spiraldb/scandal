@@ -180,11 +180,16 @@ fn deleted_keys_leave_too_few_pages_for_whole_leaf_search() -> VortexResult<()> 
     let io = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
     let plan = Arc::new(Plan::Deleted {
         data: paged_struct(&io),
-        deletes: Arc::new(ResolvedDeleteSource::new(RowSet::from_indices(vec![0, 2]))),
+        deletes: Arc::new(ResolvedDeleteSource::new(
+            RowSet::from_indices(vec![0, 2]).unwrap(),
+        )),
     });
-    let mut probe = RandomProbe::open(plan, ColMask::all(), Arc::clone(&io)).with_key_schema(
-        KeySchema::sorted_primary(FieldId(0), SortOrder::ascending_sql()),
-    );
+    let mut probe = RandomProbe::builder(plan, ColMask::all(), Arc::clone(&io))
+        .with_key_schema(KeySchema::sorted_primary(
+            FieldId(0),
+            SortOrder::ascending_sql(),
+        ))
+        .start();
     probe.push_input(RandomProbeWave::from_scalar_keys([10_i64, 20, 30]))?;
     assert_middle_read(probe, &io, 1)
 }
@@ -201,9 +206,12 @@ fn matching_edge_reads_do_not_predict_middle_row_reads() -> VortexResult<()> {
 fn a_complete_window_can_still_lack_pages_for_the_inner_search() -> VortexResult<()> {
     let io = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
     let plan = WindowedPlan::slice(&paged_struct(&io), 1..2)?;
-    let mut probe = RandomProbe::open(plan, ColMask::all(), io.clone()).with_key_schema(
-        KeySchema::sorted_primary(FieldId(0), SortOrder::ascending_sql()),
-    );
+    let mut probe = RandomProbe::builder(plan, ColMask::all(), io.clone())
+        .with_key_schema(KeySchema::sorted_primary(
+            FieldId(0),
+            SortOrder::ascending_sql(),
+        ))
+        .start();
     probe.push_input(RandomProbeWave::from_scalar_keys([10_i64, 20, 30]))?;
     assert_middle_read(probe, &io, 1)
 }

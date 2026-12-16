@@ -181,10 +181,10 @@ fn differential_plain_dict_across_selectivities_and_codecs() -> VortexResult<()>
 
     // Rebase a sparse bitmap with an internal offset. Leave whole gaps in
     // fetched pages and across pages, including for nullable UTF-8.
-    let bitmap = RowSet::from_mask(7, (7..n).map(|i| i % 97 == 33).collect());
-    assert!(matches!(bitmap, RowSet::Bitmap { .. }));
-    let sel_1pct = RowSet::from_indices((0..10u64).map(|k| k * 97).collect::<Vec<_>>());
-    let sel_10pct = RowSet::from_indices((0..100u64).map(|k| k * 10 + 3).collect::<Vec<_>>());
+    let bitmap = RowSet::from_mask(7, (7..n).map(|i| i % 97 == 33).collect())?;
+    assert!(bitmap.is_bitmap());
+    let sel_1pct = RowSet::from_indices((0..10u64).map(|k| k * 97).collect::<Vec<_>>())?;
+    let sel_10pct = RowSet::from_indices((0..100u64).map(|k| k * 10 + 3).collect::<Vec<_>>())?;
     let sel_50pct = RowSet::from_ranges(
         (0..25u64)
             .map(|k| (k * 40)..(k * 40 + 20))
@@ -439,8 +439,8 @@ fn check_page_validity(version: WriterVersion) -> VortexResult<()> {
                 row % 2 == 1 || (178..290).contains(&row)
             }
         };
-        let rows = RowSet::from_mask(0, window.clone().map(keep).collect());
-        assert!(matches!(rows, RowSet::Bitmap { .. }));
+        let rows = RowSet::from_mask(0, window.clone().map(keep).collect())?;
+        assert!(rows.is_bitmap());
         let decoded = decode(Some(locations), &window, &rows)?;
         let codes = decoded
             .as_opt::<Primitive>()
@@ -457,7 +457,7 @@ fn check_page_validity(version: WriterVersion) -> VortexResult<()> {
 
     let mut shifted = locations.to_vec();
     shifted[1].first_row_index += 1;
-    let rows = RowSet::from_mask(0, (0..512).map(|i| i % 2 == 0).collect());
+    let rows = RowSet::from_mask(0, (0..512).map(|i| i % 2 == 0).collect())?;
     assert!(decode(Some(&shifted), &(0..512), &rows).is_err());
     assert!(decode(Some(&shifted), &(0..512), &RowSet::from_range(0..512)).is_err());
     Ok(())
@@ -467,7 +467,7 @@ fn check_page_validity(version: WriterVersion) -> VortexResult<()> {
 fn differential_delta_binary_packed_and_byte_stream_split() -> VortexResult<()> {
     let n = 600usize;
     let session = ParquetSession::new();
-    let sel = RowSet::from_indices((0..60u64).map(|i| i * 9 + 2).collect::<Vec<_>>());
+    let sel = RowSet::from_indices((0..60u64).map(|i| i * 9 + 2).collect::<Vec<_>>())?;
     let arrow_sel = row_set_to_arrow_selection(&sel, n);
 
     let i32_col: Int32Array = (0..n)
@@ -977,13 +977,14 @@ fn eager_dict_and_plain_fuse_extension_date32_decimal_and_utf8_on_partial_runs()
         .map(|f| crate::metadata::arrow_field_to_vortex_dtype(f, &session))
         .collect::<VortexResult<_>>()?;
 
-    let sel_01pct = RowSet::from_indices(vec![7, 513]);
+    let sel_01pct = RowSet::from_indices(vec![7, 513])?;
     let sel_scattered = RowSet::from_indices(
         (0..n as u64)
             .filter(|i| i % 3 == 1 || i % 17 == 0)
             .collect::<Vec<_>>(),
-    );
-    let sel_99pct = RowSet::from_range(0..n as u64).difference(&RowSet::from_indices(vec![0, 555]));
+    )?;
+    let sel_99pct =
+        RowSet::from_range(0..n as u64).difference(&RowSet::from_indices(vec![0, 555])?);
     let sel_100pct = RowSet::from_range(0..n as u64);
 
     for (dict_on, ver) in [
@@ -1374,8 +1375,8 @@ fn check_scattered_utf8(nullable: bool) -> VortexResult<()> {
             };
             let domain = 7..window.end - window.start;
             let selected: Vec<u64> = domain.clone().filter(|&i| keep(i)).collect();
-            let bitmap = RowSet::from_mask(domain.start, domain.map(keep).collect());
-            assert!(matches!(bitmap, RowSet::Bitmap { .. }));
+            let bitmap = RowSet::from_mask(domain.start, domain.map(keep).collect())?;
+            assert!(bitmap.is_bitmap());
             let runs = RowSet::from_ranges(selected.iter().map(|&i| i..i + 1));
             for locations in [Some(index.page_locations().as_slice()), None] {
                 for rows in [&bitmap, &runs] {

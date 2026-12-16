@@ -18,7 +18,7 @@ use parking_lot::Mutex;
 use scandal::host::HostScanTelemetry;
 use scandal::operator::scan::{Scan, ScanLease, ScanResourceSnapshot};
 use scandal_tokio::{IoPumpMetrics, ScanArrayStream};
-use vortex_array::{ExecutionCtx, dtype::DType};
+use vortex_array::ExecutionCtx;
 
 use super::arrow_stream::ScandalArrowStream;
 use super::execution::{Execution, Partition, RunState};
@@ -117,8 +117,9 @@ impl SharedScanState {
         self.resume_lease.scan()
     }
 
-    pub(crate) fn arrays(&self, dtype: DType) -> ScanArrayStream {
-        ScanArrayStream::new(Arc::clone(self.scan()), Arc::clone(&self.io.pump), dtype)
+    pub(crate) fn arrays(&self) -> DFResult<ScanArrayStream> {
+        ScanArrayStream::try_new(Arc::clone(self.scan()), Arc::clone(&self.io.pump))
+            .map_err(crate::provider::vortex_to_df_err)
     }
 
     pub(crate) fn new(scan: Arc<Scan>, io: TableIo) -> Self {
@@ -219,7 +220,7 @@ impl ScanStreams {
         let open = async move {
             let run = ticket.start().await?;
             let ctx = ExecutionCtx::new(run.scan().session().clone());
-            let arrays = run.state.arrays(DType::Null);
+            let arrays = run.state.arrays()?;
             let inner = ScandalArrowStream::new(arrays, schema, ctx);
             Ok::<_, DataFusionError>(Converted {
                 active: Some((inner, ticket)),

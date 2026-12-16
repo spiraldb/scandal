@@ -43,7 +43,7 @@ fn check_matches(
         (MatchMode::Exclude, row_count as usize - matches),
     ] {
         let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
-        let mut probe = SortedProbe::open_composite(
+        let mut probe = SortedProbe::builder_composite(
             Arc::clone(&plan),
             spec.clone(),
             spec.col_mask(),
@@ -54,6 +54,7 @@ fn check_matches(
         if !spans.is_empty() {
             probe = probe.with_zone_spans(spans.clone());
         }
+        let mut probe = probe.start();
         probe.push_input(std::slice::from_ref(&target))?;
         probe.finish_input();
         let batches = drive_probe(&mut probe, &scheduler, &MemoryObjectDriver::new())?;
@@ -249,14 +250,15 @@ fn projected_packed_struct_drops_hidden_constant_children() -> VortexResult<()> 
         )],
     );
     let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
-    let mut probe = SortedProbe::open_composite(
+    let mut probe = SortedProbe::builder_composite(
         ConstantLeaf::new(value, 2).into_plan(),
         CompositeKeySpec::single(FieldId(0), SortOrder::ascending_sql()),
         ColMask::from_paths([FieldPath::from_name("k").push("a")]),
         SortedProbeOrderMode::KeyOrdered,
         Arc::clone(&scheduler),
     )
-    .with_match_mode(MatchMode::Exclude);
+    .with_match_mode(MatchMode::Exclude)
+    .start();
     probe.finish_input();
     let batches = drive_probe(&mut probe, &scheduler, &MemoryObjectDriver::new())?;
     let expected = outer(DType::Struct(

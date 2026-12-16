@@ -59,7 +59,7 @@ fn collect(
     for _ in 0..1024 {
         match worker.step()? {
             ScanWorkerProgress::Compute(work) => {
-                worker.complete(work.execute()?)?;
+                worker.complete(work.execute())?;
                 continue;
             }
             ScanWorkerProgress::Batch(batch) => {
@@ -123,7 +123,7 @@ fn short_tail_waits_for_decode_before_requesting_the_footer() -> VortexResult<()
     for _ in 0..64 {
         match worker.step()? {
             ScanWorkerProgress::Compute(work) => {
-                let result = work.execute()?;
+                let result = work.execute();
                 if fetched_tail {
                     assert_eq!(scheduler.take_reads(1, &mut reads), 0);
                     assert!(matches!(

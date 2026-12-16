@@ -243,7 +243,7 @@ fn drive_simulated_scan(
     for _ in 0..8_192_u32 {
         match worker.step()? {
             ScanWorkerProgress::Compute(work) => {
-                worker.complete(work.execute()?)?;
+                worker.complete(work.execute())?;
                 continue;
             }
             ScanWorkerProgress::Batch(arr) => {
@@ -512,7 +512,7 @@ mod tests {
         let mut outstanding = None;
         for _ in 0..64 {
             match worker.step()? {
-                ScanWorkerProgress::Compute(work) => worker.complete(work.execute()?)?,
+                ScanWorkerProgress::Compute(work) => worker.complete(work.execute())?,
                 ScanWorkerProgress::Yield => {}
                 ScanWorkerProgress::Blocked(_) => {
                     assert!(outstanding.is_none(), "waiting for speculative input");
@@ -1088,7 +1088,7 @@ mod tests {
             loop {
                 match worker.step()? {
                     ScanWorkerProgress::Compute(work) => {
-                        worker.complete(work.execute()?)?;
+                        worker.complete(work.execute())?;
                         continue;
                     }
                     ScanWorkerProgress::Batch(arr) => rows += arr.len(),

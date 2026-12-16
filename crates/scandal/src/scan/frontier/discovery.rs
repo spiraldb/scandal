@@ -279,7 +279,7 @@ mod tests {
         let run = |subtree_context| PartitionRun::from_subtree(&sequence, subtree_context);
         let last = 1_usize << 32;
         let (reverse, _) = PartitionRun::from_sequence(0, &sequence, true, SeekGranularity::Row)
-            .with_selection(RowSet::from_indices(vec![0, last as u64]), false)
+            .with_selection(RowSet::from_indices(vec![0, last as u64]).unwrap(), false)
             .unwrap();
         let subtree_context = crate::scan::frontier::SubtreeContext {
             position: crate::scan::frontier::SourcePosition::root(),
@@ -317,7 +317,7 @@ mod tests {
             false,
             SeekGranularity::Row,
         )
-        .with_selection(RowSet::from_indices(vec![0, 1_u64 << 32]), false)
+        .with_selection(RowSet::from_indices(vec![0, 1_u64 << 32]).unwrap(), false)
         .unwrap();
         run.subtree_context.resources.speculative = Some(scope);
         run.subtree_context.resources.expansion_permit =
@@ -349,7 +349,7 @@ mod tests {
             false,
             SeekGranularity::Row,
         )
-        .with_selection(RowSet::from_indices(vec![0, 1_u64 << 32]), false)
+        .with_selection(RowSet::from_indices(vec![0, 1_u64 << 32]).unwrap(), false)
         .unwrap();
         frontier.push_discovery(Arc::new(run));
         for expected in [0, 1_usize << 32] {

@@ -155,7 +155,7 @@ async fn collect(mut worker: ScanWorker, role: Rendezvous) -> Vec<ArrayRef> {
             };
             claimed.send(()).expect("peer alive");
             registered.await.expect("peer installed waiter");
-            let result = work.execute().expect("decode");
+            let result = work.execute();
             worker.complete(result).expect("publish");
         }
         Rendezvous::Peer(claimed, registered) => {
@@ -172,7 +172,7 @@ async fn collect(mut worker: ScanWorker, role: Rendezvous) -> Vec<ArrayRef> {
             ScanWorkerProgress::Yield => continue,
             ScanWorkerProgress::Batch(batch) => batches.push(batch),
             ScanWorkerProgress::Compute(work) => {
-                let result = work.execute().expect("execute");
+                let result = work.execute();
                 worker.complete(result).expect("complete");
             }
             ScanWorkerProgress::Blocked(waiter) => waiter.wait().await,

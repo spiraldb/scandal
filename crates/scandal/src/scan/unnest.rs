@@ -198,7 +198,7 @@ impl UnnestOffsetsPlan {
             push_coalesced_row(&mut page_parent_runs, parent);
         }
         let mut page = Self::from_entries(
-            RowSet::from_sorted_disjoint_runs(page_parent_runs),
+            RowSet::from_ranges(page_parent_runs),
             page_ords,
             page_entries,
         );

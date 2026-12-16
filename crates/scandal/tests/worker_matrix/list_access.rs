@@ -127,7 +127,7 @@ fn trial(host: Host, views: bool, delivery: Delivery) -> VortexResult<()> {
         let ScanWorkerProgress::Compute(plan) = worker.step().expect("plan mapping") else {
             panic!("expected list dependency planning");
         };
-        let dependencies = plan.execute().expect("discover list metadata");
+        let dependencies = plan.execute();
         assert_eq!(metadata_decodes.load(Ordering::Relaxed), 0);
         assert_eq!(io.resource_snapshot().queued_logical_reads, 0);
         worker
@@ -176,9 +176,7 @@ fn trial(host: Host, views: bool, delivery: Delivery) -> VortexResult<()> {
             match worker.step() {
                 Ok(ScanWorkerProgress::Yield) => continue,
                 Ok(ScanWorkerProgress::Compute(work)) => {
-                    worker
-                        .complete(work.execute().expect("decode"))
-                        .expect("publish");
+                    worker.complete(work.execute()).expect("publish");
                 }
                 Ok(ScanWorkerProgress::Batch(batch)) => batches.push(batch),
                 Ok(ScanWorkerProgress::Blocked(waiter)) => {
@@ -341,7 +339,7 @@ fn resident_mappings_choose_elements_before_a_sibling_size_arrives() -> VortexRe
         let mut rows = 0;
         loop {
             match worker.step()? {
-                ScanWorkerProgress::Compute(work) => worker.complete(work.execute()?)?,
+                ScanWorkerProgress::Compute(work) => worker.complete(work.execute())?,
                 ScanWorkerProgress::Blocked(_) => {
                     let mut reads = Vec::new();
                     io.take_reads(8, &mut reads);

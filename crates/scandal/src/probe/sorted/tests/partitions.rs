@@ -91,12 +91,12 @@ fn pruned_partitions_preserve_physical_deletes_and_zone_bounds() -> VortexResult
     ])
     .into_plan();
     let masks: [Arc<dyn DeleteSource>; 2] = [
-        Arc::new(ResolvedDeleteSource::new(RowSet::from_indices(vec![
-            2, 6, 7,
-        ]))),
-        Arc::new(ResolvedKeepDeleteSource::new(RowSet::from_indices(vec![
-            3, 8, 9,
-        ]))),
+        Arc::new(ResolvedDeleteSource::new(
+            RowSet::from_indices(vec![2, 6, 7]).unwrap(),
+        )),
+        Arc::new(ResolvedKeepDeleteSource::new(
+            RowSet::from_indices(vec![3, 8, 9]).unwrap(),
+        )),
     ];
     let mut ctx = ExecutionCtx::new(WORKER_SESSION.clone());
     for deletes in masks {
@@ -121,9 +121,10 @@ fn pruned_partitions_preserve_physical_deletes_and_zone_bounds() -> VortexResult
                     )
                 })
                 .collect();
-            let mut probe = SortedProbe::<i64>::new(Arc::clone(&plan))
+            let mut probe = SortedProbe::<i64>::builder_default(Arc::clone(&plan))
                 .with_match_mode(mode)
-                .with_zone_spans(spans);
+                .with_zone_spans(spans)
+                .start();
             let scheduler = Arc::clone(probe.scheduler());
             probe.push_input(&[2, 3, 8])?;
             probe.finish_input();
@@ -161,7 +162,9 @@ fn invalid_partition_fails_before_emitting_any_run() -> VortexResult<()> {
     for invalid in [None, Some(leaf(&[2])), Some(unresolved)] {
         let plan = Pairs(vec![Some(leaf(&[0, 1])), invalid]).into_plan();
         for mode in [MatchMode::Include, MatchMode::Exclude] {
-            let mut probe = SortedProbe::<i64>::new(Arc::clone(&plan)).with_match_mode(mode);
+            let mut probe = SortedProbe::<i64>::builder_default(Arc::clone(&plan))
+                .with_match_mode(mode)
+                .start();
             probe.push_input(&[0, 2])?;
             probe.finish_input();
             assert!(probe.step_inline().is_err());
@@ -197,7 +200,7 @@ fn pruned_column_cannot_supply_positional_rows() -> VortexResult<()> {
         });
         for mode in [MatchMode::Include, MatchMode::Exclude] {
             let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
-            let mut probe = SortedProbe::<i64>::open(
+            let mut probe = SortedProbe::<i64>::builder(
                 Arc::clone(&plan),
                 FieldId(0),
                 ColMask::from_indices(vec![FieldId(1)]),
@@ -205,7 +208,8 @@ fn pruned_column_cannot_supply_positional_rows() -> VortexResult<()> {
                 SortedProbeOrderMode::Unordered,
                 Arc::clone(&scheduler),
             )
-            .with_match_mode(mode);
+            .with_match_mode(mode)
+            .start();
             // Both the matches and their complement need a row from each pair.
             probe.push_input(&[0, 2])?;
             probe.finish_input();
@@ -271,7 +275,7 @@ fn ordered_anti_merge_waits_for_survivors_in_open_runs() -> VortexResult<()> {
             // No i32 bound can describe the largest i64 survivor.
             vec![(leaf(&[5]), None), (leaf(&[1, high]), None)]
         };
-        let mut probe = SortedProbe::<i32>::open_runs(
+        let mut probe = SortedProbe::<i32>::builder_runs(
             runs,
             FieldId(0),
             ColMask::all(),
@@ -280,7 +284,8 @@ fn ordered_anti_merge_waits_for_survivors_in_open_runs() -> VortexResult<()> {
             Arc::clone(&scheduler),
         )
         .with_match_mode(MatchMode::Exclude)
-        .with_max_wave_keys(1);
+        .with_max_wave_keys(1)
+        .start();
         probe.push_input(&[6, 11])?;
         probe.finish_input();
         let mut result = Vec::new();
@@ -317,7 +322,7 @@ fn ordered_projection_merges_mixed_width_keys_before_stripping_them() -> VortexR
         (MatchMode::Exclude, &[][..]),
     ] {
         let scheduler = Arc::new(IoScheduler::new(IoLimits::default(), None));
-        let mut probe = SortedProbe::<i64>::open_runs(
+        let mut probe = SortedProbe::<i64>::builder_runs(
             vec![
                 (run(Scalar::from(2_i32), 20), None),
                 (run(Scalar::from(1_i64), 10), None),
@@ -329,7 +334,8 @@ fn ordered_projection_merges_mixed_width_keys_before_stripping_them() -> VortexR
             Arc::clone(&scheduler),
         )
         .with_match_mode(mode)
-        .with_max_wave_keys(2);
+        .with_max_wave_keys(2)
+        .start();
         probe.push_input(keys)?;
         probe.finish_input();
         let mut payloads = Vec::new();
@@ -396,7 +402,7 @@ fn seek_row_hints_track_physical_cuts_through_gaps() -> VortexResult<()> {
     assert_eq!(probe.cursor().seek_row_hint, 2);
 
     let data = Pairs(vec![Some(leaf(&[1, 2])), Some(leaf(&[8, 9]))]).into_plan();
-    let mut probe = SortedProbe::<i64>::new(data)
+    let mut probe = SortedProbe::<i64>::builder_default(data)
         .with_match_mode(MatchMode::Exclude)
         .with_zone_spans(vec![
             (
@@ -415,7 +421,8 @@ fn seek_row_hints_track_physical_cuts_through_gaps() -> VortexResult<()> {
                     has_nulls: false,
                 },
             ),
-        ]);
+        ])
+        .start();
     probe.push_input(&[4, 5])?;
     let SortedProbeProgress::Batch(rows) = probe.step_inline()? else {
         return Err(vortex_err!("a gap should seal the earlier zone"));
@@ -528,7 +535,9 @@ fn sortedness_is_local_to_the_window() -> VortexResult<()> {
 
 #[test]
 fn failed_key_input_cannot_seal_a_complement() -> VortexResult<()> {
-    let mut probe = SortedProbe::<i64>::new(leaf(&[1, 2, 3])).with_match_mode(MatchMode::Exclude);
+    let mut probe = SortedProbe::<i64>::builder_default(leaf(&[1, 2, 3]))
+        .with_match_mode(MatchMode::Exclude)
+        .start();
     probe.push_input(&[1])?;
     let before = probe.stats();
     assert!(before.total_zones > 0);
@@ -543,7 +552,7 @@ fn failed_key_input_cannot_seal_a_complement() -> VortexResult<()> {
         "a terminal poll must preserve the failure"
     );
 
-    let mut missing = SortedProbe::<i64>::open(
+    let mut missing = SortedProbe::<i64>::builder(
         leaf(&[1, 2, 3]),
         FieldId(9),
         ColMask::all(),
@@ -551,7 +560,8 @@ fn failed_key_input_cannot_seal_a_complement() -> VortexResult<()> {
         SortedProbeOrderMode::Unordered,
         probe.scheduler().clone(),
     )
-    .with_match_mode(MatchMode::Exclude);
+    .with_match_mode(MatchMode::Exclude)
+    .start();
     missing.finish_input();
     assert!(missing.step_inline().is_err());
     Ok(())

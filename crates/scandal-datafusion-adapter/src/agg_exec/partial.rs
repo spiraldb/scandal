@@ -53,12 +53,9 @@ impl Partials {
         } else {
             let shared = self.ticket.start().await?;
             let scan = shared.state.scan();
-            let dtype = scan.partial_output_dtype().ok_or_else(|| {
-                DataFusionError::Internal("Missing aggregate partial dtype".into())
-            })?;
+            let arrays = shared.state.arrays()?;
             // Opening is shared. Only a worker can own unreturned partials.
             self.ticket.require_completion();
-            let arrays = shared.state.arrays(dtype.clone());
             self.active
                 .insert((arrays, ExecutionCtx::new(scan.session().clone())))
         };

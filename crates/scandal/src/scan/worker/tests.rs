@@ -149,7 +149,7 @@ fn drain_scan_i64(scan: &Scan, sched: &IoScheduler) -> VortexResult<Vec<i64>> {
     loop {
         match worker.step()? {
             ScanWorkerProgress::Compute(work) => {
-                worker.complete(work.execute()?)?;
+                worker.complete(work.execute())?;
                 continue;
             }
             ScanWorkerProgress::Batch(arr) => {
@@ -314,7 +314,7 @@ fn shared_dict_values_cached_across_morsels_and_invalidated_on_dynamic_update() 
     loop {
         match worker.step()? {
             ScanWorkerProgress::Compute(work) => {
-                worker.complete(work.execute()?)?;
+                worker.complete(work.execute())?;
                 continue;
             }
             ScanWorkerProgress::Batch(b) => {
@@ -516,7 +516,7 @@ fn ephemeral_lazy_dicts_with_colliding_share_id_never_aba_and_bound_cache_size()
     loop {
         match worker.step()? {
             ScanWorkerProgress::Compute(work) => {
-                worker.complete(work.execute()?)?;
+                worker.complete(work.execute())?;
                 continue;
             }
             ScanWorkerProgress::Batch(arr) => {
@@ -804,7 +804,7 @@ fn budget_driven_lookahead_coalesces_column_major_chunks_and_leaks_zero_bytes() 
     loop {
         match worker.step()? {
             ScanWorkerProgress::Compute(work) => {
-                worker.complete(work.execute()?)?;
+                worker.complete(work.execute())?;
                 continue;
             }
             ScanWorkerProgress::Batch(_) => batches += 1,
@@ -942,7 +942,7 @@ fn prefilter_evidence_wave_coalesces_multi_column_zone_stats_into_one_rtt() -> V
     loop {
         match worker.step()? {
             ScanWorkerProgress::Compute(work) => {
-                worker.complete(work.execute()?)?;
+                worker.complete(work.execute())?;
                 continue;
             }
             ScanWorkerProgress::Batch(arr) => panic!("expected empty scan, got {} rows", arr.len()),
@@ -1168,7 +1168,7 @@ fn decoupled_poll_overlaps_next_lazy_file_footer_before_current_file_cpu_decode(
                 );
             }
             ScanWorkerProgress::Compute(work) => {
-                let res = work.execute_with(&mut ctx)?;
+                let res = work.execute_with(&mut ctx);
                 worker.complete(res)?;
             }
             ScanWorkerProgress::Blocked(_) => {
@@ -1323,7 +1323,7 @@ fn unlock_io_compute_work_prioritized_before_terminal_emit_batch() -> VortexResu
         other => panic!("expected Chunk 0 Filter ComputeWork, got {other:?}"),
     };
     assert!(w_f0.unlocks_io());
-    worker.complete(w_f0.execute()?)?;
+    worker.complete(w_f0.execute())?;
     worker.run_unlock()?;
 
     // 3. Complete BOTH Chunk 0's payload read (making Chunk 0 terminal `EmitBatch` ready!)
@@ -1356,7 +1356,7 @@ fn unlock_io_compute_work_prioritized_before_terminal_emit_batch() -> VortexResu
         first.unlocks_io(),
         "UnlockIo filter work must be prioritized ahead of terminal EmitBatch work"
     );
-    worker.complete(first.execute()?)?;
+    worker.complete(first.execute())?;
     worker.run_unlock()?;
 
     // Now Chunk 1's payload read is ALREADY queued in `IoScheduler` before Chunk 0 decodes!
@@ -1382,7 +1382,7 @@ fn unlock_io_compute_work_prioritized_before_terminal_emit_batch() -> VortexResu
     };
     assert!(!second.unlocks_io());
     let b0 = {
-        worker.complete(second.execute()?)?;
+        worker.complete(second.execute())?;
         worker.expect_batch()?
     };
     assert_eq!(b0.len(), 1);
@@ -1401,7 +1401,7 @@ fn unlock_io_compute_work_prioritized_before_terminal_emit_batch() -> VortexResu
     };
     assert!(!third.unlocks_io());
     let b1 = {
-        worker.complete(third.execute()?)?;
+        worker.complete(third.execute())?;
         worker.expect_batch()?
     };
     assert_eq!(b1.len(), 1);
@@ -1549,7 +1549,7 @@ fn steal_lookahead(immediate: bool) -> VortexResult<()> {
     loop {
         match w0.step()? {
             ScanWorkerProgress::Compute(work) if work.unlocks_io() => {
-                w0.complete(work.execute()?)?;
+                w0.complete(work.execute())?;
                 if immediate {
                     sched.take_reads(64, &mut prs);
                 }
@@ -1604,7 +1604,7 @@ fn steal_lookahead(immediate: bool) -> VortexResult<()> {
         match w1.step()? {
             ScanWorkerProgress::Yield => continue,
             ScanWorkerProgress::Compute(work) => {
-                w1.complete(work.execute()?)?;
+                w1.complete(work.execute())?;
             }
             ScanWorkerProgress::Batch(_) => w1_batches += 1,
             ScanWorkerProgress::Done => break,
@@ -1620,7 +1620,7 @@ fn steal_lookahead(immediate: bool) -> VortexResult<()> {
     assert_eq!(w1.stats().steals, 7);
 
     // Worker 0 finishes Chunk 0 and exits cleanly with 0 leaked budget bytes.
-    w0.complete(w0_work.execute()?)?;
+    w0.complete(w0_work.execute())?;
     w0.expect_batch()?;
     assert!(matches!(w0.step()?, ScanWorkerProgress::Done));
     drop(w0);
@@ -1863,7 +1863,7 @@ fn deep_list_field_mask_prunes_unreferenced_nested_elements_zero_io() -> VortexR
     loop {
         match worker.step()? {
             ScanWorkerProgress::Compute(work) => {
-                worker.complete(work.execute()?)?;
+                worker.complete(work.execute())?;
                 continue;
             }
             ScanWorkerProgress::Batch(b) => batches.push(b),
@@ -2062,7 +2062,7 @@ fn dict_projection_pushdown_skips_values_canonicalization_and_caches_eval_across
     loop {
         match worker.step()? {
             ScanWorkerProgress::Compute(work) => {
-                worker.complete(work.execute()?)?;
+                worker.complete(work.execute())?;
                 continue;
             }
             ScanWorkerProgress::Batch(b) => {
@@ -2154,7 +2154,7 @@ fn dict_projection_pushdown_skips_values_canonicalization_and_caches_eval_across
     loop {
         match null_worker.step()? {
             ScanWorkerProgress::Compute(work) => {
-                null_worker.complete(work.execute()?)?;
+                null_worker.complete(work.execute())?;
                 continue;
             }
             ScanWorkerProgress::Batch(b) => null_batches.push(b),
@@ -2379,7 +2379,7 @@ fn dynamic_expression_arbitrary_shape_refreshes_zone_proofs_and_subtree_request(
     let first_batch = loop {
         match worker.step()? {
             ScanWorkerProgress::Compute(work) => {
-                worker.complete(work.execute()?)?;
+                worker.complete(work.execute())?;
                 continue;
             }
             ScanWorkerProgress::Batch(b) => break b,
@@ -2400,7 +2400,7 @@ fn dynamic_expression_arbitrary_shape_refreshes_zone_proofs_and_subtree_request(
     let second_batch = loop {
         match worker.step()? {
             ScanWorkerProgress::Compute(work) => {
-                worker.complete(work.execute()?)?;
+                worker.complete(work.execute())?;
                 continue;
             }
             ScanWorkerProgress::Batch(b) => break b,
@@ -2422,7 +2422,7 @@ fn dynamic_expression_arbitrary_shape_refreshes_zone_proofs_and_subtree_request(
     let ScanWorkerProgress::Compute(proof) = worker.step()? else {
         panic!("expected the queued File 2 proof");
     };
-    let result = proof.execute()?;
+    let result = proof.execute();
 
     // Publish a new snapshot before returning the earlier proof. File 2
     // must also reject its remaining zone, without decoding the payload.
@@ -2434,7 +2434,7 @@ fn dynamic_expression_arbitrary_shape_refreshes_zone_proofs_and_subtree_request(
     loop {
         match worker.step()? {
             ScanWorkerProgress::Compute(work) => {
-                worker.complete(work.execute()?)?;
+                worker.complete(work.execute())?;
                 continue;
             }
             ScanWorkerProgress::Batch(b) => {
@@ -2640,7 +2640,7 @@ fn dynamic_filter_keeps_pre_batch_lookahead_active() -> VortexResult<()> {
             panic!("lookahead stalled before third filter")
         };
         assert!(work.unlocks_io(), "unrelated decode before filter demand");
-        worker.complete(work.execute()?)?;
+        worker.complete(work.execute())?;
     }
     assert!(
         staged.iter().any(|r| matches!(
@@ -2846,7 +2846,7 @@ fn advisory_dynamic_bailout_periodic_reprobe_and_dyn_gen_recovery() -> VortexRes
     loop {
         match w_c.step()? {
             ScanWorkerProgress::Compute(work) => {
-                w_c.complete(work.execute()?)?;
+                w_c.complete(work.execute())?;
                 continue;
             }
             ScanWorkerProgress::Batch(b) => panic!(
@@ -2939,7 +2939,7 @@ fn advisory_dynamic_bailout_periodic_reprobe_and_dyn_gen_recovery() -> VortexRes
     loop {
         match w1.step()? {
             ScanWorkerProgress::Compute(work) => {
-                w1.complete(work.execute()?)?;
+                w1.complete(work.execute())?;
                 continue;
             }
             ScanWorkerProgress::Batch(b) => panic!(
@@ -3108,7 +3108,7 @@ fn collect_all_batches(scan: &Scan) -> VortexResult<(Vec<ArrayRef>, super::Worke
     loop {
         match worker.step()? {
             ScanWorkerProgress::Compute(work) => {
-                worker.complete(work.execute()?)?;
+                worker.complete(work.execute())?;
                 continue;
             }
             ScanWorkerProgress::Batch(arr) => batches.push(arr),
@@ -4011,7 +4011,7 @@ fn unnest_post_filter_preserves_run_end_and_respects_row_limit_and_chunking() ->
         let mut first_worker = scan.worker();
         let first = loop {
             match first_worker.step()? {
-                ScanWorkerProgress::Compute(work) => first_worker.complete(work.execute()?)?,
+                ScanWorkerProgress::Compute(work) => first_worker.complete(work.execute())?,
                 ScanWorkerProgress::Batch(batch) => break batch,
                 ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => {}
                 ScanWorkerProgress::Done => panic!("missing first chunk"),
@@ -4506,7 +4506,7 @@ fn nested_struct_dict_filter_and_negative_cost_projection_pushdown_with_nullable
     loop {
         let b = match worker.step()? {
             ScanWorkerProgress::Compute(work) => {
-                worker.complete(work.execute_with(&mut ctx)?)?;
+                worker.complete(work.execute_with(&mut ctx))?;
                 continue;
             }
             ScanWorkerProgress::Batch(batch) => batch,
@@ -4915,7 +4915,7 @@ fn nested_struct_zone_pruning_and_nullable_ancestor_soundness() -> VortexResult<
             b_leaf,
             Arc::new(MockExactIndexSource {
                 cost,
-                exact_rows: RowSet::from_indices(vec![1, 3]),
+                exact_rows: RowSet::from_indices(vec![1, 3]).unwrap(),
             }),
         ));
         let a_val =
@@ -5997,7 +5997,7 @@ fn dynamic_parent_tightening_does_not_replay_streamed_unnest_pages() -> VortexRe
         loop {
             match worker.step()? {
                 ScanWorkerProgress::Compute(work) => {
-                    worker.complete(work.execute()?)?;
+                    worker.complete(work.execute())?;
                     continue;
                 }
                 ScanWorkerProgress::Batch(batch) => {
@@ -6090,7 +6090,7 @@ fn wave1_outer_zoned_plan_prunes_remaining_chunks_on_mid_scan_dynamic_advance() 
             ScanWorkerProgress::Yield => continue,
             ScanWorkerProgress::Batch(b) => break b,
             ScanWorkerProgress::Compute(work) => {
-                let res = work.execute()?;
+                let res = work.execute();
                 worker.complete(res)?;
             }
             ScanWorkerProgress::Blocked(_) => unreachable!("in-memory scan must not block"),
@@ -6111,7 +6111,7 @@ fn wave1_outer_zoned_plan_prunes_remaining_chunks_on_mid_scan_dynamic_advance() 
             ScanWorkerProgress::Yield => continue,
             ScanWorkerProgress::Batch(b) => tail_rows += b.len(),
             ScanWorkerProgress::Compute(work) => {
-                let res = work.execute()?;
+                let res = work.execute();
                 worker.complete(res)?;
             }
             ScanWorkerProgress::Blocked(_) => unreachable!("in-memory scan must not block"),
@@ -6177,7 +6177,7 @@ fn wave1_scan_cancel_purges_slots_dict_cache_order_buffer_and_io_scope() -> Vort
             ScanWorkerProgress::Yield => continue,
             ScanWorkerProgress::Batch(b) => break b,
             ScanWorkerProgress::Compute(work) => {
-                let res = work.execute()?;
+                let res = work.execute();
                 w.complete(res)?;
             }
             ScanWorkerProgress::Blocked(_) => unreachable!(),
@@ -6193,7 +6193,7 @@ fn wave1_scan_cancel_purges_slots_dict_cache_order_buffer_and_io_scope() -> Vort
     scan.cancel();
     assert!(scan.is_cancelled());
     assert!(shared_slots.is_empty());
-    w.complete(held.execute()?)?;
+    w.complete(held.execute())?;
     assert!(
         shared_slots.is_empty(),
         "late decode repopulated closed cache"
@@ -6296,9 +6296,9 @@ fn wave1_resolved_followup_reads_flush_promptly_despite_ready_unlock_io() -> Vor
             assert_eq!(row, 0);
             break work;
         }
-        w.complete(work.execute()?)?;
+        w.complete(work.execute())?;
     };
-    let res0 = work0.execute()?;
+    let res0 = work0.execute();
     w.complete(res0)?;
     w.run_unlock()?;
 
@@ -6375,7 +6375,7 @@ fn sole_poller_can_use_last_expansion_permit_while_other_footers_stall() -> Vort
         turns += 1;
         match worker.step()? {
             ScanWorkerProgress::Compute(work) => {
-                worker.complete(work.execute()?)?;
+                worker.complete(work.execute())?;
                 continue;
             }
             ScanWorkerProgress::Batch(batch) => break batch,
@@ -6471,7 +6471,7 @@ fn expansion_permits_are_shared_and_refill_across_workers() -> VortexResult<()> 
             for worker in &mut workers {
                 match worker.step()? {
                     ScanWorkerProgress::Compute(work) => {
-                        worker.complete(work.execute()?)?;
+                        worker.complete(work.execute())?;
                         continue;
                     }
                     ScanWorkerProgress::Batch(batch) => rows += batch.len(),
@@ -6554,7 +6554,7 @@ fn saturated_discovery_cannot_hide_a_ready_child_behind_another_file() -> Vortex
     for _ in 0..8 {
         match peer.step()? {
             ScanWorkerProgress::Compute(work) => {
-                peer.complete(work.execute()?)?;
+                peer.complete(work.execute())?;
                 continue;
             }
             ScanWorkerProgress::Batch(batch) => {
@@ -6639,13 +6639,13 @@ fn expansion_permit_survives_until_last_descendant_compute_is_published() -> Vor
     let ScanWorkerProgress::Compute(work) = worker.step()? else {
         return Err(vortex_error::vortex_err!("expected first group"));
     };
-    let held = work.execute()?;
+    let held = work.execute();
     let ScanWorkerProgress::Compute(sibling) = worker.step()? else {
         return Err(vortex_error::vortex_err!("expected second group"));
     };
     assert_eq!(
         {
-            worker.complete(sibling.execute()?)?;
+            worker.complete(sibling.execute())?;
             worker.expect_batch()?
         }
         .len(),
@@ -6710,14 +6710,14 @@ impl super::ScanWorker {
             panic!("expected dependency computation before terminal decode");
         };
         assert!(work.unlocks_io());
-        self.complete(work.execute()?)
+        self.complete(work.execute())
     }
 
     fn plan_until_blocked(&mut self) -> VortexResult<()> {
         loop {
             match self.step()? {
                 ScanWorkerProgress::Compute(work) if work.unlocks_io() => {
-                    self.complete(work.execute()?)?;
+                    self.complete(work.execute())?;
                 }
                 ScanWorkerProgress::Blocked(_) => return Ok(()),
                 other => panic!("expected dependency work or I/O wait, got {other:?}"),
@@ -6731,4 +6731,65 @@ impl super::ScanWorker {
             other => panic!("expected completed batch, got {other:?}"),
         }
     }
+}
+
+#[test]
+fn tightening_at_filter_completion_keeps_static_survivors() -> VortexResult<()> {
+    let int = DType::Primitive(PType::I64, Nullability::NonNullable);
+    let dtype = DType::Struct(
+        StructFields::new(FieldNames::from(["keep", "key", "value"]), vec![int; 3]),
+        Nullability::NonNullable,
+    );
+    let (keep, _, decodes, _) =
+        TrackingLeaf::new(PrimitiveArray::from_iter([1_i64, 0, 1, 1]).into_array());
+    let key = TrackingLeaf::new(PrimitiveArray::from_iter([5_i64, 5, 25, 10]).into_array()).0;
+    // Keep payload work separate so the first result returns a filter continuation.
+    let payload = Arc::new(Plan::AsyncLeaf(Arc::new(FreshAsyncLeaf(
+        PrimitiveArray::from_iter([10_i64, 20, 30, 40]).into_array(),
+    ))));
+    let plan = Arc::new(Plan::Struct {
+        row_count: 4,
+        fields: Arc::new(VecFieldSource {
+            dtype: dtype.clone(),
+            cols: vec![keep, key, payload],
+        }),
+    });
+    let bound = Arc::new(Mutex::new(None::<ScalarValue>));
+    let reader = Arc::clone(&bound);
+    let predicate = and(
+        eq(col("keep"), lit(1_i64)),
+        dynamic(
+            CompareOperator::Lt,
+            move || reader.lock().clone(),
+            DType::Primitive(PType::I64, Nullability::NonNullable),
+            true,
+            col("key"),
+        ),
+    )
+    .bind(&dtype)?;
+    let request = ScanRequest::new(Some(predicate), Emit::Project(col("value").bind(&dtype)?));
+    let scan = Scan::open(plan, request, ScanOrder::RowOrdered)?;
+    let mut worker = scan.worker();
+    let mut ctx = EvidenceEvaluator::pruning_execution_ctx();
+    let mut rows = Vec::new();
+    loop {
+        match worker.step()? {
+            ScanWorkerProgress::Compute(work) => {
+                let result = work.execute();
+                if decodes.load(Ordering::Relaxed) != 0 && bound.lock().is_none() {
+                    *bound.lock() = Some(ScalarValue::from(20_i64));
+                }
+                worker.complete(result)?;
+            }
+            ScanWorkerProgress::Batch(batch) => {
+                rows.extend_from_slice(batch.execute::<PrimitiveArray>(&mut ctx)?.as_slice::<i64>())
+            }
+            ScanWorkerProgress::Yield => {}
+            ScanWorkerProgress::Blocked(_) => panic!("in-memory filter stalled"),
+            ScanWorkerProgress::Done => break,
+        }
+    }
+    assert_eq!(rows, [10, 40]);
+    assert_eq!(decodes.load(Ordering::Relaxed), 1);
+    Ok(())
 }

@@ -313,7 +313,7 @@ fn trial(case: Case, bytes: &Bytes, profile: ObjectLatencyProfile) -> VortexResu
                 };
                 #[cfg(not(feature = "page-trace"))]
                 let result = work.execute_with(&mut ctx);
-                worker.complete(result?)?;
+                worker.complete(result)?;
             }
             ScanWorkerProgress::Batch(batch) => {
                 batches += 1;

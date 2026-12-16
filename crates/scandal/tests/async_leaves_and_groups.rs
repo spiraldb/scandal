@@ -61,7 +61,7 @@ fn drive_scan_sync(
     loop {
         match worker.step()? {
             ScanWorkerProgress::Compute(work) => {
-                worker.complete(work.execute()?)?;
+                worker.complete(work.execute())?;
                 continue;
             }
             ScanWorkerProgress::Batch(b) => batches.push(b),
@@ -206,12 +206,13 @@ impl AsyncLeafNode for FilterableAsyncLeaf {
                 .apply_bound(&predicate)?
                 .execute::<BoolArray>(ctx)?
                 .to_mask_fill_null_false(ctx)?;
-            Ok(RowSet::from_sorted_unique_indices(
+            Ok(RowSet::from_indices(
                 row_indices(&rows)
                     .enumerate()
                     .filter_map(|(i, row)| mask.value(i).then_some(row))
                     .collect(),
-            ))
+            )
+            .unwrap())
         };
         Some(Box::pin(async move {
             if matches!(self.mode, FilterMode::Immediate) {

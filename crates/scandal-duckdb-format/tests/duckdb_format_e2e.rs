@@ -114,7 +114,7 @@ fn execute_scan_parallel<D: HostIoDriver>(
                     loop {
                         match worker.step()? {
                             ScanWorkerProgress::Compute(work) => {
-                                worker.complete(work.execute()?)?;
+                                worker.complete(work.execute())?;
                                 continue;
                             }
                             ScanWorkerProgress::Batch(arr) => local_batches.push(arr),
@@ -801,7 +801,7 @@ fn duckdb_v152_zero_io_zone_pruning_projection_and_aggregate_folding() -> Vortex
     loop {
         match agg_worker.step()? {
             ScanWorkerProgress::Compute(work) => {
-                agg_worker.complete(work.execute()?)?;
+                agg_worker.complete(work.execute())?;
                 continue;
             }
             ScanWorkerProgress::Done => break,
@@ -1547,7 +1547,7 @@ fn duckdb_v152_s3_coalesced_open_and_lazy_row_groups_deferred_metadata() -> Vort
     loop {
         match cnt_worker.step()? {
             ScanWorkerProgress::Compute(work) => {
-                cnt_worker.complete(work.execute()?)?;
+                cnt_worker.complete(work.execute())?;
                 continue;
             }
             ScanWorkerProgress::Done => break,
@@ -1605,14 +1605,16 @@ fn duckdb_v152_s3_coalesced_open_and_lazy_row_groups_deferred_metadata() -> Vort
     )?;
     assert!(lazy_db.metadata_store().len() < all_meta_ids.len());
     let before = lazy_drv.object_gets(lazy_oid);
-    let _ = lazy_db.open_sorted_probe::<i64>(
-        "wide_lazy",
-        FieldId(0),
-        narrow.clone(),
-        scandal::kernel::SortOrder::ascending_sql(),
-        scandal::operator::probe::SortedProbeOrderMode::KeyOrdered,
-        Arc::clone(&lazy_sched),
-    )?;
+    let _ = lazy_db
+        .sorted_probe_builder::<i64>(
+            "wide_lazy",
+            FieldId(0),
+            narrow.clone(),
+            scandal::kernel::SortOrder::ascending_sql(),
+            scandal::operator::probe::SortedProbeOrderMode::KeyOrdered,
+            Arc::clone(&lazy_sched),
+        )?
+        .start();
     let _ = lazy_db.open_random_probe("wide_lazy", narrow, Arc::clone(&lazy_sched))?;
     assert_eq!(lazy_drv.object_gets(lazy_oid), before);
 
@@ -1702,7 +1704,7 @@ fn duckdb_v152_s3_coalesced_open_and_lazy_row_groups_deferred_metadata() -> Vort
     loop {
         match tbl_w.step()? {
             ScanWorkerProgress::Compute(work) => {
-                tbl_w.complete(work.execute()?)?;
+                tbl_w.complete(work.execute())?;
                 continue;
             }
             ScanWorkerProgress::Done => break,
@@ -1753,7 +1755,7 @@ fn duckdb_v152_s3_coalesced_open_and_lazy_row_groups_deferred_metadata() -> Vort
     loop {
         match tbl_mm_w.step()? {
             ScanWorkerProgress::Compute(work) => {
-                tbl_mm_w.complete(work.execute()?)?;
+                tbl_mm_w.complete(work.execute())?;
                 continue;
             }
             ScanWorkerProgress::Done => break,
@@ -1846,7 +1848,7 @@ fn duckdb_v152_s3_coalesced_open_and_lazy_row_groups_deferred_metadata() -> Vort
     loop {
         match sf_w.step()? {
             ScanWorkerProgress::Compute(work) => {
-                sf_w.complete(work.execute()?)?;
+                sf_w.complete(work.execute())?;
                 continue;
             }
             ScanWorkerProgress::Done => break,
@@ -1943,7 +1945,7 @@ fn duckdb_v152_sorted_probe_include_and_exclude_skips_90pct_row_groups_exact_par
         loop {
             match probe.step()? {
                 SortedProbeProgress::Compute(work) => {
-                    probe.complete(work.execute()?)?;
+                    probe.complete(work.execute())?;
                     continue;
                 }
                 SortedProbeProgress::Batch(b) => out.push(b),
@@ -1965,14 +1967,16 @@ fn duckdb_v152_sorted_probe_include_and_exclude_skips_90pct_row_groups_exact_par
     //    `k ~ 2,457,600..2,867,190`), skipping 12 of 13 RowGroups (`92.3% > 90%`) in 0 key/payload GETs!
     // -------------------------------------------------------------------------
     let gets_before_inc = drv.object_gets(oid);
-    let mut inc_probe: SortedProbe<i64> = db.open_sorted_probe(
-        "sorted_tbl",
-        FieldId(0),
-        ColMask::from_indices(vec![FieldId(0), FieldId(1), FieldId(2)]),
-        SortOrder::ascending_sql(),
-        SortedProbeOrderMode::KeyOrdered,
-        Arc::clone(&sched),
-    )?;
+    let mut inc_probe: SortedProbe<i64> = db
+        .sorted_probe_builder(
+            "sorted_tbl",
+            FieldId(0),
+            ColMask::from_indices(vec![FieldId(0), FieldId(1), FieldId(2)]),
+            SortOrder::ascending_sql(),
+            SortedProbeOrderMode::KeyOrdered,
+            Arc::clone(&sched),
+        )?
+        .start();
     // Push keys across 2 batches with cross-batch duplicates (`2_510_000`) + non-existent miss (`2_510_005`)!
     inc_probe.push_input(&[2_500_000, 2_500_000, 2_510_000])?;
     inc_probe.push_input(&[2_510_000, 2_510_005, 2_550_000])?;
@@ -2055,7 +2059,7 @@ fn duckdb_v152_sorted_probe_include_and_exclude_skips_90pct_row_groups_exact_par
     //    and output matches DuckDB `WHERE k NOT IN (...)` 100%!
     // -------------------------------------------------------------------------
     let mut exc_probe: SortedProbe<i64> = db
-        .open_sorted_probe(
+        .sorted_probe_builder(
             "sorted_tbl",
             FieldId(0),
             ColMask::from_indices(vec![FieldId(0), FieldId(1)]),
@@ -2063,7 +2067,8 @@ fn duckdb_v152_sorted_probe_include_and_exclude_skips_90pct_row_groups_exact_par
             SortedProbeOrderMode::Unordered,
             Arc::clone(&sched),
         )?
-        .with_match_mode(MatchMode::Exclude);
+        .with_match_mode(MatchMode::Exclude)
+        .start();
     exc_probe.push_input(&[2_500_000, 2_510_000, 2_510_005, 2_550_000])?;
     exc_probe.finish_input();
 
@@ -2119,14 +2124,16 @@ fn duckdb_v152_sorted_probe_include_and_exclude_skips_90pct_row_groups_exact_par
         null_eq: false,
         nan_eq: false,
     };
-    let mut str_probe: SortedProbe<String> = db.open_sorted_probe(
-        "desc_str_tbl",
-        FieldId(0),
-        ColMask::from_indices(vec![FieldId(0), FieldId(1)]),
-        desc_order,
-        SortedProbeOrderMode::KeyOrdered,
-        Arc::clone(&sched),
-    )?;
+    let mut str_probe: SortedProbe<String> = db
+        .sorted_probe_builder(
+            "desc_str_tbl",
+            FieldId(0),
+            ColMask::from_indices(vec![FieldId(0), FieldId(1)]),
+            desc_order,
+            SortedProbeOrderMode::KeyOrdered,
+            Arc::clone(&sched),
+        )?
+        .start();
     // Keys must be pushed in `desc_order` (`"key_009900" > "key_008500" > "key_007600"`):
     str_probe.push_input(&[
         "key_009900".to_owned(),
@@ -2138,7 +2145,7 @@ fn duckdb_v152_sorted_probe_include_and_exclude_skips_90pct_row_groups_exact_par
     loop {
         match str_probe.step()? {
             SortedProbeProgress::Compute(work) => {
-                str_probe.complete(work.execute()?)?;
+                str_probe.complete(work.execute())?;
                 continue;
             }
             SortedProbeProgress::Batch(b) => {
@@ -2250,7 +2257,7 @@ fn duckdb_v152_random_probe_row_ids_and_keys_with_pinned_s3fifo_cache_parity() -
     let w1_batch = loop {
         match rprobe.step()? {
             RandomProbeProgress::Compute(work) => {
-                rprobe.complete(work.execute()?)?;
+                rprobe.complete(work.execute())?;
                 continue;
             }
             RandomProbeProgress::Batch(b) => break b,
@@ -2329,7 +2336,7 @@ fn duckdb_v152_random_probe_row_ids_and_keys_with_pinned_s3fifo_cache_parity() -
     let w2_batch = loop {
         match rprobe.step()? {
             RandomProbeProgress::Compute(work) => {
-                rprobe.complete(work.execute()?)?;
+                rprobe.complete(work.execute())?;
                 continue;
             }
             RandomProbeProgress::Batch(b) => break b,
@@ -2375,7 +2382,7 @@ fn duckdb_v152_random_probe_row_ids_and_keys_with_pinned_s3fifo_cache_parity() -
     // Finally verify `KeySchema::sorted_primary` point lookup on `RandomProbe` (skipping disjoint
     // RowGroups via `DuckDbRowGroupEvidence` + `DuckDbColumnLeaf::probe_sorted` + filtering deleted keys!):
     let mut key_probe = db
-        .open_random_probe_with_cache(
+        .random_probe_builder_with_cache(
             "rand_tbl",
             ColMask::from_indices(vec![FieldId(0), FieldId(2)]),
             Arc::clone(&sched),
@@ -2384,7 +2391,8 @@ fn duckdb_v152_random_probe_row_ids_and_keys_with_pinned_s3fifo_cache_parity() -
         .with_key_schema(KeySchema::sorted_primary(
             FieldId(0),
             SortOrder::ascending_sql(),
-        ));
+        ))
+        .start();
     // `3` and `130_500` were deleted; `350_010` and `42` are live!
     key_probe.push_input(RandomProbeWave::from_scalar_keys([
         350_010_i64,
@@ -2396,7 +2404,7 @@ fn duckdb_v152_random_probe_row_ids_and_keys_with_pinned_s3fifo_cache_parity() -
     let kb = loop {
         match key_probe.step()? {
             RandomProbeProgress::Compute(work) => {
-                key_probe.complete(work.execute()?)?;
+                key_probe.complete(work.execute())?;
                 continue;
             }
             RandomProbeProgress::Batch(b) => break b,
@@ -2489,7 +2497,7 @@ fn materialize_passthrough_range(
     loop {
         match w.step()? {
             ScanWorkerProgress::Compute(work) => {
-                w.complete(work.execute()?)?;
+                w.complete(work.execute())?;
                 continue;
             }
             ScanWorkerProgress::Batch(arr) => all_rows.extend(decode_merge_test_rows(&arr, ctx)?),
@@ -2737,7 +2745,7 @@ fn duckdb_v152_three_way_merge_passthrough_keepall_lww_combine_and_vortex_mixed_
         loop {
             match merge.step()? {
                 MergeProgress::Compute(work) => {
-                    merge.complete(work.execute()?)?;
+                    merge.complete(work.execute())?;
                     continue;
                 }
                 MergeProgress::PassthroughZone {
@@ -2783,14 +2791,15 @@ fn duckdb_v152_three_way_merge_passthrough_keepall_lww_combine_and_vortex_mixed_
     // 1. `KeepAll`: verify `0`-decode `PassthroughZone` across ALL 3 `.duckdb` runs + exact parity!
     let gets_before_keep_all =
         drv.object_gets(oid0) + drv.object_gets(oid1) + drv.object_gets(oid2);
-    let keep_all_merge = DuckDbDatabase::open_merge_runs::<i64>(
+    let keep_all_merge = DuckDbDatabase::merge_builder::<i64>(
         &[(&db0, "lsm_run"), (&db1, "lsm_run"), (&db2, "lsm_run")],
         FieldId(0),
         ColMask::all(),
         SortOrder::ascending_sql(),
         DuplicateKeyPolicy::KeepAll,
         Arc::clone(&sched),
-    )?;
+    )?
+    .start();
     assert_eq!(
         drv.object_gets(oid0) + drv.object_gets(oid1) + drv.object_gets(oid2),
         gets_before_keep_all,
@@ -2813,14 +2822,15 @@ fn duckdb_v152_three_way_merge_passthrough_keepall_lww_combine_and_vortex_mixed_
     );
 
     // 2. `LastWriteWins`: verify deduplication in favor of newest run + exact DuckDB SQL parity!
-    let lww_merge = Merge::<i64>::open_duckdb_tables(
+    let lww_merge = Merge::<i64>::builder_duckdb_tables(
         &[(&db0, "lsm_run"), (&db1, "lsm_run"), (&db2, "lsm_run")],
         FieldId(0),
         ColMask::all(),
         SortOrder::ascending_sql(),
         DuplicateKeyPolicy::LastWriteWins,
         Arc::clone(&sched),
-    )?;
+    )?
+    .start();
     let (pt_lww, rows_lww, stats_lww) = run_duckdb_merge(lww_merge, &mut ctx)?;
     assert_eq!(pt_lww.len(), 3);
     assert!(stats_lww.superseded_rows > 0);
@@ -2848,7 +2858,7 @@ fn duckdb_v152_three_way_merge_passthrough_keepall_lww_combine_and_vortex_mixed_
     );
 
     // 3. `Combine` (`SumNumeric` + `LatestNonNull`):
-    let sum_merge = DuckDbDatabase::open_merge_runs::<i64>(
+    let sum_merge = DuckDbDatabase::merge_builder::<i64>(
         &[(&db0, "lsm_run"), (&db1, "lsm_run"), (&db2, "lsm_run")],
         FieldId(0),
         ColMask::from_indices(vec![FieldId(0), FieldId(2)]),
@@ -2856,7 +2866,8 @@ fn duckdb_v152_three_way_merge_passthrough_keepall_lww_combine_and_vortex_mixed_
         DuplicateKeyPolicy::Combine,
         Arc::clone(&sched),
     )?
-    .with_payload_combine_mode(PayloadCombineMode::SumNumeric);
+    .with_payload_combine_mode(PayloadCombineMode::SumNumeric)
+    .start();
     let mut sum_out: Vec<(i64, i64)> = Vec::new();
     {
         let mut m = sum_merge;
@@ -2865,7 +2876,7 @@ fn duckdb_v152_three_way_merge_passthrough_keepall_lww_combine_and_vortex_mixed_
         loop {
             match m.step()? {
                 MergeProgress::Compute(work) => {
-                    m.complete(work.execute()?)?;
+                    m.complete(work.execute())?;
                     continue;
                 }
                 MergeProgress::PassthroughZone {
@@ -2926,7 +2937,7 @@ fn duckdb_v152_three_way_merge_passthrough_keepall_lww_combine_and_vortex_mixed_
         "3-way DuckDB Combine(SumNumeric) mismatch"
     );
 
-    let latest_non_null_merge = DuckDbDatabase::open_merge_runs::<i64>(
+    let latest_non_null_merge = DuckDbDatabase::merge_builder::<i64>(
         &[(&db0, "lsm_run"), (&db1, "lsm_run"), (&db2, "lsm_run")],
         FieldId(0),
         ColMask::all(),
@@ -2934,7 +2945,8 @@ fn duckdb_v152_three_way_merge_passthrough_keepall_lww_combine_and_vortex_mixed_
         DuplicateKeyPolicy::Combine,
         Arc::clone(&sched),
     )?
-    .with_payload_combine_mode(PayloadCombineMode::LatestNonNull);
+    .with_payload_combine_mode(PayloadCombineMode::LatestNonNull)
+    .start();
     let (_, rows_lnn, _) = run_duckdb_merge(latest_non_null_merge, &mut ctx)?;
     let mut lnn_oracle: BTreeMap<i64, MergeTestRow> = BTreeMap::new();
     for run in &oracle_runs {
@@ -3017,7 +3029,7 @@ fn duckdb_v152_three_way_merge_passthrough_keepall_lww_combine_and_vortex_mixed_
 
     // Stream order: `0 = db0 (.duckdb)`, `1 = vx (.vortex)`, `2 = db1 (.duckdb)`, `3 = db2 (.duckdb)`
     let ord = SortOrder::ascending_sql();
-    let mixed_merge = Merge::<i64>::open_runs(
+    let mixed_merge = Merge::<i64>::builder(
         vec![
             db0.merge_run::<i64>("lsm_run", FieldId(0), ord)?.into(),
             (vx_run.plan_on(&sched)?, None),
@@ -3030,7 +3042,8 @@ fn duckdb_v152_three_way_merge_passthrough_keepall_lww_combine_and_vortex_mixed_
         DuplicateKeyPolicy::LastWriteWins,
         Arc::clone(&sched),
     )
-    .with_key_span_read_plans(vec![(1, vx_read_plan)]);
+    .with_key_span_read_plans(vec![(1, vx_read_plan)])
+    .start();
 
     let (pt_mixed, rows_mixed, stats_mixed) = run_duckdb_merge(mixed_merge, &mut ctx)?;
     // Both `.duckdb` (`source_idx` 0, 2, 3) AND `.vortex` (`source_idx` 1) must emit `PassthroughZone`!

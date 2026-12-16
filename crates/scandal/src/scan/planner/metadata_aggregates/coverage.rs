@@ -26,12 +26,9 @@ fn differential_whole_and_residual_across_representations() -> Result<(), &'stat
         let tree = RoaringTreemap::from_iter(points.iter().copied());
         let sets = [
             RowSet::from_ranges(points.iter().map(|&r| r..r + 1)),
-            RowSet::Bitmap {
-                base: 0,
-                mask: Mask::from_iter((0..count).map(selected)),
-            },
-            RowSet::Roaring(tree.into()),
-            RowSet::Indices(points.into()),
+            RowSet::from_mask(0, Mask::from_iter((0..count).map(selected))).unwrap(),
+            RowSet::from_roaring(tree).unwrap(),
+            RowSet::indexed(points.into()).unwrap(),
         ];
         for bounds in &partitions {
             let mut expected = Vec::new();
@@ -49,7 +46,7 @@ fn differential_whole_and_residual_across_representations() -> Result<(), &'stat
                     residual_rows.extend(zone.filter(|&r| selected(r)));
                 }
             }
-            let remaining = RowSet::from_indices(residual_rows);
+            let remaining = RowSet::from_indices(residual_rows).unwrap();
             for rows in &sets {
                 let coverage = ZoneAggregateCoverage::selected(bounds, count, rows)
                     .ok_or("valid partition rejected")?;
@@ -83,10 +80,11 @@ fn exact_noncontiguous_selection_crossing_32_bit_boundary() -> Result<(), &'stat
         ]
         .into(),
     );
-    let rows = RowSet::Bitmap {
-        base: mid - 3,
-        mask: Mask::from_iter([false, true, true, true, true, false, false, true]),
-    };
+    let rows = RowSet::from_mask(
+        mid - 3,
+        Mask::from_iter([false, true, true, true, true, false, false, true]),
+    )
+    .unwrap();
     let coverage =
         ZoneAggregateCoverage::selected(&bounds, mid + 5, &rows).ok_or("valid partition")?;
     assert!(coverage.has_eligible_zones());
@@ -118,19 +116,9 @@ fn rejects_invalid_domains_and_selections_before_aggregation() {
     let bounds = ZoneBounds::Ragged([0..3, 3..6].into());
     for invalid in [
         RowSet::from_range(0..7),
-        RowSet::Runs([0..3, 2..5].into()),
-        RowSet::Indices([0, 1, 1, 3, 4, 5].into()),
-        RowSet::Bitmap {
-            base: 5,
-            mask: Mask::from_iter([false, true]),
-        },
+        RowSet::from_mask(5, Mask::from_iter([false, true])).unwrap(),
     ] {
         assert!(ZoneAggregateCoverage::selected(&bounds, 6, &invalid).is_none());
     }
-    let high = ZoneBounds::Fixed {
-        rows_per_zone: u64::MAX,
-        row_count: u64::MAX,
-    };
-    let overflow = RowSet::Indices([u64::MAX].into());
-    assert!(ZoneAggregateCoverage::selected(&high, u64::MAX, &overflow).is_none());
+    assert!(RowSet::from_indices(vec![u64::MAX]).is_err());
 }

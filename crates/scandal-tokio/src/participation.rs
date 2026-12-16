@@ -16,13 +16,14 @@ use object_store::memory::InMemory;
 use scandal::budget::SegmentBudget;
 
 use crate::{ObjectStoreDriver, ScanArrayStream, SharedIoPump};
-use scandal::host::HostIoDriver;
+use scandal::host::{HostIoDriver, SyncArrayScanner};
 use scandal::io::{
     ByteRead, FetchPriority, IoIntent, IoLimits, IoRequest, IoScheduler, ObjectSpec, PhysicalRead,
     PhysicalReadResult, ReadHint, ReadTarget,
 };
 use scandal::operator::scan::{Scan, ScanOrder};
 use scandal::plan::RowIdLeaf;
+use vortex_array::stream::ArrayStream;
 
 #[tokio::test]
 async fn host_batch_target_cannot_join_distinct_ordered_segments() -> vortex_error::VortexResult<()>
@@ -39,7 +40,7 @@ async fn host_batch_target_cannot_join_distinct_ordered_segments() -> vortex_err
         Arc::clone(scan.scheduler()),
         Arc::new(StalledFirstRead::default()),
     );
-    let mut stream = ScanArrayStream::new(scan, pump, dtype).with_target_batch_rows(1024);
+    let mut stream = ScanArrayStream::try_new(scan, pump)?.with_target_batch_rows(1024);
     let mut sizes = Vec::new();
     while let Some(array) = stream.next().await {
         sizes.push(array?.len());
@@ -95,7 +96,8 @@ async fn clean_stream_completion_releases_announcements_while_scan_and_lease_sur
         .expect("valid scan"),
     );
     let _future = scan.acquire_lease();
-    let mut stream = ScanArrayStream::new(Arc::clone(&scan), Arc::clone(&pump), DType::Null);
+    let mut stream =
+        ScanArrayStream::try_new(Arc::clone(&scan), Arc::clone(&pump)).expect("matching pump");
     let first = ReadTarget::new(object, ByteRead::range(0, 64));
     scan.announce_reads([IoRequest::new(first, IoIntent::Hint(ReadHint::Announce))]);
     let scope = scheduler.scope();
@@ -187,7 +189,8 @@ fn last_unstarted_consumer_releases_scan_announcements_without_a_pump() {
 
     drop(announce_scope);
     let future = scan.acquire_lease();
-    let first = ScanArrayStream::new(Arc::clone(&scan), Arc::clone(&pump), DType::Null);
+    let first =
+        ScanArrayStream::try_new(Arc::clone(&scan), Arc::clone(&pump)).expect("matching pump");
     assert_eq!(pump.active_partitions(), 1);
     pump.kick();
     assert!(pump.is_background_active());
@@ -207,4 +210,48 @@ fn last_unstarted_consumer_releases_scan_announcements_without_a_pump() {
         );
         std::thread::yield_now();
     }
+}
+
+#[tokio::test]
+async fn rejected_hosts_leave_the_scan_available_to_the_right_pump()
+-> vortex_error::VortexResult<()> {
+    let plan = RowIdLeaf::new(0, 3).into_plan();
+    let dtype = plan.dtype().clone();
+    let request =
+        scandal::operator::scan::ScanRequest::new(None, scandal::plan::Emit::project_all(&dtype));
+    let scan = Arc::new(Scan::open(plan, request, ScanOrder::Unordered)?);
+    let driver = Arc::new(ObjectStoreDriver::new(Arc::new(InMemory::new()), None));
+    assert!(
+        SyncArrayScanner::try_new(
+            Arc::clone(&scan),
+            1,
+            Arc::<ObjectStoreDriver>::clone(&driver)
+        )
+        .is_err()
+    );
+    let wrong = SharedIoPump::new(
+        Arc::new(IoScheduler::new(IoLimits::default(), None)),
+        Arc::<ObjectStoreDriver>::clone(&driver),
+    );
+    assert!(ScanArrayStream::try_new(Arc::clone(&scan), Arc::clone(&wrong)).is_err());
+    let closed = SharedIoPump::new(
+        Arc::clone(scan.scheduler()),
+        Arc::<ObjectStoreDriver>::clone(&driver),
+    );
+    closed.shutdown();
+    assert!(ScanArrayStream::try_new(Arc::clone(&scan), Arc::clone(&closed)).is_err());
+    let pump = SharedIoPump::new(Arc::clone(scan.scheduler()), driver);
+    // Even an unpolled invalid aggregate future must not reserve a consumer.
+    drop(pump.drive_aggregate(Arc::clone(&scan)));
+    assert!(pump.drive_aggregate(Arc::clone(&scan)).await.is_err());
+    assert!(!scan.is_cancelled());
+    let lease = scan.acquire_lease();
+    assert!(ScanArrayStream::from_lease(scan.acquire_lease(), Arc::clone(&wrong)).is_err());
+    assert!(ScanArrayStream::from_lease(scan.acquire_lease(), Arc::clone(&closed)).is_err());
+    assert_eq!(closed.active_partitions(), 0);
+    assert_eq!(wrong.active_partitions(), 0);
+    let mut stream = ScanArrayStream::from_lease(lease, pump)?;
+    assert_eq!(stream.dtype(), &dtype);
+    assert_eq!(stream.next().await.expect("batch")?.len(), 3);
+    Ok(())
 }

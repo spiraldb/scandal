@@ -363,7 +363,7 @@ impl SkippedPageDecoder {
             locations.filter(|l| PageRangePlanner::offset_index_is_sound(l, &chunk_range, rg_rows));
         let reader = Arc::new(SparseChunkReader::from_slices(file_len, slices)?);
 
-        if matches!(rows, RowSet::Bitmap { .. })
+        if rows.is_bitmap()
             && let Some(locs) = sound_locs
         {
             let win_len = window_range.end.saturating_sub(window_range.start);

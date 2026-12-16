@@ -70,7 +70,7 @@ fn drain(scan: &Scan, mut worker: ScanWorker, retire_at: Option<usize>) -> Vorte
     for _ in 0..100 {
         match worker.step()? {
             ScanWorkerProgress::Compute(work) => {
-                worker.complete(work.execute()?)?;
+                worker.complete(work.execute())?;
                 continue;
             }
             ScanWorkerProgress::Batch(batch) => {
@@ -150,7 +150,7 @@ fn ordered_handoff(mode: ScanOrder, limit: Option<usize>, replace_peer: bool) ->
     for _ in 0..16 {
         match peer.step()? {
             ScanWorkerProgress::Compute(work) => {
-                peer.complete(work.execute()?)?;
+                peer.complete(work.execute())?;
                 continue;
             }
             ScanWorkerProgress::Yield => {}
@@ -178,7 +178,7 @@ fn ordered_handoff(mode: ScanOrder, limit: Option<usize>, replace_peer: bool) ->
     for _ in 0..8 {
         match replacement.step()? {
             ScanWorkerProgress::Compute(work) => {
-                replacement.complete(work.execute()?)?;
+                replacement.complete(work.execute())?;
                 continue;
             }
             ScanWorkerProgress::Yield => continue,
@@ -488,7 +488,7 @@ fn first_completion_can_publish_while_later_opens_stall() -> VortexResult<()> {
             for _ in 0..12 {
                 match first.step()? {
                     ScanWorkerProgress::Compute(work) => {
-                        first.complete(work.execute()?)?;
+                        first.complete(work.execute())?;
                         continue;
                     }
                     ScanWorkerProgress::Batch(batch) => {

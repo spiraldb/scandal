@@ -1,0 +1,418 @@
+use super::super::{
+    ComputeSnapshot, LiveInputs, MorselExecution, PlanPath, cache_remaining_filter_cols,
+    decode_plan_at_plan_path, eval_conjunct_mask, subset_positional_mask,
+};
+use crate::plan::{FieldId, FieldMask, ReadBuffers, RowSet};
+use crate::scan::planner::Selection;
+use crate::scan::planner::evaluation::{
+    BoundFilterField, BoundFilterInputs, EvaluationScope, FilterRoot, ReadExtent,
+};
+use crate::scan::planner::fields::FieldDemand;
+use vortex_array::arrays::BoolArray;
+use vortex_array::arrays::bool::BoolArrayExt;
+use vortex_array::validity::Validity;
+use vortex_array::{ArrayRef, ExecutionCtx};
+use vortex_error::VortexResult;
+use vortex_mask::Mask;
+
+impl BoundFilterInputs {
+    pub(super) fn evaluate(
+        self,
+        execution: &mut MorselExecution,
+        snapshot: &ComputeSnapshot,
+        c_idx: usize,
+        active_rows: &mut RowSet,
+        buffers: &ReadBuffers,
+        exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<bool> {
+        let count = self.eval_rows.len();
+        snapshot.run_filter(
+            c_idx,
+            active_rows,
+            count,
+            count == execution.incoming_rows,
+            |active_rows| match self.scope {
+                EvaluationScope::FullSpan(len) => self.evaluate_full_span(
+                    execution,
+                    snapshot,
+                    c_idx,
+                    active_rows,
+                    buffers,
+                    exec_ctx,
+                    len,
+                ),
+                _ => self.evaluate_selected(
+                    execution,
+                    snapshot,
+                    c_idx,
+                    active_rows,
+                    buffers,
+                    exec_ctx,
+                ),
+            },
+        )
+    }
+    #[expect(clippy::too_many_arguments)]
+    fn evaluate_full_span(
+        self,
+        execution: &mut MorselExecution,
+        snapshot: &ComputeSnapshot,
+        c_idx: usize,
+        active_rows: &mut RowSet,
+        buffers: &ReadBuffers,
+        exec_ctx: &mut ExecutionCtx,
+        morsel_rows: u64,
+    ) -> VortexResult<bool> {
+        let program = snapshot.bindings.program.as_ref();
+        let decode_cols = &FieldDemand::payload(program, &execution.morsel);
+        let is_struct_root = matches!(self.root, FilterRoot::Struct(_));
+        let filter_fields = self.fields;
+        let conjunct = &program.conjuncts[c_idx];
+        let static_values = snapshot
+            .generation(c_idx)
+            .is_none()
+            .then_some(&snapshot.bindings.dictionaries.values);
+
+        let morsel_len = usize::try_from(morsel_rows).unwrap_or(0);
+        let full_rows = RowSet::from_range(0..morsel_rows);
+        let mut eval_cols: Vec<(FieldId, ArrayRef)> = Vec::with_capacity(filter_fields.len());
+
+        for BoundFilterField {
+            id,
+            plan: child,
+            masks: child_masks,
+            ..
+        } in filter_fields
+        {
+            let slot = program.slot_for_field_id(id);
+            if let Some(full_arr) = execution.decode_cache.col_cache.get_full(slot, morsel_rows) {
+                eval_cols.push((id, full_arr));
+                continue;
+            }
+            let is_full_child = child_masks.iter().any(FieldMask::matches_all);
+            let full_arr = decode_plan_at_plan_path(
+                execution,
+                snapshot,
+                &child,
+                &full_rows,
+                buffers,
+                &child_masks,
+                &PlanPath::root_field(id.0),
+                None,
+                false,
+                exec_ctx,
+            )?;
+            if is_full_child {
+                let live = LiveInputs::new(
+                    program,
+                    decode_cols,
+                    snapshot.residuals(&execution.satisfaction_by_slot),
+                    Some(c_idx),
+                    &execution.morsel.plan,
+                );
+                if live.field(id) {
+                    execution.decode_cache.col_cache.insert_full(
+                        slot,
+                        morsel_rows,
+                        full_arr.clone(),
+                    );
+                }
+            }
+            eval_cols.push((id, full_arr));
+        }
+
+        let full_eval_mask = eval_conjunct_mask(
+            conjunct,
+            static_values,
+            &eval_cols,
+            morsel_len,
+            execution.morsel.plan.dtype(),
+            None,
+            is_struct_root,
+            exec_ctx,
+        )?;
+        snapshot.observe_exact(
+            execution,
+            c_idx,
+            morsel_rows,
+            full_eval_mask.true_count() as u64,
+        );
+        if matches!(full_eval_mask, Mask::AllTrue(_) | Mask::AllFalse(_)) {
+            return Ok(matches!(full_eval_mask, Mask::AllTrue(_)));
+        }
+        let active_mask = active_rows
+            .slice_to_mask(0..morsel_rows)
+            .unwrap_or_else(|| Mask::new_false(morsel_len));
+
+        let combined = &full_eval_mask.to_bit_buffer() & &active_mask.to_bit_buffer();
+        let surv = combined.true_count();
+        let active_len = usize::try_from(active_rows.len()).unwrap_or(1).max(1);
+        if surv == 0 {
+            return Ok(false);
+        }
+        if surv < active_len {
+            let prev_rows = active_rows.clone();
+            *active_rows = RowSet::from_mask(0, Mask::from_buffer(combined))?;
+            if !execution.decode_cache.col_cache.is_empty() {
+                let live = LiveInputs::new(
+                    program,
+                    decode_cols,
+                    snapshot.residuals(&execution.satisfaction_by_slot),
+                    Some(c_idx),
+                    &execution.morsel.plan,
+                );
+                if execution
+                    .decode_cache
+                    .col_cache
+                    .has_live_narrowed(|slot| live.slot(slot))
+                {
+                    let rel_mask = subset_positional_mask(&prev_rows, active_rows);
+                    execution.decode_cache.col_cache.narrow_rows_live(
+                        &prev_rows,
+                        active_rows,
+                        &rel_mask,
+                        |slot| live.slot(slot),
+                    );
+                } else {
+                    execution
+                        .decode_cache
+                        .col_cache
+                        .retain_live(|slot| live.slot(slot));
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    fn evaluate_selected(
+        self,
+        execution: &mut MorselExecution,
+        snapshot: &ComputeSnapshot,
+        c_idx: usize,
+        active_rows: &mut RowSet,
+        buffers: &ReadBuffers,
+        exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<bool> {
+        let is_partial = self.is_partial();
+        let root_validity_plan = self.root.validity();
+        let eval_rows = &self.eval_rows;
+        let program = snapshot.bindings.program.as_ref();
+        let decode_cols = &FieldDemand::payload(program, &execution.morsel);
+        let is_struct_root = matches!(self.root, FilterRoot::Struct(_));
+        let filter_fields = self.fields;
+        let conjunct = &program.conjuncts[c_idx];
+        let static_values = snapshot
+            .generation(c_idx)
+            .is_none()
+            .then_some(&snapshot.bindings.dictionaries.values);
+
+        let eval_pos_mask = if is_partial {
+            Some(subset_positional_mask(active_rows, eval_rows))
+        } else {
+            None
+        };
+
+        let mut eval_cols: Vec<(FieldId, ArrayRef)> = Vec::with_capacity(filter_fields.len());
+        let mut full_decoded_cols: Vec<(FieldId, ArrayRef)> = Vec::new();
+
+        for BoundFilterField {
+            id,
+            plan: child,
+            masks: child_masks,
+            read_extent,
+        } in filter_fields
+        {
+            let is_full_child = child_masks.iter().any(FieldMask::matches_all);
+            let slot = program.slot_for_field_id(id);
+            let field_plan_path = PlanPath::root_field(id.0);
+            if let Some(full_arr) = execution
+                .decode_cache
+                .col_cache
+                .get_or_materialize(slot, active_rows)?
+            {
+                let sub_arr = match &eval_pos_mask {
+                    Some(pm) => full_arr.filter(pm.clone())?,
+                    None => full_arr.clone(),
+                };
+                full_decoded_cols.push((id, full_arr));
+                eval_cols.push((id, sub_arr));
+            } else if read_extent == ReadExtent::Live {
+                let full_arr = decode_plan_at_plan_path(
+                    execution,
+                    snapshot,
+                    &child,
+                    active_rows,
+                    buffers,
+                    &child_masks,
+                    &field_plan_path,
+                    None,
+                    false,
+                    exec_ctx,
+                )?;
+                let sub_arr = match &eval_pos_mask {
+                    Some(pm) => full_arr.filter(pm.clone())?,
+                    None => full_arr.clone(),
+                };
+                if is_full_child {
+                    full_decoded_cols.push((id, full_arr));
+                }
+                eval_cols.push((id, sub_arr));
+            } else {
+                let sub_arr = if let Some(cached_sub) = execution
+                    .decode_cache
+                    .col_cache
+                    .get_or_materialize(slot, eval_rows)?
+                {
+                    cached_sub
+                } else {
+                    decode_plan_at_plan_path(
+                        execution,
+                        snapshot,
+                        &child,
+                        eval_rows,
+                        buffers,
+                        &child_masks,
+                        &field_plan_path,
+                        None,
+                        false,
+                        exec_ctx,
+                    )?
+                };
+                eval_cols.push((id, sub_arr));
+            }
+        }
+
+        let root_validity = match root_validity_plan {
+            Some(vp) => {
+                let val_arr = decode_plan_at_plan_path(
+                    execution,
+                    snapshot,
+                    vp,
+                    eval_rows,
+                    buffers,
+                    &[FieldMask::All],
+                    &PlanPath::root_validity(),
+                    None,
+                    false,
+                    exec_ctx,
+                )?;
+                let bool_arr = val_arr.execute::<BoolArray>(exec_ctx)?;
+                Some(Validity::from(bool_arr.to_bit_buffer()))
+            }
+            None => None,
+        };
+
+        let eval_len = usize::try_from(eval_rows.len()).unwrap_or(0);
+        let eval_mask = eval_conjunct_mask(
+            conjunct,
+            static_values,
+            &eval_cols,
+            eval_len,
+            execution.morsel.plan.dtype(),
+            root_validity,
+            is_struct_root,
+            exec_ctx,
+        )?;
+        let surv_eval_count = eval_mask.true_count();
+        snapshot.observe_exact(execution, c_idx, eval_rows.len(), surv_eval_count as u64);
+
+        if !is_partial {
+            if surv_eval_count == 0 {
+                return Ok(false);
+            }
+            if surv_eval_count < eval_len {
+                let prev_rows = active_rows.clone();
+                *active_rows = prev_rows.intersect_by_rank(&eval_mask);
+                if !execution.decode_cache.col_cache.is_empty() {
+                    let live = LiveInputs::new(
+                        program,
+                        decode_cols,
+                        snapshot.residuals(&execution.satisfaction_by_slot),
+                        Some(c_idx),
+                        &execution.morsel.plan,
+                    );
+                    execution.decode_cache.col_cache.narrow_rows_live(
+                        &prev_rows,
+                        active_rows,
+                        &eval_mask,
+                        |slot| live.slot(slot),
+                    );
+                }
+                cache_remaining_filter_cols(
+                    execution,
+                    snapshot,
+                    program,
+                    decode_cols,
+                    c_idx,
+                    &prev_rows,
+                    active_rows,
+                    full_decoded_cols,
+                    Some(&eval_mask),
+                );
+            } else {
+                cache_remaining_filter_cols(
+                    execution,
+                    snapshot,
+                    program,
+                    decode_cols,
+                    c_idx,
+                    active_rows,
+                    active_rows,
+                    full_decoded_cols,
+                    None,
+                );
+            }
+            Ok(true)
+        } else if surv_eval_count < eval_len {
+            let surv_eval_rows = eval_rows.intersect_by_rank(&eval_mask);
+            let new_active = Selection::survivors(active_rows, eval_rows, &surv_eval_rows);
+            if new_active.is_empty() {
+                return Ok(false);
+            }
+            let keep_mask = subset_positional_mask(active_rows, &new_active);
+            if !execution.decode_cache.col_cache.is_empty() {
+                let live = LiveInputs::new(
+                    program,
+                    decode_cols,
+                    snapshot.residuals(&execution.satisfaction_by_slot),
+                    Some(c_idx),
+                    &execution.morsel.plan,
+                );
+                execution.decode_cache.col_cache.narrow_rows_live(
+                    active_rows,
+                    &new_active,
+                    &keep_mask,
+                    |slot| live.slot(slot),
+                );
+            }
+            if !full_decoded_cols.is_empty() {
+                cache_remaining_filter_cols(
+                    execution,
+                    snapshot,
+                    program,
+                    decode_cols,
+                    c_idx,
+                    active_rows,
+                    &new_active,
+                    full_decoded_cols,
+                    Some(&keep_mask),
+                );
+            }
+            *active_rows = new_active;
+            Ok(true)
+        } else {
+            cache_remaining_filter_cols(
+                execution,
+                snapshot,
+                program,
+                decode_cols,
+                c_idx,
+                active_rows,
+                active_rows,
+                full_decoded_cols,
+                None,
+            );
+            Ok(true)
+        }
+    }
+}

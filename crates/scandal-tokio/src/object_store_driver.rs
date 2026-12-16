@@ -72,7 +72,9 @@ impl fmt::Debug for ObjectStoreDriver {
 }
 
 impl ObjectStoreDriver {
-    /// Creates an `ObjectStoreDriver` over `store` (`runtime` is optional and used only by `drive_sync`).
+    /// Creates an object store driver. Async reads need no stored runtime.
+    /// To drive a synchronous scanner, supply a live multi-threaded runtime
+    /// and poll the scanner from a thread outside a Tokio runtime.
     #[must_use]
     pub fn new(store: Arc<dyn ObjectStore>, runtime: Option<TokioHandle>) -> Self {
         Self {
@@ -351,6 +353,13 @@ impl HostIoDriver for ObjectStoreDriver {
         scheduler: Option<&'a IoScheduler>,
     ) -> BoxFuture<'a, SharedVortexResult<PhysicalReadResult>> {
         Box::pin(self.fetch_result(pr, scheduler))
+    }
+
+    fn supports_blocking(&self) -> bool {
+        self.runtime.as_ref().is_some_and(|handle| {
+            handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+                && TokioHandle::try_current().is_err()
+        })
     }
 
     fn drive_sync(&self, scheduler: &IoScheduler, max_batch: usize) -> usize {

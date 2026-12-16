@@ -20,10 +20,10 @@ fn sparse_children_seek_into_a_billion_zones() -> Result<(), &'static str> {
 
     let window = ZoneWindow::new(&bounds, &proof, origin, &(origin + 1..u64::MAX))
         .ok_or("child outside partition")?;
-    let mut sparse = RowSet::Indices([0, 50_000_000, 999_999_998].into());
+    let mut sparse = RowSet::indexed([0, 50_000_000, 999_999_998].into()).unwrap();
     assert_eq!(window.prune(&mut sparse, 0), 3);
     assert!(sparse.is_empty());
-    let mut runs = RowSet::Runs([2..999_999_990, 999_999_995..999_999_999].into());
+    let mut runs = RowSet::from_ranges([2..999_999_990, 999_999_995..999_999_999]);
     assert_eq!(window.prune(&mut runs, 0), 999_999_992);
     assert!(runs.is_empty());
     Ok(())
@@ -89,12 +89,9 @@ fn fragmented_selections_match_physical_rows_across_generations() -> Result<(), 
             let tree = RoaringTreemap::from_iter(points.iter().copied());
             let mut sets = [
                 RowSet::from_ranges(points.iter().map(|&r| r..r + 1)),
-                RowSet::Bitmap {
-                    base: 0,
-                    mask: Mask::from_iter((0..len).map(selected)),
-                },
-                RowSet::Roaring(tree.into()),
-                RowSet::Indices(points.clone().into()),
+                RowSet::from_mask(0, Mask::from_iter((0..len).map(selected))).unwrap(),
+                RowSet::from_roaring(tree).unwrap(),
+                RowSet::indexed(points.clone().into()).unwrap(),
             ];
             for step in [3, 2, 1] {
                 let proof = Mask::from_iter((0..bounds.len()).map(|z| z % step == 0));
@@ -118,7 +115,7 @@ fn fragmented_selections_match_physical_rows_across_generations() -> Result<(), 
                     }
                     credit += u64::from(hit && child.contains(&zone.start));
                 }
-                let expected = RowSet::from_indices(residual.clone());
+                let expected = RowSet::from_indices(residual.clone()).unwrap();
                 for rows in &mut sets {
                     assert_eq!(window.prune(rows, 0), credit);
                     assert_eq!(*rows, expected);

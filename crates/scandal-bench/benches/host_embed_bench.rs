@@ -527,7 +527,7 @@ async fn bench_host_shape_nvme(
                             loop {
                                 match w.step()? {
                                     ScanWorkerProgress::Compute(work) => {
-                                        w.complete(work.execute()?)?;
+                                        w.complete(work.execute())?;
                                         continue;
                                     }
                                     ScanWorkerProgress::Batch(arr) => {
@@ -571,7 +571,7 @@ async fn bench_host_shape_nvme(
                     let scan_p = Arc::clone(&scan);
                     let drv_p: Arc<dyn HostIoDriver> = Arc::clone(&driver) as _;
                     join_handles.push(tokio::spawn(async move {
-                        let mut stream = RecordBatchStream::new(scan_p, 1, drv_p);
+                        let mut stream = RecordBatchStream::try_new(scan_p, 1, drv_p)?;
                         let mut count = 0usize;
                         while let Some(item) = stream.next().await {
                             let rb = item?;
@@ -594,7 +594,7 @@ async fn bench_host_shape_nvme(
                     let drv_p: Arc<dyn HostIoDriver> = Arc::clone(&driver) as _;
                     hs.push(tokio::task::spawn_blocking(
                         move || -> vortex::error::VortexResult<usize> {
-                            let mut scanner = SyncPullScanner::new(scan_p, 1, drv_p);
+                            let mut scanner = SyncPullScanner::try_new(scan_p, 1, drv_p)?;
                             let mut count = 0usize;
                             while let Some(rb) = scanner.next_batch()? {
                                 count += rb.num_rows();
@@ -972,7 +972,7 @@ async fn bench_dynamic_filter_case(
         let pump = SharedIoPump::new(Arc::clone(&scheduler), host_drv);
         let mut tasks = tokio::task::JoinSet::new();
         for _ in 0..WORKERS {
-            let mut stream = PartitionStream::new(Arc::clone(&scan), Arc::clone(&pump));
+            let mut stream = PartitionStream::try_new(Arc::clone(&scan), Arc::clone(&pump))?;
             let bounds = Arc::clone(&dyn_handle);
             let keys = Arc::clone(&spec.build_set);
             tasks.spawn(async move {
@@ -1231,7 +1231,7 @@ async fn bench_row_limit_case(
         let mut total_rows = 0usize;
         if is_cloud {
             let mut stream =
-                RecordBatchStream::new(Arc::clone(&scan), num_parts, Arc::clone(&host_drv));
+                RecordBatchStream::try_new(Arc::clone(&scan), num_parts, Arc::clone(&host_drv))?;
             while let Some(item) = stream.next().await {
                 total_rows += item?.num_rows();
             }
@@ -1241,7 +1241,7 @@ async fn bench_row_limit_case(
                 let scan_p = Arc::clone(&scan);
                 let drv_p = Arc::clone(&host_drv);
                 jhs.push(tokio::spawn(async move {
-                    let mut stream = RecordBatchStream::new(scan_p, 1, drv_p);
+                    let mut stream = RecordBatchStream::try_new(scan_p, 1, drv_p)?;
                     let mut n = 0usize;
                     while let Some(item) = stream.next().await {
                         n += item?.num_rows();

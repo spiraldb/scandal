@@ -207,7 +207,7 @@ fn listview_lowering_preserves_out_of_order_overlapping_and_nullable_views() -> 
         loop {
             match worker.step()? {
                 ScanWorkerProgress::Compute(work) => {
-                    worker.complete(work.execute()?)?;
+                    worker.complete(work.execute())?;
                     continue;
                 }
                 ScanWorkerProgress::Batch(b) => batches.push(b),
@@ -226,7 +226,7 @@ fn listview_lowering_preserves_out_of_order_overlapping_and_nullable_views() -> 
             .push(Field::ElementType)
             .push(Field::from("x")),
     );
-    let sparse_rows = RowSet::from_indices(vec![0, 2, 3, 4]);
+    let sparse_rows = RowSet::from_indices(vec![0, 2, 3, 4])?;
     let out_arr = scan_views(
         ScanRequest::project_masks(&list_dtype, None, &[mask_x])?,
         WindowSelection::Restricted(scandal::RowRestriction::Include(sparse_rows)),
@@ -377,7 +377,7 @@ fn listview_s3_batches_metadata_and_speculatively_prefetches_elements_in_one_wav
         loop {
             match worker.step()? {
                 ScanWorkerProgress::Compute(work) => {
-                    worker.complete(work.execute()?)?;
+                    worker.complete(work.execute())?;
                     continue;
                 }
                 ScanWorkerProgress::Batch(b) => total_rows += b.len(),

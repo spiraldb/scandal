@@ -3,34 +3,37 @@
 
 use std::sync::Arc;
 
-use super::RowSet;
+use super::{RowSet, RowSetRepr};
+use vortex_error::{VortexResult, vortex_bail};
 
 impl RowSet {
     /// The rows of `self`, each `by` rows later.
-    #[must_use]
-    pub fn shifted_forward(&self, by: u64) -> Self {
+    /// Reject the entire translation if any selected row would reach or
+    /// exceed `u64::MAX`. Trailing zero bits carry no row coordinates.
+    pub fn shifted_forward(&self, by: u64) -> VortexResult<Self> {
         if by == 0 {
-            return self.clone();
+            return Ok(self.clone());
         }
-        match self {
-            Self::Empty => Self::Empty,
-            Self::Range(r) => {
-                Self::from_range(r.start.saturating_add(by)..r.end.saturating_add(by))
-            }
-            Self::Bitmap { base, mask } => Self::Bitmap {
-                base: base.saturating_add(by),
-                mask: mask.clone(),
-            },
-            Self::Indices(rows) => {
-                Self::Indices(rows.iter().map(|row| row.saturating_add(by)).collect())
-            }
-            Self::Runs(_) | Self::Roaring(_) => Self::from_sorted_disjoint_runs(
+        if self
+            .bounds()
+            .is_some_and(|bounds| bounds.end.checked_add(by).is_none())
+        {
+            vortex_bail!("row selection shifted by {by} exceeds the representable row domain");
+        }
+        Ok(match self.repr() {
+            RowSetRepr::Empty => Self::empty(),
+            RowSetRepr::Range(r) => Self::from_range(r.start + by..r.end + by),
+            RowSetRepr::Bitmap { base, mask } => return Self::from_mask(base + by, mask.clone()),
+            RowSetRepr::Indices(rows) => Self(RowSetRepr::Indices(
+                rows.iter().map(|row| row + by).collect(),
+            )),
+            RowSetRepr::Runs(_) | RowSetRepr::Roaring(_) => Self::from_normalized_runs(
                 self.to_runs_vec()
                     .into_iter()
-                    .map(|r| r.start.saturating_add(by)..r.end.saturating_add(by))
+                    .map(|r| r.start + by..r.end + by)
                     .collect(),
             ),
-        }
+        })
     }
 
     /// The rows of `self` from row `by` on, each `by` rows earlier, so row `by` becomes row 0.
@@ -41,29 +44,29 @@ impl RowSet {
             return self.clone();
         }
         let kept = match self.bounds() {
-            None => return Self::Empty,
-            Some(bounds) if bounds.end <= by => return Self::Empty,
+            None => return Self::empty(),
+            Some(bounds) if bounds.end <= by => return Self::empty(),
             Some(bounds) if bounds.start < by => self.intersect(&Self::from_range(by..bounds.end)),
             Some(_) => self.clone(),
         };
-        match kept {
-            Self::Empty => Self::Empty,
-            Self::Range(r) => Self::from_range(r.start - by..r.end - by),
-            Self::Bitmap { base, mask } if base >= by => Self::Bitmap {
+        match kept.0 {
+            RowSetRepr::Empty => Self::empty(),
+            RowSetRepr::Range(r) => Self::from_range(r.start - by..r.end - by),
+            RowSetRepr::Bitmap { base, mask } if base >= by => Self(RowSetRepr::Bitmap {
                 base: base - by,
                 mask,
-            },
+            }),
             // The first set bit may lie after the offset even when the
             // backing mask starts earlier. Trim padding without expanding runs.
-            Self::Bitmap { base, mask } => {
+            RowSetRepr::Bitmap { base, mask } => {
                 let offset = usize::try_from(by - base).unwrap_or(mask.len());
-                Self::from_mask(0, mask.slice(offset..))
+                Self::bounded_mask(0, mask.slice(offset..))
             }
-            Self::Indices(rows) => {
-                Self::Indices(rows.iter().map(|row| row - by).collect::<Arc<_>>())
-            }
-            other => Self::from_sorted_disjoint_runs(
-                other
+            RowSetRepr::Indices(rows) => Self(RowSetRepr::Indices(
+                rows.iter().map(|row| row - by).collect::<Arc<_>>(),
+            )),
+            other => Self::from_normalized_runs(
+                Self(other)
                     .to_runs_vec()
                     .into_iter()
                     .map(|r| r.start - by..r.end - by)
@@ -97,20 +100,17 @@ mod tests {
         }
         let mut out = vec![
             RowSet::from_ranges(rows.iter().map(|&r| r..r + 1)),
-            RowSet::Bitmap {
-                base: 0,
-                mask: Mask::from_buffer(bits.freeze()),
-            },
-            RowSet::Roaring(roaring.into()),
-            RowSet::from_sorted_unique_indices(rows.clone()),
+            RowSet::from_mask(0, Mask::from_buffer(bits.freeze())).unwrap(),
+            RowSet::from_roaring(roaring).unwrap(),
+            RowSet::from_indices(rows.clone()).unwrap(),
         ];
         if !rows.is_empty() {
-            out.push(RowSet::Indices(rows.into()));
+            out.push(RowSet::indexed(rows.into()).unwrap());
         }
         if let (Some(&lo), Some(&hi)) = (oracle.first(), oracle.last())
             && hi - lo + 1 == u64::try_from(oracle.len()).unwrap_or(0)
         {
-            out.push(RowSet::Range(lo..hi + 1));
+            out.push(RowSet::from_range(lo..hi + 1));
         }
         out
     }
@@ -151,7 +151,11 @@ mod tests {
                 for set in variants(&oracle) {
                     for by in edges.into_iter().chain([random % (2 * UNIVERSE)]) {
                         let forward: Vec<u64> = oracle.iter().map(|&r| r + by).collect();
-                        assert_eq!(rows(&set.shifted_forward(by)), forward, "{set:?} + {by}");
+                        assert_eq!(
+                            rows(&set.shifted_forward(by).unwrap()),
+                            forward,
+                            "{set:?} + {by}"
+                        );
                         let back: Vec<u64> = oracle.range(by..).map(|&r| r - by).collect();
                         let shifted = set.shifted_back(by);
                         assert_eq!(rows(&shifted), back, "{set:?} - {by}");
@@ -165,7 +169,44 @@ mod tests {
     fn shifting_back_undoes_shifting_forward() {
         let oracle = sample(500, 42);
         for set in variants(&oracle) {
-            assert_eq!(set.shifted_forward(4_096).shifted_back(4_096), set);
+            assert_eq!(set.shifted_forward(4_096).unwrap().shifted_back(4_096), set);
         }
+    }
+
+    #[test]
+    fn exclusive_end_is_checked_across_representations() {
+        let max = u64::MAX;
+        for oracle in [BTreeSet::from([0, 100]), BTreeSet::from([99, 100])] {
+            for rows in variants(&oracle) {
+                let by = max - 101;
+                let translated = rows.shifted_forward(by).unwrap();
+                assert_eq!(translated.bounds().unwrap().end, max);
+                assert!(translated.contains(max - 1));
+                assert_eq!(translated.shifted_back(by), rows);
+                assert!(rows.shifted_forward(by + 1).is_err());
+                assert!(rows.shifted_forward(max).is_err());
+            }
+        }
+        assert_eq!(
+            RowSet::empty().shifted_forward(max).unwrap(),
+            RowSet::empty()
+        );
+    }
+
+    #[test]
+    fn constructors_reject_unrepresentable_rows_and_trim_only_padding() {
+        let max = u64::MAX;
+        assert!(RowSet::from_indices(vec![max, 1]).is_err());
+        assert!(RowSet::indexed([1, 1].into()).is_err());
+        assert!(RowSet::indexed([2, 1].into()).is_err());
+        assert!(RowSet::from_roaring([0, max].into_iter().collect()).is_err());
+        assert!(RowSet::from_mask(max, Mask::from_iter([true])).is_err());
+        let mask = Mask::from_iter([true, false, true, false]);
+        assert!(RowSet::from_mask(max - 2, mask.clone()).is_err());
+        let padded = RowSet::from_mask(max - 3, mask).unwrap();
+        assert_eq!(padded.to_runs_vec(), [max - 3..max - 2, max - 1..max]);
+        let last = RowSet::from_indices(vec![max - 1]).unwrap();
+        assert_eq!(last.bounds(), Some(max - 1..max));
+        assert_eq!(padded.intersect(&last), last);
     }
 }

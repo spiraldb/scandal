@@ -193,7 +193,7 @@ fn incomplete_bounds_cannot_prune_the_first_match() -> VortexResult<()> {
                 RandomProbeProgress::Compute(work) => {
                     let result = thread::spawn(move || work.execute())
                         .join()
-                        .unwrap_or_else(|e| std::panic::resume_unwind(e))?;
+                        .unwrap_or_else(|e| std::panic::resume_unwind(e));
                     probe.complete(result)?;
                 }
                 RandomProbeProgress::Batch(batch) => break batch,
@@ -232,7 +232,7 @@ fn synchronous_prerequisites_advance_once_per_turn_without_rescanning_files() ->
         assert!(after - polls <= 1, "a turn polled unrelated format tasks");
         match progress {
             RandomProbeProgress::Compute(work) => {
-                probe.complete(work.execute()?)?;
+                probe.complete(work.execute())?;
                 assert_eq!(routes.0.load(Ordering::Relaxed), after);
             }
             RandomProbeProgress::Batch(batch) => {

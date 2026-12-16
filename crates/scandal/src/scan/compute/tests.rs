@@ -31,7 +31,8 @@ fn sparse_selection_rebases_bitmap_and_runs_after_skipped_partition() -> VortexR
     let bitmap = RowSet::from_mask(
         0,
         Mask::from_iter((0..128).map(|i| (100..103).contains(&i))),
-    );
+    )
+    .unwrap();
     let runs = RowSet::from_ranges(vec![100..102, 105..107]);
     for (rows, expected) in [
         (bitmap, std::iter::once(0..3).collect()),

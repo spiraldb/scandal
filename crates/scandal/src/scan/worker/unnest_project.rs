@@ -30,7 +30,7 @@ impl ScanWorker {
         if !missing.is_empty() {
             return self.submit_io(
                 execution,
-                MorselResumePoint::UnnestElemFilter {
+                MorselContinuation::UnnestElemFilter {
                     target,
                     offsets_plan,
                     rem_offsets,
@@ -56,7 +56,7 @@ impl ScanWorker {
                     execution,
                     &carried,
                     uncached,
-                    MorselResumePoint::UnnestElemFilter {
+                    MorselContinuation::UnnestElemFilter {
                         target,
                         offsets_plan,
                         rem_offsets,
@@ -163,7 +163,7 @@ impl ScanWorker {
                 if !missing.is_empty() {
                     return self.submit_io(
                         execution,
-                        MorselResumePoint::UnnestProject { target, final_plan },
+                        MorselContinuation::UnnestProject { target, final_plan },
                         missing,
                         carried,
                     );
@@ -201,7 +201,7 @@ impl ScanWorker {
                 execution,
                 buffers,
                 uncached_async_leaves,
-                MorselResumePoint::UnnestProject { target, final_plan },
+                MorselContinuation::UnnestProject { target, final_plan },
             );
         }
         self.queue_decode(

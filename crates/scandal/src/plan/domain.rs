@@ -111,7 +111,7 @@ impl RowSpan {
     pub fn selection_to_local(self, rows: &RowSet) -> RowSet {
         // The bounds of a padded bitmap may require scanning every unset
         // word before its first hit. Slice just the partition's words.
-        if !matches!(rows, RowSet::Bitmap { .. })
+        if !rows.is_bitmap()
             && let Some(bounds) = rows.bounds()
             && bounds.start >= self.start
             && bounds.end <= self.end
@@ -126,8 +126,9 @@ impl RowSpan {
     #[must_use]
     pub fn selection_to_parent(self, local: &RowSet) -> RowSet {
         local
-            .intersect(&RowSet::from_range(0..self.row_count()))
+            .intersect_range(0..self.row_count())
             .shifted_forward(self.start)
+            .unwrap_or_else(|_| unreachable!("clipped selection fits in its parent span"))
     }
 }
 
@@ -139,6 +140,7 @@ mod tests {
     use vortex_mask::Mask;
 
     use super::{RowSet, RowSpan};
+    use crate::kernel::row_set::RowSetRepr;
 
     #[test]
     fn contained_selections_share_storage_or_trim_only_the_padding() {
@@ -146,14 +148,14 @@ mod tests {
         bitmap.insert_range(0..1 << 21);
         bitmap.insert(1 << 23);
         let shared = Arc::new(bitmap);
-        let rows = RowSet::Roaring(Arc::clone(&shared));
+        let rows = RowSet::from_shared_roaring(Arc::clone(&shared)).unwrap();
         let local = RowSpan::new(0..1 << 24).selection_to_local(&rows);
-        assert!(matches!(local, RowSet::Roaring(ref b) if Arc::ptr_eq(b, &shared)));
+        assert!(matches!(local.repr(), RowSetRepr::Roaring(b) if Arc::ptr_eq(b, &shared)));
 
-        let padded = RowSet::from_mask(10, Mask::from_indices(20, [6, 7, 9, 11]));
+        let padded = RowSet::from_mask(10, Mask::from_indices(20, [6, 7, 9, 11])).unwrap();
         let child = RowSpan::new(15..22);
         let local = child.selection_to_local(&padded);
-        assert!(matches!(local, RowSet::Bitmap { base: 0, .. }));
+        assert!(matches!(local.repr(), RowSetRepr::Bitmap { base: 0, .. }));
         assert_eq!(local.to_runs_vec(), [1..3, 4..5, 6..7]);
         assert_eq!(child.selection_to_parent(&local), padded);
     }
@@ -186,7 +188,8 @@ mod tests {
                         let selected = |row: &u64| bits & (1 << (*row - base)) != 0;
                         let mask = RowSet::from_indices(
                             parent.parent_row_range().filter(selected).collect(),
-                        );
+                        )
+                        .unwrap();
                         let local = child.selection_to_local(&mask);
                         let lifted = child.selection_to_parent(&local);
                         let oracle: Vec<_> = expected.iter().copied().filter(selected).collect();

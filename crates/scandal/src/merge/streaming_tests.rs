@@ -64,7 +64,7 @@ impl PartitionRowIndex for InterleavedRun {
 }
 
 fn open(plans: &[Arc<Plan>], duplicate_key_policy: DuplicateKeyPolicy, rows: usize) -> Merge<i64> {
-    Merge::open_runs(
+    Merge::builder(
         plans.iter().map(|plan| (Arc::clone(plan), None)).collect(),
         FieldId(0),
         ColMask::all(),
@@ -73,6 +73,7 @@ fn open(plans: &[Arc<Plan>], duplicate_key_policy: DuplicateKeyPolicy, rows: usi
         Arc::new(IoScheduler::new(IoLimits::default(), None)),
     )
     .with_window_rows(rows)
+    .start()
 }
 
 #[test]
@@ -122,8 +123,6 @@ fn billion_partition_runs_touch_the_poisoned_tail_only_on_demand() -> VortexResu
             }
         }
         assert!(extents().into_iter().any(|n| n > PAGE));
-        // The failed CPU task left the issuer without its continuation.
-        assert!(merge.step().is_err());
         assert!(matches!(merge.step()?, MergeProgress::Done));
     }
     Ok(())
@@ -283,14 +282,15 @@ fn composite_pages_compare_complete_descending_suffixes_and_null_parents() -> Vo
         Plan::from_partitions(children[0].dtype().clone(), children)
     });
     for cut in [1, 2, 3, 5] {
-        let mut merge = Merge::open_composite_runs(
+        let mut merge = Merge::builder_composite_runs(
             plans.iter().map(|p| (Arc::clone(p), None)).collect(),
             spec.clone(),
             ColMask::all(),
             DuplicateKeyPolicy::LastWriteWins,
             Arc::new(IoScheduler::new(IoLimits::default(), None)),
         )
-        .with_window_rows(cut);
+        .with_window_rows(cut)
+        .start();
         let mut values = Vec::new();
         loop {
             match merge.step_inline()? {
@@ -337,7 +337,7 @@ fn only_returned_results_advance_keys_and_publish_batches() -> VortexResult<()> 
     let MergeProgress::Compute(window) = merge.step()? else {
         vortex_bail!("expected window planning");
     };
-    merge.complete(window.execute()?)?;
+    merge.complete(window.execute())?;
     let MergeProgress::Compute(keys) = merge.step()? else {
         vortex_bail!("expected key computation");
     };
@@ -347,9 +347,9 @@ fn only_returned_results_advance_keys_and_publish_batches() -> VortexResult<()> 
     let MergeProgress::Compute(foreign) = other.step()? else {
         vortex_bail!("expected second key computation");
     };
-    assert!(merge.complete(foreign.execute()?).is_err());
+    assert!(merge.complete(foreign.execute()).is_err());
     assert!(other.step().is_err());
-    let result = keys.execute()?;
+    let result = keys.execute();
     assert!(!waiter.has_advanced());
     assert!(matches!(merge.step()?, MergeProgress::Blocked(_)));
     assert_eq!(merge.stats().superseded_rows, 0);
@@ -360,7 +360,7 @@ fn only_returned_results_advance_keys_and_publish_batches() -> VortexResult<()> 
         vortex_bail!("expected payload computation");
     };
     assert_eq!(merge.stats().superseded_rows, 1);
-    merge.complete(payload.execute()?)?;
+    merge.complete(payload.execute())?;
     assert_eq!(merge.stats().rows_emitted, 0);
     let MergeProgress::Batch(batch) = merge.step()? else {
         vortex_bail!("expected assembled batch");

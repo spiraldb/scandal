@@ -6,21 +6,18 @@
 
 #![allow(clippy::type_complexity)]
 
-use std::ops::{
-    ControlFlow::{Break, Continue},
-    Range,
-};
+use std::ops::ControlFlow::{Break, Continue};
 use std::sync::Arc;
 
 use vortex_error::{VortexError, VortexResult, vortex_err};
 
 use crate::io::IoScheduler;
-use crate::kernel::{CompositeKeySpec, DuplicateKeyPolicy, RowKey, SortOrder, ZoneKeySpan};
+use crate::kernel::{CompositeKeySpec, DuplicateKeyPolicy, RowKey, SortOrder};
 use crate::morsel::CanonicalSlots;
+use crate::operator::ordered::{KeySpanInputs, KeySpanReadPlan, OrderedRun, PendingKeySpanReads};
 use crate::operator::{ComputeResult, SerialCompute};
 use crate::plan::ordered::OrderedWindow;
 use crate::plan::{ColMask, FieldId, Plan};
-use crate::probe::sorted::key_spans::{KeySpanInputs, KeySpanReadPlan, PendingKeySpanReads};
 
 use super::cluster::MergeRunCursor;
 use super::compute::{KeyInputs, MergeOutput};
@@ -49,6 +46,15 @@ enum MergeWave<K> {
 /// Streams are ordered `0..K` from **oldest** (`0`) to **newest** (`K - 1`), so `LastWriteWins`
 /// resolves ties in favor of higher `stream_idx` and `Combine` folds `0 -> K - 1`.
 /// Both policies require unique keys within each run, including across zone cuts.
+///
+/// Configuration is fixed by [MergeBuilder::start].
+///
+/// ```compile_fail,E0599
+/// use scandal::operator::merge::{Merge, PayloadCombineMode};
+/// fn reconfigure(running: Merge) {
+///     running.with_payload_combine_mode(PayloadCombineMode::LatestNonNull);
+/// }
+/// ```
 #[derive(Debug)]
 pub struct Merge<K = i64> {
     // Expose stable source identities to the writer even while cursors
@@ -74,81 +80,23 @@ pub struct Merge<K = i64> {
     stats: MergeStats,
 }
 
-impl Merge<RowKey> {
-    /// Opens a sans-IO $K$-way `Merge` over sorted `(Plan, optional_zone_spans)` runs (`0..K`, oldest -> newest)
-    /// ordered by a multi-column (or general complex-type) [`CompositeKeySpec`] powered by `vortex-row`!
-    ///
-    /// `LastWriteWins` and `Combine` require unique full keys within each run.
-    /// Bounds may cover different prefix lengths. All must use this spec's encoding
-    /// and report leading-column nulls, regardless of prefix length.
-    ///
-    /// - Each column in `key_spec` carries an independent [`SortOrder`] (`ASC`/`DESC` and `NULLS FIRST`/`LAST`).
-    /// - Zone spans (`ZoneKeySpan<RowKey>`) use the encoded leading-column order (`key_spec.leading().order.nulls`)
-    ///   for sound zero-decode `PassthroughZone` and connected-overlap cluster detection!
-    #[must_use]
-    pub fn open_composite_runs(
-        runs: Vec<(Arc<Plan>, Option<Vec<(Range<u64>, ZoneKeySpan<RowKey>)>>)>,
-        key_spec: CompositeKeySpec,
-        proj_cols: ColMask,
-        duplicate_key_policy: DuplicateKeyPolicy,
-        scheduler: Arc<IoScheduler>,
-    ) -> Self {
-        let leading = key_spec.leading();
-        let zone_order = SortOrder {
-            direction: crate::kernel::SortDirection::Ascending,
-            nulls: leading.order.nulls,
-            null_eq: leading.order.null_eq,
-            nan_eq: leading.order.nan_eq,
-        };
-        Self::open(
-            runs,
-            leading.field,
-            Some(key_spec),
-            proj_cols,
-            zone_order,
-            duplicate_key_policy,
-            scheduler,
-        )
-    }
+/// Immutable inputs and policies for one merge. No reads start until [Self::start].
+pub struct MergeBuilder<K = i64> {
+    runs: Vec<OrderedRun<K>>,
+    key_col: FieldId,
+    composite_spec: Option<CompositeKeySpec>,
+    proj_cols: ColMask,
+    order: SortOrder,
+    duplicate_key_policy: DuplicateKeyPolicy,
+    scheduler: Arc<IoScheduler>,
 
-    /// Borrows the active [`CompositeKeySpec`] when opened in multi-column / `vortex-row` mode.
-    #[must_use]
-    pub const fn composite_key_spec(&self) -> Option<&CompositeKeySpec> {
-        self.composite_spec.as_ref()
-    }
+    page_rows: usize,
+    payload_combine_mode: PayloadCombineMode,
+    read_plans: Vec<(usize, KeySpanReadPlan<K>)>,
 }
-
-impl<K: MergeKey> Merge<K> {
-    /// Opens a sans-IO $K$-way `Merge` over sorted `(Plan, optional_zone_spans)` runs (`0..K`, oldest -> newest).
-    ///
-    /// `LastWriteWins` and `Combine` require unique keys within each run.
-    /// Bounds must enclose every non-null key in sort order and flag any nulls.
-    ///
-    /// Preload deletes before opening. Root schema and visibility errors
-    /// surface on the first step. Child descriptors are checked on demand.
-    /// An error ends the merge, even if it already emitted a valid prefix.
-    #[must_use]
-    pub fn open_runs(
-        runs: Vec<(Arc<Plan>, Option<Vec<(Range<u64>, ZoneKeySpan<K>)>>)>,
-        key_col: FieldId,
-        proj_cols: ColMask,
-        order: SortOrder,
-        duplicate_key_policy: DuplicateKeyPolicy,
-        scheduler: Arc<IoScheduler>,
-    ) -> Self {
-        Self::open(
-            runs,
-            key_col,
-            None,
-            proj_cols,
-            order,
-            duplicate_key_policy,
-            scheduler,
-        )
-    }
-
-    fn open(
-        runs: Vec<(Arc<Plan>, Option<Vec<(Range<u64>, ZoneKeySpan<K>)>>)>,
+impl<K: MergeKey> MergeBuilder<K> {
+    fn new(
+        runs: Vec<OrderedRun<K>>,
         key_col: FieldId,
         composite_spec: Option<CompositeKeySpec>,
         proj_cols: ColMask,
@@ -156,6 +104,65 @@ impl<K: MergeKey> Merge<K> {
         duplicate_key_policy: DuplicateKeyPolicy,
         scheduler: Arc<IoScheduler>,
     ) -> Self {
+        Self {
+            runs,
+            key_col,
+            composite_spec,
+            proj_cols,
+            order,
+            duplicate_key_policy,
+            scheduler,
+            page_rows: 64 * 1024,
+            payload_combine_mode: PayloadCombineMode::SumNumeric,
+            read_plans: Vec::new(),
+        }
+    }
+    /// Bound the physical rows admitted per source in each overlapping
+    /// key page. The default is 65,536. Large fan-ins also share a target of
+    /// 524,288 rows, allowing at least one key per active source. The limit
+    /// applies on refill and does not shrink already admitted pages.
+    ///
+    /// This bounds logical input rows, not bytes. Encoded segments, complete
+    /// dictionaries and list children may be larger. Passthrough zones are
+    /// references and are never split.
+    #[must_use]
+    pub fn with_window_rows(mut self, max_rows: usize) -> Self {
+        self.page_rows = max_rows.max(1);
+        self
+    }
+
+    /// Configures [`PayloadCombineMode`] for [`DuplicateKeyPolicy::Combine`] runs.
+    #[must_use]
+    pub const fn with_payload_combine_mode(mut self, mode: PayloadCombineMode) -> Self {
+        self.payload_combine_mode = mode;
+        self
+    }
+
+    /// Submit the supplied per-run metadata descriptions together at startup.
+    #[must_use]
+    pub fn with_key_span_read_plans(
+        mut self,
+        read_plans: Vec<(usize, KeySpanReadPlan<K>)>,
+    ) -> Self {
+        self.read_plans = read_plans;
+        self
+    }
+
+    /// Bind source projections and submit optional metadata. Report binding errors on first step.
+    #[must_use]
+    pub fn start(self) -> Merge<K> {
+        let Self {
+            runs,
+            key_col,
+            composite_spec,
+            proj_cols,
+            order,
+            duplicate_key_policy,
+            scheduler,
+            page_rows,
+            payload_combine_mode,
+            read_plans,
+        } = self;
         let mut projection = MergeProjection::new(key_col, composite_spec.as_ref());
         let schemas = runs.iter().map(|(plan, _)| plan.dtype());
         let mut initial = Vec::new();
@@ -186,11 +193,11 @@ impl<K: MergeKey> Merge<K> {
         let sources = run_states.iter().map(|run| Arc::clone(&run.plan)).collect();
         let planner = Box::new(WindowPlanner::new(run_states, initial, order));
         let has_live = open_error.is_some() || !planner.exhausted();
-        Self {
+        let mut merge = Merge {
             sources,
             planner: Some(planner),
             overlap: None,
-            page_rows: 64 * 1024,
+            page_rows,
             started: false,
             open_error,
             key_col,
@@ -198,7 +205,7 @@ impl<K: MergeKey> Merge<K> {
             projection: Arc::new(projection),
             order,
             duplicate_key_policy,
-            payload_combine_mode: PayloadCombineMode::SumNumeric,
+            payload_combine_mode,
             keys: PageReads::default(),
             payloads: PageReads::default(),
             wave: if has_live {
@@ -210,21 +217,132 @@ impl<K: MergeKey> Merge<K> {
             canonical_slots: Arc::new(CanonicalSlots::new()),
             compute: SerialCompute::default(),
             stats: MergeStats::default(),
+        };
+        if merge.open_error.is_some()
+            || merge.state() != MergeState::Active
+            || read_plans.is_empty()
+        {
+            return merge;
         }
+        match PendingKeySpanReads::submit(
+            read_plans,
+            |index| merge.sources.get(index),
+            merge.key_col,
+            merge.composite_spec.as_ref(),
+            &merge.next.scope,
+            &mut merge.next.session,
+            &mut merge.stats.zone_meta_io_requests,
+        ) {
+            Ok(Some(wave)) => {
+                merge.wave = MergeWave::LoadingKeySpans(wave);
+            }
+            Ok(None) => {}
+            Err(error) => merge.open_error = Some(error),
+        }
+        merge
+    }
+}
+
+impl Merge<RowKey> {
+    /// Opens a sans-IO $K$-way `Merge` over sorted `(Plan, optional_zone_spans)` runs (`0..K`, oldest -> newest)
+    /// ordered by a multi-column (or general complex-type) [`CompositeKeySpec`] powered by `vortex-row`!
+    ///
+    /// `LastWriteWins` and `Combine` require unique full keys within each run.
+    /// Bounds may cover different prefix lengths. All must use this spec's encoding
+    /// and report leading-column nulls, regardless of prefix length.
+    ///
+    /// - Each column in `key_spec` carries an independent [`SortOrder`] (`ASC`/`DESC` and `NULLS FIRST`/`LAST`).
+    /// - Zone spans (`ZoneKeySpan<RowKey>`) use the encoded leading-column order (`key_spec.leading().order.nulls`)
+    ///   for sound zero-decode `PassthroughZone` and connected-overlap cluster detection!
+    #[must_use]
+    pub fn open_composite_runs(
+        runs: Vec<OrderedRun<RowKey>>,
+        key_spec: CompositeKeySpec,
+        proj_cols: ColMask,
+        duplicate_key_policy: DuplicateKeyPolicy,
+        scheduler: Arc<IoScheduler>,
+    ) -> Self {
+        Self::builder_composite_runs(runs, key_spec, proj_cols, duplicate_key_policy, scheduler)
+            .start()
     }
 
-    /// Bound the physical rows admitted per source in each overlapping
-    /// key page. The default is 65,536. Large fan-ins also share a target of
-    /// 524,288 rows, allowing at least one key per active source. The limit
-    /// applies on refill and does not shrink already admitted pages.
-    ///
-    /// This bounds logical input rows, not bytes. Encoded segments, complete
-    /// dictionaries and list children may be larger. Passthrough zones are
-    /// references and are never split.
+    /// Configures [Self::open_composite_runs] before starting execution.
     #[must_use]
-    pub fn with_window_rows(mut self, max_rows: usize) -> Self {
-        self.page_rows = max_rows.max(1);
-        self
+    pub fn builder_composite_runs(
+        runs: Vec<OrderedRun<RowKey>>,
+        key_spec: CompositeKeySpec,
+        proj_cols: ColMask,
+        duplicate_key_policy: DuplicateKeyPolicy,
+        scheduler: Arc<IoScheduler>,
+    ) -> MergeBuilder<RowKey> {
+        let leading = key_spec.leading();
+        let zone_order = key_spec.encoded_order();
+        MergeBuilder::new(
+            runs,
+            leading.field,
+            Some(key_spec),
+            proj_cols,
+            zone_order,
+            duplicate_key_policy,
+            scheduler,
+        )
+    }
+
+    /// Borrows the active [`CompositeKeySpec`] when opened in multi-column / `vortex-row` mode.
+    #[must_use]
+    pub const fn composite_key_spec(&self) -> Option<&CompositeKeySpec> {
+        self.composite_spec.as_ref()
+    }
+}
+
+impl<K: MergeKey> Merge<K> {
+    /// Opens a sans-IO $K$-way `Merge` over sorted `(Plan, optional_zone_spans)` runs (`0..K`, oldest -> newest).
+    ///
+    /// `LastWriteWins` and `Combine` require unique keys within each run.
+    /// Bounds must enclose every non-null key in sort order and flag any nulls.
+    ///
+    /// Preload deletes before opening. Root schema and visibility errors
+    /// surface on the first step. Child descriptors are checked on demand.
+    /// An error ends the merge, even if it already emitted a valid prefix.
+    #[must_use]
+    pub fn open_runs(
+        runs: Vec<OrderedRun<K>>,
+        key_col: FieldId,
+        proj_cols: ColMask,
+        order: SortOrder,
+        duplicate_key_policy: DuplicateKeyPolicy,
+        scheduler: Arc<IoScheduler>,
+    ) -> Self {
+        Self::builder(
+            runs,
+            key_col,
+            proj_cols,
+            order,
+            duplicate_key_policy,
+            scheduler,
+        )
+        .start()
+    }
+
+    /// Configures [Self::open_runs] before starting execution.
+    #[must_use]
+    pub fn builder(
+        runs: Vec<OrderedRun<K>>,
+        key_col: FieldId,
+        proj_cols: ColMask,
+        order: SortOrder,
+        duplicate_key_policy: DuplicateKeyPolicy,
+        scheduler: Arc<IoScheduler>,
+    ) -> MergeBuilder<K> {
+        MergeBuilder::new(
+            runs,
+            key_col,
+            None,
+            proj_cols,
+            order,
+            duplicate_key_policy,
+            scheduler,
+        )
     }
 
     /// Whether a sink can still consume this merge from its first row.
@@ -238,46 +356,6 @@ impl<K: MergeKey> Merge<K> {
     #[must_use]
     pub fn projects_all_fields(&self) -> bool {
         self.open_error.is_none() && self.projection.full
-    }
-
-    /// Queues coalesced `FetchPriority::Pioneer` fetches for per-run zone metadata targets before merging begins.
-    /// Once a wave is pending or a cursor has advanced, additional requests are
-    /// ignored. Repartitioning then would invalidate the physical cursor positions.
-    #[must_use]
-    pub fn with_key_span_read_plans(
-        mut self,
-        read_plans: Vec<(usize, KeySpanReadPlan<K>)>,
-    ) -> Self {
-        if self.open_error.is_some()
-            || self.state() != MergeState::Active
-            || read_plans.is_empty()
-            || self.started
-        {
-            return self;
-        }
-        match PendingKeySpanReads::submit(
-            read_plans,
-            |index| self.sources.get(index),
-            self.key_col,
-            self.composite_spec.as_ref(),
-            &self.next.scope,
-            &mut self.next.session,
-            &mut self.stats.zone_meta_io_requests,
-        ) {
-            Ok(Some(wave)) => {
-                self.wave = MergeWave::LoadingKeySpans(wave);
-            }
-            Ok(None) => {}
-            Err(error) => self.open_error = Some(error),
-        }
-        self
-    }
-
-    /// Configures [`PayloadCombineMode`] for [`DuplicateKeyPolicy::Combine`] runs.
-    #[must_use]
-    pub const fn with_payload_combine_mode(mut self, mode: PayloadCombineMode) -> Self {
-        self.payload_combine_mode = mode;
-        self
     }
 
     /// Returns the active [`DuplicateKeyPolicy`].
@@ -328,7 +406,11 @@ impl<K: MergeKey> Merge<K> {
     /// or publishes the batch, keeping output and I/O on the driving thread.
     pub fn complete(&mut self, result: ComputeResult) -> VortexResult<()> {
         let _callbacks = crate::sync::CallbackPanicGuard::enter();
-        self.wave = MergeWave::Ready(self.compute.accept(result)?);
+        let output = self
+            .compute
+            .accept(result)?
+            .inspect_err(|_| self.finish())?;
+        self.wave = MergeWave::Ready(output);
         Ok(())
     }
 
@@ -337,20 +419,24 @@ impl<K: MergeKey> Merge<K> {
         self.started = true;
         let result = self.drive();
         if result.is_err() || matches!(result, Ok(MergeProgress::Done)) {
-            self.wave = MergeWave::Done;
-            self.overlap = None;
-            self.keys = PageReads::default();
-            self.payloads = PageReads::default();
-            self.next.scope.clear();
+            self.finish();
         }
         result
+    }
+
+    fn finish(&mut self) {
+        self.wave = MergeWave::Done;
+        self.overlap = None;
+        self.keys = PageReads::default();
+        self.payloads = PageReads::default();
+        self.next.scope.clear();
     }
 
     #[cfg(test)]
     pub(super) fn step_inline(&mut self) -> VortexResult<MergeProgress> {
         loop {
             match self.step()? {
-                MergeProgress::Compute(work) => self.complete(work.execute()?)?,
+                MergeProgress::Compute(work) => self.complete(work.execute())?,
                 progress => return Ok(progress),
             }
         }
