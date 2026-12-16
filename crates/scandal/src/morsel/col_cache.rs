@@ -20,6 +20,19 @@ fn filter_preserving_dict(array: &ArrayRef, mask: Mask) -> VortexResult<ArrayRef
     array.filter(mask)
 }
 
+/// Slices `array` to `range`, preserving top-level `DictArray` encoding by slicing `codes`
+/// directly so downstream dict projection pushdown stays dictionary-encoded.
+fn slice_preserving_dict(
+    array: &ArrayRef,
+    range: std::ops::Range<usize>,
+) -> VortexResult<ArrayRef> {
+    if let Some(dict) = array.as_opt::<Dict>() {
+        let sliced_codes = dict.codes().slice(range)?;
+        return Ok(DictArray::try_new(sliced_codes, dict.values().clone())?.into_array());
+    }
+    array.slice(range)
+}
+
 /// Alignment state for a cached column array in [`ColumnCache`].
 #[derive(Debug, Clone)]
 enum CacheEntry {
@@ -207,7 +220,7 @@ impl ColumnCache {
         for entry in bucket.iter() {
             if let CacheEntry::FullMorsel { morsel_rows, array } = entry {
                 if target_rows.is_empty() {
-                    result = Some(array.slice(0..0)?);
+                    result = Some(slice_preserving_dict(array, 0..0)?);
                     break;
                 }
                 if target_rows.len() == *morsel_rows
@@ -222,17 +235,14 @@ impl ColumnCache {
                     {
                         let start = usize::try_from(bounds.start).unwrap_or(usize::MAX);
                         let end = usize::try_from(bounds.end).unwrap_or(usize::MAX);
-                        result = Some(array.slice(start..end)?);
+                        result = Some(slice_preserving_dict(array, start..end)?);
                         break;
                     }
-                    let mask =
-                        target_rows
-                            .slice_to_mask(0..*morsel_rows)
-                            .unwrap_or_else(|| {
-                                Mask::new_false(
-                                    usize::try_from(*morsel_rows).unwrap_or(usize::MAX),
-                                )
-                            });
+                    let mask = target_rows
+                        .slice_to_mask(0..*morsel_rows)
+                        .unwrap_or_else(|| {
+                            Mask::new_false(usize::try_from(*morsel_rows).unwrap_or(usize::MAX))
+                        });
                     let filtered = filter_preserving_dict(array, mask)?;
                     newly_narrowed = Some(CacheEntry::Narrowed {
                         base_rows: target_rows.clone(),
@@ -503,7 +513,9 @@ mod tests {
             .get_or_materialize(slot, &contiguous)?
             .ok_or_else(|| vortex_error::vortex_err!("expected contiguous slice"))?;
         assert_eq!(
-            sliced.execute::<PrimitiveArray>(&mut ctx)?.as_slice::<i32>(),
+            sliced
+                .execute::<PrimitiveArray>(&mut ctx)?
+                .as_slice::<i32>(),
             &[20, 30, 40]
         );
         Ok(())
@@ -530,7 +542,9 @@ mod tests {
             &[10, 30, 50]
         );
         assert_eq!(
-            second.execute::<PrimitiveArray>(&mut ctx)?.as_slice::<i32>(),
+            second
+                .execute::<PrimitiveArray>(&mut ctx)?
+                .as_slice::<i32>(),
             &[10, 30, 50]
         );
         Ok(())
