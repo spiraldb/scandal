@@ -79,7 +79,7 @@ pub(super) fn pump(
             pending.pop_front_if(|(due, ..)| *due <= Instant::now())
         {
             let result = driver
-                .execute_read_sync(read)
+                .execute_read_sync(&read)
                 .ok_or_else(|| vortex_err!("missing object"))?;
             let now = Instant::now();
             stats.completed.push(now - start);

@@ -212,7 +212,7 @@ impl Trace {
                 trace.reads.push(range);
                 let id = read.id;
                 let result = driver
-                    .execute_read_sync(read)
+                    .execute_read_sync(&read)
                     .ok_or_else(|| vortex_err!("missing Parquet object"))?;
                 if timing == Timing::PageFirst && trace.reads.len() == 1 {
                     // Hold the first physical read through Done, including payload I/O.

@@ -16,6 +16,7 @@ use object_store::path::Path as ObjectPath;
 use object_store::throttle::{ThrottleConfig, ThrottledStore};
 use object_store::{ObjectStore, ObjectStoreExt};
 use parking_lot::Mutex;
+use vortex_buffer::Alignment;
 use vortex_error::SharedVortexResult;
 
 use scandal::host::{HostIoDriver, MemoryObjectDriver};
@@ -44,7 +45,7 @@ impl HostIoDriver for ReplacingDriver {
 
     fn execute_read_sync(
         &self,
-        pr: PhysicalRead,
+        pr: &PhysicalRead,
     ) -> Option<SharedVortexResult<PhysicalReadResult>> {
         self.memory.execute_read_sync(pr)
     }
@@ -337,7 +338,7 @@ fn shared_cache_isolates_reused_object_ids_scopes_and_block_sizes() {
             .expect("compatible scheduler");
         let request = block_read(id, identity, ByteRead::range(0, 8));
         let result = router
-            .execute_read_sync(request)
+            .execute_read_sync(&request)
             .expect("sync")
             .expect("read");
         assert_eq!(result.bytes.as_host().as_slice(), &[byte; 8]);
@@ -390,10 +391,36 @@ async fn versioned_suffix_stays_warm_across_route_retirement() {
     let range = block_read(second.id(), identity, ByteRead::range(4, 4));
     let hit = runtime
         .io_router()
-        .execute_read_sync(range)
+        .execute_read_sync(&range)
         .expect("warm")
         .expect("read");
     assert_eq!(hit.bytes.as_host().as_slice(), &[42; 4]);
+    let read = |alignment| {
+        runtime
+            .io_router()
+            .execute_read_sync(&block_read(
+                second.id(),
+                ObjectIdentity::immutable("file", "v1"),
+                ByteRead::range_aligned(5, 2, alignment),
+            ))
+            .expect("warm subrange")
+            .expect("read")
+    };
+    let slice = read(Alignment::new(1));
+    assert_eq!(
+        slice.bytes.as_host().as_ptr(),
+        hit.bytes.as_host().as_ptr().wrapping_add(1)
+    );
+    let aligned = read(Alignment::new(64));
+    assert!(aligned.bytes.is_aligned_to(Alignment::new(64)));
+    assert_eq!(aligned.bytes.as_host().as_slice(), &[42; 2]);
+    drop(aligned);
+    drop(hit);
+    runtime.clear_caches();
+    assert_eq!(runtime.budget().resident_bytes(), 4);
+    assert_eq!(slice.bytes.as_host().as_slice(), &[42; 2]);
+    drop(slice);
+    assert_eq!(runtime.budget().resident_bytes(), 0);
 }
 
 #[tokio::test]

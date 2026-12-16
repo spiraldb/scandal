@@ -71,9 +71,9 @@ impl Default for HedgePolicy {
 
 /// `object_store::ObjectStore`-backed [`HostIoDriver`] for S3, GCS, Azure, HTTP, and local FS.
 ///
-/// A returned local file is read synchronously in the receiving poll.
-/// This can block the polling thread during the positional read. No
-/// detached payload task survives cancellation of the returned future.
+/// File payloads stay in the acknowledging poll. Pump tasks can lend the
+/// worker to another task during positional reads. Direct callers still
+/// block until that read completes, including callers inside a LocalSet.
 pub struct ObjectStoreDriver {
     store: Arc<dyn ObjectStore>,
     require_registration: bool,
@@ -122,10 +122,10 @@ impl ObjectStoreDriver {
 
     /// A router may retire an object between dispatch and the first poll.
     /// Never turn a lost mapping into an unconditional read.
-    pub(crate) fn routed(store: Arc<dyn ObjectStore>, runtime: Option<TokioHandle>) -> Self {
+    pub(crate) fn routed(store: Arc<dyn ObjectStore>) -> Self {
         Self {
             require_registration: true,
-            ..Self::new(store, runtime)
+            ..Self::new(store, None)
         }
     }
 
@@ -246,7 +246,7 @@ impl ObjectStoreDriver {
             size: None,
             discovery: None,
         });
-        self.total_gets.fetch_add(1, Ordering::AcqRel);
+        self.total_gets.fetch_add(1, Ordering::Relaxed);
         let opts = Self::get_options(&pr);
         let validators = pr.identity.revision.validators();
         let dispatch = Instant::now();
@@ -309,7 +309,12 @@ impl ObjectStoreDriver {
                 // GetResult::bytes detaches a blocking operation from its
                 // future. Keep the file and the transfer in the same poll
                 // as the caller's acknowledgement and expansion window.
-                LocalFileDriver::read_at(&file, range.start, len, align)?
+                let read = || LocalFileDriver::read_at(&file, range.start, len, align);
+                if crate::shared_pump::PUMP_READ.try_with(|()| ()).is_ok() {
+                    tokio::task::block_in_place(read)?
+                } else {
+                    read()?
+                }
             }
             GetResultPayload::Stream(mut stream) => {
                 let mut first = None;
@@ -328,7 +333,9 @@ impl ObjectStoreDriver {
                     remaining = remaining.checked_sub(chunk.len()).ok_or_else(|| {
                         Arc::new(vortex_err!("object payload exceeds response range"))
                     })?;
-                    if scheduler.is_some() {
+                    // The validated length identifies the last byte without
+                    // sampling intermediate chunks or timing a trailing EOF.
+                    if scheduler.is_some() && (first.is_none() || remaining == 0) {
                         last_ns = u64::try_from(dispatch.elapsed().as_nanos()).unwrap_or(u64::MAX);
                         first.get_or_insert((last_ns, chunk.len()));
                     }
@@ -364,7 +371,7 @@ impl ObjectStoreDriver {
             }
         };
         self.total_bytes
-            .fetch_add(u64::try_from(bytes.len()).unwrap_or(0), Ordering::AcqRel);
+            .fetch_add(u64::try_from(bytes.len()).unwrap_or(0), Ordering::Relaxed);
         Ok((
             PhysicalReadResult::new(BufferHandle::new_host(bytes), Some(obj_len)),
             result.meta,

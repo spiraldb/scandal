@@ -78,7 +78,7 @@ fn cancelled_bloom_decode_cannot_publish_a_probe_or_unlock_pages() -> VortexResu
             );
             let id = read.id;
             let result = driver
-                .execute_read_sync(read)
+                .execute_read_sync(&read)
                 .ok_or_else(|| vortex_err!("missing Parquet object"))?;
             scheduler.complete(id, result);
             fetched = true;

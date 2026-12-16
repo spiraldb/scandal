@@ -187,7 +187,7 @@ fn a_driver_view_cannot_pin_its_owner_after_route_retirement() -> VortexResult<(
                 let batch = scope.submit_batch(&mut scope.session(), b, FetchPriority::Normal);
                 let (read, ack) = io.issue_reads(None, 1).next().unwrap();
                 ack.complete(if sync {
-                    rt.io_router().execute_read_sync(read).unwrap()
+                    rt.io_router().execute_read_sync(&read).unwrap()
                 } else {
                     rt.io_router().execute_read(read).await
                 });

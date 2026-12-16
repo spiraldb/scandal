@@ -24,10 +24,15 @@ struct BlockCacheConfig {
     block_size_bytes: usize,
 }
 
+#[derive(Debug)]
+enum Budget {
+    Bytes(usize),
+    Shared(SegmentBudget),
+}
+
 /// Builder for a process-wide [`ScanRuntime`].
 pub struct ScanRuntimeBuilder {
-    memory_budget_bytes: usize,
-    custom_budget: Option<SegmentBudget>,
+    budget: Budget,
     accountant: Option<Arc<dyn HostMemoryAccountant>>,
     io_limits: IoLimits,
     block_cache_cfg: Option<BlockCacheConfig>,
@@ -44,8 +49,7 @@ impl Default for ScanRuntimeBuilder {
 impl fmt::Debug for ScanRuntimeBuilder {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ScanRuntimeBuilder")
-            .field("memory_budget_bytes", &self.memory_budget_bytes)
-            .field("has_custom_budget", &self.custom_budget.is_some())
+            .field("budget", &self.budget)
             .field("has_accountant", &self.accountant.is_some())
             .field("io_limits", &self.io_limits)
             .field("block_cache_cfg", &self.block_cache_cfg)
@@ -56,12 +60,11 @@ impl fmt::Debug for ScanRuntimeBuilder {
 
 impl ScanRuntimeBuilder {
     /// Creates a new builder with default `256 MiB` segment budget, `IoLimits::default()`,
-    /// and a `16 MiB + 4 MiB` `S3FifoCache`.
+    /// and no block cache. Use [`Self::with_block_cache`] to opt in.
     #[must_use]
     pub fn new() -> Self {
         Self {
-            memory_budget_bytes: DEFAULT_RUNTIME_BUDGET_BYTES,
-            custom_budget: None,
+            budget: Budget::Bytes(DEFAULT_RUNTIME_BUDGET_BYTES),
             accountant: None,
             io_limits: IoLimits::default(),
             block_cache_cfg: None,
@@ -72,16 +75,16 @@ impl ScanRuntimeBuilder {
 
     /// Sets the Host RAM byte ceiling for the shared [`SegmentBudget`].
     #[must_use]
-    pub const fn with_memory_budget_bytes(mut self, bytes: usize) -> Self {
-        self.memory_budget_bytes = bytes;
+    pub fn with_memory_budget_bytes(mut self, bytes: usize) -> Self {
+        self.budget = Budget::Bytes(bytes);
         self
     }
 
-    /// Supplies a pre-configured [`SegmentBudget`] (e.g. with per-GPU `DeviceId` limits).
+    /// Share the supplied budget and device grants. This replaces a previous
+    /// byte limit. An explicit accountant binds its own host domain.
     #[must_use]
     pub fn with_segment_budget(mut self, budget: SegmentBudget) -> Self {
-        self.memory_budget_bytes = budget.capacity_bytes();
-        self.custom_budget = Some(budget);
+        self.budget = Budget::Shared(budget);
         self
     }
 
@@ -188,7 +191,7 @@ impl ScanRuntimeBuilder {
 
     /// Use a long-lived multithreaded host executor for shared I/O and cache
     /// writes. Keep it running until every user of this runtime has finished.
-    /// With no handle or a current-thread handle, use the process I/O pool.
+    /// With no handle or a current-thread handle, use the shared two-worker I/O pool.
     #[must_use]
     pub fn with_tokio_handle(mut self, handle: TokioHandle) -> Self {
         self.tokio_handle = Some(handle);
@@ -198,10 +201,11 @@ impl ScanRuntimeBuilder {
     /// Builds the shareable `Arc<ScanRuntime>`.
     #[must_use]
     pub fn build(self) -> Arc<ScanRuntime> {
-        let mut budget = self
-            .custom_budget
-            .unwrap_or_else(|| SegmentBudget::new(self.memory_budget_bytes))
-            .with_host_io_reservation(true);
+        let mut budget = match self.budget {
+            Budget::Bytes(bytes) => SegmentBudget::new(bytes),
+            Budget::Shared(budget) => budget,
+        }
+        .with_host_io_reservation(true);
         if let Some(acc) = self.accountant {
             budget = budget.with_accountant(acc);
         }

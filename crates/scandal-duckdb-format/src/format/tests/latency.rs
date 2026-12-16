@@ -174,7 +174,7 @@ fn compare(delay: Duration) -> VortexResult<()> {
                 assert_eq!(f.scheduler.resource_snapshot().queued_logical_reads, 0);
                 ack.complete(
                     f.driver
-                        .execute_read_sync(read)
+                        .execute_read_sync(&read)
                         .ok_or_else(|| vortex_err!("no root"))?,
                 );
                 assert_eq!(f.block_on(pending)?.table().row_groups.len(), 3);
@@ -184,7 +184,7 @@ fn compare(delay: Duration) -> VortexResult<()> {
             if failure == "extent" {
                 let mut reply = f
                     .driver
-                    .execute_read_sync(read)
+                    .execute_read_sync(&read)
                     .ok_or_else(|| vortex_err!("no catalog response"))?
                     .map_err(|e| vortex_err!("{e}"))?;
                 reply.object_len_bytes = Some(bytes.len() as u64 + 1);
@@ -199,7 +199,7 @@ fn compare(delay: Duration) -> VortexResult<()> {
             } else {
                 ack.complete(
                     f.driver
-                        .execute_read_sync(read)
+                        .execute_read_sync(&read)
                         .ok_or_else(|| vortex_err!("missing root response"))?,
                 );
                 assert_eq!(f.block_on(pending)?.table().row_groups.len(), 3);
@@ -269,7 +269,7 @@ fn tail_failure_and_late_completion_do_not_own_catalog_progress() -> VortexResul
             if matches!(read.read, ByteRead::Range { byte_offset: 0, .. }) {
                 ack.complete(
                     f.driver
-                        .execute_read_sync(read)
+                        .execute_read_sync(&read)
                         .ok_or_else(|| vortex_err!("missing header response"))?,
                 );
             } else {
