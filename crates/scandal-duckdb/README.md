@@ -4,6 +4,9 @@ DuckDB v2.0 extension powered by the Scandal scan engine. This package provides 
 built-in readers, SQL aliases, Vortex optimizer and COPY support. The
 [adapter](adapter/) owns the native DuckDB dependency and runs plans for other plugins.
 
+Scandal table scans can return batches in any order. Use `ORDER BY`
+with a unique tie-breaker when you need deterministic `LIMIT` results.
+
 The DuckDB bridge started as a vendored copy of upstream
 [`vortex-duckdb`](https://github.com/vortex-data/vortex/tree/develop/vortex-duckdb) and now
 belongs to this crate. It is a copy rather than a dependency because upstream writes generated
