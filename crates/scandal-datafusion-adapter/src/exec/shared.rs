@@ -31,6 +31,8 @@ pub struct ScandalExecTelemetry {
     /// Pump traffic during execution, including concurrent users of a shared
     /// runtime. Peak lag and concurrency are lifetime gauges of that pump.
     pub pump: IoPumpMetrics,
+    /// Lock-free I/O scheduler coalescing and physical read counters.
+    pub io_scheduler: scandal::io::IoSchedulerMetrics,
 }
 
 struct Metrics {
@@ -144,18 +146,18 @@ impl Metrics {
         );
         add(
             &self.physical_bytes_read,
-            prev.scan.physical_bytes_read,
-            next.scan.physical_bytes_read,
+            prev.io_scheduler.physical_bytes_read,
+            next.io_scheduler.physical_bytes_read,
         );
         add(
             &self.coalesced_waste_bytes,
-            prev.scan.coalesced_waste_bytes,
-            next.scan.coalesced_waste_bytes,
+            prev.io_scheduler.coalesced_waste_bytes,
+            next.io_scheduler.coalesced_waste_bytes,
         );
         add(
             &self.physical_read_count,
-            prev.scan.physical_read_count,
-            next.scan.physical_read_count,
+            prev.io_scheduler.physical_read_count,
+            next.io_scheduler.physical_read_count,
         );
         add(
             &self.kv_cache_hits,
@@ -373,5 +375,38 @@ impl<F: FnMut(RecordBatch) -> DFResult<RecordBatch> + Unpin> Stream for Converte
         this.active = None;
         this.baseline.done();
         Poll::Ready(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metrics_record_populates_execution_plan_metrics_set() {
+        let set = ExecutionPlanMetricsSet::new();
+        let metrics = Metrics::new(&set);
+        let prev = ScandalExecTelemetry::default();
+        let mut next = ScandalExecTelemetry::default();
+        next.scan.logical_bytes_requested = 2048;
+        next.scan.kv_cache_hits = 4;
+        next.scan.kv_cache_misses = 1;
+        next.scan.rows_scanned = 5000;
+        next.scan.rows_pruned_deletes = 100;
+        next.io_scheduler.physical_bytes_read = 3072;
+        next.io_scheduler.coalesced_waste_bytes = 1024;
+        next.io_scheduler.physical_read_count = 3;
+
+        metrics.record(&prev, &next);
+
+        let cloned = set.clone_inner();
+        assert_eq!(cloned.sum_by_name("logical_bytes_requested"), Some(2048));
+        assert_eq!(cloned.sum_by_name("physical_bytes_read"), Some(3072));
+        assert_eq!(cloned.sum_by_name("coalesced_waste_bytes"), Some(1024));
+        assert_eq!(cloned.sum_by_name("physical_read_count"), Some(3));
+        assert_eq!(cloned.sum_by_name("kv_cache_hits"), Some(4));
+        assert_eq!(cloned.sum_by_name("kv_cache_misses"), Some(1));
+        assert_eq!(cloned.sum_by_name("rows_scanned"), Some(5000));
+        assert_eq!(cloned.sum_by_name("rows_pruned_deletes"), Some(100));
     }
 }
