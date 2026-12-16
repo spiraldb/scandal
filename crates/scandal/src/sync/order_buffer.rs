@@ -299,6 +299,7 @@ struct OrderBufferInner<T> {
     limit: RowLimit,
     queue: WaitQueue,
     reorder_ceiling_bytes: AtomicUsize,
+    buffered_bytes_atomic: AtomicUsize,
 }
 
 /// Interval-keyed reorder buffer for `ScanOrder::RowOrdered` (`R2`, `R20`, `S0`).
@@ -354,6 +355,7 @@ impl<T: ByteWeighted> OrderBuffer<T> {
                 limit: row_limit,
                 queue: WaitQueue::new(),
                 reorder_ceiling_bytes: AtomicUsize::new(Self::DEFAULT_REORDER_CEILING_BYTES),
+                buffered_bytes_atomic: AtomicUsize::new(0),
             }),
         }
     }
@@ -430,6 +432,12 @@ impl<T: ByteWeighted> OrderBuffer<T> {
         Self::lock_state(&self.inner.state).buffered_bytes
     }
 
+    /// Lock-free relaxed read of the currently buffered decoded bytes.
+    #[must_use]
+    pub fn buffered_bytes_relaxed(&self) -> usize {
+        self.inner.buffered_bytes_atomic.load(Ordering::Relaxed)
+    }
+
     /// Returns `true` if `RowOrdered` delivery has finished (`next_delivery_row >= total_rows`,
     /// `LIMIT` satisfied, or [`Self::cancel`] called).
     #[must_use]
@@ -491,6 +499,7 @@ impl<T: ByteWeighted> OrderBuffer<T> {
             let mut guard = Self::lock_state(&self.inner.state);
             guard.exhausted = true;
             guard.buffered_bytes = 0;
+            self.inner.buffered_bytes_atomic.store(0, Ordering::Relaxed);
             self.inner.limit.tighten_cutoff(guard.next_delivery_row);
             mem::take(&mut guard.ready)
         };
@@ -560,6 +569,7 @@ impl<T: ByteWeighted> OrderBuffer<T> {
                     guard.exhausted = true;
                     dropped_tail = mem::take(&mut guard.ready);
                     guard.buffered_bytes = 0;
+                    self.inner.buffered_bytes_atomic.store(0, Ordering::Relaxed);
                     break Some(OrderedStep::Done);
                 }
 
@@ -568,6 +578,7 @@ impl<T: ByteWeighted> OrderBuffer<T> {
                     guard.exhausted = true;
                     dropped_tail = mem::take(&mut guard.ready);
                     guard.buffered_bytes = 0;
+                    self.inner.buffered_bytes_atomic.store(0, Ordering::Relaxed);
                     self.inner.limit.tighten_cutoff(cutoff);
                     break Some(OrderedStep::Done);
                 }
@@ -619,6 +630,9 @@ impl<T: ByteWeighted> OrderBuffer<T> {
                         payload,
                     } => {
                         guard.buffered_bytes = guard.buffered_bytes.saturating_sub(byte_weight);
+                        self.inner
+                            .buffered_bytes_atomic
+                            .store(guard.buffered_bytes, Ordering::Relaxed);
                         if delivery_row_range.end <= guard.next_delivery_row {
                             continue;
                         }
@@ -710,6 +724,9 @@ impl<T: ByteWeighted> OrderBuffer<T> {
                 } else {
                     let touches_frontier = delivery_row_range.start <= guard.next_delivery_row;
                     guard.buffered_bytes = guard.buffered_bytes.saturating_add(byte_weight);
+                    self.inner
+                        .buffered_bytes_atomic
+                        .store(guard.buffered_bytes, Ordering::Relaxed);
                     guard.queue(span);
                     // Opportunistically compute speculative cutoff when queued batches from
                     // next_delivery_row already satisfy remaining_limit.
