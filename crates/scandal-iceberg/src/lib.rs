@@ -130,7 +130,11 @@ mod tests {
 
     #[test]
     fn v3_initial_default_masked_inside_null_parent_structs() -> VortexResult<()> {
-        let arr = V3DefaultMasker::materialize_i64(42, &[true, false, true]);
+        let arr = V3DefaultMasker::materialize_default(
+            &vortex_array::scalar::Scalar::from(42_i64),
+            &[true, false, true],
+        )
+        .unwrap();
         let mut ctx = ExecutionCtx::new(vortex_session::VortexSession::empty());
         let mask = arr.validity()?.execute_mask(3, &mut ctx)?;
         assert!(mask.value(0));
