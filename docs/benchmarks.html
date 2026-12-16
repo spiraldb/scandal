@@ -52,7 +52,7 @@ FROM (SELECT tip_amount FROM taxi
 <h2 id="local">TPC-H and ClickBench</h2>
 <p>The SQL suites cover all 22 TPC-H queries at SF1 and nine ClickBench queries on 10 million synthetic rows. Each query has equal weight in the geometric mean.</p>
 <p class="note" data-source="sql"></p>
-<p>We divide ScanDAL’s warm median time by the baseline median. <strong>Below 1 favors ScanDAL.</strong> Bars show the logarithmic distance from equal time. The times below each query ratio show baseline → ScanDAL in milliseconds.</p>
+<p>We divide ScanDAL’s warm median time by the baseline median. <strong>Below 1 favors ScanDAL.</strong> Bars show the logarithmic distance from equal time. Times below each ratio show baseline → ScanDAL in milliseconds. The summary gives the geometric mean of each reader’s query times.</p>
 <figure class="comparison" data-sql>
   <noscript><a href="results.md#local-sql">SQL timings</a></noscript>
 </figure>

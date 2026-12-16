@@ -50,12 +50,31 @@
       <span class="value">${ms(value)}</span></div>`).join("");
   }
 
+  // Each query contributes one warm median, independent of its duration.
+  function geometricMeans(rows) {
+    return [0, 1].map(column => {
+      if (rows.some(row => row[column] === null)) return null;
+      const sum = rows.reduce((total, row) => total + Math.log(row[column]), 0);
+      return Math.exp(sum / rows.length);
+    });
+  }
+
+  function taxiTable(title, store) {
+    return matrix(title, "Workload", [...patterns, "Geometric mean"], (id, i) => {
+      const rows = taxi[id][store];
+      if (i < patterns.length) return bars(rows, i);
+      const [base, scan] = geometricMeans(rows);
+      return ratioCell(base === null ? null : scan / base, `${ms(base)} → ${ms(scan)}`);
+    });
+  }
+
   const taxiFigure = document.querySelector("[data-taxi]");
   if (taxiFigure) {
     taxiFigure.innerHTML = legend
-      + matrix("Local files", "Workload", patterns, (id, i) => bars(taxi[id].local, i))
-      + matrix("Amazon S3", "Workload", patterns, (id, i) => bars(taxi[id].s3, i))
-      + `<p class="chart-key">Bars share a scale down each column within a storage backend. A dash marks an unavailable baseline.</p>`;
+      + taxiTable("Local files", "local")
+      + taxiTable("Amazon S3", "s3")
+      + `<p class="chart-key">Geometric means weight all three queries equally. The ratio is ScanDAL time divided by baseline time. <strong>Below 1 favors ScanDAL.</strong> Times underneath show baseline → ScanDAL in ms. A dash marks a missing baseline.</p>
+        <p class="chart-key">Timing bars share a scale within each column and storage backend.</p>`;
     if (document.body.dataset.site === "benchmarks") {
       const downloads = ["dense", "selective", "limit"].map((query, index) =>
         `<tr><th scope="row">${patterns[index]}</th>
@@ -70,6 +89,7 @@
   }
 
   function ratioCell(ratio, detail) {
+    if (ratio === null) return `<div class="ratio"><span></span>—</div><span class="detail">${detail}</span>`;
     // Equal bar lengths represent a doubling and a halving.
     const width = Math.min(50, Math.abs(Math.log2(ratio)) / 3 * 50);
     return `<div class="ratio"><span class="delta ${ratio > 1 ? "loss" : ""}" aria-hidden="true"><span style="width:${width}%"></span></span>${ratio.toFixed(3)}</div>
@@ -79,19 +99,28 @@
   const sql = document.querySelector("[data-sql]");
   if (sql) {
     const suites = ["TPC-H SF1", "ClickBench 10M"];
-    sql.innerHTML = matrix("Geometric mean time ratio", "Suite", suites, (id, i) => {
+    const queries = suites.map(suite =>
+      Object.keys(local.df).filter(q => q.startsWith("CB-") === (suite === "ClickBench 10M"))
+    );
+
+    function times(id, query) {
+      const [host, format] = id.split("-");
+      const offset = format === "pq" ? 0 : 2;
+      return local[host][query].slice(offset, offset + 2);
+    }
+
+    sql.innerHTML = matrix("Geometric mean · Time ratio and times (ms)", "Suite", suites, (id, i) => {
       const { ratio, slower, count } = summary[suites[i]][id];
-      return ratioCell(ratio, `${slower} of ${count} slower`);
+      const [base, scan] = geometricMeans(queries[i].map(q => times(id, q)));
+      return ratioCell(ratio, `${base.toFixed(3)} → ${scan.toFixed(3)}`)
+        + `<span class="detail">${slower} of ${count} slower</span>`;
     });
-    for (const suite of suites) {
-      const queries = Object.keys(local.df).filter(q => q.startsWith("CB-") === (suite === "ClickBench 10M"));
-      sql.insertAdjacentHTML("beforeend", matrix(suite + " · Time ratio and median times (ms)", "Query", queries, (id, i) => {
-        const [host, format] = id.split("-");
-        const offset = format === "pq" ? 0 : 2;
-        const [base, scan] = local[host][queries[i]].slice(offset);
+    suites.forEach((suite, i) => {
+      sql.insertAdjacentHTML("beforeend", matrix(suite + " · Time ratio and median times (ms)", "Query", queries[i], (id, j) => {
+        const [base, scan] = times(id, queries[i][j]);
         return ratioCell(scan / base, `${base.toFixed(3)} → ${scan.toFixed(3)}`);
       }));
-    }
+    });
   }
 
   const sweep = document.querySelector("[data-scaling]");
@@ -103,7 +132,6 @@
       return `<span class="detail">Baseline ${speedup(0)}</span><strong>ScanDAL ${speedup(1)}</strong>`;
     }) + `<p class="chart-key">Bars share a scale down each column. Speedup compares the first and last worker counts for each reader.</p>`;
   }
-
 
   document.querySelectorAll("[data-storage]").forEach(figure => {
     const { format, baseline: base, scandal: scan } = storage[figure.dataset.storage];

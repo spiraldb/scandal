@@ -132,6 +132,8 @@ td { font-family: var(--sp-font-mono); white-space: nowrap; }
 .matrix thead th { position: sticky; top: var(--topbar-h); background: var(--sp-surface); z-index: 1; }
 .matrix thead span { display: block; color: var(--sp-ink); }
 .matrix td { padding: .4rem .7rem; border-left: 1px solid var(--sp-line); }
+[data-taxi] .matrix tbody tr:last-child { background: var(--sp-surface-shade); }
+[data-taxi] .matrix tbody tr:last-child th { padding-left: .45rem; }
 .cell-heading { display: none; }
 .timing, .ratio {
   display: grid; grid-template-columns: minmax(0, 1fr) 3.75rem; align-items: center;
