@@ -28,11 +28,9 @@
 </header>
 
 <h2 id="benchmarks">Benchmarks</h2>
-<p>We ran three queries on New York taxi trips from November 2023 using local files and the same files in Amazon S3.</p>
-<figure class="comparison" data-taxi>
-  <noscript>See the <a href="results.md#taxi">full taxi results</a> for local and remote timings.</noscript>
-</figure>
-<p class="note"><span data-source="taxi"></span>. <a href="benchmarks.html#method">How we measured</a></p>
+<p>When the host passes more of the query to ScanDAL, the scan can return one aggregate row, skip entire zones or fetch just the columns that matter.</p>
+<div class="findings" data-findings></div>
+<p class="note">Select a feature for its query, baseline and evidence. Timings come from earlier host studies. The zone map and late materialization tests measure physical work.</p>
 <div class="links"><a href="benchmarks.html">Explore all benchmarks →</a><a href="features.html">By feature</a><a href="queries.html">TPC-H and ClickBench</a></div>
 
 <h2 id="architecture">How it works</h2>

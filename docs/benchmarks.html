@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<meta name="description" content="Explore how ScanDAL behaves across local files, public S3, simulated latency, repeated lookups and sorted merges.">
+<meta name="description" content="See how aggregate pushdown, zone maps, Top-K ordering, late materialization and key probes reduce scan work.">
 <title>Benchmarks · ScanDAL</title>
 <link rel="icon" href="explainer/assets/favicon.svg">
 <script src="explainer/appearance.js"></script>
@@ -18,42 +18,13 @@
 <div class="layout">
 <main id="main">
 <h1>Benchmarks</h1>
-<nav class="benchmark-nav" aria-label="Benchmark views"><a href="benchmarks.html" aria-current="page">Workloads</a><a href="features.html">By feature</a><a href="queries.html">SQL results</a></nav>
-<p>How much time does ScanDAL save, and when does it cost more? Compare the same workload across storage, cache states and optimizer settings.</p>
+<nav class="benchmark-nav" aria-label="Benchmark views"><a href="benchmarks.html" aria-current="page">Overview</a><a href="features.html">By feature</a><a href="queries.html">SQL results</a></nav>
+<p>A host can ask for an aggregate, a ranked result or a set of keys. How much work can ScanDAL skip when it knows what the query needs?</p>
 <div class="findings" data-findings></div>
-<p class="note">Taxi results compare ScanDAL with native Parquet. The other rows change one setting at a time. Only taxi uses public S3. Other remote reads use simulated latency. <a href="#method">How we measured</a></p>
+<p class="note">Select a feature for its query, baseline and evidence. Timings come from earlier host studies. The zone map and late materialization tests measure physical work.</p>
 
-<h2 id="taxi">Local files vs S3</h2>
-<p>We counted trips and summed tips for November 2023 in New York. The <a href="docs.html#start">result checks</a> show how many trips the filter keeps. The last query can stop as soon as it finds 1,024 trips with a two-dollar tip.</p>
-<figure class="comparison" data-taxi>
-  <noscript><a href="results.md#taxi">Taxi timings</a></noscript>
-</figure>
-<p class="note" data-source="taxi"></p>
-<p data-variation></p>
-<details>
-  <summary>SQL and validation</summary>
-  <pre><code>-- Full scan
-SELECT COUNT(*), SUM(CAST(floor(tip_amount * 100) AS BIGINT))
-FROM taxi;
-
--- Filtered scan
-SELECT COUNT(*), SUM(CAST(floor(tip_amount * 100) AS BIGINT))
-FROM taxi
-WHERE trip_distance &gt;= 5
-  AND fare_amount BETWEEN 20 AND 100
-  AND tip_amount &gt; 0;
-
--- Early stop
-SELECT COUNT(*), SUM(CAST(floor(tip_amount * 100) AS BIGINT))
-FROM (SELECT tip_amount FROM taxi
-      WHERE tip_amount = 2 LIMIT 1024) AS matched;</code></pre>
-  <p>Each run checks both the count and the sum in cents. Matching tips in the last query are identical, so workers can return any 1,024 matches. The timer stops after the aggregate finishes.</p>
-</details>
-<p>Keeping fewer rows can cost more. The filtered query also reads distance and fare, and the matching tips can be spread across many pages. The <a href="explainer/materialization.html">late materialization chapter</a> lets you change the distribution of matches.</p>
-<div class="links"><a href="results.md#taxi">All taxi results</a><a href="docs.html#reproduce">Run these queries →</a></div>
-
-<h2 id="storage">Waiting for remote reads</h2>
-<p>Does a faster query make fewer requests? Compare three DataFusion queries on simulated storage. Watch the GET count, bytes and peak concurrency together. We show the counters from the execution with the median elapsed time. Peak counts concurrent requests including HEADs.</p>
+<h2 id="storage">Pruning and parallel reads</h2>
+<p>How can we tell whether the scan skipped data or read it in parallel? Compare GETs, requested bytes and peak concurrency for three DataFusion queries on simulated storage. We show the counters from the execution with the median elapsed time. Peak counts concurrent requests including HEADs.</p>
 <p class="note" data-source="storage"></p>
 <noscript><a href="results.md#simulated-storage">Storage counters and timings</a></noscript>
 <h3 id="ordered">Ordered limit · ClickBench Q24</h3>
@@ -96,11 +67,40 @@ FROM (SELECT tip_amount FROM taxi
 </figure>
 <div class="links"><a href="explainer/parallel.html#scale">Understanding scaling efficiency →</a></div>
 
+<h2 id="taxi">Full scans, filters and LIMIT</h2>
+<p>We counted trips and summed tips for November 2023 in New York. The <a href="docs.html#start">result checks</a> show how many trips the filter keeps. The last query can stop as soon as it finds 1,024 trips with a two-dollar tip.</p>
+<figure class="comparison" data-taxi>
+  <noscript><a href="results.md#taxi">Taxi timings</a></noscript>
+</figure>
+<p class="note" data-source="taxi"></p>
+<p data-variation></p>
+<details>
+  <summary>SQL and validation</summary>
+  <pre><code>-- Full scan
+SELECT COUNT(*), SUM(CAST(floor(tip_amount * 100) AS BIGINT))
+FROM taxi;
+
+-- Filtered scan
+SELECT COUNT(*), SUM(CAST(floor(tip_amount * 100) AS BIGINT))
+FROM taxi
+WHERE trip_distance &gt;= 5
+  AND fare_amount BETWEEN 20 AND 100
+  AND tip_amount &gt; 0;
+
+-- Early stop
+SELECT COUNT(*), SUM(CAST(floor(tip_amount * 100) AS BIGINT))
+FROM (SELECT tip_amount FROM taxi
+      WHERE tip_amount = 2 LIMIT 1024) AS matched;</code></pre>
+  <p>Each run checks both the count and the sum in cents. Matching tips in the last query are identical, so workers can return any 1,024 matches. The timer stops after the aggregate finishes.</p>
+</details>
+<p>Keeping fewer rows can cost more. The filtered query also reads distance and fare, and the matching tips can be spread across many pages. The <a href="explainer/materialization.html">late materialization chapter</a> lets you change the distribution of matches.</p>
+<div class="links"><a href="results.md#taxi">All taxi results</a><a href="docs.html#reproduce">Run these queries →</a></div>
+
 <h2 id="local">SQL suites</h2>
 <p>See <a href="queries.html">all 22 TPC-H and nine ClickBench queries</a>, including slowdowns, on local NVMe. For DataFusion, you can also <a href="queries.html#rules">compare ScanDAL with its optimizer rules off and on</a>.</p>
 
 <h2 id="method">Method and sources</h2>
-<p>Each section identifies its own run. Machines, storage conditions and revisions vary across sections. Small timing differences can be noise.</p>
+<p>The feature studies at the top have their own controls. The reader comparisons below them identify each run. Machines, storage conditions and revisions vary across sections. Small timing differences can be noise.</p>
 <dl class="topics">
   <dt>Readers</dt><dd>DataFusion 56 and DuckDB 2.0 each use their native Parquet reader and upstream Vortex v1 as baselines. The DataFusion SQL reader comparisons enable ScanDAL’s optimizer rules. The separate rules comparison holds the reader fixed. DataFusion’s native Parquet filter pushdown is on.</dd>
   <dt>Storage</dt><dd>Compare readers within one engine. Caches and network paths differ. The taxi tests read local files and public S3 objects. Simulated storage adds latency without reproducing the variability of a public network.</dd>

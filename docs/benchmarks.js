@@ -270,24 +270,27 @@
     }), `${workers[0]} → ${workers.at(-1)} workers (ms)`);
   }
 
+  // Curated feature studies use separate controls from the six published suites.
+  // Each link documents the fixture, measurement boundary and source.
   const findings = document.querySelector("[data-findings]");
   if (findings) {
-    const { local: disk, s3 } = taxi["df-pq"];
-    const probe = probeRows.Vortex;
-    const remote = mergeRows.filter(r => r.store !== "local");
-    const large = remote.find(r => r.page_rows === 65536);
-    const small = remote.find(r => r.page_rows === 8192);
-    const compare = (label, a, b) => `<span><small>${label}</small><strong>${speedLabel(a / b)}</strong></span>`;
-    const question = (href, title, subtitle, first, second) =>
-      `<a href="${href}"><span>${title}<small>${subtitle}</small></span>${first}${second}</a>`;
-    findings.innerHTML = question("#taxi", "Is ScanDAL faster for a small LIMIT?", "1,024 taxi matches · DataFusion Parquet",
-      compare("Local NVMe", ...disk[2]), compare("Public S3", ...s3[2]))
-      + (probe.total_ms ? question("#probes", "Does a warm cache tell the whole story?", "Vortex probes · Cache off → on",
-        compare("Warm median", probe.uncached_ms, probe.p50_ms),
-        compare("All ten batches", probe.uncached_total_ms, probe.total_ms)) : "")
-      + question("#merge", "Should I fetch smaller pages?", "Sorted merge · 65,536 → 8,192 rows per page",
-        compare("First batch", large.first_ms, small.first_ms), compare("Completion", large.total_ms, small.total_ms))
-      + (hasPairs ? question("features.html#optimizer", "Should I enable the optimizer rules?", "ClickBench on NVMe · DataFusion rules off → on",
-        compare("Q24 · Vortex", ...pair("CB-Q24", 1)), compare("Q1 · Parquet", ...pair("CB-Q1", 0))) : "");
+    // DuckDB H-MIXED uses the local 8-thread pre-rule and pushed medians.
+    // H-TOPK uses the warm 4-worker local Vortex medians, native vs ScanDAL.
+    const study = (anchor, title, query, metric, work, control, result) =>
+      `<a href="features.html#${anchor}">
+        <span>${title}<small>${query}</small></span>
+        <span><small>${metric}</small><strong>${work}</strong></span>
+        <span><small>${control}</small><strong>${result}</strong></span>
+      </a>`;
+    findings.innerHTML = study("aggregate", "Aggregate pushdown", "DuckDB · Count, min, max and sum",
+      "Rows sent to DuckDB", "1,000,000 → 1", "Parquet · 8 threads", speedLabel(10.5055 / 3.3155))
+      + study("zones", "Answer from zone maps", "Vortex · Filtered sum of squares",
+        "Zones fully covered", "4 of 8", "After metadata open", "0 data GETs")
+      + study("top-k", "Top-K zone ordering", "DataFusion · Latest 32 events",
+        "Scan output rows", "41,536 of 1M", "Vortex · 4 workers", speedLabel(8.745 / 5.2195))
+      + study("late", "Late materialization", "Read wide columns for 10 matches",
+        "Payload fetched", "24 → 3 MiB", "Simulated storage", "87.5% less")
+      + study("join", "Sorted key probes", "DataFusion · Semi-join on 32 keys",
+        "Parquet · Rules on", "9.87× faster", "Vortex · Rules on", "8.34× faster");
   }
 })();

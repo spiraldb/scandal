@@ -1,73 +1,67 @@
-# What should ScanDAL measure next?
+# Benchmark the work ScanDAL can remove
 
-A reader should be able to decide whether to change a reader, a setting or a file layout. The most informative result is often the point where the preferred choice changes. Start with those comparisons. Keep [all SQL results](../docs/queries.html) as a regression record and a way to challenge the examples.
+The central question is **what can the host ask ScanDAL to do that its current plan leaves on the table?** Start with the same SQL and inspect the host plan. Identify the missing operation, pass it into the scan, then measure both the work that disappeared and the end-to-end cost. A change of storage or a suite average alone cannot answer that question.
 
-## Critical review of the current evidence
+The goal is to make ScanDAL faster across the board. Keep regressions visible in the full results and turn them into engineering work. Choose the featured experiments for the capability they demonstrate. Storage, file layout, worker count and cache state are dimensions of those experiments.
 
-This is a review of the measurements and the claims a skeptical reader could challenge. The audience questions are hypotheses to test with readers. We have no user study or traffic data here. The examples below use [the six selections](published.json) published in `609097ad` from engine revision `8cb0c595`. They describe that capture only.
+## What a reader should see
 
-| Reader's objection | What the data actually supports | Editorial decision |
+1. [Overview](../docs/benchmarks.html) gives the operation, the unit of work avoided and a measured result. Each row opens the relevant experiment.
+2. [By feature](../docs/features.html) shows the query, original and rewritten plans in plain language, the baseline, physical evidence, result checks and source. Describe whether the host can already use the feature through another path.
+3. [SQL results](../docs/queries.html) keeps all 22 TPC-H and nine measured ClickBench queries, per-suite geometric means, all slower cases and the separate DataFusion rules-off/on comparison. Use this record to detect regressions and find unexplained gaps.
+
+## Adversarial review of the evidence
+
+These are technical challenges to the current claims. They have not been tested in user interviews. The host studies, deterministic tests and the six Xeon suites published in `609097ad` are distinct sources. A timing in one cannot be explained by a counter from another.
+
+| Challenge | What we can show today | What would settle it |
 | --- | --- | --- |
-| “I use LIMIT for previews. Why should I switch readers?” | For 1,024 taxi matches, DataFusion Parquet took 18.4% longer locally and ran 2.76× faster on public S3. The query aggregates its matches, so its first output cannot tell us when a preview would paint. | Lead with the reversal. Add a streaming result and measure cancellation before claiming a faster preview. |
-| “A 33.6× faster cache sounds too good.” | On simulated storage, Vortex’s warm median fell from 33.97 to 1.01 ms. Ten batches including cold traffic took 381.03 vs 157.54 ms, a 2.42× gain. Parquet spent 1,727.93 vs 1,715.69 ms overall. | Show both formats and the total beside the warm result. A short trace cannot establish a production p99. |
-| “Does 3.11× justify enabling a particular rule?” | Q24 on Vortex improved from 38.638 to 12.429 ms with the full DataFusion rule set. Q1 on Parquet went from 8.832 to 13.032 ms. The 22-query TPC-H geometric means barely moved. | Put the scope of the switch next to the result. Keep targeted historical studies separate. Require a plan and a one-rule comparison for attribution. |
-| “Will the cloud bill fall if elapsed time falls?” | With simulated latency, Q6 used 82 vs 196 GETs but requested 52,147,218 vs 48,057,547 bytes. Q2 used 100 GETs on both sides, with peak concurrency of 94 vs 8. | Show request counts, bytes and elapsed time together. Requested bytes alone cannot support a billing claim. |
-| “A 2.17× faster merge sounds like a throughput win.” | With simulated delays, smaller pages cut time to first batch from 304 to 140 ms and increased total time from 306 to 2,175 ms. The harness excludes writing the output file. | Give first batch and completion equal prominence. Keep the output boundary explicit. |
-| “Can I expect this S3 number next Tuesday?” | The four warm DataFusion Parquet LIMIT samples ranged from 52.8 to 201.2 ms for ScanDAL and 112.7 to 258.0 ms for native. Setup is outside the timer. Runs went from GCP to public S3. | Publish the range and raw samples. Separate cold start, steady state and real network variability. Repeat on a same-region deployment. |
+| “DuckDB already aggregates. Why move it?” | In the [DuckDB mixed aggregate](../docs/performance/duckdb-aggregates.md), the previous ScanDAL table function delivered a million rows to DuckDB. After pushdown it delivered one. Eight-thread Parquet fell from 10.51 to 3.32 ms. | Repeat with one binary, changing only the rewrite. Show the physical plan, rows crossing the boundary and host CPU. Compare the best native plan separately. |
+| “A zone map can prune. Can it answer?” | The [Vortex test](../crates/scandal-vortex/src/tests/vortex_custom_agg_e2e.rs) answers a filtered count, non-null count, sum and sum of squares with zero GETs after open. The writer stored exact partials. The [Parquet test](../crates/scandal-parquet/src/shredded_pack/tests.rs) uses footer counts and extrema. | Demonstrate both through a host. Count metadata traffic separately, remove one statistic, then move the predicate across a boundary. Min/max bounds alone cannot answer a sum. |
+| “Maybe this is just a faster sort.” | In the [DataFusion Top-K runs](../docs/performance/evidence/hosts.md), the cutoff reached the reader. Four-worker local Vortex emitted a median 41,536 rows from a million and dynamically pruned 117 zones. Whole-reader time fell from 8.75 to 5.22 ms. | Hold the reader and heap fixed. Compare zone ordering and dynamic filtering independently. Count zones skipped before I/O and distinguish bytes already in flight. |
+| “Could a selective filter alone explain this?” | The [late materialization test](../crates/scandal/tests/late_mat_s3_e2e.rs) returns the same ten rows with both policies. Deferring payloads cuts 24 MiB to 3 MiB under simulated latency. | Hold the match IDs fixed while changing physical clustering. Trace distinct payload pages and actual bytes. Report filter cost and additional round trips as well. |
+| “Is the probe win just caching?” | The [sorted semi-join](../docs/BENCHMARKS.md) uses 32 keys against six million rows. Its historical 9.87× Parquet figure compares opt-in rules with default ScanDAL. The [row-ID experiment](../docs/benchmarks.html#probes) compares caches on the same probe path. | Hold the cache budget fixed and change only access strategy. Compare a scan plus join, sorted probes and direct row-ID lookup where IDs exist. Verify duplicate and missing keys. |
+| “How do I know the rule ran?” | The [targeted harness](../crates/scandal-bench/benches/optimizer_rules_bench.rs) checks for rewritten operators or scan properties. The 62 current Xeon comparisons only record the full DataFusion switch. | Record the applied rules, optimized plan and runtime counters for each timed variant. Connect a query to an individual rule only with evidence for that execution. |
 
-A suite average hides three things a buyer cares about. A 2× gain on a 1 ms query saves less time than a 10% improvement on a second-long query. A warm median can exclude precisely the cold call a user waits for. A speedup against native Vortex can coexist with a regression against ScanDAL with a rule disabled. Show both clocks, identify the denominator and keep losses visible.
+## Next captures, in order
 
-## Publication order
+### 1. Follow one aggregate from the host into the zone map
 
-1. **Workloads** answers a decision with two contrasting conditions. Link to the full measurements and show how the winner can change. Choose the question and comparison before looking at a new run. Preserve the example even if the reversal disappears.
-2. **By feature** connects a mechanism to a control, a related end-to-end workload and the chapter that explains it. Label the evidence as a measured setting change, a whole-reader comparison or a historical study.
-3. **SQL results** keeps every measured query, per-suite geometric means, absolute medians and slower-query counts. Keep TPC-H and ClickBench separate. Retain the nine-query selection label and disclose missing pairs. The results are development measurements, outside official benchmark certification.
-4. **Raw evidence** links the run manifest, timings, result checks and exact revision. Keep historical figures dated or explicitly labeled historical. Retire a headline when the relevant baseline disappears.
+Start with DuckDB’s [H-MIXED query](../scripts/evidence_hosts.tsv) and DataFusion’s filtered aggregate. Use the same logical data and file revision for each pair. Vary hosts and formats in separate groups. Use only aggregates the format can answer exactly.
 
-## First three experiments
-
-### 1. When should I enable the optimizer?
-
-Start with the current [DataFusion harness](../crates/scandal-bench/benches/datafusion_tpch_clickbench.rs), [targeted rule checks](../crates/scandal-bench/benches/optimizer_rules_bench.rs) and [per-rule switches](../crates/scandal-datafusion-adapter/src/optimizer.rs). Keep the reader, input, build, worker count, cache policy and query fixed. Capture three configurations per candidate rule. Run all rules off, all on and all on except the candidate. Add candidate-only when interactions matter.
-
-| Rule | Positive case | Control that can erase the advantage | Evidence to retain |
-| --- | --- | --- | --- |
-| Top-K zone ordering | Order by a clustered key, limit 10 | Shuffle the key or request most rows | Plan ordering, cutoff updates, zones skipped and bytes |
-| Aggregate pushdown | Min/max with exact summaries | Remove usable statistics or add a residual predicate | Physical aggregate, partials used and rows decoded |
-| Nested field projection | Read a ZIP inside a wide struct | Read every sibling | Requested field mask, physical columns and bytes |
-| Sorted probe join | Sparse semi-join against sorted keys | Dense keys, shuffled build side and anti-join | Join mode, matching ranges and output rows |
-| Unnest pushdown | Project one field from repeated records | Retain the entire element | Physical plan, expanded rows and allocations |
-
-Run the target and counterexample first on local NVMe for both formats, then repeat the I/O-sensitive cases with 30 ms simulated latency. Record the feature flags used to build each binary. Mark unsupported configurations explicitly. Store the optimized plan or a stable extracted record of each rule firing. A rule can be enabled without matching. A plan change can be real without saving time.
-
-Publish the incremental speedup as time without the candidate divided by time with it. Retain the bundle speedup separately. Do not add contributions across interacting rules. Link Q24, Q2 and the largest observed regressions to their actual plans before tagging them with individual rules.
-
-### 2. When do fewer matching rows mean fewer reads?
-
-Use one deterministic event dataset with a narrow numeric filter and a wide string payload. Keep the output IDs and checksums constant across layouts. Compare clustered and shuffled matches at 0%, 0.1%, 1%, 10%, 50% and 100%. Run a narrow projection and a wide projection on Parquet and Vortex. Start with one file on NVMe and simulated 30 ms storage. Hold compression, page sizes, memory limits and worker counts fixed within pairs.
-
-Report requested bytes, range reads, pages decoded, time to first batch and total time. Plot the two layouts against match rate. Include the full scan and any point where late materialization loses. Use a force-early control on the same reader before attributing the change to materialization. The [earlier scheduling experiment](../docs/performance/predicate-work.md) motivates the layout comparison.
-
-### 3. Is a preview cheaper than a full read?
-
-Keep the taxi filters and add a streaming projection. Request 1, 1,024 and all matches. Compare first output, consumer stop and full drain. Include a cancellation after one batch and measure bytes still fetched afterward. Separate setup and file opening from query time. Compare one large file with many small files at the same total size.
-
-Use local storage, controlled latency and a same-region object store. Keep the public S3 path as a separate cross-cloud experiment. Record region, object count, file sizes and retry counts. Verify the returned rows satisfy the filter and the requested count. For unordered limits, allow different valid subsets. Add a deterministic ordering for exact comparison.
-
-## Next, in priority order
-
-| Reader decision | Experiment | What would change the recommendation? |
+| Stage | Physical change | Primary measurement |
 | --- | --- | --- |
-| How much cache should I allocate? | Replay one seeded trace with no cache, constrained memory and enough for the hot set. Vary key skew and cold bursts. | A high hit rate with flat end-to-end time, or a cold penalty that outweighs the savings. |
-| How many simultaneous scans can one process serve? | Hold cores and memory fixed. Compare one, four and sixteen clients mixing previews with full scans. | Throughput rises while interactive latency, peak memory or starvation gets worse. |
-| How large should merge pages be? | Sweep page sizes and overlap. Include disjoint runs and highly interleaved inputs. Repeat with an output sink. | A page size wins only before the sink or only for the first batch. |
-| When should I tune file layout instead of the reader? | Hold the data fixed, vary partition count, sort order and row-group size. Compare a compaction pass with a reader swap. | A layout change saves more bytes or elapsed time for both readers than switching engines. |
+| Host reduction | The host consumes projected values and computes the aggregate. | Rows and bytes leaving the scan, host CPU, completion |
+| Pushed reduction | ScanDAL computes partials from decoded values. Disable statistic-based answers for this control. | Rows handed to the host, decoded values, scan CPU |
+| Exact partials | Permit stored answers for fully covered zones. | Covered zones, metadata bytes, payload bytes per measure |
+| Mixed coverage | Omit one partial or cut through one zone. | Which columns and boundary rows still need decoding |
 
-## How a result earns a place on the front page
+First use count, min and max on Parquet. For Vortex, add sum and the custom partial only where supported. Start with the eight-zone fixture and predicates `k >= 512` and `k >= 513`. The second case must exclude key 512. Scale up until the avoided payload work dominates setup. Include nulls, deletes, missing statistics, overflow and empty input. Compare exact answers with a row-wise reference. Count open and footer cost even when execution reads no data pages. If the host already answers directly from metadata, report that plan and choose a second query that leaves work for ScanDAL.
 
-- **Correctness first.** Store the expected cardinality and a content check, or an explicit invariant for nondeterministic output. Reject incomplete comparisons, mismatched datasets and stale binaries. Never turn a missing baseline into a zero.
-- **Control ordering.** Rotate paired variants within a session and repeat in independent processes. For initial local studies use at least three processes with five measured pairs each, after a separate warmup. Repeat noisy object-store experiments in several time windows. Publish per-process medians and ranges. Treat differences smaller than run-to-run spread as unresolved. Reserve tail percentiles for longer traces with sample counts.
-- **Choose the denominator before capture.** Use the same format and host for a reader swap, the same reader for a feature switch and the same workload for a resource sweep. Report milliseconds alongside speedup. Use an equal-query geometric mean within a suite, never an average across backends or unlike workloads.
-- **Identify the bottleneck.** Keep first output, total elapsed time and physical work from the same execution where possible. Disclose CPU model, workers, build profile, cache state, source and data revisions, memory budget, storage model and excluded work. Distinguish simulated delays from public cloud observations.
-- **Make it reproducible.** Extend the [capture and publication pipeline](README.md) with validated samples, negative tests and a generated view. Use `python3 -m unittest discover -s benchmarks` and `python3 benchmarks/bench.py render --check` offline. Keep timing out of pass/fail CI. Recheck featured comparisons after reader, optimizer or dataset changes.
-- **Test the site with readers.** Ask an engine integrator to decide whether to enable Top-K, a data engineer to pick a layout and an operator to estimate the cost of a cold preview. Have them point to the baseline, a losing case and the raw samples. If they cannot, revise the page before adding another chart.
+### 2. Show how a Top-K cutoff eliminates future reads
+
+Use the latest 32 events, then vary K and the correlation between file order and event time. With the same reader run with neither technique, each technique alone and both together. Keep the host heap and tie policy fixed. Record time to first valid cutoff, zones pruned before a GET, reads already issued, rows leaving the scan, sort input and end-to-end time. Compare the final ordered result with a full sort, including ties. An unordered LIMIT is a separate cancellation test.
+
+### 3. Quantify late materialization
+
+Use a narrow filter and a wide payload. Compare forced eager reads, forced deferral and ScanDAL’s adaptive policy. For each selection rate (0%, 0.1%, 1%, 10%, 50%, 100%), use the same matching IDs in clustered and shuffled layouts. Keep page sizes, codec, worker count and memory budget fixed. Report payload pages fetched, bytes decoded, filter reads, request waves and both first output and completion. The [earlier layout study](../docs/performance/predicate-work.md) motivates this control. Add a host query with a wide projection so the savings are visible above the scan.
+
+### 4. Turn sparse keys into probes
+
+Start with 32 keys in eight clusters. Sweep key count, locality, sort order, misses and duplicates. Compare the host’s default join with the same ScanDAL source, then enable only the sorted-probe rewrite. Count searches, key ranges skipped, payload pages read and emitted rows. Check semi-join, anti-join and null semantics separately. For known row IDs compare direct gather with scanning the same selected rows. Measure repeated access and cache pollution in a second experiment with a fixed trace and memory budget.
+
+### 5. Extend the same method
+
+- Nested projection and unnest pushdown. Select one ZIP code from a wide nested record. Track requested leaves, siblings decoded, expansion and allocation. Compare with projecting the full structure.
+- Compressed filters. Hold the predicate and strings fixed, vary dictionary cardinality, and count predicate evaluations, decoded values and CPU.
+- Reuse and scheduling. Compare the same selected pages under separate and coalesced reads. Record bytes, GETs, peak concurrency, cancellation waste and first output. Repeat under concurrent scans with a fixed memory budget.
+
+## Measurement and release checks
+
+- **Keep three baselines separate.** Compare the native host plan with ScanDAL for adoption, the same reader with one feature off and on for attribution, and the previous revision for regression detection. Where rules interact, run all enabled except the candidate as well. The [DataFusion switches](../crates/scandal-datafusion-adapter/src/optimizer.rs) are the starting point.
+- **Verify each execution.** Save the query, input identity, optimized plan, fired rules, selected rows, output digest and counters together. Reject mismatches. Label unsupported and missing pairs. Never infer a rule from SQL text or a speedup.
+- **Repeat under controlled conditions.** Start on local NVMe, then use a controlled 30 ms delay and real object storage for I/O-sensitive cases. Record region, transport, cache state, workers and memory limits. Rotate variants in independent processes. Start with three processes and five warm pairs per process, retain cold starts separately and repeat noisy cloud trials in different windows. Publish individual samples and ranges. Avoid tail claims from short traces.
+- **Publish both units.** Show baseline and candidate milliseconds, speedup (baseline divided by candidate), and the physical work removed. Use a geometric mean only across comparable query pairs within one suite. A 24 to 3 MiB reduction is a byte saving. It does not establish an 8× speedup.
+- **Treat losses as bugs to investigate.** Preserve all pairs in the results. For reproducible slowdowns save a minimized fixture and compare the first divergent plan or counter. Re-run after the fix. Check for setup, scheduling or CPU costs that remain after the feature removes work.
+- **Keep results reproducible.** Extend the [publication pipeline](README.md) with validated samples, negative tests and generated views. Run `python3 -m unittest discover -s benchmarks` and `python3 benchmarks/bench.py render --check` offline. Keep wall-clock timing out of pass/fail CI.
+- **Review with readers.** Ask an engine integrator what changed in the plan, a storage engineer what the file must expose, and an operator which work was saved. Each should be able to find the control, the measured result and a case where the feature cannot apply from the same page.
