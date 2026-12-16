@@ -486,7 +486,6 @@ struct CachedZoneStatsEntry {
 }
 
 type CachedSlotEntry = (LayoutRef, Option<LayoutRef>);
-type CachedChunkOffsetsEntry = (LayoutRef, Arc<[u64]>);
 type CachedMorselWindowsEntry = (
     LayoutRef,
     Option<Box<[FieldOrdinal]>>,
@@ -505,6 +504,7 @@ type CachedListElementsEntry = (LayoutRef, Option<Arc<SubtreeDemand>>, Weak<Plan
 pub struct DecodedZoneStatsCache {
     // A suspended file open can hand the cache to an owned decoder.
     entries: Arc<RwLock<FxHashMap<(ObjectId, u32), CachedZoneStatsEntry>>>,
+    single_file: bool,
 }
 
 impl DecodedZoneStatsCache {
@@ -512,6 +512,24 @@ impl DecodedZoneStatsCache {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates an empty single-file `DecodedZoneStatsCache` that normalizes all
+    /// `ObjectId` keys to `ObjectId(0)` so entries persist across queries.
+    #[must_use]
+    pub fn new_single_file() -> Self {
+        Self {
+            entries: Arc::new(RwLock::new(FxHashMap::default())),
+            single_file: true,
+        }
+    }
+
+    const fn key(&self, object_id: ObjectId, segment_id: u32) -> (ObjectId, u32) {
+        if self.single_file {
+            (ObjectId(0), segment_id)
+        } else {
+            (object_id, segment_id)
+        }
     }
 
     /// Returns `true` if `segment_id` (`ObjectId(0)`) is already cached.
@@ -523,7 +541,9 @@ impl DecodedZoneStatsCache {
     /// Returns `true` if `(object_id, segment_id)` is already cached.
     #[must_use]
     pub fn contains_for_object(&self, object_id: ObjectId, segment_id: u32) -> bool {
-        self.entries.read().contains_key(&(object_id, segment_id))
+        self.entries
+            .read()
+            .contains_key(&self.key(object_id, segment_id))
     }
 
     /// Looks up a cached `(StructArray, Arc<[ZoneStats]>)` by `segment_id` (`ObjectId(0)`).
@@ -559,7 +579,11 @@ impl DecodedZoneStatsCache {
         object_id: ObjectId,
         segment_id: u32,
     ) -> Option<(StructArray, Arc<[ZoneStats]>, Arc<PrebuiltZoneStatColumns>)> {
-        let entry = self.entries.read().get(&(object_id, segment_id)).cloned()?;
+        let entry = self
+            .entries
+            .read()
+            .get(&self.key(object_id, segment_id))
+            .cloned()?;
         let stats = entry
             .stats
             .get()
@@ -576,7 +600,7 @@ impl DecodedZoneStatsCache {
         segment_id: u32,
     ) -> Option<Arc<[ZoneStats]>> {
         let entries = self.entries.try_read()?;
-        let stats = entries.get(&(object_id, segment_id))?.stats.get()?;
+        let stats = entries.get(&self.key(object_id, segment_id))?.stats.get()?;
         stats.as_ref().ok().cloned()
     }
 
@@ -587,7 +611,12 @@ impl DecodedZoneStatsCache {
         segment_id: u32,
         extract: impl FnOnce(&StructArray) -> VortexResult<Vec<ZoneStats>>,
     ) -> VortexResult<Arc<[ZoneStats]>> {
-        let Some(entry) = self.entries.read().get(&(object_id, segment_id)).cloned() else {
+        let Some(entry) = self
+            .entries
+            .read()
+            .get(&self.key(object_id, segment_id))
+            .cloned()
+        else {
             vortex_bail!("missing decoded zone table for segment {segment_id}");
         };
         // The table is immutable. Extraction and any decode error are

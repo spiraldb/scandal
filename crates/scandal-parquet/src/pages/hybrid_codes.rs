@@ -8,7 +8,7 @@ use parquet::basic::Encoding;
 use parquet::column::page::Page;
 use parquet::util::bit_util::BitPacking;
 use vortex_array::validity::Validity;
-use vortex_buffer::{BitBuffer, Buffer, BufferMut};
+use vortex_buffer::{BitBuffer, BitBufferMut, Buffer, BufferMut, ByteBuffer};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 
 /// Decoded validity representation of a flat Parquet data page (`max_rep_level == 0`).
@@ -21,7 +21,7 @@ pub enum PageValidity {
     AllValid(usize),
     /// Optional column with explicit row-level validity flags and pre-counted `present_count`.
     Nullable {
-        valid: Vec<bool>,
+        valid: BitBuffer,
         present_count: usize,
     },
 }

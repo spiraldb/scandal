@@ -5,14 +5,14 @@ use loom::sync::Arc;
 #[cfg(all(loom, feature = "loom"))]
 use loom::sync::Mutex;
 #[cfg(all(loom, feature = "loom"))]
-use loom::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use loom::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 #[cfg(not(all(loom, feature = "loom")))]
 use parking_lot::Mutex;
 #[cfg(not(all(loom, feature = "loom")))]
 use std::sync::Arc;
 #[cfg(not(all(loom, feature = "loom")))]
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -223,6 +223,11 @@ impl RowLimit {
 
     /// Tightens `delivery_cutoff_row_hint` monotonically downward (`fetch_min`).
     pub fn tighten_cutoff(&self, candidate_row: u64) {
+        let _ = self.try_tighten_cutoff(candidate_row);
+    }
+
+    /// Tightens `delivery_cutoff_row_hint` monotonically downward, returning `true` if lowered.
+    pub(crate) fn try_tighten_cutoff(&self, candidate_row: u64) -> bool {
         let mut cur = self.delivery_cutoff_row_hint.load(Ordering::Acquire);
         while candidate_row < cur {
             match self.delivery_cutoff_row_hint.compare_exchange_weak(
@@ -231,10 +236,11 @@ impl RowLimit {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => break,
+                Ok(_) => return true,
                 Err(actual) => cur = actual,
             }
         }
+        false
     }
 }
 
@@ -243,6 +249,8 @@ struct OrderBufferState<T> {
     total_rows: u64,
     remaining_limit: Option<u64>,
     ready: BTreeMap<u64, OrderedSpan<T>>,
+    contiguous_prefix_end: u64,
+    contiguous_prefix_rows: u64,
     buffered_bytes: usize,
     exhausted: bool,
 }
@@ -264,10 +272,28 @@ impl<T> OrderBufferState<T> {
         if *remaining == 0 {
             self.exhausted = true;
             *tail = mem::take(&mut self.ready);
+            self.contiguous_prefix_end = self.next_delivery_row;
+            self.contiguous_prefix_rows = 0;
             self.buffered_bytes = 0;
             limit.tighten_cutoff(self.next_delivery_row);
         }
         take
+    }
+
+    fn advance_contiguous_prefix(&mut self) {
+        self.contiguous_prefix_end = self.contiguous_prefix_end.max(self.next_delivery_row);
+        for (&start, span) in self.ready.range(self.contiguous_prefix_end..) {
+            if start > self.contiguous_prefix_end {
+                break;
+            }
+            let end = span.delivery_row_range().end;
+            if end > self.contiguous_prefix_end {
+                self.contiguous_prefix_end = end;
+                if let OrderedSpan::Batch { emitted_rows, .. } = span {
+                    self.contiguous_prefix_rows += *emitted_rows;
+                }
+            }
+        }
     }
 
     /// A stalled pioneer can be followed by arbitrarily many pruned
@@ -299,6 +325,9 @@ struct OrderBufferInner<T> {
     limit: RowLimit,
     queue: WaitQueue,
     reorder_ceiling_bytes: AtomicUsize,
+    next_delivery_row: AtomicU64,
+    buffered_bytes: AtomicUsize,
+    exhausted: AtomicBool,
 }
 
 /// Interval-keyed reorder buffer for `ScanOrder::RowOrdered` (`R2`, `R20`, `S0`).
@@ -348,12 +377,17 @@ impl<T: ByteWeighted> OrderBuffer<T> {
                     total_rows,
                     remaining_limit: limit,
                     ready: BTreeMap::new(),
+                    contiguous_prefix_end: 0,
+                    contiguous_prefix_rows: 0,
                     buffered_bytes: 0,
                     exhausted,
                 }),
                 limit: row_limit,
                 queue: WaitQueue::new(),
                 reorder_ceiling_bytes: AtomicUsize::new(Self::DEFAULT_REORDER_CEILING_BYTES),
+                next_delivery_row: AtomicU64::new(0),
+                buffered_bytes: AtomicUsize::new(0),
+                exhausted: AtomicBool::new(exhausted),
             }),
         }
     }

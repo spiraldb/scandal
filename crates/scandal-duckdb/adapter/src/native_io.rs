@@ -550,10 +550,11 @@ impl DuckDbIo {
         if reads.len() == 0 {
             return DrainOutcome::Empty;
         }
-        if reads
-            .as_slice()
-            .iter()
-            .all(|(r, _)| is_local_location(&r.identity.location))
+        if !self.0.has_remote_objects.load(Ordering::Relaxed)
+            || reads
+                .as_slice()
+                .iter()
+                .all(|(r, _)| is_local_location(&r.identity.location))
         {
             for read in reads {
                 self.perform_inline(read);

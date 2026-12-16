@@ -30,7 +30,9 @@ pub(crate) fn reconcile_batch(
     }
 
     let source = batch.schema();
-    if is_identity_perm && source == *projected_schema {
+    if Arc::ptr_eq(&source, projected_schema)
+        || (is_identity_perm && source.as_ref() == projected_schema.as_ref())
+    {
         return Ok(batch);
     }
 
