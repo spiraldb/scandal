@@ -319,19 +319,21 @@ impl WorkerScheduler {
         }
         Ok(SchedulingDecision {
             demand,
-            // Adjacent small reads can share a remote round trip.
-            // Reconsider after every claim. A single above-floor estimate,
-            // ready task or outstanding expansion closes this opportunity.
+            // Until the bound arrives, only coalesce tiny remote reads.
+            // Once the predicate can filter, overlap adjacent chunks within
+            // the same task and byte budgets, rechecking at every claim.
             overlap_chunks: self.rtt_ns >= ObjectLatencyProfile::HIGH_LATENCY_RTT_NS
                 && !demand.prefix
-                && matches!(
-                    demand.feedback,
-                    Feedback::Predicate | Feedback::InitialFilter
-                )
                 && pipeline.pending_expansions == 0
                 && (1..REMOTE_CHUNK_WINDOW).contains(&tasks.pending_count)
                 && tasks.ready_count == 0
-                && tasks.pending_bytes == tasks.pending_count.saturating_mul(MIN_PENDING_BYTES),
+                && match demand.feedback {
+                    Feedback::Predicate => true,
+                    Feedback::InitialFilter | Feedback::Unbound => {
+                        tasks.pending_bytes == tasks.pending_count.saturating_mul(MIN_PENDING_BYTES)
+                    }
+                    Feedback::None | Feedback::Revisit => false,
+                },
             expansion,
             payload,
         })

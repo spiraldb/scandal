@@ -7,6 +7,7 @@ use crate::scan::planner::traversal::Feedback;
 struct Chunks {
     dtype: DType,
     objects: [ObjectId; 2],
+    bytes: u32,
 }
 
 impl PartitionRowIndex for Chunks {
@@ -45,7 +46,7 @@ impl PartitionSource for Chunks {
         let leaf = CountingLeaf {
             arr: PrimitiveArray::from_iter([idx as i64, 42]).into_array(),
             object: Some(self.objects[idx]),
-            byte_len: 128,
+            byte_len: self.bytes,
             decodes: Arc::default(),
         };
         Ok(Arc::new(Plan::Struct {
@@ -60,6 +61,11 @@ impl PartitionSource for Chunks {
 
 #[test]
 fn tightening_between_remote_completions_applies_to_both_chunks() -> VortexResult<()> {
+    check_tightening(128, None)?;
+    check_tightening(64 * 1024, Some(100))
+}
+
+fn check_tightening(bytes: u32, initial: Option<i64>) -> VortexResult<()> {
     let sched = Arc::new(IoScheduler::new(IoLimits::object_storage(), None));
     let dtype = DType::Struct(
         StructFields::new(
@@ -70,11 +76,14 @@ fn tightening_between_remote_completions_applies_to_both_chunks() -> VortexResul
     );
     let plan = Plan::from_partition_source(Arc::new(Chunks {
         dtype: dtype.clone(),
+        bytes,
         objects: ["a", "b"].map(|name| {
-            sched.register(ObjectSpec::object_storage(name, Some(128)).with_rtt_ns(30_000_000))
+            sched.register(
+                ObjectSpec::object_storage(name, Some(u64::from(bytes))).with_rtt_ns(30_000_000),
+            )
         }),
     }));
-    let bound = Arc::new(Mutex::new(None));
+    let bound = Arc::new(Mutex::new(initial.map(ScalarValue::from)));
     let reader = Arc::clone(&bound);
     let threshold = dynamic(
         CompareOperator::Lt,
@@ -101,8 +110,20 @@ fn tightening_between_remote_completions_applies_to_both_chunks() -> VortexResul
             .traversal_constraints(false, false, true, None)
             .feedback)
     };
-    assert_eq!(classify(aggregate)?, Feedback::Predicate);
-    assert_eq!(classify(request.clone())?, Feedback::InitialFilter);
+    let feedback = if initial.is_some() {
+        Feedback::Predicate
+    } else {
+        Feedback::Unbound
+    };
+    assert_eq!(classify(aggregate)?, feedback);
+    assert_eq!(
+        classify(request.clone())?,
+        if initial.is_some() {
+            Feedback::Predicate
+        } else {
+            Feedback::InitialFilter
+        }
+    );
     let scan = Scan::open_with_scheduler(
         plan.clone(),
         request.clone(),
@@ -115,7 +136,7 @@ fn tightening_between_remote_completions_applies_to_both_chunks() -> VortexResul
             .planner
             .traversal_constraints(false, false, false, None)
             .feedback,
-        Feedback::Predicate
+        feedback
     );
     worker.plan_until_blocked()?;
     let mut reads = Vec::new();
@@ -125,7 +146,7 @@ fn tightening_between_remote_completions_applies_to_both_chunks() -> VortexResul
         sched.complete(
             read.id,
             Ok(PhysicalReadResult::new(
-                BufferHandle::new_host(ByteBuffer::zeroed(128)),
+                BufferHandle::new_host(ByteBuffer::zeroed(bytes as usize)),
                 None,
             )),
         );

@@ -194,10 +194,25 @@ fn pending_morsels_spend_the_task_window_while_opens_keep_their_own_allowance() 
 }
 
 #[test]
-fn remote_overlap_only_relaxes_predicate_feedback_for_small_chunk_reads() {
+fn remote_chunk_overlap_waits_for_a_bound_except_for_tiny_reads() {
     let remote = ObjectLatencyProfile::HIGH_LATENCY_RTT_NS;
     for (feedback, prefix, rtt_ns, bytes, overlap) in [
-        (Feedback::Predicate, false, remote, MIN_PENDING_BYTES, true),
+        (Feedback::Unbound, false, remote, MIN_PENDING_BYTES, true),
+        (
+            Feedback::Unbound,
+            false,
+            remote,
+            MIN_PENDING_BYTES + 1,
+            false,
+        ),
+        (
+            Feedback::InitialFilter,
+            false,
+            remote,
+            MIN_PENDING_BYTES + 1,
+            false,
+        ),
+        (Feedback::Predicate, false, remote, 64 * 1024, true),
         (
             Feedback::InitialFilter,
             false,
@@ -212,13 +227,6 @@ fn remote_overlap_only_relaxes_predicate_feedback_for_small_chunk_reads() {
             false,
             remote - 1,
             MIN_PENDING_BYTES,
-            false,
-        ),
-        (
-            Feedback::Predicate,
-            false,
-            remote,
-            MIN_PENDING_BYTES + 1,
             false,
         ),
     ] {
@@ -253,6 +261,36 @@ fn remote_overlap_only_relaxes_predicate_feedback_for_small_chunk_reads() {
             .choose(&turn, idle, demand, || CAPACITY, || false)
             .unwrap();
         assert_eq!(required.admits(SubtreeStep::Chunk), Ok(()));
+    }
+}
+
+#[test]
+fn a_bound_does_not_override_limits_or_byte_admission() {
+    let mut scheduler = WorkerScheduler {
+        saw_payload: true,
+        rtt_ns: ObjectLatencyProfile::HIGH_LATENCY_RTT_NS,
+        ..Default::default()
+    };
+    for (limited, bytes, reason) in [
+        (true, 64 * 1024, SchedulingStopReason::Window),
+        (
+            false,
+            CAPACITY.fair_share_bytes,
+            SchedulingStopReason::Memory,
+        ),
+    ] {
+        let pipeline = pending(bytes);
+        let turn = scheduler.begin(pipeline);
+        let demand = TraversalConstraints {
+            limited,
+            feedback: Feedback::Predicate,
+            ..QUERY
+        };
+        let choice = scheduler.choose(&turn, pipeline, demand, || CAPACITY, || false);
+        assert_eq!(
+            choice.and_then(|decision| decision.admits(SubtreeStep::Chunk)),
+            Err(reason)
+        );
     }
 }
 
