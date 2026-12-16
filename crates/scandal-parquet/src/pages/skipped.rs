@@ -13,7 +13,7 @@ use std::sync::{Arc, OnceLock};
 use bytes::Bytes;
 use parquet::basic::Encoding;
 use parquet::column::page::Page;
-use parquet::file::metadata::ColumnChunkMetaData;
+use parquet::file::metadata::{ColumnChunkMetaData, ParquetMetaData};
 use parquet::file::page_index::offset_index::PageLocation;
 use parquet::schema::types::ColumnDescPtr;
 use vortex_array::arrays::{ChunkedArray, DictArray, PrimitiveArray};
@@ -30,26 +30,25 @@ use vortex_mask::Mask;
 use scandal::plan::RowSet;
 
 use super::decompress::{
-    FastPageDecompressor, PageRangePlanner, PageStream, SharedBoundaryPageCache, SparseChunkReader,
+    PageRangePlanner, PageStream, SharedBoundaryPageCache, SparseChunkReader,
     should_cache_boundary_page,
 };
 use super::dict::{DecodedDictValues, ParquetDictDecoder};
-use super::hybrid_codes::{DefLevelSplitter, HybridRleDecoder, PageValidity};
+use super::hybrid_codes::{DefLevelSplitter, HybridRleDecoder, PageValidity, SelectedCodes};
 use super::plain::PlainDecoder;
 
-struct PlannedPageWork {
-    loc: PageLocation,
+/// Compatibility name for the unified flat column decoder.
+pub use super::ParquetPageDecoder as SkippedPageDecoder;
+
+struct PlannedPageWork<'a> {
+    loc: &'a PageLocation,
     page_start: u64,
     page_end: u64,
     page_rows: usize,
     local_runs: Vec<Range<usize>>,
 }
 
-/// Stateless `RowSet`-driven skipped Parquet dictionary-codes and deferred-UTF8 `DictArray` decoder.
-#[derive(Debug, Default)]
-pub struct SkippedPageDecoder;
-
-impl SkippedPageDecoder {
+impl super::ParquetPageDecoder {
     /// Decodes `rows` (`0..window_len` inside `window_range` of `0..rg_rows`) from `slices`
     /// into a Vortex [`ArrayRef`] of `dtype`, preserving `DictArray` with deferred UTF-8 validation.
     #[expect(clippy::too_many_arguments)]
@@ -100,18 +99,24 @@ impl SkippedPageDecoder {
         shared_dict: Option<&OnceLock<Arc<DecodedDictValues>>>,
         eager_dict: bool,
     ) -> VortexResult<ArrayRef> {
+        let bounds = PageRangePlanner::validate_chunk_bounds(col_meta, file_len)?;
+        let locations = locations
+            .filter(|l| PageRangePlanner::offset_index_is_sound(l, &bounds, rg_rows))
+            .map(Arc::from);
         Self::decode_column_with_cache(
             col_meta,
             descr,
             dtype,
             file_len,
             rg_rows,
-            locations,
+            locations.as_ref(),
             window_range,
             rows,
             slices,
             shared_dict,
             eager_dict,
+            None,
+            None,
             None,
         )
     }
@@ -124,17 +129,19 @@ impl SkippedPageDecoder {
         dtype: &DType,
         file_len: u64,
         rg_rows: u64,
-        locations: Option<&[PageLocation]>,
+        locations: Option<&Arc<[PageLocation]>>,
         window_range: &Range<u64>,
         rows: &RowSet,
         slices: &[(Range<u64>, Bytes)],
         shared_dict: Option<&OnceLock<Arc<DecodedDictValues>>>,
         eager_dict: bool,
+        shared_dict_page: Option<Arc<OnceLock<Page>>>,
+        cached_meta: Option<&OnceLock<Arc<ParquetMetaData>>>,
         boundary_page_cache: Option<&Arc<SharedBoundaryPageCache>>,
     ) -> VortexResult<ArrayRef> {
         vortex_ensure!(
             descr.max_rep_level() == 0 && descr.max_def_level() <= 1,
-            "SkippedPageDecoder handles flat columns (max_rep_level=0, max_def_level<=1); got rep={}, def={}",
+            "ParquetPageDecoder handles flat columns (max_rep_level=0, max_def_level<=1); got rep={}, def={}",
             descr.max_rep_level(),
             descr.max_def_level()
         );
@@ -150,22 +157,19 @@ impl SkippedPageDecoder {
             rows,
             slices,
             eager_dict,
-            None,
-            None,
-            None,
+            shared_dict_page,
+            cached_meta,
             boundary_page_cache.map(Arc::clone),
         )? {
             return Ok(arr);
         }
 
-        let chunk_range = PageRangePlanner::validate_chunk_bounds(col_meta, file_len)?;
         let rg_runs = PageRangePlanner::to_rg_row_runs(rows, window_range, rg_rows);
         if rg_runs.is_empty() {
             return Self::empty_column_array(descr, dtype);
         }
 
-        let sound_locs =
-            locations.filter(|l| PageRangePlanner::offset_index_is_sound(l, &chunk_range, rg_rows));
+        let sound_locs = locations.map(AsRef::as_ref);
         let reader = Arc::new(SparseChunkReader::from_slices(file_len, slices)?);
 
         let mut local_dict: Option<Arc<DecodedDictValues>> =
@@ -181,16 +185,16 @@ impl SkippedPageDecoder {
                 .first()
                 .map(|r| r.start)
                 .zip(rg_runs.last().map(|r| r.end));
-            let pages = Self::load_indexed_pages(
-                &reader,
-                col_meta,
-                rg_rows,
-                window_range,
-                req_bounds,
-                &work,
-                boundary_page_cache.map(Arc::as_ref),
-            )?;
-            for (item, page) in work.iter().zip(pages.iter()) {
+            for item in &work {
+                let page = &Self::load_indexed_page(
+                    &reader,
+                    col_meta,
+                    rg_rows,
+                    window_range,
+                    req_bounds,
+                    item,
+                    boundary_page_cache.map(Arc::as_ref),
+                )?;
                 let chunk = Self::decode_deferred_page(
                     page,
                     item.page_rows,
@@ -320,6 +324,9 @@ impl SkippedPageDecoder {
         rows: &RowSet,
         slices: &[(Range<u64>, Bytes)],
     ) -> VortexResult<ArrayRef> {
+        let bounds = PageRangePlanner::validate_chunk_bounds(col_meta, file_len)?;
+        let locations =
+            locations.filter(|l| PageRangePlanner::offset_index_is_sound(l, &bounds, rg_rows));
         Self::decode_dict_codes_column_with_cache_id(
             col_meta,
             descr,
@@ -358,9 +365,7 @@ impl SkippedPageDecoder {
                 Nullability::NonNullable
             },
         );
-        let chunk_range = PageRangePlanner::validate_chunk_bounds(col_meta, file_len)?;
-        let sound_locs =
-            locations.filter(|l| PageRangePlanner::offset_index_is_sound(l, &chunk_range, rg_rows));
+        let sound_locs = locations;
         let reader = Arc::new(SparseChunkReader::from_slices(file_len, slices)?);
 
         if rows.is_bitmap()
@@ -379,9 +384,13 @@ impl SkippedPageDecoder {
                 return Ok(builder_with_capacity(&codes_dtype, 0).finish());
             }
             let win_end = window_range.start.saturating_add(effective_win_len);
-            let mut work: Vec<PlannedPageWork> = Vec::new();
-            let mut selections = Vec::new();
-            for (page_idx, loc) in locs.iter().enumerate() {
+            let mut fused_codes = BufferMut::<u32>::with_capacity(total_sel_rows);
+            let mut validity_buf: Option<BitBufferMut> = None;
+            let mut scratch = BufferMut::<u32>::empty();
+            let first = locs
+                .partition_point(|loc| loc.first_row_index.cast_unsigned() <= window_range.start)
+                .saturating_sub(1);
+            for (page_idx, loc) in locs.iter().enumerate().skip(first) {
                 let page_start = u64::try_from(loc.first_row_index).unwrap_or(0);
                 if page_start >= win_end {
                     break;
@@ -396,97 +405,90 @@ impl SkippedPageDecoder {
                     continue;
                 }
                 let local_span = (abs_lo - window_range.start)..(abs_hi - window_range.start);
-                if let Some(mask) = rows.slice_to_mask(local_span) {
-                    let page_rows = usize::try_from(page_end.saturating_sub(page_start))
-                        .map_err(|e| vortex_err!("Page row count overflow: {e}"))?;
-                    let page_offset = usize::try_from(abs_lo - page_start)
-                        .map_err(|e| vortex_err!("Page offset overflow: {e}"))?;
-                    work.push(PlannedPageWork {
-                        loc: loc.clone(),
-                        page_start,
-                        page_end,
-                        page_rows,
-                        local_runs: Vec::new(),
-                    });
-                    selections.push((page_offset, mask));
-                }
-            }
-            if work.is_empty() {
-                return Ok(builder_with_capacity(&codes_dtype, 0).finish());
-            }
-            let pages = Self::load_indexed_pages(
-                &reader,
-                col_meta,
-                rg_rows,
-                window_range,
-                None,
-                &work,
-                boundary_page_cache,
-            )?;
-            // Leave one vector of slack for append_filtered's final SIMD store.
-            let mut fused_codes =
-                BufferMut::<u32>::with_capacity(total_sel_rows.saturating_add(16));
-            let mut validity_buf: Option<BitBufferMut> = None;
-            let mut scratch = BufferMut::<u32>::empty();
-            for ((item, page), (offset, mask)) in work.iter().zip(&pages).zip(selections) {
+                let Some(mask) = rows.slice_to_mask(local_span) else {
+                    continue;
+                };
+                let offset = usize::try_from(abs_lo - page_start)?;
+                let item = PlannedPageWork {
+                    loc,
+                    page_start,
+                    page_end,
+                    page_rows: usize::try_from(page_end - page_start)?,
+                    local_runs: Vec::new(),
+                };
+                let page = Self::load_indexed_page(
+                    &reader,
+                    col_meta,
+                    rg_rows,
+                    window_range,
+                    None,
+                    &item,
+                    boundary_page_cache,
+                )?;
                 vortex_ensure!(
                     page.is_data_page() && usize::try_from(page.num_values())? == item.page_rows,
                     "Parquet dictionary page row count disagrees with offset index"
                 );
                 let (encoded, validity) =
-                    DefLevelSplitter::split_flat_page(page, descr.max_def_level())?;
-                let prior_len = fused_codes.len();
-                let direct = validity.is_all_present() && mask.true_count() == item.page_rows;
-                scratch.clear();
-                Self::append_present_codes(
-                    page,
-                    &encoded,
-                    validity.present_count(),
-                    dict_len,
-                    if direct {
-                        &mut fused_codes
-                    } else {
-                        &mut scratch
-                    },
-                )?;
-                let span = offset..offset + mask.len();
-                let scattered;
-                let codes = if let PageValidity::Nullable { valid, .. } = &validity {
-                    let bits = validity_buf.get_or_insert_with(|| {
-                        let mut bits = BitBufferMut::with_capacity(total_sel_rows);
-                        bits.append_n(true, prior_len);
-                        bits
-                    });
-                    let valid = &valid[span.clone()];
+                    DefLevelSplitter::split_flat_page(&page, descr.max_def_level())?;
+                if validity.is_all_present() && mask.true_count() == item.page_rows {
+                    Self::append_present_codes(
+                        &page,
+                        &encoded,
+                        item.page_rows,
+                        dict_len,
+                        &mut fused_codes,
+                    )?;
+                    if let Some(bits) = &mut validity_buf {
+                        bits.append_n(true, item.page_rows);
+                    }
+                    continue;
+                }
+                // The unpacker works in blocks of 32. Once the selected
+                // positions can touch every block, compact its output in
+                // bulk. Null levels still require mapping rows to codes.
+                if validity.is_all_present() && mask.true_count() >= item.page_rows.div_ceil(32) {
+                    scratch.clear();
+                    Self::append_present_codes(
+                        &page,
+                        &encoded,
+                        item.page_rows,
+                        None,
+                        &mut scratch,
+                    )?;
+                    let span = &scratch.as_slice()[offset..offset + mask.len()];
+                    let start = fused_codes.len();
                     match &mask {
-                        Mask::Values(values) => values
-                            .bit_buffer()
-                            .for_each_set_index(|i| bits.append(valid[i])),
-                        Mask::AllTrue(_) => {
-                            for &v in valid {
-                                bits.append(v);
-                            }
+                        Mask::Values(values) => {
+                            append_filtered(span, values.selection(), &mut fused_codes)
                         }
+                        Mask::AllTrue(_) => fused_codes.extend_from_slice(span),
                         Mask::AllFalse(_) => continue,
                     }
-                    scattered = PlainDecoder::scatter_slice(scratch.as_slice(), &validity);
-                    scattered.as_slice()
-                } else {
+                    if let Some(len) = dict_len {
+                        vortex_ensure!(
+                            fused_codes.as_slice()[start..]
+                                .iter()
+                                .all(|&code| (code as usize) < len),
+                            "Selected dictionary code out of bounds"
+                        );
+                    }
                     if let Some(bits) = &mut validity_buf {
                         bits.append_n(true, mask.true_count());
                     }
-                    if direct {
-                        continue;
-                    }
-                    scratch.as_slice()
-                };
-                match &mask {
-                    Mask::Values(values) => {
-                        append_filtered(&codes[span], values.selection(), &mut fused_codes)
-                    }
-                    Mask::AllTrue(_) => fused_codes.extend_from_slice(&codes[span]),
-                    Mask::AllFalse(_) => {}
+                    continue;
                 }
+                let bits = mask.to_bit_buffer();
+                Self::append_selection(
+                    &page,
+                    &encoded,
+                    &validity,
+                    bits.set_indices().map(|i| i + offset),
+                    dict_len,
+                    &mut fused_codes,
+                    &mut validity_buf,
+                    None,
+                )?;
             }
             debug_assert_eq!(fused_codes.len(), total_sel_rows);
             debug_assert!(
@@ -546,7 +548,7 @@ impl SkippedPageDecoder {
                     if let PageValidity::Nullable { valid, .. } = levels {
                         let bits = validity_buf.get_or_insert_with(new_validity);
                         let mut present = scratch.as_slice().iter();
-                        for live in valid {
+                        for live in valid.iter() {
                             bits.append(live);
                             fused_codes.push(if live {
                                 *present.next().ok_or_else(|| {
@@ -581,16 +583,16 @@ impl SkippedPageDecoder {
             if work.is_empty() {
                 return Ok(builder_with_capacity(&codes_dtype, 0).finish());
             }
-            let pages = Self::load_indexed_pages(
-                &reader,
-                col_meta,
-                rg_rows,
-                window_range,
-                None,
-                &work,
-                boundary_page_cache,
-            )?;
-            for (item, page) in work.iter().zip(pages.iter()) {
+            for item in &work {
+                let page = &Self::load_indexed_page(
+                    &reader,
+                    col_meta,
+                    rg_rows,
+                    window_range,
+                    None,
+                    item,
+                    boundary_page_cache,
+                )?;
                 append_page(page, item.page_rows, &item.local_runs)?;
             }
         } else {
@@ -682,11 +684,11 @@ impl SkippedPageDecoder {
         local_runs
     }
 
-    fn collect_indexed_work(
-        locs: &[PageLocation],
+    fn collect_indexed_work<'a>(
+        locs: &'a [PageLocation],
         rg_rows: u64,
         rg_runs: &[Range<u64>],
-    ) -> VortexResult<Vec<PlannedPageWork>> {
+    ) -> VortexResult<Vec<PlannedPageWork<'a>>> {
         if locs.is_empty() || rg_runs.is_empty() {
             return Ok(Vec::new());
         }
@@ -720,7 +722,7 @@ impl SkippedPageDecoder {
                 Self::clip_runs_to_page(rg_runs, run_idx, page_start, page_end, page_rows);
             if !local_runs.is_empty() {
                 work.push(PlannedPageWork {
-                    loc: loc.clone(),
+                    loc,
                     page_start,
                     page_end,
                     page_rows,
@@ -731,77 +733,25 @@ impl SkippedPageDecoder {
         Ok(work)
     }
 
-    fn load_indexed_pages(
+    fn load_indexed_page(
         reader: &Arc<SparseChunkReader>,
         col_meta: &ColumnChunkMetaData,
         rg_rows: u64,
         window_range: &Range<u64>,
         req_bounds: Option<(u64, u64)>,
-        work: &[PlannedPageWork],
+        item: &PlannedPageWork<'_>,
         boundary_page_cache: Option<&SharedBoundaryPageCache>,
-    ) -> VortexResult<Vec<Page>> {
-        let uncomp = matches!(
-            col_meta.compression(),
-            parquet::basic::Compression::UNCOMPRESSED
-        );
-        let mut resolved: Vec<Option<Page>> = Vec::with_capacity(work.len());
-        let mut fallback_misses: Vec<(usize, u64, usize, bool)> = Vec::new();
-        let mut fallback_locs: Vec<PageLocation> = Vec::new();
-
-        for (i, item) in work.iter().enumerate() {
-            let off = u64::try_from(item.loc.offset)
-                .map_err(|e| vortex_err!("Invalid page offset: {e}"))?;
-            let len = usize::try_from(item.loc.compressed_page_size)
-                .map_err(|e| vortex_err!("Invalid compressed_page_size: {e}"))?;
-            let straddles_window = !uncomp
-                && should_cache_boundary_page(
-                    item.page_start,
-                    item.page_end,
-                    rg_rows,
-                    window_range,
-                    req_bounds,
-                );
-            let raw = reader.slice_range(off, len)?;
-            if straddles_window
-                && let Some(cache) = boundary_page_cache
-                && let Some(cached) = cache.get(off, len)
-            {
-                resolved.push(Some(cached));
-            } else if let Some(page) = FastPageDecompressor::try_decode_page(&raw, off, col_meta)? {
-                if straddles_window && let Some(cache) = boundary_page_cache {
-                    cache.insert(off, len, &page);
-                }
-                resolved.push(Some(page));
-            } else {
-                resolved.push(None);
-                fallback_locs.push(item.loc.clone());
-                fallback_misses.push((i, off, len, straddles_window));
-            }
-        }
-
-        if !fallback_locs.is_empty() {
-            let mut stream =
-                PageStream::try_new(Arc::clone(reader), col_meta, rg_rows, Some(fallback_locs))?;
-            if let Some(peek) = stream.peek_next()?
-                && peek.is_dictionary
-            {
-                stream.skip_next()?;
-            }
-            for (slot_idx, off, len, is_partial) in fallback_misses {
-                let page = stream.next_page()?.ok_or_else(|| {
-                    vortex_err!("Unexpected EOF reading indexed Parquet page at offset {off}")
-                })?;
-                if is_partial && let Some(cache) = boundary_page_cache {
-                    cache.insert(off, len, &page);
-                }
-                resolved[slot_idx] = Some(page);
-            }
-        }
-
-        resolved
-            .into_iter()
-            .map(|opt| opt.ok_or_else(|| vortex_err!("Missing resolved Parquet page")))
-            .collect()
+    ) -> VortexResult<Page> {
+        let cache = boundary_page_cache.filter(|_| {
+            should_cache_boundary_page(
+                item.page_start,
+                item.page_end,
+                rg_rows,
+                window_range,
+                req_bounds,
+            )
+        });
+        PageStream::indexed_page(reader, col_meta, rg_rows, item.loc, cache)
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -916,6 +866,68 @@ impl SkippedPageDecoder {
         HybridRleDecoder::decode_u32_append(stream, width, count, dict_len, out)
     }
 
+    #[allow(deprecated)]
+    #[expect(clippy::too_many_arguments)]
+    fn append_selection(
+        page: &Page,
+        encoded: &[u8],
+        levels: &PageValidity,
+        rows: impl Iterator<Item = usize>,
+        dict_len: Option<usize>,
+        out: &mut BufferMut<u32>,
+        validity: &mut Option<BitBufferMut>,
+        mut selected: Option<&mut Vec<u32>>,
+    ) -> VortexResult<()> {
+        vortex_ensure!(
+            matches!(
+                page.encoding(),
+                Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY
+            ),
+            "Expected dictionary-encoded Parquet data page"
+        );
+        let count = levels.present_count();
+        let mut codes = SelectedCodes::new(if count == 0 { &[0] } else { encoded }, count)?;
+        let mut prior = 0;
+        let mut position = 0;
+        for row in rows {
+            vortex_ensure!(
+                row >= prior && row < levels.logical_len(),
+                "Invalid selected dictionary row"
+            );
+            if let PageValidity::Nullable { valid, .. } = levels {
+                position += valid.count_range(prior, row);
+                prior = row + 1;
+                if !valid.value(row) {
+                    validity
+                        .get_or_insert_with(|| {
+                            let mut bits = BitBufferMut::with_capacity(out.len() + 1);
+                            bits.append_n(true, out.len());
+                            bits
+                        })
+                        .append(false);
+                    out.push(0);
+                    continue;
+                }
+            } else {
+                position = row;
+            }
+            let code = codes.code(position)?;
+            position += 1;
+            vortex_ensure!(
+                dict_len.is_none_or(|len| (code as usize) < len),
+                "Dictionary code {code} out of bounds"
+            );
+            if let Some(bits) = validity.as_mut() {
+                bits.append(true);
+            }
+            if let Some(sel) = selected.as_mut() {
+                sel.push(code);
+            }
+            out.push(code);
+        }
+        Ok(())
+    }
+
     fn decode_selected_dict_codes(
         page: &Page,
         descr: &ColumnDescPtr,
@@ -925,92 +937,21 @@ impl SkippedPageDecoder {
     ) -> VortexResult<(Buffer<u32>, Option<BitBuffer>, Vec<u32>)> {
         let (encoded_codes, page_valid) =
             DefLevelSplitter::split_flat_page(page, descr.max_def_level())?;
-        let present = page_valid.present_count();
-        // Only selected codes need to be in bounds, so check them after selection.
-        let mut codes = BufferMut::empty();
-        Self::append_present_codes(page, &encoded_codes, present, None, &mut codes)?;
-        let all_present_codes = codes.freeze();
-
         let sel_len: usize = local_runs.iter().map(Range::len).sum();
-        let code_slice = all_present_codes.as_slice();
-
-        if matches!(
+        let mut out_codes = BufferMut::with_capacity(sel_len);
+        let mut validity = None;
+        let mut present_sel = Vec::new();
+        Self::append_selection(
+            page,
+            &encoded_codes,
             &page_valid,
-            PageValidity::NonNullable(_) | PageValidity::AllValid(_)
-        ) && local_runs.len() == 1
-        {
-            let r = local_runs[0].clone();
-            let sub = &code_slice[r.clone()];
-            if let Some(d_len) = dict_len {
-                for &c in sub {
-                    vortex_ensure!((c as usize) < d_len, "Dictionary code {c} >= {d_len}");
-                }
-            }
-            let present_sel = if collect_present_sel {
-                sub.to_vec()
-            } else {
-                Vec::new()
-            };
-            return Ok((all_present_codes.slice(r), None, present_sel));
-        }
-
-        let mut out_codes = BufferMut::<u32>::with_capacity(sel_len);
-        let mut present_sel: Vec<u32> = if collect_present_sel {
-            Vec::with_capacity(sel_len)
-        } else {
-            Vec::new()
-        };
-
-        let validity = match &page_valid {
-            PageValidity::NonNullable(_) | PageValidity::AllValid(_) => {
-                for r in local_runs {
-                    for &c in &code_slice[r.clone()] {
-                        if let Some(d_len) = dict_len {
-                            vortex_ensure!((c as usize) < d_len, "Dictionary code {c} >= {d_len}");
-                        }
-                        out_codes.push(c);
-                        if collect_present_sel {
-                            present_sel.push(c);
-                        }
-                    }
-                }
-                None
-            }
-            PageValidity::Nullable { valid, .. } => {
-                let mut bits = BitBufferMut::with_capacity(sel_len);
-                let mut valid_cursor = 0usize;
-                let mut p_idx = 0usize;
-                let mut any_null = false;
-                for r in local_runs {
-                    for &is_v in &valid[valid_cursor..r.start] {
-                        p_idx += usize::from(is_v);
-                    }
-                    for &is_v in &valid[r.clone()] {
-                        bits.append(is_v);
-                        if is_v {
-                            let c = code_slice[p_idx];
-                            if let Some(d_len) = dict_len {
-                                vortex_ensure!(
-                                    (c as usize) < d_len,
-                                    "Dictionary code {c} >= {d_len}"
-                                );
-                            }
-                            out_codes.push(c);
-                            if collect_present_sel {
-                                present_sel.push(c);
-                            }
-                            p_idx += 1;
-                        } else {
-                            any_null = true;
-                            out_codes.push(0);
-                        }
-                    }
-                    valid_cursor = r.end;
-                }
-                any_null.then(|| bits.freeze())
-            }
-        };
-
+            local_runs.iter().cloned().flatten(),
+            dict_len,
+            &mut out_codes,
+            &mut validity,
+            collect_present_sel.then_some(&mut present_sel),
+        )?;
+        let validity = validity.map(BitBufferMut::freeze);
         Ok((out_codes.freeze(), validity, present_sel))
     }
 }

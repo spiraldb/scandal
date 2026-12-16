@@ -51,7 +51,8 @@ impl PageIndexLeaves {
         schema_map: &ParquetSchemaMap,
         scan: PageIndexScan<'_>,
     ) -> Option<Self> {
-        Self::for_groups(metadata, schema_map, scan, metadata.row_groups())
+        let (leaves, needed) = Self::for_groups(metadata, schema_map, scan, metadata.row_groups());
+        needed.then_some(leaves)
     }
 
     /// A deferred group prices optional cuts against its own chunks. The
@@ -61,10 +62,10 @@ impl PageIndexLeaves {
         schema_map: &ParquetSchemaMap,
         scan: PageIndexScan<'_>,
         groups: &[RowGroupMetaData],
-    ) -> Option<Self> {
+    ) -> (Self, bool) {
         let unfiltered = scan.conjuncts.is_empty() && scan.extra_indexed_cols.is_empty();
         if scan.surviving_row_groups == 0 || (!scan.load_offset_index && unfiltered) {
-            return None;
+            return (Self::default(), false);
         }
         let parquet_schema = metadata.file_metadata().schema_descr();
         let mut filter = Vec::new();
@@ -87,7 +88,7 @@ impl PageIndexLeaves {
         offset.sort_unstable();
         offset.dedup();
         if filter.is_empty() && offset.is_empty() {
-            return None;
+            return (Self::default(), false);
         }
         if unfiltered {
             let costs = groups.iter().map(|group| {
@@ -101,9 +102,9 @@ impl PageIndexLeaves {
                 cost
             });
             if !scan.morsels.needs_offsets(scan.surviving_row_groups, costs) {
-                return None;
+                return (Self { filter, offset }, false);
             }
         }
-        Some(Self { filter, offset })
+        (Self { filter, offset }, true)
     }
 }

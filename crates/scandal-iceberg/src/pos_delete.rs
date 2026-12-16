@@ -4,7 +4,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use futures::future::BoxFuture;
-use vortex_array::arrays::PrimitiveArray;
+use vortex_array::ExecutionCtx;
+use vortex_array::arrays::{ConstantArray, MaskedArray};
+use vortex_array::scalar::Scalar;
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, IntoArray};
 use vortex_error::VortexResult;
@@ -80,7 +82,7 @@ enum DeleteCacheOrigin {
 }
 
 /// Iceberg positional `DeleteSource` supporting both pre-loaded `initial_mask` (0 I/O)
-/// and lazy post-pruning `fetch_deleted` over sorted v2 positional delete lists.
+/// and deferred mask construction over resident, sorted v2 delete positions.
 #[derive(Debug)]
 pub struct PosDeleteSource {
     initial: Option<RowSet>,
@@ -101,11 +103,11 @@ impl PosDeleteSource {
         }
     }
 
-    /// Creates a lazy `PosDeleteSource` backed by sorted v2 positional delete ordinals without
-    /// attached file version metadata (fails closed with `cache_digest() == None` unless
-    /// [`Self::with_delete_files`] or [`Self::with_unidentifiable`] is configured).
+    /// Stores v2 ordinals in memory. Only conversion to a row mask waits for pruning. Without
+    /// attached file version metadata this fails closed with `cache_digest() == None` unless
+    /// [`Self::with_delete_files`] or [`Self::with_unidentifiable`] is configured.
     #[must_use]
-    pub fn lazy_sorted(mut sorted_positions: Vec<u64>, fetch_calls: Arc<AtomicUsize>) -> Self {
+    pub fn from_positions(mut sorted_positions: Vec<u64>, fetch_calls: Arc<AtomicUsize>) -> Self {
         sorted_positions.sort_unstable();
         sorted_positions.dedup();
         Self {
@@ -216,11 +218,14 @@ pub struct V3DefaultMasker;
 
 impl V3DefaultMasker {
     /// Materializes `initial_default` for `len` rows, masked by `parent_validity`.
-    #[must_use]
-    pub fn materialize_i64(initial_default: i64, parent_validity: &[bool]) -> ArrayRef {
-        let len = parent_validity.len();
-        let values: Vec<i64> = vec![initial_default; len];
+    pub fn materialize_i64(
+        initial_default: i64,
+        parent_validity: &[bool],
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef> {
+        let values =
+            ConstantArray::new(Scalar::from(initial_default), parent_validity.len()).into_array();
         let validity = Validity::from_iter(parent_validity.iter().copied());
-        PrimitiveArray::new(vortex_buffer::Buffer::from(values), validity).into_array()
+        Ok(MaskedArray::try_new(values, validity, ctx)?.into_array())
     }
 }

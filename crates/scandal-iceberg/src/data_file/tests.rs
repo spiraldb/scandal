@@ -560,7 +560,7 @@ fn count_star_observes_puffin_deletes_under_row_group_evidence() -> VortexResult
         );
         let plan = if external {
             let root = store.open(format.as_ref(), &data_spec(&bytes))?;
-            request = request.with_deletes(Arc::new(PosDeleteSource::lazy_sorted(
+            request = request.with_deletes(Arc::new(PosDeleteSource::from_positions(
                 deleted.iter().collect(),
                 Arc::new(AtomicUsize::new(0)),
             )));
@@ -614,7 +614,7 @@ fn positional_deletes_match_brute_force() -> VortexResult<()> {
     let bytes = data_file()?;
     let dtype = table_dtype(&format, &bytes)?;
     let deleted = vec![0_u64, 1, 249, 250, 500, 777, 999];
-    let source = PosDeleteSource::lazy_sorted(deleted.clone(), Arc::new(AtomicUsize::new(0)));
+    let source = PosDeleteSource::from_positions(deleted.clone(), Arc::new(AtomicUsize::new(0)));
     let file = IcebergDataFile::new(
         data_spec(&bytes),
         manifest().with_deletes(IcebergDeletes::Positional(Arc::new(source))),

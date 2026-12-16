@@ -40,6 +40,35 @@ use super::{
     SkippedPageDecoder,
 };
 
+#[test]
+fn flat_v2_requires_header_and_definition_levels_to_agree() {
+    for (num_rows, num_nulls, bit) in [
+        (1, 0, 1),
+        (2, 3, 0),
+        (2, 1, 1),
+        (2, 0, 0),
+        (2, 2, 0),
+        (2, 0, 1),
+    ] {
+        let page = Page::DataPageV2 {
+            buf: Bytes::from(vec![4, bit]),
+            num_values: 2,
+            num_rows,
+            num_nulls,
+            encoding: Encoding::PLAIN,
+            def_levels_byte_len: 2,
+            rep_levels_byte_len: 0,
+            is_compressed: false,
+            statistics: None,
+        };
+        let expected = num_rows == 2 && num_nulls == if bit == 0 { 2 } else { 0 };
+        assert_eq!(
+            super::DefLevelSplitter::split_flat_page(&page, 1).is_ok(),
+            expected
+        );
+    }
+}
+
 fn write_test_parquet(
     batch: &RecordBatch,
     compression: Compression,
@@ -1140,11 +1169,11 @@ fn eager_dict_and_plain_fuse_extension_date32_decimal_and_utf8_on_partial_runs()
 #[test]
 fn hybrid_dictionary_bounds_include_rle_high_bits_and_exclude_packed_padding() -> VortexResult<()> {
     let dict = [123_i32.to_le_bytes()];
-    let mut out = [[0; 4]; 8];
-    HybridRleDecoder::expand_i32(&[16], 0, &dict, &mut out)?;
-    assert_eq!(out, [dict[0]; 8]);
-    assert!(HybridRleDecoder::expand_i32(&[2], 0, &dict, &mut out).is_err());
-    assert!(HybridRleDecoder::expand_i32(&[], 0, &dict, &mut out).is_err());
+    let mut out = vortex_buffer::BufferMut::empty();
+    HybridRleDecoder::expand_i32(&[16], 0, &dict, 8, &mut out)?;
+    assert_eq!(out.as_slice(), &[123_i32; 8]);
+    assert!(HybridRleDecoder::expand_i32(&[2], 0, &dict, 8, &mut out).is_err());
+    assert!(HybridRleDecoder::expand_i32(&[], 0, &dict, 8, &mut out).is_err());
     // Unused high bits are invalid even if the dictionary has room.
     assert!(HybridRleDecoder::decode_u32_checked(&[2, 8], 3, 1, Some(9)).is_err());
     assert!(HybridRleDecoder::decode_u32_checked(&[2, 0], 1, 1, Some(0)).is_err());
@@ -1223,8 +1252,13 @@ fn differential_all_bit_widths_unpack_and_bounds_check() -> VortexResult<()> {
             })
             .collect();
         // Offset the two-byte packed header by one byte for an unaligned payload.
-        let mut bytes = vec![0];
+        let mut bytes = vec![bw];
         bytes.extend(pack_lsb_stream(&full_range_expected, usize::from(bw)));
+        let mut sparse = super::hybrid_codes::SelectedCodes::new(&bytes, count)?;
+        for index in (0..count).step_by(47).chain([count - 1]) {
+            assert_eq!(sparse.code(index)?, full_range_expected[index]);
+        }
+        assert!(sparse.code(count).is_err());
         let full_range_stream = &bytes[1..];
         let full_decoded =
             HybridRleDecoder::decode_u32_checked(full_range_stream, bw, count, None)?;
@@ -1278,15 +1312,15 @@ fn differential_all_bit_widths_unpack_and_bounds_check() -> VortexResult<()> {
         let dict: Vec<_> = (0..u32::try_from(max_val)?)
             .map(|i| (!i).to_le_bytes())
             .collect();
-        let mut expanded = vec![[0; 4]; count];
-        HybridRleDecoder::expand_i32(&stream, bw, &dict, &mut expanded)?;
+        let mut expanded = vortex_buffer::BufferMut::with_capacity(count);
+        HybridRleDecoder::expand_i32(&stream, bw, &dict, count, &mut expanded)?;
         assert!(
             expanded
                 .iter()
                 .zip(&expected)
-                .all(|(v, i)| *v == (!i).to_le_bytes())
+                .all(|(v, i)| v.to_le_bytes() == (!i).to_le_bytes())
         );
-        assert!(HybridRleDecoder::expand_i32(&stream, bw, &[], &mut expanded).is_err());
+        assert!(HybridRleDecoder::expand_i32(&stream, bw, &[], count, &mut expanded).is_err());
 
         let decoded = HybridRleDecoder::decode_u32_checked(&stream, bw, count, Some(max_val))?;
         vortex_ensure!(
@@ -1399,12 +1433,11 @@ fn check_scattered_utf8(nullable: bool) -> VortexResult<()> {
                         expected.dtype(),
                         len,
                         1024,
-                        locations,
+                        locations.map(Arc::from).as_ref(),
                         &window,
                         rows,
                         &slices,
                         true,
-                        None,
                         None,
                         None,
                         None,
@@ -1443,7 +1476,9 @@ fn selected_plain_views_check_lengths_and_validate_only_the_live_span() -> Vorte
     let mut corrupt = data.clone();
     corrupt[..4].copy_from_slice(&u32::MAX.to_le_bytes());
     assert!(decode(&corrupt).is_err());
-    for bad in [9, 5 + 16 + 17 + 4, 5 + 16 + 17 + 131 + 4] {
+    data[5 + 16 + 17 + 4] = 255;
+    assert_eq!(decode(&data)?.len(), 3);
+    for bad in [9, 5 + 16 + 4, 5 + 16 + 17 + 131 + 4] {
         let mut damaged = data.clone();
         damaged[bad] = 255;
         assert!(decode(&damaged).is_err());
@@ -1507,5 +1542,93 @@ fn required_int_dictionary_with_and_without_page_offsets() -> VortexResult<()> {
             }
         }
     }
+    Ok(())
+}
+
+#[test]
+fn crc_protected_dictionary_with_unknown_collections() -> VortexResult<()> {
+    // Compact protocol header for a dictionary with one INT32. Include
+    // unknown list<bool>, set<i32> and map<i16,bool> extensions.
+    let body = 42_i32.to_le_bytes();
+    let mut header = vec![0x15, 4, 0x15, 8, 0x15, 8, 0x15];
+    let crc = crc32fast::hash(&body);
+    let mut zigzag = (crc << 1) ^ (0u32.wrapping_sub(crc >> 31));
+    while zigzag >= 128 {
+        header.push(u8::try_from(zigzag & 127)? | 128);
+        zigzag >>= 7;
+    }
+    header.push(u8::try_from(zigzag)?);
+    header.extend([
+        0x3c, 0x15, 2, 0x15, 0, 0, 0x19, 0x21, 1, 2, 0x1a, 0x15, 6, 0x1b, 1, 0x41, 2, 2, 0,
+    ]);
+    let ty = SchemaType::primitive_type_builder("k", PhysicalType::INT32)
+        .build()
+        .map_err(|err| vortex_err!("{err}"))?;
+    let descr = Arc::new(ColumnDescriptor::new(
+        Arc::new(ty),
+        0,
+        0,
+        ColumnPath::from("k"),
+    ));
+    let meta = ColumnChunkMetaData::builder(descr)
+        .build()
+        .map_err(|err| vortex_err!("{err}"))?;
+    let mut raw = header;
+    raw.extend(body);
+    let decode = |raw: Vec<u8>| {
+        super::decompress::FastPageDecompressor::try_decode_page(&Bytes::from(raw), 0, &meta)
+    };
+    assert!(matches!(
+        decode(raw.clone())?,
+        Some(Page::DictionaryPage { num_values: 1, .. })
+    ));
+    let last = raw.len() - 1;
+    raw[last] ^= 1;
+    assert!(decode(raw).is_err());
+    Ok(())
+}
+
+#[test]
+fn packed_levels_across_unaligned_run_boundaries() -> VortexResult<()> {
+    let (valid, present) =
+        HybridRleDecoder::decode_bool_levels(&[6, 1, 3, 0b0101_0010, 4, 0, 3, 0xff], 16)?;
+    assert_eq!(
+        valid.iter().collect::<Vec<_>>(),
+        [
+            true, true, true, false, true, false, false, true, false, true, false, false, false,
+            true, true, true,
+        ]
+    );
+    assert_eq!(present, 9);
+    Ok(())
+}
+
+#[test]
+#[allow(deprecated)]
+fn legacy_levels_are_msb_first_and_ignore_tail_padding() -> VortexResult<()> {
+    let page = Page::DataPage {
+        buf: Bytes::from_static(&[0x80, 0xbf, 42, 43]),
+        num_values: 10,
+        encoding: Encoding::PLAIN,
+        def_level_encoding: Encoding::BIT_PACKED,
+        rep_level_encoding: Encoding::RLE,
+        statistics: None,
+    };
+    let (data, validity) = super::DefLevelSplitter::split_flat_page(&page, 1)?;
+    assert_eq!(&data[..], &[42, 43]);
+    let super::PageValidity::Nullable {
+        valid,
+        present_count,
+    } = validity
+    else {
+        unreachable!()
+    };
+    assert_eq!(present_count, 2);
+    assert_eq!(
+        valid.iter().collect::<Vec<_>>(),
+        [
+            true, false, false, false, false, false, false, false, true, false
+        ]
+    );
     Ok(())
 }

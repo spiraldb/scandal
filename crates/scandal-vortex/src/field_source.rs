@@ -129,7 +129,11 @@ impl FieldSource for VortexFieldSource {
             return None;
         }
         let field = input.physical_field(self.layout.dtype())?;
-        let child = self.layout.slot(field.0 + 1).ok()??;
+        let child = self
+            .cx
+            .shared_state()
+            .get_or_try_slot(&self.layout, field.0 + 1)
+            .ok()??;
         if child.row_count() != self.layout.row_count() || child.dtype() != input.dtype() {
             return None;
         }

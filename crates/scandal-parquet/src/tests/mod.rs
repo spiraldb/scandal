@@ -141,7 +141,7 @@ fn two_phase_metadata_prunes_row_groups_and_skips_unneeded_page_indexes() -> Vor
 
     let loader = ParquetMetadataLoader::new(obj_id, file_len).with_tail_prefetch(0);
     let mut node_io = IoContext::new(&scope, &mut io_sess);
-    let ((meta, _map, surviving), _gets, _bytes) = run_sans_io(
+    let ((meta, map, surviving), _gets, _bytes) = run_sans_io(
         &scheduler,
         &file_bytes,
         loader.load_pruned(
@@ -172,6 +172,26 @@ fn two_phase_metadata_prunes_row_groups_and_skips_unneeded_page_indexes() -> Vor
     assert!(pi.column_index(1, 0).is_some());
     assert!(pi.offset_index(1, 0).is_some());
     assert!(pi.offset_index(1, 1).is_some());
+
+    // The same metadata is fully seekable only for the bound projection.
+    for (cols, expected) in [
+        (proj_cols, SeekGranularity::Row),
+        (ColumnSelection::all(), SeekGranularity::RowGroup),
+    ] {
+        let plan = ParquetPlanBuilder::new(session.clone(), obj_id)
+            .with_file_len(file_len)
+            .with_surviving_row_groups(surviving.clone())
+            .with_projected_cols(cols)
+            .build_with_schema_map(Arc::clone(&meta), map.clone())?;
+        let Plan::Zoned { data, .. } = plan.without_indexes() else {
+            vortex_bail!("expected one surviving zoned group")
+        };
+        let Plan::Struct { fields, .. } = data.as_ref() else {
+            vortex_bail!("expected group fields")
+        };
+        assert_eq!(fields.seek_granularity(), Some(expected));
+    }
+
     Ok(())
 }
 

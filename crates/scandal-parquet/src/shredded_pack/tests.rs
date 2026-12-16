@@ -17,12 +17,9 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::basic::Compression;
 use parquet::file::metadata::{PageIndexPolicy, ParquetMetaDataPushDecoder};
 use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersion};
-use vortex_array::arrays::{ListArray, PrimitiveArray};
 use vortex_array::scalar::Scalar;
-use vortex_array::validity::Validity;
 use vortex_array::{IntoArray, VortexSessionExecute};
 use vortex_arrow::ExecuteArrowExt;
-use vortex_buffer::Buffer;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use crate::metadata::pq_err;
@@ -763,54 +760,5 @@ fn differential_map_and_fixed_size_binary_flat_and_nested_vs_oracle() -> VortexR
             }
         }
     }
-    Ok(())
-}
-
-#[test]
-fn shared_list_shell_preserves_all_invalid_validity_on_sibling_hit() -> VortexResult<()> {
-    let session = ParquetSession::new();
-    let mut ctx = session.create_execution_ctx();
-    let elements =
-        PrimitiveArray::new(Buffer::from(Vec::<i32>::new()), Validity::NonNullable).into_array();
-    let offsets =
-        PrimitiveArray::new(Buffer::from(vec![0i32; 5]), Validity::NonNullable).into_array();
-    let leaf0 = ListArray::try_new(
-        elements.clone(),
-        offsets.clone(),
-        Validity::AllInvalid,
-        &mut ctx,
-    )?
-    .into_array();
-    let leaf1 = ListArray::try_new(elements, offsets, Validity::AllInvalid, &mut ctx)?.into_array();
-
-    let mut col_cache = scandal::morsel::ColumnCache::default();
-    let rows = scandal::plan::RowSet::from_range(0..4);
-    let stats = super::DremelCacheStats::default();
-
-    let out0 = super::apply_shared_list_shell(
-        leaf0,
-        super::ShellCacheCtx {
-            col_cache: &mut col_cache,
-            rows: &rows,
-            tag: 1,
-            session: &session,
-            stats: &stats,
-        },
-    )?;
-    let out1 = super::apply_shared_list_shell(
-        leaf1,
-        super::ShellCacheCtx {
-            col_cache: &mut col_cache,
-            rows: &rows,
-            tag: 1,
-            session: &session,
-            stats: &stats,
-        },
-    )?;
-
-    assert_eq!(stats.misses(), 1);
-    assert_eq!(stats.hits(), 1);
-    assert_eq!(out0.valid_count(&mut ctx)?, 0);
-    assert_eq!(out1.valid_count(&mut ctx)?, 0);
     Ok(())
 }

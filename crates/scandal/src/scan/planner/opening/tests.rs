@@ -83,13 +83,13 @@ impl ZoneInputs for Maps {
                 if self.fail {
                     return Err(vortex_err!("broken table"));
                 }
-                Ok(Some(vec![ZoneStats {
+                Ok(Some(Arc::from([Some(ZoneStats {
                     min: Some(Scalar::from(7_i32)),
                     max: (!resident).then(|| Scalar::from(9_i32)),
                     null_count: Some(0),
                     nan_count: Some(0),
                     is_exact: true,
-                }]))
+                })])))
             })
             .await
     }

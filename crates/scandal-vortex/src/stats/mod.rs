@@ -26,7 +26,7 @@ use crate::registry::{VortexLayoutLowerer, VortexLowerCx};
 
 pub(crate) use pruner::FileZoneMaps;
 pub use pruner::VortexZonePruner;
-pub(crate) use scandal::format::PrunedWindows;
+
 pub use source::{VortexFileZoneSource, VortexZoneSource};
 
 /// `VortexLayoutLowerer` for Vortex `ZonedLayout` (`vortex.zoned`).

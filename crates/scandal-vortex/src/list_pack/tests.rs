@@ -29,10 +29,7 @@ use scandal::operator::scan::ScanRequest;
 use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
 use scandal::plan::{ListMapping, Plan};
 
-use crate::{
-    UnreachableSegmentSource, VortexLowerCx, VortexLowererRegistry, VortexSharedState,
-    WindowSelection,
-};
+use crate::{VortexLowerCx, VortexLowererRegistry, VortexSharedState, WindowSelection};
 
 #[derive(Clone, Debug)]
 struct TestListViewLayout;
@@ -179,7 +176,6 @@ fn listview_lowering_preserves_out_of_order_overlapping_and_nullable_views() -> 
     let scan_views = |request: ScanRequest, selection| -> VortexResult<ArrayRef> {
         let plan = VortexLowerCx::new(
             &registry,
-            Arc::new(UnreachableSegmentSource),
             Arc::clone(&segment_map),
             &session,
             ObjectId(0),
@@ -350,7 +346,6 @@ fn listview_s3_batches_metadata_and_speculatively_prefetches_elements_in_one_wav
         let registry = VortexLowererRegistry::with_builtins();
         let lower_cx = VortexLowerCx::new(
             &registry,
-            Arc::new(UnreachableSegmentSource),
             Arc::clone(&seg_specs),
             &session,
             obj,

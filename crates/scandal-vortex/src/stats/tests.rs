@@ -13,7 +13,7 @@ use vortex_array::aggregate_fn::{EmptyOptions, NumericalAggregateOpts};
 use vortex_array::arrays::{BoolArray, PrimitiveArray, StructArray, VarBinArray};
 use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_array::scalar::Scalar;
-use vortex_array::stats::Precision;
+use vortex_array::stats::{Precision, Stat};
 use vortex_array::validity::Validity;
 use vortex_array::{IntoArray, VortexSessionExecute};
 use vortex_buffer::buffer;
@@ -22,10 +22,12 @@ use vortex_expr::stats::rewrite::BoundExpressionPruneExt;
 use vortex_expr::{gt, lit, root};
 use vortex_layout::layouts::file_stats::{AggregateStat, AggregateStats};
 use vortex_layout::layouts::zoned::zone_map::ZoneMap;
+use vortex_layout::layouts::zoned::{MAX_IS_TRUNCATED, MIN_IS_TRUNCATED};
 
 use scandal::compile::EvidenceEvaluator;
 
-use super::extract::{extract_zone_stats_from_struct, zone_stats_from_aggregate_stats};
+use super::extract::zone_stats_from_aggregate_stats;
+use crate::format::VortexZoneTable;
 
 #[test]
 fn extract_zone_stats_decodes_bounded_min_and_bounded_max_struct() -> VortexResult<()> {
@@ -42,7 +44,7 @@ fn extract_zone_stats_decodes_bounded_min_and_bounded_max_struct() -> VortexResu
     )
     .into_array();
     let bmax_bound = VarBinArray::from_iter(
-        [Some("delta"), None, None],
+        [Some("delta"), Some("invalid"), Some("hidden")],
         DType::Utf8(Nullability::Nullable),
     )
     .into_array();
@@ -63,8 +65,26 @@ fn extract_zone_stats_decodes_bounded_min_and_bounded_max_struct() -> VortexResu
     ])?;
 
     let col_dt = DType::Utf8(Nullability::Nullable);
-    let agg_fns = [bmin_fn, bmax_fn, nc_fn];
-    let zones = extract_zone_stats_from_struct(&st, &col_dt, &agg_fns, &mut ctx)?;
+    let legacy = VortexZoneTable::new(&st, 4, 12, col_dt.clone(), Arc::from([]), &mut ctx)?;
+    assert!(legacy.stats(&mut ctx)?[0].as_ref().unwrap().min.is_some());
+    // With declarations even a correctly named field needs matching options.
+    let other = BoundedMin.bind(BoundedMinOptions {
+        max_bytes: NonZeroUsize::new(4).unwrap(),
+    });
+    let mismatch = VortexZoneTable::new(&st, 4, 12, col_dt.clone(), Arc::from([other]), &mut ctx)?;
+    let unknown = mismatch.stats(&mut ctx)?;
+    let first = unknown[0].as_ref().unwrap();
+    assert!(first.min.is_none() && first.max.is_none());
+    let table = VortexZoneTable::new(
+        &st,
+        4,
+        12,
+        col_dt,
+        Arc::from([bmin_fn, bmax_fn, nc_fn]),
+        &mut ctx,
+    )?;
+    let facts = table.stats(&mut ctx)?;
+    let zones: Vec<_> = facts.iter().flatten().collect();
     assert_eq!(zones.len(), 3);
 
     // Zone 0: valid BoundedMin ("alpha") and BoundedMax ("delta", unknown = false), inexact.
@@ -167,5 +187,81 @@ fn upstream_zone_map_prunes_bounded_max_and_short_trailing_zone() -> VortexResul
     // falsify cleanly via `ZoneMap::prune` (`row_count` short-trailing-zone aware!).
     assert!(mask.value(0));
     assert!(!mask.value(1));
+    Ok(())
+}
+
+#[test]
+fn scalar_and_columnar_bounds_sanitize_nan_and_signed_zero() -> VortexResult<()> {
+    let session = crate::tests::make_vortex_session();
+    let mut ctx = session.create_execution_ctx();
+    let table = StructArray::from_fields(&[
+        (
+            Stat::Min.name(),
+            PrimitiveArray::from_iter([0.0_f64, f64::NAN, 3.5]).into_array(),
+        ),
+        (
+            Stat::Max.name(),
+            PrimitiveArray::from_iter([-0.0_f64, f64::NAN, 5.5]).into_array(),
+        ),
+        (
+            Stat::NaNCount.name(),
+            PrimitiveArray::from_iter([0_u64, 4, 0]).into_array(),
+        ),
+    ])?;
+    let table = VortexZoneTable::new(
+        &table,
+        4,
+        9,
+        DType::Primitive(PType::F64, Nullability::NonNullable),
+        Arc::from([]),
+        &mut ctx,
+    )?;
+    let facts = table.stats(&mut ctx)?;
+    for (stat, expected) in [(Stat::Min, -0.0_f64), (Stat::Max, 0.0_f64)] {
+        let column = table
+            .proof_column(&stat.aggregate_fn().unwrap(), &mut ctx)?
+            .unwrap();
+        let zero = f64::try_from(&column.execute_scalar(0, &mut ctx)?)?;
+        assert_eq!(zero.to_bits(), expected.to_bits());
+        assert!(column.execute_scalar(1, &mut ctx)?.is_null());
+    }
+    assert!(!facts[0].as_ref().unwrap().is_exact);
+    assert!(facts[1].as_ref().unwrap().max.is_none());
+    assert!(facts[2].as_ref().unwrap().is_exact);
+    Ok(())
+}
+
+#[test]
+fn equal_legacy_prefixes_require_both_precision_flags() -> VortexResult<()> {
+    let session = crate::tests::make_vortex_session();
+    let mut ctx = session.create_execution_ctx();
+    let dtype = DType::Utf8(Nullability::Nullable);
+    let values =
+        VarBinArray::from_iter([Some("α"), Some("β"), Some("γ")], dtype.clone()).into_array();
+    let table = StructArray::from_fields(&[
+        (Stat::Min.name(), values.clone()),
+        (Stat::Max.name(), values),
+        (
+            MIN_IS_TRUNCATED,
+            BoolArray::from_iter([false, true, false]).into_array(),
+        ),
+        (
+            MAX_IS_TRUNCATED,
+            BoolArray::from_iter([false, false, true]).into_array(),
+        ),
+    ])?;
+    let table = VortexZoneTable::new(&table, 4, 12, dtype, Arc::from([]), &mut ctx)?;
+    let facts = table.stats(&mut ctx)?;
+    let upper = table
+        .proof_column(&Stat::Max.aggregate_fn().unwrap(), &mut ctx)?
+        .unwrap();
+    for (i, fact) in facts.iter().enumerate() {
+        let fact = fact.as_ref().unwrap();
+        assert_eq!(fact.is_exact, i == 0);
+        assert_eq!(
+            fact.upper_bound().is_some(),
+            !upper.execute_scalar(i, &mut ctx)?.is_null()
+        );
+    }
     Ok(())
 }

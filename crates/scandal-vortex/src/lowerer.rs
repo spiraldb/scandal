@@ -45,7 +45,7 @@ struct VortexStructSequence {
     restrictions: Option<scandal::plan::SubtreeRestrictions>,
     /// 1-entry cache so consecutive windows sharing the same late-narrowed runtime `SubtreeDemand`
     /// (e.g. after a file-level zone map satisfied a filter conjunct) share one memoized table.
-    last_runtime_demands: Mutex<Option<(Arc<SubtreeDemand>, SharedFieldDemands)>>,
+    last_runtime_demands: Mutex<Option<(SubtreeDemand, Arc<SubtreeDemand>, SharedFieldDemands)>>,
     windows: StructWindows,
     /// Indices into the shared split index and the file rows covered by this view.
     indices: Range<usize>,
@@ -112,19 +112,19 @@ impl PartitionSource for VortexStructSequence {
         // Only the caller can supply demand. A sequence retains the
         // physical window's constraints, never a fallback query.
         let (demand, shared_demands) = if let Some(runtime) = runtime_demand {
-            let mut demand = runtime.clone();
-            if let Some(scope) = self.restrictions {
-                demand.restrict_to(scope);
-            }
             let mut guard = self.last_runtime_demands.lock();
             let (cached, fields) = match guard.as_ref() {
-                Some((cached, fields)) if cached.as_ref() == &demand => {
+                Some((original, cached, fields)) if original == runtime => {
                     (Arc::clone(cached), Arc::clone(fields))
                 }
                 _ => {
+                    let mut demand = runtime.clone();
+                    if let Some(scope) = self.restrictions {
+                        demand.restrict_to(scope);
+                    }
                     let demand = Arc::new(demand);
                     let fields = Arc::new(RwLock::new(FxHashMap::default()));
-                    *guard = Some((Arc::clone(&demand), Arc::clone(&fields)));
+                    *guard = Some((runtime.clone(), Arc::clone(&demand), Arc::clone(&fields)));
                     (demand, fields)
                 }
             };
@@ -315,22 +315,29 @@ impl VortexLayoutLowerer for ChunkedLowerer {
             let nchildren = chunked.nchildren();
             let mut children = Vec::new();
             if window.start < window.end && nchildren > 0 {
-                let offsets = cx
-                    .shared_state()
-                    .get_or_build_chunk_offsets(layout, chunked);
-                let first_idx = offsets
-                    .partition_point(|&end| end <= window.start)
-                    .saturating_sub(1);
-                for idx in first_idx..nchildren {
-                    let chunk_start = offsets[idx];
+                // Chunked already stores cumulative offsets. Its slot
+                // descriptors expose them without materializing children.
+                let start = |idx| {
+                    chunked
+                        .slot_type(idx)
+                        .and_then(|t| t.row_offset())
+                        .unwrap_or(0)
+                };
+                let first =
+                    scandal::kernel::ZoneGallop::partition_point_from(0, nchildren, |idx| {
+                        start(idx) <= window.start
+                    });
+                for idx in first.saturating_sub(1)..nchildren {
+                    let chunk_start = start(idx);
                     if chunk_start >= window.end {
                         break;
                     }
-                    let chunk_end = offsets[idx + 1];
+                    let chunk_end = chunk_start + chunked.child_row_count(idx);
                     let lo = window.start.max(chunk_start);
                     let hi = window.end.min(chunk_end);
                     if lo < hi
-                        && let Some(child_layout) = layout.slot(idx)?
+                        && let Some(child_layout) =
+                            cx.shared_state().get_or_try_slot(layout, idx)?
                     {
                         let sub_win = if lo == chunk_start && hi == chunk_end {
                             None
@@ -410,7 +417,7 @@ impl VortexLayoutLowerer for IndexedLowerer {
     }
 
     fn lower(&self, layout: &LayoutRef, cx: &VortexLowerCx) -> VortexResult<Arc<Plan>> {
-        let Some(data_layout) = layout.slot(0)? else {
+        let Some(data_layout) = cx.shared_state().get_or_try_slot(layout, 0)? else {
             vortex_bail!("IndexedLayout missing data child slot 0");
         };
         cx.lower(&data_layout)

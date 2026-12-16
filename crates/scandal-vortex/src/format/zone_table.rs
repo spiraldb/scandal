@@ -1,38 +1,55 @@
 //! A Vortex column's zone map as a zone table: the stats columns of its zone map, one row per
 //! zone, kept canonical so per-zone questions are answered a whole column at a time.
 
+use scandal::compile::ZoneStats;
+#[cfg(any(feature = "probe", feature = "merge"))]
 use scandal::plan::MetadataRequest;
+use std::sync::{Arc, OnceLock};
+#[cfg(any(feature = "probe", feature = "merge"))]
+use vortex_array::Canonical;
+use vortex_array::aggregate_fn::AggregateFnRef;
+#[cfg(any(feature = "probe", feature = "merge"))]
 use vortex_array::aggregate_fn::AggregateFnVTableExt as _;
 use vortex_array::aggregate_fn::fns::bounded_max::{BOUNDED_MAX_BOUND, BOUNDED_MAX_UNKNOWN};
+#[cfg(any(feature = "probe", feature = "merge"))]
 use vortex_array::aggregate_fn::fns::is_sorted::{IsSorted, IsSortedOptions};
+#[cfg(any(feature = "probe", feature = "merge"))]
 use vortex_array::aggregate_fn::fns::max::Max;
+#[cfg(any(feature = "probe", feature = "merge"))]
 use vortex_array::aggregate_fn::fns::min::Min;
+#[cfg(any(feature = "probe", feature = "merge"))]
 use vortex_array::aggregate_fn::fns::nan_count::NanCount;
+#[cfg(any(feature = "probe", feature = "merge"))]
 use vortex_array::aggregate_fn::fns::null_count::NullCount;
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::{BoolArray, ConstantArray, PrimitiveArray, StructArray};
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::{DType, Nullability, PType};
+#[cfg(any(feature = "probe", feature = "merge"))]
 use vortex_array::expr::BoundExpression;
 use vortex_array::match_each_float_ptype;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::builtin::operators::{CompareMode, CompareOperator};
 use vortex_array::stats::Stat;
 use vortex_array::validity::Validity;
-use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
+use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_buffer::{BitBuffer, Buffer};
 use vortex_error::VortexResult;
 use vortex_layout::layouts::zoned::{MAX_IS_TRUNCATED, MIN_IS_TRUNCATED};
 
 use crate::stats::extract::{
-    align_stat_dtype, canonical_field_col, canonical_prefixed_col, canonical_stat_col,
+    align_stat_dtype, canonical_bounded_col, canonical_field_col, canonical_stat_col,
 };
 
 /// One column's zone map, canonical and cut to the zones that cover the file's rows.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct VortexZoneTable {
     /// Rows in each zone; the last zone is cut to the file's end.
     rows: Buffer<u64>,
+    /// Sanitized proof arrays are shared by every aligned view. The
+    /// original counts remain available for exact aggregate answers.
+    proofs: [OnceLock<Option<ArrayRef>>; 4],
+    aggregates: Arc<[AggregateFnRef]>,
     /// The column's type in the file.
     dtype: DType,
     /// Stored `Min` / `Max`, possibly truncated.
@@ -48,11 +65,12 @@ pub(crate) struct VortexZoneTable {
     null_count: Option<Counts>,
     nan_count: Option<Counts>,
     /// Rows inside the zone are proven sorted ascending, by the zone map or the whole file.
+    #[cfg(any(feature = "probe", feature = "merge"))]
     sorted: BitBuffer,
 }
 
 /// A count per zone, `valid` where known.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Counts {
     values: Buffer<u64>,
     valid: BitBuffer,
@@ -84,14 +102,13 @@ impl Counts {
 
 impl VortexZoneTable {
     /// The table of a column of type `dtype` and `file_rows` rows, zoned every `zone_len` rows,
-    /// from its canonical-able zone-map `stats`; `file_sorted` when the file's own statistics
-    /// prove the whole column sorted ascending.
+    /// from the decoded physical zone-map columns.
     pub(crate) fn new(
         stats: &StructArray,
         zone_len: u64,
         file_rows: u64,
         dtype: DType,
-        file_sorted: bool,
+        aggregates: Arc<[AggregateFnRef]>,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Self> {
         let covering = usize::try_from(file_rows.div_ceil(zone_len)).unwrap_or(usize::MAX);
@@ -117,23 +134,34 @@ impl VortexZoneTable {
         };
         let min = cut(canonical_stat_col(stats, Stat::Min, ctx)?)?;
         let max = cut(canonical_stat_col(stats, Stat::Max, ctx)?)?;
-        let bounded_min = cut(canonical_prefixed_col(stats, "vortex.bounded_min", ctx)?)?;
-        let bounded_max = match cut(canonical_prefixed_col(stats, "vortex.bounded_max", ctx)?)? {
-            Some(partial) => {
+        let bounded_min = cut(canonical_bounded_col(stats, &aggregates, Stat::Min, ctx)?)?;
+        let bounded_max = match cut(canonical_bounded_col(stats, &aggregates, Stat::Max, ctx)?)? {
+            Some(partial)
+                if partial
+                    .dtype()
+                    .as_struct_fields_opt()
+                    .is_some_and(|fields| {
+                        fields.find(BOUNDED_MAX_UNKNOWN).is_some()
+                            && fields.find(BOUNDED_MAX_BOUND).is_some()
+                    }) =>
+            {
                 let unknown = partial.get_item(BOUNDED_MAX_UNKNOWN)?;
                 let valid = validity_bits(&unknown, ctx)?;
                 let unknown = unknown.execute::<BoolArray>(ctx)?.to_bit_buffer();
-                let known = BitBuffer::collect_bool(zones, |z| valid.value(z) && !unknown.value(z));
+                let present = validity_bits(&partial, ctx)?;
+                let known = BitBuffer::collect_bool(zones, |z| {
+                    present.value(z) && valid.value(z) && !unknown.value(z)
+                });
                 Some(mask(partial.get_item(BOUNDED_MAX_BOUND)?, known)?)
             }
-            None => None,
+            _ => None,
         };
-        let min_truncated = flags(
+        let min_truncated = truncation(
             cut(canonical_field_col(stats, MIN_IS_TRUNCATED, ctx)?)?,
             zones,
             ctx,
         )?;
-        let max_truncated = flags(
+        let max_truncated = truncation(
             cut(canonical_field_col(stats, MAX_IS_TRUNCATED, ctx)?)?,
             zones,
             ctx,
@@ -150,9 +178,8 @@ impl VortexZoneTable {
         } else {
             Some(Counts::zeros(zones))
         };
-        let sorted = if file_sorted {
-            BitBuffer::new_set(zones)
-        } else {
+        #[cfg(any(feature = "probe", feature = "merge"))]
+        let sorted = {
             let mut sorted = BitBuffer::new_unset(zones);
             for strict in [false, true] {
                 let name = IsSorted.bind(IsSortedOptions { strict }).to_string();
@@ -168,6 +195,8 @@ impl VortexZoneTable {
         };
         Ok(Self {
             rows,
+            proofs: Default::default(),
+            aggregates,
             dtype,
             min,
             max,
@@ -177,11 +206,90 @@ impl VortexZoneTable {
             exact_max,
             null_count,
             nan_count,
+            #[cfg(any(feature = "probe", feature = "merge"))]
             sorted,
         })
     }
 
+    pub(crate) fn matches(
+        &self,
+        dtype: &DType,
+        zone_len: u64,
+        rows: u64,
+        aggregates: &[AggregateFnRef],
+    ) -> bool {
+        self.aggregates.as_ref() == aggregates
+            && &self.dtype == dtype
+            && self.zones() as u64 == rows.div_ceil(zone_len)
+            && self.rows.first().copied().unwrap_or(0) == zone_len.min(rows)
+            && self.rows.last().copied().unwrap_or(0)
+                == rows.saturating_sub(
+                    (self.zones().saturating_sub(1) as u64).saturating_mul(zone_len),
+                )
+    }
+
+    fn proof_index(agg: &AggregateFnRef) -> Option<usize> {
+        // A skip-NaN extremum cannot prove a NaN-including aggregate.
+        match Stat::from_aggregate_fn(agg)? {
+            Stat::Min => Some(0),
+            Stat::Max => Some(1),
+            Stat::NullCount => Some(2),
+            Stat::NaNCount => Some(3),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn cached_proof(&self, agg: &AggregateFnRef) -> Option<&ArrayRef> {
+        self.proofs[Self::proof_index(agg)?].get()?.as_ref()
+    }
+
+    /// Pruning uses directional bounds. Exact aggregate states stay in the
+    /// original table, including the unknown flag on bounded maxima.
+    pub(crate) fn proof_column(
+        &self,
+        agg: &AggregateFnRef,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<ArrayRef>> {
+        let Some(index) = Self::proof_index(agg) else {
+            return Ok(None);
+        };
+        let slot = &self.proofs[index];
+        if let Some(hit) = slot.get() {
+            return Ok(hit.clone());
+        }
+        let column = match index {
+            0 | 1 => self.bound(index == 1, ctx)?,
+            2 => Some(self.counts(self.null_count.as_ref(), |_| true)),
+            _ => Some(self.counts(self.nan_count.as_ref(), |_| true)),
+        };
+        Ok(slot.get_or_init(|| column).clone())
+    }
+
+    /// Materialize scalar evidence once for Scandal's cross-column proofs.
+    pub(crate) fn stats(&self, ctx: &mut ExecutionCtx) -> VortexResult<Arc<[Option<ZoneStats>]>> {
+        let min = self.min.as_ref().or(self.bounded_min.as_ref());
+        let max = self.max.as_ref().or(self.bounded_max.as_ref());
+        (0..self.zones())
+            .map(|z| {
+                let count = |counts: Option<&Counts>| {
+                    counts
+                        .and_then(|c| c.known(z))
+                        .filter(|n| *n <= self.rows[z])
+                };
+                Ok(Some(ZoneStats::from_raw_bounds(
+                    min.map(|c| c.execute_scalar(z, ctx)).transpose()?,
+                    max.map(|c| c.execute_scalar(z, ctx)).transpose()?,
+                    count(self.null_count.as_ref()),
+                    count(self.nan_count.as_ref()),
+                    self.exact_min.value(z) && self.exact_max.value(z),
+                    &self.dtype,
+                )))
+            })
+            .collect()
+    }
+
     /// Rows in each zone.
+    #[cfg(any(feature = "probe", feature = "merge"))]
     pub(crate) fn rows(&self) -> &Buffer<u64> {
         &self.rows
     }
@@ -192,6 +300,7 @@ impl VortexZoneTable {
 
     /// Answers `request` for every zone at once, typed as its return type made nullable; `None`
     /// when the request is not one the table answers column-wise.
+    #[cfg(any(feature = "probe", feature = "merge"))]
     pub(crate) fn answer(
         &self,
         request: &MetadataRequest,
@@ -297,6 +406,7 @@ impl VortexZoneTable {
     /// The exact `Min` / `Max` per zone, null unless both stored extremes are exact, the zone's
     /// `NaN`s are ruled out where they would count, and a float extreme is not a zero (whose sign
     /// the stats can't tell).
+    #[cfg(any(feature = "probe", feature = "merge"))]
     fn extremum(
         &self,
         is_max: bool,
@@ -334,6 +444,7 @@ impl VortexZoneTable {
     /// non-strict ascending order, and an order says nothing about where nulls sit while
     /// `IsSorted` places them first and `IsSortedDescending` last: a zone qualifies only when none
     /// or all of its rows are null.
+    #[cfg(any(feature = "probe", feature = "merge"))]
     fn sorted(&self, descending: bool, strict: bool) -> ArrayRef {
         let zones = self.zones();
         if descending || strict {
@@ -391,7 +502,24 @@ fn validity_bits(column: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<BitB
     Ok(BitBuffer::collect_bool(column.len(), |i| mask.value(i)))
 }
 
+// Missing legacy flags mean untruncated. Null flags carry no proof.
+fn truncation(
+    column: Option<ArrayRef>,
+    zones: usize,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<BitBuffer> {
+    let Some(column) = column else {
+        return Ok(BitBuffer::new_unset(zones));
+    };
+    let valid = validity_bits(&column, ctx)?;
+    let bits = column.execute::<BoolArray>(ctx)?.to_bit_buffer();
+    Ok(BitBuffer::collect_bool(zones, |z| {
+        !valid.value(z) || bits.value(z)
+    }))
+}
+
 /// Each row of bool `column` is true; all false when there is no column.
+#[cfg(any(feature = "probe", feature = "merge"))]
 fn flags(
     column: Option<ArrayRef>,
     zones: usize,
@@ -408,6 +536,7 @@ fn flags(
 /// Each zone an `is_sorted` statistic proves sorted. Zone maps store the aggregate's partial, a
 /// struct whose `is_sorted` field holds the answer; a plain bool is read as is, and any other
 /// type proves nothing.
+#[cfg(any(feature = "probe", feature = "merge"))]
 fn sorted_flags(
     column: Option<ArrayRef>,
     zones: usize,
@@ -465,7 +594,7 @@ fn widen_float_zeros(
     let ptype = *ptype;
     let validity = column.validity()?;
     let values = column.execute::<PrimitiveArray>(ctx)?;
-    Ok(match_each_float_ptype!(ptype, |T| {
+    match_each_float_ptype!(ptype, |T| {
         let zero = T::default();
         let widened = if upper { zero } else { -zero };
         let buffer: Buffer<T> = values
@@ -473,16 +602,18 @@ fn widen_float_zeros(
             .iter()
             .map(|&v| if v == zero { widened } else { v })
             .collect();
-        PrimitiveArray::new(buffer, validity).into_array()
-    }))
+        let known = BitBuffer::collect_bool(buffer.len(), |i| !buffer[i].is_nan());
+        mask(PrimitiveArray::new(buffer, validity).into_array(), known)
+    })
 }
 
 /// Each row of float `column` is `±0.0`.
+#[cfg(any(feature = "probe", feature = "merge"))]
 fn float_zeros(column: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<BitBuffer> {
     let values = column.clone().execute::<PrimitiveArray>(ctx)?;
     Ok(match_each_float_ptype!(values.ptype(), |T| {
         let zero = T::default();
         let slice = values.as_slice::<T>();
-        BitBuffer::collect_bool(slice.len(), |i| slice[i] == zero)
+        BitBuffer::collect_bool(slice.len(), |i| slice[i] == zero || slice[i].is_nan())
     }))
 }

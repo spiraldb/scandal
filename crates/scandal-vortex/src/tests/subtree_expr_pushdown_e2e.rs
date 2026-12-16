@@ -1604,7 +1604,7 @@ fn lazy_window_and_lazy_table_file_expand_with_late_pushdown() -> VortexResult<(
             Some(scandal::CoalesceConfig::nvme()),
             Some(file_bytes.len() as u64),
         ));
-        let plan = VortexLowerCx::for_footer(vxf.footer(), &session, vxf.segment_source(), obj_id)
+        let plan = VortexLowerCx::for_footer(vxf.footer(), &session, obj_id)
             .with_target_morsel_rows(qplan.hints.target_morsel_rows)
             .lower_selected(
                 vxf.footer().layout(),

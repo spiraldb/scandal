@@ -5,11 +5,9 @@
 //! Operates strictly in parent row coordinates `0..N_parent` (`R5`):
 //! - Plans minimal `OffsetIndex` byte ranges via `PageRangePlanner::plan_ranges` (`S5` sparse vector skip).
 //! - Streams decompressed pages via `SparseRowGroup` (`FastPageDecompressor` + `ThreadCodecPool` +
-//!   `DecompressedPageCache` + `SerializedPageReader` fallback).
+//!   `PageBufferPool` + `SerializedPageReader` fallback).
 //! - Drives `rg_runs: &[Range<u64>]` using `RowSelection` (`skip_records` + `read_records` +
 //!   `consume_batch()`) in a single fused Arrow batch, then imports zero-copy into Vortex arrays.
-//! - Shares decoded outer `List` shells (`offsets` + `validity`) in `ColumnCache` across sibling
-//!   `ShreddedSubFieldLeaf`s (`S4` `List<Struct<50>>`).
 
 mod page_io;
 mod schema;
@@ -19,22 +17,18 @@ mod tests;
 
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use arrow_schema::{DataType, Field, SchemaRef};
 use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ParquetRecordBatchReader};
 use parquet::file::metadata::ParquetMetaData;
-use vortex_array::arrays::list::{ListArrayExt, ListArraySlotsExt};
-use vortex_array::arrays::{ConstantArray, List, ListArray, StructArray};
-use vortex_array::dtype::{DType, FieldNames, Nullability};
-use vortex_array::scalar::Scalar;
+use vortex_array::arrays::StructArray;
+use vortex_array::dtype::{DType, FieldNames};
 use vortex_array::validity::Validity;
-use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
+use vortex_array::{ArrayRef, IntoArray};
 use vortex_error::{VortexError, VortexResult, vortex_ensure, vortex_err};
 use vortex_session::VortexSession;
 
 use scandal::io::{FetchPriority, IoIntent, IoRequest, ObjectId};
-use scandal::morsel::ColumnCache;
 use scandal::plan::{
     DecodeContext, FieldMask, FieldOrdinal, LeafNode, Plan, ReadBuffers, RowSet, SeekGranularity,
 };
@@ -47,39 +41,6 @@ use schema::{
     CompiledNestedField, build_row_selection, empty_nested_array, import_arrow_to_vortex,
 };
 
-/// Each pack reserves adjacent offsets and validity tags. Only projections
-/// and clones of that pack share its object, row group, window and root.
-static NEXT_SHELL_TAG: AtomicU64 = AtomicU64::new(0xD1E3_E100_0000_0000);
-
-/// Telemetry counters verifying `S4` Dremel `ColumnCache` sharing across nested struct leaves.
-#[derive(Debug, Default)]
-pub struct DremelCacheStats {
-    pub misses: AtomicUsize,
-    pub hits: AtomicUsize,
-}
-
-impl DremelCacheStats {
-    /// Number of initial Dremel topology decodes cached into `ColumnCache`.
-    #[must_use]
-    pub fn misses(&self) -> usize {
-        self.misses.load(Ordering::Relaxed)
-    }
-
-    /// Number of sibling struct-leaf decodes reusing cached Dremel offsets & validity.
-    #[must_use]
-    pub fn hits(&self) -> usize {
-        self.hits.load(Ordering::Relaxed)
-    }
-}
-
-struct ShellCacheCtx<'a> {
-    col_cache: &'a mut ColumnCache,
-    rows: &'a RowSet,
-    tag: u64,
-    session: &'a VortexSession,
-    stats: &'a DremelCacheStats,
-}
-
 /// Parquet nested/shredded column node (`List`, `FixedSizeList`, `Map`, `Struct`, `Variant`),
 /// operating strictly in `0..N_parent` (`R5`) via `ArrayReaderBuilder`.
 #[derive(Clone, Debug)]
@@ -89,7 +50,6 @@ pub struct ShreddedPack {
     row_group_idx: usize,
     rg_rows: u64,
     window_range: Range<u64>,
-    shell_tag: u64,
     leaf_range: Range<usize>,
     subfield_count: usize,
     metadata: Arc<ParquetMetaData>,
@@ -98,7 +58,6 @@ pub struct ShreddedPack {
     dtype: DType,
     has_offset_index: bool,
     session: VortexSession,
-    cache_stats: Arc<DremelCacheStats>,
 }
 
 impl ShreddedPack {
@@ -139,7 +98,6 @@ impl ShreddedPack {
             row_group_idx,
             rg_rows,
             window_range,
-            shell_tag: NEXT_SHELL_TAG.fetch_add(2, Ordering::Relaxed),
             leaf_range,
             subfield_count,
             metadata,
@@ -148,7 +106,6 @@ impl ShreddedPack {
             dtype,
             has_offset_index,
             session,
-            cache_stats: Arc::new(DremelCacheStats::default()),
         }
     }
 
@@ -208,12 +165,6 @@ impl ShreddedPack {
         }))))
     }
 
-    /// Returns telemetry counters for Dremel `ColumnCache` reuse (`S4`).
-    #[must_use]
-    pub fn cache_stats(&self) -> &Arc<DremelCacheStats> {
-        &self.cache_stats
-    }
-
     /// Computes exact byte ranges required to decode `rows` (`0..N_parent`) for `leaves`
     /// using native `PageRangePlanner`.
     pub fn planned_ranges(&self, rows: &RowSet, leaves: &[usize]) -> VortexResult<Vec<Range<u64>>> {
@@ -253,7 +204,6 @@ impl ShreddedPack {
         compiled: &CompiledNestedField,
         rows: &RowSet,
         bufs: &ReadBuffers,
-        cx: &mut DecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
         let rg_runs = PageRangePlanner::to_rg_row_runs(rows, &self.window_range, self.rg_rows);
         let expected_parents: usize = rg_runs
@@ -330,27 +280,12 @@ impl ShreddedPack {
         );
 
         let arrow_arr = Arc::clone(batch.column(0));
-        let imported = import_arrow_to_vortex(
+        import_arrow_to_vortex(
             arrow_arr,
             compiled.arrow_field.as_ref(),
             &compiled.dtype,
             &self.session,
-        )?;
-
-        // Share outer `ListArray` shell (`offsets` + `validity`) in `ColumnCache` when this root
-        // column has multiple struct sub-fields (`S4` `List<Struct<50>>`)!
-        if self.subfield_count > 0 {
-            let cache_ctx = ShellCacheCtx {
-                col_cache: cx.col_cache_mut(),
-                rows,
-                tag: self.shell_tag,
-                session: &self.session,
-                stats: &self.cache_stats,
-            };
-            return apply_shared_list_shell(imported, cache_ctx);
-        }
-
-        Ok(imported)
+        )
     }
 
     fn subfield_count(dt: &DataType) -> usize {
@@ -366,78 +301,6 @@ impl ShreddedPack {
             _ => 0,
         }
     }
-}
-
-fn apply_shared_list_shell(
-    imported: ArrayRef,
-    cache_ctx: ShellCacheCtx<'_>,
-) -> VortexResult<ArrayRef> {
-    let Some(list_arr) = imported.as_opt::<List>() else {
-        return Ok(imported);
-    };
-    let nullable = imported.dtype().is_nullable();
-    if let Some(cached_offsets) = cache_ctx
-        .col_cache
-        .get_shared(cache_ctx.tag, cache_ctx.rows)
-        .cloned()
-    {
-        cache_ctx.stats.hits.fetch_add(1, Ordering::Relaxed);
-        let list_validity = if !nullable {
-            Validity::NonNullable
-        } else if let Some(val_arr) = cache_ctx
-            .col_cache
-            .get_shared(cache_ctx.tag + 1, cache_ctx.rows)
-            .cloned()
-        {
-            if val_arr
-                .as_constant()
-                .and_then(|s| s.as_bool_opt().and_then(|b| b.value()))
-                == Some(false)
-            {
-                Validity::AllInvalid
-            } else {
-                Validity::Array(val_arr)
-            }
-        } else {
-            Validity::AllValid
-        };
-        let elements = list_arr.elements().clone();
-        // ColumnCache also accepts tags supplied by other format code.
-        // Validate the shell before attaching it to this leaf's elements.
-        let shared = ListArray::try_new(
-            elements,
-            cached_offsets,
-            list_validity,
-            &mut ExecutionCtx::new(cache_ctx.session.clone()),
-        )?;
-        return Ok(shared.into_array());
-    }
-
-    cache_ctx.stats.misses.fetch_add(1, Ordering::Relaxed);
-    cache_ctx.col_cache.insert_shared(
-        cache_ctx.tag,
-        cache_ctx.rows.clone(),
-        list_arr.offsets().clone(),
-    );
-    match list_arr.list_validity() {
-        Validity::Array(val_arr) => {
-            cache_ctx
-                .col_cache
-                .insert_shared(cache_ctx.tag + 1, cache_ctx.rows.clone(), val_arr);
-        }
-        Validity::AllInvalid => {
-            let sentinel = ConstantArray::new(
-                Scalar::bool(false, Nullability::NonNullable),
-                list_arr.len(),
-            )
-            .into_array();
-            cache_ctx
-                .col_cache
-                .insert_shared(cache_ctx.tag + 1, cache_ctx.rows.clone(), sentinel);
-        }
-        Validity::NonNullable | Validity::AllValid => {}
-    }
-    Ok(imported)
 }
 
 impl LeafNode for ShreddedPack {
@@ -469,9 +332,9 @@ impl LeafNode for ShreddedPack {
         &self,
         rows: &RowSet,
         bufs: &ReadBuffers,
-        cx: &mut DecodeContext<'_>,
+        _cx: &mut DecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
-        self.decode_field(self.root_compiled()?, rows, bufs, cx)
+        self.decode_field(self.root_compiled()?, rows, bufs)
     }
 }
 
@@ -505,8 +368,8 @@ impl LeafNode for ShreddedSubFieldLeaf {
         &self,
         rows: &RowSet,
         bufs: &ReadBuffers,
-        cx: &mut DecodeContext<'_>,
+        _cx: &mut DecodeContext<'_>,
     ) -> VortexResult<ArrayRef> {
-        self.pack.decode_field(&self.projected, rows, bufs, cx)
+        self.pack.decode_field(&self.projected, rows, bufs)
     }
 }

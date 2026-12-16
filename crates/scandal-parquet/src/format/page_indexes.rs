@@ -331,20 +331,19 @@ impl PageRefinement {
             surviving_row_groups: group_count,
             morsels,
         };
-        let leaves = PageIndexLeaves::for_groups(
+        let (leaves, needed) = PageIndexLeaves::for_groups(
             metadata,
             schema,
             scan,
             slice::from_ref(metadata.row_group(group)),
-        )
-        .unwrap_or_default();
+        );
         // Already resident leaves still contribute to the window cost and
         // may supply the anchor even when no further reads are needed.
         let unread = |initial: &[usize], remaining: &[usize]| {
             remaining
                 .iter()
                 .copied()
-                .filter(|leaf| initial.binary_search(leaf).is_ok())
+                .filter(|leaf| needed && initial.binary_search(leaf).is_ok())
                 .collect()
         };
         let pages = Self {

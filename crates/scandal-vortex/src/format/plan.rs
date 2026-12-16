@@ -17,13 +17,13 @@ use super::VortexFileNode;
 use crate::query_plan::global_next_share_id;
 use crate::stats::{FileZoneMaps, VortexFileZoneSource, VortexZoneSource};
 use crate::{
-    DecodedZoneStatsCache, StructLowerer, UnreachableSegmentSource, VortexLowerCx,
-    VortexSharedState, builtin_lowerer_registry,
+    DecodedZoneStatsCache, StructLowerer, VortexLowerCx, VortexSharedState,
+    builtin_lowerer_registry,
 };
 
 impl VortexFileNode {
     /// Bind this expansion to a previously registered object.
-    pub async fn plan_scan(
+    pub(super) async fn plan_scan(
         &self,
         object: ObjectId,
         request: &ExpansionRequest,
@@ -41,23 +41,23 @@ impl VortexFileNode {
         } else {
             Arc::clone(&self.zone_stats)
         };
-        let state = VortexSharedState::with_shared_segments(Arc::clone(&self.zone_segments))
+        let state = VortexSharedState::with_shared_segments(Arc::clone(&self.resident_segments))
             .with_zone_stats_cache(stats)
             .with_defer_canonical(true)
             .with_expected_workers(request.hints().expected_workers);
-        VortexLowerCx::new(
+        VortexLowerCx::with_state(
             builtin_lowerer_registry(),
-            Arc::new(UnreachableSegmentSource),
             Arc::clone(self.footer.segment_map()),
             &self.session,
             object,
             global_next_share_id(),
+            Arc::new(state),
         )
         .with_object_identity(io.scheduler().object_identity(object))
-        .with_window_and_state(None, Arc::new(state))
+        .with_target_morsel_rows(request.hints().target_morsel_rows)
         .plan_file(
             self.footer.clone(),
-            &self.zone_segments,
+            &self.resident_segments,
             request.demand_for(self.footer.dtype()),
             request,
             io,
@@ -76,10 +76,9 @@ impl VortexLowerCx {
         request: &ExpansionRequest,
         io: &mut IoContext<'_>,
     ) -> VortexResult<ExpandedFile> {
-        let base_cx = self
-            .with_target_morsel_rows(request.hints().target_morsel_rows)
-            .with_demand(Some(Arc::clone(&demand)));
+        let base_cx = self.with_demand(Some(Arc::clone(&demand)));
         let maps = FileZoneMaps {
+            state: Some(base_cx.shared_state()),
             footer: &footer,
             preloaded,
             zone_cache: Some(base_cx.shared_state().decoded_zone_stats()),
@@ -127,7 +126,7 @@ impl VortexLowerCx {
             || (ordered && request.static_conjuncts().next().is_none())
             || (!request.allows_open_pruning()
                 && (ordered || (demand.needs_evidence() && footer.statistics().is_some())));
-        let target_rows = request.hints().target_morsel_rows;
+        let target_rows = base_cx.target_morsel_rows();
         let natural = target_rows.is_none() && ordered_key.is_none();
         io.compute(move |_| {
             let root = footer.layout();

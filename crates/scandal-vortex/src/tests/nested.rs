@@ -79,7 +79,6 @@ fn nested_field_mask_prunes_unreferenced_vortex_struct_leaves_with_zero_io() -> 
         let vxf = session.open_options().open_buffer(file_bytes.clone())?;
         let layout = Arc::clone(vxf.footer().layout());
         let segment_map = Arc::clone(vxf.footer().segment_map());
-        let segments = vxf.segment_source();
 
         let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
         // Register with `coalesce: None` so every scheduled `PhysicalRead` reflects exact leaf segment ranges!
@@ -90,11 +89,8 @@ fn nested_field_mask_prunes_unreferenced_vortex_struct_leaves_with_zero_io() -> 
             Some(file_bytes.len() as u64),
         ));
 
-        let full_plan = VortexPlanBuilder::new(session.clone(), obj_id).build(
-            &layout,
-            Arc::clone(&segments),
-            Arc::clone(&segment_map),
-        )?;
+        let full_plan = VortexPlanBuilder::new(session.clone(), obj_id)
+            .build(&layout, Arc::clone(&segment_map))?;
 
         let collect_path_ranges = |path: FieldPath| -> VortexResult<Vec<Range<u64>>> {
             let mut reqs = Vec::new();
@@ -131,11 +127,7 @@ fn nested_field_mask_prunes_unreferenced_vortex_struct_leaves_with_zero_io() -> 
             forbidden_ranges.extend(r);
         }
 
-        let plan = VortexPlanBuilder::new(session.clone(), obj_id).build(
-            &layout,
-            segments,
-            segment_map,
-        )?;
+        let plan = VortexPlanBuilder::new(session.clone(), obj_id).build(&layout, segment_map)?;
 
         let masks = [FieldMask::Exact(zip_path)];
         let request = ScanRequest::project_masks(plan.dtype(), None, &masks)?;
@@ -325,16 +317,15 @@ fn multi_morsel_nested_list_scan_survives_transient_cache_eviction() -> VortexRe
                 .with_max_morsel_rows(Some(8_192))
                 .with_decoded_segment_budget_bytes(192 * 1024),
         );
-        let plan = VortexLowerCx::for_footer(vxf.footer(), &session, vxf.segment_source(), obj_id)
-            .lower_selected(
-                vxf.footer().layout(),
-                qplan
-                    .for_expansion(scandal::compile::EvidenceEvaluator::default_session())
-                    .demand_for(vxf.footer().dtype()),
-                None,
-                WindowSelection::All,
-                Arc::clone(&shared_state),
-            )?;
+        let plan = VortexLowerCx::for_footer(vxf.footer(), &session, obj_id).lower_selected(
+            vxf.footer().layout(),
+            qplan
+                .for_expansion(scandal::compile::EvidenceEvaluator::default_session())
+                .demand_for(vxf.footer().dtype()),
+            None,
+            WindowSelection::All,
+            Arc::clone(&shared_state),
+        )?;
 
         let scan = Scan::builder_with_scheduler(
             plan,
@@ -500,16 +491,15 @@ fn vortex_file_unnest_prunes_element_zones_and_preserves_run_end_parents() -> Vo
                 .with_defer_canonical(true)
                 .with_max_morsel_rows(Some(1_024)),
         );
-        let plan = VortexLowerCx::for_footer(vxf.footer(), &session, vxf.segment_source(), obj_id)
-            .lower_selected(
-                vxf.footer().layout(),
-                qplan
-                    .for_expansion(scandal::compile::EvidenceEvaluator::default_session())
-                    .demand_for(vxf.footer().dtype()),
-                None,
-                WindowSelection::All,
-                Arc::clone(&shared_state),
-            )?;
+        let plan = VortexLowerCx::for_footer(vxf.footer(), &session, obj_id).lower_selected(
+            vxf.footer().layout(),
+            qplan
+                .for_expansion(scandal::compile::EvidenceEvaluator::default_session())
+                .demand_for(vxf.footer().dtype()),
+            None,
+            WindowSelection::All,
+            Arc::clone(&shared_state),
+        )?;
 
         let scan = Scan::builder_with_scheduler(
             plan,
@@ -626,16 +616,15 @@ fn nested_struct_zoned_field_retains_zone_source_and_prunes_dead_zones_at_zero_i
             Some(file_bytes.len() as u64),
         ));
         let shared_state = Arc::new(VortexSharedState::new().with_defer_canonical(true));
-        let plan = VortexLowerCx::for_footer(vxf.footer(), &session, vxf.segment_source(), obj_id)
-            .lower_selected(
-                vxf.footer().layout(),
-                qplan
-                    .for_expansion(scandal::compile::EvidenceEvaluator::default_session())
-                    .demand_for(vxf.footer().dtype()),
-                None,
-                WindowSelection::All,
-                Arc::clone(&shared_state),
-            )?;
+        let plan = VortexLowerCx::for_footer(vxf.footer(), &session, obj_id).lower_selected(
+            vxf.footer().layout(),
+            qplan
+                .for_expansion(scandal::compile::EvidenceEvaluator::default_session())
+                .demand_for(vxf.footer().dtype()),
+            None,
+            WindowSelection::All,
+            Arc::clone(&shared_state),
+        )?;
 
         // Both children describe their physical zones. Only the predicate
         // on a.b can require a map read. The projection of a.f0 cannot.
@@ -919,7 +908,7 @@ fn in_list_elements_partial_span_retains_raw_segment_for_single_physical_read() 
                 .with_max_morsel_rows(Some(1_024))
                 .with_decoded_segment_budget_bytes(0),
         );
-        let plan = VortexLowerCx::for_footer(vxf.footer(), &session, vxf.segment_source(), obj_id)
+        let plan = VortexLowerCx::for_footer(vxf.footer(), &session, obj_id)
             .with_target_morsel_rows(qplan.hints.target_morsel_rows)
             .lower_selected(
                 vxf.footer().layout(),

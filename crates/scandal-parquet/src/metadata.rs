@@ -1,10 +1,8 @@
 //! Sans-IO two-phase Parquet metadata & page-index loader driven via `scandal::io::IoScheduler`.
 //!
 //! Phase 1 decodes the Parquet footer with [`PageIndexPolicy::Skip`] (zero page-index or Bloom I/O).
-//! After RowGroup min/max pruning, Phase 2 uses [`ParquetMetaDataPushDecoder::try_new_with_metadata`]
-//! with [`ColumnChunkMask`] to fetch `ColumnIndex` and `OffsetIndex` **only** for surviving row
-//! groups and required leaf columns, slicing coalesced `BufferHandle`s back to exact `Range<u64>`s
-//! to satisfy `PushBuffers`'s strict range contract.
+//! After row group pruning, selective loads request each surviving chunk's
+//! index range. Only an explicit all-index open uses the covering range.
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -15,9 +13,7 @@ use futures::future::BoxFuture;
 use parquet::DecodeResult;
 use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
 use parquet::errors::ParquetError;
-use parquet::file::metadata::{
-    ColumnChunkMask, PageIndexPolicy, ParquetMetaData, ParquetMetaDataPushDecoder,
-};
+use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData, ParquetMetaDataPushDecoder};
 use parquet::schema::types::{SchemaDescriptor, Type as SchemaType};
 use rustc_hash::FxHashSet;
 use vortex_array::buffer::BufferHandle;
@@ -33,7 +29,7 @@ use scandal::io::{ByteRead, FetchPriority, ObjectId, ObjectIdentity, ReadTarget}
 use scandal::plan::{ColumnSelection, FieldMaskExt, FieldOrdinal, IoContext, LazyNode, Plan};
 
 use super::ParquetFile;
-use super::page_index::{PageIndexLeaves, PageIndexScan};
+use super::page_index::{ChunkIndexes, PageIndexLeaves, PageIndexScan};
 use super::stats::ParquetStatsExtractor;
 
 /// Maximum chunk size for a single `ByteRead::Range` (`u32` length).
@@ -852,34 +848,17 @@ impl ParquetMetadataLoader {
             return Ok(metadata);
         }
 
-        let col_idx_policy = if filter_leaves.is_empty() {
-            PageIndexPolicy::Skip
-        } else {
-            PageIndexPolicy::Optional
-        };
-        let off_idx_policy = if offset_leaves.is_empty() {
-            PageIndexPolicy::Skip
-        } else {
-            PageIndexPolicy::Optional
-        };
-
-        let groups = surviving_row_groups.to_vec();
-        let filter = filter_leaves.to_vec();
-        let offsets = offset_leaves.to_vec();
-        self.decode(io, cached_tail.cloned(), move |len| {
-            let column_selection =
-                ColumnChunkMask::row_groups_and_columns(groups.iter().copied(), filter);
-            let off_mask = ColumnChunkMask::row_groups_and_columns(groups, offsets);
-            Ok(ParquetMetaDataPushDecoder::try_new_with_metadata(
-                len,
-                Arc::unwrap_or_clone(metadata),
-            )?
-            .with_column_index_policy(col_idx_policy)
-            .with_offset_index_policy(off_idx_policy)
-            .with_column_index_mask(column_selection)
-            .with_offset_index_mask(off_mask))
-        })
-        .await
+        io.check_footer_extent(self.object_id, self.file_len)?;
+        let indexed = ChunkIndexes {
+            row_groups: surviving_row_groups.to_vec(),
+            column_index_leaves: Arc::from(filter_leaves),
+            offset_index_leaves: Arc::from(offset_leaves),
+            optional_offsets: None,
+        }
+        .read(self.object_id, &metadata, cached_tail, io)
+        .await?;
+        io.check_footer_extent(self.object_id, self.file_len)?;
+        Ok(indexed)
     }
 
     /// Build and advance the decoder in the same job, suspending only for missing ranges.

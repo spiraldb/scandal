@@ -2,6 +2,7 @@
 
 use std::collections::VecDeque;
 use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
@@ -12,20 +13,15 @@ use vortex_array::ArrayRef;
 use vortex_array::arrays::StructArray;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
-use vortex_array::expr::ExactBoundExpr;
 use vortex_error::{VortexResult, vortex_bail};
 use vortex_file::SegmentSpec;
-use vortex_layout::layouts::chunked::ChunkedLayout;
-use vortex_layout::segments::SegmentSource;
 use vortex_layout::{DynLayout, LayoutId, LayoutRef};
-use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
 use crate::splits::SplitDemand;
 use scandal::compile::ZoneStats;
 use scandal::format::SubtreeDemand;
 use scandal::io::ObjectId;
-use scandal::morsel::CanonicalSlots;
 use scandal::plan::{FieldMask, FieldOrdinal, PinnedArcKey, Plan, ShareId};
 
 use super::leaf::FlatLowerer;
@@ -464,29 +460,7 @@ impl DecodedSegmentCache {
     }
 }
 
-/// Pre-materialized columnar zone-stat arrays (`min`, `max`, `null_count`, `nan_count`) built once
-/// via [`ZoneStats::bind_stat_array`] when populating [`DecodedZoneStatsCache`] so repeated
-/// file-open zone pruning and per-morsel `bind_zone_stat` clone/slice `ArrayRef`s in $O(1)$.
-#[derive(Clone, Debug, Default)]
-pub struct PrebuiltZoneStatColumns {
-    pub col_dtype: Option<DType>,
-    pub min_arr: Option<ArrayRef>,
-    pub max_arr: Option<ArrayRef>,
-    pub null_count_arr: Option<ArrayRef>,
-    pub nan_count_arr: Option<ArrayRef>,
-}
-
-#[derive(Clone, Debug)]
-struct CachedZoneStatsEntry {
-    table: StructArray,
-    // Sparse aggregates and prebuilt proof columns can use the table without
-    // unpacking every scalar. Share the first unpack across all source windows.
-    stats: Arc<OnceLock<VortexResult<Arc<[ZoneStats]>>>>,
-    prebuilt: Arc<PrebuiltZoneStatColumns>,
-}
-
 type CachedSlotEntry = (LayoutRef, Option<LayoutRef>);
-type CachedChunkOffsetsEntry = (LayoutRef, Arc<[u64]>);
 type CachedMorselWindowsEntry = (
     LayoutRef,
     Option<Box<[FieldOrdinal]>>,
@@ -495,162 +469,88 @@ type CachedMorselWindowsEntry = (
 );
 type CachedListElementsEntry = (LayoutRef, Option<Arc<SubtreeDemand>>, Weak<Plan>);
 
-/// Concurrent cache of decoded `ZonedLayout` statistics tables and extracted [`ZoneStats`]
-/// keyed by `(ObjectId, SegmentId)`.
-///
-/// Eliminates redundant FlatBuffer deserialization + `ZoneStats` extraction across morsels of a
-/// partitioned scan (e.g. `3,750` morsels $\times 3$ columns = `11,250` redundant decodes on
-/// `SF=10` `lineitem`) and across multi-file scans sharing a single [`VortexSharedState`].
+/// Immutable decoded statistics. Both opening and runtime consumers use
+/// the same columns. Only consumers of scalar facts pay for extraction.
+#[derive(Debug)]
+pub(crate) struct DecodedTable {
+    pub(crate) raw: StructArray,
+    pub(crate) columns: crate::format::VortexZoneTable,
+    pub(crate) stats: OnceLock<Arc<[Option<ZoneStats>]>>,
+}
+
+impl DecodedTable {
+    pub(crate) fn stats(
+        &self,
+        ctx: &mut vortex_array::ExecutionCtx,
+    ) -> VortexResult<Arc<[Option<ZoneStats>]>> {
+        if let Some(stats) = self.stats.get() {
+            return Ok(Arc::clone(stats));
+        }
+        let stats = self.columns.stats(ctx)?;
+        Ok(Arc::clone(self.stats.get_or_init(|| stats)))
+    }
+}
+
+type DecodedTables = FxHashMap<DecodedSegmentKey, Arc<DecodedTable>>;
+
+/// Multi-object caches use the scheduler's object id. A private cache
+/// owned by an immutable open file survives scheduler re-registration.
 #[derive(Clone, Debug, Default)]
 pub struct DecodedZoneStatsCache {
-    // A suspended file open can hand the cache to an owned decoder.
-    entries: Arc<RwLock<FxHashMap<(ObjectId, u32), CachedZoneStatsEntry>>>,
+    file_local: bool,
+    entries: Arc<RwLock<DecodedTables>>,
 }
 
 impl DecodedZoneStatsCache {
-    /// Creates an empty `DecodedZoneStatsCache`.
+    /// Create a cache for one object namespace.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Returns `true` if `segment_id` (`ObjectId(0)`) is already cached.
-    #[must_use]
-    pub fn contains(&self, segment_id: u32) -> bool {
-        self.contains_for_object(ObjectId(0), segment_id)
+    pub(crate) fn for_file() -> Self {
+        Self {
+            file_local: true,
+            ..Self::default()
+        }
     }
 
-    /// Returns `true` if `(object_id, segment_id)` is already cached.
-    #[must_use]
-    pub fn contains_for_object(&self, object_id: ObjectId, segment_id: u32) -> bool {
-        self.entries.read().contains_key(&(object_id, segment_id))
+    fn key(&self, object: ObjectId, id: u32) -> (ObjectId, u32) {
+        (if self.file_local { ObjectId(0) } else { object }, id)
     }
 
-    /// Looks up a cached `(StructArray, Arc<[ZoneStats]>)` by `segment_id` (`ObjectId(0)`).
-    #[must_use]
-    pub fn get(&self, segment_id: u32) -> Option<(StructArray, Arc<[ZoneStats]>)> {
-        self.get_for_object(ObjectId(0), segment_id)
+    /// Whether the physical table is resident.
+    pub fn contains_for_object(&self, object: ObjectId, id: u32) -> bool {
+        self.entries.read().contains_key(&self.key(object, id))
     }
 
-    /// Looks up a cached `(StructArray, Arc<[ZoneStats]>)` by `(object_id, segment_id)`.
-    #[must_use]
-    pub fn get_for_object(
+    pub(crate) fn table(&self, object: ObjectId, id: u32) -> Option<Arc<DecodedTable>> {
+        self.entries.read().get(&self.key(object, id)).cloned()
+    }
+
+    pub(crate) fn try_table(&self, object: ObjectId, id: u32) -> Option<Arc<DecodedTable>> {
+        self.entries.try_read()?.get(&self.key(object, id)).cloned()
+    }
+
+    pub(crate) fn insert(
         &self,
-        object_id: ObjectId,
-        segment_id: u32,
-    ) -> Option<(StructArray, Arc<[ZoneStats]>)> {
-        let (table, stats, _) = self.get_full_for_object(object_id, segment_id)?;
-        Some((table, stats))
-    }
-
-    /// Looks up the full cached `(StructArray, Arc<[ZoneStats]>, Arc<PrebuiltZoneStatColumns>)` entry (`ObjectId(0)`).
-    #[must_use]
-    pub fn get_full(
-        &self,
-        segment_id: u32,
-    ) -> Option<(StructArray, Arc<[ZoneStats]>, Arc<PrebuiltZoneStatColumns>)> {
-        self.get_full_for_object(ObjectId(0), segment_id)
-    }
-
-    /// Looks up the full cached `(StructArray, Arc<[ZoneStats]>, Arc<PrebuiltZoneStatColumns>)` entry for `(object_id, segment_id)`.
-    #[must_use]
-    pub fn get_full_for_object(
-        &self,
-        object_id: ObjectId,
-        segment_id: u32,
-    ) -> Option<(StructArray, Arc<[ZoneStats]>, Arc<PrebuiltZoneStatColumns>)> {
-        let entry = self.entries.read().get(&(object_id, segment_id)).cloned()?;
-        let stats = entry
-            .stats
-            .get()
-            .and_then(|result| result.as_ref().ok())
-            .cloned()
-            .unwrap_or_default();
-        Some((entry.table, stats, entry.prebuilt))
-    }
-
-    /// Ranking is opportunistic. Never unpack a table or wait for its decoder.
-    pub(crate) fn try_stats_for_object(
-        &self,
-        object_id: ObjectId,
-        segment_id: u32,
-    ) -> Option<Arc<[ZoneStats]>> {
-        let entries = self.entries.try_read()?;
-        let stats = entries.get(&(object_id, segment_id))?.stats.get()?;
-        stats.as_ref().ok().cloned()
-    }
-
-    /// Upgrade a table-only entry without holding the map lock during extraction.
-    pub(crate) fn get_or_extract_for_object(
-        &self,
-        object_id: ObjectId,
-        segment_id: u32,
-        extract: impl FnOnce(&StructArray) -> VortexResult<Vec<ZoneStats>>,
-    ) -> VortexResult<Arc<[ZoneStats]>> {
-        let Some(entry) = self.entries.read().get(&(object_id, segment_id)).cloned() else {
-            vortex_bail!("missing decoded zone table for segment {segment_id}");
-        };
-        // The table is immutable. Extraction and any decode error are
-        // deterministic, with no I/O or waits on a host future.
-        entry
-            .stats
-            .get_or_init(|| extract(&entry.table).map(Arc::from))
+        object: ObjectId,
+        id: u32,
+        table: DecodedTable,
+    ) -> Arc<DecodedTable> {
+        self.entries
+            .write()
+            .entry(self.key(object, id))
+            .or_insert_with(|| Arc::new(table))
             .clone()
     }
 
-    /// Inserts a decoded `(StructArray, Arc<[ZoneStats]>)` under `segment_id` (`ObjectId(0)`).
-    pub fn insert(&self, segment_id: u32, table: StructArray, stats: Arc<[ZoneStats]>) {
-        self.insert_with_prebuilt_for_object(
-            ObjectId(0),
-            segment_id,
-            table,
-            stats,
-            Arc::new(PrebuiltZoneStatColumns::default()),
-        );
-    }
-
-    /// Inserts a decoded `(StructArray, Arc<[ZoneStats]>, Arc<PrebuiltZoneStatColumns>)` under `segment_id` (`ObjectId(0)`).
-    pub fn insert_with_prebuilt(
-        &self,
-        segment_id: u32,
-        table: StructArray,
-        stats: Arc<[ZoneStats]>,
-        prebuilt: Arc<PrebuiltZoneStatColumns>,
-    ) {
-        self.insert_with_prebuilt_for_object(ObjectId(0), segment_id, table, stats, prebuilt);
-    }
-
-    /// Inserts a decoded `(StructArray, Arc<[ZoneStats]>, Arc<PrebuiltZoneStatColumns>)` under `(object_id, segment_id)`.
-    pub fn insert_with_prebuilt_for_object(
-        &self,
-        object_id: ObjectId,
-        segment_id: u32,
-        table: StructArray,
-        stats: Arc<[ZoneStats]>,
-        prebuilt: Arc<PrebuiltZoneStatColumns>,
-    ) {
-        self.entries
-            .write()
-            .entry((object_id, segment_id))
-            .or_insert_with(|| CachedZoneStatsEntry {
-                table,
-                stats: Arc::new(if stats.is_empty() {
-                    OnceLock::new()
-                } else {
-                    OnceLock::from(Ok(stats))
-                }),
-                prebuilt,
-            });
-    }
-
-    /// Returns the number of distinct `(ObjectId, SegmentId)` entries decoded into this cache.
-    #[must_use]
+    /// Number of distinct cached physical tables.
     pub fn len(&self) -> usize {
         self.entries.read().len()
     }
 
-    /// Returns `true` when zero entries are cached.
-    #[must_use]
+    /// Whether any tables have been decoded.
     pub fn is_empty(&self) -> bool {
         self.entries.read().is_empty()
     }
@@ -659,21 +559,12 @@ impl DecodedZoneStatsCache {
 type MorselWindowsKey = (usize, Option<u64>, Option<u64>, u64, u64, Vec<FieldOrdinal>);
 
 fn hash_split_cols_key(split_cols: Option<&[FieldOrdinal]>) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let Some(cols) = split_cols else {
-        return 0;
-    };
     let mut hasher = rustc_hash::FxHasher::default();
-    1u8.hash(&mut hasher);
-    cols.len().min(16).hash(&mut hasher);
-    for col in cols.iter().take(16) {
-        col.0.hash(&mut hasher);
-    }
+    split_cols.hash(&mut hasher);
     hasher.finish()
 }
 
 fn hash_field_masks_key(field_masks: Option<&[FieldMask]>) -> u64 {
-    use std::hash::{Hash, Hasher};
     let Some(masks) = field_masks else {
         return 0;
     };
@@ -697,22 +588,18 @@ fn hash_field_masks_key(field_masks: Option<&[FieldMask]>) -> u64 {
 }
 
 /// Shared scan-scoped state for `Dict` `ShareId`s, preloaded initial-tail segments,
-/// cached decoded data segments, cached `LayoutRef` slots / cumulative chunk offsets, and
+/// cached decoded data segments, cached `LayoutRef` slots, and
 /// cached decoded `ZonedLayout` statistics.
 #[derive(Debug)]
 pub struct VortexSharedState {
     dict_values: RwLock<FxHashMap<DictCacheKey, (ShareId, Arc<Plan>)>>,
     list_elements: RwLock<FxHashMap<(usize, ObjectId), CachedListElementsEntry>>,
     slot_cache: RwLock<FxHashMap<(usize, usize), CachedSlotEntry>>,
-    chunk_offsets: RwLock<FxHashMap<usize, CachedChunkOffsetsEntry>>,
     morsel_windows: RwLock<FxHashMap<MorselWindowsKey, CachedMorselWindowsEntry>>,
-    #[allow(clippy::mutable_key_type)]
-    zone_proof_cache: RwLock<FxHashMap<(ObjectId, u32, ExactBoundExpr), Mask>>,
-    decoded_segments: Arc<DecodedSegmentCache>,
-    decoded_zone_stats: Arc<DecodedZoneStatsCache>,
-    canonical_slots: Arc<CanonicalSlots>,
+    decoded_segments: OnceLock<Arc<DecodedSegmentCache>>,
+    decoded_zone_stats: OnceLock<Arc<DecodedZoneStatsCache>>,
     preloaded_segments: Arc<FxHashMap<u32, BufferHandle>>,
-    preloaded_by_object: RwLock<FxHashMap<(ObjectId, u32), BufferHandle>>,
+    preloaded_by_object: OnceLock<RwLock<FxHashMap<(ObjectId, u32), BufferHandle>>>,
     max_morsel_rows: Option<u64>,
     defer_canonical: bool,
     expected_workers: usize,
@@ -757,14 +644,11 @@ impl VortexSharedState {
             dict_values: RwLock::new(FxHashMap::default()),
             list_elements: RwLock::new(FxHashMap::default()),
             slot_cache: RwLock::new(FxHashMap::default()),
-            chunk_offsets: RwLock::new(FxHashMap::default()),
             morsel_windows: RwLock::new(FxHashMap::default()),
-            zone_proof_cache: RwLock::new(FxHashMap::default()),
-            decoded_segments: Arc::new(DecodedSegmentCache::new()),
-            decoded_zone_stats: Arc::new(DecodedZoneStatsCache::new()),
-            canonical_slots: Arc::new(CanonicalSlots::new()),
+            decoded_segments: OnceLock::new(),
+            decoded_zone_stats: OnceLock::new(),
             preloaded_segments,
-            preloaded_by_object: RwLock::new(FxHashMap::default()),
+            preloaded_by_object: OnceLock::new(),
             max_morsel_rows: None,
             defer_canonical: false,
             expected_workers: 1,
@@ -781,7 +665,10 @@ impl VortexSharedState {
         if preloaded.is_empty() {
             return;
         }
-        let mut guard = self.preloaded_by_object.write();
+        let mut guard = self
+            .preloaded_by_object
+            .get_or_init(Default::default)
+            .write();
         for (seg_id, handle) in preloaded {
             guard.insert((object_id, seg_id), handle);
         }
@@ -805,15 +692,15 @@ impl VortexSharedState {
     /// Attaches an existing [`DecodedSegmentCache`] (e.g. sized to a per-query memory budget).
     #[must_use]
     pub fn with_decoded_segment_cache(mut self, cache: Arc<DecodedSegmentCache>) -> Self {
-        self.decoded_segments = cache;
+        self.decoded_segments = OnceLock::from(cache);
         self
     }
 
     /// Configures the transient byte budget of this state's [`DecodedSegmentCache`].
     #[must_use]
     pub fn with_decoded_segment_budget_bytes(mut self, budget_bytes: usize) -> Self {
-        self.decoded_segments = Arc::new(DecodedSegmentCache::with_transient_budget_bytes(
-            budget_bytes,
+        self.decoded_segments = OnceLock::from(Arc::new(
+            DecodedSegmentCache::with_transient_budget_bytes(budget_bytes),
         ));
         self
     }
@@ -821,7 +708,7 @@ impl VortexSharedState {
     /// Attaches an existing [`DecodedZoneStatsCache`] (e.g. shared across queries by a host that keeps opened files).
     #[must_use]
     pub fn with_zone_stats_cache(mut self, cache: Arc<DecodedZoneStatsCache>) -> Self {
-        self.decoded_zone_stats = cache;
+        self.decoded_zone_stats = OnceLock::from(cache);
         self
     }
 
@@ -899,8 +786,8 @@ impl VortexSharedState {
             key,
             (
                 Arc::clone(layout),
-                split_cols.map(|c| c.to_vec().into_boxed_slice()),
-                field_masks.map(|m| m.to_vec().into_boxed_slice()),
+                split_cols.map(Box::from),
+                field_masks.map(Box::from),
                 Arc::clone(&computed),
             ),
         );
@@ -999,75 +886,6 @@ impl VortexSharedState {
         Ok(entry.clone())
     }
 
-    /// Memoizes cumulative child row offsets (`len = nchildren + 1`) for a `ChunkedLayout` so
-    /// `ChunkedLowerer` resolves morsel windows via $O(\log C)$ binary search instead of $O(C)$ scans.
-    #[must_use]
-    pub fn get_or_build_chunk_offsets(
-        &self,
-        layout: &LayoutRef,
-        chunked: &ChunkedLayout,
-    ) -> Arc<[u64]> {
-        let key = Arc::as_ptr(layout) as *const () as usize;
-        if let Some((_, offsets)) = self.chunk_offsets.read().get(&key) {
-            return Arc::clone(offsets);
-        }
-        let n = chunked.nchildren();
-        let mut offsets = Vec::with_capacity(n + 1);
-        let mut acc = 0_u64;
-        offsets.push(0);
-        for idx in 0..n {
-            acc = acc.saturating_add(chunked.child_row_count(idx));
-            offsets.push(acc);
-        }
-        let arc_offsets: Arc<[u64]> = Arc::from(offsets);
-        let mut guard = self.chunk_offsets.write();
-        let (_, stored) = guard
-            .entry(key)
-            .or_insert_with(|| (Arc::clone(layout), Arc::clone(&arc_offsets)));
-        Arc::clone(stored)
-    }
-
-    /// Looks up a previously evaluated file-wide static zone proof mask by `(stats_seg_id, proof)` (`ObjectId(0)`).
-    #[must_use]
-    #[allow(clippy::mutable_key_type)]
-    pub fn get_zone_proof(&self, stats_seg_id: u32, proof: &ExactBoundExpr) -> Option<Mask> {
-        self.get_zone_proof_for_object(ObjectId(0), stats_seg_id, proof)
-    }
-
-    /// Looks up a previously evaluated file-wide static zone proof mask by `(object_id, stats_seg_id, proof)`.
-    #[must_use]
-    #[allow(clippy::mutable_key_type)]
-    pub fn get_zone_proof_for_object(
-        &self,
-        object_id: ObjectId,
-        stats_seg_id: u32,
-        proof: &ExactBoundExpr,
-    ) -> Option<Mask> {
-        let key = (object_id, stats_seg_id, proof.clone());
-        self.zone_proof_cache.read().get(&key).cloned()
-    }
-
-    /// Stores a file-wide static zone proof mask keyed by `(stats_seg_id, proof)` (`ObjectId(0)`).
-    #[allow(clippy::mutable_key_type)]
-    pub fn insert_zone_proof(&self, stats_seg_id: u32, proof: ExactBoundExpr, mask: Mask) {
-        self.insert_zone_proof_for_object(ObjectId(0), stats_seg_id, proof, mask);
-    }
-
-    /// Stores a file-wide static zone proof mask keyed by `(object_id, stats_seg_id, proof)`.
-    #[allow(clippy::mutable_key_type)]
-    pub fn insert_zone_proof_for_object(
-        &self,
-        object_id: ObjectId,
-        stats_seg_id: u32,
-        proof: ExactBoundExpr,
-        mask: Mask,
-    ) {
-        self.zone_proof_cache
-            .write()
-            .entry((object_id, stats_seg_id, proof))
-            .or_insert(mask);
-    }
-
     /// Looks up a preloaded raw segment buffer by `segment_id` (falling back to single-file `preloaded_segments`).
     #[must_use]
     pub fn get_preloaded(&self, segment_id: u32) -> Option<BufferHandle> {
@@ -1083,28 +901,22 @@ impl VortexSharedState {
         segment_id: u32,
     ) -> Option<BufferHandle> {
         self.preloaded_by_object
-            .read()
-            .get(&(object_id, segment_id))
-            .cloned()
+            .get()
+            .and_then(|map| map.read().get(&(object_id, segment_id)).cloned())
             .or_else(|| self.preloaded_segments.get(&segment_id).cloned())
     }
 
     /// Returns the shared [`DecodedSegmentCache`].
     #[must_use]
     pub fn decoded_segments(&self) -> &Arc<DecodedSegmentCache> {
-        &self.decoded_segments
+        self.decoded_segments
+            .get_or_init(|| Arc::new(DecodedSegmentCache::new()))
     }
 
     /// Returns the shared [`DecodedZoneStatsCache`].
     #[must_use]
     pub fn decoded_zone_stats(&self) -> &Arc<DecodedZoneStatsCache> {
-        &self.decoded_zone_stats
-    }
-
-    /// Returns the file-shared singleflight [`CanonicalSlots`] cache for dictionary values.
-    #[must_use]
-    pub fn canonical_slots(&self) -> &Arc<CanonicalSlots> {
-        &self.canonical_slots
+        self.decoded_zone_stats.get_or_init(Default::default)
     }
 
     /// Looks up or initializes the `(ShareId, values_plan)` for an ABA-safe, [`ObjectId`]-scoped [`DictCacheKey`].
@@ -1130,7 +942,6 @@ impl VortexSharedState {
 #[derive(Clone)]
 pub struct VortexLowerCx {
     registry: VortexLowererRegistry,
-    segments: Arc<dyn SegmentSource>,
     segment_map: Arc<[SegmentSpec]>,
     session: VortexSession,
     object_id: ObjectId,
@@ -1163,15 +974,31 @@ impl VortexLowerCx {
     #[must_use]
     pub fn new(
         registry: &VortexLowererRegistry,
-        segments: Arc<dyn SegmentSource>,
         segment_map: Arc<[SegmentSpec]>,
         session: &VortexSession,
         object_id: ObjectId,
         next_share_id: Arc<AtomicU64>,
     ) -> Self {
+        Self::with_state(
+            registry,
+            segment_map,
+            session,
+            object_id,
+            next_share_id,
+            Arc::new(VortexSharedState::new()),
+        )
+    }
+
+    pub(crate) fn with_state(
+        registry: &VortexLowererRegistry,
+        segment_map: Arc<[SegmentSpec]>,
+        session: &VortexSession,
+        object_id: ObjectId,
+        next_share_id: Arc<AtomicU64>,
+        shared_state: Arc<VortexSharedState>,
+    ) -> Self {
         Self {
             registry: registry.clone(),
-            segments,
             segment_map,
             session: session.clone(),
             object_id,
@@ -1186,7 +1013,7 @@ impl VortexLowerCx {
             split_cols: None,
             demand: None,
             object_identity: None,
-            shared_state: Arc::new(VortexSharedState::new()),
+            shared_state,
         }
     }
 
@@ -1397,12 +1224,6 @@ impl VortexLowerCx {
     #[must_use]
     pub fn shared_state(&self) -> &Arc<VortexSharedState> {
         &self.shared_state
-    }
-
-    /// Returns the segment source for reading Vortex segments.
-    #[must_use]
-    pub fn segments(&self) -> &Arc<dyn SegmentSource> {
-        &self.segments
     }
 
     /// Returns the file's `SegmentSpec` table for O(1) segment byte-range lookup.

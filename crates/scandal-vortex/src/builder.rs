@@ -2,6 +2,7 @@
 
 #[cfg(test)]
 use std::ops::Range;
+#[cfg(any(feature = "probe", feature = "merge", test))]
 use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
@@ -11,24 +12,34 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use vortex_file::{DeserializeStep, EOF_SIZE, Footer, SegmentSpec};
 #[cfg(test)]
 use vortex_layout::LayoutRef;
-use vortex_layout::segments::{SegmentFuture, SegmentId, SegmentSource};
+use vortex_layout::layouts::flat::Flat;
+use vortex_layout::layouts::struct_::Struct;
+use vortex_layout::layouts::zoned::Zoned;
 use vortex_session::VortexSession;
 
 use scandal::budget::{DetachPolicy, SegmentBudget};
-use scandal::compile::CompiledConjunct;
+#[cfg(any(feature = "probe", feature = "merge", test))]
+use scandal::format::ExpansionRequest;
 use scandal::format::FooterLayout;
-use scandal::io::{ByteRead, FetchPriority, ObjectId, ObjectIdentity, ReadTarget};
-use scandal::kernel::morsel::{ChunkSplits, DEFAULT_WORKERS};
+#[cfg(any(feature = "probe", feature = "merge", test))]
+use scandal::io::ObjectIdentity;
+use scandal::io::{ByteRead, FetchPriority, ObjectId, ReadTarget};
+#[cfg(any(feature = "probe", feature = "merge", test))]
+use scandal::kernel::morsel::DEFAULT_WORKERS;
 #[cfg(test)]
 use scandal::plan::ColumnSelection;
-use scandal::plan::{IoContext, Plan};
+use scandal::plan::IoContext;
+#[cfg(any(feature = "probe", feature = "merge", test))]
+use scandal::plan::Plan;
 
+#[cfg(any(feature = "probe", feature = "merge", test))]
 use crate::DEFAULT_VORTEX_MORSEL_ROWS;
+#[cfg(any(feature = "probe", feature = "merge", test))]
 use crate::query_plan::global_next_share_id;
-use crate::registry::{
-    DecodedZoneStatsCache, VortexLowerCx, VortexLowererRegistry, VortexSharedState,
-};
-use crate::stats::{PrunedWindows, VortexFileZoneSource, VortexZonePruner};
+#[cfg(any(feature = "probe", feature = "merge", test))]
+use crate::registry::{VortexLowerCx, VortexLowererRegistry, VortexSharedState};
+#[cfg(any(feature = "probe", feature = "merge", test))]
+use crate::stats::VortexFileZoneSource;
 
 #[cfg(any(feature = "probe", feature = "merge"))]
 pub(crate) mod run;
@@ -37,6 +48,7 @@ mod tests;
 
 /// Opens a Vortex footer sans-IO and, in tests, lowers a `LayoutRef` straight into a
 /// `scandal::Plan`. Hosts open files through [`crate::VortexFormat`] instead.
+#[cfg(any(feature = "probe", feature = "merge", test))]
 #[derive(Debug, Clone)]
 pub(crate) struct VortexPlanBuilder {
     registry: VortexLowererRegistry,
@@ -47,6 +59,7 @@ pub(crate) struct VortexPlanBuilder {
     object_identity: Option<ObjectIdentity>,
 }
 
+#[cfg(any(feature = "probe", feature = "merge", test))]
 impl VortexPlanBuilder {
     #[cfg(test)]
     /// Preserves natural `ChunkedLayout` row windows whenever `root` contains `>= 32` natural
@@ -143,17 +156,15 @@ impl VortexPlanBuilder {
     }
 
     #[cfg(test)]
-    /// Lowers `layout` into a `scandal::Plan` using `segments` and `segment_map`.
+    /// Lowers `layout` into a `scandal::Plan` using the physical `segment_map`.
     pub fn build(
         &self,
         layout: &LayoutRef,
-        segments: Arc<dyn SegmentSource>,
         segment_map: Arc<[SegmentSpec]>,
     ) -> VortexResult<Arc<Plan>> {
         let next_share_id = global_next_share_id();
         let cx = VortexLowerCx::new(
             &self.registry,
-            segments,
             segment_map,
             &self.session,
             self.object_id,
@@ -172,40 +183,23 @@ impl VortexPlanBuilder {
     /// Lowers an already-parsed [`Footer`] into a sans-IO `scandal::Plan` (all I/O goes through
     /// `IoScheduler` on `self.object_id`).
     pub fn build_footer(&self, footer: &Footer) -> VortexResult<Arc<Plan>> {
-        self.build(
-            footer.layout(),
-            Arc::new(UnreachableSegmentSource),
-            Arc::clone(footer.segment_map()),
-        )
+        self.build(footer.layout(), Arc::clone(footer.segment_map()))
     }
 
-    /// Sans-IO Vortex footer opener through `IoContext` / `IoScheduler`:
-    ///
-    /// 1. Issues a single `Suffix` read (`64 KiB` on NVMe or `1 MiB` on cloud object storage,
-    ///    or `Range` when `known_file_size` is provided) through `IoScheduler` (`FetchPriority::Pioneer`).
-    /// 2. Drives `Footer::deserializer` (fetching at most one prefix extension if footer metadata
-    ///    exceeds the initial tail read).
-    /// 3. Pre-populates `VortexSharedState` with detached slices of every segment already covered
-    ///    by the initial tail read so sub-1-MiB files and trailing columns resolve in **0 extra GETs**!
+    /// Whole-file lowering for sorted runs. Optional query evidence is
+    /// requested only by a bound scan through `open_for`.
     pub async fn open_sans_io(
         &self,
         known_file_size: Option<u64>,
         io: &mut IoContext<'_>,
     ) -> VortexResult<(Footer, Arc<Plan>)> {
-        self.open_pruned_sans_io(known_file_size, &[], io).await
+        self.open_for(known_file_size, None, io).await
     }
 
-    /// Sans-IO Vortex footer opener with file-level & per-zone `ZonedLayout` statistics pruning:
-    ///
-    /// - Evaluates `conjuncts` against `Footer::statistics()` (Tier 1, 0 I/O) and per-column
-    ///   `ZonedLayout` zone maps (Tier 2, resolved from `preloaded` tail buffers in 0 extra GETs),
-    ///   lowering **only** surviving row windows so pruned column chunks are never fetched or decoded!
-    /// - When `conjuncts` is empty, wraps the root `Plan` in [`VortexFileZoneSource`] so 0-I/O
-    ///   pushdown aggregates (`COUNT(*)`, `MIN`, `MAX`, `SUM`) resolve directly from footer stats!
-    pub async fn open_pruned_sans_io(
+    pub(crate) async fn open_for(
         &self,
         known_file_size: Option<u64>,
-        conjuncts: &[CompiledConjunct],
+        request: Option<&ExpansionRequest>,
         io: &mut IoContext<'_>,
     ) -> VortexResult<(Footer, Arc<Plan>)> {
         let (footer, preloaded) = open_footer_sans_io(
@@ -217,96 +211,58 @@ impl VortexPlanBuilder {
         )
         .await?;
 
-        let full_rows = footer.layout().row_count();
-        let zone_stats_cache = Arc::new(DecodedZoneStatsCache::new());
-        let pruned = if conjuncts.is_empty() {
-            PrunedWindows::all(full_rows)
-        } else {
-            VortexZonePruner::prune_for_scan(
-                &footer,
-                conjuncts,
-                &preloaded,
-                Some(&zone_stats_cache),
-                self.object_id,
-                &self.session,
-                io,
-            )
-            .await?
-        };
-
-        if pruned.windows.is_empty() {
-            let empty_plan = Arc::new(Plan::Empty {
-                dtype: footer.layout().dtype().clone(),
-            });
-            return Ok((footer, empty_plan));
-        }
-
+        let preloaded = Arc::new(preloaded);
         let shared_state = Arc::new(
-            VortexSharedState::with_preloaded_segments(preloaded)
-                .with_expected_workers(DEFAULT_WORKERS)
-                .with_zone_stats_cache(zone_stats_cache),
+            VortexSharedState::with_shared_segments(Arc::clone(&preloaded)).with_expected_workers(
+                request.map_or(DEFAULT_WORKERS, |r| r.hints().expected_workers),
+            ),
         );
-        let segments: Arc<dyn SegmentSource> = Arc::new(UnreachableSegmentSource);
         let next_share_id = global_next_share_id();
         let resolved_identity = self.object_identity.clone().or_else(|| {
             io.scheduler()
                 .registration(self.object_id)
                 .map(|spec| spec.identity)
         });
-        let base_cx = VortexLowerCx::new(
+        let base_cx = VortexLowerCx::with_state(
             &self.registry,
-            segments,
             Arc::clone(footer.segment_map()),
             &self.session,
             self.object_id,
             next_share_id,
+            shared_state,
         )
         .with_target_morsel_rows(self.target_morsel_rows)
-        .with_object_identity(resolved_identity)
-        .with_window_and_state(None, shared_state);
+        .with_object_identity(resolved_identity);
 
-        let use_footer = conjuncts.is_empty();
-        let target_morsel_rows = self.target_morsel_rows;
+        if let Some(request) = request {
+            let expanded = base_cx
+                .plan_file(
+                    footer.clone(),
+                    &preloaded,
+                    request.demand_for(footer.dtype()),
+                    request,
+                    io,
+                )
+                .await?;
+            return Ok((footer, expanded.into_plan(request)));
+        }
+        // Probe and merge need the full physical row domain, before any
+        // query exists. They do not participate in opening-time pruning.
         io.compute(move |_| {
-            if pruned.windows.len() == 1 && pruned.windows[0] == (0..full_rows) {
-                let data_plan = base_cx.lower(footer.layout())?;
-                let plan = if use_footer {
-                    Arc::new(Plan::zoned(
-                        data_plan,
-                        Arc::new(VortexFileZoneSource::new(
-                            full_rows,
-                            footer.statistics().cloned().map(Arc::new),
-                            footer.layout().dtype().clone(),
-                        )),
-                    ))
-                } else {
-                    data_plan
-                };
-                return Ok((footer, plan));
-            }
-
-            let morsel_windows =
-                ChunkSplits::fixed(pruned.windows, pruned.rows, target_morsel_rows);
-            let mut children = Vec::with_capacity(morsel_windows.len());
-            for win in morsel_windows {
-                children.push(base_cx.with_row_window(Some(win)).lower(footer.layout())?);
-            }
-            let plan = if children.len() == 1
-                && let Some(only) = children.pop()
-            {
-                only
-            } else {
-                Plan::try_from_partitions(footer.layout().dtype().clone(), children)?
-            };
-            Ok((footer, plan))
+            let data = base_cx.lower(footer.layout())?;
+            let source = VortexFileZoneSource::new(
+                footer.row_count(),
+                footer.statistics().cloned().map(Arc::new),
+                footer.dtype().clone(),
+            );
+            Ok((footer, Arc::new(Plan::zoned(data, Arc::new(source)))))
         })
         .await
     }
 }
 
-/// Open the footer and return optional preloads. With host reservations,
-/// the scheduler owns raw reuse. A reusable plan cannot promise those
-/// bytes will still be resident when a leaf is eventually evaluated.
+/// Return only segments already covered by the footer transfer. With host
+/// reservations, only separately charged metadata may outlive the transfer.
 pub async fn open_footer_sans_io(
     object_id: ObjectId,
     known_file_size: Option<u64>,
@@ -316,13 +272,44 @@ pub async fn open_footer_sans_io(
 ) -> VortexResult<(Footer, FxHashMap<u32, BufferHandle>)> {
     let (footer, tail) =
         read_footer(object_id, known_file_size, initial_read_size, session, io).await?;
-    if tail.budget.is_some() {
+    if !tail.covers_segments(footer.segment_map())
+        || tail
+            .budget
+            .as_ref()
+            .is_some_and(|b| b.accountant().is_some())
+    {
         return Ok((footer, FxHashMap::default()));
     }
     // Alignment and detachment can copy every covered segment in a small file.
     io.compute(move |_| {
         let mut preloaded = FxHashMap::default();
-        for (idx, spec) in footer.segment_map().iter().enumerate() {
+        if tail.budget.is_some() {
+            // A transfer grant may not escape into the reusable file. Keep
+            // only zone maps, each with a separate resident reservation.
+            let root = footer.layout();
+            if root.as_opt::<Struct>().is_some() {
+                for slot in 1..root.nslots() {
+                    if let Some(field) = root.slot(slot)?
+                        && field.as_opt::<Zoned>().is_some()
+                        && let Some(table) = field.slot(1)?
+                        && let Some(flat) = table.as_opt::<Flat>()
+                    {
+                        let id = *flat.segment_id();
+                        if !preloaded.contains_key(&id)
+                            && let Some(spec) = footer.segment_map().get(id as usize)
+                            && let Some(handle) = tail.segment(spec)?
+                        {
+                            preloaded.insert(id, handle);
+                        }
+                    }
+                }
+            }
+            return Ok((footer, preloaded));
+        }
+        let start = footer
+            .segment_map()
+            .partition_point(|s| s.offset < tail.start);
+        for (idx, spec) in footer.segment_map().iter().enumerate().skip(start) {
             if let Ok(id) = u32::try_from(idx)
                 && let Some(handle) = tail.segment(spec)?
             {
@@ -334,8 +321,7 @@ pub async fn open_footer_sans_io(
     .await
 }
 
-/// The final extent of this open. A metered tail may fund independent
-/// zone-map copies, but must never become a long-lived segment alias.
+/// A metered transfer must not become a long-lived segment alias.
 pub(crate) struct FooterTail {
     budget: Option<SegmentBudget>,
     start: u64,
@@ -386,7 +372,7 @@ pub(crate) async fn read_footer(
                 }
                 let step = deserializer.deserialize()?;
                 if let DeserializeStep::Done(footer) = &step {
-                    for (idx, spec) in footer.segment_map().iter().enumerate() {
+                    for (idx,spec) in footer.segment_map().iter().enumerate() {
                         let end = spec
                             .offset
                             .checked_add(u64::from(spec.length))
@@ -472,10 +458,6 @@ impl FooterTail {
             .filter(|&end| end <= self.bytes.len())
             .ok_or_else(|| vortex_err!("covered segment slice out of bounds"))?;
         let bytes = if let Some(budget) = &self.budget {
-            // A hard accountant may need the remaining credit for a required
-            // read. These copies cannot be evicted while the file is open.
-            // attach_host imports at most the default alignment. Leave
-            // stricter requests to the ordinary aligned read path.
             if budget.accountant().is_some()
                 || start == end
                 || spec.alignment > Alignment::DEFAULT_ALIGNMENT
@@ -485,23 +467,13 @@ impl FooterTail {
             let Some(grant) = budget.try_reserve_resident_bytes(end - start) else {
                 return Ok(None);
             };
-            let copy =
-                ByteBuffer::copy_from_aligned(&self.bytes.as_slice()[start..end], spec.alignment);
-            grant.attach_host(copy)?
+            grant.attach_host(ByteBuffer::copy_from_aligned(
+                &self.bytes.as_slice()[start..end],
+                spec.alignment,
+            ))?
         } else {
             DetachPolicy::slice_host(&self.bytes, start..end, spec.alignment, true)
         };
         Ok(Some(BufferHandle::new_host(bytes)))
-    }
-}
-
-pub(crate) struct UnreachableSegmentSource;
-
-impl SegmentSource for UnreachableSegmentSource {
-    fn request(&self, id: SegmentId) -> SegmentFuture {
-        let raw = *id;
-        Box::pin(async move {
-            vortex_bail!("SegmentSource::request({raw}) called directly instead of IoScheduler")
-        })
     }
 }

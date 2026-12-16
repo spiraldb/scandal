@@ -274,7 +274,6 @@ mod tests {
             );
             let plan_late = VortexPlanBuilder::new(session.clone(), obj_late).build(
                 vxf.footer().layout(),
-                vxf.segment_source(),
                 Arc::clone(vxf.footer().segment_map()),
             )?;
             let request_late =
@@ -301,7 +300,6 @@ mod tests {
             );
             let plan_adap = VortexPlanBuilder::new(session.clone(), obj_adap).build(
                 vxf.footer().layout(),
-                vxf.segment_source(),
                 Arc::clone(vxf.footer().segment_map()),
             )?;
             let request_adap =
@@ -323,7 +321,6 @@ mod tests {
                 sched_nvme.register(ObjectSpec::nvme("/nvme/lineitem.vortex", Some(file_len)));
             let plan_nvme = VortexPlanBuilder::new(session.clone(), obj_nvme).build(
                 vxf.footer().layout(),
-                vxf.segment_source(),
                 Arc::clone(vxf.footer().segment_map()),
             )?;
             let request_nvme = ScanRequest::project_columns(plan_nvme.dtype(), Some(pred), proj)?;

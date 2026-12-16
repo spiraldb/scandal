@@ -234,7 +234,6 @@ fn e2e_scan_real_vortex_file_with_lazy_projection() -> VortexResult<()> {
 
         let layout = Arc::clone(vxf.footer().layout());
         let segment_map = Arc::clone(vxf.footer().segment_map());
-        let segments = vxf.segment_source();
 
         // Write with default TableStrategy too to test StructLayout + ZonedLayout + FlatLayout!
         let mut tbl_out = ByteBufferMut::empty();
@@ -264,15 +263,11 @@ fn e2e_scan_real_vortex_file_with_lazy_projection() -> VortexResult<()> {
             Some(tbl_bytes.len() as u64),
         ));
 
-        let _flat_plan = VortexPlanBuilder::new(session.clone(), obj_id).build(
-            &layout,
-            segments,
-            segment_map,
-        )?;
+        let _flat_plan =
+            VortexPlanBuilder::new(session.clone(), obj_id).build(&layout, segment_map)?;
 
         let tbl_plan = VortexPlanBuilder::new(session.clone(), tbl_obj).build(
             tbl_vxf.footer().layout(),
-            tbl_vxf.segment_source(),
             Arc::clone(tbl_vxf.footer().segment_map()),
         )?;
         assert_eq!(tbl_plan.row_domain().estimated_rows(), 4);
@@ -373,7 +368,6 @@ fn e2e_scan_vortex_dict_and_list_layouts() -> VortexResult<()> {
         ));
         let dict_plan = VortexPlanBuilder::new(session.clone(), dict_obj).build(
             dict_vxf.footer().layout(),
-            dict_vxf.segment_source(),
             Arc::clone(dict_vxf.footer().segment_map()),
         )?;
         let dict_batches = drive_scan_in_memory(
@@ -429,7 +423,6 @@ fn e2e_scan_vortex_dict_and_list_layouts() -> VortexResult<()> {
         ));
         let list_plan = VortexPlanBuilder::new(session.clone(), list_obj).build(
             list_vxf.footer().layout(),
-            list_vxf.segment_source(),
             Arc::clone(list_vxf.footer().segment_map()),
         )?;
         let list_batches = drive_scan_in_memory(
@@ -702,9 +695,9 @@ fn vortex_zero_io_aggregates_and_zoned_pruning() -> VortexResult<()> {
             let mut fut = Box::pin(async {
                 let mut node_io = IoContext::new(&open_scope, &mut open_sess);
                 builder
-                    .open_pruned_sans_io(
+                    .open_for(
                         Some(file_bytes.len() as u64),
-                        request_flt.for_expansion(&session).open_conjuncts(),
+                        Some(&request_flt.for_expansion(&session)),
                         &mut node_io,
                     )
                     .await
@@ -839,13 +832,15 @@ fn file_pruner_attributes_satisfaction_only_on_live_rows() -> VortexResult<()> {
             // Reopen with the runtime source's cache shape, a decoded table
             // and prebuilt columns but no scalar facts or raw buffers.
             for (id, _) in preloaded.drain() {
-                if let Some((table, _, columns)) = decoded.get_full_for_object(obj_id, id) {
-                    tables.insert_with_prebuilt_for_object(
+                if let Some(table) = decoded.table(obj_id, id) {
+                    tables.insert(
                         obj_id,
                         id,
-                        table,
-                        Arc::from([]),
-                        columns,
+                        crate::registry::DecodedTable {
+                            raw: table.raw.clone(),
+                            columns: table.columns.clone(),
+                            stats: Default::default(),
+                        },
                     );
                 }
             }
@@ -937,8 +932,16 @@ fn file_pruner_attributes_satisfaction_only_on_live_rows() -> VortexResult<()> {
         let k = vxf.footer().layout().slot(1)?.expect("k layout");
         let map = k.slot(1)?.expect("k zone map");
         let id = *map.segment_ids()[0];
-        let (table, stats, columns) = decoded.get_full_for_object(obj_id, id).expect("k stats");
-        first.insert_with_prebuilt_for_object(obj_id, id, table, stats, columns);
+        let table = decoded.table(obj_id, id).expect("k stats");
+        first.insert(
+            obj_id,
+            id,
+            crate::registry::DecodedTable {
+                raw: table.raw.clone(),
+                columns: table.columns.clone(),
+                stats: Default::default(),
+            },
+        );
         let (surviving, sat_cols) = VortexZonePruner::prune_windows_with_satisfiable_cols(
             vxf.footer(),
             reject.for_expansion(&session).open_conjuncts(),

@@ -9,12 +9,11 @@ use vortex_array::{ArrayRef, IntoArray};
 use vortex_buffer::{BufferMut, ByteBuffer};
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
-use crate::pages::{
-    DefLevelSplitter, PageValidity, ParquetDictDecoder, PlainDecoder, SkippedPageDecoder,
-};
+use crate::pages::{DefLevelSplitter, PageValidity, ParquetDictDecoder, PlainDecoder};
 use scandal::plan::RowSet;
 
 use super::SingleColumnRowGroup;
+use crate::pages::hybrid_codes::SelectedCodes;
 
 impl SingleColumnRowGroup<'_> {
     #[allow(deprecated)]
@@ -28,7 +27,6 @@ impl SingleColumnRowGroup<'_> {
         let mut reader = self.page_reader().map_err(|e| vortex_err!("{e}"))?;
         let mut views = BufferMut::<BinaryView>::with_capacity(count);
         let mut dict = BufferMut::<BinaryView>::empty();
-        let mut codes = BufferMut::<u32>::empty();
         let mut backing = Vec::<ByteBuffer>::new();
         while start < self.last_needed_row {
             let Some(meta) = reader.peek_next_page().map_err(|e| vortex_err!("{e}"))? else {
@@ -96,21 +94,31 @@ impl SingleColumnRowGroup<'_> {
                             values,
                             &PageValidity::NonNullable(len),
                             u32::try_from(backing.len())?,
-                            dtype.is_utf8(),
+                            false,
                             &mut dict,
                         )?;
                         backing.push(ByteBuffer::from(values.clone()));
                     }
-                    codes.clear();
-                    SkippedPageDecoder::append_present_codes(
-                        &page,
-                        &bytes,
-                        n,
-                        Some(dict.len()),
-                        &mut codes,
-                    )?;
+                    let mut codes = SelectedCodes::new(&bytes, n)?;
                     for i in indices {
-                        views.push(dict[codes[i] as usize]);
+                        let code = codes.code(i)? as usize;
+                        let view = dict
+                            .get(code)
+                            .ok_or_else(|| vortex_err!("Invalid dictionary index {code}"))?;
+                        if dtype.is_utf8() {
+                            let bytes = if view.is_inlined() {
+                                view.as_inlined().value()
+                            } else {
+                                let v = view.as_view();
+                                let start = v.offset as usize;
+                                &backing[v.buffer_index as usize][start..start + v.size as usize]
+                            };
+                            vortex_ensure!(
+                                PlainDecoder::is_valid_utf8_slice(bytes),
+                                "Invalid UTF-8 at dictionary index {code}"
+                            );
+                        }
+                        views.push(*view);
                     }
                 }
                 _ => return Ok(None),

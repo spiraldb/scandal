@@ -258,7 +258,7 @@ impl RowGroups {
         ParquetZoneSource::new(
             id,
             Arc::clone(metadata),
-            self.schema_map.as_ref().clone(),
+            Arc::clone(&self.schema_map),
             self.builder.session.clone(),
             Arc::clone(&self.bloom_store),
         )
@@ -317,6 +317,7 @@ impl RowGroups {
             shared_dicts: Arc::new(SharedRowGroupDictCache::new()),
         });
 
+        let seek = shared_rg.seek_hint(self.projected_leaves.as_deref());
         let membership = self.builder.has_membership(metadata, rg_idx);
         let runtime_stats = !self.builder.skip_runtime_zone_index;
         let field_pages = metadata.page_index().is_some();
@@ -343,6 +344,7 @@ impl RowGroups {
             });
 
             let table = ParquetRowGroupFieldSource::from_shared(Arc::clone(&shared_rg), win)
+                .with_seek_hint(seek)
                 .with_sorted_key_col(self.builder.sorted_key_col)
                 .with_dictionary_hints(self.builder.dictionary_columns.clone())
                 .with_zone_source(zones.as_ref().filter(|_| field_pages).cloned());
@@ -499,15 +501,15 @@ impl LazyNode for PendingPages {
                         })
                         .await;
                 }
-                (metadata, leaves.offset)
+                (metadata, Some(Arc::<[usize]>::from(leaves.offset)))
             } else {
-                (Arc::clone(base), Vec::new())
+                (Arc::clone(base), layout.projected_leaves.clone())
             };
             io.compute(move |_| {
                 // Page indexes change locations, never the Arrow schema.
                 // Nested readers receive the enriched group metadata separately.
                 let group = layout.zones(id, &metadata);
-                layout.windows(id, &metadata, Some(&projected), group, true, None)
+                layout.windows(id, &metadata, projected.as_deref(), group, true, None)
             })
             .await
         })

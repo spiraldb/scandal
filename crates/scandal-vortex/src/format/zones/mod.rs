@@ -11,13 +11,8 @@ use super::VortexFileNode;
 use crate::stats::VortexFileZoneSource;
 
 impl VortexFileNode {
-    /// Answers `requests` over their shared column zone-table-wise: straight from the column's
     /// The column's whole-file bounds and counts from the footer's statistics.
     pub(super) fn file_zone_stats(&self, col: FieldOrdinal) -> Option<ZoneStats> {
-        let root = self.footer.layout().dtype();
-        if root.is_struct() && root.is_nullable() {
-            return None;
-        }
         VortexFileZoneSource::physical_column_stats(self.file_stats(col)?, &self.column_dtype(col)?)
     }
 
@@ -30,7 +25,7 @@ impl VortexFileNode {
             None if col.0 == 0 => FieldPath::root(),
             None => return None,
         };
-        stats.get_by_path(&path).map(|(set, _)| set)
+        VortexFileZoneSource::path_stats(stats, root.dtype(), &path).map(|(set, _)| set)
     }
 
     /// Top-level column `col`'s type.

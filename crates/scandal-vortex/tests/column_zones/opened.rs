@@ -37,14 +37,8 @@ pub(super) async fn check_opened(
         None,
         Some(bytes.len() as u64),
     );
-    let node = VortexFileNode::from_reader(
-        spec.clone(),
-        footer.clone(),
-        file.segment_source().as_ref(),
-        session.clone(),
-    )
-    .await?;
-    assert_eq!(node.zone_segments().len(), 0);
+    let node = VortexFileNode::from_footer(spec.clone(), footer.clone(), session.clone());
+    assert!(node.resident_segments().is_empty());
 
     // The best surviving key zone [32768, 40960) crosses a physical
     // chunk cut at 36864. Its two halves must remain one ranked span.
@@ -126,7 +120,6 @@ pub(super) async fn check_opened(
         let request = case.request(footer.dtype(), &run.limit)?;
         let cx = VortexLowerCx::new(
             builtin_lowerer_registry(),
-            file.segment_source(),
             Arc::clone(footer.segment_map()),
             session,
             run.object,
@@ -152,7 +145,6 @@ pub(super) async fn check_opened(
         let request = case.request(footer.dtype(), &run.limit)?;
         let parent = VortexLowerCx::new(
             builtin_lowerer_registry(),
-            file.segment_source(),
             Arc::clone(footer.segment_map()),
             session,
             run.object,
@@ -194,7 +186,6 @@ fn check_segment_budget(
     driver.insert(object, bytes.clone());
     let cx = VortexLowerCx::new(
         builtin_lowerer_registry(),
-        file.segment_source(),
         Arc::clone(footer.segment_map()),
         session,
         object,

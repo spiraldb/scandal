@@ -3,8 +3,6 @@ use std::io::Write;
 use std::sync::Arc;
 use std::time::Duration;
 
-use scandal::io::ObjectSpec;
-use scandal_vortex::VortexFileNode;
 use tempfile::NamedTempFile;
 use vortex_error::{VortexResult, vortex_err};
 use vortex_file::OpenOptionsSessionExt;
@@ -53,14 +51,19 @@ impl Run {
             let size = buffer.len() as u64;
             let file = session.open_options().open_buffer(buffer.clone())?;
             let footer = file.footer();
-            let node = VortexFileNode::from_reader(
-                ObjectSpec::nvme("zones", Some(size)),
-                footer.clone(),
-                file.segment_source().as_ref(),
-                session.clone(),
-            )
-            .await?;
-            assert_eq!(node.zone_segments().len(), 2);
+            // Warming is explicit benchmark setup. Ordinary footer
+            // opening does not fetch optional zone-map segments.
+            let mut warm_segments = Zones::default();
+            for field in footer.layout().children()? {
+                if let Some(stats) = field.slot(1)? {
+                    for id in stats.segment_ids() {
+                        warm_segments
+                            .0
+                            .insert(*id, file.segment_source().request(id).await?);
+                    }
+                }
+            }
+            assert_eq!(warm_segments.0.len(), 2);
             for tier in [Tier::Resident, Tier::Local, Tier::Delayed] {
                 if self != Self::Physical && tier != Tier::Delayed {
                     continue;
@@ -75,7 +78,7 @@ impl Run {
                         continue;
                     }
                     let zones = if warm {
-                        Zones((**node.zone_segments()).clone())
+                        Zones(warm_segments.0.clone())
                     } else {
                         Zones::default()
                     };

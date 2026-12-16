@@ -25,9 +25,9 @@ use crate::WindowSelection;
 use crate::query_plan::global_next_share_id;
 use crate::splits::{SplitDemand, compute_split_windows};
 use crate::{
-    DEFAULT_MAX_MORSEL_ROWS, DEFAULT_MIN_MORSEL_ROWS, DEFAULT_VORTEX_MORSEL_ROWS,
-    UnreachableSegmentSource, VortexLowerCx, VortexLowererRegistry, VortexPlanBuilder,
-    VortexSharedState, natural_chunk_boundaries, natural_chunk_boundaries_with_masks,
+    DEFAULT_MAX_MORSEL_ROWS, DEFAULT_MIN_MORSEL_ROWS, DEFAULT_VORTEX_MORSEL_ROWS, VortexLowerCx,
+    VortexLowererRegistry, VortexPlanBuilder, VortexSharedState, natural_chunk_boundaries,
+    natural_chunk_boundaries_with_masks,
 };
 use scandal::operator::scan::ScanRequest;
 
@@ -89,7 +89,6 @@ fn natural_splits_subdivide_131k_tpch_and_merge_soft_slivers() -> VortexResult<(
     let registry = VortexLowererRegistry::with_builtins();
     let cx = VortexLowerCx::new(
         &registry,
-        Arc::new(UnreachableSegmentSource),
         Arc::from([]),
         &session,
         obj_id,
@@ -289,7 +288,6 @@ fn nested_list_splits_ignore_unreferenced_element_fields_and_chunked_list_uses_r
     let registry = VortexLowererRegistry::with_builtins();
     let lowered = VortexLowerCx::new(
         &registry,
-        Arc::new(UnreachableSegmentSource),
         Arc::from([]),
         &session,
         obj_id,
@@ -409,7 +407,6 @@ fn flat_list_windows_distinguish_length_sum_from_raw_values() -> VortexResult<()
     let registry = VortexLowererRegistry::with_builtins();
     let cx = VortexLowerCx::new(
         &registry,
-        Arc::new(UnreachableSegmentSource),
         Arc::from([SegmentSpec {
             offset: 0,
             length: 1024,
@@ -453,6 +450,20 @@ fn flat_list_windows_distinguish_length_sum_from_raw_values() -> VortexResult<()
         leaf.reads(&RowSet::from_range(0..5_000), &mut reads);
         assert_eq!(reads.len(), 1);
         assert!(!reads[0].scope_retain());
+        reads.clear();
+        leaf.reads(&RowSet::from_range(400..420), &mut reads);
+        assert!(
+            !reads[0].scope_retain(),
+            "a selective filter does not split a physical leaf"
+        );
+        reads.clear();
+        leaf.slice_window(400..420)
+            .unwrap()
+            .reads(&RowSet::from_range(0..20), &mut reads);
+        assert!(
+            reads[0].scope_retain(),
+            "sibling windows can reuse the physical segment"
+        );
     }
 
     let capped = Arc::new(VortexSharedState::new().with_max_morsel_rows(Some(1_000)));
@@ -521,7 +532,7 @@ fn sub_2m_tables_preserve_natural_chunks_and_narrow_active_columns() -> VortexRe
     let obj_id = scheduler.register(ObjectSpec::nvme("vx-sub2m-test", None));
     let builder = VortexPlanBuilder::new(session, obj_id)
         .with_target_morsel_rows(Some(DEFAULT_VORTEX_MORSEL_ROWS));
-    let lowered_small = builder.build(&small, Arc::new(UnreachableSegmentSource), Arc::from([]))?;
+    let lowered_small = builder.build(&small, Arc::from([]))?;
     match lowered_small.as_ref() {
         Plan::Concat(PartitionSequence::OnDemand(seq)) => {
             assert_eq!(seq.partition_count(), 2);
@@ -581,7 +592,6 @@ fn pruned_struct_reuses_splits_and_clips_only_boundary_chunks() -> VortexResult<
     let registry = VortexLowererRegistry::with_builtins();
     let cx = VortexLowerCx::new(
         &registry,
-        Arc::new(UnreachableSegmentSource),
         Arc::from([]),
         &session,
         scheduler.register(ObjectSpec::nvme("vx-clipped", None)),
@@ -717,10 +727,8 @@ fn partitioned_struct_lowerer_does_not_double_split() -> VortexResult<()> {
     .into_layout();
     let session = make_vortex_session();
     let registry = VortexLowererRegistry::with_builtins();
-    let segments = Arc::new(UnreachableSegmentSource);
     let cx = VortexLowerCx::new(
         &registry,
-        segments,
         Arc::from([]),
         &session,
         scandal::io::ObjectId(1),
@@ -741,5 +749,23 @@ fn partitioned_struct_lowerer_does_not_double_split() -> VortexResult<()> {
             ..
         }
     ));
+    Ok(())
+}
+
+#[test]
+fn projections_differing_after_sixteen_fields_keep_independent_split_indexes() -> VortexResult<()> {
+    let layout = make_synthetic_struct_layout(&[&[8192_u64; 3][..]; 18]);
+    let state = VortexSharedState::new();
+    let mut columns: Vec<_> = (0..17).map(FieldOrdinal).collect();
+    let first = state
+        .get_or_try_natural_windows(&layout, Some(&columns), || Ok(vec![0..8192, 8192..24576]))?;
+    columns[16] = FieldOrdinal(17);
+    state
+        .get_or_try_natural_windows(&layout, Some(&columns), || Ok(vec![0..16384, 16384..24576]))?;
+    columns[16] = FieldOrdinal(16);
+    let hit = state.get_or_try_natural_windows(&layout, Some(&columns), || {
+        vortex_bail!("unrelated projection evicted the first index")
+    })?;
+    assert!(Arc::ptr_eq(&hit, &first));
     Ok(())
 }

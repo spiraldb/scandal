@@ -35,7 +35,7 @@ pub struct ParquetZoneSource {
     row_group_idx: usize,
     rg_rows: u64,
     metadata: Arc<ParquetMetaData>,
-    schema_map: ParquetSchemaMap,
+    schema_map: Arc<ParquetSchemaMap>,
     session: VortexSession,
     bloom_store: Arc<ParquetBloomStore>,
     prior_offers: Option<Arc<[BoundExpression]>>,
@@ -70,7 +70,7 @@ impl ParquetZoneSource {
     pub(crate) fn new(
         row_group_idx: usize,
         metadata: Arc<ParquetMetaData>,
-        schema_map: ParquetSchemaMap,
+        schema_map: impl Into<Arc<ParquetSchemaMap>>,
         session: VortexSession,
         bloom_store: Arc<ParquetBloomStore>,
     ) -> Self {
@@ -79,7 +79,7 @@ impl ParquetZoneSource {
             row_group_idx,
             rg_rows,
             metadata,
-            schema_map,
+            schema_map: schema_map.into(),
             session,
             bloom_store,
             prior_offers: None,
