@@ -150,3 +150,26 @@ fn metered_tail_declines_alignment_beyond_the_grant() -> VortexResult<()> {
     assert_eq!(budget.total_bytes(), 0);
     Ok(())
 }
+
+#[test]
+fn footer_tail_eligibility_matches_complete_segment_coverage() -> VortexResult<()> {
+    let tail = FooterTail {
+        budget: None,
+        start: 512,
+        bytes: ByteBuffer::full(0, 1024),
+    };
+    let segment = |offset| SegmentSpec {
+        offset,
+        length: 64,
+        alignment: Alignment::new(1),
+    };
+    for offsets in [vec![], vec![0, 511], vec![0, 512], vec![511, 513, 513]] {
+        let segments: Vec<_> = offsets.into_iter().map(segment).collect();
+        let mut found = false;
+        for spec in &segments {
+            found |= tail.segment(spec)?.is_some();
+        }
+        assert_eq!(tail.covers_segments(&segments), found);
+    }
+    Ok(())
+}
