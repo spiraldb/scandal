@@ -71,7 +71,9 @@ pub(super) fn try_eval_direct_array_group_by(
     if span > MAX_DIRECT_RANGE {
         return Ok(None);
     }
-    let domain_size = (span + 1) as usize;
+    let Ok(domain_size) = usize::try_from(span + 1) else {
+        return Ok(None);
+    };
     let mut dense_to_slot = vec![u32::MAX; domain_size];
     let mut key_first_row: Vec<u32> = Vec::new();
     let mut group_counts: Vec<u64> = Vec::new();
@@ -81,27 +83,32 @@ pub(super) fn try_eval_direct_array_group_by(
     match_each_integer_ptype!(ptype, |K| {
         let slice = prim.as_slice::<K>();
         for (row, &val) in slice.iter().enumerate() {
+            let row_u32 = u32::try_from(row)
+                .map_err(|_| vortex_error::vortex_err!("row index exceeds u32::MAX"))?;
             let slot = if !all_valid && !valid.value(row) {
                 if let Some(s) = null_slot {
                     group_counts[s as usize] += 1;
                     s
                 } else {
-                    let s = group_counts.len() as u32;
+                    let s = u32::try_from(group_counts.len())
+                        .map_err(|_| vortex_error::vortex_err!("group count exceeds u32::MAX"))?;
                     null_slot = Some(s);
-                    key_first_row.push(row as u32);
+                    key_first_row.push(row_u32);
                     group_counts.push(1);
                     s
                 }
             } else {
-                let idx = (i128::from(val) - min_val) as usize;
+                let idx = usize::try_from(i128::from(val) - min_val)
+                    .map_err(|_| vortex_error::vortex_err!("direct index out of bounds"))?;
                 let existing = dense_to_slot[idx];
                 if existing != u32::MAX {
                     group_counts[existing as usize] += 1;
                     existing
                 } else {
-                    let s = group_counts.len() as u32;
+                    let s = u32::try_from(group_counts.len())
+                        .map_err(|_| vortex_error::vortex_err!("group count exceeds u32::MAX"))?;
                     dense_to_slot[idx] = s;
-                    key_first_row.push(row as u32);
+                    key_first_row.push(row_u32);
                     group_counts.push(1);
                     s
                 }
@@ -189,7 +196,11 @@ fn extract_key_codes(
                         ok = false;
                         break;
                     }
-                    let code = (v as u64) + 1;
+                    let Ok(v_u64) = u64::try_from(v) else {
+                        ok = false;
+                        break;
+                    };
+                    let code = v_u64 + 1;
                     if code > max_code {
                         max_code = code;
                     }
@@ -253,7 +264,9 @@ fn extract_key_codes(
                 if !all_valid && !valid.value(row) {
                     out.push(0);
                 } else {
-                    let code = (i128::from(val) - min_val) as u64 + 1;
+                    let code = u64::try_from(i128::from(val) - min_val)
+                        .map_err(|_| vortex_error::vortex_err!("primitive key code out of u64 range"))?
+                        + 1;
                     if code > max_code {
                         max_code = code;
                     }
@@ -338,9 +351,12 @@ pub(super) fn try_eval_multikey_group_by(
             group_counts[s as usize] += 1;
             s
         } else {
-            let s = group_counts.len() as u32;
+            let s = u32::try_from(group_counts.len())
+                .map_err(|_| vortex_error::vortex_err!("group count exceeds u32::MAX"))?;
+            let row_u32 = u32::try_from(row)
+                .map_err(|_| vortex_error::vortex_err!("row index exceeds u32::MAX"))?;
             map.insert(pk, s);
-            key_first_row.push(row as u32);
+            key_first_row.push(row_u32);
             group_counts.push(1);
             s
         };
@@ -371,16 +387,12 @@ pub(super) fn try_eval_multikey_group_by(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vortex_array::aggregate_fn::AggregateFnVTable;
-    use vortex_array::aggregate_fn::fns::count::Count;
     use vortex_array::arrays::StructArray;
     use vortex_array::dtype::FieldNames;
-    use vortex_array::expr::get_item;
-    use vortex_array::session::ArraySession;
     use vortex_array::validity::Validity;
 
     fn test_ctx() -> ExecutionCtx {
-        ExecutionCtx::new(ArraySession::default().into())
+        ExecutionCtx::new(crate::compile::EvidenceEvaluator::default_session().clone())
     }
 
     #[test]
@@ -397,7 +409,7 @@ mod tests {
         let aggs = vec![AggRequest::row_count()];
         let prim = keys.execute::<PrimitiveArray>(&mut ctx)?;
         let out = try_eval_direct_array_group_by(&batch, &prim, prim.dtype(), &aggs, &mut ctx)?
-            .expect("direct array group_by should succeed");
+            .ok_or_else(|| vortex_error::vortex_err!("direct array group_by should succeed"))?;
         assert_eq!(out.len(), 3);
         Ok(())
     }
@@ -416,10 +428,9 @@ mod tests {
         .into_array();
         let aggs = vec![AggRequest::row_count()];
         let out = try_eval_multikey_group_by(&batch, &[k0, k1], &aggs, &mut ctx)?
-            .expect("multikey group_by should succeed");
+            .ok_or_else(|| vortex_error::vortex_err!("multikey group_by should succeed"))?;
         // Distinct pairs: (1,10), (1,20), (2,10) -> 3 groups
         assert_eq!(out.len(), 3);
-        let _ = (Count, get_item("k0", vortex_array::expr::root()));
         Ok(())
     }
 }

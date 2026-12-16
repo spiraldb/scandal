@@ -8,10 +8,10 @@
 //! string buffers.
 
 use memchr::memmem::Finder;
-use vortex_array::ExecutionCtx;
-use vortex_array::arrays::VarBinViewArray;
+use vortex_array::arrays::VarBinView;
 use vortex_array::arrays::varbinview::BinaryView;
 use vortex_array::validity::Validity;
+use vortex_array::{ArrayView, ExecutionCtx};
 use vortex_error::{VortexResult, vortex_err};
 use vortex_mask::Mask;
 
@@ -57,9 +57,9 @@ fn apply_validity(
     }
 }
 
-/// Evaluates `col == needle` directly on `VarBinViewArray` views.
+/// Evaluates `col == needle` directly on `VarBinView` views.
 pub fn varbinview_eq_mask(
-    arr: &VarBinViewArray,
+    arr: ArrayView<'_, VarBinView>,
     needle: &[u8],
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<Mask> {
@@ -92,12 +92,12 @@ pub fn varbinview_eq_mask(
         }
     }
 
-    apply_validity(matches, arr.validity(), len, exec_ctx)
+    apply_validity(matches, &arr.validity()?, len, exec_ctx)
 }
 
 /// Evaluates `col LIKE 'prefix%'` (literal prefix, no wildcards) directly on `VarBinViewArray` views.
 pub fn varbinview_prefix_mask(
-    arr: &VarBinViewArray,
+    arr: ArrayView<'_, VarBinView>,
     prefix: &[u8],
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<Mask> {
@@ -108,7 +108,7 @@ pub fn varbinview_prefix_mask(
     let prefix_len = prefix.len();
     if prefix_len == 0 {
         let matches = vec![true; len];
-        return apply_validity(matches, arr.validity(), len, exec_ctx);
+        return apply_validity(matches, &arr.validity()?, len, exec_ctx);
     }
 
     let views = arr.views();
@@ -145,12 +145,12 @@ pub fn varbinview_prefix_mask(
         }
     }
 
-    apply_validity(matches, arr.validity(), len, exec_ctx)
+    apply_validity(matches, &arr.validity()?, len, exec_ctx)
 }
 
 /// Evaluates `col LIKE '%substr%'` (literal substring, no wildcards) directly on `VarBinViewArray` views.
 pub fn varbinview_contains_mask(
-    arr: &VarBinViewArray,
+    arr: ArrayView<'_, VarBinView>,
     substr: &[u8],
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<Mask> {
@@ -161,7 +161,7 @@ pub fn varbinview_contains_mask(
     let substr_len = substr.len();
     if substr_len == 0 {
         let matches = vec![true; len];
-        return apply_validity(matches, arr.validity(), len, exec_ctx);
+        return apply_validity(matches, &arr.validity()?, len, exec_ctx);
     }
 
     let finder = Finder::new(substr);
@@ -177,17 +177,17 @@ pub fn varbinview_contains_mask(
         matches[i] = finder.find(bytes).is_some();
     }
 
-    apply_validity(matches, arr.validity(), len, exec_ctx)
+    apply_validity(matches, &arr.validity()?, len, exec_ctx)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use vortex_array::IntoArray;
-    use vortex_array::session::ArraySession;
+    use vortex_array::arrays::VarBinViewArray;
 
     fn test_ctx() -> ExecutionCtx {
-        ExecutionCtx::new(ArraySession::default().into())
+        ExecutionCtx::new(crate::compile::EvidenceEvaluator::default_session().clone())
     }
 
     #[test]
@@ -202,19 +202,19 @@ mod tests {
             Some("HELLO_WORLD_LONG_STRING"),
         ]);
 
-        let eq_short = varbinview_eq_mask(&arr, b"hello", &mut ctx)?;
+        let eq_short = varbinview_eq_mask(arr.as_view(), b"hello", &mut ctx)?;
         assert_eq!(eq_short.to_bit_buffer().iter().collect::<Vec<_>>(), vec![true, false, false, false, false, false]);
 
-        let eq_long = varbinview_eq_mask(&arr, b"hello_world_long_string", &mut ctx)?;
+        let eq_long = varbinview_eq_mask(arr.as_view(), b"hello_world_long_string", &mut ctx)?;
         assert_eq!(eq_long.to_bit_buffer().iter().collect::<Vec<_>>(), vec![false, true, false, false, false, false]);
 
-        let pfx_short = varbinview_prefix_mask(&arr, b"hell", &mut ctx)?;
+        let pfx_short = varbinview_prefix_mask(arr.as_view(), b"hell", &mut ctx)?;
         assert_eq!(pfx_short.to_bit_buffer().iter().collect::<Vec<_>>(), vec![true, true, false, false, true, false]);
 
-        let pfx_long = varbinview_prefix_mask(&arr, b"hello_world", &mut ctx)?;
+        let pfx_long = varbinview_prefix_mask(arr.as_view(), b"hello_world", &mut ctx)?;
         assert_eq!(pfx_long.to_bit_buffer().iter().collect::<Vec<_>>(), vec![false, true, false, false, false, false]);
 
-        let contains = varbinview_contains_mask(&arr, b"hello", &mut ctx)?;
+        let contains = varbinview_contains_mask(arr.as_view(), b"hello", &mut ctx)?;
         assert_eq!(contains.to_bit_buffer().iter().collect::<Vec<_>>(), vec![true, true, true, false, false, false]);
 
         let _ = arr.into_array();
