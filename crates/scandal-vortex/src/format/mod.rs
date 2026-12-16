@@ -197,7 +197,7 @@ impl LazyNode for VortexFileNode {
         request: &AggRequest,
         max_summaries: usize,
     ) -> Option<Scalar> {
-        if max_summaries == 0 {
+        if self.target_schema.is_some() || max_summaries == 0 {
             return None;
         }
         self.exact_summary(request)
