@@ -243,19 +243,13 @@ pub(crate) fn resolve_unnest_offsets(
         exec_ctx,
         |parent, span| {
             parent_ords.push(parent);
-            entries.push(match span {
-                Some(span) if !span.is_empty() => ParentListEntry::Span(span),
-                Some(_) if spec.null_handling.expands_empty() => ParentListEntry::SynthNull(0),
-                None if spec.null_handling.preserves_nulls() => {
-                    // Only the first null is observable. Descendants are masked by it.
-                    let distance = ancestors
-                        .iter()
-                        .find(|(_, bits)| !bits.value(entries.len()))
-                        .map_or(0, |(distance, _)| *distance);
-                    ParentListEntry::SynthNull(distance)
-                }
-                _ => ParentListEntry::Drop,
-            });
+            entries.push(ParentListEntry::new(span, spec, || {
+                // Only the first null is observable. Descendants are masked by it.
+                ancestors
+                    .iter()
+                    .find(|(_, bits)| !bits.value(entries.len()))
+                    .map_or(0, |(distance, _)| *distance)
+            }));
         },
     )?;
 
