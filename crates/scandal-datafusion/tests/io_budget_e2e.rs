@@ -447,12 +447,8 @@ const fn io(heads: usize, gets: usize, bytes: u64) -> Io {
 }
 
 fn expected(fmt: ScandalFormat, lazy: bool) -> Reads {
-    // Cached: registration reads the footer tail and the page indexes or zone maps once; each
-    // query then reads only the surviving row group's / zone's column chunks.
-    // Lazy: nothing at registration; each query reads the footer again, then its data.
-    // Cached Parquet reads its page indexes out of the footer tail it already fetched (they sit
-    // just before the footer), so registration is one GET of the 64 KiB tail; it used to fetch
-    // them again (2 GETs, 69,956 bytes).
+    // Registration caches the footer tail. Here it covers the Parquet page indexes and
+    // Vortex zone maps the query needs. Lazy scans fetch the tail again for each query.
     let (register, query) = match (fmt, lazy) {
         (ScandalFormat::Parquet, false) => (io(0, 1, 65_536), io(0, 1, 81_225)),
         (ScandalFormat::Parquet, true) => (io(0, 0, 0), io(0, 2, 146_761)),
@@ -583,9 +579,18 @@ mod sorted_probe {
         }
     }
 
-    /// What one uncached sorted probe of [`probe_parquet`]`(width)` reads in all, and of the
-    /// file's page indexes beyond the footer tail, with the file's page-index layout.
-    async fn measure_probe(width: usize) -> VortexResult<(Io, u64, PageIndexLayout)> {
+    #[derive(Debug)]
+    struct ProbeReads {
+        register: Io,
+        register_indexes: u64,
+        query: Io,
+        query_indexes: u64,
+    }
+
+    async fn measure_probe(
+        width: usize,
+        cache: bool,
+    ) -> VortexResult<(ProbeReads, PageIndexLayout)> {
         let bytes = probe_parquet(width)?;
         let layout = PageIndexLayout::of(&bytes)?;
         let store = Arc::new(CountingObjectStore::new());
@@ -597,7 +602,7 @@ mod sorted_probe {
             .map_err(|e| vortex_err!("{e}"))?;
         let config = ScandalTableConfig::new()
             .with_sort_order("k", SortOrder::ascending_sql())
-            .with_cache_metadata(false);
+            .with_cache_metadata(cache);
         let provider = ScandalTableProvider::try_from_object_store(
             ScandalFormat::Parquet,
             Arc::clone(&store) as Arc<dyn ObjectStore>,
@@ -606,6 +611,7 @@ mod sorted_probe {
         )
         .await
         .map_err(|e| vortex_err!("{e}"))?;
+        let register = store.snapshot();
         let ctx = make_scandal_ctx(1);
         ctx.register_table("t", Arc::new(provider))
             .map_err(|e| vortex_err!("{e}"))?;
@@ -635,8 +641,6 @@ mod sorted_probe {
             shown.contains("SortedProbe"),
             "expected a sorted probe:\n{shown}"
         );
-        let before = store.snapshot();
-        let first_read = store.recorded_ranges.lock().len();
         let rows = collect(plan, ctx.task_ctx())
             .await
             .map_err(|e| vortex_err!("{e}"))?;
@@ -644,11 +648,36 @@ mod sorted_probe {
             rows.iter().map(RecordBatch::num_rows).sum::<usize>(),
             keys.len()
         );
-        let reads: Vec<Range<u64>> = store.recorded_ranges.lock()[first_read..]
+        let reads: Vec<_> = store
+            .recorded_ranges
+            .lock()
             .iter()
             .map(|(_, range)| range.clone())
             .collect();
-        Ok((store.since(before), layout.read_of(&reads, len), layout))
+        let (opening, execution) = reads.split_at(register.gets);
+        let measured = ProbeReads {
+            register,
+            register_indexes: layout.read_of(opening, len),
+            query: store.since(register),
+            query_indexes: layout.read_of(execution, len),
+        };
+        Ok((measured, layout))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn caching_a_footer_does_not_prefetch_payload_indexes() -> VortexResult<()> {
+        let (cached, layout) = measure_probe(30, true).await?;
+        let (uncached, _) = measure_probe(30, false).await?;
+        println!(
+            "cached {cached:?}, uncached {uncached:?}, key {} of {} bytes",
+            layout.key, layout.total
+        );
+        for reads in [cached, uncached] {
+            assert_eq!(reads.register, io(0, 1, 65_536));
+            assert_eq!(reads.register_indexes, 0);
+            assert_eq!(reads.query_indexes, layout.key);
+        }
+        Ok(())
     }
 
     /// An uncached sorted probe opens its file with the key's page indexes alone: widening the file
@@ -656,8 +685,10 @@ mod sorted_probe {
     /// key's. (It reads the wider footer whole, which grows with the width regardless.)
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn uncached_sorted_probe_reads_only_the_key_page_indexes() -> VortexResult<()> {
-        let (narrow, narrow_index_read, narrow_layout) = measure_probe(2).await?;
-        let (wide, wide_index_read, wide_layout) = measure_probe(30).await?;
+        let (narrow, narrow_layout) = measure_probe(2, false).await?;
+        let (wide, wide_layout) = measure_probe(30, false).await?;
+        let (narrow, narrow_index_read) = (narrow.query, narrow.query_indexes);
+        let (wide, wide_index_read) = (wide.query, wide.query_indexes);
         let report = format!(
             "narrow: {narrow:?}, {narrow_index_read} of {} page-index bytes (key's: {}); \
          wide: {wide:?}, {wide_index_read} of {} (key's: {})",

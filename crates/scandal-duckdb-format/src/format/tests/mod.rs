@@ -3,8 +3,9 @@
 
 use scandal::plan::{
     AggRequest, AggregateEmptyOptions, AggregateFnRef, AggregateFnVTableExt, FieldPath,
-    MetadataRequest, NumericalAggregateOpts, ValueBound, bound,
+    MetadataRequest, NumericalAggregateOpts, Plan, ValueBound, bound,
 };
+use std::sync::Arc;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::fns::count::Count;
 use vortex_array::aggregate_fn::fns::max::Max;
@@ -17,8 +18,10 @@ use vortex_error::VortexResult;
 
 use crate::DuckDbSession;
 
+mod demand;
 mod discovery;
 mod fixture;
+mod latency;
 mod offload;
 
 use fixture::{COLUMNS, Fixture, ROWS, build_request, col};
@@ -177,7 +180,11 @@ fn summarize_matches_brute_force() -> VortexResult<()> {
     let _ctx = session.create_execution_ctx();
     for table in ["plain", "deleted"] {
         let metadata = fixture.open(table)?;
-        let rows = fixture.scan(fixture.bridge_plan(table)?, build_request(&dt, None)?)?;
+        // Only demanded scans can populate the exact segment summaries.
+        let rows = fixture.scan(
+            Arc::new(Plan::Lazy(Arc::clone(&metadata))),
+            build_request(&dt, None)?,
+        )?;
         let exact = table == "plain";
         assert_eq!(
             metadata

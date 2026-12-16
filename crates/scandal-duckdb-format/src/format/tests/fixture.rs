@@ -1,16 +1,19 @@
 //! A `.duckdb` file DuckDB writes with two tables, and helpers to open, plan and scan it.
 
+use std::cell::Cell;
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
+use std::thread;
+use std::time::Duration;
 
 use bytes::Bytes;
 use scandal::format::{ExpansionRequest, FileFormat};
 use scandal::host::{HostIoDriver, MemoryObjectDriver};
 use scandal::io::{IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
 use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
+use scandal::operator::scan::{Scan, ScanOptions, ScanOrder, ScanWorkerProgress};
 use scandal::plan::LazyNode;
 use scandal::plan::{ColMask, FieldId, IoCx, Plan, bound};
 use vortex_array::arrays::struct_::StructArrayExt;
@@ -46,6 +49,8 @@ pub(super) struct Fixture {
     pub(super) scheduler: Arc<IoScheduler>,
     pub(super) driver: MemoryObjectDriver,
     pub(super) object: ObjectId,
+    pub(super) delay: Duration,
+    pub(super) waves: Cell<usize>,
 }
 
 impl Fixture {
@@ -76,7 +81,20 @@ impl Fixture {
             scheduler,
             driver,
             object,
+            delay: Duration::ZERO,
+            waves: Cell::new(0),
         })
+    }
+
+    fn drive(&self, limit: usize) {
+        if self.driver.drive_sync(&self.scheduler, limit) > 0 {
+            self.waves.set(self.waves.get() + 1);
+            // One round trip per nonempty submission, before the driver
+            // can poll its completions or issue dependent requests.
+            if !self.delay.is_zero() {
+                thread::sleep(self.delay);
+            }
+        }
     }
 
     /// Polls `fut`, pumping the in-memory driver until it completes.
@@ -90,7 +108,7 @@ impl Fixture {
             if let Poll::Ready(res) = fut.as_mut().poll(&mut cx) {
                 return res;
             }
-            let _ = self.driver.drive_sync(&self.scheduler, 64);
+            self.drive(64);
         }
         vortex_bail!("I/O did not complete")
     }
@@ -147,6 +165,15 @@ impl Fixture {
         plan: Arc<Plan>,
         host_request: ScanRequest,
     ) -> VortexResult<Vec<Row>> {
+        self.scan_with_options(plan, host_request, ScanOptions::new())
+    }
+
+    pub(super) fn scan_with_options(
+        &self,
+        plan: Arc<Plan>,
+        host_request: ScanRequest,
+        options: ScanOptions,
+    ) -> VortexResult<Vec<Row>> {
         let session = DuckDbSession::new();
         let scan = Scan::builder_with_scheduler(
             plan,
@@ -154,6 +181,7 @@ impl Fixture {
             Arc::clone(&self.scheduler),
             ScanOrder::RowOrdered,
         )?
+        .with_options(options)
         .with_session(session.clone())
         .start();
         let mut worker = scan.worker();
@@ -168,7 +196,7 @@ impl Fixture {
                 ScanWorkerProgress::Done => break,
                 ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_) => {}
             }
-            let _ = self.driver.drive_sync(&self.scheduler, 32);
+            self.drive(32);
         }
         let mut ctx = session.create_execution_ctx();
         let mut rows = Vec::new();

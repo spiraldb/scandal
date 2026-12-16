@@ -26,6 +26,11 @@ impl ScanWorker {
         if let Some(job) = Arc::clone(source).resident_aggregates(requests, mask) {
             return Ok(Some(Answers::Resident(job)));
         }
+        // Only the legacy asynchronous fallback needs a cost check. A
+        // resident job is intrinsically incapable of requesting storage.
+        if source.zone_stat_cost() != Some(EvidenceCost::InMemory) {
+            return Ok(None);
+        }
         let mut io = IoCx::new(&self.registration.io_scope, &mut self.io_session);
         let mut io = io.immediate();
         let mut task = source.eval_aggregates(requests, mask, &mut io);
@@ -96,7 +101,7 @@ impl ScanWorker {
         let program = self.planner.request.program();
         let data = &subtree.plan;
         let selected = subtree.selection.is_some();
-        if !program.is_aggregate() || source.zone_stat_cost() != Some(EvidenceCost::InMemory) {
+        if !program.is_aggregate() {
             return Ok(None);
         }
         let program = Arc::clone(program);

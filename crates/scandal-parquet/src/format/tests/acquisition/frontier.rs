@@ -70,7 +70,10 @@ fn run(
     let race = resident && timing != Timing::Immediate && policy == EvidencePolicy::Adaptive;
     let needs_data = !acquire || present;
     assert_eq!(trace.touches(bloom..bloom + 1), acquire);
-    assert_eq!(trace.touches(index), !resident && needs_data);
+    assert_eq!(
+        trace.touches(index),
+        !resident && needs_data && policy != EvidencePolicy::SkipOptionalEvidence
+    );
     assert_eq!(trace.touches(start..start + size), needs_data || race);
     let (payload, len) = metadata.row_group(0).column(1).byte_range();
     assert_eq!(trace.touches(payload..payload + len), present);
@@ -124,12 +127,20 @@ fn paired_bloom_acquisition_measures_physical_dispatch() -> VortexResult<()> {
                 assert_eq!(wait.reads.len(), 1);
                 assert!(wait.bytes() < read.bytes());
             } else {
-                assert_eq!(wait.reads.len(), read.reads.len() + 1);
-                assert!(wait.bytes() > read.bytes());
+                assert_eq!(
+                    wait.reads.len(),
+                    adaptive.reads.len() + usize::from(!resident)
+                );
+                if resident {
+                    assert!(wait.bytes() > read.bytes());
+                } else {
+                    // Cold bypass reads whole chunks. Page offsets make matching payload cheaper.
+                    assert!(wait.bytes() < read.bytes());
+                }
             }
             if !resident {
-                assert_eq!(adaptive.bytes(), read.bytes());
-                assert_eq!(adaptive.reads.len(), read.reads.len());
+                // Bypass also avoids page indexes. Adaptive reads them for the unresolved key.
+                assert!(adaptive.reads.len() > read.reads.len());
             } else if delayed && expected.is_empty() {
                 assert!(adaptive.bytes() > read.bytes());
             } else {

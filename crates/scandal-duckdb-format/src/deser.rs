@@ -216,6 +216,24 @@ impl MetadataBlockStore {
         Ok(block_bytes.slice(start..end))
     }
 
+    /// Check at most one container's worth of links without parsing descriptors.
+    /// A stream may span several sub-blocks of an already resident block.
+    pub(crate) fn is_resident_chain(&self, mut ptr: MetaBlockPointer) -> bool {
+        for _ in 0..METADATA_BLOCK_COUNT {
+            let Ok(sub) = self.sub_block(ptr) else {
+                return false;
+            };
+            let Some(header) = sub.first_chunk::<8>() else {
+                return false;
+            };
+            ptr = MetaBlockPointer::new(u64::from_le_bytes(*header), 0);
+            if !ptr.is_valid() {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Follows the `next_block` (`u64` LE at byte `0..8` of each sub-block) linked list starting at
     /// `start` and appends any unloaded `block_id`s to `missing`.
     pub fn collect_chain_missing(
@@ -285,6 +303,13 @@ pub struct MetaReader<'a> {
     hops: usize,
 }
 
+/// Resume only at a completed field boundary on the same immutable store.
+#[derive(Clone, Copy)]
+pub(crate) struct Bookmark {
+    pointer: MetaBlockPointer,
+    hops: usize,
+}
+
 impl<'a> MetaReader<'a> {
     /// Opens a `MetaReader` positioned at `pointer`.
     #[must_use]
@@ -299,6 +324,21 @@ impl<'a> MetaReader<'a> {
             offset: 0,
             hops: 0,
         }
+    }
+
+    pub(crate) fn bookmark(&self) -> MetaResult<Bookmark> {
+        Ok(Bookmark {
+            pointer: self.current_pointer()?,
+            hops: self.hops,
+        })
+    }
+
+    pub(crate) fn resume(store: &'a MetadataBlockStore, bookmark: Bookmark) -> MetaResult<Self> {
+        let mut reader = Self::new(store, bookmark.pointer);
+        // Reopening the current sub-block counts it once again.
+        reader.hops = bookmark.hops.saturating_sub(1);
+        reader.advance_block()?;
+        Ok(reader)
     }
 
     /// Returns the `MetaBlockPointer` at the current stream position (`MetadataReader::GetMetaBlockPointer`).
@@ -451,6 +491,11 @@ impl<'r, 's> BinaryDeserializer<'r, 's> {
             reader,
             peeked_field: None,
         }
+    }
+
+    pub(crate) fn bookmark(&self) -> MetaResult<Bookmark> {
+        debug_assert!(self.peeked_field.is_none());
+        self.reader.bookmark()
     }
 
     /// Peeks the next `u16` field tag without consuming it.

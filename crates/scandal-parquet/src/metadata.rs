@@ -1013,6 +1013,7 @@ impl ParquetMetadataLoader {
                         extra_indexed_cols: &extra,
                         load_offset_index,
                         surviving_row_groups: groups.len(),
+                        morsels: Default::default(),
                     },
                 );
                 Ok((base_meta, schema_map, groups, leaves))

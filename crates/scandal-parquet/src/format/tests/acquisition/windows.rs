@@ -4,17 +4,25 @@ use std::sync::Arc;
 
 use arrow_array::{ArrayRef, RecordBatch, StringArray, UInt32Array, UInt64Array};
 use bytes::Bytes;
+use futures::future::BoxFuture;
 use parquet::arrow::ArrowWriter;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet::schema::types::ColumnPath;
 use scandal::format::ScanHints;
+use scandal::host::{HostIoDriver, MemoryObjectDriver};
+use scandal::io::ByteRead;
 use scandal::kernel::ObjectLatencyProfile;
-use scandal::operator::scan::{Scan, ScanOrder, ScanRequest};
-use scandal::plan::{ColMask, FieldId, LazyNode, Plan, bound};
-use vortex_error::{VortexResult, vortex_err};
+use scandal::operator::scan::{Scan, ScanOrder, ScanRequest, ScanWorkerProgress};
+use scandal::plan::{
+    AggRequest, AggregateFnVTableExt, ColMask, DeleteSource, Emit, FieldId, IntegerSum, IoCx,
+    LazyNode, NumericalAggregateOpts, Plan, RowSet, SumWidth, bound,
+};
+use vortex_array::aggregate_fn::fns::min::Min;
+use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use super::{Trace, open_file};
 use crate::metadata::pq_err;
+use crate::tests::run_sans_io;
 
 #[test]
 fn unused_wide_column_cannot_split_a_demanded_page() -> VortexResult<()> {
@@ -120,4 +128,225 @@ fn unused_wide_column_cannot_split_a_demanded_page() -> VortexResult<()> {
         );
     }
     Ok(())
+}
+
+#[test]
+fn discharged_group_skips_cold_indexes_but_preserves_requested_cuts() -> VortexResult<()> {
+    let bytes = super::write_keys(UInt64Array::from_iter_values(0..128), 64)?;
+    for coarse in [true, false] {
+        let (scheduler, object, file) =
+            open_file(&bytes, ObjectLatencyProfile::in_memory(), false)?;
+        let dtype = file.dtype();
+        let request = ScanRequest::project_columns(
+            dtype,
+            Some(bound::gt_eq(
+                bound::col("id", dtype.clone()),
+                bound::lit(32_u64),
+            )),
+            ColMask::from_indices(vec![FieldId(1)]),
+        )?
+        .with_hints(ScanHints {
+            coarse_morsels: coarse,
+            target_morsel_rows: (!coarse).then_some(16),
+            ..ScanHints::default()
+        });
+        let scan = Scan::open_with_scheduler(
+            Arc::new(Plan::Lazy(Arc::new(file.clone()))),
+            request,
+            scheduler,
+            ScanOrder::RowOrdered,
+        )?;
+        let trace = Trace::drive(&scan, object, bytes.clone(), |_| {})?;
+        assert_eq!(trace.payload, (32..128).collect::<Vec<_>>());
+        for (id, group) in file.metadata().row_groups().iter().enumerate() {
+            let key = group.column(0);
+            let stats = key
+                .column_index_range()
+                .ok_or_else(|| vortex_err!("missing key stats"))?;
+            assert_eq!(
+                trace.touches(stats),
+                id == 0,
+                "group {id} key stats, coarse={coarse}"
+            );
+            let offsets = group
+                .column(1)
+                .offset_index_range()
+                .ok_or_else(|| vortex_err!("missing payload offsets"))?;
+            assert_eq!(
+                trace.touches(offsets),
+                id == 0 || !coarse,
+                "group {id} payload offsets"
+            );
+            if id == 1 {
+                let offsets = key
+                    .offset_index_range()
+                    .ok_or_else(|| vortex_err!("missing key offsets"))?;
+                assert!(!trace.touches(offsets));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn resident_group_pruning_counts_native_pages_once() -> VortexResult<()> {
+    let keys = UInt64Array::from_iter_values((0..128).map(|row| row % 64));
+    let bytes = super::write_keys(keys, 64)?;
+    for order in [ScanOrder::RowOrdered, ScanOrder::Unordered] {
+        let (scheduler, object, file) = open_file(&bytes, ObjectLatencyProfile::in_memory(), true)?;
+        let dtype = file.dtype();
+        let request = ScanRequest::project_columns(
+            dtype,
+            Some(bound::gt_eq(
+                bound::col("id", dtype.clone()),
+                bound::lit(32_u64),
+            )),
+            ColMask::from_indices(vec![FieldId(1)]),
+        )?;
+        let scan = Scan::open_with_scheduler(
+            Arc::new(Plan::Lazy(Arc::new(file))),
+            request,
+            scheduler,
+            order,
+        )?;
+        let mut trace = Trace::drive(&scan, object, bytes.clone(), |_| {})?;
+        trace.payload.sort_unstable();
+        assert_eq!(trace.payload, (32..64).chain(96..128).collect::<Vec<_>>());
+        assert_eq!(scan.telemetry().static_zones_pruned, 4);
+    }
+    Ok(())
+}
+#[test]
+fn resident_empty_groups_count_native_pages_once() -> VortexResult<()> {
+    let keys = UInt64Array::from_iter_values((0..128).map(|row| if row % 64 < 32 { 0 } else { 2 }));
+    let bytes = super::write_keys(keys, 64)?;
+    for order in [ScanOrder::RowOrdered, ScanOrder::Unordered] {
+        let (scheduler, object, file) = open_file(&bytes, ObjectLatencyProfile::in_memory(), true)?;
+        let dtype = file.dtype();
+        let request = ScanRequest::project_columns(
+            dtype,
+            Some(bound::eq(
+                bound::col("id", dtype.clone()),
+                bound::lit(1_u64),
+            )),
+            ColMask::from_indices(vec![FieldId(1)]),
+        )?;
+        let scan = Scan::open_with_scheduler(
+            Arc::new(Plan::Lazy(Arc::new(file))),
+            request,
+            scheduler,
+            order,
+        )?;
+        let trace = Trace::drive(&scan, object, bytes.clone(), |_| {})?;
+        assert!(trace.payload.is_empty());
+        assert_eq!(scan.telemetry().static_zones_pruned, 8);
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+struct DeleteFirstRow;
+
+impl DeleteSource for DeleteFirstRow {
+    fn fetch_deleted<'a>(
+        &'a self,
+        live: &'a RowSet,
+        _io: &'a mut IoCx<'_>,
+    ) -> BoxFuture<'a, VortexResult<RowSet>> {
+        Box::pin(async move { Ok(live.intersect(&RowSet::from_range(0..1))) })
+    }
+}
+
+#[test]
+fn group_minimum_retires_before_computed_sum_reads_offsets() -> VortexResult<()> {
+    check_group_minimum(false)?;
+    check_group_minimum(true)
+}
+
+fn check_group_minimum(delete_first: bool) -> VortexResult<()> {
+    let bytes = super::write_keys(UInt64Array::from_iter_values(1..129), 64)?;
+    let (scheduler, object, file) = open_file(&bytes, ObjectLatencyProfile::in_memory(), false)?;
+    let dtype = file.dtype();
+    let minimum = AggRequest::expr(
+        bound::col("id", dtype.clone()),
+        Min.bind(NumericalAggregateOpts::default()),
+    );
+    let input = bound::checked_add(bound::col("payload", dtype.clone()), bound::lit(1_u64));
+    let total = AggRequest::expr(input, IntegerSum.bind(SumWidth::Wrapping));
+    let request = ScanRequest::new(None, Emit::scalar_aggregate(vec![minimum, total]))
+        .with_reorderable_aggregates(|_| true)
+        .with_hints(ScanHints {
+            target_morsel_rows: Some(16),
+            ..Default::default()
+        });
+    // Start at the group sequence so a file-level minimum cannot mask the
+    // visibility proof needed before deferred page acquisition.
+    let scope = scheduler.scope();
+    let mut session = scope.session();
+    let mut io = IoCx::new(&scope, &mut session);
+    let mut file_request = request.clone();
+    if delete_first {
+        file_request = file_request.with_deletes(Arc::new(DeleteFirstRow));
+    }
+    let expansion = file_request.for_expansion(&crate::ParquetSession::new());
+    let (plan, reads, _) = run_sans_io(&scheduler, &bytes, file.plan_file(&expansion, &mut io))?;
+    assert_eq!(reads, 0);
+    let scan = Scan::open_with_scheduler(
+        plan.plan,
+        request,
+        Arc::clone(&scheduler),
+        ScanOrder::Unordered,
+    )?;
+    let mut worker = scan.worker();
+    let driver = MemoryObjectDriver::new();
+    driver.insert(object, bytes);
+    let mut trace = Trace::default();
+    for _ in 0..512 {
+        match worker.step()? {
+            ScanWorkerProgress::Compute(work) => worker.complete(work.execute()?)?,
+            ScanWorkerProgress::Blocked(_) | ScanWorkerProgress::Yield => {
+                for (read, ack) in scheduler.issue_reads(None, usize::MAX) {
+                    let ByteRead::Range {
+                        byte_offset,
+                        len_bytes,
+                        ..
+                    } = read.read
+                    else {
+                        vortex_bail!("unexpected suffix read")
+                    };
+                    trace
+                        .reads
+                        .push(byte_offset..byte_offset + u64::from(len_bytes));
+                    ack.complete(
+                        driver
+                            .execute_read_sync(read)
+                            .ok_or_else(|| vortex_err!("missing read"))?,
+                    );
+                }
+            }
+            ScanWorkerProgress::Batch(_) => vortex_bail!("unexpected scalar batch"),
+            ScanWorkerProgress::Done => {
+                let result = worker.finish_aggregates()?;
+                let first = if delete_first { 2 } else { 1 };
+                assert_eq!(u64::try_from(&result[0])?, first);
+                assert_eq!(u64::try_from(&result[1])?, (first..=128_u64).sum::<u64>());
+                for group in file.metadata().row_groups() {
+                    let (start, size) = group.column(0).byte_range();
+                    if !delete_first {
+                        assert!(!trace.touches(start..start + size));
+                    }
+                    let offsets = |i| {
+                        group
+                            .column(i)
+                            .offset_index_range()
+                            .ok_or_else(|| vortex_err!("missing offsets"))
+                    };
+                    assert_eq!(trace.touches(offsets(0)?), delete_first);
+                    assert!(trace.touches(offsets(1)?));
+                }
+                return Ok(());
+            }
+        }
+    }
+    vortex_bail!("aggregate scan stalled")
 }

@@ -4,12 +4,16 @@ use rustc_hash::FxHashMap;
 #[cfg(feature = "probe")]
 use std::ops::Range;
 use std::sync::Arc;
-#[cfg(feature = "probe")]
 use vortex_array::VortexSessionExecute;
+use vortex_array::expr::BoundExpression;
 use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 
-use scandal::compile::{CompiledConjunct, EvidenceEvaluator, ZoneStats};
+use scandal::compile::CompiledConjunct;
+#[cfg(feature = "probe")]
+use scandal::compile::ZoneStats;
+use scandal::compile::evidence::ZoneFacts;
+use scandal::format::{ExpansionRequest, ResidentSelection};
 #[cfg(feature = "probe")]
 use scandal::kernel::{ProbeKey, SortOrder, ZoneKeySpan};
 #[cfg(feature = "probe")]
@@ -28,97 +32,75 @@ impl ParquetStatsExtractor {
         conjuncts: &[CompiledConjunct],
         session: &VortexSession,
     ) -> VortexResult<Vec<usize>> {
-        let num_rgs = metadata.num_row_groups();
-        if num_rgs == 0 {
-            return Ok(Vec::new());
-        }
-        let mut non_empty_rgs = Vec::with_capacity(num_rgs);
-        let mut rg_ranges = Vec::with_capacity(num_rgs);
-        let mut cursor = 0_u64;
-        for rg_idx in 0..num_rgs {
-            let n = metadata.row_group(rg_idx).num_rows();
-            if n > 0 {
-                let len = u64::try_from(n).unwrap_or(0);
-                non_empty_rgs.push(rg_idx);
-                rg_ranges.push(cursor..(cursor + len));
-                cursor = cursor.saturating_add(len);
+        Ok(Self::select_groups(metadata, schema_map, conjuncts, None, session)?.0)
+    }
+
+    /// Each footer fact spans whole nonempty groups. Keep original ordinals
+    /// for decoding and file-relative deletes after the proof is applied.
+    pub(crate) fn select_groups(
+        metadata: &ParquetMetaData,
+        schema_map: &ParquetSchemaMap,
+        conjuncts: &[CompiledConjunct],
+        request: Option<&ExpansionRequest>,
+        session: &VortexSession,
+    ) -> VortexResult<(Vec<usize>, ResidentSelection)> {
+        let mut groups = Vec::with_capacity(metadata.num_row_groups());
+        let mut ranges = Vec::with_capacity(metadata.num_row_groups());
+        let mut rows = 0_u64;
+        for (id, group) in metadata.row_groups().iter().enumerate() {
+            let len = u64::try_from(group.num_rows()).unwrap_or(0);
+            if len > 0 {
+                groups.push(id);
+                ranges.push(rows..rows + len);
+                rows += len;
             }
         }
-        if non_empty_rgs.is_empty() {
-            return Ok(Vec::new());
-        }
-        if conjuncts.is_empty() || !conjuncts.iter().any(|c| c.falsify_proof.is_some()) {
-            return Ok(non_empty_rgs);
-        }
-
-        let parquet_schema = metadata.file_metadata().schema_descr();
-        let mut path_stats: FxHashMap<scandal::plan::FieldPath, Vec<Option<ZoneStats>>> =
-            FxHashMap::default();
-        // Only inputs referenced by the compiled proof can use statistics.
-        // In particular, a full struct root is never a synonym for field zero.
-        for proof in conjuncts.iter().filter_map(|c| c.falsify_proof.as_ref()) {
-            for slot in &*proof.stat_slots {
-                let Some(path) = FieldMaskOps::pure_field_path(&slot.input) else {
-                    continue;
-                };
-                if path_stats.contains_key(&path) {
-                    continue;
+        let ranges: Arc<[_]> = ranges.into();
+        let bounds = ZoneBounds::Ragged(Arc::clone(&ranges));
+        let schema = metadata.file_metadata().schema_descr();
+        let mut columns = FxHashMap::default();
+        let resolve = |input: &BoundExpression| {
+            let Some(path) = FieldMaskOps::pure_field_path(input) else {
+                return Ok(None);
+            };
+            let column = match columns.entry(path) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let Some((idx, field)) = schema_map.resolve_leaf_for_path(entry.key(), schema)
+                    else {
+                        return Ok(None);
+                    };
+                    let physical = groups.iter().map(|&id| metadata.row_group(id));
+                    let Some(stats) = Self::extract_leaf_row_group_stats(
+                        metadata, idx, &field, session, physical,
+                    )?
+                    else {
+                        return Ok(None);
+                    };
+                    entry.insert(
+                        stats
+                            .map(|s| s.map(Some))
+                            .collect::<VortexResult<Arc<[_]>>>()?,
+                    )
                 }
-                let Some((idx, field)) = schema_map.resolve_leaf_for_path(&path, parquet_schema)
-                else {
-                    continue;
-                };
-                let groups = non_empty_rgs.iter().map(|&rg| metadata.row_group(rg));
-                if let Some(stats) =
-                    Self::extract_leaf_row_group_stats(metadata, idx, &field, session, groups)?
-                {
-                    let filtered = stats.map(|s| s.map(Some)).collect::<VortexResult<_>>()?;
-                    path_stats.insert(path, filtered);
-                }
-            }
-        }
-
-        let bounds = ZoneBounds::Ragged(Arc::from(rg_ranges));
-
-        let mut exec_ctx = EvidenceEvaluator::pruning_execution_ctx();
-
-        let nzones = non_empty_rgs.len();
-        let mut falsified = vec![false; nzones];
-        for c in conjuncts {
-            if let Some(ref proof) = c.falsify_proof
-                && let Ok(mask) = EvidenceEvaluator::eval_compiled_proof_in_memory(
-                    proof,
-                    &bounds,
-                    |input, agg, stat_dtype| {
-                        let Some(path) = FieldMaskOps::pure_field_path(input) else {
-                            return Ok(None);
-                        };
-                        let Some(zones) = path_stats.get(&path) else {
-                            return Ok(None);
-                        };
-                        ZoneStats::bind_stat_array(zones, &bounds, input.dtype(), agg, stat_dtype)
-                    },
-                    &mut exec_ctx,
-                )
-            {
-                for (z, slot) in falsified
-                    .iter_mut()
-                    .enumerate()
-                    .take(nzones.min(mask.len()))
-                {
-                    if mask.value(z) {
-                        *slot = true;
-                    }
-                }
-            }
-        }
-
-        let surviving = non_empty_rgs
+            };
+            Ok(Some(Arc::new(ZoneFacts::shared_column(
+                bounds.clone(),
+                input.clone(),
+                Arc::clone(column),
+            )?)))
+        };
+        let mut ctx = session.create_execution_ctx();
+        let selection = match request {
+            Some(request) => ResidentSelection::for_request(rows, request, resolve, &mut ctx),
+            None => ResidentSelection::evaluate(rows, conjuncts, resolve, &mut ctx),
+        }?;
+        let kept = groups
             .into_iter()
-            .enumerate()
-            .filter_map(|(z, rg_idx)| (!falsified[z]).then_some(rg_idx))
+            .zip(ranges.iter())
+            .filter_map(|(id, range)| selection.candidates.contains(range.start).then_some(id))
             .collect();
-        Ok(surviving)
+        Ok((kept, selection))
     }
 
     /// Extracts sorted `(plan_row_range, ZoneKeySpan<K>)` intervals for `SortedProbe` across all

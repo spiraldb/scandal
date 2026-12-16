@@ -8,8 +8,8 @@ use std::sync::atomic::AtomicU64;
 
 use futures::future::BoxFuture;
 use parquet::file::metadata::ParquetMetaData;
-use scandal::format::ExpansionRequest;
 use scandal::format::SubtreeDemand;
+use scandal::format::{ExpandedFile, ExpansionRequest};
 use scandal::io::{FetchPriority, IoIntent, IoRequest};
 use scandal::plan::{
     ExpansionScope, FieldId, IoCx, LazyNode, MetadataRequest, PartitionRowIndex, PartitionSource,
@@ -41,7 +41,13 @@ pub(super) struct RowGroups {
 }
 
 #[derive(Debug)]
-struct GroupSequence(Arc<RowGroups>);
+struct GroupSequence(Arc<RowGroups>, Vec<Option<ResidentGroup>>);
+
+#[derive(Debug, Clone)]
+struct ResidentGroup {
+    evidence: ParquetZoneSource,
+    candidates: Option<RowSet>,
+}
 
 impl PartitionSource for GroupSequence {
     fn may_need_expansion_permit(&self) -> bool {
@@ -114,7 +120,7 @@ impl PartitionSource for GroupSequence {
             .positions
             .get(idx)
             .ok_or_else(|| vortex_err!("unknown group ordinal {idx}"))?;
-        self.0.plan_group(group)
+        self.0.plan_group(group, self.1.get(idx).cloned().flatten())
     }
 }
 
@@ -133,15 +139,64 @@ impl PartitionRowIndex for GroupSequence {
 }
 
 impl RowGroups {
-    pub(super) fn into_plan(self) -> VortexResult<Arc<Plan>> {
-        let layout = Arc::new(self);
-        if let [(id, _)] = layout.positions.as_slice() {
-            return layout.plan_group(*id);
+    pub(super) fn into_plan(
+        self,
+        request: Option<&ExpansionRequest>,
+    ) -> VortexResult<ExpandedFile> {
+        // Charge each resident proof once, to the expansion that owns its
+        // snapshot. Keep compact selections, never an execution counter in
+        // a restartable partition source. Cold groups stay unvisited.
+        let mut candidates = Vec::new();
+        let mut static_zones_pruned = 0;
+        let mut dynamic_zones_pruned = 0;
+        if self.metadata.page_index().is_some()
+            && let Some(filters) = self
+                .builder
+                .page_filters
+                .as_deref()
+                .filter(|f| !f.is_empty())
+        {
+            for &(id, _) in &self.positions {
+                if self.pending(id) {
+                    candidates.push(None);
+                    continue;
+                }
+                let group = self.zones(id, &self.metadata);
+                let selection = group.select_pages(filters, request)?;
+                static_zones_pruned += selection.static_zones_pruned;
+                dynamic_zones_pruned += selection.dynamic_zones_pruned;
+                let rows = u64::try_from(self.metadata.row_group(id).num_rows())?;
+                candidates.push(Some(ResidentGroup {
+                    evidence: group,
+                    candidates: (selection.candidates.len() < rows).then_some(selection.candidates),
+                }));
+            }
         }
-        Ok(Plan::from_partition_source(Arc::new(GroupSequence(layout))))
+        let layout = Arc::new(self);
+        let plan = if let [(id, _)] = layout.positions.as_slice() {
+            layout.plan_group(*id, candidates.pop().flatten())?
+        } else {
+            Plan::from_partition_source(Arc::new(GroupSequence(layout, candidates)))
+        };
+        Ok(ExpandedFile {
+            plan,
+            static_zones_pruned,
+            dynamic_zones_pruned,
+        })
     }
 
-    fn plan_group(self: &Arc<Self>, id: usize) -> VortexResult<Arc<Plan>> {
+    fn pending(&self, id: usize) -> bool {
+        self.builder
+            .pages
+            .as_ref()
+            .is_some_and(|pages| pages.has_entries(&self.metadata, id))
+    }
+
+    fn plan_group(
+        self: &Arc<Self>,
+        id: usize,
+        resident: Option<ResidentGroup>,
+    ) -> VortexResult<Arc<Plan>> {
         if let Some(pages) = &self.builder.pages
             && pages.has_entries(&self.metadata, id)
         {
@@ -152,25 +207,32 @@ impl RowGroups {
                 pages: Arc::clone(pages),
             };
             let data = Arc::new(Plan::Lazy(Arc::new(group)));
-            if !self.builder.has_membership(&self.metadata, id) {
-                return Ok(data);
-            }
-            let evidence = self.zones(id, &self.metadata, &self.schema_map);
-            return Ok(Arc::new(evidence).attach(data, true));
+            let membership = self.builder.has_membership(&self.metadata, id);
+            let evidence = self.zones(id, &self.metadata);
+            return Ok(Arc::new(evidence).attach(data, membership));
         }
-        self.windows(id, &self.metadata, &self.schema_map, false)
+        let ResidentGroup {
+            evidence,
+            candidates,
+        } = resident.unwrap_or_else(|| ResidentGroup {
+            evidence: self.zones(id, &self.metadata),
+            candidates: None,
+        });
+        self.windows(
+            id,
+            &self.metadata,
+            self.projected_leaves.as_deref(),
+            evidence,
+            false,
+            candidates,
+        )
     }
 
-    fn zones(
-        &self,
-        id: usize,
-        metadata: &Arc<ParquetMetaData>,
-        schema: &ParquetSchemaMap,
-    ) -> ParquetZoneSource {
+    fn zones(&self, id: usize, metadata: &Arc<ParquetMetaData>) -> ParquetZoneSource {
         ParquetZoneSource::new(
             id,
             Arc::clone(metadata),
-            schema.clone(),
+            self.schema_map.as_ref().clone(),
             self.builder.session.clone(),
             Arc::clone(&self.bloom_store),
         )
@@ -180,25 +242,20 @@ impl RowGroups {
         &self,
         rg_idx: usize,
         metadata: &Arc<ParquetMetaData>,
-        schema: &Arc<ParquetSchemaMap>,
+        projected_leaves: Option<&[usize]>,
+        group: ParquetZoneSource,
         refined: bool,
+        candidate_rows: Option<RowSet>,
     ) -> VortexResult<Arc<Plan>> {
+        let schema = &self.schema_map;
         let rg_rows = u64::try_from(metadata.row_group(rg_idx).num_rows())?;
         // Once a range has been published it cannot shrink. Worker evidence
         // narrows those rows without renumbering them.
-        let filters = self.builder.page_filters.as_deref().unwrap_or_default();
-        let group = self.zones(rg_idx, metadata, schema);
-        let candidate_rows = if refined || filters.is_empty() {
-            None
-        } else {
-            let candidates = group.prune_pages_sync(filters)?;
-            if candidates.is_empty() {
-                return Ok(Arc::new(Plan::Empty {
-                    dtype: schema.vortex_dtype().clone(),
-                }));
-            }
-            (candidates.len() < rg_rows).then_some(candidates)
-        };
+        if candidate_rows.as_ref().is_some_and(RowSet::is_empty) {
+            return Ok(Arc::new(Plan::Empty {
+                dtype: schema.vortex_dtype().clone(),
+            }));
+        }
         let compact = candidate_rows
             .as_ref()
             .filter(|_| self.positions.len() == 1);
@@ -210,7 +267,7 @@ impl RowGroups {
             compact,
             self.positions.len(),
             self.total_rows,
-            self.projected_leaves.as_deref(),
+            projected_leaves,
         );
         if windows.is_empty() {
             return Ok(Arc::new(Plan::Empty {
@@ -317,6 +374,12 @@ impl LazyNode for PendingPages {
         ExpansionScope::Inherited
     }
 
+    // Refinement partitions the entire published group. Only embedded
+    // file deletes can remove rows before the worker applies its selection.
+    fn proves_all_rows_visible(&self) -> bool {
+        self.layout.builder.file_deletes.is_none()
+    }
+
     fn row_domain(&self) -> scandal::RowDomain {
         scandal::RowDomain::Exact(self.row_count)
     }
@@ -350,25 +413,33 @@ impl LazyNode for PendingPages {
 
     fn expand<'a>(
         &'a self,
-        _request: &'a ExpansionRequest,
+        request: &'a ExpansionRequest,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         Box::pin(async move {
-            let metadata = self
-                .pages
-                .read(
-                    self.layout.builder.object_id,
-                    &self.layout.metadata,
-                    &[self.id],
-                    io,
-                )
-                .await?;
             let layout = Arc::clone(&self.layout);
-            let pages = Arc::clone(&self.pages);
             let id = self.id;
+            let (metadata, projected) = if request.may_read_page_indexes() {
+                let (pages, projected) = self.pages.residual(
+                    &layout.metadata,
+                    &layout.schema_map,
+                    request,
+                    id,
+                    layout.positions.len(),
+                    layout.builder.morsels,
+                );
+                let metadata = pages
+                    .read(layout.builder.object_id, &layout.metadata, &[id], io)
+                    .await?;
+                (metadata, projected)
+            } else {
+                (Arc::clone(&layout.metadata), Vec::new())
+            };
             io.compute(move |_| {
-                let indexed = pages.indexed(&layout.schema_map, metadata)?;
-                layout.windows(id, &indexed.metadata, &Arc::new(indexed.schema_map), true)
+                // Page indexes change locations, never the Arrow schema.
+                // Nested readers receive the enriched group metadata separately.
+                let group = layout.zones(id, &metadata);
+                layout.windows(id, &metadata, Some(&projected), group, true, None)
             })
             .await
         })

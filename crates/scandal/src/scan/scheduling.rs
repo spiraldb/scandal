@@ -258,7 +258,7 @@ impl EvidenceCostInputs {
     ) -> Option<usize> {
         let bytes = request.target.read.len();
         if !profile.is_high_latency()
-            || bytes as u64 > Self::round_trip_bytes(profile)
+            || bytes as u64 > profile.round_trip_bytes()
             || scheduler
                 .budget()
                 .is_some_and(|budget| !budget.can_cache_segment(bytes))
@@ -271,11 +271,6 @@ impl EvidenceCostInputs {
     pub(super) fn race(&self, estimated_bytes: usize) -> Option<IoRequest> {
         (self.policy == EvidencePolicy::Adaptive && estimated_bytes <= self.probe_headroom_bytes?)
             .then_some(self.overlap?)
-    }
-
-    pub(super) fn round_trip_bytes(profile: ObjectLatencyProfile) -> u64 {
-        (u128::from(profile.rtt_ns) * u128::from(profile.bandwidth_bytes_per_sec) / 1_000_000_000)
-            .min(u128::from(u64::MAX)) as u64
     }
 }
 
@@ -310,7 +305,7 @@ impl EvidenceAction {
         if cost_inputs.profile.is_high_latency()
             && !cost_inputs.independent_work
             && cost_inputs.race(estimated_bytes).is_none()
-            && bytes < EvidenceCostInputs::round_trip_bytes(cost_inputs.profile) / 5
+            && bytes < cost_inputs.profile.round_trip_bytes() / 5
         {
             return Self::Skip(EvidenceSkip::ExtraRoundTrip);
         }

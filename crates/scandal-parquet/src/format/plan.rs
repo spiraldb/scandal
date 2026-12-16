@@ -1,9 +1,6 @@
 //! Classify groups using the open footer. Advertise optional membership
 //! and defer fine-grained page reads until workers need the group.
 
-use std::sync::Arc;
-
-use rustc_hash::FxHashSet;
 use scandal::compile::MembershipClause;
 use scandal::format::ExpandedFile;
 use scandal::format::ExpansionRequest;
@@ -17,16 +14,12 @@ use super::ParquetFile;
 use super::page_indexes::PageIndexed;
 use crate::{ParquetBloomStore, ParquetPlanBuilder, ParquetStatsExtractor};
 
-/// Rows per page-index zone assumed when a planning prunes pages rather than whole row groups.
-const ROWS_PER_PRUNED_ZONE: u64 = 65_536;
-
 /// Footer decisions retained across a batched page-index read.
 struct GroupPlan {
     builder: ParquetPlanBuilder,
     groups: Vec<usize>,
     static_zones_pruned: u64,
     dynamic_zones_pruned: u64,
-    dynamic_page_rows: Option<u64>,
 }
 
 enum GroupPlanning {
@@ -81,7 +74,7 @@ impl ParquetFile {
         request: &ExpansionRequest,
         zone_aggregation: bool,
     ) -> ParquetPlanBuilder {
-        let (requirements, hints) = (request.requirements(), request.hints());
+        let requirements = request.requirements();
         let one_zone = zone_aggregation || requirements.ordered.is_some();
         let skip_runtime_zones = requirements.dynamic_zone_cols.is_empty()
             && !one_zone
@@ -91,29 +84,14 @@ impl ParquetFile {
             .with_membership_leaves(self.membership_leaves(request))
             .with_probe_counters(request.index_probes().cloned())
             .with_projected_cols(self.open_cols(request))
-            .with_expected_workers(hints.expected_workers)
             .with_dictionary_columns(request)
             .with_dynamic_zone_cols(requirements.dynamic_zone_cols.clone())
             .with_skip_runtime_zone_index(skip_runtime_zones)
             .with_file_len(self.file_len)
             .with_file_deletes(request.deletes().cloned());
-        if let Some(ordered) = requirements.ordered {
-            builder = if ordered.fine_zones {
-                builder.with_sorted_key_col(ordered.column)
-            } else {
-                builder.with_target_morsel_rows(None)
-            };
-        } else if hints.random_access
-            || (request.ranks_dynamic_zones() && self.metadata.num_row_groups() <= 1)
-        {
-            // Page-sized morsels: the smallest units a zone order or a row lookup addresses.
-            builder = builder.with_target_morsel_rows(Some(1));
-        } else if one_zone {
-            builder = builder.with_target_morsel_rows(None);
-        } else if let Some(rows) = hints.target_morsel_rows {
-            builder = builder.with_target_morsel_rows(Some(rows));
-        } else if hints.coarse_morsels {
-            builder = builder.with_target_morsel_rows(None);
+        builder.morsels = request.page_morsels(self.metadata.num_row_groups(), zone_aggregation);
+        if let Some(ordered) = requirements.ordered.filter(|order| order.fine_zones) {
+            builder = builder.with_sorted_key_col(ordered.column);
         }
         builder
     }
@@ -170,47 +148,28 @@ impl ParquetFile {
         identity: Option<ObjectIdentity>,
         request: &ExpansionRequest,
     ) -> VortexResult<GroupPlanning> {
-        // Any remaining computed measure needs payload. Preserve fanout-aware
-        // page cuts even if a sibling measure can use row-group statistics.
-        let zone_aggregation = request.hints().zone_aggregation && {
-            let demand = request.demand_for(self.schema_map.vortex_dtype());
-            let measures = demand.aggregates();
-            !measures.is_empty()
-                && measures
-                    .iter()
-                    .all(|agg| agg.is_row_count() || agg.pure_field_path().is_some())
-        };
+        let zone_aggregation = request.prefers_zone_aggregation(self.schema_map.vortex_dtype());
         let builder = self
             .builder(object, request, zone_aggregation)
             .with_object_identity_opt(identity);
         let prune = request.allows_open_pruning();
-        let has_open_dyn = prune && request.has_open_dynamic_conjuncts();
         let metadata = &self.metadata;
         let predicates = request.open_conjuncts();
-        let open_rgs = if prune {
-            ParquetStatsExtractor::prune_row_groups(
+        let (open_rgs, static_zones_pruned, dynamic_zones_pruned) = if prune {
+            let (groups, selection) = ParquetStatsExtractor::select_groups(
                 metadata,
                 &self.schema_map,
                 predicates,
-                &self.session,
-            )?
-        } else {
-            (0..metadata.num_row_groups()).collect()
-        };
-        let (static_zones_pruned, dynamic_zones_pruned) = if has_open_dyn {
-            let static_rgs = ParquetStatsExtractor::prune_row_groups(
-                metadata,
-                &self.schema_map,
-                &request.static_conjuncts().cloned().collect::<Vec<_>>(),
+                Some(request),
                 &self.session,
             )?;
-            let skipped = self.zones_outside(&static_rgs);
             (
-                skipped,
-                self.zones_outside(&open_rgs).saturating_sub(skipped),
+                groups,
+                selection.static_zones_pruned,
+                selection.dynamic_zones_pruned,
             )
         } else {
-            (self.zones_outside(&open_rgs), 0)
+            ((0..metadata.num_row_groups()).collect(), 0, 0)
         };
         let prefer_zone_aggregation =
             prune && zone_aggregation && !request.requires_field_sources();
@@ -223,32 +182,25 @@ impl ParquetFile {
         };
         let footer_only =
             open_rgs.is_empty() || (prefer_zone_aggregation && metadata.num_row_groups() > 1);
-        let dynamic_page_rows =
-            (has_open_dyn && request.static_conjuncts().next().is_none()).then(|| {
-                open_rgs
-                    .iter()
-                    .map(|&rg| u64::try_from(metadata.row_group(rg).num_rows()).unwrap_or(0))
-                    .sum()
-            });
         let mut plan = GroupPlan {
             builder,
             groups: open_rgs,
             static_zones_pruned,
             dynamic_zones_pruned,
-            dynamic_page_rows,
         };
-        if !footer_only && let Some(pages) = self.page_refinement(request, plan.groups.len()) {
-            // Defer only when an independent membership probe can avoid the read.
-            let defer = !request.requires_field_sources()
-                && !request.is_scalar_aggregate()
-                && !plan.builder.membership_leaves.is_empty()
-                && plan.groups.iter().any(|&id| {
-                    plan.builder.has_membership(metadata, id) && pages.has_entries(metadata, id)
-                });
-            if !defer {
+        if !footer_only
+            && let Some(pages) =
+                self.page_refinement(request, plan.groups.len(), plan.builder.morsels)
+        {
+            // A consumer inspecting the fields synchronously needs the final cuts.
+            // Otherwise publish the group first. Its evidence, or cancellation of
+            // the scan, may eliminate refinement before any reads are issued.
+            if request.requires_field_sources() || pages.resident(metadata, &plan.groups) {
                 return Ok(GroupPlanning::ReadPages(Box::new((plan, pages))));
             }
-            plan.builder = plan.builder.with_page_refinement(pages);
+            if request.may_read_page_indexes() {
+                plan.builder = plan.builder.with_page_refinement(pages);
+            }
         }
         let indexed = self.resident_pages(footer_only)?;
         self.lower_groups(plan, request, indexed)
@@ -258,58 +210,15 @@ impl ParquetFile {
     fn lower_groups(
         &self,
         group_plan: GroupPlan,
-        _request: &ExpansionRequest,
+        request: &ExpansionRequest,
         indexed: PageIndexed,
     ) -> VortexResult<ExpandedFile> {
-        let plan = group_plan
+        let mut file = group_plan
             .builder
             .with_surviving_row_groups(group_plan.groups)
-            .build_with_schema_map(Arc::clone(&indexed.metadata), indexed.schema_map.clone())?;
-        let mut dynamic_zones_pruned = group_plan.dynamic_zones_pruned;
-        if let Some(surviving_rows) = group_plan.dynamic_page_rows
-            && let Some(planned_rows) = plan.row_domain().exact_rows()
-            && surviving_rows > planned_rows
-        {
-            let page_pruned_rows = surviving_rows - planned_rows;
-            dynamic_zones_pruned = dynamic_zones_pruned
-                .saturating_add((page_pruned_rows / ROWS_PER_PRUNED_ZONE).max(1));
-        }
-        Ok(ExpandedFile {
-            plan,
-            static_zones_pruned: group_plan.static_zones_pruned,
-            dynamic_zones_pruned,
-        })
-    }
-
-    /// Zones in the row groups `row_groups` leaves out.
-    fn zones_outside(&self, row_groups: &[usize]) -> u64 {
-        if row_groups.len() == self.metadata.num_row_groups() {
-            return 0;
-        }
-        let kept: FxHashSet<usize> = row_groups.iter().copied().collect();
-        let dropped: Vec<usize> = (0..self.metadata.num_row_groups())
-            .filter(|rg| !kept.contains(rg))
-            .collect();
-        self.zone_count(&dropped)
-    }
-
-    /// Zones in `row_groups`: each row group's page count, or 1 without a page index.
-    fn zone_count(&self, row_groups: &[usize]) -> u64 {
-        let page_index = self.metadata.page_index();
-        let num_cols = self.metadata.file_metadata().schema_descr().num_columns();
-        row_groups
-            .iter()
-            .filter(|&&rg| rg < self.metadata.num_row_groups())
-            .map(|&rg| {
-                page_index
-                    .and_then(|pi| {
-                        (0..num_cols)
-                            .filter_map(|col| pi.offset_index(rg, col))
-                            .map(|oi| u64::try_from(oi.page_locations().len()).unwrap_or(0))
-                            .find(|&pages| pages > 1)
-                    })
-                    .unwrap_or(1)
-            })
-            .sum()
+            .build_expanded(indexed.metadata, indexed.schema_map, Some(request))?;
+        file.static_zones_pruned += group_plan.static_zones_pruned;
+        file.dynamic_zones_pruned += group_plan.dynamic_zones_pruned;
+        Ok(file)
     }
 }

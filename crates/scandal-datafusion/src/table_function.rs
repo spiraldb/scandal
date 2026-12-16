@@ -1,5 +1,5 @@
 //! SQL aliases and argument policy for the bundled readers.
-use crate::{ScandalFormat, ScandalTableConfig, TableFormat};
+use crate::{ScandalFormat, ScandalTableConfig};
 use datafusion::catalog::{TableFunctionArgs, TableFunctionImpl, TableProvider};
 use datafusion::common::{Result as DFResult, plan_err};
 use datafusion::prelude::SessionContext;
@@ -79,11 +79,7 @@ impl ScandalTableFunction {
                 .map(|expr| string_literal(&name, expr))
                 .collect::<DFResult<Vec<_>>>()?;
             let config = format.configure(config.clone(), &strings);
-            TableFormat::from(format).registered_file_format(
-                &args.config.session(),
-                &config,
-                args.remote,
-            )
+            format.file_format(&args.config.session(), &config)
         })
         .with_config(self.config.clone().into())
         .with_extensions([self.format.extension()])

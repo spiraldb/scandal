@@ -17,7 +17,7 @@ use vortex_error::{VortexResult, vortex_err};
 use scandal::compile::ZoneStats;
 use scandal::io::ObjectId;
 use scandal::plan::{
-    AggRequest, EvidenceCost, FieldId, FieldMaskOps, IoCx, ResidentAggregates, ZoneBounds,
+    AggRequest, ColMask, EvidenceCost, FieldId, FieldMaskOps, IoCx, ResidentAggregates, ZoneBounds,
     ZoneSelection, ZoneSource,
 };
 
@@ -123,7 +123,7 @@ impl DuckDbRowGroupEvidence {
         })
     }
 
-    pub(crate) fn bind_resident(
+    fn bind_resident(
         &self,
         input: &BoundExpression,
         agg: &AggregateFnRef,
@@ -151,7 +151,7 @@ impl DuckDbRowGroupEvidence {
                     &self.meta_store,
                     object,
                     self.row_group_idx,
-                    vec![col.0],
+                    Arc::from([col.0]),
                     io,
                 )
                 .await?;
@@ -230,6 +230,10 @@ impl ZoneSource for DuckDbRowGroupEvidence {
     }
 
     fn zone_stat_cost(&self) -> Option<EvidenceCost> {
+        self.zone_stat_cost_for(&ColMask::all())
+    }
+
+    fn zone_stat_cost_for(&self, columns: &ColMask) -> Option<EvidenceCost> {
         if self.object_id.is_none() {
             return Some(EvidenceCost::InMemory);
         }
@@ -238,18 +242,30 @@ impl ZoneSource for DuckDbRowGroupEvidence {
         };
         let col_cache = self.col_cache.read();
         let mut missing_blocks = FxHashSet::default();
-        for (col_idx, ptr) in rg.column_pointers.iter().enumerate() {
-            if col_cache.contains_key(&FieldId(col_idx))
+        let mut account = |col_idx: usize| {
+            let Some(ptr) = rg.column_pointers.get(col_idx) else {
+                return;
+            };
+            if !ptr.is_valid()
+                || col_cache.contains_key(&FieldId(col_idx))
                 || self
                     .table
                     .has_cached_column_segments(self.row_group_idx, col_idx)
             {
-                continue;
+                return;
             }
-            let bid = ptr.block_id();
-            if bid >= 0 && !self.meta_store.contains(bid) {
-                missing_blocks.insert(bid);
+            if !self.meta_store.is_resident_chain(*ptr) {
+                missing_blocks.insert(ptr.block_id());
             }
+        };
+        if let Some(ids) = columns.indices() {
+            ids.iter().for_each(|id| account(id.0));
+        } else if let Some(masks) = columns.field_masks() {
+            FieldMaskOps::resolve_struct_indices(&self.table.struct_dtype, masks)
+                .into_iter()
+                .for_each(account);
+        } else {
+            (0..rg.column_pointers.len()).for_each(account);
         }
         Some(if missing_blocks.is_empty() {
             EvidenceCost::InMemory
@@ -318,7 +334,7 @@ mod tests {
     use vortex_error::{VortexResult, vortex_err};
 
     use scandal::io::ObjectId;
-    use scandal::plan::{EvidenceCost, ZoneSource};
+    use scandal::plan::{ColMask, EvidenceCost, FieldId, ZoneSource};
 
     use crate::catalog::{DuckDbColumnDef, DuckDbRowGroupMeta, DuckDbTableMeta};
     use crate::deser::{MetaBlockPointer, MetadataBlockStore};
@@ -402,7 +418,10 @@ mod tests {
         let rg = DuckDbRowGroupMeta {
             row_start: 0,
             tuple_count: 2048,
-            column_pointers: vec![MetaBlockPointer::new(7, 0), MetaBlockPointer::new(7, 128)],
+            column_pointers: vec![
+                MetaBlockPointer::new(7, 0),
+                MetaBlockPointer::new(7 | (1 << 56), 4087),
+            ],
             delete_pointers: Vec::new(),
             deleted_rows: None,
         };
@@ -428,8 +447,23 @@ mod tests {
             })
         );
 
-        // Once block 7 is loaded into `MetadataBlockStore`, cost drops to `EvidenceCost::InMemory`.
-        store.insert(7, Bytes::from_static(&[0_u8; 16]));
+        // The second sub-block can continue into a cold block. Only the
+        // first predicate is provably resident, despite sharing block 7.
+        let mut block = vec![0xff; 4088 * 2];
+        block[4088..4096].copy_from_slice(&8u64.to_le_bytes());
+        store.insert(7, Bytes::from(block));
+        assert_eq!(
+            ev.zone_stat_cost_for(&ColMask::from_indices(vec![FieldId(0)])),
+            Some(EvidenceCost::InMemory)
+        );
+        assert!(matches!(
+            ev.zone_stat_cost(),
+            Some(EvidenceCost::RequiresIo { .. })
+        ));
+
+        // Once the continuation is resident, the nonterminal first link
+        // no longer implies I/O. Pricing needs no descriptor parsing.
+        store.insert(8, Bytes::from(vec![0xff; 4088]));
         assert_eq!(ev.zone_stat_cost(), Some(EvidenceCost::InMemory));
     }
 }

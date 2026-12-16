@@ -718,6 +718,37 @@ impl<'a> IoCx<'a> {
         self.scope.scheduler()
     }
 
+    /// Prefer a parallel directory over serial pointer chasing when each
+    /// continuation costs a network round trip. A host charging retained
+    /// buffers must be able to make progress one mandatory block at a time.
+    #[must_use]
+    pub fn prefer_parallel_discovery(&self, object: ObjectId) -> bool {
+        self.admission_width(None) > 1
+            && !self
+                .scheduler()
+                .budget()
+                .is_some_and(|budget| budget.reserves_host_io())
+            && self
+                .scheduler()
+                .latency_profile(object)
+                .is_some_and(|profile| profile.is_high_latency())
+    }
+
+    /// Limit directory lookahead by scheduler concurrency, in-flight credit,
+    /// and a standard remote round trip of bytes. Object-specific limits or
+    /// a chain of dependencies can still require multiple physical waves.
+    #[must_use]
+    pub fn admit_directory_batch(&self, blocks: usize, block_bytes: u64) -> bool {
+        let limits = self.scheduler().limits();
+        let width = limits
+            .concurrency
+            .min(crate::io::IoLimits::object_storage().concurrency);
+        let bytes = (blocks as u64).saturating_mul(block_bytes);
+        blocks <= width
+            && bytes <= crate::kernel::ObjectLatencyProfile::object_store().round_trip_bytes()
+            && (limits.in_flight_bytes == 0 || bytes <= limits.in_flight_bytes as u64)
+    }
+
     /// Bound independent child operations even when physical reads are unlimited.
     /// A smaller execution or storage limit takes precedence. Delete sources and
     /// standalone opens can run without a worker hint.
@@ -2360,6 +2391,14 @@ pub trait LazyNode: Send + Sync + fmt::Debug + 'static {
     /// positions, even when a live aggregate count is available.
     fn row_domain(&self) -> crate::RowDomain;
 
+    /// Certifies that every expansion preserves every physical row in
+    /// its original position. Only used with an exact extent. Nodes that
+    /// may prune, select or delete rows internally must leave this false.
+    /// Outer visibility masks still apply.
+    fn proves_all_rows_visible(&self) -> bool {
+        false
+    }
+
     /// The node's rows, a struct.
     fn dtype(&self) -> &DType;
     /// Answers an aggregate over the node's live rows (`min`, `max`, `null_count`, `count`, ...)
@@ -2846,6 +2885,13 @@ pub trait ZoneSource: Send + Sync + fmt::Debug + 'static {
             }
             Ok(out)
         })
+    }
+
+    /// Charge a predicate only for its own physical dependencies. Sources
+    /// with one indivisible table share the same cost for every binding.
+    /// A resident result must include all possible continuations.
+    fn zone_stat_cost_for(&self, _columns: &ColMask) -> Option<EvidenceCost> {
+        self.zone_stat_cost()
     }
 
     /// Cost to acquire statistics for this source. Resident stats require no I/O.

@@ -10,8 +10,9 @@ use object_store::{ObjectStore, ObjectStoreExt};
 #[cfg(test)]
 use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::file::metadata::ParquetMetaData;
-use parquet::file::page_index::offset_index::PageLocation;
-use scandal::kernel::ZoneGallop;
+#[cfg(test)]
+use scandal::kernel::morsel::PageTarget;
+use scandal::kernel::morsel::{PageColumn, PageMorsels};
 use vortex_array::aggregate_fn::session::AggregateFnSession;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::session::DTypeSession;
@@ -32,7 +33,7 @@ use vortex_uuid::initialize as init_uuid;
 mod groups;
 use groups::RowGroups;
 use scandal::compile::CompiledConjunct;
-use scandal::format::ExpansionRequest;
+use scandal::format::{ExpandedFile, ExpansionRequest};
 use scandal::io::{
     ByteRead, IoScheduler, ObjectId, ObjectIdentity, PhysicalRead, PhysicalReadResult,
 };
@@ -88,13 +89,10 @@ pub(crate) struct ParquetPlanBuilder {
     surviving_row_groups: Option<Vec<usize>>,
     page_filters: Option<Vec<CompiledConjunct>>,
     prune_pages: bool,
-    target_morsel_rows: Option<u64>,
-    custom_morsel_rows: bool,
-    expected_workers: usize,
+    pub(crate) morsels: PageMorsels,
     #[cfg(test)]
     tail_prefetch_bytes: Option<u64>,
     sorted_key_col: Option<FieldId>,
-    page_granular_key_zones: bool,
     dictionary_columns: Option<ColMask>,
     projected_cols: Option<ColMask>,
     dynamic_zone_cols: Vec<FieldId>,
@@ -106,46 +104,6 @@ pub(crate) struct ParquetPlanBuilder {
 }
 
 impl ParquetPlanBuilder {
-    /// Default intra-row-group morsel target (`20,000` rows, matching `parquet-rs` default page row limit)
-    /// when `OffsetIndex` enables row-level seeking, scaling 1..16 threads cleanly across single-RowGroup files!
-    pub const DEFAULT_MORSEL_ROWS: u64 = 20_000;
-
-    /// Default expected worker concurrency (`P`) used when scaling RowGroup sub-splitting.
-    pub const DEFAULT_EXPECTED_WORKERS: usize = 16;
-
-    /// Returns `true` when `OffsetIndex` loading can be skipped because either the query is an
-    /// aggregate or there are at least `expected_workers.clamp(16, 64)` row groups and every row
-    /// group's projected uncompressed size fits within `TARGET_MORSEL_UNCOMPRESSED_BYTES` (8 MiB).
-    #[must_use]
-    pub fn can_skip_offset_index(
-        metadata: &ParquetMetaData,
-        schema_map: &ParquetSchemaMap,
-        referenced_cols: &[FieldId],
-        expected_workers: usize,
-        is_aggregate: bool,
-    ) -> bool {
-        const TARGET_MORSEL_UNCOMPRESSED_BYTES: i64 = 8 * 1024 * 1024;
-        if is_aggregate {
-            return true;
-        }
-        let target_rgs = expected_workers.clamp(16, 64);
-        if metadata.num_row_groups() < target_rgs {
-            return false;
-        }
-        let col_mask = ColMask::from_indices(referenced_cols.to_vec());
-        let parquet_schema = metadata.file_metadata().schema_descr();
-        let leaves = schema_map.expand_leaf_columns(&col_mask, parquet_schema);
-        !(0..metadata.num_row_groups()).any(|rg_idx| {
-            let rg = metadata.row_group(rg_idx);
-            let proj_bytes: i64 = leaves
-                .iter()
-                .filter(|&&c| c < rg.num_columns())
-                .map(|&c| rg.column(c).uncompressed_size())
-                .sum();
-            proj_bytes > TARGET_MORSEL_UNCOMPRESSED_BYTES
-        })
-    }
-
     /// Creates a new `ParquetPlanBuilder` for `object_id`.
     #[must_use]
     pub fn new(session: VortexSession, object_id: ObjectId) -> Self {
@@ -157,13 +115,10 @@ impl ParquetPlanBuilder {
             surviving_row_groups: None,
             page_filters: None,
             prune_pages: false,
-            target_morsel_rows: Some(Self::DEFAULT_MORSEL_ROWS),
-            custom_morsel_rows: false,
-            expected_workers: Self::DEFAULT_EXPECTED_WORKERS,
+            morsels: PageMorsels::default(),
             #[cfg(test)]
             tail_prefetch_bytes: None,
             sorted_key_col: None,
-            page_granular_key_zones: false,
             dictionary_columns: None,
             projected_cols: None,
             dynamic_zone_cols: Vec::new(),
@@ -265,22 +220,14 @@ impl ParquetPlanBuilder {
         self
     }
 
-    /// Sets the expected worker concurrency (`P`) used to scale RowGroup sub-splitting.
-    #[must_use]
-    pub const fn with_expected_workers(mut self, expected_workers: usize) -> Self {
-        self.expected_workers = if expected_workers == 0 {
-            1
-        } else {
-            expected_workers
-        };
-        self
-    }
-
+    #[cfg(test)]
     /// Configures intra-RowGroup page-aligned morsel splitting (`None` keeps 1 struct per RowGroup).
     #[must_use]
     pub const fn with_target_morsel_rows(mut self, target_morsel_rows: Option<u64>) -> Self {
-        self.target_morsel_rows = target_morsel_rows;
-        self.custom_morsel_rows = true;
+        self.morsels.target = match target_morsel_rows {
+            Some(rows) => PageTarget::Values(rows),
+            None => PageTarget::Whole,
+        };
         self
     }
 
@@ -376,7 +323,6 @@ impl ParquetPlanBuilder {
     #[must_use]
     pub const fn with_sorted_key_col(mut self, key_col: FieldId) -> Self {
         self.sorted_key_col = Some(key_col);
-        self.page_granular_key_zones = true;
         self
     }
 
@@ -418,12 +364,22 @@ impl ParquetPlanBuilder {
         self.build_with_schema_map(metadata, schema_map)
     }
 
+    #[cfg(test)]
     /// Lowers `metadata` with a precomputed `ParquetSchemaMap` into `scandal::Plan`.
     pub fn build_with_schema_map(
-        mut self,
+        self,
         metadata: Arc<ParquetMetaData>,
         schema_map: ParquetSchemaMap,
     ) -> VortexResult<Arc<Plan>> {
+        Ok(self.build_expanded(metadata, schema_map, None)?.plan)
+    }
+
+    pub(crate) fn build_expanded(
+        mut self,
+        metadata: Arc<ParquetMetaData>,
+        schema_map: ParquetSchemaMap,
+        request: Option<&ExpansionRequest>,
+    ) -> VortexResult<ExpandedFile> {
         let groups = self
             .surviving_row_groups
             .take()
@@ -444,9 +400,9 @@ impl ParquetPlanBuilder {
             }
         }
         if positions.is_empty() {
-            return Ok(Arc::new(Plan::Empty {
+            return Ok(ExpandedFile::new(Arc::new(Plan::Empty {
                 dtype: schema_map.vortex_dtype().clone(),
-            }));
+            })));
         }
         let relevant_leaves = self.compute_relevant_zone_leaves(&metadata, &schema_map);
         if !self.prune_pages {
@@ -468,7 +424,7 @@ impl ParquetPlanBuilder {
             next_share_id: Arc::new(AtomicU64::new(1)),
             builder: self,
         };
-        layout.into_plan()
+        layout.into_plan(request)
     }
 
     /// Partitions a seekable RowGroup (`OffsetIndex` present) into parallel morsel windows over
@@ -500,8 +456,7 @@ impl ParquetPlanBuilder {
 
         // For sorted `SortedProbe`, cut RowGroup windows at `sorted_key_col`'s exact `OffsetIndex`
         // page boundaries so every non-empty key page is an independently addressable zone in `ZoneGallop`!
-        if self.page_granular_key_zones
-            && live_rows.is_none()
+        if live_rows.is_none()
             && let Some(key_col) = self.sorted_key_col
             && let Some(leaf_r) = schema_map.leaf_range(key_col)
             && leaf_r.len() == 1
@@ -518,125 +473,32 @@ impl ParquetPlanBuilder {
             }
         }
 
-        let Some(configured_target) = self.target_morsel_rows.filter(|&rows| rows > 0) else {
-            return base_runs();
-        };
-
-        // Align cuts to the heaviest demanded multi-page leaf to avoid decoding
-        // its pages twice. Resident indexes for unused leaves must not affect
-        // the anchor, nested fanout or byte budget.
         let count = projected_leaves.map_or(num_cols, <[usize]>::len);
-        let mut projected_uncompressed_bytes = 0_u64;
-        let mut best_multi: Option<(i64, &[PageLocation])> = None;
-        let mut max_col_values = rg_rows;
-        for i in 0..count {
+        let columns = (0..count).filter_map(|i| {
             let c = projected_leaves.map_or(i, |leaves| leaves[i]);
-            if c >= num_cols {
-                continue;
-            }
-            let column = rg.column(c);
-            projected_uncompressed_bytes = projected_uncompressed_bytes
-                .saturating_add(u64::try_from(column.uncompressed_size()).unwrap_or(0));
-            if let Some(oi) = pi.offset_index(rg_idx, c) {
+            let column = rg.columns().get(c)?;
+            let starts = pi.offset_index(rg_idx, c).and_then(|oi| {
                 if oi.page_locations().is_empty() {
-                    return base_runs();
-                }
-                let col_vals = u64::try_from(column.num_values()).unwrap_or(0);
-                if col_vals > max_col_values {
-                    max_col_values = col_vals;
-                }
-                let weight = column.uncompressed_size().max(column.compressed_size());
-                if oi.page_locations().len() > 1
-                    && best_multi.is_none_or(|(best, _)| weight > best)
-                    && let Some(starts) = ParquetStatsExtractor::page_starts(oi, rg_rows)
-                {
-                    best_multi = Some((weight, starts));
-                }
-            }
-        }
-        let base_runs = base_runs();
-        let Some((_, pages)) = best_multi else {
-            return base_runs;
-        };
-
-        const TARGET_MORSEL_UNCOMPRESSED_BYTES: u64 = 8 * 1024 * 1024;
-        let fanout = (max_col_values / rg_rows.max(1)).max(1);
-        let target_rgs = self.expected_workers.clamp(16, 64);
-        // When a Parquet file already has >= `target_rgs` surviving RowGroups, no nested list
-        // fanout, and projected uncompressed bytes fit within 8 MiB, preserve whole RowGroup runs
-        // instead of splitting small RowGroups into sub-RG windows (which re-decompress dict pages).
-        if !self.custom_morsel_rows
-            && num_surviving_rgs >= target_rgs
-            && fanout == 1
-            && projected_uncompressed_bytes <= TARGET_MORSEL_UNCOMPRESSED_BYTES
-        {
-            return base_runs;
-        }
-        let min_parent_rows = (65_536 / fanout).clamp(1, 256);
-        let effective_target = if self.custom_morsel_rows {
-            (configured_target / fanout).max(min_parent_rows)
-        } else {
-            let workers_4x =
-                u64::try_from(self.expected_workers.saturating_mul(4).max(1)).unwrap_or(u64::MAX);
-            let row_target = ((total_surviving_rows / workers_4x).clamp(16_384, 131_072) / fanout)
-                .max(min_parent_rows);
-            if projected_uncompressed_bytes > TARGET_MORSEL_UNCOMPRESSED_BYTES {
-                let num_byte_chunks = projected_uncompressed_bytes
-                    .div_ceil(TARGET_MORSEL_UNCOMPRESSED_BYTES)
-                    .max(1);
-                let byte_target = (rg_rows / num_byte_chunks).max(min_parent_rows);
-                if num_surviving_rgs >= target_rgs && fanout == 1 {
-                    byte_target
+                    Some(oi.page_locations().as_slice())
                 } else {
-                    row_target.min(byte_target)
+                    ParquetStatsExtractor::page_starts(oi, rg_rows)
                 }
-            } else {
-                row_target
-            }
-        };
-
-        Self::split_runs(base_runs, pages, effective_target)
-    }
-
-    fn split_runs(
-        base_runs: Vec<Range<u64>>,
-        pages: &[PageLocation],
-        effective_target: u64,
-    ) -> Vec<Range<u64>> {
-        if base_runs
-            .iter()
-            .all(|r| r.end.saturating_sub(r.start) <= effective_target)
-        {
-            return base_runs;
-        }
-        let mut windows = Vec::with_capacity(base_runs.len());
-        let mut first = 0;
-        for run in base_runs {
-            if run.end.saturating_sub(run.start) <= effective_target {
-                windows.push(run);
-                continue;
-            }
-            let mut cur_start = run.start;
-            // Each internal page start is the preceding page's end.
-            // Skip pruned gaps without scanning the whole index per run.
-            first = ZoneGallop::partition_point_from(first, pages.len(), |i| {
-                pages[i].first_row_index.cast_unsigned() <= run.start
             });
-            for page in &pages[first..] {
-                let cut = page.first_row_index.cast_unsigned();
-                if cut >= run.end {
-                    break;
-                }
-                if cut - cur_start >= effective_target {
-                    windows.push(cur_start..cut);
-                    cur_start = cut;
-                }
-            }
-            if cur_start < run.end {
-                windows.push(cur_start..run.end);
-            }
-        }
-        windows
+            Some(PageColumn {
+                decoded: u64::try_from(column.uncompressed_size()).unwrap_or(0),
+                encoded: u64::try_from(column.compressed_size()).unwrap_or(0),
+                values: u64::try_from(column.num_values()).unwrap_or(0),
+                starts,
+            })
+        });
+        self.morsels.windows(
+            base_runs(),
+            rg_rows,
+            num_surviving_rgs,
+            total_surviving_rows,
+            columns,
+            |page| page.first_row_index.cast_unsigned(),
+        )
     }
 }
 

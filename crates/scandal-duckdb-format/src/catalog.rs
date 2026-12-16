@@ -11,7 +11,7 @@ use vortex_error::{VortexResult, vortex_err};
 use scandal::kernel::RowSet;
 
 use super::deser::{
-    BinaryDeserializer, DataBlockPointer, MESSAGE_TERMINATOR_FIELD_ID, MetaBlockPointer,
+    BinaryDeserializer, Bookmark, DataBlockPointer, MESSAGE_TERMINATOR_FIELD_ID, MetaBlockPointer,
     MetaReadError, MetaReader, MetaResult, MetadataBlockStore,
 };
 use super::header::DuckDbFileHeader;
@@ -82,6 +82,7 @@ pub struct DuckDbTableMeta {
     pub columns: Vec<DuckDbColumnDef>,
     pub struct_dtype: DType,
     pub row_groups: Vec<DuckDbRowGroupMeta>,
+    pub(crate) table_stats: Vec<Option<DuckDbStats>>,
     segment_cache: ColumnSegmentCache,
 }
 
@@ -108,6 +109,7 @@ impl DuckDbTableMeta {
             columns,
             struct_dtype,
             row_groups,
+            table_stats: Vec::new(),
             segment_cache: Arc::new(RwLock::new(FxHashMap::default())),
         }
     }
@@ -129,6 +131,17 @@ impl DuckDbTableMeta {
             .contains_key(&(row_group_idx, col_idx))
     }
 
+    pub(crate) fn cached_column_segments(
+        &self,
+        row_group_idx: usize,
+        col_idx: usize,
+    ) -> Option<Arc<DuckDbColumnSegments>> {
+        self.segment_cache
+            .read()
+            .get(&(row_group_idx, col_idx))
+            .cloned()
+    }
+
     /// Parses (or returns cached) `PersistentColumnData` for `(row_group_idx, col_idx)` from `store` ($O(1)$ per projected column!).
     pub fn load_column_segments(
         &self,
@@ -136,8 +149,8 @@ impl DuckDbTableMeta {
         row_group_idx: usize,
         col_idx: usize,
     ) -> MetaResult<Arc<DuckDbColumnSegments>> {
-        if let Some(cached) = self.segment_cache.read().get(&(row_group_idx, col_idx)) {
-            return Ok(Arc::clone(cached));
+        if let Some(cached) = self.cached_column_segments(row_group_idx, col_idx) {
+            return Ok(cached);
         }
         let rg = self.row_groups.get(row_group_idx).ok_or_else(|| {
             MetaReadError::Corrupt(vortex_err!("RowGroup index {row_group_idx} out of bounds"))
@@ -172,21 +185,40 @@ impl DuckDbCatalog {
     /// Looks up a table by unqualified name (preferring `"main"` schema) or `"schema.table"`.
     #[must_use]
     pub fn table(&self, name: &str) -> Option<&DuckDbTableMeta> {
+        self.tables.get(self.table_index(name)?)
+    }
+
+    pub(crate) fn select_table(&mut self, name: &str) -> VortexResult<()> {
+        let index = self.table_index(name).ok_or_else(|| {
+            vortex_err!(
+                "DuckDB table {name:?} not found in catalog (available: {:?})",
+                self.tables
+                    .iter()
+                    .map(|t| format!("{}.{}", t.schema_name, t.table_name))
+                    .collect::<Vec<_>>()
+            )
+        })?;
+        self.tables.swap(0, index);
+        self.tables.truncate(1);
+        Ok(())
+    }
+
+    fn table_index(&self, name: &str) -> Option<usize> {
         if let Some((sch, tbl)) = name.split_once('.') {
-            return self.tables.iter().find(|t| {
+            return self.tables.iter().position(|t| {
                 t.schema_name.eq_ignore_ascii_case(sch) && t.table_name.eq_ignore_ascii_case(tbl)
             });
         }
         self.tables
             .iter()
-            .find(|t| {
+            .position(|t| {
                 t.schema_name.eq_ignore_ascii_case("main")
                     && t.table_name.eq_ignore_ascii_case(name)
             })
             .or_else(|| {
                 self.tables
                     .iter()
-                    .find(|t| t.table_name.eq_ignore_ascii_case(name))
+                    .position(|t| t.table_name.eq_ignore_ascii_case(name))
             })
     }
 
@@ -217,7 +249,8 @@ impl DuckDbCatalog {
 
         let meta_block_count = usize::try_from(mr.read_u64_raw_le()?)
             .map_err(|e| MetaReadError::Corrupt(vortex_err!("meta_block_count overflow: {e}")))?;
-        let mut ids = Vec::with_capacity(meta_block_count);
+        // A partial registry can advertise more entries than the first block holds.
+        let mut ids = Vec::new();
         for _ in 0..meta_block_count {
             let block_id = mr.read_i64_raw_le()?;
             let _free_bitmask = mr.read_u64_raw_le()?;
@@ -230,6 +263,15 @@ impl DuckDbCatalog {
 
     /// Parses the entire checkpointed catalog + `RowGroup` directory + delete bitmaps from `store`.
     pub fn parse(header: DuckDbFileHeader, store: &MetadataBlockStore) -> MetaResult<Self> {
+        let mut catalog = Self::entries(header, store)?;
+        DirectoryCursor::default().populate(&mut catalog, store)?;
+        Ok(catalog)
+    }
+
+    pub(crate) fn entries(
+        header: DuckDbFileHeader,
+        store: &MetadataBlockStore,
+    ) -> MetaResult<Self> {
         if !header.active_db.has_meta_block() {
             return Ok(Self {
                 header,
@@ -251,13 +293,10 @@ impl DuckDbCatalog {
         }
         de.end_object()?;
 
-        let mut tables = Vec::with_capacity(raw_tables.len());
-        for mut tbl in raw_tables {
-            populate_table_row_groups(&mut tbl, store)?;
-            tables.push(tbl);
-        }
-
-        Ok(Self { header, tables })
+        Ok(Self {
+            header,
+            tables: raw_tables,
+        })
     }
 }
 
@@ -593,48 +632,108 @@ fn parse_table_catalog_entry(de: &mut BinaryDeserializer<'_, '_>) -> MetaResult<
         columns,
         struct_dtype,
         row_groups: Vec::new(),
+        table_stats: Vec::new(),
         segment_cache: Arc::new(RwLock::new(FxHashMap::default())),
     })
 }
 
-fn populate_table_row_groups(
-    table: &mut DuckDbTableMeta,
-    store: &MetadataBlockStore,
-) -> MetaResult<()> {
-    if !table.table_pointer.is_valid() {
-        return Ok(());
-    }
-    let mut mr = MetaReader::new(store, table.table_pointer);
-    skip_table_statistics(&mut mr, &table.columns)?;
-
-    let rg_count = usize::try_from(mr.read_u64_raw_le()?)
-        .map_err(|e| MetaReadError::Corrupt(vortex_err!("row_group_count overflow: {e}")))?;
-
-    let mut rgs = Vec::with_capacity(rg_count);
-    for _ in 0..rg_count {
-        let mut de = BinaryDeserializer::new(&mut mr);
-        rgs.push(parse_row_group_pointer(&mut de, store)?);
-    }
-    table.row_groups = rgs;
-    Ok(())
+/// Keep completed catalog entries and row groups across a missing block.
+/// A table's sample may span many blocks before the first row group.
+#[derive(Default)]
+pub(crate) struct DirectoryCursor {
+    table: usize,
+    position: DirectoryPosition,
 }
 
-fn skip_table_statistics(mr: &mut MetaReader<'_>, cols: &[DuckDbColumnDef]) -> MetaResult<()> {
-    let mut de = BinaryDeserializer::new(mr);
-    de.expect_field(100, "column_stats")?;
-    let cnt = de.read_list_len()?;
-    if cnt != cols.len() {
-        return Err(MetaReadError::Corrupt(vortex_err!(
-            "TableStatistics column count {cnt} != physical column count {}",
-            cols.len()
-        )));
+#[derive(Default)]
+enum DirectoryPosition {
+    #[default]
+    Start,
+    Columns(Bookmark, usize),
+    Sample(Bookmark),
+    Groups(Bookmark, usize),
+}
+
+impl DirectoryCursor {
+    pub(crate) fn populate(
+        &mut self,
+        catalog: &mut DuckDbCatalog,
+        store: &MetadataBlockStore,
+    ) -> MetaResult<()> {
+        while let Some(table) = catalog.tables.get_mut(self.table) {
+            if table.table_pointer.is_valid() {
+                self.read_table(table, store)?;
+            }
+            self.table += 1;
+            self.position = DirectoryPosition::Start;
+        }
+        Ok(())
     }
-    for col in cols {
+
+    fn read_table(
+        &mut self,
+        table: &mut DuckDbTableMeta,
+        store: &MetadataBlockStore,
+    ) -> MetaResult<()> {
+        let mut mr = match self.position {
+            DirectoryPosition::Start => MetaReader::new(store, table.table_pointer),
+            DirectoryPosition::Columns(mark, _)
+            | DirectoryPosition::Sample(mark)
+            | DirectoryPosition::Groups(mark, _) => MetaReader::resume(store, mark)?,
+        };
+        let count = if let DirectoryPosition::Groups(_, count) = self.position {
+            count
+        } else {
+            let mut de = BinaryDeserializer::new(&mut mr);
+            if matches!(self.position, DirectoryPosition::Sample(_))
+                || read_column_statistics(&mut de, table, &mut self.position)?
+            {
+                skip_blocking_sample(&mut de, &mut self.position)?;
+            }
+            de.end_object()?;
+            usize::try_from(mr.read_u64_raw_le()?)
+                .map_err(|e| MetaReadError::Corrupt(vortex_err!("row_group_count overflow: {e}")))?
+        };
+        while table.row_groups.len() < count {
+            self.position = DirectoryPosition::Groups(mr.bookmark()?, count);
+            let mut de = BinaryDeserializer::new(&mut mr);
+            table
+                .row_groups
+                .push(parse_row_group_pointer(&mut de, store)?);
+        }
+        Ok(())
+    }
+}
+
+fn read_column_statistics(
+    de: &mut BinaryDeserializer<'_, '_>,
+    table: &mut DuckDbTableMeta,
+    position: &mut DirectoryPosition,
+) -> MetaResult<bool> {
+    let cols = &table.columns;
+    let first = if let DirectoryPosition::Columns(_, next) = *position {
+        next
+    } else {
+        de.expect_field(100, "column_stats")?;
+        let cnt = de.read_list_len()?;
+        if cnt != cols.len() {
+            return Err(MetaReadError::Corrupt(vortex_err!(
+                "TableStatistics column count {cnt} != physical column count {}",
+                cols.len()
+            )));
+        }
+        0
+    };
+    // A miss on the following field can retry the last complete column.
+    table.table_stats.truncate(first);
+    for (idx, col) in cols.iter().enumerate().skip(first) {
+        *position = DirectoryPosition::Columns(de.bookmark()?, idx);
         if !de.read_bool()? {
+            table.table_stats.push(None);
             continue;
         }
         de.expect_field(100, "statistics")?;
-        let _ = DuckDbStats::deserialize(&mut de, &col.duckdb_type)?;
+        let stats = DuckDbStats::deserialize(de, &col.duckdb_type)?;
         if de.try_consume_field(101)? && de.read_bool()? {
             // DistinctStatistics: 100 sample_count, 101 total_count, 102 optional HyperLogLog
             while de.peek_field()? != MESSAGE_TERMINATOR_FIELD_ID {
@@ -670,16 +769,21 @@ fn skip_table_statistics(mr: &mut MetaReader<'_>, cols: &[DuckDbColumnDef]) -> M
             de.end_object()?;
         }
         de.end_object()?;
+        table.table_stats.push(Some(stats));
     }
 
-    if de.try_consume_field(101)? && de.read_bool()? {
-        skip_blocking_sample(&mut de)?;
-    }
-    de.end_object()
+    Ok(de.try_consume_field(101)? && de.read_bool()?)
 }
 
-fn skip_blocking_sample(de: &mut BinaryDeserializer<'_, '_>) -> MetaResult<()> {
-    while de.peek_field()? != MESSAGE_TERMINATOR_FIELD_ID {
+fn skip_blocking_sample(
+    de: &mut BinaryDeserializer<'_, '_>,
+    position: &mut DirectoryPosition,
+) -> MetaResult<()> {
+    loop {
+        *position = DirectoryPosition::Sample(de.bookmark()?);
+        if de.peek_field()? == MESSAGE_TERMINATOR_FIELD_ID {
+            break;
+        }
         match de.next_field()? {
             100 => {
                 // BaseReservoirSampling

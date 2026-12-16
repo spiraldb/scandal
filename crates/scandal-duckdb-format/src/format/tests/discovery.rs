@@ -46,6 +46,8 @@ pub(super) fn source(bytes: Bytes, known: bool, pool: Option<SegmentBudget>) -> 
         scheduler,
         driver,
         object,
+        delay: Default::default(),
+        waves: Default::default(),
     }
 }
 
@@ -76,8 +78,19 @@ fn lazy_open_follows_the_catalog_across_physical_blocks() -> VortexResult<()> {
     sql.push_str("CHECKPOINT db16; DETACH db16;");
     run_duckdb(std::path::Path::new(":memory:"), &sql)?;
     let bytes = std::fs::read(file).map_err(|e| vortex_err!("{e}"))?;
-    let f = source(bytes.into(), true, None);
+    let bytes = Bytes::from(bytes);
+    let f = source(bytes.clone(), true, None);
     let db = open(&f, DuckDbOpenOptions::lazy_row_groups())?;
+    // A named scan follows the same catalog stream but none of the
+    // unrelated tables' statistics, row group or deletion chains.
+    let named = source(bytes, true, None);
+    let root = named.open(&format!("main.{}", names[12]))?;
+    assert!(named.driver.object_bytes(named.object) < f.driver.object_bytes(f.object));
+    let request = build_request(root.dtype(), None)?;
+    assert_eq!(
+        named.scan(Arc::new(scandal::plan::Plan::Lazy(root)), request)?,
+        [[Some(12), Some(36), None]]
+    );
 
     // Prove the catalog stream itself continued, before any table scan can add blocks.
     let root = MetaBlockPointer::new(db.catalog().header.active_db.meta_block, 0);
@@ -325,8 +338,8 @@ fn concurrent_expansions_share_descriptors_without_funding_a_reusable_root() -> 
     let mut sb = b.session();
     let mut io_a = IoCx::new(&a, &mut sa);
     let mut io_b = IoCx::new(&b, &mut sb);
-    let one = table.resolve_columns(&base, f.object, 0, vec![0, 1], &mut io_a);
-    let two = table.resolve_columns(&base, f.object, 0, vec![1, 2], &mut io_b);
+    let one = table.resolve_columns(&base, f.object, 0, Arc::from([0, 1]), &mut io_a);
+    let two = table.resolve_columns(&base, f.object, 0, Arc::from([1, 2]), &mut io_b);
     f.block_on(futures::future::try_join(one, two))?;
     assert_eq!(f.driver.object_gets(f.object), 1);
     assert!(base.is_empty());

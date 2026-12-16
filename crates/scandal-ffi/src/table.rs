@@ -10,7 +10,7 @@ use std::task::{Context, Poll, Waker};
 
 use arrow_array::ffi::FFI_ArrowSchema;
 use arrow_schema::SchemaRef;
-use scandal::format::{FileFormat, ScanRequirements};
+use scandal::format::{FileFormat, ScanHints, ScanRequirements};
 use scandal::host::HostIoDriver;
 use scandal::io::IoScheduler;
 use scandal::operator::scan::ScanRequest;
@@ -98,6 +98,10 @@ impl ScandalTable {
                 .with_requirements(ScanRequirements {
                     row_address: true,
                     ..ScanRequirements::default()
+                })
+                .with_hints(ScanHints {
+                    random_access: true,
+                    ..ScanHints::default()
                 })
                 .for_expansion(session);
             self.plan.expand_files(&request, &mut io, 1).await

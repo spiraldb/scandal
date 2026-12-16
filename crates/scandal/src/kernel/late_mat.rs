@@ -27,6 +27,13 @@ pub struct ObjectLatencyProfile {
 }
 
 impl ObjectLatencyProfile {
+    /// Bytes one stream can transfer during a dependent read's latency.
+    #[must_use]
+    pub fn round_trip_bytes(self) -> u64 {
+        (u128::from(self.rtt_ns) * u128::from(self.bandwidth_bytes_per_sec) / 1_000_000_000)
+            .min(u128::from(u64::MAX)) as u64
+    }
+
     /// Default cloud object-store (`S3` / `GCS` / `ADLS`) TTFB (`30 ms`).
     pub const DEFAULT_OBJECT_STORE_RTT_NS: u64 = 30_000_000;
     /// Default cloud object-store per-stream bandwidth (`100 MiB/s`).

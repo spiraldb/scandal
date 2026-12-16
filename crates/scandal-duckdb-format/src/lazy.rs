@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
+use scandal::format::ExpansionRequest;
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_ensure};
@@ -12,18 +13,15 @@ use scandal::plan::{AggRequest, ExpansionScope, FieldMaskOps, IoCx, LazyNode, Pl
 
 use crate::catalog::DuckDbTableMeta;
 use crate::deser::MetadataBlockStore;
-use crate::plan::DuckDbDatabase;
-use crate::plan::build_single_row_group_plan;
+use crate::plan::build_row_group_fields;
+use crate::plan::{DuckDbDatabase, DuckDbPlanBuilder};
 
 /// Options controlling how [`crate::plan::DuckDbDatabase::open_with_options`] and [`crate::plan::DuckDbPlanBuilder`]
 /// fetch metadata blocks and lower `RowGroup`s on NVMe vs high-TTFB cloud object storage (`S3` / `GCS`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct DuckDbOpenOptions {
-    /// When `true` with lazy row groups, `open_with_options` skips eager `free_list` prefetch of `PersistentColumnData`
-    /// metadata blocks and fetches only the blocks needed to parse `Catalog` + `RowGroup` pointers.
-    pub defer_column_metadata: bool,
-    /// When `true`, [`crate::plan::DuckDbPlanBuilder::build`] wraps each non-empty `RowGroup` in
-    /// `Plan::Lazy(DuckDbLazyRowGroup)` so unprojected columns' metadata blocks are never fetched.
+    /// Open the catalog and resolve column descriptors only when the
+    /// scan needs fields. Synchronous plans load all registered blocks.
     pub lazy_row_groups: bool,
     /// Number of trailing `256 KiB` blocks at EOF to pipeline concurrently alongside the `12 KiB`
     /// header read in Round-Trip 1 when `IoScheduler::object_len(object_id)` is known (`1` on S3).
@@ -43,7 +41,6 @@ impl DuckDbOpenOptions {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            defer_column_metadata: false,
             lazy_row_groups: false,
             speculative_tail_blocks: 0,
             small_file_single_get_limit: 512 * 1024,
@@ -55,7 +52,6 @@ impl DuckDbOpenOptions {
     #[must_use]
     pub const fn s3() -> Self {
         Self {
-            defer_column_metadata: false,
             lazy_row_groups: false,
             speculative_tail_blocks: 1,
             small_file_single_get_limit: 1024 * 1024,
@@ -63,11 +59,10 @@ impl DuckDbOpenOptions {
     }
 
     /// Deferred per-RowGroup metadata preset: opens only catalog + `RowGroup` directory upfront and
-    /// expands surviving `RowGroup`s & projected `FieldMask` columns lazily via [`DuckDbLazyRowGroup`].
+    /// expands surviving `RowGroup`s & projected `FieldMask` columns lazily via `DuckDbLazyRowGroup`.
     #[must_use]
     pub const fn lazy_row_groups() -> Self {
         Self {
-            defer_column_metadata: true,
             lazy_row_groups: true,
             speculative_tail_blocks: 0,
             small_file_single_get_limit: 0,
@@ -78,30 +73,10 @@ impl DuckDbOpenOptions {
     #[must_use]
     pub const fn s3_lazy_row_groups() -> Self {
         Self {
-            defer_column_metadata: true,
             lazy_row_groups: true,
             speculative_tail_blocks: 1,
             small_file_single_get_limit: 512 * 1024,
         }
-    }
-
-    // Synchronous fields have no opportunity to fetch a missing block.
-    pub(crate) const fn defers_columns(self) -> bool {
-        self.lazy_row_groups && self.defer_column_metadata
-    }
-
-    /// Sets `defer_column_metadata`. Eager row groups always load their inputs.
-    #[must_use]
-    pub const fn with_defer_column_metadata(mut self, defer: bool) -> Self {
-        self.defer_column_metadata = defer;
-        self
-    }
-
-    /// Sets `lazy_row_groups`.
-    #[must_use]
-    pub const fn with_lazy_row_groups(mut self, lazy: bool) -> Self {
-        self.lazy_row_groups = lazy;
-        self
     }
 
     /// Sets `speculative_tail_blocks`.
@@ -121,13 +96,12 @@ impl DuckDbOpenOptions {
 
 /// Sans-IO `LazyNode` for a single DuckDB `RowGroup` that defers `PersistentColumnData` metadata
 /// block fetches until `Scan` expands the `RowGroup` with projected `FieldMask`s.
-pub struct DuckDbLazyRowGroup {
+pub(crate) struct DuckDbLazyRowGroup {
     object_id: ObjectId,
     table: Arc<DuckDbTableMeta>,
     meta_store: Arc<MetadataBlockStore>,
     row_group_idx: usize,
     rg_rows: u64,
-    has_deletes: bool,
 }
 
 impl std::fmt::Debug for DuckDbLazyRowGroup {
@@ -136,7 +110,6 @@ impl std::fmt::Debug for DuckDbLazyRowGroup {
             .field("table", &self.table.table_name)
             .field("row_group_idx", &self.row_group_idx)
             .field("rg_rows", &self.rg_rows)
-            .field("has_deletes", &self.has_deletes)
             .finish_non_exhaustive()
     }
 }
@@ -144,7 +117,7 @@ impl std::fmt::Debug for DuckDbLazyRowGroup {
 impl DuckDbLazyRowGroup {
     /// Creates a new `DuckDbLazyRowGroup` for `row_group_idx`.
     #[must_use]
-    pub fn new(
+    pub(crate) fn new(
         object_id: ObjectId,
         table: Arc<DuckDbTableMeta>,
         meta_store: Arc<MetadataBlockStore>,
@@ -152,19 +125,23 @@ impl DuckDbLazyRowGroup {
     ) -> Self {
         let rg = &table.row_groups[row_group_idx];
         let rg_rows = rg.tuple_count;
-        let has_deletes = rg.deleted_rows.is_some();
         Self {
             object_id,
             table,
             meta_store,
             row_group_idx,
             rg_rows,
-            has_deletes,
         }
     }
 }
 
 impl LazyNode for DuckDbLazyRowGroup {
+    // Expansion only attaches fields. The builder places committed
+    // deletions outside this node, where the scan still applies them.
+    fn proves_all_rows_visible(&self) -> bool {
+        true
+    }
+
     fn expansion_scope(&self) -> ExpansionScope {
         ExpansionScope::Inherited
     }
@@ -177,16 +154,9 @@ impl LazyNode for DuckDbLazyRowGroup {
         &self.table.struct_dtype
     }
 
-    fn exact_summary(&self, req: &AggRequest) -> Option<Scalar> {
-        if !self.has_deletes && req.is_row_count() {
-            return req.try_satisfy_from_zone_stats(None, self.rg_rows, None);
-        }
-        None
-    }
-
     fn expand<'a>(
         &'a self,
-        request: &'a scandal::format::ExpansionRequest,
+        request: &'a ExpansionRequest,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         if request.deletes().is_some() {
@@ -213,12 +183,12 @@ impl LazyNode for DuckDbLazyRowGroup {
                     &self.meta_store,
                     self.object_id,
                     self.row_group_idx,
-                    columns,
+                    columns.into(),
                     io,
                 )
                 .await?;
             // Only attach descriptors here. Segment parsing is complete.
-            Ok(build_single_row_group_plan(
+            Ok(build_row_group_fields(
                 self.object_id,
                 &self.table,
                 &self.meta_store,
@@ -302,7 +272,7 @@ impl LazyNode for DuckDbLazyTable {
 
     fn expand<'a>(
         &'a self,
-        request: &'a scandal::format::ExpansionRequest,
+        request: &'a ExpansionRequest,
         io: &'a mut IoCx<'_>,
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         if request.deletes().is_some() {
@@ -313,21 +283,30 @@ impl LazyNode for DuckDbLazyTable {
             });
         }
         Box::pin(async move {
-            let db = DuckDbDatabase::open_with_options(self.object_id, self.options, io).await?;
-            let name = self.table_name.clone();
+            let db = DuckDbDatabase::open_catalog(
+                self.object_id,
+                self.options,
+                Some(self.table_name.clone()),
+                io,
+            )
+            .await?;
+            let object = self.object_id;
+            let lazy = self.options.lazy_row_groups;
             let dtype = self.dtype.clone();
-            io.compute(move |_| {
-                let plan = db.table_plan(&name)?;
-                vortex_ensure!(
-                    plan.dtype() == &dtype,
-                    "DuckDbLazyTable dtype mismatch for {:?}: expected {}, found {}",
-                    name,
-                    dtype,
-                    plan.dtype()
-                );
-                Ok(plan)
-            })
-            .await
+            let builder = io
+                .compute(move |_| {
+                    let (table, store) = db.into_table()?;
+                    vortex_ensure!(
+                        table.struct_dtype == dtype,
+                        "DuckDbLazyTable dtype mismatch for {:?}: expected {}, found {}",
+                        table.table_name,
+                        dtype,
+                        table.struct_dtype
+                    );
+                    Ok(DuckDbPlanBuilder::new(object, table, store).with_lazy_row_groups(lazy))
+                })
+                .await?;
+            builder.expand(request, io).await
         })
     }
 }

@@ -2,8 +2,8 @@
 //!
 //! Zero C/C++ `libduckdb-sys` dependencies, zero Arrow intermediates, `#![forbid(unsafe_code)]`, and zero syscalls
 //! inside the execution core. Lowers `.duckdb` tables into:
-//! `Plan::Concat[RowGroups]` -> (`Plan::Lazy(DuckDbLazyRowGroup)` | `Plan::Deleted(DuckDbDeleteSource)` ->
-//! `Plan::Zoned(DuckDbRowGroupEvidence)` -> `Plan::Struct(DuckDbFieldSource)` -> `Plan::Leaf(DuckDbColumnLeaf)`).
+//! `Plan::Concat[RowGroups]` -> optional `Plan::Deleted(DuckDbDeleteSource)` ->
+//! `Plan::Zoned(DuckDbRowGroupEvidence)` -> optional `Plan::Lazy` -> `Plan::Struct(DuckDbFieldSource)` -> `Plan::Leaf(DuckDbColumnLeaf)`.
 
 #![forbid(unsafe_code)]
 
@@ -39,7 +39,7 @@ pub use codec::{BlockPayloadMap, DuckDbColumnDecoder};
 pub use deser::{DataBlockPointer, MetaBlockPointer, MetadataBlockStore};
 pub use format::{DuckDbFile, DuckDbFormat};
 pub use header::{DatabaseHeader, DuckDbChecksum, DuckDbFileHeader, MainHeader};
-pub use lazy::{DuckDbLazyRowGroup, DuckDbLazyTable, DuckDbOpenOptions};
+pub use lazy::{DuckDbLazyTable, DuckDbOpenOptions};
 pub use merge::{DuckDbMergeExt, DuckDbMergeRun, RawMergeRun};
 pub use plan::{
     DuckDbColumnLeaf, DuckDbDatabase, DuckDbDeleteSource, DuckDbFieldSource, DuckDbPlanBuilder,
