@@ -21,7 +21,8 @@ inline bool DirectJoinKey(const BoundFunctionExpression &fn, const LogicalType &
 struct JoinFilter {
     uint64_t id;
     const PrefixRangeFilter *bitmap;
-    LogicalType type;
+    LogicalType source;
+    LogicalType key;
 };
 
 struct JoinScope {

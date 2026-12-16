@@ -16,8 +16,10 @@ can still display them in EXPLAIN. Unsupported predicates stay with DuckDB.
 
 * For a single file with reusable metadata the adapter supplies conservative
   integer bounds representable as signed 64-bit values and proven absence
-  of nulls for supported scalar columns. It inspects at most 256 resident
-  summaries per fact. An incomplete directory, arbitrary plan, aggregate
+  of nulls for supported scalar columns. DuckDB's request for an integer
+  domain reads all resident summaries for that column. Repeated selectivity
+  estimates and other fields retain the 256-summary budget per fact.
+  An incomplete directory, arbitrary plan, aggregate
   output or unnest gets no column proof. A query uses the same metadata in
   planning and execution. Prepared statements rebind because DuckDB may
   have eliminated the entire scan.
@@ -26,6 +28,12 @@ can still display them in EXPLAIN. Unsupported predicates stay with DuckDB.
   integer range. A range may have gaps. Supplying its width as a measured
   count made Q21 slower in exploratory runs. The adapter supplies bounds
   and leaves distinct-count inference to DuckDB.
+* DuckDB can use those bounds to put a checked BIGINT-to-INTEGER cast
+  inside a prefix range join filter. The adapter verifies the built-in cast
+  and asks DuckDB to convert the keys or both range endpoints. Conversion
+  failure leaves every candidate for the hash join. When the filter keeps
+  nulls, the scan also needs proof that the group contains no nulls before
+  it can use a disjoint range to skip the group.
 * Groups of plain integer column-to-literal equalities can go through
   [ordinary table filters](https://github.com/duckdb/duckdb/blob/v2.0.0/src/optimizer/pushdown/pushdown_get.cpp#L125-L166).
   DuckDB sees them during estimation and Scandal executes them. A direct

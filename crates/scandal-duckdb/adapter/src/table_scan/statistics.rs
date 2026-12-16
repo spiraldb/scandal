@@ -8,9 +8,8 @@ use vortex::dtype::DType;
 use super::{BoundSource, TableBindState};
 use crate::ffi::DuckDbScanStats;
 
-// Limit work per fact to resident metadata. DuckDB may use it to eliminate
-// rows, so advisory ranking hints must never be substituted here.
-const MAX_SUMMARIES: usize = 256;
+// Selectivity estimates are revisited as predicates arrive during optimization.
+const ESTIMATE_SUMMARIES: usize = 256;
 
 impl TableBindState {
     pub(crate) fn snapshot(&self) -> Option<&dyn LazyNode> {
@@ -22,7 +21,7 @@ impl TableBindState {
 
     pub(crate) fn column_facts(&self, field: FieldId) -> ColumnFacts {
         self.snapshot()
-            .map(|node| ColumnFacts::with_budget(node, field, MAX_SUMMARIES))
+            .map(|node| ColumnFacts::with_budget(node, field, ESTIMATE_SUMMARIES))
             .unwrap_or_default()
     }
 
@@ -41,14 +40,20 @@ impl TableBindState {
         {
             return None;
         }
-        let facts = self.column_facts(field);
+        // DuckDB infers join domains from complete integer bounds. Read
+        // the requested field across the bound snapshot, even when a cheap
+        // selectivity estimate would decline the file. Never sample groups.
+        let integer = matches!(dtype, DType::Primitive(p, _) if p.is_int());
+        let facts = if integer {
+            ColumnFacts::with_budget(file, field, usize::MAX)
+        } else {
+            self.column_facts(field)
+        };
         let mut stats = DuckDbScanStats {
             no_nulls: facts.null_count() == Some(0),
             ..Default::default()
         };
-        if matches!(dtype,DType::Primitive(p,_) if p.is_int())
-            && let Some((lo, hi)) = facts.integer_bounds()
-        {
+        if integer && let Some((lo, hi)) = facts.integer_bounds() {
             stats.has_bounds = true;
             stats.minimum = lo;
             stats.maximum = hi;

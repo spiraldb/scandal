@@ -16,7 +16,7 @@ use vortex::dtype::{DType, Nullability, PType};
 use vortex::error::{VortexResult, vortex_ensure};
 use vortex::expr::stats::StatsSession;
 use vortex::expr::stats::rewrite::{StatsRewriteRule, helpers};
-use vortex::expr::{BoundExpression, Expression};
+use vortex::expr::{BoundExpression, Expression, bound};
 use vortex::session::SessionExt;
 use vortex::session::VortexSession;
 use vortex::session::registry::CachedId;
@@ -107,22 +107,26 @@ impl StatsRewriteRule for JoinFilter {
         session: &VortexSession,
     ) -> VortexResult<Option<BoundExpression>> {
         let options = expr.as_::<Self>();
-        // Bounds describe non-null keys only. A null-safe join can still match.
-        if !matches!(options.test, Test::Keys { drop_nulls: true }) {
+        let Test::Keys { drop_nulls } = options.test else {
             return Ok(None);
-        }
+        };
         let key = expr.child(0);
         let (Some(lo), Some(hi)) = (helpers::min(key, session), helpers::max(key, session)) else {
             return Ok(None);
         };
-        self.try_new_bound_expr(
+        let disjoint = self.try_new_bound_expr(
             Options {
                 test: Test::Disjoint,
                 ..*options
             },
             [lo, hi],
-        )
-        .map(Some)
+        )?;
+        // Min/max describe only non-null keys. If DuckDB preserves nulls or
+        // cast errors, both endpoints must convert and every key must be valid.
+        if drop_nulls || !key.dtype().is_nullable() {
+            return Ok(Some(disjoint));
+        }
+        Ok(helpers::all_non_null(key, session).map(|valid| bound::and(valid, disjoint)))
     }
 }
 
