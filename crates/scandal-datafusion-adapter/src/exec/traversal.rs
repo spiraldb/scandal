@@ -54,9 +54,15 @@ impl ScandalExec {
     }
 
     /// Output order requested from the scan engine.
-    #[must_use]
-    pub const fn order_mode(&self) -> ScanOrder {
-        ScanOrder::Unordered
+    pub(crate) fn order_mode(&self) -> ScanOrder {
+        if self.output_partitions == 1
+            && matches!(self.traversal, Traversal::Unordered)
+            && self.table.plan().physical_ordering().is_some()
+        {
+            ScanOrder::RowOrdered
+        } else {
+            ScanOrder::Unordered
+        }
     }
 
     pub(crate) fn can_attach_zone_sort(&self) -> bool {
@@ -98,7 +104,7 @@ impl ScandalExec {
                 &next.table,
                 &next.projected_schema,
                 p,
-                next.scan_order(),
+                next.order_mode(),
             );
             next.cache = Arc::new(build_plan_properties_with_orderings(
                 &next.projected_schema,

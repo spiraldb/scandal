@@ -216,27 +216,7 @@ impl LazyNode for HivePartitionedNode {
 
     fn prune(&self, demand: &SubtreeDemand) -> PruneDecision {
         // Prune non-matching partitions before opening footers.
-        let data_cols = match self.inner.dtype() {
-            DType::Struct(fields, _) => fields.nfields(),
-            _ => 0,
-        };
-        let empty = Arc::new(Plan::Empty {
-            dtype: self.dtype.clone(),
-        });
-        let cols = self
-            .partition_values
-            .iter()
-            .enumerate()
-            .map(|(i, (_, s))| (FieldOrdinal(data_cols + i), s.clone()));
-        let evidence = ConstantEvidenceSource::new(&empty, cols);
-        for pred in demand.predicates() {
-            if matches!(
-                scandal::plan::ZoneSource::falsify(&evidence, &pred.expr),
-                Ok(true)
-            ) {
-                return PruneDecision::CannotMatch;
-            }
-        }
+        let _ = demand.row_predicates();
         self.inner.prune(demand)
     }
 
@@ -294,14 +274,29 @@ impl FieldSource for HiveFieldSource {
         self.inner.row_domain().estimated_rows()
     }
 
-    fn field(&self, field: FieldOrdinal, _mask: &FieldMask) -> VortexResult<Arc<Plan>> {
+    fn field(&self, field: FieldOrdinal, mask: &FieldMask) -> VortexResult<Arc<Plan>> {
         if field.0 < self.data_cols {
-            return Ok(Arc::clone(&self.inner));
+            let mut cur = &self.inner;
+            loop {
+                match cur.as_ref() {
+                    Plan::Struct { fields, .. } => return fields.field(field, mask),
+                    Plan::Zoned { data, .. }
+                    | Plan::Indexed { data, .. }
+                    | Plan::Selected { data, .. }
+                    | Plan::Deleted { data, .. } => cur = data,
+                    _ => {
+                        return Err(vortex_err!(
+                            "HiveFieldSource inner plan has no FieldSource for field {}",
+                            field.0
+                        ));
+                    }
+                }
+            }
         }
         let part_idx = field.0 - self.data_cols;
         self.partition_leaves
             .get(part_idx)
-            .map(|p| Arc::clone(p))
+            .map(Arc::clone)
             .ok_or_else(|| vortex_err!("HiveFieldSource field out of range: {}", field.0))
     }
 }
@@ -311,7 +306,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_hive_partition_values_types_and_nulls() {
+    fn parse_hive_partition_values_types_and_nulls() -> DFResult<()> {
         let cols = vec![
             ("dt".to_string(), ArrowDataType::Utf8),
             ("year".to_string(), ArrowDataType::Int32),
@@ -320,8 +315,7 @@ mod tests {
         let parsed = parse_hive_partition_values(
             "s3://bucket/table/dt=2025-01-01/year=2025/active=true/part-0.parquet",
             &cols,
-        )
-        .expect("valid hive path");
+        )?;
         assert_eq!(parsed.len(), 3);
         assert_eq!(parsed[0].0, "dt");
         assert_eq!(parsed[1].0, "year");
@@ -330,8 +324,8 @@ mod tests {
         let with_default = parse_hive_partition_values(
             "s3://bucket/table/dt=__HIVE_DEFAULT_PARTITION__/year=2025/active=false/part-0.parquet",
             &cols,
-        )
-        .expect("valid hive path with default partition");
+        )?;
         assert!(with_default[0].1.is_null());
+        Ok(())
     }
 }

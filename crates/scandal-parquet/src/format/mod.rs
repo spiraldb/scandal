@@ -162,15 +162,11 @@ impl LazyNode for ParquetFile {
 
     fn physical_ordering(&self) -> Option<Vec<ColumnOrdering>> {
         let row_groups = self.metadata.row_groups();
-        let first = row_groups.first()?.sorting_columns()?;
-        if first.is_empty() {
+        if row_groups.len() != 1 {
             return None;
         }
-        if !row_groups
-            .iter()
-            .skip(1)
-            .all(|rg| rg.sorting_columns() == Some(first))
-        {
+        let first = row_groups.first()?.sorting_columns()?;
+        if first.is_empty() {
             return None;
         }
         let schema_descr = self.metadata.file_metadata().schema_descr();

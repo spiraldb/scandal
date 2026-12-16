@@ -65,7 +65,8 @@ pub use shared::ScandalExecTelemetry;
 pub(crate) use shared::{ScanStreams, SharedScanState};
 pub(crate) use stream::reconcile_batch;
 pub(crate) use stream::{
-    build_plan_properties_with_orderings, can_construct_placeholder_field, reconcile_column_array,
+    build_plan_properties, build_plan_properties_with_orderings, can_construct_placeholder_field,
+    reconcile_column_array,
 };
 
 use traversal::Traversal;
@@ -469,7 +470,7 @@ impl ScandalExec {
             &next.table,
             &next.projected_schema,
             next.output_partitions,
-            next.scan_order(),
+            next.order_mode(),
         );
         next.cache = Arc::new(build_plan_properties_with_orderings(
             &next.projected_schema,
@@ -566,7 +567,7 @@ impl ScandalExec {
             &next.table,
             &next.projected_schema,
             next.output_partitions,
-            next.scan_order(),
+            next.order_mode(),
         );
         next.cache = Arc::new(build_plan_properties_with_orderings(
             &next.projected_schema,
@@ -1011,7 +1012,7 @@ impl ExecutionPlan for ScandalExec {
             &copy.table,
             &copy.projected_schema,
             next_p,
-            copy.scan_order(),
+            copy.order_mode(),
         );
         copy.cache = Arc::new(build_plan_properties_with_orderings(
             &copy.projected_schema,
