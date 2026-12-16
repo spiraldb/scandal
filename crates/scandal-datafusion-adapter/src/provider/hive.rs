@@ -227,33 +227,67 @@ impl LazyNode for HivePartitionedNode {
     ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
         async move {
             let inner_plan = self.inner.expand(request, io).await?;
-            let row_count = inner_plan.row_domain().estimated_rows();
-            let data_cols = match inner_plan.dtype() {
+            Ok(wrap_plan_with_hive_partitions(
+                inner_plan,
+                &self.partition_values,
+                &self.dtype,
+            ))
+        }
+        .boxed()
+    }
+}
+
+fn wrap_plan_with_hive_partitions(
+    plan: Arc<Plan>,
+    partition_values: &[(String, Scalar)],
+    extended_dtype: &DType,
+) -> Arc<Plan> {
+    match plan.as_ref() {
+        Plan::Deleted { data, deletes } => Arc::new(Plan::Deleted {
+            data: wrap_plan_with_hive_partitions(
+                Arc::clone(data),
+                partition_values,
+                extended_dtype,
+            ),
+            deletes: Arc::clone(deletes),
+        }),
+        Plan::Concat(seq) => {
+            let parts = seq
+                .parts()
+                .iter()
+                .map(|p| {
+                    wrap_plan_with_hive_partitions(Arc::clone(p), partition_values, extended_dtype)
+                })
+                .collect();
+            Arc::new(Plan::Concat(scandal::plan::PartitionSequence::from_parts(
+                parts,
+            )))
+        }
+        _ => {
+            let row_count = plan.row_domain().estimated_rows();
+            let data_cols = match plan.dtype() {
                 DType::Struct(fields, _) => fields.nfields(),
                 _ => 0,
             };
             let source = HiveFieldSource {
-                inner: Arc::clone(&inner_plan),
-                partition_leaves: self
-                    .partition_values
+                inner: Arc::clone(&plan),
+                partition_leaves: partition_values
                     .iter()
                     .map(|(_, s)| ConstantLeaf::new(s.clone(), row_count).into_plan())
                     .collect(),
-                dtype: self.dtype.clone(),
+                dtype: extended_dtype.clone(),
                 data_cols,
             };
             let struct_plan = Arc::new(Plan::Struct {
                 fields: Arc::new(source),
                 row_count,
             });
-            let cols = self
-                .partition_values
+            let cols = partition_values
                 .iter()
                 .enumerate()
                 .map(|(i, (_, s))| (FieldOrdinal(data_cols + i), s.clone()));
-            Ok(ConstantEvidenceSource::wrap(struct_plan, cols))
+            ConstantEvidenceSource::wrap(struct_plan, cols)
         }
-        .boxed()
     }
 }
 
