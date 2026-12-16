@@ -324,12 +324,16 @@ impl crate::plan::PartitionSource for EvolvedPartitionSource {
         self.inner.partition_count()
     }
 
-    fn partition_row_domain(&self, index: usize) -> crate::plan::RowDomain {
-        self.inner.partition_row_domain(index)
+    fn row_index(&self) -> Option<&dyn crate::plan::PartitionRowIndex> {
+        self.inner.row_index()
     }
 
-    fn partition_plan(&self, index: usize) -> VortexResult<Arc<Plan>> {
-        let plan = self.inner.partition_plan(index)?;
+    fn partition_plan(
+        &self,
+        index: usize,
+        _demand: Option<&crate::format::SubtreeDemand>,
+    ) -> VortexResult<Arc<Plan>> {
+        let plan = self.inner.partition_plan(index, None)?;
         self.evolution
             .evolve_plan(plan, self.physical_field_ids.as_deref())
     }
