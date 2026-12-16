@@ -178,6 +178,7 @@ impl DuckDbFile {
         ctx: &mut ExecutionCtx,
     ) -> (Vec<usize>, u64, u64) {
         let mut surviving = Vec::with_capacity(self.table.row_groups.len());
+        let fixed: Vec<_> = request.static_conjuncts().cloned().collect();
         let mut static_pruned = 0_u64;
         let mut dynamic_pruned = 0_u64;
         for (rg, meta) in self.table.row_groups.iter().enumerate() {
@@ -191,9 +192,7 @@ impl DuckDbFile {
             );
             if !falsifies(request.open_conjuncts(), &evidence, ctx) {
                 surviving.push(rg);
-            } else if request.has_open_dynamic_conjuncts()
-                && !falsifies(request.static_conjuncts(), &evidence, ctx)
-            {
+            } else if request.has_open_dynamic_conjuncts() && !falsifies(&fixed, &evidence, ctx) {
                 dynamic_pruned += 1;
             } else {
                 static_pruned += 1;

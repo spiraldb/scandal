@@ -201,7 +201,7 @@ impl ParquetFile {
             let static_rgs = ParquetStatsExtractor::prune_row_groups(
                 metadata,
                 &self.schema_map,
-                request.static_conjuncts(),
+                &request.static_conjuncts().cloned().collect::<Vec<_>>(),
                 &self.session,
             )?;
             let skipped = self.zones_outside(&static_rgs);
@@ -224,7 +224,7 @@ impl ParquetFile {
         let footer_only =
             open_rgs.is_empty() || (prefer_zone_aggregation && metadata.num_row_groups() > 1);
         let dynamic_page_rows =
-            (has_open_dyn && request.static_conjuncts().is_empty()).then(|| {
+            (has_open_dyn && request.static_conjuncts().next().is_none()).then(|| {
                 open_rgs
                     .iter()
                     .map(|&rg| u64::try_from(metadata.row_group(rg).num_rows()).unwrap_or(0))
