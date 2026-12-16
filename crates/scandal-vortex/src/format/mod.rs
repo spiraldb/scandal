@@ -184,9 +184,9 @@ impl LazyNode for VortexFileNode {
             .into_iter()
             .filter_map(|stat| stat.aggregate_fn())
             .any(|agg_fn| {
-                stats.get(&agg_fn).is_some_and(|s| {
-                    s.is_exact && s.value.as_bool_opt().flatten() == Some(true)
-                })
+                stats
+                    .get(&agg_fn)
+                    .is_some_and(|s| s.is_exact && s.value.as_bool_opt().flatten() == Some(true))
             });
             if is_sorted {
                 return Some(vec![ColumnOrdering {

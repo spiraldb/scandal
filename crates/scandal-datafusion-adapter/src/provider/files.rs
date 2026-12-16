@@ -100,8 +100,7 @@ impl ScandalTableProvider {
         let table = if config.partition_cols.is_empty() {
             table
         } else if let scandal::plan::Plan::Lazy(node) = table.plan().as_ref() {
-            let part_vals =
-                super::hive::parse_hive_partition_values("", &config.partition_cols)?;
+            let part_vals = super::hive::parse_hive_partition_values("", &config.partition_cols)?;
             let wrapped = Arc::new(super::hive::HivePartitionedNode::new(
                 Arc::clone(node),
                 part_vals,
