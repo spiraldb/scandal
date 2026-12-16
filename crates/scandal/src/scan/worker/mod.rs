@@ -68,7 +68,7 @@ use crate::host::HostScanTelemetry;
 use crate::io::read_batch::unclaimed::BatchClaimResult;
 use crate::io::{FetchPriority, IoIntent, IoRequest, IoSession, ReadBatch, ReadHint};
 use crate::kernel::ObjectLatencyProfile;
-use crate::morsel::ConjunctEwmaTable;
+use crate::morsel::{ConjunctEwmaTable, WorkerScratch};
 use crate::plan::{
     AggRequest, AsyncLeafNode, ColumnSelection, ConjunctSatisfaction, DeleteSource, EvidenceCost,
     FieldMask, FieldOrdinal, IndexEvidence, IoContext, LazyNode, NodeTask, Plan, ReadBuffers,
@@ -405,6 +405,8 @@ pub struct ScanWorker {
     accumulators: AccumulatorSet,
     exec_ctx: ExecutionCtx,
     subtree_ranking: Option<SubtreeRanking>,
+    scratch: WorkerScratch,
+    ready_io_scratch: Vec<PendingMorselReads>,
     // Retire after the handoff and every private worker field.
     registration: WorkerRegistration,
 }
@@ -477,6 +479,8 @@ impl ScanWorker {
             accumulators: AccumulatorSet::new(program.aggregates()),
             exec_ctx,
             subtree_ranking,
+            scratch: WorkerScratch::new(),
+            ready_io_scratch: Vec::new(),
             registration,
         }
     }
@@ -1950,12 +1954,19 @@ impl ScanWorker {
         }
 
         if claim && !self.registration.deque.is_empty() {
-            let mut ready_io = Vec::new();
+            let mut ready_io = std::mem::take(&mut self.ready_io_scratch);
+            ready_io.clear();
             self.registration.deque.drain_ready_io(&mut ready_io);
-            for pending in ready_io {
+            let res = ready_io.drain(..).try_for_each(|pending| {
                 progressed = true;
-                self.complete_pending_morsel_reads(pending)?;
+                self.complete_pending_morsel_reads(pending)
+            });
+            ready_io.clear();
+            if ready_io.capacity() > 64 {
+                ready_io = Vec::new();
             }
+            self.ready_io_scratch = ready_io;
+            res?;
         }
         Ok(progressed)
     }

@@ -10,7 +10,7 @@ pub use crate::io::read_buffers::ReadBuffers;
 pub use crate::kernel::float_extremum::TotalOrderFloatPartial;
 pub use crate::kernel::split_advice::{SeekGranularity, SplitAdvice, SplitCost};
 pub use crate::kernel::{RowSet, SortOrder};
-use crate::morsel::{CanonicalSlots, ColumnCache};
+use crate::morsel::{CanonicalSlots, ColumnCache, WorkerScratch};
 pub use crate::plan::aggregate::AggRequest;
 pub use crate::plan::bounds::{LowerBound, UpperBound, ZoneBounds};
 pub use crate::plan::emit::Emit;
@@ -67,6 +67,7 @@ pub use vortex_functions::expr::{
 pub struct DecodeContext<'a> {
     canonical_slots: &'a CanonicalSlots,
     col_cache: &'a mut ColumnCache,
+    scratch: Option<&'a mut WorkerScratch>,
 }
 
 impl<'a> DecodeContext<'a> {
@@ -76,7 +77,15 @@ impl<'a> DecodeContext<'a> {
         Self {
             canonical_slots,
             col_cache,
+            scratch: None,
         }
+    }
+
+    /// Attaches a per-worker reusable [`WorkerScratch`] buffer set.
+    #[must_use]
+    pub fn with_scratch(mut self, scratch: &'a mut WorkerScratch) -> Self {
+        self.scratch = Some(scratch);
+        self
     }
 
     /// Returns the shared `CanonicalSlots`.
@@ -94,6 +103,11 @@ impl<'a> DecodeContext<'a> {
     /// Returns a mutable reference to the morsel-local `ColumnCache`.
     pub fn col_cache_mut(&mut self) -> &mut ColumnCache {
         self.col_cache
+    }
+
+    /// Returns a mutable reference to the per-worker [`WorkerScratch`], if attached.
+    pub fn scratch_mut(&mut self) -> Option<&mut WorkerScratch> {
+        self.scratch.as_deref_mut()
     }
 }
 
