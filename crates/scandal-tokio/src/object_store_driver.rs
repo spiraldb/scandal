@@ -375,7 +375,7 @@ impl ObjectStoreDriver {
         &self,
         pr: PhysicalRead,
         scheduler: Option<&IoScheduler>,
-    ) -> SharedVortexResult<(PhysicalReadResult, object_store::ObjectMeta)> {
+    ) -> SharedVortexResult<PhysicalReadResult> {
         let Some(policy) = self.hedge_policy else {
             return self.fetch_result(pr, scheduler).await;
         };

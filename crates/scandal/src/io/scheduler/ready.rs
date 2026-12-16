@@ -129,7 +129,10 @@ impl ReadyStripes {
         let old = *position;
         if attempted.is_none()
             && old.map(Position::eligibility) == next
-            && old.is_some_and(|p| p.priority[Pass::Ordinary as usize] <= query_priority)
+            && old.is_none_or(|p| {
+                p.priority[Pass::Ordinary as usize] <= query_priority
+                    && p.priority[Pass::Pioneer as usize] <= query_priority
+            })
         {
             return;
         }
@@ -142,6 +145,10 @@ impl ReadyStripes {
             schedule.sequence += 1;
             age[pass as usize] = schedule.sequence;
             priority[pass as usize] = query_priority;
+        } else {
+            for slot in &mut priority {
+                *slot = (*slot).min(query_priority);
+            }
         }
         let new = next.map(|eligibility| {
             // Ordinary membership survives promotion and demotion. Only
