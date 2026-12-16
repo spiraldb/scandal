@@ -40,7 +40,7 @@ use crate::plan::{
 use super::compute::{
     ComputeSnapshot, MorselExecution, PlanPath, apply_bound_with_row_idx, decode_plan_at_plan_path,
     decode_plan_with_masks, eval_expr_with_dict_pushdown, execute_projected_array,
-    expr_contains_row_idx, narrow_active_rows, resolve_path_in_struct_ref, subset_positional_mask,
+    expr_contains_row_idx, resolve_path_in_struct_ref, subset_positional_mask,
 };
 
 mod offsets;
@@ -531,7 +531,7 @@ pub(crate) fn eval_unnest_elem_filter(
         }
         if surv < len {
             elem_arr = elem_arr.filter(mask.clone())?;
-            cur_elem_rows = narrow_active_rows(&cur_elem_rows, &mask, surv);
+            cur_elem_rows = cur_elem_rows.intersect_by_rank(&mask);
         }
     }
 
@@ -1753,11 +1753,7 @@ pub(crate) fn execute_unnest_on_decoded_batch(
         .map_err(|_| vortex_err!("unnested row count {cum_rows} exceeds usize"))?;
     let ends_arr = build_ends_array(&ends_u64, cum_rows);
     let parent_keep_mask = Mask::from_buffer(parent_keep.freeze());
-    let surviving_parent_rows = narrow_active_rows(
-        parent_rows,
-        &parent_keep_mask,
-        parent_keep_mask.true_count(),
-    );
+    let surviving_parent_rows = parent_rows.intersect_by_rank(&parent_keep_mask);
 
     let elem_col_opt = if cu.masks.elem_project_masks.is_empty() {
         None
