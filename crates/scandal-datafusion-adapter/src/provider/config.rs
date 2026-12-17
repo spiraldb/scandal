@@ -226,19 +226,26 @@ impl ScandalTableConfig {
             .unwrap_or_else(default_scandal_session)
     }
 
+    /// Effective object-store policy, including any per-table override.
+    #[must_use]
+    pub const fn remote_coalesce(&self) -> CoalesceConfig {
+        match self.coalesce {
+            Some(policy) => policy,
+            None => CoalesceConfig::new(256 * 1024, 16 * 1024 * 1024)
+                .with_unconditional_gap_bytes(64 * 1024),
+        }
+    }
+
     /// Effective `CoalesceConfig` for `storage`.
     #[must_use]
     pub const fn effective_coalesce(&self, storage: &ScandalStorage) -> Option<CoalesceConfig> {
-        if self.coalesce.is_some() {
-            return self.coalesce;
-        }
         if storage.is_local() {
-            Some(CoalesceConfig::nvme())
+            Some(match self.coalesce {
+                Some(policy) => policy,
+                None => CoalesceConfig::nvme(),
+            })
         } else {
-            Some(
-                CoalesceConfig::new(256 * 1024, 16 * 1024 * 1024)
-                    .with_unconditional_gap_bytes(64 * 1024),
-            )
+            Some(self.remote_coalesce())
         }
     }
 
